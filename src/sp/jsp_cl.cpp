@@ -342,10 +342,11 @@ jsp_check_out_param_in_query (PARSER_CONTEXT *parser, PT_NODE *node, int arg_mod
  *   node(in): a PT_METHOD_CALL node of a CALL statement that calls a stored procedure or function
  *
  * Note: An argument for an OUT or IN OUT parameter must be a bind variable, a ? or a csql :name.
- *       A ? is rejected too when the binds of the statement are IN values only.
- *       PL/CSQL marks EXECUTE IMMEDIATE so. It binds the USING values as IN.
+ *       A ? is rejected too when a USING clause binds it, since USING binds IN values only.
+ *       That is PL/CSQL EXECUTE IMMEDIATE and a SQL EXECUTE.
  *       This runs in the semantic check so that CREATE TRIGGER and PREPARE fail early,
  *       and before hostvar_late_binding turns a ? into a value.
+ *       A SQL EXECUTE is checked at each EXECUTE, not at its PREPARE.
  *       A statement already prepared or a trigger action already compiled is not checked again
  *       when the procedure is redefined.
  */
