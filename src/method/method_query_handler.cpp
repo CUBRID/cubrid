@@ -957,7 +957,7 @@ namespace cubmethod
     if (stmt_type == CUBRID_STMT_SELECT)
       {
 	// TODO: updatable
-	if (m_prepare_flag)
+	if (m_prepare_flag & PREPARE_INCLUDE_OID)
 	  {
 	    if (db_query_produce_updatable_result (m_session, stmt_id) <= 0)
 	      {
