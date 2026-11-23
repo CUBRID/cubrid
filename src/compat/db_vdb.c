@@ -1151,10 +1151,6 @@ db_open_buffer_copy_local (const char *text, size_t len)
     {
       session->parser->flag.is_parsing_static_sql = 1;
     }
-  if (g_open_buffer_control_flags & PARSER_FOR_IN_ONLY_BIND)
-    {
-      session->parser->flag.is_in_only_bind = 1;
-    }
   session->statements = parser_parse_string_with_escapes (session->parser, copy, false);
   return session->statements != NULL ? initialize_session (session) : session;
 }
@@ -3024,6 +3020,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
 
   typed->include_oid = session->include_oid;
   typed->parser->flag.is_holdable = old_parser->flag.is_holdable;
+  typed->parser->flag.is_in_only_bind = old_parser->flag.is_in_only_bind;
   typed->parser->flag.is_auto_commit = old_parser->flag.is_auto_commit;
   typed->parser->flag.return_generated_keys = old_parser->flag.return_generated_keys;
   typed->parser->flag.is_xasl_pinned_reference = old_parser->flag.is_xasl_pinned_reference;
