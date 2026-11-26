@@ -54,10 +54,6 @@ typedef enum
 static LA_COORDINATOR_CONFIG la_Coordinator_config;
 static bool la_Coordinator_initialized = false;
 
-/* Tasks dispatched to each worker and not answered yet; a task whose predecessors are all applied goes to the
- * worker with the fewest of them (la_coordinator_route) */
-static int la_Coordinator_outstanding[LA_MAX_WORKER_COUNT];
-
 /* position in la_Coordinator_live_workers where the next search for a worker starts */
 static int la_Coordinator_next_worker = 0;
 
@@ -149,7 +145,6 @@ la_coordinator_initialize (const LA_COORDINATOR_CONFIG *config)
   la_pending_reset ();
   for (int i = 0; i < config->worker_count; i++)
     {
-      la_Coordinator_outstanding[i] = 0;
       la_Coordinator_live_workers[i] = i;
     }
   la_Coordinator_live_worker_count = config->worker_count;
@@ -427,7 +422,6 @@ la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int
 
   task.queue_enter_ns = la_monotonic_now_ns ();
 
-  la_Coordinator_outstanding[worker]++;
 
   return la_task_queue_push (&task, worker);
 }
@@ -559,7 +553,7 @@ la_coordinator_route (const LA_TASK *task, int *worker)
       return false;
     }
 
-  /* least busy live worker with room; ties go round-robin */
+  /* the live worker with room and the shortest queue; ties go round-robin */
   *worker = -1;
   for (int k = 0; k < live_worker_count; k++)
     {
@@ -571,9 +565,11 @@ la_coordinator_route (const LA_TASK *task, int *worker)
 	  continue;
 	}
 
-      /* the first worker with room becomes the candidate; a later one replaces it only with fewer unanswered
-       * tasks, so on a tie the worker met first from la_Coordinator_next_worker stays */
-      if (*worker < 0 || la_Coordinator_outstanding[i] < la_Coordinator_outstanding[*worker])
+      /* the first worker with room becomes the candidate; a later one replaces it only with fewer tasks queued, so
+       * on a tie the worker met first from la_Coordinator_next_worker stays. The queue is compared, not the
+       * unanswered tasks: those include the tasks in the worker's open transaction, which a worker that committed
+       * last has few of, so comparing them would send every task to that worker while the others run dry. */
+      if (*worker < 0 || la_task_queue_get_queued (i) < la_task_queue_get_queued (*worker))
 	{
 	  *worker = i;
 	  chosen = pos;
@@ -681,7 +677,6 @@ la_coordinator_record_result (LA_RESULT *result)
 
   assert (result != NULL);
   assert (result->worker_idx >= 0 && result->worker_idx < la_Coordinator_config.worker_count);
-  assert (la_Coordinator_outstanding[result->worker_idx] > 0);
 
   result->collected_ns = la_monotonic_now_ns ();
 
@@ -692,8 +687,6 @@ la_coordinator_record_result (LA_RESULT *result)
     }
 
   la_stat_note_result_collected (result);
-
-  la_Coordinator_outstanding[result->worker_idx]--;
 
   if (result->error == NO_ERROR && (result->rectype == LOG_COMMIT || result->rectype == LOG_SYSOP_END))
     {
