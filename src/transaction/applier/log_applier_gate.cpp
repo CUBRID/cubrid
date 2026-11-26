@@ -79,6 +79,9 @@ static int la_Gate_order_count = 0;
 typedef std::vector<std::int64_t> LA_GATE_POSITIONS;
 static LA_GATE_POSITIONS la_Gate_undispatched;
 static std::vector<LA_GATE_POSITIONS> la_Gate_unfinished;
+/* false with one worker: every unit goes to it in commit order, so nothing asks la_gate_route where a unit may run
+ * and the position sets above are not kept (la_gate_init) */
+static bool la_Gate_routing = true;
 
 /* Counters the coordinator compares to tell whether a parked task may have become releasable. The completion
  * counter moves when a unit completes or the frontier advances, which is when a task waiting for earlier units
@@ -184,8 +187,13 @@ la_gate_earliest_unfinished (int owner, std::int64_t *pos)
  * la_gate_init() - reset the gate before the workers start
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when the commit-order ring cannot be allocated
  *   commit_order_capacity(in): size of the commit-order ring (see LA_COMMIT_ORDER_CAPACITY)
+ *   routing(in): false when one worker takes every unit in commit order
  *
  * Note:
+ *   Without routing nothing asks la_gate_route where a unit may run, so the per-worker position sets it reads
+ *   are not kept. The ring, the frontier and the completion count are kept either way, since the progress of
+ *   the applier and its DONE report rely on them.
+ *
  *   The frontier is cleared as well. applylogdb restarts the applier inside the same process after the
  *   server goes down; a frontier kept from the previous run usually lies past the committed_lsa the new
  *   run restarts from, and la_gate_set_initial_frontier would keep it. Apply units read again after
@@ -193,7 +201,7 @@ la_gate_earliest_unfinished (int owner, std::int64_t *pos)
  *   run may also still hold apply units, so it is emptied here rather than asserted empty.
  */
 int
-la_gate_init (int commit_order_capacity)
+la_gate_init (int commit_order_capacity, bool routing)
 {
   size_t ring_size = (size_t) commit_order_capacity * sizeof (LA_GATE_ORDER);
 
@@ -217,6 +225,7 @@ la_gate_init (int commit_order_capacity)
   LSA_SET_NULL (&la_Gate_frontier);
   la_Gate_undispatched.clear ();
   la_Gate_unfinished.clear ();
+  la_Gate_routing = routing;
 
   return NO_ERROR;
 }
@@ -362,6 +371,10 @@ la_gate_order_push (const LOG_LSA *commit_lsa)
   entry->completed = false;
   entry->owner = LA_GATE_UNDISPATCHED;
   la_Gate_order_count++;
+  if (!la_Gate_routing)
+    {
+      return NO_ERROR;
+    }
   try
     {
       la_gate_add_unfinished (LA_GATE_UNDISPATCHED, la_gate_lsa_to_int (commit_lsa));
@@ -401,12 +414,15 @@ la_gate_advance_frontier (void)
     {
       /* la_gate_route returns early for a unit whose dependency the frontier already passed, the common case, and
        * would then never look at the heaps; trim them here so that they hold no more than the ring */
-      std::int64_t frontier_pos = la_gate_lsa_to_int (&la_Gate_frontier);
-
-      la_gate_drop_passed (la_Gate_undispatched, frontier_pos);
-      for (LA_GATE_POSITIONS &heap : la_Gate_unfinished)
+      if (la_Gate_routing)
 	{
-	  la_gate_drop_passed (heap, frontier_pos);
+	  std::int64_t frontier_pos = la_gate_lsa_to_int (&la_Gate_frontier);
+
+	  la_gate_drop_passed (la_Gate_undispatched, frontier_pos);
+	  for (LA_GATE_POSITIONS &heap : la_Gate_unfinished)
+	    {
+	      la_gate_drop_passed (heap, frontier_pos);
+	    }
 	}
       la_Gate_completion_version++;
       LA_DEBUG_LOG (ARG_FILE_LINE, "ws_gate frontier advanced by %d -> %lld|%d (ring=%d)\n", advanced,
@@ -527,6 +543,8 @@ la_gate_order_find (const LOG_LSA *commit_lsa)
  *
  * Note: called by the coordinator only, like every other ring update. The position is added to the new owner
  *       before it is removed from the old one, so a failed allocation leaves the gate as it was.
+ *       Without routing (la_gate_init) it records nothing: one worker takes every unit in commit order, so
+ *       no later unit follows this one to its worker.
  */
 int
 la_gate_set_owner (const LOG_LSA *commit_lsa, int worker)
@@ -535,6 +553,11 @@ la_gate_set_owner (const LOG_LSA *commit_lsa, int worker)
 
   assert (commit_lsa != NULL && !LSA_ISNULL (commit_lsa));
   assert (worker >= 0);
+
+  if (!la_Gate_routing)
+    {
+      return NO_ERROR;
+    }
 
   entry = la_gate_order_find (commit_lsa);
   if (entry == NULL)
@@ -598,6 +621,7 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
   bool undispatched = false;
 
   assert (dependency_lsa != NULL && worker != NULL && wait_reason != NULL);
+  assert (la_Gate_routing);
 
   *worker = -1;
   *wait_reason = 0;

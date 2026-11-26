@@ -68,7 +68,7 @@ test_reset (const LOG_LSA *restart_lsa)
 {
   la_pending_clear ();
   la_pending_reset ();
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (restart_lsa);
 }
 

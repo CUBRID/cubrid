@@ -180,7 +180,8 @@ la_coordinator_initialize (const LA_COORDINATOR_CONFIG *config)
       return error;
     }
 
-  error = la_gate_init (config->commit_order_capacity);
+  /* one worker takes every task in commit order: no task is parked or routed (la_coordinator_submit_task) */
+  error = la_gate_init (config->commit_order_capacity, config->worker_count > 1);
   if (error != NO_ERROR)
     {
       return error;

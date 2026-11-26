@@ -34,7 +34,7 @@ TEST_CASE ("gate passes a task without dependency and holds others until the fro
   LOG_LSA l10 = test_lsa (10);
   LOG_LSA frontier;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   REQUIRE_FALSE (la_gate_get_frontier (&frontier));
   REQUIRE (la_gate_is_satisfied (&nul));
   REQUIRE_FALSE (la_gate_is_satisfied (&l10));
@@ -45,7 +45,7 @@ TEST_CASE ("gate starts the frontier at the restart point and keeps it", "[log_a
   LOG_LSA l10 = test_lsa (10), l9 = test_lsa (9), l11 = test_lsa (11), l50 = test_lsa (50);
   LOG_LSA frontier;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_get_frontier (&frontier));
   REQUIRE (LSA_EQ (&frontier, &l10));
@@ -64,7 +64,7 @@ TEST_CASE ("gate advances the frontier only over a gap-free prefix of completed 
   LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30), l40 = test_lsa (40);
   LOG_LSA frontier, tail;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
@@ -89,12 +89,49 @@ TEST_CASE ("gate advances the frontier only over a gap-free prefix of completed 
   REQUIRE_FALSE (la_gate_get_order_tail (&tail));
 }
 
+TEST_CASE ("gate without routing keeps the ring, the frontier and the completion count for one worker",
+	   "[log_applier_gate]")
+{
+  LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30), l40 = test_lsa (40);
+  LOG_LSA frontier;
+  UINT64 completions;
+
+  REQUIRE (la_gate_init (8, false) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
+  REQUIRE (la_gate_order_get_count () == 3);
+  REQUIRE (la_gate_set_owner (&l20, 0) == NO_ERROR);
+
+  /* a later result first: the frontier still waits for the earlier one */
+  completions = la_gate_get_completion_version ();
+  la_gate_mark_completed (&l30);
+  REQUIRE (la_gate_get_completion_version () != completions);
+  la_gate_advance_frontier ();
+  REQUIRE (la_gate_get_frontier (&frontier));
+  REQUIRE (LSA_EQ (&frontier, &l10));
+
+  la_gate_mark_completed (&l20);
+  la_gate_mark_completed (&l40);
+  la_gate_advance_frontier ();
+  REQUIRE (la_gate_get_frontier (&frontier));
+  REQUIRE (LSA_EQ (&frontier, &l40));
+  REQUIRE (la_gate_order_get_count () == 0);
+
+  /* the next init with routing keeps the owners again */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_set_owner (&l20, 0) == NO_ERROR);
+}
+
 TEST_CASE ("gate does not pass a dependency that finished above the frontier", "[log_applier_gate]")
 {
   LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30);
 
   /* the master reduces all conflicting predecessors to their maximum LSA, so l30 also stands for l20 */
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
@@ -113,7 +150,7 @@ TEST_CASE ("gate ignores completion of a commit not on the ring", "[log_applier_
   LOG_LSA l10 = test_lsa (10), l5 = test_lsa (5), l20 = test_lsa (20), l25 = test_lsa (25);
   LOG_LSA frontier;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
 
@@ -138,7 +175,7 @@ TEST_CASE ("gate passes the first commit after a master restart whose dependency
   LOG_LSA dependency_lsa = r;
   LOG_LSA frontier;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&p);
   REQUIRE (la_gate_bound_dependency (&dependency_lsa));
   REQUIRE (LSA_EQ (&dependency_lsa, &p));
@@ -160,7 +197,7 @@ TEST_CASE ("gate lowers a restart-floor dependency_lsa to the latest commit on t
   LOG_LSA c1 = test_lsa (106, 200);
   LOG_LSA dependency_lsa = r;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&start);
   REQUIRE (la_gate_order_push (&x) == NO_ERROR);
   REQUIRE (la_gate_order_push (&p) == NO_ERROR);
@@ -187,7 +224,7 @@ TEST_CASE ("gate keeps a dependency_lsa that is a commit already read", "[log_ap
   LOG_LSA frontier_dependency_lsa = start;
   LOG_LSA null_dependency_lsa = test_null_lsa ();
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&start);
   REQUIRE (la_gate_order_push (&x) == NO_ERROR);
   REQUIRE (la_gate_order_push (&p) == NO_ERROR);
@@ -208,7 +245,7 @@ TEST_CASE ("gate leaves dependency_lsa as is before anything is read", "[log_app
   LOG_LSA r = test_lsa (105);
   LOG_LSA dependency_lsa = r;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   REQUIRE_FALSE (la_gate_bound_dependency (&dependency_lsa));
   REQUIRE (LSA_EQ (&dependency_lsa, &r));
 }
@@ -217,7 +254,7 @@ TEST_CASE ("gate refuses a commit beyond the ring capacity", "[log_applier_gate]
 {
   LOG_LSA l1 = test_lsa (1), l2 = test_lsa (2), l3 = test_lsa (3);
 
-  REQUIRE (la_gate_init (2) == NO_ERROR);
+  REQUIRE (la_gate_init (2, true) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l1) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l2) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l3) == ER_FAILED);
@@ -229,7 +266,7 @@ TEST_CASE ("gate init clears the frontier and the ring left by a previous run", 
   LOG_LSA frontier;
 
   /* a previous run in the same process left a frontier past its restart point and an unfinished commit */
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   la_gate_mark_completed (&l20);
@@ -237,7 +274,7 @@ TEST_CASE ("gate init clears the frontier and the ring left by a previous run", 
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
 
   /* the next run restarts from an older committed_lsa: it must start there, not at the old frontier */
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   REQUIRE_FALSE (la_gate_get_frontier (&frontier));
   REQUIRE (la_gate_order_get_count () == 0);
   la_gate_set_initial_frontier (&l15);
@@ -252,7 +289,7 @@ TEST_CASE ("gate routes a unit to any worker once every unit through its depende
   LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30), nul = test_null_lsa ();
   int worker, wait_reason;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_route (&nul, &worker, &wait_reason) == LA_GATE_ROUTE_ANY);
   REQUIRE (la_gate_route (&l10, &worker, &wait_reason) == LA_GATE_ROUTE_ANY);
@@ -275,7 +312,7 @@ TEST_CASE ("gate routes a unit to the one worker that holds every unfinished uni
   int worker, wait_reason;
   UINT64 dispatch_version;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
@@ -306,7 +343,7 @@ TEST_CASE ("gate holds a unit whose unfinished predecessors are on several worke
   int worker, wait_reason;
   UINT64 completion_version;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
@@ -341,7 +378,7 @@ TEST_CASE ("gate follows a unit to its new worker and forgets the old one", "[lo
   LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30);
   int worker = -1, reason = -1;
 
-  REQUIRE (la_gate_init (8) == NO_ERROR);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
