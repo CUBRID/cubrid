@@ -113,6 +113,9 @@ static int la_Coordinator_route_full_worker = -1;
 /* how long the coordinator waits at a time for the pending list to shrink before it looks again */
 #define LA_COORDINATOR_PENDING_WAIT_MSEC 2
 
+/* commit_lsa of the last submitted task; the next one carries it as prev_unit_lsa */
+static LOG_LSA la_Coordinator_last_submitted_lsa = LSA_INITIALIZER;
+
 /* results la_coordinator_collect_results takes under one lock of the result queue */
 #define LA_COORDINATOR_COLLECT_BATCH 64
 
@@ -176,6 +179,7 @@ la_coordinator_initialize (const LA_COORDINATOR_CONFIG *config)
   la_Coordinator_queued_count = 0;
   la_Coordinator_requested_completion = UINT64_MAX;
   la_Coordinator_requested_queued = UINT64_MAX;
+  LSA_SET_NULL (&la_Coordinator_last_submitted_lsa);
   la_Coordinator_pending_room_workers = 0;
 
   error = la_result_queue_init (config->commit_order_capacity);
@@ -1119,6 +1123,9 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
     {
       return error;
     }
+
+  LSA_COPY (&task->prev_unit_lsa, &la_Coordinator_last_submitted_lsa);
+  LSA_COPY (&la_Coordinator_last_submitted_lsa, &task->commit_lsa);
 
   if (commit_order)
     {
