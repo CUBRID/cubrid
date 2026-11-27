@@ -11606,8 +11606,9 @@ pgbuf_remove_private_from_aout_list (const int lru_idx)
 /*
  * pgbuf_bcb_flush_with_wal () - write a buffer page to disk.
  *
- * return                    : error code. on error, the bcb is locked, no longer flushing, dirty again if it was dirty
- *                             and the threads waiting for the flush are woken up.
+ * return                    : error code. on an error after the bcb is marked as flushing, the bcb is locked, no longer
+ *                             flushing, dirty again if it was dirty and the threads waiting for the flush are woken up.
+ *                             on a page vpid check error, it returns before the bcb is changed.
  * thread_p (in)             : thread entry
  * bufptr (in)               : bcb
  * is_page_flush_thread (in) : true if caller is page flush thread. false otherwise.
