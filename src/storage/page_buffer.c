@@ -1157,6 +1157,16 @@ STATIC_INLINE PGBUF_BCB *pgbuf_search_hash_chain (THREAD_ENTRY * thread_p, PGBUF
 						  const VPID * vpid) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE PAGE_PTR pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode)
   __attribute__ ((ALWAYS_INLINE));
+#if !defined(NDEBUG)
+static PAGE_PTR pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+				    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition,
+				    bool * avoid_dealloc_kept, const char *caller_file, int caller_line,
+				    const char *caller_func);
+#else /* NDEBUG */
+static PAGE_PTR pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+				    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition,
+				    bool * avoid_dealloc_kept);
+#endif /* NDEBUG */
 STATIC_INLINE PGBUF_BCB *pgbuf_search_hash_chain_no_bcb_lock (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_anchor,
 							      const VPID * vpid) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool pgbuf_lockfree_unfix_ro (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr)
@@ -2263,10 +2273,38 @@ pgbuf_monitor_sum_pg_unfix (bool reset)
 PAGE_PTR
 pgbuf_fix_debug (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode, PGBUF_LATCH_MODE request_mode,
 		 PGBUF_LATCH_CONDITION condition, const char *caller_file, int caller_line, const char *caller_func)
+{
+  return pgbuf_fix_internal (thread_p, vpid, fetch_mode, request_mode, condition, NULL, caller_file, caller_line,
+			     caller_func);
+}
 #else /* NDEBUG */
 PAGE_PTR
 pgbuf_fix_release (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
 		   PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition)
+{
+  return pgbuf_fix_internal (thread_p, vpid, fetch_mode, request_mode, condition, NULL);
+}
+#endif /* NDEBUG */
+
+/*
+ * pgbuf_fix_internal () - body of pgbuf_fix
+ *   return: Pointer to the page or NULL
+ *   vpid(in): Complete Page identifier
+ *   fetch_mode(in): Page fetch mode.
+ *   request_mode(in): Page latch mode.
+ *   condition(in): Page latch condition.
+ *   avoid_dealloc_kept(out): if not NULL, receives whether this call leaves a dealloc protection registered for
+ *                            the caller to release. Always false for now.
+ */
+#if !defined(NDEBUG)
+static PAGE_PTR
+pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+		    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition, bool * avoid_dealloc_kept,
+		    const char *caller_file, int caller_line, const char *caller_func)
+#else /* NDEBUG */
+static PAGE_PTR
+pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+		    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition, bool * avoid_dealloc_kept)
 #endif				/* NDEBUG */
 {
   PGBUF_BUFFER_HASH *hash_anchor;
@@ -2287,6 +2325,11 @@ pgbuf_fix_release (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE f
   PGBUF_FIX_PERF perf;
   bool is_trace_only;
   bool maybe_deallocated;
+
+  if (avoid_dealloc_kept != NULL)
+    {
+      *avoid_dealloc_kept = false;
+    }
 
   perf.perf_page_found = PERF_PAGE_MODE_OLD_IN_BUFFER;
 
