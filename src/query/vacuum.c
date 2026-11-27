@@ -3703,14 +3703,16 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	}
 
 #if !defined (NDEBUG)
-      /* RVOOS_NOTIFY_VACUUM carries the MVCCID of an UPDATE that committed before the postpone logged it, so it may
+      /* LOG_IS_EXPLICIT_MVCCID_NOTIFY records carry the MVCCID of a transaction that committed before the postpone
+       * logged it (RVOOS_NOTIFY_VACUUM: an UPDATE; RVES_NOTIFY_VACUUM_COMMITTED: a LOB file delete), so it may
        * precede the block's oldest visible MVCCID (prior_update_header_mvcc_info does not lower the oldest to it).
        * The dropped-file check above still finds the heap dropped for it: the dropped-file MVCCID is mvcc_next_id at
        * the drop, which follows the UPDATE's MVCCID, and dropped-file entries are cleaned up only in SA_MODE after
        * every block is vacuumed. */
       if (MVCC_ID_FOLLOW_OR_EQUAL (mvccid, threshold_mvccid)
 	  || (MVCC_ID_PRECEDES (mvccid, data->oldest_visible_mvccid)
-	      && log_record_data.rcvindex != RVOOS_NOTIFY_VACUUM) || MVCC_ID_PRECEDES (data->newest_mvccid, mvccid))
+	      && !LOG_IS_EXPLICIT_MVCCID_NOTIFY (log_record_data.rcvindex))
+	  || MVCC_ID_PRECEDES (data->newest_mvccid, mvccid))
 	{
 	  /* threshold_mvccid or mvccid or block data may be invalid */
 	  assert (0);
@@ -3855,9 +3857,11 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	      /* Release should not stop. Continue. */
 	    }
 	}
-      else if (log_record_data.rcvindex == RVES_NOTIFY_VACUUM)
+      else if (LOG_IS_ES_NOTIFY_VACUUM (log_record_data.rcvindex))
 	{
-	  /* A lob file must be deleted */
+	  /* A lob file must be deleted. The record must be on disk first: a crash that loses it would also lose the
+	   * commit of the deleter before it, and restart recovery would bring back a row pointing to the file. */
+	  logpb_flush_log_for_wal (thread_p, &rcv_lsa);
 	  (void) or_unpack_string (undo_data, &es_uri);
 	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
 	  if (es_delete_file (es_uri) != NO_ERROR)
@@ -4423,7 +4427,7 @@ vacuum_process_log_record (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, LOG_
     }
 
   /* We are here because the file that will be vacuumed is not dropped. */
-  if (!LOG_IS_MVCC_BTREE_OPERATION (log_record_data->rcvindex) && log_record_data->rcvindex != RVES_NOTIFY_VACUUM
+  if (!LOG_IS_MVCC_BTREE_OPERATION (log_record_data->rcvindex) && !LOG_IS_ES_NOTIFY_VACUUM (log_record_data->rcvindex)
       && log_record_data->rcvindex != RVOOS_NOTIFY_VACUUM)
     {
       /* No need to unpack undo data */
@@ -6059,7 +6063,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 	   * (see vacuum_process_log_block), so it does not lower the oldest. When it is the first record seen, the
 	   * oldest starts at the oldest of the last saved entry if that is newer. The run-time oldest of this block was
 	   * not older than that entry's, so the entries stay ordered and the oldest does not pass its run-time value. */
-	  if (dummy_log_data.rcvindex == RVOOS_NOTIFY_VACUUM)
+	  if (LOG_IS_EXPLICIT_MVCCID_NOTIFY (dummy_log_data.rcvindex))
 	    {
 	      if (data.oldest_visible_mvccid == MVCCID_NULL)
 		{
@@ -8412,6 +8416,137 @@ vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri)
 }
 #endif /* SERVER_MODE */
 
+/* Size of an RVES_DELETE_POSTPONE payload: the deleter's MVCCID, then the packed file URI. */
+#define ES_DELETE_POSTPONE_BUFFER_SIZE \
+  (INT_ALIGNMENT +	/* Aligning buffer start */	      \
+   OR_MVCCID_SIZE +	/* MVCCID of the deleter */	      \
+   OR_INT_SIZE +	/* String length */		      \
+   ES_MAX_URI_LEN +	/* URI string */		      \
+   INT_ALIGNMENT)		/* Alignment of packed string */
+
+/*
+ * vacuum_log_es_delete_postpone () - postpone the delete of a LOB file that a committed transaction made
+ *
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   uri(in): the file
+ *
+ * A row version of another transaction can still point to the file: until this transaction commits on disk (a crash
+ * rolls the delete back), and while a snapshot older than this transaction can see that version. So the commit
+ * does not delete the file. Its postpone (vacuum_rv_es_delete_on_postpone) notifies vacuum after the commit record.
+ */
+int
+vacuum_log_es_delete_postpone (THREAD_ENTRY * thread_p, const char *uri)
+{
+  char data_buf[ES_DELETE_POSTPONE_BUFFER_SIZE];
+  char *data = PTR_ALIGN (data_buf, INT_ALIGNMENT);
+  char *ptr;
+  MVCCID mvccid = MVCCID_NULL;
+  int length;
+
+#if defined (SERVER_MODE)
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  /* not logtb_get_current_mvccid: it assigns a new MVCCID to a transaction without one */
+  mvccid = (tdes != NULL) ? tdes->mvccinfo.id : MVCCID_NULL;
+  if (!MVCCID_IS_VALID (mvccid))
+    {
+      assert_release (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+#endif /* SERVER_MODE */
+
+  length = OR_MVCCID_SIZE + or_packed_string_length (uri, NULL);
+  assert (length <= (int) (ES_DELETE_POSTPONE_BUFFER_SIZE - INT_ALIGNMENT));
+
+  ptr = or_pack_mvccid (data, mvccid);
+  (void) or_pack_string (ptr, uri);
+
+  LOG_DATA_ADDR addr (NULL, NULL, -1);
+  return log_append_postpone (thread_p, RVES_DELETE_POSTPONE, &addr, length, data);
+}
+
+/*
+ * vacuum_rv_es_delete_on_postpone () - notify vacuum of a LOB file a committed transaction deleted
+ *   (RVES_DELETE_POSTPONE)
+ *
+ *   return: NO_ERROR
+ *   thread_p(in): thread entry
+ *   rcv(in): the payload of vacuum_log_es_delete_postpone
+ *
+ * SERVER_MODE: appends RVES_NOTIFY_VACUUM_COMMITTED under the deleter's MVCCID; vacuum deletes the file once the
+ * MVCCID precedes every snapshot. A rerun after a crash may append a second notification; the second delete finds no
+ * file. SA_MODE: no other transaction runs, so the file is deleted once the commit is on disk.
+ * A failure leaves the file (a leak), never a row pointing to a deleted file.
+ */
+int
+vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  MVCCID mvccid = MVCCID_NULL;
+  char *uri_data;
+  int uri_length;
+  int error_code = NO_ERROR;
+
+  if (rcv->data == NULL || rcv->length <= OR_MVCCID_SIZE)
+    {
+      assert_release (false);
+      er_log_debug (ARG_FILE_LINE, "vacuum_rv_es_delete_on_postpone: malformed payload, length %d", rcv->length);
+      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+      return NO_ERROR;
+    }
+
+  uri_data = or_unpack_mvccid ((char *) rcv->data, &mvccid);
+  uri_length = rcv->length - OR_MVCCID_SIZE;
+
+#if defined (SERVER_MODE)
+  if (MVCCID_IS_VALID (mvccid))
+    {
+      LOG_DATA_ADDR addr (NULL, NULL, -1);
+
+      /* This is not actually ever undone, but vacuum will process undo data of log entry. */
+      error_code = log_append_mvcc_undo_data_with_mvccid (thread_p, RVES_NOTIFY_VACUUM_COMMITTED, &addr, uri_length,
+							  uri_data, mvccid);
+    }
+  else
+    {
+      assert_release (false);
+      error_code = ER_FAILED;
+    }
+  if (error_code != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE, "vacuum_rv_es_delete_on_postpone: cannot notify vacuum, error %d", error_code);
+      er_clear ();
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+    }
+#else /* !SERVER_MODE */
+  {
+    char *es_uri = NULL;
+    LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+    /* Like RCV_IS_POSTPONE_NOT_UNDOABLE, but only here: no log covers the delete, so the commit goes to disk first. */
+    if (tdes != NULL && !LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa))
+      {
+	logpb_flush_log_for_wal (thread_p, &tdes->rcv.tran_start_postpone_lsa);
+      }
+    (void) or_unpack_string (uri_data, &es_uri);
+    if (es_uri != NULL)
+      {
+	if (es_delete_file (es_uri) != NO_ERROR)
+	  {
+	    er_clear ();
+	  }
+	db_private_free_and_init (thread_p, es_uri);
+      }
+    /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+    log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+  }
+#endif /* !SERVER_MODE */
+
+  return NO_ERROR;
+}
+
 //
 // vacuum_check_shutdown_interruption () - check error occurs due to shutdown interrupting
 //
@@ -8613,8 +8748,9 @@ vacuum_data_entry::vacuum_data_entry (const log_lsa &lsa, MVCCID oldest, MVCCID 
   assert (!lsa.is_null ());
   assert (MVCCID_IS_VALID (oldest));
   assert (MVCCID_IS_VALID (newest));
-  /* No oldest <= newest check: a block that holds only RVOOS_NOTIFY_VACUUM records has the MVCCIDs of transactions
-   * that had committed before the block started (see prior_update_header_mvcc_info). Vacuum decides on newest. */
+  /* No oldest <= newest check: a block that holds only LOG_IS_EXPLICIT_MVCCID_NOTIFY records has the MVCCIDs of
+   * transactions that had committed before the block started (see prior_update_header_mvcc_info). Vacuum decides on
+   * newest. */
   blockid = vacuum_get_log_blockid (start_lsa.pageid);
 }
 
