@@ -284,6 +284,7 @@ typedef struct logpb_restore_log_scan LOGPB_RESTORE_LOG_SCAN;
 struct logpb_restore_log_scan
 {
   INT64 db_creation;		/* creation time of the database, in the active log header */
+  LOG_LSA eof_lsa;		/* the end of the log in the header; behind the log after a crash */
   LOG_PAGEID fpageid;		/* logical page at physical page 1 of the active log */
   LOG_PAGEID nxarv_pageid;	/* the first page that is not archived */
   DKNPAGES npages;		/* pages of the active log, the header page apart */
@@ -9446,8 +9447,15 @@ logpb_restore_check_no_logging_index (THREAD_ENTRY * thread_p, const char *db_fu
   /* what fails here is not an error of the restore; an error set before stays */
   er_stack_push ();
 
+  scan.db_creation = 0;
+  LSA_SET_NULL (&scan.eof_lsa);
+  scan.fpageid = NULL_PAGEID;
+  scan.nxarv_pageid = NULL_PAGEID;
+  scan.npages = 0;
+  scan.nxarv_num = 0;
   scan.page = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
   scan.arv_vdes = NULL_VOLDES;
+  scan.arv_file_npages = 0;
 
   /* a read past the end of the file sets a fatal error, which goes to the error log at once: the size first */
   active_file_npages = fileio_get_number_of_volume_pages (log_Gl.append.vdes, LOG_PAGESIZE);
@@ -9460,6 +9468,7 @@ logpb_restore_check_no_logging_index (THREAD_ENTRY * thread_p, const char *db_fu
     }
   hdr = (const LOG_HEADER *) scan.page->area;
   scan.db_creation = hdr->db_creation;
+  scan.eof_lsa = hdr->eof_lsa;
   scan.fpageid = hdr->fpageid;
   scan.nxarv_pageid = hdr->nxarv_pageid;
   scan.npages = hdr->npages;
@@ -9512,6 +9521,23 @@ logpb_restore_check_no_logging_index (THREAD_ENTRY * thread_p, const char *db_fu
 	{
 	  /* not a log record */
 	  break;
+	}
+
+      /* media recovery resets the log before a record that it takes as broken (log_is_page_of_record_broken ()): its
+       * forward address does not go forward, or goes past the end of the log in the header, which a crash leaves
+       * behind the log; or the last page of the record cannot be read */
+      if (!LSA_ISNULL (&rec.forw_lsa))
+	{
+	  if (LSA_GE (&lsa, &rec.forw_lsa) || (!LSA_ISNULL (&scan.eof_lsa) && LSA_GT (&rec.forw_lsa, &scan.eof_lsa)))
+	    {
+	      break;
+	    }
+	  if (rec.forw_lsa.pageid != lsa.pageid
+	      && (rec.forw_lsa.offset != 0 || rec.forw_lsa.pageid > lsa.pageid + 1)
+	      && !logpb_restore_scan_fetch_page (thread_p, &scan, rec.forw_lsa.pageid))
+	    {
+	      break;
+	    }
 	}
 
       switch (rec.type)
@@ -9634,17 +9660,15 @@ logpb_restore_check_no_logging_index (THREAD_ENTRY * thread_p, const char *db_fu
 
       /* the next record. In an archive page a null forward address is not the end of the log either: the record was
        * not complete when its page was archived. Media recovery goes on at the next page (log_recovery_analysis ()),
-       * whose header tells where its first record starts. Stop at the end of the log, and where the log does not go
-       * forward */
-      if (LSA_ISNULL (&rec.forw_lsa) && lsa.pageid < scan.nxarv_pageid)
+       * whose header tells where its first record starts */
+      if (LSA_ISNULL (&rec.forw_lsa))
 	{
-	  lsa.pageid++;
-	  lsa.offset = NULL_OFFSET;
-	  continue;
-	}
-      if (LSA_ISNULL (&rec.forw_lsa) || rec.forw_lsa.pageid < lsa.pageid
-	  || (rec.forw_lsa.pageid == lsa.pageid && rec.forw_lsa.offset <= lsa.offset))
-	{
+	  if (lsa.pageid < scan.nxarv_pageid)
+	    {
+	      lsa.pageid++;
+	      lsa.offset = NULL_OFFSET;
+	      continue;
+	    }
 	  break;
 	}
       lsa = rec.forw_lsa;

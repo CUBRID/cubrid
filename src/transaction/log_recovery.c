@@ -3537,8 +3537,8 @@ log_recovery_refuse_no_logging_index_replay (THREAD_ENTRY * thread_p, const LOG_
   if (catmsg == NULL)
     {
       catmsg = (char *) "This backup and log chain contains a no-logging index build (loaddb) and cannot be "
-	"replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a "
-	"time before it.";
+	"replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it "
+	"(-d).";
     }
 
   if (lsa != NULL && !LSA_ISNULL (lsa))
