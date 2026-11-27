@@ -57,6 +57,10 @@ struct la_task
 				 * SYSOP_END; parallel dispatch waits until frontier reaches this LSA.
 				 * NULL = no dependency */
 
+  UINT64 commit_request_seq;	/* la_task_queue_get_commit_request_seq when the task entered its worker's queue; a
+				 * commit request made after that counts for the batch the task opens, however late
+				 * the worker takes the task */
+
   /* Monotonic timestamps used only for parallel-apply statistics. */
   UINT64 created_ns;		/* coordinator assembled the task */
   UINT64 pending_begin_ns;	/* dependency wait began; 0 when the task never waited for its dependency */

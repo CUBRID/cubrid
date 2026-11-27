@@ -55,6 +55,8 @@ test_task (int tranid, LOG_LSA commit_lsa, LOG_LSA dependency_lsa)
   task.commit_lsa = commit_lsa;
   task.dependency_lsa = dependency_lsa;
   task.has_items = true;
+  /* as the coordinator stamps it when it queues the task: commit requests made by earlier tests do not count */
+  task.commit_request_seq = la_task_queue_get_commit_request_seq ();
   return task;
 }
 

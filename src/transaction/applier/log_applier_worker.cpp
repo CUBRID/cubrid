@@ -470,6 +470,10 @@ struct la_worker_batch
   LA_RESULT *results;		/* LA_WORKER_CONFIG.batch_max_tasks slots, in the order the tasks were taken */
   int count;
   UINT64 begin_ns;		/* when the first of them was applied */
+  UINT64 commit_request_seq;	/* the commit requests made up to this number are answered for this batch: when its
+				 * first task entered the queue, or the worker's last commit if that is later */
+  UINT64 answered_request_seq;	/* la_task_queue_get_commit_request_seq when the worker's last commit began; that
+				 * commit answered every request made up to then */
 };
 
 /*
@@ -542,6 +546,8 @@ la_worker_commit_and_report (LA_APPLY_WORKER_CONTEXT *context, LA_WORKER_BATCH *
 
   *queue_closed = false;
 
+  /* this commit answers every commit request made so far (see LA_WORKER_BATCH.answered_request_seq) */
+  batch->answered_request_seq = la_task_queue_get_commit_request_seq ();
   commit_begin_ns = la_monotonic_now_ns ();
   error = la_Worker_config.commit_batch (context, batch->count, worker_applied_item_count,
 					 &batch->results[batch->count - 1].stats);
@@ -616,6 +622,8 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
     }
   batch.count = 0;
   batch.begin_ns = 0;
+  batch.commit_request_seq = 0;
+  batch.answered_request_seq = 0;
   taken_count = 0;
   taken_next = 0;
   /* clock readings shared by the tasks taken together: when they were taken, and where the next one starts (the end
@@ -638,7 +646,9 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 	    {
 	      /* read before the hold is decided, so a wakeup sent after the decision ends the hold */
 	      UINT64 wake_seq = la_task_queue_get_wake_seq ();
-	      UINT64 hold_nsec = la_worker_empty_hold_nsec (&batch);
+	      /* the coordinator waits for commits: do not hold the transaction once the queue is empty */
+	      bool commit_requested = (la_task_queue_get_commit_request_seq () != batch.commit_request_seq);
+	      UINT64 hold_nsec = commit_requested ? 0 : la_worker_empty_hold_nsec (&batch);
 
 	      if (la_task_queue_pop_many (taken, LA_WORKER_TAKE_MAX_TASKS, &taken_count, context->worker_idx, false,
 				      hold_nsec, wake_seq) != NO_ERROR)
@@ -648,13 +658,13 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 
 	      if (taken_count == 0)
 		{
-		  if (la_monotonic_now_ns () < la_worker_batch_deadline_ns (&batch))
+		  if (!commit_requested && la_monotonic_now_ns () < la_worker_batch_deadline_ns (&batch))
 		    {
-		      /* woken by a shorter commit interval before its deadline: hold again until the new one */
+		      /* woken before its deadline by a shorter commit interval or a commit request: decide again */
 		      continue;
 		    }
 
-		  /* nothing came during the interval: commit rather than hold their locks */
+		  /* nothing came during the interval, or the coordinator asked: commit rather than hold their locks */
 		  error = la_worker_commit_and_report (context, &batch, *worker_applied_item_count, &queue_closed);
 		  next_begin_ns = 0;
 		  if (error != NO_ERROR || queue_closed)
@@ -764,6 +774,12 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
       if (batch.count == 0)
 	{
 	  batch.begin_ns = result->apply_begin_ns;
+	  /* The request number when the task was queued, not now. The coordinator asks for commits as soon as it
+	   * parks a task behind ones it has just queued, often before a worker takes them; read now, that request
+	   * would count as already answered, and the batch would stay open to the end of the commit interval. A
+	   * request the worker's last commit answered does not count again: tasks queued before it would otherwise
+	   * each open a batch that is committed after one task. */
+	  batch.commit_request_seq = MAX (task->commit_request_seq, batch.answered_request_seq);
 	}
       batch.count++;
 
@@ -784,8 +800,13 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 	  limit_noted = true;
 	}
 
+      /* A commit request is honoured here as well, not only on an empty queue. The coordinator asks when it cannot go
+       * on without the workers' commits, for example when parked tasks wait for units on several workers. A worker
+       * with tasks still queued did not reach the empty-queue check, so it committed only at the end of its commit
+       * interval, and the parked tasks waited that long. */
       if (task->has_statement || batch.count >= la_Worker_config.batch_max_tasks
-	  || la_monotonic_now_ns () >= la_worker_batch_deadline_ns (&batch))
+	  || la_monotonic_now_ns () >= la_worker_batch_deadline_ns (&batch)
+	  || la_task_queue_get_commit_request_seq () != batch.commit_request_seq)
 	{
 	  error = la_worker_commit_and_report (context, &batch, *worker_applied_item_count, &queue_closed);
 	  next_begin_ns = 0;
