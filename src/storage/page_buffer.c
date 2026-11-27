@@ -13711,12 +13711,9 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 #endif
       if (pgptr != NULL)
 	{
-	  if (has_dealloc_prevent_flag == true)
-	    {
-	      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
-	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
-	      has_dealloc_prevent_flag = false;
-	    }
+	  /* keep the dealloc protection: this page is unfixed again below to read its group id and is not protected by
+	   * a fix while this thread waits to latch the pages it held. it is released when the page is fixed back, or
+	   * at exit. */
 	  if (pgbuf_ordered_unfix_reused_page (thread_p, req_vpid, fetch_mode, &pgptr))
 	    {
 	      er_status_get_hfid = ER_PB_BAD_PAGEID;
