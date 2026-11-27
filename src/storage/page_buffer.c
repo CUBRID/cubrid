@@ -2294,7 +2294,8 @@ pgbuf_fix_release (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE f
  *   request_mode(in): Page latch mode.
  *   condition(in): Page latch condition.
  *   avoid_dealloc_kept(out): if not NULL, receives whether this call leaves a dealloc protection registered for
- *                            the caller to release. Always false for now.
+ *                            the caller to release. true only when a conditional latch of OLD_PAGE_PREVENT_DEALLOC
+ *                            failed on a page already in the buffer; any other registration is released here.
  */
 #if !defined(NDEBUG)
 static PAGE_PTR
@@ -2541,10 +2542,25 @@ try_again:
     {
       /* bufptr->mutex has been released, error was set in the function, */
 
+      if (avoid_dealloc_registered && !buf_lock_acquired && condition == PGBUF_CONDITIONAL_LATCH
+	  && avoid_dealloc_kept != NULL)
+	{
+	  /* the caller (pgbuf_ordered_fix) unfixes its pages and fixes this page again unconditionally. the
+	   * registration protects the page meanwhile and the caller releases it. */
+	  *avoid_dealloc_kept = true;
+	  avoid_dealloc_registered = false;
+	}
+
       if (buf_lock_acquired)
 	{
 	  /* hold bufptr->mutex again */
 	  PGBUF_BCB_LOCK (bufptr);
+
+	  if (avoid_dealloc_registered)
+	    {
+	      /* nobody else can fix the page before it is unlocked */
+	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+	    }
 
 	  /* bufptr->mutex will be released in the following function. */
 	  pgbuf_put_bcb_into_invalid_list (thread_p, bufptr);
@@ -2555,6 +2571,16 @@ try_again:
 	   * means hash_mutex must be held before unlocking page.
 	   */
 	  (void) pgbuf_unlock_page (thread_p, hash_anchor, vpid, true);
+	}
+      else if (avoid_dealloc_registered)
+	{
+	  /* the bcb mutex was released, so the bcb may have been victimized and loaded with another page. */
+	  PGBUF_BCB_LOCK (bufptr);
+	  if (VPID_EQ (&bufptr->vpid, vpid))
+	    {
+	      pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+	    }
+	  PGBUF_BCB_UNLOCK (bufptr);
 	}
 
       PGBUF_BCB_CHECK_MUTEX_LEAKS ();
@@ -13205,6 +13231,7 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
   int er_status_get_hfid = NO_ERROR;
   VPID req_page_groupid;
   bool has_dealloc_prevent_flag = false;
+  bool avoid_dealloc_kept = false;
   bool req_page_gone = false;
   PGBUF_LATCH_CONDITION latch_condition;
   PGBUF_BCB *bufptr = NULL;
@@ -13269,10 +13296,10 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 
 #if !defined(NDEBUG)
   ret_pgptr =
-    pgbuf_fix_debug (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, caller_file, caller_line,
-		     caller_func);
+    pgbuf_fix_internal (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, &avoid_dealloc_kept,
+			caller_file, caller_line, caller_func);
 #else
-  ret_pgptr = pgbuf_fix_release (thread_p, req_vpid, fetch_mode, request_mode, latch_condition);
+  ret_pgptr = pgbuf_fix_internal (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, &avoid_dealloc_kept);
 #endif
 
   if (ret_pgptr != NULL && pgbuf_ordered_unfix_reused_page (thread_p, req_vpid, fetch_mode, &ret_pgptr))
@@ -13375,9 +13402,11 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
       er_status = NO_ERROR;
     }
 
+  /* the failed fix left its dealloc protection registered only when it says so: a fix that failed before
+   * registering, or released its registration, leaves nothing to release here. */
+  has_dealloc_prevent_flag = avoid_dealloc_kept;
   if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
     {
-      has_dealloc_prevent_flag = true;
       fetch_mode = OLD_PAGE;
     }
 
