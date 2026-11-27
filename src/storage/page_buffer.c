@@ -2325,6 +2325,7 @@ pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE 
   PGBUF_FIX_PERF perf;
   bool is_trace_only;
   bool maybe_deallocated;
+  bool avoid_dealloc_registered = false;
 
   if (avoid_dealloc_kept != NULL)
     {
@@ -2522,6 +2523,7 @@ try_again:
   if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
     {
       pgbuf_bcb_register_avoid_deallocation (bufptr);
+      avoid_dealloc_registered = true;
     }
 
   /* At this place, the caller is holding bufptr->mutex */
@@ -2616,9 +2618,10 @@ fast_path:
     }
 #endif
 
-  if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
+  if (avoid_dealloc_registered)
     {
-      /* latch is obtained, no need for avoidance of dealloc */
+      /* latch is obtained, no need for avoidance of dealloc. release only what this call registered: a lock-free fix
+       * did not register anything, and the counter may hold the registration of another request. */
       pgbuf_bcb_unregister_avoid_deallocation (bufptr);
     }
 
