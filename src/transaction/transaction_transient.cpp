@@ -435,6 +435,15 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 	    {
 	      need_to_delete = true;
 	    }
+	  else if (savept_lsa != NULL && LSA_GE (&entry->top->savept_lsa, savept_lsa)
+		   && entry->top->state == LOB_TRANSIENT_DELETED)
+	    {
+	      /* The deletion of a committed file is rolled back, so the restored row points to the file again.
+	       * Forget the entry without deleting the file; otherwise the commit deletes the file of a live row. */
+	      RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+	      lob_locator_free (entry);
+	      continue;
+	    }
 	}
 
       /* remove from the locator tree */
