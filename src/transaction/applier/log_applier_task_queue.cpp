@@ -242,10 +242,11 @@ la_task_queue_get_queued (int worker)
  *   timeout_msec(in): longest wait
  *   has_room(out): true when the queue has room
  *
- * Note: with one worker the coordinator dispatches every task to it directly and waits here when its queue is
- *       full; the worker frees a slot each time it takes a task, whether or not it has committed the ones before.
- *       The wait is bounded because a worker that stops on an error never frees a slot again: the caller checks
- *       for shutdown and collects results between waits.
+ * Note: the coordinator waits here when the only worker a task can go to has a full queue: with one worker every
+ *       task goes to it, and with several a task that follows a chain on one worker can go only to that worker.
+ *       The worker frees a slot each time it takes a task, whether or not it has committed the ones before. The
+ *       wait is bounded because a worker that stops on an error never frees a slot again: the caller checks for
+ *       shutdown and collects results between waits.
  */
 int
 la_task_queue_wait_room (int worker, int timeout_msec, bool *has_room)

@@ -98,9 +98,20 @@ static UINT64 la_Coordinator_requested_queued = UINT64_MAX;
  * parked tasks waiting until the worker commits. */
 #define LA_COORDINATOR_ROOM_RESCAN_QUEUED LA_TASK_QUEUE_ROOM_WAKE_QUEUED
 
-/* how long the coordinator waits at a time for room in the only worker's queue before it checks for shutdown and
- * collects results */
+/* how long the coordinator waits at a time for room in a worker's queue before it checks for shutdown and collects
+ * results */
 #define LA_COORDINATOR_ROOM_WAIT_MSEC 100
+
+/* the worker the last la_coordinator_route call had to send its task to but found with a full queue; -1 otherwise */
+static int la_Coordinator_route_full_worker = -1;
+
+/* Most tasks the pending list holds before the coordinator stops reading the log. A chain whose head is parked
+ * parks every task after it, as each waits for the one before to be dispatched, and each pass over the list then
+ * walks them all. Holding more tasks than a worker's queue does not apply them sooner: they are released only as
+ * fast as the workers take them. */
+#define LA_COORDINATOR_PENDING_MAX LA_TASK_QUEUE_CAPACITY
+/* how long the coordinator waits at a time for the pending list to shrink before it looks again */
+#define LA_COORDINATOR_PENDING_WAIT_MSEC 2
 
 /* results la_coordinator_collect_results takes under one lock of the result queue */
 #define LA_COORDINATOR_COLLECT_BATCH 64
@@ -108,6 +119,7 @@ static UINT64 la_Coordinator_requested_queued = UINT64_MAX;
 static int la_coordinator_drain_ready (void);
 static void la_coordinator_request_commit (void);
 static int la_coordinator_wait_for_commit_order_slot (void);
+static int la_coordinator_wait_for_pending_room (void);
 static int la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int worker);
 static bool la_coordinator_route (const LA_TASK *task, int *worker);
 static bool la_coordinator_queue_has_room (int worker);
@@ -408,6 +420,49 @@ la_coordinator_wait_for_commit_order_slot (void)
 }
 
 /*
+ * la_coordinator_wait_for_pending_room - wait until the pending list holds fewer than LA_COORDINATOR_PENDING_MAX tasks
+ *
+ * return: NO_ERROR or an error code
+ *
+ * Note: the parked tasks wait only for units read before them (completions, dispatches or queue room), so they are
+ *       released without the tasks not read yet, and waiting here cannot stop them.
+ */
+static int
+la_coordinator_wait_for_pending_room (void)
+{
+  int error;
+
+  while (la_pending_get_count () >= LA_COORDINATOR_PENDING_MAX)
+    {
+      if (la_Coordinator_config.shutdown_requested (la_Coordinator_config.context))
+	{
+	  return ER_FAILED;
+	}
+
+      error = la_coordinator_collect_and_retire ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      error = la_coordinator_drain_ready ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      if (la_pending_get_count () >= LA_COORDINATOR_PENDING_MAX)
+	{
+	  /* a result means a completion; queue room comes without one, so the wait is short. A pass that leaves a
+	   * task waiting for units on several workers has asked them to commit (la_coordinator_drain_ready). */
+	  (void) la_result_queue_wait_for_result (LA_COORDINATOR_PENDING_WAIT_MSEC);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * la_coordinator_enqueue_task - record and enqueue one runnable task
  *
  * return: NO_ERROR or an error code
@@ -585,12 +640,14 @@ la_coordinator_route (const LA_TASK *task, int *worker)
   /* with one worker, la_coordinator_submit_task dispatches every task directly and nothing is parked */
   assert (la_Coordinator_config.worker_count > 1);
 
+  la_Coordinator_route_full_worker = -1;
   route = la_gate_route (&task->dependency_lsa, worker, &wait_reason);
   if (route == LA_GATE_ROUTE_WORKER)
     {
       if (!la_coordinator_queue_has_room (*worker))
 	{
 	  la_Coordinator_pending_room_workers |= LA_COORDINATOR_WORKER_BIT (*worker);
+	  la_Coordinator_route_full_worker = *worker;
 	  return false;
 	}
 
@@ -1120,9 +1177,69 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
 
   /* dispatch now when the dependency is satisfied or every unfinished predecessor is in one
    * worker's queue or open slave transaction */
-  if (la_coordinator_route (task, &worker))
+  for (;;)
     {
-      return la_coordinator_enqueue_task (task, LA_SCHED_DISPATCHED, worker);
+      bool has_room;
+
+      if (la_coordinator_route (task, &worker))
+	{
+	  return la_coordinator_enqueue_task (task, LA_SCHED_DISPATCHED, worker);
+	}
+
+      /* A task that can go only to a worker whose queue is full waits here for room, as with one worker, instead of
+       * being parked. That worker is already a full queue behind, so its pace bounds the apply anyway, and the
+       * other workers keep a queue of their own. Parked, a chain on one worker (one serial, one row) would fill the
+       * pending list with nearly every task read, and each pass over it would walk them all. */
+      if (la_Coordinator_route_full_worker < 0)
+	{
+	  if (la_pending_get_count () < LA_COORDINATOR_PENDING_MAX)
+	    {
+	      break;
+	    }
+
+	  /* The task is routed first and waits for room in the pending list only when it has to be parked: a task
+	   * that may go now is never held back by a full pending list. After the wait it is routed again before it
+	   * is parked. The wait runs passes over the parked tasks, and a pass first clears what the earlier routes
+	   * recorded (room bits, wait flags) and sets only those of the tasks already in the list. Parked on the
+	   * route from before the wait, the task would be left with nothing to rescan it, and the gap-free frontier
+	   * would stop at it while every later task is applied. */
+	  error = la_coordinator_wait_for_pending_room ();
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  continue;
+	}
+
+      error = la_task_queue_wait_room (la_Coordinator_route_full_worker, LA_COORDINATOR_ROOM_WAIT_MSEC, &has_room);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      if (has_room)
+	{
+	  /* route again: the predecessors may have completed meanwhile, which lets the task go to any worker */
+	  continue;
+	}
+
+      /* a worker that stopped on an error frees no slot: its result or the shutdown request ends the wait */
+      if (la_Coordinator_config.shutdown_requested (la_Coordinator_config.context))
+	{
+	  return ER_FAILED;
+	}
+
+      error = la_coordinator_collect_and_retire ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      error = la_coordinator_drain_ready ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   if (!dependency_ready)
