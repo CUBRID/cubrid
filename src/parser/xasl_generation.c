@@ -23724,6 +23724,13 @@ pt_plan_query_summary (PARSER_CONTEXT * parser, PT_NODE * select_node)
   /* qo_env_new () dumps no plan of a system generated statement */
   select_node->flag.is_system_generated_stmt = 1;
   plan = qo_optimize_query (parser, select_node);
+  if (plan == NULL && !pt_has_error (parser) && select_node->info.query.q.select.hint != PT_HINT_NONE)
+    {
+      /* retry ignoring only the join method hints that cannot be applied to their joins (CBRD-28089) */
+      PT_SELECT_INFO_SET_FLAG (select_node, PT_SELECT_INFO_LENIENT_JOIN_HINT);
+      plan = qo_optimize_query (parser, select_node);
+      PT_SELECT_INFO_CLEAR_FLAG (select_node, PT_SELECT_INFO_LENIENT_JOIN_HINT);
+    }
   select_node->flag.is_system_generated_stmt = save_system_generated_stmt;
   if (plan == NULL)
     {
