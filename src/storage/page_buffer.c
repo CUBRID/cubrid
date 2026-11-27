@@ -13301,6 +13301,9 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 #else
   ret_pgptr = pgbuf_fix_internal (thread_p, req_vpid, fetch_mode, request_mode, latch_condition, &avoid_dealloc_kept);
 #endif
+  /* the fix leaves its dealloc protection registered only when it says so (a failed conditional latch); from here on
+   * every exit releases it (see exit), and a successful refix of the requested page releases it earlier. */
+  has_dealloc_prevent_flag = avoid_dealloc_kept;
 
   if (ret_pgptr != NULL && pgbuf_ordered_unfix_reused_page (thread_p, req_vpid, fetch_mode, &ret_pgptr))
     {
@@ -13402,9 +13405,6 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
       er_status = NO_ERROR;
     }
 
-  /* the failed fix left its dealloc protection registered only when it says so: a fix that failed before
-   * registering, or released its registration, leaves nothing to release here. */
-  has_dealloc_prevent_flag = avoid_dealloc_kept;
   if (fetch_mode == OLD_PAGE_PREVENT_DEALLOC)
     {
       fetch_mode = OLD_PAGE;
@@ -14004,6 +14004,26 @@ exit:
       && VPID_EQ (&req_watcher->group_id, req_vpid))
     {
       req_watcher->curr_rank = PGBUF_ORDERED_HEAP_HDR;
+    }
+
+  if (has_dealloc_prevent_flag)
+    {
+      /* the requested page was not fixed back after the first fix kept its dealloc protection; release it. if the page
+       * was victimized meanwhile, the protection went away with the old bcb: the page is either not found, or found in
+       * a reloaded bcb whose count may belong to another fix. the second case is the same accepted risk as the release
+       * of the unfixed holders below (see pgbuf_bcb_unregister_avoid_deallocation). */
+      PGBUF_BUFFER_HASH *hash_anchor = &pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (req_vpid)];
+      bufptr = pgbuf_search_hash_chain (thread_p, hash_anchor, req_vpid);
+      if (bufptr == NULL)
+	{
+	  pthread_mutex_unlock (&hash_anchor->hash_mutex);
+	}
+      else
+	{
+	  pgbuf_bcb_unregister_avoid_deallocation (bufptr);
+	  PGBUF_BCB_UNLOCK (bufptr);
+	}
+      has_dealloc_prevent_flag = false;
     }
 
   for (i = 0; i < saved_pages_cnt; i++)
