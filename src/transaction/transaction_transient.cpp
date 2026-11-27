@@ -166,7 +166,7 @@ struct lob_locator_entry
 
 static void lob_locator_put_meta (const char *locator, std::string &meta_name);  // copy meta from locator
 static void lob_locator_free (lob_locator_entry *&entry);
-static void tx_lob_delete_committed_file (cubthread::entry *thread_p, log_tdes *tdes, const char *locator);
+static void tx_lob_delete_committed_file (cubthread::entry *thread_p, const char *locator);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
 /* RB_PROTOTYPE_STATIC declares red-black tree functions. see base/rb_tree.h */
 RB_PROTOTYPE_STATIC (lob_rb_root, lob_locator_entry, head, lob_locator_cmp);
@@ -375,24 +375,16 @@ lob_locator_free (lob_locator_entry *&entry)
  * tx_lob_delete_committed_file () - delete, at commit, a file that an earlier transaction committed
  *
  *   thread_p(in):
- *   tdes(in): the committing transaction
  *   locator(in): the file
  *
  * Rows of other transactions point to the file until this commit is on disk, and old snapshots see those rows, so
  * the file is deleted after both, by vacuum (SA_MODE: after the commit is on disk).
  */
 static void
-tx_lob_delete_committed_file (cubthread::entry *thread_p, log_tdes *tdes, const char *locator)
+tx_lob_delete_committed_file (cubthread::entry *thread_p, const char *locator)
 {
-#if defined (SERVER_MODE)
-  if (!LOG_ISTRAN_ACTIVE (tdes))
-    {
-      /* The commit is already on disk (the decision of a two-phase commit): no postpone runs after it. */
-      vacuum_notify_es_deleted (thread_p, locator);
-      return;
-    }
-#endif /* SERVER_MODE */
-
+  /* A transaction that is not active (the commit of a two-phase commit) runs the postpone at once; the notification
+   * then follows the decision already on disk. */
   if (vacuum_log_es_delete_postpone (thread_p, locator) != NO_ERROR)
     {
       /* Keep the file: a leak, never a row pointing to a deleted file. */
@@ -481,7 +473,7 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 	{
 	  if (at_commit && entry->top->state == LOB_TRANSIENT_DELETED)
 	    {
-	      tx_lob_delete_committed_file (thread_p, tdes, entry->top->locator);
+	      tx_lob_delete_committed_file (thread_p, entry->top->locator);
 	    }
 #if defined (SERVER_MODE)
 	  else if (at_commit && entry->top->state == LOB_PERMANENT_DELETED)

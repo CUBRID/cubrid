@@ -743,6 +743,11 @@ static void vacuum_dropped_files_set_next_page (THREAD_ENTRY * thread_p, VACUUM_
 						VPID * next_page);
 static int vacuum_get_first_page_dropped_files (THREAD_ENTRY * thread_p, VPID * first_page_vpid);
 static void vacuum_notify_all_workers_dropped_file (const VFID & vfid_dropped, MVCCID mvccid);
+#if defined (SERVER_MODE)
+static int vacuum_append_es_notify (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int length, const char *data,
+				    MVCCID mvccid);
+#endif /* SERVER_MODE */
+static void vacuum_es_delete_after_commit_on_disk (THREAD_ENTRY * thread_p, char *uri_data);
 
 static bool is_not_vacuumed_and_lost (THREAD_ENTRY * thread_p, MVCC_REC_HEADER * rec_header);
 static void print_not_vacuumed_to_log (OID * oid, OID * class_oid, MVCC_REC_HEADER * rec_header, int btree_node_type);
@@ -3859,9 +3864,13 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	}
       else if (LOG_IS_ES_NOTIFY_VACUUM (log_record_data.rcvindex))
 	{
-	  /* A lob file must be deleted. The record must be on disk first: a crash that loses it would also lose the
-	   * commit of the deleter before it, and restart recovery would bring back a row pointing to the file. */
-	  logpb_flush_log_for_wal (thread_p, &rcv_lsa);
+	  /* A lob file must be deleted. RVES_NOTIFY_VACUUM_COMMITTED follows the commit of its deleter, so it must be on
+	   * disk first: a crash that loses it would also lose that commit, and restart recovery would bring back a row
+	   * pointing to the file. RVES_NOTIFY_VACUUM precedes the commit, and vacuum sees it only after the commit. */
+	  if (log_record_data.rcvindex == RVES_NOTIFY_VACUUM_COMMITTED)
+	    {
+	      logpb_flush_log_for_wal (thread_p, &rcv_lsa);
+	    }
 	  (void) or_unpack_string (undo_data, &es_uri);
 	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
 	  if (es_delete_file (es_uri) != NO_ERROR)
@@ -8412,7 +8421,56 @@ vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri)
   (void) or_pack_string (data, uri);
 
   /* This is not actually ever undone, but vacuum will process undo data of log entry. */
-  log_append_undo_data (thread_p, RVES_NOTIFY_VACUUM, &addr, length, data);
+  (void) vacuum_append_es_notify (thread_p, RVES_NOTIFY_VACUUM, length, data, MVCCID_NULL);
+}
+
+/*
+ * vacuum_append_es_notify () - append a notification of a deleted LOB file for vacuum
+ *
+ *   return: error code
+ *   thread_p(in): thread entry
+ *   rcvindex(in): RVES_NOTIFY_VACUUM or RVES_NOTIFY_VACUUM_COMMITTED
+ *   length(in), data(in): the packed file URI
+ *   mvccid(in): the deleter's MVCCID for RVES_NOTIFY_VACUUM_COMMITTED
+ *
+ * A transaction that is not active (the commit of a two-phase commit) logs nothing outside a system operation
+ * (log_append_undo_data), so the notification is wrapped in one there; otherwise the file would leak.
+ */
+static int
+vacuum_append_es_notify (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int length, const char *data, MVCCID mvccid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  LOG_DATA_ADDR addr (NULL, NULL, -1);
+  bool own_sysop = (tdes != NULL && !tdes->is_under_sysop () && !LOG_ISTRAN_ACTIVE (tdes)
+		    && !LOG_ISTRAN_ABORTED (tdes));
+  int error_code;
+
+  if (own_sysop)
+    {
+      log_sysop_start (thread_p);
+    }
+
+  if (rcvindex == RVES_NOTIFY_VACUUM_COMMITTED)
+    {
+      error_code = log_append_mvcc_undo_data_with_mvccid (thread_p, rcvindex, &addr, length, (char *) data, mvccid);
+    }
+  else
+    {
+      log_append_undo_data (thread_p, rcvindex, &addr, length, data);
+      error_code = NO_ERROR;
+    }
+
+  if (own_sysop)
+    {
+      if (error_code != NO_ERROR)
+	{
+	  /* A system operation must not be empty (log_sysop_commit_internal). */
+	  log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	}
+      log_sysop_commit (thread_p);
+    }
+
+  return error_code;
 }
 #endif /* SERVER_MODE */
 
@@ -8451,9 +8509,9 @@ vacuum_log_es_delete_postpone (THREAD_ENTRY * thread_p, const char *uri)
   mvccid = (tdes != NULL) ? tdes->mvccinfo.id : MVCCID_NULL;
   if (!MVCCID_IS_VALID (mvccid))
     {
-      assert_release (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      return ER_GENERIC_ERROR;
+      /* The transaction changed no row (e.g. a MERGE or DELETE whose re-evaluation skipped the row), so a row
+       * still points to the file: keep it. */
+      return NO_ERROR;
     }
 #endif /* SERVER_MODE */
 
@@ -8486,7 +8544,6 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   MVCCID mvccid = MVCCID_NULL;
   char *uri_data;
   int uri_length;
-  int error_code = NO_ERROR;
 
   if (rcv->data == NULL || rcv->length <= OR_MVCCID_SIZE)
     {
@@ -8501,50 +8558,70 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   uri_length = rcv->length - OR_MVCCID_SIZE;
 
 #if defined (SERVER_MODE)
+  /* An invalid MVCCID is a record of SA_MODE, run again by the restart recovery of a server: no snapshot exists yet,
+   * so delete the file like SA_MODE does. */
   if (MVCCID_IS_VALID (mvccid))
     {
-      LOG_DATA_ADDR addr (NULL, NULL, -1);
-
       /* This is not actually ever undone, but vacuum will process undo data of log entry. */
-      error_code = log_append_mvcc_undo_data_with_mvccid (thread_p, RVES_NOTIFY_VACUUM_COMMITTED, &addr, uri_length,
-							  uri_data, mvccid);
-    }
-  else
-    {
-      assert_release (false);
-      error_code = ER_FAILED;
-    }
-  if (error_code != NO_ERROR)
-    {
-      er_log_debug (ARG_FILE_LINE, "vacuum_rv_es_delete_on_postpone: cannot notify vacuum, error %d", error_code);
-      er_clear ();
-      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
-    }
-#else /* !SERVER_MODE */
-  {
-    char *es_uri = NULL;
-    LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      if (vacuum_append_es_notify (thread_p, RVES_NOTIFY_VACUUM_COMMITTED, uri_length, uri_data, mvccid) != NO_ERROR)
+	{
+	  char *es_uri = NULL;
 
-    /* Like RCV_IS_POSTPONE_NOT_UNDOABLE, but only here: no log covers the delete, so the commit goes to disk first. */
-    if (tdes != NULL && !LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa))
-      {
-	logpb_flush_log_for_wal (thread_p, &tdes->rcv.tran_start_postpone_lsa);
-      }
-    (void) or_unpack_string (uri_data, &es_uri);
-    if (es_uri != NULL)
-      {
-	if (es_delete_file (es_uri) != NO_ERROR)
-	  {
-	    er_clear ();
-	  }
-	db_private_free_and_init (thread_p, es_uri);
-      }
-    /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
-    log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
-  }
-#endif /* !SERVER_MODE */
+	  er_clear ();
+	  (void) or_unpack_string (uri_data, &es_uri);
+	  /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of the leak. */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB",
+		  es_uri != NULL ? es_uri : "cannot notify vacuum of a deleted file");
+	  if (es_uri != NULL)
+	    {
+	      db_private_free_and_init (thread_p, es_uri);
+	    }
+	  er_clear ();
+	  if (LOG_FIND_CURRENT_TDES (thread_p) != NULL && LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ())
+	    {
+	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	    }
+	}
+      return NO_ERROR;
+    }
+#endif /* SERVER_MODE */
+
+  vacuum_es_delete_after_commit_on_disk (thread_p, uri_data);
+  /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
+  log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
 
   return NO_ERROR;
+}
+
+/*
+ * vacuum_es_delete_after_commit_on_disk () - delete a LOB file once the commit of its deleter is on disk
+ *
+ *   thread_p(in): thread entry
+ *   uri_data(in): the packed file URI
+ *
+ * For SA_MODE, and for its records that the restart recovery of a server runs again: no other transaction sees the
+ * file. Like RCV_IS_POSTPONE_NOT_UNDOABLE, but only here: no log covers the delete, so the commit goes to disk first.
+ */
+static void
+vacuum_es_delete_after_commit_on_disk (THREAD_ENTRY * thread_p, char *uri_data)
+{
+  char *es_uri = NULL;
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes != NULL && !LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa))
+    {
+      logpb_flush_log_for_wal (thread_p, &tdes->rcv.tran_start_postpone_lsa);
+    }
+  (void) or_unpack_string (uri_data, &es_uri);
+  if (es_uri != NULL)
+    {
+      if (es_delete_file (es_uri) != NO_ERROR)
+	{
+	  er_clear ();
+	}
+      db_private_free_and_init (thread_p, es_uri);
+    }
 }
 
 //
