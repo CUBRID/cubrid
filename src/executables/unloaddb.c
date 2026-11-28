@@ -47,8 +47,6 @@
 #include "unload_object_file.h"	// UNLOAD_MAX_OUTPUT_FILES
 
 
-#define MAX_PROCESS_COUNT (36)
-
 char *database_name = NULL;
 const char *output_dirname = NULL;
 char *input_filename = NULL;
@@ -66,8 +64,6 @@ int g_request_pages = DFLT_REQ_DATASIZE;
 int g_read_ahead_sectors = LC_FETCH_READ_AHEAD_MAX_SECTORS;
 int g_fetcher_count = 1;
 int g_output_files = 1;
-int g_parallel_process_cnt = -1;
-int g_parallel_process_idx = -1;
 
 int page_size = 4096;
 int cached_pages = 100;
@@ -234,24 +230,6 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
 	  fprintf (stderr, "\nThe number of '--%s' option ranges from 1 to %d.\n", UNLOAD_OUTPUT_FILES_L,
 		   UNLOAD_MAX_OUTPUT_FILES);
 	  goto end;
-	}
-
-      char *_pstr = NULL;
-      _pstr = utility_get_option_string_value (arg_map, UNLOAD_MT_PROCESS_S, 0);
-      if (_pstr)
-	{
-	  if (sscanf (_pstr, "%d/%d", &g_parallel_process_idx, &g_parallel_process_cnt) != 2)
-	    {
-	      fprintf (stderr, "invalid '--%s' option value: %s\n", UNLOAD_MT_PROCESS_L, _pstr);
-	      goto end;
-	    }
-	  else if ((g_parallel_process_cnt > MAX_PROCESS_COUNT)
-		   || ((g_parallel_process_cnt > 1)
-		       && (g_parallel_process_idx <= 0 || g_parallel_process_idx > g_parallel_process_cnt)))
-	    {
-	      fprintf (stderr, "invalid '--%s' option value: %s\n", UNLOAD_MT_PROCESS_L, _pstr);
-	      goto end;
-	    }
 	}
     }
 
@@ -430,52 +408,43 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
       char indexes_output_filename[PATH_MAX * 2] = { '\0' };
       char trigger_output_filename[PATH_MAX * 2] = { '\0' };
 
-      /* 
-       *  If you are in multi-process mode, this part must be done only in the first process.
-       */
-
-      if (g_parallel_process_cnt <= 1 || g_parallel_process_idx == 1)
+      if (create_filename_trigger (output_dirname, output_prefix, trigger_output_filename,
+				   sizeof (trigger_output_filename)) != 0)
 	{
-	  if (create_filename_trigger (output_dirname, output_prefix, trigger_output_filename,
-				       sizeof (trigger_output_filename)) != 0)
-	    {
-	      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-	      goto end;
-	    }
-
-	  if (create_filename_indexes (output_dirname, output_prefix, indexes_output_filename,
-				       sizeof (indexes_output_filename)) != 0)
-	    {
-	      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
-	      goto end;
-	    }
-
-	  /* do authorization as well in extractschema () */
-	  unload_context.do_auth = 1;
-	  unload_context.storage_order = order;
-	  unload_context.exec_name = exec_name;
-	  unload_context.login_user = user;
-	  unload_context.output_prefix = output_prefix;
-
-	  if (extract_classes_to_file (unload_context) != 0)
-	    {
-	      status = 1;
-	    }
-
-	  if (!status && unload_context.classes &&
-	      extract_triggers_to_file (unload_context, trigger_output_filename) != 0)
-	    {
-	      status = 1;
-	    }
-
-	  if (!status && unload_context.classes
-	      && extract_indexes_to_file (unload_context, indexes_output_filename) != 0)
-	    {
-	      status = 1;
-	    }
-
-	  unload_context.clear_schema_workspace ();
+	  util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+	  goto end;
 	}
+
+      if (create_filename_indexes (output_dirname, output_prefix, indexes_output_filename,
+				   sizeof (indexes_output_filename)) != 0)
+	{
+	  util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+	  goto end;
+	}
+
+      /* do authorization as well in extractschema () */
+      unload_context.do_auth = 1;
+      unload_context.storage_order = order;
+      unload_context.exec_name = exec_name;
+      unload_context.login_user = user;
+      unload_context.output_prefix = output_prefix;
+
+      if (extract_classes_to_file (unload_context) != 0)
+	{
+	  status = 1;
+	}
+
+      if (!status && unload_context.classes && extract_triggers_to_file (unload_context, trigger_output_filename) != 0)
+	{
+	  status = 1;
+	}
+
+      if (!status && unload_context.classes && extract_indexes_to_file (unload_context, indexes_output_filename) != 0)
+	{
+	  status = 1;
+	}
+
+      unload_context.clear_schema_workspace ();
     }
 
   AU_SAVE_AND_ENABLE (au_save);

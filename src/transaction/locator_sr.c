@@ -2957,9 +2957,9 @@ locator_fetch_all_next (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_FILE_OR
  * Note: in file order, the heap's sectors are taken once per class and kept in the transaction descriptor until
  *	 the class is done (heap_file_order_cache_get ()); each call goes on from last_oid, so the walk's position
  *	 stays with the client.  The order is the file's only for the MVCC version of a class with
- *	 snapshots; any other fetch follows the page links.  unloaddb's --process split (the thread's
- *	 _unload_cnt_parallel_process) then splits the sectors instead of the pages, so each process fixes only its
- *	 own pages.
+ *	 snapshots; any other fetch follows the page links.  The split of the fetchers of unloaddb
+ *	 --fetcher-count (the thread's _unload_cnt_parallel_process) then splits the sectors instead of the pages, so
+ *	 each fetcher fixes only its own pages.
  */
 int
 xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type,

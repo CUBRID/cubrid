@@ -1475,8 +1475,6 @@ typedef struct _ha_config
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
 #define UNLOAD_REQUEST_PAGES_L                  "use-request-pages"
-#define UNLOAD_MT_PROCESS_S                     11925
-#define UNLOAD_MT_PROCESS_L                     "process"
 #define UNLOAD_SAMPLING_TEST_S                  11926
 #define UNLOAD_SAMPLING_TEST_L                  "sampling-test"
 #define UNLOAD_ENHANCED_ESTIMATES_S             11927

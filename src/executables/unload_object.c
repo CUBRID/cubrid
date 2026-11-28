@@ -1673,12 +1673,9 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
   return error;
 }
 
-/* the parts of the --process split this process reads, as (count, index); (1, 0) without the split */
-#define UNLOAD_PROCESS_PARTS() ((g_parallel_process_cnt > 1) ? g_parallel_process_cnt : 1)
-#define UNLOAD_PROCESS_PART() ((g_parallel_process_cnt > 1) ? (g_parallel_process_idx - 1) /* to zero base */ : 0)
 
 /*
- * unload_fetcher () - fetch the rows of the class g_uci names with the main client: the part of this process
+ * unload_fetcher () - fetch all the rows of the class g_uci names with the main client
  */
 static int
 unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
@@ -1689,17 +1686,16 @@ unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
   S_WAITING_INFO *wi_fetch = &(g_uci->wi_fetch);
 #endif
 
-  return unload_fetch_part (fetch_type, UNLOAD_PROCESS_PARTS (), UNLOAD_PROCESS_PART (), g_read_ahead_sectors,
-			    wi_fetch);
+  return unload_fetch_part (fetch_type, 1, 0, g_read_ahead_sectors, wi_fetch);
 }
 
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /*
  * The fetchers of --fetcher-count: each thread holds a sub-client (db_restart_sub ()), so each has its own connection,
- * server worker and transaction, and reads its own part of every class: the part of this process (--process) is split
- * again by the fetchers.  The threads live through the whole unload; the main thread hands them one class at a time.
+ * server worker and transaction, and reads its own part of every class: fetcher i of N reads the heap sectors whose id
+ * modulo N is i.  The threads live through the whole unload; the main thread hands them one class at a time.
  * All read one snapshot: the main client exports its own, pinned for the whole unload, and each sub-client takes it
- * over before it fetches anything (log_import_mvcc_snapshot ()). The processes of --process still have their own.
+ * over before it fetches anything (log_import_mvcc_snapshot ()).
  */
 typedef struct unload_fetcher_slot UNLOAD_FETCHER_SLOT;
 struct unload_fetcher_slot
@@ -1763,8 +1759,7 @@ unload_fetcher_thread (void *param)
       job = unload_Fetchers.job;
       pthread_mutex_unlock (&unload_Fetchers.mtx);
 
-      (void) unload_fetch_part (unload_Fetchers.fetch_type, UNLOAD_PROCESS_PARTS () * unload_Fetchers.nfetchers,
-				UNLOAD_PROCESS_PART () * unload_Fetchers.nfetchers + slot->idx,
+      (void) unload_fetch_part (unload_Fetchers.fetch_type, unload_Fetchers.nfetchers, slot->idx,
 				unload_Fetchers.read_ahead_sectors, &slot->wi_fetch);
 
       pthread_mutex_lock (&unload_Fetchers.mtx);
