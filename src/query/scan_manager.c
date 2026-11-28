@@ -2133,6 +2133,14 @@ scan_get_index_oidset (THREAD_ENTRY * thread_p, SCAN_ID * s_id, DB_BIGINT * key_
     }
   else
     {
+      if (iscan_id->nl_keep_index)
+	{
+	  /* the place in the index is kept for a held outer row of a batched join, and the rows joined before it
+	   * read no index */
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_FAILED;
+	}
       key_cnt = iscan_id->key_cnt;
     }
 
@@ -3315,6 +3323,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_slice_cnt = -1;
   isidp->nl_slice = NULL;
   isidp->nl_slice_ahead = 0;
+  isidp->nl_keep_index = false;
 
   if (scan_init_indx_coverage (thread_p, coverage_enabled, output_val_list, regu_val_list, vd, query_id,
 			       root_header->node.max_key_len, func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
@@ -3737,6 +3746,7 @@ scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   isidp->nl_slice_cnt = -1;
   isidp->nl_slice = NULL;
   isidp->nl_slice_ahead = 0;
+  isidp->nl_keep_index = false;
 
   if (scan_init_indx_coverage (thread_p, false, NULL, NULL, vd, query_id, root_header->node.max_key_len,
 			       func_index_col_id, &(isidp->indx_cov)) != NO_ERROR)
@@ -6704,7 +6714,7 @@ scan_index_nl_batch_ok (const SCAN_ID * scan_id)
  *   cap(in): OIDs the array may grow to
  *   n_oids(out):
  *   complete(out): false when the row has more OIDs than one buffer: nothing is copied, and the row scan reads the
- *		    index itself
+ *		    index itself, or goes on from the buffer (scan_index_nl_batch_keep_first ())
  */
 SCAN_CODE
 scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc, int used, int cap,
@@ -6793,6 +6803,102 @@ scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** 
   *complete = true;
 
   return S_SUCCESS;
+}
+
+/*
+ * scan_index_nl_batch_keep_first () - the row scan of the outer row goes on from the OIDs
+ *				       scan_index_nl_batch_collect () has just read, when they were not all of the row's
+ *   return: false when the scan's buffer holds no OID: the row scan reads the index itself
+ *   scan_id(in/out): the inner scan, after the collect
+ *
+ * Note: The scan is left where its first step leaves it after the first read of the index, one OID before the
+ *	 buffer's first: the next step takes that OID, and reads the index on from where the collect stopped once the
+ *	 buffer is used up. The rewind for the next outer row puts the scan before its start again.
+ */
+bool
+scan_index_nl_batch_keep_first (SCAN_ID * scan_id)
+{
+  INDX_SCAN_ID *isidp = &scan_id->s.isid;
+
+  assert (scan_id->type == S_INDX_SCAN && scan_id->position == S_BEFORE && !scan_id->grouped);
+  assert (!isidp->multi_range_opt.use && !isidp->need_count_only && !SCAN_IS_INDEX_COVERED (isidp));
+
+  if (isidp->oids_count <= 0)
+    {
+      return false;
+    }
+  scan_id->position = S_ON;
+  isidp->curr_oidno = -1;
+
+  return true;
+}
+
+/*
+ * scan_index_nl_batch_keep () - the index stays where scan_index_nl_batch_collect () has just stopped, inside a key
+ *				 with more OIDs than one buffer, while the outer rows held ahead of this one are joined
+ *   return: false when the collect left no OID or reached the key's end: nothing is kept
+ *   scan_id(in/out): the inner scan, after the collect
+ *
+ * Note: The rows held ahead are joined from the OIDs the batch read for them and never read the index: the scan is
+ *	 rewound for each of them by scan_index_nl_batch_rewind (), which leaves the key values and the place in the
+ *	 index alone. The rewind for the row the index was kept for ends this; so does scan_index_nl_batch_unkeep ()
+ *	 when that row is not joined after all.
+ */
+bool
+scan_index_nl_batch_keep (SCAN_ID * scan_id)
+{
+  INDX_SCAN_ID *isidp = &scan_id->s.isid;
+
+  assert (scan_id->type == S_INDX_SCAN && scan_id->position == S_BEFORE && !scan_id->grouped);
+  assert (!isidp->multi_range_opt.use && !isidp->need_count_only && !SCAN_IS_INDEX_COVERED (isidp));
+
+  if (isidp->oids_count <= 0 || BTREE_END_OF_SCAN (&isidp->bt_scan))
+    {
+      return false;
+    }
+  isidp->nl_keep_index = true;
+
+  return true;
+}
+
+/*
+ * scan_index_nl_batch_rewind () - rewind for a held outer row of a batch that keeps the index for its last row
+ *   return: for the last row, whether the index is still where the collect stopped: the row's scan then goes on from
+ *	     there after the OIDs the batch gives it; true for the others
+ *   scan_id(in/out): the inner scan
+ *   last(in): the row is the one the index was kept for
+ */
+bool
+scan_index_nl_batch_rewind (SCAN_ID * scan_id, bool last)
+{
+  INDX_SCAN_ID *isidp = &scan_id->s.isid;
+
+  assert (scan_id->type == S_INDX_SCAN && !scan_id->grouped && isidp->nl_keep_index);
+
+  scan_id->single_fetched = false;
+  scan_id->null_fetched = false;
+  scan_id->position = S_BEFORE;
+  isidp->curr_oidno = -1;
+  if (!last)
+    {
+      return true;
+    }
+  isidp->nl_keep_index = false;
+
+  return (isidp->curr_keyno == 0 && isidp->bt_scan.is_scan_started && !BTREE_END_OF_SCAN (&isidp->bt_scan));
+}
+
+/*
+ * scan_index_nl_batch_unkeep () - the rows of a batch that kept the index are dropped
+ *   scan_id(in/out): the inner scan; its next rewind is a whole one
+ */
+void
+scan_index_nl_batch_unkeep (SCAN_ID * scan_id)
+{
+  if (scan_id->type == S_INDX_SCAN)
+    {
+      scan_id->s.isid.nl_keep_index = false;
+    }
 }
 
 /*
@@ -7090,6 +7196,13 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 		    {
 		      SCAN_CODE ret;
 		      bool go_to_next_iss_value;
+
+		      if (isidp->nl_keep_index)
+			{
+			  /* the OIDs were all of a held outer row's: the place in the index is another row's
+			   * (scan_index_nl_batch_keep ()) */
+			  return S_END;
+			}
 
 		      /* a list in a range is exhausted */
 		      if (isidp->multi_range_opt.use)

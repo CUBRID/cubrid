@@ -434,6 +434,8 @@ struct indx_scan_id
 				 * collected the row; -1: none, the scan reads the index */
   OID *nl_slice;		/* ... and where they are */
   int nl_slice_ahead;		/* ... and how many of the first of them the join told the OS about */
+  bool nl_keep_index;		/* the index stays where the collect of a held outer row stopped, in a key with more
+				 * OIDs than one buffer, while the rows held ahead of it are joined from their OIDs */
   /* Parallel index scan pending state. Set in scan_open_parallel_index_scan when the spec is
    * parallel-eligible; consumed by scan_start_scan to attempt the promotion after
    * qexec_evaluate_aggregates_optimize has had a chance to set need_count_only. NULL means
@@ -499,6 +501,7 @@ struct parallel_index_scan_id
   int nl_slice_cnt;		/* mirror of INDX_SCAN_ID::nl_slice_cnt */
   OID *nl_slice;		/* mirror of INDX_SCAN_ID::nl_slice */
   int nl_slice_ahead;		/* mirror of INDX_SCAN_ID::nl_slice_ahead */
+  bool nl_keep_index;		/* mirror of INDX_SCAN_ID::nl_keep_index */
   void *parallel_pending;	/* mirror of INDX_SCAN_ID::parallel_pending */
   INDX_GBY_SKIP *gby_skip;	/* mirror of INDX_SCAN_ID::gby_skip */
   bool bitmap_planned;		/* mirror of INDX_SCAN_ID::bitmap_planned */
@@ -900,6 +903,10 @@ extern int scan_batch_rows_consume (THREAD_ENTRY * thread_p, struct expr_chunk_n
 extern int scan_batch_project_row (THREAD_ENTRY * thread_p, SCAN_BATCH_PROJECT * st, struct heap_page_row *row);
 extern SCAN_CODE scan_next_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern bool scan_index_nl_batch_ok (const SCAN_ID * scan_id);
+extern bool scan_index_nl_batch_keep_first (SCAN_ID * scan_id);
+extern bool scan_index_nl_batch_keep (SCAN_ID * scan_id);
+extern bool scan_index_nl_batch_rewind (SCAN_ID * scan_id, bool last);
+extern void scan_index_nl_batch_unkeep (SCAN_ID * scan_id);
 extern SCAN_CODE scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc,
 					      int used, int cap, int *n_oids, bool * complete);
 extern int scan_index_nl_batch_read_ahead (THREAD_ENTRY * thread_p, const OID * oids, int count, int *looked_up);

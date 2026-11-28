@@ -13471,6 +13471,8 @@ struct qexec_nl_batch
   char *ahead_error;		/* an error raised while rows were held: it is reported when they have been joined, as
 				 * the join taken a row at a time reports it; a statement that stops before does not */
   struct qexec_sq_batch *sq;	/* rows this scan holds for its correlated subquery (owned); NULL: none */
+  SCAN_ID *kept_scan;		/* the inner scan, while its index stays inside the key of the last held row, one with
+				 * more OIDs than one buffer (scan_index_nl_batch_keep ()); NULL: not kept */
   bool no_row_path;		/* a scan below holds rows for its correlated subquery: the entry of this one always
 				 * decides by its batch (xasl->nl_state stays off) */
   bool sq_armed;		/* ... decided */
@@ -13963,6 +13965,12 @@ qexec_nl_batch_drop_rows (THREAD_ENTRY * thread_p, QEXEC_NL_BATCH * batch)
       memset (batch->seen, 0, batch->seen_cap * sizeof (unsigned int));
       batch->seen_cnt = 0;
     }
+  if (batch->kept_scan != NULL)
+    {
+      /* the row the index was kept for is not joined */
+      scan_index_nl_batch_unkeep (batch->kept_scan);
+      batch->kept_scan = NULL;
+    }
   batch->n_rows = 0;
   batch->n_oids = 0;
   batch->bytes = 0;
@@ -14147,6 +14155,11 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
   bool join_null;
   bool memo_has;
   bool closed = false;
+  bool collected = false;
+  bool complete = false;
+  bool value_error = false;
+  SCAN_CODE collect_code = S_SUCCESS;
+  int n_oids = 0;
   int error = NO_ERROR;
   int i;
 
@@ -14194,6 +14207,34 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	  return S_ERROR;
 	}
     }
+
+  /* the row's OIDs. Not for a key memoize holds or will hold when an earlier row of the batch is joined (the row path
+   * replays it), nor for a join value the scan knows to be null (the row path answers without a search) */
+  if (scan_ok && !join_null
+      && !(xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
+	   && (memo_has || qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ()))))
+    {
+      collected = true;
+      collect_code = scan_index_nl_batch_collect (thread_p, s_id, &batch->oids, &batch->oid_alloc, batch->n_oids,
+						  batch->oid_cap, &n_oids, &complete);
+      if (collect_code == S_ERROR)
+	{
+	  value_error = qexec_is_value_error (er_errid ());
+	}
+      else if (!complete && batch->n_rows == 0 && !XASL_IS_NL_SEMI_OR_ANTI (xasl)
+	       && scan_index_nl_batch_keep_first (s_id))
+	{
+	  /* more OIDs than one buffer, and no held row to wait behind: the row is not held, and its row path goes on
+	   * from the OIDs just read instead of reading them from the index again. The batch named no page: it backs
+	   * off as one that held the row alone did */
+	  qexec_nl_batch_drop_rows (thread_p, batch);
+	  batch->backoff = MIN (MAX (batch->backoff * 2, QEXEC_NL_BATCH_FIRST_BACKOFF), QEXEC_NL_BATCH_MAX_BACKOFF);
+	  batch->skip = batch->backoff;
+	  batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+	  return S_DOESNT_EXIST;
+	}
+    }
+
   if (batch->n_rows == batch->row_cap)
     {
       int new_cap = MAX (QEXEC_NL_BATCH_FIRST_ROWS, batch->row_cap * 2);
@@ -14237,19 +14278,11 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
       return S_ERROR;
     }
 
-  /* its OIDs. Not for a key memoize holds or will hold when an earlier row of the batch is joined (the row path
-   * replays it), nor for a join value the scan knows to be null (the row path answers without a search) */
-  if (scan_ok && !join_null
-      && !(xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
-	   && (memo_has || qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ()))))
+  if (collected)
     {
-      int n_oids;
-      bool complete;
-
-      if (scan_index_nl_batch_collect (thread_p, s_id, &batch->oids, &batch->oid_alloc, batch->n_oids, batch->oid_cap,
-				       &n_oids, &complete) == S_ERROR)
+      if (collect_code == S_ERROR)
 	{
-	  if (batch->n_rows == 1 || !qexec_is_value_error (er_errid ()))
+	  if (batch->n_rows == 1 || !value_error)
 	    {
 	      return S_ERROR;
 	    }
@@ -14271,7 +14304,23 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	}
       else
 	{
-	  /* more OIDs than one buffer: the row path reads them buffer by buffer, and no row is held behind it */
+	  /* more OIDs than one buffer, behind held rows that are joined first: no row is held behind it. When those
+	   * rows are all joined from their OIDs, the index stays where it is for this one: it takes the OIDs just
+	   * read as they do and reads the index on from there. Otherwise its row path reads the index again */
+	  if (n_oids > 0 && xasl->curr_spec == xasl->spec_list && xasl->spec_list->next == NULL
+	      && xasl->curr_spec->parts == NULL && xasl->curr_spec->pruning_type == DB_NOT_PARTITIONED_CLASS)
+	    {
+	      for (i = 0; i < batch->n_rows - 1 && batch->rows[i].oid_cnt >= 0; i++)
+		{
+		  ;
+		}
+	      if (i == batch->n_rows - 1 && scan_index_nl_batch_keep (s_id))
+		{
+		  row->oid_cnt = n_oids;
+		  batch->n_oids += n_oids;
+		  batch->kept_scan = s_id;
+		}
+	    }
 	  closed = true;
 	}
     }
@@ -14290,6 +14339,7 @@ qexec_nl_batch_open_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BAT
 {
   QEXEC_NL_BATCH_ROW *row = &batch->rows[batch->next_row];
   DB_VALUE *val = &batch->vals[batch->next_row * batch->n_vals];
+  bool rewound = false;
 
   if (qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, val, true, NULL) != NO_ERROR)
     {
@@ -14298,7 +14348,27 @@ qexec_nl_batch_open_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BAT
 
   /* as the outer does for a row it hands over */
   xasl->next_scan_on = false;
-  if (qexec_reset_sa_inner_scan_block (thread_p, xasl) == S_ERROR)
+  if (batch->kept_scan != NULL)
+    {
+      /* the index is inside the key of the batch's last row: the rows before it leave it there, and the last one
+       * goes on from it after its OIDs */
+      bool last = (batch->next_row == batch->n_rows - 1);
+
+      rewound = (xasl->curr_spec != NULL && batch->kept_scan == &xasl->curr_spec->s_id
+		 && scan_index_nl_batch_rewind (batch->kept_scan, last));
+      if (!rewound)
+	{
+	  /* the index was moved: the last row reads it again */
+	  assert (false);
+	  scan_index_nl_batch_unkeep (batch->kept_scan);
+	  batch->rows[batch->n_rows - 1].oid_cnt = -1;
+	}
+      if (last || !rewound)
+	{
+	  batch->kept_scan = NULL;
+	}
+    }
+  if (!rewound && qexec_reset_sa_inner_scan_block (thread_p, xasl) == S_ERROR)
     {
       return ER_FAILED;
     }
