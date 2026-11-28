@@ -3161,6 +3161,8 @@ domain_resolve_comparison (const DOMAIN_COMPARE_KEY * lhs, const DOMAIN_COMPARE_
  *   precision and scale that hold both columns' values:
  *     - a NUMERIC: the integral digits and the scale of both, the float NUMERIC past 38 digits (CBRD-27575)
  *     - a string or a bit string: the length that holds both
+ *     - a collection: the untyped collection of that type, its elements in their own domains, as the comparison
+ *       converts it (tp_set_compare ())
  *     - a type of fixed precision: as the side of that type has it
  *
  * Steps:
@@ -3270,6 +3272,16 @@ domain_resolve_hash_key (const TP_DOMAIN * first, const TP_DOMAIN * second, cons
 	}
       break;
 
+    case DB_TYPE_SET:
+    case DB_TYPE_MULTISET:
+    case DB_TYPE_SEQUENCE:
+      /* a collection: the untyped collection of that type, which holds both sides' elements as they are, since the
+       * comparison converts only the collection type and coerces the elements as it compares them (tp_set_compare ());
+       * the callers take only elements that hash alike as they are */
+      assert (domain_hashable_collections (first, second));
+      *common = tp_domain_resolve_default (compare_type);
+      return NO_ERROR;
+
     default:
       /* a type of fixed precision: the side of that type as it is */
       *common = base_domain;
@@ -3300,7 +3312,9 @@ domain_resolve_hash_key (const TP_DOMAIN * first, const TP_DOMAIN * second, cons
  *   finds them equal: none (as they are) or the common domain both convert to
  *   return: true for:
  *	       - a pair domain_hashable () takes
- *	       - two hash types (domain_hash_type ()) whose common domain (domain_resolve_hash_key ()) it takes
+ *	       - two collection types whose elements domain_hashable_collections () takes, in the untyped collection of
+ *		 the type the comparison converts both to
+ *	       - two other hash types (domain_hash_type ()) whose common domain (domain_resolve_hash_key ()) it takes
  *	     false for any other pair, a collection against another type among them
  *   first(in), second(in): the two domains
  *   common(out): NULL to hash the values as they are, or for a false return; else the domain both convert to
@@ -3342,7 +3356,14 @@ domain_hashable_resolve (const TP_DOMAIN * first, const TP_DOMAIN * second, cons
       return false;
     }
 
-  /* two hash types: hashed in the common domain, which the comparison converts both to, a collection as a whole */
+  /* two collection types: converted to the untyped collection (domain_resolve_hash_key ()), so the elements hash in
+   * their own domains as in one collection type */
+  if (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (first)) && !domain_hashable_collections (first, second))
+    {
+      return false;
+    }
+
+  /* two hash types: hashed in the common domain, which the comparison converts both to */
   if (domain_resolve_hash_key (first, second, common) != NO_ERROR)
     {
       /* domain_resolve_hash_key () leaves it NULL on an error */
@@ -3351,6 +3372,14 @@ domain_hashable_resolve (const TP_DOMAIN * first, const TP_DOMAIN * second, cons
       return false;
     }
   assert (*common != NULL);
+
+  /* two collection types: hashable, since their elements are judged above in the domains they declare; the check
+   * below would refuse the common domain, an untyped collection, which has no element domains to judge */
+  if (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (first)))
+    {
+      return true;
+    }
+
   if (!domain_hashable (*common, *common))
     {
       *common = NULL;
@@ -3478,8 +3507,8 @@ domain_hashable (const TP_DOMAIN * first, const TP_DOMAIN * second)
 /*
  * domain_hashable_collections () - CBRD-28060: whether two collection domains' values hash alike whenever their
  *   comparison finds them equal
- *   return: true for one collection type whose declared scalar element types, of both, lie at one depth of nesting
- *	     and are of one hash type (domain_hash_type ()) that domain_hashable () takes
+ *   return: true for two collections whose declared scalar element types, of both, lie at one depth of nesting and
+ *	     are of one hash type (domain_hash_type ()) that domain_hashable () takes
  *	     false for any other pair, an untyped collection among them
  *   first(in), second(in): the two collection domains
  *
@@ -3493,9 +3522,8 @@ domain_hashable (const TP_DOMAIN * first, const TP_DOMAIN * second)
 static bool
 domain_hashable_collections (const TP_DOMAIN * first, const TP_DOMAIN * second)
 {
-  /* domain_hashable () calls this for one hash type, so one collection type: a SEQUENCE hashes in order, a SET or a
-   * MULTISET in none */
-  assert (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (first)) && TP_DOMAIN_TYPE (first) == TP_DOMAIN_TYPE (second));
+  /* only the elements are judged, which hash alike in any collection type (mht_hash_element ()) */
+  assert (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (first)) && TP_IS_SET_TYPE (TP_DOMAIN_TYPE (second)));
 
   /* every scalar element domain of both against the first one: domain_hashable () holds transitively in one hash
    * type */
