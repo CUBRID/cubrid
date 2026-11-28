@@ -22,10 +22,6 @@
 #ifndef _LOAD_OBJECT_THREADING_H_
 #define _LOAD_OBJECT_THREADING_H_
 
-#if !defined(WINDOWS) && defined(CS_MODE)
-#define SUPPORT_MULTIPLE_UNLOADDB	// MULTI_PROCESSING_UNLOADDB_WITH_FORK // TODO: ctshim
-#endif
-
 class print_output;
 
 #define INVALID_FILE_NO  (-1)

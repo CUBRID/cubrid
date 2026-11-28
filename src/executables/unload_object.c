@@ -218,13 +218,7 @@ S_WAITING_INFO wi_write_file[UNLOAD_MAX_OUTPUT_FILES];
 #define ALIGN_SPACE_FMT "    %-25s  | "
 
 
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-static char *p_unloadlog_filename = NULL;
-static void unload_log_write (char *log_file_name, const char *fmt, ...);
-#else
 static FILE *unloadlog_file = NULL;
-#endif
 
 pthread_mutex_t g_update_hash_cs_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1204,16 +1198,12 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       status = 1;
       goto end;
     }
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
+
   unloadlog_file = fopen (unloadlog_filename, "w+");
   if (unloadlog_file != NULL)
     {
       fprintf (unloadlog_file, HEADER_FORMAT, "Class Name", "Total Instances");
     }
-#else
-  p_unloadlog_filename = unloadlog_filename;
-  unload_log_write (p_unloadlog_filename, HEADER_FORMAT, "Class Name", "Total Instances");
-#endif
 
   if (verbose_flag)
     {
@@ -1318,18 +1308,13 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       status = 1;
       fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_FAILED),
 	       total_objects - failed_objects, total_objects);
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
+
       if (unloadlog_file != NULL)
 	{
 	  fprintf (unloadlog_file,
 		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_FAILED),
 		   total_objects - failed_objects, total_objects);
 	}
-#else
-      unload_log_write (p_unloadlog_filename,
-			msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_FAILED),
-			total_objects - failed_objects, total_objects);
-#endif
     }
   else if (verbose_flag)
     {
@@ -1337,7 +1322,6 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	       total_objects);
     }
 
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
   if (unloadlog_file != NULL)
     {
       if (failed_objects == 0)
@@ -1349,17 +1333,6 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       fprintf (unloadlog_file, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_LOG_LSA),
 	       lsa.pageid, lsa.offset);
     }
-#else
-  if (failed_objects == 0)
-    {
-      unload_log_write (p_unloadlog_filename,
-			msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_OBJECTS_DUMPED),
-			total_objects);
-    }
-  unload_log_write (p_unloadlog_filename,
-		    msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UNLOADDB, UNLOADDB_MSG_LOG_LSA), lsa.pageid,
-		    lsa.offset);
-#endif
 
   /* flush remaining buffer */
 
@@ -1370,12 +1343,11 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 
 /* in case of both normal and error */
 end:
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
   if (unloadlog_file != NULL)
     {
       fclose (unloadlog_file);
     }
-#endif
+
   /*
    * Cleanup
    */
@@ -2608,11 +2580,7 @@ exit_on_end:
       fflush (stdout);
     }
 
-#if !defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
   fprintf (unloadlog_file, MSG_FORMAT "\n", sm_ch_name ((MOBJ) class_ptr), class_objects, 100, total);
-#else
-  unload_log_write (p_unloadlog_filename, MSG_FORMAT "\n", sm_ch_name ((MOBJ) class_ptr), class_objects, 100, total);
-#endif
 
   if (g_sampling_records >= 0)
     {
@@ -3291,28 +3259,12 @@ create_filename (const char *output_dirname, const char *output_prefix, const ch
 
   size_t total = strlen (output_dirname) + strlen (output_prefix) + strlen (suffix) + 8;
 
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-  if (g_parallel_process_cnt > 1)
+  if (total > filename_size)
     {
-      char proc_name[32];
-
-      total += sprintf (proc_name, "p%d-%d", g_parallel_process_cnt, g_parallel_process_idx);
-      if (total > filename_size)
-	{
-	  return -1;
-	}
-      snprintf (output_filename_p, filename_size - 1, "%s/%s_%s%s", output_dirname, output_prefix, proc_name, suffix);
+      return -1;
     }
-  else
-#endif
-    {
-      if (total > filename_size)
-	{
-	  return -1;
-	}
 
-      snprintf (output_filename_p, filename_size - 1, "%s/%s%s", output_dirname, output_prefix, suffix);
-    }
+  snprintf (output_filename_p, filename_size - 1, "%s/%s%s", output_dirname, output_prefix, suffix);
 
   return 0;
 }
@@ -3348,15 +3300,6 @@ open_object_file (extract_context & ctxt, const char *output_dirname, const char
   char tmp_name[DB_MAX_IDENTIFIER_LENGTH * 2];
   char *name_ptr = (char *) class_name;
   int i;
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-  if (g_parallel_process_cnt > 1)
-    {
-      assert (class_name && *class_name);
-      sprintf (tmp_name, "p%d-%d_%s", g_parallel_process_cnt, g_parallel_process_idx, class_name);
-      name_ptr = tmp_name;
-    }
-#endif
 
   for (i = 0; i < unload_Noutput_files; i++)
     {
@@ -3632,46 +3575,3 @@ print_monitoring_info (const char *class_name, int nthreads)
 	   (winfo.ts_wait_sum.tv_sec + ((double) winfo.ts_wait_sum.tv_nsec / NANO_PREC_VAL)) / nthreads);
 #endif
 }
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-static void
-unload_log_write (char *log_file_name, const char *fmt, ...)
-{
-#define MAX_RETRY_COUNT 10
-  int retry_count = 0;
-  FILE *fp;
-
-  if (log_file_name == NULL || *log_file_name == '\0')
-    return;
-
-retry:
-  fp = fopen (log_file_name, "a+");
-  if (fp != NULL)
-    {
-      if (lockf (fileno (fp), F_TLOCK, 0) < 0)
-	{
-	  fclose (fp);
-
-	  if (retry_count < MAX_RETRY_COUNT)
-	    {
-	      SLEEP_MILISEC (0, 100);
-	      retry_count++;
-	      goto retry;
-	    }
-
-	  return;
-	}
-    }
-
-  if (fp)
-    {
-      va_list ap;
-
-      va_start (ap, fmt);
-      int result = vfprintf (fp, fmt, ap);
-      va_end (ap);
-
-      fclose (fp);
-    }
-}
-#endif

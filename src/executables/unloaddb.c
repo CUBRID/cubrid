@@ -29,10 +29,6 @@
 #include <assert.h>
 #if !defined (WINDOWS)
 #include <sys/time.h>
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-#include <sys/types.h>
-#include <sys/wait.h>
-#endif
 #endif
 
 #include "porting.h"
@@ -52,10 +48,6 @@
 
 
 #define MAX_PROCESS_COUNT (36)
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-int do_multi_processing (int processes, bool * is_main_process);
-#endif
 
 char *database_name = NULL;
 const char *output_dirname = NULL;
@@ -311,18 +303,6 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, exec_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-  if (g_parallel_process_cnt > 1)
-    {
-      error = do_multi_processing (g_parallel_process_cnt, &is_main_process);
-      if (error != NO_ERROR || is_main_process == true)
-	{
-	  status = error;
-	  goto end;
-	}
-    }
-#endif
-
   /*
    * Open db
    */
@@ -569,188 +549,3 @@ end:
 
   return status;
 }
-
-
-#if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
-typedef struct
-{
-  pid_t child_pid;
-  bool is_running;
-} CHILD_PROC;
-
-#define SET_PROC_TERMINATE(proc, count, wpid, running_cnt) do { \
-   for(int i = 0; i < (count); i++) {                           \
-        if((proc)[i].child_pid == (wpid)) {                     \
-           if((proc)[i].is_running)                             \
-               (running_cnt)--;                                 \
-           (proc)[i].is_running = false;                        \
-           break;                                               \
-        }                                                       \
-   }                                                            \
-} while(0)
-
-static void
-do_kill_multi_processing (CHILD_PROC * proc, int count)
-{
-  int pno;
-
-  for (pno = 0; pno < count; pno++)
-    {
-      if (proc[pno].is_running)
-	{
-	  fprintf (stderr, "kill to pid=%d\n", proc[pno].child_pid);
-	  fflush (stderr);
-	  kill (proc[pno].child_pid, SIGTERM);
-	}
-    }
-}
-
-int
-do_multi_processing (int processes, bool * is_main_process)
-{
-  pid_t pid;
-  CHILD_PROC zchild_proc[MAX_PROCESS_COUNT];
-  int exit_status = NO_ERROR;
-  bool do_kill = false;
-
-  memset (zchild_proc, 0x00, sizeof (zchild_proc));
-
-  *is_main_process = true;
-  signal (SIGCHLD, SIG_DFL);
-
-  for (int pno = 0; pno < processes; pno++)
-    {
-      g_parallel_process_idx = pno + 1;
-      pid = fork ();
-      if (pid < 0)
-	{
-	  exit_status = ER_FAILED;
-	  goto ret_pos;
-	}
-      else if (pid == 0)
-	{			// child
-	  *is_main_process = false;
-	  return NO_ERROR;
-	}
-      else
-	{			// parents             
-	  zchild_proc[pno].child_pid = pid;
-	  zchild_proc[pno].is_running = true;
-	}
-    }
-
-  if (*is_main_process)
-    {
-      int status, running_cnt;
-      pid_t wpid;
-
-      fprintf (stderr, "P) pid=%ld \n", getpid ());
-
-      running_cnt = processes;
-      do
-	{
-	  do
-	    {
-	      status = 0;
-	      //wpid = waitpid (WAIT_ANY, &status, WNOHANG |WUNTRACED);
-	      wpid = waitpid (WAIT_ANY, &status, 0);
-	    }
-	  while (wpid <= 0 && errno == EINTR);
-	  if (wpid == -1)
-	    {
-	      if (errno == ECHILD)
-		{
-		  fprintf (stderr, "ECHILD !!!  \n");
-		  goto ret_pos;
-		}		//
-
-	      perror ("waitpid");	//---------------------------------
-	      exit_status = ER_GENERIC_ERROR;
-	      if (do_kill == false)
-		{
-		  do_kill_multi_processing (zchild_proc, processes);
-		  do_kill = true;
-		}
-	    }
-
-	  if (WIFEXITED (status))
-	    {
-	      fprintf (stderr, "exited, status=%d [%d]\n", WEXITSTATUS (status), wpid);
-	      fflush (stderr);
-	      SET_PROC_TERMINATE (zchild_proc, processes, wpid, running_cnt);
-	      if (WEXITSTATUS (status) != 0)
-		{
-		  if (do_kill == false)
-		    {
-		      do_kill_multi_processing (zchild_proc, processes);
-		      do_kill = true;
-		    }
-		}
-	    }
-	  else if (WIFSIGNALED (status))
-	    {
-	      fprintf (stderr, "killed by signal %d [%d]\n", WTERMSIG (status), wpid);
-	      fflush (stderr);
-
-#ifdef WCOREDUMP
-	      if (WCOREDUMP (status))
-		;		// core dunmp
-#endif
-
-	      switch (WTERMSIG (status))
-		{
-		case SIGCHLD:
-		  fprintf (stderr, "killed by signal SIGCHLD %d [%d]\n", WTERMSIG (status), wpid);
-		  fflush (stderr);
-
-		  break;
-		  // core dump
-		case SIGFPE:
-		case SIGILL:
-		case SIGSEGV:
-		case SIGBUS:
-		case SIGABRT:
-		case SIGPIPE:
-		case SIGTRAP:
-		case SIGQUIT:
-		  // terminate
-		case SIGHUP:
-		case SIGINT:
-		case SIGTERM:
-		case SIGKILL:
-
-		  fprintf (stderr, "killed by signal %d [%d]\n", WTERMSIG (status), wpid);
-		  fflush (stderr);
-		  SET_PROC_TERMINATE (zchild_proc, processes, wpid, running_cnt);
-		  if (do_kill == false)
-		    {
-		      do_kill_multi_processing (zchild_proc, processes);
-		      do_kill = true;
-		    }
-		  break;
-
-		default:
-		  break;
-		}
-	    }
-	}
-      while (running_cnt > 0);
-    }
-
-// PRINT_AND_LOG_ERR_MSG ("%s: %s\n", exec_name, db_error_string (3));
-
-ret_pos:
-  if (do_kill)
-    exit_status = ER_FAILED;
-
-  if (exit_status != NO_ERROR)
-    fprintf (stderr, "Quit Parent FAIL pid=%d ***\n", getpid ());
-  else
-    fprintf (stderr, "Quit Parent SUCCESS pid=%d ***\n", getpid ());
-
-  fflush (stderr);
-  sleep (1);
-
-  return exit_status;
-}
-#endif
