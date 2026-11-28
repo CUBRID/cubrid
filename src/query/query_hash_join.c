@@ -5263,7 +5263,7 @@ hjoin_prehash_value_ok (const DB_VALUE * v, const TP_DOMAIN * dom)
  *
  * Behavior:
  *   - The hash is the one qdata_hash_scan_key () gives over the key values in key order:
- *       + each value folded by qdata_hash_scan_key_fold () with the build's table size, UINT_MAX
+ *       + each value combined by qdata_hash_scan_key_combine (), and the 64 bits folded (mht_foldhash64_to_32 ())
  *       + the file-method step (qdata_hash_scan_key_finish ()) left to the build
  *   - A tuple with a NULL key is marked, as hjoin_fetch_key () has the build skip it.
  */
@@ -5274,7 +5274,7 @@ hjoin_prehash_append (THREAD_ENTRY * thread_p, XASL_NODE * input)
   QFILE_LIST_ID *list_id = input->list_id;
   QFILE_TUPLE_DESCRIPTOR *descr;
   DB_VALUE *v;
-  unsigned int hash_val = 0;
+  UINT64 hash_val = 0;
   int k, col;
 
   assert (ph != NULL && ph->input == input);
@@ -5351,9 +5351,9 @@ hjoin_prehash_append (THREAD_ENTRY * thread_p, XASL_NODE * input)
 	  hjoin_prehash_invalidate (ph);
 	  return;
 	}
-      hash_val = qdata_hash_scan_key_fold (hash_val, v, UINT_MAX);
+      hash_val = qdata_hash_scan_key_combine (hash_val, v);
     }
-  ph->hashes[ph->cnt++] = hash_val;
+  ph->hashes[ph->cnt++] = mht_foldhash64_to_32 (hash_val);
 }
 
 /*

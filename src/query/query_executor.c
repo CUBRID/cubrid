@@ -24006,20 +24006,20 @@ qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_
 static unsigned int
 qexec_bind_checksum (int count, const DB_VALUE * values)
 {
-  unsigned int sum = (unsigned int) count;
+  UINT64 sum = (UINT64) count;
   for (int i = 0; i < count; i++)
     {
       const DB_VALUE *value = &values[i];
       const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
       sum = sum * 31 + (unsigned int) type;
-      /* hashed: the types mht_valhash () hashes by value, and a LOB, which it hashes by the address of its DB_ELO; any
-       * other type (an SA client binds an object as its MOP) counts by its type alone */
+      /* hashed: the types mht_valhash64 () hashes by value, and a LOB, which it hashes by the address of its DB_ELO;
+       * any other type (an SA client binds an object as its MOP) counts by its type alone */
       const bool hashed = (TP_IS_NUMERIC_TYPE (type) || TP_IS_CHAR_BIT_TYPE (type) || TP_IS_DATE_OR_TIME_TYPE (type)
 			   || TP_IS_SET_TYPE (type) || TP_IS_LOB_TYPE (type) || type == DB_TYPE_OID
 			   || type == DB_TYPE_VOBJ || type == DB_TYPE_ENUMERATION || type == DB_TYPE_JSON);
-      sum = sum * 31 + ((DB_IS_NULL (value) || !hashed) ? 1 : mht_valhash (value, UINT_MAX));
+      sum = sum * 31 + ((DB_IS_NULL (value) || !hashed) ? 1 : mht_valhash64 (value));
 
-      /* mht_valhash () hashes by value, which a coercion in place keeps (a NUMERIC 1.5 to 1.50, a -0.0 to 0.0) */
+      /* mht_valhash64 () hashes by value, which a coercion in place keeps (a NUMERIC 1.5 to 1.50, a -0.0 to 0.0) */
       sum = sum * 31 + (unsigned int) DB_VALUE_PRECISION (value);
       sum = sum * 31 + (unsigned int) DB_VALUE_SCALE (value);
 
@@ -24035,7 +24035,7 @@ qexec_bind_checksum (int count, const DB_VALUE * values)
 	  sum = sum * 31 + (unsigned int) std::signbit (number);
 	}
     }
-  return sum;
+  return mht_foldhash64_to_32 (sum);
 }
 #endif
 
@@ -26349,7 +26349,7 @@ qexec_compare_valptr_with_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD *
  *
  * Behavior:
  *   - A row hashes as qexec_connect_by_hash_from_tuple () hashes its stored tuple: the same columns, in the same order,
- *     folded the same way (mht_foldhash () of mht_valhash ()).
+ *     combined the same way (mht_combinehash64 () of mht_valhash64 (), folded by mht_foldhash64_to_32 ()).
  *   - The non-TYPE_CONSTANT columns are skipped, as qexec_compare_valptr_with_tuple () skips them.
  */
 static void
@@ -26357,7 +26357,7 @@ qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash
 {
   REGU_VARIABLE_LIST regulist;
   DB_VALUE *dbvalp;
-  unsigned int h = 0;
+  UINT64 h = 0;
   int i = 0;
 
   regulist = outptr_list->valptrp;
@@ -26367,14 +26367,14 @@ qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash
       if (regulist->value.type == TYPE_CONSTANT)
 	{
 	  dbvalp = regulist->value.value.dbvalptr;
-	  h = mht_foldhash (h, mht_valhash (dbvalp, UINT_MAX));
+	  h = mht_combinehash64 (h, mht_valhash64 (dbvalp));
 	}
 
       regulist = regulist->next;
       i++;
     }
 
-  *hash_out = h;
+  *hash_out = mht_foldhash64_to_32 (h);
 }
 
 /*
@@ -26411,7 +26411,7 @@ qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD 
   TP_DOMAIN *domp;
   int i = 0;
   bool copy, is_null;
-  unsigned int h = 0, col_hash;
+  UINT64 h = 0, col_hash;
 
   regulist = outptr_list->valptrp;
 
@@ -26433,21 +26433,21 @@ qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD 
 	    }
 	  else
 	    {
-	      col_hash = mht_valhash (&dbval, UINT_MAX);
+	      col_hash = mht_valhash64 (&dbval);
 
 	      if (copy || DB_NEED_CLEAR (&dbval))
 		{
 		  pr_clear_value (&dbval);
 		}
 	    }
-	  h = mht_foldhash (h, col_hash);
+	  h = mht_combinehash64 (h, col_hash);
 	}
 
       regulist = regulist->next;
       i++;
     }
 
-  *hash_out = h;
+  *hash_out = mht_foldhash64_to_32 (h);
 
   return NO_ERROR;
 }

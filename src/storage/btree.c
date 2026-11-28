@@ -7738,7 +7738,7 @@ btree_get_stats_hash_finalize (UINT64 hash)
  *
  * Method:
  *   - (CBRD-27701) The string is mixed in by the hash of its collation (mht2str), which leaves out the trailing weights
- *     0, the trailing spaces among them.
+ *     0, the trailing spaces among them, in all its 64 bits.
  *   - Where the trailing spaces count, the number of trailing weights 0 is mixed in as well, counted as:
  *       + euckr_bin: the weights 0 lang_next_byte_weight_ko () returns (a NUL, or a space or an EUC space at a
  *         character's start)
@@ -7757,7 +7757,7 @@ btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
   int size = (str != NULL) ? db_get_string_size (value) : 0;
   int coll_id = db_get_string_collation (value);
   LANG_COLLATION *lang_coll = lang_get_collation (coll_id);
-  unsigned int hash_key;
+  UINT64 hash_key;
   int zeros = 0;		/* trailing weights 0, which mht2str leaves out */
 
   assert (lang_coll != NULL);
@@ -7801,7 +7801,7 @@ btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
  *
  * Method:
  *   - btree_get_stats_value_hash () mixes the whole value into 64 bits; only a type it does not list falls back to
- *     mht_valhash (). Strings follow the comparison of their collation (btree_get_stats_hash_string ()).
+ *     mht_valhash64 (). Strings follow the comparison of their collation (btree_get_stats_hash_string ()).
  *   - The result is finalized (CBRD-28213).
  *
  * Reason:
@@ -7941,7 +7941,7 @@ btree_get_stats_value_hash (const DB_VALUE * value)
       }
 
     default:
-      return mht_valhash (value, UINT_MAX);
+      return mht_valhash64 (value);
     }
 }
 

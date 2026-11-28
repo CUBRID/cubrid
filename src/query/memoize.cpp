@@ -460,10 +460,10 @@ namespace memoize
 
   size_t key::hash::operator() (const key *k) const
   {
-    unsigned int hash = 0;
+    UINT64 hash = 0;
     for (const DB_VALUE &dbval : k->m_values)
       {
-	hash = mht_foldhash (hash, mht_valhash (&dbval, UINT_MAX));
+	hash = mht_combinehash64 (hash, mht_valhash64 (&dbval));
       }
     return hash;
   }

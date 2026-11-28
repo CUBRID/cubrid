@@ -298,16 +298,14 @@ static int lang_split_key_euckr (const LANG_COLLATION * lang_coll, const bool is
 				 int *byte_size, bool ignore_trailing_space);
 STATIC_INLINE unsigned int lang_cp_to_weight_utf8 (const unsigned int cp, const unsigned int *weights,
 						   const int w_count) __attribute__ ((ALWAYS_INLINE));
-static unsigned int lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_utf8_w_contr (const LANG_COLLATION * lang_coll, const unsigned char *str,
-					       const int size);
-STATIC_INLINE void lang_hash_weight (unsigned int *hash_key, int *zeros, const unsigned int weight,
+static UINT64 lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_utf8_w_contr (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+STATIC_INLINE void lang_hash_weight (UINT64 * hash_key, int *zeros, const unsigned int weight,
 				     const bool hold_zero) __attribute__ ((ALWAYS_INLINE));
-static unsigned int lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_byte_en_cs (const LANG_COLLATION * lang_coll, const unsigned char *str,
-					     const int size);
-STATIC_INLINE unsigned int lang_hash_bytes (const unsigned char *str, int size, bool nul_as_space, bool to_upper)
+static UINT64 lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_byte_en_cs (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+STATIC_INLINE UINT64 lang_hash_bytes (const unsigned char *str, int size, bool nul_as_space, bool to_upper)
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 lang_hash_u64_add (UINT64 hash_key, UINT64 chunk, bool nul_as_space, bool to_upper)
   __attribute__ ((ALWAYS_INLINE));
@@ -316,8 +314,8 @@ STATIC_INLINE UINT64 lang_hash_u64_upper (UINT64 chunk) __attribute__ ((ALWAYS_I
 #if !defined (NDEBUG)
 static void lang_verify_mht2str_weights (const LANG_COLLATION * lang_coll);
 #endif
-static unsigned int lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
-static unsigned int lang_mht2str_binary (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
+static UINT64 lang_mht2str_binary (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size);
 static void lang_init_coll_en_ci (LANG_COLLATION * lang_coll);
 static void lang_init_coll_en_cs (LANG_COLLATION * lang_coll);
 static void lang_init_coll_Utf8_tr_cs (LANG_COLLATION * lang_coll);
@@ -3309,14 +3307,14 @@ lang_cp_to_weight_utf8 (const unsigned int cp, const unsigned int *weights, cons
  *   Step 2: read the weight of the next code point.
  *   Step 3: hash the weight, holding a weight 0 back.
  */
-static unsigned int
+static UINT64
 lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   const COLL_DATA *coll_data = &(lang_coll->coll);
   const unsigned int *weights = (lang_coll->built_in) ? coll_data->weights_ti : coll_data->weights;
   const unsigned char *str_end = str + size;
   unsigned char *str_next;
-  unsigned int hash_key = MHT_FNV_OFFSET;
+  UINT64 hash_key = MHT_FNV_OFFSET_64;
   int zeros = 0;		/* weights 0 not hashed yet */
   unsigned int cp, weight;
 
@@ -3362,13 +3360,13 @@ lang_mht2str_utf8 (const LANG_COLLATION * lang_coll, const unsigned char *str, c
  *   Step 1: read the weight of the next contraction or code point.
  *   Step 2: hash the weight, holding a weight 0 back.
  */
-static unsigned int
+static UINT64
 lang_mht2str_utf8_w_contr (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   const COLL_DATA *coll_data = &(lang_coll->coll);
   const unsigned char *str_end = str + size;
   unsigned char *str_next;
-  unsigned int hash_key = MHT_FNV_OFFSET;
+  UINT64 hash_key = MHT_FNV_OFFSET_64;
   int zeros = 0;		/* weights 0 not hashed yet */
   unsigned int weight;
 
@@ -3403,7 +3401,7 @@ lang_mht2str_utf8_w_contr (const LANG_COLLATION * lang_coll, const unsigned char
  *   A weight is one FNV-1a step, taken whole, not byte by byte; a weight 0 held back is the step (hash ^ 0) * prime.
  */
 STATIC_INLINE void
-lang_hash_weight (unsigned int *hash_key, int *zeros, const unsigned int weight, const bool hold_zero)
+lang_hash_weight (UINT64 * hash_key, int *zeros, const unsigned int weight, const bool hold_zero)
 {
   if (weight == 0)
     {
@@ -3416,9 +3414,9 @@ lang_hash_weight (unsigned int *hash_key, int *zeros, const unsigned int weight,
 
   for (; *zeros > 0; (*zeros)--)
     {
-      *hash_key *= MHT_FNV_PRIME;
+      *hash_key *= MHT_FNV_PRIME_64;
     }
-  *hash_key = (*hash_key ^ weight) * MHT_FNV_PRIME;
+  *hash_key = (*hash_key ^ weight) * MHT_FNV_PRIME_64;
 }
 
 /*
@@ -4578,13 +4576,13 @@ lang_strmatch_utf8_uca_w_coll_data (const COLL_DATA * coll_data, bool is_match, 
  *   Step 2: hash a backwards level 2 from the end.
  *   Step 3: combine the levels' hashes.
  */
-static unsigned int
+static UINT64
 lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   const COLL_DATA *coll_data = &(lang_coll->coll);
   const unsigned char *str_end = str + size;
   unsigned char *str_next;
-  unsigned int hash_key[4] = { MHT_FNV_OFFSET, MHT_FNV_OFFSET, MHT_FNV_OFFSET, MHT_FNV_OFFSET };	/* per level */
+  UINT64 hash_key[4] = { MHT_FNV_OFFSET_64, MHT_FNV_OFFSET_64, MHT_FNV_OFFSET_64, MHT_FNV_OFFSET_64 };	/* per level */
   int zeros[4] = { 0, 0, 0, 0 };	/* weights 0 of spaces not hashed yet */
   bool is_space;		/* the character is a space: its weights 0 are held, not skipped */
 
@@ -4686,7 +4684,8 @@ lang_mht2str_utf8_exp (const LANG_COLLATION * lang_coll, const unsigned char *st
     }
 
   /* Step 3: combine the levels' hashes */
-  return ((((hash_key[0] ^ hash_key[1]) * MHT_FNV_PRIME ^ hash_key[2]) * MHT_FNV_PRIME) ^ hash_key[3]) * MHT_FNV_PRIME;
+  return ((((hash_key[0] ^ hash_key[1]) * MHT_FNV_PRIME_64 ^ hash_key[2]) * MHT_FNV_PRIME_64) ^ hash_key[3]) *
+    MHT_FNV_PRIME_64;
 }
 
 /*
@@ -5888,7 +5887,7 @@ lang_strmatch_byte (const LANG_COLLATION * lang_coll, bool is_match, const unsig
  *   - A byte weighs itself, but 'a' to 'z' weigh as 'A' to 'Z', and a space and NUL weigh 0.
  *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
  */
-static unsigned int
+static UINT64
 lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   return lang_hash_bytes (str, size, true, true);
@@ -5905,7 +5904,7 @@ lang_mht2str_byte (const LANG_COLLATION * lang_coll, const unsigned char *str, c
  *   - A byte weighs itself, but a space and NUL weigh 0.
  *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
  */
-static unsigned int
+static UINT64
 lang_mht2str_byte_en_cs (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   return lang_hash_bytes (str, size, true, false);
@@ -5924,9 +5923,8 @@ lang_mht2str_byte_en_cs (const LANG_COLLATION * lang_coll, const unsigned char *
  *   Step 2: hash each 8 bytes (lang_hash_u64_add ()).
  *   Step 3: hash the bytes left, padded with NULs to 8 bytes; equal strings have the same size left, so the same
  *           padding.
- *   Step 4: fold the 64 bits into the 32 bits returned.
  */
-STATIC_INLINE unsigned int
+STATIC_INLINE UINT64
 lang_hash_bytes (const unsigned char *str, int size, bool nul_as_space, bool to_upper)
 {
   UINT64 hash_key;
@@ -5955,8 +5953,7 @@ lang_hash_bytes (const unsigned char *str, int size, bool nul_as_space, bool to_
       hash_key = lang_hash_u64_add (hash_key, chunk, nul_as_space, to_upper);
     }
 
-  /* Step 4: fold the 64 bits into the 32 bits returned */
-  return (unsigned int) (hash_key ^ (hash_key >> 32));
+  return hash_key;
 }
 
 /*
@@ -6754,11 +6751,11 @@ lang_strmatch_ko (const LANG_COLLATION * lang_coll, bool is_match, const unsigne
  *   Step 1: read the weight of the next byte.
  *   Step 2: hash the weight, holding a weight 0 back.
  */
-static unsigned int
+static UINT64
 lang_mht2str_ko (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   const unsigned char *str_end = str + size;
-  unsigned int hash_key = MHT_FNV_OFFSET;
+  UINT64 hash_key = MHT_FNV_OFFSET_64;
   int zeros = 0;		/* weights 0 not hashed yet */
   unsigned int weight;
   int trail = 0;		/* the current character's trail bytes not read yet */
@@ -6984,7 +6981,7 @@ lang_strmatch_binary (const LANG_COLLATION * lang_coll, bool is_match, const uns
  *   - A byte weighs itself, so only a NUL weighs 0.
  *   - Trailing weights 0 are not hashed, so strings that differ only in them hash alike.
  */
-static unsigned int
+static UINT64
 lang_mht2str_binary (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size)
 {
   return lang_hash_bytes (str, size, false, false);

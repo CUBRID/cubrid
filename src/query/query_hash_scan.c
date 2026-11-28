@@ -347,22 +347,22 @@ qdata_hash_scan_key_finish (unsigned int hash_val, HASH_METHOD hash_method)
  * qdata_hash_scan_key () - compute hash of aggregate key
  *   returns: hash value
  *   key(in): key
- *   ht_size(in): hash table size (in buckets)
+ *   ht_size(in): not used: the key hashes in full
  */
 unsigned int
 qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_method)
 {
   HASH_SCAN_KEY *ckey = (HASH_SCAN_KEY *) key;
-  unsigned int hash_val = 0;
+  UINT64 hash_val = 0;
   int i;
 
   /* build hash value */
   for (i = 0; i < ckey->val_count; i++)
     {
-      hash_val = qdata_hash_scan_key_fold (hash_val, ckey->values[i], ht_size);
+      hash_val = qdata_hash_scan_key_combine (hash_val, ckey->values[i]);
     }
 
-  return qdata_hash_scan_key_finish (hash_val, hash_method);
+  return qdata_hash_scan_key_finish (mht_foldhash64_to_32 (hash_val), hash_method);
 }
 
 /*

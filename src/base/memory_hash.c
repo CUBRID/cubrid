@@ -110,12 +110,11 @@ static unsigned int mht_3str_pseudo_key (const void *key, int key_size, const un
 static unsigned int mht_4str_pseudo_key (const void *key, int key_size);
 static unsigned int mht_5str_pseudo_key (const void *key, int key_size);
 
-STATIC_INLINE unsigned int mht_mixhash (unsigned int hash) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE unsigned int mht_mixhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE unsigned int mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE unsigned int mht_hash_multiset (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE unsigned int mht_hash_sequence (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
-static unsigned int mht_hash_element (const DB_VALUE * val);
+STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_multiset (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_hash_sequence (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
+static UINT64 mht_hash_element (const DB_VALUE * val);
 
 static int mht_rehash (MHT_TABLE * ht);
 
@@ -572,43 +571,23 @@ mht_ptrhash (const void *key, const unsigned int ht_size)
 }
 
 /*
- * mht_mixhash - mix the bits of a 32-bit hash by MurmurHash3's fmix32
+ * mht_mixhash64 - mix the bits of a 64-bit hash by MurmurHash3's fmix64
  *   return: hash value
  *   hash(in): the hash
  *
  * Behavior:
- *   mht_valhash () mixes with it once every value's hash that mht_mixhash64_to_32 () has not mixed already.
+ *   mht_valhash64 () mixes with it once every value's hash that is not made of mht_valhash64 () results already.
  *
  * Reason:
  *   - A table that indexes by the low bits (hash & mask, as mht_get_hls () does) sees only them, and a value's hash can
  *     keep patterns there:
  *       + a DATE is its own hash
  *       + the low bits of FNV-1a depend only on the low bits of its inputs: a multiply carries only into the high bits
- *   - The mix makes the low bits depend on all the bits.
+ *   - The mix makes every bit depend on all the bits, so mht_valhash () can fold the halves: high ^ low of an unmixed
+ *     value would hash alike every value whose halves XOR to the same word, such as (a << 32) | a.
  */
-STATIC_INLINE unsigned int
-mht_mixhash (unsigned int hash)
-{
-  hash ^= hash >> 16;
-  hash *= 0x85ebca6bu;
-  hash ^= hash >> 13;
-  hash *= 0xc2b2ae35u;
-  hash ^= hash >> 16;
-
-  return hash;
-}
-
-/*
- * mht_mixhash64_to_32 - mix the bits of a 64-bit value by MurmurHash3's fmix64 and take the high 32 bits
- *   return: hash value
- *   hash(in): the value
- *
- * Reason:
- *   The value is mixed before the cut to 32 bits: high ^ low would hash alike every value whose halves XOR to the same
- *   word, such as (a << 32) | a.
- */
-STATIC_INLINE unsigned int
-mht_mixhash64_to_32 (UINT64 hash)
+STATIC_INLINE UINT64
+mht_mixhash64 (UINT64 hash)
 {
   hash ^= hash >> 33;
   hash *= 0xff51afd7ed558ccdULL;
@@ -616,12 +595,12 @@ mht_mixhash64_to_32 (UINT64 hash)
   hash *= 0xc4ceb9fe1a85ec53ULL;
   hash ^= hash >> 33;
 
-  return (unsigned int) (hash >> 32);
+  return hash;
 }
 
 /*
  * mht_hash_double - hash a FLOAT, DOUBLE or MONETARY value by the bits of the DOUBLE it equals
- *   return: hash value
+ *   return: hash value, not mixed
  *   d(in): the value; a FLOAT is widened to DOUBLE, a MONETARY gives its amount
  *
  * Behavior:
@@ -631,14 +610,14 @@ mht_mixhash64_to_32 (UINT64 hash)
  * Method:
  *   Before the bits are read, adding 0.0 turns -0.0 into 0.0 and every NaN is replaced by NAN.
  */
-STATIC_INLINE unsigned int
+STATIC_INLINE UINT64
 mht_hash_double (double d)
 {
   UINT64 bits;
 
   d = (isnan (d)) ? NAN : d + 0.0;
   memcpy (&bits, &d, sizeof (bits));
-  return mht_mixhash64_to_32 (bits);
+  return bits;
 }
 
 /*
@@ -656,12 +635,12 @@ mht_hash_double (double d)
  *     the BIGINT range as the BIGINT, any other as the DOUBLE.
  *   - A string that does not convert hashes as the string.
  */
-static unsigned int
+static UINT64
 mht_hash_json (const DB_VALUE * val)
 {
   const JSON_DOC *doc = db_get_json_document (val);
   DB_VALUE scalar;
-  unsigned int hash = 0;
+  UINT64 hash = 0;
 
   db_make_null (&scalar);
   if (db_json_doc_is_uncomparable (doc))
@@ -669,7 +648,7 @@ mht_hash_json (const DB_VALUE * val)
       /* the body text mr_cmpval_json () compares: '{"a": 1}' = '{"a":1}' */
       (void) db_make_string (&scalar, db_json_get_json_body_from_document (*doc));
       scalar.need_clear = true;
-      hash = mht_valhash (&scalar, UINT_MAX);
+      hash = mht_valhash64 (&scalar);
     }
   else if (db_convert_json_into_scalar (val, &scalar) == NO_ERROR)
     {
@@ -708,12 +687,12 @@ mht_hash_json (const DB_VALUE * val)
 	    {
 	      db_make_double (&number_value, number);
 	    }
-	  hash = mht_valhash (&number_value, UINT_MAX);
+	  hash = mht_valhash64 (&number_value);
 	}
       else
 	{
 	  /* an integer by its value, a string that does not convert as the string */
-	  hash = mht_valhash (&scalar, UINT_MAX);
+	  hash = mht_valhash64 (&scalar);
 	}
     }
 
@@ -730,12 +709,12 @@ mht_hash_json (const DB_VALUE * val)
  *   The sum ignores the order: two collections that compare equal hold equal elements, as many of each, in any order
  *   and of any collection type (setobj_compare (), setobj_compare_order ()).
  */
-STATIC_INLINE unsigned int
+STATIC_INLINE UINT64
 mht_hash_multiset (const DB_VALUE * val)
 {
   COL *col = NULL;
   DB_VALUE *element;
-  unsigned int hash = 0;
+  UINT64 hash = 0;
 
   if (set_get_setobj (db_get_set (val), &col, 0) == NO_ERROR && col != NULL)
     {
@@ -757,15 +736,15 @@ mht_hash_multiset (const DB_VALUE * val)
  *   val(in): a non-NULL SEQUENCE
  *
  * Behavior:
- *   The elements are folded in order (mht_foldhash ()), as the comparison takes two sequences element by element in
+ *   The elements are combined in order (mht_combinehash64 ()), as the comparison takes two sequences element by element in
  *   order: {a, b} and {b, a} hash apart.
  */
-STATIC_INLINE unsigned int
+STATIC_INLINE UINT64
 mht_hash_sequence (const DB_VALUE * val)
 {
   COL *col = NULL;
   DB_VALUE *element;
-  unsigned int hash = 0;
+  UINT64 hash = 0;
 
   if (set_get_setobj (db_get_set (val), &col, 0) == NO_ERROR && col != NULL)
     {
@@ -773,7 +752,7 @@ mht_hash_sequence (const DB_VALUE * val)
 	{
 	  if (setobj_get_element_ptr (col, i, &element) == NO_ERROR)
 	    {
-	      hash = mht_foldhash (hash, mht_hash_element (element));
+	      hash = mht_combinehash64 (hash, mht_hash_element (element));
 	    }
 	}
     }
@@ -787,10 +766,10 @@ mht_hash_sequence (const DB_VALUE * val)
  *   val(in): the element
  *
  * Behavior:
- *   A scalar hashes as a key (mht_valhash ()): a number by its value within its family. The planner refuses a pair of
+ *   A scalar hashes as a key (mht_valhash64 ()): a number by its value within its family. The planner refuses a pair of
  *   collections whose elements of two families could meet (domain_hashable_collections ()).
  */
-static unsigned int
+static UINT64
 mht_hash_element (const DB_VALUE * val)
 {
   if (DB_IS_NULL (val))
@@ -811,15 +790,44 @@ mht_hash_element (const DB_VALUE * val)
       return mht_hash_multiset (val);
 
     default:
-      return mht_valhash (val, UINT_MAX);
+      return mht_valhash64 (val);
     }
 }
 
 /*
- * mht_valhash - hash a DB_VALUE key
+ * mht_valhash - hash a DB_VALUE key for a hash table
  *   return: hash value mod ht_size; 0 for a NULL value
  *   key(in): the DB_VALUE
  *   ht_size(in): size of hash table; UINT_MAX for the whole hash
+ *
+ * Method:
+ *   The 64 bits of mht_valhash64 () folded into 32 (mht_foldhash64_to_32 ()).
+ */
+unsigned int
+mht_valhash (const void *key, const unsigned int ht_size)
+{
+  unsigned int hash;
+
+  if (unlikely (ht_size <= 1))
+    {
+      return 0;
+    }
+
+  hash = mht_foldhash64_to_32 (mht_valhash64 ((const DB_VALUE *) key));
+
+  /* ht_size UINT_MAX asks for the whole hash: hash % UINT_MAX, without the division */
+  if (ht_size == UINT_MAX)
+    {
+      return (hash == UINT_MAX) ? 0 : hash;
+    }
+
+  return hash % ht_size;
+}
+
+/*
+ * mht_valhash64 - hash a DB_VALUE key in 64 bits
+ *   return: hash value; 0 for a NULL value
+ *   val(in): the DB_VALUE
  *
  * Behavior:
  *   - Numbers a comparison finds equal hash alike within two families, the hash types NUMERIC and DOUBLE of
@@ -831,14 +839,13 @@ mht_hash_element (const DB_VALUE * val)
  *       + no hash of the exact value can follow the comparison
  *       + a caller hashes such a pair in its common domain (domain_resolve_hash_key ())
  */
-unsigned int
-mht_valhash (const void *key, const unsigned int ht_size)
+UINT64
+mht_valhash64 (const DB_VALUE * val)
 {
-  const DB_VALUE *val = (const DB_VALUE *) key;
-  unsigned int hash = 0;
-  bool is_mixed = false;	/* hashed by mht_mixhash64_to_32 () or from mht_valhash () results, which mix all the bits */
+  UINT64 hash = 0;
+  bool is_mixed = false;	/* hashed from mht_valhash64 () results, which mix all the bits */
 
-  if (unlikely (val == NULL || DB_IS_NULL (val) || ht_size <= 1))
+  if (unlikely (val == NULL || DB_IS_NULL (val)))
     {
       return 0;
     }
@@ -846,41 +853,34 @@ mht_valhash (const void *key, const unsigned int ht_size)
   switch (db_value_type (val))
     {
     case DB_TYPE_SMALLINT:
-      hash = mht_mixhash64_to_32 (numeric_hash_int64 (db_get_short (val)));
-      is_mixed = true;
+      hash = numeric_hash_int64 (db_get_short (val));
       break;
 
     case DB_TYPE_INTEGER:
-      hash = mht_mixhash64_to_32 (numeric_hash_int64 (db_get_int (val)));
-      is_mixed = true;
+      hash = numeric_hash_int64 (db_get_int (val));
       break;
 
     case DB_TYPE_BIGINT:
-      hash = mht_mixhash64_to_32 (numeric_hash_int64 (db_get_bigint (val)));
-      is_mixed = true;
+      hash = numeric_hash_int64 (db_get_bigint (val));
       break;
 
     case DB_TYPE_NUMERIC:
       /* 1.0 and 1.00, of any precision and scale, hash alike */
-      hash = mht_mixhash64_to_32 (numeric_db_value_hash (val));
-      is_mixed = true;
+      hash = numeric_db_value_hash (val);
       break;
 
     case DB_TYPE_FLOAT:
       /* as the DOUBLE it equals, so a FLOAT and a DOUBLE of one value hash alike */
       hash = mht_hash_double (db_get_float (val));
-      is_mixed = true;
       break;
 
     case DB_TYPE_DOUBLE:
       hash = mht_hash_double (db_get_double (val));
-      is_mixed = true;
       break;
 
     case DB_TYPE_MONETARY:
       /* by its amount, as mr_cmpval_money () compares */
       hash = mht_hash_double (db_get_monetary (val)->amount);
-      is_mixed = true;
       break;
 
     case DB_TYPE_CHAR:
@@ -931,16 +931,14 @@ mht_valhash (const void *key, const unsigned int ht_size)
     case DB_TYPE_DATETIMELTZ:
       {
 	const DB_DATETIME *datetime = db_get_datetime (val);
-	hash = mht_mixhash64_to_32 (((UINT64) datetime->date << 32) | datetime->time);
-	is_mixed = true;
+	hash = ((UINT64) datetime->date << 32) | datetime->time;
       }
       break;
 
     case DB_TYPE_DATETIMETZ:
       {
 	const DB_DATETIME *datetime = &db_get_datetimetz (val)->datetime;
-	hash = mht_mixhash64_to_32 (((UINT64) datetime->date << 32) | datetime->time);
-	is_mixed = true;
+	hash = ((UINT64) datetime->date << 32) | datetime->time;
       }
       break;
 
@@ -967,7 +965,7 @@ mht_valhash (const void *key, const unsigned int ht_size)
 	db_make_null (&element);
 	if (set_size (set) == 3 && set_get_element (set, 2, &element) == NO_ERROR)
 	  {
-	    hash = mht_valhash (&element, UINT_MAX);
+	    hash = mht_valhash64 (&element);
 	    (void) pr_clear_value (&element);
 	  }
 	is_mixed = true;
@@ -976,7 +974,7 @@ mht_valhash (const void *key, const unsigned int ht_size)
 
     case DB_TYPE_MIDXKEY:
       {
-	/* the columns are folded in order (mht_foldhash ()), as the comparison takes a key column by column in order:
+	/* the columns are combined in order (mht_combinehash64 ()), as the comparison takes a key column by column in order:
 	 * (a, b) and (b, a) hash apart */
 	DB_MIDXKEY *midxkey = db_get_midxkey (val);
 	DB_VALUE element;
@@ -988,7 +986,7 @@ mht_valhash (const void *key, const unsigned int ht_size)
 	    db_make_null (&element);
 	    if (pr_midxkey_get_element_nocopy (midxkey, i, &element, &prev_index, &prev_ptr) == NO_ERROR)
 	      {
-		hash = mht_foldhash (hash, mht_valhash (&element, UINT_MAX));
+		hash = mht_combinehash64 (hash, mht_valhash64 (&element));
 
 		/* a compressed string is read into buffers of its own even without a copy */
 		(void) pr_clear_value (&element);
@@ -1031,18 +1029,7 @@ mht_valhash (const void *key, const unsigned int ht_size)
       break;
     }
 
-  if (!is_mixed)
-    {
-      hash = mht_mixhash (hash);
-    }
-
-  /* ht_size UINT_MAX asks for the whole hash: hash % UINT_MAX, without the division */
-  if (ht_size == UINT_MAX)
-    {
-      return (hash == UINT_MAX) ? 0 : hash;
-    }
-
-  return hash % ht_size;
+  return (is_mixed) ? hash : mht_mixhash64 (hash);
 }
 
 
@@ -2853,8 +2840,8 @@ mht_put_hls_internal (MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY * entry
  *   n(in): requested minimum number of buckets
  *
  * Note: HASH LIST SCAN tables index buckets with a bit-mask (hash & (size - 1)) instead of a modulo. Their hash values
- *       are already avalanche-mixed (mht_mixhash () or mht_mixhash64_to_32 ()), so the low bits spread evenly across
- *       a power-of-two table.
+ *       are folded from an avalanche mix (mht_mixhash64 ()), so the low bits spread evenly across a power-of-two
+ *       table.
  */
 static unsigned int
 mht_next_power_of_2 (unsigned int n)

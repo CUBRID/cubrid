@@ -35,13 +35,15 @@
 
 #define ROTL32(x,r) \
   (((x) << (r)) | ((x) >> (32 - (r))))
+#define ROTL64(x,r) \
+  (((x) << (r)) | ((x) >> (64 - (r))))
 
 /*
- * The standard 32-bit offset basis (0x811C9DC5) and prime (0x01000193) of the FNV-1a hash (Fowler-Noll-Vo, public
- * domain): http://www.isthe.com/chongo/tech/comp/fnv/
+ * The standard 64-bit offset basis (0xCBF29CE484222325) and prime (0x100000001B3) of the FNV-1a hash (Fowler-Noll-Vo,
+ * public domain): http://www.isthe.com/chongo/tech/comp/fnv/
  */
-#define MHT_FNV_OFFSET 2166136261u
-#define MHT_FNV_PRIME 16777619u
+#define MHT_FNV_OFFSET_64 14695981039346656037ULL
+#define MHT_FNV_PRIME_64 1099511628211ULL
 
 /*
  * round (2^64 / pi), an odd number: the 64-bit multiplier of FxHasher (rustc-hash 1.x). lang_hash_u64_add () uses it
@@ -101,7 +103,9 @@ extern unsigned int mht_numhash (const void *key, const unsigned int ht_size);
 
 extern unsigned int mht_ptrhash (const void *ptr, const unsigned int ht_size);
 extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
-STATIC_INLINE unsigned int mht_foldhash (unsigned int hash, unsigned int value_hash) __attribute__ ((ALWAYS_INLINE));
+extern UINT64 mht_valhash64 (const DB_VALUE * val);
+STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 extern int mht_compare_identifiers_equal (const void *key1, const void *key2);
 extern int mht_compare_strings_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ints_are_equal (const void *key1, const void *key2);
@@ -201,19 +205,31 @@ extern unsigned int mht_hls_slot_count (int est_size);
 /* for HASH LIST SCAN (end) */
 
 /*
- * mht_foldhash - fold the hash of one value into the hash of the values before it
+ * mht_combinehash64 - combine the 64-bit hash of one value into the hash of the values before it
  *   return: hash value
  *   hash(in): the hash of the values before it, 0 for the first
- *   value_hash(in): the hash of the value
+ *   value_hash(in): the hash of the value (mht_valhash64 ())
  *
  * Method:
- *   Callers fold the hashes of several values in order (a key of columns, a SEQUENCE, a midxkey) with it. The rotation
- *   makes the order of the values count, so (a, b) and (b, a) hash apart.
+ *   Callers combine the hashes of several values in order with it (a key of columns, a SEQUENCE, a midxkey) and fold
+ *   the result into 32 bits where they need it (mht_foldhash64_to_32 ()). The rotation makes the order of the values
+ *   count, so (a, b) and (b, a) hash apart.
+ */
+STATIC_INLINE UINT64
+mht_combinehash64 (UINT64 hash, UINT64 value_hash)
+{
+  return ROTL64 (hash, 13) ^ value_hash;
+}
+
+/*
+ * mht_foldhash64_to_32 - fold a 64-bit hash into 32 bits by XOR of the halves
+ *   return: hash value
+ *   hash(in): a hash whose bits are mixed (mht_valhash64 ()): the halves of an unmixed one can cancel out
  */
 STATIC_INLINE unsigned int
-mht_foldhash (unsigned int hash, unsigned int value_hash)
+mht_foldhash64_to_32 (UINT64 hash)
 {
-  return ROTL32 (hash, 13) ^ value_hash;
+  return (unsigned int) (hash ^ (hash >> 32));
 }
 
 #endif /* _MEMORY_HASH_H_ */

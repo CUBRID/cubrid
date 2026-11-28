@@ -27,7 +27,7 @@
 #include "system.h"		/* HL_HEAPID */
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
-#include "memory_hash.h"	/* mht_foldhash (), mht_valhash () */
+#include "memory_hash.h"	/* mht_combinehash64 (), mht_valhash64 () */
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 #define HASH_LIST_SCAN_DUMP_HASH_TABLE 0
@@ -143,8 +143,8 @@ void qdata_free_hscan_key (THREAD_ENTRY * thread_p, HASH_SCAN_KEY * key, int val
 
 int qdata_build_hscan_key (THREAD_ENTRY * thread_p, VAL_DESCR * vd, REGU_VARIABLE_LIST regu_list, HASH_SCAN_KEY * key);
 unsigned int qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_method);
-STATIC_INLINE unsigned int qdata_hash_scan_key_fold (unsigned int hash_val, const DB_VALUE * value,
-						     unsigned int ht_size) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 qdata_hash_scan_key_combine (UINT64 hash_val, const DB_VALUE * value)
+  __attribute__ ((ALWAYS_INLINE));
 unsigned int qdata_hash_scan_key_finish (unsigned int hash_val, HASH_METHOD hash_method);
 
 int qdata_print_hash_scan_entry (THREAD_ENTRY * thread_p, FILE * fp, const void *data, const void *type_list,
@@ -177,22 +177,21 @@ extern void fhs_dump (THREAD_ENTRY * thread_p, FHSID * fhsid);
 /* end : FILE HASH SCAN */
 
 /*
- * qdata_hash_scan_key_fold () - fold one key value into the hash of the values before it
+ * qdata_hash_scan_key_combine () - combine one key value into the 64-bit hash of the values before it
  *   returns: the hash of the values so far
  *   hash_val(in): the hash of the values before this one (0 before the first)
  *   value(in): the key value
- *   ht_size(in): hash table size (in buckets)
  *
  * Behavior:
- *   Folding a key's values in key order from 0, then qdata_hash_scan_key_finish (), gives qdata_hash_scan_key ()'s
- *   hash, for a caller that has the values one at a time.
+ *   Combining a key's values in key order from 0, then mht_foldhash64_to_32 () and qdata_hash_scan_key_finish (),
+ *   gives qdata_hash_scan_key ()'s hash, for a caller that has the values one at a time.
  */
-STATIC_INLINE unsigned int
-qdata_hash_scan_key_fold (unsigned int hash_val, const DB_VALUE * value, unsigned int ht_size)
+STATIC_INLINE UINT64
+qdata_hash_scan_key_combine (UINT64 hash_val, const DB_VALUE * value)
 {
-  unsigned int value_hash = mht_valhash (value, ht_size);
+  UINT64 value_hash = mht_valhash64 (value);
 
-  hash_val = mht_foldhash (hash_val, value_hash);
+  hash_val = mht_combinehash64 (hash_val, value_hash);
   return (hash_val != 0) ? hash_val : value_hash;
 }
 

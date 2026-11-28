@@ -222,21 +222,22 @@ sq_unpack_val (SQ_VAL * v, REGU_VARIABLE * retp)
  *   ht_size(in): The size of the hash table.
  *   
  * Method:
- *   The hashes of the key's values are folded in order (mht_foldhash ()), and the result is taken modulo ht_size.
+ *   The 64-bit hashes of the key's values are combined in order (mht_combinehash64 ()), and the result is folded
+ *   into 32 bits (mht_foldhash64_to_32 ()) and taken modulo ht_size.
  */
 unsigned int
 sq_hash_func (const void *key, unsigned int ht_size)
 {
   SQ_KEY *k = (SQ_KEY *) key;
   int i;
-  unsigned int h = 0;
+  UINT64 h = 0;
 
-  /* each value's whole hash (UINT_MAX), folded by rotation: a shift would push the earlier values' bits out */
+  /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
   for (i = 0; i < k->n_elements; i++)
     {
-      h = mht_foldhash (h, mht_valhash (k->dbv_array[i], UINT_MAX));
+      h = mht_combinehash64 (h, mht_valhash64 (k->dbv_array[i]));
     }
-  return h % ht_size;
+  return mht_foldhash64_to_32 (h) % ht_size;
 }
 
 /*

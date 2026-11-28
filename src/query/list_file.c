@@ -5986,21 +5986,21 @@ qfile_compare_tran_id (const void *t1, const void *t2)
 static unsigned int
 qfile_hash_db_value_array (const void *key, unsigned int htsize)
 {
-  unsigned int hash = 0;
+  UINT64 hash = 0;
   int i;
   const DB_VALUE_ARRAY *array = (const DB_VALUE_ARRAY *) key;
   const DB_VALUE *val;
 
   if (key != NULL && array->size > 0)
     {
-      /* each value's whole hash (UINT_MAX), folded by rotation: a shift would push the earlier values' bits out */
+      /* each value's 64-bit hash, combined by rotation: a shift would push the earlier values' bits out */
       for (i = 0, val = array->vals; i < array->size; i++, val++)
 	{
-	  hash = mht_foldhash (hash, mht_valhash (val, UINT_MAX));
+	  hash = mht_combinehash64 (hash, mht_valhash64 (val));
 	}
     }
 
-  return (hash % htsize);
+  return (mht_foldhash64_to_32 (hash) % htsize);
 }
 
 /*

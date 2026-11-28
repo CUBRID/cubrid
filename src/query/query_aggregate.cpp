@@ -3450,8 +3450,7 @@ qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h)
   unsigned int w;
   unsigned char rank;
 
-  /* h needs no mixing: mht_valhash () ends the hash of every key value with a mix (mht_mixhash () or
-   * mht_mixhash64_to_32 ()) */
+  /* h needs no mixing: qdata_hash_agg_hkey () folds a combination of mixed hashes (mht_valhash64 ()) */
   w = h << 10;
   /* 1 + the leading zeros of the 22 bits after the prefix, 23 when all are zero */
   rank = (w == 0) ? 23 : (unsigned char) (__builtin_clz (w) + 1);
@@ -3504,11 +3503,11 @@ qdata_key_sketch_estimate (const unsigned char *regs)
  * qdata_hash_agg_hkey () - compute hash of aggregate key
  *   returns: hash value
  *   key(in): key
- *   ht_size(in): hash table size (in buckets)
+ *   ht_size(in): not used: the key hashes in full
  *
  * Behavior:
- *   - Keys the comparison finds equal hash alike (mht_valhash ()), but for the keys qexec_gby_keys_hash_as_compared ()
- *     rejects.
+ *   - Keys the comparison finds equal hash alike (mht_valhash64 ()), but for the keys
+ *     qexec_gby_keys_hash_as_compared () rejects.
  *   - The hash merge of the GROUP BY leftovers (qexec_gby_hash_merge ()) meets two groups only when their hashes are
  *     equal, so it leaves those keys to the sort.
  */
@@ -3516,16 +3515,16 @@ unsigned int
 qdata_hash_agg_hkey (const void *key, unsigned int ht_size)
 {
   aggregate_hash_key *ckey = (aggregate_hash_key *) key;
-  unsigned int hash_val = 0;
+  UINT64 hash_val = 0;
   int i;
 
   /* build hash value */
   for (i = 0; i < ckey->val_count; i++)
     {
-      hash_val = mht_foldhash (hash_val, mht_valhash (ckey->values[i], ht_size));
+      hash_val = mht_combinehash64 (hash_val, mht_valhash64 (ckey->values[i]));
     }
 
-  return hash_val;
+  return mht_foldhash64_to_32 (hash_val);
 }
 
 /*
