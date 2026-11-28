@@ -3333,12 +3333,12 @@ domain_hashable_resolve (const TP_DOMAIN * first, const TP_DOMAIN * second, cons
       return false;
     }
 
-  /* a collection against another type: type checking refuses to compare them, so only NULL reaches here, a host
-   * variable under arithmetic; a pair like this is not hashable, since its values converted to a common domain need
-   * not compare as they did */
+  /* exactly one of them a collection: type checking refuses such a comparison only without host variables, so an
+   * expression of a host variable reaches here in a fixed domain (COALESCE (s, ?) in VARCHAR, s - ? bound to NULL in
+   * NULL); a pair like this is not hashable, since its values converted to a common domain need not compare as they
+   * did */
   if (unlikely (TP_IS_SET_TYPE (TP_DOMAIN_TYPE (first)) != TP_IS_SET_TYPE (TP_DOMAIN_TYPE (second))))
     {
-      assert (TP_DOMAIN_TYPE (first) == DB_TYPE_NULL || TP_DOMAIN_TYPE (second) == DB_TYPE_NULL);
       return false;
     }
 
