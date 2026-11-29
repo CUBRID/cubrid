@@ -399,7 +399,6 @@ struct la_info
   bool required_lsa_changed;
   int status;
   bool is_apply_info_updated;	/* whether catalog is partially updated or not */
-  bool marker_cleanup_pending;	/* another bounded delete is needed even when no new task retires */
 
   int num_unflushed;
 
@@ -581,6 +580,63 @@ static thread_local int la_sql_compile_depth = 0;
  * workers' statements waiting too: wait a bounded time, then abort and store the apply info at the next interval. */
 #define LA_COORDINATOR_WAIT_MSECS 1000
 
+/* The apply info row (_db_ha_apply_info) is stored by the apply info thread (la_apply_info_thread_main) on a client
+ * connection of its own, so the coordinator keeps reading the log and feeding the workers while the server commits
+ * it. The coordinator only copies what the row is to hold into la_Apply_info_values (la_apply_info_publish), as it
+ * retires tasks and at the interval of its main loop; the thread stores the latest copy once per
+ * ha_applylogdb_max_commit_interval_in_msecs when it changed. The coordinator still stores by itself where it must
+ * know the row is stored before it goes on (la_log_commit: a change of state, a server state record, the final
+ * store), and whenever the thread is not running. A store holds la_sql_compile_mutex for its whole transaction
+ * (la_coordinator_tran_begin), so one transaction at a time writes the row and the statistics. */
+typedef struct la_apply_info_values LA_APPLY_INFO_VALUES;
+struct la_apply_info_values
+{
+  LOG_LSA committed_lsa;
+  LOG_LSA committed_rep_lsa;
+  LOG_LSA append_lsa;
+  LOG_LSA eof_lsa;
+  LOG_LSA final_lsa;
+  LOG_LSA required_lsa;
+  time_t log_record_time;
+  time_t log_commit_time;
+  unsigned long insert_counter;
+  unsigned long update_counter;
+  unsigned long delete_counter;
+  unsigned long schema_counter;
+  unsigned long commit_counter;
+  unsigned long fail_counter;
+  LA_STAT_APPLIER applier;
+};
+
+enum la_apply_info_thread_state
+{
+  LA_APPLY_INFO_THREAD_NONE,
+  LA_APPLY_INFO_THREAD_STARTING,
+  LA_APPLY_INFO_THREAD_RUNNING,
+  LA_APPLY_INFO_THREAD_FAILED
+};
+
+/* la_Apply_info_mutex guards the variables after it up to la_Apply_info_thread_error, and la_Info.stored_required_lsa
+ * while the thread runs */
+static pthread_mutex_t la_Apply_info_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* the thread waits on it with a deadline on CLOCK_MONOTONIC, as the other applier waits do, so a change of the system
+ * time does not stretch or cut its store interval (la_cond_init_monotonic in la_apply_info_thread_start) */
+static pthread_cond_t la_Apply_info_cond = PTHREAD_COND_INITIALIZER;
+static bool la_Apply_info_cond_monotonic = false;
+static LA_APPLY_INFO_VALUES la_Apply_info_values;	/* the latest values the coordinator published */
+static UINT64 la_Apply_info_publish_count = 0;	/* bumped by every publish */
+static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; published with fail_counter */
+static bool la_Apply_info_thread_stop = false;
+static la_apply_info_thread_state la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
+static int la_Apply_info_thread_error = NO_ERROR;	/* the server went down while the thread stored */
+/* the coordinator's own: whether the thread runs and stores what is published */
+static bool la_Apply_info_thread_running = false;
+static pthread_t la_Apply_info_thread;
+
+/* another bounded delete of markers is needed even when no new task retires; set by the store, read by the
+ * coordinator's main loop */
+static std::atomic<bool> la_Marker_cleanup_pending (false);
+
 /* ranges of commit LSAs the previous run marked as applied above last_committed_lsa, sorted by their first LSA and
  * not overlapping; set at startup, read-only while the workers run (see LA_APPLIED_TX_MARKER_NAME) */
 static LA_LSA_RANGE *la_Applied_tx_markers = NULL;
@@ -623,11 +679,11 @@ static void la_decache_page_buffers (LOG_PAGEID from, LOG_PAGEID to);
 static int la_find_required_lsa (LOG_LSA * required_lsa);
 
 static int la_get_ha_apply_info (const char *log_path, const char *prefix_name, LA_HA_APPLY_INFO * ha_apply_info);
-static int la_insert_ha_apply_info (DB_DATETIME * creation_time);
+static int la_insert_ha_apply_info (DB_DATETIME * creation_time, const LA_APPLY_INFO_VALUES * values);
 static int la_allocate_apply_stream_id (INT64 * stream_id);
 static int la_update_ha_apply_info_start_time (void);
 static int la_get_last_ha_applied_info (void);
-static int la_update_ha_last_applied_info (void);
+static int la_update_ha_last_applied_info (const LA_APPLY_INFO_VALUES * values);
 static int la_delete_ha_apply_info (void);
 static int la_load_applied_tx_markers (void);
 static void la_free_applied_tx_markers (void);
@@ -750,6 +806,9 @@ static bool la_is_done_state (int ha_server_state);
 static bool la_record_end_is_stale (void);
 static int la_change_state (void);
 static int la_log_commit (bool update_commit_time);
+static int la_log_commit_in_background (bool update_commit_time);
+static void la_coordinator_wait_caught_up (void);
+static void la_log_commit_prepare (bool update_commit_time);
 static unsigned long la_get_mem_size (void);
 static int la_check_mem_size (void);
 static int la_check_time_commit (struct timeval *time, unsigned int threshold);
@@ -789,6 +848,13 @@ static void la_stop_apply_workers (void);
 static void la_free_unretired_fragments (void);
 static void la_free_pending_fragment (const LA_TASK * task, void *arg);
 static int la_coordinator_commit_apply_info (bool final_store);
+static int la_apply_info_store (bool final_store, bool * stored);
+static void la_apply_info_collect (LA_APPLY_INFO_VALUES * values);
+static void la_apply_info_publish (void);
+static void la_apply_info_thread_start (void);
+static void la_apply_info_thread_stop (void);
+static int la_apply_info_thread_get_error (void);
+static void *la_apply_info_thread_main (void *arg);
 static void la_coordinator_release_apply_slot (LA_INFLIGHT_ENTRY * entry);
 static void la_coordinator_add_result_stats (const LA_RESULT * result);
 static int la_coordinator_store_apply_info_at_interval (void);
@@ -984,21 +1050,32 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
 /*
  * la_coordinator_store_apply_info_at_interval() - store _db_ha_apply_info at most once per
  *   ha_applylogdb_max_commit_interval_in_msecs
- *   return: NO_ERROR or an error from storing the apply info
+ *   return: NO_ERROR, or an error from storing the apply info, or the server error the apply info thread met
  *
  * Note:
  *   Storing on every retire makes each retire a commit on this server. In a mutual HA pair the peer applier
  *   retires it as an empty commit and stores again, and the two appliers feed each other empty transactions
- *   without end. Progress retired within an interval is stored by the first retire after it, or, when no task
- *   retires any more, by the main loop's periodic commit (la_log_commit).
+ *   without end. While the apply info thread runs, each retire only publishes the progress and the thread stores
+ *   it at that interval, also after the last retire. Without the thread, progress retired within an interval is
+ *   stored by the first retire after it, or, when no task retires any more, by the main loop's periodic commit
+ *   (la_log_commit).
  */
 static int
 la_coordinator_store_apply_info_at_interval (void)
 {
   static UINT64 last_store_ns = 0;
-  UINT64 now_ns = la_monotonic_now_ns ();
-  UINT64 interval_ns = (UINT64) prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS) * 1000000ULL;
+  UINT64 now_ns;
+  UINT64 interval_ns;
 
+  if (la_Apply_info_thread_running)
+    {
+      la_apply_info_publish ();
+
+      return la_apply_info_thread_get_error ();
+    }
+
+  now_ns = la_monotonic_now_ns ();
+  interval_ns = (UINT64) prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS) * 1000000ULL;
   if (now_ns - last_store_ns < interval_ns)
     {
       return NO_ERROR;
@@ -1529,6 +1606,9 @@ la_start_apply_workers (void)
 
   la_coordinator_set_live_workers (live_workers, live_worker_count);
 
+  /* started with the workers, for the same reasons (see la_apply_log_file) */
+  la_apply_info_thread_start ();
+
   return NO_ERROR;
 }
 
@@ -1562,6 +1642,9 @@ la_request_shutdown (int error)
 static void
 la_stop_apply_workers (void)
 {
+  /* stopped first: its connection must be closed before the main client's, like the workers' */
+  la_apply_info_thread_stop ();
+
   /* a woken worker sees the shutdown flag through la_task_queue_pop_many or la_result_queue_push and leaves its loop */
   la_coordinator_signal_shutdown ();
 
@@ -1569,12 +1652,32 @@ la_stop_apply_workers (void)
 }
 
 /*
- * la_coordinator_commit_apply_info() - store committed_lsa and committed_rep_lsa in _db_ha_apply_info and commit
+ * la_coordinator_commit_apply_info() - publish the coordinator's progress and store it in _db_ha_apply_info now
  *   return: NO_ERROR, or the commit error, or ER_NET_CANT_CONNECT_SERVER when the server is down
  *   final_store(in): the applier is stopping; store the statistics regardless of their interval, so the last
  *                    second of them is not lost
  *
+ * Note: runs on the coordinator, for the stores it must see done before it goes on (see la_Apply_info_values).
+ */
+static int
+la_coordinator_commit_apply_info (bool final_store)
+{
+  bool stored;
+
+  la_apply_info_publish ();
+
+  return la_apply_info_store (final_store, &stored);
+}
+
+/*
+ * la_apply_info_store() - store the latest published values in _db_ha_apply_info and commit
+ *   return: NO_ERROR, or the commit error, or ER_NET_CANT_CONNECT_SERVER when the server is down
+ *   final_store(in): store the statistics regardless of their interval
+ *   stored(out): whether the row was stored; a failed update is reported and counted but returns NO_ERROR
+ *
  * Note:
+ *   Runs on the apply info thread, or on the coordinator (la_coordinator_commit_apply_info). The values are taken
+ *   inside the transaction section, so a store never writes values older than the ones a store before it wrote.
  *   The apply position is stored every time. In the same transaction the statistics rows are stored at most once
  *   per LA_STAT_STORE_INTERVAL_MSECS, and one bounded delete of markers at or below committed_lsa runs at most once
  *   per LA_MARKER_DELETE_INTERVAL_MSECS, or every time while a previous delete left markers behind. The workers
@@ -1586,33 +1689,37 @@ la_stop_apply_workers (void)
  *   lock when it leaves the section (see la_sql_compile_mutex).
  */
 static int
-la_coordinator_commit_apply_info (bool final_store)
+la_apply_info_store (bool final_store, bool * stored)
 {
+  LA_APPLY_INFO_VALUES values;
   int save_wait_msecs;
   int res;
   static UINT64 last_stat_store_ns = 0, last_marker_delete_ns = 0;
   UINT64 now_ns;
   bool do_stat_store, do_marker_delete;
 
+  *stored = false;
+
+  save_wait_msecs = la_coordinator_tran_begin ();
+
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  values = la_Apply_info_values;
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+
   /* the statistics and the marker delete cost a statement each; the stored position alone bounds what a restart
    * reads again, so they run less often than the position is saved */
   now_ns = la_monotonic_now_ns ();
   do_stat_store = (final_store || now_ns - last_stat_store_ns >= LA_STAT_STORE_INTERVAL_MSECS * 1000000ULL);
   do_marker_delete = (now_ns - last_marker_delete_ns >= LA_MARKER_DELETE_INTERVAL_MSECS * 1000000ULL
-		      || la_Info.marker_cleanup_pending);
+		      || la_Marker_cleanup_pending);
 
-  save_wait_msecs = la_coordinator_tran_begin ();
-
-  res = la_update_ha_last_applied_info ();
+  res = la_update_ha_last_applied_info (&values);
   if (res > 0)
     {
-      LA_STAT_APPLIER applier;
-
       /* before the marker delete, which must be the last statement before the commit (see below) */
       if (do_stat_store)
 	{
-	  la_stat_describe_applier (&applier);
-	  res = la_stat_store (&applier, la_update_query_execute_with_values);
+	  res = la_stat_store (&values.applier, la_update_query_execute_with_values);
 	  last_stat_store_ns = now_ns;
 	}
       else
@@ -1627,25 +1734,28 @@ la_coordinator_commit_apply_info (bool final_store)
 
 	  if (do_marker_delete)
 	    {
-	      deleted = la_delete_applied_tx_markers (&la_Info.committed_lsa);
+	      deleted = la_delete_applied_tx_markers (&values.committed_lsa);
 	      last_marker_delete_ns = now_ns;
-	      la_Info.marker_cleanup_pending = (deleted < 0 || deleted == LA_MAX_MARKER_DELETE_ROWS);
+	      la_Marker_cleanup_pending = (deleted < 0 || deleted == LA_MAX_MARKER_DELETE_ROWS);
 	    }
 	  if (deleted < 0)
 	    {
 	      er_log_debug (ARG_FILE_LINE, "cannot delete applied-tx markers up to %lld|%d\n",
-			    LSA_AS_ARGS (&la_Info.committed_lsa));
+			    LSA_AS_ARGS (&values.committed_lsa));
 	    }
 
 	  res = db_commit_transaction ();
 	  if (res != NO_ERROR)
 	    {
-	      la_Info.marker_cleanup_pending = true;
+	      la_Marker_cleanup_pending = true;
 	    }
 	  else
 	    {
 	      /* a restart now starts from here; la_remove_archive_logs keeps the archives from it on */
-	      LSA_COPY (&la_Info.stored_required_lsa, &la_Info.required_lsa);
+	      pthread_mutex_lock (&la_Apply_info_mutex);
+	      LSA_COPY (&la_Info.stored_required_lsa, &values.required_lsa);
+	      pthread_mutex_unlock (&la_Apply_info_mutex);
+	      *stored = true;
 	    }
 
 	  la_coordinator_tran_end (save_wait_msecs);
@@ -1660,9 +1770,11 @@ la_coordinator_commit_apply_info (bool final_store)
   (void) db_abort_transaction ();
   la_coordinator_tran_end (save_wait_msecs);
 
-  la_Info.fail_counter++;
-  er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%d|%d)",
-		la_Info.committed_lsa.pageid, la_Info.committed_lsa.offset);
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  la_Apply_info_store_failures++;
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+  er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%lld|%d)",
+		LSA_AS_ARGS (&values.committed_lsa));
 
   if (ER_IS_SERVER_DOWN_ERROR (res))
     {
@@ -1672,6 +1784,226 @@ la_coordinator_commit_apply_info (bool final_store)
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "failed to update _db_ha_apply_info");
 
   return NO_ERROR;
+}
+
+/*
+ * la_apply_info_collect() - copy from la_Info what the apply info row is to hold
+ *   values(out): the values
+ *
+ * Note: runs on the coordinator, which owns la_Info, with la_Apply_info_mutex held (for the failed stores).
+ */
+static void
+la_apply_info_collect (LA_APPLY_INFO_VALUES * values)
+{
+  /* the stored position does not go back below the one read at startup */
+  if (LSA_GE (&la_Info.committed_lsa, &la_Info.last_committed_lsa))
+    {
+      LSA_COPY (&values->committed_lsa, &la_Info.committed_lsa);
+    }
+  else
+    {
+      LSA_COPY (&values->committed_lsa, &la_Info.last_committed_lsa);
+    }
+  if (LSA_GE (&la_Info.committed_rep_lsa, &la_Info.last_committed_rep_lsa))
+    {
+      LSA_COPY (&values->committed_rep_lsa, &la_Info.committed_rep_lsa);
+    }
+  else
+    {
+      LSA_COPY (&values->committed_rep_lsa, &la_Info.last_committed_rep_lsa);
+    }
+  LSA_COPY (&values->append_lsa, &la_Info.append_lsa);
+  LSA_COPY (&values->eof_lsa, &la_Info.eof_lsa);
+  LSA_COPY (&values->final_lsa, &la_Info.final_lsa);
+  LSA_COPY (&values->required_lsa, &la_Info.required_lsa);
+  values->log_record_time = la_Info.log_record_time;
+  values->log_commit_time = la_Info.log_commit_time;
+  values->insert_counter = la_Info.insert_counter;
+  values->update_counter = la_Info.update_counter;
+  values->delete_counter = la_Info.delete_counter;
+  values->schema_counter = la_Info.schema_counter;
+  values->commit_counter = la_Info.commit_counter;
+  values->fail_counter = la_Info.fail_counter + la_Apply_info_store_failures;
+  la_stat_describe_applier (&values->applier);
+}
+
+/*
+ * la_apply_info_publish() - hand the coordinator's progress to the next store of the apply info
+ */
+static void
+la_apply_info_publish (void)
+{
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  la_apply_info_collect (&la_Apply_info_values);
+  la_Apply_info_publish_count++;
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+}
+
+/*
+ * la_apply_info_thread_get_error() - the server error the apply info thread stopped on, or NO_ERROR
+ */
+static int
+la_apply_info_thread_get_error (void)
+{
+  int error;
+
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  error = la_Apply_info_thread_error;
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+
+  return error;
+}
+
+/*
+ * la_apply_info_thread_start() - start the thread that stores the apply info on a connection of its own
+ *
+ * Note:
+ *   Called once the workers have started. When the thread cannot run (no sub-client connections in this build,
+ *   or its connection does not open), the coordinator goes on storing the apply info by itself.
+ */
+static void
+la_apply_info_thread_start (void)
+{
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  la_apply_info_thread_state state;
+
+  assert (!la_Apply_info_thread_running);
+
+  if (!la_Apply_info_cond_monotonic)
+    {
+      /* nothing waits on it yet: the thread is not running */
+      (void) pthread_cond_destroy (&la_Apply_info_cond);
+      la_cond_init_monotonic (&la_Apply_info_cond);
+      la_Apply_info_cond_monotonic = true;
+    }
+
+  la_apply_info_publish ();
+
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  la_Apply_info_thread_stop = false;
+  la_Apply_info_thread_error = NO_ERROR;
+  la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_STARTING;
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+
+  if (pthread_create (&la_Apply_info_thread, NULL, la_apply_info_thread_main, NULL) != 0)
+    {
+      la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "cannot create the apply info thread; the coordinator stores the apply info");
+      return;
+    }
+
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  while (la_Apply_info_thread_state == LA_APPLY_INFO_THREAD_STARTING)
+    {
+      pthread_cond_wait (&la_Apply_info_cond, &la_Apply_info_mutex);
+    }
+  state = la_Apply_info_thread_state;
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+
+  if (state != LA_APPLY_INFO_THREAD_RUNNING)
+    {
+      pthread_join (la_Apply_info_thread, NULL);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "the apply info thread cannot connect; the coordinator stores the apply info");
+      return;
+    }
+
+  la_Apply_info_thread_running = true;
+#endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
+}
+
+/*
+ * la_apply_info_thread_stop() - stop the apply info thread and wait for it; the coordinator stores from now on
+ *
+ * Note: a store in progress ends first. Safe to call when the thread is not running.
+ */
+static void
+la_apply_info_thread_stop (void)
+{
+  if (!la_Apply_info_thread_running)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  la_Apply_info_thread_stop = true;
+  pthread_cond_broadcast (&la_Apply_info_cond);
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+
+  pthread_join (la_Apply_info_thread, NULL);
+  la_Apply_info_thread_running = false;
+  la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
+}
+
+/*
+ * la_apply_info_thread_main() - thread body: store the published apply info once per interval when it changed
+ *   arg(in): unused
+ *
+ * Note:
+ *   The thread opens its own client connection as a worker does (la_worker_start_session); the main client must
+ *   not run statements from two threads. A failed store is retried at the next interval even when nothing new is
+ *   published, so the last progress is stored also after the applier has gone idle. When the server goes down
+ *   the thread leaves the error for the coordinator (la_apply_info_thread_get_error) and ends.
+ */
+static void *
+la_apply_info_thread_main (void *arg)
+{
+  LA_WORKER_SESSION session;
+  UINT64 stored_count = 0;
+  UINT64 count;
+  int interval_msecs = MAX (1, prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS));
+  struct timespec wakeup;
+  bool stored;
+  int error;
+
+  (void) arg;
+
+  /* the sub-client index only names the connection; the workers use 0 .. worker_count - 1 */
+  error = la_worker_start_session (&session, la_Info.worker_count);
+
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  la_Apply_info_thread_state = (error == NO_ERROR) ? LA_APPLY_INFO_THREAD_RUNNING : LA_APPLY_INFO_THREAD_FAILED;
+  pthread_cond_broadcast (&la_Apply_info_cond);
+
+  while (error == NO_ERROR && !la_Apply_info_thread_stop)
+    {
+      la_monotonic_deadline ((UINT64) interval_msecs * 1000000ULL, &wakeup);
+      while (!la_Apply_info_thread_stop
+	     && pthread_cond_timedwait (&la_Apply_info_cond, &la_Apply_info_mutex, &wakeup) != ETIMEDOUT)
+	{
+	  ;
+	}
+      if (la_Apply_info_thread_stop)
+	{
+	  break;
+	}
+
+      if (la_Apply_info_publish_count == stored_count && !la_Marker_cleanup_pending)
+	{
+	  continue;
+	}
+      count = la_Apply_info_publish_count;
+      pthread_mutex_unlock (&la_Apply_info_mutex);
+
+      error = la_apply_info_store (false, &stored);
+
+      pthread_mutex_lock (&la_Apply_info_mutex);
+      if (stored)
+	{
+	  /* a later publish may already be stored too; storing it once more costs nothing wrong */
+	  stored_count = count;
+	}
+      if (error != NO_ERROR)
+	{
+	  la_Apply_info_thread_error = error;
+	}
+    }
+  pthread_mutex_unlock (&la_Apply_info_mutex);
+
+  la_worker_end_session (&session);
+
+  return NULL;
 }
 
 /*
@@ -1688,6 +2020,10 @@ la_stat_describe_applier (LA_STAT_APPLIER * applier)
   applier->apply_state = (la_Info.done_deferred ? "holding done"
 			  : css_ha_applier_state_string ((HA_LOG_APPLIER_STATE) la_Info.apply_state));
   applier->done_hold_since = (la_Info.done_deferred ? la_Info.done_deferred_since : 0);
+  applier->pending_count = la_pending_get_count ();
+  applier->pending_max_count = la_pending_get_max_count ();
+  applier->inflight_count = la_inflight_get_count ();
+  applier->task_queue_max_count = la_task_queue_get_max_count ();
 }
 
 static void
@@ -3135,7 +3471,7 @@ la_allocate_apply_stream_id (INT64 * stream_id)
 }
 
 static int
-la_insert_ha_apply_info (DB_DATETIME * creation_time)
+la_insert_ha_apply_info (DB_DATETIME * creation_time, const LA_APPLY_INFO_VALUES * values)
 {
 #define LA_IN_VALUE_COUNT       16
 
@@ -3149,6 +3485,14 @@ la_insert_ha_apply_info (DB_DATETIME * creation_time)
   FILE *fp;
 
   act_log = &la_Info.act_log;
+
+  /* the apply info thread passes the values it stores; the coordinator reads its own */
+  const LOG_LSA *committed_lsa = (values != NULL) ? &values->committed_lsa : &la_Info.committed_lsa;
+  const LOG_LSA *committed_rep_lsa = (values != NULL) ? &values->committed_rep_lsa : &la_Info.committed_rep_lsa;
+  const LOG_LSA *append_lsa = (values != NULL) ? &values->append_lsa : &la_Info.append_lsa;
+  const LOG_LSA *eof_lsa = (values != NULL) ? &values->eof_lsa : &la_Info.eof_lsa;
+  const LOG_LSA *final_lsa = (values != NULL) ? &values->final_lsa : &la_Info.final_lsa;
+  const LOG_LSA *required_lsa = (values != NULL) ? &values->required_lsa : &la_Info.required_lsa;
 
   /* A running stream keeps its ID and markers: workers may already have committed beyond the coordinator's
    * frontier. Allocate an ID only when starting a new stream. */
@@ -3231,28 +3575,28 @@ la_insert_ha_apply_info (DB_DATETIME * creation_time)
 		   LANG_SYS_COLLATION);
 
   /* 4 ~ 5. committed_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.committed_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.committed_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], committed_lsa->pageid);
+  db_make_int (&in_value[in_value_idx++], committed_lsa->offset);
 
   /* 6 ~ 7. committed_rep_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.committed_rep_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.committed_rep_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], committed_rep_lsa->pageid);
+  db_make_int (&in_value[in_value_idx++], committed_rep_lsa->offset);
 
   /* 8 ~ 9. append_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.append_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.append_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], append_lsa->pageid);
+  db_make_int (&in_value[in_value_idx++], append_lsa->offset);
 
   /* 10 ~ 11. eof_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.eof_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.eof_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], eof_lsa->pageid);
+  db_make_int (&in_value[in_value_idx++], eof_lsa->offset);
 
   /* 12 ~ 13. final_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.final_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.final_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], final_lsa->pageid);
+  db_make_int (&in_value[in_value_idx++], final_lsa->offset);
 
   /* 14 ~ 15. required_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.required_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.required_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], required_lsa->pageid);
+  db_make_int (&in_value[in_value_idx++], required_lsa->offset);
 
   db_make_bigint (&in_value[in_value_idx++], la_Info.stream_id);
 
@@ -3329,67 +3673,6 @@ la_update_ha_apply_info_start_time (void)
 #undef LA_IN_VALUE_COUNT
 }
 
-static int
-la_update_ha_apply_info_log_record_time (time_t new_time)
-{
-#define LA_IN_VALUE_COUNT       3
-  int res;
-  char query_buf[LA_QUERY_BUF_SIZE];
-  DB_VALUE in_value[LA_IN_VALUE_COUNT];
-  DB_DATETIME datetime;
-  int i, in_value_idx = 0;
-
-  er_clear ();
-
-  snprintf (query_buf, sizeof (query_buf), "UPDATE %s "	/* UPDATE */
-	    " SET "		/* SET */
-	    "   log_record_time = ?, "	/* 1 */
-	    "   last_access_time = SYS_DATETIME "	/* last_access_time */
-	    " WHERE db_name = ? AND copied_log_path = ? ;",	/* 2 ~ 3 */
-	    CT_HA_APPLY_INFO_NAME);
-
-  /* 1. log_record_time */
-  db_localdatetime (&new_time, &datetime);
-  db_make_datetime (&in_value[in_value_idx++], &datetime);
-
-  /* 2. db_name */
-  db_make_varchar (&in_value[in_value_idx++], 255, la_Info.act_log.log_hdr->prefix_name,
-		   strlen (la_Info.act_log.log_hdr->prefix_name), LANG_SYS_CODESET, LANG_SYS_COLLATION);
-
-  /* 3. copied_log_path */
-  db_make_varchar (&in_value[in_value_idx++], 4096, la_Info.log_path, strlen (la_Info.log_path), LANG_SYS_CODESET,
-		   LANG_SYS_COLLATION);
-  assert_release (in_value_idx == LA_IN_VALUE_COUNT);
-
-  res = la_update_query_execute_with_values (query_buf, in_value_idx, &in_value[0], true);
-  if (res == 0)
-    {
-      /* it means _db_ha_apply_info was deleted */
-      DB_DATETIME log_db_creation_time;
-
-      db_localdatetime (&la_Info.act_log.log_hdr->db_creation, &log_db_creation_time);
-
-      res = la_insert_ha_apply_info (&log_db_creation_time);
-      if (res > 0)
-	{
-	  res = la_update_query_execute_with_values (query_buf, in_value_idx, &in_value[0], true);
-	}
-    }
-
-  if (res > 0)
-    {
-      la_Info.log_record_time = new_time;
-      la_Info.is_apply_info_updated = true;
-    }
-
-  for (i = 0; i < in_value_idx; i++)
-    {
-      db_value_clear (&in_value[i]);
-    }
-
-  return res;
-#undef LA_IN_VALUE_COUNT
-}
 
 /*
  * la_get_last_ha_applied_info() - get last applied info
@@ -3485,7 +3768,7 @@ la_get_last_ha_applied_info (void)
   if (insert_apply_info == true)
     {
       /* A new ID prevents markers of an older log stream from matching its commits. */
-      res = la_insert_ha_apply_info (&log_db_creation_time);
+      res = la_insert_ha_apply_info (&log_db_creation_time, NULL);
     }
   else
     {
@@ -3517,12 +3800,13 @@ la_get_last_ha_applied_info (void)
  * la_update_ha_last_applied_info() - update _db_ha_apply_info table
  *   returns  : error code, if execution failed
  *              number of affected objects, if a success
+ *   values(in): what the row is to hold, published by the coordinator
  *
  * Note:
- *     called by APPLY thread
+ *     called by the apply info thread, or by the coordinator when it stores by itself
  */
 static int
-la_update_ha_last_applied_info (void)
+la_update_ha_last_applied_info (const LA_APPLY_INFO_VALUES * values)
 {
 #define LA_IN_VALUE_COUNT       22
   int res;
@@ -3562,50 +3846,36 @@ la_update_ha_last_applied_info (void)
   in_value_idx = 0;
 
   /* 1 ~ 2. committed_lsa */
-  if (LSA_GE (&la_Info.committed_lsa, &la_Info.last_committed_lsa))
-    {
-      db_make_bigint (&in_value[in_value_idx++], la_Info.committed_lsa.pageid);
-      db_make_int (&in_value[in_value_idx++], la_Info.committed_lsa.offset);
-    }
-  else
-    {
-      db_make_bigint (&in_value[in_value_idx++], la_Info.last_committed_lsa.pageid);
-      db_make_int (&in_value[in_value_idx++], la_Info.last_committed_lsa.offset);
-    }
+  db_make_bigint (&in_value[in_value_idx++], values->committed_lsa.pageid);
+  db_make_int (&in_value[in_value_idx++], values->committed_lsa.offset);
 
   /* 3 ~ 4. committed_rep_lsa */
-  if (LSA_GE (&la_Info.committed_rep_lsa, &la_Info.last_committed_rep_lsa))
-    {
-      db_make_bigint (&in_value[in_value_idx++], la_Info.committed_rep_lsa.pageid);
-      db_make_int (&in_value[in_value_idx++], la_Info.committed_rep_lsa.offset);
-    }
-  else
-    {
-      db_make_bigint (&in_value[in_value_idx++], la_Info.last_committed_rep_lsa.pageid);
-      db_make_int (&in_value[in_value_idx++], la_Info.last_committed_rep_lsa.offset);
-    }
+  db_make_bigint (&in_value[in_value_idx++], values->committed_rep_lsa.pageid);
+  db_make_int (&in_value[in_value_idx++], values->committed_rep_lsa.offset);
 
   /* 5 ~ 6. append_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.append_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.append_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], values->append_lsa.pageid);
+  db_make_int (&in_value[in_value_idx++], values->append_lsa.offset);
 
   /* 7 ~ 8. eof_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.eof_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.eof_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], values->eof_lsa.pageid);
+  db_make_int (&in_value[in_value_idx++], values->eof_lsa.offset);
 
 
   /* 9 ~ 10. final_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.final_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.final_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], values->final_lsa.pageid);
+  db_make_int (&in_value[in_value_idx++], values->final_lsa.offset);
 
   /* 11 ~ 12. required_lsa */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.required_lsa.pageid);
-  db_make_int (&in_value[in_value_idx++], la_Info.required_lsa.offset);
+  db_make_bigint (&in_value[in_value_idx++], values->required_lsa.pageid);
+  db_make_int (&in_value[in_value_idx++], values->required_lsa.offset);
 
   /* 13. log_record_time */
-  if (la_Info.log_record_time)
+  if (values->log_record_time)
     {
-      db_localdatetime (&la_Info.log_record_time, &datetime);
+      time_t log_record_time = values->log_record_time;
+
+      db_localdatetime (&log_record_time, &datetime);
       db_make_datetime (&in_value[in_value_idx++], &datetime);
     }
   else
@@ -3614,9 +3884,11 @@ la_update_ha_last_applied_info (void)
     }
 
   /* 14. log_commit_time */
-  if (la_Info.log_commit_time)
+  if (values->log_commit_time)
     {
-      db_localdatetime (&la_Info.log_commit_time, &datetime);
+      time_t log_commit_time = values->log_commit_time;
+
+      db_localdatetime (&log_commit_time, &datetime);
       db_make_datetime (&in_value[in_value_idx++], &datetime);
     }
   else
@@ -3625,12 +3897,12 @@ la_update_ha_last_applied_info (void)
     }
 
   /* 15 ~ 20. counter */
-  db_make_bigint (&in_value[in_value_idx++], la_Info.insert_counter);
-  db_make_bigint (&in_value[in_value_idx++], la_Info.update_counter);
-  db_make_bigint (&in_value[in_value_idx++], la_Info.delete_counter);
-  db_make_bigint (&in_value[in_value_idx++], la_Info.schema_counter);
-  db_make_bigint (&in_value[in_value_idx++], la_Info.commit_counter);
-  db_make_bigint (&in_value[in_value_idx++], la_Info.fail_counter);
+  db_make_bigint (&in_value[in_value_idx++], values->insert_counter);
+  db_make_bigint (&in_value[in_value_idx++], values->update_counter);
+  db_make_bigint (&in_value[in_value_idx++], values->delete_counter);
+  db_make_bigint (&in_value[in_value_idx++], values->schema_counter);
+  db_make_bigint (&in_value[in_value_idx++], values->commit_counter);
+  db_make_bigint (&in_value[in_value_idx++], values->fail_counter);
 
   /* 21. db_name */
   db_make_varchar (&in_value[in_value_idx++], 255, la_Info.act_log.log_hdr->prefix_name,
@@ -3649,7 +3921,7 @@ la_update_ha_last_applied_info (void)
 
       db_localdatetime (&la_Info.act_log.log_hdr->db_creation, &log_db_creation_time);
 
-      res = la_insert_ha_apply_info (&log_db_creation_time);
+      res = la_insert_ha_apply_info (&log_db_creation_time, values);
       if (res > 0)
 	{
 	  res = la_update_query_execute_with_values (query_buf, in_value_idx, &in_value[0], true);
@@ -10470,13 +10742,11 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 	}
       else if (la_is_repl_lists_empty ())
 	{
-	  int save_wait_msecs;
-
-	  /* the update and the commit of la_log_commit are one coordinator transaction (see la_sql_compile_mutex) */
-	  save_wait_msecs = la_coordinator_tran_begin ();
-	  (void) la_update_ha_apply_info_log_record_time (ha_server_state->at_time);
-	  error = la_log_commit (true);
-	  la_coordinator_tran_end (save_wait_msecs);
+	  /* The apply info shows when the master last wrote a record. The apply info thread stores it: a commit
+	   * here would stop the coordinator for the server's log flush each time the master writes this record,
+	   * while the workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
+	  la_Info.log_record_time = ha_server_state->at_time;
+	  error = la_log_commit_in_background (true);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -10778,14 +11048,12 @@ la_change_state (void)
 }
 
 /*
- * la_log_commit() -
- *   return: NO_ERROR or error code
+ * la_log_commit_prepare() - bring the positions the apply info shows besides the applied one up to date
+ *   update_commit_time(in): also set log_commit_time to now
  */
-static int
-la_log_commit (bool update_commit_time)
+static void
+la_log_commit_prepare (bool update_commit_time)
 {
-  int error = NO_ERROR;
-
   (void) la_find_required_lsa (&la_Info.required_lsa);
 
   la_Info.append_lsa = la_Info.act_log.log_hdr->append_lsa;
@@ -10795,10 +11063,62 @@ la_log_commit (bool update_commit_time)
     {
       la_Info.log_commit_time = time (0);
     }
+}
 
-  error = la_coordinator_commit_apply_info (false);
+/*
+ * la_log_commit() - store the apply info now, on the coordinator
+ *   return: NO_ERROR or error code
+ *   update_commit_time(in): also set log_commit_time to now
+ */
+static int
+la_log_commit (bool update_commit_time)
+{
+  la_log_commit_prepare (update_commit_time);
 
-  return error;
+  return la_coordinator_commit_apply_info (false);
+}
+
+/*
+ * la_coordinator_wait_caught_up() - wait a moment for the copied log to grow, the coordinator having read all of it
+ *
+ * Note:
+ *   The workers are asked to commit what they hold once their queues are empty. Otherwise a worker keeps its last
+ *   tasks in an open transaction to the end of its commit interval, and the slave shows them only then. While
+ *   tasks are still queued they are not asked: a worker honours a request after the task it is applying, and this
+ *   loop wakes on every result, so asking on each pass made a worker that applies a chain commit every few tasks.
+ */
+static void
+la_coordinator_wait_caught_up (void)
+{
+  /* the count is read without the lock; a stale non-zero only delays the request to the next pass */
+  if (la_task_queue_get_count () == 0)
+    {
+      la_task_queue_request_commit ();
+    }
+
+  /* a finished task wakes the wait at once, and parked tasks behind it are released */
+  (void) la_result_queue_wait_for_result (100);
+}
+
+/*
+ * la_log_commit_in_background() - have the apply info thread store the apply info at its next interval
+ *   return: NO_ERROR, or the server error the thread met, or the error of storing it now
+ *   update_commit_time(in): also set log_commit_time to now
+ *
+ * Note: without the thread, it stores now as la_log_commit does.
+ */
+static int
+la_log_commit_in_background (bool update_commit_time)
+{
+  if (!la_Apply_info_thread_running)
+    {
+      return la_log_commit (update_commit_time);
+    }
+
+  la_log_commit_prepare (update_commit_time);
+  la_apply_info_publish ();
+
+  return la_apply_info_thread_get_error ();
 }
 
 /*
@@ -11008,9 +11328,9 @@ la_check_time_commit (struct timeval *time_commit, unsigned int threshold)
 	  need_commit = true;
 	}
 
-      if (need_commit == true || la_Info.is_apply_info_updated == true || la_Info.marker_cleanup_pending)
+      if (need_commit == true || la_Info.is_apply_info_updated == true || la_Marker_cleanup_pending)
 	{
-	  error = la_log_commit (need_commit);
+	  error = la_log_commit_in_background (need_commit);
 	  if (error == NO_ERROR)
 	    {
 	      /* sync with new one */
@@ -11187,7 +11507,7 @@ la_init (const char *log_path, const int max_mem_size)
   la_Info.last_deleted_archive_num = -1;
   la_Info.is_role_changed = false;
   la_Info.is_apply_info_updated = false;
-  la_Info.marker_cleanup_pending = false;
+  la_Marker_cleanup_pending = false;
 
   /* The memory check (la_check_mem_size) compares the process virtual size, not resident memory, with
    * max(ha_apply_max_mem_size, twice its size once the workers have started). Each worker reserves its own
@@ -11232,6 +11552,10 @@ la_init (const char *log_path, const int max_mem_size)
   la_Info.start_time = time (NULL);
   la_stat_reset ();
   la_wset_label_reset ();
+  /* fail_counter is read back from _db_ha_apply_info when applying starts; a store that failed before the start is
+   * not counted on top of it, as in the serial applier, which keeps such a failure only in memory. The apply info
+   * thread is not running here. */
+  la_Apply_info_store_failures = 0;
 
   la_Info.last_time_archive_deleted = la_Info.start_time;
 
@@ -11867,17 +12191,23 @@ la_remove_archive_logs (const char *db_name, int last_deleted_arv_num, int nxarv
   int max_arv_count;
   int current_arv_count;
   int i;
+  LOG_LSA stored_required_lsa;
+
+  /* the apply info thread sets it when its store commits */
+  pthread_mutex_lock (&la_Apply_info_mutex);
+  LSA_COPY (&stored_required_lsa, &la_Info.stored_required_lsa);
+  pthread_mutex_unlock (&la_Apply_info_mutex);
 
   /* A restart reads from the stored required_lsa. The in-memory one moves ahead of it while storing the apply info
    * fails (a lock wait times out), and an archive removed by it would leave the restart without its pages. */
-  if (LSA_ISNULL (&la_Info.stored_required_lsa))
+  if (LSA_ISNULL (&stored_required_lsa))
     {
       return last_deleted_arv_num;
     }
 
-  if (LA_LOG_IS_IN_ARCHIVE (la_Info.stored_required_lsa.pageid))
+  if (LA_LOG_IS_IN_ARCHIVE (stored_required_lsa.pageid))
     {
-      error = la_find_archive_num (&required_arv_num, la_Info.stored_required_lsa.pageid);
+      error = la_find_archive_num (&required_arv_num, stored_required_lsa.pageid);
       if (error != NO_ERROR)
 	{
 	  return last_deleted_arv_num;
@@ -12873,7 +13203,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	  if (final_log_hdr.eof_lsa.load ().pageid < la_Info.final_lsa.pageid)
 	    {
 	      /* no new page yet; wait as the caught-up branch at the end of this loop does */
-	      (void) la_result_queue_wait_for_result (100);
+	      la_coordinator_wait_caught_up ();
 	      continue;
 	    }
 
@@ -12910,7 +13240,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 				"requested pageid (%lld) is greater than append_las.pageid (%lld) in log header",
 				(long long int) la_Info.final_lsa.pageid,
 				(long long int) final_log_hdr.append_lsa.load ().pageid);
-		  (void) la_result_queue_wait_for_result (100);
+		  la_coordinator_wait_caught_up ();
 		  continue;
 		}
 
@@ -12996,7 +13326,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 				(long long int) final_log_hdr.append_lsa.load ().pageid);
 #endif
 		  /* wait a moment and retry it; a finished task may release parked work meanwhile */
-		  (void) la_result_queue_wait_for_result (100);
+		  la_coordinator_wait_caught_up ();
 		  continue;
 		}
 	      else
@@ -13226,7 +13556,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    {
 	      /* caught up with the log: wait for a worker result instead of sleeping, so a finished task wakes the
 	       * loop at once and parked tasks behind it are released */
-	      (void) la_result_queue_wait_for_result (100);
+	      la_coordinator_wait_caught_up ();
 	      continue;
 	    }
 	}			/* while (!LSA_ISNULL (&la_Info.final_lsa) && la_applier_need_shutdown == false) */

@@ -38,6 +38,12 @@ struct la_stat_applier
   int worker_count;
   const char *apply_state;
   time_t done_hold_since;
+  /* sizes of the coordinator's lists and queues, taken on the coordinator: the statistics are stored on the apply
+   * info thread, which must not read those lists */
+  int pending_count;
+  int pending_max_count;
+  int inflight_count;
+  int task_queue_max_count;
 };
 
 extern int la_stat_init_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execute);

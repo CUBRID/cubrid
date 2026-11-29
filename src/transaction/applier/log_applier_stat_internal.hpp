@@ -87,6 +87,10 @@ struct la_apply_stat
 extern LA_APPLY_STAT la_Apply_stat;
 extern LA_WORKER_LIVE la_Worker_live[LA_MAX_WORKER_COUNT];
 extern pthread_mutex_t la_Worker_live_lock;
+/* Guards the counters the coordinator adds to as it reads, dispatches and retires tasks (la_Apply_stat, except the
+ * concurrency fields under la_Worker_live_lock and the stored_* fields of the statistics store). The apply info
+ * thread copies them under it to store the statistics rows while the coordinator keeps counting. */
+extern pthread_mutex_t la_Apply_stat_lock;
 
 extern void la_stat_account_concurrency (UINT64 now_ns);
 

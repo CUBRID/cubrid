@@ -36,6 +36,7 @@
 LA_APPLY_STAT la_Apply_stat;
 LA_WORKER_LIVE la_Worker_live[LA_MAX_WORKER_COUNT];
 pthread_mutex_t la_Worker_live_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t la_Apply_stat_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void
 la_stat_account_concurrency (UINT64 now_ns)
@@ -74,7 +75,9 @@ la_stat_reset (void)
 void
 la_stat_count_commit_read (void)
 {
+  pthread_mutex_lock (&la_Apply_stat_lock);
   la_Apply_stat.commit_read_count++;
+  pthread_mutex_unlock (&la_Apply_stat_lock);
 }
 
 /*
@@ -83,7 +86,9 @@ la_stat_count_commit_read (void)
 void
 la_stat_count_dispatch_direct (void)
 {
+  pthread_mutex_lock (&la_Apply_stat_lock);
   la_Apply_stat.dispatch_direct_count++;
+  pthread_mutex_unlock (&la_Apply_stat_lock);
 }
 
 /*
@@ -92,7 +97,9 @@ la_stat_count_dispatch_direct (void)
 void
 la_stat_count_dispatch_parked (void)
 {
+  pthread_mutex_lock (&la_Apply_stat_lock);
   la_Apply_stat.dispatch_parked_count++;
+  pthread_mutex_unlock (&la_Apply_stat_lock);
 }
 
 void
@@ -100,6 +107,7 @@ la_stat_note_result_collected (const LA_RESULT *result)
 {
   assert (result != NULL);
 
+  pthread_mutex_lock (&la_Apply_stat_lock);
   la_Apply_stat.task_count++;
 
   if (result->pending_begin_ns != 0 && result->ready_ns >= result->pending_begin_ns)
@@ -139,6 +147,7 @@ la_stat_note_result_collected (const LA_RESULT *result)
     {
       LSA_COPY (&la_Apply_stat.max_completed_lsa, &result->commit_lsa);
     }
+  pthread_mutex_unlock (&la_Apply_stat_lock);
 }
 
 /*
@@ -199,6 +208,7 @@ la_stat_add_result (const LA_RESULT *result)
       return;
     }
 
+  pthread_mutex_lock (&la_Apply_stat_lock);
   worker = &la_Apply_stat.workers[result->worker_idx];
   worker->applied_task_count++;
   worker->applied_row_count += result->stats.insert_counter + result->stats.update_counter
@@ -226,6 +236,7 @@ la_stat_add_result (const LA_RESULT *result)
       worker->last_error_code = result->stats.last_error_code;
       worker->last_error_time = result->stats.last_error_time;
     }
+  pthread_mutex_unlock (&la_Apply_stat_lock);
 }
 
 /*

@@ -265,8 +265,10 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
   int running_worker_count;
   int max_running_worker_count;
   LA_WORKER_LIVE live;
-  LA_WORKER_STAT *worker;
-  int pending_count = 0;
+  const LA_WORKER_STAT *worker;
+  LA_WORKER_STAT *kept;
+  /* stores run one at a time (the caller holds la_sql_compile_mutex for its transaction), so one copy serves */
+  static LA_APPLY_STAT stat;
   int res = NO_ERROR;
   int idx, i, w, used;
 
@@ -290,8 +292,15 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
   running_worker_count = la_Apply_stat.running_worker_count;
   max_running_worker_count = la_Apply_stat.max_running_worker_count;
   pthread_mutex_unlock (&la_Worker_live_lock);
-  observation_usec = (now_ns >= la_Apply_stat.run_start_ns) ? (now_ns - la_Apply_stat.run_start_ns) / 1000ULL : 0;
-  pending_count = la_pending_get_count ();
+
+  /* the coordinator keeps counting while this runs, on the apply info thread: work on a copy */
+  pthread_mutex_lock (&la_Apply_stat_lock);
+  pthread_mutex_lock (&la_Worker_live_lock);
+  stat = la_Apply_stat;
+  pthread_mutex_unlock (&la_Worker_live_lock);
+  pthread_mutex_unlock (&la_Apply_stat_lock);
+
+  observation_usec = (now_ns >= stat.run_start_ns) ? (now_ns - stat.run_start_ns) / 1000ULL : 0;
   state = applier->apply_state;
 
   snprintf (query_buf, sizeof (query_buf),
@@ -309,25 +318,25 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
   db_make_int (&in_value[idx++], applier->worker_count);
   db_make_varchar (&in_value[idx++], 32, state, strlen (state), LANG_SYS_CODESET, LANG_SYS_COLLATION);
   la_stat_make_time (&in_value[idx++], applier->done_hold_since, 0);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.commit_read_count);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.dispatch_direct_count);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.dispatch_parked_count);
-  db_make_int (&in_value[idx++], la_inflight_get_count ());
-  db_make_int (&in_value[idx++], pending_count);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.task_count);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.dependency_wait_count);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.dependency_wait_usec);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.worker_wait_count);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.worker_wait_usec);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.queue_wait_usec);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.result_collect_wait_usec);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.total_task_usec);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.total_worker_busy_usec);
-  db_make_bigint (&in_value[idx++], (DB_BIGINT) la_Apply_stat.out_of_order_completion_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.commit_read_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.dispatch_direct_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.dispatch_parked_count);
+  db_make_int (&in_value[idx++], applier->inflight_count);
+  db_make_int (&in_value[idx++], applier->pending_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.task_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.dependency_wait_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.dependency_wait_usec);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.worker_wait_count);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.worker_wait_usec);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.queue_wait_usec);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.result_collect_wait_usec);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.total_task_usec);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.total_worker_busy_usec);
+  db_make_bigint (&in_value[idx++], (DB_BIGINT) stat.out_of_order_completion_count);
   db_make_int (&in_value[idx++], running_worker_count);
   db_make_int (&in_value[idx++], max_running_worker_count);
-  db_make_int (&in_value[idx++], la_task_queue_get_max_count ());
-  db_make_int (&in_value[idx++], la_pending_get_max_count ());
+  db_make_int (&in_value[idx++], applier->task_queue_max_count);
+  db_make_int (&in_value[idx++], applier->pending_max_count);
   db_make_bigint (&in_value[idx++], (DB_BIGINT) observation_usec);
   db_make_varchar (&in_value[idx++], 1024, concurrency_buf, strlen (concurrency_buf), LANG_SYS_CODESET,
 		   LANG_SYS_COLLATION);
@@ -353,15 +362,16 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
 
   for (w = 0; w < applier->worker_count && res >= 0; w++)
     {
-      worker = &la_Apply_stat.workers[w];
+      worker = &stat.workers[w];
+      kept = &la_Apply_stat.workers[w];
 
       pthread_mutex_lock (&la_Worker_live_lock);
       live = la_Worker_live[w];
       pthread_mutex_unlock (&la_Worker_live_lock);
 
-      if (worker->stored && worker->stored_task_count == worker->applied_task_count
-	  && worker->stored_applying == live.applying
-	  && (!live.applying || LSA_EQ (&worker->stored_applying_lsa, &live.commit_lsa)))
+      if (kept->stored && kept->stored_task_count == worker->applied_task_count
+	  && kept->stored_applying == live.applying
+	  && (!live.applying || LSA_EQ (&kept->stored_applying_lsa, &live.commit_lsa)))
 	{
 	  continue;
 	}
@@ -426,10 +436,10 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
 
       if (res >= 0)
 	{
-	  worker->stored = true;
-	  worker->stored_task_count = worker->applied_task_count;
-	  worker->stored_applying = live.applying;
-	  LSA_COPY (&worker->stored_applying_lsa, &live.commit_lsa);
+	  kept->stored = true;
+	  kept->stored_task_count = worker->applied_task_count;
+	  kept->stored_applying = live.applying;
+	  LSA_COPY (&kept->stored_applying_lsa, &live.commit_lsa);
 	}
     }
 

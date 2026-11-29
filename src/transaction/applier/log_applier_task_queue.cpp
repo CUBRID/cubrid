@@ -491,7 +491,8 @@ la_task_queue_signal_shutdown (void)
 /*
  * la_task_queue_get_count() - return the number of queued tasks over all workers
  *
- * Note: read without the lock, so the value may be stale; it is used only for status output.
+ * Note: read without the lock, so the value may be stale; it is used for status output and by the coordinator's
+ *       wait at the end of the log, which reads it again on its next pass.
  */
 int
 la_task_queue_get_count (void)
