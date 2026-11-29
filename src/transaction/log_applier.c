@@ -327,6 +327,8 @@ struct la_apply
    * it produced none. The transaction's final commit task waits for this fragment to commit first. */
   LOG_LSA last_sysop_fragment_lsa;
   int slot_index;		/* position in la_Info.repl_lists, or -1 for a SYSOP fragment detached from it */
+  bool commit_read;		/* the COMMIT was read and the transaction handed on; its items stay until a worker
+				 * applies them, but no more of them are read (la_has_unfinished_read) */
 };
 
 /* Log applier info */
@@ -720,6 +722,7 @@ static int la_reset_apply_slot_index (void);
 static int la_reserve_free_apply_slots (int capacity);
 static void la_final_apply_slot_index (void);
 static bool la_is_repl_lists_empty ();
+static bool la_has_unfinished_read (void);
 static LA_APPLY *la_find_apply_list (int tranid);
 static int la_log_copy_fromlog (char *rec_type, char *area, int *length, LOG_PAGEID log_pageid, PGLENGTH log_offset,
 				LOG_PAGE * log_pgptr);
@@ -5100,6 +5103,29 @@ la_is_repl_lists_empty ()
 }
 
 /*
+ * la_has_unfinished_read() - whether a transaction has replication items read but not its COMMIT yet
+ *   return: true when such a transaction is open
+ *
+ * Note: Unlike la_is_repl_lists_empty, the transactions whose COMMIT was read count as finished, though their
+ *       items stay in the lists until a worker applies them.
+ */
+static bool
+la_has_unfinished_read (void)
+{
+  int i;
+
+  for (i = 0; i < la_Info.cur_repl; i++)
+    {
+      if (la_Info.repl_lists[i]->num_items > 0 && !la_Info.repl_lists[i]->commit_read)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * la_find_apply_list() - return the apply list for the target
  *                             transaction id
  *   return: pointer to the target apply list
@@ -5139,6 +5165,7 @@ la_take_apply_slot (int index, int tranid)
   assert (apply->tranid == 0 && apply->slot_index == index);
 
   apply->tranid = tranid;
+  apply->commit_read = false;
   if (mht_put (la_Apply_slot_of, &apply->tranid, apply) == NULL)
     {
       apply->tranid = 0;
@@ -10574,6 +10601,11 @@ la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PA
       return NO_ERROR;
     }
 
+  if (task.apply != NULL)
+    {
+      task.apply->commit_read = true;
+    }
+
   error = la_coordinator_submit_task (&task);
   if (error != NO_ERROR)
     {
@@ -10757,16 +10789,29 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 	      return ER_INTERRUPTED;
 	    }
 	}
-      else if (la_is_repl_lists_empty ())
+      else
 	{
-	  /* The apply info shows when the master last wrote a record. The apply info thread stores it: a commit
-	   * here would stop the coordinator for the server's log flush each time the master writes this record,
-	   * while the workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
-	  la_Info.log_record_time = ha_server_state->at_time;
-	  error = la_log_commit_in_background (true);
-	  if (error != NO_ERROR)
+	  if (la_is_repl_lists_empty ())
 	    {
-	      return error;
+	      /* The apply info shows when the master last wrote a record. The apply info thread stores it: a commit
+	       * here would stop the coordinator for the server's log flush each time the master writes this record,
+	       * while the workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
+	      la_Info.log_record_time = ha_server_state->at_time;
+	      error = la_log_commit_in_background (true);
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
+	    }
+
+	  /* The serial applier committed here when no transaction was left half read: it applied each transaction
+	   * as it read the COMMIT, so its lists were empty then. Ask the workers to commit what they were given so far
+	   * at the same points. The lists here are not empty then, as they still hold the transactions waiting in the
+	   * workers' queues. Left open until the commit interval, a worker's transaction holds thousands of changes:
+	   * the same rows get long chains of versions that readers on the slave walk and vacuum cannot clean. */
+	  if (!la_has_unfinished_read ())
+	    {
+	      la_task_queue_request_commit ();
 	    }
 	}
       break;
