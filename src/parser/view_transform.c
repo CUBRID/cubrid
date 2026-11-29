@@ -18129,27 +18129,129 @@ mq_share_movable_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
   return node;
 }
 
+/* the columns of a select list that the position keys of the analytic functions in a column point at */
+typedef struct mq_share_keys MQ_SHARE_KEYS;
+struct mq_share_keys
+{
+  PT_NODE *list;		/* the select list the positions are of */
+  MQ_SHARE_MOVE *move;		/* NULL: check each column (mq_share_movable_pre ()); else move it in list, a copy */
+  bool failed;			/* a column cannot be moved, or a position is out of the list */
+};
+
+/*
+ * mq_share_analytic_keys_pre () - check or move the column a position key of an analytic function points at, the
+ *   position read as mq_update_analytic_pos () reads it; the analytic functions of a subquery are its own
+ */
+static PT_NODE *
+mq_share_analytic_keys_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  MQ_SHARE_KEYS *keys = (MQ_SHARE_KEYS *) arg;
+  PT_NODE *spec_lists[2], *sort, *col, *next;
+  int i, pos;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (keys->failed)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (!PT_IS_ANALYTIC_NODE (node))
+    {
+      return node;
+    }
+
+  spec_lists[0] = node->info.function.analytic.partition_by;
+  spec_lists[1] = node->info.function.analytic.order_by;
+  for (i = 0; i < 2 && !keys->failed; i++)
+    {
+      for (sort = spec_lists[i]; sort != NULL && !keys->failed; sort = sort->next)
+	{
+	  if (!PT_IS_VALUE_NODE (sort->info.sort_spec.expr))
+	    {
+	      /* an expression key is in the column itself */
+	      continue;
+	    }
+	  pos = sort->info.sort_spec.expr->info.value.data_value.i;
+	  if (keys->list->type_enum != PT_TYPE_OBJECT)
+	    {
+	      pos -= 1;
+	    }
+	  col = pt_get_node_from_list (keys->list, pos);
+	  if (col == NULL)
+	    {
+	      keys->failed = true;
+	      break;
+	    }
+	  next = col->next;
+	  col->next = NULL;
+	  if (keys->move == NULL)
+	    {
+	      bool movable = true;
+
+	      (void) parser_walk_tree (parser, col, mq_share_movable_pre, &movable, NULL, NULL);
+	      keys->failed = !movable;
+	    }
+	  else
+	    {
+	      /* moved again for another key, it finds no spec of the member: its specs are the producer's */
+	      (void) mq_reset_ids_in_statement (parser, col);
+	      (void) parser_walk_tree (parser, col, mq_share_move_pre, keys->move, NULL, NULL);
+	      keys->failed = keys->move->failed;
+	    }
+	  col->next = next;
+	}
+    }
+  if (keys->failed)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
 /*
  * mq_share_columns_movable () - whether every column a member reads can be moved onto the producer, made from any
- *   member when the XASL is generated (mq_share_make_producer ()), so that making it never fails
+ *   member when the XASL is generated (mq_share_make_producer ()), so that making it never fails; with the columns
+ *   the position keys of its analytic functions point at, whose positions the producer takes
  */
 static bool
 mq_share_columns_movable (PARSER_CONTEXT * parser, PT_NODE * member)
 {
-  PT_NODE *attr, *item, *next;
+  PT_NODE *attr, *item, *next, *list;
   bool movable = true;
 
   if (!PT_IS_SELECT (member->info.spec.derived_table))
     {
       return true;
     }
-  for (attr = member->info.spec.as_attr_list, item = member->info.spec.derived_table->info.query.q.select.list;
-       attr != NULL && item != NULL && movable; attr = attr->next, item = item->next)
+  list = member->info.spec.derived_table->info.query.q.select.list;
+  for (attr = member->info.spec.as_attr_list, item = list; attr != NULL && item != NULL && movable;
+       attr = attr->next, item = item->next)
     {
+      bool has_analytic;
+
       next = item->next;
       item->next = NULL;
       (void) parser_walk_tree (parser, item, mq_share_movable_pre, &movable, NULL, NULL);
+      has_analytic = movable && pt_has_analytic (parser, item);
       item->next = next;
+      if (has_analytic)
+	{
+	  /* the item and what it holds, the list kept whole for the positions */
+	  MQ_SHARE_KEYS keys = { list, NULL, false };
+	  int continue_walk;
+
+	  (void) mq_share_analytic_keys_pre (parser, item, &keys, &continue_walk);
+	  if (continue_walk == PT_CONTINUE_WALK)
+	    {
+	      (void) parser_walk_leaves (parser, item, mq_share_analytic_keys_pre, &keys, NULL, NULL);
+	    }
+	  movable = !keys.failed;
+	}
     }
   return movable;
 }
@@ -18189,6 +18291,7 @@ mq_share_make_producer (PARSER_CONTEXT * parser, PT_NODE ** members, int n_membe
     {
       PT_NODE *member = members[i], *attr, *item;
       PT_NODE *mbody = member->info.spec.derived_table;
+      PT_NODE *member_list = NULL;	/* a copy of the member's select list, for the keys of its analytic functions */
 
       if (!PT_IS_SELECT (body) || !PT_IS_SELECT (mbody) || pt_is_distinct (body))
 	{
@@ -18230,6 +18333,7 @@ mq_share_make_producer (PARSER_CONTEXT * parser, PT_NODE ** members, int n_membe
 	  new_attr = parser_copy_tree (parser, attr);
 	  if (new_item == NULL || new_attr == NULL)
 	    {
+	      parser_free_tree (parser, member_list);
 	      PT_INTERNAL_ERROR (parser, "copy tree");
 	      return NULL;
 	    }
@@ -18243,13 +18347,46 @@ mq_share_make_producer (PARSER_CONTEXT * parser, PT_NODE ** members, int n_membe
 	    {
 	      /* the columns were found movable when the group was made (mq_share_columns_movable ()) */
 	      assert (!move.failed);
+	      parser_free_tree (parser, member_list);
 	      PT_INTERNAL_ERROR (parser, "share group producer");
 	      return NULL;
+	    }
+	  if (pt_has_analytic (parser, new_item))
+	    {
+	      /* the position keys of its analytic functions are of the member's select list: the columns they point
+	       * at, moved in a copy of it, are found or added in the producer's list as it is before the columns are
+	       * added, whose positions are then updated with those of the producer's own (below) */
+	      MQ_SHARE_KEYS keys = { NULL, &move, false };
+
+	      if (member_list == NULL)
+		{
+		  member_list = parser_copy_tree_list (parser, mbody->info.query.q.select.list);
+		  if (member_list == NULL)
+		    {
+		      PT_INTERNAL_ERROR (parser, "copy tree");
+		      return NULL;
+		    }
+		}
+	      keys.list = member_list;
+	      (void) parser_walk_tree (parser, new_item, mq_share_analytic_keys_pre, &keys, NULL, NULL);
+	      if (keys.failed || pt_has_error (parser)
+		  || mq_update_analytic_pos (parser, new_item, body->info.query.q.select.list, member_list) != NO_ERROR)
+		{
+		  /* the columns the keys point at were found movable when the group was made */
+		  assert (!keys.failed);
+		  parser_free_tree (parser, member_list);
+		  if (!pt_has_error (parser))
+		    {
+		      PT_INTERNAL_ERROR (parser, "share group producer");
+		    }
+		  return NULL;
+		}
 	    }
 	  new_item->flag.is_hidden_column = 0;
 	  add_items = parser_append_node (new_item, add_items);
 	  add_attrs = parser_append_node (new_attr, add_attrs);
 	}
+      parser_free_tree (parser, member_list);
     }
 
   if (add_items != NULL)
@@ -18439,13 +18576,15 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      done[j] = true;
 	      members[n_members++] = specs[j];
 	    }
-	  if (n_members < 2 || !mq_share_body_is_safe (parser, body))
+	  if (n_members < 2)
 	    {
 	      continue;
 	    }
 
-	  /* the producer is made from the members when the XASL is generated (mq_share_make_producer ()) */
-	  for (j = 0; j < n_members && mq_share_columns_movable (parser, members[j]); j++)
+	  /* the producer is made from the members when the XASL is generated (mq_share_make_producer ()): it computes
+	   * the columns of every member, so each member's body must be safe to run once */
+	  for (j = 0; j < n_members && mq_share_body_is_safe (parser, members[j]->info.spec.derived_table)
+	       && mq_share_columns_movable (parser, members[j]); j++)
 	    {
 	      ;
 	    }
