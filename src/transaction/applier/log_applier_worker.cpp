@@ -546,6 +546,11 @@ la_worker_commit_and_report (LA_APPLY_WORKER_CONTEXT *context, LA_WORKER_BATCH *
 
   *queue_closed = false;
 
+  if (la_Worker_config.idle != NULL)
+    {
+      la_Worker_config.idle (context);
+    }
+
   /* this commit answers every commit request made so far (see LA_WORKER_BATCH.answered_request_seq) */
   batch->answered_request_seq = la_task_queue_get_commit_request_seq ();
   commit_begin_ns = la_monotonic_now_ns ();
@@ -640,6 +645,11 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 
       if (taken_next == taken_count)
 	{
+	  if (la_Worker_config.idle != NULL)
+	    {
+	      la_Worker_config.idle (context);
+	    }
+
 	  /* take every task waiting in the queue at once; they are applied in order below */
 	  taken_next = 0;
 	  if (batch.count > 0)
@@ -815,6 +825,11 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 	      break;
 	    }
 	}
+    }
+
+  if (la_Worker_config.idle != NULL)
+    {
+      la_Worker_config.idle (context);
     }
 
   if (batch.count > 0)

@@ -365,9 +365,7 @@ la_stat_update_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execut
       worker = &stat.workers[w];
       kept = &la_Apply_stat.workers[w];
 
-      pthread_mutex_lock (&la_Worker_live_lock);
-      live = la_Worker_live[w];
-      pthread_mutex_unlock (&la_Worker_live_lock);
+      la_stat_copy_worker_live (w, &live);
 
       if (kept->stored && kept->stored_task_count == worker->applied_task_count
 	  && kept->stored_applying == live.applying

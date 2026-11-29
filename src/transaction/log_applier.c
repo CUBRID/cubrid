@@ -347,10 +347,13 @@ struct la_info
   LOG_LSA final_lsa;		/* last processed log lsa */
   LOG_LSA committed_lsa;	/* frontier copied at retire and periodically stored in _db_ha_apply_info */
   LOG_LSA committed_rep_lsa;	/* highest replication-record LSA from retired results; not a restart boundary */
-  LOG_LSA last_committed_lsa;	/* last committed commit log lsa at the beginning of the applylogdb */
+  /* Every worker reads last_committed_lsa for each task (la_apply_repl_log), and the coordinator writes final_lsa for
+   * each log record and committed_lsa at each retire. On one cache line, each read of a worker waited for the line to
+   * come back from the coordinator's core, so these two start a line of their own and the fields after them another. */
+  alignas (64) LOG_LSA last_committed_lsa;	/* last committed commit log lsa at the beginning of the applylogdb */
   LOG_LSA last_committed_rep_lsa;	/* last committed replication log lsa at the beginning of the applylogdb */
 
-  LA_APPLY **repl_lists;
+  alignas (64) LA_APPLY **repl_lists;
   int repl_cnt;			/* the # of elements of repl_lists */
   int cur_repl;			/* the index of the current repl_lists */
   int total_rows;		/* the # of rows that were replicated */
@@ -366,14 +369,10 @@ struct la_info
   int max_mem_size;
 
   /* master info */
-  LA_CACHE_PB *cache_pb;
+  /* read by the workers for each task or log page and set before they start; on a cache line of their own, apart
+   * from the end-of-record and state fields the coordinator writes as it reads the log (see last_committed_lsa) */
+  alignas (64) LA_CACHE_PB *cache_pb;
   int cache_buffer_size;
-  bool last_is_end_of_record;
-  bool done_deferred;		/* DONE was due but workers were still applying; re-evaluate on the next pass */
-  time_t done_deferred_since;	/* when the current hold on DONE began, for the notification that ends it */
-  bool is_end_of_record;
-  int last_server_state;
-  bool is_role_changed;
   int worker_count;		/* apply workers started, from ha_apply_worker_count (1..LA_MAX_WORKER_COUNT); the
 				 * per-worker arrays are LA_MAX_WORKER_COUNT long and only the first worker_count
 				 * slots are in use */
@@ -382,6 +381,12 @@ struct la_info
   int commit_order_capacity;	/* most commits read from the log that the frontier has not passed yet,
 				 * finished or not: LA_COMMIT_ORDER_CAPACITY (worker_count, batch_max_tasks); set once when
 				 * the workers start */
+  alignas (64) bool last_is_end_of_record;
+  bool done_deferred;		/* DONE was due but workers were still applying; re-evaluate on the next pass */
+  time_t done_deferred_since;	/* when the current hold on DONE began, for the notification that ends it */
+  bool is_end_of_record;
+  int last_server_state;
+  bool is_role_changed;
 
   /* _db_ha_apply_info */
   LOG_LSA append_lsa;		/* append lsa of active log header */
@@ -406,9 +411,10 @@ struct la_info
   int log_path_lockf_vdes;
   int db_lockf_vdes;
 
-  LA_REPL_FILTER repl_filter;
+  /* read by the workers for each item; apart from num_unflushed and the counters the coordinator adds at each retire */
+  alignas (64) LA_REPL_FILTER repl_filter;
 
-  bool reinit_copylog;
+  alignas (64) bool reinit_copylog;
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
   int tde_sock_for_dks;		/* unix socket for sharing TDE Data keys with copylogd */
 #endif				/* UNSTABLE_TDE_FOR_REPLICATION_LOG */
@@ -1210,10 +1216,20 @@ la_worker_run_task (LA_APPLY_WORKER_CONTEXT * context, LA_TASK * task, int trace
     {
       result->busy_usec = (result->apply_end_ns - result->apply_begin_ns) / 1000ULL;
     }
-  if (task->has_items)
-    {
-      la_stat_worker_end (context->worker_idx, result->apply_end_ns);
-    }
+  /* the task stays the worker's current one until the worker waits or commits (la_worker_stat_idle) */
+}
+
+/*
+ * la_worker_stat_idle() - the worker stops applying for a while: it no longer has a current task
+ *   context(in): the worker's apply context
+ *
+ * Note: called by the worker module before it waits for tasks or commits. Tasks applied back to back stay shown as
+ *       one busy stretch, so the statistics lock is taken once per task instead of twice.
+ */
+static void
+la_worker_stat_idle (LA_APPLY_WORKER_CONTEXT * context)
+{
+  la_stat_worker_end (context->worker_idx, la_monotonic_now_ns ());
 }
 
 /*
@@ -1579,6 +1595,7 @@ la_start_apply_workers (void)
   config.request_shutdown = la_request_shutdown;
   config.shutdown_requested = la_worker_shutdown_requested;
   config.end_context = la_worker_end_context;
+  config.idle = la_worker_stat_idle;
   config.task_class = la_worker_task_class;
   config.batch_max_msec = MAX (1, prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS));
   config.batch_max_tasks = la_Info.batch_max_tasks;

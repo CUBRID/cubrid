@@ -26,6 +26,7 @@
 #include "log_applier_worker.hpp"
 
 #include <pthread.h>
+#include <atomic>
 #include <sys/time.h>
 
 typedef struct la_worker_live LA_WORKER_LIVE;
@@ -86,7 +87,20 @@ struct la_apply_stat
 
 extern LA_APPLY_STAT la_Apply_stat;
 extern LA_WORKER_LIVE la_Worker_live[LA_MAX_WORKER_COUNT];
+/* Guards la_Worker_live[].applying together with the concurrency fields of la_Apply_stat. */
 extern pthread_mutex_t la_Worker_live_lock;
+
+/* Sequence of one la_Worker_live entry. Only the entry's own worker writes the entry: it makes the sequence odd,
+ * writes, and makes it even again, so it takes no lock per task. A reader copies the entry and keeps the copy only
+ * when the sequence was even and the same before and after (la_stat_copy_worker_live). */
+struct alignas (64) la_worker_live_seq
+{
+  std::atomic<UINT64> seq;
+};
+extern struct la_worker_live_seq la_Worker_live_seq[LA_MAX_WORKER_COUNT];
+
+extern void la_stat_copy_worker_live (int worker_idx, LA_WORKER_LIVE * copy);
+
 /* Guards the counters the coordinator adds to as it reads, dispatches and retires tasks (la_Apply_stat, except the
  * concurrency fields under la_Worker_live_lock and the stored_* fields of the statistics store). The apply info
  * thread copies them under it to store the statistics rows while the coordinator keeps counting. */

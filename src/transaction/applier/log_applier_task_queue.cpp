@@ -79,10 +79,11 @@ static pthread_mutex_t la_Task_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool la_Task_queue_shutdown = false;
 /* bumped by la_task_queue_wake_holding and la_task_queue_request_commit; a worker keeping its batch open on an empty
  * queue stops waiting when it changes */
-static std::atomic<UINT64> la_Task_queue_wake_seq (0);
+alignas (64) static std::atomic<UINT64> la_Task_queue_wake_seq (0);
 /* bumped by la_task_queue_request_commit; a worker whose open transaction began before the last bump commits it as
- * soon as its queue is empty */
-static std::atomic<UINT64> la_Task_queue_commit_request_seq (0);
+ * soon as its queue is empty. A worker reads it after every task: it is kept off the cache line of the queue mutex
+ * and counters the coordinator writes for every task it queues. */
+alignas (64) static std::atomic<UINT64> la_Task_queue_commit_request_seq (0);
 
 /*
  * la_task_queue_init() - allocate and empty one queue per worker before the workers start

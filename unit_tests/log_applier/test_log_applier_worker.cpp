@@ -128,6 +128,8 @@ namespace
     config.request_shutdown = request_shutdown;
     config.shutdown_requested = shutdown_requested_never;
     config.end_context = end_context_noop;
+    config.task_class = NULL;
+    config.idle = NULL;
     config.batch_max_msec = 100;
     config.batch_max_tasks = 10000;
     return config;

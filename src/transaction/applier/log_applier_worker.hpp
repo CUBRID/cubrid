@@ -125,6 +125,10 @@ typedef void (*LA_WORKER_END_CONTEXT_FUNC) (LA_APPLY_WORKER_CONTEXT *context);
  * be left NULL in the config. */
 typedef const char *(*LA_WORKER_TASK_CLASS_FUNC) (void);
 
+/* The worker stops applying for a while: it is about to wait for tasks or to commit. run_task shows a task as the
+ * worker's current one, and this ends that, so tasks applied back to back are not ended and begun one by one. */
+typedef void (*LA_WORKER_IDLE_FUNC) (LA_APPLY_WORKER_CONTEXT *context);
+
 typedef struct la_worker_config LA_WORKER_CONFIG;
 struct la_worker_config
 {
@@ -138,6 +142,7 @@ struct la_worker_config
   LA_WORKER_SHUTDOWN_REQUESTED_FUNC shutdown_requested;
   LA_WORKER_END_CONTEXT_FUNC end_context;
   LA_WORKER_TASK_CLASS_FUNC task_class;
+  LA_WORKER_IDLE_FUNC idle;	/* may be left NULL */
   int batch_max_msec;		/* commit interval until la_worker_set_commit_interval sets another:
 				 * ha_applylogdb_max_commit_interval_in_msecs */
   int batch_max_tasks;		/* memory bound on an open transaction: la_worker_batch_max_tasks */

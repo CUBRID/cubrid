@@ -36,7 +36,50 @@
 LA_APPLY_STAT la_Apply_stat;
 LA_WORKER_LIVE la_Worker_live[LA_MAX_WORKER_COUNT];
 pthread_mutex_t la_Worker_live_lock = PTHREAD_MUTEX_INITIALIZER;
+struct la_worker_live_seq la_Worker_live_seq[LA_MAX_WORKER_COUNT];
 pthread_mutex_t la_Apply_stat_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* the worker begins changing its own la_Worker_live entry: the sequence turns odd */
+static void
+la_stat_live_write_begin (int worker_idx)
+{
+  std::atomic<UINT64> *seq = &la_Worker_live_seq[worker_idx].seq;
+
+  seq->store (seq->load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence (std::memory_order_release);
+}
+
+/* the worker has changed its own la_Worker_live entry: the sequence turns even again */
+static void
+la_stat_live_write_end (int worker_idx)
+{
+  std::atomic<UINT64> *seq = &la_Worker_live_seq[worker_idx].seq;
+
+  seq->store (seq->load (std::memory_order_relaxed) + 1, std::memory_order_release);
+}
+
+/*
+ * la_stat_copy_worker_live() - copy one worker's live entry while the worker may be changing it
+ *   worker_idx(in): the worker
+ *   copy(out): an entry the worker had written completely
+ */
+void
+la_stat_copy_worker_live (int worker_idx, LA_WORKER_LIVE *copy)
+{
+  std::atomic<UINT64> *seq = &la_Worker_live_seq[worker_idx].seq;
+  UINT64 before, after;
+
+  assert (worker_idx >= 0 && worker_idx < LA_MAX_WORKER_COUNT);
+
+  do
+    {
+      before = seq->load (std::memory_order_acquire);
+      *copy = la_Worker_live[worker_idx];
+      std::atomic_thread_fence (std::memory_order_acquire);
+      after = seq->load (std::memory_order_relaxed);
+    }
+  while ((before & 1) != 0 || before != after);
+}
 
 void
 la_stat_account_concurrency (UINT64 now_ns)
@@ -160,18 +203,33 @@ la_stat_note_result_collected (const LA_RESULT *result)
 void
 la_stat_worker_begin (int worker_idx, const LA_TASK *task, const struct timeval *begin, UINT64 begin_ns)
 {
+  bool starts_applying;
+
   assert (worker_idx >= 0 && worker_idx < LA_MAX_WORKER_COUNT);
 
-  pthread_mutex_lock (&la_Worker_live_lock);
-  la_stat_account_concurrency (begin_ns);
-  la_Apply_stat.running_worker_count++;
-  la_Apply_stat.max_running_worker_count = MAX (la_Apply_stat.max_running_worker_count,
-      la_Apply_stat.running_worker_count);
+  /* only this worker writes its entry, so it reads its own flag without a lock; the shared lock is taken only when the
+   * worker starts a busy stretch, not for every task of it */
+  starts_applying = !la_Worker_live[worker_idx].applying;
+  if (starts_applying)
+    {
+      pthread_mutex_lock (&la_Worker_live_lock);
+      la_stat_account_concurrency (begin_ns);
+      la_Apply_stat.running_worker_count++;
+      la_Apply_stat.max_running_worker_count = MAX (la_Apply_stat.max_running_worker_count,
+	  la_Apply_stat.running_worker_count);
+    }
+
+  la_stat_live_write_begin (worker_idx);
   la_Worker_live[worker_idx].applying = true;
   LSA_COPY (&la_Worker_live[worker_idx].commit_lsa, &task->commit_lsa);
   la_Worker_live[worker_idx].master_commit_time = task->log_record_time;
   la_Worker_live[worker_idx].since = *begin;
-  pthread_mutex_unlock (&la_Worker_live_lock);
+  la_stat_live_write_end (worker_idx);
+
+  if (starts_applying)
+    {
+      pthread_mutex_unlock (&la_Worker_live_lock);
+    }
 }
 
 /*
@@ -184,11 +242,18 @@ la_stat_worker_end (int worker_idx, UINT64 end_ns)
 {
   assert (worker_idx >= 0 && worker_idx < LA_MAX_WORKER_COUNT);
 
+  if (!la_Worker_live[worker_idx].applying)
+    {
+      return;
+    }
+
   pthread_mutex_lock (&la_Worker_live_lock);
   la_stat_account_concurrency (end_ns);
   assert (la_Apply_stat.running_worker_count > 0);
   la_Apply_stat.running_worker_count--;
+  la_stat_live_write_begin (worker_idx);
   la_Worker_live[worker_idx].applying = false;
+  la_stat_live_write_end (worker_idx);
   pthread_mutex_unlock (&la_Worker_live_lock);
 }
 
