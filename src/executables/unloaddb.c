@@ -54,7 +54,7 @@ FILE *output_file = NULL;
 
 #define DFLT_PRE_ALLOC_VARCHAR_SIZE (1024)	// 1024 characters
 #define MAX_PRE_ALLOC_VARCHAR_SIZE  (DB_MAX_VARCHAR_PRECISION)
-#define DFLT_REQ_DATASIZE           (100)	// 100 page size
+#define DFLT_REQ_DATASIZE           (30)	// 30 page size
 #define MAX_REQ_DATA_PAGES          (1024)	//
 #define MAX_THREAD_COUNT            (127)
 #define MAX_FETCHER_COUNT           (16)
