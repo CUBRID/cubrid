@@ -11144,19 +11144,17 @@ la_log_commit (bool update_commit_time)
  * la_coordinator_wait_caught_up() - wait a moment for the copied log to grow, the coordinator having read all of it
  *
  * Note:
- *   The workers are asked to commit what they hold once their queues are empty. Otherwise a worker keeps its last
- *   tasks in an open transaction to the end of its commit interval, and the slave shows them only then. While
- *   tasks are still queued they are not asked: a worker honours a request after the task it is applying, and this
- *   loop wakes on every result, so asking on each pass made a worker that applies a chain commit every few tasks.
+ *   The workers commit what they hold as soon as their queues are empty (la_task_queue_set_caught_up). Otherwise a
+ *   worker keeps its last tasks in an open transaction to the end of its commit interval, and the slave shows them
+ *   only then. Asking here once the queues were seen empty came up to one wait late: a worker reports its tasks only
+ *   after it commits, so nothing woke the wait while it held them. While tasks are still queued nothing is asked: a
+ *   worker honours a request after the task it is applying, so a worker that applies a chain would commit every few
+ *   tasks.
  */
 static void
 la_coordinator_wait_caught_up (void)
 {
-  /* the count is read without the lock; a stale non-zero only delays the request to the next pass */
-  if (la_task_queue_get_count () == 0)
-    {
-      la_task_queue_request_commit ();
-    }
+  la_task_queue_set_caught_up (true);
 
   /* a finished task wakes the wait at once, and parked tasks behind it are released */
   (void) la_result_queue_wait_for_result (100);

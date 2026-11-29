@@ -543,6 +543,8 @@ la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int
   task.queue_enter_ns = la_monotonic_now_ns ();
   /* a commit request made after this counts for the batch the task opens (see LA_TASK.commit_request_seq) */
   task.commit_request_seq = la_task_queue_get_commit_request_seq ();
+  /* the log is being read again: workers go back to holding their transactions on an empty queue */
+  la_task_queue_set_caught_up (false);
 
   la_Coordinator_queued_count++;
 

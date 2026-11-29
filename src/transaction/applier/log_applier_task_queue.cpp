@@ -84,6 +84,9 @@ alignas (64) static std::atomic<UINT64> la_Task_queue_wake_seq (0);
  * soon as its queue is empty. A worker reads it after every task: it is kept off the cache line of the queue mutex
  * and counters the coordinator writes for every task it queues. */
 alignas (64) static std::atomic<UINT64> la_Task_queue_commit_request_seq (0);
+/* set while the coordinator has read all of the copied log and waits for it to grow; a worker that runs out of tasks
+ * then commits at once (la_task_queue_set_caught_up) */
+alignas (64) static std::atomic<bool> la_Task_queue_caught_up (false);
 
 /*
  * la_task_queue_init() - allocate and empty one queue per worker before the workers start
@@ -121,6 +124,7 @@ la_task_queue_init (int worker_count)
   la_Task_queue_total = 0;
   la_Task_queue_max_total = 0;
   la_Task_queue_shutdown = false;
+  la_Task_queue_caught_up.store (false, std::memory_order_relaxed);
 
   return NO_ERROR;
 }
@@ -330,6 +334,57 @@ la_task_queue_request_commit (void)
     }
 
   pthread_mutex_unlock (&la_Task_queue_mutex);
+}
+
+/*
+ * la_task_queue_set_caught_up() - tell the workers whether the coordinator has read all of the copied log
+ *   caught_up(in): true when it waits for the log to grow, false when it hands out a task again
+ *
+ * Note: The serial applier committed as soon as it reached the end of the log. A worker keeps its last tasks in an
+ *       open transaction to the end of the commit interval, and the coordinator, waiting for results that come only
+ *       after a commit, asked for one up to its wait later; the slave showed the last changes that much later. Set,
+ *       a worker that has applied everything queued commits right away. While tasks are queued nothing changes: a
+ *       request would end the transaction after the task being applied, and a chain worker would commit every few
+ *       tasks. Setting it wakes the workers holding an open transaction on an empty queue.
+ */
+void
+la_task_queue_set_caught_up (bool caught_up)
+{
+  if (!caught_up)
+    {
+      /* read first: the coordinator clears it for every task it hands out, and a store on each would contend with
+       * the workers reading it */
+      if (la_Task_queue_caught_up.load (std::memory_order_relaxed))
+	{
+	  la_Task_queue_caught_up.store (false, std::memory_order_relaxed);
+	}
+      return;
+    }
+
+  if (la_Task_queue_caught_up.load (std::memory_order_relaxed))
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&la_Task_queue_mutex);
+
+  la_Task_queue_caught_up.store (true, std::memory_order_relaxed);
+  la_Task_queue_wake_seq.fetch_add (1, std::memory_order_relaxed);
+  for (int i = 0; i < la_Task_queue_count; i++)
+    {
+      pthread_cond_broadcast (&la_Task_queues[i].not_empty);
+    }
+
+  pthread_mutex_unlock (&la_Task_queue_mutex);
+}
+
+/*
+ * la_task_queue_is_caught_up() - whether the coordinator has read all of the copied log (la_task_queue_set_caught_up)
+ */
+bool
+la_task_queue_is_caught_up (void)
+{
+  return la_Task_queue_caught_up.load (std::memory_order_relaxed);
 }
 
 /*
