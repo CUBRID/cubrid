@@ -402,6 +402,11 @@ static int pt_Num_subinsert_class_oids = 0;
 static OID *pt_Click_counter_class_oids = NULL;
 static int pt_Num_click_counter_class_oids = 0;
 
+/* CBRD-27351: the statement parser_generate_xasl () generates and the collection of the share groups whose producers
+ * it made, which a nested call keeps for the call it is in */
+static PT_NODE *pt_Share_statement = NULL;
+static PT_SHARE_COLLECTION *pt_Share_collection = NULL;
+
 static const int OID_LIST_GROWTH = 10;
 
 
@@ -7470,7 +7475,7 @@ pt_share_producer_pos (PARSER_CONTEXT * parser, const PT_NODE * spec, int pos)
     }
   if (attr != NULL)
     {
-      for (col = spec->info.spec.share_group->producer_attrs, i = 0; col != NULL; col = col->next, i++)
+      for (col = spec->info.spec.share_group->producer_cols, i = 0; col != NULL; col = col->next, i++)
 	{
 	  if (col->node_type == PT_NAME
 	      && pt_str_compare (col->info.name.original, attr->info.name.original, CASE_INSENSITIVE) == 0)
@@ -18361,8 +18366,9 @@ pt_set_aptr (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl)
 
       /* CBRD-27351: the result of a share group runs as a CTE of the statement, before anything that reads it */
       XASL_NODE **insert_at = &xasl->aptr_list;
-      for (PT_SHARE_GROUP * group = PT_IS_QUERY (select_node) ? select_node->info.query.share_groups : NULL;
-	   group != NULL; group = group->next)
+      for (PT_SHARE_GROUP * group =
+	   (select_node == pt_Share_statement && pt_Share_collection != NULL) ? pt_Share_collection->groups : NULL;
+	   group != NULL; group = group->next_collected)
 	{
 	  XASL_NODE *shared = group->producer != NULL ? (XASL_NODE *) group->producer->info.query.xasl : NULL;
 	  XASL_NODE *cte;
@@ -29343,74 +29349,157 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
   return NO_ERROR;
 }
 
-/* CBRD-27351: the members of a share group in the tree whose XASL is generated, in the order of the tree */
-typedef struct pt_share_members PT_SHARE_MEMBERS;
-struct pt_share_members
+/*
+ * pt_share_reserve () - CBRD-27351: room for member n in an array of the members of a share group, allocated once as
+ *   long as the members the group was made with, which no tree exceeds, and kept for the next collection
+ *   return: false on no memory
+ */
+static bool
+pt_share_reserve (PARSER_CONTEXT * parser, void **array, int *max, int n, int elem_size, int n_members)
 {
-  PT_SHARE_GROUP *group;
-  PT_NODE **specs;
-  int n_specs;
-  int max_specs;
-  PT_SHARE_MEMBERS *next;
-};
+  void *grown;
+  int new_max;
 
-typedef struct pt_share_members_info PT_SHARE_MEMBERS_INFO;
-struct pt_share_members_info
-{
-  PT_SHARE_MEMBERS *groups;	/* the groups of the statement, in the order of its share_groups */
-  bool failed;
-};
+  if (n < *max)
+    {
+      return true;
+    }
+  /* the first member of the first collection; a tree holding more members than the group was made with grows it */
+  assert (*max == 0);
+
+  new_max = (*max == 0) ? MAX (n_members, 2) : *max * 2;
+  grown = parser_alloc (parser, new_max * elem_size);
+  if (grown == NULL)
+    {
+      return false;
+    }
+  if (n > 0)
+    {
+      memcpy (grown, *array, n * elem_size);
+    }
+  *array = grown;
+  *max = new_max;
+  return true;
+}
 
 /*
- * pt_collect_share_members_pre () - CBRD-27351: add a member of a share group of the statement to its group
+ * pt_share_collect_pre () - CBRD-27351: add a member of a share group to the collection. Its group joins the collection
+ *   when no collection holds it, before anything is allocated for it, so that releasing the collection finds it; a
+ *   group another collection holds, as the one of the call a nested XASL generation is made in, is left to it
  */
 static PT_NODE *
-pt_collect_share_members_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_share_collect_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_SHARE_MEMBERS_INFO *info = (PT_SHARE_MEMBERS_INFO *) arg;
-  PT_SHARE_MEMBERS *members;
+  PT_SHARE_COLLECTION *collection = (PT_SHARE_COLLECTION *) arg;
+  PT_SHARE_GROUP *group;
+  bool reserved;
 
   *continue_walk = PT_CONTINUE_WALK;
-  if (node->node_type != PT_SPEC || node->info.spec.share_group == NULL)
+  if (node->node_type != PT_SPEC)
+    {
+      return node;
+    }
+  if (collection->mode == PT_SHARE_COLLECT_POSITIONS)
+    {
+      collection->n_specs_visited++;
+    }
+  group = node->info.spec.share_group;
+  if (group == NULL)
     {
       return node;
     }
   /* a member keeps its derived table, which the group's producer stands for */
   assert (node->info.spec.derived_table != NULL && node->info.spec.derived_table->info.query.flag.shared_view_body);
 
-  for (members = info->groups; members != NULL && members->group != node->info.spec.share_group;
-       members = members->next)
+  if (group->collection == NULL)
     {
-      ;
+      group->collection = collection;
+      group->next_collected = NULL;
+      group->n_collected = 0;
+      *collection->tail = group;
+      collection->tail = &group->next_collected;
     }
-  if (members == NULL)
+  else if (group->collection != collection)
     {
-      /* a group of no statement being generated: the reference reads its own derived table */
-      assert (false);
-      node->info.spec.share_group = NULL;
-      node->info.spec.derived_table->info.query.flag.shared_view_body = 0;
+      /* only a nested XASL generation meets a group another collection holds, never a cache key */
+      assert (collection->mode == PT_SHARE_COLLECT_SPECS);
       return node;
     }
-  if (members->n_specs == members->max_specs)
-    {
-      PT_NODE **grown;
 
-      members->max_specs = (members->max_specs == 0) ? 4 : members->max_specs * 2;
-      grown = (PT_NODE **) parser_alloc (parser, members->max_specs * (int) sizeof (PT_NODE *));
-      if (grown == NULL)
+  if (collection->mode == PT_SHARE_COLLECT_SPECS)
+    {
+      reserved = pt_share_reserve (parser, (void **) &group->member_specs, &group->max_member_specs,
+				   group->n_collected, (int) sizeof (PT_NODE *), group->n_members);
+      if (reserved)
 	{
-	  info->failed = true;
-	  *continue_walk = PT_STOP_WALK;
-	  return node;
+	  group->member_specs[group->n_collected++] = node;
 	}
-      if (members->n_specs > 0)
-	{
-	  memcpy (grown, members->specs, members->n_specs * sizeof (PT_NODE *));
-	}
-      members->specs = grown;
     }
-  members->specs[members->n_specs++] = node;
+  else
+    {
+      reserved = pt_share_reserve (parser, (void **) &group->member_positions, &group->max_member_positions,
+				   group->n_collected, (int) sizeof (int), group->n_members);
+      if (reserved)
+	{
+	  group->member_positions[group->n_collected++] = collection->n_specs_visited;
+	}
+    }
+  if (!reserved)
+    {
+      collection->failed = true;
+      *continue_walk = PT_STOP_WALK;
+    }
   return node;
+}
+
+/*
+ * pt_share_collect_groups () - CBRD-27351: collect the share groups of statement, in the order of their first members
+ *   in it, and of each member what mode asks; released by pt_share_release_groups (), also when collection->failed
+ *   parser(in):
+ *   statement(in):
+ *   mode(in):
+ *   collection(out): the collection, which the groups hold until it is released
+ */
+void
+pt_share_collect_groups (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_COLLECT_MODE mode,
+			 PT_SHARE_COLLECTION * collection)
+{
+  PT_NODE *next;
+
+  collection->mode = mode;
+  collection->groups = NULL;
+  collection->tail = &collection->groups;
+  collection->n_specs_visited = 0;
+  collection->failed = false;
+  if (statement == NULL || !PT_IS_QUERY (statement) || !statement->info.query.flag.has_share_groups)
+    {
+      return;
+    }
+
+  next = statement->next;
+  statement->next = NULL;
+  (void) parser_walk_tree (parser, statement, pt_share_collect_pre, collection, NULL, NULL);
+  statement->next = next;
+}
+
+/*
+ * pt_share_release_groups () - CBRD-27351: let the groups of the collection go, keeping their arrays for the next one
+ */
+void
+pt_share_release_groups (PT_SHARE_COLLECTION * collection)
+{
+  PT_SHARE_GROUP *group, *next;
+
+  for (group = collection->groups; group != NULL; group = next)
+    {
+      next = group->next_collected;
+      assert (group->collection == collection);
+      group->collection = NULL;
+      group->next_collected = NULL;
+      group->n_collected = 0;
+    }
+  collection->groups = NULL;
+  collection->tail = &collection->groups;
 }
 
 /*
@@ -29421,72 +29510,44 @@ pt_collect_share_members_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
  *   reads its own derived table as on develop
  *   parser(in):
  *   statement(in): the query whose XASL is generated
+ *   collection(out): the groups, released after the generation even if it fails (pt_free_share_producers ())
  */
 static void
-pt_make_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement)
+pt_make_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_COLLECTION * collection)
 {
-  PT_SHARE_MEMBERS_INFO info = { NULL, false };
-  PT_SHARE_MEMBERS **tail = &info.groups;
-  PT_NODE *next;
-
-  if (!PT_IS_QUERY (statement) || statement->info.query.share_groups == NULL)
-    {
-      return;
-    }
-  for (PT_SHARE_GROUP * group = statement->info.query.share_groups; group != NULL; group = group->next)
-    {
-      PT_SHARE_MEMBERS *members = (PT_SHARE_MEMBERS *) parser_alloc (parser, sizeof (PT_SHARE_MEMBERS));
-
-      if (members == NULL)
-	{
-	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	  return;
-	}
-      /* no producer is left from another generation (pt_free_share_producers ()) */
-      assert (group->producer == NULL && group->producer_attrs == NULL);
-      members->group = group;
-      members->specs = NULL;
-      members->n_specs = 0;
-      members->max_specs = 0;
-      members->next = NULL;
-      *tail = members;
-      tail = &members->next;
-    }
-
-  next = statement->next;
-  statement->next = NULL;
-  (void) parser_walk_tree (parser, statement, pt_collect_share_members_pre, &info, NULL, NULL);
-  statement->next = next;
-  if (info.failed)
+  pt_share_collect_groups (parser, statement, PT_SHARE_COLLECT_SPECS, collection);
+  if (collection->failed)
     {
       PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
       return;
     }
 
-  for (PT_SHARE_MEMBERS * members = info.groups; members != NULL && !pt_has_error (parser); members = members->next)
+  for (PT_SHARE_GROUP * group = collection->groups; group != NULL && !pt_has_error (parser);
+       group = group->next_collected)
     {
-      PT_SHARE_GROUP *group = members->group;
       PT_NODE *producer, *attrs;
 
-      if (members->n_specs < 2)
+      /* no producer is left from another generation (pt_free_share_producers ()) */
+      assert (group->producer == NULL && group->producer_cols == NULL);
+
+      if (group->n_collected < 2)
 	{
-	  for (int i = 0; i < members->n_specs; i++)
+	  for (int i = 0; i < group->n_collected; i++)
 	    {
-	      members->specs[i]->info.spec.share_group = NULL;
-	      members->specs[i]->info.spec.derived_table->info.query.flag.shared_view_body = 0;
+	      group->member_specs[i]->info.spec.share_group = NULL;
+	      group->member_specs[i]->info.spec.derived_table->info.query.flag.shared_view_body = 0;
 	    }
 	  continue;
 	}
 
-      producer = mq_share_make_producer (parser, members->specs, members->n_specs, &attrs);
+      producer = mq_share_make_producer (parser, group->member_specs, group->n_collected, &attrs);
       if (producer == NULL)
 	{
 	  assert (pt_has_error (parser));
 	  return;
 	}
-      /* freed after the generation even if it fails (pt_free_share_producers ()) */
       group->producer = producer;
-      group->producer_attrs = attrs;
+      group->producer_cols = attrs;
       group->producer =
 	parser_walk_tree (parser, producer, parser_generate_xasl_pre, NULL, parser_generate_xasl_post, &xasl_Supp_info);
       if (!pt_has_error (parser) && (group->producer == NULL || group->producer->info.query.xasl == NULL))
@@ -29497,30 +29558,27 @@ pt_make_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * pt_free_share_producers () - CBRD-27351: free the producers of the share groups of statement once its XASL is
- *   generated: the XASL keeps copies of the values it reads from them, as from a statement it is generated from and
- *   that is freed before the XASL is packed (pt_to_update_xasl ())
+ * pt_free_share_producers () - CBRD-27351: free the producers pt_make_share_producers () made once the XASL of its
+ *   statement is generated, and release the collection: the XASL keeps copies of the values it reads from them, as
+ *   from a statement it is generated from and that is freed before the XASL is packed (pt_to_update_xasl ())
  */
 static void
-pt_free_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement)
+pt_free_share_producers (PARSER_CONTEXT * parser, PT_SHARE_COLLECTION * collection)
 {
-  if (statement == NULL || !PT_IS_QUERY (statement))
-    {
-      return;
-    }
-  for (PT_SHARE_GROUP * group = statement->info.query.share_groups; group != NULL; group = group->next)
+  for (PT_SHARE_GROUP * group = collection->groups; group != NULL; group = group->next_collected)
     {
       if (group->producer != NULL)
 	{
 	  parser_free_tree (parser, group->producer);
 	  group->producer = NULL;
 	}
-      if (group->producer_attrs != NULL)
+      if (group->producer_cols != NULL)
 	{
-	  parser_free_tree (parser, group->producer_attrs);
-	  group->producer_attrs = NULL;
+	  parser_free_tree (parser, group->producer_cols);
+	  group->producer_cols = NULL;
 	}
     }
+  pt_share_release_groups (collection);
 }
 
 /*
@@ -29801,16 +29859,23 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	  /* a nested call keeps the readers of the statement it is called from */
 	  PT_CTE_NULL_READER *save_cte_null_readers = pt_Cte_null_readers;
 	  pt_Cte_null_readers = NULL;
-	  /* CBRD-27351: the producers of the share groups, made before anything that reads them */
-	  PT_NODE *statement = node;
-	  pt_make_share_producers (parser, statement);
+	  /* CBRD-27351: the producers of the share groups, made before anything that reads them; a nested call keeps
+	   * those of the statement it is called from */
+	  PT_NODE *save_share_statement = pt_Share_statement;
+	  PT_SHARE_COLLECTION *save_share_collection = pt_Share_collection;
+	  PT_SHARE_COLLECTION share_collection;
+	  pt_Share_statement = node;
+	  pt_Share_collection = &share_collection;
+	  pt_make_share_producers (parser, node, &share_collection);
 	  if (!pt_has_error (parser))
 	    {
 	      node =
 		parser_walk_tree (parser, node, parser_generate_xasl_pre, NULL, parser_generate_xasl_post,
 				  &xasl_Supp_info);
 	    }
-	  pt_free_share_producers (parser, statement);
+	  pt_free_share_producers (parser, &share_collection);
+	  pt_Share_statement = save_share_statement;
+	  pt_Share_collection = save_share_collection;
 	  pt_Cte_null_readers = save_cte_null_readers;
 
 	  /* close file handle for query plan if this function open it */

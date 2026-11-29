@@ -179,6 +179,9 @@ extern PRED_EXPR *pt_to_pred_expr (PARSER_CONTEXT * parser, PT_NODE * node);
 extern SQ_KEY *pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names);
 extern PRED_EXPR *pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *argp);
 extern XASL_NODE *parser_generate_xasl (PARSER_CONTEXT * p, PT_NODE * node);
+extern void pt_share_collect_groups (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_COLLECT_MODE mode,
+				     PT_SHARE_COLLECTION * collection);
+extern void pt_share_release_groups (PT_SHARE_COLLECTION * collection);
 extern REGU_VARIABLE *pt_make_regu_arith (const REGU_VARIABLE * arg1, const REGU_VARIABLE * arg2,
 					  const REGU_VARIABLE * arg3, const OPERATOR_TYPE op, const TP_DOMAIN * domain);
 extern REGU_VARIABLE *pt_make_key_limit_arith (const REGU_VARIABLE * arg1, const REGU_VARIABLE * arg2,

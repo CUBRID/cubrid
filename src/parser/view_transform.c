@@ -6499,7 +6499,7 @@ mq_rewrite_vclass_spec_as_derived (PARSER_CONTEXT * parser, PT_NODE * statement,
   /* free old class spec stuff */
   parser_free_tree (parser, spec->info.spec.flat_entity_list);
   spec->info.spec.flat_entity_list = NULL;
-  spec->info.spec.share_view = view;
+  spec->info.spec.orig_view = view;
   parser_free_tree (parser, spec->info.spec.except_list);
   spec->info.spec.except_list = NULL;
   parser_free_tree (parser, spec->info.spec.entity_name);
@@ -16779,7 +16779,6 @@ typedef struct mq_share_ref MQ_SHARE_REF;
 struct mq_share_ref
 {
   PT_NODE *spec;
-  int order;			/* the order of the reference in the statement */
   MQ_SHARE_REF *next;
 };
 
@@ -16806,9 +16805,8 @@ struct mq_share_info
 {
   PT_NODE *root;
   MQ_SHARE_EXCL *excl;		/* the queries the walk is in that are not shared from */
-  MQ_SHARE_REF *bodies;		/* the references recorded, whose derived tables are not shared from */
+  MQ_SHARE_REF *refs;		/* the references recorded, whose derived tables are not shared from */
   MQ_SHARE_VIEW *views;
-  int n_refs;			/* the references recorded */
   bool failed;
 };
 
@@ -16818,7 +16816,7 @@ struct mq_share_info
 static bool
 mq_share_is_body (MQ_SHARE_INFO * info, const PT_NODE * query)
 {
-  for (MQ_SHARE_REF * body = info->bodies; body != NULL; body = body->next)
+  for (MQ_SHARE_REF * body = info->refs; body != NULL; body = body->next)
     {
       if (body->spec->info.spec.derived_table == query)
 	{
@@ -16837,7 +16835,7 @@ mq_share_record (PARSER_CONTEXT * parser, MQ_SHARE_INFO * info, PT_NODE * spec)
   MQ_SHARE_VIEW *view;
   MQ_SHARE_REF *ref, *body;
 
-  for (view = info->views; view != NULL && view->view != spec->info.spec.share_view; view = view->next)
+  for (view = info->views; view != NULL && view->view != spec->info.spec.orig_view; view = view->next)
     {
       ;
     }
@@ -16849,7 +16847,7 @@ mq_share_record (PARSER_CONTEXT * parser, MQ_SHARE_INFO * info, PT_NODE * spec)
 	  info->failed = true;
 	  return;
 	}
-      view->view = spec->info.spec.share_view;
+      view->view = spec->info.spec.orig_view;
       view->next = info->views;
       info->views = view;
     }
@@ -16860,9 +16858,8 @@ mq_share_record (PARSER_CONTEXT * parser, MQ_SHARE_INFO * info, PT_NODE * spec)
       info->failed = true;
       return;
     }
-  /* keep the order of the references in the tree, the order of the groups in share_groups */
+  /* keep the order of the references in the tree */
   ref->spec = spec;
-  ref->order = info->n_refs++;
   ref->next = NULL;
   if (view->refs == NULL)
     {
@@ -16879,8 +16876,8 @@ mq_share_record (PARSER_CONTEXT * parser, MQ_SHARE_INFO * info, PT_NODE * spec)
     }
   view->n_refs++;
   body->spec = spec;
-  body->next = info->bodies;
-  info->bodies = body;
+  body->next = info->refs;
+  info->refs = body;
 }
 
 /*
@@ -16929,7 +16926,7 @@ mq_share_collect_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
       return node;
     }
 
-  if (info->excl == NULL && node->node_type == PT_SPEC && node->info.spec.share_view != NULL
+  if (info->excl == NULL && node->node_type == PT_SPEC && node->info.spec.orig_view != NULL
       && node->info.spec.derived_table_type == PT_IS_SUBQUERY && PT_IS_QUERY (node->info.spec.derived_table))
     {
       mq_share_record (parser, info, node);
@@ -16993,34 +16990,34 @@ typedef struct mq_share_nodes MQ_SHARE_NODES;
 struct mq_share_nodes
 {
   PT_NODE **nodes;
-  const char **strs;
+  const char **names;
   int n;
   int cap;
 };
 
 static bool
-mq_share_push (PARSER_CONTEXT * parser, MQ_SHARE_NODES * a, PT_NODE * node, const char *str)
+mq_share_push (PARSER_CONTEXT * parser, MQ_SHARE_NODES * a, PT_NODE * node, const char *name)
 {
   if (a->n == a->cap)
     {
       int cap = a->cap * 2 + 16;
       PT_NODE **nodes = (PT_NODE **) parser_alloc (parser, cap * (int) sizeof (PT_NODE *));
-      const char **strs = (const char **) parser_alloc (parser, cap * (int) sizeof (char *));
-      if (nodes == NULL || strs == NULL)
+      const char **names = (const char **) parser_alloc (parser, cap * (int) sizeof (char *));
+      if (nodes == NULL || names == NULL)
 	{
 	  return false;
 	}
       if (a->n > 0)
 	{
 	  memcpy (nodes, a->nodes, a->n * sizeof (PT_NODE *));
-	  memcpy (strs, a->strs, a->n * sizeof (char *));
+	  memcpy (names, a->names, a->n * sizeof (char *));
 	}
       a->nodes = nodes;
-      a->strs = strs;
+      a->names = names;
       a->cap = cap;
     }
   a->nodes[a->n] = node;
-  a->strs[a->n] = str;
+  a->names[a->n] = name;
   a->n++;
   return true;
 }
@@ -17072,7 +17069,7 @@ mq_share_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
     {
       if (text->specs.nodes[i]->info.spec.id == node->info.name.spec_id)
 	{
-	  node->info.name.resolved = text->specs.strs[i];
+	  node->info.name.resolved = text->specs.names[i];
 	  break;
 	}
     }
@@ -17171,12 +17168,12 @@ mq_share_text (PARSER_CONTEXT * parser, PT_NODE * body, MQ_SHARE_TEXT * text)
 	}
       if (j < i)
 	{
-	  text->specs.strs[i] = text->specs.strs[j];
+	  text->specs.names[i] = text->specs.names[j];
 	  continue;
 	}
       snprintf (buf, sizeof (buf), "s%d", i);
-      text->specs.strs[i] = pt_append_string (parser, NULL, buf);
-      if (text->specs.strs[i] == NULL)
+      text->specs.names[i] = pt_append_string (parser, NULL, buf);
+      if (text->specs.names[i] == NULL)
 	{
 	  text->failed = true;
 	}
@@ -17191,7 +17188,7 @@ mq_share_text (PARSER_CONTEXT * parser, PT_NODE * body, MQ_SHARE_TEXT * text)
       PT_NODE *range = text->specs.nodes[i]->info.spec.range_var;
       if (range != NULL && range->node_type == PT_NAME)
 	{
-	  range->info.name.original = text->specs.strs[i];
+	  range->info.name.original = text->specs.names[i];
 	}
     }
 
@@ -17534,8 +17531,6 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   MQ_SHARE_INFO info;
   PT_NODE *next;
-  int *group_orders = NULL;	/* the order of the first member of each group in share_groups, in that order */
-  int n_groups = 0;
 
   if (statement == NULL || !PT_IS_QUERY (statement) || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
     {
@@ -17556,7 +17551,7 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   memset (&info, 0, sizeof (info));
   info.root = statement;
-  statement->info.query.share_groups = NULL;
+  statement->info.query.flag.has_share_groups = 0;
   next = statement->next;
   statement->next = NULL;
   (void) parser_walk_tree (parser, statement, mq_share_collect_pre, &info, mq_share_collect_post, &info);
@@ -17571,7 +17566,6 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
       PT_NODE **specs;
       MQ_SHARE_TEXT *texts;
       bool *done;
-      int *orders;
       int i, j;
 
       if (view->n_refs < 2)
@@ -17581,8 +17575,7 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
       specs = (PT_NODE **) parser_alloc (parser, view->n_refs * (int) sizeof (PT_NODE *));
       texts = (MQ_SHARE_TEXT *) parser_alloc (parser, view->n_refs * (int) sizeof (MQ_SHARE_TEXT));
       done = (bool *) parser_alloc (parser, view->n_refs * (int) sizeof (bool));
-      orders = (int *) parser_alloc (parser, view->n_refs * (int) sizeof (int));
-      if (specs == NULL || texts == NULL || done == NULL || orders == NULL)
+      if (specs == NULL || texts == NULL || done == NULL)
 	{
 	  return;
 	}
@@ -17590,7 +17583,6 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
       for (MQ_SHARE_REF * ref = view->refs; ref != NULL; ref = ref->next, i++)
 	{
 	  specs[i] = ref->spec;
-	  orders[i] = ref->order;
 	  mq_share_text (parser, ref->spec->info.spec.derived_table, &texts[i]);
 	  done[i] = texts[i].failed;
 	}
@@ -17666,39 +17658,23 @@ mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      return;
 	    }
 	  group->view = view->view;
-	  group->next = NULL;
+	  group->n_members = n_members;
 	  group->producer = NULL;
-	  group->producer_attrs = NULL;
+	  group->producer_cols = NULL;
+	  group->collection = NULL;
+	  group->next_collected = NULL;
+	  group->n_collected = 0;
+	  group->member_specs = NULL;
+	  group->max_member_specs = 0;
+	  group->member_positions = NULL;
+	  group->max_member_positions = 0;
 	  for (j = 0; j < n_members; j++)
 	    {
 	      /* a member keeps its derived table, which is not run while its group shares (pt_uncorr_post ()) */
 	      members[j]->info.spec.share_group = group;
 	      members[j]->info.spec.derived_table->info.query.flag.shared_view_body = 1;
 	    }
-
-	  /* the groups of the statement keep the order of their first members in it, as their CTEs and the cache key do */
-	  int *grown = (int *) parser_alloc (parser, (n_groups + 1) * (int) sizeof (int));
-	  PT_SHARE_GROUP **at = &statement->info.query.share_groups;
-	  int k;
-	  if (grown == NULL)
-	    {
-	      PT_INTERNAL_ERROR (parser, "allocate share group");
-	      return;
-	    }
-	  for (k = 0; k < n_groups && group_orders[k] < orders[i]; k++)
-	    {
-	      grown[k] = group_orders[k];
-	      at = &(*at)->next;
-	    }
-	  grown[k] = orders[i];
-	  for (; k < n_groups; k++)
-	    {
-	      grown[k + 1] = group_orders[k];
-	    }
-	  group_orders = grown;
-	  n_groups++;
-	  group->next = *at;
-	  *at = group;
+	  statement->info.query.flag.has_share_groups = 1;
 	}
     }
 }
