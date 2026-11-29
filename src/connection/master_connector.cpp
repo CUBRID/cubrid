@@ -47,7 +47,6 @@
 #include <netinet/tcp.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <algorithm>
 #include <chrono>
 #include <string>
 #include <type_traits>
@@ -74,7 +73,7 @@ namespace cubconn::master
   static constexpr int EVENT_WAIT_TIMEOUT_MSEC = 5 * 1000;
   /* how long to wait for master to connect to the unix domain socket of this server */
   static constexpr std::chrono::milliseconds UNIXSOCKET_ACCEPT_TIMEOUT { 30 * 1000 };
-  /* how long the handshake (until switched to the unix domain socket) waits while master sends nothing */
+  /* how long the handshake (until the path of the unix domain socket is sent) waits while master sends nothing */
   static constexpr std::chrono::milliseconds HANDSHAKE_TIMEOUT { 60 * 1000 };
 
   static bool
@@ -363,8 +362,9 @@ namespace cubconn::master
     pfd[1].events = POLLRDHUP;
     pfd[1].revents = 0;
 
-    /* a signal must not restart the whole wait */
-    deadline = std::min (std::chrono::steady_clock::now () + UNIXSOCKET_ACCEPT_TIMEOUT, m_handshake_deadline);
+    /* a signal must not restart the whole wait. not bound to the handshake deadline: master connects only after it
+     * has received the path, so this wait starts here even if this process was suspended before sending it. */
+    deadline = std::chrono::steady_clock::now () + UNIXSOCKET_ACCEPT_TIMEOUT;
     while (true)
       {
 	remain = std::chrono::ceil<std::chrono::milliseconds> (deadline - std::chrono::steady_clock::now ()).count ();

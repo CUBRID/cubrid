@@ -158,8 +158,9 @@ server_monitor::revive_server (const std::string &server_name, int pid)
   // Unacceptable revive time difference is set to be 120 seconds
   // as the timediff of server restart mechanism of heartbeat.
   constexpr int SERVER_MONITOR_UNACCEPTABLE_REVIVE_TIMEDIFF_IN_SECS = 120;
-  // give up when the revived server exits within the time difference above this many times in a row.
-  // a temporary cause (e.g. another process still using the database just after the crash) may fail a few of them.
+  // give up when the revived server exits within the time difference above this many times in a row,
+  // so that one unlucky exit just after a crash does not stop the revive at once. the revives are not
+  // delayed, so a server that exits right away uses up all of them within a few seconds.
   constexpr int SERVER_MONITOR_MAX_QUICK_REVIVE_FAILURES = 3;
   std::chrono::steady_clock::time_point tv;
   int out_pid;
@@ -184,11 +185,13 @@ server_monitor::revive_server (const std::string &server_name, int pid)
 		      entry->second.get_last_revived_time()).count();
       bool revived_before = entry->second.get_last_revived_time () != std::chrono::steady_clock::time_point ();
 
-      // If the server is abnormally terminated and revived within a short period of time, it is considered as a repeated failure.
-      // For HA server, heartbeat handle this case as demoting the server from master to slave and keep trying to revive the server.
-      // However, in this case, the server_monitor will not try to revive the server due to following reasons.
+      // If the revived server terminates abnormally again within a short time, it is considered a repeated failure.
+      // For HA server, heartbeat handles this case by demoting the server from master to slave and keeps trying to
+      // revive it. The server_monitor, however, gives up reviving the server after
+      // SERVER_MONITOR_MAX_QUICK_REVIVE_FAILURES such failures in a row, for the following reasons.
       // 1. preventing repeated creation of core files.
-      // 2. The service cannot be recovered even if revived if the server abnormally terminates again within a short time.
+      // 2. The service cannot be recovered even if revived if the server keeps terminating abnormally within a
+      //    short time.
 
       // The revive time is also recorded when the server is forked below, so a revived server that exits before
       // registering counts as a quick failure too. One that takes longer than the time difference to fail is
@@ -305,7 +308,10 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
   else if (pid == 0)
     {
-      return execv (exec_path.c_str(), argv);
+      execv (exec_path.c_str (), argv);
+      /* the exec failed. end this copy of cub_master at once, without its atexit handlers or destructors.
+       * the parent sees the exit as a quick failure of the revive. */
+      _exit (127);
     }
   else
     {
