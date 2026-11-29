@@ -445,7 +445,7 @@ static void unload_plan_class (int nthreads, int data_format, int npages, int *n
 #define UNLOAD_THREADS_PER_FETCHER_TEXT     (16)
 #define UNLOAD_THREADS_PER_FETCHER_BINARY   (8)
 /* a fetcher for each of these heap sectors (64 pages each) of a class at least */
-#define UNLOAD_MIN_SECTORS_PER_FETCHER      (32)
+#define UNLOAD_MIN_SECTORS_PER_FETCHER      (4)
 
 /* the fetchers of -t that run; 0 when the main client fetches */
 static int unload_Nfetchers = 0;
