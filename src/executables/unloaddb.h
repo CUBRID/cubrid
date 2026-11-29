@@ -37,6 +37,8 @@ extern char *input_filename;
 extern int g_pre_alloc_varchar_size;
 extern int g_request_pages;
 extern int g_read_ahead_sectors;
+/* the most fetchers of -t a class takes, and the upper bound of --fetcher-count */
+#define UNLOAD_MAX_FETCHERS (8)
 extern int g_fetcher_count;
 extern int g_data_format;
 extern int page_size;

@@ -402,7 +402,7 @@ public:
   }
 };
 
-static int get_estimated_objs (HFID * hfid, int64_t * est_objects);
+static int get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced, int *npages);
 static int set_referenced_subclasses (DB_OBJECT * class_);
 static bool check_referenced_domain (DB_DOMAIN * dom_list, bool set_cls_ref, int *num_cls_refp);
 static void extractobjects_cleanup ();
@@ -427,11 +427,30 @@ static void print_monitoring_info (const char *class_name, int nthreads);
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 static int unload_fetchers_start (int nfetchers);
 static void unload_fetchers_stop (void);
-static void unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type);
+static void unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers);
 #endif
+static int unload_max_fetchers (int nthreads, int data_format);
+static void unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers);
 
-/* the fetchers of --fetcher-count that run; 0 when the main client fetches */
+/*
+ * How the threads of -t N are shared out (unload_max_fetchers (), unload_plan_class ()).
+ *
+ * N counts the extractor threads, which convert the rows, and the fetchers that are added to the main client, which
+ * fetches anyway: C extractors and F fetchers take C + F - 1 = N. A fetcher holds a connection and a server worker but
+ * little CPU of the client, an extractor the CPU of the client. Text costs about 20 to 35 times as much to convert as
+ * to fetch, binary about 7 or 8 times, so a fetcher is added for each UNLOAD_THREADS_PER_FETCHER_TEXT or _BINARY
+ * threads of N. The connections of the most fetchers any class can take are made at the start; each class takes as
+ * many of them as its format and its size call for, and its extractors are at most its copy areas.
+ */
+#define UNLOAD_THREADS_PER_FETCHER_TEXT     (16)
+#define UNLOAD_THREADS_PER_FETCHER_BINARY   (8)
+/* a fetcher for each of these heap sectors (64 pages each) of a class at least */
+#define UNLOAD_MIN_SECTORS_PER_FETCHER      (32)
+
+/* the fetchers of -t that run; 0 when the main client fetches */
 static int unload_Nfetchers = 0;
+/* the fetchers of the class being unloaded, 1 for the main client */
+static int unload_Class_nfetchers = 1;
 
 /*
  * get_estimated_objs - get the estimated number of object reside in file heap
@@ -440,7 +459,7 @@ static int unload_Nfetchers = 0;
  *    est_objects(out): estimated number of object
  */
 static int
-get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced)
+get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced, int *npages)
 {
   int ignore_npages;
   int nobjs = 0;
@@ -449,7 +468,8 @@ get_estimated_objs (HFID * hfid, int64_t * est_objects, bool enhanced)
 #define USE_APPROXIMATION      (1)
 #define USE_ACTUAL             (0)
 
-  error = heap_get_class_num_objects_pages (hfid, (enhanced ? USE_ACTUAL : USE_APPROXIMATION), &nobjs, &ignore_npages);
+  error = heap_get_class_num_objects_pages (hfid, (enhanced ? USE_ACTUAL : USE_APPROXIMATION), &nobjs,
+					    (npages != NULL) ? npages : &ignore_npages);
   if (error < 0)
     return error;
 
@@ -1030,7 +1050,7 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	      hfid = sm_ch_heap ((MOBJ) class_ptr);
 	      if (!HFID_IS_NULL (hfid))
 		{
-		  if (get_estimated_objs (hfid, &est_objects, enhanced_estimates) < 0)
+		  if (get_estimated_objs (hfid, &est_objects, enhanced_estimates, NULL) < 0)
 		    {
 		      status = 1;
 		      goto end;
@@ -1208,13 +1228,15 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       assert (g_thr_param[0].text_output.head_ptr == NULL || g_thr_param[0].text_output.head_ptr->count <= 0);
     }
 
-  /* the fetchers of --fetcher-count hand the rows to the extractor threads, so they need some */
-  if (g_fetcher_count > 1)
-    {
+  /* the fetchers of -t hand the rows to the extractor threads, so they need some */
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-      if (nthreads > 0)
+  if (nthreads > 0)
+    {
+      int max_fetchers = unload_max_fetchers (nthreads, data_format);
+
+      if (max_fetchers > 1)
 	{
-	  unload_Nfetchers = unload_fetchers_start (g_fetcher_count);
+	  unload_Nfetchers = unload_fetchers_start (max_fetchers);
 	  if (unload_Nfetchers < 0)
 	    {
 	      unload_Nfetchers = 0;
@@ -1222,20 +1244,26 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	      goto end;
 	    }
 	}
-      else
-	{
-	  fprintf (stderr, "\n'--%s' needs '--%s' of 1 or more; one fetcher is used.\n", UNLOAD_FETCHER_COUNT_L,
-		   UNLOAD_THREAD_COUNT_L);
-	}
+    }
+  else if (g_fetcher_count > 1)
+    {
+      fprintf (stderr, "\n'--%s' needs '--%s' of 1 or more; one fetcher is used.\n", UNLOAD_FETCHER_COUNT_L,
+	       UNLOAD_THREAD_COUNT_L);
+    }
 #elif defined(CS_MODE)
-      /* the client library without MULTI_CONN_TO_A_SERVER (libcubridcs): Windows, or an install without libcubridcs_mc */
+  /* the client library without MULTI_CONN_TO_A_SERVER (libcubridcs): Windows, or an install without libcubridcs_mc */
+  if (g_fetcher_count > 1)
+    {
       fprintf (stderr, "\n'--%s' needs the client library for multiple connections; one fetcher is used.\n",
 	       UNLOAD_FETCHER_COUNT_L);
+    }
 #else
+  if (g_fetcher_count > 1)
+    {
       fprintf (stderr, "\n'--%s' is valid only with '--%s'; one fetcher is used.\n", UNLOAD_FETCHER_COUNT_L,
 	       UNLOAD_CS_MODE_L);
-#endif
     }
+#endif
 
   do
     {
@@ -1657,6 +1685,75 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
 /*
  * unload_fetcher () - fetch all the rows of the class g_uci names with the main client
  */
+/*
+ * unload_max_fetchers () - the most fetchers a class takes, for the connections made at the start
+ *    return: 1 when the main client fetches every class
+ *    nthreads(in): -t
+ *    data_format(in): --data-format; a class falls back to text only, which takes fewer
+ */
+static int
+unload_max_fetchers (int nthreads, int data_format)
+{
+  int per_fetcher = (data_format == OBJECT_FORMAT_TEXT) ? UNLOAD_THREADS_PER_FETCHER_TEXT
+    : UNLOAD_THREADS_PER_FETCHER_BINARY;
+  int nfetchers = (nthreads + per_fetcher / 2) / per_fetcher;
+
+  nfetchers = MIN (nfetchers, UNLOAD_MAX_FETCHERS);
+  if (g_fetcher_count > 0)
+    {
+      /* --fetcher-count bounds them */
+      nfetchers = MIN (nfetchers, g_fetcher_count);
+    }
+  /* one extractor at least */
+  nfetchers = MIN (nfetchers, nthreads);
+
+  return MAX (nfetchers, 1);
+}
+
+/*
+ * unload_plan_class () - share the threads of -t out for a class
+ *    nthreads(in): -t, or 0 for a class unloaded by the main thread alone
+ *    data_format(in): the format of the class
+ *    npages(in): the heap pages of the class (an estimate), -1 if not known
+ *    nconverters(out): the extractor threads of the class, 0 with nthreads 0
+ *    nfetchers(out): the fetchers of the class, 1 for the main client
+ *
+ * Note: a class of few sectors is not split among fetchers, and a class of few copy areas (--use-request-pages
+ *	 pages each) does not get more extractors than copy areas.
+ */
+static void
+unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers)
+{
+  int per_fetcher = (data_format == OBJECT_FORMAT_TEXT) ? UNLOAD_THREADS_PER_FETCHER_TEXT
+    : UNLOAD_THREADS_PER_FETCHER_BINARY;
+  int nf = 1, nc = nthreads;
+
+  if (nthreads > 0 && unload_Nfetchers > 1)
+    {
+      nf = (nthreads + per_fetcher / 2) / per_fetcher;
+      nf = MIN (nf, unload_Nfetchers);
+      if (npages >= 0)
+	{
+	  int nsectors = (npages + DISK_SECTOR_NPAGES - 1) / DISK_SECTOR_NPAGES;
+
+	  nf = MIN (nf, nsectors / UNLOAD_MIN_SECTORS_PER_FETCHER);
+	}
+      nf = MAX (nf, 1);
+      nc = nthreads - (nf - 1);
+    }
+
+  if (nc > 1 && npages >= 0)
+    {
+      /* a fetcher can end with a copy area of its own */
+      int ncopyareas = npages / MAX (g_request_pages, 1) + nf;
+
+      nc = MIN (nc, ncopyareas);
+    }
+
+  *nconverters = nc;
+  *nfetchers = nf;
+}
+
 static int
 unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
 {
@@ -1671,7 +1768,7 @@ unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
 
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 /*
- * The fetchers of --fetcher-count: each thread holds a sub-client (db_restart_sub ()), so each has its own connection,
+ * The fetchers of -t: each thread holds a sub-client (db_restart_sub ()), so each has its own connection,
  * server worker and transaction, and reads its own part of every class: fetcher i of N reads the heap sectors whose id
  * modulo N is i.  The threads live through the whole unload; the main thread hands them one class at a time.
  * All read one snapshot: the main client exports its own, pinned for the whole unload, and each sub-client takes it
@@ -1695,9 +1792,10 @@ static struct
   int nstarted;			/* the fetchers that are done with db_restart_sub () */
   unsigned int job;		/* counts the classes handed over */
   int nbusy;			/* the fetchers still reading the class of job */
+  int nactive;			/* the fetchers that read the class of job: slots 0 to nactive - 1 */
   bool quit;
   LC_FETCH_VERSION_TYPE fetch_type;
-  int read_ahead_sectors;	/* the upper bound for each fetcher */
+  int read_ahead_sectors;	/* the upper bound for each fetcher of the class of job */
   int snapshot_tran_index;	/* the snapshot of the main client, see log_export_mvcc_snapshot () */
   int snapshot_trid;		/* transaction id */
   UNLOAD_FETCHER_SLOT *slots;
@@ -1709,6 +1807,8 @@ unload_fetcher_thread (void *param)
   UNLOAD_FETCHER_SLOT *slot = (UNLOAD_FETCHER_SLOT *) param;
   unsigned int job = 0;
   int error;
+  int nactive, read_ahead_sectors;
+  LC_FETCH_VERSION_TYPE fetch_type;
 
   error = db_restart_sub (slot->idx);
   if (error == NO_ERROR)
@@ -1737,10 +1837,17 @@ unload_fetcher_thread (void *param)
 	  break;
 	}
       job = unload_Fetchers.job;
+      if (slot->idx >= unload_Fetchers.nactive)
+	{
+	  /* not one of the fetchers of this class */
+	  continue;
+	}
+      nactive = unload_Fetchers.nactive;
+      read_ahead_sectors = unload_Fetchers.read_ahead_sectors;
+      fetch_type = unload_Fetchers.fetch_type;
       pthread_mutex_unlock (&unload_Fetchers.mtx);
 
-      (void) unload_fetch_part (unload_Fetchers.fetch_type, unload_Fetchers.nfetchers, slot->idx,
-				unload_Fetchers.read_ahead_sectors, &slot->wi_fetch);
+      (void) unload_fetch_part (fetch_type, nactive, slot->idx, read_ahead_sectors, &slot->wi_fetch);
 
       pthread_mutex_lock (&unload_Fetchers.mtx);
       if (--unload_Fetchers.nbusy == 0)
@@ -1789,9 +1896,9 @@ unload_fetchers_stop (void)
 }
 
 /*
- * unload_fetchers_start () - start the fetcher threads of --fetcher-count and wait for their sub-clients
+ * unload_fetchers_start () - start the fetcher threads of -t and wait for their sub-clients
  *    return: the fetchers running; 0 when the rows are fetched by the main client (one fetcher); -1 on an error
- *    nfetchers(in): --fetcher-count
+ *    nfetchers(in): the most fetchers a class takes, see unload_max_fetchers ()
  *
  * Note: the snapshot of the main client is exported first, so the main client reads it too when a sub-client cannot
  *	 start and the others are stopped. But when a sub-client cannot take the snapshot over, the unload fails rather
@@ -1817,15 +1924,10 @@ unload_fetchers_start (int nfetchers)
   pthread_cond_init (&unload_Fetchers.cond, NULL);
   unload_Fetchers.nfetchers = nfetchers;
 
-  /* --read-ahead-sectors bounds the read-ahead of the whole unload: the fetchers share it */
-  unload_Fetchers.read_ahead_sectors =
-    (g_read_ahead_sectors == 0) ? 0 : MAX (MIN (g_read_ahead_sectors, 2), g_read_ahead_sectors / nfetchers);
-
   error = log_export_mvcc_snapshot (&unload_Fetchers.snapshot_tran_index, &unload_Fetchers.snapshot_trid);
   if (error != NO_ERROR)
     {
-      fprintf (stderr, "\nThe snapshot of the unload could not be shared with the fetchers of '--%s' (error %d).\n",
-	       UNLOAD_FETCHER_COUNT_L, error);
+      fprintf (stderr, "\nThe snapshot of the unload could not be shared with its fetchers (error %d).\n", error);
       pthread_cond_destroy (&unload_Fetchers.cond);
       pthread_mutex_destroy (&unload_Fetchers.mtx);
       free_and_init (unload_Fetchers.slots);
@@ -1865,16 +1967,16 @@ unload_fetchers_start (int nfetchers)
 
   if (import_error != NO_ERROR)
     {
-      fprintf (stderr, "\nThe fetchers of '--%s' could not take over the snapshot of the unload (error %d).\n",
-	       UNLOAD_FETCHER_COUNT_L, import_error);
+      fprintf (stderr, "\nThe fetchers of the unload could not take over its snapshot (error %d).\n", import_error);
       unload_fetchers_stop ();
       return -1;
     }
 
   if (error != NO_ERROR)
     {
-      fprintf (stderr, "\nThe fetchers of '--%s' could not connect to the server (error %d); one fetcher is used.\n",
-	       UNLOAD_FETCHER_COUNT_L, error);
+      fprintf (stderr,
+	       "\nThe fetchers of the unload could not connect to the server (error %d); one fetcher is used.\n",
+	       error);
       unload_fetchers_stop ();
       return 0;
     }
@@ -1884,13 +1986,16 @@ unload_fetchers_start (int nfetchers)
 /*
  * unload_fetchers_run () - let the fetcher threads read the class g_uci names, and wait until they are done
  *    fetch_type(in): the version fetched
+ *    nfetchers(in): the fetchers of the class, 2 up to those running
  *
  * Note: the fetch time reported is that of the slowest fetcher; the count is that of all.
  */
 static void
-unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type)
+unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers)
 {
   int i;
+
+  assert (nfetchers > 1 && nfetchers <= unload_Fetchers.nfetchers);
 
   pthread_mutex_lock (&unload_Fetchers.mtx);
   for (i = 0; i < unload_Fetchers.nfetchers; i++)
@@ -1898,7 +2003,11 @@ unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type)
       TIMER_CLEAR (&unload_Fetchers.slots[i].wi_fetch);
     }
   unload_Fetchers.fetch_type = fetch_type;
-  unload_Fetchers.nbusy = unload_Fetchers.nfetchers;
+  unload_Fetchers.nactive = nfetchers;
+  /* --read-ahead-sectors bounds the read-ahead of the class: its fetchers share it */
+  unload_Fetchers.read_ahead_sectors =
+    (g_read_ahead_sectors == 0) ? 0 : MAX (MIN (g_read_ahead_sectors, 2), g_read_ahead_sectors / nfetchers);
+  unload_Fetchers.nbusy = nfetchers;
   unload_Fetchers.job++;
   pthread_cond_broadcast (&unload_Fetchers.cond);
   while (unload_Fetchers.nbusy > 0)
@@ -2159,6 +2268,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
   pthread_t writer_tid;
   void *retval = NULL;
   class copyarea_list c_cparea_lst_class;
+  int class_npages;
 
   /*
    * Only process classes that were requested or classes that were
@@ -2171,6 +2281,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
   // reset variable
   g_data_format = OBJECT_FORMAT_TEXT;
+  unload_Class_nfetchers = 1;
 
   if (IS_CLASS_REQUESTED (cl_no))
     {
@@ -2327,11 +2438,16 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
   /* Now start fetching all the instances */
   approximate_class_objects = 0;
-  if (get_estimated_objs (hfid, &approximate_class_objects, false) < 0)
+  class_npages = -1;
+  if (get_estimated_objs (hfid, &approximate_class_objects, false, &class_npages) < 0)
     {
+      class_npages = -1;
       if (!ignore_err_flag)
 	goto exit_on_error;
     }
+
+  /* the threads of -t for this class: nthreads becomes its extractor threads */
+  unload_plan_class (nthreads, data_format, class_npages, &nthreads, &unload_Class_nfetchers);
 
   if (verbose_flag)
     {
@@ -2426,9 +2542,9 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 
   YIELD_THREAD ();
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
-  if (unload_Nfetchers > 1 && g_multi_thread_mode)
+  if (unload_Class_nfetchers > 1 && g_multi_thread_mode)
     {
-      unload_fetchers_run (fetch_type);
+      unload_fetchers_run (fetch_type, unload_Class_nfetchers);
     }
   else
 #endif
@@ -3414,6 +3530,8 @@ print_monitoring_info (const char *class_name, int nthreads)
 
   fprintf (fp, ALIGN_SPACE_FMT "Write  : %12.6f sec\n", "",
 	   wi_write_file.ts_wait_sum.tv_sec + ((double) wi_write_file.ts_wait_sum.tv_nsec / NANO_PREC_VAL));
+  fprintf (fp, ALIGN_SPACE_FMT "Threads: extractors= %d, fetchers= %d\n", "", MAX (nthreads, 0),
+	   unload_Class_nfetchers);
 
   if (nthreads <= 0)
     {

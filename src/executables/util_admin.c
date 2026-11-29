@@ -582,7 +582,7 @@ static UTIL_ARG_MAP ua_Unload_Option_Map[] = {
   {UNLOAD_ENHANCED_ESTIMATES_S, {ARG_BOOLEAN}, {0}},
   {UNLOAD_DATA_FORMAT_S, {ARG_INTEGER}, {0}},
   {UNLOAD_READ_AHEAD_SECTORS_S, {ARG_INTEGER}, {(void *) (-1)}},
-  {UNLOAD_FETCHER_COUNT_S, {ARG_INTEGER}, {(void *) 1}},
+  {UNLOAD_FETCHER_COUNT_S, {ARG_INTEGER}, {(void *) 0}},
   {0, {0}, {0}}
 };
 
