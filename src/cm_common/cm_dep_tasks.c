@@ -1238,7 +1238,7 @@ cm_ts_create_user (nvplist * req, nvplist * res, char *_dbmt_error)
   if (uStringEqual (new_db_user_pass, "__NULL__"))
     new_db_user_pass = "";
 
-  /* create the user with its password at once: enable_complexity_policy refuses db_add_user () */
+  /* create the user with its password at once: enable_account_policy refuses db_add_user () */
   dbuser = db_add_user_with_password (new_db_user_name, new_db_user_pass, &exists);
   if ((dbuser == NULL) || exists)
     {

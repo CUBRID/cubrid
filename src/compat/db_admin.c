@@ -2115,7 +2115,7 @@ db_find_user_to_drop (const char *name, DB_OBJECT ** user)
  * name(in)   : user name
  * exists(out): pointer to flag, set if user already exists
  *
- * Note: it creates a user without a password, so it is refused while enable_complexity_policy is on;
+ * Note: it creates a user without a password, so it is refused while enable_account_policy is on;
  *       use db_add_user_with_password () then.
  */
 DB_OBJECT *
@@ -2127,7 +2127,7 @@ db_add_user (const char *name, int *exists)
   CHECK_1ARG_NULL (name);
   CHECK_MODIFICATION_NULL ();
 
-  if (prm_get_bool_value (PRM_ID_ENABLE_COMPLEXITY_POLICY))
+  if (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
     {
       (void) au_check_password_policy (name, NULL);
       return NULL;
@@ -2148,7 +2148,7 @@ db_add_user (const char *name, int *exists)
  * return     : new user object, or NULL with the error set
  * name(in)   : user name
  * password(in): plain text password; NULL or "" gives no password, which
- *               enable_complexity_policy refuses
+ *               enable_account_policy refuses
  * exists(out): pointer to flag, set if user already exists
  *
  * Note: a password that is refused leaves no user behind.
@@ -2181,7 +2181,7 @@ db_add_user_with_password (const char *name, const char *password, int *exists)
     }
 
   /* with the policy off, no password is set as CREATE USER does without a PASSWORD clause */
-  if (password != NULL || prm_get_bool_value (PRM_ID_ENABLE_COMPLEXITY_POLICY))
+  if (password != NULL || prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
     {
       error = au_set_password_encrypt (user, password);
       if (error != NO_ERROR)

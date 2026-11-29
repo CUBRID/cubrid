@@ -200,10 +200,10 @@ au_add_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name, DB_VALUE
       empty_password = (!has_password || tmp[0] == '\0');
 
       /*
-       * With the complexity policy on, a user is not created without a password. loaddb is let through: the schema
+       * With the account policy on, a user is not created without a password. loaddb is let through: the schema
        * file of unloaddb creates every user by add_user () with '' and then sets its encoded password, if any.
        */
-      check_policy = (prm_get_bool_value (PRM_ID_ENABLE_COMPLEXITY_POLICY)
+      check_policy = (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY)
 		      && (!empty_password || !db_client_type_is_loaddb ()));
 
       /*
@@ -217,7 +217,7 @@ au_add_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name, DB_VALUE
 	  db_make_error (returnval, error);
 	}
       /*
-       * check the complexity policy before creating the user object too: a method call is not rolled back as a
+       * check the account policy before creating the user object too: a method call is not rolled back as a
        * statement, so a user created here and refused its password later would stay without a password
        */
       else if (check_policy
@@ -242,7 +242,7 @@ au_add_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name, DB_VALUE
 	  else
 	    {
 	      /* with the policy on, an empty password let through for loaddb is not set: it would be refused */
-	      if (has_password && (!empty_password || !prm_get_bool_value (PRM_ID_ENABLE_COMPLEXITY_POLICY)))
+	      if (has_password && (!empty_password || !prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY)))
 		{
 		  error = au_set_password_encrypt (user, tmp);
 		  if (error != NO_ERROR)

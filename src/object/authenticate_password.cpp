@@ -31,7 +31,7 @@
 #include "crypt_opfunc.h" /* crypt_sha_two () */
 #include "object_accessor.h"
 #include "schema_manager.h" /* sm_find_class */
-#include "system_parameter.h" /* PRM_ID_ENABLE_COMPLEXITY_POLICY */
+#include "system_parameter.h" /* PRM_ID_ENABLE_ACCOUNT_POLICY */
 
 /*
  * Password Encoding
@@ -360,7 +360,7 @@ match_password (const char *name, const char *user, const char *database)
 }
 
 /*
- * Password complexity policy (enable_complexity_policy=yes), after the KISA guideline:
+ * Password complexity rules of the account policy (enable_account_policy=yes), after the KISA guideline:
  *   1. at least 2 of the 4 character kinds (uppercase, lowercase, digit, special) with at least 10 characters,
  *      or at least 3 kinds with at least 8 characters;
  *   2. not containing the user name (case-insensitive) when the name has AU_PASSWORD_POLICY_MIN_USER_NAME_LEN or
@@ -460,7 +460,7 @@ au_password_has_sequence (const char *str, int len)
 }
 
 /*
- * au_password_satisfies_policy - whether a plain text password satisfies every rule of the complexity policy
+ * au_password_satisfies_policy - whether a plain text password satisfies every rule of the account policy
  *   return: true if it does
  *   user_name(in): name of the user whose password it is; NULL skips the user name rule
  *   password(in): plain text password, not empty and at most AU_MAX_PASSWORD_BUF bytes
@@ -548,19 +548,19 @@ au_password_satisfies_policy (const char *user_name, const char *password)
 }
 
 /*
- * au_check_password_policy - check a plain text password against the complexity policy
+ * au_check_password_policy - check a plain text password against the account policy
  *   return: NO_ERROR, or ER_AU_PASSWORD_NOT_ALLOWED (set with er_set) whichever rule it breaks; the error does not
  *           tell which rule, so it gives no hint for guessing a password
  *   user_name(in): name of the user whose password it is; NULL skips the user name rule
  *   password(in): plain text password; NULL or an empty one is refused, since the policy does not let a user be
  *                 without a password
  *
- * The caller calls it only when enable_complexity_policy is on.
+ * The caller calls it only when enable_account_policy is on.
  */
 int
 au_check_password_policy (const char *user_name, const char *password)
 {
-  assert (prm_get_bool_value (PRM_ID_ENABLE_COMPLEXITY_POLICY));
+  assert (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY));
   if (password == NULL || password[0] == '\0')
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_PASSWORD_NOT_ALLOWED, 0);
@@ -634,10 +634,10 @@ au_set_password_internal (MOP user, const char *password, int encode, char encry
     }
 
   /*
-   * with the complexity policy on, a password cannot be removed (NULL or empty), and a plain text password must
+   * with the account policy on, a password cannot be removed (NULL or empty), and a plain text password must
    * satisfy the policy; an encoded one (unloaddb output) cannot be checked
    */
-  if ((password == NULL || encode) && prm_get_bool_value (PRM_ID_ENABLE_COMPLEXITY_POLICY))
+  if ((password == NULL || encode) && prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
     {
       DB_VALUE nm_value;
       const char *user_name = NULL;

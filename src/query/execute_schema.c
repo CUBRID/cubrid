@@ -2442,7 +2442,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   set_savepoint = true;
 
-  /* the password is optional, but enable_complexity_policy refuses a user without one */
+  /* the password is optional, but enable_account_policy refuses a user without one */
   node = statement->info.create_user.password;
   password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
 
