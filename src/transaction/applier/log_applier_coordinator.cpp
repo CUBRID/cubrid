@@ -119,6 +119,13 @@ static LOG_LSA la_Coordinator_last_submitted_lsa = LSA_INITIALIZER;
 /* results la_coordinator_collect_results takes under one lock of the result queue */
 #define LA_COORDINATOR_COLLECT_BATCH 64
 
+/* Results collected and retired by one call on the paths that read the log and feed the workers
+ * (la_coordinator_collect_and_retire_some). A worker reports the results of a whole commit at once: about 57,000 for
+ * one row updated 400,000 times, while the coordinator reads about 1,900 log pages in the 0.59 s between two of those
+ * commits, so about 30 results a page keep up. Retired all at once, or 2,048 a page, they kept the coordinator from
+ * feeding for tens of milliseconds after each commit while the worker on the chain emptied its queue. */
+#define LA_COORDINATOR_RETIRE_SLICE 64
+
 static int la_coordinator_drain_ready (void);
 static void la_coordinator_request_commit (void);
 static int la_coordinator_wait_for_commit_order_slot (void);
@@ -129,12 +136,12 @@ static bool la_coordinator_queue_has_room (int worker);
 static bool la_coordinator_any_queue_has_room (void);
 static int la_coordinator_release_parked (LA_TASK *task, int worker);
 static void la_coordinator_trace_schedule (const LA_TASK *task, LA_SCHED_STATUS sched_status, UINT64 dispatch_seq);
-static int la_coordinator_collect_results (void);
+static int la_coordinator_collect_results (int limit);
 static int la_coordinator_record_result (LA_RESULT *result);
 static int la_coordinator_pop_result (LA_RESULT *result, bool request_commit);
 static int la_coordinator_wait_until_retired (void);
 static int la_coordinator_wait_for_inflight_slot (void);
-static int la_coordinator_retire_results (void);
+static int la_coordinator_retire_results (int limit);
 static int la_coordinator_run_alone (LA_TASK *task);
 
 /*
@@ -748,30 +755,57 @@ la_coordinator_collect_and_retire (void)
 {
   int error;
 
-  error = la_coordinator_collect_results ();
+  error = la_coordinator_collect_results (0);
   if (error != NO_ERROR)
     {
       return error;
     }
 
-  return la_coordinator_retire_results ();
+  return la_coordinator_retire_results (0);
 }
 
 /*
- * la_coordinator_collect_results - consume all currently queued worker results
+ * la_coordinator_collect_and_retire_some - collect and retire up to LA_COORDINATOR_RETIRE_SLICE results
  *
  * return: NO_ERROR or an error code
+ *
+ * Note: for the calls between log records and submits; the rest is taken by the next call. The result queue holds
+ *       every result of the commit-order capacity, so a worker never waits for room there meanwhile.
+ */
+int
+la_coordinator_collect_and_retire_some (void)
+{
+  int error;
+
+  error = la_coordinator_collect_results (LA_COORDINATOR_RETIRE_SLICE);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return la_coordinator_retire_results (LA_COORDINATOR_RETIRE_SLICE);
+}
+
+/*
+ * la_coordinator_collect_results - consume the currently queued worker results
+ *
+ * return: NO_ERROR or an error code
+ * limit(in): most results to take, or 0 for all of them
  */
 static int
-la_coordinator_collect_results (void)
+la_coordinator_collect_results (int limit)
 {
   /* taken a few at a time under one lock; a worker queues the results of a whole commit at once */
   LA_RESULT results[LA_COORDINATOR_COLLECT_BATCH];
   int count;
+  int collected = 0;
   int error;
 
-  while (la_result_queue_try_pop_many (results, LA_COORDINATOR_COLLECT_BATCH, &count) == NO_ERROR)
+  while ((limit == 0 || collected < limit)
+	 && la_result_queue_try_pop_many (results, (limit == 0) ? LA_COORDINATOR_COLLECT_BATCH
+					  : MIN (LA_COORDINATOR_COLLECT_BATCH, limit - collected), &count) == NO_ERROR)
     {
+      collected += count;
       for (int i = 0; i < count; i++)
 	{
 	  error = la_coordinator_record_result (&results[i]);
@@ -917,7 +951,7 @@ la_coordinator_wait_until_retired (void)
 
       la_gate_advance_frontier ();
 
-      error = la_coordinator_retire_results ();
+      error = la_coordinator_retire_results (0);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -940,7 +974,7 @@ la_coordinator_wait_for_inflight_slot (void)
 
   while (la_inflight_get_count () >= la_inflight_get_capacity ())
     {
-      error = la_coordinator_retire_results ();
+      error = la_coordinator_retire_results (0);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -965,7 +999,7 @@ la_coordinator_wait_for_inflight_slot (void)
 
       la_gate_advance_frontier ();
 
-      error = la_coordinator_retire_results ();
+      error = la_coordinator_retire_results (0);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -979,20 +1013,23 @@ la_coordinator_wait_for_inflight_slot (void)
  * la_coordinator_retire_results - retire the completed prefix of the in-flight list
  *
  * return: NO_ERROR or an error code
+ * limit(in): most entries to retire, or 0 for the whole completed prefix
  *
  * Note: a later result cannot release transaction state that precedes an unfinished entry.
  */
 static int
-la_coordinator_retire_results (void)
+la_coordinator_retire_results (int limit)
 {
   LA_INFLIGHT_ENTRY *entry;
   const LA_RESULT *result;
   LOG_LSA frontier;
   bool has_frontier;
-  int error;
+  int retired = 0;
 
-  while ((entry = la_inflight_peek ()) != NULL && la_inflight_entry_has_result (entry))
+  while ((limit == 0 || retired < limit) && (entry = la_inflight_peek ()) != NULL
+	 && la_inflight_entry_has_result (entry))
     {
+      retired++;
       result = la_inflight_entry_get_result (entry);
       assert (result != NULL);
 
@@ -1001,6 +1038,11 @@ la_coordinator_retire_results (void)
 	  LA_WSET_TRACE (1, "coordinator result trid=%d commit_lsa=%lld|%d type=%d worker=%d error=%d\n",
 			 result->tranid, LSA_AS_ARGS (&result->commit_lsa), result->rectype,
 			 result->worker_idx, result->error);
+	  if (retired > 1)
+	    {
+	      /* the entries before it did retire */
+	      (void) la_Coordinator_config.store_progress (la_Coordinator_config.context);
+	    }
 	  return result->error;
 	}
 
@@ -1014,12 +1056,12 @@ la_coordinator_retire_results (void)
       assert (has_frontier);
       la_Coordinator_config.retire_entry (la_Coordinator_config.context, entry, has_frontier ? &frontier : NULL);
       la_inflight_pop ();
+    }
 
-      error = la_Coordinator_config.store_progress (la_Coordinator_config.context);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
+  /* once for the entries retired here, not per entry: the store reads only the latest progress */
+  if (retired > 0)
+    {
+      return la_Coordinator_config.store_progress (la_Coordinator_config.context);
     }
 
   return NO_ERROR;
@@ -1236,7 +1278,7 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
 	  return ER_FAILED;
 	}
 
-      error = la_coordinator_collect_and_retire ();
+      error = la_coordinator_collect_and_retire_some ();
       if (error != NO_ERROR)
 	{
 	  return error;

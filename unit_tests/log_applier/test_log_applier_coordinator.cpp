@@ -46,7 +46,7 @@ struct test_coordinator_context
 {
   int dispatched;
   int retired;
-  int stored;
+  int stored;			/* store_progress calls: one per retire pass that retired an entry */
   bool shutdown;
   LOG_LSA frontier;
   int commit_order_tranid;
@@ -327,7 +327,7 @@ TEST_CASE ("coordinator parks a task whose predecessors are on several workers a
 
   REQUIRE (la_coordinator_collect_and_retire () == NO_ERROR);
   REQUIRE (context.retired == 3);
-  REQUIRE (context.stored == 3);
+  REQUIRE (context.stored == 2);
   REQUIRE (LSA_EQ (&context.frontier, &dependent.commit_lsa));
   REQUIRE (la_coordinator_drain_complete ());
 }
@@ -504,7 +504,9 @@ TEST_CASE ("an out-of-order completion releases dependents only to the worker ho
   REQUIRE (la_coordinator_drain () == NO_ERROR);
   REQUIRE (worker_error.load () == NO_ERROR);
   REQUIRE (context.retired == 4);
-  REQUIRE (context.stored == 4);
+  /* how many passes retire them depends on when the worker thread reports */
+  REQUIRE (context.stored >= 1);
+  REQUIRE (context.stored <= 4);
   REQUIRE (LSA_EQ (&context.frontier, &fourth.commit_lsa));
   REQUIRE (la_coordinator_drain_complete ());
 }
@@ -709,7 +711,7 @@ TEST_CASE ("a taskless boundary releases dependents only after the preceding gap
   test_push_result (&queued, worker);
   REQUIRE (la_coordinator_drain () == NO_ERROR);
   REQUIRE (context.retired == 3);
-  REQUIRE (context.stored == 3);
+  REQUIRE (context.stored == 2);
   REQUIRE (LSA_EQ (&context.frontier, &dependent.commit_lsa));
   REQUIRE (la_coordinator_drain_complete ());
 }

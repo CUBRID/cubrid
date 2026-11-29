@@ -68,6 +68,7 @@ extern int la_coordinator_complete_without_task (const LOG_LSA *lsa);
 
 /* Collect worker results and retire the completed dispatch prefix. */
 extern int la_coordinator_collect_and_retire (void);
+extern int la_coordinator_collect_and_retire_some (void);
 
 /* Dispatch pending tasks and wait for all accepted work to retire. */
 extern int la_coordinator_drain (void);

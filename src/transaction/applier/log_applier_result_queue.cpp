@@ -35,25 +35,31 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <string.h>
 #include <time.h>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-/* Sized to the commit-order capacity at start. Every queued result belongs to a dispatched, unretired
- * transaction, and there are never more of those than the commit-order capacity, so the queue never fills
- * and a worker never blocks on it. */
+/* Every queued result belongs to a dispatched, unretired transaction, and there are never more of those than the
+ * commit-order capacity, so a queue of that size never fills and a worker never blocks on it. The queue starts
+ * smaller and doubles up to that size when a push finds it full. A ring of the full size, several hundred MB, is
+ * written once over a whole catch-up, so each result landed on a page never touched before and the worker paid a
+ * page fault for it; a smaller ring keeps reusing the pages it already touched. */
+#define LA_RESULT_QUEUE_INITIAL_CAPACITY 65536
+
 typedef struct la_result_queue LA_RESULT_QUEUE;
 struct la_result_queue
 {
   LA_RESULT *results;
   int capacity;
+  int max_capacity;		/* the commit-order capacity; the queue never grows beyond it */
   int head;
   int tail;
   int count;
 };
 
-static LA_RESULT_QUEUE la_Shared_result_queue = { NULL, 0, 0, 0, 0 };
+static LA_RESULT_QUEUE la_Shared_result_queue = { NULL, 0, 0, 0, 0, 0 };
 static pthread_mutex_t la_Shared_result_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t la_Shared_result_not_empty = PTHREAD_COND_INITIALIZER;	/* the coordinator waits for a result;
 										 * on CLOCK_MONOTONIC from init */
@@ -81,14 +87,17 @@ la_result_queue_init (int capacity)
   (void) pthread_cond_destroy (&la_Shared_result_not_empty);
   la_cond_init_monotonic (&la_Shared_result_not_empty);
 
-  la_Shared_result_queue.results = (LA_RESULT *) malloc ((size_t) capacity * sizeof (LA_RESULT));
+  int initial = MIN (capacity, LA_RESULT_QUEUE_INITIAL_CAPACITY);
+
+  la_Shared_result_queue.results = (LA_RESULT *) malloc ((size_t) initial * sizeof (LA_RESULT));
   if (la_Shared_result_queue.results == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) capacity * sizeof (LA_RESULT));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) initial * sizeof (LA_RESULT));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  la_Shared_result_queue.capacity = capacity;
+  la_Shared_result_queue.capacity = initial;
+  la_Shared_result_queue.max_capacity = capacity;
   la_Shared_result_queue.head = 0;
   la_Shared_result_queue.tail = 0;
   la_Shared_result_queue.count = 0;
@@ -111,9 +120,51 @@ la_result_queue_final (void)
       free_and_init (la_Shared_result_queue.results);
     }
   la_Shared_result_queue.capacity = 0;
+  la_Shared_result_queue.max_capacity = 0;
   la_Shared_result_queue.head = 0;
   la_Shared_result_queue.tail = 0;
   la_Shared_result_queue.count = 0;
+}
+
+/*
+ * la_result_queue_grow() - double the queue, up to the commit-order capacity, keeping the queued results in order
+ *   return: true when the queue has more room now
+ *
+ * Note: called with la_Shared_result_mutex held. When the queue is at its full size or the allocation fails, the
+ *       caller waits for room as before.
+ */
+static bool
+la_result_queue_grow (void)
+{
+  LA_RESULT_QUEUE *q = &la_Shared_result_queue;
+  int new_capacity;
+  int first;
+  LA_RESULT *results;
+
+  if (q->capacity >= q->max_capacity)
+    {
+      return false;
+    }
+
+  new_capacity = (q->capacity > q->max_capacity / 2) ? q->max_capacity : q->capacity * 2;
+  results = (LA_RESULT *) malloc ((size_t) new_capacity * sizeof (LA_RESULT));
+  if (results == NULL)
+    {
+      return false;
+    }
+
+  /* the queued results may wrap around the end of the old ring; lay them out from slot 0 */
+  first = MIN (q->count, q->capacity - q->head);
+  memcpy (results, q->results + q->head, (size_t) first * sizeof (LA_RESULT));
+  memcpy (results + first, q->results, (size_t) (q->count - first) * sizeof (LA_RESULT));
+
+  free_and_init (q->results);
+  q->results = results;
+  q->capacity = new_capacity;
+  q->head = 0;
+  q->tail = q->count;
+
+  return true;
 }
 
 /*
@@ -133,8 +184,9 @@ la_result_queue_push (const LA_RESULT *result)
 
   pthread_mutex_lock (&la_Shared_result_mutex);
 
-  /* safeguard only: the queue is sized never to fill (see la_result_queue_init) */
-  while (la_Shared_result_queue.count >= la_Shared_result_queue.capacity && la_Shared_result_shutdown == false)
+  /* safeguard only: at its full size the queue never fills (see LA_RESULT_QUEUE_INITIAL_CAPACITY) */
+  while (la_Shared_result_queue.count >= la_Shared_result_queue.capacity && la_Shared_result_shutdown == false
+	 && la_result_queue_grow () == false)
     {
       pthread_cond_wait (&la_Shared_result_not_full, &la_Shared_result_mutex);
     }
@@ -168,7 +220,8 @@ la_result_queue_push (const LA_RESULT *result)
 int
 la_result_queue_push_many (const LA_RESULT *results, int count, int *pushed)
 {
-  int i;
+  LA_RESULT_QUEUE *q = &la_Shared_result_queue;
+  int i = 0;
 
   assert (results != NULL);
   assert (pushed != NULL);
@@ -178,10 +231,12 @@ la_result_queue_push_many (const LA_RESULT *results, int count, int *pushed)
 
   pthread_mutex_lock (&la_Shared_result_mutex);
 
-  for (i = 0; i < count; i++)
+  while (i < count)
     {
-      /* safeguard only: the queue is sized never to fill (see la_result_queue_init) */
-      while (la_Shared_result_queue.count >= la_Shared_result_queue.capacity && la_Shared_result_shutdown == false)
+      int n;
+
+      /* safeguard only: at its full size the queue never fills (see LA_RESULT_QUEUE_INITIAL_CAPACITY) */
+      while (q->count >= q->capacity && la_Shared_result_shutdown == false && la_result_queue_grow () == false)
 	{
 	  pthread_cond_signal (&la_Shared_result_not_empty);
 	  pthread_cond_wait (&la_Shared_result_not_full, &la_Shared_result_mutex);
@@ -192,9 +247,13 @@ la_result_queue_push_many (const LA_RESULT *results, int count, int *pushed)
 	  break;
 	}
 
-      la_Shared_result_queue.results[la_Shared_result_queue.tail] = results[i];
-      la_Shared_result_queue.tail = (la_Shared_result_queue.tail + 1) % la_Shared_result_queue.capacity;
-      la_Shared_result_queue.count++;
+      /* copy as many as fit before the end of the ring at once */
+      n = MIN (count - i, q->capacity - q->count);
+      n = MIN (n, q->capacity - q->tail);
+      memcpy (q->results + q->tail, results + i, (size_t) n * sizeof (LA_RESULT));
+      q->tail = (q->tail + n) % q->capacity;
+      q->count += n;
+      i += n;
     }
 
   *pushed = i;

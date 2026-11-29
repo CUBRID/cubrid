@@ -13051,7 +13051,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      log_buf = NULL;
 	    }
 
-	  error = la_coordinator_collect_and_retire ();
+	  /* a slice at a time: a worker's whole commit retired here at once kept the workers waiting for tasks */
+	  error = la_coordinator_collect_and_retire_some ();
 	  if (error != NO_ERROR)
 	    {
 	      la_coordinator_exit ("collect_and_retire", error);
