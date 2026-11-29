@@ -1686,7 +1686,8 @@ typedef enum
   PT_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x80000,	/* a DML target left to the force-phase reevaluation; locked
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
-  PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000	/* the spec's index scan reads its heap rows through a bitmap */
+  PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000	/* the compilation found the spec's name to be no synonym */
 } PT_SPEC_FLAG;
 
 typedef enum

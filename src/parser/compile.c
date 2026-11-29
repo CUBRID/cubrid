@@ -870,8 +870,11 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 
   /* If it is a synonym name, change it to the target name. */
   class_name = spec->info.spec.entity_name->info.name.original;
-  synonym_mop = db_find_synonym (class_name);
-  if (synonym_mop != NULL)
+  if ((spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) || !pt_name_may_be_synonym (class_name))
+    {
+      synonym_mop = NULL;
+    }
+  else if ((synonym_mop = db_find_synonym (class_name)) != NULL)
     {
       class_name = db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH);
       if (class_name == NULL)
