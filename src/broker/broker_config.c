@@ -69,6 +69,7 @@
 #define DEFAULT_JDBC_CACHE_LIFE_TIME    1000
 #define DEFAULT_PROXY_MAX_PREPARED_STMT_COUNT 10000
 #define DEFAULT_CAS_MAX_PREPARED_STMT_COUNT 2000
+#define DEFAULT_STATEMENT_CACHE_SIZE 64
 #define DEFAULT_MONITOR_HANG_INTERVAL   60
 #define DEFAULT_HANG_TIMEOUT            60
 #define DEFAULT_RECONNECT_TIME          "600s"
@@ -242,6 +243,7 @@ const char *broker_keywords[] = {
   "MAX_QUERY_TIMEOUT",
   "SESSION_TIMEOUT",
   "STATEMENT_POOLING",
+  "STATEMENT_CACHE_SIZE",
   "JDBC_CACHE",
   "JDBC_CACHE_HINT_ONLY",
   "JDBC_CACHE_LIFE_TIME",
@@ -981,6 +983,14 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  goto conf_error;
 	}
 
+      br_info[num_brs].statement_cache_size =
+	ini_getint (ini, sec_name, "STATEMENT_CACHE_SIZE", DEFAULT_STATEMENT_CACHE_SIZE, &lineno);
+      if (br_info[num_brs].statement_cache_size < 0)
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+
       INI_GETSTR_CHK (s, ini, sec_name, "JDBC_CACHE", "OFF", &lineno);
       br_info[num_brs].jdbc_cache = conf_get_value_table_on_off (s);
       if (br_info[num_brs].jdbc_cache < 0)
@@ -1708,6 +1718,7 @@ broker_config_dump (FILE * fp, const T_BROKER_INFO * br_info, int num_broker, in
 	{
 	  fprintf (fp, "STATEMENT_POOLING\t=%s\n", tmp_str);
 	}
+      fprintf (fp, "STATEMENT_CACHE_SIZE\t=%d\n", br_info[i].statement_cache_size);
       tmp_str = get_conf_string (br_info[i].cci_pconnect, tbl_on_off);
       if (tmp_str)
 	{

@@ -62,6 +62,7 @@
 #include "xasl.h"
 #include "query_cl.h"
 #include "sp_context_rules.hpp"
+#include "db_stmt_cache.hpp"
 
 #define BUF_SIZE 1024
 
@@ -1672,6 +1673,7 @@ db_compile_statement_local (DB_SESSION * session)
   statement->flag.use_plan_cache = 0;
   parser->flag.needs_bound_hostvar = 0;
   parser->flag.regu_has_sp_call = 0;
+  parser->flag.expanded_vclass = 0;
   statement->flag.use_query_cache = 0;
 
   statement->flag.is_system_generated_stmt = parser->flag.is_system_generated_stmt;
@@ -2027,6 +2029,10 @@ db_compile_statement (DB_SESSION * session)
   CHECK_CONNECT_MINUSONE ();
 
   statement_id = db_compile_statement_local (session);
+  if (statement_id > 0)
+    {
+      stmt_cache::note_compiled (db_get_statement_type (session, statement_id));
+    }
 
   return statement_id;
 }

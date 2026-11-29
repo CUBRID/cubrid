@@ -4285,6 +4285,7 @@ struct parser_context
 					 * the values' format classes and ELT indexes */
     unsigned needs_bound_hostvar:1;	/* set to 1 when the compile failed because a host variable has no value yet
 					 * (UPDATE OBJECT ?, m () ON ?, TABLE (?)); see db_statement_needs_bound_values () */
+    unsigned expanded_vclass:1;	/* the current compilation expanded a view (mq_translate) */
     unsigned view_has_sp_call:1;	/* the current mq_translate () expanded a view that calls a stored procedure,
 					 * and mq_translate () sets has_sp_call and cannot_prepare on the statement at
 					 * its end; while a view cache is built, has_sp_call on the view's root */

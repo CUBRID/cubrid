@@ -72,6 +72,7 @@
 #include "db_set_function.h"
 #include "dbi.h"
 #include "parse_tree.h"
+#include "db_stmt_cache.hpp"
 #include "dbtype.h"
 #include "memory_alloc.h"
 #include "object_primitive.h"
@@ -315,6 +316,7 @@ static void report_abnormal_host_status (int err_code);
 static void ux_database_shutdown_for_reconnect (void);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
+static bool stmt_cache_is_on (void);
 static unsigned char set_extended_cas_type (T_CCI_U_TYPE u_set_type, DB_TYPE db_type);
 static short encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_type);
 static int ux_get_generated_keys_server_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
@@ -1441,6 +1443,51 @@ ux_database_shutdown_for_reconnect (void)
   db_set_session_id (session_id);
 }
 
+/* a SHARD proxy shares the CAS's handles among its clients */
+static bool
+stmt_cache_is_on (void)
+{
+  return cas_shard_flag == OFF && shm_appl->statement_cache_size > 0;
+}
+
+/*
+ * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text:
+ *   one the statement cache recorded at PREPARE (stmt_cache::make_record ()), prepared in the current cache generation,
+ *   with no flag that changes its compilation or its PREPARE reply and no result column the reply left untyped
+ */
+void
+ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
+{
+  DB_SESSION *session = (DB_SESSION *) srv_handle->session;
+  T_QUERY_RESULT *q_result = srv_handle->q_result;
+  int i;
+
+  if (!stmt_cache_is_on () || session == NULL || srv_handle->stmt_cache_record == NULL || srv_handle->schema_type >= 0
+      || srv_handle->is_prepared != TRUE || srv_handle->replace_rule_idx >= 0 || srv_handle->num_q_result != 1
+      || q_result == NULL
+      || (srv_handle->prepare_flag & (CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
+				      | CCI_PREPARE_XASL_CACHE_PINNED | CCI_PREPARE_CALL)))
+    {
+      return;
+    }
+  for (i = 0; i < q_result->num_untyped_column; i++)
+    {
+      if (q_result->untyped_column != NULL && q_result->untyped_column[i])
+	{
+	  return;
+	}
+    }
+  if (srv_handle->stmt_cache_generation != hm_stmt_cache_generation ())
+    {
+      return;
+    }
+
+  hm_stmt_cache_put (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session,
+		     srv_handle->stmt_cache_record);
+  srv_handle->stmt_cache_record = NULL;
+  srv_handle->session = NULL;
+}
+
 int
 ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
 	    unsigned int query_seq_num, int replace_rule_idx)
@@ -1585,6 +1632,17 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       goto prepare_result_set;
     }
 
+  if (stmt_cache_is_on ())
+    {
+      session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode,
+						   &srv_handle->stmt_cache_record);
+      if (session != NULL)
+	{
+	  stmt_id = 1;
+	  goto prepare_compiled;
+	}
+    }
+
   db_init_lexer_lineno ();
   session = db_open_buffer (sql_stmt);
   if (!session)
@@ -1616,6 +1674,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     }
 
   stmt_id = db_compile_statement (session);
+prepare_compiled:
   if (session->statements && session->statements[0])
     {
       int t_type = (stmt_id < 0) ? session->statements[0]->node_type : db_get_statement_type (session, stmt_id);
@@ -1653,6 +1712,13 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       num_markers = get_num_markers (sql_stmt);
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
+    }
+  srv_handle->stmt_cache_generation = hm_stmt_cache_generation ();
+  if (srv_handle->stmt_cache_record == NULL && session != NULL && srv_handle->is_prepared == TRUE
+      && stmt_cache_is_on ())
+    {
+      /* recorded now, in the transaction the compilation checked its privileges in */
+      srv_handle->stmt_cache_record = stmt_cache::make_record (session, sql_stmt);
     }
 
 prepare_result_set:

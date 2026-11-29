@@ -775,6 +775,8 @@ authenticate_cache::reset_authorization_caches (void)
       std::vector <unsigned int> *data = it.second;
       std::fill (data->begin (), data->end(), AU_CACHE_INVALID);
     }
+
+  reset_epoch++;
 }
 
 /*

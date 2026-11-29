@@ -1,0 +1,89 @@
+/*
+ *
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * db_stmt_cache.hpp - compilations of closed statements, kept for a later prepare of the same text
+ */
+
+#ifndef _DB_STMT_CACHE_HPP_
+#define _DB_STMT_CACHE_HPP_
+
+#include "dbtype_def.h"
+
+#include <string>
+#include <vector>
+
+namespace stmt_cache
+{
+  /* What a kept compilation is checked against when another transaction takes it: the user it was compiled for and
+   * that user's privileges on the classes it locked. Within the transaction that compiled it, its class locks keep
+   * other clients' DDL out and the privileges it was checked against stay cached; a DDL on those classes from another
+   * transaction fails its execution as for a pooled handle. */
+  struct privilege_record;
+
+  /* the record of a compilation that may be kept, made in the transaction that compiled it: one SELECT or DML
+   * statement resting on nothing but the classes it locked. NULL for any other. */
+  privilege_record *make_record (DB_SESSION *session, const char *sql);
+  void free_record (privilege_record *record);
+
+  /* every compilation passes here: a statement other than SELECT, DML, CALL or a transaction statement may change how
+   * later ones compile (SET, DDL, ...), so no store keeps what was compiled before it */
+  void note_compiled (int stmt_type);
+
+  class store
+  {
+    public:
+      explicit store (int capacity);
+      ~store ();
+
+      store (const store &) = delete;
+      store &operator= (const store &) = delete;
+
+      /* the caller owns the session and its record from here on; NULL when none is kept or it no longer holds */
+      DB_SESSION *take (const char *sql, int variant, privilege_record **record);
+      /* the store owns them from here on; the least recently kept entry makes room */
+      void put (const char *sql, int variant, DB_SESSION *session, privilege_record *record);
+      void clear ();
+      /* changes on every clear: a compilation made under an older generation is not kept */
+      unsigned int generation ();
+
+    private:
+      struct entry
+      {
+	std::string sql;
+	int variant;
+	DB_SESSION *session;
+	privilege_record *record;
+	unsigned long long kept_at;
+      };
+
+      void sync ();
+      void drop (entry &e);
+
+      std::vector<entry> m_entries;
+      unsigned long long m_clock;
+      unsigned int m_generation;
+      unsigned int m_schema_version;
+      unsigned int m_compile_env_version;
+  };
+}
+
+/* for the C sources of the CAS, formatted by GNU indent */
+typedef stmt_cache::store STMT_CACHE_STORE;
+
+#endif /* _DB_STMT_CACHE_HPP_ */

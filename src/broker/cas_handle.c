@@ -38,6 +38,7 @@
 #include "cas_log.h"
 #include "dbtype.h"
 #include "cas_common_execute.h"
+#include "db_stmt_cache.hpp"
 
 #define SRV_HANDLE_ALLOC_SIZE		256
 
@@ -213,6 +214,7 @@ hm_srv_handle_free_all (bool free_holdable)
   max_handle_id = new_max_handle_id;
   if (free_holdable)
     {
+      hm_stmt_cache_clear ();
       current_handle_count = 0;
       as_info->num_holdable_results = 0;
     }
@@ -389,6 +391,75 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
   srv_handle->has_result_set = false;
 }
 
+/*
+ * The statement cache: compilations of statements the client closed, for a later PREPARE of the same text on this
+ * connection (stmt_cache::store). ux_stmt_cache_keep () decides what is kept.
+ */
+static STMT_CACHE_STORE *stmt_cache_store = NULL;
+
+static STMT_CACHE_STORE *
+stmt_cache_get (void)
+{
+  if (stmt_cache_store == NULL && shm_appl->statement_cache_size > 0)
+    {
+      stmt_cache_store = new stmt_cache::store (shm_appl->statement_cache_size);
+    }
+  return stmt_cache_store;
+}
+
+/* the PREPARE flag and the auto commit mode change the compilation or its reply */
+static int
+stmt_cache_variant (char flag, char auto_commit_mode)
+{
+  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
+}
+
+/* the caller owns the session and its record from here on */
+void *
+hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, void **record)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store == NULL)
+    {
+      return NULL;
+    }
+  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode), (stmt_cache::privilege_record **) record);
+}
+
+/* the cache owns the session and its record from here on */
+void
+hm_stmt_cache_put (const char *sql, char flag, char auto_commit_mode, void *session, void *record)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store == NULL)
+    {
+      db_close_session ((DB_SESSION *) session);
+      stmt_cache::free_record ((stmt_cache::privilege_record *) record);
+      return;
+    }
+  store->put (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session,
+	      (stmt_cache::privilege_record *) record);
+}
+
+void
+hm_stmt_cache_clear (void)
+{
+  if (stmt_cache_store != NULL)
+    {
+      stmt_cache_store->clear ();
+    }
+}
+
+unsigned int
+hm_stmt_cache_generation (void)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  return (store != NULL) ? store->generation () : 0;
+}
+
 void
 hm_session_free (T_SRV_HANDLE * srv_handle)
 {
@@ -409,6 +480,8 @@ static void
 srv_handle_content_free (T_SRV_HANDLE * srv_handle)
 {
   FREE_MEM (srv_handle->sql_stmt);
+  stmt_cache::free_record ((stmt_cache::privilege_record *) srv_handle->stmt_cache_record);
+  srv_handle->stmt_cache_record = NULL;
   FREE_MEM (srv_handle->qr_app_sql);
   FREE_MEM (srv_handle->cgw_schema_info);	/* gateway schema_info rows; always NULL outside the gateway */
   FREE_MEM (srv_handle->cgw_schema_class_name);

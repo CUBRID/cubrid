@@ -4154,6 +4154,7 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	      else
 		{
 		  had_some_virtual_classes = 1;
+		  parser->flag.expanded_vclass = 1;
 
 		  if (pt_has_error (parser))
 		    {

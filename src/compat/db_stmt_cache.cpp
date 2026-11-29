@@ -1,0 +1,316 @@
+/*
+ *
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * db_stmt_cache.cpp - compilations of closed statements, kept for a later prepare of the same text
+ */
+
+#include "db_stmt_cache.hpp"
+
+#include "authenticate.h"
+#include "db.h"
+#include "db_session.h"
+#include "dbi.h"
+#include "error_manager.h"
+#include "intl_support.h"
+#include "parser.h"
+#include "schema_manager.h"
+
+#include <cstring>
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
+namespace stmt_cache
+{
+  struct privilege_record
+  {
+    MOP user;
+    unsigned int auth_epoch;
+    std::vector<unsigned int> privileges;	/* one per class in parser->lcks_classes */
+  };
+
+  static unsigned int compile_env_version = 0;
+
+  static bool
+  keeps_type (int stmt_type)
+  {
+    switch (stmt_type)
+      {
+      case CUBRID_STMT_SELECT:
+      case CUBRID_STMT_SELECT_UPDATE:
+      case CUBRID_STMT_INSERT:
+      case CUBRID_STMT_UPDATE:
+      case CUBRID_STMT_DELETE:
+      case CUBRID_STMT_MERGE:
+	return true;
+      default:
+	return false;
+      }
+  }
+
+  void
+  note_compiled (int stmt_type)
+  {
+    if (!keeps_type (stmt_type) && stmt_type != CUBRID_STMT_CALL && stmt_type != CUBRID_STMT_COMMIT_WORK
+	&& stmt_type != CUBRID_STMT_ROLLBACK_WORK && stmt_type != CUBRID_STMT_SAVEPOINT)
+      {
+	compile_env_version++;
+      }
+  }
+
+  /* the current user's privileges on a class */
+  static int
+  class_privilege (const char *class_name, unsigned int *privilege)
+  {
+    DB_OBJECT *class_mop = (class_name != NULL) ? db_find_class (class_name) : NULL;
+    SM_CLASS *class_;
+
+    if (class_mop == NULL || au_fetch_class_force (class_mop, &class_, AU_FETCH_READ) != NO_ERROR
+	|| au_get_class_privilege (class_mop, privilege) != NO_ERROR)
+      {
+	er_clear ();
+	return ER_FAILED;
+      }
+    return NO_ERROR;
+  }
+
+  /* a compilation resting on more than its classes: a synonym, a stored routine or a method (EXECUTE is checked when
+   * the XASL is generated), a serial */
+  static PT_NODE *
+  find_unkept (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+  {
+    bool *found = (bool *) arg;
+    PT_NODE *name;
+
+    if (node->node_type == PT_METHOD_CALL || (node->node_type == PT_EXPR && PT_IS_SERIAL (node->info.expr.op)))
+      {
+	*found = true;
+      }
+    else if (node->node_type == PT_SPEC && (name = node->info.spec.entity_name) != NULL && name->node_type == PT_NAME
+	     && name->info.name.db_object != NULL)
+      {
+	const char *class_name = sm_get_ch_name (name->info.name.db_object);
+
+	/* a synonym resolves to its target class under its own name */
+	if (class_name == NULL || intl_identifier_casecmp (name->info.name.original, class_name) != 0)
+	  {
+	    *found = true;
+	  }
+      }
+    *continue_walk = *found ? PT_STOP_WALK : PT_CONTINUE_WALK;
+    return node;
+  }
+
+  privilege_record *
+  make_record (DB_SESSION *session, const char *sql)
+  {
+    PARSER_CONTEXT *parser = session->parser;
+    bool unkept = false;
+
+    /* a session variable or a remote table: no local schema version tracks its changes */
+    if (db_statement_count (session) != 1 || session->statements[0]->flag.cannot_prepare
+	|| !keeps_type (db_get_statement_type (session, 1)) || strchr (sql, '@') != NULL)
+      {
+	return NULL;
+      }
+    /* a view: neither its definition nor the privileges on it are among the classes it locked (those under it) */
+    if (parser->flag.expanded_vclass)
+      {
+	return NULL;
+      }
+    (void) parser_walk_tree (parser, session->statements[0], find_unkept, &unkept, NULL, NULL);
+    if (unkept)
+      {
+	return NULL;
+      }
+
+    privilege_record *record = new privilege_record ();
+    record->user = Au_user;
+    record->auth_epoch = au_authorization_cache_epoch ();
+    record->privileges.resize (parser->num_lcks_classes);
+    for (int i = 0; i < parser->num_lcks_classes; i++)
+      {
+	if (class_privilege (parser->lcks_classes[i], &record->privileges[i]) != NO_ERROR)
+	  {
+	    delete record;
+	    return NULL;
+	  }
+      }
+    return record;
+  }
+
+  void
+  free_record (privilege_record *record)
+  {
+    delete record;
+  }
+
+  /* the privileges a record holds in its epoch; checked again in a later one, they hold in that one too. Another
+   * client's DDL in between shows as a class of the compilation changed or gone, as at its execution. */
+  static bool
+  still_holds (DB_SESSION *session, privilege_record *record)
+  {
+    PARSER_CONTEXT *parser = session->parser;
+    unsigned int privilege;
+
+    if (record->auth_epoch == au_authorization_cache_epoch ())
+      {
+	return true;
+      }
+    /* recorded from the compilation at PREPARE; the one an execution compiled for its values locks the same classes */
+    if (parser->num_lcks_classes != (int) record->privileges.size ())
+      {
+	return false;
+      }
+    for (int i = 0; i < parser->num_lcks_classes; i++)
+      {
+	if (class_privilege (parser->lcks_classes[i], &privilege) != NO_ERROR || privilege != record->privileges[i])
+	  {
+	    return false;
+	  }
+      }
+    if (db_has_modified_class (session, 0) != DB_CLASS_NOT_MODIFIED)
+      {
+	er_clear ();
+	return false;
+      }
+    record->auth_epoch = au_authorization_cache_epoch ();
+    return true;
+  }
+
+  store::store (int capacity)
+    : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, NULL, 0 })
+    , m_clock (0)
+    , m_generation (0)
+    , m_schema_version (sm_local_schema_version ())
+    , m_compile_env_version (compile_env_version)
+  {
+  }
+
+  store::~store ()
+  {
+    for (entry &e : m_entries)
+      {
+	drop (e);
+      }
+  }
+
+  void
+  store::drop (entry &e)
+  {
+    if (e.session != NULL)
+      {
+	db_close_session (e.session);
+	e.session = NULL;
+      }
+    free_record (e.record);
+    e.record = NULL;
+    e.sql.clear ();
+  }
+
+  /* this client's DDL, GRANT, REVOKE and user change bump the local schema version, as for the view cache */
+  void
+  store::sync ()
+  {
+    if (m_schema_version != sm_local_schema_version () || m_compile_env_version != compile_env_version)
+      {
+	clear ();
+	m_schema_version = sm_local_schema_version ();
+	m_compile_env_version = compile_env_version;
+      }
+  }
+
+  DB_SESSION *
+  store::take (const char *sql, int variant, privilege_record **record)
+  {
+    sync ();
+    for (entry &e : m_entries)
+      {
+	/* the user is part of the key: an owner's rights routine runs the same text as another user */
+	if (e.session == NULL || e.variant != variant || e.record->user != Au_user || e.sql.compare (sql) != 0)
+	  {
+	    continue;
+	  }
+
+	DB_SESSION *session = e.session;
+	if (still_holds (session, e.record))
+	  {
+	    *record = e.record;
+	    e.record = NULL;
+	    e.session = NULL;
+	  }
+	else
+	  {
+	    session = NULL;
+	  }
+	drop (e);
+	return session;
+      }
+    return NULL;
+  }
+
+  void
+  store::put (const char *sql, int variant, DB_SESSION *session, privilege_record *record)
+  {
+    sync ();
+    if (m_entries.empty ())
+      {
+	db_close_session (session);
+	free_record (record);
+	return;
+      }
+
+    entry *victim = &m_entries[0];
+    for (entry &e : m_entries)
+      {
+	if (e.session == NULL)
+	  {
+	    victim = &e;
+	    break;
+	  }
+	if (e.kept_at < victim->kept_at)
+	  {
+	    victim = &e;
+	  }
+      }
+    drop (*victim);
+
+    victim->sql.assign (sql);
+    victim->variant = variant;
+    victim->session = session;
+    victim->record = record;
+    victim->kept_at = ++m_clock;
+  }
+
+  void
+  store::clear ()
+  {
+    for (entry &e : m_entries)
+      {
+	drop (e);
+      }
+    m_generation++;
+  }
+
+  unsigned int
+  store::generation ()
+  {
+    sync ();
+    return m_generation;
+  }
+}

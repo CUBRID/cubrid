@@ -995,6 +995,16 @@ is_protected_class (MOP classmop, SM_CLASS *sm_class, DB_AUTH auth)
 }
 
 /*
+ * au_authorization_cache_epoch () - changes whenever the authorization caches are reset (at the end of every
+ *   transaction): a privilege checked under an older epoch may since have been revoked by another client
+ */
+unsigned int
+au_authorization_cache_epoch (void)
+{
+  return Au_cache.get_reset_epoch ();
+}
+
+/*
  * au_get_class_privilege() -
  *   return: error code
  *   mop(in):
