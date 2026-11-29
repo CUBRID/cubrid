@@ -439,7 +439,8 @@ namespace cubconn::master
 
     if (GETHOSTNAME (hostname, CUB_MAXHOSTNAMELEN) != 0)
       {
-	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_TCP_HOST_NAME_ERROR, 0);
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
+			     m_server_name.c_str ());
 	return -1;
       }
 
@@ -577,7 +578,8 @@ namespace cubconn::master
       {
 	/* the socket has been closed. remove the socket file if bind succeeded */
 	this->close_unixsocket ();
-	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1);
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
+			     m_server_name.c_str ());
 	return false;
       }
 
@@ -840,7 +842,8 @@ namespace cubconn::master
 		     strerror (errno));
 
 	this->close_unixsocket ();
-	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1);
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
+			     m_server_name.c_str ());
 	return false;
       }
 
@@ -913,7 +916,7 @@ namespace cubconn::master
     switch (response)
       {
       case SERVER_ALREADY_EXISTS:
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_SERVER_ALREADY_EXISTS, 1, "server name");
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_SERVER_ALREADY_EXISTS, 1, m_server_name.c_str ());
 	return result::Error;
 
       case SERVER_REQUEST_ACCEPTED:
@@ -925,7 +928,7 @@ namespace cubconn::master
 	break;
 
       default:
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, "server name");
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, m_server_name.c_str ());
 	return result::Error;
       }
 
