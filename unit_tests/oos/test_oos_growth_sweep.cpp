@@ -548,11 +548,20 @@ TEST (OosGrowthSweepTest, SweepSkipsRefilledPageAndNeverReclaimsHeader)
   OID oid4 = OID_INITIALIZER;
   ASSERT_EQ (insert_page_filling_record (oos_vfid, oid4), NO_ERROR);
   ASSERT_EQ (count_user_pages (oos_vfid), 3);
-  PAGE_PTR hdr_check = NULL;
-  ASSERT_EQ (pgbuf_fix_if_not_deallocated (thread_p, &hdr_vpid, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH,
-	     &hdr_check), NO_ERROR);
+  /* Nothing deallocates a data page any more, so check that the growth left the stats record alone: the header
+   * page still holds exactly that record, and it still names this file. */
+  PAGE_PTR hdr_check = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
   ASSERT_NE (hdr_check, nullptr);
-  pgbuf_unfix (thread_p, hdr_check);
+  test_oos_utils::auto_unfixed_page_ptr hdr_unfixer (hdr_check, test_oos_utils::page_auto_unfix {thread_p});
+  EXPECT_EQ (pgbuf_get_page_ptype (thread_p, hdr_check), PAGE_OOS);
+  EXPECT_EQ (spage_number_of_records (hdr_check), 1);
+  RECDES stats_rec{};
+  ASSERT_EQ (spage_get_record (thread_p, hdr_check, 0, &stats_rec, PEEK), S_SUCCESS);
+  EXPECT_EQ (stats_rec.length, (int) sizeof (OOS_HDR_STATS));
+  const OOS_HDR_STATS *stats = bridge_oos_get_header_stats_ptr (thread_p, hdr_check);
+  ASSERT_NE (stats, nullptr);
+  EXPECT_TRUE (VFID_EQ (&stats->oos_vfid, &oos_vfid)) << "the growth overwrote the stats record";
+  hdr_unfixer.reset ();
   assert_value_intact (oid4);
 
   remove_file_and_commit (oos_vfid);
