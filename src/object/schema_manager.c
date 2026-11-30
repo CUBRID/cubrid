@@ -13089,7 +13089,13 @@ sm_min_record_size (SM_ATTRIBUTE * attributes)
 	{
 	  continue;
 	}
-      if (att->type->variable_p)
+      if (att->type == tp_Type_null)
+	{
+	  /* a column of the class itself, whose domain fixup_self_reference_domains () makes OBJECT at install */
+	  fixed_count++;
+	  payload_size += OR_OID_SIZE;
+	}
+      else if (att->type->variable_p)
 	{
 	  variable_count++;
 	}
@@ -13967,6 +13973,11 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
   /* now we can assume that every class we need to touch has a write lock - attempt to flatten subclasses to reflect
    * the deletion */
   error = flatten_subclasses (oldsubs, op);
+  if (error == NO_ERROR)
+    {
+      /* a subclass that resolved a name conflict in favor of this class may now inherit a wider attribute */
+      error = check_min_record_size_of_subclasses (oldsubs);
+    }
   if (error != NO_ERROR)
     {
       abort_subclasses (oldsubs);

@@ -339,7 +339,7 @@ static const char *get_hard_default_for_type (PT_TYPE_ENUM type);
 static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only);
 static int do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id);
 static bool do_adds_instance_attribute (PT_NODE * attr_def_list);
-static int do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop);
+static int do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked);
 
 static int do_drop_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_list);
 
@@ -630,10 +630,16 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	     * its unloaded data, would fail. */
 	    if (do_adds_instance_attribute (alter->info.alter.alter_clause.attr_mthd.attr_def_list))
 	      {
-		error = do_check_force_inline_rows_fit_in_hierarchy (parser, vclass);
+		DB_OBJLIST *checked = NULL;
+
+		error = do_check_force_inline_rows_fit_in_hierarchy (parser, vclass, &checked);
+		ml_free (checked);
 		if (error != NO_ERROR)
 		  {
-		    tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+		    if (error != ER_LK_UNILATERALLY_ABORTED)
+		      {
+			tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+		      }
 		    return error;
 		  }
 	      }
@@ -15265,20 +15271,31 @@ do_adds_instance_attribute (PT_NODE * attr_def_list)
  *   return: Error code
  *   parser(in): Parser context
  *   class_mop(in): the class
+ *   checked(in/out): classes already visited; a class reached through more than one superclass is checked once.
+ *		      The caller frees it with ml_free ().
  *
- *  Note: Without a FORCE_INLINE column, every variable-length value that does not fit can move to OOS, and the
- *	  fixed-length part is checked against the limit when the schema changes (check_min_record_size), so the
- *	  rows of such a class are not scanned.
+ *  Note: Only a class with a FORCE_INLINE column is scanned, because such a value can never move to OOS and so
+ *	  a large one is the usual cause of a row that cannot grow. A row of another class can also be left unable
+ *	  to grow: variable-length values of OR_OOS_INLINE_SIZE bytes or less, and OOS stubs, also stay in the row.
+ *	  Such rows are not looked for, to keep ADD COLUMN on a class without FORCE_INLINE from reading every row.
+ *	  The fixed-length part is checked against the limit when the schema changes (check_min_record_size).
  */
 static int
-do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop)
+do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, DB_OBJLIST ** checked)
 {
   SM_CLASS *smclass = NULL;
   SM_ATTRIBUTE *att;
   DB_OBJLIST *user;
   HFID *hfid;
   int error = NO_ERROR;
+  int added = 0;
   int au_save;
+
+  error = ml_add (checked, class_mop, &added);
+  if (error != NO_ERROR || !added)
+    {
+      return error;
+    }
 
   AU_SAVE_AND_DISABLE (au_save);
   error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
@@ -15304,7 +15321,7 @@ do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_
 
   for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
     {
-      error = do_check_force_inline_rows_fit_in_hierarchy (parser, user->op);
+      error = do_check_force_inline_rows_fit_in_hierarchy (parser, user->op, checked);
     }
 
   return error;
