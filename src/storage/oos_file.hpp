@@ -337,6 +337,9 @@ extern int oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* Makes the next header fix of oos_find_best_page fail with error (ER_INTERRUPTED, ER_PAGE_LATCH_TIMEDOUT
+ * or ER_GENERIC_ERROR) instead of fixing the page. */
+extern void oos_test_fail_next_find_best_page_header_fix (int error);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);

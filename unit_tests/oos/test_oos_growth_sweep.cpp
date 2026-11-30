@@ -742,6 +742,59 @@ TEST (OosGrowthSweepTest, SetOverflowFallsBackToOneLap)
   remove_file_and_commit (oos_vfid);
 }
 
+// CBRD-28017: oos_find_best_page fixes the file's stats header before it looks for space. A failed fix
+// (interrupt, query timeout, latch timeout, I/O error) must fail the INSERT with that error, not fall
+// through to growth: the file must not grow, and the error must reach the caller.
+namespace
+{
+  void expect_header_fix_error_fails_insert (int injected_error)
+  {
+    VFID oos_vfid;
+    ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+    OID live_oid = OID_INITIALIZER;
+    ASSERT_EQ (insert_page_filling_record (oos_vfid, live_oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+    ASSERT_EQ (count_user_pages (oos_vfid), 2);
+
+    er_clear ();
+    oos_test_fail_next_find_best_page_header_fix (injected_error);
+    OID failed_oid = OID_INITIALIZER;
+    const int insert_error = insert_page_filling_record (oos_vfid, failed_oid);
+    const int reported_error = er_errid ();
+    er_clear ();
+    EXPECT_EQ (insert_error, injected_error) << "the header fix error did not reach the caller";
+    EXPECT_EQ (reported_error, injected_error) << "the error area lost the header fix error";
+    EXPECT_EQ (count_user_pages (oos_vfid), 2) << "a failed header fix fell through to growth";
+    ASSERT_EQ (xtran_server_abort (thread_p), TRAN_UNACTIVE_ABORTED);
+
+    // The fault was one-shot: the next INSERT finds the header and grows normally.
+    OID retry_oid = OID_INITIALIZER;
+    ASSERT_EQ (insert_page_filling_record (oos_vfid, retry_oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+    ASSERT_EQ (count_user_pages (oos_vfid), 3);
+    assert_value_intact (live_oid);
+    assert_value_intact (retry_oid);
+
+    remove_file_and_commit (oos_vfid);
+  }
+} // namespace
+
+TEST (OosGrowthSweepTest, HeaderFixInterruptFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_INTERRUPTED);
+}
+
+TEST (OosGrowthSweepTest, HeaderFixLatchTimeoutFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_PAGE_LATCH_TIMEDOUT);
+}
+
+TEST (OosGrowthSweepTest, HeaderFixGenericErrorFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_GENERIC_ERROR);
+}
+
 int main (int argc, char **argv)
 {
   ::testing::InitGoogleTest (&argc, argv);
