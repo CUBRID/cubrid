@@ -31,7 +31,6 @@
 #include "parser.h"
 #include "schema_manager.h"
 
-#include <cstring>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -96,14 +95,16 @@ namespace stmt_cache
   }
 
   /* a compilation resting on more than its classes: a synonym, a stored routine or a method (EXECUTE is checked when
-   * the XASL is generated), a serial */
+   * the XASL is generated), a serial, a remote table (its server's address and account are in the tree) */
   static PT_NODE *
   find_unkept (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
   {
     bool *found = (bool *) arg;
     PT_NODE *name;
 
-    if (node->node_type == PT_METHOD_CALL || (node->node_type == PT_EXPR && PT_IS_SERIAL (node->info.expr.op)))
+    if (node->node_type == PT_METHOD_CALL || (node->node_type == PT_EXPR && PT_IS_SERIAL (node->info.expr.op))
+	|| node->node_type == PT_DBLINK_TABLE || node->node_type == PT_DBLINK_TABLE_DML
+	|| (node->node_type == PT_SPEC && node->info.spec.remote_server_name != NULL))
       {
 	*found = true;
       }
@@ -123,15 +124,15 @@ namespace stmt_cache
   }
 
   void
-  make_record (DB_SESSION *session, const char *sql)
+  make_record (DB_SESSION *session)
   {
     PARSER_CONTEXT *parser = session->parser;
     bool unkept = false;
 
     assert (session->stmt_cache_record == NULL);
-    /* a session variable or a remote table: no local schema version tracks its changes */
+    /* a session variable: its value is no class's */
     if (db_statement_count (session) != 1 || session->statements[0]->flag.cannot_prepare
-	|| !keeps_type (db_get_statement_type (session, 1)) || strchr (sql, '@') != NULL)
+	|| !keeps_type (db_get_statement_type (session, 1)) || pt_has_session_variable (parser, session->statements[0]))
       {
 	return;
       }

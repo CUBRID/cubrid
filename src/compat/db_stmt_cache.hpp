@@ -39,7 +39,7 @@ namespace stmt_cache
   /* attaches the record to a session that may be kept, in the transaction that compiled it: one SELECT or DML
    * statement resting on nothing but the classes it locked; none to any other. The session must own its text
    * (db_open_buffer_copy ()): a kept session outlives the caller's buffer. */
-  void make_record (DB_SESSION *session, const char *sql);
+  void make_record (DB_SESSION *session);
   bool has_record (const DB_SESSION *session);
   /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
   void free_record (DB_SESSION *session);

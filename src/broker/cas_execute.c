@@ -1725,7 +1725,7 @@ prepare_compiled:
       && !stmt_cache::has_record (session))
     {
       /* recorded now, in the transaction the compilation checked its privileges in */
-      stmt_cache::make_record (session, sql_stmt);
+      stmt_cache::make_record (session);
     }
 
 prepare_result_set:
