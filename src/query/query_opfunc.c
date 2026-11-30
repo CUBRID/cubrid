@@ -7891,7 +7891,7 @@ exit:
  * qdata_get_last_analyzed () - when and how the statistics of a table were last collected
  *   return: NO_ERROR, or error code
  *   thread_p(in)      : thread context
- *   db_table_name(in) : string DB_VALUE holding the unique_name of the table
+ *   db_table_name(in) : class object or string holding the unique_name of the table
  *   result_p(out)     : DATETIME for T_LAST_ANALYZED, INTEGER for T_ANALYZED_STRATEGY (0 sampling, 1 full scan);
  *                       NULL for a table that does not exist or was never analyzed
  *   op(in)            : which of the two to return
@@ -7916,30 +7916,64 @@ qdata_get_last_analyzed (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name, DB_V
       return NO_ERROR;
     }
 
-  if (!QSTR_IS_CHAR (DB_VALUE_DOMAIN_TYPE (db_table_name)))
+  if (DB_VALUE_DOMAIN_TYPE (db_table_name) == DB_TYPE_OID)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Arguments type mismatching.");
-      return ER_UNEXPECTED;
+      OID object_class_oid;
+      SCAN_CODE scan;
+
+      class_oid = *db_get_oid (db_table_name);
+      if (OID_ISNULL (&class_oid) || OID_ISTEMP (&class_oid))
+	{
+	  return NO_ERROR;
+	}
+
+      scan = heap_get_class_oid (thread_p, &class_oid, &object_class_oid);
+      if (scan == S_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+      if (scan != S_SUCCESS || !OID_IS_ROOTOID (&object_class_oid)
+	  || !heap_does_exist (thread_p, oid_Root_class_oid, &class_oid))
+	{
+	  er_clear ();
+	  return NO_ERROR;
+	}
     }
-
-  str_len = db_get_string_size (db_table_name);
-  unique_name_str = db_get_string (db_table_name);
-  if (str_len < 0 || str_len >= SM_MAX_IDENTIFIER_LENGTH || unique_name_str == NULL)
+  else
     {
-      return NO_ERROR;
-    }
+      if (!QSTR_IS_CHAR (DB_VALUE_DOMAIN_TYPE (db_table_name)))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Arguments type mismatching.");
+	  return ER_UNEXPECTED;
+	}
 
-  intl_identifier_lower (unique_name_str, lower_name);
+      str_len = db_get_string_size (db_table_name);
+      unique_name_str = db_get_string (db_table_name);
+      if (str_len < 0 || str_len >= SM_MAX_IDENTIFIER_LENGTH || unique_name_str == NULL)
+	{
+	  return NO_ERROR;
+	}
 
-  if (xlocator_find_class_oid (thread_p, lower_name, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
-    {
-      er_clear ();
-      return NO_ERROR;
+      intl_identifier_lower (unique_name_str, lower_name);
+
+      if (xlocator_find_class_oid (thread_p, lower_name, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
+	{
+	  er_clear ();
+	  return NO_ERROR;
+	}
     }
 
   cls_info_p = catalog_get_class_info (thread_p, &class_oid, NULL);
   if (cls_info_p == NULL)
     {
+      /* A concurrent DROP can remove the class or catalog directory after lookup. */
+      error = er_errid ();
+      if (error == ER_HEAP_UNKNOWN_OBJECT || error == ER_SP_UNKNOWN_SLOTID || error == ER_CT_UNKNOWN_REPRID)
+	{
+	  er_clear ();
+	  return NO_ERROR;
+	}
       ASSERT_ERROR_AND_SET (error);
       return error;
     }

@@ -935,8 +935,8 @@ sm_define_view_tables_spec (void)
       "[cls].[comment] AS [table_comment], "
       "[cls].[created_time] AS [create_time], "
       "[cls].[updated_time] AS [update_time], "
-      "DECODE (analyzed_strategy ([cls].[unique_name]), 0, 'SAMPLING', 1, 'FULLSCAN') AS [statistics_strategy], "
-      "last_analyzed ([cls].[unique_name]) AS [last_analyzed] "
+      "DECODE (analyzed_strategy ([cls].[class_of]), 0, 'SAMPLING', 1, 'FULLSCAN') AS [statistics_strategy], "
+      "last_analyzed ([cls].[class_of]) AS [last_analyzed] "
     "FROM "
       /* CT_CLASS_NAME */
       "[%s] AS [cls] "
