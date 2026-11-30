@@ -368,7 +368,8 @@ static ER_FMT *er_create_fmt_msg (ER_FMT * fmt, int err_id, const char *msg);
 static void er_clear_fmt (ER_FMT * fmt);
 static void er_internal_msg (ER_FMT * fmt, int code, int msg_num);
 static void *er_malloc_helper (std::size_t size, const char *file, int line);
-/* er_emergency formats only %d, %s and %%; the printf attribute checks arguments, not this narrower set. */
+/* er_emergency formats only %d, %s and %% (%d reads an int); the printf attribute checks argument count and types only
+ * when the format uses just these, and does not check non-literal formats. */
 static void er_emergency (const char *file, int line, const char *fmt, ...) __attribute__ ((format (printf, 3, 4)));
 static int er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap);
 

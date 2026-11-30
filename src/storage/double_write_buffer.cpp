@@ -1403,10 +1403,8 @@ dwb_slots_hash_insert (THREAD_ENTRY *thread_p, VPID *vpid, DWB_SLOT *slot, bool 
 
       if (LSA_LT (&slot->lsa, &slots_hash_entry->slot->lsa))
 	{
-	  dwb_log ("DWB hash find key (%d, %d), the LSA=(%lld,%lld), better than (%lld,%lld): \n",
-		   vpid->volid, vpid->pageid, (long long) slots_hash_entry->slot->lsa.pageid,
-		   (long long) slots_hash_entry->slot->lsa.offset, (long long) slot->lsa.pageid,
-		   (long long) slot->lsa.offset);
+	  dwb_log ("DWB hash find key (%d, %d), the LSA=(%lld,%d), better than (%lld,%d): \n",
+		   vpid->volid, vpid->pageid, LSA_AS_ARGS (&slots_hash_entry->slot->lsa), LSA_AS_ARGS (&slot->lsa));
 
 	  /* The older slot is better than mine - leave it in hash. */
 	  pthread_mutex_unlock (&slots_hash_entry->mutex);
@@ -1453,14 +1451,14 @@ dwb_slots_hash_insert (THREAD_ENTRY *thread_p, VPID *vpid, DWB_SLOT *slot, bool 
       /* If a metadata sync was requested, the metadata must be synced even if the slot is replaced */
       slot->ensure_metadata = slot->ensure_metadata || slots_hash_entry->slot->ensure_metadata;
 
-      dwb_log ("Replace hash key (%d, %d), the new LSA=(%lld,%lld), the old LSA = (%lld,%lld)",
-	       vpid->volid, vpid->pageid, (long long) slot->lsa.pageid, (long long) slot->lsa.offset,
-	       (long long) slots_hash_entry->slot->lsa.pageid, (long long) slots_hash_entry->slot->lsa.offset);
+      dwb_log ("Replace hash key (%d, %d), the new LSA=(%lld,%d), the old LSA = (%lld,%d)",
+	       vpid->volid, vpid->pageid, LSA_AS_ARGS (&slot->lsa),
+	       LSA_AS_ARGS (&slots_hash_entry->slot->lsa));
     }
   else
     {
-      dwb_log ("Inserted hash key (%d, %d), LSA=(%lld,%lld)", vpid->volid, vpid->pageid,
-	       (long long) slot->lsa.pageid, (long long) slot->lsa.offset);
+      dwb_log ("Inserted hash key (%d, %d), LSA=(%lld,%d)", vpid->volid, vpid->pageid,
+	       LSA_AS_ARGS (&slot->lsa));
     }
 
   slots_hash_entry->slot = slot;
@@ -2095,16 +2093,15 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 	{
 	  ASSERT_ERROR ();
 	  dwb_log_error ("DWB write page VPID=(%d, %d) LSA=(%lld,%d) with %d error: \n",
-			 vpid->volid, vpid->pageid, (long long) p_dwb_ordered_slots[i].io_page->prv.lsa.pageid,
-			 (int) p_dwb_ordered_slots[i].io_page->prv.lsa.offset, er_errid ());
+			 vpid->volid, vpid->pageid, LSA_AS_ARGS (&p_dwb_ordered_slots[i].io_page->prv.lsa),
+			 er_errid ());
 	  assert (false);
 	  /* Something wrong happened. */
 	  return ER_FAILED;
 	}
 
       dwb_log ("dwb_write_block: written page = (%d,%d) LSA=(%lld,%d)\n",
-	       vpid->volid, vpid->pageid, (long long) p_dwb_ordered_slots[i].io_page->prv.lsa.pageid,
-	       (int) p_dwb_ordered_slots[i].io_page->prv.lsa.offset);
+	       vpid->volid, vpid->pageid, LSA_AS_ARGS (&p_dwb_ordered_slots[i].io_page->prv.lsa));
 
 #if defined (SERVER_MODE)
       ATOMIC_INC_32 (&current_flush_volume_info->num_pages, 1);

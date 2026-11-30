@@ -1464,8 +1464,8 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %lld)\n", (long long) *timestamp,
-				 (long long) lsa->pageid, (long long) lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[OUTPUT] timestamp (%lld), lsa (%lld | %d)\n", (long long) *timestamp,
+				 LSA_AS_ARGS (lsa));
     }
 
 cubrid_log_error:
@@ -1560,8 +1560,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %lld)\n", (long long) next_lsa->pageid,
-				 (long long) next_lsa->offset);
+      CUBRID_LOG_WRITE_TRACELOG ("[INPUT] lsa (%lld | %d)\n", LSA_AS_ARGS (next_lsa));
     }
 
   or_pack_log_lsa (request, next_lsa);
@@ -1603,8 +1602,7 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
       else if (reply_code == ER_CDC_INVALID_LOG_LSA)
 	{
 	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_INVALID_LSA,
-				     "Input lsa is not valid (%lld|%lld)\n", (long long) next_lsa->pageid,
-				     (long long) next_lsa->offset);
+				     "Input lsa is not valid (%lld|%d)\n", LSA_AS_ARGS (next_lsa));
 	}
       else
 	{
@@ -1638,8 +1636,8 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 
   if (g_trace_log_level == 1)
     {
-      CUBRID_LOG_WRITE_TRACELOG ("[MID] extract infos are next_lsa (%lld | %lld), num_infos (%d), total_length (%d)\n",
-				 (long long) next_lsa->pageid, (long long) next_lsa->offset, *num_infos, *total_length);
+      CUBRID_LOG_WRITE_TRACELOG ("[MID] extract infos are next_lsa (%lld | %d), num_infos (%d), total_length (%d)\n",
+				 LSA_AS_ARGS (next_lsa), *num_infos, *total_length);
     }
 
   if (g_log_infos_size < *total_length)

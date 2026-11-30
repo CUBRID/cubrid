@@ -404,7 +404,8 @@ xes_posix_write_file (const char *path, const void *buf, size_t count, off_t off
       abs_path = path_buf;
     }
 
-  es_log ("xes_posix_write_file(%s, count %llu offset %ld)\n", abs_path, (unsigned long long) count, offset);
+  es_log ("xes_posix_write_file(%s, count %llu offset %lld)\n", abs_path,
+	  (unsigned long long) count, (long long) offset);
 
   /*
    * TODO: This block of codes prevents partial update or writing at advanced
@@ -485,7 +486,7 @@ xes_posix_read_file (const char *path, void *buf, size_t count, off_t offset)
   ssize_t nbytes;
   size_t total = 0;
 
-  es_log ("xes_posix_read_file(%s, count %llu offset %ld)\n", path, (unsigned long long) count, offset);
+  es_log ("xes_posix_read_file(%s, count %llu offset %lld)\n", path, (unsigned long long) count, (long long) offset);
 
 #if defined (WINDOWS)
   fd = es_abs_open (path, O_RDONLY | O_BINARY);
@@ -945,7 +946,7 @@ es_local_read_file (const char *path, void *buf, size_t count, off_t offset)
   ssize_t nbytes;
   size_t total = 0;
 
-  es_log ("es_local_read_file(%s, count %llu offset %ld)\n", path, (unsigned long long) count, offset);
+  es_log ("es_local_read_file(%s, count %llu offset %lld)\n", path, (unsigned long long) count, (long long) offset);
 
 #if defined (WINDOWS)
   fd = open (path, O_RDONLY | O_BINARY);

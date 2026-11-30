@@ -210,20 +210,20 @@ es_write_file (const char *uri, const void *buf, size_t count, off_t offset)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_write_file (ES_OWFS_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_owfs_write_file(%s, count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_write_file: es_owfs_write_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_posix_write_file(%s count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_write_file: es_posix_write_file(%s count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: xes_posix_write_file(%s count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_write_file: xes_posix_write_file(%s count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else
@@ -269,27 +269,27 @@ es_read_file (const char *uri, void *buf, size_t count, off_t offset)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_read_file (ES_OWFS_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: (es_owfs_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_read_file: (es_owfs_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_posix_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_read_file: es_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
       ret = es_local_read_file (ES_LOCAL_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_local_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
-	      (unsigned long long) count, offset, (long long) ret);
+      es_log ("es_read_file: es_local_read_file(%s, count %llu, offset %lld) -> %lld\n", uri,
+	      (unsigned long long) count, (long long) offset, (long long) ret);
     }
   else
     {

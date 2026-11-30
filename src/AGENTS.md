@@ -71,6 +71,7 @@ When adding a new source file under `src/`:
   - Keep `memory_wrapper.hpp` out of header files (`.h`/`.hpp`); use `src/base/memory_cwrapper.h` in headers when allocation wrappers are needed.
 - **Third-party allocator**: leave `src/heaplayers/lea_heap.c` untouched unless the task requires it (`src/heaplayers/` is excluded from `cppcheck` in `.github/workflows/check.yml`).
 - **Conventions & static analysis**: new `.c` files include `"config.h"` first; new headers use the guard style of their neighboring headers (`#ifndef _FILENAME_H_` / `_FILENAME_HPP_`, or `#pragma once`). Do not retrofit untouched legacy files. Avoid inline `cppcheck` suppressions without justification in the PR.
+- **printf-style variadic functions**: declare them (logging wrappers included) with `__attribute__ ((format (printf, fmt_idx, first_arg_idx)))` so `-Wformat` checks callers; `release` builds treat format warnings as errors.
 
 ## Cross-Module Impact Checks
 

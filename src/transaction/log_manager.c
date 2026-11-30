@@ -1618,8 +1618,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
   {
     const LOG_LSA append_lsa = log_Gl.hdr.append_lsa;
 
-    er_log_debug (ARG_FILE_LINE, "log_initialize_internal: end of log initializaton, append_lsa = (%lld|%lld) \n",
-		  (long long int) append_lsa.pageid, (long long int) append_lsa.offset);
+    er_log_debug (ARG_FILE_LINE, "log_initialize_internal: end of log initializaton, append_lsa = (%lld|%d) \n",
+		  LSA_AS_ARGS (&append_lsa));
   }
 
   return error_code;
@@ -7804,9 +7804,8 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	    {
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
-			    "Log record %lld|%lld, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, (long long int) log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -7830,9 +7829,8 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	    {
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
-			    "Log record %lld|%lld, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, (long long int) log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
@@ -7880,9 +7878,8 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	    {
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_rollback_record: SYSTEM ERROR... Transaction %d, "
-			    "Log record %lld|%lld, rcvindex = %s, was not undone due to error (%d)\n",
-			    tdes->tran_index, (long long int) log_lsa->pageid, (long long int) log_lsa->offset,
-			    rv_rcvindex_string (rcvindex), rv_err);
+			    "Log record %lld|%d, rcvindex = %s, was not undone due to error (%d)\n",
+			    tdes->tran_index, LSA_AS_ARGS (log_lsa), rv_rcvindex_string (rcvindex), rv_err);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_MAYNEED_MEDIA_RECOVERY, 1,
 		      fileio_get_volume_label (rcv_vpid->volid, PEEK));
 	      assert (false);
