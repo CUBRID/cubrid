@@ -776,7 +776,7 @@ authenticate_cache::reset_authorization_caches (void)
       std::fill (data->begin (), data->end(), AU_CACHE_INVALID);
     }
 
-  reset_epoch++;
+  reset_version++;
 }
 
 /*

@@ -42,7 +42,7 @@ namespace stmt_cache
   struct privilege_record
   {
     MOP user;
-    unsigned int auth_epoch;
+    unsigned int auth_version;
     unsigned int generation;	/* of the store when recorded (store::keep ()) */
     int num_classes;		/* parser->num_lcks_classes; their privileges follow the struct */
   };
@@ -181,7 +181,7 @@ namespace stmt_cache
 	return;
       }
     record->user = Au_user;
-    record->auth_epoch = au_authorization_cache_epoch ();
+    record->auth_version = au_authorization_cache_version ();
     record->generation = m_generation;
     record->num_classes = parser->num_lcks_classes;
     for (int i = 0; i < parser->num_lcks_classes; i++)
@@ -211,7 +211,7 @@ namespace stmt_cache
     privilege_record *record = record_of (session);
     unsigned int privilege;
 
-    if (record->auth_epoch == au_authorization_cache_epoch ())
+    if (record->auth_version == au_authorization_cache_version ())
       {
 	return true;
       }
@@ -301,7 +301,7 @@ namespace stmt_cache
 	if (still_holds (session) && lock_rep_read ())
 	  {
 	    /* checked in this transaction: its privileges stay cached until it ends */
-	    record_of (session)->auth_epoch = au_authorization_cache_epoch ();
+	    record_of (session)->auth_version = au_authorization_cache_version ();
 	    e.session = NULL;
 	  }
 	else
