@@ -1455,7 +1455,8 @@ la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
 static void
 la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, const LA_STATS * stats)
 {
-  const char *block_class = getenv ("CUBRID_HA_TEST_BLOCK_CLASS");
+  /* read once: the test sets it before the applier starts, and this runs for every task */
+  static const char *block_class = getenv ("CUBRID_HA_TEST_BLOCK_CLASS");
   const char *block_msec_str;
   int block_msec;
 
