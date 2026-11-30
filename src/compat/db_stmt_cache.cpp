@@ -82,6 +82,7 @@ namespace stmt_cache
     DB_OBJECT *class_mop = (class_name != NULL) ? db_find_class (class_name) : NULL;
     SM_CLASS *class_;
 
+    *privilege = 0;		/* au_get_class_privilege () leaves it as it is under Au_disable */
     if (class_mop == NULL || au_fetch_class_force (class_mop, &class_, AU_FETCH_READ) != NO_ERROR
 	|| au_get_class_privilege (class_mop, privilege) != NO_ERROR)
       {
