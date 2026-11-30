@@ -62,6 +62,7 @@ EXPORTS
     db_add_resolution
     db_add_super
     db_add_user
+    db_add_user_with_password
     db_attribute_class
     db_attribute_comment
     db_attribute_default
@@ -410,6 +411,7 @@ EXPORTS
     ini_getuint_max
     ini_parser_free
     ini_parser_load
+    jsp_get_call_params
     jsp_set_prepare_call
     jsp_unset_prepare_call
     msgcat_final
