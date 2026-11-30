@@ -187,6 +187,12 @@ tp_numeric_overflow (T number)
     }
   else if constexpr (DST == DB_TYPE_FLOAT)
     {
+      /* A DOUBLE or MONETARY overflows only when it rounds to infinity as a float, as a string read by strtof (), a
+       * NUMERIC and loaddb do: a value just above FLT_MAX rounds to it. */
+      if constexpr (std::is_same<T, double>::value)
+	{
+	  return isinf ((float) number);
+	}
       return OR_CHECK_FLOAT_OVERFLOW (number);
     }
   else
