@@ -71,6 +71,8 @@ typedef struct tf_ct_class
   OID cc_classoid;
   int cc_n_atts;
   CT_ATTR *cc_atts;
+  int cc_key_att;		/* the column that tells apart the rows of one subset across a DDL, or -1: the rows are
+				 * paired by position (catcls_update_subset) */
 } CT_CLASS;
 #endif /* !CS_MODE */
 
@@ -209,6 +211,23 @@ typedef enum
   CT_INDEX_CREATED_TIME_INDEX,
   CT_INDEX_UPDATED_TIME_INDEX,
 } CT_ATTR_INDEX_INDEX;
+
+typedef enum
+{
+  CT_ATTRIBUTE_CLASS_OF_INDEX = 0,
+  CT_ATTRIBUTE_ATTR_NAME_INDEX,
+  CT_ATTRIBUTE_ATTR_TYPE_INDEX,
+  CT_ATTRIBUTE_FROM_ATTR_NAME_INDEX,
+  CT_ATTRIBUTE_DATA_TYPE_INDEX,
+  CT_ATTRIBUTE_DEF_ORDER_INDEX,
+  CT_ATTRIBUTE_FROM_CLASS_OF_INDEX,
+  CT_ATTRIBUTE_IS_NULLABLE_INDEX,
+  CT_ATTRIBUTE_DEFAULT_VALUE_INDEX,
+  CT_ATTRIBUTE_DOMAINS_INDEX,
+  CT_ATTRIBUTE_FLAGS_INDEX,
+  CT_ATTRIBUTE_COMMENT_INDEX,
+  CT_ATTRIBUTE_ATTR_ID_INDEX,
+} CT_ATTR_ATTRIBUTE_INDEX;
 
 // TODO: create CT_ATTR_*_INDEX of other CT_CLASSes
 #endif /* !CS_MODE */
