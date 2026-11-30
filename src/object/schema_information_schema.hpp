@@ -29,6 +29,7 @@
 #include <vector>
 
 int info_schema_install (void);
+int info_schema_check_vclass_names (void);
 int info_schema_rebuild_vclasses (void);
 bool sm_is_information_schema_views (const std::string_view name);
 

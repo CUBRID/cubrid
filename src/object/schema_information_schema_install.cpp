@@ -22,6 +22,8 @@
 #include "dbtype_def.h"
 #include "schema_information_schema.hpp"
 #include "schema_information_schema_constants.h"
+#include "schema_system_catalog.hpp"
+#include "schema_system_catalog_constants.h"
 #include "schema_system_metadata_builder.hpp"
 #include "schema_system_metadata_definition.hpp"
 
@@ -74,6 +76,16 @@ info_schema_install (void)
   AU_RESTORE (save);
 
   return error_code;
+}
+
+int
+info_schema_check_vclass_names (void)
+{
+  const char *query = "SELECT [class_name] FROM [" CT_CLASS_NAME "] WHERE [owner].[name] = '"
+		      AU_INFORMATION_SCHEMA_USER_NAME "' AND [is_system_class] = 0 UNION ALL SELECT [name] FROM ["
+		      CT_SYNONYM_NAME "] WHERE [owner].[name] = '" AU_INFORMATION_SCHEMA_USER_NAME "'";
+
+  return sm_check_vclass_names (query, AU_INFORMATION_SCHEMA_USER_NAME ".");
 }
 
 int

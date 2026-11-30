@@ -174,6 +174,7 @@ typedef struct
 } UPGRADEDB_OPTIONS;
 
 static int upgradedb_truncate_catalog_classes (void);
+static int upgradedb_check_catalog_vclass_names (void);
 static int upgradedb_rebuild_catalog_vclasses (void);
 static int upgradedb_drop_catalog_class_representations (void);
 static int upgradedb_rebuild_catalog (void);
@@ -5467,6 +5468,24 @@ upgradedb_truncate_catalog_classes (void)
 }
 
 /*
+ * upgradedb_check_catalog_vclass_names () - check that no user object takes the
+ *     name of a catalog vclass the rebuild creates
+ *   return: error code
+ */
+static int
+upgradedb_check_catalog_vclass_names (void)
+{
+  int error = catcls_check_vclass_names ();
+
+  if (error == NO_ERROR)
+    {
+      error = info_schema_check_vclass_names ();
+    }
+
+  return error;
+}
+
+/*
  * upgradedb_rebuild_catalog_vclasses () - create or redefine the catalog vclasses
  *     from the running binary's definitions
  *   return: error code
@@ -5897,6 +5916,13 @@ upgradedb_run (const UPGRADEDB_OPTIONS * opts)
 	{
 	  goto error_exit;
 	}
+    }
+
+  /* before the truncate empties _db_class */
+  error = upgradedb_check_catalog_vclass_names ();
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
     }
 
   if (!opts->force && !upgradedb_confirm ())

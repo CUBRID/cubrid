@@ -347,6 +347,68 @@ catcls_install (void)
   return error_code;
 }
 
+/*
+ * sm_check_vclass_names () - fail when a name the query returns, after name_prefix, is a system vclass name
+ *   return: error code
+ *   query(in): a query that returns one name column
+ *   name_prefix(in): the owner prefix the returned names lack
+ */
+int
+sm_check_vclass_names (const char *query, const char *name_prefix)
+{
+  DB_QUERY_RESULT *query_result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE value;
+  int cursor;
+  int error_code = NO_ERROR;
+  int save;
+
+  AU_SAVE_AND_DISABLE (save);
+  error_code = db_compile_and_execute_local (query, &query_result, &query_error);
+  if (error_code >= 0)
+    {
+      error_code = NO_ERROR;
+      for (cursor = db_query_first_tuple (query_result); cursor == DB_CURSOR_SUCCESS;
+	   cursor = db_query_next_tuple (query_result))
+	{
+	  if (db_query_get_tuple_value (query_result, 0, &value) != NO_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      break;
+	    }
+	  const std::string name = std::string (name_prefix) + db_get_string (&value);
+	  db_value_clear (&value);
+	  if (sm_is_system_vclass (name))
+	    {
+	      error_code = ER_LC_CLASSNAME_EXIST;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, name.c_str ());
+	    }
+	  if (error_code != NO_ERROR)
+	    {
+	      break;
+	    }
+	}
+      if (cursor == DB_CURSOR_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
+      db_query_end (query_result);
+    }
+  AU_RESTORE (save);
+
+  return error_code;
+}
+
+int
+catcls_check_vclass_names (void)
+{
+  /* a catalog vclass name is resolved without an owner, so a class or synonym of any owner takes it */
+  const char *query = "SELECT [class_name] FROM [" CT_CLASS_NAME "] WHERE [class_name] LIKE 'db_%' AND "
+		      "[is_system_class] = 0 UNION ALL SELECT [name] FROM [" CT_SYNONYM_NAME "] WHERE [name] LIKE 'db_%'";
+
+  return sm_check_vclass_names (query, "");
+}
+
 int
 catcls_rebuild_vclasses (void)
 {
