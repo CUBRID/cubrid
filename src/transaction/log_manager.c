@@ -15269,6 +15269,7 @@ cdc_find_user_oid (THREAD_ENTRY * thread_p, const char *user_name, OID * user_oi
  *   password_oid (in)  : oid held by db_user.password (a real password object)
  *   password (out)     : the stored string, which is already encrypted
  *   password_size (in) : size of the output buffer
+ *   snapshot (in)      : the catalog read snapshot of the caller
  *
  * The caller only reaches here when db_user.password holds an object, so a
  * failure to read that object is a genuine error, not a passwordless account:
@@ -15277,7 +15278,8 @@ cdc_find_user_oid (THREAD_ENTRY * thread_p, const char *user_name, OID * user_oi
  * challenge with a hash of the public nonce alone.
  */
 static bool
-cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, char *password, int password_size)
+cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, char *password, int password_size,
+			  MVCC_SNAPSHOT * snapshot)
 {
   HEAP_SCANCACHE scan;
   RECDES recdes;
@@ -15310,7 +15312,7 @@ cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, cha
   scan_started = true;
   /* read the committed version only: without a snapshot the latest version is
    * returned, which may be an uncommitted change of another transaction */
-  scan.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  scan.mvcc_snapshot = snapshot;
 
   if (heap_get_visible_version (thread_p, password_oid, &class_oid, &recdes, &scan, PEEK, NULL_CHN,
 				HEAP_RECDES_DONT_CONSUME_RAW_BYTES) != S_SUCCESS)
@@ -15411,6 +15413,9 @@ cdc_set_contains_oid (DB_VALUE * set_value, const OID * oid)
  *
  * "groups" is the flattened membership set, so nested groups need no extra walk.
  * The CDC thread has no transaction index of its own; one is borrowed here.
+ * The catalog is read under a catalog read snapshot, not the transaction snapshot: an SQL client may call this
+ * (kill, CALL LOGIN, change of system parameters) before the first query of a REPEATABLE READ transaction, and
+ * building the transaction snapshot here would fix the point in time that query sees.
  */
 int
 cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *password, int password_size,
@@ -15424,6 +15429,9 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
   int saved_tran_index = thread_p->tran_index;
   bool dba_found, borrowed_tran = false;
   bool scan_started = false, attrinfo_started = false;
+  MVCC_SNAPSHOT catalog_read_snapshot;
+  MVCC_SNAPSHOT *snapshot = NULL;
+  bool catalog_read_holds_vacuum = false;
   int result = ER_FAILED;
 
   assert (password != NULL && password_size > 0 && is_dba_group != NULL);
@@ -15470,7 +15478,8 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
   scan_started = true;
   /* decide on the committed account only: without a snapshot the latest version
    * is returned, which may be an uncommitted change of another transaction */
-  scan.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  snapshot = logtb_get_catalog_read_snapshot (thread_p, &catalog_read_snapshot, &catalog_read_holds_vacuum);
+  scan.mvcc_snapshot = snapshot;
 
   if (heap_get_visible_version (thread_p, &user_oid, oid_User_class_oid, &recdes, &scan, PEEK, NULL_CHN,
 				HEAP_RECDES_DONT_CONSUME_RAW_BYTES) != S_SUCCESS)
@@ -15510,7 +15519,7 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
   value = heap_attrinfo_access (cdc_User_attr_password, &attr_info);
   if (value != NULL && !DB_IS_NULL (value) && DB_VALUE_TYPE (value) == DB_TYPE_OID)
     {
-      if (!cdc_read_password_string (thread_p, db_get_oid (value), password, password_size))
+      if (!cdc_read_password_string (thread_p, db_get_oid (value), password, password_size, snapshot))
 	{
 	  /* the account has a password but it could not be read -- fail closed */
 	  *is_dba_group = false;
@@ -15537,6 +15546,10 @@ end:
   if (scan_started)
     {
       (void) heap_scancache_end (thread_p, &scan);
+    }
+  if (catalog_read_holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &catalog_read_snapshot);
     }
   if (borrowed_tran)
     {
