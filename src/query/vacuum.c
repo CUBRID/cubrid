@@ -593,7 +593,7 @@ struct vacuum_dropped_file
 };
 
 /* Files dropped while vacuum was disabled, found in the log by vacuum_recover_lost_block_data (). They are added to
- * the dropped files list once it is loaded (vacuum_add_recovered_dropped_files). */
+ * the dropped files list (vacuum_add_recovered_dropped_files) before the recovered blocks are produced. */
 // *INDENT-OFF*
 static std::vector<VACUUM_DROPPED_FILE> vacuum_Recovered_dropped_files;
 // *INDENT-ON*
@@ -1365,15 +1365,7 @@ vacuum_boot (THREAD_ENTRY * thread_p)
       thread_p = thread_get_thread_entry_info ();
     }
 
-  /* first things first... load vacuum data and do some recovery if required */
-  error_code = vacuum_data_load_and_recover (thread_p);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
-
-  /* load dropped files from disk */
+  /* load dropped files from disk first: recovering vacuum data adds the files dropped while vacuum was disabled */
   error_code = vacuum_load_dropped_files_from_disk (thread_p);
   if (error_code != NO_ERROR)
     {
@@ -1381,7 +1373,8 @@ vacuum_boot (THREAD_ENTRY * thread_p)
       return error_code;
     }
 
-  error_code = vacuum_add_recovered_dropped_files (thread_p);
+  /* load vacuum data and do some recovery if required */
+  error_code = vacuum_data_load_and_recover (thread_p);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -6445,6 +6438,15 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 
   /* Records of the recovered blocks may belong to files dropped while vacuum was disabled. */
   error_code = vacuum_collect_dropped_files_in_log (thread_p, vacuum_Data.get_last_blockid () + 1);
+  if (error_code != NO_ERROR)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
+      return error_code;
+    }
+  /* Add them before producing the blocks. The next restart looks for dropped files only after the last block in vacuum
+   * data, so once a recovered block is logged into vacuum data, the dropped files must already be logged before it. If
+   * the server stops between the two, the next restart finds the files again and keeps the entries already added. */
+  error_code = vacuum_add_recovered_dropped_files (thread_p);
   if (error_code != NO_ERROR)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
