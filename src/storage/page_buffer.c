@@ -18373,6 +18373,9 @@ pgbuf_daemons_init ()
 void
 pgbuf_daemons_destroy ()
 {
+  /* the checkpoint daemon fixes pages and wakes the page flush daemon; it must be stopped first */
+  assert (!log_is_checkpoint_daemon_available ());
+
   cubthread::get_manager ()->destroy_daemon (pgbuf_Page_maintenance_daemon);
   cubthread::get_manager ()->destroy_daemon (pgbuf_Page_flush_daemon);
   cubthread::get_manager ()->destroy_daemon (pgbuf_Page_post_flush_daemon);
