@@ -92,11 +92,13 @@ namespace stmt_cache
     return NO_ERROR;
   }
 
-  /* an error that ended the transaction or cancelled the request; a new compilation would have reported it */
+  /* an error that ended the transaction, cancelled the request or timed out a lock: a new compilation would report
+   * it, after waiting for the same lock again */
   static bool
   ends_request (int error)
   {
-    return ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || ER_IS_SERVER_DOWN_ERROR (error) || error == ER_INTERRUPTED;
+    return ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error)
+	   || error == ER_INTERRUPTED;
   }
 
   /* a compilation resting on more than its classes: a synonym, a stored routine or a method (EXECUTE is checked when
