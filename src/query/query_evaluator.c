@@ -1033,15 +1033,17 @@ eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * l
  *   Step 3: compare the item with the list values of its hash key, as eval_some_list_eval () compares it with every
  *           list value.
  *   Step 4: end the item's list values.
+ *   Step 5: count the lookup for a traced query.
  */
 static DB_LOGICAL
 eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id, REL_OP rel_operator,
 		       const DOMAIN_COMPARE * compare, const val_descr * vd, XASL_NODE * subquery)
 {
   HASH_LOOKUP *lookup;
+  bool has_null_key;
   DB_VALUE *list_val;
   SCAN_CODE qp_scan;
-  DB_LOGICAL res, t_res;
+  DB_LOGICAL res, cmp_res;
 
   assert (item != NULL);
   assert (list_id != NULL);
@@ -1054,6 +1056,10 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
       return eval_some_list_eval (thread_p, item, list_id, rel_operator, compare, vd);
     }
 
+  const bool on_trace = thread_is_on_trace (thread_p);
+  TSC_TICKS start_tick = { 0 };
+  UINT64 read_keys = 0;
+
   /* Step 2: the hash; the first lookup of an execution of the subquery makes it, and a PX scan made it before its
    * workers started (eval_hash_lookup_prepare ()) */
   if (hash_lookup_get (thread_p, subquery, list_id, compare, &lookup) != NO_ERROR)
@@ -1061,22 +1067,32 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
       return V_ERROR;
     }
 
-  if (lookup == NULL || !hash_lookup_start (thread_p, lookup, compare, item))
+  /* the time of a lookup runs from the item's hash key to hash_lookup_end (), the comparisons included */
+  if (on_trace)
+    {
+      hash_lookup_trace_start (&start_tick);
+    }
+
+  /* no hash table, or an item with no hash key */
+  if (lookup == NULL || !hash_lookup_start (lookup, compare, item, &has_null_key))
     {
       return eval_some_list_eval (thread_p, item, list_id, rel_operator, compare, vd);
     }
 
-  /* Step 3: the list values of the item's hash key */
-  res = hash_lookup_has_null (lookup) ? V_UNKNOWN : V_FALSE;
+  /* Step 3: the list values of the item's hash key; with no equal one the result is UNKNOWN for a list that holds a
+   * NULL, as eval_some_list_eval () finds it, and FALSE otherwise: the hash table leaves the NULLs out */
+  res = has_null_key ? V_UNKNOWN : V_FALSE;
   while ((qp_scan = hash_lookup_next (thread_p, lookup, &list_val)) == S_SUCCESS)
     {
-      t_res = eval_value_rel_cmp (thread_p, item, list_val, R_EQ, NULL, vd, compare);
-      if (t_res == V_TRUE || t_res == V_ERROR)
+      read_keys++;
+
+      cmp_res = eval_value_rel_cmp (thread_p, item, list_val, R_EQ, NULL, vd, compare);
+      if (cmp_res == V_TRUE || cmp_res == V_ERROR)
 	{
-	  res = t_res;
+	  res = cmp_res;
 	  break;
 	}
-      else if (t_res == V_UNKNOWN)
+      else if (cmp_res == V_UNKNOWN)
 	{
 	  res = V_UNKNOWN;
 	}
@@ -1084,6 +1100,20 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
 
   /* Step 4: on every way out of the loop: the page of the last tuple is unfixed between rows */
   hash_lookup_end (thread_p, lookup);
+
+  /* Step 5: the trace; the lookup's hash key found list values when it gave any */
+  if (on_trace)
+    {
+      HASH_LOOKUP_STATS *stats = &subquery->hash_lookup_info->stats;
+
+      hash_lookup_trace_end (&stats->elapsed_time, start_tick);
+      stats->read_rows++;
+      stats->read_keys += read_keys;
+      if (read_keys > 0)
+	{
+	  stats->qualified_rows++;
+	}
+    }
 
   if (qp_scan == S_ERROR)
     {
@@ -1118,7 +1148,7 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
  * eval_hash_lookup_prepare () - execute the uncorrelated list subquery of an IN or NOT IN term and build its hash
  *   return: error code
  *   thread_p(in): thread entry
- *   subquery(in): the subquery; hash_lookup_term is its term
+ *   subquery(in): an aptr subquery; only one a hash lookup term reads (hash_lookup_get_term ()) is executed
  *   vd(in): the value descriptor of the main block that evaluates the term
  *
  * Behavior:
@@ -1126,7 +1156,8 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
  *   - The hash hash_lookup_get () gives is left unused: the hash is the subquery's, and the lookups get it themselves.
  *
  * Steps:
- *   Step 1: leave a term that looks nothing up by equality, or a correlated subquery.
+ *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, or a correlated
+ *           subquery.
  *   Step 2: execute the subquery.
  *   Step 3: leave an empty list, or one eval_is_hash_lookup_candidate () refuses.
  *   Step 4: build the hash (hash_lookup_get ()).
@@ -1143,15 +1174,19 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_des
   EVAL_ELEMENTS elements;
   HASH_LOOKUP *lookup;
 
-  if (subquery == NULL || subquery->hash_lookup_term == NULL)
+  if (subquery == NULL)
     {
       assert_release_error (false);
       return er_errid ();
     }
 
-  et_alsm = subquery->hash_lookup_term;
+  /* Step 1: a hash lookup term; = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval) */
+  et_alsm = hash_lookup_get_term (subquery);
+  if (et_alsm == NULL)
+    {
+      return NO_ERROR;
+    }
 
-  /* Step 1: = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval) */
   if (et_alsm->eq_flag == F_ALL ? et_alsm->rel_op != R_NE : et_alsm->rel_op != R_EQ)
     {
       return NO_ERROR;

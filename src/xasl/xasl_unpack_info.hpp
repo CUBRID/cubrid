@@ -81,6 +81,11 @@ struct xasl_unpack_info
   /* CBRD-27817: the domains the compilation left to the values (stx_unpack_domain) and the first one's type */
   int n_undecided;
   int undecided_type;		/* DB_TYPE */
+
+  /* the XASL node being unpacked, which evaluates the terms it holds, and whether its scan filters are being unpacked:
+   * a hash lookup term registers with that node (stx_build_alsm_eval_term) */
+  struct xasl_node *hash_lookup_eval_xasl;
+  bool hash_lookup_eval_in_scan;
 };
 
 XASL_UNPACK_INFO *get_xasl_unpack_info_ptr (THREAD_ENTRY *thread_p);

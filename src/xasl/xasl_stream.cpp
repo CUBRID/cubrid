@@ -102,6 +102,11 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
   unpack_info->index_stream = false;
   unpack_info->n_undecided = 0;
   unpack_info->undecided_type = 0;
+
+  /* no node until stx_build_xasl_node (): a filter or function index stream registers no hash lookup term */
+  unpack_info->hash_lookup_eval_xasl = NULL;
+  unpack_info->hash_lookup_eval_in_scan = false;
+
 #if defined (SERVER_MODE)
   unpack_info->thrd = thread_p;
 #endif /* SERVER_MODE */

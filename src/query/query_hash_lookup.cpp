@@ -63,11 +63,11 @@ struct hash_lookup_table
   MHT_HLS_TABLE *hash_table;	/* NULL: the lookups read the list (a comparison or a value the table cannot take, or a
 				 * list too large for memory) */
   HASH_METHOD method;		/* HASH_METH_IN_MEM (the tuples) or HASH_METH_HYBRID (their positions) */
-  bool has_null;		/* the list holds a NULL */
+  bool has_null_key;		/* the list holds a NULL, a key the hash table leaves out */
 };
 
 /*
- * One subquery node's lookups of its list, owned by the node (xasl_node::hash_lookup) and in the global heap
+ * One subquery node's lookups of its list, owned by the node (hash_lookup_info::lookup) and allocated by malloc
  * (hash_lookup_create ()). The node's own table is freed with it; a PX scan worker's clone borrows the leader's table
  * until hash_lookup_unbind_clone.
  */
@@ -82,10 +82,6 @@ struct hash_lookup
   MHT_HLS_ENTRY *entry;		/* the entry of the tuple the last hash_lookup_next found */
   QFILE_TUPLE_RECORD tuple_record;	/* that tuple */
   DB_VALUE value;		/* that tuple's list value */
-
-  HASH_LOOKUP_STATS stats;	/* kept until the subquery's XASL is cleared, past hash_lookup_release */
-  TSC_TICKS start_tick;		/* the start of the lookup hash_lookup_start started, while traced */
-  bool on_trace;		/* the lookup is timed: hash_lookup_end adds its time */
 };
 
 /* the hash of a value: the comparisons and the values it takes */
@@ -95,12 +91,12 @@ static bool hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_V
 static bool hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key);
 
 /* a node's lookups and their table */
-static HASH_LOOKUP *hash_lookup_create (THREAD_ENTRY *thread_p);
-static int hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, QFILE_LIST_ID *list_id,
+static HASH_LOOKUP *hash_lookup_create ();
+static int hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
 				     const DOMAIN_COMPARE *compare);
 static int hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_ID *list_id,
 			      const DOMAIN_COMPARE *compare, HASH_METHOD method);
-static void hash_lookup_destroy_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table);
+static void hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table);
 
 /*
  * hash_lookup_type () - whether hash_lookup_key () hashes the values of a type as their comparison compares them
@@ -329,25 +325,21 @@ hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key)
 /*
  * hash_lookup_create () - create a node's lookups with no table yet
  *   return: the hash lookup, or NULL with an error set
- *   thread_p(in): thread entry
  *
  * Reason:
- *   The hash lookup, its table and its scan of the list are in the global heap, not in the thread's private heap: a
- *   parallel aptr worker may build them for a subquery whose XASL another thread clears, and a block of a thread's
- *   private heap is freed only by that thread.
+ *   The hash lookup, its table and its scan of the list are not in the thread's private heap: a parallel aptr worker
+ *   may build them for a subquery whose XASL another thread clears, and a block of a thread's private heap is freed
+ *   only by that thread. The table's hash table is allocated by malloc too (mht_create_hls ()).
  */
 static HASH_LOOKUP *
-hash_lookup_create (THREAD_ENTRY *thread_p)
+hash_lookup_create ()
 {
-  HL_HEAPID save_heap_id;
   HASH_LOOKUP *lookup;
 
-  save_heap_id = db_change_private_heap (thread_p, 0);
-  lookup = (HASH_LOOKUP *) db_private_alloc (thread_p, sizeof (HASH_LOOKUP));
-  (void) db_change_private_heap (thread_p, save_heap_id);
+  lookup = (HASH_LOOKUP *) malloc (sizeof (HASH_LOOKUP));
   if (lookup == NULL)
     {
-      ASSERT_ERROR ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HASH_LOOKUP));
       return NULL;
     }
 
@@ -361,7 +353,8 @@ hash_lookup_create (THREAD_ENTRY *thread_p)
  * hash_lookup_create_table () - make the node's table over its list for a comparison
  *   return: error code
  *   thread_p(in): thread entry
- *   lookup(in/out): the node's hash lookup, which gets the table
+ *   info(in/out): the node's hash lookup info: its hash lookup gets the table, and a traced query counts the build in
+ *		    its stats
  *   list_id(in): the subquery's list
  *   compare(in): the comparison of the lookup that makes the table
  *
@@ -372,10 +365,10 @@ hash_lookup_create (THREAD_ENTRY *thread_p)
  *     error.
  *
  * Steps:
- *   Step 1: allocate the table in the global heap, with no hash table.
+ *   Step 1: allocate the table, with no hash table.
  *   Step 2: build the hash table for a list that fits in memory and a comparison hash_lookup_comparable () takes.
  *   Step 3: give the table to the hash lookup; a build that failed reads the list too.
- *   Step 4: count the build for the trace.
+ *   Step 4: record the table's method for a traced query.
  *
  * Reason:
  *   - A hash file costs more to build than reading the list for a few lookups.
@@ -383,30 +376,27 @@ hash_lookup_create (THREAD_ENTRY *thread_p)
  *     the list without building again.
  */
 static int
-hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, QFILE_LIST_ID *list_id,
+hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
 			  const DOMAIN_COMPARE *compare)
 {
   const HASH_METHOD method =
 	  qdata_hash_scan_method (list_id, (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE));
-  HL_HEAPID save_heap_id;
   HASH_LOOKUP_TABLE *table;
-  TSC_TICKS start_tick, end_tick;
-  TSCTIMEVAL tv_diff;
-  bool on_trace;
   int error = NO_ERROR;
 
-  assert (lookup != NULL && lookup->table == NULL);
+  assert (info != NULL && info->lookup != NULL && info->lookup->table == NULL);
   assert (list_id != NULL);
   assert (compare != NULL);
 
-  /* Step 1: the table, in the global heap with its hash lookup (hash_lookup_create ()) */
-  save_heap_id = db_change_private_heap (thread_p, 0);
-  table = (HASH_LOOKUP_TABLE *) db_private_alloc (thread_p, sizeof (HASH_LOOKUP_TABLE));
-  (void) db_change_private_heap (thread_p, save_heap_id);
+  const bool on_trace = thread_is_on_trace (thread_p);
+  TSC_TICKS start_tick = { 0 };
+
+  /* Step 1: the table, allocated by malloc as its hash lookup is (hash_lookup_create ()) */
+  table = (HASH_LOOKUP_TABLE *) malloc (sizeof (HASH_LOOKUP_TABLE));
   if (table == NULL)
     {
-      ASSERT_ERROR ();
-      return er_errid ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HASH_LOOKUP_TABLE));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
   /* no hash table */
@@ -415,24 +405,21 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, QFILE_LIS
   /* Step 2: the hash table */
   if ((method == HASH_METH_IN_MEM || method == HASH_METH_HYBRID) && hash_lookup_comparable (compare))
     {
-      on_trace = thread_is_on_trace (thread_p);
       if (on_trace)
 	{
-	  tsc_getticks (&start_tick);
+	  hash_lookup_trace_start (&start_tick);
 	}
 
       error = hash_lookup_build (thread_p, table, list_id, compare, method);
 
       if (on_trace)
 	{
-	  tsc_getticks (&end_tick);
-	  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
-	  TSC_ADD_TIMEVAL (lookup->stats.build_time, tv_diff);
+	  hash_lookup_trace_end (&info->stats.build_time, start_tick);
 	}
     }
 
   /* Step 3: the hash lookup's table */
-  lookup->table = table;
+  info->lookup->table = table;
 
   if (error != NO_ERROR)
     {
@@ -446,10 +433,9 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, QFILE_LIS
     }
 
   /* Step 4: the trace */
-  if (table->hash_table != NULL)
+  if (table->hash_table != NULL && on_trace)
     {
-      lookup->stats.builds++;
-      lookup->stats.method = method;
+      info->stats.hash_method = method;
     }
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
@@ -467,7 +453,7 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, QFILE_LIS
  *
  * Behavior:
  *   - IN_MEM keeps a copy of each tuple, HYBRID its position.
- *   - The list's NULLs are not in the hash table; has_null records them.
+ *   - The list's NULLs are not in the hash table; has_null_key records them.
  *   - The table keeps no hash table when a value has no hash or the build fails.
  *
  * Steps:
@@ -520,7 +506,7 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
 	}
       if (is_null)
 	{
-	  table->has_null = true;
+	  table->has_null_key = true;
 	  continue;
 	}
 
@@ -571,11 +557,10 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
 
 /*
  * hash_lookup_destroy_table () - free a table hash_lookup_create_table () made
- *   thread_p(in): thread entry
- *   table(in): the table, in the global heap the caller switched to
+ *   table(in): the table
  */
 static void
-hash_lookup_destroy_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table)
+hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
 {
   assert (table != NULL);
 
@@ -583,7 +568,7 @@ hash_lookup_destroy_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table)
     {
       mht_destroy_hls (table->hash_table);
     }
-  db_private_free (thread_p, table);
+  free_and_init (table);
 }
 
 /*
@@ -608,6 +593,7 @@ int
 hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *list_id,
 		 const DOMAIN_COMPARE *compare, HASH_LOOKUP **lookup)
 {
+  HASH_LOOKUP_INFO *info;
   HASH_LOOKUP *subquery_lookup;
   HL_HEAPID save_heap_id;
   int error;
@@ -620,22 +606,30 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
 
   *lookup = NULL;
 
-  /* Step 1: the hash lookup */
-  if (subquery->hash_lookup == NULL)
+  info = subquery->hash_lookup_info;
+  if (info == NULL)
     {
-      subquery->hash_lookup = hash_lookup_create (thread_p);
-      if (subquery->hash_lookup == NULL)
+      /* the unpack makes one with the subquery's term (stx_build_alsm_eval_term ()) */
+      assert (false);
+      return NO_ERROR;
+    }
+
+  /* Step 1: the hash lookup */
+  if (info->lookup == NULL)
+    {
+      info->lookup = hash_lookup_create ();
+      if (info->lookup == NULL)
 	{
 	  ASSERT_ERROR ();
 	  return er_errid ();
 	}
     }
-  subquery_lookup = subquery->hash_lookup;
+  subquery_lookup = info->lookup;
 
   /* Step 2: the table */
   if (subquery_lookup->table == NULL)
     {
-      error = hash_lookup_create_table (thread_p, subquery_lookup, list_id, compare);
+      error = hash_lookup_create_table (thread_p, info, list_id, compare);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -647,8 +641,8 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
       return NO_ERROR;
     }
 
-  /* Step 3: the scan, once per hash lookup and in the global heap with it: it stays open for the execution's lookups,
-   * and hash_lookup_release () closes it */
+  /* Step 3: the scan, once per hash lookup and in the global heap, not the thread's private heap, as its hash lookup
+   * is (hash_lookup_create ()): it stays open for the execution's lookups, and hash_lookup_destroy () closes it */
   if (!subquery_lookup->scan_open)
     {
       save_heap_id = db_change_private_heap (thread_p, 0);
@@ -677,55 +671,31 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
 /*
  * hash_lookup_start () - start the list values of an item's hash (hash_lookup_next ())
  *   return: false if the item has no hash in the type its comparison compares it in: the caller reads the list
- *   thread_p(in): thread entry
  *   lookup(in/out): the hash lookup
  *   compare(in): the lookup's comparison, which compares the item with the list values hash_lookup_next () gives
  *   item(in): the row's item
+ *   has_null_key(out): whether the list holds a NULL: a lookup that finds no equal value is UNKNOWN, not FALSE
  */
 bool
-hash_lookup_start (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, const DOMAIN_COMPARE *compare, const DB_VALUE *item)
+hash_lookup_start (HASH_LOOKUP *lookup, const DOMAIN_COMPARE *compare, const DB_VALUE *item, bool *has_null_key)
 {
-  if (lookup == NULL || lookup->table == NULL || lookup->table->hash_table == NULL || compare == NULL || item == NULL)
+  if (lookup == NULL || lookup->table == NULL || lookup->table->hash_table == NULL || compare == NULL || item == NULL
+      || has_null_key == NULL)
     {
       /* the caller reads the list */
       assert (false);
       return false;
     }
 
-  /* the time of a lookup runs from its hash key to hash_lookup_end, the comparisons of its list values included */
-  lookup->on_trace = thread_is_on_trace (thread_p);
-  if (lookup->on_trace)
-    {
-      tsc_getticks (&lookup->start_tick);
-    }
-
   if (!hash_lookup_key (compare, 0, item, &lookup->hash_key))
     {
       /* the caller reads the list: no hash_lookup_end follows */
-      lookup->on_trace = false;
       return false;
     }
 
+  *has_null_key = lookup->table->has_null_key;
   qfile_slot_reset (&lookup->tuple_record);
-  lookup->stats.read_rows++;
   return true;
-}
-
-/*
- * hash_lookup_has_null () - whether the list holds a NULL
- *   return: true if it does: a lookup that finds no equal value is UNKNOWN, not FALSE
- *   lookup(in): the hash lookup
- */
-bool
-hash_lookup_has_null (const HASH_LOOKUP *lookup)
-{
-  if (lookup == NULL || lookup->table == NULL)
-    {
-      assert (false);
-      return false;
-    }
-
-  return lookup->table->has_null;
 }
 
 /*
@@ -760,10 +730,6 @@ hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value)
   if (lookup->tuple_record.tpl == NULL)
     {
       entry = mht_get_hls (table->hash_table, &lookup->hash_key, &lookup->entry);
-      if (entry != NULL)
-	{
-	  lookup->stats.found_rows++;
-	}
     }
   else
     {
@@ -805,7 +771,6 @@ hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value)
   /* the list's NULLs are not in the table */
   assert (!is_null);
 
-  lookup->stats.read_keys++;
   *value = &lookup->value;
   return S_SUCCESS;
 }
@@ -822,9 +787,6 @@ hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value)
 void
 hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
 {
-  TSC_TICKS end_tick;
-  TSCTIMEVAL tv_diff;
-
   if (lookup == NULL)
     {
       assert (false);
@@ -846,14 +808,6 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
     }
 
   pr_clear_value (&lookup->value);
-
-  if (lookup->on_trace)
-    {
-      tsc_getticks (&end_tick);
-      tsc_elapsed_time_usec (&tv_diff, end_tick, lookup->start_tick);
-      TSC_ADD_TIMEVAL (lookup->stats.lookup_time, tv_diff);
-      lookup->on_trace = false;
-    }
 }
 
 /*
@@ -870,28 +824,40 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
 int
 hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader)
 {
+  HASH_LOOKUP_INFO *clone_info;
+  const HASH_LOOKUP *leader_lookup;
+
   if (clone == NULL || leader == NULL)
     {
       assert_release_error (false);
       return er_errid ();
     }
 
-  assert (clone->hash_lookup == NULL);
-
-  if (leader->hash_lookup == NULL)
+  leader_lookup = (leader->hash_lookup_info != NULL) ? leader->hash_lookup_info->lookup : NULL;
+  if (leader_lookup == NULL)
     {
       return NO_ERROR;
     }
 
-  clone->hash_lookup = hash_lookup_create (thread_p);
-  if (clone->hash_lookup == NULL)
+  /* the clone's unpack made it with the clone's term, the same term as the leader's (stx_build_alsm_eval_term ()) */
+  clone_info = clone->hash_lookup_info;
+  if (clone_info == NULL)
+    {
+      assert_release_error (false);
+      return er_errid ();
+    }
+
+  assert (clone_info->lookup == NULL);
+
+  clone_info->lookup = hash_lookup_create ();
+  if (clone_info->lookup == NULL)
     {
       ASSERT_ERROR ();
       return er_errid ();
     }
 
-  assert (leader->hash_lookup->table != NULL);
-  clone->hash_lookup->table = leader->hash_lookup->table;
+  assert (leader_lookup->table != NULL);
+  clone_info->lookup->table = leader_lookup->table;
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return NO_ERROR;
@@ -911,100 +877,84 @@ hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_nod
 void
 hash_lookup_unbind_clone (xasl_node *clone)
 {
-  if (clone != NULL && clone->hash_lookup != NULL)
+  if (clone != NULL && clone->hash_lookup_info != NULL && clone->hash_lookup_info->lookup != NULL)
     {
-      clone->hash_lookup->table = NULL;
+      clone->hash_lookup_info->lookup->table = NULL;
     }
-}
-
-/*
- * hash_lookup_release () - free what the subquery node's hash lookup holds, and keep the hash lookup with its stats
- *   for the trace
- *   thread_p(in): thread entry
- *   subquery(in/out): the subquery node; NULL, or one with no hash lookup, is left as it is
- *
- * Reason:
- *   It is called before the subquery's list is cleared (qexec_clear_xasl (), qexec_clear_xasl_for_parallel_aptr ()):
- *   the table must not outlive the list, which a later execution fills again.
- */
-void
-hash_lookup_release (THREAD_ENTRY *thread_p, xasl_node *subquery)
-{
-  HASH_LOOKUP *lookup;
-  HL_HEAPID save_heap_id;
-
-  if (subquery == NULL || subquery->hash_lookup == NULL)
-    {
-      return;
-    }
-
-  lookup = subquery->hash_lookup;
-
-  /* the global heap the hash lookup is in (hash_lookup_create ()) */
-  save_heap_id = db_change_private_heap (thread_p, 0);
-
-  if (lookup->scan_open)
-    {
-      qfile_close_scan (thread_p, &lookup->list_scan);
-      lookup->scan_open = false;
-    }
-
-  if (lookup->table != NULL)
-    {
-      hash_lookup_destroy_table (thread_p, lookup->table);
-      lookup->table = NULL;
-    }
-
-  (void) db_change_private_heap (thread_p, save_heap_id);
 }
 
 /*
  * hash_lookup_destroy () - free the subquery node's hash lookup with what it holds
  *   thread_p(in): thread entry
  *   subquery(in/out): the subquery node, which has no hash lookup after; NULL, or one with none, is left as it is
+ *
+ * Reason:
+ *   It is called before the subquery's list is cleared (qexec_clear_xasl (), qexec_clear_xasl_for_parallel_aptr ()):
+ *   the table must not outlive the list, which a later execution fills again.
  */
 void
 hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery)
 {
+  HASH_LOOKUP *lookup;
   HL_HEAPID save_heap_id;
 
-  if (subquery == NULL || subquery->hash_lookup == NULL)
+  if (subquery == NULL || subquery->hash_lookup_info == NULL || subquery->hash_lookup_info->lookup == NULL)
     {
       return;
     }
 
-  hash_lookup_release (thread_p, subquery);
+  lookup = subquery->hash_lookup_info->lookup;
 
-  /* the global heap the hash lookup is in (hash_lookup_create ()) */
-  save_heap_id = db_change_private_heap (thread_p, 0);
-  db_private_free_and_init (thread_p, subquery->hash_lookup);
-  (void) db_change_private_heap (thread_p, save_heap_id);
+  if (lookup->scan_open)
+    {
+      /* the global heap the scan was opened in (hash_lookup_get ()) */
+      save_heap_id = db_change_private_heap (thread_p, 0);
+      qfile_close_scan (thread_p, &lookup->list_scan);
+      (void) db_change_private_heap (thread_p, save_heap_id);
+    }
+
+  if (lookup->table != NULL)
+    {
+      hash_lookup_destroy_table (lookup->table);
+    }
+
+  free_and_init (subquery->hash_lookup_info->lookup);
 }
 
 /*
- * hash_lookup_get_stats () - get the hash's stats for the trace
- *   return: the stats
- *   lookup(in): the hash lookup
+ * hash_lookup_trace_start () - start timing a build or a lookup for the trace
+ *   start_tick(out): the start
  */
-const HASH_LOOKUP_STATS *
-hash_lookup_get_stats (const HASH_LOOKUP *lookup)
+void
+hash_lookup_trace_start (TSC_TICKS *start_tick)
 {
-  if (lookup == NULL)
-    {
-      assert (false);
-      return NULL;
-    }
+  assert (start_tick != NULL);
 
-  return &lookup->stats;
+  tsc_getticks (start_tick);
+}
+
+/*
+ * hash_lookup_trace_end () - add the time since hash_lookup_trace_start () to a stat
+ *   time(in/out): the stat
+ *   start_tick(in): the start hash_lookup_trace_start () took
+ */
+void
+hash_lookup_trace_end (TSCTIMEVAL *time, TSC_TICKS start_tick)
+{
+  TSC_TICKS end_tick;
+  TSCTIMEVAL tv_diff;
+
+  assert (time != NULL);
+
+  tsc_getticks (&end_tick);
+  tsc_elapsed_time_usec (&tv_diff, end_tick, start_tick);
+  TSC_ADD_TIMEVAL (*time, tv_diff);
 }
 
 /*
  * hash_lookup_merge_stats () - merge the stats of a PX scan worker's clone of a subquery into the leader's node
  *   leader(in/out): the leader's node (xasl_merge_stats ())
  *   clone(in): the clone
- *
- * Behavior:
- *   The leader's node gets a hash for the stats if it has none. Failing to make one loses only the trace's stats.
  */
 void
 hash_lookup_merge_stats (xasl_node *leader, const xasl_node *clone)
@@ -1018,43 +968,45 @@ hash_lookup_merge_stats (xasl_node *leader, const xasl_node *clone)
       return;
     }
 
-  if (clone->hash_lookup == NULL || clone->hash_lookup->stats.builds + clone->hash_lookup->stats.read_rows == 0)
+  if (clone->hash_lookup_info == NULL)
     {
       return;
     }
 
-  if (leader->hash_lookup == NULL)
+  clone_stats = &clone->hash_lookup_info->stats;
+  if (clone_stats->hash_method == HASH_METH_NOT_USE && clone_stats->read_rows == 0)
     {
-      leader->hash_lookup = hash_lookup_create (thread_get_thread_entry_info ());
-      if (leader->hash_lookup == NULL)
-	{
-	  /* only the trace's stats are lost: the merge has no caller to return an error to */
-	  er_clear ();
-	  return;
-	}
+      return;
     }
 
-  clone_stats = &clone->hash_lookup->stats;
-  leader_stats = &leader->hash_lookup->stats;
+  if (leader->hash_lookup_info == NULL)
+    {
+      /* the leader's unpack made it with the same term as the clone's (stx_build_alsm_eval_term ()) */
+      assert (false);
+      return;
+    }
+
+  leader_stats = &leader->hash_lookup_info->stats;
 
   /* the workers' lookup times as a parallel hash join's probe times: their range, while the counts add up */
-  if (leader_stats->workers == 0 || timercmp (&clone_stats->lookup_time, &leader_stats->lookup_time_min, <))
+  if (leader_stats->num_parallel_threads == 0
+      || timercmp (&clone_stats->elapsed_time, &leader_stats->elapsed_time_min, <))
     {
-      leader_stats->lookup_time_min = clone_stats->lookup_time;
+      leader_stats->elapsed_time_min = clone_stats->elapsed_time;
     }
-  if (leader_stats->workers == 0 || timercmp (&clone_stats->lookup_time, &leader_stats->lookup_time_max, >))
+  if (leader_stats->num_parallel_threads == 0
+      || timercmp (&clone_stats->elapsed_time, &leader_stats->elapsed_time_max, >))
     {
-      leader_stats->lookup_time_max = clone_stats->lookup_time;
+      leader_stats->elapsed_time_max = clone_stats->elapsed_time;
     }
-  leader_stats->workers++;
+  leader_stats->num_parallel_threads++;
 
   TSC_ADD_TIMEVAL (leader_stats->build_time, clone_stats->build_time);
-  leader_stats->builds += clone_stats->builds;
   leader_stats->read_rows += clone_stats->read_rows;
   leader_stats->read_keys += clone_stats->read_keys;
-  leader_stats->found_rows += clone_stats->found_rows;
-  if (clone_stats->builds > 0)
+  leader_stats->qualified_rows += clone_stats->qualified_rows;
+  if (clone_stats->hash_method != HASH_METH_NOT_USE)
     {
-      leader_stats->method = clone_stats->method;
+      leader_stats->hash_method = clone_stats->hash_method;
     }
 }

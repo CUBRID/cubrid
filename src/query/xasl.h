@@ -174,6 +174,7 @@ typedef struct groupby_stat GROUPBY_STATS;
 typedef struct orderby_stat ORDERBY_STATS;
 typedef struct xasl_stat XASL_STATS;
 typedef struct func_stat FUNC_STATS;
+typedef struct hash_lookup_info HASH_LOOKUP_INFO;
 
 typedef struct topn_tuple TOPN_TUPLE;
 typedef struct topn_tuples TOPN_TUPLES;
@@ -1476,10 +1477,8 @@ struct xasl_node
 				 * filter on the node (the row loop, the page batch, a worker's clone), merged like them */
   HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
 				 * hjoin_prehash_arm ()), or NULL */
-  struct hash_lookup *hash_lookup;	/* the hash over this subquery's list for its IN lookups (query_hash_lookup.cpp) */
-  ALSM_EVAL_TERM *hash_lookup_term;	/* the ALL/SOME term that reads this list subquery, set as the term is
-					 * unpacked: a PX scan executes the subquery and builds its hash before its
-					 * workers start (eval_hash_lookup_prepare) */
+  HASH_LOOKUP_INFO *hash_lookup_info;	/* NULL unless the node is a hash lookup term's subquery or evaluates such a
+					 * term */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

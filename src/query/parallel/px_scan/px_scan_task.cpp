@@ -1431,7 +1431,8 @@ namespace parallel_scan
 	     clone_subquery = clone_subquery->next)
 	  {
 	    /* Step 1: a subquery of an IN or NOT IN term that the leader executed */
-	    if (clone_subquery->hash_lookup_term == nullptr)
+	    const ALSM_EVAL_TERM *term = hash_lookup_get_term (clone_subquery);
+	    if (term == nullptr)
 	      {
 		continue;
 	      }
@@ -1445,7 +1446,7 @@ namespace parallel_scan
 	      }
 
 	    /* Step 2: the leader's table */
-	    QFILE_SORTED_LIST_ID *term_list = clone_subquery->hash_lookup_term->elemset->value.srlist_id;
+	    QFILE_SORTED_LIST_ID *term_list = term->elemset->value.srlist_id;
 	    /* the term reads the subquery's own list (pt_make_regu_subquery), which unbind_lookup_lists gives back */
 	    assert (term_list->list_id == clone_subquery->list_id);
 
@@ -1483,12 +1484,13 @@ namespace parallel_scan
 	for (xasl_node *clone_subquery = clone_node->aptr_list; clone_subquery != nullptr;
 	     clone_subquery = clone_subquery->next)
 	  {
-	    if (clone_subquery->hash_lookup_term == nullptr)
+	    const ALSM_EVAL_TERM *term = hash_lookup_get_term (clone_subquery);
+	    if (term == nullptr)
 	      {
 		continue;
 	      }
 
-	    QFILE_SORTED_LIST_ID *term_list = clone_subquery->hash_lookup_term->elemset->value.srlist_id;
+	    QFILE_SORTED_LIST_ID *term_list = term->elemset->value.srlist_id;
 	    if (term_list->list_id == clone_subquery->list_id)
 	      {
 		/* not bound */

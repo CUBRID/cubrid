@@ -3318,6 +3318,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       memset (&xasl->groupby_stats, 0, sizeof (GROUPBY_STATS));
       memset (&xasl->xasl_stats, 0, sizeof (XASL_STATS));
       memset (&xasl->func_stats, 0, sizeof (FUNC_STATS));
+      hash_lookup_clear_stats (xasl);
     }
 
 
@@ -3370,9 +3371,8 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
       hjoin_prehash_release (thread_p, &xasl->proc.hashjoin.prehash);
     }
 
-  /* before qexec_clear_xasl_head () clears the list the hash is over, as qexec_clear_xasl () does. The hash stays with
-   * its stats for the trace, and qexec_clear_xasl () frees it */
-  hash_lookup_release (thread_p, xasl);
+  /* before qexec_clear_xasl_head () clears the list the hash is over, as qexec_clear_xasl () does */
+  hash_lookup_destroy (thread_p, xasl);
 
   qexec_clear_xasl_head (thread_p, xasl);
 

@@ -152,10 +152,6 @@ extern DB_LOGICAL eval_key_filter (THREAD_ENTRY * thread_p, DB_VALUE * value, in
 				   FILTER_INFO * filter);
 extern DB_LOGICAL update_logical_result (THREAD_ENTRY * thread_p, DB_LOGICAL ev_res, int *qualification);
 
-/* An uncorrelated list subquery's IN or NOT IN term: the subquery executed and its hash built (query_hash_lookup.cpp)
- * before a PX scan starts its workers. */
-extern int eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, xasl_node * subquery, val_descr * vd);
-
 struct DOMAIN_COMPARE;
 /* A comparison of two values unpack decided outside a predicate term: FIELD, NULLIF, LEAST and GREATEST, LIMIT's row
  * count, a merge join's column, a PX instnum limit's rounding. */
@@ -163,5 +159,9 @@ extern DB_VALUE_COMPARE_RESULT eval_compare_values_resolved (THREAD_ENTRY * thre
 							     const val_descr * vd, const DB_VALUE * value1,
 							     const DB_VALUE * value2, int total_order,
 							     bool * can_compare);
+
+/* An uncorrelated list subquery's IN or NOT IN term: the subquery executed and its hash built (query_hash_lookup.cpp)
+ * before a PX scan starts its workers. */
+extern int eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, xasl_node * subquery, val_descr * vd);
 
 #endif /* _QUERY_EVALUATOR_H_ */

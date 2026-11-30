@@ -1856,8 +1856,7 @@ namespace parallel_scan
 	  {
 	    for (XASL_NODE *subquery = node->aptr_list; subquery != nullptr; subquery = subquery->next)
 	      {
-		if (subquery->hash_lookup_term != nullptr
-		    && eval_hash_lookup_prepare (m_thread_p, subquery, m_orig_vd) != NO_ERROR)
+		if (eval_hash_lookup_prepare (m_thread_p, subquery, m_orig_vd) != NO_ERROR)
 		  {
 		    return S_ERROR;
 		  }
