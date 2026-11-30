@@ -679,6 +679,7 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 	    }
 
 	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
+	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
 	}
     }
 
@@ -724,7 +725,8 @@ pt_has_modified_fk_reduced_class (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *
  *   classes(in/out): PT_NAME list
- *   refetch_decached(in): true = fetch a decached class again and compare its CHN, false = take it as modified
+ *   refetch_decached(in): true = fetch a decached class again and compare its CHN unless a rollback that may
+ *                         have undone a schema change happened since it was recorded, false = take it as modified
  */
 static DB_CLASS_MODIFICATION_STATUS
 pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
@@ -749,6 +751,12 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 	  return DB_CLASS_MODIFIED;
 	}
 
+      if (refetch_decached && class_->info.name.chn_schema_undo_epoch != tran_get_schema_undo_epoch ())
+	{
+	  /* the CHN may be one of a schema change that was rolled back, and a later change can reach it again */
+	  return DB_CLASS_MODIFIED;
+	}
+
       error = au_fetch_class_force (clsmop, &sm_class, AU_FETCH_READ);
       if (error != NO_ERROR)
 	{
@@ -768,6 +776,7 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
       if (class_->info.name.db_object_chn == NULL_CHN)
 	{
 	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
+	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
 	}
       else if (class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
 	{
