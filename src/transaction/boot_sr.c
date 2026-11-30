@@ -1623,6 +1623,11 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     {
       db_npages = (DKNPAGES) (prm_get_bigint_value (PRM_ID_DB_VOLUME_SIZE) / db_desired_pagesize);
     }
+  /* createdb already applies this floor to a size it passes, so it changes only db_volume_size taken above */
+  if (db_npages > 0 && disk_sectors_to_extend_npages (db_npages) < DISK_MIN_FIRST_VOLUME_SECTS)
+    {
+      db_npages = DISK_SECTS_NPAGES (DISK_MIN_FIRST_VOLUME_SECTS);
+    }
 
   if (log_npages <= 0)
     {
@@ -2730,6 +2735,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+#if defined (SERVER_MODE) && defined (CCI_XA)
+  /* Hand the DBLink 2PC decisions left in _db_global_tran to the daemon.  This must run on every start,
+   * not only after crash recovery: rows survive a normal shutdown while a participant is unreachable
+   * (dblink_2pc_daemon_stop () drops the queue), and an SA_MODE restart can perform crash recovery
+   * without replaying them.  Either way the next server start is a normal one and never enters
+   * log_recovery (), so the participants would stay in doubt and keep holding their locks. */
+  dblink_2pc_daemon_recovery_with_thread (thread_p);
+  logtb_set_to_system_tran_index (thread_p);
+#endif /* SERVER_MODE && CCI_XA */
+
   cfg_free_directory (dir);
 
   if (print_restart)
@@ -3450,6 +3465,10 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	  return NO_ERROR;
 	}
 #endif /* SERVER_MODE */
+
+      /* no thread of the client is left to close a parallel section: one still open is leaked, and must not defer
+       * the abort below (lock_group_defer_abort ()) */
+      lock_group_clear (tran_index);
 
       /*
        * If the transaction is active only abort it.

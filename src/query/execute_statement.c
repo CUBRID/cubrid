@@ -143,6 +143,7 @@
 
 static void do_set_trace_to_query_flag (QUERY_FLAG * query_flag);
 static void do_send_plan_trace_to_session (PARSER_CONTEXT * parser);
+static void do_clear_odku_constants (ODKU_INFO * odku);
 static int do_set_lock_timeout_hint (PT_HINT_ENUM hint, PT_NODE * hint_arg);
 static int do_vacuum (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_checks (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** class_,
@@ -396,7 +397,6 @@ auto_increment_cache_fits_range (DB_VALUE * inc_val, DB_VALUE * min_val, DB_VALU
     {
       goto end;
     }
-  FLOAT_TO_FIXED_NUMERIC (&range_val);
 
   /* ABS (cached_num * inc_val) <= range_val */
   db_make_int (&cached_num_int_val, cached_num);
@@ -420,7 +420,6 @@ auto_increment_cache_fits_range (DB_VALUE * inc_val, DB_VALUE * min_val, DB_VALU
     {
       goto end;
     }
-  FLOAT_TO_FIXED_NUMERIC (&tmp_val);
 
   error = db_abs_dbval (&abs_cached_range_val, &tmp_val);
   if (error != NO_ERROR)
@@ -1108,6 +1107,10 @@ do_update_auto_increment_serial_on_rename (MOP serial_obj, const char *class_nam
    * then refetch it from server again.
    */
   assert (WS_ISDIRTY (serial_object) == false);
+
+  /* before the row takes its new name: a write-back replicates at once, ahead of this DDL, keyed by the name this
+   * transaction sees, and the standby has only the committed one */
+  (void) serial_decache (ws_oid (serial_object));
 
   ws_decache (serial_object);
   /* no need to get last version for serial - actually, the purpose is AU_FETCH_WRITE, so fetch type is not relevant;
@@ -1820,10 +1823,10 @@ do_create_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
    * 1. user input
    * 2. start_val
    * 3. 1
-   * 4. -e36
+   * 4. negative_e38 (DB_SERIAL_MIN)
    * min_val_msgid is the proper message id. it's for error message generation
    * when min_val violates some invariants.
-   * if min_val is 1 or -e36, min_val_msgid is set to 0 (default value) because
+   * if min_val is 1 or negative_e38, min_val_msgid is set to 0 (default value) because
    *  constants can't be the reason which violate invariants.
    * if min_val is from user input, min_val_msgid is set to
    * MSGCAT_SEMANTIC_SERIAL_MIN_VAL_INVALID.
@@ -2074,7 +2077,6 @@ do_create_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  goto end;
 	}
-      FLOAT_TO_FIXED_NUMERIC (&tmp_val);
 
       error = db_abs_dbval (&abs_cached_range_val, &tmp_val);
       if (error != NO_ERROR)
@@ -3121,7 +3123,6 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  goto end;
 	}
-      FLOAT_TO_FIXED_NUMERIC (&tmp_val);
 
       error = db_abs_dbval (&abs_cached_range_val, &tmp_val);
       if (error != NO_ERROR)
@@ -4043,6 +4044,96 @@ stop_walk:
   return stmt;
 }
 
+/*
+ * do_check_result_cache_unsafe_expr () - find an expression whose value changes from one execution to another
+ *   return: node
+ *   arg (out): bool, set false when one is found
+ *
+ * Note: the list is the one of the parser (parser_cannot_cache in csql_grammar.y). A stored function makes the
+ *       statement cannot_prepare, which does not use the result cache either.
+ */
+static PT_NODE *
+do_check_result_cache_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *safe = (bool *) arg;
+
+  if (node->node_type == PT_METHOD_CALL)
+    {
+      *safe = false;
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_SYS_TIME:
+	case PT_CURRENT_TIME:
+	case PT_SYS_DATE:
+	case PT_CURRENT_DATE:
+	case PT_SYS_DATETIME:
+	case PT_CURRENT_DATETIME:
+	case PT_SYS_TIMESTAMP:
+	case PT_CURRENT_TIMESTAMP:
+	case PT_UTC_TIME:
+	case PT_UTC_DATE:
+	case PT_UNIX_TIMESTAMP:
+	case PT_TZ_OFFSET:
+	case PT_UTC_TIMESTAMP:
+	case PT_UUID:
+	case PT_SYS_GUID:
+	case PT_RAND:
+	case PT_RANDOM:
+	case PT_DRAND:
+	case PT_DRANDOM:
+	case PT_CURRENT_VALUE:
+	case PT_NEXT_VALUE:
+	case PT_CURRENT_VALUE_BY_OID:
+	case PT_CURRENT_USER:
+	case PT_LOCAL_TRANSACTION_ID:
+	case PT_ROW_COUNT:
+	case PT_LAST_INSERT_ID:
+	case PT_TRACE_STATS:
+	case PT_INCR:
+	case PT_DECR:
+	case PT_BLOB_FROM_FILE:
+	case PT_CLOB_FROM_FILE:
+	  *safe = false;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  if (!*safe)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * do_is_result_cache_safe () - whether the result of a query may be reused by a later execution
+ *   return: false when the query, its subqueries, derived tables, CTEs or the views merged into it call an expression
+ *           whose value changes from one execution to another
+ *   query (in): a query; its next list is not visited
+ *
+ * Note: the tree is the one about to be executed, after view translation and rewrites: a function that a view calls
+ *       but that a merge drops from the tree does not prevent the reuse.
+ */
+static bool
+do_is_result_cache_safe (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  bool safe = true;
+  PT_NODE *next;
+
+  next = query->next;
+  query->next = NULL;
+  (void) parser_walk_tree (parser, query, do_check_result_cache_unsafe_expr, &safe, NULL, NULL);
+  query->next = next;
+
+  return safe;
+}
+
 static PT_NODE *
 do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk)
 {
@@ -4089,6 +4180,14 @@ do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int
 
 	  if (stmt->info.query.flag.do_not_cache)
 	    {
+	      return stmt;
+	    }
+
+	  /* the parser marks the query calling such a function only, not the one including it */
+	  if (!do_is_result_cache_safe (parser, stmt))
+	    {
+	      stmt->info.query.flag.do_cache = 0;
+	      stmt->info.query.flag.do_not_cache = 1;
 	      return stmt;
 	    }
 	}
@@ -13020,6 +13119,8 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 		}
 	    }
+
+	  do_clear_odku_constants (contextp->xasl->proc.insert.odku);
 	}
       else
 	{
@@ -13121,6 +13222,8 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 	}
+
+      do_clear_odku_constants (xasl->proc.insert.odku);
     }
   else
     {
@@ -16369,6 +16472,15 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   contextp->sql_user_text = statement->sql_user_text;
   contextp->sql_user_text_len = statement->sql_user_text_len;
+
+  /* the parser marks the query calling such a function only, not a query including it or reading a view calling it */
+  if (statement->info.query.flag.do_cache && pt_is_allowed_result_cache ()
+      && !do_is_result_cache_safe (parser, statement))
+    {
+      statement->info.query.flag.reexecute = 1;
+      statement->info.query.flag.do_cache = 0;
+      statement->info.query.flag.do_not_cache = 1;
+    }
 
   /* click counter check */
   if (statement->flag.is_click_counter)
@@ -22606,6 +22718,30 @@ do_set_trace_to_query_flag (QUERY_FLAG * query_flag)
       && DETAILED_DUMP (prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL)))
     {
       *query_flag |= XASL_TRACE_PLAN_DETAIL;
+    }
+}
+
+/*
+ * do_clear_odku_constants () - clear the constants of the ON DUPLICATE KEY UPDATE assignments of an insert XASL
+ *   return: none
+ *   odku(in): the ON DUPLICATE KEY UPDATE info of the insert XASL, or NULL
+ */
+static void
+do_clear_odku_constants (ODKU_INFO * odku)
+{
+  int i;
+
+  if (odku == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < odku->num_assigns; i++)
+    {
+      if (odku->assignments[i].constant)
+	{
+	  pr_clear_value (odku->assignments[i].constant);
+	}
     }
 }
 

@@ -483,6 +483,47 @@ namespace memoize
     return true;
   }
 
+  /* The outer value an inner's index scan looks up first, when a null one makes the scan return no row before it
+   * reads the index or evaluates anything else: the one value of an equality on a one-column key, or the first
+   * column's value of a multi-column key (scan_regu_key_to_index_key (), scan_dbvals_to_midxkey ()). nullptr for
+   * any other inner: the inner of an outer join returns its null row, an index skip scan may look up a null first
+   * column, a list of keys evaluates them all, and a value that is computed (a subquery's, an expression's) is not
+   * known before the scan starts. */
+  static DB_VALUE *
+  null_ends_scan (xasl_node *xasl)
+  {
+    ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+    regu_variable_node *regu;
+
+    if (spec == nullptr || spec->next != nullptr || spec->type != TARGET_CLASS || spec->access != ACCESS_METHOD_INDEX
+	|| (spec->single_fetch != QPROC_NO_SINGLE_INNER && spec->single_fetch != QPROC_SINGLE_INNER)
+	|| spec->indexptr == nullptr || spec->indexptr->use_iss != 0 || spec->indexptr->key_info.key_cnt != 1)
+      {
+	return nullptr;
+      }
+
+    regu = spec->indexptr->key_info.key_ranges[0].key1;
+    if (regu == nullptr)
+      {
+	return nullptr;
+      }
+    if (regu->type == TYPE_FUNC && regu->value.funcp->ftype == F_MIDXKEY)
+      {
+	if (regu->value.funcp->operand == nullptr)
+	  {
+	    return nullptr;
+	  }
+	regu = &regu->value.funcp->operand->value;
+      }
+    else if (spec->indexptr->range_type != R_KEY)
+      {
+	/* a range evaluates its other bound before it finds the null one */
+	return nullptr;
+      }
+
+    return (regu->type == TYPE_CONSTANT && regu->xasl == nullptr) ? regu->value.dbvalptr : nullptr;
+  }
+
   storage *storage::new_storage (THREAD_ENTRY *thread_p, size_t max_storage_size, xasl_node *xasl, bool match_only)
   {
     VAL_LIST *val_list = xasl->val_list;
@@ -519,6 +560,7 @@ namespace memoize
       }
     storage_p = placement_new (storage_p, thread_p, max_storage_size, key_cnt, value_cnt, val_list, match_only);
     storage_p->init (key_ptr_src, key_domains);
+    storage_p->m_null_ends = null_ends_scan (xasl);
 
     return storage_p;
   }
@@ -548,6 +590,8 @@ namespace memoize
     , has_range (false)
     , key_changed (false)
     , current_key_joined (false)
+    , m_null_ends (nullptr)
+    , m_null_ended (false)
   {
     m_current_value_list.reserve (value_cnt);
     m_elapsed_time = {0, 0};
@@ -607,6 +651,22 @@ namespace memoize
 
   result_code storage::get ()
   {
+    if (key_changed && m_null_ends != nullptr && !disabled && DB_IS_NULL (m_null_ends))
+      {
+	if (m_null_ended)
+	  {
+	    /* the scan would find no row and read nothing: what the key the first such row stored answers, with no
+	     * key built or looked up. m_last_key stays the key before this one; nothing reads it until the next key,
+	     * since no row is put for this one. */
+	    key_changed = false;
+	    has_range = false;
+	    hit++;
+	    return result_code::ENDED;
+	  }
+	/* the first such row is looked up, scanned and stored as any key is */
+	m_null_ended = true;
+      }
+
     HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
     scope_exit restore_heap_id ([heap_id, this]()
     {
@@ -687,6 +747,83 @@ namespace memoize
       {
 	return result_code::NOT_FOUND;
       }
+  }
+
+  bool storage::has_key ()
+  {
+    if (disabled)
+      {
+	return false;
+      }
+    if (m_null_ended && DB_IS_NULL (m_null_ends))
+      {
+	/* get () answers this key with no row */
+	return true;
+      }
+
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    scope_exit restore_heap_id ([heap_id]()
+    {
+      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
+    });
+    key *k = get_key();
+    bool found = false;
+
+    if (k != nullptr)
+      {
+	found = m_key_value_map.find (k) != m_key_value_map.end ();
+	k->~key();
+	m_key_fixed_allocator.deallocate (k);
+      }
+
+    return found;
+  }
+
+  size_t storage::key_hash ()
+  {
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    scope_exit restore_heap_id ([heap_id]()
+    {
+      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
+    });
+    key *k = get_key();
+    size_t h = 0;
+
+    if (k != nullptr)
+      {
+	h = key::hash () (k);
+	k->~key();
+	m_key_fixed_allocator.deallocate (k);
+      }
+
+    return h;
+  }
+
+  bool storage::begin_key ()
+  {
+    HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), 0);
+    scope_exit restore_heap_id ([heap_id]()
+    {
+      db_change_private_heap (thread_get_thread_entry_info(), heap_id);
+    });
+    bool found = false;
+
+    if (m_last_key != nullptr)
+      {
+	m_last_key->~key();
+	m_key_fixed_allocator.deallocate (m_last_key);
+	m_current_value_list.clear();
+      }
+    m_last_key = get_key();
+    key_changed = false;
+    has_range = false;
+    current_key_joined = false;
+    if (m_last_key != nullptr)
+      {
+	found = m_key_value_map.find (m_last_key) != m_key_value_map.end ();
+      }
+
+    return found;
   }
 
   result_code storage::put()
@@ -772,13 +909,12 @@ namespace memoize
 
     size_t size = get_current_size ();
 
-    /* Until the storage holds 60% of its budget every key has cost one miss at most, so a low hit ratio says
-     * nothing yet: keys that repeat but have not come round again look like distinct keys. Judging after a fixed
-     * 1,000 probes turned memoize off whenever the keys outnumbered ~630 (CBRD-27487).
-     * Once inserts have stopped, every miss is judged whatever the size: taking out the partial key in
-     * stop_insert () can bring the storage back under 60%, and it must not then be kept unjudged. */
-    if ((insert_stopped || size > m_max_storage_size * MEMOIZE_HIT_RATIO_CHECK_SIZE)
-	&& ((double) hit) / (hit + miss) < MEMOIZE_HIT_RATIO_THRESHOLD)
+    /* While the storage has room every key has cost one miss at most, so a low hit ratio says nothing yet: keys
+     * that repeat but have not come round again look like distinct keys, whatever share of the budget they fill.
+     * Judging after a fixed 1,000 probes turned memoize off whenever the keys outnumbered ~630 (CBRD-27487), and
+     * judging at 60% of the budget turned it off for keys that come in turn (an outer scan in heap order) and
+     * fill between 60% and all of it (CBRD-28032). Once inserts have stopped, every miss is judged. */
+    if (insert_stopped && ((double) hit) / (hit + miss) < MEMOIZE_HIT_RATIO_THRESHOLD)
       {
 	disabled = true;
 	return false;
