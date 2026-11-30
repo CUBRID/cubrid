@@ -537,6 +537,9 @@ boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID *
   int n_atts_id = 0, force_count = 0, i;
   int error_code = NO_ERROR;
   bool attr_info_started = false;
+#if !defined (NDEBUG)
+  int sysop_level;
+#endif
 
   assert (hfid != NULL && class_oid != NULL && oid != NULL);
 
@@ -598,11 +601,16 @@ boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID *
     }
 
   log_sysop_start (thread_p);
+#if !defined (NDEBUG)
+  sysop_level = log_get_system_op_level (thread_p);
+#endif
   error_code =
     locator_attribute_info_force (thread_p, hfid, oid, &attr_info, atts_id, n_atts_id, LC_FLUSH_UPDATE,
 				  SINGLE_ROW_UPDATE, &upd_scancache, &force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
 				  DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL, UPDATE_INPLACE_CURRENT_MVCCID,
 				  &copy_recdes, LOCATOR_LOCK_AT_SELECT);
+  /* the update ends every system operation it starts, so the one of this row is still the innermost */
+  assert (log_get_system_op_level (thread_p) == sysop_level);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
