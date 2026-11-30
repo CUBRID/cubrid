@@ -4292,6 +4292,12 @@ pt_find_name_in_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
       assert (PT_SPEC_IS_CTE (spec) || PT_SPEC_IS_DERIVED (spec));
       col = pt_is_on_list (parser, name, spec->info.spec.as_attr_list);
 
+      if (col != NULL && PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_DBLINK_PLACEHOLDER))
+	{
+	  /* not a column of the remote table */
+	  col = NULL;
+	}
+
       if (col != NULL && col->flag.is_remote_invisible_column && (spec->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED))
 	{
 	  /* dummy spec from subquery cannot see invisible columns - the subquery projected
@@ -5590,7 +5596,10 @@ pt_remake_dblink_select_list (PARSER_CONTEXT * parser, PT_SPEC_INFO * class_spec
 	  goto error_exit;
 	}
 
+      /* the spec needs a column for the row the remote "SELECT 1" returns, and it has to keep a name: a view stores
+       * it in the column list of its DBLINK () spec. The flag keeps a name of the statement from binding to it. */
       id_node->info.name.original = "c";
+      PT_NAME_INFO_SET_FLAG (id_node, PT_NAME_INFO_DBLINK_PLACEHOLDER);
       if ((dblink_table->cols = pt_mk_attr_def_node (parser, id_node, NULL)) == NULL)
 	{
 	  error = ER_DBLINK;
