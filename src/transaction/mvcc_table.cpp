@@ -620,7 +620,9 @@ mvcctable::reset_transaction_lowest_active (int tran_index)
  *   src_tran_index(in): the transaction whose snapshot it is
  *
  * Note: vacuum has not gone past what src holds back, so dest may hold back the same. dest keeps a lower value.
- *	 The caller checks that src has not ended meanwhile.
+ *	 The caller holds lock_snapshot_share (), under which src cannot end (logtb_complete_mvcc ()) and vacuum does not
+ *	 compute the oldest visible MVCCID (update_global_oldest_visible ()). Without the latter, a computation which
+ *	 read the slot of dest before this call and that of src after src ended would see neither.
  */
 bool
 mvcctable::share_lowest_visible (int dest_tran_index, int src_tran_index)
@@ -643,6 +645,22 @@ mvcctable::share_lowest_visible (int dest_tran_index, int src_tran_index)
     }
 
   return true;
+}
+
+/*
+ * lock_snapshot_share () - hold off the end of a transaction whose snapshot is pinned and the computation of the oldest
+ *			    visible MVCCID, while a snapshot is handed over (see share_lowest_visible ())
+ */
+void
+mvcctable::lock_snapshot_share ()
+{
+  m_snapshot_share_mutex.lock ();
+}
+
+void
+mvcctable::unlock_snapshot_share ()
+{
+  m_snapshot_share_mutex.unlock ();
 }
 
 /*
@@ -698,6 +716,8 @@ mvcctable::update_global_oldest_visible ()
 {
   if (m_ov_lock_count == 0)
     {
+      /* not while a snapshot is handed over, see share_lowest_visible () */
+      std::lock_guard<std::mutex> share_guard (m_snapshot_share_mutex);
       MVCCID oldest_visible = compute_oldest_visible_mvccid ();
       if (m_ov_lock_count == 0)
 	{

@@ -4268,7 +4268,8 @@ logtb_is_snapshot_exporter (const LOG_TDES * tdes, const LOG_TDES * src, int src
  *
  * Note: only a transaction of the same client process and user takes the snapshot over, while the exporting one is
  *	 active. The snapshot is pinned here too, and this transaction holds vacuum back as far as the exporting one
- *	 does, so the versions the snapshot sees stay even if the exporting one ends first.
+ *	 does, so the versions the snapshot sees stay even if the exporting one ends first. The exporting one does not
+ *	 end in the middle (logtb_complete_mvcc ()), nor does vacuum compute its threshold (share_lowest_visible ()).
  */
 int
 xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int src_trid)
@@ -4287,7 +4288,10 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
 
   snapshot = &tdes->mvccinfo.snapshot;
 
+  /* the table lock keeps src from being freed; the share lock keeps it from ending (logtb_complete_mvcc () unpins the
+   * snapshot under it before it resets anything) and vacuum from computing its threshold meanwhile */
   TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+  log_Gl.mvcc_table.lock_snapshot_share ();
   src = LOG_FIND_TDES (src_tran_index);
   if (logtb_is_snapshot_exporter (tdes, src, src_trid))
     {
@@ -4298,10 +4302,9 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
       snapshot->pinned = true;
       tdes->mvccinfo.recent_snapshot_lowest_active_mvccid = snapshot->lowest_active_mvccid;
 
-      /* src must still be the exporting transaction after the copy and the hold, or both may be stale */
-      done = (log_Gl.mvcc_table.share_lowest_visible (tdes->tran_index, src_tran_index)
-	      && logtb_is_snapshot_exporter (tdes, src, src_trid));
+      done = log_Gl.mvcc_table.share_lowest_visible (tdes->tran_index, src_tran_index);
     }
+  log_Gl.mvcc_table.unlock_snapshot_share ();
   TR_TABLE_CS_EXIT (thread_p);
 
   if (!done)
@@ -4742,6 +4745,16 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   curr_mvcc_info = &tdes->mvccinfo;
   mvccid = curr_mvcc_info->id;
+
+  if (curr_mvcc_info->snapshot.pinned)
+    {
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
+       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
+       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      mvcc_table->lock_snapshot_share ();
+      curr_mvcc_info->snapshot.pinned = false;
+      mvcc_table->unlock_snapshot_share ();
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
