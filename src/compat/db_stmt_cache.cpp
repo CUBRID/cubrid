@@ -128,6 +128,7 @@ namespace stmt_cache
     PARSER_CONTEXT *parser = session->parser;
     bool unkept = false;
 
+    assert (m_owner == std::this_thread::get_id ());
     assert (session->stmt_cache_record == NULL);
     sync ();
     /* a session variable: its value is no class's */
@@ -249,6 +250,7 @@ namespace stmt_cache
     , m_generation (0)
     , m_schema_version (sm_local_schema_version ())
     , m_compile_env_version (db_compile_environment_version ())
+    , m_owner (std::this_thread::get_id ())
   {
   }
 
@@ -287,6 +289,7 @@ namespace stmt_cache
   DB_SESSION *
   store::take (const char *sql, int variant)
   {
+    assert (m_owner == std::this_thread::get_id ());
     sync ();
     for (entry &e : m_entries)
       {
@@ -315,6 +318,7 @@ namespace stmt_cache
   void
   store::put (const char *sql, int variant, DB_SESSION *session)
   {
+    assert (m_owner == std::this_thread::get_id ());
     assert (has_record (session));
     sync ();
     if (m_entries.empty () || record_of (session)->generation != m_generation)
@@ -347,6 +351,7 @@ namespace stmt_cache
   void
   store::clear ()
   {
+    assert (m_owner == std::this_thread::get_id ());
     for (entry &e : m_entries)
       {
 	drop (e);

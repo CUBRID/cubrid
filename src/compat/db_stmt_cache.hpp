@@ -26,6 +26,7 @@
 #include "dbtype_def.h"
 
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace stmt_cache
@@ -39,6 +40,8 @@ namespace stmt_cache
   /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
   bool has_record (const DB_SESSION *session);
 
+  /* one client connection's kept compilations: a store belongs to that connection and the thread that runs it, and is
+   * never shared, since its sessions hold the connection's workspace objects */
   class store
   {
     public:
@@ -76,6 +79,7 @@ namespace stmt_cache
       unsigned int m_generation;
       unsigned int m_schema_version;
       unsigned int m_compile_env_version;
+      std::thread::id m_owner;	/* the thread that created the store, the only one that uses it */
   };
 }
 
