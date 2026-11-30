@@ -24,9 +24,6 @@
 
 #include "log_recovery.h"
 
-#ifdef CCI_XA
-#include "dblink_2pc_daemon.h"
-#endif
 #include "boot_sr.h"
 #include "file_io.h"
 #include "locator_sr.h"
@@ -968,9 +965,22 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   /* Flush all dirty pages */
   logpb_flush_pages_direct (thread_p);
-  (void) pgbuf_flush_all (thread_p, NULL_VOLID);
-  (void) fileio_synchronize_all (thread_p);
+  int flush_error = pgbuf_flush_all (thread_p, NULL_VOLID);
+  int sync_error = fileio_synchronize_all (thread_p);
 
+  if (ismedia_crash != false)
+    {
+      if (flush_error != NO_ERROR || sync_error != NO_ERROR)
+	{
+	  /* the restored volumes may not be on disk: keep the mark, so that a restart refuses them */
+	  logpb_flush_header (thread_p);
+	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery: the restored volumes are not on disk");
+	  // dead-ended. not reach here
+	  return false;
+	}
+      /* the restored volumes are now on disk with the log replayed */
+      log_Gl.hdr.is_restore_incomplete = 0;
+    }
   logpb_flush_header (thread_p);
 
   /* re-cache Tracker */
@@ -993,11 +1003,8 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       return false;
     }
 
-#ifdef CCI_XA
-#ifdef SERVER_MODE
-  dblink_2pc_daemon_recovery_with_thread (thread_p);
-#endif
-#endif
+  /* Undelivered DBLink 2PC decisions (_db_global_tran) are replayed by boot_restart_server () on every
+   * server start, not only after crash recovery. See dblink_2pc_daemon_recovery_with_thread (). */
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_FINISHED, 0);
 
