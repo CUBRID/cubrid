@@ -491,6 +491,7 @@ static XASL_NODE *pt_to_union_proc (PARSER_CONTEXT * parser, PT_NODE * node, PRO
 static XASL_NODE *pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type);
 static XASL_NODE *pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_plan_query_summary (PARSER_CONTEXT * parser, PT_NODE * select_node);
+static double pt_plan_filtered_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_NODE * spec);
 static double pt_get_semi_anti_outer_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_NODE * spec);
 static void pt_plan_semi_anti_joins (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static XASL_NODE *pt_plan_schema (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -23754,21 +23755,81 @@ pt_plan_query_summary (PARSER_CONTEXT * parser, PT_NODE * select_node)
 }
 
 /*
+ * pt_plan_filtered_rows () - the rows of a spec under the conditions of the WHERE, as a plan of the spec alone
+ *      expects them
+ *   return: the rows; -1.0 if not known
+ *   parser(in): context
+ *   select_node(in): of PT_SELECT type
+ *   spec(in): the one spec of the FROM of select_node besides its SEMI / ANTI JOIN specs
+ *
+ * Note: a condition with a subquery is left out, so the rows are never fewer than the query keeps.
+ */
+static double
+pt_plan_filtered_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_NODE * spec)
+{
+  PT_NODE *query, *cnf, *where = NULL;
+  double rows = -1.0;
+  bool has_subquery;
+
+  for (cnf = select_node->info.query.q.select.where; cnf != NULL; cnf = cnf->next)
+    {
+      has_subquery = false;
+      (void) parser_walk_tree (parser, cnf, pt_check_subquery_pre, NULL, pt_check_subquery_post, &has_subquery);
+      if (!has_subquery)
+	{
+	  where = parser_append_node (parser_copy_tree (parser, cnf), where);
+	}
+    }
+  if (where == NULL)
+    {
+      return -1.0;
+    }
+
+  query = parser_new_node (parser, PT_SELECT);
+  if (query == NULL)
+    {
+      parser_free_tree (parser, where);
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      return -1.0;
+    }
+  query->info.query.q.select.list = pt_make_integer_value (parser, 1);
+  query->info.query.q.select.from = parser_copy_tree (parser, spec);
+  query->info.query.q.select.where = where;
+  if (query->info.query.q.select.list == NULL || query->info.query.q.select.from == NULL)
+    {
+      parser_free_tree (parser, query);
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      return -1.0;
+    }
+
+  if (pt_plan_query_summary (parser, query))
+    {
+      rows = ((QO_SUMMARY *) query->info.query.q.select.qo_summary)->cardinality;
+    }
+  parser_free_tree (parser, query);
+
+  return rows;
+}
+
+/*
  * pt_get_semi_anti_outer_rows () - the rows of the table of the FROM the ON of a SEMI / ANTI JOIN spec reads
- *   return: the rows, without the conditions of the table; -1.0 if not known
+ *   return: the rows; -1.0 if not known
  *   parser(in): context
  *   select_node(in): of PT_SELECT type
  *   spec(in): the SEMI / ANTI JOIN spec of select_node, unnested from a subquery
  *
  * Note: the ON of a spec unnested from a subquery reads one table of the FROM (qo_conjunct_is_unnestable ()).
+ *   The conditions of the table are counted only when it is the one table of the FROM besides the SEMI / ANTI JOIN
+ *   specs: read once, it runs the subquery for each row they keep.  Joined to another table, it may be read for each
+ *   row of that table in the plan of the query, which is not known here.
  */
 static double
 pt_get_semi_anti_outer_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_NODE * spec)
 {
-  PT_NODE *outer, *flat;
+  PT_NODE *outer, *flat, *other;
   SM_CLASS *smclass;
   UINTPTR ref;
-  double rows = 0.0;
+  double rows = 0.0, filtered_rows;
 
   for (outer = select_node->info.query.q.select.from; outer != NULL; outer = outer->next)
     {
@@ -23808,8 +23869,21 @@ pt_get_semi_anti_outer_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_
 	}
       rows += (double) smclass->stats->heap_num_objects;
     }
+  if (outer->info.spec.flat_entity_list == NULL)
+    {
+      return -1.0;
+    }
 
-  return (outer->info.spec.flat_entity_list != NULL) ? rows : -1.0;
+  for (other = select_node->info.query.q.select.from; other != NULL; other = other->next)
+    {
+      if (other != outer && other->info.spec.join_type != PT_JOIN_SEMI && other->info.spec.join_type != PT_JOIN_ANTI)
+	{
+	  return rows;
+	}
+    }
+  filtered_rows = pt_plan_filtered_rows (parser, select_node, outer);
+
+  return (filtered_rows >= 0.0 && filtered_rows < rows) ? filtered_rows : rows;
 }
 
 /*
@@ -23879,8 +23953,8 @@ pt_plan_semi_anti_joins (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
 
       /* run once for each row of the table the ON reads, the subquery is kept only when it costs a tenth of the
-       * derived table: the rows are counted without the conditions of the table, and the plan of the query is not
-       * known here */
+       * derived table: the conditions of the table are counted only when it is the one table read, and the plan of the
+       * query is not known here */
       if (subq_cost < 0.0 || outer_rows * subq_cost * 10.0 >= build_cost || pt_has_error (parser))
 	{
 	  parser_free_tree (parser, cond);
