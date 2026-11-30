@@ -241,7 +241,7 @@ namespace cubschema
   }
 
   static int
-  build_vclass (const MOP class_mop, const system_metadata_definition &def)
+  define_vclass (const MOP class_mop, const system_metadata_definition &def)
   {
     int error_code = NO_ERROR;
 
@@ -274,6 +274,18 @@ namespace cubschema
       {
 	assert (false);
 	smt_quit (tmpl);
+	return error_code;
+      }
+
+    return NO_ERROR;
+  }
+
+  static int
+  build_vclass (const MOP class_mop, const system_metadata_definition &def)
+  {
+    int error_code = define_vclass (class_mop, def);
+    if (error_code != NO_ERROR)
+      {
 	return error_code;
       }
 
@@ -331,15 +343,31 @@ namespace cubschema
 
     for (const system_metadata_definition &def : defs)
       {
-	/* find the existing vclass so that build_vclass () redefines it in place and its OID stays the same */
+	/* find the existing vclass so that it is redefined in place and its OID stays the same */
 	MOP class_mop = db_find_class ((owner_prefix + def.name).c_str ());
-	if (class_mop == nullptr)
+	if (class_mop != nullptr)
+	  {
+	    /* an existing vclass keeps its privileges, including the ones a user revoked */
+	    error_code = define_vclass (class_mop, def);
+	  }
+	else if (er_errid () != ER_LC_UNKNOWN_CLASSNAME)
 	  {
 	    ASSERT_ERROR_AND_SET (error_code);
 	    return error_code;
 	  }
+	else
+	  {
+	    /* a vclass the binary added: build it as createdb does */
+	    er_clear ();
 
-	error_code = build_vclass (class_mop, def);
+	    class_mop = create_and_mark_system_class (def.name);
+	    if (class_mop == nullptr)
+	      {
+		ASSERT_ERROR_AND_SET (error_code);
+		return error_code;
+	      }
+	    error_code = build_vclass (class_mop, def);
+	  }
 	if (error_code != NO_ERROR)
 	  {
 	    return error_code;

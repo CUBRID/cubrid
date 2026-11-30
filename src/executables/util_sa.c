@@ -5467,8 +5467,8 @@ upgradedb_truncate_catalog_classes (void)
 }
 
 /*
- * upgradedb_rebuild_catalog_vclasses () - redefine the catalog vclasses from
- *     the running binary's definitions
+ * upgradedb_rebuild_catalog_vclasses () - create or redefine the catalog vclasses
+ *     from the running binary's definitions
  *   return: error code
  *
  *   Note: writing them in SQL instead would duplicate *_query_spec.cpp and have
