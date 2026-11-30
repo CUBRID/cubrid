@@ -1557,7 +1557,8 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1423 A restore of database %1$s did not finish. Run restoredb again: the database cannot be used until a restore of it ends without an error. If the restore fails again with the same backup, use another backup or restore up to an earlier time (-d).
 1424 The password is not allowed.
 
-1425 Last Error
+1425 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+1426 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

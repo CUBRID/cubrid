@@ -338,6 +338,8 @@ static const char *get_hard_default_for_type (PT_TYPE_ENUM type);
 
 static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only);
 static int do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id);
+static bool do_adds_instance_attribute (PT_NODE * attr_def_list);
+static int do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop);
 
 static int do_drop_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_list);
 
@@ -620,6 +622,20 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 		dbt_abort_class (ctemplate);
 		tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
 		return error;
+	      }
+
+	    /* ADD COLUMN does not rewrite rows; the new column takes its space in a row the next time the row is
+	     * written. A row with a STORAGE FORCE_INLINE value cannot shrink by moving that value to OOS, so reject the
+	     * ALTER if such a row would no longer fit in a page; otherwise every later UPDATE of that row, and loading
+	     * its unloaded data, would fail. */
+	    if (do_adds_instance_attribute (alter->info.alter.alter_clause.attr_mthd.attr_def_list))
+	      {
+		error = do_check_force_inline_rows_fit_in_hierarchy (parser, vclass);
+		if (error != NO_ERROR)
+		  {
+		    tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_ATTR_MTHD);
+		    return error;
+		  }
 	      }
 
 	    ctemplate = dbt_edit_class (vclass);
@@ -15215,6 +15231,80 @@ do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_
   for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
     {
       error = do_check_rows_fit_in_hierarchy (parser, user->op, att_id);
+    }
+
+  return error;
+}
+
+/*
+ * do_adds_instance_attribute() - check whether an attribute definition list adds an instance attribute
+ *   return: true if any definition is neither a class nor a shared attribute
+ *   attr_def_list(in): attribute definitions of ALTER ... ADD
+ */
+static bool
+do_adds_instance_attribute (PT_NODE * attr_def_list)
+{
+  PT_NODE *def;
+
+  for (def = attr_def_list; def != NULL; def = def->next)
+    {
+      if (def->node_type == PT_ATTR_DEF && def->info.attr_def.attr_type != PT_META_ATTR
+	  && def->info.attr_def.attr_type != PT_SHARED)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * do_check_force_inline_rows_fit_in_hierarchy() - check that every row of a class, and of every class under it,
+ *						    that has a STORAGE FORCE_INLINE column still fits under the
+ *						    latest schema, without rewriting any row
+ *   return: Error code
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *
+ *  Note: Without a FORCE_INLINE column, every variable-length value that does not fit can move to OOS, and the
+ *	  fixed-length part is checked against the limit when the schema changes (check_min_record_size), so the
+ *	  rows of such a class are not scanned.
+ */
+static int
+do_check_force_inline_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop)
+{
+  SM_CLASS *smclass = NULL;
+  SM_ATTRIBUTE *att;
+  DB_OBJLIST *user;
+  HFID *hfid;
+  int error = NO_ERROR;
+  int au_save;
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  hfid = sm_ch_heap ((MOBJ) smclass);
+  if (smclass->class_type == SM_CLASS_CT && hfid != NULL && !HFID_IS_NULL (hfid))
+    {
+      for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  if (att->flags & SM_ATTFLAG_OOS_FORCE_INLINE)
+	    {
+	      /* the check lays out the whole row with the latest representation; the attribute id is not used */
+	      error = do_run_upgrade_instances_domain (parser, ws_oid (class_mop), att->id, true);
+	      break;
+	    }
+	}
+    }
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_check_force_inline_rows_fit_in_hierarchy (parser, user->op);
     }
 
   return error;

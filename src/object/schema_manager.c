@@ -392,6 +392,9 @@ static int lock_subclasses (SM_TEMPLATE * def, DB_OBJLIST * newsupers, DB_OBJLIS
 static int flatten_subclasses (DB_OBJLIST * subclasses, MOP deleted_class);
 static void abort_subclasses (DB_OBJLIST * subclasses);
 static int update_subclasses (DB_OBJLIST * subclasses);
+static INT64 sm_min_record_size (SM_ATTRIBUTE * attributes);
+static int check_min_record_size (const char *class_name, SM_CLASS * class_, SM_TEMPLATE * flat);
+static int check_min_record_size_of_subclasses (DB_OBJLIST * subclasses);
 static int lockhint_subclasses (SM_TEMPLATE * temp, SM_CLASS * class_);
 static int update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, DB_AUTH auth,
 			 bool needs_hierarchy_lock);
@@ -13061,6 +13064,136 @@ update_subclasses (DB_OBJLIST * subclasses)
 }
 
 /*
+ * sm_min_record_size() - Return the size of the smallest record a user class with these instance attributes stores
+ *   return: record size in bytes
+ *   attributes(in): attributes linked through header.next; only the instance attributes (ID_ATTRIBUTE) count, so
+ *		     this takes both an installed attribute list and the attribute list of a flattened template, which
+ *		     still holds the shared attributes before build_storage_order () divides it
+ *
+ *  Note: A fixed-length column takes its full disk size even when NULL and cannot move to OOS, so the record with
+ *	  every variable-length value NULL is the smallest one. This repeats the size heap_attrinfo_transform_to_disk ()
+ *	  checks against heap_Maxslotted_reclength for such a record: the full MVCC header, the variable offset table
+ *	  with the offset width that size needs, the bound bits of the fixed columns and the fixed columns themselves.
+ *	  Nothing is rounded up, so a schema at the limit is not rejected.
+ */
+static INT64
+sm_min_record_size (SM_ATTRIBUTE * attributes)
+{
+  SM_ATTRIBUTE *att;
+  INT64 payload_size = 0, header_size;
+  int fixed_count = 0, variable_count = 0;
+
+  for (att = attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->header.name_space != ID_ATTRIBUTE)
+	{
+	  continue;
+	}
+      if (att->type->variable_p)
+	{
+	  variable_count++;
+	}
+      else
+	{
+	  fixed_count++;
+	  payload_size += tp_domain_disk_size (att->domain);
+	}
+    }
+
+  header_size = OR_MVCC_INSERT_HEADER_SIZE + OR_BOUND_BIT_BYTES (fixed_count);
+  if (header_size + OR_VAR_TABLE_SIZE_INTERNAL (variable_count, OR_BYTE_SIZE) + payload_size <= OR_MAX_BYTE)
+    {
+      header_size += OR_VAR_TABLE_SIZE_INTERNAL (variable_count, OR_BYTE_SIZE);
+    }
+  else if (header_size + OR_VAR_TABLE_SIZE_INTERNAL (variable_count, OR_SHORT_SIZE) + payload_size <= OR_MAX_SHORT)
+    {
+      header_size += OR_VAR_TABLE_SIZE_INTERNAL (variable_count, OR_SHORT_SIZE);
+    }
+  else
+    {
+      header_size += OR_VAR_TABLE_SIZE_INTERNAL (variable_count, OR_INT_SIZE);
+    }
+
+  return header_size + payload_size + (OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE);
+}
+
+/*
+ * check_min_record_size() - Reject a schema change that leaves a user class unable to store any record
+ *   return: NO_ERROR, or ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE
+ *   class_name(in): name of the class
+ *   class_(in): the class as installed now, NULL for a new class
+ *   flat(in): flattened template that will be installed
+ *
+ *  Note: Every write of a user class record larger than one page fails, and the fixed-length part alone fixes a
+ *	  lower bound of every record (see sm_min_record_size). The change is rejected only when it raises that lower
+ *	  bound above the limit, so a class that is already over the limit, made by an older version that stored such
+ *	  records across pages, can still take changes that do not raise it, such as ADD INDEX or DROP COLUMN.
+ *	  System classes and virtual classes are not checked.
+ */
+static int
+check_min_record_size (const char *class_name, SM_CLASS * class_, SM_TEMPLATE * flat)
+{
+  INT64 new_size, old_size;
+  int max_record_size = 0;
+  int error;
+
+  if (flat->class_type != SM_CLASS_CT || (class_ != NULL && sm_issystem (class_))
+      || sm_check_system_class_by_name (class_name))
+    {
+      return NO_ERROR;
+    }
+
+  /* before install_new_representation (), the instance attributes of a flattened template are still in attributes */
+  new_size = sm_min_record_size (flat->attributes);
+  old_size = (class_ != NULL) ? sm_min_record_size (class_->attributes) : 0;
+  if (new_size <= old_size)
+    {
+      return NO_ERROR;
+    }
+
+  /* the limit depends on the page size of the server, so ask it every time */
+  error = heap_get_maxslotted_reclength (max_record_size);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  if (new_size > max_record_size)
+    {
+      ERROR3 (error, ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE, class_name, (int) MIN (new_size, INT_MAX),
+	      max_record_size);
+      return error;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * check_min_record_size_of_subclasses() - check_min_record_size for every subclass flattened by flatten_subclasses
+ *   return: NO_ERROR, or the first error
+ *   subclasses(in): the subclasses, each with its flattened template in new_
+ */
+static int
+check_min_record_size_of_subclasses (DB_OBJLIST * subclasses)
+{
+  DB_OBJLIST *sub;
+  SM_CLASS *class_;
+  int error = NO_ERROR;
+
+  for (sub = subclasses; sub != NULL && error == NO_ERROR; sub = sub->next)
+    {
+      error = au_fetch_class_force (sub->op, &class_, AU_FETCH_UPDATE);
+      if (error == NO_ERROR && class_->new_ != NULL)
+	{
+	  error = check_min_record_size (sm_ch_name ((MOBJ) class_), class_, class_->new_);
+	}
+    }
+
+  return error;
+}
+
+/*
  * lockhint_subclasses() - This is called early during the processing of
  *    sm_update_class. It will use the new subclass lattice locking function
  *    to try to get all the locks we need before we proceed.  This will
@@ -13264,6 +13397,15 @@ update_class (SM_TEMPLATE * template_, MOP * classmop, int auto_res, DB_AUTH aut
 
   /* flatten all subclasses */
   error = flatten_subclasses (newsubs, NULL);
+  if (error == NO_ERROR)
+    {
+      /* before anything is installed, so a rejected change leaves every class as it is */
+      error = check_min_record_size (template_->name, class_, flat);
+      if (error == NO_ERROR)
+	{
+	  error = check_min_record_size_of_subclasses (newsubs);
+	}
+    }
   if (error != NO_ERROR)
     {
       abort_subclasses (newsubs);
