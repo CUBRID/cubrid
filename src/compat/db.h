@@ -273,6 +273,7 @@ extern DB_SESSION *db_open_buffer_local (const char *buffer);
 extern void db_prepared_tree_free_all (void);
 extern int db_compile_statement_local (DB_SESSION * session);
 extern unsigned int db_compile_environment_version (void);
+extern void db_clear_bind_values (DB_SESSION * session);
 extern int db_execute_statement_local (DB_SESSION * session, int stmt, DB_QUERY_RESULT ** result);
 extern int db_open_buffer_and_compile_first_statement (const char *CSQL_query, DB_QUERY_ERROR * query_error,
 						       int include_oid, DB_SESSION ** session, int *stmt_no);

@@ -350,6 +350,8 @@ namespace stmt_cache
       }
     drop (*victim);
 
+    /* the values of its last execution: the next one binds its own */
+    db_clear_bind_values (session);
     victim->sql.assign (sql);
     victim->variant = variant;
     victim->session = session;

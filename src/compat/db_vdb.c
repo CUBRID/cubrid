@@ -1228,6 +1228,37 @@ db_compile_environment_version (void)
   return compile_env_version;
 }
 
+/* the values bound to the user's host variables, as before the first bind; the auto-parameterized constants after
+ * them are the statement's own */
+static void
+db_clear_parser_bind_values (PARSER_CONTEXT * parser)
+{
+  if (parser->host_variables == NULL)
+    {
+      return;
+    }
+  for (int i = 0; i < parser->host_var_count; i++)
+    {
+      pr_clear_value (&parser->host_variables[i]);
+    }
+  parser->flag.set_host_var = 0;
+}
+
+/*
+ * db_clear_bind_values () - free the values of the last execution of a compilation and of its other bind type
+ *   signatures, which a compilation kept for later (the statement cache) would hold, however large, until it is
+ *   used again; the next execution binds its own (db_push_values ())
+ */
+void
+db_clear_bind_values (DB_SESSION * session)
+{
+  db_clear_parser_bind_values (session->parser);
+  for (DB_SESSION * plan = session->signature_plans; plan != NULL; plan = plan->next)
+    {
+      db_clear_parser_bind_values (plan->parser);
+    }
+}
+
 
 /*
  * db_open_file() - Starts a new SQL compile session on a query file
