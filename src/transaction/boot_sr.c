@@ -2814,7 +2814,7 @@ error:
   parallel_query::worker_manager_global::get_manager ().destroy ();
   /* a checkpoint that fixes a page while no buffer is free wakes the page flush daemon; stop the checkpoint daemon
    * before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is gone. */
-  log_stop_checkpoint_and_archive_daemons ();
+  log_checkpoint_daemon_destroy ();
 
   BO_DISABLE_FLUSH_DAEMONS ();
   pgbuf_daemons_destroy ();
@@ -3154,13 +3154,13 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
 #endif /* CCI_XA */
+  /* a CDC producer or a checkpoint that fixes a page while no buffer is free wakes the page flush daemon; stop them
+   * before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is gone. the log
+   * flush daemon, which the page flush daemon wakes, stops later in log_final. */
   cdc_daemons_destroy ();
   pl_server_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
-  /* a checkpoint that fixes a page while no buffer is free wakes the page flush daemon; stop the checkpoint daemon
-   * before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is gone. the log
-   * flush daemon, which the page flush daemon wakes, stops later in log_final. */
-  log_stop_checkpoint_and_archive_daemons ();
+  log_checkpoint_daemon_destroy ();
   pgbuf_daemons_destroy ();
 #endif
 

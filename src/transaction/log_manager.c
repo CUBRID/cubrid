@@ -1995,20 +1995,18 @@ log_stop_ha_delay_registration ()
 }
 
 /*
- * log_stop_checkpoint_and_archive_daemons () - stop the checkpoint daemon, then the remove log archive daemon
+ * log_checkpoint_daemon_destroy () - stop the checkpoint daemon
  *
  * note: a checkpoint fixes data pages, and a page fix that finds no free buffer wakes the page flush daemon, so the
- *       checkpoint daemon must stop before pgbuf_daemons_destroy deletes that daemon. a checkpoint that fills the
- *       active log wakes the remove log archive daemon, so that daemon stops after it. ending a system operation
- *       may wake the checkpoint daemon, so call this after the parallel query workers stop. log_final flushes all
- *       pages itself.
+ *       checkpoint daemon must stop before pgbuf_daemons_destroy deletes that daemon. ending a system operation may
+ *       wake the checkpoint daemon, so call this after the parallel query workers stop. the other log daemons stop in
+ *       log_final; log_final flushes all pages itself.
  */
 void
-log_stop_checkpoint_and_archive_daemons ()
+log_checkpoint_daemon_destroy ()
 {
 #if defined (SERVER_MODE)
   cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
-  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
 #endif // SERVER_MODE
 }
 
@@ -11196,11 +11194,13 @@ log_daemons_init ()
 static void
 log_daemons_destroy ()
 {
-  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
+  /* a daemon is destroyed only after every daemon that wakes it: the checkpoint and the log flush daemon both may
+   * archive the active log, which wakes the remove log archive daemon */
   cubthread::get_manager ()->destroy_daemon (log_Checkpoint_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Check_ha_delay_info_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Clock_daemon);
   cubthread::get_manager ()->destroy_daemon (log_Flush_daemon);
+  cubthread::get_manager ()->destroy_daemon (log_Remove_log_archive_daemon);
 }
 #endif /* SERVER_MODE */
 // *INDENT-ON*
