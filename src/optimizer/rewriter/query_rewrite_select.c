@@ -7681,7 +7681,8 @@ qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k)
 /*
  * qo_gbp_join_coverage () - the fraction of the values of C's join columns a table outside C may meet, estimated from
  *			     the numbers of distinct values of the two sides of each equality that joins it to C (a
- *			     table of 10 ids meets at most 10 of the 100000 groups of C on its join column)
+ *			     table of 10 ids meets at most 10 of the 100000 groups of C on its join column), 0 when
+ *			     either side has no statistics
  *   k(in): a table outside C that keeps its rows only where it meets C
  */
 static double
@@ -7723,7 +7724,12 @@ qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK cmask, int k)
 	    }
 	  ndv_k = qo_gbp_column_ndv (env, a);
 	  ndv_c = qo_gbp_column_ndv (env, b);
-	  if (ndv_k >= 1.0 && ndv_c >= 1.0 && ndv_k < ndv_c)
+	  if (ndv_k < 1.0 || ndv_c < 1.0)
+	    {
+	      /* a table without statistics may be a small one: unknown is taken as no gain, as for C */
+	      return 0.0;
+	    }
+	  if (ndv_k < ndv_c)
 	    {
 	      coverage = MIN (coverage, ndv_k / ndv_c);
 	    }
