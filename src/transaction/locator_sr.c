@@ -16924,10 +16924,14 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
 bool
 has_errors_filtered_for_insert (std::vector<int> error_filter_array)
 {
-  if (std::find (error_filter_array.begin(), error_filter_array.end(), ER_BTREE_UNIQUE_FAILED)
-                 != error_filter_array.end ())
+  // A unique violation is reported as ER_UNIQUE_VIOLATION_WITHKEY instead of ER_BTREE_UNIQUE_FAILED when
+  // print_key_value_on_unique_error is set.
+  for (int error_code : { ER_BTREE_UNIQUE_FAILED, ER_UNIQUE_VIOLATION_WITHKEY })
   {
-    return true;
+    if (std::find (error_filter_array.begin (), error_filter_array.end (), error_code) != error_filter_array.end ())
+    {
+      return true;
+    }
   }
 
   return false;

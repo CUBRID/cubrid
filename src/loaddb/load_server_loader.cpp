@@ -402,8 +402,9 @@ namespace cubload
 	return;
       }
 
-    // Load workers borrow the session transaction's locks. Acquire destination
-    // BU locks here, before any worker routes a row to a child heap.
+    // Load workers borrow the session transaction's locks. For a partitioned class, acquire BU locks on its
+    // partitions here. A partition has no partitions of its own, so nothing is locked here when it is loaded.
+    // finish_line () rejects rows for a partitioned class (-1395), so no row is inserted into these partitions.
     if (attrinfo.last_classrepr->has_partition_info)
       {
 	OR_PARTITION *parts = nullptr;
