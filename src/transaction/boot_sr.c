@@ -1599,6 +1599,14 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   sysprm_load_and_init (boot_Db_full_name, NULL, SYSPRM_LOAD_ALL);
 #endif /* SERVER_MODE */
 
+  /* boot_create_all_volumes checks the threshold too, but only after a database being replaced has been removed.
+   * Check it here against the page size of the new database, which is set later. */
+  error_code = heap_oos_check_trigger_threshold_for_page_size (db_desired_pagesize);
+  if (error_code != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   /* If the server is already restarted, shutdown the server */
   if (BO_IS_SERVER_RESTARTED ())
     {

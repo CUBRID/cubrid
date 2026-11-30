@@ -139,8 +139,42 @@ case "${1:-startup}" in
     grep -qE '^ +3 *$' "$work_dir/output" || fail 'restoredb did not restore the rows committed after the backup'
     printf 'PASS: OOS threshold system-class and restore checks\n'
     ;;
+  replace)
+    # createdb -r must check the threshold against the page size of the new database before it removes the database
+    # it replaces (CBRD-28268).
+    configure 0
+    cubrid createdb --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+      -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 \
+      || fail 'createdb failed on a 4K database'
+    query oos_threshold_4k 'create table t_keep (a int); insert into t_keep values (7)' || fail 'could not create t_keep'
+    cp "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before"
+
+    configure 3949
+    rc=0
+    cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+      -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "createdb -r with threshold 3949 returned $rc instead of a normal error"
+    grep -qi 'oos_trigger_threshold' "$work_dir/output" || fail 'createdb -r did not name the parameter'
+    cmp -s "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before" \
+      || fail 'createdb -r changed databases.txt although it failed'
+    configure 0
+    query oos_threshold_4k 'select a from t_keep' || fail 'the database createdb -r failed to replace did not open'
+    grep -qE '^ +7 *$' "$work_dir/output" || fail 'the database createdb -r failed to replace lost its rows'
+
+    # The range is that of the new page size, not that of the database being replaced: 8192 is out of range for 4K
+    # pages but in range for 16K pages.
+    configure 8192
+    cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=16K \
+      -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 \
+      || fail 'createdb -r rejected threshold 8192 for a 16K database replacing a 4K one'
+    select_db oos_threshold_4k 8192
+    query oos_threshold_4k 'select count (*) from db_class where class_name = '"'"'t_keep'"'"'' \
+      || fail 'could not query the replaced database'
+    grep -qE '^ +0 *$' "$work_dir/output" || fail 'createdb -r did not replace the database'
+    printf 'PASS: OOS threshold createdb -r checks\n'
+    ;;
   *)
-    printf 'usage: %s [startup|system]\n' "$0" >&2
+    printf 'usage: %s [startup|system|replace]\n' "$0" >&2
     exit 2
     ;;
 esac

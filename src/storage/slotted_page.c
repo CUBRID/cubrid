@@ -841,7 +841,19 @@ spage_finalize (THREAD_ENTRY * thread_p)
 int
 spage_max_record_size (void)
 {
-  return SPAGE_DB_PAGESIZE - sizeof (SPAGE_HEADER) - sizeof (SPAGE_SLOT);
+  return spage_max_record_size_for_page_size (SPAGE_DB_PAGESIZE);
+}
+
+/*
+ * spage_max_record_size_for_page_size () - Find the maximum record length that a slotted page of the given size
+ *                                          can store
+ *   return: Max length for a new record
+ *   db_page_size(in): database (user) page size, not the IO page size
+ */
+int
+spage_max_record_size_for_page_size (PGLENGTH db_page_size)
+{
+  return db_page_size - sizeof (SPAGE_HEADER) - sizeof (SPAGE_SLOT);
 }
 
 /*
