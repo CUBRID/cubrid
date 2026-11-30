@@ -5570,6 +5570,8 @@ static CLASS_STATS *qo_gbp_class_stats (PT_NODE * spec);
 static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
 static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
 static double qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k);
+static bool qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k);
+static double qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK cmask, int k);
 static bool qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed,
 				 bool remove_group_by);
 static bool qo_gbp_try (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool * remove_group_by);
@@ -7666,6 +7668,72 @@ qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k)
 }
 
 /*
+ * qo_gbp_is_null_supplying () - whether a table of the block is the null-supplying table of an outer join: a LEFT
+ *				 OUTER JOIN supplies NULL for its own table, a RIGHT OUTER JOIN for the table before it
+ */
+static bool
+qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k)
+{
+  return env->specs[k]->info.spec.join_type == PT_JOIN_LEFT_OUTER
+    || (k == 0 && env->nspecs > 1 && env->specs[1]->info.spec.join_type == PT_JOIN_RIGHT_OUTER);
+}
+
+/*
+ * qo_gbp_join_coverage () - the fraction of the values of C's join columns a table outside C may meet, estimated from
+ *			     the numbers of distinct values of the two sides of each equality that joins it to C (a
+ *			     table of 10 ids meets at most 10 of the 100000 groups of C on its join column)
+ *   k(in): a table outside C that keeps its rows only where it meets C
+ */
+static double
+qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK cmask, int k)
+{
+  PT_NODE *term, *a, *b;
+  double coverage = 1.0, ndv_k, ndv_c;
+  int i, j, ia, ib;
+
+  for (j = -1; j < env->nspecs; j++)
+    {
+      term = (j < 0) ? env->query->info.query.q.select.where : env->specs[j]->info.spec.on_cond;
+      for (; term != NULL; term = term->next)
+	{
+	  if (term->node_type != PT_EXPR || term->info.expr.op != PT_EQ || term->or_next != NULL)
+	    {
+	      continue;
+	    }
+	  a = term->info.expr.arg1;
+	  b = term->info.expr.arg2;
+	  if (a == NULL || b == NULL || a->node_type != PT_NAME || b->node_type != PT_NAME)
+	    {
+	      continue;
+	    }
+	  ia = qo_gbp_spec_index (env, a->info.name.spec_id);
+	  ib = qo_gbp_spec_index (env, b->info.name.spec_id);
+	  if (ib == k)
+	    {
+	      /* a on C, b on k */
+	      i = ia;
+	      ia = ib;
+	      ib = i;
+	      a = term->info.expr.arg2;
+	      b = term->info.expr.arg1;
+	    }
+	  if (ia != k || ib < 0 || !(cmask & QO_GBP_BIT (ib)))
+	    {
+	      continue;
+	    }
+	  ndv_k = qo_gbp_column_ndv (env, a);
+	  ndv_c = qo_gbp_column_ndv (env, b);
+	  if (ndv_k >= 1.0 && ndv_c >= 1.0 && ndv_k < ndv_c)
+	    {
+	      coverage = MIN (coverage, ndv_k / ndv_c);
+	    }
+	}
+    }
+
+  return coverage;
+}
+
+/*
  * qo_gbp_is_sure_gain () - whether grouping C first surely pays, judged on the statistics alone: the rewrite runs on
  *			    every compile, plan cache hit or not, so it may not plan the block (see the block
  *			    comment above)
@@ -7696,11 +7764,17 @@ qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmas
       else
 	{
 	  reached *= qo_gbp_table_selectivity (parser, env, k);
+	  /* a null-supplying table keeps every row of C; any other meets at most the values of C its join columns
+	   * have */
+	  if (!qo_gbp_is_null_supplying (env, k))
+	    {
+	      reached *= qo_gbp_join_coverage (env, cmask, k);
+	    }
 	}
     }
 
-  /* the other tables must meet most groups: a selective condition on them keeps the join that reads only the rows of
-   * C it meets, through an index, cheaper than grouping all of C */
+  /* the other tables must meet most groups: a selective condition on them, or a join column with fewer values than
+   * C's, keeps the join that reads only the rows of C it meets, through an index, cheaper than grouping all of C */
   if (reached < QO_GBP_MIN_REACHED)
     {
       return false;
