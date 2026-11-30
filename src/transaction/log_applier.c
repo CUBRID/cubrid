@@ -1040,8 +1040,6 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
     {
       LSA_COPY (&la_Info.committed_rep_lsa, &result->committed_rep_lsa);
     }
-  la_Info.log_record_time = result->log_record_time;
-
   la_Info.insert_counter += result->stats.insert_counter;
   la_Info.update_counter += result->stats.update_counter;
   la_Info.delete_counter += result->stats.delete_counter;
@@ -1050,8 +1048,15 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
   la_Info.num_unflushed += result->stats.num_unflushed;
   la_Info.total_rows += result->total_rows;
 
+  /* a SYSOP fragment has no master COMMIT time (log_record_time 0); as in the serial applier, only a COMMIT shows
+   * when the master wrote it. A later commit completed without a task may have shown its time first
+   * (la_coordinator_process_commit), so an earlier time does not replace it. */
   if (result->rectype == LOG_COMMIT)
     {
+      if (result->log_record_time > la_Info.log_record_time)
+	{
+	  la_Info.log_record_time = result->log_record_time;
+	}
       la_Info.commit_counter++;
     }
 
@@ -10674,6 +10679,17 @@ la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PA
 	{
 	  la_applier_need_shutdown = true;
 	  return error;
+	}
+
+      /* as a retire does: count the commit and show when the master wrote it. A task before it that retires later
+       * does not move the time back (la_coordinator_add_result_stats). */
+      if (task.rectype == LOG_COMMIT)
+	{
+	  la_Info.commit_counter++;
+	  if (eot_time > la_Info.log_record_time)
+	    {
+	      la_Info.log_record_time = eot_time;
+	    }
 	}
 
       /* as a retire does: with no task to retire after it, committed_lsa would wait for the next one */
