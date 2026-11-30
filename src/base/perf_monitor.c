@@ -640,6 +640,9 @@ STATIC_INLINE void perfmon_add_stat_at_offset (THREAD_ENTRY * thread_p, PERF_STA
 					       UINT64 amount) __attribute__ ((ALWAYS_INLINE));
 
 static void perfmon_server_calc_stats (UINT64 * stats, bool need_pgbuf_stat);
+#if defined (SERVER_MODE)
+static void perfmon_add_thread_stats (UINT64 * to_stats);
+#endif /* SERVER_MODE */
 
 STATIC_INLINE const char *perfmon_stat_module_name (const int module) __attribute__ ((ALWAYS_INLINE));
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -1073,6 +1076,9 @@ xperfmon_server_copy_global_stats (UINT64 * to_stats)
     {
       perfmon_get_peek_stats (pstat_Global.global_stats);
       perfmon_copy_values (to_stats, pstat_Global.global_stats);
+#if defined (SERVER_MODE)
+      perfmon_add_thread_stats (to_stats);
+#endif /* SERVER_MODE */
       perfmon_server_calc_stats (to_stats, true);
     }
 }
@@ -3184,6 +3190,8 @@ perfmon_initialize (int num_trans)
 
   pstat_Global.n_stat_values = 0;
   pstat_Global.global_stats = NULL;
+  pstat_Global.n_thread_stats = 0;
+  pstat_Global.thread_stats = NULL;
   pstat_Global.n_trans = 0;
   pstat_Global.tran_stats = NULL;
   pstat_Global.is_watching = NULL;
@@ -3301,6 +3309,116 @@ error:
 }
 
 /*
+ * perfmon_initialize_thread_stats () - Create the per thread entry slots of global statistics. The server calls it
+ *					after creating the thread entries and before any worker takes a request;
+ *					until then (and in SA_MODE) all threads count in global_stats.
+ *
+ * return : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY.
+ */
+int
+perfmon_initialize_thread_stats (void)
+{
+#if defined (SERVER_MODE)
+  /* entry indexes run from 0 (the main thread) to the maximum thread count */
+  int n_slots = (int) thread_num_total_threads () + 1;
+  size_t memsize = n_slots * sizeof (UINT64 *);
+
+  assert (pstat_Global.initialized);
+  assert (pstat_Global.thread_stats == NULL);
+
+  pstat_Global.thread_stats = (UINT64 **) calloc (n_slots, sizeof (UINT64 *));
+  if (pstat_Global.thread_stats == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  __atomic_store_n (&pstat_Global.n_thread_stats, n_slots, __ATOMIC_RELEASE);
+#endif /* SERVER_MODE */
+  return NO_ERROR;
+}
+
+#if defined (SERVER_MODE)
+/*
+ * perfmon_alloc_thread_stats () - Allocate the global statistics slot of a thread entry on its first use.
+ *
+ * return     : The slot, or NULL to count in global_stats if the allocation failed.
+ * index (in) : Thread entry index; the owner thread of the entry is the caller.
+ */
+UINT64 *
+perfmon_alloc_thread_stats (int index)
+{
+  UINT64 *slot;
+
+  assert (index >= 0 && index < pstat_Global.n_thread_stats);
+  assert (pstat_Global.thread_stats[index] == NULL);
+
+  slot = (UINT64 *) calloc (1, PERFMON_VALUES_MEMSIZE);
+  if (slot == NULL)
+    {
+      /* no error: the values keep going to global_stats */
+      return NULL;
+    }
+  /* the readers sum the slot after they see it */
+  __atomic_store_n (&pstat_Global.thread_stats[index], slot, __ATOMIC_RELEASE);
+  return slot;
+}
+
+/*
+ * perfmon_add_thread_stats () - Add the global statistics counted in the thread entry slots.
+ *
+ * return	  : Void.
+ * to_stats (in/out) : A copy of global_stats.
+ */
+static void
+perfmon_add_thread_stats (UINT64 * to_stats)
+{
+  int n_slots = __atomic_load_n (&pstat_Global.n_thread_stats, __ATOMIC_ACQUIRE);
+  int idx, psid, offset, end;
+  UINT64 *slot;
+  UINT64 value;
+
+  for (idx = 0; idx < n_slots; idx++)
+    {
+      slot = __atomic_load_n (&pstat_Global.thread_stats[idx], __ATOMIC_ACQUIRE);
+      if (slot == NULL)
+	{
+	  continue;
+	}
+      for (psid = 0; psid < PSTAT_COUNT; psid++)
+	{
+	  offset = pstat_Metadata[psid].start_offset;
+	  switch (pstat_Metadata[psid].valtype)
+	    {
+	    case PSTAT_ACCUMULATE_SINGLE_VALUE:
+	      to_stats[offset] += __atomic_load_n (&slot[offset], __ATOMIC_RELAXED);
+	      break;
+	    case PSTAT_COUNTER_TIMER_VALUE:
+	      to_stats[PSTAT_COUNTER_TIMER_COUNT_VALUE (offset)] +=
+		__atomic_load_n (&slot[PSTAT_COUNTER_TIMER_COUNT_VALUE (offset)], __ATOMIC_RELAXED);
+	      to_stats[PSTAT_COUNTER_TIMER_TOTAL_TIME_VALUE (offset)] +=
+		__atomic_load_n (&slot[PSTAT_COUNTER_TIMER_TOTAL_TIME_VALUE (offset)], __ATOMIC_RELAXED);
+	      value = __atomic_load_n (&slot[PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (offset)], __ATOMIC_RELAXED);
+	      if (to_stats[PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (offset)] < value)
+		{
+		  to_stats[PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (offset)] = value;
+		}
+	      break;
+	    case PSTAT_COMPLEX_VALUE:
+	      for (end = offset + pstat_Metadata[psid].n_vals; offset < end; offset++)
+		{
+		  to_stats[offset] += __atomic_load_n (&slot[offset], __ATOMIC_RELAXED);
+		}
+	      break;
+	    default:
+	      /* peeked and computed values are not counted in the slots */
+	      break;
+	    }
+	}
+    }
+}
+#endif /* SERVER_MODE */
+
+/*
  * perfmon_finalize () - Frees all the allocated memory for performance monitor data structures
  *
  * return :
@@ -3309,6 +3427,22 @@ error:
 void
 perfmon_finalize (void)
 {
+  int idx, n_slots;
+
+  if (pstat_Global.thread_stats != NULL)
+    {
+      /* count in global_stats from here on */
+      n_slots = pstat_Global.n_thread_stats;
+      __atomic_store_n (&pstat_Global.n_thread_stats, 0, __ATOMIC_RELEASE);
+      for (idx = 0; idx < n_slots; idx++)
+	{
+	  if (pstat_Global.thread_stats[idx] != NULL)
+	    {
+	      free_and_init (pstat_Global.thread_stats[idx]);
+	    }
+	}
+      free_and_init (pstat_Global.thread_stats);
+    }
   if (pstat_Global.tran_stats != NULL)
     {
       if (pstat_Global.tran_stats[0] != NULL)
