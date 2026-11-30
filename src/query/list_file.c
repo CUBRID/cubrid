@@ -7685,6 +7685,15 @@ qfile_update_qlist_count (THREAD_ENTRY * thread_p, const QFILE_LIST_ID * list_p,
       return;
     }
 
+  /* The count is read only by debug assertions and by the query list log, so a release build without the log does not
+   * pay a locked add for each list file. */
+#if defined (NDEBUG)
+  if (!prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
+    {
+      return;
+    }
+#endif /* NDEBUG */
+
   THREAD_ENTRY *main_thread_p = thread_get_main_thread (thread_p);
   main_thread_p->m_qlist_count.fetch_add (inc);
 
