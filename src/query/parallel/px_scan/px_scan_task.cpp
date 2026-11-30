@@ -499,7 +499,7 @@ namespace parallel_scan
 	    else if (er_errid () == NO_ERROR && qexec_batch_filter_eligible (m_xasl))
 	      {
 		/* the rows go on one by one (a join, a subquery, ...): the filter alone runs a chunk at a time */
-		m_batch_rows = scan_batch_open_rows (&thread_ref, m_scan_id, m_xasl->spec_list, m_vd);
+		m_batch_rows = scan_batch_open_rows (&thread_ref, m_scan_id, m_xasl->spec_list, m_xasl, m_vd);
 	      }
 	  }
       }
@@ -553,7 +553,7 @@ namespace parallel_scan
 	    else if (er_errid () == NO_ERROR && qexec_batch_filter_eligible (m_xasl))
 	      {
 		/* the rows go on one by one (a join, a subquery, ...): the filter alone runs a chunk at a time */
-		m_batch_rows = scan_batch_open_rows (&thread_ref, m_scan_id, m_xasl->spec_list, m_vd);
+		m_batch_rows = scan_batch_open_rows (&thread_ref, m_scan_id, m_xasl->spec_list, m_xasl, m_vd);
 	      }
 	  }
       }

@@ -143,9 +143,7 @@ struct scan_batch_keep
   HEAP_CACHE_ATTRINFO *pred_attr_cache;
   HEAP_CACHE_ATTRINFO *rest_attr_cache;
   const val_descr *vd;		/* the execution's: the constants the leaves resolved through it live as long as it */
-  bool has_rtf;			/* the plan has the runtime filter's term, on the key in rtf_val */
-  bool rtf_is_date;
-  const DB_VALUE *rtf_val;
+  bool has_rtf;			/* the plan was built with runtime filter term(s) */
   const char *declined_why;	/* no plan: the build declined these inputs, and why -- the next open from the same
 				 * inputs goes to the row path without building again */
 };
@@ -193,6 +191,7 @@ struct heap_scan_id
   size_t batch_copy_cap;
   struct access_spec_node *batch_spec;	/* the spec the batch was opened on: scan_end_scan () parks the plan in its
 					 * keep (SCAN_BATCH_KEEP); NULL frees it */
+  struct xasl_node *batch_rtf_xasl;	/* XASL node owning rtf_list for batch filter iterator accounting, or NULL */
 
   /* sector-based heap scan (CBRD-28043): the scan reads the page bitmap its open took (after the statement's
    * snapshot) in file order instead of following the page links; a rewind walks the same bitmap again, unless the
@@ -247,6 +246,7 @@ struct parallel_heap_scan_id
   char *batch_copy;
   size_t batch_copy_cap;
   struct access_spec_node *batch_spec;
+  struct xasl_node *batch_rtf_xasl;
   /* the sector-based heap scan fields of heap_scan_id, in the same place (a scan goes between the two layouts:
    * the parallel fields below must survive a serial open, e.g. the trace storage across partitions) */
   bool sector_order;
@@ -859,22 +859,22 @@ namespace cubxasl
   struct aggregate_list_node;
 }
 struct valptr_list_node;
-/* a heap scan whose rows go on row by row (a join, a subquery, ...): its filter run a chunk at a time inside
- * scan_next_scan (); true when it does */
+/* a heap scan whose rows go on row by row (a join, a subquery, ...): its filter (and any pushed hash-join RTFs on
+ * xasl->rtf_list) run a chunk at a time inside scan_next_scan (); true when it does */
 extern bool scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
-				    val_descr * vd);
+				    struct xasl_node *xasl, val_descr * vd);
 /* the same for a parallel worker's scan, whose rows go through the rows node (scan_batch_rows_consume ()) */
 extern bool scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
-				  val_descr * vd);
+				  struct xasl_node *xasl, val_descr * vd);
 extern bool scan_batch_retry_as_filter (SCAN_ID * scan_id);
 /* the heap scan's data filter compiled now, as its first row would compile it: before the block's programs are
  * settled for a page batch, which share the filter's values */
 extern void scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
-/* the consumer's block: a hash join's runtime filter on it (xasl->rtf) becomes the plan's last filter term; proj is
+/* the consumer's block: any hash join runtime filters on it (xasl->rtf_list) become trailing filter terms; proj is
  * a projecting block's output list (its program settled), whose columns the plan computes as vectors.  The spec
  * keeps the plan between the scan's opens (SCAN_BATCH_KEEP) */
 extern int scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
-			    const struct xasl_node *xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
+			    struct xasl_node *xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
 			    const struct expr_batch_gby_map *gby, const struct valptr_list_node *proj);
 /* the spec's kept plan and what the scan still holds of the batch, for good: the end of the execution
  * (qexec_clear_xasl ()), on the thread that executed the clone */

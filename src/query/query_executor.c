@@ -2833,6 +2833,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
     {
       hjoin_build_clear (thread_p, xasl);
     }
+  hjoin_rtf_free_list (thread_p, xasl);
   xasl->executed_parallelism = 0;
 
   /* clear the head node */
@@ -17122,7 +17123,8 @@ qexec_batch_filter_eligible (const XASL_NODE * xasl)
   return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec && !XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
 	  && spec->type == TARGET_CLASS
 	  && spec->access == ACCESS_METHOD_SEQUENTIAL && spec->s_id.type == S_HEAP_SCAN
-	  && !spec->s_id.mvcc_select_lock_needed && spec->where_pred != NULL
+	  && !spec->s_id.mvcc_select_lock_needed
+	  && (spec->where_pred != NULL || (xasl->rtf_list != NULL && xasl->rtf_list->count > 0))
 	  && xasl->scan_op_type == S_SELECT && !QEXEC_IS_MULTI_TABLE_UPDATE_DELETE (xasl)
 	  && xasl->selected_upd_list == NULL && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
 }
@@ -18490,10 +18492,11 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 
 	      if (opened == 0)
 		{
-		  (void) scan_batch_open_filter (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, &xasl_state->vd);
+		  (void) scan_batch_open_filter (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, xasl,
+						 &xasl_state->vd);
 		}
 	      else if (scan_batch_retry_as_filter (&xasl->curr_spec->s_id)
-		       && !scan_batch_open_filter (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec,
+		       && !scan_batch_open_filter (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, xasl,
 						   &xasl_state->vd) && consumer_why != NULL)
 		{
 		  xasl->curr_spec->s_id.s.hsid.batch_why_not = consumer_why;
@@ -18503,7 +18506,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
       else if (qexec_batch_filter_eligible (xasl))
 	{
 	  /* the rows go on one by one (a join, a subquery, ...), but the scan runs its filter a chunk at a time */
-	  (void) scan_batch_open_filter (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, &xasl_state->vd);
+	  (void) scan_batch_open_filter (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, xasl, &xasl_state->vd);
 	}
 
       while ((ls_scan = qexec_next_root_row (thread_p, xasl)) == S_SUCCESS)
@@ -18550,6 +18553,17 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  /* set scan item as qualified */
 	  qualified = true;
 	  scan_ptr_qualified = false;
+
+	  if (xasl->rtf_list != NULL)
+	    {
+	      bool skip_batch = (xasl->curr_spec != NULL && xasl->curr_spec->s_id.type == S_HEAP_SCAN
+				 && xasl->curr_spec->s_id.s.hsid.batch_iter
+				 && !xasl->curr_spec->s_id.s.hsid.batch_rowmode);
+	      if (!hjoin_rtf_list_pass_row (xasl, skip_batch, NULL))
+		{
+		  continue;
+		}
+	    }
 
 	  if (xasl->bptr_list)
 	    {
@@ -26271,6 +26285,11 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
 #endif
 
+      if (hjoin_chain_has_hash_probe (xasl))
+	{
+	  hjoin_prepare_chain_before_aptrs (xasl);
+	}
+
       /* evaluate all the aptr lists in all scans */
       for (xptr = xasl; xptr; xptr = xptr->scan_ptr)
 	{
@@ -26908,6 +26927,9 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  xptr->curr_spec = NULL;
 		}
 	    }
+
+	  /* Release pushed runtime filters and copy trace stats back to owner HASHBUILD_PROC nodes. */
+	  hjoin_chain_release_rtfs (thread_p, xasl);
 
 	  /* Phase 2 EOF drain for any spilled streaming hash join stages (driving scan is closed above, so no
 	   * permanent file page latch is held during Phase 2). */

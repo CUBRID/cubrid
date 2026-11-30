@@ -70,6 +70,33 @@ hjoin_part_of_hash (UINT64 h64, int num_parts)
 #if defined (SERVER_MODE) || defined (SA_MODE)
 
 /*
+ * Blocked Bloom runtime filter (single 64-bit word, 2 bits per key: 1 cache-line load per probe).
+ */
+typedef struct hjoin_runtime_filter HJOIN_RUNTIME_FILTER;
+struct hjoin_runtime_filter
+{
+  UINT64 *words;		/* [word_mask + 1] 64-bit blocks */
+  UINT64 word_mask;		/* (num_words - 1), power-of-2 - 1 */
+  UINT64 n_keys;		/* build rows inserted into the filter */
+};
+
+static inline void
+hjoin_rtf_insert_hash64 (HJOIN_RUNTIME_FILTER * rtf, UINT64 h64)
+{
+  UINT64 idx = (h64 >> 6) & rtf->word_mask;
+  UINT64 mask = (1ULL << (h64 & 63)) | (1ULL << ((h64 >> 26) & 63));
+  rtf->words[idx] |= mask;
+}
+
+static inline bool
+hjoin_rtf_test_hash64 (const HJOIN_RUNTIME_FILTER * rtf, UINT64 h64)
+{
+  UINT64 idx = (h64 >> 6) & rtf->word_mask;
+  UINT64 mask = (1ULL << (h64 & 63)) | (1ULL << ((h64 >> 26) & 63));
+  return (rtf->words[idx] & mask) == mask;
+}
+
+/*
  * Per-key compile-time resolved domain, converter, and uncoerced comparison.
  */
 typedef struct hjoin_key_domain HJOIN_KEY_DOMAIN;
@@ -126,16 +153,50 @@ struct hashprobe_stats
 /* Opaque runtime state structs owned by HASHBUILD_PROC and TARGET_HASH_PROBE */
 struct hjoin_build_state;
 struct hjoin_probe_state;
-struct hjoin_rtf_list;
+
+/*
+ * One pushed runtime filter entry attached to a driving scan XASL_NODE.
+ */
+typedef struct hjoin_rtf_entry HJOIN_RTF_ENTRY;
+struct hjoin_rtf_entry
+{
+  const HJOIN_RUNTIME_FILTER *rtf;	/* owned by build_xasl->proc.hashbuild.build_state */
+  XASL_NODE *build_xasl;	/* owner HASHBUILD_PROC for trace stats */
+  int key_cnt;			/* 1 .. HJOIN_RTF_MAX_KEYS */
+  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];	/* probe key DB_VALUE slots in driving scan's val_list */
+  const HJOIN_KEY_DOMAIN *key_domains;	/* [key_cnt] borrowed from probe_spec */
+  INT64 rows;
+  INT64 dropped;
+  INT64 off_at;			/* 0 while active, row count when adaptive disable turned it off */
+  bool applied;
+  bool active;			/* false after adaptive disable */
+  bool in_batch;		/* true while expr_batch evaluates this entry on heap pages */
+};
+
+typedef struct hjoin_rtf_list HJOIN_RTF_LIST;
+struct hjoin_rtf_list
+{
+  int count;
+  HJOIN_RTF_ENTRY entries[HJOIN_RTF_MAX_PER_SCAN];
+};
 
 /* Converter lookup (used by stream_to_xasl.c on unpack) */
 extern TP_VALUE_CONVERTER hjoin_key_converter (int conv_kind, DB_TYPE source, const TP_DOMAIN * common);
 
-/* Chain preparation & latch checks */
+/* Chain preparation, RTF pushdown & latch checks */
+extern void hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl);
 extern int hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 					    bool * empty_short_circuit);
+extern void hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_dptr_and_hash_probe (const XASL_NODE * root_xasl);
+
+/* Multi-stage Blocked Bloom RTF runtime helpers */
+extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);
+extern void hjoin_rtf_list_mark_applied (XASL_NODE * xasl);
+extern unsigned int hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
+extern bool hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out);
+extern void hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 
 /* HASHBUILD_PROC lifecycle (serial in-memory) */
 extern int hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID query_id, VAL_DESCR * vd);

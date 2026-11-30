@@ -56,6 +56,7 @@
 #include "config.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -69,9 +70,11 @@
 #include "fetch.h"
 #include "heap_file.h"
 #include "memory_alloc.h"
+#include "memory_hash.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "query_hash_join.h"
 #include "query_opfunc.h"
 #include "query_sum_accumulator.h"
 #include "language_support.h"
@@ -132,8 +135,43 @@ enum eb_op
 
 #define EB_MASK_DEPTH (8)
 
-/* kid_leaf: the runtime filter's lookup (eb_rtf_kid ()) */
-#define EB_KID_RTF (-2)
+/* kid_leaf: runtime filter slot s is encoded as EB_KID_RTF_BASE - s (i.e. -2, -3, ...) */
+#define EB_KID_RTF_BASE (-2)
+
+typedef enum eb_rtf_key_mode
+{
+  EB_RTF_KEY_INT16 = 0,		/* EB_I64 -> SMALLINT */
+  EB_RTF_KEY_INT32,		/* EB_I64 -> INTEGER or DATE */
+  EB_RTF_KEY_INT64,		/* EB_I64 -> BIGINT */
+  EB_RTF_KEY_FLOAT,		/* EB_F64 -> FLOAT (canon -0.0/NaN) */
+  EB_RTF_KEY_DOUBLE_FROM_F,	/* EB_F64 -> DOUBLE (canon -0.0/NaN) */
+  EB_RTF_KEY_DOUBLE_FROM_I,	/* EB_I64 -> DOUBLE (canon -0.0/NaN) */
+  EB_RTF_KEY_NUM_FROM_I,	/* EB_I64 -> fixed NUMERIC(target_prec, target_scale) */
+  EB_RTF_KEY_NUM_FROM_N,	/* EB_N64 / EB_NUM -> fixed NUMERIC(target_prec, target_scale) */
+  EB_RTF_KEY_STR		/* EB_STR -> CHAR / VARCHAR same codeset, target_collation */
+} EB_RTF_KEY_MODE;
+
+typedef struct eb_rtf_key EB_RTF_KEY;
+struct eb_rtf_key
+{
+  int vec;
+  int col;
+  EB_RTF_KEY_MODE mode;
+  int target_prec;
+  int target_scale;
+  int scale_diff;		/* target_scale - col_scale (>= 0) */
+  int target_collation;
+};
+
+typedef struct eb_rtf_slot EB_RTF_SLOT;
+struct eb_rtf_slot
+{
+  const HJOIN_RUNTIME_FILTER *rtf;
+  int entry_idx;		/* index in HJOIN_RTF_LIST::entries[] */
+  int key_cnt;
+  bool active;
+  EB_RTF_KEY keys[HJOIN_RTF_MAX_KEYS];
+};
 
 /* The per-page loops read only these four words per vector; what a vector is made of
  * (its column, its scalar's source, a NUMERIC column's domain) sits in EB_VEC_SRC, read
@@ -420,11 +458,9 @@ struct expr_batch_plan
 
   void *filter;			/* the compiled scan filter (EXPR_PRED) */
   EXPR_PROG *prog;		/* the aggregate operand program, when one is active */
-  /* the runtime filter (EXPR_BATCH_INPUTS), its lookup, and the key column's vector; NULL without one */
-  const struct hjoin_runtime_filter *rtf;
-  EXPR_BATCH_RTF_CONTAINS rtf_contains;
-  int rtf_vec;
-  int rtf_col;
+  /* Multi-stage Blocked Bloom runtime filters evaluated as trailing AND terms. */
+  EB_RTF_SLOT rtfs[HJOIN_RTF_MAX_PER_SCAN];
+  int n_rtfs;
   HEAP_CACHE_ATTRINFO *pred_attr_cache;	/* armed per surviving row for the per-row terms */
   bool arm_pred_cache;
 
@@ -2259,50 +2295,240 @@ eb_build_filter (EB_BUILD * b)
   return NO_ERROR;
 }
 
-/* The hash join's runtime filter over the scan's key column (query_hash_join.c, hjoin_rtf_*), the AND chain's
- * last term: the terms before it shrink the selection it looks up.  The key cell's attribute comes from the slot
- * map (the same regu lists hjoin_rtf_build () found the cell in), its vector from eb_new_col_vec ().  A key the
- * batch cannot place or would not compare as the filter does declines the plan: the row path, which applies the
- * filter itself, runs the scan instead. */
+/* Multi-stage Blocked Bloom runtime filter leaves (query_hash_join.h): each eligible entry in b->in->rtf_list becomes
+ * a trailing AND term so earlier selective filters shrink the rows before RTF probing. Supports single- and
+ * multi-column keys for exact-domain and compile-time fixed converted domains (integers, DATE, FLOAT/DOUBLE, fixed
+ * NUMERIC scale-up, same-codeset CHAR/VARCHAR). Entries the batch cannot evaluate stay on the row path
+ * (entry->in_batch = false) without declining unrelated filter terms. */
 static int
 eb_build_rtf_leaf (EB_BUILD * b)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
-  HEAP_CACHE_ATTRINFO *attr_cache = NULL;
-  ATTR_ID attrid = NULL_ATTRID;
-  int *kids;
-  int vec;
+  HJOIN_RTF_LIST *list = b->in->rtf_list;
 
-  if (b->in->rtf == NULL)
+  if (list == NULL || list->count <= 0)
     {
       return NO_ERROR;
     }
-  if (b->in->rtf_contains == NULL || b->in->rtf_val == NULL
-      || !eb_slot_lookup (b, b->in->rtf_val, &attrid, &attr_cache))
+
+  for (int i = 0; i < list->count; i++)
     {
-      return eb_decline (b, "the runtime filter's key is not a column the scan fetches");
+      HJOIN_RTF_ENTRY *e = &list->entries[i];
+      e->in_batch = false;
+
+      if (!e->active || e->rtf == NULL || e->key_cnt <= 0 || e->key_cnt > HJOIN_RTF_MAX_KEYS
+	  || e->key_domains == NULL || plan->n_rtfs >= HJOIN_RTF_MAX_PER_SCAN)
+	{
+	  continue;
+	}
+
+      EB_RTF_SLOT slot;
+      memset (&slot, 0, sizeof (slot));
+      slot.rtf = e->rtf;
+      slot.entry_idx = i;
+      slot.key_cnt = e->key_cnt;
+      slot.active = true;
+
+      bool ok = true;
+      for (int k = 0; k < e->key_cnt; k++)
+	{
+	  HEAP_CACHE_ATTRINFO *attr_cache = NULL;
+	  ATTR_ID attrid = NULL_ATTRID;
+	  const HJOIN_KEY_DOMAIN *kd = &e->key_domains[k];
+	  const TP_DOMAIN *target_dom = (kd->common_dom != NULL) ? kd->common_dom : kd->probe_dom;
+
+	  if (e->key_vals[k] == NULL || target_dom == NULL
+	      || !eb_slot_lookup (b, e->key_vals[k], &attrid, &attr_cache))
+	    {
+	      ok = false;
+	      break;
+	    }
+
+	  DB_TYPE target_type = TP_DOMAIN_TYPE (target_dom);
+	  bool saved_allow_str = b->allow_str;
+	  if (target_type == DB_TYPE_CHAR || target_type == DB_TYPE_VARCHAR)
+	    {
+	      b->allow_str = true;
+	    }
+	  int vec = eb_new_col_vec (b, attr_cache, attrid);
+	  b->allow_str = saved_allow_str;
+	  if (vec < 0)
+	    {
+	      b->why_not = NULL;
+	      ok = false;
+	      break;
+	    }
+
+	  int col = eb_col_of_vec (plan, vec);
+	  if (col < 0)
+	    {
+	      ok = false;
+	      break;
+	    }
+
+	  DB_TYPE col_type = (DB_TYPE) plan->vecs[vec].dbtype;
+	  int col_etype = plan->vecs[vec].etype;
+	  EB_RTF_KEY *rk = &slot.keys[k];
+	  rk->vec = vec;
+	  rk->col = col;
+	  rk->target_prec = 0;
+	  rk->target_scale = 0;
+	  rk->scale_diff = 0;
+	  rk->target_collation = 0;
+
+	  switch (target_type)
+	    {
+	    case DB_TYPE_SMALLINT:
+	      if (col_type == DB_TYPE_SMALLINT && col_etype == EB_I64)
+		{
+		  rk->mode = EB_RTF_KEY_INT16;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    case DB_TYPE_INTEGER:
+	      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER) && col_etype == EB_I64)
+		{
+		  rk->mode = EB_RTF_KEY_INT32;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    case DB_TYPE_DATE:
+	      if (col_type == DB_TYPE_DATE && col_etype == EB_I64)
+		{
+		  rk->mode = EB_RTF_KEY_INT32;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    case DB_TYPE_BIGINT:
+	      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+		  && col_etype == EB_I64)
+		{
+		  rk->mode = EB_RTF_KEY_INT64;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    case DB_TYPE_FLOAT:
+	      if (col_type == DB_TYPE_FLOAT && col_etype == EB_F64)
+		{
+		  rk->mode = EB_RTF_KEY_FLOAT;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    case DB_TYPE_DOUBLE:
+	      if ((col_type == DB_TYPE_FLOAT || col_type == DB_TYPE_DOUBLE) && col_etype == EB_F64)
+		{
+		  rk->mode = EB_RTF_KEY_DOUBLE_FROM_F;
+		}
+	      else if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+		       && col_etype == EB_I64)
+		{
+		  rk->mode = EB_RTF_KEY_DOUBLE_FROM_I;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    case DB_TYPE_NUMERIC:
+	      {
+		int tprec = target_dom->precision;
+		int tscale = target_dom->scale;
+		if (tprec <= 0 || tprec > 38 || tprec == DB_DEFAULT_NUMERIC_PRECISION || tscale < 0 || tscale > tprec)
+		  {
+		    ok = false;
+		    break;
+		  }
+		if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+		    && col_etype == EB_I64)
+		  {
+		    rk->mode = EB_RTF_KEY_NUM_FROM_I;
+		    rk->target_prec = tprec;
+		    rk->target_scale = tscale;
+		    rk->scale_diff = tscale;
+		  }
+		else if (col_type == DB_TYPE_NUMERIC && EB_IS_NUM (col_etype) && plan->cols[col].scale >= 0
+			 && tscale >= plan->cols[col].scale)
+		  {
+		    rk->mode = EB_RTF_KEY_NUM_FROM_N;
+		    rk->target_prec = tprec;
+		    rk->target_scale = tscale;
+		    rk->scale_diff = tscale - plan->cols[col].scale;
+		  }
+		else
+		  {
+		    ok = false;
+		  }
+	      }
+	      break;
+
+	    case DB_TYPE_CHAR:
+	    case DB_TYPE_VARCHAR:
+	      if ((col_type == DB_TYPE_CHAR || col_type == DB_TYPE_VARCHAR) && col_etype == EB_STR
+		  && plan->cols[col].codeset == TP_DOMAIN_CODESET (target_dom)
+		  && (target_dom->precision == TP_FLOATING_PRECISION_VALUE
+		      || target_dom->precision == DB_DEFAULT_PRECISION
+		      || plan->vsrc[vec].precision <= target_dom->precision))
+		{
+		  rk->mode = EB_RTF_KEY_STR;
+		  rk->target_collation = target_dom->collation_id;
+		}
+	      else
+		{
+		  ok = false;
+		}
+	      break;
+
+	    default:
+	      ok = false;
+	      break;
+	    }
+
+	  if (!ok)
+	    {
+	      break;
+	    }
+	}
+
+      if (!ok)
+	{
+	  continue;
+	}
+
+      int *kids = (plan->kid_leaf == NULL)
+	? (int *) db_private_alloc (b->thread_p, sizeof (int) * (plan->n_kids + 1))
+	: (int *) db_private_realloc (b->thread_p, plan->kid_leaf, sizeof (int) * (plan->n_kids + 1));
+      if (kids == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      int slot_idx = plan->n_rtfs++;
+      plan->rtfs[slot_idx] = slot;
+      plan->kid_leaf = kids;
+      plan->kid_leaf[plan->n_kids++] = EB_KID_RTF_BASE - slot_idx;
+      e->in_batch = true;
     }
-  vec = eb_new_col_vec (b, attr_cache, attrid);
-  if (vec < 0)
-    {
-      return eb_decline (b, "the runtime filter's key column is not one the batch decodes");
-    }
-  if (plan->vecs[vec].etype != EB_I64 || (plan->vecs[vec].dbtype == DB_TYPE_DATE) != b->in->rtf_is_date)
-    {
-      /* hjoin_rtf_key (): a key of another type is not compared, the join decides */
-      return eb_decline (b, "the runtime filter's key column is not one it compares");
-    }
-  kids = (int *) db_private_realloc (b->thread_p, plan->kid_leaf, sizeof (int) * (plan->n_kids + 1));
-  if (kids == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  plan->kid_leaf = kids;
-  plan->kid_leaf[plan->n_kids++] = EB_KID_RTF;
-  plan->rtf = b->in->rtf;
-  plan->rtf_contains = b->in->rtf_contains;
-  plan->rtf_vec = vec;
-  plan->rtf_col = eb_col_of_vec (plan, vec);
+
   return NO_ERROR;
 }
 
@@ -2537,7 +2763,24 @@ eb_choose_pointed (EXPR_BATCH_PLAN * plan)
 	{
 	  leaf_uses += (plan->leaves[i].vec == col->vec) + (plan->leaves[i].vec2 == col->vec);
 	}
-      leaf_uses += (plan->rtf != NULL && plan->rtf_vec == col->vec);	/* read like a raw leaf's column */
+      for (i = 0; i < plan->n_rtfs; i++)
+	{
+	  for (int k = 0; k < plan->rtfs[i].key_cnt; k++)
+	    {
+	      if (plan->rtfs[i].keys[k].vec == col->vec)
+		{
+		  if (EB_IS_NUM (v->etype))
+		    {
+		      /* NUMERIC RTF keys read decoded EB_N64 / EB_NUM vectors */
+		      other_uses++;
+		    }
+		  else
+		    {
+		      leaf_uses++;
+		    }
+		}
+	    }
+	}
       for (i = 0; i < plan->n_steps; i++)
 	{
 	  const EB_STEP *st = &plan->steps[i];
@@ -3638,7 +3881,8 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       *why_not = "records are copied, not peeked";
       return NULL;
     }
-  if (in->agg_list == NULL && !in->has_filter && in->proj == NULL)
+  if (in->agg_list == NULL && !in->has_filter && (in->rtf_list == NULL || in->rtf_list->count <= 0)
+      && in->proj == NULL)
     {
       *why_not = "neither a filter nor an aggregate for the batch to run";
       return NULL;
@@ -3686,7 +3930,7 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
 	  rc = eb_decline (&b, "the recursion limit reaches the expressions");
 	}
     }
-  if (rc == NO_ERROR && in->agg_list == NULL && plan->n_raw_kids == 0 && plan->rtf == NULL && plan->proj_prog == NULL)
+  if (rc == NO_ERROR && in->agg_list == NULL && plan->n_raw_kids == 0 && plan->n_rtfs == 0 && plan->proj_prog == NULL)
     {
       /* a projection gains from a filter term the batch runs as arrays -- a raw leaf, or the runtime filter's
        * lookup (eb_build_rtf_leaf ()), whose dropped rows leave before any column but the key is read -- or from
@@ -4906,58 +5150,304 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
  * path's hjoin_rtf_pass () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
  * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
  * whole selection went through: a chunk the row path re-runs is counted there. */
-static int
-eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
+static inline unsigned int
+eb_rtf_reduce_u32 (unsigned int hash)
 {
-  /* the keys read first, then looked up together (one call, the slots fetched ahead), then the selection kept:
-   * a row the filter left UNKNOWN stays, a NULL key goes */
-  INT64 keys[EB_CAP_MAX];
-  unsigned char got_key[EB_CAP_MAX], hit[EB_CAP_MAX];
-  int j, n = 0, n_keys = 0, seen = 0, kept = 0;
+  return (hash == UINT_MAX) ? 0u : hash;
+}
+
+static inline unsigned int
+eb_rtf_shiftmult32 (unsigned int key)
+{
+  const unsigned int c2 = 0x27d4eb2du;
+
+  key = (key ^ 61u) ^ (key >> 16);
+  key += (key << 3);
+  key ^= (key >> 4);
+  key *= c2;
+  key ^= (key >> 15);
+  return eb_rtf_reduce_u32 (key);
+}
+
+static inline unsigned int
+eb_rtf_fold_step (unsigned int h, unsigned int tmp)
+{
+  h = ROTL32 (h, 13);
+  h ^= tmp;
+  if (h == 0)
+    {
+      h = tmp;
+    }
+  return h;
+}
+
+/* Compute canonical per-column hash matching qdata_hash_scan_value(..., UINT_MAX).
+ * Returns 1 with *tmp_out set, 0 if NULL (drop row), -1 to fallback chunk to row path. */
+static inline int
+eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const EB_RTF_KEY * rk, int r,
+		     unsigned int *tmp_out)
+{
+  switch (rk->mode)
+    {
+    case EB_RTF_KEY_INT16:
+      {
+	int64_t iv = 0;
+	double unused = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) (short) iv);
+	return 1;
+      }
+
+    case EB_RTF_KEY_INT32:
+      {
+	int64_t iv = 0;
+	double unused = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) iv);
+	return 1;
+      }
+
+    case EB_RTF_KEY_INT64:
+      {
+	int64_t iv = 0;
+	double unused = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	unsigned int x = (unsigned int) (iv >> 32);
+	unsigned int y = (unsigned int) (uint64_t) iv;
+	*tmp_out = eb_rtf_shiftmult32 (x ^ y);
+	return 1;
+      }
+
+    case EB_RTF_KEY_FLOAT:
+      {
+	int64_t unused = 0;
+	double dv = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &unused, &dv);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	float fv = (float) dv;
+	if (fv == 0.0f)
+	  {
+	    fv = 0.0f;
+	  }
+	else if (isnan (fv))
+	  {
+	    fv = NAN;
+	  }
+	unsigned int x = 0;
+	memcpy (&x, &fv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 (x & 0xFFFFFFF0u);
+	return 1;
+      }
+
+    case EB_RTF_KEY_DOUBLE_FROM_F:
+    case EB_RTF_KEY_DOUBLE_FROM_I:
+      {
+	int64_t iv = 0;
+	double dv = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &dv);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	if (rk->mode == EB_RTF_KEY_DOUBLE_FROM_I)
+	  {
+	    dv = (double) iv;
+	  }
+	if (dv == 0.0)
+	  {
+	    dv = 0.0;
+	  }
+	else if (isnan (dv))
+	  {
+	    dv = NAN;
+	  }
+	unsigned int x[2];
+	memcpy (x, &dv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 ((x[0] & 0xFFFFFFF0u) ^ (x[1] & 0xFFFFFFF0u));
+	return 1;
+      }
+
+    case EB_RTF_KEY_NUM_FROM_I:
+    case EB_RTF_KEY_NUM_FROM_N:
+      {
+	uint128_t mag = 0;
+	if (rk->mode == EB_RTF_KEY_NUM_FROM_I)
+	  {
+	    int64_t iv = 0;
+	    double unused = 0.0;
+	    int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	    if (got <= 0)
+	      {
+		return got;
+	      }
+	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
+	  }
+	else
+	  {
+	    const EB_VEC *v = &plan->vecs[rk->vec];
+	    if (v->isnull[r])
+	      {
+		return 0;
+	      }
+	    int unused_scale = 0;
+	    __int128 c = eb_num_signed (v, r, &unused_scale);
+	    mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
+	  }
+
+	uint128_t limit = (uint128_t) eb_pow10_i128 (rk->target_prec);
+	if (rk->scale_diff > 0)
+	  {
+	    uint128_t mul = (uint128_t) eb_pow10_i128 (rk->scale_diff);
+	    if (mul == 0 || mag > (limit - 1) / mul)
+	      {
+		return -1;
+	      }
+	    mag *= mul;
+	  }
+	if (mag >= limit)
+	  {
+	    return -1;
+	  }
+
+	unsigned char buf[DB_NUMERIC_BUF_SIZE];
+	for (int bi = DB_NUMERIC_BUF_SIZE - 1; bi >= 0; bi--)
+	  {
+	    buf[bi] = (unsigned char) (mag & 0xFFu);
+	    mag >>= 8;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 (numeric_repr_fold32 (buf));
+	return 1;
+      }
+
+    case EB_RTF_KEY_STR:
+      {
+	const char *str = NULL;
+	int len = 0;
+	int got = eb_cell_str (&plan->cols[rk->col], r, eb_col_loc (plan, batch, rk->col, r), &batch->layout[r],
+			       &str, &len);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	int i = len;
+	for (i--; 0 <= i && str[i]; i--)
+	  {
+	    if (str[i] != 0x20)
+	      {
+		break;
+	      }
+	  }
+	i++;
+	if (i <= 0 || str[0] == 0)
+	  {
+	    *tmp_out = 0u;
+	  }
+	else
+	  {
+	    unsigned int h = MHT2STR_COLL (rk->target_collation, (const unsigned char *) str, i);
+	    *tmp_out = eb_rtf_reduce_u32 (h);
+	  }
+	return 1;
+      }
+    }
+  return -1;
+}
+
+static int
+eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
+{
+  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
+  const HJOIN_RUNTIME_FILTER *rtf = slot->rtf;
+  int j, n = 0, seen = 0, kept = 0;
 
   assert (batch->n_sel <= EB_CAP_MAX);
-  for (j = 0; j < batch->n_sel; j++)
-    {
-      int r = batch->sel[j];
-      int64_t key = 0;
-      double unused = 0;
-      int got;
 
-      got_key[j] = 0;
-      if (plan->unk[r])
+  if (slot->key_cnt == 1 && slot->keys[0].mode == EB_RTF_KEY_INT32)
+    {
+      /* Hot-path specialization for single-column INT / DATE keys (TPC-H PK/FK joins). */
+      const int vec = slot->keys[0].vec;
+      const int col = slot->keys[0].col;
+      for (j = 0; j < batch->n_sel; j++)
 	{
-	  continue;
-	}
-      got = eb_leaf_side (plan, batch, plan->rtf_vec, plan->rtf_col, r, &key, &unused);
-      if (got < 0)
-	{
-	  return eb_fallback (plan, "a pointed cell the batch does not decode");
-	}
-      seen++;
-      if (got > 0)
-	{
-	  got_key[j] = 1;
-	  keys[n_keys++] = (INT64) key;
+	  int r = batch->sel[j];
+	  if (plan->unk[r])
+	    {
+	      batch->sel[n++] = r;
+	      continue;
+	    }
+	  int64_t iv = 0;
+	  double unused = 0.0;
+	  int got = eb_leaf_side (plan, batch, vec, col, r, &iv, &unused);
+	  if (got < 0)
+	    {
+	      return eb_fallback (plan, "a pointed cell the batch does not decode");
+	    }
+	  seen++;
+	  if (got > 0)
+	    {
+	      UINT32 h32 = eb_rtf_shiftmult32 ((unsigned int) (int) iv);
+	      if (hjoin_rtf_test_hash64 (rtf, hjoin_mix64 (h32)))
+		{
+		  batch->sel[n++] = r;
+		  kept++;
+		}
+	    }
 	}
     }
-  plan->rtf_contains (plan->rtf, keys, n_keys, hit);
-  for (j = 0, n_keys = 0; j < batch->n_sel; j++)
+  else
     {
-      int r = batch->sel[j];
-
-      if (plan->unk[r])
+      for (j = 0; j < batch->n_sel; j++)
 	{
-	  batch->sel[n++] = r;
-	}
-      else if (got_key[j] && hit[n_keys++])
-	{
-	  batch->sel[n++] = r;
-	  kept++;
+	  int r = batch->sel[j];
+	  if (plan->unk[r])
+	    {
+	      batch->sel[n++] = r;
+	      continue;
+	    }
+	  unsigned int h32 = 0;
+	  bool is_null = false;
+	  for (int k = 0; k < slot->key_cnt; k++)
+	    {
+	      unsigned int tmp = 0;
+	      int got = eb_rtf_hash_one_key (plan, batch, &slot->keys[k], r, &tmp);
+	      if (got < 0)
+		{
+		  return eb_fallback (plan, "a runtime filter key the batch does not decode");
+		}
+	      if (got == 0)
+		{
+		  is_null = true;
+		  break;
+		}
+	      h32 = eb_rtf_fold_step (h32, tmp);
+	    }
+	  seen++;
+	  if (!is_null && hjoin_rtf_test_hash64 (rtf, hjoin_mix64 (h32)))
+	    {
+	      batch->sel[n++] = r;
+	      kept++;
+	    }
 	}
     }
+
   batch->n_sel = n;
-  batch->rtf_rows += seen;
-  batch->rtf_dropped += seen - kept;
+  batch->rtf_rows[slot->entry_idx] += seen;
+  batch->rtf_dropped[slot->entry_idx] += seen - kept;
   return NO_ERROR;
 }
 
@@ -4978,23 +5468,34 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
   memset (plan->unk, 0, (size_t) batch->n_rows);
   for (i = 0; i < plan->n_kids; i++)
     {
-      if (plan->kid_leaf[i] == EB_KID_RTF)
+      if (plan->kid_leaf[i] <= EB_KID_RTF_BASE)
 	{
+	  int slot_idx = EB_KID_RTF_BASE - plan->kid_leaf[i];
+	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
+	  if (!slot->active)
+	    {
+	      continue;
+	    }
 	  if (batch->n_sel == 0)
 	    {
 	      break;
 	    }
-	  if (plan->vecs[plan->rtf_vec].kind != EB_VK_PTR && !plan->cols[plan->rtf_col].decoded)
+	  for (int k = 0; k < slot->key_cnt; k++)
 	    {
-	      rc = eb_extract (plan, batch, batch->sel, batch->n_sel, plan->rtf_col);
-	      if (rc != NO_ERROR)
+	      int vec = slot->keys[k].vec;
+	      int col = slot->keys[k].col;
+	      if (plan->vecs[vec].kind != EB_VK_PTR && !plan->cols[col].decoded)
 		{
-		  return rc;
+		  rc = eb_extract (plan, batch, batch->sel, batch->n_sel, col);
+		  if (rc != NO_ERROR)
+		    {
+		      return rc;
+		    }
 		}
 	    }
-	  rc = eb_rtf_kid (plan, batch);
+	  rc = eb_rtf_kid (plan, batch, slot_idx);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
@@ -5535,8 +6036,8 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
 {
   int rc, i;
 
-  batch->rtf_rows = 0;
-  batch->rtf_dropped = 0;
+  memset (batch->rtf_rows, 0, sizeof (batch->rtf_rows));
+  memset (batch->rtf_dropped, 0, sizeof (batch->rtf_dropped));
   if (batch->n_rows == 0)
     {
       batch->n_sel = 0;
@@ -6405,7 +6906,7 @@ expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char *why_not, i
   fprintf (fp, "%*cEXPR_BATCH: active, usecols %d (pointed %d), chunk %d rows, filter terms raw %d / row %d%s, "
 	   "shared values %d, vector steps %d, aggregates %d, pages %lld (row path %lld%s%s%s%s)\n",
 	   indent, ' ', plan->n_cols, n_pointed, plan->cap, plan->n_raw_kids, plan->n_row_kids,
-	   (plan->rtf != NULL) ? " + runtime filter" : "", plan->n_shared, plan->n_steps, plan->n_aggs,
+	   (plan->n_rtfs > 0) ? " + runtime filter" : "", plan->n_shared, plan->n_steps, plan->n_aggs,
 	   (long long) plan->pages, (long long) plan->pages_fallback, off_page, reprs,
 	   (plan->fallback_why != NULL) ? ", last: " : "", (plan->fallback_why != NULL) ? plan->fallback_why : "");
   if (plan->n_proj > 0)
@@ -6425,8 +6926,8 @@ expr_batch_reset (EXPR_BATCH * batch)
 {
   batch->n_rows = 0;
   batch->n_sel = 0;
-  batch->rtf_rows = 0;
-  batch->rtf_dropped = 0;
+  memset (batch->rtf_rows, 0, sizeof (batch->rtf_rows));
+  memset (batch->rtf_dropped, 0, sizeof (batch->rtf_dropped));
   batch->page_watcher = NULL;
 }
 
@@ -6464,42 +6965,31 @@ expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan)
  * none; a plan built without one takes none.  The term is the chain's last (eb_build_rtf_leaf ()); the array has
  * room for it from the build. */
 bool
-expr_batch_plan_rebind (EXPR_BATCH_PLAN * plan, const struct hjoin_runtime_filter *rtf, bool rtf_is_date,
-			EXPR_BATCH_RTF_CONTAINS rtf_contains)
+expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_list)
 {
-  bool built_with_rtf = (plan->rtf_contains != NULL);
+  bool has_rtf = (rtf_list != NULL && rtf_list->count > 0);
 
-  if ((rtf != NULL) != built_with_rtf)
-    {
-      return false;
-    }
-  if (rtf == NULL)
+  if (plan->n_rtfs == 0 && !has_rtf)
     {
       return true;
     }
-  if (rtf_contains == NULL || (plan->vecs[plan->rtf_vec].dbtype == DB_TYPE_DATE) != rtf_is_date)
-    {
-      return false;
-    }
-  plan->rtf = rtf;
-  plan->rtf_contains = rtf_contains;
-  if (plan->n_kids == 0 || plan->kid_leaf[plan->n_kids - 1] != EB_KID_RTF)
-    {
-      /* the term expr_batch_plan_rtf_off () took out comes back for the new filter */
-      plan->kid_leaf[plan->n_kids++] = EB_KID_RTF;
-    }
-  return true;
+  /* Plans with runtime filters are rebuilt per open so entry->in_batch flags, domains, and filter pointers
+   * always match the active execution cleanly. */
+  return false;
 }
 
-/* The runtime filter's term is the chain's last (eb_build_rtf_leaf ()): dropping it from the count takes it out
- * of eb_filter ()'s loop, and the next chunk runs the other terms alone; the plan keeps its key column and the
- * term's slot, so a later open may bring it back (expr_batch_plan_rebind ()). */
 void
-expr_batch_plan_rtf_off (EXPR_BATCH_PLAN * plan)
+expr_batch_plan_rtf_off_mask (EXPR_BATCH_PLAN * plan, unsigned int disabled_mask)
 {
-  if (plan != NULL && plan->rtf != NULL && plan->n_kids > 0 && plan->kid_leaf[plan->n_kids - 1] == EB_KID_RTF)
+  if (plan == NULL || disabled_mask == 0)
     {
-      plan->n_kids--;
-      plan->rtf = NULL;
+      return;
+    }
+  for (int s = 0; s < plan->n_rtfs; s++)
+    {
+      if ((disabled_mask & (1u << plan->rtfs[s].entry_idx)) != 0)
+	{
+	  plan->rtfs[s].active = false;
+	}
     }
 }

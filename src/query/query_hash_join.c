@@ -53,10 +53,14 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-#define HJOIN_MIN_BUCKETS	64
-#define HJOIN_SMALL_CHUNK_BYTES	4096
-#define HJOIN_MAX_CHUNK_BYTES	(256 * 1024)
-#define HJOIN_STACK_COLS	32
+#define HJOIN_MIN_BUCKETS		64
+#define HJOIN_SMALL_CHUNK_BYTES		4096
+#define HJOIN_MAX_CHUNK_BYTES		(256 * 1024)
+#define HJOIN_STACK_COLS		32
+
+#define HJOIN_RTF_MIN_WORDS		64
+#define HJOIN_RTF_MAX_WORDS		524288		/* 4 MiB max Blocked Bloom filter */
+#define HJOIN_RTF_MAX_BUILD_KEYS	4194304		/* 4M build keys cap for Bloom effectiveness */
 
 static inline size_t
 hjoin_radix_slice (UINT64 h64)
@@ -156,6 +160,10 @@ struct hjoin_build_state
   bool part0_evicted;
   QFILE_LIST_ID *build_spill[HJOIN_MAX_NUM_PARTS];
   bool spill_closed[HJOIN_MAX_NUM_PARTS];
+
+  bool want_rtf;
+  bool rtf_live_during_spill;
+  HJOIN_RUNTIME_FILTER *rtf;
 
   UINT64 total_rows;
   UINT64 null_key_rows;
@@ -698,14 +706,134 @@ hjoin_chain_has_dptr_and_hash_probe (const XASL_NODE * root_xasl)
   return has_hp && has_dptr;
 }
 
+static HJOIN_RUNTIME_FILTER *
+hjoin_rtf_alloc (size_t num_words)
+{
+  size_t pw = hjoin_next_pow2 (MAX (num_words, (size_t) HJOIN_RTF_MIN_WORDS));
+  HJOIN_RUNTIME_FILTER *rtf = (HJOIN_RUNTIME_FILTER *) malloc (sizeof (HJOIN_RUNTIME_FILTER));
+  if (rtf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RUNTIME_FILTER));
+      return NULL;
+    }
+  rtf->words = (UINT64 *) calloc (pw, sizeof (UINT64));
+  if (rtf->words == NULL)
+    {
+      free (rtf);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, pw * sizeof (UINT64));
+      return NULL;
+    }
+  rtf->word_mask = (UINT64) (pw - 1);
+  rtf->n_keys = 0;
+  return rtf;
+}
+
+static void
+hjoin_rtf_destroy (HJOIN_RUNTIME_FILTER * rtf)
+{
+  if (rtf == NULL)
+    {
+      return;
+    }
+  free (rtf->words);
+  free (rtf);
+}
+
+static size_t
+hjoin_rtf_words_for_keys (UINT64 n_keys, size_t max_words)
+{
+  /* 16 bits/key -> ~1.4% FP with 2 bits per 64-bit word (1 cache-line load). */
+  size_t need = (size_t) ((n_keys * 16ULL + 63ULL) / 64ULL);
+  size_t pw = hjoin_next_pow2 (MAX (need, (size_t) HJOIN_RTF_MIN_WORDS));
+  return MIN (pw, max_words);
+}
+
+static bool
+hjoin_val_in_val_list (const VAL_LIST * val_list, const DB_VALUE * target)
+{
+  if (val_list == NULL || target == NULL)
+    {
+      return false;
+    }
+  for (QPROC_DB_VALUE_LIST vp = val_list->valp; vp != NULL; vp = vp->next)
+    {
+      if (vp->val == target)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+static bool
+hjoin_probe_can_push_rtf (const XASL_NODE * driving_xasl, const HASH_PROBE_SPEC_TYPE * spec, DB_VALUE ** out_key_vals)
+{
+  if (driving_xasl == NULL || driving_xasl->spec_list == NULL || driving_xasl->val_list == NULL)
+    {
+      return false;
+    }
+  /* Never push RTF onto a preserved side (LEFT / RIGHT / ANTI). */
+  if (spec->join_type != JOIN_INNER && spec->join_type != JOIN_SEMI)
+    {
+      return false;
+    }
+  if (spec->key_cnt <= 0 || spec->key_cnt > HJOIN_RTF_MAX_KEYS || spec->key_domains == NULL)
+    {
+      return false;
+    }
+
+  REGU_VARIABLE_LIST pnode = spec->probe_key_list;
+  for (int i = 0; i < spec->key_cnt; i++, pnode = pnode->next)
+    {
+      if (pnode == NULL || pnode->value.type != TYPE_CONSTANT || pnode->value.xasl != NULL
+	  || pnode->value.conv != NULL || REGU_VARIABLE_IS_FLAGED (&pnode->value, REGU_VARIABLE_APPLY_COLLATION)
+	  || pnode->value.value.dbvalptr == NULL)
+	{
+	  return false;
+	}
+      if (!hjoin_val_in_val_list (driving_xasl->val_list, pnode->value.value.dbvalptr))
+	{
+	  return false;
+	}
+      if (out_key_vals != NULL)
+	{
+	  out_key_vals[i] = pnode->value.value.dbvalptr;
+	}
+    }
+  return true;
+}
+
+void
+hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl)
+{
+  bool rtf_enabled = prm_get_bool_value (PRM_ID_HASH_JOIN_RUNTIME_FILTER);
+
+  for (XASL_NODE * x = root_xasl ? root_xasl->scan_ptr : NULL; x != NULL; x = x->scan_ptr)
+    {
+      if (x->spec_list == NULL || x->spec_list->type != TARGET_HASH_PROBE)
+	{
+	  continue;
+	}
+      HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list);
+      if (spec->build_xasl != NULL && spec->build_xasl->type == HASHBUILD_PROC)
+	{
+	  spec->build_xasl->proc.hashbuild.key_domains = spec->key_domains;
+	  spec->build_xasl->proc.hashbuild.want_rtf = rtf_enabled && hjoin_probe_can_push_rtf (root_xasl, spec, NULL);
+	  memset (&spec->build_xasl->proc.hashbuild.stats, 0, sizeof (HASHBUILD_STATS));
+	  spec->build_xasl->proc.hashbuild.stats.rtf_keys = -1;
+	}
+      memset (&spec->stats, 0, sizeof (HASHPROBE_STATS));
+    }
+}
+
 int
 hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, bool * empty_short_circuit)
 {
-  (void) thread_p;
   if (empty_short_circuit != NULL)
     {
       *empty_short_circuit = false;
     }
+  hjoin_rtf_free_list (thread_p, root_xasl);
 
   for (XASL_NODE * x = root_xasl->scan_ptr; x != NULL; x = x->scan_ptr)
     {
@@ -729,9 +857,220 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 	    }
 	  return NO_ERROR;
 	}
+
+      if (bs != NULL && bs->rtf != NULL && bx->proc.hashbuild.want_rtf)
+	{
+	  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];
+	  if (hjoin_probe_can_push_rtf (root_xasl, spec, key_vals))
+	    {
+	      if (root_xasl->rtf_list == NULL)
+		{
+		  root_xasl->rtf_list = (HJOIN_RTF_LIST *) calloc (1, sizeof (HJOIN_RTF_LIST));
+		  if (root_xasl->rtf_list == NULL)
+		    {
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_RTF_LIST));
+		      return ER_OUT_OF_VIRTUAL_MEMORY;
+		    }
+		}
+	      if (root_xasl->rtf_list->count < HJOIN_RTF_MAX_PER_SCAN)
+		{
+		  HJOIN_RTF_ENTRY *e = &root_xasl->rtf_list->entries[root_xasl->rtf_list->count++];
+		  memset (e, 0, sizeof (*e));
+		  e->rtf = bs->rtf;
+		  e->build_xasl = bx;
+		  e->key_cnt = spec->key_cnt;
+		  for (int k = 0; k < spec->key_cnt; k++)
+		    {
+		      e->key_vals[k] = key_vals[k];
+		    }
+		  e->key_domains = spec->key_domains;
+		  e->active = true;
+		}
+	    }
+	}
     }
 
   return NO_ERROR;
+}
+
+void
+hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
+{
+  if (root_xasl == NULL || root_xasl->rtf_list == NULL)
+    {
+      return;
+    }
+
+  for (int i = 0; i < root_xasl->rtf_list->count; i++)
+    {
+      HJOIN_RTF_ENTRY *e = &root_xasl->rtf_list->entries[i];
+      if (e->build_xasl != NULL && e->build_xasl->type == HASHBUILD_PROC)
+	{
+	  HASHBUILD_STATS *st = &e->build_xasl->proc.hashbuild.stats;
+	  st->rtf_rows = e->rows;
+	  st->rtf_dropped = e->dropped;
+	  st->rtf_off = e->off_at;
+	  st->rtf_applied = e->applied;
+	}
+    }
+
+  hjoin_rtf_free_list (thread_p, root_xasl);
+}
+
+bool
+hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry)
+{
+  if (entry != NULL && entry->active && entry->dropped * 8 < entry->rows)
+    {
+      entry->active = false;
+      entry->off_at = entry->rows;
+      return true;
+    }
+  return false;
+}
+
+void
+hjoin_rtf_list_mark_applied (XASL_NODE * xasl)
+{
+  if (xasl == NULL || xasl->rtf_list == NULL)
+    {
+      return;
+    }
+  for (int i = 0; i < xasl->rtf_list->count; i++)
+    {
+      if (xasl->rtf_list->entries[i].rtf != NULL)
+	{
+	  xasl->rtf_list->entries[i].applied = true;
+	}
+    }
+}
+
+unsigned int
+hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped)
+{
+  unsigned int disabled_mask = 0;
+
+  if (xasl == NULL || xasl->rtf_list == NULL || rows == NULL || dropped == NULL)
+    {
+      return 0;
+    }
+
+  HJOIN_RTF_LIST *list = xasl->rtf_list;
+  for (int i = 0; i < list->count; i++)
+    {
+      HJOIN_RTF_ENTRY *e = &list->entries[i];
+      if (!e->in_batch || !e->active || rows[i] == 0)
+	{
+	  continue;
+	}
+      INT64 prev = e->rows;
+      e->applied = true;
+      e->rows += rows[i];
+      e->dropped += dropped[i];
+      if (prev < HJOIN_RTF_PROBE_SAMPLE && e->rows >= HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_entry_sample (e))
+	{
+	  disabled_mask |= (1u << i);
+	}
+    }
+  return disabled_mask;
+}
+
+bool
+hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out)
+{
+  if (disabled_mask_out != NULL)
+    {
+      *disabled_mask_out = 0;
+    }
+  if (xasl == NULL || xasl->rtf_list == NULL)
+    {
+      return true;
+    }
+
+  HJOIN_RTF_LIST *list = xasl->rtf_list;
+  for (int i = 0; i < list->count; i++)
+    {
+      HJOIN_RTF_ENTRY *e = &list->entries[i];
+      if (!e->active || e->rtf == NULL)
+	{
+	  continue;
+	}
+      if (skip_batch_entries && e->in_batch)
+	{
+	  continue;
+	}
+
+      e->applied = true;
+      DB_VALUE conv_vals[HJOIN_RTF_MAX_KEYS];
+      const DB_VALUE *key_ptrs[HJOIN_RTF_MAX_KEYS];
+      bool pass = true;
+
+      for (int k = 0; k < e->key_cnt; k++)
+	{
+	  db_make_null (&conv_vals[k]);
+	}
+
+      for (int k = 0; k < e->key_cnt; k++)
+	{
+	  int rc = hjoin_convert_key_value (&e->key_domains[k], true, e->key_vals[k], &conv_vals[k], &key_ptrs[k]);
+	  if (rc == 0)
+	    {
+	      /* NULL probe key never matches INNER/SEMI join -> drop row. */
+	      pass = false;
+	      break;
+	    }
+	  if (rc < 0)
+	    {
+	      /* Conversion failure: defer to probe path so the error semantics remain exact. */
+	      er_clear ();
+	      pass = true;
+	      goto next_entry_cleanup;
+	    }
+	}
+
+      if (pass)
+	{
+	  UINT32 h32 = hjoin_hash_key_values (key_ptrs, e->key_cnt);
+	  UINT64 h64 = hjoin_mix64 (h32);
+	  pass = hjoin_rtf_test_hash64 (e->rtf, h64);
+	}
+
+    next_entry_cleanup:
+      for (int k = 0; k < e->key_cnt; k++)
+	{
+	  pr_clear_value (&conv_vals[k]);
+	}
+
+      e->rows++;
+      if (!pass)
+	{
+	  e->dropped++;
+	}
+      if (e->rows == HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_entry_sample (e))
+	{
+	  if (disabled_mask_out != NULL)
+	    {
+	      *disabled_mask_out |= (1u << i);
+	    }
+	}
+      if (!pass)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+void
+hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  (void) thread_p;
+  if (xasl != NULL && xasl->rtf_list != NULL)
+    {
+      free (xasl->rtf_list);
+      xasl->rtf_list = NULL;
+    }
 }
 
 /*
@@ -801,6 +1140,18 @@ hjoin_build_trigger_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs)
 
   bs->spilled = true;
 
+  /* If RTF is wanted and we are spilling, allocate live RTF now and seed it from all existing entries. */
+  if (bs->want_rtf && bs->rtf == NULL && old_ht != NULL && old_ht->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
+    {
+      size_t rtf_words = hjoin_rtf_words_for_keys (MAX (old_ht->n_entries * 4ULL, 4096ULL), HJOIN_RTF_MAX_WORDS);
+      bs->rtf = hjoin_rtf_alloc (rtf_words);
+      if (bs->rtf == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      bs->rtf_live_during_spill = true;
+    }
+
   new_ht = hjoin_ht_create (HJOIN_MIN_BUCKETS);
   if (new_ht == NULL)
     {
@@ -815,6 +1166,12 @@ hjoin_build_trigger_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs)
 	    {
 	      UINT64 h64 = hjoin_mix64 (e->hash32);
 	      int p = hjoin_part_of_hash (h64, bs->num_parts);
+
+	      if (bs->rtf != NULL)
+		{
+		  hjoin_rtf_insert_hash64 (bs->rtf, h64);
+		  bs->rtf->n_keys++;
+		}
 
 	      if (p == 0 && !bs->part0_evicted)
 		{
@@ -911,6 +1268,9 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   bs->join_type = node->join_type;
   bs->has_during_join_pred = node->has_during_join_pred;
   bs->dedup_keys = ((node->join_type == JOIN_SEMI || node->join_type == JOIN_ANTI) && !node->has_during_join_pred);
+  bs->want_rtf = node->want_rtf;
+  bs->rtf_live_during_spill = false;
+  bs->rtf = NULL;
   bs->key_domains = node->key_domains;
 
   err = hjoin_build_init_type_list (thread_p, build_xasl, &bs->type_list);
@@ -1099,6 +1459,22 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
     }
 
   bs->total_rows++;
+
+  if (bs->rtf_live_during_spill && bs->rtf != NULL)
+    {
+      if (bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
+	{
+	  hjoin_rtf_destroy (bs->rtf);
+	  bs->rtf = NULL;
+	  bs->rtf_live_during_spill = false;
+	}
+      else
+	{
+	  hjoin_rtf_insert_hash64 (bs->rtf, h64);
+	  bs->rtf->n_keys++;
+	}
+    }
+
   if (!bs->spilled)
     {
       err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, bs->tpl_buf, tpl_size);
@@ -1200,6 +1576,30 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       free_and_init (bs->cmp_key_buf);
     }
 
+  /* Build Blocked Bloom RTF after in-memory build finishes (when not already populated live during spill). */
+  if (bs->want_rtf && bs->rtf == NULL && !bs->spilled && bs->ht0 != NULL && bs->ht0->n_entries > 0
+      && bs->ht0->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
+    {
+      size_t rtf_words = hjoin_rtf_words_for_keys (bs->ht0->n_entries, HJOIN_RTF_MAX_WORDS);
+      bs->rtf = hjoin_rtf_alloc (rtf_words);
+      if (bs->rtf != NULL)
+	{
+	  for (size_t b = 0; b < bs->ht0->n_buckets; b++)
+	    {
+	      for (HJOIN_ENTRY * e = bs->ht0->buckets[b]; e != NULL; e = e->next)
+		{
+		  hjoin_rtf_insert_hash64 (bs->rtf, hjoin_mix64 (e->hash32));
+		  bs->rtf->n_keys++;
+		}
+	    }
+	}
+      else
+	{
+	  /* RTF OOM is non-fatal: clear error and continue without RTF. */
+	  er_clear ();
+	}
+    }
+
   HASHBUILD_STATS *st = &node->stats;
   st->build_rows = bs->total_rows;
   st->null_key_rows = bs->null_key_rows;
@@ -1208,7 +1608,7 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
   st->spilled_rows = bs->spilled_rows;
   st->spilled_parts = spilled_parts;
   st->part0_evicted = bs->part0_evicted;
-  st->rtf_keys = -1;
+  st->rtf_keys = (bs->rtf != NULL) ? (INT64) bs->rtf->n_keys : -1;
 
   if (bs->on_trace)
     {
@@ -1251,6 +1651,8 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 	}
     }
 
+  hjoin_rtf_destroy (bs->rtf);
+  bs->rtf = NULL;
   hjoin_ht_destroy (bs->ht0);
   bs->ht0 = NULL;
   free_and_init (bs->tpl_buf);
@@ -1764,8 +2166,7 @@ hjoin_probe_eval_keys (THREAD_ENTRY * thread_p, const HASH_PROBE_SPEC_TYPE * spe
       if (conv_ptr != &ps->probe_key_vals[i])
 	{
 	  pr_clear_value (&ps->probe_key_vals[i]);
-	  ps->probe_key_vals[i] = *conv_ptr;
-	  ps->probe_key_vals[i].need_clear = false;
+	  pr_share_value (CONST_CAST (DB_VALUE *, conv_ptr), &ps->probe_key_vals[i]);
 	}
       key_ptrs[i] = &ps->probe_key_vals[i];
     }
