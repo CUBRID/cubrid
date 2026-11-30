@@ -501,7 +501,7 @@ static bool mq_check_outer_join_select_list (PARSER_CONTEXT * parser, PT_NODE * 
 					     PT_NODE * statement_spec, PT_NODE * subquery, PT_NODE * class_);
 
 static PT_NODE *mq_update_analytic_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * new_select_list,
-						   PT_NODE * old_select_list);
+						   PT_NODE * old_select_list, bool implicit_oid);
 static PT_NODE *mq_remove_constant_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * select_list);
 static void mq_remove_analytic_constant_sort_specs (PARSER_CONTEXT * parser, PT_NODE * node_list,
 						    PT_NODE * select_list);
@@ -1501,7 +1501,7 @@ mq_substitute_select_in_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  PT_SELECT_INFO_SET_FLAG (statement, PT_SELECT_INFO_HAS_ANALYTIC);
 
 	  statement->info.query.q.select.list =
-	    mq_update_analytic_sort_spec_expr (parser, statement->info.query.q.select.list, query_spec_columns);
+	    mq_update_analytic_sort_spec_expr (parser, statement->info.query.q.select.list, query_spec_columns, true);
 	  if (statement->info.query.q.select.list == NULL)
 	    {
 	      return NULL;
@@ -1823,7 +1823,7 @@ mq_remove_select_list_for_inline_view (PARSER_CONTEXT * parser, PT_NODE * statem
       derived_table = derived_spec->info.spec.derived_table;
       tmp_query->info.query.q.select.list =
 	mq_update_analytic_sort_spec_expr (parser, tmp_query->info.query.q.select.list,
-					   derived_table->info.query.q.select.list);
+					   derived_table->info.query.q.select.list, false);
       if (tmp_query->info.query.q.select.list == NULL)
 	{			/* error */
 	  goto exit_on_error;
@@ -17444,15 +17444,17 @@ mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_q
  *   parser(in):
  *   new_select_list(in): 
  *   old_select_list(in):
+ *   implicit_oid(in): as for mq_update_analytic_pos ()
  * 
  * NOTE: After calling mq_rewrite_vclass_spec_as_derived() or mq_remove_select_list_for_inline_view(), the order of nodes in the select list may change.
  * When analytic functions are included, query results can vary based on the order of nodes in the select list.
  * Therefore, it is necessary to update the sort_spec expression of the analytic functions.
  */
 static PT_NODE *
-mq_update_analytic_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * new_select_list, PT_NODE * old_select_list)
+mq_update_analytic_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * new_select_list, PT_NODE * old_select_list,
+				   bool implicit_oid)
 {
-  if (mq_update_analytic_pos (parser, new_select_list, new_select_list, old_select_list, true) != NO_ERROR)
+  if (mq_update_analytic_pos (parser, new_select_list, new_select_list, old_select_list, implicit_oid) != NO_ERROR)
     {
       return NULL;
     }
