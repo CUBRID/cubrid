@@ -335,6 +335,7 @@ static PT_NODE *mq_collapse_dot (PARSER_CONTEXT * parser, PT_NODE * tree);
 #endif /* ENABLE_UNUSED_FUNCTION */
 static PT_NODE *mq_set_types (PARSER_CONTEXT * parser, PT_NODE * query_spec, PT_NODE * attributes,
 			      DB_OBJECT * vclass_object, int cascaded_check);
+static void mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec);
 static PT_NODE *mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
 					 DB_AUTH * authorization);
 static void mq_invert_assign (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * &expr, PT_NODE * inverted);
@@ -9756,6 +9757,75 @@ mq_add_dummy_from_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 }
 
 /*
+ * mq_save_default_srcs() - save the class attribute that each column of a query spec selects as it is
+ *   return: none
+ *   parser(in): the parser of a virtual query cache
+ *   query_spec(in): a compiled query spec, the views in it not translated yet
+ *
+ * Note: an attribute of the view that has no DEFAULT takes the DEFAULT of that attribute
+ *       (mq_fetch_default_attribute ()). A column that another query spec has given one keeps it.
+ */
+static void
+mq_save_default_srcs (PARSER_CONTEXT * parser, PT_NODE * query_spec)
+{
+  VIEW_CACHE_INFO *info = parser->view_cache;
+  PT_NODE *col, *name, *spec, *entity_name;
+  PT_NODE **src;
+
+  if (info == NULL)
+    {
+      return;
+    }
+
+  /* the columns of a set operation are those of its leftmost query */
+  while (PT_IS_QUERY (query_spec) && query_spec->node_type != PT_SELECT)
+    {
+      query_spec = query_spec->info.query.q.union_.arg1;
+    }
+  if (query_spec == NULL || query_spec->node_type != PT_SELECT || PT_IS_VALUE_QUERY (query_spec))
+    {
+      return;
+    }
+
+  src = &info->default_srcs;
+  for (col = query_spec->info.query.q.select.list; col != NULL && !col->flag.is_hidden_column; col = col->next)
+    {
+      if (*src == NULL)
+	{
+	  /* names no attribute until the column is found to select one */
+	  *src = parser_new_node (parser, PT_NAME);
+	  if (*src == NULL)
+	    {
+	      return;
+	    }
+	}
+
+      if ((*src)->info.name.db_object == NULL)
+	{
+	  /* the cast to the type of the view attribute keeps the DEFAULT */
+	  name = col;
+	  while (PT_IS_EXPR_NODE_WITH_OPERATOR (name, PT_CAST))
+	    {
+	      name = name->info.expr.arg1;
+	    }
+
+	  if (PT_IS_NAME_NODE (name) && name->info.name.meta_class == PT_NORMAL && name->info.name.original != NULL)
+	    {
+	      spec = pt_find_entity (parser, query_spec->info.query.q.select.from, name->info.name.spec_id);
+	      entity_name = (spec != NULL) ? spec->info.spec.entity_name : NULL;
+	      if (PT_IS_NAME_NODE (entity_name) && entity_name->info.name.db_object != NULL)
+		{
+		  (*src)->info.name.original = name->info.name.original;
+		  (*src)->info.name.db_object = entity_name->info.name.db_object;
+		}
+	    }
+	}
+
+      src = &(*src)->next;
+    }
+}
+
+/*
  * mq_translate_subqueries() - Translates virtual instance population
  *                             queries of any class
  *   return: a select or union of selects
@@ -9837,6 +9907,8 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
        * messages provided by parser_parse_string. */
       if (!query_spec)
 	return NULL;
+
+      mq_save_default_srcs (parser, query_spec);
 
       if (local_check && query_spec->node_type == PT_SELECT)
 	{
@@ -10154,6 +10226,7 @@ mq_free_virtual_query_cache (PARSER_CONTEXT * parser)
   parser_free_tree (parser, info->vquery_for_partial_update);
   parser_free_tree (parser, info->inverted_vquery_for_update);
   parser_free_tree (parser, info->inverted_vquery_for_update_in_gdb);
+  parser_free_tree (parser, info->default_srcs);
 
   parser_free_parser (parser);
 
@@ -16160,6 +16233,120 @@ mq_fetch_one_real_class (DB_OBJECT * vclass_object)
       return flat->info.name.db_object;
     }
   return NULL;
+}
+
+/*
+ * mq_has_nested_view() - check whether the query specs of a view read another view
+ *   return: true if they do
+ *   parser(in): the parser of the statement
+ *   vclass_object(in): a view
+ */
+bool
+mq_has_nested_view (PARSER_CONTEXT * parser, DB_OBJECT * vclass_object)
+{
+  PARSER_CONTEXT *query_cache;
+  bool has_nested_view;
+
+  /* a view that cannot be translated has its error set when the statement is translated */
+  er_stack_push ();
+
+  query_cache = sm_virtual_queries (parser, vclass_object);
+  has_nested_view = (query_cache != NULL && query_cache->view_cache != NULL
+		     && query_cache->view_cache->nested_views != NULL);
+
+  er_stack_pop ();
+
+  return has_nested_view;
+}
+
+/*
+ * mq_fetch_default_attribute() - find the attribute that gives its DEFAULT to an attribute of a view
+ *   return: the attribute, NULL if none is found
+ *   parser(in): the parser of the statement, NULL if there is none
+ *   class_object(in): a view
+ *   attr_name(in): the name of an attribute of the view
+ *   is_view_attr(out): whether the attribute found is one of a view
+ *
+ * Note: an attribute without a DEFAULT of its own takes the DEFAULT of the attribute that its query spec selects as
+ *       it is. The search ends at the first view attribute that has a DEFAULT, or at the attribute of the real
+ *       class, whose DEFAULT is the present one and not the one it had when the view was created.
+ */
+DB_ATTRIBUTE *
+mq_fetch_default_attribute (PARSER_CONTEXT * parser, DB_OBJECT * class_object, const char *attr_name,
+			    bool * is_view_attr)
+{
+  PARSER_CONTEXT *local_parser = NULL;
+  PARSER_CONTEXT *query_cache;
+  DB_ATTRIBUTE *att, *ordered_att, *found = NULL;
+  PT_NODE *src;
+  int is_vclass, depth, pos;
+
+  *is_view_attr = false;
+
+  if (parser == NULL)
+    {
+      local_parser = parser = parser_create_parser ();
+      if (parser == NULL)
+	{
+	  return NULL;
+	}
+    }
+
+  /* a view that cannot be translated has its error set when the statement is translated */
+  er_stack_push ();
+
+  for (depth = 0; depth < MAX_CYCLE; depth++)
+    {
+      is_vclass = db_is_vclass (class_object);
+      att = (is_vclass < 0) ? NULL : db_get_attribute_force (class_object, attr_name);
+      if (att == NULL)
+	{
+	  break;
+	}
+
+      if (is_vclass == 0 || att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE
+	  || !DB_IS_NULL (&att->default_value.value))
+	{
+	  found = att;
+	  *is_view_attr = (is_vclass > 0);
+	  break;
+	}
+
+      /* the attributes of a view are the columns of its query spec, in their order */
+      pos = 0;
+      for (ordered_att = db_get_attributes_force (class_object); ordered_att != NULL && ordered_att != att;
+	   ordered_att = db_attribute_next (ordered_att))
+	{
+	  pos++;
+	}
+
+      query_cache = (ordered_att != NULL) ? sm_virtual_queries (parser, class_object) : NULL;
+      if (query_cache == NULL || query_cache->view_cache == NULL)
+	{
+	  break;
+	}
+
+      for (src = query_cache->view_cache->default_srcs; src != NULL && pos > 0; src = src->next)
+	{
+	  pos--;
+	}
+      if (src == NULL || src->info.name.db_object == NULL)
+	{
+	  break;
+	}
+
+      class_object = src->info.name.db_object;
+      attr_name = src->info.name.original;
+    }
+
+  er_stack_pop ();
+
+  if (local_parser != NULL)
+    {
+      parser_free_parser (local_parser);
+    }
+
+  return found;
 }
 
 
