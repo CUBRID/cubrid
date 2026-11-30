@@ -165,16 +165,19 @@ case "${1:-startup}" in
       grep -qE '^ +7 *$' "$work_dir/output" || fail 'the database createdb -r failed to replace lost its rows'
     done
 
-    # Without -r, createdb is refused before it creates anything or registers the database.
-    configure 3949
+    # Without -r, createdb is refused before it creates anything or registers the database. Each value is one past
+    # a bound of its page size: 4K 988..3948, 8K 2012..8044, 16K 4060..16236.
     mkdir -p "$work_dir/dbnew"
-    rc=0
-    cubrid createdb --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
-      -F "$work_dir/dbnew" oos_threshold_new en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
-    [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "createdb with threshold 3949 returned $rc instead of a normal error"
-    grep -qi 'oos_trigger_threshold' "$work_dir/output" || fail 'createdb did not name the parameter'
-    cmp -s "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before" \
-      || fail 'createdb changed databases.txt although it failed'
+    for case in 4K:987 4K:3949 8K:2011 8K:8045 16K:4059 16K:16237; do
+      configure "${case#*:}"
+      rc=0
+      cubrid createdb --db-volume-size=20M --log-volume-size=20M --db-page-size="${case%%:*}" \
+        -F "$work_dir/dbnew" oos_threshold_new en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
+      [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "createdb with threshold $case returned $rc instead of a normal error"
+      grep -qi 'oos_trigger_threshold' "$work_dir/output" || fail "createdb with threshold $case did not name the parameter"
+      cmp -s "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before" \
+        || fail "createdb with threshold $case changed databases.txt although it failed"
+    done
 
     # Removing the old database reloads the system parameters. It must keep the [@oos_threshold_4k] value 2000,
     # which is in range for 4K pages, instead of the [common] value 8192 that is not.
