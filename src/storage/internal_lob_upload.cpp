@@ -51,10 +51,11 @@ internal_lob_upload_store::erase (payload_map::iterator it)
 }
 
 /* Uploads a session may keep staged without binding them to a statement; past these a client that uploads and never
- * executes is refused instead of growing temp space for the session's lifetime. */
-/* [리뷰] 미실행 업로드 1,024건·남은 업로드 합계 16GiB를 넘으면 새 업로드를 거부한다.
+ * executes is refused instead of growing temp space for the session's lifetime.  A batch keeps every row's uploads
+ * until it runs, so the count is set for batches: an upload costs a temp file of a few pages and a map entry. */
+/* [리뷰] 미실행 업로드 65,536건·남은 업로드 합계 16GiB를 넘으면 새 업로드를 거부한다.
  * 실행되지 않은 채 남는 업로드는 이 상한으로만 막힌다. */
-static const size_t INTERNAL_LOB_UPLOAD_MAX_PENDING = 1024;
+static const size_t INTERNAL_LOB_UPLOAD_MAX_PENDING = 65536;
 static const DB_BIGINT INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES = 4 * DB_MAX_INTERNAL_LOB_LENGTH;
 
 int
