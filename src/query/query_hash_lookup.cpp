@@ -256,17 +256,17 @@ hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key)
     case DB_TYPE_NUMERIC:
     {
       uint8_t calc_buf[DB_NUMERIC_BUF_SIZE];
-      int precision, scale;
-      bool is_float_numeric;
+      int precision, scale, digits;
 
-      db_get_numeric_precision_and_scale (value, &precision, &scale, &is_float_numeric);
-      if (scale == 0 || (precision == DB_MAX_NUMERIC_PRECISION && scale < 0))
+      /* the digits of the value, not its type, so a fixed value hashes as an equal float value (mht_valhash ()) */
+      db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, NULL);
+      if (scale == 0 || (digits == DB_MAX_NUMERIC_PRECISION && scale < 0))
 	{
 	  *hash_key = numeric_repr_fold32 (db_locate_numeric (value));
 	}
       else
 	{
-	  float_numeric_normalize_for_hash ((DB_C_NUMERIC) db_locate_numeric (value), calc_buf, precision, scale);
+	  float_numeric_normalize_for_hash ((DB_C_NUMERIC) db_locate_numeric (value), calc_buf, digits, scale);
 	  *hash_key = numeric_repr_fold32 (calc_buf);
 	}
 

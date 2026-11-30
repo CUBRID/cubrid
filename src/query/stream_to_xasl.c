@@ -295,6 +295,9 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->read_class_oid_list = NULL;
   xasl->px_executor = NULL;
   xasl->memoize_storage = NULL;
+  xasl->nl_batch = NULL;
+  xasl->nl_state = 0;
+  xasl->nl_sq_batch = NULL;
   xasl->rtf = NULL;
   xasl->rtf_val = NULL;
   xasl->rtf_rows = 0;
@@ -2265,6 +2268,9 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 
   ptr = or_unpack_int (ptr, &xasl->flag);
 
+  ptr = or_unpack_int (ptr, &tmp);
+  xasl->no_hash_lookup = (bool) tmp;
+
   /* initialize xasl status */
   xasl->status = XASL_BUILD;
   /* ************************************************************************** 
@@ -2977,6 +2983,9 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->max_iterations = -1;
   xasl->px_executor = NULL;
   xasl->memoize_storage = NULL;
+  xasl->nl_batch = NULL;
+  xasl->nl_state = 0;
+  xasl->nl_sq_batch = NULL;
   xasl->rtf = NULL;
   xasl->rtf_val = NULL;
   xasl->rtf_rows = 0;
@@ -3531,6 +3540,7 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
   std::memset (stx_build_list_proc->agg_hash_context, 0, sizeof (*stx_build_list_proc->agg_hash_context));
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_first_tuple);
+  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_order_free);
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_hkey_size);
 
   ptr = or_unpack_int (ptr, &offset);
@@ -5848,7 +5858,7 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
       XASL_NODE *subquery = alsm_eval_term->elemset->xasl;
       HASH_LOOKUP_INFO *info = subquery->hash_lookup_info;
 
-      if ((info == NULL || info->term == NULL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP))
+      if ((info == NULL || info->term == NULL) && !subquery->no_hash_lookup)
 	{
 	  if (stx_register_hash_lookup (thread_p, xasl_unpack_info, alsm_eval_term) != NO_ERROR)
 	    {
@@ -5857,14 +5867,14 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
 	}
       else
 	{
-	  /* a second term reads the list (or NO_HASH_LOOKUP is set already): a PX scan worker would read the
+	  /* a second term reads the list (or no_hash_lookup is set already): a PX scan worker would read the
 	   * leader's list through one term only (hash_lookup_bind_clone), so the terms read the list as they did before
 	   * the hash */
 	  if (info != NULL)
 	    {
 	      info->term = NULL;
 	    }
-	  XASL_SET_FLAG (subquery, XASL_NO_HASH_LOOKUP);
+	  subquery->no_hash_lookup = true;
 	}
     }
 
@@ -6400,6 +6410,10 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
   ptr = or_unpack_int (ptr, &indx_info->orderby_skip);
 
   ptr = or_unpack_int (ptr, &indx_info->groupby_skip);
+
+  ptr = or_unpack_int (ptr, &indx_info->analytic_sort_cols);
+
+  ptr = or_unpack_int (ptr, &indx_info->analytic_desc_cols);
 
   ptr = or_unpack_int (ptr, &indx_info->use_iss);
 
@@ -7889,6 +7903,10 @@ stx_build_aggregate_type (THREAD_ENTRY * thread_p, char *ptr, AGGREGATE_TYPE * a
   assert (ptr != NULL && aggregate != NULL);
 
   /* server-side runtime state, never part of the stream */
+  aggregate->distinct_mem = false;
+  aggregate->distinct_listed = false;
+  aggregate->distinct_cnt = 0;
+  aggregate->distinct_vals = NULL;
   aggregate->operand_prog = NULL;
   aggregate->operand_prog_idx = NULL;
   aggregate->operand_prog_state = 0;

@@ -36,6 +36,7 @@
 #include "resource_tracker.hpp"
 #if defined (SERVER_MODE)
 #include "concurrency_slot.hpp"
+#include "server_support.h"
 #endif
 
 #include <chrono>
@@ -129,6 +130,7 @@ namespace cubthread
     , log_data_length (0)
     , no_logging (false)
     , net_request_index (-1)
+    , exec_token (NULL)
     , vacuum_worker (NULL)
     , sort_stats_active (false)
     , event_stats ()
@@ -672,6 +674,12 @@ thread_prepare_suspension (cubthread::entry *thread_p, cubthread::entry::status 
       switch (suspended_reason)
 	{
 	case THREAD_CSS_QUEUE_SUSPENDED:
+	  // the log writer keeps its slot: it can wait here holding LOG_CS or with the log flush waiting for it, and
+	  // reacquiring a slot behind the request threads that wait for either would deadlock
+	  if (thread_p->conn_entry != nullptr && thread_p->conn_entry->stop_phase == THREAD_STOP_LOGWR)
+	    {
+	      break;
+	    }
 	  // this entry belongs to an elastic worker pool
 	  holder = static_cast<void *> (thread_p->m_slot->get_holder_pool ());
 	  assert (holder);
@@ -936,6 +944,50 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
   assert (error == NO_ERROR || error == ER_CSS_PTHREAD_COND_TIMEDOUT);
 
   return error;
+}
+
+/*
+ * thread_slot_wait_begin (), thread_slot_wait_end () - around a wait on another module's condition variable: the
+ *   concurrency slot is left to the slot daemon as in a lock wait, and taken back after
+ *
+ * Note: the daemon takes slots only from TS_WAIT entries, under the entry lock, so m_slot is read under it too.
+ */
+void
+thread_slot_wait_begin (cubthread::entry *thread_p, cubthread::entry::status &status, void *&holder)
+{
+  holder = nullptr;
+  thread_p->lock ();
+  status = thread_p->m_status;
+  thread_p->m_status = cubthread::entry::status::TS_WAIT;
+#if defined (SERVER_MODE)
+  if (thread_p->m_slot)
+    {
+      holder = static_cast<void *> (thread_p->m_slot->get_holder_pool ());
+      thread_p->start_waiting ();
+    }
+#endif
+  thread_p->unlock ();
+}
+
+void
+thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status status, void *holder)
+{
+  thread_p->lock ();
+#if defined (SERVER_MODE)
+  if (holder != nullptr)
+    {
+      if (thread_p->m_slot)
+	{
+	  thread_p->stop_waiting ();
+	}
+      else
+	{
+	  static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+	}
+    }
+#endif
+  thread_p->m_status = status;
+  thread_p->unlock ();
 }
 
 /*
