@@ -859,8 +859,8 @@ dwb_starts_structure_modification (THREAD_ENTRY *thread_p, UINT64 *current_posit
     {
       /* All remaining blocks are flushed by me. */
       (void) ATOMIC_TAS_ADDR (&dwb_Global.file_sync_helper_block, (DWB_BLOCK *) NULL);
-      dwb_log ("Structure modification, needs to flush DWB block = %d having version %lld\n",
-	       file_sync_helper_block->block_no, file_sync_helper_block->version);
+      dwb_log ("Structure modification, needs to flush DWB block = %d having version %llu\n",
+	       file_sync_helper_block->block_no, (unsigned long long) file_sync_helper_block->version);
     }
 
   local_current_position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
@@ -893,13 +893,14 @@ dwb_starts_structure_modification (THREAD_ENTRY *thread_p, UINT64 *current_posit
 	  if (error_code != NO_ERROR)
 	    {
 	      /* Something wrong happened. */
-	      dwb_log_error ("Can't flush block = %d having version %lld\n", block_no,
-			     dwb_Global.blocks[block_no].version);
+	      dwb_log_error ("Can't flush block = %d having version %llu\n", block_no,
+			     (unsigned long long) dwb_Global.blocks[block_no].version);
 
 	      return error_code;
 	    }
 
-	  dwb_log_error ("DWB flushed %d block having version %lld\n", block_no, dwb_Global.blocks[block_no].version);
+	  dwb_log_error ("DWB flushed %d block having version %llu\n", block_no,
+			 (unsigned long long) dwb_Global.blocks[block_no].version);
 	  blocks_count--;
 	}
 
@@ -1402,9 +1403,10 @@ dwb_slots_hash_insert (THREAD_ENTRY *thread_p, VPID *vpid, DWB_SLOT *slot, bool 
 
       if (LSA_LT (&slot->lsa, &slots_hash_entry->slot->lsa))
 	{
-	  dwb_log ("DWB hash find key (%d, %d), the LSA=(%lld,%d), better than (%lld,%d): \n",
-		   vpid->volid, vpid->pageid, slots_hash_entry->slot->lsa.pageid,
-		   slots_hash_entry->slot->lsa.offset, slot->lsa.pageid, slot->lsa.offset);
+	  dwb_log ("DWB hash find key (%d, %d), the LSA=(%lld,%lld), better than (%lld,%lld): \n",
+		   vpid->volid, vpid->pageid, (long long) slots_hash_entry->slot->lsa.pageid,
+		   (long long) slots_hash_entry->slot->lsa.offset, (long long) slot->lsa.pageid,
+		   (long long) slot->lsa.offset);
 
 	  /* The older slot is better than mine - leave it in hash. */
 	  pthread_mutex_unlock (&slots_hash_entry->mutex);
@@ -1451,14 +1453,14 @@ dwb_slots_hash_insert (THREAD_ENTRY *thread_p, VPID *vpid, DWB_SLOT *slot, bool 
       /* If a metadata sync was requested, the metadata must be synced even if the slot is replaced */
       slot->ensure_metadata = slot->ensure_metadata || slots_hash_entry->slot->ensure_metadata;
 
-      dwb_log ("Replace hash key (%d, %d), the new LSA=(%lld,%d), the old LSA = (%lld,%d)",
-	       vpid->volid, vpid->pageid, slot->lsa.pageid, slot->lsa.offset,
-	       slots_hash_entry->slot->lsa.pageid, slots_hash_entry->slot->lsa.offset);
+      dwb_log ("Replace hash key (%d, %d), the new LSA=(%lld,%lld), the old LSA = (%lld,%lld)",
+	       vpid->volid, vpid->pageid, (long long) slot->lsa.pageid, (long long) slot->lsa.offset,
+	       (long long) slots_hash_entry->slot->lsa.pageid, (long long) slots_hash_entry->slot->lsa.offset);
     }
   else
     {
-      dwb_log ("Inserted hash key (%d, %d), LSA=(%lld,%d)", vpid->volid, vpid->pageid, slot->lsa.pageid,
-	       slot->lsa.offset);
+      dwb_log ("Inserted hash key (%d, %d), LSA=(%lld,%lld)", vpid->volid, vpid->pageid,
+	       (long long) slot->lsa.pageid, (long long) slot->lsa.offset);
     }
 
   slots_hash_entry->slot = slot;
@@ -2093,7 +2095,7 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 	{
 	  ASSERT_ERROR ();
 	  dwb_log_error ("DWB write page VPID=(%d, %d) LSA=(%lld,%d) with %d error: \n",
-			 vpid->volid, vpid->pageid, p_dwb_ordered_slots[i].io_page->prv.lsa.pageid,
+			 vpid->volid, vpid->pageid, (long long) p_dwb_ordered_slots[i].io_page->prv.lsa.pageid,
 			 (int) p_dwb_ordered_slots[i].io_page->prv.lsa.offset, er_errid ());
 	  assert (false);
 	  /* Something wrong happened. */
@@ -2101,7 +2103,7 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 	}
 
       dwb_log ("dwb_write_block: written page = (%d,%d) LSA=(%lld,%d)\n",
-	       vpid->volid, vpid->pageid, p_dwb_ordered_slots[i].io_page->prv.lsa.pageid,
+	       vpid->volid, vpid->pageid, (long long) p_dwb_ordered_slots[i].io_page->prv.lsa.pageid,
 	       (int) p_dwb_ordered_slots[i].io_page->prv.lsa.offset);
 
 #if defined (SERVER_MODE)
@@ -2543,8 +2545,8 @@ start:
 	      return NO_ERROR;
 	    }
 
-	  dwb_log ("Waits for flushing block=%d having version=%lld) \n",
-		   current_block_no, dwb_Global.blocks[current_block_no].version);
+	  dwb_log ("Waits for flushing block=%d having version=%llu) \n",
+		   current_block_no, (unsigned long long) dwb_Global.blocks[current_block_no].version);
 
 	  /*
 	   * The previous iteration didn't finished, needs to wait, in order to avoid buffer overwriting.
@@ -2559,8 +2561,9 @@ start:
 		  goto start;
 		}
 
-	      dwb_log_error ("Error %d while waiting for flushing block=%d having version %lld \n",
-			     error_code, current_block_no, dwb_Global.blocks[current_block_no].version);
+	      dwb_log_error ("Error %d while waiting for flushing block=%d having version %llu \n",
+			     error_code, current_block_no,
+			     (unsigned long long) dwb_Global.blocks[current_block_no].version);
 	      return error_code;
 	    }
 
@@ -2823,12 +2826,14 @@ dwb_add_page (THREAD_ENTRY *thread_p, FILEIO_PAGE *io_page_p, VPID *vpid, bool e
   error_code = dwb_flush_block (thread_p, block, false, NULL);
   if (error_code != NO_ERROR)
     {
-      dwb_log_error ("Can't flush block = %d having version %lld\n", block->block_no, block->version);
+      dwb_log_error ("Can't flush block = %d having version %llu\n", block->block_no,
+		     (unsigned long long) block->version);
 
       return error_code;
     }
 
-  dwb_log ("Successfully flushed DWB block = %d having version %lld\n", block->block_no, block->version);
+  dwb_log ("Successfully flushed DWB block = %d having version %llu\n", block->block_no,
+	   (unsigned long long) block->version);
 
   return NO_ERROR;
 }
@@ -3502,13 +3507,14 @@ start:
       if (error_code != NO_ERROR)
 	{
 	  /* Something wrong happened. */
-	  dwb_log_error ("Can't flush block = %d having version %lld\n", flush_block->block_no, flush_block->version);
+	  dwb_log_error ("Can't flush block = %d having version %llu\n", flush_block->block_no,
+			 (unsigned long long) flush_block->version);
 
 	  return error_code;
 	}
 
-      dwb_log ("Successfully flushed DWB block = %d having version %lld\n",
-	       flush_block->block_no, flush_block->version);
+      dwb_log ("Successfully flushed DWB block = %d having version %llu\n",
+	       flush_block->block_no, (unsigned long long) flush_block->version);
 
       /* Check whether is another block available for flush. */
       goto start;
@@ -3548,15 +3554,17 @@ dwb_flush_force (THREAD_ENTRY *thread_p, bool *all_sync)
 
 start:
   initial_position_with_flags = ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL);
-  dwb_log ("dwb_flush_force: Started with initital position = %lld\n", initial_position_with_flags);
+  dwb_log ("dwb_flush_force: Started with initital position = %llu\n",
+	   (unsigned long long) initial_position_with_flags);
 
 #if !defined (NDEBUG)
   if (dwb_Global.blocks != NULL)
     {
       for (block_no = 0; block_no < (int) DWB_NUM_TOTAL_BLOCKS; block_no++)
 	{
-	  dwb_log_error ("dwb_flush_force start: Block %d, Num pages = %d, version = %lld\n",
-			 block_no, dwb_Global.blocks[block_no].count_wb_pages, dwb_Global.blocks[block_no].version);
+	  dwb_log_error ("dwb_flush_force start: Block %d, Num pages = %d, version = %llu\n",
+			 block_no, dwb_Global.blocks[block_no].count_wb_pages,
+			 (unsigned long long) dwb_Global.blocks[block_no].version);
 	}
     }
 #endif
@@ -3582,8 +3590,8 @@ start:
 		  /* timeout, try again */
 		  goto start;
 		}
-	      dwb_log_error ("dwb_flush_force : Error %d while waiting for structure modification=%lld\n",
-			     error_code, ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	      dwb_log_error ("dwb_flush_force : Error %d while waiting for structure modification=%llu\n",
+			     error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 	      return error_code;
 	    }
 	}
@@ -3633,8 +3641,8 @@ start:
   memset (iopage, 0, IO_MAX_PAGE_SIZE);
   fileio_initialize_res (thread_p, iopage, IO_PAGESIZE);
 
-  dwb_log ("dwb_flush_force: Waits for flushing the block %d having version %lld and %d pages\n",
-	   initial_block_no, initial_block_version, initial_num_pages);
+  dwb_log ("dwb_flush_force: Waits for flushing the block %d having version %llu and %d pages\n",
+	   initial_block_no, (unsigned long long) initial_block_version, initial_num_pages);
 
   /* Check whether the initial block was flushed */
 check_flushed_blocks:
@@ -3654,8 +3662,8 @@ check_flushed_blocks:
 	      goto check_flushed_blocks;
 	    }
 
-	  dwb_log_error ("dwb_flush_force : Error %d while waiting for block completion = %lld\n",
-			 error_code, ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  dwb_log_error ("dwb_flush_force : Error %d while waiting for block completion = %llu\n",
+			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 	  return error_code;
 	}
 
@@ -3686,8 +3694,8 @@ check_flushed_blocks:
 		  goto check_flushed_blocks;
 		}
 
-	      dwb_log_error ("dwb_flush_force : Error %d while waiting for structure modification = %lld\n",
-			     error_code, ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	      dwb_log_error ("dwb_flush_force : Error %d while waiting for structure modification = %llu\n",
+			     error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 	      return error_code;
 	    }
 	}
@@ -3721,8 +3729,8 @@ check_flushed_blocks:
       error_code = dwb_add_page (thread_p, iopage, &null_vpid, false, &dwb_slot);
       if (error_code != NO_ERROR)
 	{
-	  dwb_log_error ("dwb_flush_force : Error %d while adding page = %lld\n",
-			 error_code, ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  dwb_log_error ("dwb_flush_force : Error %d while adding page = %llu\n",
+			 error_code, (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 	  return error_code;
 	}
       else if (dwb_slot == NULL)
@@ -3730,7 +3738,8 @@ check_flushed_blocks:
 	  /* DWB was disabled meanwhile. Let the caller synchronize permanent volumes. */
 	  assert (dwb_Global.file_sync_helper_block == NULL);
 	  assert (!DWB_IS_CREATED (ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL)));
-	  dwb_log ("dwb_flush_force: DWB disabled = %lld\n", ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+	  dwb_log ("dwb_flush_force: DWB disabled = %llu\n",
+		   (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 	  goto end;
 	}
 
@@ -3743,7 +3752,8 @@ check_flushed_blocks:
 wait_for_file_sync_helper_block:
   /* initial_block is set by the path that jumps here. When no block was being written, it is the block the helper
    * holds, which is not the block of the current position. */
-  dwb_log ("dwb_flush_force: Wait for helper flush = %lld\n", ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+  dwb_log ("dwb_flush_force: Wait for helper flush = %llu\n",
+	   (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
 
 #if defined (SERVER_MODE)
   while (dwb_Global.file_sync_helper_block == initial_block)
@@ -3757,7 +3767,8 @@ end_all_sync:
   *all_sync = true;
 
 end:
-  dwb_log ("dwb_flush_force: Ended with position = %lld\n", ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
+  dwb_log ("dwb_flush_force: Ended with position = %llu\n",
+	   (unsigned long long) ATOMIC_INC_64 (&dwb_Global.position_with_flags, 0ULL));
   PERF_UTIME_TRACKER_TIME_AND_RESTART (thread_p, &time_track, PSTAT_DWB_FLUSH_FORCE_TIME_COUNTERS);
 
 #if !defined (NDEBUG)
@@ -3765,8 +3776,9 @@ end:
     {
       for (block_no = 0; block_no < (int) DWB_NUM_TOTAL_BLOCKS; block_no++)
 	{
-	  dwb_log_error ("dwb_flush_force end: Block %d, Num pages = %d, version = %lld\n",
-			 block_no, dwb_Global.blocks[block_no].count_wb_pages, dwb_Global.blocks[block_no].version);
+	  dwb_log_error ("dwb_flush_force end: Block %d, Num pages = %d, version = %llu\n",
+			 block_no, dwb_Global.blocks[block_no].count_wb_pages,
+			 (unsigned long long) dwb_Global.blocks[block_no].version);
 	}
     }
 #endif

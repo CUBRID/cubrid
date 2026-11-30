@@ -4998,7 +4998,7 @@ check_commit (LDR_CONTEXT *context)
 	{
 	  if (context->cls != NULL)
 	    {
-	      print_log_msg (context->args->verbose,
+	      print_log_msg (context->args->verbose, "%s",
 			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
@@ -6801,7 +6801,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
   if (!args->load_only)
     {
       print_log_msg ((int) args->verbose,
-		     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
+		     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CHECKING));
       if (!args->table_name.empty ())
 	{
 	  ldr_init_ret = ldr_Driver->get_class_installer ().install_class (args->table_name.c_str ());
@@ -6839,8 +6839,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 		    {
 		      print_log_msg (1, "\n");
 		      print_log_msg (1,
-				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-						     LOADDB_MSG_COMPAT_UNDER_11_4));
+				     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							   LOADDB_MSG_COMPAT_UNDER_11_4));
 		    }
 		}
 	      else
@@ -6850,7 +6850,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	    }
 
 	  print_log_msg ((int) args->verbose,
-			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
+			 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INSERTING));
 
 	  /* make sure signals are caught */
 	  util_arm_signal_handlers (ldr_signal_handler, ldr_signal_handler);
@@ -6922,7 +6922,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 				     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						     LOADDB_MSG_DEFAULT_COUNT), defaults);
 		    }
-		  print_log_msg ((int) args->verbose,
+		  print_log_msg ((int) args->verbose, "%s",
 				 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 
 		  /* commit the transaction and then update statistics */
@@ -6933,8 +6933,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			  if (args->verbose)
 			    {
 			      print_log_msg (1,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_UPDATING_STATISTICS));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_UPDATING_STATISTICS));
 			    }
 			  if (!ldr_update_statistics ())
 			    {
@@ -6944,8 +6944,8 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 			       * single commit ?
 			       */
 			      print_log_msg ((int) args->verbose,
-					     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-							     LOADDB_MSG_COMMITTING));
+					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+								   LOADDB_MSG_COMMITTING));
 			      (void) db_commit_transaction ();
 			    }
 			}
@@ -7254,7 +7254,7 @@ static void
 ldr_signal_handler (void)
 {
   ldr_Load_interrupted = ldr_Interrupt_type;
-  print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
 }
 
 /*

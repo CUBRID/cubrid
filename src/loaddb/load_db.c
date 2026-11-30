@@ -134,7 +134,7 @@ print_stats (std::vector<cubload::stats> &stats, cubload::load_args &args, int *
     {
       if (!stat.log_message.empty ())
 	{
-	  print_log_msg (args.verbose, stat.log_message.c_str ());
+	  print_log_msg (args.verbose, "%s", stat.log_message.c_str ());
 	}
 
       if (!stat.error_message.empty ())
@@ -765,7 +765,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       if (args.verbose)
 	{
 	  print_log_msg (1, "\n");
-	  print_log_msg (1,
+	  print_log_msg (1, "%s",
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_UNDER_11_2));
 	}
     }
@@ -846,7 +846,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	{
 	  print_log_msg (1, "\nError occurred during index loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during index loading." "Aborting current transaction...\n";
-	  util_log_write_errstr (msg_format);
+	  util_log_write_errstr ("%s", msg_format);
 	  status = 3;
 	  print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_INDEX_FILE_S,
 			 args.index_file.c_str (), index_file_start_line);
@@ -880,7 +880,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	{
 	  print_log_msg (1, "\nError occurred during trigger loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during trigger loading." "Aborting current transaction...\n";
-	  util_log_write_errstr (msg_format);
+	  util_log_write_errstr ("%s", msg_format);
 	  status = 3;
 	  print_log_msg (1, " done.\n\nRestart loaddb with '--%s %s:%d' option\n", LOAD_TRIGGER_FILE_L,
 			 args.trigger_file.c_str (), trigger_file_start_line);
@@ -902,7 +902,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       logddl_write_end ();
     }
 
-  print_log_msg ((int) args.verbose, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
+  print_log_msg ((int) args.verbose, "%s",
+		 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_CLOSING));
   (void) db_shutdown ();
 
   fclose_and_init (loaddb_log_file);
@@ -1270,8 +1271,8 @@ end:
 	    {
 	      print_log_msg (1, "\n");
 	      print_log_msg (1,
-			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-					     LOADDB_MSG_COMPAT_UNDER_11_4));
+			     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						   LOADDB_MSG_COMPAT_UNDER_11_4));
 	      if (error == NO_ERROR)
 		{
 		  print_log_msg (1, "\n");
@@ -1284,7 +1285,8 @@ end:
 	  if (args->verbose)
 	    {
 	      print_log_msg (1, "\n");
-	      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_OFF));
+	      print_log_msg (1, "%s",
+			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMPAT_OFF));
 	      if (error == NO_ERROR)
 		{
 		  print_log_msg (1, "\n");
@@ -1417,7 +1419,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 
   if (load_interrupted)
     {
-      print_log_msg (1, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+      print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
       fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_LINE),
 	       last_stat.current_line.load ());
       fprintf (stderr, "%s",
@@ -1449,8 +1451,8 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 	    {
 	      print_log_msg (1, "\n");
 	      print_log_msg (1,
-			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-					     LOADDB_MSG_COMPAT_UNDER_11_4));
+			     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+						   LOADDB_MSG_COMPAT_UNDER_11_4));
 	    }
 	}
       else
@@ -1465,7 +1467,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
       // Update class statistics
       if (args->verbose)
 	{
-	  print_log_msg (1,
+	  print_log_msg (1, "%s",
 			 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_UPDATING_STATISTICS));
 	}
       error_code = loaddb_update_stats (args->verbose);
@@ -1806,7 +1808,7 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
     {
       print_log_msg (1, "\nError occurred during schema loading." "\nAborting current transaction...");
       msg_format = "Error occurred during schema loading." "Aborting current transaction...\n";
-      util_log_write_errstr (msg_format);
+      util_log_write_errstr ("%s", msg_format);
       status = 3;
       print_log_msg (1, " done.\n\nRestart loaddb with '-%c %s:%d' option\n", LOAD_SCHEMA_FILE_S,
 		     args.schema_file.c_str (), schema_file_start_line);

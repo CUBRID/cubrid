@@ -268,12 +268,12 @@ backupdb (UTIL_FUNCTION_ARG * arg)
 
   if (separate_keys)
     {
-      util_log_write_warnstr (msgcat_message
+      util_log_write_warnstr ("%s", msgcat_message
 			      (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_BACKUPDB, BACKUPDB_USING_SEPARATE_KEYS));
     }
   else
     {
-      util_log_write_warnstr (msgcat_message
+      util_log_write_warnstr ("%s", msgcat_message
 			      (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_BACKUPDB, BACKUPDB_NOT_USING_SEPARATE_KEYS));
     }
 

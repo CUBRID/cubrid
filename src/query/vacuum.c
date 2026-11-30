@@ -2500,9 +2500,10 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
 			       "set mvcc header (flag=%d, repid=%d, chn=%d, insid=%llu, "
 			       "delid=%llu, forward object %d|%d|%d with record of type=%d and size=%d",
 			       (int) MVCC_GET_FLAG (&helper->mvcc_header), (int) MVCC_GET_REPID (&helper->mvcc_header),
-			       MVCC_GET_CHN (&helper->mvcc_header), MVCC_GET_INSID (&helper->mvcc_header),
-			       MVCC_GET_DELID (&helper->mvcc_header), helper->home_vpid.volid, helper->home_vpid.pageid,
-			       helper->crt_slotid, REC_BIGONE, helper->record.length);
+			       MVCC_GET_CHN (&helper->mvcc_header),
+			       (unsigned long long) MVCC_GET_INSID (&helper->mvcc_header),
+			       (unsigned long long) MVCC_GET_DELID (&helper->mvcc_header), helper->home_vpid.volid,
+			       helper->home_vpid.pageid, helper->crt_slotid, REC_BIGONE, helper->record.length);
 	  return error_code;
 	}
       /* Log changes and unfix first overflow page. */
@@ -3430,7 +3431,7 @@ vacuum_master_task::is_cursor_entry_ready_to_vacuum () const
       // too close to end of log; let more log be appended before trying to vacuum the block
       vacuum_er_log (VACUUM_ER_LOG_JOBS,
                        "Cannot generate job for " VACUUM_LOG_DATA_ENTRY_MSG ("entry") ". "
-                       "log_Gl.append.prev_lsa.pageid = %d.",
+                       "log_Gl.append.prev_lsa.pageid = %lld.",
                        VACUUM_LOG_DATA_ENTRY_AS_ARGS (&m_cursor.get_current_entry ()),
                        (long long int) log_Gl.append.prev_lsa.load ().pageid);
       return false;
@@ -5018,7 +5019,7 @@ vacuum_data_mark_finished (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID * first_i
       /* Increment consumed finished blocks. */
       vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA, "Consumed from finished job queue %lld (flags %lld).",
 		     (long long int) VACUUM_BLOCKID_WITHOUT_FLAGS (finished_blocks[n_finished_blocks]),
-		     VACUUM_BLOCKID_GET_FLAGS (finished_blocks[n_finished_blocks]));
+		     (long long int) VACUUM_BLOCKID_GET_FLAGS (finished_blocks[n_finished_blocks]));
       ++n_finished_blocks;
     }
   if (n_finished_blocks == 0)
@@ -5684,7 +5685,8 @@ vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p)
 	      page_free_data->newest_mvccid = MVCCID_NULL;
 
 	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA,
-			     "Block %lld has no MVCC ops and is skipped (marked as vacuumed).", next_blockid);
+			     "Block %lld has no MVCC ops and is skipped (marked as vacuumed).",
+			     (long long int) next_blockid);
 	    }
 	  vacuum_Data.set_last_blockid (next_blockid);
 
@@ -6731,7 +6733,7 @@ vacuum_rv_replace_dropped_file (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       /* Error! */
       vacuum_er_log_error (VACUUM_ER_LOG_DROPPED_FILES | VACUUM_ER_LOG_RECOVERY,
 			   "Dropped files recovery error: expected to "
-			   "find vfid %d|%d at position %d and found %d|%d with MVCCID=%d. "
+			   "find vfid %d|%d at position %d and found %d|%d with MVCCID=%llu. "
 			   "Page is %d|%d at lsa %lld|%d. ", VFID_AS_ARGS (&dropped_file->vfid), position,
 			   VFID_AS_ARGS (&page->dropped_files[position].vfid),
 			   (unsigned long long) page->dropped_files[position].mvccid,
@@ -6791,7 +6793,8 @@ vacuum_notify_all_workers_dropped_file (const VFID & vfid_dropped, MVCCID mvccid
 
   vacuum_er_log (VACUUM_ER_LOG_DROPPED_FILES,
 		 "Added dropped file - vfid=%d|%d, mvccid=%llu - "
-		 "Wait for all workers to see my_version=%d", VFID_AS_ARGS (&vfid_dropped), mvccid, my_version);
+		 "Wait for all workers to see my_version=%d", VFID_AS_ARGS (&vfid_dropped),
+		 (unsigned long long int) mvccid, my_version);
 
   /* Wait until all workers have been notified of this change */
   for (workers_min_version = vacuum_get_worker_min_dropped_files_version ();
@@ -7141,7 +7144,7 @@ vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID 
 			     "found dropped file: vfid=%d|%d mvccid=%llu in page %d|%d. "
 			     "Entry at position %d, vfid=%d|%d mvccid=%llu. The vacuumed file is dropped.",
 			     VFID_AS_ARGS (vfid), (unsigned long long int) mvccid,
-			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), dropped_file - page->dropped_files,
+			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), (int) (dropped_file - page->dropped_files),
 			     VFID_AS_ARGS (&dropped_file->vfid), (unsigned long long int) dropped_file->mvccid);
 
 	      vacuum_unfix_dropped_entries_page (thread_p, page);
@@ -7156,7 +7159,7 @@ vacuum_find_dropped_file (THREAD_ENTRY * thread_p, bool * is_file_dropped, VFID 
 			     "found dropped file: vfid=%d|%d mvccid=%llu in page %d|%d. "
 			     "Entry at position %d, vfid=%d|%d mvccid=%llu. The vacuumed file is newer.",
 			     VFID_AS_ARGS (vfid), (unsigned long long int) mvccid,
-			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), dropped_file - page->dropped_files,
+			     PGBUF_PAGE_VPID_AS_ARGS ((PAGE_PTR) page), (int) (dropped_file - page->dropped_files),
 			     VFID_AS_ARGS (&dropped_file->vfid), (unsigned long long int) dropped_file->mvccid);
 
 	      vacuum_unfix_dropped_entries_page (thread_p, page);
@@ -7253,8 +7256,8 @@ vacuum_rv_redo_cleanup_dropped_files (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       vacuum_er_log (VACUUM_ER_LOG_RECOVERY | VACUUM_ER_LOG_DROPPED_FILES,
 		     "Recovery of dropped classes: remove file %d|%d, mvccid=%llu at position %d.",
 		     (int) page->dropped_files[indexes[i]].vfid.volid,
-		     (int) page->dropped_files[indexes[i]].vfid.fileid, page->dropped_files[indexes[i]].mvccid,
-		     (int) indexes[i]);
+		     (int) page->dropped_files[indexes[i]].vfid.fileid,
+		     (unsigned long long int) page->dropped_files[indexes[i]].mvccid, (int) indexes[i]);
       mem_size = (page->n_dropped_files - indexes[i]) * sizeof (VACUUM_DROPPED_FILE);
 
       assert (mem_size >= 0);
@@ -7661,16 +7664,16 @@ vacuum_log_prefetch_vacuum_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * e
       if (error != NO_ERROR)
 	{
 	  assert (false);	// failure is not acceptable
-	  vacuum_er_log_error (VACUUM_ER_LOG_ERROR, "cannot prefetch log page %d", log_pageid);
+	  vacuum_er_log_error (VACUUM_ER_LOG_ERROR, "cannot prefetch log page %lld", (long long int) log_pageid);
 
 	  error = ER_FAILED;
 	  goto end;
 	}
     }
 
-  vacuum_er_log (VACUUM_ER_LOG_MASTER, "VACUUM : prefetched %d log pages from %lld to %lld",
-		 VACUUM_PREFETCH_LOG_BLOCK_BUFFER_PAGES, (long long int) worker->prefetch_first_pageid,
-		 (long long int) worker->prefetch_last_pageid);
+  vacuum_er_log (VACUUM_ER_LOG_MASTER, "VACUUM : prefetched %llu log pages from %lld to %lld",
+		 (unsigned long long int) VACUUM_PREFETCH_LOG_BLOCK_BUFFER_PAGES,
+		 (long long int) worker->prefetch_first_pageid, (long long int) worker->prefetch_last_pageid);
 
 end:
   return error;
@@ -7716,7 +7719,8 @@ vacuum_fetch_log_page (THREAD_ENTRY * thread_p, LOG_PAGEID log_pageid, LOG_PAGE 
 	{
 	  vacuum_er_log (VACUUM_ER_LOG_WARNING | VACUUM_ER_LOG_LOGGING,
 			 "log page %lld is not in prefetched range %lld - %lld",
-			 log_pageid, worker->prefetch_first_pageid, worker->prefetch_last_pageid);
+			 (long long int) log_pageid, (long long int) worker->prefetch_first_pageid,
+			 (long long int) worker->prefetch_last_pageid);
 	}
       // fall through
     }
@@ -7812,7 +7816,7 @@ print_not_vacuumed_to_log (OID * oid, OID * class_oid, MVCC_REC_HEADER * rec_hea
     }
   p += sprintf (p, "\n");
 
-  er_log_debug (ARG_FILE_LINE, mess);
+  er_log_debug (ARG_FILE_LINE, "%s", mess);
 }
 
 /*

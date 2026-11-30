@@ -368,7 +368,8 @@ static ER_FMT *er_create_fmt_msg (ER_FMT * fmt, int err_id, const char *msg);
 static void er_clear_fmt (ER_FMT * fmt);
 static void er_internal_msg (ER_FMT * fmt, int code, int msg_num);
 static void *er_malloc_helper (std::size_t size, const char *file, int line);
-static void er_emergency (const char *file, int line, const char *fmt, ...);
+/* er_emergency formats only %d, %s and %%; the printf attribute checks arguments, not this narrower set. */
+static void er_emergency (const char *file, int line, const char *fmt, ...) __attribute__ ((format (printf, 3, 4)));
 static int er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap);
 
 static int er_call_stack_init (void);
@@ -937,7 +938,7 @@ er_init (const char *msglog_filename, int exit_ask)
   if (msgcat_init () != NO_ERROR)
     {
       // todo
-      er_emergency (__FILE__, __LINE__, er_Cached_msg[ER_ER_NO_CATALOG]);
+      er_emergency (__FILE__, __LINE__, "%s", er_Cached_msg[ER_ER_NO_CATALOG]);
       status = ER_FAILED;
     }
   else if (er_Is_cached_msg == false)

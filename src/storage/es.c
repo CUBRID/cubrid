@@ -210,17 +210,20 @@ es_write_file (const char *uri, const void *buf, size_t count, off_t offset)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_write_file (ES_OWFS_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_owfs_write_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_write_file: es_owfs_write_file(%s, count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: es_posix_write_file(%s count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_write_file: es_posix_write_file(%s count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_write_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_write_file: xes_posix_write_file(%s count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_write_file: xes_posix_write_file(%s count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else
@@ -266,23 +269,27 @@ es_read_file (const char *uri, void *buf, size_t count, off_t offset)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_read_file (ES_OWFS_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: (es_owfs_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: (es_owfs_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_posix_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: es_posix_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_read_file (ES_POSIX_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: xes_posix_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: xes_posix_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
       ret = es_local_read_file (ES_LOCAL_PATH_POS (uri), buf, count, offset);
-      es_log ("es_read_file: es_local_read_file(%s, count %d, offset %ld) -> %d\n", uri, count, offset, ret);
+      es_log ("es_read_file: es_local_read_file(%s, count %llu, offset %ld) -> %lld\n", uri,
+	      (unsigned long long) count, offset, (long long) ret);
     }
   else
     {
@@ -615,23 +622,23 @@ es_get_file_size (const char *uri)
       ret = ER_ES_GENERAL;
 #else /* WINDOWS */
       ret = es_owfs_get_file_size (ES_OWFS_PATH_POS (uri));
-      es_log ("es_copy_file: es_owfs_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: es_owfs_get_file_size(%s) -> %lld\n", uri, (long long) ret);
 #endif /* !WINDOWS */
     }
   else if (es_type == ES_POSIX)
     {
 #if defined (CS_MODE)
       ret = es_posix_get_file_size (ES_POSIX_PATH_POS (uri));
-      es_log ("es_copy_file: es_posix_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: es_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
 #else /* CS_MODE */
       ret = xes_posix_get_file_size (ES_POSIX_PATH_POS (uri));
-      es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: xes_posix_get_file_size(%s) -> %lld\n", uri, (long long) ret);
 #endif /* SERVER_MODE || SA_MODE */
     }
   else if (es_type == ES_LOCAL)
     {
       ret = es_local_get_file_size (ES_LOCAL_PATH_POS (uri));
-      es_log ("es_copy_file: es_local_get_file_size(%s) -> %d\n", uri, ret);
+      es_log ("es_copy_file: es_local_get_file_size(%s) -> %lld\n", uri, (long long) ret);
     }
   else
     {

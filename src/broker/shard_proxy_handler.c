@@ -240,7 +240,7 @@ proxy_waiter_timeout (T_SHARD_QUEUE * waitq, INT64 * counter, int now)
       if (counter != NULL && *counter > 0)
 	{
 	  (*counter)--;
-	  PROXY_DEBUG_LOG ("Waiter timeout. (counter:%d).", *counter);
+	  PROXY_DEBUG_LOG ("Waiter timeout. (counter:%lld).", (long long) *counter);
 	}
 
       ctx_p = proxy_context_find (waiter_p->ctx_cid, waiter_p->ctx_uid);

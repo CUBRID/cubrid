@@ -2644,7 +2644,7 @@ error:
   snprintf (csql_Scratch_text, SCRATCH_TEXT_LEN, csql_get_message (CSQL_EXECUTE_END_MSG_FORMAT),
 	    num_stmts - csql_Num_failures);
   csql_display_msg (csql_Scratch_text);
-  (type == FILE_INPUT) ? logddl_write_end_for_csql_fileinput ("") : logddl_write_end ();
+  (type == FILE_INPUT) ? logddl_write_end_for_csql_fileinput ("%s", "") : logddl_write_end ();
 
   if (session)
     {

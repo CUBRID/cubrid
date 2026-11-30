@@ -2449,8 +2449,8 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
     {
       if (is_pl_session_running && query_p->query_status == QUERY_IN_PROGRESS)
 	{
-	  er_log_debug (ARG_FILE_LINE, "query %d is in progress, including an SP that contains COMMIT or ROLLBACK\n",
-			query_p->query_id);
+	  er_log_debug (ARG_FILE_LINE, "query %llu is in progress, including an SP that contains COMMIT or ROLLBACK\n",
+			(unsigned long long) query_p->query_id);
 	}
       else
 	{
@@ -2480,11 +2480,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
 	      /* this is a commit and we have to add the result to the holdable queries list. */
 	      if (query_p->query_status != QUERY_COMPLETED)
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d not completed !\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu not completed !\n", (unsigned long long) query_p->query_id);
 		}
 	      else
 		{
-		  er_log_debug (ARG_FILE_LINE, "query %d is completed!\n", query_p->query_id);
+		  er_log_debug (ARG_FILE_LINE, "query %llu is completed!\n", (unsigned long long) query_p->query_id);
 		}
 	      xsession_store_query_entry_info (thread_p, query_p);
 	      /* reset result info */

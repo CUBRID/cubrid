@@ -798,7 +798,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
     }
 
   er_log_debug (ARG_FILE_LINE, "RECOVERY: start with %lld|%d and stop at %lld", LSA_AS_ARGS (&log_Gl.hdr.chkpt_lsa),
-		stopat != NULL ? *stopat : -1);
+		(long long) (stopat != NULL ? *stopat : -1));
 
   /* Find the starting LSA for the analysis phase */
 
@@ -2727,9 +2727,9 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		    {
 		      LSA_COPY (&last_log_tdes->tail_lsa, &log_rec->prev_tranlsa);
 		      LSA_COPY (&last_log_tdes->undo_nxlsa, &log_rec->prev_tranlsa);
-		      er_log_debug (ARG_FILE_LINE, "%s: trid = %d, tail_lsa=%lld|%d\n",
-				    __func__, log_rec->trid, last_log_tdes->tail_lsa.pageid,
-				    last_log_tdes->tail_lsa.offset);
+		      er_log_debug (ARG_FILE_LINE, "%s: trid = %d, tail_lsa=%lld|%lld\n",
+				    __func__, log_rec->trid, (long long) last_log_tdes->tail_lsa.pageid,
+				    (long long) last_log_tdes->tail_lsa.offset);
 		    }
 		}
 	      assert (!prev_lsa.is_null ());
@@ -2751,7 +2751,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		  /* TDE Moudle has to be loaded because there are some TDE-encrypted log pages */
 		  logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 				     "log_recovery_analysis: log page %lld has been encrypted (TDE) and cannot be decrypted",
-				     log_page_p->hdr.logical_pageid);
+				     (long long) log_page_p->hdr.logical_pageid);
 		}
 	      else
 		{
@@ -2792,7 +2792,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 	    {
 #if !defined(NDEBUG)
 	      er_log_debug (ARG_FILE_LINE, "%s: log page %lld, checksum %d\n",
-			    __func__, log_page_p->hdr.logical_pageid, log_page_p->hdr.checksum);
+			    __func__, (long long) log_page_p->hdr.logical_pageid, log_page_p->hdr.checksum);
 	      if (prm_get_bool_value (PRM_ID_LOGPB_LOGGING_DEBUG))
 		{
 		  fileio_page_hexa_dump ((const char *) log_page_p, LOG_PAGESIZE);
@@ -2844,8 +2844,8 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		  LSA_COPY (end_redo_lsa, &lsa);
 		  LSA_COPY (&prev_lsa, end_redo_lsa);
 		  prev_prev_lsa = prev_lsa;
-		  er_log_debug (ARG_FILE_LINE, "%s: broken record at LSA=%lld|%d ",
-				__func__, log_lsa.pageid, log_lsa.offset);
+		  er_log_debug (ARG_FILE_LINE, "%s: broken record at LSA=%lld|%lld ",
+				__func__, (long long) log_lsa.pageid, (long long) log_lsa.offset);
 		  break;
 		}
 	    }
@@ -2863,9 +2863,9 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 
 		  er_log_debug (ARG_FILE_LINE,
 				"log_recovery_analysis: ** WARNING: An end of the log record was not found."
-				"Latest log record at lsa = %lld|%d, first_corrupted_lsa = %lld|%d\n",
-				log_lsa.pageid, log_lsa.offset, first_corrupted_rec_lsa.pageid,
-				first_corrupted_rec_lsa.offset);
+				"Latest log record at lsa = %lld|%lld, first_corrupted_lsa = %lld|%lld\n",
+				(long long) log_lsa.pageid, (long long) log_lsa.offset,
+				(long long) first_corrupted_rec_lsa.pageid, (long long) first_corrupted_rec_lsa.offset);
 		}
 	      else if (log_rec->forw_lsa.pageid == log_lsa.pageid)
 		{
@@ -2893,9 +2893,10 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 
 			  er_log_debug (ARG_FILE_LINE,
 					"log_recovery_analysis: ** WARNING: An end of the log record was not found."
-					"Latest log record at lsa = %lld|%d, first_corrupted_lsa = %lld|%d\n",
-					log_lsa.pageid, log_lsa.offset, first_corrupted_rec_lsa.pageid,
-					first_corrupted_rec_lsa.offset);
+					"Latest log record at lsa = %lld|%lld, first_corrupted_lsa = %lld|%lld\n",
+					(long long) log_lsa.pageid, (long long) log_lsa.offset,
+					(long long) first_corrupted_rec_lsa.pageid,
+					(long long) first_corrupted_rec_lsa.offset);
 			}
 		    }
 		}
@@ -2942,8 +2943,8 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		      if (prm_get_bool_value (PRM_ID_LOGPB_LOGGING_DEBUG))
 			{
 			  _er_log_debug (ARG_FILE_LINE,
-					 "%s: Partial page flush - first corrupted log record LSA = (%lld, %d)\n",
-					 __func__, (long long int) log_lsa.pageid, log_lsa.offset);
+					 "%s: Partial page flush - first corrupted log record LSA = (%lld, %lld)\n",
+					 __func__, (long long int) log_lsa.pageid, (long long int) log_lsa.offset);
 			}
 		      LOG_RESET_APPEND_LSA (&log_lsa);
 		      LSA_SET_NULL (&lsa);
@@ -2990,8 +2991,9 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 	      /* It seems to be a system error. Maybe a loop in the log */
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_recovery_analysis: ** System error: It seems to be a loop in the log\n."
-			    " Current log_rec at %lld|%d. Next log_rec at %lld|%d\n", (long long int) log_lsa.pageid,
-			    log_lsa.offset, (long long int) lsa.pageid, lsa.offset);
+			    " Current log_rec at %lld|%lld. Next log_rec at %lld|%lld\n",
+			    (long long int) log_lsa.pageid, (long long int) log_lsa.offset, (long long int) lsa.pageid,
+			    (long long int) lsa.offset);
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
 	      LSA_SET_NULL (&lsa);
 	      break;
@@ -3025,8 +3027,8 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 
 	      er_log_debug (ARG_FILE_LINE,
 			    "log_recovery_analysis: ** WARNING: An end of the log record was not found."
-			    " Will Assume = %lld|%d and Next Trid = %d\n",
-			    (long long int) hdr_append_lsa.pageid, hdr_append_lsa.offset, tran_id);
+			    " Will Assume = %lld|%lld and Next Trid = %d\n",
+			    (long long int) hdr_append_lsa.pageid, (long long int) hdr_append_lsa.offset, tran_id);
 	      log_Gl.hdr.next_trid = tran_id;
 	    }
 
@@ -3178,8 +3180,8 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
     {
       const LOG_LSA hdr_append_lsa = log_Gl.hdr.append_lsa;
 
-      _er_log_debug (ARG_FILE_LINE, "log_recovery_analysis: end of analysis phase, append_lsa = (%lld|%d) \n",
-		     (long long int) hdr_append_lsa.pageid, hdr_append_lsa.offset);
+      _er_log_debug (ARG_FILE_LINE, "log_recovery_analysis: end of analysis phase, append_lsa = (%lld|%lld) \n",
+		     (long long int) hdr_append_lsa.pageid, (long long int) hdr_append_lsa.offset);
     }
 
   return;
@@ -3839,8 +3841,9 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 		er_log_debug (ARG_FILE_LINE,
 			      "log_recovery_redo: ** System error: It seems to be a loop in the log\n."
-			      " Current log_rec at %lld|%d. Next log_rec at %lld|%d\n",
-			      (long long int) log_lsa_pageid, log_lsa_offset, (long long int) lsa.pageid, lsa.offset);
+			      " Current log_rec at %lld|%d. Next log_rec at %lld|%lld\n",
+			      (long long int) log_lsa_pageid, log_lsa_offset, (long long int) lsa.pageid,
+			      (long long int) lsa.offset);
 		logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_redo");
 		LSA_SET_NULL (&lsa);
 		break;
@@ -4288,11 +4291,11 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
     const auto duration_async_ms = std::chrono::duration_cast <std::chrono::milliseconds> (
           std::chrono::system_clock::now () - time_start_main);
     _er_log_debug (ARG_FILE_LINE,
-		   "log_recovery_redo_perf:  parallel_count=%2d  reusable_jobs_count=%6d  flush_back_count=%4d\n"
+		   "log_recovery_redo_perf:  parallel_count=%2d  reusable_jobs_count=%6llu  flush_back_count=%4llu\n"
 		   "log_recovery_redo_perf:  setting_up=%6lld  main=%6lld  async=%6lld (ms)\n",
 		   log_recovery_redo_parallel_count,
-		   cublog::PARALLEL_REDO_REUSABLE_JOBS_COUNT,
-		   cublog::PARALLEL_REDO_REUSABLE_JOBS_FLUSH_BACK_COUNT,
+		   (unsigned long long) cublog::PARALLEL_REDO_REUSABLE_JOBS_COUNT,
+		   (unsigned long long) cublog::PARALLEL_REDO_REUSABLE_JOBS_FLUSH_BACK_COUNT,
 		   (long long) duration_setting_up_ms.count (),
 		   (long long) duration_main_ms.count (),
 		   (long long) duration_async_ms.count ());
@@ -5006,8 +5009,8 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 	      if (tran_index == NULL_TRAN_INDEX)
 		{
 #if defined(CUBRID_DEBUG)
-		  er_log_debug (ARG_FILE_LINE, "log_recovery_undo: SYSTEM ERROR for log located at %lld|%d\n",
-				(long long int) log_lsa.pageid, log_lsa.offset);
+		  er_log_debug (ARG_FILE_LINE, "log_recovery_undo: SYSTEM ERROR for log located at %lld|%lld\n",
+				(long long int) log_lsa.pageid, (long long) log_lsa.offset);
 #endif /* CUBRID_DEBUG */
 		  logtb_free_tran_index_with_undo_lsa (thread_p, &max_undo_lsa);
 		}
@@ -5018,8 +5021,8 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		    {
 		      /* This looks like a system error in the analysis phase */
 #if defined(CUBRID_DEBUG)
-		      er_log_debug (ARG_FILE_LINE, "log_recovery_undo: SYSTEM ERROR for log located at %lld|%d\n",
-				    (long long int) log_lsa.pageid, log_lsa.offset);
+		      er_log_debug (ARG_FILE_LINE, "log_recovery_undo: SYSTEM ERROR for log located at %lld|%lld\n",
+				    (long long int) log_lsa.pageid, (long long) log_lsa.offset);
 #endif /* CUBRID_DEBUG */
 		      logtb_free_tran_index_with_undo_lsa (thread_p, &max_undo_lsa);
 		    }
@@ -5266,9 +5269,9 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		  /* This looks like a system error in the analysis phase */
 #if defined(CUBRID_DEBUG)
 		  er_log_debug (ARG_FILE_LINE,
-				"log_recovery_undo: SYSTEM ERROR for log located at %lld|%d,"
-				" Bad log_rectype = %d\n (%s).\n", (long long int) log_lsa.pageid, log_lsa.offset,
-				log_rtype, log_to_string (log_rtype));
+				"log_recovery_undo: SYSTEM ERROR for log located at %lld|%lld,"
+				" Bad log_rectype = %d\n (%s).\n", (long long int) log_lsa.pageid,
+				(long long) log_lsa.offset, log_rtype, log_to_string (log_rtype));
 #endif /* CUBRID_DEBUG */
 		  /* Remove the transaction from the recovery process */
 		  assert (false);
