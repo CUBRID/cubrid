@@ -149,6 +149,22 @@ struct scan_batch_keep
 				 * inputs goes to the row path without building again */
 };
 
+typedef struct scan_oos_read_ahead SCAN_OOS_READ_AHEAD;
+struct scan_oos_read_ahead
+{
+  bool enabled;
+  bool target_pred;
+  bool eager_only;
+  bool skip_first_page;
+  bool ahead_eof;
+  int max_pages;
+  int window_pages;
+  int pages_consumed;
+  int pages_hinted;
+  int ahead_sect;
+  size_t ahead_pgoffset;
+};
+
 typedef struct heap_scan_id HEAP_SCAN_ID;
 struct heap_scan_id
 {
@@ -203,6 +219,8 @@ struct heap_scan_id
   size_t page_list_pgoffset;	/* the walk's next page offset in that sector */
   VPID page_list_vpid;		/* the row path's page; NULL to take the next listed page */
   unsigned int page_list_build;	/* the snapshot build the bitmap followed (MVCC_SNAPSHOT.build_serial) */
+  bool ahead_single;		/* the scan's XASL may stop at its first row (EXISTS, LIMIT, inst_num) */
+  SCAN_OOS_READ_AHEAD oos_ra;	/* sliding-window OOS head-page read-ahead state (CBRD-27791) */
 };				/* Regular Heap File Scan Identifier */
 
 namespace parallel_scan
@@ -254,6 +272,8 @@ struct parallel_heap_scan_id
   size_t page_list_pgoffset;
   VPID page_list_vpid;
   unsigned int page_list_build;
+  bool ahead_single;
+  SCAN_OOS_READ_AHEAD oos_ra;
   // *INDENT-OFF*
   #if !WINDOWS
   parallel_scan::RESULT_TYPE result_type;
@@ -529,9 +549,11 @@ static_assert (offsetof (HEAP_SCAN_ID, batch_spec) == offsetof (PARALLEL_HEAP_SC
 static_assert (offsetof (HEAP_SCAN_ID, page_list) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list), "phsid mirror: page_list");
 static_assert (offsetof (HEAP_SCAN_ID, page_list_vpid) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list_vpid), "phsid mirror: page_list_vpid");
 static_assert (offsetof (HEAP_SCAN_ID, page_list_build) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list_build), "phsid mirror: page_list_build");
+static_assert (offsetof (HEAP_SCAN_ID, ahead_single) == offsetof (PARALLEL_HEAP_SCAN_ID, ahead_single), "phsid mirror: ahead_single");
+static_assert (offsetof (HEAP_SCAN_ID, oos_ra) == offsetof (PARALLEL_HEAP_SCAN_ID, oos_ra), "phsid mirror: oos_ra");
 static_assert (sizeof (HEAP_SCAN_ID) <= sizeof (PARALLEL_HEAP_SCAN_ID), "phsid mirror: heap_scan_id fits");
 #if !WINDOWS
-static_assert (offsetof (HEAP_SCAN_ID, page_list_build) + sizeof (unsigned int) <= offsetof (PARALLEL_HEAP_SCAN_ID, result_type), "phsid mirror: heap_scan_id ends before the parallel fields");
+static_assert (offsetof (HEAP_SCAN_ID, oos_ra) + sizeof (SCAN_OOS_READ_AHEAD) <= offsetof (PARALLEL_HEAP_SCAN_ID, result_type), "phsid mirror: heap_scan_id ends before the parallel fields");
 #endif
 #pragma GCC diagnostic pop
 
