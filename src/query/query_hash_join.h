@@ -41,6 +41,11 @@ struct xasl_state;
 
 #define HJOIN_DEFAULT_NUM_PARTS		16
 #define HJOIN_MAX_NUM_PARTS		64
+/* partitions of a build: the default, or the most when a small resident budget meets a large input, so that each
+ * spilled partition fits one Phase 2 pass. The planner's spill ratio reads the same rule. */
+#define HJOIN_NUM_PARTS_FOR(mem_limit, input_pages) \
+  (((mem_limit) > 0 && (mem_limit) <= 16ULL * 1024ULL * 1024ULL && (input_pages) >= 16384) \
+   ? HJOIN_MAX_NUM_PARTS : HJOIN_DEFAULT_NUM_PARTS)
 #define HJOIN_RADIX_BITS		6
 #define HJOIN_RADIX_SLICES		(1 << HJOIN_RADIX_BITS)	/* 64 disjoint radix slices */
 
@@ -89,11 +94,17 @@ hjoin_rtf_insert_hash64 (HJOIN_RUNTIME_FILTER * rtf, UINT64 h64)
 }
 
 static inline bool
+hjoin_rtf_test_words (const UINT64 * words, UINT64 word_mask, UINT64 h64)
+{
+  UINT64 idx = (h64 >> 6) & word_mask;
+  UINT64 mask = (1ULL << (h64 & 63)) | (1ULL << ((h64 >> 26) & 63));
+  return (words[idx] & mask) == mask;
+}
+
+static inline bool
 hjoin_rtf_test_hash64 (const HJOIN_RUNTIME_FILTER * rtf, UINT64 h64)
 {
-  UINT64 idx = (h64 >> 6) & rtf->word_mask;
-  UINT64 mask = (1ULL << (h64 & 63)) | (1ULL << ((h64 >> 26) & 63));
-  return (rtf->words[idx] & mask) == mask;
+  return hjoin_rtf_test_words (rtf->words, rtf->word_mask, h64);
 }
 
 /*
@@ -147,12 +158,20 @@ struct hashprobe_stats
   UINT64 spilled_probe_rows;
   UINT64 phase2_probe_rows;
   UINT64 phase2_chunks;
+  UINT64 exch_serial_rows;
+  UINT64 exch_queued_rows;
+  UINT64 exch_buffers;
+  UINT64 exch_oversize_rows;
   UINT32 num_parallel_threads;
+  UINT32 exch_workers;
+  UINT32 p2_workers;
 };
 
 /* Opaque runtime state structs owned by HASHBUILD_PROC and TARGET_HASH_PROBE */
 struct hjoin_build_state;
 struct hjoin_probe_state;
+struct hjoin_px_build_worker;
+struct hjoin_px_exchange;
 
 /*
  * One pushed runtime filter entry attached to a driving scan XASL_NODE.
@@ -196,23 +215,52 @@ extern bool hjoin_rtf_entry_sample (HJOIN_RTF_ENTRY * entry);
 extern void hjoin_rtf_list_mark_applied (XASL_NODE * xasl);
 extern unsigned int hjoin_rtf_list_account_batch (XASL_NODE * xasl, const INT64 * rows, const INT64 * dropped);
 extern bool hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int *disabled_mask_out);
+extern int hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UINT32 * out_hash32);
+extern int hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, const XASL_NODE * orig);
+extern void hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * orig);
 extern void hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 
-/* HASHBUILD_PROC lifecycle (serial in-memory) */
+/* HASHBUILD_PROC lifecycle (serial + parallel 2-wave radix) */
 extern int hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID query_id, VAL_DESCR * vd);
 extern int hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DESCR * vd);
 extern int hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl);
 extern void hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl);
 
-/* TARGET_HASH_PROBE lifecycle (serial in-memory) */
+extern struct hjoin_px_build_worker *hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
+								   XASL_NODE * clone_build_xasl, QUERY_ID query_id);
+extern int hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
+					 XASL_NODE * clone_build_xasl, VAL_DESCR * vd);
+extern void hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
+					  bool has_error);
+extern int hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
+					   struct hjoin_px_build_worker **workers, int n_workers,
+					   void *px_worker_manager_p);
+extern void hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker **workers,
+					    int n_workers);
+
+/* TARGET_HASH_PROBE lifecycle (serial + parallel px_scan) */
 extern int hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * root_xasl, QUERY_ID query_id,
 			     VAL_DESCR * vd);
 extern void hjoin_probe_reset_row (XASL_NODE * probe_xasl);
 extern void hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl);
+extern int hjoin_probe_bind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, XASL_NODE * orig_root,
+					  QUERY_ID query_id, VAL_DESCR * vd);
+extern void hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, XASL_NODE * orig_root,
+					     bool has_error);
 
 /* Streaming probe next() state machine */
 extern SCAN_CODE qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, struct xasl_state *xasl_state,
 					   QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
+
+/* Adaptive serial-to-parallel probe exchange queue (CBRD-28345) */
+extern int hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
+					  struct xasl_state *xasl_state, int *dist_stage_idx_out);
+extern SCAN_CODE qexec_execute_hash_probe_exchange (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
+						    struct xasl_state *xasl_state, QFILE_TUPLE_RECORD * ignore,
+						    void *next_scan_fnc_void);
+extern int hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, struct xasl_state *xasl_state,
+				     bool normal_eof, bool * early_stopped_out);
+extern void hjoin_px_exchange_destroy (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl);
 
 /* Synchronized Phase 2 EOF drain (called after driving scan closes cleanly) */
 extern int qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, struct xasl_state *xasl_state,

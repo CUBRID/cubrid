@@ -38,6 +38,8 @@
 #include <type_traits>
 #include <vector>
 
+struct hjoin_px_build_worker;
+
 namespace parallel_scan
 {
   class list_id_header;
@@ -74,6 +76,8 @@ namespace parallel_scan
       QFILE_LIST_ID *gby_list ();
       void gby_sync ();
       void set_orig_vd (VAL_DESCR *orig_vd);
+      void set_worker_manager (void *worker_manager_p);
+      void set_instnum_seed (INT64 already_emitted);
 
     private:
       void get_valid_read_spec ();
@@ -112,6 +116,9 @@ namespace parallel_scan
       parallel_scan::instnum_mode instnum_mode = parallel_scan::instnum_mode::NONE;
       std::vector<int> rownum_col_indices;	/* RENUMBER: ROWNUM positions in the valptr list */
       parallel_scan::atomic_instnum instnum_draw;	/* ATOMIC_DRAW */
+      bool is_hashbuild = false;	/* HASHBUILD_PROC parallel 2-wave radix build */
+      void *worker_manager_p = nullptr;
+      std::vector<struct hjoin_px_build_worker *> build_workers;
   };
 
   class xasl_snapshot_variables
@@ -149,6 +156,7 @@ namespace parallel_scan
       bool write_initialized;
       /* once this worker has seen the atomic-draw quota exhausted, stop touching the shared counter. */
       bool instnum_quota_done = false;
+      struct hjoin_px_build_worker *build_worker = nullptr;
   };
 
   class xasl_snapshot_tls

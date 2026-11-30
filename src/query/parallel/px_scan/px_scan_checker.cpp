@@ -94,9 +94,9 @@ namespace parallel_scan
   /* cycle guard for the process_* recursion. */
   thread_local std::unordered_set<XASL_NODE *> xasl_processing_set;
 
-  /* sibling_check results, one map per is_outptr_list. A nested subquery is reached through its regu
-   * and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
-  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[2];
+  /* sibling_check results, one map per (is_outptr_list, leader_builds). A nested subquery is reached through
+   * its regu and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
+  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[4];
 
   static void set_flag (possible_flags &flags, possible_flags flag)
   {
@@ -154,7 +154,7 @@ namespace parallel_scan
   template <bool is_outptr_list>
   possible_flags check (XASL_NODE *arg);
   template <bool is_outptr_list>
-  possible_flags sibling_check (XASL_NODE *sibling);
+  possible_flags sibling_check (XASL_NODE *sibling, bool leader_builds = false);
   template <bool is_outptr_list>
   possible_flags sibling_check (ACCESS_SPEC_TYPE *arg);
 
@@ -575,7 +575,7 @@ namespace parallel_scan
   static bool
   worker_opens (const ACCESS_SPEC_TYPE *spec)
   {
-    if (spec->type == TARGET_LIST)
+    if (spec->type == TARGET_LIST || spec->type == TARGET_HASH_PROBE)
       {
 	return true;
       }
@@ -647,9 +647,11 @@ namespace parallel_scan
       }
     else if (arg->type == TARGET_HASH_PROBE)
       {
-	/* Parallel streaming hash probe is enabled in Slice 4. */
-	set_flag (result, CANNOT_RUN_IN_WORKER);
-	set_flag (result, CANNOT_PARALLEL_SCAN);
+	if (ACCESS_SPEC_IS_FLAGED (arg, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
+	temp |= check<false> (arg->s.hash_probe_node.probe_key_list);
       }
     if (is_flag_set (temp, CANNOT_RUN_IN_WORKER))
       {
@@ -661,14 +663,15 @@ namespace parallel_scan
   }
 
   template <bool is_outptr_list>
-  possible_flags sibling_check (XASL_NODE *sibling)
+  possible_flags sibling_check (XASL_NODE *sibling, bool leader_builds)
   {
     if (!sibling)
       {
 	return 0;
       }
 
-    std::unordered_map<XASL_NODE *, possible_flags> &cache = xasl_sibling_check_cache[is_outptr_list ? 1 : 0];
+    const int cache_idx = (is_outptr_list ? 1 : 0) | (leader_builds ? 2 : 0);
+    std::unordered_map<XASL_NODE *, possible_flags> &cache = xasl_sibling_check_cache[cache_idx];
     auto it = cache.find (sibling);
     if (it != cache.end ())
       {
@@ -688,6 +691,17 @@ namespace parallel_scan
 
     for (XASL_NODE *xaslp = sibling->aptr_list; xaslp; xaslp = xaslp->next)
       {
+	if (xaslp->type == HASHBUILD_PROC)
+	  {
+	    /* the thread that runs this block runs its hash build first: the leader, before the workers start,
+	     * for a join stage of the block whose scan goes parallel; a worker for a subquery it evaluates, so an
+	     * SP, a method or a session state access in the build side counts there. */
+	    if (!leader_builds)
+	      {
+		result |= sibling_check<false> (xaslp) & SUBQUERY_BLOCKERS;
+	      }
+	    continue;
+	  }
 	result |= check<is_outptr_list> (xaslp);
 	result |= sibling_check<false> (xaslp) & SUBQUERY_BLOCKERS;
       }
@@ -746,7 +760,7 @@ namespace parallel_scan
     /* the thread that runs this block evaluates the rest of it as well: its select list, aggregates,
      * GROUP BY / analytic lists, later join tables, merged method scans, hierarchical query and nested
      * blocks. Of these only an SP, a method or a session state access counts. */
-    temp = sibling_check<false> (sibling->scan_ptr);
+    temp = sibling_check<false> (sibling->scan_ptr, leader_builds);
     for (ACCESS_SPEC_TYPE *specp = sibling->merge_spec; specp; specp = specp->next)
       {
 	temp |= sibling_check<false> (specp);
@@ -1015,6 +1029,14 @@ namespace parallel_scan
       case INSERT_PROC:
 	break;
       case HASHBUILD_PROC:
+	buildvalue_opt = false;
+	if (arg->parallelism == 0 || arg->parallelism == 1 || arg->spec_list == nullptr
+	    || arg->spec_list->next != nullptr || arg->spec_list->pruning_type != DB_NOT_PARTITIONED_CLASS
+	    || ACCESS_SPEC_IS_FLAGED (arg->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
+	break;
       case MERGELIST_PROC:
 	set_flag (result, CANNOT_PARALLEL_SCAN);
 	break;
@@ -1085,7 +1107,7 @@ namespace parallel_scan
       {
 	for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
 	  {
-	    result |= sibling_check<is_outptr_list> (xaslp);
+	    result |= sibling_check<is_outptr_list> (xaslp, true);
 	  }
       }
 
@@ -1204,8 +1226,6 @@ namespace parallel_scan
       case INSERT_PROC:
 	break;
       case HASHBUILD_PROC:
-	/* Parallel 2-wave radix build is enabled in Slice 4; recurse children safely. */
-	set_flag (result, CANNOT_PARALLEL_SCAN);
 	break;
       case OBJFETCH_PROC:
       case UPDATE_PROC:
@@ -1244,6 +1264,18 @@ namespace parallel_scan
     for (XASL_NODE *xaslp = arg->fptr_list; xaslp; xaslp = xaslp->next)
       {
 	process_xasl_node_recursive_force_cannot_parallel (xaslp);
+      }
+    for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
+      {
+	/* Uncorrelated HASHBUILD_PROC aptr nodes on any probe stage finish before the driving scan starts, so
+	 * evaluate all of them for parallel 2-wave build before force_cannot_parallel recurses down scan_ptr. */
+	for (XASL_NODE *ap = xaslp->aptr_list; ap != nullptr; ap = ap->next)
+	  {
+	    if (ap->type == HASHBUILD_PROC)
+	      {
+		process_xasl_node_recursive (ap);
+	      }
+	  }
       }
     for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
       {
@@ -1326,6 +1358,39 @@ namespace parallel_scan
 		  }
 	      }
 	  }
+	/* Mark chain eligible for adaptive serial-to-parallel probe exchange promotion (CBRD-28345) when the block
+	 * contains a TARGET_HASH_PROBE stage and passes the same worker-safety & order rules as px_scan. */
+	if ((arg->type == BUILDLIST_PROC || arg->type == BUILDVALUE_PROC) && arg->spec_list != nullptr
+	    && arg->spec_list->next == nullptr && arg->merge_spec == nullptr
+	    && (arg->parallelism < 0 || arg->parallelism >= 2)
+	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
+	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
+	    && !is_groupby_skip_parallel (arg)
+	    && (!is_flag_set (result, CANNOT_BUILDVALUE_OPT) || !is_flag_set (result, CANNOT_LIST_MERGE)))
+	  {
+	    bool has_probe = false;
+	    bool has_dptr = (arg->dptr_list != nullptr);
+	    bool has_upstream_semi_anti = false;
+	    for (XASL_NODE *sx = arg->scan_ptr; sx != nullptr; sx = sx->scan_ptr)
+	      {
+		if (sx->dptr_list != nullptr)
+		  {
+		    has_dptr = true;
+		  }
+		if (sx->spec_list != nullptr && sx->spec_list->type == TARGET_HASH_PROBE)
+		  {
+		    has_probe = true;
+		  }
+		else if (!has_probe && XASL_IS_NL_SEMI_OR_ANTI (sx))
+		  {
+		    has_upstream_semi_anti = true;
+		  }
+	      }
+	    if (has_probe && !has_dptr && !has_upstream_semi_anti)
+	      {
+		XASL_SET_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
+	      }
+	  }
       }
 
   }
@@ -1343,6 +1408,8 @@ namespace parallel_scan
       }
     xasl_processing_set.insert (arg);
 
+    XASL_CLEAR_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
+
     if (serialize_nested_parallel)
       {
 	arg->parallelism = 1;
@@ -1350,7 +1417,10 @@ namespace parallel_scan
 
     for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
       {
-	ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	if (specp->type != TARGET_HASH_PROBE || serialize_nested_parallel)
+	  {
+	    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	  }
       }
 
     for (XASL_NODE *xaslp = arg->aptr_list; xaslp; xaslp = xaslp->next)
@@ -1427,15 +1497,19 @@ scan_check_parallel_scan_possible (XASL_NODE *xasl)
 {
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
-  parallel_scan::xasl_sibling_check_cache[0].clear ();
-  parallel_scan::xasl_sibling_check_cache[1].clear ();
+  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
+    {
+      cache.clear ();
+    }
 
   parallel_scan::process_xasl_node_recursive (xasl);
 
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
-  parallel_scan::xasl_sibling_check_cache[0].clear ();
-  parallel_scan::xasl_sibling_check_cache[1].clear ();
+  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
+    {
+      cache.clear ();
+    }
 
   return NO_ERROR;
 }

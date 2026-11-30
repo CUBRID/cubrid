@@ -551,8 +551,9 @@ namespace parallel_query_execute
 	add_xasl_recursive (aptr);
 	m_xasl_map.insert (std::make_pair (xasl, aptr));
 	m_aptr_head_set.insert (xasl);
-	/* CTE_PROC runs before jobs; HASHBUILD_PROC runs inline on the main thread because px_query_task.cpp:158-229
-	 * preserves only xasl->list_id and destroys build_state in qexec_clear_xasl_for_parallel_aptr (). */
+	/* CTE_PROC runs before jobs; HASHBUILD_PROC runs inline on the main thread because
+	 * parallel_query_execute::execute_job_internal preserves only xasl->list_id and destroys build_state in
+	 * qexec_clear_xasl_for_parallel_aptr (). */
 	if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
 	  {
 	    m_aptr_set.insert (aptr);

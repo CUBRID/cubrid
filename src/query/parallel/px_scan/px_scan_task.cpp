@@ -94,9 +94,6 @@ namespace parallel_scan
     CLS_SPEC_TYPE *cls;
     int level;
     xasl_node *xptr;
-    ACCESS_SPEC_TYPE *spec_ptr;
-    bool fixed_scan = false;
-    bool partition_pruned = false;
 
     thread_ref.m_px_orig_thread_entry = m_parent_thread_p;
     thread_ref.conn_entry = m_parent_thread_p->conn_entry;
@@ -180,7 +177,6 @@ namespace parallel_scan
 
     for (xptr = m_xasl, level = 0; xptr != NULL; xptr = xptr->scan_ptr, level++)
       {
-	spec_ptr = xptr->spec_list;
 	if (level == 0)
 	  {
 	    if constexpr (ST == SCAN_TYPE::LIST)
@@ -263,182 +259,12 @@ namespace parallel_scan
 	  {
 	    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	      {
-		scan_info scan_info = m_pre_execution_info->get_scan_info (xptr->header.id);
-		ACCESS_SPEC_TYPE *specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
-		xptr->curr_spec = xptr->spec_list;
-		if (spec_ptr->type == TARGET_CLASS && IS_ANY_INDEX_ACCESS (spec_ptr->access)
-		    && qfile_is_sort_list_covered (xptr->after_iscan_list, xptr->orderby_list))
-		  {
-		    spec_ptr->grouped_scan = false;
-		  }
-
-		if (specp->type == TARGET_LIST)
-		  {
-		    QFILE_LIST_ID *open_list_id = scan_info.list_id;
-		    XASL_NODE *src_xasl = specp->s.list_node.xasl_node;
-		    if (src_xasl != NULL)
-		      {
-			for (xasl_node *lv = m_xasl; lv != nullptr && open_list_id != src_xasl->list_id;
-			     lv = lv->scan_ptr)
-			  {
-			    for (xasl_node *dp = lv->dptr_list; dp != nullptr; dp = dp->next)
-			      {
-				if (dp == src_xasl)
-				  {
-				    open_list_id = src_xasl->list_id;
-				    break;
-				  }
-			      }
-			  }
-		      }
-		    assert_release_error (open_list_id != NULL);
-		    if (er_errid() != NO_ERROR)
-		      {
-			return er_errid();
-		      }
-		    err_code =
-			    scan_open_list_scan (&thread_ref, &specp->s_id, specp->s_id.grouped, specp->single_fetch, specp->s_dbval,xptr->val_list,
-						 m_vd,open_list_id, specp->s.list_node.list_regu_list_pred,specp->where_pred,
-						 specp->s.list_node.list_regu_list_rest,specp->s.list_node.list_regu_list_build, specp->s.list_node.list_regu_list_probe,
-						 specp->s.list_node.hash_list_scan_yn,true);
-		    if (err_code != NO_ERROR)
-		      {
-			return err_code;
-		      }
-		  }
-		else if (specp->type == TARGET_CLASS)
-		  {
-		    bool inner_cached_scan = false;
-		    bool chain_has_dptr = false;
-		    for (xasl_node *cn = m_xasl; cn != nullptr && !chain_has_dptr; cn = cn->scan_ptr)
-		      {
-			chain_has_dptr = (cn->dptr_list != nullptr);
-		      }
-		    if (xptr->scan_ptr == NULL)
-		      {
-			if (!chain_has_dptr)
-			  {
-			    fixed_scan = true;
-			  }
-			else if (!specp->s_id.grouped)
-			  {
-			    inner_cached_scan = true;
-			  }
-		      }
-
-		    /* a partitioned SEMI / ANTI inner, or a following join after one (CBRD-27493), is not advanced
-		     * partition by partition by the main thread's scan-block iteration
-		     * (qexec_next_scan_block_iterations skips it); qexec_execute_scan walks every partition per outer
-		     * row itself, so the clone needs the pruned partition list the main thread got in qexec_open_scan,
-		     * or it probes only the one captured partition (CBRD-27485) */
-		    if ((thread_ref.on_trace || XASL_IS_PER_OUTER_ROW (xptr))
-			&& HFID_EQ (&xptr->curr_spec->s.cls_node.hfid, &scan_info.hfid) == false)
-		      {
-			err_code = partition_prune_spec (&thread_ref, m_vd, xptr->curr_spec);
-			if (err_code != NO_ERROR)
-			  {
-			    return err_code;
-			  }
-			/* prune partition stats */
-			for (PARTITION_SPEC_TYPE *part_spec = xptr->curr_spec->parts;
-			     thread_ref.on_trace && part_spec != NULL; part_spec = part_spec->next)
-			  {
-			    if (HFID_EQ (&part_spec->hfid, &scan_info.hfid))
-			      {
-				specp->s_id.partition_stats = &part_spec->scan_stats;
-				partition_pruned = true;
-				break;
-			      }
-			  }
-		      }
-
-		    switch (specp->access)
-		      {
-		      case ACCESS_METHOD_SEQUENTIAL:
-		      {
-			err_code = scan_open_heap_scan (&thread_ref, &specp->s_id, false, false, false,
-							S_SELECT, fixed_scan, specp->s_id.grouped,
-							specp->single_fetch, specp->s_dbval, xptr->val_list, m_vd,
-							&scan_info.oid, &scan_info.hfid, specp->s.cls_node.cls_regu_list_pred, specp->where_pred,
-							specp->s.cls_node.cls_regu_list_rest, specp->s.cls_node.num_attrs_pred,
-							specp->s.cls_node.attrids_pred, specp->s.cls_node.cache_pred,
-							specp->s.cls_node.num_attrs_rest, specp->s.cls_node.attrids_rest,
-							specp->s.cls_node.cache_rest, S_HEAP_SCAN, specp->s.cls_node.cache_reserved,
-							specp->s.cls_node.cls_regu_list_reserved, inner_cached_scan);
-			if (err_code != NO_ERROR)
-			  {
-			    return err_code;
-			  }
-		      }
-		      break;
-		      case ACCESS_METHOD_INDEX:
-		      {
-			QUERY_ID query_id = m_query_entry->query_id;
-			bool iscan_oid_order = specp->s_id.s.isid.iscan_oid_order;
-			specp->indexptr->btid = scan_info.btid;
-			err_code =
-				scan_open_index_scan (&thread_ref, &specp->s_id, false, false, false,
-						      S_SELECT, fixed_scan, specp->s_id.grouped,
-						      specp->single_fetch, specp->s_dbval, xptr->val_list, m_vd,
-						      specp->indexptr, &scan_info.oid, &scan_info.hfid, specp->s.cls_node.cls_regu_list_key,
-						      specp->where_key, specp->s.cls_node.cls_regu_list_pred, specp->where_pred,
-						      specp->s.cls_node.cls_regu_list_rest, specp->where_range,
-						      specp->s.cls_node.cls_regu_list_range, specp->s.cls_node.cls_output_val_list,
-						      specp->s.cls_node.cls_regu_val_list, specp->s.cls_node.num_attrs_key,
-						      specp->s.cls_node.attrids_key, specp->s.cls_node.cache_key,
-						      specp->s.cls_node.num_attrs_pred, specp->s.cls_node.attrids_pred,
-						      specp->s.cls_node.cache_pred, specp->s.cls_node.num_attrs_rest,
-						      specp->s.cls_node.attrids_rest, specp->s.cls_node.cache_rest,
-						      specp->s.cls_node.num_attrs_range, specp->s.cls_node.attrids_range,
-						      specp->s.cls_node.cache_range, iscan_oid_order, query_id,
-						      ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
-			if (err_code != NO_ERROR)
-			  {
-			    return S_ERROR;
-			  }
-		      }
-		      break;
-		      case ACCESS_METHOD_SEQUENTIAL_RECORD_INFO:
-		      case ACCESS_METHOD_SEQUENTIAL_PAGE_SCAN:
-		      case ACCESS_METHOD_JSON_TABLE:
-		      case ACCESS_METHOD_SCHEMA:
-		      case ACCESS_METHOD_INDEX_KEY_INFO:
-		      case ACCESS_METHOD_INDEX_NODE_INFO:
-		      default:
-			assert (false);
-			break;
-		      }
-		  }
-		else
-		  {
-		    assert_release_error (false);
-		    return ER_FAILED;
-		  }
-
-		err_code = scan_start_scan (&thread_ref, &specp->s_id);
+		/* a hash probe binds after this loop (hjoin_probe_bind_worker_chain ()) */
+		err_code = m_pre_execution_info->open_inner_scan (&thread_ref, m_xasl, xptr, m_vd,
+								   m_query_entry->query_id);
 		if (err_code != NO_ERROR)
 		  {
 		    return err_code;
-		  }
-
-		/* a SEMI / ANTI inner memoizes only whether the key matched (match-only), as the serial path does */
-		err_code = new_memoize_storage (&thread_ref, xptr, XASL_IS_NL_SEMI_OR_ANTI (xptr));
-		if (err_code != NO_ERROR)
-		  {
-		    return err_code;
-		  }
-
-		if (thread_ref.on_trace && partition_pruned)
-		  {
-		    specp->s_id.partition_stats->covered_index = specp->s_id.scan_stats.covered_index;
-		    specp->s_id.partition_stats->multi_range_opt = specp->s_id.scan_stats.multi_range_opt;
-		    specp->s_id.partition_stats->index_skip_scan = specp->s_id.scan_stats.index_skip_scan;
-		    specp->s_id.partition_stats->loose_index_scan = specp->s_id.scan_stats.loose_index_scan;
-		    specp->s_id.partition_stats->noscan = specp->s_id.scan_stats.noscan;
-
-		    /* SCAN_STATS for DB_PARTITION_CLASS does not support AGL (Aggregate Lookup Optimization). */
-		    specp->s_id.partition_stats->agl = NULL;
-		    partition_pruned = false;
 		  }
 	      }
 	  }
@@ -447,6 +273,26 @@ namespace parallel_scan
     if (err_code != NO_ERROR)
       {
 	return err_code;
+      }
+
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
+      {
+	if (m_orig_xasl != nullptr)
+	  {
+	    err_code = hjoin_rtf_bind_clone (&thread_ref, m_xasl, m_orig_xasl);
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
+	      }
+	  }
+	if (m_orig_xasl != nullptr && hjoin_chain_has_hash_probe (m_orig_xasl))
+	  {
+	    err_code = hjoin_probe_bind_worker_chain (&thread_ref, m_xasl, m_orig_xasl, m_query_entry->query_id, m_vd);
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
+	      }
+	  }
       }
 
     if (level > 1)
@@ -607,6 +453,13 @@ namespace parallel_scan
 	m_trace_handler->add_trace (m_scan_fixes.fetches, m_scan_fixes.ioreads, m_scan_fixes.fetch_time,
 				    m_scan_fixes.oos_reads, m_scan_id, elapsed_time);
       }
+    /* read before write_finalize () lets the leader go on: once every worker is through it the leader ends the job
+     * (JOB_ENDED), and a worker that read the code after that would take the end for an error and drop the probe
+     * rows it spilled */
+    const parallel_query::interrupt::interrupt_code end_code = m_interrupt->get_code ();
+    const bool has_err = (end_code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+			  && end_code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED);
+
     if (m_handlers_initialized)
       {
 	m_result_handler->write_finalize (&thread_ref);
@@ -616,6 +469,11 @@ namespace parallel_scan
 
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
+	if (m_orig_xasl != nullptr && m_xasl != nullptr)
+	  {
+	    hjoin_probe_unbind_worker_chain (&thread_ref, m_xasl, m_orig_xasl, has_err);
+	    hjoin_rtf_unbind_clone (&thread_ref, m_xasl, m_orig_xasl);
+	  }
 	for (xptr = m_xasl; xptr != NULL; xptr = xptr->scan_ptr)
 	  {
 	    /* a partitioned SEMI / ANTI inner, or a following join after one (CBRD-27493), that went through its
@@ -903,9 +761,19 @@ namespace parallel_scan
 		rc = NO_ERROR;
 		if ((scan_code == S_SUCCESS || scan_code == S_END) && hsidp->batch->n_rows > 0)
 		  {
+		    hsidp->batch_rowmode = false;
 		    rc = expr_chunk_push (&thread_ref, &eval_node, hsidp->batch_plan, hsidp->batch);
 		    if (rc == NO_ERROR)
 		      {
+			if (m_xasl->rtf_list != nullptr)
+			  {
+			    unsigned int off_mask =
+			      hjoin_rtf_list_account_batch (m_xasl, hsidp->batch->rtf_rows, hsidp->batch->rtf_dropped);
+			    if (off_mask != 0)
+			      {
+				expr_batch_plan_rtf_off_mask (hsidp->batch_plan, off_mask);
+			      }
+			  }
 			if (on_trace)
 			  {
 			    m_scan_id->scan_stats.read_rows += hsidp->batch->n_rows;
@@ -940,6 +808,7 @@ namespace parallel_scan
 	    /* the row path for the chunk and the rest of the page; a local copy of the page a cached scan read earlier
 	     * is not this walk's */
 	    VPID_SET_NULL (&hsidp->scan_cache.local_cache_vpid);
+	    hsidp->batch_rowmode = true;
 	    scan_batch_note_page (m_scan_id, true);
 	    m_slot_iterator.resume_after (chunk_start);
 	  }
@@ -1028,6 +897,17 @@ namespace parallel_scan
 
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
+	if (m_xasl->rtf_list != nullptr)
+	  {
+	    bool skip_batch = (m_scan_id->type == S_HEAP_SCAN && m_scan_id->s.hsid.batch_state == 1
+			       && !m_scan_id->s.hsid.batch_rowmode);
+	    if (!hjoin_rtf_list_pass_row (m_xasl, skip_batch, NULL))
+	      {
+		qexec_clear_scan_all_lists (&thread_ref, m_xasl);
+		return S_SUCCESS;
+	      }
+	  }
+
 	/* dptrs must run before after_join_pred/if_pred, as in qexec_intprt_fnc */
 	if (m_run_nonlinked_dptr
 	    && qexec_execute_dptr_list (&thread_ref, m_xasl->dptr_list, m_xasl_state, true) != NO_ERROR)

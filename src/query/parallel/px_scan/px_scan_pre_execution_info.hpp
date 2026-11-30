@@ -62,6 +62,9 @@ namespace parallel_scan
       }
       void record_pre_execution_info (XASL_NODE_ID xasl_id, xasl_node *xptr);
       void apply_pre_execution_info (xasl_node *xptr);
+      /* opens and starts one scan of a worker's clone below its driving scan, on the worker's thread */
+      int open_inner_scan (THREAD_ENTRY *thread_p, xasl_node *clone_root, xasl_node *xptr, val_descr *vd,
+			   QUERY_ID query_id);
 
       /* precomputed scalar values, keyed by subquery xasl header.id; never operator[] (default-inserts NULL on miss) -- find/at/emplace only. */
       const DB_VALUE *find_precomp_val (XASL_NODE_ID subquery_id) const;

@@ -616,6 +616,8 @@ struct cte_proc_node
 #define XASL_NO_MEMOIZE		(0x1 << 27)	/* the optimizer found that memoizing this NL inner would not pay off */
 #define XASL_NL_FOLLOWING_JOIN		(0x1 << 28)	/* this scan proc is a partitioned NL inner, or comes after one or after a
 							 * NL semi/anti inner in the scan chain: driven per outer row */
+#define XASL_HASH_PROBE_EXCHANGE_ELIGIBLE (0x1 << 29)	/* scan chain has TARGET_HASH_PROBE and passes px_scan worker-safety rules
+							 * for adaptive serial-to-parallel probe exchange promotion */
 #define XASL_OUTPUT_READS_SCAN		(0x1 << 30)	/* a BUILDVALUE whose output reads a column of its scans (pt_buildvalue_output_reads_scan ()) */
 #define XASL_NO_ROW_BATCH		(0x1u << 31)	/* the block evaluates an expression whose value changes from row to row (pt_is_result_reuse_safe ()): its scans hold no rows to join later */
 
@@ -1515,6 +1517,7 @@ struct xasl_node
   struct qexec_sq_batch *nl_sq_batch;	/* a correlated subquery: the rows its join step holds for it (run time, not
 					 * owned) */
   struct hjoin_rtf_list *rtf_list;	/* multi-stage Blocked Bloom runtime filters pushed onto this driving scan */
+  struct hjoin_px_exchange *px_exchange;	/* runtime serial-to-parallel probe exchange state (when active) */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

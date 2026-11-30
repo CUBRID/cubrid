@@ -2937,6 +2937,19 @@ qo_hjoin_should_swap (QO_PLAN * plan)
       return false;
     }
 
+  /* Avoid breaking a streaming multi-join outer pipeline to build it against a small non-join inner
+   * that fits comfortably in the in-memory hash budget (guards against multi-join cardinality decay). */
+  if (outer_plan->plan_type == QO_PLANTYPE_JOIN && inner_plan->plan_type != QO_PLANTYPE_JOIN)
+    {
+      UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+      double inner_est_bytes =
+	inner_plan->info->cardinality * ((double) MAX (inner_plan->info->projected_size, 8) + 44.0);
+      if (mem_limit > 0 && inner_est_bytes <= (double) (mem_limit / 4ULL))
+	{
+	  return false;
+	}
+    }
+
   outer_bytes = outer_plan->info->cardinality * (double) MAX (outer_plan->info->projected_size, 1);
   inner_bytes = inner_plan->info->cardinality * (double) MAX (inner_plan->info->projected_size, 1);
   return outer_bytes < inner_bytes;
@@ -2958,6 +2971,81 @@ qo_expand_func_index_segs (QO_ENV * env, BITSET * segs)
 	{
 	  qo_expr_segs (env, QO_SEG_PT_NODE (seg), segs);
 	}
+    }
+}
+
+/*
+ * qo_hjoin_unmemoize_filter_target () - an NL inner that reads no outer column itself and is read sequentially
+ *   is not memoized when the hash join at probe_scan can push a runtime filter onto it that also reads a column
+ *   of an earlier scan: that filter drops inner rows per outer row, and a replayed result would miss them.
+ *   return: void
+ *   root(in): the block whose scan_ptr chain holds probe_scan
+ *   probe_scan(in): a TARGET_HASH_PROBE scan of that chain
+ *
+ * Note: decided here so that every copy of the plan reads one flag; the executor pushes such a filter only
+ *   onto a scan that carries XASL_NO_MEMOIZE.
+ */
+static void
+qo_hjoin_unmemoize_filter_target (XASL_NODE * root, XASL_NODE * probe_scan)
+{
+  HASH_PROBE_SPEC_TYPE *probe;
+  REGU_VARIABLE_LIST key;
+  XASL_NODE *target = root;
+  XASL_NODE *scan;
+  QPROC_DB_VALUE_LIST valp;
+  int target_depth = 0, min_depth = -1, depth;
+
+  if (root == NULL || probe_scan == NULL || probe_scan->spec_list == NULL
+      || probe_scan->spec_list->type != TARGET_HASH_PROBE)
+    {
+      return;
+    }
+  probe = &probe_scan->spec_list->s.hash_probe_node;
+  if (probe->join_type != JOIN_INNER && probe->join_type != JOIN_SEMI)
+    {
+      return;
+    }
+
+  for (key = probe->probe_key_list; key != NULL; key = key->next)
+    {
+      if (key->value.type != TYPE_CONSTANT || key->value.value.dbvalptr == NULL)
+	{
+	  return;
+	}
+      for (scan = root, depth = 0; scan != NULL && scan != probe_scan; scan = scan->scan_ptr, depth++)
+	{
+	  for (valp = (scan->val_list != NULL) ? scan->val_list->valp : NULL; valp != NULL; valp = valp->next)
+	    {
+	      if (valp->val == key->value.value.dbvalptr)
+		{
+		  break;
+		}
+	    }
+	  if (valp != NULL)
+	    {
+	      break;
+	    }
+	}
+      if (scan == NULL || scan == probe_scan)
+	{
+	  return;
+	}
+      if (depth > target_depth)
+	{
+	  target_depth = depth;
+	  target = scan;
+	}
+      if (min_depth < 0 || depth < min_depth)
+	{
+	  min_depth = depth;
+	}
+    }
+
+  if (target != root && min_depth < target_depth && target->memoize_key != NULL
+      && target->memoize_key->n_elements == 0 && target->spec_list != NULL && target->spec_list->type == TARGET_CLASS
+      && target->spec_list->access == ACCESS_METHOD_SEQUENTIAL)
+    {
+      XASL_SET_FLAG (target, XASL_NO_MEMOIZE);
     }
 }
 
@@ -3310,6 +3398,7 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
     {
       goto error_exit;
     }
+  qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
 

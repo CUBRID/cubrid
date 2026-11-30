@@ -56,6 +56,7 @@
 #include "object_domain.h"	/* tp_value_compare (), to tell an empty range from an out-of-range one */
 #include "regu_var.hpp"
 #include "memory_hash.h"	/* MHT_HLS_ENTRY for hash-join spill cost */
+#include "query_hash_join.h"	/* HJOIN_NUM_PARTS_FOR () */
 #include "histogram_cl.hpp"
 #include "jsp_cl.h"		/* jsp_is_sp_parallel_eligible () */
 
@@ -502,6 +503,7 @@ static void qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_N
 					  BITSET * range_terms);
 static int qo_check_groupby_iscan (QO_PLAN * plan, void *arg);
 static void qo_set_use_desc (QO_PLAN * plan);
+static void qo_set_sort_limit_use_desc (QO_PLAN * plan);
 static int qo_set_orderby_skip (QO_PLAN * plan, void *arg);
 static int qo_unset_hint_use_desc_idx (QO_PLAN * plan, void *arg);
 static int qo_validate_indexes_for_orderby (QO_PLAN * plan, void *arg);
@@ -2050,6 +2052,65 @@ qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan under a hash join descending when only its
+ *				   reversed key order covers the ORDER BY
+ *
+ * return: void
+ * plan(in): the chosen plan
+ *
+ * note: qo_set_use_desc () decides the direction when the top plan reads its rows in the order of that scan. A hash
+ *	 join keeps no order, so nothing above it decides, while the SORT-LIMIT plan below it still takes its first
+ *	 rows in key order (make_sort_limit_proc ()).
+ */
+static void
+qo_set_sort_limit_use_desc (QO_PLAN * plan)
+{
+  QO_ENV *env = plan->info->env;
+  QO_PLAN *subplan;
+  PT_NODE *sort_list;
+  bool below_hash_join = false;
+  bool is_index_w_prefix;
+
+  while (plan != NULL)
+    {
+      switch (plan->plan_type)
+	{
+	case QO_PLANTYPE_FOLLOW:
+	  plan = plan->plan_un.follow.head;
+	  break;
+
+	case QO_PLANTYPE_JOIN:
+	  below_hash_join = below_hash_join || plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN;
+	  plan = plan->plan_un.join.outer;
+	  break;
+
+	case QO_PLANTYPE_SORT:
+	  subplan = plan->plan_un.sort.subplan;
+	  if (below_hash_join && plan->plan_un.sort.sort_type == SORT_LIMIT
+	      && (qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
+	      && subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE)
+	    {
+	      sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
+	      if (sort_list != NULL)
+		{
+		  if (!pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
+		    {
+		      subplan->plan_un.scan.index->head->use_descending = true;
+		    }
+		  parser_free_tree (QO_ENV_PARSER (env), sort_list);
+		}
+	      return;
+	    }
+	  plan = subplan;
+	  break;
+
+	default:
+	  return;
+	}
+    }
 }
 
 /*
@@ -5693,6 +5754,11 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 
   qo_plan_compute_cost (plan);
 
+  if (join_method == QO_JOINMETHOD_HASH_JOIN)
+    {
+      plan->need_final_sort = true;
+    }
+
   if (QO_ENV_USE_SORT_LIMIT (info->env) && !plan->has_sort_limit
       && bitset_is_equivalent (&info->env->sort_limit_nodes, &info->nodes))
     {
@@ -5729,11 +5795,6 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
       plan = qo_sort_new (plan, plan->order, SORT_TEMP);
     }
 #endif /* MERGE_ALWAYS_MAKES_LISTFILE */
-
-  if (join_method == QO_JOINMETHOD_HASH_JOIN)
-    {
-      plan->need_final_sort = true;
-    }
 
   bitset_delset (&sarg_out_terms);
 
@@ -8314,12 +8375,12 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   }
 
   /**
-   * STEP 2: Calculate the cost when inner is used as build input.
+   * STEP 2: Calculate the cost when inner is used as build input (streaming: zero temp list I/O unless spilled).
    */
   inner_build_cpu_cost = (inner_cardinality * QO_CPU_WEIGHT * HJ_BUILD_CPU_OVERHEAD_FACTOR);
   inner_build_cpu_cost += (outer_cardinality * QO_CPU_WEIGHT * HJ_PROBE_CPU_OVERHEAD_FACTOR);
   inner_build_cpu_cost += HJ_MEM_ALLOC_CONSTANT;
-  inner_build_io_cost = inner_pages * QO_COST_SEQ_PAGE;	/* build input is read in order */
+  inner_build_io_cost = 0.0;
 
   /**
    * STEP 3: Calculate the cost when outer is used as build input.
@@ -8327,51 +8388,50 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   outer_build_cpu_cost = (inner_cardinality * QO_CPU_WEIGHT * HJ_PROBE_CPU_OVERHEAD_FACTOR);
   outer_build_cpu_cost += (outer_cardinality * QO_CPU_WEIGHT * HJ_BUILD_CPU_OVERHEAD_FACTOR);
   outer_build_cpu_cost += HJ_MEM_ALLOC_CONSTANT;
-  outer_build_io_cost = outer_pages * QO_COST_SEQ_PAGE;
+  outer_build_io_cost = 0.0;
 
-  /* Partitioned hash join, as hjoin_check_partition () and hjoin_split_qlist () run it: the join
-   * partitions once the hash entries of the build input exceed mem_limit * PARTITION_FILL_FACTOR
-   * (one decision for the join, made before the build side of an inner join is chosen). Both inputs are then read, hashed and
-   * written once into partition files and each partition is read back once, in order. The
-   * partition files are temporary list pages read through the page buffer, so only the pages
-   * the buffer cannot hold reach the disk: twice (write and read back) the part of both inputs
-   * above QO_EFFECTIVE_CACHE_PAGES, the cache the nested-loop probes also assume. Within a
-   * partition the method (in-memory or hybrid) is chosen again; a hybrid partition's
-   * fetches by position stay in its own, buffer-resident file and are not charged. */
+  /* Streaming Hybrid Hash spill cost: each hash build node has a max_hash_list_scan_size resident budget
+   * for MinimalTuple bytes + chained hash entry (24B) + ~2 bucket pointers (16B) + tuple header (12B) = 52B overhead.
+   * When build bytes exceed the budget, partition 0 stays resident in RAM and the remaining (P-1)/P partitions
+   * spill to temporary list files and are read back once in Phase 2. */
   {
     UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+    /* the executor keeps one partition of the build's fan-out resident (HJOIN_NUM_PARTS_FOR ()) */
+    const double inner_parts = (double) HJOIN_NUM_PARTS_FOR (mem_limit, inner_pages);
+    const double outer_parts = (double) HJOIN_NUM_PARTS_FOR (mem_limit, outer_pages);
+    double inner_entry_bytes = (double) MAX (inner_plan_p->info->projected_size, 8) + 52.0;
+    double outer_entry_bytes = (double) MAX (outer_plan_p->info->projected_size, 8) + 52.0;
+    double inner_build_bytes = inner_cardinality * inner_entry_bytes;
+    double outer_build_bytes = outer_cardinality * outer_entry_bytes;
+    bool inner_spills = (mem_limit > 0 && inner_build_bytes > (double) mem_limit);
+    bool outer_spills = (mem_limit > 0 && outer_build_bytes > (double) mem_limit);
 
-    /* Per-entry size must mirror hjoin_check_partition() in query_hash_join.c:
-     * ~2 open-addressing slots (load factor) + one entry + a tuple position.
-     * Keep the two in sync. */
-    UINT64 per_entry_size = 2 * sizeof (MHT_HLS_SLOT) + sizeof (MHT_HLS_ENTRY) + HJ_HASH_ENTRY_POS_SIZE;
+    spills = (plan_p->plan_un.join.join_type == JOIN_LEFT
+	      || (plan_p->plan_un.join.join_type == JOIN_INNER
+		  && qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE))
+      ? inner_spills
+      : (plan_p->plan_un.join.join_type == JOIN_RIGHT ? outer_spills : (inner_spills && outer_spills));
 
-    double build_cardinality;
-
-    /* the side hjoin_check_partition () sizes the partitions by: the build side the join type fixes
-     * (the inner of a LEFT OUTER, SEMI or ANTI join, the outer of a RIGHT OUTER join), else the smaller */
-    if (plan_p->plan_un.join.join_type == JOIN_LEFT
-	|| (plan_p->plan_un.join.join_type == JOIN_INNER && qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE))
+    if (inner_spills)
       {
-	build_cardinality = inner_cardinality;
-      }
-    else if (plan_p->plan_un.join.join_type == JOIN_RIGHT)
-      {
-	build_cardinality = outer_cardinality;
-      }
-    else
-      {
-	build_cardinality = MIN (inner_cardinality, outer_cardinality);
-      }
-
-    spills = mem_limit > 0 && (build_cardinality * per_entry_size) > mem_limit * HJ_PARTITION_FILL_FACTOR;
-    if (spills)
-      {
-	double split_cpu = (inner_cardinality + outer_cardinality) * QO_CPU_WEIGHT * HJ_SPLIT_CPU_OVERHEAD_FACTOR;
-	double split_io = 2.0 * MAX (0.0, inner_pages + outer_pages - QO_EFFECTIVE_CACHE_PAGES) * QO_COST_SEQ_PAGE;
+	const double spill_frac = (inner_parts - 1.0) / inner_parts;
+	double split_cpu = (inner_cardinality + outer_cardinality) * spill_frac * QO_CPU_WEIGHT
+	  * HJ_SPLIT_CPU_OVERHEAD_FACTOR;
+	double split_io = 2.0 * MAX (0.0, (inner_pages + outer_pages) * spill_frac - QO_EFFECTIVE_CACHE_PAGES)
+	  * QO_COST_SEQ_PAGE;
 
 	inner_build_cpu_cost += split_cpu;
 	inner_build_io_cost += split_io;
+      }
+
+    if (outer_spills)
+      {
+	const double spill_frac = (outer_parts - 1.0) / outer_parts;
+	double split_cpu = (inner_cardinality + outer_cardinality) * spill_frac * QO_CPU_WEIGHT
+	  * HJ_SPLIT_CPU_OVERHEAD_FACTOR;
+	double split_io = 2.0 * MAX (0.0, (inner_pages + outer_pages) * spill_frac - QO_EFFECTIVE_CACHE_PAGES)
+	  * QO_COST_SEQ_PAGE;
+
 	outer_build_cpu_cost += split_cpu;
 	outer_build_io_cost += split_io;
       }
@@ -15712,6 +15772,7 @@ qo_search_planner (QO_PLANNER * planner)
     {
       qo_set_use_desc (plan);
     }
+  qo_set_sort_limit_use_desc (plan);
 
   tree = QO_ENV_PT_TREE (planner->env);
   assert (tree != NULL);
@@ -19651,7 +19712,15 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
 	  break;
 
 	case QO_PLANTYPE_JOIN:
-	  plan = plan->plan_un.join.outer;
+	  if (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN)
+	    {
+	      /* Streaming hash join may swap, spill, or execute in parallel, so it does not preserve outer order. */
+	      plan = NULL;
+	    }
+	  else
+	    {
+	      plan = plan->plan_un.join.outer;
+	    }
 	  break;
 
 	case QO_PLANTYPE_SORT:

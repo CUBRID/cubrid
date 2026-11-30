@@ -121,14 +121,20 @@ namespace parallel_query_execute
 	m_has_job = true;
 	return true;
       }
-    /* push_slow () refuses a job once the interrupt is set: count only what the queue took, or run_jobs ()
-     * would wait for a job nobody runs */
-    if (m_job_execution_queue->push (job (xasl, m_xasl_state, &m_join_context, &m_trace_context),
-				     m_interrupt))
+    /* a job raised the interrupt: the statement fails, so this job is not queued */
+    if (m_interrupt.get_code () != interrupt::interrupt_code::NO_INTERRUPT)
       {
-	m_join_context.add_running_jobs();
-	m_wake_event_p->wake_all();
+	return true;
       }
+    /* count only what the queue took, or run_jobs () would wait for a job nobody runs. A full queue never
+     * blocks this thread (the queue sleeps without a timeout, and after an interrupt nobody pops): the
+     * caller runs the job itself. */
+    if (!m_job_execution_queue->try_push (job (xasl, m_xasl_state, &m_join_context, &m_trace_context)))
+      {
+	return false;
+      }
+    m_join_context.add_running_jobs();
+    m_wake_event_p->wake_all();
     return true;
   }
   int query_executor::run_jobs (THREAD_ENTRY *thread_p)
@@ -335,7 +341,8 @@ extern "C" {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
 		  /* SP/method-containing subqueries, CTEs, and HASHBUILD_PROC run inline on the main thread
-		   * (px_query_task.cpp:158-229 preserves only xasl->list_id and destroys build_state on clear). */
+		   * (parallel_query_execute::execute_job_internal preserves only xasl->list_id and destroys
+		   * build_state on clear). */
 		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC
 		      && aptr->type != HASHBUILD_PROC)
 		    {
