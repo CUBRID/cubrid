@@ -1385,6 +1385,7 @@ $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 8 No system metadata upgrade script is listed in %1$s\n
 9 System metadata is up to date; no upgrade is required.\n
 10 System metadata upgrade is required. Run 'cubrid upgradedb'.\n
+12 System metadata upgrade script %1$s failed at line %2$d: COMMIT and ROLLBACK cannot be used.\n
 60 \
 upgradedb: upgrade system metadata to match the current CUBRID version.\n\
 usage: %1$s upgradedb [OPTION] database-name\n\
