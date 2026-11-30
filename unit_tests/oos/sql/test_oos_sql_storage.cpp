@@ -1175,20 +1175,18 @@ TEST_F (OosSqlStorage, ForceInlineNonOosBigoneIsRejected)
   EXPECT_EQ (count, 0);
 }
 
+/* A fixed-length column cannot move to OOS, so a table whose fixed-length part alone exceeds the limit could store
+ * no record. DDL rejects it (CBRD-28051). */
 TEST_F (OosSqlStorage, FixedTypeNonOosBigoneIsRejected)
 {
   int rc = exec_sql ("CREATE TABLE t_oos_stg (id INT, a BIT(136000))");
-  ASSERT_GE (rc, 0);
-  db_commit_transaction ();
-
-  rc = exec_sql ("INSERT INTO t_oos_stg VALUES (1, CAST(REPEAT('AA', 17000) AS BIT(136000)))");
   int errid = er_errid ();
   EXPECT_LT (rc, 0);
-  EXPECT_EQ (errid, ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE);
+  EXPECT_EQ (errid, ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE);
   db_abort_transaction ();
 
   int count = -1;
-  rc = fetch_single_int ("SELECT COUNT(*) FROM t_oos_stg", &count);
+  rc = fetch_single_int ("SELECT COUNT(*) FROM db_class WHERE class_name = 't_oos_stg'", &count);
   ASSERT_EQ (rc, NO_ERROR);
   EXPECT_EQ (count, 0);
 }
