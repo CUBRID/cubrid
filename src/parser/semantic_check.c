@@ -19665,42 +19665,54 @@ pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * pri
  *	  those of the operand left: a view (pt_check_create_view ()), or the titles of a statement whose first
  *	  operand selects "*" (pt_get_titles ()). Only a column whose name differs takes an alias, so the text of a
  *	  view over operands that name their columns alike stays as it is.
+ *	  An active node that is a set operation tells its names in the copy of the select list it keeps
+ *	  (pt_get_select_list ()) and, to a set operation above that folds later, in the first SELECT down its first
+ *	  operands (pt_set_operation_select_list ()): both are named, and the copies of the set operations between.
  */
 static void
 pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list)
 {
-  PT_NODE *col, *name, *col_att;
+  PT_NODE *arg, *col, *name, *col_att;
   const char *col_name, *name_name;
   bool printed;
 
-  col = pt_get_select_list (parser, active);
-  if (col == select_list)
+  for (arg = active; arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type); arg = arg->info.query.q.union_.arg1)
     {
-      /* a first operand folded into a value left no names but those of the active node */
-      return;
-    }
-
-  for (name = select_list; col != NULL && name != NULL && !col->flag.is_hidden_column && !name->flag.is_hidden_column;
-       col = col->next, name = name->next)
-    {
-      name_name = pt_set_operation_column_name (parser, name, &printed);
-      if (name_name == NULL)
+      col = pt_get_select_list (parser, arg);
+      if (col == select_list)
 	{
-	  continue;
+	  /* a first operand folded into a value left no names but those of the active node */
+	  return;
 	}
 
-      /* an expression of the operand left is not printed only to compare its text */
-      col_att = PT_IS_CAST_OF_UNTYPED_NULL (col) ? col->info.expr.arg1 : col;
-      if (!printed && (col->alias_print != NULL || col_att->node_type == PT_NAME || col_att->node_type == PT_VALUE))
+      for (name = select_list;
+	   col != NULL && name != NULL && !col->flag.is_hidden_column && !name->flag.is_hidden_column;
+	   col = col->next, name = name->next)
 	{
-	  col_name = pt_set_operation_column_name (parser, col, NULL);
-	  if (col_name != NULL && strcmp (col_name, name_name) == 0)
+	  name_name = pt_set_operation_column_name (parser, name, &printed);
+	  if (name_name == NULL)
 	    {
 	      continue;
 	    }
+
+	  /* an expression of the operand left is not printed only to compare its text */
+	  col_att = PT_IS_CAST_OF_UNTYPED_NULL (col) ? col->info.expr.arg1 : col;
+	  if (!printed && (col->alias_print != NULL || col_att->node_type == PT_NAME || col_att->node_type == PT_VALUE))
+	    {
+	      col_name = pt_set_operation_column_name (parser, col, NULL);
+	      if (col_name != NULL && strcmp (col_name, name_name) == 0)
+		{
+		  continue;
+		}
+	    }
+
+	  col->alias_print = name_name;
 	}
 
-      col->alias_print = name_name;
+      if (arg->node_type == PT_SELECT)
+	{
+	  break;
+	}
     }
 }
 
