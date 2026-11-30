@@ -1724,15 +1724,20 @@ oos_reclaim_release_growth (const VFID &oos_vfid)
  * oos_reclaim_check_emptied () - Try the members of the file's emptied-page set, including pages added while this
  *   runs, each at most once per growth. Stops at the first page taken.
  *
- *   Members are picked one at a time. A member that is not taken leaves the set unless it is busy or found
- *   deallocated, so the scan for the next unexamined member passes only those, and a growth costs O(log n) in a
- *   large set instead of a copy of it.
+ *   Members are picked one at a time, in VPID order: the scan for the next one resumes after the last pick, so
+ *   the busy or deallocated members that stay in the set are passed once, not once per pick, under the mutex
+ *   all OOS files share. Pages added below the last pick while the mutex was released are reached by one wrap
+ *   to the start of the set; a page added below a pick after the wrap waits for the next growth. A growth costs
+ *   O(log n) per pick in a large set instead of a copy of it.
  */
 static int
 oos_reclaim_check_emptied (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_vpid, int rec_length,
 			   std::set<VPID, oos_vpid_order> &examined, VPID &vpid_out, PAGE_PTR &page_out)
 {
   page_out = NULL;
+  VPID last_pick;
+  VPID_SET_NULL (&last_pick);
+  bool wrapped = false;
   while (true)
     {
       bool picked = false;
@@ -1744,14 +1749,29 @@ oos_reclaim_check_emptied (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const V
 	{
 	  try
 	    {
-	      for (const VPID &member : it->second.emptied)
+	      const std::set<VPID, oos_vpid_order> &emptied = it->second.emptied;
+	      auto member = VPID_ISNULL (&last_pick) ? emptied.begin () : emptied.upper_bound (last_pick);
+	      while (true)
 		{
-		  if (examined.insert (member).second)
+		  if (member == emptied.end ())
 		    {
-		      vpid = member;
+		      /* Before the first pick, the scan started at the beginning under this mutex hold, so it
+		       * saw every member. */
+		      if (wrapped || VPID_ISNULL (&last_pick))
+			{
+			  break;
+			}
+		      wrapped = true;
+		      member = emptied.begin ();
+		      continue;
+		    }
+		  if (examined.insert (*member).second)
+		    {
+		      vpid = *member;
 		      picked = true;
 		      break;
 		    }
+		  ++member;
 		}
 	    }
 	  catch (std::bad_alloc &)
@@ -1766,6 +1786,7 @@ oos_reclaim_check_emptied (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const V
 	{
 	  return NO_ERROR;
 	}
+      last_pick = vpid;
 
       OOS_REUSE_RESULT result = OOS_REUSE_SKIPPED;
       OOS_COUNTER_INC (reclaim_growth_examined_pages);
