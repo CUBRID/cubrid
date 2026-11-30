@@ -429,7 +429,7 @@ static int unload_fetchers_start (int nfetchers);
 static void unload_fetchers_stop (void);
 static void unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers);
 #endif
-static int unload_max_fetchers (int nthreads, int data_format);
+static int unload_max_fetchers (int nthreads, int data_format, int max_npages);
 static void unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, int *nfetchers);
 
 /*
@@ -778,6 +778,7 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
   void (*prev_quit_handler) (int sig);
 #endif
   int64_t total_objects, failed_objects;
+  int max_npages = 0;		/* the heap pages of the largest class to unload, -1 if not known */
   LOG_LSA lsa;
   char unloadlog_filename[PATH_MAX];
   char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
@@ -1050,11 +1051,14 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	      hfid = sm_ch_heap ((MOBJ) class_ptr);
 	      if (!HFID_IS_NULL (hfid))
 		{
-		  if (get_estimated_objs (hfid, &est_objects, enhanced_estimates, NULL) < 0)
+		  int npages = 0;
+
+		  if (get_estimated_objs (hfid, &est_objects, enhanced_estimates, &npages) < 0)
 		    {
 		      status = 1;
 		      goto end;
 		    }
+		  max_npages = MAX (max_npages, npages);
 		}
 	    }
 	}
@@ -1232,7 +1236,35 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
   if (nthreads > 0)
     {
-      int max_fetchers = unload_max_fetchers (nthreads, data_format);
+      int max_fetchers;
+
+      /* the classes unloaded only as other classes refer to them were not estimated above */
+      for (i = 0; i < class_table->num && max_npages >= 0; i++)
+	{
+	  int64_t ignore_objects = 0;
+	  int npages = 0;
+
+	  if (!IS_CLASS_REFERENCED (i) || IS_CLASS_REQUESTED (i) || WS_IS_DELETED (class_table->mops[i])
+	      || class_table->mops[i] == sm_Root_class_mop)
+	    {
+	      continue;
+	    }
+	  ws_find (class_table->mops[i], (MOBJ *) (&class_ptr));
+	  hfid = (class_ptr != NULL) ? sm_ch_heap ((MOBJ) class_ptr) : NULL;
+	  if (hfid == NULL || HFID_IS_NULL (hfid))
+	    {
+	      continue;
+	    }
+	  if (get_estimated_objs (hfid, &ignore_objects, false, &npages) < 0)
+	    {
+	      /* not known: no class bounds the fetchers */
+	      max_npages = -1;
+	      break;
+	    }
+	  max_npages = MAX (max_npages, npages);
+	}
+
+      max_fetchers = unload_max_fetchers (nthreads, data_format, max_npages);
 
       if (max_fetchers > 1)
 	{
@@ -1690,9 +1722,12 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
  *    return: 1 when the main client fetches every class
  *    nthreads(in): -t
  *    data_format(in): --data-format; a class falls back to text only, which takes fewer
+ *    max_npages(in): the heap pages of the largest class to unload (an estimate), -1 if not known
+ *
+ * Note: unload_plan_class () gives a class no more fetchers than these, so they follow the same rules.
  */
 static int
-unload_max_fetchers (int nthreads, int data_format)
+unload_max_fetchers (int nthreads, int data_format, int max_npages)
 {
   int per_fetcher = (data_format == OBJECT_FORMAT_TEXT) ? UNLOAD_THREADS_PER_FETCHER_TEXT
     : UNLOAD_THREADS_PER_FETCHER_BINARY;
@@ -1703,6 +1738,13 @@ unload_max_fetchers (int nthreads, int data_format)
     {
       /* --fetcher-count bounds them */
       nfetchers = MIN (nfetchers, g_fetcher_count);
+    }
+  if (max_npages >= 0)
+    {
+      /* no class takes more: a fetcher for each UNLOAD_MIN_SECTORS_PER_FETCHER sectors of the largest */
+      int nsectors = (max_npages + DISK_SECTOR_NPAGES - 1) / DISK_SECTOR_NPAGES;
+
+      nfetchers = MIN (nfetchers, nsectors / UNLOAD_MIN_SECTORS_PER_FETCHER);
     }
   /* one extractor at least */
   nfetchers = MIN (nfetchers, nthreads);
