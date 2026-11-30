@@ -478,6 +478,27 @@ class OosEagerDiagnostics : public ::testing::Test
       return intact;
     }
 
+    /* Overwrites the record offset of a slot in the buffered page, without logging the change or setting the page
+     * dirty, to model a corrupted page; old_offset_out receives the offset it replaced. */
+    bool overwrite_slot_offset (const OID &oid, unsigned int offset, unsigned int &old_offset_out)
+    {
+      VPID vpid = { oid.pageid, oid.volid };
+      PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+      if (page_ptr == NULL)
+	{
+	  er_clear ();
+	  return false;
+	}
+      SPAGE_SLOT *slot_p = spage_get_slot (page_ptr, oid.slotid);
+      if (slot_p != NULL)
+	{
+	  old_offset_out = slot_p->offset_to_record;
+	  slot_p->offset_to_record = offset;
+	}
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      return slot_p != NULL;
+    }
+
     /* The OID of the chunk that follows the head of a multi-chunk chain. The page is released before any
      * assertion, so a failing scenario check cannot leave it fixed for the rest of the binary. */
     void continuation_oid_of (const OID &head_oid, OID &next_out)
@@ -692,6 +713,41 @@ TEST_F (OosEagerDiagnostics, EmptyContinuationAndOutOfRangeSlotProbesLeaveTheErr
   EXPECT_FALSE (error_log_mentions_since (log_offset, ER_FAILED_ASSERTION));
 
   EXPECT_FALSE (chunk_present (head.head_oid));
+  commit ();
+}
+
+TEST_F (OosEagerDiagnostics, UnreadableOccupiedSlotIsReportedAsACorruptedChain)
+{
+  /* An occupied slot whose record offset points into the page header exists only on a corrupted page. The
+   * reclaimer and the occupancy probe report a corrupted chain, which the committed reclaim skips
+   * (oos_reclaim_skip_if_permanent), and not the slotted page's invalid-slot error, which stops the server
+   * on every restart. */
+  const std::string payload = "an unreadable head chunk";
+  oos_chain_ref ref;
+  insert_chain (payload, ref);
+  commit ();
+
+  unsigned int saved_offset = 0;
+  ASSERT_TRUE (overwrite_slot_offset (ref.head_oid, 1, saved_offset));
+  er_clear ();
+  bool exists = true;
+  const int exists_error = oos_chunk_exists (thread_p, ref.head_oid, &exists);
+  er_clear ();
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  const int delete_error = oos_delete (thread_p, oos_vfid, ref, NULL, &outcome);
+  er_clear ();
+  unsigned int corrupted_offset = 0;
+  ASSERT_TRUE (overwrite_slot_offset (ref.head_oid, saved_offset, corrupted_offset));
+  EXPECT_EQ (corrupted_offset, 1U);
+
+  EXPECT_EQ (exists_error, ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (delete_error, ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (outcome, OOS_DELETE_OUTCOME_UNKNOWN);
+
+  /* Nothing was deleted: the chain reads back once the page is repaired. */
+  std::string out;
+  ASSERT_EQ (read_chain (ref, payload.size () + 1, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
   commit ();
 }
 
