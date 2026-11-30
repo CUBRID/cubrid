@@ -1049,15 +1049,14 @@ hjoin_init_merge_type_list (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager,
  * worker may not run (has_ineligible), and the wrapper reads them (qexec_execute_mainblock_internal ()).
  *
  * It drops outptr_list as well: the workers write each row through merge_info, and has_pass_through turns false. The
- * partition contexts that hjoin_prepare_partition () made drop it too, so a later fallback that runs them in serial
- * writes the rows the merge type list describes.
+ * partition contexts that hjoin_prepare_partition () makes after it copy the single context's, so a later fallback
+ * that runs them in serial writes the rows the merge type list describes.
  */
 static int
 hjoin_change_to_merge_type_list (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
 {
   QFILE_TUPLE_VALUE_TYPE_LIST merge_type_list = { };
   HASHJOIN_CONTEXT *single_context;
-  UINT32 context_index;
 
   int error = NO_ERROR;
 
@@ -1065,6 +1064,7 @@ hjoin_change_to_merge_type_list (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * man
   assert (manager != NULL);
 
   single_context = &manager->single_context;
+  assert (single_context->child_contexts == NULL);
 
   /* a single context that falls back from parallel partition contexts has dropped it already */
   if (!manager->has_ineligible || single_context->outptr_list == NULL)
@@ -1084,10 +1084,6 @@ hjoin_change_to_merge_type_list (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * man
   manager->type_list = merge_type_list;
 
   single_context->outptr_list = NULL;
-  for (context_index = 0; context_index < single_context->child_cnt; context_index++)
-    {
-      single_context->child_contexts[context_index].outptr_list = NULL;
-    }
 
   return NO_ERROR;
 }
@@ -1175,6 +1171,9 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
   assert (single_context != NULL);
   assert (single_context == &manager->single_context);
 
+  /* Prevent faults when hjoin_clear_split_info is called */
+  memset (&split_info, 0, sizeof (HASHJOIN_SPLIT_INFO));
+
   error = hjoin_check_partition (thread_p, manager, single_context);
   if (error != NO_ERROR || single_context->child_cnt == 0)
     {
@@ -1188,12 +1187,6 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
   /* each partition builds from its own list: the input's hashes stand for none of them */
   hjoin_prehash_done (thread_p, manager);
 
-  error = hjoin_prepare_partition (thread_p, manager, single_context, &split_info);
-  if (error != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
 #if defined (SERVER_MODE)
   status = hjoin_try_parallel (thread_p, manager, single_context);
   single_context->status = status;
@@ -1205,6 +1198,13 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
 
   /* after hjoin_try_parallel: one worker tfile is created for each split worker it reserved */
   error = hjoin_init_worker_tfiles (thread_p, manager);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  /* after the worker tfiles: the partition lists borrow them */
+  error = hjoin_prepare_partition (thread_p, manager, single_context, &split_info);
   if (error != NO_ERROR)
     {
       goto error_exit;

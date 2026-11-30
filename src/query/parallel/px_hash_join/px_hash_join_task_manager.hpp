@@ -108,8 +108,9 @@ namespace parallel_query
 	HASHJOIN_SPLIT_STAGING_BUFFER *m_staging_buffer;
 	HASH_SCAN_KEY *m_temp_key;	/* space for reading join column values, while execute runs */
 
-	/* the pages of the input: the sectors of its temporary file, shared by the tasks */
-	virtual PAGE_PTR get_next_page (cubthread::entry &thread_ref, QMGR_TEMP_FILE **tfile);
+	/* the pages of the input: the sectors of its temporary file, shared by the tasks; *page is nullptr at the end, and
+	 * a failed fetch returns its error */
+	virtual int get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile);
 	/* the partition of a tuple: by its join column values, whose hash key is stored in the tuple; a tuple with a
 	 * NULL join column is skipped unless the join NULL-fills one side */
 	virtual int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, UINT32 *part_id,
@@ -143,7 +144,7 @@ namespace parallel_query
 
 	/* the pages of the input: pushed by the main thread (produce_vpids), as a partition list borrows a worker tfile
 	 * and has no sectors of its own */
-	PAGE_PTR get_next_page (cubthread::entry &thread_ref, QMGR_TEMP_FILE **tfile) override;
+	int get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile) override;
 	/* the partition of a tuple: by the hash key stored in it at the first split */
 	int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, UINT32 *part_id,
 			 bool *is_skipped) override;

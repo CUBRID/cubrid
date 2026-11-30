@@ -154,16 +154,15 @@ namespace parallel_query
 	      break;		/* error_exit */
 	    }
 
-	  page = get_next_page (thread_ref, &tfile);
-	  if (page == nullptr)
+	  error = get_next_page (thread_ref, &page, &tfile);
+	  if (error != NO_ERROR)
 	    {
-	      /* a failed fetch, not the end: the iterator says which (a stale error on the thread would not) */
-	      if (m_page_iter.failed ())
-		{
-		  m_task_manager.handle_error (thread_ref);
-		  has_error = true;
-		}
-
+	      m_task_manager.handle_error (thread_ref);
+	      has_error = true;
+	      break;		/* error_exit */
+	    }
+	  else if (page == nullptr)
+	    {
 	      /* end */
 	      break;
 	    }
@@ -289,15 +288,20 @@ namespace parallel_query
       thread_ref.m_uses_px_stats = false;
     }
 
-    PAGE_PTR
-    split_task::get_next_page (cubthread::entry &thread_ref, QMGR_TEMP_FILE **tfile)
+    int
+    split_task::get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile)
     {
-      PAGE_PTR page;
-
-      page = m_page_iter.get_next_page (&thread_ref, m_shared_info->sector_scan);
+      *page = m_page_iter.get_next_page (&thread_ref, m_shared_info->sector_scan);
       *tfile = m_page_iter.get_current_tfile ();
 
-      return page;
+      /* a failed fetch, not the end: the iterator says which (a stale error on the thread would not) */
+      if (*page == nullptr && m_page_iter.failed ())
+	{
+	  assert_release_error (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+
+      return NO_ERROR;
     }
 
     int
@@ -357,10 +361,12 @@ namespace parallel_query
       assert (m_vpid_queue != nullptr);
     }
 
-    PAGE_PTR
-    resplit_task::get_next_page (cubthread::entry &thread_ref, QMGR_TEMP_FILE **tfile)
+    int
+    resplit_task::get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile)
     {
       VPID vpid;
+
+      *page = nullptr;
 
       /* a partition list borrows a worker tfile: no membuf, its pages are fixed by VPID alone */
       *tfile = nullptr;
@@ -368,11 +374,18 @@ namespace parallel_query
       if (!m_vpid_queue->pop (vpid))
 	{
 	  /* end: push_last, with no page left */
-	  return nullptr;
+	  return NO_ERROR;
 	}
 
       /* read only: the hash key was stored at the first split */
-      return qmgr_get_old_page_read_only (&thread_ref, &vpid, nullptr);
+      *page = qmgr_get_old_page_read_only (&thread_ref, &vpid, nullptr);
+      if (*page == nullptr)
+	{
+	  assert_release_error (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+
+      return NO_ERROR;
     }
 
     int
