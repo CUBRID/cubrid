@@ -4755,8 +4755,11 @@ heap_bsmap_log_text (int severity, const char *text)
  *   kept(out): entries moved to the pending group (an entry that could not be recorded marks the group lost instead)
  *
  * Note: the file's sectors decide, not the class: a class can cover several files (TRUNCATE, the root class heaps),
- *	 and a sector of another file in the map could take an insert into a file the heap does not own. A heap whose
- *	 header page or sectors cannot be confirmed gets its group marked lost, so its map is verified whole.
+ *	 and a sector of another file in the map could take an insert into a file the heap does not own. Within a sector
+ *	 of the file, a page the file has not allocated gets NOT_DATA: its recorded state can be that of a destroyed
+ *	 file of the same class (TRUNCATE) whose sector this file reserved since, and a destroyed file leaves its page
+ *	 images on disk, so a code would let an insert into a page outside the file. A heap whose header page or sectors
+ *	 cannot be confirmed gets its group marked lost, so its map is verified whole.
  */
 static void
 heap_bsmap_rv_hand_over (THREAD_ENTRY * thread_p, const HFID * hfid,
@@ -4766,7 +4769,11 @@ heap_bsmap_rv_hand_over (THREAD_ENTRY * thread_p, const HFID * hfid,
   FILE_HEAP_HEADER_STATE state;
   VPID hdr_vpid;
   std::uint64_t group = heap_bsmap_group_key (&hfid->vfid);
-  std::size_t k;
+  std::uint64_t not_allocated;
+  // *INDENT-OFF*
+  cubstorage::bestspace_map_entry image;
+  // *INDENT-ON*
+  std::size_t k, off;
   int s = 0, error;
   bool recorded;
 
@@ -4801,7 +4808,16 @@ heap_bsmap_rv_hand_over (THREAD_ENTRY * thread_p, const HFID * hfid,
 	{
 	  continue;		/* not a sector of this file */
 	}
-      recorded = cubstorage::bestspace_pending.record_sector (group, items[k]->key, items[k]->codes, items[k]->mask);
+      image.key = items[k]->key;
+      memcpy (image.codes, items[k]->codes, sizeof (image.codes));
+      not_allocated = items[k]->mask & ~sectors.partsect_ftab[s].page_bitmap;
+      while (not_allocated != 0)
+	{
+	  off = (std::size_t) bit64_count_trailing_zeros (not_allocated);
+	  not_allocated &= not_allocated - 1;
+	  cubstorage::bestspace_map::entry_set_code (image, off, cubstorage::bestspace_map::CODE_NOT_DATA);
+	}
+      recorded = cubstorage::bestspace_pending.record_sector (group, items[k]->key, image.codes, items[k]->mask);
       if (!recorded)
 	{
 	  cubstorage::bestspace_pending.mark_lost (group, 0);
