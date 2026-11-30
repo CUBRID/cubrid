@@ -1349,7 +1349,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
    * 1. obtain NUMERIC value from node_new_val
    * 2. obtain max value of the serial.
    * 3. if the new value is greater than max, throw an error
-   * 4. reset the serial: started = 0, cur = min = new cur;
+   * 4. reset the serial: started = 0, cur = min = start = new cur;
    */
 
 
