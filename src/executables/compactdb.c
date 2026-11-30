@@ -35,6 +35,7 @@
 #include "db.h"
 #include "locator_cl.h"
 #include "locator_sr.h"
+#include "boot_sr.h"
 #include "schema_manager.h"
 #include "heap_file.h"
 #include "system_catalog.h"
@@ -55,7 +56,6 @@
 static int class_objects = 0;
 static int total_objects = 0;
 static int failed_objects = 0;
-static RECDES *Diskrec = NULL;
 
 static int compactdb_start (bool verbose_flag, char *input_filename, char **input_class_name, int input_class_length);
 static void process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag);
@@ -64,11 +64,6 @@ static int process_set (THREAD_ENTRY * thread_p, DB_SET * set);
 static int process_value (THREAD_ENTRY * thread_p, DB_VALUE * value);
 static DB_OBJECT *is_class (OID * obj_oid, OID * class_oid);
 static int disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID * oid);
-static RECDES *alloc_recdes (int length);
-static void free_recdes (RECDES * rec);
-static void disk_init (void);
-static void disk_final (void);
-static int update_indexes (THREAD_ENTRY * thread_p, OID * class_oid, OID * obj_oid, RECDES * rec);
 static void compact_usage (const char *argv0);
 
 extern int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
@@ -242,7 +237,6 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   /*
    * Dump the object definitions
    */
-  disk_init ();
   for (i = 0; i < num_class_mops; i++)
     {
       if (!WS_IS_DELETED (class_mops[i]) && class_mops[i] != sm_Root_class_mop)
@@ -250,7 +244,6 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	  process_class (thread_p, class_mops[i], verbose_flag);
 	}
     }
-  disk_final ();
 
   db_commit_transaction ();
 
@@ -521,7 +514,11 @@ process_object (THREAD_ENTRY * thread_p, DESC_OBJ * desc_obj, OID * obj_oid, boo
 	{
 	  printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_UPDATING));
 	}
-      disk_update_instance (thread_p, desc_obj->classop, desc_obj, obj_oid);
+      if (disk_update_instance (thread_p, desc_obj->classop, desc_obj, obj_oid) == 0)
+	{
+	  /* the row keeps its representation, so process_class must not drop the old representations */
+	  failed_objects++;
+	}
     }
 }
 
@@ -645,49 +642,22 @@ is_class (OID * obj_oid, OID * class_oid)
 }
 
 /*
- * disk_update_instance - update object instance
- *    return: number of processed instance. 0 is error.
+ * disk_update_instance - rewrite an object instance in the last representation of its class
+ *    return: 1 if the instance was rewritten, 0 on error
  *    thread_p(in): thread entry
  *    classop(in): class object
  *    obj(in): object instance
  *    oid(in): oid
+ *
+ * Note: The server lays out the row from the stored record, as for an UPDATE, so OOS placement and the REC_BIGONE
+ *       rejection apply (CBRD-27924). A reference to a deleted object is set to NULL there, as here.
  */
 static int
 disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID * oid)
 {
-  HEAP_OPERATION_CONTEXT update_context;
   HFID *hfid;
-  int save_newsize;
-  bool has_indexes;
 
   assert (oid != NULL);
-
-  Diskrec->length = 0;
-  if (desc_obj_to_disk (obj, Diskrec, &has_indexes))
-    {
-      if (Diskrec->length >= 0)	/* OID_ISTEMP */
-	{
-	  return 0;
-	}
-      else
-	{
-	  save_newsize = -Diskrec->length + DB_PAGESIZE;
-	  /* make the record larger */
-	  free_recdes (Diskrec);
-	  Diskrec = alloc_recdes (save_newsize);
-	  if (Diskrec == NULL)
-	    {
-	      return 0;
-	    }
-	  /* try one more time */
-	  if (desc_obj_to_disk (obj, Diskrec, &has_indexes))
-	    {
-	      printf ("%s",
-		      msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_CANT_TRANSFORM));
-	      return (0);
-	    }
-	}
-    }
 
   hfid = sm_ch_heap ((MOBJ) (obj->class_));
   if (HFID_IS_NULL (hfid))
@@ -696,115 +666,13 @@ disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID 
       return (0);
     }
 
-  if (has_indexes)
-    {
-      update_indexes (thread_p, WS_OID (classop), oid, Diskrec);
-    }
-
-  heap_create_update_context (&update_context, hfid, oid, WS_OID (classop), Diskrec, NULL,
-			      UPDATE_INPLACE_CURRENT_MVCCID);
-  if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
+  if (boot_compact_rewrite_instance (thread_p, hfid, WS_OID (classop), oid) != NO_ERROR)
     {
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_CANT_UPDATE));
+      printf ("oid: %d|%d|%d, %s\n", oid->volid, oid->pageid, oid->slotid, er_msg ());
+      er_clear ();
       return (0);
     }
 
   return 1;
-}
-
-/*
- * alloc_recdes - allocate a DECDES
- *    return: DECDES allocated
- *    length(in): additional length in addition to RECDES itself.
- */
-static RECDES *
-alloc_recdes (int length)
-{
-  RECDES *rec;
-
-  if ((rec = (RECDES *) malloc (sizeof (RECDES) + length)) != NULL)
-    {
-      rec->area_size = length;
-      rec->length = 0;
-      rec->type = 0;
-      rec->data = ((char *) rec) + sizeof (RECDES);
-    }
-  return rec;
-}
-
-/*
- * free_recdes - free a DECDES allocatd by alloc_recdes
- *    return: void
- *    rec(out): DECDES
- */
-static void
-free_recdes (RECDES * rec)
-{
-  free_and_init (rec);
-}
-
-/*
- * disk_init - initialize Diskrec file scope variable
- *    return: void
- */
-static void
-disk_init (void)
-{
-  Diskrec = alloc_recdes (DB_PAGESIZE * 4);
-}
-
-/*
- * disk_final - free Diskrec file scope variable
- *    return: void
- */
-static void
-disk_final (void)
-{
-  free_recdes (Diskrec);
-  Diskrec = NULL;
-}
-
-/*
- * update_indexes - update index for given OID
- *    return: NO_ERROR or error code
- *    thread_p(in): thread entry
- *    class_oid(in): class oid
- *    obj_oid(in): object oid
- *    rec(in): RECDES instance having new value
- */
-static int
-update_indexes (THREAD_ENTRY * thread_p, OID * class_oid, OID * obj_oid, RECDES * rec)
-{
-  RECDES oldrec = { 0, 0, 0, NULL };
-  bool old_object;
-  int success;
-  HEAP_GET_CONTEXT context;
-  HEAP_SCANCACHE scan_cache;
-
-  (void) heap_scancache_quick_start (&scan_cache);
-  heap_init_get_context (thread_p, &context, obj_oid, class_oid, &oldrec, &scan_cache, COPY, NULL_CHN,
-			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-
-  old_object = (heap_get_last_version (thread_p, &context) == S_SUCCESS);
-
-  if (old_object)
-    {
-      /*
-       * 4th arg -> give up setting updated attr info
-       * for replication..
-       * 9rd arg -> data or schema, 10th arg -> max repl. log or not
-       */
-      success =
-	locator_update_index (thread_p, rec, &oldrec, NULL, 0, obj_oid, class_oid, SINGLE_ROW_UPDATE,
-			      (HEAP_SCANCACHE *) NULL, NULL);
-    }
-  else
-    {
-      success = ER_FAILED;
-    }
-
-  heap_clean_get_context (thread_p, &context);
-  (void) heap_scancache_end (thread_p, &scan_cache);
-
-  return success;
 }
