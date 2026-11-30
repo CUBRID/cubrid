@@ -49,6 +49,7 @@ void bridge_heap_attrinfo_disarm_publication_reset_failure ();
 SCAN_CODE bridge_heap_attrinfo_insert_to_oos (THREAD_ENTRY *thread_p, const OID *class_oid);
 int bridge_locator_fixup_oos_oids_in_recdes (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *recdes,
     RECDES *old_recdes);
+int bridge_heap_midxkey_get_oos_extra_size (RECDES *recdes, OR_ATTRIBUTE *att);
 
 static std::string make_filled_payload (int size, char ch);
 static void clear_oos_insert_publication_state_for_test ();
@@ -815,6 +816,86 @@ TEST (OosServerTest, ReplicaFixupRejectsShortFieldBeforeAnotherAttribute)
   /* nothing is written before the field is rejected */
   EXPECT_EQ (std::string (recdes.data, recdes.length), before);
   EXPECT_EQ (er_errid (), ER_HA_GENERIC_ERROR);
+  er_clear ();
+}
+
+/* A replicated record cut inside its variable offset table is rejected before either entry bounding a column is
+ * read past the record (CBRD-27874): the error names the table, not the stub, and nothing is written. */
+TEST (OosServerTest, ReplicaFixupRejectsTruncatedVariableOffsetTable)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+  const OID placeholder = make_test_oid (2, 765442, 42);
+  RECDES built = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { placeholder }, built), NO_ERROR);
+  scope_exit free_built ([&] () noexcept
+  {
+    recdes_free_data_area (&built);
+  });
+
+  const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
+  /* only the first entry of the table is left; the entry ending the first column is past the record */
+  const std::vector<int> lengths = { header_size + OR_SHORT_SIZE, header_size, OR_MVCC_REP_SIZE };
+  for (const int length : lengths)
+    {
+      /* an exact-size copy, so a sanitizer build also catches a read past the record */
+      std::vector<char> bytes (built.data, built.data + length);
+      RECDES recdes = RECDES_INITIALIZER;
+      recdes.type = REC_HOME;
+      recdes.data = bytes.data ();
+      recdes.length = recdes.area_size = length;
+      const std::vector<char> before = bytes;
+      thread_p->oos_oids = { { make_test_oid (1, 765443, 43), LOG_LSA (12, 34) } };
+
+      EXPECT_EQ (bridge_locator_fixup_oos_oids_in_recdes (thread_p, &class_oid, &recdes, nullptr),
+		 ER_HA_GENERIC_ERROR) << "length " << length;
+      EXPECT_EQ (er_errid (), ER_HA_GENERIC_ERROR) << "length " << length;
+      EXPECT_NE (std::string (er_msg ()).find ("malformed variable offset table"), std::string::npos)
+	  << "length " << length << ": " << er_msg ();
+      EXPECT_EQ (bytes, before) << "length " << length;
+      er_clear ();
+    }
+  thread_p->oos_oids.clear ();
+}
+
+/* The midxkey size estimate reads the variable offset table only within the record (CBRD-27874). A well-formed
+ * record keeps its result: the OOS length for an OOS column and 0 for a NULL one. A record cut inside the table
+ * adds nothing, like a malformed stub, and the value read reports the corruption. */
+TEST (OosServerTest, MidxkeyOosExtraSizeChecksVariableOffsetTableBounds)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+  const int n_variables = get_class_variable_count (class_oid);
+  ASSERT_GE (n_variables, 2);
+  const OID placeholder = make_test_oid (2, 765444, 44);
+  RECDES built = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { placeholder }, built), NO_ERROR);
+  scope_exit free_built ([&] () noexcept
+  {
+    recdes_free_data_area (&built);
+  });
+
+  OR_ATTRIBUTE oos_att {};
+  oos_att.is_fixed = 0;
+  oos_att.location = 0;
+  OR_ATTRIBUTE null_att {};
+  null_att.is_fixed = 0;
+  null_att.location = 1;
+
+  EXPECT_EQ (bridge_heap_midxkey_get_oos_extra_size (&built, &oos_att), 1000);
+  EXPECT_EQ (bridge_heap_midxkey_get_oos_extra_size (&built, &null_att), 0);
+
+  const int header_size = OR_MVCC_REP_SIZE + OR_CHN_SIZE;
+  const std::vector<int> lengths = { header_size + OR_SHORT_SIZE, header_size, OR_MVCC_REP_SIZE };
+  for (const int length : lengths)
+    {
+      std::vector<char> bytes (built.data, built.data + length);
+      RECDES recdes = RECDES_INITIALIZER;
+      recdes.type = REC_HOME;
+      recdes.data = bytes.data ();
+      recdes.length = recdes.area_size = length;
+      EXPECT_EQ (bridge_heap_midxkey_get_oos_extra_size (&recdes, &oos_att), 0) << "length " << length;
+    }
   er_clear ();
 }
 
