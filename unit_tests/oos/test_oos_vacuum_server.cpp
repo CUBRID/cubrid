@@ -1256,7 +1256,10 @@ TEST_F (OosVacuumHeapSeamServer, EagerIntentDoesNotWaitForAHeaderHeldByAPageAllo
     hold_header_then_fix_page (e, holder_hfid, data_vpid, holder_state);
   });
   thread_get_manager ()->push_task (pool, task);
-  const bool cycle_built = wait_until ([&] { return state.stage.load () == 1 && pgbuf_has_any_waiters (data_page); });
+  /* Stage 2 here means the other thread failed to take the header: stop waiting, the cycle cannot be built. */
+  auto cycle_is_built = [&] { return state.stage.load () == 1 && pgbuf_has_any_waiters (data_page); };
+  (void) wait_until ([&] { return cycle_is_built () || state.stage.load () == 2; });
+  const bool cycle_built = cycle_is_built ();
 
   int error = NO_ERROR;
   int errid = NO_ERROR;
