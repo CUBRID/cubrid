@@ -1578,7 +1578,14 @@ oos_fix_hinted_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &v
 
 /* Gives an empty page the layout of a new page. An ANCHORED page keeps the slots of the chunks deleted from it,
  * and three of them leave no room for a chunk of the maximum size. Logged redo-only: an undo would leave the page
- * allocated with no type, and no growth would ever take it again. */
+ * allocated with no type, and no growth would ever take it again.
+ *
+ * INVARIANT: no HA, CDC or flashback reader needs an undo image of the empty page. They replicate heap records
+ * selected by rcvindex and never read an OOS page image. The only readers that take a transaction's
+ * LOG_REDO_DATA records without regard to rcvindex rebuild an overflow record (la_get_overflow_recdes,
+ * cdc_get_overflow_recdes): they walk back from the heap record to its LOG_DUMMY_OVF_RECORD. This redo record
+ * never falls in that window, because a record's OOS values are inserted before its heap record and its
+ * overflow pages are logged. */
 static void
 oos_reinit_empty_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr)
 {
@@ -3156,7 +3163,10 @@ oos_grow_into_existing_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const
  *   file_alloc.
  *
  *   PRECONDITION: call with no page latched. The growth lock is the only wait that a page latch holder
- *   could close into a cycle, and its holder fixes data pages only without waiting.
+ *   could close into a cycle. Its holder fixes data pages only without waiting, but waits on the OOS stats
+ *   header page (oos_find_page_in_hints) and on file-manager pages (the lap's sector collection, the
+ *   ownership check, file_alloc). No thread holds any of those pages while it claims the growth lock, so no
+ *   cycle can form.
  *
  *   An interrupt propagates; any other failure of the reuse steps is absorbed, because a space hint
  *   must never turn a healthy INSERT into an error.
