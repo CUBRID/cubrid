@@ -912,6 +912,11 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 	    }
 	}
     }
+  else
+    {
+      /* no synonym: clear the error state as a lookup that finds no synonym does */
+      er_clear ();
+    }
 
   sm_user_specified_name (class_name, realname, DB_MAX_IDENTIFIER_LENGTH);
 

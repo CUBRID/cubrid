@@ -13176,8 +13176,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   int error = NO_ERROR;
   bool is_qualified;
 
-  if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL
-      || (spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM))
+  if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL)
     {
       return spec;
     }
@@ -13192,9 +13191,11 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   /* a qualified name keeps its owner in resolved until pt_set_user_specified_name () joins the two after this rewrite;
    * an answer about the name without its owner is not kept for such a spec */
   is_qualified = spec->info.spec.entity_name->info.name.resolved != NULL;
-  if (!is_qualified && pt_is_locked_class_name (class_name))
+  if ((spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) || (!is_qualified && pt_is_locked_class_name (class_name)))
     {
+      /* no synonym: clear the error state as a lookup that finds no synonym does */
       spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+      er_clear ();
       return spec;
     }
 
