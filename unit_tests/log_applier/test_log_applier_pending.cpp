@@ -52,17 +52,42 @@ test_route_satisfied (const LA_TASK *task, int *worker)
   return true;
 }
 
+/* test_pop releases one task: the pass stops once test_release_one has taken it */
+static bool test_Popped;
+static LA_TASK test_Popped_task;
+static int test_Popped_worker;
+
+static bool
+test_can_route_until_popped (void)
+{
+  return !test_Popped;
+}
+
+static int
+test_release_one (LA_TASK *task, int worker)
+{
+  test_Popped = true;
+  test_Popped_task = *task;
+  test_Popped_worker = worker;
+  return NO_ERROR;
+}
+
+/* takes the oldest parked task that may run now */
 static bool
 test_pop (LA_TASK *task)
 {
-  int worker = -1;
+  bool behind_parked;
 
-  if (!la_pending_pop_routable (task, &worker, test_route_satisfied))
+  test_Popped = false;
+  REQUIRE (la_pending_release_routable (test_route_satisfied, test_can_route_until_popped, test_release_one,
+					&behind_parked) == NO_ERROR);
+  if (!test_Popped)
     {
       return false;
     }
 
-  REQUIRE (worker == task->tranid % 4);
+  *task = test_Popped_task;
+  REQUIRE (test_Popped_worker == task->tranid % 4);
   return true;
 }
 

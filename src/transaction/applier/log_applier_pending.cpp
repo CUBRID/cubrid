@@ -142,41 +142,6 @@ la_pending_push (const LA_TASK *task)
 }
 
 /*
- * la_pending_pop_routable() - take the oldest parked task that may run now, and the worker it goes to
- *   return: true when a task was released, false when every parked task still waits
- *   task(out): the released task
- *   worker(out): the worker chosen by route
- *   route(in): decides for one parked task whether it may run now and on which worker
- *
- * Note: scans in parking order, so released tasks keep their relative order, while a task that still waits
- *       does not hold back a later one that may run.
- */
-bool
-la_pending_pop_routable (LA_TASK *task, int *worker, bool (*route) (const LA_TASK *task, int *worker))
-{
-  LA_PENDING_NODE *prev = NULL;
-  LA_PENDING_NODE *cur;
-
-  assert (task != NULL && worker != NULL && route != NULL);
-
-  for (cur = la_Pending_head; cur != NULL; prev = cur, cur = cur->next)
-    {
-      la_pending_note_ready (&cur->task);
-      if (!route (&cur->task, worker))
-	{
-	  continue;
-	}
-
-      *task = cur->task;
-      la_pending_take_out (prev, cur);
-
-      return true;
-    }
-
-  return false;
-}
-
-/*
  * la_pending_release_routable() - release, in one pass in parking order, every parked task that may run now
  *   return: NO_ERROR, or the error of release (the task it failed on is already out of the list)
  *   route(in): decides for one parked task whether it may run now and on which worker
