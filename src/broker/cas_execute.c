@@ -1462,7 +1462,7 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
   T_QUERY_RESULT *q_result = srv_handle->q_result;
   int i;
 
-  if (!stmt_cache_is_on () || session == NULL || srv_handle->stmt_cache_record == NULL || srv_handle->schema_type >= 0
+  if (!stmt_cache_is_on () || session == NULL || !stmt_cache::has_record (session) || srv_handle->schema_type >= 0
       || srv_handle->is_prepared != TRUE || srv_handle->replace_rule_idx >= 0 || srv_handle->num_q_result != 1
       || q_result == NULL
       || (srv_handle->prepare_flag & (CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
@@ -1482,9 +1482,7 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
       return;
     }
 
-  hm_stmt_cache_put (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session,
-		     srv_handle->stmt_cache_record);
-  srv_handle->stmt_cache_record = NULL;
+  hm_stmt_cache_put (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session);
   srv_handle->session = NULL;
 }
 
@@ -1634,8 +1632,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 
   if (stmt_cache_is_on ())
     {
-      session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode,
-						   &srv_handle->stmt_cache_record);
+      session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode);
       if (session != NULL)
 	{
 	  stmt_id = 1;
@@ -1715,11 +1712,10 @@ prepare_compiled:
       srv_handle->is_prepared = TRUE;
     }
   srv_handle->stmt_cache_generation = hm_stmt_cache_generation ();
-  if (srv_handle->stmt_cache_record == NULL && session != NULL && srv_handle->is_prepared == TRUE
-      && stmt_cache_is_on ())
+  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_is_on () && !stmt_cache::has_record (session))
     {
       /* recorded now, in the transaction the compilation checked its privileges in */
-      srv_handle->stmt_cache_record = stmt_cache::make_record (session, sql_stmt);
+      stmt_cache::make_record (session, sql_stmt);
     }
 
 prepare_result_set:

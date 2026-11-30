@@ -36,10 +36,13 @@ namespace stmt_cache
    * transaction fails its execution as for a pooled handle. */
   struct privilege_record;
 
-  /* the record of a compilation that may be kept, made in the transaction that compiled it: one SELECT or DML
-   * statement resting on nothing but the classes it locked. NULL for any other. */
-  privilege_record *make_record (DB_SESSION *session, const char *sql);
-  void free_record (privilege_record *record);
+  /* attaches the record to a session that may be kept, in the transaction that compiled it: one SELECT or DML
+   * statement resting on nothing but the classes it locked; none to any other. The session must own its text
+   * (db_open_buffer_copy ()): a kept session outlives the caller's buffer. */
+  void make_record (DB_SESSION *session, const char *sql);
+  bool has_record (const DB_SESSION *session);
+  /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
+  void free_record (DB_SESSION *session);
 
   /* every compilation passes here: a statement other than SELECT, DML, CALL or a transaction statement may change how
    * later ones compile (SET, DDL, ...), so no store keeps what was compiled before it */
@@ -54,11 +57,10 @@ namespace stmt_cache
       store (const store &) = delete;
       store &operator= (const store &) = delete;
 
-      /* the caller owns the session and its record from here on; NULL when none is kept or it no longer holds */
-      DB_SESSION *take (const char *sql, int variant, privilege_record **record);
-      /* the store owns them from here on; the least recently kept entry makes room. The session must own its text
-       * (db_open_buffer_copy ()): its parse tree points into it. */
-      void put (const char *sql, int variant, DB_SESSION *session, privilege_record *record);
+      /* the caller owns the session from here on; NULL when none is kept or it no longer holds */
+      DB_SESSION *take (const char *sql, int variant);
+      /* the store owns a session with a record from here on; the least recently kept entry makes room */
+      void put (const char *sql, int variant, DB_SESSION *session);
       void clear ();
       /* changes on every clear: a compilation made under an older generation is not kept */
       unsigned int generation ();
@@ -69,7 +71,6 @@ namespace stmt_cache
 	std::string sql;
 	int variant;
 	DB_SESSION *session;
-	privilege_record *record;
 	unsigned long long kept_at;
       };
 

@@ -1074,6 +1074,7 @@ db_open_local (void)
   session->kept_session_id = DB_EMPTY_SESSION;
   session->signature_plans = NULL;
   session->bind_domains_from = NULL;
+  session->stmt_cache_record = NULL;
 
   return session;
 }
@@ -6050,6 +6051,7 @@ db_close_session_local (DB_SESSION * session)
   pt_free_orphans (session->parser);
   parser_free_parser (session->parser);
 
+  stmt_cache::free_record (session);
   free_and_init (session);
 }
 

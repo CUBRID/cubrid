@@ -414,9 +414,9 @@ stmt_cache_variant (char flag, char auto_commit_mode)
   return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
 }
 
-/* the caller owns the session and its record from here on */
+/* the caller owns the session from here on */
 void *
-hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, void **record)
+hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode)
 {
   STMT_CACHE_STORE *store = stmt_cache_get ();
 
@@ -424,23 +424,21 @@ hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, void **re
     {
       return NULL;
     }
-  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode), (stmt_cache::privilege_record **) record);
+  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode));
 }
 
-/* the cache owns the session and its record from here on */
+/* the cache owns the session from here on */
 void
-hm_stmt_cache_put (const char *sql, char flag, char auto_commit_mode, void *session, void *record)
+hm_stmt_cache_put (const char *sql, char flag, char auto_commit_mode, void *session)
 {
   STMT_CACHE_STORE *store = stmt_cache_get ();
 
   if (store == NULL)
     {
       db_close_session ((DB_SESSION *) session);
-      stmt_cache::free_record ((stmt_cache::privilege_record *) record);
       return;
     }
-  store->put (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session,
-	      (stmt_cache::privilege_record *) record);
+  store->put (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
 }
 
 void
@@ -480,8 +478,6 @@ static void
 srv_handle_content_free (T_SRV_HANDLE * srv_handle)
 {
   FREE_MEM (srv_handle->sql_stmt);
-  stmt_cache::free_record ((stmt_cache::privilege_record *) srv_handle->stmt_cache_record);
-  srv_handle->stmt_cache_record = NULL;
   FREE_MEM (srv_handle->qr_app_sql);
   FREE_MEM (srv_handle->cgw_schema_info);	/* gateway schema_info rows; always NULL outside the gateway */
   FREE_MEM (srv_handle->cgw_schema_class_name);

@@ -52,6 +52,7 @@ struct db_session
   const PARSER_CONTEXT *bind_domains_from;	/* CBRD-27583: in the second compilation of a bind type
 						 * signature, the first one, whose bind domains (the types the bind
 						 * converts the values into) it takes when it compiles */
+  void *stmt_cache_record;	/* stmt_cache::privilege_record of a session the statement cache may keep, else NULL */
 };
 
 #endif /* _DB_SESSION_H_ */

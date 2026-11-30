@@ -46,6 +46,12 @@ namespace stmt_cache
 
   static unsigned int compile_env_version = 0;
 
+  static privilege_record *
+  record_of (const DB_SESSION *session)
+  {
+    return (privilege_record *) session->stmt_cache_record;
+  }
+
   static bool
   keeps_type (int stmt_type)
   {
@@ -116,27 +122,28 @@ namespace stmt_cache
     return node;
   }
 
-  privilege_record *
+  void
   make_record (DB_SESSION *session, const char *sql)
   {
     PARSER_CONTEXT *parser = session->parser;
     bool unkept = false;
 
+    assert (session->stmt_cache_record == NULL);
     /* a session variable or a remote table: no local schema version tracks its changes */
     if (db_statement_count (session) != 1 || session->statements[0]->flag.cannot_prepare
 	|| !keeps_type (db_get_statement_type (session, 1)) || strchr (sql, '@') != NULL)
       {
-	return NULL;
+	return;
       }
     /* a view: neither its definition nor the privileges on it are among the classes it locked (those under it) */
     if (parser->flag.expanded_vclass)
       {
-	return NULL;
+	return;
       }
     (void) parser_walk_tree (parser, session->statements[0], find_unkept, &unkept, NULL, NULL);
     if (unkept)
       {
-	return NULL;
+	return;
       }
 
     privilege_record *record = new privilege_record ();
@@ -148,24 +155,32 @@ namespace stmt_cache
 	if (class_privilege (parser->lcks_classes[i], &record->privileges[i]) != NO_ERROR)
 	  {
 	    delete record;
-	    return NULL;
+	    return;
 	  }
       }
-    return record;
+    session->stmt_cache_record = record;
+  }
+
+  bool
+  has_record (const DB_SESSION *session)
+  {
+    return session->stmt_cache_record != NULL;
   }
 
   void
-  free_record (privilege_record *record)
+  free_record (DB_SESSION *session)
   {
-    delete record;
+    delete record_of (session);
+    session->stmt_cache_record = NULL;
   }
 
   /* the privileges a record holds in its epoch; checked again in a later one, they hold in that one too. Another
    * client's DDL in between shows as a class of the compilation changed or gone, as at its execution. */
   static bool
-  still_holds (DB_SESSION *session, privilege_record *record)
+  still_holds (DB_SESSION *session)
   {
     PARSER_CONTEXT *parser = session->parser;
+    privilege_record *record = record_of (session);
     unsigned int privilege;
 
     if (record->auth_epoch == au_authorization_cache_epoch ())
@@ -194,7 +209,7 @@ namespace stmt_cache
   }
 
   store::store (int capacity)
-    : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, NULL, 0 })
+    : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, 0 })
     , m_clock (0)
     , m_generation (0)
     , m_schema_version (sm_local_schema_version ())
@@ -218,8 +233,6 @@ namespace stmt_cache
 	db_close_session (e.session);
 	e.session = NULL;
       }
-    free_record (e.record);
-    e.record = NULL;
     e.sql.clear ();
   }
 
@@ -236,22 +249,21 @@ namespace stmt_cache
   }
 
   DB_SESSION *
-  store::take (const char *sql, int variant, privilege_record **record)
+  store::take (const char *sql, int variant)
   {
     sync ();
     for (entry &e : m_entries)
       {
 	/* the user is part of the key: an owner's rights routine runs the same text as another user */
-	if (e.session == NULL || e.variant != variant || e.record->user != Au_user || e.sql.compare (sql) != 0)
+	if (e.session == NULL || e.variant != variant || record_of (e.session)->user != Au_user
+	    || e.sql.compare (sql) != 0)
 	  {
 	    continue;
 	  }
 
 	DB_SESSION *session = e.session;
-	if (still_holds (session, e.record))
+	if (still_holds (session))
 	  {
-	    *record = e.record;
-	    e.record = NULL;
 	    e.session = NULL;
 	  }
 	else
@@ -265,13 +277,13 @@ namespace stmt_cache
   }
 
   void
-  store::put (const char *sql, int variant, DB_SESSION *session, privilege_record *record)
+  store::put (const char *sql, int variant, DB_SESSION *session)
   {
+    assert (has_record (session));
     sync ();
     if (m_entries.empty ())
       {
 	db_close_session (session);
-	free_record (record);
 	return;
       }
 
@@ -293,7 +305,6 @@ namespace stmt_cache
     victim->sql.assign (sql);
     victim->variant = variant;
     victim->session = session;
-    victim->record = record;
     victim->kept_at = ++m_clock;
   }
 
