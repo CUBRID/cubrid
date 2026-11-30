@@ -428,6 +428,7 @@ static PARSER_VARCHAR *pt_print_set_trigger (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_set_xaction (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_showstmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_dblink_dml_src (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p);
 static PT_NODE *pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list);
 static PARSER_VARCHAR *pt_print_sp_parameter (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -9974,6 +9975,99 @@ pt_init_spec (PT_NODE * p)
 }
 
 /*
+ * pt_print_dblink_dml_src () - print a remote table a DML statement reads the way the statement names it
+ *   return: <table>@<server> <range variable>, with the table in "(select * from ...)" when it is written so,
+ *           or NULL when the spec is not such a table
+ *   parser(in):
+ *   p(in): spec
+ *
+ * Note: pt_check_sub_query_spec () rewrites the table into a derived table over a DBLINK table. That one
+ *   prints as a query, with the remote columns of that compile once the names are resolved. The table
+ *   name is read from remote_table_name: the entity name node is gone after name resolution
+ *   (pt_remake_dblink_select_list ()), and both states have to print the same text.
+ */
+static PARSER_VARCHAR *
+pt_print_dblink_dml_src (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *owner;
+  PT_NODE *query, *inner, *table;
+  PT_DBLINK_INFO *dblink;
+  const char *name, *dot;
+
+  if (!(p->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC) || p->info.spec.derived_table_type != PT_IS_SUBQUERY
+      || p->info.spec.range_var == NULL || p->info.spec.range_var->info.name.original == NULL)
+    {
+      return NULL;
+    }
+
+  /* only the generated query, a bare "select *" from the remote table */
+  query = p->info.spec.derived_table;
+  if (query == NULL || query->node_type != PT_SELECT || query->info.query.q.select.where != NULL)
+    {
+      return NULL;
+    }
+
+  inner = query->info.query.q.select.from;
+  if (inner == NULL || inner->next != NULL || !(inner->info.spec.flag & PT_SPEC_FLAG_DBLINK_DML_SRC)
+      || inner->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE)
+    {
+      return NULL;
+    }
+
+  table = inner->info.spec.derived_table;
+  if (table == NULL || table->node_type != PT_DBLINK_TABLE)
+    {
+      return NULL;
+    }
+
+  dblink = &table->info.dblink_table;
+  name = dblink->remote_table_name;
+  if (!dblink->is_name || dblink->conn == NULL || name == NULL || name[0] == '\0')
+    {
+      return NULL;
+    }
+
+  /* written as (select * from <table>@<server>), which keeps the remote invisible columns out of reach */
+  if (p->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED)
+    {
+      q = pt_append_nulstring (parser, q, "(select * from ");
+    }
+
+  /* remote_table_name is <owner>.<table> when the statement names the owner */
+  dot = strchr (name, '.');
+  if (dot != NULL && dot != name && dot[1] != '\0')
+    {
+      owner = pt_append_bytes (parser, NULL, name, (int) (dot - name));
+      if (owner == NULL)
+	{
+	  return NULL;
+	}
+      q = pt_append_name (parser, q, (const char *) owner->bytes);
+      q = pt_append_nulstring (parser, q, ".");
+      name = dot + 1;
+    }
+  q = pt_append_name (parser, q, name);
+
+  q = pt_append_nulstring (parser, q, "@");
+  if (dblink->owner_name != NULL)
+    {
+      q = pt_append_varchar (parser, q, pt_print_bytes (parser, dblink->owner_name));
+      q = pt_append_nulstring (parser, q, ".");
+    }
+  q = pt_append_varchar (parser, q, pt_print_bytes (parser, dblink->conn));
+
+  if (p->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED)
+    {
+      q = pt_append_nulstring (parser, q, ")");
+    }
+
+  q = pt_append_nulstring (parser, q, " ");
+  q = pt_append_name (parser, q, p->info.spec.range_var->info.name.original);
+
+  return q;
+}
+
+/*
  * pt_print_spec () -
  *   return:
  *   parser(in):
@@ -10105,6 +10199,13 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
     }
   else if (PT_SPEC_IS_DERIVED (p))
     {				/* should be a derived table */
+      if (parser->flag.print_dblink_dml_src_as_written && (r1 = pt_print_dblink_dml_src (parser, p)) != NULL)
+	{
+	  /* the range variable is printed with the table, and the generated derived table has no column list */
+	  q = pt_append_varchar (parser, q, r1);
+	  goto print_join_cond;
+	}
+
       if (p->info.spec.derived_table_type == PT_IS_SET_EXPR)
 	{
 	  q = pt_append_nulstring (parser, q, "table");

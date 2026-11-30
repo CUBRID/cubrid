@@ -325,7 +325,13 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 	}
       output_ctx ("\n");
 
-      if (trigger->condition != NULL)
+      /* The stored text is written as it is. Printing it from a parse tree is only for taking the name of the
+       * current user out of it. */
+      if (trigger->condition != NULL && (ctxt.is_dba_user || ctxt.is_dba_group_member))
+	{
+	  output_ctx ("IF %s\n", trigger->condition->source);
+	}
+      else if (trigger->condition != NULL)
 	{
 	  char *text;
 	  int length;
@@ -397,6 +403,12 @@ tr_dump_trigger (extract_context &ctxt, print_output &output_ctx, DB_OBJECT *tri
 		{
 		  /* CREATE TRIGGER makes the internal procedure again from the block */
 		  output_ctx ("%s", trigger->block_source);
+		  break;
+		}
+
+	      if (ctxt.is_dba_user || ctxt.is_dba_group_member)
+		{
+		  output_ctx ("%s", trigger->action->source);
 		  break;
 		}
 
