@@ -329,10 +329,12 @@ namespace parallel_scan
 		else if (specp->type == TARGET_CLASS)
 		  {
 		    bool inner_cached_scan = false;
-		    /* The innermost scan of the chain keeps its page, an index lookup too, unless a node of the chain
-		     * starts another statement or waits for each row: the main thread's question, of the clone's nodes.
-		     * A subquery the leader ran before the scan is only read here: its value or list was given to the
-		     * clone above */
+		    /* The innermost heap scan of the chain keeps its page unless a node of the chain starts another
+		     * statement or waits for each row: the main thread's question, of the clone's nodes. A subquery
+		     * the leader ran before the scan is only read here: its value or list was given to the clone above.
+		     * An index lookup keeps no page, as in qexec_execute_mainblock_internal (): it would read the next
+		     * key's leaf with the heap page of its last row held, and a parallel index scan fixes a leaf, then
+		     * the row's heap page. With a writer waiting for each page the two orders never end */
 		    bool chain_waits = false;
 		    for (xasl_node *cn = m_xasl; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
 		      {
@@ -340,7 +342,7 @@ namespace parallel_scan
 		      }
 		    if (xptr->scan_ptr == NULL && !chain_waits)
 		      {
-			fixed_scan = true;
+			fixed_scan = !IS_ANY_INDEX_ACCESS (specp->access);
 		      }
 		    /* every heap scan of the chain that keeps no page reads from its copy of the page, as the serial
 		     * block's scans do */
