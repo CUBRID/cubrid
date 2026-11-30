@@ -233,6 +233,15 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
       return internal_lob_dml_config_error (error_code, "invalid internal LOB DML configuration");
     }
 
+  /* END unpacks dbval_count values from the data, and a packed value takes at least one int */
+  if ((INT64) dbval_count * OR_INT_SIZE > dbval_data_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2,
+	      (int) MIN ((INT64) dbval_count * OR_INT_SIZE, INT_MAX), dbval_data_size);
+      *error_code = ER_NET_DATASIZE_MISMATCH;
+      return NULL;
+    }
+
   /* The slot table and the context constructors below allocate through std containers; a std::bad_alloc
    * must not escape into the C request handler (it would terminate the server). */
   try
