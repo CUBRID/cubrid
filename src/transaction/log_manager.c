@@ -16682,8 +16682,9 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 #if defined (SERVER_MODE)
       /* A CDC task has no transaction, so closing its connection cannot interrupt it. The connection is not freed
-       * until this task ends, so stop waiting as soon as the connection is closing; no reply can reach the client. */
-      if (thread_p->conn_entry != NULL && thread_p->conn_entry->status == CONN_CLOSING)
+       * until this task ends (except during server shutdown, when it may already be closed), so stop waiting as soon
+       * as the connection is no longer open; no reply can reach the client. */
+      if (thread_p->conn_entry != NULL && thread_p->conn_entry->status != CONN_OPEN)
 	{
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	  return ER_INTERRUPTED;
