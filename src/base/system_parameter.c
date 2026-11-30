@@ -9782,6 +9782,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 			  }
 			else
 			  {
+			    *s = save;
 			    free_and_init (val);
 			    return PRM_ERR_BAD_VALUE;
 			  }

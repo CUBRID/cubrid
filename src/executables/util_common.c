@@ -1207,6 +1207,12 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
       return ER_FAILED;
     }
 
+  if (!(val < 18446744073709551616.0))
+    {
+      /* the value with its unit, "inf" included, is out of the range of UINT64 (2^64), so it cannot be converted */
+      return ER_FAILED;
+    }
+
   *size_num = (UINT64) val;
   return NO_ERROR;
 }
@@ -1319,6 +1325,11 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
 
   if (val < 0)
     {
+      if (val < -9223372036854775808.0)
+	{
+	  /* out of the range of INT64 (-2^63), so it cannot be converted */
+	  return ER_FAILED;
+	}
       *msec_num = (INT64) val;
       return NO_ERROR;
     }
@@ -1334,6 +1345,12 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
 
   if (util_time_to_msec (&val, time_unit) != NO_ERROR)
     {
+      return ER_FAILED;
+    }
+
+  if (!(val < 9223372036854775808.0))
+    {
+      /* the value with its unit, "inf" included, is out of the range of INT64 (2^63), so it cannot be converted */
       return ER_FAILED;
     }
 
