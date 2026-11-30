@@ -28,8 +28,10 @@
 #include "dbi.h"
 #include "error_manager.h"
 #include "intl_support.h"
+#include "network_interface_cl.h"
 #include "parser.h"
 #include "schema_manager.h"
+#include "transaction_cl.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -219,6 +221,24 @@ namespace stmt_cache
     return true;
   }
 
+  /* the lock a new compilation's class prefetch takes for a repeatable read transaction (pt_class_pre_fetch ()): it
+   * makes another such transaction's ADD COLUMN ... NOT NULL wait. A new compilation asks again and reports a
+   * failure. */
+  static bool
+  lock_rep_read ()
+  {
+    if (TM_TRAN_ISOLATION () < TRAN_REPEATABLE_READ || TM_TRAN_REP_READ_LOCK () != NULL_LOCK)
+      {
+	return true;
+      }
+    if (tran_lock_rep_read (S_LOCK) != NO_ERROR)
+      {
+	er_clear ();
+	return false;
+      }
+    return true;
+  }
+
   store::store (int capacity)
     : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, 0 })
     , m_clock (0)
@@ -274,7 +294,7 @@ namespace stmt_cache
 	  }
 
 	DB_SESSION *session = e.session;
-	if (still_holds (session))
+	if (still_holds (session) && lock_rep_read ())
 	  {
 	    e.session = NULL;
 	  }
