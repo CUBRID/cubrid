@@ -105,14 +105,6 @@ static std::vector<std::int64_t> la_Gate_earliest_of_worker;
 static LA_GATE_ORDER *la_gate_order_at (int pos);
 static LA_GATE_ORDER *la_gate_order_find (const LOG_LSA *commit_lsa);
 
-/* An LSA as one integer that keeps the LSA order (the offset fits in 16 bits), so positions compare as numbers.
- * It is not a hash. */
-static std::int64_t
-la_gate_lsa_to_int (const LOG_LSA *lsa)
-{
-  return (std::int64_t) lsa->pageid * 65536 + (std::int64_t) (lsa->offset & 0xffff);
-}
-
 static LA_GATE_POSITIONS &
 la_gate_unfinished_of (int owner)
 {
@@ -129,14 +121,6 @@ la_gate_unfinished_of (int owner)
     }
 
   return la_Gate_unfinished[owner];
-}
-
-/* An integer position back into the LSA it was made from (la_gate_lsa_to_int). */
-static void
-la_gate_int_to_lsa (std::int64_t pos, LOG_LSA *lsa)
-{
-  lsa->pageid = (decltype (lsa->pageid)) (pos / 65536);
-  lsa->offset = (decltype (lsa->offset)) (pos % 65536);
 }
 
 /* add a unit's position to its owner's heap; throws std::bad_alloc when the heap cannot grow */

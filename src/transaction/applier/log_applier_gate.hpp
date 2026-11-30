@@ -25,6 +25,24 @@
 
 #include "log_lsa.hpp"
 
+#include <cstdint>
+
+/* An LSA as one integer that keeps the LSA order (the offset fits in 16 bits), so positions compare as numbers.
+ * It is not a hash. */
+inline std::int64_t
+la_gate_lsa_to_int (const LOG_LSA *lsa)
+{
+  return (std::int64_t) lsa->pageid * 65536 + (std::int64_t) (lsa->offset & 0xffff);
+}
+
+/* An integer position back into the LSA it was made from (la_gate_lsa_to_int). */
+inline void
+la_gate_int_to_lsa (std::int64_t pos, LOG_LSA *lsa)
+{
+  lsa->pageid = (decltype (lsa->pageid)) (pos / 65536);
+  lsa->offset = (decltype (lsa->offset)) (pos % 65536);
+}
+
 extern int la_gate_init (int commit_order_capacity, bool routing);
 extern int la_gate_order_get_count (void);
 extern void la_gate_set_initial_frontier (const LOG_LSA *restart_lsa);

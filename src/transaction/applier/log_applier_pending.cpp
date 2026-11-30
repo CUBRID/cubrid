@@ -334,8 +334,7 @@ la_pending_get_lowest_hold_lsa (LOG_LSA *lowest)
       return;
     }
 
-  lowest->pageid = (decltype (lowest->pageid)) (la_Pending_hold_added.top () / 65536);
-  lowest->offset = (decltype (lowest->offset)) (la_Pending_hold_added.top () % 65536);
+  la_gate_int_to_lsa (la_Pending_hold_added.top (), lowest);
 }
 
 /*
@@ -397,7 +396,7 @@ la_pending_hold_push (LA_PENDING_HOLD_HEAP &heap, const LA_TASK *task)
 
   try
     {
-      heap.push ((std::int64_t) task->hold_lsa.pageid * 65536 + (std::int64_t) (task->hold_lsa.offset & 0xffff));
+      heap.push (la_gate_lsa_to_int (&task->hold_lsa));
     }
   catch (const std::bad_alloc &)
     {
