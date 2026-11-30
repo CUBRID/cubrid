@@ -998,20 +998,37 @@ template <typename T, typename V> inline T ATOMIC_INC (volatile T *ptr, V amount
   return dispatch::atomic_inc (ptr, amount, dispatch::Bool2Type <sizeof (T) == sizeof (UINT64)> ());
 }
 
+/*
+ * A load is a plain atomic load, not a read-modify-write of zero: a locked add of zero takes the cache line exclusive
+ * and makes concurrent readers of the same word invalidate each other.
+ */
 template <typename T> inline T ATOMIC_LOAD (volatile T *ptr)
 {
+#if defined (WINDOWS)
   return ATOMIC_INC (ptr, 0);
+#else
+  return __atomic_load_n (ptr, __ATOMIC_SEQ_CST);
+#endif
 }
 
 template <typename T, typename V> inline void ATOMIC_STORE (volatile T *ptr, V amount)
 {
+#if defined (WINDOWS)
   (void) ATOMIC_TAS (ptr, amount);
+#else
+  __atomic_store_n (ptr, (T) amount, __ATOMIC_SEQ_CST);
+#endif
 }
 
 /* *INDENT-ON* */
 
+#if defined (WINDOWS)
 #define ATOMIC_LOAD_64(ptr) ATOMIC_INC_64(ptr, 0)
 #define ATOMIC_STORE_64(ptr, val) ATOMIC_TAS(ptr, val)
+#else
+#define ATOMIC_LOAD_64(ptr) __atomic_load_n ((ptr), __ATOMIC_SEQ_CST)
+#define ATOMIC_STORE_64(ptr, val) ATOMIC_STORE ((ptr), (val))
+#endif
 
 #endif /* defined(HAVE_ATOMIC_BUILTINS) */
 
