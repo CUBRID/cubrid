@@ -3109,10 +3109,13 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 
 	    case DB_TYPE_CHAR:
 	    case DB_TYPE_VARCHAR:
+	    case DB_TYPE_CLOB:
 	      has_collation = true;
 	      [[fallthrough]];
 	    case DB_TYPE_BIT:
 	    case DB_TYPE_VARBIT:
+	    case DB_TYPE_BLOB:
+	      /* a CLOB/BLOB is packed as or_pack_domain () packs a string, e.g. as a collection element */
 	      codeset = (carrier & OR_DOMAIN_CODSET_MASK) >> OR_DOMAIN_CODSET_SHIFT;
 	      precision = (carrier & OR_DOMAIN_PRECISION_MASK) >> OR_DOMAIN_PRECISION_SHIFT;
 
@@ -3128,6 +3131,10 @@ unpack_domain_2 (OR_BUF * buf, int *is_null)
 		  else if (type == DB_TYPE_VARBIT)
 		    {
 		      precision = DB_MAX_VARBIT_PRECISION;
+		    }
+		  else if (type == DB_TYPE_CLOB || type == DB_TYPE_BLOB)
+		    {
+		      precision = DB_MAX_LOB_PRECISION;
 		    }
 		}
 	      break;

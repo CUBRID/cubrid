@@ -3075,16 +3075,19 @@ pt_check_union_compatibility (PARSER_CONTEXT * parser, PT_NODE * node)
   /* CBRD-26782: LOB family (BFILE / CFILE / BLOB / CLOB) columns are not
    * allowed in UNION / INTERSECT / DIFFERENCE select lists. Only the visible
    * select-list columns participate in the set operation (arity/compat below
-   * use EXCLUDE_HIDDEN_COLUMNS), so skip system-added hidden columns here. */
+   * use EXCLUDE_HIDDEN_COLUMNS), so skip system-added hidden columns here.
+   * UNION ALL compares no values, so it carries a CLOB/BLOB as develop's LOB. */
   {
     PT_NODE *lob_iter;
+    bool is_union_all = (node->node_type == PT_UNION && node->info.query.all_distinct == PT_ALL);
+
     for (lob_iter = attrs1; lob_iter != NULL; lob_iter = lob_iter->next)
       {
 	if (lob_iter->flag.is_hidden_column)
 	  {
 	    continue;
 	  }
-	if (PT_IS_LOB_FAMILY_TYPE (lob_iter->type_enum))
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
 	  {
 	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
 			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));
@@ -3097,7 +3100,7 @@ pt_check_union_compatibility (PARSER_CONTEXT * parser, PT_NODE * node)
 	  {
 	    continue;
 	  }
-	if (PT_IS_LOB_FAMILY_TYPE (lob_iter->type_enum))
+	if (PT_IS_LOBFILE_TYPE (lob_iter->type_enum) || (!is_union_all && PT_IS_LOB_TYPE (lob_iter->type_enum)))
 	  {
 	    PT_ERRORmf2 (parser, lob_iter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
 			 pt_short_print (parser, lob_iter), pt_show_type_enum (lob_iter->type_enum));

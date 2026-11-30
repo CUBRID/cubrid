@@ -557,6 +557,12 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       /* return type */
       def->overloads[num++] = sig;
 
+      /* arg1 */
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_BLOB;
+      /* return type */
+      def->overloads[num++] = sig;
+
       def->overloads_count = num;
       break;
 
@@ -5112,12 +5118,9 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
       return ER_FAILED;
     }
 
-  /* a LOB converts only explicitly (CLOB_TO_CHAR, BLOB_TO_BIT, CAST); LIKE alone reads a CLOB as text */
-  /* [리뷰] 연산자 입구의 암시 변환 거부. 함수 입구는 func_type.cpp의 check_lob_args가 맡는다.
-   * CLOB LIKE만 예외: VARCHAR CAST로 감싸 실행 때 내용을 읽어 비교한다(RLIKE는 거부). */
-  if (PT_IS_LOB_FAMILY_TYPE (node->type_enum) && !PT_IS_LOB_FAMILY_TYPE (def_type) && expr != NULL
-      && expr->node_type == PT_EXPR
-      && !((expr->info.expr.op == PT_LIKE || expr->info.expr.op == PT_NOT_LIKE) && node->type_enum == PT_TYPE_CLOB))
+  /* a BFILE/CFILE converts only explicitly; a CLOB/BLOB is wrapped in a CAST below, as develop's LOB was */
+  if (PT_IS_LOBFILE_TYPE (node->type_enum) && !PT_IS_LOB_FAMILY_TYPE (def_type) && expr != NULL
+      && expr->node_type == PT_EXPR)
     {
       PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
 		   pt_show_binopcode (expr->info.expr.op), pt_show_type_enum (node->type_enum));
@@ -9922,7 +9925,7 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
    * are not defined on LOB family (BFILE / CFILE / BLOB / CLOB).
    * IS NULL / IS NOT NULL are different ops (PT_IS_NULL / PT_IS_NOT_NULL) and
    * bypass this gate, which matches the spec's "IS NULL is allowed" exception.
-   * LIKE reads a CLOB as its content, as on the external LOB (see pt_coerce_expression_argument). */
+   * LIKE and RLIKE read a CLOB/BLOB through a CAST, as on the external LOB (see pt_coerce_expression_argument). */
   if (pt_is_range_or_comp (op) || pt_is_range_expression (op)
       || op == PT_RLIKE || op == PT_NOT_RLIKE
       || op == PT_RLIKE_BINARY || op == PT_NOT_RLIKE_BINARY
@@ -9930,7 +9933,10 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
       || op == PT_SETEQ || op == PT_SETNEQ
       || op == PT_SUPERSET || op == PT_SUPERSETEQ || op == PT_SUBSET || op == PT_SUBSETEQ)
     {
-      if (PT_IS_LOB_FAMILY_TYPE (arg1_type) || PT_IS_LOB_FAMILY_TYPE (arg2_type) || PT_IS_LOB_FAMILY_TYPE (arg3_type))
+      bool is_rlike = (op == PT_RLIKE || op == PT_NOT_RLIKE || op == PT_RLIKE_BINARY || op == PT_NOT_RLIKE_BINARY);
+
+      if (PT_IS_LOBFILE_TYPE (arg1_type) || PT_IS_LOBFILE_TYPE (arg2_type) || PT_IS_LOBFILE_TYPE (arg3_type)
+	  || (!is_rlike && (PT_IS_LOB_TYPE (arg1_type) || PT_IS_LOB_TYPE (arg2_type) || PT_IS_LOB_TYPE (arg3_type))))
 	{
 	  if (arg2 && arg3)
 	    {

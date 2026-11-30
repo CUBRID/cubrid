@@ -859,10 +859,10 @@ namespace func_type
       case F_TABLE_SET:
       case F_TABLE_MULTISET:
       case F_TABLE_SEQUENCE:
-	/* a LOB cannot be a collection element */
+	/* a BFILE/CFILE cannot be a collection element; a CLOB/BLOB can, as develop's LOB could */
 	for (PT_NODE *arg = arg_list; arg != NULL; arg = arg->next)
 	  {
-	    if (PT_IS_LOB_FAMILY_TYPE (arg->type_enum))
+	    if (PT_IS_LOBFILE_TYPE (arg->type_enum))
 	      {
 		pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_FUNC_NOT_DEFINED_ON,
 			      fcode_get_lowercase_name (m_node->info.function.function_type),
@@ -878,11 +878,12 @@ namespace func_type
     return true;
   }
 
-  /* a LOB converts only explicitly (CLOB_TO_CHAR, BLOB_TO_BIT, CAST): refuse an argument the signature would cast */
+  /* a BFILE/CFILE converts only explicitly: refuse an argument the signature would cast. A CLOB/BLOB takes the CAST,
+   * as develop's LOB did */
   bool
   Node::check_lob_args ()
   {
-    /* [리뷰] 시그니처가 LOB 인자를 비LOB 타입으로 cast하려 하면 거부한다. apply_signature 전에 돈다.
+    /* [리뷰] 시그니처가 BFILE/CFILE 인자를 비LOB 타입으로 cast하려 하면 거부한다. apply_signature 전에 돈다.
      * m_args_resolve 길이까지만 본다. 가변 인자 함수의 초과 인자는 검사 범위 밖이다. */
     size_t arg_pos = 0;
     for (parser_node *arg = m_node->info.function.arg_list; arg != NULL; arg = arg->next, ++arg_pos)
@@ -892,7 +893,7 @@ namespace func_type
 	    break;
 	  }
 	PT_TYPE_ENUM to_type = m_best_signature.m_args_resolve[arg_pos].m_type;
-	if (PT_IS_LOB_FAMILY_TYPE (arg->type_enum) && to_type != arg->type_enum && !PT_IS_LOB_FAMILY_TYPE (to_type))
+	if (PT_IS_LOBFILE_TYPE (arg->type_enum) && to_type != arg->type_enum && !PT_IS_LOB_FAMILY_TYPE (to_type))
 	  {
 	    pt_cat_error (m_parser, m_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_FUNC_NOT_DEFINED_ON,
 			  fcode_get_lowercase_name (m_node->info.function.function_type),

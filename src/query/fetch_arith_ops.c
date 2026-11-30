@@ -1370,7 +1370,7 @@ fetch_op_octet_length (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
     {
       PRIM_SET_NULL (arithptr->value);
     }
-  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BFILE)
+  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BFILE || DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BLOB)
     {
       DB_VALUE tval;
 
@@ -1430,7 +1430,7 @@ fetch_op_bit_length (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
       db_get_bit (peek_right, &len);
       db_make_int (arithptr->value, len);
     }
-  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BFILE)
+  else if (DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BFILE || DB_VALUE_DOMAIN_TYPE (peek_right) == DB_TYPE_BLOB)
     {
       DB_VALUE tval;
       int len = 0;
