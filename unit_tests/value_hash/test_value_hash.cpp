@@ -96,7 +96,7 @@ namespace
   }
 
   /* the hash of the NUMERIC of the digits (a leading '-' for a negative one, no point), the last scale of them after
-   * the point */
+   * the point. A float NUMERIC takes its coefficient's digits as its precision (db_make_numeric ()) */
   unsigned int
   hash_numeric_of (const std::string &digits, int precision, int scale, bool is_float)
   {
@@ -106,7 +106,9 @@ namespace
     bool spelt_negative = false;
 
     numeric_coerce_dec_str_to_num (digits.c_str () + (negative ? 1 : 0), num, &spelt_negative);
-    REQUIRE (db_make_numeric (&value, num, precision, scale, DB_NUMERIC_BUF_SIZE, negative, is_float) == NO_ERROR);
+    const int coefficient_digits = MAX (numeric_get_precision_digits (num), 1);
+    REQUIRE (db_make_numeric (&value, num, is_float ? coefficient_digits : precision, scale, DB_NUMERIC_BUF_SIZE,
+			      negative, coefficient_digits, is_float) == NO_ERROR);
     return hash_of (value);
   }
 

@@ -41,6 +41,7 @@ struct mht_table;
 struct tp_domain;
 struct val_descr;
 struct agg_group_slab;
+struct qexec_gby_spill;
 
 namespace cubxasl
 {
@@ -75,7 +76,8 @@ namespace cubquery
 				 * carry them */
     unsigned int hash;		/* qdata_hash_agg_hkey (key, 0xffffffffu), set by the row path for the key it
 				 * looks up in the table and carried by the copies the table holds; the table's
-				 * bucket function reads it.  Other keys (rebuilt or loaded) leave it stale */
+				 * bucket function and a group's spill (qexec_gby_spill_group ()) read it.  Other keys
+				 * (rebuilt or loaded) leave it stale */
   };
 
 
@@ -122,6 +124,10 @@ namespace cubquery
     struct agg_group_slab *slab;	/* the groups' blocks (qdata_slab_new_group ()), or NULL */
     unsigned char key_sketch[QDATA_KEY_SKETCH_REGS];
     bool key_sketch_partial;	/* rows went by the table (it stopped taking them): the sketch missed some keys */
+
+    /* the lists the table lets its groups go to by their keys' partitions (qexec_gby_spill_check ()); NULL where
+     * the leftovers cannot be folded by partition (qexec_gby_spill_init ()) */
+    struct qexec_gby_spill *spill;
   };
 
 
@@ -177,7 +183,7 @@ int qdata_evaluate_aggregate_hierarchy (cubthread::entry *thread_p, cubxasl::agg
 					HFID *root_hfid, BTID *root_btid,
 					cubquery::hierarchy_aggregate_helper *helper, const struct val_descr *vd);
 int qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list,
-				   bool keep_list_file, const struct val_descr *vd);
+				   const struct val_descr *vd);
 
 cubquery::aggregate_hash_key *qdata_alloc_agg_hkey (cubthread::entry *thread_p, int val_cnt, bool alloc_vals,
     const tp_domain **compares);
@@ -217,16 +223,23 @@ void qdata_key_sketch_add (unsigned char *regs, const cubquery::aggregate_hash_k
 void qdata_key_sketch_add_hashed (unsigned char *regs, unsigned int h);
 void qdata_key_sketch_merge (unsigned char *regs, const unsigned char *other);
 double qdata_key_sketch_estimate (const unsigned char *regs);
+/* CBRD-28181: a sort GROUP BY's COUNT (DISTINCT) values in memory (query_aggregate.cpp) */
+bool qdata_distinct_mem_eligible (const val_descr *vd, const cubxasl::aggregate_list_node *agg_p);
+void qdata_distinct_mem_clear (cubxasl::aggregate_list_node *agg_p);
+void qdata_distinct_mem_free (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_p);
+/* key_hash: a first column of the key's hash (a hash GROUP BY's spilled partition, CBRD-28181), or NULL */
 int qdata_save_agg_hentry_to_list (cubthread::entry *thread_p, cubquery::aggregate_hash_key *key,
 				   cubquery::aggregate_hash_value *value, DB_VALUE *temp_dbval_array,
-				   qfile_list_id *list_id);
+				   qfile_list_id *list_id, const unsigned int *key_hash = NULL);
+/* the key's hash an entry saved with one carries in its first column */
+unsigned int qdata_agg_hentry_tuple_hash (QFILE_TUPLE tuple, int hdr_size, int type_cnt);
 /* the key columns of a partial-list entry (qdata_load_agg_hentry_from_tuple ()) without its accumulators */
 int qdata_load_agg_hkey_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple, int hdr_size, int type_cnt,
 				    cubquery::aggregate_hash_key *key, tp_domain **key_dom, bool copy);
 int qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple, int hdr_size,
 				      cubquery::aggregate_hash_key *key,
 				      cubquery::aggregate_hash_value *value, tp_domain **key_dom,
-				      cubxasl::aggregate_accumulator_domain **acc_dom);
+				      cubxasl::aggregate_accumulator_domain **acc_dom, unsigned int *key_hash = NULL);
 SCAN_CODE qdata_load_agg_hentry_from_list (cubthread::entry *thread_p, qfile_list_scan_id *list_scan_id,
     cubquery::aggregate_hash_key *key, cubquery::aggregate_hash_value *value,
     tp_domain **key_dom, cubxasl::aggregate_accumulator_domain **acc_dom);

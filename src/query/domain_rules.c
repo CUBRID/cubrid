@@ -2091,8 +2091,8 @@ domain_key_values_identical (const DB_VALUE * first, const DB_VALUE * second)
 	/* one number in two scales (1.0 and 1.00) compares equal but can give different results, e.g. key || ''; a
 	 * float NUMERIC (of the default precision) keeps its scale in the value, a fixed one in its domain */
 	int precision[2], scale[2];
-	db_get_numeric_precision_and_scale (first, &precision[0], &scale[0], NULL);
-	db_get_numeric_precision_and_scale (second, &precision[1], &scale[1], NULL);
+	db_get_numeric_precision_and_scale (first, &precision[0], &scale[0], NULL, NULL);
+	db_get_numeric_precision_and_scale (second, &precision[1], &scale[1], NULL, NULL);
 	if (scale[0] != scale[1])
 	  {
 	    return false;

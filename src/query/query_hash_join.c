@@ -1010,7 +1010,7 @@ hjoin_init_merge_type_list (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager,
 static int
 hjoin_change_to_merge_type_list (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
 {
-  QFILE_TUPLE_VALUE_TYPE_LIST merge_type_list = { NULL, 0 };
+  QFILE_TUPLE_VALUE_TYPE_LIST merge_type_list = { };
   HASHJOIN_CONTEXT *single_context;
   UINT32 context_index;
 
@@ -4661,7 +4661,7 @@ hjoin_rtf_build (THREAD_ENTRY * thread_p, XASL_NODE * hashjoin_xasl, XASL_NODE *
   QFILE_LIST_ID *list = first->list_id;
   HJOIN_RUNTIME_FILTER *rtf;
   QFILE_LIST_SCAN_ID sid;
-  QFILE_TUPLE_RECORD tr = { NULL, 0 };
+  QFILE_TUPLE_RECORD tr = QFILE_TUPLE_RECORD_INITIALIZER;
   TP_DOMAIN *dom;
   DB_VALUE *cell;
   DB_VALUE v;
@@ -5240,7 +5240,7 @@ hjoin_prehash_value_ok (const DB_VALUE * v, const TP_DOMAIN * dom)
       {
 	int precision, scale;
 
-	db_get_numeric_precision_and_scale (v, &precision, &scale, NULL);
+	db_get_numeric_precision_and_scale (v, &precision, &scale, NULL, NULL);
 	return dom->precision == DB_DEFAULT_NUMERIC_PRECISION || precision != DB_DEFAULT_NUMERIC_PRECISION;
       }
 
