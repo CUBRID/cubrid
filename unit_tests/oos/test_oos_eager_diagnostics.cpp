@@ -621,6 +621,34 @@ TEST_F (OosEagerDiagnostics, DeleteDiagnosesAHeadSlotAlreadyEmpty)
   commit ();
 }
 
+TEST_F (OosEagerDiagnostics, EmptySlotProbeLeavesTheErrorLogClean)
+{
+  /* A reclaimer rerun or a duplicate notification finds the slots of a chain empty (ADR-0008). That is a
+   * normal state, so neither the reclaimer's probe nor the occupancy probe may log an invalid-slot error:
+   * er_clear empties the error area but cannot take back a line already written to the error log. */
+  const std::string payload = "reclaimed, then reclaimed again";
+  oos_chain_ref ref;
+  insert_chain (payload, ref);
+  std::vector<VPID> emptied;
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &emptied, &outcome), NO_ERROR);
+  ASSERT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  commit ();
+
+  const long log_offset = error_log_size ();
+  er_clear ();
+  outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref, &emptied, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_SKIPPED_SLOT_EMPTY);
+  bool exists = true;
+  ASSERT_EQ (oos_chunk_exists (thread_p, ref.head_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+  EXPECT_EQ (er_errid (), NO_ERROR);
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_SP_UNKNOWN_SLOTID));
+  EXPECT_FALSE (error_log_mentions_since (log_offset, ER_FAILED_ASSERTION));
+  commit ();
+}
+
 TEST_F (OosEagerDiagnostics, DeleteDiagnosesADeallocatedAndAReusedHeadPage)
 {
   /* Deallocated head page: the chain had its page to itself and empty-page reclaim returned the page. */

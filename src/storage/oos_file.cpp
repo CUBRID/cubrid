@@ -3410,6 +3410,26 @@ oos_skip_outcome (oos_chunk_probe probe)
 }
 
 /*
+ * oos_is_slot_empty () - check whether a slot of an OOS page holds no record
+ *
+ *   return: true when the slot is past the slot array or has been deleted
+ *   page_ptr(in): OOS page, latched
+ *   slotid(in): slot to probe
+ *
+ * An empty slot is a normal state for a rerun of the reclaimer or a duplicate notification
+ * (ADR-0008), so it is probed without spage_get_record: that function treats an empty slot as an
+ * invalid one, logs ER_FAILED_ASSERTION in a release build and sets ER_SP_UNKNOWN_SLOTID, and the
+ * error log keeps both lines even after er_clear.
+ */
+static bool
+oos_is_slot_empty (PAGE_PTR page_ptr, PGSLOTID slotid)
+{
+  const SPAGE_SLOT *slot_p = spage_get_slot (page_ptr, slotid);
+
+  return (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED);
+}
+
+/*
  * oos_fix_expected_chunk () - fix the page of one expected chunk and check that the chunk is still there
  *
  *   return: NO_ERROR or error code
@@ -3441,15 +3461,15 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
       return NO_ERROR;
     }
 
-  OOS_RECDES oos_recdes = RECDES_INITIALIZER;
-  SCAN_CODE code = spage_get_record (thread_p, page_out, expected.head_oid.slotid, &oos_recdes, PEEK);
-  if (code == S_DOESNT_EXIST)
+  if (oos_is_slot_empty (page_out, expected.head_oid.slotid))
     {
-      er_clear ();
       pgbuf_unfix_and_init (thread_p, page_out);
       probe_out = OOS_CHUNK_SLOT_EMPTY;
       return NO_ERROR;
     }
+
+  OOS_RECDES oos_recdes = RECDES_INITIALIZER;
+  SCAN_CODE code = spage_get_record (thread_p, page_out, expected.head_oid.slotid, &oos_recdes, PEEK);
   if (code != S_SUCCESS)
     {
       ASSERT_ERROR_AND_SET (error);
@@ -3747,10 +3767,10 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
  *
  *   "Already gone" is narrowly defined:
  *     - oos_fix_page_if_oos reports no page (page deallocated, or no longer an OOS page), OR
- *     - spage_get_record returns S_DOESNT_EXIST (slot removed but page still alive).
+ *     - oos_is_slot_empty reports the slot empty (slot removed but page still alive).
  *
  *   Any other failure (real pgbuf_fix error from I/O / interrupt / buffer corruption, or
- *   spage_get_record returning S_ERROR) is propagated as the probe's return value; callers must
+ *   spage_get_record failing on an occupied slot) is propagated as the probe's return value; callers must
  *   treat that as a failure rather than a successful "gone".
  */
 int
@@ -3770,6 +3790,13 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
       return NO_ERROR;
     }
 
+  if (oos_is_slot_empty (page_ptr, oid.slotid))
+    {
+      /* Slot already removed; chunk is gone. */
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      return NO_ERROR;
+    }
+
   RECDES probe = RECDES_INITIALIZER;
   SCAN_CODE code = spage_get_record (thread_p, page_ptr, oid.slotid, &probe, PEEK);
   pgbuf_unfix_and_init (thread_p, page_ptr);
@@ -3777,11 +3804,6 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
   if (code == S_SUCCESS)
     {
       *out_exists = true;
-      return NO_ERROR;
-    }
-  if (code == S_DOESNT_EXIST)
-    {
-      /* Slot already removed; chunk is gone. */
       return NO_ERROR;
     }
   ASSERT_ERROR ();
