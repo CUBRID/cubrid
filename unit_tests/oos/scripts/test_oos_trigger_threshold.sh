@@ -149,17 +149,43 @@ case "${1:-startup}" in
     query oos_threshold_4k 'create table t_keep (a int); insert into t_keep values (7)' || fail 'could not create t_keep'
     cp "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before"
 
+    # [common] 3949, and 3949 in the [@oos_threshold_4k] section that overrides [common] 0.
+    for conf in '[common]\noos_trigger_threshold=3949\n' \
+      '[common]\noos_trigger_threshold=0\n[@oos_threshold_4k]\noos_trigger_threshold=3949\n'; do
+      printf "$conf" > "$CUBRID_CONF_FILE"
+      rc=0
+      cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+        -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
+      [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "createdb -r with threshold 3949 returned $rc instead of a normal error"
+      grep -qi 'oos_trigger_threshold' "$work_dir/output" || fail 'createdb -r did not name the parameter'
+      cmp -s "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before" \
+        || fail 'createdb -r changed databases.txt although it failed'
+      configure 0
+      query oos_threshold_4k 'select a from t_keep' || fail 'the database createdb -r failed to replace did not open'
+      grep -qE '^ +7 *$' "$work_dir/output" || fail 'the database createdb -r failed to replace lost its rows'
+    done
+
+    # Without -r, createdb is refused before it creates anything or registers the database.
     configure 3949
+    mkdir -p "$work_dir/dbnew"
     rc=0
-    cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
-      -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
-    [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "createdb -r with threshold 3949 returned $rc instead of a normal error"
-    grep -qi 'oos_trigger_threshold' "$work_dir/output" || fail 'createdb -r did not name the parameter'
+    cubrid createdb --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+      -F "$work_dir/dbnew" oos_threshold_new en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] || fail "createdb with threshold 3949 returned $rc instead of a normal error"
+    grep -qi 'oos_trigger_threshold' "$work_dir/output" || fail 'createdb did not name the parameter'
     cmp -s "$CUBRID_DATABASES/databases.txt" "$work_dir/databases.txt.before" \
-      || fail 'createdb -r changed databases.txt although it failed'
-    configure 0
-    query oos_threshold_4k 'select a from t_keep' || fail 'the database createdb -r failed to replace did not open'
-    grep -qE '^ +7 *$' "$work_dir/output" || fail 'the database createdb -r failed to replace lost its rows'
+      || fail 'createdb changed databases.txt although it failed'
+
+    # Removing the old database reloads the system parameters. It must keep the [@oos_threshold_4k] value 2000,
+    # which is in range for 4K pages, instead of the [common] value 8192 that is not.
+    printf '[common]\noos_trigger_threshold=8192\n[@oos_threshold_4k]\noos_trigger_threshold=2000\n' \
+      > "$CUBRID_CONF_FILE"
+    cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+      -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 \
+      || fail 'createdb -r used [common] instead of [@oos_threshold_4k] after it removed the old database'
+    select_db oos_threshold_4k '2000 from [@oos_threshold_4k]'
+    query oos_threshold_4k 'create table t_keep (a int); insert into t_keep values (7)' \
+      || fail 'could not create t_keep again'
 
     # The range is that of the new page size, not that of the database being replaced: 8192 is out of range for 4K
     # pages but in range for 16K pages.
