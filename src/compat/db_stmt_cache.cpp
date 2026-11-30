@@ -140,6 +140,12 @@ namespace stmt_cache
       {
 	return;
       }
+    /* a SHOW statement: its result may rest on the catalog it read when parsed (SHOW CREATE TABLE) */
+    if (session->statements[0]->node_type == PT_SELECT
+	&& PT_SELECT_INFO_IS_FLAGED (session->statements[0], PT_SELECT_INFO_READ_ONLY))
+      {
+	return;
+      }
     (void) parser_walk_tree (parser, session->statements[0], find_unkept, &unkept, NULL, NULL);
     if (unkept)
       {
