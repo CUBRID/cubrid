@@ -366,8 +366,10 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
   LC_COPYAREA_ONEOBJ *obj;	/* Describe on object in area */
   RECDES recdes;		/* Record descriptor */
   DESC_OBJ *desc_obj;		/* The object described by obj */
+  int class_failed_objects;	/* failed_objects before this class */
 
   class_objects = 0;
+  class_failed_objects = failed_objects;
 
   /* Get the class data */
   ws_find (class_, (MOBJ *) (&class_ptr));
@@ -460,8 +462,9 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
    * Might be able to ignore failed objects here if we're sure that's
    * indicative of a corrupted object.
    */
-  if (failed_objects == 0)
+  if (failed_objects == class_failed_objects)
     {
+      /* every object of this class is in the last representation; a failure in another class does not matter */
       if (catalog_drop_old_representations (thread_p, class_oid) == NO_ERROR)
 	{
 	  (void) sm_destroy_representations (class_);

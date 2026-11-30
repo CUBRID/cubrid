@@ -37,6 +37,8 @@
 #include "dbtype.h"
 #include "boot_sr.h"
 #include "locator_sr.h"
+#include "log_manager.h"
+#include "heap_oos.hpp"
 #include "set_object.h"
 #include "xserver_interface.h"
 #include "server_interface.h"
@@ -97,6 +99,8 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	HEAP_SCANCACHE scan_cache;
 
 	ref_oid = db_get_oid (value);
+	/* heap_get_visible_version fills the class only when it is NULL */
+	OID_SET_NULL (&ref_class_oid);
 
 	if (OID_ISNULL (ref_oid))
 	  {
@@ -512,6 +516,13 @@ end:
  *       ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE before anything is written (CBRD-27924). A reference to an object that no
  *       longer exists is set to NULL. The row is updated in place; the chains its old version referenced and the new
  *       one does not are reclaimed when the transaction commits.
+ *
+ *       Foreign keys are not checked: the rewrite changes no key value, and a reference that it sets to NULL cannot
+ *       violate a foreign key. The standalone loaddb loads rows without the check, so such a row can have no parent.
+ *
+ *       The writes of the row are in one system operation. When the rewrite fails, the operation is aborted, so the
+ *       row, its OOS chains and its index entries stay as they were, and the caller can go on with the next row.
+ *       When it succeeds, the operation is attached to the transaction, and its postpones run at commit.
  */
 int
 boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid)
@@ -586,11 +597,23 @@ boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID *
 	}
     }
 
+  log_sysop_start (thread_p);
   error_code =
     locator_attribute_info_force (thread_p, hfid, oid, &attr_info, atts_id, n_atts_id, LC_FLUSH_UPDATE,
-				  SINGLE_ROW_UPDATE, &upd_scancache, &force_count, false, REPL_INFO_TYPE_RBR_NORMAL,
+				  SINGLE_ROW_UPDATE, &upd_scancache, &force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
 				  DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL, UPDATE_INPLACE_CURRENT_MVCCID,
 				  &copy_recdes, LOCATOR_LOCK_AT_SELECT);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      /* drop the OOS insert state of the failed row, as the other callers do */
+      (void) heap_oos_begin_insert_publication (thread_p);
+      log_sysop_abort (thread_p);
+    }
+  else
+    {
+      log_sysop_attach_to_outer (thread_p);
+    }
 
 end:
   if (atts_id != NULL)
