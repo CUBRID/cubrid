@@ -13166,8 +13166,10 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP synonym_mop = NULL;
   int error = NO_ERROR;
+  bool is_qualified;
 
-  if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL)
+  if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL
+      || (spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM))
     {
       return spec;
     }
@@ -13179,12 +13181,15 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
       return spec;
     }
 
-  /* the prefetches of this compilation read the answer from the spec instead of asking again */
-  if (!pt_name_may_be_synonym (class_name))
+  /* a qualified name keeps its owner in resolved until pt_set_user_specified_name () joins the two after this rewrite;
+   * an answer about the name without its owner is not kept for such a spec */
+  is_qualified = spec->info.spec.entity_name->info.name.resolved != NULL;
+  if (!is_qualified && pt_is_locked_class_name (class_name))
     {
       spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
       return spec;
     }
+
   synonym_mop = db_find_synonym (class_name);
   if (synonym_mop != NULL)
     {
@@ -13229,26 +13234,14 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	{
 	  er_clear ();
 	  error = NO_ERROR;
-	  spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+	  if (!is_qualified)
+	    {
+	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+	    }
 	}
     }
 
   return spec;
-}
-
-/*
- * pt_name_may_be_synonym () - whether a class name in a statement may name a synonym: not when this transaction holds a
- *   lock on the class of that name, which no other client can then drop, since a class and a synonym never share a name
- */
-bool
-pt_name_may_be_synonym (const char *name)
-{
-  char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
-  MOP class_mop;
-
-  sm_user_specified_name (name, realname, DB_MAX_IDENTIFIER_LENGTH);
-  class_mop = ws_find_class (realname);
-  return class_mop == NULL || WS_IS_DELETED (class_mop) || ws_get_lock (class_mop) == NULL_LOCK;
 }
 
 static void
