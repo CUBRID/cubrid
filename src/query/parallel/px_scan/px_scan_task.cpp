@@ -24,7 +24,6 @@
 #include "error_code.h"
 #include "error_manager.h"
 #include "expr_batch.h"
-#include "expr_compile.h"
 #include "heap_file.h"
 #include "storage_common.h"
 #include "xasl.h"
@@ -157,20 +156,17 @@ namespace parallel_scan
 		continue;
 	      }
 	    const DB_VALUE *map_val = m_pre_execution_info->find_precomp_val (clone_subq->header.id);
+	    /* the leader ran the subquery before the scan, so its value is here; a worker never runs it again: its scan
+	     * keeps its page on that ground (qexec_block_waits_per_row ()). The back-pointer must still resolve to this
+	     * subquery after unpack and clone; otherwise the slot rewrite below would clobber an unrelated operand */
 	    if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-		|| clone_subq->single_tuple->valp->val == nullptr)
-	      {
-		continue;
-	      }
-	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	    /* the back-pointer must still resolve to this subquery after unpack and clone; otherwise the
-	       slot rewrite below would clobber an unrelated operand, so report a malformed node up front. */
-	    if (regu->xasl != clone_subq)
+		|| clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
 	      {
 		assert (false);
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 		return ER_QPROC_INVALID_XASLNODE;
 	      }
+	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
 	    /* release clone's stale operand value, unless it already aliases the target slot. */
 	    if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
 	      {
@@ -334,19 +330,13 @@ namespace parallel_scan
 		  {
 		    bool inner_cached_scan = false;
 		    /* The innermost scan of the chain keeps its page, an index lookup too, unless a node of the chain
-		     * starts another statement or waits for each row. That is what qexec_block_waits_per_row () tells,
-		     * except that a subquery the leader ran before the scan is only read here: its value or list was
-		     * given to the clone above */
+		     * starts another statement or waits for each row: the main thread's question, of the clone's nodes.
+		     * A subquery the leader ran before the scan is only read here: its value or list was given to the
+		     * clone above */
 		    bool chain_waits = false;
 		    for (xasl_node *cn = m_xasl; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
 		      {
-			chain_waits = (XASL_IS_FLAGED (cn, XASL_NO_FIXED_SCAN) || cn->dptr_list != nullptr
-				       || cn->bptr_list != nullptr || cn->fptr_list != nullptr
-				       || expr_xasl_node_runs_pending_query (cn));
-			for (xasl_node *aptr = cn->aptr_list; aptr != nullptr && !chain_waits; aptr = aptr->next)
-			  {
-			    chain_waits = XASL_IS_FLAGED (aptr, XASL_LINK_TO_REGU_VARIABLE) && aptr->status != XASL_SUCCESS;
-			  }
+			chain_waits = qexec_block_waits_per_row (cn);
 		      }
 		    if (xptr->scan_ptr == NULL && !chain_waits)
 		      {

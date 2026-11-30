@@ -1513,8 +1513,9 @@ struct xasl_node
   HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
 				 * hjoin_prehash_arm ()), or NULL */
   bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
-				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. Decided when
-				 * the node is unpacked; not serialized */
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

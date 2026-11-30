@@ -3882,15 +3882,51 @@ typedef enum
 {
   EXPR_RUNS_SIDE_EFFECT,
   EXPR_RUNS_QUERY,
-  EXPR_RUNS_PENDING_QUERY,
   EXPR_RUNS_CALL
-} EXPR_RUNS_WHAT;
+} EXPR_RUNS_KIND;
 
-static bool expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what);
-static bool expr_pred_runs (const PRED_EXPR * pr, EXPR_RUNS_WHAT what);
+/* the question, and for EXPR_RUNS_QUERY the block whose scans evaluate the row (NULL: no block is known) */
+typedef struct expr_runs_what EXPR_RUNS_WHAT;
+struct expr_runs_what
+{
+  EXPR_RUNS_KIND kind;
+  const XASL_NODE *block;
+};
+
+static bool expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what);
+static bool expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what);
+
+/* Does the block run the subquery before its scans open (qexec_execute_mainblock_internal ())? By what the subquery
+ * is: an uncorrelated subquery of a node of the block's join or of its CONNECT BY node, which the compiler marked to
+ * run through its regu variable (precomp_owner_regu). A row of the block only reads its value or list. The same
+ * subquery read from another block (a derived table of this one, an input of its hash join) may still have to run */
+static bool
+expr_block_runs_before_scans (const XASL_NODE * block, const XASL_NODE * subquery)
+{
+  const XASL_NODE *head, *node, *aptr;
+
+  if (block == NULL || subquery->precomp_owner_regu == NULL)
+    {
+      return false;
+    }
+  for (head = block; head != NULL; head = (head == block ? block->connect_by_ptr : NULL))
+    {
+      for (node = head; node != NULL; node = node->scan_ptr)
+	{
+	  for (aptr = node->aptr_list; aptr != NULL; aptr = aptr->next)
+	    {
+	      if (aptr == subquery)
+		{
+		  return true;
+		}
+	    }
+	}
+    }
+  return false;
+}
 
 static bool
-expr_regu_list_runs (const REGU_VARIABLE_LIST list, EXPR_RUNS_WHAT what)
+expr_regu_list_runs (const REGU_VARIABLE_LIST list, const EXPR_RUNS_WHAT * what)
 {
   REGU_VARIABLE_LIST op;
 
@@ -3924,19 +3960,18 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
  * chunk's rows still point into it.  So may the operators that read the catalog or an index while the row is
  * evaluated (expr_arith_reads_storage ()): develop turns the block's fixed scan off for them (XASL_NO_FIXED_SCAN),
  * which a filter iterator, holding its page on its own, would not see.
- * EXPR_RUNS_PENDING_QUERY -- EXPR_RUNS_QUERY, except that a linked subquery that ran already (XASL_SUCCESS) is
- * only read: the one the leader ran before a parallel scan, in the clone of a worker that was given its result.
+ * With the block whose scans evaluate the row, a linked subquery the block runs before those scans open is only
+ * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result.
  * EXPR_RUNS_CALL -- EXPR_RUNS_QUERY without the linked subqueries and lists: a stored procedure call and those
  * operators, what the row's own evaluation calls. */
 static bool
-expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
+expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 {
   if (regu == NULL)
     {
       return false;
     }
-  if (regu->xasl != NULL
-      && (what == EXPR_RUNS_QUERY || (what == EXPR_RUNS_PENDING_QUERY && regu->xasl->status != XASL_SUCCESS)))
+  if (regu->xasl != NULL && what->kind == EXPR_RUNS_QUERY && !expr_block_runs_before_scans (what->block, regu->xasl))
     {
       return true;
     }
@@ -3945,7 +3980,8 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
     case TYPE_SP:
       return true;
     case TYPE_LIST_ID:
-      return what == EXPR_RUNS_QUERY || (what == EXPR_RUNS_PENDING_QUERY && regu->xasl == NULL);
+      /* with a subquery: its list, which the block ran before its scans opened */
+      return what->kind == EXPR_RUNS_QUERY && regu->xasl == NULL;
     case TYPE_INARITH:
     case TYPE_OUTARITH:
       {
@@ -3955,8 +3991,8 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
 	  {
 	    return false;
 	  }
-	return (what == EXPR_RUNS_SIDE_EFFECT && expr_arith_side_effect (arith->opcode))
-	  || (what != EXPR_RUNS_SIDE_EFFECT && expr_arith_reads_storage (arith->opcode))
+	return (what->kind == EXPR_RUNS_SIDE_EFFECT && expr_arith_side_effect (arith->opcode))
+	  || (what->kind != EXPR_RUNS_SIDE_EFFECT && expr_arith_reads_storage (arith->opcode))
 	  || expr_regu_runs (arith->leftptr, what) || expr_regu_runs (arith->rightptr, what)
 	  || expr_regu_runs (arith->thirdptr, what)
 	  /* T_CASE, T_DECODE, T_IF, T_PREDICATE evaluate arith->pred through eval_pred () (fetch_op_case ()) */
@@ -3964,7 +4000,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
       }
     case TYPE_FUNC:
       return regu->value.funcp != NULL
-	&& ((what != EXPR_RUNS_SIDE_EFFECT && regu->value.funcp->ftype == F_CLASS_OF)
+	&& ((what->kind != EXPR_RUNS_SIDE_EFFECT && regu->value.funcp->ftype == F_CLASS_OF)
 	    || expr_regu_list_runs (regu->value.funcp->operand, what));
     case TYPE_REGUVAL_LIST:
       {
@@ -3993,7 +4029,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
 
 /* the same question of a term eval_pred () evaluates verbatim: every operand of every term under it */
 static bool
-expr_pred_runs (const PRED_EXPR * pr, EXPR_RUNS_WHAT what)
+expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what)
 {
   if (pr == NULL)
     {
@@ -4035,7 +4071,7 @@ expr_pred_runs (const PRED_EXPR * pr, EXPR_RUNS_WHAT what)
 /* the same question of a node of the compiled filter: a fetched leaf's two operands (fetch_lhs/fetch_rhs are the
  * term's operands whether a side is compiled or fetched), an interpreted term's source, a connective's operands */
 static bool
-expr_scan_pred_node_runs (const EXPR_PRED * pred, EXPR_RUNS_WHAT what)
+expr_scan_pred_node_runs (const EXPR_PRED * pred, const EXPR_RUNS_WHAT * what)
 {
   int i;
 
@@ -4077,7 +4113,7 @@ expr_scan_pred_node_runs (const EXPR_PRED * pred, EXPR_RUNS_WHAT what)
  * inst_num (), its output list and its aggregates' operands, and what group by skip evaluates between two rows. For
  * a CONNECT BY node: START WITH and its output list, which the block it reads evaluates for each of its rows */
 static bool
-expr_xasl_node_output_runs (const XASL_NODE * xasl, EXPR_RUNS_WHAT what)
+expr_xasl_node_output_runs (const XASL_NODE * xasl, const EXPR_RUNS_WHAT * what)
 {
   const AGGREGATE_TYPE *agg = NULL;
 
@@ -4131,7 +4167,7 @@ expr_xasl_node_output_runs (const XASL_NODE * xasl, EXPR_RUNS_WHAT what)
  * subqueries the node owns (aptr, dptr), its fetches and the scans joined to it are not expressions: the caller
  * reads those lists */
 static bool
-expr_xasl_node_runs (const XASL_NODE * xasl, EXPR_RUNS_WHAT what)
+expr_xasl_node_runs (const XASL_NODE * xasl, const EXPR_RUNS_WHAT * what)
 {
   const ACCESS_SPEC_TYPE *spec;
   int i, pass;
@@ -4178,28 +4214,25 @@ expr_xasl_node_runs (const XASL_NODE * xasl, EXPR_RUNS_WHAT what)
   return expr_xasl_node_output_runs (xasl, what);
 }
 
-/* a row of the node may start another statement or wait for what the node does not hold: its scan keeps no page
- * between rows (xasl_node.runs_query_per_row, set when the node is unpacked) */
+/* a row of the node, a node of block's join, may start another statement or wait for what the node does not hold:
+ * its scan keeps no page between rows (xasl_node.runs_query_per_row, set when the block is unpacked). A subquery
+ * the block runs before its scans open is not one a row starts */
 bool
-expr_xasl_node_runs_query (const XASL_NODE * xasl)
+expr_xasl_node_runs_query (const XASL_NODE * xasl, const XASL_NODE * block)
 {
-  return expr_xasl_node_runs (xasl, EXPR_RUNS_QUERY);
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, block };
+
+  return expr_xasl_node_runs (xasl, &what);
 }
 
 /* the same of what the block puts out for each joined row only: a scan after the block's own keeps its page through
  * that, but not through the filters, subqueries and fetches of the nodes before it */
 bool
-expr_xasl_node_output_runs_query (const XASL_NODE * xasl)
+expr_xasl_node_output_runs_query (const XASL_NODE * xasl, const XASL_NODE * block)
 {
-  return expr_xasl_node_output_runs (xasl, EXPR_RUNS_QUERY);
-}
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, block };
 
-/* expr_xasl_node_runs_query () in the clone of a parallel scan's worker: a subquery the leader ran before the scan
- * is only read there */
-bool
-expr_xasl_node_runs_pending_query (const XASL_NODE * xasl)
-{
-  return expr_xasl_node_runs (xasl, EXPR_RUNS_PENDING_QUERY);
+  return expr_xasl_node_output_runs (xasl, &what);
 }
 
 /* a row of the node calls a stored procedure or an operator that may wait: a parallel index scan's worker, which
@@ -4207,7 +4240,9 @@ expr_xasl_node_runs_pending_query (const XASL_NODE * xasl)
 bool
 expr_xasl_node_calls (const XASL_NODE * xasl)
 {
-  return expr_xasl_node_runs (xasl, EXPR_RUNS_CALL);
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_CALL, NULL };
+
+  return expr_xasl_node_runs (xasl, &what);
 }
 
 bool
@@ -4216,7 +4251,9 @@ expr_scan_pred_kid_has_side_effect (const void *compiled, int kid)
   const EXPR_PRED *root = (const EXPR_PRED *) compiled;
   const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
 
-  return pred != NULL && expr_scan_pred_node_runs (pred, EXPR_RUNS_SIDE_EFFECT);
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_SIDE_EFFECT, NULL };
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, &what);
 }
 
 bool
@@ -4225,7 +4262,9 @@ expr_scan_pred_kid_runs_query (const void *compiled, int kid)
   const EXPR_PRED *root = (const EXPR_PRED *) compiled;
   const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
 
-  return pred != NULL && expr_scan_pred_node_runs (pred, EXPR_RUNS_QUERY);
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, NULL };
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, &what);
 }
 
 /* CBRD-28249: the side of a comparison whose steps are one generic step the row loop computes once per execution

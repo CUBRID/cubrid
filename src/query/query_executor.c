@@ -25974,7 +25974,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		}
 	      for (xptr2 = xptr->aptr_list; xptr2 != NULL && fixed_scan_xasl != NULL; xptr2 = xptr2->next)
 		{
-		  if (XASL_IS_FLAGED (xptr2, XASL_LINK_TO_REGU_VARIABLE))
+		  /* one that ran above, before the scans open, is only read */
+		  if (XASL_IS_FLAGED (xptr2, XASL_LINK_TO_REGU_VARIABLE) && xptr2->precomp_owner_regu == NULL)
 		    {
 		      fixed_scan_xasl = NULL;
 		    }
@@ -26002,13 +26003,13 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  fixed_scan_xasl = NULL;
 		}
 	    }
-	  if (fixed_scan_xasl != NULL && fixed_scan_xasl != xasl && expr_xasl_node_output_runs_query (xasl))
+	  if (fixed_scan_xasl != NULL && fixed_scan_xasl != xasl && expr_xasl_node_output_runs_query (xasl, xasl))
 	    {
 	      /* the select list, inst_num () and the aggregates are evaluated for each row of the fixed scan */
 	      fixed_scan_xasl = NULL;
 	    }
 	  if (fixed_scan_xasl != NULL && xasl->connect_by_ptr != NULL
-	      && expr_xasl_node_output_runs_query (xasl->connect_by_ptr))
+	      && expr_xasl_node_output_runs_query (xasl->connect_by_ptr, xasl))
 	    {
 	      /* START WITH and the CONNECT BY node's output list are evaluated for each row of this block */
 	      fixed_scan_xasl = NULL;
@@ -32221,6 +32222,11 @@ qexec_covered_visit (THREAD_ENTRY * thread_p, void *arg, bool key_start, bool * 
  * qexec_block_waits_per_row () - does the block or scan node, for each of its rows, start another statement or wait
  *				   for what it does not hold? The scan under it then keeps no page between rows
  *   xasl(in): a block, or a scan node of its join
+ *
+ * Note: answered from what the node is, the same in the main thread and in the clone of a parallel scan's worker.
+ *	 An uncorrelated subquery the compiler marked to run before the block's scans open (precomp_owner_regu) is
+ *	 not one a row starts: the main thread ran it (qexec_execute_mainblock_internal ()) and a worker was given
+ *	 its value or list, or the statement ended with an error.
  */
 bool
 qexec_block_waits_per_row (const XASL_NODE * xasl)
@@ -32228,9 +32234,8 @@ qexec_block_waits_per_row (const XASL_NODE * xasl)
   const XASL_NODE *xptr;
 
   /* XASL_NO_FIXED_SCAN: decided at compilation; runs_query_per_row: an expression of the node calls a stored
-   * procedure or an operator that may wait, or reads a subquery it may have to run, its own or another node's;
-   * dptr_list: correlated subqueries; bptr_list and fptr_list: object fetches, which lock classes and read other
-   * heaps */
+   * procedure or an operator that may wait, or reads a subquery a row may have to run; dptr_list: correlated
+   * subqueries; bptr_list and fptr_list: object fetches, which lock classes and read other heaps */
   if (XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN) || xasl->runs_query_per_row || xasl->dptr_list != NULL
       || xasl->bptr_list != NULL || xasl->fptr_list != NULL)
     {
@@ -32238,7 +32243,7 @@ qexec_block_waits_per_row (const XASL_NODE * xasl)
     }
   for (xptr = xasl->aptr_list; xptr != NULL; xptr = xptr->next)
     {
-      if (XASL_IS_FLAGED (xptr, XASL_LINK_TO_REGU_VARIABLE))
+      if (XASL_IS_FLAGED (xptr, XASL_LINK_TO_REGU_VARIABLE) && xptr->precomp_owner_regu == NULL)
 	{
 	  /* an uncorrelated subquery a regu variable runs at its first evaluation */
 	  return true;
