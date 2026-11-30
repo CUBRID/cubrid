@@ -69,7 +69,7 @@ namespace stmt_cache
   }
 
   void
-  note_compiled (int stmt_type)
+  note_executed (int stmt_type)
   {
     if (!keeps_type (stmt_type) && stmt_type != CUBRID_STMT_CALL && stmt_type != CUBRID_STMT_COMMIT_WORK
 	&& stmt_type != CUBRID_STMT_ROLLBACK_WORK && stmt_type != CUBRID_STMT_SAVEPOINT)

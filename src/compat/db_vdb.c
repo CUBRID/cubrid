@@ -2045,10 +2045,6 @@ db_compile_statement (DB_SESSION * session)
   CHECK_CONNECT_MINUSONE ();
 
   statement_id = db_compile_statement_local (session);
-  if (statement_id > 0)
-    {
-      stmt_cache::note_compiled (db_get_statement_type (session, statement_id));
-    }
 
   return statement_id;
 }
@@ -3401,6 +3397,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   pt_reset_error (parser);
 
   stmt_type = db_get_statement_type (session, stmt_ndx + 1);
+  /* before it runs: one that fails after it changed some settings counts too */
+  stmt_cache::note_executed (stmt_type);
   if (sp_stmt_category_of (statement, (PT_NODE_TYPE) stmt_type) == SP_STMT_TCL)
     {
       err = sp_check_statement_allowed (SP_STMT_TCL, stmt_type);

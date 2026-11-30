@@ -44,9 +44,10 @@ namespace stmt_cache
   /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
   void free_record (DB_SESSION *session);
 
-  /* every compilation passes here: a statement other than SELECT, DML, CALL or a transaction statement may change how
-   * later ones compile (SET, DDL, ...), so no store keeps what was compiled before it */
-  void note_compiled (int stmt_type);
+  /* every execution through the db_execute_* API passes here: a statement other than SELECT, DML, CALL or a
+   * transaction statement may change how later ones compile (SET, PREPARE, DDL, ...), so no store keeps what was
+   * compiled before it ran */
+  void note_executed (int stmt_type);
 
   class store
   {
