@@ -23859,11 +23859,12 @@ pt_get_semi_anti_outer_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_
       return -1.0;
     }
 
-  /* the rows of its classes, as qo_add_node () counts them; not known without their statistics */
+  /* the rows of its classes, as qo_add_node () counts them; not known without their statistics, never updated when
+   * their time stamp is 0 */
   for (flat = outer->info.spec.flat_entity_list; flat != NULL; flat = flat->next)
     {
       smclass = (flat->info.name.db_object != NULL) ? sm_get_class_with_statistics (flat->info.name.db_object) : NULL;
-      if (smclass == NULL || smclass->stats == NULL || smclass->stats->heap_num_pages == 0)
+      if (smclass == NULL || STATS_CLASS_TIME_STAMP (smclass->stats) == 0)
 	{
 	  return -1.0;
 	}
