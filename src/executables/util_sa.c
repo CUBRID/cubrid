@@ -3163,10 +3163,7 @@ synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt
   db_status = catcls_get_db_collation (thread_p, &db_collations, &db_coll_cnt);
   if (db_status != NO_ERROR)
     {
-      if (db_collations != NULL)
-	{
-	  db_private_free (thread_p, db_collations);
-	}
+      /* db_collations is freed at exit */
       status = EXIT_FAILURE;
       goto exit;
     }
