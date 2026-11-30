@@ -1119,6 +1119,8 @@ la_coordinator_shutdown_requested (void *context)
 static void
 la_stat_note_class (LA_STATS * stats, const char *class_name)
 {
+  size_t len;
+
   (void) stats;
 
   /* most rows of a task are of the class before them: compare first, and copy only on a change */
@@ -1131,7 +1133,11 @@ la_stat_note_class (LA_STATS * stats, const char *class_name)
     {
       la_Task_multi_class = true;
     }
-  snprintf (la_Task_class_name, sizeof (la_Task_class_name), "%s", class_name);
+
+  /* a plain bounded copy: this runs for the first row of every task */
+  len = strnlen (class_name, sizeof (la_Task_class_name) - 1);
+  memcpy (la_Task_class_name, class_name, len);
+  la_Task_class_name[len] = '\0';
 }
 
 /*
