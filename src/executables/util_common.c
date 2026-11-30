@@ -1182,8 +1182,9 @@ util_size_string_to_byte (UINT64 * size_num, const char *size_str)
   *size_num = 0;
 
   val = strtod (size_str, &end);
-  if (end == size_str)
+  if (end == size_str || !isfinite (val))
     {
+      /* "nan" or "inf" cannot be converted to an integer */
       return ER_FAILED;
     }
 
@@ -1310,8 +1311,9 @@ util_time_string_to_msec (INT64 * msec_num, char *time_str)
   *msec_num = 0;
 
   val = strtod (time_str, &end);
-  if (end == time_str)
+  if (end == time_str || !isfinite (val))
     {
+      /* "nan" or "inf" cannot be converted to an integer */
       return ER_FAILED;
     }
 

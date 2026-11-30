@@ -963,7 +963,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 /*
  * Macros to access bit fields
  */
-/* the largest integer list that fits the buffer of the parameter parser (sysprm_generate_new_value) */
+/* the largest integer list: the parameter parser (sysprm_generate_new_value) keeps the count and the values in an
+ * array of PRM_MAX_INT_LIST_COUNT + 1 integers */
 #define PRM_MAX_INT_LIST_COUNT 1023
 
 #define PRM_USER_CAN_CHANGE(x)     ((x)->static_flag & PRM_USER_CHANGE)
@@ -9746,10 +9747,10 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	    char save;
 	    int list_size, tmp;
 
-	    val = (int *) calloc (1024, sizeof (int));	/* max size is 1023 */
+	    val = (int *) calloc (PRM_MAX_INT_LIST_COUNT + 1, sizeof (int));
 	    if (val == NULL)
 	      {
-		size_t size = 1024 * sizeof (int);
+		size_t size = (PRM_MAX_INT_LIST_COUNT + 1) * sizeof (int);
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 		return PRM_ERR_NO_MEM_FOR_PRM;
 	      }
@@ -9768,6 +9769,13 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 		      {
 			if (prm->id == PRM_ID_CALL_STACK_DUMP_ACTIVATION)
 			  {
+			    if (list_size + (int) DIM (call_stack_dump_error_codes) > PRM_MAX_INT_LIST_COUNT)
+			      {
+				/* the list would overflow val */
+				*s = save;
+				free_and_init (val);
+				return PRM_ERR_BAD_VALUE;
+			      }
 			    memcpy (&val[list_size + 1], call_stack_dump_error_codes,
 				    sizeof (call_stack_dump_error_codes));
 			    list_size += DIM (call_stack_dump_error_codes);
@@ -9783,8 +9791,10 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 			int result;
 
 			result = parse_int (&tmp, p, 10);
-			if (result != 0)
+			if (result != 0 || list_size >= PRM_MAX_INT_LIST_COUNT)
 			  {
+			    /* not an integer, or the list would overflow val */
+			    *s = save;
 			    free_and_init (val);
 			    return PRM_ERR_BAD_VALUE;
 			  }
@@ -11993,7 +12003,7 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 	  }
 	else if (temp < 0 || temp > PRM_MAX_INT_LIST_COUNT)
 	  {
-	    /* the count comes from the peer; a list of a client fits the buffer of its parser */
+	    /* the count comes from the peer; the parser of a client refuses a longer list */
 	    return NULL;
 	  }
 	else
