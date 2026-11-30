@@ -2827,7 +2827,8 @@ qdump_print_xasl (xasl_node * xasl_p)
 
   if (xasl_p->flag)
     {
-      int save_flag, nflag;
+      INT64 save_flag;
+      int nflag;
 
       save_flag = xasl_p->flag;
       nflag = 0;
@@ -2918,9 +2919,16 @@ qdump_print_xasl (xasl_node * xasl_p)
 	  nflag++;
 	}
 
+      if (XASL_IS_FLAGED (xasl_p, XASL_NO_HASH_LOOKUP))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_NO_HASH_LOOKUP);
+	  fprintf (foutput, "%sXASL_NO_HASH_LOOKUP", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
       if (xasl_p->flag)
 	{
-	  fprintf (foutput, "%s%d", (nflag ? "|" : ""), xasl_p->flag);
+	  fprintf (foutput, "%s%lld", (nflag ? "|" : ""), (long long) xasl_p->flag);
 	  nflag++;
 	}
 

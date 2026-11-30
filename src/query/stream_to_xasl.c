@@ -2263,13 +2263,10 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   /* XASL node header is packed first */
   ptr = stx_build_xasl_header (thread_p, ptr, &xasl->header);
 
+  ptr = or_unpack_int64 (ptr, &xasl->flag);
+
   ptr = or_unpack_int (ptr, &tmp);
   xasl->type = (PROC_TYPE) tmp;
-
-  ptr = or_unpack_int (ptr, &xasl->flag);
-
-  ptr = or_unpack_int (ptr, &tmp);
-  xasl->no_hash_lookup = (bool) tmp;
 
   /* initialize xasl status */
   xasl->status = XASL_BUILD;
@@ -5858,7 +5855,7 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
       XASL_NODE *subquery = alsm_eval_term->elemset->xasl;
       HASH_LOOKUP_INFO *info = subquery->hash_lookup_info;
 
-      if ((info == NULL || info->term == NULL) && !subquery->no_hash_lookup)
+      if ((info == NULL || info->term == NULL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP))
 	{
 	  if (stx_register_hash_lookup (thread_p, xasl_unpack_info, alsm_eval_term) != NO_ERROR)
 	    {
@@ -5867,14 +5864,14 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
 	}
       else
 	{
-	  /* a second term reads the list (or no_hash_lookup is set already): a PX scan worker would read the
+	  /* a second term reads the list (or NO_HASH_LOOKUP is set already): a PX scan worker would read the
 	   * leader's list through one term only (hash_lookup_bind_clone), so the terms read the list as they did before
 	   * the hash */
 	  if (info != NULL)
 	    {
 	      info->term = NULL;
 	    }
-	  subquery->no_hash_lookup = true;
+	  XASL_SET_FLAG (subquery, XASL_NO_HASH_LOOKUP);
 	}
     }
 

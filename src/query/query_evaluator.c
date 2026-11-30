@@ -1140,7 +1140,7 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
   assert (subquery != NULL);
   assert (list_id != NULL);
 
-  return XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL) && !subquery->no_hash_lookup
+  return XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP)
     && list_id->type_list.type_cnt == 1;
 }
 

@@ -626,19 +626,20 @@ struct cte_proc_node
 #define XASL_PASS_THROUGH_WRAPPER	(0x1 << 29)	/* this proc takes over the list file its list scan would read, built by its last aptr (a hash join), as its own result when the join wrote this proc's out list (has_pass_through) */
 #define XASL_OUTPUT_READS_SCAN		(0x1 << 30)	/* a BUILDVALUE whose output reads a column of its scans (pt_buildvalue_output_reads_scan ()) */
 #define XASL_NO_ROW_BATCH		(0x1u << 31)	/* the block evaluates an expression whose value changes from row to row (pt_is_result_reuse_safe ()): its scans hold no rows to join later */
+#define XASL_NO_HASH_LOOKUP		((INT64) 1 << 32)	/* IN lookups read this subquery's list without a hash */
 
-#define XASL_IS_FLAGED(x, f)        (((x)->flag & (int) (f)) != 0)
-#define XASL_IS_NL_SEMI_OR_ANTI(x)  (((x)->flag & (int) (XASL_NL_SEMIJOIN | XASL_NL_ANTIJOIN)) != 0)
+#define XASL_IS_FLAGED(x, f)        (((x)->flag & (INT64) (f)) != 0)
+#define XASL_IS_NL_SEMI_OR_ANTI(x)  (((x)->flag & (INT64) (XASL_NL_SEMIJOIN | XASL_NL_ANTIJOIN)) != 0)
 /* driven per outer row instead of by the scan block iterator: a NL semi/anti inner and every scan proc after it */
-#define XASL_IS_PER_OUTER_ROW(x)    (((x)->flag & (int) (XASL_NL_SEMIJOIN | XASL_NL_ANTIJOIN | XASL_NL_FOLLOWING_JOIN)) != 0)
+#define XASL_IS_PER_OUTER_ROW(x)    (((x)->flag & (INT64) (XASL_NL_SEMIJOIN | XASL_NL_ANTIJOIN | XASL_NL_FOLLOWING_JOIN)) != 0)
 #define IS_DBLINK_CURSOR_REWIND_XASL(x)     XASL_IS_FLAGED ((x), XASL_DBLINK_CURSOR_REWIND)
 #define IS_CORR_DBLINK_XASL(x)		XASL_IS_FLAGED ((x), XASL_CORR_DBLINK)
-#define XASL_SET_FLAG(x, f)         (x)->flag |= (int) (f)
+#define XASL_SET_FLAG(x, f)         (x)->flag |= (INT64) (f)
 
 /* qfile_open_list () backward-scan flag: set for the top-most XASL's result or a MERGELIST_PROC child list. */
 #define XASL_LIST_BACKWARD_FLAG(x) \
   ((XASL_IS_FLAGED ((x), XASL_TOP_MOST_XASL) || XASL_IS_FLAGED ((x), XASL_LIST_BACKWARD)) ? QFILE_FLAG_BACKWARD : 0)
-#define XASL_CLEAR_FLAG(x, f)       (x)->flag &= (int) ~(f)
+#define XASL_CLEAR_FLAG(x, f)       (x)->flag &= ~(INT64) (f)
 
 #define EXECUTE_REGU_VARIABLE_XASL(thread_p, r, v) \
   do \
@@ -1361,7 +1362,7 @@ struct xasl_node
   XASL_NODE_HEADER header;	/* XASL header */
   XASL_NODE *next;		/* next XASL block */
   PROC_TYPE type;		/* XASL type */
-  int flag;			/* flags */
+  INT64 flag;			/* flags */
   QFILE_LIST_ID *list_id;	/* list file identifier */
   SORT_LIST *after_iscan_list;	/* sorting fields */
   SORT_LIST *orderby_list;	/* sorting fields */
@@ -1462,7 +1463,6 @@ struct xasl_node
   const char *query_alias;
   int dbval_cnt;		/* number of host variables in this XASL */
   bool iscan_oid_order;
-  bool no_hash_lookup;		/* IN lookups read this subquery's list without a hash */
 
   SQ_CACHE *sq_cache;
   /* an NL inner's memoize key: the slots of the outer scans' columns its terms read, chosen at XASL generation;

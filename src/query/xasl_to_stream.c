@@ -3053,11 +3053,10 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
   ((XASL_NODE *) xasl)->header.id = xts_id_serial++;
   ptr = xts_process_xasl_header (ptr, xasl->header);
 
+  /* right after the header, 8 bytes aligned: or_pack_int64 () pads nothing */
+  ptr = or_pack_int64 (ptr, xasl->flag);
+
   ptr = or_pack_int (ptr, xasl->type);
-
-  ptr = or_pack_int (ptr, xasl->flag);
-
-  ptr = or_pack_int (ptr, (int) xasl->no_hash_lookup);
 
   if (xasl->list_id == NULL)
     {
@@ -6592,9 +6591,8 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
   ACCESS_SPEC_TYPE *access_spec = NULL;
 
   size += (XASL_NODE_HEADER_SIZE	/* header */
+	   + OR_INT64_SIZE	/* flag */
 	   + OR_INT_SIZE	/* type */
-	   + OR_INT_SIZE	/* flag */
-	   + OR_INT_SIZE	/* no_hash_lookup */
 	   + PTR_SIZE		/* list_id */
 	   + PTR_SIZE		/* after_iscan_list */
 	   + PTR_SIZE		/* orderby_list */
