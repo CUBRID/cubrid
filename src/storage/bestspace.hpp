@@ -462,7 +462,7 @@ namespace cubstorage
 	std::atomic<std::uint64_t> miss_feedback;	// the tier's feedback count when a round ended with no fit
 	std::atomic<std::uint16_t> miss_size;		// that round's largest request (the maximum value: none)
       };
-      tier_round m_tier_rounds[bestspace_map::CODE_MAX_TIER];	// by code; the top tier is claimed by claim ()
+      tier_round m_tier_rounds[bestspace_map::CODE_MAX_TIER + 1];	// by code
 
       // after a refill claimed pages of the request's own tier: the round of the tier ends where the claims went round
       void end_tier_claim (std::uint8_t code, std::uint16_t needed_size, std::uint64_t feedback, bool found,

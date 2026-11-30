@@ -1204,12 +1204,16 @@ namespace cubstorage
       }
 
     // claim pages of a higher tier, whose lower bound fits the request; a page of the same tier may not fit and is left
-    // for smaller requests. A request in the top tier claims its own tier. Without a page of a higher tier, claim pages
-    // of the request's own tier: the checks below measure them, and the next such claim moves past the ones taken
+    // for smaller requests. Without a page of a higher tier, and always for a request in the top tier, claim pages of
+    // the request's own tier: the checks below measure them, and the next such claim moves past the ones taken. A
+    // claim () of the top tier would hand out the same pages that do not fit at every refill
     min_code = code_of (needed_size);
-    num_claimed = map->claim (min_code < bestspace_map::CODE_MAX_TIER ? min_code + 1 : bestspace_map::CODE_MAX_TIER,
-			      picked, ALLOC_BATCH_SIZE);
-    if (num_claimed == 0 && min_code != bestspace_map::CODE_NONE && min_code < bestspace_map::CODE_MAX_TIER)
+    num_claimed = 0;
+    if (min_code < bestspace_map::CODE_MAX_TIER)
+      {
+	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE);
+      }
+    if (num_claimed == 0 && min_code != bestspace_map::CODE_NONE)
       {
 	tier_round &round = m_parent.m_tier_rounds[min_code];
 
