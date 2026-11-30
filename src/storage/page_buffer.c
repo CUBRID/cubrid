@@ -3650,8 +3650,8 @@ retry:
   if (pgbuf_bcb_is_flushing (bufptr))
     {
       /* flush in progress: its write must finish before the sector is unreserved. wait for the flusher (the
-       * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). */
-      set_waiter_exists (&bufptr->atomic_latch, true);
+       * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). a flush waiter does not
+       * set waiter_exists; the flag is only for latch waiters (see pgbuf_block_bcb). */
       if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false) != NO_ERROR)
 	{
 	  /* interrupted. not propagated: the destroy cannot be cancelled, so wait again. clear the error so that it does
