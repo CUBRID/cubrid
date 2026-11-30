@@ -177,13 +177,9 @@ unloaddb (UTIL_FUNCTION_ARG * arg)
     }
 
   /* the upper bound of the read-ahead distance the server tunes while it reads a class in file order; not given,
-   * the largest */
+   * the largest (the default of util_admin.c) */
   g_read_ahead_sectors = utility_get_option_int_value (arg_map, UNLOAD_READ_AHEAD_SECTORS_S);
-  if (g_read_ahead_sectors == -1)
-    {
-      g_read_ahead_sectors = LC_FETCH_READ_AHEAD_MAX_SECTORS;
-    }
-  else if (g_read_ahead_sectors < 0 || g_read_ahead_sectors > LC_FETCH_READ_AHEAD_MAX_SECTORS)
+  if (g_read_ahead_sectors < 0 || g_read_ahead_sectors > LC_FETCH_READ_AHEAD_MAX_SECTORS)
     {
       fprintf (stderr, "\nThe number of '--%s' option ranges from 0 to %d.\n", UNLOAD_READ_AHEAD_SECTORS_L,
 	       LC_FETCH_READ_AHEAD_MAX_SECTORS);
