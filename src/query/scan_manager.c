@@ -4653,6 +4653,9 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       // todo: what else to add here?
       break;
 
+    case S_HASH_PROBE_SCAN:
+      break;
+
     case S_METHOD_SCAN:
     case S_DBLINK_SCAN:
       break;
@@ -4855,6 +4858,7 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
     case S_CLASS_ATTR_SCAN:
     case S_SET_SCAN:
     case S_JSON_TABLE_SCAN:
+    case S_HASH_PROBE_SCAN:
       s_id->position = S_BEFORE;
       break;
 
@@ -5010,6 +5014,13 @@ scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
     case S_JSON_TABLE_SCAN:
     case S_VALUES_SCAN:
       return (s_id->position == S_BEFORE) ? S_SUCCESS : S_END;
+    case S_HASH_PROBE_SCAN:
+      if (s_id->position == S_BEFORE)
+	{
+	  s_id->position = S_ON;
+	  return S_SUCCESS;
+	}
+      return S_END;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return S_ERROR;
@@ -5150,6 +5161,9 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
     case S_JSON_TABLE_SCAN:
       jtidp = &scan_id->s.jtid;
       jtidp->end (thread_p);
+      break;
+
+    case S_HASH_PROBE_SCAN:
       break;
 
     case S_METHOD_SCAN:
@@ -5405,6 +5419,7 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       break;
 
     case S_JSON_TABLE_SCAN:
+    case S_HASH_PROBE_SCAN:
       break;
 
     default:
@@ -5706,6 +5721,11 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
     case S_JSON_TABLE_SCAN:
       status = scan_next_json_table_scan (thread_p, scan_id);
+      break;
+
+    case S_HASH_PROBE_SCAN:
+      assert (false);
+      status = S_END;
       break;
 
     case S_METHOD_SCAN:
@@ -9728,15 +9748,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   in.pred_expr = hsidp->scan_pred.pred_expr;
   in.vd = vd;
   in.is_peeking = true;		/* the batch holds the page: its records are peeked whatever the scan's own mode */
-  if (xasl != NULL && xasl->rtf != NULL)
-    {
-      /* the filter outlives the plan: it is released once the block's scans are closed (hjoin_rtf_release ()),
-       * the plan with the scan (scan_end_scan ()) */
-      in.rtf = xasl->rtf;
-      in.rtf_val = xasl->rtf_val;
-      in.rtf_is_date = hjoin_rtf_is_date (xasl->rtf);
-      in.rtf_contains = hjoin_rtf_contains_n;
-    }
+  /* Runtime filter pushdown into expr_batch is wired in Slice 3. */
 
   if (keep != NULL && keep->plan != NULL)
     {

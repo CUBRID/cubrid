@@ -121,14 +121,6 @@ namespace parallel_scan
       {
 	return err_code;
       }
-    /* a hash join's runtime filter on this scan (hjoin_rtf_build ()): the leader's, on the clone's value cell */
-    hjoin_rtf_bind_clone (m_xasl, m_orig_xasl);
-    if (m_xasl->rtf != nullptr)
-      {
-	/* trace: this worker's scan consults the filter (row_body (), or the page batch's leaf); merged into the
-	 * leader's node with the counters (hjoin_rtf_unbind_clone ()) */
-	m_xasl->rtf_applied = true;
-      }
 
     /* inject precomputed scalar values into the clone so predicate eval reads them instead of re-executing per worker; precomp_owner_regu aliases the clone's predicate operand (serialization preserves source-pointer aliasing); aptr_list only (correlated dptr_list never injected); one back-pointer serves all operands (same single_tuple->valp->val slot) via slot write + status=XASL_SUCCESS. */
     for (xasl_node *cnode = m_xasl; cnode != nullptr; cnode = cnode->scan_ptr)
@@ -667,14 +659,6 @@ namespace parallel_scan
       }
 
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
-    /* the leader's runtime filter bound in initialize () is the leader's to free: drop the alias before the clone
-     * is cleared and retired to the pool (hjoin_rtf_bind_clone ()), and hand the rows this worker counted on the
-     * clone to the leader's node -- the one the clone was bound from.  A clone_xasl () that failed left no clone (the
-     * release below says so too): nothing was bound */
-    if (m_xasl != nullptr)
-      {
-	hjoin_rtf_unbind_clone (m_xasl, m_orig_xasl);
-      }
     if (!m_uses_xasl_clone)
       {
 	/* A worker XASL that is not a cached clone is freed right below, so its compiled expression
@@ -922,17 +906,6 @@ namespace parallel_scan
 		    rc = expr_chunk_push (&thread_ref, &eval_node, hsidp->batch_plan, hsidp->batch);
 		    if (rc == NO_ERROR)
 		      {
-			/* the runtime filter leaf's rows (0 without one), on this worker's clone */
-			INT64 rtf_rows_before = m_xasl->rtf_rows;
-
-			m_xasl->rtf_rows += hsidp->batch->rtf_rows;
-			m_xasl->rtf_dropped += hsidp->batch->rtf_dropped;
-			if (rtf_rows_before < HJOIN_RTF_PROBE_SAMPLE && m_xasl->rtf_rows >= HJOIN_RTF_PROBE_SAMPLE
-			    && hjoin_rtf_sample (m_xasl))
-			  {
-			    /* the chunk completed the sample and the filter drops too few rows: its term leaves the plan */
-			    expr_batch_plan_rtf_off (hsidp->batch_plan);
-			  }
 			if (on_trace)
 			  {
 			    m_scan_id->scan_stats.read_rows += hsidp->batch->n_rows;
@@ -1052,25 +1025,6 @@ namespace parallel_scan
   {
     DB_LOGICAL ev_res;
     result_handler<result_type> *result_handler_p = m_result_handler;
-
-    if (m_xasl->rtf != nullptr)
-      {
-	/* a hash join's runtime filter: no build row has this key (qexec_intprt_fnc () drops it the same way);
-	 * counted on the clone, merged into the leader's node by finalize () */
-	bool pass = hjoin_rtf_pass (m_xasl->rtf, m_xasl->rtf_val);
-
-	m_xasl->rtf_rows++;
-	m_xasl->rtf_dropped += pass ? 0 : 1;
-	if (m_xasl->rtf_rows == HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_sample (m_xasl) && m_scan_id->type == S_HEAP_SCAN)
-	  {
-	    /* the sample complete and the filter drops too few rows: off this clone, and off its heap scan's plan */
-	    expr_batch_plan_rtf_off (m_scan_id->s.hsid.batch_plan);
-	  }
-	if (!pass)
-	  {
-	    return S_SUCCESS;
-	  }
-      }
 
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {

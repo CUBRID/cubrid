@@ -87,7 +87,7 @@ regu_xasl_proc_init (xasl_node &node, PROC_TYPE type)
     case MERGELIST_PROC:
       break;
 
-    case HASHJOIN_PROC:
+    case HASHBUILD_PROC:
       break;
 
     case SCAN_PROC:
@@ -204,6 +204,15 @@ regu_spec_target_init (access_spec_node &spec, TARGET_TYPE type)
       ACCESS_SPEC_JSON_TABLE_M_NODE_COUNT (&spec) = 0;
       break;
     case TARGET_DBLINK:
+      break;
+    case TARGET_HASH_PROBE:
+      spec.s.hash_probe_node.build_xasl = NULL;
+      spec.s.hash_probe_node.join_type = NO_JOIN;
+      spec.s.hash_probe_node.swapped = false;
+      spec.s.hash_probe_node.key_cnt = 0;
+      spec.s.hash_probe_node.probe_key_list = NULL;
+      spec.s.hash_probe_node.build_val_cnt = 0;
+      spec.s.hash_probe_node.build_val_pos = NULL;
       break;
     default:
       // do nothing

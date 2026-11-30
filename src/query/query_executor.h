@@ -196,6 +196,8 @@ extern SCAN_CODE qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, xasl_
 extern void qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, xasl_node * xasl);
 extern bool qexec_nl_batch_flush_worker (xasl_node * xasl);
 extern int qexec_execute_dptr_list (THREAD_ENTRY * thread_p, xasl_node * dptr_list, xasl_state * xstate, bool truncate);
+extern int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
+				    SCAN_OPERATION_TYPE scan_operation_type);
 extern void qexec_clear_scan_all_lists (THREAD_ENTRY * thread_p, xasl_node * xasl_list);
 extern int qexec_alloc_agg_hash_context_buildlist_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl,
 							XASL_STATE * xasl_state, bool not_use_membuf);

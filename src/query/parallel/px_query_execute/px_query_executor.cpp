@@ -328,14 +328,16 @@ extern "C" {
     {
       int estimated_jobs_local = 0;
       if (!XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
-	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == HASHJOIN_PROC || xasl_p->type == MERGELIST_PROC))
+	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == MERGELIST_PROC || xasl_p->type == HASHBUILD_PROC))
 	{
 	  for (xasl_node *xptr = xasl_p; xptr != NULL; xptr = xptr->scan_ptr)
 	    {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
-		  /* SP/method-containing subqueries and CTEs run inline, not as px jobs */
-		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC)
+		  /* SP/method-containing subqueries, CTEs, and HASHBUILD_PROC run inline on the main thread
+		   * (px_query_task.cpp:158-229 preserves only xasl->list_id and destroys build_state on clear). */
+		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC
+		      && aptr->type != HASHBUILD_PROC)
 		    {
 		      estimated_jobs_local++;
 		    }
@@ -354,7 +356,7 @@ extern "C" {
 						parallelism, estimated_jobs, &on_trace, &executor_p, xasl_state] (xasl_node *xasl_p) -> bool
     {
       if (xasl_p->px_executor == NULL && !XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
-	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == HASHJOIN_PROC || xasl_p->type == MERGELIST_PROC))
+	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == MERGELIST_PROC || xasl_p->type == HASHBUILD_PROC))
 	{
 	  int aptr_cnts = 0;
 	  for (xasl_node *xptr = xasl_p; xptr != NULL; xptr = xptr->scan_ptr)
@@ -362,7 +364,8 @@ extern "C" {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
 		  if (!XASL_IS_FLAGED (aptr, XASL_LINK_TO_REGU_VARIABLE)
-		      && !XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC)
+		      && !XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC
+		      && aptr->type != HASHBUILD_PROC)
 		    {
 		      aptr_cnts++;
 		      if (aptr_cnts > 1)

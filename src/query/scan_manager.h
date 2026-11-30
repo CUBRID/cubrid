@@ -100,7 +100,8 @@ typedef enum
   S_HEAP_PAGE_SCAN,		/* scans heap pages and queries for page information */
   S_INDX_KEY_INFO_SCAN,		/* scans b-tree and queries for key info */
   S_INDX_NODE_INFO_SCAN,	/* scans b-tree nodes for info */
-  S_DBLINK_SCAN			/* scans dblink */
+  S_DBLINK_SCAN,		/* scans dblink */
+  S_HASH_PROBE_SCAN		/* streaming hash join probe stage */
 } SCAN_TYPE;
 
 typedef struct dblink_scan_id DBLINK_SCAN_ID;

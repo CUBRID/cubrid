@@ -645,6 +645,12 @@ namespace parallel_scan
       {
 	temp |= check<false> (arg->s.json_table_node.m_json_reguvar) | check<false> (arg->where_pred);
       }
+    else if (arg->type == TARGET_HASH_PROBE)
+      {
+	/* Parallel streaming hash probe is enabled in Slice 4. */
+	set_flag (result, CANNOT_RUN_IN_WORKER);
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
     if (is_flag_set (temp, CANNOT_RUN_IN_WORKER))
       {
 	set_flag (result, CANNOT_RUN_IN_WORKER);
@@ -904,11 +910,7 @@ namespace parallel_scan
 	    flags |= check<false> (aggp);
 	  }
 	break;
-      case HASHJOIN_PROC:
-	flags |= check<false> (arg->proc.hashjoin.outer.regu_list_pred);
-	flags |= check<false> (arg->proc.hashjoin.inner.regu_list_pred);
-	safe = safe && dptr_subtree_worker_safe_impl (arg->proc.hashjoin.outer.xasl, false, cache)
-	       && dptr_subtree_worker_safe_impl (arg->proc.hashjoin.inner.xasl, false, cache);
+      case HASHBUILD_PROC:
 	break;
       case UNION_PROC:
       case DIFFERENCE_PROC:
@@ -1007,12 +1009,12 @@ namespace parallel_scan
       case MERGE_PROC:
 	set_flag (result, CANNOT_PARALLEL_SCAN);
 	break;
-      case HASHJOIN_PROC:
       case UNION_PROC:
       case DIFFERENCE_PROC:
       case INTERSECTION_PROC:
       case INSERT_PROC:
 	break;
+      case HASHBUILD_PROC:
       case MERGELIST_PROC:
 	set_flag (result, CANNOT_PARALLEL_SCAN);
 	break;
@@ -1196,11 +1198,14 @@ namespace parallel_scan
 	break;
       case BUILDLIST_PROC:
       case BUILDVALUE_PROC:
-      case HASHJOIN_PROC:
       case UNION_PROC:
       case DIFFERENCE_PROC:
       case INTERSECTION_PROC:
       case INSERT_PROC:
+	break;
+      case HASHBUILD_PROC:
+	/* Parallel 2-wave radix build is enabled in Slice 4; recurse children safely. */
+	set_flag (result, CANNOT_PARALLEL_SCAN);
 	break;
       case OBJFETCH_PROC:
       case UPDATE_PROC:

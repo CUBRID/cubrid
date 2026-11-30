@@ -796,8 +796,6 @@ static int qexec_evaluate_row_default_exprs (THREAD_ENTRY * thread_p, INSERT_PRO
 					     HEAP_CACHE_ATTRINFO * attr_info, XASL_STATE * xasl_state);
 static int qexec_execute_merge (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_execute_build_indexes (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
-static int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-				    SCAN_OPERATION_TYPE scan_operation_type);
 static int qexec_execute_increment (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid,
 				    const HFID * class_hfid, ATTR_ID attrid, int n_increment, int pruning_type);
 static int qexec_execute_selupd_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
@@ -1093,10 +1091,6 @@ static int qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STA
 static int qexec_get_attr_default (THREAD_ENTRY * thread_p, OR_ATTRIBUTE * attr, DB_VALUE * default_val);
 static int qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static void qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_list);
-
-#if !defined (NDEBUG)
-static void qexec_verify_pass_through_wrapper (XASL_NODE * xasl);
-#endif /* !NDEBUG */
 
 /*
  * Utility routines
@@ -1519,6 +1513,11 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 #endif /* defined (ENABLE_COMPOSITE_LOCK) */
     }
 
+  if (xasl->type == HASHBUILD_PROC)
+    {
+      return hjoin_build_insert_row (thread_p, xasl, &xasl_state->vd);
+    }
+
   if (xasl->type == BUILDLIST_PROC || xasl->type == BUILD_SCHEMA_PROC)
     {
       if (xasl->selected_upd_list != NULL && xasl->list_id->tuple_cnt > 0)
@@ -1606,11 +1605,6 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
-	      if (xasl->hj_prehash != NULL)
-		{
-		  /* the key hash of the tuple, for the hash join that builds from this list */
-		  hjoin_prehash_append (thread_p, xasl);
-		}
 	    }
 	  break;
 
@@ -1648,11 +1642,6 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	  if (!spilled && (qfile_add_tuple_to_list (thread_p, xasl->list_id, tplrec->tpl) != NO_ERROR))
 	    {
 	      GOTO_EXIT_ON_ERROR;
-	    }
-	  if (xasl->hj_prehash != NULL)
-	    {
-	      /* a tuple written without its hash: the hash join reads this list's keys */
-	      hjoin_prehash_drop (xasl);
 	    }
 	  break;
 
@@ -2576,6 +2565,8 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	  break;
 	case S_DBLINK_SCAN:
 	  break;
+	case S_HASH_PROBE_SCAN:
+	  break;
 	}
       if (p->s_id.val_list)
 	{
@@ -2674,6 +2665,12 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	case TARGET_REGUVAL_LIST:
 	  break;
 	case TARGET_DBLINK:
+	  break;
+	case TARGET_HASH_PROBE:
+	  hjoin_probe_clear (thread_p, xasl_p);
+	  pg_cnt +=
+	    qexec_clear_regu_list (thread_p, xasl_p, p->s.hash_probe_node.probe_key_list, is_final,
+				   for_parallel_aptr);
 	  break;
 	}
     }
@@ -2835,13 +2832,9 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
       clear_memoize_storage (thread_p, xasl);
     }
   qexec_nl_batch_free (thread_p, xasl);
-  if (xasl->type == HASHJOIN_PROC)
+  if (xasl->type == HASHBUILD_PROC)
     {
-      /* the runtime filter and the build input's hashes, when the join did not run to release them.  Both are in
-       * the private heap of the thread that executed the block, which is the one clearing it: the leader here, a
-       * parallel aptr task in qexec_clear_xasl_for_parallel_aptr (), which releases them the same way */
-      hjoin_rtf_release (thread_p, xasl);
-      hjoin_prehash_release (thread_p, &xasl->proc.hashjoin.prehash);
+      hjoin_build_clear (thread_p, xasl);
     }
   xasl->executed_parallelism = 0;
 
@@ -3222,14 +3215,8 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 	}
       break;
 
-    case HASHJOIN_PROC:
-      pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->proc.hashjoin.outer.regu_list_pred, is_final, false);
-      pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->proc.hashjoin.inner.regu_list_pred, is_final, false);
-
-      if (xasl->proc.hashjoin.stats_group.context_stats != NULL)
-	{
-	  free_and_init (xasl->proc.hashjoin.stats_group.context_stats);
-	}
+    case HASHBUILD_PROC:
+      hjoin_build_clear (thread_p, xasl);
       break;
 
     default:
@@ -3387,12 +3374,9 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
   query_save_state = xasl->query_in_progress;
 
   xasl->query_in_progress = true;
-  if (xasl->type == HASHJOIN_PROC)
+  if (xasl->type == HASHBUILD_PROC)
     {
-      /* a hash join inside the block the task executed made its runtime filter and build hashes on this thread
-       * (qexec_execute_mainblock ()), in its private heap: released here, as qexec_clear_xasl () does */
-      hjoin_rtf_release (thread_p, xasl);
-      hjoin_prehash_release (thread_p, &xasl->proc.hashjoin.prehash);
+      hjoin_build_clear (thread_p, xasl);
     }
   qexec_clear_xasl_head (thread_p, xasl);
 
@@ -3825,9 +3809,8 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	}
       break;
 
-    case HASHJOIN_PROC:
-      pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->proc.hashjoin.outer.regu_list_pred, is_final, true);
-      pg_cnt += qexec_clear_regu_list (thread_p, xasl, xasl->proc.hashjoin.inner.regu_list_pred, is_final, true);
+    case HASHBUILD_PROC:
+      hjoin_build_clear (thread_p, xasl);
       break;
 
     default:
@@ -12410,6 +12393,16 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	break;
       }				/* case TARGET_DBLINK */
 
+    case TARGET_HASH_PROBE:
+      s_id->type = S_HASH_PROBE_SCAN;
+      s_id->status = S_OPENED;
+      s_id->position = S_BEFORE;
+      s_id->direction = S_FORWARD;
+      s_id->scan_op_type = scan_op_type;
+      s_id->val_list = val_list;
+      s_id->vd = vd;
+      break;
+
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       error_code = ER_QPROC_INVALID_XASLNODE;
@@ -12527,6 +12520,7 @@ qexec_close_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec)
 	  break;
 
 	case TARGET_DBLINK:
+	case TARGET_HASH_PROBE:
 	  break;
 	}
     }
@@ -13166,6 +13160,12 @@ qexec_open_row_partition (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 SCAN_CODE
 qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * inner)
 {
+  if (inner->spec_list != NULL && inner->spec_list->type == TARGET_HASH_PROBE)
+    {
+      hjoin_probe_reset_row (inner);
+      return S_SUCCESS;
+    }
+
   if (QEXEC_IS_DEFERRED_PARTITION_WALK (inner))
     {
       /* the partition is opened only if the memo does not answer the row: a hit costs no partition switch, and a
@@ -13517,7 +13517,14 @@ qexec_execute_scan_ptr (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL_STATE * 
     {
       for (xasl_node * xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr, ptr++)
 	{
-	  *ptr = ((XASL_SCAN_FUNC) qexec_execute_scan);
+	  if (xptr->spec_list != NULL && xptr->spec_list->type == TARGET_HASH_PROBE)
+	    {
+	      *ptr = (XASL_SCAN_FUNC) qexec_execute_hash_probe;
+	    }
+	  else
+	    {
+	      *ptr = ((XASL_SCAN_FUNC) qexec_execute_scan);
+	    }
 	}
       ptr = (XASL_SCAN_FNC_PTR) scan_func_ptr;
     }
@@ -13738,7 +13745,7 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
       return;
     }
   if (outer_is_root
-      && (outer->if_pred != NULL || outer->after_join_pred != NULL || outer->rtf != NULL
+      && (outer->if_pred != NULL || outer->after_join_pred != NULL || outer->rtf_list != NULL
 	  || outer->max_iterations != -1 || XASL_IS_FLAGED (outer, XASL_HAS_CONNECT_BY)
 	  || (outer->type != BUILDLIST_PROC && outer->type != BUILDVALUE_PROC)
 	  /* group by skip: the first scan marks the row that starts a key, for the join row that follows it */
@@ -18192,18 +18199,8 @@ qexec_batch_scan_chain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	      rc = expr_chunk_push (thread_p, chain, hsidp->batch_plan, hsidp->batch);
 	      if (rc == NO_ERROR)
 		{
-		  INT64 rtf_rows_before = xasl->rtf_rows;
-
 		  s_id->scan_stats.read_rows += hsidp->batch->n_rows;
 		  s_id->scan_stats.qualified_rows += hsidp->batch->n_sel;
-		  xasl->rtf_rows += hsidp->batch->rtf_rows;	/* the runtime filter leaf's, 0 without one */
-		  xasl->rtf_dropped += hsidp->batch->rtf_dropped;
-		  if (rtf_rows_before < HJOIN_RTF_PROBE_SAMPLE && xasl->rtf_rows >= HJOIN_RTF_PROBE_SAMPLE
-		      && hjoin_rtf_sample (xasl))
-		    {
-		      /* the chunk completed the sample and the filter drops too few rows: its term leaves the plan */
-		      expr_batch_plan_rtf_off (hsidp->batch_plan);
-		    }
 		}
 	      else if (rc == EXPR_BATCH_FALLBACK)
 		{
@@ -18238,22 +18235,6 @@ qexec_batch_scan_chain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
       scan_batch_page_rowmode (s_id, true, chunk_start);
       while ((ls_scan = scan_next_scan (thread_p, s_id)) == S_SUCCESS)
 	{
-	  if (xasl->rtf != NULL)
-	    {
-	      /* the runtime filter the batch leaf would have looked up: qexec_intprt_fnc ()'s check on this row */
-	      bool pass = hjoin_rtf_pass (xasl->rtf, xasl->rtf_val);
-
-	      xasl->rtf_rows++;
-	      xasl->rtf_dropped += pass ? 0 : 1;
-	      if (xasl->rtf_rows == HJOIN_RTF_PROBE_SAMPLE && hjoin_rtf_sample (xasl))
-		{
-		  expr_batch_plan_rtf_off (hsidp->batch_plan);
-		}
-	      if (!pass)
-		{
-		  continue;
-		}
-	    }
 	  if (qexec_end_one_iteration (thread_p, xasl, xasl_state, tplrec) != NO_ERROR)
 	    {
 	      scan_batch_page_rowmode (s_id, false, 0);
@@ -18418,13 +18399,6 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  recursive_iterations = 1;
 	}
 
-      if (xasl->rtf != NULL)
-	{
-	  /* trace: the scan opens with the join's runtime filter on this node -- the row loop below or the page
-	   * batch's leaf consults it for every row (a target whose scans never open with it shows "not applied") */
-	  xasl->rtf_applied = true;
-	}
-
       /* a BUILDVALUE over one heap scan with nothing per row but the aggregates, or a BUILDLIST that
        * only projects, takes the scan a chunk at a time (expr_batch.h); the scan is started now, so
        * its plan can be built */
@@ -18543,29 +18517,6 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  /* set scan item as qualified */
 	  qualified = true;
 	  scan_ptr_qualified = false;
-
-	  if (xasl->rtf != NULL && xasl->curr_spec->s_id.type != S_PARALLEL_HEAP_SCAN
-	      && xasl->curr_spec->s_id.type != S_PARALLEL_INDEX_SCAN
-	      && xasl->curr_spec->s_id.type != S_PARALLEL_LIST_SCAN)
-	    {
-	      /* a hash join's runtime filter: no build row has this key, so nothing below it can join.  A parallel
-	       * scan's rows were looked up by its workers already (px_scan_task.cpp row_body ()), which dropped the
-	       * failing ones and counted every row on their clones: looking them up here again would count the kept
-	       * rows twice */
-	      bool pass = hjoin_rtf_pass (xasl->rtf, xasl->rtf_val);
-
-	      xasl->rtf_rows++;
-	      xasl->rtf_dropped += pass ? 0 : 1;
-	      if (xasl->rtf_rows == HJOIN_RTF_PROBE_SAMPLE)
-		{
-		  /* the sample complete: a filter that drops fewer than one row in eight leaves this node */
-		  (void) hjoin_rtf_sample (xasl);
-		}
-	      if (!pass)
-		{
-		  continue;
-		}
-	    }
 
 	  if (xasl->bptr_list)
 	    {
@@ -23838,7 +23789,7 @@ exit_on_error:
  * The objects to be fetched are indicated by object identifiers
  * already set in the procedure block head node.
  */
-static int
+int
 qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 			 SCAN_OPERATION_TYPE scan_operation_type)
 {
@@ -25113,8 +25064,14 @@ qexec_start_mainblock_iterations (THREAD_ENTRY * thread_p, xasl_node * xasl, xas
 	break;
       }
 
+    case HASHBUILD_PROC:
+      if (hjoin_build_start (thread_p, xasl, xasl_state->query_id, &xasl_state->vd) != NO_ERROR)
+	{
+	  GOTO_EXIT_ON_ERROR;
+	}
+      break;
+
     case MERGELIST_PROC:
-    case HASHJOIN_PROC:
     case UNION_PROC:
     case DIFFERENCE_PROC:
     case INTERSECTION_PROC:	/* start SET block iterations */
@@ -25541,9 +25498,8 @@ qexec_end_mainblock_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
       perfmon_inc_stat (thread_p, PSTAT_QM_NUM_MJOINS);
       break;
 
-    case HASHJOIN_PROC:
-      hjoin_rtf_release (thread_p, xasl);	/* both inputs are lists now */
-      if (qexec_hash_join (thread_p, xasl, xasl_state->query_id, &xasl_state->vd) != NO_ERROR)
+    case HASHBUILD_PROC:
+      if (hjoin_build_end (thread_p, xasl) != NO_ERROR)
 	{
 	  GOTO_EXIT_ON_ERROR;
 	}
@@ -25662,13 +25618,16 @@ qexec_clear_mainblock_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	}
       break;
 
+    case HASHBUILD_PROC:
+      hjoin_build_clear (thread_p, xasl);
+      break;
+
     case UNION_PROC:
     case DIFFERENCE_PROC:
     case INTERSECTION_PROC:
     case OBJFETCH_PROC:
     case SCAN_PROC:
     case MERGELIST_PROC:
-    case HASHJOIN_PROC:
     case UPDATE_PROC:
     case DELETE_PROC:
     case INSERT_PROC:
@@ -26271,13 +26230,6 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	  GOTO_EXIT_ON_ERROR;
 	}
 
-      if (XASL_IS_FLAGED (xasl, XASL_PASS_THROUGH_WRAPPER) && XASL_LIST_BACKWARD_FLAG (xasl) != 0)
-	{
-	  /* the list file this node's scan would read becomes its result and must scroll like the list file it would
-	   * write. Set before the aptrs below open it. */
-	  XASL_SET_FLAG (xasl->spec_list->s.list_node.xasl_node, XASL_LIST_BACKWARD);
-	}
-
 #if SERVER_MODE && !WINDOWS
       if (xasl->px_executor != nullptr && qexec_execute_ctes_first (thread_p, xasl, xasl_state) != NO_ERROR)
 	{
@@ -26298,58 +26250,6 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 
 	      outer_xasl = xptr->proc.mergelist.outer_xasl;
 	      inner_xasl = xptr->proc.mergelist.inner_xasl;
-	    }
-	  else if (xptr->type == HASHJOIN_PROC)
-	    {
-	      merge_infop = &(xptr->proc.hashjoin.merge_info);
-
-	      outer_xasl = xptr->proc.hashjoin.outer.xasl;
-	      inner_xasl = xptr->proc.hashjoin.inner.xasl;
-	    }
-	  else
-	    {
-	      /* nothing to do */
-	    }
-
-	  if (xptr->type == HASHJOIN_PROC)
-	    {
-	      /* no filter until this execution builds one: a cached plan's join keeps the last execution's count, and
-	       * a block with a px executor below never looks for a filter (stx_build_hashjoin_proc ()) */
-	      xptr->proc.hashjoin.rtf_keys = -1;
-	    }
-	  if (xptr->type == HASHJOIN_PROC && !xasl->px_executor)
-	    {
-	      /* runtime filter: the input expected smaller runs now, and its keys filter the other one's outermost
-	       * scan when it turned out small (hjoin_rtf_first_input ()); the loop below skips the one that ran.
-	       * hash_join_runtime_filter=no (hidden) leaves both inputs to the loop below, as without the filter;
-	       * the node's rtf_keys is cleared either way, since a cached plan keeps the last execution's */
-	      XASL_NODE *rtf_target = NULL;
-	      XASL_NODE *rtf_first = NULL;
-
-	      if (xptr == xasl)
-		{
-		  /* the join runs in this block's end (qexec_end_mainblock_iterations ()) on this thread, after its
-		   * inputs: the input it builds from takes its tuples' key hashes as it writes them, for the build */
-		  hjoin_prehash_arm (thread_p, xptr);
-		}
-
-	      if (prm_get_bool_value (PRM_ID_HASH_JOIN_RUNTIME_FILTER))
-		{
-		  rtf_first = hjoin_rtf_first_input (xptr, &rtf_target);
-		}
-	      else
-		{
-		  xptr->proc.hashjoin.rtf_keys = -1;
-		}
-	      if (rtf_first != NULL)
-		{
-		  if (qexec_execute_mainblock (thread_p, rtf_first, xasl_state, NULL) != NO_ERROR
-		      || hjoin_rtf_build (thread_p, xptr, rtf_first, rtf_target) != NO_ERROR)
-		    {
-		      qexec_failure_line (__LINE__, xasl_state);
-		      GOTO_EXIT_ON_ERROR;
-		    }
-		}
 	    }
 
 	  for (xptr2 = xptr->aptr_list; xptr2; xptr2 = xptr2->next)
@@ -26465,10 +26365,10 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			      xasl->executed_parallelism = 0;
 			    }
 			}
-		      /* a subquery flagged XASL_NO_PARALLEL_SUBQUERY on its own node contains an
-		       * SP/method call somewhere in its subtree: run it inline on the main thread
-		       * while unflagged siblings still go to px workers */
-		      if (xasl->px_executor && !XASL_IS_FLAGED (xptr2, XASL_NO_PARALLEL_SUBQUERY))
+		      /* SP/method-containing subqueries and HASHBUILD_PROC run inline on the main thread
+		       * while unflagged sibling aptrs still go to px workers (px_query_task.cpp:158-229). */
+		      if (xasl->px_executor && !XASL_IS_FLAGED (xptr2, XASL_NO_PARALLEL_SUBQUERY)
+			  && xptr2->type != HASHBUILD_PROC)
 			{
 			  if (!xasl->px_executor->add_job (thread_p, xptr2, xasl_state))
 			    {
@@ -26541,37 +26441,21 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
 #endif
 
-      /* only after run_jobs (): a parallel subquery executor may run the producer on a worker */
-      if (XASL_IS_FLAGED (xasl, XASL_PASS_THROUGH_WRAPPER))
+      if (hjoin_chain_has_hash_probe (xasl))
 	{
-	  XASL_NODE *producer = xasl->spec_list->s.list_node.xasl_node;
-
-#if !defined (NDEBUG)
-	  qexec_verify_pass_through_wrapper (xasl);
-#endif /* !NDEBUG */
-
-	  /* a join that left no list file, as on an empty input, and a join without has_pass_through, which wrote its
-	   * own columns: leave the result to the scan below */
-	  if (producer->list_id->type_list.type_cnt > 0 && producer->proc.hashjoin.has_pass_through)
+	  bool hj_empty_short_circuit = false;
+	  if (hjoin_prepare_chain_after_aptrs (thread_p, xasl, &hj_empty_short_circuit) != NO_ERROR)
 	    {
-	      qfile_destroy_list (thread_p, xasl->list_id);
-	      if (qfile_copy_list_id (xasl->list_id, producer->list_id, false, QFILE_MOVE_DEPENDENT) != NO_ERROR)
+	      if (tplrec.tpl)
 		{
-		  qexec_failure_line (__LINE__, xasl_state);
-		  GOTO_EXIT_ON_ERROR;
+		  db_private_free_and_init (thread_p, tplrec.tpl);
 		}
-	      qfile_clear_list_id (producer->list_id);
-
-	      /* the scan below never opens: make the trace show a list scan with the rows taken over */
-	      xasl->spec_list->s_id.type = S_LIST_SCAN;
-	      xasl->spec_list->s_id.scan_stats.read_rows = 0;
-	      xasl->spec_list->s_id.scan_stats.qualified_rows = xasl->list_id->tuple_cnt;
-
-	      perfmon_inc_stat (thread_p, PSTAT_QM_NUM_SELECTS);
-
-	      /* skip the main block iterations and their post processing and leave switch (xasl->type) for
-	       * if (xasl->is_single_tuple) and the cleanup */
-	      break;
+	      qexec_failure_line (__LINE__, xasl_state);
+	      GOTO_EXIT_ON_ERROR;
+	    }
+	  if (hj_empty_short_circuit)
+	    {
+	      scan_immediately_stop = true;
 	    }
 	}
 
@@ -26712,7 +26596,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	      /* no fixed scan if it was decided so during compilation */
 	      fixed_scan_xasl = NULL;
 	    }
-	  if (xasl->dptr_list != NULL)
+	  if (xasl->dptr_list != NULL || hjoin_chain_has_dptr_and_hash_probe (xasl))
 	    {
 	      /* correlated subquery found, no fixed is allowed */
 	      fixed_scan_xasl = NULL;
@@ -26830,6 +26714,14 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			      GOTO_EXIT_ON_ERROR;
 			    }
 
+			  if (specp->type == TARGET_HASH_PROBE
+			      && hjoin_probe_open (thread_p, xptr, xasl, xasl_state->query_id, &xasl_state->vd)
+			      != NO_ERROR)
+			    {
+			      qexec_clear_mainblock_iterations (thread_p, xasl);
+			      GOTO_EXIT_ON_ERROR;
+			    }
+
 			  if (p_class_instance_lock_info && specp->type == TARGET_CLASS
 			      && OID_EQ (&specp->s.cls_node.cls_oid, &p_class_instance_lock_info->class_oid)
 			      && mvcc_select_lock_needed)
@@ -26916,6 +26808,11 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		    {
 		      func_vector[level] = (XASL_SCAN_FUNC) qexec_intprt_fnc;
 		    }
+		  else if (xptr->spec_list != NULL && xptr->spec_list->type == TARGET_HASH_PROBE)
+		    {
+		      func_vector[level] = (XASL_SCAN_FUNC) qexec_execute_hash_probe;
+		      perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS);
+		    }
 		  else
 		    {
 		      func_vector[level] = (XASL_SCAN_FUNC) qexec_execute_scan;
@@ -26976,6 +26873,10 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  xptr->curr_spec->curent = NULL;
 		  xptr->curr_spec = NULL;
+		}
+	      if (xptr->spec_list != NULL && xptr->spec_list->type == TARGET_HASH_PROBE)
+		{
+		  hjoin_probe_clear (thread_p, xptr);
 		}
 	    }
 
@@ -32852,7 +32753,8 @@ qexec_covered_visit_scan (XASL_NODE * xasl, XASL_NODE * fixed_scan_xasl, bool mv
   if (inner == NULL || inner->scan_ptr != NULL || mvcc_select_lock_needed
       || (xasl->type != BUILDLIST_PROC && xasl->type != BUILDVALUE_PROC)
       || xasl->scan_op_type != S_SELECT || xasl->selected_upd_list != NULL
-      || xasl->instnum_val != NULL || xasl->instnum_pred != NULL || xasl->max_iterations != -1 || xasl->rtf != NULL
+      || xasl->instnum_val != NULL || xasl->instnum_pred != NULL || xasl->max_iterations != -1
+      || xasl->rtf_list != NULL
       || XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY | XASL_NEED_SINGLE_TUPLE_SCAN)
       || (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.gby_skip_state != NULL))
     {
@@ -41276,82 +41178,3 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
 
   return NO_ERROR;
 }
-
-#if !defined (NDEBUG)
-/*
- * qexec_verify_pass_through_wrapper () - verify that a pass-through wrapper leaves no work to the steps it skips
- *   return:
- *   xasl(in): an XASL_PASS_THROUGH_WRAPPER node
- */
-static void
-qexec_verify_pass_through_wrapper (XASL_NODE * xasl)
-{
-  XASL_NODE *last_aptr;
-
-  assert (xasl != NULL);
-
-  /* The shape the planner builds. */
-
-  /* the node: a BUILDLIST_PROC with the one list scan gen_hashjoin () built */
-  assert (xasl->type == BUILDLIST_PROC);
-  assert (xasl->spec_list != NULL);
-  assert (xasl->spec_list->next == NULL);
-
-  /* the producer: gen_hashjoin () appends it last with add_uncorrelated (), so it runs after the uncorrelated
-   * subqueries it reads */
-  for (last_aptr = xasl->aptr_list; last_aptr != NULL && last_aptr->next != NULL; last_aptr = last_aptr->next)
-    {
-      ;
-    }
-  assert (last_aptr == xasl->spec_list->s.list_node.xasl_node);
-
-  /* a producer kept for the next execution (XASL_ZERO_CORR_LEVEL, skipped by qexec_clear_head_lists ()) needs a wrapper
-   * that does not run again either, since a later execution would read the list file this execution took over */
-  assert (!XASL_IS_FLAGED (last_aptr, XASL_ZERO_CORR_LEVEL) || XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL));
-
-  /* the list file it takes over: no index scan order to record as the list's sort order */
-  assert (xasl->after_iscan_list == NULL);
-
-  /* The steps it skips, in execution order. */
-
-  /* before the scan: LIMIT. qexec_check_limit_clause () still runs, but the scan_immediately_stop it sets is read
-   * only by the scan the takeover skips */
-  assert (xasl->limit_offset == NULL);
-  assert (xasl->limit_row_count == NULL);
-
-  /* the scan: the filters of its list scan and a during-join predicate */
-  assert (xasl->spec_list->where_key == NULL);
-  assert (xasl->spec_list->where_pred == NULL);
-  assert (xasl->spec_list->where_range == NULL);
-  assert (xasl->during_join_pred == NULL);
-
-  /* each row, in qexec_intprt_fnc () order: object fetches, correlated subqueries, predicates, path fetches, nested
-   * scans and ROWNUM */
-  assert (xasl->bptr_list == NULL);
-  assert (xasl->dptr_list == NULL);
-  assert (xasl->after_join_pred == NULL);
-  assert (xasl->if_pred == NULL);
-  assert (xasl->fptr_list == NULL);
-  assert (xasl->scan_ptr == NULL);
-  assert (xasl->instnum_pred == NULL);
-
-  /* after the scan: CONNECT BY */
-  assert (xasl->connect_by_ptr == NULL);
-
-  /* after the scan: the click counter */
-  assert (xasl->selected_upd_list == NULL);
-
-  /* post processing: GROUP BY and aggregates */
-  assert (xasl->proc.buildlist.groupby_list == NULL);
-  assert (xasl->proc.buildlist.g_agg_list == NULL);
-
-  /* post processing: analytic functions */
-  assert (xasl->proc.buildlist.a_eval_list == NULL);
-
-  /* post processing: ORDER BY and DISTINCT */
-  assert (xasl->orderby_list == NULL);
-  assert (xasl->ordbynum_pred == NULL);
-  assert (xasl->orderby_limit == NULL);
-  assert (xasl->option != Q_DISTINCT);
-}
-#endif /* !NDEBUG */
