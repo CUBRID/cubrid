@@ -118,6 +118,9 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	  }
 	else if (scan_code != S_SUCCESS)
 	  {
+	    /* The referenced object does not exist. Clear the error that the read sets for a deleted object. */
+	    er_clear ();
+
 	    OID_SET_NULL (ref_oid);
 	    return_value = 1;
 	    break;
@@ -451,7 +454,9 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 			      if (object_processed < 0)
 				{
+				  /* the object is not updated; clear the error, or the next objects fail on it */
 				  (*failed_objects)++;
+				  er_clear ();
 				}
 			    }
 			  else

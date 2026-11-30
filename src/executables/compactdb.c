@@ -151,7 +151,8 @@ compactdb (UTIL_FUNCTION_ARG * arg)
   else
     {
       status = compactdb_start (verbose_flag, input_filename, tables, table_size - 1);
-      if (status != 0)
+      /* failed objects alone leave no error: compactdb_start () logs their count */
+      if (status != 0 && er_errid () != NO_ERROR)
 	{
 	  util_log_write_errstr ("%s\n", db_error_string (3));
 	}
@@ -258,6 +259,8 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
     {
       printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
 	      total_objects - failed_objects, total_objects);
+      util_log_write_errstr (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
+			     total_objects - failed_objects, total_objects);
       status = 1;
       /*
        * TODO Processing should not continue in this case as we cannot be sure
@@ -443,7 +446,7 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
 		    {
 		      if (process_object (thread_p, desc_obj, &obj->oid, verbose_flag) != NO_ERROR)
 			{
-			  /* The object is not updated. Clear the error, or desc_disk_to_obj () fails the next objects. */
+			  /* the object is not updated; clear the error, or desc_disk_to_obj () fails the next objects */
 			  failed_objects++;
 			  er_clear ();
 			}
