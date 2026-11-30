@@ -1829,8 +1829,9 @@
 
 #define ER_LOG_RESTORE_INCOMPLETE                   -1423
 #define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
+#define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
 
-#define ER_LAST_ERROR                               -1425
+#define ER_LAST_ERROR                               -1426
 
 /*
  * CAUTION!
