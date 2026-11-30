@@ -60,6 +60,13 @@ hjoin_mix64 (UINT32 h32)
   return z ^ (z >> 31);
 }
 
+static inline int
+hjoin_part_of_hash (UINT64 h64, int num_parts)
+{
+  /* Top bits are independent of low bucket bits and Bloom word/bit indices. */
+  return (int) ((h64 >> 48) & (UINT64) (num_parts - 1));
+}
+
 #if defined (SERVER_MODE) || defined (SA_MODE)
 
 /*
@@ -145,6 +152,10 @@ extern void hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl);
 /* Streaming probe next() state machine */
 extern SCAN_CODE qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, struct xasl_state *xasl_state,
 					   QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
+
+/* Synchronized Phase 2 EOF drain (called after driving scan closes cleanly) */
+extern int qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, struct xasl_state *xasl_state,
+					 QFILE_TUPLE_RECORD * tplrec);
 
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 

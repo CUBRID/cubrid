@@ -198,6 +198,14 @@ extern bool qexec_nl_batch_flush_worker (xasl_node * xasl);
 extern int qexec_execute_dptr_list (THREAD_ENTRY * thread_p, xasl_node * dptr_list, xasl_state * xstate, bool truncate);
 extern int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
 				    SCAN_OPERATION_TYPE scan_operation_type);
+extern DB_LOGICAL qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state);
+extern int qexec_end_one_iteration (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
+				    QFILE_TUPLE_RECORD * tplrec);
+extern SCAN_CODE qexec_execute_scan_public (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
+					    QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
+extern int qexec_reopen_scan_for_hash_phase2 (THREAD_ENTRY * thread_p, xasl_node * xasl, access_spec_node * spec,
+					      xasl_state * xasl_state);
+extern void qexec_close_scan_for_hash_phase2 (THREAD_ENTRY * thread_p, access_spec_node * spec);
 extern void qexec_clear_scan_all_lists (THREAD_ENTRY * thread_p, xasl_node * xasl_list);
 extern int qexec_alloc_agg_hash_context_buildlist_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl,
 							XASL_STATE * xasl_state, bool not_use_membuf);
@@ -208,6 +216,7 @@ extern int qexec_gby_skip_end_worker (THREAD_ENTRY * thread_p, xasl_node * xasl,
 				      INT64 * rows);
 extern int qexec_gby_skip_adopt_runs (THREAD_ENTRY * thread_p, xasl_node * xasl, QFILE_LIST_ID ** runs, int run_cnt,
 				      INT64 rows);
+extern bool qexec_gby_skip_is_stopped (const xasl_node * xasl);
 extern int qexec_hash_gby_agg_tuple_public (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL_STATE * xasl_state,
 					    QFILE_TUPLE_RECORD * tplrec, QFILE_TUPLE_DESCRIPTOR * tpldesc,
 					    QFILE_LIST_ID * groupby_list, bool * output_tuple);

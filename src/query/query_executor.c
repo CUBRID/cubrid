@@ -572,14 +572,11 @@ typedef enum analytic_stage ANALYTIC_STAGE;
 
 #define QEXEC_GET_BH_TOPN_TUPLE(heap, index) (*(TOPN_TUPLE **) BH_ELEMENT (heap, index))
 
-static DB_LOGICAL qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static int qexec_add_composite_lock (THREAD_ENTRY * thread_p, REGU_VARIABLE_LIST reg_var_list, XASL_STATE * xasl_state,
 				     LK_COMPOSITE_LOCK * composite_lock, int upd_del_cls_cnt, OID * default_cls_oid);
 static QPROC_TPLDESCR_STATUS qexec_generate_tuple_descriptor (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id,
 							      VALPTR_LIST * outptr_list, VAL_DESCR * vd);
 static int qexec_upddel_add_unique_oid_to_ehid (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
-static int qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-				    QFILE_TUPLE_RECORD * tplrec);
 static void qexec_failure_line (int line, XASL_STATE * xasl_state);
 static void qexec_reset_regu_variable (REGU_VARIABLE * var);
 static void qexec_reset_regu_variable_list (REGU_VARIABLE_LIST list);
@@ -1102,7 +1099,7 @@ static void qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TY
  *   xasl(in)   :
  *   xasl_state(in)     :
  */
-static DB_LOGICAL
+DB_LOGICAL
 qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   DB_LOGICAL ev_res;
@@ -1459,7 +1456,7 @@ exit_on_error:
  *
  * Note: Processing to be accomplished when a candidate row has been qualified.
  */
-static int
+int
 qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 			 QFILE_TUPLE_RECORD * tplrec)
 {
@@ -13532,6 +13529,42 @@ qexec_execute_scan_ptr (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL_STATE * 
   /* as in the function vector of qexec_execute_mainblock_internal (): a scan is run by its own entry, and is handed
    * the entry of the scan after it (qexec_execute_scan_outer_body () replaces the entry of a scan it settles) */
   return (*ptr[0]) (thread_p, xasl, xasl_state, NULL, ptr + 1);
+}
+
+SCAN_CODE
+qexec_execute_scan_public (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
+			   QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void)
+{
+  return qexec_execute_scan (thread_p, xasl, xasl_state, ignore, (XASL_SCAN_FNC_PTR) next_scan_fnc_void);
+}
+
+int
+qexec_reopen_scan_for_hash_phase2 (THREAD_ENTRY * thread_p, xasl_node * xasl, access_spec_node * spec,
+				   xasl_state * xasl_state)
+{
+  bool mvcc_select_lock_needed = false;
+
+  qexec_nl_batch_free (thread_p, xasl);
+  spec->fixed_scan = false;
+  spec->cached_scan = true;
+  spec->grouped_scan = false;
+  return qexec_open_scan (thread_p, spec, xasl->val_list, &xasl_state->vd, false, false, false, xasl->iscan_oid_order,
+			  &spec->s_id, xasl_state->query_id, xasl->scan_op_type, false, &mvcc_select_lock_needed, xasl,
+			  false);
+}
+
+void
+qexec_close_scan_for_hash_phase2 (THREAD_ENTRY * thread_p, access_spec_node * spec)
+{
+  qexec_end_scan (thread_p, spec);
+  qexec_close_scan (thread_p, spec);
+}
+
+bool
+qexec_gby_skip_is_stopped (const xasl_node * xasl)
+{
+  return (xasl != NULL && xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.gby_skip_state != NULL
+	  && xasl->proc.buildlist.gby_skip_state->stopped);
 }
 
 /*
@@ -26874,6 +26907,20 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  xptr->curr_spec->curent = NULL;
 		  xptr->curr_spec = NULL;
 		}
+	    }
+
+	  /* Phase 2 EOF drain for any spilled streaming hash join stages (driving scan is closed above, so no
+	   * permanent file page latch is held during Phase 2). */
+	  if (qp_scan == S_SUCCESS && hjoin_chain_has_hash_probe (xasl))
+	    {
+	      if (qexec_hash_join_phase2_drain (thread_p, xasl, xasl_state, &tplrec) != NO_ERROR)
+		{
+		  qp_scan = S_ERROR;
+		}
+	    }
+
+	  for (xptr = xasl->scan_ptr; xptr != NULL; xptr = xptr->scan_ptr)
+	    {
 	      if (xptr->spec_list != NULL && xptr->spec_list->type == TARGET_HASH_PROBE)
 		{
 		  hjoin_probe_clear (thread_p, xptr);

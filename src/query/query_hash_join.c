@@ -17,7 +17,8 @@
  */
 
 /*
- * query_hash_join.c - Streaming hash join (Slice 1: serial in-memory HASHBUILD_PROC + TARGET_HASH_PROBE).
+ * query_hash_join.c - Streaming hash join (HASHBUILD_PROC + TARGET_HASH_PROBE,
+ *                     Dynamic Hybrid Hash spill, Phase 2 drain, extreme-skew multi-pass).
  */
 
 #include "query_hash_join.h"
@@ -26,6 +27,7 @@
 #include "error_manager.h"
 #include "fetch.h"
 #include "list_file.h"
+#include "log_impl.h"
 #include "memoize.hpp"
 #include "memory_alloc.h"
 #include "object_domain.h"
@@ -38,12 +40,15 @@
 #include "query_hash_scan.h"
 #include "query_opfunc.h"
 #include "scan_manager.h"
+#include "system_parameter.h"
 #include "thread_entry.hpp"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 
 #include <cstddef>
 #include <cstring>
+#include <new>
+#include <vector>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -135,6 +140,7 @@ typedef struct hjoin_build_state HJOIN_BUILD_STATE;
 struct hjoin_build_state
 {
   QUERY_ID query_id;
+  UINT64 mem_limit;
   int key_cnt;
   int col_cnt;
   JOIN_TYPE join_type;
@@ -145,8 +151,15 @@ struct hjoin_build_state
   QFILE_TUPLE_VALUE_TYPE_LIST type_list;
   HJOIN_HT *ht0;
 
+  int num_parts;
+  bool spilled;
+  bool part0_evicted;
+  QFILE_LIST_ID *build_spill[HJOIN_MAX_NUM_PARTS];
+  bool spill_closed[HJOIN_MAX_NUM_PARTS];
+
   UINT64 total_rows;
   UINT64 null_key_rows;
+  UINT64 spilled_rows;
 
   char *tpl_buf;
   size_t tpl_cap;
@@ -158,6 +171,22 @@ struct hjoin_build_state
   UINT64 start_ioreads;
   bool on_trace;
   bool finalized;
+};
+
+/*
+ * Snapshot of upstream val_list / fptr_list slots [root_xasl .. stop_xasl) packed as MinimalTuple.
+ * Shared between Phase 2 probe spill and adaptive serial-to-parallel probe exchange queue.
+ */
+typedef struct hjoin_upstream_tuple HJOIN_UPSTREAM_TUPLE;
+struct hjoin_upstream_tuple
+{
+  DB_VALUE **vals;
+  TP_DOMAIN **doms;
+  int val_cnt;
+  QFILE_TUPLE_VALUE_TYPE_LIST type_list;
+  bool type_ready;
+  char *pack_buf;
+  size_t pack_cap;
 };
 
 typedef enum hjoin_probe_phase
@@ -188,8 +217,16 @@ struct hjoin_probe_state
   DB_VALUE *probe_key_vals;
   DB_VALUE *build_key_vals;
 
+  HJOIN_UPSTREAM_TUPLE upstream;
+  QFILE_LIST_ID *probe_spill[HJOIN_MAX_NUM_PARTS];
+  bool probe_spill_closed[HJOIN_MAX_NUM_PARTS];
+  std::vector<QFILE_LIST_ID *> extra_probe_spill[HJOIN_MAX_NUM_PARTS];
+
   UINT64 probe_rows;
   UINT64 matched_rows;
+  UINT64 spilled_probe_rows;
+  UINT64 phase2_probe_rows;
+  UINT64 phase2_chunks;
 };
 
 /*
@@ -699,9 +736,126 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 
 /*
  * ============================================================================
- * HASHBUILD_PROC Lifecycle (Serial In-Memory)
+ * HASHBUILD_PROC Lifecycle (Serial + Dynamic Hybrid Hash Spill)
  * ============================================================================
  */
+
+static int
+hjoin_build_open_spill_part (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, int p)
+{
+  if (bs->build_spill[p] != NULL)
+    {
+      return NO_ERROR;
+    }
+  bs->build_spill[p] = qfile_open_list (thread_p, &bs->type_list, NULL, bs->query_id, QFILE_FLAG_ALL, NULL);
+  if (bs->build_spill[p] == NULL)
+    {
+      return ER_FAILED;
+    }
+  bs->spill_closed[p] = false;
+  return NO_ERROR;
+}
+
+static int
+hjoin_build_evict_part0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs)
+{
+  int err;
+
+  if (bs->part0_evicted || bs->ht0 == NULL)
+    {
+      bs->part0_evicted = true;
+      return NO_ERROR;
+    }
+
+  err = hjoin_build_open_spill_part (thread_p, bs, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  for (size_t b = 0; b < bs->ht0->n_buckets; b++)
+    {
+      for (HJOIN_ENTRY * e = bs->ht0->buckets[b]; e != NULL; e = e->next)
+	{
+	  err = qfile_add_tuple_to_list (thread_p, bs->build_spill[0], e->tuple);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  bs->spilled_rows++;
+	}
+    }
+
+  hjoin_ht_destroy (bs->ht0);
+  bs->ht0 = NULL;
+  bs->part0_evicted = true;
+  return NO_ERROR;
+}
+
+static int
+hjoin_build_trigger_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs)
+{
+  HJOIN_HT *old_ht = bs->ht0;
+  HJOIN_HT *new_ht = NULL;
+  int err = NO_ERROR;
+
+  bs->spilled = true;
+
+  new_ht = hjoin_ht_create (HJOIN_MIN_BUCKETS);
+  if (new_ht == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (old_ht != NULL)
+    {
+      for (size_t b = 0; b < old_ht->n_buckets; b++)
+	{
+	  for (HJOIN_ENTRY * e = old_ht->buckets[b]; e != NULL; e = e->next)
+	    {
+	      UINT64 h64 = hjoin_mix64 (e->hash32);
+	      int p = hjoin_part_of_hash (h64, bs->num_parts);
+
+	      if (p == 0 && !bs->part0_evicted)
+		{
+		  err = hjoin_ht_insert_tuple (new_ht, e->hash32, h64, e->tuple, e->tuple_size);
+		  if (err != NO_ERROR)
+		    {
+		      hjoin_ht_destroy (new_ht);
+		      return err;
+		    }
+		}
+	      else
+		{
+		  err = hjoin_build_open_spill_part (thread_p, bs, p);
+		  if (err != NO_ERROR)
+		    {
+		      hjoin_ht_destroy (new_ht);
+		      return err;
+		    }
+		  err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], e->tuple);
+		  if (err != NO_ERROR)
+		    {
+		      hjoin_ht_destroy (new_ht);
+		      return err;
+		    }
+		  bs->spilled_rows++;
+		}
+	    }
+	}
+    }
+
+  hjoin_ht_destroy (old_ht);
+  bs->ht0 = new_ht;
+
+  /* Extreme skew: if partition 0 alone still exceeds mem_limit, evict partition 0 too. */
+  if (bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
+    {
+      return hjoin_build_evict_part0 (thread_p, bs);
+    }
+
+  return NO_ERROR;
+}
 
 static int
 hjoin_build_init_type_list (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QFILE_TUPLE_VALUE_TYPE_LIST * dst)
@@ -749,6 +903,10 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
     }
 
   bs->query_id = query_id;
+  bs->mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+  bs->num_parts = HJOIN_DEFAULT_NUM_PARTS;
+  bs->spilled = false;
+  bs->part0_evicted = false;
   bs->key_cnt = node->key_cnt;
   bs->join_type = node->join_type;
   bs->has_during_join_pred = node->has_during_join_pred;
@@ -873,8 +1031,8 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
   h32 = hjoin_hash_key_values (key_ptrs, bs->key_cnt);
   h64 = hjoin_mix64 (h32);
 
-  /* 2. SEMI/ANTI without during_join_pred: deduplicate keys in ht0. */
-  if (bs->dedup_keys && bs->ht0 != NULL && bs->ht0->n_entries > 0)
+  /* 2. SEMI/ANTI without during_join_pred: deduplicate keys while in-memory. */
+  if (bs->dedup_keys && !bs->spilled && bs->ht0 != NULL && bs->ht0->n_entries > 0)
     {
       size_t b = hjoin_bucket_idx (h64, bs->ht0->bucket_bits);
       for (HJOIN_ENTRY * e = bs->ht0->buckets[b]; e != NULL; e = e->next)
@@ -941,9 +1099,47 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
     }
 
   bs->total_rows++;
-  err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, bs->tpl_buf, tpl_size);
+  if (!bs->spilled)
+    {
+      err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, bs->tpl_buf, tpl_size);
+      if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
+	{
+	  err = hjoin_build_trigger_spill (thread_p, bs);
+	}
+    }
+  else
+    {
+      int p = hjoin_part_of_hash (h64, bs->num_parts);
+      if (p == 0 && !bs->part0_evicted)
+	{
+	  err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, bs->tpl_buf, tpl_size);
+	  if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
+	    {
+	      err = hjoin_build_evict_part0 (thread_p, bs);
+	    }
+	}
+      else
+	{
+	  err = hjoin_build_open_spill_part (thread_p, bs, p);
+	  if (err == NO_ERROR)
+	    {
+	      err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], bs->tpl_buf);
+	      if (err == NO_ERROR)
+		{
+		  bs->spilled_rows++;
+		}
+	    }
+	}
+    }
 
 cleanup:
+  if (bs->key_conv_buf != NULL)
+    {
+      for (int i = 0; i < bs->key_cnt; i++)
+	{
+	  pr_clear_value (&bs->key_conv_buf[i]);
+	}
+    }
   if (key_ptrs != key_ptrs_stack)
     {
       free (key_ptrs);
@@ -966,6 +1162,24 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       return NO_ERROR;
     }
   bs->finalized = true;
+
+  /* Close any build spill partition list files so Phase 2 can scan them. */
+  UINT32 spilled_parts = 0;
+  for (int p = 0; p < bs->num_parts; p++)
+    {
+      if (bs->build_spill[p] != NULL)
+	{
+	  if (!bs->spill_closed[p])
+	    {
+	      qfile_close_list (thread_p, bs->build_spill[p]);
+	      bs->spill_closed[p] = true;
+	    }
+	  if (bs->build_spill[p]->tuple_cnt > 0)
+	    {
+	      spilled_parts++;
+	    }
+	}
+    }
 
   free_and_init (bs->tpl_buf);
   bs->tpl_cap = 0;
@@ -991,6 +1205,9 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
   st->null_key_rows = bs->null_key_rows;
   st->resident_rows = (bs->ht0 != NULL) ? bs->ht0->n_entries : 0;
   st->resident_bytes = (bs->ht0 != NULL) ? bs->ht0->resident_bytes : 0;
+  st->spilled_rows = bs->spilled_rows;
+  st->spilled_parts = spilled_parts;
+  st->part0_evicted = bs->part0_evicted;
   st->rtf_keys = -1;
 
   if (bs->on_trace)
@@ -1010,7 +1227,6 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 void
 hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 {
-  (void) thread_p;
   if (build_xasl == NULL || build_xasl->type != HASHBUILD_PROC)
     {
       return;
@@ -1019,6 +1235,20 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
   if (bs == NULL)
     {
       return;
+    }
+
+  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
+    {
+      if (bs->build_spill[p] != NULL)
+	{
+	  if (!bs->spill_closed[p])
+	    {
+	      qfile_close_list (thread_p, bs->build_spill[p]);
+	      bs->spill_closed[p] = true;
+	    }
+	  qfile_destroy_list (thread_p, bs->build_spill[p]);
+	  QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
+	}
     }
 
   hjoin_ht_destroy (bs->ht0);
@@ -1049,9 +1279,198 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 
 /*
  * ============================================================================
- * TARGET_HASH_PROBE Lifecycle & Streaming Probe State Machine (Serial In-Memory)
+ * Upstream Tuple Snapshot Helpers (shared by Phase 2 spill & probe exchange)
  * ============================================================================
  */
+
+static void
+hjoin_upstream_clear (HJOIN_UPSTREAM_TUPLE * up)
+{
+  if (up == NULL)
+    {
+      return;
+    }
+  free_and_init (up->vals);
+  free_and_init (up->doms);
+  free_and_init (up->pack_buf);
+  up->pack_cap = 0;
+  up->val_cnt = 0;
+  free_and_init (up->type_list.domp);
+  memset (&up->type_list, 0, sizeof (up->type_list));
+  up->type_ready = false;
+}
+
+static int
+hjoin_upstream_init (XASL_NODE * root_xasl, XASL_NODE * stop_xasl, HJOIN_UPSTREAM_TUPLE * up)
+{
+  memset (up, 0, sizeof (*up));
+
+  int cnt = 0;
+  for (XASL_NODE * x = root_xasl; x != NULL && x != stop_xasl; x = x->scan_ptr)
+    {
+      if (x->val_list != NULL)
+	{
+	  cnt += x->val_list->val_cnt;
+	}
+      for (XASL_NODE * fp = x->fptr_list; fp != NULL; fp = fp->next)
+	{
+	  if (fp->val_list != NULL)
+	    {
+	      cnt += fp->val_list->val_cnt;
+	    }
+	}
+    }
+
+  up->val_cnt = cnt;
+  if (cnt == 0)
+    {
+      return NO_ERROR;
+    }
+
+  up->vals = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * cnt);
+  up->doms = (TP_DOMAIN **) malloc (sizeof (TP_DOMAIN *) * cnt);
+  if (up->vals == NULL || up->doms == NULL)
+    {
+      hjoin_upstream_clear (up);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE *) * cnt);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  int i = 0;
+  for (XASL_NODE * x = root_xasl; x != NULL && x != stop_xasl; x = x->scan_ptr)
+    {
+      if (x->val_list != NULL)
+	{
+	  for (QPROC_DB_VALUE_LIST vp = x->val_list->valp; vp != NULL && i < cnt; vp = vp->next, i++)
+	    {
+	      up->vals[i] = vp->val;
+	      up->doms[i] = (vp->dom != NULL) ? (TP_DOMAIN *) domain_key_value_domain (vp->dom)
+		: tp_domain_resolve_default (DB_TYPE_VARIABLE);
+	    }
+	}
+      for (XASL_NODE * fp = x->fptr_list; fp != NULL; fp = fp->next)
+	{
+	  if (fp->val_list != NULL)
+	    {
+	      for (QPROC_DB_VALUE_LIST vp = fp->val_list->valp; vp != NULL && i < cnt; vp = vp->next, i++)
+		{
+		  up->vals[i] = vp->val;
+		  up->doms[i] = (vp->dom != NULL) ? (TP_DOMAIN *) domain_key_value_domain (vp->dom)
+		    : tp_domain_resolve_default (DB_TYPE_VARIABLE);
+		}
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
+static int
+hjoin_upstream_ensure_layout (HJOIN_UPSTREAM_TUPLE * up)
+{
+  if (up->type_ready)
+    {
+      return NO_ERROR;
+    }
+
+  int err = qfile_type_list_alloc (&up->type_list, up->val_cnt, QFILE_TUPLE_HDR_SIZE_FORWARD);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  for (int i = 0; i < up->val_cnt; i++)
+    {
+      TP_DOMAIN *d = up->doms[i];
+      if ((d == NULL || TP_DOMAIN_TYPE (d) == DB_TYPE_VARIABLE) && up->vals[i] != NULL && !DB_IS_NULL (up->vals[i]))
+	{
+	  d = tp_domain_resolve_value (up->vals[i], NULL);
+	}
+      up->type_list.domp[i] = (d != NULL) ? d : tp_domain_resolve_default (DB_TYPE_VARIABLE);
+    }
+  qfile_set_layout (&up->type_list);
+  up->type_ready = true;
+  return NO_ERROR;
+}
+
+static int
+hjoin_upstream_pack (HJOIN_UPSTREAM_TUPLE * up, UINT32 * out_size)
+{
+  int err = hjoin_upstream_ensure_layout (up);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  return hjoin_pack_values_to_buf (&up->type_list, up->vals, up->val_cnt, &up->pack_buf, &up->pack_cap, out_size);
+}
+
+static int
+hjoin_upstream_restore (THREAD_ENTRY * thread_p, const HJOIN_UPSTREAM_TUPLE * up, XASL_NODE * root_xasl,
+			XASL_NODE * stop_xasl, QFILE_TUPLE_RECORD * p_rec, XASL_STATE * xasl_state)
+{
+  const QFILE_TUPLE_VALUE_TYPE_LIST *tl = p_rec->type_list;
+
+  for (int i = 0; i < up->val_cnt; i++)
+    {
+      bool is_null = false;
+      bool need_copy = (tl->column_layout_array[i].kind != QFILE_COL_FIXED);
+      pr_clear_value (up->vals[i]);
+      int rc = qfile_slot_read_column_value (p_rec, i, tl->domp[i], up->vals[i], need_copy, &is_null);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+      if (is_null)
+	{
+	  db_make_null (up->vals[i]);
+	}
+    }
+
+  /* Re-execute any correlated subqueries attached to upstream stages [root_xasl .. stop_xasl). */
+  for (XASL_NODE * x = root_xasl; x != NULL && x != stop_xasl; x = x->scan_ptr)
+    {
+      if (x->dptr_list != NULL && qexec_execute_dptr_list (thread_p, x->dptr_list, xasl_state, true) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
+ * ============================================================================
+ * TARGET_HASH_PROBE Lifecycle & Streaming Probe State Machine
+ * ============================================================================
+ */
+
+static int
+hjoin_probe_spill_current_row (THREAD_ENTRY * thread_p, HJOIN_PROBE_STATE * ps, int part)
+{
+  UINT32 tpl_size = 0;
+  int err = hjoin_upstream_pack (&ps->upstream, &tpl_size);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  if (ps->probe_spill[part] == NULL)
+    {
+      ps->probe_spill[part] = qfile_open_list (thread_p, &ps->upstream.type_list, NULL, ps->query_id, QFILE_FLAG_ALL,
+					       NULL);
+      if (ps->probe_spill[part] == NULL)
+	{
+	  return ER_FAILED;
+	}
+      ps->probe_spill_closed[part] = false;
+    }
+
+  err = qfile_add_tuple_to_list (thread_p, ps->probe_spill[part], ps->upstream.pack_buf);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  ps->spilled_probe_rows++;
+  return NO_ERROR;
+}
 
 int
 hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * root_xasl, QUERY_ID query_id,
@@ -1065,7 +1484,7 @@ hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * r
   assert (bx != NULL && bx->type == HASHBUILD_PROC);
   hjoin_probe_clear (thread_p, probe_xasl);
 
-  HJOIN_PROBE_STATE *ps = (HJOIN_PROBE_STATE *) calloc (1, sizeof (HJOIN_PROBE_STATE));
+  HJOIN_PROBE_STATE *ps = new HJOIN_PROBE_STATE ();
   if (ps == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_PROBE_STATE));
@@ -1082,6 +1501,20 @@ hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * r
   ps->build_val_pos = spec->build_val_pos;
   ps->join_type = spec->join_type;
   ps->state = HJOIN_PROBE_INIT;
+  ps->curr_entry = NULL;
+  ps->curr_hash32 = 0;
+  ps->matched = false;
+  memset (&ps->upstream, 0, sizeof (ps->upstream));
+  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
+    {
+      ps->probe_spill[p] = NULL;
+      ps->probe_spill_closed[p] = false;
+    }
+  ps->probe_rows = 0;
+  ps->matched_rows = 0;
+  ps->spilled_probe_rows = 0;
+  ps->phase2_probe_rows = 0;
+  ps->phase2_chunks = 0;
 
   ps->probe_key_vals = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
   ps->build_key_vals = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
@@ -1089,7 +1522,7 @@ hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * r
     {
       free_and_init (ps->probe_key_vals);
       free_and_init (ps->build_key_vals);
-      free (ps);
+      delete ps;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * spec->key_cnt);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -1097,6 +1530,18 @@ hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * r
     {
       db_make_null (&ps->probe_key_vals[i]);
       db_make_null (&ps->build_key_vals[i]);
+    }
+
+  if (ps->build_state != NULL && ps->build_state->spilled)
+    {
+      int err = hjoin_upstream_init (root_xasl, probe_xasl, &ps->upstream);
+      if (err != NO_ERROR)
+	{
+	  free_and_init (ps->probe_key_vals);
+	  free_and_init (ps->build_key_vals);
+	  delete ps;
+	  return err;
+	}
     }
 
   memset (&spec->stats, 0, sizeof (spec->stats));
@@ -1124,7 +1569,6 @@ hjoin_probe_reset_row (XASL_NODE * probe_xasl)
 void
 hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 {
-  (void) thread_p;
   if (probe_xasl == NULL || probe_xasl->spec_list == NULL || probe_xasl->spec_list->type != TARGET_HASH_PROBE)
     {
       return;
@@ -1138,6 +1582,34 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 
   spec->stats.probe_rows = ps->probe_rows;
   spec->stats.matched_rows = ps->matched_rows;
+  spec->stats.spilled_probe_rows = ps->spilled_probe_rows;
+  spec->stats.phase2_probe_rows = ps->phase2_probe_rows;
+  spec->stats.phase2_chunks = ps->phase2_chunks;
+
+  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
+    {
+      if (ps->probe_spill[p] != NULL)
+	{
+	  if (!ps->probe_spill_closed[p])
+	    {
+	      qfile_close_list (thread_p, ps->probe_spill[p]);
+	      ps->probe_spill_closed[p] = true;
+	    }
+	  qfile_destroy_list (thread_p, ps->probe_spill[p]);
+	  QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+	}
+      for (QFILE_LIST_ID * extra : ps->extra_probe_spill[p])
+	{
+	  if (extra != NULL)
+	    {
+	      qfile_destroy_list (thread_p, extra);
+	      QFILE_FREE_AND_INIT_LIST_ID (extra);
+	    }
+	}
+      ps->extra_probe_spill[p].clear ();
+    }
+
+  hjoin_upstream_clear (&ps->upstream);
 
   if (ps->probe_key_vals != NULL)
     {
@@ -1156,7 +1628,7 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
       free_and_init (ps->build_key_vals);
     }
 
-  free (ps);
+  delete ps;
   spec->probe_state = NULL;
 }
 
@@ -1347,8 +1819,9 @@ qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	  ps->state = HJOIN_PROBE_DONE;
 	  return S_ERROR;
 	}
-      if (krc == 0 || bs == NULL || bs->ht0 == NULL || bs->ht0->n_entries == 0)
+      if (krc == 0 || bs == NULL)
 	{
+	  /* NULL probe key never spills; empty build never spills. */
 	  ps->state = HJOIN_PROBE_DONE;
 	  if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
 	    {
@@ -1369,6 +1842,42 @@ qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
 
       UINT64 h64 = hjoin_mix64 (h32);
+      if (bs->spilled)
+	{
+	  int p = hjoin_part_of_hash (h64, bs->num_parts);
+	  if (p > 0 || bs->part0_evicted)
+	    {
+	      if (hjoin_probe_spill_current_row (thread_p, ps, p) != NO_ERROR)
+		{
+		  ps->state = HJOIN_PROBE_DONE;
+		  return S_ERROR;
+		}
+	      ps->state = HJOIN_PROBE_DONE;
+	      return S_END;
+	    }
+	}
+
+      if (bs->ht0 == NULL || bs->ht0->n_entries == 0)
+	{
+	  ps->state = HJOIN_PROBE_DONE;
+	  if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
+	    {
+	      hjoin_null_pad_val_list (xasl->val_list);
+	      int pf = hjoin_probe_eval_post_filters (thread_p, xasl, xasl_state);
+	      if (pf < 0)
+		{
+		  return S_ERROR;
+		}
+	      if (pf == 0)
+		{
+		  return S_END;
+		}
+	      ps->matched_rows++;
+	      return hjoin_probe_emit_downstream (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+	    }
+	  return S_END;
+	}
+
       size_t b = hjoin_bucket_idx (h64, bs->ht0->bucket_bits);
       ps->curr_entry = bs->ht0->buckets[b];
       ps->curr_hash32 = h32;
@@ -1474,4 +1983,742 @@ qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     }
 
   return S_END;
+}
+
+/*
+ * ============================================================================
+ * Phase 2 Synchronized EOF Drain (Multi-Stage + Extreme-Skew Chunked Multi-Pass)
+ * ============================================================================
+ */
+
+static inline bool
+hjoin_root_stopped_early (const XASL_NODE * root_xasl)
+{
+  if ((root_xasl->instnum_flag & (XASL_INSTNUM_FLAG_SCAN_STOP | XASL_INSTNUM_FLAG_SCAN_LAST_STOP)) != 0)
+    {
+      return true;
+    }
+  if (XASL_IS_FLAGED (root_xasl, XASL_NEED_SINGLE_TUPLE_SCAN) && root_xasl->list_id != NULL
+      && root_xasl->list_id->tuple_cnt > 0)
+    {
+      return true;
+    }
+  if (qexec_gby_skip_is_stopped (root_xasl))
+    {
+      return true;
+    }
+  return false;
+}
+
+static inline bool
+hjoin_check_interrupted (THREAD_ENTRY * thread_p)
+{
+  bool continue_checking = false;
+  if (logtb_is_interrupted_tran (thread_p, false, &continue_checking, thread_p->tran_index))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+      return true;
+    }
+  return false;
+}
+
+static int
+hjoin_p2_emit_row (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
+		   QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early)
+{
+  if (stage_xasl->scan_ptr == NULL)
+    {
+      DB_LOGICAL ev_res = V_TRUE;
+      if (root_xasl->instnum_val != NULL)
+	{
+	  ev_res = qexec_eval_instnum_pred (thread_p, root_xasl, xasl_state);
+	  if (ev_res == V_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  if (root_xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_LAST_STOP)
+	    {
+	      if (qexec_end_one_iteration (thread_p, root_xasl, xasl_state, tplrec) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
+	      *stop_early = true;
+	      return NO_ERROR;
+	    }
+	  if (root_xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP)
+	    {
+	      *stop_early = true;
+	      return NO_ERROR;
+	    }
+	}
+      if (root_xasl->instnum_pred == NULL || ev_res == V_TRUE)
+	{
+	  if (qexec_end_one_iteration (thread_p, root_xasl, xasl_state, tplrec) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  if (XASL_IS_FLAGED (root_xasl, XASL_NEED_SINGLE_TUPLE_SCAN) || hjoin_root_stopped_early (root_xasl))
+	    {
+	      *stop_early = true;
+	    }
+	}
+      return NO_ERROR;
+    }
+
+  stage_xasl->scan_ptr->next_scan_on = false;
+  if (qexec_reset_sa_inner_scan_block (thread_p, stage_xasl->scan_ptr) == S_ERROR)
+    {
+      return ER_FAILED;
+    }
+  if (stage_xasl->scan_ptr->memoize_storage != NULL)
+    {
+      stage_xasl->scan_ptr->memoize_storage->set_key_changed ();
+    }
+
+  SCAN_CODE xs;
+  while ((xs = (*downstream_fncs) (thread_p, stage_xasl->scan_ptr, xasl_state, tplrec, downstream_fncs + 1))
+	 == S_SUCCESS)
+    {
+      DB_LOGICAL ev_res = V_TRUE;
+      if (root_xasl->instnum_val != NULL)
+	{
+	  ev_res = qexec_eval_instnum_pred (thread_p, root_xasl, xasl_state);
+	  if (ev_res == V_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  if (root_xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_LAST_STOP)
+	    {
+	      if (qexec_end_one_iteration (thread_p, root_xasl, xasl_state, tplrec) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
+	      *stop_early = true;
+	      return NO_ERROR;
+	    }
+	  if (root_xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP)
+	    {
+	      *stop_early = true;
+	      return NO_ERROR;
+	    }
+	}
+      if (root_xasl->instnum_pred == NULL || ev_res == V_TRUE)
+	{
+	  if (qexec_end_one_iteration (thread_p, root_xasl, xasl_state, tplrec) != NO_ERROR)
+	    {
+	      return ER_FAILED;
+	    }
+	  if (XASL_IS_FLAGED (root_xasl, XASL_NEED_SINGLE_TUPLE_SCAN) || hjoin_root_stopped_early (root_xasl))
+	    {
+	      *stop_early = true;
+	      return NO_ERROR;
+	    }
+	}
+    }
+
+  return (xs == S_ERROR) ? ER_FAILED : NO_ERROR;
+}
+
+static int
+hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
+		      QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early)
+{
+  HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list);
+  HJOIN_PROBE_STATE *ps = spec->probe_state;
+  HJOIN_BUILD_STATE *bs = (ps != NULL) ? ps->build_state : NULL;
+  int err = NO_ERROR;
+
+  if (ps == NULL || bs == NULL || !bs->spilled)
+    {
+      return NO_ERROR;
+    }
+
+  /* Free resident HT_k[0] immediately before loading spilled partitions to stay within per-node budget. */
+  hjoin_ht_destroy (bs->ht0);
+  bs->ht0 = NULL;
+
+  int first_part = bs->part0_evicted ? 0 : 1;
+  for (int p = first_part; p < bs->num_parts && !(*stop_early); p++)
+    {
+      if (hjoin_check_interrupted (thread_p))
+	{
+	  return ER_INTERRUPTED;
+	}
+
+      /* Close leader probe_spill[p] if open, and combine any closed worker extra_probe_spill[p] lists. */
+      if (ps->probe_spill[p] != NULL && !ps->probe_spill_closed[p])
+	{
+	  qfile_close_list (thread_p, ps->probe_spill[p]);
+	  ps->probe_spill_closed[p] = true;
+	}
+      for (size_t ei = 0; ei < ps->extra_probe_spill[p].size (); ei++)
+	{
+	  QFILE_LIST_ID *extra = ps->extra_probe_spill[p][ei];
+	  ps->extra_probe_spill[p][ei] = NULL;
+	  if (extra == NULL)
+	    {
+	      continue;
+	    }
+	  if (extra->tuple_cnt == 0)
+	    {
+	      qfile_destroy_list (thread_p, extra);
+	      QFILE_FREE_AND_INIT_LIST_ID (extra);
+	      continue;
+	    }
+	  if (ps->probe_spill[p] == NULL)
+	    {
+	      ps->probe_spill[p] = extra;
+	      ps->probe_spill_closed[p] = true;
+	    }
+	  else
+	    {
+	      QFILE_LIST_ID *merged = qfile_combine_two_list (thread_p, ps->probe_spill[p], extra, QFILE_FLAG_ALL);
+	      qfile_destroy_list (thread_p, ps->probe_spill[p]);
+	      QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+	      qfile_destroy_list (thread_p, extra);
+	      QFILE_FREE_AND_INIT_LIST_ID (extra);
+	      if (merged == NULL)
+		{
+		  return ER_FAILED;
+		}
+	      ps->probe_spill[p] = merged;
+	      ps->probe_spill_closed[p] = true;
+	    }
+	}
+      ps->extra_probe_spill[p].clear ();
+
+      QFILE_LIST_ID *p_list = ps->probe_spill[p];
+      QFILE_LIST_ID *b_list = bs->build_spill[p];
+
+      if (b_list != NULL && !bs->spill_closed[p])
+	{
+	  qfile_close_list (thread_p, b_list);
+	  bs->spill_closed[p] = true;
+	}
+
+      if (p_list == NULL || p_list->tuple_cnt == 0)
+	{
+	  if (b_list != NULL)
+	    {
+	      qfile_destroy_list (thread_p, b_list);
+	      QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
+	    }
+	  if (p_list != NULL)
+	    {
+	      qfile_destroy_list (thread_p, p_list);
+	      QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+	    }
+	  continue;
+	}
+
+      /* Empty build partition: INNER/SEMI skip completely; LEFT/ANTI emit unmatched probe rows once. */
+      if (b_list == NULL || b_list->tuple_cnt == 0)
+	{
+	  if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
+	    {
+	      QFILE_LIST_SCAN_ID p_scan;
+	      QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	      if (qfile_open_list_scan (p_list, &p_scan) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
+	      SCAN_CODE sc = S_END;
+	      while (!(*stop_early) && (sc = qfile_scan_list_next (thread_p, &p_scan, &p_rec, PEEK)) == S_SUCCESS)
+		{
+		  if (hjoin_check_interrupted (thread_p))
+		    {
+		      qfile_close_scan (thread_p, &p_scan);
+		      return ER_INTERRUPTED;
+		    }
+		  ps->phase2_probe_rows++;
+		  if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state)
+		      != NO_ERROR)
+		    {
+		      qfile_close_scan (thread_p, &p_scan);
+		      return ER_FAILED;
+		    }
+		  hjoin_null_pad_val_list (stage_xasl->val_list);
+		  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+		  if (pf < 0)
+		    {
+		      qfile_close_scan (thread_p, &p_scan);
+		      return ER_FAILED;
+		    }
+		  if (pf > 0)
+		    {
+		      ps->matched_rows++;
+		      if (hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+					     stop_early) != NO_ERROR)
+			{
+			  qfile_close_scan (thread_p, &p_scan);
+			  return ER_FAILED;
+			}
+		    }
+		}
+	      qfile_close_scan (thread_p, &p_scan);
+	      if (sc == S_ERROR)
+		{
+		  return ER_FAILED;
+		}
+	    }
+	  if (b_list != NULL)
+	    {
+	      qfile_destroy_list (thread_p, b_list);
+	      QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
+	    }
+	  qfile_destroy_list (thread_p, p_list);
+	  QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+	  continue;
+	}
+
+      /* Non-empty build_spill[p] and probe_spill[p]: budget-bounded chunked multi-pass. */
+      QFILE_LIST_SCAN_ID b_scan;
+      QFILE_TUPLE_RECORD b_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+      bool build_eof = false;
+      bool is_multi_chunk = false;
+      unsigned char *p2_matched = NULL;
+      INT64 n_probe_rows = p_list->tuple_cnt;
+      DB_VALUE *b_key_raw = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
+      const DB_VALUE **b_key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * ps->key_cnt);
+
+      if (b_key_raw == NULL || b_key_ptrs == NULL)
+	{
+	  free (b_key_raw);
+	  free (b_key_ptrs);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * ps->key_cnt);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      for (int i = 0; i < ps->key_cnt; i++)
+	{
+	  db_make_null (&b_key_raw[i]);
+	}
+
+      if (qfile_open_list_scan (b_list, &b_scan) != NO_ERROR)
+	{
+	  free (b_key_raw);
+	  free (b_key_ptrs);
+	  return ER_FAILED;
+	}
+
+      /* Pull one lookahead build tuple so we know exact build_eof at chunk boundary. */
+      SCAN_CODE bsc = qfile_scan_list_next (thread_p, &b_scan, &b_rec, PEEK);
+      if (bsc == S_ERROR)
+	{
+	  qfile_close_scan (thread_p, &b_scan);
+	  free (b_key_raw);
+	  free (b_key_ptrs);
+	  return ER_FAILED;
+	}
+      if (bsc == S_END)
+	{
+	  build_eof = true;
+	}
+
+      while (!build_eof && !(*stop_early))
+	{
+	  if (hjoin_check_interrupted (thread_p))
+	    {
+	      err = ER_INTERRUPTED;
+	      break;
+	    }
+
+	  HJOIN_HT *ht_p = hjoin_ht_create (HJOIN_MIN_BUCKETS);
+	  if (ht_p == NULL)
+	    {
+	      err = ER_OUT_OF_VIRTUAL_MEMORY;
+	      break;
+	    }
+	  ps->phase2_chunks++;
+
+	  /* Fill ht_p up to mem_limit (guaranteeing at least 1 tuple per chunk for forward progress). */
+	  while (!build_eof)
+	    {
+	      if (ht_p->n_entries > 0 && bs->mem_limit > 0 && ht_p->resident_bytes >= bs->mem_limit)
+		{
+		  break;
+		}
+
+	      bool any_null = false;
+	      for (int i = 0; i < ps->key_cnt; i++)
+		{
+		  bool is_null = false;
+		  bool nc = qfile_col_body_needs_copy (&bs->type_list.column_layout_array[i], bs->type_list.domp[i]);
+		  pr_clear_value (&b_key_raw[i]);
+		  err = qfile_slot_read_column_value (&b_rec, i, bs->type_list.domp[i], &b_key_raw[i], nc, &is_null);
+		  if (err != NO_ERROR)
+		    {
+		      break;
+		    }
+		  if (is_null)
+		    {
+		      any_null = true;
+		      break;
+		    }
+		  int crc = hjoin_convert_key_value (&ps->key_domains[i], false, &b_key_raw[i], &ps->build_key_vals[i],
+						     &b_key_ptrs[i]);
+		  if (crc < 0)
+		    {
+		      err = ER_FAILED;
+		      break;
+		    }
+		  if (crc == 0)
+		    {
+		      any_null = true;
+		      break;
+		    }
+		}
+	      if (err != NO_ERROR)
+		{
+		  break;
+		}
+
+	      if (!any_null)
+		{
+		  UINT32 h32 = hjoin_hash_key_values (b_key_ptrs, ps->key_cnt);
+		  UINT64 h64 = hjoin_mix64 (h32);
+		  UINT32 tsz = (UINT32) QFILE_GET_TUPLE_LENGTH (b_rec.tpl);
+		  err = hjoin_ht_insert_tuple (ht_p, h32, h64, b_rec.tpl, tsz);
+		  if (err != NO_ERROR)
+		    {
+		      break;
+		    }
+		}
+
+	      bsc = qfile_scan_list_next (thread_p, &b_scan, &b_rec, PEEK);
+	      if (bsc == S_ERROR)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+	      if (bsc == S_END)
+		{
+		  build_eof = true;
+		}
+	    }
+
+	  if (err != NO_ERROR)
+	    {
+	      hjoin_ht_destroy (ht_p);
+	      break;
+	    }
+
+	  if (!build_eof && !is_multi_chunk)
+	    {
+	      is_multi_chunk = true;
+	      if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_SEMI || ps->join_type == JOIN_ANTI)
+		{
+		  size_t bm_bytes = (size_t) ((n_probe_rows + 7) / 8);
+		  p2_matched = (unsigned char *) calloc (MAX (bm_bytes, (size_t) 1), 1);
+		  if (p2_matched == NULL)
+		    {
+		      hjoin_ht_destroy (ht_p);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		      break;
+		    }
+		}
+	    }
+
+	  /* Probe ht_p with every row in probe_spill[p]. */
+	  QFILE_LIST_SCAN_ID p_scan;
+	  QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	  if (qfile_open_list_scan (p_list, &p_scan) != NO_ERROR)
+	    {
+	      hjoin_ht_destroy (ht_p);
+	      err = ER_FAILED;
+	      break;
+	    }
+
+	  INT64 row_idx = 0;
+	  SCAN_CODE psc = S_END;
+	  while (!(*stop_early) && (psc = qfile_scan_list_next (thread_p, &p_scan, &p_rec, PEEK)) == S_SUCCESS)
+	    {
+	      if ((row_idx & 255) == 0 && hjoin_check_interrupted (thread_p))
+		{
+		  err = ER_INTERRUPTED;
+		  break;
+		}
+
+	      bool already_matched = (is_multi_chunk && p2_matched != NULL)
+		? ((p2_matched[row_idx >> 3] & (1U << (row_idx & 7))) != 0) : false;
+
+	      if (already_matched && (ps->join_type == JOIN_SEMI || ps->join_type == JOIN_ANTI))
+		{
+		  row_idx++;
+		  continue;
+		}
+
+	      ps->phase2_probe_rows++;
+	      if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state)
+		  != NO_ERROR)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+
+	      UINT32 h32 = 0;
+	      int krc = hjoin_probe_eval_keys (thread_p, spec, ps, &xasl_state->vd, &h32);
+	      if (krc < 0)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+
+	      bool row_matched_now = false;
+	      if (krc > 0 && ht_p->n_entries > 0)
+		{
+		  size_t b = hjoin_bucket_idx (hjoin_mix64 (h32), ht_p->bucket_bits);
+		  for (HJOIN_ENTRY * e = ht_p->buckets[b]; e != NULL && !(*stop_early); e = e->next)
+		    {
+		      if (e->hash32 != h32)
+			{
+			  continue;
+			}
+		      int eq = hjoin_tuple_keys_equal (&bs->type_list, e->tuple, ps->key_domains, ps->key_cnt,
+						       ps->probe_key_vals, ps->build_key_vals);
+		      if (eq < 0)
+			{
+			  err = ER_FAILED;
+			  break;
+			}
+		      if (eq == 0)
+			{
+			  continue;
+			}
+
+		      if (ps->build_val_cnt > 0
+			  && hjoin_decode_build_payload (&bs->type_list, e->tuple, stage_xasl->val_list,
+							 ps->build_val_pos, ps->build_val_cnt, true) != NO_ERROR)
+			{
+			  err = ER_FAILED;
+			  break;
+			}
+
+		      if (stage_xasl->during_join_pred != NULL)
+			{
+			  DB_LOGICAL dj = eval_pred (thread_p, stage_xasl->during_join_pred, &xasl_state->vd, NULL);
+			  if (dj == V_ERROR)
+			    {
+			      err = ER_FAILED;
+			      break;
+			    }
+			  if (dj != V_TRUE)
+			    {
+			      continue;
+			    }
+			}
+
+		      row_matched_now = true;
+		      if (p2_matched != NULL)
+			{
+			  p2_matched[row_idx >> 3] |= (unsigned char) (1U << (row_idx & 7));
+			}
+
+		      if (ps->join_type == JOIN_ANTI)
+			{
+			  break;
+			}
+
+		      int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+		      if (pf < 0)
+			{
+			  err = ER_FAILED;
+			  break;
+			}
+		      if (pf > 0)
+			{
+			  ps->matched_rows++;
+			  err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+						   stop_early);
+			  if (err != NO_ERROR)
+			    {
+			      break;
+			    }
+			}
+
+		      if (ps->join_type == JOIN_SEMI)
+			{
+			  break;
+			}
+		    }
+		}
+
+	      if (err != NO_ERROR)
+		{
+		  break;
+		}
+
+	      /* Final chunk: emit unmatched LEFT (NULL-padded) or surviving ANTI row once. */
+	      if (build_eof && !(*stop_early) && (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI))
+		{
+		  bool ever_matched = row_matched_now || already_matched;
+		  if (!ever_matched)
+		    {
+		      hjoin_null_pad_val_list (stage_xasl->val_list);
+		      int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+		      if (pf < 0)
+			{
+			  err = ER_FAILED;
+			  break;
+			}
+		      if (pf > 0)
+			{
+			  ps->matched_rows++;
+			  err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+						   stop_early);
+			  if (err != NO_ERROR)
+			    {
+			      break;
+			    }
+			}
+		    }
+		}
+
+	      row_idx++;
+	    }
+
+	  qfile_close_scan (thread_p, &p_scan);
+	  hjoin_null_pad_val_list (stage_xasl->val_list);
+	  hjoin_ht_destroy (ht_p);
+
+	  if (err == NO_ERROR && psc == S_ERROR)
+	    {
+	      err = ER_FAILED;
+	    }
+	  if (err != NO_ERROR)
+	    {
+	      break;
+	    }
+	}
+
+      qfile_close_scan (thread_p, &b_scan);
+      free_and_init (p2_matched);
+      for (int i = 0; i < ps->key_cnt; i++)
+	{
+	  pr_clear_value (&b_key_raw[i]);
+	}
+      free (b_key_raw);
+      free (b_key_ptrs);
+
+      /* Reclaim spill files for partition p immediately. */
+      qfile_destroy_list (thread_p, b_list);
+      QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
+      qfile_destroy_list (thread_p, p_list);
+      QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+int
+qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_STATE * xasl_state,
+			      QFILE_TUPLE_RECORD * tplrec)
+{
+  bool any_spilled = false;
+  int depth = 0;
+
+  for (XASL_NODE * x = root_xasl; x != NULL; x = x->scan_ptr)
+    {
+      depth++;
+      if (x != root_xasl && x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
+	{
+	  HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list).probe_state;
+	  if (ps != NULL && ps->build_state != NULL && ps->build_state->spilled)
+	    {
+	      any_spilled = true;
+	    }
+	}
+    }
+
+  if (!any_spilled || hjoin_root_stopped_early (root_xasl))
+    {
+      return NO_ERROR;
+    }
+
+  if (hjoin_check_interrupted (thread_p))
+    {
+      return ER_INTERRUPTED;
+    }
+
+  HJOIN_SCAN_FNC_PTR fvec = (HJOIN_SCAN_FNC_PTR) malloc (sizeof (HJOIN_SCAN_FUNC) * (depth + 1));
+  if (fvec == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_SCAN_FUNC) * (depth + 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  int level = 0;
+  for (XASL_NODE * x = root_xasl; x != NULL; x = x->scan_ptr, level++)
+    {
+      if (level > 0 && x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
+	{
+	  fvec[level] = qexec_execute_hash_probe;
+	}
+      else
+	{
+	  fvec[level] = qexec_execute_scan_public;
+	}
+    }
+  fvec[depth] = NULL;
+
+  /* Reopen any downstream non-TARGET_HASH_PROBE scans (e.g. mixed HJ -> NL chain) for Phase 2. */
+  int err = NO_ERROR;
+  bool reopened_nl = false;
+  for (XASL_NODE * x = root_xasl->scan_ptr; x != NULL; x = x->scan_ptr)
+    {
+      if (x->spec_list != NULL && x->spec_list->type != TARGET_HASH_PROBE)
+	{
+	  for (ACCESS_SPEC_TYPE * sp = x->spec_list; sp != NULL; sp = sp->next)
+	    {
+	      err = qexec_reopen_scan_for_hash_phase2 (thread_p, x, sp, xasl_state);
+	      if (err != NO_ERROR)
+		{
+		  goto cleanup;
+		}
+	    }
+	  x->curr_spec = x->spec_list;
+	  reopened_nl = true;
+	}
+    }
+
+  /* Walk stages strictly top-down (k = 1 .. depth - 1) so Phase 2 rows hitting a later spilled stage
+   * append to that later stage's open probe_spill[p] and get drained when the loop reaches it. */
+  {
+    bool stop_early = false;
+    level = 1;
+    for (XASL_NODE * x = root_xasl->scan_ptr; x != NULL && !stop_early; x = x->scan_ptr, level++)
+      {
+	if (x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
+	  {
+	    err = hjoin_p2_drain_stage (thread_p, root_xasl, x, xasl_state, tplrec, &fvec[level + 1], &stop_early);
+	    if (err != NO_ERROR)
+	      {
+		break;
+	      }
+	  }
+      }
+  }
+
+cleanup:
+  if (reopened_nl)
+    {
+      for (XASL_NODE * x = root_xasl->scan_ptr; x != NULL; x = x->scan_ptr)
+	{
+	  if (x->spec_list != NULL && x->spec_list->type != TARGET_HASH_PROBE)
+	    {
+	      for (ACCESS_SPEC_TYPE * sp = x->spec_list; sp != NULL; sp = sp->next)
+		{
+		  qexec_close_scan_for_hash_phase2 (thread_p, sp);
+		}
+	      x->curr_spec = NULL;
+	    }
+	}
+    }
+  free (fvec);
+  return err;
 }
