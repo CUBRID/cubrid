@@ -589,6 +589,7 @@ enum param_id
   PRM_ID_INDEX_BUILD_PARALLEL_LEAF,
 
   PRM_ID_ENABLE_ACCOUNT_POLICY,
+  PRM_ID_OOS_TRIGGER_THRESHOLD,
 
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
