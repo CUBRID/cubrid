@@ -199,8 +199,28 @@ case "${1:-startup}" in
     grep -qE '^ +0 *$' "$work_dir/output" || fail 'createdb -r did not replace the database'
     printf 'PASS: OOS threshold createdb -r checks\n'
     ;;
+  copy)
+    # copydb -r deletes the target and then restarts the source. The source must restart with its own parameters,
+    # not with those of the target it deleted: 8192 for oos_threshold_dst is out of range for the 4K source.
+    configure 0
+    for db in src dst; do
+      mkdir -p "$work_dir/$db"
+      cubrid createdb --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+        -F "$work_dir/$db" "oos_threshold_$db" en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 \
+        || fail "createdb failed on oos_threshold_$db"
+    done
+    query oos_threshold_src 'create table t_copy (a int); insert into t_copy values (5)' || fail 'could not create t_copy'
+    printf '[common]\noos_trigger_threshold=0\n[@oos_threshold_src]\noos_trigger_threshold=2000\n[@oos_threshold_dst]\noos_trigger_threshold=8192\n' \
+      > "$CUBRID_CONF_FILE"
+    cubrid copydb -r -F "$work_dir/dst" -L "$work_dir/dst" oos_threshold_src oos_threshold_dst \
+      < /dev/null > "$work_dir/output" 2>&1 || fail 'copydb -r failed to restart the source after it deleted the target'
+    configure 0
+    query oos_threshold_dst 'select a from t_copy' || fail 'the copied database did not open'
+    grep -qE '^ +5 *$' "$work_dir/output" || fail 'the copied database does not have the rows of the source'
+    printf 'PASS: OOS threshold copydb -r checks\n'
+    ;;
   *)
-    printf 'usage: %s [startup|system|replace]\n' "$0" >&2
+    printf 'usage: %s [startup|system|replace|copy]\n' "$0" >&2
     exit 2
     ;;
 esac

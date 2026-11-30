@@ -1715,6 +1715,14 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	    {
 	      goto exit_on_error;
 	    }
+
+	  /* boot_remove_all_volumes reloads the system parameters without the [@db_name] section. Load them again for
+	   * the new database, so that it is created with the values checked above. */
+	  if (sysprm_load_and_init (client_credential->get_db_name (), NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
+	      goto exit_on_error;
+	    }
 	}
     }
 
@@ -5329,9 +5337,7 @@ boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const
 	  return ER_FAILED;
 	}
 
-      /* Read the [@db_name] section too. Without it, [common] would overwrite the values the caller loaded for this
-       * database, and createdb -r would create the new database with other values than those it checked. */
-      if (sysprm_load_and_init (fileio_get_base_file_name (db_fullname), NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+      if (sysprm_load_and_init (NULL, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
 	  return ER_FAILED;
