@@ -1001,7 +1001,11 @@ namespace cubload
 	return;
       }
 
-    insert_errors_filtered = has_errors_filtered_for_insert (m_session.get_args().m_ignored_errors);
+    // A filtered error must skip only the row that raised it. locator_multi_insert_force () inserts the batch in one
+    // system operation, so a filtered error raised there would discard every row of the batch. Any filtered error
+    // can be raised during an insert (a unique violation, a function index that fails on a value, ...), so insert one
+    // row at a time whenever an error is filtered.
+    insert_errors_filtered = !m_session.get_args ().m_ignored_errors.empty ();
 
     /* The locator_multi_insert_force() sometimes creates the data page-based log record instead of the record-based log record. In HA, it means that the replication log cannot have an accurate LSA for each insert by loaddb. */
     if (insert_errors_filtered || !HA_DISABLED ())
