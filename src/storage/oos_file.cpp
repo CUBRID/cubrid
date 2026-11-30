@@ -3781,9 +3781,9 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
  *     - oos_fix_page_if_oos reports no page (page deallocated, or no longer an OOS page), OR
  *     - oos_is_slot_empty reports the slot empty (slot removed but page still alive).
  *
- *   Any other failure (real pgbuf_fix error from I/O / interrupt / buffer corruption, or
- *   spage_get_record failing on an occupied slot) is propagated as the probe's return value; callers must
- *   treat that as a failure rather than a successful "gone".
+ *   Any other failure is the probe's return value: a real pgbuf_fix error (I/O, interrupt, buffer
+ *   corruption) keeps its own error, and spage_get_record failing on an occupied slot (a corrupted page)
+ *   is ER_HEAP_OOS_CORRUPTED_RECORD. Callers must treat it as a failure rather than a successful "gone".
  */
 int
 oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
@@ -3818,9 +3818,10 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
       *out_exists = true;
       return NO_ERROR;
     }
-  ASSERT_ERROR ();
-  int errid = er_errid ();
-  return errid != NO_ERROR ? errid : ER_FAILED;
+  /* The slot is occupied, so its record is unreadable only on a corrupted page (as in oos_fix_expected_chunk). */
+  oos_error ("spage_get_record failed on an occupied slot at volid=%d, pageid=%d, slotid=%d", OID_AS_ARGS (&oid));
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+  return ER_HEAP_OOS_CORRUPTED_RECORD;
 }
 
 /*
@@ -3853,9 +3854,10 @@ oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_exists)
  *       RVOOS_NOTIFY_VACUUM consumer. An error leaves the linked prefix that a rerun finishes; the
  *       postpone callers stop the server rather than report the reclaim as done (fail-stop), so
  *       restart recovery reruns their durable postpone. The notification consumer leaves a wait that
- *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain is the exception: it is
- *       rejected before anything is modified, so a rerun fails the same way, and the callers leave
- *       it (oos_reclaim_skip_if_permanent).
+ *       timed out to a later run of its log block instead (CBRD-28377). A malformed chain is the exception: a rerun
+ *       fails the same way, so the callers leave it (oos_reclaim_skip_if_permanent). A malformed reference or link
+ *       is rejected by the read-only walk before anything is modified; a slot that only the delete pass finds
+ *       unreadable (a corrupted page) stops the delete after the chunks behind it were deleted.
  *
  *       Page deallocation is NOT done here. Every page the delete empties enters the file's
  *       emptied-page set, which the next growth checks; vacuum also reclaims them at once via
@@ -4137,7 +4139,8 @@ oos_reclaim_fail_stop (THREAD_ENTRY *thread_p, int error, const VFID &oos_vfid, 
 }
 
 /* Returns true, after reporting the chain, for an error that a rerun of the same reclaim hits again: a malformed
- * chain or intent, rejected before anything is modified. Stopping the server cannot finish such a reclaim, because
+ * chain or intent, rejected before anything is modified, or a corrupted chunk, which can also stop a delete after
+ * the chunks behind it were deleted. Stopping the server cannot finish such a reclaim, because
  * restart recovery reruns the same postpone and stops again, so the database never opens. The chain is left in
  * place as a space leak. Any other error may clear on a rerun and stays a fail-stop. */
 static bool
