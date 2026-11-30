@@ -508,7 +508,7 @@ static void mq_remove_analytic_constant_sort_specs (PARSER_CONTEXT * parser, PT_
 static PT_NODE *mq_resolve_n_check_using_index (PARSER_CONTEXT * parser, PT_NODE * statement,
 						bool aggregate_rewrote_as_derived);
 static int mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * new_select_list,
-				   PT_NODE * old_select_list);
+				   PT_NODE * old_select_list, bool implicit_oid);
 static void mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -17433,7 +17433,7 @@ mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_q
 static PT_NODE *
 mq_update_analytic_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * new_select_list, PT_NODE * old_select_list)
 {
-  if (mq_update_analytic_pos (parser, new_select_list, new_select_list, old_select_list) != NO_ERROR)
+  if (mq_update_analytic_pos (parser, new_select_list, new_select_list, old_select_list, true) != NO_ERROR)
     {
       return NULL;
     }
@@ -17449,13 +17449,15 @@ mq_update_analytic_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * new_select
  *   node_list(in): nodes in which analytic functions are searched for
  *   new_select_list(in):
  *   old_select_list(in):
+ *   implicit_oid(in): a select list may start with the OID column of a class, which positions do not count; false for
+ *                     the select lists of derived tables, whose first PT_TYPE_OBJECT column is a column of the query
  *
  * NOTE: An analytic function can be nested in an expression or a function (e.g. x - LAG (x) OVER (...)),
  * so their arguments are also searched, in the same way as pt_to_analytic_final_node().
  */
 static int
 mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * new_select_list,
-			PT_NODE * old_select_list)
+			PT_NODE * old_select_list, bool implicit_oid)
 {
   PT_NODE *partition_by, *order_by;
   PT_NODE *col, *link, *order_list, *order, *value;
@@ -17496,7 +17498,7 @@ mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * 
 	      value = order->info.sort_spec.expr;
 	      old_index = value->info.value.data_value.i;
 
-	      if (old_select_list->type_enum != PT_TYPE_OBJECT)
+	      if (!implicit_oid || old_select_list->type_enum != PT_TYPE_OBJECT)
 		{
 		  old_index -= 1;
 		}
@@ -17519,7 +17521,7 @@ mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * 
 	      for (new_select_node = new_select_list, index = 1; new_select_node;
 		   new_select_node = new_select_node->next, index++)
 		{
-		  if (new_select_node->type_enum == PT_TYPE_OBJECT)
+		  if (implicit_oid && new_select_node->type_enum == PT_TYPE_OBJECT)
 		    {
 		      continue;
 		    }
@@ -17550,9 +17552,12 @@ mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * 
 	}
       else if (PT_IS_EXPR_NODE (col))
 	{
-	  if (mq_update_analytic_pos (parser, col->info.expr.arg1, new_select_list, old_select_list) != NO_ERROR
-	      || mq_update_analytic_pos (parser, col->info.expr.arg2, new_select_list, old_select_list) != NO_ERROR
-	      || mq_update_analytic_pos (parser, col->info.expr.arg3, new_select_list, old_select_list) != NO_ERROR)
+	  if (mq_update_analytic_pos (parser, col->info.expr.arg1, new_select_list, old_select_list,
+				      implicit_oid) != NO_ERROR
+	      || mq_update_analytic_pos (parser, col->info.expr.arg2, new_select_list, old_select_list,
+					 implicit_oid) != NO_ERROR
+	      || mq_update_analytic_pos (parser, col->info.expr.arg3, new_select_list, old_select_list,
+					 implicit_oid) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -17560,7 +17565,7 @@ mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list, PT_NODE * 
       else if (PT_IS_FUNCTION (col))
 	{
 	  if (mq_update_analytic_pos (parser, col->info.function.arg_list, new_select_list,
-				      old_select_list) != NO_ERROR)
+				      old_select_list, implicit_oid) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -17924,7 +17929,13 @@ mq_share_text_drop_lists (PARSER_CONTEXT * parser, MQ_SHARE_TEXT * text, PT_NODE
 	      text->failed = true;
 	      return;
 	    }
-	  sort->info.sort_spec.expr = item;
+	  /* the expression alone: the rest of the select list, dropped below, differs by the columns a member reads */
+	  sort->info.sort_spec.expr = parser_copy_tree (parser, item);
+	  if (sort->info.sort_spec.expr == NULL)
+	    {
+	      text->failed = true;
+	      return;
+	    }
 	}
       query->info.query.q.select.list = NULL;
     }
@@ -18176,11 +18187,8 @@ mq_share_analytic_keys_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
 	      /* an expression key is in the column itself */
 	      continue;
 	    }
-	  pos = sort->info.sort_spec.expr->info.value.data_value.i;
-	  if (keys->list->type_enum != PT_TYPE_OBJECT)
-	    {
-	      pos -= 1;
-	    }
+	  /* a derived table's select list has no OID column: its first PT_TYPE_OBJECT column is a column of the query */
+	  pos = sort->info.sort_spec.expr->info.value.data_value.i - 1;
 	  col = pt_get_node_from_list (keys->list, pos);
 	  if (col == NULL)
 	    {
@@ -18370,7 +18378,8 @@ mq_share_make_producer (PARSER_CONTEXT * parser, PT_NODE ** members, int n_membe
 	      keys.list = member_list;
 	      (void) parser_walk_tree (parser, new_item, mq_share_analytic_keys_pre, &keys, NULL, NULL);
 	      if (keys.failed || pt_has_error (parser)
-		  || mq_update_analytic_pos (parser, new_item, body->info.query.q.select.list, member_list) != NO_ERROR)
+		  || mq_update_analytic_pos (parser, new_item, body->info.query.q.select.list, member_list,
+					     false) != NO_ERROR)
 		{
 		  /* the columns the keys point at were found movable when the group was made */
 		  assert (!keys.failed);
@@ -18435,8 +18444,8 @@ mq_share_make_producer (PARSER_CONTEXT * parser, PT_NODE ** members, int n_membe
 		}
 	    }
 	}
-      if (mq_update_analytic_pos (parser, body->info.query.q.select.list, body->info.query.q.select.list, old_list)
-	  != NO_ERROR)
+      if (mq_update_analytic_pos (parser, body->info.query.q.select.list, body->info.query.q.select.list, old_list,
+				  false) != NO_ERROR)
 	{
 	  PT_INTERNAL_ERROR (parser, "share group producer");
 	  return NULL;
