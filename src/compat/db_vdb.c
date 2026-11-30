@@ -5089,8 +5089,8 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
   int save_level;
   DB_CLASS_MODIFICATION_STATUS cls_status;
 
-  /* the rewrites of the kept tree, such as a join elimination, hold only for the schema it was compiled under */
-  cls_status = pt_has_modified_class (parser, statement);
+  /* a FK join elimination of the kept tree holds only while the removed PK tables keep their schema */
+  cls_status = pt_has_modified_fk_reduced_class (parser, statement);
   if (cls_status == DB_CLASS_MODIFIED)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
