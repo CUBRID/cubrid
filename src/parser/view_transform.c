@@ -9208,6 +9208,28 @@ mq_translate_local (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg
       statement = mq_translate_merge (parser, statement);
       break;
 
+    case PT_SPEC:
+      if (statement->info.spec.derived_table_type == PT_IS_SUBQUERY
+	  && PT_IS_SELECT (statement->info.spec.derived_table)
+	  && PT_IS_ORDER_DEPENDENT (statement->info.spec.derived_table))
+	{
+	  PT_NODE *attr = statement->info.spec.as_attr_list;
+	  int col_cnt = pt_length_of_select_list (statement->info.spec.derived_table->info.query.q.select.list,
+						  INCLUDE_HIDDEN_COLUMNS);
+
+	  /* the wrapper of an order dependent query drops the hidden columns semantic check made ha_N attrs for */
+	  for (int i = 1; attr != NULL && i < col_cnt; i++)
+	    {
+	      attr = attr->next;
+	    }
+	  if (col_cnt > 0 && attr != NULL && attr->next != NULL)
+	    {
+	      parser_free_tree (parser, attr->next);
+	      attr->next = NULL;
+	    }
+	}
+      break;
+
     default:
       break;
     }
