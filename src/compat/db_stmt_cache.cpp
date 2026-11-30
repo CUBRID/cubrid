@@ -76,7 +76,7 @@ namespace stmt_cache
       }
   }
 
-  /* the current user's privileges on a class */
+  /* the current user's privileges on a class; the error of a failure is left for the caller */
   static int
   class_privilege (const char *class_name, unsigned int *privilege)
   {
@@ -87,10 +87,16 @@ namespace stmt_cache
     if (class_mop == NULL || au_fetch_class_force (class_mop, &class_, AU_FETCH_READ) != NO_ERROR
 	|| au_get_class_privilege (class_mop, privilege) != NO_ERROR)
       {
-	er_clear ();
 	return ER_FAILED;
       }
     return NO_ERROR;
+  }
+
+  /* an error that ended the transaction or cancelled the request; a new compilation would have reported it */
+  static bool
+  ends_request (int error)
+  {
+    return ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || ER_IS_SERVER_DOWN_ERROR (error) || error == ER_INTERRUPTED;
   }
 
   /* a compilation resting on more than its classes: a synonym, a stored routine or a method (EXECUTE is checked when
@@ -179,6 +185,7 @@ namespace stmt_cache
       {
 	if (class_privilege (parser->lcks_classes[i], &privileges_of (record)[i]) != NO_ERROR)
 	  {
+	    er_clear ();
 	    free (record);
 	    return;
 	  }
@@ -219,7 +226,6 @@ namespace stmt_cache
       }
     if (db_has_modified_class (session, 0) != DB_CLASS_NOT_MODIFIED)
       {
-	er_clear ();
 	return false;
       }
     record->auth_epoch = au_authorization_cache_epoch ();
@@ -227,21 +233,12 @@ namespace stmt_cache
   }
 
   /* the lock a new compilation's class prefetch takes for a repeatable read transaction (pt_class_pre_fetch ()): it
-   * makes another such transaction's ADD COLUMN ... NOT NULL wait. A new compilation asks again and reports a
-   * failure. */
+   * makes another such transaction's ADD COLUMN ... NOT NULL wait */
   static bool
   lock_rep_read ()
   {
-    if (TM_TRAN_ISOLATION () < TRAN_REPEATABLE_READ || TM_TRAN_REP_READ_LOCK () != NULL_LOCK)
-      {
-	return true;
-      }
-    if (tran_lock_rep_read (S_LOCK) != NO_ERROR)
-      {
-	er_clear ();
-	return false;
-      }
-    return true;
+    return TM_TRAN_ISOLATION () < TRAN_REPEATABLE_READ || TM_TRAN_REP_READ_LOCK () != NULL_LOCK
+	   || tran_lock_rep_read (S_LOCK) == NO_ERROR;
   }
 
   store::store (int capacity)
@@ -287,9 +284,10 @@ namespace stmt_cache
   }
 
   DB_SESSION *
-  store::take (const char *sql, int variant)
+  store::take (const char *sql, int variant, int *error)
   {
     assert (m_owner == std::this_thread::get_id ());
+    *error = NO_ERROR;
     sync ();
     for (entry &e : m_entries)
       {
@@ -301,13 +299,23 @@ namespace stmt_cache
 	  }
 
 	DB_SESSION *session = e.session;
+	er_clear ();
 	if (still_holds (session) && lock_rep_read ())
 	  {
 	    e.session = NULL;
 	  }
 	else
 	  {
+	    /* any other error a new compilation meets again and reports as it would without the store */
 	    session = NULL;
+	    if (ends_request (er_errid ()))
+	      {
+		*error = er_errid ();
+	      }
+	    else
+	      {
+		er_clear ();
+	      }
 	  }
 	drop (e);
 	return session;

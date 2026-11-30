@@ -1641,7 +1641,14 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 
   if (stmt_cache_serves (flag, replace_rule_idx))
     {
-      session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode);
+      int cache_error;
+
+      session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode, &cache_error);
+      if (cache_error != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (cache_error, DBMS_ERROR_INDICATOR);
+	  goto prepare_error;
+	}
       if (session != NULL)
 	{
 	  stmt_id = 1;

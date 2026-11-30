@@ -414,17 +414,12 @@ stmt_cache_variant (char flag, char auto_commit_mode)
   return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
 }
 
-/* the caller owns the session from here on */
+/* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
+ * cache is on, as hm_stmt_cache_put (). */
 void *
-hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode)
+hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error)
 {
-  STMT_CACHE_STORE *store = stmt_cache_get ();
-
-  if (store == NULL)
-    {
-      return NULL;
-    }
-  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode));
+  return stmt_cache_get ()->take (sql, stmt_cache_variant (flag, auto_commit_mode), error);
 }
 
 /* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */

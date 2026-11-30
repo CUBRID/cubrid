@@ -55,8 +55,10 @@ namespace stmt_cache
        * statement resting on nothing but the classes it locked; none to any other. The session must own its text
        * (db_open_buffer_copy ()): a kept session outlives the caller's buffer. */
       void make_record (DB_SESSION *session);
-      /* the caller owns the session from here on; NULL when none is kept or it no longer holds */
-      DB_SESSION *take (const char *sql, int variant);
+      /* the caller owns the session from here on; NULL when none is kept or it no longer holds. *error is an error
+       * that ended the transaction or cancelled the request while the kept one was checked, for the caller to report
+       * as that of a new compilation. */
+      DB_SESSION *take (const char *sql, int variant, int *error);
       /* the store owns a session with a record from here on; the least recently kept entry makes room. One recorded
        * before the store was last emptied is closed instead: what emptied it may have made it stale. */
       void put (const char *sql, int variant, DB_SESSION *session);
