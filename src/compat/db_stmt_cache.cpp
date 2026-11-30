@@ -147,6 +147,11 @@ namespace stmt_cache
       {
 	return;
       }
+    /* the RECOMPILE hint asks for a new plan at every PREPARE */
+    if (session->statements[0]->flag.recompile)
+      {
+	return;
+      }
     (void) parser_walk_tree (parser, session->statements[0], find_unkept, &unkept, NULL, NULL);
     if (unkept)
       {
