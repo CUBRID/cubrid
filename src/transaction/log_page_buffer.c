@@ -7871,8 +7871,8 @@ error_cannot_chkpt:
 
   if (bestspace_busy)
     {
-      /* a heap's bestspace upkeep is paused (a TDE apply, a file destroy) or its file header is busy: a retry would
-       * fail the same way meanwhile, so the next checkpoint comes at the usual interval or log size */
+      /* a heap's bestspace upkeep is paused (a TDE apply, a file destroy) or its file header cannot be read: a retry
+       * would fail the same way meanwhile, so the next checkpoint comes at the usual interval or log size */
       log_Gl.run_nxchkpt_atpageid = (log_Gl.hdr.append_lsa.load ().pageid + log_Gl.chkpt_every_npages);
     }
   else

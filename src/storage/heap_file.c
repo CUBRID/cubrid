@@ -20902,16 +20902,53 @@ heap_bsmap_fix_header (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER
 }
 
 /*
+ * heap_bsmap_wait_file_header () - read the file header of a heap, waiting for its latch, with no page latched
+ *   return: FOUND when it names the heap's header page; GONE when the file is gone or names another page; UNKNOWN when
+ *	     the caller holds a page, the read fails, or the file is being created
+ *
+ * Note: for a caller that found the file header busy under the heap header latch, released that latch, and has begun
+ *	 work on the file (bestspace_registry::begin_work ()). The wait holds nothing that a holder of the file header
+ *	 waits for: a destroy or a TDE change latches the file header and then every page of the file, but it quiesces
+ *	 the file first, which waits for that work. So once the file header names the page, the file stays until the
+ *	 work ends, and the caller latches the heap header again.
+ */
+static FILE_HEAP_HEADER_STATE
+heap_bsmap_wait_file_header (THREAD_ENTRY * thread_p, const HFID * hfid)
+{
+  FILE_HEAP_HEADER_STATE state;
+  VPID vpid;
+
+  if (pgbuf_get_hold_count (thread_p) != 0)
+    {
+      /* a page held across the wait could be one that the holder of the file header waits for */
+      return FILE_HEAP_HEADER_UNKNOWN;
+    }
+  if (file_probe_heap_header (thread_p, &hfid->vfid, PGBUF_UNCONDITIONAL_LATCH, &state, &vpid) != NO_ERROR)
+    {
+      return FILE_HEAP_HEADER_UNKNOWN;
+    }
+  if (state == FILE_HEAP_HEADER_FOUND && (vpid.volid != hfid->vfid.volid || vpid.pageid != hfid->hpgid))
+    {
+      return FILE_HEAP_HEADER_GONE;
+    }
+  return state;
+}
+
+/*
  * heap_bsmap_fix_pinned_header () - write latch the header page of a pinned heap if it still heads that heap's file
  *   return: NO_ERROR, with watcher->pgptr NULL when it is not or cannot be told now (*busy); or an error
- *   busy(out): the file header could not be read without waiting, and the bestspace is not dropped
+ *   wait(in): when the file header is busy, wait for it with the header page released (heap_bsmap_wait_file_header ());
+ *	       the caller has begun work on the file
+ *   busy(out): the file header could not be read (without waiting, when wait is false), and the bestspace is not
+ *		dropped
  *
  * Note: a bestspace can outlive its file, and the page may be another heap's header by now. Once the file header, read
  *	 without waiting under the heap header latch, names this page, the file cannot go away while the latch is held.
+ *	 The checkpoint waits for a busy file header instead of failing: a parallel load can hold it most of the time.
  */
 static int
 heap_bsmap_fix_pinned_header (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin,
-			      PGBUF_WATCHER * watcher, bool * busy)
+			      PGBUF_WATCHER * watcher, bool wait, bool * busy)
 {
   FILE_HEAP_HEADER_STATE state;
   VPID check_vpid;
@@ -20931,6 +20968,20 @@ heap_bsmap_fix_pinned_header (THREAD_ENTRY * thread_p, cubstorage::bestspace_reg
 	{
 	  /* published and absorbed under this latch */
 	  assert (pin->entry->is_absorbed ());
+	  return NO_ERROR;
+	}
+      if (state == FILE_HEAP_HEADER_UNKNOWN && wait)
+	{
+	  pgbuf_ordered_unfix (thread_p, watcher);
+	  state = heap_bsmap_wait_file_header (thread_p, &pin->hfid);
+	  if (state == FILE_HEAP_HEADER_FOUND)
+	    {
+	      /* the file stays while the work lasts; the bestspace was published and absorbed under an earlier latch */
+	      error = heap_bsmap_fix_header (thread_p, &pin->hfid, watcher);
+	      assert (error != NO_ERROR || watcher->pgptr == NULL || pin->entry->is_absorbed ());
+	      return error;
+	    }
+	  *busy = state == FILE_HEAP_HEADER_UNKNOWN && !cubstorage::bestspaces.is_dropped (*pin);
 	  return NO_ERROR;
 	}
       /* UNKNOWN: busy, unless dropped meanwhile. Otherwise a bestspace left behind */
@@ -21439,11 +21490,12 @@ heap_bsmap_take_loaded_locked (HEAP_BSMAP_PENDING * list, void *arg)
 /*
  * heap_bsmap_apply_group () - checkpoint step a for one group of the pending table
  *   return: error code: the checkpoint fails, and the group is back in the table
- *   busy(out): set when the error is only that the heap's upkeep is paused or its file header is busy
+ *   busy(out): set when the error is only that the heap's upkeep is paused or its file header cannot be read
  *
  * Note: the file header is read again under the header latch, without waiting (a destroy latches it, then waits for
- *	 the pages). Once it names this page the file cannot go away, and a heap's group is dropped before its file is
- *	 destroyed, so what is taken from the group is this heap's.
+ *	 the pages); when it is busy, again waiting, with the header latch released (heap_bsmap_wait_file_header ()).
+ *	 Once it names this page the file cannot go away, and a heap's group is dropped before its file is destroyed, so
+ *	 what is taken from the group is this heap's.
  */
 static int
 heap_bsmap_apply_group (THREAD_ENTRY * thread_p, std::uint64_t group, bool * busy)
@@ -21515,7 +21567,22 @@ heap_bsmap_apply_group (THREAD_ENTRY * thread_p, std::uint64_t group, bool * bus
   (void) file_probe_heap_header (thread_p, &vfid, PGBUF_CONDITIONAL_LATCH, &state, &check_vpid);
   if (state == FILE_HEAP_HEADER_UNKNOWN)
     {
-      /* a destroy, a mark-delete or a creation holds the file header: a group with anything fails the checkpoint */
+      /* busy: wait for it with the header latch released, as the work begun above allows */
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+      state = heap_bsmap_wait_file_header (thread_p, &hfid);
+      if (state == FILE_HEAP_HEADER_FOUND)
+	{
+	  check_vpid = hdr_vpid;
+	  error = heap_bsmap_fix_header (thread_p, &hfid, &hdr_watcher);
+	  if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
+	    {
+	      goto end;
+	    }
+	}
+    }
+  if (state == FILE_HEAP_HEADER_UNKNOWN)
+    {
+      /* the file header could not be read, or the file is being created: a group with anything fails the checkpoint */
       if (cubstorage::bestspace_pending.has_group (group))
 	{
 	  er_log_debug (ARG_FILE_LINE, "heap_bsmap_apply_group: file %d|%d cannot be checked, its pending group stays",
@@ -21813,7 +21880,7 @@ heap_bsmap_write_loaded_inline (THREAD_ENTRY * thread_p, const HFID * hfid, PGBU
  * heap_bsmap_write_loaded () - checkpoint step b for one loaded map: publish what its shard slots know, then write
  *				 its persist-dirty sectors that have a place on disk under the heap's header write latch
  *   return: error code (the checkpoint fails; the bits not written are set again)
- *   busy(out): set when the error is only that the heap's upkeep is paused or its file header is busy
+ *   busy(out): set when the error is only that the heap's upkeep is paused or its file header cannot be read
  *
  * Note: no change is lost: a change sets the persist-dirty bit after the code, and the bits are taken before the
  *	 codes are read under the page latch, so a later change sets its bit again. The header latch keeps the layout
@@ -21862,7 +21929,7 @@ heap_bsmap_write_loaded (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry
     }
 
   er_stack_push ();
-  error = heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, &header_busy);
+  error = heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, true, &header_busy);
   if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
     {
       if (header_busy)
@@ -21995,7 +22062,7 @@ heap_bsmap_pending_any (void)
 /*
  * heap_bestspace_checkpoint () - write the bestspace maps: a. the pending table, b. the loaded maps
  *   return: error code: the checkpoint fails, so the previous one stays valid
- *   busy(out): set when the error is only that a heap's upkeep is paused or its file header is busy
+ *   busy(out): set when the error is only that a heap's upkeep is paused or its file header cannot be read
  *
  * Note: logpb_checkpoint () calls it after the page flush; the shutdown calls it too, as log_final () does not
  *	 checkpoint a clean shutdown. An error leaves what was not written persist-dirty or pending.
@@ -22883,7 +22950,7 @@ heap_bsmap_maintain (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pi
   check_interrupt = logtb_set_check_interrupt (thread_p, false);
   er_stack_push ();
 
-  error = heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, &busy);
+  error = heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, false, &busy);
   if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
     {
       /* the heap is gone, or a bestspace left behind; or its file header is busy now: a later round */
