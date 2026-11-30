@@ -963,6 +963,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 /*
  * Macros to access bit fields
  */
+/* the largest integer list the parameter parser accepts (sysprm_generate_new_value) */
+#define PRM_MAX_INT_LIST_COUNT 1023
+
 #define PRM_USER_CAN_CHANGE(x)     ((x)->static_flag & PRM_USER_CHANGE)
 #define PRM_IS_FOR_CLIENT(x)       ((x)->static_flag & PRM_FOR_CLIENT)
 #define PRM_IS_FOR_SERVER(x)       ((x)->static_flag & PRM_FOR_SERVER)
@@ -6238,6 +6241,9 @@ static int prm_read_and_parse_ini_file (const char *prm_file_name, const char *d
 static void prm_report_bad_entry (const char *key, int line, int err, const char *where);
 static SYSPRM_ERR sysprm_get_param_range (SYSPRM_PARAM * prm, void *min, void *max);
 static int prm_check_range (SYSPRM_PARAM * prm, void *value);
+#if defined (SERVER_MODE)
+static SYSPRM_ERR prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value);
+#endif /* SERVER_MODE */
 static int prm_set (SYSPRM_PARAM * prm, const char *value, bool set_flag);
 static int prm_set_force (SYSPRM_PARAM * prm, const char *value);
 static int prm_set_default (SYSPRM_PARAM * prm);
@@ -9126,6 +9132,132 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
   return PRM_ERR_NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * prm_check_stored_range () - check a value that is already in the stored unit against the limits of the parameter
+ *
+ * return     : PRM_ERR_NO_ERROR or PRM_ERR_BAD_RANGE
+ * prm (in)   : system parameter
+ * value (in) : value in the stored unit, as a client packs it after sysprm_generate_new_value
+ *
+ * NOTE: prm_check_range converts a value from the user unit and compares the result with the limits, so the limits
+ *       are in the stored unit and this function compares the value with them directly. The rounding of the float
+ *       limits of a parameter with a different unit is the same as in prm_check_range, so a value the client accepts
+ *       is accepted here too. Types without limits (bool, string, integer list) are not checked, as on the client.
+ */
+static SYSPRM_ERR
+prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
+{
+  if (PRM_IS_INTEGER (prm) || PRM_IS_KEYWORD (prm))
+    {
+      if ((prm->upper_limit.is_null == false && PRM_GET_INT (prm->upper_limit) < value->i)
+	  || (prm->lower_limit.is_null == false && PRM_GET_INT (prm->lower_limit) > value->i))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+    }
+  else if (PRM_IS_FLOAT (prm))
+    {
+      float lower = 0, upper = 0;
+
+      if (prm->upper_limit.is_null == false)
+	{
+	  upper = PRM_GET_FLOAT (prm->upper_limit);
+	}
+      if (prm->lower_limit.is_null == false)
+	{
+	  lower = PRM_GET_FLOAT (prm->lower_limit);
+	}
+      if (PRM_DIFFERENT_UNIT (prm))
+	{
+	  upper = ceilf (upper * 100) / 100;
+	  lower = ceilf (lower * 100) / 100;
+	}
+
+      if ((prm->upper_limit.is_null == false && upper < value->f)
+	  || (prm->lower_limit.is_null == false && lower > value->f))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+    }
+  else if (PRM_IS_BIGINT (prm))
+    {
+      if ((prm->upper_limit.is_null == false && PRM_GET_BIGINT (prm->upper_limit) < value->bi)
+	  || (prm->lower_limit.is_null == false && PRM_GET_BIGINT (prm->lower_limit) > value->bi))
+	{
+	  return PRM_ERR_BAD_RANGE;
+	}
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+
+/*
+ * sysprm_check_server_assignments () - check on the server a list of changes a client asked for
+ *
+ * return	     : PRM_ERR_NO_ERROR or the error of the first change that is refused
+ * assignments (in)  : list of changes unpacked from the request
+ * need_dba (out)    : true if a change is for a parameter only a DBA group member may change
+ *
+ * NOTE: The client checks the same rules before it sends the request (sysprm_validate_change_parameters and
+ *       db_set_system_parameters), but the server cannot trust the request. The checks are:
+ *       - the parameter can be changed on-line (PRM_USER_CHANGE, or PRM_TEST_CHANGE in test mode);
+ *       - the value is within the limits of the parameter;
+ *       - the time zone string is a valid region, because applying it reads the string;
+ *       - a parameter that is not a session parameter for the client needs a DBA group member, which the caller
+ *         checks, because it needs the transaction of the client.
+ *       Changes for parameters that are neither for server nor for session are skipped, as when they are applied
+ *       (sysprm_change_parameter_values): a client sends them in the same request.
+ */
+SYSPRM_ERR
+sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba)
+{
+  const SYSPRM_PARAM *prm = NULL;
+  SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+
+  assert (need_dba != NULL);
+  *need_dba = false;
+
+  for (; assignments != NULL; assignments = assignments->next)
+    {
+      prm = GET_PRM (assignments->prm_id);
+      if (!PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_SESSION (prm))
+	{
+	  /* not applied on the server */
+	  continue;
+	}
+
+      if (!PRM_USER_CAN_CHANGE (prm) && !(PRM_TEST_CHANGE_ONLY (prm) && prm_get_bool_value (PRM_ID_TEST_MODE)))
+	{
+	  return PRM_ERR_CANNOT_CHANGE;
+	}
+
+      if (prm->id == PRM_ID_TIMEZONE)
+	{
+	  const char *tz_str = assignments->value.str;
+
+	  if (tz_str == NULL || tz_str_to_region (tz_str, strlen (tz_str), NULL) != NO_ERROR)
+	    {
+	      return PRM_ERR_BAD_VALUE;
+	    }
+	}
+
+      rc = prm_check_stored_range (prm, &assignments->value);
+      if (rc != PRM_ERR_NO_ERROR)
+	{
+	  return rc;
+	}
+
+      if (!PRM_IS_FOR_CLIENT (prm) || !PRM_IS_FOR_SESSION (prm))
+	{
+	  *need_dba = true;
+	}
+    }
+
+  return PRM_ERR_NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
 /*
  * sysprm_generate_new_value () - converts string into a system parameter value
  *
@@ -11853,6 +11985,11 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 	  {
 	    value->integer_list = NULL;
 	  }
+	else if (temp < 0 || temp > PRM_MAX_INT_LIST_COUNT)
+	  {
+	    /* the count comes from the peer; a client never sends more than its parser accepts */
+	    return NULL;
+	  }
 	else
 	  {
 	    value->integer_list = (int *) malloc ((temp + 1) * OR_INT_SIZE);
@@ -12110,6 +12247,12 @@ sysprm_unpack_assign_values (char *ptr, SYSPRM_ASSIGN_VALUE ** assign_values_ptr
 	}
 
       ptr = or_unpack_int (ptr, &tmp);
+      if (tmp < PRM_FIRST_ID || tmp > PRM_LAST_ID)
+	{
+	  /* the id comes from the peer; do not index the parameter table with it */
+	  free_and_init (assign_val);
+	  goto error;
+	}
       assign_val->prm_id = (PARAM_ID) tmp;
 
       ptr = sysprm_unpack_sysprm_value (ptr, &assign_val->value, GET_PRM (assign_val->prm_id)->datatype);
