@@ -4653,6 +4653,11 @@ tf_class_to_disk (MOBJ classobj, RECDES * record)
     {
       /* put all default_expr values in attribute properties */
       rc = tf_attribute_default_expr_to_property (class_->attributes);
+      if (rc != NO_ERROR)
+	{
+	  status = TF_ERROR;
+	  goto exit;
+	}
     }
 
   /*
@@ -4844,6 +4849,17 @@ tf_attribute_put_stream_prop (SM_ATTRIBUTE * attr, const char *prop_name, const 
       return error;
     }
   classobj_put_prop (attr->properties, prop_name, &value);
+
+  /* the property list stores a copy, and a failed copy leaves NULL there without an error: read it back so that
+   * the class is not saved without its DEFAULT */
+  if (classobj_get_prop (attr->properties, prop_name, &value) <= 0 || DB_IS_NULL (&value)
+      || db_get_string_size (&value) != stream_size)
+    {
+      pr_clear_value (&value);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  pr_clear_value (&value);
 
   return NO_ERROR;
 }
