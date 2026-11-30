@@ -613,6 +613,66 @@ TEST (OosBestspaceTest, BestspaceReusedPageHintWithdrawnWhileLatched)
 }
 
 
+// Whether the header page best[] of oos_vfid names vpid.
+static bool
+header_best_names_page (const VFID &oos_vfid, const VPID &vpid)
+{
+  VPID hdr_vpid;
+  EXPECT_EQ (file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid), NO_ERROR);
+  PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  EXPECT_NE (hdr_page, nullptr);
+  if (hdr_page == NULL)
+    {
+      return false;
+    }
+  OOS_HDR_STATS *oos_hdr = bridge_oos_get_header_stats_ptr (thread_p, hdr_page);
+  bool named = false;
+  for (int i = 0; oos_hdr != NULL && i < OOS_NUM_BEST_SPACESTATS; i++)
+    {
+      named = named || VPID_EQ (&oos_hdr->estimates.best[i].vpid, &vpid);
+    }
+  pgbuf_unfix_and_init (thread_p, hdr_page);
+  return named;
+}
+
+
+// ===========================================================================
+// TEST: BestspaceDeletedPageHintsAllWithdrawnWhileLatched (CBRD-28378)
+//
+// A delete publishes the page to both the hash and the header best[]. A lookup that takes the page
+// through the hash must withdraw the best[] entry too; otherwise the next inserter reads best[] after
+// the header latch is released and aims a conditional fix at the page being filled.
+// ===========================================================================
+TEST (OosBestspaceTest, BestspaceDeletedPageHintsAllWithdrawnWhileLatched)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+  RECDES rec{};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes ("deleted then reused", rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_rec (&rec, recdes_free_data_area);
+  OID oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec, oid), NO_ERROR);
+  const VPID page_vpid = { oid.pageid, oid.volid };
+  ASSERT_EQ (test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, oos_vfid, oid), NO_ERROR);
+
+  ASSERT_GT (oos_test_bestspace_hint_freespace (page_vpid), 100) << "the delete must publish the page to the hash";
+  ASSERT_TRUE (header_best_names_page (oos_vfid, page_vpid)) << "the delete must publish the page to best[]";
+
+  VPID found_vpid{NULL_PAGEID, NULL_VOLID};
+  auto page_ptr = bridge_oos_find_best_page (thread_p, oos_vfid, 100, found_vpid);
+  ASSERT_NE (page_ptr, nullptr);
+  ASSERT_TRUE (VPID_EQ (&found_vpid, &page_vpid)) << "the freed page must be reused";
+  EXPECT_EQ (oos_test_bestspace_hint_freespace (page_vpid), -1)
+      << "the hash hint of a page an inserter holds must be withdrawn";
+  EXPECT_FALSE (header_best_names_page (oos_vfid, page_vpid))
+      << "the best[] hint of a page an inserter holds must be withdrawn";
+  page_ptr.reset ();
+
+  ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
+}
+
+
 // ===========================================================================
 // TEST: BestspaceBusyHintTriedOncePerLookup (CBRD-28378)
 //

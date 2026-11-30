@@ -595,6 +595,29 @@ oos_stats_evict_stale_hint (THREAD_ENTRY *thread_p, VPID *candidate_vpid, bool f
     }
 }
 
+/* Withdraws every hint to vpid: the hash entry and each header best[] entry. A delete and a sync scan
+ * publish a page to both, so a page found through one of them is still named by the other. The caller
+ * holds the header page WRITE latch that guards best[]. */
+static void
+oos_stats_withdraw_hints (THREAD_ENTRY *thread_p, VPID *vpid, OOS_BESTSPACE *bestspace)
+{
+  if (oos_Bestspace != NULL)
+    {
+      (void) oos_stats_del_bestspace_by_vpid (thread_p, vpid);
+    }
+  if (bestspace != NULL)
+    {
+      for (int i = 0; i < OOS_NUM_BEST_SPACESTATS; i++)
+	{
+	  if (VPID_EQ (&bestspace[i].vpid, vpid))
+	    {
+	      VPID_SET_NULL (&bestspace[i].vpid);
+	      bestspace[i].freespace = 0;
+	    }
+	}
+    }
+}
+
 static OOS_FINDSPACE
 oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 				  OOS_BESTSPACE *bestspace, int *idx_badspace,
@@ -801,19 +824,10 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	  *out_vpid = candidate_vpid;
 	  found = OOS_FINDSPACE_FOUND;
 
-	  /* Claim the page: withdraw its hint while this thread fills it under the WRITE latch. A hint to a
+	  /* Claim the page: withdraw its hints while this thread fills it under the WRITE latch. A hint to a
 	   * latched page only sends concurrent inserters into failed conditional fixes (CBRD-28378). The caller
-	   * publishes the page's remaining free space to the hash after it releases the latch. A best[] entry
-	   * is withdrawn too; the caller of this function holds the header page WRITE latch that guards it. */
-	  if (found_in_hash)
-	    {
-	      (void) oos_stats_del_bestspace_by_vpid (thread_p, &candidate_vpid);
-	    }
-	  else if (best_array_index >= 0 && best_array_index < OOS_NUM_BEST_SPACESTATS)
-	    {
-	      VPID_SET_NULL (&bestspace[best_array_index].vpid);
-	      bestspace[best_array_index].freespace = 0;
-	    }
+	   * publishes the page's remaining free space to the hash after it releases the latch. */
+	  oos_stats_withdraw_hints (thread_p, &candidate_vpid, bestspace);
 	}
       else
 	{
