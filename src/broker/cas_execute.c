@@ -1452,7 +1452,7 @@ ux_database_shutdown_for_reconnect (void)
 static bool
 stmt_cache_is_on (void)
 {
-  return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->statement_cache_size > 0;
+  return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->max_cached_stmt_count > 0;
 }
 
 /* a PREPARE the statement cache serves: no flag that changes its compilation or its reply, no query replace. Decided

@@ -629,7 +629,7 @@ struct t_shm_appl_server
   int long_query_time;		/* msec */
   int long_transaction_time;	/* msec */
   int max_prepared_stmt_count;
-  int statement_cache_size;
+  int max_cached_stmt_count;
   int num_access_info;
   int acl_chn;
   int cas_rctime;		/* sec */

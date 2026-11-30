@@ -400,9 +400,9 @@ static STMT_CACHE_STORE *stmt_cache_store = NULL;
 static STMT_CACHE_STORE *
 stmt_cache_get (void)
 {
-  if (stmt_cache_store == NULL && shm_appl->statement_cache_size > 0)
+  if (stmt_cache_store == NULL && shm_appl->max_cached_stmt_count > 0)
     {
-      stmt_cache_store = new stmt_cache::store (shm_appl->statement_cache_size);
+      stmt_cache_store = new stmt_cache::store (shm_appl->max_cached_stmt_count);
     }
   return stmt_cache_store;
 }
