@@ -13720,7 +13720,8 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 	{
 	  /* keep the dealloc protection: this page is unfixed again below to read its group id and is not protected by
 	   * a fix while this thread waits to latch the pages it held. it is released when the page is fixed back, or
-	   * at exit. */
+	   * at exit. the protection lives on the bcb the first fix registered on; if that bcb was victimized before
+	   * this fix, the page is now in another bcb and has no protection while unfixed, as before. */
 	  if (pgbuf_ordered_unfix_reused_page (thread_p, req_vpid, fetch_mode, &pgptr))
 	    {
 	      er_status_get_hfid = ER_PB_BAD_PAGEID;
@@ -13885,7 +13886,8 @@ pgbuf_ordered_fix_release (THREAD_ENTRY * thread_p, const VPID * req_vpid, PAGE_
 	      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
 	      if (bufptr == req_avoid_dealloc_bcb)
 		{
-		  /* the fix holds the page in this bcb, so the bcb still has it */
+		  /* the fix holds the page in this bcb, so the bcb still has it. a bcb victimized and loaded again with
+		   * this very page in between is not told apart (see the release at exit). */
 		  pgbuf_bcb_unregister_avoid_deallocation (bufptr);
 		}
 	      req_avoid_dealloc_bcb = NULL;
@@ -14018,8 +14020,8 @@ exit:
     {
       /* the requested page was not fixed back after the first fix kept its dealloc protection; release it on the bcb
        * it was registered on, if that bcb still has the page. a bcb victimized meanwhile took the protection away and
-       * is skipped, unless it was loaded again with this very page, which is not told apart: the same accepted risk as
-       * the release of the unfixed holders below (see pgbuf_bcb_unregister_avoid_deallocation). */
+       * is skipped, unless it was loaded again with this very page, which is not told apart and is the risk accepted
+       * here. the release of the unfixed holders below is wider: it uses whichever bcb has the page now. */
       PGBUF_BCB_LOCK (req_avoid_dealloc_bcb);
       if (VPID_EQ (&req_avoid_dealloc_bcb->vpid, req_vpid))
 	{
