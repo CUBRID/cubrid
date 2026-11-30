@@ -963,7 +963,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 /*
  * Macros to access bit fields
  */
-/* the largest integer list the parameter parser accepts (sysprm_generate_new_value) */
+/* the largest integer list that fits the buffer of the parameter parser (sysprm_generate_new_value) */
 #define PRM_MAX_INT_LIST_COUNT 1023
 
 #define PRM_USER_CAN_CHANGE(x)     ((x)->static_flag & PRM_USER_CHANGE)
@@ -9136,7 +9136,7 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 /*
  * prm_check_stored_range () - check a value that is already in the stored unit against the limits of the parameter
  *
- * return     : PRM_ERR_NO_ERROR or PRM_ERR_BAD_RANGE
+ * return     : PRM_ERR_NO_ERROR, PRM_ERR_BAD_VALUE or PRM_ERR_BAD_RANGE
  * prm (in)   : system parameter
  * value (in) : value in the stored unit, as a client packs it after sysprm_generate_new_value
  *
@@ -9160,6 +9160,11 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
     {
       float lower = 0, upper = 0;
 
+      if (!isfinite (value->f))
+	{
+	  /* a comparison with NaN is false, so the limits would not refuse it */
+	  return PRM_ERR_BAD_VALUE;
+	}
       if (prm->upper_limit.is_null == false)
 	{
 	  upper = PRM_GET_FLOAT (prm->upper_limit);
@@ -9202,7 +9207,7 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
  * NOTE: The client checks the same rules before it sends the request (sysprm_validate_change_parameters and
  *       db_set_system_parameters), but the server cannot trust the request. The checks are:
  *       - the parameter can be changed on-line (PRM_USER_CHANGE, or PRM_TEST_CHANGE in test mode);
- *       - the value is within the limits of the parameter;
+ *       - the value is within the limits of the parameter, and a float value is finite;
  *       - the time zone string is a valid region, because applying it reads the string;
  *       - a parameter that is not a session parameter for the client needs a DBA group member, which the caller
  *         checks, because it needs the transaction of the client.
@@ -9589,8 +9594,9 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	else
 	  {
 	    val = (float) strtod (value, &end);
-	    if (end == value)
+	    if (end == value || !isfinite (val))
 	      {
+		/* "nan" or "inf" would pass the limit checks */
 		return PRM_ERR_BAD_VALUE;
 	      }
 	    else if (*end != '\0')
@@ -11987,7 +11993,7 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 	  }
 	else if (temp < 0 || temp > PRM_MAX_INT_LIST_COUNT)
 	  {
-	    /* the count comes from the peer; a client never sends more than its parser accepts */
+	    /* the count comes from the peer; a list of a client fits the buffer of its parser */
 	    return NULL;
 	  }
 	else
