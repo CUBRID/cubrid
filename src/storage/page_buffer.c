@@ -2725,7 +2725,7 @@ fast_path:
  *       so it neither creates nor removes the page lock (the hash anchor waiting record) of pgbuf_lock_page ().
  *
  *       WARNING:
- *       This is only for reading temporary file.
+ *       This is only for temporary file pages.
  *       if bcb is on buffer, only fcnt++. it is latchless and LRU mutexless.
  *       Even if it is a temporary file, it can be a problem if there is a write operation.
  *       Cannot be mixed with general FIX(LATCH).
@@ -2772,7 +2772,7 @@ pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid)
  *
  * Note:
  *       WARNING:
- *       This is only for reading temporary file.
+ *       This is only for temporary file pages.
  *       only fcnt--. it is latchless and LRU mutexless.
  *       Even if it is a temporary file, it can be a problem if there is a write operation.
  */

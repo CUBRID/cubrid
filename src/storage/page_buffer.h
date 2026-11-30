@@ -274,7 +274,8 @@ extern PAGE_PTR pgbuf_fix_with_retry (THREAD_ENTRY * thread_p, const VPID * vpid
 				      PGBUF_LATCH_MODE request_mode, int retry);
 extern void pgbuf_flush (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, bool free_page);
 
-/* simple fix is used only to find temporary file pages already in the buffer when the file is destroyed */
+/* simple fix only finds temporary file pages already in the buffer, to drop them when a temporary file's sectors are
+ * deallocated (file destroy, temp cache put, temp truncate) */
 PAGE_PTR pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid);
 void pgbuf_simple_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 int pgbuf_dealloc_temp_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, bool need_free);
