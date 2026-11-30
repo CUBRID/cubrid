@@ -674,6 +674,63 @@ TEST (OosBestspaceTest, BestspaceDeletedPageHintsAllWithdrawnWhileLatched)
 
 
 // ===========================================================================
+// TEST: BestspaceDeleteGapReclaimLeavesPageHinted (CBRD-28378)
+//
+// A delete publishes its page's hints after the unfix. A growth reclaim that runs in that gap must not
+// find the page it emptied yet: if the reclaim deallocated the page there, the publish would name a page
+// that the next allocation can hand to an inserter. The page enters the emptied-page set after the publish,
+// so the reclaim that later deallocates it also evicts its hints.
+// ===========================================================================
+static int delete_gap_hook_runs = 0;
+static int delete_gap_sweep_error = NO_ERROR;
+
+static void
+reclaim_in_delete_gap (const VFID &oos_vfid, const VPID &vpid)
+{
+  (void) vpid;
+  delete_gap_hook_runs++;
+  delete_gap_sweep_error = oos_test_reclaim_sweep_step (thread_p, oos_vfid);
+}
+
+TEST (OosBestspaceTest, BestspaceDeleteGapReclaimLeavesPageHinted)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+  RECDES rec{};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes ("emptied by a delete", rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_rec (&rec, recdes_free_data_area);
+  OID oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec, oid), NO_ERROR);
+  const VPID page_vpid = { oid.pageid, oid.volid };
+
+  delete_gap_hook_runs = 0;
+  delete_gap_sweep_error = NO_ERROR;
+  oos_test_set_delete_before_publish_hook (reclaim_in_delete_gap);
+  const int err = test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, oos_vfid, oid);
+  oos_test_set_delete_before_publish_hook (NULL);
+  ASSERT_EQ (err, NO_ERROR);
+  ASSERT_EQ (delete_gap_hook_runs, 1);
+  ASSERT_EQ (delete_gap_sweep_error, NO_ERROR);
+
+  EXPECT_EQ (file_is_vpid_in_file (thread_p, &oos_vfid, &page_vpid), DISK_VALID)
+      << "a reclaim in the delete's unfix-to-publish gap must not deallocate the page";
+  EXPECT_GT (oos_test_bestspace_hint_freespace (page_vpid), 100) << "the delete must publish the page";
+  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), 1u) << "the emptied page must enter the set after the publish";
+
+  ASSERT_EQ (oos_test_reclaim_sweep_step (thread_p, oos_vfid), NO_ERROR);
+  EXPECT_NE (file_is_vpid_in_file (thread_p, &oos_vfid, &page_vpid), DISK_VALID)
+      << "the next reclaim must deallocate the emptied page";
+  EXPECT_EQ (oos_test_bestspace_hint_freespace (page_vpid), -1)
+      << "the reclaim must evict the hash hint of the page it deallocates";
+  EXPECT_FALSE (header_best_names_page (oos_vfid, page_vpid))
+      << "the reclaim must evict the best[] hint of the page it deallocates";
+
+  ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
+}
+
+
+// ===========================================================================
 // TEST: BestspaceBusyHintTriedOncePerLookup (CBRD-28378)
 //
 // The hash lookup used to re-read the file's first hint after every failed conditional fix,

@@ -359,6 +359,8 @@ extern std::vector<char> oos_test_make_update_drop_notify_payload (const HFID &h
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes);
 extern void oos_test_fail_reclaim_after_chunk_deletes (int n_deletes, int error);
 extern void oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error));
+/* Runs hook in the reclaimer between each chunk delete's page unfix and its bestspace hint publish; NULL disarms. */
+extern void oos_test_set_delete_before_publish_hook (void (*hook) (const VFID &oos_vfid, const VPID &vpid));
 /* Stops the process with std::_Exit (exit_code) right after the n-th following UPDATE drop postpone appended its
  * RVOOS_NOTIFY_VACUUM, with the log flushed up to it: a crash in the middle of a commit's postpones (0 disarms). */
 extern void oos_test_exit_after_update_drop_notifications (int n_notifications, int exit_code);

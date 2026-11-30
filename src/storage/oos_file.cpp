@@ -211,6 +211,8 @@ static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
 static std::vector<VFID> oos_Test_created_files;
 static std::mutex oos_Test_created_files_mutex;
 static void (*oos_Test_reclaim_fail_stop_hook) (int error) = NULL;
+/* Runs in oos_delete_chain between a chunk delete's unfix and its hint publish; NULL when disarmed. */
+static void (*oos_Test_delete_before_publish_hook) (const VFID &oos_vfid, const VPID &vpid) = NULL;
 /* UPDATE drop postpones that still append their notification before the process stops; 0 when disarmed. */
 static std::atomic<int> oos_Test_exit_after_update_drop_notifications { 0 };
 static int oos_Test_exit_after_update_drop_notifications_code = 0;
@@ -597,7 +599,18 @@ oos_stats_evict_stale_hint (THREAD_ENTRY *thread_p, VPID *candidate_vpid, bool f
 
 /* Withdraws every hint to vpid: the hash entry and each header best[] entry. A delete and a sync scan
  * publish a page to both, so a page found through one of them is still named by the other. The caller
- * holds the header page WRITE latch that guards best[]. */
+ * holds the header page WRITE latch that guards best[].
+ *
+ * The inserter republishes the page to the hash only, after its unfix. Two costs are accepted:
+ * - When the hash is full, another publisher can take the freed slot before the republish, which then
+ *   fails. The file then places values on new pages until hash entries are freed, which a file without an
+ *   entry already does when the hash is full; the saturation policy of the hash owns that problem.
+ *   Keeping the entry in place as claimed would avoid it, but an insert that fails or throws between the
+ *   claim and the republish would leave the page hidden and the slot taken for good.
+ * - The page leaves the header best[]. The hash does not survive a restart, so after one a page whose
+ *   best[] entry an insert consumed is found again only when a delete publishes it; at most
+ *   OOS_NUM_BEST_SPACESTATS pages per file. Republishing to best[] would add conditional fixes of the
+ *   header page, which every insert of the file latches. */
 static void
 oos_stats_withdraw_hints (THREAD_ENTRY *thread_p, VPID *vpid, OOS_BESTSPACE *bestspace)
 {
@@ -1163,7 +1176,9 @@ oos_stats_update_internal (THREAD_ENTRY *thread_p, OOS_HDR_STATS *oos_hdr,
 }
 
 /* Publishes the free space a delete left on page_vpid. The caller measures freespace under the page latch and calls
- * this after releasing it, so no hint names a page the deleter still holds (CBRD-28378). */
+ * this after releasing it, so the deleter publishes no hint to a page it still holds (CBRD-28378). The value can be
+ * stale by the time it lands: an inserter can claim the page in the gap, and its hints then name the page while the
+ * inserter fills it, at the cost of failed conditional fixes until the inserter republishes. */
 static void
 oos_stats_update (THREAD_ENTRY *thread_p, const VFID *vfid, const VPID &page_vpid_in, int freespace)
 {
@@ -3257,9 +3272,10 @@ oos_file_alloc_new (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
  *
  *   The returned page is never advertised: a reused page's hint (hash or header best[]) is withdrawn and a new
  *   page is not published. The caller publishes the space left after its insert with oos_stats_add_bestspace
- *   AFTER it releases the latch, so no hint names a page an inserter holds (CBRD-28378). Deletes publish after
- *   their unfix too. A hint is advisory: one published after the unfix can be older than a concurrent change
- *   of the page, or be dropped when the hash is full, and every lookup re-checks the page under its latch.
+ *   AFTER it releases the latch, so an inserter's own hints never name the page it holds (CBRD-28378). Deletes
+ *   publish after their unfix too. Hints are best effort: a delete that publishes after its unfix can name a page
+ *   that an inserter has claimed in the meantime, a hint can be older than a concurrent change of the page or be
+ *   dropped when the hash is full, and every lookup re-checks the page under its latch.
  */
 static const auto_unfix_page_ptr
 oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_length, VPID &vpid)
@@ -3789,8 +3805,8 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
        * and a page empties at most once per delete, so this also keeps the list free of
        * duplicates. */
       const VPID chunk_vpid = {chunk.head_oid.pageid, chunk.head_oid.volid};
-      oos_reclaim_add_if_emptied (oos_vfid, chunk_vpid, page_ptr);
-      if (emptied_vpids != NULL && spage_number_of_records (page_ptr) == 0)
+      const bool page_emptied = spage_number_of_records (page_ptr) == 0;
+      if (emptied_vpids != NULL && page_emptied)
 	{
 	  try
 	    {
@@ -3810,9 +3826,24 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 
       oos_debug ("deleted chunk %zu at oid={vol=%d,page=%d,slot=%d}", i, OID_AS_ARGS (&chunk.head_oid));
 
-      /* Update bestspace hints only after the latch is released; see oos_find_best_page. */
+      /* Update bestspace hints only after the latch is released; see oos_find_best_page. An emptied page
+       * enters the emptied-page set only after its hints are published: a reclaim finds the page through
+       * the set, so it evicts the hints it deallocates the page under, as when the delete published under
+       * the latch. Entered first, a growth reclaim could run in the gap, deallocate the page and hand it to
+       * an inserter, and the publish would then name that inserter's page. The set takes a page that an
+       * inserter refilled in the gap too; a reclaim re-checks every page under its latch. */
       pgbuf_unfix_and_init (thread_p, page_ptr);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+      if (oos_Test_delete_before_publish_hook != NULL)
+	{
+	  oos_Test_delete_before_publish_hook (oos_vfid, chunk_vpid);
+	}
+#endif
       oos_stats_update (thread_p, &oos_vfid, chunk_vpid, freespace_after_delete);
+      if (page_emptied)
+	{
+	  oos_reclaim_add_emptied (oos_vfid, chunk_vpid);
+	}
     }
 
   /* last_probe is the head's: the loop ends with it. A concurrent reclaimer of the same chain may have
@@ -5309,6 +5340,12 @@ void
 oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error))
 {
   oos_Test_reclaim_fail_stop_hook = hook;
+}
+
+void
+oos_test_set_delete_before_publish_hook (void (*hook) (const VFID &oos_vfid, const VPID &vpid))
+{
+  oos_Test_delete_before_publish_hook = hook;
 }
 
 void
