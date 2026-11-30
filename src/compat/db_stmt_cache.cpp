@@ -84,6 +84,7 @@ namespace stmt_cache
     SM_CLASS *class_;
 
     *privilege = 0;		/* au_get_class_privilege () leaves it as it is under Au_disable */
+    /* fetched first: au_get_class_privilege () reads mop->object as it is */
     if (class_mop == NULL || au_fetch_class_force (class_mop, &class_, AU_FETCH_READ) != NO_ERROR
 	|| au_get_class_privilege (class_mop, privilege) != NO_ERROR)
       {
@@ -201,8 +202,8 @@ namespace stmt_cache
     return session->stmt_cache_record != NULL;
   }
 
-  /* the privileges a record holds in its epoch; checked again in a later one, they hold in that one too. Another
-   * client's DDL in between shows as a class of the compilation changed or gone, as at its execution. */
+  /* whether a kept compilation is what a new one would be in a later transaction than the one it was last checked in:
+   * the same privileges on the classes it locked, none of which another client changed or dropped since */
   static bool
   still_holds (DB_SESSION *session)
   {

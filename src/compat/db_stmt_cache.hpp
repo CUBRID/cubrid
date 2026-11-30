@@ -65,7 +65,7 @@ namespace stmt_cache
       void clear ();
 
     private:
-      struct entry
+      struct entry		/* keyed by sql, variant (the caller's) and the user of the session's record */
       {
 	std::string sql;
 	int variant;

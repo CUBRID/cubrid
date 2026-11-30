@@ -1466,9 +1466,9 @@ stmt_cache_serves (int flag, int replace_rule_idx)
 }
 
 /*
- * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text:
- *   one recorded at its PREPARE (stmt_cache_serves ()), still the handle's compilation, and with no result column the
- *   reply left untyped
+ * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text,
+ *   unless its PREPARE reply left a result column untyped: a kept compilation describes it with the type of its last
+ *   execution
  */
 void
 ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
@@ -1651,6 +1651,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	}
       if (session != NULL)
 	{
+	  /* what the steps below set up, a kept session has: one statement (stmt_cache::store::make_record ()), and
+	   * neither OIDs nor a pinned XASL (stmt_cache_serves ()) */
 	  stmt_id = 1;
 	  goto prepare_compiled;
 	}
