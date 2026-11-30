@@ -212,7 +212,10 @@ enum
 				   (external_sort.c); that file is server-only, so the value cannot be
 				   included here -- keep in sync manually. */
 #define SSCAN_DEFAULT_CARD 50
-#define GUESSED_BIND_LIMIT_CARD 2000	/* When limit is a bind variable, assume that fewer rows will be assigned. */
+/* The rows a LIMIT whose value the compilation does not see is assumed to stop at. Paging, the common use of a
+ * host-variable LIMIT, takes 10 to 100 rows a page (CBRD-28454). A LIMIT priced by this guess is planned again under
+ * its value at the first execution (qo_plan_priced_limit_guess ()), so a larger LIMIT is costed by its actual value. */
+#define GUESSED_BIND_LIMIT_CARD 200
 
 #define RBO_CHECK_COST 50
 #define RBO_CHECK_RATIO 1.2

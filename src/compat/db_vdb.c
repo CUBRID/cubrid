@@ -308,8 +308,7 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (!usable)
     {
       if (statement->flag.hv_pred_plan_unpeeked
-	  && (histogram_stmt_has_having_hv_predicate (parser, statement)
-	      || histogram_stmt_has_limit_hv (parser, statement)))
+	  && (histogram_stmt_has_having_hv_predicate (parser, statement) || statement->flag.limit_guess_unpeeked))
 	{
 	  /* the plan was chosen with unbound markers on HAVING aggregates the planner prices with a value
 	   * but the fingerprint cannot watch -- COUNT (*) > ? or SUM (x) > ? (CBRD-27811) -- or with the

@@ -22993,6 +22993,13 @@ pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type)
   /* no optimization for now */
   xasl = pt_to_union_proc (parser, node, proc_type);
 
+  if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0 && parser->flag.limit_guess_priced)
+    {
+      /* a member was charged by a LIMIT it saw no value of (CBRD-28454): the first execution plans the statement
+       * again under the values, as pt_plan_query () marks a SELECT */
+      xasl->header.xasl_flag |= (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED);
+    }
+
   return xasl;
 }
 
@@ -23493,16 +23500,26 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
       xasl = pt_to_buildlist_proc (parser, select_node, plan);
     }
 
+  if (qo_plan_priced_limit_guess (plan))
+    {
+      parser->flag.limit_guess_priced = 1;
+    }
+
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && (histogram_stmt_has_hv_predicate (parser, select_node) || qo_plan_priced_limit_guess (plan)))
+      && (histogram_stmt_has_hv_predicate (parser, select_node) || parser->flag.limit_guess_priced))
     {
       /* the plan was chosen with unbound host-variable predicate markers (default
        * selectivity), e.g. at PREPARE. The first EXECUTE detects this flag and replans
        * once under the actual bind values; the value-bound regeneration runs with
        * set_host_var on, so its plan does not carry the flag and later executions reuse
        * the fixed plan. A LIMIT the compilation saw no value of and priced by its guess
-       * (qo_plan_priced_limit_guess (), CBRD-28454) is planned again the same way. */
+       * (qo_plan_priced_limit_guess (), CBRD-28454), in this query or in a subquery planned
+       * before it, is planned again the same way. */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
 
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
@@ -28288,12 +28305,16 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, statement))
+      && (histogram_stmt_has_hv_predicate (parser, statement) || parser->flag.limit_guess_priced))
     {
       /* same contract as the SELECT producer in pt_plan_query (): the plan was chosen with
        * unbound host-variable predicate markers, so the first execution replans once under
        * the actual bind values */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
   if (xasl != NULL && histogram_bind_watch_candidate (parser, statement))
     {
@@ -29168,12 +29189,16 @@ cleanup:
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, statement))
+      && (histogram_stmt_has_hv_predicate (parser, statement) || parser->flag.limit_guess_priced))
     {
       /* same contract as the SELECT producer in pt_plan_query (): the plan was chosen with
        * unbound host-variable predicate markers, so the first execution replans once under
        * the actual bind values */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
   if (xasl != NULL && histogram_bind_watch_candidate (parser, statement))
     {
@@ -29736,6 +29761,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
   next = node->next;
   node->next = NULL;
   parser->dbval_cnt = 0;
+  parser->flag.limit_guess_priced = 0;
 
   is_system_generated_stmt = node->flag.is_system_generated_stmt;
 

@@ -11072,6 +11072,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		   * record it so the first execution replans under the real values (same
 		   * driver-neutral recording as do_prepare_select ()) */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (xasl_header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (err == NO_ERROR && stream.xasl_id != NULL && (xasl_header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -11096,6 +11097,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  /* freshly compiled with unbound host-variable markers */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -12444,6 +12446,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		   * record it so the first execution replans under the real values (same
 		   * driver-neutral recording as do_prepare_select ()) */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (xasl_header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (err == NO_ERROR && stream.xasl_id != NULL && (xasl_header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -12467,6 +12470,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		{
 		  /* freshly compiled with unbound host-variable markers */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -16579,6 +16583,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	       * consumer of this header flag (do_get_prepared_statement_info ()) is never reached by
 	       * CCI/JDBC prepared statements, which arrive through this driver-neutral path. */
 	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = (stream.xasl_header->xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	    }
 	  if (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE)
 	    {
@@ -16608,6 +16613,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  /* freshly compiled with unbound host-variable markers (see the cache-hit branch above) */
 	  statement->flag.hv_pred_plan_unpeeked = 1;
+	  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	}
       if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 	{
