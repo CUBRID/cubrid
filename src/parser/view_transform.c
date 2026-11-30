@@ -16942,22 +16942,24 @@ mq_rewrite_order_dependent_query (PARSER_CONTEXT * parser, PT_NODE * select, int
 
 	  dt->info.spec.as_attr_list = parser_append_node (as_attr, dt->info.spec.as_attr_list);
 
-	  attr = pt_name (parser, name);
-	  if (attr == NULL)
+	  if (list->flag.is_hidden_column == 0)
 	    {
-	      PT_ERRORm (parser, select, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
-	      return NULL;
+	      /* add entry in new select list */
+	      attr = pt_name (parser, name);
+	      if (attr == NULL)
+		{
+		  PT_ERRORm (parser, select, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  return NULL;
+		}
+
+	      attr->info.name.resolved = dt_range_var->info.name.original;
+	      attr->info.name.spec_id = dt->info.spec.id;
+	      attr->type_enum = list->type_enum;
+	      attr->data_type = parser_copy_tree (parser, list->data_type);
+	      attr->etc = list->etc;
+
+	      parent->info.query.q.select.list = parser_append_node (attr, parent->info.query.q.select.list);
 	    }
-
-	  attr->info.name.resolved = dt_range_var->info.name.original;
-	  attr->info.name.spec_id = dt->info.spec.id;
-	  attr->type_enum = list->type_enum;
-	  attr->data_type = parser_copy_tree (parser, list->data_type);
-	  attr->etc = list->etc;
-	  /* keep it so that the select list still matches the hidden attrs (ha_N) an outer derived table has */
-	  attr->flag.is_hidden_column = list->flag.is_hidden_column;
-
-	  parent->info.query.q.select.list = parser_append_node (attr, parent->info.query.q.select.list);
 
 	  /* advance in list */
 	  list_prev = list;
