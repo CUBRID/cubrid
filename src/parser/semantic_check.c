@@ -1361,6 +1361,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
 	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	  /* allow numeric to TIME and TIMESTAMP conversions */
 	case PT_TYPE_DATETIME:
@@ -1391,6 +1392,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
 	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_TIME:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
@@ -1417,6 +1419,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
 	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_DATE:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
@@ -1453,6 +1456,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
 	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
@@ -1479,6 +1483,7 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
 	case PT_TYPE_BLOB:
+	case PT_TYPE_CLOB:
 	case PT_TYPE_SET:
 	case PT_TYPE_MULTISET:
 	case PT_TYPE_SEQUENCE:
@@ -1509,7 +1514,6 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_TYPE_BIT:
     case PT_TYPE_VARBIT:
-    case PT_TYPE_BLOB:
       switch (cast_type)
 	{
 	case PT_TYPE_INTEGER:
@@ -1533,10 +1537,45 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	case PT_TYPE_OBJECT:
 	  cast_is_valid = PT_CAST_INVALID;
 	  break;
+	case PT_TYPE_CLOB:
 	case PT_TYPE_CFILE:
 	  cast_is_valid = PT_CAST_UNSUPPORTED;
 	  break;
 	default:
+	  break;
+	}
+      break;
+    case PT_TYPE_BLOB:
+      switch (cast_type)
+	{
+	case PT_TYPE_BIT:
+	case PT_TYPE_VARBIT:
+	case PT_TYPE_BLOB:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_CLOB:
+	case PT_TYPE_CFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
+	  break;
+	}
+      break;
+    case PT_TYPE_CLOB:
+      switch (cast_type)
+	{
+	case PT_TYPE_CHAR:
+	case PT_TYPE_VARCHAR:
+	case PT_TYPE_CLOB:
+	case PT_TYPE_ENUMERATION:
+	  break;
+	case PT_TYPE_BLOB:
+	case PT_TYPE_BFILE:
+	  cast_is_valid = PT_CAST_UNSUPPORTED;
+	  break;
+	default:
+	  cast_is_valid = PT_CAST_INVALID;
 	  break;
 	}
       break;
@@ -1589,7 +1628,6 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	case PT_TYPE_BIT:
 	case PT_TYPE_VARBIT:
-	case PT_TYPE_BLOB:
 	case PT_TYPE_BFILE:
 	case PT_TYPE_ENUMERATION:
 	  break;
