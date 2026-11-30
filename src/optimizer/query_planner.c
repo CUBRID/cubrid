@@ -5468,6 +5468,13 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 	    }
 	}
 
+      /* an inner scanned one class at a time runs the outer scan again for each class: the outer order is lost */
+      if (qo_outer_join_inner_scans_per_class (inner)
+	  && !(join_type == JOIN_INNER && qo_plan_semi_anti_join_type (inner) != PT_JOIN_NONE))
+	{
+	  plan->need_final_sort = true;
+	}
+
       break;
 
     case QO_JOINMETHOD_MERGE_JOIN:
@@ -20489,7 +20496,8 @@ qo_top_plan_print_json (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  trace_json_object_set_new (json, "skip order by", trace_json_true ());
 	}
@@ -20838,7 +20846,8 @@ qo_top_plan_print_text (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  fprintf (fp, "%*cskip order by: true\n", indent, ' ');
 	}
