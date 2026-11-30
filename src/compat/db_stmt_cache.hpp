@@ -40,14 +40,8 @@ namespace stmt_cache
    * statement resting on nothing but the classes it locked; none to any other. The session must own its text
    * (db_open_buffer_copy ()): a kept session outlives the caller's buffer. */
   void make_record (DB_SESSION *session);
-  bool has_record (const DB_SESSION *session);
   /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
-  void free_record (DB_SESSION *session);
-
-  /* every execution through the db_execute_* API passes here: a statement other than SELECT, DML, CALL or a
-   * transaction statement may change how later ones compile (SET, PREPARE, DDL, ...), so no store keeps what was
-   * compiled before it ran */
-  void note_executed (int stmt_type);
+  bool has_record (const DB_SESSION *session);
 
   class store
   {

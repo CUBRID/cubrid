@@ -62,7 +62,6 @@
 #include "xasl.h"
 #include "query_cl.h"
 #include "sp_context_rules.hpp"
-#include "db_stmt_cache.hpp"
 
 #define BUF_SIZE 1024
 
@@ -81,7 +80,10 @@ enum
 static struct timeb base_server_timeb = { 0, 0, 0, 0 };
 static struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
+static CUB_THREAD_LOCAL unsigned int compile_env_version = 0;	/* db_compile_environment_version () */
+
 static int get_dimension_of (PT_NODE ** array);
+static bool db_may_change_compile_environment (int stmt_type);
 static DB_SESSION *db_open_local (void);
 static DB_SESSION *initialize_session (DB_SESSION * session);
 static DB_SESSION *db_open_buffer_copy_local (const char *text, size_t len);
@@ -1189,6 +1191,41 @@ db_open_buffer_copy (const char *buffer)
   CHECK_CONNECT_NULL ();
 
   return db_open_buffer_copy_local (buffer, strlen (buffer));
+}
+
+/*
+ * db_may_change_compile_environment () - whether a statement may change how later ones compile when it runs: any but
+ *   SELECT, DML, CALL and the transaction statements (SET, PREPARE, DDL, ...)
+ */
+static bool
+db_may_change_compile_environment (int stmt_type)
+{
+  switch (stmt_type)
+    {
+    case CUBRID_STMT_SELECT:
+    case CUBRID_STMT_SELECT_UPDATE:
+    case CUBRID_STMT_INSERT:
+    case CUBRID_STMT_UPDATE:
+    case CUBRID_STMT_DELETE:
+    case CUBRID_STMT_MERGE:
+    case CUBRID_STMT_CALL:
+    case CUBRID_STMT_COMMIT_WORK:
+    case CUBRID_STMT_ROLLBACK_WORK:
+    case CUBRID_STMT_SAVEPOINT:
+      return false;
+    default:
+      return true;
+    }
+}
+
+/*
+ * db_compile_environment_version () - changes when this thread runs a statement that may change how later ones compile
+ *   (db_may_change_compile_environment ()): a compilation kept from before (the statement cache) is no longer valid
+ */
+unsigned int
+db_compile_environment_version (void)
+{
+  return compile_env_version;
 }
 
 
@@ -3398,7 +3435,10 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
   stmt_type = db_get_statement_type (session, stmt_ndx + 1);
   /* before it runs: one that fails after it changed some settings counts too */
-  stmt_cache::note_executed (stmt_type);
+  if (db_may_change_compile_environment (stmt_type))
+    {
+      compile_env_version++;
+    }
   if (sp_stmt_category_of (statement, (PT_NODE_TYPE) stmt_type) == SP_STMT_TCL)
     {
       err = sp_check_statement_allowed (SP_STMT_TCL, stmt_type);
@@ -6049,7 +6089,7 @@ db_close_session_local (DB_SESSION * session)
   pt_free_orphans (session->parser);
   parser_free_parser (session->parser);
 
-  stmt_cache::free_record (session);
+  free_and_init (session->stmt_cache_record);
   free_and_init (session);
 }
 

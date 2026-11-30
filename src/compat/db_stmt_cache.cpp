@@ -36,19 +36,24 @@
 
 namespace stmt_cache
 {
+  /* one malloc'd block, so that db_close_session () frees it with the session without knowing it */
   struct privilege_record
   {
     MOP user;
     unsigned int auth_epoch;
-    std::vector<unsigned int> privileges;	/* one per class in parser->lcks_classes */
+    int num_classes;		/* parser->num_lcks_classes; their privileges follow the struct */
   };
-
-  static unsigned int compile_env_version = 0;
 
   static privilege_record *
   record_of (const DB_SESSION *session)
   {
     return (privilege_record *) session->stmt_cache_record;
+  }
+
+  static unsigned int *
+  privileges_of (privilege_record *record)
+  {
+    return (unsigned int *) (record + 1);
   }
 
   static bool
@@ -65,16 +70,6 @@ namespace stmt_cache
 	return true;
       default:
 	return false;
-      }
-  }
-
-  void
-  note_executed (int stmt_type)
-  {
-    if (!keeps_type (stmt_type) && stmt_type != CUBRID_STMT_CALL && stmt_type != CUBRID_STMT_COMMIT_WORK
-	&& stmt_type != CUBRID_STMT_ROLLBACK_WORK && stmt_type != CUBRID_STMT_SAVEPOINT)
-      {
-	compile_env_version++;
       }
   }
 
@@ -164,15 +159,20 @@ namespace stmt_cache
 	return;
       }
 
-    privilege_record *record = new privilege_record ();
+    privilege_record *record =
+	    (privilege_record *) malloc (sizeof (privilege_record) + parser->num_lcks_classes * sizeof (unsigned int));
+    if (record == NULL)
+      {
+	return;
+      }
     record->user = Au_user;
     record->auth_epoch = au_authorization_cache_epoch ();
-    record->privileges.resize (parser->num_lcks_classes);
+    record->num_classes = parser->num_lcks_classes;
     for (int i = 0; i < parser->num_lcks_classes; i++)
       {
-	if (class_privilege (parser->lcks_classes[i], &record->privileges[i]) != NO_ERROR)
+	if (class_privilege (parser->lcks_classes[i], &privileges_of (record)[i]) != NO_ERROR)
 	  {
-	    delete record;
+	    free (record);
 	    return;
 	  }
       }
@@ -183,13 +183,6 @@ namespace stmt_cache
   has_record (const DB_SESSION *session)
   {
     return session->stmt_cache_record != NULL;
-  }
-
-  void
-  free_record (DB_SESSION *session)
-  {
-    delete record_of (session);
-    session->stmt_cache_record = NULL;
   }
 
   /* the privileges a record holds in its epoch; checked again in a later one, they hold in that one too. Another
@@ -206,13 +199,13 @@ namespace stmt_cache
 	return true;
       }
     /* recorded from the compilation at PREPARE; the one an execution compiled for its values locks the same classes */
-    if (parser->num_lcks_classes != (int) record->privileges.size ())
+    if (parser->num_lcks_classes != record->num_classes)
       {
 	return false;
       }
     for (int i = 0; i < parser->num_lcks_classes; i++)
       {
-	if (class_privilege (parser->lcks_classes[i], &privilege) != NO_ERROR || privilege != record->privileges[i])
+	if (class_privilege (parser->lcks_classes[i], &privilege) != NO_ERROR || privilege != privileges_of (record)[i])
 	  {
 	    return false;
 	  }
@@ -231,7 +224,7 @@ namespace stmt_cache
     , m_clock (0)
     , m_generation (0)
     , m_schema_version (sm_local_schema_version ())
-    , m_compile_env_version (compile_env_version)
+    , m_compile_env_version (db_compile_environment_version ())
   {
   }
 
@@ -254,15 +247,16 @@ namespace stmt_cache
     e.sql.clear ();
   }
 
-  /* this client's DDL, GRANT, REVOKE and user change bump the local schema version, as for the view cache */
+  /* this client's DDL, GRANT, REVOKE and user change move the local schema version, as for the view cache, and a SET,
+   * PREPARE and the like the compile environment version */
   void
   store::sync ()
   {
-    if (m_schema_version != sm_local_schema_version () || m_compile_env_version != compile_env_version)
+    if (m_schema_version != sm_local_schema_version () || m_compile_env_version != db_compile_environment_version ())
       {
 	clear ();
 	m_schema_version = sm_local_schema_version ();
-	m_compile_env_version = compile_env_version;
+	m_compile_env_version = db_compile_environment_version ();
       }
   }
 
