@@ -1644,7 +1644,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     }
 
   db_init_lexer_lineno ();
-  session = db_open_buffer (sql_stmt);
+  /* the statement cache may keep this compilation after the handle frees sql_stmt */
+  session = db_open_buffer_copy (sql_stmt);
   if (!session)
     {
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);

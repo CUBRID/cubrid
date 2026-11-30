@@ -56,7 +56,8 @@ namespace stmt_cache
 
       /* the caller owns the session and its record from here on; NULL when none is kept or it no longer holds */
       DB_SESSION *take (const char *sql, int variant, privilege_record **record);
-      /* the store owns them from here on; the least recently kept entry makes room */
+      /* the store owns them from here on; the least recently kept entry makes room. The session must own its text
+       * (db_open_buffer_copy ()): its parse tree points into it. */
       void put (const char *sql, int variant, DB_SESSION *session, privilege_record *record);
       void clear ();
       /* changes on every clear: a compilation made under an older generation is not kept */
