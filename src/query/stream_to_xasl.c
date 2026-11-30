@@ -2253,10 +2253,10 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   /* initialize query_in_progress flag */
   xasl->query_in_progress = false;
 
-  /* made by the unpack below only when a hash lookup term concerns this node (stx_alloc_hash_lookup_info) */
+  /* made by the unpack below only when a hash lookup term concerns this node (stx_alloc_hash_lookup_info ()) */
   xasl->hash_lookup_info = NULL;
 
-  /* the hash lookup terms the unpack below reaches register with this node (stx_register_hash_lookup) */
+  /* the hash lookup terms the unpack below reaches register with this node (stx_register_hash_lookup ()) */
   xasl_unpack_info->hash_lookup_eval_xasl = xasl;
   xasl_unpack_info->hash_lookup_eval_in_scan = false;
 
@@ -5864,9 +5864,9 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
 	}
       else
 	{
-	  /* a second term reads the list (or NO_HASH_LOOKUP is set already): a PX scan worker would read the
-	   * leader's list through one term only (hash_lookup_bind_clone), so the terms read the list as they did before
-	   * the hash */
+	  /* a second term reads the list (or XASL_NO_HASH_LOOKUP is set already): a PX scan worker would read the
+	   * leader's list through one term only (hash_lookup_bind_clone ()), so the terms read the list as they did
+	   * before the hash */
 	  if (info != NULL)
 	    {
 	      info->term = NULL;
@@ -6068,8 +6068,8 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       access_spec->btid = access_spec->indexptr->btid;
     }
 
-  /* the scan filters: a hash lookup term in them registers as the scan's (stx_build_alsm_eval_term). A subquery node
-   * unpacked inside starts over and gives this back on return (stx_build_xasl_node):
+  /* the scan filters: a hash lookup term in them registers as the scan's (stx_register_hash_lookup ()). A subquery
+   * node unpacked inside starts over and gives this back on return (stx_build_xasl_node ()):
    *
    *   node A                    eval_xasl = A, in_scan = false
    *     spec filters            in_scan = true     -> A's placement.scanned

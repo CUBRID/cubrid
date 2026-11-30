@@ -19,15 +19,17 @@
 /*
  * query_hash_lookup.cpp - the hash over a list subquery's values for the equality lookups of a predicate
  *
- * A list subquery's R_EQ lookups read the whole list for every row that finds no match in it. From the first lookup
- * of one execution of the subquery on (hash_lookup_get), a hash table over the list in memory answers them; a list too
- * large for memory is read instead. A value is hashed in the type its comparison compares it in, and only the list
- * values of the same hash are given back, for the caller to compare by that same comparison. A value the hash cannot
- * take as its comparison compares it (a conversion that fails, a type left out) sends that lookup, or the whole
- * execution, back to reading the list.
+ * A list subquery's R_EQ lookups read the whole list for every row that finds no match in it. Here a hash table
+ * answers them:
+ *   - The first lookup of one execution of the subquery builds the table over the list in memory (hash_lookup_get ()).
+ *     A list too large for memory is read instead.
+ *   - A value is hashed in the type its comparison compares it in. Only the list values of the same hash are given
+ *     back, and the caller compares them by that same comparison.
+ *   - A value the hash cannot take as its comparison compares it (a conversion that fails, a type left out) sends that
+ *     lookup, or the whole execution, back to reading the list.
  *
- * Only an uncorrelated subquery's list is hashed (eval_some_list_lookup), and one that executes again builds its table
- * again.
+ * Only an uncorrelated subquery's list is hashed (eval_is_hash_lookup_candidate ()), and one that executes again builds
+ * its table again.
  */
 
 #include "config.h"
@@ -56,7 +58,7 @@
 #include "memory_wrapper.hpp"
 
 /* the table over a subquery's list: built once, then only read, by the lookups of the subquery's node and of the PX
- * scan workers' clones of it that share the list (hash_lookup_bind_clone) */
+ * scan workers' clones of it that share the list (hash_lookup_bind_clone ()) */
 typedef struct hash_lookup_table HASH_LOOKUP_TABLE;
 struct hash_lookup_table
 {
@@ -69,7 +71,7 @@ struct hash_lookup_table
 /*
  * One subquery node's lookups of its list, owned by the node (hash_lookup_info::lookup) and allocated by malloc
  * (hash_lookup_create ()). The node's own table is freed with it; a PX scan worker's clone borrows the leader's table
- * until hash_lookup_unbind_clone.
+ * until hash_lookup_unbind_clone ().
  */
 struct hash_lookup
 {
@@ -78,8 +80,8 @@ struct hash_lookup
   QFILE_LIST_SCAN_ID list_scan;	/* a scan of the list: a HYBRID table's tuples are read by their positions through it */
   bool scan_open;		/* list_scan is open */
 
-  unsigned int hash_key;	/* the lookup of the item hash_lookup_start started */
-  MHT_HLS_ENTRY *entry;		/* the entry of the tuple the last hash_lookup_next found */
+  unsigned int hash_key;	/* the item's hash key (hash_lookup_start ()) */
+  MHT_HLS_ENTRY *entry;		/* the entry of the tuple the last hash_lookup_next () found */
   QFILE_TUPLE_RECORD tuple_record;	/* that tuple */
   DB_VALUE value;		/* that tuple's list value */
 };
@@ -221,8 +223,7 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
 }
 
 /*
- * hash_lookup_value_hash () - hash a value of a type hash_lookup_type () takes, as mht_valhash () does from
- *   CBRD-28060 on
+ * hash_lookup_value_hash () - hash a value of a type hash_lookup_type () takes
  *   return: false for a string of a collation it does not follow: the lookup reads the list
  *   value(in): the value
  *   hash_key(out): the hash
@@ -235,8 +236,8 @@ hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value,
  *       trailing weights 0 are left out as a comparison that ignores trailing spaces leaves them out
  *
  * Method:
- *   A NUMERIC goes through float_numeric_normalize_for_hash () and numeric_repr_fold32 (), as mht_get_hash_number ()
- *   hashes a float NUMERIC.
+ *   A NUMERIC goes through float_numeric_normalize_for_hash () and numeric_repr_fold32 (), as mht_valhash () hashes a
+ *   NUMERIC.
  *
  * Reason:
  *   mht_valhash () follows the comparison only from CBRD-28060 on.
@@ -353,8 +354,8 @@ hash_lookup_create ()
  * hash_lookup_create_table () - make the node's table over its list for a comparison
  *   return: error code
  *   thread_p(in): thread entry
- *   info(in/out): the node's hash lookup info: its hash lookup gets the table, and a traced query counts the build in
- *		    its stats
+ *   info(in/out): the node's hash lookup info: its hash lookup gets the table, and a traced query adds the build's
+ *		    time and the table's method to its stats
  *   list_id(in): the subquery's list
  *   compare(in): the comparison of the lookup that makes the table
  *
@@ -428,7 +429,7 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
 	  return ER_INTERRUPTED;
 	}
 
-      /* as a hash join falls back to a simpler method: the lookups read the list */
+      /* the lookups read the list */
       er_clear ();
     }
 
@@ -609,7 +610,7 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
   info = subquery->hash_lookup_info;
   if (info == NULL)
     {
-      /* the unpack makes one with the subquery's term (stx_build_alsm_eval_term ()) */
+      /* the unpack makes one with the subquery's term (stx_register_hash_lookup ()) */
       assert (false);
       return NO_ERROR;
     }
@@ -689,7 +690,7 @@ hash_lookup_start (HASH_LOOKUP *lookup, const DOMAIN_COMPARE *compare, const DB_
 
   if (!hash_lookup_key (compare, 0, item, &lookup->hash_key))
     {
-      /* the caller reads the list: no hash_lookup_end follows */
+      /* the caller reads the list: no hash_lookup_end () follows */
       return false;
     }
 
@@ -819,7 +820,8 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
  *
  * Behavior:
  *   - The clone gives the table back with hash_lookup_unbind_clone ().
- *   - A leader with no hash lends none: its term looked nothing up, and the clone's term is the same term.
+ *   - A leader with no hash lends none: it has none only when its term looked nothing up (eval_hash_lookup_prepare ()),
+ *     and the clone's term is the same term.
  */
 int
 hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader)
@@ -839,7 +841,7 @@ hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_nod
       return NO_ERROR;
     }
 
-  /* the clone's unpack made it with the clone's term, the same term as the leader's (stx_build_alsm_eval_term ()) */
+  /* the clone's unpack made it with the clone's term, the same term as the leader's (stx_register_hash_lookup ()) */
   clone_info = clone->hash_lookup_info;
   if (clone_info == NULL)
     {
@@ -871,8 +873,7 @@ hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_nod
  *   The clone's clear then frees the clone's hash alone.
  *
  * Reason:
- *   A bound clone has no hash or the leader's table: the leader builds no hash only for a term that looks nothing up
- *   (eval_hash_lookup_prepare ()), and the clone's term is the same term.
+ *   A bound clone has no hash or the leader's table: a leader with no hash lends none (hash_lookup_bind_clone ()).
  */
 void
 hash_lookup_unbind_clone (xasl_node *clone)
@@ -981,7 +982,7 @@ hash_lookup_merge_stats (xasl_node *leader, const xasl_node *clone)
 
   if (leader->hash_lookup_info == NULL)
     {
-      /* the leader's unpack made it with the same term as the clone's (stx_build_alsm_eval_term ()) */
+      /* the leader's unpack made it with the same term as the clone's (stx_register_hash_lookup ()) */
       assert (false);
       return;
     }

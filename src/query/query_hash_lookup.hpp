@@ -44,27 +44,27 @@ typedef struct hash_lookup_stat HASH_LOOKUP_STATS;
 struct hash_lookup_stat
 {
   TSCTIMEVAL build_time;	/* building the tables */
-  TSCTIMEVAL elapsed_time;	/* the lookups, from hash_lookup_start to hash_lookup_end */
+  TSCTIMEVAL elapsed_time;	/* the lookups, from hash_lookup_start () to hash_lookup_end () */
   TSCTIMEVAL elapsed_time_min;	/* PX scan: the shortest elapsed_time of the workers */
   TSCTIMEVAL elapsed_time_max;	/* PX scan: the longest elapsed_time of the workers */
   UINT64 read_rows;		/* the lookups those tables answered, as a hash join counts its probe rows */
   UINT64 read_keys;		/* the list values of those lookups' hash keys, given to the comparison */
   UINT64 qualified_rows;	/* the lookups whose hash key found list values in the tables */
   HASH_METHOD hash_method;	/* the tables', HASH_METH_NOT_USE for none built: the trace prints no line */
-  UINT32 num_parallel_threads;	/* PX scan: the workers whose lookups hash_lookup_merge_stats merged */
+  UINT32 num_parallel_threads;	/* PX scan: the workers whose lookups hash_lookup_merge_stats () merged */
 };
 
 /* a node's part in the hash lookups of IN and NOT IN list subqueries, made by the unpack only for the nodes they
- * concern: a term's subquery and the node that evaluates the term (stx_alloc_hash_lookup_info) */
+ * concern: a term's subquery and the node that evaluates the term (stx_alloc_hash_lookup_info ()) */
 struct hash_lookup_info
 {
   struct hash_lookup *lookup;	/* the subquery's hash, made by the first lookup of an execution
 				 * (query_hash_lookup.cpp) */
   ALSM_EVAL_TERM *term;		/* the ALL/SOME term that reads the subquery's list, set as the term is unpacked: a PX
 				 * scan executes the subquery and builds its hash before its workers start
-				 * (eval_hash_lookup_prepare) */
+				 * (eval_hash_lookup_prepare ()) */
 
-  /* where the trace prints the hashes, told apart as the terms are unpacked (stx_register_hash_lookup) */
+  /* where the trace prints the hashes, told apart as the terms are unpacked (stx_register_hash_lookup ()) */
   struct
   {
     struct xasl_node *scanned;	/* the subqueries whose terms this node's scan filters hold, linked by next: the trace
@@ -77,8 +77,7 @@ struct hash_lookup_info
   HASH_LOOKUP_STATS stats;	/* the subquery's hash's trace */
 };
 
-
-/* each lookup: the hash, built by the first lookup of the list */
+/* each lookup: the hash, built by the first lookup of an execution */
 extern int hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, qfile_list_id *list_id,
 			    const DOMAIN_COMPARE *compare, HASH_LOOKUP **lookup);
 
@@ -94,7 +93,7 @@ STATIC_INLINE ALSM_EVAL_TERM *hash_lookup_get_term (const xasl_node *subquery) _
 extern int hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader);
 extern void hash_lookup_unbind_clone (xasl_node *clone);
 
-/* the hash's lifetime: a lookup creates it (hash_lookup_get), the subquery's XASL frees it */
+/* the hash's lifetime: a lookup creates it (hash_lookup_get ()), the clear of the subquery's XASL frees it */
 extern void hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery);
 
 /* the trace: a build's or a lookup's time, a PX scan worker's stats, and their reset for the next execution */

@@ -1729,7 +1729,7 @@ namespace parallel_scan
 
 	    /* Step 2: the leader's table */
 	    QFILE_SORTED_LIST_ID *term_list = term->elemset->value.srlist_id;
-	    /* the term reads the subquery's own list (pt_make_regu_subquery), which unbind_lookup_lists gives back */
+	    /* the term reads the subquery's own list (pt_make_regu_subquery ()), which unbind_lookup_lists () gives back */
 	    assert (term_list->list_id == clone_subquery->list_id);
 
 	    int err_code = hash_lookup_bind_clone (&thread_ref, clone_subquery, leader_subquery);

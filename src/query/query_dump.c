@@ -3844,7 +3844,7 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
     {
       if (xasl_p->hash_lookup_info != NULL)
 	{
-	  /* with the scan whose time holds the lookups; several specs print as one SCAN array, so theirs start the
+	  /* under the scan whose time holds the lookups; several specs print as one SCAN array, so theirs start the
 	   * node's array, which the node's own lookups below append to */
 	  trace_json_t **scanned_hash_lookup = (xasl_p->spec_list != NULL && xasl_p->spec_list->next == NULL)
 	    ? &scan_hash_lookup : &node_hash_lookup;
@@ -5417,7 +5417,7 @@ qdump_print_hash_lookup_text (FILE * fp, const xasl_node * subqueries, int inden
 }
 
 /*
- * qdump_print_hash_lookup_json () - the trace of the hashes of subqueries
+ * qdump_print_hash_lookup_json () - print the hashes of subqueries, one object each
  *   subqueries(in): the subqueries, linked by placement.next (stx_register_hash_lookup ())
  *   hash_lookups(in/out): the array each subquery's object is appended to, made by the first one; NULL is left for none
  */

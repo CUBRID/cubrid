@@ -7809,7 +7809,8 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   /* If the NO_MERGE hint moves to the derived subquery, it will not affect the agg_sel subquery.
    * Therefore, the NO_MERGE hint is not moved to the derived subquery. 
    * Additionally, if the subquery has the QUERY_CACHE hint, it should not be merged, so it is treated together with the NO_MERGE hint.
-   * All hints except for NO_MERGE and QUERY_CACHE are moved to the derived subquery. */
+   * All hints except for NO_MERGE and QUERY_CACHE are moved to the derived subquery.
+   * NO_HASH_LOOKUP stays too: it applies to the list of agg_sel, which an IN term reads. */
   derived->info.query.q.select.hint =
     agg_sel->info.query.q.select.hint & ~(PT_HINT_NO_MERGE | PT_HINT_QUERY_CACHE | PT_HINT_NO_SUBQUERY_CACHE
 					  | PT_HINT_NO_HASH_LOOKUP);

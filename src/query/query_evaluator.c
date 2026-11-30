@@ -1029,7 +1029,8 @@ eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * l
  *
  * Steps:
  *   Step 1: read the list for a lookup other than R_EQ, or for a list that gets no hash.
- *   Step 2: get the hash and start the item's list values; read the list if the item has no hash key.
+ *   Step 2: get the hash and start the item's list values; read the list without a hash table or for an item with no
+ *           hash key.
  *   Step 3: compare the item with the list values of its hash key, as eval_some_list_eval () compares it with every
  *           list value.
  *   Step 4: end the item's list values.
@@ -1125,7 +1126,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
 
 /*
  * eval_is_hash_lookup_candidate () - whether a subquery's list may get a hash for its R_EQ lookups
- *   return: true for an uncorrelated subquery's list of one column without NO_HASH_LOOKUP
+ *   return: true for an uncorrelated subquery's list of one column without XASL_NO_HASH_LOOKUP
  *   subquery(in): the subquery
  *   list_id(in): the subquery's list
  *
@@ -1180,7 +1181,7 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_des
       return er_errid ();
     }
 
-  /* Step 1: a hash lookup term; = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval) */
+  /* Step 1: a hash lookup term; = SOME looks up R_EQ, and <> ALL its negation (eval_all_list_eval ()) */
   et_alsm = hash_lookup_get_term (subquery);
   if (et_alsm == NULL)
     {
@@ -1225,7 +1226,7 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_des
  *   rel_operator(in): relational comparison operator
  *   compare(in): the comparison of the item with the list's column resolved for this execution
  *   vd(in): value descriptor of the term's execution
- *   subquery(in): the subquery whose list list_id is (eval_some_list_lookup)
+ *   subquery(in): the subquery whose list list_id is (eval_some_list_lookup ())
  *
  * Note: This routine tries to determine whether a specific relation
  *              as determined by the relational operator rel_operator holds between

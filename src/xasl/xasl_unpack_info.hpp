@@ -83,7 +83,7 @@ struct xasl_unpack_info
   int undecided_type;		/* DB_TYPE */
 
   /* the XASL node being unpacked, which evaluates the terms it holds, and whether its scan filters are being unpacked:
-   * a hash lookup term registers with that node (stx_build_alsm_eval_term) */
+   * a hash lookup term registers with that node (stx_register_hash_lookup ()) */
   struct xasl_node *hash_lookup_eval_xasl;
   bool hash_lookup_eval_in_scan;
 };
