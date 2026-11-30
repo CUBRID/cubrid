@@ -12137,6 +12137,10 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 		      goto exit_on_error;
 		    }
 		  scan_heap_scan_set_page_list (s_id, curr_spec, page_list);
+		  s_id->s.hsid.ahead_single =
+		    (xasl != NULL
+		     && (XASL_IS_FLAGED (xasl, XASL_NEED_SINGLE_TUPLE_SCAN) || xasl->instnum_pred != NULL
+			 || xasl->limit_row_count != NULL));
 #if SERVER_MODE && !WINDOWS
 		}
 #endif /* SERVER_MODE && !WINDOWS */
@@ -17126,6 +17130,10 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		      return S_ERROR;
 		    }
 		  scan_heap_scan_set_page_list (&spec->s_id, spec, page_list);
+		  spec->s_id.s.hsid.ahead_single =
+		    (xasl != NULL
+		     && (XASL_IS_FLAGED (xasl, XASL_NEED_SINGLE_TUPLE_SCAN) || xasl->instnum_pred != NULL
+			 || xasl->limit_row_count != NULL));
 #if SERVER_MODE && !WINDOWS
 		}
 #endif /* SERVER_MODE && !WINDOWS */

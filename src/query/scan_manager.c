@@ -59,6 +59,7 @@
 #include "statistics.h"
 #include "px_scan.hpp"
 #include "bit.h"		/* bit64_count_ones */
+#include "heap_oos.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2875,6 +2876,8 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   hsidp->page_list_pgoffset = 0;
   VPID_SET_NULL (&hsidp->page_list_vpid);
   hsidp->page_list_build = 0;
+  hsidp->ahead_single = false;
+  memset (&hsidp->oos_ra, 0, sizeof (hsidp->oos_ra));
 
   /* sampling pick owned by qexec_prepare_table_sampling (gated by prepared); no re-pick here */
 
@@ -4307,6 +4310,99 @@ scan_open_dblink_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   return dblink_plan_columns (&scan_id->s.dblid.scan_info, val_list);
 }
 
+static bool
+scan_attr_cache_has_oos_candidate (const HEAP_CACHE_ATTRINFO * ac, bool eager_only)
+{
+  if (ac == NULL || ac->num_values <= 0)
+    {
+      return false;
+    }
+
+  for (int i = 0; i < ac->num_values; i++)
+    {
+      const HEAP_ATTRVALUE & val = ac->values[i];
+      if (eager_only && !val.lazy_always_eager)
+	{
+	  continue;
+	}
+      if (val.last_attrepr != NULL && val.last_attrepr->is_fixed == 0 && val.attr_type != HEAP_SHARED_ATTR
+	  && val.attr_type != HEAP_CLASS_ATTR)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+static bool
+scan_heap_has_oos_attr_candidate (const HEAP_SCAN_ID * hsidp, bool * target_pred_out, bool * eager_only_out)
+{
+  if (hsidp->scan_pred.pred_expr != NULL)
+    {
+      *target_pred_out = true;
+      *eager_only_out = true;
+      return scan_attr_cache_has_oos_candidate (hsidp->pred_attrs.attr_cache, true);
+    }
+  if (hsidp->rest_regu_list != NULL)
+    {
+      *target_pred_out = false;
+      *eager_only_out = false;
+      return scan_attr_cache_has_oos_candidate (hsidp->rest_attrs.attr_cache, false);
+    }
+  return false;
+}
+
+static bool
+scan_heap_can_use_oos_read_ahead (const SCAN_ID * scan_id, const HEAP_SCAN_ID * hsidp, int ra_max_pages)
+{
+  return (ra_max_pages > 0 && scan_id->type == S_HEAP_SCAN && scan_id->scan_op_type == S_SELECT && !scan_id->grouped
+	  && scan_id->direction == S_FORWARD && hsidp->sector_order && hsidp->page_list != NULL
+	  && hsidp->page_list->npages > 1 && hsidp->recordinfo_regu_list == NULL);
+}
+
+static int
+scan_heap_init_oos_read_ahead (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
+{
+  HEAP_SCAN_ID *hsidp = &scan_id->s.hsid;
+  int ra_max_pages = prm_get_integer_value (PRM_ID_OOS_READ_AHEAD_PAGES);
+
+  memset (&hsidp->oos_ra, 0, sizeof (hsidp->oos_ra));
+
+  if (!scan_heap_can_use_oos_read_ahead (scan_id, hsidp, ra_max_pages))
+    {
+      return NO_ERROR;
+    }
+
+  bool target_pred = false;
+  bool eager_only = false;
+  if (!scan_heap_has_oos_attr_candidate (hsidp, &target_pred, &eager_only) || pgbuf_has_perm_pages_fixed (thread_p))
+    {
+      return NO_ERROR;
+    }
+
+  VFID oos_vfid = VFID_INITIALIZER;
+  if (!heap_oos_find_vfid (thread_p, &hsidp->hfid, &oos_vfid, false))
+    {
+      if (er_errid () == ER_INTERRUPTED)
+	{
+	  return ER_INTERRUPTED;
+	}
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  if (!VFID_ISNULL (&oos_vfid))
+    {
+      hsidp->oos_ra.enabled = true;
+      hsidp->oos_ra.target_pred = target_pred;
+      hsidp->oos_ra.eager_only = eager_only;
+      hsidp->oos_ra.skip_first_page = (scan_id->single_fetch == QPROC_SINGLE_INNER || hsidp->ahead_single);
+      hsidp->oos_ra.max_pages = ra_max_pages;
+    }
+
+  return NO_ERROR;
+}
+
 /*
  * scan_start_scan () - Start the scan process on the given scan identifier.
  *   return: NO_ERROR, or ER_code
@@ -4421,6 +4517,11 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  eval_mark_first_term_attrs (hsidp->scan_pred.pred_expr, hsidp->pred_attrs.attr_cache);
 	  /* nothing left to defer -> skip lazy mode for this scan */
 	  eval_disable_lazy_read (hsidp->pred_attrs.attr_cache);
+	}
+      ret = scan_heap_init_oos_read_ahead (thread_p, scan_id);
+      if (ret != NO_ERROR)
+	{
+	  goto exit_on_error;
 	}
       break;
     case S_PARALLEL_HEAP_SCAN:
@@ -4702,6 +4803,16 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 	  s_id->s.hsid.page_list_sect = 0;
 	  s_id->s.hsid.page_list_pgoffset = 0;
 	  VPID_SET_NULL (&s_id->s.hsid.page_list_vpid);
+	  if (!s_id->s.hsid.sector_order)
+	    {
+	      s_id->s.hsid.oos_ra.enabled = false;
+	    }
+	  s_id->s.hsid.oos_ra.ahead_eof = false;
+	  s_id->s.hsid.oos_ra.window_pages = 0;
+	  s_id->s.hsid.oos_ra.pages_consumed = 0;
+	  s_id->s.hsid.oos_ra.pages_hinted = 0;
+	  s_id->s.hsid.oos_ra.ahead_sect = 0;
+	  s_id->s.hsid.oos_ra.ahead_pgoffset = 0;
 	}
       /* the next pass reads its pages afresh, not from the copy the last pass took */
       VPID_SET_NULL (&s_id->s.hsid.scan_cache.local_cache_vpid);
@@ -6037,6 +6148,193 @@ scan_heap_scan_page_list_free (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec)
     }
 }
 
+static int
+scan_heap_oos_next_peek_count (HEAP_SCAN_ID * hsidp, int *next_window_out)
+{
+  const int SCAN_OOS_RA_INITIAL_PAGES = 4;
+  SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+
+  if (ra->window_pages == 0 || ra->ahead_sect < hsidp->page_list_sect
+      || (ra->ahead_sect == hsidp->page_list_sect && ra->ahead_pgoffset < hsidp->page_list_pgoffset))
+    {
+      ra->ahead_sect = hsidp->page_list_sect;
+      ra->ahead_pgoffset = hsidp->page_list_pgoffset;
+      ra->pages_hinted = ra->pages_consumed;
+    }
+
+  *next_window_out = (ra->window_pages == 0)
+    ? MIN (SCAN_OOS_RA_INITIAL_PAGES, ra->max_pages) : MIN (ra->window_pages * 2, ra->max_pages);
+  return (ra->pages_consumed + *next_window_out) - ra->pages_hinted;
+}
+
+static int
+scan_heap_oos_collect_fast_locs (const HEAP_CACHE_ATTRINFO * target_cache, bool eager_only, int *fast_locs,
+				 int max_locs, bool * overflow_out)
+{
+  int n_fast_locs = 0;
+
+  *overflow_out = false;
+  if (target_cache->last_classrepr == NULL || target_cache->last_classrepr->id == NULL_REPRID)
+    {
+      return 0;
+    }
+
+  for (int i = 0; i < target_cache->num_values; i++)
+    {
+      const HEAP_ATTRVALUE & val = target_cache->values[i];
+      if ((eager_only && !val.lazy_always_eager) || val.attr_type == HEAP_SHARED_ATTR
+	  || val.attr_type == HEAP_CLASS_ATTR || val.last_attrepr == NULL || val.last_attrepr->is_fixed != 0)
+	{
+	  continue;
+	}
+      if (n_fast_locs >= max_locs)
+	{
+	  *overflow_out = true;
+	  break;
+	}
+      fast_locs[n_fast_locs++] = val.last_attrepr->location;
+    }
+  return n_fast_locs;
+}
+
+static SCAN_CODE
+scan_heap_oos_peek_pages (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, const HEAP_CACHE_ATTRINFO * target_cache,
+			  REPR_ID last_reprid, const int *fast_locs, int n_fast_locs, bool overflow_fast_locs,
+			  int pages_to_peek, VPID * vpids, int max_vpids, int *n_vpids_out)
+{
+  SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+  const FILE_FTAB_COLLECTOR *page_list = hsidp->page_list;
+  int peeked = 0;
+  PGBUF_WATCHER ahead_watcher;
+
+  PGBUF_INIT_WATCHER (&ahead_watcher, PGBUF_ORDERED_HEAP_NORMAL, &hsidp->hfid);
+
+  while (peeked < pages_to_peek && ra->ahead_sect < page_list->nsects && *n_vpids_out < max_vpids)
+    {
+      VPID ahead_vpid = VPID_INITIALIZER;
+      SCAN_CODE code = heap_page_list_fix_next (thread_p, &hsidp->hfid, &page_list->partsect_ftab[ra->ahead_sect],
+						&ra->ahead_pgoffset, &ahead_watcher, &ahead_vpid);
+      if (code == S_END)
+	{
+	  ra->ahead_sect++;
+	  ra->ahead_pgoffset = 0;
+	  continue;
+	}
+      if (code == S_ERROR)
+	{
+	  if (ahead_watcher.pgptr != NULL)
+	    {
+	      pgbuf_ordered_unfix (thread_p, &ahead_watcher);
+	    }
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      return S_ERROR;
+	    }
+	  er_clear ();
+	  ra->ahead_eof = true;
+	  break;
+	}
+
+      peeked++;
+      ra->pages_hinted++;
+      heap_oos_collect_page_vpids (ahead_watcher.pgptr, target_cache, ra->eager_only, last_reprid, fast_locs,
+				   n_fast_locs, overflow_fast_locs, vpids, max_vpids, n_vpids_out);
+    }
+
+  if (ahead_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &ahead_watcher);
+    }
+  return S_SUCCESS;
+}
+
+static bool
+scan_heap_oos_should_read_ahead (const HEAP_SCAN_ID * hsidp)
+{
+  const SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+
+  if (!ra->enabled || ra->ahead_eof || hsidp->page_list == NULL)
+    {
+      return false;
+    }
+  if (ra->pages_consumed == 0 && ra->skip_first_page)
+    {
+      return false;
+    }
+  if (ra->window_pages > 0 && (ra->pages_hinted - ra->pages_consumed) > (ra->window_pages / 2))
+    {
+      return false;
+    }
+  return true;
+}
+
+/*
+ * scan_heap_oos_read_ahead () - peek ahead in the sector-order page bitmap and hint OOS head VPIDs
+ */
+static SCAN_CODE
+scan_heap_oos_read_ahead (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
+{
+  const int SCAN_OOS_RA_MAX_FAST_LOCS = 64;
+  const int SCAN_OOS_RA_MAX_VPIDS = 256;
+  SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+
+  if (!scan_heap_oos_should_read_ahead (hsidp))
+    {
+      return S_SUCCESS;
+    }
+
+  if (hsidp->scan_cache.page_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &hsidp->scan_cache.page_watcher);
+    }
+  if (pgbuf_has_perm_pages_fixed (thread_p))
+    {
+      return S_SUCCESS;
+    }
+
+  int next_window = 0;
+  int pages_to_peek = scan_heap_oos_next_peek_count (hsidp, &next_window);
+  if (pages_to_peek <= 0)
+    {
+      ra->window_pages = next_window;
+      return S_SUCCESS;
+    }
+
+  HEAP_CACHE_ATTRINFO *target_cache = ra->target_pred ? hsidp->pred_attrs.attr_cache : hsidp->rest_attrs.attr_cache;
+  if (target_cache == NULL || target_cache->num_values <= 0)
+    {
+      ra->enabled = false;
+      return S_SUCCESS;
+    }
+
+  int fast_locs[SCAN_OOS_RA_MAX_FAST_LOCS];
+  bool overflow_fast_locs = false;
+  int n_fast_locs = scan_heap_oos_collect_fast_locs (target_cache, ra->eager_only, fast_locs,
+						     SCAN_OOS_RA_MAX_FAST_LOCS, &overflow_fast_locs);
+  REPR_ID last_reprid = (target_cache->last_classrepr != NULL) ? target_cache->last_classrepr->id : NULL_REPRID;
+
+  VPID vpids[SCAN_OOS_RA_MAX_VPIDS];
+  int n_vpids = 0;
+  if (scan_heap_oos_peek_pages (thread_p, hsidp, target_cache, last_reprid, fast_locs, n_fast_locs, overflow_fast_locs,
+				pages_to_peek, vpids, SCAN_OOS_RA_MAX_VPIDS, &n_vpids) != S_SUCCESS)
+    {
+      return S_ERROR;
+    }
+
+  if (ra->ahead_sect >= hsidp->page_list->nsects)
+    {
+      ra->ahead_eof = true;
+    }
+  ra->window_pages = next_window;
+
+  if (n_vpids > 0)
+    {
+      heap_oos_read_ahead_vpids (thread_p, vpids, n_vpids);
+    }
+
+  return S_SUCCESS;
+}
+
 /*
  * scan_heap_next_listed_page () - the sector-based heap scan's next page: fix it, letting the held page go
  *   return: S_SUCCESS (the page is held in the scan cache's watcher), S_END past the bitmap (no page held), S_ERROR
@@ -6049,6 +6347,15 @@ scan_heap_next_listed_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, VPID 
   PGBUF_WATCHER *watcher = &hsidp->scan_cache.page_watcher;
   const FILE_FTAB_COLLECTOR *page_list = hsidp->page_list;
 
+  if (scan_heap_oos_read_ahead (thread_p, hsidp) != S_SUCCESS)
+    {
+      if (watcher->pgptr != NULL)
+	{
+	  pgbuf_ordered_unfix (thread_p, watcher);
+	}
+      return S_ERROR;
+    }
+
   while (hsidp->page_list_sect < page_list->nsects)
     {
       SCAN_CODE code = heap_page_list_fix_next (thread_p, &hsidp->hfid,
@@ -6056,6 +6363,10 @@ scan_heap_next_listed_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, VPID 
 						&hsidp->page_list_pgoffset, watcher, vpid_out);
       if (code != S_END)
 	{
+	  if (code == S_SUCCESS && hsidp->oos_ra.enabled)
+	    {
+	      hsidp->oos_ra.pages_consumed++;
+	    }
 	  return code;
 	}
       hsidp->page_list_sect++;
