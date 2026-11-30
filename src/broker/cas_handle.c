@@ -427,18 +427,11 @@ hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode)
   return store->take (sql, stmt_cache_variant (flag, auto_commit_mode));
 }
 
-/* the cache owns the session from here on */
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */
 void
 hm_stmt_cache_put (const char *sql, char flag, char auto_commit_mode, void *session)
 {
-  STMT_CACHE_STORE *store = stmt_cache_get ();
-
-  if (store == NULL)
-    {
-      db_close_session ((DB_SESSION *) session);
-      return;
-    }
-  store->put (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+  stmt_cache_get ()->put (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
 }
 
 void

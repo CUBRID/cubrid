@@ -1724,12 +1724,14 @@ prepare_compiled:
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
-  srv_handle->stmt_cache_generation = hm_stmt_cache_generation ();
-  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
-      && !stmt_cache::has_record (session))
+  if (stmt_cache_serves (flag, replace_rule_idx))
     {
-      /* recorded now, in the transaction the compilation checked its privileges in */
-      stmt_cache::make_record (session);
+      srv_handle->stmt_cache_generation = hm_stmt_cache_generation ();
+      if (session != NULL && srv_handle->is_prepared == TRUE && !stmt_cache::has_record (session))
+	{
+	  /* recorded now, in the transaction the compilation checked its privileges in */
+	  stmt_cache::make_record (session);
+	}
     }
 
 prepare_result_set:
