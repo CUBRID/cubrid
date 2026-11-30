@@ -1624,7 +1624,8 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * the commitment of the transaction if the coordinator requests commit
    */
 
-  tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
+  /* prior_lsa_next_record set the state together with the append, so that no checkpoint sees one without the other */
+  assert (tdes->state == TRAN_UNACTIVE_2PC_PREPARE);
   logpb_flush_pages (thread_p, &start_lsa);
 
   return tdes->state;
