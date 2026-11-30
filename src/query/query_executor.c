@@ -175,6 +175,11 @@
 #define QEXEC_IS_DEFERRED_PARTITION_WALK(xasl) \
   (XASL_IS_FLAGED ((xasl), XASL_NL_PER_ROW_PARTITIONS) && (xasl)->spec_list != NULL && (xasl)->spec_list->parts != NULL)
 
+/* an inner over a class hierarchy (ALL superclass): each class is one spec in spec_list and one scan block, and an
+ * inner driven per outer row walks them within the row as it walks partitions (CBRD-28215) */
+#define QEXEC_IS_CLASS_HIERARCHY_INNER(xasl) \
+  ((xasl)->spec_list != NULL && (xasl)->spec_list->next != NULL)
+
 #define QEXEC_IS_MULTI_TABLE_UPDATE_DELETE(xasl) \
     (xasl->upd_del_class_cnt > 1 || (xasl->upd_del_class_cnt == 1 && xasl->scan_ptr != NULL))
 
@@ -744,11 +749,18 @@ static SCAN_CODE qexec_next_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * xas
 static SCAN_CODE qexec_next_scan_block_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static SCAN_CODE qexec_execute_sa_anti_survive (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 						QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
-static SCAN_CODE qexec_execute_nljoin_with_memoize (THREAD_ENTRY * thread_p, bool * is_memoize_succeed,
-						    XASL_NODE * xasl, XASL_STATE * xasl_state,
-						    QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
+static inline SCAN_CODE qexec_execute_nljoin_with_memoize (THREAD_ENTRY * thread_p, bool * is_memoize_succeed,
+							   XASL_NODE * xasl, XASL_STATE * xasl_state,
+							   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+  __attribute__ ((ALWAYS_INLINE));
 static SCAN_CODE qexec_execute_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 				     QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
+static inline SCAN_CODE qexec_execute_scan_row_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
+						     XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * ignore,
+						     XASL_SCAN_FNC_PTR next_scan_fnc, const bool may_hold)
+  __attribute__ ((ALWAYS_INLINE));
+static SCAN_CODE qexec_execute_scan_row_plain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+					       QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
 static SCAN_CODE qexec_execute_scan_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					 QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
 static void qexec_nl_batch_free (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
@@ -945,6 +957,7 @@ static int qexec_prune_spec (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, V
 static int qexec_process_partition_unique_stats (THREAD_ENTRY * thread_p, PRUNING_CONTEXT * pcontext);
 static int qexec_process_unique_stats (THREAD_ENTRY * thread_p, const OID * class_oid,
 				       UPDDEL_CLASS_INFO_INTERNAL * class_);
+static int qexec_start_class_spec_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static SCAN_CODE qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl);
 static SCAN_CODE qexec_open_row_partition (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static bool qexec_can_switch_index_partition (ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl);
@@ -1067,6 +1080,8 @@ static void qexec_set_xasl_trace_to_session (THREAD_ENTRY * thread_p, XASL_NODE 
 static int qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc, XASL_STATE * xasl_state,
 					 bool not_use_membuf);
 static void qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc);
+static int qexec_gby_spill_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+				QFILE_TUPLE_RECORD * tplrec, bool * spilled);
 static int qexec_build_agg_hkey (THREAD_ENTRY * thread_p, XASL_STATE * xasl_state, REGU_VARIABLE_LIST regu_list,
 				 QFILE_TUPLE_RECORD * tplrec, AGGREGATE_HASH_KEY * key);
 static int qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, AGGREGATE_HASH_KEY * key,
@@ -1454,6 +1469,7 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
   TOPN_STATUS topn_stauts = TOPN_SUCCESS;
   int ret = NO_ERROR;
   bool output_tuple = true;
+  bool spilled;
 
   if ((COMPOSITE_LOCK (xasl->scan_op_type) || QEXEC_IS_MULTI_TABLE_UPDATE_DELETE (xasl))
       && !XASL_IS_FLAGED (xasl, XASL_MULTI_UPDATE_AGG))
@@ -1619,7 +1635,13 @@ qexec_end_one_iteration (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	      return NO_ERROR;
 	    }
 
-	  if ((qfile_add_tuple_to_list (thread_p, xasl->list_id, tplrec->tpl) != NO_ERROR))
+	  spilled = false;
+	  if (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.agg_hash_context != NULL
+	      && qexec_gby_spill_row (thread_p, xasl, xasl_state, tplrec, &spilled) != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
+	  if (!spilled && (qfile_add_tuple_to_list (thread_p, xasl->list_id, tplrec->tpl) != NO_ERROR))
 	    {
 	      GOTO_EXIT_ON_ERROR;
 	    }
@@ -5058,6 +5080,20 @@ qexec_clear_groupby_state (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate)
   for (i = 0; i < gbstate->g_dim_levels; i++)
     {
       QEXEC_CLEAR_AGG_LIST_VALUE (gbstate->g_dim[i].d_agg_list);
+      /* the run's COUNT (DISTINCT) memory (qexec_groupby ()): a dimension's copies of the nodes aggregate */
+      for (AGGREGATE_TYPE * agg = gbstate->g_dim != NULL ? gbstate->g_dim[i].d_agg_list : NULL; agg != NULL;
+	   agg = agg->next)
+	{
+	  qdata_distinct_mem_free (thread_p, agg);
+	}
+    }
+  if (gbstate->xasl != NULL && gbstate->xasl->type == BUILDLIST_PROC)
+    {
+      /* the plan's nodes, which the dimensions copied, keep no memory of the run */
+      for (AGGREGATE_TYPE * agg = gbstate->xasl->proc.buildlist.g_agg_list; agg != NULL; agg = agg->next)
+	{
+	  qdata_distinct_mem_free (thread_p, agg);
+	}
     }
   if (gbstate->eptr_list)
     {
@@ -5172,6 +5208,351 @@ qexec_hash_gby_agg_tuple_public (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL
 }
 
 static bool qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count, int tuple_count);
+
+/* ---------------------------------------------------------------------------------------- */
+/* the leftovers of a hash GROUP BY by partition
+ *
+ * The groups a hash GROUP BY's table evicts at its budget (their first tuples and accumulators) go to the lists of
+ * their key's partition (the keys' hash split as the hash merge splits the leftovers, qexec_gby_merge_part_of (),
+ * level 1) instead of one unsorted list and one partial list.  Once the input ends, each partition is folded by
+ * itself, a table at a time (qexec_gby_hash_merge ()): a group is in one partition only, so the leftovers need
+ * neither the sort nor the merge's own split of them.  Where the order of the groups reaches the result, a partition's
+ * groups are collapsed to one first tuple and one partial entry each, and the sort takes those
+ * (qexec_gby_merge_leaf_collapse ()) instead of every entry the table let go.
+ *
+ * A table that stops hashing (a key that looks unique: qexec_hash_gby_abandon_cutoff ()) goes on as without the
+ * partitions: what it let go so far joins the unsorted and the partial lists, and those and every later row go to
+ * the sort or the merge as they decide (qexec_hash_gby_abandon ()). */
+
+/* at most as many as the merge splits its lists into (QEXEC_GBY_MERGE_MAX_PARTS): each list holds a page while it is
+ * appended to, and a thread pays for every page it holds whenever it dirties one -- more partitions cost more than the
+ * second splits they save (measured with 128 to 512).  How many a table takes is set when it takes them
+ * (qexec_gby_spill_check ()), at least QEXEC_GBY_SPILL_MIN_PARTS */
+#define QEXEC_GBY_SPILL_PARTS (64)
+#define QEXEC_GBY_SPILL_MIN_PARTS (4)
+/* QEXEC_GBY_MERGE_MIN_FOLD: the entries per key below which the sort is left them */
+#define QEXEC_GBY_SPILL_MIN_FOLD (3)
+
+struct qexec_gby_spill
+{
+  int n_spilled;		/* the partitions with lists */
+  QFILE_LIST_ID *rows[QEXEC_GBY_SPILL_PARTS];	/* the partition's first tuples and rows (the unsorted list's layout) */
+  QFILE_LIST_ID *partials[QEXEC_GBY_SPILL_PARTS];	/* its groups' accumulators: the partial list's layout after
+							 * the key's hash (qdata_save_agg_hentry_to_list ()) */
+  QFILE_TUPLE_VALUE_TYPE_LIST part_type;	/* that layout */
+  bool active;			/* the evictions go to the partitions (qexec_gby_spill_check ()) */
+  int n_parts;			/* how many, set then */
+  INT64 n_evicted;		/* the groups evicted before that, into the unsorted and the partial lists */
+  double keys_checked;		/* the distinct keys the sketch had at the check before */
+};
+
+static int qexec_gby_merge_part_of (AGGREGATE_HASH_KEY * key, int n_parts, int level);
+static int qexec_gby_merge_part_of_hash (unsigned int h, int n_parts, int level);
+static QFILE_LIST_ID *qexec_gby_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_list,
+					   QFILE_LIST_ID * like, QUERY_ID query_id, int flags, bool with_descr);
+static QFILE_LIST_ID *qexec_gby_merge_open_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * like, QUERY_ID query_id,
+						 bool with_descr);
+static int qexec_gby_merge_append_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * to, QFILE_LIST_ID * from);
+static int qexec_gby_unhash_partials (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, AGGREGATE_HASH_KEY * key,
+				      AGGREGATE_HASH_VALUE * value, QFILE_LIST_ID * to, QFILE_LIST_ID * from);
+static void qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list);
+static bool qexec_gby_keys_hash_as_compared (const BUILDLIST_PROC_NODE * proc);
+static bool qexec_gby_aggs_follow_row_order (AGGREGATE_TYPE * agg_list);
+static bool qexec_gby_order_reaches_result (const XASL_NODE * xasl);
+static void qexec_gby_spill_free (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx);
+
+/* a hash GROUP BY of the row path (not a parallel worker's) keeps its leftovers by partition where the merge can fold
+ * them (qexec_gby_hash_merge ()): what the merge refuses sends them to the sort */
+static int
+qexec_gby_spill_init (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  BUILDLIST_PROC_NODE *proc = &xasl->proc.buildlist;
+  AGGREGATE_HASH_CONTEXT *ctx = proc->agg_hash_context;
+
+  assert (ctx != NULL && ctx->spill == NULL);
+  if (proc->g_with_rollup || proc->g_first_tuple == XASL_G_FIRST_TUPLE_OUTPUT
+      || XASL_IS_FLAGED (xasl, XASL_MULTI_UPDATE_AGG) || qexec_gby_aggs_follow_row_order (proc->g_agg_list)
+      || !qexec_gby_keys_hash_as_compared (proc))
+    {
+      return NO_ERROR;
+    }
+  ctx->spill = (struct qexec_gby_spill *) db_private_alloc (thread_p, sizeof (struct qexec_gby_spill));
+  if (ctx->spill == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct qexec_gby_spill));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (ctx->spill, 0, sizeof (struct qexec_gby_spill));
+  /* the partial list's layout after an int, the key's hash */
+  ctx->spill->part_type.type_cnt = ctx->part_list_id->type_list.type_cnt + 1;
+  ctx->spill->part_type.domp =
+    (TP_DOMAIN **) db_private_alloc (thread_p, ctx->spill->part_type.type_cnt * sizeof (TP_DOMAIN *));
+  if (ctx->spill->part_type.domp == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      ctx->spill->part_type.type_cnt * sizeof (TP_DOMAIN *));
+      qexec_gby_spill_free (thread_p, ctx);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ctx->spill->part_type.hdr_size = ctx->part_list_id->type_list.hdr_size;
+  ctx->spill->part_type.domp[0] = &tp_Integer_domain;
+  memcpy (ctx->spill->part_type.domp + 1, ctx->part_list_id->type_list.domp,
+	  ctx->part_list_id->type_list.type_cnt * sizeof (TP_DOMAIN *));
+  return NO_ERROR;
+}
+
+static void
+qexec_gby_spill_free (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx)
+{
+  int p;
+
+  if (ctx->spill == NULL)
+    {
+      return;
+    }
+  for (p = 0; p < QEXEC_GBY_SPILL_PARTS; p++)
+    {
+      qexec_gby_merge_free_list (thread_p, &ctx->spill->rows[p]);
+      qexec_gby_merge_free_list (thread_p, &ctx->spill->partials[p]);
+    }
+  if (ctx->spill->part_type.domp != NULL)
+    {
+      db_private_free_and_init (thread_p, ctx->spill->part_type.domp);
+    }
+  db_private_free_and_init (thread_p, ctx->spill);
+}
+
+/* a partition's list, opened on its first entry: without the memory pages a list starts on (the partitions are
+ * many, and each list holds its last page while it is appended to) */
+static QFILE_LIST_ID *
+qexec_gby_spill_open (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list, QFILE_TUPLE_VALUE_TYPE_LIST * type_list,
+		      QFILE_LIST_ID * like, bool with_descr, int *n_spilled)
+{
+  if (*list == NULL)
+    {
+      *list = qexec_gby_open_list (thread_p, type_list, like, like->query_id, QFILE_FLAG_NO_MEMBUF, with_descr);
+      if (*list == NULL)
+	{
+	  return NULL;
+	}
+      (*n_spilled)++;
+    }
+  return *list;
+}
+
+/* the entries of a partition's list *after linked after those of *first (both closed, *after then owned by *first),
+ * or *after taking the place of an empty *first */
+static int
+qexec_gby_spill_link (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** first, QFILE_LIST_ID ** after)
+{
+  if (*after == NULL)
+    {
+      return NO_ERROR;
+    }
+  qfile_close_list (thread_p, *first);
+  qfile_close_list (thread_p, *after);
+  if ((*after)->tuple_cnt == 0)
+    {
+      qexec_gby_merge_free_list (thread_p, after);
+      return NO_ERROR;
+    }
+  if ((*first)->tuple_cnt == 0)
+    {
+      qexec_gby_merge_free_list (thread_p, first);
+      *first = *after;
+      *after = NULL;
+      return NO_ERROR;
+    }
+  if (qfile_connect_list (thread_p, *first, *after) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  *after = NULL;
+  return NO_ERROR;
+}
+
+/* a group the table lets go, into its partition's lists as qdata_save_agg_htable_to_list () writes it */
+static int
+qexec_gby_spill_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QFILE_LIST_ID * groupby_list,
+		       AGGREGATE_HASH_KEY * key, AGGREGATE_HASH_VALUE * value)
+{
+  struct qexec_gby_spill *spill = ctx->spill;
+  /* the key's hash the table made the group with.  It is the hash of the entry as the lists hold it too (what the
+   * merge computes again for the leftovers and checks against the carried one, qexec_gby_merge_partials ()): the
+   * table's key values are the output values themselves (qexec_build_agg_hkey (): vfetch_to of the outptr list), the
+   * same DB_VALUEs the first tuple and the partial entry are written from with the lists' domains, and read back with
+   * them; a value of another type than its column's would not round trip through the partial list of develop either */
+  int p = qexec_gby_merge_part_of_hash (value->key_hash, spill->n_parts, 1);
+  QFILE_LIST_ID *list;
+  int rc = NO_ERROR;
+
+  if (value->first_tuple.tpl != NULL)
+    {
+      list = qexec_gby_spill_open (thread_p, &spill->rows[p], &groupby_list->type_list, groupby_list, false,
+				   &spill->n_spilled);
+      rc = (list != NULL) ? qfile_add_tuple_to_list (thread_p, list, value->first_tuple.tpl) : ER_FAILED;
+    }
+  if (rc == NO_ERROR && value->tuple_count > 0)
+    {
+      list = qexec_gby_spill_open (thread_p, &spill->partials[p], &spill->part_type, ctx->part_list_id, true,
+				   &spill->n_spilled);
+      rc = (list != NULL) ? qdata_save_agg_hentry_to_list (thread_p, key, value, ctx->temp_dbval_array, list,
+							   &value->key_hash) : ER_FAILED;
+    }
+  return rc;
+}
+
+/* a row the table does not take (a big one, one with a set) while the evictions go to the partitions: into its key's
+ * partition, after the first tuples evicted before it, as develop's unsorted list has it after them -- the merge puts
+ * the unsorted list before the partition's rows (qexec_gby_hash_merge ()), where it would come before a first tuple
+ * evicted earlier.  The key is read from the tuple as the merge's split reads it (qexec_gby_merge_split_list ()). */
+static int
+qexec_gby_spill_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec,
+		     bool * spilled)
+{
+  BUILDLIST_PROC_NODE *proc = &xasl->proc.buildlist;
+  AGGREGATE_HASH_CONTEXT *ctx = proc->agg_hash_context;
+  QFILE_TUPLE_RECORD row = QFILE_TUPLE_RECORD_INITIALIZER;
+  QFILE_LIST_ID *list;
+  int p, rc;
+
+  *spilled = false;
+  if (ctx->spill == NULL || !ctx->spill->active)
+    {
+      return NO_ERROR;
+    }
+  /* the row read as a list's tuple: tplrec is the buffer it was written into, with no layout */
+  qfile_slot_set_tuple_ptr_and_layout (&row, tplrec->tpl, QFILE_GET_TUPLE_LENGTH (tplrec->tpl),
+				       &xasl->list_id->type_list);
+  rc = qexec_build_agg_hkey (thread_p, xasl_state, proc->g_hk_sort_regu_list, &row, ctx->temp_key);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  p = qexec_gby_merge_part_of (ctx->temp_key, ctx->spill->n_parts, 1);
+  list = qexec_gby_spill_open (thread_p, &ctx->spill->rows[p], &xasl->list_id->type_list, xasl->list_id, false,
+			       &ctx->spill->n_spilled);
+  rc = (list != NULL) ? qfile_add_tuple_to_list (thread_p, list, tplrec->tpl) : ER_FAILED;
+  *spilled = (rc == NO_ERROR);
+  return rc;
+}
+
+/* How many partitions the evictions go to, set once when they start (the lists split by a key's hash cannot be split
+ * again without being read again).  The groups at the end are not known yet: the keys the sketch saw so far are as
+ * many at least, and close to all of them when the input mixes its keys, since the check passes when the keys it saw
+ * came back several times each.  Those keys, at the memory a group takes in the table, are given a budget's worth a
+ * partition (as qexec_gby_merge_n_parts () gives them), twice as many for the keys still to come, and four times when
+ * the keys still grew by QEXEC_GBY_SPILL_KEYS_GROWING since the check before.  Too few makes a partition over the
+ * budget, which the merge splits again (one more pass over that partition); too many holds a list and its temp file
+ * per partition for little in each. */
+#define QEXEC_GBY_SPILL_KEYS_GROWING (0.05)
+
+static int
+qexec_gby_spill_n_parts (AGGREGATE_HASH_CONTEXT * ctx, double keys, double grown)
+{
+  UINT64 budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  double target = (double) MAX (budget - budget / 4, (UINT64) 1);
+  double group_bytes = (double) ctx->hash_size / MAX (mht_count (ctx->hash_table), 1);
+  double need = keys * group_bytes * ((grown < QEXEC_GBY_SPILL_KEYS_GROWING) ? 2 : 4) / target;
+  int n = QEXEC_GBY_SPILL_MIN_PARTS;
+
+  while (n < QEXEC_GBY_SPILL_PARTS && n < need)
+    {
+      n *= 2;
+    }
+  return n;
+}
+
+/* Whether the evictions fold: a group evicted comes back as a new group when more of its rows follow, so the groups
+ * the table made over the distinct keys it saw (its sketch) are the entries per key the leftovers will hold.  Below
+ * QEXEC_GBY_MERGE_MIN_FOLD of them (a key evicted once, as when the input comes in the keys' order) a table per
+ * partition folds nothing and the sort does as well: the evictions stay in the unsorted and the partial lists, as in
+ * develop.  The check is made every QEXEC_GBY_SPILL_CHECK evictions until it passes; the evictions made before
+ * join the partitions at the end (qexec_gby_hash_merge ()). */
+#define QEXEC_GBY_SPILL_CHECK (1024)
+
+static void
+qexec_gby_spill_check (AGGREGATE_HASH_CONTEXT * ctx, bool keep_first)
+{
+  struct qexec_gby_spill *spill = ctx->spill;
+  double keys, grown;
+
+  if (++spill->n_evicted % QEXEC_GBY_SPILL_CHECK != 0)
+    {
+      return;
+    }
+  keys = qdata_key_sketch_estimate (ctx->key_sketch);
+  grown = (spill->keys_checked > 0) ? (keys - spill->keys_checked) / spill->keys_checked : 1;
+  spill->keys_checked = keys;
+  /* a group the table let go leaves its first tuple (when kept) and its accumulators */
+  if ((double) ctx->group_count * (keep_first ? 2 : 1) >= QEXEC_GBY_SPILL_MIN_FOLD * keys)
+    {
+      spill->active = true;
+      spill->n_parts = qexec_gby_spill_n_parts (ctx, keys, grown);
+    }
+}
+
+/* the table's groups into the partitions' lists, and emptied: the end of the input, when the table let groups go */
+static int
+qexec_gby_spill_table (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QFILE_LIST_ID * groupby_list)
+{
+  HENTRY_PTR he;
+  int rc;
+
+  for (he = ctx->hash_table->act_head; he != NULL; he = he->act_next)
+    {
+      rc = qexec_gby_spill_group (thread_p, ctx, groupby_list, (AGGREGATE_HASH_KEY *) he->key,
+				  (AGGREGATE_HASH_VALUE *) he->data);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+    }
+  return mht_clear (ctx->hash_table, qdata_free_agg_hentry, (void *) thread_p);
+}
+
+/* the spilled partitions' lists after the unsorted and the partial lists, which the sort or the merge then takes
+ * whole: the way back when the leftovers are not folded by partition after all.  close: the lists are done (the
+ * input ended), or the scan appends to them on */
+static int
+qexec_gby_spill_unload (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QFILE_LIST_ID * list_id, bool close)
+{
+  struct qexec_gby_spill *spill = ctx->spill;
+  int p, rc = NO_ERROR;
+
+  if (spill == NULL || spill->n_spilled == 0)
+    {
+      return NO_ERROR;
+    }
+  if (qfile_reopen_list_as_append_mode (thread_p, list_id) != NO_ERROR
+      || qfile_reopen_list_as_append_mode (thread_p, ctx->part_list_id) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  for (p = 0; p < QEXEC_GBY_SPILL_PARTS; p++)
+    {
+      if (rc == NO_ERROR && spill->rows[p] != NULL)
+	{
+	  rc = qexec_gby_merge_append_list (thread_p, list_id, spill->rows[p]);
+	}
+      if (rc == NO_ERROR && spill->partials[p] != NULL)
+	{
+	  /* a partition's partial entry carries its key's hash first: the partial list's layout has none */
+	  rc = qexec_gby_unhash_partials (thread_p, ctx, ctx->temp_part_key, ctx->temp_part_value, ctx->part_list_id,
+					  spill->partials[p]);
+	}
+      qexec_gby_merge_free_list (thread_p, &spill->rows[p]);
+      qexec_gby_merge_free_list (thread_p, &spill->partials[p]);
+    }
+  if (close)
+    {
+      qfile_close_list (thread_p, list_id);
+      qfile_close_list (thread_p, ctx->part_list_id);
+    }
+  spill->n_spilled = 0;
+  return rc;
+}
+
 static int qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				   QFILE_LIST_ID * groupby_list);
 /*
@@ -5239,6 +5620,8 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   bool keep_first = (proc->g_first_tuple == XASL_G_FIRST_TUPLE_KEEP);
+  bool to_parts;
+  int freed;
 
   if (context->state == HS_REJECT_ALL)
     {
@@ -5315,6 +5698,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 					       new_value->first_tuple.size, &groupby_list->type_list);
 	}
       *output_tuple = false;
+      new_value->key_hash = h;
       mht_put (context->hash_table, (void *) new_key, (void *) new_value);
       context->tuple_count++;
       context->group_count++;
@@ -5387,6 +5771,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
 
       /* add to hash table */
+      new_value->key_hash = h;
       mht_put (context->hash_table, (void *) new_key, (void *) new_value);
 
       /* count new group and tuple; we're not aggregating the tuple just yet but the count is used for statistic
@@ -5473,8 +5858,14 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       context->state = HS_REJECT_ALL;
       context->evictions++;	/* a dump, as in qexec_hash_gby_abandon () */
 
-      rc = qdata_save_agg_htable_to_list (thread_p, context->hash_table, groupby_list, context->part_list_id,
-					  context->temp_dbval_array);
+      /* the partitions are given up: what they took joins the lists the table stops into */
+      rc = qexec_gby_spill_unload (thread_p, context, groupby_list, false);
+      qexec_gby_spill_free (thread_p, context);
+      if (rc == NO_ERROR)
+	{
+	  rc = qdata_save_agg_htable_to_list (thread_p, context->hash_table, groupby_list, context->part_list_id,
+					      context->temp_dbval_array);
+	}
       if (rc != NO_ERROR)
 	{
 	  return rc;
@@ -5497,16 +5888,34 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
       key = (AGGREGATE_HASH_KEY *) hentry->key;
       value = (AGGREGATE_HASH_VALUE *) hentry->data;
+      /* what the table counted for the group (its value's last size), taken before the save below flattens a word
+       * sum into the value (qdata_save_agg_hentry_to_list ()) */
+      freed = (context->spill != NULL) ? qdata_get_agg_hkey_size (key) + value->curr_size : 0;
+      /* where this group goes: its first tuple goes where its accumulators went, though the check after them may
+       * turn the partitions on for the next groups */
+      to_parts = (context->spill != NULL && context->spill->active);
 
-      /* add key/accumulators to partial list */
-      rc = qdata_save_agg_hentry_to_list (thread_p, key, value, context->temp_dbval_array, context->part_list_id);
+      if (to_parts)
+	{
+	  /* into the lists of its key's partition (qexec_gby_spill_check ()) */
+	  rc = qexec_gby_spill_group (thread_p, context, groupby_list, key, value);
+	}
+      else
+	{
+	  /* add key/accumulators to partial list */
+	  rc = qdata_save_agg_hentry_to_list (thread_p, key, value, context->temp_dbval_array, context->part_list_id);
+	  if (rc == NO_ERROR && context->spill != NULL)
+	    {
+	      qexec_gby_spill_check (context, keep_first);
+	    }
+	}
       if (rc != NO_ERROR)
 	{
 	  return rc;
 	}
 
       /* add first tuple of group to groupby list */
-      if (value->first_tuple.tpl != NULL)
+      if (!to_parts && value->first_tuple.tpl != NULL)
 	{
 	  rc = qfile_add_tuple_to_list (thread_p, groupby_list, value->first_tuple.tpl);
 	  if (rc != NO_ERROR)
@@ -5520,9 +5929,20 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 		    (qdata_get_agg_hkey_size (key) + qdata_get_agg_hvalue_size (value, false)) / 1024.0f);
 #endif
 
-      /* remove entry */
-      context->hash_size -= qdata_get_agg_hkey_size (key);
-      context->hash_size -= qdata_get_agg_hvalue_size (value, false);
+      /* remove entry: a table that may spill gives back what it counted, so it stays within the budget its
+       * partitions are checked against (qexec_gby_spill_check ()); one that may not (a parallel scan's worker, a
+       * block qexec_gby_spill_init () refuses) takes off the size measured after the save as before: the table
+       * grows over the budget eviction by eviction, but counting it exactly would have it evict more and its sort
+       * grow (2 to 4 workers: +1.3% on 14,000 groups) */
+      if (freed > 0)
+	{
+	  context->hash_size -= freed;
+	}
+      else
+	{
+	  context->hash_size -= qdata_get_agg_hkey_size (key);
+	  context->hash_size -= qdata_get_agg_hvalue_size (value, false);
+	}
       mht_rem (context->hash_table, key, qdata_free_agg_hentry, NULL);
       context->evictions++;	/* the page batch's key cache may hold this group (qexec_batch_gby_consume ()) */
     }
@@ -5594,9 +6014,18 @@ qexec_hash_gby_selectivity_abandons (AGGREGATE_HASH_STATE state, int group_count
 static int
 qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context, QFILE_LIST_ID * groupby_list)
 {
+  int rc;
+
   context->state = HS_REJECT_ALL;
   context->evictions++;		/* the dump frees every group: the page batch's key cache holds none of them */
 
+  /* the partitions are given up: what they took joins the lists */
+  rc = qexec_gby_spill_unload (thread_p, context, groupby_list, false);
+  qexec_gby_spill_free (thread_p, context);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
   /* dump hash table to list file, no need to keep it in memory */
   return qdata_save_agg_htable_to_list (thread_p, context->hash_table, groupby_list, context->part_list_id,
 					context->temp_dbval_array);
@@ -6189,8 +6618,34 @@ static bool
 qexec_gby_order_reaches_result (const XASL_NODE * xasl)
 {
   const BUILDLIST_PROC_NODE *proc = &xasl->proc.buildlist;
+  bool numbered;
 
   if (!prm_get_bool_value (PRM_ID_AGG_HASH_RESPECT_ORDER))
+    {
+      return false;
+    }
+  /* an output expression reads them as they come out (a serial, a stored routine, ...) */
+  if (proc->g_order_free & XASL_G_ORDER_KEPT)
+    {
+      return true;
+    }
+  /* what reads the groups in their order before the result is made: analytics, a group or row number */
+  numbered = (proc->a_eval_list != NULL || proc->g_grbynum_val != NULL || proc->g_grbynum_pred != NULL
+	      || xasl->instnum_val != NULL || xasl->instnum_pred != NULL);
+  /* the query of a set predicate: the result is a set of the groups, unless a limit picks some of them in their
+   * order */
+  if ((proc->g_order_free & XASL_G_ORDER_FREE_SET) && !numbered && xasl->ordbynum_val == NULL
+      && xasl->limit_row_count == NULL)
+    {
+      return false;
+    }
+  /* the ORDER BY has every key: its sort orders the groups whole, where they come in no matter what order -- unless
+   * it is skipped for the order the GROUP BY's sort leaves: at generation (XASL_SKIP_ORDERBY_LIST), or at run time when
+   * the GROUP BY's output list is sorted on what the ORDER BY asks (qexec_orderby_distinct ()) */
+  if ((proc->g_order_free & XASL_G_ORDER_FREE_ORDERBY) && !numbered && xasl->orderby_list != NULL
+      && !XASL_IS_FLAGED (xasl, XASL_SKIP_ORDERBY_LIST)
+      && !(xasl->ordbynum_val == NULL && xasl->option != Q_DISTINCT
+	   && qfile_is_sort_list_covered (proc->after_groupby_list, xasl->orderby_list)))
     {
       return false;
     }
@@ -6211,8 +6666,13 @@ qexec_gby_order_reaches_result (const XASL_NODE * xasl)
 static int
 qexec_gby_merge_part_of (AGGREGATE_HASH_KEY * key, int n_parts, int level)
 {
-  unsigned int h = qdata_hash_agg_hkey (key, 0xffffffffu);
+  return qexec_gby_merge_part_of_hash (qdata_hash_agg_hkey (key, 0xffffffffu), n_parts, level);
+}
 
+/* qexec_gby_merge_part_of () of a key's hash (qdata_hash_agg_hkey ()) */
+static int
+qexec_gby_merge_part_of_hash (unsigned int h, int n_parts, int level)
+{
   if (level == 1)
     {
       h ^= h >> 16;
@@ -6237,17 +6697,19 @@ qexec_gby_merge_part_of (AGGREGATE_HASH_KEY * key, int n_parts, int level)
 
 /* a new list with the layout of another; a partial list's also gets the tuple descriptor its entries are saved
  * through (qdata_save_agg_hentry_to_list ()) */
+/* a list of type_list's layout with like's tuple header (its backward capability): tuples are copied between them as
+ * bytes.  flags: more list flags (a spilled partition's lists go without the memory pages a list starts on) */
 static QFILE_LIST_ID *
-qexec_gby_merge_open_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * like, QUERY_ID query_id, bool with_descr)
+qexec_gby_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_list, QFILE_LIST_ID * like,
+		     QUERY_ID query_id, int flags, bool with_descr)
 {
-  /* the same tuple header as the other list's (its backward capability): tuples are copied between them as bytes */
-  QFILE_LIST_ID *list = qfile_open_list (thread_p, &like->type_list, NULL, query_id, QFILE_LIST_BACKWARD_FLAG (like),
+  QFILE_LIST_ID *list = qfile_open_list (thread_p, type_list, NULL, query_id, QFILE_LIST_BACKWARD_FLAG (like) | flags,
 					 NULL);
 
   if (list != NULL && with_descr)
     {
-      list->tpl_descr.f_cnt = like->type_list.type_cnt;
-      if (qfile_tpl_descr_alloc_values (&list->tpl_descr, like->type_list.type_cnt) != NO_ERROR)
+      list->tpl_descr.f_cnt = type_list->type_cnt;
+      if (qfile_tpl_descr_alloc_values (&list->tpl_descr, type_list->type_cnt) != NO_ERROR)
 	{
 	  qfile_close_list (thread_p, list);
 	  qfile_destroy_list (thread_p, list);
@@ -6255,6 +6717,12 @@ qexec_gby_merge_open_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * like, QUERY_
 	}
     }
   return list;
+}
+
+static QFILE_LIST_ID *
+qexec_gby_merge_open_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * like, QUERY_ID query_id, bool with_descr)
+{
+  return qexec_gby_open_list (thread_p, &like->type_list, like, query_id, 0, with_descr);
 }
 
 static void
@@ -6356,11 +6824,18 @@ qexec_gby_mtable_group_bytes (int n_keys, int n_funcs)
 		   + 8 * MAX_ALIGNMENT + 2 * sizeof (QEXEC_GBY_SLOT));
 }
 
+static unsigned int qexec_gby_mtable_hash_of (unsigned int h);
+
 static unsigned int
 qexec_gby_mtable_hash (AGGREGATE_HASH_KEY * key)
 {
-  unsigned int h = qdata_hash_agg_hkey (key, 0xffffffffu);
+  return qexec_gby_mtable_hash_of (qdata_hash_agg_hkey (key, 0xffffffffu));
+}
 
+/* qexec_gby_mtable_hash () of a key's qdata_hash_agg_hkey () */
+static unsigned int
+qexec_gby_mtable_hash_of (unsigned int h)
+{
   /* another mix than the partition's (qexec_gby_merge_part_of ()), whose high bits are one per partition */
   h ^= h >> 15;
   h *= 0x2c1b3c6du;
@@ -6510,6 +6985,7 @@ struct qexec_gby_reader
   bool first_aggregated;	/* a new group's first tuple is aggregated at once (a worker's groups go out finished) */
   bool no_first_tuple;		/* XASL_G_FIRST_TUPLE_NONE: a group is its key and accumulators, every row counted in
 				 * them, and a partial entry may come without rows */
+  bool hashed;			/* the partial entries begin with their key's hash (a spilled partition's) */
 };
 
 static void
@@ -6528,6 +7004,7 @@ qexec_gby_reader_init (GROUPBY_STATE * gbstate, QEXEC_GBY_READER * rd)
   rd->xasl_state = gbstate->xasl_state;
   rd->no_first_tuple = gbstate->no_first_tuple;
   rd->first_aggregated = rd->no_first_tuple;
+  rd->hashed = false;
 }
 
 /* a new group in slot s: the row's tuple copied into the arena as its first tuple, its key read from that copy
@@ -6874,7 +7351,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 
       if (qdata_load_agg_hentry_from_tuple (thread_p, tpl.tpl, partials->type_list.hdr_size, rd->temp_part_key,
 					    rd->temp_part_value, rd->ctx->key_domains,
-					    rd->ctx->accumulator_domains) != NO_ERROR)
+					    rd->ctx->accumulator_domains, rd->hashed ? &h : NULL) != NO_ERROR)
 	{
 	  rc = ER_FAILED;
 	  break;
@@ -6883,7 +7360,9 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 	{
 	  (*n_read)++;
 	}
-      h = qexec_gby_mtable_hash (rd->temp_part_key);
+      /* the entry's key hashed once, by the table that made the group (a spilled partition's), or here */
+      assert (!rd->hashed || h == qdata_hash_agg_hkey (rd->temp_part_key, 0xffffffffu));
+      h = rd->hashed ? qexec_gby_mtable_hash_of (h) : qexec_gby_mtable_hash (rd->temp_part_key);
       s = qexec_gby_mtable_find (t, rd->temp_part_key, h);
       if (s->key == NULL && rd->no_first_tuple)
 	{
@@ -7023,7 +7502,13 @@ qexec_gby_merge_split_list (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QFIL
     }
   while ((sc = qfile_scan_list_next (thread_p, &scan, &tpl, PEEK)) == S_SUCCESS)
     {
-      if (partials)
+      if (partials && rd->hashed)
+	{
+	  /* the hash the entry carries */
+	  k = qexec_gby_merge_part_of_hash (qdata_agg_hentry_tuple_hash (tpl.tpl, from->type_list.hdr_size,
+									 from->type_list.type_cnt), n_parts, level);
+	}
+      else if (partials)
 	{
 	  rc = qdata_load_agg_hkey_from_tuple (thread_p, tpl.tpl, from->type_list.hdr_size, from->type_list.type_cnt,
 					       rd->temp_part_key, rd->ctx->key_domains, false);
@@ -7074,6 +7559,94 @@ qexec_gby_merge_append_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * to, QFILE_
   while ((sc = qfile_scan_list_next (thread_p, &scan, &tpl, PEEK)) == S_SUCCESS)
     {
       rc = qfile_add_tuple_to_list (thread_p, to, tpl.tpl);
+      if (rc != NO_ERROR)
+	{
+	  break;
+	}
+    }
+  if (sc == S_ERROR && rc == NO_ERROR)
+    {
+      rc = ER_FAILED;
+    }
+  qfile_close_scan (thread_p, &scan);
+  return rc;
+}
+
+/* the partial entries of from (the partial list's layout) into the lists of their keys' partitions (level 1), each
+ * after its key's hash (a spilled partition's layout, rd->hashed) */
+static int
+qexec_gby_spill_hash_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QFILE_LIST_ID * from, int n_parts,
+			       QFILE_LIST_ID ** parts)
+{
+  QFILE_LIST_SCAN_ID scan;
+  QFILE_TUPLE_RECORD tpl = QFILE_TUPLE_RECORD_INITIALIZER;
+  SCAN_CODE sc;
+  unsigned int h;
+  int rc = NO_ERROR;
+
+  if (from->tuple_cnt == 0)
+    {
+      return NO_ERROR;
+    }
+  qfile_close_list (thread_p, from);
+  if (qfile_open_list_scan (from, &scan) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  while ((sc = qfile_scan_list_next (thread_p, &scan, &tpl, PEEK)) == S_SUCCESS)
+    {
+      rc = qdata_load_agg_hentry_from_tuple (thread_p, tpl.tpl, from->type_list.hdr_size, rd->temp_part_key,
+					     rd->temp_part_value, rd->ctx->key_domains, rd->ctx->accumulator_domains);
+      if (rc != NO_ERROR)
+	{
+	  break;
+	}
+      h = qdata_hash_agg_hkey (rd->temp_part_key, 0xffffffffu);
+      rc = qdata_save_agg_hentry_to_list (thread_p, rd->temp_part_key, rd->temp_part_value, rd->ctx->temp_dbval_array,
+					  parts[qexec_gby_merge_part_of_hash (h, n_parts, 1)], &h);
+      if (rc != NO_ERROR)
+	{
+	  break;
+	}
+    }
+  if (sc == S_ERROR && rc == NO_ERROR)
+    {
+      rc = ER_FAILED;
+    }
+  qfile_close_scan (thread_p, &scan);
+  return rc;
+}
+
+/* the partial entries of from (a spilled partition's layout: after their keys' hash) appended to to without the hash
+ * (the partial list's layout), through key and value */
+static int
+qexec_gby_unhash_partials (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, AGGREGATE_HASH_KEY * key,
+			   AGGREGATE_HASH_VALUE * value, QFILE_LIST_ID * to, QFILE_LIST_ID * from)
+{
+  QFILE_LIST_SCAN_ID scan;
+  QFILE_TUPLE_RECORD tpl = QFILE_TUPLE_RECORD_INITIALIZER;
+  SCAN_CODE sc;
+  unsigned int h;
+  int rc = NO_ERROR;
+
+  if (from->tuple_cnt == 0)
+    {
+      return NO_ERROR;
+    }
+  qfile_close_list (thread_p, from);
+  if (qfile_open_list_scan (from, &scan) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  while ((sc = qfile_scan_list_next (thread_p, &scan, &tpl, PEEK)) == S_SUCCESS)
+    {
+      rc = qdata_load_agg_hentry_from_tuple (thread_p, tpl.tpl, from->type_list.hdr_size, key, value,
+					     ctx->key_domains, ctx->accumulator_domains, &h);
+      if (rc != NO_ERROR)
+	{
+	  break;
+	}
+      rc = qdata_save_agg_hentry_to_list (thread_p, key, value, ctx->temp_dbval_array, to);
       if (rc != NO_ERROR)
 	{
 	  break;
@@ -7165,6 +7738,8 @@ struct qexec_gby_merge_job
   QEXEC_GBY_MTABLE *table;
   QFILE_LIST_ID *rows_like;	/* the unsorted list and the partial list: the layouts of the lists made here */
   QFILE_LIST_ID *partials_like;
+  QFILE_LIST_ID *sort_partials_like;	/* the layout of the partial entries the sort is left, when not
+					 * partials_like's */
   QUERY_ID query_id;
   UINT64 budget;		/* max_agg_hash_size: what one table may grow to */
   double per_entry;		/* the table bytes an entry of the lists is estimated to bring */
@@ -7173,6 +7748,8 @@ struct qexec_gby_merge_job
   void *leaf_arg;
   QFILE_LIST_ID *to_sort_rows;	/* what the sort is left: opened on the first need (or by the owner beforehand) */
   QFILE_LIST_ID *to_sort_partials;
+  bool collapse;		/* the groups go to the sort collapsed (qexec_gby_merge_leaf_collapse ()), a worker's
+				 * too: a first tuple and the accumulators of the rest */
   bool stop;			/* the leaf asks for no more partitions (the group count limit was reached) */
   bool split_again;		/* a partition was split a second time */
   int sorted_parts;		/* the sub-partitions left to the sort */
@@ -7187,7 +7764,9 @@ qexec_gby_merge_job_sort_lists (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * j
     }
   if (job->to_sort_partials == NULL)
     {
-      job->to_sort_partials = qexec_gby_merge_open_list (thread_p, job->partials_like, job->query_id, true);
+      job->to_sort_partials =
+	qexec_gby_merge_open_list (thread_p, job->sort_partials_like != NULL ? job->sort_partials_like
+				   : job->partials_like, job->query_id, true);
     }
   return (job->to_sort_rows != NULL && job->to_sort_partials != NULL) ? NO_ERROR : ER_FAILED;
 }
@@ -7288,7 +7867,11 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
 	    }
 	  if (rc == NO_ERROR)
 	    {
-	      rc = qexec_gby_merge_append_list (thread_p, job->to_sort_partials, sub_partials[q]);
+	      /* hashed entries go back to the partial list's layout */
+	      rc = job->rd->hashed ? qexec_gby_unhash_partials (thread_p, job->rd->ctx, job->rd->temp_part_key,
+								job->rd->temp_part_value, job->to_sort_partials,
+								sub_partials[q])
+		: qexec_gby_merge_append_list (thread_p, job->to_sort_partials, sub_partials[q]);
 	    }
 	  job->sorted_parts++;
 	}
@@ -8103,6 +8686,9 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	  qexec_gby_px_delete (thread_p, px);
 	  return NO_ERROR;
 	}
+      /* a group the sort is to take keeps its first tuple apart from its accumulators, as the leader's own
+       * (qexec_gby_reader_init ()); one a worker finishes has it in them */
+      readers[w].rd.first_aggregated = job->collapse ? readers[w].rd.no_first_tuple : true;
     }
   *why = NULL;
   px->gbstate = gbstate;
@@ -8231,6 +8817,16 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
     }
   for (w = 0; w < n && rc == NO_ERROR && gbstate->state == NO_ERROR; w++)
     {
+      if (job->collapse)
+	{
+	  /* the workers' groups collapsed, one first tuple and one partial entry each: the sort takes them */
+	  rc = qexec_gby_merge_append_list (thread_p, job->to_sort_rows, px->out_rows[w]);
+	  if (rc == NO_ERROR)
+	    {
+	      rc = qexec_gby_merge_append_list (thread_p, job->to_sort_partials, px->out_partials[w]);
+	    }
+	  continue;
+	}
       rc = qexec_gby_px_finish (thread_p, gbstate, px->out_rows[w], px->out_partials[w]);
     }
   if (px->on_trace)
@@ -8247,7 +8843,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	    (px->out_partials[w] != NULL) ? px->out_partials[w]->tuple_cnt : 0;
 	}
     }
-  /* what the workers left to the sort, after the leader's own (the order is free when workers merge) */
+  /* what the workers left to the sort, after the leader's own (when the order is free) or the collapsed groups */
   for (w = 0; w < n && rc == NO_ERROR && gbstate->state == NO_ERROR; w++)
     {
       if (px->sort_rows[w] == NULL || px->sort_partials[w] == NULL || px->sort_rows[w]->tuple_cnt == 0)
@@ -8473,15 +9069,17 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   QUERY_ID query_id = gbstate->xasl_state->query_id;
   QFILE_LIST_ID **row_parts = NULL, **part_parts = NULL;
   QFILE_LIST_ID *rows_out = NULL, *partials_out = NULL;
-  QFILE_LIST_ID collapsed;
+  QFILE_LIST_ID collapsed, hashed_like;
   QEXEC_GBY_MTABLE table;
   QEXEC_GBY_READER reader;
   QEXEC_GBY_MERGE_JOB job;
-  bool order_free, parallel;
-  double groups;
+  bool order_free, parallel, sort_px;
+  double groups, row_bytes;
   UINT64 budget, bytes;
+  INT64 n_entries, n_rows, row_pages;
   int n_parts = 0, p, n_workers = 0, n_parts_done = 0, px_degree, rc = NO_ERROR;
   const char *px_why = NULL;
+  struct qexec_gby_spill *spill = (ctx != NULL && ctx->spill != NULL && ctx->spill->n_spilled > 0) ? ctx->spill : NULL;
 
   *result = QEXEC_GBY_MERGE_NONE;
   memset (&table, 0, sizeof (table));	/* end: frees it on every path below */
@@ -8494,9 +9092,11 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       || qexec_gby_aggs_follow_row_order (xasl->proc.buildlist.g_agg_list)
       || !qexec_gby_keys_hash_as_compared (&xasl->proc.buildlist))
     {
+      /* a spill is not made where these refuse it (qexec_gby_spill_init ()); the caller unloads one for the sort */
+      assert (spill == NULL);
       return NO_ERROR;
     }
-  if (list_id->tuple_cnt == 0)
+  if (list_id->tuple_cnt == 0 && spill == NULL)
     {
       /* no row left to sort (no first rows kept, none passed the table): the partial entries are the groups and
        * nothing is merged, but the trace reports their estimate as when rows are left */
@@ -8507,7 +9107,12 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       return NO_ERROR;
     }
   order_free = !qexec_gby_order_reaches_result (xasl);
-  if (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL)
+  if (spill != NULL)
+    {
+      /* the table hashed every row (it stops partitioning when it stops hashing: qexec_hash_gby_abandon ()) */
+      groups = qdata_key_sketch_estimate (ctx->key_sketch);
+    }
+  else if (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL)
     {
       /* a table stopped taking rows (the rows after it go by the table without a call): their keys went by the
        * sketch, so the unsorted list -- those rows themselves, mostly -- is sampled instead */
@@ -8526,19 +9131,60 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
     {
       xasl->groupby_stats.groupby_hash_groups = (INT64) groups;
     }
-  /* many groups whose order does not reach the result: workers merge the partitions (qexec_gby_px_merge ()), as
-   * many as the sort of these lists would take */
+  /* the entries the lists hold, and the unsorted rows' size (a spill's lists with them) */
+  n_entries = list_id->tuple_cnt + partials->tuple_cnt;
+  n_rows = list_id->tuple_cnt;
+  row_pages = list_id->page_cnt;
+  for (p = 0; spill != NULL && p < QEXEC_GBY_SPILL_PARTS; p++)
+    {
+      if (spill->rows[p] != NULL)
+	{
+	  n_entries += spill->rows[p]->tuple_cnt;
+	  n_rows += spill->rows[p]->tuple_cnt;
+	  row_pages += spill->rows[p]->page_cnt;
+	}
+      if (spill->partials[p] != NULL)
+	{
+	  n_entries += spill->partials[p]->tuple_cnt;
+	}
+    }
+  row_bytes = (double) row_pages *DB_PAGESIZE / MAX (n_rows, (INT64) 1);
+  if (spill != NULL)
+    {
+      /* the spill split the lists already: each partition is folded by itself, on the leader */
+      px_degree = 1;
+      parallel = false;
+      goto fold;
+    }
+
 #if defined (SERVER_MODE)
-  px_degree = (order_free && groups >= QEXEC_GBY_PX_MIN_GROUPS)
+  /* workers merge where the sort of these lists would take workers as well, or where the groups are many; a merge
+   * whose group order reaches the result gives the sort its groups collapsed (QEXEC_GBY_MERGE_JOB::collapse) */
+  sort_px = (qexec_gby_sort_takes_workers (list_id, xasl->parallelism)
+	     || qexec_gby_sort_takes_workers (partials, xasl->parallelism));
+  px_degree = (groups >= QEXEC_GBY_PX_MIN_GROUPS || sort_px)
     ? (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT,
 						     (UINT64) list_id->page_cnt + partials->page_cnt,
 						     xasl->parallelism) : 1;
+  if (px_degree > 1 && sort_px && !(order_free && groups >= QEXEC_GBY_PX_MIN_GROUPS))
+    {
+      /* the merge is had for its workers here: a GROUP BY they cannot read (qexec_gby_px_reader_make ()) leaves the
+       * lists to the sort, which takes workers for any */
+      QEXEC_GBY_PX_READER probe;
+      const char *why;
+
+      if (!qexec_gby_px_reader_make (thread_p, gbstate, &probe, &why))
+	{
+	  return NO_ERROR;
+	}
+      qexec_gby_px_reader_free (thread_p, &probe);
+    }
 #else /* SERVER_MODE */
+  sort_px = false;
   px_degree = 1;
 #endif /* SERVER_MODE */
   parallel = (px_degree > 1);
-  if (!parallel && (qexec_gby_sort_takes_workers (list_id, xasl->parallelism)
-		    || qexec_gby_sort_takes_workers (partials, xasl->parallelism)))
+  if (!parallel && sort_px)
     {
       /* the merge would run on the leader alone, where the sort of these lists takes workers: the sort keeps them
        * (a merge that has workers of its own goes on below) */
@@ -8551,16 +9197,16 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       return NO_ERROR;
     }
 
+fold:
   /* the budget is one table's: a worker's table too, when workers merge, since each holds one partition at a
    * time (the scan's tables each had it as well).  A sub-partition of the second split is folded up to
    * QEXEC_GBY_MERGE_SORT_FACTOR budgets before it goes to the sort, so one table may reach that many, and with
    * workers merging each may at once: QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
   budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
   /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
-  bytes = (UINT64) (groups * ((double) list_id->page_cnt * DB_PAGESIZE / MAX (list_id->tuple_cnt, 1)
-			      + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
-								       xasl->proc.buildlist.g_func_count)));
-  n_parts = qexec_gby_merge_n_parts ((double) bytes, budget);
+  bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
+										 xasl->proc.buildlist.g_func_count)));
+  n_parts = (spill != NULL) ? spill->n_parts : qexec_gby_merge_n_parts ((double) bytes, budget);
   if (parallel)
     {
       /* a few partitions a worker, so that the workers finish together */
@@ -8579,10 +9225,22 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   job.table = &table;
   job.rows_like = list_id;
   job.partials_like = partials;
+  if (spill != NULL)
+    {
+      /* the partitions' partial entries carry the key's hash, and so do the lists a second split makes of them; what
+       * the sort is left goes back to the partial list's own layout */
+      memset (&hashed_like, 0, sizeof (hashed_like));
+      hashed_like.type_list = spill->part_type;
+      hashed_like.query_id = query_id;
+      job.partials_like = &hashed_like;
+      job.sort_partials_like = partials;
+      reader.hashed = true;
+    }
   job.query_id = query_id;
   job.budget = budget;
-  job.per_entry = (double) bytes / (double) (list_id->tuple_cnt + partials->tuple_cnt);
+  job.per_entry = (double) bytes / (double) MAX (n_entries, (INT64) 1);
   job.leaf = order_free ? qexec_gby_merge_leaf_write : qexec_gby_merge_leaf_collapse;
+  job.collapse = !order_free;
   job.leaf_arg = gbstate;
   if (!order_free)
     {
@@ -8615,7 +9273,90 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 	  er_clear ();
 	}
     }
-  if (n_parts > 1 && n_parts_done < n_parts)
+  if (spill != NULL)
+    {
+      /* the spilled partitions' lists are the partitions; each array zeroed as soon as it is had: end: walks them
+       * (qexec_gby_merge_free_parts ()) */
+      row_parts = (QFILE_LIST_ID **) db_private_alloc (thread_p, n_parts * sizeof (QFILE_LIST_ID *));
+      if (row_parts != NULL)
+	{
+	  memset (row_parts, 0, n_parts * sizeof (QFILE_LIST_ID *));
+	}
+      part_parts = (QFILE_LIST_ID **) db_private_alloc (thread_p, n_parts * sizeof (QFILE_LIST_ID *));
+      if (part_parts != NULL)
+	{
+	  memset (part_parts, 0, n_parts * sizeof (QFILE_LIST_ID *));
+	}
+      if (row_parts == NULL || part_parts == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_parts * sizeof (QFILE_LIST_ID *));
+	  rc = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto end;
+	}
+      /* the table's groups went to the partitions at the end of the input (qexec_gby_spill_table ()); the groups
+       * evicted before the partitions were taken (qexec_gby_spill_check ()) and a row too big for the table are in
+       * the unsorted and the partial lists: they join the partitions, every partition's lists open for them */
+      bool leftovers = (list_id->tuple_cnt > 0 || partials->tuple_cnt > 0);
+
+      if (!leftovers)
+	{
+	  for (p = 0; p < n_parts; p++)
+	    {
+	      row_parts[p] = spill->rows[p];
+	      part_parts[p] = spill->partials[p];
+	      spill->rows[p] = spill->partials[p] = NULL;
+	      if ((row_parts[p] != NULL || part_parts[p] != NULL)
+		  && ((row_parts[p] == NULL
+		       && qexec_gby_spill_open (thread_p, &row_parts[p], &list_id->type_list, list_id, false,
+						&spill->n_spilled) == NULL)
+		      || (part_parts[p] == NULL
+			  && qexec_gby_spill_open (thread_p, &part_parts[p], &spill->part_type, partials, true,
+						   &spill->n_spilled) == NULL)))
+		{
+		  rc = ER_FAILED;
+		}
+	    }
+	}
+      else
+	{
+	  /* the leftovers were evicted before the partitions' entries: they go first, so that a group's first tuple
+	   * is the one develop's sort finds first (its unsorted list in eviction order).  They are split into new
+	   * lists, and the partitions' own lists are linked after them, not copied (qfile_connect_list ()) */
+	  for (p = 0; p < n_parts && rc == NO_ERROR; p++)
+	    {
+	      if (qexec_gby_spill_open (thread_p, &row_parts[p], &list_id->type_list, list_id, false,
+					&spill->n_spilled) == NULL
+		  || qexec_gby_spill_open (thread_p, &part_parts[p], &spill->part_type, partials, true,
+					   &spill->n_spilled) == NULL)
+		{
+		  rc = ER_FAILED;
+		}
+	    }
+	  if (rc == NO_ERROR)
+	    {
+	      rc = qexec_gby_merge_split_list (thread_p, &reader, list_id, false, 1, n_parts, row_parts);
+	    }
+	  if (rc == NO_ERROR)
+	    {
+	      /* the partial list's entries without the hash the partitions' carry */
+	      rc = qexec_gby_spill_hash_partials (thread_p, &reader, partials, n_parts, part_parts);
+	    }
+	  for (p = 0; p < n_parts && rc == NO_ERROR; p++)
+	    {
+	      rc = qexec_gby_spill_link (thread_p, &row_parts[p], &spill->rows[p]);
+	      if (rc == NO_ERROR)
+		{
+		  rc = qexec_gby_spill_link (thread_p, &part_parts[p], &spill->partials[p]);
+		}
+	    }
+	}
+      spill->n_spilled = 0;	/* the partitions are the merge's now */
+      if (rc != NO_ERROR)
+	{
+	  goto end;
+	}
+    }
+  else if (n_parts > 1 && n_parts_done < n_parts)
     {
       rc = qexec_gby_merge_open_parts (thread_p, list_id, partials, query_id, n_parts, &row_parts, &part_parts);
       if (rc == NO_ERROR)
@@ -8637,6 +9378,10 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       QFILE_LIST_ID *rows = (n_parts > 1) ? row_parts[p] : list_id;
       QFILE_LIST_ID *parts = (n_parts > 1) ? part_parts[p] : partials;
 
+      if (rows == NULL)
+	{
+	  continue;		/* a spilled partition nothing went to (both lists are opened together otherwise) */
+	}
       rc = qexec_gby_merge_partition (thread_p, &job, &rows, &parts, 1);
       if (n_parts > 1)
 	{
@@ -8775,6 +9520,16 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
   /* an initialization that fails part way leaves through wrapup, which clears every field of the state */
   memset (&gbstate, 0, sizeof (gbstate));
 
+  /* CBRD-28181: a sort GROUP BY's COUNT (DISTINCT) keeps a group's few values in memory (qdata_distinct_mem_add ());
+   * not with ROLLUP, whose levels copy the aggregate nodes */
+  if (!buildlist->g_hash_eligible && !buildlist->g_with_rollup)
+    {
+      for (AGGREGATE_TYPE * agg = buildlist->g_agg_list; agg != NULL; agg = agg->next)
+	{
+	  agg->distinct_mem = qdata_distinct_mem_eligible (&xasl_state->vd, agg);
+	}
+    }
+
   if (qexec_initialize_groupby_state (&gbstate, buildlist->groupby_list, buildlist->g_having_pred,
 				      buildlist->g_grbynum_pred, buildlist->g_grbynum_val, buildlist->g_grbynum_flag,
 				      buildlist->eptr_list, buildlist->g_agg_list, buildlist->g_regu_list,
@@ -8840,7 +9595,9 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
   }
 
   /* check for quick finalization scenarios */
-  if (list_id->tuple_cnt == 0)
+  if (list_id->tuple_cnt == 0
+      && (!gbstate.hash_eligible || gbstate.agg_hash_context->spill == NULL
+	  || gbstate.agg_hash_context->spill->n_spilled == 0))
     {
       if (!gbstate.hash_eligible
 	  || (gbstate.agg_hash_context->tuple_count == 0 && gbstate.agg_hash_context->part_list_id->tuple_cnt == 0))
@@ -8859,9 +9616,11 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 
 	  return NO_ERROR;
 	}
-      else if (gbstate.agg_hash_context->part_list_id->tuple_cnt == 0
-	       && !prm_get_bool_value (PRM_ID_AGG_HASH_RESPECT_ORDER))
+      else if (gbstate.agg_hash_context->part_list_id->tuple_cnt == 0 && !qexec_gby_order_reaches_result (xasl)
+	       && qexec_gby_keys_hash_as_compared (buildlist))
 	{
+	  /* the groups as the table made them: keys whose hash does not follow their comparison (a collation with
+	   * expansions, JSON) may sit in two groups the sort would make one (qexec_gby_keys_hash_as_compared ()) */
 	  HENTRY_PTR head = gbstate.agg_hash_context->hash_table->act_head;
 	  AGGREGATE_HASH_VALUE *value = NULL;
 
@@ -8941,10 +9700,17 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 	  GOTO_EXIT_ON_ERROR;
 	}
 
-      /* save hash table */
-      if (qdata_save_agg_htable_to_list (thread_p, gbstate.agg_hash_context->hash_table, list_id,
-					 gbstate.agg_hash_context->part_list_id,
-					 gbstate.agg_hash_context->temp_dbval_array) != NO_ERROR)
+      /* save hash table: into the partitions when the table let groups go to them (qexec_gby_spill_table ()) */
+      if (gbstate.agg_hash_context->spill != NULL && gbstate.agg_hash_context->spill->n_spilled > 0)
+	{
+	  if (qexec_gby_spill_table (thread_p, gbstate.agg_hash_context, list_id) != NO_ERROR)
+	    {
+	      GOTO_EXIT_ON_ERROR;
+	    }
+	}
+      else if (qdata_save_agg_htable_to_list (thread_p, gbstate.agg_hash_context->hash_table, list_id,
+					      gbstate.agg_hash_context->part_list_id,
+					      gbstate.agg_hash_context->temp_dbval_array) != NO_ERROR)
 	{
 	  GOTO_EXIT_ON_ERROR;
 	}
@@ -8959,6 +9725,11 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
       QEXEC_GBY_MERGE_RESULT merged;
 
       if (qexec_gby_hash_merge (thread_p, &gbstate, xasl, list_id, &merged) != NO_ERROR)
+	{
+	  GOTO_EXIT_ON_ERROR;
+	}
+      /* a spill the merge left, for the sort (qexec_gby_spill_unload ()) */
+      if (qexec_gby_spill_unload (thread_p, gbstate.agg_hash_context, list_id, true) != NO_ERROR)
 	{
 	  GOTO_EXIT_ON_ERROR;
 	}
@@ -11258,6 +12029,12 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	    s_id->s.isid.ahead_single = (xasl != NULL && (XASL_IS_FLAGED (xasl, XASL_NEED_SINGLE_TUPLE_SCAN)
 							  || xasl->instnum_pred != NULL));
 
+	    /* the MIN/MAX aggregates take MAX from the first row of a pass that reads their column descending
+	     * (qdata_evaluate_aggregate_list ()); qexec_intprt_fnc () flips this together with use_desc_index */
+	    s_id->s.isid.min_max_only_desc_pass = (ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN)
+						   && ((curr_spec->indexptr->use_desc_index != 0)
+						       != xasl->proc.buildvalue.agg_list->flag.part_key_descending));
+
 #if SERVER_MODE && !WINDOWS
 	    error_code = scan_open_parallel_index_scan (thread_p, s_id, vd, curr_spec,
 							&ACCESS_SPEC_CLS_OID (curr_spec), &ACCESS_SPEC_HFID (curr_spec),
@@ -11698,6 +12475,40 @@ qexec_next_merge_block (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE ** spec)
 }
 
 /*
+ * qexec_start_class_spec_scan () - start the scan of xasl->curr_spec, a class spec the block iterator moves to
+ *   return: NO_ERROR, or error code
+ *   thread_p(in): Thread entry
+ *   xasl(in)    : XASL Tree block
+ *
+ * Note: an inner over a class hierarchy driven per outer row (CBRD-28215) starts each class again for every outer
+ *	 row, and scan_start_scan () leaves the index scan where the class's last scan stopped: the B-tree scan
+ *	 position, the key limit evaluated for an earlier outer row and the covering list file. Reset them as
+ *	 scan_reset_scan_block () does for a rewound class, and as scan_switch_index_partition () does for a
+ *	 partition.
+ */
+static int
+qexec_start_class_spec_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  SCAN_ID *s_id = &xasl->curr_spec->s_id;
+  int error;
+
+  error = scan_start_scan (thread_p, s_id);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (s_id->type == S_INDX_SCAN && XASL_IS_PER_OUTER_ROW (xasl) && QEXEC_IS_CLASS_HIERARCHY_INNER (xasl)
+      && scan_reset_scan_block (thread_p, s_id) == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * qexec_next_scan_block () -
  *   return: SCAN_CODE (S_SUCCESS, S_END, S_ERROR)
  *   xasl(in)   : XASL Tree pointer
@@ -11802,7 +12613,7 @@ qexec_next_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 		}
 	    }
 	}
-      else if (scan_start_scan (thread_p, &xasl->curr_spec->s_id) != NO_ERROR)
+      else if (qexec_start_class_spec_scan (thread_p, xasl) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
@@ -11847,7 +12658,7 @@ qexec_next_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 	    }
 
 	  /* initialize scan */
-	  if (scan_start_scan (thread_p, &xasl->curr_spec->s_id) != NO_ERROR)
+	  if (qexec_start_class_spec_scan (thread_p, xasl) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -12220,6 +13031,35 @@ qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * inner)
       return S_SUCCESS;
     }
 
+  if (XASL_IS_PER_OUTER_ROW (inner) && QEXEC_IS_CLASS_HIERARCHY_INNER (inner))
+    {
+      /* each class of the hierarchy is a spec with its own scan, and the previous row may have stopped on a later
+       * one: the next row starts over from the first class (CBRD-28215) */
+      ACCESS_SPEC_TYPE *first = inner->spec_list;
+
+      while (first != NULL && QEXEC_EMPTY_ACCESS_SPEC_SCAN (first))
+	{
+	  first = first->next;
+	}
+
+      inner->spec_list->s_id.single_fetched = false;
+      inner->next_scan_block_on = false;
+
+      if (first != NULL && inner->curr_spec == first && first->parts == NULL && first->s_id.status == S_STARTED)
+	{
+	  return scan_reset_scan_block (thread_p, &first->s_id);
+	}
+
+      if (inner->curr_spec != NULL)
+	{
+	  scan_end_scan (thread_p, &inner->curr_spec->s_id);
+	  inner->curr_spec->curent = NULL;
+	  inner->curr_spec = NULL;
+	}
+
+      return (qexec_next_scan_block (thread_p, inner) == S_ERROR) ? S_ERROR : S_SUCCESS;
+    }
+
   if ((XASL_IS_NL_SEMI_OR_ANTI (inner) && inner->spec_list != NULL && inner->spec_list->parts != NULL)
       || (XASL_IS_FLAGED (inner, XASL_NL_FOLLOWING_JOIN)
 	  && (QEXEC_IS_MULTI_PARTITION_SPEC (inner->spec_list)
@@ -12382,7 +13222,7 @@ qexec_execute_sa_anti_survive (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
  * accesses in nested loop join operations.
  */
 
-static SCAN_CODE
+static inline SCAN_CODE
 qexec_execute_nljoin_with_memoize (THREAD_ENTRY * thread_p, bool * is_memoize_succeed,
 				   XASL_NODE * xasl, XASL_STATE * xasl_state,
 				   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
@@ -12536,7 +13376,9 @@ qexec_execute_scan_ptr (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL_STATE * 
       ptr = (XASL_SCAN_FNC_PTR) scan_func_ptr;
     }
 
-  return qexec_execute_scan (thread_p, xasl, xasl_state, NULL, ptr);
+  /* as in the function vector of qexec_execute_mainblock_internal (): a scan is run by its own entry, and is handed
+   * the entry of the scan after it (qexec_execute_scan_outer_body () replaces the entry of a scan it settles) */
+  return (*ptr[0]) (thread_p, xasl, xasl_state, NULL, ptr + 1);
 }
 
 /*
@@ -12549,10 +13391,27 @@ qexec_execute_scan_ptr (THREAD_ENTRY * thread_p, xasl_node * xasl, XASL_STATE * 
  * for it as it would have, finding its OIDs read already.  The rows of the join come out in the same order.
  */
 #define QEXEC_NL_BATCH_MAX_LISTS 16
-#define QEXEC_NL_BATCH_FIRST_ROWS 8	/* outer rows of the first batch of a join; each following one is twice as large */
+#define QEXEC_NL_BATCH_FIRST_ROWS 8	/* outer rows of the first batch of a join, and of the one after a batch whose
+					 * pages were all in the buffer or whose rows had few lookups; each
+					 * following one is twice as large */
+#define QEXEC_NL_BATCH_FIRST_OIDS 256	/* OIDs the array of a batch starts with */
 #define QEXEC_NL_BATCH_MAX_BYTES (2 * 1024 * 1024)	/* held values: a batch of wide rows closes here */
 #define QEXEC_NL_BATCH_FIRST_BACKOFF 64
 #define QEXEC_NL_BATCH_MAX_BACKOFF 65536
+
+/* xasl->nl_state: a scan that holds no row now, with no row held by the scans below that it would have to join when
+ * its own rows end, takes its rows at its entry without looking at its batch. One number holds the state and the
+ * outer rows left of the run of rows joined a row at a time, so that a new outer row and the end of one are each a
+ * decrement: 2 * rows left + 2 between two outer rows, 2 * rows left + 3 with an outer row inside the row path. */
+#define QEXEC_NL_ROW_PATH_OFF 0	/* the entry decides by the scan's batch */
+#define QEXEC_NL_ROW_PATH_RUN_END 2	/* between two outer rows, none left of the run: the batch takes the next */
+#define QEXEC_NL_ROW_PATH_HELD_ROW (-2)	/* a held row is inside the row path: the entry takes the rows the following
+					 * scan still has for it, whatever the scans below hold */
+#define QEXEC_NL_ROW_PATH_ALWAYS (-4)	/* the scan's entry in the function vector is its row path */
+#define QEXEC_NL_ROW_PATH_IN_ROW(state) (((state) & 1) != 0)	/* an outer row is inside the row path */
+#define QEXEC_NL_ROW_PATH_IN_RUN(state) ((state) >= QEXEC_NL_ROW_PATH_RUN_END)	/* ... or the next call brings one */
+#define QEXEC_NL_ROW_PATH_ROWS_LEFT(state) (((state) - QEXEC_NL_ROW_PATH_RUN_END) >> 1)
+#define QEXEC_NL_ROW_PATH_MAX_ROWS ((INT_MAX - 3) / 2)	/* of a scan that never holds a row */
 
 typedef struct qexec_nl_batch_row QEXEC_NL_BATCH_ROW;
 struct qexec_nl_batch_row
@@ -12568,6 +13427,11 @@ typedef struct qexec_nl_batch QEXEC_NL_BATCH;
 struct qexec_nl_batch
 {
   bool on;			/* this inner scan batches; decided once, by its outer */
+  bool pass;			/* ... but holds no row itself: its index scan is of a kind that is never read ahead.
+				 * Its batch only lets the batch of the scan after it stay open across its rows */
+  bool plain;			/* the scan is inside a run of outer rows it does not hold, with no row held below coming up
+				 * apart from its own rows: its entry goes to the row path at once. Whoever starts passing
+				 * held rows on through the following scan ends it (qexec_nl_batch_passes_on ()) */
   bool replaying;		/* the held rows are being joined */
   bool row_open;		/* ... and the current one is inside the row path */
   bool passing;			/* an outer row that was not held is inside the row path */
@@ -12591,15 +13455,20 @@ struct qexec_nl_batch
   OID *oids;
   int n_oids;
   int oid_cap;			/* twice the inner scan's OID buffer: a row is taken while the first half has room */
+  int oid_alloc;		/* OIDs the array has room for now; it grows to oid_cap as rows bring them */
   int row_target;		/* outer rows that close the batch, unless their OIDs fill one OID buffer first: grows
-				 * batch by batch, so a join that stops after a few rows reads few rows ahead */
+				 * batch by batch, so a join that stops after a few rows reads few rows ahead, and
+				 * starts again after a batch whose pages were all in the buffer */
   int backoff;			/* outer rows joined row at a time after a batch whose pages were all in the buffer:
 				 * twice as many each time */
   int skip;			/* ... of which still to come */
   int ahead_next;		/* the first OID of the batch whose page was not named to the OS yet; the first row,
 				 * when the inner scan stops at its first match */
   int ahead_distance;		/* OIDs of the last read-ahead window; grows as an index scan's does */
+  int idle;			/* rows in a row that an empty batch did not hold: they had no lookup to name */
   int hinted;			/* pages of this batch named to the OS */
+  int checked;			/* pages of this batch looked up in the buffer for it: with fewer than two, a batch that
+				 * named none says nothing about the buffer */
   INT64 bytes;			/* memory of the held outer rows */
   unsigned int *seen;		/* hashes of the keys of the held rows, for a step whose answers are kept by key
 				 * (memoize, the subquery's result cache): open addressing, 0 is an empty slot */
@@ -12608,6 +13477,10 @@ struct qexec_nl_batch
   char *ahead_error;		/* an error raised while rows were held: it is reported when they have been joined, as
 				 * the join taken a row at a time reports it; a statement that stops before does not */
   struct qexec_sq_batch *sq;	/* rows this scan holds for its correlated subquery (owned); NULL: none */
+  SCAN_ID *kept_scan;		/* the inner scan, while its index stays inside the key of the last held row, one with
+				 * more OIDs than one buffer (scan_index_nl_batch_keep ()); NULL: not kept */
+  bool no_row_path;		/* a scan below holds rows for its correlated subquery: the entry of this one always
+				 * decides by its batch (xasl->nl_state stays off) */
   bool sq_armed;		/* ... decided */
 };
 
@@ -12650,8 +13523,26 @@ static SCAN_CODE qexec_nl_batch_error_ahead (THREAD_ENTRY * thread_p, XASL_NODE 
 static int qexec_nl_batch_copy_lists (THREAD_ENTRY * thread_p, VAL_LIST ** lists, int n_lists, DB_VALUE * vals,
 				      bool to_lists, INT64 * bytes);
 static QEXEC_SQ_BATCH *qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
+static SCAN_CODE qexec_execute_scan_batch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+					   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+  __attribute__ ((noinline));
 static SCAN_CODE qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					  QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
+static SCAN_CODE qexec_execute_scan_by_batch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+					      QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+  __attribute__ ((noinline));
+static SCAN_CODE qexec_execute_scan_row_path_ended (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
+						    XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * ignore,
+						    XASL_SCAN_FNC_PTR next_scan_fnc, SCAN_CODE sc_scan)
+  __attribute__ ((noinline));
+static SCAN_CODE qexec_execute_scan_held_row_ended (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
+						    XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * ignore,
+						    XASL_SCAN_FNC_PTR next_scan_fnc, SCAN_CODE sc_scan)
+  __attribute__ ((noinline));
+static inline SCAN_CODE qexec_execute_scan_outer_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
+						       XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * ignore,
+						       XASL_SCAN_FNC_PTR next_scan_fnc, const bool may_hold,
+						       const bool plain) __attribute__ ((ALWAYS_INLINE));
 static SCAN_CODE qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 					   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc);
 static SCAN_CODE qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
@@ -12737,6 +13628,11 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
 	}
     }
   batch->on = true;
+  /* what the plan already tells of scan_index_nl_batch_ok (): a covering index, an index skip scan and a list of
+   * keys or ranges are never read ahead (the range type of an index skip scan changes as it runs, and is not read) */
+  batch->pass = (spec->next == NULL && spec->indexptr != NULL
+		 && (spec->indexptr->coverage != 0 || spec->indexptr->use_iss != 0
+		     || (spec->indexptr->range_type != R_KEY && spec->indexptr->range_type != R_RANGE)));
 }
 
 /*
@@ -12760,6 +13656,138 @@ qexec_nl_batch_arm_worker (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 }
 
 /*
+ * qexec_nl_row_path_end () - the entry of a scan decides by its batch again
+ *   xasl(in/out): a scan; nothing is done unless its entry goes to the row path by xasl->nl_state
+ *
+ * Note: the batch gets back what the state stood for: a run of rows not held (plain), the rows left of it, and
+ *	 whether an outer row is inside the row path. A scan that never holds a row has none of the three.
+ */
+static void
+qexec_nl_row_path_end (XASL_NODE * xasl)
+{
+  QEXEC_NL_BATCH *own = xasl->nl_batch;
+
+  if (xasl->nl_state == QEXEC_NL_ROW_PATH_HELD_ROW)
+    {
+      /* the batch was not touched */
+      xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
+      return;
+    }
+  if (!QEXEC_NL_ROW_PATH_IN_RUN (xasl->nl_state))
+    {
+      return;
+    }
+  assert (own != NULL);
+  if (own->on && !own->pass)
+    {
+      own->skip = QEXEC_NL_ROW_PATH_ROWS_LEFT (xasl->nl_state);
+      own->plain = true;
+      own->passing = QEXEC_NL_ROW_PATH_IN_ROW (xasl->nl_state);
+    }
+  xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
+}
+
+/*
+ * qexec_nl_row_path_end_above () - a batch takes its first row: the scans that join held rows when their own rows end
+ *				    decide by their batches again
+ *   batch(in): the batch that holds a row now
+ *
+ * Note: they are the outer of the batch and, while the batches between stay open across their outers' rows (span),
+ *	 the scans above it: the ones qexec_nl_batch_drain_below () and qexec_nl_batch_holds_ahead () reach it from.
+ */
+static void
+qexec_nl_row_path_end_above (QEXEC_NL_BATCH * batch)
+{
+  XASL_NODE *up = batch->outer;
+
+  while (up != NULL)
+    {
+      qexec_nl_row_path_end (up);
+      if (!batch->span || up->nl_batch == NULL)
+	{
+	  break;
+	}
+      batch = up->nl_batch;
+      up = batch->outer;
+    }
+}
+
+/*
+ * qexec_nl_row_path_holds_none () - does no scan below hold a row this scan would join when its own rows end?
+ *   return: true when the following scan holds none and is passing none on, and no scan below it holds one across
+ *	     its outer's rows
+ */
+static bool
+qexec_nl_row_path_holds_none (XASL_NODE * xasl)
+{
+  XASL_NODE *inner = xasl->scan_ptr;
+  XASL_NODE *x;
+
+  if (inner == NULL)
+    {
+      return true;
+    }
+  if (inner->nl_batch == NULL || inner->nl_batch->n_rows > 0 || inner->nl_batch->replaying || inner->nl_batch->flush
+      || inner->nl_batch->drain || inner->nl_batch->outer_ended)
+    {
+      return false;
+    }
+  for (x = inner->scan_ptr; x != NULL && x->nl_batch != NULL && x->nl_batch->span; x = x->scan_ptr)
+    {
+      if (x->nl_batch->n_rows > 0)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * qexec_nl_row_path_begin () - the entry of a scan goes to the row path without looking at its batch, when it may
+ *   xasl(in/out): a scan past the tests for rows held for its correlated subquery
+ *   own(in): its batch
+ *   through(in): the scan never holds an outer row
+ *   sc_scan(in): what the scan returns now
+ *
+ * Note: it may when the scan holds no row and is inside a run of rows not held (or never holds one), and no scan
+ *	 below holds a row this one would join at its end. A batch that takes a row later ends it
+ *	 (qexec_nl_row_path_end_above ()).
+ */
+static inline void
+qexec_nl_row_path_begin (XASL_NODE * xasl, QEXEC_NL_BATCH * own, bool through, SCAN_CODE sc_scan)
+{
+  if (xasl->nl_state != QEXEC_NL_ROW_PATH_OFF || own->no_row_path || (!through && !own->plain) || own->n_rows > 0
+      || own->replaying || own->flush || own->drain || own->outer_ended || own->ended || own->ahead_error != NULL)
+    {
+      return;
+    }
+  if (!qexec_nl_row_path_holds_none (xasl))
+    {
+      return;
+    }
+  xasl->nl_state = (QEXEC_NL_ROW_PATH_RUN_END + 2 * (through ? QEXEC_NL_ROW_PATH_MAX_ROWS : own->skip)
+		    + ((through ? sc_scan == S_SUCCESS : own->passing) ? 1 : 0));
+}
+
+/*
+ * qexec_nl_batch_passes_on () - held rows are about to be passed on through the scan of this batch, or the rows of its
+ *				 outer have ended with rows still held: the outer's entry leaves its short path
+ *   batch(in): the batch of the scan the rows come through
+ */
+static inline void
+qexec_nl_batch_passes_on (QEXEC_NL_BATCH * batch)
+{
+  if (batch->outer != NULL && batch->outer->nl_batch != NULL)
+    {
+      /* a row held below ended the outer's run of rows by xasl->nl_state when it was taken; an outer that is
+       * joining a held row stops taking the rows from below at its entry here */
+      assert (!QEXEC_NL_ROW_PATH_IN_RUN (batch->outer->nl_state));
+      qexec_nl_row_path_end (batch->outer);
+      batch->outer->nl_batch->plain = false;
+    }
+}
+
+/*
  * qexec_nl_batch_drain_below () - the rows of a scan ended and its following scan holds none of them
  *   return: true when a scan further below still holds rows across them: it is told to join them, and the scans
  *	     between are told to pass them on
@@ -12778,8 +13806,10 @@ qexec_nl_batch_drain_below (XASL_NODE * inner)
 	  for (y = inner->scan_ptr; y != x; y = y->scan_ptr)
 	    {
 	      y->nl_batch->drain = true;
+	      qexec_nl_batch_passes_on (y->nl_batch);
 	    }
 	  x->nl_batch->drain = true;
+	  qexec_nl_batch_passes_on (x->nl_batch);
 	  x->nl_batch->flush = true;
 	  return true;
 	}
@@ -12877,6 +13907,7 @@ qexec_nl_batch_error_ahead (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STAT
       (void) qexec_nl_batch_drain_below (inner);
     }
   below->drain = true;
+  qexec_nl_batch_passes_on (below);
   sc_scan = (*next_scan_fnc) (thread_p, inner, xasl_state, ignore, next_scan_fnc + 1);
   if (sc_scan != S_SUCCESS)
     {
@@ -12940,6 +13971,12 @@ qexec_nl_batch_drop_rows (THREAD_ENTRY * thread_p, QEXEC_NL_BATCH * batch)
       memset (batch->seen, 0, batch->seen_cap * sizeof (unsigned int));
       batch->seen_cnt = 0;
     }
+  if (batch->kept_scan != NULL)
+    {
+      /* the row the index was kept for is not joined */
+      scan_index_nl_batch_unkeep (batch->kept_scan);
+      batch->kept_scan = NULL;
+    }
   batch->n_rows = 0;
   batch->n_oids = 0;
   batch->bytes = 0;
@@ -12957,6 +13994,7 @@ qexec_nl_batch_free (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   QEXEC_NL_BATCH *batch = xasl->nl_batch;
 
+  xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
   if (batch == NULL)
     {
       return;
@@ -13027,6 +14065,23 @@ qexec_nl_batch_is_full (QEXEC_NL_BATCH * batch, bool closed)
 }
 
 /*
+ * qexec_nl_batch_skips_row () - is the new outer row one of those joined a row at a time after a batch that named
+ *				 no page?
+ *   return: true when the row is not held: it is counted off the rows to skip
+ *   batch(in/out): of a scan that batches, with no row of this outer row inside its row path
+ */
+static inline bool
+qexec_nl_batch_skips_row (QEXEC_NL_BATCH * batch)
+{
+  if (batch->skip > 0 && batch->n_rows == 0 && !batch->flush && !batch->replaying)
+    {
+      batch->skip--;
+      return true;
+    }
+  return false;
+}
+
+/*
  * qexec_nl_batch_seen () - does the batch hold a row of this key already?
  *   return: true when a held row had the same key hash; otherwise false, and the hash is remembered
  *   hash(in): of the key by which the step's answers are kept
@@ -13091,6 +14146,8 @@ qexec_nl_batch_seen (QEXEC_NL_BATCH * batch, unsigned int hash)
  *   return: S_SUCCESS (held, more rows may follow), S_END (held, and the batch is closed),
  *	     S_DOESNT_EXIST (not held: the row path runs for it now), S_ERROR
  *   xasl(in/out): the inner scan, rewound by its outer for the row
+ *
+ * Note: the caller does not come here for a row it skips after a batch that named no page.
  */
 static SCAN_CODE
 qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * batch)
@@ -13101,7 +14158,14 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
   QEXEC_NL_BATCH_ROW *row;
   DB_VALUE *val;
   bool scan_ok;
+  bool join_null;
+  bool memo_has;
   bool closed = false;
+  bool collected = false;
+  bool complete = false;
+  bool value_error = false;
+  SCAN_CODE collect_code = S_SUCCESS;
+  int n_oids = 0;
   int error = NO_ERROR;
   int i;
 
@@ -13116,28 +14180,70 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
     {
       scan_ok = (up->curr_spec != NULL && !up->curr_spec->s_id.mvcc_select_lock_needed);
     }
-  if ((!scan_ok || batch->skip > 0) && batch->n_rows == 0)
+  if (!scan_ok && batch->n_rows == 0)
     {
-      if (batch->skip > 0)
+      return S_DOESNT_EXIST;
+    }
+  join_null = (scan_ok && s_id->join_dbval != NULL && DB_IS_NULL (s_id->join_dbval));
+  memo_has = (scan_ok && !join_null && xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
+	      && xasl->memoize_storage->has_key ());
+  if (batch->n_rows == 0 && (join_null || memo_has))
+    {
+      /* the row has no lookup to name (a null join value, a key memoize answers) and no held row to wait behind:
+       * it is not held. As many of them in a row as a first batch holds are a batch that named no page */
+      if (++batch->idle >= QEXEC_NL_BATCH_FIRST_ROWS)
 	{
-	  batch->skip--;
+	  batch->idle = 0;
+	  batch->backoff = MIN (MAX (batch->backoff * 2, QEXEC_NL_BATCH_FIRST_BACKOFF), QEXEC_NL_BATCH_MAX_BACKOFF);
+	  batch->skip = batch->backoff;
+	  batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
 	}
       return S_DOESNT_EXIST;
     }
+  batch->idle = 0;
 
   if (batch->oids == NULL)
     {
       batch->oid_cap = 2 * s_id->s.isid.oid_list->capacity;
-      batch->oids = (OID *) malloc (batch->oid_cap * sizeof (OID));
+      batch->oid_alloc = MIN (QEXEC_NL_BATCH_FIRST_OIDS, batch->oid_cap);
+      batch->oids = (OID *) malloc (batch->oid_alloc * sizeof (OID));
       if (batch->oids == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, batch->oid_cap * sizeof (OID));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, batch->oid_alloc * sizeof (OID));
 	  return S_ERROR;
 	}
     }
+
+  /* the row's OIDs. Not for a key memoize holds or will hold when an earlier row of the batch is joined (the row path
+   * replays it), nor for a join value the scan knows to be null (the row path answers without a search) */
+  if (scan_ok && !join_null
+      && !(xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
+	   && (memo_has || qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ()))))
+    {
+      collected = true;
+      collect_code = scan_index_nl_batch_collect (thread_p, s_id, &batch->oids, &batch->oid_alloc, batch->n_oids,
+						  batch->oid_cap, &n_oids, &complete);
+      if (collect_code == S_ERROR)
+	{
+	  value_error = qexec_is_value_error (er_errid ());
+	}
+      else if (!complete && batch->n_rows == 0 && !XASL_IS_NL_SEMI_OR_ANTI (xasl)
+	       && scan_index_nl_batch_keep_first (s_id))
+	{
+	  /* more OIDs than one buffer, and no held row to wait behind: the row is not held, and its row path goes on
+	   * from the OIDs just read instead of reading them from the index again. The batch named no page: it backs
+	   * off as one that held the row alone did */
+	  qexec_nl_batch_drop_rows (thread_p, batch);
+	  batch->backoff = MIN (MAX (batch->backoff * 2, QEXEC_NL_BATCH_FIRST_BACKOFF), QEXEC_NL_BATCH_MAX_BACKOFF);
+	  batch->skip = batch->backoff;
+	  batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+	  return S_DOESNT_EXIST;
+	}
+    }
+
   if (batch->n_rows == batch->row_cap)
     {
-      int new_cap = MAX (64, batch->row_cap * 2);
+      int new_cap = MAX (QEXEC_NL_BATCH_FIRST_ROWS, batch->row_cap * 2);
       QEXEC_NL_BATCH_ROW *new_rows;
       DB_VALUE *new_vals;
 
@@ -13167,6 +14273,10 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
     }
   error = qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, val, false, &batch->bytes);
   row = &batch->rows[batch->n_rows++];
+  if (batch->n_rows == 1)
+    {
+      qexec_nl_row_path_end_above (batch);
+    }
   row->oid_start = batch->n_oids;
   row->oid_cnt = -1;
   if (error != NO_ERROR)
@@ -13174,20 +14284,11 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
       return S_ERROR;
     }
 
-  /* its OIDs. Not for a key memoize holds or will hold when an earlier row of the batch is joined (the row path
-   * replays it), nor for a join value the scan knows to be null (the row path answers without a search) */
-  if (scan_ok && !(s_id->join_dbval != NULL && DB_IS_NULL (s_id->join_dbval))
-      && !(xasl->memoize_storage != NULL && !xasl->memoize_storage->is_disabled ()
-	   && (xasl->memoize_storage->has_key ()
-	       || qexec_nl_batch_seen (batch, (unsigned int) xasl->memoize_storage->key_hash ()))))
+  if (collected)
     {
-      int n_oids;
-      bool complete;
-
-      if (scan_index_nl_batch_collect (thread_p, s_id, batch->oids + batch->n_oids, batch->oid_cap - batch->n_oids,
-				       &n_oids, &complete) == S_ERROR)
+      if (collect_code == S_ERROR)
 	{
-	  if (batch->n_rows == 1 || !qexec_is_value_error (er_errid ()))
+	  if (batch->n_rows == 1 || !value_error)
 	    {
 	      return S_ERROR;
 	    }
@@ -13209,7 +14310,23 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
 	}
       else
 	{
-	  /* more OIDs than one buffer: the row path reads them buffer by buffer, and no row is held behind it */
+	  /* more OIDs than one buffer, behind held rows that are joined first: no row is held behind it. When those
+	   * rows are all joined from their OIDs, the index stays where it is for this one: it takes the OIDs just
+	   * read as they do and reads the index on from there. Otherwise its row path reads the index again */
+	  if (n_oids > 0 && xasl->curr_spec == xasl->spec_list && xasl->spec_list->next == NULL
+	      && xasl->curr_spec->parts == NULL && xasl->curr_spec->pruning_type == DB_NOT_PARTITIONED_CLASS)
+	    {
+	      for (i = 0; i < batch->n_rows - 1 && batch->rows[i].oid_cnt >= 0; i++)
+		{
+		  ;
+		}
+	      if (i == batch->n_rows - 1 && scan_index_nl_batch_keep (s_id))
+		{
+		  row->oid_cnt = n_oids;
+		  batch->n_oids += n_oids;
+		  batch->kept_scan = s_id;
+		}
+	    }
 	  closed = true;
 	}
     }
@@ -13228,6 +14345,7 @@ qexec_nl_batch_open_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BAT
 {
   QEXEC_NL_BATCH_ROW *row = &batch->rows[batch->next_row];
   DB_VALUE *val = &batch->vals[batch->next_row * batch->n_vals];
+  bool rewound = false;
 
   if (qexec_nl_batch_copy_lists (thread_p, batch->lists, batch->n_lists, val, true, NULL) != NO_ERROR)
     {
@@ -13236,7 +14354,27 @@ qexec_nl_batch_open_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BAT
 
   /* as the outer does for a row it hands over */
   xasl->next_scan_on = false;
-  if (qexec_reset_sa_inner_scan_block (thread_p, xasl) == S_ERROR)
+  if (batch->kept_scan != NULL)
+    {
+      /* the index is inside the key of the batch's last row: the rows before it leave it there, and the last one
+       * goes on from it after its OIDs */
+      bool last = (batch->next_row == batch->n_rows - 1);
+
+      rewound = (xasl->curr_spec != NULL && batch->kept_scan == &xasl->curr_spec->s_id
+		 && scan_index_nl_batch_rewind (batch->kept_scan, last));
+      if (!rewound)
+	{
+	  /* the index was moved: the last row reads it again */
+	  assert (false);
+	  scan_index_nl_batch_unkeep (batch->kept_scan);
+	  batch->rows[batch->n_rows - 1].oid_cnt = -1;
+	}
+      if (last || !rewound)
+	{
+	  batch->kept_scan = NULL;
+	}
+    }
+  if (!rewound && qexec_reset_sa_inner_scan_block (thread_p, xasl) == S_ERROR)
     {
       return ER_FAILED;
     }
@@ -13281,9 +14419,9 @@ qexec_nl_batch_open_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BAT
  *
  * Note: This function is the general scan block interpretation function.
  */
-static SCAN_CODE
-qexec_execute_scan_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-			QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+static inline SCAN_CODE
+qexec_execute_scan_row_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			     QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc, const bool may_hold)
 {
   XASL_NODE *xptr;
   SCAN_CODE sc_scan;
@@ -13295,7 +14433,7 @@ qexec_execute_scan_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
   int memoize_err_code;
   bool memoize_success = true, memoize_key_ended, memoize_put_success;
   bool memoize_held = false;
-  QEXEC_SQ_BATCH *sq = (xasl->nl_batch != NULL) ? xasl->nl_batch->sq : NULL;
+  QEXEC_SQ_BATCH *sq = (may_hold && xasl->nl_batch != NULL) ? xasl->nl_batch->sq : NULL;
 
   /* check if further scan procedure are still active */
   if (xasl->scan_ptr && xasl->next_scan_on)
@@ -13357,7 +14495,7 @@ memoize_lookup:
     }
 
   if (XASL_IS_NL_SEMI_OR_ANTI (xasl) && xasl->curr_spec == NULL && xasl->spec_list != NULL
-      && xasl->spec_list->parts != NULL)
+      && (xasl->spec_list->parts != NULL || QEXEC_IS_CLASS_HIERARCHY_INNER (xasl)))
     {
       SCAN_CODE sb_init;
 
@@ -13495,8 +14633,10 @@ memoize_lookup:
 	}
       if (sc_scan == S_END && xasl->memoize_storage && !memoize_held
 	  && !(XASL_IS_NL_SEMI_OR_ANTI (xasl)
-	       && (xasl->curr_spec->s_id.single_fetched || xasl->curr_spec->parts != NULL))
-	  && !(XASL_IS_FLAGED (xasl, XASL_NL_FOLLOWING_JOIN) && QEXEC_IS_MULTI_PARTITION_SPEC (xasl->curr_spec)))
+	       && (xasl->curr_spec->s_id.single_fetched || xasl->curr_spec->parts != NULL
+		   || QEXEC_IS_CLASS_HIERARCHY_INNER (xasl)))
+	  && !(XASL_IS_FLAGED (xasl, XASL_NL_FOLLOWING_JOIN)
+	       && (QEXEC_IS_MULTI_PARTITION_SPEC (xasl->curr_spec) || QEXEC_IS_CLASS_HIERARCHY_INNER (xasl))))
 	{
 	  /* the scan produced nothing for this key. Not for a semi/anti inner whose single_fetched is
 	     already set: it did not scan, this is the re-entry after the outer was decided (a surviving
@@ -13504,7 +14644,8 @@ memoize_lookup:
 	     "no match" entry per outer row until the budget kills the storage. Nor at the end of one
 	     partition of a partitioned inner: the key is only exhausted after the last partition, which
 	     the partition branch below records (CBRD-27465). The same holds for a following join with
-	     more than one partition left, whose partition walk below records it (CBRD-27493). */
+	     more than one partition left, whose partition walk below records it (CBRD-27493), and for
+	     an inner over a class hierarchy, whose walk over the classes records it (CBRD-28215). */
 	  memoize_err_code = memoize_put_nullptr (thread_p, xasl, &memoize_put_success);
 	  if (memoize_err_code == ER_FAILED)
 	    {
@@ -13513,7 +14654,7 @@ memoize_lookup:
 	}
 
       if (sc_scan == S_END && XASL_IS_FLAGED (xasl, XASL_NL_FOLLOWING_JOIN)
-	  && QEXEC_IS_MULTI_PARTITION_SPEC (xasl->curr_spec))
+	  && (QEXEC_IS_MULTI_PARTITION_SPEC (xasl->curr_spec) || QEXEC_IS_CLASS_HIERARCHY_INNER (xasl)))
 	{
 	  /* a following join is driven per outer row, and the block iterator never moves it to its next
 	   * partition: walk them here within this row, as a semi/anti inner does (CBRD-27493). A deferred walk
@@ -13553,7 +14694,8 @@ memoize_lookup:
 
 
       if (sc_scan == S_END && XASL_IS_NL_SEMI_OR_ANTI (xasl) && xasl->curr_spec != NULL
-	  && xasl->curr_spec->parts != NULL && !xasl->curr_spec->s_id.single_fetched)
+	  && (xasl->curr_spec->parts != NULL || QEXEC_IS_CLASS_HIERARCHY_INNER (xasl))
+	  && !xasl->curr_spec->s_id.single_fetched)
 	{
 	  ACCESS_SPEC_TYPE *sa_curr_spec = xasl->curr_spec;
 	  SCAN_CODE sb_scan = S_END;
@@ -13634,7 +14776,7 @@ memoize_lookup:
 	    }
 	}			/* if (qualified) */
 
-      if (xasl->dptr_list != NULL && xasl->nl_batch != NULL && !xasl->nl_batch->sq_armed)
+      if (may_hold && xasl->dptr_list != NULL && xasl->nl_batch != NULL && !xasl->nl_batch->sq_armed)
 	{
 	  sq = qexec_sq_batch_arm (thread_p, xasl);
 	}
@@ -13819,46 +14961,43 @@ memoize_lookup:
 }
 
 /*
- * qexec_execute_scan_outer () - qexec_execute_scan_row () for a scan whose following scan may batch its rows
- *   return: scan code
- *
- * Note: when this scan's rows end, the rows its following scan still holds are joined before S_END goes up.
+ * qexec_execute_scan_row () - the row path of a scan that may hold rows for its correlated subquery
  */
 static SCAN_CODE
-qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-			  QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+qexec_execute_scan_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+{
+  return qexec_execute_scan_row_body (thread_p, xasl, xasl_state, ignore, next_scan_fnc, true);
+}
+
+/*
+ * qexec_execute_scan_row_plain () - the row path of a scan decided to hold no row for a subquery
+ *
+ * Note: the same source as qexec_execute_scan_row (), compiled without the tests for such rows.
+ */
+static SCAN_CODE
+qexec_execute_scan_row_plain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			      QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+{
+  return qexec_execute_scan_row_body (thread_p, xasl, xasl_state, ignore, next_scan_fnc, false);
+}
+
+/*
+ * qexec_execute_scan_outer_end () - the row path of a scan whose following scan batches returned
+ *   return: scan code
+ *   batch(in): the following scan's batch
+ *   sc_scan(in): what the row path returned
+ *
+ * Note: an error waits for the rows held below; when the scan's rows end, the rows its following scan holds are
+ *	 joined before S_END goes up.
+ */
+static inline SCAN_CODE
+qexec_execute_scan_outer_end (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			      QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc, QEXEC_NL_BATCH * batch,
+			      SCAN_CODE sc_scan)
 {
   XASL_NODE *inner = xasl->scan_ptr;
-  QEXEC_NL_BATCH *batch;
-  SCAN_CODE sc_scan;
 
-  if (inner == NULL)
-    {
-      return qexec_execute_scan_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
-    }
-  if (inner->nl_batch == NULL)
-    {
-      qexec_nl_batch_arm (thread_p, xasl, inner, false);
-    }
-  batch = inner->nl_batch;
-  if (batch == NULL || !batch->on)
-    {
-      return qexec_execute_scan_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
-    }
-
-  if (batch->outer_ended)
-    {
-      /* this scan's rows ended before: only the rows the following scan held are still coming */
-      sc_scan = (*next_scan_fnc) (thread_p, inner, xasl_state, ignore, next_scan_fnc + 1);
-      if (sc_scan == S_END)
-	{
-	  xasl->next_scan_on = false;
-	  batch->outer_ended = false;
-	}
-      return sc_scan;
-    }
-
-  sc_scan = qexec_execute_scan_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
   if (sc_scan == S_ERROR)
     {
       return qexec_nl_batch_error_ahead (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
@@ -13871,6 +15010,7 @@ qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       if (sc_scan == S_SUCCESS)
 	{
 	  batch->outer_ended = true;
+	  qexec_nl_batch_passes_on (batch);
 	}
     }
 
@@ -13878,7 +15018,91 @@ qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 }
 
 /*
- * qexec_execute_scan () - the scan function of every scan but the first of a nested-loop chain
+ * qexec_execute_scan_outer_body () - the row path of a scan whose following scan may batch its rows
+ *   return: scan code
+ *   may_hold(in): false for a scan decided to hold no row for a subquery (qexec_execute_scan_row_plain ())
+ *
+ * Note: when this scan's rows end, the rows its following scan still holds are joined before S_END goes up.
+ */
+static inline SCAN_CODE
+qexec_execute_scan_outer_body (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			       QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc, const bool may_hold,
+			       const bool plain)
+{
+  XASL_NODE *inner = xasl->scan_ptr;
+  QEXEC_NL_BATCH *own = xasl->nl_batch;
+  QEXEC_NL_BATCH *batch = NULL;
+  SCAN_CODE sc_scan;
+  bool below_holds = false;
+
+  if (!plain)
+    {
+      if (inner != NULL)
+	{
+	  if (inner->nl_batch == NULL)
+	    {
+	      qexec_nl_batch_arm (thread_p, xasl, inner, false);
+	    }
+	  batch = inner->nl_batch;
+	}
+      below_holds = (batch != NULL && batch->on);
+      if (!below_holds)
+	{
+	  if (own != NULL && (!own->on || own->pass) && (inner == NULL || batch != NULL)
+	      && (xasl->dptr_list == NULL || (own->sq_armed && own->sq == NULL)))
+	    {
+	      /* No batch at this scan, none for a subquery of it, none at the scan after it, all decided: from now
+	       * on the scan's entry in the function vector, which precedes the one it is handed, is its row path.
+	       * Every row of the join passes through that entry once on its way up from the scans below. */
+	      next_scan_fnc[-1] = (XASL_SCAN_FUNC) qexec_execute_scan_row_plain;
+	      xasl->nl_state = QEXEC_NL_ROW_PATH_ALWAYS;
+	    }
+	}
+      else if (batch->outer_ended)
+	{
+	  /* this scan's rows ended before: only the rows the following scan held are still coming */
+	  sc_scan = (*next_scan_fnc) (thread_p, inner, xasl_state, ignore, next_scan_fnc + 1);
+	  if (sc_scan == S_END)
+	    {
+	      xasl->next_scan_on = false;
+	      batch->outer_ended = false;
+	    }
+	  return sc_scan;
+	}
+    }
+
+  /* the plain row path is compiled into its caller, the scan's entry in the function vector */
+  sc_scan = (may_hold ? qexec_execute_scan_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc)
+	     : qexec_execute_scan_row_body (thread_p, xasl, xasl_state, ignore, next_scan_fnc, false));
+  if (plain)
+    {
+      /* a run of rows not held: the following scan was armed before it began, and its rows did not end */
+      if (sc_scan == S_SUCCESS)
+	{
+	  return S_SUCCESS;
+	}
+      batch = (inner != NULL) ? inner->nl_batch : NULL;
+      below_holds = (batch != NULL && batch->on);
+    }
+  if (!below_holds)
+    {
+      return sc_scan;
+    }
+  return qexec_execute_scan_outer_end (thread_p, xasl, xasl_state, ignore, next_scan_fnc, batch, sc_scan);
+}
+
+/*
+ * qexec_execute_scan_outer () - qexec_execute_scan_outer_body () for a scan that may hold rows for its subquery
+ */
+static SCAN_CODE
+qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			  QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+{
+  return qexec_execute_scan_outer_body (thread_p, xasl, xasl_state, ignore, next_scan_fnc, true, false);
+}
+
+/*
+ * qexec_execute_scan_by_batch () - qexec_execute_scan () for a scan whose batch has to be looked at
  *   return: scan code
  *   xasl(in)   : XASL Tree pointer
  *   xasl_state(in)     : XASL Tree state information
@@ -13889,8 +15113,234 @@ qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
  *	 through qexec_execute_scan_row ().
  */
 static SCAN_CODE
+qexec_execute_scan_by_batch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			     QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
+{
+  QEXEC_NL_BATCH *own = xasl->nl_batch;
+  XASL_NODE *inner = xasl->scan_ptr;
+  QEXEC_NL_BATCH *below;
+  SCAN_CODE sc_scan;
+  bool through = false;
+  bool plain;
+  bool held;
+
+  /* Every row of the join passes here once for each scan, most of them on their way up from the scans below. A scan
+   * that holds no row now takes them from the following scan here, as qexec_execute_scan_row () starts by doing,
+   * and goes to its row path only for a row of its own. */
+  if (own == NULL)
+    {
+      return qexec_execute_scan_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+    }
+  /* Inside a run of outer rows joined a row at a time after a batch that named no page, nothing below asks for the
+   * tests that follow: the entry counts a new outer row off the run and goes to the row path. The run ends with its
+   * last row, or when held rows start to come up through the following scan (qexec_nl_batch_passes_on ()). */
+  plain = own->plain;
+  if (plain && !own->passing)
+    {
+      if (own->skip > 0)
+	{
+	  own->skip--;
+	  own->passing = true;
+	}
+      else
+	{
+	  own->plain = plain = false;
+	}
+    }
+  if (!plain)
+    {
+      if (own->sq != NULL || (xasl->dptr_list != NULL && !own->sq_armed)
+	  || (inner != NULL && inner->nl_batch != NULL && inner->nl_batch->drain))
+	{
+	  /* rows held for the scan's correlated subquery, or to be held from this call on, are joined before S_END
+	   * goes up; rows held below are being passed on. Past this test the scan holds no row for a subquery, now
+	   * or later: its row path is the plain one */
+	  return qexec_execute_scan_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+	}
+      through = (!own->on || own->pass);	/* the scan never holds an outer row */
+      if (!through && !own->passing && qexec_nl_batch_skips_row (own))
+	{
+	  own->passing = true;
+	}
+      /* a held row being joined takes the rows the following scan still has for it here too: they are all the
+       * rows of the join below it */
+      held = (!through && !own->passing);
+      if (held && !(own->replaying && own->row_open))
+	{
+	  return qexec_execute_scan_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+	}
+      /* the outer row is not held, or is inside the row path: what qexec_execute_scan_batch () comes to for it */
+      if (inner != NULL && xasl->next_scan_on && (inner->nl_batch == NULL || !inner->nl_batch->outer_ended))
+	{
+	  sc_scan = (*next_scan_fnc) (thread_p, inner, xasl_state, ignore, next_scan_fnc + 1);
+	  if (sc_scan == S_SUCCESS)
+	    {
+	      if (held)
+		{
+		  /* the held row's rows keep coming up from below: the entry takes them without the tests above,
+		   * until the following scan has no more or starts passing held rows on */
+		  xasl->nl_state = QEXEC_NL_ROW_PATH_HELD_ROW;
+		}
+	      return S_SUCCESS;
+	    }
+	  if (sc_scan != S_END)
+	    {
+	      if (sc_scan == S_ERROR)
+		{
+		  sc_scan = qexec_nl_batch_error_ahead (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+		}
+	      own->passing = (own->passing && sc_scan == S_SUCCESS);
+	      return sc_scan;
+	    }
+	  xasl->next_scan_on = false;
+	}
+      if (held)
+	{
+	  return qexec_execute_scan_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+	}
+    }
+  sc_scan = qexec_execute_scan_outer_body (thread_p, xasl, xasl_state, ignore, next_scan_fnc, false, plain);
+  if (plain)
+    {
+      own->passing = (sc_scan == S_SUCCESS);
+      qexec_nl_row_path_begin (xasl, own, false, sc_scan);
+      return sc_scan;
+    }
+  own->passing = (!through && sc_scan == S_SUCCESS);
+  /* the rows left of a run of rows not held take the short way, unless held rows are coming up from below */
+  below = (inner != NULL) ? inner->nl_batch : NULL;
+  own->plain = (!through && own->skip > 0 && (below == NULL || (!below->drain && !below->outer_ended)));
+  qexec_nl_row_path_begin (xasl, own, through, sc_scan);
+  return sc_scan;
+}
+
+/*
+ * qexec_execute_scan_row_path_ended () - a scan's row path, entered by xasl->nl_state, returns with the state ended:
+ *					  a batch below took a row while the scan's outer row was inside the row path
+ *   return: scan code
+ *   sc_scan(in): what the row path returned: not S_SUCCESS
+ *
+ * Note: what qexec_execute_scan_by_batch () does after the row path of a scan that holds no row.
+ */
+static SCAN_CODE
+qexec_execute_scan_row_path_ended (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+				   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc, SCAN_CODE sc_scan)
+{
+  QEXEC_NL_BATCH *own = xasl->nl_batch;
+  XASL_NODE *inner = xasl->scan_ptr;
+  QEXEC_NL_BATCH *batch = (inner != NULL) ? inner->nl_batch : NULL;
+
+  if (batch != NULL && batch->on)
+    {
+      sc_scan = qexec_execute_scan_outer_end (thread_p, xasl, xasl_state, ignore, next_scan_fnc, batch, sc_scan);
+    }
+  /* inside a run of rows not held, the next call brings a new outer row unless held rows are coming up */
+  own->passing = (own->on && !own->pass && sc_scan == S_SUCCESS);
+  return sc_scan;
+}
+
+/*
+ * qexec_execute_scan_held_row_ended () - the following scan has no more rows for the held row this scan is joining,
+ *					  or raised an error: the entry took its rows by xasl->nl_state until now
+ *   return: scan code
+ *   sc_scan(in): what the following scan returned: not S_SUCCESS
+ *
+ * Note: what qexec_execute_scan_by_batch () does after the same call.
+ */
+static SCAN_CODE
+qexec_execute_scan_held_row_ended (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+				   QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc, SCAN_CODE sc_scan)
+{
+  if (sc_scan != S_END)
+    {
+      if (sc_scan == S_ERROR)
+	{
+	  sc_scan = qexec_nl_batch_error_ahead (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+	}
+      return sc_scan;
+    }
+  xasl->next_scan_on = false;
+  return qexec_execute_scan_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+}
+
+/*
+ * qexec_execute_scan () - the scan function of every scan but the first of a nested-loop chain
+ *   return: scan code
+ *   xasl(in)   : XASL Tree pointer
+ *   xasl_state(in)     : XASL Tree state information
+ *   next_scan_fnc(in)  : Function to interpret following XASL scan block
+ *
+ * Note: Every row of the join passes here once for each scan, most of them on their way up from the scans below.
+ *	 While the scan holds no row and no scan below holds one it would have to join (xasl->nl_state), the entry
+ *	 is the row path with one test before it and one after: a new outer row is counted off the run of rows
+ *	 joined a row at a time, and the row path is the one a join without batches runs. A scan that is joining a
+ *	 held row takes the rows the following scan still has for it the same way. Everything else is decided
+ *	 by the scan's batch (qexec_execute_scan_by_batch ()).
+ */
+static SCAN_CODE
 qexec_execute_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * ignore,
 		    XASL_SCAN_FNC_PTR next_scan_fnc)
+{
+  SCAN_CODE sc_scan;
+  int state = xasl->nl_state;
+
+  if (!QEXEC_NL_ROW_PATH_IN_ROW (state))
+    {
+      if (state > QEXEC_NL_ROW_PATH_RUN_END)
+	{
+	  /* a new outer row, counted off the run */
+	  xasl->nl_state = state - 1;
+	}
+      else if (state != QEXEC_NL_ROW_PATH_ALWAYS)
+	{
+	  if (state == QEXEC_NL_ROW_PATH_HELD_ROW)
+	    {
+	      if (xasl->next_scan_on)
+		{
+		  sc_scan = (*next_scan_fnc) (thread_p, xasl->scan_ptr, xasl_state, ignore, next_scan_fnc + 1);
+		  if (sc_scan == S_SUCCESS)
+		    {
+		      return S_SUCCESS;
+		    }
+		  xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
+		  return qexec_execute_scan_held_row_ended (thread_p, xasl, xasl_state, ignore, next_scan_fnc, sc_scan);
+		}
+	      xasl->nl_state = QEXEC_NL_ROW_PATH_OFF;
+	    }
+	  else
+	    {
+	      /* the run is through: the batch takes the row */
+	      qexec_nl_row_path_end (xasl);
+	    }
+	  return qexec_execute_scan_by_batch (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+	}
+    }
+
+  sc_scan = qexec_execute_scan_row_body (thread_p, xasl, xasl_state, ignore, next_scan_fnc, false);
+  if (sc_scan == S_SUCCESS)
+    {
+      return S_SUCCESS;
+    }
+  state = xasl->nl_state;
+  if (QEXEC_NL_ROW_PATH_IN_ROW (state))
+    {
+      assert (qexec_nl_row_path_holds_none (xasl));
+      xasl->nl_state = state - 1;
+      return sc_scan;
+    }
+  if (state == QEXEC_NL_ROW_PATH_OFF)
+    {
+      return qexec_execute_scan_row_path_ended (thread_p, xasl, xasl_state, ignore, next_scan_fnc, sc_scan);
+    }
+  return sc_scan;
+}
+
+/*
+ * qexec_execute_scan_batch () - qexec_execute_scan () for a scan that holds rows, or whose following scan does
+ */
+static SCAN_CODE
+qexec_execute_scan_batch (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			  QFILE_TUPLE_RECORD * ignore, XASL_SCAN_FNC_PTR next_scan_fnc)
 {
   QEXEC_SQ_BATCH *sq = (xasl->nl_batch != NULL) ? xasl->nl_batch->sq : NULL;
   QEXEC_NL_BATCH *below = (xasl->scan_ptr != NULL) ? xasl->scan_ptr->nl_batch : NULL;
@@ -13932,6 +15382,7 @@ qexec_execute_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
 	  assert (!below->replaying);
 	  below->flush = (below->n_rows > 0);
 	  below->drain = true;
+	  qexec_nl_batch_passes_on (below);
 	  sc_scan = (*next_scan_fnc) (thread_p, xasl->scan_ptr, xasl_state, ignore, next_scan_fnc + 1);
 	  if (sc_scan != S_SUCCESS)
 	    {
@@ -13967,39 +15418,41 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
   QEXEC_NL_BATCH *batch = xasl->nl_batch;
   SCAN_CODE sc_scan;
 
-  if (batch == NULL || !batch->on)
+  if (batch == NULL || !batch->on || batch->pass)
     {
       return qexec_execute_scan_outer (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
     }
 
   if (!batch->replaying)
     {
+      if (!batch->passing && !batch->flush)
+	{
+	  /* a new outer row */
+	  if (qexec_nl_batch_skips_row (batch))
+	    {
+	      batch->passing = true;
+	    }
+	  else
+	    {
+	      sc_scan = qexec_nl_batch_add (thread_p, xasl, batch);
+	      if (sc_scan == S_ERROR)
+		{
+		  /* the batch holds at most the row that failed; rows held further below are joined first */
+		  qexec_nl_batch_drop_rows (thread_p, batch);
+		  return qexec_nl_batch_error_ahead (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+		}
+	      if (sc_scan == S_SUCCESS)
+		{
+		  return S_END;
+		}
+	      batch->passing = (sc_scan == S_DOESNT_EXIST);
+	    }
+	}
       if (batch->passing)
 	{
 	  sc_scan = qexec_execute_scan_outer (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
 	  batch->passing = (sc_scan == S_SUCCESS);
 	  return sc_scan;
-	}
-      if (!batch->flush)
-	{
-	  /* a new outer row */
-	  sc_scan = qexec_nl_batch_add (thread_p, xasl, batch);
-	  if (sc_scan == S_ERROR)
-	    {
-	      /* the batch holds at most the row that failed; rows held further below are joined first */
-	      qexec_nl_batch_drop_rows (thread_p, batch);
-	      return qexec_nl_batch_error_ahead (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
-	    }
-	  if (sc_scan == S_DOESNT_EXIST)
-	    {
-	      sc_scan = qexec_execute_scan_outer (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
-	      batch->passing = (sc_scan == S_SUCCESS);
-	      return sc_scan;
-	    }
-	  if (sc_scan == S_SUCCESS)
-	    {
-	      return S_END;
-	    }
 	}
       /* the batch is closed: the pages of the lookups that follow are named to the OS a window at a time, the first
        * one now */
@@ -14010,6 +15463,7 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 	}
       batch->ahead_next = 0;
       batch->hinted = 0;
+      batch->checked = 0;
       batch->next_row = 0;
       qexec_nl_batch_read_ahead (thread_p, xasl, batch, 0);
       batch->replaying = true;
@@ -14028,10 +15482,19 @@ qexec_execute_scan_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
 		}
 	      else
 		{
-		  /* nothing to read ahead: holding the rows only cost time */
+		  /* nothing to read ahead: holding the rows only cost time. Twice as many rows are joined a row at
+		   * a time before the next batch. When its pages were found in the buffer, that batch starts small
+		   * again: it is there to find out whether they have left it. So does the one after a batch whose
+		   * rows had few lookups to name (keys that memoize answers, keys with no match): a larger one
+		   * would hold more rows for as few. A batch whose lookups were of too few pages to tell leaves
+		   * the next one to grow until it can */
 		  batch->backoff = MIN (MAX (batch->backoff * 2, QEXEC_NL_BATCH_FIRST_BACKOFF),
 					QEXEC_NL_BATCH_MAX_BACKOFF);
 		  batch->skip = batch->backoff;
+		  if (batch->checked > 1 || batch->n_oids * 2 < batch->n_rows)
+		    {
+		      batch->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+		    }
 		}
 	      /* the scans above go on from the rows they were at when the batch closed */
 	      if (batch->span
@@ -14158,6 +15621,15 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   sq->b.on = true;
   batch->sq = sq;
   sq_xasl->nl_sq_batch = sq;
+  /* its rows stay held across the rows of the scans above */
+  for (up = batch->outer; up != NULL; up = (up->nl_batch != NULL) ? up->nl_batch->outer : NULL)
+    {
+      qexec_nl_row_path_end (up);
+      if (up->nl_batch != NULL)
+	{
+	  up->nl_batch->no_row_path = true;
+	}
+    }
 
   return sq;
 }
@@ -14334,16 +15806,17 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
   if (scan_ok && b->oids == NULL)
     {
       b->oid_cap = 2 * s_id->s.isid.oid_list->capacity;
-      b->oids = (OID *) malloc (b->oid_cap * sizeof (OID));
+      b->oid_alloc = MIN (QEXEC_NL_BATCH_FIRST_OIDS, b->oid_cap);
+      b->oids = (OID *) malloc (b->oid_alloc * sizeof (OID));
       if (b->oids == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, b->oid_cap * sizeof (OID));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, b->oid_alloc * sizeof (OID));
 	  code = S_ERROR;
 	}
     }
   if (scan_ok && code == S_SUCCESS)
     {
-      code = scan_index_nl_batch_collect (thread_p, s_id, b->oids + b->n_oids, b->oid_cap - b->n_oids, &n_oids,
+      code = scan_index_nl_batch_collect (thread_p, s_id, &b->oids, &b->oid_alloc, b->n_oids, b->oid_cap, &n_oids,
 					  &complete);
     }
   scan_end_scan (thread_p, s_id);
@@ -14376,7 +15849,7 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
 hold:
   if (b->n_rows == b->row_cap)
     {
-      int new_cap = MAX (64, b->row_cap * 2);
+      int new_cap = MAX (QEXEC_NL_BATCH_FIRST_ROWS, b->row_cap * 2);
       QEXEC_NL_BATCH_ROW *new_rows;
       DB_VALUE *new_vals;
 
@@ -14457,6 +15930,7 @@ qexec_sq_batch_close (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
   sq->close_pending = false;
   b->ahead_next = 0;
   b->hinted = 0;
+  b->checked = 0;
   b->next_row = 0;
   qexec_nl_batch_read_ahead (thread_p, sq->sq_xasl, b, 0);
   b->replaying = true;
@@ -14505,9 +15979,14 @@ qexec_sq_batch_end (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq)
     }
   else
     {
-      /* nothing to read ahead: holding the rows only cost time */
+      /* nothing to read ahead: holding the rows only cost time; with its pages found in the buffer, or with few
+       * lookups for its rows, the next batch starts small again */
       b->backoff = MIN (MAX (b->backoff * 2, QEXEC_NL_BATCH_FIRST_BACKOFF), QEXEC_NL_BATCH_MAX_BACKOFF);
       b->skip = b->backoff;
+      if (b->checked > 1 || b->n_oids * 2 < b->n_rows)
+	{
+	  b->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+	}
     }
   sq->slice_cnt = -1;
   qexec_nl_batch_drop_rows (thread_p, b);
@@ -14587,7 +16066,7 @@ qexec_nl_batch_read_ahead (THREAD_ENTRY * thread_p, XASL_NODE * inner, QEXEC_NL_
 	}
       if (end > batch->ahead_next)
 	{
-	  hinted = scan_index_nl_batch_read_ahead (thread_p, firsts, n);
+	  hinted = scan_index_nl_batch_read_ahead (thread_p, firsts, n, &batch->checked);
 	  batch->hinted += hinted;
 	  *stat += hinted;
 	  *part_stat += hinted;
@@ -14607,7 +16086,8 @@ qexec_nl_batch_read_ahead (THREAD_ENTRY * thread_p, XASL_NODE * inner, QEXEC_NL_
   batch->ahead_next = MAX (batch->ahead_next, pos);
   if (end > batch->ahead_next)
     {
-      hinted = scan_index_nl_batch_read_ahead (thread_p, batch->oids + batch->ahead_next, end - batch->ahead_next);
+      hinted = scan_index_nl_batch_read_ahead (thread_p, batch->oids + batch->ahead_next, end - batch->ahead_next,
+					       &batch->checked);
       batch->hinted += hinted;
       *stat += hinted;
       *part_stat += hinted;
@@ -14701,6 +16181,7 @@ qexec_next_root_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       assert (!batch->replaying);
       batch->flush = (batch->n_rows > 0);
       batch->outer_ended = true;
+      qexec_nl_batch_passes_on (batch);
       return S_SUCCESS;
     }
 
@@ -15233,6 +16714,9 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 
 	      spec->indexptr->btid = btid;
 
+	      /* the planner gives no min/max only scan to a partitioned class, which QO_NODE_IS_CLASS_HIERARCHY ()
+	       * counts as a class hierarchy; the open below would leave min_max_only_desc_pass false */
+	      assert (!ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
 	      error =
 		scan_open_index_scan (thread_p, &spec->s_id, spec->s_id.mvcc_select_lock_needed,
 				      spec->s_id.upddel_target_scan, spec->s_id.click_counter_scan,
@@ -17103,6 +18587,8 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 						{
 						  xasl->curr_spec->indexptr->use_desc_index =
 						    !xasl->curr_spec->indexptr->use_desc_index;
+						  xasl->curr_spec->s_id.s.isid.min_max_only_desc_pass =
+						    !xasl->curr_spec->s_id.s.isid.min_max_only_desc_pass;
 						}
 					      xasl->curr_spec->s_id.scan_stats.min_max_only_scan = true;
 					      return S_SUCCESS;
@@ -17112,7 +18598,8 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 					      need_restore_index_scan_direction = true;
 					      xasl->curr_spec->indexptr->use_desc_index =
 						!xasl->curr_spec->indexptr->use_desc_index;
-
+					      xasl->curr_spec->s_id.s.isid.min_max_only_desc_pass =
+						!xasl->curr_spec->s_id.s.isid.min_max_only_desc_pass;
 
 					      BTREE_SCAN *bts = &xasl->curr_spec->s_id.s.isid.bt_scan;
 					      bts_reset_scan (thread_p, bts);
@@ -24583,7 +26070,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  /* disable hash aggregate evaluation when group by skip is possible */
 		  xasl->proc.buildlist.g_hash_eligible = 0;
 		}
-	      else if (qexec_alloc_agg_hash_context (thread_p, &xasl->proc.buildlist, xasl_state, false) != NO_ERROR)
+	      else if (qexec_alloc_agg_hash_context (thread_p, &xasl->proc.buildlist, xasl_state, false) != NO_ERROR
+		       || qexec_gby_spill_init (thread_p, xasl) != NO_ERROR)
 		{
 		  GOTO_EXIT_ON_ERROR;
 		}
@@ -39076,6 +40564,7 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->curr_part_key = NULL;
   proc->agg_hash_context->temp_part_value = NULL;
   proc->agg_hash_context->curr_part_value = NULL;
+  proc->agg_hash_context->spill = NULL;
   qfile_init_empty_sort_key_info (&proc->agg_hash_context->sort_key);
 
   /*
@@ -39348,6 +40837,9 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
 
   /* free sort key */
   qfile_clear_sort_key_info (&proc->agg_hash_context->sort_key);
+
+  /* the spill's lists */
+  qexec_gby_spill_free (thread_p, proc->agg_hash_context);
 
   /* free entries and hash table */
   if (proc->agg_hash_context->hash_table != NULL)
