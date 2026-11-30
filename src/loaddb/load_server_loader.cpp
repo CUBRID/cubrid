@@ -628,7 +628,6 @@ namespace cubload
     , m_db_values ()
     , m_recdes_collected ()
     , m_retained_bytes (0)
-    , m_pruning_type (DB_NOT_PARTITIONED_CLASS)
     , m_scancache_started (false)
     , m_scancache ()
     , m_pcontext ()
@@ -966,7 +965,9 @@ namespace cubload
   server_object_loader::flush_records ()
   {
     int force_count = 0;
-    int pruning_type = m_pruning_type;
+    // The destination is fixed: the heap of the class being loaded. A partition is loaded as an ordinary class, since
+    // finish_line () has already checked that each row belongs to it, and rows for a partitioned class are rejected.
+    int pruning_type = DB_NOT_PARTITIONED_CLASS;
     int op_type = MULTI_ROW_INSERT;
     bool insert_errors_filtered = false;
     OID dummy_oid;
@@ -1002,29 +1003,17 @@ namespace cubload
     insert_errors_filtered = has_errors_filtered_for_insert (m_session.get_args().m_ignored_errors);
 
     /* The locator_multi_insert_force() sometimes creates the data page-based log record instead of the record-based log record. In HA, it means that the replication log cannot have an accurate LSA for each insert by loaddb. */
-    if (insert_errors_filtered || !HA_DISABLED () || pruning_type != DB_NOT_PARTITIONED_CLASS)
+    if (insert_errors_filtered || !HA_DISABLED ())
       {
 	// In case of possible errors filtered for insert we disable the unique optimization
-	// A routed row uses a partition scan cache whose multi-row unique stats are discarded with the pruning
-	// context, so partitioned classes report unique stats per row instead.
-	const int row_op_type = pruning_type == DB_NOT_PARTITIONED_CLASS ? op_type : SINGLE_ROW_INSERT;
 	for (size_t i = 0; i < m_recdes_collected.size (); i++)
 	  {
 	    log_sysop_start (m_thread_ref);
 	    RECDES local_record = m_recdes_collected[i].get_recdes ();
-	    OID destination = m_class_entry->get_class_oid ();
-	    HFID destination_heap = m_scancache.node.hfid;
-	    PRUNING_CONTEXT pruning;
-	    partition_init_pruning_context (&pruning);
-	    int error_code = locator_insert_force (m_thread_ref, &destination_heap, &destination,
-						   &dummy_oid, &local_record, true, row_op_type,
-						   &m_scancache,
-						   &force_count,
-						   pruning_type,
-						   pruning_type == DB_NOT_PARTITIONED_CLASS ? nullptr : &pruning,
-						   NULL, UPDATE_INPLACE_NONE, NULL, force_flags,
+	    int error_code = locator_insert_force (m_thread_ref, &m_scancache.node.hfid, &m_scancache.node.class_oid,
+						   &dummy_oid, &local_record, true, op_type, &m_scancache, &force_count,
+						   pruning_type, NULL, NULL, UPDATE_INPLACE_NONE, NULL, force_flags,
 						   false, &m_recdes_collected[i]);
-	    partition_clear_pruning_context (&pruning);
 	    if (error_code != NO_ERROR)
 	      {
 		ASSERT_ERROR ();
@@ -1462,18 +1451,6 @@ namespace cubload
       }
 
     m_attrinfo_started = true;
-    m_pruning_type = DB_NOT_PARTITIONED_CLASS;
-    if (m_attrinfo.last_classrepr->has_partition_info)
-      {
-	OID root_oid;
-	error_code = partition_find_root_class_oid (m_thread_ref, &class_oid, &root_oid);
-	if (error_code != NO_ERROR)
-	  {
-	    m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
-	    return;
-	  }
-	m_pruning_type = OID_EQ (&root_oid, &class_oid) ? DB_PARTITIONED_CLASS : DB_PARTITION_CLASS;
-      }
   }
 
   void
