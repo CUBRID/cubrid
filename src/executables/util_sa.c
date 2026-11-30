@@ -5758,6 +5758,9 @@ upgradedb_execute_sql_buffer (const char *name, const char *buf)
   DB_SESSION *session = NULL;
   int error = NO_ERROR;
   int stmt_count = 0;
+  int stmt_line = 0;
+  int line = 0, col = 0;
+  DB_SESSION_ERROR *errors = NULL;
 
   session = db_open_buffer (buf);
   if (session == NULL)
@@ -5774,12 +5777,15 @@ upgradedb_execute_sql_buffer (const char *name, const char *buf)
 	{
 	  error = ER_GENERIC_ERROR;
 	}
-      goto end;
+      goto error_exit;
     }
 
   stmt_count = db_statement_count (session);
   for (int i = 0; i < stmt_count; i++)
     {
+      /* db_execute_statement () frees the statement, so read its line first */
+      stmt_line = db_get_start_line (session, i + 1);
+
       int stmt_id = db_compile_statement (session);
       if (stmt_id < 0)
 	{
@@ -5813,6 +5819,34 @@ upgradedb_execute_sql_buffer (const char *name, const char *buf)
 	  break;
 	}
       error = NO_ERROR;
+    }
+
+  if (error == NO_ERROR)
+    {
+      goto end;
+    }
+
+error_exit:
+  errors = db_get_errors (session);
+  if (errors != NULL)
+    {
+      /* also sets the parser message as the current error, which upgradedb_run () prints */
+      (void) db_get_next_error (errors, &line, &col);
+    }
+  if (line <= 0)
+    {
+      line = stmt_line;
+    }
+
+  if (line > 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_SCRIPT_FAILED_AT_LINE), name, line);
+    }
+  else
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_SCRIPT_FAILED_AT_UNKNOWN_LINE), name);
     }
 
 end:
