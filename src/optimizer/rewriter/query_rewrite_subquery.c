@@ -1482,20 +1482,6 @@ qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NO
 		}
 	    }			/* else */
 	}
-      else
-	{
-	  /* the select wrapping an order dependent query keeps the hidden columns of the ORDER BY it moved inside */
-	  for (t_node = node->info.query.q.select.list; t_node && t_node->next; t_node = next)
-	    {
-	      next = t_node->next;
-	      if (next->flag.is_hidden_column)
-		{
-		  parser_free_tree (parser, next);
-		  t_node->next = NULL;
-		  break;
-		}
-	    }
-	}
       break;
 
     case PT_UNION:
