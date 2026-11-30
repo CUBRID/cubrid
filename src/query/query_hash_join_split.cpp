@@ -23,7 +23,7 @@
 #include "query_hash_join_split.hpp"
 
 #include "error_manager.h"	/* er_set, er_errid, assert_release_error */
-#include "list_file.h"		/* qfile_add_tuple_to_staged_page, qfile_copy_to_external_file_page */
+#include "list_file.h"		/* qfile_add_tuple_to_staged_page, qfile_flush_staged_page */
 #include "memory_alloc.h"	/* db_private_alloc, DB_ALIGN */
 #include "object_representation.h"	/* OR_GET_INT for QFILE_GET_TUPLE_LENGTH */
 #include "query_hash_join_constants.hpp"	/* HASHJOIN_SPLIT_LANDING_BUFFER_SIZE, ... */
@@ -31,6 +31,22 @@
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+/*
+ * Macro Definitions
+ */
+
+/* Hash key mixed for partitioning. The string hashes (ADD_TO_HASH, mht_2str_pseudo_key) clear the top 4 bits, so the
+ * high bits of a raw key would put every string key into the first partitions. */
+#define HJOIN_HASH_MIX(hash_key) ((UINT32) ((UINT32) (hash_key) * 0x9E3779B1U))
+
+/* Partition of a mixed hash key, taken from its high bits. A hash table takes its slot from the low bits of the raw
+ * key (mht_put_hls_internal), so partitioning by the low bits would leave each partition few distinct slots. */
+#define HJOIN_HASH_TO_PARTITION(mixed_key, part_cnt) ((UINT32) (((UINT64) (mixed_key) * (part_cnt)) >> 32))
+
+/*
+ * Function Declarations
+ */
 
 /* Hash Join Split Staging Buffer */
 static PAGE_PTR hjoin_get_staged_page (HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer, UINT32 part_id);
@@ -116,11 +132,12 @@ hjoin_get_split_part_id (THREAD_ENTRY *thread_p, HASHJOIN_MANAGER *manager, HASH
  *                               it at the first split; the partition of NULL join keys is not split again
  *   return: Partition of the tuple.
  *   tuple_record(in): Tuple.
- *   divisor(in): Multiplier of the mixed hash key giving the position of the tuple in its partition (HASHJOIN_CONTEXT).
+ *   hash_multiplier(in): Multiplier of the mixed hash key giving the position of the tuple in its partition
+ *                        (HASHJOIN_CONTEXT).
  *   part_cnt(in): Number of partitions.
  */
 UINT32
-hjoin_get_resplit_part_id (QFILE_TUPLE_RECORD *tuple_record, UINT32 divisor, UINT32 part_cnt)
+hjoin_get_resplit_part_id (QFILE_TUPLE_RECORD *tuple_record, UINT32 hash_multiplier, UINT32 part_cnt)
 {
   UINT32 hash_key, sub_hash_key;
 
@@ -130,7 +147,7 @@ hjoin_get_resplit_part_id (QFILE_TUPLE_RECORD *tuple_record, UINT32 divisor, UIN
   hash_key = (UINT32) OR_GET_INT (hjoin_locate_tuple_hash_key (tuple_record));
 
   /* the position of the mixed key within its partition of the first split */
-  sub_hash_key = (UINT32) ((UINT64) HJOIN_HASH_MIX (hash_key) * divisor);
+  sub_hash_key = (UINT32) ((UINT64) HJOIN_HASH_MIX (hash_key) * hash_multiplier);
 
   return HJOIN_HASH_TO_PARTITION (sub_hash_key, part_cnt);
 }
@@ -294,7 +311,7 @@ hjoin_add_to_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer
  *   writer(in/out): Split writer.
  *   part_id(in): Partition of the tuple.
  *   ovf_tuple_page(in): Page of the input holding the first part of the tuple. Its overflow pages must live as long as
- *                       the partition list: those of a partition list, which borrows a worker tfile.
+ *                       the partition list, as those of a worker tfile do.
  */
 int
 hjoin_add_overflow_to_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer, UINT32 part_id,
@@ -552,11 +569,11 @@ hjoin_get_staged_page (HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer, UINT32 par
  *   thread_p(in): Thread entry.
  *   staging_buffer(in): Staged last pages.
  *   part_list_id(in): Partition lists.
- *   worker_tfile(in): One of the worker tfiles; its TDE setting is used for the pages.
+ *   tfile(in): Temporary file of one of the worker tfiles; its TDE setting is used for the pages.
  */
 int
 hjoin_flush_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer,
-				  QFILE_LIST_ID **part_list_id, struct qmgr_temp_file *worker_tfile)
+				  QFILE_LIST_ID **part_list_id, QMGR_TEMP_FILE *tfile)
 {
   UINT32 part_index;
   int error;
@@ -575,8 +592,8 @@ hjoin_flush_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING
       assert (staging_buffer->pages[part_index] != NULL);
 
       error =
-	      qfile_copy_to_external_file_page (thread_p, part_list_id[part_index], staging_buffer->pages[part_index],
-		  worker_tfile);
+	      qfile_flush_staged_page (thread_p, part_list_id[part_index], staging_buffer->pages[part_index],
+				       tfile);
       if (error != NO_ERROR)
 	{
 	  return error;

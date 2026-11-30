@@ -1670,7 +1670,7 @@ qfile_add_tuple_to_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, QFI
  *   free_vpids(in/out): pages not used any more, taken as the places of new data pages before tfile_vfid_p
  *   free_vpid_cnt(in/out): number of free_vpids
  *
- * Note: The last page is copied by qfile_copy_to_external_file_page () after the last tuple.
+ * Note: The last page is copied by qfile_flush_staged_page () after the last tuple.
  */
 int
 qfile_add_tuple_to_staged_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, PAGE_PTR staged_page,
@@ -1729,32 +1729,30 @@ qfile_add_tuple_to_staged_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
 	{
 	  /* the current page is full: link it to the new page and copy it to its own place */
 	  QFILE_PUT_NEXT_VPID (staged_page, &new_vpid);
-	  error = qfile_copy_to_external_file_page (thread_p, list_id_p, staged_page, tfile_vfid_p);
+	  error = qfile_flush_staged_page (thread_p, list_id_p, staged_page, tfile_vfid_p);
 	  if (error != NO_ERROR)
 	    {
 	      goto error_exit;
 	    }
 	}
 
-      /* page header: staged_page becomes the new empty last page, which the tuple goes to;
-       * its prev is the page just copied, so this comes before last_vpid changes */
+      /* staged_page becomes the new empty last page, which the tuple goes to; its prev is the page just copied, so
+       * this comes before last_vpid changes */
       QFILE_PUT_TUPLE_COUNT (staged_page, 0);
       QFILE_PUT_PREV_VPID (staged_page, &list_id_p->last_vpid);
       QFILE_PUT_NEXT_VPID_NULL (staged_page);
       QFILE_PUT_LAST_TUPLE_OFFSET (staged_page, QFILE_PAGE_HEADER_SIZE);
       QFILE_PUT_OVERFLOW_VPID_NULL (staged_page);
 
-      /* list descriptor: the new page is the last page of the list */
       list_id_p->page_cnt++;
       QFILE_COPY_VPID (&list_id_p->last_vpid, &new_vpid);
       list_id_p->last_offset = QFILE_PAGE_HEADER_SIZE;
     }
 
-  /* page header: count the tuple in the page it goes to */
   QFILE_PUT_TUPLE_COUNT (staged_page, QFILE_GET_TUPLE_COUNT (staged_page) + 1);
   QFILE_PUT_LAST_TUPLE_OFFSET (staged_page, list_id_p->last_offset);
 
-  /* tuple: the whole tuple, or its first part if it is longer than a page */
+  /* the whole tuple, or its first part if it is longer than a page */
   tuple_page_size = MIN (tuple_length, qfile_Max_tuple_page_size);
   memcpy ((char *) staged_page + list_id_p->last_offset, tuple, tuple_page_size);
 
@@ -1764,7 +1762,7 @@ qfile_add_tuple_to_staged_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
   qfile_type_list_note_tuple (&list_id_p->type_list, tuple, list_id_p->type_list.hdr_size);
 #endif
 
-  /* list descriptor: count the tuple; a backward list also gets the previous tuple length in the tuple header */
+  /* a backward list also gets the previous tuple length in the tuple header */
   qfile_add_tuple_to_list_id (list_id_p, staged_page + list_id_p->last_offset, tuple_length, tuple_page_size);
 
   if (ovf_vpid_p != NULL)
@@ -1802,27 +1800,23 @@ qfile_add_tuple_to_staged_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
 	      qfile_set_dirty_page (thread_p, prev_ovf_page, FREE, tfile_vfid_p);
 	    }
 
-	  /* page header: an overflow page holding this part */
 	  QFILE_PUT_TUPLE_COUNT (ovf_page, QFILE_OVERFLOW_TUPLE_COUNT_FLAG);
 	  QFILE_PUT_OVERFLOW_TUPLE_PAGE_SIZE (ovf_page, tuple_page_size);
-
-	  /* tuple: this part */
 	  memcpy ((char *) ovf_page + QFILE_PAGE_HEADER_SIZE, (char *) tuple + offset, tuple_page_size);
 
-	  /* list descriptor: an overflow page is counted in page_cnt, as a data page is */
+	  /* an overflow page is counted in page_cnt, as a data page is */
 	  list_id_p->page_cnt++;
 
 	  prev_ovf_page = ovf_page;
 	}
 
-      /* the last part: no part follows */
       QFILE_PUT_OVERFLOW_VPID_NULL (prev_ovf_page);
       qfile_set_dirty_page (thread_p, prev_ovf_page, FREE, tfile_vfid_p);
     }
 
   /* the next link of the last page is NULL between calls: it is set to NULL when the page starts, and it is set to the
    * next page only at the page transition, right before the page is copied and staged_page starts the next page; the
-   * copy at the end of the split (qfile_copy_to_external_file_page ()) relies on it */
+   * copy at the end of the split (qfile_flush_staged_page ()) relies on it */
   assert (QFILE_GET_NEXT_PAGE_ID (staged_page) == NULL_PAGEID);
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
@@ -1839,16 +1833,16 @@ error_exit:
 }
 
 /*
- * qfile_copy_to_external_file_page () - copy the last page of a list built by qfile_add_tuple_to_staged_page ()
- *                                       to its place: qmgr_copy_to_external_file_page () for list_id_p->last_vpid
+ * qfile_flush_staged_page () - write the staged last page of a list built by qfile_add_tuple_to_staged_page () to
+ *                              its place, list_id_p->last_vpid
  *   return: NO_ERROR or error code
  *   list_id_p(in): list file
  *   staged_page(in): image of the last page
  *   tfile_vfid_p(in): temporary file the last page was allocated from
  */
 int
-qfile_copy_to_external_file_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, PAGE_PTR staged_page,
-				  QMGR_TEMP_FILE * tfile_vfid_p)
+qfile_flush_staged_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, PAGE_PTR staged_page,
+			 QMGR_TEMP_FILE * tfile_vfid_p)
 {
   assert (thread_p != NULL);
   assert (list_id_p != NULL);

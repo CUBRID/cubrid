@@ -55,7 +55,7 @@ namespace parallel_query
       int error = NO_ERROR;
 
       assert (list_id != nullptr);
-      assert (list_id->tfile_vfid == nullptr);	/* a partition list borrows a worker tfile: no membuf, pages by VPID */
+      assert (list_id->tfile_vfid == nullptr);	/* a partition list has no membuf: its pages are fixed by VPID */
 
       vpid = list_id->first_vpid;
       while (!VPID_ISNULL (&vpid) && !task_manager.has_error ())
@@ -147,8 +147,8 @@ namespace parallel_query
 	    }
 	  else
 	    {
-	      /* a partition list borrows the worker tfiles and has no sectors of its own: this thread pushes its pages
-	       * as the tasks take them; one queue per input, as push_last closes it */
+	      /* a partition list has no sectors of its own: this thread pushes its pages as the tasks take them; one queue
+	       * per input, as push_last closes it */
 	      thread_safe_queue<VPID> vpid_queue (task_cnt * 2);
 
 	      for (task_index = 0; task_index < task_cnt; task_index++)

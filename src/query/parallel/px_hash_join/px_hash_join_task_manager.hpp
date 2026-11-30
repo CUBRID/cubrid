@@ -22,7 +22,8 @@
 
 #pragma once
 
-#include "query_hash_join_split.hpp"	/* HASHJOIN_INPUT_SPLIT_INFO, HASHJOIN_SHARED_SPLIT_INFO, ... */
+#include "query_hash_join.h"
+#include "query_hash_join_split.hpp"	/* HASHJOIN_SPLIT_STAGING_BUFFER, HASHJOIN_SPLIT_WRITER */
 
 #include "px_hash_join_spawn_manager.hpp"	/* parallel_query::hash_join::spawn_manager */
 #include "px_task_manager.hpp"
@@ -107,23 +108,23 @@ namespace parallel_query
 	HASHJOIN_SHARED_SPLIT_INFO *m_shared_info;
 	HASHJOIN_SPLIT_STAGING_BUFFER *m_staging_buffer;
 
-	/* the pages of the input: the sectors of its temporary file, shared by the tasks; *page is nullptr at the end, and
-	 * a failed fetch returns its error */
+	/* Gets the next page of the input from the sectors of its temporary file, which the tasks share. *page is
+	 * nullptr at the end, and a failed fetch returns its error. */
 	virtual int get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile);
-	/* the partition of a tuple: by its join column values, read into temp_key, whose hash key is stored in the
-	 * tuple; a tuple with a NULL join column is skipped unless the join NULL-fills one side */
+	/* Gets the partition of a tuple by its join column values, read into temp_key, and stores their hash key in the
+	 * tuple. A tuple with a NULL join column is skipped unless the join NULL-fills one side. */
 	virtual int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key,
 				 UINT32 *part_id, bool *is_skipped);
-	/* the tuple of a page with overflow pages: assembled from them, as the overflow pages of the input are freed with
-	 * it after the split */
+	/* Assembles the tuple of a page with overflow pages, since the overflow pages of the input are freed with the
+	 * input after the split. */
 	virtual int get_overflow_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QMGR_TEMP_FILE *tfile,
 					QFILE_TUPLE_RECORD *tuple_record, QFILE_TUPLE_RECORD *overflow_record);
-	/* a tuple goes to its partition list whole */
-	virtual int add_tuple (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, UINT32 part_id,
-			       QFILE_TUPLE_RECORD *tuple_record, PAGE_PTR page);
-	/* a page of the input is released only: it is of the temporary file of the input */
-	virtual void release_page (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, PAGE_PTR &page,
-				   QMGR_TEMP_FILE *tfile);
+	/* Adds the whole tuple to its partition list. */
+	virtual int add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record,
+			       UINT32 part_id, HASHJOIN_SPLIT_WRITER *split_writer);
+	/* Releases a page of the input, which stays in the temporary file of the input. */
+	virtual void release_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE *tfile,
+				   HASHJOIN_SPLIT_WRITER *split_writer);
     };
 
     /*
@@ -141,22 +142,23 @@ namespace parallel_query
 	HASHJOIN_CONTEXT *m_context;	/* the partition whose lists are split again */
 	thread_safe_queue<VPID> *m_vpid_queue;
 
-	/* the pages of the input: pushed by the main thread (produce_vpids), as a partition list borrows a worker tfile
-	 * and has no sectors of its own */
+	/* Gets the next page that the main thread pushes (produce_vpids), since a partition list has no sectors of its
+	 * own. */
 	int get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile) override;
-	/* the partition of a tuple: by the hash key stored in it at the first split */
+	/* Gets the partition of a tuple by the hash key stored in it at the first split. */
 	int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key,
 			 UINT32 *part_id, bool *is_skipped) override;
-	/* the first part of the tuple in the page, where its hash key is: its overflow pages are of a worker tfile, which
-	 * lives until the end of the join, so they are not read */
+	/* Leaves tuple_record on the first part of the tuple, where its hash key is. Its overflow pages are not read:
+	 * they are of a worker tfile, which lives until the end of the join. */
 	int get_overflow_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QMGR_TEMP_FILE *tfile,
 				QFILE_TUPLE_RECORD *tuple_record, QFILE_TUPLE_RECORD *overflow_record) override;
-	/* a tuple of a page with overflow pages refers to them as they are */
-	int add_tuple (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, UINT32 part_id,
-		       QFILE_TUPLE_RECORD *tuple_record, PAGE_PTR page) override;
-	/* a page of the input becomes the place of a new page of the split writer, as the input is not read again */
-	void release_page (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, PAGE_PTR &page,
-			   QMGR_TEMP_FILE *tfile) override;
+	/* Adds a tuple of a page with overflow pages by referring to them as they are. */
+	int add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record, UINT32 part_id,
+		       HASHJOIN_SPLIT_WRITER *split_writer) override;
+	/* Keeps a page of the input as the place of a new page of the split writer, since the input is not read
+	 * again. */
+	void release_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE *tfile,
+			   HASHJOIN_SPLIT_WRITER *split_writer) override;
     };
 
     /*

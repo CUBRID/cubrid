@@ -361,15 +361,15 @@ typedef struct hashjoin_context
   UINT32 level;
   /* Multiplier of the mixed hash key giving the position of a tuple within this context (HJOIN_HASH_TO_PARTITION):
    * 1 for the single context, the counts of hashed partitions of the splits it comes from multiplied. */
-  UINT32 divisor;
+  UINT32 hash_multiplier;
 
   /* Contexts this context hands its work to, owned by it: the partitions it is split into (hjoin_check_partition)
    * under HASHJOIN_STATUS_PARTITION and HASHJOIN_STATUS_PARALLEL, or the contexts of a parallel probe of the single
    * context under HASHJOIN_STATUS_PARALLEL_PROBE. The partitions of a partition are executed in its place
    * (exec_contexts of the manager). */
   struct hashjoin_context *child_contexts;
-  HASHJOIN_STATS *child_stats;	/* of the partitions of a partition; those of the single context are in stats_group */
   UINT32 child_cnt;
+  HASHJOIN_STATS *child_stats;	/* of the partitions of a partition; those of the single context are in stats_group */
 
   /* Pointer to a member of HASHJOIN_MANAGER. */
   HASHJOIN_STATS *stats;
@@ -435,18 +435,6 @@ typedef struct hashjoin_manager
   HASHJOIN_STATS_GROUP *stats_group;
   HJOIN_PREHASH *prehash;
 } HASHJOIN_MANAGER;
-
-/*
- * Macro Function Declarations
- */
-
-/* Hash key mixed for partitioning. The string hashes (ADD_TO_HASH, mht_2str_pseudo_key) clear the top 4 bits, so the
- * high bits of a raw key would put every string key into the first partitions. */
-#define HJOIN_HASH_MIX(hash_key) ((UINT32) ((UINT32) (hash_key) * 0x9E3779B1U))
-
-/* Partition of a mixed hash key, taken from its high bits. A hash table takes its slot from the low bits of the raw
- * key (mht_put_hls_internal), so partitioning by the low bits would leave each partition few distinct slots. */
-#define HJOIN_HASH_TO_PARTITION(mixed_key, part_cnt) ((UINT32) (((UINT64) (mixed_key) * (part_cnt)) >> 32))
 
 /*
  * Function Declarations

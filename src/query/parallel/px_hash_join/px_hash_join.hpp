@@ -22,7 +22,7 @@
 
 #pragma once
 
-#include "query_hash_join_split.hpp"	/* HASHJOIN_SPLIT_INFO, HASHJOIN_SHARED_SPLIT_INFO, ... */
+#include "query_hash_join.h"
 
 #include "thread_entry.hpp"		/* cubthread::entry */
 

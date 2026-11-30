@@ -171,7 +171,7 @@ namespace parallel_query
 	  if (tuple_cnt == 0)
 	    {
 	      /* empty page */
-	      release_page (thread_ref, &split_writer, page, tfile);
+	      release_page (thread_ref, &page, tfile, &split_writer);
 	      continue;
 	    }
 
@@ -233,7 +233,7 @@ namespace parallel_query
 		  continue;
 		}
 
-	      error = add_tuple (thread_ref, &split_writer, part_id, &tuple_record, page);
+	      error = add_tuple (thread_ref, page, &tuple_record, part_id, &split_writer);
 	      if (error != NO_ERROR)
 		{
 		  assert_release_error (er_errid () != NO_ERROR);
@@ -246,7 +246,7 @@ namespace parallel_query
 
 	  if (page != nullptr)
 	    {
-	      release_page (thread_ref, &split_writer, page, tfile);
+	      release_page (thread_ref, &page, tfile, &split_writer);
 	    }
 
 	  if (has_error)
@@ -258,7 +258,7 @@ namespace parallel_query
 
       if (page != nullptr)
 	{
-	  release_page (thread_ref, &split_writer, page, tfile);
+	  release_page (thread_ref, &page, tfile, &split_writer);
 	}
 
       assert (temp_key != nullptr);
@@ -330,17 +330,17 @@ namespace parallel_query
     }
 
     int
-    split_task::add_tuple (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, UINT32 part_id,
-			   QFILE_TUPLE_RECORD *tuple_record, PAGE_PTR page)
+    split_task::add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record, UINT32 part_id,
+			   HASHJOIN_SPLIT_WRITER *split_writer)
     {
       return hjoin_add_to_split_writer (&thread_ref, split_writer, part_id, tuple_record->tpl);
     }
 
     void
-    split_task::release_page (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, PAGE_PTR &page,
-			      QMGR_TEMP_FILE *tfile)
+    split_task::release_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE *tfile,
+			      HASHJOIN_SPLIT_WRITER *split_writer)
     {
-      qmgr_free_old_page_and_init (&thread_ref, page, tfile);
+      qmgr_free_old_page_and_init (&thread_ref, *page, tfile);
     }
 
     /*
@@ -367,7 +367,7 @@ namespace parallel_query
 
       *page = nullptr;
 
-      /* a partition list borrows a worker tfile: no membuf, its pages are fixed by VPID alone */
+      /* a partition list has no membuf: its pages are fixed by VPID alone */
       *tfile = nullptr;
 
       if (!m_vpid_queue->pop (vpid))
@@ -392,7 +392,7 @@ namespace parallel_query
 			       UINT32 *part_id, bool *is_skipped)
     {
       *is_skipped = false;
-      *part_id = hjoin_get_resplit_part_id (tuple_record, m_context->divisor, m_shared_info->part_cnt);
+      *part_id = hjoin_get_resplit_part_id (tuple_record, m_context->hash_multiplier, m_shared_info->part_cnt);
 
       return NO_ERROR;
     }
@@ -408,8 +408,8 @@ namespace parallel_query
     }
 
     int
-    resplit_task::add_tuple (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, UINT32 part_id,
-			     QFILE_TUPLE_RECORD *tuple_record, PAGE_PTR page)
+    resplit_task::add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record,
+			     UINT32 part_id, HASHJOIN_SPLIT_WRITER *split_writer)
     {
       if (QFILE_GET_OVERFLOW_PAGE_ID (page) != NULL_PAGEID)
 	{
@@ -420,13 +420,13 @@ namespace parallel_query
     }
 
     void
-    resplit_task::release_page (cubthread::entry &thread_ref, HASHJOIN_SPLIT_WRITER *split_writer, PAGE_PTR &page,
-				QMGR_TEMP_FILE *tfile)
+    resplit_task::release_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE *tfile,
+				HASHJOIN_SPLIT_WRITER *split_writer)
     {
       VPID vpid;
 
-      pgbuf_get_vpid (page, &vpid);
-      qmgr_free_old_page_and_init (&thread_ref, page, tfile);
+      pgbuf_get_vpid (*page, &vpid);
+      qmgr_free_old_page_and_init (&thread_ref, *page, tfile);
 
       /* its tuples are taken, and the main thread has read its next link before pushing it (produce_vpids) */
       hjoin_add_free_page_to_split_writer (split_writer, &vpid);

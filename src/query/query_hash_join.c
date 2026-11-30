@@ -34,7 +34,7 @@
 #include "px_worker_manager.hpp"	/* parallel_query::worker_manager */
 #include "qfile_tuple_layout.h"	/* qfile_slot_read_column_value, qfile_slot_get_column_data */
 #include "query_executor.h"	/* qexec_insert_tuple_into_list */
-#include "query_hash_join_constants.hpp"	/* PARTITION_FILL_FACTOR, HASHJOIN_PART_MAX_CNT, HASHJOIN_SPLIT_MAX_LEVEL */
+#include "query_hash_join_constants.hpp"	/* HASHJOIN_PART_MAX_CNT */
 #include "query_hash_join_split.hpp"	/* hjoin_get_split_part_id, HASHJOIN_SPLIT_WRITER, ... */
 #include "query_list.h"		/* JOIN_TYPE */
 #include "query_manager.h"	/* QMGR_TEMP_FILE */
@@ -47,6 +47,16 @@
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+/*
+ * Macro Definitions
+ */
+
+/* part of max_hash_list_scan_size a partition aims at, so that a partition sized by estimate still fits */
+#define PARTITION_FILL_FACTOR 0.8
+
+/* splits a context may come from: the single context is split, and a partition of it is split again */
+#define HASHJOIN_SPLIT_MAX_LEVEL 2
 
 /*
  * Function Declarations
@@ -76,7 +86,7 @@ static int hjoin_init_domain_info (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * m
 static HASHJOIN_STATUS hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager,
 					    HASHJOIN_CONTEXT * single_context);
 static int hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context);
-static UINT64 hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit, double fill_factor);
+static UINT64 hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit);
 static int hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 				    HASHJOIN_SPLIT_INFO * split_info);
 static int hjoin_split_context (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
@@ -100,7 +110,7 @@ static void hjoin_clear_worker_tfiles (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER
 
 /* Hash Join Split Info */
 static int hjoin_init_split_info (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
-				  UINT32 part_cnt, HASHJOIN_SPLIT_INFO * split_info);
+				  HASHJOIN_SPLIT_INFO * split_info);
 static void hjoin_clear_split_info (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager,
 				    HASHJOIN_SPLIT_INFO * split_info);
 
@@ -109,8 +119,7 @@ static int hjoin_init_context (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manag
 static void hjoin_clear_context (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context);
 static void hjoin_destroy_qlist (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context);
 static int hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
-				     UINT32 part_cnt, HASHJOIN_SPLIT_INFO * split_info,
-				     HASHJOIN_CONTEXT ** part_contexts);
+				     HASHJOIN_SPLIT_INFO * split_info, HASHJOIN_CONTEXT ** part_contexts);
 static void hjoin_clear_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * part_contexts, UINT32 part_cnt);
 static int hjoin_init_exec_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager);
 static void hjoin_clear_exec_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager);
@@ -835,7 +844,7 @@ hjoin_init_manager (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, XASL_NO
   context->after_join_pred = xasl->after_join_pred;
   context->val_descr = val_descr;
 
-  context->divisor = 1;		/* the mixed hash key itself */
+  context->hash_multiplier = 1;	/* the mixed hash key itself */
 
   assert (context->status == HASHJOIN_STATUS_NONE);
 
@@ -1340,11 +1349,12 @@ hjoin_single_context_max_tuples (UINT64 mem_limit)
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
- *   context(in/out): The single context or a partition; part_cnt is set to the number of partitions, or 0.
+ *   context(in/out): The single context or a partition; child_cnt is set to the number of partitions, or 0.
  *
- * Note: the optimizer prices the partitioned path with the same decision (the build side by join
- *	 type, the per-entry size, PARTITION_FILL_FACTOR) in qo_hjoin_cost () (query_planner.c).
- *	 Change both together.
+ * Note: qo_hjoin_cost () (query_planner.c) prices the partitioned path by a linear estimate: the build side by join
+ *	 type, its cardinality times the per-entry size against max_hash_list_scan_size * PARTITION_FILL_FACTOR. This
+ *	 function partitions only when the hash table hjoin_scan_init would build does not fit, and splits a partition
+ *	 again; the estimate does not follow either.
  */
 static int
 hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
@@ -1374,16 +1384,12 @@ hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASH
       return NO_ERROR;
     }
 
-  /* only the first split makes the partition of NULL join keys: the single context (level 0) has no partitions yet,
-   * and a partition split again (level 2) gets only the tuples with hash keys */
   if (context->level == 1)
     {
       HASHJOIN_CONTEXT *last_context = &manager->single_context.child_contexts[manager->single_context.child_cnt - 1];
 
-      /* In joins that NULL-fill one side,
-       * tuples with NULL in any join column are placed in the last partition of the single context.
-       * HASHJOIN_STATUS_FILL_NULL_VALUES is triggered for all tuples in that partition, so it is not split again.
-       */
+      /* a join that NULL-fills one side puts the tuples with a NULL join column in the last partition of the single
+       * context; it is not split again, as all its tuples are NULL-filled (HASHJOIN_STATUS_FILL_NULL_VALUES) */
       if (IS_NULL_FILL_JOIN_TYPE (manager->join_type) && context == last_context)
 	{
 	  return NO_ERROR;
@@ -1400,14 +1406,14 @@ hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASH
 
   build_list_id = context->build->list_id;
 
-  part_cnt = hjoin_calc_part_cnt (build_list_id, manager->mem_limit, PARTITION_FILL_FACTOR);
+  part_cnt = hjoin_calc_part_cnt (build_list_id, manager->mem_limit);
   if (part_cnt == 0)
     {
       return NO_ERROR;
     }
 
-  /* only the first split makes the partition of NULL join keys: a partition split again (level 1) has only the tuples
-   * with hash keys */
+  /* only the first split makes the partition of NULL join keys: the tuples of a partition split again all have hash
+   * keys */
   if (context->level == 0)
     {
       if (IS_NULL_FILL_JOIN_TYPE (manager->join_type))
@@ -1429,10 +1435,9 @@ hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASH
  *           limited by HASHJOIN_PART_MAX_CNT nor counting the partition of NULL join keys: the caller adds both.
  *   build_list_id(in): Build input.
  *   mem_limit(in): max_hash_list_scan_size.
- *   fill_factor(in): Part of max_hash_list_scan_size a partition aims at.
  */
 static UINT64
-hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit, double fill_factor)
+hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit)
 {
   UINT64 in_mem_size, hybrid_size;
 
@@ -1455,7 +1460,7 @@ hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit, double fil
     }
 
   /* as many partitions as its hash table needs, with room */
-  return CEIL_PTVDIV (hybrid_size, mem_limit * fill_factor);
+  return CEIL_PTVDIV (hybrid_size, mem_limit * PARTITION_FILL_FACTOR);
 }
 
 /*
@@ -1487,13 +1492,13 @@ hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HA
   part_cnt = context->child_cnt;
   assert (part_cnt > 1);
 
-  error = hjoin_init_split_info (thread_p, manager, context, part_cnt, split_info);
+  error = hjoin_init_split_info (thread_p, manager, context, split_info);
   if (error != NO_ERROR)
     {
       goto error_exit;
     }
 
-  error = hjoin_init_part_contexts (thread_p, manager, context, part_cnt, split_info, &contexts);
+  error = hjoin_init_part_contexts (thread_p, manager, context, split_info, &contexts);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -1776,7 +1781,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
 	    }
 
 	  /* a partition split again: by the hash key stored in the tuple at the first split */
-	  part_id = hjoin_get_resplit_part_id (&tuple_record, context->divisor, part_cnt);
+	  part_id = hjoin_get_resplit_part_id (&tuple_record, context->hash_multiplier, part_cnt);
 
 	  if (QFILE_GET_OVERFLOW_PAGE_ID (list_scan_id.curr_pgptr) != NULL_PAGEID)
 	    {
@@ -2347,22 +2352,24 @@ hjoin_clear_worker_tfiles (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
- *   context(in): Context whose inputs are split.
- *   part_cnt(in): Number of partitions.
+ *   context(in): Context whose inputs are split into child_cnt partitions.
  *   split_info(in/out): Split information.
  */
 static int
-hjoin_init_split_info (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context, UINT32 part_cnt,
+hjoin_init_split_info (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 		       HASHJOIN_SPLIT_INFO * split_info)
 {
   HASHJOIN_INPUT_SPLIT_INFO *input;
+  UINT32 part_cnt;
   int side;
 
   assert (thread_p != NULL);
   assert (manager != NULL);
   assert (context != NULL);
-  assert (part_cnt > 1);
   assert (split_info != NULL);
+
+  part_cnt = context->child_cnt;
+  assert (part_cnt > 1);
 
   /* Prevent faults when hjoin_clear_split_info is called */
   memset (split_info, 0, sizeof (HASHJOIN_SPLIT_INFO));
@@ -2693,14 +2700,14 @@ hjoin_destroy_qlist (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context)
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
- *   context(in): Context whose inputs are split; the single context, or a context that is split again.
- *   part_cnt(in): Number of partitions.
+ *   context(in): Context whose inputs are split into child_cnt partitions; the single context, or a context that is
+ *                split again.
  *   split_info(in/out): Made by hjoin_init_split_info; it refers to the partition lists of each input, for the split.
  *   part_contexts(out): Contexts of the partitions; each owns its partition lists (hjoin_clear_part_contexts).
  */
 static int
 hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
-			  UINT32 part_cnt, HASHJOIN_SPLIT_INFO * split_info, HASHJOIN_CONTEXT ** part_contexts)
+			  HASHJOIN_SPLIT_INFO * split_info, HASHJOIN_CONTEXT ** part_contexts)
 {
   HASHJOIN_INPUT_SPLIT_INFO *input;
   HASHJOIN_FETCH_INFO *fetch_info, *part_fetch_info;
@@ -2708,7 +2715,7 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
 
   HASHJOIN_CONTEXT *contexts = NULL, *current_context;
 
-  UINT32 hash_part_cnt, part_index;
+  UINT32 part_cnt, hash_part_cnt, part_index;
   int side;
 
   int error = NO_ERROR;
@@ -2718,9 +2725,11 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
   assert (context != NULL);
   assert (context->outer.list_id != NULL);
   assert (context->inner.list_id != NULL);
-  assert (part_cnt > 1);
   assert (split_info != NULL);
   assert (part_contexts != NULL);
+
+  part_cnt = context->child_cnt;
+  assert (part_cnt > 1);
 
   /* the partition of NULL join keys, last among the partitions of the single context, takes no hash value */
   hash_part_cnt = part_cnt - ((context->level == 0 && IS_NULL_FILL_JOIN_TYPE (manager->join_type)) ? 1 : 0);
@@ -2742,11 +2751,8 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
 	{
 	  input = (side == 0) ? &split_info->outer : &split_info->inner;
 
-	  /* context */
 	  fetch_info = (side == 0) ? &context->outer : &context->inner;
 	  list_id = fetch_info->list_id;
-
-	  /* current_context */
 	  part_fetch_info = (side == 0) ? &current_context->outer : &current_context->inner;
 
 	  part_list_id =
@@ -2771,7 +2777,7 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
       current_context->val_descr = context->val_descr;
 
       current_context->level = context->level + 1;
-      current_context->divisor = context->divisor * hash_part_cnt;
+      current_context->hash_multiplier = context->hash_multiplier * hash_part_cnt;
     }
 
   *part_contexts = contexts;

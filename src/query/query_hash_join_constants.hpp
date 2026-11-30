@@ -26,15 +26,9 @@
 #include "memory_alloc.h"	/* DB_ALIGN, MAX_ALIGNMENT */
 #include "storage_common.h"	/* DB_PAGESIZE */
 
-/* part of max_hash_list_scan_size a partition aims at, so that a partition sized by estimate still fits */
-#define PARTITION_FILL_FACTOR 0.8
-
 /* most partitions of a split, the partition of NULL join keys included; a larger partition is split again before
  * the join (hjoin_resplit_partitions) */
 #define HASHJOIN_PART_MAX_CNT 1024
-
-/* splits a context may come from: the single context is split, and a partition of it is split again */
-#define HASHJOIN_SPLIT_MAX_LEVEL 2
 
 /* landing buffer of a split writer, shared by all partitions, so its size does not grow with the partition count */
 #define HASHJOIN_SPLIT_LANDING_BUFFER_SIZE (64 * DB_PAGESIZE)
