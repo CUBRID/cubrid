@@ -30,6 +30,7 @@
 #include "storage_common.h"	/* RECDES */
 #include "log_compress.h"	/* LOG_ZIP */
 #include "log_lsa.hpp"		/* LOG_LSA */
+#include "dbtype_def.h"		/* DB_MAX_IDENTIFIER_LENGTH */
 
 /* Record buffers of one worker. Replication items collect until one flush, so their records must remain
  * allocated together. A record larger than one page temporarily replaces its pool slot allocation. */
@@ -85,6 +86,15 @@ struct la_apply_worker_context
    * that transaction commits or rolls back. When the server rolls the transaction back on its own, these are the
    * tasks whose changes were lost with it. */
   int tran_applied_tasks;
+  /* the class of the rows applied last in the open slave transaction: consecutive rows of one class reuse it instead
+   * of finding the class and reading its partitioning and indexes for every row. The class lock taken by the first
+   * lookup stays held until the transaction ends, so the entry is dropped when it commits or rolls back, and before
+   * a statement (DDL) is applied (la_worker_forget_class). */
+  struct db_object *cached_class_mop;
+  char cached_class_name[DB_MAX_IDENTIFIER_LENGTH];
+  bool cached_class_info_valid;	/* cached_pruning_type and cached_has_index hold for cached_class_mop */
+  int cached_pruning_type;
+  bool cached_has_index;
 };
 
 extern int la_worker_context_init (LA_APPLY_WORKER_CONTEXT *context, int db_page_size, int recdes_pool_size);

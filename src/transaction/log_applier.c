@@ -879,6 +879,8 @@ static void la_request_shutdown (int error);
 static void la_stat_note_class (LA_STATS * stats, const char *class_name);
 static const char *la_worker_task_class (void);
 static void la_wall_time_from_monotonic (UINT64 monotonic_ns, struct timeval *tv);
+static MOP la_worker_find_class (LA_APPLY_WORKER_CONTEXT * context, const char *class_name);
+static void la_worker_forget_class (LA_APPLY_WORKER_CONTEXT * context);
 static void la_worker_apply_task (LA_APPLY_WORKER_CONTEXT * context, LA_TASK * task, int trace_level,
 				  unsigned long long *worker_applied_item_count, LA_RESULT * result);
 static void la_worker_run_task (LA_APPLY_WORKER_CONTEXT * context, LA_TASK * task, int trace_level,
@@ -1182,6 +1184,58 @@ la_wall_time_from_monotonic (UINT64 monotonic_ns, struct timeval *tv)
 }
 
 /*
+ * la_worker_find_class() - find the class of a row, reusing the class of the previous row of the transaction
+ *   return: the class, or NULL with the error of db_find_class
+ *   context(in/out): the worker's apply context; NULL looks the class up every time
+ *   class_name(in): class of the row
+ */
+static MOP
+la_worker_find_class (LA_APPLY_WORKER_CONTEXT * context, const char *class_name)
+{
+  MOP class_mop;
+  size_t len;
+
+  if (context != NULL && context->cached_class_mop != NULL && strcmp (context->cached_class_name, class_name) == 0)
+    {
+      return context->cached_class_mop;
+    }
+
+  class_mop = db_find_class (class_name);
+  if (context == NULL)
+    {
+      return class_mop;
+    }
+
+  la_worker_forget_class (context);
+  if (class_mop != NULL)
+    {
+      len = strnlen (class_name, sizeof (context->cached_class_name) - 1);
+      memcpy (context->cached_class_name, class_name, len);
+      context->cached_class_name[len] = '\0';
+      context->cached_class_mop = class_mop;
+    }
+
+  return class_mop;
+}
+
+/*
+ * la_worker_forget_class() - drop the class kept by la_worker_find_class
+ *   context(in/out): the worker's apply context, or NULL
+ */
+static void
+la_worker_forget_class (LA_APPLY_WORKER_CONTEXT * context)
+{
+  if (context == NULL)
+    {
+      return;
+    }
+
+  context->cached_class_mop = NULL;
+  context->cached_class_name[0] = '\0';
+  context->cached_class_info_valid = false;
+}
+
+/*
  * la_worker_run_task() - apply one task on the calling worker and fill its result
  *   context(in/out): the worker's apply context
  *   task(in): transaction to apply
@@ -1405,6 +1459,7 @@ la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count, unsig
       return error;
     }
 
+  la_worker_forget_class (context);
   context->batch_has_rows = false;
   context->batch_range_count = 0;
   LSA_SET_NULL (&context->batch_run_last);
@@ -1424,6 +1479,7 @@ la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count, unsig
 static void
 la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
 {
+  la_worker_forget_class (context);
   context->batch_has_rows = false;
   context->batch_range_count = 0;
   LSA_SET_NULL (&context->batch_run_last);
@@ -8543,7 +8599,7 @@ la_flush_repl_items (bool immediate, LA_STATS * stats, const OID * marker_class_
  *    recdes(in): record to be inserted
  */
 static int
-la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
+la_repl_add_object (LA_APPLY_WORKER_CONTEXT * context, MOP classop, LA_ITEM * item, RECDES * recdes)
 {
   int error = NO_ERROR;
   int au_save;
@@ -8559,20 +8615,39 @@ la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
 
   AU_SAVE_AND_DISABLE (au_save);
 
-  error = au_fetch_class (classop, &class_, AU_FETCH_READ, AU_SELECT);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
   /* replication rows go to the WS_REPL_OBJ list, not to dirty MOPs, so no object needs flushing here */
 
-  if (item->item_type != RVREPL_DATA_DELETE)
+  if (context != NULL && context->cached_class_info_valid && context->cached_class_mop == classop)
     {
-      error = sm_partitioned_class_type (classop, &pruning_type, NULL, NULL);
+      /* a previous row of this transaction read the same class (la_worker_find_class) */
+      pruning_type = context->cached_pruning_type;
+      has_index = context->cached_has_index;
+    }
+  else
+    {
+      error = au_fetch_class (classop, &class_, AU_FETCH_READ, AU_SELECT);
       if (error != NO_ERROR)
 	{
 	  goto end;
+	}
+
+      has_index = classobj_class_has_indexes (class_);
+
+      if (item->item_type != RVREPL_DATA_DELETE)
+	{
+	  error = sm_partitioned_class_type (classop, &pruning_type, NULL, NULL);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+
+	  /* kept only once the partitioning is known; a delete does not read it */
+	  if (context != NULL && context->cached_class_mop == classop)
+	    {
+	      context->cached_pruning_type = pruning_type;
+	      context->cached_has_index = has_index;
+	      context->cached_class_info_valid = true;
+	    }
 	}
     }
 
@@ -8598,8 +8673,6 @@ la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
     default:
       assert (false);
     }
-
-  has_index = classobj_class_has_indexes (class_);
 
   error =
     __gv_loc_repl.ws_add_to_repl_obj_list (class_oid, item->packed_key_value, item->packed_key_value_length, recdes,
@@ -8679,7 +8752,7 @@ la_apply_delete_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
   int error = NO_ERROR;
 
   /* find out class object by class name */
-  class_obj = db_find_class (item->class_name);
+  class_obj = la_worker_find_class (context, item->class_name);
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -8695,7 +8768,7 @@ la_apply_delete_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
 	}
     }
 
-  error = la_repl_add_object (class_obj, item, NULL);
+  error = la_repl_add_object (context, class_obj, item, NULL);
 
 end:
   if (error != NO_ERROR)
@@ -8858,7 +8931,7 @@ la_apply_update_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
       goto end;
     }
 
-  class_obj = db_find_class (item->class_name);
+  class_obj = la_worker_find_class (context, item->class_name);
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -8885,7 +8958,7 @@ la_apply_update_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
 	}
     }
 
-  error = la_repl_add_object (class_obj, item, recdes);
+  error = la_repl_add_object (context, class_obj, item, recdes);
 
 end:
   if (error != NO_ERROR)
@@ -9054,7 +9127,7 @@ la_apply_oos_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA
   bool rebuild_oos = apply->need_oos_rebuild;
   OID oos_head_oid = OID_INITIALIZER;	/* master's chunk_index=0 OID — sql.log cache key */
 
-  class_obj = db_find_class (item->class_name);
+  class_obj = la_worker_find_class (context, item->class_name);
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -9152,7 +9225,7 @@ la_apply_oos_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA
 	}
     }
 
-  error = la_repl_add_object (class_obj, item, recdes);
+  error = la_repl_add_object (context, class_obj, item, recdes);
 
 end:
   /* Cleared only when the value was rebuilt and buffered: a retry of this item after a failure must rebuild it
@@ -9223,7 +9296,7 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats)
       goto end;
     }
 
-  error = la_repl_add_object (class_obj, item, NULL);
+  error = la_repl_add_object (NULL, class_obj, item, NULL);
 
 end:
   if (error != NO_ERROR)
@@ -9271,7 +9344,7 @@ la_apply_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
   bool is_mvcc_class;
 
 
-  class_obj = db_find_class (item->class_name);
+  class_obj = la_worker_find_class (context, item->class_name);
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -9339,7 +9412,7 @@ la_apply_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
 	}
     }
 
-  error = la_repl_add_object (class_obj, item, recdes);
+  error = la_repl_add_object (context, class_obj, item, recdes);
 
 end:
   if (error != NO_ERROR)
@@ -9895,6 +9968,8 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 	    }
 	  else if (item->log_type == LOG_REPLICATION_STATEMENT)
 	    {
+	      /* a statement may change or drop the class kept for the rows */
+	      la_worker_forget_class (context);
 	      error = la_apply_statement_log (item, stats);
 	    }
 	  else
@@ -9936,6 +10011,9 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 
 	      er_log_debug (ARG_FILE_LINE, "Internal system failure: [%s,%.255s%s] %s", item->class_name, pk_string,
 			    pk_ellipsis, db_error_string (1));
+
+	      /* the server may have ended the slave transaction that held the lock on the kept class */
+	      la_worker_forget_class (context);
 
 	      /* Surface a per-item apply failure (e.g. a unique-key violation) in the [WSET] stream with the
 	       * error code and the class/key it hit, so slave-side conflicts are visible alongside the
