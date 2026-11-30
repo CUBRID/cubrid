@@ -7365,6 +7365,9 @@ struct pt_cte_null_reader
 /* the readers noted while parser_generate_xasl generates a statement */
 static PT_CTE_NULL_READER *pt_Cte_null_readers = NULL;
 
+/* parser_generate_xasl () is generating: a call made meanwhile is one for a query of the same statement */
+static bool pt_Generating_xasl = false;
+
 /* note regu (and its value list slot) when it reads column pos of a CTE the recursive part is generating, a column
  * the non-recursive part writes NULL-typed (pt_type_cte_null_readers types it later) */
 static void
@@ -29755,13 +29758,20 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
   bool is_system_generated_stmt;
   PT_COLLECTED_CLASS_OIDS outer;
   bool class_oids_failed = false;
+  bool nested = pt_Generating_xasl;
 
   assert (parser != NULL && node != NULL);
 
   next = node->next;
   node->next = NULL;
   parser->dbval_cnt = 0;
-  parser->flag.limit_guess_priced = 0;
+  if (!nested)
+    {
+      /* a call made while another generates (a subquery pt_to_regu_variable () finds no XASL of) keeps the mark the
+       * queries planned before it left for the statement that holds them (CBRD-28454) */
+      parser->flag.limit_guess_priced = 0;
+    }
+  pt_Generating_xasl = true;
 
   is_system_generated_stmt = node->flag.is_system_generated_stmt;
 
@@ -29776,6 +29786,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
    * and propagate the error messages */
   if (parser->flag.abort || node == NULL)
     {
+      pt_Generating_xasl = nested;
       return NULL;
     }
 
@@ -29922,6 +29933,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
     }
 
   pt_pop_collected_class_oids (&outer);
+  pt_Generating_xasl = nested;
   if (class_oids_failed)
     {
       return NULL;
