@@ -152,6 +152,12 @@ namespace stmt_cache
       {
 	return;
       }
+    /* an SQL-level EXECUTE runs the statement the server session holds under its name, which no class lock or schema
+     * version tracks */
+    if (session->statements[0]->node_type == PT_EXECUTE_PREPARE)
+      {
+	return;
+      }
     (void) parser_walk_tree (parser, session->statements[0], find_unkept, &unkept, NULL, NULL);
     if (unkept)
       {
