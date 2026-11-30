@@ -826,15 +826,12 @@ internal_lob_read (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, 
 int
 internal_lob_read_skip (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, DB_BIGINT count)
 {
-  /* A chunk never spans more than a page, so this drains one per oos_read_pull () and fixes the page
-   * once.  Smaller re-fixes the same page to finish a chunk; larger only costs server worker stack. */
-  char skip_buffer[IO_MAX_PAGE_SIZE];
-
+  /* walks the chunk headers before the offset without copying their payload; the chain has no offset index */
   while (count > 0)
     {
       int skipped = 0;
-      int skip_size = (count > (DB_BIGINT) sizeof (skip_buffer)) ? (int) sizeof (skip_buffer) : (int) count;
-      int err = internal_lob_read_pull (thread_p, reader, oos_buffer (skip_buffer, (std::size_t) skip_size), skipped);
+      int skip_size = (count > (DB_BIGINT) INT_MAX) ? INT_MAX : (int) count;
+      int err = internal_lob_read_pull (thread_p, reader, oos_buffer (NULL, (std::size_t) skip_size), skipped);
 
       if (err != NO_ERROR)
 	{
@@ -941,8 +938,10 @@ internal_lob_read_pull (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, oos
 	  request_size = (int) remaining_total;
 	}
 
+      /* a dest with no buffer skips (oos_read_pull ()) */
       err = oos_read_pull (thread_p, reader.oos_reader,
-			   dest.subspan ((std::size_t) nread, (std::size_t) request_size), pulled);
+			   dest.data () == NULL ? oos_buffer (NULL, (std::size_t) request_size)
+			   : dest.subspan ((std::size_t) nread, (std::size_t) request_size), pulled);
       /* A value deleted before the open can be reclaimed while it is read: a chunk is gone, taken by another value,
        * or the chain ends early.  Report that as the vanished value it is. */
       if (err == ER_SP_UNKNOWN_SLOTID || err == ER_HEAP_OOS_CORRUPTED_RECORD || (err == NO_ERROR && pulled <= 0))

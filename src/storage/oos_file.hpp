@@ -319,6 +319,7 @@ extern INT64 oos_get_length (THREAD_ENTRY *thread_p, const OID &oid);
 
 /* Forward-only streaming reader over an OOS chunk chain: open with oos_read_open on the chain reference, then call
  * oos_read_pull until nread == 0.  Memory stays bounded and the chain is walked once, unlike repeated oos_read.
+ * A dest with no buffer (data () NULL) skips dest.size () bytes without copying them.
  * A head chunk that does not carry the reference's identity stamp, or a chunk whose slot another chain took while
  * the walk was on its way, fails with ER_HEAP_OOS_CORRUPTED_RECORD. */
 struct oos_reader

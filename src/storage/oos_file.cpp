@@ -3428,9 +3428,12 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
   /* [리뷰] head OID는 CLOB/BLOB 값에서 위조될 수 있다고 보고 페이지를 검증한다.
    * 없어졌거나 다른 체인 것이 된 청크는 oos_chain_read_chunk처럼 ER_HEAP_OOS_CORRUPTED_RECORD다. */
   cubbase::byte_span_writer writer (dest);
+  /* dest without a buffer skips: the chunks are walked and checked as a read does, their payload is not copied */
+  const bool skip = dest.data () == NULL;
+  std::size_t skipped = 0;
 
   nread = 0;
-  while (!writer.full () && !OID_ISNULL (&reader.current))
+  while ((skip ? skipped < dest.size () : !writer.full ()) && !OID_ISNULL (&reader.current))
     {
       const PGSLOTID slotid = reader.current.slotid;
       /* A chunk slot may be freed and reused by another chain between pulls (a stale locator read while vacuum
@@ -3517,9 +3520,14 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
 	/* Equal only for the terminal header-only chunk of an empty value (payload_len == 0). */
 	assert (reader.chunk_consumed <= payload_len);
 	const std::size_t avail = static_cast<std::size_t> (payload_len - reader.chunk_consumed);
-	const std::size_t to_copy = (avail < writer.remaining ()) ? avail : writer.remaining ();
+	const std::size_t room = skip ? dest.size () - skipped : writer.remaining ();
+	const std::size_t to_copy = (avail < room) ? avail : room;
 
-	if (!writer.append (oos_recdes.data + OOS_RECORD_HEADER_SIZE + reader.chunk_consumed, to_copy))
+	if (skip)
+	  {
+	    skipped += to_copy;
+	  }
+	else if (!writer.append (oos_recdes.data + OOS_RECORD_HEADER_SIZE + reader.chunk_consumed, to_copy))
 	  {
 	    oos_error ("oos_read_pull: append overflow (to_copy=%zu, remaining=%zu)", to_copy, writer.remaining ());
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -3550,7 +3558,7 @@ oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int 
 	}
     }
 
-  nread = static_cast<int> (writer.written ());
+  nread = static_cast<int> (skip ? skipped : writer.written ());
   return NO_ERROR;
 }
 
