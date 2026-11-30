@@ -18387,9 +18387,10 @@ pt_print_merge (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_nulstring (parser, q, " using ");
   /* The text may be parsed again, by a remote server or as a trigger action. There a derived table names
    * its columns by these aliases, so the aliases are printed. pt_print_select () does the same for a
-   * derived table in FROM. */
+   * derived table in FROM. The clause can be NULL, as in a MERGE refused by the semantic check and printed
+   * for its error message, e.g. a MERGE into a derived table. */
   save_custom = parser->custom_print;
-  if (PT_SPEC_IS_DERIVED (p->info.merge.using_clause))
+  if (p->info.merge.using_clause != NULL && PT_SPEC_IS_DERIVED (p->info.merge.using_clause))
     {
       parser->custom_print |= PT_PRINT_ALIAS;
     }
