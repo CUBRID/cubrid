@@ -372,6 +372,7 @@ static int disk_vhdr_check_vol_names_size (const DISK_VOLUME_HEADER * vhdr, cons
 static int disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname);
 static int disk_vhdr_set_next_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *next_vol_fullname);
 static int disk_vhdr_set_vol_remarks (DISK_VOLUME_HEADER * vhdr, const char *vol_remarks);
+static int disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int trim_size);
 
 static bool disk_cache_load_all_volumes (THREAD_ENTRY * thread_p);
 static bool disk_cache_load_volume (THREAD_ENTRY * thread_p, INT16 volid, void *ignore);
@@ -5447,6 +5448,31 @@ disk_vhdr_check_vol_names_size (const DISK_VOLUME_HEADER * vhdr, const char *vol
 }
 
 /*
+ * disk_vhdr_trim_vol_remarks () - trim the end of the remarks so that a longer volume name fits in the header page
+ *
+ * return: the new remarks length
+ * vhdr(in/out): volume header
+ * remarks_length(in): current remarks length
+ * trim_size(in): number of bytes to cut from the end of the remarks
+ *
+ * Note: The trimmed part is not logged, so it cannot be restored. Record the trimming in the error log, as nothing
+ *       else tells the user that the remarks were cut.
+ */
+static int
+disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int trim_size)
+{
+  int new_length = remarks_length - trim_size;
+
+  assert (trim_size > 0 && new_length >= 0);
+
+  disk_vhdr_get_vol_remarks (vhdr)[new_length] = '\0';
+  _er_log_debug (ARG_FILE_LINE, "the remarks of volume %d were trimmed from %d to %d bytes to fit a longer volume name "
+		 "in the header page\n", vhdr->volid, remarks_length, new_length);
+
+  return new_length;
+}
+
+/*
  * disk_vhdr_set_vol_fullname () -
  *   return: NO_ERROR
  *   vhdr(in):
@@ -5480,8 +5506,7 @@ disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname)
   trim_size = vhdr->offset_to_vol_remarks + remarks_length + 1 + length_diff - DISK_VHDR_VAR_FIELDS_SIZE;
   if (trim_size > 0)
     {
-      remarks_length -= trim_size;
-      disk_vhdr_get_vol_remarks (vhdr)[remarks_length] = '\0';
+      remarks_length = disk_vhdr_trim_vol_remarks (vhdr, remarks_length, trim_size);
     }
 
   length_to_move = next_vol_fullname_size + remarks_length + 1;
@@ -5545,8 +5570,7 @@ disk_vhdr_set_next_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *next_vol
   trim_size = vhdr->offset_to_vol_remarks + remarks_length + 1 + length_diff - DISK_VHDR_VAR_FIELDS_SIZE;
   if (trim_size > 0)
     {
-      remarks_length -= trim_size;
-      disk_vhdr_get_vol_remarks (vhdr)[remarks_length] = '\0';
+      remarks_length = disk_vhdr_trim_vol_remarks (vhdr, remarks_length, trim_size);
     }
 
   length_to_move = remarks_length + 1;
