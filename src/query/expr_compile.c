@@ -5515,21 +5515,20 @@ expr_cell_once_value (const EXPR_BUILD_CTX * bctx, int c, signed char *memo)
     }
   for (j = 0; j < bctx->n_steps; j++)
     {
-      if ((intptr_t) bctx->steps[j].out_cell == c && bctx->steps[j].alias_of < 0)
+      /* the check of a lazy NVL publishes the non-NULL left operand into the cell of the NVL step, which it is
+       * inserted before: the NVL step owns the cell, and its value is the check's too */
+      if ((intptr_t) bctx->steps[j].out_cell == c && bctx->steps[j].alias_of < 0
+	  && bctx->steps[j].kernel_id != EXPR_KID_jump_notnull_nvl)
 	{
 	  step = &bctx->steps[j];
 	  break;
 	}
     }
-  if (step == NULL)
-    {
-      once = false;
-    }
-  else if (step->kernel_id == EXPR_KID_generic)
+  if (step != NULL && step->kernel_id == EXPR_KID_generic)
     {
       once = (step->out != NULL);
     }
-  else
+  else if (step != NULL)
     {
       switch (step->kernel_id)
 	{
@@ -5582,7 +5581,8 @@ expr_cell_once_value (const EXPR_BUILD_CTX * bctx, int c, signed char *memo)
  * "col LIKE CONCAT (NULLIF (?, ''), '%')" reaching the CONCAT as CAST (NULLIF (...) AS CHAR)).  The kernel still runs
  * on every row -- it keeps its place and its slot, which the filter may share -- but computes the same value from the
  * same arguments, so the generic step over it may keep its value for the execution as the interpreter keeps the node
- * (FETCH_ALL_CONST).  The producer is the step that owns the cell, not a check that names it (alias_of). */
+ * (FETCH_ALL_CONST).  The producer is the step that owns the cell, not a check that names it (alias_of) or
+ * publishes into it ahead of it (the check of a lazy NVL). */
 static bool
 expr_generic_operand_fixed (const EXPR_BUILD_CTX * bctx, int c)
 {
