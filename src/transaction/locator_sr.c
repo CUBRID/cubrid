@@ -10722,6 +10722,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   int pk_btid_index = -1;
   DB_VALUE *new_key = NULL, *old_key = NULL;
   DB_VALUE *repl_old_key = NULL;
+  bool free_old_key = false;	/* repl_old_key was allocated with pr_make_ext_value () */
   DB_VALUE new_dbvalue, old_dbvalue;
   bool new_isnull, old_isnull;
   const PR_TYPE *pr_type;
@@ -11220,6 +11221,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       if (pk_btid_index == i && repl_old_key == NULL)
 	{
 	  repl_old_key = pr_make_ext_value ();
+	  free_old_key = (repl_old_key != NULL);
 	  pr_clone_value (old_key, repl_old_key);
 	}
 
@@ -11238,8 +11240,6 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   if (pk_btid_index != -1)
     {
       assert (repl_info != NULL);
-
-      bool free_old_key = false;
 
       if (repl_old_key == NULL)
 	{
@@ -11270,10 +11270,6 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	       */
 	      repl_old_key->data.midxkey.domain = key_domain;
 	    }
-	}
-      else
-	{
-	  free_old_key = true;
 	}
 
       /* insert oos replication log */
@@ -11320,6 +11316,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	{
 	  pr_free_ext_value (repl_old_key);
 	  repl_old_key = NULL;
+	  free_old_key = false;
 	}
       else if (repl_old_key == &old_dbvalue)
 	{
@@ -11369,9 +11366,15 @@ error:
       old_key = NULL;
     }
 
-  if (repl_old_key != NULL)
+  /* repl_old_key was allocated here only when free_old_key is set; otherwise it points at old_dbvalue or into
+   * old_attrinfo, which are released like on the normal path */
+  if (free_old_key)
     {
       pr_free_ext_value (repl_old_key);
+    }
+  else if (repl_old_key == &old_dbvalue)
+    {
+      pr_clear_value (&old_dbvalue);
     }
 
   /* Deallocate any index_list .. if any */
