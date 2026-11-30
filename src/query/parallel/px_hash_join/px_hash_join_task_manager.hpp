@@ -106,15 +106,14 @@ namespace parallel_query
 	HASHJOIN_INPUT_SPLIT_INFO *m_split_info;
 	HASHJOIN_SHARED_SPLIT_INFO *m_shared_info;
 	HASHJOIN_SPLIT_STAGING_BUFFER *m_staging_buffer;
-	HASH_SCAN_KEY *m_temp_key;	/* space for reading join column values, while execute runs */
 
 	/* the pages of the input: the sectors of its temporary file, shared by the tasks; *page is nullptr at the end, and
 	 * a failed fetch returns its error */
 	virtual int get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile);
-	/* the partition of a tuple: by its join column values, whose hash key is stored in the tuple; a tuple with a
-	 * NULL join column is skipped unless the join NULL-fills one side */
-	virtual int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, UINT32 *part_id,
-				 bool *is_skipped);
+	/* the partition of a tuple: by its join column values, read into temp_key, whose hash key is stored in the
+	 * tuple; a tuple with a NULL join column is skipped unless the join NULL-fills one side */
+	virtual int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key,
+				 UINT32 *part_id, bool *is_skipped);
 	/* the tuple of a page with overflow pages: assembled from them, as the overflow pages of the input are freed with
 	 * it after the split */
 	virtual int get_overflow_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QMGR_TEMP_FILE *tfile,
@@ -146,8 +145,8 @@ namespace parallel_query
 	 * and has no sectors of its own */
 	int get_next_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE **tfile) override;
 	/* the partition of a tuple: by the hash key stored in it at the first split */
-	int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, UINT32 *part_id,
-			 bool *is_skipped) override;
+	int get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key,
+			 UINT32 *part_id, bool *is_skipped) override;
 	/* the first part of the tuple in the page, where its hash key is: its overflow pages are of a worker tfile, which
 	 * lives until the end of the join, so they are not read */
 	int get_overflow_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QMGR_TEMP_FILE *tfile,

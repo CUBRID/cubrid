@@ -1767,72 +1767,62 @@ qfile_add_tuple_to_staged_page (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
   /* list descriptor: count the tuple; a backward list also gets the previous tuple length in the tuple header */
   qfile_add_tuple_to_list_id (list_id_p, staged_page + list_id_p->last_offset, tuple_length, tuple_page_size);
 
-  /* overflow: none if the whole tuple fits in the page */
-  if (tuple_page_size == tuple_length)
-    {
-      /* the next link of the last page is NULL between calls: it is set to NULL when the page starts, and it is set to
-       * the next page only at the page transition, right before the page is copied and staged_page starts the next
-       * page; the copy at the end of the split (qfile_copy_to_external_file_page ()) relies on it */
-      assert (QFILE_GET_NEXT_PAGE_ID (staged_page) == NULL_PAGEID);
-
-      ASSERT_NO_ERROR_OR_INTERRUPTED ();
-      return NO_ERROR;
-    }
-
   if (ovf_vpid_p != NULL)
     {
       /* the rest of the tuple stays in its overflow pages: the data page links to them, and they are counted as the
        * overflow pages written below are */
       QFILE_PUT_OVERFLOW_VPID (staged_page, ovf_vpid_p);
       list_id_p->page_cnt += CEIL_PTVDIV (tuple_length - tuple_page_size, qfile_Max_tuple_page_size);
-
-      assert (QFILE_GET_NEXT_PAGE_ID (staged_page) == NULL_PAGEID);
-
-      ASSERT_NO_ERROR_OR_INTERRUPTED ();
-      return NO_ERROR;
     }
-
-  /* the rest of the tuple goes to overflow pages, written in place since they are never appended to;
-   * each page is released when the page of the next part is linked to it, as qfile_add_tuple_to_list_from () does */
-  for (offset = tuple_page_size; offset < tuple_length; offset += tuple_page_size)
+  else if (tuple_page_size < tuple_length)
     {
-      tuple_page_size = MIN (tuple_length - offset, qfile_Max_tuple_page_size);
-
-      ovf_page = qmgr_get_new_page (thread_p, &ovf_vpid, tfile_vfid_p);
-      if (ovf_page == NULL)
+      /* the rest of the tuple goes to overflow pages, written in place since they are never appended to;
+       * each page is released when the page of the next part is linked to it, as qfile_add_tuple_to_list_from () does.
+       * Not qfile_allocate_new_ovf_page (): it takes the pages from list_id_p->tfile_vfid, which a borrowed list has
+       * not. */
+      for (offset = tuple_page_size; offset < tuple_length; offset += tuple_page_size)
 	{
-	  goto error_exit;
+	  tuple_page_size = MIN (tuple_length - offset, qfile_Max_tuple_page_size);
+
+	  ovf_page = qmgr_get_new_page (thread_p, &ovf_vpid, tfile_vfid_p);
+	  if (ovf_page == NULL)
+	    {
+	      goto error_exit;
+	    }
+
+	  if (prev_ovf_page == NULL)
+	    {
+	      /* the first part: the data page links to it */
+	      QFILE_PUT_OVERFLOW_VPID (staged_page, &ovf_vpid);
+	    }
+	  else
+	    {
+	      /* the previous part links to this one, and is released now that its link is set */
+	      QFILE_PUT_OVERFLOW_VPID (prev_ovf_page, &ovf_vpid);
+	      qfile_set_dirty_page (thread_p, prev_ovf_page, FREE, tfile_vfid_p);
+	    }
+
+	  /* page header: an overflow page holding this part */
+	  QFILE_PUT_TUPLE_COUNT (ovf_page, QFILE_OVERFLOW_TUPLE_COUNT_FLAG);
+	  QFILE_PUT_OVERFLOW_TUPLE_PAGE_SIZE (ovf_page, tuple_page_size);
+
+	  /* tuple: this part */
+	  memcpy ((char *) ovf_page + QFILE_PAGE_HEADER_SIZE, (char *) tuple + offset, tuple_page_size);
+
+	  /* list descriptor: an overflow page is counted in page_cnt, as a data page is */
+	  list_id_p->page_cnt++;
+
+	  prev_ovf_page = ovf_page;
 	}
 
-      if (prev_ovf_page == NULL)
-	{
-	  /* the first part: the data page links to it */
-	  QFILE_PUT_OVERFLOW_VPID (staged_page, &ovf_vpid);
-	}
-      else
-	{
-	  /* the previous part links to this one, and is released now that its link is set */
-	  QFILE_PUT_OVERFLOW_VPID (prev_ovf_page, &ovf_vpid);
-	  qfile_set_dirty_page (thread_p, prev_ovf_page, FREE, tfile_vfid_p);
-	}
-
-      /* page header: an overflow page holding this part */
-      QFILE_PUT_TUPLE_COUNT (ovf_page, QFILE_OVERFLOW_TUPLE_COUNT_FLAG);
-      QFILE_PUT_OVERFLOW_TUPLE_PAGE_SIZE (ovf_page, tuple_page_size);
-
-      /* tuple: this part */
-      memcpy ((char *) ovf_page + QFILE_PAGE_HEADER_SIZE, (char *) tuple + offset, tuple_page_size);
-
-      /* list descriptor: an overflow page is counted in page_cnt, as a data page is */
-      list_id_p->page_cnt++;
-
-      prev_ovf_page = ovf_page;
+      /* the last part: no part follows */
+      QFILE_PUT_OVERFLOW_VPID_NULL (prev_ovf_page);
+      qfile_set_dirty_page (thread_p, prev_ovf_page, FREE, tfile_vfid_p);
     }
 
-  /* the last part: no part follows */
-  QFILE_PUT_OVERFLOW_VPID_NULL (prev_ovf_page);
-  qfile_set_dirty_page (thread_p, prev_ovf_page, FREE, tfile_vfid_p);
-
+  /* the next link of the last page is NULL between calls: it is set to NULL when the page starts, and it is set to the
+   * next page only at the page transition, right before the page is copied and staged_page starts the next page; the
+   * copy at the end of the split (qfile_copy_to_external_file_page ()) relies on it */
   assert (QFILE_GET_NEXT_PAGE_ID (staged_page) == NULL_PAGEID);
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();

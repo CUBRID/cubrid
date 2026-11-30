@@ -74,7 +74,6 @@ namespace parallel_query
       , m_split_info (split_info)
       , m_shared_info (shared_info)
       , m_staging_buffer (staging_buffer)
-      , m_temp_key (nullptr)
     {
       assert (m_split_info != nullptr);
       assert (m_split_info->fetch_info != nullptr);
@@ -93,6 +92,7 @@ namespace parallel_query
       QFILE_LIST_ID **part_list_id;
       HASHJOIN_SPLIT_LANDING_BUFFER landing_buffer;
       HASHJOIN_SPLIT_WRITER split_writer;
+      HASH_SCAN_KEY *temp_key = nullptr;
 
       PAGE_PTR page = nullptr;
       QMGR_TEMP_FILE *tfile = nullptr;
@@ -108,7 +108,7 @@ namespace parallel_query
 
       /* Do not perform NULL checks;
       * validation is expected to be handled by the constructor */
-      part_cnt = m_staging_buffer->page_cnt;
+      part_cnt = m_shared_info->part_cnt;
 
       part_list_id = m_split_info->part_list_id;
       error = hjoin_init_split_landing_buffer (&thread_ref, &landing_buffer, part_cnt);
@@ -123,8 +123,8 @@ namespace parallel_query
       hjoin_init_split_writer (&split_writer, &landing_buffer, m_staging_buffer,
 			       m_shared_info->part_mutexes, &m_manager->worker_tfiles[m_index], part_list_id);
 
-      m_temp_key = qdata_alloc_hscan_key (&thread_ref, m_manager->key_cnt, true);
-      if (m_temp_key == nullptr)
+      temp_key = qdata_alloc_hscan_key (&thread_ref, m_manager->key_cnt, true);
+      if (temp_key == nullptr)
 	{
 	  assert_release_error (er_errid () != NO_ERROR);
 	  m_task_manager.handle_error (thread_ref);
@@ -219,7 +219,7 @@ namespace parallel_query
 
 	      tuple_index++;
 
-	      error = get_part_id (thread_ref, &tuple_record, &part_id, &is_skipped);
+	      error = get_part_id (thread_ref, &tuple_record, temp_key, &part_id, &is_skipped);
 	      if (error != NO_ERROR)
 		{
 		  assert_release_error (er_errid () != NO_ERROR);
@@ -261,7 +261,7 @@ namespace parallel_query
 	  release_page (thread_ref, &split_writer, page, tfile);
 	}
 
-      assert (m_temp_key != nullptr);
+      assert (temp_key != nullptr);
 
       if (!has_error)
 	{
@@ -276,8 +276,7 @@ namespace parallel_query
       hjoin_clear_split_landing_buffer (&thread_ref, &landing_buffer);
 
       /* cleanup */
-      qdata_free_hscan_key (&thread_ref, m_temp_key, m_manager->key_cnt);
-      m_temp_key = nullptr;
+      qdata_free_hscan_key (&thread_ref, temp_key, m_manager->key_cnt);
 
       if (overflow_record.tpl != nullptr)
 	{
@@ -305,11 +304,11 @@ namespace parallel_query
     }
 
     int
-    split_task::get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, UINT32 *part_id,
-			     bool *is_skipped)
+    split_task::get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key,
+			     UINT32 *part_id, bool *is_skipped)
     {
-      return hjoin_get_split_part_id (&thread_ref, m_manager, m_split_info->fetch_info, tuple_record, m_temp_key,
-				      m_staging_buffer->page_cnt, part_id, is_skipped);
+      return hjoin_get_split_part_id (&thread_ref, m_manager, m_split_info->fetch_info, tuple_record, temp_key,
+				      m_shared_info->part_cnt, part_id, is_skipped);
     }
 
     int
@@ -389,11 +388,11 @@ namespace parallel_query
     }
 
     int
-    resplit_task::get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, UINT32 *part_id,
-			       bool *is_skipped)
+    resplit_task::get_part_id (cubthread::entry &thread_ref, QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key,
+			       UINT32 *part_id, bool *is_skipped)
     {
       *is_skipped = false;
-      *part_id = hjoin_get_resplit_part_id (tuple_record, m_context->divisor, m_context->child_cnt);
+      *part_id = hjoin_get_resplit_part_id (tuple_record, m_context->divisor, m_shared_info->part_cnt);
 
       return NO_ERROR;
     }

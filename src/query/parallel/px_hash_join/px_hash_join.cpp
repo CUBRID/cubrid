@@ -260,8 +260,7 @@ error_exit:
 
 	  if (!task_manager.has_error () && error == NO_ERROR)
 	    {
-	      error = hjoin_merge_qlist_into (&thread_ref, manager, &manager->single_context.list_id,
-					      &shared_info.list_ids[task_index]);
+	      error = hjoin_merge_qlist (&thread_ref, manager, &shared_info.list_ids[task_index]);
 	    }
 
 	  if (shared_info.list_ids[task_index] != nullptr)
@@ -635,7 +634,7 @@ error_exit:
 	      continue;
 	    }
 
-	  error = hjoin_merge_qlist (&thread_ref, manager, current_context);
+	  error = hjoin_merge_qlist (&thread_ref, manager, &current_context->list_id);
 
 	  if (error != NO_ERROR)
 	    {

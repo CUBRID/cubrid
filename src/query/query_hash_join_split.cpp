@@ -32,9 +32,17 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+/* Hash Join Split Staging Buffer */
+static PAGE_PTR hjoin_get_staged_page (HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer, UINT32 part_id);
+
 /* Hash Join Split Writer */
+// *INDENT-OFF*
+static PAGE_PTR hjoin_lock_part_list (HASHJOIN_SPLIT_WRITER * writer, UINT32 part_id,
+				      std::unique_lock<std::mutex> & lock);
+// *INDENT-ON*
 static int hjoin_append_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer, UINT32 part_id,
 				      QFILE_TUPLE tuple, const VPID *ovf_vpid);
+static int hjoin_append_landing_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer, UINT32 part_id);
 
 /*
  * hjoin_get_split_part_id() - the partition of a tuple at the first split, by its join column values
@@ -353,7 +361,7 @@ hjoin_flush_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer)
     {
       part_id = landing_buffer->filled_parts[filled_index];
 
-      error = hjoin_append_to_part_list (thread_p, writer, part_id, NULL, NULL);
+      error = hjoin_append_landing_to_part_list (thread_p, writer, part_id);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -370,98 +378,116 @@ hjoin_flush_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer)
 }
 
 /*
- * hjoin_append_to_part_list() - append tuples to a partition list through its staged page, holding its mutex in
- *                               parallel split
+ * hjoin_lock_part_list() - hold a partition list for one writer, and get its staged page
+ *   return: Staged page of the partition list; NULL on error.
+ *   writer(in): Split writer.
+ *   part_id(in): Partition to append to.
+ *   lock(out): Holds the mutex of the staged page in a parallel split; holds nothing in a serial split.
+ */
+// *INDENT-OFF*
+static PAGE_PTR
+hjoin_lock_part_list (HASHJOIN_SPLIT_WRITER * writer, UINT32 part_id, std::unique_lock<std::mutex> & lock)
+// *INDENT-ON*
+{
+  assert (writer != NULL);
+  assert (part_id < writer->staging_buffer->page_cnt);
+
+  if (writer->part_mutexes != nullptr)
+    {
+      // *INDENT-OFF*
+      lock = std::unique_lock<std::mutex> (writer->part_mutexes[part_id]);
+      // *INDENT-ON*
+    }
+
+  assert (writer->part_list_id[part_id]->last_pgptr == NULL);
+
+  return hjoin_get_staged_page (writer->staging_buffer, part_id);
+}
+
+/*
+ * hjoin_append_to_part_list() - append a tuple to a partition list through its staged page
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
  *   writer(in): Split writer.
  *   part_id(in): Partition to append to.
- *   tuple(in): Tuple to append, or NULL to append the tuples of the partition in the landing buffer.
+ *   tuple(in): Tuple to append.
  *   ovf_vpid(in): First overflow page of the rest of tuple, referred to as it is; NULL if tuple is whole.
  */
 static int
 hjoin_append_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer, UINT32 part_id, QFILE_TUPLE tuple,
 			   const VPID *ovf_vpid)
 {
+  HASHJOIN_WORKER_TFILE *worker_tfile;
+  PAGE_PTR staged_page;
+
+  assert (thread_p != NULL);
+  assert (writer != NULL);
+  assert (tuple != NULL);
+
+  worker_tfile = writer->worker_tfile;
+
+  // *INDENT-OFF*
+  std::unique_lock<std::mutex> lock;
+  // *INDENT-ON*
+  staged_page = hjoin_lock_part_list (writer, part_id, lock);
+  if (staged_page == NULL)
+    {
+      assert_release_error (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  return qfile_add_tuple_to_staged_page (thread_p, writer->part_list_id[part_id], staged_page, worker_tfile->tfile,
+					 tuple, ovf_vpid, worker_tfile->free_vpids, &worker_tfile->free_vpid_cnt);
+}
+
+/*
+ * hjoin_append_landing_to_part_list() - append the tuples of a partition in the landing buffer to its partition list
+ *                                       through its staged page, in the order they landed
+ *   return: Error code (NO_ERROR if successful, error code otherwise).
+ *   thread_p(in): Thread entry.
+ *   writer(in): Split writer.
+ *   part_id(in): Partition to append to; it has entries in the landing buffer.
+ */
+static int
+hjoin_append_landing_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer, UINT32 part_id)
+{
   HASHJOIN_SPLIT_LANDING_BUFFER *landing_buffer;
-  HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer;
-  QFILE_LIST_ID *list_id;
-  PAGE_PTR *staged_page = NULL;
-  QFILE_TUPLE next_tuple;
-  int entry_offset = -1;
+  HASHJOIN_WORKER_TFILE *worker_tfile;
+  PAGE_PTR staged_page;
+  int entry_offset;
   int error = NO_ERROR;
 
   assert (thread_p != NULL);
   assert (writer != NULL);
-  assert (ovf_vpid == NULL || tuple != NULL);
 
   landing_buffer = writer->landing_buffer;
-  staging_buffer = writer->staging_buffer;
-  assert (part_id < staging_buffer->page_cnt);
-
-  list_id = writer->part_list_id[part_id];
+  worker_tfile = writer->worker_tfile;
+  assert (landing_buffer->part_first[part_id] != -1);
 
   // *INDENT-OFF*
   std::unique_lock<std::mutex> lock;
-  if (writer->part_mutexes != nullptr)
-    {
-      lock = std::unique_lock<std::mutex> (writer->part_mutexes[part_id]);
-    }
   // *INDENT-ON*
-
-  assert (list_id->last_pgptr == NULL);
-
-  staged_page = &staging_buffer->pages[part_id];
-  if (*staged_page == NULL)
+  staged_page = hjoin_lock_part_list (writer, part_id, lock);
+  if (staged_page == NULL)
     {
-      /* calloc, not db_private_alloc: the main thread frees the pages of all writers */
-      *staged_page = (PAGE_PTR) calloc (1, DB_PAGESIZE);
-      if (*staged_page == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_PAGESIZE);
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
+      assert_release_error (er_errid () != NO_ERROR);
+      return er_errid ();
     }
 
-  if (tuple != NULL)
+  /* each entry is the offset of the next entry of the partition, -1 at the last, followed by the tuple */
+  for (entry_offset = landing_buffer->part_first[part_id]; entry_offset != -1;
+       entry_offset = * (int *) (landing_buffer->buffer + entry_offset))
     {
-      next_tuple = tuple;
-    }
-  else
-    {
-      entry_offset = landing_buffer->part_first[part_id];
-      next_tuple = landing_buffer->buffer + entry_offset + HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE;
-    }
-
-  while (next_tuple != NULL)
-    {
-      error = qfile_add_tuple_to_staged_page (thread_p, list_id, *staged_page, writer->worker_tfile->tfile, next_tuple,
-					      ovf_vpid, writer->worker_tfile->free_vpids,
-					      &writer->worker_tfile->free_vpid_cnt);
+      error = qfile_add_tuple_to_staged_page (thread_p, writer->part_list_id[part_id], staged_page, worker_tfile->tfile,
+					      landing_buffer->buffer + entry_offset + HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE,
+					      NULL, worker_tfile->free_vpids, &worker_tfile->free_vpid_cnt);
       if (error != NO_ERROR)
 	{
-	  break;
-	}
-
-      if (entry_offset == -1)
-	{
-	  next_tuple = NULL;
-	}
-      else
-	{
-	  entry_offset = * (int *) (landing_buffer->buffer + entry_offset);
-	  if (entry_offset == -1)
-	    {
-	      next_tuple = NULL;
-	    }
-	  else
-	    {
-	      next_tuple = landing_buffer->buffer + entry_offset + HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE;
-	    }
+	  return error;
 	}
     }
 
-  return error;
+  return NO_ERROR;
 }
 
 /*
@@ -489,6 +515,34 @@ hjoin_init_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_
   staging_buffer->page_cnt = part_cnt;
 
   return NO_ERROR;
+}
+
+/*
+ * hjoin_get_staged_page() - the staged last page of a partition list, allocated when the partition gets its first
+ *                           tuple
+ *   return: Staged page; NULL on error.
+ *   staging_buffer(in/out): Staged last pages.
+ *   part_id(in): Partition; in a parallel split, its mutex is held (hjoin_lock_part_list), as the writers share the
+ *                page.
+ */
+static PAGE_PTR
+hjoin_get_staged_page (HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer, UINT32 part_id)
+{
+  assert (staging_buffer != NULL);
+  assert (part_id < staging_buffer->page_cnt);
+
+  if (staging_buffer->pages[part_id] == NULL)
+    {
+      /* calloc, not db_private_alloc: the main thread frees the pages of all writers */
+      staging_buffer->pages[part_id] = (PAGE_PTR) calloc (1, DB_PAGESIZE);
+      if (staging_buffer->pages[part_id] == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_PAGESIZE);
+	  return NULL;
+	}
+    }
+
+  return staging_buffer->pages[part_id];
 }
 
 /*

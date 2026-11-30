@@ -79,11 +79,13 @@ static int hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * ma
 static UINT64 hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit, double fill_factor);
 static int hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 				    HASHJOIN_SPLIT_INFO * split_info);
+static int hjoin_split_context (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+				HASHJOIN_SPLIT_INFO * split_info, HASHJOIN_STATUS status);
 static int hjoin_build_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 				   HASHJOIN_SPLIT_INFO * split_info);
 static int hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 			      HASHJOIN_INPUT_SPLIT_INFO * split_info, HASHJOIN_SPLIT_STAGING_BUFFER * staging_buffer,
-			      HASH_SCAN_KEY * temp_key);
+			      HASHJOIN_SPLIT_LANDING_BUFFER * landing_buffer, HASH_SCAN_KEY * temp_key);
 static int hjoin_resplit_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_STATUS status);
 
 /* Hash Join Parallel */
@@ -114,7 +116,6 @@ static int hjoin_init_exec_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER *
 static void hjoin_clear_exec_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager);
 
 /* Hash List Scan */
-static UINT64 hjoin_estimate_hash_table_size (QFILE_LIST_ID * list_id);
 static UINT64 hjoin_calc_hash_table_size (QFILE_LIST_ID * list_id, HASH_METHOD method);
 
 /* Hash Join Processing */
@@ -1210,40 +1211,17 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
       goto error_exit;
     }
 
-  switch (status)
+  if (thread_is_on_trace (thread_p))
     {
-    case HASHJOIN_STATUS_PARTITION:
-      if (thread_is_on_trace (thread_p))
+      assert (single_context->stats != NULL);
+      assert (single_context->stats->num_parallel_threads == 0);
+      if (status == HASHJOIN_STATUS_PARALLEL)
 	{
-	  assert (single_context->stats != NULL);
-	  assert (single_context->stats->num_parallel_threads == 0);
-	}
-
-      error = hjoin_build_partitions (thread_p, manager, single_context, &split_info);
-      break;
-
-#if defined (SERVER_MODE)
-    case HASHJOIN_STATUS_PARALLEL:
-      if (thread_is_on_trace (thread_p))
-	{
-	  assert (single_context->stats != NULL);
 	  single_context->stats->num_parallel_threads = manager->num_parallel_threads;
 	}
-
-      // *INDENT-OFF*
-      error = parallel_query::hash_join::build_partitions (*thread_p, manager, single_context, &split_info);
-      // *INDENT-ON*
-      break;
-#endif /* defined (SERVER_MODE) */
-
-    case HASHJOIN_STATUS_ERROR:
-      /* hjoin_try_parallel returning HASHJOIN_STATUS_ERROR has gone to error_exit already */
-    default:
-      /* impossible case */
-      assert_release_error (false);
-      goto error_exit;
     }
 
+  error = hjoin_split_context (thread_p, manager, single_context, &split_info, status);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -1464,7 +1442,7 @@ hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit, double fil
   if (build_list_id->tuple_cnt > INT_MAX)
     {
       /* it never fits (hjoin_scan_init chooses HASH_FILE), and its exact size takes an int row count */
-      hybrid_size = hjoin_estimate_hash_table_size (build_list_id);
+      hybrid_size = hjoin_hybrid_entry_bytes () * build_list_id->tuple_cnt;
     }
   else
     {
@@ -1481,7 +1459,8 @@ hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit, double fil
 }
 
 /*
- * hjoin_prepare_partition() - make the contexts of the partitions of a context and their statistics
+ * hjoin_prepare_partition() - make the partition lists a context is split into, the contexts that own them and their
+ *                             statistics
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
@@ -1508,13 +1487,17 @@ hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HA
   part_cnt = context->child_cnt;
   assert (part_cnt > 1);
 
-  error = hjoin_init_part_contexts (thread_p, manager, context, part_cnt, split_info, &contexts);
+  error = hjoin_init_split_info (thread_p, manager, context, part_cnt, split_info);
   if (error != NO_ERROR)
     {
       goto error_exit;
     }
 
-  context->child_contexts = contexts;
+  error = hjoin_init_part_contexts (thread_p, manager, context, part_cnt, split_info, &contexts);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
 
   if (thread_is_on_trace (thread_p))
     {
@@ -1541,7 +1524,7 @@ hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HA
 	}
       else
 	{
-	  /* those of a partition split again are merged into it once they are executed */
+	  /* the array that owns them; they are merged into the single context's with the other executed contexts */
 	  context->child_stats = context_stats;
 	}
     }
@@ -1550,6 +1533,8 @@ hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HA
       assert (manager->stats_group == NULL);
     }
 
+  context->child_contexts = contexts;
+
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return NO_ERROR;
 
@@ -1557,9 +1542,9 @@ error_exit:
   /* nothing fails after context_stats is allocated, so it is never freed here */
   assert (context_stats == NULL);
 
-  context->child_contexts = NULL;
   context->child_cnt = 0;
 
+  /* the references to the partition lists, before the contexts that own them */
   hjoin_clear_split_info (thread_p, manager, split_info);
 
   if (contexts != NULL)
@@ -1577,6 +1562,40 @@ error_exit:
 }
 
 /*
+ * hjoin_split_context() - split the inputs of a context into its partition lists, in serial or in parallel
+ *   return: Error code (NO_ERROR if successful, error code otherwise).
+ *   thread_p(in): Thread entry.
+ *   manager(in): Hash join manager containing shared state.
+ *   context(in): The single context or a partition, split into its child contexts.
+ *   split_info(in): Split information.
+ *   status(in): HASHJOIN_STATUS_PARTITION or HASHJOIN_STATUS_PARALLEL (hjoin_try_parallel).
+ */
+static int
+hjoin_split_context (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+		     HASHJOIN_SPLIT_INFO * split_info, HASHJOIN_STATUS status)
+{
+  switch (status)
+    {
+    case HASHJOIN_STATUS_PARTITION:
+      return hjoin_build_partitions (thread_p, manager, context, split_info);
+
+#if defined (SERVER_MODE)
+    case HASHJOIN_STATUS_PARALLEL:
+      // *INDENT-OFF*
+      return parallel_query::hash_join::build_partitions (*thread_p, manager, context, split_info);
+      // *INDENT-ON*
+#endif /* defined (SERVER_MODE) */
+
+    case HASHJOIN_STATUS_ERROR:
+      /* hjoin_try_parallel returning HASHJOIN_STATUS_ERROR has gone to error_exit already */
+    default:
+      /* impossible case */
+      assert_release_error (false);
+      return er_errid ();
+    }
+}
+
+/*
  * hjoin_build_partitions() -
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
@@ -1591,6 +1610,7 @@ hjoin_build_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HAS
   HASHJOIN_INPUT_SPLIT_INFO *input;
   HASH_SCAN_KEY *temp_key = NULL;
   HASHJOIN_SPLIT_STAGING_BUFFER staging_buffer;
+  HASHJOIN_SPLIT_LANDING_BUFFER landing_buffer;
   int side;
   int error = NO_ERROR;
 
@@ -1599,8 +1619,9 @@ hjoin_build_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HAS
   assert (context != NULL);
   assert (split_info != NULL);
 
-  /* Prevent faults when hjoin_clear_split_staging_buffer is called */
+  /* Prevent faults when hjoin_clear_split_staging_buffer and hjoin_clear_split_landing_buffer are called */
   memset (&staging_buffer, 0, sizeof (HASHJOIN_SPLIT_STAGING_BUFFER));
+  memset (&landing_buffer, 0, sizeof (HASHJOIN_SPLIT_LANDING_BUFFER));
 
   HASHJOIN_STATS *stats = manager->single_context.stats;
   HASHJOIN_START_STATS start_stats = HASHJOIN_START_STATS_INITIALIZER;
@@ -1623,11 +1644,17 @@ hjoin_build_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HAS
       goto error_exit;
     }
 
+  error = hjoin_init_split_landing_buffer (thread_p, &landing_buffer, context->child_cnt);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
   for (side = 0; side < 2; side++)
     {
       input = (side == 0) ? &split_info->outer : &split_info->inner;
 
-      error = hjoin_split_qlist (thread_p, manager, context, input, &staging_buffer, temp_key);
+      error = hjoin_split_qlist (thread_p, manager, context, input, &staging_buffer, &landing_buffer, temp_key);
       if (error != NO_ERROR)
 	{
 	  goto error_exit;
@@ -1642,6 +1669,7 @@ cleanup:
       hjoin_trace_end (thread_p, &stats->split, &start_stats);
     }
 
+  hjoin_clear_split_landing_buffer (thread_p, &landing_buffer);
   hjoin_clear_split_staging_buffer (thread_p, &staging_buffer);
 
   if (temp_key != NULL)
@@ -1669,12 +1697,13 @@ error_exit:
  *   context(in): The single context or a partition, split into its child contexts.
  *   split_info(in): Split information.
  *   staging_buffer(in/out): Staged last pages of the partition lists, kept from one input to the next.
+ *   landing_buffer(in/out): Landing buffer of the split, empty when it is flushed at the end of an input.
  *   key(in/out): Space for reading join column values.
  */
 static int
 hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 		   HASHJOIN_INPUT_SPLIT_INFO * split_info, HASHJOIN_SPLIT_STAGING_BUFFER * staging_buffer,
-		   HASH_SCAN_KEY * temp_key)
+		   HASHJOIN_SPLIT_LANDING_BUFFER * landing_buffer, HASH_SCAN_KEY * temp_key)
 {
   QFILE_LIST_ID *list_id;
   QFILE_LIST_ID **part_list_id;
@@ -1682,7 +1711,6 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   QFILE_TUPLE_RECORD tuple_record = QFILE_TUPLE_RECORD_INITIALIZER;
   SCAN_CODE scan_code;
   VPID read_vpid;
-  HASHJOIN_SPLIT_LANDING_BUFFER landing_buffer;
   HASHJOIN_SPLIT_WRITER split_writer;
 
   UINT32 part_cnt, part_id;
@@ -1696,6 +1724,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   assert (split_info != NULL);
   assert (split_info->fetch_info != NULL);
   assert (staging_buffer != NULL);
+  assert (landing_buffer != NULL);
   assert (temp_key != NULL);
 
   list_id = split_info->fetch_info->list_id;
@@ -1705,18 +1734,11 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   assert (part_list_id != NULL);
   assert (part_cnt > 1);
 
-  /* Prevent faults when qfile_close_scan and hjoin_clear_split_landing_buffer are called */
+  /* Prevent faults when qfile_close_scan is called */
   list_scan_id.status = S_CLOSED;
-  memset (&landing_buffer, 0, sizeof (HASHJOIN_SPLIT_LANDING_BUFFER));
   VPID_SET_NULL (&read_vpid);
 
-  error = hjoin_init_split_landing_buffer (thread_p, &landing_buffer, part_cnt);
-  if (error != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
-  hjoin_init_split_writer (&split_writer, &landing_buffer, staging_buffer, NULL, &manager->worker_tfiles[0],
+  hjoin_init_split_writer (&split_writer, landing_buffer, staging_buffer, NULL, &manager->worker_tfiles[0],
 			   part_list_id);
 
   error = qfile_open_list_scan (list_id, &list_scan_id);
@@ -1787,19 +1809,19 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
    * before jumping to error_exit. */
   qfile_close_scan (thread_p, &list_scan_id);
 
-  if (scan_code != S_ERROR && error == NO_ERROR)
-    {
-      error = hjoin_flush_split_writer (thread_p, &split_writer);
-    }
-  hjoin_clear_split_landing_buffer (thread_p, &landing_buffer);
-
-  if (scan_code != S_ERROR && error == NO_ERROR)
-    {
-      error =
-	hjoin_flush_split_staging_buffer (thread_p, staging_buffer, part_list_id, manager->worker_tfiles[0].tfile);
-    }
-
   if (scan_code == S_ERROR || error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  error = hjoin_flush_split_writer (thread_p, &split_writer);
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  error = hjoin_flush_split_staging_buffer (thread_p, staging_buffer, part_list_id, manager->worker_tfiles[0].tfile);
+  if (error != NO_ERROR)
     {
       goto error_exit;
     }
@@ -1808,8 +1830,6 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   return NO_ERROR;
 
 error_exit:
-  hjoin_clear_split_landing_buffer (thread_p, &landing_buffer);
-
   if (error == NO_ERROR || er_errid () == NO_ERROR)
     {
       assert_release_error (er_errid () != NO_ERROR);
@@ -1861,26 +1881,7 @@ hjoin_resplit_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
 	  goto error_exit;
 	}
 
-      switch (status)
-	{
-	case HASHJOIN_STATUS_PARTITION:
-	  error = hjoin_build_partitions (thread_p, manager, current_context, &split_info);
-	  break;
-
-#if defined (SERVER_MODE)
-	case HASHJOIN_STATUS_PARALLEL:
-	  // *INDENT-OFF*
-	  error = parallel_query::hash_join::build_partitions (*thread_p, manager, current_context, &split_info);
-	  // *INDENT-ON*
-	  break;
-#endif /* defined (SERVER_MODE) */
-
-	default:
-	  /* impossible case */
-	  assert_release_error (false);
-	  error = er_errid ();
-	  break;
-	}
+      error = hjoin_split_context (thread_p, manager, current_context, &split_info, status);
 
       /* the references to the partition lists; the partitions that own them stay with the context, even on error */
       hjoin_clear_split_info (thread_p, manager, &split_info);
@@ -1912,54 +1913,40 @@ error_exit:
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
- *   context(in): Hash join context containing per-partition state.
+ *   list_id(in/out): Result list to merge into the result list of the single context; NULL after the merge.
  */
 int
-hjoin_merge_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
-{
-  assert (manager != NULL);
-
-  assert (context != NULL && context != &manager->single_context);
-
-  return hjoin_merge_qlist_into (thread_p, manager, &manager->single_context.list_id, &context->list_id);
-}
-
-/*
- * hjoin_merge_qlist_into() -
- *   return: Error code (NO_ERROR if successful, error code otherwise).
- *   thread_p(in): Thread entry.
- *   manager(in): Hash join manager containing shared state.
- *   dest_list_id(in/out): Result list that receives the result; NULL if there is none yet.
- *   list_id(in/out): Result list to merge; NULL after the merge.
- */
-int
-hjoin_merge_qlist_into (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, QFILE_LIST_ID ** dest_list_id,
-			QFILE_LIST_ID ** list_id)
+hjoin_merge_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, QFILE_LIST_ID ** list_id)
 {
   QFILE_LIST_ID *new_list_id = NULL;
+
+  HASHJOIN_CONTEXT *single_context;
 
   int error = NO_ERROR;
 
   assert (thread_p != NULL);
   assert (manager != NULL);
-  assert (dest_list_id != NULL && list_id != NULL);
+  assert (list_id != NULL);
 
   /* Check if qfile_close_list was called */
   assert (*list_id != NULL);
   assert ((*list_id)->last_pgptr == NULL);
 
-  if (*dest_list_id == NULL)
+  single_context = &manager->single_context;
+  assert (list_id != &single_context->list_id);
+
+  if (single_context->list_id == NULL)
     {
-      *dest_list_id = *list_id;
+      single_context->list_id = *list_id;
       *list_id = NULL;
       return NO_ERROR;
     }
-  else if ((*dest_list_id)->tuple_cnt == 0)
+  else if (single_context->list_id->tuple_cnt == 0)
     {
-      qfile_destroy_list (thread_p, *dest_list_id);
-      QFILE_FREE_AND_INIT_LIST_ID (*dest_list_id);
+      qfile_destroy_list (thread_p, single_context->list_id);
+      QFILE_FREE_AND_INIT_LIST_ID (single_context->list_id);
 
-      *dest_list_id = *list_id;
+      single_context->list_id = *list_id;
       *list_id = NULL;
       return NO_ERROR;
     }
@@ -1971,25 +1958,27 @@ hjoin_merge_qlist_into (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, QFI
     }
 
   /* Check if qfile_close_list was called */
-  assert ((*dest_list_id)->last_pgptr == NULL);
+  assert (single_context->list_id->last_pgptr == NULL);
 
   switch (manager->qlist_merge_method)
     {
     case HASHJOIN_MERGE_COMBINE:
       {
-	new_list_id = qfile_combine_two_list (thread_p, *dest_list_id, *list_id, QFILE_FLAG_ALL | QFILE_FLAG_UNION);
+	/* not chosen (qlist_merge_method is HASHJOIN_MERGE_CONNECT); both lists are this join's, of one type list */
+	new_list_id =
+	  qfile_combine_two_list (thread_p, single_context->list_id, *list_id, QFILE_FLAG_ALL | QFILE_FLAG_UNION);
 	if (new_list_id == NULL)
 	  {
 	    goto error_exit;
 	  }
 
-	qfile_destroy_list (thread_p, *dest_list_id);
-	QFILE_FREE_AND_INIT_LIST_ID (*dest_list_id);
+	qfile_destroy_list (thread_p, single_context->list_id);
+	QFILE_FREE_AND_INIT_LIST_ID (single_context->list_id);
 
 	qfile_destroy_list (thread_p, *list_id);
 	QFILE_FREE_AND_INIT_LIST_ID (*list_id);
 
-	*dest_list_id = new_list_id;
+	single_context->list_id = new_list_id;
 	new_list_id = NULL;
 
 	break;
@@ -1997,7 +1986,7 @@ hjoin_merge_qlist_into (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, QFI
 
     case HASHJOIN_MERGE_APPEND:
       {
-	error = qfile_append_list (thread_p, *dest_list_id, *list_id);
+	error = qfile_append_list (thread_p, single_context->list_id, *list_id);
 	if (error != NO_ERROR)
 	  {
 	    goto error_exit;
@@ -2011,13 +2000,13 @@ hjoin_merge_qlist_into (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, QFI
 
     case HASHJOIN_MERGE_CONNECT:
       {
-	error = qfile_connect_list (thread_p, *dest_list_id, *list_id);
+	error = qfile_connect_list (thread_p, single_context->list_id, *list_id);
 	if (error != NO_ERROR)
 	  {
 	    goto error_exit;
 	  }
 
-	/* Do not call QFILE_FREE_AND_INIT_LIST_ID; it must be called through *dest_list_id. */
+	/* Do not call QFILE_FREE_AND_INIT_LIST_ID; it must be called through single_context->list_id. */
 	*list_id = NULL;
 	break;
       }
@@ -2706,7 +2695,7 @@ hjoin_destroy_qlist (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context)
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Context whose inputs are split; the single context, or a context that is split again.
  *   part_cnt(in): Number of partitions.
- *   split_info(out): The partition lists of each input, referred to by the split.
+ *   split_info(in/out): Made by hjoin_init_split_info; it refers to the partition lists of each input, for the split.
  *   part_contexts(out): Contexts of the partitions; each owns its partition lists (hjoin_clear_part_contexts).
  */
 static int
@@ -2735,12 +2724,6 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
 
   /* the partition of NULL join keys, last among the partitions of the single context, takes no hash value */
   hash_part_cnt = part_cnt - ((context->level == 0 && IS_NULL_FILL_JOIN_TYPE (manager->join_type)) ? 1 : 0);
-
-  error = hjoin_init_split_info (thread_p, manager, context, part_cnt, split_info);
-  if (error != NO_ERROR)
-    {
-      goto error_exit;
-    }
 
   /* calloc, not db_private_alloc: the partitions of a context split again in a worker are freed by the main thread */
   contexts = (HASHJOIN_CONTEXT *) calloc (part_cnt, sizeof (HASHJOIN_CONTEXT));
@@ -2797,9 +2780,7 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
   return NO_ERROR;
 
 error_exit:
-  /* the references to the partition lists, before the contexts that own them */
-  hjoin_clear_split_info (thread_p, manager, split_info);
-
+  /* the caller clears split_info, whose references are not read again */
   if (contexts != NULL)
     {
       hjoin_clear_part_contexts (thread_p, contexts, part_cnt);
@@ -2909,26 +2890,6 @@ hjoin_clear_exec_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
       db_private_free_and_init (thread_p, manager->exec_contexts);
     }
   manager->exec_cnt = 0;
-}
-
-/*
- * hjoin_estimate_hash_table_size() - memory the HYBRID hash table of a build input would take, estimated linearly
- *   return: Size in bytes.
- *   list_id(in): Build input; its tuple_cnt may be over INT_MAX, which hjoin_calc_hash_table_size cannot take.
- */
-static UINT64
-hjoin_estimate_hash_table_size (QFILE_LIST_ID * list_id)
-{
-  UINT64 per_entry_size;
-
-  assert (list_id != NULL);
-  assert (list_id->tuple_cnt >= 0);
-
-  /* Per-entry HYBRID size: ~2 slots (load factor 1/0.7 * power-of-two rounding) + one entry + a tuple position.
-   * Linear estimate is enough: tuple_cnt is INT64, and the partition count is only approximate. */
-  per_entry_size = 2 * sizeof (MHT_HLS_SLOT) + sizeof (MHT_HLS_ENTRY) + sizeof (QFILE_TUPLE_SIMPLE_POS);
-
-  return per_entry_size * list_id->tuple_cnt;
 }
 
 /*
@@ -4660,12 +4621,6 @@ hjoin_trace_merge_stats (HASHJOIN_STATS * stats, HASHJOIN_STATS * context_stats,
       assert (false);
       return;
     }
-
-  /* a context split again carries the methods of its sub-contexts, merged into it the same way */
-  stats->use_hash_memory |= context_stats->use_hash_memory;
-  stats->use_hash_hybrid |= context_stats->use_hash_hybrid;
-  stats->use_hash_file |= context_stats->use_hash_file;
-  stats->use_hash_skip |= context_stats->use_hash_skip;
 
   if (status != HASHJOIN_STATUS_PARALLEL && status != HASHJOIN_STATUS_PARALLEL_PROBE)
     {
