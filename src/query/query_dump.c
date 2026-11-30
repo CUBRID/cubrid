@@ -23,10 +23,6 @@
 #ident "$Id$"
 
 #include "config.h"
-#if defined (SERVER_MODE) || defined (SA_MODE)
-#include "domain_plan.h"
-#include "object_domain_convert.h"
-#endif
 #include <stdio.h>
 
 #include "json_builder.h"
@@ -136,6 +132,7 @@ static void qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int 
 static void qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent);
 static void qdump_print_px_subquery_stats_json (parallel_query_execute::query_executor * px_executor,
 						trace_json_t * parent);
+static void qdump_print_px_subquery_stats_text (FILE * fp, parallel_query_execute::query_executor * px_executor);
 
 /*
  * qdump_print_xasl_type () -
@@ -520,6 +517,10 @@ qdump_print_access_spec (ACCESS_SPEC_TYPE * spec_list_p)
   if (spec_list_p->flags & ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN)
     {
       fprintf (foutput, ",no_parallel_scan");
+    }
+  if (spec_list_p->flags & ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
+    {
+      fprintf (foutput, ",bitmap_heap_scan");
     }
 
   if (IS_ANY_INDEX_ACCESS (spec_list_p->access))
@@ -1252,15 +1253,6 @@ qdump_print_value (REGU_VARIABLE * value_p)
       return true;
     }
 
-#if defined (SERVER_MODE) || defined (SA_MODE)
-  if (value_p->plan_item != NULL)
-    {
-      const DOMAIN_PLAN_ITEM *item = value_p->plan_item;
-      const char *classes[] = { "?", "CONST", "ROW", "CORR", "NON_CACHEABLE" };
-      fprintf (foutput, "{plan class=%s resolved=%d ref=%d flags=0x%03x}", classes[item->operand_class],
-	       item->resolved_index, item->ref, item->flags);
-    }
-#endif
   if (REGU_VARIABLE_IS_FLAGED (value_p, REGU_VARIABLE_HIDDEN_COLUMN))
     {
       fprintf (foutput, "[HIDDEN_COLUMN]");
@@ -1453,27 +1445,6 @@ qdump_print_oid (OID * oid_p)
   return true;
 }
 
-#if defined (SERVER_MODE) || defined (SA_MODE)
-/* A comparison term's resolved comparison: its method, the resolve_domains index of a late-bind one, and the sides
- * resolve_domains converts once (a literal, a bind or a constant expression) */
-static void
-qdump_print_compare_plan (const DOMAIN_COMPARE_PLAN * comparison)
-{
-  if (comparison == NULL)
-    {
-      return;
-    }
-  const char *methods[] = { "LATE_BIND", "LATE_BIND_SESSION", "VALUES", "DIRECT", "CONVERT", "COLLATIONS", "OBJECT",
-    "RANK", "KEYS"
-  };
-  const int method = (int) comparison->fixed.method;
-  fprintf (foutput, "{compare method=%s index=%d constant=%d,%d}",
-	   method >= 0 && method < (int) (sizeof (methods) / sizeof (methods[0])) ? methods[method] : "?",
-	   comparison->fixed.compare_index, comparison->literal[0] != NULL || comparison->constant[0] != NULL,
-	   comparison->literal[1] != NULL || comparison->constant[1] != NULL);
-}
-#endif
-
 static bool
 qdump_print_comp_eval_term (EVAL_TERM * term_p)
 {
@@ -1488,9 +1459,6 @@ qdump_print_comp_eval_term (EVAL_TERM * term_p)
     {
       qdump_print_value (et_comp_p->rhs);
     }
-#if defined (SERVER_MODE) || defined (SA_MODE)
-  qdump_print_compare_plan (et_comp_p->domain_compare);
-#endif
 
   return true;
 }
@@ -1518,20 +1486,6 @@ qdump_print_alsm_eval_term (EVAL_TERM * term_p)
     }
 
   qdump_print_value (et_alsm_p->elemset);
-#if defined (SERVER_MODE) || defined (SA_MODE)
-  if (et_alsm_p->domain_compare != NULL)
-    {
-      const DOMAIN_ELEMENT_COMPARE_PLAN *comparison = et_alsm_p->domain_compare;
-      const char *kinds[] = { "PAIR", "ROW", "LATE_BIND" };
-      fprintf (foutput, "{elements kind=%s row=%d resolved=%d}",
-	       comparison->kind < sizeof (kinds) / sizeof (kinds[0]) ? kinds[comparison->kind] : "?", comparison->row,
-	       comparison->resolved_elements_index);
-      if (comparison->kind == DOMAIN_ELEMENTS_PAIR)
-	{
-	  qdump_print_compare_plan (&comparison->pair);
-	}
-    }
-#endif
 
   return true;
 }
@@ -2010,6 +1964,8 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_TO_NUMBER";
     case T_CURRENT_VALUE:
       return "T_CURRENT_VALUE";
+    case T_CURRENT_VALUE_BY_OID:
+      return "T_CURRENT_VALUE_BY_OID";
     case T_NEXT_VALUE:
       return "T_NEXT_VALUE";
     case T_CAST:
@@ -2856,14 +2812,6 @@ qdump_print_xasl (xasl_node * xasl_p)
     }
 
   fprintf (foutput, "\n<start of xasl structure %p>\n", xasl_p);
-#if defined (SERVER_MODE) || defined (SA_MODE)
-  if (xasl_p->domain_plan != NULL)
-    {
-      const DOMAIN_PLAN *plan = xasl_p->domain_plan;
-      fprintf (foutput, "domain plan: items=%d resolved=%d refs=%d(+%d) late_bind_nodes=%d\n",
-	       plan->n_items, plan->n_resolved, plan->n_refs, plan->n_refs - plan->dbval_cnt, plan->n_late_bind_nodes);
-    }
-#endif
   qdump_print_xasl_type (xasl_p);
 
   if (xasl_p->flag)
@@ -2942,6 +2890,20 @@ qdump_print_xasl (xasl_node * xasl_p)
 	{
 	  XASL_CLEAR_FLAG (xasl_p, XASL_NL_FOLLOWING_JOIN);
 	  fprintf (foutput, "%sXASL_NL_FOLLOWING_JOIN", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
+      if (XASL_IS_FLAGED (xasl_p, XASL_NL_PER_ROW_PARTITIONS))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_NL_PER_ROW_PARTITIONS);
+	  fprintf (foutput, "%sXASL_NL_PER_ROW_PARTITIONS", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
+      if (XASL_IS_FLAGED (xasl_p, XASL_OUTPUT_READS_SCAN))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_OUTPUT_READS_SCAN);
+	  fprintf (foutput, "%sXASL_OUTPUT_READS_SCAN", (nflag ? "|" : ""));
 	  nflag++;
 	}
 
@@ -3662,12 +3624,31 @@ qdump_print_px_subquery_stats_json (parallel_query_execute::query_executor * px_
 {
   trace_json_t *input;
   input = trace_json_object ();
-  trace_json_object_set_new (input, "parallel_workers", trace_json_integer (px_executor->get_parallelism () + 1));
+  if (px_executor->get_executed_parallelism () > 1)
+    {
+      trace_json_object_set_new (input, "parallel_workers",
+				 trace_json_integer (px_executor->get_executed_parallelism ()));
+    }
   trace_json_object_set_new (input, "time", trace_json_integer (TO_MSEC (px_executor->get_stats ().elapsed_time)));
   trace_json_object_set_new (input, "fetch", trace_json_integer (px_executor->get_stats ().fetches));
   trace_json_object_set_new (input, "fetch_time", trace_json_integer (px_executor->get_stats ().fetch_time));
   trace_json_object_set_new (input, "ioread", trace_json_integer (px_executor->get_stats ().ioreads));
   trace_json_object_set_new (parent, "parallel subquery execution", input);
+}
+
+/* the executor's statistics in parentheses; "parallel workers" only when other threads could run its jobs */
+static void
+qdump_print_px_subquery_stats_text (FILE * fp, parallel_query_execute::query_executor * px_executor)
+{
+  XASL_STATS stats = px_executor->get_stats ();
+
+  fprintf (fp, "(");
+  if (px_executor->get_executed_parallelism () > 1)
+    {
+      fprintf (fp, "parallel workers: %d, ", px_executor->get_executed_parallelism ());
+    }
+  fprintf (fp, "time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)", TO_MSEC (stats.elapsed_time),
+	   (long long int) stats.fetches, (long long int) stats.fetch_time, (long long int) stats.ioreads);
 }
 
 /*
@@ -3762,6 +3743,12 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
       if (xasl_p->px_executor)
 	{
 	  qdump_print_px_subquery_stats_json (xasl_p->px_executor, proc);
+	}
+
+      /* "merge" prefix: "parallel workers" on this node already means the px subquery executor */
+      if (xasl_p->executed_parallelism > 1)
+	{
+	  trace_json_object_set_new (proc, "parallel merge workers", trace_json_integer (xasl_p->executed_parallelism));
 	}
 
       trace_json_object_set_new (proc, "outer", outer);
@@ -3892,10 +3879,36 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 	{
 	  trace_json_object_set_new (groupby, "sort", trace_json_false ());
 	}
+      /* the same items as the text trace (qdump_print_stats_text ()) */
+      if (gstats->groupby_hash_merge_parts > 0)
+	{
+	  trace_json_object_set_new (groupby, "hash_merge_partitions",
+				     trace_json_integer (gstats->groupby_hash_merge_parts));
+	  trace_json_object_set_new (groupby, "hash_merge_levels",
+				     trace_json_integer (gstats->groupby_hash_merge_levels));
+	  trace_json_object_set_new (groupby, "hash_merge_sorted_partitions",
+				     trace_json_integer (gstats->groupby_hash_merge_sorted));
+	  if (gstats->groupby_hash_merge_workers > 0)
+	    {
+	      trace_json_object_set_new (groupby, "hash_merge_workers",
+					 trace_json_integer (gstats->groupby_hash_merge_workers));
+	    }
+	  else if (gstats->groupby_hash_merge_why != NULL)
+	    {
+	      trace_json_object_set_new (groupby, "hash_merge_workers_why",
+					 trace_json_string (gstats->groupby_hash_merge_why));
+	    }
+	}
+      if (gstats->groupby_hash_groups > 0)
+	{
+	  trace_json_object_set_new (groupby, "groups_est", trace_json_integer (gstats->groupby_hash_groups));
+	}
 
       trace_json_object_set_new (groupby, "rows", trace_json_integer (gstats->rows));
       trace_json_object_set_new (groupby, "readrows", trace_json_integer (gstats->read_rows));
       trace_json_object_set_new (proc, "GROUPBY", groupby);
+      /* the stage that ran in parallel: the sort of the leftovers, or their hash merge (then the same workers as
+       * hash_merge_workers) */
       if (gstats->parallel_num > 0)
 	{
 	  parallel = trace_json_object ();
@@ -4122,9 +4135,25 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		    {
 		      spec->s_id.s.pisid.trace_storage->dump_stats_text (fp, multi_spec_indent, class_name);
 		    }
+		  if (spec->s_id.scan_stats.bitmap_heap != 0)
+		    {
+		      /* the heap was read through a bitmap of the rows the index found: a second scan, under the
+		       * index scan */
+		      fprintf (fp, "\n%*cSCAN (bitmap heap lookup: %s), ", indent + 2, ' ',
+			       class_name != NULL ? class_name : "unknown");
+		      scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
+		      spec->s_id.s.pisid.trace_storage->dump_bitmap_heap_stats_text (fp, multi_spec_indent + 2);
+		    }
 		  spec->s_id.s.pisid.trace_storage->~accumulative_trace_storage ();
 		  free (spec->s_id.s.pisid.trace_storage);
 		  spec->s_id.s.pisid.trace_storage = NULL;
+		}
+	      else if (spec->s_id.scan_stats.bitmap_heap != 0)
+		{
+		  /* a serial scan's heap step */
+		  fprintf (fp, "\n%*cSCAN (bitmap heap lookup: %s), ", indent + 2, ' ',
+			   class_name != NULL ? class_name : "unknown");
+		  scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
 		}
 	    }
 #endif
@@ -4143,11 +4172,16 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 	      PARTITION_SPEC_TYPE *curr_part = NULL, *prev_part = NULL;
 	      SCAN_STATS *scan_stats, *curr_stats, *prev_stats;
 	      SCAN_STATS save_stats;
+	      const char *save_why_not = NULL;
 
 	      scan_stats = &spec->s_id.scan_stats;
 
 	      /* save */
 	      memcpy (&save_stats, scan_stats, sizeof (SCAN_STATS));
+	      if (spec->s_id.type == S_HEAP_SCAN)
+		{
+		  save_why_not = spec->s_id.s.hsid.batch_why_not;
+		}
 
 	      for (curr_part = spec->parts; curr_part != NULL; prev_part = curr_part, curr_part = curr_part->next)
 		{
@@ -4211,7 +4245,21 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		  /* SCAN_STATS for DB_PARTITION_CLASS does not support AGL (Aggregate Lookup Optimization). */
 		  assert (scan_stats->agl == NULL);
 
+		  if (spec->s_id.type == S_HEAP_SCAN)
+		    {
+		      /* the batch's reason on this partition (qexec_init_next_partition ()), shown as the scan's own */
+		      spec->s_id.s.hsid.batch_why_not = curr_part->batch_why_not;
+		    }
 		  scan_print_stats_text (fp, &spec->s_id);
+#if defined (SERVER_MODE)
+		  if (scan_stats->bitmap_heap != 0)
+		    {
+		      /* the partition's heap was read through a bitmap: its heap step, as under the scan's own line */
+		      fprintf (fp, "\n%*cSCAN (bitmap heap lookup: %s), ", multi_spec_indent + 4, ' ',
+			       class_name != NULL ? class_name : "unknown");
+		      scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
+		    }
+#endif
 
 		  if (class_name != NULL)
 		    {
@@ -4226,6 +4274,10 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 
 	      /* restore */
 	      memcpy (&spec->s_id.scan_stats, &save_stats, sizeof (SCAN_STATS));
+	      if (spec->s_id.type == S_HEAP_SCAN)
+		{
+		  spec->s_id.s.hsid.batch_why_not = save_why_not;
+		}
 	    }
 	}
       else
@@ -4470,12 +4522,9 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       if (xasl_p->px_executor)
 	{
 	  int len = strlen (qdump_xasl_type_string (xasl_p));
-	  fprintf (fp, "%*c (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		   indent + len, ' ', xasl_p->px_executor->get_parallelism () + 1,
-		   TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		   (long long int) xasl_p->px_executor->get_stats ().fetches,
-		   (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		   (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	  fprintf (fp, "%*c ", indent + len, ' ');
+	  qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
+	  fprintf (fp, "\n");
 	}
 
       for (xptr = xasl_p->aptr_list; xptr; xptr = xptr->next)
@@ -4485,20 +4534,18 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       break;
 
     case MERGELIST_PROC:
+      fprintf (fp, "MERGELIST");
+      /* "merge" prefix: "parallel workers" on this node already means the px subquery executor */
+      if (xasl_p->executed_parallelism > 1)
+	{
+	  fprintf (fp, " (parallel merge workers: %d)", xasl_p->executed_parallelism);
+	}
       if (xasl_p->px_executor)
 	{
-	  fprintf (fp,
-		   "MERGELIST (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		   xasl_p->px_executor->get_parallelism () + 1,
-		   TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		   (long long int) xasl_p->px_executor->get_stats ().fetches,
-		   (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		   (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	  fprintf (fp, " ");
+	  qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
 	}
-      else
-	{
-	  fprintf (fp, "MERGELIST\n");
-	}
+      fprintf (fp, "\n");
       qdump_print_stats_text (fp, xasl_p->proc.mergelist.outer_xasl, indent);
       qdump_print_stats_text (fp, xasl_p->proc.mergelist.inner_xasl, indent);
       break;
@@ -4643,9 +4690,45 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 	{
 	  fprintf (fp, ", sort: false");
 	}
+      if (gstats->groupby_hash_merge_parts > 0)
+	{
+	  fprintf (fp, ", hash merge partitions: %d (levels: %d, sorted parts: %d)", gstats->groupby_hash_merge_parts,
+		   gstats->groupby_hash_merge_levels, gstats->groupby_hash_merge_sorted);
+	  if (gstats->groupby_hash_merge_workers > 0)
+	    {
+	      fprintf (fp, " (workers: %d", gstats->groupby_hash_merge_workers);
+	      if (thread_get_thread_entry_info ()->trace_plan_detail)
+		{
+		  /* with the plan details: the leader's finish of the workers' groups, the merge's serial tail */
+		  fprintf (fp, ", leader finish: %d ms, groups: %lld", TO_MSEC (gstats->groupby_hash_merge_finish_time),
+			   (long long) gstats->groupby_hash_merge_finish_groups);
+		}
+	      fprintf (fp, ")");
+	    }
+	  else if (gstats->groupby_hash_merge_why != NULL)
+	    {
+	      fprintf (fp, " (workers: none, %s)", gstats->groupby_hash_merge_why);
+	    }
+	}
+      if (gstats->groupby_hash_groups > 0)
+	{
+	  fprintf (fp, ", groups (est.): %lld", (long long) gstats->groupby_hash_groups);
+	}
+      if (gstats->batch_rows > 0 && thread_get_thread_entry_info ()->trace_plan_detail)
+	{
+	  /* the page batch's node of the serial scan, with the plan details as the scan's batch pages are: the rows
+	   * it accumulated from its cache, the ones the row path's table call took (their time is the GROUP BY's) */
+	  fprintf (fp,
+		   ", batch: rows %lld (cached %lld, row path %lld), groups %lld, flushes %lld, clears %lld, time %d",
+		   (long long) gstats->batch_rows, (long long) (gstats->batch_rows - gstats->batch_rows_rowpath),
+		   (long long) gstats->batch_rows_rowpath, (long long) gstats->batch_groups_cached,
+		   (long long) gstats->batch_flushes, (long long) gstats->batch_clears, TO_MSEC (gstats->batch_time));
+	}
       fprintf (fp, ", readrows: %lld", (long long int) gstats->read_rows);
       fprintf (fp, ", rows: %d)\n", gstats->rows);
 
+      /* the stage that ran in parallel: the sort of the leftovers, or their hash merge (then the same workers as
+       * "hash merge partitions: N (workers: M)") */
       if (gstats->parallel_num > 0)
 	{
 	  fprintf (fp, "%*c", indent + 8, ' ');
@@ -4695,13 +4778,9 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 	  fprintf (fp, "%*cSUBQUERY (uncorrelated)\n", indent, ' ');
 	  if (xasl_p->px_executor)
 	    {
-	      fprintf (fp,
-		       "%*c         (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		       indent, ' ', xasl_p->px_executor->get_parallelism () + 1,
-		       TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		       (long long int) xasl_p->px_executor->get_stats ().fetches,
-		       (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		       (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	      fprintf (fp, "%*c         ", indent, ' ');
+	      qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
+	      fprintf (fp, "\n");
 	    }
 	}
 
@@ -4749,8 +4828,8 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
   HASHJOIN_PROC_NODE *proc;
   HASHJOIN_STATS_GROUP *stats_group;
   HASHJOIN_STATUS status;
-  HASHJOIN_STATS *stats, *part_stats;
-  UINT32 part_cnt;
+  HASHJOIN_STATS *stats, *part_stats, *current_stats;
+  UINT32 part_cnt, part_index;
 
   char hash_method_str[24] = "";
   const size_t hash_method_str_size = sizeof (hash_method_str);
@@ -4767,6 +4846,33 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
   status = stats_group->status;
   stats = &stats_group->stats;
   part_stats = stats_group->context_stats;
+
+  if (proc->rtf_keys >= 0)
+    {
+      /* the runtime filter one input's keys made for the other input's outermost scan (hjoin_rtf_build ()); rows and
+       * dropped are what hjoin_rtf_release () copied out of it when the target's scans closed -- a probe that ended in
+       * an error is dumped before that release (qexec_clear_xasl ()), so they read 0 there.  keys 0 is a filter too:
+       * every key of the input it was built from was NULL, and it dropped every probe row it compared (none could
+       * have joined); -1 is no filter (hjoin_rtf_first_input (), stx_build_hashjoin_proc ()) */
+      if (!proc->rtf_applied)
+	{
+	  /* built, but no scan of the target opened with it (the target ran without opening its scans under the
+	   * filter): nothing was checked, and "rows: 0, dropped: 0" would read as a filter that saw no row */
+	  fprintf (fp, "%*cRUNTIME FILTER (keys: %lld, not applied)\n", indent + 2, ' ', (long long) proc->rtf_keys);
+	}
+      else
+	{
+	  fprintf (fp, "%*cRUNTIME FILTER (keys: %lld, rows: %lld, dropped: %lld", indent + 2, ' ',
+		   (long long) proc->rtf_keys, (long long) proc->rtf_rows, (long long) proc->rtf_dropped);
+	  if (proc->rtf_off > 0)
+	    {
+	      /* the filter left the target after its sample (hjoin_rtf_sample ()): the rows checked by then, summed
+	       * over the nodes that took it off (a worker's clone, the leader's node) */
+	      fprintf (fp, ", off after %lld rows", (long long) proc->rtf_off);
+	    }
+	  fprintf (fp, ")\n");
+	}
+    }
   part_cnt = stats_group->context_cnt;
 
   const bool is_partition_parallel = (status == HASHJOIN_STATUS_PARTITION || status == HASHJOIN_STATUS_PARALLEL);
@@ -4840,13 +4946,13 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 	  stats->probe.ioreads += probe_xasl->xasl_stats.ioreads;
 	}
 
-      fprintf (fp, "%*cBUILD (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s", indent, ' ',
+      /* with the plan details, as the page batch's counts: the build read its hashes from the input's, taken as the
+       * input's tuples were written (HJOIN_PREHASH) */
+      fprintf (fp, "%*cBUILD (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s%s)\n", indent, ' ',
 	       TO_MSEC (stats->build.elapsed_time), stats->build.fetches, stats->build.ioreads,
-	       stats->build.qualified_rows, qdump_hashjoin_type_string (stats->hash_method));
-
-      fprintf (fp, ")");
-
-      fprintf (fp, "\n");
+	       stats->build.qualified_rows, qdump_hashjoin_type_string (stats->hash_method),
+	       (stats->build_prehashed
+		&& thread_get_thread_entry_info ()->trace_plan_detail) ? ", hashes: precomputed" : "");
 
       /* no parallel subquery */
       if (xasl_p->px_executor == NULL)
@@ -4875,11 +4981,9 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       else
 	{
 	  fprintf (fp,
-		   "%*cPROBE (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)",
+		   "%*cPROBE (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)\n",
 		   indent, ' ', TO_MSEC (stats->probe.elapsed_time), stats->probe.fetches, stats->probe.ioreads,
 		   stats->probe.read_rows, stats->probe.read_keys, stats->probe.qualified_rows);
-
-	  fprintf (fp, "\n");
 	}
 
       /* no parallel subquery */
@@ -4900,42 +5004,29 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 
 	  indent += 2;
 
-	  fprintf (fp, "%*cBUILD (time: %d..%d, fetch: %ld, ioread: %ld, rows: %ld, method: %s",
+	  fprintf (fp, "%*cBUILD (time: %d..%d, fetch: %ld, ioread: %ld, rows: %ld, method: %s)\n",
 		   indent, ' ', TO_MSEC (stats->build.range_elapsed_time.min),
 		   TO_MSEC (stats->build.range_elapsed_time.max), stats->build.fetches, stats->build.ioreads,
 		   stats->build.qualified_rows, hash_method_str);
-	}
-      else
-	{
-	  fprintf (fp, "%*cBUILD (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s",
-		   indent, ' ', TO_MSEC (stats->build.elapsed_time), stats->build.fetches, stats->build.ioreads,
-		   stats->build.qualified_rows, hash_method_str);
-	}
-
-      fprintf (fp, ")\n");
-
-      if (stats->num_parallel_threads > 1)
-	{
 	  fprintf (fp,
 		   "%*cPROBE (time: %d..%d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)\n",
 		   indent, ' ', TO_MSEC (stats->probe.range.elapsed_time.min),
 		   TO_MSEC (stats->probe.range.elapsed_time.max), stats->probe.fetches, stats->probe.ioreads,
 		   stats->probe.read_rows, stats->probe.read_keys, stats->probe.qualified_rows);
+
+	  indent -= 2;
 	}
       else
 	{
+	  fprintf (fp, "%*cBUILD (time: %d, fetch: %ld, ioread: %ld, rows: %ld, method: %s)\n",
+		   indent, ' ', TO_MSEC (stats->build.elapsed_time), stats->build.fetches, stats->build.ioreads,
+		   stats->build.qualified_rows, hash_method_str);
 	  fprintf (fp,
 		   "%*cPROBE (time: %d, fetch: %ld, ioread: %ld, readrows: %ld, readkeys: %ld, rows: %ld)\n",
 		   indent, ' ', TO_MSEC (stats->probe.elapsed_time),
 		   stats->probe.fetches, stats->probe.ioreads, stats->probe.read_rows, stats->probe.read_keys,
 		   stats->probe.qualified_rows);
 	}
-
-      if (stats->num_parallel_threads > 1)
-	{
-	  indent -= 2;
-	}
-
     }
 
   /* parallel subquery or partitioned hash join */
@@ -4945,13 +5036,9 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 
       if (xasl_p->px_executor)
 	{
-	  fprintf (fp,
-		   "%*c         (parallel workers: %d, time: %d, fetch: %lld, fetch_time: %lld, ioread: %lld)\n",
-		   indent, ' ', xasl_p->px_executor->get_parallelism () + 1,
-		   TO_MSEC (xasl_p->px_executor->get_stats ().elapsed_time),
-		   (long long int) xasl_p->px_executor->get_stats ().fetches,
-		   (long long int) xasl_p->px_executor->get_stats ().fetch_time,
-		   (long long int) xasl_p->px_executor->get_stats ().ioreads);
+	  fprintf (fp, "%*c         ", indent, ' ');
+	  qdump_print_px_subquery_stats_text (fp, xasl_p->px_executor);
+	  fprintf (fp, "\n");
 	}
 
       qdump_print_stats_text (fp, outer_xasl, indent);
@@ -4962,16 +5049,16 @@ qdump_print_hashjoin_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 static void
 qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 {
-  trace_json_t *split, *parallel, *build, *probe, *merge, *subquery;
-  trace_json_t *input;
+  trace_json_t *split, *part_array, *parallel, *build, *probe, *merge, *subquery;
+  trace_json_t *input, *profile, *rtf;
 
   XASL_NODE *outer_xasl, *inner_xasl;
 
   HASHJOIN_PROC_NODE *proc;
   HASHJOIN_STATS_GROUP *stats_group;
   HASHJOIN_STATUS status;
-  HASHJOIN_STATS *stats, *part_stats;
-  UINT32 part_cnt;
+  HASHJOIN_STATS *stats, *part_stats, *current_stats;
+  UINT32 part_cnt, part_index;
 
   char hash_method_str[24] = "";
   char time_str[32];		/* 25 bytes needed; rounded up for 8-byte alignment */
@@ -4995,6 +5082,27 @@ qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent)
   stats = &stats_group->stats;
   part_stats = stats_group->context_stats;
   part_cnt = stats_group->context_cnt;
+
+  if (proc->rtf_keys >= 0)
+    {
+      /* the runtime filter, the same item as the text trace's RUNTIME FILTER line (keys 0: built from NULL keys only) */
+      rtf = trace_json_object ();
+      trace_json_object_set_new (rtf, "keys", trace_json_integer (proc->rtf_keys));
+      if (!proc->rtf_applied)
+	{
+	  trace_json_object_set_new (rtf, "applied", trace_json_false ());
+	}
+      else
+	{
+	  trace_json_object_set_new (rtf, "rows", trace_json_integer (proc->rtf_rows));
+	  trace_json_object_set_new (rtf, "dropped", trace_json_integer (proc->rtf_dropped));
+	  if (proc->rtf_off > 0)
+	    {
+	      trace_json_object_set_new (rtf, "off after rows", trace_json_integer (proc->rtf_off));
+	    }
+	}
+      trace_json_object_set_new (parent, "RUNTIME FILTER", rtf);
+    }
 
   const bool is_partition_parallel = (status == HASHJOIN_STATUS_PARTITION || status == HASHJOIN_STATUS_PARALLEL);
   assert (part_stats == NULL || is_partition_parallel || status == HASHJOIN_STATUS_PARALLEL_PROBE);
@@ -5071,6 +5179,11 @@ qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent)
       trace_json_object_set_new (build, "ioread", trace_json_integer (stats->build.ioreads));
       trace_json_object_set_new (build, "rows", trace_json_integer (stats->build.qualified_rows));
       trace_json_object_set_new (build, "method", trace_json_string (qdump_hashjoin_type_string (stats->hash_method)));
+      if (stats->build_prehashed && thread_get_thread_entry_info ()->trace_plan_detail)
+	{
+	  /* the build read its hashes from the input's, taken as the input's tuples were written (HJOIN_PREHASH) */
+	  trace_json_object_set_new (build, "hashes", trace_json_string ("precomputed"));
+	}
       trace_json_object_set_new (parent, "build", build);
 
       /* no parallel subquery */
@@ -5180,7 +5293,6 @@ qdump_print_hashjoin_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 	  trace_json_object_set_new (parent, "build", build);
 	  trace_json_object_set_new (parent, "probe", probe);
 	}
-
     }
 
   /* parallel subquery or partitioned hash join */

@@ -211,6 +211,7 @@ extern "C"
   extern DB_OBJECT *db_find_user (const char *name);
   extern int db_find_user_to_drop (const char *name, DB_OBJECT ** user);
   extern DB_OBJECT *db_add_user (const char *name, int *exists);
+  extern DB_OBJECT *db_add_user_with_password (const char *name, const char *password, int *exists);
   extern int db_drop_user (DB_OBJECT * user);
   extern int db_add_member (DB_OBJECT * user, DB_OBJECT * member);
   extern int db_drop_member (DB_OBJECT * user, DB_OBJECT * member);
@@ -243,8 +244,8 @@ extern "C"
   extern DB_OBJECT *db_find_unique_write_mode (DB_OBJECT * classobj, const char *attname, DB_VALUE * value);
   extern DB_OBJECT *db_find_multi_unique (DB_OBJECT * classobj, int size, char *attnames[], DB_VALUE * values[],
 					  DB_FETCH_MODE purpose);
-  extern DB_OBJECT *db_find_multi_unique_committed (DB_OBJECT * classobj, int size, char *attnames[],
-						    DB_VALUE * values[]);
+  extern DB_OBJECT *db_find_multi_unique_catalog (DB_OBJECT * classobj, int size, char *attnames[],
+						  DB_VALUE * values[]);
   extern DB_OBJECT *db_find_multi_unique_for_update (DB_OBJECT * classobj, int size, char *attnames[],
 						     DB_VALUE * values[]);
   extern DB_OBJECT *db_dfind_unique (DB_OBJECT * classobj, DB_ATTDESC * attdesc, DB_VALUE * value,
@@ -379,6 +380,9 @@ extern "C"
   extern int db_attribute_is_foreign_key (DB_ATTRIBUTE * attribute);
   extern int db_attribute_is_auto_increment (DB_ATTRIBUTE * attribute);
   extern int db_attribute_is_invisible_column (DB_ATTRIBUTE * attribute);
+  extern int db_attribute_is_oos_prefer_inline (DB_ATTRIBUTE * attribute);
+  extern int db_attribute_is_oos_force_outline (DB_ATTRIBUTE * attribute);
+  extern int db_attribute_is_oos_force_inline (DB_ATTRIBUTE * attribute);
   extern int db_attribute_is_reverse_unique (DB_ATTRIBUTE * attribute);
   extern int db_attribute_is_non_null (DB_ATTRIBUTE * attribute);
   extern int db_attribute_is_indexed (DB_ATTRIBUTE * attribute);

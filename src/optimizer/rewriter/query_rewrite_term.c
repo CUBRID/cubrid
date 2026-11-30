@@ -23,15 +23,47 @@
 #ident "$Id$"
 
 #include <assert.h>
+#include <float.h>
 #include "query_rewrite.h"
 
-static void qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where);
+static void qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree);
 static void qo_reduce_comp_pair_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep);
 static void qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep);
+static bool qo_like_range_is_present (PARSER_CONTEXT * parser, PT_NODE * cnf_list, PT_NODE * like);
+static void qo_rewrite_like_in_factor (PARSER_CONTEXT * parser, PT_NODE * node);
 static void qo_convert_to_range (PARSER_CONTEXT * parser, PT_NODE ** wherep);
 static void qo_apply_range_intersection (PARSER_CONTEXT * parser, PT_NODE ** wherep);
 static void qo_fold_is_and_not_null (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE ** wherep);
-static bool qo_check_nullable_op (PT_NODE * node);
+static bool qo_fold_or_factors (PARSER_CONTEXT * parser, PT_NODE ** wherep);
+
+/*
+ * The values an expression can take while some columns are NULL, for qo_expr_rejects_null (): a set of the three
+ * truth values.  For a value that is not a predicate, QO_NULL_EVAL_NOT_NULL stands for every value but NULL.
+ */
+#define QO_NULL_EVAL_TRUE 0x1
+#define QO_NULL_EVAL_FALSE 0x2
+#define QO_NULL_EVAL_UNKNOWN 0x4
+#define QO_NULL_EVAL_NOT_NULL (QO_NULL_EVAL_TRUE | QO_NULL_EVAL_FALSE)
+#define QO_NULL_EVAL_ANY (QO_NULL_EVAL_TRUE | QO_NULL_EVAL_FALSE | QO_NULL_EVAL_UNKNOWN)
+
+/* how many elements of a row value are NULL, for qo_null_eval_row () */
+#define QO_NULL_ROW_NONE 0
+#define QO_NULL_ROW_SOME 1
+#define QO_NULL_ROW_ALL 2
+
+/* the values of an operation that is NULL when either operand is NULL */
+#define QO_NULL_EVAL_STRICT(left, right) \
+  (((left) == QO_NULL_EVAL_UNKNOWN || (right) == QO_NULL_EVAL_UNKNOWN) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY)
+
+/* the columns qo_expr_rejects_null () takes as NULL */
+typedef struct qo_null_target QO_NULL_TARGET;
+struct qo_null_target
+{
+  UINTPTR spec_id;		/* columns of this spec */
+  PT_NODE *name;		/* only this column of it, or all of them when NULL */
+};
+
+static int qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target);
 
 /*
  * qo_rewrite_terms () - checks all subqueries for rewrite optimizations
@@ -48,7 +80,7 @@ qo_rewrite_terms (PARSER_CONTEXT * parser, PT_NODE * nodes, PT_NODE ** terms)
 {
   if (*terms)
     {
-      qo_converse_sarg_terms (parser, *terms);
+      qo_converse_sarg_terms (parser, *terms, false);
       qo_reduce_comp_pair_terms (parser, terms);
       qo_rewrite_like_terms (parser, terms);
       qo_convert_to_range (parser, terms);
@@ -135,7 +167,8 @@ qo_collect_name_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
       break;
 
     case PT_EXPR:
-      if (node->info.expr.op == PT_NEXT_VALUE || node->info.expr.op == PT_CURRENT_VALUE)
+      if (node->info.expr.op == PT_NEXT_VALUE || node->info.expr.op == PT_CURRENT_VALUE
+	  || node->info.expr.op == PT_CURRENT_VALUE_BY_OID)
 	{
 	  /* simply give up when we find serial */
 	  info->query_serial_num++;
@@ -237,10 +270,10 @@ qo_get_name_by_spec_id (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int 
  *   return: true if the operator is nullable-unsafe for 'node' as given
  *   node(in): the expression node to classify
  *
- * Note: shared by qo_check_nullable_expr () and qo_check_nullable_expr_with_spec (),
- *	 so the two callers can never end up checking a different operator list.
+ * Note: shared by qo_check_nullable_expr (), qo_check_nullable_expr_with_spec () and
+ *	 pt_where_rejects_column_null (), so the callers can never end up checking a different operator list.
  */
-static bool
+bool
 qo_check_nullable_op (PT_NODE * node)
 {
   if (node->node_type != PT_EXPR)
@@ -419,6 +452,94 @@ qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE *
 }
 
 /*
+ * qo_has_alternative_without_spec () - can a RANGE / IN / op SOME term reading the spec be true without it?
+ *   return: true if the left operand does not read the spec and the alternatives read it only in part,
+ *           or read it in a collection whose alternatives cannot be enumerated
+ *   parser(in):
+ *   node(in): expression to check
+ *   info(in): spec to look for
+ */
+static bool
+qo_has_alternative_without_spec (PARSER_CONTEXT * parser, PT_NODE * node, SPEC_ID_INFO * info)
+{
+  PT_NODE *alt, *list, *save_next, *save_or_next;
+  bool is_or_list, with_spec = false, without_spec = false;
+
+  if (node->node_type != PT_EXPR || node->info.expr.arg2 == NULL)
+    {
+      return false;
+    }
+
+  switch (node->info.expr.op)
+    {
+    case PT_RANGE:
+    case PT_IS_IN:
+    case PT_EQ_SOME:
+    case PT_NE_SOME:
+    case PT_GE_SOME:
+    case PT_GT_SOME:
+    case PT_LT_SOME:
+    case PT_LE_SOME:
+      break;
+
+    default:
+      return false;
+    }
+
+  info->appears = false;
+  parser_walk_tree (parser, node->info.expr.arg1, qo_get_name_by_spec_id, info, NULL, NULL);
+  if (info->appears)
+    {
+      return false;
+    }
+
+  list = node->info.expr.arg2;
+  is_or_list = (node->info.expr.op == PT_RANGE);
+  if (!is_or_list)
+    {
+      while (list != NULL && list->node_type == PT_EXPR && list->info.expr.op == PT_CAST)
+	{
+	  list = list->info.expr.arg1;
+	}
+
+      if (list == NULL || PT_IS_QUERY_NODE_TYPE (list->node_type))
+	{
+	  return false;
+	}
+
+      if (list->node_type != PT_FUNCTION
+	  || (list->info.function.function_type != F_SET && list->info.function.function_type != F_MULTISET
+	      && list->info.function.function_type != F_SEQUENCE))
+	{
+	  /* e.g. a set union: any element may come from the other operand */
+	  info->appears = false;
+	  parser_walk_tree (parser, list, qo_get_name_by_spec_id, info, NULL, NULL);
+	  return info->appears;
+	}
+
+      list = list->info.function.arg_list;
+    }
+
+  for (alt = list; alt != NULL && !(with_spec && without_spec); alt = is_or_list ? alt->or_next : alt->next)
+    {
+      /* parser_walk_tree follows both next and or_next */
+      save_next = alt->next;
+      save_or_next = alt->or_next;
+      alt->next = alt->or_next = NULL;
+
+      info->appears = false;
+      parser_walk_tree (parser, alt, qo_get_name_by_spec_id, info, NULL, NULL);
+      with_spec = with_spec || info->appears;
+      without_spec = without_spec || !info->appears;
+
+      alt->next = save_next;
+      alt->or_next = save_or_next;
+    }
+
+  return with_spec && without_spec;
+}
+
+/*
  * qo_check_nullable_expr_with_spec () -
  *   return:
  *   parser(in):
@@ -442,8 +563,1250 @@ qo_check_nullable_expr_with_spec (PARSER_CONTEXT * parser, PT_NODE * node, void 
 	  *continue_walk = PT_STOP_WALK;
 	}
     }
+  else if (qo_has_alternative_without_spec (parser, node, info))
+    {
+      info->nullable = true;
+      *continue_walk = PT_STOP_WALK;
+    }
 
   return node;
+}
+
+/*
+ * qo_null_target_matches () - is the name one of the columns that qo_expr_rejects_null () takes as NULL?
+ *   return: bool
+ *   parser(in):
+ *   name(in): node to check
+ *   target(in): the columns taken as NULL
+ */
+static bool
+qo_null_target_matches (PARSER_CONTEXT * parser, PT_NODE * name, QO_NULL_TARGET * target)
+{
+  if (name == NULL || name->node_type != PT_NAME || name->info.name.spec_id != target->spec_id)
+    {
+      return false;
+    }
+
+  if (target->name != NULL)
+    {
+      return pt_name_equal (parser, name, target->name);
+    }
+
+  /* a column or the OID of the row an outer join pads with NULL; a class or shared attribute is not padded */
+  return name->info.name.meta_class == PT_NORMAL || name->info.name.meta_class == PT_OID_ATTR;
+}
+
+/*
+ * qo_null_eval_map () - the values of an operation of one truth value, from the values of its operand
+ *   return: set of QO_NULL_EVAL_* values
+ *   values(in): set of values the operand can take
+ *   if_true(in), if_false(in), if_unknown(in): the operation's value for each value of the operand
+ */
+static int
+qo_null_eval_map (int values, int if_true, int if_false, int if_unknown)
+{
+  return (((values & QO_NULL_EVAL_TRUE) ? if_true : 0) | ((values & QO_NULL_EVAL_FALSE) ? if_false : 0)
+	  | ((values & QO_NULL_EVAL_UNKNOWN) ? if_unknown : 0));
+}
+
+/*
+ * qo_null_eval_combine () - the values of AND, OR or XOR in three-valued logic, from the values of the operands
+ *   return: set of QO_NULL_EVAL_* values
+ *   op(in): PT_AND, PT_OR or PT_XOR
+ *   left(in), right(in): sets of values the operands can take
+ */
+static int
+qo_null_eval_combine (PT_OP_TYPE op, int left, int right)
+{
+  int result = 0, l, r;
+
+  for (l = QO_NULL_EVAL_TRUE; l <= QO_NULL_EVAL_UNKNOWN; l <<= 1)
+    {
+      for (r = QO_NULL_EVAL_TRUE; r <= QO_NULL_EVAL_UNKNOWN && (left & l); r <<= 1)
+	{
+	  if (!(right & r))
+	    {
+	      continue;
+	    }
+
+	  if (op == PT_AND)
+	    {
+	      result |= ((l == QO_NULL_EVAL_FALSE || r == QO_NULL_EVAL_FALSE) ? QO_NULL_EVAL_FALSE
+			 : (l == QO_NULL_EVAL_UNKNOWN || r == QO_NULL_EVAL_UNKNOWN) ? QO_NULL_EVAL_UNKNOWN
+			 : QO_NULL_EVAL_TRUE);
+	    }
+	  else if (op == PT_OR)
+	    {
+	      result |= ((l == QO_NULL_EVAL_TRUE || r == QO_NULL_EVAL_TRUE) ? QO_NULL_EVAL_TRUE
+			 : (l == QO_NULL_EVAL_UNKNOWN || r == QO_NULL_EVAL_UNKNOWN) ? QO_NULL_EVAL_UNKNOWN
+			 : QO_NULL_EVAL_FALSE);
+	    }
+	  else
+	    {
+	      assert (op == PT_XOR);
+	      result |= ((l == QO_NULL_EVAL_UNKNOWN || r == QO_NULL_EVAL_UNKNOWN) ? QO_NULL_EVAL_UNKNOWN
+			 : (l == r) ? QO_NULL_EVAL_FALSE : QO_NULL_EVAL_TRUE);
+	    }
+	}
+    }
+
+  return result;
+}
+
+/*
+ * qo_null_eval_list () - the values of an operand that pt_cnf () can make a list: an AND over next of ORs over
+ *			   or_next
+ *   return: set of QO_NULL_EVAL_* values
+ *   parser(in):
+ *   list(in): operand
+ *   target(in): the columns taken as NULL
+ *   follow_next(in): false for a WHERE term, which links the next term with next
+ */
+static int
+qo_null_eval_list (PARSER_CONTEXT * parser, PT_NODE * list, QO_NULL_TARGET * target, bool follow_next)
+{
+  PT_NODE *conj, *disj;
+  int values = QO_NULL_EVAL_TRUE, disj_values;
+
+  if (list == NULL)
+    {
+      return QO_NULL_EVAL_ANY;
+    }
+
+  if (list->or_next == NULL && (list->next == NULL || !follow_next))
+    {
+      return qo_null_eval (parser, list, target);
+    }
+
+  for (conj = list; conj != NULL; conj = follow_next ? conj->next : NULL)
+    {
+      disj_values = QO_NULL_EVAL_FALSE;
+      for (disj = conj; disj != NULL; disj = disj->or_next)
+	{
+	  disj_values = qo_null_eval_combine (PT_OR, disj_values, qo_null_eval (parser, disj, target));
+	}
+
+      values = qo_null_eval_combine (PT_AND, values, disj_values);
+    }
+
+  return values;
+}
+
+/*
+ * qo_null_where_rejects () - does the WHERE of a subquery reject every row while the target columns are NULL?
+ *   return: true if a term of the WHERE cannot be TRUE then
+ *   parser(in):
+ *   where(in): WHERE terms of the subquery
+ *   target(in): the columns taken as NULL
+ */
+static bool
+qo_null_where_rejects (PARSER_CONTEXT * parser, PT_NODE * where, QO_NULL_TARGET * target)
+{
+  PT_NODE *term;
+
+  for (term = where; term != NULL; term = term->next)
+    {
+      if (term->node_type == PT_EXPR && term->info.expr.location > 0)
+	{
+	  /* an ON condition of an outer join keeps the preserved rows it rejects */
+	  continue;
+	}
+
+      if (!(qo_null_eval_list (parser, term, target, false) & QO_NULL_EVAL_TRUE))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_null_query_is_empty () - does the subquery return no row while the target columns are NULL?
+ *   return: true if a WHERE term of the subquery cannot be TRUE then
+ *   parser(in):
+ *   query(in): subquery
+ *   target(in): the columns taken as NULL
+ */
+static bool
+qo_null_query_is_empty (PARSER_CONTEXT * parser, PT_NODE * query, QO_NULL_TARGET * target)
+{
+  switch (query->node_type)
+    {
+    case PT_UNION:
+      return (qo_null_query_is_empty (parser, query->info.query.q.union_.arg1, target)
+	      && qo_null_query_is_empty (parser, query->info.query.q.union_.arg2, target));
+
+    case PT_INTERSECTION:
+      return (qo_null_query_is_empty (parser, query->info.query.q.union_.arg1, target)
+	      || qo_null_query_is_empty (parser, query->info.query.q.union_.arg2, target));
+
+    case PT_DIFFERENCE:
+      return qo_null_query_is_empty (parser, query->info.query.q.union_.arg1, target);
+
+    case PT_SELECT:
+      break;
+
+    default:
+      return false;
+    }
+
+  /* an aggregate with no GROUP BY makes a row of no row, and a hierarchical query applies WHERE after CONNECT BY */
+  if (query->info.query.q.select.connect_by != NULL
+      || (query->info.query.q.select.group_by == NULL && pt_has_aggregate (parser, query)))
+    {
+      return false;
+    }
+
+  return qo_null_where_rejects (parser, query->info.query.q.select.where, target);
+}
+
+/*
+ * qo_null_query_value_is_null () - is the value of a scalar subquery NULL while the target columns are NULL?
+ *   return: true if the subquery returns no row, or MIN, MAX, SUM, ... with no GROUP BY of no row
+ *   parser(in):
+ *   query(in): subquery
+ *   target(in): the columns taken as NULL
+ */
+static bool
+qo_null_query_value_is_null (PARSER_CONTEXT * parser, PT_NODE * query, QO_NULL_TARGET * target)
+{
+  PT_NODE *col;
+
+  if (qo_null_query_is_empty (parser, query, target))
+    {
+      return true;
+    }
+
+  if (query->node_type != PT_SELECT || query->info.query.q.select.group_by != NULL
+      || query->info.query.q.select.connect_by != NULL)
+    {
+      return false;
+    }
+
+  col = query->info.query.q.select.list;
+  if (col == NULL || col->next != NULL || col->node_type != PT_FUNCTION || PT_IS_ANALYTIC_NODE (col))
+    {
+      return false;
+    }
+
+  switch (col->info.function.function_type)
+    {
+    case PT_MIN:
+    case PT_MAX:
+    case PT_SUM:
+    case PT_AVG:
+    case PT_STDDEV:
+    case PT_VARIANCE:
+    case PT_STDDEV_POP:
+    case PT_VAR_POP:
+    case PT_STDDEV_SAMP:
+    case PT_VAR_SAMP:
+    case PT_AGG_BIT_AND:
+    case PT_AGG_BIT_OR:
+    case PT_AGG_BIT_XOR:
+    case PT_GROUP_CONCAT:
+    case PT_JSON_ARRAYAGG:
+    case PT_JSON_OBJECTAGG:
+    case PT_MEDIAN:
+    case PT_PERCENTILE_CONT:
+    case PT_PERCENTILE_DISC:
+      /* NULL of no row, unlike COUNT; a HAVING that rejects the row leaves no row, NULL as well */
+      return qo_null_where_rejects (parser, query->info.query.q.select.where, target);
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_null_eval_row () - how many elements of a row value (a, b, ...) are NULL while the target columns are?
+ *   return: QO_NULL_ROW_NONE if the operand is not a row or no element is known to be NULL, QO_NULL_ROW_SOME if one is,
+ *	     QO_NULL_ROW_ALL if every element is
+ *   parser(in):
+ *   node(in): an operand of a comparison
+ *   target(in): the columns taken as NULL
+ *
+ * Note: rows are compared element by element (the executor does not take NULL = NULL as TRUE there): a row whose
+ *	 elements are all NULL compares UNKNOWN with any row, and a row with a NULL element is equal to no row.
+ *	 The row is not a NULL value itself, so qo_null_eval () does not take it as one (it IS NOT NULL).
+ */
+static int
+qo_null_eval_row (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
+{
+  PT_NODE *elem;
+  int n_elems = 0, n_nulls = 0;
+  bool has_null = false;
+
+  if (node == NULL || node->node_type != PT_FUNCTION || node->info.function.function_type != F_SEQUENCE)
+    {
+      return QO_NULL_ROW_NONE;
+    }
+
+  for (elem = node->info.function.arg_list; elem != NULL; elem = elem->next)
+    {
+      int row;
+
+      n_elems++;
+      if (qo_null_eval (parser, elem, target) == QO_NULL_EVAL_UNKNOWN)
+	{
+	  n_nulls++;
+	  continue;
+	}
+
+      row = qo_null_eval_row (parser, elem, target);
+      if (row == QO_NULL_ROW_ALL)
+	{
+	  n_nulls++;
+	}
+      else if (row == QO_NULL_ROW_SOME)
+	{
+	  has_null = true;
+	}
+    }
+
+  if (n_elems > 0 && n_nulls == n_elems)
+    {
+      return QO_NULL_ROW_ALL;
+    }
+
+  return (n_nulls > 0 || has_null) ? QO_NULL_ROW_SOME : QO_NULL_ROW_NONE;
+}
+
+/*
+ * qo_null_eval_row_compare () - the values of x op y when x or y is a row value with NULL elements
+ *   return: set of QO_NULL_EVAL_* values, or -1 when the rows do not decide them
+ *   parser(in):
+ *   op(in): PT_EQ, PT_NE, PT_GE, PT_GT, PT_LT or PT_LE
+ *   x(in), y(in): the operands
+ *   target(in): the columns taken as NULL
+ */
+static int
+qo_null_eval_row_compare (PARSER_CONTEXT * parser, PT_OP_TYPE op, PT_NODE * x, PT_NODE * y, QO_NULL_TARGET * target)
+{
+  int row_x = qo_null_eval_row (parser, x, target);
+  int row_y = qo_null_eval_row (parser, y, target);
+
+  if (row_x == QO_NULL_ROW_ALL || row_y == QO_NULL_ROW_ALL)
+    {
+      return QO_NULL_EVAL_UNKNOWN;
+    }
+
+  if (row_x == QO_NULL_ROW_SOME || row_y == QO_NULL_ROW_SOME)
+    {
+      if (op == PT_EQ)
+	{
+	  return QO_NULL_EVAL_FALSE | QO_NULL_EVAL_UNKNOWN;
+	}
+      if (op == PT_NE)
+	{
+	  return QO_NULL_EVAL_TRUE | QO_NULL_EVAL_UNKNOWN;
+	}
+      /* < and the others decide by the first pair of elements that differ, which may come before the NULL */
+    }
+
+  return -1;
+}
+
+/*
+ * qo_null_eval_quantified () - the values of IN, NOT IN, op SOME and op ALL: an OR (an AND for NOT IN and ALL) of the
+ *				comparisons of the left operand with the elements, FALSE (TRUE) for no element
+ *   return: set of QO_NULL_EVAL_* values
+ *   parser(in):
+ *   expr(in): IN, NOT IN, op SOME or op ALL
+ *   target(in): the columns taken as NULL
+ */
+static int
+qo_null_eval_quantified (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * target)
+{
+  PT_OP_TYPE op = expr->info.expr.op;
+  bool is_all = (op == PT_IS_NOT_IN || op == PT_EQ_ALL || op == PT_NE_ALL || op == PT_GE_ALL || op == PT_GT_ALL
+		 || op == PT_LT_ALL || op == PT_LE_ALL);
+  int on_empty = is_all ? QO_NULL_EVAL_TRUE : QO_NULL_EVAL_FALSE;
+  PT_OP_TYPE cmp_op;
+  int left, values, cmp;
+  PT_NODE *set, *elem;
+
+  left = qo_null_eval_list (parser, expr->info.expr.arg1, target, true);
+  if (qo_null_eval_row (parser, expr->info.expr.arg1, target) == QO_NULL_ROW_ALL)
+    {
+      /* compares UNKNOWN with each element or row, as a NULL does */
+      left = QO_NULL_EVAL_UNKNOWN;
+    }
+
+  /* the comparison with each element */
+  switch (op)
+    {
+    case PT_IS_IN:
+    case PT_EQ_SOME:
+    case PT_EQ_ALL:
+      cmp_op = PT_EQ;
+      break;
+    case PT_IS_NOT_IN:
+    case PT_NE_SOME:
+    case PT_NE_ALL:
+      cmp_op = PT_NE;
+      break;
+    case PT_GE_SOME:
+    case PT_GE_ALL:
+      cmp_op = PT_GE;
+      break;
+    case PT_GT_SOME:
+    case PT_GT_ALL:
+      cmp_op = PT_GT;
+      break;
+    case PT_LT_SOME:
+    case PT_LT_ALL:
+      cmp_op = PT_LT;
+      break;
+    default:
+      cmp_op = PT_LE;
+      break;
+    }
+
+  set = expr->info.expr.arg2;
+  while (set != NULL && set->node_type == PT_EXPR && set->info.expr.op == PT_CAST)
+    {
+      set = set->info.expr.arg1;
+    }
+
+  if (set == NULL)
+    {
+      return QO_NULL_EVAL_ANY;
+    }
+
+  if ((set->node_type == PT_VALUE && set->info.value.is_false_where)
+      || (PT_IS_QUERY_NODE_TYPE (set->node_type) && qo_null_query_is_empty (parser, set, target)))
+    {
+      return on_empty;
+    }
+
+  if (set->node_type == PT_VALUE && PT_IS_SET_TYPE (set))
+    {
+      elem = set->info.value.data_value.set;
+    }
+  else if (set->node_type == PT_FUNCTION
+	   && (set->info.function.function_type == F_SET || set->info.function.function_type == F_MULTISET
+	       || set->info.function.function_type == F_SEQUENCE))
+    {
+      elem = set->info.function.arg_list;
+    }
+  else
+    {
+      /* rows of a subquery, or elements not known: a NULL left operand compares UNKNOWN with each of them */
+      return (left == QO_NULL_EVAL_UNKNOWN) ? (QO_NULL_EVAL_UNKNOWN | on_empty) : QO_NULL_EVAL_ANY;
+    }
+
+  /* FALSE and TRUE are what OR and AND start from */
+  values = on_empty;
+  for (; elem != NULL; elem = elem->next)
+    {
+      cmp = QO_NULL_EVAL_STRICT (left, qo_null_eval (parser, elem, target));
+      if (cmp != QO_NULL_EVAL_UNKNOWN)
+	{
+	  int row_cmp = qo_null_eval_row_compare (parser, cmp_op, expr->info.expr.arg1, elem, target);
+
+	  cmp = (row_cmp < 0) ? cmp : row_cmp;
+	}
+
+      values = qo_null_eval_combine (is_all ? PT_AND : PT_OR, values, cmp);
+    }
+
+  return values;
+}
+
+/*
+ * qo_null_eval_expr () - the values of an expression while the target columns are NULL
+ *   return: set of QO_NULL_EVAL_* values
+ *   parser(in):
+ *   expr(in): PT_EXPR node
+ *   target(in): the columns taken as NULL
+ *
+ * Note: an operation not listed is taken to be NULL when any of its operands is; one that can be other than NULL on a
+ *	 NULL operand is listed, as one whose later operand is an option that a NULL leaves at its default (ESCAPE NULL,
+ *	 WEEK (d, NULL)).
+ */
+static int
+qo_null_eval_expr (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * target)
+{
+  PT_OP_TYPE op = expr->info.expr.op;
+  PT_NODE *arg1 = expr->info.expr.arg1, *arg2 = expr->info.expr.arg2, *alt;
+  int left, values, alt_values;
+
+  if (op == PT_EQ || op == PT_NE || op == PT_GE || op == PT_GT || op == PT_LT || op == PT_LE)
+    {
+      /* a comparison of rows; a row IN list can be rewritten to an OR of these */
+      values = qo_null_eval_row_compare (parser, op, arg1, arg2, target);
+      if (values >= 0)
+	{
+	  return values;
+	}
+    }
+
+  switch (op)
+    {
+    case PT_AND:
+    case PT_OR:
+    case PT_XOR:
+      return qo_null_eval_combine (op, qo_null_eval_list (parser, arg1, target, true),
+				   qo_null_eval_list (parser, arg2, target, true));
+
+    case PT_NOT:
+      return qo_null_eval_map (qo_null_eval_list (parser, arg1, target, true), QO_NULL_EVAL_FALSE, QO_NULL_EVAL_TRUE,
+			       QO_NULL_EVAL_UNKNOWN);
+
+    case PT_IS_NULL:
+      return qo_null_eval_map (qo_null_eval_list (parser, arg1, target, true), QO_NULL_EVAL_FALSE, QO_NULL_EVAL_FALSE,
+			       QO_NULL_EVAL_TRUE);
+
+    case PT_IS_NOT_NULL:
+      return qo_null_eval_map (qo_null_eval_list (parser, arg1, target, true), QO_NULL_EVAL_TRUE, QO_NULL_EVAL_TRUE,
+			       QO_NULL_EVAL_FALSE);
+
+    case PT_IS:
+    case PT_IS_NOT:
+      /* p IS [NOT] TRUE, FALSE or UNKNOWN */
+      if (arg2 == NULL || arg2->node_type != PT_VALUE)
+	{
+	  return QO_NULL_EVAL_ANY;
+	}
+
+      left = qo_null_eval_list (parser, arg1, target, true);
+      if (arg2->type_enum == PT_TYPE_NULL)
+	{
+	  values = qo_null_eval_map (left, QO_NULL_EVAL_FALSE, QO_NULL_EVAL_FALSE, QO_NULL_EVAL_TRUE);
+	}
+      else if (arg2->type_enum == PT_TYPE_LOGICAL || arg2->type_enum == PT_TYPE_INTEGER)
+	{
+	  values = ((arg2->info.value.data_value.i != 0)
+		    ? qo_null_eval_map (left, QO_NULL_EVAL_TRUE, QO_NULL_EVAL_FALSE, QO_NULL_EVAL_FALSE)
+		    : qo_null_eval_map (left, QO_NULL_EVAL_FALSE, QO_NULL_EVAL_TRUE, QO_NULL_EVAL_FALSE));
+	}
+      else
+	{
+	  return QO_NULL_EVAL_ANY;
+	}
+
+      return ((op == PT_IS) ? values
+	      : qo_null_eval_map (values, QO_NULL_EVAL_FALSE, QO_NULL_EVAL_TRUE, QO_NULL_EVAL_UNKNOWN));
+
+    case PT_BETWEEN:
+    case PT_NOT_BETWEEN:
+      /* x BETWEEN lo AND hi is (x >= lo) AND (x <= hi), and NOT BETWEEN is its negation; a rewrite leaves other
+       * bounds, as LIKE '1%' does x BETWEEN '1' GE_LT '2', and each bound compares x as a comparison does */
+      if (arg2 == NULL || arg2->node_type != PT_EXPR)
+	{
+	  return QO_NULL_EVAL_ANY;
+	}
+
+      left = qo_null_eval_list (parser, arg1, target, true);
+      switch (arg2->info.expr.op)
+	{
+	case PT_BETWEEN_AND:
+	case PT_BETWEEN_GE_LE:
+	case PT_BETWEEN_GE_LT:
+	case PT_BETWEEN_GT_LE:
+	case PT_BETWEEN_GT_LT:
+	  values = qo_null_eval_combine (PT_AND,
+					 QO_NULL_EVAL_STRICT (left,
+							      qo_null_eval_list (parser, arg2->info.expr.arg1, target,
+										 true)),
+					 QO_NULL_EVAL_STRICT (left,
+							      qo_null_eval_list (parser, arg2->info.expr.arg2, target,
+										 true)));
+	  break;
+
+	case PT_BETWEEN_EQ_NA:
+	case PT_BETWEEN_GE_INF:
+	case PT_BETWEEN_GT_INF:
+	case PT_BETWEEN_INF_LE:
+	case PT_BETWEEN_INF_LT:
+	  values = QO_NULL_EVAL_STRICT (left, qo_null_eval_list (parser, arg2->info.expr.arg1, target, true));
+	  break;
+
+	default:
+	  return QO_NULL_EVAL_ANY;
+	}
+      return ((op == PT_BETWEEN) ? values
+	      : qo_null_eval_map (values, QO_NULL_EVAL_FALSE, QO_NULL_EVAL_TRUE, QO_NULL_EVAL_UNKNOWN));
+
+    case PT_RANGE:
+      /* an OR over the alternatives on or_next, each comparing x with one or two bounds */
+      left = qo_null_eval_list (parser, arg1, target, true);
+      if (qo_null_eval_row (parser, arg1, target) == QO_NULL_ROW_ALL)
+	{
+	  /* compares UNKNOWN with each bound, as a NULL does */
+	  left = QO_NULL_EVAL_UNKNOWN;
+	}
+      values = QO_NULL_EVAL_FALSE;
+      for (alt = arg2; alt != NULL; alt = alt->or_next)
+	{
+	  if (alt->node_type != PT_EXPR)
+	    {
+	      return QO_NULL_EVAL_ANY;
+	    }
+
+	  switch (alt->info.expr.op)
+	    {
+	    case PT_BETWEEN_EQ_NA:
+	      alt_values = QO_NULL_EVAL_STRICT (left, qo_null_eval (parser, alt->info.expr.arg1, target));
+	      if (alt_values != QO_NULL_EVAL_UNKNOWN)
+		{
+		  /* a row IN list becomes a RANGE of row equalities */
+		  int row_cmp = qo_null_eval_row_compare (parser, PT_EQ, arg1, alt->info.expr.arg1, target);
+
+		  alt_values = (row_cmp < 0) ? alt_values : row_cmp;
+		}
+	      break;
+
+	    case PT_BETWEEN_GE_INF:
+	    case PT_BETWEEN_GT_INF:
+	    case PT_BETWEEN_INF_LE:
+	    case PT_BETWEEN_INF_LT:
+	      alt_values = QO_NULL_EVAL_STRICT (left, qo_null_eval (parser, alt->info.expr.arg1, target));
+	      break;
+
+	    case PT_BETWEEN_AND:
+	    case PT_BETWEEN_GE_LE:
+	    case PT_BETWEEN_GE_LT:
+	    case PT_BETWEEN_GT_LE:
+	    case PT_BETWEEN_GT_LT:
+	      alt_values = qo_null_eval_combine (PT_AND,
+						 QO_NULL_EVAL_STRICT (left,
+								      qo_null_eval (parser, alt->info.expr.arg1,
+										    target)),
+						 QO_NULL_EVAL_STRICT (left,
+								      qo_null_eval (parser, alt->info.expr.arg2,
+										    target)));
+	      break;
+
+	    default:
+	      return QO_NULL_EVAL_ANY;
+	    }
+
+	  values = qo_null_eval_combine (PT_OR, values, alt_values);
+	}
+
+      return values;
+
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+    case PT_EQ_SOME:
+    case PT_NE_SOME:
+    case PT_GE_SOME:
+    case PT_GT_SOME:
+    case PT_LT_SOME:
+    case PT_LE_SOME:
+    case PT_EQ_ALL:
+    case PT_NE_ALL:
+    case PT_GE_ALL:
+    case PT_GT_ALL:
+    case PT_LT_ALL:
+    case PT_LE_ALL:
+      return qo_null_eval_quantified (parser, expr, target);
+
+    case PT_EXISTS:
+      if (arg1 != NULL && arg1->node_type == PT_VALUE && arg1->info.value.is_false_where)
+	{
+	  return QO_NULL_EVAL_FALSE;
+	}
+
+      if (arg1 == NULL || !PT_IS_QUERY_NODE_TYPE (arg1->node_type))
+	{
+	  return QO_NULL_EVAL_ANY;
+	}
+
+      return qo_null_query_is_empty (parser, arg1, target) ? QO_NULL_EVAL_FALSE : QO_NULL_EVAL_NOT_NULL;
+
+    case PT_STRCAT:
+    case PT_CONCAT:
+    case PT_PLUS:
+      if (prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING)
+	  && (op != PT_PLUS || !PT_IS_NUMERIC_TYPE (expr->type_enum)))
+	{
+	  /* a NULL operand of a string concatenation is an empty string */
+	  return QO_NULL_EVAL_ANY;
+	}
+      [[fallthrough]];
+
+    case PT_EQ:
+    case PT_NE:
+    case PT_GE:
+    case PT_GT:
+    case PT_LT:
+    case PT_LE:
+    case PT_LIKE:
+    case PT_NOT_LIKE:
+    case PT_RLIKE:
+    case PT_NOT_RLIKE:
+    case PT_RLIKE_BINARY:
+    case PT_NOT_RLIKE_BINARY:
+    case PT_MINUS:
+    case PT_TIMES:
+    case PT_DIVIDE:
+    case PT_MOD:
+    case PT_MODULUS:
+    case PT_DIV:
+    case PT_BIT_AND:
+    case PT_BIT_OR:
+    case PT_BIT_XOR:
+    case PT_BITSHIFT_LEFT:
+    case PT_BITSHIFT_RIGHT:
+      /* NULL when either operand is NULL; the ESCAPE of LIKE is in a PT_LIKE_ESCAPE operand, NULL by its pattern */
+      return QO_NULL_EVAL_STRICT (qo_null_eval_list (parser, arg1, target, true),
+				  qo_null_eval_list (parser, arg2, target, true));
+
+    case PT_CASE:
+    case PT_DECODE:
+    case PT_IF:
+    case PT_COALESCE:
+    case PT_NVL:
+    case PT_NVL2:
+    case PT_IFNULL:
+    case PT_ISNULL:
+    case PT_CONCAT_WS:
+    case PT_NULLIF:
+    case PT_FIELD:
+    case PT_NULLSAFE_EQ:
+    case PT_TYPEOF:
+    case PT_COERCIBILITY:
+    case PT_RAND:
+    case PT_DRAND:
+    case PT_RANDOM:
+    case PT_DRANDOM:
+    case PT_DEFAULTF:
+    case PT_INCR:
+    case PT_DECR:
+    case PT_PRIOR:
+    case PT_QPRIOR:
+    case PT_CONNECT_BY_ROOT:
+    case PT_SYS_CONNECT_BY_PATH:
+    case PT_PATH_EXPR_SET:
+    case PT_OID_OF_DUPLICATE_KEY:
+      /* can be other than NULL on a NULL operand, or reads another row */
+      return QO_NULL_EVAL_ANY;
+
+    case PT_LIKE_ESCAPE:
+    case PT_LIKE_LOWER_BOUND:
+    case PT_LIKE_UPPER_BOUND:
+    case PT_WEEKF:
+      /* NULL by the first operand only: a NULL later operand is an option left at its default - LIKE and its bounds
+       * take a NULL escape character as none, WEEK (d, NULL) takes the default mode */
+      return QO_NULL_EVAL_STRICT (qo_null_eval_list (parser, arg1, target, true), QO_NULL_EVAL_ANY);
+
+    case PT_REPLACE:
+      if (prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING))
+	{
+	  /* a NULL search or replacement string is an empty string */
+	  return QO_NULL_EVAL_ANY;
+	}
+      [[fallthrough]];
+
+    default:
+      /* NULL when any operand is NULL, and the target column may be any of them; an operator that can be other than
+       * NULL on a NULL operand is listed above */
+      values = QO_NULL_EVAL_STRICT (qo_null_eval_list (parser, arg1, target, true),
+				    qo_null_eval_list (parser, arg2, target, true));
+      return ((expr->info.expr.arg3 == NULL) ? values
+	      : QO_NULL_EVAL_STRICT (values, qo_null_eval_list (parser, expr->info.expr.arg3, target, true)));
+    }
+}
+
+/*
+ * qo_null_eval () - the values of an expression while the target columns are NULL
+ *   return: set of QO_NULL_EVAL_* values; for a value that is not a predicate, QO_NULL_EVAL_NOT_NULL stands for every
+ *	     value but NULL
+ *   parser(in):
+ *   node(in): the expression, without what it links with next or or_next
+ *   target(in): the columns taken as NULL
+ */
+static int
+qo_null_eval (PARSER_CONTEXT * parser, PT_NODE * node, QO_NULL_TARGET * target)
+{
+  PT_NODE *arg;
+  int i, nstrict;
+
+  if (node == NULL)
+    {
+      return QO_NULL_EVAL_ANY;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_NAME:
+      return qo_null_target_matches (parser, node, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
+
+    case PT_DOT_:
+      /* a path from a NULL object, as qo_replace_spec_name_null () takes it */
+      return qo_null_target_matches (parser, node->info.dot.arg2, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
+
+    case PT_VALUE:
+      return (node->type_enum == PT_TYPE_NULL) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_NOT_NULL;
+
+    case PT_EXPR:
+      return qo_null_eval_expr (parser, node, target);
+
+    case PT_FUNCTION:
+      switch (node->info.function.function_type)
+	{
+	case F_INSERT_SUBSTRING:
+	  if (prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING))
+	    {
+	      /* a NULL string is an empty string */
+	      return QO_NULL_EVAL_ANY;
+	    }
+	  [[fallthrough]];
+
+	case F_JSON_MERGE:
+	case F_JSON_MERGE_PATCH:
+	case F_JSON_REMOVE:
+	case F_JSON_GET_ALL_PATHS:
+	case F_JSON_KEYS:
+	case F_JSON_CONTAINS_PATH:
+	case F_JSON_EXTRACT:
+	case F_JSON_CONTAINS:
+	case F_JSON_DEPTH:
+	case F_JSON_LENGTH:
+	case F_JSON_PRETTY:
+	case F_JSON_QUOTE:
+	case F_JSON_TYPE:
+	case F_JSON_UNQUOTE:
+	case F_JSON_VALID:
+	case F_REGEXP_COUNT:
+	case F_REGEXP_INSTR:
+	case F_REGEXP_LIKE:
+	case F_REGEXP_REPLACE:
+	case F_REGEXP_SUBSTR:
+	  /* NULL when any argument is NULL */
+	  nstrict = -1;
+	  break;
+
+	case F_JSON_SEARCH:
+	  /* JSON_SEARCH (doc, one_or_all, str, escape, ...): a NULL escape is the default one */
+	  nstrict = 3;
+	  break;
+
+	case F_ELT:
+	case F_JSON_INSERT:
+	case F_JSON_REPLACE:
+	case F_JSON_SET:
+	case F_JSON_ARRAY_APPEND:
+	case F_JSON_ARRAY_INSERT:
+	  /* NULL by the index or the document; a NULL value to put in the document is a JSON null */
+	  nstrict = 1;
+	  break;
+
+	default:
+	  /* JSON_ARRAY (NULL) and JSON_OBJECT ('k', NULL) are not NULL; collections, aggregates and methods */
+	  return QO_NULL_EVAL_ANY;
+	}
+
+      for (arg = node->info.function.arg_list, i = 0; arg != NULL && i != nstrict; arg = arg->next, i++)
+	{
+	  if (qo_null_eval (parser, arg, target) == QO_NULL_EVAL_UNKNOWN)
+	    {
+	      return QO_NULL_EVAL_UNKNOWN;
+	    }
+	}
+
+      return QO_NULL_EVAL_ANY;
+
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return qo_null_query_value_is_null (parser, node, target) ? QO_NULL_EVAL_UNKNOWN : QO_NULL_EVAL_ANY;
+
+    default:
+      /* a host variable, a method call, ... */
+      return QO_NULL_EVAL_ANY;
+    }
+}
+
+/* what qo_null_fold_rejects () looks for in a term */
+typedef struct qo_null_fold_info QO_NULL_FOLD_INFO;
+struct qo_null_fold_info
+{
+  QO_NULL_TARGET *target;	/* the columns taken as NULL */
+  int subqueries;		/* scalar subqueries replaced by the value of no input row */
+  bool ok;			/* every leaf is a constant once they and the target columns are replaced */
+};
+
+/*
+ * qo_null_empty_agg_value () - the value of an aggregate of no input row
+ *   return: 0 for COUNT (0), 1 for the aggregates of NULL, -1 for one not known here
+ *   node(in): a function
+ */
+static int
+qo_null_empty_agg_value (PT_NODE * node)
+{
+  if (node->node_type != PT_FUNCTION || PT_IS_ANALYTIC_NODE (node))
+    {
+      return -1;
+    }
+
+  switch (node->info.function.function_type)
+    {
+    case PT_COUNT:
+    case PT_COUNT_STAR:
+      return 0;
+
+    case PT_MIN:
+    case PT_MAX:
+    case PT_SUM:
+    case PT_AVG:
+    case PT_STDDEV:
+    case PT_VARIANCE:
+    case PT_STDDEV_POP:
+    case PT_VAR_POP:
+    case PT_STDDEV_SAMP:
+    case PT_VAR_SAMP:
+    case PT_AGG_BIT_AND:
+    case PT_AGG_BIT_OR:
+    case PT_AGG_BIT_XOR:
+    case PT_GROUP_CONCAT:
+    case PT_JSON_ARRAYAGG:
+    case PT_JSON_OBJECTAGG:
+    case PT_MEDIAN:
+    case PT_PERCENTILE_CONT:
+    case PT_PERCENTILE_DISC:
+      return 1;
+
+    default:
+      return -1;
+    }
+}
+
+/*
+ * qo_null_fold_item_pre () - is a leaf of the select item a constant, an aggregate or a target column?
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_NULL_FOLD_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_null_fold_item_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_NULL_FOLD_INFO *info = (QO_NULL_FOLD_INFO *) arg;
+
+  if (node->node_type == PT_FUNCTION && pt_is_aggregate_function (parser, node))
+    {
+      if (qo_null_empty_agg_value (node) < 0)
+	{
+	  info->ok = false;
+	}
+      info->subqueries++;	/* counts the aggregates here */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (node->node_type == PT_NAME)
+    {
+      info->ok = info->ok && qo_null_target_matches (parser, node, info->target);
+    }
+  else if (node->node_type != PT_VALUE && node->node_type != PT_EXPR && node->node_type != PT_DATA_TYPE)
+    {
+      /* a host variable, a subquery, a function other than an aggregate, ... */
+      info->ok = false;
+    }
+
+  if (!info->ok)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_null_subquery_has_empty_value () - is the value of a scalar subquery the value of no input row while the target
+ *				     columns are NULL, and can it be computed?
+ *   return: bool
+ *   parser(in):
+ *   query(in): subquery
+ *   target(in): the columns taken as NULL
+ *
+ * Note: an aggregate with no GROUP BY makes one row of no row: COUNT is 0 and the others are NULL, and the select
+ *	 item over them is computed from those (COUNT (*) > 0 and MAX (x) + 0 > 0 are FALSE then).
+ */
+static bool
+qo_null_subquery_has_empty_value (PARSER_CONTEXT * parser, PT_NODE * query, QO_NULL_TARGET * target)
+{
+  QO_NULL_FOLD_INFO item_info;
+  PT_NODE *item;
+
+  if (query->node_type != PT_SELECT || query->info.query.q.select.group_by != NULL
+      || query->info.query.q.select.having != NULL || query->info.query.q.select.connect_by != NULL
+      || query->info.query.q.select.start_with != NULL || query->info.query.limit != NULL
+      || query->info.query.orderby_for != NULL)
+    {
+      return false;
+    }
+
+  item = query->info.query.q.select.list;
+  if (item == NULL || item->next != NULL)
+    {
+      return false;
+    }
+
+  item_info.target = target;
+  item_info.subqueries = 0;
+  item_info.ok = true;
+  (void) parser_walk_tree (parser, item, qo_null_fold_item_pre, &item_info, NULL, NULL);
+  if (!item_info.ok || item_info.subqueries == 0)
+    {
+      return false;
+    }
+
+  return qo_null_where_rejects (parser, query->info.query.q.select.where, target);
+}
+
+/*
+ * qo_null_fold_check_pre () - can the term be folded with the subqueries and target columns replaced?
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_NULL_FOLD_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_null_fold_check_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_NULL_FOLD_INFO *info = (QO_NULL_FOLD_INFO *) arg;
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      if (qo_null_subquery_has_empty_value (parser, node, info->target))
+	{
+	  info->subqueries++;
+	  *continue_walk = PT_LIST_WALK;
+	}
+      else
+	{
+	  info->ok = false;
+	}
+      break;
+
+    case PT_NAME:
+      info->ok = qo_null_target_matches (parser, node, info->target);
+      break;
+
+    case PT_VALUE:
+    case PT_DATA_TYPE:
+      break;
+
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_IS_IN:
+	case PT_IS_NOT_IN:
+	case PT_EQ_SOME:
+	case PT_NE_SOME:
+	case PT_GE_SOME:
+	case PT_GT_SOME:
+	case PT_LT_SOME:
+	case PT_LE_SOME:
+	case PT_EQ_ALL:
+	case PT_NE_ALL:
+	case PT_GE_ALL:
+	case PT_GT_ALL:
+	case PT_LT_ALL:
+	case PT_LE_ALL:
+	case PT_EXISTS:
+	  /* the subquery there is a set of rows, not a value */
+	  info->ok = false;
+	  break;
+
+	default:
+	  break;
+	}
+      break;
+
+    default:
+      /* a host variable, a function, a method call, ... */
+      info->ok = false;
+      break;
+    }
+
+  if (!info->ok)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_null_fold_empty_agg_pre () - replace an aggregate by its value of no input row and a target column by NULL
+ *   return: node or its replacement
+ *   parser(in):
+ *   node(in):
+ *   arg(in): QO_NULL_TARGET
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_null_fold_empty_agg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_NULL_TARGET *target = (QO_NULL_TARGET *) arg;
+  PT_NODE *value;
+  int agg_value = -1;
+
+  if (node->node_type == PT_FUNCTION && (agg_value = qo_null_empty_agg_value (node)) >= 0)
+    {
+      value = (agg_value == 0) ? pt_make_integer_value (parser, 0) : parser_new_node (parser, PT_VALUE);
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (node->node_type == PT_NAME && qo_null_target_matches (parser, node, target))
+    {
+      value = parser_new_node (parser, PT_VALUE);
+    }
+  else
+    {
+      return node;
+    }
+
+  if (value == NULL)
+    {
+      return node;
+    }
+  if (agg_value != 0)
+    {
+      value->type_enum = PT_TYPE_NULL;
+    }
+  value->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return value;
+}
+
+/*
+ * qo_null_fold_replace_pre () - replace a scalar subquery by its select item of no input row and a target column by
+ *				 NULL
+ *   return: node or its replacement
+ *   parser(in):
+ *   node(in):
+ *   arg(in): QO_NULL_TARGET
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_null_fold_replace_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_NULL_TARGET *target = (QO_NULL_TARGET *) arg;
+  PT_NODE *item;
+
+  if (node->node_type != PT_SELECT)
+    {
+      return qo_null_fold_empty_agg_pre (parser, node, arg, continue_walk);
+    }
+
+  item = parser_copy_tree (parser, node->info.query.q.select.list);
+  if (item == NULL)
+    {
+      return node;
+    }
+  item->alias_print = NULL;
+  item = parser_walk_tree (parser, item, qo_null_fold_empty_agg_pre, target, NULL, NULL);
+  item->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+  *continue_walk = PT_LIST_WALK;
+
+  return item;
+}
+
+/*
+ * qo_null_fold_rejects () - is the term FALSE or UNKNOWN once its scalar subqueries take their value of no input row?
+ *   return: bool
+ *   parser(in):
+ *   expr(in): the term, without the terms it links with next
+ *   target(in): the columns taken as NULL
+ *
+ * Note: qo_null_eval () knows a subquery only as NULL or not; COUNT (*) of no row is 0 and (SELECT COUNT (*) ...) > 0
+ *	 is FALSE.  A copy of the term with the subqueries whose WHERE rejects every row replaced by their value of no
+ *	 row and the target columns by NULL is folded; every leaf must be a constant then, since folding takes an
+ *	 operation as NULL when one operand is NULL whatever the others are.  With oracle_style_empty_string, folding
+ *	 takes NULL as '' in NULL + 0 and the executor does not, so the copy is not folded.
+ */
+static bool
+qo_null_fold_rejects (PARSER_CONTEXT * parser, PT_NODE * expr, QO_NULL_TARGET * target)
+{
+  QO_NULL_FOLD_INFO info;
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
+  PT_NODE *copy;
+  bool result;
+
+  if (expr == NULL || expr->or_next != NULL || pt_has_error (parser)
+      || prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING))
+    {
+      return false;
+    }
+
+  info.target = target;
+  info.subqueries = 0;
+  info.ok = true;
+  (void) parser_walk_tree (parser, expr, qo_null_fold_check_pre, &info, NULL, NULL);
+  if (!info.ok || info.subqueries == 0)
+    {
+      return false;
+    }
+
+  copy = parser_copy_tree (parser, expr);
+  if (copy == NULL)
+    {
+      return false;
+    }
+  copy = parser_walk_tree (parser, copy, qo_null_fold_replace_pre, target, NULL, NULL);
+  if (copy == NULL || !pt_is_const_expr_node (copy))
+    {
+      parser_free_tree (parser, copy);
+      return false;
+    }
+
+  sc_info.top_node = copy;
+  copy = pt_semantic_type (parser, copy, &sc_info);
+  result = (copy != NULL && copy->node_type == PT_VALUE && !pt_has_error (parser)
+	    && pt_false_search_condition (parser, copy));
+  parser_free_tree (parser, copy);
+
+  if (pt_has_error (parser))
+    {
+      /* only wanted the value of the copy */
+      parser_free_tree (parser, parser->error_msgs);
+      parser->error_msgs = NULL;
+    }
+
+  return result;
+}
+
+/*
+ * qo_expr_rejects_null () - can the term not be TRUE when the column, or all the columns of the spec, are NULL?
+ *   return: true if the term is FALSE or UNKNOWN whatever the other columns are
+ *   parser(in):
+ *   expr(in): the term, without the terms it links with next
+ *   spec_id(in): spec of the columns
+ *   name(in): the column, or NULL for all the columns of the spec
+ *
+ * Note: qo_check_nullable_op () looks at the operators one at a time; this follows the three-valued logic of the term
+ *	 through IS FALSE, NOT BETWEEN, an OR under IS TRUE, NULLIF and the like, and a subquery that returns no row.
+ */
+bool
+qo_expr_rejects_null (PARSER_CONTEXT * parser, PT_NODE * expr, UINTPTR spec_id, PT_NODE * name)
+{
+  QO_NULL_TARGET target;
+
+  target.spec_id = spec_id;
+  target.name = name;
+
+  if (!(qo_null_eval_list (parser, expr, &target, false) & QO_NULL_EVAL_TRUE))
+    {
+      return true;
+    }
+
+  return qo_null_fold_rejects (parser, expr, &target);
 }
 
 
@@ -490,6 +1853,257 @@ qo_is_reduceable_const (PT_NODE * expr)
 }
 
 /*
+ * qo_is_exact_compare_const () - does 'expr = val' fix expr to a single value?
+ *   return: false if the comparison may be done in an approximate numeric type
+ *   parser(in):
+ *   expr(in): expression compared with the constant
+ *   val(in): constant side of the comparison
+ *
+ * Note: BIGINT/NUMERIC compared with a non exact numeric value is done in DOUBLE, so distinct values can match.
+ *   A host variable is judged by the type its position is compiled for (a plan is not reused for another bind
+ *   type); an untyped one is not exact.
+ *   NUMERIC of precision DBL_DIG or less is exact anyway: DOUBLE keeps its distinct values distinct.
+ */
+bool
+qo_is_exact_compare_const (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * val)
+{
+  if (expr->type_enum != PT_TYPE_BIGINT && expr->type_enum != PT_TYPE_NUMERIC)
+    {
+      return true;
+    }
+
+  if (expr->type_enum == PT_TYPE_NUMERIC && expr->data_type != NULL
+      && expr->data_type->info.data_type.precision <= DBL_DIG)
+    {
+      return true;
+    }
+
+  if (val->node_type == PT_HOST_VAR && val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
+    {
+      TP_DOMAIN *domain = pt_host_var_position_domain (parser, val->info.host_var.index);
+      if (domain != NULL)
+	{
+	  switch (TP_DOMAIN_TYPE (domain))
+	    {
+	    case DB_TYPE_SHORT:
+	    case DB_TYPE_INTEGER:
+	    case DB_TYPE_BIGINT:
+	    case DB_TYPE_NUMERIC:
+	      return true;
+	    default:
+	      return false;
+	    }
+	}
+    }
+
+  switch (val->type_enum)
+    {
+    case PT_TYPE_SMALLINT:
+    case PT_TYPE_INTEGER:
+    case PT_TYPE_BIGINT:
+    case PT_TYPE_NUMERIC:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_bind_copy_user_position () - CBRD-27583: the user position a bind's copies read: a user host variable's own,
+ *   or that of a bind copy a translation already positioned (a later translation, or a copy copied again); -1 for an
+ *   auto-parameterized literal or another derived position, whose copies share its value as a literal's do
+ */
+static int
+qo_bind_copy_user_position (PARSER_CONTEXT * parser, PT_NODE * hv)
+{
+  const int index = hv->info.host_var.index;
+  if (hv->info.host_var.var_type != PT_HOST_IN || index < 0)
+    {
+      return -1;
+    }
+  if (index < parser->host_var_count)
+    {
+      return index;
+    }
+  return pt_is_padded_host_var (parser, index) ? parser->host_var_derived_from[index] : -1;
+}
+
+/*
+ * qo_bind_copy_domain () - CBRD-27583: the domain the copies of a bind equal to CHAR column column read, the
+ *   column's (length, codeset, collation), as the reduction of a literal casts it, so a copy compares as c4 = vc does
+ *   (c4 = vc and c4 = ? with 12 rejects vc = '12'). NULL when they cannot read it:
+ *   a value with no text (pt_cast_bind_copy_value refuses it: the terms stay unreduced), or a later translation that
+ *   finds no such position of the first one
+ */
+static TP_DOMAIN *
+qo_bind_copy_domain (PARSER_CONTEXT * parser, PT_NODE * column, PT_NODE * hv)
+{
+  const int user = qo_bind_copy_user_position (parser, hv);
+  if (user < 0)
+    {
+      return NULL;
+    }
+  /* as the reduction of a literal takes arg1's domain below */
+  TP_DOMAIN *domain = pt_node_to_db_domain (parser, column, NULL);
+  domain = domain != NULL ? tp_domain_cache (domain) : NULL;
+  if (domain == NULL || TP_DOMAIN_TYPE (domain) != DB_TYPE_CHAR)
+    {
+      return NULL;
+    }
+  /* without a value (a PREPARE without values, a NULL) the copies share the bind: a later value with no text
+   * fails at its bind (pt_set_derived_host_variable) */
+  const DB_VALUE *value = parser->host_variables != NULL ? &parser->host_variables[user] : NULL;
+  if (value != NULL && !DB_IS_NULL (value))
+    {
+      DB_VALUE cast;
+      db_make_null (&cast);
+      const bool casts = pt_cast_bind_copy_value (value, &cast, domain);
+      pr_clear_value (&cast);
+      if (!casts)
+	{
+	  return NULL;
+	}
+    }
+  if (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later
+      && !pt_padded_host_var_position_exists (parser, user, domain))
+    {
+      return NULL;
+    }
+  return domain;
+}
+
+/*
+ * qo_find_column_pre () - whether a tree reads a column
+ */
+static PT_NODE *
+qo_find_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (node->node_type == PT_NAME && node->info.name.meta_class != PT_PARAMETER)
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  else if (PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+    }
+  return node;
+}
+
+/*
+ * qo_unmark_constant_function_index () - clear the function index mark of an expression the equality substitution
+ *					   left without a column
+ *
+ * Note: nvl (x.b, -1) under an index on nvl (b, -1) is marked as the index expression (PT_EXPR_INFO_FUNCTION_INDEX),
+ *	 and the planner looks up the node of its column by the mark (qo_index_cardinality ()).  Once x.b = ?:1 puts
+ *	 the host variable in place of x.b, nvl (?:1, -1) reads no column, and the lookup gave up the plan: the
+ *	 statement then ran with the predicate the optimizer had begun to take apart.
+ */
+static PT_NODE *
+qo_unmark_constant_function_index (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *save_next;
+  bool found = false;
+
+  if (PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (node->node_type == PT_EXPR && PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_FUNCTION_INDEX))
+    {
+      save_next = node->next;
+      node->next = NULL;
+      (void) parser_walk_tree (parser, node, qo_find_column_pre, &found, NULL, NULL);
+      node->next = save_next;
+      if (!found)
+	{
+	  PT_EXPR_INFO_CLEAR_FLAG (node, PT_EXPR_INFO_FUNCTION_INDEX);
+	}
+    }
+  return node;
+}
+
+/* the column an equality substitution is about to replace, see qo_unmark_substituted_function_index () */
+typedef struct qo_substituted_column QO_SUBSTITUTED_COLUMN;
+struct qo_substituted_column
+{
+  PT_NODE *name;		/* the column */
+  bool loc_check;		/* the substitution replaces only at the location of the column */
+  bool found;
+};
+
+/*
+ * qo_find_substituted_column_pre () - whether a tree reads the column the substitution replaces
+ *
+ * Note: the conditions are those of pt_lambda_node ().
+ */
+static PT_NODE *
+qo_find_substituted_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_SUBSTITUTED_COLUMN *column = (QO_SUBSTITUTED_COLUMN *) arg;
+
+  if (PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (node->node_type != PT_NAME || PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_DOT_SPEC))
+    {
+      return node;
+    }
+  if (column->loc_check
+      && (node->info.name.location == 0 || node->info.name.location != column->name->info.name.location))
+    {
+      return node;
+    }
+  if (pt_name_equal (parser, node, column->name))
+    {
+      column->found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * qo_unmark_substituted_function_index () - clear the function index mark of an expression the equality substitution
+ *					      is about to put a constant into
+ *   arg(in): the column the substitution replaces (QO_SUBSTITUTED_COLUMN)
+ *
+ * Note: the mark says the expression is the one an index is built on.  With a constant in place of one of its
+ *	 columns it is not that expression any more, whether or not another column is left in it: an index on
+ *	 concat (a, b) does not hold concat ('x', b).  To be called before the substitution, while the column is
+ *	 still there to be found.
+ */
+static PT_NODE *
+qo_unmark_substituted_function_index (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_SUBSTITUTED_COLUMN *column = (QO_SUBSTITUTED_COLUMN *) arg;
+  PT_NODE *save_next;
+
+  if (PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (node->node_type == PT_EXPR && PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_FUNCTION_INDEX))
+    {
+      column->found = false;
+      save_next = node->next;
+      node->next = NULL;
+      (void) parser_walk_tree (parser, node, qo_find_substituted_column_pre, column, NULL, NULL);
+      node->next = save_next;
+      if (column->found)
+	{
+	  PT_EXPR_INFO_CLEAR_FLAG (node, PT_EXPR_INFO_FUNCTION_INDEX);
+	}
+    }
+  return node;
+}
+
+/*
  * qo_reduce_equality_terms () -
  *   return:
  *   parser(in):
@@ -520,6 +2134,9 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
   PT_NODE *expr_prev = NULL;
   PT_NODE *opd1, *opd2;
   DB_VALUE *dbv1, *dbv2;
+  TP_DOMAIN *pad_domain;
+  PT_NODE *cast_attr;
+  int pad_user;
 
   /* init */
   orgp = wherep;
@@ -539,6 +2156,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	}
 
       col = NULL;		/* init - reserve for constant column of derived-table */
+      pad_domain = NULL;	/* CBRD-27583: the CHAR(n) a bind's copies read, for an equality with a CHAR column */
+      pad_user = -1;
 
       /* check for 1st phase; keep out OR conjunct; 1st init */
       found_equality_term = (expr->or_next == NULL) ? true : false;
@@ -585,6 +2204,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	{
 	  arg1 = (i == 0) ? expr->info.expr.arg1 : expr->info.expr.arg2;
 	  arg2 = (i == 0) ? expr->info.expr.arg2 : expr->info.expr.arg1;
+	  cast_attr = NULL;
 
 	  if (expr->info.expr.op == PT_RANGE)
 	    {
@@ -600,10 +2220,30 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 
 	  if (pt_is_attr (arg1) || pt_is_function_index_expression (arg1))
 	    {
+	      if (arg2->node_type == PT_HOST_VAR && arg1->type_enum == PT_TYPE_CHAR
+		  && qo_bind_copy_user_position (parser, arg2) >= 0)
+		{
+		  /* CBRD-27583: the client sends a VARCHAR bind of a CHAR column unpadded, so a plain copy
+		   * would not compare as c4 = ? does (c4 = vc and c4 = ? must not become vc = ?), and a cast of the
+		   * copy would preset the position's domain for every use (PT_CAST type checking). The copies read
+		   * the column's CHAR(n), padded, from a derived position of their own; without a string value to
+		   * pad, or in a later translation the first one gave no such position, the terms stay as they are.
+		   * An auto-parameterized literal has its value: its copies share it */
+		  pad_domain = qo_bind_copy_domain (parser, arg1, arg2);
+		  if (pad_domain == NULL)
+		    {
+		      continue;
+		    }
+		  pad_user = qo_bind_copy_user_position (parser, arg2);
+		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  found_equality_term = true;
-		  break;	/* immediately break */
+		  if (qo_is_exact_compare_const (parser, arg1, arg2))
+		    {
+		      found_equality_term = true;
+		      break;	/* immediately break */
+		    }
+		  continue;
 		}
 	      else if (pt_is_attr (arg2))
 		{
@@ -611,6 +2251,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      else if (qo_is_cast_attr (arg2))
 		{
+		  cast_attr = arg2;
 		  arg2 = arg2->info.expr.arg1;
 		}
 	      else
@@ -668,8 +2309,14 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 			  col = col->info.name.constant_value;
 			}
 		    }
-		  /* do not reduce PT_NAME that belongs to PT_NODE_LIST to PT_VALUE */
-		  if (attr && col && !PT_IS_VALUE_QUERY (col) && qo_is_reduceable_const (col))
+		  /* do not reduce PT_NAME that belongs to PT_NODE_LIST to PT_VALUE. nor a column the substitution
+		   * below leaves in a cast to another collation (pt_lambda_check_reduce_eq): the added copy of the
+		   * term would stay as it is and be found again at every restart, adding a copy forever. for the same
+		   * reason a copy added here (PT_EXPR_INFO_DO_NOT_AUTOPARAM) is never copied again: the substitution
+		   * turns it into attr = const, so one that still gets here was left as it is */
+		  if (attr && col && !PT_IS_VALUE_QUERY (col) && qo_is_reduceable_const (col)
+		      && !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_DO_NOT_AUTOPARAM)
+		      && !pt_reduce_eq_keeps_cast (parser, arg2->type_enum, arg2, cast_attr))
 		    {
 		      /* add additional equailty-term; is reduced */
 		      PT_NODE *expr_copy = parser_copy_tree (parser, expr);
@@ -743,6 +2390,13 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  if (temp->node_type != PT_EXPR || !pt_is_symmetric_op (temp->info.expr.op))
 	    {
 	      /* skip and go ahead */
+	      continue;
+	    }
+
+	  if (temp->info.expr.op == PT_AND || temp->info.expr.op == PT_OR)
+	    {
+	      /* a factor pt_cnf_where () kept whole is no join term: its operands are predicates, not the
+	       * expressions the cases below compare, and the copy would evaluate the whole factor twice */
 	      continue;
 	    }
 
@@ -946,6 +2600,12 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		  *wherep = save_where_next;
 		  continue;	/* give up */
 		}
+	      if (pad_domain != NULL && temp->node_type == PT_HOST_VAR)
+		{
+		  /* every copy reads the user value as arg1's CHAR(n), padded (pt_assign_host_var_position) */
+		  temp->info.host_var.index = pad_user;
+		  temp->info.host_var.pads_to = pad_domain;
+		}
 	    }
 
 	  arg2 = temp;
@@ -963,8 +2623,18 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 							       (temp->info.name.location > 0 ? true : false), 1,
 							       true /* dont_replace */ );
 	}
+      if (temp->node_type == PT_NAME)
+	{
+	  QO_SUBSTITUTED_COLUMN column;
+
+	  column.name = temp;
+	  column.loc_check = (temp->info.name.location > 0 ? true : false);
+	  column.found = false;
+	  (void) parser_walk_tree (parser, *wherep, qo_unmark_substituted_function_index, &column, NULL, NULL);
+	}
       *wherep = pt_lambda_with_arg (parser, *wherep, arg1, arg2, (temp->info.name.location > 0 ? true : false), 1,
 				    false /* dont_replace: DEFAULT */ );
+      (void) parser_walk_tree (parser, *wherep, qo_unmark_constant_function_index, NULL, NULL, NULL);
 
       /* Leave "wherep" pointing at the begining of the rest of the predicate. We still gurantee loop termination
        * because we have removed a term. future iterations which do not fall into this case will advance to the next
@@ -1039,7 +2709,165 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	}
     }
 
+  if (qo_fold_or_factors (parser, orgp))
+    {
+      /* a factor folded to a conjunction with an equality of its own: reduce with it as with the others, while the
+       * constant is still a literal; a later rewrite of the statement (the SELECT an UPDATE builds) would substitute
+       * the host variable the auto-parameterization makes of it, which other terms then read in another type */
+      qo_reduce_equality_terms (parser, node, orgp);
+    }
+}
 
+/*
+ * qo_fold_or_factors () - fold the factors pt_cnf_where () kept whole and keep the CNF list shape
+ *   return: true when a factor folded to a conjunction that holds an equality of a column with a constant
+ *   parser(in):
+ *   wherep(in/out): CNF list
+ *
+ * Note: The substitution above turns the attribute of an equality term into a constant in every
+ *	 other term, so a disjunct of a factor kept whole can become constant: (o.c <> i.c and
+ *	 o.c < i.c) or (i.c <> i.c) with i.c = 12.  The constant folding that mq_translate () repeats
+ *	 after the rewrite drops such a disjunct, and what remains of the factor may be a conjunction
+ *	 (op PT_AND, or_next NULL), which a CNF list cannot hold as one term: qo_analyze_term () has no
+ *	 term class for it and aborts the plan, which for a join's ON condition fails the query with
+ *	 MSGCAT_RUNTIME_OUTER_JOIN_OPT_FAILED.  A distributed factor never raised this, as each of
+ *	 its clauses folds to one literal.  Fold the kept factors here instead, so the rewrites that
+ *	 follow start from the shape that is evaluated, and put what a factor folds to back in the
+ *	 list in CNF shape:
+ *	 - a smaller disjunction stays the factor it was, marks included, so qo_extract_or_restrictions ()
+ *	   neither derives from it twice nor loses the restriction it derived;
+ *	 - a conjunction or a single predicate becomes one term per conjunct, through pt_cnf_where ()
+ *	   so that a disjunction of single predicates among them takes the or_next shape the range
+ *	   conversion reads; each term is put at the factor's location, which its operands do not carry;
+ *	 - a derived factor (PT_EXPR_INFO_OR_DERIVED) that folds to less than a disjunction is dropped:
+ *	   its origin folds the same way and then holds those conjuncts itself, and a copy without the
+ *	   mark would be counted and evaluated twice;
+ *	 - a factor of a join's ON condition (location > 0) that folds to false is left as it was: a false
+ *	   value there makes the rewrites cut the ON condition down to that value, and the inner scan then
+ *	   reads the whole table for each outer row instead of the index the other terms give it.
+ */
+static bool
+qo_fold_or_factors (PARSER_CONTEXT * parser, PT_NODE ** wherep)
+{
+  PT_NODE *term, *next, *folded, *last, *saved, *dnf, **prevp;
+  bool new_equality = false;
+  SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
+  int marks;
+  short location;
+  bool derived, cnf_start;
+
+  prevp = wherep;
+  while ((term = *prevp) != NULL)
+    {
+      if (!PT_IS_EXPR_NODE_WITH_OPERATOR (term, PT_OR) || term->or_next != NULL)
+	{
+	  prevp = &term->next;	/* not a factor kept whole */
+	  continue;
+	}
+
+      next = term->next;
+      term->next = NULL;
+
+      /* pt_fold_const_expr () frees the factor it replaces, so read it before the fold */
+      marks = PT_EXPR_INFO_IS_FLAGED (term, (PT_EXPR_INFO_CNF_DONE | PT_EXPR_INFO_OR_EXTRACTED
+					     | PT_EXPR_INFO_OR_DERIVED | PT_EXPR_INFO_OR_DERIVED_EXPENSIVE
+					     | PT_EXPR_INFO_OR_DERIVED_COLUMN));
+      derived = PT_EXPR_INFO_IS_FLAGED (term, PT_EXPR_INFO_OR_DERIVED) != 0;
+      cnf_start = term->flag.is_cnf_start;
+      location = term->info.expr.location;
+
+      /* a false value in a join's ON condition drops the other terms of it; see the note above */
+      saved = (term->info.expr.location > 0) ? parser_copy_tree (parser, term) : NULL;
+
+      folded = term;
+      sc_info.top_node = term;
+      sc_info.donot_fold = false;
+      /* a subquery in the factor is left as it is: in the middle of its own rewrite, see the function */
+      if (pt_semantic_type_term_in_place (parser, &folded, &sc_info) != NO_ERROR)
+	{
+	  /* the error is reported, and the statement fails before it is planned; keep what the fold left
+	   * in the list, as the term may be freed */
+	  if (saved != NULL)
+	    {
+	      parser_free_tree (parser, saved);
+	    }
+	  folded->next = next;
+	  *prevp = folded;
+	  return false;
+	}
+
+      if (saved != NULL)
+	{
+	  if (folded != term && folded->node_type == PT_VALUE && pt_false_search_condition (parser, folded))
+	    {
+	      parser_free_tree (parser, folded);
+	      folded = term = saved;
+	    }
+	  else
+	    {
+	      parser_free_tree (parser, saved);
+	    }
+	}
+
+      if (folded == term)
+	{
+	  term->next = next;
+	  *prevp = term;
+	  prevp = &term->next;
+	  continue;
+	}
+
+      if (PT_IS_EXPR_NODE_WITH_OPERATOR (folded, PT_OR))
+	{
+	  PT_EXPR_INFO_SET_FLAG (folded, marks);
+	  folded->flag.is_cnf_start = cnf_start;
+	  folded->next = next;
+	  *prevp = folded;
+	  prevp = &folded->next;
+	}
+      else if (derived)
+	{
+	  parser_free_tree (parser, folded);
+	  *prevp = next;
+	}
+      else
+	{
+	  folded = pt_cnf_where (parser, folded);
+	  for (last = folded;; last = last->next)
+	    {
+	      /* a conjunct was an operand of the factor, and its own location is not the factor's: an operand
+	       * of an ON condition's factor carries 0, which makes it a WHERE term filtering the preserved side */
+	      for (dnf = last; dnf != NULL; dnf = dnf->or_next)
+		{
+		  if (dnf->node_type == PT_EXPR)
+		    {
+		      dnf->info.expr.location = location;
+		    }
+		  else if (dnf->node_type == PT_VALUE)
+		    {
+		      dnf->info.value.location = location;
+		    }
+		}
+	      if (PT_IS_EXPR_NODE_WITH_OPERATOR (last, PT_EQ) && last->or_next == NULL
+		  && ((pt_is_attr (last->info.expr.arg1) && qo_is_reduceable_const (last->info.expr.arg2))
+		      || (pt_is_attr (last->info.expr.arg2) && qo_is_reduceable_const (last->info.expr.arg1))))
+		{
+		  new_equality = true;
+		}
+	      if (last->next == NULL)
+		{
+		  break;
+		}
+	      last->next->flag.is_cnf_start = false;
+	    }
+	  folded->flag.is_cnf_start = cnf_start;
+	  last->next = next;
+	  *prevp = folded;
+	  prevp = &last->next;
+	}
+    }
+
+  return new_equality;
 }
 
 /*
@@ -1063,7 +2891,7 @@ qo_reduce_equality_terms_post (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 
 	  qo_move_on_of_explicit_join_to_where (parser, &node->info.query.q.select.from,
 						&node->info.query.q.select.where);
-	  node->info.query.q.select.where = pt_cnf (parser, node->info.query.q.select.where);
+	  node->info.query.q.select.where = pt_cnf_where (parser, node->info.query.q.select.where);
 	  qo_rewrite_innerjoin (parser, node, NULL, &continue_innerjoin);
 	}
 
@@ -1078,7 +2906,8 @@ qo_reduce_equality_terms_post (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
  * qo_converse_sarg_terms () -
  *   return:
  *   parser(in):
- *   where(in): CNF list of WHERE clause
+ *   where(in): CNF list of WHERE clause, or an operand of AND or OR in one of its terms
+ *   in_tree(in): true if where is such an operand
  *
  * Note:
  *      Convert terms of the form 'constant op attr' to 'attr op constant'
@@ -1109,7 +2938,7 @@ qo_reduce_equality_terms_post (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
  *	prior (attr) between -opd2 and -opd1
  */
 static void
-qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where)
+qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree)
 {
   PT_NODE *cnf_node, *dnf_node, *arg1, *arg2, *arg1_arg1, *arg2_arg1;
   PT_NODE *arg1_prior_father, *arg2_prior_father;
@@ -1165,8 +2994,9 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where)
 	    {
 	      /* term in the form of '-attr between opd1 and opd2' convert to '-attr >= opd1 and -attr <= opd2' */
 
-	      /* check for one range spec */
-	      if (cnf_node == dnf_node && dnf_node->or_next == NULL)
+	      /* check for one range spec; an operand of AND or OR is not a term of the CNF list, and the term
+	       * linked to its next would not be read as a conjunct of it */
+	      if (!in_tree && cnf_node == dnf_node && dnf_node->or_next == NULL)
 		{
 		  arg2 = dnf_node->info.expr.arg2;
 		  assert (arg2->node_type == PT_EXPR);
@@ -1280,7 +3110,9 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where)
 	      arg2_arg1 =
 		((pt_is_expr_node (arg2) && arg2->info.expr.op == PT_UNARY_MINUS) ? arg2->info.expr.arg1 : NULL);
 
-	      if (arg1_arg1 && arg2_arg1)
+	      /* An operator without a converse (pt_converse_op () gives 0, as for <=>) keeps both minus signs, as the
+	       * other two cases below do: removing them would end in writing op 0 over the term's operator. */
+	      if (op_type != 0 && arg1_arg1 && arg2_arg1)
 		{
 		  /* Delete both minus from prior also. */
 		  if (arg1_prior_father)
@@ -1395,9 +3227,9 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where)
 	      /* not CNF form; what do I have to do? */
 
 	      /* traverse left child */
-	      qo_converse_sarg_terms (parser, arg1);
+	      qo_converse_sarg_terms (parser, arg1, true);
 	      /* traverse right child */
-	      qo_converse_sarg_terms (parser, arg2);
+	      qo_converse_sarg_terms (parser, arg2, true);
 
 	    }
 	  else if (op_type == PT_OR)
@@ -1405,9 +3237,9 @@ qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where)
 	      /* not DNF form; what do I have to do? */
 
 	      /* traverse left child */
-	      qo_converse_sarg_terms (parser, arg1);
+	      qo_converse_sarg_terms (parser, arg1, true);
 	      /* traverse right child */
-	      qo_converse_sarg_terms (parser, arg2);
+	      qo_converse_sarg_terms (parser, arg2, true);
 
 	    }
 	  /* sargable term, where 'op_type' is one of '=', '<' '<=', '>', or '>=' */
@@ -1547,8 +3379,8 @@ qo_fold_is_and_not_null (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE ** whe
 	  continue;
 	}
 
-      /* search if there's a term that make this IS NULL/IS NOT NULL node meaningless; that is, a term that has the
-       * same attribute */
+      /* Find a sibling that proves this NULL test redundant or contradictory. Referencing the same
+       * attribute is not enough: a value function or NOT IN over an empty set may accept NULL. */
       found = false;
       for (sibling = *wherep; sibling; sibling = sibling->next)
 	{
@@ -1574,6 +3406,14 @@ qo_fold_is_and_not_null (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE ** whe
 	  if (pt_check_path_eq (parser, node_prior, sibling_prior) == 0
 	      || pt_check_path_eq (parser, node_prior, sibling->info.expr.arg2) == 0)
 	    {
+	      if (sibling->info.expr.op != PT_IS_NULL && sibling->info.expr.op != PT_IS_NOT_NULL
+		  && sibling->info.expr.op != PT_NULLSAFE_EQ && qo_check_nullable_op (sibling))
+		{
+		  /* a NOT IN (subquery), a <> ALL (subquery), a IS NOT TRUE, ... can be TRUE for a NULL 'a', so they
+		   * say nothing about 'a IS NULL' or 'a IS NOT NULL'. */
+		  continue;
+		}
+
 	      found = true;
 	      break;
 	    }
@@ -2070,6 +3910,7 @@ qo_rewrite_one_like_term (PARSER_CONTEXT * const parser, PT_NODE * const like, P
   DB_VALUE compressed_pattern;
   int collation_id;
   INTL_CODESET codeset;
+  PT_COLL_INFER coll_infer;
 
   db_make_null (&compressed_pattern);
 
@@ -2163,17 +4004,7 @@ qo_rewrite_one_like_term (PARSER_CONTEXT * const parser, PT_NODE * const like, P
 	  goto fast_exit;
 	}
 
-      if (escape != NULL)
-	{
-	  pt_free_escape_char (parser, like, pattern, escape);
-	}
-
-      if (pattern_length == 0)
-	{
-	  /* Rewrite this term as equal predicate. */
-	  like->info.expr.op = PT_EQ;
-	}
-      else if (pattern_str[pattern_size - 1] == ' ')
+      if (pattern_length > 0 && pattern_str[pattern_size - 1] == ' ')
 	{
 	  /* If the rightmost character in the pattern is a space we cannot rewrite this term. */
 	  /* TODO It is not clear why this case is not handled. Clarify this issue and improve the comment. It is
@@ -2186,12 +4017,34 @@ qo_rewrite_one_like_term (PARSER_CONTEXT * const parser, PT_NODE * const like, P
 	      /* We can perform the generic rewrite as the string contains non-space characters. */
 	      *perform_generic_rewrite = true;
 	    }
+
+	  /* the escape stays: qo_rewrite_like_for_index_scan () reads it */
+	  goto fast_exit;
 	}
-      else
+
+      if ((pt_get_collation_info (like->info.expr.arg1, &coll_infer) && coll_infer.codeset == INTL_CODESET_BINARY)
+	  || ((like->info.expr.arg1->type_enum != PT_TYPE_CHAR || pattern->type_enum != PT_TYPE_CHAR)
+	      && !prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE)))
 	{
-	  /* Rewrite this term as equal predicate. */
-	  like->info.expr.op = PT_EQ;
+	  /* LIKE lets the compared string end in spaces past the pattern (qstr_eval_like ()), but "=" ignores them
+	   * only between two CHAR (CBRD-23731): v LIKE 'ab' is not v = 'ab' on a VARCHAR, nor c LIKE 'a' || 'b' on a
+	   * CHAR.  A binary CHAR is padded with zero bytes, not spaces, and "=" ignores trailing zero bytes whatever
+	   * ignore_trailing_space is (lang_fastcmp_binary ()) while LIKE does not.
+	   * Keep LIKE, with the generic rewrite for an index scan */
+	  if (last_safe_logical_pos >= 0)
+	    {
+	      *perform_generic_rewrite = true;
+	    }
+	  goto fast_exit;
 	}
+
+      if (escape != NULL)
+	{
+	  pt_free_escape_char (parser, like, pattern, escape);
+	}
+
+      /* Rewrite this term as equal predicate. */
+      like->info.expr.op = PT_EQ;
       goto fast_exit;
     }
 
@@ -2295,7 +4148,9 @@ qo_allocate_like_bound_for_index_scan (PARSER_CONTEXT * const parser, PT_NODE * 
     }
   bound->info.expr.location = like->info.expr.location;
 
-  bound->type_enum = pattern->type_enum;
+  /* CBRD-27583: the bound is the VARCHAR the function makes (db_get_like_optimization_bounds), in the pattern's
+   * codeset and collation, not a CHAR pattern's CHAR: a key element of a CHAR column keeps its own domain */
+  bound->type_enum = pattern->type_enum == PT_TYPE_CHAR ? PT_TYPE_VARCHAR : pattern->type_enum;
 
   expr_pattern = parser_copy_tree (parser, pattern);
   if (expr_pattern == NULL)
@@ -2347,6 +4202,10 @@ qo_allocate_like_bound_for_index_scan (PARSER_CONTEXT * const parser, PT_NODE * 
   /* copy data type */
   assert (bound->data_type == NULL);
   bound->data_type = parser_copy_tree (parser, pattern->data_type);
+  if (bound->data_type != NULL)
+    {
+      bound->data_type->type_enum = bound->type_enum;
+    }
 
   return bound;
 
@@ -2531,6 +4390,108 @@ qo_check_like_expression_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
 }
 
 /*
+ * qo_rewrite_like_in_factor () - the in-place LIKE rewrites on the leaves of a factor kept whole
+ *   return:
+ *   parser(in):
+ *   node(in/out): a disjunct or conjunct of the factor
+ *
+ * Note: qo_rewrite_like_terms () reads the CNF list and the or_next chains, where the distribution
+ *	 put every LIKE; the leaves of a factor pt_cnf_where () kept whole hang off arg1/arg2 of its
+ *	 OR and AND nodes.  Only the rewrites that replace the LIKE node in place apply to a leaf
+ *	 (qo_rewrite_one_like_term ()): col LIKE 'abc' to col = 'abc', col LIKE 'abc%' to a BETWEEN,
+ *	 and col LIKE '%' to col IS NOT NULL, whose selectivity is read from the column where the
+ *	 LIKE is a guess that made a wider OR estimate fewer rows than its own branch.  The generic
+ *	 rewrite adds a term next to the LIKE, which a leaf has no place for.
+ */
+static void
+qo_rewrite_like_in_factor (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *compared_expr, *arg2, *pattern, *escape;
+  bool perform_generic_rewrite;
+
+  for (; node != NULL; node = node->or_next)
+    {
+      if (node->node_type != PT_EXPR)
+	{
+	  continue;
+	}
+
+      if (node->info.expr.op == PT_AND || node->info.expr.op == PT_OR)
+	{
+	  qo_rewrite_like_in_factor (parser, node->info.expr.arg1);
+	  qo_rewrite_like_in_factor (parser, node->info.expr.arg2);
+	  continue;
+	}
+
+      if (node->info.expr.op != PT_LIKE)
+	{
+	  continue;
+	}
+
+      compared_expr = pt_get_first_arg_ignore_prior (node);
+      if (!pt_is_attr (compared_expr) && !qo_is_cast_attr (compared_expr)
+	  && !pt_is_function_index_expr (parser, compared_expr, false))
+	{
+	  continue;
+	}
+
+      arg2 = node->info.expr.arg2;
+      if (PT_IS_EXPR_NODE_WITH_OPERATOR (arg2, PT_LIKE_ESCAPE))
+	{
+	  pattern = arg2->info.expr.arg1;
+	  escape = arg2->info.expr.arg2;
+	}
+      else
+	{
+	  pattern = arg2;
+	  escape = NULL;
+	}
+
+      if (pt_is_ascii_string_value_node (pattern)
+	  && (escape == NULL || PT_IS_NULL_NODE (escape) || pt_is_ascii_string_value_node (escape)))
+	{
+	  qo_rewrite_one_like_term (parser, node, pattern, escape, &perform_generic_rewrite);
+	}
+    }
+}
+
+/*
+ * qo_like_range_is_present () - whether the range derived from a LIKE is already among the terms
+ *   return: true when a range derived from this LIKE's column is in cnf_list
+ *   parser(in):
+ *   cnf_list(in): the terms the LIKE belongs to
+ *   like(in): a LIKE term
+ *
+ * Note: mq_copypush_sargable_terms () pushes the LIKE and the range derived from it in the outer
+ *	 query into a derived table as two separate terms (a UNION ALL view member, for example), and
+ *	 the rewrite of that query then meets the LIKE again.  Deriving the range a second time puts
+ *	 the same range check on every row twice.  The range is not always pushed with the LIKE, so
+ *	 the LIKE's mark alone does not tell that it is there; look for it.
+ */
+static bool
+qo_like_range_is_present (PARSER_CONTEXT * parser, PT_NODE * cnf_list, PT_NODE * like)
+{
+  PT_NODE *term;
+
+  if (!PT_EXPR_INFO_IS_FLAGED (like, PT_EXPR_INFO_LIKE_HAS_DERIVED_RANGE))
+    {
+      return false;
+    }
+
+  for (term = cnf_list; term != NULL; term = term->next)
+    {
+      if (term->node_type == PT_EXPR && term->or_next == NULL
+	  && PT_EXPR_INFO_IS_FLAGED (term, PT_EXPR_INFO_LIKE_DERIVED_RANGE)
+	  && pt_check_path_eq (parser, term->info.expr.arg1, like->info.expr.arg1) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * qo_rewrite_like_terms ()
  *   return:
  *   parser(in):
@@ -2555,6 +4516,14 @@ qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** cnf_list)
   for (cnf_node = *cnf_list; cnf_node != NULL; cnf_node = cnf_node->next)
     {
       PT_NODE *crt_expr = NULL;
+
+      if (PT_IS_EXPR_NODE_WITH_OPERATOR (cnf_node, PT_OR) && cnf_node->or_next == NULL)
+	{
+	  /* a factor kept whole: its LIKEs are leaves of the tree */
+	  qo_rewrite_like_in_factor (parser, cnf_node);
+	  prev = cnf_node;
+	  continue;
+	}
 
       or_prev = NULL;
       for (crt_expr = cnf_node; crt_expr != NULL; crt_expr = crt_expr->or_next)
@@ -2629,6 +4598,11 @@ qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** cnf_list)
 	       * to rewrite the query because we need to preserve the CNF. */
 	      /* TODO We should check that the column is indexed. Otherwise it might not be worth the effort to do this
 	       * rewrite. */
+	      if (qo_like_range_is_present (parser, *cnf_list, crt_expr))
+		{
+		  /* pushed into this query together with its range: the range is already here */
+		  continue;
+		}
 	      if (pt_is_pseudo_const (pattern)
 		  && (escape == NULL || PT_IS_NULL_NODE (escape) || pt_is_pseudo_const (escape)))
 		{
@@ -3145,6 +5119,21 @@ qo_compare_dbvalue_with_optype (DB_VALUE * val1, PT_OP_TYPE op1, DB_VALUE * val2
 }
 
 /*
+ * qo_range_has_null_bound () - check if a bound of a range spec is a NULL value
+ *   return: true if the lower or the upper bound is a NULL value
+ *   lv(in): lower bound value, NULL for -INF
+ *   uv(in): upper bound value, NULL for +INF
+ *
+ * Note: a range with a NULL bound is UNKNOWN for every row. Its NULL must not be compared as the smallest value,
+ *       or the range absorbs or bounds the other range specs.
+ */
+static bool
+qo_range_has_null_bound (DB_VALUE * lv, DB_VALUE * uv)
+{
+  return (lv != NULL && DB_IS_NULL (lv)) || (uv != NULL && DB_IS_NULL (uv));
+}
+
+/*
  * qo_range_optype_rank () -
  *   return:
  *   op(in):
@@ -3336,6 +5325,13 @@ qo_merge_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	      s_uv = pt_value_to_db (parser, sibling->info.expr.arg2);
 	    }
 
+	  if (qo_range_has_null_bound (r_lv, r_uv) || qo_range_has_null_bound (s_lv, s_uv))
+	    {
+	      /* a range with a NULL bound is UNKNOWN; keep it as it is */
+	      current = current->or_next;
+	      continue;
+	    }
+
 	  PT_EXPR_INFO_CLEAR_FLAG (node, PT_EXPR_INFO_EMPTY_RANGE);
 	  /* check if the two range specs are mergable */
 	  cmp1 = qo_compare_dbvalue_with_optype (r_lv, r_lop, s_lv, s_lop);
@@ -3416,6 +5412,10 @@ qo_merge_range_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 		    }
 		  sibling->info.expr.arg2 = NULL;
 		  r_uop = PT_LE;
+		  /* an EQ range keeps its one value in arg1, and r_uv aliased r_lv there (never a copy): arg1
+		   * was freed above, so take the upper bound from the arg2 just set, or the validity check
+		   * below reads freed memory and may drop the merged range as always false */
+		  r_uv = pt_value_to_db (parser, range->info.expr.arg2);
 		  need_to_determine_upper_bound = false;
 		}
 
@@ -3811,9 +5811,9 @@ qo_apply_range_intersection_helper (PARSER_CONTEXT * parser, PT_NODE * node1, PT
 	  r_uv = pt_value_to_db (parser, range->info.expr.arg2);
 	}
 
-      if (DB_IS_NULL (r_lv) && DB_IS_NULL (r_uv))
+      if ((DB_IS_NULL (r_lv) && DB_IS_NULL (r_uv)) || qo_range_has_null_bound (r_lv, r_uv))
 	{
-	  /* if both are null, this expr is false. */
+	  /* if a bound is null, this expr is false. */
 	  prev = prev ? prev->or_next : range;
 	  dont_remove_sibling = true;
 	  continue;
@@ -3879,9 +5879,9 @@ qo_apply_range_intersection_helper (PARSER_CONTEXT * parser, PT_NODE * node1, PT
 	      s_uv = pt_value_to_db (parser, sibling->info.expr.arg2);
 	    }
 
-	  if (DB_IS_NULL (s_lv) && DB_IS_NULL (s_uv))
+	  if ((DB_IS_NULL (s_lv) && DB_IS_NULL (s_uv)) || qo_range_has_null_bound (s_lv, s_uv))
 	    {
-	      /* if both are null, this expr is false. */
+	      /* if a bound is null, this expr is false. */
 	      PT_EXPR_INFO_SET_FLAG (sibling, PT_EXPR_INFO_EMPTY_RANGE);
 	      dont_remove_sibling = true;
 	      continue;
@@ -4326,6 +6326,17 @@ qo_apply_range_intersection (PARSER_CONTEXT * parser, PT_NODE ** wherep)
 
 	  /* found a node of the same attribute */
 
+	  if (PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_OR_DERIVED)
+	      != PT_EXPR_INFO_IS_FLAGED (sibling, PT_EXPR_INFO_OR_DERIVED))
+	    {
+	      /* an OR-derived restriction (qo_extract_or_restrictions ()) is implied by its factor and is
+	       * dropped at plan time unless an index adopts it; a user bound merged into it would be
+	       * dropped with it.  UPDATE and DELETE rewrite their subqueries twice, and the second pass
+	       * meets the derived term ahead of a user range of the same ON condition.  Keep them apart */
+	      sibling_prev = sibling_prev->next;
+	      continue;
+	    }
+
 	  /* A LIKE-derived range must stay excluded from row-count only while it is
 	   * still the pure LIKE proxy. The flag only needs adjusting when the two
 	   * ranges are actually combined into one (sibling fully absorbed below):
@@ -4501,6 +6512,9 @@ struct qo_or_extract_ref_info
   bool refers_spec;		/* a column of the tested spec appears */
   bool refers_other;		/* a column of any other spec appears */
   bool is_unsafe;		/* contains a piece that must not be evaluated twice or out of place */
+  PT_NODE *column;		/* when set, the one column of the spec a conjunct may reference */
+  bool refers_other_column;	/* a column of the tested spec other than column appears */
+  bool walk_past_unsafe;	/* note an unsafe piece and go on to its siblings, not into a subquery */
 };
 
 /*
@@ -4537,6 +6551,10 @@ qo_or_extract_check_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
       else if (node->info.name.spec_id == info->spec_id)
 	{
 	  info->refers_spec = true;
+	  if (info->column != NULL && !pt_name_equal (parser, node, info->column))
+	    {
+	      info->refers_other_column = true;
+	    }
 	}
       else
 	{
@@ -4552,9 +6570,11 @@ qo_or_extract_check_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 	case PT_DRAND:
 	case PT_DRANDOM:
 	case PT_SYS_GUID:
+	case PT_UUID:
 	  /* a second evaluation draws a different value, so a duplicated filter could reject rows
 	   * the original predicate accepts */
 	case PT_CURRENT_VALUE:
+	case PT_CURRENT_VALUE_BY_OID:
 	case PT_NEXT_VALUE:
 	  /* serial access has side effects */
 	case PT_INST_NUM:
@@ -4578,7 +6598,15 @@ qo_or_extract_check_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 
   if (info->is_unsafe)
     {
-      *continue_walk = PT_STOP_WALK;
+      if (!info->walk_past_unsafe)
+	{
+	  *continue_walk = PT_STOP_WALK;
+	}
+      else if (PT_IS_QUERY (node) || node->node_type == PT_METHOD_CALL)
+	{
+	  /* the columns a subquery reads are its own; the conjuncts after it still count */
+	  *continue_walk = PT_LIST_WALK;
+	}
     }
 
   return node;
@@ -4677,10 +6705,11 @@ qo_or_extract_is_cheap_restriction (PT_NODE * conjunct)
 
   if (conjunct->info.expr.op == PT_RANGE)
     {
-      /* arg2 is the list of range items, each holding its bounds in arg1/arg2 */
+      /* arg2 is the list of range items chained through or_next, each holding its bounds in
+       * arg1/arg2 */
       PT_NODE *item;
 
-      for (item = other; item != NULL; item = item->next)
+      for (item = other; item != NULL; item = item->or_next)
 	{
 	  if (item->node_type != PT_EXPR || !qo_or_extract_is_constant_side (item->info.expr.arg1)
 	      || !qo_or_extract_is_constant_side (item->info.expr.arg2))
@@ -4708,6 +6737,66 @@ qo_or_extract_is_cheap_restriction (PT_NODE * conjunct)
     }
 
   return qo_or_extract_is_constant_side (other) && qo_or_extract_is_constant_side (conjunct->info.expr.arg3);
+}
+
+/*
+ * qo_or_extract_restriction_column () - the column a cheap single-column restriction is over
+ *   return: the column, or NULL when the predicate is not such a restriction
+ *   parser(in):
+ *   conjunct(in): a conjunct of a disjunct
+ *
+ * Note: a cheap restriction (qo_or_extract_is_cheap_restriction ()), or a disjunction of cheap
+ *	 restrictions over one column -- pt_cnf () keeps `(a = 1 or a = 2)` inside a factor as a
+ *	 PT_OR tree, and it is as much a key range on a as `a = 1` is.
+ */
+static PT_NODE *
+qo_or_extract_restriction_column (PARSER_CONTEXT * parser, PT_NODE * conjunct)
+{
+  PT_NODE *lhs, *rhs;
+
+  if (conjunct == NULL || conjunct->node_type != PT_EXPR || conjunct->or_next != NULL)
+    {
+      return NULL;
+    }
+
+  if (conjunct->info.expr.op == PT_OR)
+    {
+      lhs = qo_or_extract_restriction_column (parser, conjunct->info.expr.arg1);
+      rhs = qo_or_extract_restriction_column (parser, conjunct->info.expr.arg2);
+      return (lhs != NULL && rhs != NULL && pt_name_equal (parser, lhs, rhs)) ? lhs : NULL;
+    }
+
+  return qo_or_extract_is_cheap_restriction (conjunct) ? conjunct->info.expr.arg1 : NULL;
+}
+
+/*
+ * qo_or_extract_or_tree_to_list () - turn a PT_OR tree into the or_next chain of its disjuncts
+ *   return: the head of the chain
+ *   parser(in):
+ *   node(in): a PT_OR tree of restrictions over one column (qo_or_extract_restriction_column ())
+ */
+static PT_NODE *
+qo_or_extract_or_tree_to_list (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *lhs, *rhs, *tail;
+
+  if (node->node_type != PT_EXPR || node->info.expr.op != PT_OR)
+    {
+      return node;
+    }
+
+  lhs = qo_or_extract_or_tree_to_list (parser, node->info.expr.arg1);
+  rhs = qo_or_extract_or_tree_to_list (parser, node->info.expr.arg2);
+  node->info.expr.arg1 = node->info.expr.arg2 = NULL;
+  parser_free_node (parser, node);
+
+  for (tail = lhs; tail->or_next != NULL; tail = tail->or_next)
+    {
+      ;
+    }
+  tail->or_next = rhs;
+
+  return lhs;
 }
 
 /*
@@ -4783,18 +6872,123 @@ qo_or_extract_flatten (PT_NODE * expr, PT_OP_TYPE op, PT_NODE ** out, int cnt, i
 }
 
 /*
+ * qo_or_extract_volatile_pre () - a piece whose second evaluation differs from the first, or has a side effect
+ */
+static PT_NODE *
+qo_or_extract_volatile_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *is_volatile = (bool *) arg;
+
+  if (node->node_type == PT_METHOD_CALL)
+    {
+      *is_volatile = true;
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_RAND:
+	case PT_RANDOM:
+	case PT_DRAND:
+	case PT_DRANDOM:
+	case PT_SYS_GUID:
+	case PT_UUID:
+	case PT_CURRENT_VALUE:
+	case PT_CURRENT_VALUE_BY_OID:
+	case PT_NEXT_VALUE:
+	case PT_INST_NUM:
+	case PT_ROWNUM:
+	case PT_ORDERBY_NUM:
+	case PT_LEVEL:
+	case PT_PRIOR:
+	case PT_CONNECT_BY_ROOT:
+	case PT_SYS_CONNECT_BY_PATH:
+	case PT_DEFINE_VARIABLE:
+	case PT_EVALUATE_VARIABLE:
+	  *is_volatile = true;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  if (*is_volatile)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * qo_or_extract_subquery_conjunct_ok () - may a conjunct holding a subquery join the restriction on one spec?
+ *   return: true when it reads the spec, no other spec of the statement, and nothing volatile, the subquery
+ *	     included
+ *   parser(in):
+ *   conjunct(in):
+ *   spec_id(in):
+ *   spec_list(in): FROM specs of the current statement
+ *
+ * Note: the clauses of a distributed factor held such conjuncts, y.a in (select z.a from z) or y.c like 'V1%',
+ *	 and the scan of the spec evaluated them as its filter; the subquery is evaluated again in the factor,
+ *	 as it was in the clauses the factor was distributed into.
+ */
+static bool
+qo_or_extract_subquery_conjunct_ok (PARSER_CONTEXT * parser, PT_NODE * conjunct, UINTPTR spec_id, PT_NODE * spec_list)
+{
+  PT_NODE *spec;
+  UINTPTR ref;
+  bool is_volatile = false;
+
+  (void) parser_walk_tree (parser, conjunct, qo_or_extract_volatile_pre, &is_volatile, NULL, NULL);
+  if (is_volatile)
+    {
+      return false;
+    }
+
+  ref = spec_id;
+  (void) parser_walk_tree (parser, conjunct, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+  if (ref != 0)
+    {
+      return false;		/* does not read the spec */
+    }
+
+  for (spec = spec_list; spec != NULL; spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC || spec->info.spec.id == spec_id)
+	{
+	  continue;
+	}
+      ref = spec->info.spec.id;
+      (void) parser_walk_tree (parser, conjunct, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+      if (ref == 0)
+	{
+	  return false;		/* reads another spec */
+	}
+    }
+
+  return true;
+}
+
+/*
  * qo_or_extract_build_for_spec () - conjunction of the copies of the conjuncts of one disjunct
  *				     that reference only the given spec
  *   return: newly built expression, or NULL when the disjunct has no usable conjunct
  *   parser(in):
  *   disjunct(in): one disjunct of a CNF OR factor; may itself be an AND tree
  *   spec_id(in):
+ *   column(in): when not NULL, keep only the conjuncts over this one column of the spec
  *   cheap_only(in): keep only conjuncts no costlier than a column-vs-constant compare
+ *   spec_list(in): FROM specs of the current statement, or NULL: a conjunct holding a subquery joins the
+ *		   restriction when it reads the spec alone (qo_or_extract_subquery_conjunct_ok ())
+ *
+ * Note: a conjunct that must not be evaluated twice (a subquery, rand () ...) is left out; the
+ *	 restriction built from the others is still implied by the disjunct.
  */
 static PT_NODE *
-qo_or_extract_build_for_spec (PARSER_CONTEXT * parser, PT_NODE * disjunct, UINTPTR spec_id, bool cheap_only)
+qo_or_extract_build_for_spec (PARSER_CONTEXT * parser, PT_NODE * disjunct, UINTPTR spec_id, PT_NODE * column,
+			      bool cheap_only, PT_NODE * spec_list)
 {
-#define QO_OR_EXTRACT_MAX_CONJUNCTS 16
+#define QO_OR_EXTRACT_MAX_CONJUNCTS PT_CNF_KEEP_MAX_CONJUNCTS
   PT_NODE *conjuncts[QO_OR_EXTRACT_MAX_CONJUNCTS];
   PT_NODE *result = NULL, *copied;
   QO_OR_EXTRACT_REF_INFO info;
@@ -4812,17 +7006,24 @@ qo_or_extract_build_for_spec (PARSER_CONTEXT * parser, PT_NODE * disjunct, UINTP
       info.refers_spec = false;
       info.refers_other = false;
       info.is_unsafe = false;
+      info.column = column;
+      info.refers_other_column = false;
+      info.walk_past_unsafe = false;
       (void) parser_walk_tree (parser, conjuncts[i], qo_or_extract_check_ref_pre, &info, NULL, NULL);
 
       if (info.is_unsafe)
 	{
-	  return NULL;		/* should have been filtered at the factor gate; stay safe */
+	  if (spec_list == NULL || column != NULL || cheap_only
+	      || !qo_or_extract_subquery_conjunct_ok (parser, conjuncts[i], spec_id, spec_list))
+	    {
+	      continue;		/* evaluated only in the original factor */
+	    }
 	}
-      if (!info.refers_spec || info.refers_other)
+      else if (!info.refers_spec || info.refers_other || info.refers_other_column)
 	{
-	  continue;		/* not a single-spec conjunct of this spec */
+	  continue;		/* not a single-spec (single-column) conjunct of this spec */
 	}
-      if (cheap_only && !qo_or_extract_is_cheap_restriction (conjuncts[i]))
+      if (cheap_only && qo_or_extract_restriction_column (parser, conjuncts[i]) == NULL)
 	{
 	  continue;		/* the first pass keeps only what a scan evaluates cheaply */
 	}
@@ -4851,8 +7052,678 @@ qo_or_extract_build_for_spec (PARSER_CONTEXT * parser, PT_NODE * disjunct, UINTP
 #undef QO_OR_EXTRACT_MAX_CONJUNCTS
 }
 
+/* the most disjuncts of an OR factor qo_extract_or_restrictions () derives restrictions from */
+#define QO_OR_EXTRACT_MAX_DISJUNCTS PT_CNF_KEEP_MAX_DISJUNCTS
+
 /*
- * qo_extract_or_restrictions () - derive single-spec scan filters from multi-spec OR terms
+ * qo_or_extract_join_parts () - the disjunction of the restrictions derived from each disjunct
+ *   return: the derived factor, or NULL when a node cannot be allocated
+ *   parser(in):
+ *   parts(in): one derived restriction per disjunct
+ *   dis_cnt(in):
+ *   location(in): the location of the factor they come from
+ *
+ * Note: single-predicate contributions chain through or_next -- the CNF shape of a disjunction --
+ *	 so qo_convert_to_range () can merge them into one RANGE term, which is what lets an index
+ *	 (notably a function index on a costly expression) adopt the derived factor.  An AND-tree
+ *	 contribution is not an or_next literal, so such factors keep the nested-OR shape and can
+ *	 only serve as data filters.  The location of the factor goes to every piece: a factor from
+ *	 a join's ON condition derives restrictions evaluated at that join, as the factor is.
+ */
+static PT_NODE *
+qo_or_extract_join_parts (PARSER_CONTEXT * parser, PT_NODE ** parts, int dis_cnt, short location)
+{
+  PT_NODE *ors, *or_node, *tail;
+  bool all_single = true;
+  int i;
+
+  for (i = 0; i < dis_cnt; i++)
+    {
+      if (qo_or_extract_restriction_column (parser, parts[i]) != NULL)
+	{
+	  /* `a = 1 or a = 2` taken whole from a disjunct: its disjuncts join the chain */
+	  parts[i] = qo_or_extract_or_tree_to_list (parser, parts[i]);
+	}
+      for (tail = parts[i]; tail != NULL; tail = tail->or_next)
+	{
+	  if (tail->node_type == PT_EXPR)
+	    {
+	      tail->info.expr.location = location;
+	    }
+	}
+      if (parts[i]->node_type == PT_EXPR && (parts[i]->info.expr.op == PT_AND || parts[i]->info.expr.op == PT_OR))
+	{
+	  all_single = false;
+	}
+    }
+
+  ors = parts[0];
+  if (all_single)
+    {
+      for (i = 0; i < dis_cnt - 1; i++)
+	{
+	  for (tail = parts[i]; tail->or_next != NULL; tail = tail->or_next)
+	    {
+	      ;
+	    }
+	  tail->or_next = parts[i + 1];
+	}
+      return ors;
+    }
+
+  for (i = 1; i < dis_cnt; i++)
+    {
+      or_node = parser_new_node (parser, PT_EXPR);
+      if (or_node == NULL)
+	{
+	  return NULL;
+	}
+      or_node->info.expr.op = PT_OR;
+      /* as qo_convert_to_range_helper () does for the predicate nodes it builds */
+      or_node->type_enum = PT_TYPE_LOGICAL;
+      or_node->info.expr.location = location;
+      or_node->info.expr.arg1 = ors;
+      or_node->info.expr.arg2 = parts[i];
+      ors = or_node;
+    }
+
+  return ors;
+}
+
+/*
+ * qo_or_extract_has_null_test () - does a single-column restriction test the column for NULL?
+ *   return: true when a disjunct is IS NULL or IS NOT NULL
+ *   node(in): a restriction accepted by qo_or_extract_restriction_column ()
+ *
+ * Note: a B-tree holds no NULL key, so a disjunction with such a disjunct is no key range, and
+ *	 the restriction derived from it would serve neither an index nor the estimate.
+ */
+static bool
+qo_or_extract_has_null_test (PT_NODE * node)
+{
+  if (node->info.expr.op == PT_OR)
+    {
+      return qo_or_extract_has_null_test (node->info.expr.arg1) || qo_or_extract_has_null_test (node->info.expr.arg2);
+    }
+
+  return node->info.expr.op == PT_IS_NULL || node->info.expr.op == PT_IS_NOT_NULL;
+}
+
+/*
+ * qo_or_extract_fold_column_part () - fold the restrictions a disjunct puts on one column into
+ *				       one range
+ *   return: a RANGE term, or NULL when they do not fold into one
+ *   parser(in):
+ *   part(in): the conjunction of a disjunct's restrictions over one column
+ *		(qo_or_extract_build_for_spec () with a column); left intact
+ *
+ * Note: a disjunct that bounds the column on both sides, `d >= 10 and d < 20`, is no single
+ *	 restriction, yet it is one key range.  Distributing the factor used to reach it through
+ *	 qo_convert_to_range () and the range intersection; the same two rewrites fold a copy here.
+ */
+static PT_NODE *
+qo_or_extract_fold_column_part (PARSER_CONTEXT * parser, PT_NODE * part)
+{
+#define QO_OR_EXTRACT_MAX_CONJUNCTS PT_CNF_KEEP_MAX_CONJUNCTS
+  PT_NODE *conjuncts[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *list = NULL, *copied;
+  int cnt, i;
+
+  cnt = qo_or_extract_flatten (part, PT_AND, conjuncts, 0, QO_OR_EXTRACT_MAX_CONJUNCTS);
+  if (cnt < 2)
+    {
+      return NULL;
+    }
+
+  for (i = cnt - 1; i >= 0; i--)
+    {
+      copied = parser_copy_tree (parser, conjuncts[i]);
+      if (copied == NULL)
+	{
+	  parser_free_tree (parser, list);
+	  return NULL;
+	}
+      copied->next = list;
+      list = copied;
+    }
+
+  qo_convert_to_range (parser, &list);
+  qo_apply_range_intersection (parser, &list);
+  if (list != NULL && list->next == NULL && list->or_next == NULL && PT_IS_EXPR_NODE_WITH_OPERATOR (list, PT_RANGE)
+      && qo_or_extract_restriction_column (parser, list) != NULL)
+    {
+      return list;
+    }
+
+  parser_free_tree (parser, list);
+  return NULL;
+#undef QO_OR_EXTRACT_MAX_CONJUNCTS
+}
+
+/*
+ * qo_or_extract_merge_ranges () - merge the RANGE terms of a derived disjunction into one
+ *   return: the disjunction
+ *   parser(in):
+ *   chain(in/out): a derived per-column disjunction chained through or_next
+ *
+ * Note: qo_convert_to_range () folds comparisons into a RANGE but leaves two RANGE terms side
+ *	 by side, and an or_next chain of them is no key range.  Their item lists join into the
+ *	 first, as the range intersection gives the distributed factor.
+ */
+static PT_NODE *
+qo_or_extract_merge_ranges (PARSER_CONTEXT * parser, PT_NODE * chain)
+{
+  PT_NODE *range = NULL, *node, *prev = NULL, *next, *tail;
+
+  for (node = chain; node != NULL; node = next)
+    {
+      next = node->or_next;
+      if (!PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_RANGE) || node->info.expr.arg2 == NULL)
+	{
+	  prev = node;
+	  continue;
+	}
+      if (range == NULL)
+	{
+	  range = prev = node;
+	  continue;
+	}
+
+      for (tail = range->info.expr.arg2; tail->or_next != NULL; tail = tail->or_next)
+	{
+	  ;
+	}
+      tail->or_next = node->info.expr.arg2;
+      node->info.expr.arg2 = NULL;
+      node->or_next = NULL;
+      prev->or_next = next;
+      parser_free_tree (parser, node);
+    }
+
+  return chain;
+}
+
+/*
+ * qo_or_extract_for_columns () - derive the per-column restrictions of one spec from an OR factor
+ *   return: the derived factors, chained through next
+ *   parser(in):
+ *   disjuncts(in):
+ *   dis_cnt(in):
+ *   spec_id(in):
+ *   location(in): the location of the factor
+ *
+ * Note: for a column C of the spec, when every disjunct holds a cheap conjunct over C alone, the
+ *	 disjunction of those conjuncts is implied by the factor and is a key range on C -- the
+ *	 restriction pt_cnf () used to get by distributing the factor into clauses.  Only
+ *	 single-predicate contributions are taken: they are what an index can adopt.
+ */
+static PT_NODE *
+qo_or_extract_for_columns (PARSER_CONTEXT * parser, PT_NODE ** disjuncts, int dis_cnt, UINTPTR spec_id, short location)
+{
+#define QO_OR_EXTRACT_MAX_CONJUNCTS PT_CNF_KEEP_MAX_CONJUNCTS
+  PT_NODE *conjuncts[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *columns[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *parts[QO_OR_EXTRACT_MAX_DISJUNCTS];
+  PT_NODE *column, *derived, *folded, *result = NULL;
+  int cnt, ncols = 0, c, i, j;
+  bool ok;
+
+  cnt = qo_or_extract_flatten (disjuncts[0], PT_AND, conjuncts, 0, QO_OR_EXTRACT_MAX_CONJUNCTS);
+  for (i = 0; i < cnt; i++)
+    {
+      /* the candidate columns: those a cheap conjunct of the first disjunct is over */
+      column = qo_or_extract_restriction_column (parser, conjuncts[i]);
+      if (column == NULL || column->info.name.spec_id != spec_id)
+	{
+	  continue;
+	}
+      for (c = 0; c < ncols && !pt_name_equal (parser, columns[c], column); c++)
+	{
+	  ;
+	}
+      if (c == ncols)
+	{
+	  columns[ncols++] = column;
+	}
+    }
+
+  for (c = 0; c < ncols; c++)
+    {
+      ok = true;
+      for (i = 0; i < dis_cnt && ok; i++)
+	{
+	  parts[i] = qo_or_extract_build_for_spec (parser, disjuncts[i], spec_id, columns[c], true, NULL);
+	  if (parts[i] != NULL && qo_or_extract_restriction_column (parser, parts[i]) == NULL)
+	    {
+	      folded = qo_or_extract_fold_column_part (parser, parts[i]);
+	      if (folded != NULL)
+		{
+		  parser_free_tree (parser, parts[i]);
+		  parts[i] = folded;
+		}
+	    }
+	  ok = (parts[i] != NULL && qo_or_extract_restriction_column (parser, parts[i]) != NULL
+		&& !qo_or_extract_has_null_test (parts[i]));
+	}
+      if (!ok)
+	{
+	  for (j = 0; j < i; j++)
+	    {
+	      parser_free_tree (parser, parts[j]);
+	    }
+	  continue;
+	}
+
+      derived = qo_or_extract_join_parts (parser, parts, dis_cnt, location);
+      if (derived != NULL)
+	{
+	  derived = qo_or_extract_merge_ranges (parser, derived);
+	  result = parser_append_node (derived, result);
+	}
+    }
+
+  return result;
+#undef QO_OR_EXTRACT_MAX_CONJUNCTS
+}
+
+/*
+ * qo_or_extract_build_outer () - conjunction of the copies of the conjuncts of one disjunct that read
+ *				  only the columns of an enclosing query
+ *   return: newly built expression, or NULL when the disjunct has no such conjunct
+ *   parser(in):
+ *   disjunct(in): one disjunct of a CNF OR factor; may itself be an AND tree
+ *   spec_list(in): FROM specs of the current statement
+ */
+static PT_NODE *
+qo_or_extract_build_outer (PARSER_CONTEXT * parser, PT_NODE * disjunct, PT_NODE * spec_list)
+{
+#define QO_OR_EXTRACT_MAX_CONJUNCTS PT_CNF_KEEP_MAX_CONJUNCTS
+  PT_NODE *conjuncts[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *result = NULL, *copied, *spec;
+  QO_OR_EXTRACT_REF_INFO info;
+  UINTPTR ref;
+  int cnt, i;
+
+  cnt = qo_or_extract_flatten (disjunct, PT_AND, conjuncts, 0, QO_OR_EXTRACT_MAX_CONJUNCTS);
+  if (cnt < 0)
+    {
+      return NULL;
+    }
+
+  for (i = 0; i < cnt; i++)
+    {
+      /* no spec has id 0: refers_other notes any column, of this query or of an enclosing one */
+      info.spec_id = 0;
+      info.refers_spec = false;
+      info.refers_other = false;
+      info.is_unsafe = false;
+      info.column = NULL;
+      info.refers_other_column = false;
+      info.walk_past_unsafe = false;
+      (void) parser_walk_tree (parser, conjuncts[i], qo_or_extract_check_ref_pre, &info, NULL, NULL);
+      if (info.is_unsafe || !info.refers_other)
+	{
+	  continue;
+	}
+
+      for (spec = spec_list; spec != NULL; spec = spec->next)
+	{
+	  if (spec->node_type != PT_SPEC)
+	    {
+	      continue;
+	    }
+	  ref = spec->info.spec.id;
+	  (void) parser_walk_tree (parser, conjuncts[i], pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+	  if (ref == 0)
+	    {
+	      break;
+	    }
+	}
+      if (spec != NULL)
+	{
+	  continue;		/* reads a table of this query */
+	}
+
+      copied = parser_copy_tree (parser, conjuncts[i]);
+      if (copied == NULL)
+	{
+	  return NULL;
+	}
+      result = (result == NULL) ? copied : pt_and (parser, result, copied);
+      if (result == NULL)
+	{
+	  return NULL;
+	}
+    }
+
+  return result;
+#undef QO_OR_EXTRACT_MAX_CONJUNCTS
+}
+
+/*
+ * qo_or_extract_join_key () - is a conjunct an equality of a column of the spec to an expression
+ *			       over other specs?
+ *   return: a copy of the conjunct with the column on the left, or NULL
+ *   parser(in):
+ *   conjunct(in): a conjunct of a disjunct
+ *   spec_id(in):
+ *   column(in): when not NULL, the column the equality has to be over
+ */
+static PT_NODE *
+qo_or_extract_join_key (PARSER_CONTEXT * parser, PT_NODE * conjunct, UINTPTR spec_id, PT_NODE * column)
+{
+  QO_OR_EXTRACT_REF_INFO info;
+  PT_NODE *attr, *other, *copied;
+  int side;
+
+  if (conjunct == NULL || !PT_IS_EXPR_NODE_WITH_OPERATOR (conjunct, PT_EQ) || conjunct->or_next != NULL)
+    {
+      return NULL;
+    }
+
+  for (side = 0; side < 2; side++)
+    {
+      attr = (side == 0) ? conjunct->info.expr.arg1 : conjunct->info.expr.arg2;
+      other = (side == 0) ? conjunct->info.expr.arg2 : conjunct->info.expr.arg1;
+      if (!pt_is_attr (attr) || attr->node_type != PT_NAME || attr->info.name.spec_id != spec_id)
+	{
+	  continue;
+	}
+      if (column != NULL && !pt_name_equal (parser, attr, column))
+	{
+	  continue;
+	}
+
+      info.spec_id = spec_id;
+      info.refers_spec = false;
+      info.refers_other = false;
+      info.is_unsafe = false;
+      info.column = NULL;
+      info.refers_other_column = false;
+      info.walk_past_unsafe = false;
+      (void) parser_walk_tree (parser, other, qo_or_extract_check_ref_pre, &info, NULL, NULL);
+      if (info.is_unsafe || info.refers_spec || !info.refers_other)
+	{
+	  continue;		/* a constant side is a restriction (qo_or_extract_for_columns ()) */
+	}
+
+      copied = parser_copy_tree (parser, conjunct);
+      if (copied != NULL && side == 1)
+	{
+	  other = copied->info.expr.arg1;
+	  copied->info.expr.arg1 = copied->info.expr.arg2;
+	  copied->info.expr.arg2 = other;
+	}
+      return copied;
+    }
+
+  return NULL;
+}
+
+/*
+ * qo_or_extract_join_keys () - derive the join keys of one spec from an OR factor
+ *   return: the derived factors, chained through next
+ *   parser(in):
+ *   disjuncts(in):
+ *   dis_cnt(in):
+ *   spec_id(in):
+ *   location(in): the location of the factor
+ *
+ * Note: for a column C of the spec, when every disjunct equates C to an expression over other
+ *	 specs, (t.a = u.a and u.f = 1) or (t.a = u.b and u.f = 2), the disjunction of those
+ *	 equalities is implied by the factor, and the range conversion makes it a join term with a
+ *	 key range on C, t.a range (u.a =, u.b =), the term an index join on C is planned with.  It is
+ *	 the clause pt_cnf () used to get by distributing the factor.  The join product skips an
+ *	 OR-derived term, so the term adds an access path and leaves the join estimate alone.
+ */
+static PT_NODE *
+qo_or_extract_join_keys (PARSER_CONTEXT * parser, PT_NODE ** disjuncts, int dis_cnt, UINTPTR spec_id, short location)
+{
+#define QO_OR_EXTRACT_MAX_CONJUNCTS PT_CNF_KEEP_MAX_CONJUNCTS
+  PT_NODE *conjuncts[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *columns[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *parts[QO_OR_EXTRACT_MAX_DISJUNCTS];
+  PT_NODE *key, *attr, *derived, *result = NULL;
+  int cnt, ncols = 0, c, i, j, k;
+
+  cnt = qo_or_extract_flatten (disjuncts[0], PT_AND, conjuncts, 0, QO_OR_EXTRACT_MAX_CONJUNCTS);
+  for (i = 0; i < cnt; i++)
+    {
+      /* the candidate columns: those an equality of the first disjunct joins */
+      key = qo_or_extract_join_key (parser, conjuncts[i], spec_id, NULL);
+      if (key == NULL)
+	{
+	  continue;
+	}
+      for (c = 0; c < ncols && !pt_name_equal (parser, columns[c], key->info.expr.arg1); c++)
+	{
+	  ;
+	}
+      if (c == ncols)
+	{
+	  /* the column of the conjunct itself, which outlives the copy */
+	  attr = conjuncts[i]->info.expr.arg1;
+	  if (attr->node_type != PT_NAME || attr->info.name.spec_id != spec_id
+	      || !pt_name_equal (parser, attr, key->info.expr.arg1))
+	    {
+	      attr = conjuncts[i]->info.expr.arg2;
+	    }
+	  columns[ncols++] = attr;
+	}
+      parser_free_tree (parser, key);
+    }
+
+  for (c = 0; c < ncols; c++)
+    {
+      for (i = 0; i < dis_cnt; i++)
+	{
+	  parts[i] = NULL;
+	  cnt = qo_or_extract_flatten (disjuncts[i], PT_AND, conjuncts, 0, QO_OR_EXTRACT_MAX_CONJUNCTS);
+	  for (k = 0; k < cnt && parts[i] == NULL; k++)
+	    {
+	      parts[i] = qo_or_extract_join_key (parser, conjuncts[k], spec_id, columns[c]);
+	    }
+	  if (parts[i] == NULL)
+	    {
+	      break;		/* a disjunct without such an equality: no join key on this column */
+	    }
+	}
+      if (i < dis_cnt)
+	{
+	  for (j = 0; j < i; j++)
+	    {
+	      parser_free_tree (parser, parts[j]);
+	    }
+	  continue;
+	}
+
+      derived = qo_or_extract_join_parts (parser, parts, dis_cnt, location);
+      if (derived != NULL)
+	{
+	  result = parser_append_node (derived, result);
+	}
+    }
+
+  return result;
+#undef QO_OR_EXTRACT_MAX_CONJUNCTS
+}
+
+/* bookkeeping for qo_or_extract_collect_columns () */
+typedef struct qo_or_extract_columns QO_OR_EXTRACT_COLUMNS;
+struct qo_or_extract_columns
+{
+  UINTPTR spec_id;
+  PT_NODE **columns;
+  int cnt;
+  int max;
+};
+
+/*
+ * qo_or_extract_collect_columns () - collect the distinct columns of one spec an expression reads
+ */
+static PT_NODE *
+qo_or_extract_collect_columns (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_OR_EXTRACT_COLUMNS *info = (QO_OR_EXTRACT_COLUMNS *) arg;
+  int c;
+
+  if (PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (node->node_type != PT_NAME || node->info.name.spec_id != info->spec_id
+      || node->info.name.meta_class == PT_PARAMETER || !pt_is_attr (node))
+    {
+      return node;
+    }
+  for (c = 0; c < info->cnt && !pt_name_equal (parser, info->columns[c], node); c++)
+    {
+      ;
+    }
+  if (c == info->cnt && info->cnt < info->max)
+    {
+      info->columns[info->cnt++] = node;
+    }
+
+  return node;
+}
+
+/*
+ * qo_or_extract_key_filters () - derive, per column of one spec, the condition an index on that column can
+ *				  check on its keys
+ *   return: the derived factors, chained through next
+ *   parser(in):
+ *   disjuncts(in):
+ *   dis_cnt(in):
+ *   spec_id(in):
+ *   location(in): the location of the factor
+ *
+ * Note: for a column C of the spec, each disjunct keeps the conjuncts that read no other column of the spec --
+ *	 conjuncts over C, over other specs, over an enclosing query -- and the disjunction of those is implied by
+ *	 the factor.  Where the other specs are bound, as for the inner of a nested-loop join or a correlated
+ *	 subquery, an index on C checks it on its keys before it reads a row: the key filter the clauses of the
+ *	 distributed factor used to give, (x.c like '%1' or y.a = 7) for (x.c like '%1' and y.id <> 0) or
+ *	 (y.a = 7 and y.b > 0).  A condition a restriction on C alone or a join key already is, is left to
+ *	 qo_or_extract_for_columns () and qo_or_extract_join_keys ().
+ */
+static PT_NODE *
+qo_or_extract_key_filters (PARSER_CONTEXT * parser, PT_NODE ** disjuncts, int dis_cnt, UINTPTR spec_id, short location)
+{
+#define QO_OR_EXTRACT_MAX_CONJUNCTS PT_CNF_KEEP_MAX_CONJUNCTS
+  PT_NODE *conjuncts[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *columns[QO_OR_EXTRACT_MAX_CONJUNCTS];
+  PT_NODE *parts[QO_OR_EXTRACT_MAX_DISJUNCTS];
+  PT_NODE *copied, *derived, *result = NULL;
+  QO_OR_EXTRACT_COLUMNS col_info;
+  QO_OR_EXTRACT_REF_INFO info;
+  int cnt, c, i, j, k, n_kept;
+  bool reads_column, reads_other, mixed;
+
+  col_info.spec_id = spec_id;
+  col_info.columns = columns;
+  col_info.cnt = 0;
+  col_info.max = QO_OR_EXTRACT_MAX_CONJUNCTS;
+  (void) parser_walk_tree (parser, disjuncts[0], qo_or_extract_collect_columns, &col_info, NULL, NULL);
+
+  for (c = 0; c < col_info.cnt; c++)
+    {
+      reads_column = reads_other = mixed = false;
+      for (i = 0; i < dis_cnt; i++)
+	{
+	  parts[i] = NULL;
+	  n_kept = 0;
+	  cnt = qo_or_extract_flatten (disjuncts[i], PT_AND, conjuncts, 0, QO_OR_EXTRACT_MAX_CONJUNCTS);
+	  for (k = 0; k < cnt; k++)
+	    {
+	      info.spec_id = spec_id;
+	      info.refers_spec = false;
+	      info.refers_other = false;
+	      info.is_unsafe = false;
+	      info.column = columns[c];
+	      info.refers_other_column = false;
+	      info.walk_past_unsafe = false;
+	      (void) parser_walk_tree (parser, conjuncts[k], qo_or_extract_check_ref_pre, &info, NULL, NULL);
+	      if (info.is_unsafe || info.refers_other_column || (!info.refers_spec && !info.refers_other))
+		{
+		  continue;	/* not checked twice, another column of the spec, or a constant */
+		}
+
+	      copied = parser_copy_tree (parser, conjuncts[k]);
+	      if (copied == NULL)
+		{
+		  break;
+		}
+	      parts[i] = (parts[i] == NULL) ? copied : pt_and (parser, parts[i], copied);
+	      n_kept++;
+	      reads_column = reads_column || info.refers_spec;
+	      reads_other = reads_other || info.refers_other;
+	      mixed = mixed || !info.refers_spec || info.refers_other;
+	    }
+	  if (parts[i] == NULL)
+	    {
+	      break;		/* a disjunct with nothing an index on the column can check */
+	    }
+	  mixed = mixed || n_kept > 1;
+	}
+
+      /* it has to read the column, and something a restriction on the column alone cannot hold */
+      if (i < dis_cnt || !reads_column || !reads_other || !mixed)
+	{
+	  for (j = 0; j < i && j < dis_cnt; j++)
+	    {
+	      parser_free_tree (parser, parts[j]);
+	    }
+	  if (i < dis_cnt && parts[i] != NULL)
+	    {
+	      parser_free_tree (parser, parts[i]);
+	    }
+	  continue;
+	}
+
+      derived = qo_or_extract_join_parts (parser, parts, dis_cnt, location);
+      if (derived != NULL)
+	{
+	  result = parser_append_node (derived, result);
+	}
+    }
+
+  return result;
+#undef QO_OR_EXTRACT_MAX_CONJUNCTS
+}
+
+/*
+ * qo_or_extract_mark_derived () - mark a derived factor for the optimizer
+ *   return:
+ *   derived(in/out): a derived factor, after the term-level rewrites
+ *   index_only(in): the factor serves an index alone, never a plain data filter
+ */
+static void
+qo_or_extract_mark_derived (PT_NODE * derived, bool index_only)
+{
+  if (derived->node_type != PT_EXPR)
+    {
+      return;
+    }
+
+  PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_OR_DERIVED);
+  if (index_only)
+    {
+      /* a key range on one column: qo_derived_term_origin () pairs it on its own node */
+      PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_OR_DERIVED_COLUMN);
+    }
+  if (index_only || !qo_or_derived_shape_is_cheap (derived))
+    {
+      PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_OR_DERIVED_EXPENSIVE);
+    }
+  /* a later rewrite pass re-runs pt_cnf () on the WHERE; the original factors carry CNF_DONE from
+   * their own conversion, but without it here that pass would treat the derived factor as a fresh
+   * one.  The derived factor is designed to stay whole: one implied term, judged against the plan */
+  PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_CNF_DONE);
+}
+
+/*
+ * qo_extract_or_restrictions () - derive single-spec scan filters and key ranges from OR terms
  *   return:
  *   parser(in):
  *   spec_list(in): FROM specs of the current statement
@@ -4868,6 +7739,16 @@ qo_or_extract_build_for_spec (PARSER_CONTEXT * parser, PT_NODE * disjunct, UINTP
  *	 part table gets no filter at all from the brand/container/size branches and every plan
  *	 has to carry the full table through the join.
  *
+ *	 The same holds per column: when every disjunct restricts one column C of S on its own,
+ *	 the disjunction of those restrictions is a key range on C.  pt_cnf () keeps such factors
+ *	 whole rather than distributing them, so this is where both kinds of restriction come from,
+ *	 for a factor over one spec as well as over several.  A factor from a join's ON condition
+ *	 derives restrictions with the same location, evaluated at that join as the factor is (a
+ *	 restriction on the side an earlier outer join null-supplies is held at its join by
+ *	 qo_classify_outerjoin_terms (), CBRD-27341); a conjunct that must not be evaluated twice
+ *	 stays only in the factor.  A factor is a source once: UPDATE and DELETE rewrite their
+ *	 subqueries twice (PT_EXPR_INFO_OR_EXTRACTED).
+ *
  *	 The derived factor's selectivity is counted at the node scan (qo_node_add_sarg ()), so
  *	 the scan cardinality reflects the filter and the join order can react to it; to keep the
  *	 join output estimate unchanged, the origin factor's join selectivity is discounted by
@@ -4881,14 +7762,13 @@ qo_or_extract_build_for_spec (PARSER_CONTEXT * parser, PT_NODE * disjunct, UINTP
 void
 qo_extract_or_restrictions (PARSER_CONTEXT * parser, PT_NODE * spec_list, PT_NODE ** wherep)
 {
-#define QO_OR_EXTRACT_MAX_DISJUNCTS 8
   PT_NODE *disjuncts[QO_OR_EXTRACT_MAX_DISJUNCTS];
   PT_NODE *parts[QO_OR_EXTRACT_MAX_DISJUNCTS];
-  PT_NODE *cnf, *spec, *ors, *or_node, *derived, *new_terms = NULL;
+  PT_NODE *cnf, *spec, *derived, *new_terms = NULL, *column_terms = NULL;
   PT_NODE *save_next;
   QO_OR_EXTRACT_REF_INFO info;
-  int dis_cnt, i, pass;
-  bool ok, all_single;
+  int dis_cnt, i;
+  bool ok, all_single, extracted;
 
   if (wherep == NULL || *wherep == NULL || spec_list == NULL)
     {
@@ -4906,11 +7786,10 @@ qo_extract_or_restrictions (PARSER_CONTEXT * parser, PT_NODE * spec_list, PT_NOD
 	  continue;
 	}
 
-      /* only true WHERE-level factors may donate restrictions: a factor that came from an outer
-       * join's ON condition (location > 0) is evaluated at its join level and does not reject the
-       * null-padded rows, while the derived filter would run at WHERE level and wrongly reject
-       * them; the same asymmetry makes any outer-join-context factor unsafe to project down */
-      if (cnf->info.expr.location != 0)
+      /* an already derived factor is not a source again, nor is a factor an earlier pass over the
+       * same tree has extracted from: UPDATE and DELETE rewrite their subqueries twice, and the
+       * second pass would add a second set of restrictions next to the first */
+      if (PT_EXPR_INFO_IS_FLAGED (cnf, PT_EXPR_INFO_OR_DERIVED | PT_EXPR_INFO_OR_EXTRACTED))
 	{
 	  continue;
 	}
@@ -4921,6 +7800,7 @@ qo_extract_or_restrictions (PARSER_CONTEXT * parser, PT_NODE * spec_list, PT_NOD
 	  continue;		/* too many disjuncts (-1) or degenerate */
 	}
 
+      extracted = false;
       for (spec = spec_list; spec != NULL; spec = spec->next)
 	{
 	  if (spec->node_type != PT_SPEC)
@@ -4928,38 +7808,43 @@ qo_extract_or_restrictions (PARSER_CONTEXT * parser, PT_NODE * spec_list, PT_NOD
 	      continue;
 	    }
 
-	  /* factor gate: it must be safe to duplicate pieces of this factor, it must touch this
-	   * spec, and it must touch something else too -- otherwise it already is a sarg of it */
+	  /* factor gate: it must touch this spec.  cnf is an element of the WHERE CNF list, and
+	   * parser_walk_tree () follows 'next' after the sub-trees (parse_tree_cl.c, pt_walk_private),
+	   * so the walk would classify this factor together with every later WHERE term: their spec
+	   * references would set refers_other and let a single-spec factor through as a multi-spec
+	   * one. Detach the tail for the walk, as qo_rewrite_outerjoin () does */
 	  info.spec_id = spec->info.spec.id;
 	  info.refers_spec = false;
 	  info.refers_other = false;
 	  info.is_unsafe = false;
-	  /* cnf is an element of the WHERE CNF list, and parser_walk_tree () follows 'next' after
-	   * the sub-trees (parse_tree_cl.c, pt_walk_private), so the walk would classify this
-	   * factor together with every later WHERE term: a subquery in any of them would set
-	   * is_unsafe and silently disable the extraction, while their spec references would set
-	   * refers_other and let a single-spec factor through the "already a sarg" guard, adding a
-	   * duplicate of itself. Detach the tail for the walk, as qo_rewrite_outerjoin () does */
+	  info.column = NULL;
+	  info.refers_other_column = false;
+	  /* the walk has to see every conjunct: one that must not be evaluated twice only stays out of
+	   * the restriction (qo_or_extract_build_for_spec ()), the ones after it still count */
+	  info.walk_past_unsafe = true;
 	  save_next = cnf->next;
 	  cnf->next = NULL;
 	  (void) parser_walk_tree (parser, cnf, qo_or_extract_check_ref_pre, &info, NULL, NULL);
 	  cnf->next = save_next;
-	  if (info.is_unsafe || !info.refers_spec || !info.refers_other)
+	  if (!info.refers_spec)
 	    {
 	      continue;
 	    }
 
-	  /* prefer the conjuncts a scan can evaluate cheaply -- such a factor may stay as a plain
-	   * data filter; only when some disjunct has no cheap conjunct fall back to every safe
-	   * one, since a costly conjunct can still meet a function index (the fallback factor is
-	   * dropped at XASL emission unless an index adopts it) */
-	  ok = true;
-	  for (pass = 0; pass < 2; pass++)
+	  all_single = false;
+	  if (info.refers_other)
 	    {
+	      /* the restriction on this spec: every conjunct that is safe to evaluate twice.  It is the
+	       * scan's only filter from the factor, which pt_cnf () keeps whole instead of distributing
+	       * it into clauses evaluated at the scan whatever their cost; a costly restriction is still
+	       * kept as a filter when the factor is evaluated at a join (qo_derived_term_compensate ()),
+	       * and is dropped at XASL emission otherwise, unless an index adopts it.  A factor over
+	       * this spec alone is that restriction already */
 	      ok = true;
 	      for (i = 0; i < dis_cnt; i++)
 		{
-		  parts[i] = qo_or_extract_build_for_spec (parser, disjuncts[i], spec->info.spec.id, pass == 0);
+		  parts[i] = qo_or_extract_build_for_spec (parser, disjuncts[i], spec->info.spec.id, NULL, false,
+							   spec_list);
 		  if (parts[i] == NULL)
 		    {
 		      ok = false;	/* one disjunct contributes nothing; no implied restriction */
@@ -4969,100 +7854,123 @@ qo_extract_or_restrictions (PARSER_CONTEXT * parser, PT_NODE * spec_list, PT_NOD
 
 	      if (ok)
 		{
-		  break;
-		}
-	    }
-
-	  if (!ok)
-	    {
-	      continue;
-	    }
-
-	  /* single-predicate contributions chain through or_next -- the CNF shape of a
-	   * disjunction -- so qo_convert_to_range () can merge them into one RANGE term, which
-	   * is what lets an index (notably a function index on a costly expression) adopt the
-	   * derived factor.  An AND-tree contribution is not an or_next literal, so such factors
-	   * keep the nested-OR shape and can only serve as data filters */
-	  all_single = true;
-	  for (i = 0; i < dis_cnt; i++)
-	    {
-	      if (parts[i]->node_type == PT_EXPR && parts[i]->info.expr.op == PT_AND)
-		{
-		  all_single = false;
-		  break;
-		}
-	    }
-
-	  ors = parts[0];
-	  if (all_single)
-	    {
-	      for (i = 0; i < dis_cnt - 1; i++)
-		{
-		  parts[i]->or_next = parts[i + 1];
-		}
-	      parts[dis_cnt - 1]->or_next = NULL;
-	    }
-	  else
-	    {
-	      for (i = 1; i < dis_cnt && ok; i++)
-		{
-		  or_node = parser_new_node (parser, PT_EXPR);
-		  if (or_node == NULL)
+		  all_single = true;
+		  for (i = 0; i < dis_cnt; i++)
 		    {
-		      ok = false;
-		      break;
+		      if (qo_or_extract_restriction_column (parser, parts[i]) == NULL)
+			{
+			  all_single = false;	/* not a key range on one column: per-column ones may be */
+			}
 		    }
-		  or_node->info.expr.op = PT_OR;
-		  /* as qo_convert_to_range_helper () does for the predicate nodes it builds;
-		   * the location is 0 under the WHERE-level guard above, but carry it
-		   * explicitly so an extension to ON-clause factors (location > 0) does not
-		   * silently lose it */
-		  or_node->type_enum = PT_TYPE_LOGICAL;
-		  or_node->info.expr.location = cnf->info.expr.location;
-		  or_node->info.expr.arg1 = ors;
-		  or_node->info.expr.arg2 = parts[i];
-		  ors = or_node;
-		}
 
-	      if (!ok)
-		{
-		  continue;
+		  derived = qo_or_extract_join_parts (parser, parts, dis_cnt, cnf->info.expr.location);
+		  if (derived != NULL)
+		    {
+		      new_terms = parser_append_node (derived, new_terms);
+		      extracted = true;
+		    }
 		}
 	    }
 
-	  new_terms = parser_append_node (ors, new_terms);
+	  /* the join keys on single columns: the factor joins this spec to the others through them */
+	  if (info.refers_other)
+	    {
+	      derived = qo_or_extract_join_keys (parser, disjuncts, dis_cnt, spec->info.spec.id,
+						 cnf->info.expr.location);
+	      if (derived != NULL)
+		{
+		  column_terms = parser_append_node (derived, column_terms);
+		  extracted = true;
+		}
+	    }
+
+	  /* the conditions an index on one column checks on its keys while the other specs are bound */
+	  if (info.refers_other)
+	    {
+	      derived = qo_or_extract_key_filters (parser, disjuncts, dis_cnt, spec->info.spec.id,
+						   cnf->info.expr.location);
+	      if (derived != NULL)
+		{
+		  column_terms = parser_append_node (derived, column_terms);
+		  extracted = true;
+		}
+	    }
+
+	  /* the key ranges on single columns, unless the restriction above already is one */
+	  if (!all_single)
+	    {
+	      derived = qo_or_extract_for_columns (parser, disjuncts, dis_cnt, spec->info.spec.id,
+						   cnf->info.expr.location);
+	      if (derived != NULL)
+		{
+		  column_terms = parser_append_node (derived, column_terms);
+		  extracted = true;
+		}
+	    }
+	}
+
+      /* the restriction on the enclosing query's columns a correlated factor implies: it reads no table of
+       * this query, so it is checked once per outer row before any of them is read, as the clause the
+       * distributed factor used to give was */
+      for (i = 0; i < dis_cnt; i++)
+	{
+	  parts[i] = qo_or_extract_build_outer (parser, disjuncts[i], spec_list);
+	  if (parts[i] == NULL)
+	    {
+	      break;
+	    }
+	}
+      if (i == dis_cnt)
+	{
+	  derived = qo_or_extract_join_parts (parser, parts, dis_cnt, cnf->info.expr.location);
+	  if (derived != NULL)
+	    {
+	      new_terms = parser_append_node (derived, new_terms);
+	      extracted = true;
+	    }
+	}
+      else
+	{
+	  while (--i >= 0)
+	    {
+	      parser_free_tree (parser, parts[i]);
+	    }
+	}
+
+      if (extracted)
+	{
+	  PT_EXPR_INFO_SET_FLAG (cnf, PT_EXPR_INFO_OR_EXTRACTED);
 	}
     }
 
+  /* give the derived terms the same term-level rewrites the original CNF factors received */
   if (new_terms != NULL)
     {
-      /* give the derived terms the same term-level rewrites the original CNF factors received */
       qo_rewrite_terms (parser, spec_list, &new_terms);
+    }
+  if (column_terms != NULL)
+    {
+      qo_rewrite_terms (parser, spec_list, &column_terms);
+    }
 
-      /* mark what survived the rewrites: qo_analyze_term () carries the marks into the term
-       * flags, so qo_derived_term_compensate () can pay the node-counted share back to the origin
-       * factor and make_pred_from_plan () can drop the costly ones no index adopted.  Classify
-       * on the rewritten shape -- that is what a scan would actually evaluate */
-      for (derived = new_terms; derived != NULL; derived = derived->next)
-	{
-	  if (derived->node_type != PT_EXPR)
-	    {
-	      continue;
-	    }
-	  PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_OR_DERIVED);
-	  if (!qo_or_derived_shape_is_cheap (derived))
-	    {
-	      PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_OR_DERIVED_EXPENSIVE);
-	    }
-	  /* a later rewrite pass re-runs pt_cnf () on the WHERE; the original factors carry
-	   * CNF_DONE from their own conversion, but without it here that pass distributes the
-	   * derived factor into per-branch products -- new nodes that shed these marks and
-	   * multiply the very evaluations the plan-time judgment is meant to drop.  The derived
-	   * factor is designed to stay whole: one implied term, judged against the plan */
-	  PT_EXPR_INFO_SET_FLAG (derived, PT_EXPR_INFO_CNF_DONE);
-	}
+  /* mark what survived the rewrites: qo_analyze_term () carries the marks into the term flags, so
+   * qo_derived_term_compensate () can pay the node-counted share back to the origin factor and
+   * make_pred_from_plan () can drop the costly ones no index adopted.  Classify on the rewritten
+   * shape -- that is what a scan would actually evaluate.  A key range on one column is implied by
+   * the factor, or by the restriction on its spec, which the scan evaluates anyway: it is there
+   * for an index alone and is dropped like a costly one when no index adopts it */
+  for (derived = new_terms; derived != NULL; derived = derived->next)
+    {
+      qo_or_extract_mark_derived (derived, false);
+    }
+  for (derived = column_terms; derived != NULL; derived = derived->next)
+    {
+      qo_or_extract_mark_derived (derived, true);
+    }
 
+  new_terms = parser_append_node (column_terms, new_terms);
+  if (new_terms != NULL)
+    {
       *wherep = parser_append_node (new_terms, *wherep);
     }
-#undef QO_OR_EXTRACT_MAX_DISJUNCTS
 }

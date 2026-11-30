@@ -266,7 +266,7 @@ logwr_fetch_header_page (LOG_PAGE * log_pgptr, int vol_fd, HEADER_FETCH_MODE mod
     {
       if (log_pgptr->hdr.logical_pageid != pageid)
 	{
-	  if (mode == CHECK_FORMATTED_PAGE && fileio_is_formatted_page (NULL, (char *) log_pgptr))
+	  if (mode == CHECK_FORMATTED_PAGE && fileio_is_formatted_page (NULL, (char *) log_pgptr, LOG_PAGESIZE))
 	    {
 	      /* set error outside this function */
 	      return ER_DISK_INCONSISTENT_VOL_HEADER;
@@ -318,13 +318,31 @@ logwr_read_log_header (void)
 	  if (error == ER_DISK_INCONSISTENT_VOL_HEADER)
 	    {
 	      /* the page appears to be just formatted (previous instance of log writter was stopped before appending
-	       * expected data; in this case just notify and delete the volume:
-	       * the behavior will be the same as `if (!fileio_is_volume_exist (logwr_Gl.active_name)) branch` */
+	       * expected data; in this case just notify and delete the volume. Once it is deleted, the behavior is
+	       * the same as `if (!fileio_is_volume_exist (logwr_Gl.active_name)) branch`: a new active log is
+	       * formatted with the size in the header received from the server. */
 	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_DISK_INCONSISTENT_VOL_HEADER, 1,
 		      logwr_Gl.active_name);
 
-	      fileio_dismount_without_fsync (NULL, LOG_DBLOG_ACTIVE_VOLID);
-	      fileio_unformat (NULL, logwr_Gl.active_name);
+	      if (remove (logwr_Gl.active_name) != 0 && errno != ENOENT)
+		{
+		  /* Could not remove it. Keep the descriptor: the pages still go to this file, which applylogdb reads
+		   * at the same path. */
+		  char error_str[PATH_MAX + 128];
+		  int remove_errno = errno;
+
+		  snprintf (error_str, sizeof (error_str), "Unable to remove the active log %s whose header page is "
+			    "only formatted. Keep writing to it", logwr_Gl.active_name);
+		  errno = remove_errno;
+		  er_set_with_oserror (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, error_str);
+		}
+	      else
+		{
+		  /* Close the descriptor mounted above and forget it, so that a new active log is created when the
+		   * first pages arrive. If it stayed in append_vdes, the pages would go to the removed file. */
+		  fileio_dismount_without_fsync (NULL, logwr_Gl.append_vdes);
+		  logwr_Gl.append_vdes = NULL_VOLDES;
+		}
 	      er_clear ();
 	      return NO_ERROR;
 	    }
@@ -334,7 +352,7 @@ logwr_read_log_header (void)
 	      return error;
 	    }
 
-	  memcpy (&logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
+	  memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
 
 	  assert (log_pgptr->hdr.logical_pageid == LOGPB_HEADER_PAGE_ID);
 	  assert (log_pgptr->hdr.offset == NULL_OFFSET);
@@ -662,7 +680,7 @@ logwr_set_hdr_and_flush_info (void)
   if (num_toflush > 0)
     {
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
-      memcpy (&logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
+      memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
       logwr_Gl.loghdr_pgptr = log_pgptr;
 
       /* Initialize archive info if it is not set */
@@ -692,7 +710,7 @@ logwr_set_hdr_and_flush_info (void)
 	  logwr_Gl.last_arv_lpageid = logwr_Gl.hdr.nxarv_pageid - 1;
 	}
 
-      if (last_pgptr != NULL && last_pgptr->hdr.logical_pageid < logwr_Gl.hdr.eof_lsa.pageid)
+      if (last_pgptr != NULL && last_pgptr->hdr.logical_pageid < logwr_Gl.hdr.eof_lsa.load ().pageid)
 	{
 	  /* There are left several pages to get from the server */
 	  logwr_Gl.last_recv_pageid = last_pgptr->hdr.logical_pageid;
@@ -700,7 +718,7 @@ logwr_set_hdr_and_flush_info (void)
 	}
       else
 	{
-	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.pageid;
+	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.load ().pageid;
 
 	  if (logwr_Gl.action & LOGWR_ACTION_DELAYED_WRITE)
 	    {
@@ -714,7 +732,7 @@ logwr_set_hdr_and_flush_info (void)
       /* If it gets only the header page, compares both of the headers. There is no update for the header information */
       LOG_HEADER hdr;
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
-      memcpy (&hdr, log_pgptr->area, sizeof (LOG_HEADER));
+      memcpy ((void *) &hdr, log_pgptr->area, sizeof (LOG_HEADER));
 
       if (hdr.ha_server_state != HA_SERVER_STATE_ACTIVE && hdr.ha_server_state != HA_SERVER_STATE_TO_BE_ACTIVE
 	  && hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY
@@ -743,7 +761,7 @@ logwr_set_hdr_and_flush_info (void)
       else
 	{
 	  /* To get the last page again, decrease last pageid */
-	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.pageid - 1;
+	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.load ().pageid - 1;
 	}
     }
   if (logwr_Gl.hdr.ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED)
@@ -1529,7 +1547,7 @@ logwr_write_log_pages (void)
       const LOG_PAGEID append_pageid = logwr_Gl.hdr.append_lsa.load ().pageid;
 
       if (logwr_Gl.force_flush == false && !LOGWR_AT_SERVER_ARCHIVING (append_pageid)
-	  && (logwr_Gl.hdr.eof_lsa.pageid <= logwr_Gl.toflush[0]->hdr.logical_pageid) && (diff_msec < 1000))
+	  && (logwr_Gl.hdr.eof_lsa.load ().pageid <= logwr_Gl.toflush[0]->hdr.logical_pageid) && (diff_msec < 1000))
 	{
 	  return NO_ERROR;
 	}
@@ -1625,7 +1643,7 @@ logwr_copy_log_header_check (const char *db_name, bool verbose, LOG_LSA * master
     {
 
       loghdr_pgptr = (LOG_PAGE *) logpg_area;
-      memcpy (&hdr, loghdr_pgptr->area, sizeof (LOG_HEADER));
+      memcpy ((void *) &hdr, loghdr_pgptr->area, sizeof (LOG_HEADER));
 
       *master_eof_lsa = hdr.eof_lsa;
 
@@ -2297,7 +2315,7 @@ logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used
 
   if (LSA_ISNULL (&entry->eof_lsa))
     {
-      LSA_COPY (&eof_lsa, &log_Gl.hdr.eof_lsa);
+      eof_lsa = log_Gl.hdr.eof_lsa;
     }
   else
     {
@@ -2419,7 +2437,7 @@ logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used
       hdr_ptr->nxarv_pageid = nxarv_pageid;
       hdr_ptr->nxarv_num = nxarv_num;
     }
-  LSA_COPY (&hdr_ptr->eof_lsa, &eof_lsa);
+  hdr_ptr->eof_lsa.store (eof_lsa);
 
   p += LOG_PAGESIZE;
 
@@ -2535,7 +2553,7 @@ logwr_set_eof_lsa (THREAD_ENTRY * thread_p, LOGWR_ENTRY * entry)
   if (LSA_ISNULL (&entry->eof_lsa))
     {
       LOG_CS_ENTER (thread_p);
-      LSA_COPY (&entry->eof_lsa, &log_Gl.hdr.eof_lsa);
+      entry->eof_lsa = log_Gl.hdr.eof_lsa;
       LOG_CS_EXIT (thread_p);
     }
 
@@ -3116,12 +3134,14 @@ logwr_dump_log_header (FILE * out, const LOG_HEADER * hdr, int indent)
   fprintf (out, "%*s\"has_logging_been_skipped\": %s,\n", indent + 2, "",
 	   hdr->has_logging_been_skipped ? "true" : "false");
   fprintf (out, "%*s\"vacuum_last_blockid\": %lld,\n", indent + 2, "", (long long) hdr->vacuum_last_blockid);
-  fprintf (out, "%*s\"perm_status_obsolete\": %d,\n", indent + 2, "", hdr->perm_status_obsolete);
+  fprintf (out, "%*s\"is_restore_incomplete\": %s,\n", indent + 2, "", hdr->is_restore_incomplete ? "true" : "false");
   logwr_dump_json_string_field (out, indent + 2, "ha_server_state", ha_server_state, true);
   logwr_dump_json_string_field (out, indent + 2, "ha_file_status", ha_file_status, true);
 
+  const LOG_LSA eof_lsa = hdr->eof_lsa;
+
   fprintf (out, "%*s\"eof_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->eof_lsa, indent + 4);
+  logwr_dump_log_lsa (out, &eof_lsa, indent + 4);
   fprintf (out, ",\n\n");
 
   fprintf (out, "%*s\"smallest_lsa_at_last_chkpt\": ", indent + 2, "");
@@ -3259,8 +3279,8 @@ logwr_dump_logwr_gl_topfields (FILE * out, int indent)
     }
 
   copy_gap_pages =
-    (logwr_Gl.hdr.eof_lsa.pageid != NULL_PAGEID && logwr_Gl.last_recv_pageid != NULL_PAGEID)
-    ? (long long) (logwr_Gl.hdr.eof_lsa.pageid - logwr_Gl.last_recv_pageid) : -1;
+    (logwr_Gl.hdr.eof_lsa.load ().pageid != NULL_PAGEID && logwr_Gl.last_recv_pageid != NULL_PAGEID)
+    ? (long long) (logwr_Gl.hdr.eof_lsa.load ().pageid - logwr_Gl.last_recv_pageid) : -1;
   archive_gap_pages =
     (logwr_Gl.hdr.nxarv_pageid != NULL_PAGEID && logwr_Gl.last_arv_fpageid != NULL_PAGEID)
     ? (long long) (logwr_Gl.hdr.nxarv_pageid - logwr_Gl.last_arv_fpageid) : -1;

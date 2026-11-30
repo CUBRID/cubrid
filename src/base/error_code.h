@@ -25,7 +25,6 @@
  * When an entry is added here please ensure that the msg/<locale>/cubrid.msg
  * files are updated with matching error strings. See message_catalog.c for
  * details.
- * The error codes must also be added to compat/dbi_compat.h
  * ER_LAST_ERROR must also be updated.
  * In case of common,  
  * cci repository source (src/cci/base_error_code.h) must be updated,
@@ -1568,10 +1567,10 @@
 
 #define ER_STREAM_NO_MORE_DATA                      -1215
 #define ER_STREAM_UNPACKING_INV_OBJ_ID              -1216
-#define ER_STREAM_RESERVED_2                        -1217
-#define ER_STREAM_RESERVED_3                        -1218
-#define ER_STREAM_RESERVED_4                        -1219
-#define ER_STREAM_RESERVED_5                        -1220
+#define ER_STREAM_SESSION_ERROR                     -1217
+#define ER_STREAM_NOT_OPEN                          -1218
+#define ER_STREAM_NOT_SUPPORTED                     -1219
+#define ER_STREAM_INVALID_USE                       -1220
 #define ER_STREAM_RESERVED_6                        -1221
 #define ER_STREAM_RESERVED_7                        -1222
 #define ER_STREAM_RESERVED_8                        -1223
@@ -1769,7 +1768,7 @@
 
 #define ER_IMPLICITLY_ABORT_FOR_LOGIN_METHOD        -1376
 
-#define ER_BT_LOAD_NOTIFY_VACUUM_LIMIT              -1377
+#define ER_BT_LOAD_NOTIFY_VACUUM_LIMIT              -1377	/* not used */
 
 #define ER_AU_CANT_ALTER_LOGIN                      -1378
 
@@ -1782,12 +1781,56 @@
 
 #define ER_QPROC_DOMAIN_UNRESOLVED                  -1383
 
-#define ER_QPROC_SESSION_VARIABLE_TYPE              -1384
+#define ER_SES_VARIABLE_TYPE_FIXED                  -1384
 
 #define ER_AU_REJECT_LOGIN                          -1385
 
-#define ER_LAST_ERROR                               -1386
+#define ER_HA_REPL_SERIAL_IMAGE_SKIPPED             -1386
 
+#define ER_SUB_CLIENTS_ALIVE                        -1387
+#define ER_MAIN_CLIENT_NOT_READY                    -1388
+#define ER_SUB_CLIENT_ON_MAIN_THREAD                -1389
+
+#define ER_SES_SESSION_SECRET_MISMATCH              -1390
+#define ER_SES_SESSION_NOT_ATTACHED                 -1391
+#define ER_CSS_TRAN_INDEX_NOT_OWNED                 -1392
+#define ER_SP_ALTER_NOT_ALLOWED_SYSTEM_GENERATED    -1393
+#define ER_SP_GRANT_NOT_ALLOWED_SYSTEM_GENERATED    -1394
+#define ER_LDR_PARTITIONED_CLASS_NOT_SUPPORTED      -1395
+
+#define ER_HEAP_OOS_BAD_INLINE_HEADER               -1396
+
+#define ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE            -1397
+
+#define ER_HEAP_OOS_CORRUPTED_RECORD                -1398
+
+#define ER_HEAP_OOS_INVALID_ARGUMENT                -1399
+
+#define ER_HEAP_OOS_EAGER_CLEANUP_SKIPPED           -1400
+
+#define ER_BO_INCOMPATIBLE_STORAGE_FORMAT           -1401
+
+#define ER_VACUUM_OOS_LOOKUP_DEFERRED               -1402
+
+#define ER_LDR_CORRUPTED_BINARY_RECORD              -1403
+
+#define ER_BT_LOAD_NO_LOGGING_DURING_BACKUP         -1404
+
+#define ER_SP_TCL_DDL_IN_QUERY                      -1405
+#define ER_SP_TCL_DDL_IN_TRIGGER                    -1406
+#define ER_SP_DML_IN_QUERY                          -1407
+#define ER_SP_TABLE_REFERENCED                      -1408
+
+#define ER_SP_REPLACE_NOT_ALLOWED_SYSTEM_GENERATED  -1409
+
+#define ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER    -1420
+#define ER_SES_SESSION_RENEWED                      -1421
+#define ER_SES_LOGIN_NOT_RESTORED                   -1422
+
+#define ER_LOG_RESTORE_INCOMPLETE                   -1423
+#define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
+
+#define ER_LAST_ERROR                               -1425
 
 /*
  * CAUTION!

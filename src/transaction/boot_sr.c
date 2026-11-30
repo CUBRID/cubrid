@@ -145,11 +145,6 @@ enum remove_temp_vol_action
 { REMOVE_TEMP_VOL_DEFAULT_ACTION, ONLY_PHYSICAL_REMOVE_TEMP_VOL_ACTION };
 typedef enum remove_temp_vol_action REMOVE_TEMP_VOL_ACTION;
 
-#if defined(SA_MODE)
-extern void boot_client_all_finalize (int final_level);
-#endif /* SA_MODE */
-
-
 BOOT_SERVER_STATUS boot_Server_status = BOOT_SERVER_DOWN;
 
 #if defined(SERVER_MODE)
@@ -1628,6 +1623,11 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     {
       db_npages = (DKNPAGES) (prm_get_bigint_value (PRM_ID_DB_VOLUME_SIZE) / db_desired_pagesize);
     }
+  /* createdb already applies this floor to a size it passes, so it changes only db_volume_size taken above */
+  if (db_npages > 0 && disk_sectors_to_extend_npages (db_npages) < DISK_MIN_FIRST_VOLUME_SECTS)
+    {
+      db_npages = DISK_SECTS_NPAGES (DISK_MIN_FIRST_VOLUME_SECTS);
+    }
 
   if (log_npages <= 0)
     {
@@ -1880,7 +1880,10 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     }
 
   // sessions state is required to continue
-  session_states_init (thread_p);
+  if (session_states_init (thread_p) != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
 
   /* print_version string */
 #if defined (NDEBUG)
@@ -2295,7 +2298,11 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	}
     }
 
-  spage_boot (thread_p);
+  error_code = spage_boot (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
   error_code = heap_manager_initialize ();
   if (error_code != NO_ERROR)
     {
@@ -2309,6 +2316,14 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* Mount the data volume */
   error_code = boot_mount (thread_p, LOG_DBFIRST_VOLID, boot_Db_full_name, NULL);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  /* Refuse a database of another storage format before any other page is read, or rewritten by the double write
+   * buffer or log recovery. */
+  error_code = disk_check_storage_format (thread_p, LOG_DBFIRST_VOLID);
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -2387,7 +2402,11 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       ASSERT_ERROR ();
       goto error;
     }
-  catalog_initialize (&boot_Db_parm->ctid);
+  error_code = catalog_initialize (&boot_Db_parm->ctid);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
   if (prm_get_bool_value (PRM_ID_DISABLE_VACUUM) == false)
     {
@@ -2598,10 +2617,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   tran_index = NULL_TRAN_INDEX;
   logtb_set_to_system_tran_index (thread_p);
 
-  if (!tf_Metaclass_class.mc_n_variable)
-    {
-      tf_compile_meta_classes ();
-    }
+  tf_compile_meta_classes ();
 
   if (skip_to_check_ct_classes_for_rebuild == false)
     {
@@ -2687,7 +2703,11 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  session_states_init (thread_p);
+  error_code = session_states_init (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_ACCESS_IP_CONTROL) == true && from_backup == false)
@@ -2714,6 +2734,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     {
       goto error;
     }
+
+#if defined (SERVER_MODE) && defined (CCI_XA)
+  /* Hand the DBLink 2PC decisions left in _db_global_tran to the daemon.  This must run on every start,
+   * not only after crash recovery: rows survive a normal shutdown while a participant is unreachable
+   * (dblink_2pc_daemon_stop () drops the queue), and an SA_MODE restart can perform crash recovery
+   * without replaying them.  Either way the next server start is a normal one and never enters
+   * log_recovery (), so the participants would stay in doubt and keep holding their locks. */
+  dblink_2pc_daemon_recovery_with_thread (thread_p);
+  logtb_set_to_system_tran_index (thread_p);
+#endif /* SERVER_MODE && CCI_XA */
 
   cfg_free_directory (dir);
 
@@ -3101,18 +3131,13 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
   /* persist the latest heap bestspace hints before the log and buffer managers are finalized. */
   (void) heap_update_all_bestspaces (thread_p);
 
-  /* Hand the unissued tail of every reserved serial cache block back to _db_serial, so a restart
-   * resumes at the last value issued instead of past the block end. Must run while the heap and log
-   * managers are still up; serial_finalize_cache_pool runs after the volumes are dismounted. The
-   * write opens a system operation, which the system main transaction may not do, so borrow a
-   * system worker - an interrupted xvacuum () may have left one - and put the main one back. */
-  if (thread_p->get_system_tdes () == NULL)
-    {
-      thread_p->claim_system_worker ();
-    }
+#if defined (SA_MODE)
+  /* Hand the unissued tail of every reserved serial cache block back to _db_serial, so the next
+   * standalone process resumes at the last value issued instead of past the block end. Must run while
+   * the heap and log managers are still up; serial_finalize_cache_pool runs after the volumes are
+   * dismounted. A server does this before its log writer stops, in serial_flush_cache_pool_replicated. */
   serial_flush_cache_pool (thread_p);
-  thread_p->retire_system_worker ();
-  logtb_set_to_system_tran_index (thread_p);
+#endif /* SA_MODE */
 
   // ha delays are registered and logged, and must be stopped before vacuum master
   log_stop_ha_delay_registration ();
@@ -3126,8 +3151,10 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
 #endif /* CCI_XA */
-  pgbuf_daemons_destroy ();
+  /* a CDC producer that fixes a page while no buffer is free wakes the page flush daemon; stop it before
+   * pgbuf_daemons_destroy deletes that daemon */
   cdc_daemons_destroy ();
+  pgbuf_daemons_destroy ();
   pl_server_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
 #endif
@@ -3259,12 +3286,36 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   /* Initialize scan function pointers of show statements */
   showstmt_scan_init ();
 
+#if defined (SERVER_MODE)
+  /* a connection runs under one transaction index; registering again
+   * would orphan the first one, which nothing would then release */
+  if (thread_p->conn_entry != NULL && thread_p->conn_entry->get_tran_index () != NULL_TRAN_INDEX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      *tran_state = TRAN_UNACTIVE_UNKNOWN;
+      return NULL_TRAN_INDEX;
+    }
+#endif /* SERVER_MODE */
+
   db_user_save = client_credential->get_db_user ();
   if (!client_credential->db_user.empty ())
     {
       intl_identifier_upper (client_credential->get_db_user (), db_user_upper);
       client_credential->db_user = db_user_upper;
     }
+
+#if defined (SERVER_MODE)
+  /* the declared user is trusted only once this connection proved its
+   * password, so check it before a transaction index is given out */
+  if (BOOT_PASSWORD_PROOF_CLIENT_TYPE (client_credential->client_type)
+      && !css_consume_auth_proof (thread_p->conn_entry, client_credential->get_db_user ()))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+      *tran_state = TRAN_UNACTIVE_UNKNOWN;
+      client_credential->db_user = db_user_save;
+      return NULL_TRAN_INDEX;
+    }
+#endif /* SERVER_MODE */
 
   /* Assign a transaction index to the client */
   tran_index =
@@ -3277,13 +3328,20 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       logtb_release_tran_index (thread_p, tran_index);
       tran_index = NULL_TRAN_INDEX;
     }
+  else if (tran_index != NULL_TRAN_INDEX && !thread_p->conn_entry->claim_tran_index (tran_index))
+    {
+      /* the only place an index is assigned to a connection. Another
+       * registration on this connection, run at the same time, passed the check
+       * above too and got its index in first: give this one back */
+      logtb_release_tran_index (thread_p, tran_index);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      *tran_state = TRAN_UNACTIVE_UNKNOWN;
+      tran_index = NULL_TRAN_INDEX;
+    }
 #endif /* SERVER_MODE */
 
   if (tran_index != NULL_TRAN_INDEX)
     {
-#if defined (SERVER_MODE)
-      thread_p->conn_entry->set_tran_index (tran_index);
-#endif /* SERVER_MODE */
       server_credential->db_full_name = boot_Db_full_name;
       server_credential->host_name = boot_Host_name;
       server_credential->lob_path = boot_Lob_path;
@@ -3407,6 +3465,10 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	  return NO_ERROR;
 	}
 #endif /* SERVER_MODE */
+
+      /* no thread of the client is left to close a parallel section: one still open is leaked, and must not defer
+       * the abort below (lock_group_defer_abort ()) */
+      lock_group_clear (tran_index);
 
       /*
        * If the transaction is active only abort it.
@@ -3928,7 +3990,6 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
       domain_type_pair_table_final ();
       tp_final ();
       locator_free_areas ();
-      set_final ();
       sysprm_final ();
       area_final ();
       msgcat_final ();
@@ -4927,7 +4988,11 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
 
   assert (client_credential != NULL);
 
-  spage_boot (thread_p);
+  error_code = spage_boot (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
   error_code = heap_manager_initialize ();
   if (error_code != NO_ERROR)
     {
@@ -5143,7 +5208,11 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
    */
 
   oid_set_root (&boot_Db_parm->rootclass_oid);
-  catalog_initialize (&boot_Db_parm->ctid);
+  error_code = catalog_initialize (&boot_Db_parm->ctid);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
@@ -5498,7 +5567,11 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
   /* Initialize the transaction table */
   logtb_define_trantable (thread_p, -1, -1);
 
-  spage_boot (thread_p);
+  error_code = spage_boot (thread_p);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
   error_code = heap_manager_initialize ();
   if (error_code != NO_ERROR)
     {
@@ -5507,6 +5580,13 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   /* Mount the data volume */
   error_code = boot_mount (thread_p, LOG_DBFIRST_VOLID, boot_Db_full_name, NULL);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  /* The emergency patch reads catalogs and may recreate the log; refuse another storage format first. */
+  error_code = disk_check_storage_format (thread_p, LOG_DBFIRST_VOLID);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -5578,7 +5658,11 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
       ASSERT_ERROR ();
       goto error_exit;
     }
-  catalog_initialize (&boot_Db_parm->ctid);
+  error_code = catalog_initialize (&boot_Db_parm->ctid);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
 
   if (prm_get_bool_value (PRM_ID_DISABLE_VACUUM) == false)
     {
@@ -6100,10 +6184,10 @@ boot_dbparm_save_volume (THREAD_ENTRY * thread_p, DB_VOLTYPE voltype, VOLID voli
 
   int error_code = NO_ERROR;
 
-  assert (log_check_system_op_is_started (thread_p));
-
   if (voltype == DB_PERMANENT_VOLTYPE)
     {
+      /* the volume addition is logged; a temporary volume is not, so it is added outside a system operation */
+      assert (log_check_system_op_is_started (thread_p));
       assert (boot_Db_parm->nvols >= 0);
       if (volid != boot_Db_parm->last_volid + 1)
 	{

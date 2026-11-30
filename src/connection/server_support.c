@@ -27,6 +27,7 @@
 #include "config.h"
 #include "load_worker_manager.hpp"
 #include "log_append.hpp"
+#include "serial.h"
 #include "session.h"
 #include "thread_entry_task.hpp"
 #include "thread_entry.hpp"
@@ -36,6 +37,7 @@
 #include "connection_worker.hpp"
 
 #include <array>
+#include <unordered_set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,6 +211,7 @@ static void css_stop_log_writer (THREAD_ENTRY & thread_ref, bool &);
 static void css_find_not_stopped (THREAD_ENTRY & thread_ref, bool & stop, bool is_log_writer, bool & found);
 static bool css_is_log_writer (const THREAD_ENTRY & thread_arg);
 static void css_stop_all_workers (THREAD_ENTRY & thread_ref, css_thread_stop_type stop_phase);
+static void css_shutdown_all_conn_except_log_writer (void);
 
 // WorkerPoolCore template parameter confuses indent
 template <typename WorkerPoolCore>
@@ -435,6 +438,80 @@ css_block_all_active_conn (unsigned short stop_phase)
 }
 
 /*
+ * css_shutdown_all_conn_except_log_writer() - shut down every connection but those a log writer serves
+ *   return:
+ *
+ * Note: waits until each of those closes has run, which invalidates the socket, or exits at the shutdown
+ *       timeout. A closed entry can stay in the active list until its connection worker next returns closed
+ *       contexts to the pool. Log writers' connections are left to connections.finalize ().
+ */
+static void
+css_shutdown_all_conn_except_log_writer (void)
+{
+  // *INDENT-OFF*
+  std::unordered_set<CSS_CONN_ENTRY *> requested;
+  // *INDENT-ON*
+  CSS_CONN_ENTRY *conn;
+  bool is_log_writer, has_context, is_closed, remaining;
+  int r, wait_ms = 1;
+
+  while (true)
+    {
+      remaining = false;
+
+      START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+      for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+	{
+	  r = rmutex_lock (NULL, &conn->rmutex);
+	  assert (r == NO_ERROR);
+	  is_log_writer = (conn->stop_phase == THREAD_STOP_LOGWR);
+	  r = rmutex_unlock (NULL, &conn->rmutex);
+	  assert (r == NO_ERROR);
+
+	  if (is_log_writer)
+	    {
+	      continue;
+	    }
+	  r = rmutex_lock (NULL, &conn->cmutex);
+	  assert (r == NO_ERROR);
+	  has_context = (conn->worker != nullptr && conn->context != nullptr);
+	  is_closed = (!has_context && IS_INVALID_SOCKET (conn->fd));
+	  r = rmutex_unlock (NULL, &conn->cmutex);
+	  assert (r == NO_ERROR);
+
+	  if (is_closed)
+	    {
+	      continue;
+	    }
+	  remaining = true;
+
+	  /* a connection still being handed to a worker is asked once it has a context */
+	  if (has_context && requested.count (conn) == 0)
+	    {
+	      css_request_shutdown_conn (conn, (uint8_t) cubconn::connection::ignore_level::IGNORE_ALL, false,
+					 0 /* no wait */ );
+	      requested.insert (conn);
+	    }
+	}
+
+      END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+      if (!remaining)
+	{
+	  break;
+	}
+      if (css_is_shutdown_timeout_expired ())
+	{
+	  er_log_debug (ARG_FILE_LINE, "could not close all client connections");
+	  _exit (0);
+	}
+      std::this_thread::sleep_for (std::chrono::milliseconds (wait_ms));
+      wait_ms = MIN (wait_ms * 2, 50);
+    }
+}
+
+/*
  * css_internal_request_handler() -
  *   return:
  *   arg(in):
@@ -486,6 +563,8 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
 
       /* 3. Call server_request() function */
       status = css_Server_request_handler (&thread_ref, eid, request, size, buffer);
+
+      lock_deferred_wake_on_request_end (&thread_ref);
 
       /* 4. reset thread transaction id(may be NULL_TRAN_INDEX) */
       css_set_thread_info (&thread_ref, -1, 0, local_tran_index, -1);
@@ -557,7 +636,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   cubconn::master::connector connector;
   cubconn::connection::pool connections;
   std::size_t max_request_concurrency, max_request_worker;
-  std::size_t max_connection_workers, min_connection_workers;
+  std::size_t max_connection_workers;
   std::size_t max_connections;
   std::string name;
   int status = NO_ERROR;
@@ -572,7 +651,6 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
-  min_connection_workers = prm_get_integer_value (PRM_ID_CSS_MIN_CONNECTION_WORKER);
 
   max_connections = css_get_max_connections ();
 
@@ -602,7 +680,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     }
 
   /* initialize epoll worker pool */
-  if (!connections.initialize (max_connections, max_connection_workers, min_connection_workers))
+  if (!connections.initialize (max_connections, max_connection_workers))
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
@@ -624,7 +702,7 @@ shutdown:
   css_start_shutdown_server ();
 
   connector.stop ();
-  connections.finalize ();
+  css_shutdown_all_conn_except_log_writer ();
 
   // stop threads; in first phase we need to stop active workers, but keep log writers for a while longer to make sure
   // all log is transfered
@@ -639,6 +717,10 @@ shutdown:
   // stop load sessions
   cubload::worker_manager_stop_all ();
 
+  /* Write the serial cache blocks' unissued tails back while the log writer can still ship them:
+   * nothing issues serial values past this point. */
+  serial_flush_cache_pool_replicated (thread_p);
+
   /* we should flush all append pages before stop log writer */
   logpb_force_flush_pages (thread_p);
 
@@ -647,8 +729,11 @@ shutdown:
   assert (!log_prior_has_worker_log_records (thread_p));
 #endif
 
-  // stop log writers
+  // stop log writers; each first sends the log up to its end
   css_stop_all_workers (*thread_p, THREAD_STOP_LOGWR);
+
+  // not before: closing a log writer's connection interrupts it before it has sent the log
+  connections.finalize ();
 
   if (prm_get_bool_value (PRM_ID_STATS_ON))
     {
@@ -1078,12 +1163,17 @@ css_receive_data_from_client_with_timeout (CSS_CONN_ENTRY * conn, unsigned int e
 					   int timeout)
 {
   int rc = 0;
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  bool yielded;
 
   assert (conn != NULL);
 
   *size = 0;
 
+  /* a callback's reply waits for the requests the client sends meanwhile, which need the execution token */
+  yielded = logtb_exec_yield (thread_p);
   rc = css_receive_data (conn, CSS_RID_FROM_EID (eid), buffer, size, timeout);
+  logtb_exec_resume (thread_p, yielded);
   if (rc == NO_ERRORS || rc == RECORD_TRUNCATED)
     {
       css_test_for_client_errors (conn, eid);
@@ -2010,8 +2100,10 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   thread_p->wait_for_latch_promote = false;
   thread_p->lockwait = NULL;
   thread_p->lockwait_state = -1;
+  lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
+  thread_p->oos_oids.clear ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2117,10 +2209,6 @@ css_server_task::execute (context_type &thread_ref)
   if (m_conn.end_working_task () == 0 && m_conn.status == CONN_CLOSING)
     {
       css_request_shutdown_conn (&m_conn, static_cast <uint8_t> (cubconn::connection::ignore_level::DONT_IGNORE), false, 0 /* no wait */);
-    }
-  else
-    {
-      css_wakeup_handler (&m_conn);
     }
 }
 
@@ -2380,23 +2468,16 @@ css_get_thread_runtime_stats (UINT64 *total_slots, UINT64 *target_slots, UINT64 
 }
 
 //
-// css_get_task_stats () - get task statistics for server request handlers
-//
-// stats_out (out) : output statistics
-//
-void
-css_get_task_stats (UINT64 *stats_out)
-{
-//  css_Server_request_worker_pool->get_task_stats (stats_out);
-}
-
-//
-// css_get_num_request_workers () - get max number of workers executing server requests
+// css_get_num_request_workers () - get number of workers executing server requests
 //
 size_t
 css_get_num_request_workers (void)
 {
-  return css_Server_request_worker_pool->get_max_worker ();
+  UINT64 total_slots, target_slots, busy_slots, total_workers, target_workers, busy_workers;
+
+  css_get_thread_runtime_stats (&total_slots, &target_slots, &busy_slots, &total_workers, &target_workers,
+				&busy_workers);
+  return busy_workers;
 }
 
 //
@@ -2499,11 +2580,45 @@ css_are_all_request_handlers_suspended (void)
       return false;
     }
 
-  // the hard worker cap is a resource ceiling, not a deadlock detection threshold. waiting for the elastic pool to
-  // consume all remaining headroom could create thousands of blocked threads before the fallback victimizer runs.
-  // if every running handler is suspended and undispatched work remains, another worker alone has not proven that it
-  // can make progress. let the lock manager's delayed fallback break the stall independently of elastic headroom.
-  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks ();
+  // suspended handlers stall the server only if the pool can start no worker for the queued work. until then it adds
+  // workers, so max_request_worker, not this check, bounds how many threads may wait.
+  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks_at_worker_limit ();
+}
+
+//
+// css_get_request_core () - get the request worker core that runs the requests of the thread's connection, or -1
+//
+int
+css_get_request_core (const THREAD_ENTRY &thread_ref)
+{
+  // the core css_push_server_task () pushes the connection's requests to
+  const CSS_CONN_ENTRY *conn = thread_ref.conn_entry;
+  return conn != NULL ? conn->idx % (int) css_Server_request_worker_pool->get_core_count () : -1;
+}
+
+//
+// css_get_queued_transaction_request_core () - get the request worker core where a request of a connection inside a
+//                                              transaction waits to start, or -1
+//
+int
+css_get_queued_transaction_request_core (void)
+{
+  CSS_CONN_ENTRY *conn;
+  int core = -1;
+  int r;
+
+  START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+  for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+    {
+      if (conn->in_transaction && conn->has_pending_request ())
+	{
+	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
+	  break;
+	}
+    }
+  END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+  return core;
 }
 
 //

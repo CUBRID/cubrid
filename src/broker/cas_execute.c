@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -76,10 +77,18 @@
 #include "object_primitive.h"
 #include "db_session.h"
 #include "method_callback.hpp"
+#include "jsp_cl.h"
+#include "sp_catalog.hpp"
 #include "cas_optimization.h"
 #include "cas_db_inc.h"
 #include "cas_common_vars.h"
 #include "query_replace.h"
+#include "network_interface_cl.h"
+#include "stream_client.h"
+#include "stream_session.hpp"
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 
 #if defined (SUPPRESS_STRLEN_WARNING)
@@ -160,6 +169,7 @@ struct t_attr_table
   short attr_order;
   void *default_val;
   unsigned char domain;
+  short codeset;		/* physical codeset of a character column, -1 otherwise */
   char indexed;
   char non_null;
   char shared;
@@ -171,7 +181,12 @@ struct t_attr_table
 
 extern void set_query_timeout (T_SRV_HANDLE * srv_handle, int query_timeout);
 
-static int netval_to_dbval (void *type, void *value, DB_VALUE * db_val, T_NET_BUF * net_buf, char desired_type);
+static int netval_to_dbval (void *type, void *value, DB_VALUE * db_val, T_NET_BUF * net_buf, char desired_type,
+			    bool typed_null);
+static DB_TYPE netval_null_type (char u_type);
+static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_result, int col_idx,
+				 T_BROKER_VERSION client_version);
+static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
 static int cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_OBJECT * obj,
 		      T_NET_BUF * net_buf);
 static int dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_col_size,
@@ -269,6 +284,14 @@ static int class_attr_info (const char *class_name, DB_ATTRIBUTE * attr, char *a
 static int set_priv_table (unsigned int class_priv, char *name, T_PRIV_TABLE * priv_table, int index);
 static int sch_query_execute (T_SRV_HANDLE * srv_handle, char *sql_stmt, T_NET_BUF * net_buf);
 static int sch_primary_key (T_NET_BUF * net_buf, char *class_name, T_SRV_HANDLE * srv_handle);
+static int sch_schemas (T_NET_BUF * net_buf, char *schema_name, char pattern_flag, T_SRV_HANDLE * srv_handle);
+static int sch_current_schema (T_NET_BUF * net_buf, T_SRV_HANDLE * srv_handle);
+static int sch_procedures (T_NET_BUF * net_buf, char *schema_name, char *sp_name, char pattern_flag, bool is_function,
+			   T_SRV_HANDLE * srv_handle);
+static int sch_procedure_columns (T_NET_BUF * net_buf, char *schema_name, char *sp_name, char *param_name,
+				  char pattern_flag, bool is_function, T_SRV_HANDLE * srv_handle);
+static void sch_append_name_condition (char **sql_p, int *avail_size, const char *column, const char *name,
+				       bool is_pattern, bool to_upper);
 static short constraint_dbtype_to_castype (int db_const_type);
 
 static T_PREPARE_CALL_INFO *make_prepare_call_info (int num_args, int is_first_out);
@@ -289,6 +312,7 @@ static T_FK_INFO_RESULT *add_fk_info_result (T_FK_INFO_RESULT * fk_res, const ch
 static char *get_backslash_escape_string (void);
 static bool need_reconnect_on_rctime (void);
 static void report_abnormal_host_status (int err_code);
+static void ux_database_shutdown_for_reconnect (void);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
 static unsigned char set_extended_cas_type (T_CCI_U_TYPE u_set_type, DB_TYPE db_type);
@@ -297,6 +321,10 @@ static int ux_get_generated_keys_server_insert (T_SRV_HANDLE * srv_handle, T_NET
 static int ux_get_generated_keys_client_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
 
 static bool do_commit_after_execute (const t_srv_handle & server_handle);
+static bool refuse_stream_opened_mid_request (void);
+static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version);
+static void ux_stream_give_up_after_error (void);
+static void ux_stream_log_open (int stream_kind);
 static bool call_value_survives_commit (const T_SRV_HANDLE * srv_handle, char stmt_type);
 static bool call_returns_cursor (const T_PREPARE_CALL_INFO * call_info);
 static bool call_has_fetchable_output (const T_PREPARE_CALL_INFO * call_info);
@@ -324,12 +352,88 @@ static T_FETCH_FUNC fetch_func[] = {
   fetch_foreign_keys,		/* SCH_EXPORTED_KEYS */
   fetch_foreign_keys,		/* SCH_CROSS_REFERENCE */
   fetch_attribute,		/* SCH_ATTR_WITH_SYNONYM */
+  fetch_result,			/* SCH_SCHEMAS */
+  fetch_result,			/* SCH_CURRENT_SCHEMA */
+  fetch_result,			/* SCH_PROCEDURES */
+  fetch_result,			/* SCH_PROCEDURE_COLUMNS */
+  fetch_result,			/* SCH_FUNCTIONS */
+  fetch_result,			/* SCH_FUNCTION_COLUMNS */
 };
 
 static char database_name[MAX_HA_DBINFO_LENGTH] = "";
 static char database_user[SRV_CON_DBUSER_SIZE] = "";
 static char database_passwd[SRV_CON_DBPASSWD_SIZE] = "";
 static char cas_db_sys_param[128] = "";
+
+/*
+ * What a client changed that is not kept by the session itself, kept in the session variable
+ * SESSION_CAS_RESTORE_VARIABLE so that the CAS the client reconnects to (after a CAS restart) gives it back:
+ *   v1|api=<isolation>,<lock timeout msec>|tran=<isolation>,<lock timeout msec>|login=<user>|prm=<name=value;...>
+ * api   : the last values the driver set through SET_DB_PARAMETER, empty when not set. Only to tell a value
+ *	   the driver sends again after reconnecting from a new one.
+ * tran  : the transaction settings in effect, once they differ from what the client connected with (SET TRANSACTION,
+ *	   SET_DB_PARAMETER and SET SYSTEM PARAMETERS, whichever came last); empty until then. They are given back over
+ *	   the session parameters, which SET TRANSACTION and SET_DB_PARAMETER do not change.
+ * login : the user the client switched to with login (), when it is not the user it connected as
+ * prm   : the parameters for the client only (not session parameters) whose values differ from the conf,
+ *	   in the form db_set_system_parameters () takes; it is the last field since a value may contain '|'.
+ * The variable is written only when its value changes, and read only when a client reconnects to its session.
+ */
+#define CAS_RESTORE_VERSION		"v1"
+#define CAS_RESTORE_NOT_SET		INT_MIN
+#define CAS_RESTORE_BUF_SIZE		4096
+
+typedef struct cas_session_restore CAS_SESSION_RESTORE;
+struct cas_session_restore
+{
+  /* set through SET_DB_PARAMETER; the driver sends them again after reconnecting */
+  int api_isolation;
+  int api_lock_timeout;		/* msec */
+  /* the transaction settings in effect, once they differ from what the session parameters give */
+  int tran_isolation;
+  int tran_lock_timeout;	/* msec */
+  char login_user[SRV_CON_DBUSER_SIZE];
+  char prm[CAS_RESTORE_BUF_SIZE];
+  char stored[CAS_RESTORE_BUF_SIZE];	/* the value in the session, as last written or read */
+
+  /* from reconnecting to the session until the first request other than SET_DB_PARAMETER */
+  bool in_resend_window;
+  DB_OBJECT *user;		/* the user when it was last recorded */
+  unsigned int prm_generation;	/* db_get_system_parameters_generation () when prm was last recorded */
+  int base_isolation;		/* the transaction settings when the client connected */
+  int base_lock_timeout;
+  bool api_changed;		/* SET_DB_PARAMETER changed api, not written yet */
+};
+
+static CAS_SESSION_RESTORE cas_restore = {
+  CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, "", "", "", false, NULL, 0,
+  0, 0, false
+};
+
+/* the parameters for the client only that a client can change, with the values of the conf ("name=value") */
+typedef struct cas_client_prm CAS_CLIENT_PRM;
+struct cas_client_prm
+{
+  PARAM_ID prm_id;
+  char *conf_value;
+};
+
+static CAS_CLIENT_PRM *cas_client_prms = NULL;
+static int cas_num_client_prms = 0;
+
+static int ux_prm_lock_timeout_to_msec (int lock_timeout);
+static void ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout);
+static void ux_apply_tran_setting (int isolation_level, int lock_timeout);
+static void ux_reset_tran_setting_from_prm (void);
+static void ux_init_client_prms (void);
+static void ux_get_changed_client_prms (char *buf, int size, bool revert);
+static bool ux_restore_client_prms (const char *prms);
+static void ux_write_session_restore (void);
+static bool ux_read_session_restore (void);
+static bool ux_read_int_pair (const char **p, int *first, int *second);
+static void ux_format_int_pair (char *buf, int size, int first, int second);
+static void ux_clear_session_restore (void);
+static int ux_restore_login (void);
 
 int
 ux_check_connection (void)
@@ -354,7 +458,11 @@ ux_check_connection (void)
 	      strncpy_bufsize (dbpasswd, database_passwd);
 
 	      ux_database_shutdown (true);
-	      ux_database_connect (dbname, dbuser, dbpasswd, NULL);
+	      if (ux_database_connect (dbname, dbuser, dbpasswd, NULL) == 0)
+		{
+		  /* a new session, with the parameters of the conf */
+		  ux_reset_tran_setting_from_prm ();
+		}
 	    }
 	}
       return 0;
@@ -405,7 +513,7 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
 
       if (database_name[0] != '\0')
 	{
-	  ux_database_shutdown (true);
+	  ux_database_shutdown_for_reconnect ();
 	}
 
       if (shm_appl->access_mode == READ_ONLY_ACCESS_MODE)
@@ -483,6 +591,12 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
 
       ux_get_default_setting ();
+
+      if (cas_shard_flag == OFF)
+	{
+	  /* the conf has just been loaded again */
+	  ux_init_client_prms ();
+	}
     }
   else
     {
@@ -493,15 +607,29 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       err_code = au_login (db_user, db_passwd, true);
       if (err_code < 0)
 	{
-	  ux_database_shutdown (true);
+	  ux_database_shutdown_for_reconnect ();
 
 	  return ux_database_connect (db_name, db_user, db_passwd, db_err_msg);
 	}
-      (void) db_find_or_create_session (db_user, program_name);
+
+      /* the server switches the session to db_user here; if it refuses, reconnect as the
+       * failed au_login () does rather than go on as a user the server did not switch to */
+      err_code = db_find_or_create_session (db_user, program_name);
+      if (err_code < 0)
+	{
+	  ux_database_shutdown_for_reconnect ();
+
+	  return ux_database_connect (db_name, db_user, db_passwd, db_err_msg);
+	}
 
       strncpy (database_user, db_user, sizeof (database_user) - 1);
       strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
     }
+
+  /* The session parameters are now those of the session the client reconnected to, or those of the conf for a new
+   * session, but the transaction of the CAS may still have the settings of the previous client, or (db_restart_ex ()
+   * leaves an infinite lock timeout alone) of the conf. The caller sets them: ux_restore_session_state (), or
+   * ux_set_default_setting () for a shard CAS. */
   return 0;
 
 connect_error:
@@ -528,7 +656,10 @@ ux_is_database_connected (void)
 void
 ux_get_default_setting ()
 {
-  ux_get_tran_setting (&cas_default_lock_timeout, &cas_default_isolation_level);
+  /* The values of the conf, kept for new sessions. The transaction may already have the values of the session the
+   * first client of this CAS reconnected to, which must not become the defaults for the next clients. */
+  cas_default_isolation_level = sysprm_get_cached_session_param_int (PRM_ID_LOG_ISOLATION_LEVEL, 0);
+  cas_default_lock_timeout = ux_prm_lock_timeout_to_msec (sysprm_get_cached_session_param_int (PRM_ID_LK_TIMEOUT, -1));
 
   if (!IS_VALID_ISOLATION_LEVEL (cas_default_isolation_level))
     {
@@ -548,28 +679,701 @@ ux_get_default_setting ()
   return;
 }
 
+/*
+ * ux_set_default_setting () - reset the transaction and some parameters to the values of the first connection
+ *
+ * Note: only for a shard CAS, which serves its clients without their sessions. A CAS for a client takes the session
+ *	 of the client, whose parameters (and the transaction set from them) are already right.
+ */
 void
 ux_set_default_setting ()
 {
-  int cur_isolation_level;
-  int cur_lock_timeout;
-
-  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
-
-  if (cas_default_isolation_level != cur_isolation_level)
-    {
-      ux_set_isolation_level (cas_default_isolation_level, NULL);
-    }
-
-  if (cas_default_lock_timeout != cur_lock_timeout)
-    {
-      ux_set_lock_timeout (cas_default_lock_timeout);
-    }
+  ux_apply_tran_setting (cas_default_isolation_level, cas_default_lock_timeout);
 
   if (cas_db_sys_param[0])
     {
       db_set_system_parameters (cas_db_sys_param);
     }
+}
+
+/*
+ * ux_prm_lock_timeout_to_msec () - the lock timeout of the parameter (seconds) in msec, as the transaction has it
+ */
+static int
+ux_prm_lock_timeout_to_msec (int lock_timeout)
+{
+  return (lock_timeout > 0) ? lock_timeout * 1000 : lock_timeout;
+}
+
+/*
+ * ux_get_prm_tran_setting () - the isolation level and the lock timeout (msec) of the session parameters
+ */
+static void
+ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout)
+{
+  *isolation_level = prm_get_integer_value (PRM_ID_LOG_ISOLATION_LEVEL);
+  *lock_timeout = ux_prm_lock_timeout_to_msec (prm_get_integer_value (PRM_ID_LK_TIMEOUT));
+}
+
+/*
+ * ux_apply_tran_setting () - set the isolation level and the lock timeout of the transaction, each only if it differs
+ *
+ * isolation_level (in) : ignored if not valid
+ * lock_timeout (in)	: msec
+ */
+static void
+ux_apply_tran_setting (int isolation_level, int lock_timeout)
+{
+  int cur_isolation_level, cur_lock_timeout;
+
+  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
+
+  if (IS_VALID_ISOLATION_LEVEL (isolation_level) && isolation_level != cur_isolation_level)
+    {
+      ux_set_isolation_level (isolation_level, NULL);
+    }
+
+  if (lock_timeout != cur_lock_timeout)
+    {
+      ux_set_lock_timeout (lock_timeout);
+    }
+}
+
+/*
+ * ux_reset_tran_setting_from_prm () - set the isolation level and the lock timeout of the transaction to the
+ *				       session parameters
+ */
+static void
+ux_reset_tran_setting_from_prm (void)
+{
+  int isolation_level, lock_timeout;
+
+  ux_get_prm_tran_setting (&isolation_level, &lock_timeout);
+  ux_apply_tran_setting (isolation_level, lock_timeout);
+}
+
+/*
+ * ux_init_client_prms () - take the values of the conf of the parameters for the client only that a client can change
+ *
+ * Note: session parameters are left out; the session keeps them for each client. So are the parameters for the
+ *	 server or for HA, which a client cannot change for itself only.
+ */
+static void
+ux_init_client_prms (void)
+{
+  char buf[LINE_MAX];
+  int i, count;
+  unsigned int flag;
+
+  for (i = 0; i < cas_num_client_prms; i++)
+    {
+      free_and_init (cas_client_prms[i].conf_value);
+    }
+  FREE_MEM (cas_client_prms);
+  cas_num_client_prms = 0;
+
+  cas_client_prms = (CAS_CLIENT_PRM *) MALLOC (sizeof (CAS_CLIENT_PRM) * (PRM_LAST_ID + 1));
+  if (cas_client_prms == NULL)
+    {
+      return;
+    }
+
+  for (i = 0, count = 0; i <= PRM_LAST_ID; i++)
+    {
+      flag = prm_Def[i].static_flag;
+      if (!(flag & PRM_FOR_CLIENT) || (flag & (PRM_FOR_SESSION | PRM_FOR_SERVER | PRM_FOR_HA | PRM_COMPOUND))
+	  || (flag & (PRM_DEPRECATED | PRM_OBSOLETED)) || !(flag & (PRM_USER_CHANGE | PRM_TEST_CHANGE)))
+	{
+	  continue;
+	}
+
+      strncpy_bufsize (buf, prm_get_name ((PARAM_ID) i));
+      if (db_get_system_parameters (buf, sizeof (buf)) != NO_ERROR)
+	{
+	  er_clear ();
+	  continue;
+	}
+
+      cas_client_prms[count].conf_value = strdup (buf);
+      if (cas_client_prms[count].conf_value == NULL)
+	{
+	  continue;
+	}
+      cas_client_prms[count].prm_id = (PARAM_ID) i;
+      count++;
+    }
+
+  cas_num_client_prms = count;
+}
+
+/*
+ * ux_get_changed_client_prms () - get the parameters for the client only whose values differ from the conf
+ *
+ * buf (out)   : "name=value;name=value", or NULL when revert
+ * size (in)   : size of buf
+ * revert (in) : set them back to the values of the conf
+ */
+static void
+ux_get_changed_client_prms (char *buf, int size, bool revert)
+{
+  char cur_value[LINE_MAX];
+  char *p = buf;
+  int i, len;
+
+  if (buf != NULL)
+    {
+      buf[0] = '\0';
+    }
+
+  for (i = 0; i < cas_num_client_prms; i++)
+    {
+      strncpy_bufsize (cur_value, prm_get_name (cas_client_prms[i].prm_id));
+      if (db_get_system_parameters (cur_value, sizeof (cur_value)) != NO_ERROR)
+	{
+	  er_clear ();
+	  continue;
+	}
+
+      if (strcmp (cur_value, cas_client_prms[i].conf_value) == 0)
+	{
+	  continue;
+	}
+
+      if (revert)
+	{
+	  if (db_set_system_parameters (cas_client_prms[i].conf_value) != NO_ERROR)
+	    {
+	      cas_log_write_and_end (0, false, "cannot reset %s, error:%d", cas_client_prms[i].conf_value, er_errid ());
+	      er_clear ();
+	    }
+	  continue;
+	}
+
+      len = (int) strlen (cur_value);
+      if ((p - buf) + len + 2 > size)
+	{
+	  /* too many to keep; the rest is lost when the CAS restarts */
+	  cas_log_write_and_end (0, false, "cannot keep %s in the session", cur_value);
+	  continue;
+	}
+      if (p != buf)
+	{
+	  *p++ = ';';
+	}
+      memcpy (p, cur_value, len + 1);
+      p += len;
+    }
+}
+
+/*
+ * ux_restore_client_prms () - set the parameters for the client only kept in the session, one by one
+ *
+ * return : false if one was refused
+ * prms (in) : "name=value;..." as ux_get_changed_client_prms () makes it
+ *
+ * Note: db_set_system_parameters () refuses the whole list for one it cannot set (a parameter for the test only once
+ *	 test_mode is off in the conf the broker was started with, or one another version of the broker does not know),
+ *	 so each is set on its own and only the refused one is lost. A string value is quoted and may hold ';'.
+ */
+static bool
+ux_restore_client_prms (const char *prms)
+{
+  char prm[CAS_RESTORE_BUF_SIZE];
+  const char *p = prms, *start;
+  bool in_quote = false, all_set = true;
+  int len;
+
+  while (*p != '\0')
+    {
+      start = p;
+      for (; *p != '\0' && (in_quote || *p != ';'); p++)
+	{
+	  if (*p == '"')
+	    {
+	      in_quote = !in_quote;
+	    }
+	}
+
+      len = (int) (p - start);
+      if (len > 0)
+	{
+	  /* prms is not longer than cas_restore.prm, so neither is one of them */
+	  memcpy (prm, start, len);
+	  prm[len] = '\0';
+	  if (db_set_system_parameters (prm) != NO_ERROR)
+	    {
+	      cas_log_write_and_end (0, false, "cannot restore %s, error:%d", prm, er_errid ());
+	      er_clear ();
+	      all_set = false;
+	    }
+	}
+
+      if (*p == ';')
+	{
+	  p++;
+	}
+    }
+
+  return all_set;
+}
+
+/*
+ * ux_write_session_restore () - write the state of the client to the session, if it has changed
+ */
+static void
+ux_write_session_restore (void)
+{
+  char value[CAS_RESTORE_BUF_SIZE];
+  char api[32], tran[32];
+  DB_VALUE vars[2];
+  int len;
+
+  if (cas_restore.stored[0] == '\0' && cas_restore.api_isolation == CAS_RESTORE_NOT_SET
+      && cas_restore.api_lock_timeout == CAS_RESTORE_NOT_SET && cas_restore.tran_isolation == CAS_RESTORE_NOT_SET
+      && cas_restore.tran_lock_timeout == CAS_RESTORE_NOT_SET && cas_restore.login_user[0] == '\0'
+      && cas_restore.prm[0] == '\0')
+    {
+      /* nothing to keep, and nothing kept to overwrite */
+      return;
+    }
+
+  ux_format_int_pair (api, sizeof (api), cas_restore.api_isolation, cas_restore.api_lock_timeout);
+  ux_format_int_pair (tran, sizeof (tran), cas_restore.tran_isolation, cas_restore.tran_lock_timeout);
+
+  len = snprintf (value, sizeof (value), "%s|api=%s|tran=%s|login=%s|prm=%s", CAS_RESTORE_VERSION, api, tran,
+		  cas_restore.login_user, cas_restore.prm);
+  if (len < 0 || len >= (int) sizeof (value))
+    {
+      cas_log_write_and_end (0, false, "cannot keep the state of the client in the session, too long");
+      return;
+    }
+
+  if (strcmp (value, cas_restore.stored) == 0)
+    {
+      return;
+    }
+
+  db_make_char (&vars[0], (int) strlen (SESSION_CAS_RESTORE_VARIABLE), SESSION_CAS_RESTORE_VARIABLE,
+		(int) strlen (SESSION_CAS_RESTORE_VARIABLE), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  db_make_string (&vars[1], value);
+
+  if (csession_set_session_variables (vars, 2) != NO_ERROR)
+    {
+      cas_log_write_and_end (0, false, "cannot keep the state of the client in the session, error:%d", er_errid ());
+      er_clear ();
+      return;
+    }
+
+  strncpy_bufsize (cas_restore.stored, value);
+}
+
+/*
+ * ux_read_session_restore () - read the state of the client from the session
+ *
+ * return : true if the session has it
+ */
+static bool
+ux_read_session_restore (void)
+{
+  DB_VALUE name, value;
+  const char *str, *p, *q;
+  bool found = false;
+
+  db_make_char (&name, (int) strlen (SESSION_CAS_RESTORE_VARIABLE), SESSION_CAS_RESTORE_VARIABLE,
+		(int) strlen (SESSION_CAS_RESTORE_VARIABLE), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  db_make_null (&value);
+
+  if (db_get_variable (&name, &value) != NO_ERROR)
+    {
+      /* not kept for this session */
+      er_clear ();
+      return false;
+    }
+
+  if (!DB_IS_STRING (&value) || DB_IS_NULL (&value) || (str = db_get_string (&value)) == NULL
+      || strncmp (str, CAS_RESTORE_VERSION "|api=", strlen (CAS_RESTORE_VERSION "|api=")) != 0)
+    {
+      /* written by another version, or by the user */
+      goto end;
+    }
+
+  strncpy_bufsize (cas_restore.stored, str);
+
+  p = str + strlen (CAS_RESTORE_VERSION "|api=");
+  if (!ux_read_int_pair (&p, &cas_restore.api_isolation, &cas_restore.api_lock_timeout))
+    {
+      goto end;
+    }
+
+  if (strncmp (p, "|tran=", strlen ("|tran=")) != 0)
+    {
+      goto end;
+    }
+  p += strlen ("|tran=");
+  if (!ux_read_int_pair (&p, &cas_restore.tran_isolation, &cas_restore.tran_lock_timeout))
+    {
+      goto end;
+    }
+
+  if (strncmp (p, "|login=", strlen ("|login=")) != 0)
+    {
+      goto end;
+    }
+  p += strlen ("|login=");
+  q = strstr (p, "|prm=");
+  if (q == NULL || q - p >= (int) sizeof (cas_restore.login_user))
+    {
+      goto end;
+    }
+  memcpy (cas_restore.login_user, p, q - p);
+  cas_restore.login_user[q - p] = '\0';
+
+  strncpy_bufsize (cas_restore.prm, q + strlen ("|prm="));
+  found = true;
+
+end:
+  if (!found)
+    {
+      ux_clear_session_restore ();
+    }
+  pr_clear_value (&value);
+  return found;
+}
+
+/*
+ * ux_read_int_pair () - read "<int>,<int>" of the state kept in the session; either may be empty (not set)
+ *
+ * return : false if malformed
+ * p (in/out) : where to read; moved past the pair
+ * first (out), second (out) : the values, or CAS_RESTORE_NOT_SET
+ */
+static bool
+ux_read_int_pair (const char **p, int *first, int *second)
+{
+  const char *q = *p;
+  char *end;
+
+  *first = *second = CAS_RESTORE_NOT_SET;
+
+  if (*q != ',')
+    {
+      *first = (int) strtol (q, &end, 10);
+      q = end;
+    }
+  if (*q++ != ',')
+    {
+      return false;
+    }
+  if (*q != '|')
+    {
+      *second = (int) strtol (q, &end, 10);
+      q = end;
+    }
+
+  *p = q;
+  return true;
+}
+
+/*
+ * ux_format_int_pair () - write "<int>,<int>" of the state kept in the session, leaving out a value not set
+ *
+ * buf (out)  : the pair
+ * size (in)  : size of buf
+ * first (in), second (in) : the values, or CAS_RESTORE_NOT_SET
+ */
+static void
+ux_format_int_pair (char *buf, int size, int first, int second)
+{
+  char first_str[16] = "", second_str[16] = "";
+
+  if (first != CAS_RESTORE_NOT_SET)
+    {
+      snprintf (first_str, sizeof (first_str), "%d", first);
+    }
+  if (second != CAS_RESTORE_NOT_SET)
+    {
+      snprintf (second_str, sizeof (second_str), "%d", second);
+    }
+  snprintf (buf, size, "%s,%s", first_str, second_str);
+}
+
+/*
+ * ux_clear_session_restore () - forget the state of the previous client
+ */
+static void
+ux_clear_session_restore (void)
+{
+  cas_restore.api_isolation = CAS_RESTORE_NOT_SET;
+  cas_restore.api_lock_timeout = CAS_RESTORE_NOT_SET;
+  cas_restore.tran_isolation = CAS_RESTORE_NOT_SET;
+  cas_restore.tran_lock_timeout = CAS_RESTORE_NOT_SET;
+  cas_restore.login_user[0] = '\0';
+  cas_restore.prm[0] = '\0';
+}
+
+/*
+ * ux_restore_login () - switch to the user the client had switched to with login () in its session
+ *
+ * return : 0, or the error to refuse the connection with (set in err_info)
+ *
+ * Note: the client must not go on as another user, so a user that cannot be given back refuses the connection: the
+ *	 login method is not allowed any more, the user the client connected as is not a DBA (login () took a password,
+ *	 which is not kept), or the user is gone.
+ */
+static int
+ux_restore_login (void)
+{
+  char *user_name;
+  int error;
+
+  if (!prm_get_bool_value (PRM_ID_ALLOW_LOGIN_METHOD_ON_BROKER))
+    {
+      error = ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER;
+    }
+  else
+    {
+      /* as the login method does */
+      error = au_login (cas_restore.login_user, NULL, false);
+      if (error == NO_ERROR)
+	{
+	  user_name = db_get_user_name ();
+	  tm_Tran_invalidate_snapshot = 1;
+	  error = clogin_user (user_name);
+	  db_string_free (user_name);
+	}
+    }
+
+  if (error == NO_ERROR)
+    {
+      return 0;
+    }
+
+  cas_log_write_and_end (0, false, "login %s not restored, error:%d", cas_restore.login_user, error);
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_LOGIN_NOT_RESTORED, 2, db_get_session_id (), cas_restore.login_user);
+  error = ERROR_INFO_SET_FORCE (ER_SES_LOGIN_NOT_RESTORED, DBMS_ERROR_INDICATOR);
+
+  /* The connection is refused, and the CAS goes back to wait without the cleanup of a client that connected: give up
+   * what the attempt holds (the locks of reading the users) and leave the database, so that the session is no longer
+   * attached to this CAS and expires in time if the client does not come back. The session stays for the client. */
+  (void) db_abort_transaction ();
+  er_clear ();
+  ux_database_shutdown_for_reconnect ();
+
+  return error;
+}
+
+/*
+ * ux_restore_session_state () - set up the state of a client that has just connected to this CAS
+ *
+ * return : 0, or the error to refuse the connection with (set in err_info)
+ * is_reused_session (in) : whether the client reconnected to its session
+ *
+ * Note: not for a shard CAS.
+ */
+int
+ux_restore_session_state (bool is_reused_session)
+{
+  int isolation_level, lock_timeout;
+  int error;
+  bool prm_refused = false;
+
+  /* What the previous client of this CAS changed out of its session. prm has all of it (recorded after each request),
+   * so most connections, whose previous client changed none, skip comparing every parameter. */
+  if (cas_restore.prm[0] != '\0')
+    {
+      ux_get_changed_client_prms (NULL, 0, true);
+    }
+
+  ux_clear_session_restore ();
+  cas_restore.stored[0] = '\0';
+  cas_restore.in_resend_window = false;
+  cas_restore.api_changed = false;
+
+  if (is_reused_session && ux_read_session_restore ())
+    {
+      cas_log_write_and_end (0, false, "restore %s", cas_restore.stored);
+
+      /* first, since it can refuse the connection */
+      if (cas_restore.login_user[0] != '\0' && strcasecmp (cas_restore.login_user, database_user) != 0)
+	{
+	  error = ux_restore_login ();
+	  if (error < 0)
+	    {
+	      return error;
+	    }
+	}
+
+      cas_restore.in_resend_window = true;
+
+      if (cas_restore.prm[0] != '\0' && !ux_restore_client_prms (cas_restore.prm))
+	{
+	  /* keep in the session what is in effect, not the parameters this CAS refused */
+	  ux_get_changed_client_prms (cas_restore.prm, sizeof (cas_restore.prm), false);
+	  prm_refused = true;
+	}
+    }
+
+  /* the session parameters, or over them what the client set for its transaction only (SET TRANSACTION,
+   * SET_DB_PARAMETER); set once, since setting the lock timeout is a request to the server */
+  ux_get_prm_tran_setting (&isolation_level, &lock_timeout);
+  if (cas_restore.tran_isolation != CAS_RESTORE_NOT_SET)
+    {
+      isolation_level = cas_restore.tran_isolation;
+    }
+  if (cas_restore.tran_lock_timeout != CAS_RESTORE_NOT_SET)
+    {
+      lock_timeout = cas_restore.tran_lock_timeout;
+    }
+  ux_apply_tran_setting (isolation_level, lock_timeout);
+
+  cas_default_ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
+  cas_default_no_backslash_escapes = prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
+
+  cas_restore.user = Au_user;
+  cas_restore.prm_generation = db_get_system_parameters_generation ();
+  ux_get_tran_setting (&cas_restore.base_lock_timeout, &cas_restore.base_isolation);
+
+  if (prm_refused)
+    {
+      ux_write_session_restore ();
+    }
+
+  return 0;
+}
+
+/*
+ * ux_end_resend_window () - the driver has sent a request other than SET_DB_PARAMETER after reconnecting
+ */
+void
+ux_end_resend_window (void)
+{
+  cas_restore.in_resend_window = false;
+}
+
+/*
+ * ux_record_session_restore () - keep in the session what the last request of the client changed
+ *
+ * Note: not for a shard CAS.
+ */
+void
+ux_record_session_restore (void)
+{
+  char prm[CAS_RESTORE_BUF_SIZE];
+  char *user_name;
+  int cur_isolation_level, cur_lock_timeout;
+  bool changed = cas_restore.api_changed;
+
+  cas_restore.api_changed = false;
+
+  if (Au_user != NULL && Au_user != cas_restore.user)
+    {
+      /* login () */
+      cas_restore.user = Au_user;
+      user_name = db_get_user_name ();
+      if (user_name != NULL && strcasecmp (user_name, database_user) != 0)
+	{
+	  strncpy_bufsize (cas_restore.login_user, user_name);
+	}
+      else
+	{
+	  cas_restore.login_user[0] = '\0';
+	}
+      db_string_free (user_name);
+      changed = true;
+    }
+
+  if (cas_restore.prm_generation != db_get_system_parameters_generation ())
+    {
+      cas_restore.prm_generation = db_get_system_parameters_generation ();
+      ux_get_changed_client_prms (prm, sizeof (prm), false);
+      if (strcmp (prm, cas_restore.prm) != 0)
+	{
+	  strncpy_bufsize (cas_restore.prm, prm);
+	  changed = true;
+	}
+    }
+
+  /* Kept once it differs from what the client connected with, and from then on: the session parameters may have
+   * changed since (SET SYSTEM PARAMETERS), so being back to the value at connecting does not make it unneeded. */
+  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
+  if (cur_isolation_level != cas_restore.tran_isolation
+      && (cas_restore.tran_isolation != CAS_RESTORE_NOT_SET || cur_isolation_level != cas_restore.base_isolation))
+    {
+      cas_restore.tran_isolation = cur_isolation_level;
+      changed = true;
+    }
+  if (cur_lock_timeout != cas_restore.tran_lock_timeout
+      && (cas_restore.tran_lock_timeout != CAS_RESTORE_NOT_SET || cur_lock_timeout != cas_restore.base_lock_timeout))
+    {
+      cas_restore.tran_lock_timeout = cur_lock_timeout;
+      changed = true;
+    }
+
+  if (changed)
+    {
+      ux_write_session_restore ();
+    }
+}
+
+/*
+ * ux_is_resent_tran_setting () - whether an isolation level or a lock timeout from SET_DB_PARAMETER is only the
+ *				  driver sending again, after reconnecting, the value it set before
+ *
+ * return : true if it must not be applied
+ * param_name (in) : CCI_PARAM_ISOLATION_LEVEL or CCI_PARAM_LOCK_TIMEOUT
+ * value (in)	   : the value to set (lock timeout in msec)
+ *
+ * Note: the drivers do not send a value equal to the one they set last, so a value equal to it right after
+ *	 reconnecting is a resend. If the session has another value, the client changed it later (SET TRANSACTION),
+ *	 and the resend must not undo that. The JDBC driver does not resend.
+ */
+bool
+ux_is_resent_tran_setting (int param_name, int value)
+{
+  int cur_isolation_level, cur_lock_timeout;
+
+  if (cas_shard_flag == ON || !cas_restore.in_resend_window || cas_client_type == CAS_CLIENT_JDBC)
+    {
+      return false;
+    }
+
+  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
+
+  if (param_name == CCI_PARAM_ISOLATION_LEVEL)
+    {
+      return (cas_restore.api_isolation == value && cur_isolation_level != value);
+    }
+  else
+    {
+      return (cas_restore.api_lock_timeout == value && cur_lock_timeout != value);
+    }
+}
+
+/*
+ * ux_keep_tran_setting () - remember an isolation level or a lock timeout set through SET_DB_PARAMETER, to tell its
+ *			     resend after reconnecting; ux_record_session_restore () writes it with the transaction
+ *			     settings after the request
+ *
+ * param_name (in) : CCI_PARAM_ISOLATION_LEVEL or CCI_PARAM_LOCK_TIMEOUT
+ * value (in)	   : the value set (lock timeout in msec)
+ */
+void
+ux_keep_tran_setting (int param_name, int value)
+{
+  if (cas_shard_flag == ON)
+    {
+      return;
+    }
+
+  if (param_name == CCI_PARAM_ISOLATION_LEVEL)
+    {
+      cas_restore.api_isolation = value;
+    }
+  else
+    {
+      cas_restore.api_lock_timeout = value;
+    }
+  cas_restore.api_changed = true;
 }
 
 void
@@ -598,6 +1402,43 @@ ux_database_shutdown (bool request_server)
   memset (database_passwd, 0, sizeof (database_passwd));
   cas_default_isolation_level = 0;
   cas_default_lock_timeout = -1;
+
+  ux_stream_reset ();
+}
+
+/*
+ * ux_database_shutdown_for_reconnect () - close the connection to the database server before connecting again,
+ *					    leaving the session of the client alone
+ *
+ * Note: the session id and key are of the client the CAS connects for. cas_set_session_id () sets them for a new
+ *	 client while the CAS is still connected to the server of the previous client. db_shutdown () would end
+ *	 that session on the server the CAS leaves, which may not even be the server of the session, and clear the
+ *	 key. Hide the session from it and restore it after, so that the client finds its session again on the
+ *	 server the CAS connects to.
+ *	 A shard CAS does not take the session of a client (cas_set_session_id () is not called for it), so it
+ *	 shuts down as before.
+ */
+static void
+ux_database_shutdown_for_reconnect (void)
+{
+  SESSION_ID session_id;
+  char session_key[SERVER_SESSION_KEY_SIZE];
+
+  if (cas_shard_flag == ON)
+    {
+      ux_database_shutdown (true);
+      return;
+    }
+
+  session_id = db_get_session_id ();
+  memcpy (session_key, db_get_server_session_key (), SERVER_SESSION_KEY_SIZE);
+
+  /* db_end_session () does not send anything for an empty session */
+  db_set_session_id (DB_EMPTY_SESSION);
+  ux_database_shutdown (true);
+
+  db_set_server_session_key (session_key);
+  db_set_session_id (session_id);
 }
 
 int
@@ -668,16 +1509,24 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     {
       T_PREPARE_CALL_INFO *prepare_call_info;
 
-      tmp = sql_stmt;
-      if (sql_stmt[0] == '?')
+      /* skip leading whitespace/comments before detecting the out parameter */
+      tmp = skip_leading_whitespace_and_comment (sql_stmt);
+      if (*tmp == '?')
 	{
 	  is_first_out = 1;
+
+	  /* find '=' skipping any comment placed between "?" and "=".  only whitespace, comments and
+	   * a marker number (?:1) can come before '=', so quoted text is not considered here; a quote
+	   * there makes the rest fail the CALL check below. */
+	  tmp++;
 	  while (*tmp)
 	    {
-	      if (*tmp == '=')
+	      tmp = skip_leading_whitespace_and_comment (tmp);
+	      if (*tmp == '\0' || *tmp == '=')
 		{
 		  break;
 		}
+
 	      tmp++;
 	    }
 
@@ -690,7 +1539,8 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 	  tmp++;
 	}
 
-      ut_trim (tmp);
+      /* skip again after removing "? =" before classifying the statement */
+      tmp = skip_leading_whitespace_and_comment (tmp);
       stmt_type = get_stmt_type (tmp);
       if (stmt_type != CUBRID_STMT_CALL)
 	{
@@ -742,6 +1592,12 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       goto prepare_error;
     }
+  err_code = db_check_driver_multiple_statements (session);
+  if (err_code != NO_ERROR)
+    {
+      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+      goto prepare_error;
+    }
 
   updatable_flag = flag & CCI_PREPARE_UPDATABLE;
   if (updatable_flag)
@@ -768,11 +1624,21 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
 
   if (stmt_id < 0)
     {
-      stmt_type = get_stmt_type (sql_stmt);
-      if (stmt_id == ER_PT_SEMANTIC && stmt_type != CUBRID_STMT_SELECT && stmt_type != CUBRID_MAX_STMT_TYPE)
+      /* use the exact node type decided by the parser; read it before closing the session */
+      PT_NODE_TYPE ntype = (session->statements && session->statements[0])
+	? (PT_NODE_TYPE) session->statements[0]->node_type : PT_NODE_NONE;
+
+      /* defer to execute time only a statement that compiles once the bound values are given
+       * (UPDATE OBJECT ?, m () ON ?, TABLE (?)); report the error of any other now */
+      if (stmt_id == ER_PT_SEMANTIC
+	  && (ntype == PT_INSERT || ntype == PT_UPDATE || ntype == PT_DELETE
+	      || ntype == PT_MERGE || ntype == PT_METHOD_CALL || ntype == PT_EVALUATE)
+	  && db_statement_needs_bound_values (session))
 	{
 	  db_close_session (session);
 	  session = NULL;
+	  /* PT_* node types map 1:1 to CUBRID_STMT_*; REPLACE is parsed as PT_INSERT */
+	  stmt_type = (char) ntype;
 	  num_markers = get_num_markers (sql_stmt);
 	}
       else
@@ -890,6 +1756,20 @@ ux_end_tran (int tran_type, bool reset_con_status, bool ddl_audit_log)
 {
   int err_code = 0;
 
+  /* A COMMIT cannot finish a stream still running. It rolls back and fails instead -- what every driver already
+   * takes a failed END_TRAN to have done. */
+  if (tran_type == CCI_TRAN_COMMIT && stream_from_is_open ())
+    {
+      err_code = ux_end_tran (CCI_TRAN_ROLLBACK, reset_con_status, ddl_audit_log);
+      if (err_code < 0)
+	{
+	  return err_code;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1,
+	      "a COMMIT inside an open stream session rolls the transaction back");
+      return ERROR_INFO_SET (ER_STREAM_INVALID_USE, DBMS_ERROR_INDICATOR);
+    }
+
   ux_end_tran_cleanup (tran_type);
 
   if (tran_type == CCI_TRAN_COMMIT)
@@ -902,6 +1782,9 @@ ux_end_tran (int tran_type, bool reset_con_status, bool ddl_audit_log)
     }
   else if (tran_type == CCI_TRAN_ROLLBACK)
     {
+      /* the server ends any open stream session with the rollback, so this
+       * connection is no longer holding one either */
+      ux_stream_reset ();
       err_code = db_abort_transaction ();
       if (err_code < 0)
 	{
@@ -1053,7 +1936,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 
   if (num_bind > 0)
     {
-      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL);
+      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
       if (err_code < 0)
 	{
 	  goto execute_error;
@@ -1174,6 +2057,13 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
+  if (refuse_stream_client_cannot_carry (client_version))
+    {
+      err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
+      db_query_end (result);
+      goto execute_error;
+    }
+
   if (max_row > 0 && db_get_statement_type (session, stmt_id) == CUBRID_STMT_SELECT && *clt_cache_reusable == FALSE)
     {
       err_code = db_query_seek_tuple (result, max_row, 1);
@@ -1274,7 +2164,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       int result_cache_lifetime;
       char include_column_info;
 
-      if (db_check_single_query (session) == NO_ERROR)
+      if (db_check_single_query (session) == NO_ERROR && !column_types_vary (srv_handle->q_result, client_version))
 	{
 	  include_column_info = 0;
 	}
@@ -1312,6 +2202,8 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 
 execute_error:
   NET_BUF_ERR_SET (net_buf);
+
+  ux_stream_give_up_after_error ();
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
@@ -1386,7 +2278,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
   num_bind = srv_handle->num_markers;
   if (num_bind > 0)
     {
-      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL);
+      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
       if (err_code < 0)
 	{
 	  goto execute_all_error;
@@ -1569,6 +2461,13 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	      as_info->num_holdable_results++;
 	    }
 	}
+
+      if ((db_statement_count (session) > 1 && refuse_stream_opened_mid_request ())
+	  || refuse_stream_client_cannot_carry (req_info->client_version))
+	{
+	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
+	  goto execute_all_error;
+	}
     }
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
@@ -1625,7 +2524,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
       int result_cache_lifetime;
       char include_column_info;
 
-      if (db_check_single_query (session) == NO_ERROR)
+      if (db_check_single_query (session) == NO_ERROR && !column_types_vary (&srv_handle->q_result[0], client_version))
 	{
 	  include_column_info = 0;
 	}
@@ -1664,6 +2563,8 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 execute_all_error:
   NET_BUF_ERR_SET (net_buf);
 
+  ux_stream_give_up_after_error ();
+
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
       db_session_set_xasl_cache_pinned (session, false, false);
@@ -1692,8 +2593,6 @@ execute_all_error:
 }
 
 extern DB_VALUE *db_get_hostvars (DB_SESSION * session);
-extern void jsp_set_prepare_call ();
-extern void jsp_unset_prepare_call ();
 
 int
 ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row, int argc, void **argv,
@@ -1722,7 +2621,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   if (num_bind > 0)
     {
-      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL);
+      err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
       if (err_code < 0)
 	{
 	  goto execute_error;
@@ -1934,7 +2833,7 @@ ux_next_result (T_SRV_HANDLE * srv_handle, char flag, T_NET_BUF * net_buf, T_REQ
     {
       if (check_auto_commit_after_getting_result (srv_handle) == true)
 	{
-	  req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+	  ux_stream_result_set_commit (req_info);
 	}
     }
 
@@ -2033,6 +2932,12 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 	  goto batch_error;
 	}
 
+      if (refuse_stream_opened_mid_request ())
+	{
+	  db_query_end (result);
+	  goto batch_error;
+	}
+
       /* success; peek the values in tuples */
       if (result != NULL)
 	{
@@ -2105,6 +3010,10 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       net_buf_cp_int (net_buf, strlen (err_msg) + 1, NULL);
       net_buf_cp_str (net_buf, err_msg, strlen (err_msg) + 1);
 
+      /* the next statement must not run inside a stream this one opened; only after the error is copied, as
+       * giving up may set one of its own */
+      ux_stream_give_up_after_error ();
+
       if (session)
 	{
 	  db_close_session (session);
@@ -2133,6 +3042,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
 execute_batch_error:
   NET_BUF_ERR_SET (net_buf);
+  ux_stream_give_up_after_error ();
   errors_in_transaction++;
 
   logddl_set_msg ("execute_batch %d%s", query_index + 1, auto_commit_mode == TRUE ? " auto_rollback" : "");
@@ -2290,7 +3200,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	}
     }
 
-  err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL);
+  err_code = make_bind_value (num_bind, argc, argv, &value_list, net_buf, DB_TYPE_NULL, true);
   FREE_MEM (remap_argv);	/* value_list now owns the bind values */
   if (err_code < 0)
     {
@@ -2386,6 +3296,12 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  goto exec_db_error;
 	}
 
+      if (refuse_stream_opened_mid_request ())
+	{
+	  db_query_end (result);
+	  goto exec_db_error;
+	}
+
       db_get_cacheinfo (session, stmt_id, &srv_handle->use_plan_cache, &srv_handle->use_query_cache);
 
       /* success; peek the values in tuples */
@@ -2471,6 +3387,10 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
       net_buf_cp_int (net_buf, err_code, NULL);
       net_buf_cp_int (net_buf, strlen (err_msg) + 1, NULL);
       net_buf_cp_str (net_buf, err_msg, strlen (err_msg) + 1);
+
+      /* the next row must not run inside a stream this one opened; only after the error is copied, as giving up
+       * may set one of its own */
+      ux_stream_give_up_after_error ();
 
       if (is_prepared == FALSE && session != NULL)
 	{
@@ -2566,6 +3486,7 @@ return_success:
 
 execute_array_error:
   NET_BUF_ERR_SET (net_buf);
+  ux_stream_give_up_after_error ();
   errors_in_transaction++;
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
@@ -2887,7 +3808,7 @@ ux_cursor_update (T_SRV_HANDLE * srv_handle, int cursor_pos, int argc, void **ar
 	}
 
       desired_type = get_attr_type (obj_p, attr_name);
-      err_code = make_bind_value (1, 2, argv + 1, &attr_val, net_buf, desired_type);
+      err_code = make_bind_value (1, 2, argv + 1, &attr_val, net_buf, desired_type, false);
       if (err_code < 0)
 	{
 	  if (err_info.err_number == CAS_ER_SRV_HANDLE || err_info.err_number == CAS_ER_NUM_BIND)
@@ -3186,7 +4107,7 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
 	}
 
       attr_type = get_attr_type (obj, attr_name);
-      err_code = make_bind_value (1, 2, argv + 1, &attr_val, net_buf, attr_type);
+      err_code = make_bind_value (1, 2, argv + 1, &attr_val, net_buf, attr_type, false);
       if (err_code < 0)
 	{
 	  if (err_info.err_number == CAS_ER_SRV_HANDLE || err_info.err_number == CAS_ER_NUM_BIND)
@@ -3284,7 +4205,8 @@ get_set_domain (DB_DOMAIN * set_domain, int *precision, short *scale, char *db_t
 }
 
 int
-make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET_BUF * net_buf, char desired_type)
+make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET_BUF * net_buf, char desired_type,
+		 bool typed_null)
 {
   DB_VALUE *value_list = NULL;
   int i, type_idx, val_idx;
@@ -3309,7 +4231,7 @@ make_bind_value (int num_bind, int argc, void **argv, DB_VALUE ** ret_val, T_NET
     {
       type_idx = 2 * i;
       val_idx = 2 * i + 1;
-      err_code = netval_to_dbval (argv[type_idx], argv[val_idx], &(value_list[i]), net_buf, desired_type);
+      err_code = netval_to_dbval (argv[type_idx], argv[val_idx], &(value_list[i]), net_buf, desired_type, typed_null);
       if (err_code < 0)
 	{
 	  for (i--; i >= 0; i--)
@@ -3436,6 +4358,56 @@ ux_get_query_info (int srv_h_id, char info_type, T_NET_BUF * net_buf)
   return 0;
 }
 
+typedef struct t_call_param_slot T_CALL_PARAM_SLOT;
+struct t_call_param_slot
+{
+  char mode;
+  DB_TYPE type;
+  // *INDENT-OFF*
+  std::string name;
+  // *INDENT-ON*
+};
+
+static bool
+call_param_slots (T_SRV_HANDLE * srv_handle, int num_markers, std::vector < T_CALL_PARAM_SLOT > &slots)
+{
+  DB_SESSION *session = (DB_SESSION *) srv_handle->session;
+  std::vector < sp_arg_info > params;
+  PT_NODE *statement, *arg;
+  int is_first_out = (srv_handle->prepare_call_info != NULL) ? srv_handle->prepare_call_info->is_first_out : 0;
+  DB_TYPE return_type;
+  int pos, slot;
+
+  if (session == NULL || session->statements == NULL)
+    {
+      return false;
+    }
+  statement = session->statements[0];
+  if (!PT_IS_SP (statement) || !jsp_get_call_params (session->parser, statement, return_type, params))
+    {
+      return false;
+    }
+
+  // *INDENT-OFF*
+  slots.assign (num_markers, T_CALL_PARAM_SLOT { CCI_PARAM_MODE_IN, DB_TYPE_NULL, "" });
+  if (is_first_out && num_markers > 0)
+    {
+      slots[0] = T_CALL_PARAM_SLOT { CCI_PARAM_MODE_OUT, return_type, "" };
+    }
+  for (arg = statement->info.method_call.arg_list, pos = 0; arg != NULL; arg = arg->next, pos++)
+    {
+      slot = PT_IS_INPUT_HOSTVAR (arg) ? arg->info.host_var.index + is_first_out : -1;
+      if (slot < 0 || slot >= num_markers || pos >= (int) params.size ())
+	{
+	  continue;
+	}
+      slots[slot] = T_CALL_PARAM_SLOT { (char) params[pos].mode, params[pos].data_type, params[pos].arg_name };
+    }
+  // *INDENT-ON*
+
+  return true;
+}
+
 int
 ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
 {
@@ -3452,6 +4424,8 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
   short scale;
   int i;
   DB_DOMAIN *domain;
+  std::vector < T_CALL_PARAM_SLOT > call_slots;
+  bool is_call;
 
   srv_handle = hm_find_srv_handle (srv_h_id);
   if (srv_handle == NULL || srv_handle->schema_type >= CCI_SCH_FIRST)
@@ -3484,6 +4458,8 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
       param = db_get_input_markers (session, stmt_id);
     }
 
+  is_call = (srv_handle->prepare_flag & CCI_PREPARE_CALL) && call_param_slots (srv_handle, num_markers, call_slots);
+
   net_buf_cp_int (net_buf, num_markers, NULL);	/* result code */
 
   for (i = 0; i < num_markers; i++)
@@ -3511,7 +4487,17 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
 	  param = db_marker_next (param);
 	}
 
-      if (TP_IS_SET_TYPE (db_type))
+      if (is_call)
+	{
+	  domain = NULL;
+	  param_mode = call_slots[i].mode;
+	  db_type = call_slots[i].type;
+	  precision = 0;
+	  scale = 0;
+	  charset = 0;
+	}
+
+      if (TP_IS_SET_TYPE (db_type) && domain != NULL)
 	{
 	  char set_type;
 	  set_type = get_set_domain (domain, NULL, NULL, NULL, &charset);
@@ -3524,9 +4510,8 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
 	}
 
       net_buf_cp_byte (net_buf, param_mode);
-      net_buf_cp_cas_type_and_charset (net_buf, cas_type, charset);
-      net_buf_cp_short (net_buf, scale);
-      net_buf_cp_int (net_buf, precision, NULL);
+      net_buf_column_info_set (net_buf, cas_type, scale, precision, charset,
+			       is_call ? call_slots[i].name.c_str () : NULL);
     }
 
   return 0;
@@ -3569,8 +4554,8 @@ ux_check_object (DB_OBJECT * obj, T_NET_BUF * net_buf)
 }
 
 int
-ux_schema_info (int schema_type, char *arg1, char *arg2, char flag, T_NET_BUF * net_buf, T_REQ_INFO * req_info,
-		unsigned int query_seq_num)
+ux_schema_info (int schema_type, char *arg1, char *arg2, char *arg3, char flag, T_NET_BUF * net_buf,
+		T_REQ_INFO * req_info, unsigned int query_seq_num)
 {
   int srv_h_id;
   int err_code = 0;
@@ -3649,6 +4634,24 @@ ux_schema_info (int schema_type, char *arg1, char *arg2, char flag, T_NET_BUF * 
     case CCI_SCH_CROSS_REFERENCE:
       err_code = sch_exported_keys_or_cross_reference (net_buf, true, arg1, arg2, &(srv_handle->session));
       break;
+    case CCI_SCH_SCHEMAS:
+      err_code = sch_schemas (net_buf, arg1, flag, srv_handle);
+      break;
+    case CCI_SCH_CURRENT_SCHEMA:
+      err_code = sch_current_schema (net_buf, srv_handle);
+      break;
+    case CCI_SCH_PROCEDURES:
+      err_code = sch_procedures (net_buf, arg1, arg2, flag, false, srv_handle);
+      break;
+    case CCI_SCH_PROCEDURE_COLUMNS:
+      err_code = sch_procedure_columns (net_buf, arg1, arg2, arg3, flag, false, srv_handle);
+      break;
+    case CCI_SCH_FUNCTIONS:
+      err_code = sch_procedures (net_buf, arg1, arg2, flag, true, srv_handle);
+      break;
+    case CCI_SCH_FUNCTION_COLUMNS:
+      err_code = sch_procedure_columns (net_buf, arg1, arg2, arg3, flag, true, srv_handle);
+      break;
     default:
       err_code = ERROR_INFO_SET (CAS_ER_SCHEMA_TYPE, CAS_ERROR_INDICATOR);
       goto schema_info_error;
@@ -3662,7 +4665,10 @@ ux_schema_info (int schema_type, char *arg1, char *arg2, char flag, T_NET_BUF * 
   if (schema_type == CCI_SCH_CLASS || schema_type == CCI_SCH_VCLASS || schema_type == CCI_SCH_ATTRIBUTE
       || schema_type == CCI_SCH_CLASS_ATTRIBUTE || schema_type == CCI_SCH_QUERY_SPEC
       || schema_type == CCI_SCH_DIRECT_SUPER_CLASS || schema_type == CCI_SCH_PRIMARY_KEY
-      || schema_type == CCI_SCH_ATTR_WITH_SYNONYM)
+      || schema_type == CCI_SCH_ATTR_WITH_SYNONYM || schema_type == CCI_SCH_SCHEMAS
+      || schema_type == CCI_SCH_CURRENT_SCHEMA || schema_type == CCI_SCH_PROCEDURES
+      || schema_type == CCI_SCH_PROCEDURE_COLUMNS || schema_type == CCI_SCH_FUNCTIONS
+      || schema_type == CCI_SCH_FUNCTION_COLUMNS)
     {
       srv_handle->cursor_pos = 0;
     }
@@ -3876,13 +4882,15 @@ set_column_info (T_NET_BUF * net_buf, char ut, short scale, int prec, char chars
 }
 
 static int
-netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF * net_buf, char desired_type)
+netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF * net_buf, char desired_type,
+		 bool typed_null)
 {
   char type;
   int err_code = 0;
   int data_size;
   DB_VALUE db_val;
   char coercion_flag = TRUE;
+  DB_TYPE null_type = DB_TYPE_NULL;
 
   net_arg_get_char (type, net_type);
 
@@ -3924,6 +4932,9 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
   net_arg_get_size (&data_size, net_value);
   if (data_size <= 0)
     {
+      /* a V13 driver binds a NULL with the type it declared: a NULL of the type the same type's value takes */
+      null_type = typed_null && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V13)
+	? netval_null_type (type) : DB_TYPE_NULL;
       type = CCI_U_TYPE_NULL;
       data_size = 0;
     }
@@ -3931,8 +4942,21 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
   switch (type)
     {
     case CCI_U_TYPE_NULL:
-      err_code = db_make_null (&db_val);
-      coercion_flag = FALSE;
+      if (null_type == DB_TYPE_NULL)
+	{
+	  err_code = db_make_null (&db_val);
+	  coercion_flag = FALSE;
+	  break;
+	}
+      err_code = db_value_domain_init (&db_val, null_type,
+				       null_type == DB_TYPE_NUMERIC ? DB_DEFAULT_NUMERIC_PRECISION
+				       : TP_FLOATING_PRECISION_VALUE,
+				       null_type == DB_TYPE_NUMERIC ? DB_DEFAULT_NUMERIC_SCALE : 0);
+      if (null_type == DB_TYPE_CHAR)
+	{
+	  db_string_put_cs_and_collation (&db_val, lang_get_client_charset (), lang_get_client_collation ());
+	}
+      coercion_flag = !(null_type == DB_TYPE_OBJECT || null_type == DB_TYPE_BLOB || null_type == DB_TYPE_CLOB);
       break;
     case CCI_U_TYPE_CHAR:
     case CCI_U_TYPE_STRING:
@@ -4015,38 +5039,57 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
       break;
     case CCI_U_TYPE_NUMERIC:
       {
-	char *value, *p;
-	int val_size;
+	char *value, *p, *input;
+	int val_size, input_len;
 	int precision, scale;
 	char tmp[BUFSIZ];
 
 	net_arg_get_str (&value, &val_size, net_value);
-	if (value != NULL)
+	if (val_size >= (int) sizeof (tmp))
 	  {
-	    strcpy (tmp, value);
-	  }
-	tmp[val_size] = '\0';
-	ut_trim (tmp);
-	precision = strlen (tmp);
-	p = strchr (tmp, '.');
-	if (p == NULL)
-	  {
-	    scale = 0;
+	    /* longer than any NUMERIC string, so it is parsed into a float NUMERIC without a copy into tmp */
+	    input = value;
+	    input_len = (int) strnlen (value, val_size);
+	    precision = DB_DEFAULT_NUMERIC_PRECISION;
+	    scale = DB_DEFAULT_NUMERIC_SCALE;
 	  }
 	else
 	  {
-	    scale = strlen (p + 1);
-	    precision--;
-	  }
-	if (tmp[0] == '-')
-	  {
-	    precision--;
+	    if (value != NULL)
+	      {
+		memcpy (tmp, value, val_size);
+	      }
+	    tmp[val_size] = '\0';
+	    ut_trim (tmp);
+	    precision = strlen (tmp);
+	    p = strchr (tmp, '.');
+	    if (p == NULL)
+	      {
+		scale = 0;
+	      }
+	    else
+	      {
+		scale = strlen (p + 1);
+		precision--;
+	      }
+	    if (tmp[0] == '-')
+	      {
+		precision--;
+	      }
+	    if (precision > DB_MAX_FIXED_NUMERIC_PRECISION)
+	      {
+		/* more digits than a fixed NUMERIC holds, so db_value_put parses it as a literal into a float NUMERIC */
+		precision = DB_DEFAULT_NUMERIC_PRECISION;
+		scale = DB_DEFAULT_NUMERIC_SCALE;
+	      }
+	    input = tmp;
+	    input_len = strlen (tmp);
 	  }
 
 	err_code = db_value_domain_init (&db_val, DB_TYPE_NUMERIC, precision, scale);
 	if (err_code == 0)
 	  {
-	    err_code = db_value_put (&db_val, DB_TYPE_C_CHAR, tmp, strlen (tmp));
+	    err_code = db_value_put (&db_val, DB_TYPE_C_CHAR, input, input_len);
 	  }
       }
       coercion_flag = FALSE;
@@ -4256,7 +5299,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 		break;
 	      }
 
-	    ele_size = netval_to_dbval (ele_type_arg, cur_p, &ele_val, net_buf, desired_type);
+	    ele_size = netval_to_dbval (ele_type_arg, cur_p, &ele_val, net_buf, desired_type, false);
 	    if (ele_size < 0)
 	      {
 		return ele_size;
@@ -4364,6 +5407,64 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
   db_value_clear (&db_val);
 
   return data_size;
+}
+
+/*
+ * netval_null_type () - CBRD-27679: the type of the NULL a driver sent with its declared type: the type
+ *   netval_to_dbval makes of a value of that type; DB_TYPE_NULL for a type it gives no NULL of (a collection, whose
+ *   element type the NULL does not carry)
+ */
+static DB_TYPE
+netval_null_type (char u_type)
+{
+  switch (u_type)
+    {
+    case CCI_U_TYPE_CHAR:
+    case CCI_U_TYPE_STRING:
+    case CCI_U_TYPE_ENUM:
+      return DB_TYPE_CHAR;
+    case CCI_U_TYPE_BIT:
+    case CCI_U_TYPE_VARBIT:
+      return DB_TYPE_BIT;
+    case CCI_U_TYPE_NUMERIC:
+      return DB_TYPE_NUMERIC;
+    case CCI_U_TYPE_BIGINT:
+      return DB_TYPE_BIGINT;
+    case CCI_U_TYPE_INT:
+      return DB_TYPE_INTEGER;
+    case CCI_U_TYPE_SHORT:
+      return DB_TYPE_SHORT;
+    case CCI_U_TYPE_MONETARY:
+      return DB_TYPE_MONETARY;
+    case CCI_U_TYPE_FLOAT:
+      return DB_TYPE_FLOAT;
+    case CCI_U_TYPE_DOUBLE:
+      return DB_TYPE_DOUBLE;
+    case CCI_U_TYPE_DATE:
+      return DB_TYPE_DATE;
+    case CCI_U_TYPE_TIME:
+      return DB_TYPE_TIME;
+    case CCI_U_TYPE_TIMESTAMP:
+      return DB_TYPE_TIMESTAMP;
+    case CCI_U_TYPE_TIMESTAMPTZ:
+    case CCI_U_TYPE_TIMESTAMPLTZ:
+      return DB_TYPE_TIMESTAMPTZ;
+    case CCI_U_TYPE_DATETIME:
+      return DB_TYPE_DATETIME;
+    case CCI_U_TYPE_DATETIMETZ:
+    case CCI_U_TYPE_DATETIMELTZ:
+      return DB_TYPE_DATETIMETZ;
+    case CCI_U_TYPE_OBJECT:
+      return DB_TYPE_OBJECT;
+    case CCI_U_TYPE_BLOB:
+      return DB_TYPE_BLOB;
+    case CCI_U_TYPE_CLOB:
+      return DB_TYPE_CLOB;
+    case CCI_U_TYPE_JSON:
+      return DB_TYPE_JSON;
+    default:
+      return DB_TYPE_NULL;
+    }
 }
 
 static int
@@ -5288,7 +6389,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 	  if (check_auto_commit_after_getting_result (srv_handle) == true)
 	    {
 	      ux_cursor_close (srv_handle);
-	      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+	      ux_stream_result_set_commit (req_info);
 	    }
 
 
@@ -5371,7 +6472,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 	  if (check_auto_commit_after_getting_result (srv_handle) == true)
 	    {
 	      ux_cursor_close (srv_handle);
-	      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+	      ux_stream_result_set_commit (req_info);
 	    }
 	  break;
 	}
@@ -5387,7 +6488,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 	  if (check_auto_commit_after_getting_result (srv_handle) == true)
 	    {
 	      ux_cursor_close (srv_handle);
-	      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+	      ux_stream_result_set_commit (req_info);
 	    }
 	  break;
 	}
@@ -5686,6 +6787,17 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
       else
 	{
 	  add_res_data_string (net_buf, p, strlen (p), 0, CAS_SCHEMA_DEFAULT_CHARSET, NULL);
+	}
+
+      if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13))
+	{
+	  /* 15. is invisible */
+	  add_res_data_short (net_buf, (short) (db_attribute_is_invisible_column (db_attr) ? 1 : 0), 0, NULL);
+	  /* 16. ext domain - the extended type before encode_ext_type_to_short () splits it,
+	   * so the collection bits survive; CCI only strips them from column 2 */
+	  add_res_data_short (net_buf, (short) attr_info.domain, 0, NULL);
+	  /* 17. codeset */
+	  add_res_data_short (net_buf, attr_info.codeset, 0, NULL);
 	}
 
       db_value_clear (&val_class);
@@ -6868,6 +7980,7 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
     {
       FREE_MEM (q_result->null_type_column);
     }
+  hm_col_update_info_free (q_result);
 
   if (stmt_type == CUBRID_STMT_SELECT)
     {
@@ -6963,7 +8076,7 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 	      attr_name = (char *) "";
 	    }
 
-	  domain = db_query_format_domain (col);
+	  domain = column_domain (col, q_result, num_cols, client_version);
 	  db_type = TP_DOMAIN_TYPE (domain);
 
 
@@ -7009,6 +8122,17 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
 	}
 
       q_result->null_type_column = null_type_column;
+      if (q_result->result == NULL)
+	{
+	  /* the PREPARE reply: the column info a client holds until an execution sends it again */
+	  FREE_MEM (q_result->untyped_column);
+	  q_result->num_untyped_column = 0;
+	  if (num_cols > 0 && (q_result->untyped_column = (char *) MALLOC (num_cols)) != NULL)
+	    {
+	      memcpy (q_result->untyped_column, null_type_column, num_cols);
+	      q_result->num_untyped_column = num_cols;
+	    }
+	}
       net_buf_overwrite_int (net_buf, num_col_offset, num_cols);
       if (column_info)
 	{
@@ -7041,6 +8165,58 @@ prepare_column_list_info_set (DB_SESSION * session, char prepare_flag, T_QUERY_R
     }
 
   return 0;
+}
+
+/*
+ * column_domain () - CBRD-27679: the domain of a result column the client receives: the compiled one, or for a column
+ *   the PREPARE reply left untyped (a bind, a session variable, a NULL) the column's domain in the result of the plan
+ *   the execution ran, for a PROTOCOL_V13 or later client (an older one keeps the column info it has always received).
+ *   The PREPARE reply decides, not the compiled list at the execution: an EXECUTE statement compiles the list again
+ *   with its values.
+ */
+static DB_DOMAIN *
+column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_result, int col_idx, T_BROKER_VERSION client_version)
+{
+  const DB_QUERY_RESULT *result = (const DB_QUERY_RESULT *) q_result->result;
+
+  if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13) && col_idx < q_result->num_untyped_column
+      && q_result->untyped_column[col_idx] && result != NULL && result->type == T_SELECT)
+    {
+      /* an OID-including result carries the row's OID in its first list column (cursor_get_tuple_value) */
+      const int list_idx = col_idx + (result->res.s.cursor_id.is_oid_included ? 1 : 0);
+      if (list_idx < result->res.s.cursor_id.list_id.type_list.type_cnt)
+	{
+	  return result->res.s.cursor_id.list_id.type_list.domp[list_idx];
+	}
+    }
+  return db_query_format_domain (col);
+}
+
+/*
+ * column_types_vary () - CBRD-27679: whether an execution sends a PROTOCOL_V13 or later client the column info again:
+ *   when the PREPARE reply left a result column untyped, which column_domain types by the plan the execution ran. It
+ *   is sent at every such execution, not only when the types change: under a SHARD proxy connections share one handle
+ *   and its PREPARE reply, so the handle cannot know which column info the requesting client holds.
+ */
+static bool
+column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version)
+{
+  int i;
+
+  if (!DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13) || q_result->stmt_type != CUBRID_STMT_SELECT)
+    {
+      return false;
+    }
+
+  for (i = 0; i < q_result->num_untyped_column; i++)
+    {
+      if (q_result->untyped_column[i])
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 static int
@@ -8434,6 +9610,17 @@ class_attr_info (const char *class_name, DB_ATTRIBUTE * attr, char *attr_pattern
       scale = (short) db_domain_scale (domain);
     }
 
+  /* The codeset a character column's values are stored and compared in - what a DBLink
+   * client needs to decide whether a predicate on this column can be pushed down, and
+   * something the DOMAIN column cannot express.  -1 says "not applicable" so the client
+   * never has to guess.
+   *
+   * Reported only for a collation-bearing type.  Other domains do carry a codeset field
+   * (BIT/VARBIT hold INTL_CODESET_RAW_BITS, JSON holds INTL_CODESET_UTF8), but it is a
+   * fixed property of the type rather than of the column, so the client reconstructs it
+   * from the type instead of spending a column on it here. */
+  attr_table->codeset = TP_TYPE_HAS_COLLATION (db_type) ? (short) db_domain_codeset (domain) : (short) -1;
+
   attr_table->scale = scale;
   attr_table->precision = precision;
 
@@ -8770,6 +9957,176 @@ sch_primary_key (T_NET_BUF * net_buf, char *class_name, T_SRV_HANDLE * srv_handl
 
   net_buf_cp_int (net_buf, num_result, NULL);
   schema_primarykey_meta (net_buf);
+
+  return 0;
+}
+
+static int
+sch_schemas (T_NET_BUF * net_buf, char *schema_name, char pattern_flag, T_SRV_HANDLE * srv_handle)
+{
+  char sql_stmt[QUERY_BUFFER_MAX], *sql_p = sql_stmt;
+  int avail_size = sizeof (sql_stmt) - 1;
+  int num_result;
+
+  /* db_user shows a user outside DBA only itself and its groups; db_auth adds the owners of what they were granted. */
+  STRING_APPEND (sql_p, avail_size,
+		 "SELECT name FROM (SELECT name FROM db_user UNION SELECT owner_name FROM db_auth "
+		 "WHERE grantee_name IN (SELECT name FROM db_user)) s WHERE 1 = 1 ");
+
+  if (pattern_flag & CCI_CLASS_NAME_PATTERN_MATCH)
+    {
+      if (schema_name)
+	{
+	  STRING_APPEND (sql_p, avail_size, "AND name LIKE UPPER ('%s') ESCAPE '%s' ", schema_name,
+			 get_backslash_escape_string ());
+	}
+    }
+  else
+    {
+      if (schema_name == NULL)
+	{
+	  schema_name = CONST_CAST (char *, "");
+	}
+      STRING_APPEND (sql_p, avail_size, "AND name = UPPER ('%s') ", schema_name);
+    }
+
+  STRING_APPEND (sql_p, avail_size, "ORDER BY name");
+
+  num_result = sch_query_execute (srv_handle, sql_stmt, net_buf);
+  if (num_result < 0)
+    {
+      return num_result;
+    }
+
+  net_buf_cp_int (net_buf, num_result, NULL);
+  schema_schemas_meta (net_buf);
+
+  return 0;
+}
+
+static int
+sch_current_schema (T_NET_BUF * net_buf, T_SRV_HANDLE * srv_handle)
+{
+  char sql_stmt[] = "SELECT CURRENT_USER";
+  int num_result;
+
+  num_result = sch_query_execute (srv_handle, sql_stmt, net_buf);
+  if (num_result < 0)
+    {
+      return num_result;
+    }
+
+  net_buf_cp_int (net_buf, num_result, NULL);
+  schema_schemas_meta (net_buf);
+
+  return 0;
+}
+
+static void
+sch_append_name_condition (char **sql_p, int *avail_size, const char *column, const char *name, bool is_pattern,
+			   bool to_upper)
+{
+  if (name == NULL)
+    {
+      return;
+    }
+
+  if (is_pattern && to_upper)
+    {
+      STRING_APPEND (*sql_p, *avail_size, "AND %s LIKE UPPER ('%s') ESCAPE '%s' ", column, name,
+		     get_backslash_escape_string ());
+    }
+  else if (is_pattern)
+    {
+      STRING_APPEND (*sql_p, *avail_size, "AND %s LIKE '%s' ESCAPE '%s' ", column, name,
+		     get_backslash_escape_string ());
+    }
+  else if (to_upper)
+    {
+      STRING_APPEND (*sql_p, *avail_size, "AND %s = UPPER ('%s') ", column, name);
+    }
+  else
+    {
+      STRING_APPEND (*sql_p, *avail_size, "AND %s = '%s' ", column, name);
+    }
+}
+
+static int
+sch_procedures (T_NET_BUF * net_buf, char *schema_name, char *sp_name, char pattern_flag, bool is_function,
+		T_SRV_HANDLE * srv_handle)
+{
+  char sql_stmt[QUERY_BUFFER_MAX], *sql_p = sql_stmt;
+  int avail_size = sizeof (sql_stmt) - 1;
+  int num_result;
+
+  ut_tolower (sp_name);
+
+  STRING_APPEND (sql_p, avail_size,
+		 "SELECT routine_schema, routine_name, routine_comment, specific_name "
+		 "FROM information_schema.routines WHERE routine_type = '%s' ", is_function ? "FUNCTION" : "PROCEDURE");
+  sch_append_name_condition (&sql_p, &avail_size, "routine_schema", schema_name,
+			     pattern_flag & CCI_CLASS_NAME_PATTERN_MATCH, true);
+  sch_append_name_condition (&sql_p, &avail_size, "routine_name", sp_name, pattern_flag & CCI_ATTR_NAME_PATTERN_MATCH,
+			     false);
+  STRING_APPEND (sql_p, avail_size, "ORDER BY routine_schema, routine_name, specific_name");
+
+  num_result = sch_query_execute (srv_handle, sql_stmt, net_buf);
+  if (num_result < 0)
+    {
+      return num_result;
+    }
+
+  net_buf_cp_int (net_buf, num_result, NULL);
+  schema_procedures_meta (net_buf);
+
+  return 0;
+}
+
+static int
+sch_procedure_columns (T_NET_BUF * net_buf, char *schema_name, char *sp_name, char *param_name, char pattern_flag,
+		       bool is_function, T_SRV_HANDLE * srv_handle)
+{
+  char sql_stmt[QUERY_BUFFER_MAX], *sql_p = sql_stmt;
+  int avail_size = sizeof (sql_stmt) - 1;
+  int num_result;
+
+  ut_tolower (sp_name);
+  ut_tolower (param_name);
+
+  STRING_APPEND (sql_p, avail_size,
+		 "SELECT r.routine_schema, r.routine_name, p.ordinal_position, p.parameter_name, p.parameter_mode, "
+		 "p.data_type, p.parameter_default, p.parameter_comment, p.specific_name "
+		 "FROM information_schema.parameters p JOIN information_schema.routines r "
+		 "ON r.specific_schema = p.specific_schema AND r.specific_name = p.specific_name "
+		 "WHERE r.routine_type = '%s' ", is_function ? "FUNCTION" : "PROCEDURE");
+  sch_append_name_condition (&sql_p, &avail_size, "r.routine_schema", schema_name,
+			     pattern_flag & CCI_CLASS_NAME_PATTERN_MATCH, true);
+  sch_append_name_condition (&sql_p, &avail_size, "r.routine_name", sp_name,
+			     pattern_flag & CCI_ATTR_NAME_PATTERN_MATCH, false);
+  sch_append_name_condition (&sql_p, &avail_size, "LOWER (p.parameter_name)", param_name,
+			     pattern_flag & CCI_PARAM_NAME_PATTERN_MATCH, false);
+
+  if (is_function)
+    {
+      STRING_APPEND (sql_p, avail_size,
+		     "UNION ALL SELECT routine_schema, routine_name, 0, NULL, 'RETURN', data_type, NULL, NULL, "
+		     "specific_name FROM information_schema.routines WHERE routine_type = 'FUNCTION' ");
+      sch_append_name_condition (&sql_p, &avail_size, "routine_schema", schema_name,
+				 pattern_flag & CCI_CLASS_NAME_PATTERN_MATCH, true);
+      sch_append_name_condition (&sql_p, &avail_size, "routine_name", sp_name,
+				 pattern_flag & CCI_ATTR_NAME_PATTERN_MATCH, false);
+    }
+
+  STRING_APPEND (sql_p, avail_size, "ORDER BY 1, 2, 9, 3");
+
+  num_result = sch_query_execute (srv_handle, sql_stmt, net_buf);
+  if (num_result < 0)
+    {
+      return num_result;
+    }
+
+  net_buf_cp_int (net_buf, num_result, NULL);
+  schema_procedure_columns_meta (net_buf);
 
   return 0;
 }
@@ -9303,7 +10660,7 @@ fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_inf
   if (srv_handle->auto_commit_mode == TRUE && srv_handle->is_from_current_transaction
       && !call_returns_cursor (call_info))
     {
-      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+      ux_stream_result_set_commit (req_info);
     }
 
   return 0;
@@ -9913,9 +11270,16 @@ get_client_result_cache_lifetime (DB_SESSION * session, int stmt_id)
 {
   bool jdbc_cache_is_hint;
   int jdbc_cache_life_time = shm_appl->jdbc_cache_life_time;
+  int isolation_level;
 
-  if (shm_appl->jdbc_cache == 0 || db_get_statement_type (session, stmt_id) != CUBRID_STMT_SELECT
-      || cas_default_isolation_level == TRAN_REPEATABLE_READ || cas_default_isolation_level == TRAN_SERIALIZABLE)
+  if (shm_appl->jdbc_cache == 0 || db_get_statement_type (session, stmt_id) != CUBRID_STMT_SELECT)
+    {
+      return -1;
+    }
+
+  /* the isolation level of this client, not the default of the CAS */
+  ux_get_tran_setting (NULL, &isolation_level);
+  if (isolation_level == TRAN_REPEATABLE_READ || isolation_level == TRAN_SERIALIZABLE)
     {
       return -1;
     }
@@ -10452,6 +11816,20 @@ encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_typ
 // return             : true to commit, false otherwise
 // server_handle (in) : server handle
 //
+/* Auto-commit owed by a statement that opened a stream session; the stream
+ * END pays it once the transfer is done. */
+static bool stream_Deferred_auto_commit = false;
+
+/* the auto-commit a release owed while an upload was open, for the upload's close to settle */
+static bool stream_Release_commit_owed = false;
+
+/* An upload (a kind whose END finishes no statement) does no work in the transaction: its bytes go to the session.
+ * Given up -- refused, or aborted -- it would leave the connection marked in a transaction with nothing to end it,
+ * so the connection returns to the status it had before the upload opened. */
+static int stream_Status_before_request = CON_STATUS_OUT_TRAN;
+static int stream_Status_before_upload = -1;	/* while a driver-opened upload is open */
+static int stream_Status_to_restore = -1;
+
 static bool
 do_commit_after_execute (const t_srv_handle & server_handle)
 {
@@ -10469,6 +11847,16 @@ do_commit_after_execute (const t_srv_handle & server_handle)
   // IMPORTANT EXCEPTION: server commit must always be followed by a client commit! when result set is small (less than
   //                      one page) and when other conditions are met too, server commits automatically.
   //
+
+  /* A statement that opened a stream session is not finished here: the byte
+   * transfer follows and the stream END ends the statement, so the commit is
+   * deferred to it -- with the mode this statement ran in. */
+  if (stream_from_is_open ())
+    {
+      stream_Deferred_auto_commit = (server_handle.auto_commit_mode == TRUE);
+      ux_stream_log_open (-1);
+      return false;
+    }
 
   if (server_handle.auto_commit_mode != TRUE)
     {
@@ -10618,4 +12006,716 @@ recompile_statement (T_SRV_HANDLE * srv_handle)
   srv_handle->q_result->stmt_id = stmt_id;
 
   return err_code;
+}
+
+/*
+ * ux_stream_result_set_commit () - Owe the auto-commit a finished result set pays
+ *
+ * A download reads in its transaction the way an open result set does, so while one is open the commit waits for
+ * the last release (ux_stream_settle_release).
+ */
+void
+ux_stream_result_set_commit (T_REQ_INFO * req_info)
+{
+  if (!stream_from_holds_download ())
+    {
+      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+    }
+}
+
+/* What the SQL-log line at an upload's end reports, counted from its open. A stream a statement opened logs kind -1:
+ * only its client half knows the kind, and the log names the statement already. */
+static struct
+{
+  bool open;
+  int kind;
+  int chunks;
+  INT64 bytes;
+  struct timeval open_time;
+} stream_Log;
+
+static void
+ux_stream_log_open (int stream_kind)
+{
+  stream_Log.open = true;
+  stream_Log.kind = stream_kind;
+  stream_Log.chunks = 0;
+  stream_Log.bytes = 0;
+  gettimeofday (&stream_Log.open_time, NULL);
+}
+
+/* a chunk the CAS relayed to the server */
+static void
+ux_stream_log_chunk (int data_len)
+{
+  if (data_len > 0)
+    {
+      stream_Log.chunks++;
+      stream_Log.bytes += data_len;
+    }
+}
+
+/*
+ * ux_stream_log_end () - The one SQL-log line of an upload that ended
+ *   aborted(in): ended by ABORT rather than by END, a FINAL chunk or a failed one
+ *   err_code(in): what the stream ended with
+ *   count(in): what END returned
+ */
+static void
+ux_stream_log_end (bool aborted, int err_code, INT64 count)
+{
+  struct timeval now;
+  int elapsed_sec = 0, elapsed_msec = 0;
+  char kind_str[24] = "";
+
+  /* a request that found no stream open writes nothing */
+  if (!stream_Log.open)
+    {
+      return;
+    }
+  stream_Log.open = false;
+
+  gettimeofday (&now, NULL);
+  ut_timeval_diff (&stream_Log.open_time, &now, &elapsed_sec, &elapsed_msec);
+
+  /* a statement-opened stream's kind is known only to the server */
+  if (stream_Log.kind >= 0)
+    {
+      snprintf (kind_str, sizeof (kind_str), " kind %d", stream_Log.kind);
+    }
+
+  if (aborted)
+    {
+      cas_log_write (0, false, "stream_abort %s%d%s bytes %lld chunks %d time %d.%03d%s",
+		     err_code < 0 ? "error:" : "", err_code, kind_str, (long long) stream_Log.bytes,
+		     stream_Log.chunks, elapsed_sec, elapsed_msec, get_error_log_eids (err_code));
+    }
+  else
+    {
+      cas_log_write (0, false, "stream_end %s%d%s count %lld bytes %lld chunks %d time %d.%03d%s",
+		     err_code < 0 ? "error:" : "", err_code, kind_str, (long long) count,
+		     (long long) stream_Log.bytes, stream_Log.chunks, elapsed_sec, elapsed_msec,
+		     get_error_log_eids (err_code));
+    }
+}
+
+/*
+ * ux_stream_reset () - Drop the stream state this connection was carrying
+ *
+ * Called where the server-side session is known to be gone. Without it the
+ * deferred auto-commit of a client that vanished mid-stream would be read by
+ * the next client the CAS process serves.
+ */
+void
+ux_stream_reset (void)
+{
+  stream_from_reset ();
+  stream_Deferred_auto_commit = false;
+  stream_Release_commit_owed = false;
+  stream_Log.open = false;
+  stream_Status_before_upload = -1;
+  stream_Status_to_restore = -1;
+}
+
+/*
+ * ux_stream_is_open () - Does this connection hold an open stream session?
+ *
+ * The reply header carries this so a driver that runs auto-commit from its own
+ * side can hold its commit back the way the CAS holds its own.
+ */
+bool
+ux_stream_is_open (void)
+{
+  return stream_from_is_open ();
+}
+
+/*
+ * ux_stream_admits_request () - May this request run on the connection now?
+ *
+ * An open upload is one statement still running: only its own requests, the ones
+ * that end the whole transaction (a COMMIT rolls back, see ux_end_tran) and the
+ * download family, which runs no statement, are admitted.
+ */
+bool
+ux_stream_admits_request (int func_code)
+{
+  if (!stream_from_is_open ())
+    {
+      return true;
+    }
+
+  switch (func_code)
+    {
+    case CAS_FC_STREAM_SEND_DATA:
+    case CAS_FC_STREAM_END:
+    case CAS_FC_STREAM_ABORT:
+    case CAS_FC_STREAM_READ_OPEN:
+    case CAS_FC_STREAM_READ:
+    case CAS_FC_STREAM_RELEASE:
+    case CAS_FC_END_TRAN:
+    case CAS_FC_CHECK_CAS:
+    case CAS_FC_END_SESSION:
+    case CAS_FC_CON_CLOSE:
+      return true;
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * ux_stream_finds_no_upload () - Is this a request to go on with an upload when none is open?
+ *
+ * The upload was given up already, by a chunk the server refused or by the rollback that ended it, and its
+ * auto-commit was settled then. Such a request does no work in the transaction, so the connection keeps the status
+ * it had: marked in a transaction, an auto-commit connection would keep this CAS bound to its client with nothing
+ * left to end the transaction.
+ */
+bool
+ux_stream_finds_no_upload (int func_code)
+{
+  switch (func_code)
+    {
+    case CAS_FC_STREAM_SEND_DATA:
+    case CAS_FC_STREAM_END:
+    case CAS_FC_STREAM_ABORT:
+      return !stream_from_is_open ();
+
+    default:
+      return false;
+    }
+}
+
+/* the status the connection had before the request now being processed */
+void
+ux_stream_note_status_before (int con_status)
+{
+  stream_Status_before_request = con_status;
+}
+
+/* A request refused before it reached the server did nothing in the transaction: the connection keeps its status. */
+void
+ux_stream_refused_before_server (void)
+{
+  stream_Status_to_restore = stream_Status_before_request;
+}
+
+static void
+ux_stream_give_up_upload (void)
+{
+  if (stream_Status_before_upload != -1)
+    {
+      stream_Status_to_restore = stream_Status_before_upload;
+      stream_Status_before_upload = -1;
+    }
+}
+
+/*
+ * ux_stream_status_to_restore () - The status to set after a request that gave up an upload, or -1
+ *
+ * Only back out of a transaction, and only when nothing else the client holds keeps it: a download or a result set.
+ */
+int
+ux_stream_status_to_restore (void)
+{
+  int status = stream_Status_to_restore;
+
+  stream_Status_to_restore = -1;
+  if (status != CON_STATUS_OUT_TRAN || stream_from_holds_download () || hm_has_result_tied_to_tran ())
+    {
+      return -1;
+    }
+  return status;
+}
+
+/*
+ * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that cannot drive it
+ *
+ * The bytes travel in requests 45-51: a driver older than PROTOCOL_V13 has none, and a SHARD proxy passes none to its
+ * CAS. Left open, the stream would refuse every later statement of the connection (ux_stream_admits_request).
+ */
+static bool
+refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version)
+{
+  if (!stream_from_is_open ()
+      || (cas_shard_flag != ON && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)))
+    {
+      return false;
+    }
+
+  (void) stream_from_abort ();
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_NOT_SUPPORTED, 1,
+	  cas_shard_flag == ON ? "a statement that opens a stream cannot run through a SHARD broker"
+	  : "a statement that opens a stream needs a PROTOCOL_V13 driver");
+  return true;
+}
+
+/*
+ * refuse_stream_opened_mid_request () - Give up a stream a statement opened with more of its request to run
+ *
+ * What runs next -- another statement, the batch's own commit, a rollback to the request's savepoint --
+ * would run inside the stream, so a stream is opened only by a request that runs one statement.
+ */
+static bool
+refuse_stream_opened_mid_request (void)
+{
+  if (!stream_from_is_open ())
+    {
+      return false;
+    }
+
+  (void) stream_from_abort ();
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1,
+	  "a statement that opens a stream must be executed on its own");
+  return true;
+}
+
+/*
+ * ux_stream_give_up_after_error () - Drop the stream a failing statement opened
+ *
+ * It was opened for the transfer that follows, and an error reply means that transfer never comes. No statement
+ * runs while a stream is open (ux_stream_admits_request), so one open here is this statement's.
+ */
+static void
+ux_stream_give_up_after_error (void)
+{
+  if (stream_from_is_open ())
+    {
+      (void) stream_from_abort ();
+      stream_Deferred_auto_commit = false;
+      stream_Log.open = false;
+    }
+}
+
+static int
+ux_stream_error (int err_code, T_NET_BUF * net_buf)
+{
+  errors_in_transaction++;
+  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+  NET_BUF_ERR_SET (net_buf);
+  return err_code;
+}
+
+/*
+ * ux_stream_init () - Open a stream session the driver asked for directly
+ *   final(in): CAS_STREAM_FLAG_FINAL -- data is the whole value, and the reply is END's
+ *   auto_commit(in): the connection runs in auto-commit (CAS_STREAM_FLAG_AUTO_COMMIT)
+ *   data(in), data_len(in): the first chunk, or none
+ *
+ * The statement path does not come through here: a statement that opens a
+ * stream defers its own auto-commit in do_commit_after_execute (), with the
+ * mode that statement ran in. A driver-opened stream has no such statement, so
+ * what END owes is settled here instead -- from the kind's own answer, which
+ * the open reply carries, and the mode the driver sent.
+ */
+int
+ux_stream_init (int stream_kind, char *config, int config_len, bool final, bool auto_commit, char *data, int data_len,
+		T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int err_code;
+  INT64 count = 0;
+  bool ends_unit_of_work = false;
+  bool auto_commit_owed;
+
+  /* the server cannot tell a driver's open from a statement's, so the client half answers who may open the kind */
+  err_code = stream_kind_client_check_driver_open (stream_kind);
+  if (err_code < 0)
+    {
+      ux_stream_refused_before_server ();
+      return ux_stream_error (err_code, net_buf);
+    }
+  err_code = stream_kind_client_authorize (stream_kind, config, config_len);
+  if (err_code < 0)
+    {
+      /* the check may have read and locked classes; in auto-commit nothing else ends that, unless something the
+       * client still holds keeps the transaction */
+      if (auto_commit && !stream_from_holds_download () && !hm_has_result_tied_to_tran ())
+	{
+	  req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+	}
+      return ux_stream_error (err_code, net_buf);
+    }
+  if (stream_from_is_open ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1,
+	      "a stream session is already active on this connection");
+      return ux_stream_error (ER_STREAM_INVALID_USE, net_buf);
+    }
+
+  ux_stream_log_open (stream_kind);
+  ux_stream_log_chunk (data_len);
+  err_code = stream_from_init (stream_kind, config, config_len, final ? STREAM_FLAG_FINAL : 0, data, data_len,
+			       &count, &ends_unit_of_work);
+  auto_commit_owed = (ends_unit_of_work && auto_commit);
+  if (!ends_unit_of_work && !(err_code == NO_ERROR && final))
+    {
+      /* an upload, or an open refused before it did anything */
+      stream_Status_before_upload = stream_Status_before_request;
+      if (err_code < 0)
+	{
+	  ux_stream_give_up_upload ();
+	}
+    }
+  if (err_code < 0)
+    {
+      ux_stream_log_end (false, err_code, 0);
+      /* the open, or a first chunk it carried, may already have put work into the transaction */
+      if (auto_commit_owed)
+	{
+	  req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+	}
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  if (final)
+    {
+      ux_stream_log_end (false, NO_ERROR, count);
+      if (auto_commit_owed)
+	{
+	  req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+	}
+      net_buf_cp_bigint (net_buf, count, NULL);
+    }
+  else
+    {
+      stream_Deferred_auto_commit = auto_commit_owed;
+    }
+
+  return 0;
+}
+
+/*
+ * ux_stream_settle_given_up () - Settle what an upload given up owes, as a rollback: what it flushed must not stay
+ *   auto_commit_owed(in): the auto-commit its statement, or the driver, deferred to END
+ */
+static void
+ux_stream_settle_given_up (bool auto_commit_owed, T_REQ_INFO * req_info)
+{
+  bool release_owed = stream_Release_commit_owed;
+
+  stream_Release_commit_owed = false;
+  if (auto_commit_owed || (release_owed && !stream_from_holds_download () && !hm_has_result_tied_to_tran ()))
+    {
+      req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+    }
+}
+
+int
+ux_stream_send_data (char *data, int data_len, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int err_code;
+
+  ux_stream_log_chunk (data_len);
+  err_code = stream_from_send_data (data, data_len);
+  if (err_code < 0)
+    {
+      ux_stream_give_up_upload ();
+      ux_stream_log_end (false, err_code, 0);
+
+      /* the server dropped the session on the failed chunk, so the statement that opened the stream ends here */
+      ux_stream_settle_given_up (stream_Deferred_auto_commit, req_info);
+      stream_Deferred_auto_commit = false;
+
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  return 0;
+}
+
+/*
+ * ux_stream_end () - End the stream, after a last chunk if the driver sent one with CAS_STREAM_FLAG_FINAL
+ */
+int
+ux_stream_end (char *data, int data_len, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int err_code;
+  INT64 count = 0;
+  bool auto_commit_owed;
+
+  /* The statement that opened the stream deferred its auto-commit to here; it
+   * is owed only if that statement ran in auto-commit mode. */
+  auto_commit_owed = stream_Deferred_auto_commit;
+  stream_Deferred_auto_commit = false;
+
+  ux_stream_log_chunk (data_len);
+  err_code = stream_from_end (&count, data, data_len);
+  if (err_code < 0)
+    {
+      ux_stream_give_up_upload ();
+    }
+  stream_Status_before_upload = -1;
+  ux_stream_log_end (false, err_code, count);
+  if (err_code < 0)
+    {
+      ux_stream_settle_given_up (auto_commit_owed, req_info);
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  /* a release's commit goes with this one, or with that of the statement that uses the bytes in this transaction */
+  stream_Release_commit_owed = false;
+  if (auto_commit_owed)
+    {
+      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+    }
+
+  /* first field is the result code, as every other CAS reply has it; the
+   * binding's count or the issued handle follows, 64-bit */
+  net_buf_cp_int (net_buf, NO_ERROR, NULL);
+  net_buf_cp_bigint (net_buf, count, NULL);
+  return 0;
+}
+
+/*
+ * ux_stream_abort () - Give up on the stream without ending it
+ *
+ * Settled as a failed chunk is (ux_stream_settle_given_up ()).
+ */
+int
+ux_stream_abort (T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int err_code;
+  bool auto_commit_owed;
+
+  ux_stream_give_up_upload ();
+  auto_commit_owed = stream_Deferred_auto_commit;
+  stream_Deferred_auto_commit = false;
+
+  err_code = stream_from_abort ();
+  ux_stream_log_end (true, err_code, 0);
+
+  ux_stream_settle_given_up (auto_commit_owed, req_info);
+
+  if (err_code < 0)
+    {
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  net_buf_cp_int (net_buf, NO_ERROR, NULL);
+  return 0;
+}
+
+/*
+ * ux_stream_settle_release () - Pay the auto-commit a download deferred, if its release was the last tie
+ *   err_code(in): the error the request ended with, or 0
+ *
+ * As a commit, a failed read included: a read writes nothing, and what the commit carries is the work of
+ * statements the client was told had finished. While an upload is open it is owed to the upload's close. A
+ * transaction the server already rolled back owes nothing, and the rollback is what brings this connection in line
+ * with it.
+ */
+static void
+ux_stream_settle_release (bool auto_commit, int err_code, T_REQ_INFO * req_info)
+{
+  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (err_code) || ER_IS_SERVER_DOWN_ERROR (err_code))
+    {
+      /* the rollback ended an upload open beside the download too, and the commit it deferred is paid back as a
+       * rollback; left set, it would roll back the transaction of a later ABORT or END */
+      if (auto_commit || stream_Deferred_auto_commit)
+	{
+	  req_info->need_auto_commit = TRAN_AUTOROLLBACK;
+	}
+      ux_stream_reset ();
+      return;
+    }
+
+  if (!auto_commit)
+    {
+      return;
+    }
+
+  if (stream_from_holds_download () || hm_has_result_tied_to_tran ())
+    {
+      return;
+    }
+  if (stream_from_is_open ())
+    {
+      stream_Release_commit_owed = true;
+    }
+  else
+    {
+      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+    }
+}
+
+/* what a read request asked of the core, and what the core's reply means to the driver */
+static int
+ux_stream_server_read_flags (char flags)
+{
+  return (flags & CAS_STREAM_FLAG_RELEASE_AT_EOF) ? STREAM_FLAG_RELEASE_AT_EOF : 0;
+}
+
+static int
+ux_stream_driver_read_flags (int reply_flags)
+{
+  return ((reply_flags & STREAM_FLAG_EOF) ? CAS_STREAM_FLAG_EOF : 0)
+    | ((reply_flags & STREAM_FLAG_RELEASED) ? CAS_STREAM_FLAG_RELEASED : 0);
+}
+
+/*
+ * ux_stream_read_open () - Open a download the driver asked for
+ *   first_max(in): the bytes of the first piece; 0 opens only
+ *   flags(in): CAS_STREAM_FLAG_RELEASE_AT_EOF, CAS_STREAM_FLAG_AUTO_COMMIT
+ */
+int
+ux_stream_read_open (int stream_kind, char *config, int config_len, int first_max, char flags, T_NET_BUF * net_buf,
+		     T_REQ_INFO * req_info)
+{
+  int err_code;
+  INT64 handle = 0;
+  char *buffer = NULL;
+  int nread = 0;
+  int reply_flags = 0;
+
+  if (first_max < 0)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return err_code;
+    }
+  first_max = MIN (first_max, STREAM_READ_MAX_CHUNK);
+
+  /* the client library runs the kind's authorize in stream_from_read_open () */
+  err_code = stream_kind_client_check_driver_open (stream_kind);
+  if (err_code < 0)
+    {
+      ux_stream_refused_before_server ();
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  if (first_max > 0)
+    {
+      buffer = (char *) MALLOC (first_max);
+      if (buffer == NULL)
+	{
+	  ux_stream_refused_before_server ();
+	  err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+	  NET_BUF_ERR_SET (net_buf);
+	  return err_code;
+	}
+    }
+
+  /* the download reads in the transaction, and its commit waits while the upload is open (ux_stream_settle_release):
+   * giving the upload up must not take the connection out of it */
+  if (stream_Status_before_upload != -1)
+    {
+      stream_Status_before_upload = CON_STATUS_IN_TRAN;
+    }
+
+  err_code = stream_from_read_open (stream_kind, config, config_len, first_max, ux_stream_server_read_flags (flags),
+				    &handle, buffer, &nread, &reply_flags);
+  if (err_code < 0)
+    {
+      FREE_MEM (buffer);
+      /* the open may have started the transaction it failed in */
+      ux_stream_settle_release ((flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0, err_code, req_info);
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  net_buf_cp_bigint (net_buf, handle, NULL);
+  net_buf_cp_int (net_buf, nread, NULL);
+  net_buf_cp_int (net_buf, ux_stream_driver_read_flags (reply_flags), NULL);
+  if (nread > 0)
+    {
+      net_buf_cp_str (net_buf, buffer, nread);
+    }
+  FREE_MEM (buffer);
+
+  /* a value read in one call left no handle, so nothing ties the transaction it was read in */
+  if (reply_flags & STREAM_FLAG_RELEASED)
+    {
+      ux_stream_settle_release ((flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0, 0, req_info);
+    }
+
+  return 0;
+}
+
+/*
+ * ux_stream_read () - Read the next piece of a download
+ *   flags(in): CAS_STREAM_FLAG_RELEASE_AT_EOF, CAS_STREAM_FLAG_AUTO_COMMIT
+ *
+ * A handle the CAS does not hold is gone from the server too, as ux_stream_release () assumes.
+ */
+int
+ux_stream_read (INT64 handle, int max, char flags, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int err_code;
+  char *buffer;
+  int nread = 0;
+  int reply_flags = 0;
+  bool auto_commit = (flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0;
+
+  if (max <= 0)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return err_code;
+    }
+  if (!stream_from_holds_handle (handle))
+    {
+      ux_stream_refused_before_server ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_NOT_OPEN, 1, "unknown stream handle");
+      return ux_stream_error (ER_STREAM_NOT_OPEN, net_buf);
+    }
+  max = MIN (max, STREAM_READ_MAX_CHUNK);
+
+  buffer = (char *) MALLOC (max);
+  if (buffer == NULL)
+    {
+      ux_stream_refused_before_server ();
+      err_code = ERROR_INFO_SET (CAS_ER_NO_MORE_MEMORY, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return err_code;
+    }
+
+  err_code = stream_from_read (handle, buffer, max, ux_stream_server_read_flags (flags), &nread, &reply_flags);
+  if ((reply_flags & STREAM_FLAG_RELEASED) || ER_IS_ABORTED_DUE_TO_DEADLOCK (err_code))
+    {
+      ux_stream_settle_release (auto_commit, err_code, req_info);
+    }
+  if (err_code < 0)
+    {
+      FREE_MEM (buffer);
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  net_buf_cp_int (net_buf, nread, NULL);
+  net_buf_cp_int (net_buf, ux_stream_driver_read_flags (reply_flags), NULL);
+  if (nread > 0)
+    {
+      net_buf_cp_str (net_buf, buffer, nread);
+    }
+  FREE_MEM (buffer);
+
+  return 0;
+}
+
+/*
+ * ux_stream_release () - Release a download the driver holds
+ *
+ * A handle the CAS does not hold is released already, which is not an error.
+ */
+int
+ux_stream_release (INT64 handle, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int err_code = NO_ERROR;
+
+  if (stream_from_holds_handle (handle))
+    {
+      err_code = stream_from_release (handle);
+      ux_stream_settle_release (auto_commit, err_code, req_info);
+    }
+
+  if (err_code < 0)
+    {
+      return ux_stream_error (err_code, net_buf);
+    }
+
+  net_buf_cp_int (net_buf, 0, NULL);
+  return 0;
 }

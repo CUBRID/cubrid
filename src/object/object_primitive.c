@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <math.h>
 
 #include "object_primitive.h"
 
@@ -77,6 +78,12 @@ extern unsigned int db_on_server;
 #define MR_CMP(d1, d2)                                     \
      ((d1) < (d2) ? DB_LT : (d1) > (d2) ? DB_GT : DB_EQ)
 
+/* FLOAT, DOUBLE and MONETARY: a NaN equals a NaN and is above every other value. MR_CMP () finds a NaN equal to
+ * every value, an order no sort, index or GROUP BY can keep, and the C operators find it unequal to every value */
+#define MR_CMP_FLOATING(d1, d2)                            \
+     ((d1) < (d2) ? DB_LT : (d1) > (d2) ? DB_GT : (d1) == (d2) ? DB_EQ \
+      : isnan (d1) ? (isnan (d2) ? DB_EQ : DB_GT) : DB_LT)
+
 #define MR_CMP_RETURN_CODE(c)                              \
      ((c) < 0 ? DB_LT : (c) > 0 ? DB_GT : DB_EQ)
 
@@ -110,10 +117,8 @@ extern unsigned int db_on_server;
  * and oid promotion cannot be controlled there.
  *
  */
-#if defined (SERVER_MODE)
-#define PR_INHIBIT_OID_PROMOTION_DEFAULT 1
-#else
-#define PR_INHIBIT_OID_PROMOTION_DEFAULT 0
+#if !defined (SERVER_MODE)
+#define PR_INHIBIT_OID_PROMOTION_DEFAULT (0)
 #endif
 
 #define FLOAT_NUMERIC_SIZE (NUMERIC_HEADER_SIZE + DB_NUMERIC_BUF_SIZE)
@@ -128,16 +133,6 @@ extern unsigned int db_on_server;
 
 #define IS_FLOATING_PRECISION(prec) \
   ((prec) == TP_FLOATING_PRECISION_VALUE)
-
-static const int _gv_mr_float_numeric_precision_to_size[41] = {
-  0, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12, 12, 12, 12, 12,
-  12, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 20, 20, 20, 20, 20, 20, 20, 20,
-  20
-};
-
-static const int _gv_mr_fixed_numeric_bytes_to_size[17] = {
-  0, 4, 8, 8, 8, 8, 12, 12, 12, 12, 16, 16, 16, 16, 20, 20, 20
-};
 
 // *INDENT-OFF*
 pr_type::pr_type (const char * name_arg, DB_TYPE id_arg, int varp_arg, int size_arg, int disksize_arg, int align_arg,
@@ -782,7 +777,8 @@ static int mr_index_readval_midxkey (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN *
 				     char *copy_buf, int copy_buf_len);
 static DB_VALUE_COMPARE_RESULT pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN * dom2,
 							   int do_coercion, int total_order, int column,
-							   PR_MIDXKEY_ELEMENT_COMPARE element_compare);
+							   PR_MIDXKEY_ELEMENT_COMPARE element_compare,
+							   const void *element_context);
 static DB_VALUE_COMPARE_RESULT mr_index_cmpdisk_midxkey (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
 							 int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_midxkey (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
@@ -821,7 +817,6 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_numeric (void *mem1, void *mem2, 
 							int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_numeric (DB_VALUE * value1, DB_VALUE * value2, int do_coercion,
 						  int total_order, int *start_colp, int collation);
-static inline int mr_get_fixed_numeric_size (const DB_C_NUMERIC data);
 static void mr_initmem_resultset (void *mem, TP_DOMAIN * domain);
 static int mr_setmem_resultset (void *mem, TP_DOMAIN * domain, DB_VALUE * value);
 static int mr_getmem_resultset (void *mem, TP_DOMAIN * domain, DB_VALUE * value, bool copy);
@@ -888,9 +883,11 @@ static DB_VALUE_COMPARE_RESULT mr_cmpval_json (DB_VALUE * value1, DB_VALUE * val
  *    Area used for allocation of value containers that may be given out
  *    to database applications.
  */
-static AREA *Value_area = NULL;
+static CUB_THREAD_LOCAL AREA *Value_area = NULL;
 
-int pr_Inhibit_oid_promotion = PR_INHIBIT_OID_PROMOTION_DEFAULT;
+#if !defined (SERVER_MODE)
+CUB_THREAD_LOCAL int pr_Inhibit_oid_promotion = PR_INHIBIT_OID_PROMOTION_DEFAULT;
+#endif
 
 int pr_Enable_string_compression = true;
 const PR_TYPE tp_Null = {
@@ -2990,7 +2987,7 @@ mr_index_cmpdisk_float (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerc
   COPYMEM (float, &f1, mem1);
   COPYMEM (float, &f2, mem2);
 
-  return MR_CMP (f1, f2);
+  return MR_CMP_FLOATING (f1, f2);
 }
 
 static DB_VALUE_COMPARE_RESULT
@@ -3003,7 +3000,7 @@ mr_data_cmpdisk_float (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerci
   OR_GET_FLOAT (mem1, &f1);
   OR_GET_FLOAT (mem2, &f2);
 
-  return MR_CMP (f1, f2);
+  return MR_CMP_FLOATING (f1, f2);
 }
 
 static DB_VALUE_COMPARE_RESULT
@@ -3014,7 +3011,7 @@ mr_cmpval_float (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int tota
   f1 = db_get_float (value1);
   f2 = db_get_float (value2);
 
-  return MR_CMP (f1, f2);
+  return MR_CMP_FLOATING (f1, f2);
 }
 
 /*
@@ -3181,7 +3178,7 @@ mr_index_cmpdisk_double (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coer
   COPYMEM (double, &d1, mem1);
   COPYMEM (double, &d2, mem2);
 
-  return MR_CMP (d1, d2);
+  return MR_CMP_FLOATING (d1, d2);
 }
 
 static DB_VALUE_COMPARE_RESULT
@@ -3194,7 +3191,7 @@ mr_data_cmpdisk_double (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerc
   OR_GET_DOUBLE (mem1, &d1);
   OR_GET_DOUBLE (mem2, &d2);
 
-  return MR_CMP (d1, d2);
+  return MR_CMP_FLOATING (d1, d2);
 }
 
 static DB_VALUE_COMPARE_RESULT
@@ -3206,7 +3203,7 @@ mr_cmpval_double (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int tot
   d1 = db_get_double (value1);
   d2 = db_get_double (value2);
 
-  return MR_CMP (d1, d2);
+  return MR_CMP_FLOATING (d1, d2);
 }
 
 /*
@@ -4627,7 +4624,7 @@ mr_index_cmpdisk_money (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerc
   COPYMEM (double, &m1.amount, (char *) mem1 + tp_Integer.disksize);
   COPYMEM (double, &m2.amount, (char *) mem2 + tp_Integer.disksize);
 
-  return MR_CMP (m1.amount, m2.amount);
+  return MR_CMP_FLOATING (m1.amount, m2.amount);
 }
 
 static DB_VALUE_COMPARE_RESULT
@@ -4640,7 +4637,7 @@ mr_data_cmpdisk_money (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coerci
   OR_GET_MONETARY (mem1, &m1);
   OR_GET_MONETARY (mem2, &m2);
 
-  return MR_CMP (m1.amount, m2.amount);
+  return MR_CMP_FLOATING (m1.amount, m2.amount);
 }
 
 static DB_VALUE_COMPARE_RESULT
@@ -4651,7 +4648,7 @@ mr_cmpval_money (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int tota
   m1 = db_get_monetary (value1);
   m2 = db_get_monetary (value2);
 
-  return MR_CMP (m1->amount, m2->amount);
+  return MR_CMP_FLOATING (m1->amount, m2->amount);
 }
 
 /*
@@ -7674,7 +7671,8 @@ mr_index_readval_midxkey (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, in
 
 static DB_VALUE_COMPARE_RESULT
 pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN * dom2, int do_coercion,
-			    int total_order, int column, PR_MIDXKEY_ELEMENT_COMPARE element_compare)
+			    int total_order, int column, PR_MIDXKEY_ELEMENT_COMPARE element_compare,
+			    const void *element_context)
 {
   DB_VALUE_COMPARE_RESULT c = DB_UNK;
   DB_VALUE val1, val2;
@@ -7709,7 +7707,7 @@ pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN 
   if (element_compare != NULL)
     {
       /* the caller's plan for this column's two keys */
-      c = element_compare (column, &val1, &val2, do_coercion, total_order, &comparable);
+      c = element_compare (element_context, column, &val1, &val2, do_coercion, total_order, &comparable);
     }
   else
     {
@@ -7740,13 +7738,13 @@ pr_midxkey_compare (DB_MIDXKEY * mul1, DB_MIDXKEY * mul2, int do_coercion, int t
 		    int *start_colp, int *diff_column, bool * dom_is_desc, int *result_size)
 {
   return pr_midxkey_compare_resolved (mul1, mul2, do_coercion, total_order, num_index_term, start_colp, diff_column,
-				      dom_is_desc, result_size, NULL);
+				      dom_is_desc, result_size, NULL, NULL);
 }
 
 DB_VALUE_COMPARE_RESULT
 pr_midxkey_compare_resolved (DB_MIDXKEY * mul1, DB_MIDXKEY * mul2, int do_coercion, int total_order,
 			     int num_index_term, int *start_colp, int *diff_column, bool * dom_is_desc,
-			     int *result_size, PR_MIDXKEY_ELEMENT_COMPARE element_compare)
+			     int *result_size, PR_MIDXKEY_ELEMENT_COMPARE element_compare, const void *element_context)
 {
   DB_VALUE_COMPARE_RESULT c = DB_UNK;
   int i;
@@ -7924,7 +7922,8 @@ pr_midxkey_compare_resolved (DB_MIDXKEY * mul1, DB_MIDXKEY * mul2, int do_coerci
 		  /* coercion and comparison
 		   * val1 and val2 have different domain
 		   */
-		  c = pr_midxkey_compare_element (mem1, mem2, dom1, dom2, do_coercion, total_order, i, element_compare);
+		  c = pr_midxkey_compare_element (mem1, mem2, dom1, dom2, do_coercion, total_order, i, element_compare,
+						  element_context);
 		}
 
 	      if (c == DB_EQ)
@@ -8368,11 +8367,11 @@ mr_setmem_numeric (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
     {
       DB_C_NUMERIC num, src_num;
       DB_C_NUMERIC data_dest;
-      int precision, scale, byte_size;
+      int precision, scale, digits, byte_size;
       bool is_float_numeric = false;
 
       src_num = db_get_numeric (value);
-      db_get_numeric_precision_and_scale (value, &precision, &scale, &is_float_numeric);
+      db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, &is_float_numeric);
 
       /* this should have been handled by now */
       if (src_num == NULL || (is_float_numeric == false && (precision != domain->precision || scale != domain->scale)))
@@ -8385,17 +8384,13 @@ mr_setmem_numeric (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 	  unsigned char header[NUMERIC_HEADER_SIZE];
 	  bool is_value_negative = DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (value);
 
-	  if (is_float_numeric)
-	    {
-	      assert (precision >= 0 && precision <= DB_MAX_NUMERIC_PRECISION);
-	      byte_size = _gv_mr_float_numeric_precision_to_size[precision];
-	    }
-	  else
-	    {
-	      byte_size = _gv_mr_fixed_numeric_bytes_to_size[mr_get_fixed_numeric_size (src_num)];
-	    }
+	  assert (digits >= 0 && digits <= DB_MAX_NUMERIC_PRECISION);
+	  byte_size = numeric_repr_disk_size_by_precision (digits);
 
 	  assert ((byte_size & NUMERIC_VALUE_SIGN_BIT_MASK) == 0);
+
+	  /* the header stores the digits of the value, not its type */
+	  precision = digits;
 
 	  header[0] = byte_size | (is_value_negative ? NUMERIC_VALUE_SIGN_BIT_MASK : 0x00);
 	  if (scale < 0)
@@ -8425,10 +8420,9 @@ mr_setmem_numeric (void *memptr, TP_DOMAIN * domain, DB_VALUE * value)
 	      num = (DB_C_NUMERIC) new_;
 	      memcpy (num, header, NUMERIC_HEADER_SIZE);
 
-	      byte_size -= NUMERIC_HEADER_SIZE;
 	      data_dest = num + NUMERIC_HEADER_SIZE;
 
-	      memcpy (data_dest, src_num + (DB_NUMERIC_BUF_SIZE - byte_size), byte_size);
+	      numeric_repr_write_disk (data_dest, src_num, byte_size);
 
 	      *mem = new_;
 	    }
@@ -8475,7 +8469,17 @@ mr_getmem_numeric (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy
 
       num = (DB_C_NUMERIC) ((char *) cur + NUMERIC_HEADER_SIZE);
 
-      error = db_make_numeric (value, num, precision, scale, byte_size, is_value_negative, is_float_numeric);
+      if (is_float_numeric)
+	{
+	  error = db_make_numeric (value, num, precision, scale, byte_size, is_value_negative, precision, true);
+	}
+      else
+	{
+	  /* the declared type comes from the domain, the digits from the header */
+	  assert (precision <= domain->precision && scale == domain->scale);
+	  error =
+	    db_make_numeric (value, num, domain->precision, scale, byte_size, is_value_negative, precision, false);
+	}
       value->need_clear = false;
     }
 
@@ -8634,10 +8638,10 @@ mr_setval_numeric (DB_VALUE * dest, const DB_VALUE * src, bool copy)
   else
     {
       DB_C_NUMERIC src_numeric;
-      int precision, scale;
+      int precision, scale, digits;
       bool is_float_numeric = false;
 
-      db_get_numeric_precision_and_scale (src, &precision, &scale, &is_float_numeric);
+      db_get_numeric_precision_and_scale (src, &precision, &scale, &digits, &is_float_numeric);
 
       src_numeric = (DB_C_NUMERIC) db_get_numeric (src);
 
@@ -8654,7 +8658,7 @@ mr_setval_numeric (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	   */
 	  error =
 	    db_make_numeric (dest, src_numeric, precision, scale, DB_NUMERIC_BUF_SIZE,
-			     DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (src), is_float_numeric);
+			     DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (src), digits, is_float_numeric);
 	}
     }
   return error;
@@ -8673,24 +8677,12 @@ mr_data_lengthval_numeric (DB_VALUE * value, int disk)
 
   if (value != NULL)
     {
-      int precision;
-      bool is_float_numeric = false;
+      int digits = 0;
 
       /* better have a non-NULL value by the time writeval is called ! */
-      precision = db_get_numeric_precision (value, &is_float_numeric);
-      if (is_float_numeric)
-	{
-	  assert (precision >= 0 && precision <= DB_MAX_NUMERIC_PRECISION);
-	  len = _gv_mr_float_numeric_precision_to_size[precision];
-	}
-      else
-	{
-	  DB_C_NUMERIC numeric = db_get_numeric (value);
-	  if (numeric != NULL)
-	    {
-	      len = _gv_mr_fixed_numeric_bytes_to_size[mr_get_fixed_numeric_size (numeric)];
-	    }
-	}
+      (void) db_get_numeric_precision (value, &digits, NULL);
+      assert (digits >= 0 && digits <= DB_MAX_NUMERIC_PRECISION);
+      len = numeric_repr_disk_size_by_precision (digits);
     }
   return len;
 }
@@ -8709,24 +8701,19 @@ mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
   if (value != NULL)
     {
       DB_C_NUMERIC numeric;
-      int precision, scale, disk_size;
-      bool is_float_numeric = false;
+      int precision, scale, digits, disk_size;
 
       numeric = db_get_numeric (value);
       if (numeric != NULL)
 	{
-	  db_get_numeric_precision_and_scale (value, &precision, &scale, &is_float_numeric);
+	  db_get_numeric_precision_and_scale (value, &precision, &scale, &digits, NULL);
 	  unsigned char header[NUMERIC_HEADER_SIZE];
 
-	  if (is_float_numeric)
-	    {
-	      disk_size = _gv_mr_float_numeric_precision_to_size[precision];
-	    }
-	  else
-	    {
-	      disk_size = _gv_mr_fixed_numeric_bytes_to_size[mr_get_fixed_numeric_size (numeric)];
-	    }
+	  disk_size = numeric_repr_disk_size_by_precision (digits);
 	  assert ((disk_size & NUMERIC_VALUE_SIGN_BIT_MASK) == 0);
+
+	  /* the header stores the digits of the value, not its type */
+	  precision = digits;
 
 	  header[0] = disk_size | (DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (value) ? NUMERIC_VALUE_SIGN_BIT_MASK : 0x00);
 	  if (scale < 0)
@@ -8740,10 +8727,11 @@ mr_data_writeval_numeric (OR_BUF * buf, DB_VALUE * value)
 	      header[2] = scale;
 	    }
 
-	  or_put_data (buf, (char *) header, NUMERIC_HEADER_SIZE);
-	  disk_size -= NUMERIC_HEADER_SIZE;
+	  unsigned char digits[DB_NUMERIC_BUF_SIZE];
 
-	  rc = or_put_data (buf, (char *) numeric + (DB_NUMERIC_BUF_SIZE - disk_size), disk_size);
+	  or_put_data (buf, (char *) header, NUMERIC_HEADER_SIZE);
+	  numeric_repr_write_disk (digits, numeric, disk_size);
+	  rc = or_put_data (buf, (char *) digits, disk_size - NUMERIC_HEADER_SIZE);
 	}
     }
   return rc;
@@ -8788,9 +8776,22 @@ mr_data_readval_numeric (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int
 	  rc = or_advance (buf, size);
 	}
     }
-  else if (size == 0 || (domain->type->id == DB_TYPE_NUMERIC && domain->precision == 0))
+  else if (size == 0)
     {
-      /* its NULL */
+      /* its NULL. Make the value NULL as the other types do, or a value reused for each row keeps the last one. A
+       * variable domain has no precision, so it takes the default one */
+      if (domain->type->id == DB_TYPE_NUMERIC && domain->precision > 0)
+	{
+	  rc = db_value_domain_init (value, DB_TYPE_NUMERIC, domain->precision, domain->scale);
+	}
+      else
+	{
+	  rc = db_value_domain_init (value, DB_TYPE_NUMERIC, DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE);
+	}
+    }
+  else if (domain->type->id == DB_TYPE_NUMERIC && domain->precision == 0)
+    {
+      /* numeric(0,0) of an old view or CAST reads as NULL */
       rc = or_advance (buf, 0);
     }
   else
@@ -8825,7 +8826,16 @@ mr_data_readval_numeric (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int
 
       num = (DB_C_NUMERIC) (buf->ptr + NUMERIC_HEADER_SIZE);
 
-      rc = db_make_numeric (value, num, precision, scale, size, is_value_negative, is_float_numeric);
+      if (is_float_numeric)
+	{
+	  rc = db_make_numeric (value, num, precision, scale, size, is_value_negative, precision, true);
+	}
+      else
+	{
+	  /* the declared type comes from the domain, the digits from the header */
+	  assert (precision <= domain->precision && scale == domain->scale);
+	  rc = db_make_numeric (value, num, domain->precision, scale, size, is_value_negative, precision, false);
+	}
 
       value->need_clear = false;
       or_advance (buf, size);
@@ -8853,15 +8863,16 @@ mr_data_cmpdisk_numeric (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coer
 
   assert (domain != NULL);
 
+  /* the disk header holds the digits and scale of each key, so compare them as float values */
   or_init (&buf, (char *) mem1, 0);
-  rc = mr_data_readval_numeric (&buf, &value1, domain, -1, 0, NULL, 0);
+  rc = mr_data_readval_numeric (&buf, &value1, &tp_Numeric_domain, -1, 0, NULL, 0);
   if (rc != NO_ERROR)
     {
       return DB_UNK;
     }
 
   or_init (&buf, (char *) mem2, 0);
-  rc = mr_data_readval_numeric (&buf, &value2, domain, -1, 0, NULL, 0);
+  rc = mr_data_readval_numeric (&buf, &value2, &tp_Numeric_domain, -1, 0, NULL, 0);
   if (rc != NO_ERROR)
     {
       return DB_UNK;
@@ -8907,68 +8918,6 @@ mr_cmpval_numeric (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int to
     }
 
   return c;
-}
-
-/*
- * mr_get_fixed_numeric_size - calculate the byte size of a fixed numeric value.
- *
- * return: the required number of bytes (1 ~ 16).
- * data(in): pointer to the fixed numeric data buffer.
- *
- * Note: 
- *   the maximum precision of a fixed numeric is 38, which fits within 16 bytes.
- *
- *   except for the sign byte (data[0]), the remaining 16 bytes of DB_NUMERIC_BUF_SIZE(17) 
- *   can be evaluated efficiently by casting them into two 64-bit integers (uint64_t).
- *
- *   this allows O(1) performance by using __builtin_ctzll or __builtin_clzll to quickly locate 
- *   the MSB or LSB without a traditional byte-by-byte loop.
- */
-static inline int
-mr_get_fixed_numeric_size (const DB_C_NUMERIC data)
-{
-  uint64_t word_buf[2] = { 0 };
-
-  /*
-   * 'data' points to a 17-byte numeric value stored in big-endian byte order.
-   * memcpy() copies the raw bytes as-is (no endianness conversion).
-   */
-  memcpy (word_buf, data + 1, sizeof (word_buf));
-
-  /*
-   * When the copied bytes are interpreted as uint64_t, the result depends on
-   * the host endianness:
-   *
-   * - On little-endian systems, the byte significance within each 64-bit word
-   *   is effectively reversed. 
-   *   Therefore, counting leading zeros (CLZ) in the original big-endian
-   *   representation is equivalent to counting trailing zeros (CTZ) here.
-   *
-   * - On big-endian systems, the byte order is preserved, so CLZ can be used
-   *   directly.
-   *
-   * This avoids the need for an explicit byte swap (bswap).
-   */
-  if (word_buf[0] != 0)
-    {
-#if OR_BYTE_ORDER == OR_LITTLE_ENDIAN
-      return 16 - (NUMERIC_CTZ64 (word_buf[0]) >> 3);
-#else
-      return 16 - (NUMERIC_CLZ64 (word_buf[0]) >> 3);
-#endif
-    }
-  else if (word_buf[1] != 0)
-    {
-#if OR_BYTE_ORDER == OR_LITTLE_ENDIAN
-      return 8 - (NUMERIC_CTZ64 (word_buf[1]) >> 3);
-#else
-      return 8 - (NUMERIC_CLZ64 (word_buf[1]) >> 3);
-#endif
-    }
-  else
-    {
-      return 1;			// value = 0
-    }
 }
 
 /*
@@ -9024,11 +8973,12 @@ pr_type_name (DB_TYPE id)
  *    return: non-zero if this is a variable width type
  *    id(in): type id
  * Note:
- *    With the advent of parameterized types like CHAR(n), NUMERIC(p,s) etc.
- *    this doesn't mean that all values of this type will be the same size,
- *    it means that for any particular attribute of a class, they will all be
- *    the same size and the value will be stored in the "fixed" region of the
- *    disk representation.
+ *    A variable width value is stored in the "variable" region of the disk
+ *    representation.  Parameterized types such as CHAR(n) (CBRD-26663) and
+ *    NUMERIC(p,s) (CBRD-26006), which used to be fixed width, are now stored
+ *    as variable width.  For the remaining fixed width types (e.g. BIT(n)),
+ *    all values of any particular attribute of a class have the same size
+ *    and are stored in the "fixed" region.
  */
 int
 pr_is_variable_type (DB_TYPE id)

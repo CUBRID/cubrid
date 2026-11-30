@@ -36,9 +36,9 @@
 
 namespace parallel_query_execute
 {
-  task::task (THREAD_ENTRY *parent_thread_p, queue *job_execution_queue_p, err_messages_with_lock *error_messages_p,
-	      interrupt *interrupt_p, worker_manager *worker_manager_p)
-    :m_args (parent_thread_p, job_execution_queue_p, error_messages_p, interrupt_p, worker_manager_p)
+  task::task (THREAD_ENTRY *parent_thread_p, queue *job_execution_queue_p, wake_event *wake_event_p,
+	      err_messages_with_lock *error_messages_p, interrupt *interrupt_p, worker_manager *worker_manager_p)
+    :m_args (parent_thread_p, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p, worker_manager_p)
   {
   }
   task::~task()
@@ -47,16 +47,27 @@ namespace parallel_query_execute
   }
   void task::execute (cubthread::entry &thread_ref)
   {
-    int err_code;
     init (thread_ref);
-    while (true)
+    /* run queued jobs; with none queued, sleep on the statement's wake event (the same wait as run_jobs ()) until
+     * a push, or until the root's run_jobs () ended or a job raised the interrupt */
+    while (!is_ended())
       {
-	job job = get_job();
-	if (m_local.m_pop_job_ended)
+	job j;
+	if (m_args.m_job_execution_queue_p->try_pop (j))
+	  {
+	    (void) execute_job (thread_ref, j);
+	    continue;
+	  }
+	std::uint64_t seen_epoch = m_args.m_wake_event_p->get_epoch();
+	if (is_ended())
 	  {
 	    break;
 	  }
-	err_code = execute_job (thread_ref, job);
+	if (!m_args.m_job_execution_queue_p->is_empty())
+	  {
+	    continue;
+	  }
+	m_args.m_wake_event_p->wait (seen_epoch);
       }
     end (thread_ref);
   }
@@ -68,11 +79,10 @@ namespace parallel_query_execute
   void task::init (cubthread::entry &thread_ref)
   {
   }
-  job task::get_job()
+  bool task::is_ended() const
   {
-    job j;
-    m_local.m_pop_job_ended = !m_args.m_job_execution_queue_p->pop (j, *m_args.m_interrupt_p);
-    return j;
+    return m_args.m_wake_event_p->is_workers_stopped()
+	   || m_args.m_interrupt_p->get_code() != parallel_query::interrupt::interrupt_code::NO_INTERRUPT;
   }
 
   int task::execute_job (cubthread::entry &thread_ref, job &job)
@@ -123,7 +133,7 @@ namespace parallel_query_execute
     cur_thread_p->trace_plan_detail = parent_thread_p->trace_plan_detail;
     cur_thread_p->m_px_orig_thread_entry = parent_thread_p;
     is_on_root_thread = cur_thread_p == parent_thread_p;
-    new_xasl_state = qexec_deep_copy_xasl_state (cur_thread_p, xasl_state, false);
+    new_xasl_state = qexec_deep_copy_xasl_state (cur_thread_p, xasl_state);
     if (new_xasl_state == nullptr && er_errid () == NO_ERROR)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (XASL_STATE));
@@ -144,6 +154,16 @@ namespace parallel_query_execute
     /* a state copy that failed (no memory) fails the job as an execution error does */
     err_code = new_xasl_state == nullptr ? ER_OUT_OF_VIRTUAL_MEMORY
 	       : qexec_execute_mainblock (cur_thread_p, xasl, new_xasl_state, NULL);
+
+    if (err_code == NO_ERROR && xasl->list_id && xasl->list_id->type_list.type_cnt > 0)
+      {
+	err_code = qfile_copy_list_id (&list_id, xasl->list_id, true, QFILE_MOVE_DEPENDENT);
+	if (err_code == NO_ERROR)
+	  {
+	    is_list_id_exists = true;
+	    qfile_clear_list_id (xasl->list_id);
+	  }
+      }
 
     /* check error */
     if (err_code != NO_ERROR)
@@ -197,12 +217,6 @@ namespace parallel_query_execute
 	logtb_set_tran_index_interrupt (cur_thread_p, cur_thread_p->tran_index, true);
       }
     /* clear contextual data */
-    if (xasl->list_id && xasl->list_id->type_list.type_cnt > 0)
-      {
-	qfile_copy_list_id (&list_id, xasl->list_id, true, QFILE_MOVE_DEPENDENT);
-	is_list_id_exists = true;
-	qfile_clear_list_id (xasl->list_id);
-      }
 #if !defined(NDEBUG)
     er_log_debug (ARG_FILE_LINE, "thread %8ld clears xasl : %p",
 		  syscall (SYS_gettid), xasl);
@@ -210,8 +224,8 @@ namespace parallel_query_execute
     (void) qexec_clear_xasl_for_parallel_aptr (cur_thread_p, xasl, true);
     if (is_list_id_exists)
       {
-	qfile_copy_list_id (xasl->list_id,&list_id, true, QFILE_MOVE_DEPENDENT);
-	qfile_clear_list_id (&list_id);
+	/* Transfer the saved descriptor back without allocating after error handling. */
+	*xasl->list_id = list_id;
       }
     /* restore original values */
     if (collect_stats)

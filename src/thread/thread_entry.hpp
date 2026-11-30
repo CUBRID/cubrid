@@ -28,16 +28,21 @@
 #endif // not SERVER_MODE and not SA_MODE
 
 #include "error_context.hpp"
+#include "lock_deferred_wake.hpp"
 #include "lockfree_transaction_def.hpp"
+#include "log_lsa.hpp"      // for LOG_LSA (oos_published_ref)
 #include "porting.h"        // for pthread_mutex_t, drand48_data
 #include "system.h"         // for UINTPTR, INT64, HL_HEAPID
 
 #include <memory>
 #include <atomic>
+#include <cstdint>
 #include <thread>
 
 #include <cassert>
 
+#include <vector>
+#include "oid.h"
 // forward definitions
 
 // from concurrency_slot.hpp
@@ -55,12 +60,16 @@ struct fi_test_item;
 class log_system_tdes;
 // from log_compress.h
 struct log_zip;
+// from transaction_exec_token.hpp
+class tx_exec_token;
 // from vacuum.h
 struct vacuum_worker;
 // from xasl_unpack_info.hpp
 struct xasl_unpack_info;
 // from page_buffer.h
 struct pgbuf_holder_anchor;
+
+struct serial_repl_apply;
 
 // forward resource trackers
 namespace cubbase
@@ -124,6 +133,17 @@ struct event_stat
 
   /* log flush thread wait time */
   int trace_log_flush_time;
+};
+
+/* What OOS value reads (oos_read, oos_read_many) cost: their page fixes, the reads those fixes made and the time
+ * spent in them.  A thread counts its own while it traces; a scan's trace takes the difference across its own
+ * window, so a scan's figures are a part of its fetch, ioread and time. */
+typedef struct oos_read_stats OOS_READ_STATS;
+struct oos_read_stats
+{
+  struct timeval elapsed;
+  UINT64 fetches;
+  UINT64 ioreads;
 };
 
 typedef std::thread::id thread_id_t;
@@ -275,6 +295,7 @@ namespace cubthread
       INT64 lockwait_stime;		/* time in milliseconds */
       int lockwait_msecs;		/* time in milliseconds */
       int lockwait_state;
+      lk_thread_deferred_wake deferred_wake;
       void *query_entry;
       entry *tran_next_wait;
       entry *worker_thrd_list;	/* worker thread on job queue */
@@ -288,6 +309,7 @@ namespace cubthread
       bool no_logging;
 
       int net_request_index;	/* request index of net server functions */
+      tx_exec_token *exec_token;	/* the execution token this request took (logtb_exec_begin ()) */
 
       struct vacuum_worker *vacuum_worker;	/* Vacuum worker info */
 
@@ -299,6 +321,7 @@ namespace cubthread
       int trace_format;
       bool on_trace;
       bool clear_trace;
+      OOS_READ_STATS oos_read_stats;	/* only while on_trace; never reset, read as differences */
       bool trace_plan_detail;	/* XASL_TRACE_PLAN_DETAIL: the trace shows the compiled expression programs */
 
       /* for lock free structures */
@@ -307,6 +330,8 @@ namespace cubthread
       /* for supplemental log */
       bool no_supplemental_log;
       bool trigger_involved;
+      bool serial_restart;	/* the object being forced restarts a serial; see LC_FLAG_SERIAL_RESTART */
+      struct serial_repl_apply *serial_repl_apply;	/* the log applier's _db_serial row image being forced, or NULL */
       bool is_cdc_daemon;
 
       /* support multi-process unloaddb
@@ -332,6 +357,25 @@ namespace cubthread
       UINT64 *m_px_stats;
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
+
+      bool m_skip_end_resource_tracks_in_recycle;
+
+      /* OOS value chains published by the current logical heap-record insert, in insert order: head
+       * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's
+       * stub fixup rewrites both fields of each OOS inline stub from these pairs, so the slave's
+       * stubs carry the stamps the slave itself issued and never depend on reading OOS storage. A
+       * NULL OID with a NULL stamp is the multi-chunk replication boundary marker. A reused entry names
+       * no chain: an UPDATE reused that column's stub, and the replica takes the stub of its own previous
+       * version (CBRD-27230). The layout mirrors oos_chain_ref (oos_file.hpp) but is kept separate so
+       * this header does not depend on storage headers. */
+      struct oos_published_ref
+      {
+	OID oid;
+	LOG_LSA identity_stamp;
+	bool reused = false;
+      };
+      std::vector<oos_published_ref> oos_oids;
+
 
       bool m_is_private_lru_enabled;
       struct pgbuf_holder_anchor *m_holder_anchor;
@@ -403,6 +447,12 @@ namespace cubthread
       void stop_waiting ();
 #endif
 
+      // the clock of the current suspension, shown by SHOW THREADS as Wait_elapsed_msecs. the owner thread starts
+      // it when it enters a wait and stops it before it resumes; other threads only read it.
+      void start_wait_clock (void);
+      void stop_wait_clock (void);
+      std::int64_t get_wait_elapsed_msecs (void) const;	// -1 when no wait clock is running
+
     private:
       void clear_resources (void);
 
@@ -421,6 +471,8 @@ namespace cubthread
       log_system_tdes *m_systdes;
 
       lockfree::tran::index m_lf_tran_index;
+
+      std::atomic<std::int64_t> m_wait_start_nsecs;	// steady clock time the current wait started, 0 if none
   };
 
 } // namespace cubthread
@@ -547,6 +599,13 @@ thread_get_main_thread (cubthread::entry *thread_p)
   return thread_p;
 }
 
+/* a parallel query pool thread running a task for another thread; a leader marks itself, which is not one */
+inline bool
+thread_is_px_worker (const cubthread::entry *thread_p)
+{
+  return thread_p->m_px_orig_thread_entry != nullptr && thread_p->m_px_orig_thread_entry != thread_p;
+}
+
 inline void
 thread_lock_entry (cubthread::entry *thread_p)
 {
@@ -568,6 +627,8 @@ void thread_check_suspend_reason_and_wakeup (cubthread::entry *thread_p, thread_
 void thread_wakeup_already_had_mutex (cubthread::entry *p, thread_resume_suspend_status resume_reason);
 int thread_suspend_with_other_mutex (cubthread::entry *p, pthread_mutex_t *mutexp, int timeout, struct timespec *to,
 				     thread_resume_suspend_status suspended_reason);
+void thread_slot_wait_begin (cubthread::entry *p, cubthread::entry::status &status, void *&holder);
+void thread_slot_wait_end (cubthread::entry *p, cubthread::entry::status status, void *holder);
 
 const char *thread_type_to_string (thread_type type);
 const char *thread_status_to_string (cubthread::entry::status status);

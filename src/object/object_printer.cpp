@@ -512,6 +512,25 @@ void object_printer::describe_attribute (const struct db_object &cls, const sm_a
       m_buf (" INVISIBLE");
     }
 
+  switch (attribute.flags & SM_ATTFLAG_OOS_STORAGE_MASK)
+    {
+    case SM_ATTFLAG_OOS_PREFER_INLINE:
+      m_buf (" STORAGE PREFER_INLINE");
+      break;
+
+    case SM_ATTFLAG_OOS_FORCE_OUTLINE:
+      m_buf (" STORAGE FORCE_OUTLINE");
+      break;
+
+    case SM_ATTFLAG_OOS_FORCE_INLINE:
+      m_buf (" STORAGE FORCE_INLINE");
+      break;
+
+    default:
+      assert ((attribute.flags & SM_ATTFLAG_OOS_STORAGE_MASK) == 0);
+      break;
+    }
+
   if (attribute.header.name_space == ID_SHARED_ATTRIBUTE)
     {
       m_buf (" SHARED ");
@@ -533,22 +552,27 @@ void object_printer::describe_attribute (const struct db_object &cls, const sm_a
 	      DB_VALUE min_val, inc_val;
 	      char buff[DB_MAX_FIXED_NUMERIC_PRECISION * 2 + 4];
 	      int offset;
+	      int save;
 
 	      assert (attribute.auto_increment != NULL);
 
 	      db_make_null (&min_val);
 	      db_make_null (&inc_val);
 
+	      AU_SAVE_AND_DISABLE (save);
 	      if (db_get (attribute.auto_increment, "min_val", &min_val) != NO_ERROR)
 		{
+		  AU_RESTORE (save);
 		  return;
 		}
 
 	      if (db_get (attribute.auto_increment, "increment_val", &inc_val) != NO_ERROR)
 		{
+		  AU_RESTORE (save);
 		  pr_clear_value (&min_val);
 		  return;
 		}
+	      AU_RESTORE (save);
 
 	      offset = snprintf (buff, DB_MAX_FIXED_NUMERIC_PRECISION + 3, "(%s, ",
 				 numeric_db_value_print (&min_val, str_buf));
