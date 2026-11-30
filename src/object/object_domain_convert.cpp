@@ -7542,54 +7542,54 @@ tp_value_convert_collection (const DB_VALUE *src, DB_VALUE *target, const TP_DOM
  *       string, date/time, number or ENUM; only a string or an ENUM to a string; a BLOB/CLOB/BFILE/CFILE
  *       never. 'A' is then ASSIGN only.
  *
- *                            NIFDVOSMSETTDMVSPESVODNBVCNVRMTBDBCBCETTDDJ
- *                            UNLOABEUELIIAOAUORHOIBUIAHCAEIAIAFFLLNIIAAS
- *                            LTOURJTLQOMMTNRBIROBD_MTRAHRSDBGTIIOOUMMTTO
+ *                            NIFDVOSMSETTDMVSPESVODNBVCNVRMTBDBCETTDDJBC
+ *                            UNLOABEUELIIAOAUORHOIBUIAHCAEIAIALLNIIAASFF
+ *                            LTOURJTLQOMMTNRBIROBD_MTRAHRSDBGTOOUMMTTOII
  *                                      111111111122222222223333333333444
  *                            0123456789012345678901234567890123456789012   src ->
  *  NULL                 0  =..........................................
- *  INTEGER              1  .=ccc........c....c...c..c.....c.....o....o
- *  FLOAT                2  .c=cc........c....c...c..c.....c.....o....o
- *  DOUBLE               3  .cc=c........c....c...c..c.....c.....o....o
- *  VARCHAR              4  .OOOo.....OOOO....O...OOOo.....OO.A.AoOOOOO
+ *  INTEGER              1  .=ccc........c....c...c..c.....c...o....o..
+ *  FLOAT                2  .c=cc........c....c...c..c.....c...o....o..
+ *  DOUBLE               3  .cc=c........c....c...c..c.....c...o....o..
+ *  VARCHAR              4  .OOOo.....OOOO....O...OOOo.....OO.AoOOOOO.A
  *  OBJECT               5  .....o..........o..oo......................
  *  SET                  6  ......ooo..................................
  *  MULTISET             7  ......ooo..................................
  *  SEQUENCE             8  ......ooo..................................
  *  ELO                  9  .........=.................................
- *  TIME                10  .aaac.....=a.a....a......c.....aa....aaaaao
- *  TIMESTAMP           11  .aaac......=ca....a...a..c.....ac....acccco
- *  DATE                12  ....c......c=............c......c....acccco
- *  MONETARY            13  .cccc........=....c...c..c.....c.....o....o
+ *  TIME                10  .aaac.....=a.a....a......c.....aa..aaaaao..
+ *  TIMESTAMP           11  .aaac......=ca....a...a..c.....ac..acccco..
+ *  DATE                12  ....c......c=............c......c..acccco..
+ *  MONETARY            13  .cccc........=....c...c..c.....c...o....o..
  *  VARIABLE            14  ...........................................
  *  SUB                 15  ...........................................
  *  POINTER             16  ................=..........................
  *  ERROR               17  .................=.........................
- *  SHORT               18  .cccc........c....=...c..c.....c.....o....o
+ *  SHORT               18  .cccc........c....=...c..c.....c...o....o..
  *  VOBJ                19  .....o.............oo......................
  *  OID                 20  ....................o......................
  *  DB_VALUE            21  ...........................................
- *  NUMERIC             22  .cccc........c....c...c..c.....c.....o....o
- *  BIT                 23  ....O..................ooO.......A.A.o....o
- *  VARBIT              24  ....O..................ooO.......A.A.o....o
- *  CHAR                25  .OOOo.....OOOO....O...OOOo.....OO.A.AoOOOOO
+ *  NUMERIC             22  .cccc........c....c...c..c.....c...o....o..
+ *  BIT                 23  ....O..................ooO.......A.o....oA.
+ *  VARBIT              24  ....O..................ooO.......A.o....oA.
+ *  CHAR                25  .OOOo.....OOOO....O...OOOo.....OO.AoOOOOO.A
  *  NCHAR_DEPRECATED    26  ...........................................
  *  VARNCHAR_DEPRECATED 27  ...........................................
  *  RESULTSET           28  ............................=..............
  *  MIDXKEY             29  ...........................................
  *  TABLE               30  ...........................................
- *  BIGINT              31  .cccc........c....c...c..c.....=.....o....o
- *  DATETIME            32  ....c......cc............c......=....acccco
- *  BFILE               33  ....A..................AAA.......=...A....O
- *  CFILE               34  ....A....................A........=..A....O
- *  BLOB                35  ....A..................AAA.........=.A....O
- *  CLOB                36  ....A....................A..........=A....O
- *  ENUMERATION         37  .oooo.....oooo....o...oooo.....ooAAAAoooooo
- *  TIMESTAMPTZ         38  .aaac......cca....a...a..c.....ac....a=ccco
- *  TIMESTAMPLTZ        39  .aaac......cca....a...a..c.....ac....ac=cco
- *  DATETIMETZ          40  ....c......cc............c......c....acc=co
- *  DATETIMELTZ         41  ....c......cc............c......c....accc=o
- *  JSON                42  .oooO.............o...o..O.....o..........o
+ *  BIGINT              31  .cccc........c....c...c..c.....=...o....o..
+ *  DATETIME            32  ....c......cc............c......=..acccco..
+ *  BLOB                33  ....A..................AAA.......=.A....O..
+ *  CLOB                34  ....A....................A........=A....O..
+ *  ENUMERATION         35  .oooo.....oooo....o...oooo.....ooAAooooooAA
+ *  TIMESTAMPTZ         36  .aaac......cca....a...a..c.....ac..a=ccco..
+ *  TIMESTAMPLTZ        37  .aaac......cca....a...a..c.....ac..ac=cco..
+ *  DATETIMETZ          38  ....c......cc............c......c..acc=co..
+ *  DATETIMELTZ         39  ....c......cc............c......c..accc=o..
+ *  JSON                40  .oooO.............o...o..O.....o........o..
+ *  BFILE               41  ....A..................AAA.........A....O=.
+ *  CFILE               42  ....A....................A.........A....O.=
  *
  *  127 o, 115 c, 69 a (74 cells upper case), 23 =, 1515 '.'. JSON is one column but several inside:
  *  tp_value_convert_json_scalar_to_<dst> accepts some scalar kinds only (a DATE takes DB_JSON_STRING alone); a kind not
