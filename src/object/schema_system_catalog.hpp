@@ -44,6 +44,7 @@ int catcls_add_collations (struct db_object *class_mop);
 
 #if defined (SA_MODE)
 int sm_mark_system_classes (void);
+int sm_drop_stale_system_vclasses (void);
 #endif
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_HPP_ */

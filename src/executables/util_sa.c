@@ -5541,6 +5541,9 @@ upgradedb_drop_catalog_class_representations (void)
  * upgradedb_rebuild_catalog () - recompile catalog classes (skipped at boot via
  *     boot_set_skip_check_ct_classes) and flush metadata to disk
  *   return: error code
+ *
+ *   Note: the system vclasses the running binary no longer defines are dropped
+ *   after the catalog is written, so that the drop also deletes their catalog rows.
  */
 static int
 upgradedb_rebuild_catalog (void)
@@ -5550,7 +5553,8 @@ upgradedb_rebuild_catalog (void)
   if (sm_mark_system_classes () != NO_ERROR
       || catcls_compile_catalog_classes (NULL) != NO_ERROR
       || sm_force_write_all_classes () != NO_ERROR
-      || au_force_write_new_auth () != NO_ERROR || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
+      || au_force_write_new_auth () != NO_ERROR || sm_drop_stale_system_vclasses () != NO_ERROR
+      || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
     {
       ASSERT_ERROR_AND_SET (error);
       return error;
