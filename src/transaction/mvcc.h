@@ -278,8 +278,8 @@ typedef enum mvcc_satisfies_vacuum_result MVCC_SATISFIES_VACUUM_RESULT;
 #define LOG_IS_ES_NOTIFY_VACUUM(rcvindex) \
   ((rcvindex) == RVES_NOTIFY_VACUUM || (rcvindex) == RVES_NOTIFY_VACUUM_COMMITTED)
 
-/* Is log record a notification appended by a commit postpone, under the MVCCID of a transaction that has already
- * completed (log_append_mvcc_undo_data_with_mvccid) */
+/* Is log record a notification appended by a commit postpone under the MVCCID of its transaction, which may already
+ * have completed (log_append_mvcc_undo_data_with_mvccid) */
 #define LOG_IS_EXPLICIT_MVCCID_NOTIFY(rcvindex) \
   ((rcvindex) == RVOOS_NOTIFY_VACUUM || (rcvindex) == RVES_NOTIFY_VACUUM_COMMITTED)
 

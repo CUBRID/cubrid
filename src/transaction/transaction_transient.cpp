@@ -383,12 +383,50 @@ lob_locator_free (lob_locator_entry *&entry)
 static void
 tx_lob_delete_committed_file (cubthread::entry *thread_p, const char *locator)
 {
-  /* A transaction that is not active (the commit of a two-phase commit) runs the postpone at once; the notification
-   * then follows the decision already on disk. */
+  /* A transaction that is not active runs the postpone at once. Here that is only the coordinator of a two-phase
+   * commit, whose commit decision is already on disk; a participant logged its postpones before it prepared
+   * (tx_lob_locator_prepare). */
   if (vacuum_log_es_delete_postpone (thread_p, locator) != NO_ERROR)
     {
       /* Keep the file: a leak, never a row pointing to a deleted file. */
       er_clear ();
+    }
+}
+
+/*
+ * tx_lob_locator_prepare () - log, before a participant of a two-phase commit prepares, the delete of the files that
+ *                             it deleted and an earlier transaction committed
+ *
+ *   thread_p(in):
+ *   tdes(in): the transaction, still active
+ *
+ * A prepared transaction is not active, so a postpone it logs at commit runs at once, before its commit record; a
+ * crash then leaves the in-doubt transaction, whose old row versions point to the file, while vacuum may have deleted
+ * the file. Logged before the prepare record, the postpone runs after the commit record with postpone, like the
+ * postpone of a local transaction. An abort after the prepare discards it and keeps the file.
+ */
+void
+tx_lob_locator_prepare (cubthread::entry *thread_p, log_tdes *tdes)
+{
+  lob_locator_entry *entry, *next;
+
+  if (tdes == NULL)
+    {
+      return;
+    }
+
+  assert (LOG_ISTRAN_ACTIVE (tdes));
+
+  for (entry = RB_MIN (lob_rb_root, &tdes->lob_locator_root); entry != NULL; entry = next)
+    {
+      next = RB_NEXT (lob_rb_root, &tdes->lob_locator_root, entry);
+
+      if (entry->top->state == LOB_TRANSIENT_DELETED)
+	{
+	  tx_lob_delete_committed_file (thread_p, entry->top->locator);
+	  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+	  lob_locator_free (entry);
+	}
     }
 }
 

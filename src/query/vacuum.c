@@ -3708,12 +3708,12 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	}
 
 #if !defined (NDEBUG)
-      /* LOG_IS_EXPLICIT_MVCCID_NOTIFY records carry the MVCCID of a transaction that committed before the postpone
-       * logged it (RVOOS_NOTIFY_VACUUM: an UPDATE; RVES_NOTIFY_VACUUM_COMMITTED: a LOB file delete), so it may
-       * precede the block's oldest visible MVCCID (prior_update_header_mvcc_info does not lower the oldest to it).
-       * The dropped-file check above still finds the heap dropped for it: the dropped-file MVCCID is mvcc_next_id at
-       * the drop, which follows the UPDATE's MVCCID, and dropped-file entries are cleaned up only in SA_MODE after
-       * every block is vacuumed. */
+      /* LOG_IS_EXPLICIT_MVCCID_NOTIFY records carry the MVCCID of a committing transaction that may have completed
+       * before the postpone logged it (RVOOS_NOTIFY_VACUUM: an UPDATE; RVES_NOTIFY_VACUUM_COMMITTED: a LOB file
+       * delete), so it may precede the block's oldest visible MVCCID (prior_update_header_mvcc_info does not lower the
+       * oldest to it). The dropped-file check above still finds the heap dropped for it: the dropped-file MVCCID is
+       * mvcc_next_id at the drop, which follows the UPDATE's MVCCID, and dropped-file entries are cleaned up only in
+       * SA_MODE after every block is vacuumed. */
       if (MVCC_ID_FOLLOW_OR_EQUAL (mvccid, threshold_mvccid)
 	  || (MVCC_ID_PRECEDES (mvccid, data->oldest_visible_mvccid)
 	      && !LOG_IS_EXPLICIT_MVCCID_NOTIFY (log_record_data.rcvindex))
@@ -3864,9 +3864,10 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	}
       else if (LOG_IS_ES_NOTIFY_VACUUM (log_record_data.rcvindex))
 	{
-	  /* A lob file must be deleted. RVES_NOTIFY_VACUUM_COMMITTED follows the commit of its deleter, so it must be on
-	   * disk first: a crash that loses it would also lose that commit, and restart recovery would bring back a row
-	   * pointing to the file. RVES_NOTIFY_VACUUM precedes the commit, and vacuum sees it only after the commit. */
+	  /* A lob file must be deleted. RVES_NOTIFY_VACUUM_COMMITTED follows the commit (with postpone, or the 2PC
+	   * commit decision) of its deleter, so it must be on disk first: a crash that loses it would also lose that
+	   * commit, and restart recovery would bring back a row pointing to the file. RVES_NOTIFY_VACUUM precedes the
+	   * commit, and vacuum sees it only after the commit. */
 	  if (log_record_data.rcvindex == RVES_NOTIFY_VACUUM_COMMITTED)
 	    {
 	      logpb_flush_log_for_wal (thread_p, &rcv_lsa);
@@ -8399,14 +8400,9 @@ vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri)
    ES_MAX_URI_LEN +	/* URI string */	  	      \
    INT_ALIGNMENT)		/* Alignment of packed string */
 
-  LOG_DATA_ADDR addr;
   int length;
   char data_buf[ES_NOTIFY_VACUUM_FOR_DELETE_BUFFER_SIZE];
   char *data = NULL;
-
-  addr.offset = -1;
-  addr.pgptr = NULL;
-  addr.vfid = NULL;
 
   /* Compute the total length required to pack string */
   length = or_packed_string_length (uri, NULL);
@@ -8464,10 +8460,12 @@ vacuum_append_es_notify (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int len
     {
       if (error_code != NO_ERROR)
 	{
-	  /* A system operation must not be empty (log_sysop_commit_internal). */
-	  log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+	  log_sysop_abort (thread_p);
 	}
-      log_sysop_commit (thread_p);
+      else
+	{
+	  log_sysop_commit (thread_p);
+	}
     }
 
   return error_code;
@@ -8569,9 +8567,9 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
 	  er_clear ();
 	  (void) or_unpack_string (uri_data, &es_uri);
-	  /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of the leak. */
-	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB",
-		  es_uri != NULL ? es_uri : "cannot notify vacuum of a deleted file");
+	  /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of it in the error log. */
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB file kept (cannot notify vacuum)",
+		  es_uri != NULL ? es_uri : "unknown file");
 	  if (es_uri != NULL)
 	    {
 	      db_private_free_and_init (thread_p, es_uri);

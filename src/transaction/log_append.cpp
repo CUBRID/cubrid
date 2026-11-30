@@ -1386,10 +1386,10 @@ prior_update_header_mvcc_info (const LOG_LSA &record_lsa, MVCCID mvccid, bool is
 	  log_Gl.hdr.newest_block_mvccid = mvccid;
 	}
     }
-  /* An explicit MVCCID (LOG_IS_EXPLICIT_MVCCID_NOTIFY) belongs to a transaction that already left the MVCC table, so it
-   * may precede the block's oldest visible MVCCID, and a block of notifications only can have its newest MVCCID below
-   * its oldest. The oldest is not lowered: vacuum needs the blocks' oldest visible MVCCIDs non-decreasing, and the
-   * notification does not need it (see vacuum_process_log_block). */
+  /* An explicit MVCCID (LOG_IS_EXPLICIT_MVCCID_NOTIFY) belongs to a committing transaction that may already have left
+   * the MVCC table, so it may precede the block's oldest visible MVCCID, and a block of notifications only can have its
+   * newest MVCCID below its oldest. The oldest is not lowered: vacuum needs the blocks' oldest visible MVCCIDs
+   * non-decreasing, and the notification does not need it (see vacuum_process_log_block). */
   log_Gl.hdr.mvcc_op_log_lsa = record_lsa;
   log_Gl.hdr.does_block_need_vacuum = true;
 }
