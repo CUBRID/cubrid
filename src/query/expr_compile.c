@@ -3898,8 +3898,9 @@ static bool expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what);
 
 /* Does the block run the subquery before its scans open (qexec_execute_mainblock_internal ())? By what the subquery
  * is: an uncorrelated subquery of a node of the block's join or of its CONNECT BY node, which the compiler marked to
- * run through its regu variable (precomp_owner_regu). A row of the block only reads its value or list. The same
- * subquery read from another block (a derived table of this one, an input of its hash join) may still have to run */
+ * run through its regu variable (precomp_owner_regu). A row of the block only reads its value or list. For another
+ * block that reads the same subquery (a derived table of this one, an input of its hash join) the answer stays no:
+ * that block cannot tell which block runs it */
 static bool
 expr_block_runs_before_scans (const XASL_NODE * block, const XASL_NODE * subquery)
 {

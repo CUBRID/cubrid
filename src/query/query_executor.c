@@ -1963,6 +1963,14 @@ qexec_clear_regu_var (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, REGU_VARIABLE
   /* pair with FETCH_*_CONST: clear so a reused (pooled) XASL clone rebuilds it via the slow path next time */
   REGU_VARIABLE_CLEAR_FLAG (regu_var, REGU_VARIABLE_FAST_PEEK);
 
+  if (for_parallel_aptr && regu_var->xasl != NULL && regu_var->xasl->precomp_owner_regu != NULL)
+    {
+      /* a subquery its block ran before its scans and its other uncorrelated nodes, on that block's thread. A job
+       * that only reads it, an input of the block's hash join, leaves its value and its list to the block, which
+       * clears the subquery through its aptr list */
+      return pg_cnt;
+    }
+
   switch (regu_var->type)
     {
     case TYPE_ATTR_ID:		/* fetch object attribute value */
@@ -25089,11 +25097,10 @@ qexec_execute_dblink_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STAT
   return NO_ERROR;
 }
 
-#if SERVER_MODE && !WINDOWS
 /*
- * qexec_execute_ctes_first () - run the CTEs of a block that has a parallel subquery executor on this thread, before
- *				  its first job: a sibling may read a CTE's list from a job, also from a subquery that a
- *				  joined scan evaluates per row, so a reference to a CTE needs no serial statement
+ * qexec_execute_ctes_first () - run the CTEs of a block on this thread, before its subqueries and its other
+ *				  uncorrelated nodes: a subquery the block runs before its scans may read a CTE's list,
+ *				  and so may a sibling from a job of a parallel subquery executor
  *   return: NO_ERROR, or the error of a CTE
  *   xasl(in): the block
  */
@@ -25113,7 +25120,6 @@ qexec_execute_ctes_first (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     }
   return NO_ERROR;
 }
-#endif
 
 /*
  * qexec_precompute_subquery () - run an uncorrelated subquery through the regu variable that owns it
@@ -25532,12 +25538,84 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	}
 
 #if SERVER_MODE && !WINDOWS
-      if (xasl->px_executor != nullptr && qexec_execute_ctes_first (thread_p, xasl, xasl_state) != NO_ERROR)
+      if (!XASL_IS_FLAGED (xasl, XASL_NO_PARALLEL_SUBQUERY) && XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL)
+	  && xasl->px_executor == nullptr)
+	{
+	  /* the statement's parallel subquery executors, when the block has a node to run as a job. They are made
+	   * before the CTEs and the subqueries below run, which run their own uncorrelated nodes through them */
+	  bool has_job = false;
+
+	  for (xptr = xasl; xptr != NULL && !has_job; xptr = xptr->scan_ptr)
+	    {
+	      for (xptr2 = xptr->aptr_list; xptr2 != NULL && !has_job; xptr2 = xptr2->next)
+		{
+		  has_job = (!XASL_IS_FLAGED (xptr2, XASL_LINK_TO_REGU_VARIABLE)
+			     && IS_XASL_INITIAL_STATUS (xptr2->status) && !QEXEC_IS_SUBQUERY_CACHE (xptr2));
+		}
+	    }
+	  if (has_job)
+	    {
+	      int n_workers_to_reserve = 0;
+	      n_workers_to_reserve =
+		parallel_query::compute_parallel_degree (parallel_query::parallel_type::SUBQUERY, 0, xasl->parallelism);
+	      if (n_workers_to_reserve > 0 /* only gather */ )
+		{
+		  /* TODO: Temporarily limited to 2. 
+		   *       Remove this when exact parallel count is available 
+		   *       for better performance with many uncorrelated subqueries. */
+		  assert (n_workers_to_reserve == 1);
+
+		  using dpool = parallel_query::worker_manager;
+
+		  dpool *px_worker_manager_p = dpool::try_reserve_workers (n_workers_to_reserve);
+		  if (px_worker_manager_p == nullptr || make_parallel_query_executor_recursively
+		      (thread_p, xasl, px_worker_manager_p, n_workers_to_reserve, xasl_state) != true)
+		    {
+		      /* try single-threaded subquery execution */
+		      xasl->executed_parallelism = 0;
+		    }
+		  else
+		    {
+		      xasl->executed_parallelism = n_workers_to_reserve + 1 /* main thread */ ;
+		    }
+		}
+	      else
+		{
+		  /* try single-threaded subquery execution */
+		  xasl->executed_parallelism = 0;
+		}
+	    }
+	}
+#endif
+
+      if (qexec_execute_ctes_first (thread_p, xasl, xasl_state) != NO_ERROR)
 	{
 	  qexec_failure_line (__LINE__, xasl_state);
 	  GOTO_EXIT_ON_ERROR;
 	}
-#endif
+
+      /* precompute uncorrelated scalar subqueries (precomp_owner_regu set) once on the main thread before the consuming scan opens; workers inject instead of re-executing (px_scan_task.cpp). fetch_peek_dbval reuses the lazy TYPE_CONSTANT path (SQ-/result-cache + owning regu dbvalptr preserved); errors propagate as in lazy eval. aptr_list only -- dptr_list (correlated) must never be precomputed. */
+      /* an uncorrelated table subquery (not single-tuple) runs here too: a key filter, a covered visit or a fixed scan
+       * would otherwise start it under the page it holds. Its list is the leader's; a parallel scan is not relaxed
+       * for it (px_scan_checker.cpp) */
+      /* before the other uncorrelated nodes below: an input of the block's hash or merge join reads these
+       * subqueries from its own scan, a key filter under the leaf it holds */
+      for (XASL_NODE * head = xasl; head != NULL; head = (head == xasl ? xasl->connect_by_ptr : NULL))
+	{
+	  for (xptr = head; xptr != NULL; xptr = xptr->scan_ptr)
+	    {
+	      for (xptr2 = xptr->aptr_list; xptr2 != NULL; xptr2 = xptr2->next)
+		{
+		  if (xptr2->precomp_owner_regu != NULL
+		      && !REGU_VARIABLE_IS_FLAGED (xptr2->precomp_owner_regu, REGU_VARIABLE_OUTPUT_SUBQUERY)
+		      && qexec_precompute_subquery (thread_p, xptr2, xasl_state) != NO_ERROR)
+		    {
+		      qexec_failure_line (__LINE__, xasl_state);
+		      GOTO_EXIT_ON_ERROR;
+		    }
+		}
+	    }
+	}
 
       /* evaluate all the aptr lists in all scans */
       for (xptr = xasl; xptr; xptr = xptr->scan_ptr)
@@ -25667,57 +25745,6 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  else
 		    {
 #if SERVER_MODE && !WINDOWS
-		      if (!XASL_IS_FLAGED (xasl, XASL_NO_PARALLEL_SUBQUERY) && XASL_IS_FLAGED (xasl, XASL_TOP_MOST_XASL)
-			  && xasl->px_executor == nullptr)
-			{
-			  int n_workers_to_reserve = 0;
-			  n_workers_to_reserve =
-			    parallel_query::compute_parallel_degree (parallel_query::parallel_type::SUBQUERY, 0,
-								     xasl->parallelism);
-			  if (n_workers_to_reserve > 0 /* only gather */ )
-			    {
-			      /* TODO: Temporarily limited to 2. 
-			       *       Remove this when exact parallel count is available 
-			       *       for better performance with many uncorrelated subqueries. */
-			      assert (n_workers_to_reserve == 1);
-
-			      using dpool = parallel_query::worker_manager;
-
-			      dpool *px_worker_manager_p = dpool::try_reserve_workers (n_workers_to_reserve);
-			      if (px_worker_manager_p == nullptr || make_parallel_query_executor_recursively
-				  (thread_p, xasl, px_worker_manager_p, n_workers_to_reserve, xasl_state) != true)
-				{
-				  /* try single-threaded subquery execution */
-				  xasl->executed_parallelism = 0;
-				}
-			      else
-				{
-				  xasl->executed_parallelism = n_workers_to_reserve + 1 /* main thread */ ;
-				  if (xasl->px_executor != nullptr)
-				    {
-				      if (qexec_execute_ctes_first (thread_p, xasl, xasl_state) != NO_ERROR)
-					{
-					  if (tplrec.tpl)
-					    {
-					      db_private_free_and_init (thread_p, tplrec.tpl);
-					    }
-					  qexec_failure_line (__LINE__, xasl_state);
-					  GOTO_EXIT_ON_ERROR;
-					}
-				      if (!IS_XASL_INITIAL_STATUS (xptr2->status))
-					{
-					  /* a CTE that just ran */
-					  continue;
-					}
-				    }
-				}
-			    }
-			  else
-			    {
-			      /* try single-threaded subquery execution */
-			      xasl->executed_parallelism = 0;
-			    }
-			}
 		      /* a subquery flagged XASL_NO_PARALLEL_SUBQUERY on its own node contains an
 		       * SP/method call somewhere in its subtree: run it inline on the main thread
 		       * while unflagged siblings still go to px workers */
@@ -25828,46 +25855,21 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    }
 	}
 
-      /* precompute uncorrelated scalar subqueries (precomp_owner_regu set) once on the main thread before the consuming scan opens; workers inject instead of re-executing (px_scan_task.cpp). fetch_peek_dbval reuses the lazy TYPE_CONSTANT path (SQ-/result-cache + owning regu dbvalptr preserved); errors propagate as in lazy eval. aptr_list only -- dptr_list (correlated) must never be precomputed. */
-      /* an uncorrelated table subquery (not single-tuple) runs here too: a key filter, a covered visit or a fixed scan
-       * would otherwise start it under the page it holds. Its list is the leader's; a parallel scan is not relaxed
-       * for it (px_scan_checker.cpp) */
-      /* a subquery that is an item of the select list runs here as well, after the others and in the order of the
+      /* a subquery that is an item of the select list runs here, after the subqueries above and in the order of the
        * list, as the first output row ran them: under a scan that keeps its page, or once in every worker of a parallel
        * scan, otherwise */
-      for (int output_pass = 0; output_pass < 2; output_pass++)
+      for (XASL_NODE * head = xasl; head != NULL; head = (head == xasl ? xasl->connect_by_ptr : NULL))
 	{
-	  for (XASL_NODE * head = xasl; head != NULL; head = (head == xasl ? xasl->connect_by_ptr : NULL))
+	  for (xptr = head; xptr != NULL; xptr = xptr->scan_ptr)
 	    {
-	      for (xptr = head; xptr != NULL; xptr = xptr->scan_ptr)
+	      if (qexec_precompute_output_subqueries (thread_p, xptr->aptr_list, xasl_state) != NO_ERROR)
 		{
-		  XASL_NODE *subq;
-		  int precomp_error = NO_ERROR;
-
-		  if (output_pass == 1)
+		  if (tplrec.tpl)
 		    {
-		      precomp_error = qexec_precompute_output_subqueries (thread_p, xptr->aptr_list, xasl_state);
+		      db_private_free_and_init (thread_p, tplrec.tpl);
 		    }
-		  else
-		    {
-		      for (subq = xptr->aptr_list; subq != NULL && precomp_error == NO_ERROR; subq = subq->next)
-			{
-			  if (subq->precomp_owner_regu != NULL
-			      && !REGU_VARIABLE_IS_FLAGED (subq->precomp_owner_regu, REGU_VARIABLE_OUTPUT_SUBQUERY))
-			    {
-			      precomp_error = qexec_precompute_subquery (thread_p, subq, xasl_state);
-			    }
-			}
-		    }
-		  if (precomp_error != NO_ERROR)
-		    {
-		      if (tplrec.tpl)
-			{
-			  db_private_free_and_init (thread_p, tplrec.tpl);
-			}
-		      qexec_failure_line (__LINE__, xasl_state);
-		      GOTO_EXIT_ON_ERROR;
-		    }
+		  qexec_failure_line (__LINE__, xasl_state);
+		  GOTO_EXIT_ON_ERROR;
 		}
 	    }
 	}

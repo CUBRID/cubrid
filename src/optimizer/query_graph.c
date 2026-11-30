@@ -3860,10 +3860,11 @@ qo_expr_op_may_wait (PT_OP_TYPE op)
  *   return: true if it is one
  *   node(in): operand an operator reads as a table
  *
- * Note: a table subquery that reads no outer block runs once, before the scans of the block it is in open
- *	 (pt_make_regu_subquery ()), and one that reads that block is in QO_TERM_SUBQUERIES. One that reads a block
- *	 beyond it is run by the first evaluation of the term in each execution of the block: under the leaf latch
- *	 if the term were a key filter. The level a regeneration finds overwritten was 0 (uncorr_hoisted).
+ * Note: a table subquery that reads no outer block runs once, before the scans of the block it is in and the
+ *	 inputs of its hash or merge join open (pt_make_regu_subquery (), qexec_execute_mainblock_internal ()), and
+ *	 one that reads that block is in QO_TERM_SUBQUERIES. One that reads a block beyond it is run by the first
+ *	 evaluation of the term in each execution of the block: under the leaf latch if the term were a key filter.
+ *	 The level a regeneration finds overwritten was 0 (uncorr_hoisted).
  */
 static bool
 qo_is_lazy_table_subquery (PT_NODE * node)
