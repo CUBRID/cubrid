@@ -62,7 +62,7 @@ Start at:
 - `es_posix_init()`, `es_posix_final()`
 - `xes_posix_create_file()`
 - `xes_posix_write_file()`, `xes_posix_read_file()`
-- `xes_posix_delete_file()`
+- `xes_posix_delete_file()`, `xes_posix_delete_file_if_exists()`
 - `xes_posix_copy_file()`, `xes_posix_copy_file_with_prefix()`
 - `xes_posix_rename_file()`, `xes_posix_move_file_with_prefix()`
 - `xes_posix_get_file_size()`
@@ -92,7 +92,9 @@ do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELET
 `LOB_TRANSIENT_DELETED` file (committed by an earlier transaction) is not deleted at commit: a postpone
 (`RVES_DELETE_POSTPONE`) appends `RVES_NOTIFY_VACUUM_COMMITTED` under the deleter's MVCCID after the commit record, and
 vacuum deletes the file once that record is on disk and no snapshot sees the old row; standalone deletes it once the
-commit is on disk. A `LOB_TRANSIENT_DELETED` entry undone by a savepoint rollback is forgotten without a delete.
+commit is on disk. These deletes use `es_delete_file_if_exists()`: a DDL that dropped the LOB directory of the class
+meanwhile, or a restart that runs the delete again, already removed the file. A `LOB_TRANSIENT_DELETED` entry undone
+by a savepoint rollback is forgotten without a delete.
 Preserve the locator states and rollback name restoration in
 `tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp).
 

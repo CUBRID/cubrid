@@ -3874,7 +3874,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	    }
 	  (void) or_unpack_string (undo_data, &es_uri);
 	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
-	  if (es_delete_file (es_uri) != NO_ERROR)
+	  if (es_delete_file_if_exists (es_uri) != NO_ERROR)
 	    {
 	      er_clear ();
 	    }
@@ -8614,7 +8614,7 @@ vacuum_es_delete_after_commit_on_disk (THREAD_ENTRY * thread_p, char *uri_data)
   (void) or_unpack_string (uri_data, &es_uri);
   if (es_uri != NULL)
     {
-      if (es_delete_file (es_uri) != NO_ERROR)
+      if (es_delete_file_if_exists (es_uri) != NO_ERROR)
 	{
 	  er_clear ();
 	}

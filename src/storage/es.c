@@ -344,6 +344,34 @@ es_delete_file (const char *uri)
 }
 
 /*
+ * es_delete_file_if_exists - delete a file that may already be gone
+ *
+ * return: error code
+ * uri(in):
+ *
+ * A DDL that drops the LOB directory of a class (DROP TABLE, TRUNCATE, ALTER ... DROP COLUMN), or a delete that a
+ * restart runs again, may remove the file before this delete. Only the POSIX storage tells a missing file apart.
+ */
+int
+es_delete_file_if_exists (const char *uri)
+{
+#if !defined (CS_MODE)
+  int ret;
+
+  assert (uri != NULL);
+
+  if (es_initialized_type != ES_NONE && es_get_type (uri) == ES_POSIX)
+    {
+      ret = xes_posix_delete_file_if_exists (ES_POSIX_PATH_POS (uri));
+      es_log ("es_delete_file_if_exists: xes_posix_delete_file_if_exists(%s) -> %d\n", uri, ret);
+      return ret;
+    }
+#endif /* !CS_MODE */
+
+  return es_delete_file (uri);
+}
+
+/*
  * es_copy_file -
  *
  * return: error code
