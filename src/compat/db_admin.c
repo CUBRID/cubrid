@@ -73,6 +73,7 @@
 #include "method_callback.hpp"
 #include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
+#include "transaction_cl.h"
 
 #if !defined(WINDOWS)
 void (*prev_sigfpe_handler) (int) = SIG_DFL;
@@ -80,6 +81,8 @@ void (*prev_sigfpe_handler) (int) = SIG_DFL;
 #else
 #include "wintcp.h"
 #endif /* !WINDOWS */
+
+#define UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD "aDDuSERwITHpASSWORD"
 
 /* host status for marking abnormal host status */
 typedef struct db_host_status DB_HOST_STATUS;
@@ -2112,6 +2115,8 @@ db_find_user_to_drop (const char *name, DB_OBJECT ** user)
  * name(in)   : user name
  * exists(out): pointer to flag, set if user already exists
  *
+ * Note: it creates a user without a password, so it is refused while enable_account_policy is on;
+ *       use db_add_user_with_password () then.
  */
 DB_OBJECT *
 db_add_user (const char *name, int *exists)
@@ -2122,9 +2127,74 @@ db_add_user (const char *name, int *exists)
   CHECK_1ARG_NULL (name);
   CHECK_MODIFICATION_NULL ();
 
+  if (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+    {
+      (void) au_check_password_policy (name, NULL);
+      return NULL;
+    }
+
   retval = au_add_user (name, exists);
 
   return (retval);
+}
+
+/*
+ * db_add_user_with_password() - This will add a new user with its password.
+ *       Only the DBA can add users. If the user already exists, its object
+ *       pointer will be returned, the exists flag will be set to non-zero
+ *       and its password is not changed. The exists pointer can be NULL if
+ *       the caller isn't interested in this value.
+ *
+ * return     : new user object, or NULL with the error set
+ * name(in)   : user name
+ * password(in): plain text password; NULL or "" gives no password, which
+ *               enable_account_policy refuses
+ * exists(out): pointer to flag, set if user already exists
+ *
+ * Note: a password that is refused leaves no user behind.
+ */
+DB_OBJECT *
+db_add_user_with_password (const char *name, const char *password, int *exists)
+{
+  DB_OBJECT *user;
+  int user_exists = 0;
+  int error;
+
+  CHECK_CONNECT_NULL ();
+  CHECK_1ARG_NULL (name);
+  CHECK_MODIFICATION_NULL ();
+
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD);
+  if (error != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  user = au_add_user (name, &user_exists);
+  if (exists != NULL)
+    {
+      *exists = user_exists;
+    }
+  if (user == NULL || user_exists)
+    {
+      return user;
+    }
+
+  /* with the policy off, no password is set as CREATE USER does without a PASSWORD clause */
+  if (password != NULL || prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+    {
+      error = au_set_password_encrypt (user, password);
+      if (error != NO_ERROR)
+	{
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+	    {
+	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD);
+	    }
+	  return NULL;
+	}
+    }
+
+  return user;
 }
 
 /*
@@ -3257,6 +3327,11 @@ db_chn (DB_OBJECT * obj, DB_FETCH_MODE purpose)
   return chn;
 }
 
+/* generation of the parameters: incremented each time db_set_system_parameters () succeeds, also when it sets a
+ * parameter back to its default, and never decremented. Not the number of changed parameters; see
+ * db_get_system_parameters_generation (). */
+static unsigned int db_Sysprm_generation = 0;
+
 /*
  * db_set_system_parameters () - set new values to system parameters
  *
@@ -3347,11 +3422,30 @@ db_set_system_parameters (const char *data)
 
   /* convert SYSPRM_ERR to error code */
   error = sysprm_set_error (rc, data);
+  if (error == NO_ERROR)
+    {
+      db_Sysprm_generation++;
+    }
 
 cleanup:
   /* clean up */
   sysprm_free_assign_values (&assignments);
   return error;
+}
+
+/*
+ * db_get_system_parameters_generation () - the generation of the parameters set through db_set_system_parameters ()
+ *
+ * return : the generation; it wraps around, so compare it for equality only
+ *
+ * Note: lets a broker tell cheaply whether the parameters may have changed while it served a request: a different
+ *	 generation means it has to compare the values again. Setting a parameter back to its default also moves the
+ *	 generation, so that the comparison finds the parameter no longer changed.
+ */
+unsigned int
+db_get_system_parameters_generation (void)
+{
+  return db_Sysprm_generation;
 }
 
 /*

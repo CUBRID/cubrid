@@ -4411,6 +4411,7 @@ pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan)
 
   if (orphan)
     {
+      pr_clear_compressed_string ((DB_VALUE *) orphan);
       dummy = parser_new_node (parser, PT_VALUE);
       dummy->info.value.db_value_is_in_workspace = 1;
       dummy->info.value.db_value = *orphan;	/* structure copy */
@@ -9043,7 +9044,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                         ") "
         ") "
         "GROUP BY "
-                "[grantee_name], [unique_name], [is_grantable] ASC "
+                "[grantee_name], [object_type], [unique_name], [is_grantable] ASC "
         "ORDER BY 1;";
   // *INDENT-ON*
 
@@ -12263,7 +12264,8 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
       return node;
     }
 
-  if (strlen (original_name) >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_SCHEMA_LENGTH)
+  /* The name is stored in lower case, which can be longer than the name as typed. */
+  if (intl_identifier_lower_string_size (original_name) >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_SCHEMA_LENGTH)
     {
       PT_ERRORf2 (parser, node,
 		  "Object name [%s] not allowed. It cannot exceed %d bytes.",
@@ -12320,7 +12322,14 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
   user_specified_name = pt_append_string (parser, downcase_resolved_name, ".");
   user_specified_name = pt_append_string (parser, user_specified_name, original_name);
 
-  assert (intl_identifier_lower_string_size (user_specified_name) < DB_MAX_IDENTIFIER_LENGTH);
+  if (intl_identifier_lower_string_size (user_specified_name) >= DB_MAX_IDENTIFIER_LENGTH)
+    {
+      PT_ERRORf2 (parser, node,
+		  "Object name [%s] not allowed. It cannot exceed %d bytes.",
+		  user_specified_name, DB_MAX_IDENTIFIER_LENGTH - 1);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
 
   if (PT_IS_NAME_NODE (node))
     {
@@ -15716,7 +15725,7 @@ pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * li
     }
 
   /* targets: name [. name ...] [, name [. name ...] ...] */
-  for (i = into + 1; i < list->token_count; i++)
+  for (i = into + 1; i < list->token_count; i += 2)
     {
       if (tokens[i].kind != PT_SS_TOKEN_IDENT && tokens[i].kind != PT_SS_TOKEN_QUOTED)
 	{
@@ -15735,11 +15744,11 @@ pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * li
 	    }
 	}
 
+      /* the next target is past the ',' (the loop header steps over both) */
       if (!pt_static_sql_token_is (list, i + 1, ','))
 	{
 	  break;
 	}
-      i++;
     }
 
   if (i >= list->token_count || targets != into_count)
