@@ -3425,8 +3425,16 @@ static bool
 oos_is_slot_empty (PAGE_PTR page_ptr, PGSLOTID slotid)
 {
   const SPAGE_SLOT *slot_p = spage_get_slot (page_ptr, slotid);
+  if (slot_p == NULL)
+    {
+      return true;
+    }
 
-  return (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED);
+  const bool deleted = (slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED);
+  /* An OOS page is ANCHORED, so a deleted slot keeps its place in the slot array, and only a deleted slot has the
+   * empty record offset (SPAGE_EMPTY_OFFSET, 0) at a latch boundary. */
+  assert (slot_p->offset_to_record != 0 || deleted);
+  return deleted;
 }
 
 /*
@@ -3472,10 +3480,14 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
   SCAN_CODE code = spage_get_record (thread_p, page_out, expected.head_oid.slotid, &oos_recdes, PEEK);
   if (code != S_SUCCESS)
     {
-      ASSERT_ERROR_AND_SET (error);
-      oos_error ("spage_get_record failed for volid=%d, pageid=%d, slotid=%d", OID_AS_ARGS (&expected.head_oid));
+      /* The slot is occupied (oos_is_slot_empty), so its record is unreadable only on a corrupted page. Report a
+       * corrupted chain: a rerun of the reclaimer hits it again, so it must be skipped, not stop the server on every
+       * restart (oos_reclaim_skip_if_permanent). */
+      oos_error ("spage_get_record failed on an occupied slot at volid=%d, pageid=%d, slotid=%d",
+		 OID_AS_ARGS (&expected.head_oid));
       pgbuf_unfix_and_init (thread_p, page_out);
-      return error;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+      return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
   if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
     {
