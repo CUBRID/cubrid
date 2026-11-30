@@ -816,6 +816,183 @@ check_client_internal_lob_dml_params (int var_cnt, const DB_VALUE * varptr, cons
 #endif /* !CS_MODE */
 }
 
+#if defined(CS_MODE)
+/*
+ * query_upload_internal_lob_dml_input () - Stream one LOB parameter up as the upload a driver sends
+ *   return: error code
+ *   value(in): a file source, a pending value or an in-memory value
+ *   upload(out): the UPLOAD envelope naming it
+ *   token(out): its upload token
+ */
+static int
+query_upload_internal_lob_dml_input (const DB_VALUE * value, DB_VALUE * upload, INT64 * token)
+{
+  const int chunk_size = 1024 * 1024;
+  INTERNAL_LOB_DML_INPUT input;
+  char config[INTERNAL_LOB_STREAM_CONFIG_SIZE];
+  char text[128];
+  char *chunk_buffer = NULL;
+  INT64 data_length, logical_length;
+  int text_len;
+  int error;
+
+  *token = 0;
+  error = query_initialize_internal_lob_dml_input (value, &input);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  data_length = (INT64) input.data_length;
+  logical_length = (INT64) input.logical_length;
+
+  chunk_buffer = (char *) malloc (chunk_size);
+  if (chunk_buffer == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, chunk_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  OR_PUT_INT (config, INTERNAL_LOB_STREAM_CONFIG_VERSION);
+  OR_PUT_INT (config + OR_INT_SIZE,
+	      input.type == DB_TYPE_BLOB ? INTERNAL_LOB_STREAM_TYPE_BLOB : INTERNAL_LOB_STREAM_TYPE_CLOB);
+  OR_PUT_INT64 (config + OR_INT_SIZE * 2, &data_length);
+  OR_PUT_INT64 (config + OR_INT_SIZE * 2 + OR_INT64_SIZE, &logical_length);
+
+  error = stream_from_init (STREAM_KIND_INTERNAL_LOB, config, (int) sizeof (config), 0, NULL, 0, NULL, NULL);
+  for (INT64 offset = 0; error == NO_ERROR && offset < data_length;)
+    {
+      int send_size = (data_length - offset < chunk_size) ? (int) (data_length - offset) : chunk_size;
+      const char *send_data = NULL;
+
+      error = query_read_internal_lob_dml_input (&input, offset, chunk_buffer, send_size, &send_data);
+      if (error == NO_ERROR)
+	{
+	  error = stream_from_send_data (send_data, send_size);
+	}
+      offset += send_size;
+    }
+  if (error == NO_ERROR)
+    {
+      error = stream_from_end (token, NULL, 0);
+    }
+  else if (stream_from_is_open ())
+    {
+      (void) stream_from_abort ();
+    }
+  free_and_init (chunk_buffer);
+  if (error != NO_ERROR)
+    {
+      *token = 0;
+      return error;
+    }
+
+  text_len = snprintf (text, sizeof (text), INTERNAL_LOB_UPLOAD_PREFIX "%c:%lld:%lld:%lld",
+		       input.type == DB_TYPE_BLOB ? 'B' : 'C', (long long) *token, (long long) data_length,
+		       (long long) logical_length);
+  error = db_make_internal_lob_marker_value (upload, input.type, text, text_len, DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD);
+  if (error != NO_ERROR)
+    {
+      (void) internal_lob_upload_release_from_server (*token);
+      *token = 0;
+    }
+  return error;
+}
+#endif /* CS_MODE */
+
+/*
+ * query_upload_client_internal_lob_dml_params () - Upload the LOB parameters a client-owned DML statement uses that
+ *   its records cannot carry: a file source, or a value over the inline size
+ *   return: error code
+ *   var_cnt(in), varptr(in/out): the statement's host variables; each such one is replaced by its upload
+ *   used_vars(in): flags of the host variables the statement uses, or NULL for all
+ *   uploads(out): what query_end_client_internal_lob_dml_params () restores and releases
+ */
+int
+query_upload_client_internal_lob_dml_params (int var_cnt, DB_VALUE * varptr, const bool * used_vars,
+					     QUERY_CLIENT_LOB_UPLOADS * uploads)
+{
+  int error = NO_ERROR;
+
+  memset (uploads, 0, sizeof (*uploads));
+#if defined(CS_MODE)
+  for (int i = 0; i < var_cnt && error == NO_ERROR; i++)
+    {
+      DB_VALUE upload;
+      INT64 token;
+
+      if ((used_vars != NULL && !used_vars[i]) || !query_is_internal_lob_dml_source (&varptr[i])
+	  || query_internal_lob_dml_value_is_inline (&varptr[i]))
+	{
+	  continue;
+	}
+
+      if (uploads->indexes == NULL)
+	{
+	  uploads->indexes = (int *) malloc (sizeof (int) * var_cnt);
+	  uploads->saved = (DB_VALUE *) malloc (sizeof (DB_VALUE) * var_cnt);
+	  uploads->tokens = (INT64 *) malloc (sizeof (INT64) * var_cnt);
+	  if (uploads->indexes == NULL || uploads->saved == NULL || uploads->tokens == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (sizeof (int) + sizeof (DB_VALUE) + sizeof (INT64)) * var_cnt);
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      break;
+	    }
+	}
+
+      error = query_upload_internal_lob_dml_input (&varptr[i], &upload, &token);
+      if (error == NO_ERROR)
+	{
+	  uploads->indexes[uploads->count] = i;
+	  uploads->saved[uploads->count] = varptr[i];
+	  uploads->tokens[uploads->count] = token;
+	  uploads->count++;
+	  varptr[i] = upload;
+	}
+    }
+
+  if (error != NO_ERROR)
+    {
+      (void) query_end_client_internal_lob_dml_params (varptr, uploads, error);
+    }
+#endif /* CS_MODE */
+  return error;
+}
+
+/*
+ * query_end_client_internal_lob_dml_params () - Restore the host variables the uploads stood in for and release
+ *   the uploads, once the objects the statement wrote are flushed: the server reads an upload when it stores them
+ *   return: error, or the flush error when the statement succeeded and its flush did not
+ *   varptr(in/out): the statement's host variables
+ *   uploads(in/out): made by query_upload_client_internal_lob_dml_params ()
+ *   error(in): the statement's result (an error code, or a count)
+ */
+int
+query_end_client_internal_lob_dml_params (DB_VALUE * varptr, QUERY_CLIENT_LOB_UPLOADS * uploads, int error)
+{
+  if (uploads->count > 0 && error >= NO_ERROR)
+    {
+      int flush_error = tran_flush_to_commit ();
+
+      if (flush_error != NO_ERROR)
+	{
+	  error = flush_error;
+	}
+    }
+
+  for (int k = 0; k < uploads->count; k++)
+    {
+      db_value_clear (&varptr[uploads->indexes[k]]);
+      varptr[uploads->indexes[k]] = uploads->saved[k];
+      (void) internal_lob_upload_release_from_server (uploads->tokens[k]);
+    }
+  free_and_init (uploads->indexes);
+  free_and_init (uploads->saved);
+  free_and_init (uploads->tokens);
+  uploads->count = 0;
+  return error;
+}
+
 /* What a failed or given-up internal LOB DML stream rolls back to: the stream's abort undoes nothing (#8019). */
 #define QUERY_INTERNAL_LOB_DML_SAVEPOINT "iNTERNALlOBdMLsTREAM"
 

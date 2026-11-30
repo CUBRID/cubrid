@@ -43,6 +43,20 @@ extern int execute_query_with_internal_lob_dml (const XASL_ID * xasl_id, QUERY_I
 						const OID * direct_class_oid, const bool * used_vars,
 						const bool * direct_vars);
 extern int check_client_internal_lob_dml_params (int var_cnt, const DB_VALUE * varptr, const bool * used_vars);
+
+/* The LOB parameters a client-owned DML statement (trigger, view) runs with as uploads, since its records carry no
+ * file source or slot: the host variables they stand in for, restored when the statement ends. */
+typedef struct query_client_lob_uploads QUERY_CLIENT_LOB_UPLOADS;
+struct query_client_lob_uploads
+{
+  int count;
+  int *indexes;			/* host variables replaced by an upload */
+  DB_VALUE *saved;		/* their own values */
+  INT64 *tokens;
+};
+extern int query_upload_client_internal_lob_dml_params (int var_cnt, DB_VALUE * varptr, const bool * used_vars,
+							QUERY_CLIENT_LOB_UPLOADS * uploads);
+extern int query_end_client_internal_lob_dml_params (DB_VALUE * varptr, QUERY_CLIENT_LOB_UPLOADS * uploads, int error);
 extern int query_set_one_shot_plan_key (compile_context * context);
 extern void query_drop_one_shot_plan (const compile_context * context);
 #if defined(CS_MODE)

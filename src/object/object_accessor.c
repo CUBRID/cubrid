@@ -649,12 +649,22 @@ assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref)
  *    return: true if the payload has not been resolved into storage yet
  *    value(in): value about to be assigned to an attribute
  *
- * Note: only the server heap path resolves an envelope into storage; a LOCATOR marker is already resolved.
+ * Note: only the server heap path resolves an envelope into storage; a LOCATOR marker is already resolved, and an
+ *       upload is staged in the session, so the record carries it as a locator is carried.
  */
 static bool
 obj_is_unresolved_internal_lob_transport (const DB_VALUE * value)
 {
-  return internal_lob_marker_is_unresolved_transport (db_value_get_internal_lob_marker (value));
+  int marker = db_value_get_internal_lob_marker (value);
+
+#if defined (SA_MODE)
+  /* the heap path of this process reads a file source itself */
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE || marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING)
+    {
+      return false;
+    }
+#endif /* SA_MODE */
+  return marker != DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD && internal_lob_marker_is_unresolved_transport (marker);
 }
 
 int
@@ -672,9 +682,9 @@ obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
 
   /* The client object path serializes the memory representation, which no longer carries the transport marker, so an
    * unresolved envelope would be stored as if it were the user payload.  Refuse instead of losing the LOB.  */
-  /* [리뷰] 클라이언트 1차 방어. 객체 경로는 직렬화 때 LOB 마커를 잃는다.
-   * 미해결 봉투(파일·스트림·업로드·DML/로드 슬롯)면 텍스트가 값으로 저장된다.
-   * 트리거·뷰 갱신에 64KiB 넘는 LOB 파라미터가 오면 여기서 -1402. */
+  /* [리뷰] 클라이언트 1차 방어. 객체 경로는 직렬화 때 로케이터·업로드 말고는 LOB 마커를 잃는다.
+   * 미해결 봉투(파일·스트림·DML/로드 슬롯)면 텍스트가 값으로 저장된다.
+   * 트리거·뷰 갱신의 큰 LOB 파라미터는 문장이 업로드로 바꿔 온다(query_upload_client_internal_lob_dml_params). */
   if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (att->domain)) && obj_is_unresolved_internal_lob_transport (value))
     {
       char detail[SM_MAX_IDENTIFIER_LENGTH + 128];

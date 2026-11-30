@@ -11594,6 +11594,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
   int old_wait_msecs = -2;
   QUERY_ID query_id_self = parser->query_id;
   bool savepoint_started = false;
+  QUERY_CLIENT_LOB_UPLOADS lob_uploads = { 0, NULL, NULL, NULL };
 
   assert (parser->query_id == NULL_QUERY_ID);
 
@@ -11740,8 +11741,9 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  else
 	    {
-	      err = check_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
-							  parser->host_variables, used_vars);
+	      /* the uploads stand in for their values until the rows are updated below */
+	      err = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+								 parser->host_variables, used_vars, &lob_uploads);
 	      if (err == NO_ERROR)
 		{
 		  err = do_execute_query_with_host_vars (parser, statement, &list_id, query_flag, NULL, NULL);
@@ -11770,6 +11772,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      /* in the case of OID list update, now update the selected OIDs */
 	      err = update_objs_for_list_file (parser, list_id, statement, savepoint_started);
 	    }
+	  err = query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, (int) err);
 
 	  AU_RESTORE (au_save);
 	  if (old_wait_msecs >= -1)
@@ -11857,6 +11860,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       (void) tran_reset_wait_times (old_wait_msecs);
     }
+  (void) query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, ER_FAILED);
 
   /* If error and a savepoint was created, rollback to savepoint. No need to rollback if the TM aborted the
    * transaction. */
@@ -16158,19 +16162,21 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       bool *used_vars = NULL;
+      QUERY_CLIENT_LOB_UPLOADS lob_uploads;
 
       err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
       if (err == NO_ERROR)
 	{
-	  err = check_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
-						      parser->host_variables, used_vars);
+	  err = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+							     parser->host_variables, used_vars, &lob_uploads);
 	}
       free_and_init (used_vars);
       if (err != NO_ERROR)
 	{
 	  return err;
 	}
-      return do_insert (parser, statement);
+      err = do_insert (parser, statement);
+      return query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, err);
     }
 
   query_flag = DEFAULT_EXEC_MODE;

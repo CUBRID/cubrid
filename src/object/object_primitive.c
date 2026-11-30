@@ -16175,9 +16175,18 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 static int
 mr_lob_mem_marker (const DB_VALUE * value)
 {
-  /* only a locator is kept: a slot marker is restored by the server while its stream is active */
-  return db_value_get_internal_lob_marker (value) == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR
-    ? DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
+  /* only a locator or an upload is kept (and in SA mode a file source, which its heap path reads): a slot marker is
+   * restored by the server while its stream is active */
+  int marker = db_value_get_internal_lob_marker (value);
+
+#if defined (SA_MODE)
+  if (marker == DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE || marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING)
+    {
+      return marker;
+    }
+#endif /* SA_MODE */
+  return (marker == DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR || marker == DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD)
+    ? marker : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
 }
 
 static void
