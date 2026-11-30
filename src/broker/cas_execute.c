@@ -1444,11 +1444,13 @@ ux_database_shutdown_for_reconnect (void)
   db_set_session_id (session_id);
 }
 
-/* a SHARD proxy shares the CAS's handles among its clients */
+/* a SHARD proxy shares the CAS's handles among its clients. A kept compilation runs in a later transaction, and when
+ * its XASL has left the cache only STATEMENT_POOLING brings it back (CAS_ER_STMT_POOLING, and the driver prepares it
+ * again). */
 static bool
 stmt_cache_is_on (void)
 {
-  return cas_shard_flag == OFF && shm_appl->statement_cache_size > 0;
+  return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->statement_cache_size > 0;
 }
 
 /* a PREPARE the statement cache serves: no flag that changes its compilation or its reply, no query replace. Decided
