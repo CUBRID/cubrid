@@ -13981,6 +13981,7 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
   if (error != NO_ERROR)
     {
       abort_subclasses (oldsubs);
+      classobj_free_template (template_);
 
       goto end;
     }
@@ -14016,6 +14017,7 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
       /* we had problems flushing, this may be due to an out of space condition, probably the transaction should be
        * aborted as well */
       abort_subclasses (oldsubs);
+      classobj_free_template (template_);
 
       goto end;
     }
