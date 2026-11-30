@@ -13252,15 +13252,13 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
   if (remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
+      /* A source not refused below reads remote tables only, or no table at all, e.g. USING (SELECT 1 AS id) s.
+       * The remote server can compute either, so neither is refused here. Host variables in it are bound
+       * there as in any remote statement sent as text. */
       if (snl->local_cnt > 0)
 	{
 	  /* not allowed to merge multi-server */
 	  PT_ERROR (parser, source, "dblink: multi-remote DML is not allowed");
-	}
-      else
-	{
-	  /* only remote merge */
-	  assert (snl->server_cnt > 0);
 	}
     }
 
