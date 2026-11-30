@@ -67,6 +67,7 @@
 #include "memory_wrapper.hpp"
 
 #define LOGWR_THREAD_SUSPEND_TIMEOUT 	10
+#define LOGWR_MISSED_FLUSH_RETRY_MSEC	10
 
 #define LOGWR_COPY_LOG_BUFFER_NPAGES      LOGPB_BUFFER_NPAGES_LOWER
 
@@ -2120,7 +2121,7 @@ logwr_set_tde_algorithm (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr, const TD
 #if defined(SERVER_MODE)
 static int logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p, LOG_PAGEID fpageid,
 					int mode, LOGWR_MODE orig_mode, bool copy_from_first_phy_page,
-					bool * log_cs_owned);
+					bool * log_cs_owned, bool * missed_flush_busy);
 static bool logwr_unregister_writer_entry (LOGWR_ENTRY * wr_entry, int status);
 static int logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used_size, int *status,
 				 LOGWR_ENTRY * entry, bool copy_from_file);
@@ -2141,12 +2142,14 @@ static void logwr_update_last_sent_eof_lsa (LOGWR_ENTRY * entry);
  *   mode(in):
  *   orig_mode(in): the strongest mode the client has requested
  *   log_cs_owned(out): true if LOG_CS was entered here for a DELAY entry
+ *   missed_flush_busy(out): true if a flush was missed but LOG_CS was busy, so the entry is set to WAIT
  *
  * Note: an ASYNC LWT that missed a flush while sending is set to DELAY instead of WAIT if LOG_CS is free.
  */
 static int
 logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p, LOG_PAGEID fpageid, int mode,
-			     LOGWR_MODE orig_mode, bool copy_from_first_phy_page, bool * log_cs_owned)
+			     LOGWR_MODE orig_mode, bool copy_from_first_phy_page, bool * log_cs_owned,
+			     bool * missed_flush_busy)
 {
   LOGWR_ENTRY *entry;
   int rv;
@@ -2156,6 +2159,7 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
 
   *wr_entry_p = NULL;
   *log_cs_owned = false;
+  *missed_flush_busy = false;
   rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
 
   entry = writer_info->writer_list;
@@ -2210,12 +2214,13 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
 	   * while it waits, which sets entry->eof_lsa (covered above).
 	   * Only if LOG_CS is free now: a holder such as logpb_backup () flushes and keeps LOG_CS for seconds, so a
 	   * DELAY would wait for all of it, while a WAIT is woken by that flush. Trying without waiting is safe under
-	   * these mutexes, and if it fails, WAIT is what this LWT did before. */
+	   * these mutexes. If it fails, the LWT waits as WAIT but only for a short time and then tries again: the
+	   * holder is often a flush that has already woken the LWTs, and the next flush may not come soon. */
 	  eof_lsa = log_Gl.hdr.eof_lsa.load ();
 	  if (orig_mode == LOGWR_MODE_ASYNC && LSA_ISNULL (&entry->eof_lsa) && !LSA_ISNULL (&entry->last_sent_eof_lsa)
 	      && LSA_LT (&entry->last_sent_eof_lsa, &eof_lsa)
 	      && !logtb_is_interrupted (thread_p, false, &continue_checking)
-	      && csect_enter (thread_p, CSECT_LOG, NOT_WAIT) == NO_ERROR)
+	      && !(*missed_flush_busy = (csect_enter (thread_p, CSECT_LOG, NOT_WAIT) != NO_ERROR)))
 	    {
 	      logwr_er_log ("logwr_register_writer_entry, missed flush: last_sent_eof_lsa(%lld|%d) < "
 			    "eof_lsa(%lld|%d)\n", LSA_AS_ARGS (&entry->last_sent_eof_lsa), LSA_AS_ARGS (&eof_lsa));
@@ -2640,6 +2645,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
   int error_code;
   bool check_cs_own = false;
   bool log_cs_owned = false;
+  bool missed_flush_busy = false;
   bool is_interrupted = false;
   bool copy_from_file = false;
   bool need_cs_exit_after_send = true;
@@ -2681,7 +2687,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
       /* Register the writer at the list and wait until LFT start to work */
       rv = pthread_mutex_lock (&writer_info->flush_start_mutex);
       error_code = logwr_register_writer_entry (&entry, thread_p, first_pageid, mode, orig_mode,
-						copy_from_first_phy_page, &log_cs_owned);
+						copy_from_first_phy_page, &log_cs_owned, &missed_flush_busy);
       if (error_code != NO_ERROR)
 	{
 	  pthread_mutex_unlock (&writer_info->flush_start_mutex);
@@ -2693,7 +2699,19 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	{
 	  bool continue_checking = true;
 
-	  if (mode == LOGWR_MODE_ASYNC)
+	  if (missed_flush_busy)
+	    {
+	      /* try the DELAY again soon (see logwr_register_writer_entry) */
+	      timeout = LOGWR_MISSED_FLUSH_RETRY_MSEC;
+	      clock_gettime (CLOCK_REALTIME, &to);
+	      to.tv_nsec += LOGWR_MISSED_FLUSH_RETRY_MSEC * 1000000L;
+	      if (to.tv_nsec >= 1000000000L)
+		{
+		  to.tv_sec++;
+		  to.tv_nsec -= 1000000000L;
+		}
+	    }
+	  else if (mode == LOGWR_MODE_ASYNC)
 	    {
 	      timeout = LOGWR_THREAD_SUSPEND_TIMEOUT;
 	      to.tv_sec = time (NULL) + timeout;
@@ -2712,8 +2730,10 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	    {
 	      pthread_mutex_unlock (&writer_info->flush_start_mutex);
 
+	      /* After the retry wait, DONE makes the next registration check for a missed flush again,
+	       * while DELAY would wait on LOG_CS whoever holds it. */
 	      rv = pthread_mutex_lock (&writer_info->flush_end_mutex);
-	      if (logwr_unregister_writer_entry (entry, LOGWR_STATUS_DELAY))
+	      if (logwr_unregister_writer_entry (entry, missed_flush_busy ? LOGWR_STATUS_DONE : LOGWR_STATUS_DELAY))
 		{
 		  pthread_cond_signal (&writer_info->flush_end_cond);
 		}
