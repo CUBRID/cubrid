@@ -188,15 +188,31 @@ case "${1:-startup}" in
       || fail 'could not create t_keep again'
 
     # The range is that of the new page size, not that of the database being replaced: 8192 is out of range for 4K
-    # pages but in range for 16K pages.
-    configure 8192
+    # pages but in range for 16K pages. So are the other parameters: index_scan_oid_buffer_size=256K is 16 pages of
+    # 16K, the most it may be, and 64 pages of 4K.
+    printf '[common]\noos_trigger_threshold=8192\n[@oos_threshold_4k]\nindex_scan_oid_buffer_size=256K\n' \
+      > "$CUBRID_CONF_FILE"
     cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=16K \
       -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 \
-      || fail 'createdb -r rejected threshold 8192 for a 16K database replacing a 4K one'
-    select_db oos_threshold_4k 8192
+      || fail 'createdb -r rejected parameters valid for a 16K database replacing a 4K one'
+    select_db oos_threshold_4k '8192 and index_scan_oid_buffer_size=256K'
     query oos_threshold_4k 'select count (*) from db_class where class_name = '"'"'t_keep'"'"'' \
       || fail 'could not query the replaced database'
     grep -qE '^ +0 *$' "$work_dir/output" || fail 'createdb -r did not replace the database'
+    query oos_threshold_4k 'create table t_keep (a int); insert into t_keep values (16)' \
+      || fail 'could not create t_keep in the 16K database'
+
+    # The other way, 256K is out of range for 4K pages: createdb -r stops before it removes the 16K database.
+    printf '[common]\noos_trigger_threshold=0\n[@oos_threshold_4k]\nindex_scan_oid_buffer_size=256K\n' \
+      > "$CUBRID_CONF_FILE"
+    rc=0
+    cubrid createdb -r --db-volume-size=20M --log-volume-size=20M --db-page-size=4K \
+      -F "$work_dir/db4k" oos_threshold_4k en_US.utf8 < /dev/null > "$work_dir/output" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] \
+      || fail "createdb -r with index_scan_oid_buffer_size=256K on 4K returned $rc instead of a normal error"
+    grep -qi 'index_scan_oid_buffer_size' "$work_dir/output" || fail 'createdb -r did not name index_scan_oid_buffer_size'
+    query oos_threshold_4k 'select a from t_keep' || fail 'the 16K database createdb -r failed to replace did not open'
+    grep -qE '^ +16 *$' "$work_dir/output" || fail 'the 16K database createdb -r failed to replace lost its rows'
     printf 'PASS: OOS threshold createdb -r checks\n'
     ;;
   copy)
