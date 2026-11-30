@@ -383,9 +383,9 @@ lob_locator_free (lob_locator_entry *&entry)
 static void
 tx_lob_delete_committed_file (cubthread::entry *thread_p, const char *locator)
 {
-  /* A transaction that is not active runs the postpone at once. Here that is only the coordinator of a two-phase
-   * commit, whose commit decision is already on disk; a participant logged its postpones before it prepared
-   * (tx_lob_locator_prepare). */
+  /* A transaction that is not active, or log_No_logging, runs the postpone at once. A participant of a two-phase
+   * commit logged its postpones before it prepared (tx_lob_locator_prepare); the coordinator (dblink) commits locally
+   * while still active. */
   if (vacuum_log_es_delete_postpone (thread_p, locator) != NO_ERROR)
     {
       /* Keep the file: a leak, never a row pointing to a deleted file. */

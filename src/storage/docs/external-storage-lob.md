@@ -92,7 +92,8 @@ do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELET
 `LOB_TRANSIENT_DELETED` file (committed by an earlier transaction) is not deleted at commit: a postpone
 (`RVES_DELETE_POSTPONE`) appends `RVES_NOTIFY_VACUUM_COMMITTED` under the deleter's MVCCID after the commit record, and
 vacuum deletes the file once that record is on disk and no snapshot sees the old row; standalone deletes it once the
-commit is on disk. A `LOB_TRANSIENT_DELETED` entry undone by a savepoint rollback is forgotten without a delete. Preserve the locator states and rollback name restoration in
+commit is on disk. A `LOB_TRANSIENT_DELETED` entry undone by a savepoint rollback is forgotten without a delete.
+Preserve the locator states and rollback name restoration in
 `tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp).
 
 ## Gotchas
