@@ -43,6 +43,7 @@ namespace stmt_cache
   {
     MOP user;
     unsigned int auth_epoch;
+    unsigned int generation;	/* of the store when recorded (store::put ()) */
     int num_classes;		/* parser->num_lcks_classes; their privileges follow the struct */
   };
 
@@ -122,12 +123,13 @@ namespace stmt_cache
   }
 
   void
-  make_record (DB_SESSION *session)
+  store::make_record (DB_SESSION *session)
   {
     PARSER_CONTEXT *parser = session->parser;
     bool unkept = false;
 
     assert (session->stmt_cache_record == NULL);
+    sync ();
     /* a session variable: its value is no class's */
     if (db_statement_count (session) != 1 || session->statements[0]->flag.cannot_prepare
 	|| !keeps_type (db_get_statement_type (session, 1)) || pt_has_session_variable (parser, session->statements[0]))
@@ -170,6 +172,7 @@ namespace stmt_cache
       }
     record->user = Au_user;
     record->auth_epoch = au_authorization_cache_epoch ();
+    record->generation = m_generation;
     record->num_classes = parser->num_lcks_classes;
     for (int i = 0; i < parser->num_lcks_classes; i++)
       {
@@ -314,7 +317,7 @@ namespace stmt_cache
   {
     assert (has_record (session));
     sync ();
-    if (m_entries.empty ())
+    if (m_entries.empty () || record_of (session)->generation != m_generation)
       {
 	db_close_session (session);
 	return;
@@ -349,12 +352,5 @@ namespace stmt_cache
 	drop (e);
       }
     m_generation++;
-  }
-
-  unsigned int
-  store::generation ()
-  {
-    sync ();
-    return m_generation;
   }
 }

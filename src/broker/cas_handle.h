@@ -156,7 +156,6 @@ struct t_srv_handle
   char is_updatable;
   char query_info_flag;
   char is_pooled;
-  unsigned int stmt_cache_generation;	/* of the statement cache when prepared */
   char need_force_commit;
   char auto_commit_mode;
   char forward_only_cursor;
@@ -191,7 +190,7 @@ extern void hm_session_free (T_SRV_HANDLE * srv_handle);
 extern void *hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode);
 extern void hm_stmt_cache_put (const char *sql, char flag, char auto_commit_mode, void *session);
 extern void hm_stmt_cache_clear (void);
-extern unsigned int hm_stmt_cache_generation (void);
+extern void hm_stmt_cache_record (void *session);
 extern void hm_col_update_info_clear (T_COL_UPDATE_INFO * col_update_info);
 extern void hm_col_update_info_free (T_QUERY_RESULT * q_result);
 #if defined (ENABLE_UNUSED_FUNCTION)

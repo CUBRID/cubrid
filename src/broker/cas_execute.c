@@ -1467,8 +1467,8 @@ stmt_cache_serves (int flag, int replace_rule_idx)
 
 /*
  * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text:
- *   one recorded at its PREPARE (stmt_cache_serves ()), still the handle's compilation, prepared in the current cache
- *   generation, and with no result column the reply left untyped
+ *   one recorded at its PREPARE (stmt_cache_serves ()), still the handle's compilation, and with no result column the
+ *   reply left untyped
  */
 void
 ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
@@ -1489,10 +1489,6 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
 	{
 	  return;
 	}
-    }
-  if (srv_handle->stmt_cache_generation != hm_stmt_cache_generation ())
-    {
-      return;
     }
 
   hm_stmt_cache_put (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session);
@@ -1724,14 +1720,11 @@ prepare_compiled:
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
-  if (stmt_cache_serves (flag, replace_rule_idx))
+  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
+      && !stmt_cache::has_record (session))
     {
-      srv_handle->stmt_cache_generation = hm_stmt_cache_generation ();
-      if (session != NULL && srv_handle->is_prepared == TRUE && !stmt_cache::has_record (session))
-	{
-	  /* recorded now, in the transaction the compilation checked its privileges in */
-	  stmt_cache::make_record (session);
-	}
+      /* recorded now, in the transaction the compilation checked its privileges in */
+      hm_stmt_cache_record (session);
     }
 
 prepare_result_set:

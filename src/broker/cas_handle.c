@@ -443,12 +443,11 @@ hm_stmt_cache_clear (void)
     }
 }
 
-unsigned int
-hm_stmt_cache_generation (void)
+/* called only while the cache is on, as hm_stmt_cache_put () */
+void
+hm_stmt_cache_record (void *session)
 {
-  STMT_CACHE_STORE *store = stmt_cache_get ();
-
-  return (store != NULL) ? store->generation () : 0;
+  stmt_cache_get ()->make_record ((DB_SESSION *) session);
 }
 
 void
