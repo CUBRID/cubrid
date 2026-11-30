@@ -524,7 +524,7 @@ class internal_lob_issued_locators
     }
 
   private:
-    static constexpr std::size_t MAX_KEYS = 1024 * 1024;	/* a bound, not a cache: a dropped locator only gets checked */
+    static constexpr std::size_t MAX_KEYS = 23000;	/* about 1MB a session; a dropped locator only gets checked */
 
     std::mutex m_mutex;
     std::unordered_set<std::uint64_t> m_keys[2];	/* [0] the latest, [1] the ones before */
