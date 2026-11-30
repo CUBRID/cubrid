@@ -587,6 +587,8 @@ enum param_id
   PRM_ID_MVCC_REEVALUATE_AT_FORCE,
 
   PRM_ID_INDEX_BUILD_PARALLEL_LEAF,
+
+  PRM_ID_ENABLE_ACCOUNT_POLICY,
   PRM_ID_OOS_TRIGGER_THRESHOLD,
 
   /* change PRM_LAST_ID when adding new system parameters */
