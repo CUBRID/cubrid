@@ -1384,6 +1384,8 @@ ux_database_shutdown (bool request_server)
 {
   if (db_get_connect_status () != 0)	// only if connected to db
     {
+      /* a kept compilation lives in this connection's workspace */
+      hm_stmt_cache_clear ();
       if (request_server)
 	{
 	  db_shutdown ();
