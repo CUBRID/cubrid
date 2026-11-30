@@ -25,7 +25,6 @@
  * When an entry is added here please ensure that the msg/<locale>/cubrid.msg
  * files are updated with matching error strings. See message_catalog.c for
  * details.
- * The error codes must also be added to compat/dbi_compat.h
  * ER_LAST_ERROR must also be updated.
  * In case of common,  
  * cci repository source (src/cci/base_error_code.h) must be updated,
@@ -1829,10 +1828,11 @@
 #define ER_SES_LOGIN_NOT_RESTORED                   -1422
 
 #define ER_LOG_RESTORE_INCOMPLETE                   -1423
+#define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
 
-#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1424
+#define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1425
 
-#define ER_LAST_ERROR                               -1425
+#define ER_LAST_ERROR                               -1426
 
 /*
  * CAUTION!

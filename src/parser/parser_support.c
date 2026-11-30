@@ -12968,7 +12968,8 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
       return node;
     }
 
-  if (strlen (original_name) >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_SCHEMA_LENGTH)
+  /* The name is stored in lower case, which can be longer than the name as typed. */
+  if (intl_identifier_lower_string_size (original_name) >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_SCHEMA_LENGTH)
     {
       PT_ERRORf2 (parser, node,
 		  "Object name [%s] not allowed. It cannot exceed %d bytes.",
@@ -13025,7 +13026,14 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
   user_specified_name = pt_append_string (parser, downcase_resolved_name, ".");
   user_specified_name = pt_append_string (parser, user_specified_name, original_name);
 
-  assert (intl_identifier_lower_string_size (user_specified_name) < DB_MAX_IDENTIFIER_LENGTH);
+  if (intl_identifier_lower_string_size (user_specified_name) >= DB_MAX_IDENTIFIER_LENGTH)
+    {
+      PT_ERRORf2 (parser, node,
+		  "Object name [%s] not allowed. It cannot exceed %d bytes.",
+		  user_specified_name, DB_MAX_IDENTIFIER_LENGTH - 1);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
 
   if (PT_IS_NAME_NODE (node))
     {
