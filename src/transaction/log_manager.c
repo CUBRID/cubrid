@@ -16073,9 +16073,9 @@ end:
  *
  * return       : NO_ERROR if lsa is in the range, ER_CDC_INVALID_LOG_LSA otherwise
  * lsa (in)     : start lsa requested by a CDC client
- * at_end (out) : true if lsa equals nxio_lsa, the lowest lsa not yet written to disk. A record that starts there
- *                is still only in the log page buffer, or is not appended yet, so it cannot be read from disk to
- *                validate. It is a valid position to resume from, since the next record starts there.
+ * at_end (out) : true if lsa equals nxio_lsa. nxio_lsa is always append_lsa or the start of the record being
+ *                appended, so it is a record boundary and a valid position to resume from. No complete record
+ *                starting there is on disk yet.
  */
 static int
 cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
@@ -16087,11 +16087,11 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
   char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT], *aligned_log_pgbuf;
   int vdes = NULL_VOLDES;
 
-  int begin = log_Gl.hdr.last_deleted_arv_num + 1;
-  int end = log_Gl.hdr.nxarv_num;
+  int begin = 0;
+  int end = 0;
   char arv_name[PATH_MAX] = "\0";
   LOG_ARV_HEADER *arv_hdr = NULL;
-  int num_arvs = end - begin;
+  int num_arvs = 0;
 
   int error_code = NO_ERROR;
 
@@ -16104,10 +16104,13 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
   log_pgptr = (LOG_PAGE *) aligned_log_pgbuf;
   LOG_CS_ENTER_READ_MODE (thread_p);
 
-  /* Read nxio_lsa after LOG_CS is acquired. A backup can hold LOG_CS for a long time while it copies the active log,
-   * and the log flush advances nxio_lsa as soon as the backup releases LOG_CS. Every writer of nxio_lsa holds LOG_CS
-   * in write mode. */
+  /* Read the log state under LOG_CS so that it matches the log checked below; every writer of nxio_lsa and of the
+   * archive numbers holds LOG_CS in write mode. A flush queued behind a long backup may advance nxio_lsa before this
+   * thread gets LOG_CS. */
   nxio_lsa = log_Gl.append.get_nxio_lsa ();
+  begin = log_Gl.hdr.last_deleted_arv_num + 1;
+  end = log_Gl.hdr.nxarv_num;
+  num_arvs = end - begin;
 
   if (num_arvs == 0)
     {
@@ -16222,8 +16225,8 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
 
   if (at_end)
     {
-      /* Do not read the log at nxio_lsa; it is not on disk yet. cdc_loginfo_producer_execute () does not read a record
-       * at next_extraction_lsa while LSA_GE (next_extraction_lsa, nxio_lsa) holds. */
+      /* nxio_lsa is a record boundary, so there is no record to search for. cdc_loginfo_producer_execute () does not
+       * read a record at next_extraction_lsa while LSA_GE (next_extraction_lsa, nxio_lsa) holds. */
       cdc_log ("cdc_validate_lsa : LOG_LSA (%lld | %d) validation success at the end of the log", LSA_AS_ARGS (lsa));
       return NO_ERROR;
     }
