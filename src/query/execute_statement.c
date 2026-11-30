@@ -1423,7 +1423,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   /*
-   * RESET serial: min = new_val; cur = new_val; started = 0 */
+   * RESET serial: min = new_val; start = new_val; cur = new_val; started = 0 */
 
   obj_tmpl = dbt_edit_object (serial_object);
   if (obj_tmpl == NULL)
@@ -1434,6 +1434,12 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &new_val);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &new_val);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -3176,6 +3182,11 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (cur_val_change)
 	{
 	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &start_val);
+	  if (error < 0)
+	    {
+	      goto end;
+	    }
+	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &start_val);
 	  if (error < 0)
 	    {
 	      goto end;
