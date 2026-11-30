@@ -469,6 +469,9 @@ static QO_PLAN *qo_plan_top_scan (QO_PLAN * plan);
 static double qo_limit_rows (QO_ENV * env);
 static void qo_price_limit_guess (QO_ENV * env);
 static double qo_orderby_limit_fraction (QO_ENV * env);
+static bool qo_term_sel_has_stats (QO_TERM * term);
+static QO_NODE *qo_term_join_node (QO_ENV * env, QO_TERM * term);
+static bool qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor);
 static bool qo_scan_has_join_term (QO_PLAN * plan);
 static double qo_scan_limit_fraction (QO_PLAN * plan);
 static bool qo_index_keeps_asc_key_order (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp);
@@ -6635,13 +6638,21 @@ qo_plan_priced_limit_guess (QO_PLAN * plan)
  *	 for LIMIT / hit_prob rows, the same share for two tables). The rows of the query are the product of the node
  *	 cardinalities and the term selectivities, as the join infos compute them; a term evaluated after the join
  *	 (inst_num ()) does not stop the scan earlier.
+ *
+ *	 CBRD-28454. The inner of a semi, anti or left outer join does not multiply the rows: an outer row is kept
+ *	 when it has a match (semi), when it has none (anti), or once at least (left outer), by the m rows of the
+ *	 inner that match it, as the join infos compute them (qo_orderby_limit_join_factor ()). A term whose
+ *	 selectivity no statistics back (qo_term_sel_has_stats ()), like a function of a column, does not lower the
+ *	 rows: its default selectivity would charge the scan for a filter it most likely does not have.
  */
 static double
 qo_orderby_limit_fraction (QO_ENV * env)
 {
   PT_NODE *tree = QO_ENV_PT_TREE (env);
   PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
-  double limit, rows;
+  QO_NODE *node;
+  QO_TERM *term;
+  double limit, rows, factor;
   int i;
 
   if (tree == NULL || parser == NULL || tree->node_type != PT_SELECT || tree->info.query.order_by == NULL
@@ -6658,17 +6669,115 @@ qo_orderby_limit_fraction (QO_ENV * env)
   rows = 1.0;
   for (i = 0; i < env->Nnodes; i++)
     {
-      rows *= MAX (1.0, QO_NODE_NCARD (QO_ENV_NODE (env, i)));
+      node = QO_ENV_NODE (env, i);
+      if (qo_orderby_limit_join_factor (env, node, &factor))
+	{
+	  rows *= factor;
+	}
+      else
+	{
+	  rows *= MAX (1.0, QO_NODE_NCARD (node));
+	}
     }
   for (i = 0; i < env->Nterms; i++)
     {
-      if (QO_TERM_CLASS (QO_ENV_TERM (env, i)) != QO_TC_TOTALLY_AFTER_JOIN)
+      term = QO_ENV_TERM (env, i);
+      if (QO_TERM_CLASS (term) != QO_TC_TOTALLY_AFTER_JOIN && qo_term_join_node (env, term) == NULL
+	  && qo_term_sel_has_stats (term))
 	{
-	  rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (env, i));
+	  rows *= QO_TERM_SELECTIVITY (term);
 	}
     }
 
   return MIN (1.0, limit / MAX (1.0, rows));
+}
+
+/*
+ * qo_term_sel_has_stats () - is the selectivity of a term backed by statistics
+ *   return: true for a join term, a term on an index key or a term priced by a histogram; false for a term priced by
+ *	     a default selectivity, like a function of a column
+ *   term(in):
+ */
+static bool
+qo_term_sel_has_stats (QO_TERM * term)
+{
+  return QO_IS_EDGE_TERM (term) || QO_TERM_CAN_USE_INDEX (term) > 0
+    || QO_TERM_IS_FLAGED (term, QO_TERM_SEL_FROM_HISTOGRAM);
+}
+
+/*
+ * qo_term_join_node () - the inner node of a semi, anti or left outer join that a term is evaluated at
+ *   return: the node, or NULL for a term of an inner join or of the WHERE clause
+ *   env(in):
+ *   term(in):
+ */
+static QO_NODE *
+qo_term_join_node (QO_ENV * env, QO_TERM * term)
+{
+  QO_NODE *node;
+  int i;
+
+  if (QO_TERM_LOCATION (term) <= 0)
+    {
+      return NULL;
+    }
+  for (i = 0; i < env->Nnodes; i++)
+    {
+      node = QO_ENV_NODE (env, i);
+      if (QO_NODE_LOCATION (node) == QO_TERM_LOCATION (term)
+	  && (QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_SEMI || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_ANTI
+	      || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_LEFT_OUTER))
+	{
+	  return node;
+	}
+    }
+  return NULL;
+}
+
+/*
+ * qo_orderby_limit_join_factor () - how the inner of a semi, anti or left outer join changes the rows of the query
+ *   return: true for such a node, with *factor set
+ *   env(in):
+ *   node(in):
+ *   factor(out): min (1, m) for a semi join, 1 - min (1, m) for an anti join, max (1, m) for a left outer join, m the
+ *		  rows of the node that match an outer row (its cardinality times the selectivity of its terms)
+ */
+static bool
+qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor)
+{
+  QO_TERM *term;
+  double m;
+  int i;
+
+  if (QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_SEMI && QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_ANTI
+      && QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_LEFT_OUTER)
+    {
+      return false;
+    }
+
+  m = MAX (1.0, QO_NODE_NCARD (node));
+  for (i = 0; i < env->Nterms; i++)
+    {
+      term = QO_ENV_TERM (env, i);
+      if (QO_TERM_CLASS (term) != QO_TC_TOTALLY_AFTER_JOIN && qo_term_join_node (env, term) == node)
+	{
+	  m *= QO_TERM_SELECTIVITY (term);
+	}
+    }
+
+  switch (QO_NODE_PT_JOIN_TYPE (node))
+    {
+    case PT_JOIN_SEMI:
+      *factor = MIN (1.0, m);
+      break;
+    case PT_JOIN_ANTI:
+      *factor = 1.0 - MIN (1.0, m);
+      break;
+    default:
+      *factor = MAX (1.0, m);
+      break;
+    }
+  return true;
 }
 
 /*
