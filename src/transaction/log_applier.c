@@ -12517,6 +12517,12 @@ la_need_filter_out (LA_ITEM * item)
 
   filter = &la_Info.repl_filter;
 
+  /* without a filter no item is excluded; decide it before touching the class name, which is read for every row */
+  if (filter->type == REPL_FILTER_NONE)
+    {
+      return false;
+    }
+
   len = strlen (item->class_name);
   /* In pt_append_name(), only "[", "]" is used. */
   if (item->class_name[0] == '[' && item->class_name[len - 1] == ']')
