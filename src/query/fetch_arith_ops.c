@@ -4976,6 +4976,21 @@ fetch_op_estimated_table_rows (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 }
 
 
+/* T_LAST_ANALYZED, T_ANALYZED_STRATEGY */
+static int
+fetch_op_last_analyzed (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_right = a->peek_right;
+
+  if (qdata_get_last_analyzed (thread_p, peek_right, arithptr->value, arithptr->opcode) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+
 /* T_COLLECTION_TO_STRING */
 static int
 fetch_op_collection_to_string (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
@@ -5388,6 +5403,9 @@ fetch_arith_op (OPERATOR_TYPE opcode)
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
       return fetch_op_estimated_table_rows;
+    case T_LAST_ANALYZED:
+    case T_ANALYZED_STRATEGY:
+      return fetch_op_last_analyzed;
     case T_COLLECTION_TO_STRING:
       return fetch_op_collection_to_string;
     default:

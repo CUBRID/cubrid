@@ -462,6 +462,7 @@ public class SymbolStack {
                         "ROWNUM",
 
                         // information
+                        "ANALYZED_STRATEGY",
                         "CHARSET",
                         "COERCIBILITY",
                         "COLLATION",
@@ -478,6 +479,7 @@ public class SymbolStack {
                         "INDEX_CARDINALITY",
                         "INET_ATON",
                         "INET_NTOA",
+                        "LAST_ANALYZED",
                         "LAST_INSERT_ID",
                         "LIST_DBS",
                         "ROW_COUNT",

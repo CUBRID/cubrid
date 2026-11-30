@@ -71,7 +71,8 @@ static const int DIRECTORY_SIZE = REPR_ITEM_SIZE * 2;
 
 /* class information record: every byte is a field or reserved, and the reserved tail is zero */
 static const int CLS_INFO_SIZE = 56;
-static const int CLS_INFO_RESERVED_OFF = 40;
+static const int CLS_INFO_STATS_STRATEGY_OFF = 40;
+static const int CLS_INFO_RESERVED_OFF = 44;
 
 /* disk representation header */
 static const int DISK_REPR_N_FIXED_OFF = 4;
@@ -325,6 +326,11 @@ check_class_records (const char *class_name, int *n_btstats_out)
       if (repr_id == NULL_REPRID)
 	{
 	  EXPECT_EQ (CLS_INFO_SIZE, (int) record.size ());
+	  if ((int) record.size () == CLS_INFO_SIZE)
+	    {
+	      /* the test analyzes the class WITH FULLSCAN */
+	      EXPECT_EQ (1, OR_GET_INT (record.data () + CLS_INFO_STATS_STRATEGY_OFF)) << "class information, strategy";
+	    }
 	  expect_zero_gaps (record, {{"class information, reserved", CLS_INFO_RESERVED_OFF, CLS_INFO_SIZE}});
 	}
       else

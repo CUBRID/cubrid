@@ -97,6 +97,7 @@ struct cls_info
   INT64 ci_tot_objects;		/* total number of objects for this class */
   unsigned int ci_time_stamp;	/* timestamp of last update */
   OID ci_rep_dir;		/* representation directory record OID */
+  int ci_stats_strategy;	/* how ci_time_stamp's statistics were collected: 0 sampling, 1 full scan */
 };				/* class specific information */
 
 typedef struct catalog_access_info CATALOG_ACCESS_INFO;
@@ -123,7 +124,7 @@ struct catalog_access_info
 #endif
 
 #define CLS_INFO_INITIALIZER \
-  { HFID_INITIALIZER, 0, 0, 0, { NULL_PAGEID, NULL_SLOTID, NULL_VOLID } }
+  { HFID_INITIALIZER, 0, 0, 0, { NULL_PAGEID, NULL_SLOTID, NULL_VOLID }, 0 }
 
 #define catalog_free_class_info_and_init(class_info_p) \
   do \

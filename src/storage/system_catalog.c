@@ -143,8 +143,9 @@ static int rv;
 #define CATALOG_CLS_INFO_REP_DIR_OFF       24
 #define CATALOG_CLS_INFO_TOT_OBJS64_OFF    32	/* INT64 row count (CBRD-27140), in the once-reserved tail. The 32-bit
 						 * TOT_OBJS slot above is written as zero and is not read. */
+#define CATALOG_CLS_INFO_STATS_STRATEGY_OFF 40
 #define CATALOG_CLS_INFO_SIZE              56
-#define CATALOG_CLS_INFO_RESERVED          16	/* bytes after TOT_OBJS64 that writers still zero-fill */
+#define CATALOG_CLS_INFO_RESERVED          12	/* bytes after STATS_STRATEGY that writers still zero-fill */
 
 #define CATALOG_REPR_ITEM_PAGEID_PAGEID_OFF   0
 #define CATALOG_REPR_ITEM_PAGEID_VOLID_OFF    4
@@ -533,6 +534,7 @@ catalog_get_class_info_from_record (CLS_INFO * class_info_p, char *rec_p)
 
   OR_GET_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
+  class_info_p->ci_stats_strategy = OR_GET_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF);
 }
 
 static void
@@ -549,6 +551,7 @@ catalog_put_class_info_to_record (char *rec_p, CLS_INFO * class_info_p)
 
   OR_PUT_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   OR_PUT_INT64 (rec_p + CATALOG_CLS_INFO_TOT_OBJS64_OFF, &class_info_p->ci_tot_objects);
+  OR_PUT_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF, class_info_p->ci_stats_strategy);
 }
 
 static void

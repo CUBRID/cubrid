@@ -7888,6 +7888,82 @@ exit:
 }
 
 /*
+ * qdata_get_last_analyzed () - when and how the statistics of a table were last collected
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)      : thread context
+ *   db_table_name(in) : string DB_VALUE holding the unique_name of the table
+ *   result_p(out)     : DATETIME for T_LAST_ANALYZED, INTEGER for T_ANALYZED_STRATEGY (0 sampling, 1 full scan);
+ *                       NULL for a table that does not exist or was never analyzed
+ *   op(in)            : which of the two to return
+ *
+ * Note: CLS_INFO has no versions, so the value is the catalog's at the time of the read, not the snapshot's.
+ */
+int
+qdata_get_last_analyzed (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name, DB_VALUE * result_p, OPERATOR_TYPE op)
+{
+  const char *unique_name_str;
+  char lower_name[SM_MAX_IDENTIFIER_LENGTH];
+  OID class_oid;
+  CLS_INFO *cls_info_p;
+  DB_VALUE timestamp_val;
+  int error = NO_ERROR;
+  int str_len;
+
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (db_table_name))
+    {
+      return NO_ERROR;
+    }
+
+  if (!QSTR_IS_CHAR (DB_VALUE_DOMAIN_TYPE (db_table_name)))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Arguments type mismatching.");
+      return ER_UNEXPECTED;
+    }
+
+  str_len = db_get_string_size (db_table_name);
+  unique_name_str = db_get_string (db_table_name);
+  if (str_len < 0 || str_len >= SM_MAX_IDENTIFIER_LENGTH || unique_name_str == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  intl_identifier_lower (unique_name_str, lower_name);
+
+  if (xlocator_find_class_oid (thread_p, lower_name, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
+    {
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  cls_info_p = catalog_get_class_info (thread_p, &class_oid, NULL);
+  if (cls_info_p == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  /* a class never analyzed also has a zero strategy, which would read as sampling */
+  if (cls_info_p->ci_time_stamp != 0)
+    {
+      if (op == T_LAST_ANALYZED)
+	{
+	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
+	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
+	}
+      else
+	{
+	  assert (op == T_ANALYZED_STRATEGY);
+	  db_make_int (result_p, cls_info_p->ci_stats_strategy);
+	}
+    }
+
+  catalog_free_class_info_and_init (cls_info_p);
+  return error;
+}
+
+/*
  * qdata_tuple_to_values_array () - construct an array of values from a
  *				    tuple descriptor
  * return : error code or NO_ERROR
