@@ -317,6 +317,7 @@ static void ux_database_shutdown_for_reconnect (void);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
 static bool stmt_cache_is_on (void);
+static bool stmt_cache_serves (int flag, int replace_rule_idx);
 static unsigned char set_extended_cas_type (T_CCI_U_TYPE u_set_type, DB_TYPE db_type);
 static short encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_type);
 static int ux_get_generated_keys_server_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
@@ -1450,10 +1451,20 @@ stmt_cache_is_on (void)
   return cas_shard_flag == OFF && shm_appl->statement_cache_size > 0;
 }
 
+/* a PREPARE the statement cache serves: no flag that changes its compilation or its reply, no query replace. Decided
+ * here once: an execution clears XASL_CACHE_PINNED and a demote the replace. */
+static bool
+stmt_cache_serves (int flag, int replace_rule_idx)
+{
+  return stmt_cache_is_on () && replace_rule_idx < 0
+    && !(flag & (CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
+		 | CCI_PREPARE_XASL_CACHE_PINNED));
+}
+
 /*
  * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text:
- *   one the statement cache recorded at PREPARE (stmt_cache::make_record ()), prepared in the current cache generation,
- *   with no flag that changes its compilation or its PREPARE reply and no result column the reply left untyped
+ *   one recorded at its PREPARE (stmt_cache_serves ()), still the handle's compilation, prepared in the current cache
+ *   generation, and with no result column the reply left untyped
  */
 void
 ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
@@ -1462,11 +1473,9 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
   T_QUERY_RESULT *q_result = srv_handle->q_result;
   int i;
 
-  if (!stmt_cache_is_on () || session == NULL || !stmt_cache::has_record (session) || srv_handle->schema_type >= 0
-      || srv_handle->is_prepared != TRUE || srv_handle->replace_rule_idx >= 0 || srv_handle->num_q_result != 1
-      || q_result == NULL
-      || (srv_handle->prepare_flag & (CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
-				      | CCI_PREPARE_XASL_CACHE_PINNED | CCI_PREPARE_CALL)))
+  /* a schema info handle holds no DB_SESSION */
+  if (!stmt_cache_is_on () || srv_handle->schema_type >= 0 || session == NULL || !stmt_cache::has_record (session)
+      || srv_handle->is_prepared != TRUE || srv_handle->num_q_result != 1 || q_result == NULL)
     {
       return;
     }
@@ -1630,7 +1639,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       goto prepare_result_set;
     }
 
-  if (stmt_cache_is_on ())
+  if (stmt_cache_serves (flag, replace_rule_idx))
     {
       session = (DB_SESSION *) hm_stmt_cache_take (sql_stmt, (char) flag, auto_commit_mode);
       if (session != NULL)
@@ -1712,7 +1721,8 @@ prepare_compiled:
       srv_handle->is_prepared = TRUE;
     }
   srv_handle->stmt_cache_generation = hm_stmt_cache_generation ();
-  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_is_on () && !stmt_cache::has_record (session))
+  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
+      && !stmt_cache::has_record (session))
     {
       /* recorded now, in the transaction the compilation checked its privileges in */
       stmt_cache::make_record (session, sql_stmt);
