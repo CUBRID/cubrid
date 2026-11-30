@@ -69,7 +69,8 @@
 #define DEFAULT_JDBC_CACHE_LIFE_TIME    1000
 #define DEFAULT_PROXY_MAX_PREPARED_STMT_COUNT 10000
 #define DEFAULT_CAS_MAX_PREPARED_STMT_COUNT 2000
-#define DEFAULT_STATEMENT_CACHE_SIZE 64
+#define DEFAULT_STATEMENT_CACHE_SIZE "64"
+#define MAX_STATEMENT_CACHE_SIZE 1024
 #define DEFAULT_MONITOR_HANG_INTERVAL   60
 #define DEFAULT_HANG_TIMEOUT            60
 #define DEFAULT_RECONNECT_TIME          "600s"
@@ -983,9 +984,11 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  goto conf_error;
 	}
 
-      br_info[num_brs].statement_cache_size =
-	ini_getint (ini, sec_name, "STATEMENT_CACHE_SIZE", DEFAULT_STATEMENT_CACHE_SIZE, &lineno);
-      if (br_info[num_brs].statement_cache_size < 0)
+      /* 0 turns the cache off, so a value that does not parse is an error, not the 0 of ini_getint () */
+      INI_GETSTR_CHK (s, ini, sec_name, "STATEMENT_CACHE_SIZE", DEFAULT_STATEMENT_CACHE_SIZE, &lineno);
+      if (parse_int (&br_info[num_brs].statement_cache_size, s, 10) != 0
+	  || br_info[num_brs].statement_cache_size < 0
+	  || br_info[num_brs].statement_cache_size > MAX_STATEMENT_CACHE_SIZE)
 	{
 	  errcode = PARAM_BAD_VALUE;
 	  goto conf_error;
