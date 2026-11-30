@@ -372,6 +372,10 @@ string(CONCAT oos_real_vacuum_snapshots_filter
 )
 add_test(NAME test_oos_real_vacuum_snapshots COMMAND test_oos_real_vacuum_server
   "--gtest_filter=${oos_real_vacuum_snapshots_filter}")
+# A' UPDATE notification (ADR-0008): the chains a committed UPDATE drops reach vacuum, and the page vacuum
+# empties is reused by the next insert; a rolled-back UPDATE keeps its chain.
+add_test(NAME test_oos_real_vacuum_update_notify COMMAND test_oos_real_vacuum_server
+  "--gtest_filter=OosRealVacuumUpdateNotify.*")
 
 set_tests_properties(
   test_oos_server test_oos_delete_server test_oos_remove_file_server
@@ -380,7 +384,7 @@ set_tests_properties(
 )
 
 set_tests_properties(
-  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots
+  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots test_oos_real_vacuum_update_notify
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
