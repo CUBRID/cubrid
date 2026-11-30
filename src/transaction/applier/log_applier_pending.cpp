@@ -151,7 +151,10 @@ la_pending_push (const LA_TASK *task)
  *   behind_parked(out): set when a task was left without asking route because it depends on a task the pass left
  *                       parked before it; such a task waits for the dispatch of that earlier task
  *
- * Note: one pass in parking order releases every task that may run: a parked task waits only for earlier tasks
+ * Note: a task is parked when it cannot run yet and released when it may: releasing takes it off the pending list
+ *       and hands it to a worker queue. It frees no memory; the node is kept as a spare.
+ *
+ *       One pass in parking order releases every task that may run: a parked task waits only for earlier tasks
  *       (they come before it in the list and are released first in the pass), for completions (none arrive during
  *       the pass), or for queue room (a release only uses room up), so no release lets a task already passed run.
  *
@@ -160,6 +163,11 @@ la_pending_push (const LA_TASK *task)
  *       leaves parked cannot run before that one gets a worker; it is passed over with one comparison instead of
  *       a route. Under dependencies that park most tasks, routing every one of them on every pass was most of the
  *       coordinator's time.
+ *
+ *       TODO: A pass still visits every parked task, by one comparison or by a route, so when each completion
+ *             releases only one task the parked tasks are visited once per completion. Indexing the parked tasks
+ *             by dependency_lsa would let a completion visit only the tasks it can release; the tasks waiting for
+ *             queue room or for the dispatch of an earlier task would need their own index.
  */
 int
 la_pending_release_routable (bool (*route) (const LA_TASK *task, int *worker), bool (*can_route) (void),
