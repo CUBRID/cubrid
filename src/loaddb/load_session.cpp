@@ -263,7 +263,6 @@ namespace cubload
 	  int len = 0;
 
 	  class_name = m_args.table_name.c_str ();
-	  len = STATIC_CAST (int, strlen (class_name));
 
 	  dot = strchr (class_name, '.');
 	  if (dot)
@@ -277,11 +276,10 @@ namespace cubload
 		  m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_USER_LEN, DB_MAX_USER_LENGTH - 1);
 		  return;
 		}
-
-	      /* class name of user specified name */
-	      len = STATIC_CAST (int, strlen (dot + 1));
 	    }
 
+	  /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
+	  len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
 	  if (len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
 	    {
 	      m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_LEN, DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
