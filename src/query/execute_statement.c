@@ -1108,6 +1108,10 @@ do_update_auto_increment_serial_on_rename (MOP serial_obj, const char *class_nam
    */
   assert (WS_ISDIRTY (serial_object) == false);
 
+  /* before the row takes its new name: a write-back replicates at once, ahead of this DDL, keyed by the name this
+   * transaction sees, and the standby has only the committed one */
+  (void) serial_decache (ws_oid (serial_object));
+
   ws_decache (serial_object);
   /* no need to get last version for serial - actually, the purpose is AU_FETCH_WRITE, so fetch type is not relevant;
    * the last version will be locked and it will be considered visibile only if delid is not set */
@@ -4040,6 +4044,96 @@ stop_walk:
   return stmt;
 }
 
+/*
+ * do_check_result_cache_unsafe_expr () - find an expression whose value changes from one execution to another
+ *   return: node
+ *   arg (out): bool, set false when one is found
+ *
+ * Note: the list is the one of the parser (parser_cannot_cache in csql_grammar.y). A stored function makes the
+ *       statement cannot_prepare, which does not use the result cache either.
+ */
+static PT_NODE *
+do_check_result_cache_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *safe = (bool *) arg;
+
+  if (node->node_type == PT_METHOD_CALL)
+    {
+      *safe = false;
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_SYS_TIME:
+	case PT_CURRENT_TIME:
+	case PT_SYS_DATE:
+	case PT_CURRENT_DATE:
+	case PT_SYS_DATETIME:
+	case PT_CURRENT_DATETIME:
+	case PT_SYS_TIMESTAMP:
+	case PT_CURRENT_TIMESTAMP:
+	case PT_UTC_TIME:
+	case PT_UTC_DATE:
+	case PT_UNIX_TIMESTAMP:
+	case PT_TZ_OFFSET:
+	case PT_UTC_TIMESTAMP:
+	case PT_UUID:
+	case PT_SYS_GUID:
+	case PT_RAND:
+	case PT_RANDOM:
+	case PT_DRAND:
+	case PT_DRANDOM:
+	case PT_CURRENT_VALUE:
+	case PT_NEXT_VALUE:
+	case PT_CURRENT_VALUE_BY_OID:
+	case PT_CURRENT_USER:
+	case PT_LOCAL_TRANSACTION_ID:
+	case PT_ROW_COUNT:
+	case PT_LAST_INSERT_ID:
+	case PT_TRACE_STATS:
+	case PT_INCR:
+	case PT_DECR:
+	case PT_BLOB_FROM_FILE:
+	case PT_CLOB_FROM_FILE:
+	  *safe = false;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  if (!*safe)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * do_is_result_cache_safe () - whether the result of a query may be reused by a later execution
+ *   return: false when the query, its subqueries, derived tables, CTEs or the views merged into it call an expression
+ *           whose value changes from one execution to another
+ *   query (in): a query; its next list is not visited
+ *
+ * Note: the tree is the one about to be executed, after view translation and rewrites: a function that a view calls
+ *       but that a merge drops from the tree does not prevent the reuse.
+ */
+static bool
+do_is_result_cache_safe (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  bool safe = true;
+  PT_NODE *next;
+
+  next = query->next;
+  query->next = NULL;
+  (void) parser_walk_tree (parser, query, do_check_result_cache_unsafe_expr, &safe, NULL, NULL);
+  query->next = next;
+
+  return safe;
+}
+
 static PT_NODE *
 do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk)
 {
@@ -4086,6 +4180,14 @@ do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int
 
 	  if (stmt->info.query.flag.do_not_cache)
 	    {
+	      return stmt;
+	    }
+
+	  /* the parser marks the query calling such a function only, not the one including it */
+	  if (!do_is_result_cache_safe (parser, stmt))
+	    {
+	      stmt->info.query.flag.do_cache = 0;
+	      stmt->info.query.flag.do_not_cache = 1;
 	      return stmt;
 	    }
 	}
@@ -16370,6 +16472,15 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   contextp->sql_user_text = statement->sql_user_text;
   contextp->sql_user_text_len = statement->sql_user_text_len;
+
+  /* the parser marks the query calling such a function only, not a query including it or reading a view calling it */
+  if (statement->info.query.flag.do_cache && pt_is_allowed_result_cache ()
+      && !do_is_result_cache_safe (parser, statement))
+    {
+      statement->info.query.flag.reexecute = 1;
+      statement->info.query.flag.do_cache = 0;
+      statement->info.query.flag.do_not_cache = 1;
+    }
 
   /* click counter check */
   if (statement->flag.is_click_counter)
