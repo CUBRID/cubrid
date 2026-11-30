@@ -12794,6 +12794,21 @@ mq_make_derived_spec (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * subquer
 }				/* mq_make_derived_spec */
 
 /*
+ * mq_share_pass_view () - CBRD-27351: a derived table that alone takes the place of a merged view or derived table
+ *   makes the result the merged one would have made, so it is a reference of the same view for sharing
+ */
+static void
+mq_share_pass_view (PT_NODE * specs, DB_OBJECT * view)
+{
+  if (view != NULL && specs != NULL && specs->next == NULL && specs->node_type == PT_SPEC
+      && specs->info.spec.orig_view == NULL && specs->info.spec.derived_table_type == PT_IS_SUBQUERY
+      && PT_IS_QUERY (specs->info.spec.derived_table))
+    {
+      specs->info.spec.orig_view = view;
+    }
+}
+
+/*
  * mq_class_lambda() - replace class specifiers with their corresponding
  *                     virtual from list
  *   return:
@@ -13316,6 +13331,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	      PT_NODE *subpaths;
 
 	      newspec = parser_copy_tree_list (parser, corresponding_spec);
+	      mq_share_pass_view (newspec, class_->info.name.db_object);
 	      oldnext = spec->next;
 	      spec->next = NULL;
 	      subpaths = spec->info.spec.path_entities;
@@ -13452,6 +13468,7 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
 	      PT_NODE *subpaths;
 
 	      newspec = parser_copy_tree_list (parser, corresponding_spec);
+	      mq_share_pass_view (newspec, class_->info.name.db_object);
 	      oldnext = spec->next;
 	      spec->next = NULL;
 	      subpaths = spec->info.spec.path_entities;
@@ -14078,6 +14095,7 @@ mq_inline_view_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * d
 	      PT_NODE *subpaths;
 
 	      newspec = parser_copy_tree_list (parser, corresponding_spec);
+	      mq_share_pass_view (newspec, derived_spec->info.spec.orig_view);
 	      oldnext = spec->next;
 	      spec->next = NULL;
 	      subpaths = spec->info.spec.path_entities;
@@ -14218,6 +14236,7 @@ mq_inline_view_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * d
 	      PT_NODE *subpaths;
 
 	      newspec = parser_copy_tree_list (parser, corresponding_spec);
+	      mq_share_pass_view (newspec, derived_spec->info.spec.orig_view);
 	      oldnext = spec->next;
 	      spec->next = NULL;
 	      subpaths = spec->info.spec.path_entities;
