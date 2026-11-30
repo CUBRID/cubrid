@@ -1064,7 +1064,8 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
  * while heap_alloc_new_pages and heap_remove_page_on_vacuum hold the heap header and then fix a heap
  * page. Page latches have no deadlock detection, so this function must not wait for the heap header
  * (CBRD-28012). The intent names the heap file, and its commit, which holds no heap page, finds the
- * OOS file in the heap header (oos_rv_reclaim_on_postpone).
+ * OOS file in the heap header (oos_rv_reclaim_on_postpone). This holds with logging on; with the hidden
+ * no_logging parameter the intent runs at once, under the caller's latches (oos_log_heap_reclaim_intent).
  *
  * op_ctx (in): short operation tag for diagnostics, e.g. "update home", "delete relocation".
  */
@@ -1078,7 +1079,7 @@ heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *co
     {
       return error_code;
     }
-  /* The caller holds heap data pages; the commit, which holds none, resolves the OOS file (CBRD-28012). */
+  /* The caller holds heap data pages; the commit resolves the OOS file (CBRD-28012). */
   return oos_log_heap_reclaim_intent (thread_p, context->hfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx,
 				      dropped_refs);
 }

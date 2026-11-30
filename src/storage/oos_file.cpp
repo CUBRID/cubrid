@@ -4034,6 +4034,10 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
  * deadlock detection. oos_rv_reclaim_on_postpone looks the file up when the unit commits and holds no heap
  * page. The heap file outlives the lookup: a DROP of the table in the same transaction destroys the heap
  * file by a later postpone, which runs after this one.
+ *
+ * The postpone must never run while its thread holds a heap page. This holds with logging on. With the hidden
+ * no_logging parameter, log_append_postpone runs the postpone at once, inside the caller's heap page latches;
+ * the lookup that the caller made itself before CBRD-28012 had the same latch cycle there.
  */
 int
 oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
@@ -4194,7 +4198,8 @@ oos_reclaim_defer_notification (int error, const oos_reclaim_intent_header &head
 /* Fills in the OOS file of a reclaim intent that names only its heap file (oos_log_heap_reclaim_intent), from the
  * heap header. Returns the error of a failed header read, which may clear on a rerun, or
  * ER_HEAP_OOS_CORRUPTED_RECORD when the intent names no file or the heap has no OOS file, which a rerun hits
- * again. */
+ * again. Each failure names the heap, because the skip or fail-stop report that follows names only the OOS file,
+ * which is still unknown. The arguments are spelled out for cppcheck, as in oos_rv_dump_reclaim_intent. */
 static int
 oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &header)
 {
@@ -4202,6 +4207,7 @@ oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &head
   if (HFID_IS_NULL (&header.heap_hfid))
     {
       assert_release (false);
+      oos_error ("OOS reclaim intent names neither an OOS file nor a heap file; %d chains are left", header.n_refs);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -4209,14 +4215,18 @@ oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &head
     {
       /* A false return is a failure to read the heap header, never "no OOS file". */
       ASSERT_ERROR_AND_SET (error);
+      oos_error ("OOS reclaim intent of %d chains cannot read the header of heap %d|%d|%d (error %d)", header.n_refs,
+		 (int) header.heap_hfid.vfid.volid, (int) header.heap_hfid.vfid.fileid, (int) header.heap_hfid.hpgid,
+		 error);
       VFID_SET_NULL (&header.oos_vfid);
       return error;
     }
   if (VFID_ISNULL (&header.oos_vfid))
     {
       /* The record that held the chains was flagged as having OOS values, so the heap has an OOS file. */
-      oos_error ("OOS reclaim intent names heap %d|%d, which has no OOS file; %d chains are left",
-		 VFID_AS_ARGS (&header.heap_hfid.vfid), header.n_refs);
+      oos_error ("OOS reclaim intent names heap %d|%d|%d, which has no OOS file; %d chains are left",
+		 (int) header.heap_hfid.vfid.volid, (int) header.heap_hfid.vfid.fileid, (int) header.heap_hfid.hpgid,
+		 header.n_refs);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -4232,8 +4242,8 @@ oos_resolve_intent_vfid (THREAD_ENTRY *thread_p, oos_reclaim_intent_header &head
  *
  * Runs after the deciding unit committed, at runtime or as a rerun by restart recovery. The reclaimer
  * converges on rerun, so a rerun of a finished or partly finished reclaim is safe. An intent that names
- * only the heap file (oos_log_heap_reclaim_intent) finds the OOS file in the heap header first; this
- * thread holds no heap page here, so the wait for the header closes no latch cycle (CBRD-28012). A
+ * only the heap file (oos_log_heap_reclaim_intent) finds the OOS file in the heap header first; with logging
+ * on, this thread holds no heap page here, so the wait for the header closes no latch cycle (CBRD-28012). A
  * malformed chain is left and reported, and the others are reclaimed (oos_reclaim_skip_if_permanent); so is
  * an intent whose heap has no OOS file. Any other error does not return: it stops the server before the
  * postpone is marked done (oos_reclaim_fail_stop). That includes a wait that timed out: unlike vacuum's
@@ -4267,8 +4277,8 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 
   if (VFID_ISNULL (&header.oos_vfid))
     {
-      /* The unit that decided held heap pages and named the heap file instead (oos_log_heap_reclaim_intent). This
-       * thread holds no heap page, so it may wait for the heap header. */
+      /* The unit that decided held heap pages and named the heap file instead (oos_log_heap_reclaim_intent). With
+       * logging on, this thread holds no heap page, so it may wait for the heap header. */
       error = oos_resolve_intent_vfid (thread_p, header);
       if (error != NO_ERROR)
 	{
