@@ -1270,8 +1270,9 @@ oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
 // emptied-page set (ADR-0010). The single growth point (oos_grow) takes an empty page from the set,
 // and the inserter writes into it in place; the file allocates only when no empty page is left. When
 // the set may be incomplete (boot, out of memory, size limit), the file is marked unknown and its next
-// growth walks the sector bitmap once. Truth is on disk; the set and the mark are hints whose loss
-// costs one lap, never a page.
+// growth walks the sector bitmap, handing the empty pages it finds to the set; a walk the full set
+// stops resumes at the next growth that finds the set drained. Truth is on disk; the set and the mark
+// are hints whose loss costs a lap, never a page.
 //
 // OOS never deallocates a data page of a live file, so the page WRITE latch alone decides who writes
 // into an empty page: a growth takes the page only under that latch, and so does an inserter that a
@@ -1354,8 +1355,10 @@ oos_reclaim_release_sweep_locked (const VFID &oos_vfid)
 }
 
 /* Records that vpid became empty. A page the set cannot take marks the file unknown instead.
- * Caller holds bestspace_mutex. */
-static void
+ * Caller holds bestspace_mutex.
+ *
+ *   return: true when vpid is in the set afterwards */
+static bool
 oos_reclaim_add_emptied_locked (const VFID &oos_vfid, const VPID &vpid)
 {
   try
@@ -1364,11 +1367,12 @@ oos_reclaim_add_emptied_locked (const VFID &oos_vfid, const VPID &vpid)
       if (state.emptied.size () >= oos_Reclaim_emptied_limit && state.emptied.count (vpid) == 0)
 	{
 	  state.unknown = true;
-	  return;
+	  return false;
 	}
       try
 	{
 	  state.emptied.insert (vpid);
+	  return true;
 	}
       catch (std::bad_alloc &)
 	{
@@ -1379,16 +1383,18 @@ oos_reclaim_add_emptied_locked (const VFID &oos_vfid, const VPID &vpid)
     {
       /* Entry stays absent, which reads as unknown. */
     }
+  return false;
 }
 
-static void
+static bool
 oos_reclaim_add_emptied (const VFID &oos_vfid, const VPID &vpid)
 {
   assert (oos_Bestspace != NULL);
 
   (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
-  oos_reclaim_add_emptied_locked (oos_vfid, vpid);
+  const bool added = oos_reclaim_add_emptied_locked (oos_vfid, vpid);
   pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+  return added;
 }
 
 /* Adds the page when it holds no record. Caller holds the page latch. */
@@ -1777,13 +1783,20 @@ oos_reclaim_check_emptied (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const V
 }
 
 /*
- * oos_reclaim_lap () - When the file is marked unknown, walk its data pages from the saved cursor and take the
- *   first empty one; after a full lap, check the emptied-page set again for pages added during the lap. A known
- *   file costs no page fix.
+ * oos_reclaim_lap () - When the file is marked unknown, walk its data pages from the saved cursor and hand every
+ *   empty page found to the emptied-page set; after the walk, take a page from the set. A known file costs no
+ *   page fix.
  *
- *   The lap clears the unknown mark when it starts and restores it unless it walks the whole file. A set loss
- *   during the lap marks the file again, and that mark survives, so the next growth laps again. Pages the lap
- *   finds busy enter the set.
+ *   The walk proves a page empty under a READ latch and adds it to the set under that latch, then releases it:
+ *   the set holds only its VPID, and the growth that picks it re-validates it under a WRITE latch. When the set
+ *   is full, the walk takes the next empty page itself, saves it as the cursor and stops, so a later lap resumes
+ *   after it once the set has drained. A file whose empty pages outnumber the set thus costs one lap per refill
+ *   of the set, not one per growth. The walk also takes an empty page itself when this growth already found it
+ *   busy in the set.
+ *
+ *   The lap clears the unknown mark when it starts and restores it unless it walks the whole file. A page the
+ *   full set refuses, or a set loss, during the lap marks the file again, and that mark survives, so a later
+ *   growth laps again. Pages the lap finds busy enter the set.
  *
  *   return: NO_ERROR or error code. ER_INTERRUPTED propagates; on any error the file stays unknown if it was, and
  *   unprocessed candidates stay in the set.
@@ -1855,6 +1868,7 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
     }
 
   int n_busy = 0;
+  int n_harvested = 0;
   const int n_partitions = VPID_ISNULL (&cursor) ? 1 : 2;
   for (int partition = 0; partition < n_partitions; partition++)
     {
@@ -1890,7 +1904,6 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
 
 	      /* Pre-qualify under a READ latch, which the readers of a full page do not block. */
 	      OOS_COUNTER_INC (reclaim_growth_examined_pages);
-	      OOS_REUSE_RESULT result = OOS_REUSE_SKIPPED;
 	      PAGE_PTR page_ptr = NULL;
 	      bool is_gone = false;
 	      err = oos_reclaim_fix_candidate (thread_p, vpid, PGBUF_LATCH_READ, page_ptr, is_gone);
@@ -1898,24 +1911,36 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
 		{
 		  return err;
 		}
+	      bool take_now = false;
 	      if (page_ptr != NULL)
 		{
-		  const bool is_empty = oos_page_is_empty (thread_p, page_ptr);
-		  pgbuf_unfix_and_init (thread_p, page_ptr);
-		  if (is_empty)
+		  if (oos_page_is_empty (thread_p, page_ptr))
 		    {
-		      err = oos_try_reuse_page (thread_p, oos_vfid, vpid, hdr_vpid, rec_length, page_out, result);
-		      if (err != NO_ERROR)
-			{
-			  return err;
-			}
+		      /* Under the latch that proves the page empty, so no insert refills it and leaves the set
+		       * before the add. */
+		      const bool in_set = oos_reclaim_add_emptied (oos_vfid, vpid);
+		      take_now = !in_set || examined.count (vpid) != 0;
+		      n_harvested += in_set ? 1 : 0;
 		    }
+		  pgbuf_unfix_and_init (thread_p, page_ptr);
 		}
 	      else if (!is_gone)
 		{
-		  result = OOS_REUSE_BUSY;
+		  /* A latched page may be one a rollback is emptying (Work818); the set keeps it. */
+		  (void) oos_reclaim_add_emptied (oos_vfid, vpid);
+		  n_busy++;
+		}
+	      if (!take_now)
+		{
+		  continue;
 		}
 
+	      OOS_REUSE_RESULT result = OOS_REUSE_SKIPPED;
+	      err = oos_try_reuse_page (thread_p, oos_vfid, vpid, hdr_vpid, rec_length, page_out, result);
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
 	      if (result == OOS_REUSE_TAKEN)
 		{
 		  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
@@ -1926,16 +1951,10 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
 		    }
 		  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
 
-		  oos_trace ("growth lap on file %d|%d: reused page {volid=%d, pageid=%d}, %d busy so far",
-			     VFID_AS_ARGS (&oos_vfid), vpid.volid, vpid.pageid, n_busy);
+		  oos_trace ("growth lap on file %d|%d: reused page {volid=%d, pageid=%d}, %d handed to the set, "
+			     "%d busy so far", VFID_AS_ARGS (&oos_vfid), vpid.volid, vpid.pageid, n_harvested, n_busy);
 		  vpid_out = vpid;
 		  return NO_ERROR;
-		}
-	      if (result == OOS_REUSE_BUSY)
-		{
-		  /* A latched page may be one a rollback is emptying (Work818); the set keeps it. */
-		  oos_reclaim_add_emptied (oos_vfid, vpid);
-		  n_busy++;
 		}
 	    }
 	}
@@ -1943,10 +1962,11 @@ oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_v
 
   lap_completed = true;
 
-  oos_trace ("growth lap on file %d|%d: full lap over %d page(s), 0 reused, %d busy",
-	     VFID_AS_ARGS (&oos_vfid), collector.npages, n_busy);
+  oos_trace ("growth lap on file %d|%d: full lap over %d page(s), %d handed to the set, %d busy",
+	     VFID_AS_ARGS (&oos_vfid), collector.npages, n_harvested, n_busy);
 
-  /* A page that emptied behind the cursor during the lap, or one the lap found busy, is in the set. */
+  /* The pages the lap handed over, a page that emptied behind the cursor during the lap, and one the lap found
+   * busy are in the set. */
   return oos_reclaim_check_emptied (thread_p, oos_vfid, hdr_vpid, rec_length, examined, vpid_out, page_out);
 }
 

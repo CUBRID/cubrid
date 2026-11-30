@@ -748,6 +748,98 @@ TEST (OosGrowthSweepTest, SetOverflowFallsBackToOneLap)
   remove_file_and_commit (oos_vfid);
 }
 
+// Empties more pages than the set holds (limit 4), optionally drops the in-memory state as a restart does,
+// and refills every page. A lap hands the empty pages it finds to the set and takes the next one itself once
+// the set is full, so the refill costs one lap per refill of the set, not one per growth (PR #8493 review
+// U-1). The last lap walks the rest of the file and clears the unknown mark.
+static void
+refill_after_mass_empty_laps_once_per_set_refill (bool simulate_restart)
+{
+  const std::size_t limit = 4;
+  oos_test_reclaim_set_emptied_limit (limit);
+  struct limit_restorer
+  {
+    ~limit_restorer ()
+    {
+      oos_test_reclaim_set_emptied_limit (0);
+    }
+  } restore_limit;
+
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+  const int n_pages = 22;
+  std::vector<OID> oids (n_pages, OID_INITIALIZER);
+  for (OID &oid : oids)
+    {
+      ASSERT_EQ (insert_page_filling_record (oos_vfid, oid), NO_ERROR);
+    }
+  for (const OID &oid : oids)
+    {
+      ASSERT_EQ (test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, oos_vfid, oid), NO_ERROR);
+    }
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  const int pages_full = count_user_pages (oos_vfid);
+  ASSERT_EQ (pages_full, n_pages + 1);
+  ASSERT_EQ (oos_test_reclaim_emptied_count (oos_vfid), limit);
+
+  std::size_t beyond_set = n_pages - limit;
+  if (simulate_restart)
+    {
+      oos_test_reclaim_reset_side_map ();
+      beyond_set = n_pages;
+    }
+
+  bridge_oos_debug_counters_reset ();
+  std::vector<OID> refills (n_pages, OID_INITIALIZER);
+  for (int i = 0; i < n_pages; i++)
+    {
+      simulate_hint_loss (oos_vfid);
+      ASSERT_EQ (insert_page_filling_record (oos_vfid, refills[i]), NO_ERROR);
+      ASSERT_EQ (count_user_pages (oos_vfid), pages_full) << "growth " << i << " stranded an emptied page";
+    }
+  /* Each lap hands limit pages to the set and takes one more itself. */
+  const unsigned long long max_laps = (beyond_set + limit) / (limit + 1);
+  EXPECT_LE (bridge_oos_debug_counters_get ().reclaim_growth_laps, max_laps)
+      << "growths after the set overflowed lapped once each instead of once per refill of the set";
+  EXPECT_EQ (bridge_oos_debug_counters_get ().reclaim_growth_reused_pages, (unsigned long long) n_pages);
+
+  /* No empty page is left. The next growth allocates, after at most one lap that walks the rest of the file
+   * when the last lap stopped at the full set, and the growth after it checks no page. */
+  simulate_hint_loss (oos_vfid);
+  bridge_oos_debug_counters_reset ();
+  OID grown_oid = OID_INITIALIZER;
+  ASSERT_EQ (insert_page_filling_record (oos_vfid, grown_oid), NO_ERROR);
+  ASSERT_EQ (count_user_pages (oos_vfid), pages_full + 1);
+  EXPECT_LE (bridge_oos_debug_counters_get ().reclaim_growth_laps, 1ULL);
+
+  simulate_hint_loss (oos_vfid);
+  bridge_oos_debug_counters_reset ();
+  OID grown_again_oid = OID_INITIALIZER;
+  ASSERT_EQ (insert_page_filling_record (oos_vfid, grown_again_oid), NO_ERROR);
+  ASSERT_EQ (count_user_pages (oos_vfid), pages_full + 2);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().reclaim_growth_laps, 0ULL) << "the completed lap left the file unknown";
+  EXPECT_EQ (bridge_oos_debug_counters_get ().reclaim_growth_examined_pages, 0ULL);
+  for (const OID &oid : refills)
+    {
+      assert_value_intact (oid);
+    }
+  assert_value_intact (grown_oid);
+  assert_value_intact (grown_again_oid);
+
+  remove_file_and_commit (oos_vfid);
+}
+
+TEST (OosGrowthSweepTest, SetOverflowLapsOncePerSetRefill)
+{
+  refill_after_mass_empty_laps_once_per_set_refill (false);
+}
+
+TEST (OosGrowthSweepTest, RestartWithMoreEmptyPagesThanTheSetLapsOncePerSetRefill)
+{
+  refill_after_mass_empty_laps_once_per_set_refill (true);
+}
+
 // A page leaves the set under the latch it is taken with, so a growth after the set drained checks no
 // page. A page that stayed in the set after its refill would cost every later growth a page fix.
 TEST (OosGrowthSweepTest, ReusedPageLeavesTheSetAtOnce)
