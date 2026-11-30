@@ -1491,7 +1491,7 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
 	}
     }
 
-  hm_stmt_cache_put (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session);
+  hm_stmt_cache_keep (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session);
   srv_handle->session = NULL;
 }
 

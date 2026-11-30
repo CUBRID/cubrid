@@ -415,7 +415,7 @@ stmt_cache_variant (char flag, char auto_commit_mode)
 }
 
 /* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
- * cache is on, as hm_stmt_cache_put (). */
+ * cache is on, as hm_stmt_cache_keep (). */
 void *
 hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error)
 {
@@ -424,9 +424,9 @@ hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *erro
 
 /* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */
 void
-hm_stmt_cache_put (const char *sql, char flag, char auto_commit_mode, void *session)
+hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session)
 {
-  stmt_cache_get ()->put (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+  stmt_cache_get ()->keep (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
 }
 
 void
@@ -438,7 +438,7 @@ hm_stmt_cache_clear (void)
     }
 }
 
-/* called only while the cache is on, as hm_stmt_cache_put () */
+/* called only while the cache is on, as hm_stmt_cache_keep () */
 void
 hm_stmt_cache_record (void *session)
 {

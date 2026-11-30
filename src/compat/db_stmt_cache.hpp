@@ -61,7 +61,7 @@ namespace stmt_cache
       DB_SESSION *take (const char *sql, int variant, int *error);
       /* the store owns a session with a record from here on; the least recently kept entry makes room. One recorded
        * before the store was last emptied is closed instead: what emptied it may have made it stale. */
-      void put (const char *sql, int variant, DB_SESSION *session);
+      void keep (const char *sql, int variant, DB_SESSION *session);
       void clear ();
 
     private:

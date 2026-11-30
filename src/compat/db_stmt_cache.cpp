@@ -43,7 +43,7 @@ namespace stmt_cache
   {
     MOP user;
     unsigned int auth_epoch;
-    unsigned int generation;	/* of the store when recorded (store::put ()) */
+    unsigned int generation;	/* of the store when recorded (store::keep ()) */
     int num_classes;		/* parser->num_lcks_classes; their privileges follow the struct */
   };
 
@@ -226,12 +226,7 @@ namespace stmt_cache
 	    return false;
 	  }
       }
-    if (db_has_modified_class (session, 0) != DB_CLASS_NOT_MODIFIED)
-      {
-	return false;
-      }
-    record->auth_epoch = au_authorization_cache_epoch ();
-    return true;
+    return db_has_modified_class (session, 0) == DB_CLASS_NOT_MODIFIED;
   }
 
   /* the lock a new compilation's class prefetch takes for a repeatable read transaction (pt_class_pre_fetch ()): it
@@ -304,6 +299,8 @@ namespace stmt_cache
 	er_clear ();
 	if (still_holds (session) && lock_rep_read ())
 	  {
+	    /* checked in this transaction: its privileges stay cached until it ends */
+	    record_of (session)->auth_epoch = au_authorization_cache_epoch ();
 	    e.session = NULL;
 	  }
 	else
@@ -326,7 +323,7 @@ namespace stmt_cache
   }
 
   void
-  store::put (const char *sql, int variant, DB_SESSION *session)
+  store::keep (const char *sql, int variant, DB_SESSION *session)
   {
     assert (m_owner == std::this_thread::get_id ());
     assert (has_record (session));
