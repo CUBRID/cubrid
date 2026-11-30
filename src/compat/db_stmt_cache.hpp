@@ -31,10 +31,10 @@
 
 namespace stmt_cache
 {
-  /* What a kept compilation is checked against when another transaction takes it: the user it was compiled for and
-   * that user's privileges on the classes it locked. Within the transaction that compiled it, its class locks keep
-   * other clients' DDL out and the privileges it was checked against stay cached; a DDL on those classes from another
-   * transaction fails its execution as for a pooled handle. */
+  /* What a kept compilation is checked against when a later transaction takes it: the user it was compiled for, that
+   * user's privileges on the classes it locked, and those classes' CHN. The check locks each class (SCH_S) for the rest
+   * of the transaction, so another client's DDL on them waits as it would for a new compilation; within the
+   * transaction that checked it last, the locks it holds already do. */
   struct privilege_record;
 
   /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
