@@ -1005,13 +1005,16 @@ namespace cubload
     /* The locator_multi_insert_force() sometimes creates the data page-based log record instead of the record-based log record. In HA, it means that the replication log cannot have an accurate LSA for each insert by loaddb. */
     if (insert_errors_filtered || !HA_DISABLED ())
       {
-	// In case of possible errors filtered for insert we disable the unique optimization
+	// Insert one row per system operation, so that a row failed with a filtered error is rolled back alone.
+	// With MULTI_ROW_INSERT, the unique stats of a rolled back row would stay in the scan cache and be applied when
+	// the scan cache ends. Use SINGLE_ROW_INSERT when errors are filtered, so that its unique stats roll back with it.
+	const int row_op_type = insert_errors_filtered ? SINGLE_ROW_INSERT : op_type;
 	for (size_t i = 0; i < m_recdes_collected.size (); i++)
 	  {
 	    log_sysop_start (m_thread_ref);
 	    RECDES local_record = m_recdes_collected[i].get_recdes ();
 	    int error_code = locator_insert_force (m_thread_ref, &m_scancache.node.hfid, &m_scancache.node.class_oid,
-						   &dummy_oid, &local_record, true, op_type, &m_scancache, &force_count,
+						   &dummy_oid, &local_record, true, row_op_type, &m_scancache, &force_count,
 						   pruning_type, NULL, NULL, UPDATE_INPLACE_NONE, NULL, force_flags,
 						   false, &m_recdes_collected[i]);
 	    if (error_code != NO_ERROR)
