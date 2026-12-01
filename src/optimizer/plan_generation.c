@@ -1099,6 +1099,8 @@ add_semi_anti_key_limit (PARSER_CONTEXT * parser, KEY_INFO * key_infop)
   PT_NODE *node_one;
   REGU_VARIABLE *regu_one;
 
+  assert (key_infop->key_limit_u == NULL && key_infop->key_limit_l == NULL);
+
   node_one = pt_make_integer_value (parser, 1);
   if (node_one == NULL)
     {
