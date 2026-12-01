@@ -3038,8 +3038,8 @@ logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * node)
   log_Gl.append.appending_page_tde_encrypted = prior_is_tde_encrypted (node);
 
   logpb_log ("logpb_append_next_record: append a record\n"
-	     "log_Gl.hdr.append_lsa.offset = %lld, total record size = %llu, TDE-encryption = %d\n",
-	     (long long int) log_Gl.hdr.append_lsa.load ().offset,
+	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %llu, TDE-encryption = %d\n",
+	     (int) log_Gl.hdr.append_lsa.load ().offset,
 	     (unsigned long long) (sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength
 				   + node->rlength), log_Gl.append.appending_page_tde_encrypted);
 
