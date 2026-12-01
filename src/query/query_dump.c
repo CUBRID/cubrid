@@ -3602,7 +3602,10 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 	    }
 	}
 
-      scan_print_stats_json (&spec->s_id, scan);
+      if (type != TARGET_HASH_PROBE)
+	{
+	  scan_print_stats_json (&spec->s_id, scan);
+	}
 
       if (part_scan_array != NULL)
 	{
