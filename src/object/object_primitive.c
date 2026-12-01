@@ -16965,8 +16965,8 @@ data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size,
 static DB_VALUE_COMPARE_RESULT
 mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion, int total_order, int *start_colp)
 {
-  /* [리뷰] VARCHAR cmpdisk를 복제한 것이다.
-   * VARCHAR 쪽 비교 수정은 여기에도 같이 반영해야 한다. */
+  /* [리뷰] VARCHAR cmpdisk와 모양은 같지만 일부러 공유하지 않는다.
+   * CLOB과 VARCHAR는 다른 타입이라 한쪽을 바꿔도 다른 쪽은 바뀌지 않아야 한다. */
   DB_VALUE_COMPARE_RESULT c = DB_UNK;
   char *str1, *str2;
   int str_length1, str1_compressed_length = 0, str1_decompressed_length = 0;
