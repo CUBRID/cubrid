@@ -4262,7 +4262,8 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
  *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
  *
  * Note: never waits for a lock and leaves none behind. There is no value for an object that is not a class, a dropped
- *	 class, a class another transaction holds in SCH_M, X or BU, and a class whose statistics are being written.
+ *	 class, a class another transaction holds in SCH_M, X or BU, and a class whose catalog directory another
+ *	 transaction holds or waits for in X.
  */
 int
 catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
@@ -4304,10 +4305,11 @@ catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_I
   lock_result = lock_object (thread_p, &dir_oid, &dir_class_oid, S_LOCK, LK_COND_LOCK);
   if (lock_result == LK_GRANTED)
     {
-      /* the directory lock keeps out each catalog write, not a DDL between two of its writes or restoring them in
-       * rollback without that lock; such a DDL holds SCH_M */
+      /* the directory lock keeps out one catalog write at a time, not a DDL between its writes or in its rollback,
+       * which holds SCH_M throughout; X and BU count too: compactdb writes the catalog under X, loaddb holds BU */
       if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, IS_LOCK))
 	{
+	  /* an access info not started tells catalog_get_class_info () that the directory lock is held here */
 	  *class_info_p = catalog_get_class_info (thread_p, class_oid_p, &locked_here);
 	  if (*class_info_p == NULL)
 	    {
@@ -4327,9 +4329,9 @@ catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_I
     }
 
 end:
-  if (error == ER_HEAP_UNKNOWN_OBJECT)
+  /* a class dropped since is gone from the root heap with its catalog entries; else the catalog is broken */
+  if (error == ER_HEAP_UNKNOWN_OBJECT && !heap_does_exist (thread_p, oid_Root_class_oid, class_oid_p))
     {
-      /* the class record is gone: the class was dropped and committed, its catalog entries with it */
       er_clear ();
       error = NO_ERROR;
     }
