@@ -87,6 +87,7 @@ static HASHJOIN_STATUS hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MA
 					    HASHJOIN_CONTEXT * single_context);
 static int hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context);
 static UINT64 hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit);
+static bool hjoin_is_null_key_partition (HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context);
 static int hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 				    HASHJOIN_SPLIT_INFO * split_info);
 static int hjoin_split_context (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
@@ -393,12 +394,7 @@ hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CON
 
   status = hjoin_check_empty_inputs (manager, context);
 
-  /* In joins that NULL-fill one side,
-   * tuples with NULL in any join column are placed in the last partition.
-   * HASHJOIN_STATUS_FILL_NULL_VALUES is triggered for all tuples in that partition.
-   */
-  if (IS_NULL_FILL_JOIN_TYPE (manager->join_type)
-      && context == &manager->single_context.child_contexts[manager->single_context.child_cnt - 1])
+  if (hjoin_is_null_key_partition (manager, context))
     {
       status = (status == HASHJOIN_STATUS_TRY) ? HASHJOIN_STATUS_FILL_NULL_VALUES : status;
     }
@@ -1379,16 +1375,10 @@ hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASH
       return NO_ERROR;
     }
 
-  if (context->level == 1)
+  /* all its tuples are NULL-filled, with no hash table */
+  if (hjoin_is_null_key_partition (manager, context))
     {
-      HASHJOIN_CONTEXT *last_context = &manager->single_context.child_contexts[manager->single_context.child_cnt - 1];
-
-      /* a join that NULL-fills one side puts the tuples with a NULL join column in the last partition of the single
-       * context; it is not split again, as all its tuples are NULL-filled (HASHJOIN_STATUS_FILL_NULL_VALUES) */
-      if (IS_NULL_FILL_JOIN_TYPE (manager->join_type) && context == last_context)
-	{
-	  return NO_ERROR;
-	}
+      return NO_ERROR;
     }
 
   /* count by the build input hjoin_execute will choose: the smaller input of an inner join, or the input the join
@@ -1407,16 +1397,7 @@ hjoin_check_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASH
       return NO_ERROR;
     }
 
-  /* only the first split makes the partition of NULL join keys: the tuples of a partition split again all have hash
-   * keys */
-  if (context->level == 0)
-    {
-      if (IS_NULL_FILL_JOIN_TYPE (manager->join_type))
-	{
-	  /* the partition of NULL join keys */
-	  part_cnt += 1;
-	}
-    }
+  part_cnt += hjoin_get_null_key_part_cnt (manager, context);
 
   context->child_cnt = (UINT32) MIN (part_cnt, HASHJOIN_PART_MAX_CNT);
 
@@ -1456,6 +1437,28 @@ hjoin_calc_part_cnt (QFILE_LIST_ID * build_list_id, UINT64 mem_limit)
 
   /* as many partitions as its hash table needs, with room */
   return CEIL_PTVDIV (hybrid_size, mem_limit * PARTITION_FILL_FACTOR);
+}
+
+/*
+ * hjoin_is_null_key_partition() - whether a context is the partition of NULL join keys, the last partition of the
+ *                                 single context (hjoin_get_null_key_part_cnt)
+ *   return: true if it is.
+ *   manager(in): Hash join manager containing shared state.
+ *   context(in): Context to check; the single context too, which has no partitions unless it is split.
+ */
+static bool
+hjoin_is_null_key_partition (HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
+{
+  HASHJOIN_CONTEXT *single_context;
+
+  assert (manager != NULL);
+  assert (context != NULL);
+
+  single_context = &manager->single_context;
+
+  /* the level first: the single context has no partitions to index unless it is split */
+  return (context->level == 1 && hjoin_get_null_key_part_cnt (manager, single_context) > 0
+	  && context == &single_context->child_contexts[single_context->child_cnt - 1]);
 }
 
 /*
@@ -2724,8 +2727,8 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
   part_cnt = context->child_cnt;
   assert (part_cnt > 1);
 
-  /* the partition of NULL join keys, last among the partitions of the single context, takes no hash value */
-  hash_part_cnt = part_cnt - ((context->level == 0 && IS_NULL_FILL_JOIN_TYPE (manager->join_type)) ? 1 : 0);
+  /* the partition of NULL join keys takes no hash value */
+  hash_part_cnt = part_cnt - hjoin_get_null_key_part_cnt (manager, context);
 
   /* calloc, not db_private_alloc: the partitions of a context split again in a worker are freed by the main thread */
   contexts = (HASHJOIN_CONTEXT *) calloc (part_cnt, sizeof (HASHJOIN_CONTEXT));

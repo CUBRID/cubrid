@@ -25,7 +25,7 @@
 #ifndef _QUERY_HASH_JOIN_SPLIT_HPP_
 #define _QUERY_HASH_JOIN_SPLIT_HPP_
 
-#include "query_hash_join.h"	/* HASHJOIN_MANAGER, HASHJOIN_FETCH_INFO, HASHJOIN_WORKER_TFILE, QMGR_TEMP_FILE */
+#include "query_hash_join.h"	/* HASHJOIN_MANAGER, HASHJOIN_CONTEXT, HASHJOIN_FETCH_INFO, HASHJOIN_WORKER_TFILE, QMGR_TEMP_FILE */
 #include "query_list.h"		/* QFILE_LIST_ID, QFILE_TUPLE */
 #include "storage_common.h"	/* PAGE_PTR */
 #include "system.h"		/* UINT32 */
@@ -70,6 +70,7 @@ typedef struct hashjoin_split_writer
 } HASHJOIN_SPLIT_WRITER;
 
 /* Hash Join Partitioning */
+UINT32 hjoin_get_null_key_part_cnt (HASHJOIN_MANAGER *manager, HASHJOIN_CONTEXT *context);
 int hjoin_get_split_part_id (THREAD_ENTRY *thread_p, HASHJOIN_MANAGER *manager, HASHJOIN_FETCH_INFO *fetch_info,
 			     QFILE_TUPLE_RECORD *tuple_record, HASH_SCAN_KEY *temp_key, UINT32 part_cnt,
 			     UINT32 *part_id, bool *is_skipped);

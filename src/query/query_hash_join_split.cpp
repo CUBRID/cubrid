@@ -64,6 +64,24 @@ static int hjoin_append_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRI
 static int hjoin_append_landing_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer, UINT32 part_id);
 
 /*
+ * hjoin_get_null_key_part_cnt() - number of partitions of NULL join keys a split of a context makes
+ *   return: 1 for the first split of a join that NULL-fills one side, 0 otherwise.
+ *   manager(in): Hash join manager containing shared state.
+ *   context(in): Context to split.
+ *
+ *   The first split puts the tuples with a NULL join column in the last partition, as all of them are NULL-filled
+ *   (HASHJOIN_STATUS_FILL_NULL_VALUES); the tuples of a partition split again all have hash keys.
+ */
+UINT32
+hjoin_get_null_key_part_cnt (HASHJOIN_MANAGER *manager, HASHJOIN_CONTEXT *context)
+{
+  assert (manager != NULL);
+  assert (context != NULL);
+
+  return (context->level == 0 && IS_NULL_FILL_JOIN_TYPE (manager->join_type)) ? 1 : 0;
+}
+
+/*
  * hjoin_get_split_part_id() - the partition of a tuple at the first split, by its join column values
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
@@ -81,7 +99,7 @@ hjoin_get_split_part_id (THREAD_ENTRY *thread_p, HASHJOIN_MANAGER *manager, HASH
 			 UINT32 *part_id, bool *is_skipped)
 {
   unsigned int hash_key;
-  bool has_null_fill_side;
+  UINT32 null_key_part_cnt;
   bool need_skip_next = false;
   int error = NO_ERROR;
 
@@ -96,7 +114,7 @@ hjoin_get_split_part_id (THREAD_ENTRY *thread_p, HASHJOIN_MANAGER *manager, HASH
 
   *is_skipped = false;
 
-  has_null_fill_side = IS_NULL_FILL_JOIN_TYPE (manager->join_type);
+  null_key_part_cnt = hjoin_get_null_key_part_cnt (manager, &manager->single_context);
 
   error = hjoin_fetch_key (thread_p, fetch_info, tuple_record, temp_key, NULL /* compare_key */, &need_skip_next);
   if (error != NO_ERROR)
@@ -106,12 +124,9 @@ hjoin_get_split_part_id (THREAD_ENTRY *thread_p, HASHJOIN_MANAGER *manager, HASH
 
   if (need_skip_next)
     {
-      if (has_null_fill_side)
+      if (null_key_part_cnt > 0)
 	{
-	  /* In joins that NULL-fill one side,
-	   * tuples with NULL in any join column are placed in the last partition.
-	   * HASHJOIN_STATUS_FILL_NULL_VALUES is triggered for all tuples in that partition.
-	   */
+	  /* the partition of NULL join keys */
 	  *part_id = part_cnt - 1;
 	}
       else
@@ -123,7 +138,7 @@ hjoin_get_split_part_id (THREAD_ENTRY *thread_p, HASHJOIN_MANAGER *manager, HASH
     }
 
   hash_key = qdata_hash_scan_key (temp_key, UINT_MAX, HASH_METH_IN_MEM);
-  *part_id = HJOIN_HASH_TO_PARTITION (HJOIN_HASH_MIX (hash_key), (has_null_fill_side) ? part_cnt - 1 : part_cnt);
+  *part_id = HJOIN_HASH_TO_PARTITION (HJOIN_HASH_MIX (hash_key), part_cnt - null_key_part_cnt);
 
   hjoin_update_tuple_hash_key (thread_p, tuple_record, hash_key);
 
