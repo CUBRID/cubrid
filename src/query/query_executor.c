@@ -9175,6 +9175,12 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 
       if (!qexec_gby_px_reader_make (thread_p, gbstate, &probe, &why))
 	{
+	  if (thread_is_on_trace (thread_p))
+	    {
+	      /* the workers cannot read these lists, so the sort keeps them and the workers: the reason the case
+	       * below gives when the merge would run on the leader alone */
+	      xasl->groupby_stats.groupby_hash_merge_skip = "the sort takes workers";
+	    }
 	  return NO_ERROR;
 	}
       qexec_gby_px_reader_free (thread_p, &probe);
