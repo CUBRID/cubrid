@@ -12191,10 +12191,17 @@ fileio_lob_remove_dir (char *path)
       else
 	{
 	  result = unlink (sub_path);
+	  if (result != 0 && errno == ENOENT)
+	    {
+	      /* Vacuum deletes a LOB file of a committed delete without a class lock, so it may delete the file
+	       * between the stat and the unlink. */
+	      result = 0;
+	    }
 	}
     }
   if (result != 0)
     {
+      (void) closedir (dir_p);
       return ER_FAILED;
     }
 
@@ -12279,6 +12286,7 @@ fileio_lob_remove_matching_dir (const char *keyword)
     }
   if (result != 0)
     {
+      (void) closedir (dir_p);
       return ER_FAILED;
     }
 

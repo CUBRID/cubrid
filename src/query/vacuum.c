@@ -3870,8 +3870,9 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	{
 	  /* A lob file must be deleted. RVES_NOTIFY_VACUUM_COMMITTED follows the commit (with postpone, or the 2PC
 	   * commit decision) of its deleter, so it must be on disk first: a crash that loses it would also lose that
-	   * commit, and restart recovery would bring back a row pointing to the file. RVES_NOTIFY_VACUUM precedes the
-	   * commit, and vacuum sees it only after the commit. */
+	   * commit, and restart recovery would bring back a row pointing to the file. RVES_NOTIFY_VACUUM needs no
+	   * flush: its file was created by the same transaction, so no committed row points to it if the commit is
+	   * lost. */
 	  if (log_record_data.rcvindex == RVES_NOTIFY_VACUUM_COMMITTED)
 	    {
 	      logpb_flush_log_for_wal (thread_p, &rcv_lsa);
