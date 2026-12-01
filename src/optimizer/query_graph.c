@@ -255,6 +255,8 @@ static int qo_collect_implied_join_pairs (QO_ENV * env, int *root_arr, int *segs
 static void qo_discover_edges (QO_ENV *);
 static void qo_add_null_supplier_dep_set (QO_ENV *);
 static void qo_get_on_cond_null_suppliers (QO_ENV * env, QO_NODE * node, BITSET * suppliers);
+static bool qo_refs_path_node (QO_ENV * env, BITSET * refs);
+static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
@@ -7258,6 +7260,7 @@ qo_discover_edges (QO_ENV * env)
  * qo_get_null_suppliers_of_nodes () - Collect every preceding outer join on_node that
  *   can null-pad a node in REFS: a LEFT OUTER on_node that is itself in REFS,
  *   or a RIGHT/FULL OUTER on_node whose own outer_dep_set holds a node in REFS.
+ *   The RIGHT/FULL OUTER check also reads a path node in REFS as the head node of its path.
  *   env(in):
  *   node(in): on_node whose ON clause reads REFS; NULL for a WHERE term (no location bound)
  *   refs(in): nodes read by NODE's ON clause or by one of its terms
@@ -7275,6 +7278,16 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
   int k;
   QO_NODE *k_node;
   bool null_supplies;
+  BITSET path_refs;
+  BITSET *right_refs = refs;
+
+  bitset_init (&path_refs, env);
+  if (qo_refs_path_node (env, refs))
+    {
+      bitset_assign (&path_refs, refs);
+      qo_add_path_head_nodes (env, &path_refs);
+      right_refs = &path_refs;
+    }
 
   for (k = 1; k < env->nnodes; k++)
     {
@@ -7292,7 +7305,7 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
       else if (QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_RIGHT_OUTER
 	       || QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_FULL_OUTER)
 	{
-	  null_supplies = bitset_intersects (refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
+	  null_supplies = bitset_intersects (right_refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
 	}
 
       if (null_supplies)
@@ -7300,6 +7313,67 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
 	  bitset_add (suppliers, k);
 	}
     }
+
+  bitset_delset (&path_refs);
+}
+
+/*
+ * qo_refs_path_node () - Check whether REFS holds a path node.
+ *   return: true if a node in REFS is a path entity
+ *   env(in):
+ *   refs(in):
+ */
+static bool
+qo_refs_path_node (QO_ENV * env, BITSET * refs)
+{
+  BITSET_ITERATOR iter;
+  int n;
+
+  for (n = bitset_iterate (refs, &iter); n != -1; n = bitset_next_member (&iter))
+    {
+      if (QO_NODE_LOCATION (QO_ENV_NODE (env, n)) < 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_add_path_head_nodes () - Add to NODES the head node of every path term whose tail is in NODES,
+ *   repeated until nested paths reach their first head.
+ *   return: void
+ *   env(in):
+ *   nodes(in/out):
+ */
+static void
+qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes)
+{
+  QO_TERM *term;
+  int i, head_idx;
+  bool changed;
+
+  do
+    {
+      changed = false;
+      for (i = 0; i < env->nterms; i++)
+	{
+	  term = QO_ENV_TERM (env, i);
+	  if (QO_TERM_CLASS (term) != QO_TC_PATH || !BITSET_MEMBER (*nodes, QO_NODE_IDX (QO_TERM_TAIL (term))))
+	    {
+	      continue;
+	    }
+
+	  head_idx = QO_NODE_IDX (QO_TERM_HEAD (term));
+	  if (!BITSET_MEMBER (*nodes, head_idx))
+	    {
+	      bitset_add (nodes, head_idx);
+	      changed = true;
+	    }
+	}
+    }
+  while (changed);
 }
 
 /*
@@ -7511,6 +7585,16 @@ qo_classify_outerjoin_terms (QO_ENV * env)
 		  || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_FULL_OUTER)
 		{
 		  QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		}
+	      else if (qo_refs_path_node (env, &(QO_TERM_NODES (term))))
+		{
+		  /* nothing depends on a path node, so the dependency closure below cannot see its null-padded head */
+		  BITSET_CLEAR (suppliers);
+		  qo_get_null_suppliers_of_nodes (env, NULL, &(QO_TERM_NODES (term)), &suppliers);
+		  if (!bitset_is_empty (&suppliers))
+		    {
+		      QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		    }
 		}
 	    }
 	}
