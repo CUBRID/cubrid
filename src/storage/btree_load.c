@@ -4355,10 +4355,10 @@ bt_load_put_buf_to_record (RECDES * recdes, SORT_ARGS * sort_args, int value_has
 		     sort_args->class_ids[sort_args->cur_class].slotid,
 		     sort_args->btid->sys_btid->root_pageid,
 		     sort_args->btid->sys_btid->vfid.volid, sort_args->btid->sys_btid->vfid.fileid,
-		     MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_INSID)
-		     ? MVCC_GET_INSID (mvcc_header) : MVCCID_ALL_VISIBLE,
-		     MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_DELID)
-		     ? MVCC_GET_DELID (mvcc_header) : MVCCID_NULL);
+		     (unsigned long long) (MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_INSID)
+					   ? MVCC_GET_INSID (mvcc_header) : MVCCID_ALL_VISIBLE),
+		     (unsigned long long) (MVCC_IS_FLAG_SET (mvcc_header, OR_MVCC_FLAG_VALID_DELID)
+					   ? MVCC_GET_DELID (mvcc_header) : MVCCID_NULL));
     }
 
   assert (buf.ptr == PTR_ALIGN (buf.ptr, INT_ALIGNMENT));
@@ -4471,8 +4471,9 @@ bt_load_get_buf_from_record (RECDES * recdes, LOAD_ARGS * load_args, S_PARAM_ST 
 		     "mvccinfo=%llu| %llu", pparam->rec_oid.volid, pparam->rec_oid.pageid, pparam->rec_oid.slotid,
 		     pparam->class_oid.volid, pparam->class_oid.pageid, pparam->class_oid.slotid,
 		     load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-		     load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->mvcc_header),
-		     MVCC_GET_DELID (&pparam->mvcc_header));
+		     load_args->btid->sys_btid->vfid.fileid,
+		     (unsigned long long) MVCC_GET_INSID (&pparam->mvcc_header),
+		     (unsigned long long) MVCC_GET_DELID (&pparam->mvcc_header));
     }
 
   /* the rest of the record is the key image */
@@ -5124,8 +5125,9 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 		     pparam->rec_oid.pageid, pparam->rec_oid.slotid, pparam->class_oid.volid,
 		     pparam->class_oid.pageid, pparam->class_oid.slotid,
 		     load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-		     load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->mvcc_header),
-		     MVCC_GET_DELID (&pparam->mvcc_header));
+		     load_args->btid->sys_btid->vfid.fileid,
+		     (unsigned long long) MVCC_GET_INSID (&pparam->mvcc_header),
+		     (unsigned long long) MVCC_GET_DELID (&pparam->mvcc_header));
     }
 
   /* Some objects have been recently deleted and couldn't be filtered (because there may be running transaction
@@ -5153,8 +5155,9 @@ bt_load_notify_to_vacuum (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, S_PARA
 			 pparam->orig_oid.volid, pparam->orig_oid.pageid, pparam->orig_oid.slotid,
 			 pparam->orig_class_oid.volid, pparam->orig_class_oid.pageid, pparam->orig_class_oid.slotid,
 			 load_args->btid->sys_btid->root_pageid, load_args->btid->sys_btid->vfid.volid,
-			 load_args->btid->sys_btid->vfid.fileid, MVCC_GET_INSID (&pparam->orig_mvcc_header),
-			 MVCC_GET_DELID (&pparam->orig_mvcc_header));
+			 load_args->btid->sys_btid->vfid.fileid,
+			 (unsigned long long) MVCC_GET_INSID (&pparam->orig_mvcc_header),
+			 (unsigned long long) MVCC_GET_DELID (&pparam->orig_mvcc_header));
 	}
 
       /* append log data */

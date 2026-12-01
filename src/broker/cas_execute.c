@@ -2879,7 +2879,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
       if (!session)
 	{
 	  cas_log_compile_end_write_query_string_nonl (sql_stmt, strlen (sql_stmt), NULL);
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
       else
@@ -2901,14 +2901,14 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       if (stmt_id < 0)
 	{
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
 
       stmt_type = db_get_statement_type (session, stmt_id);
       if (stmt_type < 0)
 	{
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
 
@@ -2918,7 +2918,7 @@ ux_execute_batch (int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_i
 
       if (db_set_statement_auto_commit (session, auto_commit_mode) != NO_ERROR)
 	{
-	  cas_log_write2 ("");
+	  cas_log_write2 ("%s", "");
 	  goto batch_error;
 	}
 
@@ -11616,7 +11616,7 @@ report_abnormal_host_status (int err_code)
 	}
       snprintf (p, MAX (last - p, 0), ".");
 
-      cas_log_write_and_end (0, false, buf);
+      cas_log_write_and_end (0, false, "%s", buf);
     }
 
   if (db_get_host_list_with_given_status (hostlist, list_size, DB_HS_CONN_TIMEOUT) > 0)
@@ -11632,7 +11632,7 @@ report_abnormal_host_status (int err_code)
 	}
       snprintf (p, MAX (last - p, 0), " timed out.");
 
-      cas_log_write_and_end (0, false, buf);
+      cas_log_write_and_end (0, false, "%s", buf);
     }
 
   if (db_get_host_list_with_given_status (hostlist, list_size, DB_HS_UNUSABLE_DATABASES) > 0)
@@ -11648,7 +11648,7 @@ report_abnormal_host_status (int err_code)
 	}
       snprintf (p, MAX (last - p, 0), ".");
 
-      cas_log_write_and_end (0, false, buf);
+      cas_log_write_and_end (0, false, "%s", buf);
     }
 
   if (err_code == NO_ERROR && db_need_reconnect () == true)
@@ -11679,7 +11679,7 @@ report_abnormal_host_status (int err_code)
 	    }
 	  snprintf (p, MAX (last - p, 0), ".");
 
-	  cas_log_write_and_end (0, false, buf);
+	  cas_log_write_and_end (0, false, "%s", buf);
 	}
 
       if (db_does_connected_host_have_status (DB_HS_HA_DELAYED))

@@ -899,7 +899,7 @@ namespace cubthread
 	    ss << statset[index] << std::endl;
 	  }
 
-	_er_log_debug (ARG_FILE_LINE, ss.str ().c_str ());
+	_er_log_debug (ARG_FILE_LINE, "%s", ss.str ().c_str ());
       }
   }
 

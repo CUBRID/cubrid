@@ -818,7 +818,7 @@ conn_retry:
 #endif /* WINDOWS */
 
 	cas_log_write_and_end (0, true, "disconnect");
-	cas_log_write2 (sql_log2_get_filename ());
+	cas_log_write2 ("%s", sql_log2_get_filename ());
 	cas_log_write_and_end (0, false, "STATE idle");
 	cas_log_close (true);
 	cas_slow_log_close ();
@@ -1022,7 +1022,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	    {
 	      cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
       else
@@ -1082,7 +1082,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	  if (as_info->reset_flag)
 	    {
 	      cas_log_msg = "RESET";
-	      cas_log_write_and_end (0, true, cas_log_msg);
+	      cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	      fn_ret = FN_KEEP_SESS;
 	      db_set_keep_session (true);
 	    }
@@ -1115,7 +1115,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		  cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 		}
 	    }
-	  cas_log_write_and_end (0, true, cas_log_msg);
+	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
 	  return fn_ret;
 	}
     }

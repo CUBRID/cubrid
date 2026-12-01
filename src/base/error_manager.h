@@ -311,7 +311,8 @@ extern "C"
   extern const char *er_msg (void);
   extern void er_all (int *err_id, int *severity, int *nlevels, int *line_no, const char **file_name, const char **msg);
 
-  extern void _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...);
+  extern void _er_log_debug (const char *file_name, const int line_no, const char *fmt, ...)
+    __attribute__ ((format (printf, 3, 4)));
 #define er_log_debug(...) if (prm_get_bool_value (PRM_ID_ER_LOG_DEBUG)) _er_log_debug(__VA_ARGS__)
 
   extern char *er_get_ermsg_from_area_error (char *buffer);
@@ -329,7 +330,8 @@ extern "C"
   extern void er_setid (int err_id);
 
   extern bool er_has_error (void);
-  extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...);
+  extern void er_print_callstack (const char *file_name, const int line_no, const char *fmt, ...)
+    __attribute__ ((format (printf, 3, 4)));
 #if defined (CS_MODE)
   extern void er_set_ignore_uninit (bool ignore);
 #endif

@@ -84,7 +84,7 @@ extern void sql_log2_dup_stdout (void);
 extern void sql_log2_restore_stdout (void);
 extern void sql_log2_end (bool reset_filename_flag);
 extern void sql_log2_flush (void);
-extern void sql_log2_write (const char *fmt, ...);
+extern void sql_log2_write (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 extern void sql_log2_append_file (char *file_name);
 
 

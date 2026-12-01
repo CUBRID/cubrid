@@ -24954,7 +24954,7 @@ btree_set_unknown_key_error (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * ke
 	  btid->vfid.fileid, btid->vfid.volid, btid->root_pageid,
 	  (pr_type != NULL) ? pr_type->name : "INVALID KEY TYPE");
 
-  er_log_debug (ARG_FILE_LINE, debug_msg);
+  er_log_debug (ARG_FILE_LINE, "%s", debug_msg);
 
   if (err_key != NULL)
     {
@@ -27586,7 +27586,7 @@ btree_insert_mvcc_delid_into_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAG
     }
 
   btree_insert_log (insert_helper, BTREE_INSERT_MODIFY_MSG ("add delete MVCCID %llu"),
-		    insert_helper->obj_info.mvcc_info.delete_mvccid,
+		    (unsigned long long) insert_helper->obj_info.mvcc_info.delete_mvccid,
 		    BTREE_INSERT_MODIFY_ARGS (thread_p, insert_helper, page_ptr, &prev_lsa,
 					      node_type == BTREE_LEAF_NODE, slot_id, rec->length, btid->sys_btid));
 
@@ -32720,8 +32720,8 @@ btree_undo_delete_physical (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key
 		     "BTREE_INSERT: Start undo physical delete %d|%d|%d, "
 		     "class_oid %d|%d|%d, insert MVCCID=%llu delete MVCCID=%llu into index (%d, %d|%d).\n",
 		     oid->volid, oid->pageid, oid->slotid, class_oid->volid, class_oid->pageid, class_oid->slotid,
-		     mvcc_info->insert_mvccid, mvcc_info->delete_mvccid, btid->root_pageid, btid->vfid.volid,
-		     btid->vfid.fileid);
+		     (unsigned long long) mvcc_info->insert_mvccid, (unsigned long long) mvcc_info->delete_mvccid,
+		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid);
     }
   return btree_insert_internal (thread_p, btid, key, class_oid, oid, SINGLE_ROW_INSERT, NULL, NULL, mvcc_info,
 				undo_nxlsa, BTREE_OP_INSERT_UNDO_PHYSICAL_DELETE);
@@ -32768,7 +32768,8 @@ btree_insert (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID * cls_oi
 		     "BTREE_INSERT: Start insert object %d|%d|%d, class_oid %d|%d|%d, insert MVCCID=%llu into "
 		     "index (%d, %d|%d), op_type=%d.\n", oid->volid, oid->pageid, oid->slotid, cls_oid->volid,
 		     cls_oid->pageid, cls_oid->slotid,
-		     p_mvcc_rec_header != NULL ? MVCC_GET_INSID (p_mvcc_rec_header) : MVCCID_ALL_VISIBLE,
+		     (unsigned long long) (p_mvcc_rec_header != NULL ? MVCC_GET_INSID (p_mvcc_rec_header) :
+					   MVCCID_ALL_VISIBLE),
 		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, op_type);
     }
 
@@ -32812,8 +32813,8 @@ btree_mvcc_delete (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID * c
       _er_log_debug (ARG_FILE_LINE,
 		     "BTREE_INSERT: Start MVCC delete object %d|%d|%d, class_oid %d|%d|%d, delete MVCCID=%llu into "
 		     "index (%d, %d|%d), op_type=%d.\n", oid->volid, oid->pageid, oid->slotid, class_oid->volid,
-		     class_oid->pageid, class_oid->slotid, MVCC_GET_DELID (p_mvcc_rec_header), btid->root_pageid,
-		     btid->vfid.volid, btid->vfid.fileid, op_type);
+		     class_oid->pageid, class_oid->slotid, (unsigned long long) MVCC_GET_DELID (p_mvcc_rec_header),
+		     btid->root_pageid, btid->vfid.volid, btid->vfid.fileid, op_type);
     }
 
   btree_mvcc_info_from_heap_mvcc_header (p_mvcc_rec_header, &mvcc_info);
@@ -32995,8 +32996,8 @@ btree_insert_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID
 			(btree_is_insert_object_purpose (insert_helper.purpose)) ?
 			(insert_helper.is_unique_key_added_or_deleted ? "Added new key" : "Did not add new key") :
 			(insert_helper.is_unique_key_added_or_deleted) ? "Removed key" : "Did not remove key",
-			unique_stat_info->get_key_count (), unique_stat_info->get_row_count (),
-			unique_stat_info->get_null_count ());
+			(long long) unique_stat_info->get_key_count (), (long long) unique_stat_info->get_row_count (),
+			(long long) unique_stat_info->get_null_count ());
     }
 
   return NO_ERROR;

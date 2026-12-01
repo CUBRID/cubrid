@@ -1823,8 +1823,8 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 
   if (len != (int) (sizeof (*hbp_header) + htons (hbp_header->len)))
     {
-      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "size mismatch. " "(len:%d, msg_size:%d).\n", len,
-			   (sizeof (*hbp_header) + htons (hbp_header->len)));
+      MASTER_ER_LOG_DEBUG (ARG_FILE_LINE, "size mismatch. " "(len:%d, msg_size:%llu).\n", len,
+			   (unsigned long long) (sizeof (*hbp_header) + htons (hbp_header->len)));
       pthread_mutex_unlock (&hb_Cluster->lock);
       return;
     }

@@ -385,7 +385,7 @@ cas_main_loop (CAS_MAIN_OPS * ops)
 
 	as_info->transaction_start_time = (time_t) 0;
 	cas_log_write_and_end (0, true, "disconnect");
-	cas_log_write2 (sql_log2_get_filename ());
+	cas_log_write2 ("%s", sql_log2_get_filename ());
 	cas_log_write_and_end (0, false, "STATE idle");
 	cas_log_close (true);
 	cas_slow_log_close ();
