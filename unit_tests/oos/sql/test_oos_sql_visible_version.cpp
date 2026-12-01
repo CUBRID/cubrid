@@ -30,6 +30,7 @@
 #include "log_impl.h"
 #include "object_representation.h"
 #include "test_oos_sql_common.hpp"
+#include "work_space.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -327,6 +328,8 @@ TEST_F (OosSqlVisibleVersion, ExpandRetryPreservesCallerBufferAndStoredReference
   oos_chain_ref before;
   DB_BIGINT stored_length;
   ASSERT_EQ (heap_oos_parse_inline_ref (&record, 0, &before, &stored_length), NO_ERROR);
+  // CBRD-28550: S_DOESNT_FIT is answered from the inline stubs' lengths, before any OOS chunk is read.
+  bridge_oos_debug_counters_reset ();
   ASSERT_EQ (heap_get_visible_version (thread, &oid, &class_oid, &record, &scan.cache, COPY, NULL_CHN,
 				       HEAP_RECDES_CONSUME_RAW_BYTES), S_DOESNT_FIT);
   ASSERT_EQ (record.data, small.data ());
@@ -345,11 +348,13 @@ TEST_F (OosSqlVisibleVersion, ExpandRetryPreservesCallerBufferAndStoredReference
 				       HEAP_RECDES_CONSUME_RAW_BYTES), S_DOESNT_FIT);
   EXPECT_EQ (exhausted.data, small.data ());
   EXPECT_EQ (exhausted.area_size, 0);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 0ULL);
 
   std::vector<char> bytes (required + 16, '\x7f');
   RECDES expanded = { required, 0, REC_HOME, bytes.data () };
   ASSERT_EQ (heap_get_visible_version (thread, &oid, &class_oid, &expanded, &scan.cache, COPY, NULL_CHN,
 				       HEAP_RECDES_CONSUME_RAW_BYTES), S_SUCCESS);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 1ULL);
   EXPECT_EQ (expanded.data, bytes.data ());
   EXPECT_EQ (expanded.length, required);
   EXPECT_TRUE (std::all_of (bytes.begin () + required, bytes.end (), [] (char value)
@@ -371,6 +376,141 @@ TEST_F (OosSqlVisibleVersion, ExpandRetryPreservesCallerBufferAndStoredReference
   EXPECT_TRUE (OID_EQ (&after.head_oid, &before.head_oid));
   EXPECT_TRUE (LSA_EQ (&after.identity_stamp, &before.identity_stamp));
   EXPECT_EQ (length, stored_length);
+}
+
+/*
+ * CBRD-28550: a COPY fetch into a caller-positioned buffer that cannot take the expanded record answers
+ * S_DOESNT_FIT with the needed size before it reads any OOS chunk. The size comes from the inline
+ * stubs alone, so it must equal the length the expansion really produces, for every OOS column of the record, and
+ * the retry must produce the same bytes as an expansion into the scan cache area.
+ */
+TEST_F (OosSqlVisibleVersion, DoesntFitIsAnsweredBeforeAnyChunkRead)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_visible_version (id INT PRIMARY KEY, a BIT VARYING, b BIT VARYING)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_visible_version VALUES (7, REPEAT(X'5A', 40000), REPEAT(X'C3', 70001))"),
+	     0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  THREAD_ENTRY *thread = thread_get_thread_entry_info ();
+  DB_OBJECT *table = db_find_class ("t_oos_visible_version");
+  ASSERT_NE (table, nullptr);
+  OID class_oid = *reinterpret_cast<OID *> (db_identifier (table));
+  HFID hfid;
+  FILE_TYPE file_type;
+  ASSERT_EQ (heap_get_class_hfid (thread, &class_oid, &hfid, &file_type), NO_ERROR);
+
+  OID oid = OID_INITIALIZER;
+  std::array<char, 256> small;
+  {
+    owned_fetch_scan scan (thread, hfid, class_oid);
+    ASSERT_TRUE (scan.active);
+    RECDES stored = { static_cast<int> (small.size ()), 0, REC_HOME, small.data () };
+    ASSERT_EQ (heap_next (thread, &hfid, &class_oid, &oid, &stored, &scan.cache, COPY,
+			  HEAP_RECDES_DONT_CONSUME_RAW_BYTES), S_SUCCESS);
+    ASSERT_TRUE (OR_RECORD_HAS_OOS (stored.data));
+    oos_chain_ref ref;
+    DB_BIGINT length;
+    ASSERT_EQ (heap_oos_parse_inline_ref (&stored, 0, &ref, &length), NO_ERROR);
+    ASSERT_EQ (heap_oos_parse_inline_ref (&stored, 1, &ref, &length), NO_ERROR);
+  }
+
+  // Reference expansion: into the scan cache area, which never answers S_DOESNT_FIT.
+  std::vector<char> reference;
+  {
+    owned_fetch_scan scan (thread, hfid, class_oid);
+    ASSERT_TRUE (scan.active);
+    RECDES area = RECDES_INITIALIZER;
+    bridge_oos_debug_counters_reset ();
+    ASSERT_EQ (heap_get_visible_version (thread, &oid, &class_oid, &area, &scan.cache, COPY, NULL_CHN,
+					 HEAP_RECDES_CONSUME_RAW_BYTES), S_SUCCESS);
+    EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 1ULL);
+    ASSERT_FALSE (OR_RECORD_HAS_OOS (area.data));
+    reference.assign (area.data, area.data + area.length);
+  }
+
+  // The stored record fits the caller's area, its expansion does not.
+  owned_fetch_scan scan (thread, hfid, class_oid);
+  ASSERT_TRUE (scan.active);
+  small.fill ('\x7f');
+  RECDES record = { static_cast<int> (small.size ()), 0, REC_HOME, small.data () };
+  bridge_oos_debug_counters_reset ();
+  ASSERT_EQ (heap_get_visible_version (thread, &oid, &class_oid, &record, &scan.cache, COPY, NULL_CHN,
+				       HEAP_RECDES_CONSUME_RAW_BYTES), S_DOESNT_FIT);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 0ULL);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_requests, 0ULL);
+  EXPECT_EQ (record.data, small.data ());
+  ASSERT_EQ (-record.length, static_cast<int> (reference.size ()));
+
+  // One byte short still does not fit, and still reads nothing.
+  const int required = -record.length;
+  std::vector<char> bytes (required + 16, '\x7f');
+  RECDES short_by_one = { required - 1, 0, REC_HOME, bytes.data () };
+  ASSERT_EQ (heap_get_visible_version (thread, &oid, &class_oid, &short_by_one, &scan.cache, COPY, NULL_CHN,
+				       HEAP_RECDES_CONSUME_RAW_BYTES), S_DOESNT_FIT);
+  EXPECT_EQ (short_by_one.length, -required);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 0ULL);
+
+  // The retry with the announced size reads the chains once and yields the reference bytes.
+  RECDES expanded = { required, 0, REC_HOME, bytes.data () };
+  ASSERT_EQ (heap_get_visible_version (thread, &oid, &class_oid, &expanded, &scan.cache, COPY, NULL_CHN,
+				       HEAP_RECDES_CONSUME_RAW_BYTES), S_SUCCESS);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 1ULL);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_requests, 2ULL);
+  EXPECT_EQ (expanded.data, bytes.data ());
+  EXPECT_FALSE (scan.cache.is_recdes_assigned_to_area (expanded));
+  ASSERT_EQ (expanded.length, required);
+  EXPECT_TRUE (std::equal (reference.begin (), reference.end (), bytes.begin ()));
+  EXPECT_TRUE (std::all_of (bytes.begin () + required, bytes.end (), [] (char value)
+  {
+    return value == '\x7f';
+  }));
+}
+
+/*
+ * CBRD-28550: a client fetch of an instance (db_get -> xlocator_fetch) starts with a one-page copy area. An OOS row
+ * that expands past it comes back S_DOESNT_FIT and is fetched again into a grown area; its chain must be read only
+ * by that second attempt.
+ */
+TEST_F (OosSqlVisibleVersion, ClientFetchOfRowLargerThanCopyAreaReadsChainOnce)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_visible_version (id INT PRIMARY KEY, payload BIT VARYING)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_visible_version VALUES (3, REPEAT(X'E7', 65536))"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  THREAD_ENTRY *thread = thread_get_thread_entry_info ();
+  DB_OBJECT *table = db_find_class ("t_oos_visible_version");
+  ASSERT_NE (table, nullptr);
+  OID class_oid = *reinterpret_cast<OID *> (db_identifier (table));
+  HFID hfid;
+  FILE_TYPE file_type;
+  ASSERT_EQ (heap_get_class_hfid (thread, &class_oid, &hfid, &file_type), NO_ERROR);
+  OID oid = OID_INITIALIZER;
+  {
+    owned_fetch_scan scan (thread, hfid, class_oid);
+    ASSERT_TRUE (scan.active);
+    std::array<char, 256> small;
+    RECDES stored = { static_cast<int> (small.size ()), 0, REC_HOME, small.data () };
+    ASSERT_EQ (heap_next (thread, &hfid, &class_oid, &oid, &stored, &scan.cache, COPY,
+			  HEAP_RECDES_DONT_CONSUME_RAW_BYTES), S_SUCCESS);
+    ASSERT_TRUE (OR_RECORD_HAS_OOS (stored.data));
+  }
+
+  // A workspace MOP for the OID that holds no object yet, so db_get fetches it from the server.
+  MOP object = ws_mop (&oid, table);
+  ASSERT_NE (object, nullptr);
+  ws_decache (object);
+  DB_VALUE value;
+  db_make_null (&value);
+  bridge_oos_debug_counters_reset ();
+  ASSERT_EQ (db_get (object, "payload", &value), NO_ERROR);
+  EXPECT_EQ (bridge_oos_debug_counters_get ().read_many_calls, 1ULL);
+  ASSERT_EQ (DB_VALUE_TYPE (&value), DB_TYPE_VARBIT);
+  int bit_length = 0;
+  const char *bits = db_get_bit (&value, &bit_length);
+  ASSERT_EQ (bit_length, 65536 * 8);
+  EXPECT_TRUE (std::all_of (bits, bits + 65536, [] (char byte)
+  {
+    return byte == '\xe7';
+  }));
+  db_value_clear (&value);
 }
 
 int
