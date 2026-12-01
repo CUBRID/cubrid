@@ -1149,6 +1149,15 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   assert (node != NULL);
 
+  /* PT_STOP_WALK ends the walk: a node after it is not entered. Any other mode set at an earlier node was for that
+   * node only, so this one is entered in PT_CONTINUE_WALK (CBRD-28372: a PT_LIST_WALK set at a subquery used to skip
+   * the subtrees of the siblings after it, and the pre function kept being called on the nodes after a stop). */
+  if (walk->continue_walk == PT_STOP_WALK)
+    {
+      return node;
+    }
+  walk->continue_walk = PT_CONTINUE_WALK;
+
   if (walk->pre_function)
     {
       node = (*walk->pre_function) (parser, node, walk->pre_argument, &(walk->continue_walk));
@@ -1160,8 +1169,9 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   if (walk->continue_walk != PT_STOP_WALK)
     {
-      /* walking leaves may write over this. */
+      /* the mode the pre function set for this node; its children and lists are entered in PT_CONTINUE_WALK */
       save_continue = walk->continue_walk;
+      walk->continue_walk = PT_CONTINUE_WALK;
 
       /* visit sub-trees */
       if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK)
@@ -1199,17 +1209,18 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 	{
 	  PT_APPLY_WALK (parser, node->next, walk);
 	}
-
-      if (walk->continue_walk != PT_STOP_WALK)
-	{
-	  walk->continue_walk = save_continue;
-	}
     }
 
-  /* and visit this node again */
+  /* and visit this node again; the post function may end the walk, or go on with it after a stop */
   if (walk->post_function)
     {
       node = (*walk->post_function) (parser, node, walk->post_argument, &(walk->continue_walk));
+    }
+
+  if (walk->continue_walk != PT_STOP_WALK)
+    {
+      /* a mode set at this node does not reach the nodes after it */
+      walk->continue_walk = PT_CONTINUE_WALK;
     }
 
   return node;
@@ -1241,7 +1252,7 @@ parser_walk_leaves (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTI
   walk_argument.post_function = post_function;
   walk_argument.post_argument = post_argument;
 
-  for (walk = node; walk; walk = walk->or_next)
+  for (walk = node; walk && walk_argument.continue_walk != PT_STOP_WALK; walk = walk->or_next)
     {
       node_type = walk->node_type;
 
@@ -9314,8 +9325,15 @@ static PARSER_VARCHAR *
 pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = 0, *r1, *r2, *target;
+  unsigned int save_custom;
 
+  /* A target is a bare identifier in the grammar (delete_name). The single-table target copied from
+   * the spec can carry the owner of a remote table in resolved, and printing it would give
+   * "delete [u1].[r13] from ..." that cannot be parsed back. The owner is printed in the spec. */
+  save_custom = parser->custom_print;
+  parser->custom_print |= PT_SUPPRESS_RESOLVED;
   target = pt_print_bytes_l (parser, p->info.delete_.target_classes);
+  parser->custom_print = save_custom;
   r2 = pt_print_bytes_spec_list (parser, p->info.delete_.spec);
 
   if (p->info.delete_.with != NULL)
@@ -10069,7 +10087,24 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, " all ");
 	}
-      r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+
+      if (p->info.spec.remote_server_name && p->info.spec.entity_name->node_type == PT_NAME
+	  && p->info.spec.entity_name->info.name.resolved && p->info.spec.entity_name->info.name.resolved[0])
+	{
+	  /* The owner of a remote table stays in resolved (class_name_with_server_name does not merge it
+	   * into original), and pt_print_name drops resolved once the name becomes PT_CLASS. Print it
+	   * here, or a trigger action printed after compile loses the owner. */
+	  q = pt_append_name (parser, q, p->info.spec.entity_name->info.name.resolved);
+	  q = pt_append_nulstring (parser, q, ".");
+	  parser->custom_print |= PT_SUPPRESS_RESOLVED;
+	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	  parser->custom_print &= ~PT_SUPPRESS_RESOLVED;
+	  parser->custom_print |= (save_custom & PT_SUPPRESS_RESOLVED);
+	}
+      else
+	{
+	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	}
       q = pt_append_varchar (parser, q, r1);
 
       if (p->info.spec.remote_server_name && !(parser->custom_print & PT_PRINT_SUPPRESS_SERVER_NAME))
@@ -15163,6 +15198,7 @@ pt_apply_select (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.query.q.select.use_merge, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.no_use_hash, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.use_hash, arg);
+  PT_APPLY_WALK (parser, p->info.query.q.select.fk_reduced_classes, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.waitsecs_hint, arg);
   PT_APPLY_WALK (parser, p->info.query.into_list, arg);
   PT_APPLY_WALK (parser, p->info.query.order_by, arg);
@@ -15761,6 +15797,15 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 
 	  q = pt_append_nulstring (parser, q, " from ");
 	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      /* keeps the XASL cache entry apart from a query written without the removed tables */
+      if (p->info.query.q.select.fk_reduced_classes != NULL && (parser->custom_print & PT_PRINT_USER) != 0)
+	{
+	  r1 = pt_print_bytes_l (parser, p->info.query.q.select.fk_reduced_classes);
+	  q = pt_append_nulstring (parser, q, " /* -");
+	  q = pt_append_varchar (parser, q, r1);
+	  q = pt_append_nulstring (parser, q, " */");
 	}
 
       if (p->info.query.q.select.single_table_opt && p->info.query.q.select.from && !p->info.query.q.select.from->next)
