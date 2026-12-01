@@ -1561,7 +1561,13 @@ $ LOADDB
 $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십시오.
 1426 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오. 데이터베이스 %1$s의 복구는 데이터베이스를 바꾸기 전에 멈췄습니다(barrier 레코드 LSA = %2$s).
 
-1427 마지막 에러
+1427 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
+
+1428 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
+
+1429 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+
+1430 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
