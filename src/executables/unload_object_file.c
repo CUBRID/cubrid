@@ -1816,7 +1816,11 @@ write_object_file_bytes (const char *buf, int len)
 	      continue;
 	    }
 
-	  fprintf (stderr, "\n%s: %s.\n", g_fd_name, strerror (errno));
+	  const char *cause = strerror (errno);
+
+	  /* the newline ends a progress line of -v on the screen; the utility log takes the message alone */
+	  fprintf (stderr, "\n");
+	  PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", g_fd_name, cause);
 	  fflush (stderr);
 	  return ER_IO_WRITE;
 	}
