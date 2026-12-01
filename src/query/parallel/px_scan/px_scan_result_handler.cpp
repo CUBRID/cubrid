@@ -2396,7 +2396,10 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    free_and_init (list_id_p);
+		    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		     * the clear of cur_agg_p->list_id below only drops the descriptor */
+		    qfile_destroy_list (thread_p, list_id_p);
+		    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 		  }
 		qfile_clear_list_id (cur_agg_p->list_id);
 		return;
@@ -2461,7 +2464,10 @@ namespace parallel_scan
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		free_and_init (list_id_p);
+		/* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		 * the clear of cur_agg_p->list_id below only drops the descriptor */
+		qfile_destroy_list (thread_p, list_id_p);
+		QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 	      }
 	    qfile_clear_list_id (cur_agg_p->list_id);
 	  }
@@ -2530,7 +2536,10 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    free_and_init (list_id_p);
+		    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		     * the clear of cur_agg_p->list_id below only drops the descriptor */
+		    qfile_destroy_list (thread_p, list_id_p);
+		    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 		  }
 		qfile_clear_list_id (cur_agg_p->list_id);
 	      }
