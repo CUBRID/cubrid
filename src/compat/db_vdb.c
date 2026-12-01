@@ -95,6 +95,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
 static void db_mark_set_operations_stay_queries (PT_NODE * node);
+static void db_mark_statement_stay_queries (PT_NODE * statement);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -1803,8 +1804,10 @@ db_compile_statement_local (DB_SESSION * session)
    * a value, which leaves no query to execute: csql reported Execute OK and a driver's executeQuery () refused the
    * statement. Marked like the set operations of a statement typed again with its bound values, it folds into one of
    * its empty operands, which returns no row (pt_check_union_is_foldable ()). Only the statement's own set operations
-   * are marked: one in a subquery, a derived table or an INSERT folds into a value as before (CBRD-27957). */
-  db_mark_set_operations_stay_queries (statement);
+   * are marked, and those of the query an INSERT takes its rows from or a CREATE TABLE ... AS SELECT or a view takes
+   * its columns from (db_mark_statement_stay_queries ()): one in a subquery or a derived table folds into a value as
+   * before (CBRD-27957). */
+  db_mark_statement_stay_queries (statement);
 
   /* do semantic check for the statement */
   statement_result = pt_compile (parser, statement);
@@ -3282,6 +3285,63 @@ db_mark_set_operations_stay_queries (PT_NODE * node)
 }
 
 /*
+ * db_mark_statement_stay_queries() - mark the queries of a statement that stay queries: the statement itself, or the
+ *				      query it takes its rows or columns from
+ *   return: void
+ *   statement(in): the statement
+ *
+ * Note: INSERT ... SELECT (and REPLACE) takes its rows from its query, and CREATE TABLE ... AS SELECT, CREATE VIEW and
+ *	 ALTER VIEW (AS, ADD QUERY, CHANGE QUERY) take their columns from theirs. A set operation there whose operands
+ *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
+ *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
+ *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there.
+ */
+static void
+db_mark_statement_stay_queries (PT_NODE * statement)
+{
+  PT_NODE *query;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      if (statement->info.insert.value_clauses != NULL
+	  && statement->info.insert.value_clauses->info.node_list.list_type == PT_IS_SUBQUERY)
+	{
+	  db_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
+	}
+      break;
+
+    case PT_CREATE_ENTITY:
+      db_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
+      for (query = statement->info.create_entity.as_query_list; query != NULL; query = query->next)
+	{
+	  db_mark_set_operations_stay_queries (query);
+	}
+      break;
+
+    case PT_ALTER:
+      if (statement->info.alter.code == PT_RESET_QUERY || statement->info.alter.code == PT_ADD_QUERY
+	  || statement->info.alter.code == PT_MODIFY_QUERY)
+	{
+	  for (query = statement->info.alter.alter_clause.query.query; query != NULL; query = query->next)
+	    {
+	      db_mark_set_operations_stay_queries (query);
+	    }
+	}
+      break;
+
+    default:
+      db_mark_set_operations_stay_queries (statement);
+      break;
+    }
+}
+
+/*
  * db_execute_and_keep_statement_local() - This function executes the SQL
  *    statement identified by the stmt argument and returns the result.
  *    The statement ID must have already been returned by a successful call
@@ -3702,7 +3762,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   * row (pt_check_union_is_foldable ()). A copy that failed is reported below. */
 	  if (statement != NULL)
 	    {
-	      db_mark_set_operations_stay_queries (statement);
+	      db_mark_statement_stay_queries (statement);
 	    }
 
 	  sc_info.top_node = statement;
