@@ -7098,9 +7098,9 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
 			  /* Other readers exist - need to release holder's READ latch first */
 			  if (condition == PGBUF_CONDITIONAL_LATCH)
 			    {
-			      /* Conditional latch fails */
+			      /* Conditional latch fails; it is refused below without waiting and leaves waiter_exists as
+			       * it is. */
 			      can_latch = false;
-			      new_impl.impl.waiter_exists = true;
 			    }
 			  else
 			    {
@@ -7116,7 +7116,13 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
 		{
 		  /* Case 3: Caller is not a holder - need to block and wait */
 		  can_latch = false;
-		  new_impl.impl.waiter_exists = true;
+		  if (condition == PGBUF_UNCONDITIONAL_LATCH)
+		    {
+		      /* only a request that queues on the BCB is a waiter. a conditional request is refused below
+		       * without waiting; a waiter_exists it set would stay behind it, block the READ requests of
+		       * non-holders and stop the last holder from placing the BCB in an LRU list on unfix. */
+		      new_impl.impl.waiter_exists = true;
+		    }
 		}
 	    }
 	}
@@ -7526,6 +7532,18 @@ pgbuf_unlatch_bcb_upon_unfix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, int h
 
 #if defined(SERVER_MODE)
       pgbuf_wakeup_reader_writer (thread_p, bufptr);
+
+      if (blocked_reader_writer && get_latch (&bufptr->atomic_latch) == PGBUF_NO_LATCH
+	  && pgbuf_bcb_get_zone (bufptr) == PGBUF_VOID_ZONE)
+	{
+	  /* the zone handling above was skipped for the waiter that takes the latch over, but no waiter took it: all
+	   * gave up (latch timeout or interrupt) before the wake-up. nobody else unfixes the bcb, and a void zone bcb
+	   * left here would be in no lru list, where it is neither flushed nor victimized. place it as an unfix
+	   * without waiters does. the bcb mutex is still held and the bcb is unlatched, as on that path. */
+	  pgbuf_unlatch_void_zone_bcb (thread_p, bufptr,
+				       PGBUF_THREAD_HAS_PRIVATE_LRU (thread_p) ?
+				       PGBUF_LRU_INDEX_FROM_PRIVATE (PGBUF_PRIVATE_LRU_FROM_THREAD (thread_p)) : -1);
+	}
 #endif /* SERVER_MODE */
     }
 
@@ -7876,7 +7894,7 @@ pgbuf_timed_sleep_error_handling (THREAD_ENTRY * thrd_entry, PGBUF_BCB * bufptr)
   if (bufptr->next_wait_thrd == NULL)
     {
       /* The thread entry has been already removed from the BCB waiting queue by another thread. */
-      return NO_ERROR;
+      goto end;
     }
 
   /* case 2 : first waiting thread != thrd_entry */
@@ -7893,7 +7911,7 @@ pgbuf_timed_sleep_error_handling (THREAD_ENTRY * thrd_entry, PGBUF_BCB * bufptr)
 	    }
 	  prev_thrd_entry = prev_thrd_entry->next_wait_thrd;
 	}
-      return NO_ERROR;
+      goto end;
     }
 
   /* case 3 : first waiting thread == thrd_entry */
@@ -7941,6 +7959,17 @@ pgbuf_timed_sleep_error_handling (THREAD_ENTRY * thrd_entry, PGBUF_BCB * bufptr)
 
       /* wake up the thread */
       pgbuf_wakeup (curr_thrd_entry);
+    }
+
+end:
+  /* The thread that gave up is off the queue. When no blocked reader or writer is left, clear waiter_exists as
+   * pgbuf_wakeup_reader_writer () does: a stale bit makes pgbuf_latch_bcb_upon_fix () block every later READ
+   * request from a non-holder on a READ-latched page, and keeps the lock-free READ path off, until the last holder
+   * unlatches. The BCB mutex taken at the top of this function is still held here, and every waiter_exists
+   * transition is made under it. */
+  if (!pgbuf_is_exist_blocked_reader_writer (bufptr))
+    {
+      set_waiter_exists (&bufptr->atomic_latch, false);
     }
 
   return NO_ERROR;
@@ -9331,7 +9360,7 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
  *       that read finds the page in the OS cache or on its way. The pages handed to the OS are counted
  *       (Num_data_page_read_ahead) while somebody watches the statistics.
  */
-void
+int
 pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
 {
   PGBUF_BUFFER_HASH *hash_anchor;
@@ -9409,6 +9438,7 @@ pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count)
     {
       perfmon_add_stat (thread_p, PSTAT_PB_NUM_READ_AHEAD, hinted);
     }
+  return hinted;
 }
 
 /*

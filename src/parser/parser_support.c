@@ -1480,6 +1480,56 @@ pt_is_method_call_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int 
 }
 
 /*
+ * pt_is_ddl_node_type () - test whether a statement type is DDL
+ *   return:
+ *   node_type(in):
+ */
+bool
+pt_is_ddl_node_type (PT_NODE_TYPE node_type)
+{
+  switch (node_type)
+    {
+    case PT_ALTER:
+    case PT_ALTER_INDEX:
+    case PT_ALTER_SERIAL:
+    case PT_ALTER_STORED_PROCEDURE:
+    case PT_ALTER_TRIGGER:
+    case PT_ALTER_USER:
+    case PT_CREATE_ENTITY:
+    case PT_CREATE_INDEX:
+    case PT_CREATE_SERIAL:
+    case PT_CREATE_STORED_PROCEDURE:
+    case PT_CREATE_TRIGGER:
+    case PT_CREATE_USER:
+    case PT_DROP:
+    case PT_DROP_INDEX:
+    case PT_DROP_SERIAL:
+    case PT_DROP_STORED_PROCEDURE:
+    case PT_DROP_TRIGGER:
+    case PT_DROP_USER:
+    case PT_GRANT:
+    case PT_RENAME:
+    case PT_REVOKE:
+    case PT_REMOVE_TRIGGER:
+    case PT_RENAME_TRIGGER:
+    case PT_UPDATE_STATS:
+      /* TODO: check it  */
+    case PT_CREATE_SERVER:
+    case PT_DROP_SERVER:
+    case PT_RENAME_SERVER:
+    case PT_ALTER_SERVER:
+    case PT_TRUNCATE:
+    case PT_ALTER_SYNONYM:
+    case PT_CREATE_SYNONYM:
+    case PT_DROP_SYNONYM:
+    case PT_RENAME_SYNONYM:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
  * pt_is_ddl_statement () - test PT_NODE statement types,
  * 			    without exposing internals
  *   return:
@@ -1488,50 +1538,7 @@ pt_is_method_call_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int 
 int
 pt_is_ddl_statement (const PT_NODE * node)
 {
-  if (node)
-    {
-      switch (node->node_type)
-	{
-	case PT_ALTER:
-	case PT_ALTER_INDEX:
-	case PT_ALTER_SERIAL:
-	case PT_ALTER_STORED_PROCEDURE:
-	case PT_ALTER_TRIGGER:
-	case PT_ALTER_USER:
-	case PT_CREATE_ENTITY:
-	case PT_CREATE_INDEX:
-	case PT_CREATE_SERIAL:
-	case PT_CREATE_STORED_PROCEDURE:
-	case PT_CREATE_TRIGGER:
-	case PT_CREATE_USER:
-	case PT_DROP:
-	case PT_DROP_INDEX:
-	case PT_DROP_SERIAL:
-	case PT_DROP_STORED_PROCEDURE:
-	case PT_DROP_TRIGGER:
-	case PT_DROP_USER:
-	case PT_GRANT:
-	case PT_RENAME:
-	case PT_REVOKE:
-	case PT_REMOVE_TRIGGER:
-	case PT_RENAME_TRIGGER:
-	case PT_UPDATE_STATS:
-	  /* TODO: check it  */
-	case PT_CREATE_SERVER:
-	case PT_DROP_SERVER:
-	case PT_RENAME_SERVER:
-	case PT_ALTER_SERVER:
-	case PT_TRUNCATE:
-	case PT_ALTER_SYNONYM:
-	case PT_CREATE_SYNONYM:
-	case PT_DROP_SYNONYM:
-	case PT_RENAME_SYNONYM:
-	  return true;
-	default:
-	  break;
-	}
-    }
-  return false;
+  return node != NULL && pt_is_ddl_node_type (node->node_type);
 }
 
 /*
@@ -2897,6 +2904,55 @@ pt_is_filtering_expression (PARSER_CONTEXT * parser, PT_NODE * expression)
 }
 
 /*
+ * pt_join_part_of_factor () - the join predicates a disjunction of conjunctions kept whole implies
+ *   return: a new predicate built from copies of the join predicates of the factor, or NULL if one of its
+ *           disjuncts has none
+ *   parser(in):
+ *   factor(in): the factor or a subtree of it
+ *
+ * Note: Each disjunct keeps its join predicates and drops its filtering ones, so the result holds whenever
+ *       the factor does.  It is the conjunction of the CNF clauses made only of join predicates that the
+ *       distribution of the factor would give, the part pt_split_join_preds () runs before the
+ *       hierarchical query when the factor is distributed.
+ */
+static PT_NODE *
+pt_join_part_of_factor (PARSER_CONTEXT * parser, PT_NODE * factor)
+{
+  PT_NODE *left, *right, *result;
+  PT_OP_TYPE op;
+
+  if (!PT_IS_EXPR_NODE_WITH_OPERATOR (factor, PT_AND) && !PT_IS_EXPR_NODE_WITH_OPERATOR (factor, PT_OR))
+    {
+      return pt_is_filtering_expression (parser, factor) ? NULL : parser_copy_tree (parser, factor);
+    }
+
+  op = factor->info.expr.op;
+  left = pt_join_part_of_factor (parser, factor->info.expr.arg1);
+  right = pt_join_part_of_factor (parser, factor->info.expr.arg2);
+  if (left == NULL || right == NULL)
+    {
+      if (op == PT_OR)
+	{
+	  parser_free_tree (parser, left);
+	  parser_free_tree (parser, right);
+	  return NULL;
+	}
+      return (left != NULL) ? left : right;
+    }
+
+  result = parser_make_expression (parser, op, left, right, NULL);
+  if (result == NULL)
+    {
+      parser_free_tree (parser, left);
+      parser_free_tree (parser, right);
+      return NULL;
+    }
+  result->type_enum = PT_TYPE_LOGICAL;
+  result->info.expr.location = factor->info.expr.location;
+  return result;
+}
+
+/*
  * pt_is_filtering_expression ()
  *   return: Splits the given predicate list into two: a part to be executed
  *           before the hierarchical query as it defines the join conditions and
@@ -2936,6 +2992,16 @@ pt_split_join_preds (PARSER_CONTEXT * parser, PT_NODE * predicates, PT_NODE ** j
 
       if (has_filter_pred)
 	{
+	  if (PT_IS_EXPR_NODE_WITH_OPERATOR (current_conj, PT_OR) && current_conj->or_next == NULL)
+	    {
+	      /* a factor kept whole: its join predicates still join the tables before the hierarchical query */
+	      PT_NODE *join_pred = pt_join_part_of_factor (parser, current_conj);
+
+	      if (join_pred != NULL)
+		{
+		  *join_part = parser_append_node (pt_cnf (parser, join_pred), *join_part);
+		}
+	    }
 	  *after_cb_filter = parser_append_node (current_conj, *after_cb_filter);
 	}
       else
@@ -4335,6 +4401,7 @@ pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan)
 
   if (orphan)
     {
+      pr_clear_compressed_string ((DB_VALUE *) orphan);
       dummy = parser_new_node (parser, PT_VALUE);
       dummy->info.value.db_value_is_in_workspace = 1;
       dummy->info.value.db_value = *orphan;	/* structure copy */
@@ -8967,7 +9034,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                         ") "
         ") "
         "GROUP BY "
-                "[grantee_name], [unique_name], [is_grantable] ASC "
+                "[grantee_name], [object_type], [unique_name], [is_grantable] ASC "
         "ORDER BY 1;";
   // *INDENT-ON*
 
@@ -12187,7 +12254,8 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
       return node;
     }
 
-  if (strlen (original_name) >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_SCHEMA_LENGTH)
+  /* The name is stored in lower case, which can be longer than the name as typed. */
+  if (intl_identifier_lower_string_size (original_name) >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_SCHEMA_LENGTH)
     {
       PT_ERRORf2 (parser, node,
 		  "Object name [%s] not allowed. It cannot exceed %d bytes.",
@@ -12244,7 +12312,14 @@ pt_set_user_specified_name (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
   user_specified_name = pt_append_string (parser, downcase_resolved_name, ".");
   user_specified_name = pt_append_string (parser, user_specified_name, original_name);
 
-  assert (intl_identifier_lower_string_size (user_specified_name) < DB_MAX_IDENTIFIER_LENGTH);
+  if (intl_identifier_lower_string_size (user_specified_name) >= DB_MAX_IDENTIFIER_LENGTH)
+    {
+      PT_ERRORf2 (parser, node,
+		  "Object name [%s] not allowed. It cannot exceed %d bytes.",
+		  user_specified_name, DB_MAX_IDENTIFIER_LENGTH - 1);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
 
   if (PT_IS_NAME_NODE (node))
     {
@@ -13089,6 +13164,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP synonym_mop = NULL;
   int error = NO_ERROR;
+  bool is_qualified;
 
   if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL)
     {
@@ -13099,6 +13175,17 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   class_name = (char *) spec->info.spec.entity_name->info.name.original;
   if (class_name == NULL)
     {
+      return spec;
+    }
+
+  /* a qualified name keeps its owner in resolved until pt_set_user_specified_name () joins the two after this rewrite;
+   * an answer about the name without its owner is not kept for such a spec */
+  is_qualified = spec->info.spec.entity_name->info.name.resolved != NULL;
+  if ((spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) || (!is_qualified && pt_is_locked_class_name (class_name)))
+    {
+      /* no synonym: clear the error state as a lookup that finds no synonym does */
+      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+      er_clear ();
       return spec;
     }
 
@@ -13146,6 +13233,10 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	{
 	  er_clear ();
 	  error = NO_ERROR;
+	  if (!is_qualified)
+	    {
+	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+	    }
 	}
     }
 
@@ -15640,7 +15731,7 @@ pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * li
     }
 
   /* targets: name [. name ...] [, name [. name ...] ...] */
-  for (i = into + 1; i < list->token_count; i++)
+  for (i = into + 1; i < list->token_count; i += 2)
     {
       if (tokens[i].kind != PT_SS_TOKEN_IDENT && tokens[i].kind != PT_SS_TOKEN_QUOTED)
 	{
@@ -15659,11 +15750,11 @@ pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * li
 	    }
 	}
 
+      /* the next target is past the ',' (the loop header steps over both) */
       if (!pt_static_sql_token_is (list, i + 1, ','))
 	{
 	  break;
 	}
-      i++;
     }
 
   if (i >= list->token_count || targets != into_count)

@@ -251,6 +251,16 @@ parse_user_define_line (char *line_buffer, FILE * output_file)
     {
       /* A second word must be an user's name. */
       token = strtok_r (NULL, delim, &save_ptr);
+
+      /* with the account policy on, a user cannot be created without a password, which this file cannot give */
+      if (token != NULL && prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+	{
+	  int error = au_check_password_policy (token, NULL);
+
+	  fprintf (output_file, "%s\n", db_error_string (3));
+	  return error;
+	}
+
       if (token == NULL || (user = au_add_user (token, &exists)) == NULL)
 	{
 	  fprintf (output_file,
@@ -546,6 +556,11 @@ createdb (UTIL_FUNCTION_ARG * arg)
     }
   /* determine volume number of sectors */
   db_volume_sect = disk_sectors_to_extend_npages (db_volume_pages);
+  /* 0 pages makes the server use db_volume_size instead; keep it */
+  if (db_volume_sect > 0 && db_volume_sect < DISK_MIN_FIRST_VOLUME_SECTS)
+    {
+      db_volume_sect = DISK_MIN_FIRST_VOLUME_SECTS;
+    }
   /* adjust the number of pages according to the number of sectors */
   db_volume_pages = DISK_SECTOR_NPAGES * db_volume_sect;
 
@@ -3158,10 +3173,7 @@ synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt
   db_status = catcls_get_db_collation (thread_p, &db_collations, &db_coll_cnt);
   if (db_status != NO_ERROR)
     {
-      if (db_collations != NULL)
-	{
-	  db_private_free (thread_p, db_collations);
-	}
+      /* db_collations is freed at exit */
       status = EXIT_FAILURE;
       goto exit;
     }

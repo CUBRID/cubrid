@@ -24,9 +24,6 @@
 
 #include "log_recovery.h"
 
-#ifdef CCI_XA
-#include "dblink_2pc_daemon.h"
-#endif
 #include "boot_sr.h"
 #include "file_io.h"
 #include "locator_sr.h"
@@ -952,9 +949,21 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   /* Flush all dirty pages */
   logpb_flush_pages_direct (thread_p);
-  (void) pgbuf_flush_all (thread_p, NULL_VOLID);
-  (void) fileio_synchronize_all (thread_p);
+  int flush_error = pgbuf_flush_all (thread_p, NULL_VOLID);
+  int sync_error = fileio_synchronize_all (thread_p);
 
+  if (ismedia_crash != false)
+    {
+      if (flush_error != NO_ERROR || sync_error != NO_ERROR)
+	{
+	  /* the restored volumes may not be on disk: keep the mark, so that a restart refuses them */
+	  logpb_flush_header (thread_p);
+	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery: the restored volumes are not on disk");
+	  return;
+	}
+      /* the restored volumes are now on disk with the log replayed */
+      log_Gl.hdr.is_restore_incomplete = 0;
+    }
   logpb_flush_header (thread_p);
 
   /* re-cache Tracker */
@@ -977,11 +986,8 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       return;
     }
 
-#ifdef CCI_XA
-#ifdef SERVER_MODE
-  dblink_2pc_daemon_recovery_with_thread (thread_p);
-#endif
-#endif
+  /* Undelivered DBLink 2PC decisions (_db_global_tran) are replayed by boot_restart_server () on every
+   * server start, not only after crash recovery. See dblink_2pc_daemon_recovery_with_thread (). */
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_FINISHED, 0);
 }
@@ -1313,23 +1319,24 @@ log_rv_analysis_commit_with_postpone (THREAD_ENTRY * thread_p, int tran_id, LOG_
 	  log_lsa->pageid = NULL_PAGEID;
 	  log_recovery_resetlog (thread_p, &record_header_lsa, prev_lsa);
 	  *did_incom_recovery = true;
+
+	  return NO_ERROR;
 	}
     }
-  else
-    {
-      /*
-       * Need to read the start postpone record to set the postpone address
-       * of the transaction
-       */
-      tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
 
-      /* Nothing to undo */
-      LSA_SET_NULL (&tdes->undo_nxlsa);
-      LSA_COPY (&tdes->tail_lsa, log_lsa);
-      tdes->rcv.tran_start_postpone_lsa = tdes->tail_lsa;
+  /*
+   * Unless media recovery stops at this record, the transaction is committed and only its postpone remains. Set the
+   * postpone address of the transaction from the start postpone record, both in restart recovery and in media recovery.
+   */
+  tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
 
-      LSA_COPY (&tdes->posp_nxlsa, &start_posp->posp_lsa);
-    }
+  /* Nothing to undo */
+  LSA_SET_NULL (&tdes->undo_nxlsa);
+  /* log_lsa was advanced to the record body above; the runtime (prior_lsa_start_append) records the record start */
+  LSA_COPY (&tdes->tail_lsa, &record_header_lsa);
+  tdes->rcv.tran_start_postpone_lsa = tdes->tail_lsa;
+
+  LSA_COPY (&tdes->posp_nxlsa, &start_posp->posp_lsa);
 
   return NO_ERROR;
 }
@@ -3424,7 +3431,7 @@ static void
 log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_TDES * tdes, LOG_PAGE * log_page)
 {
   HEAP_RV_PREV_VERSION_STATE state = { OID_INITIALIZER, LSA_INITIALIZER };
-  OID fwd_oid;
+  HEAP_FWD_RECORD_AREA fwd_area;
   LOG_LSA lsa;
 
   for (lsa = tdes->tail_lsa; !LSA_ISNULL (&lsa);)
@@ -3487,8 +3494,8 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
 	  VPID_SET (&vpid, data.volid, data.pageid);
 	  if (data.rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
 	    {
-	      old_home.data = (char *) &fwd_oid;
-	      old_home.area_size = sizeof (fwd_oid);
+	      old_home.data = fwd_area.data;
+	      old_home.area_size = sizeof (fwd_area);
 	      /* the data header may end on the next log page; a larger image does not fit, but its type is read */
 	      if ((log_page->hdr.logical_pageid != lsa.pageid
 		   && logpb_fetch_page (thread_p, &lsa, LOG_CS_FORCE_USE, log_page) != NO_ERROR)
