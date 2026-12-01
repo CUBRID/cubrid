@@ -98,6 +98,11 @@ static int hjoin_build_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * m
 static int hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 			      HASHJOIN_INPUT_SPLIT_INFO * split_info, HASHJOIN_SPLIT_STAGING_BUFFER * staging_buffer,
 			      HASHJOIN_SPLIT_LANDING_BUFFER * landing_buffer, HASH_SCAN_KEY * temp_key);
+static int hjoin_split_tuples (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+			       HASHJOIN_FETCH_INFO * fetch_info, QFILE_LIST_SCAN_ID * list_scan_id,
+			       HASHJOIN_SPLIT_WRITER * split_writer, HASH_SCAN_KEY * temp_key);
+static int hjoin_resplit_tuples (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context, QFILE_LIST_SCAN_ID * list_scan_id,
+				 HASHJOIN_SPLIT_WRITER * split_writer);
 static int hjoin_resplit_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_STATUS status);
 
 /* Hash Join Parallel */
@@ -1714,13 +1719,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   QFILE_LIST_ID *list_id;
   QFILE_LIST_ID **part_list_id;
   QFILE_LIST_SCAN_ID list_scan_id;
-  QFILE_TUPLE_RECORD tuple_record = QFILE_TUPLE_RECORD_INITIALIZER;
-  SCAN_CODE scan_code;
-  VPID read_vpid;
   HASHJOIN_SPLIT_WRITER split_writer;
-
-  UINT32 part_cnt, part_id;
-  bool is_skipped = false;
 
   int error = NO_ERROR;
 
@@ -1735,15 +1734,12 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
 
   list_id = split_info->fetch_info->list_id;
   part_list_id = split_info->part_list_id;
-  part_cnt = context->child_cnt;
   assert (list_id != NULL);
   assert (part_list_id != NULL);
-  assert (part_cnt > 1);
+  assert (context->child_cnt > 1);
 
   /* Prevent faults when qfile_close_scan is called */
   list_scan_id.status = S_CLOSED;
-
-  VPID_SET_NULL (&read_vpid);
 
   hjoin_init_split_writer (&split_writer, landing_buffer, staging_buffer, NULL, &manager->worker_tfiles[0],
 			   part_list_id);
@@ -1754,61 +1750,14 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
       goto error_exit;
     }
 
-  while ((scan_code = qfile_scan_list_next (thread_p, &list_scan_id, &tuple_record, PEEK)) == S_SUCCESS)
+  if (context->level == 0)
     {
-      if (context->level == 0)
-	{
-	  error = hjoin_get_split_part_id (thread_p, manager, split_info->fetch_info, &tuple_record, temp_key,
-					   part_cnt, &part_id, &is_skipped);
-	  if (error != NO_ERROR)
-	    {
-	      break;		/* error_exit */
-	    }
-	  else if (is_skipped)
-	    {
-	      /* next tuple */
-	      continue;
-	    }
-	}
-      else
-	{
-	  /* the scan has left the page before and released it: all its tuples are copied */
-	  if (!VPID_EQ (&read_vpid, &list_scan_id.curr_vpid))
-	    {
-	      if (!VPID_ISNULL (&read_vpid))
-		{
-		  hjoin_add_free_page_to_split_writer (&split_writer, &read_vpid);
-		}
-	      read_vpid = list_scan_id.curr_vpid;
-	    }
-
-	  /* a partition split again: by the hash key stored in the tuple at the first split */
-	  part_id = hjoin_get_resplit_part_id (&tuple_record, context->hash_multiplier, part_cnt);
-
-	  if (QFILE_GET_OVERFLOW_PAGE_ID (list_scan_id.curr_pgptr) != NULL_PAGEID)
-	    {
-	      error = hjoin_add_overflow_to_split_writer (thread_p, &split_writer, part_id, list_scan_id.curr_pgptr);
-	      if (error != NO_ERROR)
-		{
-		  break;	/* error_exit */
-		}
-
-	      /* next tuple */
-	      continue;
-	    }
-	}
-
-      error = hjoin_add_to_split_writer (thread_p, &split_writer, part_id, tuple_record.tpl);
-      if (error != NO_ERROR)
-	{
-	  break;		/* error_exit */
-	}
-    }				/* while (qfile_scan_list_next (list_scan_id)) */
-
-  /* the last page, released at the end of the scan */
-  if (scan_code == S_END && !VPID_ISNULL (&read_vpid))
+      error = hjoin_split_tuples (thread_p, manager, context, split_info->fetch_info, &list_scan_id, &split_writer,
+				  temp_key);
+    }
+  else
     {
-      hjoin_add_free_page_to_split_writer (&split_writer, &read_vpid);
+      error = hjoin_resplit_tuples (thread_p, context, &list_scan_id, &split_writer);
     }
 
   /* After qfile_open_list_scan, if an error occurs,
@@ -1816,7 +1765,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
    * before jumping to error_exit. */
   qfile_close_scan (thread_p, &list_scan_id);
 
-  if (scan_code == S_ERROR || error != NO_ERROR)
+  if (error != NO_ERROR)
     {
       goto error_exit;
     }
@@ -1834,6 +1783,148 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
     }
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
+  return NO_ERROR;
+
+error_exit:
+  if (error == NO_ERROR || er_errid () == NO_ERROR)
+    {
+      assert_release_error (er_errid () != NO_ERROR);
+      error = er_errid ();
+    }
+
+  return error;
+}
+
+/*
+ * hjoin_split_tuples() - add the tuples of an input to the partitions of the first split, by the hash keys of their
+ *                        join column values
+ *   return: Error code (NO_ERROR if successful, error code otherwise)
+ *   thread_p(in): Thread entry.
+ *   manager(in): Hash join manager containing shared state.
+ *   context(in): The single context, split into its child contexts.
+ *   fetch_info(in): Fetch information of the input.
+ *   list_scan_id(in/out): Open scan of the input.
+ *   split_writer(in/out): Split writer of the partition lists of the input.
+ *   temp_key(in/out): Space for reading join column values.
+ */
+static int
+hjoin_split_tuples (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+		    HASHJOIN_FETCH_INFO * fetch_info, QFILE_LIST_SCAN_ID * list_scan_id,
+		    HASHJOIN_SPLIT_WRITER * split_writer, HASH_SCAN_KEY * temp_key)
+{
+  QFILE_TUPLE_RECORD tuple_record = QFILE_TUPLE_RECORD_INITIALIZER;
+  SCAN_CODE scan_code;
+
+  UINT32 part_id;
+  bool is_skipped = false;
+
+  int error = NO_ERROR;
+
+  assert (context->level == 0);
+
+  while ((scan_code = qfile_scan_list_next (thread_p, list_scan_id, &tuple_record, PEEK)) == S_SUCCESS)
+    {
+      error = hjoin_get_split_part_id (thread_p, manager, fetch_info, &tuple_record, temp_key, context->child_cnt,
+				       &part_id, &is_skipped);
+      if (error != NO_ERROR)
+	{
+	  break;		/* error_exit */
+	}
+      else if (is_skipped)
+	{
+	  /* next tuple */
+	  continue;
+	}
+
+      error = hjoin_add_to_split_writer (thread_p, split_writer, part_id, tuple_record.tpl);
+      if (error != NO_ERROR)
+	{
+	  break;		/* error_exit */
+	}
+    }				/* while (qfile_scan_list_next (list_scan_id)) */
+
+  if (scan_code == S_ERROR || error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  return NO_ERROR;
+
+error_exit:
+  if (error == NO_ERROR || er_errid () == NO_ERROR)
+    {
+      assert_release_error (er_errid () != NO_ERROR);
+      error = er_errid ();
+    }
+
+  return error;
+}
+
+/*
+ * hjoin_resplit_tuples() - add the tuples of a partition list to the partitions of its split, by the hash keys stored
+ *                          in them at the first split; the pages of the list become free pages of the split writer
+ *   return: Error code (NO_ERROR if successful, error code otherwise)
+ *   thread_p(in): Thread entry.
+ *   context(in): A partition, split again into its child contexts.
+ *   list_scan_id(in/out): Open scan of the partition list.
+ *   split_writer(in/out): Split writer of the partition lists of the input.
+ */
+static int
+hjoin_resplit_tuples (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context, QFILE_LIST_SCAN_ID * list_scan_id,
+		      HASHJOIN_SPLIT_WRITER * split_writer)
+{
+  QFILE_TUPLE_RECORD tuple_record = QFILE_TUPLE_RECORD_INITIALIZER;
+  SCAN_CODE scan_code;
+  VPID read_vpid;
+
+  UINT32 part_id;
+
+  int error = NO_ERROR;
+
+  assert (context->level > 0);
+
+  VPID_SET_NULL (&read_vpid);
+
+  while ((scan_code = qfile_scan_list_next (thread_p, list_scan_id, &tuple_record, PEEK)) == S_SUCCESS)
+    {
+      /* the scan has left the page before and released it: all its tuples are copied */
+      if (!VPID_EQ (&read_vpid, &list_scan_id->curr_vpid))
+	{
+	  if (!VPID_ISNULL (&read_vpid))
+	    {
+	      hjoin_add_free_page_to_split_writer (split_writer, &read_vpid);
+	    }
+	  read_vpid = list_scan_id->curr_vpid;
+	}
+
+      part_id = hjoin_get_resplit_part_id (&tuple_record, context->hash_multiplier, context->child_cnt);
+
+      if (QFILE_GET_OVERFLOW_PAGE_ID (list_scan_id->curr_pgptr) != NULL_PAGEID)
+	{
+	  error = hjoin_add_overflow_to_split_writer (thread_p, split_writer, part_id, list_scan_id->curr_pgptr);
+	}
+      else
+	{
+	  error = hjoin_add_to_split_writer (thread_p, split_writer, part_id, tuple_record.tpl);
+	}
+
+      if (error != NO_ERROR)
+	{
+	  break;		/* error_exit */
+	}
+    }				/* while (qfile_scan_list_next (list_scan_id)) */
+
+  if (scan_code == S_ERROR || error != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  /* the last page, released at the end of the scan */
+  if (!VPID_ISNULL (&read_vpid))
+    {
+      hjoin_add_free_page_to_split_writer (split_writer, &read_vpid);
+    }
+
   return NO_ERROR;
 
 error_exit:
