@@ -15,7 +15,7 @@
 --
 -- CBRD-28520: db_class and information_schema.tables read the time and the strategy of the last statistics
 -- collection directly from class statistics, so _db_class drops its copies.
--- Legacy CLS_INFO records keep their timestamp and report a NULL strategy until statistics are collected again.
+-- A class analyzed before has no strategy in its CLS_INFO record and shows NULL for both until it is analyzed again.
 -- Same definition as system_catalog_initializer::get_class (schema_system_catalog_install.cpp).
 ALTER TABLE _db_class DROP COLUMN statistics_strategy;
 ALTER TABLE _db_class DROP COLUMN checked_time;

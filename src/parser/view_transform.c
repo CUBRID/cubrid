@@ -9755,32 +9755,6 @@ mq_add_dummy_from_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
   return node;
 }
 
-/* Bind the internal catalog projection only in the two engine-owned views. */
-static PT_NODE *
-mq_bind_catalog_analyze_info (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  if (node->node_type != PT_SPEC || node->info.spec.derived_table_type != PT_DERIVED_JSON_TABLE)
-    {
-      return node;
-    }
-
-  PT_NODE *alias = node->info.spec.range_var;
-  if (alias == NULL || strcmp (alias->info.name.original, "analyze") != 0)
-    {
-      return node;
-    }
-
-  PT_NODE *table = node->info.spec.derived_table;
-  PT_NODE *expr = parser_make_expression (parser, PT_CLASS_ANALYZE_INFO, table->info.json_table_info.expr, NULL, NULL);
-  if (expr == NULL)
-    {
-      *continue_walk = PT_STOP_WALK;
-      return NULL;
-    }
-  table->info.json_table_info.expr = expr;
-  return node;
-}
-
 /*
  * mq_translate_subqueries() - Translates virtual instance population
  *                             queries of any class
@@ -9840,17 +9814,6 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	}
 
       query_spec = *result;
-
-      const char *view_name = db_get_class_name (class_object);
-      if (db_is_system_class (class_object) > 0 && view_name != NULL
-	  && (strcmp (view_name, "db_class") == 0 || strcmp (view_name, "information_schema.tables") == 0))
-	{
-	  query_spec = parser_walk_tree (parser, query_spec, mq_bind_catalog_analyze_info, NULL, NULL, NULL);
-	  if (query_spec == NULL)
-	    {
-	      return NULL;
-	    }
-	}
 
       query_spec = parser_walk_tree (parser, query_spec, mq_add_dummy_from_pre, NULL, NULL, NULL);
       if (query_spec == NULL)

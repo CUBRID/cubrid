@@ -42,7 +42,11 @@ sm_define_view_class_spec (void)
 	  "CASE [c].[class_type] WHEN 0 THEN 'CLASS' WHEN 1 THEN 'VCLASS' ELSE 'UNKNOWN' END AS [class_type], "
 	  "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END AS [is_system_class], "
 	  "CASE [c].[tde_algorithm] WHEN 0 THEN 'NONE' WHEN 1 THEN 'AES' WHEN 2 THEN 'ARIA' END AS [tde_algorithm], "
-	  "[analyze].[strategy] AS [statistics_strategy], "
+	  "CASE analyzed_strategy ([c].[class_of]) "
+            "WHEN 0 THEN 'SAMPLING' "
+            "WHEN 1 THEN 'FULLSCAN' "
+            "ELSE NULL "
+            "END AS [statistics_strategy], "
 	  "CASE "
 	    "WHEN [c].[sub_classes] IS NULL THEN 'NO' "
 	    /* CT_PARTITION_NAME */
@@ -54,15 +58,13 @@ sm_define_view_class_spec (void)
 	  "[c].[comment] AS [comment], "
           "[c].[created_time] AS [created_time], "
           "[c].[updated_time] AS [updated_time], "
-          "[analyze].[analyzed_at] AS [checked_time] "
+          "last_analyzed ([c].[class_of]) AS [checked_time] "
 	"FROM "
 	  /* CT_CLASS_NAME */
 	  "[%s] AS [c], "
 	  /* CT_COLLATION_NAME */
 	  "[%s] AS [coll] "
-	"CROSS JOIN JSON_TABLE ([c].[class_of], '$' COLUMNS ("
-      "[analyzed_at] DATETIME PATH '$.timestamp' ERROR ON ERROR, [strategy] VARCHAR (8) PATH '$.strategy')) AS [analyze] "
-    "WHERE "
+	"WHERE "
 	  "[c].[collation_id] = [coll].[coll_id] "
 	  "AND " AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[class_of]", "SELECT"),
 	CT_PARTITION_NAME,

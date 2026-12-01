@@ -32925,7 +32925,7 @@ qexec_covered_visit (THREAD_ENTRY * thread_p, void *arg, bool key_start, bool * 
 }
 
 /* true when regu evaluates from its operands alone: no subquery, stored procedure, serial, sleep or lock
- * (index_cardinality () locks its class, class analyze info locks its catalog directory) */
+ * (index_cardinality () locks its class, last_analyzed () and analyzed_strategy () lock its catalog directory) */
 static bool
 qexec_gby_skip_regu_is_local (REGU_VARIABLE * regu)
 {
@@ -32946,8 +32946,8 @@ qexec_gby_skip_regu_is_local (REGU_VARIABLE * regu)
 
 	return (arith->opcode != T_NEXT_VALUE && arith->opcode != T_CURRENT_VALUE
 		&& arith->opcode != T_CURRENT_VALUE_BY_OID && arith->opcode != T_SLEEP
-		&& arith->opcode != T_INDEX_CARDINALITY && arith->opcode != T_CLASS_ANALYZE_INFO
-		&& qexec_gby_skip_regu_is_local (arith->leftptr)
+		&& arith->opcode != T_INDEX_CARDINALITY && arith->opcode != T_LAST_ANALYZED
+		&& arith->opcode != T_ANALYZED_STRATEGY && qexec_gby_skip_regu_is_local (arith->leftptr)
 		&& qexec_gby_skip_regu_is_local (arith->rightptr)
 		&& qexec_gby_skip_regu_is_local (arith->thirdptr) && qexec_gby_skip_pred_is_local (arith->pred));
       }

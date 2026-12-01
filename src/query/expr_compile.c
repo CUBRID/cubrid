@@ -3912,8 +3912,8 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
     case T_ESTIMATED_AVG_ROW_LENGTH:
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
-    case T_CLASS_ANALYZE_INFO:
-
+    case T_LAST_ANALYZED:
+    case T_ANALYZED_STRATEGY:
       return true;
     default:
       return false;
@@ -5412,10 +5412,10 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_ESTIMATED_AVG_ROW_LENGTH:
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
-    case T_CLASS_ANALYZE_INFO:
+    case T_LAST_ANALYZED:
+    case T_ANALYZED_STRATEGY:
     case T_COLLECTION_TO_STRING:
       return "R";
-
 
       /* the right operand; a fetch error of a CAST-wrapped operand is a date conversion error */
     case T_YEAR:

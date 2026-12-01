@@ -7888,60 +7888,56 @@ exit:
 }
 
 /*
- * Read the timestamp and strategy together for the catalog view's JSON table.
- * The document always has one root row. Missing fields produce SQL NULL.
+ * qdata_get_last_analyzed () - when and how the statistics of a class were last collected
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)    : thread context
+ *   class_value(in) : the class object
+ *   result_p(out)   : DATETIME for T_LAST_ANALYZED, INTEGER for T_ANALYZED_STRATEGY (0 sampling, 1 full scan);
+ *                     NULL when catalog_get_class_info_nowait () has no value or the class was never analyzed
+ *   op(in)          : which of the two to return
  */
 int
-qdata_get_class_analyze_info (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p)
+qdata_get_last_analyzed (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
 {
   OID class_oid;
-  CLS_INFO *info = NULL;
-  int error = NO_ERROR;
+  CLS_INFO *cls_info_p = NULL;
+  DB_VALUE timestamp_val;
+  int error;
 
-  if (!DB_IS_NULL (class_value) && DB_VALUE_DOMAIN_TYPE (class_value) == DB_TYPE_OID)
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (class_value) || DB_VALUE_DOMAIN_TYPE (class_value) != DB_TYPE_OID)
     {
-      class_oid = *db_get_oid (class_value);
-      if (!OID_ISNULL (&class_oid) && !OID_ISTEMP (&class_oid))
-	{
-	  error = catalog_get_class_info_nowait (thread_p, &class_oid, &info);
-	}
+      return NO_ERROR;
+    }
+  class_oid = *db_get_oid (class_value);
+  if (OID_ISNULL (&class_oid) || OID_ISTEMP (&class_oid))
+    {
+      return NO_ERROR;
     }
 
-  if (error != NO_ERROR)
+  error = catalog_get_class_info_nowait (thread_p, &class_oid, &cls_info_p);
+  if (cls_info_p == NULL)
     {
       return error;
     }
 
-  JSON_DOC_STORE doc;
-  doc.set_mutable_reference (db_json_make_json_object ());
-  if (doc.get_mutable () == NULL)
+  /* UNKNOWN: a record written before the strategy field; neither value is shown without the other */
+  if (cls_info_p->ci_time_stamp != 0 && cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
     {
-      catalog_free_class_info_and_init (info);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  if (info != NULL && info->ci_time_stamp != 0)
-    {
-      DB_VALUE timestamp, datetime;
-      db_make_timestamp (&timestamp, info->ci_time_stamp);
-      error = db_timestamp_to_datetime (&timestamp, &datetime);
-      if (error == NO_ERROR)
+      if (op == T_LAST_ANALYZED)
 	{
-	  char datetime_string[32];
-	  db_datetime_to_string2 (datetime_string, sizeof (datetime_string), db_get_datetime (&datetime));
-	  error = db_json_add_member_to_object (doc.get_mutable (), "timestamp", datetime_string);
+	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
+	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
 	}
-      if (error == NO_ERROR && info->ci_stats_strategy != CLS_STATS_UNKNOWN)
+      else
 	{
-	  error = db_json_add_member_to_object (doc.get_mutable (), "strategy",
-						info->ci_stats_strategy ==
-						CLS_STATS_FULLSCAN ? "FULLSCAN" : "SAMPLING");
+	  assert (op == T_ANALYZED_STRATEGY);
+	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
 	}
     }
-  catalog_free_class_info_and_init (info);
-  if (error == NO_ERROR)
-    {
-      db_make_json_from_doc_store_and_release (*result_p, doc);
-    }
+
+  catalog_free_class_info_and_init (cls_info_p);
   return error;
 }
 

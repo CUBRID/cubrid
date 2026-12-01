@@ -4091,8 +4091,8 @@ do_check_result_cache_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void
 	case PT_LOCAL_TRANSACTION_ID:
 	case PT_ROW_COUNT:
 	case PT_LAST_INSERT_ID:
-	case PT_CLASS_ANALYZE_INFO:
-
+	case PT_LAST_ANALYZED:
+	case PT_ANALYZED_STRATEGY:
 	case PT_TRACE_STATS:
 	case PT_INCR:
 	case PT_DECR:
