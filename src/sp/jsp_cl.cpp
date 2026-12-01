@@ -891,6 +891,34 @@ jsp_map_sp_type_to_pt_misc (SP_TYPE_ENUM sp_type)
     }
 }
 
+/*
+ * jsp_free_arguments () - free the argument values jsp_evaluate_arguments () made
+ *   arg_list(in): the argument list of the CALL
+ *   args(in/out): the argument values, emptied
+ */
+static void
+jsp_free_arguments (PT_NODE *arg_list, std::vector <std::reference_wrapper <DB_VALUE>> &args)
+{
+  PT_NODE *vc = arg_list;
+
+  for (int i = 0; i < (int) args.size () && vc != NULL; i++, vc = vc->next)
+    {
+      DB_VALUE &arg = args[i];
+
+      if (PT_IS_CONST (vc))
+	{
+	  /* the value belongs to the parse tree or the host variables, so free only the buffer packing it attached */
+	  pr_clear_compressed_string (&arg);
+	}
+      else
+	{
+	  db_value_clear (&arg);
+	  free (&arg);
+	}
+    }
+  args.clear ();
+}
+
 static int
 jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 			std::vector <std::reference_wrapper <DB_VALUE>> &args)
@@ -940,22 +968,7 @@ jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 
 exit_on_error:
 
-  vc = statement->info.method_call.arg_list;
-  for (DB_VALUE &val : args)
-    {
-      if (PT_IS_CONST (vc))
-	{
-	  /* the value belongs to the parse tree or the host variables, so free only the buffer packing it attached */
-	  pr_clear_compressed_string (&val);
-	}
-      else
-	{
-	  db_value_clear (&val);
-	  free (&val);
-	}
-      vc = vc->next;
-    }
-  args.clear ();
+  jsp_free_arguments (statement->info.method_call.arg_list, args);
 
   return ER_FAILED;
 }
@@ -1031,23 +1044,7 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-  PT_NODE *vc = statement->info.method_call.arg_list;
-  for (int i = 0; i < (int) args.size () && vc; i++)
-    {
-      if (!PT_IS_CONST (vc))
-	{
-	  DB_VALUE &arg = args[i];
-	  db_value_clear (&arg);
-	  free (&arg);
-	}
-      else
-	{
-	  /* the value belongs to the parse tree or the host variables, so free only the buffer packing it attached */
-	  DB_VALUE &arg = args[i];
-	  pr_clear_compressed_string (&arg);
-	}
-      vc = vc->next;
-    }
+  jsp_free_arguments (statement->info.method_call.arg_list, args);
 
   if (error == NO_ERROR)
     {

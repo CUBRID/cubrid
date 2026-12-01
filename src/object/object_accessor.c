@@ -511,8 +511,11 @@ assign_null_value (MOP op, SM_ATTRIBUTE * att, char *mem)
  * Note:
  *    This is used to assign a set value to an attribute.  Sets have extra
  *    overhead in assignment to maintain the ownership information in the
- *    set descriptor.  Unlike strings, sets are not freed when they are
- *    replaced in an assignment.  They will be subject to gargabe collection.
+ *    set descriptor.  Unlike strings, the set an instance attribute replaces
+ *    is not freed in the assignment; it will be subject to garbage collection.
+ *    For a class or shared attribute, the reference of the class to the
+ *    replaced set is released, so the set is freed when nothing else refers
+ *    to it.
  *
  *    Make sure the set is checked for compliance with the attribute domain
  *    if the set currently has no domain specification.
