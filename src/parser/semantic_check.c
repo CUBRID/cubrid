@@ -4482,6 +4482,52 @@ pt_find_not_value_expr_form (PT_NODE * node)
 }
 
 /*
+ * pt_evaluate_default_once () - evaluate a typed DEFAULT expression that folding left, and put its value in its place
+ *   return: the value node, or NULL on an error (reported)
+ *   parser(in): parser context
+ *   data_default(in/out): the DEFAULT clause
+ *
+ * This is before the execution fetches the statement clock, so an expression that reads the clock has it fetched
+ * here.
+ */
+static PT_NODE *
+pt_evaluate_default_once (PARSER_CONTEXT * parser, PT_NODE * data_default)
+{
+  PT_NODE *default_value = data_default->info.data_default.default_value;
+  PT_NODE *result;
+  DB_VALUE value;
+
+  if ((pt_get_expr_tree_si_requirement (default_value) & PT_SI_SYS_DATETIME) != 0
+      && db_ensure_server_info (parser, SI_SYS_DATETIME) != NO_ERROR)
+    {
+      PT_ERRORc (parser, default_value, er_msg ());
+      return NULL;
+    }
+
+  db_make_null (&value);
+  pt_evaluate_tree (parser, default_value, &value, 1);
+  if (pt_has_error (parser))
+    {
+      PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
+		  pt_short_print (parser, default_value));
+      db_value_clear (&value);
+      return NULL;
+    }
+
+  result = pt_dbval_to_value (parser, &value);
+  db_value_clear (&value);
+  if (result == NULL)
+    {
+      PT_ERRORm (parser, data_default, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+
+  parser_free_tree (parser, default_value);
+  data_default->info.data_default.default_value = result;
+  return result;
+}
+
+/*
  * pt_bind_default_session_variable () - parser_walk_tree post function: replace a session variable read in a
  *	DEFAULT with its current value
  *   return: the value node, or node itself if it is not a session variable read or on error
@@ -4715,33 +4761,10 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	  default_value = data_default->info.data_default.default_value;
 	  if (bare_value && default_value->node_type != PT_VALUE)
 	    {
-	      /* constant folding left it: evaluate it once.  This is before the execution fetches the statement
-	       * clock, so an expression that reads the clock has it fetched here. */
-	      DB_VALUE value;
-
-	      if ((pt_get_expr_tree_si_requirement (default_value) & PT_SI_SYS_DATETIME) != 0
-		  && db_ensure_server_info (parser, SI_SYS_DATETIME) != NO_ERROR)
-		{
-		  PT_ERRORc (parser, default_value, er_msg ());
-		  goto end;
-		}
-
-	      db_make_null (&value);
-	      pt_evaluate_tree (parser, default_value, &value, 1);
-	      if (pt_has_error (parser))
-		{
-		  PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
-			      pt_short_print (parser, default_value));
-		  db_value_clear (&value);
-		  goto end;
-		}
-	      parser_free_tree (parser, default_value);
-	      default_value = pt_dbval_to_value (parser, &value);
-	      data_default->info.data_default.default_value = default_value;
-	      db_value_clear (&value);
+	      /* constant folding left it: evaluate it once */
+	      default_value = pt_evaluate_default_once (parser, data_default);
 	      if (default_value == NULL)
 		{
-		  PT_ERRORm (parser, data_default, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
 		  goto end;
 		}
 	    }
@@ -4772,6 +4795,17 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 			      pt_default_expr_unclassified_name (parser, unclassified_node != NULL
 								 ? unclassified_node : default_value));
 		  goto end;
+		}
+
+	      if (expr_vol == PT_VOLATILITY_IMMUTABLE && default_value->node_type != PT_VALUE)
+		{
+		  /* folding keeps a CAST the user wrote, a COLLATE included, for its collation and its truncation:
+		   * evaluate the typed expression once instead, as a SELECT of it would */
+		  default_value = pt_evaluate_default_once (parser, data_default);
+		  if (default_value == NULL)
+		    {
+		      goto end;
+		    }
 		}
 	    }
 
@@ -10336,7 +10370,12 @@ pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_N
     }
 
   /* a literal, as written or as the expression folded to it */
-  assert (default_value->node_type == PT_VALUE);
+  if (default_value->node_type != PT_VALUE)
+    {
+      PT_ERRORmf (parser, default_value, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME__CAN_NOT_EVALUATE,
+		  default_value_print);
+      return ER_FAILED;
+    }
   dummy = parser_new_node (parser, PT_VALUE);
   error = pt_coerce_value_for_default_value (parser, default_value, dummy, param->type_enum, param->data_type, false);
   parser_free_node (parser, dummy);
