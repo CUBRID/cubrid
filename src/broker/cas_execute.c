@@ -1455,13 +1455,14 @@ stmt_cache_is_on (void)
   return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->max_cached_stmt_count > 0;
 }
 
-/* a PREPARE the statement cache serves: no flag that changes its compilation or its reply, no query replace. Decided
- * here once: an execution clears XASL_CACHE_PINNED and a demote the replace. */
+/* a PREPARE the statement cache serves: not a CALL (its session does not own its text), no flag that changes its
+ * compilation or its reply, no query replace. Decided here once: an execution clears XASL_CACHE_PINNED and a demote the
+ * replace. */
 static bool
 stmt_cache_serves (int flag, int replace_rule_idx)
 {
   return stmt_cache_is_on () && replace_rule_idx < 0
-    && !(flag & (CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
+    && !(flag & (CCI_PREPARE_CALL | CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
 		 | CCI_PREPARE_XASL_CACHE_PINNED));
 }
 
