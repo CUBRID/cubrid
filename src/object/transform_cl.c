@@ -4804,6 +4804,36 @@ get_enumeration (OR_BUF * buf, DB_ENUMERATION * enumeration, int expected)
 
 
 /*
+ * tf_attribute_check_string_prop - Checks that a string property just put
+ * on an attribute holds all of its bytes.
+ *  returns: error code or NO_ERROR
+ *  attr(in): attribute
+ *  prop_name(in): property name
+ *  size(in): size in bytes of the string that was put
+ *
+ * Note: the property list stores a copy, and a failed copy leaves NULL there
+ * without an error. Reading it back keeps the class from being saved without
+ * its DEFAULT.
+ */
+static int
+tf_attribute_check_string_prop (SM_ATTRIBUTE * attr, const char *prop_name, int size)
+{
+  DB_VALUE value;
+  int error = NO_ERROR;
+
+  db_make_null (&value);
+  if (classobj_get_prop (attr->properties, prop_name, &value) <= 0 || DB_IS_NULL (&value)
+      || db_get_string_size (&value) != size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  pr_clear_value (&value);
+
+  return error;
+}
+
+/*
  * tf_attribute_put_stream_prop - Stores a sized binary stream under an
  * attribute property (a sized VARCHAR value, or drops the property when the
  * stream is absent.
@@ -4850,18 +4880,7 @@ tf_attribute_put_stream_prop (SM_ATTRIBUTE * attr, const char *prop_name, const 
     }
   classobj_put_prop (attr->properties, prop_name, &value);
 
-  /* the property list stores a copy, and a failed copy leaves NULL there without an error: read it back so that
-   * the class is not saved without its DEFAULT */
-  if (classobj_get_prop (attr->properties, prop_name, &value) <= 0 || DB_IS_NULL (&value)
-      || db_get_string_size (&value) != stream_size)
-    {
-      pr_clear_value (&value);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream_size);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  pr_clear_value (&value);
-
-  return NO_ERROR;
+  return tf_attribute_check_string_prop (attr, prop_name, stream_size);
 }
 
 /*
@@ -4876,6 +4895,7 @@ tf_attribute_default_expr_to_property (SM_ATTRIBUTE * attr_list)
   SM_ATTRIBUTE *attr = NULL;
   DB_DEFAULT_EXPR *default_expr;
   DB_VALUE default_expr_value;
+  int rc;
 
   if (attr_list == NULL)
     {
@@ -4910,6 +4930,13 @@ tf_attribute_default_expr_to_property (SM_ATTRIBUTE * attr_list)
 
 	  db_make_string (&default_expr_value, default_expr->default_expr_text);
 	  classobj_put_prop (attr->properties, "default_expr_literal", &default_expr_value);
+
+	  rc = tf_attribute_check_string_prop (attr, "default_expr_literal",
+					       (int) strlen (default_expr->default_expr_text));
+	  if (rc != NO_ERROR)
+	    {
+	      return rc;
+	    }
 	}
       else if (attr->properties != NULL)
 	{
@@ -4919,7 +4946,6 @@ tf_attribute_default_expr_to_property (SM_ATTRIBUTE * attr_list)
 
       /* residual DEFAULT: persist the Compact DEFAULT Tree, stored like a function-index expr_stream: a sized
        * string value */
-      int rc;
       rc = tf_attribute_put_stream_prop (attr, "default_expr_tree", default_expr->default_expr_tree_stream,
 					 default_expr->default_expr_tree_stream_size);
       if (rc != NO_ERROR)
