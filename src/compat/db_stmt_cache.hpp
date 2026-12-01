@@ -54,7 +54,7 @@ namespace stmt_cache
       /* attaches the record to a session that may be kept, in the transaction that compiled it: one SELECT or DML
        * statement resting on nothing but the classes it locked; none to any other. The session must own its text
        * (db_open_buffer_copy ()): a kept session outlives the caller's buffer. */
-      void make_record (DB_SESSION *session);
+      void make_record (const char *sql, int variant, DB_SESSION *session);
       /* the caller owns the session from here on; NULL when none is kept or it no longer holds. *error is an error
        * that ended the transaction, cancelled the request or timed out a lock while the kept one was checked, for the
        * caller to report as that of a new compilation. */
@@ -76,7 +76,17 @@ namespace stmt_cache
       void sync ();
       void drop (entry &e);
 
+      struct recent_prepare
+      {
+	std::size_t sql_hash;
+	int variant;
+	MOP user;
+      };
+
+      bool seen_recently (const char *sql, int variant);
       std::vector<entry> m_entries;
+      std::vector<recent_prepare> m_recent;
+      std::size_t m_recent_next;
       unsigned long long m_clock;
       unsigned int m_generation;
       unsigned int m_schema_version;

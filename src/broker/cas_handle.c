@@ -440,9 +440,9 @@ hm_stmt_cache_clear (void)
 
 /* called only while the cache is on, as hm_stmt_cache_keep () */
 void
-hm_stmt_cache_record (void *session)
+hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session)
 {
-  stmt_cache_get ()->make_record ((DB_SESSION *) session);
+  stmt_cache_get ()->make_record (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
 }
 
 void

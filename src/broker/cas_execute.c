@@ -1729,13 +1729,6 @@ prepare_compiled:
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
-  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
-      && !stmt_cache::has_record (session))
-    {
-      /* recorded now, in the transaction the compilation checked its privileges in */
-      hm_stmt_cache_record (session);
-    }
-
 prepare_result_set:
   srv_handle->num_markers = num_markers;
   srv_handle->prepare_flag = flag;
@@ -1807,6 +1800,13 @@ prepare_result_set:
     }
 
   db_get_cacheinfo (session, stmt_id, &srv_handle->use_plan_cache, &srv_handle->use_query_cache);
+
+  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
+      && !stmt_cache::has_record (session))
+    {
+      /* recorded now, in the transaction the compilation checked its privileges in */
+      hm_stmt_cache_record (sql_stmt, (char) flag, auto_commit_mode, session);
+    }
 
   return srv_h_id;
 

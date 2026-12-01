@@ -22,6 +22,10 @@
 
 #include "db_stmt_cache.hpp"
 
+#include <algorithm>
+#include <functional>
+#include <string_view>
+
 #include "authenticate.h"
 #include "db.h"
 #include "db_session.h"
@@ -132,7 +136,7 @@ namespace stmt_cache
   }
 
   void
-  store::make_record (DB_SESSION *session)
+  store::make_record (const char *sql, int variant, DB_SESSION *session)
   {
     PARSER_CONTEXT *parser = session->parser;
     bool unkept = false;
@@ -169,7 +173,7 @@ namespace stmt_cache
 	return;
       }
     (void) parser_walk_tree (parser, session->statements[0], find_unkept, &unkept, NULL, NULL);
-    if (unkept)
+    if (unkept || !seen_recently (sql, variant))
       {
 	return;
       }
@@ -241,12 +245,34 @@ namespace stmt_cache
 
   store::store (int capacity)
     : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, 0 })
+    , m_recent (m_entries.empty () ? 0 : 256)
+    , m_recent_next (0)
     , m_clock (0)
     , m_generation (0)
     , m_schema_version (sm_local_schema_version ())
     , m_compile_env_version (db_compile_environment_version ())
     , m_owner (std::this_thread::get_id ())
   {
+  }
+
+  bool
+  store::seen_recently (const char *sql, int variant)
+  {
+    if (m_recent.empty ())
+      {
+	return false;
+      }
+
+    /* Only admission uses the hash. take () still compares the full SQL text. */
+    const recent_prepare key { std::hash<std::string_view> {} (sql), variant, Au_user };
+    const bool seen = std::any_of (m_recent.begin (), m_recent.end (), [&key] (const recent_prepare & prior)
+    {
+      return prior.user == key.user && prior.variant == key.variant && prior.sql_hash == key.sql_hash;
+    });
+
+    m_recent[m_recent_next] = key;
+    m_recent_next = (m_recent_next + 1) % m_recent.size ();
+    return seen;
   }
 
   store::~store ()
@@ -366,6 +392,8 @@ namespace stmt_cache
       {
 	drop (e);
       }
+    std::fill (m_recent.begin (), m_recent.end (), recent_prepare {});
+    m_recent_next = 0;
     m_generation++;
   }
 }
