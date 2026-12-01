@@ -550,9 +550,12 @@ mq_is_outer_join_spec (PARSER_CONTEXT * parser, PT_NODE * spec)
       switch (spec->info.spec.join_type)
 	{
 	case PT_JOIN_NONE:
-	case PT_JOIN_CROSS:
-	  /* joins from this point forward do not matter */
+	  /* a comma closes the join expression; joins from this point forward do not matter */
 	  return false;
+
+	case PT_JOIN_CROSS:
+	  /* a cross join keeps the join expression, so a later right outer join still null-pads this spec */
+	  break;
 
 	case PT_JOIN_RIGHT_OUTER:
 	  /* right outer joined */
@@ -601,9 +604,12 @@ mq_is_right_outer_join_spec (PARSER_CONTEXT * parser, PT_NODE * spec)
       switch (spec->info.spec.join_type)
 	{
 	case PT_JOIN_NONE:
-	case PT_JOIN_CROSS:
-	  /* joins from this point forward do not matter */
+	  /* a comma closes the join expression; joins from this point forward do not matter */
 	  return false;
+
+	case PT_JOIN_CROSS:
+	  /* a cross join keeps the join expression, so a later right outer join still null-pads this spec */
+	  break;
 
 	case PT_JOIN_RIGHT_OUTER:
 	  /* right outer joined */
@@ -666,8 +672,9 @@ mq_bump_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *
     }
   else
     {
-      /* if the correlation level is 0, there cannot be correlated subqueries crossing this level */
-      *continue_walk = PT_STOP_WALK;
+      /* if the correlation level is 0, there cannot be correlated subqueries crossing this level; the next list was
+       * bumped above */
+      *continue_walk = PT_SKIP_WALK;
     }
 
   /* increment threshold as we dive into selects and unions */
@@ -9030,8 +9037,6 @@ mq_rewrite_dblink_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	  spec->info.spec.derived_table_type = PT_IS_SUBQUERY;
 	}
     }
-
-  *walk = PT_STOP_WALK;
 
   return node;
 }
