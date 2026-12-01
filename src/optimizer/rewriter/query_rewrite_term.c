@@ -420,7 +420,8 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 bool
 qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE * query_where)
 {
-  PT_NODE *where;
+  PT_NODE *where, *term, *prev, *next;
+  short location;
   bool result = false;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
 
@@ -430,6 +431,45 @@ qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE *
     }
 
   where = parser_copy_tree_list (parser, query_where);
+
+  /* ON terms are in the WHERE clause at this point; a false ON term of an outer or anti join removes no row */
+  for (prev = NULL, term = where; term != NULL; term = next)
+    {
+      next = term->next;
+      location = 0;
+      if (term->node_type == PT_EXPR)
+	{
+	  location = term->info.expr.location;
+	}
+      else if (term->node_type == PT_VALUE)
+	{
+	  location = term->info.value.location;
+	}
+
+      if (location > 0)
+	{
+	  if (prev != NULL)
+	    {
+	      prev->next = next;
+	    }
+	  else
+	    {
+	      where = next;
+	    }
+	  term->next = NULL;
+	  parser_free_tree (parser, term);
+	}
+      else
+	{
+	  prev = term;
+	}
+    }
+
+  if (where == NULL)
+    {
+      return result;
+    }
+
   where = parser_walk_tree (parser, where, qo_replace_spec_name_null, path_spec, NULL, NULL);
 
   sc_info.top_node = where;
