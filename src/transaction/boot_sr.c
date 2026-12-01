@@ -118,8 +118,8 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-/* Only the transient dirs (ces_temp_NNN) are swept: base-level ces_NNN dirs hold permanent files (e.g. migrated from
- * older versions). The trailing '_' makes it a prefix match. */
+/* Only the transient dirs (ces_temp_NNN) are swept: base-level ces_NNN dirs hold permanent files (migrated from older
+ * versions, or committed through the client template path). The trailing '_' makes it a prefix match. */
 #define BOOT_LOB_TEMP_DIR_KEYWORD ES_POSIX_TEMP_DIR_PREFIX
 
 typedef struct boot_dbparm BOOT_DB_PARM;

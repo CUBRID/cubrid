@@ -164,7 +164,6 @@ struct lob_locator_entry
   std::string m_key;
 };
 
-static void lob_locator_put_meta (const char *locator, std::string &meta_name);  // copy meta from locator
 static void lob_locator_free (lob_locator_entry *&entry);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
 /* RB_PROTOTYPE_STATIC declares red-black tree functions. see base/rb_tree.h */
@@ -337,23 +336,6 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   return NO_ERROR;
 }
 
-void
-lob_locator_put_meta (const char *locator, std::string &meta_name)
-{
-  const char *keyp = lob_locator_key (locator);
-  const char *metap = lob_locator_meta (locator);
-
-  if (keyp - 1 <= metap)
-    {
-      assert (false);
-      return;
-    }
-  size_t diff = (size_t) (keyp - metap - 1);
-
-  meta_name.append (metap, diff);
-  meta_name[diff] = '\0';
-}
-
 static void
 lob_locator_free (lob_locator_entry *&entry)
 {
@@ -412,15 +394,26 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		      break;
 		    }
 
-		  /* rollback file renaming */
+		  /* rollback file renaming: the restored record references the savepoint locator verbatim, so the
+		   * file is moved back to exactly that path (directory included) */
 		  if (strcmp (entry->top->locator, savept->locator) != 0)
 		    {
-		      std::string meta_name;
+		      int error;
 
 		      assert (lob_locator_is_valid (savept->locator));
-		      lob_locator_put_meta (savept->locator, meta_name);
-		      /* ignore return value */
-		      (void) es_rename_file (entry->top->locator, meta_name.c_str (), savept->locator);
+
+		      /* keep the error that caused the rollback for the client */
+		      er_stack_push ();
+		      error = es_restore_file (entry->top->locator, savept->locator);
+		      er_stack_pop ();
+		      if (error != NO_ERROR)
+			{
+			  er_log_debug (ARG_FILE_LINE, "tx_lob_locator_clear: failed to restore %s to %s\n",
+					entry->top->locator, savept->locator);
+			  /* keep tracking the file where it actually is, so that the later delete/commit logic acts on
+			   * an existing file */
+			  strlcpy (savept->locator, entry->top->locator, sizeof (ES_URI));
+			}
 		    }
 		  tmp = entry->top;
 		  entry->top = savept;
