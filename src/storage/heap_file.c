@@ -6739,21 +6739,7 @@ heap_scancache_start_internal (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_ca
 	   * during the scan of the heap. This can happen in transaction isolation
 	   * levels that release the locks of the class when the class is read.
 	   */
-#if defined(SERVER_MODE)
-	  THREAD_ENTRY *main_thread_p = NULL;
-	  if (thread_p->m_px_orig_thread_entry != NULL)
-	    {
-	      main_thread_p = thread_get_main_thread (thread_p);
-	      pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	    }
-#endif
 	  granted = lock_scan (thread_p, class_oid, LK_UNCOND_LOCK, IS_LOCK);
-#if defined(SERVER_MODE)
-	  if (main_thread_p != NULL)
-	    {
-	      pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
-	    }
-#endif
 	  if (granted != LK_GRANTED)
 	    {
 	      goto exit_on_error;
@@ -7288,21 +7274,7 @@ heap_scancache_switch_class (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
   if (!lock_held)
     {
       int granted;
-#if defined(SERVER_MODE)
-      THREAD_ENTRY *main_thread_p = NULL;
-      if (thread_p->m_px_orig_thread_entry != NULL)
-	{
-	  main_thread_p = thread_get_main_thread (thread_p);
-	  pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	}
-#endif
       granted = lock_scan (thread_p, class_oid, LK_UNCOND_LOCK, IS_LOCK);
-#if defined(SERVER_MODE)
-      if (main_thread_p != NULL)
-	{
-	  pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
-	}
-#endif
       if (granted != LK_GRANTED)
 	{
 	  ASSERT_ERROR ();
@@ -12151,6 +12123,26 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	}
     }
 
+  /* an ALTER that changes a fixed NUMERIC by its schema only (to float, or to more precision with the same
+   * scale) keeps the rows, so a row of an older representation takes the current domain and keeps the digits and
+   * scale it was read with. Any other change rewrites the rows, which cast the value as it was read */
+  if (attrepr != value->last_attrepr && attrepr->type == DB_TYPE_NUMERIC && value->last_attrepr != NULL
+      && value->last_attrepr->type == DB_TYPE_NUMERIC && !DB_IS_NULL (&value->dbvalue)
+      && value->dbvalue.domain.numeric_info.precision != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      const TP_DOMAIN *last_domain = value->last_attrepr->domain;
+
+      if (last_domain->precision == DB_DEFAULT_NUMERIC_PRECISION)
+	{
+	  FIXED_TO_FLOAT_NUMERIC (&value->dbvalue);
+	}
+      else if (last_domain->scale == value->dbvalue.domain.numeric_info.scale
+	       && last_domain->precision > value->dbvalue.domain.numeric_info.precision)
+	{
+	  value->dbvalue.domain.numeric_info.precision = last_domain->precision;
+	}
+    }
+
   return NO_ERROR;
 }
 
@@ -14258,13 +14250,13 @@ heap_attrinfo_get_record_header_size (HEAP_CACHE_ATTRINFO * attr_info, int paylo
 #define HEAP_OOS_MIN_RECS_PER_PAGE 4
 
 /*
- * heap_oos_inline_target_size () - Return the maximum inline record target used by OOS demotion
+ * heap_oos_auto_inline_target_size () - Return the automatic target: four aligned records and their slots must fit
+ *                                       in the usable heap page capacity
  *
- * Compute the PostgreSQL-style physical target: four aligned records and their slots must fit in the usable heap page
- * capacity. Heap unfill space is a page-selection policy and must not affect the OOS trigger or demotion target.
+ * The target does not depend on heap unfill space.
  */
 int
-heap_oos_inline_target_size (void)
+heap_oos_auto_inline_target_size (void)
 {
   const int page_capacity = heap_nonheader_page_capacity ();
   int target_size;
@@ -14280,6 +14272,47 @@ heap_oos_inline_target_size (void)
   assert (next_packed_size > page_capacity);
 
   return target_size;
+}
+
+/*
+ * heap_oos_check_trigger_threshold () - Reject an oos_trigger_threshold outside the range for this page size
+ *   return: NO_ERROR or ER_PRM_BAD_VALUE
+ *
+ * An explicit threshold may only raise the automatic target, up to the largest record a heap page holds.
+ * Call it after heap_manager_initialize, once the database page size is known.
+ */
+int
+heap_oos_check_trigger_threshold (void)
+{
+  const UINT64 oos_trigger_threshold = prm_get_bigint_value (PRM_ID_OOS_TRIGGER_THRESHOLD);
+  if (oos_trigger_threshold != 0
+      && (oos_trigger_threshold < (UINT64) heap_oos_auto_inline_target_size ()
+	  || oos_trigger_threshold > (UINT64) heap_Maxslotted_reclength))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm_get_name (PRM_ID_OOS_TRIGGER_THRESHOLD));
+      return ER_PRM_BAD_VALUE;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_inline_target_size () - Return the maximum inline record target used by OOS demotion
+ *   class_oid(in): class of the record being laid out
+ *
+ * A nonzero oos_trigger_threshold is the byte target for user classes. System classes always use the automatic
+ * target: some of their rows, such as _db_serial rows, are rewritten in place and must not grow back after their
+ * values moved to OOS under a lower target.
+ */
+int
+heap_oos_inline_target_size (const OID * class_oid)
+{
+  const UINT64 oos_trigger_threshold = prm_get_bigint_value (PRM_ID_OOS_TRIGGER_THRESHOLD);
+  if (oos_trigger_threshold != 0 && !oid_is_system_class (class_oid))
+    {
+      return (int) oos_trigger_threshold;
+    }
+
+  return heap_oos_auto_inline_target_size ();
 }
 
 /*
@@ -14448,9 +14481,9 @@ try
   header_size = heap_attrinfo_get_record_header_size (attr_info, payload_size, is_mvcc_class, offset_size_ptr);
 
   /* TODO: change the statistics */
-  /* Push the largest remaining variable column to OOS one by one until at least four resulting heap records can
-   * fit on a page (PG TOAST style), instead of pushing every eligible column. */
-  const int oos_inline_target_size = heap_oos_inline_target_size ();
+  /* Push the largest remaining variable column to OOS one by one until the record fits the OOS inline target,
+   * instead of pushing every eligible column. */
+  const int oos_inline_target_size = heap_oos_inline_target_size (&attr_info->class_oid);
   if (keep_form == NULL && header_size + payload_size + mvcc_extra > oos_inline_target_size)
     {
       /* *INDENT-OFF* */
@@ -21048,8 +21081,8 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 
 	      if (dest_prec == DB_DEFAULT_NUMERIC_PRECISION)
 		{
-		  /* this handles both ATT_CHG_TYPE_NUMERIC_PREC_INCR and SM_ATTR_CHG_WITH_ROW_UPDATE cases.
-		   * For float numeric, precision must be calculated accurately from the actual value.
+		  /* a fixed to float ALTER keeps its rows and does not come here. A rewrite that ends in a float
+		   * NUMERIC takes the digits of the value as its precision
 		   */
 		  value->dbvalue.data.num.header.precision =
 		    numeric_get_precision_digits (value->dbvalue.data.num.d.buf);
@@ -21058,8 +21091,8 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 		}
 	      else if (src_scale == dest_scale && src_prec < dest_prec)
 		{
-		  /* optimize ATT_CHG_TYPE_NUMERIC_PREC_INCR case: when numeric precision increases
-		   * with same scale, only update domain metadata (no value cast needed).
+		  /* an ALTER that only raises the precision keeps its rows and does not come here. A rewrite that
+		   * does the same needs no cast, only the domain changes
 		   */
 		  can_skip_cast = true;
 		}
@@ -24034,7 +24067,7 @@ static int
 heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
 				    PGBUF_WATCHER * home_hint_p)
 {
-  int slot_count, slot_id, lk_result;
+  int slot_count, slot_id, lk_result = LK_GRANTED;
   LOCK lock;
   int error_code = NO_ERROR;
 
@@ -24044,6 +24077,7 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
   assert (context->recdes_p != NULL);
   assert (context->recdes_p->type != REC_NEWHOME);
 
+retry:
   if (home_hint_p == NULL)
     {
       bool hint_valid = false;
@@ -24275,17 +24309,42 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
 	  /* successfully locked! */
 	  return NO_ERROR;
 	}
+      else if (lk_result == LK_NOTGRANTED_DUE_TIMEOUT && slot_id == slot_count
+	       && context->home_page_watcher_p != home_hint_p)
+	{
+	  /* No other transaction holds a new slot: a thread of ours in the lock manager sleeps for a lock
+	   * (lock_group::enter ()). Wait for it with the page unfixed, then look for a slot again; the slot may be
+	   * gone by then, so the lock taken to wait is not kept. */
+	  pgbuf_ordered_unfix (thread_p, context->home_page_watcher_p);
+	  if (lock_object (thread_p, &context->res_oid, &context->class_oid, lock, LK_UNCOND_LOCK) != LK_GRANTED)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      OID_SET_NULL (&context->res_oid);
+	      return error_code;
+	    }
+	  lock_unlock_object_donot_move_to_non2pl (thread_p, &context->res_oid, &context->class_oid, lock);
+	  goto retry;
+	}
+      else if (lk_result == LK_NOTGRANTED_DUE_TIMEOUT && slot_id == slot_count)
+	{
+	  /* the same on the caller's hint page, which it keeps fixed to fill and log as a whole: fail as timed out */
+	  lock_group_set_error_for_own_wait (thread_p, &context->res_oid, lock);
+	  break;
+	}
       else if (lk_result != LK_NOTGRANTED_DUE_TIMEOUT)
 	{
 #if !defined(NDEBUG)
 	  if (lk_result == LK_NOTGRANTED_DUE_ABORTED)
 	    {
 	      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
-	      assert (tdes->tran_abort_reason == TRAN_ABORT_DUE_ROLLBACK_ON_ESCALATION);
+	      /* or the lock_group entrance found the transaction aborting */
+	      assert (tdes->tran_abort_reason == TRAN_ABORT_DUE_ROLLBACK_ON_ESCALATION
+		      || er_errid () == ER_LK_UNILATERALLY_ABORTED);
 	    }
 	  else
 	    {
-	      assert (false);	/* unknown locking error */
+	      /* only the lock_group entrance fails a conditional request so: the transaction is interrupted */
+	      assert (er_errid () == ER_INTERRUPTED);
 	    }
 #endif
 	  break;		/* go to error case */
@@ -24302,7 +24361,8 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
     {
       context->home_page_watcher_p = NULL;
     }
-  assert (false);
+  assert (lk_result == LK_NOTGRANTED_DUE_ABORTED || lk_result == LK_NOTGRANTED_DUE_ERROR
+	  || (lk_result == LK_NOTGRANTED_DUE_TIMEOUT && er_errid () == ER_LK_OBJECT_TIMEOUT_SIMPLE_MSG));
   return ER_FAILED;
 }
 
@@ -31145,6 +31205,31 @@ catch (const std::bad_alloc &)
 /* *INDENT-ON* */
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
+/* Exercise the existing selected-column writer with caller-controlled buffer bounds. No chains are
+ * inserted here: the reference is a test input, just as it is an already-inserted plan in production. */
+/* *INDENT-OFF* */
+SCAN_CODE
+bridge_heap_oos_write_inline (OR_BUF *buf, char **ptr_varvals, int offset_size, int header_size,
+                             const oos_chain_ref &ref, DB_BIGINT length)
+{
+  OR_ATTRIBUTE attribute = {};
+  attribute.domain = tp_domain_resolve_default (DB_TYPE_VARCHAR);
+  attribute.location = 0;
+  HEAP_ATTRVALUE value = {};
+  value.last_attrepr = &attribute;
+  db_make_string (&value.dbvalue, "selected");
+  HEAP_CACHE_ATTRINFO attr_info = {};
+  attr_info.values = &value;
+  heap_oos_column_plan plan;
+  plan.selected = true;
+  plan.oid = ref.head_oid;
+  plan.length = length;
+  plan.identity_stamp = ref.identity_stamp;
+  return heap_attrinfo_transform_variable_to_disk (NULL, &attr_info, buf, ptr_varvals, &plan, 0,
+                                                  offset_size, header_size, 0);
+}
+/* *INDENT-ON* */
+
 /*
  * bridge_heap_attrvalue_read_oos_inline () - Unit-test seam exposing the static
  *   inline-OOS reader so unit_tests/oos can drive corrupt-header paths and

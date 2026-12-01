@@ -802,6 +802,20 @@ pt_count_entities (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
 }
 
 /*
+ * pt_is_locked_class_name () - whether a class name of a statement names a class this transaction holds a lock on.
+ *   Such a name is no synonym, since no synonym is created under the name of an existing class; where RENAME TABLE
+ *   has given a class the name of a synonym (CBRD-28480), the class is taken, as name resolution takes it.
+ */
+bool
+pt_is_locked_class_name (const char *name)
+{
+  char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+
+  sm_user_specified_name (name, realname, DB_MAX_IDENTIFIER_LENGTH);
+  return locator_is_locked_class (realname);
+}
+
+/*
  * pt_add_lock_class () - add class locks in the prefetch structure
  *   return : error code or NO_ERROR
  *   parser (in)    : parser context
@@ -870,30 +884,38 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 
   /* If it is a synonym name, change it to the target name. */
   class_name = spec->info.spec.entity_name->info.name.original;
-  synonym_mop = db_find_synonym (class_name);
-  if (synonym_mop != NULL)
+  if (!(spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) && !pt_is_locked_class_name (class_name))
     {
-      class_name = db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH);
-      if (class_name == NULL)
+      synonym_mop = db_find_synonym (class_name);
+      if (synonym_mop != NULL)
 	{
+	  class_name = db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH);
+	  if (class_name == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      return error;
+	    }
+	}
+      else
+	{
+	  /* synonym_mop == NULL */
 	  ASSERT_ERROR_AND_SET (error);
-	  return error;
+
+	  if (error == ER_SYNONYM_NOT_EXIST)
+	    {
+	      er_clear ();
+	      error = NO_ERROR;
+	    }
+	  else
+	    {
+	      return error;
+	    }
 	}
     }
   else
     {
-      /* synonym_mop == NULL */
-      ASSERT_ERROR_AND_SET (error);
-
-      if (error == ER_SYNONYM_NOT_EXIST)
-	{
-	  er_clear ();
-	  error = NO_ERROR;
-	}
-      else
-	{
-	  return error;
-	}
+      /* no synonym: clear the error state as a lookup that finds no synonym does */
+      er_clear ();
     }
 
   sm_user_specified_name (class_name, realname, DB_MAX_IDENTIFIER_LENGTH);
