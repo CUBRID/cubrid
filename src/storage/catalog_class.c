@@ -4613,6 +4613,8 @@ catcls_compile_catalog_classes (THREAD_ENTRY * thread_p)
   int n_atts;
   int c, a;
   HEAP_SCANCACHE scan;
+  REPR_ID repr_id;
+  DISK_REPR *repr_p;
   int error = NO_ERROR;
   bool is_scan_inited = false;
 
@@ -4681,6 +4683,29 @@ catcls_compile_catalog_classes (THREAD_ENTRY * thread_p)
       if (heap_scancache_end (thread_p, &scan) != NO_ERROR)
 	{
 	  error = ER_FAILED;
+	  goto error;
+	}
+
+      /* a database whose catalog class still has a column this build dropped: a row write would read past atts */
+      error = catalog_get_last_representation_id (thread_p, class_oid_p, &repr_id);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
+      repr_p = catalog_get_representation (thread_p, class_oid_p, repr_id, NULL);
+      if (repr_p == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto error;
+	}
+      if (repr_p->n_fixed + repr_p->n_variable != n_atts)
+	{
+	  error = ER_SYSMETA_UPGRADE_REQUIRED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      catalog_free_representation_and_init (repr_p);
+      if (error != NO_ERROR)
+	{
 	  goto error;
 	}
     }
