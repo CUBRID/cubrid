@@ -22135,9 +22135,11 @@ heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
  * Upkeep of the loaded bestspace maps: once a second the maintenance daemon (SERVER_MODE) visits every loaded map and
  * 1. runs the sector check again (needs_retry); 2. measures UNVERIFIED pages; 3. adds map pages for sectors
  * added outside the allocation path; 4. frees orphan map pages, from failure hints or by a walk of the chain.
- * Steps 1, 3 and the start of 4 hold the heap header write latch; steps 2 and 4 read a bounded number of pages a
- * round, holding no page while they wait for one. The daemon holds no class lock: its work is background work on the
- * file (bestspace_registry::begin_work ()), which whole-file latchers wait for.
+ * Steps 1, 3 and the start of 4 hold the heap header write latch. Steps 2 and 4 read a bounded number of pages a
+ * round: step 2 latches pages only conditionally, and the hint following and the walk of step 4 hold no page while
+ * they wait for one, but freeing an orphan holds the heap header write latch while it waits for the orphan and the
+ * pages linked to it, in VPID order. The daemon holds no class lock: its work is background work on the file
+ * (bestspace_registry::begin_work ()), which whole-file latchers wait for.
  */
 
 /*
@@ -28048,7 +28050,7 @@ retry:
       /* Rows of a batch INSERT mostly go to the same page,
        * so the page of this scan's previous insert is tried before the bestspace search, in six steps:
        *   1. the hint applies: a scan cache is given, it holds a hint, and no error is pending
-       *   2. the bestspace is looked up, and its candidate queue has no room for the row
+       *   2. the bestspace is looked up, and the map holds no page that a refill claims first for the row
        *   3. the hint page is fixed without waiting
        *   4. the page is checked like a bestspace candidate
        *   5. hit: the row is counted and the free space is recorded; miss: the record is corrected, the hint dropped
@@ -28066,9 +28068,10 @@ retry:
 	  /* step 2: lookup only (NULL class_oid): heap_find_bestpage builds a missing bestspace */
 	  bestspace = heap_find_bestspace (thread_p, NULL, &context->hfid, NULL);
 	  if (bestspace != NULL
-	      /* the search takes reclaimed space from the candidate queue first;
-	       * the hint would skip it and fill its own page,
-	       * so a delete-and-reinsert loop would allocate new pages where the search reuses the reclaimed ones */
+	      /* the hint is used only while the map holds no page outside the shard slots of a higher tier than the
+	       * row's (of the top tier, for a row of the top tier), the pages a refill claims first. Otherwise the row
+	       * goes to the search, which hands out the pages of its shard slots and refills them from the map when none
+	       * fits. has_candidate () reads the map's hint bits; a stale bit only sends the row to the search */
 	      && !bestspace->has_candidate ((std::uint16_t)
 					    bestspace->get_needed_size (context->recdes_p->length + SPAGE_SLOT_SIZE)))
 	    {
@@ -28108,7 +28111,7 @@ retry:
 		      /* the search charges its handout to the recorded free space; the hint does the same,
 		       * but only when the page changes tier, since the L2/L3 bitmaps index by tier.
 		       *
-		       * The L1 pre-filter and the candidate queue compare the exact value,
+		       * The L1 pre-filter compares the exact value,
 		       * so an entry left high within its tier costs one wasted page fix,
 		       * and the searcher that fixed the page writes back the measured value */
 		      std::uint16_t freespace_after = (std::uint16_t) (freespace - consume_size);
