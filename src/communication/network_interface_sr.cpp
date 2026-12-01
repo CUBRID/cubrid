@@ -14349,6 +14349,8 @@ void
 stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   char *sql_user_text = NULL;
+  char *new_text = NULL;
+  char *old_text = NULL;
   int tran_index = -1;
   LOG_TDES *tdes_p;
 
@@ -14359,6 +14361,13 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   assert (tdes_p != NULL);
   if (tdes_p)
     {
+      if (sql_user_text)
+	{
+	  new_text = strdup (sql_user_text);
+	}
+
+      /* tranlist copies the text under TR_TABLE_CS read mode, so swap it in write mode and free the old one after */
+      TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = log_get_clock_msec ();
 
       if (tdes_p->tran_start_time == 0)
@@ -14366,9 +14375,13 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 	  tdes_p->tran_start_time = tdes_p->query_start_time;
 	}
 
-      if (sql_user_text)
+      old_text = tdes_p->ddl_sql_user_text;
+      tdes_p->ddl_sql_user_text = new_text;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
 	{
-	  tdes_p->ddl_sql_user_text = strdup (sql_user_text);
+	  free_and_init (old_text);
 	}
     }
 
@@ -14385,6 +14398,7 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 void
 stdes_reset_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
+  char *old_text = NULL;
   int tran_index = -1;
   LOG_TDES *tdes_p;
 
@@ -14395,10 +14409,15 @@ stdes_reset_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *re
 
   if (tdes_p)
     {
+      TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = 0;
-      if (tdes_p->ddl_sql_user_text != NULL)
+      old_text = tdes_p->ddl_sql_user_text;
+      tdes_p->ddl_sql_user_text = NULL;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
 	{
-	  free_and_init (tdes_p->ddl_sql_user_text);
+	  free_and_init (old_text);
 	}
     }
 
