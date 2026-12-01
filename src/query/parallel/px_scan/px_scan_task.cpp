@@ -256,15 +256,25 @@ namespace parallel_scan
 	      }
 	    else
 	      {
-		scan_open_heap_scan (&thread_ref, m_scan_id, false, false, false, S_SELECT,
-				     m_is_fixed, m_is_grouped, spec->single_fetch, spec->s_dbval,
-				     m_xasl->val_list, m_vd, &m_cls_oid, &m_hfid,
-				     cls->cls_regu_list_pred, spec->where_pred, cls->cls_regu_list_rest,
-				     cls->num_attrs_pred, cls->attrids_pred, cls->cache_pred,
-				     cls->num_attrs_rest, cls->attrids_rest, cls->cache_rest,
-				     S_HEAP_SCAN, cls->cache_reserved, cls->cls_regu_list_reserved,
-				     m_is_cached_scan);
+		err_code = scan_open_heap_scan (&thread_ref, m_scan_id, false, false, false, S_SELECT,
+						m_is_fixed, m_is_grouped, spec->single_fetch, spec->s_dbval,
+						m_xasl->val_list, m_vd, &m_cls_oid, &m_hfid,
+						cls->cls_regu_list_pred, spec->where_pred, cls->cls_regu_list_rest,
+						cls->num_attrs_pred, cls->attrids_pred, cls->cache_pred,
+						cls->num_attrs_rest, cls->attrids_rest, cls->cache_rest,
+						S_HEAP_SCAN, cls->cache_reserved, cls->cls_regu_list_reserved,
+						m_is_cached_scan);
+		if (err_code != NO_ERROR)
+		  {
+		    return err_code;
+		  }
 		err_code = scan_start_scan (&thread_ref, m_scan_id);
+	      }
+	    /* stop here: the scans of the next levels set err_code again, and the input handler below must not
+	     * start on a scan that failed to start */
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
 	      }
 	  }
 	else
