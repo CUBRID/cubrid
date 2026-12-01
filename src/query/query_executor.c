@@ -18193,6 +18193,9 @@ qexec_batch_scan_chain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	  if (hsidp->batch->n_rows > 0)
 	    {
 	      rc = expr_chunk_push (thread_p, chain, hsidp->batch_plan, hsidp->batch);
+	      /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+	      assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+		      || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, &hsidp->batch_vpid));
 	      if (rc == NO_ERROR)
 		{
 		  INT64 rtf_rows_before = xasl->rtf_rows;

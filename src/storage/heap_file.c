@@ -8636,8 +8636,9 @@ heap_page_collect_let_go (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, 
  *   vpid(in): the page
  *   class_oid(in): the class scanned (the scan cache's)
  *   scan_cache(in/out): the scan cache; its watcher holds the page on return, but for a cached scan
- *                       (HEAP_SCAN_IS_LOCAL_CACHE_READ) that collected a row: the rows point into the page's copy
- *                       (local_cache_handle), which the page's later chunks read again, and the page is let go
+ *                       (HEAP_SCAN_IS_LOCAL_CACHE_READ) once a call for the page collected a row: the rows point
+ *                       into the page's copy (local_cache_handle), which the page's later calls read without the
+ *                       page, whatever they return, and the page is let go
  *   slot(in/out): the walk's position: 0 before the first call for the page; on S_SUCCESS the slot
  *                 the next call resumes after (the last row collected, or the slot before the record that
  *                 ended the chunk)
@@ -8661,11 +8662,13 @@ heap_page_collect_let_go (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, 
  * elsewhere), too new for the snapshot with a previous version in the log, or visible but of a
  * representation the caller does not decode (one it has not learned yet) -- and such a record ends
  * the walk: the rows before it make the chunk, and the next call, with nothing collected, answers
- * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it, with the
- * page held.  The rows therefore come in the heap's order -- what a SUM's overflow point, a ROWNUM
- * or a GROUP_CONCAT depends on -- and no record is fetched again by its OID after the page was let
- * go: a relocated or overflow record that turns out deleted is skipped by the row path on the page
- * it holds, never looked up on a page vacuum may be removing (heap_remove_page_on_vacuum ()).
+ * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it -- with the
+ * page held, unless the scan is a cached one that collected rows from the page before: its row path
+ * walks on in the same copy and fixes the page again to read such a record (heap_next_1page ()), as
+ * it does after a row it returned.  The rows therefore come in the heap's order -- what a SUM's
+ * overflow point, a ROWNUM or a GROUP_CONCAT depends on -- and such a record is read from the page
+ * under its latch, never from the chunk's bytes: one that turns out deleted is skipped there, and the
+ * page, holding a row this snapshot sees, is not one vacuum may be removing (heap_remove_page_on_vacuum ()).
  * A scan cache without a snapshot (an MVCC-disabled class) never gets here -- the batch refuses
  * those scans (scan_batch_open_internal ()) -- so the snapshot == NULL branch below is defensive.
  *
@@ -8707,6 +8710,9 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
     {
       pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
     }
+  /* a page's later chunks read the copy its first chunk took: nothing copies another page into this scan cache
+   * while a chunk of the page is out (its rows, layouts and pointed vectors are in it) */
+  assert (!from_copy || *slot == 0 || VPID_EQ (vpid, &scan_cache->local_cache_vpid));
   if (from_copy && *slot > 0 && VPID_EQ (vpid, &scan_cache->local_cache_vpid))
     {
       /* the page's next chunk: the copy its first chunk took, whether the page is still held or not */

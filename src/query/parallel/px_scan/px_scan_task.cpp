@@ -920,6 +920,9 @@ namespace parallel_scan
 		if ((scan_code == S_SUCCESS || scan_code == S_END) && hsidp->batch->n_rows > 0)
 		  {
 		    rc = expr_chunk_push (&thread_ref, &eval_node, hsidp->batch_plan, hsidp->batch);
+		    /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+		    assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+			    || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, m_slot_iterator.vpid ()));
 		    if (rc == NO_ERROR)
 		      {
 			/* the runtime filter leaf's rows (0 without one), on this worker's clone */

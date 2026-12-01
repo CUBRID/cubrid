@@ -10028,12 +10028,13 @@ scan_batch_keep_free (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec)
  *   slot(in/out): the walk's position in the page, 0 before its first chunk
  *
  * heap_page_collect_visible (): the walk the row path makes over one page, slot by slot with
- * the same visibility decision, made a chunk (EXPR_BATCH_CHUNK_BYTES) at a time with the page held
- * throughout; the rows are peeked, so they are valid while the page stays fixed, which the
- * caller guarantees.  A record whose visible version is elsewhere -- relocated, in overflow pages, or in the log
- * for this snapshot -- or whose representation the plan does not decode ends the chunk before it, and the row
- * path takes the page from that record, so the rows keep the heap's order and no record is fetched by its OID
- * after the page was let go.  A representation the plan does not decode yet is learned where the walk met it
+ * the same visibility decision, made a chunk (EXPR_BATCH_CHUNK_BYTES) at a time; the rows are peeked, so they
+ * are valid while the page stays fixed, which the caller guarantees -- or, for a cached scan, until the scan
+ * copies its next page: the rows point into the page's copy, and the page is let go once a row was collected.
+ * A record whose visible version is elsewhere -- relocated, in overflow pages, or in the log for this snapshot --
+ * or whose representation the plan does not decode ends the chunk before it, and the row path takes the page from
+ * that record, so the rows keep the heap's order and such a record is read from the page under its latch, never
+ * from the chunk's bytes.  A representation the plan does not decode yet is learned where the walk met it
  * (expr_batch_plan_learn_repr ()): when it reads as the plan's, the walk goes on through that record as a row.
  */
 SCAN_CODE
@@ -10115,8 +10116,10 @@ scan_batch_collect_chunk (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, const VPID
  * heap_next_internal ()).  A sector-based scan takes the pages of its page bitmap in file order:
  * the held page is released first, the next one is fixed with OLD_PAGE_MAYBE_DEALLOCATED and a
  * page deallocated since the bitmap is skipped (heap_page_list_fix_next ()).  Either way the page
- * stays fixed until the next step or the scan's end, whatever the scan's own fix mode: the
- * consumer that takes a batch runs nothing under it that could need the page released.
+ * stays fixed until the next step or the scan's end, whatever the scan's own fix mode -- but for a
+ * cached scan, which lets it go once a chunk's rows are collected from the page's copy
+ * (heap_page_collect_visible ()), so that its consumer may start another statement under a chunk;
+ * the next step fixes it again to find its successor.
  */
 SCAN_CODE
 scan_batch_next_page (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
