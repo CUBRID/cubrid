@@ -2498,7 +2498,6 @@ struct pt_expr_info
 						 * the BIGINT maximum (REGU_VARIABLE_LIMIT_SUM) */
 #define PT_EXPR_INFO_FILTER_TERM 1073741824	/* 0x40000000, an AND or OR on the AND/OR spine of a search condition
 						 * (WHERE, ON, HAVING, ...), where UNKNOWN rejects the row as FALSE does */
-#define PT_EXPR_INFO_LOB_DIRECT_INSERT (0x80000000U)	/* 0x80000000, streaming LOB source is direct INSERT/UPDATE target */
   int flag;			/* flags */
 /* the largest OR factor pt_cnf_where () keeps whole and qo_extract_or_restrictions () derives from */
 #define PT_CNF_KEEP_MAX_DISJUNCTS 8
@@ -2511,6 +2510,7 @@ struct pt_expr_info
   short continued_case;		/* 0 - false, 1 - true */
   short location;		/* 0 : WHERE; n : join condition of n-th FROM */
   bool is_order_dependent;	/* true if expression is order dependent */
+  bool is_lob_direct_target;	/* a LOB source that is the direct value of an INSERT/UPDATE/MERGE column */
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int pred_order;		/* for view-merge or predicate-push. pred is ordered by pred_order in qo_discover_edges */

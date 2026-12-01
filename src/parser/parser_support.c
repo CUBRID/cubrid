@@ -5140,7 +5140,7 @@ pt_to_null_ordering (PT_NODE * sort_spec)
 bool
 pt_is_internal_lob_direct_source_expr (const PT_NODE * node)
 {
-  if (node == NULL || node->node_type != PT_EXPR || !(node->info.expr.flag & PT_EXPR_INFO_LOB_DIRECT_INSERT))
+  if (node == NULL || node->node_type != PT_EXPR || !node->info.expr.is_lob_direct_target)
     {
       return false;
     }

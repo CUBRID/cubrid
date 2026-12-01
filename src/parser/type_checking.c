@@ -18079,7 +18079,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_BLOB_FROM_FILE:
-      if (PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LOB_DIRECT_INSERT))
+      if (expr->info.expr.is_lob_direct_target)
 	{
 	  error = db_blob_from_file_pending (arg1, result);
 	}
@@ -18134,7 +18134,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_CLOB_FROM_FILE:
-      if (PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LOB_DIRECT_INSERT))
+      if (expr->info.expr.is_lob_direct_target)
 	{
 	  error = db_clob_from_file_pending (arg1, result);
 	}
@@ -18165,7 +18165,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_BFILE_TO_BLOB:
-      if (PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LOB_DIRECT_INSERT))
+      if (expr->info.expr.is_lob_direct_target)
 	{
 	  error = db_bfile_to_blob_pending (arg1, result);
 	}
@@ -18196,7 +18196,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
 
     case PT_CFILE_TO_CLOB:
-      if (PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_LOB_DIRECT_INSERT))
+      if (expr->info.expr.is_lob_direct_target)
 	{
 	  error = db_cfile_to_clob_pending (arg1, result);
 	}

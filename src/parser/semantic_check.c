@@ -370,7 +370,7 @@ pt_mark_direct_internal_lob_source (PARSER_CONTEXT * parser, PT_TYPE_ENUM target
 {
   if (PT_IS_LOB_TYPE (target_type) && pt_is_direct_internal_lob_dml_source (parser, target_type, source))
     {
-      PT_EXPR_INFO_SET_FLAG (source, PT_EXPR_INFO_LOB_DIRECT_INSERT);
+      source->info.expr.is_lob_direct_target = true;
     }
 }
 
