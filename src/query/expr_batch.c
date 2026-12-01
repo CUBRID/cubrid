@@ -248,7 +248,7 @@ struct eb_leaf
   int col;			/* its index in the plan's columns */
   int vec2;			/* another column on the right instead of the constant ("a < b"), or -1 */
   int col2;
-  /* EB_STR: "= / <>" the constant (rel_op), or [NOT] LIKE a pattern */
+  /* EB_STR: "=", "<>" or an order ("<", "<=", ">", ">=") against the constant (rel_op), or [NOT] LIKE a pattern */
   unsigned char like;
   unsigned char negate;
   const char *k_str;		/* the constant's bytes for the current page */
@@ -283,7 +283,8 @@ struct eb_leaf
   /* EB_NUM: the constant brought to the column's scale, which may change the operator
    * ("n < 2.345" over scale 2 is "n <= 234") or settle it for every row ("n = 2.345") */
   unsigned char k_op;
-  unsigned char k_all;		/* EB_NUM: 0, or the result of every non-NULL row (EB_ALL_FALSE / EB_ALL_TRUE) */
+  unsigned char k_all;		/* EB_NUM, or an EB_STR order against the maximum string: 0, or the result of every
+				 * non-NULL row (EB_ALL_FALSE / EB_ALL_TRUE) */
   union
   {
     int64_t i;
@@ -314,6 +315,8 @@ struct eb_leaf_src
 {
   const DB_VALUE *value;	/* a value the leaf holds, or ... */
   DB_VALUE *const *cell;	/* ... a program cell (read after the filter's prologues ran) */
+  int step;			/* CBRD-28249: 0, or the cell is the slot of the filter's step step - 1, which the row loop
+				 * computes once per execution and eb_load_leaf_constants () computes first */
 };
 
 typedef struct eb_agg EB_AGG;
@@ -510,7 +513,7 @@ static int eb_decline (EB_BUILD * b, const char *why);
 static void *eb_arena_alloc (EXPR_BATCH_PLAN * plan, size_t bytes);
 static int eb_fallback (EXPR_BATCH_PLAN * plan, const char *why);
 static int eb_load_scalars (EXPR_BATCH_PLAN * plan);
-static int eb_load_leaf_constants (EXPR_BATCH_PLAN * plan);
+static int eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct val_descr *vd);
 static int eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, int n, int only_col);
 static int eb_num_leaf_constant (EB_LEAF * leaf, const DB_VALUE * k, int col_scale);
 static int eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd);
@@ -1188,6 +1191,29 @@ eb_slot_lookup (const EB_BUILD * b, const DB_VALUE * slot, ATTR_ID * attrid, HEA
 /* ---------------------------------------------------------------------------------------- */
 /* the filter: the AND chain's terms in order, raw where "column op constant" */
 
+/* the leaf's REL_OP with the column on the left: "constant op column" reads as "column op' constant" */
+static int
+eb_rel_op_column_left (const EXPR_RAW_LEAF_INFO * info)
+{
+  if (info->col_is_lhs)
+    {
+      return info->rel_op;
+    }
+  switch (info->rel_op)
+    {
+    case R_LT:
+      return R_GT;
+    case R_LE:
+      return R_GE;
+    case R_GT:
+      return R_LT;
+    case R_GE:
+      return R_LE;
+    default:
+      return info->rel_op;
+    }
+}
+
 /* A raw leaf for one filter term: *out the leaf's index, or -1 when the term is not one the batch runs as a leaf
  * (the compiled filter runs it per row).  NO_ERROR, or an allocation error. */
 static int
@@ -1195,7 +1221,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   EB_LEAF *leaf;
-  int etype, vec, vec2 = -1, rel_op, cap;
+  int etype, vec, vec2 = -1, cap;
 
   *out = -1;
   if (info->k_set != NULL)
@@ -1269,29 +1295,8 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->k_type = (unsigned char) info->fast_type;
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
-  rel_op = info->rel_op;
-  if (!info->col_is_lhs)
-    {
-      /* "constant op column" reads as "column op' constant" */
-      switch (info->rel_op)
-	{
-	case R_LT:
-	  rel_op = R_GT;
-	  break;
-	case R_LE:
-	  rel_op = R_GE;
-	  break;
-	case R_GT:
-	  rel_op = R_LT;
-	  break;
-	case R_GE:
-	  rel_op = R_LE;
-	  break;
-	default:
-	  break;
-	}
-    }
-  leaf->rel_op = (unsigned char) rel_op;
+  plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -1363,7 +1368,8 @@ eb_cell_str_long (const EB_COL * col, int r, const unsigned char *d, int avail, 
 /* a VARCHAR or CHAR in the variable area (a CHAR padded to its precision): 1 its bytes, 0 NULL, -1 a cell the batch
  * does not read, -2 one it could not decompress (both the row path's chunk).  A value shorter than
  * OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION bytes is its length byte and its bytes; a longer one is in the long
- * format (eb_cell_str_long ()). */
+ * format (eb_cell_str_long ()).  An empty string is NULL under oracle_style_empty_string, as the row path reads it
+ * (db_make_db_char ()): such a value is on disk only when it was stored before the parameter was set. */
 static inline int
 eb_cell_str (const EB_COL * col, int r, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay, const char **str, int *len)
 {
@@ -1384,6 +1390,10 @@ eb_cell_str (const EB_COL * col, int r, const EB_LOC * loc, const HEAP_REC_LAYOU
     {
       return -1;
     }
+  if (d[0] == 0 && prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING))
+    {
+      return 0;
+    }
   *len = d[0];
   *str = (const char *) d + 1;
   return 1;
@@ -1399,7 +1409,8 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   const EB_COL *col;
   int vec, cap;
 
-  if (info->col_regu->value.attr_descr.cache_attrinfo == NULL || k == NULL || info->col2_regu != NULL)
+  if (info->col_regu->value.attr_descr.cache_attrinfo == NULL || (k == NULL && info->k_cell == NULL)
+      || info->col2_regu != NULL)
     {
       return NO_ERROR;
     }
@@ -1415,8 +1426,10 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   /* the constant must read as the column does: its codeset and its collation.  A LIKE pattern is matched by the
    * engine's own qstr_like_match () under that collation (eb_raw_kid_str ()), which takes '%' and '_' as the row
    * path does; no ESCAPE clause reaches here (expr_pred_term_string_info ()), so a backslash is a literal.  A NULL
-   * host variable compares as UNKNOWN for every row, whatever the collation (k_null) */
-  if (!DB_IS_NULL (k) && (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation))
+   * host variable compares as UNKNOWN for every row, whatever the collation (k_null).  A value a program cell holds
+   * is not known yet: eb_load_leaf_constants () checks it */
+  if (k != NULL && !DB_IS_NULL (k)
+      && (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation))
     {
       return NO_ERROR;
     }
@@ -1434,11 +1447,12 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->col2 = -1;
   leaf->etype = EB_STR;
   leaf->k_type = (unsigned char) info->fast_type;
-  leaf->rel_op = (unsigned char) info->rel_op;
+  leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   leaf->like = info->like ? 1 : 0;
   leaf->negate = info->negate ? 1 : 0;
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
+  plan->lsrc[plan->n_leaves].step = info->k_cell_step;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -1548,6 +1562,7 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   leaf->rel_op = R_EQ;
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
+  plan->lsrc[plan->n_leaves].step = 0;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -2007,11 +2022,40 @@ eb_raw_kid_str (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf
 	    }
 	  keep = leaf->negate ? (m != V_TRUE) : (m == V_TRUE);
 	}
-      else
+      else if (leaf->rel_op == R_EQ || leaf->rel_op == R_NE)
 	{
 	  bool eq = eb_str_equal (leaf, col, str, len, leaf->k_str, leaf->k_len);
 
 	  keep = (leaf->rel_op == R_EQ) ? eq : !eq;
+	}
+      else if (leaf->k_all != 0)
+	{
+	  /* the constant is the maximum string (eb_load_leaf_constants ()) */
+	  keep = (leaf->k_all == EB_ALL_TRUE);
+	}
+      else
+	{
+	  /* CBRD-28249: an order, by the comparison the row path makes (mr_cmpval_string ()): the collation's own,
+	   * trailing spaces as eb_str_ti () decided at load */
+	  int c = QSTR_COMPARE (col->collation, (const unsigned char *) str, len, (const unsigned char *) leaf->k_str,
+				leaf->k_len, leaf->ti);
+
+	  switch (leaf->rel_op)
+	    {
+	    case R_LT:
+	      keep = (c < 0);
+	      break;
+	    case R_LE:
+	      keep = (c <= 0);
+	      break;
+	    case R_GT:
+	      keep = (c > 0);
+	      break;
+	    default:
+	      assert (leaf->rel_op == R_GE);
+	      keep = (c >= 0);
+	      break;
+	    }
 	}
       if (keep)
 	{
@@ -2076,6 +2120,7 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
   leaf->or_leaf = or_leaf;
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
+  plan->lsrc[plan->n_leaves].step = 0;
   *out = plan->n_leaves++;
   return NO_ERROR;
 }
@@ -2103,8 +2148,8 @@ eb_build_filter_interpreted (EB_BUILD * b)
     {
       if (info[i].or_src != NULL)
 	{
-	  EXPR_RAW_LEAF_INFO sub[32];
-	  int len[16], nd;
+	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
 	  nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
 	  if (nd < 0)
@@ -2170,8 +2215,8 @@ eb_build_filter (EB_BUILD * b)
 	}
       else
 	{
-	  EXPR_RAW_LEAF_INFO sub[32];
-	  int len[16], nd;
+	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
 	  nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
 					     (int) DIM (len));
@@ -3985,16 +4030,25 @@ eb_load_scalars (EXPR_BATCH_PLAN * plan)
 }
 
 static int
-eb_load_leaf_constants (EXPR_BATCH_PLAN * plan)
+eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct val_descr *vd)
 {
   int i;
 
   for (i = 0; i < plan->n_leaves; i++)
     {
       EB_LEAF *leaf = &plan->leaves[i];
-      const DB_VALUE *k = (plan->lsrc[i].cell != NULL) ? *plan->lsrc[i].cell : plan->lsrc[i].value;
+      const DB_VALUE *k;
 
+      if (plan->lsrc[i].step > 0
+	  && expr_scan_pred_compute_step (plan->filter, plan->lsrc[i].step - 1, thread_p, vd) != NO_ERROR)
+	{
+	  /* CBRD-28249: the value the row loop computes once per execution failed here, its error discarded: the row
+	   * loop computes it again on the row the interpreter would, or on none, and raises the error there */
+	  return eb_fallback (plan, "a filter constant the row loop computes fails");
+	}
+      k = (plan->lsrc[i].cell != NULL) ? *plan->lsrc[i].cell : plan->lsrc[i].value;
       leaf->k_null = 0;
+      leaf->k_all = 0;
       if (leaf->vec2 >= 0 || leaf->or_n > 0)
 	{
 	  /* two columns, or an OR (its leaves load themselves): nothing to load */
@@ -4022,9 +4076,29 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan)
 	      leaf->k_null = 1;
 	      continue;
 	    }
-	  /* the execution's one value, which the build took as the column reads it (eb_add_str_leaf ()) */
-	  assert ((DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_VARCHAR || DB_VALUE_DOMAIN_TYPE (k) == DB_TYPE_CHAR)
-		  && db_get_string_codeset (k) == col->codeset && db_get_string_collation (k) == col->collation);
+	  if (DB_VALUE_DOMAIN_TYPE (k) != DB_TYPE_VARCHAR && DB_VALUE_DOMAIN_TYPE (k) != DB_TYPE_CHAR)
+	    {
+	      return eb_fallback (plan, "a string filter constant of another type");
+	    }
+	  if (k->data.ch.info.is_max_string)
+	    {
+	      /* CBRD-28249: the upper bound of a pattern without a fixed prefix (db_value_domain_max ()): greater than
+	       * every string, as mr_cmpval_string () takes it -- "<" and "<=" hold for every non-NULL row, ">" and ">="
+	       * for none */
+	      if (leaf->like || (leaf->rel_op != R_LT && leaf->rel_op != R_LE && leaf->rel_op != R_GT
+				 && leaf->rel_op != R_GE))
+		{
+		  return eb_fallback (plan, "a maximum string compared other than by order");
+		}
+	      leaf->k_all = (leaf->rel_op == R_LT || leaf->rel_op == R_LE) ? EB_ALL_TRUE : EB_ALL_FALSE;
+	      continue;
+	    }
+	  /* the execution's one value, as the column reads it: a literal or a host variable the build checked
+	   * (eb_add_str_leaf ()), a value a program cell holds checked here */
+	  if (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation)
+	    {
+	      return eb_fallback (plan, "a string filter constant of another collation");
+	    }
 	  leaf->k_str = db_get_string (k);
 	  leaf->k_len = db_get_string_size (k);
 	  leaf->ti = eb_str_ti (leaf, k);
@@ -4216,6 +4290,11 @@ eb_layout_rows (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
       if (recdes->data == NULL || recdes->length < batch->rows[r].hdr_size)
 	{
 	  return eb_fallback (plan, "a record of another representation");
+	}
+      /* an out-of-row value's variable-area bytes are its OOS reference, not the value */
+      if (OR_RECORD_HAS_OOS (recdes->data))
+	{
+	  return eb_fallback (plan, "a record with out-of-row values");
 	}
       repid = OR_GET_MVCC_REPID (recdes->data);
       while (ix < plan->n_reprs && plan->repids[ix] != repid)
@@ -4477,7 +4556,8 @@ eb_raw_kid_or (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 }
 
 /* a leaf comparing two columns of the row, as the fast kernel compares two values of their one type
- * (EXPR_PRED_CMP_LEAF in expr_compile.c: the operator itself on the two values); a NULL on either side is UNKNOWN */
+ * (expr_compile.c: the operator itself on two integers, EXPR_PRED_DOUBLE_LEAF on two doubles); a NULL on either side
+ * is UNKNOWN */
 static int
 eb_raw_kid_cols (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 {
@@ -4530,27 +4610,27 @@ eb_raw_kid_cols (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * lea
 	}
       else
 	{
-	  /* the operator on the two doubles, not a three-way order: a NaN on either side is neither equal nor ordered,
-	   * so only "<>" holds, as for the fast kernel */
+	  /* the two doubles in the order of their type, as the compiled leaf and the fast kernel compare them: a NaN
+	   * equals a NaN and is above every other value (expr_double_eq (), expr_double_lt ()) */
 	  switch (leaf->rel_op)
 	    {
 	    case R_EQ:
-	      keep = (ad == bd);
+	      keep = expr_double_eq (ad, bd);
 	      break;
 	    case R_NE:
-	      keep = (ad != bd);
+	      keep = !expr_double_eq (ad, bd);
 	      break;
 	    case R_LT:
-	      keep = (ad < bd);
+	      keep = expr_double_lt (ad, bd);
 	      break;
 	    case R_LE:
-	      keep = (ad <= bd);
+	      keep = !expr_double_lt (bd, ad);
 	      break;
 	    case R_GT:
-	      keep = (ad > bd);
+	      keep = expr_double_lt (bd, ad);
 	      break;
 	    default:
-	      keep = (ad >= bd);
+	      keep = !expr_double_lt (ad, bd);
 	      break;
 	    }
 	}
@@ -4602,6 +4682,9 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
   if (leaf->etype != EB_NUM && leaf->etype != EB_I64)
     {
       const double k = leaf->k.d;
+      /* a NaN value is above a constant that is not a NaN, so it fails "<" and "<=" and passes their negations: the
+       * order of the type is then one operator, with no branch on a row's compare */
+      const bool k_is_nan = isnan (k);
 
       for (j = 0; j < n_in; j++)
 	{
@@ -4635,27 +4718,55 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 	    {
 	      ad = ((const double *) v->data)[r];
 	    }
-	  /* a NaN is unequal to everything, so the operator's own comparison decides it */
-	  switch (leaf->rel_op)
+	  if (!k_is_nan)
 	    {
-	    case R_EQ:
-	      keep = (ad == k);
-	      break;
-	    case R_NE:
-	      keep = (ad != k);
-	      break;
-	    case R_LT:
-	      keep = (ad < k);
-	      break;
-	    case R_LE:
-	      keep = (ad <= k);
-	      break;
-	    case R_GT:
-	      keep = (ad > k);
-	      break;
-	    default:
-	      keep = (ad >= k);
-	      break;
+	      switch (leaf->rel_op)
+		{
+		case R_EQ:
+		  keep = (ad == k);
+		  break;
+		case R_NE:
+		  keep = (ad != k);
+		  break;
+		case R_LT:
+		  keep = (ad < k);
+		  break;
+		case R_LE:
+		  keep = (ad <= k);
+		  break;
+		case R_GT:
+		  keep = !(ad <= k);
+		  break;
+		default:
+		  keep = !(ad < k);
+		  break;
+		}
+	    }
+	  else
+	    {
+	      /* in the order of the type: a NaN equals a NaN and is above every other value (expr_double_eq (),
+	       * expr_double_lt ()) */
+	      switch (leaf->rel_op)
+		{
+		case R_EQ:
+		  keep = expr_double_eq (ad, k);
+		  break;
+		case R_NE:
+		  keep = !expr_double_eq (ad, k);
+		  break;
+		case R_LT:
+		  keep = expr_double_lt (ad, k);
+		  break;
+		case R_LE:
+		  keep = !expr_double_lt (k, ad);
+		  break;
+		case R_GT:
+		  keep = expr_double_lt (k, ad);
+		  break;
+		default:
+		  keep = !expr_double_lt (ad, k);
+		  break;
+		}
 	    }
 	  sel[n] = r;
 	  n += keep;
@@ -5060,7 +5171,7 @@ eb_share_snapshot (EXPR_BATCH_PLAN * plan, int kid, int r, DB_LOGICAL ev)
 	      int prec, scale;
 	      bool is_float;
 
-	      db_get_numeric_precision_and_scale (src, &prec, &scale, &is_float);
+	      db_get_numeric_precision_and_scale (src, &prec, &scale, NULL, &is_float);
 	      v->precs[r] = (unsigned char) (is_float ? (EB_PREC_FLOAT | prec) : prec);
 	    }
 	    break;
@@ -5461,11 +5572,12 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
 	  return rc;
 	}
     }
-  /* the leaves' constants are literals, host variables and the filter's prologue: fixed for the scan, so the IN
-   * lists, their sort and the string matchers are set up at its first chunk only */
+  /* the leaves' constants are literals, host variables, the filter's prologue and the steps the row loop computes
+   * once per execution (computed here first -- CBRD-28249): fixed for the scan, so the IN lists, their sort and the
+   * string matchers are set up at its first chunk only */
   if (!plan->consts_loaded)
     {
-      rc = eb_load_leaf_constants (plan);
+      rc = eb_load_leaf_constants (plan, thread_p, vd);
       plan->consts_loaded = true;
       if (rc != NO_ERROR)
 	{
@@ -5510,8 +5622,23 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
 int
 expr_batch_run (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, struct val_descr *vd)
 {
+  int err_before = er_errid_if_has_error ();
   int rc = eb_run_chunk (plan, batch, thread_p, vd);
 
+  if (rc == EXPR_BATCH_FALLBACK && err_before == NO_ERROR && er_errid_if_has_error () != NO_ERROR)
+    {
+      /* The row path evaluates a chunk handed back to it again from its first row, and raises an error the chunk met
+       * on a row (a filter term's, eb_filter (); a string that does not decompress) when it gets to that row.  It may
+       * stop before -- a LIMIT, an EXISTS that has its row -- and the query would succeed with the error still set,
+       * which a later step of the query asserts on (CBRD-28049): the chunk's error is cleared.  An error set before
+       * the chunk is not the chunk's and stays (a warning is not one: NUMERIC arithmetic sets ER_IT_DATA_OVERFLOW as
+       * a warning, and an error the chunk raised replaced it); an interrupt is not about the rows and goes up. */
+      if (er_errid () == ER_INTERRUPTED)
+	{
+	  return ER_INTERRUPTED;
+	}
+      er_clear ();
+    }
   if (batch->page_watcher != NULL && batch->page_watcher->page_was_unfixed)
     {
       /* The rows point into the page the watcher holds.  An ordered fix on this thread let the page go and fixed
@@ -5601,8 +5728,9 @@ eb_pack_dbv (const EXPR_BATCH_PLAN * plan, const EB_VEC * vec, int r, DB_VALUE *
 		buf[i] = (unsigned char) (c & 0xFF);
 		c >>= 8;
 	      }
-	    db_make_numeric (out, buf, precision & ~EB_PREC_FLOAT, scale, DB_NUMERIC_BUF_SIZE, num->is_negative,
-			     is_float);
+	    precision &= ~EB_PREC_FLOAT;
+	    db_make_numeric (out, buf, precision, scale, DB_NUMERIC_BUF_SIZE, num->is_negative,
+			     is_float ? precision : numeric_get_precision_digits (buf), is_float);
 	  }
 	else
 	  {
@@ -6122,7 +6250,7 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
   int idx_incache = -1;
   bool rejected = false;
   bool ok = true;
-  int err_before = er_errid ();
+  int err_before = er_errid_if_has_error ();
   int i;
 
   if (plan == NULL || plan->n_reprs == 0 || repid == NULL_REPRID)
@@ -6240,9 +6368,10 @@ done:
     {
       plan->rejected[plan->n_rejected++] = repid;
     }
-  if (!ok && err_before == NO_ERROR)
+  if (!ok && err_before == NO_ERROR && er_errid_if_has_error () != NO_ERROR)
     {
-      /* heap_classrepr_get () or an allocation set one: not learning is not a fault (the header's promise) */
+      /* heap_classrepr_get () or an allocation set one: not learning is not a fault (the header's promise).  An error
+       * set before the call stays, and a warning left before is not one (CBRD-28049, as expr_batch_run ()) */
       er_clear ();
     }
   return ok ? NO_ERROR : ER_FAILED;

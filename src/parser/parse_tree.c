@@ -1197,6 +1197,7 @@ parser_create_parser (void)
   srand48_r (t.tv_usec, &rand_buf);
   lrand48_r (&rand_buf, &parser->lrand);
   drand48_r (&rand_buf, &parser->drand);
+  parser->rand_execution = parser->rand_executions = PT_RAND_OUTSIDE_EXECUTION;
   parser->uuidv7_last_ms = 0;
   parser->uuidv7_seq = 0;
   db_make_null (&parser->sys_datetime);
@@ -1294,9 +1295,9 @@ parser_free_parser (PARSER_CONTEXT * parser)
       free_and_init (parser->host_var_bind_domains);
     }
 
-  if (parser->static_sql_host_var_end)
+  if (parser->static_sql_host_vars)
     {
-      free_and_init (parser->static_sql_host_var_end);
+      free_and_init (parser->static_sql_host_vars);
     }
 
   /* INTO labels of a static SQL which have not been taken by the caller (e.g. on a compile error) */

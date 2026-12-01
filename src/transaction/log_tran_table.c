@@ -66,6 +66,7 @@
 #include "tz_support.h"
 #include "db_date.h"
 #include "dbtype.h"
+#include "authenticate_password.hpp"
 #if defined (SERVER_MODE)
 #include "server_support.h"
 #endif // SERVER_MODE
@@ -786,6 +787,30 @@ logtb_am_i_dba_client (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * logtb_am_i_dba_group_client () - is the caller DBA, or a member of the DBA
+ *   group, according to the catalog?
+ *
+ * Replaces the flag kill_or_interrupt took from the client.
+ */
+static bool
+logtb_am_i_dba_group_client (THREAD_ENTRY * thread_p)
+{
+  char password[AU_MAX_PASSWORD_BUF + 4];
+  bool is_dba_group = false, found;
+
+  if (logtb_am_i_dba_client (thread_p))
+    {
+      return true;
+    }
+
+  found = cdc_get_user_info (thread_p, logtb_find_current_client_name (thread_p), password, sizeof (password),
+			     &is_dba_group);
+  memset (password, 0, sizeof (password));	/* only the group answer is needed */
+
+  return found && is_dba_group;
+}
+
+/*
  * logtb_assign_tran_index - assign a transaction index for a sequence of
  *                        transactions (thread of execution.. a client)
  *
@@ -1287,6 +1312,8 @@ logtb_free_tran_index (THREAD_ENTRY * thread_p, int tran_index)
 
   if (tran_index != LOG_SYSTEM_TRAN_INDEX)
     {
+      lock_group_clear (tran_index);
+
       TR_TABLE_CS_ENTER (thread_p);
       tdes->trid = NULL_TRANID;
       tdes->client_id = -1;
@@ -1545,6 +1572,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   DB_VALUE *dbval;
   HL_HEAPID save_heap_id;
 
+  /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
   tdes->state = TRAN_ACTIVE;
   LSA_SET_NULL (&tdes->head_lsa);
@@ -1613,6 +1641,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->fl_mark_repl_recidx = -1;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
+  tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->query_timeout = 0;
   tdes->last_query_deadline = 0;
@@ -1621,6 +1651,9 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   XASL_ID_SET_NULL (&tdes->xasl_id);
   tdes->waiting_for_res = NULL;
   tdes->tran_abort_reason = TRAN_NORMAL;
+#if defined (SERVER_MODE)
+  tdes->abort_deferred.store (false, std::memory_order_release);
+#endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->suppress_replication = 0;
   tdes->m_log_postpone_cache.reset ();
@@ -1702,6 +1735,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->repl_records = NULL;
   LSA_SET_NULL (&tdes->repl_insert_lsa);
   LSA_SET_NULL (&tdes->repl_update_lsa);
+  tdes->oos_insert_lsa_queue.clear ();
+  tdes->oos_suppress_insert_lsa_queueing = false;
   tdes->first_save_entry = NULL;
   tdes->suppress_replication = 0;
   tdes->lob_locator_root.init ();
@@ -1713,6 +1748,9 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->waiting_for_res = NULL;
   tdes->disable_modifications = db_Disable_modifications;
   tdes->tran_abort_reason = TRAN_NORMAL;
+#if defined (SERVER_MODE)
+  tdes->abort_deferred.store (false, std::memory_order_release);
+#endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->ddl_sql_user_text = NULL;
 
@@ -1751,6 +1789,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   LSA_SET_NULL (&tdes->rcv.atomic_sysop_start_lsa);
   LSA_SET_NULL (&tdes->rcv.analysis_last_aborted_sysop_lsa);
   LSA_SET_NULL (&tdes->rcv.analysis_last_aborted_sysop_start_lsa);
+
 }
 
 /*
@@ -3256,6 +3295,39 @@ logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int tran_index,
 
 
 /*
+ * logtb_is_abort_deferred () - whether the transaction's abort is left to the request that ends it
+ *				 (lock_group_defer_abort (), tran_defer_abort_to_pl_caller ())
+ */
+bool
+logtb_is_abort_deferred (int tran_index)
+{
+#if defined (SERVER_MODE)
+  LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
+
+  return tdes != NULL && tdes->abort_deferred.load (std::memory_order_acquire);
+#else /* SERVER_MODE */
+  return false;
+#endif /* SERVER_MODE */
+}
+
+/*
+ * logtb_fail_if_abort_deferred () - fail a statement whose transaction's abort is left to a request that ends it
+ *   return: ER_LK_UNILATERALLY_ABORTED (set) or NO_ERROR
+ */
+int
+logtb_fail_if_abort_deferred (int tran_index)
+{
+#if defined (SERVER_MODE)
+  if (logtb_is_abort_deferred (tran_index))
+    {
+      lock_set_error_for_aborted (tran_index);
+      return ER_LK_UNILATERALLY_ABORTED;
+    }
+#endif /* SERVER_MODE */
+  return NO_ERROR;
+}
+
+/*
  * logtb_is_active - is transaction active ?
  *
  * return:
@@ -4177,8 +4249,8 @@ logtb_find_current_mvccid (THREAD_ENTRY * thread_p)
  * Note: shared by the acquire-at-assignment choke points and logtb_ensure_mvccid_self_lock; takes the MVCCID
  *	 explicitly so the choke points do not recurse through logtb_get_current_mvccid. Idempotent via the
  *	 self_locked_mvccid hint. A fresh MVCCID is unknown to any other transaction, so the X never waits.
- *	 A no-op during boot/recovery and for non-worker (system/vacuum) transactions -- the guard is here so
- *	 both entry points inherit it.
+ *	 A no-op during boot/recovery, for non-worker (system/vacuum) transactions and for load workers -- the
+ *	 guard is here so both entry points inherit it.
  */
 static int
 logtb_acquire_mvccid_self_lock (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_info, MVCCID mvccid)
@@ -4191,6 +4263,18 @@ logtb_acquire_mvccid_self_lock (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_i
   if (curr_mvcc_info->self_locked_mvccid == mvccid)
     {
       /* already self-locked in this (sub-)transaction */
+      return NO_ERROR;
+    }
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  if (thread_p->type == TT_LOADDB)
+    {
+      /* Load workers rely on the session transaction's BU_LOCK, and bulk records do not expose an INSID. No waiter
+       * can address the worker's MVCCID, so a transaction self-lock is not needed. */
       return NO_ERROR;
     }
 
@@ -4360,36 +4444,45 @@ logtb_is_active_other_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid)
 }
 
 /*
- * logtb_has_active_savepoint () - Is a savepoint declared, so a partial rollback can reach back to here?
+ * logtb_wait_for_tran_end () - Block until the transaction a stamp named ends, or until what the caller saw may be
+ *				gone
  *
- * return: true if this transaction has declared a savepoint
- *
- *   thread_p(in): thread entry
- */
-bool
-logtb_has_active_savepoint (THREAD_ENTRY * thread_p)
-{
-  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-
-  return tdes != NULL && !LSA_ISNULL (&tdes->savept_lsa);
-}
-
-/*
- * logtb_wait_for_tran_end () - Block until the transaction working under mvccid ends
- *
- * return	 : NO_ERROR once that transaction has ended.  An error if the lock failed, or if the lock was granted
- *		   while that transaction is still active -- waiting again cannot help.
+ * return	 : NO_ERROR once that transaction has ended, or when the caller is to read the stamp again
+ *		   (lock_wait_transaction_mvccid ()). An error if the lock failed, or if it was granted while that
+ *		   transaction is still active -- waiting again cannot help.
  * thread_p (in) : Thread entry.
- * mvccid (in)	 : MVCCID of the in-progress transaction to wait out.
+ * seen (in)	 : the in-progress transaction to wait out (seen->owner), the wake generation read with its stamp, and
+ *		   the row the stamp was on, for the lock wait diagnostics.
  *
  * Note: call with no page latch held.
  */
 int
-logtb_wait_for_tran_end (THREAD_ENTRY * thread_p, MVCCID mvccid)
+logtb_wait_for_tran_end (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * seen)
+{
+  return logtb_wait_for_tran_end_on_row (thread_p, seen, NULL);
+}
+
+/*
+ * logtb_wait_for_tran_end_on_row () - logtb_wait_for_tran_end () for a caller that holds a row X while it waits; the
+ *				       owner may be handed the row (held->lost when it is not had back)
+ */
+int
+logtb_wait_for_tran_end_on_row (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * seen, LK_HELD_ROW * held)
 {
   int error_code;
+  int granted;
 
-  if (lock_transaction_mvccid (thread_p, mvccid, S_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  granted = lock_wait_transaction_mvccid (thread_p, seen, held);
+  if (granted == LK_NOTGRANTED_DUE_RECHECK)
+    {
+      return NO_ERROR;
+    }
+  if (granted != LK_GRANTED)
     {
       error_code = er_errid ();
       if (error_code == NO_ERROR)
@@ -4399,9 +4492,9 @@ logtb_wait_for_tran_end (THREAD_ENTRY * thread_p, MVCCID mvccid)
 	}
       return error_code;
     }
-  lock_unlock_transaction_mvccid (thread_p, mvccid, S_LOCK);
+  lock_unlock_transaction_mvccid (thread_p, seen->owner, S_LOCK);
 
-  if (log_Gl.mvcc_table.is_active (mvccid))
+  if (log_Gl.mvcc_table.is_active (seen->owner))
     {
       /* Invariant breach: no-op grant while that transaction is still active. */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CANNOT_GET_LOCK, 0);
@@ -4450,6 +4543,62 @@ logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
 
   return &tdes->mvccinfo.snapshot;
 
+}
+
+/*
+ * logtb_get_catalog_read_snapshot () - build into local a snapshot for one catalog read request
+ *
+ * Whatever the isolation level, the transaction snapshot is neither built nor changed, so reading the catalog does
+ * not fix the point in time a transaction's queries see. It holds vacuum back from the versions it may read until
+ * logtb_release_catalog_read_snapshot ().
+ *
+ * return: local, or NULL for a system transaction
+ *
+ *   thread_p(in): thread entry
+ *   local(out): snapshot owned by the caller for the duration of the request
+ *   holds_vacuum(out): set when local registered the transaction's lowest visible MVCCID; the caller then calls
+ *			logtb_release_catalog_read_snapshot ()
+ */
+MVCC_SNAPSHOT *
+logtb_get_catalog_read_snapshot (THREAD_ENTRY * thread_p, MVCC_SNAPSHOT * local, bool * holds_vacuum)
+{
+  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+
+  *holds_vacuum = false;
+  if (!tdes->is_active_worker_transaction ())
+    {
+      return NULL;
+    }
+
+  /* no parallel worker reads the catalog this way, so the main thread's snapshot mutex is not needed */
+  assert (thread_p->m_px_orig_thread_entry == NULL);
+
+  *holds_vacuum = log_Gl.mvcc_table.build_snapshot (tdes->tran_index, *local, false);
+  return local;
+}
+
+/*
+ * logtb_release_catalog_read_snapshot () - stop holding vacuum back for a catalog read snapshot no longer used, so
+ *					    that a transaction which only compiles does not hold it back until it ends
+ *
+ * Call it on the thread that built local. In between, the transaction starts no other catalog read and does not
+ * build and then drop its own snapshot.
+ *
+ *   thread_p(in): thread entry
+ *   local(in): a snapshot logtb_get_catalog_read_snapshot () built with holds_vacuum set
+ */
+void
+logtb_release_catalog_read_snapshot (THREAD_ENTRY * thread_p, const MVCC_SNAPSHOT * local)
+{
+  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+
+  assert (thread_p->m_px_orig_thread_entry == NULL);
+
+  /* a transaction snapshot built in the meantime relies on the same registration */
+  if (!tdes->mvccinfo.snapshot.valid)
+    {
+      log_Gl.mvcc_table.reset_transaction_lowest_active (tdes->tran_index, *local);
+    }
 }
 
 /*
@@ -6155,7 +6304,7 @@ logtb_check_kill_tran_auth (THREAD_ENTRY * thread_p, int tran_id, bool * has_aut
 
   *has_authorization = false;
 
-  if (logtb_am_i_dba_client (thread_p) == true)
+  if (logtb_am_i_dba_group_client (thread_p) == true)
     {
       *has_authorization = true;
       return NO_ERROR;
@@ -6272,11 +6421,10 @@ xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill
  *   return:
  *   thread_p(in):
  *   tran_index(in):
- *   is_dba_group_member(in):
  *   kill_query_only(in):
  */
 int
-xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool is_dba_group_member, bool interrupt_only)
+xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool interrupt_only)
 {
 #if defined (SERVER_MODE)
   LOG_TDES *tdes;
@@ -6294,19 +6442,17 @@ xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool is_
       return ER_KILL_TR_NOT_ALLOWED;
     }
 
-  if (!is_dba_group_member)
+  /* always checked on the server, never skipped on the client's word */
+  error = logtb_check_kill_tran_auth (thread_p, tran_index, &has_authorization);
+  if (error != NO_ERROR)
     {
-      error = logtb_check_kill_tran_auth (thread_p, tran_index, &has_authorization);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
+      return error;
+    }
 
-      if (has_authorization == false)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_KILL_TR_NOT_ALLOWED, 1, tran_index);
-	  return ER_KILL_TR_NOT_ALLOWED;
-	}
+  if (has_authorization == false)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_KILL_TR_NOT_ALLOWED, 1, tran_index);
+      return ER_KILL_TR_NOT_ALLOWED;
     }
 
   kill_type = interrupt_only ? KILLSTMT_QUERY : KILLSTMT_TRAN;
