@@ -4334,7 +4334,9 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
 
   parser_walk_tree (prepared_session->parser, prepared_stmt, do_process_prepare_subquery_pre, &prepare_info, NULL,
 		    NULL);
-  if ((err = er_errid ()) != NO_ERROR)
+  /* a warning left by the compilation is not a failure of the walk: e.g. name resolution leaves ER_OBJ_NO_COMPONENTS
+   * for a class without subclasses (ALL class), and a statement folded to false does not go on to clear it */
+  if ((err = er_errid_if_has_error ()) != NO_ERROR)
     {
       goto cleanup;
     }
@@ -5085,6 +5087,20 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
   int err;
   unsigned int save_recompile = statement->flag.recompile;
   int save_level;
+  DB_CLASS_MODIFICATION_STATUS cls_status;
+
+  /* a FK join elimination of the kept tree holds only while the removed PK tables keep their schema */
+  cls_status = pt_has_modified_fk_reduced_class (parser, statement);
+  if (cls_status == DB_CLASS_MODIFIED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  else if (cls_status == DB_CLASS_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
 
   if (statement->xasl_id != NULL)
     {

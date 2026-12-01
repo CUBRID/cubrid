@@ -598,8 +598,8 @@ sm_define_view_partition_spec (void)
 	  "[p].[pvalues] AS [partition_values], "
           "CASE [p].[class_partition_type] WHEN 2 THEN 'PARTITION CLASS' ELSE NULL END AS [class_partition_type], "
 	  "[p].[comment] AS [comment], "
-	  "[s].[created_time] AS [created_time], "
-	  "[s].[updated_time] AS [updated_time] "
+	  "[c].[created_time] AS [created_time], "
+	  "[c].[updated_time] AS [updated_time] "
 	"FROM "
 	  /* CT_PARTITION_NAME */
 	  "[%s] AS [p], "

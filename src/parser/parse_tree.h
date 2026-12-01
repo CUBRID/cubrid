@@ -1686,7 +1686,10 @@ typedef enum
   PT_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x80000,	/* a DML target left to the force-phase reevaluation; locked
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
-  PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000	/* the spec's index scan reads its heap rows through a bitmap */
+  PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000	/* the dblink rewrite found the name the statement gave the spec not to be a
+					 * synonym, and the class prefetches of the compilation do not ask again;
+					 * unset: not checked, or a synonym */
 } PT_SPEC_FLAG;
 
 typedef enum
@@ -2818,6 +2821,7 @@ struct pt_name_info
   const char *resolved;		/* the string of the resolved name */
   DB_OBJECT *db_object;		/* the object, if this is a class or instance */
   int db_object_chn;
+  int chn_schema_undo_epoch;	/* tran_get_schema_undo_epoch () when db_object_chn was recorded */
   DB_OBJECT *virt_object;	/* the top level view this this class is being viewed through. */
   SM_PARTITION *partition;	/* partition info reference */
   PT_NODE *path_correlation;	/* as in a.b.c [path_correlation].d.e.f */
@@ -2983,6 +2987,7 @@ struct pt_select_info
   PT_NODE *use_merge;		/* PT_NAME (list) */
   PT_NODE *no_use_hash;		/* PT_NAME (list) */
   PT_NODE *use_hash;		/* PT_NAME (list) */
+  PT_NODE *fk_reduced_classes;	/* PT_NAME (list), classes of the PK tables removed by the FK join elimination */
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_NODE *jdbc_life_time;	/* jdbc cache life time */
   struct qo_summary *qo_summary;
@@ -3024,6 +3029,9 @@ struct pt_select_info
 							 * that join only (CBRD-28089) */
 #define PT_SELECT_INFO_HQ_ITERATION       0x080000	/* being planned as the scan a hierarchical query runs once a
 							 * parent row */
+#define PT_SELECT_INFO_GBY_ORDER_FREE     0x100000	/* the order of the GROUP BY's groups cannot reach the
+							 * result: the query of a set predicate (IN, EXISTS, ...)
+							 * (CBRD-28181) */
 
 #define PT_SELECT_INFO_IS_FLAGED(s, f)  \
           ((s)->info.query.q.select.flag & (f))
