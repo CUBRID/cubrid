@@ -248,9 +248,13 @@ extern int hjoin_probe_bind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * c
 extern void hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, XASL_NODE * orig_root,
 					     bool has_error);
 
-/* Streaming probe next() state machine */
+/* Streaming probe next() state machine: the entry of a stage, and its row path */
 extern SCAN_CODE qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, struct xasl_state *xasl_state,
 					   QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
+extern SCAN_CODE hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, struct xasl_state *xasl_state,
+				       QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
+extern bool hjoin_probe_passes_batch (const XASL_NODE * probe_xasl);
+extern bool hjoin_probe_follows_plain_scans (const XASL_NODE * probe_xasl);
 
 /* Adaptive serial-to-parallel probe exchange queue (CBRD-28345) */
 extern int hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,

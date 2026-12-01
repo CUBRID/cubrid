@@ -3558,9 +3558,77 @@ done:
   return ret;
 }
 
+/*
+ * hjoin_probe_follows_plain_scans () - is every scan before a probe stage one that the scan block iterator drives?
+ *   return: false when a semi or anti inner, a partitioned scan or a class hierarchy comes between the first scan
+ *	     and the stage: the scans after it are then driven per outer row for more than the stage
+ */
+bool
+hjoin_probe_follows_plain_scans (const XASL_NODE * probe_xasl)
+{
+  HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (probe_xasl->spec_list).probe_state;
+  const XASL_NODE *x;
+
+  if (ps == NULL || ps->root_xasl == NULL)
+    {
+      return false;
+    }
+  for (x = ps->root_xasl->scan_ptr; x != NULL && x != probe_xasl; x = x->scan_ptr)
+    {
+      if (x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
+	{
+	  continue;
+	}
+      if (XASL_IS_NL_SEMI_OR_ANTI (x) || x->spec_list == NULL || x->spec_list->next != NULL
+	  || x->spec_list->parts != NULL)
+	{
+	  return false;
+	}
+    }
+  return (x == probe_xasl);
+}
+
+/*
+ * hjoin_probe_passes_batch () - may the scans after a probe stage hold rows while the scans before it move on?
+ *   return: false when the rows of the scans before the stage may go to the workers of a probe exchange
+ */
+bool
+hjoin_probe_passes_batch (const XASL_NODE * probe_xasl)
+{
+#if defined (SERVER_MODE)
+  HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (probe_xasl->spec_list).probe_state;
+
+  if (ps == NULL || ps->root_xasl == NULL || ps->root_xasl->px_exchange != NULL)
+    {
+      return false;
+    }
+#endif
+  return hjoin_probe_follows_plain_scans (probe_xasl);
+}
+
+/*
+ * hjoin_probe_rebind_keys () - the scans after the stage returned and the walk of the bucket goes on
+ *   return: NO_ERROR, or ER_FAILED
+ *
+ * Note: rows held below while the scans before the stage moved on were joined through it: the value lists of
+ *	 those scans were written, and the probe keys share their values.
+ */
+static inline int
+hjoin_probe_rebind_keys (THREAD_ENTRY * thread_p, const XASL_NODE * xasl, const HASH_PROBE_SPEC_TYPE * spec,
+			 HJOIN_PROBE_STATE * ps, VAL_DESCR * vd)
+{
+  UINT32 h32 = 0;
+
+  if (ps->curr_entry == NULL || !qexec_nl_batch_holds_across (xasl))
+    {
+      return NO_ERROR;
+    }
+  return (hjoin_probe_eval_keys (thread_p, spec, ps, vd, &h32) > 0) ? NO_ERROR : ER_FAILED;
+}
+
 SCAN_CODE
-qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-			  QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void)
+hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+		      QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void)
 {
   HJOIN_SCAN_FNC_PTR next_scan_fnc = (HJOIN_SCAN_FNC_PTR) next_scan_fnc_void;
   HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (xasl->spec_list);
@@ -3582,6 +3650,11 @@ qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       if (ps->state == HJOIN_PROBE_DONE)
 	{
 	  return S_END;
+	}
+      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd) != NO_ERROR)
+	{
+	  ps->state = HJOIN_PROBE_DONE;
+	  return S_ERROR;
 	}
     }
 
@@ -3740,6 +3813,11 @@ qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       if (xs != S_END)
 	{
 	  return xs;
+	}
+      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd) != NO_ERROR)
+	{
+	  ps->state = HJOIN_PROBE_DONE;
+	  return S_ERROR;
 	}
     }
 
@@ -5887,6 +5965,9 @@ qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
 	}
     }
   fvec[depth] = NULL;
+
+  /* Phase 2 drives the scans after a stage itself: no batch stays open across the rows of a stage */
+  qexec_nl_batch_free_chain (thread_p, root_xasl);
 
   /* Reopen any downstream non-TARGET_HASH_PROBE scans (e.g. mixed HJ -> NL chain) for Phase 2. */
   int err = NO_ERROR;

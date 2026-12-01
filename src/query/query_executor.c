@@ -13656,6 +13656,8 @@ qexec_gby_skip_is_stopped (const xasl_node * xasl)
 #define QEXEC_NL_ROW_PATH_ROWS_LEFT(state) (((state) - QEXEC_NL_ROW_PATH_RUN_END) >> 1)
 #define QEXEC_NL_ROW_PATH_MAX_ROWS ((INT_MAX - 3) / 2)	/* of a scan that never holds a row */
 
+#define QEXEC_IS_HASH_PROBE_STEP(x) ((x)->spec_list != NULL && (x)->spec_list->type == TARGET_HASH_PROBE)
+
 typedef struct qexec_nl_batch_row QEXEC_NL_BATCH_ROW;
 struct qexec_nl_batch_row
 {
@@ -13796,6 +13798,37 @@ static int qexec_sq_batch_end (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq);
 static void qexec_sq_batch_free (THREAD_ENTRY * thread_p, QEXEC_SQ_BATCH * sq);
 
 /*
+ * qexec_nl_batch_follows_probes_only () - is a step marked as driven per outer row for nothing but the hash probe
+ *					    stages before it?
+ *   return: true when it is, and has one spec and no partition: it is rewound for an outer row as any inner is
+ *   outer(in): the scan whose rows reach the step
+ *   inner(in): the step, with XASL_NL_FOLLOWING_JOIN
+ */
+static bool
+qexec_nl_batch_follows_probes_only (XASL_NODE * outer, XASL_NODE * inner)
+{
+  XASL_NODE *up;
+
+  if (inner->spec_list == NULL || inner->spec_list->next != NULL || inner->spec_list->parts != NULL)
+    {
+      return false;
+    }
+  for (up = outer; up != NULL; up = (up->nl_batch != NULL) ? up->nl_batch->outer : NULL)
+    {
+      if (QEXEC_IS_HASH_PROBE_STEP (up))
+	{
+	  return hjoin_probe_follows_plain_scans (up);
+	}
+      if (!XASL_IS_FLAGED (up, XASL_NL_FOLLOWING_JOIN) || XASL_IS_NL_SEMI_OR_ANTI (up) || up->spec_list == NULL
+	  || up->spec_list->next != NULL || up->spec_list->parts != NULL)
+	{
+	  return false;
+	}
+    }
+  return false;
+}
+
+/*
  * qexec_nl_batch_arm () - decide once whether the inner scan of a join step batches its outer rows
  *   outer(in): the scan whose rows reach the inner
  *   inner(in/out): gets its batch, on or off
@@ -13825,12 +13858,28 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
   batch->outer = outer;
 
   /* a semi or anti join step is batched as any other; a partitioned one and the steps after it are driven a row at
-   * a time by their partition walk */
-  if (XASL_IS_FLAGED (inner, XASL_NL_FOLLOWING_JOIN) || XASL_IS_FLAGED (inner, XASL_NO_ROW_BATCH) || spec == NULL
-      || (XASL_IS_NL_SEMI_OR_ANTI (inner) && spec->parts != NULL) || spec->type != TARGET_CLASS
-      || spec->access != ACCESS_METHOD_INDEX || qexec_spec_is_for_update (thread_p, spec)
+   * a time by their partition walk, and so are the steps of a chain where a hash probe stage follows one */
+  if (XASL_IS_FLAGED (inner, XASL_NO_ROW_BATCH) || spec == NULL
+      || (XASL_IS_FLAGED (inner, XASL_NL_FOLLOWING_JOIN) && !qexec_nl_batch_follows_probes_only (outer, inner))
+      || (QEXEC_IS_HASH_PROBE_STEP (outer) && !hjoin_probe_follows_plain_scans (outer))
       || outer->val_list == NULL || outer->dptr_list != NULL || outer->bptr_list != NULL || outer->fptr_list != NULL
-      || outer->spec_list == NULL || (outer->spec_list->type != TARGET_CLASS && outer->spec_list->type != TARGET_LIST))
+      || outer->spec_list == NULL
+      || (outer->spec_list->type != TARGET_CLASS && outer->spec_list->type != TARGET_LIST
+	  && outer->spec_list->type != TARGET_HASH_PROBE))
+    {
+      return;
+    }
+  if (spec->type == TARGET_HASH_PROBE)
+    {
+      /* a hash probe step reads no page: it holds no row, and lets the batch of the scan after it stay open across
+       * its rows, unless the rows of the scans before it leave this thread */
+      if (!hjoin_probe_passes_batch (inner))
+	{
+	  return;
+	}
+    }
+  else if ((XASL_IS_NL_SEMI_OR_ANTI (inner) && spec->parts != NULL) || spec->type != TARGET_CLASS
+	   || spec->access != ACCESS_METHOD_INDEX || qexec_spec_is_for_update (thread_p, spec))
     {
       return;
     }
@@ -13873,9 +13922,10 @@ qexec_nl_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * outer, XASL_NODE * inne
   batch->on = true;
   /* what the plan already tells of scan_index_nl_batch_ok (): a covering index, an index skip scan and a list of
    * keys or ranges are never read ahead (the range type of an index skip scan changes as it runs, and is not read) */
-  batch->pass = (spec->next == NULL && spec->indexptr != NULL
-		 && (spec->indexptr->coverage != 0 || spec->indexptr->use_iss != 0
-		     || (spec->indexptr->range_type != R_KEY && spec->indexptr->range_type != R_RANGE)));
+  batch->pass = (spec->type == TARGET_HASH_PROBE
+		 || (spec->next == NULL && spec->indexptr != NULL
+		     && (spec->indexptr->coverage != 0 || spec->indexptr->use_iss != 0
+			 || (spec->indexptr->range_type != R_KEY && spec->indexptr->range_type != R_RANGE))));
 }
 
 /*
@@ -14412,16 +14462,19 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
   int error = NO_ERROR;
   int i;
 
-  scan_ok = (s_id != NULL && scan_index_nl_batch_ok (s_id) && outer->curr_spec != NULL
-	     && (batch->worker_outer || outer->curr_spec->s_id.type == S_HEAP_SCAN
-		 || outer->curr_spec->s_id.type == S_INDX_SCAN || outer->curr_spec->s_id.type == S_LIST_SCAN)
-	     && !outer->curr_spec->s_id.mvcc_select_lock_needed);
+  scan_ok = (s_id != NULL && scan_index_nl_batch_ok (s_id)
+	     && (QEXEC_IS_HASH_PROBE_STEP (outer)
+		 || (outer->curr_spec != NULL
+		     && (batch->worker_outer || outer->curr_spec->s_id.type == S_HEAP_SCAN
+			 || outer->curr_spec->s_id.type == S_INDX_SCAN || outer->curr_spec->s_id.type == S_LIST_SCAN)
+		     && !outer->curr_spec->s_id.mvcc_select_lock_needed)));
   /* a scan above the outer that locks its rows gives the lock of a row back when the scans below it return no row
    * for it: a row held here would be joined after its lock was given back */
   for (up = (outer->nl_batch != NULL) ? outer->nl_batch->outer : NULL; scan_ok && up != NULL;
        up = (up->nl_batch != NULL) ? up->nl_batch->outer : NULL)
     {
-      scan_ok = (up->curr_spec != NULL && !up->curr_spec->s_id.mvcc_select_lock_needed);
+      scan_ok = (QEXEC_IS_HASH_PROBE_STEP (up)
+		 || (up->curr_spec != NULL && !up->curr_spec->s_id.mvcc_select_lock_needed));
     }
   if (!scan_ok && batch->n_rows == 0)
     {
@@ -15356,6 +15409,96 @@ qexec_execute_scan_outer (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 }
 
 /*
+ * qexec_execute_hash_probe () - the entry of a hash probe step
+ *   return: scan code
+ *
+ * Note: the step is the outer of the scan after it as a scan is (qexec_execute_scan_by_batch (),
+ *	 qexec_execute_scan_outer_body ()): it arms that scan's batch, passes on the rows held below when it is told
+ *	 to, and joins the rows that scan holds of its own rows before S_END goes up. It holds no row itself.
+ */
+SCAN_CODE
+qexec_execute_hash_probe (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			  QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void)
+{
+  XASL_SCAN_FNC_PTR next_scan_fnc = (XASL_SCAN_FNC_PTR) next_scan_fnc_void;
+  XASL_NODE *inner = xasl->scan_ptr;
+  QEXEC_NL_BATCH *below;
+  SCAN_CODE sc_scan;
+
+  if (inner == NULL)
+    {
+      return hjoin_probe_next_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
+    }
+  if (inner->nl_batch == NULL)
+    {
+      qexec_nl_batch_arm (thread_p, xasl, inner, false);
+    }
+  below = inner->nl_batch;
+  if (below == NULL || !below->on)
+    {
+      return hjoin_probe_next_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
+    }
+
+  if (below->drain)
+    {
+      /* rows held below are being passed on */
+      sc_scan = (*next_scan_fnc) (thread_p, inner, xasl_state, ignore, next_scan_fnc + 1);
+      if (sc_scan != S_SUCCESS)
+	{
+	  below->drain = false;
+	  below->flush = false;
+	}
+      if (sc_scan == S_END && below->ahead_error != NULL)
+	{
+	  qexec_nl_batch_raise_error (below);
+	  return S_ERROR;
+	}
+      return sc_scan;
+    }
+  if (below->outer_ended)
+    {
+      /* the rows of this outer row ended before: only the rows the following scan held are still coming */
+      sc_scan = (*next_scan_fnc) (thread_p, inner, xasl_state, ignore, next_scan_fnc + 1);
+      if (sc_scan == S_END)
+	{
+	  xasl->next_scan_on = false;
+	  below->outer_ended = false;
+	}
+      return sc_scan;
+    }
+
+  sc_scan = hjoin_probe_next_row (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
+  return qexec_execute_scan_outer_end (thread_p, xasl, xasl_state, ignore, next_scan_fnc, below, sc_scan);
+}
+
+/*
+ * qexec_nl_batch_holds_across () - may rows be held below a step while the scans before it move on?
+ *   return: true when the batch of the scan after the step stays open across the step's outer rows: joining the
+ *	     held rows writes the value lists of the scans before the step
+ *   xasl(in): a hash probe step
+ */
+bool
+qexec_nl_batch_holds_across (const xasl_node * xasl)
+{
+  return (xasl->nl_batch != NULL && xasl->nl_batch->on);
+}
+
+/*
+ * qexec_nl_batch_free_chain () - the scans after the first one decide their batches again
+ *   xasl(in/out): the block; no row is held
+ */
+void
+qexec_nl_batch_free_chain (THREAD_ENTRY * thread_p, xasl_node * xasl)
+{
+  XASL_NODE *x;
+
+  for (x = xasl->scan_ptr; x != NULL; x = x->scan_ptr)
+    {
+      qexec_nl_batch_free (thread_p, x);
+    }
+}
+
+/*
  * qexec_execute_scan_by_batch () - qexec_execute_scan () for a scan whose batch has to be looked at
  *   return: scan code
  *   xasl(in)   : XASL Tree pointer
@@ -15855,7 +15998,8 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   sq->b.row_target = QEXEC_NL_BATCH_FIRST_ROWS;
   for (up = xasl; up != NULL; up = (up->nl_batch != NULL) ? up->nl_batch->outer : NULL)
     {
-      if (up->val_list == NULL || sq->b.n_lists == QEXEC_SQ_BATCH_MAX_LISTS)
+      /* the batch of a hash probe step is not always there to lead to the scans before it */
+      if (up->val_list == NULL || sq->b.n_lists == QEXEC_SQ_BATCH_MAX_LISTS || QEXEC_IS_HASH_PROBE_STEP (up))
 	{
 	  free (sq);
 	  return NULL;
