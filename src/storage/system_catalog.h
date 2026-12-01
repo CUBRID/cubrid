@@ -179,6 +179,7 @@ extern DISK_REPR *catalog_get_representation (THREAD_ENTRY * thread_p, OID * cla
 					      CATALOG_ACCESS_INFO * catalog_access_info_p);
 extern CLS_INFO *catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id,
 					 CATALOG_ACCESS_INFO * catalog_access_info_p);
+extern int catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p);
 extern int catalog_get_representation_directory (THREAD_ENTRY * thread_p, OID * class_id, REPR_ID ** reprid_set,
 						 int *repr_cnt);
 extern int catalog_get_last_representation_id (THREAD_ENTRY * thread_p, OID * cls_oid, REPR_ID * repr_id);

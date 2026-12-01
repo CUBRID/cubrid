@@ -4256,6 +4256,87 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
 }
 
 /*
+ * catalog_get_class_info_nowait () - get the class information of a class that no other transaction is changing
+ *   return: error code; *class_info_p is left NULL when there is no value
+ *   class_oid_p(in): class identifier, possibly of a class dropped since the caller read it
+ *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
+ *
+ * Note: never waits for a lock and leaves none behind. There is no value for an object that is not a class, a dropped
+ *	 class, a class another transaction holds in SCH_M, X or BU, and a class whose statistics are being written.
+ */
+int
+catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
+{
+  CATALOG_ACCESS_INFO locked_here = CATALOG_ACCESS_INFO_INITIALIZER;
+  OID class_of_class, dir_oid, dir_class_oid;
+  LOCK dir_class_lock;
+  int lock_result;
+  int error = NO_ERROR;
+
+  *class_info_p = NULL;
+
+  switch (heap_get_class_oid (thread_p, class_oid_p, &class_of_class))
+    {
+    case S_SUCCESS:
+      break;
+    case S_DOESNT_EXIST:
+      er_clear ();
+      return NO_ERROR;
+    default:
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  if (!OID_IS_ROOTOID (&class_of_class))
+    {
+      return NO_ERROR;
+    }
+
+  error = catalog_get_dir_oid_from_cache (thread_p, class_oid_p, &dir_oid);
+  if (error != NO_ERROR || OID_ISNULL (&dir_oid))
+    {
+      goto end;
+    }
+
+  /* the directory's virtual class is one per class, and its IS would otherwise stay until commit */
+  OID_GET_VIRTUAL_CLASS_OF_DIR_OID (class_oid_p, &dir_class_oid);
+  dir_class_lock = lock_get_object_lock (&dir_class_oid, oid_Root_class_oid);
+
+  lock_result = lock_object (thread_p, &dir_oid, &dir_class_oid, S_LOCK, LK_COND_LOCK);
+  if (lock_result == LK_GRANTED)
+    {
+      /* the directory lock keeps out each catalog write, not a DDL between two of its writes or restoring them in
+       * rollback without that lock; such a DDL holds SCH_M */
+      if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, IS_LOCK))
+	{
+	  *class_info_p = catalog_get_class_info (thread_p, class_oid_p, &locked_here);
+	  if (*class_info_p == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
+	}
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_oid, &dir_class_oid, S_LOCK);
+    }
+  else if (lock_result != LK_NOTGRANTED_DUE_TIMEOUT)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+  if (dir_class_lock == NULL_LOCK)
+    {
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_class_oid, oid_Root_class_oid, IS_LOCK);
+    }
+
+end:
+  if (error == ER_HEAP_UNKNOWN_OBJECT)
+    {
+      /* the class record is gone: the class was dropped and committed, its catalog entries with it */
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
+}
+
+/*
  * catalog_get_representation_directory () - Get class representations directory
  *   return: int
  *   class_id(in): Class identifier

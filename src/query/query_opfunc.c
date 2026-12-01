@@ -7903,23 +7903,7 @@ qdata_get_class_analyze_info (THREAD_ENTRY * thread_p, DB_VALUE * class_value, D
       class_oid = *db_get_oid (class_value);
       if (!OID_ISNULL (&class_oid) && !OID_ISTEMP (&class_oid))
 	{
-	  LOCK held_lock = lock_get_object_lock (&class_oid, oid_Root_class_oid);
-	  if (held_lock != NULL_LOCK
-	      || lock_object (thread_p, &class_oid, oid_Root_class_oid, IS_LOCK, LK_COND_LOCK) == LK_GRANTED)
-	    {
-	      if (heap_does_exist (thread_p, oid_Root_class_oid, &class_oid))
-		{
-		  info = catalog_get_class_info (thread_p, &class_oid, NULL);
-		  if (info == NULL)
-		    {
-		      ASSERT_ERROR_AND_SET (error);
-		    }
-		}
-	      if (held_lock == NULL_LOCK)
-		{
-		  lock_unlock_object_donot_move_to_non2pl (thread_p, &class_oid, oid_Root_class_oid, IS_LOCK);
-		}
-	    }
+	  error = catalog_get_class_info_nowait (thread_p, &class_oid, &info);
 	}
     }
 
