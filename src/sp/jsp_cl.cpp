@@ -2400,8 +2400,105 @@ pl_downcase_leading_identifier (const std::string &entry)
   return pl_downcase_identifier (entry.substr (0, colon)) + entry.substr (colon);
 }
 
+// the DEFAULT of a parameter of a package routine as the catalog keeps it, as for a standalone routine
+struct pkg_sp_arg_default
+{
+  bool is_null;		// DEFAULT NULL
+  std::string value;	// the value, or the default expression such as SYS_DATETIME, when not is_null
+};
+
+/*
+ * jsp_eval_pkg_sp_arg_defaults - check and evaluate the DEFAULTs of the parameters of the routines of a package
+ *   return: error code
+ *   pkg_compile_response(in): the routines, whose parameters have the DEFAULTs as written
+ *   arg_defaults(out): the DEFAULTs as the catalog keeps them, one for each parameter of the routines in order
+ *
+ * Note: A call through the server (a call in SQL, or a call that omits arguments in PL/CSQL) takes the DEFAULTs from
+ *       the catalog. So the DEFAULT of a package routine goes through the checks of the DEFAULT of a standalone
+ *       routine (see pt_check_default_value_param_for_stored_procedure ()) and is kept in the same form, before
+ *       any row of the package is written.
+ */
 static int
-sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg)
+jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_response,
+			      std::vector<pkg_sp_arg_default> &arg_defaults)
+{
+  PARSER_CONTEXT *parser;
+  int err = NO_ERROR;
+
+  arg_defaults.clear ();
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  for (const cubpl::pkg_sp &sp: pkg_compile_response.sp)
+    {
+      for (const cubpl::pkg_sp_arg &a: sp.args)
+	{
+	  pkg_sp_arg_default d = { false, "" };
+
+	  if (!a.default_value.empty ())
+	    {
+	      // Parse the DEFAULT as an expression of a select list. In the parameter list of CREATE PROCEDURE, the
+	      // grammar of a standalone routine takes AS and END for the start and the end of the body, and cannot
+	      // parse CAST (... AS ...) or CASE ... END in a DEFAULT.
+	      std::string sql = "SELECT " + a.default_value + "\n";
+	      PT_NODE **statements = parser_parse_string (parser, sql.c_str ());
+	      PT_NODE *default_node = NULL;
+
+	      if (statements != NULL && !pt_has_error (parser) && statements[0] != NULL && statements[1] == NULL
+		  && statements[0]->node_type == PT_SELECT && statements[0]->info.query.q.select.from == NULL)
+		{
+		  PT_NODE *expr = statements[0]->info.query.q.select.list;
+		  if (expr != NULL && expr->next == NULL && expr->alias_print == NULL)
+		    {
+		      statements[0]->info.query.q.select.list = NULL;
+		      default_node = pt_make_data_default_expr_node (parser, expr);
+		    }
+		}
+
+	      if (default_node != NULL)
+		{
+		  // the errors below are not to show the statement made above as their context
+		  parser->original_buffer = NULL;
+		  default_node = pt_check_pkg_sp_param_default (parser, default_node,
+				 pt_db_to_type_enum ((DB_TYPE) a.data_type));
+		}
+
+	      if (default_node == NULL || pt_has_error (parser)
+		  || jsp_default_value_string (parser, default_node, d.is_null, d.value) != NO_ERROR)
+		{
+		  const char *msg = NULL;
+		  int stmt_no, line_no, col_no;
+
+		  if (pt_has_error (parser))
+		    {
+		      (void) pt_get_next_error (pt_get_errors (parser), &stmt_no, &line_no, &col_no, &msg);
+		    }
+
+		  std::string err_msg = "the DEFAULT of the parameter " + pl_downcase_identifier (a.name) + " of "
+					+ pl_downcase_identifier (sp.name) + ": "
+					+ (msg ? msg : a.default_value);
+		  err = ER_PKG_COMPILE_ERROR;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, err_msg.c_str ());
+		  goto end;
+		}
+	    }
+
+	  arg_defaults.push_back (d);
+	}
+    }
+
+end:
+  parser_free_parser (parser);
+  return err;
+}
+
+static int
+sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg, const pkg_sp_arg_default &arg_default)
 {
   std::string arg_name;
 
@@ -2469,9 +2566,9 @@ sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg)
     }
 
   // attribute default_value
-  if (arg.default_value.length() > 0)
+  if (arg.default_value.length() > 0 && !arg_default.is_null)
     {
-      db_make_string (&value, arg.default_value.data());
+      db_make_string (&value, arg_default.value.data());
       err = dbt_put_internal (obt, SP_ARG_ATTR_DEFAULT_VALUE, &value);
       pr_clear_value (&value);
       if (err != NO_ERROR)
@@ -2530,7 +2627,8 @@ error:
 
 static int
 sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
-	       const char *pkg_unique_name, const char *class_name, const cubpl::pkg_sp &sp)
+	       const char *pkg_unique_name, const char *class_name, const cubpl::pkg_sp &sp,
+	       const pkg_sp_arg_default *arg_defaults)
 {
   std::string sp_name;
   DB_OTMPL *obt;
@@ -2728,7 +2826,7 @@ sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
       i = 0;
       for (const cubpl::pkg_sp_arg &a: sp.args)
 	{
-	  err = sp_add_pkg_sp_arg (&mop_list[i], i, a);
+	  err = sp_add_pkg_sp_arg (&mop_list[i], i, a, arg_defaults[i]);
 	  if (err != NO_ERROR)
 	    {
 	      set_free (seq);
@@ -3300,6 +3398,8 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
   const char *pkg_name, *class_name, *compile_id;
   DB_SET *seq;
   MOP mop, code_mop;
+  std::vector<pkg_sp_arg_default> arg_defaults;
+  size_t n_args;
 
   err = NO_ERROR;
   obt = NULL;
@@ -3307,6 +3407,13 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
   pkg_name = unique_name + strlen (owner_name) + 1;	// +1: dot in <user>.<package>
   compile_id = pkg_compile_response.compile_id.data();
   class_name = pkg_compile_response.class_name.data();
+
+  // before writing any row of the package
+  err = jsp_eval_pkg_sp_arg_defaults (pkg_compile_response, arg_defaults);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
 
   err = db_sys_datetime (&current_datetime);
   if (err != NO_ERROR)
@@ -3465,9 +3572,12 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
       }
 
     i = 0;
+    n_args = 0;
     for (const cubpl::pkg_sp &sp: pkg_compile_response.sp)
       {
-	err = sp_add_pkg_sp (&mop, object, owner, current_datetime, unique_name, class_name, sp);
+	err = sp_add_pkg_sp (&mop, object, owner, current_datetime, unique_name, class_name, sp,
+			     arg_defaults.data () + n_args);
+	n_args += sp.args.size ();
 	if (err != NO_ERROR)
 	  {
 	    set_free (seq);

@@ -33,6 +33,7 @@ package com.cubrid.plcsql.compiler.ast;
 import com.cubrid.plcsql.compiler.serverapi.ServerConstants;
 import com.cubrid.plcsql.compiler.visitor.AstVisitor;
 import org.antlr.v4.runtime.ParserRuleContext;
+import org.antlr.v4.runtime.misc.Interval;
 
 public class DeclParamIn extends DeclParam {
 
@@ -92,6 +93,14 @@ public class DeclParamIn extends DeclParam {
 
     @Override
     public String getDefaultValStr() {
-        return (defaultVal == null) ? null : defaultVal.ctx.getText();
+        if (defaultVal == null) {
+            return null;
+        }
+
+        // the text as written, which the server parses and evaluates as an SQL expression
+        // (getText () would join the tokens without the spaces between them)
+        ParserRuleContext c = defaultVal.ctx;
+        return c.start.getInputStream()
+                .getText(Interval.of(c.start.getStartIndex(), c.stop.getStopIndex()));
     }
 }
