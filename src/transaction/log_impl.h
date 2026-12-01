@@ -566,6 +566,12 @@ struct log_tdes
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
 
+  /* the transaction whose snapshot this one took over (xlogtb_import_mvcc_snapshot ()), NULL_TRAN_INDEX if none: the
+   * two do one job, so a lock this one asks for is not queued behind waiters the other holds back
+   * (lock_holder_is_snapshot_exporter ()) */
+  int snapshot_exporter_tran_index;
+  int snapshot_exporter_trid;
+
   LOG_RCV_TDES rcv;
 
   log_postpone_cache m_log_postpone_cache;

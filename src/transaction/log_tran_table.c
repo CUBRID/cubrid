@@ -572,6 +572,8 @@ logtb_initialize_system_tdes (THREAD_ENTRY * thread_p)
   tdes->last_query_deadline = 0;
   tdes->tran_abort_reason = TRAN_NORMAL;
   tdes->block_global_oldest_active_until_commit = false;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   return NO_ERROR;
 }
@@ -1576,6 +1578,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
   tdes->state = TRAN_ACTIVE;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
   LSA_SET_NULL (&tdes->head_lsa);
   LSA_SET_NULL (&tdes->tail_lsa);
   LSA_SET_NULL (&tdes->undo_nxlsa);
@@ -1784,6 +1788,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   tdes->block_global_oldest_active_until_commit = false;
   tdes->is_user_active = false;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tdes->has_supplemental_log = false;
 
@@ -4303,6 +4309,12 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
       tdes->mvccinfo.recent_snapshot_lowest_active_mvccid = snapshot->lowest_active_mvccid;
 
       done = log_Gl.mvcc_table.share_lowest_visible (tdes->tran_index, src_tran_index);
+      if (done)
+	{
+	  /* one job with src from now on, for the locks too (lock_holder_is_snapshot_exporter ()) */
+	  tdes->snapshot_exporter_tran_index = src_tran_index;
+	  tdes->snapshot_exporter_trid = src_trid;
+	}
     }
   log_Gl.mvcc_table.unlock_snapshot_share ();
   TR_TABLE_CS_EXIT (thread_p);
@@ -4755,6 +4767,9 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
       curr_mvcc_info->snapshot.pinned = false;
       mvcc_table->unlock_snapshot_share ();
     }
+  /* the locks of the transaction go with it; its next transaction does not share the exporter's */
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
@@ -7014,6 +7029,8 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, log_upd_stats);
   REPLACE_COPY_2_DEST (dest, has_deadlock_priority);
   REPLACE_COPY_2_DEST (dest, block_global_oldest_active_until_commit);
+  REPLACE_COPY_2_DEST (dest, snapshot_exporter_tran_index);
+  REPLACE_COPY_2_DEST (dest, snapshot_exporter_trid);
   REPLACE_COPY_2_DEST (dest, is_user_active);
   REPLACE_COPY_2_DEST (dest, rcv);
 
