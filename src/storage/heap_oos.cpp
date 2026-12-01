@@ -696,7 +696,7 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
 }
 
 /*
- * heap_oos_parse_inline_ref () - Validate and parse the OOS inline stub of an OOS-marked variable
+ * heap_oos_decode_inline_ref () - Validate and parse the OOS inline stub of an OOS-marked variable
  *   attribute. Stub layout: [head OOS OID (8B) | full_length (8B bigint) | identity stamp (8B, a
  *   LOG_LSA packed into one bigint, CBRD-26950)].
  *
@@ -705,14 +705,14 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
  *   Those bounds are the oracle: a field that is too short cannot borrow the next attribute's bytes
  *   as its identity stamp, and nothing is read before the check passes.
  *
- *   return: NO_ERROR, or ER_HEAP_OOS_BAD_INLINE_HEADER when the field or the stub is corrupted.
+ *   return: NO_ERROR, or ER_FAILED when the field or the stub is corrupted. No error is set.
  *   recdes(in): heap record holding the attribute (only data/length are read)
  *   location(in): the attribute's index in the variable offset table
  *   oos_ref(out): chain reference (head OOS OID + identity stamp) for oos_read / oos_delete
  *   oos_len(out): full byte length of the referenced OOS value
  */
 int
-heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref, DB_BIGINT *oos_len)
+heap_oos_decode_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref, DB_BIGINT *oos_len)
 {
   char *stub = NULL;
   DB_BIGINT packed_identity_stamp = 0;
@@ -724,8 +724,7 @@ heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oo
 
   if (heap_recdes_get_oos_inline_stub (recdes, location, &stub) != NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3, OID_AS_ARGS (&oos_ref->head_oid));
-      return ER_HEAP_OOS_BAD_INLINE_HEADER;
+      return ER_FAILED;
     }
 
   /* The field is exactly one stub, so the three fixed-width reads below cannot run past it. */
@@ -737,11 +736,26 @@ heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oo
    * A NULL identity stamp is an ordinary value and is not rejected. */
   if (OID_ISNULL (&oos_ref->head_oid) || *oos_len <= 0 || *oos_len > (DB_BIGINT) DB_MAX_STRING_LENGTH)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3, OID_AS_ARGS (&oos_ref->head_oid));
-      return ER_HEAP_OOS_BAD_INLINE_HEADER;
+      return ER_FAILED;
     }
 
   oos_ref->identity_stamp = oos_unpack_identity_stamp (packed_identity_stamp);
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_parse_inline_ref () - heap_oos_decode_inline_ref that reports a corrupted field or stub.
+ *
+ *   return: NO_ERROR, or ER_HEAP_OOS_BAD_INLINE_HEADER (set) when the field or the stub is corrupted.
+ */
+int
+heap_oos_parse_inline_ref (const RECDES *recdes, int location, oos_chain_ref *oos_ref, DB_BIGINT *oos_len)
+{
+  if (heap_oos_decode_inline_ref (recdes, location, oos_ref, oos_len) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_BAD_INLINE_HEADER, 3, OID_AS_ARGS (&oos_ref->head_oid));
+      return ER_HEAP_OOS_BAD_INLINE_HEADER;
+    }
   return NO_ERROR;
 }
 

@@ -270,6 +270,77 @@ extern int oos_chunk_exists (THREAD_ENTRY *thread_p, const OID &oid, bool *out_e
 extern int oos_get_identity_stamp (THREAD_ENTRY *thread_p, const OID &head_oid, LOG_LSA *identity_stamp_out);
 extern int oos_get_length (THREAD_ENTRY *thread_p, const OID &oid);
 
+/* checkdb: what oos_check_chain found at the chunk where it stopped. */
+enum oos_check_verdict
+{
+  OOS_CHECK_CHAIN_OK = 0,	/* every chunk is in place and the chain matches the reference */
+  OOS_CHECK_PAGE_GONE,		/* the page of the chunk is deallocated or no longer an OOS page */
+  OOS_CHECK_SLOT_EMPTY,		/* the slot of the chunk holds no record */
+  OOS_CHECK_SHORT_RECORD,	/* the slot holds a record shorter than a chunk header */
+  OOS_CHECK_STAMP_MISMATCH,	/* the chunk carries another identity stamp than the stub or the link expects */
+  OOS_CHECK_BAD_CHUNK_INDEX,	/* the chunk is not the next one of the chain (the head must have index 0) */
+  OOS_CHECK_BAD_TOTAL_LENGTH,	/* the chunk's chain length differs from the length the stub stores */
+  OOS_CHECK_EMPTY_CHUNK,	/* the chunk holds no data */
+  OOS_CHECK_BAD_DATA_LENGTH,	/* the chunks hold more or fewer bytes than the chain length */
+  OOS_CHECK_TOO_MANY_CHUNKS	/* the links do not end within the chunk count the chain length allows */
+};
+
+/* checkdb: the verdict on one chain and where it was reached. */
+struct oos_check_report
+{
+  oos_check_verdict verdict;
+  int chunk_index;		/* position in the chain of the chunk the verdict is about; 0 is the head */
+  OID chunk_oid;		/* OID of that chunk */
+  LOG_LSA expected_stamp;	/* OOS_CHECK_STAMP_MISMATCH: the stamp the stub or the link expects */
+  LOG_LSA found_stamp;		/* OOS_CHECK_STAMP_MISMATCH: the stamp the chunk carries */
+  INT64 expected;		/* chunk index, chain length or data length the chain must have */
+  INT64 found;			/* the value found */
+};
+
+/* checkdb: walks the chain ref names, reading the chunk headers only, and checks it against the length the stub
+ * stores, with the rules oos_read applies: the head carries ref.identity_stamp, has chunk index 0 and that length;
+ * every link leads to a chunk that carries the stamp the link stores and has the next index and the same length;
+ * the links end and the chunks hold exactly that many bytes. Every page is fixed with the deallocation-tolerant fix,
+ * so a link into a deallocated page is a verdict, not an assertion. Returns NO_ERROR with the verdict in report_out,
+ * or the error of an operational failure (I/O, interrupt). */
+extern int oos_check_chain (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, DB_BIGINT length,
+			    oos_check_report &report_out);
+/* checkdb: writes an English description of a verdict other than OOS_CHECK_CHAIN_OK to buf. */
+extern void oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_size);
+
+/* Strict order of chain references by head OID and then identity stamp, for sorted lookups. */
+inline bool
+oos_chain_ref_less (const oos_chain_ref &a, const oos_chain_ref &b)
+{
+  if (a.head_oid.volid != b.head_oid.volid)
+    {
+      return a.head_oid.volid < b.head_oid.volid;
+    }
+  if (a.head_oid.pageid != b.head_oid.pageid)
+    {
+      return a.head_oid.pageid < b.head_oid.pageid;
+    }
+  if (a.head_oid.slotid != b.head_oid.slotid)
+    {
+      return a.head_oid.slotid < b.head_oid.slotid;
+    }
+  return LSA_LT (&a.identity_stamp, &b.identity_stamp);
+}
+
+/* checkdb: a chain head (chunk index 0) of an OOS file and the chain length it stores. */
+struct oos_check_head
+{
+  oos_chain_ref ref;
+  int length;
+};
+
+/* checkdb: appends to unreferenced_out every chain head of oos_vfid whose OID and identity stamp no element of
+ * sorted_refs (sorted by oos_chain_ref_less) has. The caller must exclude every writer of the file and every pending
+ * reclaim for the result to be exact. */
+extern int oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
+    const std::vector<oos_chain_ref> &sorted_refs,
+    std::vector<oos_check_head> &unreferenced_out);
+
 extern int oos_rv_redo_delete (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
 extern int oos_rv_undo_insert (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
 extern int oos_rv_redo_insert (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
