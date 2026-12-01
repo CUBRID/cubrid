@@ -1623,6 +1623,11 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     {
       db_npages = (DKNPAGES) (prm_get_bigint_value (PRM_ID_DB_VOLUME_SIZE) / db_desired_pagesize);
     }
+  /* createdb already applies this floor to a size it passes, so it changes only db_volume_size taken above */
+  if (db_npages > 0 && disk_sectors_to_extend_npages (db_npages) < DISK_MIN_FIRST_VOLUME_SECTS)
+    {
+      db_npages = DISK_SECTS_NPAGES (DISK_MIN_FIRST_VOLUME_SECTS);
+    }
 
   if (log_npages <= 0)
     {
@@ -2303,6 +2308,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     {
       goto error;
     }
+  /* A restore lays out no records, and failing after logpb_restore would leave a half-restored database. The next
+   * ordinary restart checks the threshold. */
+  if (from_backup == false)
+    {
+      error_code = heap_oos_check_trigger_threshold ();
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
 
   /*
    * Now continue the normal restart process. At this point the data volumes
@@ -2730,6 +2745,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+#if defined (SERVER_MODE) && defined (CCI_XA)
+  /* Hand the DBLink 2PC decisions left in _db_global_tran to the daemon.  This must run on every start,
+   * not only after crash recovery: rows survive a normal shutdown while a participant is unreachable
+   * (dblink_2pc_daemon_stop () drops the queue), and an SA_MODE restart can perform crash recovery
+   * without replaying them.  Either way the next server start is a normal one and never enters
+   * log_recovery (), so the participants would stay in doubt and keep holding their locks. */
+  dblink_2pc_daemon_recovery_with_thread (thread_p);
+  logtb_set_to_system_tran_index (thread_p);
+#endif /* SERVER_MODE && CCI_XA */
+
   cfg_free_directory (dir);
 
   if (print_restart)
@@ -3136,8 +3161,10 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
 #endif /* CCI_XA */
-  pgbuf_daemons_destroy ();
+  /* a CDC producer that fixes a page while no buffer is free wakes the page flush daemon; stop it before
+   * pgbuf_daemons_destroy deletes that daemon */
   cdc_daemons_destroy ();
+  pgbuf_daemons_destroy ();
   pl_server_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
 #endif
@@ -3448,6 +3475,10 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	  return NO_ERROR;
 	}
 #endif /* SERVER_MODE */
+
+      /* no thread of the client is left to close a parallel section: one still open is leaked, and must not defer
+       * the abort below (lock_group_defer_abort ()) */
+      lock_group_clear (tran_index);
 
       /*
        * If the transaction is active only abort it.
@@ -4977,6 +5008,11 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
     {
       goto error;
     }
+  error_code = heap_oos_check_trigger_threshold ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
 
   /* Create the active log and initialize the log and recovery manager */
   error_code = log_create (thread_p, boot_Db_full_name, log_path, log_prefix, log_npages);
@@ -5552,6 +5588,11 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
       goto error_exit;
     }
   error_code = heap_manager_initialize ();
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+  error_code = heap_oos_check_trigger_threshold ();
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -6163,10 +6204,10 @@ boot_dbparm_save_volume (THREAD_ENTRY * thread_p, DB_VOLTYPE voltype, VOLID voli
 
   int error_code = NO_ERROR;
 
-  assert (log_check_system_op_is_started (thread_p));
-
   if (voltype == DB_PERMANENT_VOLTYPE)
     {
+      /* the volume addition is logged; a temporary volume is not, so it is added outside a system operation */
+      assert (log_check_system_op_is_started (thread_p));
       assert (boot_Db_parm->nvols >= 0);
       if (volid != boot_Db_parm->last_volid + 1)
 	{

@@ -271,7 +271,7 @@ static PT_NODE *pt_is_parameter_node (PARSER_CONTEXT * parser, PT_NODE * node, v
 static PT_NODE *pt_resolve_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * sort_spec, PT_NODE * select_list);
 static PT_NODE *pt_find_matching_sort_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_list,
 					    PT_NODE * select_list);
-static PT_NODE *pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list);
+static PT_NODE *pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * select_list);
 static PT_NODE *pt_check_analytic_function (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_filter_index_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_filter_index_expr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
@@ -1174,6 +1174,17 @@ pt_check_cast_op (PARSER_CONTEXT * parser, PT_NODE * node)
   if (arg1->node_type == PT_EXPR && arg1->info.expr.op == PT_CAST)
     {
       /* arg1 is a cast, so arg1.type_enum is not yet set; pull type from expression's cast type */
+      if (arg1->info.expr.cast_type == NULL)
+	{
+	  /* arg1 is a COLLATE modifier whose type could not be resolved (e.g. COLLATE on a non-string value).
+	   * Type checking does not stop at that error inside a collection constructor or an IN list, so the outer
+	   * CAST still comes here; the error is already set. */
+	  if (!pt_has_error (parser))
+	    {
+	      PT_INTERNAL_ERROR (parser, "null cast type");
+	    }
+	  return false;
+	}
       arg_type = arg1->info.expr.cast_type->type_enum;
     }
   else
@@ -4180,6 +4191,9 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 	      data_default_list = result;
 	    }
 	  data_default = result;
+	  /* pt_semantic_type () may fold the default value into a constant and free the node read above;
+	   * the checks below must walk the value the node holds now, not the freed one. */
+	  default_value = data_default->info.data_default.default_value;
 	}
       else
 	{
@@ -4434,7 +4448,8 @@ pt_find_default_expression (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
 
   if (tree == NULL || !PT_IS_EXPR_NODE (tree))
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not under this node, but the nodes after it are still searched */
+      *continue_walk = PT_LIST_WALK;
       return tree;
     }
 
@@ -4492,7 +4507,8 @@ pt_find_aggregate_function (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
 
   if (tree == NULL || (!PT_IS_EXPR_NODE (tree) && !PT_IS_FUNCTION (tree)))
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not under this node, but the nodes after it are still searched */
+      *continue_walk = PT_LIST_WALK;
     }
 
   if (pt_is_aggregate_function (parser, tree))
@@ -4541,10 +4557,10 @@ pt_find_aggregate_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *a
       /*
        * Don't search children nodes of this query node, since
        * pt_find_aggregate_analytic_in_where already did it.
-       * We may continue walking to search in the rest parts,
-       * See pt_find_aggregate_analytic_post.
+       * The nodes after it (the next arguments of a function, the next items of a list) are still searched
+       * unless one was found here.
        */
-      *continue_walk = PT_STOP_WALK;
+      *continue_walk = (find != NULL) ? PT_STOP_WALK : PT_LIST_WALK;
     }
   else if (PT_IS_FUNCTION (tree))
     {
@@ -11614,6 +11630,12 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       if (node->info.method_call.call_or_expr == PT_IS_MTHD_EXPR)
 	{
 	  pt_check_method (parser, node);
+	  if (top_node != NULL)
+	    {
+	      /* a statement that calls a procedure in an expression; a view whose query does carries this up to the
+	       * statements that read it */
+	      top_node->flag.has_sp_call = 1;
+	    }
 	}
       else if (node->info.method_call.call_or_expr == PT_IS_CALL_STMT)
 	{
@@ -11701,6 +11723,13 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       node = pt_semantic_type (parser, node, info);
       if (node == NULL)
 	{
+	  break;
+	}
+
+      if (!PT_IS_UNION (node) && !PT_IS_INTERSECTION (node) && !PT_IS_DIFFERENCE (node))
+	{
+	  /* the type checking folded the set operation into a value or one of its operands (pt_fold_union ()), which
+	   * it does when an operand is known to be empty only after its CTE is folded: nothing is left to check */
 	  break;
 	}
 
@@ -12831,6 +12860,10 @@ pt_bind_remote_dml_subq (PARSER_CONTEXT * parser, PT_NODE * subq, SEMANTIC_CHK_I
 	}
     }
 
+  if (subq != NULL && subq->flag.has_sp_call && saved_top != NULL)
+    {
+      saved_top->flag.has_sp_call = 1;
+    }
   sc_info_ptr->top_node = saved_top;
 
   return pt_has_error (parser) ? NULL : subq;
@@ -15281,6 +15314,73 @@ pt_find_order_value_in_list (PARSER_CONTEXT * parser, const PT_NODE * sort_value
 }
 
 /*
+ * pt_fold_single_tuple_orderby_num_pre () - keep the fold of ORDERBY_NUM () out of a nested query
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in): the query whose ORDERBY_NUM () is folded
+ *   continue_walk(in/out):
+ *
+ * Note: an ORDERBY_NUM () inside a subquery numbers the rows of that subquery, not the one row of the query.
+ */
+static PT_NODE *
+pt_fold_single_tuple_orderby_num_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node != (PT_NODE *) arg && PT_IS_QUERY (node))
+    {
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_fold_single_tuple_orderby_num () - replace ORDERBY_NUM () with 1
+ *   return: node, or the value 1 that replaces it
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: an aggregate query without GROUP BY gives exactly one row, so the ORDERBY_NUM () of that row is 1. Its
+ *       BUILDVALUE XASL neither numbers the row nor evaluates an ORDERBY_NUM () predicate (pt_to_buildvalue_proc ()),
+ *       so pt_check_order_by () folds the number here. The value keeps the column title of the expression it
+ *       replaces.
+ */
+static PT_NODE *
+pt_fold_single_tuple_orderby_num (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *one;
+
+  if (!PT_IS_ORDERBYNUM (node))
+    {
+      return node;
+    }
+
+  one = parser_new_node (parser, PT_VALUE);
+  if (one == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return node;
+    }
+  one->type_enum = PT_TYPE_BIGINT;
+  one->info.value.data_value.bigint = 1;
+  one->line_number = node->line_number;
+  one->column_number = node->column_number;
+  one->alias_print = node->alias_print;
+  if (one->alias_print == NULL)
+    {
+      one->alias_print = pt_append_string (parser, NULL, pt_short_print (parser, node));
+    }
+
+  one->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return one;
+}
+
+/*
  * pt_check_order_by () - checking an ORDER_BY clause
  *   return:
  *   parser(in):
@@ -15372,6 +15472,33 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
        * we will remove order by clause to avoid error message
        * but, "select count(*) from athlete order by 2" should make out of range err
        */
+      if (query->info.query.order_by != NULL && !query->flag.do_not_replace_orderby
+	  && query->info.query.q.select.connect_by == NULL)
+	{
+	  /* the one row of the query is row 1 of its ORDER BY, and the BUILDVALUE XASL of the query evaluates neither
+	   * FOR ORDERBY_NUM () nor ORDERBY_NUM () in the select list (CBRD-28197): fold the number to 1 and move the
+	   * FOR condition to HAVING, which filters that row. It goes before the derived table of LIMIT below, which
+	   * moves HAVING out with the row. A CREATE or ALTER VIEW check keeps the clause as written (see
+	   * do_not_replace_orderby below); the query that reads the view gets the fold. */
+	  if (query->info.query.orderby_for != NULL)
+	    {
+	      PT_NODE *for_pred;
+
+	      for_pred = parser_walk_tree (parser, query->info.query.orderby_for, pt_fold_single_tuple_orderby_num_pre,
+					   query, pt_fold_single_tuple_orderby_num, NULL);
+	      query->info.query.orderby_for = NULL;
+	      query->info.query.q.select.having = parser_append_node (for_pred, query->info.query.q.select.having);
+	    }
+	  query->info.query.q.select.list =
+	    parser_walk_tree (parser, query->info.query.q.select.list, pt_fold_single_tuple_orderby_num_pre, query,
+			      pt_fold_single_tuple_orderby_num, NULL);
+	  select_list = query->info.query.q.select.list;
+	  if (pt_has_error (parser))
+	    {
+	      return ER_FAILED;
+	    }
+	}
+
       if (query->info.query.order_by != NULL)
 	{
 	  PT_NODE head;
@@ -17456,14 +17583,16 @@ pt_find_matching_sort_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * s
  *   return: new list, after filtering sort specs
  *   parser(in): parser context
  *   list(in): spec list
+ *   select_list(in): statement's select list, for PT_VALUE lookup
  * Note:
  *  This call remove useless sort specs like NULL and constant expressions
- *  (e.g.: order by null, order by 1 + 5, etc)
+ *  (e.g.: order by null, order by 1 + 5, etc), and the position of a constant
+ *  or a constant expression in the select list (e.g.: select 7, ... over (order by 1))
  */
 static PT_NODE *
-pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list)
+pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list, PT_NODE * select_list)
 {
-  PT_NODE *item, *expr, *save_next;
+  PT_NODE *item, *expr, *col, *save_next;
 
   /* check nulls */
   if (parser == NULL)
@@ -17501,6 +17630,13 @@ pt_remove_unusable_sort_specs (PARSER_CONTEXT * parser, PT_NODE * list)
       else if (expr->node_type == PT_EXPR && pt_is_const_expr_node (expr))
 	{
 	  /* order by constant which is not place holder, get rid of it */
+	  parser_free_tree (parser, item);
+	}
+      else if (expr->node_type == PT_VALUE && expr->type_enum == PT_TYPE_INTEGER
+	       && (col = pt_get_node_from_list (select_list, expr->info.value.data_value.i - 1)) != NULL
+	       && pt_is_const_expr_node (col))
+	{
+	  /* place holder of a constant in the select list (e.g. select 7, ... or select -7, ...), get rid of it */
 	  parser_free_tree (parser, item);
 	}
       else
@@ -17590,13 +17726,14 @@ pt_check_analytic_function (PARSER_CONTEXT * parser, PT_NODE * func, void *arg, 
     }
 
   /* remove NULL specs */
+  select_list = query->info.query.q.select.list;
   func->info.function.analytic.partition_by =
-    pt_remove_unusable_sort_specs (parser, func->info.function.analytic.partition_by);
-  func->info.function.analytic.order_by = pt_remove_unusable_sort_specs (parser, func->info.function.analytic.order_by);
+    pt_remove_unusable_sort_specs (parser, func->info.function.analytic.partition_by, select_list);
+  func->info.function.analytic.order_by =
+    pt_remove_unusable_sort_specs (parser, func->info.function.analytic.order_by, select_list);
 
   partition_by = func->info.function.analytic.partition_by;
   order_by = func->info.function.analytic.order_by;
-  select_list = query->info.query.q.select.list;
 
   /* order_by sort direction has priority over partition_by direction */
   if (order_by != NULL && partition_by != NULL)
@@ -19594,6 +19731,8 @@ pt_fold_union_unwrap (PARSER_CONTEXT * parser, PT_NODE * query)
       operand = mq_bump_correlation_level (parser, operand, -1, operand->info.query.correlation_level);
     }
 
+  /* the operand takes the place of the SELECT, and is a subquery as the SELECT was (pt_fold_union ()) */
+  operand->info.query.is_subquery = query->info.query.is_subquery;
   operand->line_number = query->line_number;
   operand->column_number = query->column_number;
   operand->next = query->next;
@@ -19643,6 +19782,8 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       /* the set operation returns no row, as a subquery with a false WHERE folded by pt_to_false_subquery () does:
        * EXISTS over it is false and NOT IN over it is true */
       new_node->info.value.is_false_where = true;
+      /* the value prints as null even if the column of a view spec takes another type (pt_check_create_view ()) */
+      (void) pt_value_to_db (parser, new_node);
     }
   else if (fold_as == STATEMENT_SET_FOLD_AS_ARG1 || fold_as == STATEMENT_SET_FOLD_AS_ARG2)
     {
@@ -19743,10 +19884,14 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 	  new_node = active;
 	}
 
-      /* the node takes the place of the set operation, and whether it stays a query with it */
+      /* the node takes the place of the set operation, and whether it stays a query with it. It is a subquery, an
+       * operand or a CTE as the set operation was, not an operand of it any more: a subquery left marked as an operand
+       * is printed without its parentheses (pt_select_prints_paren ()), and a view spec printed so cannot be parsed
+       * again */
       if (PT_IS_QUERY_NODE_TYPE (new_node->node_type))
 	{
 	  new_node->info.query.flag.stays_query = union_node->info.query.flag.stays_query;
+	  new_node->info.query.is_subquery = union_node->info.query.is_subquery;
 	}
 
       /* free union node */

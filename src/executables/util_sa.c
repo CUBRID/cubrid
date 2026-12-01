@@ -56,6 +56,7 @@
 #include "extendible_hash.h"
 #include "locator_sr.h"
 #include "xserver_interface.h"
+#include "file_io_backup.h"
 #include "utility.h"
 #include "util_func.h"
 #include "transform.h"
@@ -183,8 +184,8 @@ static void upgradedb_upgradedir_path (char *out, size_t outsize, const char *fm
 static int upgradedb_read_file (const char *path, char **out_buf, size_t * out_len);
 static int upgradedb_load_decoded_script (int version, char **out_buf, size_t * out_len);
 static int upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op);
-static int upgradedb_execute_sql_buffer (const char *buf);
-static int upgradedb_process_script (const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op);
+static int upgradedb_execute_sql_buffer (const char *name, const char *buf);
+static int upgradedb_process_script (const char *name, const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op);
 static int upgradedb_run_scripts (const UPGRADEDB_OPTIONS * opts, UPGRADEDB_SCRIPT_OP op);
 static int upgradedb_parse_options (UTIL_ARG_MAP * arg_map, UPGRADEDB_OPTIONS * opts);
 static int upgradedb_run (const UPGRADEDB_OPTIONS * opts);
@@ -251,6 +252,16 @@ parse_user_define_line (char *line_buffer, FILE * output_file)
     {
       /* A second word must be an user's name. */
       token = strtok_r (NULL, delim, &save_ptr);
+
+      /* with the account policy on, a user cannot be created without a password, which this file cannot give */
+      if (token != NULL && prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+	{
+	  int error = au_check_password_policy (token, NULL);
+
+	  fprintf (output_file, "%s\n", db_error_string (3));
+	  return error;
+	}
+
       if (token == NULL || (user = au_add_user (token, &exists)) == NULL)
 	{
 	  fprintf (output_file,
@@ -546,6 +557,11 @@ createdb (UTIL_FUNCTION_ARG * arg)
     }
   /* determine volume number of sectors */
   db_volume_sect = disk_sectors_to_extend_npages (db_volume_pages);
+  /* 0 pages makes the server use db_volume_size instead; keep it */
+  if (db_volume_sect > 0 && db_volume_sect < DISK_MIN_FIRST_VOLUME_SECTS)
+    {
+      db_volume_sect = DISK_MIN_FIRST_VOLUME_SECTS;
+    }
   /* adjust the number of pages according to the number of sectors */
   db_volume_pages = DISK_SECTOR_NPAGES * db_volume_sect;
 
@@ -3158,10 +3174,7 @@ synccoll_check (const char *db_name, int *db_obs_coll_cnt, int *new_sys_coll_cnt
   db_status = catcls_get_db_collation (thread_p, &db_collations, &db_coll_cnt);
   if (db_status != NO_ERROR)
     {
-      if (db_collations != NULL)
-	{
-	  db_private_free (thread_p, db_collations);
-	}
+      /* db_collations is freed at exit */
       status = EXIT_FAILURE;
       goto exit;
     }
@@ -5688,7 +5701,7 @@ exit:
 }
 
 static int
-upgradedb_process_script (const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op)
+upgradedb_process_script (const char *name, const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op)
 {
   if (op == UPGRADEDB_OP_PRINT)
     {
@@ -5697,7 +5710,7 @@ upgradedb_process_script (const char *buf, size_t len, UPGRADEDB_SCRIPT_OP op)
       return NO_ERROR;
     }
 
-  return upgradedb_execute_sql_buffer (buf);
+  return upgradedb_execute_sql_buffer (name, buf);
 }
 
 /*
@@ -5713,6 +5726,7 @@ upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op)
 
   for (int v = from_version; v < to_version; v++)
     {
+      char name[NAME_MAX];
       char *buf = NULL;
       size_t len = 0;
       int error = upgradedb_load_decoded_script (v, &buf, &len);
@@ -5721,7 +5735,8 @@ upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op)
 	  return error;
 	}
 
-      error = upgradedb_process_script (buf, len, op);
+      snprintf (name, sizeof (name), UPGRADEDB_SCRIPT_FORMAT, v, v + 1);
+      error = upgradedb_process_script (name, buf, len, op);
       free_and_init (buf);
       if (error != NO_ERROR)
 	{
@@ -5731,12 +5746,22 @@ upgradedb_process_versioned_scripts (UPGRADEDB_SCRIPT_OP op)
   return NO_ERROR;
 }
 
+/*
+ * upgradedb_execute_sql_buffer () - execute a script, failing on a COMMIT or ROLLBACK in it: the upgrade
+ *     runs as one transaction
+ *   return: error code
+ *   name(in): script name, for the messages
+ *   buf(in): script text
+ */
 static int
-upgradedb_execute_sql_buffer (const char *buf)
+upgradedb_execute_sql_buffer (const char *name, const char *buf)
 {
   DB_SESSION *session = NULL;
   int error = NO_ERROR;
   int stmt_count = 0;
+  int stmt_line = 0;
+  int line = 0, col = 0;
+  DB_SESSION_ERROR *errors = NULL;
 
   session = db_open_buffer (buf);
   if (session == NULL)
@@ -5753,12 +5778,15 @@ upgradedb_execute_sql_buffer (const char *buf)
 	{
 	  error = ER_GENERIC_ERROR;
 	}
-      goto end;
+      goto error_exit;
     }
 
   stmt_count = db_statement_count (session);
   for (int i = 0; i < stmt_count; i++)
     {
+      /* db_execute_statement () frees the statement, so read its line first */
+      stmt_line = db_get_start_line (session, i + 1);
+
       int stmt_id = db_compile_statement (session);
       if (stmt_id < 0)
 	{
@@ -5768,6 +5796,17 @@ upgradedb_execute_sql_buffer (const char *buf)
       if (stmt_id == 0)
 	{
 	  break;
+	}
+
+      /* ROLLBACK TO SAVEPOINT and the EXECUTE of a prepared COMMIT too */
+      CUBRID_STMT_TYPE stmt_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_id);
+      if (stmt_type == CUBRID_STMT_COMMIT_WORK || stmt_type == CUBRID_STMT_ROLLBACK_WORK)
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+						 UPGRADEDB_MSG_SCRIPT_TRANSACTION_STATEMENT), name,
+				 db_get_start_line (session, stmt_id));
+	  error = ER_FAILED;
+	  goto end;
 	}
 
       DB_QUERY_RESULT *res = NULL;
@@ -5781,6 +5820,34 @@ upgradedb_execute_sql_buffer (const char *buf)
 	  break;
 	}
       error = NO_ERROR;
+    }
+
+  if (error == NO_ERROR)
+    {
+      goto end;
+    }
+
+error_exit:
+  errors = db_get_errors (session);
+  if (errors != NULL)
+    {
+      /* also sets the parser message as the current error, which upgradedb_run () prints */
+      (void) db_get_next_error (errors, &line, &col);
+    }
+  if (line <= 0)
+    {
+      line = stmt_line;
+    }
+
+  if (line > 0)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_SCRIPT_FAILED_AT_LINE), name, line);
+    }
+  else
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_SCRIPT_FAILED_AT_UNKNOWN_LINE), name);
     }
 
 end:
@@ -6140,7 +6207,7 @@ upgradedb_process_internal_scripts (const UPGRADEDB_SCRIPT_LIST * script_list, U
 	  return error;
 	}
 
-      error = upgradedb_process_script (buf, len, op);
+      error = upgradedb_process_script (script_list->file_names[i], buf, len, op);
       free_and_init (buf);
       if (error != NO_ERROR)
 	{
