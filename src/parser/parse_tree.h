@@ -2517,6 +2517,11 @@ struct pt_expr_info
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int pred_order;		/* for view-merge or predicate-push. pred is ordered by pred_order in qo_discover_edges */
+  bool rand_reseeds;		/* a seeded random call the client evaluates: its seed may change from row to row, so
+				 * every evaluation reseeds */
+  UINT64 rand_execution;	/* the statement execution (parser->rand_execution) that decided rand_reseeds and, for a
+				 * fixed seed, seeded rand_buf; 0 for none; a copy starts with none */
+  struct drand48_data rand_buf;	/* a fixed-seed call's generator, as the server keeps one in the arithmetic node */
 };
 
 /* FILE PATH INFO */
@@ -2626,6 +2631,8 @@ struct pt_insert_info
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */
   PT_NODE *odku_non_null_attrs;	/* attributes with not null constraint in odku assignments */
+  PT_NODE *default_values;	/* INSERT ... SELECT on a view: the DEFAULTs of the view for the last attributes of
+				 * attr_list, which the statement leaves out; the source does not select them */
   int has_uniques;		/* class has unique constraints */
   SERVER_INSERT_ALLOWED server_allowed;	/* is insert allowed on server */
   unsigned execute_with_commit_allowed:1;	/* true, if execute with commit allowed. */
@@ -4114,6 +4121,10 @@ struct pt_static_sql_star
   PT_STATIC_SQL_STAR *next;
 };
 
+/* parser->rand_execution outside any statement execution; each seeded random call evaluated there is a statement of
+ * its own */
+#define PT_RAND_OUTSIDE_EXECUTION 1
+
 struct parser_context
 {
   PT_INT_FUNCTION next_char;	/* the next character function */
@@ -4216,6 +4227,9 @@ struct parser_context
 
   long int lrand;		/* integer random value used by rand() */
   double drand;			/* floating-point random value used by drand() */
+  UINT64 rand_execution;	/* the statement execution running now, for the fixed-seed random calls' generators;
+				 * PT_RAND_OUTSIDE_EXECUTION when none runs */
+  UINT64 rand_executions;	/* the last number given to a statement execution; never given twice */
   UINT64 uuidv7_last_ms;	/* last used millisecond timestamp for local UUIDv7 generation */
   UINT8 uuidv7_seq;		/* local UUIDv7 sequence within the same millisecond */
 
@@ -4238,6 +4252,7 @@ struct parser_context
   int static_sql_edit_status;	/* 0: not collected, 1: collected, -1: can not be expressed as text edits */
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
+  char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
 
   HIDE_PWD_INFO hide_pwd_info;
