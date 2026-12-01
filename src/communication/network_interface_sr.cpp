@@ -158,6 +158,7 @@ static bool net_check_packed_lockhint (const char *packed, int packed_size);
 static bool net_check_packed_oid_set (const char *request, int reqlen, const char *ptr);
 static bool net_check_copyarea_sizes (int num_objs, int packed_desc_size, int content_size,
 				      int extra_size_per_obj);
+static bool net_check_copyarea_objects (LC_COPYAREA *copy_area, int content_size, bool is_repl);
 static bool auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name);
 static char *cdc_flashback_unpack_bounded_string (char *ptr, char *request, int reqlen, char **out_string);
 
@@ -1394,6 +1395,129 @@ net_check_copyarea_sizes (int num_objs, int packed_desc_size, int content_size, 
 }
 
 /*
+ * net_check_copyarea_objects - check where the objects of a received copy area lie in its content
+ *
+ * return: true if every object lies within the content, false otherwise (the error is set)
+ *
+ *   copy_area(in): copy area whose object descriptors were unpacked from the request
+ *   content_size(in): number of content bytes received into the copy area
+ *   is_repl(in): true for a copy area of NET_SERVER_LC_REPL_FORCE, false for one of NET_SERVER_LC_FORCE
+ *
+ * NOTE: The offset and the length of each object come from the client, and the server reads and writes the object at
+ *       mem + offset. The copy area does not keep content_size, so check the objects before the copy area is forced.
+ *       - LC_FORCE: A deleted object has no record (-1 for both), see locator_mflush (). The record of an
+ *         instance may grow by its MVCC header up to the size LC_RECDES_TO_GET_ONEOBJ () gives it, and the client
+ *         reserves the room for it after each record, so the room must lie within the content and the next object
+ *         must start after it. An inserted or updated instance carries at least the header the client writes
+ *         (OR_MVCC_INSERT_HEADER_SIZE), which the server adjusts in place.
+ *       - LC_REPL_FORCE: Every object carries its key value, its prior value if LC_ONEOBJ_HAS_PRIOR_VALUE is set,
+ *         and its record if any. xlocator_repl_force ()
+ *         writes the representation id into the record of any operation other than a deletion before it rejects an
+ *         unknown operation, so only the operations the log applier sends are accepted.
+ *       The sums are computed in INT64 so that they do not overflow.
+ */
+static bool
+net_check_copyarea_objects (LC_COPYAREA *copy_area, int content_size, bool is_repl)
+{
+  LC_COPYAREA_MANYOBJS *mobjs;
+  LC_COPYAREA_ONEOBJ *obj;
+  int operation;
+  INT64 end, prev_end = 0;
+  int i;
+
+  mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copy_area);
+  for (i = 0; i < mobjs->num_objs; i++)
+    {
+      obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mobjs, i);
+      operation = (int) obj->operation;
+
+      if (is_repl)
+	{
+	  switch (operation)
+	    {
+	    case LC_FLUSH_INSERT:
+	    case LC_FLUSH_INSERT_PRUNE:
+	    case LC_FLUSH_INSERT_PRUNE_VERIFY:
+	    case LC_FLUSH_INSERT_OOS:
+	    case LC_FLUSH_DELETE:
+	    case LC_FLUSH_UPDATE:
+	    case LC_FLUSH_UPDATE_PRUNE:
+	    case LC_FLUSH_UPDATE_PRUNE_VERIFY:
+	    case LC_FLUSH_REUSE_OOS:
+	      break;
+	    default:
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_BADFORCE_OPERATION, 4, operation, obj->oid.volid,
+		      obj->oid.pageid, obj->oid.slotid);
+	      return false;
+	    }
+	}
+      else if (operation == LC_FLUSH_DELETE)
+	{
+	  if (obj->offset != -1 || obj->length != -1)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, -1,
+		      (obj->offset != -1) ? obj->offset : obj->length);
+	      return false;
+	    }
+	  continue;
+	}
+
+      if (obj->offset < 0 || obj->length < 0)
+	{
+	  /* 0 is the smallest valid value */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, 0,
+		  (obj->offset < 0) ? obj->offset : obj->length);
+	  return false;
+	}
+
+      /* The client places the objects of LC_FORCE one after another, each with its room. An object must not overlap
+       * the room of the one before it, which may grow into it before the object is forced. */
+      if (!is_repl && obj->offset < prev_end)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, (int) MIN (prev_end, INT_MAX),
+		  obj->offset);
+	  return false;
+	}
+
+      end = (INT64) obj->offset + obj->length;
+      if (!is_repl && !OID_IS_ROOTOID (&obj->class_oid))
+	{
+	  if ((LC_IS_FLUSH_INSERT (obj->operation) || LC_IS_FLUSH_UPDATE (obj->operation))
+	      && obj->length < OR_MVCC_INSERT_HEADER_SIZE)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, OR_MVCC_INSERT_HEADER_SIZE,
+		      obj->length);
+	      return false;
+	    }
+	  end += OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE;
+	}
+
+      if (end > content_size)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, (int) MIN (end, INT_MAX),
+		  content_size);
+	  return false;
+	}
+
+      /* The client writes the header of an instance with the INSID flag only (see tf_mem_to_disk ()), and the server
+       * adjusts it in place within the room after it, assuming that header. No other record flag (e.g. HAS_OOS) may
+       * come from the client. */
+      if (!is_repl && !OID_IS_ROOTOID (&obj->class_oid)
+	  && (LC_IS_FLUSH_INSERT (obj->operation) || LC_IS_FLUSH_UPDATE (obj->operation))
+	  && OR_GET_RECORD_FLAGS (copy_area->mem + obj->offset) != OR_MVCC_FLAG_VALID_INSID)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_BAD_OBJECT_TYPE, 3, obj->oid.volid, obj->oid.pageid,
+		  obj->oid.slotid);
+	  return false;
+	}
+
+      prev_end = end;
+    }
+
+  return true;
+}
+
+/*
  * net_check_packed_lockset - check the counts of a lockset that the client packed with locator_pack_lockset ()
  *
  * return: true if the counts are valid, false otherwise (the error is set)
@@ -1731,6 +1855,12 @@ slocator_repl_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	      reply_mobjs->num_objs = 0;
 	    }
 
+	  if (!net_check_copyarea_objects (copy_area, content_size, true))
+	    {
+	      css_send_abort_to_client (thread_p->conn_entry, rid);
+	      goto exit_on_error;
+	    }
+
 	  success = xlocator_repl_force (thread_p, copy_area, &reply_copy_area);
 
 	  /*
@@ -1922,6 +2052,13 @@ slocator_force (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int req
 		  css_send_abort_to_client (thread_p->conn_entry, rid);
 		  goto end;
 		}
+	    }
+
+	  /* the content is received only when content_size > 0, but the objects are forced in both cases */
+	  if (!net_check_copyarea_objects (copy_area, content_size, false))
+	    {
+	      css_send_abort_to_client (thread_p->conn_entry, rid);
+	      goto end;
 	    }
 
 	  success = xlocator_force (thread_p, copy_area, num_ignore_error_list, ignore_error_list);

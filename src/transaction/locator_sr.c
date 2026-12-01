@@ -203,6 +203,9 @@ static int locator_repl_get_prior_value (DB_VALUE * prior_value, LC_COPYAREA * f
 					 int key_length);
 static void locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, LC_COPYAREA_ONEOBJ * obj,
 						DB_VALUE * key_value, int err_code, const char *err_msg);
+static int locator_repl_fail_object (THREAD_ENTRY * thread_p, LC_COPYAREA ** reply_area, RECDES * reply_recdes,
+				     LC_COPYAREA_ONEOBJ * obj, DB_VALUE * key_value, DB_VALUE * prior_value,
+				     bool key_unpack_failed, bool * row_topop_active, LOG_LSA * oneobj_lsa);
 
 /* *INDENT-OFF* */
 static int locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID * oid, RECDES * ikdrecdes,
@@ -9104,7 +9107,7 @@ locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, R
 /*
  * locator_repl_get_key_value () - read pkey value from copy_area
  *
- * return: length of unpacked key value
+ * return: length of unpacked key value, or -1 if it cannot be read
  *
  *   key_value(out): primary key value
  *   force_area(in):
@@ -9118,8 +9121,70 @@ locator_repl_get_key_value (DB_VALUE * key_value, LC_COPYAREA * force_area, LC_C
 
   start_ptr = ptr = force_area->mem + obj->offset;
   ptr = or_unpack_mem_value (ptr, key_value);
+  if (ptr == NULL)
+    {
+      return -1;
+    }
 
   return (int) (ptr - start_ptr);
+}
+
+/*
+ * locator_repl_fail_object () - fail an object of a replication force area before its apply starts
+ *
+ * return: NO_ERROR if the caller goes on with the next object, an error code if the whole force area fails
+ *
+ *   thread_p(in):
+ *   reply_area(in/out): copy area to report the errors of the objects
+ *   reply_recdes(in/out): free part of reply_area
+ *   obj(in): object that failed
+ *   key_value(in/out): primary key value of the object, cleared
+ *   prior_value(in/out): value packed after the key, cleared
+ *   key_unpack_failed(in): true if key_value could not be read within the object
+ *   row_topop_active(in/out): whether the system operation of the current apply group is open
+ *   oneobj_lsa(in): start of the system operation of the current apply group
+ *
+ * NOTE: The error is already set. The object fails the same way as one whose apply fails in xlocator_repl_force ():
+ *       a failed OOS item fails the whole force area, and a failed heap row fails with the OOS items before it, which
+ *       belong to its apply group. An object that may not follow an open apply group fails the whole force area, as
+ *       xlocator_repl_force () rejects it.
+ */
+static int
+locator_repl_fail_object (THREAD_ENTRY * thread_p, LC_COPYAREA ** reply_area, RECDES * reply_recdes,
+			  LC_COPYAREA_ONEOBJ * obj, DB_VALUE * key_value, DB_VALUE * prior_value,
+			  bool key_unpack_failed, bool * row_topop_active, LOG_LSA * oneobj_lsa)
+{
+  assert (er_errid () != NO_ERROR);
+
+  if (key_unpack_failed)
+    {
+      /* do not report a key read partly or out of the object */
+      pr_clear_value (key_value);
+      db_make_null (key_value);
+    }
+
+  if (LC_IS_FLUSH_OOS_ITEM (obj->operation)
+      || (*row_topop_active && !LC_IS_FLUSH_INSERT (obj->operation) && !LC_IS_FLUSH_UPDATE (obj->operation)))
+    {
+      /* An OOS item, or an object other than the heap row that the open apply group waits for, fails the whole
+       * force area. The caller clears the OOS items of the apply group. */
+      return er_errid ();
+    }
+
+  locator_repl_add_error_to_copyarea (reply_area, reply_recdes, obj, key_value, er_errid (), er_msg ());
+
+  if (*row_topop_active)
+    {
+      /* undo the OOS items of the apply group with the heap row */
+      (void) xtran_server_end_topop (thread_p, LOG_RESULT_TOPOP_ABORT, oneobj_lsa);
+      *row_topop_active = false;
+    }
+  thread_p->oos_oids.clear ();
+
+  pr_clear_value (key_value);
+  pr_clear_value (prior_value);
+
+  return NO_ERROR;
 }
 
 /*
@@ -9182,6 +9247,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   HFID prev_hfid = HFID_INITIALIZER;
   int has_index;
   bool row_topop_active = false;
+  bool key_unpack_failed;
 
   thread_p->oos_oids.clear ();
 
@@ -9206,10 +9272,29 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   for (i = 0; i < mobjs->num_objs; i++)
     {
       er_clear ();
+      key_unpack_failed = false;
 
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 
+      /* slocator_repl_force () checked that the object lies within the content. Check that the key and the prior
+       * value lie within the object once they are read; reading them is not bounded by the object. */
       packed_key_value_len = locator_repl_get_key_value (&key_value, force_area, obj);
+      if (packed_key_value_len < 0 || packed_key_value_len > obj->length)
+	{
+	  if (packed_key_value_len < 0)
+	    {
+	      if (er_errid () == NO_ERROR)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+		}
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, packed_key_value_len, obj->length);
+	    }
+	  goto fail_object_with_bad_key;
+	}
+
       has_prior_value = LC_ONEOBJ_HAS_PRIOR_VALUE (obj);
       if (has_prior_value)
 	{
@@ -9217,18 +9302,31 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 								     packed_key_value_len);
 	  if (packed_prior_value_len < 0)
 	    {
-	      /* fail this object only, as a failed force does below */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      locator_repl_add_error_to_copyarea (reply_area, &reply_recdes, obj, &key_value, er_errid (), er_msg ());
-	      num_continue_on_error++;
-	      pr_clear_value (&key_value);
-	      pr_clear_value (&prior_value);
-	      continue;
+	      goto fail_object;
+	    }
+	  if ((INT64) packed_key_value_len + packed_prior_value_len > obj->length)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2,
+		      (int) MIN ((INT64) packed_key_value_len + packed_prior_value_len, INT_MAX), obj->length);
+	      goto fail_object;
 	    }
 	  packed_key_value_len += packed_prior_value_len;
 	}
 
       LC_REPL_RECDES_FOR_ONEOBJ (force_area, obj, packed_key_value_len, &recdes);
+
+      /* the representation id and the MVCC header of a heap record are adjusted in place, so the record must hold the
+       * header its own flags give. An OOS item is not a heap record. */
+      if (!LC_IS_FLUSH_OOS_ITEM (obj->operation)
+	  && (LC_IS_FLUSH_INSERT (obj->operation) || LC_IS_FLUSH_UPDATE (obj->operation))
+	  && !heap_recdes_has_valid_header (&recdes))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2,
+		  (recdes.length >= OR_MVCC_MIN_HEADER_SIZE) ? OR_HEADER_SIZE (recdes.data) : OR_MVCC_MIN_HEADER_SIZE,
+		  recdes.length);
+	  goto fail_object;
+	}
 
       error_code = heap_get_class_hfid (thread_p, &obj->class_oid, &obj->hfid, NULL);
       if (error_code != NO_ERROR)
@@ -9434,6 +9532,19 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	{
 	  thread_p->oos_oids.clear ();
 	}
+      continue;
+
+    fail_object_with_bad_key:
+      key_unpack_failed = true;
+    fail_object:
+      /* the object fails before its apply starts */
+      error_code = locator_repl_fail_object (thread_p, reply_area, &reply_recdes, obj, &key_value, &prior_value,
+					     key_unpack_failed, &row_topop_active, &oneobj_lsa);
+      if (error_code != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+      num_continue_on_error++;
     }
 
   if (row_topop_active)
