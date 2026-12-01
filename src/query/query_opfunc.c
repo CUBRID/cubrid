@@ -7894,7 +7894,7 @@ exit:
  *   class_value(in) : the class object
  *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
  *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
- *                     class was never analyzed
+ *                     class was never analyzed. A class analyzed before the strategy was recorded has the time only.
  *   op(in)          : which of the two to return
  */
 int
@@ -7923,15 +7923,14 @@ qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, D
       return error;
     }
 
-  /* UNKNOWN: a record written before the strategy field; neither value is shown without the other */
-  if (cls_info_p->ci_time_stamp != 0 && cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
+  if (cls_info_p->ci_time_stamp != 0)
     {
       if (op == T_CLASS_LAST_ANALYZED_BY_OID)
 	{
 	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
 	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
 	}
-      else
+      else if (cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
 	{
 	  assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
 	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
