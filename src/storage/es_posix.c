@@ -57,8 +57,9 @@ typedef int mode_t;
 /* es_posix_base_dir - */
 char es_base_dir[PATH_MAX] = { 0 };
 
-static void es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname,
-				char *filename);
+static int es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname,
+			       char *filename);
+static int es_make_file_name (char *filename, const char *metaname, const char *key);
 static void es_rename_path (const char *src, char *tgt, char *metaname);
 
 static int es_abs_open (const char *abs_path, int flags);
@@ -70,19 +71,21 @@ static int es_os_rename_file_abs (const char *src, const char *dst);
 /*
  * es_posix_get_unique_name - make unique path string for external file
  *
- * return: none
+ * return: error code, ER_ES_INVALID_PATH or NO_ERROR
  * dirname1(out): first level directory name which is generated
  * dirname2(out): second level directory name which is generated
  * dir_prefix(in): prefix of the generated directory names (ES_POSIX_TEMP_DIR_PREFIX or ES_POSIX_DIR_PREFIX)
  * metaname(in): meta name, the first part of the file name
  * filename(out): generated file name
  */
-static void
+static int
 es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname, char *filename)
 {
   UINT64 unum;
   int hashval;
   int r;
+  int ret;
+  char key[NAME_MAX];
 
 #if defined(SERVER_MODE)
   THREAD_ENTRY *thread_p;
@@ -102,13 +105,63 @@ es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, cons
   unum = es_get_unique_num ();
 
   /* make a file name & a dir name */
-  snprintf (filename, NAME_MAX, "%s.%020llu_%04d", metaname, (unsigned long long) unum, r % 10000);
+  snprintf (key, NAME_MAX, "%020llu_%04d", (unsigned long long) unum, r % 10000);
+  ret = es_make_file_name (filename, metaname, key);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
   hashval = es_name_hash_func (ES_POSIX_HASH1, filename);
   snprintf (dirname1, NAME_MAX, "%s%03d", dir_prefix, hashval);
 
   hashval = es_name_hash_func (ES_POSIX_HASH2, filename);
   snprintf (dirname2, NAME_MAX, "%s%03d", dir_prefix, hashval);
+
+  return NO_ERROR;
+}
+
+/*
+ * es_make_file_name - make a file name "<meta>.<key>" that fits in a char[NAME_MAX] buffer
+ *
+ * return: error code, ER_ES_INVALID_PATH or NO_ERROR
+ * filename(out): generated file name
+ * metaname(in): meta name, truncated if the name would be too long
+ * key(in): key of the file
+ *
+ * Note: The key (the text after the last '.') identifies the file in the lob locator tree of the transaction, so it is
+ *       never truncated: a truncated key could collide with the key of another file. Only the meta is truncated.
+ */
+static int
+es_make_file_name (char *filename, const char *metaname, const char *key)
+{
+  size_t key_len, meta_len;
+
+  assert (metaname != NULL);
+  if (metaname == NULL)
+    {
+      metaname = "";
+    }
+
+  key_len = strlen (key);
+  if (key_len + 2 > NAME_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, key);
+      return ER_ES_INVALID_PATH;
+    }
+
+  meta_len = strlen (metaname);
+  if (meta_len > NAME_MAX - 2 - key_len)
+    {
+      meta_len = NAME_MAX - 2 - key_len;
+    }
+
+  snprintf (filename, NAME_MAX, "%.*s.%s", (int) meta_len, metaname, key);
+
+  assert (strlen (filename) <= NAME_MAX - 1);
+  assert (strcmp (strrchr (filename, '.') + 1, key) == 0);
+
+  return NO_ERROR;
 }
 
 /*
@@ -337,7 +390,11 @@ xes_posix_create_file (char *new_path)
 retry:
   /* a new file is not referenced by any committed record yet, so it goes to a dedicated transient dir that is swept
    * at boot and shutdown */
-  es_get_unique_name (dirname1, dirname2, ES_POSIX_TEMP_DIR_PREFIX, ES_POSIX_TEMP_FILE_PREFIX, filename);
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_TEMP_DIR_PREFIX, ES_POSIX_TEMP_FILE_PREFIX, filename);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 #if defined (CUBRID_OWFS_POSIX_TWO_DEPTH_DIRECTORY)
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s%c%s", es_base_dir, PATH_SEPARATOR, dirname1, PATH_SEPARATOR,
 		dirname2, PATH_SEPARATOR, filename);
@@ -610,7 +667,12 @@ xes_posix_copy_file (const char *src_path, char *metaname, char *new_path)
 
 retry:
   /* create a target file */
-  es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  if (ret != NO_ERROR)
+    {
+      close (rd_fd);
+      return (int) ret;
+    }
 #if defined (CUBRID_OWFS_POSIX_TWO_DEPTH_DIRECTORY)
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s%c%s", es_base_dir, PATH_SEPARATOR, dirname1, PATH_SEPARATOR,
 		dirname2, PATH_SEPARATOR, filename);
@@ -721,7 +783,12 @@ xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const cha
 
 retry:
   /* create a target file */
-  es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  if (ret != NO_ERROR)
+    {
+      close (rd_fd);
+      return (int) ret;
+    }
 
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
   if (n < 0 || n >= PATH_MAX - 1)
@@ -844,7 +911,11 @@ xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, con
   char *p;
 
   /* Create a target file */
-  es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  if (ret != NO_ERROR)
+    {
+      return (int) ret;
+    }
 
   ret = snprintf (new_path, PATH_MAX, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
   if (ret < 0 || ret >= PATH_MAX)
