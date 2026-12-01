@@ -193,6 +193,8 @@ static const char *prohibited_classes[] = {
 static std::atomic <int64_t>  class_objects_atomic = 0;
 static std::atomic <int64_t>  total_objects_atomic = 0;
 static std::atomic <int64_t>  failed_objects_atomic = 0;
+/* the rows the fetchers of the class have fetched, for --sampling-test */
+static std::atomic <int64_t>  class_fetched_atomic = 0;
 // *INDENT-ON*
 
 static int64_t approximate_class_objects = 0;
@@ -1629,6 +1631,7 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
   int error = NO_ERROR;
   int nobjects = 0;
   int nfetched = -1;
+  int prev_nfetched = 0;	/* nfetched at the copy area before, for --sampling-test */
   OID last_oid;
   LC_COPYAREA *fetch_area;	/* Area where objects are received */
   LOCK lock = IS_LOCK;		/* Lock to acquire for the above purpose */
@@ -1678,8 +1681,14 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
 
 	      if (g_sampling_records > 0)
 		{
-		  if (nfetched >= g_sampling_records)
-		    break;
+		  /* nfetched counts the rows of this part: the fetchers of the class stop on the sum of theirs */
+		  int64_t delta = nfetched - prev_nfetched;
+
+		  prev_nfetched = nfetched;
+		  if (class_fetched_atomic.fetch_add (delta) + delta >= g_sampling_records)
+		    {
+		      break;
+		    }
 		}
 	    }
 	  else
@@ -2395,6 +2404,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
     }
 
   class_objects_atomic = 0;
+  class_fetched_atomic = 0;
   MARK_CLASS_PROCESSED (cl_no);
 
   /* Get the class data */
