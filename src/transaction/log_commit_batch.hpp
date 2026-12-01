@@ -20,8 +20,8 @@
  * log_commit_batch.hpp - commit batching window of the log flush daemon (server only)
  *
  * The window holds the daemon's drain until the waiters its last broadcast released are back. A waiter keeps in its
- * LOG_TDES the epoch current when its wait ended (the broadcast moves it under gc_mutex); its next flush wait is a
- * return while that epoch is still current.
+ * LOG_TDES the epoch current when it woke from its wait (the broadcast moves it under gc_mutex), or 0 when a flush
+ * ended the wait before it slept; its next flush wait is a return while that epoch is still current.
  * The rules are in log_commit_batch_policy.hpp.
  *
  * Windows has no window: its timer resolution cannot keep one under max_wait, and its porting layer has no condition

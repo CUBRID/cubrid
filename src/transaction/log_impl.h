@@ -572,7 +572,7 @@ struct log_tdes
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
 
-  UINT64 commit_batch_epoch;	/* epoch of the log flush broadcast that last released this index's flush waiter,
+  UINT64 commit_batch_epoch;	/* epoch of the broadcast that ended this index's last flush wait, 0 if none did,
 				 * kept across transactions: the next flush wait is a return while it is current */
 
 #if defined (SERVER_MODE)

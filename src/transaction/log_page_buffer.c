@@ -4223,6 +4223,8 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  if (!logpb_need_wal (flush_lsa))
 	    {
 	      pthread_mutex_unlock (&group_commit_info->gc_mutex);
+	      /* a flush ended the wait before a broadcast did */
+	      woken = false;
 	      break;
 	    }
 
@@ -4242,10 +4244,11 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	  need_wakeup_LFT = true;
 	}
 
-      if (woken)
+      if (tdes != NULL)
 	{
-	  /* the next flush wait of this index is a return while this epoch is current */
-	  tdes->commit_batch_epoch = epoch;
+	  /* only a wait a broadcast ended makes the next one a return, while that epoch is current; a stale epoch would
+	   * count the next wait again in the same cycle */
+	  tdes->commit_batch_epoch = woken ? epoch : 0;
 	}
     }
 #endif /* SERVER_MODE */
