@@ -234,8 +234,11 @@ extern int hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xa
 extern int hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl);
 extern void hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl);
 
+extern int hjoin_px_build_leader_append (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
+					 struct hjoin_px_build_worker **workers, int n_workers);
 extern struct hjoin_px_build_worker *hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
-								   XASL_NODE * clone_build_xasl, QUERY_ID query_id);
+								   XASL_NODE * clone_build_xasl, QUERY_ID query_id,
+								   bool append);
 extern int hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
 					 XASL_NODE * clone_build_xasl, VAL_DESCR * vd);
 extern void hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,

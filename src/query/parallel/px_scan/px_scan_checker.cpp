@@ -1360,13 +1360,18 @@ namespace parallel_scan
 	  }
 	/* Mark chain eligible for adaptive serial-to-parallel probe exchange promotion (CBRD-28345) when the block
 	 * contains a TARGET_HASH_PROBE stage and passes the same worker-safety & order rules as px_scan. */
-	if ((arg->type == BUILDLIST_PROC || arg->type == BUILDVALUE_PROC) && arg->spec_list != nullptr
+	if ((arg->type == BUILDLIST_PROC || arg->type == BUILDVALUE_PROC || arg->type == HASHBUILD_PROC)
+	    && arg->spec_list != nullptr
 	    && arg->spec_list->next == nullptr && arg->merge_spec == nullptr
 	    && (arg->parallelism < 0 || arg->parallelism >= 2)
 	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
 	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
 	    && !is_groupby_skip_parallel (arg)
-	    && (!is_flag_set (result, CANNOT_BUILDVALUE_OPT) || !is_flag_set (result, CANNOT_LIST_MERGE)))
+	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
+	     * workers, it has no exchange */
+	    && (arg->type == HASHBUILD_PROC
+		? (!is_flag_set (result, CANNOT_PARALLEL_SCAN) && !is_flag_set (result, CANNOT_LIST_MERGE))
+		: (!is_flag_set (result, CANNOT_BUILDVALUE_OPT) || !is_flag_set (result, CANNOT_LIST_MERGE))))
 	  {
 	    bool has_probe = false;
 	    bool has_dptr = (arg->dptr_list != nullptr);

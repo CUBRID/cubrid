@@ -77,6 +77,8 @@ namespace parallel_scan
       void gby_sync ();
       void set_orig_vd (VAL_DESCR *orig_vd);
       void set_worker_manager (void *worker_manager_p);
+      /* the workers add rows to a hash build that already holds the rows of its first scan */
+      void set_hashbuild_append ();
       void set_instnum_seed (INT64 already_emitted);
 
     private:
@@ -117,6 +119,7 @@ namespace parallel_scan
       std::vector<int> rownum_col_indices;	/* RENUMBER: ROWNUM positions in the valptr list */
       parallel_scan::atomic_instnum instnum_draw;	/* ATOMIC_DRAW */
       bool is_hashbuild = false;	/* HASHBUILD_PROC parallel 2-wave radix build */
+      bool hashbuild_append = false;	/* is_hashbuild, and the build already holds rows */
       void *worker_manager_p = nullptr;
       std::vector<struct hjoin_px_build_worker *> build_workers;
   };

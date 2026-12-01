@@ -1877,6 +1877,69 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   return NO_ERROR;
 }
 
+/*
+ * hjoin_build_store_tuple () - a packed build row goes into the table in memory or into the file of its partition
+ *   in_filter(in): the row's key is in the runtime filter already
+ */
+static int
+hjoin_build_store_tuple (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, UINT32 h32, UINT64 h64, char *tpl,
+			 UINT32 tpl_size, bool in_filter)
+{
+  int err = NO_ERROR;
+
+  bs->total_rows++;
+
+  if (bs->rtf_live_during_spill && bs->rtf != NULL)
+    {
+      if (bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
+	{
+	  hjoin_rtf_destroy (bs->rtf);
+	  bs->rtf = NULL;
+	  bs->rtf_live_during_spill = false;
+	}
+      else if (!in_filter)
+	{
+	  hjoin_rtf_insert_hash64 (bs->rtf, h64);
+	  bs->rtf->n_keys++;
+	}
+    }
+
+  if (!bs->spilled)
+    {
+      err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, tpl, tpl_size);
+      if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
+	{
+	  err = hjoin_build_shrink_resident (thread_p, bs);
+	}
+    }
+  else
+    {
+      int p = hjoin_part_of_hash (h64, bs->num_parts);
+      if (p < bs->resident_parts && bs->ht0 != NULL)
+	{
+	  err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, tpl, tpl_size);
+	  if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
+	    {
+	      err = hjoin_build_shrink_resident (thread_p, bs);
+	    }
+	}
+      else
+	{
+	  err = hjoin_build_open_spill_part (thread_p, bs, p);
+	  if (err == NO_ERROR)
+	    {
+	      err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], tpl);
+	      if (err == NO_ERROR)
+		{
+		  bs->spilled_rows++;
+		}
+	    }
+	}
+    }
+
+  return err;
+}
+
 int
 hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DESCR * vd)
 {
@@ -2014,55 +2077,7 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
       goto cleanup;
     }
 
-  bs->total_rows++;
-
-  if (bs->rtf_live_during_spill && bs->rtf != NULL)
-    {
-      if (bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
-	{
-	  hjoin_rtf_destroy (bs->rtf);
-	  bs->rtf = NULL;
-	  bs->rtf_live_during_spill = false;
-	}
-      else
-	{
-	  hjoin_rtf_insert_hash64 (bs->rtf, h64);
-	  bs->rtf->n_keys++;
-	}
-    }
-
-  if (!bs->spilled)
-    {
-      err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, bs->tpl_buf, tpl_size);
-      if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
-	{
-	  err = hjoin_build_shrink_resident (thread_p, bs);
-	}
-    }
-  else
-    {
-      int p = hjoin_part_of_hash (h64, bs->num_parts);
-      if (p < bs->resident_parts && bs->ht0 != NULL)
-	{
-	  err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, bs->tpl_buf, tpl_size);
-	  if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
-	    {
-	      err = hjoin_build_shrink_resident (thread_p, bs);
-	    }
-	}
-      else
-	{
-	  err = hjoin_build_open_spill_part (thread_p, bs, p);
-	  if (err == NO_ERROR)
-	    {
-	      err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], bs->tpl_buf);
-	      if (err == NO_ERROR)
-		{
-		  bs->spilled_rows++;
-		}
-	    }
-	}
-    }
+  err = hjoin_build_store_tuple (thread_p, bs, h32, h64, bs->tpl_buf, tpl_size, false);
 
 cleanup:
   if (bs->key_conv_buf != NULL)
@@ -2282,6 +2297,8 @@ struct hjoin_px_build_worker
   UINT64 local_null_rows;
   UINT64 local_spilled_rows;
   bool finished;
+  bool append;			/* every row goes to the worker's own partition files: the leader adds them to a build
+				 * that already holds rows */
 };
 
 static char *
@@ -2329,7 +2346,7 @@ hjoin_atomic_fetch_min (std::atomic<int> & target, int val)
 
 HJOIN_PX_BUILD_WORKER *
 hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, XASL_NODE * clone_build_xasl,
-			      QUERY_ID query_id)
+			      QUERY_ID query_id, bool append)
 {
   (void) thread_p;
   (void) clone_build_xasl;
@@ -2347,6 +2364,7 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
   w->query_id = query_id;
   w->key_cnt = bs->key_cnt;
   w->col_cnt = bs->col_cnt;
+  w->append = append;
 
   w->key_conv_buf = (DB_VALUE *) calloc (w->key_cnt, sizeof (DB_VALUE));
   if (w->key_conv_buf == NULL)
@@ -2360,9 +2378,14 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
       db_make_null (&w->key_conv_buf[i]);
     }
 
-  if (bs->want_rtf)
+  if (append ? (bs->rtf != NULL) : bs->want_rtf)
     {
       size_t n_words = (bs->px_rtf_word_mask > 0) ? (size_t) (bs->px_rtf_word_mask + 1) : 16384;
+      if (append)
+	{
+	  /* merged into the filter the build already has */
+	  n_words = (size_t) (bs->rtf->word_mask + 1);
+	}
       w->w_rtf = hjoin_rtf_alloc (n_words);
       if (w->w_rtf == NULL)
 	{
@@ -2471,7 +2494,7 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
     int res_parts = bs->px_resident_parts.load (std::memory_order_acquire);
     int p = hjoin_part_of_hash (h64, bs->num_parts);
 
-    if (p < res_parts)
+    if (!w->append && p < res_parts)
       {
 	size_t slice = hjoin_radix_slice (h64);
 	size_t rec_bytes = sizeof (HJOIN_ENTRY) + tpl_size;
@@ -3064,6 +3087,204 @@ hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_
 
   bs->px_finalized = true;
   return NO_ERROR;
+}
+/* *INDENT-ON* */
+
+/*
+ * hjoin_build_append_list () - the rows of a worker's file are stored in the build one by one
+ */
+static int
+hjoin_build_append_list (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, QFILE_LIST_ID * list, bool in_filter,
+			 DB_VALUE * key_raw, const DB_VALUE ** key_ptrs)
+{
+  QFILE_LIST_SCAN_ID scan;
+  QFILE_TUPLE_RECORD rec = QFILE_TUPLE_RECORD_INITIALIZER;
+  SCAN_CODE sc;
+  int err = NO_ERROR;
+
+  if (qfile_open_list_scan (list, &scan) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  while (err == NO_ERROR && (sc = qfile_scan_list_next (thread_p, &scan, &rec, PEEK)) == S_SUCCESS)
+    {
+      bool any_null = false;
+
+      for (int i = 0; i < bs->key_cnt && err == NO_ERROR && !any_null; i++)
+	{
+	  bool is_null = false;
+	  bool nc = qfile_col_body_needs_copy (&bs->type_list.column_layout_array[i], bs->type_list.domp[i]);
+
+	  pr_clear_value (&key_raw[i]);
+	  err = qfile_slot_read_column_value (&rec, i, bs->type_list.domp[i], &key_raw[i], nc, &is_null);
+	  if (err == NO_ERROR && !is_null)
+	    {
+	      int crc = hjoin_convert_key_value (&bs->key_domains[i], false, &key_raw[i], &bs->key_conv_buf[i],
+						 &key_ptrs[i]);
+	      if (crc < 0)
+		{
+		  err = ER_FAILED;
+		}
+	      is_null = (crc == 0);
+	    }
+	  any_null = is_null;
+	}
+      if (err == NO_ERROR && !any_null)
+	{
+	  UINT32 h32 = hjoin_hash_key_values (key_ptrs, bs->key_cnt);
+
+	  err = hjoin_build_store_tuple (thread_p, bs, h32, hjoin_mix64 (h32), rec.tpl,
+					 (UINT32) QFILE_GET_TUPLE_LENGTH (rec.tpl), in_filter);
+	}
+      for (int i = 0; i < bs->key_cnt; i++)
+	{
+	  hjoin_clear_val_fast (&bs->key_conv_buf[i]);
+	}
+    }
+  qfile_close_scan (thread_p, &scan);
+  if (err == NO_ERROR && sc == S_ERROR)
+    {
+      err = ER_FAILED;
+    }
+  return err;
+}
+
+/*
+ * hjoin_px_build_leader_append () - the rows workers wrote after the build's first scan ended (the spilled partitions
+ *				     of a hash join in the build's input) are added to the build
+ *
+ * A file of a partition the build keeps on disk is handed over as it is; the rows of a partition the build keeps in
+ * memory, and the rows the runtime filter does not know yet, are stored one by one.
+ */
+/* *INDENT-OFF* */
+int
+hjoin_px_build_leader_append (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, HJOIN_PX_BUILD_WORKER ** workers,
+			      int n_workers)
+{
+  HJOIN_BUILD_STATE *bs = orig_build_xasl->proc.hashbuild.build_state;
+  DB_VALUE *key_raw = NULL;
+  const DB_VALUE **key_ptrs = NULL;
+  bool in_filter = false;
+  int err = NO_ERROR;
+
+  assert (bs != NULL && !bs->finalized);
+
+  for (int wi = 0; wi < n_workers; wi++)
+    {
+      if (workers[wi] != NULL)
+	{
+	  bs->null_key_rows += workers[wi]->local_null_rows;
+	}
+    }
+
+  if (bs->rtf != NULL)
+    {
+      bool mergeable = true;
+
+      for (int wi = 0; wi < n_workers; wi++)
+	{
+	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
+	  if (w != NULL && w->local_rows > 0 && (w->w_rtf == NULL || w->w_rtf->word_mask != bs->rtf->word_mask))
+	    {
+	      mergeable = false;
+	    }
+	}
+      if (mergeable)
+	{
+	  size_t nw = (size_t) (bs->rtf->word_mask + 1);
+
+	  for (int wi = 0; wi < n_workers; wi++)
+	    {
+	      HJOIN_PX_BUILD_WORKER *w = workers[wi];
+	      if (w == NULL || w->w_rtf == NULL || w->local_rows == 0)
+		{
+		  continue;
+		}
+	      for (size_t i = 0; i < nw; i++)
+		{
+		  bs->rtf->words[i] |= w->w_rtf->words[i];
+		}
+	      bs->rtf->n_keys += w->w_rtf->n_keys;
+	    }
+	  in_filter = true;
+	}
+      else
+	{
+	  /* the filter would not know these rows: the build goes on without one */
+	  hjoin_rtf_destroy (bs->rtf);
+	  bs->rtf = NULL;
+	  bs->rtf_live_during_spill = false;
+	  bs->px_rtf_aborted = true;
+	}
+    }
+
+  for (int p = 0; p < bs->num_parts && err == NO_ERROR; p++)
+    {
+      for (int wi = 0; wi < n_workers && err == NO_ERROR; wi++)
+	{
+	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
+	  QFILE_LIST_ID *list = (w != NULL) ? w->w_build_spill[p] : NULL;
+
+	  if (list == NULL)
+	    {
+	      continue;
+	    }
+	  w->w_build_spill[p] = NULL;
+	  if (list->tuple_cnt > 0 && p >= bs->resident_parts && (bs->rtf == NULL || in_filter))
+	    {
+	      assert (bs->spilled);
+	      bs->total_rows += (UINT64) list->tuple_cnt;
+	      bs->spilled_rows += (UINT64) list->tuple_cnt;
+	      bs->extra_build_spill[p].push_back (list);
+	      continue;
+	    }
+	  if (list->tuple_cnt > 0)
+	    {
+	      if (key_raw == NULL)
+		{
+		  key_raw = (DB_VALUE *) calloc (bs->key_cnt, sizeof (DB_VALUE));
+		  key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * bs->key_cnt);
+		  if (key_raw == NULL || key_ptrs == NULL)
+		    {
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			      sizeof (DB_VALUE) * bs->key_cnt);
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		    }
+		  else
+		    {
+		      for (int i = 0; i < bs->key_cnt; i++)
+			{
+			  db_make_null (&key_raw[i]);
+			}
+		    }
+		}
+	      if (err == NO_ERROR)
+		{
+		  err = hjoin_build_append_list (thread_p, bs, list, in_filter, key_raw, key_ptrs);
+		}
+	    }
+	  qfile_destroy_list (thread_p, list);
+	  QFILE_FREE_AND_INIT_LIST_ID (list);
+	}
+    }
+
+  if (bs->rtf != NULL && bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
+    {
+      hjoin_rtf_destroy (bs->rtf);
+      bs->rtf = NULL;
+      bs->rtf_live_during_spill = false;
+    }
+
+  if (key_raw != NULL)
+    {
+      for (int i = 0; i < bs->key_cnt; i++)
+	{
+	  pr_clear_value (&key_raw[i]);
+	}
+    }
+  free (key_raw);
+  free (key_ptrs);
+  return err;
 }
 /* *INDENT-ON* */
 
@@ -5337,7 +5558,7 @@ hjoin_p2_px_destroy (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx)
 /* *INDENT-OFF* */
 static int
 hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, int stage_level,
-		       XASL_STATE * xasl_state, UINT64 total_probe_pages, hjoin_p2_px_ctx ** out_ctx)
+		       XASL_STATE * xasl_state, UINT64 total_pages, hjoin_p2_px_ctx ** out_ctx)
 {
   *out_ctx = nullptr;
 
@@ -5366,12 +5587,12 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
     {
       return NO_ERROR;
     }
-  if (root_xasl->type != BUILDLIST_PROC && root_xasl->type != BUILDVALUE_PROC)
+  if (root_xasl->type != BUILDLIST_PROC && root_xasl->type != BUILDVALUE_PROC && root_xasl->type != HASHBUILD_PROC)
     {
       return NO_ERROR;
     }
 
-  int deg = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN, total_probe_pages,
+  int deg = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN, total_pages,
 							   root_xasl->parallelism);
   if (deg < 2)
     {
@@ -5480,6 +5701,11 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 	}
       ctx->list_rh->set_orig_vd (&xasl_state->vd);
       ctx->list_rh->set_instnum_seed ((root_xasl->list_id != nullptr) ? root_xasl->list_id->tuple_cnt : 0);
+      if (root_xasl->type == HASHBUILD_PROC)
+	{
+	  /* the build holds the rows of its first scan already */
+	  ctx->list_rh->set_hashbuild_append ();
+	}
       ctx->list_rh->read_initialize (thread_p);
     }
 
@@ -5708,10 +5934,15 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 
   int first_part = bs->resident_parts;
 
-  /* Pre-merge leader + worker spill lists across all spilled partitions so we know exact total probe pages. */
+  /* Pre-merge leader + worker spill lists across all spilled partitions so we know exact total probe pages. The
+   * workers are counted from the pages of the larger side: a few probe rows may match many build rows. A build
+   * that workers wrote is in many files, each with a partly filled last page: one page a file is left out. */
   UINT64 total_p2_probe_pages = 0;
+  UINT64 total_p2_build_pages = 0;
   for (int p = first_part; p < bs->num_parts; p++)
     {
+      UINT64 build_files = (UINT64) bs->extra_build_spill[p].size () + (bs->build_spill[p] != NULL ? 1 : 0);
+
       err = hjoin_merge_spill_extras (thread_p, &ps->probe_spill[p], &ps->probe_spill_closed[p],
 				      ps->extra_probe_spill[p]);
       if (err != NO_ERROR)
@@ -5726,6 +5957,10 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
       if (ps->probe_spill[p] != NULL && ps->probe_spill[p]->tuple_cnt > 0)
 	{
 	  total_p2_probe_pages += (UINT64) MAX (ps->probe_spill[p]->page_cnt, 1);
+	  if (bs->build_spill[p] != NULL && (UINT64) MAX (bs->build_spill[p]->page_cnt, 0) > build_files)
+	    {
+	      total_p2_build_pages += (UINT64) bs->build_spill[p]->page_cnt - build_files;
+	    }
 	}
     }
 
@@ -5733,8 +5968,8 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   hjoin_p2_px_ctx *p2_ctx = nullptr;
   if (total_p2_probe_pages > 0)
     {
-      err = hjoin_p2_px_try_start (thread_p, root_xasl, stage_xasl, stage_level, xasl_state, total_p2_probe_pages,
-				   &p2_ctx);
+      err = hjoin_p2_px_try_start (thread_p, root_xasl, stage_xasl, stage_level, xasl_state,
+				   MAX (total_p2_probe_pages, total_p2_build_pages), &p2_ctx);
       if (err != NO_ERROR)
 	{
 	  return err;

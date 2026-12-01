@@ -176,6 +176,16 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_hashbuild_append ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	assert (m_.is_hashbuild);
+	m_.hashbuild_append = true;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::set_instnum_seed (INT64 already_emitted)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
@@ -289,7 +299,7 @@ namespace parallel_scan
 	  {
 	    tl.xasl = curr_xasl;
 	    struct hjoin_px_build_worker *w =
-		    hjoin_px_build_worker_create (thread_p, m_.orig_xasl, curr_xasl, m_query_id);
+		    hjoin_px_build_worker_create (thread_p, m_.orig_xasl, curr_xasl, m_query_id, m_.hashbuild_append);
 	    if (w == nullptr)
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
@@ -845,9 +855,13 @@ namespace parallel_scan
 	      {
 		wm->wait_workers ();
 	      }
-	    int ferr = hjoin_px_build_leader_finalize (thread_p, m_.orig_xasl,
-		       m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
-		       (int) m_.build_workers.size (), m_.worker_manager_p);
+	    int ferr = m_.hashbuild_append
+		       ? hjoin_px_build_leader_append (thread_p, m_.orig_xasl,
+			   m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+			   (int) m_.build_workers.size ())
+		       : hjoin_px_build_leader_finalize (thread_p, m_.orig_xasl,
+			   m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+			   (int) m_.build_workers.size (), m_.worker_manager_p);
 	    hjoin_px_build_workers_destroy (thread_p, m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
 					    (int) m_.build_workers.size ());
 	    m_.build_workers.clear ();
