@@ -2176,6 +2176,14 @@ struct pt_create_trigger_info
   PT_NODE *trigger_action;	/* PT_TRIGGER_ACTION */
   PT_MISC_TYPE action_time;	/* BEFORE, AFTER, DEFERRED */
   PT_NODE *comment;		/* PT_VALUE */
+  /* the text of the statement from text_base on, NULL when not known, and where the condition and the action
+   * are in the parse buffer: [start, end) */
+  const char *text;
+  int text_base;
+  int condition_text_start;
+  int condition_text_end;
+  int action_text_start;
+  int action_text_end;
 };
 
 /* CTE(Common Table Expression) INFO */
@@ -4293,6 +4301,9 @@ struct parser_context
 					 * the classes the statement reads to its XASL header. A parser compiled
 					 * elsewhere, such as that of a trigger action, keeps it, which only adds
 					 * classes to an XASL that pushes no frame */
+    unsigned print_dblink_dml_src_as_written:1;	/* print a remote table a DML statement reads as
+						 * <table>@<server>, not as the derived table it is rewritten
+						 * into: the text of a trigger action, which is compiled again */
   } flag;
 };
 
@@ -4416,6 +4427,8 @@ typedef struct
   DBLINK_REMOTE_SINK_KIND sink_kind;	/* which remote DML sink (if any) this statement is routed to;
 					 * eligibility is decided/cleared in pt_convert_dblink_dml_query
 					 * (parser_support.c) per sink kind */
+  bool defer_remote_target;	/* leave a DML statement that changes a remote table as written: a trigger
+				 * action, which is rewritten when it runs */
 } SERVER_NAME_LIST;
 
 void pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type);

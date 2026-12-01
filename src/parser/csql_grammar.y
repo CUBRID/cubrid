@@ -467,6 +467,8 @@ void _push_msg (int code, int line);
 void pop_msg (void);
 
 char *g_query_string;
+/* end of the IF that starts the condition of the CREATE TRIGGER being parsed */
+static int g_trigger_condition_text_start;
 int g_query_string_pos;
 int g_query_string_len;
 int g_original_buffer_len;
@@ -2946,6 +2948,29 @@ create_stmt
 			    node->info.create_trigger.action_time = $13;
 			    node->info.create_trigger.trigger_action = $14;
 			    node->info.create_trigger.comment = $15;
+			    if ($10 != NULL)
+			      {
+				node->info.create_trigger.condition_text_start = g_trigger_condition_text_start;
+				node->info.create_trigger.condition_text_end = @10.buffer_pos;
+			      }
+			    node->info.create_trigger.action_text_start = @13.buffer_pos;
+			    node->info.create_trigger.action_text_end = @14.buffer_pos;
+			    if (this_parser->original_buffer != NULL)
+			      {
+				node->info.create_trigger.text = this_parser->original_buffer;
+				node->info.create_trigger.text_base = 0;
+			      }
+			    else if (this_parser->file != NULL)
+			      {
+				/* read from a file: the positions are those of the file */
+				int text_base = ($10 != NULL) ? g_trigger_condition_text_start : @13.buffer_pos;
+
+				if (text_base > 0 && @14.buffer_pos > text_base)
+				  {
+				    node->info.create_trigger.text = pt_read_input_file (text_base, @14.buffer_pos);
+				    node->info.create_trigger.text_base = text_base;
+				  }
+			      }
 			  }
 
 			$$ = node;
@@ -11290,6 +11315,7 @@ opt_if_trigger_condition
 	| IF trigger_condition
 		{{
 			$$ = $2;
+			g_trigger_condition_text_start = @1.buffer_pos;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
 	;

@@ -7359,7 +7359,7 @@ do_check_update_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_DO_FUN
 static void
 get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source, PT_NODE * statement)
 {
-  PT_NODE *str;
+  PT_NODE *str, *expr;
   unsigned int save_custom;
 
   *type = TR_ACT_NULL;
@@ -7392,7 +7392,15 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 	  /* complex expression */
 	  *type = TR_ACT_EXPRESSION;
 	  save_custom = parser->custom_print;
+	  /* This text is compiled again: a remote table the statement reads stays as written. A statement
+	   * that changes a remote table is not rewritten at that compile, so its text is left as it was. */
+	  if (statement->node_type == PT_TRIGGER_ACTION)
+	    {
+	      expr = statement->info.trigger_action.expression;
+	      parser->flag.print_dblink_dml_src_as_written = (expr != NULL && !PT_IS_DBLINK_DML_QUERY (expr));
+	    }
 	  *source = parser_print_tree_with_quotes (parser, statement);
+	  parser->flag.print_dblink_dml_src_as_written = 0;
 	  parser->custom_print = save_custom;
 	}
     }
@@ -8213,6 +8221,7 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_TRIGGER_ACTION cond_type, action_type;
   DB_TRIGGER_TIME cond_time, action_time;
   const char *cond_source, *action_source;
+  const char *written;
   const char *block_source = NULL;
   char block_sp_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   DB_OBJECT *trigger;
@@ -8286,6 +8295,18 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   cond_time = PT_NODE_COND_TIME (statement);
   /* note that cond_type can only be TR_ACT_EXPRESSION, if there is no conditino node, cond_source will be left NULL */
   get_activity_info (parser, &cond_type, &cond_source, cond);
+  if (cond_source != NULL)
+    {
+      /* kept as it is written when it can be, which compiles to what this statement means */
+      written = pt_trigger_text_as_written (parser, cond, statement->info.create_trigger.text,
+					    statement->info.create_trigger.text_base,
+					    statement->info.create_trigger.condition_text_start,
+					    statement->info.create_trigger.condition_text_end, false);
+      if (written != NULL)
+	{
+	  cond_source = written;
+	}
+    }
 
   action = PT_NODE_ACTION (statement);
   action_time = PT_NODE_ACTION_TIME (statement);
@@ -8316,6 +8337,18 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   else
     {
       get_activity_info (parser, &action_type, &action_source, action);
+      if (action_type == TR_ACT_EXPRESSION && action_source != NULL)
+	{
+	  written = pt_trigger_text_as_written (parser, action->info.trigger_action.expression,
+						statement->info.create_trigger.text,
+						statement->info.create_trigger.text_base,
+						statement->info.create_trigger.action_text_start,
+						statement->info.create_trigger.action_text_end, false);
+	  if (written != NULL)
+	    {
+	      action_source = written;
+	    }
+	}
     }
 
   trigger =
