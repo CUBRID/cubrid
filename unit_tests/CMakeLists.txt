@@ -49,6 +49,7 @@ option (UNIT_TEST_SCOPE_EXIT "Unit testing: scope_exit guard")
 option (UNIT_TEST_BTREE_SORT_MERGE "Unit testing: merge run sorter")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
 option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
+option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
 
 message("  unit_tests/...")
 
@@ -164,6 +165,11 @@ if (UNIT_TESTS OR UNIT_TEST_SYSTEM_PARAMETER)
   message("    system_parameter")
   add_subdirectory(system_parameter)
 endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_PARAMETER)
+
+if (UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
+  message("    system_catalog")
+  add_subdirectory(system_catalog)
+endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
 
 #[[
 TODO compilation fails
