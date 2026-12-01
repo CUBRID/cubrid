@@ -8375,12 +8375,12 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   }
 
   /**
-   * STEP 2: Calculate the cost when inner is used as build input (streaming: zero temp list I/O unless spilled).
+   * STEP 2: Calculate the cost when inner is used as build input.
    */
   inner_build_cpu_cost = (inner_cardinality * QO_CPU_WEIGHT * HJ_BUILD_CPU_OVERHEAD_FACTOR);
   inner_build_cpu_cost += (outer_cardinality * QO_CPU_WEIGHT * HJ_PROBE_CPU_OVERHEAD_FACTOR);
   inner_build_cpu_cost += HJ_MEM_ALLOC_CONSTANT;
-  inner_build_io_cost = 0.0;
+  inner_build_io_cost = inner_pages * QO_COST_SEQ_PAGE;	/* build input is read in order */
 
   /**
    * STEP 3: Calculate the cost when outer is used as build input.
@@ -8388,50 +8388,51 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   outer_build_cpu_cost = (inner_cardinality * QO_CPU_WEIGHT * HJ_PROBE_CPU_OVERHEAD_FACTOR);
   outer_build_cpu_cost += (outer_cardinality * QO_CPU_WEIGHT * HJ_BUILD_CPU_OVERHEAD_FACTOR);
   outer_build_cpu_cost += HJ_MEM_ALLOC_CONSTANT;
-  outer_build_io_cost = 0.0;
+  outer_build_io_cost = outer_pages * QO_COST_SEQ_PAGE;
 
-  /* Streaming Hybrid Hash spill cost: each hash build node has a max_hash_list_scan_size resident budget
-   * for MinimalTuple bytes + chained hash entry (24B) + ~2 bucket pointers (16B) + tuple header (12B) = 52B overhead.
-   * When build bytes exceed the budget, partition 0 stays resident in RAM and the remaining (P-1)/P partitions
-   * spill to temporary list files and are read back once in Phase 2. */
+  /* Partitioned hash join, as hjoin_check_partition () and hjoin_split_qlist () run it: the join
+   * partitions once the hash entries of the build input exceed mem_limit * PARTITION_FILL_FACTOR
+   * (one decision for the join, made before the build side of an inner join is chosen). Both inputs are then read, hashed and
+   * written once into partition files and each partition is read back once, in order. The
+   * partition files are temporary list pages read through the page buffer, so only the pages
+   * the buffer cannot hold reach the disk: twice (write and read back) the part of both inputs
+   * above QO_EFFECTIVE_CACHE_PAGES, the cache the nested-loop probes also assume. Within a
+   * partition the method (in-memory or hybrid) is chosen again; a hybrid partition's
+   * fetches by position stay in its own, buffer-resident file and are not charged. */
   {
     UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
-    /* the executor keeps one partition of the build's fan-out resident (HJOIN_NUM_PARTS_FOR ()) */
-    const double inner_parts = (double) HJOIN_NUM_PARTS_FOR (mem_limit, inner_pages);
-    const double outer_parts = (double) HJOIN_NUM_PARTS_FOR (mem_limit, outer_pages);
-    double inner_entry_bytes = (double) MAX (inner_plan_p->info->projected_size, 8) + 52.0;
-    double outer_entry_bytes = (double) MAX (outer_plan_p->info->projected_size, 8) + 52.0;
-    double inner_build_bytes = inner_cardinality * inner_entry_bytes;
-    double outer_build_bytes = outer_cardinality * outer_entry_bytes;
-    bool inner_spills = (mem_limit > 0 && inner_build_bytes > (double) mem_limit);
-    bool outer_spills = (mem_limit > 0 && outer_build_bytes > (double) mem_limit);
 
-    spills = (plan_p->plan_un.join.join_type == JOIN_LEFT
-	      || (plan_p->plan_un.join.join_type == JOIN_INNER
-		  && qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE))
-      ? inner_spills
-      : (plan_p->plan_un.join.join_type == JOIN_RIGHT ? outer_spills : (inner_spills && outer_spills));
+    /* Per-entry size must mirror hjoin_check_partition() in query_hash_join.c:
+     * ~2 open-addressing slots (load factor) + one entry + a tuple position.
+     * Keep the two in sync. */
+    UINT64 per_entry_size = 2 * sizeof (MHT_HLS_SLOT) + sizeof (MHT_HLS_ENTRY) + HJ_HASH_ENTRY_POS_SIZE;
 
-    if (inner_spills)
+    double build_cardinality;
+
+    /* the side hjoin_check_partition () sizes the partitions by: the build side the join type fixes
+     * (the inner of a LEFT OUTER, SEMI or ANTI join, the outer of a RIGHT OUTER join), else the smaller */
+    if (plan_p->plan_un.join.join_type == JOIN_LEFT
+	|| (plan_p->plan_un.join.join_type == JOIN_INNER && qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE))
       {
-	const double spill_frac = (inner_parts - 1.0) / inner_parts;
-	double split_cpu = (inner_cardinality + outer_cardinality) * spill_frac * QO_CPU_WEIGHT
-	  * HJ_SPLIT_CPU_OVERHEAD_FACTOR;
-	double split_io = 2.0 * MAX (0.0, (inner_pages + outer_pages) * spill_frac - QO_EFFECTIVE_CACHE_PAGES)
-	  * QO_COST_SEQ_PAGE;
+	build_cardinality = inner_cardinality;
+      }
+    else if (plan_p->plan_un.join.join_type == JOIN_RIGHT)
+      {
+	build_cardinality = outer_cardinality;
+      }
+    else
+      {
+	build_cardinality = MIN (inner_cardinality, outer_cardinality);
+      }
+
+    spills = mem_limit > 0 && (build_cardinality * per_entry_size) > mem_limit * HJ_PARTITION_FILL_FACTOR;
+    if (spills)
+      {
+	double split_cpu = (inner_cardinality + outer_cardinality) * QO_CPU_WEIGHT * HJ_SPLIT_CPU_OVERHEAD_FACTOR;
+	double split_io = 2.0 * MAX (0.0, inner_pages + outer_pages - QO_EFFECTIVE_CACHE_PAGES) * QO_COST_SEQ_PAGE;
 
 	inner_build_cpu_cost += split_cpu;
 	inner_build_io_cost += split_io;
-      }
-
-    if (outer_spills)
-      {
-	const double spill_frac = (outer_parts - 1.0) / outer_parts;
-	double split_cpu = (inner_cardinality + outer_cardinality) * spill_frac * QO_CPU_WEIGHT
-	  * HJ_SPLIT_CPU_OVERHEAD_FACTOR;
-	double split_io = 2.0 * MAX (0.0, (inner_pages + outer_pages) * spill_frac - QO_EFFECTIVE_CACHE_PAGES)
-	  * QO_COST_SEQ_PAGE;
-
 	outer_build_cpu_cost += split_cpu;
 	outer_build_io_cost += split_io;
       }

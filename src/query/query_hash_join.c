@@ -3615,11 +3615,11 @@ hjoin_probe_passes_batch (const XASL_NODE * probe_xasl)
  */
 static inline int
 hjoin_probe_rebind_keys (THREAD_ENTRY * thread_p, const XASL_NODE * xasl, const HASH_PROBE_SPEC_TYPE * spec,
-			 HJOIN_PROBE_STATE * ps, VAL_DESCR * vd)
+			 HJOIN_PROBE_STATE * ps, VAL_DESCR * vd, bool more)
 {
   UINT32 h32 = 0;
 
-  if (ps->curr_entry == NULL || !qexec_nl_batch_holds_across (xasl))
+  if (!more || !qexec_nl_batch_holds_across (xasl))
     {
       return NO_ERROR;
     }
@@ -3651,7 +3651,7 @@ hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	{
 	  return S_END;
 	}
-      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd) != NO_ERROR)
+      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd, ps->curr_entry != NULL) != NO_ERROR)
 	{
 	  ps->state = HJOIN_PROBE_DONE;
 	  return S_ERROR;
@@ -3814,7 +3814,7 @@ hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	{
 	  return xs;
 	}
-      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd) != NO_ERROR)
+      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd, ps->curr_entry != NULL) != NO_ERROR)
 	{
 	  ps->state = HJOIN_PROBE_DONE;
 	  return S_ERROR;
@@ -3878,6 +3878,10 @@ hjoin_check_interrupted (THREAD_ENTRY * thread_p)
   return false;
 }
 
+static int hjoin_p2_join_rows (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+			       XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec,
+			       HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early);
+
 static int
 hjoin_p2_emit_row (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
 		   QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early)
@@ -3931,6 +3935,17 @@ hjoin_p2_emit_row (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * s
       stage_xasl->scan_ptr->memoize_storage->set_key_changed ();
     }
 
+  return hjoin_p2_join_rows (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+}
+
+/*
+ * hjoin_p2_join_rows () - take the rows the scans after a stage have, for the row handed to them or for the
+ *			   rows they held
+ */
+static int
+hjoin_p2_join_rows (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
+		    QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early)
+{
   SCAN_CODE xs;
   while ((xs = (*downstream_fncs) (thread_p, stage_xasl->scan_ptr, xasl_state, tplrec, downstream_fncs + 1))
 	 == S_SUCCESS)
@@ -4402,6 +4417,9 @@ private:
 	memset (m_scan_func_ptr, 0, (size_t) (downstream_depth + 1) * sizeof (UINTPTR));
       }
 
+    /* this worker is the outer of the scan after the stage: that scan may hold its rows across the spilled rows */
+    qexec_nl_batch_arm_phase2 (&thread_ref, m_xasl, m_stage_xasl);
+
     if (m_ctx->is_buildvalue)
       {
 	m_ctx->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
@@ -4446,6 +4464,12 @@ private:
 	m_stage_xasl->scan_ptr->memoize_storage->set_key_changed ();
       }
 
+    return join_rows (thread_ref);
+  }
+
+  /* the rows the scans after the stage have, for the row handed to them or for the rows they held */
+  bool join_rows (cubthread::entry & thread_ref)
+  {
     SCAN_CODE xs = S_END;
     while ((xs = qexec_execute_scan_ptr (&thread_ref, m_stage_xasl->scan_ptr, m_xasl_state, m_scan_func_ptr))
 	   == S_SUCCESS)
@@ -4699,6 +4723,15 @@ private:
 			    stop = true;
 			    break;
 			  }
+			if (hjoin_probe_rebind_keys (&thread_ref, m_stage_xasl, spec, wps, m_vd,
+						     e->next != nullptr && wps->join_type != JOIN_SEMI) != NO_ERROR)
+			  {
+			    m_ctx->err_messages.move_top_error_message_to_this ();
+			    m_ctx->interrupt.set_code (
+			      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+			    stop = true;
+			    break;
+			  }
 		      }
 
 		    if (wps->join_type == JOIN_SEMI)
@@ -4737,6 +4770,13 @@ private:
 	  }
 
 	qmgr_free_old_page (&thread_ref, pg, ref.tfile);
+      }
+
+    /* the rows the scans after the stage still hold in a batch are joined before the wave ends */
+    if (!stop && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+	&& m_stage_xasl->scan_ptr != nullptr && qexec_nl_batch_flush_worker (m_stage_xasl))
+      {
+	(void) join_rows (thread_ref);
       }
 
     /* Clear borrowed build payload slots before the leader destroys wave_ht after the wave barrier. */
@@ -5812,6 +5852,11 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 			      ps->matched_rows++;
 			      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
 						       downstream_fncs, stop_early);
+			      if (err == NO_ERROR)
+				{
+				  err = hjoin_probe_rebind_keys (thread_p, stage_xasl, spec, ps, &xasl_state->vd,
+								 e->next != NULL && ps->join_type != JOIN_SEMI);
+				}
 			      if (err != NO_ERROR)
 				{
 				  break;
@@ -5890,6 +5935,12 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
       QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
     }
 
+  /* the rows the scans after the stage still hold in a batch are joined now */
+  if (err == NO_ERROR && !(*stop_early) && stage_xasl->scan_ptr != NULL && qexec_nl_batch_flush_worker (stage_xasl))
+    {
+      err = hjoin_p2_join_rows (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+    }
+
 #if defined (SERVER_MODE)
   if (p2_ctx != nullptr)
     {
@@ -5966,9 +6017,6 @@ qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
     }
   fvec[depth] = NULL;
 
-  /* Phase 2 drives the scans after a stage itself: no batch stays open across the rows of a stage */
-  qexec_nl_batch_free_chain (thread_p, root_xasl);
-
   /* Reopen any downstream non-TARGET_HASH_PROBE scans (e.g. mixed HJ -> NL chain) for Phase 2. */
   int err = NO_ERROR;
   bool reopened_nl = false;
@@ -5998,6 +6046,9 @@ qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
       {
 	if (x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
 	  {
+	    /* the stage's driver is the outer of the scan after it: every batch of the chain is decided again */
+	    qexec_nl_batch_free_chain (thread_p, root_xasl);
+	    qexec_nl_batch_arm_phase2 (thread_p, root_xasl, x);
 	    err = hjoin_p2_drain_stage (thread_p, root_xasl, x, level, xasl_state, tplrec, &fvec[level + 1],
 					&stop_early);
 	    if (err != NO_ERROR)

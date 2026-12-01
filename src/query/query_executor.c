@@ -15484,6 +15484,56 @@ qexec_nl_batch_holds_across (const xasl_node * xasl)
 }
 
 /*
+ * qexec_nl_batch_arm_phase2 () - Phase 2 of a hash probe stage: the scan after the stage may hold the rows the
+ *				  stage's driver hands it while the driver goes on to its next spilled row
+ *   root(in): the block
+ *   stage(in/out): the stage, with no batch decided for it or for the scan after it
+ *
+ * Note: the driver puts back the value lists of every scan before the stage for each spilled row, so a held row
+ *	 carries them, as it does when the stage passes its outer's rows on. The driver joins the rows left with
+ *	 qexec_nl_batch_flush_worker (), as a parallel worker does at its last row.
+ */
+void
+qexec_nl_batch_arm_phase2 (THREAD_ENTRY * thread_p, xasl_node * root, xasl_node * stage)
+{
+  QEXEC_NL_BATCH *own;
+  XASL_NODE *x;
+
+  if (stage->scan_ptr == NULL || stage->nl_batch != NULL || stage->scan_ptr->nl_batch != NULL)
+    {
+      return;
+    }
+  own = (QEXEC_NL_BATCH *) calloc (1, sizeof (QEXEC_NL_BATCH));
+  if (own == NULL)
+    {
+      return;
+    }
+  own->row_target = QEXEC_NL_BATCH_FIRST_ROWS;
+  stage->nl_batch = own;
+  for (x = root; x != NULL && x != stage; x = x->scan_ptr)
+    {
+      /* what the driver puts back beside the value lists (a path expression, a subquery) is not held */
+      if (x->dptr_list != NULL || x->bptr_list != NULL || x->fptr_list != NULL
+	  || own->n_lists == QEXEC_NL_BATCH_MAX_LISTS - 1)
+	{
+	  return;
+	}
+      if (x->val_list != NULL)
+	{
+	  own->lists[own->n_lists++] = x->val_list;
+	  own->n_vals += x->val_list->val_cnt;
+	}
+    }
+  if (x != stage)
+    {
+      return;
+    }
+  own->on = true;
+  own->pass = true;
+  qexec_nl_batch_arm (thread_p, stage, stage->scan_ptr, false);
+}
+
+/*
  * qexec_nl_batch_free_chain () - the scans after the first one decide their batches again
  *   xasl(in/out): the block; no row is held
  */
