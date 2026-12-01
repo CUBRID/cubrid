@@ -88,8 +88,13 @@ Rules:
   `NAME_MAX`, but the key never is.
 - Relocating renames never replace an existing file; renaming a file to its own path is a no-op.
 - Directory names are built by `es_make_lob_dir_name()`. `fileio_lob_remove_matching_dir()` treats a keyword ending in
-  `_` as a prefix (table-level keyword `<hpgid>_<volid>_<fileid>_`, transient prefix `ces_temp_`) and any other keyword
-  as an exact name.
+  `_` as a prefix that must be followed by decimal digits only (table-level keyword `<hpgid>_<volid>_<fileid>_` +
+  attrid, transient prefix `ces_temp_` + `NNN`), and any other keyword as an exact name. Other directories in the lob
+  base path are never removed.
+- `deletedb` never removes permanent LOB directories (it sweeps at most the transient `ces_temp_NNN` ones), because the
+  lob base path may be shared (e.g. `copydb --delete-source` without a new lob path).
+- Base-level `ces_NNN` directories are never swept. A file the client path moved there by a transaction that did not
+  commit before a crash stays as an orphan; sweeping them would also remove committed and migrated files.
 - Heap writes relocate LOB files before the record layout is decided, because the relocated locator is longer than the
   transient one.
 
@@ -113,8 +118,10 @@ transactional creates, deletes, and renames through commit, abort, and savepoint
 do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELETED` cleanup notifies vacuum; standalone
 deletes the file directly. Preserve the locator states and rollback name restoration in
 `tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp): a partial rollback
-moves each file back to its exact savepoint locator with `es_restore_file()`, and drops `LOB_TRANSIENT_DELETED` entries
-added after the savepoint without deleting their files.
+moves each file back to its exact savepoint locator with `es_restore_file()`, and drops `LOB_TRANSIENT_DELETED` and
+`LOB_NOT_FOUND` entries added after the savepoint without deleting their files. When `elo_copy()` binds a deleted
+out-of-transaction file to a row again, the server keeps its entry as a stored `LOB_NOT_FOUND` state (reported to
+callers as not found, no file action at commit or rollback) so that a partial rollback can restore the deletion.
 
 ## Gotchas
 
