@@ -158,7 +158,7 @@ static int do_drop_synonym_internal (const char *synonym_name, const int is_publ
 				     DB_OBJECT * synonym_class_obj, DB_OBJECT * synonym_obj);
 static int do_rename_synonym_internal (const char *old_synonym_name, const char *new_synonym_name);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
-#define MAX_SERIAL_INVARIANT	8
+#define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
 
 /* an invariant which serial must hold */
@@ -2661,7 +2661,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   DB_VALUE zero, e38, negative_e38;
   DB_DATA_STATUS data_stat;
-  DB_VALUE old_inc_val, old_max_val, old_min_val, old_cached_num;
+  DB_VALUE old_inc_val, old_max_val, old_min_val, old_start_val, old_cached_num;
   DB_VALUE current_val, start_val, cached_num_val;
   DB_VALUE new_inc_val, new_max_val, new_min_val;
   DB_VALUE cmp_result;
@@ -2696,6 +2696,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   db_make_null (&old_inc_val);
   db_make_null (&old_max_val);
   db_make_null (&old_min_val);
+  db_make_null (&old_start_val);
   db_make_null (&new_inc_val);
   db_make_null (&new_max_val);
   db_make_null (&new_min_val);
@@ -2794,6 +2795,12 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   error = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &old_min_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
+  error = db_get (serial_object, SERIAL_ATTR_START_VAL, &old_start_val);
   if (error < 0)
     {
       goto end;
@@ -3082,6 +3089,18 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 			       (max_val_change) ? MSGCAT_SEMANTIC_SERIAL_MAX_VAL_INVALID : 0,
 			       (cur_val_change) ? MSGCAT_SEMANTIC_SERIAL_START_VAL_INVALID : 0,
 			       ER_INVALID_SERIAL_VALUE);
+
+  /* without START WITH, start_val above is current_val; the stored start_val must fit a new bound too */
+  if (!cur_val_change && min_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_min_val, old_start_val, PT_LE,
+				   MSGCAT_SEMANTIC_SERIAL_MIN_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+  if (!cur_val_change && max_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_max_val, old_start_val, PT_GE,
+				   MSGCAT_SEMANTIC_SERIAL_MAX_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
 
   /* invariant for inc_val != zero */
   initialize_serial_invariant (&invariants[ninvars++], new_inc_val, zero, PT_NE, MSGCAT_SEMANTIC_SERIAL_INC_VAL_ZERO, 0,
