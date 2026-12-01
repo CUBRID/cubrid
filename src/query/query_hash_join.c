@@ -3667,7 +3667,6 @@ static int
 hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
 {
   QFILE_LIST_ID *list_id;
-  INT64 start_tuple_cnt;
   int error = NO_ERROR;
 
   assert (thread_p != NULL);
@@ -3704,7 +3703,6 @@ hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTE
 	{
 	  goto error_exit;
 	}
-      start_tuple_cnt = list_id->tuple_cnt;
 
       if (IS_NULL_FILL_JOIN_TYPE (manager->join_type))
 	{
@@ -3716,12 +3714,6 @@ hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTE
 	}
 
       qfile_close_list (thread_p, list_id);
-
-      /* the probe counted the tuples of the shared list */
-      if (context->stats != NULL)
-	{
-	  context->stats->probe.qualified_rows -= start_tuple_cnt;
-	}
     }
 
 cleanup:
@@ -3748,12 +3740,13 @@ error_exit:
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Hash join context containing per-partition state.
- *   list_id(in/out): List identifier containing the join result.
+ *   list_id(in/out): Result list; it may already hold the tuples of other partitions.
  */
 static int
 hjoin_inner_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 		   QFILE_LIST_ID * list_id)
 {
+  INT64 start_tuple_cnt;
   QFILE_TUPLE_RECORD overflow_record = QFILE_TUPLE_RECORD_INITIALIZER;
   SCAN_CODE scan_code;
   bool need_skip_next = false;
@@ -3801,6 +3794,8 @@ hjoin_inner_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   found_key = hash_scan->temp_new_key;
   assert (key != NULL);
   assert (found_key != NULL);
+
+  start_tuple_cnt = list_id->tuple_cnt;
 
   if (thread_is_on_trace (thread_p))
     {
@@ -3942,7 +3937,7 @@ hjoin_inner_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
     {
       hjoin_trace_end (thread_p, &stats->probe, &start_stats);
       stats->probe.read_rows = probe->list_id->tuple_cnt;
-      stats->probe.qualified_rows = list_id->tuple_cnt;
+      stats->probe.qualified_rows = list_id->tuple_cnt - start_tuple_cnt;
     }
 
   /* qfile_close_scan is called by the caller. */
@@ -3979,12 +3974,13 @@ error_exit:
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Hash join context containing per-partition state.
- *   list_id(in/out): List identifier containing the join result.
+ *   list_id(in/out): Result list; it may already hold the tuples of other partitions.
  */
 static int
 hjoin_outer_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 		   QFILE_LIST_ID * list_id)
 {
+  INT64 start_tuple_cnt;
   QFILE_TUPLE_RECORD overflow_record = QFILE_TUPLE_RECORD_INITIALIZER;
   SCAN_CODE scan_code;
   bool need_skip_next = false;
@@ -4035,6 +4031,8 @@ hjoin_outer_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
   found_key = hash_scan->temp_new_key;
   assert (key != NULL);
   assert (found_key != NULL);
+
+  start_tuple_cnt = list_id->tuple_cnt;
 
   if (thread_is_on_trace (thread_p))
     {
@@ -4284,7 +4282,7 @@ hjoin_outer_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
     {
       hjoin_trace_end (thread_p, &stats->probe, &start_stats);
       stats->probe.read_rows = probe->list_id->tuple_cnt;
-      stats->probe.qualified_rows = list_id->tuple_cnt;
+      stats->probe.qualified_rows = list_id->tuple_cnt - start_tuple_cnt;
     }
 
   /* qfile_close_scan is called by the caller. */
