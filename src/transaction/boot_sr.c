@@ -4104,6 +4104,18 @@ xboot_copy (REFPTR (THREAD_ENTRY, thread_p), const char *from_dbname, const char
 
   assert (thread_p != NULL);
 
+#if defined (SA_MODE)
+  /* The copy starts with a new log, and its first boot resets the vacuum data (boot_after_copydb). Log blocks that the
+   * stand-alone vacuum at the restart of this database left for a later run (it stops at the first job that fails)
+   * would be lost in the copy, and with them their work, such as the OOS chains that an UPDATE dropped. */
+  if (!vacuum_sa_is_complete ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_COPY_VACUUM_INCOMPLETE, 1, from_dbname);
+      error_code = ER_BO_COPY_VACUUM_INCOMPLETE;
+      goto error;
+    }
+#endif /* SA_MODE */
+
   /* If db_path and/or log_path are NULL find the defaults */
 
   if (new_db_path == NULL || fileof_vols_and_copypaths != NULL)

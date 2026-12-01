@@ -8449,10 +8449,24 @@ vacuum_is_oos_deferral (int error_code)
   return error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED || error_code == ER_VACUUM_OOS_RECLAIM_DEFERRED;
 }
 
+#if defined (SA_MODE)
+/*
+ * vacuum_sa_is_complete () - Did the stand-alone vacuum of this boot vacuum the whole log?
+ *
+ * return : true when it did, or when vacuum is disabled (PRM_ID_DISABLE_VACUUM); false when it did not run or stopped
+ *	    early, on an error or an interrupt, and left log blocks in vacuum data or the log header for a later run.
+ */
+bool
+vacuum_sa_is_complete (void)
+{
+  return prm_get_bool_value (PRM_ID_DISABLE_VACUUM) || vacuum_Data.is_vacuum_complete;
+}
+#endif /* SA_MODE */
+
 //
-// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. since complete vacuum is run on copied database
-//                                     there should be no actual data; however, last_blockid remains set in first
-//                                     data entry
+// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. the source database was completely vacuumed
+//                                     before the copy (xboot_copy refuses to copy otherwise), so there should be no
+//                                     actual data; however, last_blockid remains set in first data entry
 //
 int
 vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)

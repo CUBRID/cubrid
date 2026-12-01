@@ -1562,7 +1562,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
 1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
 
-1427 Last Error
+1427 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
+
+1428 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
