@@ -102,6 +102,15 @@ public class StoredProcedure {
                 c =
                         ctx.getCatalogClassLoaderRelay()
                                 .findClassWithCompileId(mainClassName, compileId);
+                if (ctx.isPkgInitByOtherThread(c)) {
+                    // The package initialization calls the server, and this call through the
+                    // server came back to the package. Waiting for the initialization to end
+                    // would never end (see SpLib.checkExecuteAuthorization).
+                    throw new ExecuteException(
+                            "the package instance of "
+                                    + sig.getMethodName()
+                                    + " is being initialized by a caller through the DB server");
+                }
                 break;
 
             case LANG_JAVASP:
