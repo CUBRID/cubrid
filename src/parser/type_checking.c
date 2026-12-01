@@ -419,8 +419,9 @@ pt_find_default_not_allowed (PT_NODE * node)
  *
  * Literals are IMMUTABLE; an operator or function node is the MAX of its own volatility and its operands'.  Its own
  * volatility is the one of the overload type checking matched for its argument types (expr_volatility), so RAND ()
- * and RAND (seed) differ; there is no fallback to the code.  A cast is transparent.  An operator that typed as NULL
- * without matching an overload (a NULL argument) is the constant NULL.  Anything not classified yields UNSET, which
+ * and RAND (seed) differ; there is no fallback to the code.  A cast is transparent, except that one into or out of a
+ * type with a time zone is STABLE.  An operator that typed as NULL without matching an overload (a NULL argument) is
+ * the constant NULL.  Anything not classified yields UNSET, which
  * taints the whole result so the caller will not fold it.  A pure query: no diagnosis here -- the caller reports
  * the recorded node.
  */
@@ -445,8 +446,17 @@ pt_get_expr_tree_volatility (PT_NODE * node, PT_NODE ** unclassified_node)
     case PT_EXPR:
       if (PT_IS_DEFAULT_TRANSPARENT_OP (node->info.expr.op))
 	{
-	  /* the holder keeps the PT_FUNCTION in arg1; a cast adds no volatility of its own */
-	  return pt_get_expr_tree_volatility (node->info.expr.arg1, unclassified_node);
+	  /* the holder keeps the PT_FUNCTION in arg1; a cast adds no volatility of its own, but one into or out of
+	   * a type with a time zone may read the session time zone (a value without a zone takes it, an LTZ value
+	   * is seen in it) */
+	  v = pt_get_expr_tree_volatility (node->info.expr.arg1, unclassified_node);
+	  if (node->info.expr.op == PT_CAST && node->info.expr.arg1 != NULL
+	      && (PT_IS_DATE_TIME_WITH_TZ_TYPE (node->type_enum)
+		  || PT_IS_DATE_TIME_WITH_TZ_TYPE (node->info.expr.arg1->type_enum)))
+	    {
+	      v = pt_volatility_max (v, PT_VOLATILITY_STABLE);
+	    }
+	  return v;
 	}
       v = node->info.expr.expr_volatility;
       if (v == PT_VOLATILITY_UNSET && node->type_enum == PT_TYPE_NULL)
