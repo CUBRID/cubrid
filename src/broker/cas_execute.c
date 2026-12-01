@@ -12232,16 +12232,17 @@ ux_stream_status_to_restore (void)
 static bool
 refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag)
 {
-  if (!stream_from_is_open ()
-      || (cas_shard_flag != ON && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)
-	  && (flag & CCI_EXEC_STREAM)))
+  bool can_request = DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13);
+
+  if (!stream_from_is_open () || (cas_shard_flag != ON && can_request && (flag & CCI_EXEC_STREAM)))
     {
       return false;
     }
 
   (void) stream_from_abort ();
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_NOT_SUPPORTED, 1,
-	  cas_shard_flag == ON ? "a SHARD broker cannot carry a stream" : "the execute did not request the stream");
+	  cas_shard_flag == ON ? "a SHARD broker cannot carry a stream"
+	  : can_request ? "the execute did not request the stream" : "the driver is too old to request a stream");
   return true;
 }
 
