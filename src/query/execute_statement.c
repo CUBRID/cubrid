@@ -2459,7 +2459,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   int error = NO_ERROR;
   PT_NODE *dtyp;
   char *att_name = NULL, serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0', };
-  DB_VALUE e38, current_val, max_val, value;
+  DB_VALUE e38, current_val, start_val, max_val, value;
   int i, compare_result, save;
   char *p, num[DB_MAX_FIXED_NUMERIC_PRECISION + 1];
   char att_downcase_name[SM_MAX_IDENTIFIER_LENGTH];
@@ -2468,6 +2468,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   db_make_null (&e38);
   db_make_null (&value);
   db_make_null (&current_val);
+  db_make_null (&start_val);
   db_make_null (&max_val);
   OID_SET_NULL (&serial_obj_id);
 
@@ -2536,6 +2537,12 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
       goto end;
     }
 
+  error = db_get (serial_mop, SERIAL_ATTR_START_VAL, &start_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
   /* max value - depends on att's domain */
   db_value_domain_init (&max_val, DB_TYPE_NUMERIC, DB_MAX_FIXED_NUMERIC_PRECISION, 0);
 
@@ -2576,6 +2583,15 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
 
   /* check (current_val <= max_val) */
   compare_result = tp_value_compare (&current_val, &max_val, 1, 0);
+  if (compare_result != DB_LT && compare_result != DB_EQ)
+    {
+      error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end;
+    }
+
+  /* check (start_val <= max_val): TRUNCATE restarts at start_val */
+  compare_result = tp_value_compare (&start_val, &max_val, 1, 0);
   if (compare_result != DB_LT && compare_result != DB_EQ)
     {
       error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
@@ -2626,6 +2642,7 @@ end:
   pr_clear_value (&e38);
   pr_clear_value (&value);
   pr_clear_value (&current_val);
+  pr_clear_value (&start_val);
   pr_clear_value (&max_val);
 
   if (obj_tmpl != NULL)
