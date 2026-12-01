@@ -3061,11 +3061,7 @@ serial_get_attrid (THREAD_ENTRY * thread_p, int attr_index, ATTR_ID &attrid)
   attrid = NOT_FOUND;
 
   /* serial_Attrs_id[] is read-only after boot, so no lock is needed here (see its declaration). */
-  if (serial_Num_attrs < 0)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_FETCH_SERIAL, 0);
-      return ER_QPROC_CANNOT_FETCH_SERIAL;
-    }
+  assert (serial_Num_attrs >= 0);
   if (attr_index >= 0 && attr_index <= serial_Num_attrs)
     {
       attrid = serial_Attrs_id[attr_index];
@@ -3116,9 +3112,9 @@ serial_load_attribute_info_of_db_serial (THREAD_ENTRY * thread_p)
 	}
       if (serial_Attrs_id[i] == NULL_ATTRID)
 	{
-	  /* _db_serial lacks a column this binary reads until upgradedb adds it: leave the layout unloaded so that
-	   * the boot goes on, and serial_get_attrid () fails each use of a serial. */
-	  return heap_scancache_end (thread_p, &scan);
+	  error = ER_SM_ATTRIBUTE_NOT_FOUND;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, serial_attr_names[i]);
+	  goto exit_on_error;
 	}
     }
 
