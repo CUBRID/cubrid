@@ -1161,6 +1161,15 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   assert (node != NULL);
 
+  /* PT_STOP_WALK ends the walk: a node after it is not entered. Any other mode set at an earlier node was for that
+   * node only, so this one is entered in PT_CONTINUE_WALK (CBRD-28372: a PT_LIST_WALK set at a subquery used to skip
+   * the subtrees of the siblings after it, and the pre function kept being called on the nodes after a stop). */
+  if (walk->continue_walk == PT_STOP_WALK)
+    {
+      return node;
+    }
+  walk->continue_walk = PT_CONTINUE_WALK;
+
   if (walk->pre_function)
     {
       node = (*walk->pre_function) (parser, node, walk->pre_argument, &(walk->continue_walk));
@@ -1172,8 +1181,9 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   if (walk->continue_walk != PT_STOP_WALK)
     {
-      /* walking leaves may write over this. */
+      /* the mode the pre function set for this node; its children and lists are entered in PT_CONTINUE_WALK */
       save_continue = walk->continue_walk;
+      walk->continue_walk = PT_CONTINUE_WALK;
 
       /* visit sub-trees */
       if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK)
@@ -1211,17 +1221,18 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 	{
 	  PT_APPLY_WALK (parser, node->next, walk);
 	}
-
-      if (walk->continue_walk != PT_STOP_WALK)
-	{
-	  walk->continue_walk = save_continue;
-	}
     }
 
-  /* and visit this node again */
+  /* and visit this node again; the post function may end the walk, or go on with it after a stop */
   if (walk->post_function)
     {
       node = (*walk->post_function) (parser, node, walk->post_argument, &(walk->continue_walk));
+    }
+
+  if (walk->continue_walk != PT_STOP_WALK)
+    {
+      /* a mode set at this node does not reach the nodes after it */
+      walk->continue_walk = PT_CONTINUE_WALK;
     }
 
   return node;
@@ -1253,7 +1264,7 @@ parser_walk_leaves (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTI
   walk_argument.post_function = post_function;
   walk_argument.post_argument = post_argument;
 
-  for (walk = node; walk; walk = walk->or_next)
+  for (walk = node; walk && walk_argument.continue_walk != PT_STOP_WALK; walk = walk->or_next)
     {
       node_type = walk->node_type;
 
@@ -13925,6 +13936,7 @@ pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.insert.odku_assignments, arg);
   PT_APPLY_WALK (parser, p->info.insert.odku_non_null_attrs, arg);
   PT_APPLY_WALK (parser, p->info.insert.non_null_attrs, arg);
+  PT_APPLY_WALK (parser, p->info.insert.default_values, arg);
   return p;
 }
 
@@ -13953,6 +13965,7 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *b = NULL, *r1, *r2;
   PT_NODE *crt_list = NULL;
+  PT_NODE *named_last = NULL, *defaulted = NULL, *entity;
   bool is_first_list = true, multiple_values_insert = false;
   PT_PRINT_BUFFER print_buf = PT_PRINT_BUFFER_INITIALIZER;
 
@@ -13962,6 +13975,24 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
     {
       parser->custom_print |= PT_SUPPRESS_RESOLVED;
       parser->custom_print & ~PT_PRINT_ALIAS;
+    }
+
+  if (p->info.insert.default_values != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT) == 0)
+    {
+      /* a text parsed again (the action of a trigger, or a PL/CSQL static SQL) is printed before view translation:
+       * naming only the attributes the statement named, parsing it gives the DEFAULTs of the view again */
+      entity = p->info.insert.spec != NULL ? p->info.insert.spec->info.spec.entity_name : NULL;
+      if (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
+	  && db_is_vclass (entity->info.name.db_object) > 0)
+	{
+	  named_last = pt_get_node_from_list (p->info.insert.attr_list, pt_length_of_list (p->info.insert.attr_list)
+					      - pt_length_of_list (p->info.insert.default_values) - 1);
+	  if (named_last != NULL)
+	    {
+	      defaulted = named_last->next;
+	      named_last->next = NULL;
+	    }
+	}
     }
 
   r1 = pt_print_bytes (parser, p->info.insert.spec);
@@ -14050,6 +14081,10 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
     {
       b = pt_append_nulstring (parser, b, " ");
     }
+  if (named_last != NULL)
+    {
+      named_last->next = defaulted;
+    }
 
   for (crt_list = p->info.insert.value_clauses, is_first_list = true,
        multiple_values_insert = (crt_list != NULL && crt_list->next != NULL);
@@ -14114,6 +14149,17 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
       /* an append failed; going on would start a new PARSER_VARCHAR
        * and print the statement without what came before */
       return NULL;
+    }
+
+  if (p->info.insert.default_values != NULL && named_last == NULL)
+    {
+      /* translated (the cache key text, or a message): the plan holds the DEFAULTs of the view the statement was
+       * written on, which no other part of the translated statement shows; a comment, as the text is shown with the
+       * plan */
+      r1 = pt_print_bytes_l (parser, p->info.insert.default_values);
+      b = pt_append_nulstring (parser, b, " /* view defaults (");
+      b = pt_append_varchar (parser, b, r1);
+      b = pt_append_nulstring (parser, b, ") */");
     }
 
   if (p->info.insert.into_var)
