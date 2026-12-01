@@ -193,7 +193,7 @@ static SCAN_CODE scan_heap_next_listed_row (THREAD_ENTRY * thread_p, HEAP_SCAN_I
 					    int is_peeking);
 static int scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec,
 				     const XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-				     const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj, bool cached_ok);
+				     const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj);
 static SCAN_CODE scan_batch_iter_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_batch_rewind (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_batch_release_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp);
@@ -9632,7 +9632,7 @@ scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * 
 		 cubxasl::aggregate_list_node * agg_list, val_descr * vd, const EXPR_BATCH_GBY_MAP * gby,
 		 const valptr_list_node * proj)
 {
-  return scan_batch_open_internal (thread_p, scan_id, spec, xasl, agg_list, vd, gby, proj, false);
+  return scan_batch_open_internal (thread_p, scan_id, spec, xasl, agg_list, vd, gby, proj);
 }
 
 /* The heap scan's data filter compiled as its first row compiles it (eval_data_filter ()).  The row path compiles
@@ -9657,28 +9657,28 @@ scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   eval_data_filter_ensure_prog (thread_p, &data_filter);
 }
 
-/* scan_batch_open (); cached_ok: the scan may read its pages through a local copy (the filter iterator fixes the
- * page itself for each chunk).  xasl is NULL for the filter iterators (scan_batch_open_filter (), _rows ()): their
- * rows go on to the row loop, which checks the runtime filter itself. */
+/* scan_batch_open ().  xasl is NULL for the filter iterators (scan_batch_open_filter (), _rows ()): their rows go on
+ * to the row loop, which checks the runtime filter itself. */
 static int
 scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec,
 			  const XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-			  const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj, bool cached_ok)
+			  const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj)
 {
   HEAP_SCAN_ID *hsidp = &scan_id->s.hsid;
   SCAN_BATCH_KEEP *keep = (spec != NULL) ? spec->batch_keep : NULL;
   EXPR_BATCH_INPUTS in;
   int err_before;
+  bool reads_copy;
 
   if (hsidp->batch_state != 0)
     {
       return hsidp->batch_state;
     }
   hsidp->batch_state = 2;
-  if (scan_id->type != S_HEAP_SCAN || scan_id->grouped || (scan_id->cached_scan && !cached_ok)
-      || scan_id->direction != S_FORWARD || hsidp->recordinfo_regu_list != NULL)
+  if (scan_id->type != S_HEAP_SCAN || scan_id->grouped || scan_id->direction != S_FORWARD
+      || hsidp->recordinfo_regu_list != NULL)
     {
-      hsidp->batch_why_not = "a scan the batch does not take (grouped, cached, backward or record info)";
+      hsidp->batch_why_not = "a scan the batch does not take (grouped, backward or record info)";
       return hsidp->batch_state;
     }
   if (!hsidp->scancache_inited)
@@ -9702,14 +9702,22 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
       hsidp->batch_why_not = "a scan the batch does not take (qualification)";
       return hsidp->batch_state;
     }
-  /* A consumer (an aggregate, a projection, a hash GROUP BY) reads the chunk's rows from the page the batch holds,
-   * and hands some of them to the row path while it is held, so its scan keeps its page fixed.  A block that decided
-   * otherwise (qexec_execute_mainblock_internal (): an index scan beside it, a correlated subquery, or compiled so)
-   * opened its driving scan as a cached one (qexec_is_cached_scan_eligible (): not fixed, not grouped), refused
-   * just above; a parallel worker's scan takes both flags from the leader's open.  Should a page still be let go and
-   * fixed again under a chunk, expr_batch_run () hands that chunk back.  The filter iterators (xasl == NULL) copy
-   * the rows they keep out of the page before any of that runs, so they are not held to it. */
-  assert (xasl == NULL || scan_id->fixed);
+  /* A consumer (an aggregate, a projection, a hash GROUP BY) reads the chunk's rows where the walk found them and
+   * hands some of them to the row path, so they must stay as they are until the chunk is done: a fixed scan holds
+   * its page for it, and a cached scan reads a copy of the page (heap_page_collect_visible ()) that stays as it is
+   * until the scan copies its next page, holding no latch -- a block that may start another statement while a row is
+   * evaluated (qexec_execute_mainblock_internal (): a subquery, a catalog or serial read, or compiled so) opens its
+   * scan so (qexec_is_cached_scan_eligible ()).  A parallel worker's scan takes both flags from the leader's open.
+   * A scan that is neither -- a cached one that could not allocate its copy reads in COPY mode -- lets its page go
+   * between rows, and a consumer is not run on it.  Should a fixed scan's page still be let go and fixed again under a
+   * chunk, expr_batch_run () hands that chunk back.  The filter iterators (xasl == NULL) copy the rows they keep out
+   * of the page before those rows go out, so they are not held to it. */
+  reads_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache);
+  if (xasl != NULL && !scan_id->fixed && !reads_copy)
+    {
+      hsidp->batch_why_not = "a scan the batch does not take (it lets its page go between rows)";
+      return hsidp->batch_state;
+    }
 
   /* the filter's compiled form, now instead of on the first row */
   scan_batch_settle_filter (thread_p, scan_id);
@@ -9727,7 +9735,9 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   in.proj = proj;
   in.pred_expr = hsidp->scan_pred.pred_expr;
   in.vd = vd;
-  in.is_peeking = true;		/* the batch holds the page: its records are peeked whatever the scan's own mode */
+  in.is_peeking = true;		/* the batch holds the page or its copy: its records are peeked whatever the scan's own
+				 * mode */
+  in.page_is_copy = reads_copy;
   if (xasl != NULL && xasl->rtf != NULL)
     {
       /* the filter outlives the plan: it is released once the block's scans are closed (hjoin_rtf_release ()),
@@ -9757,7 +9767,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
 	  keep->batch = NULL;
 	  keep->copy = NULL;
 	  keep->copy_cap = 0;
-	  hsidp->batch->page_watcher = &hsidp->scan_cache.page_watcher;
+	  hsidp->batch->page_watcher = reads_copy ? NULL : &hsidp->scan_cache.page_watcher;
 	  hsidp->batch_spec = spec;
 	  VPID_SET_NULL (&hsidp->batch_vpid);
 	  hsidp->batch_started = false;
@@ -9830,8 +9840,9 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
       return hsidp->batch_state;
     }
   /* the chunks' rows point into the page this watcher holds (scan_batch_collect_chunk ()): a chunk under which the
-   * page was let go and fixed again is handed back by expr_batch_run () */
-  hsidp->batch->page_watcher = &hsidp->scan_cache.page_watcher;
+   * page was let go and fixed again is handed back by expr_batch_run ().  A cached scan's rows point into the page's
+   * copy, which no fix changes: no watcher to look at */
+  hsidp->batch->page_watcher = reads_copy ? NULL : &hsidp->scan_cache.page_watcher;
   VPID_SET_NULL (&hsidp->batch_vpid);
   hsidp->batch_started = false;
   hsidp->batch_rowmode = false;
@@ -9885,6 +9896,7 @@ scan_batch_keep_note (SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsidp, const 
   keep->gby_n_aggs = (in->gby != NULL) ? in->gby->n_aggs : 0;
   keep->gby_n_keys = (in->gby != NULL) ? in->gby->n_keys : 0;
   keep->for_consumer = for_consumer;
+  keep->page_is_copy = in->page_is_copy;
   keep->pred_attr_cache = in->pred_attr_cache;
   keep->rest_attr_cache = in->rest_attr_cache;
   keep->vd = in->vd;
@@ -9897,7 +9909,8 @@ scan_batch_keep_note (SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsidp, const 
 /* The kept plan was built from this open's inputs.  Per clone, the same through the execution's non-final clears:
  * the class scanned, the filter and its compiled form (a form compiled on a later open is another), the attribute
  * caches, the consumer -- its aggregate list, its output list, a hash GROUP BY's program and shape (the map is
- * made per open, so its address says nothing) -- and whether a consumer or a filter iterator opened it.  Per
+ * made per open, so its address says nothing) -- whether a consumer or a filter iterator opened it, and whether the
+ * scan reads a copy of its pages (a plan built for one evaluates per row a filter term that runs another query).  Per
  * execution: the value descriptor, through which the leaves resolved their host variables (the keep is freed at
  * the end of the execution, so it never differs), and the runtime filter's shape -- there is one on the same key
  * cell, comparing the same way -- the filter itself being rebound (expr_batch_plan_rebind ()). */
@@ -9911,6 +9924,7 @@ scan_batch_keep_matches (const SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsid
 	  && (in->gby == NULL
 	      || (keep->gby_prog == in->gby->proj_prog && keep->gby_n_aggs == in->gby->n_aggs
 		  && keep->gby_n_keys == in->gby->n_keys)) && keep->for_consumer == for_consumer
+	  && keep->page_is_copy == in->page_is_copy
 	  && keep->pred_attr_cache == in->pred_attr_cache && keep->rest_attr_cache == in->rest_attr_cache
 	  && keep->vd == in->vd && keep->has_rtf == (in->rtf != NULL)
 	  && (in->rtf == NULL || (keep->rtf_val == in->rtf_val && keep->rtf_is_date == in->rtf_is_date)));
@@ -10173,7 +10187,8 @@ scan_batch_next_page (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	{
 	  /* The page was let go: a previous-version walk released it (heap_get_visible_version_from_log ()), or
 	   * its last rows were copied out and it was unfixed (scan_batch_iter_next (), scan_batch_rows_consume ()
-	   * for a cached scan, or a cached scan's row path).  A row this snapshot sees was on it, so vacuum cannot
+	   * for a cached scan, or a cached scan's row path), or a cached scan collected its rows from the page's copy
+	   * (heap_page_collect_visible ()).  A row this snapshot sees was on it, so vacuum cannot
 	   * have deallocated it: it is fixed again only to find its successor, as the row path finds it from its
 	   * last OID. */
 	  rc = pgbuf_ordered_fix (thread_p, &hsidp->batch_vpid, OLD_PAGE_PREVENT_DEALLOC, PGBUF_LATCH_READ,
@@ -10395,7 +10410,7 @@ scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_
     {
       return false;
     }
-  if (scan_batch_open_internal (thread_p, scan_id, spec, NULL, NULL, vd, NULL, NULL, true) != 1)
+  if (scan_batch_open_internal (thread_p, scan_id, spec, NULL, NULL, vd, NULL, NULL) != 1)
     {
       return false;
     }
@@ -10410,8 +10425,8 @@ scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_
 
 /* A consumer's open the batch declined (scan_batch_open () returned 2) leaves no plan: the scan may be opened again
  * as a filter iterator, its rows going on one by one.  True when it may (its state back to untried); false when the
- * scan is not a heap scan or holds a plan.  A scan the batch declines for itself (grouped, cached, backward) declines
- * the iterator again on the same checks. */
+ * scan is not a heap scan or holds a plan.  A scan the batch declines for itself (grouped, backward) declines the
+ * iterator again on the same checks. */
 bool
 scan_batch_retry_as_filter (SCAN_ID * scan_id)
 {
@@ -10430,7 +10445,7 @@ bool
 scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, val_descr * vd)
 {
   return (scan_id->type == S_HEAP_SCAN && scan_id->s.hsid.scan_pred.pred_expr != NULL
-	  && scan_batch_open_internal (thread_p, scan_id, spec, NULL, NULL, vd, NULL, NULL, true) == 1);
+	  && scan_batch_open_internal (thread_p, scan_id, spec, NULL, NULL, vd, NULL, NULL) == 1);
 }
 
 /* the kept rows' records copied out of the page, the rows pointed at the copies.  Only each row's RECDES.data moves:
@@ -10518,9 +10533,10 @@ scan_batch_iter_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  hsidp->batch_slot = 0;
 	  hsidp->batch_page_more = true;
 	}
-      else if (scan_cache->page_watcher.pgptr == NULL)
+      else if (scan_cache->page_watcher.pgptr == NULL && !HEAP_SCAN_IS_LOCAL_CACHE_READ (scan_cache))
 	{
-	  /* the page the walk is in, fixed again after the rows of its last chunk went out */
+	  /* the page the walk is in, fixed again after the rows of its last chunk went out; a cached scan reads the
+	   * page's next chunk from the copy its first chunk took (heap_page_collect_visible ()) */
 	  if (pgbuf_ordered_fix (thread_p, &hsidp->batch_vpid, OLD_PAGE_PREVENT_DEALLOC, PGBUF_LATCH_READ,
 				 &scan_cache->page_watcher) != NO_ERROR)
 	    {

@@ -2235,12 +2235,13 @@ eb_build_filter (EB_BUILD * b)
 	       * a random number would run twice on the rows the batch had already evaluated it on */
 	      return eb_decline (b, "a filter term with a side effect runs per row only");
 	    }
-	  if (expr_scan_pred_kid_runs_query (b->in->scan_pred_compiled, i))
+	  if (!b->in->page_is_copy && expr_scan_pred_kid_runs_query (b->in->scan_pred_compiled, i))
 	    {
 	      /* the chunk's rows point into the page the batch holds while the compiled filter evaluates this term
 	       * on them; a term that runs another query (a linked subquery, a list, a procedure) may open a scan on
 	       * this thread whose ordered fix lets the page go and fixes it again (page_was_unfixed), and an update
-	       * in between changes the bytes the rows point at */
+	       * in between changes the bytes the rows point at.  A cached scan's rows point into its copy of the page,
+	       * which no fix changes, and no latch is held while the term runs (heap_page_collect_visible ()) */
 	      return eb_decline (b, "a filter term runs another query while the page is held");
 	    }
 	  /* evaluated per surviving row by the compiled filter itself */

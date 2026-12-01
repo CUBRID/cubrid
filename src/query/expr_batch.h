@@ -92,9 +92,10 @@ struct expr_batch
   INT64 rtf_rows;		/* this chunk: the rows the runtime filter leaf looked up and dropped (0 without one); the
 				 * caller adds them to its XASL node once the chunk went through */
   INT64 rtf_dropped;
-  const struct pgbuf_watcher *page_watcher;	/* the scan cache's watcher that holds the rows' page, or NULL: a chunk
-						 * whose page it let go and fixed again (page_was_unfixed) is handed
-						 * back by expr_batch_run () */
+  const struct pgbuf_watcher *page_watcher;	/* the scan cache's watcher that holds the rows' page, or NULL (no
+						 * watcher, or the rows point into a copy of the page): a chunk whose
+						 * page it let go and fixed again (page_was_unfixed) is handed back
+						 * by expr_batch_run () */
 };
 
 /* A hash GROUP BY over the scan (a BUILDLIST with GROUP BY, expr_batch_gby in query_executor.c): its aggregates
@@ -137,6 +138,9 @@ struct expr_batch_inputs
    * (qdata_valptr_prog_settle ()): the plan computes its columns as vectors where it can (expr_batch_proj_row ()) */
   const struct valptr_list_node *proj;
   bool is_peeking;		/* records are peeked, not copied into one buffer */
+  bool page_is_copy;		/* the rows point into a copy of the page the scan took (a cached scan,
+				 * heap_page_collect_visible ()), not into the page: no latch is held while the chunk is
+				 * evaluated */
   /* a hash join's runtime filter on the scan (query_hash_join.h, hjoin_rtf_*), or NULL: the filter, the value-list
    * cell the scan fetches its key into (the spec's regu lists say which attribute), whether its keys are DATEs, and
    * the lookup -- the plan runs the lookup as the AND chain's last term and never reads the filter itself */
