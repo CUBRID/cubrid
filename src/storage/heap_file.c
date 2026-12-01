@@ -4498,9 +4498,6 @@ heap_bsmap_lsa_key (const LOG_LSA * lsa)
 /* a create count no lookup reads: heap_bsmap_still_unloaded () then looks the bestspace up */
 #define HEAP_BSMAP_NO_CREATE_COUNT UINT64_MAX
 
-/* heap_bestspace_page_in_heap (): how many times a busy file header is probed, 1 ms apart */
-#define HEAP_BESTSPACE_PAGE_PROBES 3
-
 typedef struct heap_bsmap_loaded_check HEAP_BSMAP_LOADED_CHECK;
 struct heap_bsmap_loaded_check
 {
@@ -5020,32 +5017,22 @@ heap_bestspace_rv_finish (THREAD_ENTRY * thread_p)
 
 /*
  * heap_bestspace_page_in_heap () - whether a page the caller holds is one of the pages of a heap file
- *   return: true if the file says so; false if it does not, or if it cannot tell (an error, or its header stays latched)
+ *   return: true if the file says so; false if it does not, or if it cannot tell (an error, or its header is busy)
  *
- * Note: the file header is latched conditionally: a destroy latches it, then waits for the pages of the file. An
- *	 allocation or a deallocation holds it briefly, so a busy header is probed again a few times. A header still
- *	 busy then (a destroy, or an allocation that extends a volume) leaves the map with the page's older code, which
- *	 the page's next feedback or measurement replaces.
+ * Note: the file header is latched conditionally, once. A destroy latches the header, then waits for the pages of the
+ *	 file, and the caller holds one of them latched, so a busy header is neither waited for nor probed again after a
+ *	 sleep: others may be waiting for the caller's page. A busy header (an allocation, a deallocation or a destroy
+ *	 holds it) leaves the map with the page's older code, which the page's next feedback or measurement replaces.
  */
 static bool
 heap_bestspace_page_in_heap (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid)
 {
   FILE_HEAP_PAGE_STATE state = FILE_HEAP_PAGE_BUSY;
-  int probe;
 
-  /* the caller's error (rollback and abort paths have one set) survives: whatever the probe sets is dropped */
+  /* the caller's error (rollback and abort paths have one set) survives: whatever the probe sets is dropped. An error
+   * leaves the state busy */
   er_stack_push ();
-  for (probe = 0; probe < HEAP_BESTSPACE_PAGE_PROBES; probe++)
-    {
-      if (probe > 0)
-	{
-	  thread_sleep (1);
-	}
-      if (file_probe_heap_page (thread_p, &hfid->vfid, vpid, &state) != NO_ERROR || state != FILE_HEAP_PAGE_BUSY)
-	{
-	  break;
-	}
-    }
+  (void) file_probe_heap_page (thread_p, &hfid->vfid, vpid, &state);
   er_stack_pop ();
   return state == FILE_HEAP_PAGE_OWNED;
 }
