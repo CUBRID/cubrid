@@ -42,7 +42,7 @@
  *   <h>_<v>_<f>_<a>/ces_NNN/<meta>.<key>  files written through the server heap path (per table attribute)
  *   ces_NNN/<meta>.<key>                 permanent files (migrated, or committed via the client template path)
  * The transient dir prefix must not be a prefix of any permanent dir name, because the sweep removes every
- * base-level dir that starts with it.
+ * base-level dir named the prefix followed by decimal digits.
  */
 #define ES_POSIX_TEMP_DIR_PREFIX	"ces_temp_"
 #define ES_POSIX_TEMP_FILE_PREFIX	"ces_temp"

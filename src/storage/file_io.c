@@ -6477,12 +6477,10 @@ fileio_lob_remove_dir (char *path)
 	  result = unlink (sub_path);
 	}
     }
-  if (result != 0)
+  if (closedir (dir_p) != 0 && result == 0)
     {
-      return ER_FAILED;
+      result = -1;
     }
-
-  result = closedir (dir_p);
   if (result != 0)
     {
       return ER_FAILED;
@@ -6500,13 +6498,39 @@ fileio_lob_remove_dir (char *path)
 #endif /* SERVER_MODE || SA_MODE */
 }
 
+#if defined(SERVER_MODE) || defined(SA_MODE)
+/*
+ * fileio_lob_dir_name_has_prefix () - whether a LOB dir name is the prefix keyword followed by a non-empty run of
+ *                                     decimal digits (e.g. "ces_temp_" + "123", or "<h>_<v>_<f>_" + attrid)
+ */
+static bool
+fileio_lob_dir_name_has_prefix (const char *name, const char *keyword, size_t keyword_len)
+{
+  const char *p;
+
+  if (strncmp (name, keyword, keyword_len) != 0 || name[keyword_len] == '\0')
+    {
+      return false;
+    }
+  for (p = name + keyword_len; *p != '\0'; p++)
+    {
+      if (*p < '0' || *p > '9')
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+#endif /* SERVER_MODE || SA_MODE */
+
 /*
  * fileio_lob_remove_matching_dir () - Remove LOB subdirectories whose names match the given keyword by calling
  *                                    fileio_lob_remove_dir().
  *
  * return: error code.
- * keyword (in): If the keyword ends in '_', every directory under the LOB path whose name starts with it is removed
- *               (e.g. the table-level keyword "<h>_<v>_<f>_", or the transient dir prefix "ces_temp_").
+ * keyword (in): If the keyword ends in '_', every directory under the LOB path whose name is the keyword followed by
+ *               decimal digits is removed (e.g. the table-level keyword "<h>_<v>_<f>_" + attrid, or the transient dir
+ *               prefix "ces_temp_" + NNN), so that other directories a user keeps there are never matched.
  *               Otherwise only the directory with exactly that name is removed (e.g. "<h>_<v>_<f>_<a>").
  *
  * Note: A plain prefix match on an attribute-level name would also remove the directories of other attributes or
@@ -6542,7 +6566,7 @@ fileio_lob_remove_matching_dir (const char *keyword)
 	  continue;
 	}
 
-      if (is_prefix_match ? strncmp (dir_entry->d_name, keyword, keyword_len) == 0
+      if (is_prefix_match ? fileio_lob_dir_name_has_prefix (dir_entry->d_name, keyword, keyword_len)
 	  : strcmp (dir_entry->d_name, keyword) == 0)
 	{
 #if defined (__GNUC__)
@@ -6567,12 +6591,10 @@ fileio_lob_remove_matching_dir (const char *keyword)
 	    }
 	}
     }
-  if (result != 0)
+  if (closedir (dir_p) != 0 && result == 0)
     {
-      return ER_FAILED;
+      result = -1;
     }
-
-  result = closedir (dir_p);
   if (result != 0)
     {
       return ER_FAILED;

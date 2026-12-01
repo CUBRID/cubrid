@@ -1084,7 +1084,7 @@ xes_posix_restore_file (const char *cur_path, const char *target_path)
  *
  * Note: The fields are separated by '_' so that the names of different tables/attributes never prefix each other.
  *       An attribute-level name never ends in '_', the table-level keyword always does; fileio_lob_remove_matching_dir
- *       matches a keyword ending in '_' as a prefix and any other keyword exactly.
+ *       matches a keyword ending in '_' followed by decimal digits only, and any other keyword exactly.
  */
 int
 es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid)
