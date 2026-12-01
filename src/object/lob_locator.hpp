@@ -49,6 +49,12 @@
    s4: delete a locator to be create out of transaction
        LOB_UNKNOWN -> LOB_TRANSIENT_DELETED
 
+   s5: bind a deleted out-of-transaction locator to a row again (elo_copy reuses the file)
+       LOB_TRANSIENT_DELETED -> LOB_NOT_FOUND
+       The server keeps the entry in LOB_NOT_FOUND state (reported as not found) instead of removing it, so that a
+       partial rollback to a savepoint taken before the reuse restores LOB_TRANSIENT_DELETED. A LOB_NOT_FOUND entry
+       takes no file action at commit or rollback.
+
  */
 enum lob_locator_state
 {
