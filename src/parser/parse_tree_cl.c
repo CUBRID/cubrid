@@ -12296,14 +12296,15 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 	  if (use_parentheses)
 	    {
 	      /* put arg1 in parantheses (if arg1 is an expression, COLLATE applies to last subexpression) */
-	      q = pt_append_nulstring (parser, NULL, "(");
+	      q = pt_append_nulstring (parser, q, "(");
 	      q = pt_append_varchar (parser, q, r1);
 	      q = pt_append_nulstring (parser, q, ")");
 	      q = pt_append_nulstring (parser, q, buf);
 	    }
 	  else
 	    {
-	      q = pt_append_nulstring (parser, r1, buf);
+	      q = pt_append_varchar (parser, q, r1);
+	      q = pt_append_nulstring (parser, q, buf);
 	    }
 	}
       else if (p->info.expr.cast_type != NULL
