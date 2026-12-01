@@ -254,6 +254,7 @@ namespace parallel_scan
 		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row) */
 		m_scan_id->s.isid.bitmap_keep_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
 						      && m_orig_xasl->spec_list->s_id.s.isid.bitmap_keep_page);
+		m_slot_iterator.set_filter_keeps_page (!qexec_block_waits_per_row (m_xasl));
 		/* the leaf walker drains every key's OIDs through the scan's OID buffer, covering or not */
 		err_code = scan_index_alloc_oid_buffer (&m_scan_id->s.isid);
 		if (err_code != NO_ERROR)

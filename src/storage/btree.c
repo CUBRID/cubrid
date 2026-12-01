@@ -1479,8 +1479,6 @@ static int btree_ovf_dir_append_object (THREAD_ENTRY * thread_p, BTID_INT * btid
 static DISK_ISVALID btree_ovf_dir_check (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid);
 static int btree_ovf_dir_set_separator (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * dir_head_vpid,
 					const VPID * data_vpid, const OID * new_sep);
-static int btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * resume_vpid,
-					 int *resume_offset);
 static int btree_ovf_compact_pull (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR left_page,
 				   PAGE_PTR * right_page, int num_move, const VPID * dir_head_vpid);
 static int btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
@@ -15906,7 +15904,7 @@ btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPI
   if (!OID_ISNULL (resume_oid))
     {
       /* Re-entry after a latch yield: route to the page owning the OID we stopped at, the same way the range scan
-       * resumes (btree_ovf_scan_locate_resume ()). Everything left of it was brought to the target in earlier rounds
+       * resumes (btree_ovf_locate_after_oid ()). Everything left of it was brought to the target in earlier rounds
        * under this statement; DML that happened during the yield is left to the next COMPACT. */
       pgbuf_unfix_and_init (thread_p, cur_page);
       error_code =
@@ -16106,46 +16104,49 @@ exit:
 }
 
 /*
- * btree_ovf_scan_locate_resume () - Find where a range scan interrupted in the middle of a key must resume in the
- *				     key's overflow chain. The chain of a non-unique index is globally OID-ordered
- *				     (CBRD-24094), so the resume point is the last OID processed and not the page that
- *				     held it: pages can be split, merged or freed while the scan holds no latch (an
- *				     insert splitting a page, or ALTER INDEX ... COMPACT merging one away), which would
- *				     silently repeat or skip objects if the position were a page. Routes by the OID
- *				     directory and then walks forward over the pages that are entirely processed.
+ * btree_ovf_locate_after_oid () - Find where a range scan interrupted in the middle of a key must resume in the
+ *				    key's overflow chain. The chain of a non-unique index is globally OID-ordered
+ *				    (CBRD-24094), so the resume point is the last OID processed and not the page that
+ *				    held it: pages can be split, merged or freed while the scan holds no latch (an
+ *				    insert splitting a page, or ALTER INDEX ... COMPACT merging one away), which would
+ *				    silently repeat or skip objects if the position were a page. Routes by the OID
+ *				    directory and then walks forward over the pages that are entirely processed.
+ *				    The caller holds the key's leaf (READ at least) until it has fixed resume_vpid.
  *
  * return		 : Error code.
  * thread_p (in)	 : Thread entry.
- * bts (in)		 : B-tree scan info; O_last_oid is the last OID processed (NULL OID for "nothing yet").
+ * btid_int (in)	 : B-tree info.
+ * first_ovf_vpid (in)	 : First overflow page of the key, as its leaf record has it now.
+ * anchor (in)		 : The last OID processed (NULL OID for "nothing yet").
  * resume_vpid (out)	 : Data page to resume from, NULL VPID if the whole chain is already processed.
  * resume_offset (out)	 : Offset in that page's record where the first unprocessed object starts.
  */
-static int
-btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * resume_vpid, int *resume_offset)
+int
+btree_ovf_locate_after_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
+			    const OID * anchor, VPID * resume_vpid, int *resume_offset)
 {
   BTREE_OVF_DIR_HEADER *dir_hdr;
   PAGE_PTR page = NULL;
   PAGE_PTR dir_page = NULL;
   RECDES record, dir_record;
   VPID cur_vpid, next_vpid, dir_head_vpid, target_vpid;
-  const OID *anchor = &bts->O_last_oid;
-  int obj_size = BTREE_OBJECT_FIXED_SIZE (&bts->btid_int);
+  int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
   int num_objects, min, max, mid, idx;
   OID cur_oid;
   int error_code = NO_ERROR;
 
-  assert (!BTREE_IS_UNIQUE (bts->btid_int.unique_pk));
+  assert (!BTREE_IS_UNIQUE (btid_int->unique_pk));
   assert (resume_vpid != NULL && resume_offset != NULL);
 
   VPID_SET_NULL (resume_vpid);
   *resume_offset = 0;
 
-  if (VPID_ISNULL (&bts->leaf_rec_info.ovfl))
+  if (VPID_ISNULL (first_ovf_vpid))
     {
       /* The chain is gone (all its objects were vacuumed); nothing left to process. */
       return NO_ERROR;
     }
-  VPID_COPY (&cur_vpid, &bts->leaf_rec_info.ovfl);
+  VPID_COPY (&cur_vpid, first_ovf_vpid);
 
   if (OID_ISNULL (anchor))
     {
@@ -16173,8 +16174,7 @@ btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * 
   if (!VPID_ISNULL (&dir_head_vpid))
     {
       /* Jump straight to the page owning the anchor's range. */
-      error_code =
-	btree_ovf_dir_locate (thread_p, &bts->btid_int, &dir_head_vpid, anchor, PGBUF_LATCH_READ, &dir_page, &idx);
+      error_code = btree_ovf_dir_locate (thread_p, btid_int, &dir_head_vpid, anchor, PGBUF_LATCH_READ, &dir_page, &idx);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -31970,7 +31970,9 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	       * Correctness of the OID anchor relies on bts->C_page (the leaf) staying READ-latched from here through
 	       * the re-fix of overflow_vpid below: compaction needs the leaf WRITE latch, so no page of this chain can
 	       * move in between. Do not release the leaf before the resumed page is fixed. */
-	      error_code = btree_ovf_scan_locate_resume (thread_p, bts, &overflow_vpid, &resume_offset);
+	      error_code =
+		btree_ovf_locate_after_oid (thread_p, &bts->btid_int, &bts->leaf_rec_info.ovfl, &bts->O_last_oid,
+					    &overflow_vpid, &resume_offset);
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
@@ -32107,7 +32109,7 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	      assert (!VPID_ISNULL (&last_visible_overflow) || !BTREE_IS_UNIQUE (bts->btid_int.unique_pk));
 
 	      /* Save page to resume. Directory (non-unique) chains resume by OID instead -- see
-	       * btree_ovf_scan_locate_resume () -- but the VPID is kept set while the key is partially processed
+	       * btree_ovf_locate_after_oid () -- but the VPID is kept set while the key is partially processed
 	       * because BTREE_END_OF_SCAN () reads it. */
 	      VPID_COPY (&bts->O_vpid,
 			 VPID_ISNULL (&last_visible_overflow) ? &bts->leaf_rec_info.ovfl : &last_visible_overflow);
@@ -32266,7 +32268,7 @@ btree_select_visible_object_for_range_scan (THREAD_ENTRY * thread_p, BTID_INT * 
   /* No snapshot or snapshot was satisfied. */
 
   /* CBRD-27401: remember the last object accepted by the snapshot. If this key's overflow chain is interrupted, it
-   * becomes the resume anchor (see btree_range_scan_select_visible_oids () and btree_ovf_scan_locate_resume ()).
+   * becomes the resume anchor (see btree_range_scan_select_visible_oids () and btree_ovf_locate_after_oid ()).
    * Objects filtered out below (class match, key limits) are consumed as well, but anchoring on the last visible
    * object is what makes the anchor exact for reusable OIDs, so it must not be moved past them. */
   COPY_OID (&bts->O_last_visible_oid, oid);

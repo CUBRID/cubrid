@@ -3881,8 +3881,7 @@ expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * v
 typedef enum
 {
   EXPR_RUNS_SIDE_EFFECT,
-  EXPR_RUNS_QUERY,
-  EXPR_RUNS_CALL
+  EXPR_RUNS_QUERY
 } EXPR_RUNS_KIND;
 
 /* the question, and for EXPR_RUNS_QUERY the block whose scans evaluate the row (NULL: no block is known) */
@@ -3962,9 +3961,7 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
  * evaluated (expr_arith_reads_storage ()): develop turns the block's fixed scan off for them (XASL_NO_FIXED_SCAN),
  * which a filter iterator, holding its page on its own, would not see.
  * With the block whose scans evaluate the row, a linked subquery the block runs before those scans open is only
- * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result.
- * EXPR_RUNS_CALL -- EXPR_RUNS_QUERY without the linked subqueries and lists: a stored procedure call and those
- * operators, what the row's own evaluation calls. */
+ * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result. */
 static bool
 expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 {
@@ -4234,16 +4231,6 @@ expr_xasl_node_output_runs_query (const XASL_NODE * xasl, const XASL_NODE * bloc
   const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, block };
 
   return expr_xasl_node_output_runs (xasl, &what);
-}
-
-/* a row of the node calls a stored procedure or an operator that may wait: a parallel index scan's worker, which
- * keeps its leaf while it evaluates the leaf's rows, does not take the node */
-bool
-expr_xasl_node_calls (const XASL_NODE * xasl)
-{
-  const EXPR_RUNS_WHAT what = { EXPR_RUNS_CALL, NULL };
-
-  return expr_xasl_node_runs (xasl, &what);
 }
 
 bool

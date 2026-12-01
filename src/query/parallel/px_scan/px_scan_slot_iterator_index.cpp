@@ -112,7 +112,7 @@ namespace parallel_scan
 	    return sc;
 	  }
 	/* late-joiner (walker has no leaf page) cannot fall through to leaf-slot loop. */
-	if (!m_slot_walker.has_page ())
+	if (!m_slot_walker.in_leaf ())
 	  {
 	    return S_END;
 	  }

@@ -279,7 +279,6 @@ extern int expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node
 extern bool expr_regu_has_side_effect (const REGU_VARIABLE * regu);
 extern bool expr_xasl_node_runs_query (const xasl_node * xasl, const xasl_node * block);
 extern bool expr_xasl_node_output_runs_query (const xasl_node * xasl, const xasl_node * block);
-extern bool expr_xasl_node_calls (const xasl_node * xasl);
 
 /* end of an execution: release the slot values and re-arm the prologues, keep the program
  * for the clone's next execution (see the lifetime note on struct expr_prog) */
