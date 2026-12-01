@@ -6626,11 +6626,10 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 				SM_PARTITION_ALTER_INFO * pinfo)
 {
   int error = NO_ERROR, i = 0;
-  char **namep = NULL, **attrnames = NULL;
+  char **namep = NULL;
   int *asc_desc = NULL;
   SM_CLASS *subclass = NULL;
   SM_ATTRIBUTE **attp = NULL;
-  TP_DOMAIN *key_type = NULL;
   DB_OBJLIST *objs = NULL;
   PT_ALTER_CODE alter_op;
   PT_NODE *parts;
@@ -6668,36 +6667,12 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
       goto cleanup;
     }
 
-  attp = constraint->attributes;
-  attrnames = namep;
-  key_type = classobj_find_cons_index2_col_type_list (constraint, &pinfo->root_op->oid_info.oid);
-  if (key_type == NULL)
+  for (i = 0; constraint->attributes[i] != NULL; i++)
     {
-      if ((error = er_errid ()) == NO_ERROR)
-	{
-	  /* set an error if none was set yet */
-	  error = ER_PARTITION_WORK_FAILED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PARTITION_WORK_FAILED, 0);
-	}
-      goto cleanup;
+      namep[i] = (char *) constraint->attributes[i]->header.name;
+      asc_desc[i] = (constraint->asc_desc != NULL && constraint->asc_desc[i] != 0) ? 1 : 0;
     }
-
-  i = 0;
-  while (*attp && key_type)
-    {
-      *attrnames = (char *) (*attp)->header.name;
-      attrnames++;
-      asc_desc[i] = 0;		/* guess as Asc */
-      if (DB_IS_CONSTRAINT_REVERSE_INDEX_FAMILY (constraint->type) || key_type->is_desc)
-	{
-	  asc_desc[i] = 1;	/* Desc */
-	}
-      i++;
-      attp++;
-      key_type = key_type->next;
-    }
-
-  *attrnames = NULL;
+  namep[i] = NULL;
 
   if (alter_op == PT_ADD_PARTITION || alter_op == PT_REORG_PARTITION || alter_op == PT_ADD_HASHPARTITION)
     {
@@ -16109,6 +16084,8 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
   char *query_str = NULL;
   size_t query_str_len = 0;
   int saved_func_index_pos = -1, saved_attr_index_start = -1;
+  bool saved_is_desc = false;
+  TP_DOMAIN *desc_domain = NULL;
   bool free_packing_buff = false;
   bool free_parser = false;
   SM_FUNCTION_INFO *fi_info = NULL;
@@ -16224,6 +16201,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 
   saved_func_index_pos = fi_info->col_id;
   saved_attr_index_start = fi_info->attr_index_start;
+  saved_is_desc = (fi_info->fi_domain != NULL && fi_info->fi_domain->is_desc);
   if (constr)
     {
       /* free previous function index info */
@@ -16243,6 +16221,21 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
       error = ER_OUT_OF_VIRTUAL_MEMORY;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_FUNCTION_INFO));
       goto error;
+    }
+
+  /* a select list carries no direction, and fi_domain is shared by the domain cache, so change a copy */
+  if (fi_info_ws->fi_domain->is_desc != saved_is_desc)
+    {
+      desc_domain = tp_domain_copy (fi_info_ws->fi_domain, false);
+      if (desc_domain == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (TP_DOMAIN));
+	  db_ws_free (fi_info_ws);
+	  goto error;
+	}
+      desc_domain->is_desc = saved_is_desc;
+      fi_info_ws->fi_domain = tp_domain_cache (desc_domain);
     }
 
   if (constr)
