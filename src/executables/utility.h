@@ -795,6 +795,9 @@ typedef enum
   UPGRADEDB_MSG_NO_SCRIPT_LISTED = 8,
   UPGRADEDB_MSG_CHECK_UP_TO_DATE = 9,
   UPGRADEDB_MSG_CHECK_NEED_UPGRADE = 10,
+  UPGRADEDB_MSG_SCRIPT_FAILED_AT_LINE = 11,
+  UPGRADEDB_MSG_SCRIPT_TRANSACTION_STATEMENT = 12,
+  UPGRADEDB_MSG_SCRIPT_FAILED_AT_UNKNOWN_LINE = 13,
   UPGRADEDB_MSG_USAGE = 60
 } MSGCAT_UPGRADEDB_MSG;
 
@@ -1853,6 +1856,10 @@ typedef struct _ha_config
 #else
 #define LIB_UTIL_CS_NAME                "libcubridcs.so"
 #define LIB_UTIL_SA_NAME                "libcubridsa.so"
+#if defined(LINUX)
+/* libcubridcs built with MULTI_CONN_TO_A_SERVER, for the utilities that use sub-clients (see cs/CMakeLists.txt) */
+#define LIB_UTIL_CS_MC_NAME             "libcubridcs_mc.so"
+#endif
 #endif
 
 #define UTILITY_GENERIC_MSG_FUNC_NAME	"utility_get_generic_message"

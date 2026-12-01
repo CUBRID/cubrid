@@ -158,6 +158,7 @@ extern "C"
   extern DB_OBJECT *db_find_user (const char *name);
   extern int db_find_user_to_drop (const char *name, DB_OBJECT ** user);
   extern DB_OBJECT *db_add_user (const char *name, int *exists);
+  extern DB_OBJECT *db_add_user_with_password (const char *name, const char *password, int *exists);
   extern int db_drop_user (DB_OBJECT * user);
   extern int db_add_member (DB_OBJECT * user, DB_OBJECT * member);
   extern int db_drop_member (DB_OBJECT * user, DB_OBJECT * member);
@@ -765,6 +766,7 @@ extern "C"
   extern int db_decode_object (const char *string, DB_OBJECT ** object);
 
   extern int db_set_system_parameters (const char *data);
+  extern unsigned int db_get_system_parameters_generation (void);
   extern int db_set_system_parameters_for_ha_repl (const char *data);
   extern int db_reset_system_parameters_from_assignments (const char *data);
   extern int db_get_system_parameters (char *data, int len);
