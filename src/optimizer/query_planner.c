@@ -5471,7 +5471,7 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 	    }
 	}
 
-      if (qo_nl_inner_reruns_outer (inner))
+      if (inner != NULL && qo_nl_inner_reruns_outer (inner))
 	{
 	  plan->need_final_sort = true;
 	}
