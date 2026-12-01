@@ -2072,10 +2072,8 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_ESTIMATED_DATA_LENGTH";
     case T_ESTIMATED_DATA_FREE:
       return "T_ESTIMATED_DATA_FREE";
-    case T_LAST_ANALYZED:
-      return "T_LAST_ANALYZED";
-    case T_ANALYZED_STRATEGY:
-      return "T_ANALYZED_STRATEGY";
+    case T_CLASS_ANALYZE_INFO:
+      return "T_CLASS_ANALYZE_INFO";
     case T_EVALUATE_VARIABLE:
       return "T_EVALUATE_VARIABLE";
     case T_DEFINE_VARIABLE:

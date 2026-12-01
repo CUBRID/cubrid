@@ -452,7 +452,7 @@ stats_update_statistics_internal (THREAD_ENTRY * thread_p, OID * class_id_p, boo
     }
 
   cls_info_p->ci_time_stamp = stats_get_time_stamp ();
-  cls_info_p->ci_stats_strategy = with_fullscan;
+  cls_info_p->ci_stats_strategy = with_fullscan ? CLS_STATS_FULLSCAN : CLS_STATS_SAMPLING;
 
   error_code = catalog_add_class_info (thread_p, class_id_p, cls_info_p, &catalog_access_info);
   if (error_code != NO_ERROR)
@@ -1587,7 +1587,7 @@ stats_update_partitioned_statistics (THREAD_ENTRY * thread_p, OID * class_id_p, 
     }
 
   cls_info_p->ci_time_stamp = stats_get_time_stamp ();
-  cls_info_p->ci_stats_strategy = with_fullscan;
+  cls_info_p->ci_stats_strategy = with_fullscan ? CLS_STATS_FULLSCAN : CLS_STATS_SAMPLING;
 
   error = catalog_add_class_info (thread_p, class_id_p, cls_info_p, &catalog_access_info);
 

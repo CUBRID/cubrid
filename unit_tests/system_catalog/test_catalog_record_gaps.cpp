@@ -329,7 +329,7 @@ check_class_records (const char *class_name, int *n_btstats_out)
 	  if ((int) record.size () == CLS_INFO_SIZE)
 	    {
 	      /* the test analyzes the class WITH FULLSCAN */
-	      EXPECT_EQ (1, OR_GET_INT (record.data () + CLS_INFO_STATS_STRATEGY_OFF)) << "class information, strategy";
+	      EXPECT_EQ (2, OR_GET_INT (record.data () + CLS_INFO_STATS_STRATEGY_OFF)) << "class information, strategy";
 	    }
 	  expect_zero_gaps (record, {{"class information, reserved", CLS_INFO_RESERVED_OFF, CLS_INFO_SIZE}});
 	}

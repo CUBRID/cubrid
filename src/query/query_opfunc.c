@@ -7888,112 +7888,76 @@ exit:
 }
 
 /*
- * qdata_get_last_analyzed () - when and how the statistics of a table were last collected
- *   return: NO_ERROR, or error code
- *   thread_p(in)      : thread context
- *   db_table_name(in) : class object or string holding the unique_name of the table
- *   result_p(out)     : DATETIME for T_LAST_ANALYZED, INTEGER for T_ANALYZED_STRATEGY (0 sampling, 1 full scan);
- *                       NULL for a table that does not exist or was never analyzed
- *   op(in)            : which of the two to return
- *
- * Note: CLS_INFO has no versions, so the value is the catalog's at the time of the read, not the snapshot's.
+ * Read the timestamp and strategy together for the catalog view's JSON table.
+ * The document always has one root row. Missing fields produce SQL NULL.
  */
 int
-qdata_get_last_analyzed (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name, DB_VALUE * result_p, OPERATOR_TYPE op)
+qdata_get_class_analyze_info (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p)
 {
-  const char *unique_name_str;
-  char lower_name[SM_MAX_IDENTIFIER_LENGTH];
   OID class_oid;
-  CLS_INFO *cls_info_p;
-  DB_VALUE timestamp_val;
+  CLS_INFO *info = NULL;
   int error = NO_ERROR;
-  int str_len;
 
-  db_make_null (result_p);
-
-  if (DB_IS_NULL (db_table_name))
+  if (!DB_IS_NULL (class_value) && DB_VALUE_DOMAIN_TYPE (class_value) == DB_TYPE_OID)
     {
-      return NO_ERROR;
-    }
-
-  if (DB_VALUE_DOMAIN_TYPE (db_table_name) == DB_TYPE_OID)
-    {
-      OID object_class_oid;
-      SCAN_CODE scan;
-
-      class_oid = *db_get_oid (db_table_name);
-      if (OID_ISNULL (&class_oid) || OID_ISTEMP (&class_oid))
+      class_oid = *db_get_oid (class_value);
+      if (!OID_ISNULL (&class_oid) && !OID_ISTEMP (&class_oid))
 	{
-	  return NO_ERROR;
-	}
-
-      scan = heap_get_class_oid (thread_p, &class_oid, &object_class_oid);
-      if (scan == S_ERROR)
-	{
-	  ASSERT_ERROR_AND_SET (error);
-	  return error;
-	}
-      if (scan != S_SUCCESS || !OID_IS_ROOTOID (&object_class_oid)
-	  || !heap_does_exist (thread_p, oid_Root_class_oid, &class_oid))
-	{
-	  er_clear ();
-	  return NO_ERROR;
-	}
-    }
-  else
-    {
-      if (!QSTR_IS_CHAR (DB_VALUE_DOMAIN_TYPE (db_table_name)))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_UNEXPECTED, 1, "Arguments type mismatching.");
-	  return ER_UNEXPECTED;
-	}
-
-      str_len = db_get_string_size (db_table_name);
-      unique_name_str = db_get_string (db_table_name);
-      if (str_len < 0 || str_len >= SM_MAX_IDENTIFIER_LENGTH || unique_name_str == NULL)
-	{
-	  return NO_ERROR;
-	}
-
-      intl_identifier_lower (unique_name_str, lower_name);
-
-      if (xlocator_find_class_oid (thread_p, lower_name, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
-	{
-	  er_clear ();
-	  return NO_ERROR;
+	  LOCK held_lock = lock_get_object_lock (&class_oid, oid_Root_class_oid);
+	  if (held_lock != NULL_LOCK
+	      || lock_object (thread_p, &class_oid, oid_Root_class_oid, IS_LOCK, LK_COND_LOCK) == LK_GRANTED)
+	    {
+	      if (heap_does_exist (thread_p, oid_Root_class_oid, &class_oid))
+		{
+		  info = catalog_get_class_info (thread_p, &class_oid, NULL);
+		  if (info == NULL)
+		    {
+		      ASSERT_ERROR_AND_SET (error);
+		    }
+		}
+	      if (held_lock == NULL_LOCK)
+		{
+		  lock_unlock_object_donot_move_to_non2pl (thread_p, &class_oid, oid_Root_class_oid, IS_LOCK);
+		}
+	    }
 	}
     }
 
-  cls_info_p = catalog_get_class_info (thread_p, &class_oid, NULL);
-  if (cls_info_p == NULL)
+  if (error != NO_ERROR)
     {
-      /* A concurrent DROP can remove the class or catalog directory after lookup. */
-      error = er_errid ();
-      if (error == ER_HEAP_UNKNOWN_OBJECT || error == ER_SP_UNKNOWN_SLOTID || error == ER_CT_UNKNOWN_REPRID)
-	{
-	  er_clear ();
-	  return NO_ERROR;
-	}
-      ASSERT_ERROR_AND_SET (error);
       return error;
     }
 
-  /* a class never analyzed also has a zero strategy, which would read as sampling */
-  if (cls_info_p->ci_time_stamp != 0)
+  JSON_DOC_STORE doc;
+  doc.set_mutable_reference (db_json_make_json_object ());
+  if (doc.get_mutable () == NULL)
     {
-      if (op == T_LAST_ANALYZED)
+      catalog_free_class_info_and_init (info);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (info != NULL && info->ci_time_stamp != 0)
+    {
+      DB_VALUE timestamp, datetime;
+      db_make_timestamp (&timestamp, info->ci_time_stamp);
+      error = db_timestamp_to_datetime (&timestamp, &datetime);
+      if (error == NO_ERROR)
 	{
-	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
-	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
+	  char datetime_string[32];
+	  db_datetime_to_string2 (datetime_string, sizeof (datetime_string), db_get_datetime (&datetime));
+	  error = db_json_add_member_to_object (doc.get_mutable (), "timestamp", datetime_string);
 	}
-      else
+      if (error == NO_ERROR && info->ci_stats_strategy != CLS_STATS_UNKNOWN)
 	{
-	  assert (op == T_ANALYZED_STRATEGY);
-	  db_make_int (result_p, cls_info_p->ci_stats_strategy);
+	  error = db_json_add_member_to_object (doc.get_mutable (), "strategy",
+						info->ci_stats_strategy ==
+						CLS_STATS_FULLSCAN ? "FULLSCAN" : "SAMPLING");
 	}
     }
-
-  catalog_free_class_info_and_init (cls_info_p);
+  catalog_free_class_info_and_init (info);
+  if (error == NO_ERROR)
+    {
+      db_make_json_from_doc_store_and_release (*result_p, doc);
+    }
   return error;
 }
 

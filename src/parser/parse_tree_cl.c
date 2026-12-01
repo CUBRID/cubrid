@@ -4462,10 +4462,8 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "estimated_data_length";
     case PT_ESTIMATED_DATA_FREE:
       return "estimated_data_free";
-    case PT_LAST_ANALYZED:
-      return "last_analyzed";
-    case PT_ANALYZED_STRATEGY:
-      return "analyzed_strategy";
+    case PT_CLASS_ANALYZE_INFO:
+      return "_db_class_analyze_info";
     case PT_EVALUATE_VARIABLE:
       return "evaluate_variable";
     case PT_DEFINE_VARIABLE:
@@ -12692,19 +12690,13 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
       break;
 
-    case PT_LAST_ANALYZED:
+    case PT_CLASS_ANALYZE_INFO:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
-      q = pt_append_nulstring (parser, q, " last_analyzed(");
+      q = pt_append_nulstring (parser, q, " _db_class_analyze_info(");
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, ")");
       break;
 
-    case PT_ANALYZED_STRATEGY:
-      r1 = pt_print_bytes (parser, p->info.expr.arg1);
-      q = pt_append_nulstring (parser, q, " analyzed_strategy(");
-      q = pt_append_varchar (parser, q, r1);
-      q = pt_append_nulstring (parser, q, ")");
-      break;
 
     case PT_TO_ENUMERATION_VALUE:
       /* only print argument */

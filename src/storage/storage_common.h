@@ -873,8 +873,7 @@ typedef enum
   T_CONV_TZ,
   T_COLLECTION_TO_STRING,
   T_CURRENT_VALUE_BY_OID,
-  T_LAST_ANALYZED,
-  T_ANALYZED_STRATEGY,
+  T_CLASS_ANALYZE_INFO,
 } OPERATOR_TYPE;		/* arithmetic operator types */
 
 /************************************************************************/

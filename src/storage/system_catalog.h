@@ -89,6 +89,14 @@ struct disk_attribute
   INT64 ndv;			/* Number of Distinct Values of column */
 };				/* disk attribute structure */
 
+/* Zero is also the reserved value in class info records written before strategy was recorded. */
+enum
+{
+  CLS_STATS_UNKNOWN = 0,
+  CLS_STATS_SAMPLING = 1,
+  CLS_STATS_FULLSCAN = 2
+};
+
 typedef struct cls_info CLS_INFO;
 struct cls_info
 {
@@ -97,7 +105,7 @@ struct cls_info
   INT64 ci_tot_objects;		/* total number of objects for this class */
   unsigned int ci_time_stamp;	/* timestamp of last update */
   OID ci_rep_dir;		/* representation directory record OID */
-  int ci_stats_strategy;	/* how ci_time_stamp's statistics were collected: 0 sampling, 1 full scan */
+  int ci_stats_strategy;	/* CLS_STATS_* value for ci_time_stamp */
 };				/* class specific information */
 
 typedef struct catalog_access_info CATALOG_ACCESS_INFO;
@@ -124,7 +132,7 @@ struct catalog_access_info
 #endif
 
 #define CLS_INFO_INITIALIZER \
-  { HFID_INITIALIZER, 0, 0, 0, { NULL_PAGEID, NULL_SLOTID, NULL_VOLID }, 0 }
+  { HFID_INITIALIZER, 0, 0, 0, { NULL_PAGEID, NULL_SLOTID, NULL_VOLID }, CLS_STATS_UNKNOWN }
 
 #define catalog_free_class_info_and_init(class_info_p) \
   do \
