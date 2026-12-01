@@ -1269,7 +1269,7 @@ do_reset_auto_increment_serial (MOP serial_obj)
    * on rollback be undone with it. */
   (void) serial_decache (ws_oid (serial_object));
 
-  error_code = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &start_value);
+  error_code = db_get (serial_object, SERIAL_ATTR_START_VAL, &start_value);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
