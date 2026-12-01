@@ -12340,17 +12340,18 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
     {
       PT_TYPE_ENUM dt_type = node->data_type->type_enum;
 
-      if (dt_type == common_type
+      if (dt_type == common_type || dt_type == node->type_enum
 	  || !((PT_IS_CHAR_STRING_TYPE (dt_type) && PT_IS_CHAR_STRING_TYPE (common_type))
 	       || (PT_IS_BIT_STRING_TYPE (dt_type) && PT_IS_BIT_STRING_TYPE (common_type))))
 	{
-	  /* node has already been resolved */
+	  /* node has already been resolved: a data type that agrees with the type of the node, such as the target
+	   * of a CAST, stays as it is */
 	  return NO_ERROR;
 	}
       /* resolved as the fixed or the varying string of its kind by an earlier evaluation, which typing again changed:
-       * a CASE typed CHAR from its own branches, then VARCHAR once a CASE above it cast its ELSE (CBRD-28500). Kept,
-       * the domain the XASL takes from it would not be the type of the node, and a fold that copies the node by its
-       * type would carry the old domain. */
+       * a CASE typed CHAR from its own branches, then VARCHAR once a CASE above it cast its ELSE (CBRD-28500). Its
+       * data type no longer agrees with its type. Kept, the domain the XASL takes from it would not be the type of
+       * the node, and a fold that copies the node by its type would carry the old domain. */
       parser_free_tree (parser, node->data_type);
       node->data_type = NULL;
     }
