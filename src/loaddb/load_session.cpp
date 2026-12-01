@@ -363,7 +363,7 @@ namespace cubload
 		break;
 	      case internal_lob_load_ring::ITEM_LOB_ABORT:
 		/* the client could not deliver this value; the batch cannot be completed */
-		error = stream_session_set_error ("internal LOB payload was aborted by the client");
+		error = stream_session_set_error ("LOB payload was aborted by the client");
 		break;
 	      case internal_lob_load_ring::ITEM_BATCH:
 		m_batch = item.batch_p;
@@ -371,7 +371,7 @@ namespace cubload
 		if (m_lob_writer_active)
 		  {
 		    abort_internal_lob_writer ();
-		    return stream_session_set_error ("batch text arrived inside an internal LOB payload");
+		    return stream_session_set_error ("batch text arrived inside a LOB payload");
 		  }
 		return NO_ERROR;
 	      }
@@ -386,7 +386,7 @@ namespace cubload
 
 	/* closed before the batch text came: the session was interrupted or the client went away */
 	abort_internal_lob_writer ();
-	return stream_session_set_error ("internal LOB load batch was cancelled before its rows arrived");
+	return stream_session_set_error ("LOB load batch was cancelled before its rows arrived");
       }
 
       int begin_internal_lob (cubthread::entry &thread_ref, const internal_lob_load_ring::item &item)
@@ -395,7 +395,7 @@ namespace cubload
 
 	if (m_lob_writer_active)
 	  {
-	    return stream_session_set_error ("internal LOB payload started inside another payload");
+	    return stream_session_set_error ("LOB payload started inside another payload");
 	  }
 	if ((item.lob_type != DB_TYPE_BLOB && item.lob_type != DB_TYPE_CLOB) || item.data_length < 0
 	    || item.data_length > DB_MAX_INTERNAL_LOB_LENGTH || item.logical_length < 0
@@ -403,7 +403,7 @@ namespace cubload
 	    || (item.lob_type == DB_TYPE_BLOB
 		&& !internal_lob_is_valid_blob_bit_length (item.data_length, item.logical_length)))
 	  {
-	    return stream_session_set_error ("invalid internal LOB payload metadata");
+	    return stream_session_set_error ("invalid LOB payload metadata");
 	  }
 
 	if (VFID_ISNULL (&m_lob_slots.lob_vfid))
@@ -441,7 +441,7 @@ namespace cubload
       {
 	if (!m_lob_writer_active || item.data_size <= 0 || data == NULL)
 	  {
-	    return stream_session_set_error ("internal LOB payload piece outside a value");
+	    return stream_session_set_error ("LOB payload piece outside a value");
 	  }
 	return internal_lob_reverse_insert_append (&thread_ref, m_lob_writer, item.offset,
 	       oos_buffer (const_cast<char *> (data), (std::size_t) item.data_size));
@@ -454,7 +454,7 @@ namespace cubload
 
 	if (!m_lob_writer_active)
 	  {
-	    return stream_session_set_error ("internal LOB payload ended outside a value");
+	    return stream_session_set_error ("LOB payload ended outside a value");
 	  }
 
 	internal_lob_load_slot &slot = m_lob_slots.slots.back ();
@@ -501,7 +501,7 @@ namespace cubload
       void report_internal_lob_failure ()
       {
 	const char *reason = er_msg ();
-	std::string msg = "internal LOB payload of batch ";
+	std::string msg = "LOB payload of batch ";
 
 	msg.append (std::to_string ((long long) m_batch_id));
 	msg.append (" failed: ");
@@ -873,11 +873,11 @@ namespace cubload
     table = internal_lob_find_slot_table (thread_ref.tran_index);
     if (cls_entry == NULL || table == NULL || !OID_EQ (&cls_entry->get_class_oid (), &table->class_oid))
       {
-	return stream_session_set_error ("internal LOB payload does not belong to this batch");
+	return stream_session_set_error ("LOB payload does not belong to this batch");
       }
     if (parsed_slot > (long long) table->slots.size () || table->slots[parsed_slot - 1].type != expected_type)
       {
-	return stream_session_set_error ("internal LOB payload slot does not match the column");
+	return stream_session_set_error ("LOB payload slot does not match the column");
       }
 
     /* the chain is taken over while the row is inserted, see internal_lob_consume_slot () */
@@ -896,21 +896,21 @@ namespace cubload
 
     if (table == NULL || class_oid == NULL)
       {
-	return stream_session_set_error ("internal LOB payload does not belong to this batch");
+	return stream_session_set_error ("LOB payload does not belong to this batch");
       }
     if (slot <= 0 || slot > (INT64) table->slots.size ())
       {
-	return stream_session_set_error ("internal LOB payload slot does not belong to this class");
+	return stream_session_set_error ("LOB payload slot does not belong to this class");
       }
 
     internal_lob_load_slot &entry = table->slots[slot - 1];
     if (entry.type != expected_type)
       {
-	return stream_session_set_error ("internal LOB payload slot does not match the column");
+	return stream_session_set_error ("LOB payload slot does not match the column");
       }
     if (entry.adopted)
       {
-	return stream_session_set_error ("internal LOB payload slot is already used by another row");
+	return stream_session_set_error ("LOB payload slot is already used by another row");
       }
 
     if (!OID_EQ (class_oid, &table->class_oid))
@@ -1028,7 +1028,7 @@ namespace cubload
 	{
 	  if (id <= m_max_batch_id || m_class_registry.get_class_entry (clsid) == NULL)
 	    {
-	      return stream_session_set_error ("internal LOB payload does not belong to the next batch");
+	      return stream_session_set_error ("LOB payload does not belong to the next batch");
 	    }
 
 	  try
@@ -1072,7 +1072,7 @@ namespace cubload
 	}
       else if (m_lob_batch_id != id)
 	{
-	  return stream_session_set_error ("internal LOB payload belongs to another batch");
+	  return stream_session_set_error ("LOB payload belongs to another batch");
 	}
       else
 	{
@@ -1176,7 +1176,7 @@ namespace cubload
 	      if (m_lob_batch_id != batch->get_id ())
 		{
 		  delete batch;
-		  return stream_session_set_error ("batch text does not belong to the internal LOB payload batch");
+		  return stream_session_set_error ("batch text does not belong to the LOB payload batch");
 		}
 	      ring = m_lob_ring;
 	      m_lob_ring.reset ();

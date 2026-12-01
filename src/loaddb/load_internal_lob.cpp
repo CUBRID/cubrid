@@ -77,7 +77,7 @@ namespace cubload
   {
     if (header.data_size < 0 || (std::size_t) header.data_size > m_slot_size || (header.data_size > 0 && data == NULL))
       {
-	return stream_session_set_error ("invalid internal LOB load ring item");
+	return stream_session_set_error ("invalid LOB load ring item");
       }
 
     std::unique_lock<std::mutex> ulock (m_mutex);
@@ -85,7 +85,7 @@ namespace cubload
     if (m_closed)
       {
 	/* the worker reported its own error on its own thread; the request thread needs a reason of its own */
-	return stream_session_set_error ("internal LOB load batch no longer accepts payload");
+	return stream_session_set_error ("LOB load batch no longer accepts payload");
       }
 
     std::size_t index = (m_head + m_count) % m_items.size ();
@@ -180,17 +180,17 @@ namespace cubload
 
     if (!m_active)
       {
-	return stream_session_set_error ("internal LOB load stream is not active");
+	return stream_session_set_error ("LOB load stream is not active");
       }
     if (data == NULL || data_len < INTERNAL_LOB_LOAD_STREAM_FRAME_HEADER_SIZE)
       {
-	return stream_session_set_error ("invalid internal LOB load stream frame");
+	return stream_session_set_error ("invalid LOB load stream frame");
       }
 
     OR_GET_INT64 (data, &offset);
     if (offset < 0 || offset > DB_BIGINT_MAX - data_len)
       {
-	return stream_session_set_error ("invalid internal LOB load stream frame offset");
+	return stream_session_set_error ("invalid LOB load stream frame offset");
       }
 
     payload = data + INTERNAL_LOB_LOAD_STREAM_FRAME_HEADER_SIZE;
@@ -228,7 +228,7 @@ namespace cubload
 
     if (!m_active || result == NULL)
       {
-	return stream_session_set_error ("internal LOB load stream is not active");
+	return stream_session_set_error ("LOB load stream is not active");
       }
 
     it.kind = internal_lob_load_ring::ITEM_LOB_END;
@@ -285,7 +285,7 @@ internal_lob_load_stream_session_create (THREAD_ENTRY *thread_p, const char *con
 
   if (config == NULL || config_len != INTERNAL_LOB_LOAD_STREAM_CONFIG_SIZE)
     {
-      *error_code = stream_session_set_error ("invalid internal LOB load stream configuration");
+      *error_code = stream_session_set_error ("invalid LOB load stream configuration");
       return NULL;
     }
   /* the transport checked the version (1, the only layout) before calling here */
@@ -299,7 +299,7 @@ internal_lob_load_stream_session_create (THREAD_ENTRY *thread_p, const char *con
   OR_GET_INT64 (ptr, &id);
   if (type != INTERNAL_LOB_STREAM_TYPE_BLOB && type != INTERNAL_LOB_STREAM_TYPE_CLOB)
     {
-      *error_code = stream_session_set_error ("invalid internal LOB load stream type");
+      *error_code = stream_session_set_error ("invalid LOB load stream type");
       return NULL;
     }
 

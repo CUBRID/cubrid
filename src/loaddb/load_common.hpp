@@ -43,9 +43,9 @@
 
 /* unloaddb's Internal LOB sidecar file: format 1 has a hex body; format 2 (the one written) adds a charset/collation
  * line and stores each body as LZ4 blocks, each [plain size][compressed size][compressed bytes]. */
-#define INTERNAL_LOB_SIDECAR_SUFFIX "_internal_lob"
-#define INTERNAL_LOB_SIDECAR_MAGIC_V1 "CUBRID_INTERNAL_LOB_UNLOAD 1"
-#define INTERNAL_LOB_SIDECAR_MAGIC_V2 "CUBRID_INTERNAL_LOB_UNLOAD 2"
+#define INTERNAL_LOB_SIDECAR_SUFFIX "_lob"
+#define INTERNAL_LOB_SIDECAR_MAGIC_V1 "CUBRID_LOB_UNLOAD 1"
+#define INTERNAL_LOB_SIDECAR_MAGIC_V2 "CUBRID_LOB_UNLOAD 2"
 #define INTERNAL_LOB_SIDECAR_BLOCK_SIZE (1024 * 1024)	/* max plain bytes per block */
 #define INTERNAL_LOB_SIDECAR_BLOCK_HEADER_SIZE (OR_INT_SIZE * 2)
 #define INTERNAL_LOB_SIDECAR_COMPRESS_NONE 'N'
