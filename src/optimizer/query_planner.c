@@ -4193,7 +4193,7 @@ qo_bitmap_heap_gain (QO_PLAN * planp)
     }
   if (qo_is_index_covering_scan (planp) || qo_is_index_iss_scan (planp) || qo_is_index_loose_scan (planp)
       || qo_plan_multi_range_opt (planp) || bitset_is_empty (&(planp->plan_un.scan.terms)) || index_entryp->orderby_skip
-      || index_entryp->groupby_skip || index_entryp->key_limit != NULL)
+      || index_entryp->groupby_skip)
     {
       return 0.0;
     }
