@@ -177,7 +177,7 @@ static int catcls_filter_attflag (int or_flags);
 
 static void catcls_set_or_value_timestamps (OR_VALUE * value_p);
 static void catcls_update_or_value_updated_time (OR_VALUE * value_p);
-static void catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p);
+static void catcls_copy_or_value_times (OR_VALUE * value_p, OR_VALUE * old_value_p);
 static int catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p);
 
 static int _gv_ct_Class_created_time_idx = -1;
@@ -4093,7 +4093,7 @@ catcls_set_or_value_timestamps (OR_VALUE * value_p)
 }
 
 static void
-catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p)
+catcls_copy_or_value_times (OR_VALUE * value_p, OR_VALUE * old_value_p)
 {
   int created_time_idx, updated_time_idx;
   DB_DATETIME *created_time_dt = NULL;
@@ -4176,7 +4176,7 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 
   if (OID_EQ (class_oid_p, &ct_Class.cc_classoid) || OID_EQ (class_oid_p, &ct_Index.cc_classoid))
     {
-      catcls_copy_or_value_times_and_statistics (value_p, old_value_p);
+      catcls_copy_or_value_times (value_p, old_value_p);
     }
 
   /* update old_value */

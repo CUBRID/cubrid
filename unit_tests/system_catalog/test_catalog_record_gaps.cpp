@@ -267,9 +267,9 @@ disk_repr_gaps (const std::vector<char> &record, int *n_attributes, int *n_btsta
   return gaps;
 }
 
-/* checks every catalog record of a class; returns the number of representation records found */
+/* checks every catalog record of a class and its statistics strategy; returns the number of representation records */
 static int
-check_class_records (const char *class_name, int *n_btstats_out)
+check_class_records (const char *class_name, int strategy, int *n_btstats_out)
 {
   DB_OBJECT *class_mop = db_find_class (class_name);
 
@@ -328,8 +328,7 @@ check_class_records (const char *class_name, int *n_btstats_out)
 	  EXPECT_EQ (CLS_INFO_SIZE, (int) record.size ());
 	  if ((int) record.size () == CLS_INFO_SIZE)
 	    {
-	      /* the test analyzes the class WITH FULLSCAN */
-	      EXPECT_EQ (2, OR_GET_INT (record.data () + CLS_INFO_STATS_STRATEGY_OFF)) << "class information, strategy";
+	      EXPECT_EQ (strategy, OR_GET_INT (record.data () + CLS_INFO_STATS_STRATEGY_OFF)) << "class information";
 	    }
 	  expect_zero_gaps (record, {{"class information, reserved", CLS_INFO_RESERVED_OFF, CLS_INFO_SIZE}});
 	}
@@ -358,16 +357,24 @@ TEST (CatalogRecordGaps, RecordsOfClassHoldNoResidualMemory)
   ASSERT_GE (exec_sql ("create index t28386_s on t28386 (s, b)"), 0);
   ASSERT_GE (exec_sql ("insert into t28386 (i, s, b, d) select rownum, 'v' || rownum, rownum % 7, rownum / 3.0"
 		       " from db_class a, db_class b limit 500"), 0);
-  ASSERT_GE (exec_sql ("update statistics on t28386 with fullscan"), 0);
-  /* a new representation replaces the directory item of the previous one */
-  ASSERT_GE (exec_sql ("alter table t28386 add column e varchar(20) default 'added'"), 0);
-  ASSERT_GE (exec_sql ("update statistics on t28386 with fullscan"), 0);
+  ASSERT_GE (exec_sql ("update statistics on t28386"), 0);
   ASSERT_EQ (NO_ERROR, db_commit_transaction ());
 
   int n_btstats = 0;
 
+  EXPECT_EQ (1, check_class_records ("t28386", CLS_STATS_SAMPLING, &n_btstats));
+
+  ASSERT_GE (exec_sql ("update statistics on t28386 with fullscan"), 0);
+  /* a new representation replaces the directory item of the previous one */
+  ASSERT_GE (exec_sql ("alter table t28386 add column e varchar(20) default 'added'"), 0);
+  ASSERT_GE (exec_sql ("update statistics on t28386 with fullscan"), 0);
+  /* neither collects statistics: TRUNCATE rewrites the class information for a new heap, ALTER adds a representation */
+  ASSERT_GE (exec_sql ("truncate t28386"), 0);
+  ASSERT_GE (exec_sql ("alter table t28386 add column f int"), 0);
+  ASSERT_EQ (NO_ERROR, db_commit_transaction ());
+
   /* catalog_update () drops the previous representation before it adds the new one, so one is left */
-  EXPECT_EQ (1, check_class_records ("t28386", &n_btstats));
+  EXPECT_EQ (1, check_class_records ("t28386", CLS_STATS_FULLSCAN, &n_btstats));
   EXPECT_GE (n_btstats, 2) << "the representation holds no B-tree statistics to check";
 
   ASSERT_GE (exec_sql ("drop table t28386"), 0);

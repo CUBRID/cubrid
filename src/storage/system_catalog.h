@@ -89,7 +89,7 @@ struct disk_attribute
   INT64 ndv;			/* Number of Distinct Values of column */
 };				/* disk attribute structure */
 
-/* Zero is also the reserved value in class info records written before strategy was recorded. */
+/* ci_stats_strategy, persisted in the class information record; zero is also what older records hold there */
 enum
 {
   CLS_STATS_UNKNOWN = 0,
