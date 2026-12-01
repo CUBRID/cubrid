@@ -9615,8 +9615,8 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
       else if (gbstate.agg_hash_context->part_list_id->tuple_cnt == 0 && !qexec_gby_order_reaches_result (xasl)
 	       && qexec_gby_keys_hash_as_compared (buildlist))
 	{
-	  /* the groups as the table made them: keys whose hash does not follow their comparison (a collation with
-	   * expansions, JSON) may sit in two groups the sort would make one (qexec_gby_keys_hash_as_compared ()) */
+	  /* the groups as the table made them: keys whose hash may not follow their comparison keep the sort, which
+	   * brings equal keys into one group (qexec_gby_keys_hash_as_compared ()) */
 	  HENTRY_PTR head = gbstate.agg_hash_context->hash_table->act_head;
 	  AGGREGATE_HASH_VALUE *value = NULL;
 
