@@ -204,13 +204,13 @@ namespace parallel_query_execute
 	  {
 	    if (m_is_root_executor)
 	      {
-		bool continue_checking = true;
-		bool is_interrupt = true;
-		while (continue_checking && is_interrupt)
-		  {
-		    /* this function set interrupt when session got pl_session, so we need to clear interrupt before set error */
-		    is_interrupt = logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
-		  }
+		/* this function set interrupt when session got pl_session, so we need to clear interrupt before set error.
+		 * One call clears it, as task_manager::clear_interrupt () does: past the query timeout
+		 * logtb_is_interrupted_tran () answers true whatever the flag, and leaves continue_checking as it was,
+		 * which another transaction's raised interrupt keeps true, so a loop until it answers false did not end
+		 * (CBRD-28503). */
+		bool continue_checking = false;
+		(void) logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
 		if (m_interrupt.get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
 		    || m_interrupt.get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
