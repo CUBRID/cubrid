@@ -2569,9 +2569,16 @@ oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, P
    * stale-reference discrimination in that mode. Actual logging state is log_is_no_logging(), which
    * SA loaddb --no-logging turns on after startup, so the startup parameter does not answer it.
    *
-   * Invariant 3: NULL is an ordinary stamp value with no special handling. Only the offline log
-   * re-creation utility produces NULL page LSAs, and it also discards the log and therefore every
-   * pending reclamation request, so no stale OOS reference survives into the restarted LSA space. */
+   * Invariant 3: NULL is an ordinary stamp value with no special handling. Two offline utilities set
+   * page LSAs to NULL and restart the LSA space: log re-creation (log_recreate) and copydb, on the copy
+   * (logpb_copy_volume). Neither carries a pending reclamation request into the new LSA space. Log
+   * re-creation discards the log without restart recovery, so the reclaim postpones and vacuum
+   * notifications still pending in it are lost, and their chains leak. copydb copies only after the
+   * restart recovery of the source ran its postpones and, unless vacuum is disabled, its stand-alone
+   * vacuum consumed every notification (xboot_copy). Across the reset, Invariant 2 can fail only by a
+   * coincidence: a chunk inserted after the reset into the slot of a chunk stamped before it carries
+   * the old chunk's stamp only if the record that last changed the page in the new log has exactly
+   * that LSA, and a rerun of a reclaim of the old chunk would then delete the new one. */
   OOS_RECORD_HEADER stamped_header = header;
   stamped_header.identity_stamp = *pgbuf_get_lsa (page_ptr);
 
