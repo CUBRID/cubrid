@@ -1259,6 +1259,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
 
   name_str = db_get_string (name);
 
+  /* len is not shorter than the name or the names compared below, so each comparison matches the whole name */
   len = db_get_string_size (name);
   len = MAX (len, strlen ("collect_exec_stats"));
 
@@ -1294,7 +1295,7 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
 	  perfmon_stop_watch (NULL);
 	}
     }
-  else if (strncasecmp (name_str, "trace_plan", 10) == 0)
+  else if (strncasecmp (name_str, "trace_plan", len) == 0)
     {
       if (state_p->plan_string != NULL)
 	{
