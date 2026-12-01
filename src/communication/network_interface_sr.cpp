@@ -5773,9 +5773,9 @@ cleanup:
   if (error != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
+      /* the reply holds two ints, as the client reads */
       ptr = or_pack_int (OR_ALIGNED_BUF_START (a_reply), 0);
       ptr = or_pack_int (ptr, error);
-      ptr = or_pack_int (ptr, 0);
       css_send_reply_and_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_reply),
       OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, []() noexcept {});
     }
