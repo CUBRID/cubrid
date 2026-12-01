@@ -12449,18 +12449,14 @@ tdes_set_query_start_info (char *sql_user_text)
 }
 
 /*
- * tdes_reset_query_start_info () - reset the query start time if the statement is a DDL statement
+ * tdes_reset_query_start_info () - reset the query start time and sql text set by tdes_set_query_start_info ()
  *   return:  none
- *   node(in): node to check if the statement is DDL
  */
 void
-tdes_reset_query_start_info (PT_NODE * node)
+tdes_reset_query_start_info (void)
 {
 #if defined(CS_MODE)
-  if (pt_is_ddl_statement (node))
-    {
-      net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
-    }
+  net_client_request (NET_SERVER_TDES_RESET_QUERY_START_INFO, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
 #endif
 }
 

@@ -14377,6 +14377,7 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 
       old_text = tdes_p->ddl_sql_user_text;
       tdes_p->ddl_sql_user_text = new_text;
+      tdes_p->ddl_start_time = tdes_p->query_start_time;
       TR_TABLE_CS_EXIT (thread_p);
 
       if (old_text != NULL)
@@ -14389,7 +14390,7 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
- * stdes_reset_query_start_info - reset the query start time if the statement is a DDL statement
+ * stdes_reset_query_start_info - reset the query start time and sql text set by stdes_set_query_start_info ()
  *   thread_p(in): the thread pointer
  *   rid(in): the request id
  *   request(in): the request
@@ -14411,6 +14412,7 @@ stdes_reset_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *re
     {
       TR_TABLE_CS_ENTER (thread_p);
       tdes_p->query_start_time = 0;
+      tdes_p->ddl_start_time = 0;
       old_text = tdes_p->ddl_sql_user_text;
       tdes_p->ddl_sql_user_text = NULL;
       TR_TABLE_CS_EXIT (thread_p);

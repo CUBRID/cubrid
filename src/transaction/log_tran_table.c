@@ -1662,6 +1662,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     {
       free_and_init (tdes->ddl_sql_user_text);
     }
+  tdes->ddl_start_time = 0;
   logtb_tran_clear_update_stats (&tdes->log_upd_stats);
 
   assert (tdes->mvccinfo.id == MVCCID_NULL);
@@ -1753,6 +1754,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 #endif /* SERVER_MODE */
   tdes->num_exec_queries = 0;
   tdes->ddl_sql_user_text = NULL;
+  tdes->ddl_start_time = 0;
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
