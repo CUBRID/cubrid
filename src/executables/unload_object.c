@@ -1839,12 +1839,11 @@ static struct
   int read_ahead_sectors;	/* the upper bound for each fetcher of the class of job */
   int snapshot_tran_index;	/* the snapshot of the main client, see log_export_mvcc_snapshot () */
   int snapshot_trid;		/* transaction id */
-  char *fetch_error_area;	/* the first error a fetcher met reading the class, see er_get_area_error () */
+  int fetch_error;		/* the first error a fetcher met reading the class, NO_ERROR if none */
+  int fetch_error_severity;	/* its severity */
+  char *fetch_error_msg;	/* its message, NULL if it could not be kept */
   UNLOAD_FETCHER_SLOT *slots;
 } unload_Fetchers;
-
-/* the size of unload_Fetchers.fetch_error_area: a longer message is cut */
-#define UNLOAD_FETCH_ERROR_AREA_SIZE (1024)
 
 static THREAD_RET_T THREAD_CALLING_CONVENTION
 unload_fetcher_thread (void *param)
@@ -1854,7 +1853,8 @@ unload_fetcher_thread (void *param)
   int error;
   int nactive, read_ahead_sectors;
   LC_FETCH_VERSION_TYPE fetch_type;
-  char *error_area = NULL;
+  int fetch_error, fetch_error_severity = ER_ERROR_SEVERITY;
+  char *fetch_error_msg;
 
   error = db_restart_sub (slot->idx);
   if (error == NO_ERROR)
@@ -1893,34 +1893,35 @@ unload_fetcher_thread (void *param)
       fetch_type = unload_Fetchers.fetch_type;
       pthread_mutex_unlock (&unload_Fetchers.mtx);
 
-      error_area = NULL;
-      if (unload_fetch_part (fetch_type, nactive, slot->idx, read_ahead_sectors, &slot->wi_fetch) != NO_ERROR
-	  && er_errid () != NO_ERROR)
+      fetch_error = NO_ERROR;
+      fetch_error_msg = NULL;
+      if (unload_fetch_part (fetch_type, nactive, slot->idx, read_ahead_sectors, &slot->wi_fetch) != NO_ERROR)
 	{
 	  /* the error is in the error context of this thread: keep it for the main thread to report */
-	  error_area = (char *) malloc (UNLOAD_FETCH_ERROR_AREA_SIZE);
-	  if (error_area != NULL)
+	  fetch_error = er_errid ();
+	  if (fetch_error != NO_ERROR)
 	    {
-	      int length = UNLOAD_FETCH_ERROR_AREA_SIZE;
-
-	      (void) er_get_area_error (error_area, &length);
+	      fetch_error_severity = er_get_severity ();
+	      fetch_error_msg = strdup (er_msg ());
 	    }
 	}
 
       pthread_mutex_lock (&unload_Fetchers.mtx);
-      if (error_area != NULL && unload_Fetchers.fetch_error_area == NULL)
+      if (fetch_error != NO_ERROR && unload_Fetchers.fetch_error == NO_ERROR)
 	{
 	  /* the first one only: the others mostly follow from the same cause, and each is in the error log */
-	  unload_Fetchers.fetch_error_area = error_area;
-	  error_area = NULL;
+	  unload_Fetchers.fetch_error = fetch_error;
+	  unload_Fetchers.fetch_error_severity = fetch_error_severity;
+	  unload_Fetchers.fetch_error_msg = fetch_error_msg;
+	  fetch_error_msg = NULL;
 	}
       if (--unload_Fetchers.nbusy == 0)
 	{
 	  pthread_cond_broadcast (&unload_Fetchers.cond);
 	}
-      if (error_area != NULL)
+      if (fetch_error_msg != NULL)
 	{
-	  free_and_init (error_area);
+	  free_and_init (fetch_error_msg);
 	}
     }
   pthread_mutex_unlock (&unload_Fetchers.mtx);
@@ -1959,9 +1960,9 @@ unload_fetchers_stop (void)
 
   pthread_cond_destroy (&unload_Fetchers.cond);
   pthread_mutex_destroy (&unload_Fetchers.mtx);
-  if (unload_Fetchers.fetch_error_area != NULL)
+  if (unload_Fetchers.fetch_error_msg != NULL)
     {
-      free_and_init (unload_Fetchers.fetch_error_area);
+      free_and_init (unload_Fetchers.fetch_error_msg);
     }
   free_and_init (unload_Fetchers.slots);
   unload_Fetchers.nfetchers = 0;
@@ -2067,7 +2068,8 @@ static void
 unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers)
 {
   int i;
-  char *error_area;
+  int fetch_error, fetch_error_severity;
+  char *fetch_error_msg;
 
   assert (nfetchers > 1 && nfetchers <= unload_Fetchers.nfetchers);
 
@@ -2088,15 +2090,22 @@ unload_fetchers_run (LC_FETCH_VERSION_TYPE fetch_type, int nfetchers)
     {
       pthread_cond_wait (&unload_Fetchers.cond, &unload_Fetchers.mtx);
     }
-  error_area = unload_Fetchers.fetch_error_area;
-  unload_Fetchers.fetch_error_area = NULL;
+  fetch_error = unload_Fetchers.fetch_error;
+  fetch_error_severity = unload_Fetchers.fetch_error_severity;
+  fetch_error_msg = unload_Fetchers.fetch_error_msg;
+  unload_Fetchers.fetch_error = NO_ERROR;
+  unload_Fetchers.fetch_error_msg = NULL;
   pthread_mutex_unlock (&unload_Fetchers.mtx);
 
-  if (error_area != NULL)
+  if (fetch_error != NO_ERROR)
     {
-      /* into the error context of the main thread, which reports the error of the unload as with one fetcher */
-      (void) er_set_area_error (error_area);
-      free_and_init (error_area);
+      /* into the error context of the main thread, which reports the error of the unload as with one fetcher; the
+       * fetcher logged it already */
+      er_set_without_log (fetch_error, fetch_error_severity, fetch_error_msg);
+      if (fetch_error_msg != NULL)
+	{
+	  free_and_init (fetch_error_msg);
+	}
     }
 
 #if !defined(WINDOWS)
