@@ -27141,7 +27141,6 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		  else if (xptr->spec_list != NULL && xptr->spec_list->type == TARGET_HASH_PROBE)
 		    {
 		      func_vector[level] = (XASL_SCAN_FUNC) qexec_execute_hash_probe;
-		      perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS);
 		    }
 		  else
 		    {

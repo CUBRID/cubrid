@@ -3522,14 +3522,19 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
       HASHPROBE_STATS *st = &spec->stats;
       const HASHBUILD_STATS *bst = (spec->build_xasl != NULL) ? &spec->build_xasl->proc.hashbuild.stats : NULL;
 
-      /* of the hash joins counted when their probe was set up: the ones that spilled, the ones workers took part in */
-      if (bst != NULL && (bst->spilled_rows > 0 || bst->spilled_parts > 0))
+      /* each hash join is counted once, as before: one whose build stayed in memory, one whose build spilled, or
+       * one whose build spilled and that workers took part in */
+      if (bst == NULL || (bst->spilled_rows == 0 && bst->spilled_parts == 0))
 	{
-	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS_PARTITIONED);
+	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS);
 	}
-      if (ps->had_workers || (bst != NULL && bst->num_parallel_threads > 1))
+      else if (ps->had_workers || bst->num_parallel_threads > 1)
 	{
 	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS_PARALLEL);
+	}
+      else
+	{
+	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS_PARTITIONED);
 	}
 
       /* workers ran side by side: the longest one stands for them, after what this thread did itself */
