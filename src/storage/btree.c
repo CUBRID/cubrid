@@ -22694,6 +22694,7 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 
   db_make_null (key);
   btree_init_temp_key_value (&clear_key, &key_value);
+  db_make_null (&first_value);
 
   BTS = &btree_scan;
   BTREE_INIT_SCAN (BTS);
@@ -22787,7 +22788,8 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 	      DB_MIDXKEY *midxkey_val;
 
 	      /* read the first column into a value of its own: it points into the buffer of key_value, and
-	       * key_value must keep that buffer until it is cleared */
+	       * key_value must keep that buffer until it is cleared. A compressed string is decompressed into
+	       * a buffer of first_value itself, which is cleared at the end. */
 	      midxkey_val = db_get_midxkey (&key_value);
 	      pr_midxkey_get_element_nocopy (midxkey_val, 0, &first_value, NULL, NULL);
 	      value_p = &first_value;
@@ -22832,6 +22834,8 @@ end:
       pgbuf_unfix_and_init (thread_p, root_page_ptr);
     }
 
+  /* a compressed string in the first column is decompressed into a buffer of its own (need_clear) */
+  pr_clear_value (&first_value);
   btree_clear_key_value (&clear_key, &key_value);
 
   return ret;
