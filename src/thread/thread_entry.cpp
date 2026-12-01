@@ -694,7 +694,7 @@ thread_check_suspend_reason_and_wakeup_internal (cubthread::entry *thread_p,
  *         thread_wakeup_internal). A sender of INTERRUPT must therefore also record it in the transaction table
  *         (logtb_set_tran_index_interrupt). A sender that may find such a status must also send it again until the
  *         thread acts on it, as css_stop_non_log_writer () and lock_suspend () do; a sender that wakes only a
- *         *_SUSPENDED thread (net_server_wakeup_workers ()) sends once.
+ *         *_SUSPENDED thread (net_server_conn_down ()) sends once.
  */
 void
 thread_wakeup (cubthread::entry *thread_p, thread_resume_suspend_status resume_reason)
@@ -719,7 +719,7 @@ thread_check_suspend_reason_and_wakeup (cubthread::entry *thread_p, thread_resum
  *         thread_wakeup_internal). A sender of INTERRUPT must therefore also record it in the transaction table
  *         (logtb_set_tran_index_interrupt). A sender that may find such a status must also send it again until the
  *         thread acts on it, as css_stop_non_log_writer () and lock_suspend () do; a sender that wakes only a
- *         *_SUSPENDED thread (net_server_wakeup_workers ()) sends once.
+ *         *_SUSPENDED thread (net_server_conn_down ()) sends once.
  */
 void
 thread_wakeup_already_had_mutex (cubthread::entry *thread_p, thread_resume_suspend_status resume_reason)
