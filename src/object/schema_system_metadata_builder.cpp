@@ -339,34 +339,47 @@ namespace cubschema
   system_metadata_builder::rebuild_vclasses (const std::vector<system_metadata_definition> &defs,
       const std::string &owner_prefix)
   {
+    std::vector<MOP> class_mops (defs.size (), nullptr);
+    std::vector<bool> is_new (defs.size (), false);
     int error_code = NO_ERROR;
 
-    for (const system_metadata_definition &def : defs)
+    /* create every missing vclass before defining any, as install_definitions () does */
+    for (size_t i = 0; i < defs.size (); i++)
       {
 	/* find the existing vclass so that it is redefined in place and its OID stays the same */
-	MOP class_mop = db_find_class ((owner_prefix + def.name).c_str ());
-	if (class_mop != nullptr)
+	class_mops[i] = db_find_class ((owner_prefix + defs[i].name).c_str ());
+	if (class_mops[i] != nullptr)
 	  {
-	    /* an existing vclass keeps its privileges, including the ones a user revoked */
-	    error_code = define_vclass (class_mop, def);
+	    continue;
 	  }
-	else if (er_errid () != ER_LC_UNKNOWN_CLASSNAME)
+	if (er_errid () != ER_LC_UNKNOWN_CLASSNAME)
 	  {
 	    ASSERT_ERROR_AND_SET (error_code);
 	    return error_code;
 	  }
+
+	/* a vclass the binary added: build it as createdb does */
+	er_clear ();
+
+	class_mops[i] = create_and_mark_system_class (defs[i].name);
+	if (class_mops[i] == nullptr)
+	  {
+	    ASSERT_ERROR_AND_SET (error_code);
+	    return error_code;
+	  }
+	is_new[i] = true;
+      }
+
+    for (size_t i = 0; i < defs.size (); i++)
+      {
+	if (is_new[i])
+	  {
+	    error_code = build_vclass (class_mops[i], defs[i]);
+	  }
 	else
 	  {
-	    /* a vclass the binary added: build it as createdb does */
-	    er_clear ();
-
-	    class_mop = create_and_mark_system_class (def.name);
-	    if (class_mop == nullptr)
-	      {
-		ASSERT_ERROR_AND_SET (error_code);
-		return error_code;
-	      }
-	    error_code = build_vclass (class_mop, def);
+	    /* an existing vclass keeps its privileges, including the ones a user revoked */
+	    error_code = define_vclass (class_mops[i], defs[i]);
 	  }
 	if (error_code != NO_ERROR)
 	  {
@@ -374,7 +387,7 @@ namespace cubschema
 	  }
 
 	/* a vclass has no instances, so its old representations are no longer needed */
-	error_code = sm_destroy_representations (class_mop);
+	error_code = sm_destroy_representations (class_mops[i]);
 	if (error_code != NO_ERROR)
 	  {
 	    return error_code;
