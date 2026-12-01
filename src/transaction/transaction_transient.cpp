@@ -422,6 +422,18 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		}
 	    }
 
+	  /* An entry added after the savepoint in LOB_TRANSIENT_DELETED state only recorded the deletion of a file
+	   * that existed before it (e.g. a committed file, or a file whose key the tree did not know). The deletion is
+	   * rolled back, so drop the entry without deleting the file; otherwise the commit would delete a file that
+	   * the restored record references. */
+	  if (savept_lsa != NULL && LSA_GE (&entry->top->savept_lsa, savept_lsa)
+	      && entry->top->state == LOB_TRANSIENT_DELETED)
+	    {
+	      RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+	      lob_locator_free (entry);
+	      continue;
+	    }
+
 	  /* delete the locator to be created */
 	  if ((savept_lsa == NULL || LSA_GE (&entry->top->savept_lsa, savept_lsa))
 	      && entry->top->state != LOB_TRANSIENT_DELETED)
