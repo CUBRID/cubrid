@@ -65,8 +65,9 @@
 /* Hash Join Execution */
 static int hjoin_execute_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager);
 static int hjoin_outer_fill_null_values (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager,
-					 HASHJOIN_CONTEXT * context);
-static int hjoin_execute_internal (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context);
+					 HASHJOIN_CONTEXT * context, QFILE_LIST_ID * list_id);
+static int hjoin_execute_internal (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+				   QFILE_LIST_ID * list_id);
 
 /* Hash Join Manager */
 static int hjoin_init_manager (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, XASL_NODE * xasl,
@@ -147,7 +148,8 @@ static int hjoin_prehash_check (THREAD_ENTRY * thread_p, HASHJOIN_FETCH_INFO * b
 #endif /* !NDEBUG */
 
 /* Probe Phase */
-static int hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context);
+static int hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+			QFILE_LIST_ID * list_id);
 static int hjoin_inner_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
 			      QFILE_LIST_ID * list_id);
 static int hjoin_outer_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
@@ -206,7 +208,7 @@ qexec_hash_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_ID query_id, V
   switch (status)
     {
     case HASHJOIN_STATUS_FILL_NULL_VALUES:
-      error = hjoin_outer_fill_null_values (thread_p, &manager, single_context);
+      error = hjoin_outer_fill_null_values (thread_p, &manager, single_context, single_context->list_id);
       break;
 
     case HASHJOIN_STATUS_TRY:
@@ -218,7 +220,7 @@ qexec_hash_join (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QUERY_ID query_id, V
 	  /* monitor */
 	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS);
 
-	  error = hjoin_execute (thread_p, &manager, single_context);
+	  error = hjoin_execute (thread_p, &manager, single_context, single_context->list_id);
 
 	  if (thread_is_on_trace (thread_p))
 	    {
@@ -346,9 +348,7 @@ hjoin_execute_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
     {
       current_context = manager->exec_contexts[exec_index];
 
-      current_context->list_id = manager->single_context.list_id;	/* lend the result list */
-      error = hjoin_execute (thread_p, manager, current_context);
-      current_context->list_id = NULL;	/* take it back */
+      error = hjoin_execute (thread_p, manager, current_context, manager->single_context.list_id);
 
       if (error != NO_ERROR)
 	{
@@ -380,9 +380,10 @@ error_exit:
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Hash join context containing per-partition state.
+ *   list_id(in/out): Result list; it may already hold the tuples of other partitions.
  */
 int
-hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
+hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context, QFILE_LIST_ID * list_id)
 {
   HASHJOIN_STATUS status;
   int error = NO_ERROR;
@@ -390,7 +391,7 @@ hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CON
   assert (thread_p != NULL);
   assert (manager != NULL);
   assert (context != NULL);
-  assert (context->list_id != NULL);
+  assert (list_id != NULL);
 
   status = hjoin_check_empty_inputs (manager, context);
 
@@ -405,11 +406,11 @@ hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CON
     {
     case HASHJOIN_STATUS_FILL_NULL_VALUES:
       assert (context != &manager->single_context);
-      error = hjoin_outer_fill_null_values (thread_p, manager, context);
+      error = hjoin_outer_fill_null_values (thread_p, manager, context, list_id);
       break;
 
     case HASHJOIN_STATUS_TRY:
-      error = hjoin_execute_internal (thread_p, manager, context);
+      error = hjoin_execute_internal (thread_p, manager, context, list_id);
       break;
 
     case HASHJOIN_STATUS_END:
@@ -424,7 +425,7 @@ hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CON
     }
 
   /* Check if qfile_close_list was called */
-  assert (context->list_id->last_pgptr == NULL);
+  assert (list_id->last_pgptr == NULL);
 
   return error;
 }
@@ -435,11 +436,12 @@ hjoin_execute (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CON
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Hash join context containing per-partition state.
+ *   list_id(in/out): Result list; it may already hold the tuples of other partitions.
  */
 static int
-hjoin_outer_fill_null_values (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
+hjoin_outer_fill_null_values (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+			      QFILE_LIST_ID * list_id)
 {
-  QFILE_LIST_ID *list_id;
   INT64 start_tuple_cnt = 0;
   QFILE_TUPLE_RECORD overflow_record = QFILE_TUPLE_RECORD_INITIALIZER;
   SCAN_CODE scan_code;
@@ -452,13 +454,12 @@ hjoin_outer_fill_null_values (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manage
   assert (thread_p != NULL);
   assert (manager != NULL);
   assert (context != NULL);
-  assert (context->list_id != NULL);
+  assert (list_id != NULL);
 
   HASHJOIN_STATS *stats = context->stats;
   HASHJOIN_START_STATS start_stats = HASHJOIN_START_STATS_INITIALIZER;
   assert (!thread_is_on_trace (thread_p) || stats != NULL);
 
-  list_id = context->list_id;
   error = qfile_reopen_list_as_append_mode (thread_p, list_id);
   if (error != NO_ERROR)
     {
@@ -609,9 +610,11 @@ error_exit:
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Hash join context containing per-partition state.
+ *   list_id(in/out): Result list; it may already hold the tuples of other partitions.
  */
 static int
-hjoin_execute_internal (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
+hjoin_execute_internal (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context,
+			QFILE_LIST_ID * list_id)
 {
   HASHJOIN_FETCH_INFO *outer, *inner;
   HASHJOIN_FETCH_INFO *build = NULL, *probe = NULL;
@@ -621,7 +624,7 @@ hjoin_execute_internal (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HAS
   assert (thread_p != NULL);
   assert (manager != NULL);
   assert (context != NULL);
-  assert (context->list_id != NULL);
+  assert (list_id != NULL);
 
   outer = &context->outer;
   inner = &context->inner;
@@ -705,7 +708,7 @@ hjoin_execute_internal (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HAS
       goto error_exit;
     }
 
-  error = hjoin_probe (thread_p, manager, context);
+  error = hjoin_probe (thread_p, manager, context, list_id);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -930,7 +933,7 @@ hjoin_clear_manager (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
 	  current_context = &contexts[context_index];
 
 	  /* A parallel probe context owns its result list, left here if the join failed before it was merged.
-	   * A partition context owns its input lists only: its result list is lent for the join. */
+	   * A partition context has input lists only: hjoin_execute takes the result list as an argument. */
 #if defined (SERVER_MODE)
 	  if (current_context->status == HASHJOIN_STATUS_PARALLEL_PROBE)
 	    {
@@ -2643,7 +2646,7 @@ hjoin_clear_context (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context)
       free_and_init (context->child_stats);
     }
 
-  /* a partition context only borrows a result list while it joins */
+  /* a partition context has no result list: hjoin_execute takes it as an argument */
   assert (context->list_id == NULL);
 
   if (outer->list_id != NULL)
@@ -3662,19 +3665,17 @@ hjoin_build_key (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hash_scan, QFILE_LIST
  *   thread_p(in): Thread entry.
  *   manager(in): Hash join manager containing shared state.
  *   context(in): Hash join context containing per-partition state.
+ *   list_id(in/out): Result list; it may already hold the tuples of other partitions.
  */
 static int
-hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context)
+hjoin_probe (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN_CONTEXT * context, QFILE_LIST_ID * list_id)
 {
-  QFILE_LIST_ID *list_id;
   int error = NO_ERROR;
 
   assert (thread_p != NULL);
   assert (manager != NULL);
   assert (context != NULL);
-  assert (context->list_id != NULL);
-
-  list_id = context->list_id;
+  assert (list_id != NULL);
 
 #if defined (SERVER_MODE)
   if (context->status == HASHJOIN_STATUS_PARALLEL_PROBE)

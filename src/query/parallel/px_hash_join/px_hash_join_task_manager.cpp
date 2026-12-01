@@ -523,9 +523,7 @@ namespace parallel_query
 	      break;		/* error_exit */
 	    }
 
-	  context->list_id = m_shared_info->list_ids[m_index];
-	  error = hjoin_execute (&thread_ref, m_manager, context);
-	  context->list_id = nullptr;	/* lent for the join; the result stays in m_shared_info->list_ids */
+	  error = hjoin_execute (&thread_ref, m_manager, context, m_shared_info->list_ids[m_index]);
 
 	  if (thread_is_on_trace (&thread_ref))
 	    {
