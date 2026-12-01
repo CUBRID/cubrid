@@ -1713,10 +1713,6 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
   return error;
 }
 
-
-/*
- * unload_fetcher () - fetch all the rows of the class g_uci names with the main client
- */
 /*
  * unload_max_fetchers () - the most fetchers a class takes, for the connections made at the start
  *    return: 1 when the main client fetches every class
@@ -1796,6 +1792,9 @@ unload_plan_class (int nthreads, int data_format, int npages, int *nconverters, 
   *nfetchers = nf;
 }
 
+/*
+ * unload_fetcher () - fetch all the rows of the class g_uci names with the main client
+ */
 static int
 unload_fetcher (LC_FETCH_VERSION_TYPE fetch_type)
 {
