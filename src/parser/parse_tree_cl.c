@@ -707,34 +707,10 @@ pt_lambda_check_reduce_eq (PARSER_CONTEXT * parser, PT_NODE * tree_or_name, void
 	      *continue_walk = PT_LIST_WALK;	/* don't dive into */
 	      break;
 	    case PT_CAST:
-	      if (PT_HAS_COLLATION (name->type_enum) && tree_or_name->info.expr.op == PT_CAST
-		  && PT_HAS_COLLATION (tree_or_name->type_enum)
-		  && pt_name_equal (parser, name, tree_or_name->info.expr.arg1))
+	      if (pt_reduce_eq_keeps_cast (parser, tree->type_enum, name, tree_or_name))
 		{
-		  int cast_coll = LANG_SYS_COLLATION;
-		  int name_coll = LANG_SYS_COLLATION;
-
-		  name_coll = PT_GET_COLLATION_MODIFIER (name);
-
-		  if (!PT_HAS_COLLATION_MODIFIER (name) && name->data_type != NULL)
-		    {
-		      name_coll = name->data_type->info.data_type.collation_id;
-		    }
-
-		  if (PT_EXPR_INFO_IS_FLAGED (tree_or_name, PT_EXPR_INFO_CAST_COLL_MODIFIER))
-		    {
-		      cast_coll = PT_GET_COLLATION_MODIFIER (tree_or_name);
-		    }
-		  else if (tree_or_name->data_type != NULL)
-		    {
-		      cast_coll = tree_or_name->data_type->info.data_type.collation_id;
-		    }
-
-		  if (cast_coll != name_coll)
-		    {
-		      /* predicate evaluates with different collation */
-		      *continue_walk = PT_LIST_WALK;	/* don't dive into */
-		    }
+		  /* predicate evaluates with different collation */
+		  *continue_walk = PT_LIST_WALK;	/* don't dive into */
 		}
 	    default:
 	      break;
@@ -746,6 +722,52 @@ pt_lambda_check_reduce_eq (PARSER_CONTEXT * parser, PT_NODE * tree_or_name, void
     }
 
   return tree_or_name;
+}
+
+/*
+ * pt_reduce_eq_keeps_cast () - whether the reduce-equality substitution (pt_lambda_with_arg, type 1) of name by a
+ *				tree of tree_type leaves cast as it is: a cast of name to another collation
+ *   return: true if the substitution does not dive into cast
+ *   parser(in):
+ *   tree_type(in): type of the tree that replaces name
+ *   name(in):
+ *   cast(in):
+ */
+bool
+pt_reduce_eq_keeps_cast (PARSER_CONTEXT * parser, PT_TYPE_ENUM tree_type, PT_NODE * name, PT_NODE * cast)
+{
+  int cast_coll = LANG_SYS_COLLATION;
+  int name_coll = LANG_SYS_COLLATION;
+
+  if (tree_type != PT_TYPE_VARCHAR && tree_type != PT_TYPE_VARBIT)
+    {
+      return false;
+    }
+
+  if (cast == NULL || cast->node_type != PT_EXPR || cast->info.expr.op != PT_CAST
+      || !PT_HAS_COLLATION (name->type_enum) || !PT_HAS_COLLATION (cast->type_enum)
+      || !pt_name_equal (parser, name, cast->info.expr.arg1))
+    {
+      return false;
+    }
+
+  name_coll = PT_GET_COLLATION_MODIFIER (name);
+
+  if (!PT_HAS_COLLATION_MODIFIER (name) && name->data_type != NULL)
+    {
+      name_coll = name->data_type->info.data_type.collation_id;
+    }
+
+  if (PT_EXPR_INFO_IS_FLAGED (cast, PT_EXPR_INFO_CAST_COLL_MODIFIER))
+    {
+      cast_coll = PT_GET_COLLATION_MODIFIER (cast);
+    }
+  else if (cast->data_type != NULL)
+    {
+      cast_coll = cast->data_type->info.data_type.collation_id;
+    }
+
+  return cast_coll != name_coll;
 }
 
 /*
@@ -1127,6 +1149,15 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   assert (node != NULL);
 
+  /* PT_STOP_WALK ends the walk: a node after it is not entered. Any other mode set at an earlier node was for that
+   * node only, so this one is entered in PT_CONTINUE_WALK (CBRD-28372: a PT_LIST_WALK set at a subquery used to skip
+   * the subtrees of the siblings after it, and the pre function kept being called on the nodes after a stop). */
+  if (walk->continue_walk == PT_STOP_WALK)
+    {
+      return node;
+    }
+  walk->continue_walk = PT_CONTINUE_WALK;
+
   if (walk->pre_function)
     {
       node = (*walk->pre_function) (parser, node, walk->pre_argument, &(walk->continue_walk));
@@ -1138,8 +1169,9 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 
   if (walk->continue_walk != PT_STOP_WALK)
     {
-      /* walking leaves may write over this. */
+      /* the mode the pre function set for this node; its children and lists are entered in PT_CONTINUE_WALK */
       save_continue = walk->continue_walk;
+      walk->continue_walk = PT_CONTINUE_WALK;
 
       /* visit sub-trees */
       if (save_continue == PT_CONTINUE_WALK || save_continue == PT_LEAF_WALK)
@@ -1177,17 +1209,18 @@ pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg)
 	{
 	  PT_APPLY_WALK (parser, node->next, walk);
 	}
-
-      if (walk->continue_walk != PT_STOP_WALK)
-	{
-	  walk->continue_walk = save_continue;
-	}
     }
 
-  /* and visit this node again */
+  /* and visit this node again; the post function may end the walk, or go on with it after a stop */
   if (walk->post_function)
     {
       node = (*walk->post_function) (parser, node, walk->post_argument, &(walk->continue_walk));
+    }
+
+  if (walk->continue_walk != PT_STOP_WALK)
+    {
+      /* a mode set at this node does not reach the nodes after it */
+      walk->continue_walk = PT_CONTINUE_WALK;
     }
 
   return node;
@@ -1219,7 +1252,7 @@ parser_walk_leaves (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_WALK_FUNCTI
   walk_argument.post_function = post_function;
   walk_argument.post_argument = post_argument;
 
-  for (walk = node; walk; walk = walk->or_next)
+  for (walk = node; walk && walk_argument.continue_walk != PT_STOP_WALK; walk = walk->or_next)
     {
       node_type = walk->node_type;
 
@@ -4352,6 +4385,8 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "to_number ";
     case PT_CURRENT_VALUE:
       return "serial_current_value ";
+    case PT_CURRENT_VALUE_BY_OID:
+      return "serial_current_value_by_oid ";
     case PT_NEXT_VALUE:
       return "serial_next_value ";
     case PT_EXTRACT:
@@ -9290,8 +9325,15 @@ static PARSER_VARCHAR *
 pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = 0, *r1, *r2, *target;
+  unsigned int save_custom;
 
+  /* A target is a bare identifier in the grammar (delete_name). The single-table target copied from
+   * the spec can carry the owner of a remote table in resolved, and printing it would give
+   * "delete [u1].[r13] from ..." that cannot be parsed back. The owner is printed in the spec. */
+  save_custom = parser->custom_print;
+  parser->custom_print |= PT_SUPPRESS_RESOLVED;
   target = pt_print_bytes_l (parser, p->info.delete_.target_classes);
+  parser->custom_print = save_custom;
   r2 = pt_print_bytes_spec_list (parser, p->info.delete_.spec);
 
   if (p->info.delete_.with != NULL)
@@ -9537,6 +9579,7 @@ pt_apply_difference (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.query.into_list, arg);
   PT_APPLY_WALK (parser, p->info.query.order_by, arg);
   PT_APPLY_WALK (parser, p->info.query.orderby_for, arg);
+  PT_APPLY_WALK (parser, p->info.query.limit, arg);
   return p;
 }
 
@@ -10044,7 +10087,24 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, " all ");
 	}
-      r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+
+      if (p->info.spec.remote_server_name && p->info.spec.entity_name->node_type == PT_NAME
+	  && p->info.spec.entity_name->info.name.resolved && p->info.spec.entity_name->info.name.resolved[0])
+	{
+	  /* The owner of a remote table stays in resolved (class_name_with_server_name does not merge it
+	   * into original), and pt_print_name drops resolved once the name becomes PT_CLASS. Print it
+	   * here, or a trigger action printed after compile loses the owner. */
+	  q = pt_append_name (parser, q, p->info.spec.entity_name->info.name.resolved);
+	  q = pt_append_nulstring (parser, q, ".");
+	  parser->custom_print |= PT_SUPPRESS_RESOLVED;
+	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	  parser->custom_print &= ~PT_SUPPRESS_RESOLVED;
+	  parser->custom_print |= (save_custom & PT_SUPPRESS_RESOLVED);
+	}
+      else
+	{
+	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	}
       q = pt_append_varchar (parser, q, r1);
 
       if (p->info.spec.remote_server_name && !(parser->custom_print & PT_PRINT_SUPPRESS_SERVER_NAME))
@@ -11036,6 +11096,13 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_varchar (parser, q, r1);
 	  q = pt_append_nulstring (parser, q, ")");
 	}
+      break;
+
+    case PT_CURRENT_VALUE_BY_OID:
+      q = pt_append_nulstring (parser, q, "serial_current_value_by_oid(");
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
       break;
 
     case PT_NEXT_VALUE:
@@ -14090,6 +14157,7 @@ pt_apply_intersection (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.query.into_list, arg);
   PT_APPLY_WALK (parser, p->info.query.order_by, arg);
   PT_APPLY_WALK (parser, p->info.query.orderby_for, arg);
+  PT_APPLY_WALK (parser, p->info.query.limit, arg);
   return p;
 }
 
@@ -15130,6 +15198,7 @@ pt_apply_select (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.query.q.select.use_merge, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.no_use_hash, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.use_hash, arg);
+  PT_APPLY_WALK (parser, p->info.query.q.select.fk_reduced_classes, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.waitsecs_hint, arg);
   PT_APPLY_WALK (parser, p->info.query.into_list, arg);
   PT_APPLY_WALK (parser, p->info.query.order_by, arg);
@@ -15728,6 +15797,15 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 
 	  q = pt_append_nulstring (parser, q, " from ");
 	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      /* keeps the XASL cache entry apart from a query written without the removed tables */
+      if (p->info.query.q.select.fk_reduced_classes != NULL && (parser->custom_print & PT_PRINT_USER) != 0)
+	{
+	  r1 = pt_print_bytes_l (parser, p->info.query.q.select.fk_reduced_classes);
+	  q = pt_append_nulstring (parser, q, " /* -");
+	  q = pt_append_varchar (parser, q, r1);
+	  q = pt_append_nulstring (parser, q, " */");
 	}
 
       if (p->info.query.q.select.single_table_opt && p->info.query.q.select.from && !p->info.query.q.select.from->next)
@@ -19806,7 +19884,7 @@ pt_get_exact_number_digits (const PT_NODE * node, int *int_digits, int *scale)
 	  return false;
 	}
       /* a constant carries its own precision and scale */
-      db_get_numeric_precision_and_scale (&node->info.value.db_value, &prec, scale, NULL);
+      db_get_numeric_precision_and_scale (&node->info.value.db_value, &prec, scale, NULL, NULL);
       *int_digits = prec - *scale;
       return true;
     }

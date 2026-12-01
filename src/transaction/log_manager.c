@@ -641,6 +641,21 @@ log_get_append_lsa (void)
 }
 
 /*
+ * log_get_prior_lsa - copy the LSA the next appended record will receive (the log end as appenders see it)
+ *
+ * return: nothing
+ *
+ *   lsa_out(out): receives log_Gl.prior_info.prior_lsa
+ */
+void
+log_get_prior_lsa (LOG_LSA * lsa_out)
+{
+  log_Gl.prior_info.prior_lsa_mutex.lock ();
+  *lsa_out = log_Gl.prior_info.prior_lsa.load ();
+  log_Gl.prior_info.prior_lsa_mutex.unlock ();
+}
+
+/*
  * log_get_eof_lsa -
  *
  * return:
@@ -1435,11 +1450,37 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       init_emergency = true;
     }
 
+  if (log_Gl.hdr.is_restore_incomplete != 0 && ismedia_crash == false && init_emergency == false)
+    {
+      /* The volumes hold a backup with at most part of the log replayed, and the log goes on past them. A restart
+       * would not run a media recovery and would lose the committed work that the log holds. */
+      logtb_undefine_trantable (thread_p);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RESTORE_INCOMPLETE, 1, db_fullname);
+      error_code = ER_LOG_RESTORE_INCOMPLETE;
+      goto error;
+    }
+
   /*
    * Was the database system shut down or was it involved in a crash ?
    */
   if (init_emergency == false && (log_Gl.hdr.is_shutdown == false || ismedia_crash == true))
     {
+      if (ismedia_crash == true)
+	{
+	  /* Until this recovery ends, the restored volumes do not match the log. The header in memory keeps the mark
+	   * too, so that an active log that the recovery makes when there is none gets it. */
+	  log_Gl.hdr.is_restore_incomplete = 1;
+	  if (log_Gl.append.vdes != NULL_VOLDES)
+	    {
+	      error_code = logpb_mark_restore_incomplete (thread_p, log_Gl.append.vdes, log_Name_active);
+	      if (error_code != NO_ERROR)
+		{
+		  logtb_undefine_trantable (thread_p);
+		  goto error;
+		}
+	    }
+	}
+
       /*
        * System was involved in a crash.
        * Execute the recovery process
@@ -4267,6 +4308,31 @@ log_sysop_abort (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * log_sysop_abort_and_defer_wake () - log_sysop_abort () for a system operation whose changes may carry the
+ *				        transaction's MVCCID
+ *
+ * return	  : Void.
+ * thread_p (in)  : Thread entry.
+ * start_lsa (in) : The transaction's tail LSA when the operation started.
+ *
+ * Note: when the operation logged anything, its undo may have erased stamps other writers wait on, so their wake
+ *	 is deferred as after a rollback to a savepoint (lock_deferred_wake_mark ()).
+ */
+void
+log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  /* before the abort appends its own records */
+  bool logged = tdes != NULL && LSA_LT (start_lsa, &tdes->tail_lsa);
+
+  log_sysop_abort (thread_p);
+  if (logged)
+    {
+      lock_deferred_wake_mark (thread_p, tdes->tran_index);
+    }
+}
+
+/*
  * log_sysop_attach_to_outer () - Attach system operation to its immediate parent (another system operation or, if this
  *				  is top system operation, to transaction descriptor).
  *
@@ -5410,14 +5476,6 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 
       log_tran_do_postpone (thread_p, tdes);
 
-      /* The files created by this transaction are not new files any longer. Close any query cursors at this moment
-       * too. */
-      if (tdes->first_save_entry != NULL)
-	{
-	  spage_free_saved_spaces (thread_p, tdes->first_save_entry);
-	  tdes->first_save_entry = NULL;
-	}
-
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
       if (is_local_tran)
@@ -5439,9 +5497,22 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
 	    }
 
+	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
+	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
+	   * restart recovery does not undo this transaction after the space is reused. */
+	  if (tdes->first_save_entry != NULL)
+	    {
+	      spage_free_saved_spaces (thread_p, tdes->first_save_entry);
+	      tdes->first_save_entry = NULL;
+	    }
+
 	  if (retain_lock != true)
 	    {
 	      lock_unlock_all (thread_p);
+	    }
+	  else
+	    {
+	      lock_deferred_wake_clear (thread_p, tdes->tran_index);
 	    }
 
 	  /* Flush commit log and change the transaction state. */
@@ -5449,7 +5520,16 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	}
       else
 	{
-	  /* Postpone appending replication and commit log and releasing locks to log_complete_for_2pc. */
+	  /* Postpone appending replication and commit log and releasing locks to log_complete_for_2pc.
+	   * The commit decision is already in the log: log_2pc_append_decision appended it, or restart recovery read it
+	   * from the log (and then there is no saved space). A log that reuses the space after this point has a larger
+	   * LSA than the decision, so it cannot reach the disk without the decision even when log_async_commit does not
+	   * wait for the flush. So the saved space can be released. */
+	  if (tdes->first_save_entry != NULL)
+	    {
+	      spage_free_saved_spaces (thread_p, tdes->first_save_entry);
+	      tdes->first_save_entry = NULL;
+	    }
 	}
     }
   else
@@ -5470,6 +5550,10 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
       if (retain_lock != true)
 	{
 	  lock_unlock_all (thread_p);
+	}
+      else
+	{
+	  lock_deferred_wake_clear (thread_p, tdes->tran_index);
 	}
 
       tdes->state = TRAN_UNACTIVE_COMMITTED;
@@ -5851,6 +5935,11 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
    * get undefined and cannot get call by the user any longer.
    */
   LSA_COPY (&tdes->savept_lsa, savept_lsa);
+
+  /* the undo may have removed stamps others wait on: they read again after our next row write, or hand us a row we
+   * come back to before that */
+  lock_deferred_wake_mark (thread_p, tdes->tran_index);
+
   return TRAN_UNACTIVE_ABORTED;
 }
 
@@ -14055,7 +14144,8 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
   dcl_entry->log_info = (char *) malloc (dcl_entry->length);
   if (dcl_entry->log_info == NULL)
     {
-      cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry", trid, user, dcl_type);
+      cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry (trid:%d, "
+	       "transaction user:%s, dcl type:%d)", trid, user, dcl_type);
 
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, dcl_entry->length);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
