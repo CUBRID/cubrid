@@ -2380,7 +2380,12 @@ session_get_exec_stats_and_clear (THREAD_ENTRY * thread_p, const DB_VALUE * name
   const char *name_str;
   UINT64 stat_val;
 
-  assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
+  /* exec_stats (NULL) or a name that is not a string names no statistic */
+  if (DB_IS_NULL (name) || !TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (name)) || db_get_string (name) == NULL)
+    {
+      db_make_null (result);
+      return NO_ERROR;
+    }
 
   name_str = db_get_string (name);
 
