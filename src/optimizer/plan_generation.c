@@ -2140,8 +2140,7 @@ mark_following_joins (XASL_NODE * sa_scan)
 
   for (xp = sa_scan->scan_ptr; xp != NULL; xp = xp->scan_ptr)
     {
-      if (!XASL_IS_NL_SEMI_OR_ANTI (xp)
-	  && (xp->spec_list == NULL || xp->spec_list->type != TARGET_HASH_PROBE))
+      if (!XASL_IS_NL_SEMI_OR_ANTI (xp) && (xp->spec_list == NULL || xp->spec_list->type != TARGET_HASH_PROBE))
 	{
 	  XASL_SET_FLAG (xp, XASL_NL_FOLLOWING_JOIN);
 	}
@@ -2230,7 +2229,6 @@ nl_inner_prunes_per_row (QO_PLAN * outer, QO_PLAN * inner, BITSET * terms)
  *   fetches(in): A list of fetch procs that should be executed every time plan
  *		  produces a new row
  *   xasl(in): The xasl node that is receiving the various procs we generate
- *   wrapper_out_list(in): The out list xasl was built with, for the plan to build its result in; NULL for none
  */
 static XASL_NODE *
 gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_scans, XASL_NODE * fetches,
@@ -3287,7 +3285,7 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
   build_val_cnt = pt_length_of_list (build_namelist);
 
   /* Build outptr_list: [0 .. key_cnt - 1] are the join keys, followed by non-key payload columns. */
-  for (PT_NODE *bk = build_key_list; bk != NULL; bk = bk->next)
+  for (PT_NODE * bk = build_key_list; bk != NULL; bk = bk->next)
     {
       PT_NODE *real_bk = bk;
       CAST_POINTER_TO_NODE (real_bk);
@@ -3306,14 +3304,14 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
 	  goto error_exit;
 	}
 
-      for (PT_NODE *nm = build_namelist; nm != NULL; nm = nm->next, j++)
+      for (PT_NODE * nm = build_namelist; nm != NULL; nm = nm->next, j++)
 	{
 	  PT_NODE *real_nm = nm;
 	  int found = -1;
 	  int k = 0;
 
 	  CAST_POINTER_TO_NODE (real_nm);
-	  for (PT_NODE *bk = build_key_list; bk != NULL; bk = bk->next, k++)
+	  for (PT_NODE * bk = build_key_list; bk != NULL; bk = bk->next, k++)
 	    {
 	      PT_NODE *real_bk = bk;
 	      CAST_POINTER_TO_NODE (real_bk);
@@ -3356,7 +3354,7 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
   build_xasl->orderby_list = NULL;
   if (parallelism == 0)
     {
-      for (ACCESS_SPEC_TYPE *sp = build_xasl->spec_list; sp != NULL; sp = sp->next)
+      for (ACCESS_SPEC_TYPE * sp = build_xasl->spec_list; sp != NULL; sp = sp->next)
 	{
 	  ACCESS_SPEC_SET_FLAG (sp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
 	}
@@ -6493,4 +6491,3 @@ qo_get_multi_col_range_segs (QO_ENV * env, QO_PLAN * plan, QO_INDEX_ENTRY * inde
 
   return multi_term;
 }
-

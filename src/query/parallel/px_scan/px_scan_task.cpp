@@ -261,7 +261,7 @@ namespace parallel_scan
 	      {
 		/* a hash probe binds after this loop (hjoin_probe_bind_worker_chain ()) */
 		err_code = m_pre_execution_info->open_inner_scan (&thread_ref, m_xasl, xptr, m_vd,
-								   m_query_entry->query_id);
+			   m_query_entry->query_id);
 		if (err_code != NO_ERROR)
 		  {
 		    return err_code;
@@ -768,7 +768,7 @@ namespace parallel_scan
 			if (m_xasl->rtf_list != nullptr)
 			  {
 			    unsigned int off_mask =
-			      hjoin_rtf_list_account_batch (m_xasl, hsidp->batch->rtf_rows, hsidp->batch->rtf_dropped);
+				    hjoin_rtf_list_account_batch (m_xasl, hsidp->batch->rtf_rows, hsidp->batch->rtf_dropped);
 			    if (off_mask != 0)
 			      {
 				expr_batch_plan_rtf_off_mask (hsidp->batch_plan, off_mask);

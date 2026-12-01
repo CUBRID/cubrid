@@ -2666,8 +2666,7 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	case TARGET_HASH_PROBE:
 	  hjoin_probe_clear (thread_p, xasl_p);
 	  pg_cnt +=
-	    qexec_clear_regu_list (thread_p, xasl_p, p->s.hash_probe_node.probe_key_list, is_final,
-				   for_parallel_aptr);
+	    qexec_clear_regu_list (thread_p, xasl_p, p->s.hash_probe_node.probe_key_list, is_final, for_parallel_aptr);
 	  break;
 	}
     }
@@ -15053,8 +15052,7 @@ memoize_lookup:
       if (xasl->rtf_list != NULL)
 	{
 	  bool skip_batch = (xasl->curr_spec != NULL && xasl->curr_spec->s_id.type == S_HEAP_SCAN
-			     && xasl->curr_spec->s_id.s.hsid.batch_iter
-			     && !xasl->curr_spec->s_id.s.hsid.batch_rowmode);
+			     && xasl->curr_spec->s_id.s.hsid.batch_iter && !xasl->curr_spec->s_id.s.hsid.batch_rowmode);
 	  if (!hjoin_rtf_list_pass_row (xasl, skip_batch, NULL))
 	    {
 	      continue;

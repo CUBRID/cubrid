@@ -1464,7 +1464,7 @@ extern "C"
 	int build_hint = (xasl->parallelism >= 0) ? xasl->parallelism : spec->num_parallel_threads;
 	num_parallel_threads =
 		(int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN, num_index_pages,
-							       build_hint);
+		    build_hint);
 	if (num_parallel_threads < 2)
 	  {
 	    assert (scan_id->type == S_INDX_SCAN);

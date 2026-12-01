@@ -79,8 +79,8 @@
 #define HJOIN_STACK_COLS		32
 
 #define HJOIN_RTF_MIN_WORDS		64
-#define HJOIN_RTF_MAX_WORDS		524288		/* 4 MiB max Blocked Bloom filter */
-#define HJOIN_RTF_MAX_BUILD_KEYS	4194304		/* 4M build keys cap for Bloom effectiveness */
+#define HJOIN_RTF_MAX_WORDS		524288	/* 4 MiB max Blocked Bloom filter */
+#define HJOIN_RTF_MAX_BUILD_KEYS	4194304	/* 4M build keys cap for Bloom effectiveness */
 
 #define HJOIN_PX_BUDGET_BATCH_BYTES	(64 * 1024)
 #define HJOIN_PX_WAVE_B2_THRESHOLD	4096
@@ -192,7 +192,9 @@ struct hjoin_build_state
   bool part0_evicted;
   QFILE_LIST_ID *build_spill[HJOIN_MAX_NUM_PARTS];
   bool spill_closed[HJOIN_MAX_NUM_PARTS];
+/* *INDENT-OFF* */
   std::vector<QFILE_LIST_ID *> extra_build_spill[HJOIN_MAX_NUM_PARTS];
+/* *INDENT-ON* */
 
   bool want_rtf;
   bool rtf_live_during_spill;
@@ -201,9 +203,11 @@ struct hjoin_build_state
   UINT64 px_rtf_word_mask;
 
   /* Parallel Wave B1/B2 coordination (px_resident_parts is monotonically non-increasing: num_parts -> ... -> 0) */
+/* *INDENT-OFF* */
   std::atomic<int> px_resident_parts{ HJOIN_DEFAULT_NUM_PARTS };
   std::atomic<UINT64> px_resident_bytes{ 0 };
   std::atomic<UINT64> px_part_bytes[HJOIN_MAX_NUM_PARTS];
+/* *INDENT-ON* */
   bool px_finalized;
   UINT32 px_num_threads;
 
@@ -270,8 +274,10 @@ struct hjoin_probe_state
   HJOIN_UPSTREAM_TUPLE upstream;
   QFILE_LIST_ID *probe_spill[HJOIN_MAX_NUM_PARTS];
   bool probe_spill_closed[HJOIN_MAX_NUM_PARTS];
+/* *INDENT-OFF* */
   std::vector<QFILE_LIST_ID *> extra_probe_spill[HJOIN_MAX_NUM_PARTS];
   std::mutex spill_merge_mutex;
+/* *INDENT-ON* */
   bool is_worker;
 
   UINT64 probe_rows;
@@ -1275,7 +1281,9 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
   return true;
 }
 
+/* *INDENT-OFF* */
 static std::mutex hjoin_rtf_merge_mutex;
+/* *INDENT-ON* */
 
 static DB_VALUE *
 hjoin_map_val_across_chain (const XASL_NODE * orig_root, const XASL_NODE * orig_stop, XASL_NODE * clone_root,
@@ -1395,7 +1403,9 @@ hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * 
 	{
 	  if (os != NULL && os->rtf_list != NULL)
 	    {
+/* *INDENT-OFF* */
 	      std::lock_guard<std::mutex> lk (hjoin_rtf_merge_mutex);
+/* *INDENT-ON* */
 	      for (int i = 0; i < cs->rtf_list->count; i++)
 		{
 		  const HJOIN_RTF_ENTRY *ce = &cs->rtf_list->entries[i];
@@ -1644,7 +1654,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 	    }
 	  if (est_pages > 0)
 	    {
-	      est_build_keys = (UINT64) est_pages * 128ULL;
+	      est_build_keys = (UINT64) est_pages *128ULL;
 	    }
 	}
       else if (sp->type == TARGET_LIST && sp->s.list_node.xasl_node != NULL
@@ -2084,6 +2094,7 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 	  qfile_destroy_list (thread_p, bs->build_spill[p]);
 	  QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
 	}
+/* *INDENT-OFF* */
       for (QFILE_LIST_ID * extra : bs->extra_build_spill[p])
 	{
 	  if (extra != NULL)
@@ -2092,6 +2103,7 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 	      QFILE_FREE_AND_INIT_LIST_ID (extra);
 	    }
 	}
+/* *INDENT-ON* */
       bs->extra_build_spill[p].clear ();
     }
 
@@ -2188,6 +2200,7 @@ hjoin_px_radix_alloc (HJOIN_ARENA_CHUNK ** head, size_t * total_bytes, size_t by
   return ptr;
 }
 
+/* *INDENT-OFF* */
 static inline void
 hjoin_atomic_fetch_min (std::atomic<int> & target, int val)
 {
@@ -2196,6 +2209,7 @@ hjoin_atomic_fetch_min (std::atomic<int> & target, int val)
     {
     }
 }
+/* *INDENT-ON* */
 
 HJOIN_PX_BUILD_WORKER *
 hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, XASL_NODE * clone_build_xasl,
@@ -2518,7 +2532,9 @@ struct hjoin_wave_b2_ctx
   bool spilled;
   int num_parts;
   int resident_parts;
+/* *INDENT-OFF* */
   std::atomic<int> next_slice;
+/* *INDENT-ON* */
 };
 
 static void
@@ -2557,6 +2573,7 @@ hjoin_wave_b2_run_slice (hjoin_wave_b2_ctx * ctx, int slice)
 }
 
 #if defined (SERVER_MODE)
+/* *INDENT-OFF* */
 class hjoin_wave_b2_task : public cubthread::entry_task
 {
 public:
@@ -2932,6 +2949,7 @@ hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_
   bs->px_finalized = true;
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
 /*
  * ============================================================================
@@ -3302,7 +3320,9 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 
       if (lps != NULL)
 	{
+/* *INDENT-OFF* */
 	  std::lock_guard<std::mutex> lk (lps->spill_merge_mutex);
+/* *INDENT-ON* */
 	  lps->probe_rows += wps->probe_rows;
 	  lps->matched_rows += wps->matched_rows;
 	  lps->spilled_probe_rows += wps->spilled_probe_rows;
@@ -3377,6 +3397,7 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 	  qfile_destroy_list (thread_p, ps->probe_spill[p]);
 	  QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
 	}
+/* *INDENT-OFF* */
       for (QFILE_LIST_ID * extra : ps->extra_probe_spill[p])
 	{
 	  if (extra != NULL)
@@ -3385,6 +3406,7 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 	      QFILE_FREE_AND_INIT_LIST_ID (extra);
 	    }
 	}
+/* *INDENT-ON* */
       ps->extra_probe_spill[p].clear ();
     }
 
@@ -3990,6 +4012,7 @@ hjoin_p2_join_rows (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * 
   return (xs == S_ERROR) ? ER_FAILED : NO_ERROR;
 }
 
+/* *INDENT-OFF* */
 static int
 hjoin_merge_spill_extras (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** base_p, bool * base_closed_p,
 			  std::vector<QFILE_LIST_ID *> &extras)
@@ -4051,6 +4074,7 @@ hjoin_merge_spill_extras (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** base_p, bool
   extras.clear ();
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
 static int
 hjoin_ensure_root_list_appendable (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
@@ -4117,6 +4141,7 @@ hjoin_worker_open_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, XASL_N
   return hjoin_probe_bind_worker_chain (thread_p, clone_root, orig_root, query_id, vd);
 }
 
+/* *INDENT-OFF* */
 struct hjoin_p2_px_ctx
 {
   XASL_NODE *root_xasl;
@@ -4994,6 +5019,7 @@ hjoin_p2_px_collect_pages (THREAD_ENTRY * thread_p, QFILE_LIST_ID * p_list, std:
   qfile_close_list_sector_scan (thread_p, &sscan);
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
 static void
 hjoin_p2_px_destroy (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx)
@@ -5030,6 +5056,7 @@ hjoin_p2_px_destroy (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx)
   delete ctx;
 }
 
+/* *INDENT-OFF* */
 static int
 hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, int stage_level,
 		       XASL_STATE * xasl_state, UINT64 total_probe_pages, hjoin_p2_px_ctx ** out_ctx)
@@ -5237,7 +5264,9 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
   *out_ctx = ctx;
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
+/* *INDENT-OFF* */
 static int
 hjoin_p2_px_run_wave (hjoin_p2_px_ctx * ctx, HJOIN_HT * ht_p, QFILE_LIST_ID * p_list, bool is_multi_chunk,
 		      bool is_final_chunk, bool * stop_early)
@@ -5277,7 +5306,9 @@ hjoin_p2_px_run_wave (hjoin_p2_px_ctx * ctx, HJOIN_HT * ht_p, QFILE_LIST_ID * p_
     }
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
+/* *INDENT-OFF* */
 static int
 hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_STATE * ps, bool had_leader_error,
 		    bool * stop_early)
@@ -5369,6 +5400,7 @@ hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_
   hjoin_p2_px_destroy (thread_p, ctx);
   return ret;
 }
+/* *INDENT-ON* */
 
 #endif /* SERVER_MODE */
 
@@ -6096,6 +6128,7 @@ struct alignas (64) HJOIN_EXCH_BUF
   bool is_oversize;
 };
 
+/* *INDENT-OFF* */
 struct hjoin_px_exchange
 {
   XASL_NODE *root_xasl;
@@ -6181,7 +6214,9 @@ hjoin_upstream_row_bytes (const HJOIN_UPSTREAM_TUPLE * up)
     }
   return sz;
 }
+/* *INDENT-ON* */
 
+/* *INDENT-OFF* */
 class hjoin_exch_worker_task : public cubthread::entry_task
 {
 public:
@@ -6844,7 +6879,9 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
   exch->promoted = true;
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
+/* *INDENT-OFF* */
 static int
 hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch)
 {
@@ -6947,6 +6984,7 @@ hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch
   (void) thread_p;
   return NO_ERROR;
 }
+/* *INDENT-ON* */
 
 int
 hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_STATE * xasl_state,
@@ -6962,8 +7000,7 @@ hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
   /* Driving scan already parallel, or partitioned driving table (which may promote later partitions to px_scan). */
   SCAN_TYPE drv_type = root_xasl->spec_list->s_id.type;
   if (drv_type == S_PARALLEL_HEAP_SCAN || drv_type == S_PARALLEL_LIST_SCAN || drv_type == S_PARALLEL_INDEX_SCAN
-      || root_xasl->spec_list->parts != nullptr
-      || root_xasl->spec_list->pruning_type != DB_NOT_PARTITIONED_CLASS)
+      || root_xasl->spec_list->parts != nullptr || root_xasl->spec_list->pruning_type != DB_NOT_PARTITIONED_CLASS)
     {
       return NO_ERROR;
     }
@@ -7107,6 +7144,7 @@ qexec_execute_hash_probe_exchange (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
   return S_END;
 }
 
+/* *INDENT-OFF* */
 int
 hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_STATE * xasl_state, bool normal_eof,
 			  bool * early_stopped_out)
@@ -7235,6 +7273,7 @@ hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_S
   }
   return ER_FAILED;
 }
+/* *INDENT-ON* */
 
 void
 hjoin_px_exchange_destroy (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)

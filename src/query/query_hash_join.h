@@ -204,8 +204,7 @@ extern TP_VALUE_CONVERTER hjoin_key_converter (int conv_kind, DB_TYPE source, co
 
 /* Chain preparation, RTF pushdown & latch checks */
 extern void hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl);
-extern int hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
-					    bool * empty_short_circuit);
+extern int hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, bool * empty_short_circuit);
 extern void hjoin_chain_release_rtfs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl);
 extern bool hjoin_chain_has_dptr_and_hash_probe (const XASL_NODE * root_xasl);

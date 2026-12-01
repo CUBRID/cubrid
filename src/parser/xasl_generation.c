@@ -19726,7 +19726,7 @@ ptqo_to_hash_probe_proc (PARSER_CONTEXT * parser, XASL_NODE * build_xasl, JOIN_T
   parser->symbols->current_listfile = NULL;
   parser->symbols->listfile_unbox = UNBOX_AS_VALUE;
 
-  for (PT_NODE *k = probe_key_pt_list; k != NULL; k = k->next)
+  for (PT_NODE * k = probe_key_pt_list; k != NULL; k = k->next)
     {
       REGU_VARIABLE_LIST item = NULL;
       REGU_VARIABLE *regu = pt_to_regu_variable (parser, k, UNBOX_AS_VALUE);

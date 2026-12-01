@@ -4036,8 +4036,7 @@ stx_build_hash_probe_spec_type (THREAD_ENTRY * thread_p, char *ptr, HASH_PROBE_S
   spec->key_domains = (HJOIN_KEY_DOMAIN *) stx_alloc_struct (thread_p, sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);
   if (spec->key_domains == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);
       goto exit_on_error;
     }
   memset (spec->key_domains, 0, sizeof (HJOIN_KEY_DOMAIN) * spec->key_cnt);

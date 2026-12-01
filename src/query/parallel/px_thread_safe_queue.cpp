@@ -112,7 +112,7 @@ namespace parallel_query
 	if (diff == 0)
 	  {
 	    if (m_enqueue_pos.compare_exchange_weak (pos, pos + 1, std::memory_order_relaxed,
-						     std::memory_order_relaxed))
+		std::memory_order_relaxed))
 	      {
 		current_slot.data = value;
 		current_slot.sequence.store (pos + 1, std::memory_order_release);
@@ -171,7 +171,7 @@ namespace parallel_query
 	if (diff == 0)
 	  {
 	    if (m_dequeue_pos.compare_exchange_weak (pos, pos + 1, std::memory_order_relaxed,
-						     std::memory_order_relaxed))
+		std::memory_order_relaxed))
 	      {
 		value = current_slot.data;
 		current_slot.sequence.store (pos + m_capacity, std::memory_order_release);

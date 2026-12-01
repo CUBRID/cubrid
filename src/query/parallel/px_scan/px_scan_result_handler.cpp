@@ -846,8 +846,8 @@ namespace parallel_scan
 		wm->wait_workers ();
 	      }
 	    int ferr = hjoin_px_build_leader_finalize (thread_p, m_.orig_xasl,
-						       m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
-						       (int) m_.build_workers.size (), m_.worker_manager_p);
+		       m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+		       (int) m_.build_workers.size (), m_.worker_manager_p);
 	    hjoin_px_build_workers_destroy (thread_p, m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
 					    (int) m_.build_workers.size ());
 	    m_.build_workers.clear ();

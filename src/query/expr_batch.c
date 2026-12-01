@@ -3905,8 +3905,7 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       *why_not = "records are copied, not peeked";
       return NULL;
     }
-  if (in->agg_list == NULL && !in->has_filter && (in->rtf_list == NULL || in->rtf_list->count <= 0)
-      && in->proj == NULL)
+  if (in->agg_list == NULL && !in->has_filter && (in->rtf_list == NULL || in->rtf_list->count <= 0) && in->proj == NULL)
     {
       *why_not = "neither a filter nor an aggregate for the batch to run";
       return NULL;
@@ -5551,7 +5550,8 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	      continue;
 	    }
 	  unsigned int iv0 = 0, iv1 = 0;
-	  int g0 = ptr0 ? eb_rtf_read_i32_ptr (plan, batch, c0, r, &iv0) : (null0[r] ? 0 : (iv0 = (unsigned int) (int) vals0[r], 1));
+	  int g0 = ptr0 ? eb_rtf_read_i32_ptr (plan, batch, c0, r,
+					       &iv0) : (null0[r] ? 0 : (iv0 = (unsigned int) (int) vals0[r], 1));
 	  if (g0 < 0)
 	    {
 	      return eb_fallback (plan, "a pointed cell the batch does not decode");
@@ -5561,7 +5561,8 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	      seen++;
 	      continue;
 	    }
-	  int g1 = ptr1 ? eb_rtf_read_i32_ptr (plan, batch, c1, r, &iv1) : (null1[r] ? 0 : (iv1 = (unsigned int) (int) vals1[r], 1));
+	  int g1 = ptr1 ? eb_rtf_read_i32_ptr (plan, batch, c1, r,
+					       &iv1) : (null1[r] ? 0 : (iv1 = (unsigned int) (int) vals1[r], 1));
 	  if (g1 < 0)
 	    {
 	      return eb_fallback (plan, "a pointed cell the batch does not decode");
