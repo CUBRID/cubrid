@@ -5989,6 +5989,10 @@ qo_gbp_check_output_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
   QO_GBP_WALK arg_walk;
   PT_NODE *agg_arg;
   FUNC_CODE function;
+
+  /* PT_LIST_WALK set on an aggregate before is still in force when the walk reaches the next conjunct or operand */
+  *continue_walk = PT_CONTINUE_WALK;
+
   if (walk->bad)
     {
       *continue_walk = PT_STOP_WALK;
@@ -6557,6 +6561,9 @@ qo_gbp_collect_needed_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   QO_GBP_BUILD *build = (QO_GBP_BUILD *) arg;
   PT_NODE *col;
   int idx;
+
+  /* PT_LIST_WALK set on an aggregate before is still in force when the walk reaches the next conjunct or operand */
+  *continue_walk = PT_CONTINUE_WALK;
 
   if (pt_is_aggregate_function (parser, node))
     {
@@ -7169,6 +7176,9 @@ static PT_NODE *
 qo_gbp_relocate_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   short *loc = (short *) arg;	/* loc[0]: the old place, loc[1]: the new one */
+
+  /* PT_LIST_WALK set on a subquery before is still in force when the walk reaches the next node */
+  *continue_walk = PT_CONTINUE_WALK;
 
   if (node->node_type == PT_EXPR && node->info.expr.location == loc[0])
     {
