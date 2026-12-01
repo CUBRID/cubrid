@@ -1859,52 +1859,63 @@ qo_is_reduceable_const (PT_NODE * expr)
  *   expr(in): expression compared with the constant
  *   val(in): constant side of the comparison
  *
- * Note: BIGINT/NUMERIC compared with a non exact numeric value is done in DOUBLE, so distinct values can match.
+ * Note: an integer or NUMERIC expression is compared in the type of an approximate numeric constant, so it is exact
+ *   only if that type keeps all the digits the expression can have (FLOAT FLT_DIG, DOUBLE and strings DBL_DIG).
  *   A host variable is judged by the type its position is compiled for (a plan is not reused for another bind
  *   type); an untyped one is not exact.
- *   NUMERIC of precision DBL_DIG or less is exact anyway: DOUBLE keeps its distinct values distinct.
  */
 bool
 qo_is_exact_compare_const (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * val)
 {
-  if (expr->type_enum != PT_TYPE_BIGINT && expr->type_enum != PT_TYPE_NUMERIC)
+  PT_TYPE_ENUM val_type;
+  int digits;
+
+  switch (expr->type_enum)
+    {
+    case PT_TYPE_INTEGER:
+      digits = 10;
+      break;
+    case PT_TYPE_BIGINT:
+      digits = 19;
+      break;
+    case PT_TYPE_NUMERIC:
+      digits = (expr->data_type != NULL) ? expr->data_type->info.data_type.precision : DB_MAX_NUMERIC_PRECISION;
+      break;
+    default:
+      return true;
+    }
+
+  if (digits <= FLT_DIG)
     {
       return true;
     }
 
-  if (expr->type_enum == PT_TYPE_NUMERIC && expr->data_type != NULL
-      && expr->data_type->info.data_type.precision <= DBL_DIG)
-    {
-      return true;
-    }
-
+  val_type = val->type_enum;
   if (val->node_type == PT_HOST_VAR && val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
     {
       TP_DOMAIN *domain = pt_host_var_position_domain (parser, val->info.host_var.index);
       if (domain != NULL)
 	{
-	  switch (TP_DOMAIN_TYPE (domain))
-	    {
-	    case DB_TYPE_SHORT:
-	    case DB_TYPE_INTEGER:
-	    case DB_TYPE_BIGINT:
-	    case DB_TYPE_NUMERIC:
-	      return true;
-	    default:
-	      return false;
-	    }
+	  val_type = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
 	}
     }
 
-  switch (val->type_enum)
+  switch (val_type)
     {
     case PT_TYPE_SMALLINT:
     case PT_TYPE_INTEGER:
     case PT_TYPE_BIGINT:
     case PT_TYPE_NUMERIC:
       return true;
-    default:
+    case PT_TYPE_FLOAT:
       return false;
+    case PT_TYPE_DOUBLE:
+    case PT_TYPE_MONETARY:
+    case PT_TYPE_CHAR:
+    case PT_TYPE_VARCHAR:
+      return digits <= DBL_DIG;
+    default:
+      return val->node_type != PT_HOST_VAR && digits <= DBL_DIG;
     }
 }
 
