@@ -1557,9 +1557,10 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 1423 A restore of database %1$s did not finish. Run restoredb again: the database cannot be used until a restore of it ends without an error. If the restore fails again with the same backup, use another backup or restore up to an earlier time (-d).
 1424 The password is not allowed.
 
-1425 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
+1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
+1426 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
 
-1426 Last Error
+1427 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
