@@ -4898,6 +4898,139 @@ tp_atonumeric (const DB_VALUE * src, DB_VALUE * temp)
 }
 
 /*
+ * tp_json_scalar_to_number - read a JSON scalar as the number it equals
+ *   return: true when the scalar is a number: an integer, a DOUBLE or a string that converts to one
+ *   scalar(in): a JSON scalar's SQL value (db_convert_json_into_scalar ())
+ *   number(out): the number, when true is returned: a BIGINT when it is an integer in the BIGINT range, else a DOUBLE
+ *
+ * Behavior:
+ *   - A string of a discrete number (' -007 ') reads as the BIGINT (tp_string_is_discrete_number ()). Any other string
+ *     reads as the DOUBLE tp_value_coerce () makes of it, whole and without overflow ('1.5', '1e0' = 1, '0x10' = 16).
+ *   - A DOUBLE that equals an integer in the BIGINT range reads as the BIGINT, so equal numbers have one form.
+ *
+ * Reason:
+ *   mr_cmpval_json_number () compares two numbers in this form, and mht_hash_json () hashes a number in it, so two
+ *   values that compare equal hash alike. Through a DOUBLE, an integer above 2^53 would round (2^62 + 1 = 2^62.0).
+ */
+bool
+tp_json_scalar_to_number (const DB_VALUE * scalar, DB_VALUE * number)
+{
+  DB_BIGINT bigint;
+  double real;
+  DB_DATA_STATUS data_status;
+
+  switch (DB_VALUE_TYPE (scalar))
+    {
+    case DB_TYPE_INTEGER:
+      db_make_bigint (number, db_get_int (scalar));
+      return true;
+
+    case DB_TYPE_BIGINT:
+      db_make_bigint (number, db_get_bigint (scalar));
+      return true;
+
+    case DB_TYPE_DOUBLE:
+      real = db_get_double (scalar);
+      break;
+
+    default:
+      if (!TP_IS_CHAR_TYPE (DB_VALUE_TYPE (scalar)))
+	{
+	  return false;
+	}
+
+      if (tp_string_is_discrete_number (scalar, &bigint))
+	{
+	  db_make_bigint (number, bigint);
+	  return true;
+	}
+
+      /* tp_string_to_real () sets an error only when out of memory,
+       * so a string that does not convert leaves no error */
+      if (tp_string_to_real (scalar, &real, &data_status) != NO_ERROR || data_status != DATA_STATUS_OK)
+	{
+	  return false;
+	}
+      break;
+    }
+
+  /* -2^63 <= real < 2^63 converts to a BIGINT exactly */
+  if (real == trunc (real) && real >= -9223372036854775808.0 && real < 9223372036854775808.0)
+    {
+      db_make_bigint (number, (DB_BIGINT) real);
+    }
+  else
+    {
+      db_make_double (number, real);
+    }
+  return true;
+}
+
+/*
+ * tp_string_is_discrete_number - Check that a string is a discrete number, and read it.
+ *    return: true when the string is a sign (optional) and decimal digits in the BIGINT range
+ *    src(in): string DB_VALUE
+ *    num_value(out): bigint container, set when true is returned
+ *
+ * Behavior:
+ *   Accepts strings that are not null terminated. Don't call this unless src is a string db_value. ASCII spaces
+ *   (char_isspace ()) around the number are trimmed (' -007 ' = -7).
+ *
+ * Reason:
+ *   - A discrete number is a value of a type TP_IS_DISCRETE_NUMBER_TYPE () names (SMALLINT, INTEGER, BIGINT), so the
+ *     string must fall in the BIGINT range, the widest of them. "Integer" would read as the INTEGER type.
+ *   - tp_atobi () reads such a string exactly, and any other string it reads as the nearest integer: it rounds '1.5'
+ *     to 2 and reads '0x10' and '1e3'. So it reads the string only after the check.
+ */
+bool
+tp_string_is_discrete_number (const DB_VALUE * src, DB_BIGINT * num_value)
+{
+  const char *p = db_get_string (src);
+  const char *end;
+  const char *digits;
+  DB_DATA_STATUS data_status;
+
+  if (p == NULL)
+    {
+      return false;
+    }
+  end = p + db_get_string_size (src);
+
+  while (p < end && char_isspace (*p))
+    {
+      p++;
+    }
+
+  if (p < end && (*p == '-' || *p == '+'))
+    {
+      p++;
+    }
+
+  digits = p;
+  while (p < end && char_isdigit (*p))
+    {
+      p++;
+    }
+  if (p == digits)
+    {
+      return false;
+    }
+
+  /* only spaces may follow the digits */
+  while (p < end && char_isspace (*p))
+    {
+      p++;
+    }
+  if (p != end)
+    {
+      return false;
+    }
+
+  /* past the BIGINT range tp_atobi () reports DATA_STATUS_TRUNCATED */
+  return tp_atobi (src, num_value, &data_status) == NO_ERROR && data_status == DATA_STATUS_OK;
+}
+
+/*
  * tp_string_to_real - Coerce a string to a double or a float.
  *    return: NO_ERROR or error code.
  *    src(in): string DB_VALUE

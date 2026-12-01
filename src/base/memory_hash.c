@@ -628,18 +628,18 @@ mht_hash_double (double d)
  * Behavior:
  *   - mr_cmpval_json () compares:
  *       + an array or an object by its body text
- *       + a scalar as the SQL value it converts to (db_convert_json_into_scalar ()): a boolean as the string 'true' or
- *         'false', and a string against a number as the DOUBLE tp_value_coerce () makes of it ('1e0' = 1, '0x10' = 16)
- *       + an integer against a DOUBLE or such a string by their values (mr_cmpval_json_number ())
- *   - An integer, a DOUBLE and a string that converts to a DOUBLE hash as the number they equal: an integral number in
- *     the BIGINT range as the BIGINT, any other as the DOUBLE.
- *   - A string that does not convert hashes as the string.
+ *       + two numbers by their values (mr_cmpval_json_number ()), in the form tp_json_scalar_to_number () reads them:
+ *         an integer, a DOUBLE and a string that converts to one ('7', '1e0' = 1, '0x10' = 16)
+ *       + any other scalar as the SQL value it converts to (db_convert_json_into_scalar ()): a boolean as the string
+ *         'true' or 'false'
+ *   - A number hashes in the same form: an integer in the BIGINT range as the BIGINT, any other number as the DOUBLE.
+ *   - Any other scalar hashes as it is: a string that does not convert as the string.
  */
 static UINT64
 mht_hash_json (const DB_VALUE * val)
 {
   const JSON_DOC *doc = db_get_json_document (val);
-  DB_VALUE scalar;
+  DB_VALUE scalar, number;
   UINT64 hash = 0;
 
   db_make_null (&scalar);
@@ -652,48 +652,7 @@ mht_hash_json (const DB_VALUE * val)
     }
   else if (db_convert_json_into_scalar (val, &scalar) == NO_ERROR)
     {
-      double number;
-      DB_VALUE number_value;
-      bool is_number = false;
-
-      if (DB_VALUE_TYPE (&scalar) == DB_TYPE_DOUBLE)
-	{
-	  number = db_get_double (&scalar);
-	  is_number = true;
-	}
-      else if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (&scalar)))
-	{
-	  DB_DATA_STATUS data_status;
-
-	  /* the string as a number, as mr_cmpval_json_number () reads it */
-	  if (tp_string_to_real (&scalar, &number, &data_status) == NO_ERROR && data_status == DATA_STATUS_OK)
-	    {
-	      is_number = true;
-	    }
-	}
-      else
-	{
-	  /* an INTEGER, a BIGINT or the NULL of a JSON null: hashed below as it is */
-	}
-
-      if (is_number)
-	{
-	  /* an integral number as the integer it equals: -2^63 <= number < 2^63 converts to a BIGINT exactly */
-	  if (number == trunc (number) && number >= -9223372036854775808.0 && number < 9223372036854775808.0)
-	    {
-	      db_make_bigint (&number_value, (DB_BIGINT) number);
-	    }
-	  else
-	    {
-	      db_make_double (&number_value, number);
-	    }
-	  hash = mht_valhash64 (&number_value);
-	}
-      else
-	{
-	  /* an integer by its value, a string that does not convert as the string */
-	  hash = mht_valhash64 (&scalar);
-	}
+      hash = mht_valhash64 ((tp_json_scalar_to_number (&scalar, &number)) ? &number : &scalar);
     }
 
   (void) pr_clear_value (&scalar);

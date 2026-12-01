@@ -15381,11 +15381,10 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 	}
     }
 
-  /* of the scalar pairs a coercion converts, only an integer against a DOUBLE or a string that converts to one compares
-   * through a DOUBLE, which rounds an integer above 2^53.
+  /* of the scalar pairs a coercion converts, only an integer (or a string of one) against a DOUBLE or a string that
+   * converts to one compares through a DOUBLE, which rounds an integer above 2^53.
    *
-   * mr_cmpval_json_number () compares that pair by value and leaves the rest (DB_UNK) to the comparison below, which
-   * compares them as mht_hash_json () hashes them */
+   * mr_cmpval_json_number () compares two numbers by value and leaves the rest (DB_UNK) to the comparison below */
   cmp_result = (do_coercion) ? mr_cmpval_json_number (&scalar_value1, &scalar_value2) : DB_UNK;
   if (cmp_result == DB_UNK)
     {
@@ -15404,11 +15403,15 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 }
 
 /*
- * mr_cmpval_json_number - compare by value a JSON integer and a DOUBLE or a string that converts to a DOUBLE
+ * mr_cmpval_json_number - compare two JSON scalars that are numbers by their values
  *   return: the comparison; DB_UNK to leave any other pair to the scalars' own comparison, which is exact for two
- *	     integers (INTEGER, BIGINT) and for two DOUBLEs
+ *	     DOUBLEs and compares two strings as strings
  *   value1(in): the first value mr_cmpval_json () compares: a scalar's SQL value, or an array's or object's body text
  *   value2(in): the second value, of the same kind
+ *
+ * Behavior:
+ *   Two numbers in the form tp_json_scalar_to_number () reads compare by value: two BIGINTs as BIGINTs, and a BIGINT
+ *   against a DOUBLE exactly. Two strings, two DOUBLEs and a pair with a value that is not a number return DB_UNK.
  *
  * Reason:
  *   The comparison through DOUBLE rounds an integer above 2^53 (2^62 + 1 equals 2^62.0), and mht_hash_json () hashes
@@ -15417,58 +15420,43 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 static DB_VALUE_COMPARE_RESULT
 mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
 {
-  const bool is_discrete1 = TP_IS_DISCRETE_NUMBER_TYPE (DB_VALUE_TYPE (value1));
-  const bool is_discrete2 = TP_IS_DISCRETE_NUMBER_TYPE (DB_VALUE_TYPE (value2));
-  DB_BIGINT discrete;
+  DB_VALUE number1, number2;
+  bool is_bigint1, is_bigint2;
+  DB_BIGINT bigint;
   double number, integral, fraction;
   int sign;
-  DB_DATA_STATUS data_status;
 
-  if (is_discrete1 == is_discrete2)
+  /* two strings compare as strings: '1' and '1.0' differ */
+  if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value1)) && TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value2)))
     {
       return DB_UNK;
     }
 
-  const DB_VALUE *discrete_value = (is_discrete1) ? value1 : value2;
-  const DB_VALUE *other_value = (is_discrete1) ? value2 : value1;
-
-  /* the other value is a DOUBLE or a string. A string is a number when tp_value_coerce () converts it to DOUBLE: read
-   * whole and without overflow ('1e0' = 1, '0x10' = 16), as mht_hash_json () reads it.
-   *
-   * tp_string_to_real () sets an error only when out of memory, so a string that does not convert leaves no error */
-  if (DB_VALUE_TYPE (other_value) == DB_TYPE_DOUBLE)
-    {
-      number = db_get_double (other_value);
-    }
-  else if (!TP_IS_CHAR_TYPE (DB_VALUE_TYPE (other_value))
-	   || tp_string_to_real (other_value, &number, &data_status) != NO_ERROR || data_status != DATA_STATUS_OK)
+  if (!tp_json_scalar_to_number (value1, &number1) || !tp_json_scalar_to_number (value2, &number2))
     {
       return DB_UNK;
     }
 
-  /* NaN ('nan' read as a number) passes neither range check below and has no BIGINT. The comparison through DOUBLE
-   * orders it after every number, and mht_hash_json () hashes it as a DOUBLE */
+  is_bigint1 = (DB_VALUE_TYPE (&number1) == DB_TYPE_BIGINT);
+  is_bigint2 = (DB_VALUE_TYPE (&number2) == DB_TYPE_BIGINT);
+  if (is_bigint1 && is_bigint2)
+    {
+      bigint = db_get_bigint (&number1);
+      return (bigint < db_get_bigint (&number2)) ? DB_LT : (bigint > db_get_bigint (&number2)) ? DB_GT : DB_EQ;
+    }
+  if (!is_bigint1 && !is_bigint2)
+    {
+      return DB_UNK;
+    }
+
+  /* a BIGINT against a DOUBLE that equals no BIGINT: it has a fraction, lies past the BIGINT range, or is NaN */
+  bigint = db_get_bigint ((is_bigint1) ? &number1 : &number2);
+  number = db_get_double ((is_bigint1) ? &number2 : &number1);
+
+  /* NaN ('nan' read as a number) has no BIGINT. The comparison through DOUBLE orders it after every number, and
+   * mht_hash_json () hashes it as a DOUBLE */
   if (isnan (number))
     {
-      return DB_UNK;
-    }
-
-  switch (DB_VALUE_TYPE (discrete_value))
-    {
-    case DB_TYPE_SMALLINT:
-      discrete = db_get_short (discrete_value);
-      break;
-
-    case DB_TYPE_INTEGER:
-      discrete = db_get_int (discrete_value);
-      break;
-
-    case DB_TYPE_BIGINT:
-      discrete = db_get_bigint (discrete_value);
-      break;
-
-    default:
-      assert (false);
       return DB_UNK;
     }
 
@@ -15484,9 +15472,9 @@ mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
   else
     {
       fraction = modf (number, &integral);
-      if (discrete != (DB_BIGINT) integral)
+      if (bigint != (DB_BIGINT) integral)
 	{
-	  sign = (discrete < (DB_BIGINT) integral) ? -1 : 1;
+	  sign = (bigint < (DB_BIGINT) integral) ? -1 : 1;
 	}
       else
 	{
@@ -15495,8 +15483,8 @@ mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
 	}
     }
 
-  /* sign is the discrete number against the number: flip it when the discrete number is value2 */
-  if (!is_discrete1)
+  /* sign is the BIGINT against the DOUBLE: flip it when the BIGINT is value2 */
+  if (!is_bigint1)
     {
       sign = -sign;
     }
