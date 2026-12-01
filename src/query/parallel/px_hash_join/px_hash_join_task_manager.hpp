@@ -128,7 +128,7 @@ namespace parallel_query
     };
 
     /*
-     * resplit_task - split a partition list again, in the way of split_task
+     * resplit_task - split a partition list again: split_task with the hooks of a partition list
      */
 
     class resplit_task: public split_task
@@ -155,8 +155,7 @@ namespace parallel_query
 	/* Adds a tuple of a page with overflow pages by referring to them as they are. */
 	int add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record, UINT32 part_id,
 		       HASHJOIN_SPLIT_WRITER *split_writer) override;
-	/* Keeps a page of the input as the place of a new page of the split writer, since the input is not read
-	 * again. */
+	/* Keeps a page of the input as a free page of the split writer, since the input is not read again. */
 	void release_page (cubthread::entry &thread_ref, PAGE_PTR *page, QMGR_TEMP_FILE *tfile,
 			   HASHJOIN_SPLIT_WRITER *split_writer) override;
     };

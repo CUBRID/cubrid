@@ -34,7 +34,7 @@
 #include "px_worker_manager.hpp"	/* parallel_query::worker_manager */
 #include "qfile_tuple_layout.h"	/* qfile_slot_read_column_value, qfile_slot_get_column_data */
 #include "query_executor.h"	/* qexec_insert_tuple_into_list */
-#include "query_hash_join_constants.hpp"	/* HASHJOIN_PART_MAX_CNT */
+#include "query_hash_join_constants.hpp"	/* HASHJOIN_PART_MAX_CNT, HASHJOIN_SPLIT_FREE_PAGE_MAX_CNT */
 #include "query_hash_join_split.hpp"	/* hjoin_get_split_part_id, HASHJOIN_SPLIT_WRITER, ... */
 #include "query_list.h"		/* JOIN_TYPE */
 #include "query_manager.h"	/* QMGR_TEMP_FILE */
@@ -1181,9 +1181,6 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
   assert (single_context != NULL);
   assert (single_context == &manager->single_context);
 
-  /* Prevent faults when hjoin_clear_split_info is called */
-  memset (&split_info, 0, sizeof (HASHJOIN_SPLIT_INFO));
-
   error = hjoin_check_partition (thread_p, manager, single_context);
   if (error != NO_ERROR || single_context->child_cnt == 0)
     {
@@ -1193,10 +1190,10 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
       return HASHJOIN_STATUS_SINGLE;
     }
 
-  status = HASHJOIN_STATUS_PARTITION;
   /* each partition builds from its own list: the input's hashes stand for none of them */
   hjoin_prehash_done (thread_p, manager);
 
+  status = HASHJOIN_STATUS_PARTITION;
 #if defined (SERVER_MODE)
   status = hjoin_try_parallel (thread_p, manager, single_context);
   single_context->status = status;
@@ -1231,6 +1228,10 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
     }
 
   error = hjoin_split_context (thread_p, manager, single_context, &split_info, status);
+
+  /* the references to the partition lists; the partitions that own them stay with the context, even on error */
+  hjoin_clear_split_info (thread_p, manager, &split_info);
+
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -1255,10 +1256,6 @@ hjoin_try_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJO
   assert (status == HASHJOIN_STATUS_PARTITION || status == HASHJOIN_STATUS_PARALLEL);
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
-
-cleanup:
-  hjoin_clear_split_info (thread_p, manager, &split_info);
-
   return status;
 
 error_exit:
@@ -1277,8 +1274,6 @@ error_exit:
 #else
   assert (manager->px_worker_manager == NULL);
 #endif /* defined (SERVER_MODE) */
-
-  hjoin_clear_split_info (thread_p, manager, &split_info);
 
   /* the references before the contexts */
   hjoin_clear_exec_contexts (thread_p, manager);
@@ -1326,7 +1321,7 @@ error_exit:
       status = HASHJOIN_STATUS_SINGLE;
     }
 
-  goto cleanup;
+  return status;
 }
 
 /* Per-entry HYBRID size: ~2 slots (load factor 1/0.7 * power-of-two rounding) + one entry + a tuple position */
@@ -1741,6 +1736,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
 
   /* Prevent faults when qfile_close_scan is called */
   list_scan_id.status = S_CLOSED;
+
   VPID_SET_NULL (&read_vpid);
 
   hjoin_init_split_writer (&split_writer, landing_buffer, staging_buffer, NULL, &manager->worker_tfiles[0],
@@ -1770,7 +1766,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
 	}
       else
 	{
-	  /* the scan has left the page before and released it: its tuples are taken */
+	  /* the scan has left the page before and released it: all its tuples are copied */
 	  if (!VPID_EQ (&read_vpid, &list_scan_id.curr_vpid))
 	    {
 	      if (!VPID_ISNULL (&read_vpid))
@@ -1896,7 +1892,7 @@ hjoin_resplit_partitions (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
 	  goto error_exit;
 	}
 
-      /* its pages are the places of the pages of its partitions now */
+      /* its pages are free pages now, which the pages of its partitions reuse */
       hjoin_destroy_qlist (thread_p, current_context);
     }
 
@@ -2270,6 +2266,7 @@ static int
 hjoin_init_worker_tfiles (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
 {
   HASHJOIN_WORKER_TFILE *worker_tfile;
+  VPID *free_vpids;
   int worker_cnt, worker_index;
 
   assert (thread_p != NULL);
@@ -2289,6 +2286,7 @@ hjoin_init_worker_tfiles (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
     {
       goto error_exit;
     }
+  free_vpids = (VPID *) (manager->worker_tfiles + worker_cnt);
 
   for (worker_index = 0; worker_index < worker_cnt; worker_index++)
     {
@@ -2299,8 +2297,7 @@ hjoin_init_worker_tfiles (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
 	{
 	  goto error_exit;
 	}
-      worker_tfile->free_vpids =
-	(VPID *) (manager->worker_tfiles + worker_cnt) + worker_index * HASHJOIN_SPLIT_FREE_PAGE_MAX_CNT;
+      worker_tfile->free_vpids = free_vpids + worker_index * HASHJOIN_SPLIT_FREE_PAGE_MAX_CNT;
       worker_tfile->free_vpid_cnt = 0;
       manager->worker_tfile_cnt = worker_index + 1;
     }
@@ -2619,7 +2616,7 @@ error_exit:
  * hjoin_clear_context() -
  *   return: None.
  *   thread_p(in): Thread entry.
- *   context(in): Hash join context to clear.
+ *   context(in): Partition context to clear; a parallel probe context is cleared by its own clear_context ().
  */
 static void
 hjoin_clear_context (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context)
@@ -2643,12 +2640,8 @@ hjoin_clear_context (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * context)
       free_and_init (context->child_stats);
     }
 
-  if (context->list_id != NULL)
-    {
-      qfile_close_list (thread_p, context->list_id);
-      qfile_destroy_list (thread_p, context->list_id);
-      QFILE_FREE_AND_INIT_LIST_ID (context->list_id);
-    }
+  /* a partition context only borrows a result list while it joins */
+  assert (context->list_id == NULL);
 
   if (outer->list_id != NULL)
     {

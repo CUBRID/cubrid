@@ -330,8 +330,8 @@ namespace parallel_query
     }
 
     int
-    split_task::add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record, UINT32 part_id,
-			   HASHJOIN_SPLIT_WRITER *split_writer)
+    split_task::add_tuple (cubthread::entry &thread_ref, PAGE_PTR page, QFILE_TUPLE_RECORD *tuple_record,
+			   UINT32 part_id, HASHJOIN_SPLIT_WRITER *split_writer)
     {
       return hjoin_add_to_split_writer (&thread_ref, split_writer, part_id, tuple_record->tpl);
     }
@@ -428,7 +428,7 @@ namespace parallel_query
       pgbuf_get_vpid (*page, &vpid);
       qmgr_free_old_page_and_init (&thread_ref, *page, tfile);
 
-      /* its tuples are taken, and the main thread has read its next link before pushing it (produce_vpids) */
+      /* all its tuples are copied, and the main thread has read its next link before pushing it (produce_vpids) */
       hjoin_add_free_page_to_split_writer (split_writer, &vpid);
     }
 

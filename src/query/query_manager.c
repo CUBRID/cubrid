@@ -174,11 +174,9 @@ static void qmgr_clear_relative_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRA
 static bool qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl_cache, int tran_index);
 static OID_BLOCK_LIST *qmgr_allocate_oid_block (THREAD_ENTRY * thread_p);
 static void qmgr_free_oid_block (THREAD_ENTRY * thread_p, OID_BLOCK_LIST * oid_block);
-
 static int qmgr_create_external_file (THREAD_ENTRY * thread_p, QMGR_TEMP_FILE * tfile_vfid_p);
 static int qmgr_init_external_file_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
 static PAGE_PTR qmgr_get_external_file_page (THREAD_ENTRY * thread_p, VPID * vpid, QMGR_TEMP_FILE * vfid);
-
 static int qmgr_free_query_temp_file_helper (THREAD_ENTRY * thread_p, QMGR_QUERY_ENTRY * query_p);
 static int qmgr_free_query_temp_file (THREAD_ENTRY * thread_p, QMGR_QUERY_ENTRY * qptr, int tran_idx);
 static QMGR_TEMP_FILE *qmgr_allocate_tempfile_with_buffer (int num_buffer_pages);
@@ -2848,47 +2846,6 @@ qmgr_set_dirty_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p, int free_page, LO
 }
 
 /*
- * qmgr_create_external_file () - create the external file of a temporary file unless it already has one
- *   return: NO_ERROR or error code
- *   tfile_vfid_p(in/out): temporary file; its temp_vfid and temp_file_type are set
- *
- * Note: The external file takes the TDE algorithm if the temporary file is TDE encrypted.
- *       On failure, the temporary file is left without an external file.
- */
-static int
-qmgr_create_external_file (THREAD_ENTRY * thread_p, QMGR_TEMP_FILE * tfile_vfid_p)
-{
-  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
-
-  if (!VFID_ISNULL (&tfile_vfid_p->temp_vfid))
-    {
-      return NO_ERROR;
-    }
-
-  if (file_create_temp (thread_p, 1, &tfile_vfid_p->temp_vfid) != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return er_errid ();
-    }
-  tfile_vfid_p->temp_file_type = FILE_TEMP;
-
-  if (tfile_vfid_p->tde_encrypted)
-    {
-      tde_algo = (TDE_ALGORITHM) prm_get_integer_value (PRM_ID_TDE_DEFAULT_ALGORITHM);
-
-      if (file_apply_tde_algorithm (thread_p, &tfile_vfid_p->temp_vfid, tde_algo) != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
-	  VFID_SET_NULL (&tfile_vfid_p->temp_vfid);
-	  return er_errid ();
-	}
-    }
-
-  return NO_ERROR;
-}
-
-/*
  * qmgr_alloc_external_file_page () - allocate a page of an external file without fixing it
  *   return: NO_ERROR or error code
  *   vpid_p(out): allocated page
@@ -3021,6 +2978,47 @@ qmgr_get_new_page (THREAD_ENTRY * thread_p, VPID * vpid_p, QMGR_TEMP_FILE * tfil
     }
 
   return page_p;
+}
+
+/*
+ * qmgr_create_external_file () - create the external file of a temporary file unless it already has one
+ *   return: NO_ERROR or error code
+ *   tfile_vfid_p(in/out): temporary file; its temp_vfid and temp_file_type are set
+ *
+ * Note: The external file takes the TDE algorithm if the temporary file is TDE encrypted.
+ *       On failure, the temporary file is left without an external file.
+ */
+static int
+qmgr_create_external_file (THREAD_ENTRY * thread_p, QMGR_TEMP_FILE * tfile_vfid_p)
+{
+  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+
+  if (!VFID_ISNULL (&tfile_vfid_p->temp_vfid))
+    {
+      return NO_ERROR;
+    }
+
+  if (file_create_temp (thread_p, 1, &tfile_vfid_p->temp_vfid) != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return er_errid ();
+    }
+  tfile_vfid_p->temp_file_type = FILE_TEMP;
+
+  if (tfile_vfid_p->tde_encrypted)
+    {
+      tde_algo = (TDE_ALGORITHM) prm_get_integer_value (PRM_ID_TDE_DEFAULT_ALGORITHM);
+
+      if (file_apply_tde_algorithm (thread_p, &tfile_vfid_p->temp_vfid, tde_algo) != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  file_temp_retire (thread_p, &tfile_vfid_p->temp_vfid);
+	  VFID_SET_NULL (&tfile_vfid_p->temp_vfid);
+	  return er_errid ();
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*

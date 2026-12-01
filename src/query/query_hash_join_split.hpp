@@ -25,7 +25,7 @@
 #ifndef _QUERY_HASH_JOIN_SPLIT_HPP_
 #define _QUERY_HASH_JOIN_SPLIT_HPP_
 
-#include "query_hash_join.h"	/* HASHJOIN_MANAGER, HASHJOIN_FETCH_INFO, HASHJOIN_WORKER_TFILE */
+#include "query_hash_join.h"	/* HASHJOIN_MANAGER, HASHJOIN_FETCH_INFO, HASHJOIN_WORKER_TFILE, QMGR_TEMP_FILE */
 #include "query_list.h"		/* QFILE_LIST_ID, QFILE_TUPLE */
 #include "storage_common.h"	/* PAGE_PTR */
 #include "system.h"		/* UINT32 */
@@ -33,16 +33,13 @@
 
 #include <mutex>
 
-struct qmgr_temp_file;
-typedef struct qmgr_temp_file QMGR_TEMP_FILE;
-
 /* HASHJOIN_SPLIT_STAGING_BUFFER */
 typedef struct hashjoin_split_staging_buffer
 {
   /* Last page of each partition list, kept in memory until it is full (qfile_add_tuple_to_staged_page).
    * NULL until the partition gets a tuple. */
   PAGE_PTR *pages;
-  UINT32 page_cnt;		/* number of partitions */
+  UINT32 part_cnt;
 } HASHJOIN_SPLIT_STAGING_BUFFER;
 
 /* HASHJOIN_SPLIT_LANDING_BUFFER */
@@ -52,7 +49,7 @@ typedef struct hashjoin_split_landing_buffer
    * Each entry is the offset of the next entry of the same partition followed by the tuple. */
   char *buffer;
   int buffer_used;
-  int *part_first;		/* offset of the first entry of each partition, -1 if none */
+  int *part_first;		/* offset of the first entry of each partition, HASHJOIN_SPLIT_LANDING_NONE if none */
   int *part_last;
   UINT32 *filled_parts;		/* partitions that have entries, in the order of their first entry */
   UINT32 filled_cnt;
@@ -68,7 +65,7 @@ typedef struct hashjoin_split_writer
   // *INDENT-OFF*
   std::mutex *part_mutexes;	/* one per staged page, of the shared split info; nullptr in a serial split */
   // *INDENT-ON*
-  HASHJOIN_WORKER_TFILE *worker_tfile;	/* of this writer only: the places of new pages are taken from it */
+  HASHJOIN_WORKER_TFILE *worker_tfile;	/* of this writer only: new pages reuse its free pages, or come from it */
   QFILE_LIST_ID **part_list_id;
 } HASHJOIN_SPLIT_WRITER;
 

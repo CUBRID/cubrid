@@ -34,7 +34,10 @@
 #define HASHJOIN_SPLIT_LANDING_BUFFER_SIZE (64 * DB_PAGESIZE)
 #define HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE DB_ALIGN (sizeof (int), MAX_ALIGNMENT)
 
-/* free pages a worker tfile keeps as the places of new pages, when a partition is split again: the pages read while
+/* entry offset of no entry: the end of a chain of the landing buffer, or a partition with no entry in it */
+#define HASHJOIN_SPLIT_LANDING_NONE (-1)
+
+/* free pages a worker tfile keeps for new pages to reuse, when a partition is split again: the pages read while
  * the staged pages of all partitions fill, and while the landing buffer of its writer fills, twice for pages that are
  * not full; a page beyond them is not reused */
 #define HASHJOIN_SPLIT_FREE_PAGE_MAX_CNT \

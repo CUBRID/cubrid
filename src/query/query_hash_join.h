@@ -381,8 +381,8 @@ typedef struct hashjoin_worker_tfile
   /* Temporary file the pages written by one split worker are placed in. */
   QMGR_TEMP_FILE *tfile;
 
-  /* Pages of a partition list split again whose tuples are taken, of any worker tfile: the places of new pages are
-   * taken from them before tfile allocates one. HASHJOIN_SPLIT_FREE_PAGE_MAX_CNT entries. */
+  /* Free pages: pages of a partition list split again whose tuples are all copied, of any worker tfile. A new page
+   * reuses one of them before tfile allocates one. HASHJOIN_SPLIT_FREE_PAGE_MAX_CNT entries. */
   VPID *free_vpids;
   int free_vpid_cnt;
 } HASHJOIN_WORKER_TFILE;

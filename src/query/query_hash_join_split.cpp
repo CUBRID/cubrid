@@ -44,6 +44,9 @@
  * key (mht_put_hls_internal), so partitioning by the low bits would leave each partition few distinct slots. */
 #define HJOIN_HASH_TO_PARTITION(mixed_key, part_cnt) ((UINT32) (((UINT64) (mixed_key) * (part_cnt)) >> 32))
 
+/* Offset of the next entry of the same partition, at the head of an entry of the landing buffer. */
+#define HJOIN_LANDING_NEXT_OFFSET(landing_buffer, entry_offset) (* (int *) ((landing_buffer)->buffer + (entry_offset)))
+
 /*
  * Function Declarations
  */
@@ -153,6 +156,133 @@ hjoin_get_resplit_part_id (QFILE_TUPLE_RECORD *tuple_record, UINT32 hash_multipl
 }
 
 /*
+ * hjoin_init_split_staging_buffer() -
+ *   return: Error code (NO_ERROR if successful, error code otherwise).
+ *   thread_p(in): Thread entry.
+ *   staging_buffer(out): Staged last pages of the partition lists of one input.
+ *   part_cnt(in): Number of partitions.
+ */
+int
+hjoin_init_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer,
+				 UINT32 part_cnt)
+{
+  assert (thread_p != NULL);
+  assert (staging_buffer != NULL);
+  assert (part_cnt > 1);
+
+  staging_buffer->pages = (PAGE_PTR *) db_private_alloc (thread_p, part_cnt * sizeof (PAGE_PTR));
+  if (staging_buffer->pages == NULL)
+    {
+      assert_release_error (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+  memset (staging_buffer->pages, 0, part_cnt * sizeof (PAGE_PTR));
+  staging_buffer->part_cnt = part_cnt;
+
+  return NO_ERROR;
+}
+
+/*
+ * hjoin_get_staged_page() - the staged last page of a partition list, allocated when the partition gets its first
+ *                           tuple
+ *   return: Staged page; NULL on error.
+ *   staging_buffer(in/out): Staged last pages.
+ *   part_id(in): Partition; in a parallel split, its mutex is held (hjoin_lock_part_list), as the writers share the
+ *                page.
+ */
+static PAGE_PTR
+hjoin_get_staged_page (HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer, UINT32 part_id)
+{
+  assert (staging_buffer != NULL);
+  assert (part_id < staging_buffer->part_cnt);
+
+  if (staging_buffer->pages[part_id] == NULL)
+    {
+      /* calloc, not db_private_alloc: the main thread frees the pages of all writers */
+      staging_buffer->pages[part_id] = (PAGE_PTR) calloc (1, DB_PAGESIZE);
+      if (staging_buffer->pages[part_id] == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_PAGESIZE);
+	  return NULL;
+	}
+    }
+
+  return staging_buffer->pages[part_id];
+}
+
+/*
+ * hjoin_flush_split_staging_buffer() - copy the staged last page of each partition list, after all writers are
+ *                                     flushed
+ *   return: Error code (NO_ERROR if successful, error code otherwise).
+ *   thread_p(in): Thread entry.
+ *   staging_buffer(in): Staged last pages.
+ *   part_list_id(in): Partition lists.
+ *   tfile(in): Temporary file of one of the worker tfiles; its TDE setting is used for the pages.
+ */
+int
+hjoin_flush_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer,
+				  QFILE_LIST_ID **part_list_id, QMGR_TEMP_FILE *tfile)
+{
+  UINT32 part_index;
+  int error;
+
+  assert (thread_p != NULL);
+  assert (staging_buffer != NULL);
+  assert (part_list_id != NULL);
+
+  for (part_index = 0; part_index < staging_buffer->part_cnt; part_index++)
+    {
+      /* the staged page is the last page of a list that got tuples; a page kept from the previous input is stale */
+      if (VPID_ISNULL (&part_list_id[part_index]->last_vpid))
+	{
+	  continue;
+	}
+      assert (staging_buffer->pages[part_index] != NULL);
+
+      error =
+	      qfile_flush_staged_page (thread_p, part_list_id[part_index], staging_buffer->pages[part_index],
+				       tfile);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * hjoin_clear_split_staging_buffer() -
+ *   return: None.
+ *   thread_p(in): Thread entry that initialized the staging buffer.
+ *   staging_buffer(in/out): Staged last pages to free. Pages not yet written are discarded.
+ */
+void
+hjoin_clear_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer)
+{
+  UINT32 part_index;
+
+  assert (thread_p != NULL);
+  assert (staging_buffer != NULL);
+
+  if (staging_buffer->pages == NULL)
+    {
+      return;
+    }
+
+  for (part_index = 0; part_index < staging_buffer->part_cnt; part_index++)
+    {
+      if (staging_buffer->pages[part_index] != NULL)
+	{
+	  free_and_init (staging_buffer->pages[part_index]);
+	}
+    }
+
+  db_private_free_and_init (thread_p, staging_buffer->pages);
+  staging_buffer->part_cnt = 0;
+}
+
+/*
  * hjoin_init_split_landing_buffer() -
  *   return: Error code (NO_ERROR if successful, error code otherwise).
  *   thread_p(in): Thread entry.
@@ -185,8 +315,8 @@ hjoin_init_split_landing_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_LANDING_
 
   for (part_index = 0; part_index < part_cnt; part_index++)
     {
-      landing_buffer->part_first[part_index] = -1;
-      landing_buffer->part_last[part_index] = -1;
+      landing_buffer->part_first[part_index] = HASHJOIN_SPLIT_LANDING_NONE;
+      landing_buffer->part_last[part_index] = HASHJOIN_SPLIT_LANDING_NONE;
     }
 
   return NO_ERROR;
@@ -213,16 +343,18 @@ hjoin_clear_split_landing_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_LANDING
   landing_buffer->part_first = NULL;
   landing_buffer->part_last = NULL;
   landing_buffer->filled_parts = NULL;
+  landing_buffer->buffer_used = 0;
+  landing_buffer->filled_cnt = 0;
 }
 
 /*
- * hjoin_init_split_writer() - map a writer to the way of its tuples; nothing is allocated
+ * hjoin_init_split_writer() - set the buffers, mutexes and files a writer refers to; nothing is allocated
  *   return: None.
  *   writer(out): Split writer to initialize.
  *   landing_buffer(in): Landing buffer of this writer.
  *   staging_buffer(in): Staged last pages of the partition lists, shared by the writers of a split.
  *   part_mutexes(in): Mutex of each staged page, or nullptr in a serial split.
- *   worker_tfile(in): Worker tfile the places of the pages written by this writer are taken from.
+ *   worker_tfile(in): Worker tfile whose free pages the pages written by this writer reuse, or are allocated from.
  *   part_list_id(in): Partition lists to write to.
  */
 // *INDENT-OFF*
@@ -265,7 +397,7 @@ hjoin_add_to_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer
   assert (tuple != NULL);
 
   landing_buffer = writer->landing_buffer;
-  assert (part_id < writer->staging_buffer->page_cnt);
+  assert (part_id < writer->staging_buffer->part_cnt);
 
   tuple_length = QFILE_GET_TUPLE_LENGTH (tuple);
   entry_size = HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE + DB_ALIGN (tuple_length, MAX_ALIGNMENT);
@@ -284,17 +416,17 @@ hjoin_add_to_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer
     }
 
   entry_offset = landing_buffer->buffer_used;
-  * (int *) (landing_buffer->buffer + entry_offset) = -1;
+  HJOIN_LANDING_NEXT_OFFSET (landing_buffer, entry_offset) = HASHJOIN_SPLIT_LANDING_NONE;
   memcpy (landing_buffer->buffer + entry_offset + HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE, tuple, tuple_length);
 
-  if (landing_buffer->part_last[part_id] == -1)
+  if (landing_buffer->part_last[part_id] == HASHJOIN_SPLIT_LANDING_NONE)
     {
       landing_buffer->part_first[part_id] = entry_offset;
       landing_buffer->filled_parts[landing_buffer->filled_cnt++] = part_id;
     }
   else
     {
-      * (int *) (landing_buffer->buffer + landing_buffer->part_last[part_id]) = entry_offset;
+      HJOIN_LANDING_NEXT_OFFSET (landing_buffer, landing_buffer->part_last[part_id]) = entry_offset;
     }
   landing_buffer->part_last[part_id] = entry_offset;
 
@@ -332,8 +464,8 @@ hjoin_add_overflow_to_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITE
 }
 
 /*
- * hjoin_add_free_page_to_split_writer() - keep a page of the input whose tuples are taken, as the place of a new page
- *                                         of the worker tfile of the writer
+ * hjoin_add_free_page_to_split_writer() - keep a page of the input whose tuples are all copied, as a free page of the
+ *                                         worker tfile of the writer
  *   return: None.
  *   writer(in/out): Split writer.
  *   vpid(in): Page of a partition list split again, not fixed any more; not an overflow page, which a tuple added by
@@ -384,8 +516,8 @@ hjoin_flush_split_writer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER *writer)
 	  return error;
 	}
 
-      landing_buffer->part_first[part_id] = -1;
-      landing_buffer->part_last[part_id] = -1;
+      landing_buffer->part_first[part_id] = HASHJOIN_SPLIT_LANDING_NONE;
+      landing_buffer->part_last[part_id] = HASHJOIN_SPLIT_LANDING_NONE;
     }
 
   landing_buffer->filled_cnt = 0;
@@ -407,7 +539,7 @@ hjoin_lock_part_list (HASHJOIN_SPLIT_WRITER * writer, UINT32 part_id, std::uniqu
 // *INDENT-ON*
 {
   assert (writer != NULL);
-  assert (part_id < writer->staging_buffer->page_cnt);
+  assert (part_id < writer->staging_buffer->part_cnt);
 
   if (writer->part_mutexes != nullptr)
     {
@@ -479,7 +611,7 @@ hjoin_append_landing_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER
 
   landing_buffer = writer->landing_buffer;
   worker_tfile = writer->worker_tfile;
-  assert (landing_buffer->part_first[part_id] != -1);
+  assert (landing_buffer->part_first[part_id] != HASHJOIN_SPLIT_LANDING_NONE);
 
   // *INDENT-OFF*
   std::unique_lock<std::mutex> lock;
@@ -491,9 +623,8 @@ hjoin_append_landing_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER
       return er_errid ();
     }
 
-  /* each entry is the offset of the next entry of the partition, -1 at the last, followed by the tuple */
-  for (entry_offset = landing_buffer->part_first[part_id]; entry_offset != -1;
-       entry_offset = * (int *) (landing_buffer->buffer + entry_offset))
+  for (entry_offset = landing_buffer->part_first[part_id]; entry_offset != HASHJOIN_SPLIT_LANDING_NONE;
+       entry_offset = HJOIN_LANDING_NEXT_OFFSET (landing_buffer, entry_offset))
     {
       error = qfile_add_tuple_to_staged_page (thread_p, writer->part_list_id[part_id], staged_page, worker_tfile->tfile,
 					      landing_buffer->buffer + entry_offset + HASHJOIN_SPLIT_LANDING_ENTRY_HEADER_SIZE,
@@ -505,131 +636,4 @@ hjoin_append_landing_to_part_list (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_WRITER
     }
 
   return NO_ERROR;
-}
-
-/*
- * hjoin_init_split_staging_buffer() -
- *   return: Error code (NO_ERROR if successful, error code otherwise).
- *   thread_p(in): Thread entry.
- *   staging_buffer(out): Staged last pages of the partition lists of one input.
- *   part_cnt(in): Number of partitions.
- */
-int
-hjoin_init_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer,
-				 UINT32 part_cnt)
-{
-  assert (thread_p != NULL);
-  assert (staging_buffer != NULL);
-  assert (part_cnt > 1);
-
-  staging_buffer->pages = (PAGE_PTR *) db_private_alloc (thread_p, part_cnt * sizeof (PAGE_PTR));
-  if (staging_buffer->pages == NULL)
-    {
-      assert_release_error (er_errid () != NO_ERROR);
-      return er_errid ();
-    }
-  memset (staging_buffer->pages, 0, part_cnt * sizeof (PAGE_PTR));
-  staging_buffer->page_cnt = part_cnt;
-
-  return NO_ERROR;
-}
-
-/*
- * hjoin_get_staged_page() - the staged last page of a partition list, allocated when the partition gets its first
- *                           tuple
- *   return: Staged page; NULL on error.
- *   staging_buffer(in/out): Staged last pages.
- *   part_id(in): Partition; in a parallel split, its mutex is held (hjoin_lock_part_list), as the writers share the
- *                page.
- */
-static PAGE_PTR
-hjoin_get_staged_page (HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer, UINT32 part_id)
-{
-  assert (staging_buffer != NULL);
-  assert (part_id < staging_buffer->page_cnt);
-
-  if (staging_buffer->pages[part_id] == NULL)
-    {
-      /* calloc, not db_private_alloc: the main thread frees the pages of all writers */
-      staging_buffer->pages[part_id] = (PAGE_PTR) calloc (1, DB_PAGESIZE);
-      if (staging_buffer->pages[part_id] == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_PAGESIZE);
-	  return NULL;
-	}
-    }
-
-  return staging_buffer->pages[part_id];
-}
-
-/*
- * hjoin_flush_split_staging_buffer() - copy the staged last page of each partition list, after all writers are
- *                                     flushed
- *   return: Error code (NO_ERROR if successful, error code otherwise).
- *   thread_p(in): Thread entry.
- *   staging_buffer(in): Staged last pages.
- *   part_list_id(in): Partition lists.
- *   tfile(in): Temporary file of one of the worker tfiles; its TDE setting is used for the pages.
- */
-int
-hjoin_flush_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer,
-				  QFILE_LIST_ID **part_list_id, QMGR_TEMP_FILE *tfile)
-{
-  UINT32 part_index;
-  int error;
-
-  assert (thread_p != NULL);
-  assert (staging_buffer != NULL);
-  assert (part_list_id != NULL);
-
-  for (part_index = 0; part_index < staging_buffer->page_cnt; part_index++)
-    {
-      /* the staged page is the last page of a list that got tuples; a page kept from the previous input is stale */
-      if (VPID_ISNULL (&part_list_id[part_index]->last_vpid))
-	{
-	  continue;
-	}
-      assert (staging_buffer->pages[part_index] != NULL);
-
-      error =
-	      qfile_flush_staged_page (thread_p, part_list_id[part_index], staging_buffer->pages[part_index],
-				       tfile);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-    }
-
-  return NO_ERROR;
-}
-
-/*
- * hjoin_clear_split_staging_buffer() -
- *   return: None.
- *   thread_p(in): Thread entry that initialized the staging buffer.
- *   staging_buffer(in/out): Staged last pages to free. Pages not yet written are discarded.
- */
-void
-hjoin_clear_split_staging_buffer (THREAD_ENTRY *thread_p, HASHJOIN_SPLIT_STAGING_BUFFER *staging_buffer)
-{
-  UINT32 part_index;
-
-  assert (thread_p != NULL);
-  assert (staging_buffer != NULL);
-
-  if (staging_buffer->pages == NULL)
-    {
-      return;
-    }
-
-  for (part_index = 0; part_index < staging_buffer->page_cnt; part_index++)
-    {
-      if (staging_buffer->pages[part_index] != NULL)
-	{
-	  free_and_init (staging_buffer->pages[part_index]);
-	}
-    }
-
-  db_private_free_and_init (thread_p, staging_buffer->pages);
-  staging_buffer->page_cnt = 0;
 }
