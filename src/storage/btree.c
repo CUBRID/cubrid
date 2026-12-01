@@ -1846,7 +1846,8 @@ static int btree_rv_save_keyval_for_undo_two_objects (BTID_INT * btid, DB_VALUE 
 						      int *length);
 
 static int btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr,
-				 MVCC_SNAPSHOT * mvcc_snapshot, int slot_id, bool * is_visible, DB_VALUE * key_value);
+				 MVCC_SNAPSHOT * mvcc_snapshot, int slot_id, bool * is_visible, DB_VALUE * key_value,
+				 bool * clear_key);
 
 static void btree_range_scan_alloc_matched_idx (BTREE_SCAN * bts);
 
@@ -1871,12 +1872,14 @@ btree_reset_common_prefix_page_info (BTREE_SCAN * bts)
  *  mvcc_snapshot(in): The MVCC snapshot.
  *  slot_id(in) : Slot id to be looked for.
  *  is_visible(out): True or False
+ *  key_value(out): The key of the slot.
+ *  clear_key(out): True if key_value holds memory of its own that the caller must clear.
  *
  *  return: error code if any error occurs.
  */
 static int
 btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr, MVCC_SNAPSHOT * mvcc_snapshot,
-		      int slot_id, bool * is_visible, DB_VALUE * key_value)
+		      int slot_id, bool * is_visible, DB_VALUE * key_value, bool * clear_key)
 {
   RECDES record;
   LEAF_REC leaf;
@@ -1884,7 +1887,6 @@ btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr,
   int key_offset = 0;
   int ret = NO_ERROR;
   int max_visible_oids = 1;
-  bool dummy_clear_key;
 
   assert (mvcc_snapshot != NULL);
 
@@ -1898,8 +1900,9 @@ btree_is_key_visible (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pg_ptr,
       return ret;
     }
 
-  /* Read the record. - no need of actual key value */
-  ret = btree_read_record (thread_p, btid, pg_ptr, &record, key_value, &leaf, BTREE_LEAF_NODE, &dummy_clear_key,
+  /* Read the record. A key that shares a prefix with the other keys of the page comes back in a buffer allocated
+   * for it (pr_midxkey_add_prefix), so the caller must clear it when clear_key is set. */
+  ret = btree_read_record (thread_p, btid, pg_ptr, &record, key_value, &leaf, BTREE_LEAF_NODE, clear_key,
 			   &key_offset, PEEK_KEY_VALUE, NULL);
   if (ret != NO_ERROR)
     {
@@ -22678,7 +22681,7 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
   PAGE_PTR root_page_ptr = NULL;
   bool clear_key = false;
   bool is_visible = false;
-  DB_VALUE key_value, *value_p = &key_value;
+  DB_VALUE key_value, first_value, *value_p = &key_value;
   BTREE_ROOT_HEADER *root_header = NULL;
   BTREE_SCAN btree_scan, *BTS;
   int ret = NO_ERROR;
@@ -22763,10 +22766,13 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 
   while (!BTREE_END_OF_SCAN (BTS))
     {
+      /* the key of the previous slot (a NULL or invisible one) may hold a buffer of its own */
+      btree_clear_key_value (&clear_key, &key_value);
+
       /* get a visible key on mvcc */
       ret =
 	btree_is_key_visible (thread_p, &BTS->btid_int, BTS->C_page, mvcc_snapshot, BTS->slot_id, &is_visible,
-			      &key_value);
+			      &key_value, &clear_key);
 
       if (ret != NO_ERROR)
 	{
@@ -22780,8 +22786,11 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 	    {
 	      DB_MIDXKEY *midxkey_val;
 
+	      /* read the first column into a value of its own: it points into the buffer of key_value, and
+	       * key_value must keep that buffer until it is cleared */
 	      midxkey_val = db_get_midxkey (&key_value);
-	      pr_midxkey_get_element_nocopy (midxkey_val, 0, value_p, NULL, NULL);
+	      pr_midxkey_get_element_nocopy (midxkey_val, 0, &first_value, NULL, NULL);
+	      value_p = &first_value;
 	    }
 
 	  /* find only not null */
