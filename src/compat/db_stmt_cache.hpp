@@ -52,8 +52,9 @@ namespace stmt_cache
       store &operator= (const store &) = delete;
 
       /* attaches the record to a session that may be kept, in the transaction that compiled it: one SELECT or DML
-       * statement resting on nothing but the classes it locked; none to any other. The session must own its text
-       * (db_open_buffer_copy ()): a kept session outlives the caller's buffer. */
+       * statement resting on nothing but the classes it locked, whose key was prepared before among the last
+       * RECENT_PREPARES; none to any other. The session must own its text (db_open_buffer_copy ()): a kept session
+       * outlives the caller's buffer. */
       void make_record (const char *sql, int variant, DB_SESSION *session);
       /* the caller owns the session from here on; NULL when none is kept or it no longer holds. *error is an error
        * that ended the transaction, cancelled the request or timed out a lock while the kept one was checked, for the
@@ -75,7 +76,11 @@ namespace stmt_cache
 
       void sync ();
       void drop (entry &e);
+      void drop_entries ();
 
+      /* how far back a repeated key is recognized, apart from the capacity: a small store must still see a key that
+       * recurs among one-time ones */
+      static constexpr std::size_t RECENT_PREPARES = 256;
       struct recent_prepare
       {
 	std::size_t sql_hash;

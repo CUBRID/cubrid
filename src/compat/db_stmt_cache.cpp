@@ -245,7 +245,7 @@ namespace stmt_cache
 
   store::store (int capacity)
     : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, 0 })
-    , m_recent (m_entries.empty () ? 0 : 256)
+    , m_recent (m_entries.empty () ? 0 : RECENT_PREPARES)
     , m_recent_next (0)
     , m_clock (0)
     , m_generation (0)
@@ -294,6 +294,16 @@ namespace stmt_cache
     e.sql.clear ();
   }
 
+  void
+  store::drop_entries ()
+  {
+    for (entry &e : m_entries)
+      {
+	drop (e);
+      }
+    m_generation++;
+  }
+
   /* this client's DDL, GRANT, REVOKE and user change move the local schema version, as for the view cache, and a SET,
    * PREPARE and the like the compile environment version */
   void
@@ -301,7 +311,8 @@ namespace stmt_cache
   {
     if (m_schema_version != sm_local_schema_version () || m_compile_env_version != db_compile_environment_version ())
       {
-	clear ();
+	/* the recent prepares stay: a key recurs as often after the change */
+	drop_entries ();
 	m_schema_version = sm_local_schema_version ();
 	m_compile_env_version = db_compile_environment_version ();
       }
@@ -388,12 +399,8 @@ namespace stmt_cache
   store::clear ()
   {
     assert (m_owner == std::this_thread::get_id ());
-    for (entry &e : m_entries)
-      {
-	drop (e);
-      }
+    drop_entries ();
     std::fill (m_recent.begin (), m_recent.end (), recent_prepare {});
     m_recent_next = 0;
-    m_generation++;
   }
 }
