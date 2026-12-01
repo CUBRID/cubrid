@@ -748,6 +748,7 @@ static int vacuum_append_es_notify (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvind
 				    MVCCID mvccid);
 #endif /* SERVER_MODE */
 static void vacuum_es_delete_after_commit_on_disk (THREAD_ENTRY * thread_p, char *uri_data);
+static void vacuum_rv_es_keep_sysop_nonempty (THREAD_ENTRY * thread_p);
 
 static bool is_not_vacuumed_and_lost (THREAD_ENTRY * thread_p, MVCC_REC_HEADER * rec_header);
 static void print_not_vacuumed_to_log (OID * oid, OID * class_oid, MVCC_REC_HEADER * rec_header, int btree_node_type);
@@ -3713,9 +3714,10 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
       /* LOG_IS_EXPLICIT_MVCCID_NOTIFY records carry the MVCCID of a committing transaction that may have completed
        * before the postpone logged it (RVOOS_NOTIFY_VACUUM: an UPDATE; RVES_NOTIFY_VACUUM_COMMITTED: a LOB file
        * delete), so it may precede the block's oldest visible MVCCID (prior_update_header_mvcc_info does not lower the
-       * oldest to it). The dropped-file check above still finds the heap dropped for it: the dropped-file MVCCID is
-       * mvcc_next_id at the drop, which follows the UPDATE's MVCCID, and dropped-file entries are cleaned up only in
-       * SA_MODE after every block is vacuumed. */
+       * oldest to it). For RVOOS_NOTIFY_VACUUM, the dropped-file check above still finds the heap dropped for it:
+       * the dropped-file MVCCID is mvcc_next_id at the drop, which follows the UPDATE's MVCCID, and dropped-file
+       * entries are cleaned up only in SA_MODE after every block is vacuumed. RVES_NOTIFY_VACUUM_COMMITTED has no file
+       * to check (a null VFID). */
       if (MVCC_ID_FOLLOW_OR_EQUAL (mvccid, threshold_mvccid)
 	  || (MVCC_ID_PRECEDES (mvccid, data->oldest_visible_mvccid)
 	      && !LOG_IS_EXPLICIT_MVCCID_NOTIFY (log_record_data.rcvindex))
@@ -8541,7 +8543,8 @@ vacuum_log_es_delete_postpone (THREAD_ENTRY * thread_p, const char *uri)
  * SERVER_MODE: appends RVES_NOTIFY_VACUUM_COMMITTED under the deleter's MVCCID; vacuum deletes the file once the
  * MVCCID precedes every snapshot. A rerun after a crash may append a second notification; the second delete finds no
  * file. SA_MODE: no other transaction runs, so the file is deleted once the commit is on disk.
- * A failure leaves the file (a leak), never a row pointing to a deleted file.
+ * A failure leaves the file (a leak), never a row pointing to a deleted file. Unlike oos_rv_update_drop_on_postpone
+ * (oos_reclaim_fail_stop), it does not stop the server: a kept LOB file costs only disk space.
  */
 int
 vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -8554,8 +8557,7 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     {
       assert_release (false);
       er_log_debug (ARG_FILE_LINE, "vacuum_rv_es_delete_on_postpone: malformed payload, length %d", rcv->length);
-      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
-      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+      vacuum_rv_es_keep_sysop_nonempty (thread_p);
       return NO_ERROR;
     }
 
@@ -8574,29 +8576,45 @@ vacuum_rv_es_delete_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
 	  er_clear ();
 	  (void) or_unpack_string (uri_data, &es_uri);
-	  /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of it in the error log. */
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB file kept (cannot notify vacuum)",
+	  /* Keep the file: a leak, never a row pointing to a deleted file. Leave a trace of it in the error log
+	   * (a warning is not logged unless error_log_warning is set). */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB file kept (cannot notify vacuum)",
 		  es_uri != NULL ? es_uri : "unknown file");
 	  if (es_uri != NULL)
 	    {
 	      db_private_free_and_init (thread_p, es_uri);
 	    }
 	  er_clear ();
-	  if (LOG_FIND_CURRENT_TDES (thread_p) != NULL && LOG_FIND_CURRENT_TDES (thread_p)->is_under_sysop ())
-	    {
-	      /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
-	      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
-	    }
+	  vacuum_rv_es_keep_sysop_nonempty (thread_p);
 	}
       return NO_ERROR;
     }
 #endif /* SERVER_MODE */
 
   vacuum_es_delete_after_commit_on_disk (thread_p, uri_data);
-  /* The run-postpone system operation around this call must not be empty (log_sysop_commit_internal). */
-  log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+  vacuum_rv_es_keep_sysop_nonempty (thread_p);
 
   return NO_ERROR;
+}
+
+/*
+ * vacuum_rv_es_keep_sysop_nonempty () - log a dummy record so that the run-postpone system operation around
+ *                                        vacuum_rv_es_delete_on_postpone is not empty (log_sysop_commit_internal)
+ *
+ *   thread_p(in): thread entry
+ *
+ * A postpone that runs at once (log_No_logging, or a transaction that is not active) runs outside a system
+ * operation and needs no record.
+ */
+static void
+vacuum_rv_es_keep_sysop_nonempty (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes != NULL && tdes->is_under_sysop ())
+    {
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+    }
 }
 
 /*
