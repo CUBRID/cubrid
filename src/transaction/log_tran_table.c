@@ -1662,7 +1662,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     {
       char *old_text;
 
-      /* tranlist copies the text under TR_TABLE_CS read mode; write mode is re-entrant for callers already holding it */
+      /* tranlist copies the text in TR_TABLE_CS read mode; write mode re-enters for callers already holding it */
       TR_TABLE_CS_ENTER (thread_p);
       old_text = tdes->ddl_sql_user_text;
       tdes->ddl_sql_user_text = NULL;
