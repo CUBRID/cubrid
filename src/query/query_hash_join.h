@@ -229,7 +229,7 @@ typedef struct hjoin_prehash
   INT64 null_cnt;
   INT64 null_cap;
   UINT64 mem_limit;		/* max_hash_list_scan_size: the arrays never grow past it */
-  INT64 max_cnt;		/* past this many tuples the hashes cannot be the build's (hjoin_check_partition ()) */
+  INT64 max_cnt;		/* the hashes are kept up to this many tuples (hjoin_single_context_max_tuples ()) */
 } HJOIN_PREHASH;
 
 /* HASHJOIN_FETCH_INFO */

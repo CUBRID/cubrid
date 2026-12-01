@@ -951,7 +951,7 @@ hjoin_clear_manager (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager)
 	    }
 	}
 
-      free_and_init (contexts);
+      db_private_free_and_init (thread_p, contexts);
 
       single_context->child_contexts = NULL;
       single_context->child_cnt = 0;
@@ -1335,8 +1335,8 @@ hjoin_hybrid_entry_bytes (void)
   return 2 * sizeof (MHT_HLS_SLOT) + sizeof (MHT_HLS_ENTRY) + sizeof (QFILE_TUPLE_SIMPLE_POS);
 }
 
-/* the most tuples the build side may have for the join to build one context (hjoin_check_partition ():
- * part_cnt is 1 exactly up to this many) */
+/* an estimate of the most build tuples one context holds: hjoin_check_partition () decides by the exact size of the
+ * hash table, so a build of more tuples may still be one context */
 static INT64
 hjoin_single_context_max_tuples (UINT64 mem_limit)
 {
@@ -1512,14 +1512,14 @@ hjoin_prepare_partition (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HA
 
   if (thread_is_on_trace (thread_p))
     {
-      /* calloc, as the contexts are (hjoin_clear_context and hjoin_clear_manager free them) */
-      context_stats = (HASHJOIN_STATS *) calloc (part_cnt, sizeof (HASHJOIN_STATS));
+      context_stats = (HASHJOIN_STATS *) malloc (part_cnt * sizeof (HASHJOIN_STATS));
       if (context_stats == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, part_cnt * sizeof (HASHJOIN_STATS));
 	  goto error_exit;
 	}
+      memset (context_stats, 0, part_cnt * sizeof (HASHJOIN_STATS));
 
       for (part_index = 0; part_index < part_cnt; part_index++)
 	{
@@ -2824,14 +2824,12 @@ hjoin_init_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, H
   /* the partition of NULL join keys takes no hash value */
   hash_part_cnt = part_cnt - hjoin_get_null_key_part_cnt (manager, context);
 
-  /* calloc, not db_private_alloc: the partitions of a context split again in a worker are freed by the main thread */
-  contexts = (HASHJOIN_CONTEXT *) calloc (part_cnt, sizeof (HASHJOIN_CONTEXT));
+  contexts = (HASHJOIN_CONTEXT *) db_private_alloc (thread_p, part_cnt * sizeof (HASHJOIN_CONTEXT));
   if (contexts == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, part_cnt * sizeof (HASHJOIN_CONTEXT));
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error_exit;
     }
+  memset (contexts, 0, part_cnt * sizeof (HASHJOIN_CONTEXT));
 
   for (part_index = 0; part_index < part_cnt; part_index++)
     {
@@ -2911,7 +2909,7 @@ hjoin_clear_part_contexts (THREAD_ENTRY * thread_p, HASHJOIN_CONTEXT * part_cont
       hjoin_clear_context (thread_p, &part_contexts[part_index]);
     }
 
-  free_and_init (part_contexts);
+  db_private_free_and_init (thread_p, part_contexts);
 }
 
 /*
@@ -5463,9 +5461,8 @@ hjoin_prehash_arm (THREAD_ENTRY * thread_p, XASL_NODE * hashjoin_xasl)
   ph->cnt = 0;
   ph->null_cnt = 0;
   ph->mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
-  /* the join builds one context only up to this many build tuples (hjoin_check_partition ()): past it the armed
-   * input's hashes cannot be the build's -- an inner join builds from its smaller input, another type from the
-   * input armed here */
+  /* the hashes are kept only up to the estimated most build tuples of one context: a single build of more tuples,
+   * which hjoin_check_partition () allows by the exact size of its hash table, reads its keys instead */
   ph->max_cnt = hjoin_single_context_max_tuples (ph->mem_limit);
   input->hj_prehash = ph;
 }
