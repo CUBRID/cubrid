@@ -1687,7 +1687,10 @@ typedef enum
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
   PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
-  PT_SPEC_FLAG_UNNESTED_SUBQUERY = 0x200000	/* derived SEMI/ANTI spec unnested from a [NOT] EXISTS / [NOT] IN subquery
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000,	/* the dblink rewrite found the name the statement gave the spec not to be a
+					 * synonym, and the class prefetches of the compilation do not ask again;
+					 * unset: not checked, or a synonym */
+  PT_SPEC_FLAG_UNNESTED_SUBQUERY = 0x400000	/* derived SEMI/ANTI spec unnested from a [NOT] EXISTS / [NOT] IN subquery
 						 * over several tables.  Its XASL is made once the query keeps it */
 } PT_SPEC_FLAG;
 
@@ -2822,6 +2825,7 @@ struct pt_name_info
   const char *resolved;		/* the string of the resolved name */
   DB_OBJECT *db_object;		/* the object, if this is a class or instance */
   int db_object_chn;
+  int chn_schema_undo_epoch;	/* tran_get_schema_undo_epoch () when db_object_chn was recorded */
   DB_OBJECT *virt_object;	/* the top level view this this class is being viewed through. */
   SM_PARTITION *partition;	/* partition info reference */
   PT_NODE *path_correlation;	/* as in a.b.c [path_correlation].d.e.f */
@@ -2987,6 +2991,7 @@ struct pt_select_info
   PT_NODE *use_merge;		/* PT_NAME (list) */
   PT_NODE *no_use_hash;		/* PT_NAME (list) */
   PT_NODE *use_hash;		/* PT_NAME (list) */
+  PT_NODE *fk_reduced_classes;	/* PT_NAME (list), classes of the PK tables removed by the FK join elimination */
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_NODE *jdbc_life_time;	/* jdbc cache life time */
   struct qo_summary *qo_summary;
