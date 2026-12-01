@@ -9314,8 +9314,15 @@ static PARSER_VARCHAR *
 pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = 0, *r1, *r2, *target;
+  unsigned int save_custom;
 
+  /* A target is a bare identifier in the grammar (delete_name). The single-table target copied from
+   * the spec can carry the owner of a remote table in resolved, and printing it would give
+   * "delete [u1].[r13] from ..." that cannot be parsed back. The owner is printed in the spec. */
+  save_custom = parser->custom_print;
+  parser->custom_print |= PT_SUPPRESS_RESOLVED;
   target = pt_print_bytes_l (parser, p->info.delete_.target_classes);
+  parser->custom_print = save_custom;
   r2 = pt_print_bytes_spec_list (parser, p->info.delete_.spec);
 
   if (p->info.delete_.with != NULL)
@@ -10069,7 +10076,24 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, " all ");
 	}
-      r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+
+      if (p->info.spec.remote_server_name && p->info.spec.entity_name->node_type == PT_NAME
+	  && p->info.spec.entity_name->info.name.resolved && p->info.spec.entity_name->info.name.resolved[0])
+	{
+	  /* The owner of a remote table stays in resolved (class_name_with_server_name does not merge it
+	   * into original), and pt_print_name drops resolved once the name becomes PT_CLASS. Print it
+	   * here, or a trigger action printed after compile loses the owner. */
+	  q = pt_append_name (parser, q, p->info.spec.entity_name->info.name.resolved);
+	  q = pt_append_nulstring (parser, q, ".");
+	  parser->custom_print |= PT_SUPPRESS_RESOLVED;
+	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	  parser->custom_print &= ~PT_SUPPRESS_RESOLVED;
+	  parser->custom_print |= (save_custom & PT_SUPPRESS_RESOLVED);
+	}
+      else
+	{
+	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	}
       q = pt_append_varchar (parser, q, r1);
 
       if (p->info.spec.remote_server_name && !(parser->custom_print & PT_PRINT_SUPPRESS_SERVER_NAME))
