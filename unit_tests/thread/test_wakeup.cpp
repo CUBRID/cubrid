@@ -269,9 +269,7 @@ namespace test_thread
       { THREAD_LOCK_SUSPENDED, false }, { THREAD_LOCK_RESUMED, true },
       { THREAD_LOGWR_SUSPENDED, false }, { THREAD_LOGWR_RESUMED, true },
       { THREAD_ALLOC_BCB_SUSPENDED, false }, { THREAD_ALLOC_BCB_RESUMED, true },
-      { THREAD_DWB_QUEUE_SUSPENDED, false }, { THREAD_DWB_QUEUE_RESUMED, true },
-      { THREAD_SLEEP_FUNC_SUSPENDED, false },
-      { THREAD_CONCURRENCY_SLOT_SUSPENDED, false }, { THREAD_CONCURRENCY_SLOT_RESUMED, true }
+      { THREAD_DWB_QUEUE_SUSPENDED, false }, { THREAD_DWB_QUEUE_RESUMED, true }
     };
     const thread_resume_suspend_status stops[] = { THREAD_RESUME_DUE_TO_INTERRUPT, THREAD_RESUME_DUE_TO_SHUTDOWN };
 

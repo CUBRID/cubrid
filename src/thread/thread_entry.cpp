@@ -591,7 +591,6 @@ thread_is_resumed_status (thread_resume_suspend_status status)
     case THREAD_LOGWR_RESUMED:
     case THREAD_ALLOC_BCB_RESUMED:
     case THREAD_DWB_QUEUE_RESUMED:
-    case THREAD_CONCURRENCY_SLOT_RESUMED:
       return true;
 
     case THREAD_RESUME_NONE:
@@ -608,8 +607,6 @@ thread_is_resumed_status (thread_resume_suspend_status status)
     case THREAD_LOGWR_SUSPENDED:
     case THREAD_ALLOC_BCB_SUSPENDED:
     case THREAD_DWB_QUEUE_SUSPENDED:
-    case THREAD_SLEEP_FUNC_SUSPENDED:
-    case THREAD_CONCURRENCY_SLOT_SUSPENDED:
       return false;
     }
 
