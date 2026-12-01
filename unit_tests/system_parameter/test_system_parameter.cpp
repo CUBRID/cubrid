@@ -93,7 +93,7 @@ TEST_CASE ("a session parameter of the client does not need a DBA group member",
 {
   bool need_dba = true;
 
-  /* lock_timeout: client and session; the stored unit is milliseconds, -1 is infinite */
+  /* lock_timeout: client and session; the stored unit is seconds, -1 is infinite */
   REQUIRE (check_one (PRM_ID_LK_TIMEOUT, int_value (5000), &need_dba) == PRM_ERR_NO_ERROR);
   REQUIRE_FALSE (need_dba);
 }
@@ -107,6 +107,24 @@ TEST_CASE ("a value out of the limits is refused", "[sysprm]")
   REQUIRE (check_one (PRM_ID_LK_TIMEOUT, int_value (-2), &need_dba) == PRM_ERR_BAD_RANGE);
   /* unfill_factor: [0.0, 0.3] */
   REQUIRE (check_one (PRM_ID_HF_UNFILL_FACTOR, float_value (0.5f), &need_dba) == PRM_ERR_BAD_RANGE);
+}
+
+TEST_CASE ("a time value given by the client parser that does not fit in int is refused", "[sysprm]")
+{
+  /* the client parser gives a time value as INT64 milliseconds; it must not be cut to the lower 32 bits */
+  INT64 msec;
+
+  /* log_trace_flush_time: stored in milliseconds without conversion */
+  msec = 4294967396LL;		/* 2^32 + 100 */
+  REQUIRE (sysprm_check_range (PRM_ID_LOG_TRACE_FLUSH_TIME_MSECS, &msec) == PRM_ERR_BAD_VALUE);
+  msec = 100;
+  REQUIRE (sysprm_check_range (PRM_ID_LOG_TRACE_FLUSH_TIME_MSECS, &msec) == PRM_ERR_NO_ERROR);
+
+  /* lock_timeout: a negative value is stored as it is */
+  msec = -4294967297LL;		/* -(2^32 + 1) */
+  REQUIRE (sysprm_check_range (PRM_ID_LK_TIMEOUT, &msec) == PRM_ERR_BAD_VALUE);
+  msec = -1;
+  REQUIRE (sysprm_check_range (PRM_ID_LK_TIMEOUT, &msec) == PRM_ERR_NO_ERROR);
 }
 
 TEST_CASE ("a float value that is not finite is refused", "[sysprm]")

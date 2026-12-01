@@ -9041,6 +9041,11 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 		}
 	      else
 		{
+		  /* a negative value is stored as it is; it must fit in int to keep its meaning (-1 infinite) */
+		  if (*dup_val < INT_MIN)
+		    {
+		      return PRM_ERR_BAD_VALUE;
+		    }
 		  val = (int) *dup_val;
 		}
 	    }
@@ -9052,6 +9057,17 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	    {
 	      return PRM_ERR_BAD_VALUE;
 	    }
+	}
+      else if (PRM_HAS_TIME_UNIT (prm))
+	{
+	  /* sysprm_generate_new_value gives a time value as INT64; it is stored as int without conversion */
+	  INT64 dup_val = *((INT64 *) value);
+
+	  if (dup_val < INT_MIN || dup_val > INT_MAX)
+	    {
+	      return PRM_ERR_BAD_VALUE;
+	    }
+	  val = (int) dup_val;
 	}
       else
 	{
