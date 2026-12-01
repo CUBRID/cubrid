@@ -1554,7 +1554,15 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1422 Cannot restore the login user %2$s of session %1$u. Open a new connection.
 
-1423 Last Error
+1423 A restore of database %1$s did not finish. Run restoredb again: the database cannot be used until a restore of it ends without an error. If the restore fails again with the same backup, use another backup or restore up to an earlier time (-d).
+1424 The password is not allowed.
+
+1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
+
+$ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
+1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
+
+1427 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -2368,7 +2376,8 @@ including those from the current backup level and higher.\n
 29 COMMENT: Log archive %1$s, which contains log pages before %2$lld, is not needed any longer by any HA utilities.\n
 30 Number of active log archives has been exceeded the max desired number.
 
-31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a time before it.
+$ The first sentence of 31 is also the first sentence of 1426 in MSGCAT_SET_ERROR: change them together.
+31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d).
 32 An error occurred during a database restore, while formatting the pages that no backup level holds\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
