@@ -3448,6 +3448,15 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
       return NO_ERROR;
     }
 
+  /* Ask for the slot before reading it: spage_get_record reports a missing slot as an error in the error log, and a
+   * rerun that finds its chunk already deleted is an expected outcome, not an error. */
+  if (spage_get_record_type (page_out, expected.head_oid.slotid) == REC_UNKNOWN)
+    {
+      pgbuf_unfix_and_init (thread_p, page_out);
+      probe_out = OOS_CHUNK_SLOT_EMPTY;
+      return NO_ERROR;
+    }
+
   OOS_RECDES oos_recdes = RECDES_INITIALIZER;
   SCAN_CODE code = spage_get_record (thread_p, page_out, expected.head_oid.slotid, &oos_recdes, PEEK);
   if (code == S_DOESNT_EXIST)
