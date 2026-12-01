@@ -1241,10 +1241,8 @@ hjoin_rtf_hash_outer_key (const HJOIN_KEY_DOMAIN * kd, const DB_VALUE * val, UIN
     {
       er_clear ();
     }
-  if (conv.need_clear)
-    {
-      pr_clear_value (&conv);
-    }
+  /* a collection value is freed whatever its need_clear says: clear by type */
+  hjoin_clear_val_fast (&conv);
   return rc;
 }
 
@@ -1322,9 +1320,9 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
     next_entry_cleanup:
       for (int k = 0; k < e->key_cnt; k++)
 	{
-	  if (used_conv[k] && conv_vals[k].need_clear)
+	  if (used_conv[k])
 	    {
-	      pr_clear_value (&conv_vals[k]);
+	      hjoin_clear_val_fast (&conv_vals[k]);
 	    }
 	}
 
@@ -2043,10 +2041,7 @@ cleanup:
     {
       for (int i = 0; i < bs->key_cnt; i++)
 	{
-	  if (bs->key_conv_buf[i].need_clear)
-	    {
-	      pr_clear_value (&bs->key_conv_buf[i]);
-	    }
+	  hjoin_clear_val_fast (&bs->key_conv_buf[i]);
 	}
     }
   if (key_ptrs != key_ptrs_stack)
@@ -2526,10 +2521,7 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
 cleanup:
   for (int i = 0; i < key_cnt; i++)
     {
-      if (w->key_conv_buf[i].need_clear)
-	{
-	  pr_clear_value (&w->key_conv_buf[i]);
-	}
+      hjoin_clear_val_fast (&w->key_conv_buf[i]);
     }
   if (vals != vals_stack)
     {
