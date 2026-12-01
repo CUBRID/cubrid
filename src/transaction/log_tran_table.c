@@ -1660,7 +1660,18 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->has_supplemental_log = false;
   if (tdes->ddl_sql_user_text != NULL)
     {
-      free_and_init (tdes->ddl_sql_user_text);
+      char *old_text;
+
+      /* tranlist copies the text under TR_TABLE_CS read mode; write mode is re-entrant for callers already holding it */
+      TR_TABLE_CS_ENTER (thread_p);
+      old_text = tdes->ddl_sql_user_text;
+      tdes->ddl_sql_user_text = NULL;
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (old_text != NULL)
+	{
+	  free_and_init (old_text);
+	}
     }
   tdes->ddl_start_time = 0;
   logtb_tran_clear_update_stats (&tdes->log_upd_stats);
