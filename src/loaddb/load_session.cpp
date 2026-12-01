@@ -578,34 +578,46 @@ namespace cubload
 
   int
   session::load_batch (cubthread::entry &thread_ref, const batch *batch, bool use_temp_batch, bool &is_batch_accepted,
-		       load_status &status)
+		       bool &is_batch_taken, load_status &status)
   {
+    is_batch_taken = false;
+
     if (is_failed ())
       {
 	return ER_FAILED;
       }
 
+    // the client sends no empty batch
     if (batch != NULL && batch->get_content ().empty ())
       {
-	assert (false);
-	return ER_FAILED;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INVALID_STATE, 0);
+	return ER_LDR_INVALID_STATE;
       }
 
     cubthread::entry_task *task = NULL;
+
+    // m_temp_task changes under m_mutex below
+    std::unique_lock<std::mutex> ulock (m_mutex);
+
+    // the client sends a new batch, or asks to retry the one that was not accepted, which the session keeps
+    if (use_temp_batch ? (m_temp_task == NULL || batch != NULL) : (m_temp_task != NULL || batch == NULL))
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INVALID_STATE, 0);
+	return ER_LDR_INVALID_STATE;
+      }
+
     if (use_temp_batch)
       {
-	assert (m_temp_task != NULL && batch == NULL);
 	task = m_temp_task;
       }
     else
       {
-	assert (m_temp_task == NULL && batch != NULL);
 	update_atomic_value_with_max (m_max_batch_id, batch->get_id ());
 
+	// the task owns the batch from now on
 	task = new load_task (*batch, *this, *thread_ref.conn_entry);
+	is_batch_taken = true;
       }
-
-    std::unique_lock<std::mutex> ulock (m_mutex);
     auto pred = [&] () -> bool
     {
       is_batch_accepted = worker_manager_try_task (task);

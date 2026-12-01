@@ -229,6 +229,7 @@ static int session_check_timeout (SESSION_STATE * session_p, SESSION_INFO * acti
 
 static void session_free_prepared_statement (PREPARED_STATEMENT * stmt_p);
 
+static int session_check_variable_name (const DB_VALUE * name);
 static int session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE * value);
 
 static int session_drop_variable (SESSION_STATE * state_p, const DB_VALUE * name);
@@ -1213,6 +1214,27 @@ free_session_variable (SESSION_VARIABLE * var)
 }
 
 /*
+ * session_check_variable_name () - check the name of a session variable
+ * return:   error code
+ * name (in)	  : name of the variable
+ *
+ * NOTE: The name may come from a client request, so it must be a string before it is compared as one.
+ *	 A client sends the name as CHAR, and db_get_variable () passes the name given to it unchecked.
+ */
+static int
+session_check_variable_name (const DB_VALUE * name)
+{
+  if (name == NULL || !TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (name)) || DB_IS_NULL (name)
+      || db_get_string (name) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * session_add_variable () - add a session variable to the list
  * return:   error code
  * state_p (in)	  : session state object
@@ -1227,23 +1249,47 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
   int count = 0;
   size_t len;
   const char *name_str;
+  int error;
 
-  assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
+  error = session_check_variable_name (name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   name_str = db_get_string (name);
-
-  assert (name_str != NULL);
 
   len = db_get_string_size (name);
   len = MAX (len, strlen ("collect_exec_stats"));
 
   if (strncasecmp (name_str, "collect_exec_stats", len) == 0)
     {
-      if (db_get_int (value) == 1)
+      /* SET @collect_exec_stats = NULL or a value that is not an integer changes nothing */
+      DB_BIGINT watch = -1;
+
+      if (value != NULL && !DB_IS_NULL (value))
+	{
+	  switch (DB_VALUE_DOMAIN_TYPE (value))
+	    {
+	    case DB_TYPE_SHORT:
+	      watch = db_get_short (value);
+	      break;
+	    case DB_TYPE_INTEGER:
+	      watch = db_get_int (value);
+	      break;
+	    case DB_TYPE_BIGINT:
+	      watch = db_get_bigint (value);
+	      break;
+	    default:
+	      break;
+	    }
+	}
+
+      if (watch == 1)
 	{
 	  perfmon_start_watch (NULL);
 	}
-      else if (db_get_int (value) == 0)
+      else if (watch == 0)
 	{
 	  perfmon_stop_watch (NULL);
 	}
@@ -1480,16 +1526,19 @@ session_drop_variable (SESSION_STATE * state_p, const DB_VALUE * name)
 {
   SESSION_VARIABLE *current = NULL, *prev = NULL;
   const char *name_str;
+  int error;
 
   if (state_p->session_variables == NULL)
     {
       return NO_ERROR;
     }
 
-  assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
+  error = session_check_variable_name (name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   name_str = db_get_string (name);
-
-  assert (name_str != NULL);
 
   current = state_p->session_variables;
   while (current)
@@ -2187,11 +2236,15 @@ session_get_variable (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB_VALUE *
   SESSION_STATE *state_p = NULL;
   const char *name_str;
   SESSION_VARIABLE *var;
+  int error;
 
-  assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
+  error = session_check_variable_name (name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   name_str = db_get_string (name);
-  assert (name_str != NULL);
   state_p = session_get_session_state (thread_p);
   if (state_p == NULL)
     {
@@ -2264,6 +2317,7 @@ session_get_variable_no_copy (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB
   size_t name_len;
   const char *name_str;
   SESSION_VARIABLE *var;
+  int error;
 
 #if defined (SERVER_MODE)
   /* do not call this function in a multi-threaded context */
@@ -2271,12 +2325,16 @@ session_get_variable_no_copy (THREAD_ENTRY * thread_p, const DB_VALUE * name, DB
   return ER_FAILED;
 #endif
 
-  assert (name != NULL);
-  assert (DB_VALUE_DOMAIN_TYPE (name) == DB_TYPE_CHAR);
   assert (result != NULL);
 
+  error = session_check_variable_name (name);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
   name_str = db_get_string (name);
-  name_len = (name_str != NULL) ? strlen (name_str) : 0;
+  name_len = strlen (name_str);
 
   if (session_get_session_id (thread_p, &id) != NO_ERROR)
     {

@@ -3136,10 +3136,20 @@ intl_identifier_upper_string_size (const char *src)
 		int upper_cnt;
 		unsigned int *upper_cp = &(alphabet->upper_cp[cp * alphabet->upper_multiplier]);
 
-		for (upper_cnt = 0; upper_cnt < alphabet->upper_multiplier && *upper_cp != 0; upper_cnt++, upper_cp++)
+		/* the first character is always written, as intl_char_toupper_utf8 () does, even if it is 0 */
+		upper_cnt = 0;
+		do
 		  {
 		    src_upper_size += intl_cp_to_utf8 (*upper_cp, upper);
+		    upper_cnt++;
+		    upper_cp++;
 		  }
+		while (upper_cnt < alphabet->upper_multiplier && *upper_cp != 0);
+	      }
+	    else if (cp == 0xffffffff)
+	      {
+		/* an invalid byte is copied as it is, see intl_char_toupper_utf8 () */
+		src_upper_size += 1;
 	      }
 	    else
 	      {

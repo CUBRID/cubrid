@@ -11212,6 +11212,17 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
   ptr = or_unpack_int (request, (int *) &id);
   ptr = or_unpack_stream (ptr, server_session_key, SERVER_SESSION_KEY_SIZE);
   ptr = sysprm_unpack_session_parameters (ptr, &session_params);
+  if (ptr == NULL)
+    {
+      /* the session parameters the client sent are invalid, and session_params is already freed. Nothing else is
+       * allocated yet. */
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
   ptr = or_unpack_string_alloc (ptr, &db_user);
   ptr = or_unpack_string_alloc (ptr, &host);
   ptr = or_unpack_string_alloc (ptr, &program_name);
@@ -12780,13 +12791,14 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     }
 
   bool is_batch_accepted = false;
+  bool is_batch_taken = false;
   load_session *session = NULL;
 
   int error_code = session_get_load_session (thread_p, session);
   if (error_code == NO_ERROR)
     {
       assert (session != NULL);
-      error_code = session->load_batch (*thread_p, batch, use_temp_batch, is_batch_accepted, status);
+      error_code = session->load_batch (*thread_p, batch, use_temp_batch, is_batch_accepted, is_batch_taken, status);
 
       packer.set_buffer_and_pack_all (eb, status);
 
@@ -12802,6 +12814,12 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	}
 
       return_error_to_client (thread_p, rid);
+    }
+
+  if (batch != NULL && !is_batch_taken)
+    {
+      delete batch;
+      batch = NULL;
     }
 
   OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
