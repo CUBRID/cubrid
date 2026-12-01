@@ -1385,6 +1385,8 @@ $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 8 No system metadata upgrade script is listed in %1$s\n
 9 System metadata is up to date; no upgrade is required.\n
 10 System metadata upgrade is required. Run 'cubrid upgradedb'.\n
+11 %1$s %2$s.%3$s uses the name of a system view that upgradedb creates.\n
+12 Rename or drop these objects with the previous version of CUBRID, then run upgradedb again.\n
 60 \
 upgradedb: upgrade system metadata to match the current CUBRID version.\n\
 usage: %1$s upgradedb [OPTION] database-name\n\

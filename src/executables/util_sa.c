@@ -5475,14 +5475,35 @@ upgradedb_truncate_catalog_classes (void)
 static int
 upgradedb_check_catalog_vclass_names (void)
 {
-  int error = catcls_check_vclass_names ();
+  // *INDENT-OFF*
+  std::vector<sm_vclass_name_conflict> conflicts;
+  // *INDENT-ON*
+  int error = catcls_check_vclass_names (conflicts);
 
   if (error == NO_ERROR)
     {
-      error = info_schema_check_vclass_names ();
+      error = info_schema_check_vclass_names (conflicts);
+    }
+  if (error != NO_ERROR || conflicts.empty ())
+    {
+      return error;
     }
 
-  return error;
+  // *INDENT-OFF*
+  for (const sm_vclass_name_conflict &conflict : conflicts)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_VCLASS_NAME_TAKEN), conflict.kind.c_str (),
+			     conflict.owner.c_str (), conflict.name.c_str ());
+    }
+  // *INDENT-ON*
+  PRINT_AND_LOG_ERR_MSG ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					       UPGRADEDB_MSG_RENAME_WITH_PREVIOUS_VERSION));
+
+  /* the error context holds one error, so it names the first object */
+  const std::string first = conflicts[0].owner + "." + conflicts[0].name;
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_CLASSNAME_EXIST, 1, first.c_str ());
+  return ER_LC_CLASSNAME_EXIST;
 }
 
 /*

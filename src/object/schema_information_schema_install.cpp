@@ -79,13 +79,14 @@ info_schema_install (void)
 }
 
 int
-info_schema_check_vclass_names (void)
+info_schema_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts)
 {
-  const char *query = "SELECT [class_name] FROM [" CT_CLASS_NAME "] WHERE [owner].[name] = '"
-		      AU_INFORMATION_SCHEMA_USER_NAME "' AND [is_system_class] = 0 UNION ALL SELECT [name] FROM ["
+  const char *query = "SELECT [class_name], [owner].[name], CASE [class_type] WHEN 0 THEN 'table' ELSE 'view' END "
+		      "FROM [" CT_CLASS_NAME "] WHERE [owner].[name] = '" AU_INFORMATION_SCHEMA_USER_NAME
+		      "' AND [is_system_class] = 0 UNION ALL SELECT [name], [owner].[name], 'synonym' FROM ["
 		      CT_SYNONYM_NAME "] WHERE [owner].[name] = '" AU_INFORMATION_SCHEMA_USER_NAME "'";
 
-  return sm_check_vclass_names (query, AU_INFORMATION_SCHEMA_USER_NAME ".");
+  return sm_check_vclass_names (query, AU_INFORMATION_SCHEMA_USER_NAME ".", conflicts);
 }
 
 int

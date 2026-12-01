@@ -1371,6 +1371,8 @@ $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 8 적용할 시스템 메타데이터 업그레이드 스크립트가 없습니다: %1$s\n
 9 시스템 메타데이터가 최신입니다. 업그레이드가 필요하지 않습니다.\n
 10 시스템 메타데이터 업그레이드가 필요합니다. 'cubrid upgradedb'를 실행하십시오.\n
+11 %1$s %2$s.%3$s이(가) upgradedb가 생성할 시스템 뷰의 이름을 사용합니다.\n
+12 이전 버전의 CUBRID로 이 객체들의 이름을 바꾸거나 삭제한 뒤 upgradedb를 다시 실행하십시오.\n
 60 \
 upgradedb: 시스템 메타데이터를 현재 CUBRID 버전에 맞게 업그레이드합니다.\n\
 usage: %1$s upgradedb [옵션] database-name\n\
