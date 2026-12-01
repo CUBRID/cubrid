@@ -656,29 +656,38 @@ namespace parallel_scan
       {
 	assert (list_id != nullptr);
 	assert (list_id->last_pgptr == nullptr);
-	if (list_id->tuple_cnt > 0)
+	if (error == NO_ERROR && list_id->tuple_cnt > 0)
 	  {
 	    if (tmp_merged_list == nullptr)
 	      {
 		tmp_merged_list = list_id;
+		continue;
 	      }
-	    else if (qfile_connect_list (thread_p, tmp_merged_list, list_id) != NO_ERROR)
+	    if (qfile_connect_list (thread_p, tmp_merged_list, list_id) == NO_ERROR)
 	      {
-		/* a page fix fails once another job interrupted the transaction: the list is not chained, and lists is
-		 * cleared below, so nothing else would destroy it -- its count stays on the main thread (CBRD-28416) */
-		error = ER_FAILED;
-		qfile_destroy_list (thread_p, list_id);
-		QFILE_FREE_AND_INIT_LIST_ID (list_id);
+		continue;
 	      }
+	    /* a page fix fails once another job interrupted the transaction (CBRD-28416). No list is connected after a
+	     * failure, as px_merge_join does: a later connect would succeed over the error left set
+	     * (ASSERT_NO_ERROR_OR_INTERRUPTED () of qfile_connect_list ()) */
+	    error = ER_FAILED;
 	  }
-	else
-	  {
-	    qfile_destroy_list (thread_p, list_id);
-	    QFILE_FREE_AND_INIT_LIST_ID (list_id);
-	  }
-	list_id = nullptr;
+	/* an empty list, the one not chained and every one after it: lists is cleared below, so nothing else would
+	 * destroy them -- their count would stay on the main thread */
+	qfile_destroy_list (thread_p, list_id);
+	QFILE_FREE_AND_INIT_LIST_ID (list_id);
       }
     lists.clear();
+    if (error != NO_ERROR)
+      {
+	/* dest is left as it was: the merged list and the lists chained to it have no other owner */
+	if (tmp_merged_list != nullptr)
+	  {
+	    qfile_destroy_list (thread_p, tmp_merged_list);
+	    QFILE_FREE_AND_INIT_LIST_ID (tmp_merged_list);
+	  }
+	return error;
+      }
     if (tmp_merged_list != nullptr)
       {
 	if (dest->tuple_cnt > 0)
