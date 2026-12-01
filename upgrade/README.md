@@ -4,8 +4,16 @@
 `information_schema`, …) up to the running binary's version, in place. The target
 version is `SYSTEM_METADATA_VERSION` (`src/object/system_metadata_version.h`).
 
-Scripts carry catalog **class** changes only. The catalog vclasses (`db_*`,
+Scripts carry catalog **class** changes (DDL) only. The catalog vclasses (`db_*`,
 `information_schema.*`) are rebuilt from the running binary once the scripts have run.
+
+upgradedb boots the database before its scripts run, so the catalog is still the old
+version's while it boots, logs in and truncates the catalog classes. On that path the
+server reads only columns the first upgradable version (sysmeta version 1) already has.
+A boot step that reads a column added later is skipped at the boot of upgradedb
+(`skip_to_check_ct_classes_for_rebuild`) and run again from
+`upgradedb_rebuild_catalog ()` after the scripts, so a missing column fails the upgrade
+instead of the first use.
 
 Two kinds of script live here:
 
