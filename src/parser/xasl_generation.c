@@ -504,14 +504,22 @@ static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement,
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
 static int pt_add_click_counter_class_oids (XASL_NODE * top_xasl, XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
+static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
+static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
+static PT_NODE *pt_find_gby_order_read_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *pt_mark_gby_order_free_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp,
 					   int **lock_listp, int **tcard_listp, int *nump, int *sizep,
 					   int includes_tde_class);
+static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
+							 XASL_SUPP_INFO * info);
 static int pt_serial_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * serial, OID ** oid_listp,
 					     int **lock_listp, int **tcard_listp, int *nump, int *sizep);
 static PT_NODE *parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static XASL_NODE *pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE type);
+static int pt_add_insert_given_defaults (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * statement,
+					 int num_source_vals);
 static int pt_to_constraint_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * spec, PT_NODE * non_null_attrs,
 				  PT_NODE * attr_list, int attr_offset);
 static XASL_NODE *pt_to_fetch_as_scan_proc (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * join_term,
@@ -2406,6 +2414,7 @@ pt_factor_dnf_is_unsafe (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	case PT_DRAND:
 	case PT_DRANDOM:
 	case PT_SYS_GUID:
+	case PT_UUID:
 	case PT_CURRENT_VALUE:
 	case PT_CURRENT_VALUE_BY_OID:
 	case PT_NEXT_VALUE:
@@ -5243,7 +5252,7 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
  *   name(in):
  *   attributes(in):
  *   check_func_index_exprs(in): if true, a function-index expression name
- *                              also matches an identical expression in the list
+ *                              also matches an identical expression of the same spec in the list
  */
 int
 pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE * name, const PT_NODE * attributes,
@@ -5294,6 +5303,12 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 	   * (parser_print_function_index_expr, as the optimizer does in lookup_seg),
 	   * so the same expression at different parse tree nodes still matches. */
 	  const char *name_str = NULL;
+	  UINTPTR name_spec_id = 0, attr_spec_id = 0;
+	  bool is_single_spec;
+
+	  /* The printed form qualifies a column by its table name, so the expressions of two specs of one table
+	   * (a self join) print the same. Match the printed form only between expressions of the same single spec. */
+	  is_single_spec = !pt_is_join_expr ((PT_NODE *) name, &name_spec_id);
 
 	  for (attr = (PT_NODE *) attributes; attr != NULL; attr = attr->next)
 	    {
@@ -5306,7 +5321,8 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 		  return i;
 		}
 
-	      if (pt_is_function_index_expression (attr))
+	      if (pt_is_function_index_expression (attr)
+		  && is_single_spec && !pt_is_join_expr (attr, &attr_spec_id) && attr_spec_id == name_spec_id)
 		{
 		  const char *attr_str;
 
@@ -10444,9 +10460,10 @@ pt_set_numbering_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
     }
   else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC)
     {
-      /* don't continue if it's not an expression, function or sort spec (analytic window's ORDER BY ROWNUM and
-       * PARTITION BY ROWNUM) */
-      *continue_walk = PT_STOP_WALK;
+      /* don't walk under a node that is not an expression, function or sort spec (analytic window's ORDER BY ROWNUM
+       * and PARTITION BY ROWNUM), but do walk the nodes after it: a stop here skipped the next arguments of a function
+       * and the next items of a list too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -18547,8 +18564,8 @@ pt_uncorr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
   if (node->node_type == PT_CTE)
     {
-      /* don't want to include the subqueries from the PT_CTE */
-      *continue_walk = PT_STOP_WALK;
+      /* don't want to include the subqueries from the PT_CTE; its next list is walked above */
+      *continue_walk = PT_SKIP_WALK;
     }
   /* increment level as we dive into subqueries */
   info->level++;
@@ -21480,6 +21497,25 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 				   (void *) &buildlist->g_hash_eligible, NULL, NULL);
 	}
 
+      /* where the order of the groups cannot reach the result (CBRD-28181): what else reads it is checked when they
+       * are made (qexec_gby_order_reaches_result ()) */
+      buildlist->g_order_free = 0;
+      if (pt_gby_output_reads_order (parser, select_node))
+	{
+	  buildlist->g_order_free = XASL_G_ORDER_KEPT;
+	}
+      else
+	{
+	  if (PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_GBY_ORDER_FREE))
+	    {
+	      buildlist->g_order_free |= XASL_G_ORDER_FREE_SET;
+	    }
+	  if (pt_orderby_has_group_keys (parser, select_node))
+	    {
+	      buildlist->g_order_free |= XASL_G_ORDER_FREE_ORDERBY;
+	    }
+	}
+
       /* this one will be altered further on and it's the actual output of the initial scan; will contain group key and
        * aggregate expressions */
       xasl->outptr_list = pt_to_outlist (parser, group_out_list, NULL, UNBOX_AS_VALUE);
@@ -24151,6 +24187,27 @@ error:
   return -1;
 }
 
+/*
+ * pt_fk_reduced_classes_to_xasl_class_oid_list () - add the classes of the PK tables removed by the FK join
+ *						      elimination to the class OID list of the XASL
+ *   return: same as pt_spec_to_xasl_class_oid_list ()
+ *   parser(in): parser context
+ *   classes(in): PT_NAME list (fk_reduced_classes of a SELECT)
+ *   info(in/out): XASL cache related information
+ */
+static int
+pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes, XASL_SUPP_INFO * info)
+{
+  PT_NODE spec;
+
+  memset (&spec, 0, sizeof (PT_NODE));
+  spec.node_type = PT_SPEC;
+  spec.info.spec.flat_entity_list = classes;
+
+  return pt_spec_to_xasl_class_oid_list (parser, &spec, &info->class_oid_list, &info->class_locks, &info->tcard_list,
+					 &info->n_oid_list, &info->oid_list_size, &info->includes_tde_class);
+}
+
 
 /*
  * pt_serial_to_xasl_class_oid_list () - get serial OID list
@@ -25598,6 +25655,72 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * pt_add_insert_given_defaults () - make an INSERT ... SELECT on a view read, with each row its source has made, the
+ *   DEFAULTs of the view for its last attributes
+ *   return: error code
+ *   parser(in):
+ *   xasl(in/out): INSERT_PROC reading the list of its source (pt_make_aptr_parent_node)
+ *   statement(in): translated insert
+ *   num_source_vals(in): the visible columns of the source
+ *
+ * Note: the scan of the list of the source evaluates the DEFAULTs after DISTINCT or a set operation has made the
+ *   rows. Their value slots follow the visible columns, as the insert reads its values in a row, before the slots of
+ *   the columns ON DUPLICATE KEY UPDATE reads, which are bound before (pt_to_odku_info).
+ */
+static int
+pt_add_insert_given_defaults (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * statement, int num_source_vals)
+{
+  PT_NODE *values = statement->info.insert.default_values;
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+  SYMBOL_INFO *save_symbols = parser->symbols;
+  VAL_LIST *slots;
+  REGU_VARIABLE_LIST regus = NULL;
+  QPROC_DB_VALUE_LIST *link, last;
+  int *offsets;
+  int i;
+
+  assert (spec != NULL && spec->type == TARGET_LIST && xasl->val_list != NULL);
+
+  parser->symbols = pt_symbol_info_alloc ();
+  slots = pt_make_val_list (parser, values);
+  offsets = pt_make_identity_offsets (values);
+  if (parser->symbols != NULL && slots != NULL && offsets != NULL)
+    {
+      regus = pt_to_regu_variable_list (parser, values, UNBOX_AS_VALUE, slots, offsets);
+    }
+  if (offsets != NULL)
+    {
+      free_and_init (offsets);
+    }
+  parser->symbols = save_symbols;
+  if (regus == NULL)
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	}
+      return ER_FAILED;
+    }
+
+  for (link = &xasl->val_list->valp, i = 0; i < num_source_vals && *link != NULL; i++)
+    {
+      link = &(*link)->next;
+    }
+  for (last = slots->valp; last->next != NULL; last = last->next)
+    {
+      ;
+    }
+  last->next = *link;
+  *link = slots->valp;
+  xasl->val_list->val_cnt += slots->val_cnt;
+
+  /* the predicate list reads the columns by position (fetch_val_list); the DEFAULTs are the rest */
+  pt_merge_regu_var_lists (&spec->s.list_node.list_regu_list_rest, regus);
+
+  return NO_ERROR;
+}
+
+/*
  * pt_to_insert_xasl () - Converts an insert parse tree to an XASL tree for insert server execution.
  *
  * return	  : Xasl node.
@@ -25617,7 +25740,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj = NULL;
   SM_CLASS *smclass = NULL;
   HFID *hfid = NULL;
-  int num_vals, num_default_expr;
+  int num_vals, num_default_expr, num_given_defaults = 0;
   int a, i, has_uniques;
   int error = NO_ERROR;
   PT_NODE *hint_arg = NULL;
@@ -25693,6 +25816,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
+  /* an INSERT ... SELECT on a view: the DEFAULTs of the view for the last attributes (pt_add_insert_given_defaults) */
+  num_given_defaults = pt_length_of_list (statement->info.insert.default_values);
+
   error = pt_find_omitted_default_expr (parser, class_obj, attrs, &default_expr_attrs);
   if (error != NO_ERROR)
     {
@@ -25706,7 +25832,8 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       assert (PT_IS_QUERY (query));
 
-      num_vals = pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS);
+      num_vals = pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS)
+	+ num_given_defaults;
       /* also add columns referenced in assignments */
       if (PT_IS_SELECT (query) && statement->info.insert.odku_assignments != NULL)
 	{
@@ -25944,6 +26071,25 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       ASSERT_ERROR_AND_SET (error);
     }
 
+  if (xasl && statement->info.insert.odku_assignments)
+    {
+      /* before the DEFAULTs of a view take their value slots: the assignments read the source by its select list */
+      xasl->proc.insert.odku = pt_to_odku_info (parser, statement, xasl);
+      if (xasl->proc.insert.odku == NULL)
+	{
+	  if (pt_has_error (parser))
+	    {
+	      pt_report_to_ersys (parser, PT_SEMANTIC);
+	    }
+	  return NULL;
+	}
+    }
+
+  if (xasl != NULL && error >= NO_ERROR && num_given_defaults > 0)
+    {
+      error = pt_add_insert_given_defaults (parser, xasl, statement, num_vals - num_given_defaults);
+    }
+
   if (xasl != NULL && error >= NO_ERROR)
     {
       error = pt_to_constraint_pred (parser, xasl, statement->info.insert.spec, non_null_attrs, attrs, 0);
@@ -26043,19 +26189,6 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    {
 	      XASL_SET_FLAG (xasl, XASL_INCLUDES_TDE_CLASS);
 	    }
-	}
-    }
-
-  if (xasl && statement->info.insert.odku_assignments)
-    {
-      xasl->proc.insert.odku = pt_to_odku_info (parser, statement, xasl);
-      if (xasl->proc.insert.odku == NULL)
-	{
-	  if (pt_has_error (parser))
-	    {
-	      pt_report_to_ersys (parser, PT_SEMANTIC);
-	    }
-	  return NULL;
 	}
     }
 
@@ -29367,6 +29500,141 @@ pt_generate_ctes_and_derived_tables (PARSER_CONTEXT * parser, PT_NODE * query)
 }
 
 /*
+ * pt_mark_gby_order_free_pre () - mark the query of a set predicate: the order of its GROUP BY's groups cannot reach
+ *				   the result (CBRD-28181, XASL_G_ORDER_FREE_SET)
+ *   return: node
+ */
+static PT_NODE *
+pt_mark_gby_order_free_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *query = NULL;
+
+  if (node->node_type != PT_EXPR)
+    {
+      return node;
+    }
+  switch (node->info.expr.op)
+    {
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+    case PT_EQ_SOME:
+    case PT_NE_ALL:
+      query = node->info.expr.arg2;
+      break;
+    case PT_EXISTS:
+      query = node->info.expr.arg1;
+      break;
+    default:
+      break;
+    }
+  if (query != NULL && query->node_type == PT_SELECT && query->info.query.q.select.group_by != NULL)
+    {
+      PT_SELECT_INFO_SET_FLAG (query, PT_SELECT_INFO_GBY_ORDER_FREE);
+    }
+  return node;
+}
+
+/*
+ * pt_gby_output_reads_order () - is an output expression of a GROUP BY block evaluated in the order the groups come
+ *				  out, so that their order stays in its values even where the rows are ordered again or
+ *				  only their set is read (CBRD-28181, XASL_G_ORDER_KEPT)?
+ *   return: true when the select list or the HAVING has one
+ */
+static bool
+pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node)
+{
+  bool found = false;
+
+  (void) parser_walk_tree (parser, select_node->info.query.q.select.list, pt_find_gby_order_read_pre, (void *) &found,
+			   NULL, NULL);
+  if (!found)
+    {
+      (void) parser_walk_tree (parser, select_node->info.query.q.select.having, pt_find_gby_order_read_pre,
+			       (void *) &found, NULL, NULL);
+    }
+  return found;
+}
+
+/*
+ * pt_find_gby_order_read_pre () - find an expression whose values depend on the order it is evaluated in: a serial, a
+ *				   stored routine or method, a variable assignment, a random number (CBRD-28181,
+ *				   XASL_G_ORDER_KEPT)
+ *   return: node
+ *   arg(in/out): bool, set when one is found
+ */
+static PT_NODE *
+pt_find_gby_order_read_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (node->node_type == PT_METHOD_CALL
+      || (node->node_type == PT_EXPR
+	  && (PT_IS_SERIAL (node->info.expr.op) || node->info.expr.op == PT_DEFINE_VARIABLE
+	      || PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node))))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_orderby_has_group_keys () - does the ORDER BY of a GROUP BY block have every key of the GROUP BY?
+ *   return: true when the ORDER BY orders the groups whole (CBRD-28181, XASL_G_ORDER_FREE_ORDERBY)
+ *
+ * A key is had when an ORDER BY item names the select list position the key is at, and the item there is the key: a
+ * CAST of it takes the key's position too (pt_check_compatible_node_for_orderby ()), but may narrow it (CAST of a
+ * DOUBLE key to INT), when groups the ORDER BY ties keep the order the group sort gave them.
+ */
+static bool
+pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node)
+{
+  PT_NODE *group, *order, *item;
+  QFILE_TUPLE_VALUE_POSITION pos;
+  int i;
+
+  if (select_node->info.query.order_by == NULL || select_node->info.query.q.select.group_by == NULL
+      || select_node->info.query.q.select.group_by->flag.with_rollup)
+    {
+      return false;
+    }
+  for (group = select_node->info.query.q.select.group_by; group != NULL; group = group->next)
+    {
+      /* a constant key is not looked up (pt_to_pos_descr () takes a value for a position number) */
+      if (group->node_type != PT_SORT_SPEC || group->info.sort_spec.expr == NULL
+	  || group->info.sort_spec.expr->node_type == PT_VALUE)
+	{
+	  return false;
+	}
+      pt_to_pos_descr (parser, &pos, group->info.sort_spec.expr, select_node, NULL, false);
+      if (pos.pos_no <= 0)
+	{
+	  return false;
+	}
+      for (item = select_node->info.query.q.select.list, i = 1; item != NULL && i < pos.pos_no; item = item->next, i++)
+	{
+	  ;
+	}
+      if (item == NULL || (item->node_type == PT_EXPR && item->info.expr.op == PT_CAST))
+	{
+	  return false;
+	}
+      for (order = select_node->info.query.order_by; order != NULL; order = order->next)
+	{
+	  if (order->node_type == PT_SORT_SPEC && order->info.sort_spec.pos_descr.pos_no == pos.pos_no)
+	    {
+	      break;
+	    }
+	}
+      if (order == NULL)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
  * parser_generate_xasl_pre () - builds xasl for query nodes,
  *                     and remembers uncorrelated queries
  *   return:
@@ -29493,9 +29761,13 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	{
 	  /* fill in XASL cache related information; list of class OIDs used in this XASL */
 	  if (xasl
-	      && pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
-						 &info->class_locks, &info->tcard_list, &info->n_oid_list,
-						 &info->oid_list_size, &info->includes_tde_class) < 0)
+	      && (pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
+						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
+						  &info->oid_list_size, &info->includes_tde_class) < 0
+		  || (node->info.query.q.select.fk_reduced_classes != NULL
+		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
+								       node->info.query.q.select.fk_reduced_classes,
+								       info) < 0)))
 	    {
 	      /* might be memory allocation error */
 	      PT_INTERNAL_ERROR (parser, "generate xasl");
@@ -29546,6 +29818,10 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 
   node = parser_walk_tree (parser, node, pt_flush_class_and_null_xasl, NULL, pt_set_is_system_generated_stmt,
 			   &is_system_generated_stmt);
+  if (node != NULL)
+    {
+      node = parser_walk_tree (parser, node, pt_mark_gby_order_free_pre, NULL, NULL, NULL);
+    }
 
   /* During the above parser_walk_tree the request to get a driver may cause a deadlock. We give up the following steps
    * and propagate the error messages */
@@ -30105,7 +30381,8 @@ pt_set_qprior_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
   else if (node->node_type == PT_SELECT || node->node_type == PT_UNION || node->node_type == PT_DIFFERENCE
 	   || node->node_type == PT_INTERSECTION)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
