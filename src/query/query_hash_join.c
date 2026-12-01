@@ -824,6 +824,34 @@ hjoin_null_pad_val_list (VAL_LIST * val_list)
  * ============================================================================
  */
 
+/*
+ * hjoin_chain_defers_rows () - can a row of this scan that no row came back for still be joined later
+ *   return: true when a hash probe stage after the scan has a spilled build: a row of a spilled partition is
+ *	     written out and joined after the first scan ends
+ *
+ * Note: a scan that locks its rows for an update or a delete unlocks the rows that did not join. A row written
+ *	 out has not failed the join yet, so its lock must stay.
+ *	 shortcut: a row that did fail the join in memory keeps its lock too while a later build is spilled;
+ *	 remember the rows written out if those extra locks matter.
+ */
+bool
+hjoin_chain_defers_rows (const XASL_NODE * xasl)
+{
+  for (const XASL_NODE * x = xasl->scan_ptr; x != NULL; x = x->scan_ptr)
+    {
+      if (x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
+	{
+	  const HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list).probe_state;
+
+	  if (ps != NULL && ps->build_state != NULL && ps->build_state->spilled)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
 bool
 hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl)
 {

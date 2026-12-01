@@ -15254,7 +15254,7 @@ memoize_lookup:
 	    }
 	}			/* if (qualified) */
 
-      if (xasl->curr_spec->s_id.mvcc_select_lock_needed && !qualified)
+      if (xasl->curr_spec->s_id.mvcc_select_lock_needed && !qualified && !hjoin_chain_defers_rows (xasl))
 	{
 	  /* did not pass the evaluation - unlock object from scan_next_index_lookup_heap(), scan_next_heap_scan() */
 	  QEXEC_UNLOCK_UNQUALIFIED_OID (thread_p, xasl);
@@ -19153,7 +19153,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 		}
 	    }
 
-	  if (xasl->curr_spec->s_id.mvcc_select_lock_needed && !qualified)
+	  if (xasl->curr_spec->s_id.mvcc_select_lock_needed && !qualified && !hjoin_chain_defers_rows (xasl))
 	    {
 	      /* did not pass the evaluation - unlock object from scan_next_index_lookup_heap(), scan_next_heap_scan() */
 	      QEXEC_UNLOCK_UNQUALIFIED_OID (thread_p, xasl);
