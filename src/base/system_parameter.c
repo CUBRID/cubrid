@@ -960,13 +960,13 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
     } \
   while (0)
 
-/*
- * Macros to access bit fields
- */
 /* the largest integer list: the parameter parser (sysprm_generate_new_value) keeps the count and the values in an
  * array of PRM_MAX_INT_LIST_COUNT + 1 integers */
 #define PRM_MAX_INT_LIST_COUNT 1023
 
+/*
+ * Macros to access bit fields
+ */
 #define PRM_USER_CAN_CHANGE(x)     ((x)->static_flag & PRM_USER_CHANGE)
 #define PRM_IS_FOR_CLIENT(x)       ((x)->static_flag & PRM_FOR_CLIENT)
 #define PRM_IS_FOR_SERVER(x)       ((x)->static_flag & PRM_FOR_SERVER)
@@ -9144,7 +9144,7 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
  * NOTE: prm_check_range converts a value from the user unit and compares the result with the limits, so the limits
  *       are in the stored unit and this function compares the value with them directly. The rounding of the float
  *       limits of a parameter with a different unit is the same as in prm_check_range, so a value the client accepts
- *       is accepted here too. Types without limits (bool, string, integer list) are not checked, as on the client.
+ *       is accepted here too. Types without limits (bool, string, integer list) have no range to check.
  */
 static SYSPRM_ERR
 prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
@@ -9205,8 +9205,10 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
  * assignments (in)  : list of changes unpacked from the request
  * need_dba (out)    : true if a change is for a parameter only a DBA group member may change
  *
- * NOTE: The client checks the same rules before it sends the request (sysprm_validate_change_parameters and
- *       db_set_system_parameters), but the server cannot trust the request. The checks are:
+ * NOTE: The client checks these rules and more before it sends the request (sysprm_validate_change_parameters and
+ *       db_set_system_parameters), but the server cannot trust the request. The server checks again what it reads
+ *       or what could harm it; checks of the client for values the server keeps for the session but does not use
+ *       (for example optimization_level or the names of the intl_* languages) are not repeated. The checks are:
  *       - the parameter can be changed on-line (PRM_USER_CHANGE, or PRM_TEST_CHANGE in test mode);
  *       - the value is within the limits of the parameter, and a float value is finite;
  *       - the time zone string is a valid region, because applying it reads the string;
