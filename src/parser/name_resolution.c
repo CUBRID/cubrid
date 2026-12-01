@@ -3739,10 +3739,12 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
 	    if (sp_mop == NULL)
 	      {
-		/* not a routine: report the error of binding the path */
+		/* not a routine: report the error of binding the path. Keep the node, from which the statement in the
+		 * error message is printed. */
 		if (pt_has_error (parser))
 		  {
-		    return NULL;
+		    *continue_walk = PT_STOP_WALK;
+		    return node;
 		  }
 	      }
 	    else
