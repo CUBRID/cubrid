@@ -4300,6 +4300,17 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
       out->k_value = expr_raw_pos_value (k, vd);
       return out->k_value != NULL;
     }
+  if (k->type == TYPE_CONSTANT && k->xasl != NULL && k->xasl->precomp_owner_regu != NULL
+      && k->xasl->status == XASL_SUCCESS && k->value.dbvalptr != NULL)
+    {
+      /* CBRD-28429: an uncorrelated scalar subquery, run once before the scan opened
+       * (qexec_execute_mainblock_internal () precomputes the aptr_list subqueries that own precomp_owner_regu): one
+       * value for the scan, which the row path reads as it is (fetch_peek_dbval () does not run the subquery again).
+       * The page reads it through the pointer, as a host variable's.  Checked here as a literal is; a later open's
+       * value (a block run again) is checked when it is loaded (eb_load_leaf_constants ()) */
+      out->k_value = k->value.dbvalptr;
+      return !DB_IS_NULL (out->k_value) && DB_VALUE_DOMAIN_TYPE (out->k_value) == out->fast_type;
+    }
   return false;
 }
 

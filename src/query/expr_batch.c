@@ -4131,8 +4131,13 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    }
 	  continue;
 	}
-      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583) */
-      assert (DB_VALUE_DOMAIN_TYPE (k) == leaf->k_type);
+      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583), and a precomputed
+       * subquery's value was of it when the plan was built (expr_scan_pred_node_raw_info ()); a value of another
+       * type on a later open goes to the row path, which compares it as it is */
+      if (DB_VALUE_DOMAIN_TYPE (k) != leaf->k_type)
+	{
+	  return eb_fallback (plan, "a filter constant of another type");
+	}
       /* the types eb_add_raw_leaf () admits a scalar leaf for; eb_etype_of () is wider (the aggregates) */
       switch (leaf->k_type)
 	{
