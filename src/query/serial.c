@@ -187,8 +187,8 @@ static LF_ENTRY_DESCRIPTOR serial_Cache_entry_descriptor = {
 BTID serial_Cached_btid = BTID_INITIALIZER;
 #endif /* SERVER_MODE */
 
-/* _db_serial attribute layout; loaded from the catalog once at boot (serial_initialize_cache_pool)
- * and read-only afterwards, so value-generation paths read it without any lock. */
+/* _db_serial attribute layout; loaded from the catalog once at boot, or by upgradedb after its scripts
+ * (serial_initialize_cache_pool), and read-only afterwards, so value-generation paths read it without any lock. */
 ATTR_ID serial_Attrs_id[SERIAL_ATTR_MAX_INDEX];
 int serial_Num_attrs = -1;
 
@@ -1935,8 +1935,9 @@ serial_get_nth_value_internal (DB_VALUE * inc_val, DB_VALUE * cur_val, DB_VALUE 
 /*
  * serial_initialize_cache_pool () -
  *   return: NO_ERROR, or ER_status
- *   load_attr_info(in): load the _db_serial attribute layout now. Pass false only when restarting
- *                       from a backup, which has no client workspace.
+ *   load_attr_info(in): load the _db_serial attribute layout now. Pass false when restarting from a backup,
+ *                       which has no client workspace, and at the boot of upgradedb, which calls it again
+ *                       after its scripts.
  */
 int
 serial_initialize_cache_pool (THREAD_ENTRY * thread_p, bool load_attr_info)

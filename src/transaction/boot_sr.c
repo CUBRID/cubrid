@@ -2690,8 +2690,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     }
 
   /* Skip the eager _db_serial attribute-info load when restarting from a backup (restoredb,
-   * restoreslave): no client workspace yet. */
-  error_code = serial_initialize_cache_pool (thread_p, !from_backup);
+   * restoreslave): no client workspace yet. upgradedb loads it after its scripts instead. */
+  error_code = serial_initialize_cache_pool (thread_p, !from_backup && !skip_to_check_ct_classes_for_rebuild);
   if (error_code != NO_ERROR)
     {
       goto error;
