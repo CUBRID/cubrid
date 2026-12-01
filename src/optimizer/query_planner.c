@@ -469,7 +469,6 @@ static QO_PLAN *qo_plan_top_scan (QO_PLAN * plan);
 static double qo_limit_rows (QO_ENV * env);
 static void qo_price_limit_guess (QO_ENV * env);
 static double qo_orderby_limit_fraction (QO_ENV * env);
-static bool qo_term_sel_has_stats (QO_TERM * term);
 static QO_NODE *qo_term_join_node (QO_ENV * env, QO_TERM * term);
 static bool qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor);
 static bool qo_scan_has_join_term (QO_PLAN * plan);
@@ -6641,9 +6640,7 @@ qo_plan_priced_limit_guess (QO_PLAN * plan)
  *
  *	 CBRD-28454. The inner of a semi, anti or left outer join does not multiply the rows: an outer row is kept
  *	 when it has a match (semi), when it has none (anti), or once at least (left outer), by the m rows of the
- *	 inner that match it, as the join infos compute them (qo_orderby_limit_join_factor ()). A term whose
- *	 selectivity no statistics back (qo_term_sel_has_stats ()), like a function of a column, does not lower the
- *	 rows: its default selectivity would charge the scan for a filter it most likely does not have.
+ *	 inner that match it, as the join infos compute them (qo_orderby_limit_join_factor ()).
  */
 static double
 qo_orderby_limit_fraction (QO_ENV * env)
@@ -6682,27 +6679,13 @@ qo_orderby_limit_fraction (QO_ENV * env)
   for (i = 0; i < env->Nterms; i++)
     {
       term = QO_ENV_TERM (env, i);
-      if (QO_TERM_CLASS (term) != QO_TC_TOTALLY_AFTER_JOIN && qo_term_join_node (env, term) == NULL
-	  && qo_term_sel_has_stats (term))
+      if (QO_TERM_CLASS (term) != QO_TC_TOTALLY_AFTER_JOIN && qo_term_join_node (env, term) == NULL)
 	{
 	  rows *= QO_TERM_SELECTIVITY (term);
 	}
     }
 
   return MIN (1.0, limit / MAX (1.0, rows));
-}
-
-/*
- * qo_term_sel_has_stats () - is the selectivity of a term backed by statistics
- *   return: true for a join term, a term on an index key or a term priced by a histogram; false for a term priced by
- *	     a default selectivity, like a function of a column
- *   term(in):
- */
-static bool
-qo_term_sel_has_stats (QO_TERM * term)
-{
-  return QO_IS_EDGE_TERM (term) || QO_TERM_CAN_USE_INDEX (term) > 0
-    || QO_TERM_IS_FLAGED (term, QO_TERM_SEL_FROM_HISTOGRAM);
 }
 
 /*
