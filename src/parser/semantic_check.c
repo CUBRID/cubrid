@@ -19784,6 +19784,7 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       SEMAN_COMPATIBLE_INFO *cinfo = NULL;
       int cinfo_cnt = 0;
       bool keep_distinct, as_derived;
+      bool types_united = false;
 
       /* An empty operand that takes the place of a set operation that stays a query returns no row but the columns
        * of the statement, so they take the set operation's types, as they do when no operand is folded away
@@ -19797,8 +19798,22 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
 	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
 	{
-	  /* a column the set operation cannot unite leaves its error and may still return the node */
-	  (void) pt_check_union_compatibility (parser, union_node);
+	  /* The types are tried on a copy first: a column the set operation cannot unite leaves its error there, which
+	   * is reset with the copy, and the node folds as before with its own types. pt_check_union_compatibility ()
+	   * casts the first operand before it gets to the second, so it is not tried on the node itself; there, after
+	   * the copy united, an error is a failure of its own (an allocation), which stays and fails the statement. */
+	  PT_NODE *probe = parser_copy_tree (parser, union_node);
+
+	  if (probe == NULL)
+	    {
+	      if (!pt_has_error (parser))
+		{
+		  PT_INTERNAL_ERROR (parser, "copy tree");
+		}
+	      return NULL;
+	    }
+	  (void) pt_check_union_compatibility (parser, probe);
+	  parser_free_tree (parser, probe);
 	  if (pt_has_error (parser))
 	    {
 	      /* pt_reset_error () also resets oid_included, which the statement keeps */
@@ -19806,6 +19821,15 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 
 	      pt_reset_error (parser);
 	      parser->oid_included = oid_included;
+	    }
+	  else
+	    {
+	      (void) pt_check_union_compatibility (parser, union_node);
+	      if (pt_has_error (parser))
+		{
+		  return NULL;
+		}
+	      types_united = true;
 	    }
 	}
 
@@ -19826,6 +19850,16 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
        * but not their domains: taken for the titles before the names are resolved, it is untyped (pt_get_titles ()),
        * and taken later, it carries the domains of the other operand (pt_get_select_list ()). */
       empty_list = (PT_IS_QUERY_NODE_TYPE (empty->node_type) ? pt_get_select_list (parser, empty) : NULL);
+
+      /* The empty operand that took the types of the set operation above takes its collations as well, which a set
+       * operation that is not folded compares and returns its columns in (pt_semantic_check_local ()), so that its
+       * columns are those of the statement with its conditions true. They are applied below with the ones that
+       * keep_distinct infers for an operand with rows, which this one is not. */
+      if (types_united && PT_IS_QUERY_NODE_TYPE (active->node_type)
+	  && !pt_fold_union_collation (parser, active, empty_list, &cinfo, &cinfo_cnt) && pt_has_error (parser))
+	{
+	  return NULL;
+	}
 
       /* A set operation without ALL returns each row once, and the empty operand took none away: the node takes over
        * that duplicate elimination (R UNION {} = R EXCEPT {} = DISTINCT R) as a SELECT DISTINCT from a derived table
