@@ -16214,22 +16214,22 @@ reserved_func
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
-	| CFILE_TO_CHAR
-		{ push_msg(MSGCAT_SYNTAX_INVALID_CFILE_TO_CHAR); }
-	  '(' expression_ opt_using_charset ')'
-		{ pop_msg(); }
-		{{
-			PT_NODE *node = parser_make_expression (this_parser, PT_CFILE_TO_CHAR, $4, $5, NULL);
-			PICE (node);
-			$$ = node;
-			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
-		}}
 	| CLOB_TO_CHAR
 		{ push_msg(MSGCAT_SYNTAX_INVALID_CLOB_TO_CHAR); }
 	  '(' expression_ opt_using_charset ')'
 		{ pop_msg(); }
 		{{
 			PT_NODE *node = parser_make_expression (this_parser, PT_CLOB_TO_CHAR, $4, $5, NULL);
+			PICE (node);
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| CFILE_TO_CHAR
+		{ push_msg(MSGCAT_SYNTAX_INVALID_CFILE_TO_CHAR); }
+	  '(' expression_ opt_using_charset ')'
+		{ pop_msg(); }
+		{{
+			PT_NODE *node = parser_make_expression (this_parser, PT_CFILE_TO_CHAR, $4, $5, NULL);
 			PICE (node);
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -19548,7 +19548,6 @@ primitive_type
 		}}
 	| BLOB_
 		{{
-
 			/* BLOB: precision is the literal cap (DB_MAX_LOB_PRECISION bits); a stored value goes up to
 			 * DB_MAX_INTERNAL_LOB_LENGTH through BLOB_FROM_FILE/BFILE_TO_BLOB or a driver stream.
 			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
@@ -19562,11 +19561,9 @@ primitive_type
 			  }
 			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_BLOB), dt);
 			$$ = ctn;
-
 		}}
 	| CLOB_
 		{{
-
 			/* CLOB: precision is the literal cap (DB_MAX_LOB_PRECISION bytes); a stored value goes up to
 			 * DB_MAX_INTERNAL_LOB_LENGTH through CLOB_FROM_FILE/CFILE_TO_CLOB or a driver stream.
 			 * codeset / collation slots are not used — mirrors BFILE/CFILE.
@@ -19580,7 +19577,6 @@ primitive_type
 			  }
 			SET_CONTAINER_2 (ctn, FROM_NUMBER (PT_TYPE_CLOB), dt);
 			$$ = ctn;
-
 		}}
 	| class_name opt_identity
 		{{
@@ -20919,11 +20915,11 @@ identifier
 	| CALLER                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CACHE                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CAPACITY               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
-	| CFILE_TO_CHAR          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CHARACTER_SET_         {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CHARSET                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CHR                    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CLOB_TO_CHAR           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| CFILE_TO_CHAR          {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| CLOSE                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COLLATION              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| COLUMNS                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
