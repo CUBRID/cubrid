@@ -7888,16 +7888,17 @@ exit:
 }
 
 /*
- * qdata_get_last_analyzed () - when and how the statistics of a class were last collected
+ * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
  *   return: NO_ERROR, or error code
  *   thread_p(in)    : thread context
  *   class_value(in) : the class object
- *   result_p(out)   : DATETIME for T_LAST_ANALYZED, INTEGER for T_ANALYZED_STRATEGY (0 sampling, 1 full scan);
- *                     NULL when catalog_get_class_info_nowait () has no value or the class was never analyzed
+ *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
+ *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
+ *                     class was never analyzed
  *   op(in)          : which of the two to return
  */
 int
-qdata_get_last_analyzed (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
+qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
 {
   OID class_oid;
   CLS_INFO *cls_info_p = NULL;
@@ -7925,14 +7926,14 @@ qdata_get_last_analyzed (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VAL
   /* UNKNOWN: a record written before the strategy field; neither value is shown without the other */
   if (cls_info_p->ci_time_stamp != 0 && cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
     {
-      if (op == T_LAST_ANALYZED)
+      if (op == T_CLASS_LAST_ANALYZED_BY_OID)
 	{
 	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
 	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
 	}
       else
 	{
-	  assert (op == T_ANALYZED_STRATEGY);
+	  assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
 	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
 	}
     }

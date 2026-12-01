@@ -42,7 +42,7 @@ sm_define_view_class_spec (void)
 	  "CASE [c].[class_type] WHEN 0 THEN 'CLASS' WHEN 1 THEN 'VCLASS' ELSE 'UNKNOWN' END AS [class_type], "
 	  "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END AS [is_system_class], "
 	  "CASE [c].[tde_algorithm] WHEN 0 THEN 'NONE' WHEN 1 THEN 'AES' WHEN 2 THEN 'ARIA' END AS [tde_algorithm], "
-	  "CASE analyzed_strategy ([c].[class_of]) "
+	  "CASE class_stats_strategy_by_oid ([c].[class_of]) "
             "WHEN 0 THEN 'SAMPLING' "
             "WHEN 1 THEN 'FULLSCAN' "
             "ELSE NULL "
@@ -58,7 +58,7 @@ sm_define_view_class_spec (void)
 	  "[c].[comment] AS [comment], "
           "[c].[created_time] AS [created_time], "
           "[c].[updated_time] AS [updated_time], "
-          "last_analyzed ([c].[class_of]) AS [checked_time] "
+          "class_last_analyzed_by_oid ([c].[class_of]) AS [checked_time] "
 	"FROM "
 	  /* CT_CLASS_NAME */
 	  "[%s] AS [c], "

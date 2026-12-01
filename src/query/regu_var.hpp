@@ -437,8 +437,8 @@ fetch_opcode_caches (OPERATOR_TYPE opcode)
     case T_QPRIOR:
     case T_CONNECT_BY_ROOT:
     case T_SYS_CONNECT_BY_PATH:
-    case T_LAST_ANALYZED:
-    case T_ANALYZED_STRATEGY:
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+    case T_CLASS_STATS_STRATEGY_BY_OID:
       return false;
     default:
       return true;

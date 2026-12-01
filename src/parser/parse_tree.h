@@ -1620,8 +1620,8 @@ typedef enum
   PT_SCHEMA_DEF,
   PT_CONV_TZ,
   PT_COLLECTION_TO_STRING,
-  PT_LAST_ANALYZED,
-  PT_ANALYZED_STRATEGY,
+  PT_CLASS_LAST_ANALYZED_BY_OID,
+  PT_CLASS_STATS_STRATEGY_BY_OID,
 
   /* This is the last entry. Please add a new one before it. */
   PT_LAST_OPCODE
