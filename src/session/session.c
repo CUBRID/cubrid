@@ -1255,7 +1255,13 @@ session_add_variable (SESSION_STATE * state_p, const DB_VALUE * name, DB_VALUE *
 	  free_and_init (state_p->plan_string);
 	}
 
-      state_p->plan_string = strdup (db_get_string (value));
+      /* SET @trace_plan = NULL or a value that is not a string leaves no plan */
+      if (value != NULL && !DB_IS_NULL (value) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value))
+	  && db_get_string (value) != NULL)
+	{
+	  /* if strdup () fails, there is no plan as well */
+	  state_p->plan_string = strdup (db_get_string (value));
+	}
     }
 
   current = state_p->session_variables;
