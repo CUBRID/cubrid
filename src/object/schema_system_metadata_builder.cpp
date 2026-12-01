@@ -347,9 +347,16 @@ namespace cubschema
     for (size_t i = 0; i < defs.size (); i++)
       {
 	/* find the existing vclass so that it is redefined in place and its OID stays the same */
-	class_mops[i] = db_find_class ((owner_prefix + defs[i].name).c_str ());
+	const std::string name = owner_prefix + defs[i].name;
+	class_mops[i] = db_find_class (name.c_str ());
 	if (class_mops[i] != nullptr)
 	  {
+	    if (!db_is_vclass (class_mops[i]))
+	      {
+		error_code = ER_SM_NOT_A_VIRTUAL_CLASS;
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, name.c_str ());
+		return error_code;
+	      }
 	    continue;
 	  }
 	if (er_errid () != ER_LC_UNKNOWN_CLASSNAME)
