@@ -586,7 +586,6 @@ set(XASL_SOURCES
   ${XASL_DIR}/access_json_table.cpp
   ${XASL_DIR}/xasl_analytic.cpp
   ${XASL_DIR}/xasl_predicate.cpp
-  ${XASL_DIR}/xasl_spawner.cpp
   ${XASL_DIR}/xasl_stream.cpp
   ${XASL_DIR}/xasl_unpack_info.cpp
   ${XASL_DIR}/xasl_iteration.cpp
@@ -599,7 +598,6 @@ set(XASL_HEADERS
   ${XASL_DIR}/xasl_analytic.hpp
   ${XASL_DIR}/xasl_unpack_info.hpp
   ${XASL_DIR}/xasl_predicate.hpp
-  ${XASL_DIR}/xasl_spawner.hpp
   ${XASL_DIR}/xasl_stream.hpp
   ${XASL_DIR}/xasl_iteration.hpp
   )

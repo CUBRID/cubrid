@@ -5170,7 +5170,7 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 }
 
 /* The runtime filter's lookup over the selection: a NULL key, or one no build row has, drops the row, as the row
- * path's hjoin_rtf_pass () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
+ * path's hjoin_rtf_list_pass_row () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
  * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
  * whole selection went through: a chunk the row path re-runs is counted there. */
 static inline unsigned int
@@ -7176,8 +7176,8 @@ expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan)
     }
 }
 
-/* The runtime filter of the open that reuses the plan.  hjoin_rtf_build () makes the filter once per run of its
- * join and hjoin_rtf_release () frees it once the target's scans are closed, so a plan built under one run of the
+/* The runtime filter of the open that reuses the plan.  A hash build makes the filter once per run of its
+ * join and hjoin_chain_release_rtfs () frees it once the target's scans are closed, so a plan built under one run of the
  * join may be opened again under the next (the join inside a correlated subquery) with another filter, or none.
  * rtf_contains marks a plan built with the filter's term (eb_build_rtf_leaf () alone sets it): a plan built with
  * the term takes a filter whose keys compare as its key column does (both DATE, or both integers) and declines

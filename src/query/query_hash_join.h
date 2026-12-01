@@ -41,11 +41,6 @@ struct xasl_state;
 
 #define HJOIN_DEFAULT_NUM_PARTS		16
 #define HJOIN_MAX_NUM_PARTS		64
-/* partitions of a build: the default, or the most when a small resident budget meets a large input, so that each
- * spilled partition fits one Phase 2 pass. The planner's spill ratio reads the same rule. */
-#define HJOIN_NUM_PARTS_FOR(mem_limit, input_pages) \
-  (((mem_limit) > 0 && (mem_limit) <= 16ULL * 1024ULL * 1024ULL && (input_pages) >= 16384) \
-   ? HJOIN_MAX_NUM_PARTS : HJOIN_DEFAULT_NUM_PARTS)
 #define HJOIN_RADIX_BITS		6
 #define HJOIN_RADIX_SLICES		(1 << HJOIN_RADIX_BITS)	/* 64 disjoint radix slices */
 
@@ -147,24 +142,37 @@ struct hashbuild_stats
   bool rtf_applied;
 };
 
+/* a count of each worker: the smallest and the largest */
+typedef struct hjoin_stat_range HJOIN_STAT_RANGE;
+struct hjoin_stat_range
+{
+  UINT64 min;
+  UINT64 max;
+};
+
 typedef struct hashprobe_stats HASHPROBE_STATS;
 struct hashprobe_stats
 {
-  TSCTIMEVAL elapsed_time;
-  UINT64 fetches;
-  UINT64 ioreads;
+  /* the rows looked up as they arrived: time is the stage's own, without the scans after it */
+  UINT64 time_usec;
   UINT64 probe_rows;
+  UINT64 key_rows;
   UINT64 matched_rows;
-  UINT64 spilled_probe_rows;
-  UINT64 phase2_probe_rows;
-  UINT64 phase2_chunks;
-  UINT64 exch_serial_rows;
-  UINT64 exch_queued_rows;
-  UINT64 exch_buffers;
-  UINT64 exch_oversize_rows;
-  UINT32 num_parallel_threads;
+
+  /* the workers that took the rows from the exchange queue */
   UINT32 exch_workers;
+  HJOIN_STAT_RANGE exch_time_usec;
+  HJOIN_STAT_RANGE exch_probe_rows;
+  HJOIN_STAT_RANGE exch_matched_rows;
+
+  /* the rows of spilled partitions, read back and joined after the first scan ended */
+  UINT64 spilled_probe_rows;
   UINT32 p2_workers;
+  HJOIN_STAT_RANGE p2_time_usec;	/* min == max when no worker ran */
+  UINT64 p2_fetches;
+  UINT64 p2_ioreads;
+  UINT64 p2_probe_rows;
+  UINT64 p2_matched_rows;
 };
 
 /* Opaque runtime state structs owned by HASHBUILD_PROC and TARGET_HASH_PROBE */

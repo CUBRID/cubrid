@@ -3941,7 +3941,7 @@ error:
 }
 
 /*
- * stx_build_hashjoin_proc () -
+ * stx_build_hashbuild_proc () -
  *   return: The buffer pointer after the unpacked XASL node.
  *   thread_p(in): The current thread entry.
  *   ptr(in): The buffer pointer where the XASL node is packed.

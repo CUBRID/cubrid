@@ -3916,7 +3916,7 @@ xts_process_mergelist_proc (char *ptr, const MERGELIST_PROC_NODE * merge_list_in
 }
 
 /*
- * xts_process_hashjoin_proc () -
+ * xts_process_hashbuild_proc () -
  *   return: The buffer pointer after the packed XASL node.
  *   ptr(in): The buffer pointer where the XASL node should be packed.
  *   node_p(in): The pointer to the XASL node that should be packed.
@@ -7023,7 +7023,7 @@ xts_sizeof_mergelist_proc (const MERGELIST_PROC_NODE * merge_list_info)
 }
 
 /*
- * xts_sizeof_hashjoin_proc () -
+ * xts_sizeof_hashbuild_proc () -
  *   return: The size required for the XASL node to be packed.
  *   node_p(in): The pointer to the XASL node that should be packed.
  */

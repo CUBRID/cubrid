@@ -36044,8 +36044,8 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
   SQ_KEY *key;
   int i, j, n = 0;
 
-  /* shortcut: a listfile context points names at other slots; an NL inner is generated outside one
-   * (make_hashjoin_proc () restores the symbols), handle it if an inner is ever generated inside one */
+  /* shortcut: a listfile context points names at other slots; an NL inner is generated outside one,
+   * handle it if an inner is ever generated inside one */
   if (symbols == NULL || symbols->current_listfile != NULL)
     {
       return NULL;

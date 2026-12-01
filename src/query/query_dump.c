@@ -24,6 +24,7 @@
 
 #include "config.h"
 #include <stdio.h>
+#include <vector>
 
 #include "json_builder.h"
 #include "query_dump.h"
@@ -3259,6 +3260,36 @@ qdump_print_xasl (xasl_node * xasl_p)
  */
 
 #if defined (SERVER_MODE)
+/* a hash build and the scan that probes it show one number in a trace: the builds of the dump under way, in the
+ * order they were first printed (as a build or through its probe scan) */
+/* *INDENT-OFF* */
+static thread_local std::vector<const xasl_node *> qdump_Stats_hash_builds;
+/* *INDENT-ON* */
+
+/*
+ * qdump_begin_stats () - start the numbering of one trace dump
+ */
+void
+qdump_begin_stats (void)
+{
+  qdump_Stats_hash_builds.clear ();
+}
+
+static int
+qdump_hash_build_number (const xasl_node * build_xasl)
+{
+  size_t i;
+
+  for (i = 0; i < qdump_Stats_hash_builds.size (); i++)
+    {
+      if (qdump_Stats_hash_builds[i] == build_xasl)
+	{
+	  return (int) i + 1;
+	}
+    }
+  qdump_Stats_hash_builds.push_back (build_xasl);
+  return (int) i + 1;
+}
 
 /*
  * qdump_xasl_type_string () -
@@ -3527,29 +3558,47 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
       else if (type == TARGET_HASH_PROBE)
 	{
 	  const HASHPROBE_STATS *st = &ACCESS_SPEC_HASH_PROBE_SPEC (spec).stats;
+	  trace_json_t *part;
+
 	  trace_json_object_set_new (scan, "access", trace_json_string ("hash_probe"));
-	  trace_json_object_set_new (scan, "probe_rows", trace_json_integer (st->probe_rows));
-	  trace_json_object_set_new (scan, "matched_rows", trace_json_integer (st->matched_rows));
-	  if (st->spilled_probe_rows > 0 || st->phase2_probe_rows > 0)
-	    {
-	      trace_json_object_set_new (scan, "spilled_probe_rows", trace_json_integer (st->spilled_probe_rows));
-	      trace_json_object_set_new (scan, "phase2_probe_rows", trace_json_integer (st->phase2_probe_rows));
-	      trace_json_object_set_new (scan, "phase2_chunks", trace_json_integer (st->phase2_chunks));
-	      if (st->p2_workers > 0)
-		{
-		  trace_json_object_set_new (scan, "p2_workers", trace_json_integer (st->p2_workers));
-		}
-	    }
+	  trace_json_object_set_new (scan, "hash_build",
+				     trace_json_integer (qdump_hash_build_number
+							 (ACCESS_SPEC_HASH_PROBE_SPEC (spec).build_xasl)));
+	  trace_json_object_set_new (scan, "time", trace_json_integer (st->time_usec / 1000));
+	  trace_json_object_set_new (scan, "readrows", trace_json_integer (st->probe_rows));
+	  trace_json_object_set_new (scan, "readkeys", trace_json_integer (st->key_rows));
+	  trace_json_object_set_new (scan, "rows", trace_json_integer (st->matched_rows));
 	  if (st->exch_workers > 0)
 	    {
-	      trace_json_object_set_new (scan, "exch_workers", trace_json_integer (st->exch_workers));
-	      trace_json_object_set_new (scan, "exch_serial_rows", trace_json_integer (st->exch_serial_rows));
-	      trace_json_object_set_new (scan, "exch_queued_rows", trace_json_integer (st->exch_queued_rows));
-	      trace_json_object_set_new (scan, "exch_buffers", trace_json_integer (st->exch_buffers));
-	      if (st->exch_oversize_rows > 0)
+	      part = trace_json_object ();
+	      trace_json_object_set_new (part, "parallel_workers", trace_json_integer (st->exch_workers));
+	      trace_json_object_set_new (part, "time_min", trace_json_integer (st->exch_time_usec.min / 1000));
+	      trace_json_object_set_new (part, "time_max", trace_json_integer (st->exch_time_usec.max / 1000));
+	      trace_json_object_set_new (part, "readrows_min", trace_json_integer (st->exch_probe_rows.min));
+	      trace_json_object_set_new (part, "readrows_max", trace_json_integer (st->exch_probe_rows.max));
+	      trace_json_object_set_new (part, "rows_min", trace_json_integer (st->exch_matched_rows.min));
+	      trace_json_object_set_new (part, "rows_max", trace_json_integer (st->exch_matched_rows.max));
+	      trace_json_object_set_new (part, "input", trace_json_string ("exchange queue"));
+	      trace_json_object_set_new (scan, "parallel", part);
+	    }
+	  if (st->spilled_probe_rows > 0 || st->p2_probe_rows > 0)
+	    {
+	      part = trace_json_object ();
+	      if (st->p2_workers > 0)
 		{
-		  trace_json_object_set_new (scan, "exch_oversize_rows", trace_json_integer (st->exch_oversize_rows));
+		  trace_json_object_set_new (part, "parallel_workers", trace_json_integer (st->p2_workers));
+		  trace_json_object_set_new (part, "time_min", trace_json_integer (st->p2_time_usec.min / 1000));
+		  trace_json_object_set_new (part, "time_max", trace_json_integer (st->p2_time_usec.max / 1000));
 		}
+	      else
+		{
+		  trace_json_object_set_new (part, "time", trace_json_integer (st->p2_time_usec.max / 1000));
+		}
+	      trace_json_object_set_new (part, "fetch", trace_json_integer (st->p2_fetches));
+	      trace_json_object_set_new (part, "ioread", trace_json_integer (st->p2_ioreads));
+	      trace_json_object_set_new (part, "readrows", trace_json_integer (st->p2_probe_rows));
+	      trace_json_object_set_new (part, "rows", trace_json_integer (st->p2_matched_rows));
+	      trace_json_object_set_new (scan, "spill", part);
 	    }
 	}
 
@@ -3764,25 +3813,33 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 	trace_json_object_set_new (proc, "fetch_time", trace_json_integer (xasl_p->xasl_stats.fetch_time));
 	trace_json_object_set_new (proc, "ioread", trace_json_integer (xasl_p->xasl_stats.ioreads));
 	trace_json_object_set_new (proc, "rows", trace_json_integer (st->build_rows));
-	trace_json_object_set_new (proc, "resident_bytes", trace_json_integer (st->resident_bytes));
-	if (st->spilled_rows > 0 || st->spilled_parts > 0)
-	  {
-	    trace_json_object_set_new (proc, "spilled_rows", trace_json_integer (st->spilled_rows));
-	    trace_json_object_set_new (proc, "spilled_parts", trace_json_integer (st->spilled_parts));
-	  }
+	trace_json_object_set_new (proc, "method",
+				   trace_json_string ((st->spilled_rows > 0 || st->spilled_parts > 0)
+						      ? "hybrid" : "memory"));
+	trace_json_object_set_new (proc, "number", trace_json_integer (qdump_hash_build_number (xasl_p)));
 	if (st->num_parallel_threads > 1)
 	  {
-	    trace_json_object_set_new (proc, "parallel_threads", trace_json_integer (st->num_parallel_threads));
+	    trace_json_object_set_new (proc, "parallel_workers", trace_json_integer (st->num_parallel_threads));
 	  }
-	if (st->rtf_applied)
+	if (st->rtf_keys >= 0)
 	  {
-	    trace_json_object_set_new (proc, "rtf_keys", trace_json_integer (st->rtf_keys));
-	    trace_json_object_set_new (proc, "rtf_rows", trace_json_integer (st->rtf_rows));
-	    trace_json_object_set_new (proc, "rtf_dropped", trace_json_integer (st->rtf_dropped));
-	    if (st->rtf_off > 0)
+	    trace_json_t *rtf = trace_json_object ();
+
+	    trace_json_object_set_new (rtf, "keys", trace_json_integer (st->rtf_keys));
+	    if (st->rtf_applied)
 	      {
-		trace_json_object_set_new (proc, "rtf_off_at", trace_json_integer (st->rtf_off));
+		trace_json_object_set_new (rtf, "rows", trace_json_integer (st->rtf_rows));
+		trace_json_object_set_new (rtf, "dropped", trace_json_integer (st->rtf_dropped));
+		if (st->rtf_off > 0)
+		  {
+		    trace_json_object_set_new (rtf, "off_after_rows", trace_json_integer (st->rtf_off));
+		  }
 	      }
+	    else
+	      {
+		trace_json_object_set_new (rtf, "applied", trace_json_false ());
+	      }
+	    trace_json_object_set_new (proc, "RUNTIME FILTER", rtf);
 	  }
       }
       break;
@@ -4303,29 +4360,39 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
       else if (type == TARGET_HASH_PROBE)
 	{
 	  const HASHPROBE_STATS *st = &ACCESS_SPEC_HASH_PROBE_SPEC (spec).stats;
-	  fprintf (fp, "(hash_probe rows: %llu, matched: %llu", (unsigned long long) st->probe_rows,
-		   (unsigned long long) st->matched_rows);
-	  if (st->spilled_probe_rows > 0 || st->phase2_probe_rows > 0)
-	    {
-	      fprintf (fp, ", spilled: %llu, p2_rows: %llu, p2_chunks: %llu",
-		       (unsigned long long) st->spilled_probe_rows, (unsigned long long) st->phase2_probe_rows,
-		       (unsigned long long) st->phase2_chunks);
-	      if (st->p2_workers > 0)
-		{
-		  fprintf (fp, ", p2_workers: %u", st->p2_workers);
-		}
-	    }
+
+	  /* the rows looked up as they arrived; then, each on a line of its own, the workers that took them from
+	   * the exchange queue and the rows of spilled partitions that were joined after the first scan ended */
+	  fprintf (fp, "(hash_probe: #%d), (time: %llu, readrows: %llu, readkeys: %llu, rows: %llu)",
+		   qdump_hash_build_number (ACCESS_SPEC_HASH_PROBE_SPEC (spec).build_xasl),
+		   (unsigned long long) (st->time_usec / 1000), (unsigned long long) st->probe_rows,
+		   (unsigned long long) st->key_rows, (unsigned long long) st->matched_rows);
 	  if (st->exch_workers > 0)
 	    {
-	      fprintf (fp, ", exch_workers: %u, exch_serial: %llu, exch_queued: %llu, exch_bufs: %llu",
-		       st->exch_workers, (unsigned long long) st->exch_serial_rows,
-		       (unsigned long long) st->exch_queued_rows, (unsigned long long) st->exch_buffers);
-	      if (st->exch_oversize_rows > 0)
-		{
-		  fprintf (fp, ", exch_oversize: %llu", (unsigned long long) st->exch_oversize_rows);
-		}
+	      fprintf (fp, "\n%*c(parallel workers: %u, time: %llu..%llu, readrows: %llu..%llu, rows: %llu..%llu, "
+		       "input: exchange queue)", multi_spec_indent, ' ', st->exch_workers,
+		       (unsigned long long) (st->exch_time_usec.min / 1000),
+		       (unsigned long long) (st->exch_time_usec.max / 1000),
+		       (unsigned long long) st->exch_probe_rows.min, (unsigned long long) st->exch_probe_rows.max,
+		       (unsigned long long) st->exch_matched_rows.min, (unsigned long long) st->exch_matched_rows.max);
 	    }
-	  fprintf (fp, ")");
+	  if (st->spilled_probe_rows > 0 || st->p2_probe_rows > 0)
+	    {
+	      fprintf (fp, "\n%*c(spill: ", multi_spec_indent, ' ');
+	      if (st->p2_workers > 0)
+		{
+		  fprintf (fp, "parallel workers: %u, time: %llu..%llu", st->p2_workers,
+			   (unsigned long long) (st->p2_time_usec.min / 1000),
+			   (unsigned long long) (st->p2_time_usec.max / 1000));
+		}
+	      else
+		{
+		  fprintf (fp, "time: %llu", (unsigned long long) (st->p2_time_usec.max / 1000));
+		}
+	      fprintf (fp, ", fetch: %llu, ioread: %llu, readrows: %llu, rows: %llu)",
+		       (unsigned long long) st->p2_fetches, (unsigned long long) st->p2_ioreads,
+		       (unsigned long long) st->p2_probe_rows, (unsigned long long) st->p2_matched_rows);
+	    }
 	}
       else
 	{
@@ -4600,27 +4667,39 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
     case HASHBUILD_PROC:
       {
 	const HASHBUILD_STATS *st = &xasl_p->proc.hashbuild.stats;
-	fprintf (fp, "%s (time: %d, fetch: %ld, fetch_time: %ld, ioread: %ld, rows: %llu, bytes: %llu",
-		 qdump_xasl_type_string (xasl_p), TO_MSEC (xasl_p->xasl_stats.elapsed_time),
-		 xasl_p->xasl_stats.fetches, xasl_p->xasl_stats.fetch_time, xasl_p->xasl_stats.ioreads,
-		 (unsigned long long) st->build_rows, (unsigned long long) st->resident_bytes);
-	if (st->spilled_rows > 0 || st->spilled_parts > 0)
-	  {
-	    fprintf (fp, ", spilled: %llu, parts: %u", (unsigned long long) st->spilled_rows, st->spilled_parts);
-	  }
+	int head;
+
+	/* "hybrid": some partitions of the build rows went to temporary files */
+	head = fprintf (fp, "%s #%d ", qdump_xasl_type_string (xasl_p), qdump_hash_build_number (xasl_p));
+	fprintf (fp, "(time: %d, fetch: %ld, fetch_time: %ld, ioread: %ld, rows: %llu, method: %s)\n",
+		 TO_MSEC (xasl_p->xasl_stats.elapsed_time), xasl_p->xasl_stats.fetches,
+		 xasl_p->xasl_stats.fetch_time, xasl_p->xasl_stats.ioreads, (unsigned long long) st->build_rows,
+		 (st->spilled_rows > 0 || st->spilled_parts > 0) ? "hybrid" : "memory");
 	if (st->num_parallel_threads > 1)
 	  {
-	    fprintf (fp, ", parallel: %u", st->num_parallel_threads);
+	    fprintf (fp, "%*c(parallel workers: %u)\n", indent + head, ' ', st->num_parallel_threads);
 	  }
-	if (st->rtf_applied)
+
+	indent += 2;
+	if (st->rtf_keys >= 0)
 	  {
-	    fprintf (fp, ", rtf: %lld/%lld", (long long) st->rtf_dropped, (long long) st->rtf_rows);
-	    if (st->rtf_off > 0)
+	    /* the filter the build's keys made for the scans before its probe: rows and dropped are what those
+	     * scans checked and threw away. keys 0 is a filter too (every key was NULL, so no row can join) */
+	    if (!st->rtf_applied)
 	      {
-		fprintf (fp, " off@%lld", (long long) st->rtf_off);
+		fprintf (fp, "%*cRUNTIME FILTER (keys: %lld, not applied)\n", indent, ' ', (long long) st->rtf_keys);
+	      }
+	    else
+	      {
+		fprintf (fp, "%*cRUNTIME FILTER (keys: %lld, rows: %lld, dropped: %lld", indent, ' ',
+			 (long long) st->rtf_keys, (long long) st->rtf_rows, (long long) st->rtf_dropped);
+		if (st->rtf_off > 0)
+		  {
+		    fprintf (fp, ", off after %lld rows", (long long) st->rtf_off);
+		  }
+		fprintf (fp, ")\n");
 	      }
 	  }
-	fprintf (fp, ")\n");
       }
       break;
 

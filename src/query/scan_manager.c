@@ -9636,7 +9636,7 @@ exit_on_error:
  *   return: the batch state: 1 active, 2 declined (the row path serves the scan)
  *   scan_id(in/out): the started heap scan
  *   spec(in): its access spec (the regu lists that map value-list slots to attributes)
- *   xasl(in): the consumer's block: a hash join's runtime filter on it (hjoin_rtf_build ()) is looked up by the
+ *   xasl(in): the consumer's block: a hash join's runtime filter on it is looked up by the
  *	       plan itself, as its last filter term, since the rows the batch keeps never pass the row loop's check
  *   agg_list(in): the aggregate list the consumer accumulates
  *   vd(in): the execution's value descriptor

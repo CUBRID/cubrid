@@ -40875,6 +40875,7 @@ qexec_set_xasl_trace_to_session (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
       fp = port_open_memstream (&trace_str, &sizeloc);
       if (fp)
 	{
+	  qdump_begin_stats ();
 	  qdump_print_stats_text (fp, xasl, 0);
 	  port_close_memstream (fp, &trace_str, &sizeloc);
 	}
@@ -40882,6 +40883,7 @@ qexec_set_xasl_trace_to_session (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
   else if (thread_p->trace_format == QUERY_TRACE_JSON)
     {
       trace = trace_json_object ();
+      qdump_begin_stats ();
       qdump_print_stats_json (xasl, trace);
       trace_str = trace_json_dumps (trace);
 

@@ -56,7 +56,6 @@
 #include "object_domain.h"	/* tp_value_compare (), to tell an empty range from an out-of-range one */
 #include "regu_var.hpp"
 #include "memory_hash.h"	/* MHT_HLS_ENTRY for hash-join spill cost */
-#include "query_hash_join.h"	/* HJOIN_NUM_PARTS_FOR () */
 #include "histogram_cl.hpp"
 #include "jsp_cl.h"		/* jsp_is_sp_parallel_eligible () */
 
@@ -172,9 +171,8 @@
  * scale of the two factors above (a build+probe row pair, 40 + 20, is 0.95 us). Replaces the former
  * HJ_FILE_IO_WEIGHT (0.5 page per input row), which charged rows at a page price. */
 #define HJ_SPLIT_CPU_OVERHEAD_FACTOR 10
-#define HJ_PARTITION_FILL_FACTOR 0.8	/* must match PARTITION_FILL_FACTOR in query_hash_join.c:
-					   the executor spills to a partitioned hash join once the build
-					   entries exceed mem_limit * fill-factor, not the raw mem_limit */
+#define HJ_PARTITION_FILL_FACTOR 0.8	/* the costed join partitions once the build entries exceed
+					   mem_limit * fill-factor, not the raw mem_limit */
 #define HJ_HASH_ENTRY_POS_SIZE 12	/* sizeof (QFILE_TUPLE_SIMPLE_POS): the per-entry tuple-position size
 					   added to sizeof (MHT_HLS_ENTRY) for the spill threshold. The struct is
 					   SERVER/SA-only (query_hash_scan.h) so it cannot be sizeof'd in the
@@ -5713,7 +5711,7 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
    * qo_or_extract_key_filters ()) is there for an index on the inner of a nested loop, which takes it
    * below the join.  A hash or merge join has no such index: there the term is implied by the factor it
    * was derived from, which the join evaluates anyway, and a hash join cannot even fetch a function
-   * index expression it reads (make_hashjoin_proc ()).  Drop it there, as make_pred_from_plan () drops
+   * index expression it reads.  Drop it there, as make_pred_from_plan () drops
    * it from a scan no index adopted it on. */
   if (join_method == QO_JOINMETHOD_HASH_JOIN || join_method == QO_JOINMETHOD_MERGE_JOIN)
     {
@@ -7521,10 +7519,10 @@ qo_plan_drives_parallel (QO_PLAN * plan)
  * Note: decided afresh for every hash join, whatever its inputs did. parallel_opt_use, set by
  *	 qo_join_new () before the join is costed, already folds in NO_PARALLEL_HASH_JOIN,
  *	 PARALLEL(0|1), a MERGE query and a join predicate calling a non-PARALLEL_ENABLE method.
- *	 The executor then has two paths: a partitioned join runs build and probe in parallel
- *	 when the larger input list reaches parallel_hash_join_page_threshold
- *	 (hjoin_try_parallel ()), an in-memory one only the probe, when the probe list does
- *	 (hjoin_try_parallel_probe ()). The threshold is the parameter's default (see
+ *	 The cost keeps the two paths of the hash join that wrote both inputs to list files,
+ *	 so that the plans it chose stay: a partitioned join ran build and probe in parallel
+ *	 when the larger input list reached parallel_hash_join_page_threshold, an in-memory one
+ *	 only the probe, when the probe list did. The threshold is the parameter's default (see
  *	 qo_scan_runs_parallel ()).
  */
 static bool
@@ -8390,7 +8388,8 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   outer_build_cpu_cost += HJ_MEM_ALLOC_CONSTANT;
   outer_build_io_cost = outer_pages * QO_COST_SEQ_PAGE;
 
-  /* Partitioned hash join, as hjoin_check_partition () and hjoin_split_qlist () run it: the join
+  /* Partitioned hash join, costed as the join that wrote both inputs to list files ran it, so that
+   * the plans it chose stay: the join
    * partitions once the hash entries of the build input exceed mem_limit * PARTITION_FILL_FACTOR
    * (one decision for the join, made before the build side of an inner join is chosen). Both inputs are then read, hashed and
    * written once into partition files and each partition is read back once, in order. The
@@ -8402,14 +8401,13 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   {
     UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
 
-    /* Per-entry size must mirror hjoin_check_partition() in query_hash_join.c:
-     * ~2 open-addressing slots (load factor) + one entry + a tuple position.
-     * Keep the two in sync. */
+    /* Per-entry size of that join: ~2 open-addressing slots (load factor) + one entry + a tuple
+     * position. */
     UINT64 per_entry_size = 2 * sizeof (MHT_HLS_SLOT) + sizeof (MHT_HLS_ENTRY) + HJ_HASH_ENTRY_POS_SIZE;
 
     double build_cardinality;
 
-    /* the side hjoin_check_partition () sizes the partitions by: the build side the join type fixes
+    /* the side the partitions are sized by: the build side the join type fixes
      * (the inner of a LEFT OUTER, SEMI or ANTI join, the outer of a RIGHT OUTER join), else the smaller */
     if (plan_p->plan_un.join.join_type == JOIN_LEFT
 	|| (plan_p->plan_un.join.join_type == JOIN_INNER && qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE))
@@ -8476,7 +8474,7 @@ qo_hjoin_cost (QO_PLAN * plan_p)
     case JOIN_INNER:
       if (qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE)
 	{
-	  /* semi/anti always builds the inner side (see hjoin_init_context ()) */
+	  /* semi/anti always builds the inner side */
 	  plan_p->variable_cpu_cost += inner_build_cpu_cost;
 	  plan_p->variable_io_cost += inner_build_io_cost;
 	  plan_p->parallel_driven = inner_build_parallel;
@@ -21119,11 +21117,8 @@ qo_check_hjoin_for_parallel_opt (QO_PLAN * plan)
    * classified as during/after join terms but stay in sarged_terms, and qo_init_projection_info () moves any of them
    * whose columns both children project into the hash join proc's after_join_pred, which the workers evaluate.
    *
-   * hash_terms are excluded on purpose: the key expressions are materialized into the child buildlist outputs and the
-   * workers read them by tuple position, so an SP in them never executes on a worker (its evaluation is governed by the
-   * scan-path judge). A child hash join can compute them in its own probe loop instead, and the child buildlist passes
-   * its result through, but hjoin_change_to_merge_type_list () leaves them to the child buildlist when the child join
-   * runs in parallel and an SP in them is not PARALLEL_ENABLE.
+   * hash_terms are excluded on purpose: a key expression is evaluated by the scan that probes or builds with it, and
+   * an SP in it is judged with that scan (the scan-path judge reads the probe keys too).
    */
   term_sets[0] = &plan->plan_un.join.during_join_terms;
   term_sets[1] = &plan->plan_un.join.after_join_terms;

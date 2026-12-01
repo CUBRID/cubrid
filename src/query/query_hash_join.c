@@ -23,6 +23,14 @@
 
 #include "query_hash_join.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <vector>
+
 #include "domain_rules.h"
 #include "error_manager.h"
 #include "fetch.h"
@@ -46,14 +54,6 @@
 #include "thread_entry.hpp"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
-
-#include <atomic>
-#include <condition_variable>
-#include <cstddef>
-#include <cstring>
-#include <mutex>
-#include <new>
-#include <vector>
 
 #if defined (SERVER_MODE)
 #include "partition_sr.h"
@@ -251,6 +251,26 @@ typedef enum hjoin_probe_phase
 } HJOIN_PROBE_PHASE;
 
 typedef struct hjoin_probe_state HJOIN_PROBE_STATE;
+/*
+ * Trace of a stage's own work: its time, page fetches and page reads. What the rows set off in the scans after the
+ * stage is measured too and taken out, so the sums are signed.
+ */
+typedef struct hjoin_trace_work HJOIN_TRACE_WORK;
+struct hjoin_trace_work
+{
+  INT64 usec;
+  INT64 fetches;
+  INT64 ioreads;
+};
+
+typedef struct hjoin_trace_mark HJOIN_TRACE_MARK;
+struct hjoin_trace_mark
+{
+  TSC_TICKS tick;
+  UINT64 fetches;
+  UINT64 ioreads;
+};
+
 struct hjoin_probe_state
 {
   QUERY_ID query_id;
@@ -279,14 +299,62 @@ struct hjoin_probe_state
   std::mutex spill_merge_mutex;
 /* *INDENT-ON* */
   bool is_worker;
+  bool on_trace;
+  bool exch_worker;		/* a worker of the exchange queue: its counts make the workers' ranges */
+  bool had_workers;		/* workers probed for this state (a parallel first scan, the exchange queue, Phase 2) */
 
   UINT64 probe_rows;
-  UINT64 matched_rows;
+  UINT64 key_rows;
+  UINT64 matched_rows;		/* of both phases */
   UINT64 spilled_probe_rows;
   UINT64 phase2_probe_rows;
-  UINT64 phase2_chunks;
+  UINT64 phase2_matched_rows;
   UINT32 p2_workers;
+
+  HJOIN_TRACE_WORK own;		/* the lookups of the rows as they arrived */
+  HJOIN_TRACE_WORK p2_own;	/* the spilled partitions: the leader's part, the workers' pages added */
+  INT64 worker_usec_max;	/* the longest "own" of a worker */
+  UINT32 exch_merged;		/* exchange workers merged into the three ranges below */
+  HJOIN_STAT_RANGE exch_usec;
+  HJOIN_STAT_RANGE exch_probe_rows;
+  HJOIN_STAT_RANGE exch_matched_rows;
+  HJOIN_STAT_RANGE p2_worker_usec;
 };
+
+/* a mark is taken before a piece of work and added (sign 1) or taken out (sign -1) after it */
+static inline void
+hjoin_trace_mark (THREAD_ENTRY * thread_p, HJOIN_TRACE_MARK * mark)
+{
+  tsc_getticks (&mark->tick);
+  mark->fetches = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  mark->ioreads = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_IOREADS);
+}
+
+static inline void
+hjoin_trace_add (THREAD_ENTRY * thread_p, const HJOIN_TRACE_MARK * mark, HJOIN_TRACE_WORK * work, int sign)
+{
+  TSC_TICKS now;
+  TSCTIMEVAL tv;
+
+  tsc_getticks (&now);
+  tsc_elapsed_time_usec (&tv, now, mark->tick);
+  work->usec += sign * ((INT64) tv.tv_sec * 1000000 + (INT64) tv.tv_usec);
+  work->fetches += sign * (INT64) (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - mark->fetches);
+  work->ioreads += sign * (INT64) (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_IOREADS) - mark->ioreads);
+}
+
+static inline void
+hjoin_stat_range_add (HJOIN_STAT_RANGE * range, UINT64 value, bool first)
+{
+  if (first || value < range->min)
+    {
+      range->min = value;
+    }
+  if (first || value > range->max)
+    {
+      range->max = value;
+    }
+}
 
 /*
  * ============================================================================
@@ -1208,12 +1276,12 @@ hjoin_rtf_list_pass_row (XASL_NODE * xasl, bool skip_batch_entries, unsigned int
       e->applied = true;
       DB_VALUE conv_vals[HJOIN_RTF_MAX_KEYS];
       const DB_VALUE *key_ptrs[HJOIN_RTF_MAX_KEYS];
-      bool used_conv[HJOIN_RTF_MAX_KEYS];
+      /* the key loop may stop early (a NULL key, a failed conversion): the keys after it were never converted */
+      bool used_conv[HJOIN_RTF_MAX_KEYS] = { false };
       bool pass = true;
 
       for (int k = 0; k < e->key_cnt; k++)
 	{
-	  used_conv[k] = false;
 	  if (e->key_domains[k].probe_conv_kind == DOMAIN_HASH_KEY_AS_IS)
 	    {
 	      if (DB_IS_NULL (e->key_vals[k]))
@@ -1618,6 +1686,31 @@ hjoin_build_init_type_list (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QFI
   return NO_ERROR;
 }
 
+/*
+ * hjoin_num_parts () - partitions of a build: enough for a spilled one to fit the budget, so that Phase 2 joins it in
+ *			one pass over its probe rows
+ *   input_pages(in): pages of the build's input; 0 when it is not known (a join result, a subquery's rows)
+ */
+static int
+hjoin_num_parts (UINT64 mem_limit, int input_pages)
+{
+  int parts = HJOIN_DEFAULT_NUM_PARTS;
+
+  if (mem_limit == 0)
+    {
+      return parts;
+    }
+  if (input_pages <= 0)
+    {
+      return HJOIN_MAX_NUM_PARTS;
+    }
+  while (parts < HJOIN_MAX_NUM_PARTS && (UINT64) input_pages * (UINT64) IO_PAGESIZE > mem_limit * (UINT64) parts)
+    {
+      parts <<= 1;
+    }
+  return parts;
+}
+
 int
 hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID query_id, VAL_DESCR * vd)
 {
@@ -1665,7 +1758,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 	  est_build_keys = (lid->tuple_cnt > 0) ? (UINT64) lid->tuple_cnt : ((UINT64) MAX (est_pages, 0) * 128ULL);
 	}
     }
-  bs->num_parts = HJOIN_NUM_PARTS_FOR (bs->mem_limit, est_pages);
+  bs->num_parts = hjoin_num_parts (bs->mem_limit, est_pages);
   bs->resident_parts = bs->num_parts;
   bs->spilled = false;
   bs->part0_evicted = false;
@@ -2909,7 +3002,10 @@ hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_
 	    }
 	}
 
-      /* Adopt worker radix chunks into ht->adopted_chunks so inline entries remain valid until ht destroy. */
+      /* Adopt worker radix chunks into ht->adopted_chunks so inline entries remain valid until ht destroy.
+       * shortcut: a slab also keeps the rows of partitions that spilled after they were stored (each halving of the
+       * resident partitions leaves at most the budget behind), uncounted in resident_bytes until the table is
+       * freed; copy the resident rows out if a build is seen holding several budgets this way. */
       for (int wi = 0; wi < n_workers; wi++)
 	{
 	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
@@ -3180,11 +3276,24 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
       ps->probe_spill_closed[p] = false;
     }
   ps->is_worker = is_worker;
+  ps->on_trace = thread_is_on_trace (thread_p);
+  ps->exch_worker = false;
+  ps->had_workers = false;
   ps->probe_rows = 0;
+  ps->key_rows = 0;
   ps->matched_rows = 0;
   ps->spilled_probe_rows = 0;
   ps->phase2_probe_rows = 0;
-  ps->phase2_chunks = 0;
+  ps->phase2_matched_rows = 0;
+  ps->p2_workers = 0;
+  memset (&ps->own, 0, sizeof (ps->own));
+  memset (&ps->p2_own, 0, sizeof (ps->p2_own));
+  ps->worker_usec_max = 0;
+  ps->exch_merged = 0;
+  memset (&ps->exch_usec, 0, sizeof (ps->exch_usec));
+  memset (&ps->exch_probe_rows, 0, sizeof (ps->exch_probe_rows));
+  memset (&ps->exch_matched_rows, 0, sizeof (ps->exch_matched_rows));
+  memset (&ps->p2_worker_usec, 0, sizeof (ps->p2_worker_usec));
 
   ps->probe_key_vals = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
   ps->build_key_vals = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
@@ -3323,9 +3432,22 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 /* *INDENT-OFF* */
 	  std::lock_guard<std::mutex> lk (lps->spill_merge_mutex);
 /* *INDENT-ON* */
+	  lps->had_workers = true;
 	  lps->probe_rows += wps->probe_rows;
+	  lps->key_rows += wps->key_rows;
 	  lps->matched_rows += wps->matched_rows;
 	  lps->spilled_probe_rows += wps->spilled_probe_rows;
+	  if (wps->own.usec > lps->worker_usec_max)
+	    {
+	      lps->worker_usec_max = wps->own.usec;
+	    }
+	  if (wps->exch_worker)
+	    {
+	      bool first = (lps->exch_merged++ == 0);
+	      hjoin_stat_range_add (&lps->exch_usec, (UINT64) MAX (wps->own.usec, 0), first);
+	      hjoin_stat_range_add (&lps->exch_probe_rows, wps->probe_rows, first);
+	      hjoin_stat_range_add (&lps->exch_matched_rows, wps->matched_rows, first);
+	    }
 	  if (!has_error)
 	    {
 	      for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
@@ -3377,12 +3499,36 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
 
   if (!ps->is_worker)
     {
-      spec->stats.probe_rows = ps->probe_rows;
-      spec->stats.matched_rows = ps->matched_rows;
-      spec->stats.spilled_probe_rows = ps->spilled_probe_rows;
-      spec->stats.phase2_probe_rows = ps->phase2_probe_rows;
-      spec->stats.phase2_chunks = ps->phase2_chunks;
-      spec->stats.p2_workers = ps->p2_workers;
+      HASHPROBE_STATS *st = &spec->stats;
+      const HASHBUILD_STATS *bst = (spec->build_xasl != NULL) ? &spec->build_xasl->proc.hashbuild.stats : NULL;
+
+      /* of the hash joins counted when their probe was set up: the ones that spilled, the ones workers took part in */
+      if (bst != NULL && (bst->spilled_rows > 0 || bst->spilled_parts > 0))
+	{
+	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS_PARTITIONED);
+	}
+      if (ps->had_workers || (bst != NULL && bst->num_parallel_threads > 1))
+	{
+	  perfmon_inc_stat (thread_p, PSTAT_QM_NUM_HASHJOINS_PARALLEL);
+	}
+
+      /* workers ran side by side: the longest one stands for them, after what this thread did itself */
+      st->time_usec = (UINT64) MAX (ps->own.usec, 0) + (UINT64) ps->worker_usec_max;
+      st->probe_rows = ps->probe_rows;
+      st->key_rows = ps->key_rows;
+      st->matched_rows = ps->matched_rows - ps->phase2_matched_rows;
+      st->exch_time_usec = ps->exch_usec;
+      st->exch_probe_rows = ps->exch_probe_rows;
+      st->exch_matched_rows = ps->exch_matched_rows;
+      st->spilled_probe_rows = ps->spilled_probe_rows;
+      st->p2_workers = ps->p2_workers;
+      /* the spilled build rows are loaded by this thread before its workers join them */
+      st->p2_time_usec.min = (UINT64) MAX (ps->p2_own.usec, 0) + ps->p2_worker_usec.min;
+      st->p2_time_usec.max = (UINT64) MAX (ps->p2_own.usec, 0) + ps->p2_worker_usec.max;
+      st->p2_fetches = (UINT64) MAX (ps->p2_own.fetches, 0);
+      st->p2_ioreads = (UINT64) MAX (ps->p2_own.ioreads, 0);
+      st->p2_probe_rows = ps->phase2_probe_rows;
+      st->p2_matched_rows = ps->phase2_matched_rows;
     }
 
   for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
@@ -3498,6 +3644,27 @@ hjoin_probe_eval_post_filters (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 typedef SCAN_CODE (*HJOIN_SCAN_FUNC) (THREAD_ENTRY * thread_p, XASL_NODE *, XASL_STATE *, QFILE_TUPLE_RECORD *, void *);
 typedef HJOIN_SCAN_FUNC *HJOIN_SCAN_FNC_PTR;
 
+/* the scans after the stage take the row: their work is not the stage's own */
+static SCAN_CODE
+hjoin_probe_call_downstream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+			     QFILE_TUPLE_RECORD * ignore, HJOIN_SCAN_FNC_PTR next_scan_fnc)
+{
+  HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (xasl->spec_list).probe_state;
+  HJOIN_TRACE_MARK mark;
+  SCAN_CODE xs;
+
+  if (ps->on_trace)
+    {
+      hjoin_trace_mark (thread_p, &mark);
+    }
+  xs = (*next_scan_fnc) (thread_p, xasl->scan_ptr, xasl_state, ignore, next_scan_fnc + 1);
+  if (ps->on_trace)
+    {
+      hjoin_trace_add (thread_p, &mark, &ps->own, -1);
+    }
+  return xs;
+}
+
 static SCAN_CODE
 hjoin_probe_emit_downstream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 			     QFILE_TUPLE_RECORD * ignore, HJOIN_SCAN_FNC_PTR next_scan_fnc)
@@ -3516,7 +3683,7 @@ hjoin_probe_emit_downstream (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STA
     {
       xasl->scan_ptr->memoize_storage->set_key_changed ();
     }
-  SCAN_CODE xs = (*next_scan_fnc) (thread_p, xasl->scan_ptr, xasl_state, ignore, next_scan_fnc + 1);
+  SCAN_CODE xs = hjoin_probe_call_downstream (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
   if (xs != S_SUCCESS)
     {
       xasl->next_scan_on = false;
@@ -3648,18 +3815,17 @@ hjoin_probe_rebind_keys (THREAD_ENTRY * thread_p, const XASL_NODE * xasl, const 
   return (hjoin_probe_eval_keys (thread_p, spec, ps, vd, &h32) > 0) ? NO_ERROR : ER_FAILED;
 }
 
-SCAN_CODE
-hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-		      QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void)
+static SCAN_CODE
+hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * ignore,
+		  HJOIN_SCAN_FNC_PTR next_scan_fnc)
 {
-  HJOIN_SCAN_FNC_PTR next_scan_fnc = (HJOIN_SCAN_FNC_PTR) next_scan_fnc_void;
   HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (xasl->spec_list);
   HJOIN_PROBE_STATE *ps = spec->probe_state;
   HJOIN_BUILD_STATE *bs = ps->build_state;
 
   if (xasl->next_scan_on)
     {
-      SCAN_CODE xs = (*next_scan_fnc) (thread_p, xasl->scan_ptr, xasl_state, ignore, next_scan_fnc + 1);
+      SCAN_CODE xs = hjoin_probe_call_downstream (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
       if (xs != S_END)
 	{
 	  if (xs == S_ERROR)
@@ -3691,6 +3857,10 @@ hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
 	{
 	  ps->state = HJOIN_PROBE_DONE;
 	  return S_ERROR;
+	}
+      if (krc > 0)
+	{
+	  ps->key_rows++;
 	}
       if (krc == 0 || bs == NULL)
 	{
@@ -3863,6 +4033,28 @@ hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xa
   return S_END;
 }
 
+SCAN_CODE
+hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
+		      QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void)
+{
+  HJOIN_SCAN_FNC_PTR next_scan_fnc = (HJOIN_SCAN_FNC_PTR) next_scan_fnc_void;
+  HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (xasl->spec_list).probe_state;
+  HJOIN_TRACE_MARK mark;
+  SCAN_CODE xs;
+
+  /* one call site, so that the step stays inlined here */
+  if (ps->on_trace)
+    {
+      hjoin_trace_mark (thread_p, &mark);
+    }
+  xs = hjoin_probe_step (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+  if (ps->on_trace)
+    {
+      hjoin_trace_add (thread_p, &mark, &ps->own, 1);
+    }
+  return xs;
+}
+
 /*
  * ============================================================================
  * Phase 2 Synchronized EOF Drain (Multi-Stage + Extreme-Skew Chunked Multi-Pass)
@@ -3905,8 +4097,9 @@ static int hjoin_p2_join_rows (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
 			       HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early);
 
 static int
-hjoin_p2_emit_row (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
-		   QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early)
+hjoin_p2_emit_row_work (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+			XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs,
+			bool * stop_early)
 {
   if (stage_xasl->scan_ptr == NULL)
     {
@@ -3958,6 +4151,27 @@ hjoin_p2_emit_row (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * s
     }
 
   return hjoin_p2_join_rows (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+}
+
+/* a joined row goes on to the scans after the stage or to the result: not the stage's own work */
+static int
+hjoin_p2_emit_row (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
+		   QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, bool * stop_early)
+{
+  HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list).probe_state;
+  HJOIN_TRACE_MARK mark;
+  int err;
+
+  if (ps->on_trace)
+    {
+      hjoin_trace_mark (thread_p, &mark);
+    }
+  err = hjoin_p2_emit_row_work (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+  if (ps->on_trace)
+    {
+      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+    }
+  return err;
 }
 
 /*
@@ -4186,6 +4400,9 @@ struct hjoin_p2_px_ctx
   std::mutex stat_mu;
   UINT64 p2_probe_rows;
   UINT64 p2_matched_rows;
+  HJOIN_TRACE_WORK p2_work;	/* the workers' own work: the pages are summed, the time is in p2_usec */
+  HJOIN_STAT_RANGE p2_usec;
+  int p2_merged;
 
   hjoin_p2_px_ctx ()
     : root_xasl (nullptr),
@@ -4213,7 +4430,10 @@ struct hjoin_p2_px_ctx
       wave_pending (0),
       stage_done (false),
       p2_probe_rows (0),
-      p2_matched_rows (0)
+      p2_matched_rows (0),
+      p2_work { 0, 0, 0 },
+      p2_usec { 0, 0 },
+      p2_merged (0)
   {
   }
 };
@@ -4235,7 +4455,8 @@ public:
       m_scan_func_ptr (nullptr),
       m_handlers_initialized (false),
       m_local_probe_rows (0),
-      m_local_matched_rows (0)
+      m_local_matched_rows (0),
+      m_own { 0, 0, 0 }
   {
     memset (&m_w_upstream, 0, sizeof (m_w_upstream));
     m_ovf_rec = QFILE_TUPLE_RECORD_INITIALIZER;
@@ -4463,7 +4684,24 @@ private:
     return NO_ERROR;
   }
 
+  /* a joined row goes on to the scans after the stage or to the result: not the stage's own work */
   bool emit_row (cubthread::entry & thread_ref)
+  {
+    HJOIN_TRACE_MARK mark;
+
+    if (thread_ref.on_trace)
+      {
+	hjoin_trace_mark (&thread_ref, &mark);
+      }
+    bool ok = emit_row_work (thread_ref);
+    if (thread_ref.on_trace)
+      {
+	hjoin_trace_add (&thread_ref, &mark, &m_own, -1);
+      }
+    return ok;
+  }
+
+  bool emit_row_work (cubthread::entry & thread_ref)
   {
     if (m_stage_xasl->scan_ptr == nullptr)
       {
@@ -4801,7 +5039,11 @@ private:
     if (!stop && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
 	&& m_stage_xasl->scan_ptr != nullptr && qexec_nl_batch_flush_worker (m_stage_xasl))
       {
+	HJOIN_TRACE_MARK mark;
+
+	hjoin_trace_mark (&thread_ref, &mark);
 	(void) join_rows (thread_ref);
+	hjoin_trace_add (&thread_ref, &mark, &m_own, -1);
       }
 
     /* Clear borrowed build payload slots before the leader destroys wave_ht after the wave barrier. */
@@ -4824,7 +5066,11 @@ private:
 	  my_gen = m_ctx->wave_gen;
 	}
 
+	HJOIN_TRACE_MARK mark;
+
+	hjoin_trace_mark (&thread_ref, &mark);
 	run_one_wave (thread_ref);
+	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
 
 	{
 	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
@@ -4868,6 +5114,9 @@ private:
       std::lock_guard<std::mutex> lk (m_ctx->stat_mu);
       m_ctx->p2_probe_rows += m_local_probe_rows;
       m_ctx->p2_matched_rows += m_local_matched_rows;
+      m_ctx->p2_work.fetches += m_own.fetches;
+      m_ctx->p2_work.ioreads += m_own.ioreads;
+      hjoin_stat_range_add (&m_ctx->p2_usec, (UINT64) MAX (m_own.usec, 0), m_ctx->p2_merged++ == 0);
     }
 
     hjoin_upstream_clear (&m_w_upstream);
@@ -4971,6 +5220,7 @@ private:
   bool m_handlers_initialized;
   UINT64 m_local_probe_rows;
   UINT64 m_local_matched_rows;
+  HJOIN_TRACE_WORK m_own;	/* reading and joining the spilled rows, without the scans after the stage */
 };
 
 static int
@@ -5035,11 +5285,14 @@ hjoin_p2_px_destroy (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx)
     }
   if (ctx->list_rh != nullptr)
     {
+      /* the workers' lists that read () did not take (an error, a cancel) are freed here, not by the destructor */
+      ctx->list_rh->read_finalize (thread_p);
       delete ctx->list_rh;
       ctx->list_rh = nullptr;
     }
   if (ctx->bv_rh != nullptr)
     {
+      ctx->bv_rh->read_finalize (thread_p);
       delete ctx->bv_rh;
       ctx->bv_rh = nullptr;
     }
@@ -5341,7 +5594,11 @@ hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_
 
   ps->phase2_probe_rows += ctx->p2_probe_rows;
   ps->matched_rows += ctx->p2_matched_rows;
+  ps->phase2_matched_rows += ctx->p2_matched_rows;
   ps->p2_workers = (UINT32) ctx->num_workers;
+  ps->p2_own.fetches += ctx->p2_work.fetches;
+  ps->p2_own.ioreads += ctx->p2_work.ioreads;
+  ps->p2_worker_usec = ctx->p2_usec;
 
   parallel_query::interrupt::interrupt_code code = ctx->interrupt.get_code ();
   bool ok_or_limit = (!had_leader_error
@@ -5506,7 +5763,12 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 		  p2_ctx->page_matched.clear ();
 		  if (err == NO_ERROR)
 		    {
+		      HJOIN_TRACE_MARK mark;
+
+		      /* waiting for the workers is not this thread's work */
+		      hjoin_trace_mark (thread_p, &mark);
 		      err = hjoin_p2_px_run_wave (p2_ctx, nullptr, p_list, false, true, stop_early);
+		      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
 		    }
 		}
 	      else
@@ -5546,6 +5808,7 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 			  if (pf > 0)
 			    {
 			      ps->matched_rows++;
+			      ps->phase2_matched_rows++;
 			      if (hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
 						     downstream_fncs, stop_early) != NO_ERROR)
 				{
@@ -5659,7 +5922,6 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 	      break;
 	    }
 	  ht_p->max_buckets = hjoin_max_buckets_for_limit (bs->mem_limit);
-	  ps->phase2_chunks++;
 
 	  /* Fill ht_p up to mem_limit (guaranteeing at least 1 tuple per chunk for forward progress). */
 	  while (!build_eof)
@@ -5763,7 +6025,11 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 #if defined (SERVER_MODE)
 	  if (p2_ctx != nullptr)
 	    {
+	      HJOIN_TRACE_MARK mark;
+
+	      hjoin_trace_mark (thread_p, &mark);
 	      err = hjoin_p2_px_run_wave (p2_ctx, ht_p, p_list, is_multi_chunk, build_eof, stop_early);
+	      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
 	      hjoin_ht_destroy (ht_p);
 	      if (err != NO_ERROR)
 		{
@@ -5882,6 +6148,7 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 			  if (pf > 0)
 			    {
 			      ps->matched_rows++;
+			      ps->phase2_matched_rows++;
 			      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
 						       downstream_fncs, stop_early);
 			      if (err == NO_ERROR)
@@ -5923,6 +6190,7 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 			  if (pf > 0)
 			    {
 			      ps->matched_rows++;
+			      ps->phase2_matched_rows++;
 			      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
 						       downstream_fncs, stop_early);
 			      if (err != NO_ERROR)
@@ -5970,13 +6238,22 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   /* the rows the scans after the stage still hold in a batch are joined now */
   if (err == NO_ERROR && !(*stop_early) && stage_xasl->scan_ptr != NULL && qexec_nl_batch_flush_worker (stage_xasl))
     {
+      HJOIN_TRACE_MARK mark;
+
+      hjoin_trace_mark (thread_p, &mark);
       err = hjoin_p2_join_rows (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
     }
 
 #if defined (SERVER_MODE)
   if (p2_ctx != nullptr)
     {
+      HJOIN_TRACE_MARK mark;
+
+      /* the workers' page counts arrive in this thread's counters here: their own part is added by itself */
+      hjoin_trace_mark (thread_p, &mark);
       int ferr = hjoin_p2_px_finish (thread_p, p2_ctx, ps, err != NO_ERROR, stop_early);
+      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
       if (err == NO_ERROR && ferr != NO_ERROR)
 	{
 	  err = ferr;
@@ -6081,8 +6358,16 @@ qexec_hash_join_phase2_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
 	    /* the stage's driver is the outer of the scan after it: every batch of the chain is decided again */
 	    qexec_nl_batch_free_chain (thread_p, root_xasl);
 	    qexec_nl_batch_arm_phase2 (thread_p, root_xasl, x);
+	    HJOIN_PROBE_STATE *ps = ACCESS_SPEC_HASH_PROBE_SPEC (x->spec_list).probe_state;
+	    HJOIN_TRACE_MARK mark;
+
+	    hjoin_trace_mark (thread_p, &mark);
 	    err = hjoin_p2_drain_stage (thread_p, root_xasl, x, level, xasl_state, tplrec, &fvec[level + 1],
 					&stop_early);
+	    if (ps != NULL)
+	      {
+		hjoin_trace_add (thread_p, &mark, &ps->p2_own, 1);
+	      }
 	    if (err != NO_ERROR)
 	      {
 		break;
@@ -6146,10 +6431,7 @@ struct hjoin_px_exchange
 
   UINT64 threshold_bytes;
   UINT64 serial_bytes;
-  UINT64 serial_rows;
   UINT64 queued_rows;
-  UINT64 buffers_sent;
-  UINT64 oversize_rows;
 
   HJOIN_UPSTREAM_TUPLE upstream;
   QMGR_QUERY_ENTRY *query_entry;
@@ -6173,8 +6455,8 @@ struct hjoin_px_exchange
   hjoin_px_exchange ()
     : root_xasl (nullptr), dist_xasl (nullptr), dist_stage_idx (0), query_id (NULL_QUERY_ID), is_buildvalue (false),
       promoted (false), promo_failed (false), finished (false), bv_borrowed (false), uses_xasl_clone (false),
-      num_workers (0), pool_cnt (0), threshold_bytes (0), serial_bytes (0), serial_rows (0), queued_rows (0),
-      buffers_sent (0), oversize_rows (0), query_entry (nullptr), snapshot_xasl_state (nullptr),
+      num_workers (0), pool_cnt (0), threshold_bytes (0), serial_bytes (0), queued_rows (0),
+      query_entry (nullptr), snapshot_xasl_state (nullptr),
       worker_manager (nullptr), work_q (nullptr), free_q (nullptr), list_rh (nullptr), bv_rh (nullptr),
       pool (nullptr), cur_buf (nullptr), px_stats (nullptr)
   {
@@ -6401,6 +6683,7 @@ private:
       {
 	return err_code;
       }
+    ACCESS_SPEC_HASH_PROBE_SPEC (m_dist_xasl->spec_list).probe_state->exch_worker = true;
 
     m_scan_func_ptr = (UINTPTR *) db_private_alloc (&thread_ref, (size_t) (downstream_depth + 1) * sizeof (UINTPTR));
     if (m_scan_func_ptr == nullptr)
@@ -6903,7 +7186,6 @@ hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch
 	{
 	  HJOIN_EXCH_BUF *full = exch->cur_buf;
 	  exch->cur_buf = nullptr;
-	  exch->buffers_sent++;
 	  if (!exch->work_q->push (full))
 	    {
 	      return ER_FAILED;
@@ -6939,9 +7221,7 @@ hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch
       obuf->row_cnt = 1;
       obuf->is_oversize = true;
 
-      exch->oversize_rows++;
       exch->queued_rows++;
-      exch->buffers_sent++;
       if (!exch->work_q->push (obuf))
 	{
 	  return ER_FAILED;
@@ -6953,7 +7233,6 @@ hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch
     {
       HJOIN_EXCH_BUF *full = exch->cur_buf;
       exch->cur_buf = nullptr;
-      exch->buffers_sent++;
       if (!exch->work_q->push (full))
 	{
 	  return ER_FAILED;
@@ -7105,7 +7384,6 @@ qexec_execute_hash_probe_exchange (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
       exch->serial_bytes += hjoin_upstream_row_bytes (&exch->upstream);
       if (exch->serial_bytes < exch->threshold_bytes)
 	{
-	  exch->serial_rows++;
 	  return qexec_execute_hash_probe (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
 	}
 
@@ -7116,7 +7394,6 @@ qexec_execute_hash_probe_exchange (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 	}
       if (!exch->promoted)
 	{
-	  exch->serial_rows++;
 	  return qexec_execute_hash_probe (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
 	}
       /* Promoted on a brand-new upstream row (HJOIN_PROBE_INIT): enqueue this exact row below. */
@@ -7160,11 +7437,6 @@ hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_S
   hjoin_px_exchange *exch = root_xasl->px_exchange;
   if (!exch->promoted || exch->finished)
     {
-      if (!exch->promoted && exch->dist_xasl != nullptr && exch->dist_xasl->spec_list != nullptr)
-	{
-	  HASHPROBE_STATS *st = &ACCESS_SPEC_HASH_PROBE_SPEC (exch->dist_xasl->spec_list).stats;
-	  st->exch_serial_rows = exch->serial_rows;
-	}
       exch->finished = true;
       return NO_ERROR;
     }
@@ -7177,7 +7449,6 @@ hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_S
 	{
 	  HJOIN_EXCH_BUF *partial = exch->cur_buf;
 	  exch->cur_buf = nullptr;
-	  exch->buffers_sent++;
 	  if (!exch->work_q->push (partial))
 	    {
 	      normal_eof = false;
@@ -7245,10 +7516,6 @@ hjoin_px_exchange_finish (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_S
       if (exch->dist_xasl != nullptr && exch->dist_xasl->spec_list != nullptr)
 	{
 	  HASHPROBE_STATS *st = &ACCESS_SPEC_HASH_PROBE_SPEC (exch->dist_xasl->spec_list).stats;
-	  st->exch_serial_rows = exch->serial_rows;
-	  st->exch_queued_rows = exch->queued_rows;
-	  st->exch_buffers = exch->buffers_sent;
-	  st->exch_oversize_rows = exch->oversize_rows;
 	  st->exch_workers = (UINT32) exch->num_workers;
 	}
       return NO_ERROR;
