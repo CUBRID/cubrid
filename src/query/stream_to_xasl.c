@@ -4056,16 +4056,28 @@ stx_build_hash_probe_spec_type (THREAD_ENTRY * thread_p, char *ptr, HASH_PROBE_S
 
       ptr = stx_unpack_domain (thread_p, ptr, &kd->probe_dom);
       ptr = stx_unpack_domain (thread_p, ptr, &kd->build_dom);
+      if (ptr == NULL || kd->probe_dom == NULL || kd->build_dom == NULL)
+	{
+	  goto exit_on_error;
+	}
       ptr = or_unpack_int (ptr, &kinds);
       kd->probe_conv_kind = kinds & 0xFF;
       kd->build_conv_kind = (kinds >> 8) & 0xFF;
       if ((kinds >> 16) & 1)
 	{
 	  ptr = stx_unpack_domain (thread_p, ptr, &kd->common_dom);
+	  if (ptr == NULL || kd->common_dom == NULL)
+	    {
+	      goto exit_on_error;
+	    }
 	}
       kd->probe_conv = hjoin_key_converter (kd->probe_conv_kind, TP_DOMAIN_TYPE (kd->probe_dom), kd->common_dom);
       kd->build_conv = hjoin_key_converter (kd->build_conv_kind, TP_DOMAIN_TYPE (kd->build_dom), kd->common_dom);
       ptr = stx_unpack_decided_compare (ptr, &kd->compare);
+      if (ptr == NULL)
+	{
+	  goto exit_on_error;
+	}
 
       assert ((kd->probe_conv_kind != DOMAIN_HASH_KEY_COERCED || TP_DOMAIN_TYPE (kd->probe_dom) == DB_TYPE_JSON)
 	      && (kd->build_conv_kind != DOMAIN_HASH_KEY_COERCED || TP_DOMAIN_TYPE (kd->build_dom) == DB_TYPE_JSON));

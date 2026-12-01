@@ -9929,7 +9929,7 @@ scan_batch_keep_matches (const SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsid
 	      || (keep->gby_prog == in->gby->proj_prog && keep->gby_n_aggs == in->gby->n_aggs
 		  && keep->gby_n_keys == in->gby->n_keys)) && keep->for_consumer == for_consumer
 	  && keep->pred_attr_cache == in->pred_attr_cache && keep->rest_attr_cache == in->rest_attr_cache
-	  && keep->vd == in->vd && keep->has_rtf == (in->rtf_list != NULL) && in->rtf_list == NULL);
+	  && keep->vd == in->vd && !keep->has_rtf && in->rtf_list == NULL);
 }
 
 /* the keep's objects, not the keep: the next open fills it again */

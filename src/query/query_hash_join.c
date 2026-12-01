@@ -297,6 +297,7 @@ struct hjoin_probe_state
 /* *INDENT-OFF* */
   std::vector<QFILE_LIST_ID *> extra_probe_spill[HJOIN_MAX_NUM_PARTS];
   std::mutex spill_merge_mutex;
+  int spill_merge_err = NO_ERROR;
 /* *INDENT-ON* */
   bool is_worker;
   bool on_trace;
@@ -945,7 +946,7 @@ hjoin_val_in_val_list (const VAL_LIST * val_list, const DB_VALUE * target)
 
 static XASL_NODE *
 hjoin_find_rtf_target_stage (XASL_NODE * root_xasl, XASL_NODE * probe_xasl, const HASH_PROBE_SPEC_TYPE * spec,
-			     DB_VALUE ** out_key_vals)
+			     DB_VALUE ** out_key_vals, bool * out_key_is_outer)
 {
   if (root_xasl == NULL || probe_xasl == NULL || root_xasl->spec_list == NULL || root_xasl->val_list == NULL)
     {
@@ -1004,10 +1005,14 @@ hjoin_find_rtf_target_stage (XASL_NODE * root_xasl, XASL_NODE * probe_xasl, cons
   bool has_outer_key = false;
   for (int i = 0; i < spec->key_cnt; i++)
     {
-      if (key_depths[i] < target_depth)
+      bool is_outer = (key_depths[i] < target_depth);
+      if (out_key_is_outer != NULL)
+	{
+	  out_key_is_outer[i] = is_outer;
+	}
+      if (is_outer)
 	{
 	  has_outer_key = true;
-	  break;
 	}
     }
 
@@ -1078,7 +1083,7 @@ hjoin_prepare_chain_before_aptrs (XASL_NODE * root_xasl)
 	{
 	  spec->build_xasl->proc.hashbuild.key_domains = spec->key_domains;
 	  spec->build_xasl->proc.hashbuild.want_rtf =
-	    rtf_enabled && (hjoin_find_rtf_target_stage (root_xasl, x, spec, NULL) != NULL);
+	    rtf_enabled && (hjoin_find_rtf_target_stage (root_xasl, x, spec, NULL, NULL) != NULL);
 	  memset (&spec->build_xasl->proc.hashbuild.stats, 0, sizeof (HASHBUILD_STATS));
 	  spec->build_xasl->proc.hashbuild.stats.rtf_keys = -1;
 	}
@@ -1124,7 +1129,8 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
       if (bs != NULL && bs->rtf != NULL && bx->proc.hashbuild.want_rtf)
 	{
 	  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];
-	  XASL_NODE *target = hjoin_find_rtf_target_stage (root_xasl, x, spec, key_vals);
+	  bool key_is_outer[HJOIN_RTF_MAX_KEYS] = { false };
+	  XASL_NODE *target = hjoin_find_rtf_target_stage (root_xasl, x, spec, key_vals, key_is_outer);
 	  if (target != NULL)
 	    {
 	      if (target->rtf_list == NULL)
@@ -1146,6 +1152,7 @@ hjoin_prepare_chain_after_aptrs (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,
 		  for (int k = 0; k < spec->key_cnt; k++)
 		    {
 		      e->key_vals[k] = key_vals[k];
+		      e->key_is_outer[k] = key_is_outer[k];
 		    }
 		  e->key_domains = spec->key_domains;
 		  e->active = true;
@@ -1750,7 +1757,16 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 
   hjoin_build_clear (thread_p, build_xasl);
 
-  bs = new HJOIN_BUILD_STATE ();
+/* *INDENT-OFF* */
+  try
+    {
+      bs = new HJOIN_BUILD_STATE ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      bs = NULL;
+    }
+/* *INDENT-ON* */
   if (bs == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_BUILD_STATE));
@@ -2794,7 +2810,15 @@ hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_
 	      QFILE_FREE_AND_INIT_LIST_ID (w->w_build_spill[p]);
 	      continue;
 	    }
-	  bs->extra_build_spill[p].push_back (w->w_build_spill[p]);
+	  try
+	    {
+	      bs->extra_build_spill[p].push_back (w->w_build_spill[p]);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID *));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 	  w->w_build_spill[p] = NULL;
 	}
     }
@@ -3233,9 +3257,20 @@ hjoin_px_build_leader_append (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
 	  if (list->tuple_cnt > 0 && p >= bs->resident_parts && (bs->rtf == NULL || in_filter))
 	    {
 	      assert (bs->spilled);
+	      try
+		{
+		  bs->extra_build_spill[p].push_back (list);
+		}
+	      catch (const std::bad_alloc &)
+		{
+		  qfile_destroy_list (thread_p, list);
+		  QFILE_FREE_AND_INIT_LIST_ID (list);
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID *));
+		  err = ER_OUT_OF_VIRTUAL_MEMORY;
+		  break;
+		}
 	      bs->total_rows += (UINT64) list->tuple_cnt;
 	      bs->spilled_rows += (UINT64) list->tuple_cnt;
-	      bs->extra_build_spill[p].push_back (list);
 	      continue;
 	    }
 	  if (list->tuple_cnt > 0)
@@ -3490,7 +3525,17 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
 
   hjoin_probe_clear (thread_p, probe_xasl);
 
-  HJOIN_PROBE_STATE *ps = new HJOIN_PROBE_STATE ();
+  HJOIN_PROBE_STATE *ps = NULL;
+/* *INDENT-OFF* */
+  try
+    {
+      ps = new HJOIN_PROBE_STATE ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      ps = NULL;
+    }
+/* *INDENT-ON* */
   if (ps == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_PROBE_STATE));
@@ -3689,16 +3734,26 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 	      hjoin_stat_range_add (&lps->exch_probe_rows, wps->probe_rows, first);
 	      hjoin_stat_range_add (&lps->exch_matched_rows, wps->matched_rows, first);
 	    }
-	  if (!has_error)
+	  if (!has_error && lps->spill_merge_err == NO_ERROR)
 	    {
+/* *INDENT-OFF* */
 	      for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
 		{
 		  if (wps->probe_spill[p] != NULL && wps->probe_spill[p]->tuple_cnt > 0)
 		    {
-		      lps->extra_probe_spill[p].push_back (wps->probe_spill[p]);
-		      wps->probe_spill[p] = NULL;
+		      try
+			{
+			  lps->extra_probe_spill[p].push_back (wps->probe_spill[p]);
+			  wps->probe_spill[p] = NULL;
+			}
+		      catch (const std::bad_alloc &)
+			{
+			  lps->spill_merge_err = ER_OUT_OF_VIRTUAL_MEMORY;
+			  break;
+			}
 		    }
 		}
+/* *INDENT-ON* */
 	    }
 	}
 
@@ -5062,7 +5117,20 @@ private:
 	    std::vector<uint8_t> & pbm = m_ctx->page_matched[page_idx];
 	    if (pbm.size () < (size_t) tpl_cnt)
 	      {
-		pbm.assign ((size_t) tpl_cnt, 0);
+		try
+		  {
+		    pbm.assign ((size_t) tpl_cnt, 0);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) tpl_cnt);
+		    m_ctx->err_messages.move_top_error_message_to_this ();
+		    m_ctx->interrupt.set_code (
+		      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    qmgr_free_old_page (&thread_ref, pg, ref.tfile);
+		    stop = true;
+		    break;
+		  }
 	      }
 	    bm = pbm.data ();
 	  }
@@ -5485,31 +5553,41 @@ hjoin_p2_px_collect_pages (THREAD_ENTRY * thread_p, QFILE_LIST_ID * p_list, std:
       return err;
     }
 
-  if (sscan.sector_info.membuf_tfile != nullptr)
+  try
     {
-      for (int pid = 0; pid <= sscan.sector_info.membuf_tfile->membuf_last; pid++)
+      if (sscan.sector_info.membuf_tfile != nullptr)
 	{
-	  hjoin_p2_page_ref ref;
-	  ref.vpid.volid = NULL_VOLID;
-	  ref.vpid.pageid = pid;
-	  ref.tfile = sscan.sector_info.membuf_tfile;
-	  out_pages.push_back (ref);
+	  for (int pid = 0; pid <= sscan.sector_info.membuf_tfile->membuf_last; pid++)
+	    {
+	      hjoin_p2_page_ref ref;
+	      ref.vpid.volid = NULL_VOLID;
+	      ref.vpid.pageid = pid;
+	      ref.tfile = sscan.sector_info.membuf_tfile;
+	      out_pages.push_back (ref);
+	    }
+	}
+
+      for (int s = 0; s < sscan.sector_info.sector_cnt; s++)
+	{
+	  VSID vsid = sscan.sector_info.sectors[s].vsid;
+	  UINT64 bm = sscan.sector_info.sectors[s].page_bitmap;
+	  QMGR_TEMP_FILE *tf = (QMGR_TEMP_FILE *) sscan.sector_info.tfiles[s];
+	  VPID vpid;
+	  while (qfile_sector_bitmap_next_vpid (&vsid, &bm, &vpid))
+	    {
+	      hjoin_p2_page_ref ref;
+	      ref.vpid = vpid;
+	      ref.tfile = tf;
+	      out_pages.push_back (ref);
+	    }
 	}
     }
-
-  for (int s = 0; s < sscan.sector_info.sector_cnt; s++)
+  catch (const std::bad_alloc &)
     {
-      VSID vsid = sscan.sector_info.sectors[s].vsid;
-      UINT64 bm = sscan.sector_info.sectors[s].page_bitmap;
-      QMGR_TEMP_FILE *tf = (QMGR_TEMP_FILE *) sscan.sector_info.tfiles[s];
-      VPID vpid;
-      while (qfile_sector_bitmap_next_vpid (&vsid, &bm, &vpid))
-	{
-	  hjoin_p2_page_ref ref;
-	  ref.vpid = vpid;
-	  ref.tfile = tf;
-	  out_pages.push_back (ref);
-	}
+      qfile_close_list_sector_scan (thread_p, &sscan);
+      out_pages.clear ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_p2_page_ref));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
   qfile_close_list_sector_scan (thread_p, &sscan);
@@ -5625,7 +5703,15 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
       return NO_ERROR;
     }
 
-  hjoin_p2_px_ctx *ctx = new hjoin_p2_px_ctx ();
+  hjoin_p2_px_ctx *ctx = nullptr;
+  try
+    {
+      ctx = new hjoin_p2_px_ctx ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      ctx = nullptr;
+    }
   if (ctx == nullptr)
     {
       wm->release_workers ();
@@ -5669,10 +5755,18 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 
   if (ctx->is_buildvalue)
     {
-      ctx->bv_rh = new
-	parallel_scan::result_handler<parallel_scan::RESULT_TYPE::BUILDVALUE_OPT> (ctx->query_id, &ctx->interrupt,
-										   &ctx->err_messages, w_cnt,
-										   root_xasl->proc.buildvalue.agg_list);
+      try
+	{
+	  ctx->bv_rh = new
+	    parallel_scan::result_handler<parallel_scan::RESULT_TYPE::BUILDVALUE_OPT> (ctx->query_id, &ctx->interrupt,
+										       &ctx->err_messages, w_cnt,
+										       root_xasl->proc.buildvalue.
+										       agg_list);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  ctx->bv_rh = nullptr;
+	}
       if (ctx->bv_rh == nullptr)
 	{
 	  hjoin_p2_px_destroy (thread_p, ctx);
@@ -5689,10 +5783,17 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
     }
   else
     {
-      ctx->list_rh = new
-	parallel_scan::result_handler<parallel_scan::RESULT_TYPE::MERGEABLE_LIST> (ctx->query_id, &ctx->interrupt,
-										   &ctx->err_messages, w_cnt,
-										   root_xasl);
+      try
+	{
+	  ctx->list_rh = new
+	    parallel_scan::result_handler<parallel_scan::RESULT_TYPE::MERGEABLE_LIST> (ctx->query_id, &ctx->interrupt,
+										       &ctx->err_messages, w_cnt,
+										       root_xasl);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  ctx->list_rh = nullptr;
+	}
       if (ctx->list_rh == nullptr)
 	{
 	  hjoin_p2_px_destroy (thread_p, ctx);
@@ -5922,6 +6023,12 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   HJOIN_BUILD_STATE *bs = (ps != NULL) ? ps->build_state : NULL;
   int err = NO_ERROR;
   (void) stage_level;
+
+  if (ps != NULL && ps->spill_merge_err != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ps->spill_merge_err, 1, sizeof (QFILE_LIST_ID *));
+      return ps->spill_merge_err;
+    }
 
   if (ps == NULL || bs == NULL || !bs->spilled)
     {
@@ -6263,7 +6370,20 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
 #if defined (SERVER_MODE)
 		  if (p2_ctx != nullptr)
 		    {
-		      p2_ctx->page_matched.resize (p2_ctx->pages.size ());
+/* *INDENT-OFF* */
+		      try
+			{
+			  p2_ctx->page_matched.resize (p2_ctx->pages.size ());
+			}
+		      catch (const std::bad_alloc &)
+			{
+			  hjoin_ht_destroy (ht_p);
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+				  p2_ctx->pages.size () * sizeof (std::vector<uint8_t>));
+			  err = ER_OUT_OF_VIRTUAL_MEMORY;
+			  break;
+			}
+/* *INDENT-ON* */
 		    }
 		  else
 #endif /* SERVER_MODE */
@@ -7318,8 +7438,16 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
   exch->num_workers = w_cnt;
   exch->pool_cnt = pool_cnt;
 
-  exch->work_q = new parallel_query::thread_safe_queue<void *> (q_cap);
-  exch->free_q = new parallel_query::thread_safe_queue<void *> (q_cap);
+  try
+    {
+      exch->work_q = new parallel_query::thread_safe_queue<void *> (q_cap);
+      exch->free_q = new parallel_query::thread_safe_queue<void *> (q_cap);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *) * q_cap);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   exch->pool = (HJOIN_EXCH_BUF *) calloc ((size_t) pool_cnt, sizeof (HJOIN_EXCH_BUF));
   if (exch->work_q == nullptr || exch->free_q == nullptr || exch->pool == nullptr)
     {
@@ -7361,11 +7489,18 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
 
   if (exch->is_buildvalue)
     {
-      exch->bv_rh = new
-	parallel_scan::result_handler<parallel_scan::RESULT_TYPE::BUILDVALUE_OPT> (exch->query_id, &exch->interrupt,
-										   &exch->err_messages, w_cnt,
-										   exch->root_xasl->proc.buildvalue.
-										   agg_list);
+      try
+	{
+	  exch->bv_rh = new
+	    parallel_scan::result_handler<parallel_scan::RESULT_TYPE::BUILDVALUE_OPT> (exch->query_id, &exch->interrupt,
+										       &exch->err_messages, w_cnt,
+										       exch->root_xasl->proc.buildvalue.
+										       agg_list);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  exch->bv_rh = nullptr;
+	}
       if (exch->bv_rh == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*exch->bv_rh));
@@ -7380,10 +7515,17 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
     }
   else
     {
-      exch->list_rh = new
-	parallel_scan::result_handler<parallel_scan::RESULT_TYPE::MERGEABLE_LIST> (exch->query_id, &exch->interrupt,
-										   &exch->err_messages, w_cnt,
-										   exch->root_xasl);
+      try
+	{
+	  exch->list_rh = new
+	    parallel_scan::result_handler<parallel_scan::RESULT_TYPE::MERGEABLE_LIST> (exch->query_id, &exch->interrupt,
+										       &exch->err_messages, w_cnt,
+										       exch->root_xasl);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  exch->list_rh = nullptr;
+	}
       if (exch->list_rh == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*exch->list_rh));
@@ -7591,7 +7733,17 @@ hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
 
   hjoin_px_exchange_destroy (thread_p, root_xasl);
 
-  hjoin_px_exchange *exch = new hjoin_px_exchange ();
+  hjoin_px_exchange *exch = nullptr;
+/* *INDENT-OFF* */
+  try
+    {
+      exch = new hjoin_px_exchange ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      exch = nullptr;
+    }
+/* *INDENT-ON* */
   if (exch == nullptr)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_px_exchange));

@@ -78,9 +78,9 @@ static PT_NODE *make_namelist_from_projected_segs (QO_ENV * env, QO_PLAN * plan)
 static PT_NODE *make_namelist_from_bitset (QO_ENV * env, BITSET * bitset, bool check_func_index_segs);
 
 static XASL_NODE *gen_outer (QO_ENV *, QO_PLAN *, BITSET *, XASL_NODE *, XASL_NODE *, XASL_NODE *);
+static bool qo_hjoin_should_swap (QO_PLAN * plan);
 static XASL_NODE *gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueries,
 				XASL_NODE * inner_scans, XASL_NODE * fetches, XASL_NODE * xasl);
-static bool qo_hjoin_should_swap (QO_PLAN * plan);
 static XASL_NODE *gen_inner (QO_ENV *, QO_PLAN *, BITSET *, BITSET *, XASL_NODE *, XASL_NODE *, int);
 static XASL_NODE *preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl);
 

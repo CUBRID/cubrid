@@ -190,7 +190,8 @@ struct hjoin_rtf_entry
   const HJOIN_RUNTIME_FILTER *rtf;	/* owned by build_xasl->proc.hashbuild.build_state */
   XASL_NODE *build_xasl;	/* owner HASHBUILD_PROC for trace stats */
   int key_cnt;			/* 1 .. HJOIN_RTF_MAX_KEYS */
-  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];	/* probe key DB_VALUE slots in driving scan's val_list */
+  DB_VALUE *key_vals[HJOIN_RTF_MAX_KEYS];	/* probe key DB_VALUE slots (target or outer stage val_list) */
+  bool key_is_outer[HJOIN_RTF_MAX_KEYS];	/* true iff key_vals[k] belongs to a stage strictly outer to target */
   const HJOIN_KEY_DOMAIN *key_domains;	/* [key_cnt] borrowed from probe_spec */
   INT64 rows;
   INT64 dropped;

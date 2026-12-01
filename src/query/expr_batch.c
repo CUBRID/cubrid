@@ -199,9 +199,9 @@ struct eb_vec_src
 {
   const DB_VALUE *value;	/* EB_VK_SCALAR: the DB_VALUE, or ... */
   DB_VALUE *const *cell;	/* ... the program cell holding its address (read after the prologues ran) */
+  int precision;		/* column/cast domain precision (NUMERIC precision or CHAR/VARCHAR length) */
+  short scale;			/* NUMERIC column/cast domain scale */
   unsigned char conv;		/* eb_scalar_conv */
-  short precision;		/* NUMERIC column: the domain's precision and scale (the row path's DB_VALUE domain) */
-  short scale;
   unsigned char packed_domain;	/* a NUMERIC cast into (precision, scale): packed as that domain, as a column is */
 };
 
@@ -1110,7 +1110,7 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
   col->max_bytes = max_bytes;
   col->scratch = NULL;
   col->scratch_set = NULL;
-  plan->vsrc[vec].precision = (short) loc.precision;
+  plan->vsrc[vec].precision = loc.precision;
   plan->vsrc[vec].scale = (short) loc.scale;
   return vec;
 }
@@ -2357,6 +2357,14 @@ eb_build_rtf_leaf (EB_BUILD * b)
 
 	  if (!eb_slot_lookup (b, e->key_vals[k], &attrid, &attr_cache))
 	    {
+	      if (!e->key_is_outer[k])
+		{
+		  /* A local key missing from b->slots (e.g., TYPE_OID, TYPE_SHARED_ATTR_ID, TYPE_CLASS_ATTR_ID,
+		   * TYPE_CLASSOID) is not populated in target->val_list before batch filtering; keep this entry on
+		   * the row RTF path. */
+		  ok = false;
+		  break;
+		}
 	      EB_RTF_KEY *rk = &slot.keys[k];
 	      rk->vec = -1;
 	      rk->col = -1;
@@ -7176,13 +7184,9 @@ expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan)
     }
 }
 
-/* The runtime filter of the open that reuses the plan.  A hash build makes the filter once per run of its
- * join and hjoin_chain_release_rtfs () frees it once the target's scans are closed, so a plan built under one run of the
- * join may be opened again under the next (the join inside a correlated subquery) with another filter, or none.
- * rtf_contains marks a plan built with the filter's term (eb_build_rtf_leaf () alone sets it): a plan built with
- * the term takes a filter whose keys compare as its key column does (both DATE, or both integers) and declines
- * none; a plan built without one takes none.  The term is the chain's last (eb_build_rtf_leaf ()); the array has
- * room for it from the build. */
+/* Check whether a cached batch plan can be reused with the current open's runtime filter list.
+ * Plans with runtime filters are rebuilt per open so entry->in_batch flags, domains, and filter
+ * pointers stay exact. */
 bool
 expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_list)
 {

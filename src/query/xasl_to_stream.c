@@ -7895,7 +7895,7 @@ xts_pack_hash_probe_keys (char *ptr, const HASH_PROBE_SPEC_TYPE * spec)
 {
   bool fixed = (spec->key_cnt > 0 && spec->build_xasl != NULL);
   REGU_VARIABLE_LIST pnode = spec->probe_key_list;
-  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = pnode->next)
+  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = (pnode != NULL) ? pnode->next : NULL)
     {
       TP_DOMAIN *po, *bo, *pd, *bd;
       fixed = xts_resolve_hash_probe_key_pair (spec, i, pnode, &po, &bo, &pd, &bd);
@@ -7933,7 +7933,7 @@ xts_sizeof_hash_probe_keys (const HASH_PROBE_SPEC_TYPE * spec)
 {
   bool fixed = (spec->key_cnt > 0 && spec->build_xasl != NULL);
   REGU_VARIABLE_LIST pnode = spec->probe_key_list;
-  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = pnode->next)
+  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = (pnode != NULL) ? pnode->next : NULL)
     {
       TP_DOMAIN *po, *bo, *pd, *bd;
       fixed = xts_resolve_hash_probe_key_pair (spec, i, pnode, &po, &bo, &pd, &bd);
