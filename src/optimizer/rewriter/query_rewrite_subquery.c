@@ -77,7 +77,7 @@ static PT_NODE *qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
  * the enclosing query leave its WHERE for the new spec's ON, reading the inner columns through the derived
  * table's select list, and the rest stays inside with the tables, their join order and their hints.  The
  * derived table runs once, before the enclosing query.  It is run as the subquery again where running the subquery
- * for each outer row costs far less than building it (pt_plan_semi_anti_joins (), CBRD-27929).
+ * for each outer row costs far less than building and joining it (pt_plan_semi_anti_joins (), CBRD-27929).
  *
  * This runs after pt_check_semi_anti_join (), so the joins it builds are never checked there; the
  * direct-join invariant is reused explicitly below instead.

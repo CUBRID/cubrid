@@ -87,6 +87,10 @@ extern void qo_plan_lite_print (QO_PLAN * plan, FILE * f, int howfar);
 /* maximum number of functions that can be optimized */
 #define ANALYTIC_OPT_MAX_FUNCTIONS              32
 
+/* a SEMI / ANTI JOIN spec is run as its subquery when building and joining the derived table costs more than this many
+ * times the subquery run for each outer row */
+#define SEMI_ANTI_SUBQUERY_COST_RATIO           2.0
+
 typedef struct hashable HASHABLE;
 struct hashable
 {
@@ -23755,6 +23759,7 @@ pt_plan_query_summary (PARSER_CONTEXT * parser, PT_NODE * select_node)
       summary->variable_cpu_cost = plan->variable_cpu_cost;
       summary->variable_io_cost = plan->variable_io_cost;
       summary->cardinality = (plan->info)->group_rows;
+      summary->projected_size = (plan->info)->projected_size;
       summary->xasl = NULL;
       select_node->info.query.q.select.qo_summary = summary;
     }
@@ -23898,7 +23903,8 @@ pt_get_semi_anti_outer_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_
 
 /*
  * pt_plan_semi_anti_joins () - run a SEMI / ANTI JOIN spec unnested from a subquery as that subquery again, where
- *      running the subquery for each row of the table its ON reads costs far less than building the derived table
+ *      running the subquery for each row of the table its ON reads costs far less than building and joining the derived
+ *      table
  *   return: none
  *   parser(in): context
  *   select_node(in/out): of PT_SELECT type
@@ -23916,7 +23922,7 @@ pt_plan_semi_anti_joins (PARSER_CONTEXT * parser, PT_NODE * select_node)
 {
   PT_NODE *spec, *next_spec, *cond, *subq;
   QO_SUMMARY *summary;
-  double outer_rows, subq_cost, build_cost, cpu_cost, io_cost;
+  double outer_rows, subq_cost, join_cost, cpu_cost, io_cost;
 
   if (!parser->flag.set_host_var && parser->host_var_count > 0 && histogram_stmt_has_hv_predicate (parser, select_node))
     {
@@ -23950,22 +23956,24 @@ pt_plan_semi_anti_joins (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	  continue;
 	}
 
-      /* building the derived table and reading its rows, and running the subquery once */
+      /* building the derived table and joining its rows to the outer rows, and running the subquery once */
       subq_cost = -1.0;
-      build_cost = -1.0;
+      join_cost = -1.0;
       if (pt_plan_query_summary (parser, spec->info.spec.derived_table) && pt_plan_query_summary (parser, subq))
 	{
 	  summary = (QO_SUMMARY *) spec->info.spec.derived_table->info.query.q.select.qo_summary;
 	  qo_plan_compute_subquery_cost (spec->info.spec.derived_table, &cpu_cost, &io_cost);
-	  build_cost = cpu_cost + io_cost + summary->cardinality;
+	  join_cost = cpu_cost + io_cost;
+	  join_cost += qo_plan_compute_derived_join_cost (outer_rows, summary->cardinality, summary->projected_size);
 	  qo_plan_compute_subquery_cost (subq, &cpu_cost, &io_cost);
 	  subq_cost = cpu_cost + io_cost;
 	}
 
-      /* run once for each row of the table the ON reads, the subquery is kept only when it costs a tenth of the
-       * derived table: the conditions of the table are counted only when it is the one table read, and the plan of the
-       * query is not known here */
-      if (subq_cost < 0.0 || outer_rows * subq_cost * 10.0 >= build_cost || pt_has_error (parser))
+      /* run once for each row of the table the ON reads, the subquery is kept only when it costs far less than the
+       * join: the conditions of the table are counted only when it is the one table read, and the plan of the query is
+       * not known here */
+      if (subq_cost < 0.0 || outer_rows * subq_cost * SEMI_ANTI_SUBQUERY_COST_RATIO >= join_cost
+	  || pt_has_error (parser))
 	{
 	  parser_free_tree (parser, cond);
 	  continue;

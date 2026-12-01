@@ -1910,6 +1910,43 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
 }
 
 /*
+ * qo_plan_compute_derived_join_cost () - the cost of joining the rows of a derived table, once it is built, to the
+ *	outer rows: its rows written to a list file, and a nested-loop or a hash join reading them, the cheaper
+ *   return: the cost
+ *   outer_rows(in): the rows joined to the derived table
+ *   derived_rows(in): the rows of the derived table
+ *   projected_size(in): the size of a row of the derived table
+ *
+ * Note: costed as qo_sort_cost () writes a list file, qo_nljoin_cost () scans it for each outer row and
+ *   qo_hjoin_cost () builds on it, without the partitions of a hash join larger than memory.
+ */
+double
+qo_plan_compute_derived_join_cost (double outer_rows, double derived_rows, int projected_size)
+{
+  double pages, list_cost, nljoin_cost, hjoin_cost;
+
+  pages = derived_rows * (double) projected_size / (double) IO_PAGESIZE;
+  if (pages < 1.0)
+    {
+      pages = 1.0;
+    }
+
+  list_cost = TEMP_SETUP_COST + derived_rows * (double) QO_CPU_WEIGHT + pages * QO_COST_SEQ_PAGE;
+
+  /* the list file scanned for each outer row */
+  nljoin_cost = outer_rows * derived_rows * (double) QO_CPU_WEIGHT;
+  nljoin_cost += (outer_rows + SSCAN_DEFAULT_CARD) * pages * QO_COST_SEQ_PAGE;
+
+  /* the list file scanned once to build the hash table */
+  hjoin_cost = derived_rows * (double) QO_CPU_WEIGHT + pages * QO_COST_SEQ_PAGE;
+  hjoin_cost += derived_rows * QO_CPU_WEIGHT * HJ_BUILD_CPU_OVERHEAD_FACTOR;
+  hjoin_cost += outer_rows * QO_CPU_WEIGHT * HJ_PROBE_CPU_OVERHEAD_FACTOR;
+  hjoin_cost += HJ_MEM_ALLOC_CONSTANT + pages * QO_COST_SEQ_PAGE;
+
+  return list_cost + MIN (nljoin_cost, hjoin_cost);
+}
+
+/*
  * qo_walk_plan_tree () - applies a callback to every plan in a plan tree
  *                        and stops on errors
  *   return:  the error of the first callback function that returns something
