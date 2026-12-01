@@ -935,7 +935,9 @@ sm_define_view_tables_spec (void)
       "[cls].[comment] AS [table_comment], "
       "[cls].[created_time] AS [create_time], "
       "[cls].[updated_time] AS [update_time], "
-      "DECODE (class_stats_strategy_by_oid ([cls].[class_of]), 0, 'SAMPLING', 1, 'FULLSCAN') AS [statistics_strategy], "
+      /* one read per row; NVL, as ELT gives a NULL index the value of the row before */
+      "CAST (ELT (NVL (class_stats_strategy_by_oid ([cls].[class_of]) + 1, 0), 'SAMPLING', 'FULLSCAN') "
+        "AS VARCHAR (8)) AS [statistics_strategy], "
       "class_last_analyzed_by_oid ([cls].[class_of]) AS [last_analyzed] "
     "FROM "
       /* CT_CLASS_NAME */

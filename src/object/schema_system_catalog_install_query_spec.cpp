@@ -42,11 +42,9 @@ sm_define_view_class_spec (void)
 	  "CASE [c].[class_type] WHEN 0 THEN 'CLASS' WHEN 1 THEN 'VCLASS' ELSE 'UNKNOWN' END AS [class_type], "
 	  "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END AS [is_system_class], "
 	  "CASE [c].[tde_algorithm] WHEN 0 THEN 'NONE' WHEN 1 THEN 'AES' WHEN 2 THEN 'ARIA' END AS [tde_algorithm], "
-	  "CASE class_stats_strategy_by_oid ([c].[class_of]) "
-            "WHEN 0 THEN 'SAMPLING' "
-            "WHEN 1 THEN 'FULLSCAN' "
-            "ELSE NULL "
-            "END AS [statistics_strategy], "
+	  /* one read per row; NVL, as ELT gives a NULL index the value of the row before */
+	  "CAST (ELT (NVL (class_stats_strategy_by_oid ([c].[class_of]) + 1, 0), 'SAMPLING', 'FULLSCAN') "
+	    "AS VARCHAR (8)) AS [statistics_strategy], "
 	  "CASE "
 	    "WHEN [c].[sub_classes] IS NULL THEN 'NO' "
 	    /* CT_PARTITION_NAME */
