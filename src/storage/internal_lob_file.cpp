@@ -991,7 +991,8 @@ internal_lob_temp_spool::~internal_lob_temp_spool ()
 int
 internal_lob_temp_spool::append (THREAD_ENTRY *thread_p, const char *data, int size)
 {
-  char page[IO_MAX_PAGE_SIZE];
+  PAGE_PTR page;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
   int error;
 
   assert (size >= 0 && (data != NULL || size == 0));
@@ -1038,19 +1039,24 @@ internal_lob_temp_spool::append (THREAD_ENTRY *thread_p, const char *data, int s
 	      return error;
 	    }
 	}
-      else if (pgbuf_copy_to_area (thread_p, &m_tail_vpid, 0, in_page, page, true) == NULL)
+
+      /* written in place: a page left by the last append is fixed with what is already in it */
+      page = pgbuf_fix (thread_p, &m_tail_vpid, in_page == 0 ? NEW_PAGE : OLD_PAGE, PGBUF_LATCH_WRITE,
+			PGBUF_UNCONDITIONAL_LATCH);
+      if (page == NULL)
 	{
-	  /* the page is written whole, so it starts with what is already in it */
 	  ASSERT_ERROR_AND_SET (error);
 	  return error;
+	}
+      if (in_page == 0)
+	{
+	  pgbuf_set_page_ptype (thread_p, page, PAGE_AREA);
+	  pgbuf_set_tde_algorithm (thread_p, page, (TDE_ALGORITHM) m_tde_algo, true);
 	}
       memcpy (page + in_page, data, count);
-      if (pgbuf_copy_from_area (thread_p, &m_tail_vpid, 0, in_page + count, page, true, (TDE_ALGORITHM) m_tde_algo)
-	  == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (error);
-	  return error;
-	}
+      addr.pgptr = page;
+      log_skip_logging (thread_p, &addr);
+      pgbuf_set_dirty (thread_p, page, FREE);
       m_size += count;
       data += count;
       size -= count;
