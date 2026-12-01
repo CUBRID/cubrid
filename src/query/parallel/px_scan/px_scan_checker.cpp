@@ -1251,14 +1251,13 @@ namespace parallel_scan
 
     result |= check<false> (arg);
 
-    const bool block_index_spec =
-	    ((arg->instnum_pred || arg->instnum_val) && !is_renumberable_instnum (arg))
-	    || XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
-	    || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
-
-    /* atomic draw keeps an arbitrary N rows: fine on a heap, but a temp list is usually a sorted
-     * top-N idiom, so keep list specs serial. Renumbering (instnum_pred == NULL) is unaffected. */
-    const bool block_list_spec = (arg->instnum_pred != nullptr);
+    /* index keys and a temp list (possibly a sorted result) have a row order that ROWNUM must follow;
+     * only a heap has none, so inst_num runs in parallel on heap specs only */
+    const bool has_instnum = (arg->instnum_pred != nullptr || arg->instnum_val != nullptr);
+    const bool block_index_spec = has_instnum
+				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT)
+				  || XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT);
+    const bool block_list_spec = has_instnum;
 
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
