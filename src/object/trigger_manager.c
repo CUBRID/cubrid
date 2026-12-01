@@ -7470,20 +7470,12 @@ reset_trigger_cache_helper (const void *key, void *data, void *args)
 static void
 reset_trigger_caches (bool end_transaction)
 {
-  int save;
-
   if (!tr_Trigger_cache_modified)
     {
       return;
     }
 
-  er_stack_push ();
-  AU_DISABLE (save);
-
   (void) mht_map (tr_object_map, reset_trigger_cache_helper, &end_transaction);
-
-  AU_ENABLE (save);
-  er_stack_pop ();
 
   if (end_transaction)
     {
