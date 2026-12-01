@@ -443,14 +443,12 @@ error_exit:
       context_cnt = manager->num_parallel_threads;
       assert (context_cnt > 1);
 
-      /* calloc, as the contexts of a partitioned join are (hjoin_clear_manager frees both) */
-      contexts = (HASHJOIN_CONTEXT *) calloc (context_cnt, sizeof (HASHJOIN_CONTEXT));
+      contexts = (HASHJOIN_CONTEXT *) db_private_alloc (&thread_ref, context_cnt * sizeof (HASHJOIN_CONTEXT));
       if (contexts == nullptr)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, context_cnt * sizeof (HASHJOIN_CONTEXT));
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto error_exit;
 	}
+      memset (contexts, 0, context_cnt * sizeof (HASHJOIN_CONTEXT));
 
       for (context_index = 0; context_index < context_cnt; context_index++)
 	{
@@ -501,7 +499,7 @@ error_exit:
 	      clear_context (thread_ref, &contexts[context_index]);
 	    }
 
-	  free_and_init (contexts);
+	  db_private_free_and_init (&thread_ref, contexts);
 	}
 
       if (thread_is_on_trace (&thread_ref))
