@@ -850,6 +850,22 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHED, 1, "ANALYSIS");
 
+  /* The header's MVCC op log LSA moves when a record enters the prior list, and the header is written without the log
+   * up to it (logpb_flush_header (): a checkpoint, an archive, the archive removal).  After a crash it may then name a
+   * record that never reached the disk, past the end the analysis found; redo puts back the last MVCC op record it
+   * meets, but finds none when the redo range has none, and vacuum would then walk from a page that is not in this log
+   * (vacuum_recover_lost_block_data ()).  The cached block goes with it: its records past the end are lost with their
+   * transactions, whose changes are not on the data pages either (WAL), and with no record in the redo range vacuum
+   * looks for the last one backwards from the checkpoint, as the second case above says. */
+  if (!LSA_ISNULL (&log_Gl.hdr.mvcc_op_log_lsa) && !LSA_ISNULL (&end_redo_lsa)
+      && LSA_GT (&log_Gl.hdr.mvcc_op_log_lsa, &end_redo_lsa))
+    {
+      er_log_debug (ARG_FILE_LINE, "log_recovery: the header's mvcc_op_log_lsa (%lld|%d) is past the end of the log "
+		    "(%lld|%d), its vacuum block cache is reset", LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
+		    LSA_AS_ARGS (&end_redo_lsa));
+      logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
+    }
+
   log_Gl.chkpt_redo_lsa.store (start_redolsa);
 
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, rcv_tran_index);
