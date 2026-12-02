@@ -11,12 +11,12 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 | `bestspace_map/`, `btree_sort_merge/`, `double_write_buffer/`, `json_builder/`, `log_recovery/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
 | `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/` | own `main` | `test_<module>` |
 | `thread/` | own `main` | `test_thread`, `test_thread_wakeup` |
-| `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap performance`, `adv_func` and `adv_perf` by hand |
+| `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap functional` (the long form), `hashmap performance`, `adv_func` and `adv_perf` by hand |
 | `oos/` | GoogleTest | per case, see [oos/AGENTS.md](oos/AGENTS.md) |
 | `system_catalog/` | GoogleTest | `test_catalog_record_gaps` with DB fixtures |
 
 - Follow the framework the module already uses. A Catch2 `TEST_CASE` added to an own-`main` module is never compiled into a runner.
-- An own-`main` module must return non-zero on a failed check. Do not check with `assert` only: release builds define `NDEBUG`, and the test then passes whatever happens.
+- An own-`main` module must return non-zero, or abort, on a failed check. Do not check with `assert`: release builds define `NDEBUG`, and the test then passes whatever happens. Count failures and return them, or use `test_common::custom_assert` (`common/test_debug.hpp`), which aborts in every build.
 - `loaddb/` and `memory_monitor/` do not compile and are disabled inside `#[[ ... ]]` blocks.
 
 ## Build and Run

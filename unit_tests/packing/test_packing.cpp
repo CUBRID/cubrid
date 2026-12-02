@@ -16,6 +16,7 @@
  *
  */
 
+#include "test_debug.hpp"
 #include "test_packing.hpp"
 
 #include "dbtype.h"
@@ -66,7 +67,7 @@ namespace test_packing
     deserializator.unpack_short (sh1);
     deserializator.unpack_bigint (b1);
     deserializator.unpack_int_array (int_a, cnt);
-    assert (cnt == sizeof (int_a) / sizeof (int_a[0]));
+    test_common::custom_assert (cnt == sizeof (int_a) / sizeof (int_a[0]));
 
     for (size_t i = 0; i < sizeof (values) / sizeof (values[0]); i++)
       {
@@ -231,7 +232,7 @@ namespace test_packing
 	delete (it);
       }
 
-    assert (check_references () == true);
+    test_common::custom_assert (check_references () == true);
     unpin_all ();
   }
 
@@ -310,7 +311,7 @@ namespace test_packing
 	if (test_objects_unpack[i].is_equal (&test_objects[i]) == false)
 	  {
 	    res = -1;
-	    assert (false);
+	    test_common::custom_assert (false);
 	  }
       }
 
@@ -336,7 +337,7 @@ namespace test_packing
 
 	memset (buf[i]->get_buffer (), 33, buf[i]->get_buffer_size ());
 
-	assert (buf[i] != NULL);
+	test_common::custom_assert (buf[i] != NULL);
       }
 
     bm.unpin (buf[0]);
@@ -380,13 +381,13 @@ namespace test_packing
     int cnt_classes_unpack;
     unpacker.unpack_all (cnt_classes_unpack);
 
-    assert (cnt_classes_unpack = cnt_classes);
+    test_common::custom_assert (cnt_classes_unpack == cnt_classes);
     for (int i = 0; i < cnt_classes_unpack; i++)
       {
 	OID cl;
 	unpacker.unpack_all (cl);
 
-	assert (OID_EQ (&cl, &classes[i]));
+	test_common::custom_assert (OID_EQ (&cl, &classes[i]));
       }
 
     return 0;
@@ -415,27 +416,27 @@ namespace test_packing
 
     if (po_pack_1.i1 != po_unpack_1.i1)
       {
-	assert (false);
+	test_common::custom_assert (false);
 	return ER_FAILED;
       }
     if (po_pack_1.b1 != po_unpack_1.b1)
       {
-	assert (false);
+	test_common::custom_assert (false);
 	return ER_FAILED;
       }
     if (po_pack_1.sh1 != po_unpack_1.sh1)
       {
-	assert (false);
+	test_common::custom_assert (false);
 	return ER_FAILED;
       }
     if (po_pack_1.str1 != po_unpack_1.str1)
       {
-	assert (false);
+	test_common::custom_assert (false);
 	return ER_FAILED;
       }
     if (!po_pack_2.is_equal (&po_unpack_2))
       {
-	assert (false);
+	test_common::custom_assert (false);
 	return ER_FAILED;
       }
 
