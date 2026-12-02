@@ -275,6 +275,16 @@ static QO_SEGMENT *qo_eqclass_wrt (QO_EQCLASS *, BITSET *);
 static void qo_env_dump (QO_ENV *, FILE *);
 static int qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static bool qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static PT_NODE *qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+
+/* CBRD-28564: the node a loose index scan reads for a single tuple query, and whether every aggregate seen so far
+ * reads a plain column of it (qo_ils_agg_arg_pre ()) */
+typedef struct qo_ils_agg_check QO_ILS_AGG_CHECK;
+struct qo_ils_agg_check
+{
+  UINTPTR spec_id;
+  bool plain;
+};
 static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
@@ -8982,12 +8992,16 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 {
   PT_NODE *tree;
   int prefix_len = 0, i;
+  bool single_tuple;
+  QO_ILS_AGG_CHECK agg_check;
 
   /* check for nulls */
   if (env == NULL || nodep == NULL || index_entry == NULL)
     {
       return 0;
     }
+
+  agg_check.plain = true;
 
   /* loose scan has no point on single column index */
   if (!QO_ENTRY_MULTI_COL (index_entry))
@@ -9048,12 +9062,29 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;
     }
 
-  if (!pt_is_single_tuple (env->parser, env->pt_tree))
+  single_tuple = pt_is_single_tuple (env->parser, env->pt_tree);
+  if (single_tuple)
+    {
+      /* an aggregate skips the NULL a plain column of the node is in a row whose key is all NULL, so a single tuple
+       * query of such aggregates loses nothing with that row; NVL (c, 'z') or another node's column reads a value
+       * from it (CBRD-28564) */
+      agg_check.spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
+      agg_check.plain = true;
+      (void) parser_walk_tree (env->parser, tree->info.query.q.select.list, qo_ils_agg_arg_pre, &agg_check, NULL, NULL);
+      if (agg_check.plain)
+	{
+	  (void) parser_walk_tree (env->parser, tree->info.query.q.select.having, qo_ils_agg_arg_pre, &agg_check,
+				   NULL, NULL);
+	}
+    }
+
+  if (!single_tuple || !agg_check.plain)
     {
       /* if not a single tuple query, then we either have a GROUP BY clause or we don't have any kind of aggregation;
-       * a row whose key is all NULL is not in the index, so the loose scan would lose its group or its DISTINCT row.
-       * Such a row qualifies when no term is used, and CBRD-28564: also when the terms used do not reject it, as a
-       * NOT EXISTS whose subquery reads the key, an IS NULL or the ON condition of an outer join does not
+       * a row whose key is all NULL is not in the index, so the loose scan would lose its group, its DISTINCT row or
+       * the value an aggregate reads from it.  Such a row qualifies when no term is used, and CBRD-28564: also when
+       * the terms used do not reject it, as a NOT EXISTS whose subquery reads the key or an IS NULL does not; the ON
+       * condition of a join is not counted
        */
       if (bitset_cardinality (&index_entry->terms) <= 0 || !qo_all_null_key_rejected (env, nodep, index_entry))
 	{
@@ -9100,7 +9131,9 @@ qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       expr = QO_TERM_PT_EXPR (termp);
       if (expr == NULL || QO_ON_COND_TERM (termp) || QO_IS_PATH_TERM (termp) || QO_IS_FAKE_TERM (termp))
 	{
-	  /* an ON condition of an outer join does not filter the preserved rows */
+	  /* the ON condition of a join is not counted: an outer join's does not filter its preserved rows and an anti
+	   * join's keeps the rows it does not match; an inner or semi join's, which would, is not counted either, and
+	   * the loose index scan is then not used */
 	  continue;
 	}
 
@@ -9123,9 +9156,19 @@ qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 	      continue;
 	    }
 	  segp = QO_ENV_SEG (env, index_entry->seg_idxs[i]);
+	  if (QO_SEG_FUNC_INDEX (segp))
+	    {
+	      /* a key range or key filter term on the indexed expression (=, <, BETWEEN, IN, RANGE) is not TRUE on a
+	       * NULL key value */
+	      if ((BITSET_MEMBER (index_entry->seg_equal_terms[i], t)
+		   || BITSET_MEMBER (index_entry->seg_other_terms[i], t)) && !qo_check_nullable_op (expr))
+		{
+		  return true;
+		}
+	      continue;
+	    }
 	  name = QO_SEG_PT_NODE (segp);
-	  if (!QO_SEG_FUNC_INDEX (segp) && name != NULL && name->node_type == PT_NAME
-	      && qo_expr_rejects_null (env->parser, expr, spec_id, name))
+	  if (name != NULL && name->node_type == PT_NAME && qo_expr_rejects_null (env->parser, expr, spec_id, name))
 	    {
 	      return true;
 	    }
@@ -9133,6 +9176,37 @@ qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
     }
 
   return false;
+}
+
+/*
+ * qo_ils_agg_arg_pre () - CBRD-28564: is the argument of every aggregate a plain column of the node a loose index
+ *   scan reads? Such a column is NULL in a row whose key is all NULL, which the aggregate skips; NVL (c, 'z'), an
+ *   expression or another node's column is not
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_ILS_AGG_CHECK
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_ILS_AGG_CHECK *check = (QO_ILS_AGG_CHECK *) arg;
+  PT_NODE *agg_arg;
+
+  if (node->node_type == PT_FUNCTION && pt_is_aggregate_function (parser, node))
+    {
+      agg_arg = node->info.function.arg_list;
+      if (agg_arg != NULL
+	  && (agg_arg->node_type != PT_NAME || agg_arg->next != NULL || agg_arg->info.name.spec_id != check->spec_id))
+	{
+	  check->plain = false;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+      *continue_walk = PT_LIST_WALK;
+    }
+  return node;
 }
 
 /*

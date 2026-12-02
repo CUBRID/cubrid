@@ -18774,8 +18774,8 @@ qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_
  *				index scan returns all the rows a sequential scan would
  *  return: true if no row can be left out of the index by an all-null key
  *  env(in): pointer to the optimizer environment
- *  index_entryp(in): index entry; its segments and terms are set, as when the graph decides a loose index scan
- *		      (qo_get_ils_prefix_length ())
+ *  index_entryp(in): index entry whose class, constraints and segments are set, as they are when the graph decides a
+ *		      loose index scan (qo_get_ils_prefix_length ()); the proof reads the terms of env and its WHERE
  */
 bool
 qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp)
