@@ -33,6 +33,7 @@
 #include "parser.h"
 #include "parser_message.h"
 #include "semantic_check.h"
+#include "view_transform.h"
 #include "dbtype.h"
 #include "object_domain.h"
 #include "object_primitive.h"
@@ -1964,16 +1965,20 @@ fill_in_insert_default_function_arguments (PARSER_CONTEXT * parser, PT_NODE * co
   au_fetch_class_force (cls_name->info.name.db_object, &smclass, AU_FETCH_READ);
   if (smclass)
     {
-      for (attr = smclass->attributes; attr != NULL; attr = (SM_ATTRIBUTE *) attr->header.next)
+      /* a view also gives the DEFAULTs of the classes under it, which are not among its attributes */
+      bool need_datetime = (sm_get_class_type (smclass) == SM_VCLASS_CT);
+
+      for (attr = smclass->attributes; attr != NULL && !need_datetime; attr = (SM_ATTRIBUTE *) attr->header.next)
 	{
-	  if (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
-	      || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type))
-	    {
-	      node->flag.si_datetime = true;
-	      db_make_null (&parser->sys_datetime);
-	      db_make_null (&parser->sys_epochtime);
-	      break;
-	    }
+	  need_datetime = (DB_IS_DEFAULT_DATETIME_EXPR (attr->default_value.default_expr.default_expr_type)
+			   || DB_IS_DEFAULT_UUID_TIMEBASE_EXPR (attr->default_value.default_expr.default_expr_type));
+	}
+
+      if (need_datetime)
+	{
+	  node->flag.si_datetime = true;
+	  db_make_null (&parser->sys_datetime);
+	  db_make_null (&parser->sys_epochtime);
 	}
     }
 
@@ -4146,16 +4151,29 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
 
       if (PT_NAME_INFO_IS_FLAGED (attr, PT_NAME_INFO_FILL_DEFAULT))
 	{
+	  DB_ATTRIBUTE *default_att = att;
+	  bool is_view_attr;
+
 	  if (attr->info.name.default_value != NULL)
 	    {
 	      /* default value was already set */
 	      return 1;
 	    }
-	  if (att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
+	  if (att->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
+	      && DB_IS_NULL (&att->default_value.value) && db_is_vclass (db) > 0)
+	    {
+	      /* a view attribute without a DEFAULT of its own takes that of the attribute it selects */
+	      default_att = mq_fetch_default_attribute (parser, db, attr->info.name.original, &is_view_attr);
+	      if (default_att == NULL)
+		{
+		  default_att = att;
+		}
+	    }
+	  if (default_att->default_value.default_expr.default_expr_type != DB_DEFAULT_NONE)
 	    {
 	      /* if the default value is an expression, make a node for it */
 	      attr->info.name.default_value =
-		pt_make_default_value_tree_from_default_expr (parser, &att->default_value.default_expr);
+		pt_make_default_value_tree_from_default_expr (parser, &default_att->default_value.default_expr);
 	      if (attr->info.name.default_value == NULL)
 		{
 		  PT_ERRORm (parser, attr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
@@ -4165,15 +4183,15 @@ pt_find_attr_in_class_list (PARSER_CONTEXT * parser, PT_NODE * flat, PT_NODE * a
 	  else
 	    {
 	      /* just set the default value */
-	      attr->info.name.default_value = pt_dbval_to_value (parser, &att->default_value.value);
+	      attr->info.name.default_value = pt_dbval_to_value (parser, &default_att->default_value.value);
 	      if (attr->info.name.default_value == NULL)
 		{
 		  PT_INTERNAL_ERROR (parser, "resolution");
 		  return 0;
 		}
-	      if (TP_DOMAIN_TYPE (att->domain) == DB_TYPE_ENUMERATION)
+	      if (TP_DOMAIN_TYPE (default_att->domain) == DB_TYPE_ENUMERATION)
 		{
-		  attr->info.name.default_value->data_type = pt_domain_to_data_type (parser, att->domain);
+		  attr->info.name.default_value->data_type = pt_domain_to_data_type (parser, default_att->domain);
 		}
 	    }
 	}
@@ -8425,6 +8443,7 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   SM_ATTRIBUTE *db_attributes = NULL, *db_attr = NULL;
   int is_values, is_vclass = 0;
   int is_subqery;
+  bool has_nested_view;
 
   if (!statement || statement->node_type != PT_INSERT)
     {
@@ -8474,15 +8493,28 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   rest_attrs = NULL;
   rest_values = NULL;
+  has_nested_view = mq_has_nested_view (parser, db_obj);
 
   for (db_attr = db_attributes; db_attr; db_attr = db_attribute_next (db_attr))
     {
       const char *name = db_attr->header.name;
+      SM_ATTRIBUTE *default_attr = db_attr;
+      bool is_view_attr;
 
       if (db_attr->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE
 	  && DB_IS_NULL (&db_attr->default_value.value))
 	{
-	  continue;
+	  /* the attribute takes the DEFAULT of the attribute it selects. The real class gives its own to an attribute
+	   * that the translated statement leaves out; that of a view on the way has to be given here. */
+	  if (!has_nested_view)
+	    {
+	      continue;
+	    }
+	  default_attr = mq_fetch_default_attribute (parser, db_obj, name, &is_view_attr);
+	  if (default_attr == NULL || !is_view_attr)
+	    {
+	      continue;
+	    }
 	}
 
       for (attr = attr_list; attr; attr = attr->next)
@@ -8535,7 +8567,7 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  if (is_subqery)
 	    {
-	      PT_NODE *val = pt_sm_attribute_default_value_to_node (parser, db_attr);
+	      PT_NODE *val = pt_sm_attribute_default_value_to_node (parser, default_attr);
 	      if (!val)
 		{
 		  /* error was already handled */

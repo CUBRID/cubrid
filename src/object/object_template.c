@@ -1287,11 +1287,12 @@ auto_increment_error:
 static int
 populate_defaults (OBJ_TEMPLATE * template_ptr)
 {
-  SM_ATTRIBUTE *att, *base_att;
+  SM_ATTRIBUTE *att, *base_att, *default_att;
   OBJ_TEMPASSIGN *a, *exists;
   SM_CLASS *class_;
   DB_VALUE base_value;
   const char *base_name;
+  bool is_view_attr;
 
   db_make_null (&base_value);
 
@@ -1311,8 +1312,24 @@ populate_defaults (OBJ_TEMPLATE * template_ptr)
 	      /* only update the attribute if it is updatable */
 	      if (mq_is_updatable_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj))
 		{
+		  default_att = att;
+		  if (DB_IS_NULL (&att->default_value.value))
+		    {
+		      /*
+		       * the attribute takes the default of the attribute it selects:
+		       * the base class gives its own below, a virtual class on the
+		       * way does not
+		       */
+		      default_att = mq_fetch_default_attribute (NULL, template_ptr->classobj, att->header.name,
+								&is_view_attr);
+		      if (default_att == NULL || !is_view_attr)
+			{
+			  continue;
+			}
+		    }
+
 		  if (mq_update_attribute (template_ptr->classobj, att->header.name, template_ptr->base_classobj,
-					   &att->default_value.value, &base_value, &base_name, DB_AUTH_INSERT))
+					   &default_att->default_value.value, &base_value, &base_name, DB_AUTH_INSERT))
 		    {
 		      assert (er_errid () != NO_ERROR);
 		      return er_errid ();
