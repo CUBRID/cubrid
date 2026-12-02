@@ -389,6 +389,8 @@ static PARSER_VARCHAR *pt_print_event_spec (PARSER_CONTEXT * parser, PT_NODE * p
 static PARSER_VARCHAR *pt_print_event_target (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_execute_trigger (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p,
+						 const char *continued_sep);
 static PARSER_VARCHAR *pt_print_file_path (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_function (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_get_opt_lvl (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -10664,6 +10666,59 @@ pt_print_range_op (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_buf, PT_NODE
  *   parser(in):
  *   p(in):
  */
+/*
+ * pt_print_folded_case_arm () - print an arm of a simple CASE or a DECODE whose comparison folded into a value
+ *   return: q with the arm appended
+ *   parser(in):
+ *   q(in/out): the text so far
+ *   p(in): the arm: arg3 the folded comparison, arg1 its result, arg2 the arms after it (or the ELSE)
+ *   continued_sep(in): what the enclosing arm leaves out before a continued arm (" else ", ", ")
+ *
+ * Note: the operand and the WHEN value of a folded comparison cannot be printed apart, so the arm prints as a searched
+ *       CASE of the comparison (its text before folding where the caller asks for it). An arm that continues the one
+ *       before it becomes that arm's ELSE or default, and the arms after it print whole, as the ELSE of this one.
+ *       Printing the folded comparison on both sides made it compare with itself, always true (CBRD-28562).
+ */
+static PARSER_VARCHAR *
+pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p, const char *continued_sep)
+{
+  PT_NODE *rest = p->info.expr.arg2;
+  PARSER_VARCHAR *cond, *result, *else_part = NULL;
+
+  cond = pt_print_bytes (parser, p->info.expr.arg3);
+  result = pt_print_bytes (parser, p->info.expr.arg1);
+  if (rest != NULL && rest->type_enum != PT_TYPE_NULL)
+    {
+      if (rest->node_type == PT_EXPR && rest->info.expr.op == p->info.expr.op && rest->info.expr.continued_case)
+	{
+	  rest->info.expr.continued_case = 0;
+	  else_part = pt_print_bytes (parser, rest);
+	  rest->info.expr.continued_case = 1;
+	}
+      else
+	{
+	  else_part = pt_print_bytes (parser, rest);
+	}
+    }
+
+  if (p->info.expr.continued_case)
+    {
+      q = pt_append_nulstring (parser, q, continued_sep);
+    }
+  q = pt_append_nulstring (parser, q, "case when ");
+  q = pt_append_varchar (parser, q, cond);
+  q = pt_append_nulstring (parser, q, " then ");
+  q = pt_append_varchar (parser, q, result);
+  if (else_part != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " else ");
+      q = pt_append_varchar (parser, q, else_part);
+    }
+  q = pt_append_nulstring (parser, q, " end");
+
+  return q;
+}
+
 static PARSER_VARCHAR *
 pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 {
@@ -12350,15 +12405,14 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
 	  assert (arg3->node_type == PT_EXPR || arg3->node_type == PT_VALUE);
 
-	  if (arg3->node_type == PT_EXPR)
+	  if (arg3->node_type != PT_EXPR)
 	    {
-	      r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
-	      r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
+	      /* the WHEN comparison folded into a value: its operand and WHEN value are gone (CBRD-28562) */
+	      q = pt_print_folded_case_arm (parser, q, p, " else ");
+	      break;
 	    }
-	  else
-	    {
-	      r2 = r1 = pt_print_bytes (parser, arg3);
-	    }
+	  r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
+	  r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
 	  r3 = pt_print_bytes (parser, p->info.expr.arg1);
 	  /* the ELSE is NULL when name resolution failed for it (a dotted name or a function that does not exist, a
 	   * subquery that failed to bind), and the error is reported with the statement printed (CBRD-28028). The
@@ -12480,15 +12534,14 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
       assert (arg3->node_type == PT_EXPR || arg3->node_type == PT_VALUE);
 
-      if (arg3->node_type == PT_EXPR)
+      if (arg3->node_type != PT_EXPR)
 	{
-	  r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
-	  r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
+	  /* the search comparison folded into a value, as in a simple CASE (CBRD-28562) */
+	  q = pt_print_folded_case_arm (parser, q, p, ", ");
+	  break;
 	}
-      else
-	{
-	  r2 = r1 = pt_print_bytes (parser, arg3);
-	}
+      r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
+      r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
       r3 = pt_print_bytes (parser, p->info.expr.arg1);
       r4 = ((p->info.expr.arg2 == NULL || p->info.expr.arg2->type_enum == PT_TYPE_NULL)
 	    ? NULL : pt_print_bytes (parser, p->info.expr.arg2));
