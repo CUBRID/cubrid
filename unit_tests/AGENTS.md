@@ -4,16 +4,19 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 
 ## Modules
 
-`unit_tests/CMakeLists.txt` is the source of truth. Each module builds only under `if (UNIT_TESTS OR UNIT_TEST_<MODULE>)`, where `<MODULE>` is the directory name in upper case (for example `UNIT_TEST_STRING_BUFFER`). Each module builds `test_<module>` into `<build dir>/bin/`.
+`unit_tests/CMakeLists.txt` is the source of truth. Each module builds only under `if (UNIT_TESTS OR UNIT_TEST_<MODULE>)`, where `<MODULE>` is the directory name in upper case (for example `UNIT_TEST_STRING_BUFFER`). Binaries go to `<build dir>/bin/`; most modules build one `test_<module>`, and the table lists the exceptions. Every enabled module registers its tests with `ctest`.
 
-| Directory | Framework | Registered with `ctest` |
-|-----------|-----------|:--:|
-| `btree_sort_merge/`, `log_recovery/`, `radix_sort/`, `scope_exit/` | Catch2 | yes |
-| `double_write_buffer/`, `json_builder/`, `stream_session/` | Catch2 | no |
-| `lockfree/`, `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/`, `thread/` | own `main` | no |
-| `oos/` | GoogleTest | yes |
+| Directory | Framework | `ctest` tests |
+|-----------|-----------|---------------|
+| `bestspace_map/`, `btree_sort_merge/`, `double_write_buffer/`, `json_builder/`, `log_recovery/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
+| `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/` | own `main` | `test_<module>` |
+| `thread/` | own `main` | `test_thread`, `test_thread_wakeup` |
+| `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap performance`, `adv_func` and `adv_perf` by hand |
+| `oos/` | GoogleTest | per case, see [oos/AGENTS.md](oos/AGENTS.md) |
+| `system_catalog/` | GoogleTest | `test_catalog_record_gaps` with DB fixtures |
 
 - Follow the framework the module already uses. A Catch2 `TEST_CASE` added to an own-`main` module is never compiled into a runner.
+- An own-`main` module must return non-zero on a failed check. Do not check with `assert` only: release builds define `NDEBUG`, and the test then passes whatever happens.
 - `loaddb/` and `memory_monitor/` do not compile and are disabled inside `#[[ ... ]]` blocks.
 
 ## Build and Run
@@ -25,15 +28,12 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 cmake --preset debug -B build_unit_debug -DUNIT_TEST_STRING_BUFFER=ON -DUNIT_TEST_SCOPE_EXIT=ON   # or -DUNIT_TESTS=ON
 cmake --build build_unit_debug --target test_string_buffer test_scope_exit
 
-# Modules registered with ctest
-ctest --test-dir build_unit_debug --no-tests=error -R test_scope_exit
-
-# Modules not registered with ctest: run the binary
-build_unit_debug/bin/test_string_buffer
+ctest --test-dir build_unit_debug --no-tests=error -R 'test_(scope_exit|string_buffer)'
 ```
 
-- `ctest` runs only modules whose `CMakeLists.txt` calls `add_test`. With no registered test, plain `ctest` prints "No tests were found!!!" and exits 0, which looks like a pass. Use `--no-tests=error`, and run an unregistered module's binary directly. Read its `main` for arguments and for how it reports a failure. CBRD-28388 tracks the missing registrations; update the table above when it lands.
+- `ctest` runs only tests that a `CMakeLists.txt` registers with `add_test`. With no matching test, plain `ctest` prints "No tests were found!!!" and exits 0, which looks like a pass. Use `--no-tests=error`.
 - `-DUNIT_TESTS=ON` also enables `oos/`, whose fixtures need a scratch install (see [oos/AGENTS.md](oos/AGENTS.md)).
+- `test_packing` and `test_resource_tracker` read `$CUBRID` at startup (`lang_init`, `er_init`) and fail at once with "The directory in $CUBRID is invalid" unless it points to an install. Run `cmake --install` into the scratch `$CUBRID` before `ctest`.
 
 ## Engine Side Effect
 
@@ -45,6 +45,8 @@ Any `UNIT_TESTS` or `UNIT_TEST_*` set to `ON` makes root `CMakeLists.txt` call `
 2. In that `CMakeLists.txt`: `add_executable(test_<module> ...)`, `add_dependencies(test_<module> ${CATCH2_TARGET})` (Catch2 is header-only; do not link it), engine libraries only if the code under test needs them, and `add_test(NAME test_<module> COMMAND test_<module>)`.
 3. In `unit_tests/CMakeLists.txt`: add `option (UNIT_TEST_<MODULE> "...")` and a guarded block `if (UNIT_TESTS OR UNIT_TEST_<MODULE>)` → `add_subdirectory(<module>)`.
 4. Add the module to the table above.
+
+A new own-`main` module, or a new mode of one, also needs `add_test` and a `TIMEOUT` (`set_tests_properties`).
 
 ## Gotchas
 
