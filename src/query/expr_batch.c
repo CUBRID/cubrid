@@ -2249,9 +2249,10 @@ eb_build_filter (EB_BUILD * b)
 	      /* the batch evaluates this term on the rest of the chunk, past the row where the row path stops (LIMIT,
 	       * ROWNUM, EXISTS): a linked query that fails on such a row is left failed (XASL_FAILURE) when the chunk
 	       * goes back to the row path (eb_fallback ()), which does not run it again, so the query fails although
-	       * the row path never reaches that row.  An operator that reads storage (INDEX_CARDINALITY) is
-	       * evaluated again by the row path, so a copy takes it */
-	      return eb_decline (b, "a filter term runs a subquery on rows the row path may not reach");
+	       * the row path never reaches that row; INDEX_CARDINALITY locks the class it reads to the end of the
+	       * transaction and waits behind a schema change, for such a row too.  An operator that reads storage
+	       * without a lock (the estimates) is evaluated again by the row path, so a copy takes it */
+	      return eb_decline (b, "a filter term runs a subquery or takes a lock on rows the row path may not reach");
 	    }
 	  /* evaluated per surviving row by the compiled filter itself */
 	  plan->n_row_kids++;

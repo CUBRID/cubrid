@@ -3949,6 +3949,15 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
   return regu_opcode_may_wait (opcode);
 }
 
+/* an operator that takes a lock while a row is evaluated: INDEX_CARDINALITY locks the class it reads with SCH_S_LOCK
+ * until the transaction ends and waits for it (catalog_get_cardinality_by_name ()); the estimates read the statistics
+ * without a lock */
+static bool
+expr_arith_takes_lock (OPERATOR_TYPE opcode)
+{
+  return opcode == T_INDEX_CARDINALITY;
+}
+
 /* Does a row's evaluation of regu run, anywhere under its arithmetic, function and procedure-argument nodes:
  * EXPR_RUNS_SIDE_EFFECT -- a node with a side effect: a stored procedure call (TYPE_SP), or an operator
  * expr_arith_side_effect () names (a serial, INCR/DECR, a random number, a session variable).
@@ -3963,10 +3972,13 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
  * which a filter iterator, holding its page on its own, would not see.
  * With the block whose scans evaluate the row, a linked subquery the block runs before those scans open is only
  * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result.
- * EXPR_RUNS_LINKED_QUERY -- the nodes of EXPR_RUNS_QUERY but the operators that read storage (and CLASS_OF): a
- * linked XASL, a list, a stored procedure call.  A batch over a copy of the page holds no page, but it evaluates the
- * term on rows past the row where the row path stops; such a query fails on a row the row path never reaches and is
- * left failed (XASL_FAILURE), while an operator that reads storage is evaluated again by the row path. */
+ * EXPR_RUNS_LINKED_QUERY -- the nodes of EXPR_RUNS_QUERY but the operators that read storage without a lock (and
+ * CLASS_OF): a linked XASL, a list, a stored procedure call, and an operator that takes a lock
+ * (expr_arith_takes_lock ()).  A batch over a copy of the page holds no page, but it evaluates the term on rows past
+ * the row where the row path stops (LIMIT, ROWNUM, EXISTS); such a query fails on a row the row path never reaches and
+ * is left failed (XASL_FAILURE), and such a lock is held to the end of the transaction, or waited for behind a schema
+ * change, for a row the row path never reaches; an operator that reads storage without a lock is evaluated again by
+ * the row path. */
 static bool
 expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 {
@@ -3997,6 +4009,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 	  }
 	return (what->kind == EXPR_RUNS_SIDE_EFFECT && expr_arith_side_effect (arith->opcode))
 	  || (what->kind == EXPR_RUNS_QUERY && expr_arith_reads_storage (arith->opcode))
+	  || (what->kind == EXPR_RUNS_LINKED_QUERY && expr_arith_takes_lock (arith->opcode))
 	  || expr_regu_runs (arith->leftptr, what) || expr_regu_runs (arith->rightptr, what)
 	  || expr_regu_runs (arith->thirdptr, what)
 	  /* T_CASE, T_DECODE, T_IF, T_PREDICATE evaluate arith->pred through eval_pred () (fetch_op_case ()) */
