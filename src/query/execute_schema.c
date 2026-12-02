@@ -492,6 +492,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   MOP super_class;
   DB_DEFAULT_EXPR default_expr;
   DO_MIN_RECORD_SIZE *min_sizes = NULL;
+  const char *widen_savepoint = UNIQUE_SAVEPOINT_CHANGE_INHERITANCE;
 
   entity_name = alter->info.alter.entity_name->info.name.original;
   if (entity_name == NULL)
@@ -1428,8 +1429,17 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
   if (!partition_savepoint && do_alter_may_widen_instance_attributes (alter))
     {
       /* the class, or a class under it, may resolve an inherited attribute to a wider one; save the smallest record
-       * size of each before the change, so only the classes that grow are scanned after it */
-      error = tran_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_INHERITANCE);
+       * size of each before the change, so only the classes that grow are scanned after it. ADD with an INHERIT
+       * resolution installed its new columns already, under its own savepoint; roll back to that one, so a rejected
+       * ALTER leaves no new column either. */
+      if (alter_code == PT_ADD_ATTR_MTHD)
+	{
+	  widen_savepoint = UNIQUE_SAVEPOINT_ADD_ATTR_MTHD;
+	}
+      else
+	{
+	  error = tran_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_INHERITANCE);
+	}
       if (error == NO_ERROR)
 	{
 	  error = do_save_min_record_sizes (vclass, &min_sizes);
@@ -1467,7 +1477,7 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
 	{
 	  if (error != ER_LK_UNILATERALLY_ABORTED)
 	    {
-	      tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CHANGE_INHERITANCE);
+	      tran_abort_upto_system_savepoint (widen_savepoint);
 	    }
 	  return error;
 	}
@@ -15444,7 +15454,8 @@ do_check_force_inline_rows_fit (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS
  *  Note: ADD SUPERCLASS adds inherited attributes. DROP SUPERCLASS, INHERIT (a resolution, alone or attached to
  *	  another clause), and DROP or RENAME of an attribute that a class under this one inherits through a
  *	  resolution can make that class resolve the name to a wider attribute of another superclass. ADD COLUMN runs
- *	  its own check, and CHANGE/MODIFY rewrites the rows (do_check_rows_fit_in_hierarchy).
+ *	  its own check for its new columns, but an INHERIT attached to it is installed after that check, so ADD with a
+ *	  resolution is checked here too. CHANGE/MODIFY rewrites the rows (do_check_rows_fit_in_hierarchy).
  */
 static bool
 do_alter_may_widen_instance_attributes (const PT_NODE * alter)
@@ -15459,6 +15470,9 @@ do_alter_may_widen_instance_attributes (const PT_NODE * alter)
       return true;
 
     case PT_ADD_ATTR_MTHD:
+      /* ADD COLUMN checks its new columns itself, before an attached INHERIT is installed */
+      return alter->info.alter.super.resolution_list != NULL;
+
     case PT_DROP_RESOLUTION:
       return false;
 
