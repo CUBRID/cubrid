@@ -24,6 +24,7 @@
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
+#include <list>
 #include <mutex>
 #include <unordered_map>
 
@@ -42,6 +43,15 @@ class internal_lob_upload_store
 		 INTERNAL_LOB_LOCATOR &locator);
 
   private:
+    /* Uploads under a sector share a spool, since a temp file reserves a whole sector; a new one starts once the
+     * last reaches a sector, and one is dropped with the last range in it. */
+    struct shared_spool
+    {
+      internal_lob_temp_spool spool;
+      int live = 0;		/* payloads with a range in spool */
+    };
+    using shared_list = std::list<shared_spool>;
+
     struct payload
     {
       DB_TYPE type = DB_TYPE_NULL;
@@ -53,17 +63,26 @@ class internal_lob_upload_store
 				 * consumed by more than one row at once) */
       bool pending_erase = false;	/* abort () or release () arrived while use_count > 0; the
 					 * erase is deferred to the moment the last consume () finishes */
-      internal_lob_temp_spool spool;	/* this payload alone, so erasing it returns its pages */
+      internal_lob_temp_spool spool;	/* a payload of a sector or more alone, so erasing it returns its pages */
+      bool in_shared = false;	/* the payload is [base, base + received) of shared->spool instead */
+      shared_list::iterator shared;
+      DB_BIGINT base = 0;
     };
     using payload_map = std::unordered_map<INT64, payload>;
 
-    /* Drops one payload with its spool.  Caller holds m_mutex. */
+    /* Drops one payload with its own spool or its shared range.  Caller holds m_mutex. */
     payload_map::iterator erase (payload_map::iterator it);
+    void leave_shared (payload_map::iterator it);
+    int move_to_own_spool (payload_map::iterator it);
+    int append_to (internal_lob_temp_spool &spool, const char *data, int size);
 
     std::mutex m_mutex;
     INT64 m_next_token;
     payload_map m_payloads;
-    DB_BIGINT m_staged_bytes;	/* sum of received over m_payloads, checked against the session limit */
+    shared_list m_shared;
+    INT64 m_shared_writer;	/* the payload still being written at the end of m_shared.back (), or 0 */
+    DB_BIGINT m_staged_bytes;	/* bytes in the spools above, released ranges still in a shared one too; checked
+				 * against the session limit */
 };
 
 #endif /* _INTERNAL_LOB_UPLOAD_HPP_ */
