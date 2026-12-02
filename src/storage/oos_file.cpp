@@ -5050,7 +5050,8 @@ oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_s
       break;
     case OOS_CHECK_STAMP_MISMATCH:
       (void) snprintf (buf, buf_size, "%s carries identity stamp %lld|%d instead of %lld|%d, so its slot holds a chunk"
-		       " of another chain", chunk, LSA_AS_ARGS (&report.found_stamp), LSA_AS_ARGS (&report.expected_stamp));
+		       " of another chain", chunk, (long long) report.found_stamp.pageid, (int) report.found_stamp.offset,
+		       (long long) report.expected_stamp.pageid, (int) report.expected_stamp.offset);
       break;
     case OOS_CHECK_BAD_CHUNK_INDEX:
       (void) snprintf (buf, buf_size, "%s has chunk index %lld instead of %lld", chunk, (long long) report.found,
