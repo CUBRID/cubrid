@@ -13230,6 +13230,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
     {
       int retry_count = 0;
 
+      exit_error = NO_ERROR;
+
       /* get next LSA to be processed */
       if (la_apply_pre () == false)
 	{
@@ -13294,6 +13296,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	  if (error != NO_ERROR)
 	    {
 	      pthread_mutex_unlock (&la_Info.cache_pb->mutex);
+	      la_coordinator_exit ("check_reinit_copylog", error);
 	      la_applier_need_shutdown = true;
 	      break;
 	    }
@@ -13422,6 +13425,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, la_Info.final_lsa.pageid);
 		  error = ER_LOG_PAGE_CORRUPTED;
+		  la_coordinator_exit ("get_page_buffer", error);
 		  break;
 		}
 
@@ -13456,6 +13460,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, la_Info.final_lsa.pageid);
 	      error = ER_LOG_PAGE_CORRUPTED;
+	      la_coordinator_exit ("get_page_buffer_retry", error);
 	      la_applier_need_shutdown = true;
 	      break;
 	    }
@@ -13649,7 +13654,6 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 			{
 			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_PAGE_CORRUPTED, 1, la_Info.final_lsa.pageid);
 			  error = ER_LOG_PAGE_CORRUPTED;
-			  break;
 			}
 		      else
 			{
@@ -13659,6 +13663,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 			}
 		    }
 
+		  if (la_applier_need_shutdown == true)
+		    {
+		      la_coordinator_exit ("log_record_process", error);
+		    }
 		  break;
 		}
 
@@ -13673,6 +13681,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      /* set the prev/next record */
 	      LSA_COPY (&prev_final, &la_Info.final_lsa);
 	      LSA_COPY (&la_Info.final_lsa, &lrec->forw_lsa);
+	    }
+
+	  /* a record that stops the applier keeps its error, as the checks below assign over it. A stop a worker asked
+	   * for returns the worker's error below instead. */
+	  if (error != NO_ERROR && la_applier_need_shutdown == true && la_applier_stop_by_worker == false)
+	    {
+	      exit_error = error;
 	    }
 
 	  /* commit */
@@ -13694,6 +13709,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	  error = la_check_mem_size ();
 	  if (error == ER_HA_LA_EXCEED_MAX_MEM_SIZE)
 	    {
+	      la_coordinator_exit ("check_mem_size", error);
 	      la_applier_need_shutdown = true;
 	      break;
 	    }
@@ -13716,6 +13732,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    }
 	  else if (error != NO_ERROR)
 	    {
+	      la_coordinator_exit ("change_state", error);
 	      la_applier_need_shutdown = true;
 	      break;
 	    }
@@ -13740,6 +13757,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      error = la_coordinator_collect_and_retire ();
 	      if (error != NO_ERROR)
 		{
+		  la_coordinator_exit ("role_change_collect_and_retire", error);
 		  la_applier_need_shutdown = true;
 		  break;
 		}
@@ -13770,7 +13788,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
       la_release_pinned_page_buffers (NULL);
 
       /* the error the middle loop left with is the cause of the stop: the collection below must not replace it */
-      exit_error = error;
+      if (exit_error == NO_ERROR)
+	{
+	  exit_error = error;
+	}
       error = la_coordinator_collect_and_retire ();
       if (error != NO_ERROR)
 	{
