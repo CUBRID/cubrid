@@ -155,7 +155,8 @@ struct scan_batch_keep
 typedef struct scan_oos_read_ahead SCAN_OOS_READ_AHEAD;
 struct scan_oos_read_ahead
 {
-  bool enabled;
+  bool enabled;			/* hinting OOS head pages: an OOS record was seen on a listed page */
+  bool armed;			/* eligible, waiting for the first listed page that holds an OOS record */
   bool target_pred;
   bool eager_only;
   bool skip_first_page;

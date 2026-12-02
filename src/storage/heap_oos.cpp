@@ -1892,6 +1892,31 @@ heap_oos_collect_page_vpids (PAGE_PTR page_ptr, const HEAP_CACHE_ATTRINFO *attr_
     }
 }
 
+bool
+heap_oos_page_has_oos_record (PAGE_PTR page_ptr)
+{
+  if (page_ptr == NULL)
+    {
+      return false;
+    }
+
+  PGSLOTID slotid = HEAP_HEADER_AND_CHAIN_SLOTID;
+  RECDES rec = RECDES_INITIALIZER;
+
+  while (spage_next_record (page_ptr, &slotid, &rec, PEEK) == S_SUCCESS)
+    {
+      if (slotid == HEAP_HEADER_AND_CHAIN_SLOTID || spage_get_record_type (page_ptr, slotid) != REC_HOME)
+	{
+	  continue;
+	}
+      if (rec.data != NULL && rec.length > 0 && heap_recdes_contains_oos (&rec))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 void
 heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count)
 {

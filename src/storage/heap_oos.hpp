@@ -106,6 +106,8 @@ extern void heap_oos_free_grouped_payloads (std::vector<RECDES> &oos_payloads);
 extern void heap_oos_collect_page_vpids (PAGE_PTR page_ptr, const HEAP_CACHE_ATTRINFO *attr_info, bool eager_only,
     REPR_ID last_reprid, const int *fast_locs, int n_fast_locs, bool overflow_fast_locs, VPID *vpids_out,
     int max_vpids, int *count_in_out);
+/* Whether a REC_HOME record on a latched heap page holds an OOS value; fixes no page. */
+extern bool heap_oos_page_has_oos_record (PAGE_PTR page_ptr);
 /* Sort, deduplicate, and pass OOS head VPIDs to pgbuf_read_ahead(). */
 extern void heap_oos_read_ahead_vpids (THREAD_ENTRY *thread_p, VPID *vpids, int count);
 
