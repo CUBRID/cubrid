@@ -7818,7 +7818,7 @@ tr_set_trigger_timestamps (TR_TRIGGER * trigger)
 {
   DB_VALUE current_datetime;
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
       return ER_FAILED;
     }

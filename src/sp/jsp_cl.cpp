@@ -1591,7 +1591,7 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
 
   sp_info.comment = (char *) PT_NODE_SP_COMMENT (statement);
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
       goto error_exit;
     }

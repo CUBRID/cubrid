@@ -80,6 +80,9 @@ enum
 static struct timeb base_server_timeb = { 0, 0, 0, 0 };
 static struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
+static CUB_THREAD_LOCAL int db_Statement_depth = 0;
+static CUB_THREAD_LOCAL DB_DATETIME db_Statement_datetime = DATETIME_NULL_VALUE;
+
 static int get_dimension_of (PT_NODE ** array);
 static DB_SESSION *db_open_local (void);
 static DB_SESSION *initialize_session (DB_SESSION * session);
@@ -1478,6 +1481,45 @@ db_ensure_server_info (PARSER_CONTEXT * parser, int server_info_bits)
 	  db_set_base_server_time (&parser->sys_datetime);
 	}
     }
+
+  return err;
+}
+
+/*
+ * db_get_statement_datetime() - the server time that a statement stamps on the catalog objects it creates or changes.
+ *				 Every call made while one statement runs returns the same value.
+ * return: Error code
+ * result_datetime(out) :
+ */
+int
+db_get_statement_datetime (DB_VALUE * result_datetime)
+{
+  PARSER_CONTEXT *parser;
+  int err;
+
+  if (!DATETIME_IS_NULL (&db_Statement_datetime))
+    {
+      return db_make_datetime (result_datetime, &db_Statement_datetime);
+    }
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  err = db_ensure_server_info (parser, SI_SYS_DATETIME);
+  if (err == NO_ERROR)
+    {
+      db_make_datetime (result_datetime, db_get_datetime (&parser->sys_datetime));
+      if (db_Statement_depth > 0)
+	{
+	  db_Statement_datetime = *db_get_datetime (result_datetime);
+	}
+    }
+
+  parser_free_parser (parser);
 
   return err;
 }
@@ -5602,7 +5644,12 @@ db_execute_and_keep_statement (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESU
 
   db_invalidate_mvcc_snapshot_before_statement ();
 
+  db_Statement_depth++;
   err = db_execute_and_keep_statement_local (session, stmt_ndx, result);
+  if (--db_Statement_depth == 0)
+    {
+      db_Statement_datetime = DATETIME_NULL_VALUE;
+    }
 
   db_set_read_fetch_instance_version (LC_FETCH_MVCC_VERSION);
 
@@ -5638,7 +5685,12 @@ db_execute_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT 
       return ER_OBJ_INVALID_ARGUMENTS;
     }
 
+  db_Statement_depth++;
   err = db_execute_and_keep_statement_local (session, stmt_ndx, result);
+  if (--db_Statement_depth == 0)
+    {
+      db_Statement_datetime = DATETIME_NULL_VALUE;
+    }
 
   statement = session->statements[stmt_ndx - 1];
   if (statement != NULL)

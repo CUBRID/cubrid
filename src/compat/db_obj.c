@@ -2036,7 +2036,7 @@ db_put_otmpl_timestamps (DB_OTMPL * otmpl, bool is_new)
 {
   DB_VALUE current_datetime;
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2063,7 +2063,7 @@ db_put_obj_timestamps (DB_OBJECT * obj, bool is_new)
   int save;
   int error = NO_ERROR;
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
       return er_errid ();
     }
