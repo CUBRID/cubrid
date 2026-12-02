@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "file_manager.h"
@@ -674,57 +675,97 @@ TEST (OosBestspaceTest, BestspaceDeletedPageHintsAllWithdrawnWhileLatched)
 
 
 // ===========================================================================
-// TEST: BestspaceDeleteGapReclaimLeavesPageHinted (CBRD-28378)
+// TEST: BestspaceFailedInsertRepublishesClaimedPage (CBRD-28378)
 //
-// A delete publishes its page's hints after the unfix. A growth reclaim that runs in that gap must not
-// find the page it emptied yet: if the reclaim deallocated the page there, the publish would name a page
-// that the next allocation can hand to an inserter. The page enters the emptied-page set after the publish,
-// so the reclaim that later deallocates it also evicts its hints.
+// A lookup withdraws the hints of the page it takes, and the inserter publishes the page again. An insert
+// that fails or throws after the lookup must publish it too; otherwise the page stays unhinted and later
+// inserts take new pages although it still has room.
 // ===========================================================================
-static int delete_gap_hook_runs = 0;
-static int delete_gap_sweep_error = NO_ERROR;
-
-static void
-reclaim_in_delete_gap (const VFID &oos_vfid, const VPID &vpid)
-{
-  (void) vpid;
-  delete_gap_hook_runs++;
-  delete_gap_sweep_error = oos_test_reclaim_sweep_step (thread_p, oos_vfid);
-}
-
-TEST (OosBestspaceTest, BestspaceDeleteGapReclaimLeavesPageHinted)
+TEST (OosBestspaceTest, BestspaceFailedInsertRepublishesClaimedPage)
 {
   VFID oos_vfid;
   ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
 
   RECDES rec{};
-  ASSERT_EQ (test_oos_utils::from_string_into_recdes ("emptied by a delete", rec), NO_ERROR);
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes ("first value on the page", rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_rec (&rec, recdes_free_data_area);
+  OID first_oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec, first_oid), NO_ERROR);
+  const VPID page_vpid = { first_oid.pageid, first_oid.volid };
+  ASSERT_GT (oos_test_bestspace_hint_freespace (page_vpid), 100);
+
+  // The batch insert takes the hinted page, inserts, and throws while it still holds the page.
+  std::string payload (100, 'f');
+  OID failed_oid = OID_INITIALIZER;
+  oos_insert_request request = { oos_buffer (&payload[0], payload.size ()), &failed_oid, nullptr };
+  oos_test_throw_bad_alloc_on_next_oid_publication ();
+  const int err = oos_insert_many (thread_p, oos_vfid, cubbase::span<oos_insert_request> (&request, 1));
+  oos_test_disarm_insert_publication_failures ();
+  ASSERT_EQ (err, ER_OUT_OF_VIRTUAL_MEMORY);
+  er_clear ();
+
+  PAGE_PTR page = pgbuf_fix (thread_p, &page_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (page, nullptr);
+  const int actual_free = spage_max_space_for_new_record (thread_p, page);
+  const int records = spage_number_of_records (page);
+  pgbuf_unfix_and_init (thread_p, page);
+  ASSERT_EQ (records, 2) << "the failed insert must have reused the hinted page";
+  EXPECT_EQ (oos_test_bestspace_hint_freespace (page_vpid), actual_free)
+      << "a failed insert must publish the page it claimed again";
+
+  OID next_oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec, next_oid), NO_ERROR);
+  EXPECT_EQ (next_oid.pageid, first_oid.pageid) << "the next insert must find the page again";
+  EXPECT_EQ (next_oid.volid, first_oid.volid);
+
+  ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
+}
+
+
+// ===========================================================================
+// TEST: BestspaceBusyPageNotRetriedThroughHeaderBest (CBRD-28378)
+//
+// A delete publishes a page to both the hash and the header best[]. A lookup that found the page busy
+// through the hash must not try it again when it falls back to best[].
+// ===========================================================================
+TEST (OosBestspaceTest, BestspaceBusyPageNotRetriedThroughHeaderBest)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+  RECDES rec{};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes ("busy in both places", rec), NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_rec (&rec, recdes_free_data_area);
   OID oid = OID_INITIALIZER;
   ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, rec, oid), NO_ERROR);
   const VPID page_vpid = { oid.pageid, oid.volid };
+  ASSERT_EQ (test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, oos_vfid, oid), NO_ERROR);
+  ASSERT_GT (oos_test_bestspace_hint_freespace (page_vpid), 100) << "the delete must publish the page to the hash";
+  ASSERT_TRUE (header_best_names_page (oos_vfid, page_vpid)) << "the delete must publish the page to best[]";
 
-  delete_gap_hook_runs = 0;
-  delete_gap_sweep_error = NO_ERROR;
-  oos_test_set_delete_before_publish_hook (reclaim_in_delete_gap);
-  const int err = test_oos_utils::oos_delete_with_current_identity_stamp (thread_p, oos_vfid, oid);
-  oos_test_set_delete_before_publish_hook (NULL);
-  ASSERT_EQ (err, NO_ERROR);
-  ASSERT_EQ (delete_gap_hook_runs, 1);
-  ASSERT_EQ (delete_gap_sweep_error, NO_ERROR);
+  VPID hdr_vpid;
+  ASSERT_EQ (file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid), NO_ERROR);
+  PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (hdr_page, nullptr);
+  OOS_HDR_STATS *oos_hdr = bridge_oos_get_header_stats_ptr (thread_p, hdr_page);
+  ASSERT_NE (oos_hdr, nullptr);
 
-  EXPECT_EQ (file_is_vpid_in_file (thread_p, &oos_vfid, &page_vpid), DISK_VALID)
-      << "a reclaim in the delete's unfix-to-publish gap must not deallocate the page";
-  EXPECT_GT (oos_test_bestspace_hint_freespace (page_vpid), 100) << "the delete must publish the page";
-  EXPECT_EQ (oos_test_reclaim_emptied_count (oos_vfid), 1u) << "the emptied page must enter the set after the publish";
+  oos_test_bestspace_set_busy_page (&page_vpid);
+  bridge_oos_debug_counters_reset ();
+  VPID found_vpid{NULL_PAGEID, NULL_VOLID};
+  PAGE_PTR found_page = NULL;
+  const OOS_FINDSPACE result = bridge_oos_stats_find_page_in_bestspace (thread_p, &oos_vfid,
+			       oos_hdr->estimates.best, NULL, 100, &found_vpid, &found_page);
+  oos_test_bestspace_set_busy_page (NULL);
+  const unsigned long long busy_attempts = bridge_oos_debug_counters_get ().bestspace_busy_candidates;
+  if (found_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, found_page);
+    }
+  pgbuf_unfix_and_init (thread_p, hdr_page);
 
-  ASSERT_EQ (oos_test_reclaim_sweep_step (thread_p, oos_vfid), NO_ERROR);
-  EXPECT_NE (file_is_vpid_in_file (thread_p, &oos_vfid, &page_vpid), DISK_VALID)
-      << "the next reclaim must deallocate the emptied page";
-  EXPECT_EQ (oos_test_bestspace_hint_freespace (page_vpid), -1)
-      << "the reclaim must evict the hash hint of the page it deallocates";
-  EXPECT_FALSE (header_best_names_page (oos_vfid, page_vpid))
-      << "the reclaim must evict the best[] hint of the page it deallocates";
+  EXPECT_EQ (result, OOS_FINDSPACE_NOTFOUND) << "the busy page is the only hinted page";
+  EXPECT_EQ (busy_attempts, 1ULL) << "one lookup tried the busy page through both the hash and best[]";
 
   ASSERT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
 }
