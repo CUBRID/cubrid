@@ -168,8 +168,6 @@ extern int au_drop_member (MOP group, MOP member);
 extern int au_drop_user (MOP user);
 extern int au_set_user_comment (MOP user, const char *comment);
 extern int au_set_user_loginable (MOP user, bool loginable);
-extern int au_set_new_timestamps (MOP obj);
-extern int au_update_timestamps (MOP obj);
 
 extern char *au_get_user_name (MOP obj);
 extern bool au_is_dba_group_member (MOP user);

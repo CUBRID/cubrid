@@ -444,7 +444,7 @@ au_make_user (const char *name)
 		  db_make_null (&value);
 		  obj_set (user, "comment", &value);
 
-		  au_set_new_timestamps (user);
+		  db_put_obj_timestamps (user, true);
 		}
 	    }
 	  else

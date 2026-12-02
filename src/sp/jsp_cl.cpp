@@ -1858,7 +1858,7 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-  err = db_update_obj_timestamp (sp_mop);
+  err = db_put_obj_timestamps (sp_mop, false);
   if (err != NO_ERROR)
     {
       goto error;

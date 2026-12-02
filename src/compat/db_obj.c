@@ -42,6 +42,7 @@
 #include "schema_manager.h"
 #include "schema_template.h"
 #include "object_accessor.h"
+#include "authenticate.h"
 #include "set_object.h"
 #include "virtual_object.h"
 #include "execute_schema.h"
@@ -2024,8 +2025,14 @@ db_find_procedure (const char *name)
   return retval;
 }
 
+/*
+ * db_put_otmpl_timestamps() - put updated_time, and created_time of a new object, into a template of a catalog object
+ * return : error code
+ * otmpl(in): object template
+ * is_new(in): whether the template makes a new object
+ */
 int
-db_set_otmpl_timestamps (DB_OTMPL * otmpl)
+db_put_otmpl_timestamps (DB_OTMPL * otmpl, bool is_new)
 {
   DB_VALUE current_datetime;
 
@@ -2034,8 +2041,8 @@ db_set_otmpl_timestamps (DB_OTMPL * otmpl)
       return ER_FAILED;
     }
 
-  if (dbt_put_internal (otmpl, "created_time", &current_datetime) != NO_ERROR ||
-      dbt_put_internal (otmpl, "updated_time", &current_datetime) != NO_ERROR)
+  if ((is_new && dbt_put_internal (otmpl, "created_time", &current_datetime) != NO_ERROR)
+      || dbt_put_internal (otmpl, "updated_time", &current_datetime) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2043,38 +2050,31 @@ db_set_otmpl_timestamps (DB_OTMPL * otmpl)
   return NO_ERROR;
 }
 
+/*
+ * db_put_obj_timestamps() - set updated_time, and created_time of a new object, of a catalog object
+ * return : error code
+ * obj(in): catalog object
+ * is_new(in): whether the object is new
+ */
 int
-db_update_otmpl_timestamp (DB_OTMPL * otmpl)
+db_put_obj_timestamps (DB_OBJECT * obj, bool is_new)
 {
   DB_VALUE current_datetime;
+  int save;
+  int error = NO_ERROR;
 
   if (db_sys_datetime (&current_datetime) != NO_ERROR)
     {
-      return ER_FAILED;
+      return er_errid ();
     }
 
-  if (dbt_put_internal (otmpl, "updated_time", &current_datetime) != NO_ERROR)
+  AU_SAVE_AND_DISABLE (save);
+  if ((is_new && obj_set (obj, "created_time", &current_datetime) != NO_ERROR)
+      || obj_set (obj, "updated_time", &current_datetime) != NO_ERROR)
     {
-      return ER_FAILED;
+      error = er_errid ();
     }
+  AU_RESTORE (save);
 
-  return NO_ERROR;
-}
-
-int
-db_update_obj_timestamp (DB_OBJECT * obj)
-{
-  DB_VALUE current_datetime;
-
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  if (db_put (obj, "updated_time", &current_datetime) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  return NO_ERROR;
+  return error;
 }

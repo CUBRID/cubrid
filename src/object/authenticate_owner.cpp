@@ -270,7 +270,7 @@ au_change_serial_owner (MOP serial_mop, MOP owner_mop, bool by_class_owner_chang
   /* updated_time, unless the serial changes owner with its AUTO_INCREMENT column's class */
   if (!by_class_owner_change)
     {
-      error = db_update_otmpl_timestamp (obj_tmpl);
+      error = db_put_otmpl_timestamps (obj_tmpl, false);
       if (error != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -742,7 +742,7 @@ end:
 int
 au_change_sp_owner_with_transfer_privileges (PARSER_CONTEXT *parser, MOP sp_mop, MOP new_owner_mop)
 {
-  int error = NO_ERROR, save;
+  int error = NO_ERROR;
   char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   unique_name[0] = '\0';
   PARSER_CONTEXT *dummy_parser = NULL;
@@ -816,9 +816,7 @@ au_change_sp_owner_with_transfer_privileges (PARSER_CONTEXT *parser, MOP sp_mop,
     }
 
   /* updated_time; not in au_change_sp_owner (), which also moves the procedure of a trigger changing owner */
-  AU_SAVE_AND_DISABLE (save);
-  error = db_update_obj_timestamp (sp_mop);
-  AU_RESTORE (save);
+  error = db_put_obj_timestamps (sp_mop, false);
 
 end:
 

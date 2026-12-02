@@ -2549,7 +2549,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   // for syncronizing created_time and updated_time
-  error = au_set_new_timestamps (user);
+  error = db_put_obj_timestamps (user, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -2795,7 +2795,7 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
  */
   if (statement->info.alter_user.members == NULL)
     {
-      error = au_update_timestamps (user);
+      error = db_put_obj_timestamps (user, false);
       if (error != NO_ERROR)
 	{
 	  goto end;

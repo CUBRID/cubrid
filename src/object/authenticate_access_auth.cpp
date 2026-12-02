@@ -197,7 +197,7 @@ au_auth_accessor::set_new_auth (DB_OBJECT_TYPE obj_type, MOP au_obj, MOP grantor
   db_make_int (&value, (int) grant_option);
   obj_set (m_au_obj, "is_grantable", &value);
 
-  error = (au_obj == nullptr) ? au_set_new_timestamps (m_au_obj) : au_update_timestamps (m_au_obj);
+  error = db_put_obj_timestamps (m_au_obj, au_obj == nullptr);
 
   pr_clear_value (&value);
   return error;

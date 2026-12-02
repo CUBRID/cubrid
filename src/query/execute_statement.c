@@ -1033,7 +1033,7 @@ do_create_serial_internal (MOP * serial_object, const char *serial_name, DB_VALU
     }
 
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -3294,7 +3294,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -8547,7 +8547,7 @@ do_alter_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
 		    }
 		}
 
-	      error = tr_update_trigger_timestamp (t->op);
+	      error = db_put_obj_timestamps (t->op, false);
 	      if (error != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
@@ -20635,7 +20635,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -20938,7 +20938,7 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
     }
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -21266,7 +21266,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -23059,7 +23059,7 @@ do_create_server_internal (MOP * server_object, DB_VALUE * port_no, DB_VALUE * p
     }
 
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -23376,9 +23376,7 @@ do_rename_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (error == NO_ERROR)
     {
-      AU_SAVE_AND_DISABLE (save);
-      error = db_update_obj_timestamp (server_object);
-      AU_RESTORE (save);
+      error = db_put_obj_timestamps (server_object, false);
     }
 
   return error;
@@ -23634,7 +23632,7 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  error = db_update_obj_timestamp (server_object);
+  error = db_put_obj_timestamps (server_object, false);
   if (error != NO_ERROR)
     {
       goto end;
