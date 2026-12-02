@@ -113,7 +113,6 @@ struct qo_summary
   double fixed_cpu_cost, fixed_io_cost;
   double variable_cpu_cost, variable_io_cost;
   double cardinality;
-  int projected_size;		/* the size of a result row (QO_INFO projected_size) */
   xasl_node *xasl;
 };
 
@@ -217,10 +216,9 @@ extern PT_NODE **qo_xasl_get_terms (QO_XASL_INDEX_INFO *);
 extern PT_NODE *qo_check_nullable_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 extern bool qo_check_nullable_op (PT_NODE * node);
 extern bool qo_expr_rejects_null (PARSER_CONTEXT * parser, PT_NODE * expr, UINTPTR spec_id, PT_NODE * name);
-extern PT_NODE *qo_make_semi_anti_subquery_cond (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE ** subqp);
-extern void qo_rewrite_semi_anti_as_subquery (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * spec, PT_NODE * cond);
-extern void qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double *subq_io_cost);
-extern double qo_plan_compute_derived_join_cost (double outer_rows, double derived_rows, int projected_size);
+extern double qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where);
+extern bool qo_prefer_correlated_subquery (PARSER_CONTEXT * parser, double outer_cardinality,
+					   PT_NODE * subquery, PT_NODE * derived_table);
 extern PT_NODE *mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 #if 0
