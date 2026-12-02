@@ -5825,6 +5825,12 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  /* one value for two limits: the writeset keys of one transaction (past it, the transaction is applied in commit
+   * order) and the keys the master writeset history holds (wset_config_get_key_limit). The coupling is intended: a
+   * transaction never publishes more keys than the history can hold. A transaction near the limit can empty the
+   * history when it publishes, and then every transaction after it waits for it on the slave. A larger value also
+   * lets the history grow larger in memory. Separating the history capacity is left for the history redesign after
+   * the develop merge. */
   {PRM_ID_HA_WRITESET_MAX_KEYS,
    PRM_NAME_HA_WRITESET_MAX_KEYS,
    (PRM_FOR_SERVER | PRM_FOR_HA),

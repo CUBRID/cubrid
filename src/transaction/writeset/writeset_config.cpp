@@ -50,6 +50,8 @@ wset_config_finalize (void)
   wset_Trace_level = 0;
 }
 
+/* ha_writeset_max_keys: both the key limit of one transaction and the capacity of the writeset history, on purpose
+ * (see PRM_ID_HA_WRITESET_MAX_KEYS in system_parameter.c) */
 INT64
 wset_config_get_key_limit (void)
 {
