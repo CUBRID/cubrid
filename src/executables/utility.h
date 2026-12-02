@@ -1675,6 +1675,8 @@ typedef struct _ha_config
 #define APPLYINFO_VERBOSE_L                     "verbose"
 #define APPLYINFO_INTERVAL_S                    'i'
 #define APPLYINFO_INTERVAL_L                    "interval"
+#define APPLYINFO_PARALLEL_S                    12501
+#define APPLYINFO_PARALLEL_L                    "parallel"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'

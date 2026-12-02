@@ -57,7 +57,7 @@ typedef enum
 
 #if defined (CS_MODE)
 int la_get_applied_log_info (const char *database_name, const char *log_path, bool check_replica_info,
-			     bool verbose, LOG_LSA * applied_final_lsa);
+			     bool verbose, bool print_parallel_info, LOG_LSA * applied_final_lsa);
 int la_get_copied_log_info (const char *database_name, const char *log_path, INT64 page_num, bool verbose,
 			    LOG_LSA * copied_eof_lsa, LOG_LSA * copied_append_lsa);
 int la_apply_log_file (const char *database_name, const char *log_path, const int max_mem_size);

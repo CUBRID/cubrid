@@ -12281,12 +12281,13 @@ la_print_log_arv_header (const char *database_name, LOG_ARV_HEADER * hdr, bool v
  *   log_path(in): real path of log file
  *   check_replica_info(in): whether replica node execute applyinfo utility
  *   verbose(in): applyinfo -v option
+ *   print_parallel_info(in): applyinfo --parallel option; prints the Parallel Apply Info section
  *   applied_final_lsa(in/out): information for delayed applying copied log
  *
  */
 int
 la_get_applied_log_info (const char *database_name, const char *log_path, bool check_replica_info,
-			 bool verbose, LOG_LSA * applied_final_lsa)
+			 bool verbose, bool print_parallel_info, LOG_LSA * applied_final_lsa)
 {
   int error = NO_ERROR;
   int res;
@@ -12360,8 +12361,9 @@ la_get_applied_log_info (const char *database_name, const char *log_path, bool c
       printf ("%-30s : %s\n", "Start time", timebuf);
     }
 
-  /* only with -v: the default output stays as develop prints it, which scripts and tests compare as a whole */
-  if (verbose)
+  /* only with --parallel: the output of -a and of -a -v stays as develop prints it, which scripts and tests compare
+   * line by line */
+  if (print_parallel_info)
     {
       la_stat_print_applyinfo (log_path, database_name, verbose);
     }

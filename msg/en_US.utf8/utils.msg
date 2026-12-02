@@ -1038,7 +1038,8 @@ valid options:\n\
   -a, --applied-info 	      display applied information; the -L option is required \n\
   -p, --page=ID               page id; the -L option is required; default : 0\n\
   -v, --verbose               enable verbose status messages; default : disable\n\
-  -i, --interval=S            print information every S secs\n
+  -i, --interval=S            print information every S secs\n\
+      --parallel              display the Parallel Apply Info section; the -a option is required\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59 acldb cannot run as standalone mode.\n
