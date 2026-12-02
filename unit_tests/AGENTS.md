@@ -14,9 +14,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 | `oos/` | GoogleTest | yes |
 
 - Follow the framework the module already uses. A Catch2 `TEST_CASE` added to an own-`main` module is never compiled into a runner.
-- `loaddb/` and `memory_monitor/` are disabled inside `#[[ ... ]]` blocks. The disabled `UNIT_TEST_LOADDB` block calls `add_subdirectory(monitor)`, a copy error. To enable `loaddb/`, change that block to `add_subdirectory(loaddb)`. Do not only uncomment it.
-- `lockfree/` is enabled. The comment above the `log_prior_inflight` block that says `lockfree/` does not compile is stale.
-- `UNIT_TEST_OBJECT_FACTORY` has no `option()` line, so `cmake -LH` does not list it. `-DUNIT_TEST_OBJECT_FACTORY=ON` still works.
+- `loaddb/` and `memory_monitor/` do not compile and are disabled inside `#[[ ... ]]` blocks.
 
 ## Build and Run
 
