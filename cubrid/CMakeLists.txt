@@ -220,6 +220,7 @@ set(CONNECTION_SOURCES
   ${CONNECTION_DIR}/connection_pool.cpp
   ${CONNECTION_DIR}/connection_worker.cpp
   ${CONNECTION_DIR}/coordinator.cpp
+  ${CONNECTION_DIR}/placement.cpp
   ${CONNECTION_DIR}/receiver.cpp
   ${CONNECTION_DIR}/transmitter.cpp
   ${CONNECTION_DIR}/buffer.cpp
@@ -232,6 +233,7 @@ set(CONNECTION_HEADERS
   ${CONNECTION_DIR}/connection_pool.hpp
   ${CONNECTION_DIR}/connection_worker.hpp
   ${CONNECTION_DIR}/coordinator.hpp
+  ${CONNECTION_DIR}/placement.hpp
   ${CONNECTION_DIR}/connection_statistics.hpp
   ${CONNECTION_DIR}/receiver.hpp
   ${CONNECTION_DIR}/transmitter.hpp
@@ -542,6 +544,7 @@ set(TRANSACTION_HEADERS
 
 set(STORAGE_SOURCES
   ${STORAGE_DIR}/bestspace.cpp
+  ${STORAGE_DIR}/bestspace_map.cpp
   ${STORAGE_DIR}/btree.c
   ${STORAGE_DIR}/btree_load.c
   ${STORAGE_DIR}/btree_lock.cpp
@@ -560,6 +563,7 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/extendible_hash.c
   ${STORAGE_DIR}/external_sort.c
   ${STORAGE_DIR}/file_io.c
+  ${STORAGE_DIR}/file_io_backup.c
   ${STORAGE_DIR}/file_manager.c
   ${STORAGE_DIR}/ftab_set.cpp
   ${STORAGE_DIR}/heap_file.c
@@ -581,6 +585,7 @@ set(STORAGE_SOURCES
   )
 set(STORAGE_HEADERS
   ${STORAGE_DIR}/bestspace.hpp
+  ${STORAGE_DIR}/bestspace_map.hpp
   ${STORAGE_DIR}/btree_lock.hpp
   ${STORAGE_DIR}/btree_unique.hpp
   ${STORAGE_DIR}/double_write_buffer.hpp

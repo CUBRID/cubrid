@@ -1559,8 +1559,13 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
 
-1426 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
-1427 Last Error
+$ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
+1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
+
+1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
+
+1428 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+1429 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -2080,6 +2085,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 344 Attribute '%1$s' has different types in classes %2$s and %3$s.
 345 SELECT INTO is not allowed in an operand of UNION, INTERSECT or EXCEPT in Static SQL.
 346 Argument %1$d of %2$s must be a bind variable (? or :name) because it is passed to an %3$s parameter.
+347 Argument %1$d of %2$s is bound as an IN value by a USING clause but is passed to an %3$s parameter.
 
 
 
@@ -2374,7 +2380,8 @@ including those from the current backup level and higher.\n
 29 COMMENT: Log archive %1$s, which contains log pages before %2$lld, is not needed any longer by any HA utilities.\n
 30 Number of active log archives has been exceeded the max desired number.
 
-31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a time before it.
+$ The first sentence of 31 is also the first sentence of 1426 in MSGCAT_SET_ERROR: change them together.
+31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d).
 32 An error occurred during a database restore, while formatting the pages that no backup level holds\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
