@@ -50,8 +50,9 @@
 #define NUM_NON_SYSTEM_TRANS (css_get_max_conn ())
 /* Indices kept for 2PC branches that are prepared and wait for their decision. Such a branch keeps its index after its
  * client leaves, and the connection limit does not count it, so without these indices the branches could take every
- * index and leave none for the connection that delivers their decision. log_2pc_prepare_global_tran () keeps the
- * number of prepared branches within this. 0 in max_prepared_transactions takes 10 percent of max_clients. */
+ * index and leave none for the connection that delivers their decision. log_2pc_prepare_global_tran () refuses a
+ * prepare beyond this, but for another branch of a global transaction that has one prepared already.
+ * 0 in max_prepared_transactions takes 10 percent of max_clients. */
 #define NUM_PREPARED_TRANS \
   (prm_get_integer_value (PRM_ID_MAX_PREPARED_TRANSACTIONS) > 0 \
    ? prm_get_integer_value (PRM_ID_MAX_PREPARED_TRANSACTIONS) \

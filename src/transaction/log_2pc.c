@@ -50,7 +50,6 @@
 #include "storage_common.h"
 #include "system_parameter.h"
 #include "fault_injection.h"
-#include "thread_manager.hpp"
 
 #if !defined(WINDOWS)
 #include "tcp.h"		/* for css_gethostid */
@@ -102,10 +101,8 @@ struct log_2pc_global_data log_2pc_Userfun = { NULL, NULL, NULL, NULL, NULL, NUL
  * Protected by TR_TABLE_CS. */
 static int log_2pc_Num_preparing = 0;
 
-/* How long a prepare sleeps between two looks at the transaction table while every prepared slot is taken. */
-#define LOG_2PC_PREPARED_SLOT_POLL_MSECS 10
-
 static void log_2pc_restore_mvccid_from_locks (log_tdes * tdes, const LK_ACQUIRED_LOCKS * acq_locks);
+static bool log_2pc_is_same_global_tran (const LOG_TDES * tdes1, const LOG_TDES * tdes2);
 static int log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p);
 static int log_2pc_reacquire_lock_chunk (THREAD_ENTRY * thread_p, log_tdes * tdes, LK_ACQ_LOCK * locks,
@@ -1441,9 +1438,51 @@ error:
 }
 
 /*
+ * log_2pc_is_same_global_tran - Are two transaction branches parts of one global transaction?
+ *
+ * return: true when both carry an XA XID with the same format and global transaction id
+ *
+ *   tdes1(in), tdes2(in): Transaction descriptors
+ *
+ * NOTE: The CAS of an XA branch (DBLink 2PC, CCI XA) stores the XID of the branch as its global transaction
+ *       information (fn_xa_prepare ()). Two branches of one global transaction differ only in their branch qualifier.
+ *       Information of another size is not an XID and never matches.
+ */
+static bool
+log_2pc_is_same_global_tran (const LOG_TDES * tdes1, const LOG_TDES * tdes2)
+{
+  /* the layout of struct xid_t in src/broker/xa.h (X/Open XA) */
+  struct log_2pc_xa_xid
+  {
+    long format_id;
+    long gtrid_length;
+    long bqual_length;
+    char data[128];
+  };
+  const struct log_2pc_xa_xid *xid1, *xid2;
+
+  if (tdes1->gtrinfo.info_length != (int) sizeof (struct log_2pc_xa_xid)
+      || tdes2->gtrinfo.info_length != (int) sizeof (struct log_2pc_xa_xid)
+      || tdes1->gtrinfo.info_data == NULL || tdes2->gtrinfo.info_data == NULL)
+    {
+      return false;
+    }
+
+  xid1 = (const struct log_2pc_xa_xid *) tdes1->gtrinfo.info_data;
+  xid2 = (const struct log_2pc_xa_xid *) tdes2->gtrinfo.info_data;
+  if (xid1->format_id == -1 || xid1->gtrid_length <= 0 || xid1->gtrid_length > (long) sizeof (xid1->data))
+    {
+      return false;
+    }
+
+  return (xid1->format_id == xid2->format_id && xid1->gtrid_length == xid2->gtrid_length
+	  && memcmp (xid1->data, xid2->data, (size_t) xid1->gtrid_length) == 0);
+}
+
+/*
  * log_2pc_reserve_prepared_slot - Take one of the transaction indices kept for prepared transactions
  *
- * return: NO_ERROR, or an error when no slot frees up in time
+ * return: NO_ERROR, or ER_LOG_2PC_TOO_MANY_PREPARED when every slot is taken
  *
  *   tdes(in): Transaction descriptor of the transaction that is about to prepare
  *
@@ -1453,10 +1492,15 @@ error:
  *       Otherwise they could take every index and leave none for the connection that delivers their decision, and
  *       the database would refuse every connection for good.
  *
- *       When every slot is taken, wait like for a lock: a slot frees up as soon as the decision of a prepared
- *       transaction is delivered. The lock timeout of the transaction bounds the wait. While it waits, the thread
- *       gives its request concurrency slot back, as a thread does that waits for a lock, so that the request that
- *       delivers the decision can run.
+ *       When every slot is taken, the prepare fails at once instead of waiting for a slot. The decision that frees a
+ *       slot comes only after the coordinator has prepared all the branches of its transaction, so a prepare that
+ *       waits can wait for itself: for a branch of its own global transaction prepared here before it, or for a
+ *       transaction that waits, on another participant, for a slot this one would get.
+ *
+ *       A branch of a global transaction that already has a prepared branch here therefore always gets a slot, even
+ *       beyond NUM_PREPARED_TRANS: failing it would abort a transaction that only needs more than one slot here.
+ *       How far it goes beyond is bounded by the branches one coordinator opens to this database.
+ *
  *       The caller gives the slot back with log_2pc_release_prepared_slot () once the transaction is prepared (it then
  *       counts by its state) or once the prepare fails.
  */
@@ -1465,75 +1509,38 @@ log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   const int max_prepared = NUM_PREPARED_TRANS;
   int num_prepared;
-  int waited_msecs = 0;
-  bool continue_checking = true;
+  bool same_global_tran_prepared = false;
   LOG_TDES *other_tdes;
   int i;
-  int error_code = NO_ERROR;
-#if defined (SERVER_MODE)
-  bool slot_released = false;
-  cubthread::concurrency_slot_pool * slot_holder = NULL;
-#endif /* SERVER_MODE */
 
-  while (true)
+  TR_TABLE_CS_ENTER (thread_p);
+
+  num_prepared = log_2pc_Num_preparing;
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
     {
-      TR_TABLE_CS_ENTER (thread_p);
-
-      num_prepared = log_2pc_Num_preparing;
-      for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+      other_tdes = LOG_FIND_TDES (i);
+      if (other_tdes != NULL && other_tdes != tdes && other_tdes->trid != NULL_TRANID
+	  && LOG_ISTRAN_2PC_PREPARE (other_tdes))
 	{
-	  other_tdes = LOG_FIND_TDES (i);
-	  if (other_tdes != NULL && other_tdes != tdes && other_tdes->trid != NULL_TRANID
-	      && LOG_ISTRAN_2PC_PREPARE (other_tdes))
+	  num_prepared++;
+	  if (!same_global_tran_prepared && log_2pc_is_same_global_tran (tdes, other_tdes))
 	    {
-	      num_prepared++;
+	      same_global_tran_prepared = true;
 	    }
 	}
-
-      if (num_prepared < max_prepared)
-	{
-	  log_2pc_Num_preparing++;
-	  TR_TABLE_CS_EXIT (thread_p);
-	  break;
-	}
-
-      TR_TABLE_CS_EXIT (thread_p);
-
-      if (tdes->wait_msecs == LK_ZERO_WAIT || tdes->wait_msecs == LK_FORCE_ZERO_WAIT
-	  || (tdes->wait_msecs > 0 && waited_msecs >= tdes->wait_msecs))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_TOO_MANY_PREPARED, 1, num_prepared);
-	  error_code = ER_LOG_2PC_TOO_MANY_PREPARED;
-	  break;
-	}
-
-      if (logtb_is_interrupted (thread_p, true, &continue_checking))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	  error_code = ER_INTERRUPTED;
-	  break;
-	}
-
-#if defined (SERVER_MODE)
-      if (!slot_released)
-	{
-	  slot_holder = thread_concurrency_slot_release (thread_p);
-	  slot_released = true;
-	}
-#endif /* SERVER_MODE */
-
-      thread_sleep (LOG_2PC_PREPARED_SLOT_POLL_MSECS);
-      waited_msecs += LOG_2PC_PREPARED_SLOT_POLL_MSECS;
     }
 
-#if defined (SERVER_MODE)
-  if (slot_released)
+  if (num_prepared >= max_prepared && !same_global_tran_prepared)
     {
-      thread_concurrency_slot_acquire (thread_p, slot_holder);
+      TR_TABLE_CS_EXIT (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_TOO_MANY_PREPARED, 1, num_prepared);
+      return ER_LOG_2PC_TOO_MANY_PREPARED;
     }
-#endif /* SERVER_MODE */
 
-  return error_code;
+  log_2pc_Num_preparing++;
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return NO_ERROR;
 }
 
 /*
