@@ -2244,6 +2244,15 @@ eb_build_filter (EB_BUILD * b)
 	       * which no fix changes, and no latch is held while the term runs (heap_page_collect_visible ()) */
 	      return eb_decline (b, "a filter term runs another query while the page is held");
 	    }
+	  if (b->in->page_is_copy && expr_scan_pred_kid_runs_linked_query (b->in->scan_pred_compiled, i))
+	    {
+	      /* the batch evaluates this term on the rest of the chunk, past the row where the row path stops (LIMIT,
+	       * ROWNUM, EXISTS): a linked query that fails on such a row is left failed (XASL_FAILURE) when the chunk
+	       * goes back to the row path (eb_fallback ()), which does not run it again, so the query fails although
+	       * the row path never reaches that row.  An operator that reads storage (INDEX_CARDINALITY) is
+	       * evaluated again by the row path, so a copy takes it */
+	      return eb_decline (b, "a filter term runs a subquery on rows the row path may not reach");
+	    }
 	  /* evaluated per surviving row by the compiled filter itself */
 	  plan->n_row_kids++;
 	}

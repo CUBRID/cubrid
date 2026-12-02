@@ -3879,7 +3879,8 @@ expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * v
 typedef enum
 {
   EXPR_RUNS_SIDE_EFFECT,
-  EXPR_RUNS_QUERY
+  EXPR_RUNS_QUERY,
+  EXPR_RUNS_LINKED_QUERY
 } EXPR_RUNS_WHAT;
 
 static bool expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what);
@@ -3929,7 +3930,11 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
  * Such a node may open a scan whose ordered fix lets go of the page the batch holds and fixes it again, while the
  * chunk's rows still point into it.  So may the operators that read the catalog or an index while the row is
  * evaluated (expr_arith_reads_storage ()): develop turns the block's fixed scan off for them (XASL_NO_FIXED_SCAN),
- * which a filter iterator, holding its page on its own, would not see. */
+ * which a filter iterator, holding its page on its own, would not see.
+ * EXPR_RUNS_LINKED_QUERY -- the nodes of EXPR_RUNS_QUERY but those operators: a linked XASL, a list, a stored
+ * procedure call.  A batch over a copy of the page holds no page, but it evaluates the term on rows past the row
+ * where the row path stops; such a query fails on a row the row path never reaches and is left failed
+ * (XASL_FAILURE), while an operator that reads storage is evaluated again by the row path. */
 static bool
 expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
 {
@@ -3937,7 +3942,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
     {
       return false;
     }
-  if (what == EXPR_RUNS_QUERY && regu->xasl != NULL)
+  if (what != EXPR_RUNS_SIDE_EFFECT && regu->xasl != NULL)
     {
       return true;
     }
@@ -3946,7 +3951,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
     case TYPE_SP:
       return true;
     case TYPE_LIST_ID:
-      return what == EXPR_RUNS_QUERY;
+      return what != EXPR_RUNS_SIDE_EFFECT;
     case TYPE_INARITH:
     case TYPE_OUTARITH:
       {
@@ -4088,6 +4093,15 @@ expr_scan_pred_kid_runs_query (const void *compiled, int kid)
   const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
 
   return pred != NULL && expr_scan_pred_node_runs (pred, EXPR_RUNS_QUERY);
+}
+
+bool
+expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid)
+{
+  const EXPR_PRED *root = (const EXPR_PRED *) compiled;
+  const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, EXPR_RUNS_LINKED_QUERY);
 }
 
 /* CBRD-28249: the side of a comparison whose steps are one generic step the row loop computes once per execution
