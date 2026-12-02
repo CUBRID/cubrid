@@ -844,7 +844,7 @@ static LA_ITEM *la_get_next_repl_item (LA_ITEM * item, bool is_long_trans, LOG_L
 static LA_ITEM *la_get_next_repl_item_from_list (LA_ITEM * item);
 static LA_ITEM *la_get_next_repl_item_from_log (LA_ITEM * item, LOG_LSA * last_lsa, int *error);
 
-static int la_commit_transaction (unsigned long long applied_item_count, const LOG_LSA * commit_lsa);
+static int la_commit_transaction (unsigned long long applied_item_count);
 static int la_find_last_deleted_arv_num (void);
 
 static bool la_restart_on_bulk_flush_error (int errid);
@@ -1469,7 +1469,7 @@ la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count, unsig
 
   LA_WSET_TRACE (2, "worker commit begin worker=%zu tasks=%d\n", (size_t) context->worker_idx, task_count);
 
-  error = la_commit_transaction (worker_applied_item_count, NULL);
+  error = la_commit_transaction (worker_applied_item_count);
   if (error != NO_ERROR)
     {
       la_worker_abort_batch (context);
@@ -11474,7 +11474,7 @@ la_check_mem_size (void)
 }
 
 int
-la_commit_transaction (unsigned long long applied_item_count, const LOG_LSA * commit_lsa)
+la_commit_transaction (unsigned long long applied_item_count)
 {
   int error = NO_ERROR;
   static CUB_THREAD_LOCAL int last_time = 0;

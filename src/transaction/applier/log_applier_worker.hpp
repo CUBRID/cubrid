@@ -44,15 +44,20 @@
  *   - the transaction has been open for the commit interval, whether tasks are still queued or the queue is empty.
  *     The interval is the one the serial applier commits at: the coordinator adapts it to the apply delay up to
  *     ha_applylogdb_max_commit_interval_in_msecs (la_get_adaptive_time_commit_interval) and hands it to the
- *     workers (la_worker_set_commit_interval), so a slave that has caught up commits as soon as the serial
- *     applier would and a slave behind commits once per maximum interval
+ *     workers (la_worker_set_commit_interval), so a slave behind commits about once per maximum interval
  *   - the transaction holds LA_WORKER_CONFIG.batch_max_tasks tasks, a memory bound (la_worker_batch_max_tasks) that
  *     a backlog should not reach before the commit interval
- *   - a statement task comes, which runs in a transaction of its own
- *   - its queue is empty after the coordinator asked for commits (la_task_queue_request_commit): a parked task waits
- *     for units on several workers to complete, the coordinator waits for every task to retire, or the
- *     commit-order ring is full. Without this a chain of dependent tasks spread over workers advanced once per
- *     commit interval.
+ *   - a statement task comes, which runs in a transaction of its own: the open transaction is committed before it
+ *     and the statement's own after it
+ *   - the coordinator asked every worker to commit (la_task_queue_request_commit): at the points the serial applier
+ *     committed at (no transaction left half read, a change of the applier state), when it waits for every task to
+ *     retire, or when the commit-order ring is full. The worker commits after the task at hand, or on an empty queue
+ *   - the coordinator asked this worker to commit up to a position (la_task_queue_request_commit_workers), for
+ *     parked tasks that wait for its units: when the transaction holds a task at or before that position, before
+ *     the first task past it, or on an empty queue. Committing after that task instead would keep the parked tasks
+ *     waiting for it
+ *   - its queue is empty after the coordinator has read all of the copied log (la_task_queue_set_caught_up), so a
+ *     slave that has caught up shows each transaction without waiting for the interval
  * The interval bounds how late the changes show on the slave and how long their locks are held, as in the serial
  * applier; a commit costs a log flush, so on a device with slow syncs committing more often slows the apply.
  *
