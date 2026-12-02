@@ -204,6 +204,9 @@ extern int qexec_execute_obj_fetch (THREAD_ENTRY * thread_p, xasl_node * xasl, x
 extern DB_LOGICAL qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state);
 extern int qexec_end_one_iteration (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
 				    QFILE_TUPLE_RECORD * tplrec);
+extern int qexec_update_connect_by_lists (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
+					  QFILE_TUPLE_RECORD * tplrec);
+extern int qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state);
 extern SCAN_CODE qexec_execute_scan_public (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state * xasl_state,
 					    QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
 extern int qexec_reopen_scan_for_hash_phase2 (THREAD_ENTRY * thread_p, xasl_node * xasl, access_spec_node * spec,

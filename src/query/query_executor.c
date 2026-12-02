@@ -801,8 +801,6 @@ static int qexec_execute_selupd_list_find_class (THREAD_ENTRY * thread_p, XASL_N
 						 SELUPD_LIST * selupd, OID * class_oid, HFID * class_hfid,
 						 DB_CLASS_PARTITION_TYPE * needs_pruning, bool * found);
 static int qexec_start_connect_by_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
-static int qexec_update_connect_by_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
-					  QFILE_TUPLE_RECORD * tplrec);
 static void qexec_end_connect_by_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static void qexec_clear_connect_by_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 static int qexec_execute_connect_by (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
@@ -1086,7 +1084,6 @@ static int qexec_build_agg_hkey (THREAD_ENTRY * thread_p, XASL_STATE * xasl_stat
 static int qexec_locate_agg_hentry_in_list (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, AGGREGATE_HASH_KEY * key,
 					    bool * found);
 static int qexec_get_attr_default (THREAD_ENTRY * thread_p, OR_ATTRIBUTE * attr, DB_VALUE * default_val);
-static int qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state);
 static void qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_list);
 
 /*
@@ -27209,12 +27206,6 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	      }
 	  }
 
-	  if (XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
-	    {
-	      /* close CONNECT BY internal lists */
-	      qexec_end_connect_by_lists (thread_p, xasl->connect_by_ptr);
-	    }
-
 	  /* free the function vector */
 	  db_private_free_and_init (thread_p, func_vector);
 
@@ -27249,6 +27240,12 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  qp_scan = S_ERROR;
 		}
+	    }
+
+	  if (XASL_IS_FLAGED (xasl, XASL_HAS_CONNECT_BY))
+	    {
+	      /* close CONNECT BY internal lists after Phase 2 drain so spilled rows feed START WITH / CONNECT BY */
+	      qexec_end_connect_by_lists (thread_p, xasl->connect_by_ptr);
 	    }
 
 	  for (xptr = xasl->scan_ptr; xptr != NULL; xptr = xptr->scan_ptr)
@@ -29545,7 +29542,8 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
 	    {
 	      first_iteration = false;
 	      if (recursive_part->proc.buildlist.groupby_list || recursive_part->orderby_list
-		  || recursive_part->instnum_val != NULL || recursive_part->proc.buildlist.a_eval_list != NULL)
+		  || recursive_part->instnum_val != NULL || recursive_part->proc.buildlist.a_eval_list != NULL
+		  || hjoin_chain_has_hash_probe (recursive_part))
 		{
 		  /* future specific optimizations, changes, etc */
 		}
@@ -31664,7 +31662,7 @@ exit_on_error:
  *  xasl_state(in):
  *  tplrec(in):
  */
-static int
+int
 qexec_update_connect_by_lists (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state,
 			       QFILE_TUPLE_RECORD * tplrec)
 {
@@ -37205,7 +37203,7 @@ cleanup:
  *   xasl (in) : xasl tree
  *   xasl_state (in) : xasl state
  */
-static int
+int
 qexec_analytic_eval_in_processing (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   BUILDLIST_PROC_NODE *buildlist;
