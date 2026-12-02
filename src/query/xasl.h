@@ -647,6 +647,9 @@ struct cte_proc_node
 	      /* clear correlated subquery list files */ \
 	      if (IS_XASL_INITIAL_STATUS((_x)->status)) \
 		{ \
+		  /* a nested statement starts with no heap or B-tree page held: it may wait for a page, a lock or \
+		   * another thread (CBRD-28426) */ \
+		  assert (!pgbuf_holds_heap_or_btree_page (thread_p)); \
 		  /* execute xasl query */ \
 		  if (_x->sub_xasl_id) \
 		    { \
@@ -1518,6 +1521,10 @@ struct xasl_node
 					 * owned) */
   struct hjoin_rtf_list *rtf_list;	/* multi-stage Blocked Bloom runtime filters pushed onto this driving scan */
   struct hjoin_px_exchange *px_exchange;	/* runtime serial-to-parallel probe exchange state (when active) */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

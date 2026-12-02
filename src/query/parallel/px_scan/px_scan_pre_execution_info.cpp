@@ -27,6 +27,7 @@
 #include "memoize.hpp"
 #include "object_primitive.h"
 #include "partition_sr.h"
+#include "query_executor.h"
 #include "scan_manager.h"
 #include "xasl.h"
 
@@ -38,6 +39,7 @@ namespace parallel_scan
   pre_execution_info::pre_execution_info()
     :  m_scan_infos ()
     , m_precomp_vals ()
+    , m_precomp_lists ()
   {
   }
 
@@ -125,22 +127,24 @@ namespace parallel_scan
     else if (specp->type == TARGET_CLASS)
       {
 	bool inner_cached_scan = false;
-	bool chain_has_dptr = false;
-	for (xasl_node *cn = clone_root; cn != nullptr && !chain_has_dptr; cn = cn->scan_ptr)
+	/* The innermost heap scan of the chain keeps its page unless a node of the chain starts another
+	 * statement or waits for each row: the main thread's question, of the clone's nodes. A subquery
+	 * the leader ran before the scan is only read here: its value or list was given to the clone above.
+	 * An index lookup keeps no page, as in qexec_execute_mainblock_internal (): it would read the next
+	 * key's leaf with the heap page of its last row held, and a parallel index scan fixes a leaf, then
+	 * the row's heap page. With a writer waiting for each page the two orders never end */
+	bool chain_waits = false;
+	for (xasl_node *cn = clone_root; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
 	  {
-	    chain_has_dptr = (cn->dptr_list != nullptr);
+	    chain_waits = qexec_block_waits_per_row (cn);
 	  }
-	if (xptr->scan_ptr == NULL)
+	if (xptr->scan_ptr == NULL && !chain_waits)
 	  {
-	    if (!chain_has_dptr)
-	      {
-		fixed_scan = true;
-	      }
-	    else if (!specp->s_id.grouped)
-	      {
-		inner_cached_scan = true;
-	      }
+	    fixed_scan = !IS_ANY_INDEX_ACCESS (specp->access);
 	  }
+	/* every heap scan of the chain that keeps no page reads from its copy of the page, as the serial
+	 * block's scans do */
+	inner_cached_scan = (!fixed_scan && !specp->s_id.grouped);
 
 	/* a partitioned SEMI / ANTI inner, or a following join after one (CBRD-27493), is not advanced
 	 * partition by partition by the main thread's scan-block iteration
@@ -329,6 +333,14 @@ namespace parallel_scan
 	      {
 		continue;
 	      }
+	    if (!subq->is_single_tuple)
+	      {
+		if (subq->status == XASL_SUCCESS && subq->list_id != NULL)
+		  {
+		    m_precomp_lists.emplace (subq->header.id, subq->list_id);
+		  }
+		continue;
+	      }
 	    if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
 		|| subq->single_tuple->valp->val == NULL)
 	      {
@@ -353,6 +365,12 @@ namespace parallel_scan
 	return NULL;
       }
     return &it->second;
+  }
+
+  QFILE_LIST_ID *pre_execution_info::find_precomp_list (XASL_NODE_ID subquery_id) const
+  {
+    auto it = m_precomp_lists.find (subquery_id);
+    return it == m_precomp_lists.end () ? NULL : it->second;
   }
 
   void pre_execution_info::record_pre_execution_info (XASL_NODE_ID xasl_id, xasl_node *xptr)

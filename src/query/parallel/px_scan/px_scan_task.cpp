@@ -129,21 +129,33 @@ namespace parallel_scan
 	      {
 		continue;
 	      }
-	    const DB_VALUE *map_val = m_pre_execution_info->find_precomp_val (clone_subq->header.id);
-	    if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-		|| clone_subq->single_tuple->valp->val == nullptr)
+	    if (!clone_subq->is_single_tuple)
 	      {
+		/* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker only
+		 * reads the leader's list; finalize () points the operand back at the clone's own list (CBRD-28426) */
+		QFILE_LIST_ID *leader_list = m_pre_execution_info->find_precomp_list (clone_subq->header.id);
+		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		  {
+		    assert (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		    return ER_QPROC_INVALID_XASLNODE;
+		  }
+		regu->value.srlist_id->list_id = leader_list;
+		clone_subq->status = XASL_SUCCESS;
 		continue;
 	      }
-	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	    /* the back-pointer must still resolve to this subquery after unpack and clone; otherwise the
-	       slot rewrite below would clobber an unrelated operand, so report a malformed node up front. */
-	    if (regu->xasl != clone_subq)
+	    const DB_VALUE *map_val = m_pre_execution_info->find_precomp_val (clone_subq->header.id);
+	    /* the leader ran the subquery before the scan, so its value is here; a worker never runs it again: its scan
+	     * keeps its page on that ground (qexec_block_waits_per_row ()). The back-pointer must still resolve to this
+	     * subquery after unpack and clone; otherwise the slot rewrite below would clobber an unrelated operand */
+	    if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
+		|| clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
 	      {
 		assert (false);
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 		return ER_QPROC_INVALID_XASLNODE;
 	      }
+	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
 	    /* release clone's stale operand value, unless it already aliases the target slot. */
 	    if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
 	      {
@@ -230,6 +242,7 @@ namespace parallel_scan
 		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row) */
 		m_scan_id->s.isid.bitmap_keep_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
 						      && m_orig_xasl->spec_list->s_id.s.isid.bitmap_keep_page);
+		m_slot_iterator.set_filter_keeps_page (!qexec_block_waits_per_row (m_xasl));
 		/* the leaf walker drains every key's OIDs through the scan's OID buffer, covering or not */
 		err_code = scan_index_alloc_oid_buffer (&m_scan_id->s.isid);
 		if (err_code != NO_ERROR)
@@ -244,15 +257,25 @@ namespace parallel_scan
 	      }
 	    else
 	      {
-		scan_open_heap_scan (&thread_ref, m_scan_id, false, false, false, S_SELECT,
-				     m_is_fixed, m_is_grouped, spec->single_fetch, spec->s_dbval,
-				     m_xasl->val_list, m_vd, &m_cls_oid, &m_hfid,
-				     cls->cls_regu_list_pred, spec->where_pred, cls->cls_regu_list_rest,
-				     cls->num_attrs_pred, cls->attrids_pred, cls->cache_pred,
-				     cls->num_attrs_rest, cls->attrids_rest, cls->cache_rest,
-				     S_HEAP_SCAN, cls->cache_reserved, cls->cls_regu_list_reserved,
-				     m_is_cached_scan);
+		err_code = scan_open_heap_scan (&thread_ref, m_scan_id, false, false, false, S_SELECT,
+						m_is_fixed, m_is_grouped, spec->single_fetch, spec->s_dbval,
+						m_xasl->val_list, m_vd, &m_cls_oid, &m_hfid,
+						cls->cls_regu_list_pred, spec->where_pred, cls->cls_regu_list_rest,
+						cls->num_attrs_pred, cls->attrids_pred, cls->cache_pred,
+						cls->num_attrs_rest, cls->attrids_rest, cls->cache_rest,
+						S_HEAP_SCAN, cls->cache_reserved, cls->cls_regu_list_reserved,
+						m_is_cached_scan);
+		if (err_code != NO_ERROR)
+		  {
+		    return err_code;
+		  }
 		err_code = scan_start_scan (&thread_ref, m_scan_id);
+	      }
+	    /* stop here: the scans of the next levels set err_code again, and the input handler below must not
+	     * start on a scan that failed to start */
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
 	      }
 	  }
 	else
@@ -513,6 +536,20 @@ namespace parallel_scan
 	  {
 	    scan_end_scan (&thread_ref, m_scan_id);
 	    scan_close_scan (&thread_ref, m_scan_id);
+	  }
+      }
+
+    /* the table subquery operands initialize () pointed at the leader's lists: back to the clone's own list before
+     * the clone is cleared and retired to the pool, where a leader may pick it up */
+    for (xptr = m_xasl; xptr != NULL; xptr = xptr->scan_ptr)
+      {
+	for (xasl_node *clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
+	  {
+	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+	    if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
+	      {
+		regu->value.srlist_id->list_id = clone_subq->list_id;
+	      }
 	  }
       }
 

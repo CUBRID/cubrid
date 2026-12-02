@@ -1778,8 +1778,15 @@ namespace parallel_scan
 	}
       else if constexpr (ST == SCAN_TYPE::INDEX)
 	{
+	  /* what the serial block asks of a scan that keeps its page (qexec_execute_mainblock_internal ()): no scan
+	   * after it, nothing started or waited for with its row (a stored procedure's SQL runs on another thread of
+	   * the transaction, CBRD-28426) */
+	  const bool block_nests = m_xasl->scan_ptr != nullptr || qexec_block_waits_per_row (m_xasl)
+				   || m_xasl->connect_by_ptr != nullptr
+				   || (m_xasl->type == BUILDLIST_PROC && m_xasl->proc.buildlist.eptr_list != nullptr);
+
 	  m_input_handler->set_bitmap_query_id (m_query_id);
-	  init_err = m_input_handler->init_on_main (m_thread_p, m_indx_info, m_scan_id, m_vd, m_parallelism);
+	  init_err = m_input_handler->init_on_main (m_thread_p, m_indx_info, m_scan_id, m_vd, m_parallelism, block_nests);
 	}
       else
 	{

@@ -2243,25 +2243,6 @@ hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl)
   return false;
 }
 
-bool
-hjoin_chain_has_dptr_and_hash_probe (const XASL_NODE * root_xasl)
-{
-  bool has_hp = false;
-  bool has_dptr = false;
-  for (const XASL_NODE * x = root_xasl; x != NULL; x = x->scan_ptr)
-    {
-      if (x->spec_list != NULL && x->spec_list->type == TARGET_HASH_PROBE)
-	{
-	  has_hp = true;
-	}
-      if (x->dptr_list != NULL)
-	{
-	  has_dptr = true;
-	}
-    }
-  return has_hp && has_dptr;
-}
-
 static HJOIN_RUNTIME_FILTER *
 hjoin_rtf_alloc (size_t num_words)
 {
@@ -6873,6 +6854,70 @@ struct hjoin_p2_px_ctx
   }
 };
 
+static int
+hjoin_worker_inject_precomp (XASL_NODE * clone_root, const parallel_scan::pre_execution_info & pre_exec_info)
+{
+  for (XASL_NODE * xptr = clone_root; xptr != nullptr; xptr = xptr->scan_ptr)
+    {
+      for (XASL_NODE * clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
+	{
+	  REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+	  if (regu == nullptr)
+	    {
+	      continue;
+	    }
+	  if (!clone_subq->is_single_tuple)
+	    {
+	      QFILE_LIST_ID *leader_list = pre_exec_info.find_precomp_list (clone_subq->header.id);
+	      if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		{
+		  assert (false);
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		  return ER_QPROC_INVALID_XASLNODE;
+		}
+	      regu->value.srlist_id->list_id = leader_list;
+	      clone_subq->status = XASL_SUCCESS;
+	      continue;
+	    }
+	  const DB_VALUE *map_val = pre_exec_info.find_precomp_val (clone_subq->header.id);
+	  if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
+	      || clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
+	    {
+	      assert (false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	      return ER_QPROC_INVALID_XASLNODE;
+	    }
+	  DB_VALUE *slot = clone_subq->single_tuple->valp->val;
+	  if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
+	    {
+	      pr_clear_value (regu->value.dbvalptr);
+	    }
+	  pr_clone_value (map_val, slot);
+	  regu->value.dbvalptr = slot;
+	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
+	  clone_subq->status = XASL_SUCCESS;
+	  XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
+	}
+    }
+  return NO_ERROR;
+}
+
+static void
+hjoin_worker_restore_precomp_lists (XASL_NODE * clone_root)
+{
+  for (XASL_NODE * xptr = clone_root; xptr != nullptr; xptr = xptr->scan_ptr)
+    {
+      for (XASL_NODE * clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
+	{
+	  REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+	  if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
+	    {
+	      regu->value.srlist_id->list_id = clone_subq->list_id;
+	    }
+	}
+    }
+}
+
 class hjoin_p2_worker_task : public cubthread::entry_task
 {
 public:
@@ -7014,39 +7059,6 @@ private:
     return NO_ERROR;
   }
 
-  int inject_precomp_scalars ()
-  {
-    for (XASL_NODE * xptr = m_xasl; xptr != nullptr; xptr = xptr->scan_ptr)
-      {
-	for (XASL_NODE * clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	  {
-	    const DB_VALUE *map_val = m_ctx->pre_exec_info.find_precomp_val (clone_subq->header.id);
-	    if (map_val == nullptr)
-	      {
-		continue;
-	      }
-	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	    if (regu == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-		|| clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-		return ER_QPROC_INVALID_XASLNODE;
-	      }
-	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	    if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
-	      {
-		pr_clear_value (regu->value.dbvalptr);
-	      }
-	    pr_clone_value (map_val, slot);
-	    regu->value.dbvalptr = slot;
-	    REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
-	    clone_subq->status = XASL_SUCCESS;
-	    XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
-	  }
-      }
-    return NO_ERROR;
-  }
-
   int initialize (cubthread::entry & thread_ref)
   {
     thread_ref.m_px_orig_thread_entry = m_parent_thread_p;
@@ -7065,7 +7077,7 @@ private:
 	return err_code;
       }
 
-    err_code = inject_precomp_scalars ();
+    err_code = hjoin_worker_inject_precomp (m_xasl, m_ctx->pre_exec_info);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -7865,6 +7877,7 @@ private:
 
     if (m_xasl != nullptr)
       {
+	hjoin_worker_restore_precomp_lists (m_xasl);
 	if (!m_ctx->uses_xasl_clone)
 	  {
 	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
@@ -9764,39 +9777,6 @@ private:
     return NO_ERROR;
   }
 
-  int inject_precomp_scalars ()
-  {
-    for (XASL_NODE * xptr = m_xasl; xptr != nullptr; xptr = xptr->scan_ptr)
-      {
-	for (XASL_NODE * clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	  {
-	    const DB_VALUE *map_val = m_exch->pre_exec_info.find_precomp_val (clone_subq->header.id);
-	    if (map_val == nullptr)
-	      {
-		continue;
-	      }
-	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	    if (regu == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-		|| clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-		return ER_QPROC_INVALID_XASLNODE;
-	      }
-	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	    if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
-	      {
-		pr_clear_value (regu->value.dbvalptr);
-	      }
-	    pr_clone_value (map_val, slot);
-	    regu->value.dbvalptr = slot;
-	    REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
-	    clone_subq->status = XASL_SUCCESS;
-	    XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
-	  }
-      }
-    return NO_ERROR;
-  }
-
   int initialize (cubthread::entry & thread_ref)
   {
     thread_ref.m_px_orig_thread_entry = m_parent_thread_p;
@@ -9815,7 +9795,7 @@ private:
 	return err_code;
       }
 
-    err_code = inject_precomp_scalars ();
+    err_code = hjoin_worker_inject_precomp (m_xasl, m_exch->pre_exec_info);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -10072,6 +10052,7 @@ private:
 
     if (m_xasl != nullptr)
       {
+	hjoin_worker_restore_precomp_lists (m_xasl);
 	if (!m_exch->uses_xasl_clone)
 	  {
 	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
