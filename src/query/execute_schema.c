@@ -3157,6 +3157,7 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   const PT_NODE *current_rename = NULL;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -3220,6 +3221,19 @@ do_rename (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
 
       error = do_recreate_renamed_class_indexes (parser, old_name, new_name);
+      if (error != NO_ERROR)
+	{
+	  goto error_exit;
+	}
+
+      class_mop = sm_find_class (new_name);
+      if (class_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto error_exit;
+	}
+
+      error = sm_update_class_timestamp (class_mop);
       if (error != NO_ERROR)
 	{
 	  goto error_exit;
@@ -3573,7 +3587,12 @@ do_create_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error = create_or_drop_index_helper (parser, index_name, statement->info.index.reverse, statement->info.index.unique,
 				       &statement->info.index, obj, DO_INDEX_CREATE);
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -3638,8 +3657,12 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   error_code = create_or_drop_index_helper (parser, index_name, is_reverse, is_unique, NULL, obj, DO_INDEX_DROP);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
-  return error_code;
+  return sm_update_class_timestamp (obj);
 }
 
 /*
@@ -4436,6 +4459,7 @@ int
 do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
 {
   int error = NO_ERROR;
+  MOP class_mop;
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -4459,14 +4483,27 @@ do_alter_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   else if (statement->info.index.code == PT_COMPACT_INDEX)
     {
-      error = do_alter_index_compact (parser, statement);
+      /* COMPACT changes no schema, so the class keeps its updated_time */
+      return do_alter_index_compact (parser, statement);
     }
   else
     {
       return ER_FAILED;
     }
 
-  return error;
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  class_mop = sm_find_class (statement->info.index.indexed_class->info.spec.flat_entity_list->info.name.resolved);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  return sm_update_class_timestamp (class_mop);
 }
 
 
