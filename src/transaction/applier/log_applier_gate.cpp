@@ -587,7 +587,7 @@ la_gate_defer_record_time (const LOG_LSA *lsa, time_t record_time)
 
   if (la_Gate_deferred_count == LA_GATE_DEFERRED_TIMES)
     {
-      entry = &la_Gate_deferred_times[(la_Gate_deferred_head + la_Gate_deferred_count - 1) % LA_GATE_DEFERRED_TIMES];
+      entry = &la_Gate_deferred_times[ (la_Gate_deferred_head + la_Gate_deferred_count - 1) % LA_GATE_DEFERRED_TIMES];
       assert (LSA_LE (&entry->lsa, lsa));
       LSA_COPY (&entry->lsa, lsa);
       if (record_time > entry->record_time)
@@ -597,10 +597,10 @@ la_gate_defer_record_time (const LOG_LSA *lsa, time_t record_time)
       return;
     }
 
-  entry = &la_Gate_deferred_times[(la_Gate_deferred_head + la_Gate_deferred_count) % LA_GATE_DEFERRED_TIMES];
+  entry = &la_Gate_deferred_times[ (la_Gate_deferred_head + la_Gate_deferred_count) % LA_GATE_DEFERRED_TIMES];
   assert (la_Gate_deferred_count == 0
-	  || LSA_LE (&la_Gate_deferred_times[(la_Gate_deferred_head + la_Gate_deferred_count - 1)
-					     % LA_GATE_DEFERRED_TIMES].lsa, lsa));
+	  || LSA_LE (&la_Gate_deferred_times[ (la_Gate_deferred_head + la_Gate_deferred_count - 1)
+		     % LA_GATE_DEFERRED_TIMES].lsa, lsa));
   LSA_COPY (&entry->lsa, lsa);
   entry->record_time = record_time;
   la_Gate_deferred_count++;
@@ -628,7 +628,7 @@ la_gate_take_applied_record_time (bool all_applied)
     {
       LA_GATE_DEFERRED_TIME *entry = &la_Gate_deferred_times[la_Gate_deferred_head];
 
-      if (!all_applied && !(has_frontier && LSA_LE (&entry->lsa, &la_Gate_frontier)))
+      if (!all_applied && ! (has_frontier && LSA_LE (&entry->lsa, &la_Gate_frontier)))
 	{
 	  break;
 	}

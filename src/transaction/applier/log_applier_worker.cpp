@@ -700,7 +700,7 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, LA_RESULT *b
 	      UINT64 hold_nsec = commit_requested ? 0 : la_worker_empty_hold_nsec (&batch);
 
 	      if (la_task_queue_pop_many (taken, LA_WORKER_TAKE_MAX_TASKS, &taken_count, context->worker_idx, false,
-				      hold_nsec, wake_seq) != NO_ERROR)
+					  hold_nsec, wake_seq) != NO_ERROR)
 		{
 		  break;
 		}

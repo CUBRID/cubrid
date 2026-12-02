@@ -99,7 +99,7 @@ struct alignas (64) la_worker_live_seq
 };
 extern struct la_worker_live_seq la_Worker_live_seq[LA_MAX_WORKER_COUNT];
 
-extern void la_stat_copy_worker_live (int worker_idx, LA_WORKER_LIVE * copy);
+extern void la_stat_copy_worker_live (int worker_idx, LA_WORKER_LIVE *copy);
 
 /* Guards the counters the coordinator adds to as it reads, dispatches and retires tasks (la_Apply_stat, except the
  * concurrency fields under la_Worker_live_lock and the stored_* fields of the statistics store). The apply info

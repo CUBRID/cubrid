@@ -145,7 +145,7 @@ typedef void (*LA_WORKER_END_CONTEXT_FUNC) (LA_APPLY_WORKER_CONTEXT *context);
 /* The class the task being applied wrote rows of, for the worker's trace; NULL when none or more than one. Owned by
  * log_applier.c and kept per worker thread, not in the result, which crosses to the coordinator for every task. May
  * be left NULL in the config. */
-typedef const char *(*LA_WORKER_TASK_CLASS_FUNC) (void);
+typedef const char * (*LA_WORKER_TASK_CLASS_FUNC) (void);
 
 /* The worker stops applying for a while: it is about to wait for tasks or to commit. run_task shows a task as the
  * worker's current one, and this ends that, so tasks applied back to back are not ended and begun one by one. */

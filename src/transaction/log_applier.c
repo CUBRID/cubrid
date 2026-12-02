@@ -355,10 +355,14 @@ struct la_info
   /* Every worker reads last_committed_lsa for each task (la_apply_repl_log), and the coordinator writes final_lsa for
    * each log record and committed_lsa at each retire. On one cache line, each read of a worker waited for the line to
    * come back from the coordinator's core, so these two start a line of their own and the fields after them another. */
+  /* *INDENT-OFF* */
   alignas (64) LOG_LSA last_committed_lsa;	/* last committed commit log lsa at the beginning of the applylogdb */
+  /* *INDENT-ON* */
   LOG_LSA last_committed_rep_lsa;	/* last committed replication log lsa at the beginning of the applylogdb */
 
+  /* *INDENT-OFF* */
   alignas (64) LA_APPLY **repl_lists;
+  /* *INDENT-ON* */
   int repl_cnt;			/* the # of elements of repl_lists */
   int cur_repl;			/* the index of the current repl_lists */
   int total_rows;		/* the # of rows that were replicated */
@@ -376,7 +380,9 @@ struct la_info
   /* master info */
   /* read by the workers for each task or log page and set before they start; on a cache line of their own, apart
    * from the end-of-record and state fields the coordinator writes as it reads the log (see last_committed_lsa) */
+  /* *INDENT-OFF* */
   alignas (64) LA_CACHE_PB *cache_pb;
+  /* *INDENT-ON* */
   int cache_buffer_size;
   int worker_count;		/* apply workers started, from ha_apply_worker_count (1..LA_MAX_WORKER_COUNT); the
 				 * per-worker arrays are LA_MAX_WORKER_COUNT long and only the first worker_count
@@ -386,7 +392,9 @@ struct la_info
   int commit_order_capacity;	/* most commits read from the log that the frontier has not passed yet,
 				 * finished or not: LA_COMMIT_ORDER_CAPACITY (worker_count, batch_max_tasks); set once when
 				 * the workers start */
+  /* *INDENT-OFF* */
   alignas (64) bool last_is_end_of_record;
+  /* *INDENT-ON* */
   bool done_deferred;		/* DONE was due but workers were still applying; re-evaluate on the next pass */
   time_t done_deferred_since;	/* when the current hold on DONE began, for the notification that ends it */
   bool is_end_of_record;
@@ -417,9 +425,13 @@ struct la_info
   int db_lockf_vdes;
 
   /* read by the workers for each item; apart from num_unflushed and the counters the coordinator adds at each retire */
+  /* *INDENT-OFF* */
   alignas (64) LA_REPL_FILTER repl_filter;
+  /* *INDENT-ON* */
 
+  /* *INDENT-OFF* */
   alignas (64) bool reinit_copylog;
+  /* *INDENT-ON* */
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
   int tde_sock_for_dks;		/* unix socket for sharing TDE Data keys with copylogd */
 #endif				/* UNSTABLE_TDE_FOR_REPLICATION_LOG */
@@ -551,6 +563,7 @@ static thread_local int la_Pinned_page_buffer_count = 0;
 /* The class of the rows the current task of this worker applied, for its trace and the block-class test hook. Kept
  * here rather than in the task's result, which is copied to the coordinator for every task. */
 static thread_local char la_Task_class_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+
 static thread_local bool la_Task_multi_class = false;	/* rows of more than one class were applied */
 
 /* wall clock minus CLOCK_MONOTONIC, refreshed every LA_WALL_OFFSET_TASKS tasks (la_wall_time_from_monotonic) */
@@ -579,9 +592,13 @@ static thread_local int la_Item_return_count = 0;
 static pthread_mutex_t la_Item_returned_mutex = PTHREAD_MUTEX_INITIALIZER;
 static LA_ITEM *la_Item_returned = NULL;	/* handed back by the workers, for the coordinator to free */
 /* *INDENT-OFF* */
+/* *INDENT-OFF* */
 static std::atomic<bool> la_Item_returned_any (false);
+/* *INDENT-ON* */
 /* bytes of the items the coordinator has made and not freed yet, as charged by la_charge_repl_item */
+/* *INDENT-OFF* */
 static std::atomic<INT64> la_Item_charged_bytes (0);
+/* *INDENT-ON* */
 /* *INDENT-ON* */
 /* the most la_Item_charged_bytes before the coordinator stops submitting units: la_read_ahead_item_budget_bytes */
 static INT64 la_Item_budget_bytes = 0;
@@ -665,7 +682,9 @@ static pthread_t la_Apply_info_thread;
 
 /* another bounded delete of markers is needed even when no new task retires; set by the store, read by the
  * coordinator's main loop */
+/* *INDENT-OFF* */
 static std::atomic<bool> la_Marker_cleanup_pending (false);
+/* *INDENT-ON* */
 
 /* ranges of commit LSAs the previous run marked as applied above last_committed_lsa, sorted by their first LSA and
  * not overlapping; set at startup, read-only while the workers run (see LA_APPLIED_TX_MARKER_NAME) */
@@ -694,8 +713,7 @@ static int la_log_fetch_from_archive (LOG_PAGEID pageid, char *data);
 static int la_log_fetch (LOG_PAGEID pageid, LA_CACHE_BUFFER * cache_buffer);
 static int la_expand_cache_log_buffer (LA_CACHE_PB * cache_pb, int slb_cnt, int slb_size);
 static LA_CACHE_BUFFER *la_cache_buffer_replace (LA_CACHE_PB * cache_pb, LOG_PAGEID pageid, int *error_out,
-						 int io_pagesize,
-						 int buffer_size);
+						 int io_pagesize, int buffer_size);
 static int la_pin_page_buffer (LA_CACHE_BUFFER * cache_buffer, LOG_PAGEID pageid);
 static void la_free_pinned_page_buffers (void);
 static LA_CACHE_BUFFER *la_get_page_buffer (LOG_PAGEID pageid, int *error);
@@ -831,8 +849,8 @@ static void la_free_repl_items_by_tranid (int tranid);
 static int la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_ptr);
 static LA_APPLY *la_detach_sysop_fragment (LA_APPLY * outer, const LOG_LSA * fragment_lsa);
 static int la_coordinator_process_sysop_end (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_ptr);
-static int la_get_sysop_end_postpone (LOG_PAGE * pgptr, LOG_LSA * lsa, bool *logical_run_postpone,
-				      bool *sysop_postpone);
+static int la_get_sysop_end_postpone (LOG_PAGE * pgptr, LOG_LSA * lsa, bool * logical_run_postpone,
+				      bool * sysop_postpone);
 static bool la_coordinator_set_commit_dependency (LA_TASK * task);
 static int la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_ptr);
 static bool la_is_done_state (int ha_server_state);
@@ -7932,8 +7950,7 @@ la_get_overflow_recdes (LA_APPLY_WORKER_CONTEXT * context, LOG_RECORD_HEADER * l
  *   with no error set.
  */
 static int
-la_set_apply_item_error (const char *function, const char *what, int value, const LOG_LSA * lsa,
-			 const char *class_name)
+la_set_apply_item_error (const char *function, const char *what, int value, const LOG_LSA * lsa, const char *class_name)
 {
   char message[LINE_MAX];
 
@@ -8544,8 +8561,7 @@ la_get_recdes (LA_APPLY_WORKER_CONTEXT * context, LOG_LSA * lsa, LOG_PAGE * pgpt
 	  return error;
 	}
 
-      return la_set_apply_item_error ("la_get_recdes", "missing data of log record type", (int) lrec->type, lsa,
-				      NULL);
+      return la_set_apply_item_error ("la_get_recdes", "missing data of log record type", (int) lrec->type, lsa, NULL);
     }
 
   /* Now.. we have to process overflow pages */
@@ -10616,7 +10632,7 @@ la_detach_sysop_fragment (LA_APPLY * outer, const LOG_LSA * fragment_lsa)
  *   sysop_postpone(out): for that type, the run postpone belongs to the postpone of a system operation
  */
 static int
-la_get_sysop_end_postpone (LOG_PAGE * pgptr, LOG_LSA * lsa, bool *logical_run_postpone, bool *sysop_postpone)
+la_get_sysop_end_postpone (LOG_PAGE * pgptr, LOG_LSA * lsa, bool * logical_run_postpone, bool * sysop_postpone)
 {
   int error = NO_ERROR;
   LOG_REC_SYSOP_END *sysop_end;
@@ -10902,8 +10918,7 @@ la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PA
     }
   task.has_items = (task.apply != NULL && task.apply->head != NULL);
   /* a long transaction drops its items past LA_MAX_REPL_ITEMS and counts only the ones it keeps */
-  task.is_heavy = (task.apply != NULL
-		   && (task.apply->is_long_trans || task.apply->num_items >= LA_GATE_HEAVY_ITEMS));
+  task.is_heavy = (task.apply != NULL && (task.apply->is_long_trans || task.apply->num_items >= LA_GATE_HEAVY_ITEMS));
   task.has_statement = (task.apply != NULL && task.apply->has_statement);
   has_label = la_coordinator_set_commit_dependency (&task);
   if (task.has_items)

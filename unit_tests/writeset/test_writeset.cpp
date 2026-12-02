@@ -1299,7 +1299,7 @@ TEST_CASE ("a string key under an expansion collation hashes like its compare", 
 	    for (int k = 0; k < len; k++)
 	      {
 		seed = seed * 1103515245u + 12345u;
-		const char *piece = pieces[(seed >> 16) % piece_count];
+		const char *piece = pieces[ (seed >> 16) % piece_count];
 		text.append (piece, piece[0] == '\0' ? 1 : strlen (piece));
 	      }
 	    texts.push_back (text);
@@ -1327,7 +1327,7 @@ TEST_CASE ("a string key under an expansion collation hashes like its compare", 
 		    free_and_init (key);
 		  }
 		streamed_ok = lang_uca_weight_key_fnv1a (lc, (const unsigned char *) text.data (), (int) text.size (),
-				ignore == 1, &streamed);
+			      ignore == 1, &streamed);
 		/* one REQUIRE per string would be most of the run time: check, and report only a failure */
 		if (!built || !streamed_ok || streamed != expected)
 		  {

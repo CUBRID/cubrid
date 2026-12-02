@@ -825,7 +825,7 @@ la_coordinator_route (const LA_TASK *task, int *worker)
 	  la_Coordinator_pending_waits_completion = true;
 	  la_Coordinator_pending_commit_workers |= la_gate_get_wait_owners ();
 	  la_Coordinator_pending_commit_pos = MAX (la_Coordinator_pending_commit_pos,
-						   la_gate_lsa_to_int (&task->dependency_lsa));
+					      la_gate_lsa_to_int (&task->dependency_lsa));
 	}
 
       return false;

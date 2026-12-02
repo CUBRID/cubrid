@@ -11812,8 +11812,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	   * unchanged, so the old key alone identifies the row. Mutually exclusive with the in-loop
 	   * block (no double counting). old_btid, filled by the fetch above, has the primary-key VFID. */
 	  error_code = locator_collect_wset_key (thread_p, repl_info->need_replication, old_attrinfo,
-						 pk_btid_index, oid, repl_old_key, key_domain,
-						 "UPDATE", "OLD");
+						 pk_btid_index, oid, repl_old_key, key_domain, "UPDATE", "OLD");
 	}
 
       if (free_old_key)
