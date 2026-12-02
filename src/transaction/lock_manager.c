@@ -1482,9 +1482,12 @@ lock_expand_tran_lock_slots (int total_indices)
 	}
 
       tran_lock = &lk_Gl.tran_lock_table[i];
-      memset (tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
+      /* the same as lock_initialize_tran_lock_table () does for a slot, the lock group included */
+      memset ((void *) tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
+      lock_reset_transient_state (tran_lock);
       pthread_mutex_init (&tran_lock->hold_mutex, NULL);
       pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
+      placement_new (&tran_lock->group, i);
       tran_lock->lk_entry_pool = pool;
       tran_lock->lk_entry_pool_count = lk_Gl.config.tran_local_pool_max_size;
 
