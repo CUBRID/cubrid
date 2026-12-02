@@ -78,7 +78,7 @@ static std::atomic<int> la_Worker_commit_interval_msec (0);
 
 static void la_worker_init (LA_WORKER *worker, int index);
 static void *la_worker_main (void *arg);
-static int la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context,
+static int la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, LA_RESULT *batch_results,
 			  unsigned long long *worker_applied_item_count);
 static void la_worker_startup_failed (const LA_WORKER *worker, const char *reason, int error);
 static void la_worker_set_start_state (int index, LA_WORKER_START_STATE state);
@@ -385,6 +385,7 @@ la_worker_main (void *arg)
 #endif
   bool session_started = false;
   bool worker_context_started = false;
+  LA_RESULT *batch_results = NULL;
   int error = NO_ERROR;
   unsigned long long worker_applied_item_count = 0;
   const char *exit_reason = "normal_shutdown";
@@ -415,6 +416,18 @@ la_worker_main (void *arg)
       goto end;
     }
 
+  /* allocated before the worker counts as started: a failure takes this worker out of the pool, as the failures
+   * above do, instead of stopping the applier */
+  batch_results = (LA_RESULT *) malloc (sizeof (LA_RESULT) * la_Worker_config.batch_max_tasks);
+  if (batch_results == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (LA_RESULT) * la_Worker_config.batch_max_tasks);
+      exit_reason = "batch_alloc_failed";
+      la_worker_startup_failed (worker, exit_reason, error);
+      goto end;
+    }
+
   error = la_worker_context_init (&worker_context, la_Worker_config.db_page_size, la_Worker_config.recdes_pool_size);
   if (error != NO_ERROR)
     {
@@ -428,7 +441,7 @@ la_worker_main (void *arg)
 
   la_worker_set_start_state (worker->index, LA_WORKER_LIVE);
 
-  error = la_worker_run (worker, &worker_context, &worker_applied_item_count);
+  error = la_worker_run (worker, &worker_context, batch_results, &worker_applied_item_count);
   if (error != NO_ERROR)
     {
       exit_reason = "apply_failed";
@@ -448,6 +461,11 @@ end:
   if (session_started)
     {
       la_worker_end_session (&session);
+    }
+
+  if (batch_results != NULL)
+    {
+      free_and_init (batch_results);
     }
 
   /* The locator area cache is one per process and shared by every worker; it is released once by the
@@ -588,6 +606,7 @@ la_worker_commit_and_report (LA_APPLY_WORKER_CONTEXT *context, LA_WORKER_BATCH *
  *   return: NO_ERROR when a queue shuts down, or the error that stopped the worker
  *   worker(in/out): the calling worker; busy is set while a task is in hand
  *   context(in/out): the worker's apply context
+ *   batch_results(in): LA_WORKER_CONFIG.batch_max_tasks result slots for the open batch, allocated by la_worker_main
  *   worker_applied_item_count(in/out): items this worker has applied so far
  *
  * Note:
@@ -607,7 +626,8 @@ la_worker_commit_and_report (LA_APPLY_WORKER_CONTEXT *context, LA_WORKER_BATCH *
  *   applies them again in order. Going on would let a later task commit while an earlier one was undone.
  */
 static int
-la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned long long *worker_applied_item_count)
+la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, LA_RESULT *batch_results,
+	       unsigned long long *worker_applied_item_count)
 {
   int trace_level = la_Worker_config.trace_level;
   LA_WORKER_BATCH batch;
@@ -620,13 +640,7 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
   bool limit_noted = false;	/* the memory bound ended a transaction once already; logged only the first time */
   int error = NO_ERROR;
 
-  batch.results = (LA_RESULT *) malloc (sizeof (LA_RESULT) * la_Worker_config.batch_max_tasks);
-  if (batch.results == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      sizeof (LA_RESULT) * la_Worker_config.batch_max_tasks);
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
+  batch.results = batch_results;
   batch.count = 0;
   batch.begin_ns = 0;
   batch.commit_request_seq = 0;
@@ -868,8 +882,6 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
       la_Worker_config.abort_batch (context);
       batch.count = 0;
     }
-
-  free_and_init (batch.results);
 
   return error;
 }
