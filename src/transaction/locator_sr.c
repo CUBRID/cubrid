@@ -8117,26 +8117,32 @@ error:
  *   return: true when at least one index is in OR_ONLINE_INDEX_BUILDING_IN_PROGRESS
  *   thread_p(in): thread entry
  *   class_oid(in): the class
+ *   classrep(in): its latest representation if the caller holds one, else NULL
  *
  * Note: an online build's index entry state carries no MVCCID and names no owner, so the row lock is what keeps
  *	 two writers apart there; such a class keeps it to commit.  One answer holds for the whole statement: the
  *	 status changes only under SCH_M, and a DML statement holds IX on the class to commit.  When the class
- *	 representation cannot be read, the answer is to keep the lock.
+ *	 representation cannot be read, the answer is to keep the lock.  A held representation spares a fix of the
+ *	 cache entry, whose mutex every statement on the class shares.
  */
 bool
-locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid)
+locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  OR_CLASSREP *classrep = NULL;
+  OR_CLASSREP *cached = NULL;
   int idx_in_cache = -1;
   bool found = false;
   int i;
 
   assert (class_oid != NULL && !OID_ISNULL (class_oid));
 
-  classrep = heap_classrepr_get (thread_p, (OID *) class_oid, NULL, NULL_REPRID, &idx_in_cache);
   if (classrep == NULL)
     {
-      return true;
+      cached = heap_classrepr_get (thread_p, (OID *) class_oid, NULL, NULL_REPRID, &idx_in_cache);
+      if (cached == NULL)
+	{
+	  return true;
+	}
+      classrep = cached;
     }
 
   for (i = 0; i < classrep->n_indexes; i++)
@@ -8148,7 +8154,10 @@ locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid)
 	}
     }
 
-  heap_classrepr_free_and_init (classrep, &idx_in_cache);
+  if (cached != NULL)
+    {
+      heap_classrepr_free_and_init (cached, &idx_in_cache);
+    }
 
   return found;
 }
@@ -8208,6 +8217,7 @@ locator_class_keeps_oids (THREAD_ENTRY * thread_p, const OID * class_oid)
  *   return: true when a row lock of the class cannot end with its statement
  *   thread_p(in): thread entry
  *   class_oid(in): the class
+ *   classrep(in): its latest representation if the caller holds one, else NULL
  *
  * Note: four kinds of class keep them.  One MVCC does not apply to leaves no stamp for a later writer to wait on.
  *	 One with an index being built online: see locator_class_has_online_index ().  The other two have rows the
@@ -8217,9 +8227,9 @@ locator_class_keeps_oids (THREAD_ENTRY * thread_p, const OID * class_oid)
  *	 class can be updated through a view or an updatable result set, and both run on the client.
  */
 bool
-locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid)
+locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  return (mvcc_is_mvcc_disabled_class (class_oid) || locator_class_has_online_index (thread_p, class_oid)
+  return (mvcc_is_mvcc_disabled_class (class_oid) || locator_class_has_online_index (thread_p, class_oid, classrep)
 	  || locator_class_has_triggers (thread_p, class_oid) || locator_class_keeps_oids (thread_p, class_oid));
 }
 
@@ -8258,7 +8268,7 @@ bool
 locator_can_release_row_lock_at_statement_end (THREAD_ENTRY * thread_p, const OID * class_oid, STMT_ROW_CHANGE change)
 {
   return (locator_statement_ends_row_locks (thread_p, change)
-	  && (change != STMT_ROW_CHANGE_UNCOMMITTED || !locator_class_keeps_row_locks (thread_p, class_oid)));
+	  && (change != STMT_ROW_CHANGE_UNCOMMITTED || !locator_class_keeps_row_locks (thread_p, class_oid, NULL)));
 }
 
 /*

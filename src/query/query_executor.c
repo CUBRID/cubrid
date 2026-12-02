@@ -39147,8 +39147,14 @@ qexec_class_ends_locks_with_statement (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INF
     }
   if (!OID_EQ (&internal_class->lock_policy_class, class_oid))
     {
+      const OR_CLASSREP *classrep = NULL;
+
+      if (internal_class->is_attr_info_inited && OID_EQ (&internal_class->attr_info.class_oid, class_oid))
+	{
+	  classrep = internal_class->attr_info.last_classrepr;
+	}
       COPY_OID (&internal_class->lock_policy_class, class_oid);
-      internal_class->keeps_row_locks = locator_class_keeps_row_locks (thread_p, class_oid);
+      internal_class->keeps_row_locks = locator_class_keeps_row_locks (thread_p, class_oid, classrep);
     }
 
   return !internal_class->keeps_row_locks;
