@@ -1033,6 +1033,20 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       new_node->info.expr.rand_execution = 0;
     }
 
+  /* a false where value keeps the query it was folded from, which the parser of the value owns
+   * (pt_register_false_query ()): the copy, which may be in another parser that outlives it, takes its own */
+  if (new_node->node_type == PT_VALUE && new_node->info.value.is_false_where
+      && new_node->info.value.false_query != NULL)
+    {
+      new_node->info.value.false_query =
+	pt_register_false_query (parser, parser_copy_tree (parser, old_node->info.value.false_query));
+      if (new_node->info.value.false_query == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
+    }
+
   /* clone XASL_ID; aliasing old_node's would double-free in parser_free_node_resources () */
   new_node->xasl_id = NULL;
   if (old_node->xasl_id != NULL)

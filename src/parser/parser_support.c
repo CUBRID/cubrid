@@ -4417,6 +4417,39 @@ pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan)
 }
 
 /*
+ * pt_register_false_query () - Puts a query pt_to_false_subquery () folded on the parser's list of the queries kept
+ *				for printing (PT_VALUE_INFO.false_query), which only parser_free_parser () frees
+ *   return: query, or NULL on an out of memory error
+ *   parser(in): the parser that owns the query
+ *   query(in):
+ *
+ * Note: unlike the orphans (pt_free_orphans ()), the query is not freed after an execution, since the tree that holds
+ *	 its value can be printed again when it is executed again
+ */
+PT_NODE *
+pt_register_false_query (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *holder;
+
+  if (query == NULL)
+    {
+      return NULL;
+    }
+
+  holder = parser_new_node (parser, PT_EXPR);
+  if (holder == NULL)
+    {
+      return NULL;
+    }
+
+  holder->info.expr.op = PT_NOT;
+  holder->info.expr.arg1 = query;
+  parser->false_queries = parser_append_node (holder, parser->false_queries);
+
+  return query;
+}
+
+/*
  * pt_free_orphans () - Frees all of the registered orphans
  *   return:
  *   parser(in):

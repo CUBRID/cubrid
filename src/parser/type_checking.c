@@ -7593,8 +7593,10 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
       node->next = NULL;
       false_query = node;
 
+      /* the folded query is out of the tree, where no walk frees it: the parser owns it, and frees it (the values of
+       * its nodes included) only when it is freed (pt_register_false_query ()) */
       node = parser_new_node (parser, PT_VALUE);
-      if (!node)
+      if (node == NULL || pt_register_false_query (parser, false_query) == NULL)
 	{
 	  PT_ERRORm (parser, false_query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
 	  return NULL;
