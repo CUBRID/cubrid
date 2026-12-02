@@ -1026,6 +1026,12 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
 	}
     }
 
+  /* a copy of a fixed-seed random call is another call, with a generator of its own */
+  if (new_node->node_type == PT_EXPR)
+    {
+      new_node->info.expr.rand_execution = 0;
+    }
+
   /* clone XASL_ID; aliasing old_node's would double-free in parser_free_node_resources () */
   new_node->xasl_id = NULL;
   if (old_node->xasl_id != NULL)
@@ -10686,7 +10692,17 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_UNARY_MINUS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_nulstring (parser, q, "-");
-      q = pt_append_varchar (parser, q, r1);
+      if (r1 && r1->bytes[0] == '-')
+	{
+	  /* "--" would start a comment */
+	  q = pt_append_nulstring (parser, q, "(");
+	  q = pt_append_varchar (parser, q, r1);
+	  q = pt_append_nulstring (parser, q, ")");
+	}
+      else
+	{
+	  q = pt_append_varchar (parser, q, r1);
+	}
       break;
     case PT_BIT_NOT:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -12827,7 +12843,7 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_varchar (parser, q, r2);
 	  q = pt_append_nulstring (parser, q, ")");
 	}
-      if (p->info.expr.op == PT_RANGE)
+      else if (p->info.expr.op == PT_RANGE)
 	{
 	  q = pt_append_nulstring (parser, q, "(");
 	  q = pt_append_varchar (parser, q, r2);

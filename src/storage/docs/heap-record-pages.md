@@ -10,7 +10,7 @@ changing heap scans, record insert/update/delete, MVCC visibility, class represe
 | `heap_file.c/h` | Heap file manager, object lifecycle, scans, MVCC versions, class representation/attribute helpers |
 | `slotted_page.c/h` | Generic slotted-page record layout and slot operations |
 | `overflow_file.c/h` | Multipage overflow records used for large heap records and other overflow payloads |
-| `bestspace.cpp/hpp` | In-memory heap free-space entries and candidate queues |
+| `bestspace.cpp/hpp` | In-memory heap free-space shards, refilled from the full-coverage map (`bestspace_map.cpp/hpp`) |
 
 ## Heap Concepts
 
