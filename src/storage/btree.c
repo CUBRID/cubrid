@@ -1280,7 +1280,7 @@ static void btree_print_space (FILE * fp, int n);
 static int btree_delete_meta_record (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id);
 static int btree_merge_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR Q, PAGE_PTR R);
 static int btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR Q, PAGE_PTR R,
-			     INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status);
+			     PAGE_PTR next_page, INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status);
 static int btree_node_size_uncompressed (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr);
 static BTREE_MERGE_STATUS btree_node_mergeable (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR L, PAGE_PTR R);
 static DB_VALUE *btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int *mid_slot,
@@ -1420,7 +1420,7 @@ static void btree_integral_search_key_check (THREAD_ENTRY * thread_p, BTID_INT *
 #endif
 static int btree_compare_individual_key_value (DB_VALUE * key1, DB_VALUE * key2, TP_DOMAIN * key_domain);
 static int btree_get_next_page_vpid (THREAD_ENTRY * thread_p, PAGE_PTR leaf_page, VPID * next_vpid);
-static PAGE_PTR btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p);
+static int btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PAGE_PTR * next_page);
 static int btree_range_opt_check_add_index_key (THREAD_ENTRY * thread_p, BTREE_SCAN * bts,
 						MULTI_RANGE_OPT * multi_range_opt, OID * p_new_oid, bool * key_added);
 static int btree_top_n_items_binary_search (RANGE_OPT_ITEM ** top_n_items, int *att_idxs, TP_DOMAIN ** domains,
@@ -1454,6 +1454,12 @@ static int btree_ovf_dir_locate (THREAD_ENTRY * thread_p, BTID_INT * btid_int, c
 				 int *entry_idx_out);
 static int btree_ovf_dir_find_prev (THREAD_ENTRY * thread_p, const VPID * dir_head_vpid, const VPID * dir_vpid,
 				    PGBUF_LATCH_MODE latch_mode, PAGE_PTR * prev_page);
+static int btree_ovf_find_swap_leftover (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR first_ovf_page,
+					 OID * oid, BTREE_OP_PURPOSE purpose, BTREE_MVCC_INFO * match_mvccinfo,
+					 int *offset_to_object, BTREE_MVCC_INFO * object_mvcc_info,
+					 BTREE_MVCC_INFO * deleted_mvcc_info);
+static int btree_ovf_dir_next_separator (THREAD_ENTRY * thread_p, PAGE_PTR dir_page, int dir_idx, OID * next_sep,
+					 bool * has_next);
 static int btree_ovf_dir_find_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID * oid, PAGE_PTR leaf_page,
 				   const VPID * first_ovf_vpid, BTREE_OP_PURPOSE purpose,
 				   BTREE_MVCC_INFO * match_mvccinfo, PAGE_PTR * found_page, PAGE_PTR * prev_page,
@@ -1473,8 +1479,6 @@ static int btree_ovf_dir_append_object (THREAD_ENTRY * thread_p, BTID_INT * btid
 static DISK_ISVALID btree_ovf_dir_check (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid);
 static int btree_ovf_dir_set_separator (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * dir_head_vpid,
 					const VPID * data_vpid, const OID * new_sep);
-static int btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * resume_vpid,
-					 int *resume_offset);
 static int btree_ovf_compact_pull (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR left_page,
 				   PAGE_PTR * right_page, int num_move, const VPID * dir_head_vpid);
 static int btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
@@ -9575,6 +9579,10 @@ retry_repair:
       pgbuf_unfix_and_init (thread_p, next_pgptr);
     }
 
+  /* a retry walks again from the root: the leaf it stood on may have been merged away and freed meanwhile */
+  VPID_SET (&current_vpid, btid->vfid.volid, btid->root_pageid);
+  VPID_SET_NULL (&next_vpid);
+
   while (!VPID_ISNULL (&current_vpid))
     {
       current_pgptr = pgbuf_fix (thread_p, &current_vpid, OLD_PAGE, request_mode, PGBUF_CONDITIONAL_LATCH);
@@ -11658,8 +11666,9 @@ btree_replace_first_oid_with_ovfl_oid (THREAD_ENTRY * thread_p, BTID_INT * btid,
    * and relies on that object being one it has already processed (btree_range_scan_select_visible_oids ()). The
    * relocated object therefore lands in the first page whatever its OID, out of order when the OID is above the
    * second page's separator, until the second step removes it. Should the server stop in between, the retried
-   * delete finds it there: btree_ovf_dir_find_oid () walks the pages before the routed one on a directory miss
-   * (CBRD-27973). Neither step allocates a page, which keeps the undo of an insert free of allocation failures. */
+   * delete finds it there: it stays the first page's last object, where btree_ovf_dir_find_oid () looks for an
+   * object being removed (CBRD-27973, CBRD-28214, btree_ovf_find_swap_leftover ()). Neither step allocates a page,
+   * which keeps the undo of an insert free of allocation failures. */
 
   /* Get overflow record. */
   ovfl_copy_rec.area_size = DB_PAGESIZE;
@@ -12380,7 +12389,7 @@ exit_on_error:
  *   P(in): Page pointer for the parent page of page Q
  *   Q(in): Page pointer for the child page of P that will be merged
  *   R(in): Page pointer for the left or right sibling of page Q
- *   next_page(in):
+ *   next_page(in): the leaf after the right page, WRITE latched by the caller; NULL when there is none
  *   P_vpid(in): Page identifier for page P
  *   Q_vpid(in): Page identifier for page Q
  *   R_vpid(in): Page identifier for page R
@@ -12397,7 +12406,7 @@ exit_on_error:
  */
 static int
 btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR left_pg, PAGE_PTR right_pg,
-		  INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status)
+		  PAGE_PTR next_page, INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status)
 {
   int left_cnt, right_cnt;
   int i, ret = NO_ERROR;
@@ -12426,8 +12435,6 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   int merge_idx = 0;
 
   PGSLOTID sp_id;
-
-  PAGE_PTR next_page_after_merged = NULL;
 
   BTREE_NODE_HEADER *left_header = NULL;
   BTREE_NODE_HEADER *right_header = NULL;
@@ -12887,15 +12894,10 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
    ***  STEP 12: update link for next leaf node after the
    ***		 merged nodes to point to the left page.
    ***********************************************************/
-  next_page_after_merged = btree_get_next_page (thread_p, left_pg);
-  if (next_page_after_merged != NULL)
+  if (next_page != NULL)
     {
       /* Update previous link. */
-#if !defined (NDEBUG)
-      (void) pgbuf_check_page_ptype (thread_p, next_page_after_merged, PAGE_BTREE);
-#endif /* !NDEBUG */
-      ret = btree_set_vpid_previous_vpid (thread_p, btid, next_page_after_merged, left_vpid);
-      pgbuf_unfix_and_init (thread_p, next_page_after_merged);
+      ret = btree_set_vpid_previous_vpid (thread_p, btid, next_page, left_vpid);
       if (ret != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -13872,11 +13874,152 @@ btree_ovf_dir_find_prev (THREAD_ENTRY * thread_p, const VPID * dir_head_vpid, co
 }
 
 /*
- * btree_ovf_dir_find_oid () - Find an object in a directory-format overflow chain using the directory. When the
- *			       directory search misses, the pages before the routed one are walked as well: the leaf
- *			       swap of a delete leaves the deleted object in the first page out of order until its
- *			       second step, and a restart in between leaves it there for the retried delete to find
- *			       (CBRD-27973).
+ * btree_ovf_find_swap_leftover () - Look for the object a leaf swap interrupted by a restart left out of order: the
+ *				      last object of the chain's first data page (CBRD-27973, CBRD-28214).
+ *
+ * return		  : Error code.
+ * thread_p (in)	  : Thread entry.
+ * btid_int (in)	  : B-tree info.
+ * first_ovf_page (in)	  : First data page of the chain (fixed).
+ * oid (in)		  : Object OID.
+ * purpose (in)		  : Purpose of the search.
+ * match_mvccinfo (in)	  : MVCC info to be matched.
+ * offset_to_object (out) : Offset to the object in the page's record or NOT_FOUND.
+ * object_mvcc_info (out) : Output MVCC info when found.
+ * deleted_mvcc_info (out): See btree_note_active_delete_owner ().
+ *
+ * NOTE: The leaf swap (btree_replace_first_oid_with_ovfl_oid ()) moves the first page's last object into the leaf and
+ *	 writes the deleted object into the first page whatever its OID, in OID order within the page
+ *	 (btree_record_replace_object ()), and removes it again in a second step. When its OID is above the next
+ *	 page's separator the directory routes it past the first page, so it is out of order in the chain until that
+ *	 second step or its retry after a restart. It is then the first page's last object, and it stays so:
+ *	 - it is above every other object of the first page, so ordered inserts land before it;
+ *	 - a split of the first page keeps it in the first page (btree_ovf_dir_grow_chain ());
+ *	 - ALTER INDEX ... COMPACT leaves the pair alone (btree_ovf_compact_chain ());
+ *	 - another leaf swap moves it into the leaf record, which the search reads first.
+ *	 So it is always the first page's last object, which the caller has fixed already. It is looked for by the
+ *	 retried removal, and, when the swap was part of a physical delete whose transaction was rolled back (stand-alone
+ *	 mode), by everything that later looks the surviving object up (CBRD-28214).
+ */
+static int
+btree_ovf_find_swap_leftover (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR first_ovf_page, OID * oid,
+			      BTREE_OP_PURPOSE purpose, BTREE_MVCC_INFO * match_mvccinfo, int *offset_to_object,
+			      BTREE_MVCC_INFO * object_mvcc_info, BTREE_MVCC_INFO * deleted_mvcc_info)
+{
+  RECDES ovf_record;
+  BTREE_MVCC_INFO local_mvcc_info;
+  OID last_oid;
+  char *oid_ptr;
+  int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
+  bool is_match = false;
+  int error_code;
+
+  assert (!BTREE_IS_UNIQUE (btid_int->unique_pk));
+
+  *offset_to_object = NOT_FOUND;
+  if (object_mvcc_info == NULL)
+    {
+      object_mvcc_info = &local_mvcc_info;
+    }
+
+  if (spage_get_record (thread_p, first_ovf_page, 1, &ovf_record, PEEK) != S_SUCCESS)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+  oid_ptr = ovf_record.data + (ovf_record.length - obj_size);
+  BTREE_GET_OID (oid_ptr, &last_oid);
+  if (!OID_EQ (oid, &last_oid))
+    {
+      return NO_ERROR;
+    }
+  (void) btree_unpack_mvccinfo (oid_ptr + OR_OID_SIZE, object_mvcc_info, BTREE_OID_HAS_MVCC_INSID_AND_DELID);
+  error_code = btree_find_oid_does_mvcc_info_match (thread_p, object_mvcc_info, purpose, match_mvccinfo, &is_match);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+  if (is_match)
+    {
+      *offset_to_object = CAST_BUFLEN (oid_ptr - ovf_record.data);
+    }
+  else
+    {
+      btree_note_active_delete_owner (thread_p, deleted_mvcc_info, object_mvcc_info);
+    }
+  return NO_ERROR;
+}
+
+/*
+ * btree_ovf_dir_next_separator () - Get the separator of the directory entry that follows an entry.
+ *
+ * return	   : Error code.
+ * thread_p (in)   : Thread entry.
+ * dir_page (in)   : Directory page holding the entry (fixed).
+ * dir_idx (in)	   : Entry index within dir_page.
+ * next_sep (out)  : Separator of the next entry.
+ * has_next (out)  : False when the entry is the directory's last one.
+ */
+static int
+btree_ovf_dir_next_separator (THREAD_ENTRY * thread_p, PAGE_PTR dir_page, int dir_idx, OID * next_sep, bool * has_next)
+{
+  RECDES dir_record;
+  PAGE_PTR next_dir_page = NULL;
+  VPID next_dir_vpid;
+  int num_entries;
+  int error_code;
+
+  *has_next = false;
+  if (spage_get_record (thread_p, dir_page, 1, &dir_record, PEEK) != S_SUCCESS)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+  num_entries = (int) (dir_record.length / sizeof (BTREE_OVF_DIR_ENTRY));
+  if (dir_idx + 1 < num_entries)
+    {
+      COPY_OID (next_sep, &((BTREE_OVF_DIR_ENTRY *) dir_record.data)[dir_idx + 1].sep_oid);
+      *has_next = true;
+      return NO_ERROR;
+    }
+
+  /* The entry is the last one of its directory page: the next entry is the first one of the next directory page. */
+  error_code = btree_get_next_overflow_vpid (thread_p, dir_page, &next_dir_vpid);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+  if (VPID_ISNULL (&next_dir_vpid))
+    {
+      return NO_ERROR;
+    }
+  next_dir_page = pgbuf_fix (thread_p, &next_dir_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  if (next_dir_page == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  if (spage_get_record (thread_p, next_dir_page, 1, &dir_record, PEEK) != S_SUCCESS
+      || dir_record.length < (int) sizeof (BTREE_OVF_DIR_ENTRY))
+    {
+      assert_release (false);
+      pgbuf_unfix_and_init (thread_p, next_dir_page);
+      return ER_FAILED;
+    }
+  COPY_OID (next_sep, &((BTREE_OVF_DIR_ENTRY *) dir_record.data)[0].sep_oid);
+  *has_next = true;
+  pgbuf_unfix_and_init (thread_p, next_dir_page);
+  return NO_ERROR;
+}
+
+/*
+ * btree_ovf_dir_find_oid () - Find an object in a directory-format overflow chain using the directory. An object
+ *			       being removed is also looked for at the end of the first page: the leaf swap of a
+ *			       delete leaves the deleted object there out of order until its second step, and a restart
+ *			       in between leaves it there for the retried delete to find (CBRD-27973,
+ *			       btree_ovf_find_swap_leftover ()).
  *
  * return		  : Error code.
  * thread_p (in)	  : Thread entry.
@@ -13900,14 +14043,10 @@ btree_ovf_dir_find_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID * oid,
 {
   BTREE_OVF_DIR_HEADER *dir_hdr;
   VPID dir_head_vpid, target_vpid, prev_vpid;
-  VPID routed_vpid = VPID_INITIALIZER;	/* The page the directory routes the OID to. */
-  VPID walk_vpid;
   PAGE_PTR first_ovf_page = NULL;
   PAGE_PTR dir_page = NULL;
   PAGE_PTR target_page = NULL;
   PAGE_PTR prev_data_page = NULL;
-  PAGE_PTR walk_page = NULL;
-  PAGE_PTR walk_prev_page = NULL;
   RECDES dir_record, data_record;
   BTREE_OVF_DIR_ENTRY *entries;
   int num_entries, idx;
@@ -13973,6 +14112,42 @@ btree_ovf_dir_find_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID * oid,
       return NO_ERROR;
     }
 
+  switch (purpose)
+    {
+    case BTREE_OP_DELETE_VACUUM_OBJECT:
+    case BTREE_OP_DELETE_UNDO_INSERT:
+    case BTREE_OP_DELETE_OBJECT_PHYSICAL:
+    case BTREE_OP_DELETE_OBJECT_PHYSICAL_POSTPONED:
+    case BTREE_OP_INSERT_MVCC_DELID:
+    case BTREE_OP_DELETE_UNDO_INSERT_DELID:
+    case BTREE_OP_CHECK_KEY_OID:
+      /* An object that a leaf swap may have left at the end of the first page, out of order, where the directory
+       * does not route it: the retried removal, or the object surviving a rolled-back physical delete, which a delete
+       * MVCCID, its undo and checkdb look up. CBRD-28214: the page is fixed already, so a removal that misses on a
+       * regular path (e.g. vacuuming the delete of a rolled-back DELETE) costs no extra page. */
+      error_code =
+	btree_ovf_find_swap_leftover (thread_p, btid_int, first_ovf_page, oid, purpose, match_mvccinfo,
+				      offset_to_object, object_mvcc_info, deleted_mvcc_info);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  pgbuf_unfix_and_init (thread_p, first_ovf_page);
+	  return error_code;
+	}
+      if (*offset_to_object != NOT_FOUND)
+	{
+	  *found_page = first_ovf_page;
+	  if (prev_page != NULL)
+	    {
+	      *prev_page = leaf_page;
+	    }
+	  return NO_ERROR;
+	}
+      break;
+    default:
+      break;
+    }
+
   pgbuf_unfix_and_init (thread_p, first_ovf_page);
 
   error_code = btree_ovf_dir_locate (thread_p, btid_int, &dir_head_vpid, oid, PGBUF_LATCH_READ, &dir_page, &idx);
@@ -13995,10 +14170,6 @@ btree_ovf_dir_find_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID * oid,
       assert (idx >= 0 && idx < num_entries);
 
       VPID_COPY (&target_vpid, &entries[idx].vpid);
-      if (VPID_ISNULL (&routed_vpid))
-	{
-	  VPID_COPY (&routed_vpid, &target_vpid);
-	}
 
       /* Fix the previous data page first (chain latch order) when the caller needs it. */
       if (prev_page != NULL)
@@ -14144,105 +14315,7 @@ btree_ovf_dir_find_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID * oid,
 
   /* Not found through the directory. */
   pgbuf_unfix_and_init (thread_p, dir_page);
-
-  switch (purpose)
-    {
-    case BTREE_OP_DELETE_VACUUM_OBJECT:
-    case BTREE_OP_DELETE_UNDO_INSERT:
-    case BTREE_OP_DELETE_OBJECT_PHYSICAL:
-    case BTREE_OP_DELETE_OBJECT_PHYSICAL_POSTPONED:
-      /* Removing an object that a leaf swap may have left behind: walk below. */
-      break;
-    default:
-      /* A miss is a regular outcome here (e.g. vacuuming the insert MVCCID of an object whose removal, later in the
-       * same log block, was vacuumed first; an insert looking for an existing version): do not walk. */
-      return NO_ERROR;
-    }
-
-  /* CBRD-27973: the leaf swap of a delete (btree_replace_first_oid_with_ovfl_oid ()) writes the deleted object into
-   * the first data page, in the place of the object it moves to the leaf, whatever the OID, and removes it again in
-   * a second step. In between the object sits before the page the directory routes it to, so a delete retried after
-   * a restart in between (vacuum, an undone insert) cannot find it through the directory and would leave it behind
-   * for good. Walk the chain from its first page up to the routed page (exclusive: that page and the ones stepped
-   * back to were searched above). Only the removals of an object reach here (see the switch above); for them a miss
-   * is exceptional (such a retry, or the replay of a vacuum interrupted by a restart), so the walk costs nothing on
-   * the regular paths. */
-  VPID_COPY (&walk_vpid, first_ovf_vpid);
-  while (!VPID_EQ (&walk_vpid, &routed_vpid))
-    {
-      PERF_UTIME_TRACKER_START (thread_p, &ovf_fix_time_track);
-      walk_page = pgbuf_fix (thread_p, &walk_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
-      btree_perf_ovf_oids_fix_time (thread_p, &ovf_fix_time_track);
-      if (walk_page == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (error_code);
-	  goto walk_error;
-	}
-      thread_p->read_ovfl_pages_count++;
-
-      error_code =
-	btree_find_oid_from_ovfl (thread_p, btid_int, walk_page, oid, purpose, match_mvccinfo, offset_to_object,
-				  object_mvcc_info, deleted_mvcc_info);
-      if (error_code != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  goto walk_error;
-	}
-      if (*offset_to_object != NOT_FOUND)
-	{
-	  *found_page = walk_page;
-	  if (prev_page != NULL)
-	    {
-	      /* walk_prev_page is kept only when the caller asks for the predecessor. */
-	      *prev_page = (walk_prev_page != NULL) ? walk_prev_page : leaf_page;
-	    }
-	  return NO_ERROR;
-	}
-
-      error_code = btree_get_next_overflow_vpid (thread_p, walk_page, &walk_vpid);
-      if (error_code != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  goto walk_error;
-	}
-      if (walk_prev_page != NULL)
-	{
-	  pgbuf_unfix_and_init (thread_p, walk_prev_page);
-	}
-      if (prev_page != NULL)
-	{
-	  /* Keep the page as the predecessor of the next one (chain latch order). */
-	  walk_prev_page = walk_page;
-	  walk_page = NULL;
-	}
-      else
-	{
-	  pgbuf_unfix_and_init (thread_p, walk_page);
-	}
-      if (VPID_ISNULL (&walk_vpid))
-	{
-	  /* Broken chain: the routed page was not reached. */
-	  assert_release (false);
-	  break;
-	}
-    }
-  if (walk_prev_page != NULL)
-    {
-      pgbuf_unfix_and_init (thread_p, walk_prev_page);
-    }
   return NO_ERROR;
-
-walk_error:
-  assert_release (error_code != NO_ERROR);
-  if (walk_page != NULL)
-    {
-      pgbuf_unfix_and_init (thread_p, walk_page);
-    }
-  if (walk_prev_page != NULL)
-    {
-      pgbuf_unfix_and_init (thread_p, walk_prev_page);
-    }
-  return error_code;
 
 error:
   assert_release (error_code != NO_ERROR);
@@ -15050,9 +15123,11 @@ btree_ovf_dir_grow_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE
   char q_rec_buf[128 + BTREE_MAX_ALIGN];
   int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
   int num_objects, split_at;
-  OID last_oid, sep_oid, target_first_oid;
+  OID last_oid, sep_oid, target_first_oid, next_sep;
   OID *notification_class_oid;
   bool grow_right;
+  bool keep_last = false;
+  bool has_next = false;
   bool save_sysop_started;
   int error_code = NO_ERROR;
 
@@ -15090,6 +15165,20 @@ btree_ovf_dir_grow_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE
    * always splits. */
   grow_right = VPID_ISNULL (&target_next_vpid) && OID_GT (&object_info->oid, &last_oid);
 
+  /* CBRD-28214: the first page's last object above the next page's separator is a leftover of an interrupted leaf
+   * swap (btree_ovf_find_swap_leftover ()). A split keeps it in the first page, at its end, where the retried removal
+   * looks for it; the objects moved to the new page are all below it, so the first page stays in OID order. */
+  if (!grow_right && dir_page != NULL && dir_idx == 0 && VPID_EQ (pgbuf_get_vpid_ptr (dir_page), &dir_head_vpid))
+    {
+      error_code = btree_ovf_dir_next_separator (thread_p, dir_page, dir_idx, &next_sep, &has_next);
+      if (error_code != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  return error_code;
+	}
+      keep_last = has_next && OID_GT (&last_oid, &next_sep);
+    }
+
   /* Notification (parity with legacy overflow page creation). */
   if (!OID_ISNULL (&object_info->class_oid))
     {
@@ -15125,9 +15214,14 @@ btree_ovf_dir_grow_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE
   else
     {
       split_at = num_objects / 2;
+      if (keep_last)
+	{
+	  /* The new page gets the objects from split_at up to the one before the leftover. */
+	  split_at = MIN (split_at, num_objects - 2);
+	}
       q_record.type = REC_HOME;
       q_record.data = target_record.data + split_at * obj_size;
-      q_record.length = (num_objects - split_at) * obj_size;
+      q_record.length = (num_objects - split_at - (keep_last ? 1 : 0)) * obj_size;
       q_record.area_size = q_record.length;
       BTREE_GET_OID (q_record.data, &sep_oid);
     }
@@ -15192,10 +15286,19 @@ btree_ovf_dir_grow_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE
        * record images (undo: old record; redo: its prefix). */
       RECDES lower_record;
       LOG_DATA_ADDR addr;
+      char lower_rec_buf[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
 
       lower_record.type = REC_HOME;
       lower_record.data = target_record.data;
       lower_record.length = split_at * obj_size;
+      if (keep_last)
+	{
+	  /* Lower half plus the leftover; target_record stays intact as the undo image. */
+	  lower_record.data = PTR_ALIGN (lower_rec_buf, BTREE_MAX_ALIGN);
+	  memcpy (lower_record.data, target_record.data, split_at * obj_size);
+	  memcpy (lower_record.data + split_at * obj_size, target_record.data + (num_objects - 1) * obj_size, obj_size);
+	  lower_record.length += obj_size;
+	}
       lower_record.area_size = lower_record.length;
 
       if (spage_update (thread_p, target_page, 1, &lower_record) != SP_SUCCESS)
@@ -15801,7 +15904,7 @@ btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPI
   if (!OID_ISNULL (resume_oid))
     {
       /* Re-entry after a latch yield: route to the page owning the OID we stopped at, the same way the range scan
-       * resumes (btree_ovf_scan_locate_resume ()). Everything left of it was brought to the target in earlier rounds
+       * resumes (btree_ovf_locate_after_oid ()). Everything left of it was brought to the target in earlier rounds
        * under this statement; DML that happened during the yield is left to the next COMPACT. */
       pgbuf_unfix_and_init (thread_p, cur_page);
       error_code =
@@ -15914,7 +16017,8 @@ btree_ovf_compact_chain (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPI
       /* CBRD-27973: a leaf swap interrupted by a restart leaves the deleted object at the end of the first page, above
        * the objects of the next page, until the retried delete removes it. Appending the next page's objects behind it
        * would put smaller OIDs after a larger one, where neither the page's binary search nor the directory finds
-       * them: leave the pair as it is (the retried delete is found by btree_ovf_dir_find_oid ()'s walk). */
+       * them: leave the pair as it is (the retried delete finds the leftover at the end of the first page,
+       * btree_ovf_find_swap_leftover ()). */
       if (num_move > 0)
 	{
 	  if (spage_get_record (thread_p, cur_page, 1, &cur_record, PEEK) != S_SUCCESS)
@@ -16000,46 +16104,49 @@ exit:
 }
 
 /*
- * btree_ovf_scan_locate_resume () - Find where a range scan interrupted in the middle of a key must resume in the
- *				     key's overflow chain. The chain of a non-unique index is globally OID-ordered
- *				     (CBRD-24094), so the resume point is the last OID processed and not the page that
- *				     held it: pages can be split, merged or freed while the scan holds no latch (an
- *				     insert splitting a page, or ALTER INDEX ... COMPACT merging one away), which would
- *				     silently repeat or skip objects if the position were a page. Routes by the OID
- *				     directory and then walks forward over the pages that are entirely processed.
+ * btree_ovf_locate_after_oid () - Find where a range scan interrupted in the middle of a key must resume in the
+ *				    key's overflow chain. The chain of a non-unique index is globally OID-ordered
+ *				    (CBRD-24094), so the resume point is the last OID processed and not the page that
+ *				    held it: pages can be split, merged or freed while the scan holds no latch (an
+ *				    insert splitting a page, or ALTER INDEX ... COMPACT merging one away), which would
+ *				    silently repeat or skip objects if the position were a page. Routes by the OID
+ *				    directory and then walks forward over the pages that are entirely processed.
+ *				    The caller holds the key's leaf (READ at least) until it has fixed resume_vpid.
  *
  * return		 : Error code.
  * thread_p (in)	 : Thread entry.
- * bts (in)		 : B-tree scan info; O_last_oid is the last OID processed (NULL OID for "nothing yet").
+ * btid_int (in)	 : B-tree info.
+ * first_ovf_vpid (in)	 : First overflow page of the key, as its leaf record has it now.
+ * anchor (in)		 : The last OID processed (NULL OID for "nothing yet").
  * resume_vpid (out)	 : Data page to resume from, NULL VPID if the whole chain is already processed.
  * resume_offset (out)	 : Offset in that page's record where the first unprocessed object starts.
  */
-static int
-btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * resume_vpid, int *resume_offset)
+int
+btree_ovf_locate_after_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
+			    const OID * anchor, VPID * resume_vpid, int *resume_offset)
 {
   BTREE_OVF_DIR_HEADER *dir_hdr;
   PAGE_PTR page = NULL;
   PAGE_PTR dir_page = NULL;
   RECDES record, dir_record;
   VPID cur_vpid, next_vpid, dir_head_vpid, target_vpid;
-  const OID *anchor = &bts->O_last_oid;
-  int obj_size = BTREE_OBJECT_FIXED_SIZE (&bts->btid_int);
+  int obj_size = BTREE_OBJECT_FIXED_SIZE (btid_int);
   int num_objects, min, max, mid, idx;
   OID cur_oid;
   int error_code = NO_ERROR;
 
-  assert (!BTREE_IS_UNIQUE (bts->btid_int.unique_pk));
+  assert (!BTREE_IS_UNIQUE (btid_int->unique_pk));
   assert (resume_vpid != NULL && resume_offset != NULL);
 
   VPID_SET_NULL (resume_vpid);
   *resume_offset = 0;
 
-  if (VPID_ISNULL (&bts->leaf_rec_info.ovfl))
+  if (VPID_ISNULL (first_ovf_vpid))
     {
       /* The chain is gone (all its objects were vacuumed); nothing left to process. */
       return NO_ERROR;
     }
-  VPID_COPY (&cur_vpid, &bts->leaf_rec_info.ovfl);
+  VPID_COPY (&cur_vpid, first_ovf_vpid);
 
   if (OID_ISNULL (anchor))
     {
@@ -16067,8 +16174,7 @@ btree_ovf_scan_locate_resume (THREAD_ENTRY * thread_p, BTREE_SCAN * bts, VPID * 
   if (!VPID_ISNULL (&dir_head_vpid))
     {
       /* Jump straight to the page owning the anchor's range. */
-      error_code =
-	btree_ovf_dir_locate (thread_p, &bts->btid_int, &dir_head_vpid, anchor, PGBUF_LATCH_READ, &dir_page, &idx);
+      error_code = btree_ovf_dir_locate (thread_p, btid_int, &dir_head_vpid, anchor, PGBUF_LATCH_READ, &dir_page, &idx);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -18871,13 +18977,21 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     {
       /* Since leaf level can be processed in reversed order, we need to update the prev link of next page after the
        * one that was split. */
-      page_after_right = btree_get_next_page (thread_p, R);
+      ret = btree_get_next_page (thread_p, R, &page_after_right);
+      if (ret != NO_ERROR)
+	{
+	  /* the split is not committed with the next leaf still linked to Q */
+	  goto exit_on_error;
+	}
       if (page_after_right != NULL)
 	{
 	  ret = btree_set_vpid_previous_vpid (thread_p, btid, page_after_right, R_vpid);
-	  /* We don't expect any errors here. */
-	  assert (ret == NO_ERROR);
 	  pgbuf_unfix_and_init (thread_p, page_after_right);
+	  if (ret != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      goto exit_on_error;
+	    }
 	}
     }
 
@@ -24881,53 +24995,53 @@ btree_get_next_page_vpid (THREAD_ENTRY * thread_p, PAGE_PTR leaf_page, VPID * ne
 }
 
 /*
- * btree_get_next_page () -
- *   return:
+ * btree_get_next_page () - fix the next leaf of a leaf with a WRITE latch
+ *   return: NO_ERROR, or the error of a fix that failed (a latch timeout, an interrupt)
  *
- *   page_p(in):
+ *   page_p(in): the leaf
+ *   next_page(out): the next leaf, NULL when the leaf is the last one
+ *
+ * NOTE: a caller must not go on after a failed fix: the next leaf's previous link would stay on the old neighbor, and
+ *       a descending scan stops there with ER_BTREE_CORRUPT_PREV_LINK (CBRD-28426).
+ *       The fix waits also in a transaction that does not wait (lock timeout 0): a split has changed its pages
+ *       already and could only undo them on a refusal, and a merge would be skipped for every scan on the next leaf.
  */
-static PAGE_PTR
-btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
+static int
+btree_get_next_page (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PAGE_PTR * next_page)
 {
   BTREE_NODE_HEADER *header = NULL;
-  PAGE_PTR next_page = NULL;
   VPID next_vpid;
+  int error_code = NO_ERROR;
+  int old_wait_msecs;
 
-  if (page_p == NULL)
-    {
-      assert (page_p != NULL);
-      return NULL;
-    }
+  *next_page = NULL;
 
+  assert (page_p != NULL);
   header = btree_get_node_header (thread_p, page_p);
   if (header == NULL)
     {
-      return NULL;
+      assert_release (false);
+      return ER_FAILED;
     }
 
   next_vpid = header->next_vpid;
   if (VPID_ISNULL (&next_vpid))
     {
-      goto exit_on_error;
+      return NO_ERROR;
     }
 
-  next_page = pgbuf_fix (thread_p, &next_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
-  if (next_page == NULL)
+  old_wait_msecs = pgbuf_force_latch_wait (thread_p);
+  *next_page = pgbuf_fix (thread_p, &next_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
+  if (*next_page == NULL)
     {
-      goto exit_on_error;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
     }
 
-  (void) pgbuf_check_page_ptype (thread_p, next_page, PAGE_BTREE);
+  (void) pgbuf_check_page_ptype (thread_p, *next_page, PAGE_BTREE);
 
-  return next_page;
-
-exit_on_error:
-
-  if (next_page)
-    {
-      pgbuf_unfix_and_init (thread_p, next_page);
-    }
-  return NULL;
+  return NO_ERROR;
 }
 
 /*
@@ -31099,6 +31213,8 @@ btree_range_scan_descending_fix_prev_leaf (THREAD_ENTRY * thread_p, BTREE_SCAN *
   int error_code = NO_ERROR;	/* Error code. */
   /* Search key result. */
   BTREE_SEARCH_KEY_HELPER search_key = BTREE_SEARCH_KEY_HELPER_INITIALIZER;
+  bool had_bad_pageid;
+  bool is_link_refused = false;
 
   /* Assert expected arguments. */
   assert (bts != NULL && bts->use_desc_index == true);
@@ -31107,8 +31223,56 @@ btree_range_scan_descending_fix_prev_leaf (THREAD_ENTRY * thread_p, BTREE_SCAN *
 
   VPID_COPY (&prev_leaf_vpid, next_vpid);
 
-  /* Conditional latch for previous page. */
-  prev_leaf = pgbuf_fix (thread_p, &prev_leaf_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_CONDITIONAL_LATCH);
+  /* Conditional latch for previous page. The link is followed only when the previous leaf confirms it: a split or
+   * merge that gave up on this leaf's latch left the link naming a leaf that is no longer its neighbor, which may be
+   * a freed page (CBRD-28426). */
+  had_bad_pageid = (er_errid () == ER_PB_BAD_PAGEID);
+  prev_leaf =
+    pgbuf_fix (thread_p, &prev_leaf_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_CONDITIONAL_LATCH);
+  if (prev_leaf == NULL && !had_bad_pageid && er_errid () == ER_PB_BAD_PAGEID)
+    {
+      /* freed */
+      er_clear ();
+      is_link_refused = true;
+    }
+  else if (prev_leaf != NULL
+	   && (!BTREE_IS_PAGE_VALID_LEAF (thread_p, prev_leaf)
+	       || !VPID_EQ (&btree_get_node_header (thread_p, prev_leaf)->next_vpid, &bts->C_vpid)))
+    {
+      pgbuf_unfix_and_init (thread_p, prev_leaf);
+      is_link_refused = true;
+    }
+  if (is_link_refused)
+    {
+      /* Both links change only under the WRITE latch of this leaf, which the scan has held since it read the link:
+       * a link the previous leaf refuses was written wrong. Starting again at the last key would come back to it. */
+      VPID c_vpid = bts->C_vpid;
+      bool is_link_current = VPID_EQ (&btree_get_node_header (thread_p, bts->C_page)->prev_vpid, &prev_leaf_vpid);
+      char *index_name = NULL;
+
+      btree_check_decompress_key (bts);
+      COMMON_PREFIX_PAGE_SIZE_RESET (bts);
+      pgbuf_unfix_and_init (thread_p, bts->C_page);
+      if (!is_link_current)
+	{
+	  /* the caller's link is older than the leaf */
+	  assert (false);
+	  bts->force_restart_from_root = true;
+	  return NO_ERROR;
+	}
+      if (heap_get_indexinfo_of_btid (thread_p, &bts->btid_int.topclass_oid, bts->btid_int.sys_btid, NULL, NULL, NULL,
+				      NULL, &index_name, NULL) != NO_ERROR)
+	{
+	  er_clear ();
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_CORRUPT_PREV_LINK, 3, index_name != NULL ? index_name : "*",
+	      c_vpid.volid, c_vpid.pageid);
+      if (index_name != NULL)
+	{
+	  free_and_init (index_name);
+	}
+      return ER_BTREE_CORRUPT_PREV_LINK;
+    }
   if (prev_leaf != NULL)
     {
       /* Previous leaf was successfully latched. Advance. */
@@ -31806,7 +31970,9 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	       * Correctness of the OID anchor relies on bts->C_page (the leaf) staying READ-latched from here through
 	       * the re-fix of overflow_vpid below: compaction needs the leaf WRITE latch, so no page of this chain can
 	       * move in between. Do not release the leaf before the resumed page is fixed. */
-	      error_code = btree_ovf_scan_locate_resume (thread_p, bts, &overflow_vpid, &resume_offset);
+	      error_code =
+		btree_ovf_locate_after_oid (thread_p, &bts->btid_int, &bts->leaf_rec_info.ovfl, &bts->O_last_oid,
+					    &overflow_vpid, &resume_offset);
 	      if (error_code != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
@@ -31943,7 +32109,7 @@ btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_SCAN * bts)
 	      assert (!VPID_ISNULL (&last_visible_overflow) || !BTREE_IS_UNIQUE (bts->btid_int.unique_pk));
 
 	      /* Save page to resume. Directory (non-unique) chains resume by OID instead -- see
-	       * btree_ovf_scan_locate_resume () -- but the VPID is kept set while the key is partially processed
+	       * btree_ovf_locate_after_oid () -- but the VPID is kept set while the key is partially processed
 	       * because BTREE_END_OF_SCAN () reads it. */
 	      VPID_COPY (&bts->O_vpid,
 			 VPID_ISNULL (&last_visible_overflow) ? &bts->leaf_rec_info.ovfl : &last_visible_overflow);
@@ -32102,7 +32268,7 @@ btree_select_visible_object_for_range_scan (THREAD_ENTRY * thread_p, BTID_INT * 
   /* No snapshot or snapshot was satisfied. */
 
   /* CBRD-27401: remember the last object accepted by the snapshot. If this key's overflow chain is interrupted, it
-   * becomes the resume anchor (see btree_range_scan_select_visible_oids () and btree_ovf_scan_locate_resume ()).
+   * becomes the resume anchor (see btree_range_scan_select_visible_oids () and btree_ovf_locate_after_oid ()).
    * Objects filtered out below (class match, key limits) are consumed as well, but anchoring on the last visible
    * object is what makes the anchor exact for reusable OIDs, so it must not be moved past them. */
   COPY_OID (&bts->O_last_visible_oid, oid);
@@ -36723,6 +36889,7 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
   VPID child_vpid;		/* VPID of next child by following key argument. */
   VPID child_vpid_after_merge;	/* VPID of next by following key argument after merge is done. */
   PAGE_PTR child_page = NULL;	/* Next page by following key argument. */
+  PAGE_PTR next_page = NULL;	/* Leaf after the right page to merge. */
   BTREE_MERGE_STATUS merge_status;	/* Status that tells when nodes can be merged. */
   bool need_root_merge = false;	/* Set to true when root can be merged. */
   bool force_root_merge = false;	/* Set to true when root must be merged. */
@@ -37155,7 +37322,25 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 		    }
 		}
 	      /* Are all pages successfully write latched? */
-	      if (error_code == ER_PAGE_LATCH_PROMOTE_FAIL)
+	      if (error_code == NO_ERROR && *crt_page != NULL && child_page != NULL && right_page != NULL)
+		{
+		  /* The merge sets the previous link of the leaf after the right page. That leaf is fixed here, before
+		   * anything is changed: a latch that is not given in time then costs the merge only, as a latch that
+		   * is not promoted does. Fixed after the changes, it undid them and failed the removal of the key,
+		   * which vacuum does not try again (CBRD-28426). */
+		  error_code = btree_get_next_page (thread_p, right_page, &next_page);
+		  if (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)
+		    {
+		      er_clear ();
+		      error_code = NO_ERROR;
+		      merge_status = BTREE_MERGE_NO;
+		    }
+		}
+	      if (merge_status == BTREE_MERGE_NO)
+		{
+		  /* The next leaf is busy. Merge is skipped. Fall through. */
+		}
+	      else if (error_code == ER_PAGE_LATCH_PROMOTE_FAIL)
 		{
 		  /* Failed to promote all latches to exclusive. */
 		  if (merge_status != BTREE_MERGE_TRY)
@@ -37201,12 +37386,16 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 
 		  /* Merge children and update parent. */
 		  error_code =
-		    btree_merge_node (thread_p, btid_int, *crt_page, child_page, right_page, search_key->slotid + 1,
-				      &child_vpid_after_merge, merge_status);
+		    btree_merge_node (thread_p, btid_int, *crt_page, child_page, right_page, next_page,
+				      search_key->slotid + 1, &child_vpid_after_merge, merge_status);
 		  if (error_code != NO_ERROR)
 		    {
 		      ASSERT_ERROR ();
 		      goto error;
+		    }
+		  if (next_page != NULL)
+		    {
+		      pgbuf_unfix_and_init (thread_p, next_page);
 		    }
 
 		  btree_delete_log (delete_helper, "Merged nodes into left. \n"
@@ -37225,14 +37414,16 @@ btree_merge_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
 		  (void) spage_check_num_slots (thread_p, child_page);
 #endif
 
-		  /* Deallocate right page. */
-		  pgbuf_unfix_and_init (thread_p, right_page);
+		  /* Deallocate right page. The page stays latched until file_dealloc () has returned: an abort of this
+		   * system operation restores the next leaf's previous link before the right page's level, and a
+		   * descending scan that reads the link between the two must wait for the page, not see it marked. */
 		  error_code = file_dealloc (thread_p, &btid_int->sys_btid->vfid, &right_vpid, FILE_BTREE);
 		  if (error_code != NO_ERROR)
 		    {
 		      ASSERT_ERROR ();
 		      goto error;
 		    }
+		  pgbuf_unfix_and_init (thread_p, right_page);
 
 		  log_sysop_commit (thread_p);
 		  is_system_op_started = false;
@@ -37277,6 +37468,10 @@ error:
   if (right_page != NULL)
     {
       pgbuf_unfix_and_init (thread_p, right_page);
+    }
+  if (next_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, next_page);
     }
   if (child_page != NULL)
     {
