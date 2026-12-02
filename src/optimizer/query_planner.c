@@ -212,7 +212,10 @@ enum
 				   (external_sort.c); that file is server-only, so the value cannot be
 				   included here -- keep in sync manually. */
 #define SSCAN_DEFAULT_CARD 50
-#define GUESSED_BIND_LIMIT_CARD 2000	/* When limit is a bind variable, assume that fewer rows will be assigned. */
+/* The rows a LIMIT whose value the compilation does not see is assumed to stop at. Paging, the common use of a
+ * host-variable LIMIT, takes 10 to 100 rows a page (CBRD-28454). A LIMIT priced by this guess is planned again under
+ * its value at the first execution (qo_plan_priced_limit_guess ()), so a larger LIMIT is costed by its actual value. */
+#define GUESSED_BIND_LIMIT_CARD 200
 
 #define RBO_CHECK_COST 50
 #define RBO_CHECK_RATIO 1.2
@@ -464,7 +467,10 @@ static PT_NODE *qo_index_covers_analytic_sort_pre (PARSER_CONTEXT * parser, PT_N
 static double qo_analytic_sort_cost (QO_PLAN * plan);
 static QO_PLAN *qo_plan_top_scan (QO_PLAN * plan);
 static double qo_limit_rows (QO_ENV * env);
+static void qo_price_limit_guess (QO_ENV * env);
 static double qo_orderby_limit_fraction (QO_ENV * env);
+static QO_NODE *qo_term_join_node (QO_ENV * env, QO_TERM * term);
+static bool qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor);
 static bool qo_scan_has_join_term (QO_PLAN * plan);
 static double qo_scan_limit_fraction (QO_PLAN * plan);
 static bool qo_index_keeps_asc_key_order (QO_ENV * env, QO_NODE * node, QO_INDEX_ENTRY * index_entryp);
@@ -3054,9 +3060,10 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 	      continue;
 	    }
 
-	  if (!bitset_is_empty (&(QO_TERM_SUBQUERIES (term))))
+	  if (!bitset_is_empty (&(QO_TERM_SUBQUERIES (term))) || QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT))
 	    {
-	      continue;		/* term contains correlated subquery */
+	      /* term contains correlated subquery, or its evaluation may wait: a key filter runs under the leaf latch */
+	      continue;
 	    }
 
 	  /* check for no key-range index scan */
@@ -3110,9 +3117,12 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 	    {
 	      term = QO_ENV_TERM (env, t);
 
-	      if (!bitset_is_empty (&(QO_TERM_SUBQUERIES (term))))
+	      if (!bitset_is_empty (&(QO_TERM_SUBQUERIES (term)))
+		  || (QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT) && !qo_is_padding_on_cond_term (term)))
 		{
-		  /* term contains correlated subquery */
+		  /* term contains correlated subquery, or its evaluation may wait: the block evaluates it (if_pred).
+		   * Not the ON condition of a join that pads rows, which is a data filter: evaluated after the join
+		   * it would drop the padded rows */
 		  continue;
 		}
 
@@ -3121,8 +3131,20 @@ qo_index_scan_new (QO_INFO * info, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entr
 
 	  if (t == -1)
 	    {
+	      /* such an ON condition is a data filter of this scan also when the join hands it over later (the inner
+	       * of a nested loop join): the scan of the padded side, not of the preserved one */
+	      for (t = 0; t < env->nterms; t++)
+		{
+		  term = QO_ENV_TERM (env, t);
+		  if (QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT) && qo_is_padding_on_cond_term (term)
+		      && qo_padding_on_cond_term_reaches (term, node))
+		    {
+		      break;
+		    }
+		}
+
 	      /* not found data-filter; mark as covering index scan */
-	      plan->plan_un.scan.index_cover = true;
+	      plan->plan_un.scan.index_cover = (t == env->nterms);
 	    }
 	}
     }
@@ -6589,6 +6611,36 @@ qo_limit_rows (QO_ENV * env)
 }
 
 /*
+ * qo_price_limit_guess () - note that a cost charged a scan or a join by the guessed LIMIT
+ *   return: void
+ *   env(in):
+ *
+ * Note: CBRD-28454. The compilation of a bind type signature (CBRD-27583) sees no value of a host variable it does
+ *	 not show, like the ROWNUM bound of a paging query that becomes an ORDERBY_NUM () bound only in the rewrite.
+ *	 Such a plan is chosen under GUESSED_BIND_LIMIT_CARD; qo_plan_priced_limit_guess () tells the XASL
+ *	 generation to mark it, so that the first execution plans it again under the values.
+ */
+static void
+qo_price_limit_guess (QO_ENV * env)
+{
+  if (env->limit_guessed)
+    {
+      env->limit_guess_priced = true;
+    }
+}
+
+/*
+ * qo_plan_priced_limit_guess () - was the plan chosen under a guessed LIMIT
+ *   return: true when a cost charged a scan or a join by GUESSED_BIND_LIMIT_CARD (qo_price_limit_guess ())
+ *   plan(in):
+ */
+bool
+qo_plan_priced_limit_guess (QO_PLAN * plan)
+{
+  return plan != NULL && plan->info != NULL && plan->info->env != NULL && plan->info->env->limit_guess_priced;
+}
+
+/*
  * qo_orderby_limit_fraction () - the share of its rows a plan that reads them in the ORDER BY order and stops at the
  *				  LIMIT reads
  *   return: LIMIT rows (GUESSED_BIND_LIMIT_CARD for a host variable) over the estimated rows of the query, at most 1;
@@ -6601,13 +6653,19 @@ qo_limit_rows (QO_ENV * env)
  *	 for LIMIT / hit_prob rows, the same share for two tables). The rows of the query are the product of the node
  *	 cardinalities and the term selectivities, as the join infos compute them; a term evaluated after the join
  *	 (inst_num ()) does not stop the scan earlier.
+ *
+ *	 CBRD-28454. The inner of a semi, anti or left outer join does not multiply the rows: an outer row is kept
+ *	 when it has a match (semi), when it has none (anti), or once at least (left outer), by the m rows of the
+ *	 inner that match it, as the join infos compute them (qo_orderby_limit_join_factor ()).
  */
 static double
 qo_orderby_limit_fraction (QO_ENV * env)
 {
   PT_NODE *tree = QO_ENV_PT_TREE (env);
   PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
-  double limit, rows;
+  QO_NODE *node;
+  QO_TERM *term;
+  double limit, rows, factor;
   int i;
 
   if (tree == NULL || parser == NULL || tree->node_type != PT_SELECT || tree->info.query.order_by == NULL
@@ -6619,21 +6677,106 @@ qo_orderby_limit_fraction (QO_ENV * env)
     }
 
   limit = qo_limit_rows (env);
+  env->limit_guessed = DB_IS_NULL (&QO_ENV_LIMIT_VALUE (env)) || db_get_bigint (&QO_ENV_LIMIT_VALUE (env)) <= 0;
 
   rows = 1.0;
   for (i = 0; i < env->Nnodes; i++)
     {
-      rows *= MAX (1.0, QO_NODE_NCARD (QO_ENV_NODE (env, i)));
+      node = QO_ENV_NODE (env, i);
+      if (qo_orderby_limit_join_factor (env, node, &factor))
+	{
+	  rows *= factor;
+	}
+      else
+	{
+	  rows *= MAX (1.0, QO_NODE_NCARD (node));
+	}
     }
   for (i = 0; i < env->Nterms; i++)
     {
-      if (QO_TERM_CLASS (QO_ENV_TERM (env, i)) != QO_TC_TOTALLY_AFTER_JOIN)
+      term = QO_ENV_TERM (env, i);
+      if (QO_TERM_CLASS (term) != QO_TC_TOTALLY_AFTER_JOIN && qo_term_join_node (env, term) == NULL)
 	{
-	  rows *= QO_TERM_SELECTIVITY (QO_ENV_TERM (env, i));
+	  rows *= QO_TERM_SELECTIVITY (term);
 	}
     }
 
   return MIN (1.0, limit / MAX (1.0, rows));
+}
+
+/*
+ * qo_term_join_node () - the inner node of a semi, anti or left outer join that a term is evaluated at
+ *   return: the node, or NULL for a term of an inner join or of the WHERE clause
+ *   env(in):
+ *   term(in):
+ */
+static QO_NODE *
+qo_term_join_node (QO_ENV * env, QO_TERM * term)
+{
+  QO_NODE *node;
+  int i;
+
+  if (QO_TERM_LOCATION (term) <= 0)
+    {
+      return NULL;
+    }
+  for (i = 0; i < env->Nnodes; i++)
+    {
+      node = QO_ENV_NODE (env, i);
+      if (QO_NODE_LOCATION (node) == QO_TERM_LOCATION (term)
+	  && (QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_SEMI || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_ANTI
+	      || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_LEFT_OUTER))
+	{
+	  return node;
+	}
+    }
+  return NULL;
+}
+
+/*
+ * qo_orderby_limit_join_factor () - how the inner of a semi, anti or left outer join changes the rows of the query
+ *   return: true for such a node, with *factor set
+ *   env(in):
+ *   node(in):
+ *   factor(out): min (1, m) for a semi join, 1 - min (1, m) for an anti join, max (1, m) for a left outer join, m the
+ *		  rows of the node that match an outer row (its cardinality times the selectivity of its terms)
+ */
+static bool
+qo_orderby_limit_join_factor (QO_ENV * env, QO_NODE * node, double *factor)
+{
+  QO_TERM *term;
+  double m;
+  int i;
+
+  if (QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_SEMI && QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_ANTI
+      && QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_LEFT_OUTER)
+    {
+      return false;
+    }
+
+  m = MAX (1.0, QO_NODE_NCARD (node));
+  for (i = 0; i < env->Nterms; i++)
+    {
+      term = QO_ENV_TERM (env, i);
+      if (QO_TERM_CLASS (term) != QO_TC_TOTALLY_AFTER_JOIN && qo_term_join_node (env, term) == node)
+	{
+	  m *= QO_TERM_SELECTIVITY (term);
+	}
+    }
+
+  switch (QO_NODE_PT_JOIN_TYPE (node))
+    {
+    case PT_JOIN_SEMI:
+      *factor = MIN (1.0, m);
+      break;
+    case PT_JOIN_ANTI:
+      *factor = 1.0 - MIN (1.0, m);
+      break;
+    default:
+      *factor = MAX (1.0, m);
+      break;
+    }
+  return true;
 }
 
 /*
@@ -6720,13 +6863,20 @@ qo_scan_limit_fraction (QO_PLAN * plan)
 	}
       ranges = plan->iscan_range_rows * ni_entry->cum_stats.pkeys[sort_col - 1]
 	/ (double) QO_NODE_NCARD (plan->plan_un.scan.node);
+      qo_price_limit_guess (plan->info->env);
       rows = MAX (1.0, ranges) * qo_limit_rows (plan->info->env);
       return MIN (1.0, rows / MAX (1.0, (plan->info)->cardinality));
     }
 
-  if (planner->orderby_limit_fraction < 1.0 && qo_plan_is_orderby_skip_candidate (plan))
+  if ((planner->orderby_limit_fraction < 1.0 || plan->info->env->limit_guessed)
+      && qo_plan_is_orderby_skip_candidate (plan))
     {
-      return planner->orderby_limit_fraction;
+      /* a guessed LIMIT also prices the scan when its share comes out whole: a smaller LIMIT would discount it */
+      qo_price_limit_guess (plan->info->env);
+      if (planner->orderby_limit_fraction < 1.0)
+	{
+	  return planner->orderby_limit_fraction;
+	}
     }
 
   if (planner->groupby_limit_groups > 0.0 && qo_plan_is_groupby_skip_candidate (plan))
@@ -6734,6 +6884,7 @@ qo_scan_limit_fraction (QO_PLAN * plan)
       rows_per_group = qo_groupby_skip_rows_per_group (plan, QO_ENV_PT_TREE (plan->info->env));
       if (rows_per_group < DBL_MAX)
 	{
+	  qo_price_limit_guess (plan->info->env);
 	  /* the rows of the key range read for the LIMIT groups: rows_per_group counts the rows of a group before
 	   * the filters, and a group is one of the LIMIT only when a row of it passes them */
 	  range_rows = MAX (1.0, plan->iscan_range_rows);
@@ -6793,6 +6944,7 @@ qo_groupby_limit_groups (QO_ENV * env)
     }
   if (DB_IS_NULL (&limit_val))
     {
+      env->limit_guessed = true;
       return GUESSED_BIND_LIMIT_CARD;
     }
 
@@ -7207,20 +7359,30 @@ qo_check_serial_block_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, 
     case PT_EXPR:
       switch (tree->info.expr.op)
 	{
-	case PT_NEXT_VALUE:
-	case PT_CURRENT_VALUE:
-	case PT_CURRENT_VALUE_BY_OID:
 	case PT_DEFINE_VARIABLE:
 	case PT_EVALUATE_VARIABLE:
 	  *found = true;
 	  break;
 	default:
+	  if (qo_expr_op_may_wait (tree->info.expr.op))
+	    {
+	      /* a serial and the statistics functions */
+	      *found = true;
+	    }
 	  break;
 	}
       break;
 
     case PT_DOT_:
       *found = true;
+      break;
+
+    case PT_FUNCTION:
+      if (tree->info.function.function_type == F_CLASS_OF)
+	{
+	  /* reads the object's heap page */
+	  *found = true;
+	}
       break;
 
     case PT_NAME:
@@ -7863,11 +8025,20 @@ qo_nljoin_cost (QO_PLAN * planp)
 	   * GROUP BY does not bound in rows */
 	  limit_val = planp->info->planner->groupby_limit_groups * rows_per_group;
 	  limit_rows = DBL_MAX;
+	  qo_price_limit_guess (planp->info->env);
 	}
       else
 	{
-	  limit_val = QO_PLAN_HAS_CONSTANT_LIMIT (planp)
-	    ? (double) db_get_bigint (&QO_ENV_LIMIT_VALUE (planp->info->env)) : GUESSED_BIND_LIMIT_CARD;
+	  if (QO_PLAN_HAS_CONSTANT_LIMIT (planp))
+	    {
+	      limit_val = (double) db_get_bigint (&QO_ENV_LIMIT_VALUE (planp->info->env));
+	    }
+	  else
+	    {
+	      limit_val = GUESSED_BIND_LIMIT_CARD;
+	      planp->info->env->limit_guessed = true;
+	      qo_price_limit_guess (planp->info->env);
+	    }
 	  limit_rows = limit_val;
 	}
 

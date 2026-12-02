@@ -1561,13 +1561,15 @@ $ LOADDB
 $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십시오.
 1426 이 백업과 로그 체인은 loaddb의 no-logging 인덱스 빌드 구간을 포함하여 그 지점을 넘어 재생할 수 없습니다. loaddb 이후에 받은 백업으로 복구하거나, 그 이전 시점까지만(-d) 복구하십시오. 데이터베이스 %1$s의 복구는 데이터베이스를 바꾸기 전에 멈췄습니다(barrier 레코드 LSA = %2$s).
 
-1427 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
+1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
 
-1428 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
+1428 클래스 %4$s 의 오브젝트 %1$d|%2$d|%3$d 가 손상된 out-of-row storage(OOS) 값을 참조합니다: %5$s.
 
-1429 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+1429 클래스 %7$s 의 OOS 파일 %5$d|%6$d 에 있는 head OOS OID %1$d|%2$d|%3$d 의 out-of-row storage(OOS) value chain(값 길이 %4$d)을 참조하는 레코드가 없습니다.
 
-1430 마지막 에러
+1430 어떤 레코드도 참조하지 않는 out-of-row storage(OOS) value chain 의 검사를 건너뛰었습니다: %1$s.
+
+1431 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -2086,7 +2088,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 343 SEMI/ANTI JOIN은 계층 질의(CONNECT BY)에서 사용할 수 없습니다.
 344 속성 '%1$s'의 타입이 클래스 %2$s와 %3$s에서 서로 다릅니다.
 345 Static SQL에서 UNION, INTERSECT, EXCEPT의 피연산자에는 SELECT INTO를 사용할 수 없습니다.
-346 %2$s의 %1$d번째 인자는 %3$s 매개변수에 넘기므로 바인드 변수(? 또는 :name)여야 합니다.
+346 %2$s의 %1$d번째 인자는 %3$s 매개변수로 전달되므로 바인드 변수(? 또는 :name)여야 합니다.
+347 %2$s의 %1$d번째 인자는 USING 절에서 IN 값으로 바인드되었지만 %3$s 매개변수로 전달됩니다.
 
 
 
