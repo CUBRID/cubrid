@@ -151,6 +151,8 @@ static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * o
 					    bool to_positions);
 static bool pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list,
 				     SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt);
+static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
+static void pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list);
 static PT_NODE *pt_fold_union_as_derived (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list,
 					  bool distinct);
 
@@ -19603,6 +19605,124 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
 }
 
 /*
+ * pt_set_operation_column_name - the name a column of a select list gives a column of the result
+ *
+ *  return : the name, as pt_get_attr_list_of_derived_table () tells it, or NULL when the column tells none
+ *  parser (in) : Parser context.
+ *  col (in) : a column of a select list
+ *  printed (out) : whether the name is the text of an expression, printed here; may be NULL
+ */
+static const char *
+pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed)
+{
+  PT_NODE *name_att;
+  PARSER_VARCHAR *text;
+  unsigned int save_custom;
+
+  if (printed != NULL)
+    {
+      *printed = false;
+    }
+
+  if (col->alias_print != NULL)
+    {
+      return col->alias_print;
+    }
+
+  name_att = PT_IS_CAST_OF_UNTYPED_NULL (col) ? col->info.expr.arg1 : col;
+  if (name_att->node_type == PT_NAME && name_att->info.name.original != NULL && name_att->info.name.original[0] != '\0')
+    {
+      return name_att->info.name.original;
+    }
+  else if (name_att->node_type == PT_VALUE && name_att->info.value.text != NULL && name_att->info.value.text[0] != '\0')
+    {
+      return name_att->info.value.text;
+    }
+  else if (name_att->node_type == PT_EXPR || name_att->node_type == PT_FUNCTION)
+    {
+      save_custom = parser->custom_print;
+      parser->custom_print |= PT_PRINT_NO_SPECIFIED_USER_NAME;
+      text = pt_print_bytes (parser, name_att);
+      parser->custom_print = save_custom;
+      if (text != NULL)
+	{
+	  if (printed != NULL)
+	    {
+	      *printed = true;
+	    }
+	  return (const char *) text->bytes;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_fold_union_name_columns - name the columns of the later operand a set operation folds to as the set operation
+ *				 named them
+ *
+ *  return : void
+ *  parser (in) : Parser context.
+ *  active (in/out) : the operand the set operation folds to, which is not its first one
+ *  select_list (in) : the select list naming the columns of the set operation (pt_set_operation_select_list ())
+ *
+ *  Note: a set operation takes the names of its columns from its first operand. What reads the names before the fold
+ *	  has them (the titles of a statement, a derived table, a CTE), but what reads them after it would take
+ *	  those of the operand left: a view (pt_check_create_view ()), or the titles of a statement whose first
+ *	  operand selects "*" (pt_get_titles ()). Only a column whose name differs takes an alias, so the text of a
+ *	  view over operands that name their columns alike stays as it is.
+ *	  An active node that is a set operation tells its names in the copy of the select list it keeps
+ *	  (pt_get_select_list ()) and, to a set operation above that folds later, in the first SELECT down its first
+ *	  operands (pt_set_operation_select_list ()): both are named, and the copies of the set operations between.
+ */
+static void
+pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list)
+{
+  PT_NODE *arg, *col, *name, *col_att;
+  const char *col_name, *name_name;
+  bool printed;
+
+  for (arg = active; arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type); arg = arg->info.query.q.union_.arg1)
+    {
+      col = pt_get_select_list (parser, arg);
+      if (col == select_list)
+	{
+	  /* a first operand folded into a value left no names but those of the active node */
+	  return;
+	}
+
+      for (name = select_list;
+	   col != NULL && name != NULL && !col->flag.is_hidden_column && !name->flag.is_hidden_column;
+	   col = col->next, name = name->next)
+	{
+	  name_name = pt_set_operation_column_name (parser, name, &printed);
+	  if (name_name == NULL)
+	    {
+	      continue;
+	    }
+
+	  /* an expression of the operand left is not printed only to compare its text */
+	  col_att = PT_IS_CAST_OF_UNTYPED_NULL (col) ? col->info.expr.arg1 : col;
+	  if (!printed && (col->alias_print != NULL || col_att->node_type == PT_NAME || col_att->node_type == PT_VALUE))
+	    {
+	      col_name = pt_set_operation_column_name (parser, col, NULL);
+	      if (col_name != NULL && strcmp (col_name, name_name) == 0)
+		{
+		  continue;
+		}
+	    }
+
+	  col->alias_print = name_name;
+	}
+
+      if (arg->node_type == PT_SELECT)
+	{
+	  break;
+	}
+    }
+}
+
+/*
  * pt_fold_union_as_derived - fold a set operation into a SELECT from a derived table of the operand it folds to
  *
  *  return : the SELECT that takes the place of the set operation, or NULL on error
@@ -19619,9 +19739,8 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
 static PT_NODE *
 pt_fold_union_as_derived (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list, bool distinct)
 {
-  PT_NODE *derived, *col, *name, *name_att;
-  PARSER_VARCHAR *printed;
-  unsigned int save_custom;
+  PT_NODE *derived, *col, *name;
+  const char *col_name;
 
   derived = mq_rewrite_query_as_derived (parser, active);
   if (derived == NULL)
@@ -19633,33 +19752,10 @@ pt_fold_union_as_derived (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * s
   for (col = derived->info.query.q.select.list, name = select_list; col != NULL && name != NULL;
        col = col->next, name = name->next)
     {
-      if (name->alias_print != NULL)
+      col_name = pt_set_operation_column_name (parser, name, NULL);
+      if (col_name != NULL)
 	{
-	  col->alias_print = name->alias_print;
-	  continue;
-	}
-
-      name_att = PT_IS_CAST_OF_UNTYPED_NULL (name) ? name->info.expr.arg1 : name;
-      if (name_att->node_type == PT_NAME && name_att->info.name.original != NULL
-	  && name_att->info.name.original[0] != '\0')
-	{
-	  col->alias_print = name_att->info.name.original;
-	}
-      else if (name_att->node_type == PT_VALUE && name_att->info.value.text != NULL
-	       && name_att->info.value.text[0] != '\0')
-	{
-	  col->alias_print = name_att->info.value.text;
-	}
-      else if (name_att->node_type == PT_EXPR || name_att->node_type == PT_FUNCTION)
-	{
-	  save_custom = parser->custom_print;
-	  parser->custom_print |= PT_PRINT_NO_SPECIFIED_USER_NAME;
-	  printed = pt_print_bytes (parser, name_att);
-	  parser->custom_print = save_custom;
-	  if (printed != NULL)
-	    {
-	      col->alias_print = (const char *) printed->bytes;
-	    }
+	  col->alias_print = col_name;
 	}
     }
 
@@ -19886,7 +19982,11 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 	}
       else
 	{
-	  /* just use active node */
+	  /* just use active node, under the names of the first operand when it is a later one */
+	  if (fold_as == STATEMENT_SET_FOLD_AS_ARG2 && PT_IS_QUERY_NODE_TYPE (active->node_type))
+	    {
+	      pt_fold_union_name_columns (parser, active, select_list);
+	    }
 	  new_node = active;
 	}
 
