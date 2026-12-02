@@ -297,6 +297,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->nl_sq_batch = NULL;
   xasl->rtf_list = NULL;
   xasl->px_exchange = NULL;
+  xasl->precomp_parent = NULL;
   xasl->executed_parallelism = 0;
 
   /* initialize the query in progress flag to FALSE.  Note that this flag is not packed/unpacked.  It is strictly a
@@ -2447,6 +2448,22 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
     {
       xasl->precomp_owner_regu = stx_restore_regu_variable (thread_p, &xasl_unpack_info->packed_xasl[offset]);
       if (xasl->precomp_owner_regu == NULL)
+	{
+	  goto error;
+	}
+    }
+
+  /* enclosing query block sharing precomputed aptr subqueries (offset 0 = none);
+   * visited-ptr dedup resolves the back-pointer to the already-allocated parent XASL_NODE. */
+  ptr = or_unpack_int (ptr, &offset);
+  if (offset == 0)
+    {
+      xasl->precomp_parent = NULL;
+    }
+  else
+    {
+      xasl->precomp_parent = stx_restore_xasl_node (thread_p, &xasl_unpack_info->packed_xasl[offset]);
+      if (xasl->precomp_parent == NULL)
 	{
 	  goto error;
 	}

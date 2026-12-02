@@ -28,6 +28,7 @@
 #include "xasl.h"
 
 #include <map>
+#include <vector>
 
 struct xasl_node;
 
@@ -66,11 +67,22 @@ namespace parallel_scan
       int open_inner_scan (THREAD_ENTRY *thread_p, xasl_node *clone_root, xasl_node *xptr, val_descr *vd,
 			   QUERY_ID query_id);
 
+      struct injected_precomp
+      {
+	xasl_node *subq;
+	bool had_sq_cache;
+      };
+
       /* precomputed scalar values, keyed by subquery xasl header.id; never operator[] (default-inserts NULL on miss) -- find/at/emplace only. */
       const DB_VALUE *find_precomp_val (XASL_NODE_ID subquery_id) const;
       void capture_precomp_vals (xasl_node *head);
       /* the leader's list of an uncorrelated table subquery it ran before the scan; workers only read it */
       QFILE_LIST_ID *find_precomp_list (XASL_NODE_ID subquery_id) const;
+      /* inject captured precomputed scalar values and table subquery lists into a worker's cloned block (and any
+       * enclosing parent blocks linked via precomp_parent) */
+      int inject_precomp_into_clone (xasl_node *clone_block, std::vector<injected_precomp> &out_injected) const;
+      /* restore injected operands and reset subquery status before clone teardown / retirement */
+      static void restore_precomp_in_clone (std::vector<injected_precomp> &injected);
 
     private:
       std::mutex m_mutex;

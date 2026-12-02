@@ -117,6 +117,7 @@ namespace parallel_scan
 				 * that call's frame, valid only inside its page batch block -- emit_row_body () is reached from
 				 * the expr_chunk_push () of that block alone, never from a rows node consumed elsewhere */
       pre_execution_info *m_pre_execution_info;
+      std::vector<pre_execution_info::injected_precomp> m_injected_precomps;
       bool m_is_fixed;
       bool m_is_grouped;
       bool m_is_cached_scan;	/* from manager, propagated to scan_open_heap_scan */

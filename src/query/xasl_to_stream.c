@@ -3154,6 +3154,15 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
     }
   ptr = or_pack_int (ptr, offset);
 
+  /* enclosing query block sharing precomputed aptr subqueries (NULL -> offset 0);
+   * visited-ptr dedup returns the parent's stream offset without recursion. */
+  offset = xts_save_xasl_node (xasl->precomp_parent);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
   ptr = or_pack_int (ptr, xasl->option);
 
   /* the node's single heap scan, whose data filter the list's program may read (qexec_set_expr_share_spec ()) */
@@ -6635,6 +6644,7 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
   size += xts_sizeof_orderbynum_bounds (xasl->ordbynum_pred);
 
   size += PTR_SIZE;		/* precomp_owner_regu offset */
+  size += PTR_SIZE;		/* precomp_parent offset */
 
   size += OR_INT_SIZE;		/* number of access specs in spec_list */
   for (access_spec = xasl->spec_list; access_spec; access_spec = access_spec->next)

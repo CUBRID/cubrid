@@ -6854,70 +6854,6 @@ struct hjoin_p2_px_ctx
   }
 };
 
-static int
-hjoin_worker_inject_precomp (XASL_NODE * clone_root, const parallel_scan::pre_execution_info & pre_exec_info)
-{
-  for (XASL_NODE * xptr = clone_root; xptr != nullptr; xptr = xptr->scan_ptr)
-    {
-      for (XASL_NODE * clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	{
-	  REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	  if (regu == nullptr)
-	    {
-	      continue;
-	    }
-	  if (!clone_subq->is_single_tuple)
-	    {
-	      QFILE_LIST_ID *leader_list = pre_exec_info.find_precomp_list (clone_subq->header.id);
-	      if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
-		{
-		  assert (false);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-		  return ER_QPROC_INVALID_XASLNODE;
-		}
-	      regu->value.srlist_id->list_id = leader_list;
-	      clone_subq->status = XASL_SUCCESS;
-	      continue;
-	    }
-	  const DB_VALUE *map_val = pre_exec_info.find_precomp_val (clone_subq->header.id);
-	  if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-	      || clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
-	    {
-	      assert (false);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-	      return ER_QPROC_INVALID_XASLNODE;
-	    }
-	  DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	  if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
-	    {
-	      pr_clear_value (regu->value.dbvalptr);
-	    }
-	  pr_clone_value (map_val, slot);
-	  regu->value.dbvalptr = slot;
-	  REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
-	  clone_subq->status = XASL_SUCCESS;
-	  XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
-	}
-    }
-  return NO_ERROR;
-}
-
-static void
-hjoin_worker_restore_precomp_lists (XASL_NODE * clone_root)
-{
-  for (XASL_NODE * xptr = clone_root; xptr != nullptr; xptr = xptr->scan_ptr)
-    {
-      for (XASL_NODE * clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	{
-	  REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	  if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
-	    {
-	      regu->value.srlist_id->list_id = clone_subq->list_id;
-	    }
-	}
-    }
-}
-
 class hjoin_p2_worker_task : public cubthread::entry_task
 {
 public:
@@ -7077,7 +7013,7 @@ private:
 	return err_code;
       }
 
-    err_code = hjoin_worker_inject_precomp (m_xasl, m_ctx->pre_exec_info);
+    err_code = m_ctx->pre_exec_info.inject_precomp_into_clone (m_xasl, m_injected_precomps);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -7875,9 +7811,9 @@ private:
 	m_xasl_state = nullptr;
       }
 
+    parallel_scan::pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
     if (m_xasl != nullptr)
       {
-	hjoin_worker_restore_precomp_lists (m_xasl);
 	if (!m_ctx->uses_xasl_clone)
 	  {
 	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
@@ -7939,6 +7875,7 @@ private:
   UINT64 m_local_probe_rows;
   UINT64 m_local_matched_rows;
   HJOIN_TRACE_WORK m_own;
+  std::vector<parallel_scan::pre_execution_info::injected_precomp> m_injected_precomps;
 };
 
 static int
@@ -9795,7 +9732,7 @@ private:
 	return err_code;
       }
 
-    err_code = hjoin_worker_inject_precomp (m_xasl, m_exch->pre_exec_info);
+    err_code = m_exch->pre_exec_info.inject_precomp_into_clone (m_xasl, m_injected_precomps);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -10050,9 +9987,9 @@ private:
 	m_xasl_state = nullptr;
       }
 
+    parallel_scan::pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
     if (m_xasl != nullptr)
       {
-	hjoin_worker_restore_precomp_lists (m_xasl);
 	if (!m_exch->uses_xasl_clone)
 	  {
 	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
@@ -10099,6 +10036,7 @@ private:
   UINTPTR *m_scan_func_ptr;
   HJOIN_UPSTREAM_TUPLE m_w_upstream;
   bool m_handlers_initialized;
+  std::vector<parallel_scan::pre_execution_info::injected_precomp> m_injected_precomps;
 };
 
 static int

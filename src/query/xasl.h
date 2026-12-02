@@ -1399,6 +1399,9 @@ struct xasl_node
   /* predicate-operand regu owning this uncorrelated scalar subquery (NULL otherwise);
    * gates the precompute/inject/checker-relax path. */
   REGU_VARIABLE *precomp_owner_regu;
+  /* enclosing query block whose aptr_list holds precomputed subqueries shared with this split subplan
+   * (e.g. HASHBUILD_PROC, MERGELIST_PROC input, derived table), set at compile time and serialized. */
+  struct xasl_node *precomp_parent;
 
   QUERY_OPTIONS option;		/* UNIQUE option */
   OUTPTR_LIST *outptr_list;	/* output pointer list */

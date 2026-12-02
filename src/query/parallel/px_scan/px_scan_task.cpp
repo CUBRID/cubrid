@@ -119,63 +119,12 @@ namespace parallel_scan
 	return err_code;
       }
 
-    /* inject precomputed scalar values into the clone so predicate eval reads them instead of re-executing per worker; precomp_owner_regu aliases the clone's predicate operand (serialization preserves source-pointer aliasing); aptr_list only (correlated dptr_list never injected); one back-pointer serves all operands (same single_tuple->valp->val slot) via slot write + status=XASL_SUCCESS. */
-    for (xasl_node *cnode = m_xasl; cnode != nullptr; cnode = cnode->scan_ptr)
+    /* inject precomputed scalar values and table subquery lists into this block and any enclosing parent block
+     * linked via precomp_parent. */
+    err_code = m_pre_execution_info->inject_precomp_into_clone (m_xasl, m_injected_precomps);
+    if (err_code != NO_ERROR)
       {
-	for (xasl_node *clone_subq = cnode->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	  {
-	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	    if (regu == nullptr)
-	      {
-		continue;
-	      }
-	    if (!clone_subq->is_single_tuple)
-	      {
-		/* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker only
-		 * reads the leader's list; finalize () points the operand back at the clone's own list (CBRD-28426) */
-		QFILE_LIST_ID *leader_list = m_pre_execution_info->find_precomp_list (clone_subq->header.id);
-		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
-		  {
-		    assert (false);
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-		    return ER_QPROC_INVALID_XASLNODE;
-		  }
-		regu->value.srlist_id->list_id = leader_list;
-		clone_subq->status = XASL_SUCCESS;
-		continue;
-	      }
-	    const DB_VALUE *map_val = m_pre_execution_info->find_precomp_val (clone_subq->header.id);
-	    /* the leader ran the subquery before the scan, so its value is here; a worker never runs it again: its scan
-	     * keeps its page on that ground (qexec_block_waits_per_row ()). The back-pointer must still resolve to this
-	     * subquery after unpack and clone; otherwise the slot rewrite below would clobber an unrelated operand */
-	    if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-		|| clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
-	      {
-		assert (false);
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
-		return ER_QPROC_INVALID_XASLNODE;
-	      }
-	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	    /* release clone's stale operand value, unless it already aliases the target slot. */
-	    if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
-	      {
-		pr_clear_value (regu->value.dbvalptr);
-	      }
-	    /* copy precomputed value into the single_tuple slot. */
-	    pr_clone_value (map_val, slot);
-	    /* alias the predicate operand to that slot -- no second copy. */
-	    regu->value.dbvalptr = slot;
-	    /* regu operand now aliases single_tuple->valp->val (one DB_VALUE). On clone teardown the
-	       single_tuple clear loop (qexec_clear_xasl_head) always clears that slot, and the
-	       TYPE_CONSTANT regu cleanup may pr_clear_value the same pointer again; pr_clear_value is
-	       idempotent (DB_IS_NULL guard makes the second call a no-op), so there is no double free
-	       regardless of this flag. Normalize the marker to unset for consistency across clone kinds. */
-	    REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
-	    /* mark executed so EXECUTE_REGU_VARIABLE_XASL's status guard skips re-execution. */
-	    clone_subq->status = XASL_SUCCESS;
-	    /* force non-cache fetch branch so the worker uses the redirected dbvalptr. */
-	    XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
-	  }
+	return err_code;
       }
 
     if constexpr (ST != SCAN_TYPE::LIST)
@@ -539,19 +488,8 @@ namespace parallel_scan
 	  }
       }
 
-    /* the table subquery operands initialize () pointed at the leader's lists: back to the clone's own list before
-     * the clone is cleared and retired to the pool, where a leader may pick it up */
-    for (xptr = m_xasl; xptr != NULL; xptr = xptr->scan_ptr)
-      {
-	for (xasl_node *clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	  {
-	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	    if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
-	      {
-		regu->value.srlist_id->list_id = clone_subq->list_id;
-	      }
-	  }
-      }
+    /* restore injected table-subquery lists and reset injected subquery state before clone clear/retire */
+    pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
 
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
     if (!m_uses_xasl_clone)

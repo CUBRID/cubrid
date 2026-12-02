@@ -322,39 +322,169 @@ namespace parallel_scan
       }
   }
 
-  /* snapshot each uncorrelated scalar subquery (precomp_owner_regu set) in aptr lists across the scan_ptr chain, keyed by header.id; main thread, before workers; idempotent (emplace skips existing). */
+  /* snapshot each executed uncorrelated subquery (precomp_owner_regu set, status == XASL_SUCCESS) in aptr lists of
+   * head and any enclosing block linked via precomp_parent (compile-time link for split subplans such as
+   * HASHBUILD_PROC or MERGELIST_PROC inputs); main thread, before workers; idempotent. */
   void pre_execution_info::capture_precomp_vals (xasl_node *head)
   {
-    for (xasl_node *xptr = head; xptr != NULL; xptr = xptr->scan_ptr)
+    for (xasl_node *blk = head; blk != NULL; blk = blk->precomp_parent)
       {
-	for (xasl_node *subq = xptr->aptr_list; subq != NULL; subq = subq->next)
+	for (xasl_node *xptr = blk; xptr != NULL; xptr = xptr->scan_ptr)
 	  {
-	    if (subq->precomp_owner_regu == NULL)
+	    for (xasl_node *subq = xptr->aptr_list; subq != NULL; subq = subq->next)
 	      {
-		continue;
-	      }
-	    if (!subq->is_single_tuple)
-	      {
-		if (subq->status == XASL_SUCCESS && subq->list_id != NULL)
+		if (subq->precomp_owner_regu == NULL || subq->status != XASL_SUCCESS)
 		  {
-		    m_precomp_lists.emplace (subq->header.id, subq->list_id);
+		    continue;
 		  }
-		continue;
+		if (!subq->is_single_tuple)
+		  {
+		    if (subq->list_id != NULL)
+		      {
+			m_precomp_lists.emplace (subq->header.id, subq->list_id);
+		      }
+		    continue;
+		  }
+		if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
+		    || subq->single_tuple->valp->val == NULL)
+		  {
+		    continue;
+		  }
+		if (m_precomp_vals.find (subq->header.id) == m_precomp_vals.end ())
+		  {
+		    DB_VALUE v;
+		    pr_clone_value (subq->single_tuple->valp->val, &v);
+		    m_precomp_vals.emplace (subq->header.id, v);
+		  }
 	      }
-	    if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
-		|| subq->single_tuple->valp->val == NULL)
-	      {
-		continue;
-	      }
-	    if (m_precomp_vals.find (subq->header.id) != m_precomp_vals.end ())
-	      {
-		continue;
-	      }
-	    DB_VALUE v;
-	    pr_clone_value (subq->single_tuple->valp->val, &v);
-	    m_precomp_vals.emplace (subq->header.id, v);
 	  }
       }
+  }
+
+  int pre_execution_info::inject_precomp_into_clone (xasl_node *clone_block,
+      std::vector<injected_precomp> &out_injected) const
+  {
+    for (xasl_node *blk = clone_block; blk != nullptr; blk = blk->precomp_parent)
+      {
+	const bool own_block = (blk == clone_block);
+	for (xasl_node *cnode = blk; cnode != nullptr; cnode = cnode->scan_ptr)
+	  {
+	    for (xasl_node *clone_subq = cnode->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
+	      {
+		REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+		if (regu == nullptr || clone_subq->status == XASL_SUCCESS)
+		  {
+		    continue;
+		  }
+		if (!clone_subq->is_single_tuple)
+		  {
+		    QFILE_LIST_ID *leader_list = find_precomp_list (clone_subq->header.id);
+		    if (leader_list == nullptr)
+		      {
+			if (!own_block)
+			  {
+			    continue;
+			  }
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+			return ER_QPROC_INVALID_XASLNODE;
+		      }
+		    if (regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		      {
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+			return ER_QPROC_INVALID_XASLNODE;
+		      }
+		    try
+		      {
+			out_injected.push_back ({ clone_subq, false });
+		      }
+		    catch (const std::bad_alloc &)
+		      {
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (injected_precomp));
+			return ER_OUT_OF_VIRTUAL_MEMORY;
+		      }
+		    regu->value.srlist_id->list_id = leader_list;
+		    clone_subq->status = XASL_SUCCESS;
+		    continue;
+		  }
+
+		const DB_VALUE *map_val = find_precomp_val (clone_subq->header.id);
+		if (map_val == nullptr)
+		  {
+		    if (!own_block)
+		      {
+			continue;
+		      }
+		    assert (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		    return ER_QPROC_INVALID_XASLNODE;
+		  }
+		if (clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
+		    || clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
+		  {
+		    assert (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		    return ER_QPROC_INVALID_XASLNODE;
+		  }
+		const bool had_sq_cache = XASL_IS_FLAGED (clone_subq, XASL_USES_SQ_CACHE) != 0;
+		try
+		  {
+		    out_injected.push_back ({ clone_subq, had_sq_cache });
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (injected_precomp));
+		    return ER_OUT_OF_VIRTUAL_MEMORY;
+		  }
+		DB_VALUE *slot = clone_subq->single_tuple->valp->val;
+		if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
+		  {
+		    pr_clear_value (regu->value.dbvalptr);
+		  }
+		pr_clone_value (map_val, slot);
+		regu->value.dbvalptr = slot;
+		REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
+		clone_subq->status = XASL_SUCCESS;
+		XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
+	      }
+	  }
+      }
+    return NO_ERROR;
+  }
+
+  void pre_execution_info::restore_precomp_in_clone (std::vector<injected_precomp> &injected)
+  {
+    for (const injected_precomp &entry : injected)
+      {
+	xasl_node *clone_subq = entry.subq;
+	if (clone_subq == nullptr)
+	  {
+	    continue;
+	  }
+	REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+	if (!clone_subq->is_single_tuple)
+	  {
+	    if (regu != nullptr && regu->type == TYPE_LIST_ID)
+	      {
+		regu->value.srlist_id->list_id = clone_subq->list_id;
+	      }
+	  }
+	else
+	  {
+	    if (clone_subq->single_tuple != nullptr && clone_subq->single_tuple->valp != nullptr
+		&& clone_subq->single_tuple->valp->val != nullptr)
+	      {
+		pr_clear_value (clone_subq->single_tuple->valp->val);
+	      }
+	    if (entry.had_sq_cache)
+	      {
+		XASL_SET_FLAG (clone_subq, XASL_USES_SQ_CACHE);
+	      }
+	  }
+	clone_subq->status = XASL_INITIALIZED;
+      }
+    injected.clear ();
   }
 
   const DB_VALUE *pre_execution_info::find_precomp_val (XASL_NODE_ID subquery_id) const

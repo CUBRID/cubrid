@@ -3931,6 +3931,31 @@ qo_apply_parallel_index_scan_threshold (QO_PLAN * plan)
  *	grunge, such as setting up the code for the select list
  *	expressions, etc.
  */
+/*
+ * qo_set_precomp_parent () - link split-out non-regu child blocks (HASHBUILD_PROC, MERGELIST_PROC inputs,
+ *                            SORT/FOLLOW temp files, derived tables) to their enclosing query block so parallel
+ *                            workers inherit precomputed subqueries owned by the parent block's aptr_list.
+ */
+static void
+qo_set_precomp_parent (XASL_NODE * block, XASL_NODE * parent)
+{
+  for (XASL_NODE * node = block; node != NULL; node = node->scan_ptr)
+    {
+      for (XASL_NODE * aptr = node->aptr_list; aptr != NULL; aptr = aptr->next)
+	{
+	  if (XASL_IS_FLAGED (aptr, XASL_LINK_TO_REGU_VARIABLE) || aptr->type == CTE_PROC)
+	    {
+	      continue;
+	    }
+	  if (aptr->precomp_parent == NULL)
+	    {
+	      aptr->precomp_parent = parent;
+	      qo_set_precomp_parent (aptr, aptr);
+	    }
+	}
+    }
+}
+
 xasl_node *
 qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
 {
@@ -3968,6 +3993,10 @@ qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
       (void) pt_set_dptr (env->parser, env->pt_tree->info.query.q.select.list, lastxasl, MATCH_ALL);
 
       xasl = preserve_info (env, plan, xasl);
+      if (xasl != NULL)
+	{
+	  qo_set_precomp_parent (xasl, xasl);
+	}
     }
   else
     {
