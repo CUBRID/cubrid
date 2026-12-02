@@ -1233,15 +1233,16 @@ heap_is_big_length (int length)
  *   return: true/false
  *   context(in): operation context
  *
- * Note: Only a system-class record, or one of a heap without a class (TDE keys), may be REC_BIGONE. A user-class row
- *       is laid out by heap_attrinfo_transform_to_disk_internal, which rejects one that would need REC_BIGONE
- *       (CBRD-27259). The heap layer itself does not check, so this catches a writer that skips that layout
- *       (CBRD-27924). A delete is not checked: a record stored before the rule may grow into REC_BIGONE.
+ * Note: Only a class object, or a record of a heap without a class (TDE keys), may be REC_BIGONE. A row of any other
+ *       class puts a variable column that does not fit in OOS (CBRD-28567), and
+ *       heap_attrinfo_transform_to_disk_internal rejects one that would still need REC_BIGONE (CBRD-27259). The heap
+ *       layer itself does not check, so this catches a writer that skips that layout (CBRD-27924). A delete is not
+ *       checked: a record stored before the rule may grow into REC_BIGONE.
  */
 static bool
 heap_may_write_bigone (const HEAP_OPERATION_CONTEXT * context)
 {
-  return OID_ISNULL (&context->class_oid) || oid_is_system_class (&context->class_oid);
+  return OID_ISNULL (&context->class_oid) || OID_IS_ROOTOID (&context->class_oid);
 }
 #endif /* !NDEBUG */
 
