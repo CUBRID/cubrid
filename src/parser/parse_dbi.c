@@ -299,6 +299,20 @@ pt_add_type_to_set (PARSER_CONTEXT * parser, const PT_NODE * typs, PT_NODE ** se
 
 		      found = true;
 		    }
+		  else if (typ == PT_TYPE_VARCHAR || typ == PT_TYPE_VARBIT)
+		    {
+		      /* one entry stands for every element of the type: keep the longest length, a length that is not
+		       * fixed (TP_FLOATING_PRECISION_VALUE) the longest. The set's element domain is made from it
+		       * (pt_coerce_range_expr_arguments ()), and the length of the first element fails to coerce a longer
+		       * one (CBRD-28566) */
+		      if (typs->data_type != NULL && s->info.data_type.precision != TP_FLOATING_PRECISION_VALUE
+			  && (typs->data_type->info.data_type.precision == TP_FLOATING_PRECISION_VALUE
+			      || s->info.data_type.precision < typs->data_type->info.data_type.precision))
+			{
+			  s->info.data_type.precision = typs->data_type->info.data_type.precision;
+			}
+		      found = true;
+		    }
 		  else if (typ == PT_TYPE_NUMERIC)
 		    {
 		      if (s->info.data_type.precision < typs->data_type->info.data_type.precision
