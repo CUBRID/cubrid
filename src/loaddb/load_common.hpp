@@ -95,8 +95,6 @@ namespace cubload
   using batch_handler = std::function<int64_t (const batch &)>;
   using class_handler = std::function<int64_t (const batch &, bool &)>;
 
-  /* [리뷰] 사이드카를 한 번 훑어 만드는 색인 항목. 본문은 읽지 않고 위치만 둔다.
-   * 수 GB 값이어도 색인 비용은 엔트리 수에 비례한다. */
   struct internal_lob_sidecar_entry
   {
     char type = '\0';

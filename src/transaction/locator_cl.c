@@ -7160,8 +7160,6 @@ locator_repl::locator_repl_mflush (LOCATOR_MFLUSH_CACHE * mflush)
 	{
 	  /* A non-null pageid temporarily carries the typed OOS attribute id across this private copy area.
 	   * NULL_ATTRID keeps the exact legacy layout for pre-upgrade records. */
-	  /* [리뷰] 쓰지 않는 oid.pageid 칸에 attrid를 실어 보낸다(서버 해석은 커밋 28).
-	   * NULL_ATTRID면 옛 레이아웃 그대로라 업그레이드 전 레코드와 호환된다. */
 	  if (repl_obj->oos_attrid != NULL_ATTRID)
 	    {
 	      mflush->obj->oid.pageid = repl_obj->oos_attrid;

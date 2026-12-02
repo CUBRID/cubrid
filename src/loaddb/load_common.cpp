@@ -964,9 +964,6 @@ namespace cubload
   load_internal_lob_sidecar (const std::string &object_file_name, internal_lob_sidecar_map &sidecar,
 			     bool &sidecar_available)
   {
-    /* [리뷰] 사이드카가 없으면 NO_ERROR·available=false. 참조 유무 검사는 커밋 31·32.
-     * 엔트리 파싱 실패는 ER_FAILED를 돌려준다(er_set은 -1405).
-     * 반환값으로 분기하는 호출자는 -1405를 못 본다. */
     std::string path;
     std::ifstream sidecar_file;
     std::string line;
@@ -1028,8 +1025,6 @@ namespace cubload
       }
 
     /* only a stored LOB value is read with the unload-time charset; an unload without one loads anywhere */
-    /* [리뷰] LOB 값이 하나라도 있을 때만 charset 불일치(-1403)로 거부한다.
-     * 콜레이션은 비교하지 않는다. 값 없는 사이드카는 어디든 적재된다. */
     if (!sidecar.empty () && db_charset != NULL && file_charset != db_charset)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH, 2, file_charset.c_str (),
@@ -1144,9 +1139,6 @@ namespace cubload
   internal_lob_sidecar_read_blocks (const internal_lob_sidecar_entry &entry, DB_BIGINT byte_offset, char *buf,
 				    int read_size)
   {
-    /* [리뷰] 역순 64KiB 조각 읽기용 임의 접근: 블록 색인 upper_bound + 블록 1개 캐시.
-     * 조각이 블록 경계를 걸치면 두 블록을 번갈아 풀 수 있다(성능 문제뿐).
-     * thread_local 캐시는 워커 스레드가 사는 동안 파일을 열어 둔다. */
     static thread_local internal_lob_sidecar_block_index index;
 
     bool opened = false;
@@ -1320,9 +1312,6 @@ namespace cubload
   internal_lob_make_ref_from_sidecar_entry (class_id clsid, batch_id id, const internal_lob_sidecar_entry &entry,
       std::string &ref)
   {
-    /* [리뷰] CS 전용. 64KiB 조각을 끝에서부터 [offset][payload]로 보내 역순 writer에 맞춘다.
-     * 결과는 배치 슬롯 참조 ^L'T|slot'. 이 커밋엔 호출자가 없다(커밋 31).
-     * SA는 assert(false): 4GB 값은 리터럴로 못 만드니 새 호출자도 스트리밍. */
 #if defined (CS_MODE)
     const int frame_payload_size = 64 * 1024;
     OR_ALIGNED_BUF (INTERNAL_LOB_LOAD_STREAM_FRAME_HEADER_SIZE + 64 * 1024) a_frame;
@@ -2116,8 +2105,6 @@ cleanup:
 	// a row that does not fit closes the current batch first: its Internal LOB values below must reach the
 	// worker of the batch the row actually joins
 	size_over = (one_row_buffer.size() + batch_buffer.size()) >= LOADDB_BUFFER_SIZE_LIMIT;
-	/* [리뷰] 행은 batch_id+1 배치에 들어간다. 현재 배치를 먼저 닫고 참조를 보내야
-	 * 값이 행이 실제 들어갈 배치의 워커로 간다. */
 	if (size_over)
 	  {
 	    if (size_bk < batch_buffer.size())

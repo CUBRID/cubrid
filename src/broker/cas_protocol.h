@@ -290,8 +290,6 @@ extern "C"
  * reference to stored content (read with CAS_FC_STREAM_READ_*) or the content itself; the column type alone
  * cannot distinguish them, because a scalar function result (CHAR_TO_CLOB('x')) is a LOB value with no storage
  * behind it. */
-/* [리뷰] 참조는 [REF][INT64 바이트 길이][로케이터], 내용은 [INLINE][바이트]로 보낸다.
- * 드라이버는 연결 버전이 아니라 이 바이트로 판단한다. 드라이버와 서버는 함께 올린다. */
 #define INTERNAL_LOB_WIRE_INLINE ((char) 0)
 #define INTERNAL_LOB_WIRE_REF    ((char) 1)
 

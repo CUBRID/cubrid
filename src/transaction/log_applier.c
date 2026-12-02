@@ -3434,9 +3434,6 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
 	  if (area_end - ptr >= 2 * OR_INT_SIZE)
 	    {
 	      metadata_ptr = area_end - 2 * OR_INT_SIZE;
-	      /* [리뷰] 새 레코드는 정렬 여유를 잘라 키 뒤에 트레일러 8바이트만 남는다.
-	       * 옛 정렬 여유가 우연히 magic과 같을 여지는 남는 바이트 4 미만일 때뿐이다.
-	       * 이 경계 조건을 검토할 것. */
 	      if (metadata_ptr - ptr < OR_INT_SIZE)
 		{
 		  (void) or_unpack_int (metadata_ptr, &metadata_magic);
@@ -6728,9 +6725,6 @@ end:
       /* An ordinary OOS record must be forced with the heap record that refers to it (the server fills the
        * placeholder with the OID the same call produced). An internal LOB chunk must not hold the flush back:
        * the chain has any length, the slave rebuilds it across calls, and holding it would keep it in memory. */
-      /* [리뷰] 200청크를 넘는 체인은 중간에 flush되어 다음 호출로 이어진다.
-       * 트랜잭션별 LA_APPLY 목록이라 다른 트랜잭션 항목이 끼지 않는다.
-       * 호출 사이의 체인 연결은 tdes의 oos_repl_lob_chains가 맡는다. */
       la_Info.pending_oos_flush = (item->item_type != RVREPL_INTERNAL_LOB_INSERT);
     }
 

@@ -888,9 +888,6 @@ namespace cubload
   session::internal_lob_consume_slot (cubthread::entry &thread_ref, INT64 slot, const OID *class_oid,
 				      DB_TYPE expected_type, internal_lob_locator &locator)
   {
-    /* [리뷰] 슬롯은 행 하나만 가져간다(중복 거부). 안 가져간 슬롯은 배치 끝에 삭제.
-     * restore로 청크 OID·LSA를 행 삽입 시점에 다시 발행해 슬레이브가 짝을 본다.
-     * 커밋 28의 삽입 발행 규칙과 합친 로그 순서(청크, 행)는 HA로 확인. */
     internal_lob_load_slot_table *table = internal_lob_find_slot_table (thread_ref.tran_index);
     int error;
 
@@ -1006,9 +1003,6 @@ namespace cubload
   session::internal_lob_stream_open (cubthread::entry &thread_ref, class_id clsid, batch_id id, DB_TYPE type,
 				     DB_BIGINT data_length, DB_BIGINT logical_length, stream_session *&stream_out)
   {
-    /* [리뷰] 첫 값에서 배치 워커를 선기동한다. 링 소비자가 텍스트보다 먼저 떠야 한다.
-     * 세션당 선기동 링은 하나. 그 배치 텍스트 전에 온 다른 배치 값은 거부.
-     * 슬롯 번호는 배치마다 1부터, 클라이언트 전송 순서와 같다. */
     std::shared_ptr<internal_lob_load_ring> ring;
     INT64 slot;
     int error;

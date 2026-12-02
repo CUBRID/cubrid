@@ -215,9 +215,7 @@ static bool parser_si_tran_id = false;
 
 /* check the condition that the statment is not able to be prepared */
 static bool parser_cannot_prepare = false;
-/* [리뷰] prepare를 막는 이유를 FROM_FILE 류와 그 밖(CALL 등)으로 나눠 센다.
- * FROM_FILE 류만 있으면 문장 플래그 cannot_prepare_only_internal_lob_file이 1이 된다.
- * 16번 커밋이 그 플래그를 보고 직접 소스 DML만 prepare를 허용한다. */
+/* a statement blocked only by LOB FROM_FILE sources may still prepare as a direct-source DML */
 static bool parser_has_internal_lob_file_prepare_blocker = false;
 static bool parser_has_other_prepare_blocker = false;
 

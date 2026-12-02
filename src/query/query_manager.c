@@ -1325,9 +1325,6 @@ exit_on_error:
 static int
 qmgr_check_client_internal_lob_values (THREAD_ENTRY * thread_p, int dbval_count, const DB_VALUE * dbvals)
 {
-  /* [리뷰] 클라이언트 파라미터에는 파일 소스·pending·adopted 로케이터가 올 수 없다(서버 내부 전용).
-   * 로케이터면 클래스 IS 락을 먼저 잡아 뒤의 체인 복사·읽기가 락 없이 돌지 않게 한다.
-   * SERVER_MODE 전용이라 SA 모드 실행 경로에는 이 검사가 없다. */
   INTERNAL_LOB_LOCATOR locator;
   int marker;
   int error;

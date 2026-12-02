@@ -883,8 +883,6 @@ namespace func_type
   bool
   Node::check_lob_args ()
   {
-    /* [리뷰] 시그니처가 BFILE/CFILE 인자를 비LOB 타입으로 cast하려 하면 거부한다. apply_signature 전에 돈다.
-     * m_args_resolve 길이까지만 본다. 가변 인자 함수의 초과 인자는 검사 범위 밖이다. */
     size_t arg_pos = 0;
     for (parser_node *arg = m_node->info.function.arg_list; arg != NULL; arg = arg->next, ++arg_pos)
       {

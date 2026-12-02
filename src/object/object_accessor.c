@@ -682,9 +682,6 @@ obj_assign_value (MOP op, SM_ATTRIBUTE * att, char *mem, DB_VALUE * value)
 
   /* The client object path serializes the memory representation, which no longer carries the transport marker, so an
    * unresolved envelope would be stored as if it were the user payload.  Refuse instead of losing the LOB.  */
-  /* [리뷰] 클라이언트 1차 방어. 객체 경로는 직렬화 때 로케이터·업로드 말고는 LOB 마커를 잃는다.
-   * 미해결 봉투(파일·스트림·DML/로드 슬롯)면 텍스트가 값으로 저장된다.
-   * 트리거·뷰 갱신의 큰 LOB 파라미터는 문장이 업로드로 바꿔 온다(query_upload_client_internal_lob_dml_params). */
   if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (att->domain)) && obj_is_unresolved_internal_lob_transport (value))
     {
       char detail[SM_MAX_IDENTIFIER_LENGTH + 128];

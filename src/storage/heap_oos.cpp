@@ -585,9 +585,6 @@ static int
 heap_oos_make_lob_image (DB_TYPE lob_type, const oos_chain_ref &oos_ref, DB_BIGINT oos_len,
 			 const OID *class_oid, std::vector<char> &image)
 {
-  /* [리뷰] 레코드 확장 때 LOB 슬롯은 체인 내용이 아니라 로케이터 디스크 이미지로 바꾼다.
-   * 체인을 인라인하면 4GB가 서버 메모리에 올라오고 첫 바이트를 길이로 오인한다.
-   * DONT_CONSUME 읽기 전용. HA 복제·로그 코드는 이 경로를 쓰지 않는다. */
   INTERNAL_LOB_LOCATOR locator = { oos_ref.head_oid, oos_ref.identity_stamp, 0 };
   char locator_str[128];
   int locator_len;

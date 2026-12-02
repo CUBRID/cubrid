@@ -235,9 +235,7 @@ struct heap_hdr_stats
     VPID pages[cubstorage::bestspace::MAX_SHARD_PAGE_COUNT];
   } bestspace;
 
-  /* [리뷰] reserve0·reserve1 자리를 써 HEAP_HDR_STATS 크기가 그대로다.
-   * 옛 헤더는 0으로 채워져 있어 {0,0}을 NULL VFID로 읽는다.
-   * 테이블마다 LOB 파일은 최대 하나이고 이 필드가 유일한 참조다. */
+  /* was reserve0/reserve1: an older header has {0, 0} here, which reads as no LOB file */
   VFID internal_lob_vfid;	/* Internal LOB file identifier (if any) */
   int reserve2;			/* Nothing reserved for future */
 };
@@ -789,8 +787,6 @@ struct heap_oos_column_plan
   LOG_LSA identity_stamp = NULL_LSA;	/* identity stamp of the inserted OOS value chain (CBRD-26950) */
   /* Kind of the chain behind `oid`, i.e. how `length` is read: OR_OOS_KIND_OOS/_CLOB (bytes) or _BLOB (BITS).
    * Every producer of a selected plan must set it; or_put_oos_stub () stamps it into the record. */
-  /* [리뷰] 스텁에 찍히는 체인 종류. 길이 단위를 정하는 유일한 근거다(CLOB·OOS 바이트, BLOB 비트).
-   * 읽는 쪽은 클래스 표현 없이 스텁만으로 해석하므로 선택된 계획은 반드시 채운다. */
   int kind = OR_OOS_KIND_OOS;
   char reused_stub[OR_OOS_INLINE_SIZE];
 };
@@ -5759,8 +5755,6 @@ heap_oos_remove_file (THREAD_ENTRY * thread_p, const HFID * hfid)
 static int
 heap_remove_internal_lob_file (THREAD_ENTRY * thread_p, const HFID * hfid)
 {
-  /* [리뷰] heap 삭제 때 postpone 밖에서 LOB 파일을 바로 지운다.
-   * 롤백 시 복구 여부는 oos_remove_file의 로깅에 달려 있다. */
   VFID lob_vfid;
   int error;
 
@@ -14501,9 +14495,6 @@ try
 	  column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
 	  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (value->last_attrepr->domain)) && column_size[i] > 0)
 	    {
-	      /* [리뷰] 레이아웃과 기록(transform_variable_to_disk)이 같은 플래그를 봐야 한다.
-	       * 어긋나면 payload 크기와 실제 기록 바이트가 달라진다.
-	       * selected를 켜지 않으므로 아래 데모트 루프의 LOB 제외 조건이 짝이다. */
 	      if (lobfile_create_flag == LOB_FLAG_KEY_PROBE)
 		{
 		  /* a key probe (REPLACE, ON DUPLICATE KEY UPDATE) never reads the LOB: it is written as NULL,
@@ -14552,9 +14543,6 @@ try
 
       for (i = 0; i < attr_info->num_values; i++)
 	{
-	  /* [리뷰] LOB 제외가 없으면 KEY_PROBE로 건너뛴 LOB이 데모트 후보로 뽑힌다.
-	   * payload가 두 번 빠져 음수가 되고 resize_buffer assert로 서버가 죽었다.
-	   * 조건: LOB 뺀 행이 OOS 인라인 목표 크기(heap_oos_inline_target_size) 초과 + LOB 값 인라인(CS 64KiB 이하). */
 	  /* a variable column is OOS-eligible only if externalizing it shrinks the inline record: its value must be
 	   * larger than the OOS stub (OID + length) it is replaced with.  An internal LOB column never joins: the
 	   * loop above already chose its chain path, or a key probe left it NULL without selecting it */
@@ -14632,9 +14620,6 @@ static bool
 heap_oos_find_vfid_internal (THREAD_ENTRY * thread_p, const HFID * hfid, FILE_TYPE file_type, VFID * vfid,
 			     bool docreate, PGBUF_LATCH_CONDITION latch_cond)
 {
-  /* [리뷰] LOB 파일도 FILE_OOS와 같은 길로 lazy 생성한다.
-   * 헤더 write latch·top op·RVHF_STATS 로그 안에서만 만든다.
-   * 기존 heap_oos_find_vfid는 이 함수의 FILE_OOS 래퍼가 됐다. */
   HEAP_HDR_STATS *heap_hdr;	/* Header of heap structure */
   LOG_DATA_ADDR addr_hdr;	/* Address of logging data */
   VPID vpid;			/* Page-volume identifier */
@@ -14880,8 +14865,6 @@ heap_oos_find_both_vfids_nowait (THREAD_ENTRY * thread_p, const HFID * hfid, VFI
 bool
 heap_internal_lob_find_vfid (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * lob_vfid, bool docreate)
 {
-  /* [리뷰] by_type과 false의 뜻이 다르다. 여기선 '파일 없음'일 수도 있다.
-   * 호출처(8·9·10번 커밋)가 두 규약을 섞지 않는지 볼 것. */
   if (!heap_oos_find_vfid_by_type (thread_p, hfid, FILE_INTERNAL_LOB, lob_vfid, docreate))
     {
       return false;
@@ -15008,8 +14991,6 @@ static int
 heap_internal_lob_insert_file_source (THREAD_ENTRY * thread_p, const OID * class_oid,
 				      const HEAP_INTERNAL_LOB_FILE_SOURCE * source, INTERNAL_LOB_LOCATOR * locator)
 {
-  /* [리뷰] 쓰는 길이는 마커 크기가 아니라 실행 시점 파일 크기다(prepared 재실행, develop BFILE과 같음).
-   * 서버 모드에선 cub_server가 원본 파일을 직접 읽는다. ES 임시 복사 없이 바이트를 한 번만 다룬다. */
   HEAP_INTERNAL_LOB_FILE_READER_CONTEXT reader_ctx;
   DB_BIGINT current_size;
   DB_BIGINT bit_length;
@@ -15116,8 +15097,6 @@ heap_internal_lob_insert_stream (THREAD_ENTRY * thread_p, const OID * class_oid,
 				 HEAP_INTERNAL_LOB_RANGE_READER reader, void *reader_ctx, DB_BIGINT total_bytes,
 				 DB_BIGINT bit_length, INTERNAL_LOB_LOCATOR * locator)
 {
-  /* [리뷰] 임의 위치를 읽을 수 있는 원본을 끝에서부터 페이지 조각으로 읽어 역순 writer에 넣는다.
-   * 메모리는 페이지 버퍼 하나(4GiB도 같음). DML 슬롯·업로드·SA loaddb도 이 함수를 쓴다. */
   VFID lob_vfid;
   INTERNAL_LOB_REVERSE_WRITER writer;
   DB_TYPE lob_type = (bit_length >= 0) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
@@ -15196,9 +15175,6 @@ int
 heap_internal_lob_clone_locator (THREAD_ENTRY * thread_p, const OID * class_oid, DB_TYPE lob_type,
 				 const INTERNAL_LOB_LOCATOR * source_locator, INTERNAL_LOB_LOCATOR * locator)
 {
-  /* [리뷰] INSERT…SELECT·UPDATE c2=c1의 복사 경로. DB_VALUE 길이가 int라 2GiB 넘는 값은 스트리밍만 된다.
-   * 원본 클래스 락은 여기서 잡지 않는다. 파라미터로 온 로케이터는 12번 검사가 먼저 잡는다.
-   * 길이 0·NULL OID 로케이터는 복사할 체인이 없어 그대로 쓴다. */
   VFID lob_vfid;
   int error = NO_ERROR;
 
@@ -15294,9 +15270,6 @@ int
 heap_internal_lob_insert_value (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * value,
 				INTERNAL_LOB_LOCATOR * locator)
 {
-  /* [리뷰] LOB 값 하나를 클래스 LOB 파일에 체인으로 쓰고 로케이터를 돌려주는 공용 입구.
-   * 뒤 커밋들이 값 출처(로케이터·파일·슬롯·업로드)별 분기를 이 함수 앞쪽에 더한다.
-   * 실패하면 writer를 abort해 반쯤 쓴 체인을 남기지 않는다. */
   VFID lob_vfid;
   INTERNAL_LOB_REVERSE_WRITER writer;
   INTERNAL_LOB_LOCATOR source_locator;
@@ -15361,8 +15334,6 @@ heap_internal_lob_insert_value (THREAD_ENTRY * thread_p, const OID * class_oid, 
 
   if (internal_lob_db_value_is_locator (value, &source_locator))
     {
-      /* [리뷰] adopted는 SA loaddb가 막 쓴 체인이라 복사 없이 그대로 스텁이 된다.
-       * 클라이언트에서 온 adopted는 커밋 26의 resolve가 먼저 거부한다. */
       if (source_locator.adopted)
 	{
 	  *locator = source_locator;
@@ -15577,9 +15548,6 @@ static SCAN_CODE
 heap_attrinfo_insert_internal_lob_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, int index,
 					 heap_oos_column_plan * plan)
 {
-  /* [리뷰] LOB 컬럼은 배치 OOS 요청에 끼지 않고 여기서 체인을 바로 쓴다(writer가 OID를 직접 발행).
-   * kind는 값이 아니라 컬럼 도메인 타입에서 정한다. 틀리면 BLOB 비트를 바이트로 읽는다.
-   * writer가 OID를 안 냈으면 plan OID를 넣어 복제용 oos_oids·attrid 짝을 맞춘다. */
   INTERNAL_LOB_LOCATOR lob_locator;
   DB_BIGINT disk_length;
   size_t oos_oid_count_before = thread_p->oos_oids.size ();
@@ -15630,9 +15598,6 @@ static void
 heap_attrinfo_track_oos_attrids (THREAD_ENTRY * thread_p, size_t oos_oid_start,
 				 const std::vector < int >*request_attrids)
 {
-  /* [리뷰] 배치 OOS가 낸 OID를 요청 순서대로 컬럼 번호와 짝짓는다. HA 복제가 이 짝으로 컬럼을 찾는다.
-   * 그룹 경계(NULL 마커 뒤 첫 OID) 규칙은 oos_publish_oos_oid의 발행 순서에 의존한다.
-   * 끝나면 oos_oids·oos_attrids·oos_is_internal_lob 길이가 같아야 한다(assert). */
   size_t index = oos_oid_start;
 
   // *INDENT-OFF*
@@ -16244,8 +16209,6 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	}
       *ptr_varvals = buf->ptr;
     }
-  /* [리뷰] 프로브면 non-NULL LOB 값도 쓰지 않아 bound bit 없는 NULL이 된다.
-   * 레이아웃 단계가 payload에서 뺀 column_size와 짝을 이룬다. */
   else if (dbvalue != NULL && db_value_is_null (dbvalue) != true
 	   && !(lobfile_create_flag == LOB_FLAG_KEY_PROBE && TP_IS_LOB_TYPE (pr_type->id)))
     {

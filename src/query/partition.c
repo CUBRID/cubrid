@@ -4413,9 +4413,6 @@ partition_prune_insert_attr_info (THREAD_ENTRY * thread_p, const OID * class_oid
 				  PRUNING_CONTEXT * pcontext, int pruning_type, OID * pruned_class_oid,
 				  HFID * pruned_hfid)
 {
-  /* [리뷰] 변환은 attr_info 클래스의 LOB 파일에 쓰므로 변환 전에 파티션을 고른다.
-   * 변환 뒤 locator_insert_force의 레코드 프루닝과 같은 파티션이어야 한다.
-   * 파티션 키는 기본값·auto-increment까지 이미 채워져 있다는 전제다. */
   PRUNING_CONTEXT pinfo;
   bool keep_pruning_context = false;
   int error = NO_ERROR;

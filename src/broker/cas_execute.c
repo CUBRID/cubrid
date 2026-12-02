@@ -5574,8 +5574,6 @@ cur_tuple (T_QUERY_RESULT * q_result, int max_col_size, char sensitive_flag, DB_
 static bool
 dbval_is_internal_lob_locator (DB_VALUE * val, const char **locator, int *locator_len, DB_BIGINT * byte_length)
 {
-  /* [리뷰] LOCATOR·STREAM 마커만 참조로 본다. 저장소 없는 LOB 값(CHAR_TO_CLOB 결과)은 내용으로 간다.
-   * BLOB 계열 로케이터 길이는 비트라 바이트로 바꿔 REF 머리에 싣는다. */
   DB_TYPE type;
   const char *data = NULL;
   int size = 0;
@@ -5675,10 +5673,6 @@ static int
 dbval_read_lob_stream (DB_VALUE * marker, const char *locator, int locator_len, DB_BIGINT byte_length,
 		       int max_col_size, DB_VALUE * content, char **buf)
 {
-  /* [리뷰] CAS가 마커로 서버 다운로드를 열어 드라이버용 VARCHAR/VARBIT 값으로 바꾼다.
-   * 1MiB씩 읽어도 버퍼는 읽을 길이 전체 크기다. max_col_size(setMaxFieldSize)로 먼저 자르고,
-   * 자른 길이가 상한(1GiB/128MiB)을 넘을 때만 거부한다.
-   * 끝까지 읽으면 서버가 핸들을 놓고, 잘라서 멈추면 여기서 놓는다. */
   DB_BIGINT size = byte_length;
   DB_BIGINT max_bytes = (db_value_type (marker) == DB_TYPE_VARCHAR) ? DB_MAX_VARCHAR_PRECISION
     : DB_MAX_VARBIT_PRECISION / 8;
@@ -5793,9 +5787,6 @@ dbval_to_net_buf (DB_VALUE * val, T_NET_BUF * net_buf, char fetch_flag, int max_
     const char *lob_locator = NULL;
     int lob_locator_len = 0;
     DB_BIGINT lob_byte_length = 0;
-    /* [리뷰] V13 드라이버의 BLOB/CLOB 값은 참조든 내용이든 모두 선행 바이트로 시작한다.
-     * 참조를 V13 미만이나 다른 타입 칸에 내용처럼 내보내면 안 된다. 그런 자리는 실패시킨다.
-     * ext_col_type 계산 뒤에 있어 타입 바이트가 column_type_flag와 어긋나지 않는다. */
     bool is_reference = dbval_is_internal_lob_locator (val, &lob_locator, &lob_locator_len, &lob_byte_length);
 
     if (is_reference && (lob_value_type == DB_TYPE_VARCHAR || lob_value_type == DB_TYPE_VARBIT))

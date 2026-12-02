@@ -544,9 +544,6 @@ OR_PUT_DOUBLE (char *ptr, double val)
 /* Pass as expect_kind to or_get_oos_stub () when the caller cannot know it up front. */
 #define OR_OOS_KIND_ANY      (-1)
 
-/* [리뷰] 스텁 길이 8바이트 = 부호 비트 0 + 종류 2비트 + 길이 61비트.
- * 종류는 스텁에만 있고 체인 포맷은 종류와 무관하게 같다.
- * 길이 단위는 BLOB만 비트, 일반 OOS·CLOB은 바이트다. */
 #define OR_OOS_KIND_SHIFT    61
 #define OR_OOS_LENGTH_MASK   ((DB_BIGINT) (((UINT64) 1 << OR_OOS_KIND_SHIFT) - 1))
 #define OR_OOS_KIND_OF(packed)   ((int) (((UINT64) (packed) >> OR_OOS_KIND_SHIFT) & 0x3))
@@ -1856,9 +1853,7 @@ STATIC_INLINE int
 or_get_oos_stub (OR_BUF * buf, OID * oid, int *kind, DB_BIGINT * length, DB_BIGINT * packed_identity_stamp,
 		 int expect_kind)
 {
-  /* [리뷰] 스텁은 이 함수와 or_put_oos_stub로만 다룬다.
-   * or_get_bigint로 읽으면 종류 비트가 길이에 섞인다.
-   * er_set 없이 실패를 돌려주므로 호출자가 오류를 설정해야 한다. */
+  /* ER_FAILED is returned without er_set; the caller sets the error */
   DB_BIGINT packed;
   int rc = NO_ERROR;
 

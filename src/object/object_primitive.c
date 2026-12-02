@@ -141,9 +141,6 @@ extern unsigned int db_on_server;
  * marker word, a payload length within the buffer and the INTERNAL_LOB_MARKER_PAYLOAD_PREFIX text, and the reader
  * re-validates all of it before allocating.
  */
-/* [리뷰] 문자 봉투: [0x0f][마커][길이][payload][0][정렬].
- * 비트 봉투: [0xff][-26914][마커][비트 길이][payload][정렬].
- * *_length 함수는 이 배치와 같은 크기를 내야 한다(정수는 비정렬). */
 #define MR_INTERNAL_LOB_CHAR_MARKER_HEADER ((unsigned char) 0x0f)
 #define MR_INTERNAL_LOB_VARBIT_EXTENDED_MARKER 0xff
 #define MR_INTERNAL_LOB_VARBIT_MARKER_LENGTH (-26914)
@@ -10439,8 +10436,6 @@ mr_internal_lob_write_marked_char (OR_BUF * buf, const DB_VALUE * value, int mar
 static int
 mr_internal_lob_buf_remaining (const OR_BUF * buf)
 {
-  /* [리뷰] or_init(len<=0)은 endptr를 무한 포인터로 둔다(그때 INT_MAX).
-   * endptr-ptr 쓰레기 값으로 정상 봉투를 거부하던 함정을 피한다. */
   ptrdiff_t remaining;
 
   if (buf->endptr == (char *) OR_INFINITE_POINTER)
@@ -10473,9 +10468,6 @@ mr_internal_lob_payload_is_envelope (const char *payload, int payload_size, int 
 static bool
 mr_internal_lob_peek_marked_char (OR_BUF * buf)
 {
-  /* [리뷰] 0x0f는 15바이트 문자열의 길이이기도 해 머리 바이트만으론 모른다.
-   * 마커 번호·payload 길이·@internal_lob 접두어까지 맞아야 봉투다.
-   * 무한 포인터일 때 endptr 포인터 비교가 의도대로인지 볼 것. */
   int marker;
   int payload_size;
   int remaining;
@@ -10590,8 +10582,6 @@ static int
 mr_internal_lob_read_marked_char (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, char *copy_buf,
 				  int copy_buf_len, int align, DB_TYPE type)
 {
-  /* [리뷰] peek을 믿지 않고 할당 전에 전부 다시 검사한다(실패는 SM_CORRUPTED).
-   * domain이 NULL이면 코드셋·콜레이션이 LANG_SYS로 고정된다. */
   char *start = buf->ptr;
   char *new_ = NULL;
   int marker = DB_VALUE_INTERNAL_LOB_MARKER_NONE;
@@ -11492,9 +11482,6 @@ mr_writeval_string_internal (OR_BUF * buf, DB_VALUE * value, int align)
     {
       int marker = mr_internal_lob_marker_from_value (value);
 
-      /* [리뷰] 쓰기는 STREAM만 봉투로 내지만 읽기는 알려진 마커를 모두 받는다.
-       * LOCATOR 봉투가 VARCHAR 자리로 오면 다음 쓰기에서 마커가 사라진다.
-       * 그런 경로가 있는지 확인할 것. */
       /* only the csql scalar-stream marker rides in a VARCHAR; CLOB envelopes belong to mr_data_writeval_clob () */
       if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM)
 	{
@@ -14450,8 +14437,6 @@ mr_setval_varbit (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	    }
 	}
       /* only the csql scalar-stream marker rides in a VARBIT; BLOB envelopes belong to mr_setval_blob () */
-      /* [리뷰] VARBIT setval은 compressed_size를 안 옮겨 마커를 직접 옮긴다.
-       * VARBIT에는 STREAM 마커만 실린다는 전제다. */
       if (marker == DB_VALUE_INTERNAL_LOB_MARKER_STREAM && error == NO_ERROR)
 	{
 	  db_value_mark_internal_lob (dest, marker);
@@ -16301,7 +16286,6 @@ mr_getmem_clob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
       value->need_clear = true;
     }
 
-  /* [리뷰] 메모리에 보관한 마커만 되살린다. 로케이터 모양 문자열이라도 마커가 없으면 내용이다. */
   if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE)
     {
       db_value_mark_internal_lob (value, marker);
@@ -16629,8 +16613,6 @@ mr_lengthval_clob_internal (DB_VALUE * value, int disk, int align)
 static int
 mr_writeval_clob_internal (OR_BUF * buf, DB_VALUE * value, int align)
 {
-  /* [리뷰] 디스크 포맷은 VARCHAR와 같고 마커 값만 봉투로 나간다.
-   * VARCHAR 함수를 부르지 않아 VARCHAR 변경이 CLOB에 번지지 않는다. */
   int src_length, compressed_size, marker, size;
   const char *str, *compressed_string, *string;
   int rc = NO_ERROR;
@@ -16695,9 +16677,6 @@ static int
 mr_readval_clob_internal (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
 			  int copy_buf_len, int align)
 {
-  /* [리뷰] 봉투를 먼저 peek하고, 아니면 VARCHAR 포맷으로 읽는다.
-   * copy_buf를 쓰면 need_clear가 false라 호출자 버퍼 수명에 기댄다.
-   * CS 빌드는 압축 이미지를 보관하지 않아 다시 쓸 때 재압축한다. */
   int precision;
   int rc = NO_ERROR;
   int compressed_size = 0, expected_decompressed_size = 0;
@@ -16951,8 +16930,6 @@ data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size,
 
       db_make_clob (value, precision, decompressed_string, expected_decompressed_size);
       value->need_clear = (decompressed_string != copy_buf) ? true : false;
-      /* [리뷰] unloaddb 경로라 압축 이미지를 보관하지 않는다.
-       * mr_data_readval_clob과 이 차이가 unload 출력에 무해한지 볼 것. */
       db_set_compressed_string (value, NULL, (compressed_size > 0) ? DB_NOT_YET_COMPRESSED : DB_UNCOMPRESSABLE, false);
     }
 
@@ -16965,8 +16942,7 @@ data_readval_clob (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size,
 static DB_VALUE_COMPARE_RESULT
 mr_data_cmpdisk_clob (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion, int total_order, int *start_colp)
 {
-  /* [리뷰] VARCHAR cmpdisk와 모양은 같지만 일부러 공유하지 않는다.
-   * CLOB과 VARCHAR는 다른 타입이라 한쪽을 바꿔도 다른 쪽은 바뀌지 않아야 한다. */
+  /* not shared with VARCHAR on purpose: a change to one type must not change the other */
   DB_VALUE_COMPARE_RESULT c = DB_UNK;
   char *str1, *str2;
   int str_length1, str1_compressed_length = 0, str1_decompressed_length = 0;
@@ -17291,8 +17267,6 @@ mr_getmem_blob (void *memptr, TP_DOMAIN * domain, DB_VALUE * value, bool copy)
 	      memcpy (new_, cur, BITS_TO_BYTES (mem_bit_length));
 	      /* The extra byte allocated above is the terminator: an internal LOB locator is read back as
 	       * text by CAS and csql, and a BLOB buffer carries no NUL of its own. */
-	      /* [리뷰] copy=false 경로는 인스턴스 메모리를 가리켜 NUL이 없다.
-	       * setmem이 NUL을 안 붙이므로 텍스트로 읽는 쪽은 크기를 써야 한다. */
 	      new_[BITS_TO_BYTES (mem_bit_length)] = '\0';
 	      db_make_blob (value, domain->precision, new_, mem_bit_length);
 	      value->need_clear = true;
@@ -17538,8 +17512,6 @@ mr_setval_blob (DB_VALUE * dest, const DB_VALUE * src, bool copy)
 	      dest->need_clear = true;
 	    }
 	}
-      /* [리뷰] BLOB은 종류를 가리지 않고 마커를 옮긴다.
-       * 빠지면 복제한 로케이터가 봉투가 아닌 일반 비트 값으로 나간다. */
       if (marker != DB_VALUE_INTERNAL_LOB_MARKER_NONE && error == NO_ERROR)
 	{
 	  db_value_mark_internal_lob (dest, marker);

@@ -2629,9 +2629,7 @@ oos_chain_insert_chunk (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
 			INT64 total_data_length, int chunk_index, const OID &next_chunk_oid,
 			const LOG_LSA &next_chunk_stamp, OID &oid, LOG_LSA *identity_stamp_out)
 {
-  /* [리뷰] HA applier가 마스터의 chunk_index를 유지한 채
-   * next 링크만 바꿔 재삽입할 때도 이 함수를 쓴다.
-   * payload 상한만 검사해 청크 크기가 고르지 않아도 받는다. */
+  /* the HA applier re-inserts master chunks here too: check only the payload bound, not uniform sizes */
   /* A zero-length payload is accepted only for a chain that is nothing but its head: an empty value
    * still needs one chunk so the heap record can point at a non-null OID.  Allowing it anywhere else
    * would let a cyclic next_chunk_oid stall a reader that never advances. */
@@ -2685,8 +2683,6 @@ int
 oos_chain_insert_next (THREAD_ENTRY *thread_p, OOS_CHAIN_WRITER &writer, oos_buffer chunk, OID &oid,
 		       LOG_LSA *identity_stamp_out)
 {
-  /* [리뷰] 청크가 다음 청크 OID를 담으므로 꼬리부터 넣어야 청크를 한 번에 완성한다.
-   * 청크 수는 begin에서 미리 정한다. 마지막으로 돌려준 OID가 head다. */
   if (writer.next_index < 0)
     {
       oos_error ("oos_chain_insert_next called on a finished chain");
@@ -3425,8 +3421,6 @@ oos_chain_check_link (THREAD_ENTRY *thread_p, const OID &prev, const LOG_LSA &pr
 int
 oos_read_pull (THREAD_ENTRY *thread_p, OOS_READER &reader, oos_buffer dest, int &nread)
 {
-  /* [리뷰] head OID는 CLOB/BLOB 값에서 위조될 수 있다고 보고 페이지를 검증한다.
-   * 없어졌거나 다른 체인 것이 된 청크는 oos_chain_read_chunk처럼 ER_HEAP_OOS_CORRUPTED_RECORD다. */
   cubbase::byte_span_writer writer (dest);
   /* dest without a buffer skips: the chunks are walked and checked as a read does, their payload is not copied */
   const bool skip = dest.data () == NULL;

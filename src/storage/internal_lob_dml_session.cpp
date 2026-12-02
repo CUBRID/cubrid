@@ -51,8 +51,6 @@ internal_lob_dml_session_out_of_memory (std::size_t size)
 int
 internal_lob_repl_tracking_mark (THREAD_ENTRY *thread_p, internal_lob_repl_tracking &tracking)
 {
-  /* [리뷰] 값이 행보다 먼저 쓰이면 행 heap 삽입이 oos_oids·LSA 큐를 리셋한다.
-   * 그래서 떼어 두었다가 채택 때 restore한다. 안 하면 슬레이브가 청크를 못 본다. */
   LOG_TDES *tdes;
 
   if (thread_p == NULL)
@@ -151,9 +149,6 @@ internal_lob_dml_staging_context::~internal_lob_dml_staging_context ()
 int
 internal_lob_dml_staging_context::init (THREAD_ENTRY *thread_p)
 {
-  /* [리뷰] 직접 슬롯이 있으면 대상 클래스 IX를 미리 잡는다.
-   * 직접 체인은 채택·END 삭제·트랜잭션의 되돌림(클라이언트 세이브포인트, stream_from_set_savepoint) 중 하나로 끝난다.
-   * 성공 뒤 IX 락은 트랜잭션 끝까지 남는다(문장이 잡았을 락과 같다는 전제). */
   if (m_initialized || m_slots.empty ())
     {
       return stream_session_set_error ("invalid internal LOB DML slot configuration");
@@ -295,9 +290,6 @@ int
 internal_lob_dml_staging_context::receive_lob_chunk (THREAD_ENTRY *thread_p, int slot_index, DB_BIGINT offset,
     const char *data, int data_len)
 {
-  /* [리뷰] 직접 슬롯은 역순 writer에 꼬리부터, 비직접은 연속 프레임만 스풀한다.
-   * 서버 메모리는 조각 하나로 유지된다(4GiB 값도 같다).
-   * 직접 쓰기 전후 mark/capture로 복제 추적 항목을 떼어 둔다. */
   slot_state *slot;
   DB_BIGINT next_size;
   int error;
@@ -425,8 +417,6 @@ internal_lob_dml_staging_context::consume_lob_slot (THREAD_ENTRY *thread_p, int 
 	  return error;
 	}
 
-      /* [리뷰] 직접 체인은 같은 클래스에 한 번만 채택하고, 두 번째 행·다른 클래스는 복사한다.
-       * VFID 재확인은 락 뒤의 가드다. 복제 추적 restore도 채택 때 한 번뿐이다. */
       if (!slot->direct_adopted && OID_EQ (class_oid, &slot->config.class_oid))
 	{
 	  VFID lob_vfid;

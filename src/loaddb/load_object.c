@@ -115,8 +115,6 @@ desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *vars, int *r
 
   for (i = 0; i < count; i++)
     {
-      /* [리뷰] 커밋 29가 지운 가변 오프셋 읽기를 대체한다(current·old 공용).
-       * raw_vars는 OOS 비트 포함 원시 항목(KEEP_STUB 판정), vars는 비트 뗀 길이. */
       raw_vars[i] = desc_get_var_table_raw_offset (var_table, i, offset_size);
       vars[i] = (OR_GET_VAR_OFFSET (desc_get_var_table_raw_offset (var_table, i + 1, offset_size))
 		 - OR_GET_VAR_OFFSET (raw_vars[i]));
@@ -140,9 +138,6 @@ desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *vars, int *r
 static int
 desc_keep_oos_stub (OR_BUF * buf, DESC_OBJ * obj, int value_index)
 {
-  /* [리뷰] oos_stubs가 없는 객체(make_desc_obj(NULL,..))에선 KEEP_STUB을 못 쓴다.
-   * get_desc_old의 value_index(storage_order)가 현재 표현 순서와 맞는지 확인.
-   * 스텁 값은 DB_VALUE로 NULL이므로 그 값을 읽는 코드가 있으면 안 된다. */
   if (obj->oos_stubs == NULL || obj->oos_stub_valid == NULL || value_index < 0 || value_index >= obj->count)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -493,8 +488,6 @@ put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size)
 	    }
 	  /* The stub is identified by OR_VAR_BIT_OOS on its own offset entry, exactly as the server
 	   * stores it; readers mask the flag off with OR_GET_VAR_OFFSET. */
-	  /* [리뷰] 서버 저장 형식 재현: 오프셋 OOS 비트 + 헤더 HAS_OOS + 값 자리 스텁.
-	   * 하나라도 빠지면 뒤 읽기(OR_IS_OOS)가 스텁을 못 알아본다. */
 	  or_put_offset_internal (buf, is_oos_stub ? OR_SET_VAR_OOS (offset) : offset, offset_size);
 	  offset += len;
 	}
@@ -817,8 +810,6 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
 	{
 #if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
 	  DB_TYPE att_type_id = att->type->get_id ();
-	  /* [리뷰] 분할 경계: raw_vars와 desc_keep_oos_stub은 커밋 33에서 채워진다.
-	   * 이 커밋만으론 가변 오프셋 테이블을 안 읽으니 29·30·33을 묶어 볼 것. */
 	  if (oos_policy == DESC_OOS_KEEP_STUB && OR_IS_OOS (raw_vars[j]))
 	    {
 	      if (desc_keep_oos_stub (buf, obj, i) != NO_ERROR)

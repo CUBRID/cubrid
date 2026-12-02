@@ -444,8 +444,6 @@ srv_handle_release_internal_lob_uploads (int h_id, T_SRV_HANDLE * srv_handle)
       INT64 token = srv_handle->internal_lob_upload_tokens[i];
       bool shared = srv_handle_internal_lob_upload_shared (h_id, token);
 
-      /* [리뷰] 문장 핸들 close 때 바로 해제한다. 다른 핸들도 쓰면 마지막 핸들이 해제한다.
-       * hm_srv_handle_free_all은 해제 요청 없이 배열만 비운다. */
       if (!shared)
 	{
 	  (void) internal_lob_upload_release_from_server (token);

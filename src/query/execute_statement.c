@@ -11199,8 +11199,6 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 static const OID *
 do_get_internal_lob_direct_class_oid (DB_OBJECT * class_obj)
 {
-  /* [리뷰] 파티션 테이블이면 직접 슬롯을 끈다(루트 LOB 파일에 쓸모없는 사본이 남음).
-   * 반환값은 ws_oid 포인터라 실행 동안 클래스 객체가 살아 있어야 한다. */
   int partition_type = DB_NOT_PARTITIONED_CLASS;
 
   if (class_obj == NULL || sm_partitioned_class_type (class_obj, &partition_type, NULL, NULL) != NO_ERROR
@@ -11350,8 +11348,6 @@ do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * stateme
 static int
 do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
 {
-  /* [리뷰] 한 버퍼의 여러 문장이 호스트 변수 배열을 공유한다.
-   * 이 문장이 안 쓰는 LOB은 INT_MAX 슬롯 마커로 바꿔 내용을 보내지 않는다. */
   const int var_count = parser->host_var_count + parser->auto_param_count;
   bool *used_vars;
 

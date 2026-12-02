@@ -583,9 +583,6 @@ fprint_internal_lob_stream_blob_bits (FILE * pf, const char *data, int data_len,
 static int
 fprint_internal_lob_stream (FILE * pf, DB_VALUE * value, const CSQL_ARGUMENT * csql_arg, int max_chars, int justify)
 {
-  /* [리뷰] 스트림 마커를 서버 다운로드로 1MiB 이하 조각씩 읽어 바로 파일에 쓴다.
-   * max_chars>0이면 CLOB은 바이트, BLOB은 hex 자리·비트 수로 자른다.
-   * 끝까지 읽으면 서버가 핸들을 놓고, 잘라서 멈추면 exit 경로에서 놓는다(stream_handle). */
   char lob_type = '\0';
   const char *locator = NULL;
   int locator_len = 0;
@@ -692,8 +689,6 @@ fprint_internal_lob_stream (FILE * pf, DB_VALUE * value, const CSQL_ARGUMENT * c
 
 #if !defined(WINDOWS)
       /* a pager that quits early then fails the writes with EPIPE, instead of a SIGPIPE longjmp past exit */
-      /* [리뷰] 페이저가 먼저 끝나도 SIGPIPE로 죽지 않고 EPIPE 쓰기 오류로 돌아오게 한다.
-       * 핸들러는 exit에서 되돌린다. */
       pipe_save = os_set_signal_handler (SIGPIPE, SIG_IGN);
       pipe_ignored = true;
 #endif /* !WINDOWS */
@@ -912,8 +907,6 @@ write_current_result_to_delimited_stream (FILE * pf, const CUR_RESULT_INFO * res
 	    {
 	      /* A top-level CLOB_TO_CHAR / BLOB_TO_BIT arrives as a stream marker and is streamed.  A stored CLOB/BLOB
 	       * prints its locator below, as a BFILE/CFILE prints its path. */
-	      /* [리뷰] 구분자 스타일(plain/query/loaddb)은 자르지 않고 값 전체를 쓴다.
-	       * ;string-width는 표·line 스타일에만 적용된다(base와 같음). */
 	      if (fprint_internal_lob_stream (pf, &db_value, csql_arg, 0, 0) != CSQL_SUCCESS)
 		{
 		  csql_Error_code = CSQL_ERR_SQL_ERROR;
@@ -986,9 +979,6 @@ static char **
 get_current_result (int **lengths, bool ** stream_flags, const CUR_RESULT_INFO * result_info,
 		    const CSQL_ARGUMENT * csql_arg)
 {
-  /* [리뷰] 스트림 컬럼은 값을 만들지 않고 빈 자리표시와 is_stream만 남긴다.
-   * 출력 시점에 튜플을 다시 peek해 조각 단위로 쓴다(전체 적재 없음).
-   * 저장 컬럼의 로케이터 마커는 여기 걸리지 않고 텍스트로 출력된다. */
   int i;
   char **val = NULL;		/* temporary array for values */
   int *len = NULL;		/* temporary array for lengths */

@@ -52,9 +52,6 @@ struct internal_lob_reverse_writer
   int chunk_capacity = 0;
   DB_BIGINT total_bytes = 0;
   DB_BIGINT logical_length = 0;
-  /* [리뷰] 다음 append 범위가 끝나야 할 오프셋. total_bytes에서 0으로 준다.
-   * [chunk_start, chunk_end)는 버퍼링 중인 청크 창이다.
-   * chunk_received가 창 크기와 같아지면 그 청크를 flush한다. */
   DB_BIGINT expected_offset = 0;
   DB_BIGINT chunk_start = 0;
   DB_BIGINT chunk_end = 0;

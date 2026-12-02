@@ -459,8 +459,6 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
   ptr = or_pack_int (ptr, request_pages);
   ptr = or_pack_int (ptr, nparallel_process);
   ptr = or_pack_int (ptr, nparallel_process_idx);
-  /* [리뷰] 요청에 int 하나 추가(버퍼 x9). nparallel_process_idx 다음 자리라
-   * 서버 unpack 순서와 같아야 한다. 클라이언트·서버 동시 업그레이드 전제. */
   ptr = or_pack_int (ptr, keep_oos_locators ? 1 : 0);
   ptr = or_pack_int (ptr, client_endian);
   *fetch_copyarea = NULL;

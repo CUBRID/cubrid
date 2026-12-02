@@ -35,9 +35,7 @@
  * as domain metadata, carried explicitly by primitive serialization, and never inferred from a string prefix alone.
  */
 #define DB_VALUE_INTERNAL_LOB_MARKER_NONE        0
-/* [리뷰] 마커는 compressed_size 칸에 넣는 큰 음수다.
- * 특수값 -1·0과 양수 압축 길이와 겹치지 않게 골랐다.
- * LOCATOR 밖의 종류는 아직 저장소에 내용이 없는 전송 봉투다. */
+/* stored in compressed_size: must not collide with -1, 0 or a real compressed length */
 #define DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR    (-2691401)
 #define DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE (-2691402)
 #define DB_VALUE_INTERNAL_LOB_MARKER_PENDING    (-2691403)
@@ -159,8 +157,7 @@ internal_lob_marker_mix_u64 (unsigned long long value)
 static inline unsigned long long
 internal_lob_marker_locator_token (int volid, int pageid, int slotid, DB_BIGINT length, DB_BIGINT stamp, bool adopted)
 {
-  /* [리뷰] 비밀 없는 해시라 서명이 아니다. 위조 방지 장치로 보지 말 것.
-   * 접근 보호는 로케이터 뒤 클래스 OID 검증(12번 커밋)이 맡는다. */
+  /* an unkeyed hash, not a signature: access control is the class OID check on open */
   unsigned long long token = 0x26914cbfd15cafe1ULL;
 
   token ^= (unsigned long long) (unsigned short) volid;
@@ -233,8 +230,6 @@ static inline bool
 internal_lob_marker_parse_locator_fields (const char *data, int size, INTERNAL_LOB_MARKER_LOCATOR_FIELDS * fields,
 					  int *consumed)
 {
-  /* [리뷰] sscanf 파싱이라 선행 공백·+부호·0x 표기도 받아들인다.
-   * 토큰은 수치만 재계산하므로 표기 형식의 엄격성은 보장하지 않는다. */
   char locator_buf[128];
   const char *oid_part = NULL;
   const char *after_token = NULL;

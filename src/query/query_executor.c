@@ -24041,9 +24041,6 @@ qexec_bind_checksum (int count, const DB_VALUE * values)
 bool
 qexec_set_internal_lob_stream_output (xasl_node * xasl, bool to_client)
 {
-  /* [리뷰] 실행마다 출력 컬럼의 스트림 표시를 세우거나 지운다(클론 재사용).
-   * ORDER BY·DISTINCT·GROUP BY·분석 함수가 비교하면 값을 만든다.
-   * 결과 캐시 허용 질의는 to_client가 거짓이다(캐시는 세션 간 공유). */
   REGU_VARIABLE_LIST valp;
   SORT_LIST *sort;
   bool allowed;

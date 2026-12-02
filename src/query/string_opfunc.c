@@ -25560,7 +25560,6 @@ db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
 	}
 
       /* db_make_blob's last argument is a BIT length (int); guard the * 8 against int overflow. */
-      /* [리뷰] db_make_blob의 길이 인자는 비트다. 바이트를 넘겨 7/8이 사라지던 CHAR_TO_BLOB 결함 수정. */
       if (length > INT_MAX / 8)
 	{
 	  error_status = ER_QSTR_BAD_LENGTH;
@@ -25655,8 +25654,6 @@ internal_lob_make_scalar_stream_marker (const INTERNAL_LOB_LOCATOR & locator, ch
 static int
 internal_lob_reject_transport_value (const DB_VALUE * value)
 {
-  /* [리뷰] 업로드·DML 슬롯·스트림 마커는 아직 저장 전 값이라 어떤 식에도 쓰일 수 없다.
-   * 변환·길이 함수 입구가 모두 이 검사를 먼저 한다. */
   if (!internal_lob_marker_is_unresolved_transport (db_value_get_internal_lob_marker (value)))
     {
       return NO_ERROR;
@@ -25701,8 +25698,6 @@ static int
 internal_lob_materialize_if_locator (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * materialized_value,
 				     bool * is_locator)
 {
-  /* [리뷰] 로케이터면 내용을 DB_VALUE 하나로 읽는다. 호출자는 그 값으로 자신을 한 번 재귀 호출한다.
-   * 로케이터·메모리 값 분기를 한 구현으로 두려는 구조. 크기 상한은 호출자가 먼저 막는다. */
   INTERNAL_LOB_LOCATOR locator;
 
   assert (src_value != NULL && materialized_value != NULL && is_locator != NULL);
@@ -25741,8 +25736,6 @@ static int
 internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_TYPE file_type,
 			       DB_VALUE * result_value, bool * is_locator)
 {
-  /* [리뷰] BLOB_TO_BFILE·CLOB_TO_CFILE: 체인을 1MiB 버퍼 하나로 외부 파일에 복사한다(4GiB도 메모리 고정).
-   * 실패하면 만든 외부 파일을 지운다. 로케이터가 아니면 손대지 않고 기존 경로로 넘긴다. */
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   INTERNAL_LOB_LOCATOR locator;
   INTERNAL_LOB_READER reader;
@@ -26009,9 +26002,6 @@ int
 db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value,
 				  bool * is_streamed)
 {
-  /* [리뷰] 값 대신 스칼라 스트림 마커(봉투)를 만든다. 내용은 클라이언트가 커서로 읽는다.
-   * 마커를 읽을 줄 아는 csql·브로커만 대상이고 PL 세션 안이면 만들지 않는다.
-   * is_streamed가 거짓이면 호출자가 기존 변환으로 값을 만든다. */
   INTERNAL_LOB_LOCATOR locator;
   DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src_value);
   int error;

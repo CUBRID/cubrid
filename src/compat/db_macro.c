@@ -3253,9 +3253,6 @@ db_value_is_corrupted (const DB_VALUE * value)
 bool
 db_get_internal_lob_marker_text (const DB_VALUE * value, int marker, DB_TYPE * type, const char **data, int *size)
 {
-  /* [리뷰] STREAM 마커는 CHAR/BIT 값에, 나머지는 CLOB/BLOB 값에만 실린다.
-   * 타입을 먼저 확인해야 문자열 union을 안전하게 읽는다.
-   * BLOB 비트 길이가 8의 배수가 아니면 마커 값이 아니다. */
   DB_TYPE value_type;
   bool is_text;
   bool is_bits;

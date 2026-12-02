@@ -140,8 +140,6 @@ internal_lob_reverse_writer_clear (INTERNAL_LOB_REVERSE_WRITER &writer)
 static unsigned long long
 internal_lob_locator_token (const INTERNAL_LOB_LOCATOR &locator, bool adopted)
 {
-  /* [리뷰] 토큰은 OID·길이·adopted로 결정적으로 계산하는 해시다. 서명 키는 없다(BFILE/CFILE 수준).
-   * 로케이터처럼 생긴 사용자 문자열을 거르는 용도. CAS·클라이언트도 같은 구현을 쓴다. */
   return internal_lob_marker_locator_token (locator.oid.volid, locator.oid.pageid, locator.oid.slotid,
 	 locator.length, oos_pack_identity_stamp (locator.identity_stamp), adopted);
 }
@@ -168,8 +166,6 @@ internal_lob_format_locator (const INTERNAL_LOB_LOCATOR &locator, char *buf, siz
 static int
 internal_lob_check_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator)
 {
-  /* [리뷰] 클래스 실재를 heap_does_exist로 먼저 본다. 위조 OID가 heap_get_class_info를 죽이지 않게.
-   * head 페이지가 그 클래스 LOB 파일 안인지 확인해 drop 뒤 OID 재사용·truncate를 거른다. */
   HFID hfid;
   VFID lob_vfid;
   VPID head_vpid;
@@ -227,8 +223,6 @@ internal_lob_check_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOC
 int
 internal_lob_lock_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator)
 {
-  /* [리뷰] 로케이터를 낸 SELECT는 이미 락을 놓았을 수 있어 open마다 IS 락을 새로 잡는다.
-   * 성공하면 트랜잭션 끝까지 유지된다. 검사 실패 시 unlock은 count만 줄여 기존 상위 락은 남는다. */
   int err;
 
   if (OID_ISNULL (&locator.oid))
@@ -429,9 +423,6 @@ internal_lob_reverse_insert_begin (THREAD_ENTRY *thread_p, const VFID &lob_vfid,
 				   DB_BIGINT total_bytes, DB_BIGINT logical_length,
 				   INTERNAL_LOB_REVERSE_WRITER &writer)
 {
-  /* [리뷰] 청크 하나만 버퍼링하므로 4GiB 값도 메모리는 청크 하나다.
-   * total_bytes는 물리 바이트, logical_length는 BLOB이면 비트다.
-   * 빈 값은 append 없이 end에서 헤더만 있는 청크 하나를 넣는다. */
   DB_BIGINT expected_bytes;
   DB_BIGINT chunk_count;
   int chunk_capacity;
@@ -485,9 +476,6 @@ int
 internal_lob_reverse_insert_append (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WRITER &writer,
 				    DB_BIGINT offset, oos_buffer chunk)
 {
-  /* [리뷰] 범위 끝(offset+size)이 expected_offset과 같아야 한다.
-   * 범위가 여러 청크 창에 걸쳐도 되고, 창이 차면 꼬리 청크부터 넣는다.
-   * total_bytes 0인 writer에 append가 오면 오류다. */
   DB_BIGINT range_end;
   int error;
 
@@ -602,9 +590,6 @@ int
 internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE lob_type,
 		    const INTERNAL_LOB_LOCATOR &source_locator, INTERNAL_LOB_LOCATOR &target_locator)
 {
-  /* [리뷰] 4GiB 값이면 1패스의 OID 벡터가 약 26만 개(약 2MB)가 된다.
-   * 패스 사이에 소스가 바뀌면 청크별 identity stamp 검사로 실패한다.
-   * 호출자가 소스 클래스에 락을 잡는지 볼 것. */
   std::vector<oos_chain_ref> chunks;	/* each chunk's OID and its own identity stamp */
   DB_BIGINT expected_payload_bytes;
   DB_BIGINT seen_payload_bytes = 0;
@@ -850,9 +835,6 @@ internal_lob_read_skip (THREAD_ENTRY *thread_p, INTERNAL_LOB_READER &reader, DB_
 int
 internal_lob_read_open (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, INTERNAL_LOB_READER &reader)
 {
-  /* [리뷰] head 청크의 identity stamp·길이가 로케이터와 다르면 열지 않는다(재사용 슬롯·stale 방어).
-   * 읽는 도중 청크 슬롯이 재사용되면 oos_read_pull의 청크별 검사가 막는다.
-   * 접근 보호는 12번의 클래스 OID 검증이다. 읽기는 저장 바이트를 넘지 않는다. */
   oos_chain_ref ref;
   OOS_RECORD_HEADER header;
   int payload_len = 0;
@@ -1156,7 +1138,6 @@ internal_lob_delete (THREAD_ENTRY *thread_p, const VFID &lob_vfid, const INTERNA
 bool
 internal_lob_parse_locator_string (const char *data, int size, INTERNAL_LOB_LOCATOR *locator)
 {
-  /* [리뷰] 문자열 전체가 로케이터여야 한다(consumed == size). 뒤에 붙은 바이트·내장 NUL은 거부한다. */
   INTERNAL_LOB_MARKER_LOCATOR_FIELDS fields;
   INTERNAL_LOB_LOCATOR parsed_locator;
   int consumed = 0;
@@ -1399,8 +1380,6 @@ internal_lob_decode_disk_length (INTERNAL_LOB_LOCATOR &locator, DB_BIGINT disk_l
 int
 internal_lob_make_locator_db_value (DB_VALUE *value, DB_TYPE lob_type, const INTERNAL_LOB_LOCATOR &locator)
 {
-  /* [리뷰] 행에서 나온 LOB DB_VALUE는 항상 이 로케이터 마커다. 내용은 변환 함수·읽기 커서가 읽는다.
-   * 클래스 OID는 12번 읽기 커서가 IS 락을 잡는 데 쓴다. 서버 내부 복사는 클래스를 보지 않는다. */
   return internal_lob_make_locator_db_value_internal (value, lob_type, locator, false);
 }
 
@@ -1442,8 +1421,6 @@ int
 internal_lob_read_db_value (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, DB_TYPE lob_type,
 			    DB_VALUE *value, TP_DOMAIN *domain)
 {
-  /* [리뷰] 로케이터 내용을 DB_VALUE 하나로 읽는다. DB_VALUE 길이가 int라 fits 검사를 넘으면 거부한다.
-   * 버퍼는 db_private_alloc(NULL)이고 need_clear라 pr_clear_value가 같은 heap으로 해제한다. */
   char *raw_value = NULL;
   DB_BIGINT raw_length_bigint = 0;
   int raw_length;

@@ -3079,9 +3079,6 @@ xlocator_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * lock, LC_
       mobjs->num_objs = 0;
       offset = 0;
 
-      /* [리뷰] true는 compactdb만 넘긴다. unloaddb·locator_fun_get_all_mops는 false.
-       * xlocator_lock_and_fetch_all은 이제 늘 스텁을 준다. upgrade_instances_domain
-       * 쪽 소비가 heap_attrinfo_read_dbvalues뿐인지 확인. */
       /* compactdb asks for the stored inline OOS stubs, to write the record back unchanged.  Everyone else,
        * unloaddb included, needs the values inline (an internal LOB as its locator text), because a CS-mode
        * client cannot resolve an inline OOS slot on its own. */
@@ -6984,9 +6981,6 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	      error_code = ER_FAILED;
 	      goto error2;
 	    }
-	  /* [리뷰] MVCC 비트(insert/delete id 등)는 원 레코드, 나머지 플래그는 재구성 쪽.
-	   * vacuum 전의 삭제된 행이 새 파티션에서 되살아나면 안 된다.
-	   * 마스크가 MVCC 비트를 다 덮는지, HAS_OOS가 재구성 쪽에서 오는지 확인. */
 	  mvcc_header.mvcc_flag = ((mvcc_header.mvcc_flag & OR_RECORD_MVCC_FLAG_MASK)
 				   | (rebuilt_header.mvcc_flag & ~OR_RECORD_MVCC_FLAG_MASK));
 	  error_code = or_mvcc_set_header (&lob_recdes, &mvcc_header);
@@ -7300,9 +7294,6 @@ locator_oos_repl_fail (int error_code, const char *reason)
 int
 locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * recdes, int operation, int attrid)
 {
-  /* [리뷰] 복제 레코드 하나 = 청크 하나 = 슬레이브 삽입 하나.
-   * 마스터 헤더의 chunk_index·total_data_length는 두고 next_chunk_oid만 재링크.
-   * 헤더만 있는 레코드는 빈 internal LOB이라 정당하다. */
   int error_code = NO_ERROR;
   HFID hfid = HFID_INITIALIZER;
   VFID vfid = VFID_INITIALIZER;
@@ -7586,9 +7577,6 @@ static int
 locator_delete_orphan_internal_lobs (THREAD_ENTRY * thread_p, const OID * class_oid,
 				     const HEAP_OOS_REFERENCE_VECTOR & refs)
 {
-  /* [리뷰] 호출 지점은 need_to_abort_oneobj(계속 진행)와 error:(전체 실패) 두 곳.
-   * 실패는 (void)로 버려지고 로더 pending도 비워져 체인이 남을 수 있다.
-   * 참조 없는 체인은 vacuum이 찾지 못하는 누수다. */
   VFID lob_vfid = VFID_INITIALIZER;
   int error_code;
 
@@ -7640,9 +7628,6 @@ locator_delete_moved_internal_lob_intermediates (THREAD_ENTRY * thread_p, const 
 						 const OID * oid, const RECDES * new_recdes,
 						 HEAP_SCANCACHE * scan_cache, bool is_prepared)
 {
-  /* [리뷰] 새 이미지에만 있는 참조(OID 비교)가 이 문장이 만든 중간본이다.
-   * LOB·일반 OOS 둘 다 지운다. 같은 tran 앞 갱신분은 가시 버전에 있어 남는다.
-   * 옛 이미지를 못 읽으면 안 지운다. 누수가 살아 있는 체인 삭제보다 안전. */
   HEAP_OOS_REFERENCE_VECTOR new_refs, old_refs;
   RECDES old_recdes = RECDES_INITIALIZER;
   HEAP_SCANCACHE local_cache;
@@ -9204,9 +9189,6 @@ error:
 static int
 locator_class_has_lob_attribute (THREAD_ENTRY * thread_p, const OID * class_oid, bool * has_lob_out)
 {
-  /* [리뷰] LOB 없는 클래스의 레코드 재읽기를 건너뛰는 비용 절감용이다.
-   * classrepr NULL·오류 없음을 '없음'으로 통과시키는 것은 단위 테스트용.
-   * 운영 경로에서 이 조합이 생길 수 있는지 확인할 것. */
   OR_CLASSREP *classrepr;
   int classrepr_cache_index = -1;
   bool has_lob = false;
@@ -9249,9 +9231,6 @@ locator_resolve_internal_lob_dml_slots (THREAD_ENTRY * thread_p, const OID * cla
 					RECDES * resolved_recdes, LC_COPYAREA ** resolved_area,
 					const heap_pending_record * pending)
 {
-  /* [리뷰] 레코드를 다시 읽고 마커를 씌워 보며 DML 슬롯·로케이터·adopted를 판정한다.
-   * 슬롯·로케이터가 있을 때만 INCLUDE_LOBFILE로 재구성(슬롯 소비·체인 복사).
-   * resolved_area는 재구성했을 때만 non-NULL이고 해제는 호출자가 한다. */
   HEAP_CACHE_ATTRINFO attr_info;
   bool attr_info_inited = false;
   bool has_dml_slot = false;
@@ -9359,9 +9338,6 @@ locator_resolve_internal_lob_dml_slots (THREAD_ENTRY * thread_p, const OID * cla
 	}
       db_value_mark_internal_lob (value, DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR);
       /* An adopted locator is refused, as the XASL path does, rather than sharing a chain it does not own. */
-      /* [리뷰] 클라이언트 레코드는 마커가 붙은 값만 로케이터로 본다(로케이터 모양 문자열은 내용).
-       * 클래스 OID는 heap_does_exist·LOB 파일 소유 검사로 따로 확인한다.
-       * 클라이언트 로케이터는 항상 체인 복사, adopted는 -1404로 거부. */
       if (internal_lob_db_value_is_locator (value, &round_tripped_locator))
 	{
 	  if (round_tripped_locator.adopted)
@@ -10366,8 +10342,6 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 		    HFID pruned_hfid;
 		    OID superclass_oid;
 
-		    /* [리뷰] partition_prune_insert는 recdes의 rep id를 파티션 것으로 바꾼다.
-		     * 같은 recdes가 resolve와 locator_insert_force로 넘어가 그대로 저장된다. */
 		    /* a chain belongs to the partition the row lands in, so prune before the LOB values are resolved */
 		    error_code =
 		      partition_prune_insert (thread_p, &obj->class_oid, &recdes, force_scancache, NULL, pruning_type,
@@ -10848,8 +10822,6 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
     case LC_FLUSH_INSERT_PRUNE_VERIFY:
       /* LC_FLUSH_UPDATE falls through into this case, and an update's attr_info holds only the assigned columns,
        * so the partition key need not be there.  An update already runs with the row's own partition as its class. */
-      /* [리뷰] 변환 동안만 class_oid를 파티션으로 바꾸고 변환 직후 원래 값으로 돌린다.
-       * 뒤의 insert가 루트 기준으로 다시 프루닝해 같은 파티션을 골라야 한다. */
       if (LC_IS_FLUSH_INSERT (operation) && pruning_type != DB_NOT_PARTITIONED_CLASS)
 	{
 	  /* The preparation below stores Internal LOB values in the files of attr_info's class (OOS values wait for the
@@ -11346,8 +11318,6 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
 	  /* Only an insert publishes OOS records, and the tracking state describes the chunks it just wrote.  A delete
 	   * writes none, and moving a row across partitions inserts before it deletes, so a delete that looked at this
 	   * state would consume the LSAs the insert had already taken and leave the queue empty. */
-	  /* [리뷰] 삭제가 이 상태를 보면 이동(삽입 후 삭제)의 LSA를 다시 소비해 큐가 빈다.
-	   * 이동 외에 한 호출에서 삽입·삭제가 겹치는 경로가 더 있는지 확인. */
 	  if (is_insert && heap_recdes_contains_oos (recdes))
 	    {
 	      error_code = locator_repl_log_oos_inserts (thread_p, class_oid, key_dbvalue);
@@ -18149,8 +18119,6 @@ for (int attrid:thread_p->oos_attrids)
 	       * transaction, then release the chain so no later record of the transaction can point at this value. */
 	      int chain_index = locator_oos_repl_find_lob_chain (repl_tdes, attrepr->id);
 
-	      /* [리뷰] UPDATE(require_all=false)에서 체인 없는 LOB은 안 바뀐 컬럼이라 스텁을 둔다.
-	       * 슬레이브의 옛 스텁이 유효하다는 전제다. INSERT는 head까지 온 체인이 필수. */
 	      if (chain_index < 0 && !require_all_oos_attrs)
 		{
 		  /* An UPDATE of other columns leaves this attribute's value, and its chain, untouched. */

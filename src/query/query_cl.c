@@ -540,8 +540,6 @@ query_free_internal_lob_dml_inputs (int var_cnt, DB_VALUE * stream_values, INTER
 
 /* An in-memory LOB value up to this size goes with the request like any other parameter; only a bigger one is
  * streamed through a slot, so a multi-row INSERT of small values is not bounded by the slot count. */
-/* [리뷰] 이 크기 이하 메모리 값은 슬롯 없이 일반 파라미터로 보낸다.
- * 작은 값 다행 INSERT가 문장당 슬롯 상한(1,024)에 묶이지 않게 하려는 것. */
 #define QUERY_INTERNAL_LOB_DML_INLINE_MAX (64 * 1024)
 
 static bool
@@ -656,8 +654,6 @@ query_prepare_internal_lob_dml_inputs (int var_cnt, const DB_VALUE * varptr, con
 	    }
 	  continue;
 	}
-      /* [리뷰] 식 안 LOB(CLOB_TO_CHAR(?) 등)과 작은 값은 내용 그대로 보낸다.
-       * 이 자리의 파일 소스는 거부한다. 파일 소스는 LOB 컬럼 값 자리에만 온다. */
       if ((direct_vars != NULL && !direct_vars[i]) || query_internal_lob_dml_value_is_inline (&varptr[i]))
 	{
 	  /* a LOB parameter inside an expression (CLOB_TO_CHAR (?), ...) is not resolved by the row write, and a
@@ -1009,9 +1005,6 @@ execute_query_with_internal_lob_dml (const XASL_ID * xasl_id, QUERY_ID * query_i
 				     CACHE_TIME * clt_cache_time, CACHE_TIME * srv_cache_time,
 				     const OID * direct_class_oid, const bool * used_vars, const bool * direct_vars)
 {
-  /* [리뷰] 슬롯이 있으면 INIT·조각 전송·END로 실행, 없으면 execute_query.
-   * 자동커밋 플래그를 빼고 보내며, 커밋은 END 뒤 여기서 한다.
-   * INIT 전 세이브포인트로 실패·포기한 스트림이 쓴 체인을 되돌린다. 원 오류는 er_stack으로 보존한다. */
 #if defined(CS_MODE)
   DB_VALUE *stream_values = NULL;
   INTERNAL_LOB_DML_INPUT *inputs = NULL;

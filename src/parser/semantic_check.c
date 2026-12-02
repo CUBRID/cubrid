@@ -307,8 +307,6 @@ static bool pt_is_direct_internal_lob_dml_source (PARSER_CONTEXT * parser, PT_TY
 static bool
 pt_is_internal_lob_literal_source (const PT_NODE * arg)
 {
-  /* [리뷰] 직접 소스로 인정하는 인자는 리터럴(CAST 아래 포함)뿐이다. prepare 때 한 번만 평가하기 때문.
-   * 호스트 변수·NEXT_VALUE·SYS_DATETIME처럼 실행마다 바뀌는 값은 일반 경로로 간다. */
   while (arg != NULL && arg->node_type == PT_EXPR && arg->info.expr.op == PT_CAST)
     {
       arg = arg->info.expr.arg1;
@@ -431,8 +429,6 @@ pt_check_internal_lob_prepare_post (PARSER_CONTEXT * parser, PT_NODE * node, voi
 static void
 pt_allow_direct_internal_lob_file_dml_prepare (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  /* [리뷰] FROM_FILE이 전부 직접 소스 자리 안에 있을 때만 cannot_prepare를 푼다.
-   * 직접 소스 밖 FROM_FILE이 하나라도 있으면 기존 규칙대로 prepare하지 않는다. */
   INTERNAL_LOB_PREPARE_CHECK check = { 0, false, false };
 
   if (statement == NULL || !statement->flag.cannot_prepare_only_internal_lob_file)

@@ -53,8 +53,6 @@ internal_lob_upload_store::erase (payload_map::iterator it)
 /* Uploads a session may keep staged without binding them to a statement; past these a client that uploads and never
  * executes is refused instead of growing temp space for the session's lifetime.  A batch keeps every row's uploads
  * until it runs, so the count is set for batches: an upload costs a temp file of a few pages and a map entry. */
-/* [리뷰] 미실행 업로드 65,536건·남은 업로드 합계 16GiB를 넘으면 새 업로드를 거부한다.
- * 실행되지 않은 채 남는 업로드는 이 상한으로만 막힌다. */
 static const size_t INTERNAL_LOB_UPLOAD_MAX_PENDING = 65536;
 static const DB_BIGINT INTERNAL_LOB_UPLOAD_MAX_STAGED_BYTES = 4 * DB_MAX_INTERNAL_LOB_LENGTH;
 
@@ -183,9 +181,6 @@ int
 internal_lob_upload_store::consume (THREAD_ENTRY *thread_p, INT64 token, const OID *class_oid, DB_TYPE expected_type,
 				    INTERNAL_LOB_LOCATOR &locator)
 {
-  /* [리뷰] 락을 풀고 체인을 만든다. 같은 토큰을 여러 행이 동시에 읽는다(읽기는 오프셋 지정이라 서로 안 밀린다).
-   * 읽는 중엔 use_count 핀 때문에 erase가 pending_erase가 된다.
-   * 같은 문장이 한 토큰을 두 컬럼에 쓰면 체인이 둘 생긴다. */
   FILE_FIND_NTH_CURSOR cursor = FILE_FIND_NTH_CURSOR_INITIALIZER;
   internal_lob_spool_range range = { NULL, 0, 0, &cursor };
   DB_BIGINT data_length, logical_length;

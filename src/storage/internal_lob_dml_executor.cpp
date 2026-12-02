@@ -187,8 +187,6 @@ internal_lob_dml_config_error (int *error_code, const char *reason)
 stream_session *
 internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int config_len, int *error_code)
 {
-  /* [리뷰] kind 2 팩토리. 세션이 XASL 실행을 소유해 END에서 직접 실행한다.
-   * 슬롯은 1~1024개이고 자동커밋 플래그는 거부한다(커밋은 END 뒤 클라이언트). */
   char *ptr;
   char *end;
   int version;

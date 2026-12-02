@@ -46,9 +46,6 @@ namespace cubload
    *    writer inside the batch transaction, so the payload is never staged; control items share the ring to stay
    *    ordered with it.  close () wakes both blocked sides and fails every later push.
    */
-  /* [리뷰] 요청 스레드가 넣고 배치 워커 하나만 꺼내는 링(기본 256슬롯 x 페이지).
-   * 페이로드를 서버에 임시 저장하지 않고 워커가 바로 체인으로 쓴다.
-   * 제어 항목(BEGIN/END/ABORT/BATCH)도 같은 링을 지나 순서를 지킨다. */
   class internal_lob_load_ring
   {
     public:

@@ -5172,8 +5172,6 @@ pt_is_internal_lob_file_source_expr (const PT_NODE * node)
 static int
 pt_fold_internal_lob_direct_source (PARSER_CONTEXT * parser, PT_NODE ** link)
 {
-  /* [리뷰] 직접 소스를 한 번 평가해 auto 파라미터로 바꾸고 마커 종류를 그 호스트 변수에 옮긴다.
-   * FROM_FILE 류는 파일 소스·pending 마커가 되고, heap이 실행 중에 그 원본을 체인으로 쓴다. */
   PT_NODE *source = *link;
   PT_NODE *file_arg = source->info.expr.arg1;
   PT_NODE *value_node;

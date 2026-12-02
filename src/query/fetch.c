@@ -806,8 +806,6 @@ fetch_force_not_const_recursive (REGU_VARIABLE & reguvar)
 int
 fetch_arith_reject_stream_operands (const FETCH_ARITH_ARGS * a)
 {
-  /* [리뷰] 마커는 값이 아니라 봉투다. 연산 피연산자로 오면 길이 초과 오류로 거부한다.
-   * heap_attrinfo_set도 막아 봉투 텍스트가 저장되지 않게 한다. */
   const DB_VALUE *operands[3] = { a->peek_left, a->peek_right, a->peek_third };
   DB_BIGINT length = 0;
   int i;

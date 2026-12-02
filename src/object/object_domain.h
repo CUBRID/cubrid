@@ -314,8 +314,6 @@ static inline bool
 tp_implicit_coercion_not_allowed (DB_TYPE src, DB_TYPE dest)
 {
   /* Block both LOBFILE (BFILE/CFILE) and LOB (BLOB/CLOB). */
-  /* [리뷰] 베이스가 허용하던 CHAR↔CLOB·BIT↔BLOB 암묵 변환을 되돌렸다.
-   * LOB 인자 암묵 변환 거부 규칙의 근거다. 변환은 명시 함수로만 한다. */
   if (TP_IS_LOB_FAMILY_TYPE (src) || TP_IS_LOB_FAMILY_TYPE (dest))
     {
       return true;

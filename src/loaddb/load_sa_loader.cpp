@@ -482,9 +482,6 @@ static bool skip_current_class = false;
 static bool skip_current_instance = false;
 
 /* Internal LOB chains of rows not flushed yet: a dropped row or an ignored flush failure must delete them. */
-/* [리뷰] 아직 flush 안 된 행의 체인. 행이 버려지면 row_start부터 로더가 지운다.
- * 서버가 거부한 행의 체인은 서버(xlocator_force)가 지운다.
- * flush·커밋 뒤에는 무조건 비운다. 그 뒤 소유는 행 또는 서버 몫. */
 static std::vector<INTERNAL_LOB_LOCATOR> ldr_Lob_pending;
 static size_t ldr_Lob_row_start = 0;
 /*
@@ -3693,9 +3690,6 @@ static int
 ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t len, SM_ATTRIBUTE *att,
 				 DB_TYPE expected_type, DB_VALUE *val)
 {
-  /* [리뷰] SA엔 스트림 세션이 없어 값을 행보다 먼저 클래스 LOB 파일에 쓴다.
-   * 행 값은 adopted 로케이터. 일반 로케이터면 복사 경로를 타 체인이 두 벌.
-   * 한도는 DB_MAX_INTERNAL_LOB_LENGTH(스트리밍이라 DB_VALUE precision 아님). */
   int err = NO_ERROR;
   char token_type;
   char expected_token_type;
@@ -3767,8 +3761,7 @@ ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t l
 
   /* The resolved locator is assigned through the workspace, whose memory representation drops the
    * value marker; tell locator force to re-read such records so the heap sink writes a stub. */
-  /* [리뷰] 한 번 켜면 끄지 않는다(SA loaddb 프로세스 한정).
-   * 이후 locator force는 LOB 클래스 레코드를 매번 다시 읽는다. */
+  /* never reset: stays on for the rest of this SA loaddb process */
   thread_get_thread_entry_info ()->internal_lob_adopts_locators = true;
 
   stream_ctx.entry = &found->second;

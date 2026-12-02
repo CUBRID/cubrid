@@ -707,9 +707,6 @@ need_append_dot (const char *val)
 int
 internal_lob_unload_sidecar_open (const char *output_dirname, const char *output_prefix)
 {
-  /* [리뷰] 형식 2 헤더: 매직 + DB 기본 charset·콜레이션.
-   * CLOB/BLOB은 값별 charset이 없어 loaddb가 대상 DB와 비교하려고 남긴다.
-   * 클래스별 파일 모드면 사이드카도 클래스마다 따로 연다. */
   char path[PATH_MAX];
   int written;
 
@@ -806,9 +803,6 @@ static int
 internal_lob_unload_sidecar_write_stream (char lob_type, const char *key, int key_len, DB_BIGINT data_len,
 					  DB_BIGINT bit_length)
 {
-  /* [리뷰] 다운로드 하나로 앞에서 끝까지 1MiB씩 읽어 LZ4 블록으로 쓴다(전체 적재 없음).
-   * stored_len은 압축 뒤에야 알아 고정폭으로 예약했다가 fseeko로 패치한다.
-   * 실패하면 ftruncate로 엔트리를 잘라 뒤 엔트리를 읽을 수 있게 한다. */
   char *buffer = NULL;
   char *comp_buffer = NULL;
   DB_BIGINT offset = 0;
@@ -1021,9 +1015,6 @@ fprint_internal_lob_ref_if_locator (TEXT_OUTPUT * tout, DB_VALUE * value, bool *
       return NO_ERROR;
     }
 
-  /* [리뷰] 키는 서버 로케이터 문자열 그대로다. 행마다 체인을 복사하니 키가 안 겹친다.
-   * 로케이터가 아니면 printed=false로 기존 리터럴 출력(정상 데이터는 안 닿음).
-   * unload_ignore_error면 그 값만 NULL로 쓰고 키 원문을 로그에 남긴다. */
   if (!internal_lob_marker_parse_locator (key, key_len, &logical_length))
     {
       return NO_ERROR;

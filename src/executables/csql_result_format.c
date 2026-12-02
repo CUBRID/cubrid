@@ -1943,9 +1943,6 @@ csql_db_value_as_string (DB_VALUE * value, int *length, const CSQL_ARGUMENT * cs
 	   * instance memory), so the locator is bounded by its bit length, not strlen (). */
 	  int locator_bit_length = 0;
 	  const char *locator_bytes = (const char *) db_get_bit (value, &locator_bit_length);
-	  /* [리뷰] 저장 BLOB 컬럼은 BFILE 경로처럼 로케이터 텍스트만 출력한다.
-	   * BLOB 버퍼는 NUL 종료가 아니라 비트 길이로 경계를 잡는다.
-	   * 로케이터가 8의 배수 비트로 저장된다는 전제다. */
 	  int locator_len = (locator_bit_length > 0) ? ((locator_bit_length + 7) / 8) : 0;
 
 	  if (locator_bytes != NULL && locator_len > 0)
