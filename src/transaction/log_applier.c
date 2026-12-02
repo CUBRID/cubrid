@@ -617,7 +617,7 @@ static int la_change_state (void);
 static void la_write_cut_lsa (const LOG_LSA * cut_lsa);
 static void la_read_cut_lsa (void);
 static void la_remove_cut_lsa (const char *reason);
-static void la_unlink_cut_file (void);
+static int la_unlink_cut_file (void);
 static void la_end_tail_skip (const char *reason);
 static LA_TAIL_ACTION la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr);
 static int la_log_commit (bool update_commit_time);
@@ -7821,7 +7821,7 @@ la_read_cut_lsa (void)
       snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "removed %s (%s@%s): it does not belong to the copied log",
 			      la_Info.cut_path, la_slave_db_name, la_peer_host);
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
-      la_unlink_cut_file ();
+      (void) la_unlink_cut_file ();
       return;
     }
 
@@ -7831,8 +7831,9 @@ la_read_cut_lsa (void)
 
 /*
  * la_unlink_cut_file() - remove the file that keeps the cut
+ *   return: NO_ERROR if the file is gone, ER_HA_GENERIC_ERROR if it is still there
  */
-static void
+static int
 la_unlink_cut_file (void)
 {
   char buffer[LINE_MAX];
@@ -7842,7 +7843,10 @@ la_unlink_cut_file (void)
       snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "failed to remove the cut of the copied log in %s",
 			      la_Info.cut_path);
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+      return ER_HA_GENERIC_ERROR;
     }
+
+  return NO_ERROR;
 }
 
 /*
@@ -7861,7 +7865,7 @@ la_remove_cut_lsa (const char *reason)
 			  LSA_AS_ARGS (&la_Info.cut_lsa), la_slave_db_name, la_peer_host, reason);
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
-  la_unlink_cut_file ();
+  (void) la_unlink_cut_file ();
   LSA_SET_NULL (&la_Info.cut_lsa);
   LSA_SET_NULL (&la_Info.cut_end_lsa);
   la_Info.is_skipping_tail = false;
@@ -8169,10 +8173,12 @@ la_log_commit (bool update_commit_time)
     {
       error = la_commit_transaction ();
 
-      /* the catalog keeps a required LSA past the skip of a dead source's tail: its cut is not needed anymore */
-      if (error == NO_ERROR && !LSA_ISNULL (&la_Info.cut_end_lsa) && la_Info.required_lsa >= la_Info.cut_end_lsa)
+      /* the catalog keeps a required LSA past the skip of a dead source's tail: its cut is not needed anymore.
+       * if the file cannot be removed, keep cut_end_lsa to try again at the next commit; a cut left behind would
+       * make a restarted applier skip records again. */
+      if (error == NO_ERROR && !LSA_ISNULL (&la_Info.cut_end_lsa) && la_Info.required_lsa >= la_Info.cut_end_lsa
+	  && la_unlink_cut_file () == NO_ERROR)
 	{
-	  la_unlink_cut_file ();
 	  LSA_SET_NULL (&la_Info.cut_end_lsa);
 	}
     }
@@ -10380,7 +10386,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
       la_delete_ha_apply_info ();
       (void) la_update_last_deleted_arv_num (la_Info.log_path_lockf_vdes, -1);
-      la_unlink_cut_file ();
+      (void) la_unlink_cut_file ();
 
       la_Info.reinit_copylog = false;
 
