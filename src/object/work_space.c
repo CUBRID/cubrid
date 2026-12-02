@@ -133,8 +133,8 @@ struct ws_deferred_free
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
 };
 
-/* Per thread like the rest of the workspace: with MULTI_CONN_TO_A_SERVER each sub-client thread aborts and frees
- * only the objects of its own workspace. */
+/* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
+ * sub-client thread aborts and frees only the objects of its own workspace. */
 static CUB_THREAD_LOCAL bool ws_Defer_free = false;
 static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
 static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
