@@ -42,6 +42,7 @@ import com.cubrid.jsp.value.NumericValue;
 import com.cubrid.plcsql.builtin.DBMS_OUTPUT;
 import com.cubrid.plcsql.compiler.CoercionScheme;
 import com.cubrid.plcsql.compiler.annotation.Operator;
+import com.cubrid.plcsql.compiler.ast.Unit;
 import com.cubrid.plcsql.compiler.serverapi.ServerConstants;
 import com.cubrid.plcsql.compiler.type.Type;
 import com.cubrid.plcsql.predefined.PlcsqlRuntimeError;
@@ -97,12 +98,28 @@ public class SpLib {
             Server.log(e);
             throw new PROGRAM_ERROR(
                     "cannot find method "
-                            + methodName
+                            + getRoutineName(klass, methodName)
                             + " in the executable binary"
                             + " (hint: try recompiling this stored procedure)");
         } catch (SecurityException e) {
             Server.log(e);
-            throw new PROGRAM_ERROR("cannot use method " + methodName + " for a serurity reason");
+            throw new PROGRAM_ERROR(
+                    "cannot use method "
+                            + getRoutineName(klass, methodName)
+                            + " for a security reason");
+        }
+    }
+
+    // the name of the routine of a method of a generated class, as the server prints it, to show
+    // to users instead of the Java names: dba.pz.g for a package routine, dba.f for a standalone
+    // routine (whose method has the name of the routine)
+    private static String getRoutineName(Class<?> klass, String methodName) {
+        String className = klass.getName();
+        String unit = Unit.decodeClassName(className);
+        if (className.substring(className.lastIndexOf('.') + 1).startsWith("Pckg_")) {
+            return unit + "." + methodName.toLowerCase(Locale.ROOT);
+        } else {
+            return unit;
         }
     }
 
@@ -114,21 +131,25 @@ public class SpLib {
             return method.invoke(null, arg);
         } catch (IllegalAccessException e) {
             Server.log(e);
-            throw new PROGRAM_ERROR(method.getName() + ": illegal access");
+            throw new PROGRAM_ERROR(
+                    getRoutineName(method.getDeclaringClass(), method.getName())
+                            + ": illegal access");
         } catch (IllegalArgumentException e) {
             Server.log(e);
-            throw new PROGRAM_ERROR(method.getName() + ": illegal argument");
+            throw new PROGRAM_ERROR(
+                    getRoutineName(method.getDeclaringClass(), method.getName())
+                            + ": illegal argument");
         } catch (ExceptionInInitializerError e) {
             Server.log(e);
+            String routine = getRoutineName(method.getDeclaringClass(), method.getName());
             Throwable cause = e.getCause();
             if (cause == null) {
                 // unlikely
-                throw new SQL_ERROR(
-                        "error while initializing the package instance of " + method.getName());
+                throw new SQL_ERROR("error while initializing the package instance of " + routine);
             } else {
                 throw new SQL_ERROR(
                         "error while initializing the package instance of "
-                                + method.getName()
+                                + routine
                                 + ": "
                                 + cause.getMessage());
             }
@@ -137,14 +158,16 @@ public class SpLib {
             // and the cause of the failure is not available any more
             Server.log(e);
             throw new SQL_ERROR(
-                    "the package instance of "
-                            + method.getName()
-                            + " failed to be initialized earlier in this session");
+                    "Could not initialize the executable of "
+                            + Unit.decodeClassName(method.getDeclaringClass().getName())
+                            + ": its initialization failed earlier in this session");
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause == null) {
                 // unlikely
-                throw new PROGRAM_ERROR("error while executing " + method.getName());
+                throw new PROGRAM_ERROR(
+                        "error while executing "
+                                + getRoutineName(method.getDeclaringClass(), method.getName()));
             } else {
                 if (cause instanceof Error) {
                     throw (Error) cause;
@@ -156,7 +179,7 @@ public class SpLib {
                     Server.log(cause);
                     throw new PROGRAM_ERROR(
                             "error while executing "
-                                    + method.getName()
+                                    + getRoutineName(method.getDeclaringClass(), method.getName())
                                     + ": "
                                     + cause.getMessage());
                 }
