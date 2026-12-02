@@ -1072,10 +1072,15 @@ repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo)
  *   start_lsa (in) : LSA at which the aborted system operation started
  *
  * Note: A record whose LSA lies after start_lsa was made inside the aborted operation. An update record is
- *       created before the heap update and gets its LSA only after it, so one still without an LSA at this point
- *       belongs to a statement that failed before the row was changed (for example in the foreign key check).
- *       Such a record has nothing to replicate; left alone it would be written at commit with a null LSA and the
- *       applier would receive an update that never happened.
+ *       created without an LSA after the heap update, in locator_update_index, and gets its LSA only at the end of
+ *       locator_update_force (repl_add_update_lsa). A statement that fails in between (writeset key collection, the
+ *       foreign key check) has its row change rolled back, and its record stays without an LSA. Such a record has
+ *       nothing to replicate; left alone it would be written at commit with a null LSA and the applier would receive
+ *       an update that never happened. A record without an LSA cannot be placed against start_lsa, so every
+ *       update record without one is dropped, also one made before it. No completed update is lost that way: an
+ *       update that completed has its LSA, so one without was left by a failed statement, and between creating a
+ *       record and filling its LSA (locator_collect_wset_key, locator_check_foreign_key) no system operation that
+ *       logs a change is opened, so an update in progress does not reach here.
  */
 int
 repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa)
