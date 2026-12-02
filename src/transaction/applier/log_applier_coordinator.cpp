@@ -78,6 +78,12 @@ static bool la_Coordinator_pending_waits_completion = false;
 /* workers whose full queue left a task parked in the last pass, one bit per worker. Note that one bit per worker
  * in a UINT64 holds at most 64 workers; the static_assert below stops the build if the worker limit goes past it. */
 static UINT64 la_Coordinator_pending_room_workers = 0;
+/* workers holding the unfinished predecessors of the tasks la_Coordinator_pending_waits_completion stands for, one
+ * bit per worker (la_gate_get_wait_owners); the commit request for those tasks goes to them alone */
+static UINT64 la_Coordinator_pending_commit_workers = 0;
+/* the latest dependency, as a position (la_gate_lsa_to_int), of those tasks: the workers are asked to commit once
+ * they have applied up to it */
+static std::int64_t la_Coordinator_pending_commit_pos = -1;
 static_assert (LA_MAX_WORKER_COUNT <= 64, "la_Coordinator_pending_room_workers keeps one bit per worker");
 
 /* tasks pushed to the worker queues so far */
@@ -87,6 +93,11 @@ static UINT64 la_Coordinator_queued_count = 0;
  * parked task may wait for, so asking again would only make the workers commit again after their next task. */
 static UINT64 la_Coordinator_requested_completion = UINT64_MAX;
 static UINT64 la_Coordinator_requested_queued = UINT64_MAX;
+/* the same for the requests to some workers only (la_coordinator_request_commit_workers), and the workers asked
+ * since the completion version or queued count changed */
+static UINT64 la_Coordinator_targeted_completion = UINT64_MAX;
+static UINT64 la_Coordinator_targeted_queued = UINT64_MAX;
+static UINT64 la_Coordinator_targeted_workers = 0;
 
 /* the bit for worker w in la_Coordinator_pending_room_workers */
 #define LA_COORDINATOR_WORKER_BIT(w) (1ULL << (w))
@@ -128,6 +139,7 @@ static LOG_LSA la_Coordinator_last_submitted_lsa = LSA_INITIALIZER;
 
 static int la_coordinator_drain_ready (void);
 static void la_coordinator_request_commit (void);
+static void la_coordinator_request_commit_workers (UINT64 worker_mask, std::int64_t request_pos);
 static int la_coordinator_wait_for_commit_order_slot (void);
 static int la_coordinator_wait_for_pending_room (void);
 static int la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int worker);
@@ -186,6 +198,11 @@ la_coordinator_initialize (const LA_COORDINATOR_CONFIG *config)
   la_Coordinator_queued_count = 0;
   la_Coordinator_requested_completion = UINT64_MAX;
   la_Coordinator_requested_queued = UINT64_MAX;
+  la_Coordinator_targeted_completion = UINT64_MAX;
+  la_Coordinator_targeted_queued = UINT64_MAX;
+  la_Coordinator_targeted_workers = 0;
+  la_Coordinator_pending_commit_workers = 0;
+  la_Coordinator_pending_commit_pos = -1;
   LSA_SET_NULL (&la_Coordinator_last_submitted_lsa);
   la_Coordinator_pending_room_workers = 0;
 
@@ -343,6 +360,8 @@ la_coordinator_drain_ready (void)
   /* the route calls of this pass record what the tasks left parked wait for */
   la_Coordinator_pending_waits_dispatch = false;
   la_Coordinator_pending_waits_completion = false;
+  la_Coordinator_pending_commit_workers = 0;
+  la_Coordinator_pending_commit_pos = -1;
   la_Coordinator_pending_room_workers = 0;
   error = la_pending_release_routable (la_coordinator_route, la_coordinator_any_queue_has_room,
 				       la_coordinator_release_parked, &behind_parked);
@@ -356,8 +375,9 @@ la_coordinator_drain_ready (void)
   (void) behind_parked;
   if (la_Coordinator_pending_waits_completion)
     {
-      /* the workers holding those units would keep them uncommitted to the end of the commit interval */
-      la_coordinator_request_commit ();
+      /* the workers holding those units would keep them uncommitted to the end of the commit interval; the other
+       * workers go on with their batches */
+      la_coordinator_request_commit_workers (la_Coordinator_pending_commit_workers, la_Coordinator_pending_commit_pos);
     }
 
   /* a task left parked waits for a completion, for queue room, or for the dispatch of an earlier task that is
@@ -392,6 +412,38 @@ la_coordinator_request_commit (void)
   la_Coordinator_requested_completion = completion;
   la_Coordinator_requested_queued = la_Coordinator_queued_count;
   la_task_queue_request_commit ();
+}
+
+/*
+ * la_coordinator_request_commit_workers - ask the workers in worker_mask to commit their open transactions, unless a
+ *                                         request since the last completion or queued task already asked each of them
+ *   worker_mask(in): bit w for worker w
+ *   request_pos(in): the latest dependency, as a position (la_gate_lsa_to_int), of the parked tasks waiting for them
+ *
+ * Note: a task parked behind units on several workers waits only for the workers holding those units, so only they
+ *       are asked. Asking every worker (la_coordinator_request_commit) would end the batch of every worker at each
+ *       completion while tasks keep parking, and the workers would commit after every task or so.
+ */
+static void
+la_coordinator_request_commit_workers (UINT64 worker_mask, std::int64_t request_pos)
+{
+  UINT64 completion = la_gate_get_completion_version ();
+
+  if (completion != la_Coordinator_targeted_completion || la_Coordinator_queued_count != la_Coordinator_targeted_queued)
+    {
+      la_Coordinator_targeted_completion = completion;
+      la_Coordinator_targeted_queued = la_Coordinator_queued_count;
+      la_Coordinator_targeted_workers = 0;
+    }
+
+  worker_mask &= ~la_Coordinator_targeted_workers;
+  if (worker_mask == 0)
+    {
+      return;
+    }
+
+  la_Coordinator_targeted_workers |= worker_mask;
+  la_task_queue_request_commit_workers (worker_mask, request_pos);
 }
 
 /*
@@ -629,9 +681,10 @@ la_coordinator_release_parked (LA_TASK *task, int worker)
  *   A task whose predecessors are all applied goes to the live worker with the fewest unanswered tasks whose
  *   queue has room. A task whose unfinished predecessors were all dispatched to one worker goes to that worker: it
  *   applies its queue in order on one connection, so the task runs after them, in the same open slave
- *   transaction or a later one. Otherwise the task waits. A waiting task does not ask the workers that hold its
- *   predecessors to commit early: they commit by their own batch limits, so independent tasks keep filling their
- *   batches.
+ *   transaction or a later one. Otherwise the task waits. A task waiting for units on several workers asks only
+ *   the workers that hold them to commit once they have applied up to its dependency
+ *   (la_coordinator_request_commit_workers); the other workers commit by their own batch limits, so independent
+ *   tasks keep filling their batches.
  *
  *   Sending a task to another worker never breaks the order: while a predecessor is unfinished on worker A, the
  *   task can go only to A, and it may go elsewhere only after every predecessor is committed, so their changes
@@ -679,6 +732,9 @@ la_coordinator_route (const LA_TASK *task, int *worker)
       if (wait_reason & 2)
 	{
 	  la_Coordinator_pending_waits_completion = true;
+	  la_Coordinator_pending_commit_workers |= la_gate_get_wait_owners ();
+	  la_Coordinator_pending_commit_pos = MAX (la_Coordinator_pending_commit_pos,
+						   la_gate_lsa_to_int (&task->dependency_lsa));
 	}
 
       return false;
@@ -1302,7 +1358,7 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
    * end of the commit interval, and no completion would come to start the next pass */
   if (la_Coordinator_pending_waits_completion)
     {
-      la_coordinator_request_commit ();
+      la_coordinator_request_commit_workers (la_Coordinator_pending_commit_workers, la_Coordinator_pending_commit_pos);
     }
 
   error = la_pending_push (task);

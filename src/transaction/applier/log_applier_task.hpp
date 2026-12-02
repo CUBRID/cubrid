@@ -61,7 +61,7 @@ struct la_task
 				 * last in its open transaction knows no other worker applies anything between them,
 				 * so one marker range covers both. Units without items are never submitted. */
 
-  UINT64 commit_request_seq;	/* la_task_queue_get_commit_request_seq when the task entered its worker's queue; a
+  UINT64 commit_request_seq;	/* la_task_queue_get_commit_request_seq_of when the task entered its worker's queue; a
 				 * commit request made after that counts for the batch the task opens, however late
 				 * the worker takes the task */
 

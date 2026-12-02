@@ -33,6 +33,7 @@
 #include "log_applier_result_queue.hpp"
 #include "log_applier_clock.hpp"
 #include "error_manager.h"
+#include "heartbeat.h"		/* HB_MAX_APPLY_WORKER_COUNT */
 #include "memory_alloc.h"	/* free_and_init */
 #include "porting.h"
 
@@ -84,6 +85,19 @@ alignas (64) static std::atomic<UINT64> la_Task_queue_wake_seq (0);
  * soon as its queue is empty. A worker reads it after every task: it is kept off the cache line of the queue mutex
  * and counters the coordinator writes for every task it queues. */
 alignas (64) static std::atomic<UINT64> la_Task_queue_commit_request_seq (0);
+/* Requests meant for some workers only (la_task_queue_request_commit_workers). They do not move the global count
+ * above. Each says up to which position the worker has to commit: the latest dependency of the parked tasks that wait
+ * for it. A worker commits once it holds a task at or before that position and has applied its queue up to it, so a
+ * request repeated at every completion does not make it commit after every task, and the other workers are not
+ * asked. A worker waits on the sum of la_Task_queue_wake_seq and its own wake count here. One cache line each:
+ * worker w reads its own after every task, and the coordinator writes only the ones it targets. */
+#define LA_TASK_QUEUE_MAX_WORKERS HB_MAX_APPLY_WORKER_COUNT
+struct alignas (64) la_task_queue_worker_request
+{
+  std::atomic<std::int64_t> pos;	/* -1 when nothing was asked */
+  std::atomic<UINT64> wake_seq;
+};
+static la_task_queue_worker_request la_Task_queue_worker_request[LA_TASK_QUEUE_MAX_WORKERS];
 /* set while the coordinator has read all of the copied log and waits for it to grow; a worker that runs out of tasks
  * then commits at once (la_task_queue_set_caught_up) */
 alignas (64) static std::atomic<bool> la_Task_queue_caught_up (false);
@@ -110,6 +124,12 @@ la_task_queue_init (int worker_count)
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+  assert (worker_count <= LA_TASK_QUEUE_MAX_WORKERS);
+  for (int i = 0; i < LA_TASK_QUEUE_MAX_WORKERS; i++)
+    {
+      la_Task_queue_worker_request[i].pos.store (-1, std::memory_order_relaxed);
+      la_Task_queue_worker_request[i].wake_seq.store (0, std::memory_order_relaxed);
+    }
   for (int i = 0; i < worker_count; i++)
     {
       la_Task_queues[i].head = 0;
@@ -337,6 +357,40 @@ la_task_queue_request_commit (void)
 }
 
 /*
+ * la_task_queue_request_commit_workers() - ask only the workers in worker_mask to commit their open transactions
+ *                                          once they have applied their queues up to request_pos
+ *   worker_mask(in): bit w for worker w
+ *   request_pos(in): the latest dependency, as a position (la_gate_lsa_to_int), of the parked tasks waiting for them
+ *
+ * Note: a parked task waits for the workers that hold its unfinished predecessors; only they need to commit for it to
+ *       move, and only after the predecessors. The others are neither asked nor woken (la_task_queue_get_wake_seq).
+ *       A worker is woken only when its position rises; asking again for the same position changes nothing.
+ */
+void
+la_task_queue_request_commit_workers (UINT64 worker_mask, std::int64_t request_pos)
+{
+  if (worker_mask == 0)
+    {
+      return;
+    }
+
+  pthread_mutex_lock (&la_Task_queue_mutex);
+
+  for (int i = 0; i < la_Task_queue_count; i++)
+    {
+      if ((worker_mask & (1ULL << i))
+	  && request_pos > la_Task_queue_worker_request[i].pos.load (std::memory_order_relaxed))
+	{
+	  la_Task_queue_worker_request[i].pos.store (request_pos, std::memory_order_relaxed);
+	  la_Task_queue_worker_request[i].wake_seq.fetch_add (1, std::memory_order_relaxed);
+	  pthread_cond_broadcast (&la_Task_queues[i].not_empty);
+	}
+    }
+
+  pthread_mutex_unlock (&la_Task_queue_mutex);
+}
+
+/*
  * la_task_queue_set_caught_up() - tell the workers whether the coordinator has read all of the copied log
  *   caught_up(in): true when it waits for the log to grow, false when it hands out a task again
  *
@@ -397,15 +451,31 @@ la_task_queue_get_commit_request_seq (void)
 }
 
 /*
+ * la_task_queue_get_commit_request_pos() - the position up to which a worker was asked to commit
+ *                                          (la_task_queue_request_commit_workers), or -1
+ *   worker(in): index of the worker
+ */
+std::int64_t
+la_task_queue_get_commit_request_pos (int worker)
+{
+  assert (worker >= 0 && worker < LA_TASK_QUEUE_MAX_WORKERS);
+  return la_Task_queue_worker_request[worker].pos.load (std::memory_order_relaxed);
+}
+
+/*
  * la_task_queue_get_wake_seq() - read the wakeup count la_task_queue_pop_many compares against
- *   return: the number of la_task_queue_wake_holding calls so far
+ *   return: the wakeups for every worker so far plus the commit requests for this worker alone that raised its
+ *           position
+ *   worker(in): index of the worker
  */
 UINT64
-la_task_queue_get_wake_seq (void)
+la_task_queue_get_wake_seq (int worker)
 {
   /* bumped under la_Task_queue_mutex, which a holding worker takes before comparing, so no wakeup is lost; the read
    * itself needs no lock, which a worker took on every empty queue in the coordinator's way */
-  return la_Task_queue_wake_seq.load (std::memory_order_relaxed);
+  assert (worker >= 0 && worker < LA_TASK_QUEUE_MAX_WORKERS);
+  return (la_Task_queue_wake_seq.load (std::memory_order_relaxed)
+	  + la_Task_queue_worker_request[worker].wake_seq.load (std::memory_order_relaxed));
 }
 
 /*
@@ -448,7 +518,7 @@ la_task_queue_pop_many (LA_TASK *tasks, int max, int *count, int worker, bool wa
       UINT64 until_ns = la_monotonic_now_ns () + LA_TASK_QUEUE_SPIN_NSEC;
 
       while (queue->queued.load (std::memory_order_relaxed) == 0
-	     && (wait || la_Task_queue_wake_seq.load (std::memory_order_relaxed) == wake_seq)
+	     && (wait || la_task_queue_get_wake_seq (worker) == wake_seq)
 	     && la_monotonic_now_ns () < until_ns)
 	{
 	  la_task_queue_cpu_relax ();
@@ -473,7 +543,7 @@ la_task_queue_pop_many (LA_TASK *tasks, int max, int *count, int worker, bool wa
 
       la_monotonic_deadline (hold_nsec, &abstime);
       while (queue->count == 0 && la_Task_queue_shutdown == false
-	     && la_Task_queue_wake_seq.load (std::memory_order_relaxed) == wake_seq)
+	     && la_task_queue_get_wake_seq (worker) == wake_seq)
 	{
 	  int rc;
 

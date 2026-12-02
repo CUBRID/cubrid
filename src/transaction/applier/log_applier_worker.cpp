@@ -25,6 +25,7 @@
 #include "log_applier_worker.hpp"
 #include "log_applier.h"	/* LA_IS_FLUSH_ERROR */
 #include "log_applier_task_queue.hpp"
+#include "log_applier_gate.hpp"	/* la_gate_lsa_to_int */
 #include "log_applier_clock.hpp"
 #include "log_applier_result_queue.hpp"
 #include "log_applier_debug.hpp"
@@ -474,6 +475,8 @@ struct la_worker_batch
 				 * first task entered the queue, or the worker's last commit if that is later */
   UINT64 answered_request_seq;	/* la_task_queue_get_commit_request_seq when the worker's last commit began; that
 				 * commit answered every request made up to then */
+  std::int64_t first_pos;	/* the earliest position (la_gate_lsa_to_int) of the tasks in the batch; a request
+				 * for this worker up to a position before it does not concern the batch */
 };
 
 /*
@@ -629,6 +632,7 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
   batch.begin_ns = 0;
   batch.commit_request_seq = 0;
   batch.answered_request_seq = 0;
+  batch.first_pos = INT64_MAX;
   taken_count = 0;
   taken_next = 0;
   /* clock readings shared by the tasks taken together: when they were taken, and where the next one starts (the end
@@ -642,6 +646,8 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
       LA_RESULT *result;
       struct timeval task_begin;
       bool trace_task;
+      std::int64_t task_pos;
+      std::int64_t request_pos;
 
       if (taken_next == taken_count)
 	{
@@ -655,11 +661,14 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 	  if (batch.count > 0)
 	    {
 	      /* read before the hold is decided, so a wakeup sent after the decision ends the hold */
-	      UINT64 wake_seq = la_task_queue_get_wake_seq ();
+	      UINT64 wake_seq = la_task_queue_get_wake_seq ((int) context->worker_idx);
 	      /* the coordinator waits for commits, or has read all of the log: do not hold the transaction once the
 	       * queue is empty */
+	      /* a request for this worker covers the batch when it asks up to a task the batch holds; the queue is
+	       * empty, so every task up to that position that came to this worker is applied */
+	      std::int64_t asked_pos = la_task_queue_get_commit_request_pos ((int) context->worker_idx);
 	      bool commit_requested = (la_task_queue_get_commit_request_seq () != batch.commit_request_seq
-				       || la_task_queue_is_caught_up ());
+				       || la_task_queue_is_caught_up () || asked_pos >= batch.first_pos);
 	      UINT64 hold_nsec = commit_requested ? 0 : la_worker_empty_hold_nsec (&batch);
 
 	      if (la_task_queue_pop_many (taken, LA_WORKER_TAKE_MAX_TASKS, &taken_count, context->worker_idx, false,
@@ -701,6 +710,22 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
       task = &taken[taken_next++];
 
       worker->busy = true;
+
+      /* A request for this worker alone asks it to commit the tasks up to a position, for parked tasks that wait for
+       * them. It is answered before the first task past that position, not after it: that task does not concern the
+       * parked ones and may take long to apply, and they would wait for it. */
+      task_pos = la_gate_lsa_to_int (&task->commit_lsa);
+      request_pos = la_task_queue_get_commit_request_pos ((int) context->worker_idx);
+      if (batch.count > 0 && request_pos >= batch.first_pos && task_pos > request_pos)
+	{
+	  error = la_worker_commit_and_report (context, &batch, *worker_applied_item_count, &queue_closed);
+	  next_begin_ns = 0;
+	  if (error != NO_ERROR || queue_closed)
+	    {
+	      /* the task taken is dropped with the queued ones; it was never retired */
+	      break;
+	    }
+	}
 
       if (task->has_statement && batch.count > 0)
 	{
@@ -792,7 +817,9 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 	   * request the worker's last commit answered does not count again: tasks queued before it would otherwise
 	   * each open a batch that is committed after one task. */
 	  batch.commit_request_seq = MAX (task->commit_request_seq, batch.answered_request_seq);
+	  batch.first_pos = INT64_MAX;
 	}
+      batch.first_pos = MIN (batch.first_pos, task_pos);
       batch.count++;
 
       worker->busy = false;
@@ -813,9 +840,12 @@ la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, unsigned lon
 	}
 
       /* A commit request is honoured here as well, not only on an empty queue. The coordinator asks when it cannot go
-       * on without the workers' commits, for example when parked tasks wait for units on several workers. A worker
-       * with tasks still queued did not reach the empty-queue check, so it committed only at the end of its commit
-       * interval, and the parked tasks waited that long. */
+       * on without the workers' commits, for example when parked tasks wait for units on several workers; a worker
+       * with tasks still queued does not reach the empty-queue check and would keep the parked tasks waiting to the
+       * end of its commit interval. A request for this worker alone is answered before the next task past the
+       * position it asks for (above) or on an empty queue, not after the task at hand: the coordinator asks again at
+       * every completion while a task stays parked, so answering after each task would commit after every task of a
+       * long queue before that position. */
       if (task->has_statement || batch.count >= la_Worker_config.batch_max_tasks
 	  || la_monotonic_now_ns () >= la_worker_batch_deadline_ns (&batch)
 	  || la_task_queue_get_commit_request_seq () != batch.commit_request_seq)

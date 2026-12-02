@@ -267,7 +267,7 @@ TEST_CASE ("task queue pop_many takes up to max tasks in FIFO order and the lock
   REQUIRE (la_task_queue_get_queued (0) == 2);
 
   /* fewer waiting than max: takes what is there without waiting */
-  REQUIRE (la_task_queue_pop_many (out, 4, &count, 0, false, 0, la_task_queue_get_wake_seq ()) == NO_ERROR);
+  REQUIRE (la_task_queue_pop_many (out, 4, &count, 0, false, 0, la_task_queue_get_wake_seq (0)) == NO_ERROR);
   REQUIRE (count == 2);
   REQUIRE (out[0].tranid == 4);
   REQUIRE (out[1].tranid == 5);
@@ -285,7 +285,7 @@ TEST_CASE ("task queue ends a hold on an empty queue when woken, including a wak
   REQUIRE (la_task_queue_init (1) == NO_ERROR);
 
   /* a wakeup after the worker read the sequence but before it waits ends the hold at once */
-  UINT64 seq = la_task_queue_get_wake_seq ();
+  UINT64 seq = la_task_queue_get_wake_seq (0);
   la_task_queue_wake_holding ();
   auto start = std::chrono::steady_clock::now ();
   REQUIRE (la_task_queue_pop_many (&out, 1, &count, 0, false, 5000 * 1000 * 1000ULL, seq) == NO_ERROR);
@@ -300,7 +300,7 @@ TEST_CASE ("task queue ends a hold on an empty queue when woken, including a wak
     la_task_queue_wake_holding ();
   });
   start = std::chrono::steady_clock::now ();
-  REQUIRE (la_task_queue_pop_many (&out, 1, &count, 0, false, 5000 * 1000 * 1000ULL, la_task_queue_get_wake_seq ())
+  REQUIRE (la_task_queue_pop_many (&out, 1, &count, 0, false, 5000 * 1000 * 1000ULL, la_task_queue_get_wake_seq (0))
 	   == NO_ERROR);
   waited = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now () - start);
   waker.join ();
@@ -479,7 +479,7 @@ TEST_CASE ("a worker taking its queue down to half wakes the coordinator waiting
     }
 
   /* taking tasks while more than half stay queued does not wake the coordinator: its wait times out */
-  REQUIRE (la_task_queue_pop_many (out, 10, &count, 0, false, 0, la_task_queue_get_wake_seq ()) == NO_ERROR);
+  REQUIRE (la_task_queue_pop_many (out, 10, &count, 0, false, 0, la_task_queue_get_wake_seq (0)) == NO_ERROR);
   REQUIRE (count == 10);
   auto start = std::chrono::steady_clock::now ();
   REQUIRE_FALSE (la_result_queue_wait_for_result (200));
@@ -492,7 +492,7 @@ TEST_CASE ("a worker taking its queue down to half wakes the coordinator waiting
   {
     std::this_thread::sleep_for (std::chrono::milliseconds (50));
     pop_error = la_task_queue_pop_many (out, LA_TASK_QUEUE_CAPACITY / 2, &count, 0, false, 0,
-					la_task_queue_get_wake_seq ());
+					la_task_queue_get_wake_seq (0));
   });
   start = std::chrono::steady_clock::now ();
   REQUIRE_FALSE (la_result_queue_wait_for_result (5000));

@@ -102,6 +102,9 @@ static UINT64 la_Gate_earliest_version = UINT64_MAX;	/* state version the values
 static std::int64_t la_Gate_earliest_undispatched = LA_GATE_NO_POSITION;
 static std::vector<std::int64_t> la_Gate_earliest_of_worker;
 
+/* bit w set when worker w held an unfinished predecessor of the unit the last la_gate_route call told to wait */
+static UINT64 la_Gate_wait_owners = 0;
+
 static LA_GATE_ORDER *la_gate_order_at (int pos);
 static LA_GATE_ORDER *la_gate_order_find (const LOG_LSA *commit_lsa);
 
@@ -749,5 +752,26 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
   /* 1: an unfinished predecessor is not dispatched yet, 2: predecessors on several workers, 3: both */
   *wait_reason = (undispatched ? 1 : 0) | (mixed ? 2 : 0);
 
+  /* the workers holding an unfinished predecessor, for a commit request to them alone (la_gate_get_wait_owners) */
+  la_Gate_wait_owners = 0;
+  for (int w = 0; w < (int) la_Gate_earliest_of_worker.size () && w < 64; w++)
+    {
+      if (la_Gate_earliest_of_worker[w] <= dependency_pos)
+	{
+	  la_Gate_wait_owners |= (1ULL << w);
+	}
+    }
+
   return LA_GATE_ROUTE_WAIT;
+}
+
+/*
+ * la_gate_get_wait_owners() - the workers holding an unfinished predecessor of the unit the last la_gate_route call
+ *                             told to wait
+ *   return: bit w for worker w
+ */
+UINT64
+la_gate_get_wait_owners (void)
+{
+  return la_Gate_wait_owners;
 }

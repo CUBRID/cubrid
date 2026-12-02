@@ -68,5 +68,6 @@ extern UINT64 la_gate_get_completion_version (void);
 /* changes whenever a unit is dispatched to a worker */
 extern UINT64 la_gate_get_dispatch_version (void);
 extern LA_GATE_ROUTE la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason);
+extern UINT64 la_gate_get_wait_owners (void);
 
 #endif /* _LOG_APPLIER_GATE_HPP_ */

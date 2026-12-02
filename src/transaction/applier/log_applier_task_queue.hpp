@@ -25,6 +25,8 @@
 
 #include "log_applier_task.hpp"		/* LA_TASK */
 
+#include <cstdint>
+
 #define LA_TASK_QUEUE_CAPACITY      1024	/* tasks one worker's queue holds: dispatched but not yet taken */
 /* a worker that takes its queue down to this many wakes the coordinator waiting for results, so the coordinator
  * refills it with parked tasks before it runs dry (la_result_queue_wake_waiter) */
@@ -37,9 +39,11 @@ extern bool la_task_queue_is_full (int worker);
 extern int la_task_queue_get_queued (int worker);
 extern int la_task_queue_wait_room (int worker, int timeout_msec, bool *has_room);
 extern void la_task_queue_wake_holding (void);
-extern UINT64 la_task_queue_get_wake_seq (void);
+extern UINT64 la_task_queue_get_wake_seq (int worker);
 extern void la_task_queue_request_commit (void);
 extern UINT64 la_task_queue_get_commit_request_seq (void);
+extern void la_task_queue_request_commit_workers (UINT64 worker_mask, std::int64_t request_pos);
+extern std::int64_t la_task_queue_get_commit_request_pos (int worker);
 extern void la_task_queue_set_caught_up (bool caught_up);
 extern bool la_task_queue_is_caught_up (void);
 extern int la_task_queue_pop_many (LA_TASK *tasks, int max, int *count, int worker, bool wait,

@@ -85,7 +85,7 @@ test_task_try_pop (LA_TASK *task, bool *taken, int worker, UINT64 hold_nsec)
   int count;
   int error;
 
-  error = la_task_queue_pop_many (task, 1, &count, worker, false, hold_nsec, la_task_queue_get_wake_seq ());
+  error = la_task_queue_pop_many (task, 1, &count, worker, false, hold_nsec, la_task_queue_get_wake_seq (worker));
   *taken = (error == NO_ERROR && count == 1);
   return error;
 }
