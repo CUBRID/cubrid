@@ -55,10 +55,12 @@ la_stat_sprint_time (char *buf, int buf_size, DB_VALUE *value)
 }
 
 /*
- * la_stat_print_applyinfo() - print the "Parallel Apply Info" section of applyinfo
+ * la_stat_print_applyinfo() - print the "Parallel Apply Info" section of applyinfo -v
  *   log_path(in): copied log path of the applier
  *   prefix_name(in): database name of the applier
  *   verbose(in): applyinfo -v; prints the remaining columns and one line per worker
+ *
+ *   la_get_applied_log_info calls it only with -v, so the default applyinfo -a output is the one develop prints.
  *
  * Note:
  *   Reads _db_ha_apply_stat and _db_ha_apply_worker_stat. A database without the tables, or an applier that

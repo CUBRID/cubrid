@@ -12154,7 +12154,11 @@ la_get_applied_log_info (const char *database_name, const char *log_path, bool c
       printf ("%-30s : %s\n", "Start time", timebuf);
     }
 
-  la_stat_print_applyinfo (log_path, database_name, verbose);
+  /* only with -v: the default output stays as develop prints it, which scripts and tests compare as a whole */
+  if (verbose)
+    {
+      la_stat_print_applyinfo (log_path, database_name, verbose);
+    }
 
   if (check_replica_info)
     {
