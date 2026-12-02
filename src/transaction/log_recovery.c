@@ -855,12 +855,18 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
    * record that never reached the disk, past the end the analysis found; redo puts back the last MVCC op record it
    * meets, but finds none when the redo range has none, and vacuum would then walk from a page that is not in this log
    * (vacuum_recover_lost_block_data ()).  The cached block goes with it: its records past the end are lost with their
-   * transactions, whose changes are not on the data pages either (WAL), and with no record in the redo range vacuum
-   * looks for the last one backwards from the checkpoint, as the second case above says.  A log that ends with its
-   * end-of-log record ends the analysis there, and the next record is appended in its place (log_rv_analysis_log_end ()):
-   * a header naming that address names a record that never reached the disk too, and vacuum would read the record
-   * recovery writes there as its MVCC op record.  So the cache goes with any address at or past the append address; the
-   * last record itself stays, when the analysis found no end-of-log record and appends after it. */
+   * transactions, whose changes are not on the data pages either (WAL).  A log that ends with its end-of-log record ends
+   * the analysis there, and the next record is appended in its place (log_rv_analysis_log_end ()): a header naming that
+   * address names a record that never reached the disk too, and vacuum would read the record recovery writes there as its
+   * MVCC op record.  So the cache goes with any address at or past the append address; the last record itself stays,
+   * when the analysis found no end-of-log record and appends after it.
+   * The header then names the last MVCC op record that is in the log.  Recovery appends MVCC op records before vacuum
+   * boots (log_recovery_finish_all_postpone () reruns an OOS drop postpone, which appends RVOOS_NOTIFY_VACUUM), each
+   * links to the record the header names, and vacuum stops at a null link both when it rebuilds the lost blocks and
+   * when it walks a block (vacuum_process_log_block ()): the records before the first one recovery appends would never
+   * be vacuumed.  Redo moves the header to any MVCC op record in the redo range, so the search starts at the redo start;
+   * as recovery does not know the blocks in vacuum data yet, it stops at the oldest log page still there, or at a vacuum
+   * complete record as vacuum's own search does. */
   const LOG_LSA rcv_append_lsa = log_Gl.hdr.append_lsa;
   if (!LSA_ISNULL (&log_Gl.hdr.mvcc_op_log_lsa) && !LSA_ISNULL (&end_redo_lsa)
       && (LSA_GT (&log_Gl.hdr.mvcc_op_log_lsa, &end_redo_lsa)
@@ -871,6 +877,19 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 		    "append %lld|%d), its vacuum block cache is reset", LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
 		    LSA_AS_ARGS (&end_redo_lsa), LSA_AS_ARGS (&rcv_append_lsa));
       logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
+
+      const LOG_PAGEID oldest_pageid = logpb_find_oldest_available_page_id (thread_p);
+      if (oldest_pageid == NULL_PAGEID
+	  || vacuum_find_last_mvcc_op_log_lsa (thread_p, &start_redolsa, oldest_pageid - 1, LOG_CS_FORCE_USE,
+					       &log_Gl.hdr.mvcc_op_log_lsa) != NO_ERROR)
+	{
+	  /* left to the search vacuum does from the checkpoint when it boots, as the second case above says */
+	  LSA_SET_NULL (&log_Gl.hdr.mvcc_op_log_lsa);
+	  er_clear ();
+	}
+      er_log_debug (ARG_FILE_LINE,
+		    "log_recovery: the header's mvcc_op_log_lsa is the last MVCC op record up to the redo "
+		    "start %lld|%d: %lld|%d", LSA_AS_ARGS (&start_redolsa), LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa));
     }
 
   log_Gl.chkpt_redo_lsa.store (start_redolsa);
