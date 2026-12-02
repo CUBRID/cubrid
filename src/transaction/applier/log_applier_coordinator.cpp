@@ -545,7 +545,7 @@ la_coordinator_wait_for_pending_room (void)
  *       2. Wait until the in-flight list has a free entry, retiring worker results meanwhile.
  *       3. Record the worker as the owner of the task on the commit-order ring.
  *       4. Push the task into the in-flight list, which takes its apply and gives the dispatch number.
- *       5. Count one more unanswered task of the worker and push the task into its queue.
+ *       5. Count one more queued task (la_Coordinator_queued_count) and push the task into the worker's queue.
  */
 static int
 la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int worker)
@@ -684,9 +684,9 @@ la_coordinator_release_parked (LA_TASK *task, int worker)
  *   worker(out): the chosen worker
  *
  * Note:
- *   A task whose predecessors are all applied goes to the live worker with the fewest unanswered tasks whose
- *   queue has room. A task whose unfinished predecessors were all dispatched to one worker goes to that worker: it
- *   applies its queue in order on one connection, so the task runs after them, in the same open slave
+ *   A task whose predecessors are all applied goes to the live worker with the fewest tasks in its queue, among
+ *   those whose queue has room. A task whose unfinished predecessors were all dispatched to one worker goes to
+ *   that worker: it applies its queue in order on one connection, so the task runs after them, in the same open slave
  *   transaction or a later one. Otherwise the task waits. A task waiting for units on several workers asks only
  *   the workers that hold them to commit once they have applied up to its dependency
  *   (la_coordinator_request_commit_workers); the other workers commit by their own batch limits, so independent

@@ -20,9 +20,9 @@
  * log_applier_pending.cpp - implementation of pending task storage
  *
  * The coordinator parks a task here while its dependency is unsatisfied or the task queue is full, and
- * keeps reading the log instead of waiting. It retries ready tasks as dependencies and queue capacity
- * allow, oldest first. A parked task is always on the gate's
- * commit-order ring, so the list never holds more than the commit-order capacity.
+ * keeps reading the log while the list holds fewer than LA_COORDINATOR_PENDING_MAX tasks; with that many it stops
+ * reading and waits for the list to shrink (la_coordinator_wait_for_pending_room). It retries ready tasks as
+ * dependencies and queue capacity allow, oldest first.
  * Only the coordinator touches the list, so it has no lock.
  *
  * The list holds hundreds of thousands of tasks when the workers fall behind, and the coordinator asks about it

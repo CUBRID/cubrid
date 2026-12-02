@@ -178,8 +178,8 @@ la_task_queue_final (void)
  *   task(in): task to dispatch; copied into the queue
  *   worker(in): index of the worker that applies it
  *
- * Note: the push never waits. Only the coordinator pushes, so a room it saw (la_task_queue_is_full) cannot be
- *       taken by anyone else before it pushes.
+ * Note: the push never waits. Only the coordinator pushes, so a room it saw (la_coordinator_queue_has_room) cannot
+ *       be taken by anyone else before it pushes.
  */
 int
 la_task_queue_push (const LA_TASK *task, int worker)
@@ -227,8 +227,8 @@ la_task_queue_push (const LA_TASK *task, int worker)
 /*
  * la_task_queue_is_full() - check whether one more task fits in a worker's queue
  *
- * Note: takes the queue mutex the workers pop under; the coordinator asks only when the worker has at least
- *       LA_TASK_QUEUE_CAPACITY unanswered tasks (la_coordinator_queue_has_room), since fewer cannot fill it.
+ * Note: takes the queue mutex the workers pop under. Only the unit tests call it; the coordinator reads the count
+ *       without the mutex (la_coordinator_queue_has_room, la_task_queue_get_queued).
  */
 bool
 la_task_queue_is_full (int worker)
