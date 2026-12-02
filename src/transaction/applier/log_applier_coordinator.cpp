@@ -348,6 +348,7 @@ static int
 la_coordinator_drain_ready (void)
 {
   bool behind_parked;
+  UINT64 pass_completion;
   int error;
 
   /* la_coordinator_pending_may_release compares what the parked tasks wait for (completions, dispatches, queue
@@ -356,6 +357,11 @@ la_coordinator_drain_ready (void)
     {
       return NO_ERROR;
     }
+
+  /* A dispatch in this pass can wait for an in-flight slot (la_coordinator_wait_for_inflight_slot) and record a
+   * completion there. A task the pass already left parked may wait for it, so the pass counts only the completions
+   * recorded before it started; a later one makes the next call pass again. */
+  pass_completion = la_gate_get_completion_version ();
 
   /* the route calls of this pass record what the tasks left parked wait for */
   la_Coordinator_pending_waits_dispatch = false;
@@ -381,8 +387,8 @@ la_coordinator_drain_ready (void)
     }
 
   /* a task left parked waits for a completion, for queue room, or for the dispatch of an earlier task that is
-   * itself still parked; none of them changes before the next pass, so the counters now are the ones to compare */
-  la_Coordinator_pending_seen_completion = la_gate_get_completion_version ();
+   * itself still parked; the completions are compared from the start of the pass (above), the dispatches from now */
+  la_Coordinator_pending_seen_completion = pass_completion;
   la_Coordinator_pending_seen_dispatch = la_gate_get_dispatch_version ();
   la_Coordinator_pending_scan_valid = true;
 
