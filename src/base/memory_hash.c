@@ -766,7 +766,7 @@ mht_hash_element (const DB_VALUE * val)
  * mht_valhash - hash a DB_VALUE key for a hash table
  *   return: hash value mod ht_size; 0 for a NULL value
  *   key(in): the DB_VALUE
- *   ht_size(in): size of hash table; UINT_MAX for the whole hash
+ *   ht_size(in): size of hash table
  *
  * Method:
  *   The 64 bits of mht_valhash64 () folded into 32 (mht_foldhash64_to_32 ()).
@@ -782,12 +782,6 @@ mht_valhash (const void *key, const unsigned int ht_size)
     }
 
   hash = mht_foldhash64_to_32 (mht_valhash64 ((const DB_VALUE *) key));
-
-  /* ht_size UINT_MAX asks for the whole hash: hash % UINT_MAX, without the division */
-  if (ht_size == UINT_MAX)
-    {
-      return (hash == UINT_MAX) ? 0 : hash;
-    }
 
   return hash % ht_size;
 }
