@@ -1009,7 +1009,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 semanticQuestions.put(ret, new ServerAPI.SerialOrNot(recordText));
                 return ret;
             } else {
-                throw e; // s007: undeclared id ...
+                throw hintColonForm(
+                        e, Misc.getNormalizedText(ctx.record), fieldName); // s007: undeclared id
             }
         }
     }
@@ -2847,6 +2848,22 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         return new ExprField(ctx, record, f);
     }
 
+    // A trigger block that writes NEW.QTY for a correlation name is told to write :NEW.QTY.
+    // The names are known only when the block is checked, which comes first.
+    private UndeclaredId hintColonForm(UndeclaredId e, String record, String field) {
+        if (!correlationNames.contains(record)) {
+            return e;
+        }
+        return new UndeclaredId(
+                e.line,
+                e.column,
+                e.getMessage()
+                        + ". A correlation name is written with a colon, such as :"
+                        + record
+                        + "."
+                        + field);
+    }
+
     // the name a message shows for a target, such as :NEW.QTY for a field of a correlation name
     private static String nameInMessage(String name) {
         if (name.startsWith(CORRELATION_SYMBOL_PREFIX)) {
@@ -3176,7 +3193,12 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         } else if (split.length == 2) {
 
-            ExprId record = visitNonFuncIdentifier(split[0], ctx); // s432: undeclared id ...
+            ExprId record;
+            try {
+                record = visitNonFuncIdentifier(split[0], ctx); // s432: undeclared id ...
+            } catch (UndeclaredId e) {
+                throw hintColonForm(e, split[0], split[1]);
+            }
             if (!isRecordId(record)) {
                 throw new SemanticError(
                         Misc.getLineColumnOf(ctx), // s433
