@@ -655,6 +655,9 @@ struct cte_proc_node
 	      /* clear correlated subquery list files */ \
 	      if (IS_XASL_INITIAL_STATUS((_x)->status)) \
 		{ \
+		  /* a nested statement starts with no heap or B-tree page held: it may wait for a page, a lock or \
+		   * another thread (CBRD-28426) */ \
+		  assert (!pgbuf_holds_heap_or_btree_page (thread_p)); \
 		  /* execute xasl query */ \
 		  if (_x->sub_xasl_id) \
 		    { \
@@ -1490,6 +1493,9 @@ struct xasl_node
   int query_in_progress;	/* flag which tells if the query is currently executing.  Used by
 				 * qmgr_clear_trans_wakeup() to determine how much of the xasl tree to clean up. */
   int next_scan_on;		/* next scan is initiated ? */
+  int nl_state;			/* a scan of a batched nested-loop join: its entry goes to the row path without
+				 * looking at its batch, and the outer rows left to go that way (QEXEC_NL_ROW_PATH_*,
+				 * run time) */
   int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
   // *INDENT-OFF*
@@ -1512,6 +1518,10 @@ struct xasl_node
 				 * filter on the node (the row loop, the page batch, a worker's clone), merged like them */
   HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
 				 * hjoin_prehash_arm ()), or NULL */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

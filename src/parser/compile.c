@@ -90,6 +90,10 @@ static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node,
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn);
+static PT_NODE *pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
+							 int *continue_walk);
+static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
 
 /*
  * pt_spec_to_oid_attr () - Generate an oid attribute from a resolved spec.
@@ -636,20 +640,30 @@ cleanup:
 static PT_NODE *
 pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
+  PT_NODE *classes = NULL;
   PT_NODE *class_;
   MOP clsmop = NULL;
   int is_class = 0;
 
   if (node->node_type == PT_SPEC)
     {
-      for (class_ = node->info.spec.flat_entity_list; class_; class_ = class_->next)
+      classes = node->info.spec.flat_entity_list;
+    }
+  else if (node->node_type == PT_SELECT)
+    {
+      classes = node->info.query.q.select.fk_reduced_classes;
+    }
+
+  if (classes != NULL)
+    {
+      for (class_ = classes; class_; class_ = class_->next)
 	{
 	  clsmop = class_->info.name.db_object;
 	  if (clsmop == NULL)
 	    {
 	      continue;
 	    }
-	  is_class = db_is_class (clsmop);
+	  is_class = db_is_any_class (clsmop);
 	  if (is_class < 0)
 	    {
 	      PT_ERRORc (parser, class_, er_msg ());
@@ -666,6 +680,17 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 	    }
 
 	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
+	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
+
+	  if (class_->info.name.virt_object != NULL)
+	    {
+	      if (locator_flush_class (class_->info.name.virt_object) != NO_ERROR)
+		{
+		  PT_ERRORc (parser, class_, er_msg ());
+		}
+
+	      class_->info.name.virt_object_chn = locator_get_cache_coherency_number (class_->info.name.virt_object);
+	    }
 	}
     }
 
@@ -690,6 +715,95 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * pt_has_modified_fk_reduced_class () - check whether a PK table removed by a FK join elimination has changed
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *
+ *   parser(in):
+ *   statement(in/out):
+ */
+DB_CLASS_MODIFICATION_STATUS
+pt_has_modified_fk_reduced_class (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
+
+  parser_walk_tree (parser, statement, pt_has_modified_fk_reduced_class_helper, &status, NULL, NULL);
+
+  return status;
+}
+
+/*
+ * pt_check_modified_classes () - check whether any class of a list has changed since its CHN was recorded
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *
+ *   classes(in/out): PT_NAME list
+ *   refetch_decached(in): true = fetch a decached class again and compare its CHN unless a rollback that may
+ *                         have undone a schema change happened since it was recorded, false = take it as modified
+ */
+static DB_CLASS_MODIFICATION_STATUS
+pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
+{
+  PT_NODE *class_;
+  MOP clsmop = NULL;
+  SM_CLASS *sm_class = NULL;
+  int error = NO_ERROR;
+  DB_CLASS_MODIFICATION_STATUS status;
+
+  for (class_ = classes; class_; class_ = class_->next)
+    {
+      clsmop = class_->info.name.db_object;
+
+      if (clsmop == NULL)
+	{
+	  continue;
+	}
+
+      if (clsmop->decached && !refetch_decached)
+	{
+	  /* the class might be aborted. */
+	  return DB_CLASS_MODIFIED;
+	}
+
+      if (refetch_decached && class_->info.name.chn_schema_undo_epoch != tran_get_schema_undo_epoch ())
+	{
+	  /* the CHN may be one of a schema change that was rolled back, and a later change can reach it again */
+	  return DB_CLASS_MODIFIED;
+	}
+
+      error = au_fetch_class_force (clsmop, &sm_class, AU_FETCH_READ);
+      if (error != NO_ERROR)
+	{
+	  if (error == ER_HEAP_UNKNOWN_OBJECT)
+	    {
+	      /* the class might be dropped. */
+	      return DB_CLASS_MODIFIED;
+	    }
+	  return DB_CLASS_ERROR;
+	}
+
+      if (class_->info.name.db_object_chn == NULL_CHN)
+	{
+	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
+	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
+	}
+      else if (class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
+	{
+	  return DB_CLASS_MODIFIED;
+	}
+
+      if (class_->info.name.virt_object != NULL)
+	{
+	  status = pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn);
+	  if (status != DB_CLASS_NOT_MODIFIED)
+	    {
+	      return status;
+	    }
+	}
+    }
+
+  return DB_CLASS_NOT_MODIFIED;
+}
+
+/*
  * pt_has_modified_class_helper -
  *   return:
  *
@@ -702,10 +816,6 @@ static PT_NODE *
 pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   DB_CLASS_MODIFICATION_STATUS *status = (DB_CLASS_MODIFICATION_STATUS *) arg;
-  PT_NODE *class_;
-  MOP clsmop = NULL;
-  SM_CLASS *sm_class = NULL;
-  int error = NO_ERROR;
 
   if (*status != DB_CLASS_NOT_MODIFIED)
     {
@@ -716,64 +826,80 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
   *continue_walk = PT_CONTINUE_WALK;
   if (node->node_type == PT_SPEC)
     {
-      for (class_ = node->info.spec.flat_entity_list; class_; class_ = class_->next)
-	{
-	  clsmop = class_->info.name.db_object;
+      *status = pt_check_modified_classes (node->info.spec.flat_entity_list, false);
+    }
+  else if (node->node_type == PT_SELECT)
+    {
+      *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, false);
+    }
 
-	  if (clsmop == NULL)
-	    {
-	      continue;
-	    }
-
-	  if (clsmop->decached)
-	    {
-	      /* the class might be aborted. */
-	      *status = DB_CLASS_MODIFIED;
-	    }
-	  else
-	    {
-	      error = au_fetch_class_force (clsmop, &sm_class, AU_FETCH_READ);
-	      if (error != NO_ERROR)
-		{
-		  if (error == ER_HEAP_UNKNOWN_OBJECT)
-		    {
-		      /* the class might be dropped. */
-		      *status = DB_CLASS_MODIFIED;
-		    }
-		  else
-		    {
-		      *status = DB_CLASS_ERROR;
-		    }
-		}
-	    }
-	  if (*status != DB_CLASS_NOT_MODIFIED)
-	    {
-	      /* don't revisit leaves */
-	      *continue_walk = PT_STOP_WALK;
-	      break;
-	    }
-
-	  if (sm_get_class_type (sm_class) != SM_CLASS_CT)
-	    {
-	      continue;
-	    }
-
-	  if (class_->info.name.db_object_chn == NULL_CHN)
-	    {
-	      class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
-	    }
-	  else if (class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
-	    {
-	      *status = DB_CLASS_MODIFIED;
-
-	      /* don't revisit leaves */
-	      *continue_walk = PT_STOP_WALK;
-	      break;
-	    }
-	}
+  if (*status != DB_CLASS_NOT_MODIFIED)
+    {
+      /* don't revisit leaves */
+      *continue_walk = PT_STOP_WALK;
     }
 
   return node;
+}
+
+/*
+ * pt_has_modified_fk_reduced_class_helper () - walk helper of pt_has_modified_fk_reduced_class ()
+ *   return:
+ *
+ *   parser(in):
+ *   node(in/out):
+ *   arg(in/out):
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_has_modified_fk_reduced_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  DB_CLASS_MODIFICATION_STATUS *status = (DB_CLASS_MODIFICATION_STATUS *) arg;
+
+  if (*status == DB_CLASS_NOT_MODIFIED && node->node_type == PT_SELECT)
+    {
+      /* a rollback decaches every class even when no schema has changed, so compare the CHN instead */
+      *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+    }
+
+  *continue_walk = (*status == DB_CLASS_NOT_MODIFIED) ? PT_CONTINUE_WALK : PT_STOP_WALK;
+
+  return node;
+}
+
+/*
+ * pt_check_class_chn () - check whether a class or a view has changed since its CHN was recorded
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *   clsmop(in):
+ *   chn(in/out): the recorded CHN; recorded here if it is NULL_CHN
+ */
+static DB_CLASS_MODIFICATION_STATUS
+pt_check_class_chn (MOP clsmop, int *chn)
+{
+  SM_CLASS *sm_class = NULL;
+  int error = NO_ERROR;
+  int current_chn;
+
+  if (clsmop->decached)
+    {
+      /* the class might be aborted. */
+      return DB_CLASS_MODIFIED;
+    }
+
+  error = au_fetch_class_force (clsmop, &sm_class, AU_FETCH_READ);
+  if (error != NO_ERROR)
+    {
+      /* the class might be dropped. */
+      return (error == ER_HEAP_UNKNOWN_OBJECT) ? DB_CLASS_MODIFIED : DB_CLASS_ERROR;
+    }
+
+  current_chn = locator_get_cache_coherency_number (clsmop);
+  if (*chn == NULL_CHN)
+    {
+      *chn = current_chn;
+    }
+
+  return (*chn == current_chn) ? DB_CLASS_NOT_MODIFIED : DB_CLASS_MODIFIED;
 }
 
 /*
@@ -799,6 +925,20 @@ pt_count_entities (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *cont
     }
 
   return node;
+}
+
+/*
+ * pt_is_locked_class_name () - whether a class name of a statement names a class this transaction holds a lock on.
+ *   Such a name is no synonym, since no synonym is created under the name of an existing class; where RENAME TABLE
+ *   has given a class the name of a synonym (CBRD-28480), the class is taken, as name resolution takes it.
+ */
+bool
+pt_is_locked_class_name (const char *name)
+{
+  char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+
+  sm_user_specified_name (name, realname, DB_MAX_IDENTIFIER_LENGTH);
+  return locator_is_locked_class (realname);
 }
 
 /*
@@ -870,30 +1010,38 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 
   /* If it is a synonym name, change it to the target name. */
   class_name = spec->info.spec.entity_name->info.name.original;
-  synonym_mop = db_find_synonym (class_name);
-  if (synonym_mop != NULL)
+  if (!(spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) && !pt_is_locked_class_name (class_name))
     {
-      class_name = db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH);
-      if (class_name == NULL)
+      synonym_mop = db_find_synonym (class_name);
+      if (synonym_mop != NULL)
 	{
+	  class_name = db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH);
+	  if (class_name == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      return error;
+	    }
+	}
+      else
+	{
+	  /* synonym_mop == NULL */
 	  ASSERT_ERROR_AND_SET (error);
-	  return error;
+
+	  if (error == ER_SYNONYM_NOT_EXIST)
+	    {
+	      er_clear ();
+	      error = NO_ERROR;
+	    }
+	  else
+	    {
+	      return error;
+	    }
 	}
     }
   else
     {
-      /* synonym_mop == NULL */
-      ASSERT_ERROR_AND_SET (error);
-
-      if (error == ER_SYNONYM_NOT_EXIST)
-	{
-	  er_clear ();
-	  error = NO_ERROR;
-	}
-      else
-	{
-	  return error;
-	}
+      /* no synonym: clear the error state as a lookup that finds no synonym does */
+      er_clear ();
     }
 
   sm_user_specified_name (class_name, realname, DB_MAX_IDENTIFIER_LENGTH);
