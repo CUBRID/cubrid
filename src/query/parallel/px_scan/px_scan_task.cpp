@@ -40,6 +40,7 @@
 #include "query_hash_join.h"
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
+#include "page_buffer.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -108,6 +109,8 @@ namespace parallel_scan
 	perfmon_initialize_parallel_stats (&thread_ref);
       }
     m_scan_fixes = {};
+    m_bitmap_fixes = {};
+    m_bitmap_heap_step = false;
     if (thread_ref.on_trace)
       {
 	tsc_getticks (&m_start_tick);
@@ -137,21 +140,33 @@ namespace parallel_scan
 	      {
 		continue;
 	      }
-	    const DB_VALUE *map_val = m_pre_execution_info->find_precomp_val (clone_subq->header.id);
-	    if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
-		|| clone_subq->single_tuple->valp->val == nullptr)
+	    if (!clone_subq->is_single_tuple)
 	      {
+		/* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker only
+		 * reads the leader's list; finalize () points the operand back at the clone's own list (CBRD-28426) */
+		QFILE_LIST_ID *leader_list = m_pre_execution_info->find_precomp_list (clone_subq->header.id);
+		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		  {
+		    assert (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		    return ER_QPROC_INVALID_XASLNODE;
+		  }
+		regu->value.srlist_id->list_id = leader_list;
+		clone_subq->status = XASL_SUCCESS;
 		continue;
 	      }
-	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
-	    /* the back-pointer must still resolve to this subquery after unpack and clone; otherwise the
-	       slot rewrite below would clobber an unrelated operand, so report a malformed node up front. */
-	    if (regu->xasl != clone_subq)
+	    const DB_VALUE *map_val = m_pre_execution_info->find_precomp_val (clone_subq->header.id);
+	    /* the leader ran the subquery before the scan, so its value is here; a worker never runs it again: its scan
+	     * keeps its page on that ground (qexec_block_waits_per_row ()). The back-pointer must still resolve to this
+	     * subquery after unpack and clone; otherwise the slot rewrite below would clobber an unrelated operand */
+	    if (map_val == nullptr || clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
+		|| clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
 	      {
 		assert (false);
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 		return ER_QPROC_INVALID_XASLNODE;
 	      }
+	    DB_VALUE *slot = clone_subq->single_tuple->valp->val;
 	    /* release clone's stale operand value, unless it already aliases the target slot. */
 	    if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
 	      {
@@ -173,6 +188,8 @@ namespace parallel_scan
 	    XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
 	  }
       }
+
+    bind_cte_lists ();
 
     if constexpr (ST != SCAN_TYPE::LIST)
       {
@@ -235,6 +252,11 @@ namespace parallel_scan
 		  {
 		    return err_code;
 		  }
+		/* the heap step of a bitmap heap scan keeps its page while the block takes a row only where the main thread
+		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row) */
+		m_scan_id->s.isid.bitmap_keep_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
+						      && m_orig_xasl->spec_list->s_id.s.isid.bitmap_keep_page);
+		m_slot_iterator.set_filter_keeps_page (!qexec_block_waits_per_row (m_xasl));
 		/* the leaf walker drains every key's OIDs through the scan's OID buffer, covering or not */
 		err_code = scan_index_alloc_oid_buffer (&m_scan_id->s.isid);
 		if (err_code != NO_ERROR)
@@ -249,15 +271,25 @@ namespace parallel_scan
 	      }
 	    else
 	      {
-		scan_open_heap_scan (&thread_ref, m_scan_id, false, false, false, S_SELECT,
-				     m_is_fixed, m_is_grouped, spec->single_fetch, spec->s_dbval,
-				     m_xasl->val_list, m_vd, &m_cls_oid, &m_hfid,
-				     cls->cls_regu_list_pred, spec->where_pred, cls->cls_regu_list_rest,
-				     cls->num_attrs_pred, cls->attrids_pred, cls->cache_pred,
-				     cls->num_attrs_rest, cls->attrids_rest, cls->cache_rest,
-				     S_HEAP_SCAN, cls->cache_reserved, cls->cls_regu_list_reserved,
-				     m_is_cached_scan);
+		err_code = scan_open_heap_scan (&thread_ref, m_scan_id, false, false, false, S_SELECT,
+						m_is_fixed, m_is_grouped, spec->single_fetch, spec->s_dbval,
+						m_xasl->val_list, m_vd, &m_cls_oid, &m_hfid,
+						cls->cls_regu_list_pred, spec->where_pred, cls->cls_regu_list_rest,
+						cls->num_attrs_pred, cls->attrids_pred, cls->cache_pred,
+						cls->num_attrs_rest, cls->attrids_rest, cls->cache_rest,
+						S_HEAP_SCAN, cls->cache_reserved, cls->cls_regu_list_reserved,
+						m_is_cached_scan);
+		if (err_code != NO_ERROR)
+		  {
+		    return err_code;
+		  }
 		err_code = scan_start_scan (&thread_ref, m_scan_id);
+	      }
+	    /* stop here: the scans of the next levels set err_code again, and the input handler below must not
+	     * start on a scan that failed to start */
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
 	      }
 	  }
 	else
@@ -310,22 +342,24 @@ namespace parallel_scan
 		else if (specp->type == TARGET_CLASS)
 		  {
 		    bool inner_cached_scan = false;
-		    bool chain_has_dptr = false;
-		    for (xasl_node *cn = m_xasl; cn != nullptr && !chain_has_dptr; cn = cn->scan_ptr)
+		    /* The innermost heap scan of the chain keeps its page unless a node of the chain starts another
+		     * statement or waits for each row: the main thread's question, of the clone's nodes. A subquery
+		     * the leader ran before the scan is only read here: its value or list was given to the clone above.
+		     * An index lookup keeps no page, as in qexec_execute_mainblock_internal (): it would read the next
+		     * key's leaf with the heap page of its last row held, and a parallel index scan fixes a leaf, then
+		     * the row's heap page. With a writer waiting for each page the two orders never end */
+		    bool chain_waits = false;
+		    for (xasl_node *cn = m_xasl; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
 		      {
-			chain_has_dptr = (cn->dptr_list != nullptr);
+			chain_waits = qexec_block_waits_per_row (cn);
 		      }
-		    if (xptr->scan_ptr == NULL)
+		    if (xptr->scan_ptr == NULL && !chain_waits)
 		      {
-			if (!chain_has_dptr)
-			  {
-			    fixed_scan = true;
-			  }
-			else if (!specp->s_id.grouped)
-			  {
-			    inner_cached_scan = true;
-			  }
+			fixed_scan = !IS_ANY_INDEX_ACCESS (specp->access);
 		      }
+		    /* every heap scan of the chain that keeps no page reads from its copy of the page, as the serial
+		     * block's scans do */
+		    inner_cached_scan = (!fixed_scan && !specp->s_id.grouped);
 
 		    /* a partitioned SEMI / ANTI inner, or a following join after one (CBRD-27493), is not advanced
 		     * partition by partition by the main thread's scan-block iteration
@@ -659,6 +693,20 @@ namespace parallel_scan
 	  }
       }
 
+    /* the table subquery operands initialize () pointed at the leader's lists: back to the clone's own list before
+     * the clone is cleared and retired to the pool, where a leader may pick it up */
+    for (xptr = m_xasl; xptr != NULL; xptr = xptr->scan_ptr)
+      {
+	for (xasl_node *clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
+	  {
+	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+	    if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
+	      {
+		regu->value.srlist_id->list_id = clone_subq->list_id;
+	      }
+	  }
+      }
+
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
     /* the leader's runtime filter bound in initialize () is the leader's to free: drop the alias before the clone
      * is cleared and retired to the pool (hjoin_rtf_bind_clone ()), and hand the rows this worker counted on the
@@ -668,6 +716,7 @@ namespace parallel_scan
       {
 	hjoin_rtf_unbind_clone (m_xasl, m_orig_xasl);
       }
+    unbind_cte_lists ();
     if (!m_uses_xasl_clone)
       {
 	/* A worker XASL that is not a cached clone is freed right below, so its compiled expression
@@ -731,9 +780,11 @@ namespace parallel_scan
   void task<result_type, ST>::add_scan_fixes (cubthread::entry &thread_ref, const scan_fixes &since)
   {
     scan_fixes now = read_fixes (thread_ref);
-    m_scan_fixes.fetches += now.fetches - since.fetches;
-    m_scan_fixes.ioreads += now.ioreads - since.ioreads;
-    m_scan_fixes.fetch_time += now.fetch_time - since.fetch_time;
+    scan_fixes &fixes = m_bitmap_heap_step ? m_bitmap_fixes : m_scan_fixes;
+
+    fixes.fetches += now.fetches - since.fetches;
+    fixes.ioreads += now.ioreads - since.ioreads;
+    fixes.fetch_time += now.fetch_time - since.fetch_time;
     scan_add_oos_read_stats (&m_scan_fixes.oos_reads, &since.oos_reads, &now.oos_reads);
   }
 
@@ -808,7 +859,53 @@ namespace parallel_scan
 	return ER_FAILED;
       }
     m_vd = &m_xasl_state->vd;
+    /* the worker runs the clone: a scan it opens finds the clone's CTEs */
+    m_xasl_state->xasl = m_uses_xasl_clone ? m_xasl_clone.xasl : m_xasl_tree;
     return NO_ERROR;
+  }
+
+  /* A CTE runs once, before its readers (qexec_execute_ctes_first ()), and its readers read its result list. A
+   * subquery the worker runs again reads the clone's copy of the CTE, which never ran: it reads the leader's result
+   * instead, without owning it, as the joined scans read the leader's lists (capture_pre_execution_info ()) */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::bind_cte_lists ()
+  {
+    std::vector<XASL_NODE *> ctes;
+
+    collect_run_once_ctes (m_uses_xasl_clone ? m_xasl_clone.xasl : m_xasl_tree, ctes);
+    for (XASL_NODE *cte : ctes)
+      {
+	XASL_NODE *part = cte->proc.cte.non_recursive_part;
+	QFILE_LIST_ID *leader_list_id = m_pre_execution_info->find_cte_list (cte->header.id);
+	QFILE_LIST_ID *leader_part_list_id =
+		part != nullptr ? m_pre_execution_info->find_cte_list (part->header.id) : nullptr;
+	if (leader_list_id == nullptr || leader_part_list_id == nullptr)
+	  {
+	    continue;
+	  }
+	m_borrowed_ctes.push_back ({ cte, cte->status, part->status, cte->list_id, part->list_id });
+	cte->list_id = leader_list_id;
+	part->list_id = leader_part_list_id;
+	part->status = XASL_SUCCESS;
+	/* the clone's copy runs no more: qexec_execute_cte () returns at once */
+	cte->status = XASL_SUCCESS;
+      }
+  }
+
+  /* before the clone is cleared, which would destroy the list its CTEs name: the leader's lists are the leader's */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::unbind_cte_lists ()
+  {
+    for (borrowed_cte &borrowed : m_borrowed_ctes)
+      {
+	XASL_NODE *part = borrowed.cte->proc.cte.non_recursive_part;
+	borrowed.cte->list_id = borrowed.own_list_id;
+	part->list_id = borrowed.own_part_list_id;
+	part->status = borrowed.part_status;
+	borrowed.cte->status = borrowed.cte_status;
+      }
+    /* freed on this worker's heap, which made it */
+    std::vector<borrowed_cte> ().swap (m_borrowed_ctes);
   }
 
   /* Shared OID-drain helper: leaf-path + late-joiner. Returns S_END on completion, S_ERROR with stop=true on terminal failure. */
@@ -997,10 +1094,50 @@ namespace parallel_scan
 
   /* the row loop's work for one row the scan qualified, its values in the value list: S_SUCCESS (written, or
    * dropped by a join or if predicate), or S_ERROR with stop set and the error reported */
+  /* the join rows of the following scans for the current row (or, after the last row, for the rows a batched join
+   * still holds): each goes to the result handler */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  SCAN_CODE task<result_type, ST>::join_rows (cubthread::entry &thread_ref, bool &stop)
+  {
+    SCAN_CODE xs_scan;
+    result_handler<result_type> *result_handler_p = m_result_handler;
+
+    while ((xs_scan = qexec_execute_scan_ptr (&thread_ref, m_xasl->scan_ptr, m_xasl_state, m_scan_func_ptr)) == S_SUCCESS)
+      {
+	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+	  {
+	    result_handler_p->write (&thread_ref, m_xasl->outptr_list);
+	  }
+	else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
+	  {
+	    if (!result_handler_p->write (&thread_ref))
+	      {
+		/* write()'s return is otherwise ignored; a per-row error would be silently
+		 * skipped and diverge from serial. Stop the worker like the S_ERROR path.
+		 * Some write() paths already raise the interrupt; avoid a double move. */
+		if (m_interrupt->get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+		  {
+		    m_err_messages->move_top_error_message_to_this ();
+		    m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		  }
+		stop = true;
+		return S_ERROR;
+	      }
+	  }
+      }
+    if (xs_scan == S_ERROR)
+      {
+	m_err_messages->move_top_error_message_to_this();
+	m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	stop = true;
+	return S_ERROR;
+      }
+    return S_END;
+  }
+
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   SCAN_CODE task<result_type, ST>::row_body (cubthread::entry &thread_ref, bool &stop)
   {
-    SCAN_CODE xs_scan;
     DB_LOGICAL ev_res;
     result_handler<result_type> *result_handler_p = m_result_handler;
 
@@ -1081,6 +1218,12 @@ namespace parallel_scan
 	  {
 	    m_xasl->curr_spec->s_id.qualified_block = true;
 
+	    if (m_xasl->scan_ptr->nl_batch == NULL)
+	      {
+		/* the following scan may keep this worker's rows and join them a batch at a time */
+		qexec_nl_batch_arm_worker (&thread_ref, m_xasl);
+	      }
+
 	    /* handle the scan procedure */
 	    m_xasl->scan_ptr->next_scan_on = false;
 	    /* as qexec_intprt_fnc: rewind a partitioned SEMI / ANTI inner to its first partition (its
@@ -1098,34 +1241,8 @@ namespace parallel_scan
 	      {
 		m_xasl->scan_ptr->memoize_storage->set_key_changed ();
 	      }
-	    while ((xs_scan = qexec_execute_scan_ptr (&thread_ref, m_xasl->scan_ptr, m_xasl_state, m_scan_func_ptr)) == S_SUCCESS)
+	    if (join_rows (thread_ref, stop) == S_ERROR)
 	      {
-		if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
-		  {
-		    result_handler_p->write (&thread_ref, m_xasl->outptr_list);
-		  }
-		else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
-		  {
-		    if (!result_handler_p->write (&thread_ref))
-		      {
-			/* write()'s return is otherwise ignored; a per-row error would be silently
-			 * skipped and diverge from serial. Stop the worker like the S_ERROR path.
-			 * Some write() paths already raise the interrupt; avoid a double move. */
-			if (m_interrupt->get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
-			  {
-			    m_err_messages->move_top_error_message_to_this ();
-			    m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			  }
-			stop = true;
-			return S_ERROR;
-		      }
-		  }
-	      }
-	    if (xs_scan == S_ERROR)
-	      {
-		m_err_messages->move_top_error_message_to_this();
-		m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		stop = true;
 		return S_ERROR;
 	      }
 	    m_xasl->next_scan_on = false;
@@ -1210,6 +1327,11 @@ namespace parallel_scan
       {
 	m_input_handler->enter_worker ();
 	worker_guard.handler = m_input_handler;
+	if (m_input_handler->bitmap_on ())
+	  {
+	    m_slot_iterator.begin_bitmap_index_step (m_input_handler->bitmap ().claim_worker ());
+	    m_scan_id->scan_stats.bitmap_heap = 1;
+	  }
       }
 
     while (!stop)
@@ -1271,6 +1393,11 @@ namespace parallel_scan
 		/* drain_late_joiner_chains calls leave_worker itself; disarm the RAII guard first. */
 		worker_guard.handler = nullptr;
 		drain_late_joiner_chains (thread_ref, stop);
+		if (m_input_handler->bitmap_on ())
+		  {
+		    /* every OID this worker found is recorded: read the heap once the other workers are there too */
+		    bitmap_heap_step (thread_ref, stop);
+		  }
 	      }
 	    m_xasl->curr_spec->s_id.position = S_AFTER;
 	    break;
@@ -1327,6 +1454,249 @@ namespace parallel_scan
 	  }
 	/* drain_slot_oids returns S_END at completion or S_ERROR with stop=true on terminal failure. */
 	(void) drain_slot_oids (thread_ref, stop);
+      }
+
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
+      {
+	/* the rows the following scan still holds in a batch are joined now */
+	if (!stop && m_interrupt->get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+	    && m_xasl->scan_ptr != nullptr && qexec_nl_batch_flush_worker (m_xasl))
+	  {
+	    (void) join_rows (thread_ref, stop);
+	  }
+      }
+  }
+
+  /* INDEX-only, bitmap heap scan: the heap step of one worker. It starts when no worker records any more, takes the
+   * partitions of the heap one by one and reads the recorded pages of each in file order; the rows leave through
+   * drain_slot_oids. */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::bitmap_heap_step (cubthread::entry &thread_ref, bool &stop)
+  {
+    if constexpr (ST == SCAN_TYPE::INDEX)
+      {
+	scan_bitmap_worker *const worker = m_slot_iterator.bitmap_worker_of ();
+	bool dummy = false;
+	int error_code = NO_ERROR;
+	auto raise = [&] ()
+	{
+	  if (m_interrupt->get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	    {
+	      int err_code = m_err_messages->move_top_error_message_to_this ();
+
+	      m_interrupt->set_code (err_code == ER_INTERRUPTED
+				     ? parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD
+				     : parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    }
+	  stop = true;
+	};
+
+	if (!stop && m_input_handler->bitmap ().end_marks (&thread_ref, worker) != NO_ERROR)
+	  {
+	    raise ();
+	  }
+	m_slot_iterator.end_bitmap_index_step (&thread_ref);
+	m_input_handler->bitmap_leave_index_step ();
+	if (stop || !m_input_handler->bitmap_wait_index_step ())
+	  {
+	    return;
+	  }
+
+	/* the heap step is shown as a scan of its own: its time and its own page fixes and reads are counted apart.
+	 * The fixes of what a row sets off (an inner scan of a join, the result's pages) are not the scan's: they
+	 * are counted around the scan's own work only, as add_scan_fixes () does for the lookup in key order. */
+	const bool on_trace = thread_ref.on_trace;
+	TSC_TICKS heap_start_tick;
+	UINT64 heap_pages = 0;
+
+	if (on_trace)
+	  {
+	    tsc_getticks (&heap_start_tick);
+	  }
+	m_bitmap_heap_step = true;
+	auto counted = [&] (auto &&work)
+	{
+	  scan_fixes since = {};
+
+	  if (on_trace)
+	    {
+	      since = read_fixes (thread_ref);
+	    }
+	  auto result = work ();
+	  if (on_trace)
+	    {
+	      add_scan_fixes (thread_ref, since);
+	    }
+	  return result;
+	};
+
+	auto interrupted = [&] () -> bool
+	{
+	  if (m_interrupt->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	    {
+	      return true;
+	    }
+	  if (logtb_get_check_interrupt (&thread_ref)
+	      && logtb_is_interrupted_tran (&thread_ref, true, &dummy, thread_ref.tran_index))
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	      m_err_messages->move_top_error_message_to_this ();
+	      m_interrupt->set_code (parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD);
+	      return true;
+	    }
+	  return false;
+	};
+	auto read_page = [&] (const VPID &vpid, const std::uint64_t *words, int single_slot)
+	{
+	  if (counted ([&] ()
+	  {
+	    return m_slot_iterator.set_bitmap_page (&thread_ref, &vpid, words, single_slot);
+	    })
+	  != NO_ERROR)
+	  {
+	    raise ();
+	    return;
+	  }
+	  (void) drain_slot_oids (thread_ref, stop);
+	};
+
+	scan_bitmap_marks &marks = m_input_handler->bitmap ();
+	const std::uint32_t parts_of_partition = marks.parts_of_partition ();
+	std::uint32_t part;
+	std::uint32_t part_end;
+	/* the pages a worker's loaded table has on offer, a chunk at a time, until none is left */
+	auto read_chunks = [&] (scan_bitmap_worker *from) -> bool
+	{
+	  scan_bitmap_entry chunk[SCAN_BITMAP_CHUNK];
+	  VPID ahead[2 * SCAN_BITMAP_CHUNK];
+	  int n_ahead;
+	  int n;
+	  bool any = false;
+
+	  while (!stop && (n = marks.take_chunk (from, chunk, ahead, &n_ahead)) > 0)
+	    {
+	      any = true;
+	      if (interrupted ())
+		{
+		  stop = true;
+		  break;
+		}
+	      for (int k = 0; k < n_ahead; k += SCAN_BITMAP_CHUNK)
+		{
+		  (void) pgbuf_read_ahead (&thread_ref, &ahead[k], MIN (SCAN_BITMAP_CHUNK, n_ahead - k));
+		}
+	      for (int i = 0; i < n && !stop; i++)
+		{
+		  VPID vpid;
+
+		  marks.page_vpid (chunk[i].page, &vpid);
+		  heap_pages++;
+		  read_page (vpid, chunk[i].w, -1);
+		}
+	    }
+	  return any;
+	};
+
+	marks.enter_partitions ();
+	while (!stop && marks.take_partitions (&part, &part_end))
+	  {
+	    for (std::uint32_t sub = 0; sub < parts_of_partition && !stop; sub++)
+	      {
+		if (counted ([&] ()
+		{
+		  return marks.load (&thread_ref, worker, part, part_end, sub);
+		  }) != NO_ERROR)
+		{
+		  raise ();
+		  break;
+		}
+		(void) read_chunks (worker);
+	      }
+	  }
+	marks.leave_partitions ();
+
+	/* no partition is left: the pages the other workers' tables still have on offer. A key range whose rows lie
+	 * together in the heap marks one partition only, and its pages are shared here. */
+	while (!stop)
+	  {
+	    bool any = false;
+
+	    for (int i = 0; i < marks.workers () && !stop; i++)
+	      {
+		any = read_chunks (marks.worker_at (i)) || any;
+	      }
+	    if (!any)
+	      {
+		if (!marks.loaders_left ())
+		  {
+		    break;
+		  }
+		if (interrupted ())
+		  {
+		    stop = true;
+		    break;
+		  }
+		thread_sleep (0.2);
+	      }
+	  }
+
+	/* the rows whose slot is beyond an entry's width, by the one worker that gets them */
+	if (!stop && counted ([&] ()
+	{
+	  return m_input_handler->bitmap ().take_over (&thread_ref, worker, &error_code);
+	  }))
+	{
+	  OID oid;
+	  SCAN_CODE scan;
+	  UINT64 rows = 0;
+	  VPID last_vpid = VPID_INITIALIZER;
+
+	  while (!stop
+		 && (scan = counted ([&] ()
+	  {
+	    return m_input_handler->bitmap ().next_over (&thread_ref, &oid);
+	    })) == S_SUCCESS)
+	  {
+	    VPID vpid;
+
+	    if ((rows++ & 1023) == 0 && interrupted ())
+	      {
+		stop = true;
+		break;
+	      }
+	    vpid.volid = oid.volid;
+	    vpid.pageid = oid.pageid;
+	    if (!VPID_EQ (&vpid, &last_vpid))
+	      {
+		/* the list is in OID order: a page's rows follow each other */
+		heap_pages++;
+		last_vpid = vpid;
+	      }
+	    read_page (vpid, nullptr, oid.slotid);
+	  }
+	  if (!stop && scan == S_ERROR)
+	    {
+	      raise ();
+	    }
+	}
+	else if (error_code != NO_ERROR)
+	  {
+	    raise ();
+	  }
+
+	m_bitmap_heap_step = false;
+	if (on_trace)
+	  {
+	    TSC_TICKS heap_end_tick;
+	    TSCTIMEVAL tv_diff;
+
+	    tsc_getticks (&heap_end_tick);
+	    tsc_elapsed_time_usec (&tv_diff, heap_end_tick, heap_start_tick);
+	    TSC_ADD_TIMEVAL (m_scan_id->scan_stats.bitmap_heap_time, tv_diff);
+	    m_scan_id->scan_stats.bitmap_heap_fetches += m_bitmap_fixes.fetches;
+	    m_scan_id->scan_stats.bitmap_heap_ioreads += m_bitmap_fixes.ioreads;
+	    m_scan_id->scan_stats.bitmap_heap_pages += heap_pages;
+	  }
       }
   }
 

@@ -61,6 +61,7 @@
 #include "util_func.h"
 #include "xasl.h"
 #include "query_cl.h"
+#include "sp_context_rules.hpp"
 
 #define BUF_SIZE 1024
 
@@ -108,6 +109,8 @@ static int do_get_prepared_statement_info (DB_SESSION * session, int stmt_idx, i
 static int do_set_user_host_variables (DB_SESSION * session, PT_NODE * using_list);
 static int do_cast_host_variables_to_expected_domain (DB_SESSION * session);
 static void db_bind_value_types (PARSER_CONTEXT * parser, int count, const DB_VALUE * values);
+static int db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
+					   int (*do_func) (PARSER_CONTEXT *, PT_NODE *));
 static int do_recompile_and_execute_prepared_statement (DB_SESSION * session, PT_NODE * statement,
 							DB_QUERY_RESULT ** result);
 static int do_replan_statement_with_bind_peek (PARSER_CONTEXT * parser, PT_NODE * statement);
@@ -304,10 +307,12 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
   replan = histogram_bind_watch_check (parser, statement, ws, hinted ? BIND_WATCH_HINT_BAND : BIND_WATCH_BAND, &usable);
   if (!usable)
     {
-      if (statement->flag.hv_pred_plan_unpeeked && histogram_stmt_has_having_hv_predicate (parser, statement))
+      if (statement->flag.hv_pred_plan_unpeeked
+	  && (histogram_stmt_has_having_hv_predicate (parser, statement) || statement->flag.limit_guess_unpeeked))
 	{
 	  /* the plan was chosen with unbound markers on HAVING aggregates the planner prices with a value
-	   * but the fingerprint cannot watch -- COUNT (*) > ? or SUM (x) > ? (CBRD-27811): price them
+	   * but the fingerprint cannot watch -- COUNT (*) > ? or SUM (x) > ? (CBRD-27811) -- or with the
+	   * guessed rows of a LIMIT or ORDERBY_NUM () bound it saw no value of (CBRD-28454): price them
 	   * once with the first values */
 	  return BIND_WATCH_REPLAN;
 	}
@@ -1109,6 +1114,10 @@ db_open_buffer_local (const char *buffer)
 	{
 	  session->parser->flag.is_parsing_static_sql = 1;
 	}
+      if (g_open_buffer_control_flags & PARSER_FOR_IN_ONLY_BIND)
+	{
+	  session->parser->flag.is_in_only_bind = 1;
+	}
 
       session->statements = parser_parse_string_with_escapes (session->parser, buffer, false);
       if (session->statements)
@@ -1668,6 +1677,7 @@ db_compile_statement_local (DB_SESSION * session)
   statement = session->statements[stmt_ndx];
   statement->flag.use_plan_cache = 0;
   parser->flag.needs_bound_hostvar = 0;
+  parser->flag.regu_has_sp_call = 0;
   statement->flag.use_query_cache = 0;
 
   statement->flag.is_system_generated_stmt = parser->flag.is_system_generated_stmt;
@@ -3017,6 +3027,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
 
   typed->include_oid = session->include_oid;
   typed->parser->flag.is_holdable = old_parser->flag.is_holdable;
+  typed->parser->flag.is_in_only_bind = old_parser->flag.is_in_only_bind;
   typed->parser->flag.is_auto_commit = old_parser->flag.is_auto_commit;
   typed->parser->flag.return_generated_keys = old_parser->flag.return_generated_keys;
   typed->parser->flag.is_xasl_pinned_reference = old_parser->flag.is_xasl_pinned_reference;
@@ -3201,6 +3212,42 @@ do_execute_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int
 }
 
 /*
+ * db_do_statement_with_savepoint () - run a statement, inside the statement savepoint when
+ *				      sp_statement_needs_savepoint () says so
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in): the statement
+ *   do_func(in): do_statement () or do_execute_statement ()
+ */
+static int
+db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
+				int (*do_func) (PARSER_CONTEXT *, PT_NODE *))
+{
+  int err;
+
+  if (!sp_statement_needs_savepoint (statement))
+    {
+      return do_func (parser, statement);
+    }
+
+  err = tran_system_savepoint (SP_STATEMENT_SAVEPOINT_NAME);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  sp_statement_savepoint_guard savepoint_guard;
+
+  err = do_func (parser, statement);
+  if (err < NO_ERROR && err != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (SP_STATEMENT_SAVEPOINT_NAME);
+    }
+
+  return err;
+}
+
+/*
  * db_mark_set_operations_stay_queries() - mark the set operations a statement typed again with its bound values is made
  *					    of, to fold into an empty operand instead of a value
  *   return: void
@@ -3245,6 +3292,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   DB_VALUE *val;
   int err = NO_ERROR;
   int server_info_bits;
+  int stmt_type;
 
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_CLASS_MODIFICATION_STATUS cls_status = DB_CLASS_NOT_MODIFIED;
@@ -3336,6 +3384,16 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
   /* forget about any previous compilation errors, if any */
   pt_reset_error (parser);
+
+  stmt_type = db_get_statement_type (session, stmt_ndx + 1);
+  if (sp_stmt_category_of (statement, (PT_NODE_TYPE) stmt_type) == SP_STMT_TCL)
+    {
+      err = sp_check_statement_allowed (SP_STMT_TCL, stmt_type);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+    }
 
   /* get sys_date, sys_time, sys_timestamp, sys_datetime values from the server */
   server_info_bits = 0;		/* init */
@@ -3551,7 +3609,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	}
 
       /* now, execute the statement by calling do_execute_statement() */
-      err = do_execute_statement (parser, statement);
+      err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
       if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
 	    || err == ER_QPROC_RESULT_CACHE_INVALID) && session->stage[stmt_ndx] == StatementPreparedStage)
 	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
@@ -3589,7 +3647,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		      /* the variant's remembered XASL_ID was stale; keep the fresh one */
 		      db_bind_variant_remember (statement);
 		    }
-		  err = do_execute_statement (parser, statement);
+		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
 		}
 	    }
 	  else if (cls_status == DB_CLASS_MODIFIED)
@@ -3677,7 +3735,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	    }
 	}
 
-      err = do_statement (parser, statement);
+      err = db_do_statement_with_savepoint (parser, statement, do_statement);
     }
 
   do_Trigger_involved = false;
@@ -4265,6 +4323,14 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
 
       /* set result cache */
       prepare_info.do_cache = prepared_stmt->info.query.flag.do_cache;
+
+      /* set click counter */
+      prepare_info.is_click_counter = prepared_stmt->flag.is_click_counter;
+    }
+  else if (prepared_stmt->node_type == PT_METHOD_CALL)
+    {
+      /* set method call with a target */
+      prepare_info.is_method_on_target = (prepared_stmt->info.method_call.on_call_target != NULL);
     }
 
   err = set_prepare_info_into_list (&prepare_info, prepared_stmt);
@@ -4275,7 +4341,9 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
 
   parser_walk_tree (prepared_session->parser, prepared_stmt, do_process_prepare_subquery_pre, &prepare_info, NULL,
 		    NULL);
-  if ((err = er_errid ()) != NO_ERROR)
+  /* a warning left by the compilation is not a failure of the walk: e.g. name resolution leaves ER_OBJ_NO_COMPONENTS
+   * for a class without subclasses (ALL class), and a statement folded to false does not go on to clear it */
+  if ((err = er_errid_if_has_error ()) != NO_ERROR)
     {
       goto cleanup;
     }
@@ -4288,7 +4356,14 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
 
   info_len = err;
 
-  err = csession_create_prepared_statement (name, prepared_stmt->alias_print, stmt_info, info_len);
+  {
+    /* CBRD-27351: a SELECT's XASL is cached under its hash text, which may carry the share key
+     * (do_append_share_key ()); EXECUTE looks the plan up by the text registered here */
+    const char *key_text = prepared_session->parser->context.sql_hash_text;
+
+    err = csession_create_prepared_statement (name, key_text != NULL ? key_text : prepared_stmt->alias_print, stmt_info,
+					      info_len);
+  }
 
 cleanup:
   if (err < 0 && name != NULL)
@@ -4400,6 +4475,8 @@ do_get_prepared_statement_info (DB_SESSION * session, int stmt_idx, int *subquer
   statement->info.execute.recompile = prepare_info.recompile;
   statement->info.execute.do_cache = prepare_info.do_cache;
   statement->info.execute.oids_included = prepare_info.oids_included;
+  statement->info.execute.is_click_counter = prepare_info.is_click_counter;
+  statement->info.execute.is_method_on_target = prepare_info.is_method_on_target;
 
   XASL_ID_COPY (&statement->info.execute.xasl_id, &xasl_id);
   statement->info.execute.plan_at_execute = prepare_info.stmt_type == CUBRID_STMT_SELECT && XASL_ID_IS_NULL (&xasl_id);
@@ -5024,6 +5101,20 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
   int err;
   unsigned int save_recompile = statement->flag.recompile;
   int save_level;
+  DB_CLASS_MODIFICATION_STATUS cls_status;
+
+  /* a FK join elimination of the kept tree holds only while the removed PK tables keep their schema */
+  cls_status = pt_has_modified_fk_reduced_class (parser, statement);
+  if (cls_status == DB_CLASS_MODIFIED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  else if (cls_status == DB_CLASS_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
 
   if (statement->xasl_id != NULL)
     {
@@ -5233,6 +5324,12 @@ compile_text:
     }
 
   new_session->is_subsession_for_prepared = true;
+  /* The USING values are values, not variables, so an OUT or IN OUT parameter cannot return into them.
+   * jsp_check_out_args_of_call rejects them there. */
+  if (statement->info.execute.using_list != NULL)
+    {
+      new_session->parser->flag.is_in_only_bind = 1;
+    }
   /* CBRD-27583: the second compilation of this signature, when the bind converts a value of the first one into another
    * type than it planned the position with (a SELECT compiled before its values are bound); the first one stays among
    * the subsessions */
@@ -6419,9 +6516,6 @@ db_get_parser (DB_SESSION * session)
  * db_get_statement() - This function returns session's statement for id
  * arguments: session (IN): compilation session
  * returns: PT_NODE
- *
- * note : This is a debugging function only.
- *
  */
 DB_NODE *
 db_get_statement (DB_SESSION * session, int id)

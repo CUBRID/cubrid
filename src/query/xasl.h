@@ -117,6 +117,13 @@ struct xasl_node_header
     } \
   while (0)
 
+/* stmt_flags of an XASL, about the SQL statement it was generated for */
+#define XASL_STMT_HAS_SP_CALL		0x01	/* a stored procedure is called while it runs */
+#define XASL_STMT_WRITE_CASCADES	0x02	/* it updates or deletes rows, so a foreign key action can follow */
+#define XASL_STMT_FOR_UPDATE		0x04	/* a SELECT ... FOR UPDATE, which locks the rows for write */
+
+struct xasl_stmt_info;
+
 /************************************************************************/
 /* Enumerations                                                         */
 /************************************************************************/
@@ -348,6 +355,7 @@ struct buildlist_proc_node
   bool g_with_rollup;		/* WITH ROLLUP clause for GROUP BY */
   int g_hash_eligible;		/* eligible for hash aggregate evaluation */
   int g_first_tuple;		/* XASL_G_FIRST_TUPLE_*: where a hash GROUP BY keeps each group's first row */
+  int g_order_free;		/* XASL_G_ORDER_*: whether the order of the groups may reach the result */
   int g_hkey_size;		/* group by key size */
   int g_func_count;		/* aggregate function count */
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -570,6 +578,13 @@ struct cte_proc_node
 #define XASL_G_FIRST_TUPLE_OUTPUT   1	/* in the list as it is: WITH ROLLUP sorts every group's first row */
 #define XASL_G_FIRST_TUPLE_NONE     2	/* nowhere: the first row is aggregated like the others */
 
+/* buildlist_proc_node::g_order_free (CBRD-28181): the order of the groups does not reach the result, as long as nothing
+ * reads it before the result is made (a row or group number, a limit, analytics: qexec_gby_order_reaches_result ()) */
+#define XASL_G_ORDER_FREE_SET       0x1	/* the query of a set predicate (IN, EXISTS, ...) */
+#define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
+#define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
+					 * stored routine, ...): the order reaches the result anyway */
+
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
 #define XASL_G_GRBYNUM_FLAG_SCAN_STOP       0x04
@@ -609,6 +624,7 @@ struct cte_proc_node
 							 * NL semi/anti inner in the scan chain: driven per outer row */
 #define XASL_PASS_THROUGH_WRAPPER	(0x1 << 29)	/* this proc takes over the list file its list scan would read, built by its last aptr (a hash join), as its own result when the join wrote this proc's out list (has_pass_through) */
 #define XASL_OUTPUT_READS_SCAN		(0x1 << 30)	/* a BUILDVALUE whose output reads a column of its scans (pt_buildvalue_output_reads_scan ()) */
+#define XASL_NO_ROW_BATCH		(0x1u << 31)	/* the block evaluates an expression whose value changes from row to row (pt_is_result_reuse_safe ()): its scans hold no rows to join later */
 
 #define XASL_IS_FLAGED(x, f)        (((x)->flag & (int) (f)) != 0)
 #define XASL_IS_NL_SEMI_OR_ANTI(x)  (((x)->flag & (int) (XASL_NL_SEMIJOIN | XASL_NL_ANTIJOIN)) != 0)
@@ -636,6 +652,9 @@ struct cte_proc_node
 	      /* clear correlated subquery list files */ \
 	      if (IS_XASL_INITIAL_STATUS((_x)->status)) \
 		{ \
+		  /* a nested statement starts with no heap or B-tree page held: it may wait for a page, a lock or \
+		   * another thread (CBRD-28426) */ \
+		  assert (!pgbuf_holds_heap_or_btree_page (thread_p)); \
 		  /* execute xasl query */ \
 		  if (_x->sub_xasl_id) \
 		    { \
@@ -841,6 +860,8 @@ struct xasl_stream
 
   char *buffer;
   int buffer_size;
+
+  struct xasl_stmt_info *stmt_info;	/* requested by prepare when not NULL (xasl_stream.hpp) */
 };
 
 #define XASL_STREAM_HEADER_PTR(stream) \
@@ -950,12 +971,35 @@ typedef enum
   ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN = 0x1 << 5,	/* used with min/max aggregate. */
   ACCESS_SPEC_FLAG_PRUNE_PER_ROW = 0x1 << 6,	/* a partitioned NL inner walked per outer row prunes its partitions
 						 * by the outer row's join values (CBRD-27866) */
-  ACCESS_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x1 << 7	/* a DML target left to the force-phase reevaluation.
+  ACCESS_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x1 << 7,	/* a DML target left to the force-phase reevaluation.
 								 * Locked at select, as FOR UPDATE, where it does not
 								 * run: see qexec_spec_is_for_update (). */
+  ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
+						 * of the rows the index found (CBRD-28032) */
+  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9	/* reads the result of its share group's producer (CBRD-27351) */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)
+
+/* The table of one worker of a bitmap heap scan and its buckets take the memory of an index scan's key buffer; an
+ * entry (a page number and its slot bits) is found by a 16-bit place. The scan sizes its tables with these
+ * (scan_bitmap_marks::init ()), and the optimizer prices the records of a scan whose pages do not fit them
+ * (qo_plan_decide_bitmap_heap_scan ()). */
+#define BITMAP_HEAP_ENTRY_SIZE		88
+#define BITMAP_HEAP_MAX_BUCKETS		65536
+#define BITMAP_HEAP_TABLE_BUCKETS(buckets, memory) \
+  do \
+    { \
+      (buckets) = 256; \
+      while ((size_t) (buckets) < 2 * ((size_t) (memory) / 96) && (buckets) < BITMAP_HEAP_MAX_BUCKETS) \
+	{ \
+	  (buckets) *= 2; \
+	} \
+    } \
+  while (0)
+#define BITMAP_HEAP_TABLE_ENTRIES(memory, buckets) \
+  MAX (MIN ((int) (((size_t) (memory) - MIN ((size_t) (memory), (size_t) (buckets) * sizeof (unsigned short))) \
+		   / BITMAP_HEAP_ENTRY_SIZE), (int) (buckets) / 2), DISK_SECTOR_NPAGES)
 #define ACCESS_SPEC_SET_FLAG(spec, f)		(ACCESS_SPEC_FLAGS(spec) |= (int) (f))
 #define ACCESS_SPEC_UNSET_FLAG(spec, f)		(ACCESS_SPEC_FLAGS(spec) &= (int) ~(f))
 
@@ -1328,7 +1372,7 @@ struct xasl_node
   DB_VALUE *ordbynum_val;	/* orderby_num() value result */
   REGU_VARIABLE *orderby_limit;	/* the limit to use in top K sorting. Computed from [ordby_num < X] clauses */
 #if defined (SERVER_MODE) || defined (SA_MODE)
-  TP_VALUE_CONVERTER orderby_limit_conv;	/* CBRD-27583: orderby_limit's converter into INTEGER, found at
+  TP_VALUE_CONVERTER orderby_limit_conv;	/* CBRD-27583: orderby_limit's converter into BIGINT, found at
 						 * unpack from its domain; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
@@ -1413,6 +1457,11 @@ struct xasl_node
   OID *class_oid_list;		/* list of class/serial OIDs referenced in the XASL */
   int *class_locks;		/* list of locks for class_oid_list. */
   int *tcard_list;		/* list of #pages of the class OIDs */
+  int stmt_flags;		/* XASL_STMT_* */
+  int n_write_oid_list;		/* size of write_class_oid_list */
+  OID *write_class_oid_list;	/* classes the statement writes that class_locks does not mark IX */
+  int n_read_oid_list;		/* size of read_class_oid_list */
+  OID *read_class_oid_list;	/* classes the statement reads that class_oid_list misses */
   const char *query_alias;
   int dbval_cnt;		/* number of host variables in this XASL */
   bool iscan_oid_order;
@@ -1442,6 +1491,9 @@ struct xasl_node
   int query_in_progress;	/* flag which tells if the query is currently executing.  Used by
 				 * qmgr_clear_trans_wakeup() to determine how much of the xasl tree to clean up. */
   int next_scan_on;		/* next scan is initiated ? */
+  int nl_state;			/* a scan of a batched nested-loop join: its entry goes to the row path without
+				 * looking at its batch, and the outer rows left to go that way (QEXEC_NL_ROW_PATH_*,
+				 * run time) */
   int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
   // *INDENT-OFF*
@@ -1449,6 +1501,9 @@ struct xasl_node
   int executed_parallelism;	/* parallelism of the query */
   memoize::storage *memoize_storage;
   // *INDENT-ON*
+  struct qexec_nl_batch *nl_batch;	/* outer rows a batched nested-loop join holds for this inner scan (run time) */
+  struct qexec_sq_batch *nl_sq_batch;	/* a correlated subquery: the rows its join step holds for it (run time, not
+					 * owned) */
   struct hjoin_runtime_filter *rtf;	/* a hash join's runtime filter on this input's outermost scan (not owned) */
   DB_VALUE *rtf_val;		/* ... and the value list cell its key is fetched into */
   INT64 rtf_rows;		/* ... and the rows this node checked against it and dropped (trace): the thread that
@@ -1461,6 +1516,10 @@ struct xasl_node
 				 * filter on the node (the row loop, the page batch, a worker's clone), merged like them */
   HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
 				 * hjoin_prehash_arm ()), or NULL */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

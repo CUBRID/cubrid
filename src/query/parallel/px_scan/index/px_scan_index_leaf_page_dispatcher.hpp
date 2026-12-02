@@ -45,6 +45,7 @@ namespace parallel_index_scan
 	  m_descent_done (false),
 	  m_ranges (nullptr),
 	  m_current_range_idx (0),
+	  m_release (false),
 	  m_frontier (nullptr),
 	  m_last_key_valid (false),
 	  m_last_key_clear (false)
@@ -59,11 +60,13 @@ namespace parallel_index_scan
 	clear_last_key ();
       }
 
-      /* main-thread: rebinds backing range view and resets cursor. */
-      void init (key_range_list *ranges)
+      /* main-thread: rebinds backing range view and resets cursor. release: the workers let a leaf go once they have
+       * read it, before its rows leave them (the block starts another scan or statement for a row). */
+      void init (key_range_list *ranges, bool release)
       {
 	clear_last_key ();
 	m_ranges = ranges;
+	m_release = release;
 	VPID_SET_NULL (&m_current_leaf_vpid);
 	VPID_SET_NULL (&m_last_leaf_vpid);
 	m_leaf_ended = false;
@@ -99,13 +102,17 @@ namespace parallel_index_scan
       SCAN_CODE descend_to_first_leaf (THREAD_ENTRY *thread_p, SCAN_ID *worker_scan_id, int range_idx,
 				       PAGE_PTR &out_leaf, VPID *out_vpid, INT16 *out_slot_id);
 
-      /* requires m_leaf_mutex; descending only: records the leaf handed out: VPID, LSA and last live key in walk order. */
+      /* requires m_leaf_mutex; a walk whose last leaf is not held (descending, or m_release): records the leaf handed
+       * out: VPID, LSA and last live key in walk order. */
       int save_last_leaf (THREAD_ENTRY *thread_p, PAGE_PTR leaf, bool new_range);
 
       /* requires m_leaf_mutex; descending only: fixes m_current_leaf_vpid only while it links to the last dispatched leaf. */
       int fix_prev_leaf (THREAD_ENTRY *thread_p, PAGE_PTR &out_page);
 
-      /* requires m_leaf_mutex; descending only: finds the first key past m_last_key from the last leaf or the root (or restarts the range). */
+      /* requires m_leaf_mutex; ascending with m_release: fixes m_current_leaf_vpid only while the last dispatched leaf is unchanged. */
+      int fix_next_leaf (THREAD_ENTRY *thread_p, PAGE_PTR &out_page);
+
+      /* requires m_leaf_mutex; as save_last_leaf: finds the first key past m_last_key from the last leaf or the root (or restarts the range). */
       int resume_after_last_key (THREAD_ENTRY *thread_p, SCAN_ID *worker_scan_id, PAGE_PTR &out_page,
 				 INT16 *out_slot_hint);
 
@@ -119,13 +126,19 @@ namespace parallel_index_scan
       /* m_current_range_idx: sole authoritative range cursor; mutex-protected; written only by fetch's descent branch. */
       int m_current_range_idx;
 
-      /* ascending: last dispatched leaf while the chain goes on past it, else nullptr. Its worker keeps it latched until
-       * m_current_leaf_vpid is fixed, so vacuum cannot merge that right leaf into it and free it. Written under
-       * m_leaf_mutex, read without it by workers waiting for the mutex. */
+      /* the workers hold no leaf while a row is out of their hands: an inner scan of a join or a subquery of the row
+       * descends an index from its root, behind a split that waits for the leaf. Set by init. */
+      bool m_release;
+
+      /* ascending, not m_release: last dispatched leaf while the chain goes on past it, else nullptr. Its worker keeps
+       * it latched until m_current_leaf_vpid is fixed, so vacuum cannot merge that right leaf into it and free it.
+       * Written under m_leaf_mutex, read without it by workers waiting for the mutex. */
       std::atomic<PAGE_PTR> m_frontier;
 
       /* descending: last dispatched leaf, mutex-protected. Holding it while fixing its left leaf would invert the latch
-       * order, so its worker releases it; the left link is trusted only while the left leaf still links back to it. */
+       * order, so its worker releases it; the left link is trusted only while the left leaf still links back to it.
+       * ascending with m_release: the same leaf, let go by its worker; its right link is trusted only while the leaf
+       * is unchanged (fix_next_leaf). */
       VPID m_last_leaf_vpid;
       LOG_LSA m_last_leaf_lsa;
       DB_VALUE m_last_key;              /* last live key of the last dispatched leaf; common heap */
