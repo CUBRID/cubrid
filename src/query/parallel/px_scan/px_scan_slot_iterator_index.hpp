@@ -86,6 +86,10 @@ namespace parallel_scan
 	m_slot_walker.cleanup_on_reset (thread_p);
 	m_slot_walker.set_bitmap_worker (nullptr);
       }
+      void set_filter_keeps_page (bool keeps)
+      {
+	m_slot_walker.set_filter_keeps_page (keeps);
+      }
       scan_bitmap_worker *bitmap_worker_of () const
       {
 	return m_bm_worker;

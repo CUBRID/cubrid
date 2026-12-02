@@ -7150,7 +7150,10 @@ failure:
  *   to the value (LEAVE) or enforced over the value the client sends as it is (ENFORCE), as the server receives the
  *   value: an auto-parameter's literal, cast here, has its own domain (its session collation); the client casts a user
  *   or derived position's value into the position's domain - a string takes the position's type in the enforced
- *   collation (LEAVE: the value's), any other value passes an ENFORCE cast as it is; a NULL value has no type
+ *   collation (LEAVE: the value's), any other value passes an ENFORCE cast as it is; a NULL value has no type. A
+ *   compilation that does not set the host variables (a PREPARE without values, or a bind type signature compilation,
+ *   which binds a plain NULL) has no value of the position: a context-typed user position's value will come cast into
+ *   its domain, which stands in for it (CBRD-28413)
  */
 static TP_DOMAIN *
 pt_decide_position_collation (PARSER_CONTEXT * parser, int index, TP_DOMAIN * compiled)
@@ -7161,7 +7164,23 @@ pt_decide_position_collation (PARSER_CONTEXT * parser, int index, TP_DOMAIN * co
     }
   const int user = index < parser->host_var_count ? index : parser->host_var_derived_from[index];
   const TP_DOMAIN *value = pt_host_var_value_domain (parser, user);
-  if (value == NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_NULL)
+  if ((value == NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_NULL) && !parser->flag.set_host_var)
+    {
+      /* the compilation does not set the host variables (set_host_var 0): a PREPARE without values, or a bind type
+       * signature compilation (db_bind_value_types ()), which binds a plain NULL. The plan runs with the values of the
+       * later executions, which the client casts into a context-typed user position's domain first; a NULL of them
+       * passes that domain too (expr_k_hostvar () takes it). A NULL the execution sets (set_host_var 1) is NULL at
+       * every execution of its plan: no stand-in. A LEAVE string keeps the collation of the value, unknown before it
+       * comes: no stand-in */
+      const TP_DOMAIN *expected =
+	parser->host_var_expected_domains != NULL ? parser->host_var_expected_domains[user] : NULL;
+      if (pt_host_var_is_context_typed (expected) && !pt_host_var_is_leave_typed (expected))
+	{
+	  value = pt_host_var_position_domain (parser, user);
+	}
+    }
+  if (value == NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_VARIABLE
+      || TP_DOMAIN_TYPE (value) == DB_TYPE_UNKNOWN)
     {
       return &tp_Null_domain;
     }
@@ -7368,6 +7387,9 @@ struct pt_cte_null_reader
 
 /* the readers noted while parser_generate_xasl generates a statement */
 static PT_CTE_NULL_READER *pt_Cte_null_readers = NULL;
+
+/* parser_generate_xasl () is generating: a call made meanwhile is one for a query of the same statement */
+static bool pt_Generating_xasl = false;
 
 /* note regu (and its value list slot) when it reads column pos of a CTE the recursive part is generating, a column
  * the non-recursive part writes NULL-typed (pt_type_cte_null_readers types it later) */
@@ -10117,6 +10139,15 @@ pt_make_regu_subquery (PARSER_CONTEXT * parser, XASL_NODE * xasl, const UNBOX un
 	      regu->type = TYPE_LIST_ID;
 	      regu->value.srlist_id = srlist_id;
 	      srlist_id->list_id = xasl->list_id;
+	      /* an uncorrelated table subquery (ALL, SOME, IN) runs before the block's scans open too, through this
+	       * regu: run at its first evaluation it would start under the page the evaluating scan holds. One that
+	       * reads a block beyond the one it is in would run again for every execution of that block, whether a
+	       * row evaluates it or not: it stays with its first evaluation, and the optimizer keeps its term out of
+	       * the key filter (check_subquery_pre ()) */
+	      if (XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL))
+		{
+		  xasl->precomp_owner_regu = regu;
+		}
 	    }
 	  else
 	    {
@@ -19110,6 +19141,15 @@ pt_to_outlist (PARSER_CONTEXT * parser, PT_NODE * node_list, SELUPD_LIST ** selu
 		      /* set as linked to regu var */
 		      XASL_SET_FLAG (xasl, XASL_LINK_TO_REGU_VARIABLE);
 		      regu->xasl = xasl;
+		      /* an uncorrelated one runs before the block's scans open, through this regu (pt_make_regu_subquery ()):
+		       * run at its first evaluation it would start under the page the evaluating scan holds, and once in
+		       * every worker of a parallel scan. The flag keeps the order of the list among such items. One that
+		       * reads a block beyond the one it is in stays with the first output row, as a table subquery does */
+		      if (XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL))
+			{
+			  xasl->precomp_owner_regu = regu;
+			  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_OUTPUT_SUBQUERY);
+			}
 		    }
 
 		  if (xasl->is_single_tuple)
@@ -23029,6 +23069,13 @@ pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type)
   /* no optimization for now */
   xasl = pt_to_union_proc (parser, node, proc_type);
 
+  if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0 && parser->flag.limit_guess_priced)
+    {
+      /* a member was charged by a LIMIT it saw no value of (CBRD-28454): the first execution plans the statement
+       * again under the values, as pt_plan_query () marks a SELECT */
+      xasl->header.xasl_flag |= (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED);
+    }
+
   return xasl;
 }
 
@@ -23529,15 +23576,26 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
       xasl = pt_to_buildlist_proc (parser, select_node, plan);
     }
 
+  if (qo_plan_priced_limit_guess (plan))
+    {
+      parser->flag.limit_guess_priced = 1;
+    }
+
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, select_node))
+      && (histogram_stmt_has_hv_predicate (parser, select_node) || parser->flag.limit_guess_priced))
     {
       /* the plan was chosen with unbound host-variable predicate markers (default
        * selectivity), e.g. at PREPARE. The first EXECUTE detects this flag and replans
        * once under the actual bind values; the value-bound regeneration runs with
        * set_host_var on, so its plan does not carry the flag and later executions reuse
-       * the fixed plan. */
+       * the fixed plan. A LIMIT the compilation saw no value of and priced by its guess
+       * (qo_plan_priced_limit_guess (), CBRD-28454), in this query or in a subquery planned
+       * before it, is planned again the same way. */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
 
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
@@ -28399,12 +28457,16 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, statement))
+      && (histogram_stmt_has_hv_predicate (parser, statement) || parser->flag.limit_guess_priced))
     {
       /* same contract as the SELECT producer in pt_plan_query (): the plan was chosen with
        * unbound host-variable predicate markers, so the first execution replans once under
        * the actual bind values */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
   if (xasl != NULL && histogram_bind_watch_candidate (parser, statement))
     {
@@ -29279,12 +29341,16 @@ cleanup:
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, statement))
+      && (histogram_stmt_has_hv_predicate (parser, statement) || parser->flag.limit_guess_priced))
     {
       /* same contract as the SELECT producer in pt_plan_query (): the plan was chosen with
        * unbound host-variable predicate markers, so the first execution replans once under
        * the actual bind values */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
   if (xasl != NULL && histogram_bind_watch_candidate (parser, statement))
     {
@@ -29841,12 +29907,20 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
   bool is_system_generated_stmt;
   PT_COLLECTED_CLASS_OIDS outer;
   bool class_oids_failed = false;
+  bool nested = pt_Generating_xasl;
 
   assert (parser != NULL && node != NULL);
 
   next = node->next;
   node->next = NULL;
   parser->dbval_cnt = 0;
+  if (!nested)
+    {
+      /* a call made while another generates (a subquery pt_to_regu_variable () finds no XASL of) keeps the mark the
+       * queries planned before it left for the statement that holds them (CBRD-28454) */
+      parser->flag.limit_guess_priced = 0;
+    }
+  pt_Generating_xasl = true;
 
   is_system_generated_stmt = node->flag.is_system_generated_stmt;
 
@@ -29861,6 +29935,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
    * and propagate the error messages */
   if (parser->flag.abort || node == NULL)
     {
+      pt_Generating_xasl = nested;
       return NULL;
     }
 
@@ -30007,6 +30082,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
     }
 
   pt_pop_collected_class_oids (&outer);
+  pt_Generating_xasl = nested;
   if (class_oids_failed)
     {
       return NULL;
