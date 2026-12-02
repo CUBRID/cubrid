@@ -1454,6 +1454,56 @@ pt_is_inst_or_inst_num_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 }
 
 /*
+ * pt_is_ddl_node_type () - test whether a statement type is DDL
+ *   return:
+ *   node_type(in):
+ */
+bool
+pt_is_ddl_node_type (PT_NODE_TYPE node_type)
+{
+  switch (node_type)
+    {
+    case PT_ALTER:
+    case PT_ALTER_INDEX:
+    case PT_ALTER_SERIAL:
+    case PT_ALTER_STORED_PROCEDURE:
+    case PT_ALTER_TRIGGER:
+    case PT_ALTER_USER:
+    case PT_CREATE_ENTITY:
+    case PT_CREATE_INDEX:
+    case PT_CREATE_SERIAL:
+    case PT_CREATE_STORED_PROCEDURE:
+    case PT_CREATE_TRIGGER:
+    case PT_CREATE_USER:
+    case PT_DROP:
+    case PT_DROP_INDEX:
+    case PT_DROP_SERIAL:
+    case PT_DROP_STORED_PROCEDURE:
+    case PT_DROP_TRIGGER:
+    case PT_DROP_USER:
+    case PT_GRANT:
+    case PT_RENAME:
+    case PT_REVOKE:
+    case PT_REMOVE_TRIGGER:
+    case PT_RENAME_TRIGGER:
+    case PT_UPDATE_STATS:
+      /* TODO: check it  */
+    case PT_CREATE_SERVER:
+    case PT_DROP_SERVER:
+    case PT_RENAME_SERVER:
+    case PT_ALTER_SERVER:
+    case PT_TRUNCATE:
+    case PT_ALTER_SYNONYM:
+    case PT_CREATE_SYNONYM:
+    case PT_DROP_SYNONYM:
+    case PT_RENAME_SYNONYM:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
  * pt_is_ddl_statement () - test PT_NODE statement types,
  * 			    without exposing internals
  *   return:
@@ -1462,50 +1512,7 @@ pt_is_inst_or_inst_num_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 int
 pt_is_ddl_statement (const PT_NODE * node)
 {
-  if (node)
-    {
-      switch (node->node_type)
-	{
-	case PT_ALTER:
-	case PT_ALTER_INDEX:
-	case PT_ALTER_SERIAL:
-	case PT_ALTER_STORED_PROCEDURE:
-	case PT_ALTER_TRIGGER:
-	case PT_ALTER_USER:
-	case PT_CREATE_ENTITY:
-	case PT_CREATE_INDEX:
-	case PT_CREATE_SERIAL:
-	case PT_CREATE_STORED_PROCEDURE:
-	case PT_CREATE_TRIGGER:
-	case PT_CREATE_USER:
-	case PT_DROP:
-	case PT_DROP_INDEX:
-	case PT_DROP_SERIAL:
-	case PT_DROP_STORED_PROCEDURE:
-	case PT_DROP_TRIGGER:
-	case PT_DROP_USER:
-	case PT_GRANT:
-	case PT_RENAME:
-	case PT_REVOKE:
-	case PT_REMOVE_TRIGGER:
-	case PT_RENAME_TRIGGER:
-	case PT_UPDATE_STATS:
-	  /* TODO: check it  */
-	case PT_CREATE_SERVER:
-	case PT_DROP_SERVER:
-	case PT_RENAME_SERVER:
-	case PT_ALTER_SERVER:
-	case PT_TRUNCATE:
-	case PT_ALTER_SYNONYM:
-	case PT_CREATE_SYNONYM:
-	case PT_DROP_SYNONYM:
-	case PT_RENAME_SYNONYM:
-	  return true;
-	default:
-	  break;
-	}
-    }
-  return false;
+  return node != NULL && pt_is_ddl_node_type (node->node_type);
 }
 
 /*
