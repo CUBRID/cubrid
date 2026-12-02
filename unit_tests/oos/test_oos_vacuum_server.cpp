@@ -33,6 +33,12 @@
 #include "test_oos_error_log.hpp"
 #include "test_oos_server_common.hpp"
 #include "vacuum_oos.hpp"
+#include "thread_entry_task.hpp"
+#include "thread_manager.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1037,6 +1043,45 @@ TEST_F (OosVacuumHeapSeamServer, NotifyConsumerLeavesAMalformedChainAndReclaimsT
 }
 
 // ============================================================================
+// TC-V11e: UPDATE notification consumer — only a vacuum worker runs its log block again, so on any other thread a
+// wait that timed out in the reclaim still stops the server; the rerun then finishes the chain (CBRD-28377)
+// ============================================================================
+TEST_F (OosVacuumHeapSeamServer, NotifyConsumerOutsideAVacuumWorkerStillStopsOnATimedOutWait)
+{
+  OID chain_oid;
+  RECDES chain_rec {};
+  insert_chunk_and_record ("chain whose reclaim waits too long", chain_oid, chain_rec);
+  test_oos_utils::auto_freed_recdes_ptr d1 (&chain_rec, recdes_free_data_area);
+  oos_chain_ref chain = {chain_oid, NULL_LSA};
+  ASSERT_EQ (oos_get_identity_stamp (thread_p, chain_oid, &chain.identity_stamp), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  ASSERT_FALSE (vacuum_is_thread_vacuum_worker (thread_p));
+
+  std::vector<char> notify = oos_test_make_update_drop_notify_payload (hfid, {chain});
+  ASSERT_FALSE (notify.empty ());
+  g_notify_fail_stops = 0;
+  g_notify_fail_stop_error = NO_ERROR;
+  oos_test_set_reclaim_fail_stop_hook (record_notify_fail_stop);
+  oos_test_fail_reclaim_after_chunk_deletes (0, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  er_clear ();
+  const int error_code = vacuum_oos_reclaim_notified_chains (thread_p, notify.data (), (int) notify.size ());
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+  er_clear ();
+
+  EXPECT_EQ (g_notify_fail_stops, 1) << "without a later run of the block a timed-out wait must stop the server";
+  EXPECT_EQ (g_notify_fail_stop_error, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  EXPECT_NE (error_code, ER_VACUUM_OOS_RECLAIM_DEFERRED) << "only a vacuum worker may leave the block for later";
+  EXPECT_TRUE (chunk_is_present (chain_oid)) << "the failed reclaim deleted the chain";
+
+  /* The run after the restart. */
+  EXPECT_EQ (vacuum_oos_reclaim_notified_chains (thread_p, notify.data (), (int) notify.size ()), NO_ERROR);
+  oos_test_set_reclaim_fail_stop_hook (NULL);
+  EXPECT_EQ (g_notify_fail_stops, 1);
+  EXPECT_FALSE (chunk_is_present (chain_oid)) << "the rerun did not reclaim the chain";
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+}
+
+// ============================================================================
 // TC-V11d: an UPDATE's drop runs at a system operation commit only under that operation's own subtransaction
 // MVCCID, as SELECT INCR does in instant lock mode; the commit publishes it (CBRD-27781)
 // ============================================================================
@@ -1123,6 +1168,128 @@ TEST_F (OosVacuumHeapSeamServer, EagerDeleteReclaimsLiveReferenceAndSkipsStaleOn
   EXPECT_TRUE (chunk_is_present (kept_oid));
   EXPECT_TRUE (chunk_is_present (reused_oid));
   EXPECT_EQ (heap_oos_test_skipped_cleanup_notifications (), 1);
+}
+
+// ============================================================================
+// CBRD-28012: the eager path records its intent while another thread holds the heap header and waits for the
+// heap page this thread holds, as heap_alloc_new_pages does. A wait for the header would close a latch cycle.
+// ============================================================================
+namespace
+{
+  struct header_holder_state
+  {
+    std::atomic<int> stage {0};	/* 1: holds the heap header and waits for the data page, 2: done */
+    std::atomic<bool> got_data_page {false};
+  };
+
+  /* The order of heap_alloc_new_pages: the heap header, then a heap data page. */
+  void
+  hold_header_then_fix_page (cubthread::entry &entry, HFID hfid, VPID data_vpid, header_holder_state *state)
+  {
+    THREAD_ENTRY *tp = &entry;
+    const int old_wait_msecs = logtb_set_thread_wait_msecs (tp, LK_INFINITE_WAIT);
+    PGBUF_WATCHER header_watcher;
+    PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
+    VPID header_vpid;
+    header_vpid.volid = hfid.vfid.volid;
+    header_vpid.pageid = hfid.hpgid;
+    if (pgbuf_ordered_fix (tp, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher) == NO_ERROR)
+      {
+	state->stage = 1;
+	PAGE_PTR page = pgbuf_fix (tp, &data_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+	state->got_data_page = (page != NULL);
+	if (page != NULL)
+	  {
+	    pgbuf_unfix_and_init (tp, page);
+	  }
+	pgbuf_ordered_unfix (tp, &header_watcher);
+      }
+    (void) logtb_set_thread_wait_msecs (tp, old_wait_msecs);
+    state->stage = 2;
+  }
+
+  template<typename Predicate>
+  bool
+  wait_until (Predicate done)
+  {
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while (!done () && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (5));
+      }
+    return done ();
+  }
+}
+
+TEST_F (OosVacuumHeapSeamServer, EagerIntentDoesNotWaitForAHeaderHeldByAPageAllocator)
+{
+  OID live_oid;
+  RECDES live_rec {};
+  insert_chunk_and_record ("chain of the eager intent under a held heap header", live_oid, live_rec);
+  test_oos_utils::auto_freed_recdes_ptr d1 (&live_rec, recdes_free_data_area);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  /* heap_oos_delete_unreferenced reads only the heap file and the row OID from the context. */
+  HEAP_OPERATION_CONTEXT context;
+  std::memset (&context, 0, sizeof (context));
+  context.hfid = hfid;
+  context.oid.volid = hfid.vfid.volid;
+  context.oid.pageid = hfid.hpgid;
+  context.oid.slotid = 1;
+
+  /* This thread holds a heap data page, as the callers of heap_oos_delete_unreferenced do. */
+  VPID data_vpid = VPID_INITIALIZER;
+  PGBUF_WATCHER last_watcher;
+  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &data_vpid, &last_watcher), NO_ERROR);
+  pgbuf_ordered_unfix (thread_p, &last_watcher);
+  PAGE_PTR data_page = pgbuf_fix (thread_p, &data_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (data_page, nullptr);
+
+  header_holder_state state;
+  auto *pool = thread_create_worker_pool<cubthread::stats_t::on> (1, 1, "oos-header-holder",
+	       thread_get_entry_manager (), true);
+  ASSERT_NE (pool, nullptr);
+  const HFID holder_hfid = hfid;
+  header_holder_state *holder_state = &state;
+  auto *task = new cubthread::entry_callable_task ([holder_hfid, data_vpid, holder_state] (cubthread::entry &e)
+  {
+    hold_header_then_fix_page (e, holder_hfid, data_vpid, holder_state);
+  });
+  thread_get_manager ()->push_task (pool, task);
+  /* Stage 2 here means the other thread failed to take the header: stop waiting, the cycle cannot be built. */
+  auto cycle_is_built = [&] { return state.stage.load () == 1 && pgbuf_has_any_waiters (data_page); };
+  (void) wait_until ([&] { return cycle_is_built () || state.stage.load () == 2; });
+  const bool cycle_built = cycle_is_built ();
+
+  int error = NO_ERROR;
+  int errid = NO_ERROR;
+  if (cycle_built)
+    {
+      /* Zero wait: if the eager path tried to latch the busy header, it would fail at once instead of hanging
+       * this binary in the latch cycle. */
+      const int old_wait_msecs = logtb_set_thread_wait_msecs (thread_p, LK_ZERO_WAIT);
+      er_clear ();
+      error = heap_oos_delete_unreferenced (thread_p, &context, &live_rec, NULL, "unit test header held");
+      errid = er_errid ();
+      (void) logtb_set_thread_wait_msecs (thread_p, old_wait_msecs);
+      er_clear ();
+    }
+  const int stage_after_call = state.stage.load ();
+
+  pgbuf_unfix_and_init (thread_p, data_page);
+  EXPECT_TRUE (wait_until ([&] { return state.stage.load () == 2; }));
+  thread_get_manager ()->destroy_worker_pool (pool);
+
+  ASSERT_TRUE (cycle_built) << "the other thread never held the heap header while it waited for the data page";
+  EXPECT_EQ (error, NO_ERROR) << "the eager path latched the heap header while it held a heap page";
+  EXPECT_EQ (errid, NO_ERROR);
+  EXPECT_EQ (stage_after_call, 1) << "the header was released before the call: no overlap was tested";
+  EXPECT_TRUE (state.got_data_page.load ());
+  EXPECT_TRUE (chunk_is_present (live_oid)) << "the reclaim waits for the commit";
+
+  /* The commit holds no heap page and finds the OOS file in the heap header, now free. */
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  EXPECT_FALSE (chunk_is_present (live_oid)) << "the commit must reclaim the chain";
 }
 
 int
