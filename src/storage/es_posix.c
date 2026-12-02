@@ -57,29 +57,36 @@ typedef int mode_t;
 /* es_posix_base_dir - */
 char es_base_dir[PATH_MAX] = { 0 };
 
-static void es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *filename);
-static void es_rename_path (const char *src, char *tgt, char *metaname);
+static int es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname,
+			       char *filename);
+static int es_make_file_name (char *filename, const char *metaname, const char *key);
+static const char *es_path_key (const char *path);
+static int es_make_parent_dirs (const char *abs_path);
+static int es_rename_file_no_replace (const char *src_path, char *dst_path);
 
 static int es_abs_open (const char *abs_path, int flags);
 static int es_abs_open (const char *abs_path, int flags, mode_t mode);
 static int es_make_abs_path (char *abs_path, const char *src_path);
-static int es_os_rename_file_abs (const char *src, const char *dst);
 
 
 /*
  * es_posix_get_unique_name - make unique path string for external file
  *
- * return: none
+ * return: error code, ER_ES_INVALID_PATH or NO_ERROR
  * dirname1(out): first level directory name which is generated
  * dirname2(out): second level directory name which is generated
+ * dir_prefix(in): prefix of the generated directory names (ES_POSIX_TEMP_DIR_PREFIX or ES_POSIX_DIR_PREFIX)
+ * metaname(in): meta name, the first part of the file name
  * filename(out): generated file name
  */
-static void
-es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *filename)
+static int
+es_get_unique_name (char *dirname1, char *dirname2, const char *dir_prefix, const char *metaname, char *filename)
 {
   UINT64 unum;
   int hashval;
   int r;
+  int ret;
+  char key[NAME_MAX];
 
 #if defined(SERVER_MODE)
   THREAD_ENTRY *thread_p;
@@ -99,13 +106,207 @@ es_get_unique_name (char *dirname1, char *dirname2, const char *metaname, char *
   unum = es_get_unique_num ();
 
   /* make a file name & a dir name */
-  snprintf (filename, NAME_MAX, "%s.%020llu_%04d", metaname, (unsigned long long) unum, r % 10000);
+  snprintf (key, NAME_MAX, "%020llu_%04d", (unsigned long long) unum, r % 10000);
+  ret = es_make_file_name (filename, metaname, key);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
   hashval = es_name_hash_func (ES_POSIX_HASH1, filename);
-  snprintf (dirname1, NAME_MAX, "ces_%03d", hashval);
+  snprintf (dirname1, NAME_MAX, "%s%03d", dir_prefix, hashval);
 
   hashval = es_name_hash_func (ES_POSIX_HASH2, filename);
-  snprintf (dirname2, NAME_MAX, "ces_%03d", hashval);
+  snprintf (dirname2, NAME_MAX, "%s%03d", dir_prefix, hashval);
+
+  return NO_ERROR;
+}
+
+/*
+ * es_make_file_name - make a file name "<meta>.<key>" that fits in a char[NAME_MAX] buffer
+ *
+ * return: error code, ER_ES_INVALID_PATH or NO_ERROR
+ * filename(out): generated file name
+ * metaname(in): meta name, truncated if the name would be too long
+ * key(in): key of the file
+ *
+ * Note: The key (the text after the last '.') identifies the file in the lob locator tree of the transaction, so it is
+ *       never truncated: a truncated key could collide with the key of another file. Only the meta is truncated.
+ */
+static int
+es_make_file_name (char *filename, const char *metaname, const char *key)
+{
+  size_t key_len, meta_len;
+
+  assert (metaname != NULL);
+  if (metaname == NULL)
+    {
+      metaname = "";
+    }
+
+  key_len = strlen (key);
+  if (key_len + 2 > NAME_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, key);
+      return ER_ES_INVALID_PATH;
+    }
+
+  meta_len = strlen (metaname);
+  if (meta_len > NAME_MAX - 2 - key_len)
+    {
+      meta_len = NAME_MAX - 2 - key_len;
+    }
+
+  snprintf (filename, NAME_MAX, "%.*s.%s", (int) meta_len, metaname, key);
+
+  assert (strlen (filename) <= NAME_MAX - 1);
+  assert (strcmp (strrchr (filename, '.') + 1, key) == 0);
+
+  return NO_ERROR;
+}
+
+/*
+ * es_path_key - get the key of a file path, the text after the last '.' of the file name
+ *
+ * return: pointer to the key in path, or NULL if the file name has no key
+ * path(in): file path
+ */
+static const char *
+es_path_key (const char *path)
+{
+  const char *name, *dot;
+
+  name = strrchr (path, PATH_SEPARATOR);
+  name = (name == NULL) ? path : name + 1;
+
+  dot = strrchr (name, '.');
+  return (dot == NULL) ? NULL : dot + 1;
+}
+
+/*
+ * es_make_parent_dirs - create the parent directory of a file path, and its parent if it is missing too
+ *
+ * return: error code, ER_ES_GENERAL or NO_ERROR
+ * abs_path(in): absolute file path
+ *
+ * Note: The second level covers <prefix>/ces_NNN when the table-level <prefix> dir is missing (e.g. lost or created
+ *       by an older build). The lob base dir itself is never created.
+ */
+static int
+es_make_parent_dirs (const char *abs_path)
+{
+  char dirbuf[PATH_MAX];
+  char *p;
+  int ret;
+
+  strlcpy (dirbuf, abs_path, PATH_MAX);
+  p = strrchr (dirbuf, PATH_SEPARATOR);
+  if (p == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, abs_path);
+      return ER_ES_INVALID_PATH;
+    }
+  *p = '\0';
+
+  ret = mkdir (dirbuf, 0744);
+  if (ret < 0 && errno == ENOENT)
+    {
+      p = strrchr (dirbuf, PATH_SEPARATOR);
+      if (p != NULL)
+	{
+	  *p = '\0';
+	  if (strcmp (dirbuf, es_base_dir) != 0 && (mkdir (dirbuf, 0744) == 0 || errno == EEXIST))
+	    {
+	      *p = PATH_SEPARATOR;
+	      ret = mkdir (dirbuf, 0744);
+	    }
+	  else
+	    {
+	      *p = PATH_SEPARATOR;
+	    }
+	}
+    }
+
+  if (ret < 0 && errno != EEXIST)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", dirbuf);
+      return ER_ES_GENERAL;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * es_rename_file_no_replace - rename a file, failing if the target already exists
+ *
+ * return: error code
+ * src_path(in): file path to rename, relative or absolute
+ * dst_path(in/out): target file path, relative or absolute; set to src_path if both name the same file
+ *
+ * Note: A relocated file keeps its key, so the target name is normally new. If it exists anyway, replacing it would
+ *       silently destroy the file of another LOB, so this fails instead (os_rename_file replaces).
+ *       If source and target are the same path (a file relocated back to where it already is), nothing is done.
+ */
+static int
+es_rename_file_no_replace (const char *src_path, char *dst_path)
+{
+  const char *abs_src_path = src_path, *abs_dst_path = dst_path;
+  char src_buf[PATH_MAX], dst_buf[PATH_MAX];
+  int ret;
+
+  if (es_make_abs_path (src_buf, src_path) > 0)
+    {
+      abs_src_path = src_buf;
+    }
+
+  if (es_make_abs_path (dst_buf, dst_path) > 0)
+    {
+      abs_dst_path = dst_buf;
+    }
+
+  if (strcmp (abs_src_path, abs_dst_path) == 0)
+    {
+      strcpy (dst_path, src_path);
+      return NO_ERROR;
+    }
+
+  ret = es_make_parent_dirs (abs_dst_path);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+
+#if defined (WINDOWS)
+  /* without MOVEFILE_REPLACE_EXISTING, MoveFileEx fails if the target exists */
+  if (!MoveFileEx (abs_src_path, abs_dst_path, MOVEFILE_COPY_ALLOWED))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", abs_dst_path);
+      return ER_ES_GENERAL;
+    }
+#else /* WINDOWS */
+  {
+    struct stat sbuf;
+
+    if (stat (abs_dst_path, &sbuf) == 0)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", abs_dst_path);
+	return ER_ES_GENERAL;
+      }
+    else if (errno != ENOENT)
+      {
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", abs_dst_path);
+	return ER_ES_GENERAL;
+      }
+  }
+
+  if (rename (abs_src_path, abs_dst_path) < 0)
+    {
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", abs_src_path);
+      return ER_ES_GENERAL;
+    }
+#endif /* !WINDOWS */
+
+  return NO_ERROR;
 }
 
 /*
@@ -154,56 +355,6 @@ retry:
       return ER_ES_GENERAL;
     }
   return NO_ERROR;
-}
-
-/*
- * es_rename_path -
- *
- * return:
- * src(in): source path to be converted
- * metaname(in): new file name hint replacing a part of the src
- * tgt(out): target path
- */
-static void
-es_rename_path (const char *src, char *tgt, char *metaname)
-{
-  const char *s;
-  char *t;
-
-  assert (metaname != NULL);
-
-  /*
-   * src: /.../ces_000/ces_tmp.123456789
-   *                  ^
-   *                  s
-   */
-  s = strrchr (src, PATH_SEPARATOR);
-  assert (s != NULL);
-  strcpy (tgt, src);
-  if (s == NULL)
-    {
-      return;
-    }
-  /*
-   * tgt: /.../ces_000/ces_tmp.123456789
-   *                  ^
-   *                  t
-   */
-  t = tgt + (s - src) + 1;
-
-  /*
-   * tgt: /.../ces_000/ces_tmp.123456789
-   *                          ^
-   *                          s
-   */
-  s = strchr (s, '.');
-  assert (s != NULL);
-  if (s == NULL)
-    {
-      return;
-    }
-
-  sprintf (t, "%s%s", metaname, s);
 }
 
 /*
@@ -332,7 +483,14 @@ xes_posix_create_file (char *new_path)
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
 
 retry:
-  es_get_unique_name (dirname1, dirname2, "ces_temp", filename);
+  /* a new file is not referenced by any committed record yet, so it goes to a dedicated transient dir that is swept
+   * at boot and shutdown; it is moved out of it when it is written to a record (see xes_posix_move_file_with_prefix
+   * and xes_posix_rename_file) */
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_TEMP_DIR_PREFIX, ES_POSIX_TEMP_FILE_PREFIX, filename);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 #if defined (CUBRID_OWFS_POSIX_TWO_DEPTH_DIRECTORY)
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s%c%s", es_base_dir, PATH_SEPARATOR, dirname1, PATH_SEPARATOR,
 		dirname2, PATH_SEPARATOR, filename);
@@ -605,7 +763,12 @@ xes_posix_copy_file (const char *src_path, char *metaname, char *new_path)
 
 retry:
   /* create a target file */
-  es_get_unique_name (dirname1, dirname2, metaname, filename);
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  if (ret != NO_ERROR)
+    {
+      close (rd_fd);
+      return (int) ret;
+    }
 #if defined (CUBRID_OWFS_POSIX_TWO_DEPTH_DIRECTORY)
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s%c%s", es_base_dir, PATH_SEPARATOR, dirname1, PATH_SEPARATOR,
 		dirname2, PATH_SEPARATOR, filename);
@@ -704,7 +867,7 @@ xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const cha
   ssize_t ret;
   char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
   char buf[ES_POSIX_COPY_BUFSIZE];
-  char *p;
+  char abs_path_buf[PATH_MAX];
 
   /* Check the existence of the source file by trying to open it */
   rd_fd = es_abs_open (src_path, O_RDONLY | O_LARGEFILE);
@@ -716,7 +879,12 @@ xes_posix_copy_file_with_prefix (const char *src_path, char *metaname, const cha
 
 retry:
   /* create a target file */
-  es_get_unique_name (dirname1, dirname2, metaname, filename);
+  ret = es_get_unique_name (dirname1, dirname2, ES_POSIX_DIR_PREFIX, metaname, filename);
+  if (ret != NO_ERROR)
+    {
+      close (rd_fd);
+      return (int) ret;
+    }
 
   n = snprintf (new_path, PATH_MAX - 1, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
   if (n < 0 || n >= PATH_MAX - 1)
@@ -733,27 +901,21 @@ retry:
     {
       if (errno == ENOENT)
 	{
-	  p = strrchr (new_path, PATH_SEPARATOR);
-	  if (p != NULL)
+	  const char *abs_new_path = new_path;
+
+	  if (es_make_abs_path (abs_path_buf, new_path) > 0)
 	    {
-	      *p = '\0';	/* Temporarily truncate the path to extract the directory portion */
-	    }
-	  else
-	    {
-	      close (rd_fd);
-	      return ER_ES_GENERAL;
+	      abs_new_path = abs_path_buf;
 	    }
 
-	  ret = es_make_dirs (new_path, dirname2);
+	  /* creates <prefix> too if it is missing */
+	  ret = es_make_parent_dirs (abs_new_path);
 	  if (ret != NO_ERROR)
 	    {
 	      close (rd_fd);
-
-	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
-	      return ER_ES_GENERAL;
+	      return (int) ret;
 	    }
 
-	  *p = PATH_SEPARATOR;
 	  wr_fd =
 	    es_abs_open (new_path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH | O_LARGEFILE);
 	}
@@ -801,25 +963,49 @@ retry:
 }
 
 /*
- * xes_posix_rename_file - convert a locator & file path according to the metaname
+ * xes_posix_rename_file - relocate a file out of its current directory, renaming it according to the metaname
  *
- * return: error code, ER_ES_GENERAL or NO_ERRROR
+ * return: error code
  * src_path(in): file path to rename
  * metaname(in) : meta name combined with src_path
- * new_path(out): new file path
+ * new_path(out): new file path, ces_NNN/<metaname>.<key of src_path>
+ *
+ * Note: Used when a record written by the client (object template) path references the file. The file must leave
+ *       the transient dir (ces_temp_NNN), which is swept at boot and shutdown, so it is moved to a permanent base-level
+ *       ces_NNN dir. The key is preserved because the lob locator tree of the transaction is keyed by it.
  */
 int
 xes_posix_rename_file (const char *src_path, const char *metaname, char *new_path)
 {
-  int ret;
+  char dirname1[NAME_MAX], filename[NAME_MAX];
+  const char *key;
+  int ret, n;
 
-  es_rename_path ((char *) src_path, new_path, (char *) metaname);
+  key = es_path_key (src_path);
+  if (key == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_path);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = es_make_file_name (filename, metaname, key);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+
+  snprintf (dirname1, NAME_MAX, "%s%03d", ES_POSIX_DIR_PREFIX, (int) es_name_hash_func (ES_POSIX_HASH1, filename));
+
+  n = snprintf (new_path, PATH_MAX - 1, "%s%c%s", dirname1, PATH_SEPARATOR, filename);
+  if (n < 0 || n >= PATH_MAX - 1)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_path);
+      return ER_ES_INVALID_PATH;
+    }
 
   es_log ("xes_posix_rename_file(%s, %s): %s\n", src_path, metaname, new_path);
 
-  ret = es_os_rename_file_abs (src_path, new_path);
-
-  return (ret < 0) ? ER_ES_GENERAL : NO_ERROR;
+  return es_rename_file_no_replace (src_path, new_path);
 }
 
 /*
@@ -829,76 +1015,103 @@ xes_posix_rename_file (const char *src_path, const char *metaname, char *new_pat
  * src_path(in): Source file path
  * metaname(in) : Metadata used for the new file name
  * prefix(in) : prefix to be added to the destination path when moving the file
- * new_path(out): Resulting path of the moved file
+ * new_path(out): Resulting path of the moved file, <prefix>/ces_NNN/<metaname>.<key of src_path>
+ *
+ * Note: The key is preserved because the lob locator tree of the transaction is keyed by it; a new key would make
+ *       later lookups of the moved file miss its entry.
  */
 int
 xes_posix_move_file_with_prefix (const char *src_path, const char *metaname, const char *prefix, char *new_path)
 {
-  ssize_t ret;
-  char dirname1[NAME_MAX], dirname2[NAME_MAX], filename[NAME_MAX];
-  char *p;
+  char dirname1[NAME_MAX], filename[NAME_MAX];
+  const char *key;
+  int ret, n;
 
-  /* Create a target file */
-  es_get_unique_name (dirname1, dirname2, metaname, filename);
-
-  ret = snprintf (new_path, PATH_MAX, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
-  if (ret < 0 || ret >= PATH_MAX)
+  key = es_path_key (src_path);
+  if (key == NULL)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", new_path);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_path);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = es_make_file_name (filename, metaname, key);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+
+  snprintf (dirname1, NAME_MAX, "%s%03d", ES_POSIX_DIR_PREFIX, (int) es_name_hash_func (ES_POSIX_HASH1, filename));
+
+  n = snprintf (new_path, PATH_MAX, "%s%c%s%c%s", prefix, PATH_SEPARATOR, dirname1, PATH_SEPARATOR, filename);
+  if (n < 0 || n >= PATH_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src_path);
       return ER_ES_INVALID_PATH;
     }
   es_log ("xes_posix_move_file_with_prefix(%s, %s): %s\n", src_path, metaname, new_path);
 
-  p = strrchr (new_path, PATH_SEPARATOR);
-  if (p != NULL)
+  /* creates <prefix> too if it is missing */
+  return es_rename_file_no_replace (src_path, new_path);
+}
+
+/*
+ * xes_posix_restore_file - move a file back to the exact path it had at a savepoint
+ *
+ * return: error code
+ * cur_path(in): current file path
+ * target_path(in): file path to restore
+ */
+int
+xes_posix_restore_file (const char *cur_path, const char *target_path)
+{
+  char target_buf[PATH_MAX];
+
+  strlcpy (target_buf, target_path, PATH_MAX);
+
+  es_log ("xes_posix_restore_file(%s): %s\n", cur_path, target_buf);
+
+  return es_rename_file_no_replace (cur_path, target_buf);
+}
+
+/*
+ * es_make_lob_dir_name - make the name of the LOB directory of a table attribute
+ *
+ * return: error code
+ * buf(out): directory name
+ * size(in): size of buf
+ * hpgid, volid, fileid(in): HFID of the table (HFID_AS_ARGS)
+ * attrid(in): attribute id, or -1 to make the keyword that matches the directories of all attributes of the table
+ *
+ * Note: The fields are separated by '_' so that the names of different tables/attributes never prefix each other.
+ *       An attribute-level name never ends in '_', the table-level keyword always does; fileio_lob_remove_matching_dir
+ *       matches a keyword ending in '_' followed by decimal digits only, and any other keyword exactly.
+ */
+int
+es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid)
+{
+  int n;
+
+  if (attrid == -1)
     {
-      *p = '\0';		/* Temporarily truncate the path to extract the directory portion */
+      n = snprintf (buf, size, "%d_%d_%d_", hpgid, volid, fileid);
     }
   else
     {
-      return ER_ES_GENERAL;
+      assert (attrid >= 0);
+      n = snprintf (buf, size, "%d_%d_%d_%d", hpgid, volid, fileid, attrid);
     }
 
-  /* Try create directory */
-  ret = es_make_dirs (new_path, dirname2);
-
-  *p = PATH_SEPARATOR;
-
-  if (ret != NO_ERROR)
+  if (n < 0 || (size_t) n >= size)
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", new_path);
-      return ER_ES_GENERAL;
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
     }
 
-  ret = es_os_rename_file_abs (src_path, new_path);
-  if (ret != NO_ERROR)
-    {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", src_path);
-      return ER_ES_GENERAL;
-    }
+  assert (attrid == -1 || buf[n - 1] != '_');
 
   return NO_ERROR;
 }
-
-static int
-es_os_rename_file_abs (const char *src, const char *dst)
-{
-  const char *abs_dst_path = dst, *abs_src_path = src;
-  char dst_buf[PATH_MAX], src_buf[PATH_MAX];
-
-  if (es_make_abs_path (src_buf, src) > 0)
-    {
-      abs_src_path = src_buf;
-    }
-
-  if (es_make_abs_path (dst_buf, dst) > 0)
-    {
-      abs_dst_path = dst_buf;
-    }
-
-  return os_rename_file (abs_src_path, abs_dst_path);
-}
-
 
 /*
  * xes_posix_get_file_size - get the size of the external file

@@ -164,8 +164,9 @@ struct lob_locator_entry
   std::string m_key;
 };
 
-static void lob_locator_put_meta (const char *locator, std::string &meta_name);  // copy meta from locator
 static void lob_locator_free (lob_locator_entry *&entry);
+static void lob_locator_set_state (log_tdes *tdes, lob_locator_entry *entry, const char *new_locator,
+				   LOB_LOCATOR_STATE state);
 static int lob_locator_cmp (const lob_locator_entry *e1, const lob_locator_entry *e2);
 /* RB_PROTOTYPE_STATIC declares red-black tree functions. see base/rb_tree.h */
 RB_PROTOTYPE_STATIC (lob_rb_root, lob_locator_entry, head, lob_locator_cmp);
@@ -186,6 +187,34 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
       return ER_LOG_UNKNOWN_TRANINDEX;
+    }
+
+  {
+    lob_locator_entry find;
+
+    find.m_key = lob_locator_key (locator);
+    find.key_hash = (int) mht_5strhash (find.m_key.c_str (), INT_MAX);
+    entry = RB_FIND (lob_rb_root, &tdes->lob_locator_root, &find);
+  }
+  if (entry != NULL)
+    {
+      /* Only an entry kept in LOB_NOT_FOUND state (see xtx_drop_lob_locator) can exist for a locator the client found
+       * as not found. Never insert a duplicate key. */
+      if (entry->top->state != LOB_NOT_FOUND)
+	{
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_GENERIC_ERROR;
+	}
+      if (strcmp (entry->top->locator, locator) != 0)
+	{
+	  /* the key identifies the file, so the paths are expected to be the same; keep tracking the stored one */
+	  assert (false);
+	  er_log_debug (ARG_FILE_LINE, "xtx_add_lob_locator: %s differs from the tracked %s\n", locator,
+			entry->top->locator);
+	}
+      lob_locator_set_state (tdes, entry, NULL, state);
+      return NO_ERROR;
     }
 
   entry = new lob_locator_entry ();
@@ -226,7 +255,7 @@ xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *rea
       find.key_hash = (int) mht_5strhash (find.m_key.c_str (), INT_MAX);
       /* Find entry from red-black tree (see base/rb_tree.h) */
       entry = RB_FIND (lob_rb_root, &tdes->lob_locator_root, &find);
-      if (entry != NULL)
+      if (entry != NULL && entry->top->state != LOB_NOT_FOUND)
 	{
 	  std::strcpy (real_locator, entry->top->locator);
 	  return entry->top->state;
@@ -265,30 +294,7 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
 
   if (entry != NULL)
     {
-      LOG_LSA last_lsa;
-
-      last_lsa = LSA_GE (&tdes->savept_lsa, &tdes->topop_lsa) ? tdes->savept_lsa : tdes->topop_lsa;
-
-      /* if it is created prior to current savepoint, push the previous state in the savepoint list */
-      if (LSA_LT (&entry->top->savept_lsa, &last_lsa))
-	{
-	  lob_savepoint_entry *savept = new lob_savepoint_entry ();
-
-	  /* copy structure (avoid redundant memory copy) */
-	  savept->state = entry->top->state;
-	  savept->savept_lsa = entry->top->savept_lsa;
-	  std::strcpy (savept->locator, entry->top->locator);
-	  savept->prev = entry->top;
-	  entry->top = savept;
-	}
-
-      /* set the current state */
-      if (new_locator != NULL)
-	{
-	  strlcpy (entry->top->locator, new_locator, sizeof (ES_URI));
-	}
-      entry->top->state = state;
-      entry->top->savept_lsa = last_lsa;
+      lob_locator_set_state (tdes, entry, new_locator, state);
     }
 
   return NO_ERROR;
@@ -325,7 +331,14 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   find.key_hash = (int) mht_5strhash (find.m_key.c_str (), INT_MAX);
   /* Remove entry that matches 'find' entry from the red-black tree. see base/rb_tree.h for more information */
   entry = RB_FIND (lob_rb_root, &tdes->lob_locator_root, &find);
-  if (entry != NULL)
+  if (entry != NULL && entry->top->state == LOB_TRANSIENT_DELETED)
+    {
+      /* The file of a deleted out-of-transaction locator is bound to a row again (elo_copy reuses it). Keep the entry
+       * as LOB_NOT_FOUND instead of removing it: a partial rollback to a savepoint taken before this point must
+       * restore the deletion, which a removed entry cannot. */
+      lob_locator_set_state (tdes, entry, NULL, LOB_NOT_FOUND);
+    }
+  else if (entry != NULL)
     {
       entry = RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
       if (entry != NULL)
@@ -337,21 +350,38 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   return NO_ERROR;
 }
 
-void
-lob_locator_put_meta (const char *locator, std::string &meta_name)
+/*
+ * lob_locator_set_state () - set the state (and the locator) of an entry; if the current state was set before the
+ *                            current savepoint, push it in the savepoint list first so that a partial rollback can
+ *                            restore it.
+ */
+static void
+lob_locator_set_state (log_tdes *tdes, lob_locator_entry *entry, const char *new_locator, LOB_LOCATOR_STATE state)
 {
-  const char *keyp = lob_locator_key (locator);
-  const char *metap = lob_locator_meta (locator);
+  LOG_LSA last_lsa;
 
-  if (keyp - 1 <= metap)
+  last_lsa = LSA_GE (&tdes->savept_lsa, &tdes->topop_lsa) ? tdes->savept_lsa : tdes->topop_lsa;
+
+  /* if it is created prior to current savepoint, push the previous state in the savepoint list */
+  if (LSA_LT (&entry->top->savept_lsa, &last_lsa))
     {
-      assert (false);
-      return;
-    }
-  size_t diff = (size_t) (keyp - metap - 1);
+      lob_savepoint_entry *savept = new lob_savepoint_entry ();
 
-  meta_name.append (metap, diff);
-  meta_name[diff] = '\0';
+      /* copy structure (avoid redundant memory copy) */
+      savept->state = entry->top->state;
+      savept->savept_lsa = entry->top->savept_lsa;
+      std::strcpy (savept->locator, entry->top->locator);
+      savept->prev = entry->top;
+      entry->top = savept;
+    }
+
+  /* set the current state */
+  if (new_locator != NULL)
+    {
+      strlcpy (entry->top->locator, new_locator, sizeof (ES_URI));
+    }
+  entry->top->state = state;
+  entry->top->savept_lsa = last_lsa;
 }
 
 static void
@@ -390,7 +420,9 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 
       if (at_commit)
 	{
-	  if (entry->top->state != LOB_PERMANENT_CREATED)
+	  /* LOB_NOT_FOUND: a deleted out-of-transaction file is referenced by a row again, so it must not be deleted
+	   * (see xtx_drop_lob_locator) */
+	  if (entry->top->state != LOB_PERMANENT_CREATED && entry->top->state != LOB_NOT_FOUND)
 	    {
 	      need_to_delete = true;
 	    }
@@ -412,15 +444,26 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		      break;
 		    }
 
-		  /* rollback file renaming */
+		  /* rollback file renaming: the restored record references the savepoint locator verbatim, so the
+		   * file is moved back to exactly that path (directory included) */
 		  if (strcmp (entry->top->locator, savept->locator) != 0)
 		    {
-		      std::string meta_name;
+		      int error;
 
 		      assert (lob_locator_is_valid (savept->locator));
-		      lob_locator_put_meta (savept->locator, meta_name);
-		      /* ignore return value */
-		      (void) es_rename_file (entry->top->locator, meta_name.c_str (), savept->locator);
+
+		      /* keep the error that caused the rollback for the client */
+		      er_stack_push ();
+		      error = es_restore_file (entry->top->locator, savept->locator);
+		      er_stack_pop ();
+		      if (error != NO_ERROR)
+			{
+			  er_log_debug (ARG_FILE_LINE, "tx_lob_locator_clear: failed to restore %s to %s\n",
+					entry->top->locator, savept->locator);
+			  /* keep tracking the file where it actually is, so that the later delete/commit logic acts on
+			   * an existing file */
+			  strlcpy (savept->locator, entry->top->locator, sizeof (ES_URI));
+			}
 		    }
 		  tmp = entry->top;
 		  entry->top = savept;
@@ -429,9 +472,22 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		}
 	    }
 
+	  /* An entry added after the savepoint in LOB_TRANSIENT_DELETED state only recorded the deletion of a file
+	   * that existed before it (e.g. a committed file, or a file whose key the tree did not know), and an entry
+	   * in LOB_NOT_FOUND state only recorded that such a file was bound to a row again. Both are rolled back, so
+	   * drop the entry without deleting the file; otherwise the commit would delete a file that the restored
+	   * record references. */
+	  if (savept_lsa != NULL && LSA_GE (&entry->top->savept_lsa, savept_lsa)
+	      && (entry->top->state == LOB_TRANSIENT_DELETED || entry->top->state == LOB_NOT_FOUND))
+	    {
+	      RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+	      lob_locator_free (entry);
+	      continue;
+	    }
+
 	  /* delete the locator to be created */
 	  if ((savept_lsa == NULL || LSA_GE (&entry->top->savept_lsa, savept_lsa))
-	      && entry->top->state != LOB_TRANSIENT_DELETED)
+	      && entry->top->state != LOB_TRANSIENT_DELETED && entry->top->state != LOB_NOT_FOUND)
 	    {
 	      need_to_delete = true;
 	    }

@@ -69,6 +69,7 @@
 #include "server_interface.h"
 #include "elo.h"
 #include "db_elo.h"
+#include "es_posix.h"
 #include "string_opfunc.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -14851,16 +14852,92 @@ heap_oos_find_vfid_nowait (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * oo
   return heap_oos_find_vfid_internal (thread_p, hfid, oos_vfid, false, PGBUF_CONDITIONAL_LATCH);
 }
 
+/*
+ * heap_attrvalue_relocate_lob () - Move or copy the LOB file of an attribute value into the LOB directory of the
+ *                                  attribute and replace the value with the new locator.
+ *   return: error code
+ *   class_oid(in): class of the instance
+ *   value(in/out): attribute value
+ *
+ * Note: No-op unless the value is a non-null BLOB/CLOB that has not been relocated yet (HEAP_WRITTEN_ATTRVALUE).
+ *       After the call the value is HEAP_WRITTEN_LOB_ATTRVALUE, so the file is never relocated twice (e.g. when the
+ *       record is transformed again after S_DOESNT_FIT).
+ */
+static int
+heap_attrvalue_relocate_lob (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_ATTRVALUE * value)
+{
+  DB_VALUE *dbvalue;
+  const PR_TYPE *pr_type;
+  DB_ELO dest_elo, *elo_p;
+  char *save_meta_data, *new_meta_data;
+  HFID hfid;
+  char lob_path_prefix[PATH_MAX];
+  int rv;
+
+  if (value->state != HEAP_WRITTEN_ATTRVALUE || value->last_attrepr == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  pr_type = value->last_attrepr->domain->type;
+  dbvalue = &value->dbvalue;
+  if (pr_type == NULL || (pr_type->id != DB_TYPE_BLOB && pr_type->id != DB_TYPE_CLOB) || db_value_is_null (dbvalue))
+    {
+      return NO_ERROR;
+    }
+
+  assert (db_value_type (dbvalue) == DB_TYPE_BLOB || db_value_type (dbvalue) == DB_TYPE_CLOB);
+
+  elo_p = db_get_elo (dbvalue);
+  if (elo_p == NULL)
+    {
+      /* nothing to do here */
+      return NO_ERROR;
+    }
+
+  if (heap_get_class_name (thread_p, class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  /* an instance of the class is being transformed, so its heap must exist. */
+  if (heap_get_class_hfid (thread_p, class_oid, &hfid, NULL) != NO_ERROR
+      || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
+    {
+      free_and_init (new_meta_data);
+      return ER_FAILED;
+    }
+
+  save_meta_data = elo_p->meta_data;
+  elo_p->meta_data = new_meta_data;
+  rv = db_elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo);
+
+  free_and_init (elo_p->meta_data);
+  elo_p->meta_data = save_meta_data;
+
+  /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this function. When BUFFER_OVERFLOW happens, we
+   * need avoid to copy elo again. Otherwize it will generate 2 copies. */
+  value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
+
+  if (rv < 0)
+    {
+      return ER_FAILED;
+    }
+
+  pr_clear_value (dbvalue);
+  db_make_elo (dbvalue, pr_type->id, &dest_elo);
+  dbvalue->need_clear = true;
+
+  return NO_ERROR;
+}
+
 static SCAN_CODE
 heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, OID class_oid, int lob_create_flag,
 				 RECDES * recdes)
 {
   DB_VALUE *dbvalue;
   const PR_TYPE *pr_type;
-  DB_ELO dest_elo, *elo_p;
-  char *save_meta_data, *new_meta_data;
   int length;
-  int rv;
   OR_BUF buf;
 
   pr_type = value->last_attrepr->domain->type;
@@ -14873,55 +14950,11 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 
   assert (dbvalue != NULL && !db_value_is_null (dbvalue));
 
-  if (lob_create_flag == LOB_FLAG_INCLUDE_LOB && value->state == HEAP_WRITTEN_ATTRVALUE
-      && (pr_type->id == DB_TYPE_BLOB || pr_type->id == DB_TYPE_CLOB))
+  /* normally done already by heap_attrinfo_transform_to_disk_internal before the layout is decided; no-op then */
+  if (lob_create_flag == LOB_FLAG_INCLUDE_LOB
+      && heap_attrvalue_relocate_lob (thread_p, &class_oid, value) != NO_ERROR)
     {
-      assert (db_value_type (dbvalue) == DB_TYPE_BLOB || db_value_type (dbvalue) == DB_TYPE_CLOB);
-
-      elo_p = db_get_elo (dbvalue);
-
-      if (elo_p == NULL)
-	{
-	  /* nothing to do here */
-	  return S_SUCCESS;
-	}
-
-      if (heap_get_class_name (thread_p, &class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
-	{
-	  return S_ERROR;
-	}
-      {
-	HFID hfid;
-	char lob_path_prefix[PATH_MAX];
-
-	/* an instance of the class is being transformed, so its heap must exist. */
-	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR)
-	  {
-	    free_and_init (new_meta_data);
-	    return S_ERROR;
-	  }
-	snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
-	save_meta_data = elo_p->meta_data;
-	elo_p->meta_data = new_meta_data;
-	rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
-      }
-
-      free_and_init (elo_p->meta_data);
-      elo_p->meta_data = save_meta_data;
-
-      /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
-       * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
-       * elo again. Otherwize it will generate 2 copies. */
-      value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
-
-      if (rv < 0)
-	{
-	  return S_ERROR;
-	}
-
-      pr_clear_value (dbvalue);
-      db_make_elo (dbvalue, pr_type->id, &dest_elo);
-      dbvalue->need_clear = true;
+      return S_ERROR;
     }
 
   length = pr_type->get_disk_size_of_value (dbvalue);
@@ -15442,10 +15475,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   HEAP_ATTRVALUE *value;
   DB_VALUE *dbvalue;
   const PR_TYPE *pr_type;
-  DB_ELO dest_elo, *elo_p;
-  char *save_meta_data, *new_meta_data;
   int length;
-  int rv;
 
   using namespace oos_log;
 
@@ -15528,58 +15558,11 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       /* to variable value array for the next element.        */
       buf->ptr = *ptr_varvals;
 
-      if (lob_create_flag == LOB_FLAG_INCLUDE_LOB && value->state == HEAP_WRITTEN_ATTRVALUE
-	  && (pr_type->id == DB_TYPE_BLOB || pr_type->id == DB_TYPE_CLOB))
+      /* normally done already by heap_attrinfo_transform_to_disk_internal before the layout is decided; no-op then */
+      if (lob_create_flag == LOB_FLAG_INCLUDE_LOB
+	  && heap_attrvalue_relocate_lob (thread_p, &attr_info->class_oid, value) != NO_ERROR)
 	{
-	  assert (db_value_type (dbvalue) == DB_TYPE_BLOB || db_value_type (dbvalue) == DB_TYPE_CLOB);
-
-	  elo_p = db_get_elo (dbvalue);
-
-	  if (elo_p == NULL)
-	    {
-	      /* nothing to do here */
-	      return S_SUCCESS;
-	    }
-
-	  if (heap_get_class_name (thread_p, &(attr_info->class_oid), &new_meta_data) != NO_ERROR
-	      || new_meta_data == NULL)
-	    {
-	      return S_ERROR;
-	    }
-
-	  {
-	    HFID hfid;
-	    char lob_path_prefix[PATH_MAX];
-
-	    /* an instance of the class is being transformed, so its heap must exist. */
-	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR)
-	      {
-		free_and_init (new_meta_data);
-		return S_ERROR;
-	      }
-
-	    snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
-	    save_meta_data = elo_p->meta_data;
-	    elo_p->meta_data = new_meta_data;
-	    rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
-	  }
-
-	  free_and_init (elo_p->meta_data);
-	  elo_p->meta_data = save_meta_data;
-
-	  /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
-	   * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
-	   * elo again. Otherwize it will generate 2 copies. */
-	  value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
-
-	  if (rv < 0)
-	    {
-	      return S_ERROR;
-	    }
-
-	  pr_clear_value (dbvalue);
-	  db_make_elo (dbvalue, pr_type->id, &dest_elo);
-	  dbvalue->need_clear = true;
+	  return S_ERROR;
 	}
 
       /*
@@ -15752,6 +15735,20 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 				       oos_plan.empty ()? NULL : oos_plan.data ()) != NO_ERROR)
     {
       return S_ERROR;
+    }
+
+  /* Relocate the LOB files before the layout is decided. The relocated locator and meta are longer than the current
+   * ones, and the offset size of the record is fixed from the current values: sizing it from the old values could
+   * leave offsets too small for the final record. */
+  if (lob_create_flag == LOB_FLAG_INCLUDE_LOB)
+    {
+      for (int i = 0; i < attr_info->num_values; i++)
+	{
+	  if (heap_attrvalue_relocate_lob (thread_p, &attr_info->class_oid, &attr_info->values[i]) != NO_ERROR)
+	    {
+	      return S_ERROR;
+	    }
+	}
     }
 
   /* a previous version of the record exists */

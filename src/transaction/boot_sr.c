@@ -85,6 +85,7 @@
 #include "log_manager.h"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
+#include "es_posix.h"
 
 #if defined(SERVER_MODE)
 #include "connection_sr.h"
@@ -117,7 +118,9 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces"
+/* Only the transient dirs (ces_temp_NNN) are swept: base-level ces_NNN dirs hold permanent files (migrated from older
+ * versions, or committed through the client template path). The trailing '_' makes it a prefix match. */
+#define BOOT_LOB_TEMP_DIR_KEYWORD ES_POSIX_TEMP_DIR_PREFIX
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
@@ -2634,7 +2637,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  goto error;
 	}
 
-      /* remove lob ces temp dir */
+      /* remove lob transient dirs */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
       if (error_code != NO_ERROR)
@@ -3172,7 +3175,7 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 
   (void) boot_remove_all_temp_volumes (thread_p, REMOVE_TEMP_VOL_DEFAULT_ACTION);
 
-  /* remove lob ces temp dir */
+  /* remove lob transient dirs */
   (void) fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
 #if defined (SA_MODE)
@@ -5461,7 +5464,7 @@ boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const
       boot_server_status (BOOT_SERVER_UP);
       log_final (thread_p);
 
-      /* remove lob ces temp dir */
+      /* remove lob transient dirs */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
       if (error_code != NO_ERROR)
 	{

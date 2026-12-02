@@ -588,6 +588,46 @@ es_move_file_with_prefix (const char *src_path, const char *metaname, const char
 }
 
 /*
+ * es_restore_file - move a file back to the exact locator it had at a savepoint (partial rollback)
+ *
+ * return: error code
+ * cur_uri(in): current locator of the file
+ * target_uri(in): locator to restore
+ *
+ * Note: Only ES_POSIX is supported, in server/SA mode. The target is not regenerated from a meta name: the restored
+ *       record references the savepoint locator verbatim, including its directory.
+ */
+int
+es_restore_file (const char *cur_uri, const char *target_uri)
+{
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  int ret;
+
+  assert (cur_uri != NULL);
+  assert (target_uri != NULL);
+
+  if (es_initialized_type == ES_NONE)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_NO_LOB_PATH, 0);
+      return ER_ES_NO_LOB_PATH;
+    }
+
+  if (es_get_type (cur_uri) != ES_POSIX || es_get_type (target_uri) != ES_POSIX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, target_uri);
+      return ER_ES_INVALID_PATH;
+    }
+
+  ret = xes_posix_restore_file (ES_POSIX_PATH_POS (cur_uri), ES_POSIX_PATH_POS (target_uri));
+  es_log ("es_restore_file: xes_posix_restore_file(%s) -> %s: %d\n", cur_uri, target_uri, ret);
+
+  return ret;
+#else /* SERVER_MODE || SA_MODE */
+  return ER_FAILED;		/* Not supported in CS_MODE because it handles server-side external storage. */
+#endif
+}
+
+/*
  * es_get_file_size
  *
  * return: file size or -1 on error
