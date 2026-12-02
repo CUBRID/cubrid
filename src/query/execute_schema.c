@@ -7690,6 +7690,7 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   MOP subclass_mop = NULL;
   PT_NODE *name = NULL;
   bool insert = false, update = false;
+  char subclass_name[DB_MAX_IDENTIFIER_LENGTH];
 
   /* sanity checks */
   assert (parser && alter && pinfo);
@@ -7725,6 +7726,32 @@ do_reorganize_partition_post (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTI
   if (error != NO_ERROR)
     {
       return error;
+    }
+
+  /* reused partitions */
+  for (name = alter->info.alter.alter_clause.partition.parts; name != NULL; name = name->next)
+    {
+      if (name->flag.partition_pruned == 0)
+	{
+	  continue;
+	}
+
+      sprintf (subclass_name, "%s" PARTITIONED_SUB_CLASS_TAG "%s", sm_get_ch_name (pinfo->root_op),
+	       name->info.parts.name->info.name.original);
+      assert (strlen (subclass_name) < PARTITION_VARCHAR_LEN);
+
+      subclass_mop = sm_find_class (subclass_name);
+      if (subclass_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      error = sm_update_class_timestamp (subclass_mop);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   for (i = 0; i < pinfo->promoted_count; i++)
@@ -7926,6 +7953,12 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
 	}
 
       error = do_promote_partition (smsubclass);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      error = sm_update_class_timestamp (subclass);
       if (error != NO_ERROR)
 	{
 	  goto exit;
