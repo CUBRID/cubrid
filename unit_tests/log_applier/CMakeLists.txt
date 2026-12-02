@@ -81,6 +81,54 @@ else()
   message( SEND_ERROR "log applier unit testing is for unix")
 endif ()
 
+# test_log_applier_worker.cpp fails the allocation of one worker's batch results (__wrap_malloc). Only the
+# references of the objects linked into the test go to the wrapper, so the client library allocates as usual.
+target_link_options(test_log_applier PRIVATE "LINKER:--wrap=malloc")
+
 add_dependencies(test_log_applier
   ${TESTS_EXTERNAL_TARGETS}
   )
+
+# The tests below reach static functions of log_applier.c by compiling it into their own source, so they take the
+# defines of libcubridcs, which the applier is built into. -ffunction-sections with --gc-sections drops what they do
+# not reach: libcubridcs exports few of the symbols the rest of log_applier.c calls.
+function (test_log_applier_private target)
+  SET_SOURCE_FILES_PROPERTIES(${ARGN} PROPERTIES LANGUAGE CXX)
+  add_executable(${target} ${ARGN})
+  target_compile_definitions(${target} PRIVATE
+    CS_MODE
+    ${COMMON_DEFS}
+    )
+  target_include_directories(${target} PRIVATE
+    ${TEST_INCLUDES}
+    ${APPLIER_DIR}
+    )
+  target_compile_options(${target} PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(${target} PRIVATE "LINKER:--gc-sections")
+  if(UNIX)
+    target_link_libraries(${target} PRIVATE
+      cubridcs
+      ${CMAKE_THREAD_LIBS_INIT}
+      ${CMAKE_DL_LIBS}
+      )
+  else()
+    message( SEND_ERROR "log applier unit testing is for unix")
+  endif ()
+  add_dependencies(${target}
+    ${TESTS_EXTERNAL_TARGETS}
+    )
+endfunction ()
+
+# Allocation failures inside log_applier.c. The string unpacking it calls is in object_representation.c, compiled in
+# too, so that GNU --wrap=malloc reaches its allocation as well; the test fails one allocation of a given size at a
+# time. run_allocation_fault.py builds the same test from an existing build tree, with AddressSanitizer if asked.
+test_log_applier_private(test_log_applier_allocation_fault
+  test_log_applier_allocation_fault.cpp
+  ${OBJECT_DIR}/object_representation.c
+  )
+target_link_options(test_log_applier_allocation_fault PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
+
+# Needs CUBRID set to an installed CUBRID when ctest runs: lang_init reads the locales from it. No server or database
+# is used.
+add_test(NAME test_log_applier_allocation_fault COMMAND test_log_applier_allocation_fault)
+set_tests_properties(test_log_applier_allocation_fault PROPERTIES TIMEOUT 300)

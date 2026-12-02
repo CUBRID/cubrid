@@ -17,7 +17,9 @@
  */
 
 /* Private-function experiment: compile the production implementation, without adding a production hook.
- * The companion runner uses the existing CS compile command and GNU allocator wrapping. */
+ * CMakeLists.txt builds it as test_log_applier_allocation_fault and registers it with ctest; the companion runner
+ * (run_allocation_fault.py) builds it from an existing build tree with its CS compile command, with AddressSanitizer
+ * if asked. Both wrap the allocator with GNU --wrap. */
 #include "config.h"
 
 #include <atomic>
