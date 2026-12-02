@@ -3448,9 +3448,11 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
       return NO_ERROR;
     }
 
-  /* Ask for the slot before reading it: spage_get_record reports a missing slot as an error in the error log, and a
-   * rerun that finds its chunk already deleted is an expected outcome, not an error. */
-  if (spage_get_record_type (page_out, expected.head_oid.slotid) == REC_UNKNOWN)
+  /* Look at the slot before reading it: a rerun that finds its chunk already deleted is an expected outcome, not an
+   * error. spage_get_record and spage_get_record_type check for an unknown slot, which writes to the error log for a
+   * deleted slot (an error, or an assertion notification in release builds); spage_get_slot checks only the range. */
+  const SPAGE_SLOT *slot_p = spage_get_slot (page_out, expected.head_oid.slotid);
+  if (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED)
     {
       pgbuf_unfix_and_init (thread_p, page_out);
       probe_out = OOS_CHUNK_SLOT_EMPTY;
