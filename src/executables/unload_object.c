@@ -891,6 +891,8 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       error = au_fetch_class (class_table->mops[i], NULL, AU_FETCH_READ, AU_SELECT);
       if (error != NO_ERROR)
 	{
+	  /* skip the class the user may not select, and clear its error so that it does not remain */
+	  er_clear ();
 	  continue;
 	}
 

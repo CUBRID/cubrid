@@ -204,6 +204,7 @@ set(COMMUNICATION_SOURCES
   ${COMMUNICATION_DIR}/stream_session.cpp
   ${COMMUNICATION_DIR}/stream_handle.cpp
   ${COMMUNICATION_DIR}/stream_client.c
+  ${COMMUNICATION_DIR}/stream_debug_echo.cpp
   )
 
 set(DEBUGGING_HEADERS
@@ -467,6 +468,7 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/locator.c
   ${TRANSACTION_DIR}/locator_cl.c
   ${TRANSACTION_DIR}/locator_sr.c
+  ${TRANSACTION_DIR}/lock_group.cpp
   ${TRANSACTION_DIR}/lock_manager.c
   ${TRANSACTION_DIR}/lock_table.c
   ${TRANSACTION_DIR}/log_2pc.c
@@ -499,6 +501,7 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/recovery.c
   ${TRANSACTION_DIR}/transaction_cl.c
   ${TRANSACTION_DIR}/transaction_sr.c
+  ${TRANSACTION_DIR}/transaction_exec_token.cpp
   ${TRANSACTION_DIR}/transaction_transient.cpp
   ${TRANSACTION_DIR}/wait_for_graph.c
   )
@@ -506,6 +509,7 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/client_credentials.hpp
   ${TRANSACTION_DIR}/flashback.h
   ${TRANSACTION_DIR}/lock_deferred_wake.hpp
+  ${TRANSACTION_DIR}/lock_group.hpp
   ${TRANSACTION_DIR}/log_2pc.h
   ${TRANSACTION_DIR}/log_append.hpp
   ${TRANSACTION_DIR}/log_archives.hpp
@@ -533,11 +537,13 @@ set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/mvcc_active_tran.hpp
   ${TRANSACTION_DIR}/mvcc_table.hpp
   ${TRANSACTION_DIR}/transaction_global.hpp
+  ${TRANSACTION_DIR}/transaction_exec_token.hpp
   ${TRANSACTION_DIR}/transaction_transient.hpp
   )
 
 set(STORAGE_SOURCES
   ${STORAGE_DIR}/bestspace.cpp
+  ${STORAGE_DIR}/bestspace_map.cpp
   ${STORAGE_DIR}/btree.c
   ${STORAGE_DIR}/btree_load.c
   ${STORAGE_DIR}/btree_lock.cpp
@@ -557,6 +563,7 @@ set(STORAGE_SOURCES
   ${STORAGE_DIR}/extendible_hash.c
   ${STORAGE_DIR}/external_sort.c
   ${STORAGE_DIR}/file_io.c
+  ${STORAGE_DIR}/file_io_backup.c
   ${STORAGE_DIR}/file_manager.c
   ${STORAGE_DIR}/ftab_set.cpp
   ${STORAGE_DIR}/heap_file.c
@@ -579,6 +586,7 @@ set(STORAGE_SOURCES
   )
 set(STORAGE_HEADERS
   ${STORAGE_DIR}/bestspace.hpp
+  ${STORAGE_DIR}/bestspace_map.hpp
   ${STORAGE_DIR}/btree_lock.hpp
   ${STORAGE_DIR}/btree_unique.hpp
   ${STORAGE_DIR}/ftab_set.hpp

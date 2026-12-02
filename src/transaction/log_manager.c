@@ -225,6 +225,9 @@ static const int LOG_REC_UNDO_MAX_ATTEMPTS = 3;
 /* true: Skip logging, false: Don't skip logging */
 static bool log_No_logging = false;
 
+/* the checkpoint at the end of restart recovery did not complete: log_run_deferred_restart_checkpoint () runs it */
+static bool log_Restart_chkpt_deferred = false;
+
 #define LOG_TDES_LAST_SYSOP(tdes) (&(tdes)->topops.stack[(tdes)->topops.last])
 #define LOG_TDES_LAST_SYSOP_PARENT_LSA(tdes) (&LOG_TDES_LAST_SYSOP(tdes)->lastparent_lsa)
 #define LOG_TDES_LAST_SYSOP_POSP_LSA(tdes) (&LOG_TDES_LAST_SYSOP(tdes)->posp_lsa)
@@ -1141,6 +1144,55 @@ log_initialize (THREAD_ENTRY * thread_p, const char *db_fullname, const char *lo
 }
 
 /*
+ * log_run_deferred_restart_checkpoint () - run the checkpoint that restart recovery could not complete
+ *
+ * Note: that checkpoint fails while recovery's bestspace feedback is pending, because nothing is logged before the log
+ *	 restart. The boot runs it before the server registers with the master, so the redo point moves before a crash
+ *	 could redo the same range again. A failure leaves the next checkpoint due at once.
+ */
+void
+log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p)
+{
+  struct timeval start, end;
+  INT64 msec;
+  bool done;
+  char text[192];
+
+  if (!log_Restart_chkpt_deferred)
+    {
+      return;
+    }
+  log_Restart_chkpt_deferred = false;
+  assert (LOG_ISRESTARTED ());
+
+  /* a failed checkpoint's error and the line below go to the server error log; the caller's error is kept */
+  er_stack_push ();
+  gettimeofday (&start, NULL);
+  done = (logpb_checkpoint (thread_p) != NULL_PAGEID);
+  gettimeofday (&end, NULL);
+  msec = (end.tv_sec - start.tv_sec) * 1000LL + (end.tv_usec - start.tv_usec) / 1000;
+
+  if (done)
+    {
+      snprintf (text, sizeof (text),
+		"the checkpoint deferred at the end of restart recovery completed during the boot in %lld ms",
+		(long long) msec);
+    }
+  else
+    {
+      /* due at once even when only a paused heap made it fail, which logpb_checkpoint () leaves to the interval */
+      LOG_CS_ENTER (thread_p);
+      log_Gl.run_nxchkpt_atpageid = log_Gl.hdr.append_lsa.load ().pageid;
+      LOG_CS_EXIT (thread_p);
+      snprintf (text, sizeof (text),
+		"the checkpoint deferred at the end of restart recovery failed again during the boot (%lld ms): "
+		"the next checkpoint is due at once", (long long) msec);
+    }
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EMERGENCY_ERROR, 1, text);
+  er_stack_pop ();
+}
+
+/*
  * log_initialize_internal -
  *
  * return:
@@ -1165,6 +1217,9 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
   int i;
   int error_code = NO_ERROR;
   time_t *stopat = (r_args) ? &r_args->stopat : NULL;
+
+  /* an SA mode process can restart a database more than once */
+  log_Restart_chkpt_deferred = false;
 
 #if !defined (NDEBUG)
   /* Make sure that the recovery function array is synchronized.. */
@@ -1459,11 +1514,37 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       init_emergency = true;
     }
 
+  if (log_Gl.hdr.is_restore_incomplete != 0 && ismedia_crash == false && init_emergency == false)
+    {
+      /* The volumes hold a backup with at most part of the log replayed, and the log goes on past them. A restart
+       * would not run a media recovery and would lose the committed work that the log holds. */
+      logtb_undefine_trantable (thread_p);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RESTORE_INCOMPLETE, 1, db_fullname);
+      error_code = ER_LOG_RESTORE_INCOMPLETE;
+      goto error;
+    }
+
   /*
    * Was the database system shut down or was it involved in a crash ?
    */
   if (init_emergency == false && (log_Gl.hdr.is_shutdown == false || ismedia_crash == true))
     {
+      if (ismedia_crash == true)
+	{
+	  /* Until this recovery ends, the restored volumes do not match the log. The header in memory keeps the mark
+	   * too, so that an active log that the recovery makes when there is none gets it. */
+	  log_Gl.hdr.is_restore_incomplete = 1;
+	  if (log_Gl.append.vdes != NULL_VOLDES)
+	    {
+	      error_code = logpb_mark_restore_incomplete (thread_p, log_Gl.append.vdes, log_Name_active);
+	      if (error_code != NO_ERROR)
+		{
+		  logtb_undefine_trantable (thread_p);
+		  goto error;
+		}
+	    }
+	}
+
       /*
        * System was involved in a crash.
        * Execute the recovery process
@@ -1476,7 +1557,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
        * If recovery is not being performed, these daemons will run after completing the log_initialize () */
       BO_ENABLE_FLUSH_DAEMONS ();
 #endif /* SERVER_MODE */
-      log_recovery (thread_p, ismedia_crash, stopat);
+
+      log_Restart_chkpt_deferred = !log_recovery (thread_p, ismedia_crash, stopat);
     }
   else
     {
@@ -5641,14 +5723,6 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 
       log_tran_do_postpone (thread_p, tdes);
 
-      /* The files created by this transaction are not new files any longer. Close any query cursors at this moment
-       * too. */
-      if (tdes->first_save_entry != NULL)
-	{
-	  spage_free_saved_spaces (thread_p, tdes->first_save_entry);
-	  tdes->first_save_entry = NULL;
-	}
-
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
       if (is_local_tran)
@@ -5673,6 +5747,15 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
 	    }
 
+	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
+	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
+	   * restart recovery does not undo this transaction after the space is reused. */
+	  if (tdes->first_save_entry != NULL)
+	    {
+	      spage_free_saved_spaces (thread_p, tdes->first_save_entry);
+	      tdes->first_save_entry = NULL;
+	    }
+
 	  if (retain_lock != true)
 	    {
 	      lock_unlock_all (thread_p);
@@ -5688,7 +5771,16 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
       else
 	{
 	  /* Postpone appending replication and commit log, the writeset dependency and publish, and releasing locks
-	   * to log_complete_for_2pc. */
+	   * to log_complete_for_2pc.
+	   * The commit decision is already in the log: log_2pc_append_decision appended it, or restart recovery read it
+	   * from the log (and then there is no saved space). A log that reuses the space after this point has a larger
+	   * LSA than the decision, so it cannot reach the disk without the decision even when log_async_commit does not
+	   * wait for the flush. So the saved space can be released. */
+	  if (tdes->first_save_entry != NULL)
+	    {
+	      spage_free_saved_spaces (thread_p, tdes->first_save_entry);
+	      tdes->first_save_entry = NULL;
+	    }
 	}
     }
   else
@@ -8088,6 +8180,12 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   if (area != NULL)
     {
       free_and_init (area);
+    }
+
+  /* an undone heap change frees or takes space: tell the bestspace map while the page is still latched */
+  if (rcv->pgptr != NULL && heap_bestspace_is_heap_rcvindex (rcvindex))
+    {
+      heap_bestspace_feedback (thread_p, NULL, rcv->pgptr);
     }
 
   if (rcv->pgptr != NULL)
@@ -14327,7 +14425,8 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
   dcl_entry->log_info = (char *) malloc (dcl_entry->length);
   if (dcl_entry->log_info == NULL)
     {
-      cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry", trid, user, dcl_type);
+      cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry (trid:%d, "
+	       "transaction user:%s, dcl type:%d)", trid, user, dcl_type);
 
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, dcl_entry->length);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;

@@ -25,7 +25,6 @@
  * When an entry is added here please ensure that the msg/<locale>/cubrid.msg
  * files are updated with matching error strings. See message_catalog.c for
  * details.
- * The error codes must also be added to compat/dbi_compat.h
  * ER_LAST_ERROR must also be updated.
  * In case of common,  
  * cci repository source (src/cci/base_error_code.h) must be updated,
@@ -1828,9 +1827,16 @@
 #define ER_SES_SESSION_RENEWED                      -1421
 #define ER_SES_LOGIN_NOT_RESTORED                   -1422
 
-#define ER_HA_WRITESET_KEY_BUILD_FAILED             -1423
+#define ER_LOG_RESTORE_INCOMPLETE                   -1423
+#define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
+#define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
+#define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
 
-#define ER_LAST_ERROR                               -1424
+#define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
+
+#define ER_HA_WRITESET_KEY_BUILD_FAILED             -1428
+
+#define ER_LAST_ERROR                               -1429
 
 /*
  * CAUTION!

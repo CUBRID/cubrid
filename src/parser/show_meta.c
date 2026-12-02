@@ -357,7 +357,13 @@ metadata_of_heap_capacity (SHOW_ONLY_ALL flag)
     {"Num_variable_width_attrs", "int"},
     {"Num_shared_attrs", "int"},
     {"Num_class_attrs", "int"},
-    {"Total_size_fixed_width_attrs", "int"}
+    {"Total_size_fixed_width_attrs", "int"},
+    /* the bestspace map, filled only for a client that asks for it. The varchar widths must match
+     * HEAP_CAPACITY_BSMAP_CODES_WIDTH and HEAP_CAPACITY_BSMAP_COUNTERS_WIDTH in heap_file.c */
+    {"Bestspace_map_pages", "int"},
+    {"Bestspace_map_bytes", "bigint"},
+    {"Bestspace_pages_by_code", "varchar(256)"},
+    {"Bestspace_counters", "varchar(512)"}
   };
 
   static const SHOWSTMT_COLUMN_ORDERBY orderby[] = {
@@ -719,7 +725,8 @@ metadata_of_threads (void)
     {"Lockwait_state", "varchar(24)"},
     {"Next_wait_thread_index", "int"},
     {"Next_tran_wait_thread_index", "int"},
-    {"Next_worker_thread_index", "int"}
+    {"Next_worker_thread_index", "int"},
+    {"Wait_elapsed_msecs", "bigint"}
   };
 
   static const SHOWSTMT_COLUMN_ORDERBY orderby[] = {

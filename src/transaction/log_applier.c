@@ -9945,9 +9945,7 @@ la_apply_statement_log (LA_ITEM * item, LA_STATS * stats)
 	}
 
       // *INDENT-OFF*
-      if (item->item_type == CUBRID_STMT_ALTER_STORED_PROCEDURE
-	   || item->item_type == CUBRID_STMT_DROP_STORED_PROCEDURE
-	   || item->item_type == CUBRID_STMT_CREATE_USER
+      if (item->item_type == CUBRID_STMT_CREATE_USER
 	   || item->item_type == CUBRID_STMT_ALTER_USER
 	   || item->item_type == CUBRID_STMT_DROP_USER)
 	{
@@ -13694,7 +13692,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	      if (retry_count++ < LA_GET_PAGE_RETRY_COUNT)
 		{
-		  er_log_debug (ARG_FILE_LINE, "but retry again...", la_Info.final_lsa.pageid);
+		  er_log_debug (ARG_FILE_LINE, "but retry again... (pageid %lld)",
+				(long long int) la_Info.final_lsa.pageid);
 		  usleep (300 * 1000 + (retry_count * 100));
 		  continue;
 		}

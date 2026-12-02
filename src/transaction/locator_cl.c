@@ -3118,6 +3118,18 @@ locator_find_class_by_name (const char *classname, LOCK lock, MOP * class_mop)
 }
 
 /*
+ * locator_is_locked_class () - whether this transaction holds a lock on a class of the given user-specified name that
+ *   it has not dropped: no other client can drop or rename the class until the transaction ends
+ */
+bool
+locator_is_locked_class (const char *classname)
+{
+  MOP class_mop = ws_find_class (classname);
+
+  return class_mop != NULL && ws_get_lock (class_mop) != NULL_LOCK && !WS_IS_DELETED (class_mop);
+}
+
+/*
  * locator_find_class () - Find mop of a class
  *
  * return: MOP
