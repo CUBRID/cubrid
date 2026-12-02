@@ -124,6 +124,11 @@ static int la_Coordinator_route_full_worker = -1;
 /* how long the coordinator waits at a time for the pending list to shrink before it looks again */
 #define LA_COORDINATOR_PENDING_WAIT_MSEC 2
 
+/* how long the coordinator waits at a time for the workers to apply items while the items read ahead are over their
+ * share of the memory limit (la_coordinator_wait_for_read_ahead_budget). A worker hands its applied items back in
+ * groups without a result to wake the coordinator, so the wait is a short poll. */
+#define LA_COORDINATOR_BUDGET_WAIT_MSEC 10
+
 /* commit_lsa of the last submitted task; the next one carries it as prev_unit_lsa */
 static LOG_LSA la_Coordinator_last_submitted_lsa = LSA_INITIALIZER;
 
@@ -142,6 +147,8 @@ static void la_coordinator_request_commit (void);
 static void la_coordinator_request_commit_workers (UINT64 worker_mask, std::int64_t request_pos);
 static int la_coordinator_wait_for_commit_order_slot (void);
 static int la_coordinator_wait_for_pending_room (void);
+static int la_coordinator_wait_for_read_ahead_budget (void);
+static bool la_coordinator_queues_empty (void);
 static int la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int worker);
 static bool la_coordinator_route (const LA_TASK *task, int *worker);
 static bool la_coordinator_queue_has_room (int worker);
@@ -526,6 +533,84 @@ la_coordinator_wait_for_pending_room (void)
 	   * task waiting for units on several workers has asked them to commit (la_coordinator_drain_ready). */
 	  (void) la_result_queue_wait_for_result (LA_COORDINATOR_PENDING_WAIT_MSEC);
 	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * la_coordinator_queues_empty - check whether every live worker's queue is empty
+ *
+ * return: true when no task waits in a queue
+ */
+static bool
+la_coordinator_queues_empty (void)
+{
+  for (int i = 0; i < la_Coordinator_live_worker_count; i++)
+    {
+      if (la_task_queue_get_queued (la_Coordinator_live_workers[i]) > 0)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * la_coordinator_wait_for_read_ahead_budget - before a unit is submitted, wait while the items read ahead are over
+ *                                             their share of the memory limit
+ *
+ * return: NO_ERROR or an error code
+ *
+ * Note: The coordinator reads ahead as far as the queues, the pending list and the ring allow, and every unit it
+ *       reads keeps its items until a worker has applied them. Their memory is not in the bookkeeping the ring is
+ *       sized by, so the coordinator stops reading here while it is over budget (read_ahead_over_budget).
+ *
+ *       A worker frees the items of a unit as it applies them (handing them back to this thread), not when it
+ *       commits, so the wait mostly waits for the queued units to be applied. It keeps collecting and retiring
+ *       results meanwhile, as the other waits do, and stops on a shutdown request or on a worker's error result.
+ *       Once no task is left in a queue, what is still charged belongs to units being applied, in the workers' open
+ *       transactions, or to the transactions not submitted yet; the workers are then asked to commit, so that the
+ *       units in flight retire instead of waiting for the commit interval.
+ *
+ *       The wait ends when no unit is in flight: nothing would free an item then, and the unit at hand must go. A
+ *       unit larger than the whole budget therefore goes alone, and a long transaction keeps only its first item.
+ */
+static int
+la_coordinator_wait_for_read_ahead_budget (void)
+{
+  int error;
+
+  if (la_Coordinator_config.read_ahead_over_budget == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  while (la_inflight_get_count () > 0 && la_Coordinator_config.read_ahead_over_budget (la_Coordinator_config.context))
+    {
+      if (la_Coordinator_config.shutdown_requested (la_Coordinator_config.context))
+	{
+	  return ER_FAILED;
+	}
+
+      error = la_coordinator_collect_and_retire ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      if (la_inflight_get_count () == 0
+	  || !la_Coordinator_config.read_ahead_over_budget (la_Coordinator_config.context))
+	{
+	  break;
+	}
+
+      if (la_coordinator_queues_empty ())
+	{
+	  la_coordinator_request_commit ();
+	}
+      (void) la_result_queue_wait_for_result (LA_COORDINATOR_BUDGET_WAIT_MSEC);
     }
 
   return NO_ERROR;
@@ -1206,6 +1291,12 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
   assert (task != NULL);
 
   task->created_ns = la_monotonic_now_ns ();
+
+  error = la_coordinator_wait_for_read_ahead_budget ();
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   error = la_coordinator_wait_for_commit_order_slot ();
   if (error != NO_ERROR)

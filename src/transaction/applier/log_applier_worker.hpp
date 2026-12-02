@@ -65,12 +65,29 @@
  * an in-flight entry and a slot in the result queue and on the commit-order ring until it retires. A fixed count
  * would decide the commit instead of the interval on a fast slave, so the limit is derived from
  * ha_apply_max_mem_size instead and set once at start (la_worker_batch_max_tasks).
+ *
+ * ha_apply_max_mem_size is shared as follows:
+ *   - LA_WORKER_BATCH_MEM_PERCENT (30%) for the bookkeeping of the tasks not retired yet. The ring, the in-flight
+ *     list and the result queue are allocated at start, so this share is already in the virtual size the memory
+ *     check (la_check_mem_size) takes as its baseline.
+ *   - LA_READ_AHEAD_ITEM_MEM_PERCENT (20%) for the replication items the coordinator has made and not freed yet:
+ *     those of the transactions it is still reading and of the tasks parked, queued or being applied. The bookkeeping
+ *     above does not count them, and a task holds up to LA_MAX_REPL_ITEMS (1,000) of them before it becomes a long
+ *     transaction that keeps only its first, so without a bound of their own a backlog of 999-row transactions
+ *     filled the worker queues with items and took applylogdb past its memory limit. The coordinator charges each
+ *     item it makes with the bytes it allocated for it and, before it submits a unit, waits while the charge is over
+ *     this share (la_coordinator_wait_for_read_ahead_budget).
+ *   - the rest (50%) for the process itself: the client library, the log page buffer and a malloc arena per worker,
+ *     and the items of the one unit the coordinator always lets through when none of its units is in flight.
+ * With the default 500 MB that is 150 MB of bookkeeping and 100 MB of items, about 400,000 small items.
  */
 /* share of ha_apply_max_mem_size, in percent, for the bookkeeping of tasks not committed yet */
 #define LA_WORKER_BATCH_MEM_PERCENT 30
 /* bounds of the per-worker task limit derived from it */
 #define LA_WORKER_BATCH_MIN_TASKS 1024
 #define LA_WORKER_BATCH_LIMIT_TASKS 1000000
+/* share of ha_apply_max_mem_size, in percent, for the items the coordinator has made and not freed yet */
+#define LA_READ_AHEAD_ITEM_MEM_PERCENT 20
 /* bookkeeping bytes per uncommitted task: its result in the batch, in the result queue and in the in-flight entry,
  * plus the entry's own fields and the commit-order ring slot */
 #define LA_WORKER_TASK_BOOKKEEPING_BYTES (3 * sizeof (LA_RESULT) + 64)
@@ -154,6 +171,7 @@ struct la_worker_config
 };
 
 extern int la_worker_batch_max_tasks (int max_mem_size_mb, int worker_count);
+extern UINT64 la_read_ahead_item_budget_bytes (int max_mem_size_mb);
 extern void la_worker_set_commit_interval (int msec);
 extern int la_worker_start (LA_WORKER *workers, int count, const LA_WORKER_CONFIG *config);
 extern int la_worker_wait_started (const LA_WORKER *workers, int count, int *live, int *live_count);

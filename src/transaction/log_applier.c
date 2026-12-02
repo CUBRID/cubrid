@@ -298,6 +298,7 @@ struct la_item
   bool serial_issue;		/* a _db_serial write that issued values (LOG_REPL_SERIAL_ISSUE_MAGIC) */
   bool worker_made;		/* allocated by a worker (the items it reads from the log for a long transaction), which
 				 * frees it itself instead of handing it back (see la_Item_free_deferred) */
+  unsigned int charged_bytes;	/* bytes charged to la_Item_charged_bytes for it; 0 for an item a worker made */
   LOG_LSA lsa;			/* the LSA of the replication log record */
   LOG_LSA target_lsa;		/* the LSA of the target log record */
 };
@@ -564,7 +565,12 @@ static thread_local int la_Wall_offset_tasks_left = 0;
  * released in the worker: the unpacked key, and the items it reads from the log for a long transaction
  * (LA_ITEM.worker_made), whose task the coordinator keeps only the first item of. The coordinator frees the items
  * handed back only when it retires a task, so handing those back too kept every item of a long transaction until its
- * task retired, and applylogdb grew with the rows of the transaction. */
+ * task retired, and applylogdb grew with the rows of the transaction.
+ *
+ * Handing back does not end an item's cost: the coordinator charges the bytes of each item it makes
+ * (la_Item_charged_bytes, la_charge_repl_item) until it frees the item, and stops submitting units while the charge is
+ * over LA_READ_AHEAD_ITEM_MEM_PERCENT of ha_apply_max_mem_size (la_coordinator_read_ahead_over_budget). The charge
+ * therefore also covers the items handed back and not freed yet, and the waiting coordinator frees those first. */
 #define LA_ITEM_RETURN_GROUP 256
 static thread_local bool la_Item_free_deferred = false;	/* this thread is a worker */
 static thread_local LA_ITEM *la_Item_return_head = NULL;	/* this worker's spent items, not handed back yet */
@@ -574,7 +580,11 @@ static pthread_mutex_t la_Item_returned_mutex = PTHREAD_MUTEX_INITIALIZER;
 static LA_ITEM *la_Item_returned = NULL;	/* handed back by the workers, for the coordinator to free */
 /* *INDENT-OFF* */
 static std::atomic<bool> la_Item_returned_any (false);
+/* bytes of the items the coordinator has made and not freed yet, as charged by la_charge_repl_item */
+static std::atomic<INT64> la_Item_charged_bytes (0);
 /* *INDENT-ON* */
+/* the most la_Item_charged_bytes before the coordinator stops submitting units: la_read_ahead_item_budget_bytes */
+static INT64 la_Item_budget_bytes = 0;
 static thread_local int la_Pinned_page_buffer_capacity = 0;
 static bool la_applier_shutdown_by_signal = false;
 static char la_slave_db_name[DB_MAX_IDENTIFIER_LENGTH + 1];
@@ -749,6 +759,8 @@ static int la_copy_serial_prior_value (LA_ITEM * item, char *ptr, const char *en
 static void la_unlink_repl_item (LA_APPLY * apply, LA_ITEM * item);
 static void la_free_repl_item (LA_APPLY * apply, LA_ITEM * item);
 static void la_free_repl_item_memory (LA_ITEM * item);
+static size_t la_malloc_chunk_bytes (size_t size);
+static void la_charge_repl_item (LA_ITEM * item);
 static void la_return_items_flush (void);
 static void la_free_returned_items (void);
 static void la_free_all_repl_items_except_head (LA_APPLY * apply);
@@ -885,6 +897,7 @@ static void la_coordinator_discard_task (void *context, LA_TASK * task);
 static void la_coordinator_retire_entry (void *context, LA_INFLIGHT_ENTRY * entry, const LOG_LSA * frontier);
 static int la_coordinator_store_progress (void *context);
 static bool la_coordinator_shutdown_requested (void *context);
+static bool la_coordinator_read_ahead_over_budget (void *context);
 static bool la_worker_shutdown_requested (void);
 
 /* Worker callbacks and helpers for applying one task. */
@@ -1130,6 +1143,30 @@ la_coordinator_shutdown_requested (void *context)
   (void) context;
 
   return la_applier_need_shutdown;
+}
+
+/*
+ * la_coordinator_read_ahead_over_budget() - whether the items the coordinator made and has not freed are over their
+ *                                           share of ha_apply_max_mem_size
+ *   return: true to stop submitting units for now
+ *
+ * Note: called before every unit is submitted (la_coordinator_wait_for_read_ahead_budget), so under the budget it is
+ *       one load. Over it, the items the workers have handed back are freed first: they are charged until then, and
+ *       are otherwise freed only when a task retires.
+ */
+static bool
+la_coordinator_read_ahead_over_budget (void *context)
+{
+  (void) context;
+
+  if (la_Item_charged_bytes.load (std::memory_order_relaxed) <= la_Item_budget_bytes)
+    {
+      return false;
+    }
+
+  la_free_returned_items ();
+
+  return la_Item_charged_bytes.load (std::memory_order_relaxed) > la_Item_budget_bytes;
 }
 
 /*
@@ -1676,6 +1713,7 @@ la_coordinator_initialize_resources (void)
   er_log_debug (ARG_FILE_LINE, "applier: %d workers, up to %d uncommitted tasks per worker, commit-order ring %d "
 		"(ha_apply_max_mem_size %d MB)", la_Info.worker_count, la_Info.batch_max_tasks,
 		la_Info.commit_order_capacity, la_Info.max_mem_size);
+  la_Item_budget_bytes = (INT64) la_read_ahead_item_budget_bytes (la_Info.max_mem_size);
 
   config.commit_order_capacity = la_Info.commit_order_capacity;
   config.worker_count = la_Info.worker_count;
@@ -1690,6 +1728,7 @@ la_coordinator_initialize_resources (void)
   config.store_progress = la_coordinator_store_progress;
   config.shutdown_requested = la_coordinator_shutdown_requested;
   config.discard_task = la_coordinator_discard_task;
+  config.read_ahead_over_budget = la_coordinator_read_ahead_over_budget;
   config.context = NULL;
 
   return la_coordinator_initialize (&config);
@@ -5609,6 +5648,7 @@ la_new_repl_item (LOG_LSA * lsa, LOG_LSA * target_lsa)
   item->packed_prior_value = NULL;
   item->serial_issue = false;
   item->worker_made = la_Item_free_deferred;
+  item->charged_bytes = 0;
 
   item->next = NULL;
   item->prev = NULL;
@@ -5895,6 +5935,8 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
       goto error_return;
     }
 
+  la_charge_repl_item (item);
+
   if (area)
     {
       free_and_init (area);
@@ -6022,12 +6064,83 @@ la_free_repl_item (LA_APPLY * apply, LA_ITEM * item)
 }
 
 /*
+ * la_malloc_chunk_bytes () - the bytes malloc takes for a request: the request and its size word rounded up to 16
+ *                            bytes, at least 32 (glibc on a 64-bit system)
+ *   return: 0 when nothing was allocated
+ *   size(in): bytes requested
+ */
+static size_t
+la_malloc_chunk_bytes (size_t size)
+{
+  if (size == 0)
+    {
+      return 0;
+    }
+
+  return MAX ((size_t) 32, (size + sizeof (size_t) + 15) & ~(size_t) 15);
+}
+
+/*
+ * la_charge_repl_item () - charge a coordinator's new item to la_Item_charged_bytes
+ *   item(in/out): the item, with everything it holds allocated
+ *
+ * Note: an item a worker made is freed by that worker as soon as it is applied and is not charged. The charge is
+ *       taken back when the item is freed (la_free_repl_item_memory). One relaxed add per item.
+ */
+static void
+la_charge_repl_item (LA_ITEM * item)
+{
+  size_t bytes;
+
+  if (item->worker_made)
+    {
+      return;
+    }
+
+  bytes = la_malloc_chunk_bytes (sizeof (LA_ITEM));
+  if (item->class_name != NULL)
+    {
+      bytes += la_malloc_chunk_bytes (strlen (item->class_name) + 1);
+    }
+  if (item->db_user != NULL)
+    {
+      bytes += la_malloc_chunk_bytes (strlen (item->db_user) + 1);
+    }
+  if (item->ha_sys_prm != NULL)
+    {
+      bytes += la_malloc_chunk_bytes (strlen (item->ha_sys_prm) + 1);
+    }
+  if (item->packed_key_value != NULL)
+    {
+      bytes += la_malloc_chunk_bytes ((size_t) item->packed_key_value_length);
+    }
+  if (item->packed_prior_value != NULL)
+    {
+      bytes += la_malloc_chunk_bytes ((size_t) item->packed_prior_value_length);
+    }
+  if (item->log_type == LOG_REPLICATION_STATEMENT && DB_VALUE_TYPE (&item->key) == DB_TYPE_VARCHAR
+      && db_get_string (&item->key) != NULL)
+    {
+      /* the statement text, freed with the key (la_clear_repl_item_key) */
+      bytes += la_malloc_chunk_bytes ((size_t) db_get_string_size (&item->key) + 1);
+    }
+
+  item->charged_bytes = (unsigned int) bytes;
+  la_Item_charged_bytes.fetch_add ((INT64) bytes, std::memory_order_relaxed);
+}
+
+/*
  * la_free_repl_item_memory () - free an item already out of its list, and what it holds
  *   item(in): the item; its key is already cleared (la_clear_repl_item_key)
  */
 static void
 la_free_repl_item_memory (LA_ITEM * item)
 {
+  if (item->charged_bytes > 0)
+    {
+      la_Item_charged_bytes.fetch_sub (item->charged_bytes, std::memory_order_relaxed);
+    }
+
   if (item->class_name != NULL)
     {
       free_and_init (item->class_name);

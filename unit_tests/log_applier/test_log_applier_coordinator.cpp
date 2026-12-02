@@ -40,6 +40,8 @@
 
 /* a shutdown request raised by another thread while the coordinator waits (a worker that stopped on an error) */
 static std::atomic<bool> test_Shutdown_from_thread (false);
+/* what read_ahead_over_budget answers: the items read ahead are over their share of the memory limit */
+static std::atomic<bool> test_Over_budget (false);
 
 typedef struct test_coordinator_context TEST_COORDINATOR_CONTEXT;
 struct test_coordinator_context
@@ -106,6 +108,13 @@ test_shutdown_requested (void *arg)
   return ((TEST_COORDINATOR_CONTEXT *) arg)->shutdown || test_Shutdown_from_thread.load ();
 }
 
+static bool
+test_read_ahead_over_budget (void *arg)
+{
+  (void) arg;
+  return test_Over_budget.load ();
+}
+
 static void
 test_discard_task (void *arg, LA_TASK *task)
 {
@@ -124,6 +133,7 @@ test_initialize_coordinator (TEST_COORDINATOR_CONTEXT *context, const LOG_LSA *r
   LSA_SET_NULL (&context->frontier);
   la_pending_clear ();
   test_Shutdown_from_thread = false;
+  test_Over_budget = false;
 
   config.commit_order_capacity = commit_order_capacity;
   config.worker_count = worker_count;
@@ -134,6 +144,7 @@ test_initialize_coordinator (TEST_COORDINATOR_CONTEXT *context, const LOG_LSA *r
   config.store_progress = test_store_progress;
   config.shutdown_requested = test_shutdown_requested;
   config.discard_task = test_discard_task;
+  config.read_ahead_over_budget = test_read_ahead_over_budget;
   config.context = context;
 
   REQUIRE (la_coordinator_initialize (&config) == NO_ERROR);
@@ -839,4 +850,124 @@ TEST_CASE ("the coordinator stops reading while the pending list is full and goe
   REQUIRE (queued.tranid == second.tranid);
   coordinator.join ();
   REQUIRE (rc == NO_ERROR);
+}
+
+TEST_CASE ("over the read-ahead budget the coordinator waits while a unit is in flight, asks for a commit once the "
+	   "queues are empty, and goes on when nothing is in flight", "[log_applier_coordinator]")
+{
+  TEST_COORDINATOR_CONTEXT context;
+  LOG_LSA restart_lsa = test_lsa (10);
+  LA_TASK first = test_task (1, test_lsa (20), test_null_lsa ());
+  LA_TASK queued;
+
+  test_initialize_coordinator (&context, &restart_lsa, 1, 4 * LA_TASK_QUEUE_CAPACITY);
+
+  /* nothing in flight: a unit goes even over the budget, so one larger than the whole budget cannot stop the read */
+  test_Over_budget = true;
+  REQUIRE (la_coordinator_submit_task (&first) == NO_ERROR);
+  REQUIRE (context.dispatched == 1);
+
+  std::atomic<int> rc (NO_ERROR);
+  std::atomic<bool> returned (false);
+  std::thread coordinator ([&rc, &returned] ()
+  {
+    LA_TASK task = test_task (2, test_lsa (30), test_null_lsa ());
+    rc = la_coordinator_submit_task (&task);
+    returned = true;
+  });
+
+  /* the first unit is queued: the coordinator waits for it to be applied and does not end the worker's batch */
+  UINT64 request_seq = la_task_queue_get_commit_request_seq ();
+  std::this_thread::sleep_for (std::chrono::milliseconds (300));
+  REQUIRE_FALSE (returned);
+  REQUIRE (context.dispatched == 1);
+  REQUIRE (la_task_queue_get_commit_request_seq () == request_seq);
+
+  /* the worker takes it and keeps it in its open transaction: with the queues empty the coordinator asks for a
+   * commit, since only the retire of the units in flight can end the wait now */
+  REQUIRE (test_task_pop (&queued, 0) == NO_ERROR);
+  REQUIRE (queued.tranid == first.tranid);
+  std::this_thread::sleep_for (std::chrono::milliseconds (300));
+  REQUIRE_FALSE (returned);
+  REQUIRE (la_task_queue_get_commit_request_seq () != request_seq);
+
+  /* the unit retires; still over the budget, but nothing is in flight, so the next unit goes */
+  test_push_result (&queued, 0);
+  coordinator.join ();
+  REQUIRE (rc == NO_ERROR);
+  REQUIRE (context.retired == 1);
+  REQUIRE (context.dispatched == 2);
+
+  REQUIRE (test_task_pop (&queued, 0) == NO_ERROR);
+  REQUIRE (queued.tranid == 2);
+  test_push_result (&queued, 0);
+  test_Over_budget = false;
+  REQUIRE (la_coordinator_drain () == NO_ERROR);
+}
+
+TEST_CASE ("the coordinator waiting for the read-ahead budget goes on once under it and stops on a shutdown or a "
+	   "worker error", "[log_applier_coordinator]")
+{
+  TEST_COORDINATOR_CONTEXT context;
+  LOG_LSA restart_lsa = test_lsa (10);
+  LA_TASK first = test_task (1, test_lsa (20), test_null_lsa ());
+  LA_TASK queued;
+
+  test_initialize_coordinator (&context, &restart_lsa, 2, 4 * LA_TASK_QUEUE_CAPACITY);
+  REQUIRE (la_coordinator_submit_task (&first) == NO_ERROR);
+  test_Over_budget = true;
+
+  SECTION ("the workers free items without a result")
+  {
+    std::atomic<int> rc (NO_ERROR);
+    std::thread coordinator ([&rc] ()
+    {
+      LA_TASK task = test_task (2, test_lsa (30), test_null_lsa ());
+      rc = la_coordinator_submit_task (&task);
+    });
+
+    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    test_Over_budget = false;
+    coordinator.join ();
+    REQUIRE (rc == NO_ERROR);
+    REQUIRE (context.retired == 0);
+    REQUIRE (context.dispatched == 2);
+  }
+
+  SECTION ("a shutdown request")
+  {
+    std::atomic<int> rc (NO_ERROR);
+    std::thread coordinator ([&rc] ()
+    {
+      LA_TASK task = test_task (2, test_lsa (30), test_null_lsa ());
+      rc = la_coordinator_submit_task (&task);
+    });
+
+    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    test_Shutdown_from_thread = true;
+    coordinator.join ();
+    REQUIRE (rc == ER_FAILED);
+    REQUIRE (context.dispatched == 1);
+  }
+
+  SECTION ("a worker's error result")
+  {
+    std::atomic<int> rc (NO_ERROR);
+    std::thread coordinator ([&rc] ()
+    {
+      LA_TASK task = test_task (2, test_lsa (30), test_null_lsa ());
+      rc = la_coordinator_submit_task (&task);
+    });
+
+    int worker = -1;
+    REQUIRE (test_pop_any (&queued, &worker) == NO_ERROR);
+    test_push_result (&queued, worker, ER_FAILED);
+    coordinator.join ();
+    REQUIRE (rc == ER_FAILED);
+    REQUIRE (context.dispatched == 1);
+    REQUIRE (context.retired == 0);
+  }
+
+  test_Over_budget = false;
+  test_Shutdown_from_thread = false;
 }

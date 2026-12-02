@@ -117,6 +117,21 @@ la_worker_batch_max_tasks (int max_mem_size_mb, int worker_count)
 }
 
 /*
+ * la_read_ahead_item_budget_bytes() - the most bytes of items the coordinator keeps read ahead
+ *   return: LA_READ_AHEAD_ITEM_MEM_PERCENT of the memory limit, in bytes
+ *   max_mem_size_mb(in): ha_apply_max_mem_size, in MB
+ *
+ * Note: the items the coordinator has made and not freed yet are charged as it makes them, and it stops submitting
+ *       units while they are over this (la_coordinator_wait_for_read_ahead_budget). See the shares of
+ *       ha_apply_max_mem_size in log_applier_worker.hpp.
+ */
+UINT64
+la_read_ahead_item_budget_bytes (int max_mem_size_mb)
+{
+  return (UINT64) MAX (max_mem_size_mb, 1) * ONE_M * LA_READ_AHEAD_ITEM_MEM_PERCENT / 100;
+}
+
+/*
  * la_worker_start() - reset the worker slots and start one thread per slot
  *   return: NO_ERROR, or ER_FAILED when a thread cannot be created
  *   workers(out): worker slots to start

@@ -45,6 +45,9 @@ struct la_coordinator_config
   int (*store_progress) (void *context); /* persist retired progress when its interval expires */
   bool (*shutdown_requested) (void *context); /* stop coordinator waits when the applier is shutting down */
   void (*discard_task) (void *context, LA_TASK *task); /* release an undispatched task's apply slot */
+  /* whether the items read ahead are over their share of the memory limit; may be NULL, for no limit. Called before
+   * each unit is submitted, so it must be cheap while under the limit */
+  bool (*read_ahead_over_budget) (void *context);
   void *context;
 };
 
