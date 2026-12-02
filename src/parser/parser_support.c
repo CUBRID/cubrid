@@ -151,6 +151,7 @@ static PT_NODE *pt_make_collection_type_subquery_node (PARSER_CONTEXT * parser, 
 static PT_NODE *pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name);
 static PT_NODE *pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name);
 static void pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string_buffer & strbuf);
+static bool pt_is_limit_bound_arith (PT_NODE * node);
 static int pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
 						bool * has_limit);
 static int pt_get_query_limit_from_limit (PARSER_CONTEXT * parser, PT_NODE * limit, DB_VALUE * limit_val,
@@ -1839,7 +1840,8 @@ pt_check_instnum_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 {
   if (node->node_type == PT_SELECT)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it: a stop here skipped the next list of the subquery too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -1884,7 +1886,8 @@ pt_check_groupbynum_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 {
   if (node->node_type == PT_SELECT)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it: a stop here skipped the next list of the subquery too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -1929,7 +1932,8 @@ pt_check_orderbynum_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 {
   if (node->node_type == PT_SELECT)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it: a stop here skipped the next list of the subquery too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -2871,9 +2875,12 @@ pt_is_filtering_skip_and_or (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   if (pt_is_filtering_predicate (parser, node))
     {
       *already_found_filtering = true;
+      *continue_walk = PT_STOP_WALK;
+      return node;
     }
 
-  *continue_walk = PT_STOP_WALK;
+  /* a leaf of the AND/OR tree: not under it, but the leaves after it are still checked */
+  *continue_walk = PT_LIST_WALK;
 
   return node;
 }
@@ -11105,6 +11112,52 @@ end:
  *	  3. Any number of #1 and #2 expressions linked by PT_AND logical operator.
  *	  Lower limits are allowed.
  */
+/*
+ * pt_is_limit_bound_arith () - is an ORDERBY_NUM () bound arithmetic of values and host variables only
+ *   return: true/false
+ *   node(in):
+ *
+ * Note: CBRD-28454. Such a bound evaluates at compile without a side effect: a serial (NEXT_VALUE), a function or a
+ *	 subquery, which the evaluation would run or advance, is not one.
+ */
+static bool
+pt_is_limit_bound_arith (PT_NODE * node)
+{
+  if (node == NULL)
+    {
+      return false;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+    case PT_HOST_VAR:
+      return true;
+
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_PLUS:
+	case PT_MINUS:
+	case PT_TIMES:
+	case PT_DIVIDE:
+	case PT_DIV:
+	case PT_MOD:
+	  return pt_is_limit_bound_arith (node->info.expr.arg1) && pt_is_limit_bound_arith (node->info.expr.arg2);
+
+	case PT_UNARY_MINUS:
+	case PT_CAST:
+	  return pt_is_limit_bound_arith (node->info.expr.arg1);
+
+	default:
+	  return false;
+	}
+
+    default:
+      return false;
+    }
+}
+
 static int
 pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
 				     bool * has_limit)
@@ -11247,6 +11300,20 @@ pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_
   if (PT_IS_CONST (rhs) || PT_IS_CAST_CONST_INPUT_HOSTVAR (rhs))
     {
       pt_evaluate_tree_having_serial (parser, rhs, &limit, 1);
+    }
+  else if (pt_is_limit_bound_arith (rhs) && !pt_has_error (parser))
+    {
+      /* CBRD-28454: a bound computed from constants and host variables, like the ? + ? of a ROWNUM paging query,
+       * has a value once they are bound. One that fails to evaluate (a division by zero) is an unusable bound, not
+       * an error of the query. */
+      pt_evaluate_tree (parser, rhs, &limit, 1);
+      if (pt_has_error (parser))
+	{
+	  pt_reset_error (parser);
+	  parser->flag.has_internal_error = 0;
+	  pr_clear_value (&limit);
+	  db_make_null (&limit);
+	}
     }
 
   /* the rows the comparison keeps: floor (n) for <= n, ceil (n) - 1 for < n */
@@ -16169,4 +16236,33 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->static_sql_edits = list.edits;
   parser->static_sql_edit_count = list.count;
   parser->static_sql_edit_status = 1;
+}
+
+/*
+ * pt_keep_static_sql_tree () - keep what the rewritten query of a PL/CSQL static SQL needs from the statement right
+ *				after name resolution
+ *   return: none
+ *   parser(in):
+ *   statement(in): the statement right after name resolution
+ *
+ * Note: an INSERT given the DEFAULTs of a view is printed before view translation: the compiled tree names the base
+ *	 class, and the DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
+ */
+void
+pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  unsigned int save_custom;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  if (statement->node_type == PT_INSERT && statement->info.insert.default_values != NULL)
+    {
+      save_custom = parser->custom_print;
+      parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
+      parser->static_sql_untranslated_text = parser_print_tree (parser, statement);
+      parser->custom_print = save_custom;
+    }
 }
