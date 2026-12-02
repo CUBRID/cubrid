@@ -60,32 +60,40 @@ namespace test_thread
       }
   };
 
-  void
-  prepare (std::size_t max_threads)
+  // thread_create_worker_pool () and entry_task use the global manager, so set up the global one as the server boot
+  // does (boot_sr.c); REGISTER_DAEMON / REGISTER_WORKERPOOL above make room for this test's daemon and pool
+  int
+  prepare (void)
   {
-    lf_initialize_transaction_systems ((int) max_threads);
+    cubthread::entry *main_entry = NULL;
+
+    cubthread::initialize (main_entry);
+    return cubthread::initialize_thread_entries ();
   }
 
+  // same order as the server shutdown (boot_server_all_finalize, then cubthread::finalize)
   void
   end (void)
   {
+    cubthread::return_lock_free_transaction_entries ();
     lf_destroy_transaction_systems ();
+    cubthread::finalize ();
   }
 
   void
-  run (std::size_t max_threads)
+  run (void)
   {
-    cubthread::manager thread_mgr;
+    cubthread::manager *thread_mgr = cubthread::get_manager ();
 
-    thread_mgr.init_entries (max_threads);
+    auto *dummy_pool = thread_create_worker_pool (1, 1, nullptr, thread_mgr->get_entry_manager ());
+    thread_mgr->destroy_worker_pool (dummy_pool);
 
-    auto *dummy_pool = thread_create_worker_pool (1, 1, nullptr, thread_mgr.get_entry_manager ());
-    thread_mgr.destroy_worker_pool (dummy_pool);
+    auto *daemon = thread_mgr->create_daemon (cubthread::looper (), new dummy_exec ());
 
-    auto *daemon = thread_mgr.create_daemon (cubthread::looper (), new dummy_exec ());
     // give daemon a chance to loop
     std::this_thread::sleep_for (std::chrono::duration<std::size_t> (1));
-    thread_mgr.destroy_daemon (daemon);
+
+    thread_mgr->destroy_daemon (daemon);
 
     std::cout << "  test_manager successful" << std::endl;
   }
@@ -93,13 +101,15 @@ namespace test_thread
   int
   test_manager (void)
   {
-    const std::size_t MAX_THREADS = 16;
-
-    prepare (MAX_THREADS);
-    run (MAX_THREADS);
+    int error_code = prepare ();
+    if (error_code != NO_ERROR)
+      {
+	std::cout << "  test_manager failed: initialize_thread_entries () = " << error_code << std::endl;
+	return error_code;
+      }
+    run ();
     end ();
 
     return 0;
   }
-
 } // namespace test_thread
