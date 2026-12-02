@@ -1758,6 +1758,8 @@ typedef struct pt_histogram_info PT_HISTOGRAM_INFO;
 typedef struct pt_create_user_info PT_CREATE_USER_INFO;
 typedef struct pt_create_trigger_info PT_CREATE_TRIGGER_INFO;
 typedef struct pt_cte_info PT_CTE_INFO;
+typedef struct pt_share_group PT_SHARE_GROUP;
+typedef struct pt_share_collection PT_SHARE_COLLECTION;
 typedef struct pt_serial_info PT_SERIAL_INFO;
 typedef struct pt_data_default_info PT_DATA_DEFAULT_INFO;
 typedef struct pt_auto_increment_info PT_AUTO_INCREMENT_INFO;
@@ -2392,6 +2394,46 @@ struct pt_spec_info
   DB_AUTH auth_bypass_mask;	/* flag to bypass normal authorization : used only by SHOW statements currently */
   PT_SPEC_FLAG flag;		/* flag wich marks this spec for DELETE or UPDATE operations */
   int num_parallel_threads;	/* number of parallel threads for this spec */
+  DB_OBJECT *orig_view;		/* CBRD-27351: the view this derived table was expanded from, NULL for none */
+  PT_SHARE_GROUP *share_group;	/* CBRD-27351: the group of a view reference that reads one result of the view with
+				 * the other references of the group, NULL for none */
+};
+
+/* CBRD-27351: the references to one view whose derived tables are the same query but for the columns they read,
+ * which read one result of it */
+struct pt_share_group
+{
+  DB_OBJECT *view;		/* the view */
+  int n_members;		/* the members the group was made with; a tree holds no more (a copy may hold fewer) */
+  PT_NODE *producer;		/* while the XASL of the statement is generated: the query that makes the result the
+				 * members read, made from their derived tables (pt_make_share_producers ()) */
+  PT_NODE *producer_cols;	/* while the XASL of the statement is generated: the names of the producer's columns */
+
+  /* while a collection holds the group (pt_share_collect_groups () to pt_share_release_groups ()) */
+  const PT_SHARE_COLLECTION *collection;	/* the collection that holds the group, NULL for none */
+  PT_SHARE_GROUP *next_collected;	/* the next group of the collection */
+  int n_collected;		/* the members collected */
+  PT_NODE **member_specs;	/* the members, kept for the next collection */
+  int max_member_specs;
+  int *member_positions;	/* the position of each member among the specs of the tree, kept as member_specs */
+  int max_member_positions;
+};
+
+/* CBRD-27351: what a collection of the share groups of a tree records of each member */
+typedef enum
+{
+  PT_SHARE_COLLECT_POSITIONS,	/* its position among the specs (the cache key) */
+  PT_SHARE_COLLECT_SPECS	/* the spec (the producer and the readers of XASL generation) */
+} PT_SHARE_COLLECT_MODE;
+
+/* CBRD-27351: the share groups of a tree, in the order of their first members in it */
+struct pt_share_collection
+{
+  PT_SHARE_COLLECT_MODE mode;
+  PT_SHARE_GROUP *groups;
+  PT_SHARE_GROUP **tail;
+  int n_specs_visited;		/* the specs visited so far (PT_SHARE_COLLECT_POSITIONS) */
+  bool failed;
 };
 
 /* Info for an EVALUATE object */
@@ -3104,6 +3146,8 @@ struct pt_query_info
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
 				 * without ALL folded to (pt_fold_union_as_derived ()): where only the set of
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
+    unsigned shared_view_body:1;	/* CBRD-27351: the derived table of a member of a share group */
+    unsigned has_share_groups:1;	/* CBRD-27351: the statement has a share group */
   } flag;
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR (list) */
@@ -4023,6 +4067,8 @@ struct parser_node
 					 * Set in do_prepare_select () -- the driver-neutral prepare path --
 					 * because the SQL-level PREPARE/EXECUTE consumer of that header flag
 					 * is not reached by CCI/JDBC prepared statements. */
+    unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
+					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
     unsigned has_sp_call:1;	/* the semantic check found a stored procedure call in this query, and the root of a
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
@@ -4299,6 +4345,8 @@ struct parser_context
 					 * that execution only */
     unsigned host_var_assign_failed:1;	/* CBRD-27583: the positions of the compiled statement failed after its
 					 * translation (pt_assign_host_var_positions): a semantic error */
+    unsigned limit_guess_priced:1;	/* CBRD-28454: a query of the statement this XASL generation planned was
+					 * charged by a LIMIT it saw no value of (qo_plan_priced_limit_guess) */
     unsigned compile_uncached:1;	/* CBRD-27478: the statement compiles through do_statement (), outside the XASL
 					 * cache, so it compiles again at every execution: the planner reads no rows
 					 * (row snapshot) for a plan nothing keeps */
