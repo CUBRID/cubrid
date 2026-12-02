@@ -7750,8 +7750,8 @@ la_write_cut_lsa (const LOG_LSA * cut_lsa)
       || fprintf (fp, "%lld %lld %d\n", (long long int) la_Info.act_log.log_hdr->db_creation,
 		  LSA_AS_ARGS (cut_lsa)) < 0 || fflush (fp) != 0 || fsync (fileno (fp)) != 0)
     {
-      snprintf (buffer, sizeof (buffer), "failed to keep the cut %lld|%d of the copied log in %s",
-		LSA_AS_ARGS (cut_lsa), la_Info.cut_path);
+      snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "failed to keep the cut %lld|%d of the copied log in %s",
+			      LSA_AS_ARGS (cut_lsa), la_Info.cut_path);
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
     }
 
@@ -7804,8 +7804,8 @@ la_remove_cut_lsa (const char *reason)
 {
   char buffer[LINE_MAX];
 
-  snprintf (buffer, sizeof (buffer), "removed the cut %lld|%d of the copied log (%s@%s): %s",
-	    LSA_AS_ARGS (&la_Info.cut_lsa), la_slave_db_name, la_peer_host, reason);
+  snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "removed the cut %lld|%d of the copied log (%s@%s): %s",
+			  LSA_AS_ARGS (&la_Info.cut_lsa), la_slave_db_name, la_peer_host, reason);
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
   (void) unlink (la_Info.cut_path);
@@ -9705,8 +9705,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   fileio_make_log_info_name (la_Info.loginf_path, la_Info.log_path, la_slave_db_name);
 
   /* get the record end the applier reported done at on the received log of a dead source */
-  snprintf (la_Info.cut_path, sizeof (la_Info.cut_path), "%s%s%s%s", la_Info.log_path,
-	    FILEIO_PATH_SEPARATOR (la_Info.log_path), la_slave_db_name, LA_CUT_SUFFIX);
+  if (snprintf (la_Info.cut_path, sizeof (la_Info.cut_path), "%s%s%s%s", la_Info.log_path,
+		FILEIO_PATH_SEPARATOR (la_Info.log_path), la_slave_db_name, LA_CUT_SUFFIX)
+      >= (int) sizeof (la_Info.cut_path))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "the path of the copied log is too long");
+      return ER_HA_GENERIC_ERROR;
+    }
   la_read_cut_lsa ();
 
   /* get last deleted archive number */
