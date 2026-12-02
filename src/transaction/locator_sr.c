@@ -10486,6 +10486,137 @@ locator_collect_wset_key (THREAD_ENTRY * thread_p, bool need_replication, HEAP_C
 }
 
 /*
+ * locator_wset_same_key_image () - whether the old and the new key of an UPDATE are the same value, byte for byte
+ *
+ * return: true when they are; false when they differ or this cannot tell cheaply
+ *
+ *   old_key(in): the old row image's key for one index
+ *   new_key(in): the new row image's key for the same index
+ *
+ * Note: Not a collation compare: two strings the index takes as equal but stored with other bytes are not the
+ *       same image. A composite key is the same image when its buffer, domain and column count are; a string
+ *       when its type, codeset, collation, precision and bytes are; an integer when its value is. Any other
+ *       type answers false. A false answer only costs the hashing it would save, so the check stays cheap: the
+ *       sizes are compared before the bytes.
+ */
+static bool
+locator_wset_same_key_image (const DB_VALUE * old_key, const DB_VALUE * new_key)
+{
+  DB_TYPE type = DB_VALUE_DOMAIN_TYPE (old_key);
+
+  if (type != DB_VALUE_DOMAIN_TYPE (new_key) || DB_IS_NULL (old_key) || DB_IS_NULL (new_key))
+    {
+      return false;
+    }
+
+  switch (type)
+    {
+    case DB_TYPE_MIDXKEY:
+      {
+	const DB_MIDXKEY *old_midxkey = &old_key->data.midxkey;
+	const DB_MIDXKEY *new_midxkey = &new_key->data.midxkey;
+
+	return (old_midxkey->size == new_midxkey->size && old_midxkey->ncolumns == new_midxkey->ncolumns
+		&& old_midxkey->domain == new_midxkey->domain
+		&& old_midxkey->min_max_val.position == new_midxkey->min_max_val.position
+		&& old_midxkey->min_max_val.type == new_midxkey->min_max_val.type
+		&& old_midxkey->buf != NULL && new_midxkey->buf != NULL
+		&& memcmp (old_midxkey->buf, new_midxkey->buf, (size_t) old_midxkey->size) == 0);
+      }
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      {
+	int size = db_get_string_size (old_key);
+	const char *old_str;
+	const char *new_str;
+
+	if (size != db_get_string_size (new_key) || db_get_string_codeset (old_key) != db_get_string_codeset (new_key)
+	    || db_get_string_collation (old_key) != db_get_string_collation (new_key)
+	    || db_value_precision (old_key) != db_value_precision (new_key))
+	  {
+	    return false;
+	  }
+	old_str = db_get_string (old_key);
+	new_str = db_get_string (new_key);
+
+	return (old_str != NULL && new_str != NULL && memcmp (old_str, new_str, (size_t) size) == 0);
+      }
+
+    case DB_TYPE_INTEGER:
+      return db_get_int (old_key) == db_get_int (new_key);
+
+    case DB_TYPE_SMALLINT:
+      return db_get_short (old_key) == db_get_short (new_key);
+
+    case DB_TYPE_BIGINT:
+      return db_get_bigint (old_key) == db_get_bigint (new_key);
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * locator_collect_wset_update_keys () - collect the writeset keys of an UPDATE's old and new row images for one
+ *                                      index
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ *   need_replication(in): whether this DML needs replication (false for schema objects)
+ *   old_attrinfo(in): attribute info of the old row image
+ *   new_attrinfo(in): attribute info of the new row image
+ *   btid_index(in): index position in the class representation
+ *   inst_oid(in): row identifier
+ *   old_key(in/out): the old row image's key for this index
+ *   new_key(in/out): the new row image's key for this index
+ *   key_domain(in): domain to borrow when a composite key has none
+ *
+ * Note: Both images are collected even when the key did not change, as the dependency check expects. When the
+ *       two keys are the same bytes (locator_wset_same_key_image) and the index is the same, collecting the new
+ *       image would hash the same value of the same index again and append the same entries (WRITE, or the REF
+ *       of a foreign key, the same partition of the same parent), with nothing logged in between: the entries the
+ *       old image appended are appended again instead (wset_repeat_keys), which keeps the writeset as it was
+ *       without hashing the key twice. A writeset trace at level 2 or more, which prints each collected key and
+ *       its source, collects the new image as before.
+ */
+static int
+locator_collect_wset_update_keys (THREAD_ENTRY * thread_p, bool need_replication, HEAP_CACHE_ATTRINFO * old_attrinfo,
+				  HEAP_CACHE_ATTRINFO * new_attrinfo, int btid_index, OID * inst_oid,
+				  DB_VALUE * old_key, DB_VALUE * new_key, TP_DOMAIN * key_domain)
+{
+  LOG_TDES *tdes;
+  size_t key_begin;
+  int error_code;
+
+  if (!locator_should_collect_wset (thread_p, need_replication))
+    {
+      return NO_ERROR;
+    }
+
+  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  assert (tdes != NULL);
+
+  key_begin = tdes->wset_entries.size ();
+  error_code = locator_collect_wset_key (thread_p, need_replication, old_attrinfo, btid_index, inst_oid, old_key,
+					 key_domain, "UPDATE", "OLD");
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  if (!tdes->wset_fallback && !wset_trace_is_enabled (2) && locator_wset_same_key_image (old_key, new_key)
+      && BTID_IS_EQUAL (&old_attrinfo->last_classrepr->indexes[btid_index].btid,
+			&new_attrinfo->last_classrepr->indexes[btid_index].btid))
+    {
+      return wset_repeat_keys (tdes, key_begin);
+    }
+
+  return locator_collect_wset_key (thread_p, need_replication, new_attrinfo, btid_index, inst_oid, new_key,
+				   key_domain, "UPDATE", "NEW");
+}
+
+/*
  * locator_add_or_remove_index_internal () - helper function for
  *                                     locator_add_or_remove_index () and
  *                                     locator_add_or_remove_index_for_moving ()
@@ -11371,14 +11502,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	}
 
       /* Collect both old and new keys without relying on UPDATE key-comparison equivalence. */
-      error_code = locator_collect_wset_key (thread_p, repl_info != NULL && repl_info->need_replication,
-					     old_attrinfo, i, oid, old_key, key_domain, "UPDATE", "OLD");
-      if (error_code != NO_ERROR)
-	{
-	  goto error;
-	}
-      error_code = locator_collect_wset_key (thread_p, repl_info != NULL && repl_info->need_replication,
-					     new_attrinfo, i, oid, new_key, key_domain, "UPDATE", "NEW");
+      error_code = locator_collect_wset_update_keys (thread_p, repl_info != NULL && repl_info->need_replication,
+						     old_attrinfo, new_attrinfo, i, oid, old_key, new_key, key_domain);
       if (error_code != NO_ERROR)
 	{
 	  goto error;

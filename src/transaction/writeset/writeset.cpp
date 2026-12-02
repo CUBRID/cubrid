@@ -533,6 +533,50 @@ wset_add_ref_key (LOG_TDES *tdes, const OID *ref_class_oid,
 }
 
 /*
+ * wset_repeat_keys - append again the keys collected from key_begin on
+ *
+ *   tdes(in/out): transaction descriptor
+ *   key_begin(in): index in wset_entries of the first key to append again
+ *
+ * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *
+ * Note: For an UPDATE whose old and new keys are the same bytes (locator_collect_wset_update_keys): collecting
+ *       the new key would hash the same value of the same index and append the same entries, so they are appended
+ *       again as wset_add_write_key and wset_add_ref_key would append them, through the same per-transaction
+ *       limit, which may send the transaction to commit order as it would have.
+ */
+int
+wset_repeat_keys (LOG_TDES *tdes, size_t key_begin)
+{
+  size_t key_end;
+  size_t k;
+  int error;
+
+  assert (tdes != NULL);
+
+  if (tdes->wset_fallback || tdes->suppress_replication != 0)
+    {
+      return NO_ERROR;
+    }
+
+  key_end = tdes->wset_entries.size ();
+  assert (key_begin <= key_end);
+  for (k = key_begin; k < key_end && !tdes->wset_fallback; k++)
+    {
+      /* a copy: the append may move the entries */
+      LOG_WSET_ENTRY entry = tdes->wset_entries[k];
+
+      error = wset_append_entry (tdes, entry.hash, entry.kind);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * wset_discard_sysop_keys - drop the keys a system operation collected from the outer writeset
  *
  *   tdes(in/out): transaction holding the collected keys

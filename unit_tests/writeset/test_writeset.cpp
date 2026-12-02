@@ -2294,3 +2294,47 @@ TEST_CASE ("a transaction in fallback after a sysop waits for the sysop", "[writ
   delete t1;
   delete fallback;
 }
+
+TEST_CASE ("an UPDATE's unchanged key appends again the entries its old image collected", "[writeset]")
+{
+  /* locator_collect_wset_update_keys: when the new key is the old one byte for byte, the entries the old image
+   * appended are appended again (wset_repeat_keys) instead of hashing the same key again; the writeset must be
+   * the one collecting the new image gives */
+  OID parent_class = oid_of (1, 300, 1);
+  OID child_class = oid_of (1, 301, 1);
+  log_tdes *repeated = make_tdes (1);
+  log_tdes *collected = make_tdes (2);
+  size_t begin;
+
+  /* entries before the UPDATE's own are not repeated */
+  add_write_int (repeated, &parent_class, 1);
+  add_write_int (collected, &parent_class, 1);
+
+  begin = repeated->wset_entries.size ();
+  add_write_int (repeated, &child_class, 7, &WS_CHILD_VFID);
+  add_ref_int (repeated, &parent_class, 7);
+  REQUIRE (wset_repeat_keys (repeated, begin) == NO_ERROR);
+
+  add_write_int (collected, &child_class, 7, &WS_CHILD_VFID);
+  add_ref_int (collected, &parent_class, 7);
+  add_write_int (collected, &child_class, 7, &WS_CHILD_VFID);
+  add_ref_int (collected, &parent_class, 7);
+
+  REQUIRE (repeated->wset_entries.size () == collected->wset_entries.size ());
+  for (size_t k = 0; k < repeated->wset_entries.size (); k++)
+    {
+      REQUIRE (repeated->wset_entries[k].hash == collected->wset_entries[k].hash);
+      REQUIRE (repeated->wset_entries[k].kind == collected->wset_entries[k].kind);
+    }
+
+  /* nothing collected (a NULL key, or a transaction in commit order) repeats nothing */
+  begin = repeated->wset_entries.size ();
+  REQUIRE (wset_repeat_keys (repeated, begin) == NO_ERROR);
+  REQUIRE (repeated->wset_entries.size () == begin);
+  wset_switch_to_commit_order (repeated, WSET_FALLBACK_KEY_UNAVAILABLE);
+  REQUIRE (wset_repeat_keys (repeated, 0) == NO_ERROR);
+  REQUIRE (repeated->wset_entries.empty ());
+
+  delete repeated;
+  delete collected;
+}

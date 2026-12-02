@@ -41,6 +41,8 @@ extern int wset_add_write_key (LOG_TDES *tdes, const OID *class_oid, const VFID 
 extern int wset_add_ref_key (LOG_TDES *tdes, const OID *ref_class_oid, const VFID *index_vfid,
 			     DB_VALUE *fk_value, struct tp_domain *parent_pk_domain);
 extern void wset_switch_to_commit_order (LOG_TDES *tdes, WSET_FALLBACK_REASON reason);
+/* Append again the keys collected from key_begin on: an UPDATE's new key that is the old key byte for byte. */
+extern int wset_repeat_keys (LOG_TDES *tdes, size_t key_begin);
 
 /* Remove a completed SYSOP's keys from the outer writeset. Keyed ordering publishes them first;
  * commit-order processing discards them unpublished. */
