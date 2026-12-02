@@ -8,7 +8,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 
 | Directory | Framework | Registered with `ctest` |
 |-----------|-----------|:--:|
-| `btree_sort_merge/`, `log_recovery/`, `radix_sort/`, `scope_exit/`, `value_hash/` | Catch2 | yes |
+| `btree_sort_merge/`, `log_recovery/`, `radix_sort/`, `scope_exit/` | Catch2 | yes |
 | `double_write_buffer/`, `json_builder/`, `stream_session/` | Catch2 | no |
 | `lockfree/`, `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/`, `thread/` | own `main` | no |
 | `oos/` | GoogleTest | yes |

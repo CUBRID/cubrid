@@ -613,10 +613,19 @@ mht_mixhash64 (UINT64 hash)
 STATIC_INLINE UINT64
 mht_hash_double (double d)
 {
+  double normalized = (isnan (d)) ? NAN : d + 0.0;
   UINT64 bits;
 
-  d = (isnan (d)) ? NAN : d + 0.0;
-  memcpy (&bits, &d, sizeof (bits));
+#if !defined (NDEBUG)
+  double nan = NAN;
+  UINT64 nan_bits;
+
+  memcpy (&nan_bits, &nan, sizeof (nan_bits));
+#endif
+
+  memcpy (&bits, &normalized, sizeof (bits));
+  assert (d != 0.0 || bits == 0);
+  assert (!isnan (d) || bits == nan_bits);
   return bits;
 }
 
