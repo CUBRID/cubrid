@@ -154,6 +154,7 @@ static int locator_class_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bo
 				  WS_MAP_STATUS * map_status);
 static int locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_index, int *round_length_p,
 				WS_MAP_STATUS * map_status);
+static bool locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object);
 static void locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument);
 static void locator_keep_mops (MOP mop, MOBJ object, void *kmops);
 static int locator_instance_decache (MOP mop, void *ignore);
@@ -4462,6 +4463,30 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
 }
 
 /*
+ * locator_mem_has_lob_upload () - true if an instance holds a BLOB/CLOB as an upload token
+ *
+ * return: bool
+ *
+ *   class_(in): class of the instance
+ *   object(in): memory of the instance
+ */
+static bool
+locator_mem_has_lob_upload (SM_CLASS * class_, MOBJ object)
+{
+  SM_ATTRIBUTE *att;
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_LOB_TYPE (att->type->id) && pr_lob_mem_is_upload (object + att->offset))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * locator_mflush () - Prepare object for flushing
  *
  * return: either of WS_MAP_CONTINUE, WS_MAP_FAIL, or WS_MAP_STOP
@@ -4492,6 +4517,7 @@ locator_mflush (MOP mop, void *mf)
   WS_MAP_STATUS map_status;
   int class_type = DB_NOT_PARTITIONED_CLASS;
   int wasted_length;
+  bool decache_upload = false;
 
   mflush = (LOCATOR_MFLUSH_CACHE *) mf;
 
@@ -4726,6 +4752,8 @@ locator_mflush (MOP mop, void *mf)
 	    {
 	      return map_status;
 	    }
+	  /* the upload token ends with its statement: drop the copy so the next access fetches the stored value */
+	  decache_upload = !WS_ISPINNED (mop) && locator_mem_has_lob_upload ((SM_CLASS *) mflush->class_obj, object);
 	  hfid = mflush->hfid;
 	  error_code = sm_class_has_unique_constraint (mflush->class_obj, NULL, true, &has_unique_index);
 	  if (error_code != NO_ERROR)
@@ -4735,9 +4763,14 @@ locator_mflush (MOP mop, void *mf)
 	}
     }
 
-  if (mflush->decache || operation == LC_FLUSH_DELETE)
+  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_upload)
     {
       ws_decache (mop);
+      if (decache_upload)
+	{
+	  /* an inserted row holds no lock on the server: the next fetch asks for the lock it needs */
+	  ws_set_lock (mop, NULL_LOCK);
+	}
     }
   else
     {

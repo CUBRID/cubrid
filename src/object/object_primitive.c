@@ -16174,6 +16174,18 @@ mr_lob_mem_marker (const DB_VALUE * value)
     ? marker : DB_VALUE_INTERNAL_LOB_MARKER_NONE;
 }
 
+/*
+ * pr_lob_mem_is_upload () - true if the instance memory of a BLOB/CLOB attribute holds an upload token
+ *   memptr(in): memory of the attribute in an instance
+ */
+bool
+pr_lob_mem_is_upload (const void *memptr)
+{
+  const char *cur = *(const char *const *) memptr;
+
+  return cur != NULL && MR_LOB_MEM_MARKER (cur) == DB_VALUE_INTERNAL_LOB_MARKER_UPLOAD;
+}
+
 static void
 mr_initmem_clob (void *mem, TP_DOMAIN * domain)
 {
