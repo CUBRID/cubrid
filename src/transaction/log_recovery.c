@@ -856,13 +856,20 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
    * meets, but finds none when the redo range has none, and vacuum would then walk from a page that is not in this log
    * (vacuum_recover_lost_block_data ()).  The cached block goes with it: its records past the end are lost with their
    * transactions, whose changes are not on the data pages either (WAL), and with no record in the redo range vacuum
-   * looks for the last one backwards from the checkpoint, as the second case above says. */
+   * looks for the last one backwards from the checkpoint, as the second case above says.  A log that ends with its
+   * end-of-log record ends the analysis there, and the next record is appended in its place (log_rv_analysis_log_end ()):
+   * a header naming that address names a record that never reached the disk too, and vacuum would read the record
+   * recovery writes there as its MVCC op record.  So the cache goes with any address at or past the append address; the
+   * last record itself stays, when the analysis found no end-of-log record and appends after it. */
+  const LOG_LSA rcv_append_lsa = log_Gl.hdr.append_lsa;
   if (!LSA_ISNULL (&log_Gl.hdr.mvcc_op_log_lsa) && !LSA_ISNULL (&end_redo_lsa)
-      && LSA_GT (&log_Gl.hdr.mvcc_op_log_lsa, &end_redo_lsa))
+      && (LSA_GT (&log_Gl.hdr.mvcc_op_log_lsa, &end_redo_lsa)
+	  || (!LSA_ISNULL (&rcv_append_lsa) && LSA_GE (&log_Gl.hdr.mvcc_op_log_lsa, &rcv_append_lsa))))
     {
-      er_log_debug (ARG_FILE_LINE, "log_recovery: the header's mvcc_op_log_lsa (%lld|%d) is past the end of the log "
-		    "(%lld|%d), its vacuum block cache is reset", LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
-		    LSA_AS_ARGS (&end_redo_lsa));
+      er_log_debug (ARG_FILE_LINE,
+		    "log_recovery: the header's mvcc_op_log_lsa (%lld|%d) is not in the log (end %lld|%d, "
+		    "append %lld|%d), its vacuum block cache is reset", LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
+		    LSA_AS_ARGS (&end_redo_lsa), LSA_AS_ARGS (&rcv_append_lsa));
       logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
     }
 
