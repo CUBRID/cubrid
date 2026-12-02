@@ -242,8 +242,7 @@ extern struct hjoin_px_build_worker *hjoin_px_build_worker_create (THREAD_ENTRY 
 								   bool append, int parallelism);
 extern int hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
 					 XASL_NODE * clone_build_xasl, VAL_DESCR * vd);
-extern int hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
-					 bool has_error);
+extern int hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker, bool has_error);
 extern int hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
 					   struct hjoin_px_build_worker **workers, int n_workers,
 					   void *px_worker_manager_p);
