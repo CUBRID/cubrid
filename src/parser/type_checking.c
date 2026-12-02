@@ -19163,7 +19163,17 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  db_make_int (&dbval_res, 0);
 	  break;
 	}
-      result = pt_dbval_to_value (parser, &dbval_res);
+      if (expr->or_next != NULL && db_get_int (&dbval_res) == 0)
+	{
+	  /* The predicate is a disjunct of a CNF term: the rest of the OR hangs on its or_next, which end: frees
+	   * together with the predicate. FALSE drops out of the OR and the rest of it stays, as the evaluation below
+	   * folds a disjunct; TRUE takes the whole OR. No value node is made for the FALSE that drops out. */
+	  result = parser_copy_tree_list (parser, expr->or_next);
+	}
+      else
+	{
+	  result = pt_dbval_to_value (parser, &dbval_res);
+	}
       if (result == NULL)
 	{
 	  has_error = true;
