@@ -416,6 +416,11 @@ end:
 
   if (rcv->pgptr != NULL)
     {
+      if (heap_bestspace_is_heap_rcvindex (rcvindex))
+	{
+	  /* the compensation set the page LSA past every redo of the page: the undone state is its final one */
+	  heap_bestspace_rv_record (thread_p, rcv->pgptr);
+	}
       pgbuf_unfix (thread_p, rcv->pgptr);
     }
 
@@ -543,6 +548,11 @@ log_rv_fix_page_and_check_redo_is_needed (THREAD_ENTRY * thread_p, const VPID & 
 	  /* already applied, make sure to unfix the page */
 	  // only acceptable during recovery, not acceptable for replication
 	  assert (log_is_in_crash_recovery ());
+	  if (heap_bestspace_is_heap_rcvindex (rcvindex) && log_is_in_crash_recovery ())
+	    {
+	      /* the disk copy is newer than this record and may be the last state of the page that recovery sees */
+	      heap_bestspace_rv_record (thread_p, rcv.pgptr);
+	    }
 	  pgbuf_unfix_and_init (thread_p, rcv.pgptr);
 	  return false;
 	}
@@ -745,13 +755,13 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
 /*
  * log_recovery - Recover information
  *
- * return: nothing
+ * return: true when the checkpoint at the end of recovery completed
  *
  *   ismedia_crash(in):Are we recovering from a media crash ?
  *   stopat(in):
  *
  */
-void
+bool
 log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 {
   LOG_TDES *rcv_tdes;		/* Tran. descriptor for the recovery phase */
@@ -761,6 +771,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
   LOG_LSA start_redolsa;	/* Where to start redo phase */
   LOG_LSA end_redo_lsa;		/* Where to stop the redo phase */
   bool did_incom_recovery;
+  bool chkpt_done;
   int tran_index;
   INT64 num_redo_log_records;
   int error_code = NO_ERROR;
@@ -781,7 +792,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:LOG_FIND_TDES");
-      return;
+      return false;
     }
 
   rcv_tran_index = tran_index;
@@ -799,6 +810,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   er_log_debug (ARG_FILE_LINE, "RECOVERY: start with %lld|%d and stop at %lld", LSA_AS_ARGS (&log_Gl.hdr.chkpt_lsa),
 		stopat != NULL ? *stopat : -1);
+
+  /* measure the heap pages that redo and undo change into an empty table (an SA mode process can restart again) */
+  heap_bestspace_rv_start ();
 
   /* Find the starting LSA for the analysis phase */
 
@@ -857,7 +871,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:logpb_fetch_start_append_page");
       // dead-ended. not reach here
-      return;
+      return false;
     }
 
   if (did_incom_recovery == false)
@@ -944,7 +958,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
   logpb_decache_archive_info (thread_p);
 
   LOG_CS_EXIT (thread_p);
-  (void) logpb_checkpoint (thread_p);
+  /* with measured pages pending this checkpoint fails; the boot reruns it (log_run_deferred_restart_checkpoint ()) */
+  heap_bestspace_rv_finish (thread_p);
+  chkpt_done = (logpb_checkpoint (thread_p) != NULL_PAGEID);
   LOG_CS_ENTER (thread_p);
 
   /* Flush all dirty pages */
@@ -959,7 +975,8 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  /* the restored volumes may not be on disk: keep the mark, so that a restart refuses them */
 	  logpb_flush_header (thread_p);
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery: the restored volumes are not on disk");
-	  return;
+	  // dead-ended. not reach here
+	  return false;
 	}
       /* the restored volumes are now on disk with the log replayed */
       log_Gl.hdr.is_restore_incomplete = 0;
@@ -973,7 +990,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       assert (false);
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:locator_initialize");
       // dead-ended. not reach here
-      return;
+      return false;
     }
 
   /* Remove all class representations. */
@@ -983,13 +1000,15 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       assert (false);
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:heap_classrepr_restart_cache");
       // dead-ended. not reach here
-      return;
+      return false;
     }
 
   /* Undelivered DBLink 2PC decisions (_db_global_tran) are replayed by boot_restart_server () on every
    * server start, not only after crash recovery. See dblink_2pc_daemon_recovery_with_thread (). */
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_FINISHED, 0);
+
+  return chkpt_done;
 }
 
 /*
@@ -3531,8 +3550,8 @@ log_recovery_refuse_no_logging_index_replay (THREAD_ENTRY * thread_p, const LOG_
   if (catmsg == NULL)
     {
       catmsg = (char *) "This backup and log chain contains a no-logging index build (loaddb) and cannot be "
-	"replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a "
-	"time before it.";
+	"replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it "
+	"(-d).";
     }
 
   if (lsa != NULL && !LSA_ISNULL (lsa))
