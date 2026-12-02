@@ -2496,11 +2496,14 @@ error_return:
  *   delete_action(in): ON DELETE action
  *   update_action(in): ON UPDATE action
  *   comment(in): constraint comment
+ *   created_time(in): created_time of the foreign key that this one replaces; NULL for a new foreign key
+ *   updated_time(in): updated_time of the foreign key that this one replaces; NULL for a new foreign key
  */
 int
 smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const char **att_names,
 		     const char *ref_class, const char **ref_attrs, SM_FOREIGN_KEY_ACTION delete_action,
-		     SM_FOREIGN_KEY_ACTION update_action, const char *comment)
+		     SM_FOREIGN_KEY_ACTION update_action, const char *comment, const DB_DATETIME * created_time,
+		     const DB_DATETIME * updated_time)
 {
   SM_FOREIGN_KEY_INFO fk_info;
 
@@ -2512,7 +2515,7 @@ smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const
   fk_info.ref_match_option = SM_FK_MATCH_NONE;
 
   return smt_add_constraint (template_, DB_CONSTRAINT_FOREIGN_KEY, constraint_name, att_names, NULL, NULL, 0,
-			     &fk_info, NULL, NULL, comment, SM_NORMAL_INDEX);
+			     &fk_info, NULL, NULL, comment, SM_NORMAL_INDEX, created_time, updated_time);
 }
 
 /* TEMPLATE METHOD FUNCTIONS */

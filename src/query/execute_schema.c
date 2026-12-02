@@ -3738,6 +3738,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
   const char *comment_str = NULL;
   bool do_rollback = false;
   SM_INDEX_STATUS saved_index_status = SM_NORMAL_INDEX;
+  DB_DATETIME saved_created_time;
 
   /* TODO refactor this code, the code in create_or_drop_index_helper and the code in do_drop_index in order to remove
    * duplicate code */
@@ -3781,6 +3782,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
 
   saved_index_status = idx->index_status;
+  saved_created_time = idx->created_time;
 
   if (statement->info.index.comment != NULL)
     {
@@ -3970,7 +3972,7 @@ do_alter_index_rebuild (PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   error =
     sm_add_constraint (obj, original_ctype, index_name, (const char **) attnames, asc_desc, attrs_prefix_length, false,
-		       p_pred_index_info, func_index_info, comment_str, saved_index_status);
+		       p_pred_index_info, func_index_info, comment_str, saved_index_status, &saved_created_time);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -6750,7 +6752,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (subclass_op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -6804,7 +6807,8 @@ do_create_partition_constraint (PT_NODE * alter, SM_CLASS * root_class, SM_CLASS
 	  error =
 	    sm_add_constraint (objs->op, db_constraint_type (constraint), constraint->name, (const char **) namep,
 			       asc_desc, constraint->attrs_prefix_length, false, constraint->filter_predicate,
-			       new_func_index_info, constraint->comment, constraint->index_status);
+			       new_func_index_info, constraint->comment, constraint->index_status,
+			       &constraint->created_time, &constraint->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      goto cleanup;
@@ -10649,7 +10653,8 @@ do_recreate_renamed_class_indexes (const PARSER_CONTEXT * parser, const char *co
     {
       error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				 saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				 saved->func_index_info, saved->comment, saved->index_status);
+				 saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				 &saved->updated_time);
 
       if (error != NO_ERROR)
 	{
@@ -11159,7 +11164,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 						 (const char **) saved_constr->att_names, saved_constr->asc_desc,
 						 saved_constr->prefix_length, false, saved_constr->filter_predicate,
 						 saved_constr->func_index_info, saved_constr->comment,
-						 saved_constr->index_status);
+						 saved_constr->index_status, &saved_constr->created_time,
+						 &saved_constr->updated_time);
 		      if (error != NO_ERROR)
 			{
 			  goto exit;
@@ -15308,7 +15314,8 @@ do_recreate_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_lis
 	  error =
 	    sm_add_constraint (class_mop, constr->constraint_type, constr->name, (const char **) constr->att_names,
 			       constr->asc_desc, constr->prefix_length, false, constr->filter_predicate,
-			       constr->func_index_info, constr->comment, constr->index_status);
+			       constr->func_index_info, constr->comment, constr->index_status, &constr->created_time,
+			       &constr->updated_time);
 
 	  if (error != NO_ERROR)
 	    {
@@ -17043,7 +17050,8 @@ do_recreate_saved_indexes (MOP classmop, SM_CONSTRAINT_INFO * index_save_info)
 	{
 	  error = sm_add_constraint (classmop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 
 	  if (error != NO_ERROR)
 	    {
