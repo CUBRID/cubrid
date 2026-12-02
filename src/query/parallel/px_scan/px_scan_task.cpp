@@ -154,7 +154,17 @@ namespace parallel_scan
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 		    return ER_QPROC_INVALID_XASLNODE;
 		  }
-		m_lent_lists.emplace_back (clone_subq->list_id, *clone_subq->list_id);
+		try
+		  {
+		    m_lent_lists.emplace_back (clone_subq->list_id, *clone_subq->list_id);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    /* nothing lent yet for this subquery: finalize () gives back the ones before it */
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    sizeof (std::pair<QFILE_LIST_ID *, QFILE_LIST_ID>));
+		    return ER_OUT_OF_VIRTUAL_MEMORY;
+		  }
 		/* a shallow copy: the worker reads it only, and gives it back before qexec_clear_xasl () would destroy it */
 		*clone_subq->list_id = *leader_list;
 		clone_subq->status = XASL_SUCCESS;
