@@ -2353,11 +2353,16 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	    }
 	  /* pruning to no partition leaves parts NULL: a cached clone must still prune again for its next values */
 	  p->pruned = false;
-	  partition_clear_spec_row_pruning (p);
 	  p->row_rewind_pending = false;
 
 	  /* free table-wide sampling pick once (all paths); idempotent */
 	}
+
+      /* The per-row pruning context is not a trace and goes whatever except_trace says: partition_prune_spec_for_row ()
+       * unpacked it in the private heap of the thread that ran the spec (pinfo->thread_p), and a parallel aptr worker
+       * clears its block with except_trace (qexec_clear_xasl_for_parallel_aptr ()). Left to the main thread, it would
+       * free into the worker's heap while the worker runs another session's job. */
+      partition_clear_spec_row_pruning (p);
 
       if (XASL_IS_FLAGED (xasl_p, XASL_DECACHE_CLONE))
 	{
