@@ -3267,7 +3267,9 @@ catcls_put_or_value_into_buffer (OR_VALUE * value_p, int chn, OR_BUF * buf_p, OI
 
       if (DB_IS_NULL (&attrs[i].value))
 	{
-	  or_advance (buf_p, (*tp_Type_id_map[data_type]).disksize);
+	  /* write zeros: the record buffer is not initialized, so skipping the place would put
+	   * whatever the buffer held before into the row, on disk and in the log */
+	  or_pad (buf_p, (*tp_Type_id_map[data_type]).disksize);
 	  OR_CLEAR_BOUND_BIT (bound_bits, i);
 	}
       else
@@ -5412,14 +5414,19 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
 
       if (*coll_cnt >= max_coll_cnt)
 	{
+	  LANG_COLL_COMPAT *new_collations;
+
 	  max_coll_cnt = max_coll_cnt * 2;
 	  alloc_size = max_coll_cnt * sizeof (LANG_COLL_COMPAT);
-	  *db_collations = (LANG_COLL_COMPAT *) db_private_realloc (thread_p, *db_collations, alloc_size);
-	  if (db_collations == NULL)
+	  /* keep *db_collations on failure so that the caller can free it */
+	  new_collations = (LANG_COLL_COMPAT *) db_private_realloc (thread_p, *db_collations, alloc_size);
+	  if (new_collations == NULL)
 	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_size);
 	      error = ER_OUT_OF_VIRTUAL_MEMORY;
 	      goto exit;
 	    }
+	  *db_collations = new_collations;
 	}
 
       curr_coll = &((*db_collations)[(*coll_cnt)++]);
@@ -5442,7 +5449,7 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
 
 	      lang_str = db_get_string (&heap_value->dbvalue);
 	      lang_str_len = (lang_str != NULL) ? strlen (lang_str) : 0;
-	      lang_str_len = MIN (lang_str_len, sizeof (curr_coll->coll_name));
+	      lang_str_len = MIN (lang_str_len, sizeof (curr_coll->coll_name) - 1);
 
 	      strncpy (curr_coll->coll_name, lang_str, lang_str_len);
 	      curr_coll->coll_name[lang_str_len] = '\0';
@@ -5464,6 +5471,7 @@ catcls_get_db_collation (THREAD_ENTRY * thread_p, LANG_COLL_COMPAT ** db_collati
 	      str_len = (checksum_str != NULL) ? strlen (checksum_str) : 0;
 
 	      assert (str_len == 32);
+	      str_len = MIN (str_len, sizeof (curr_coll->checksum) - 1);
 
 	      strncpy (curr_coll->checksum, checksum_str, str_len);
 	      curr_coll->checksum[str_len] = '\0';
