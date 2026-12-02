@@ -2716,7 +2716,8 @@ fast_path:
 /*
  * pgbuf_simple_fix () - Fix a temporary file page without a latch, only if it is already in the buffer
  *   return: page pointer, or NULL if the page is not in the buffer, its BCB is about to be victimized, or the BCB
- *           mutex trylock fails (ER_CSS_PTHREAD_MUTEX_TRYLOCK is set)
+ *           mutex trylock fails with an error other than EBUSY (ER_CSS_PTHREAD_MUTEX_TRYLOCK is set); on EBUSY it
+ *           waits for the BCB mutex
  *   vpid(in): Complete Page identifier
  *
  * Note:
