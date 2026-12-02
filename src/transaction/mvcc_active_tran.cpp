@@ -34,6 +34,7 @@ mvcc_active_tran::mvcc_active_tran ()
   , m_bit_area_length (0)
   , m_long_tran_mvccids (NULL)
   , m_long_tran_mvccids_length (0)
+  , m_long_tran_mvccids_capacity (0)
   , m_initialized (false)
 {
 }
@@ -54,7 +55,8 @@ mvcc_active_tran::initialize ()
   m_bit_area = new unit_type[BITAREA_MAX_SIZE] ();
   m_bit_area_start_mvccid = MVCCID_FIRST;
   m_bit_area_length = 0;
-  m_long_tran_mvccids = new MVCCID[long_tran_max_size ()] ();
+  m_long_tran_mvccids_capacity = long_tran_max_size ();
+  m_long_tran_mvccids = new MVCCID[m_long_tran_mvccids_capacity] ();
   m_long_tran_mvccids_length = 0;
   m_initialized = true;
 }
@@ -67,6 +69,7 @@ mvcc_active_tran::finalize ()
 
   delete [] m_long_tran_mvccids;
   m_long_tran_mvccids = NULL;
+  m_long_tran_mvccids_capacity = 0;
 
   m_initialized = false;
 }
@@ -300,14 +303,18 @@ mvcc_active_tran::copy_to (mvcc_active_tran &dest, copy_safety safety) const
       // clear
       std::memset (dest_bit_area + new_bit_area_memsize, 0, old_bit_area_memsize - new_bit_area_memsize);
     }
-  if (m_long_tran_mvccids_length > 0)
+  /* read the length once: without THREAD_SAFE the source can change under us */
+  size_t long_tran_length = m_long_tran_mvccids_length;
+  if (long_tran_length > 0)
     {
-      std::memcpy (dest.m_long_tran_mvccids, m_long_tran_mvccids, get_long_tran_memsize ());
+      /* dest may have been made before recovery grew the transaction table */
+      dest.reserve_long_transactions (long_tran_length);
+      std::memcpy (dest.m_long_tran_mvccids, m_long_tran_mvccids, long_tran_length * sizeof (MVCCID));
     }
 
   dest.m_bit_area_start_mvccid = m_bit_area_start_mvccid;
   dest.m_bit_area_length = m_bit_area_length;
-  dest.m_long_tran_mvccids_length = m_long_tran_mvccids_length;
+  dest.m_long_tran_mvccids_length = long_tran_length;
 
   if (safety == copy_safety::THREAD_SAFE)
     {
@@ -378,6 +385,7 @@ void
 mvcc_active_tran::add_long_transaction (MVCCID mvccid)
 {
   assert (m_long_tran_mvccids_length < long_tran_max_size ());
+  assert (m_long_tran_mvccids_length < m_long_tran_mvccids_capacity);
   assert (m_long_tran_mvccids_length == 0 || m_long_tran_mvccids[m_long_tran_mvccids_length - 1] < mvccid);
   m_long_tran_mvccids[m_long_tran_mvccids_length++] = mvccid;
 }
@@ -522,6 +530,29 @@ mvcc_active_tran::rv_reactivate_mvccid (MVCCID mvccid)
   assert (MVCC_ID_PRECEDES (mvccid, m_bit_area_start_mvccid));
   add_long_transaction (mvccid);
   check_valid ();
+}
+
+void
+mvcc_active_tran::reserve_long_transactions (size_t count)
+{
+  MVCCID *new_mvccids;
+
+  if (!m_initialized || count <= m_long_tran_mvccids_capacity)
+    {
+      return;
+    }
+
+  /* Replacing the array is safe only when no other thread reads it: the arrays that threads share grow while
+   * recovery grows the transaction table (mvcctable::alloc_transaction_lowest_active ()), and the others belong to
+   * the thread that copies into them. */
+  new_mvccids = new MVCCID[count] ();
+  if (m_long_tran_mvccids_length > 0)
+    {
+      std::memcpy (new_mvccids, m_long_tran_mvccids, get_long_tran_memsize ());
+    }
+  delete [] m_long_tran_mvccids;
+  m_long_tran_mvccids = new_mvccids;
+  m_long_tran_mvccids_capacity = count;
 }
 
 void

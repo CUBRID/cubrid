@@ -206,6 +206,16 @@ mvcctable::alloc_transaction_lowest_active ()
       m_transaction_lowest_visible_mvccids_size = logtb_get_number_of_total_tran_indices ();
       m_transaction_lowest_visible_mvccids = new lowest_active_mvccid_type[m_transaction_lowest_visible_mvccids_size] ();
       // all are 0 = MVCCID_NULL
+
+      // the long transaction arrays are sized from the transaction table as well; each transaction can hold one
+      if (m_trans_status_history != NULL)
+	{
+	  m_current_trans_status.m_active_mvccs.reserve_long_transactions (m_transaction_lowest_visible_mvccids_size);
+	  for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
+	    {
+	      m_trans_status_history[idx].m_active_mvccs.reserve_long_transactions (m_transaction_lowest_visible_mvccids_size);
+	    }
+	}
     }
 }
 
