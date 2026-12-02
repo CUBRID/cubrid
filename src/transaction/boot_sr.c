@@ -2822,8 +2822,10 @@ error:
   pl_server_destroy ();
   cdc_daemons_destroy ();
   parallel_query::worker_manager_global::get_manager ().destroy ();
-  /* a checkpoint that fixes a page while no buffer is free wakes the page flush daemon; stop the checkpoint daemon
-   * before pgbuf_daemons_destroy deletes that daemon. this thread flushes by itself once the daemon is gone. */
+  /* the ha delay check daemon, which reads the catalog heap, or a checkpoint that fixes a page while no buffer is free
+   * wakes the page flush daemon; stop them before pgbuf_daemons_destroy deletes that daemon. this thread flushes by
+   * itself once the daemon is gone. */
+  log_stop_ha_delay_registration ();
   log_checkpoint_daemon_destroy ();
 
   BO_DISABLE_FLUSH_DAEMONS ();

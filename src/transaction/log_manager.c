@@ -1999,8 +1999,8 @@ log_stop_ha_delay_registration ()
  *
  * note: a checkpoint fixes data pages, and a page fix that finds no free buffer wakes the page flush daemon, so the
  *       checkpoint daemon must stop before pgbuf_daemons_destroy deletes that daemon. ending a system operation may
- *       wake the checkpoint daemon, so call this after the parallel query workers stop. the other log daemons stop in
- *       log_final; log_final flushes all pages itself.
+ *       wake the checkpoint daemon, so call this after the parallel query workers stop. the remaining log daemons
+ *       stop in log_final; log_final flushes all pages itself.
  */
 void
 log_checkpoint_daemon_destroy ()
