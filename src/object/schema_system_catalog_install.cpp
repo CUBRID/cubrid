@@ -1298,9 +1298,10 @@ namespace cubschema
   }
 
   /* commits an applylogdb on this node has applied above its stored position; a restart skips them. A row is keyed
-   * by the largest commit it covers and is a range marker (applied_lsas NULL, every commit up to the key) or a list
-   * marker (applied_lsas, exactly the commits it lists as "pageid:offset,"). Written by the applier only; see
-   * LA_APPLIED_TX_MARKER_NAME in log_applier.c */
+   * by the largest commit LSA it covers and is a range marker (applied_lsas NULL, every commit up to the key, which
+   * is the last task that applied a row) or a list marker (applied_lsas, the commits it lists: an entry is
+   * "pageid:offset," for one commit or "pageid:offset-pageid:offset," for the apply units from the first to the
+   * second). Written by the applier only; see LA_APPLIED_TX_MARKER_NAME in log_applier.c */
   system_metadata_definition
   system_catalog_initializer::get_ha_applied_tx_marker ()
   {

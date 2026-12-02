@@ -19,7 +19,8 @@
 /*
  * log_applier_worker_context.hpp - interface for worker-local apply resources
  *
- * Each worker owns one context for log decompression, reconstructed records and marker execution.
+ * Each worker owns one context for log decompression, reconstructed records, the markers of its open slave
+ * transaction (written as replicated rows, la_add_batch_markers) and the class of the rows applied last.
  * The context is created after the worker opens its server connection and released before that
  * connection is closed.
  */
