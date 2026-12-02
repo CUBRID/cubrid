@@ -13605,7 +13605,8 @@ pt_dblink_merge_check_key_types (PARSER_CONTEXT * parser, PT_NODE * merge)
  * (pt_dblink_dml_classify_value). Anything else is computed in the USING subquery. */
 
 /* Why the gate turns a remote MERGE away. Each check returns the first reason it meets, and each
- * reason has one message (pt_dblink_merge_reject_msg). */
+ * reason has one message (pt_dblink_merge_reject_msg). A check also sets *at to the node the reason
+ * is found at, so the error points into the statement. */
 typedef enum
 {
   PT_DBLINK_MERGE_ADMIT = 0,
@@ -13656,7 +13657,17 @@ struct pt_dblink_merge_reads
   PT_DBLINK_MERGE_REFS refs;
   bool unqualified_source;	/* it reads a source column without the source's name */
   bool unsupported;		/* a column of neither side, a subquery or DEFAULT */
+  PT_NODE *found_at;		/* the first node that set either of the two */
 };
+
+static void
+pt_dblink_merge_reads_found_at (PT_DBLINK_MERGE_READS * reads, PT_NODE * node)
+{
+  if (reads->found_at == NULL)
+    {
+      reads->found_at = node;
+    }
+}
 
 static PT_NODE *
 pt_dblink_merge_reads_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -13671,6 +13682,7 @@ pt_dblink_merge_reads_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   if (PT_IS_QUERY (node))
     {
       reads->unsupported = true;
+      pt_dblink_merge_reads_found_at (reads, node);
       *continue_walk = PT_LIST_WALK;
       return node;
     }
@@ -13687,10 +13699,12 @@ pt_dblink_merge_reads_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	  if (!PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_DOT_NAME))
 	    {
 	      reads->unqualified_source = true;
+	      pt_dblink_merge_reads_found_at (reads, node);
 	    }
 	  break;
 	default:
 	  reads->unsupported = true;
+	  pt_dblink_merge_reads_found_at (reads, node);
 	  break;
 	}
       break;
@@ -13705,6 +13719,7 @@ pt_dblink_merge_reads_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	{
 	  /* the target's default, which this side does not know */
 	  reads->unsupported = true;
+	  pt_dblink_merge_reads_found_at (reads, node);
 	}
       break;
 
@@ -13722,6 +13737,7 @@ pt_dblink_merge_scan (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_MERGE_R
   int walk = PT_CONTINUE_WALK;
 
   reads->unqualified_source = reads->unsupported = false;
+  reads->found_at = NULL;
 
   pt_dblink_merge_reads_pre (parser, expr, reads, &walk);
   if (walk == PT_CONTINUE_WALK)
@@ -13734,7 +13750,7 @@ pt_dblink_merge_scan (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_MERGE_R
  * an expression (T.v + L.x). The operator stays in the text and only the column is bound. So
  * nothing is dropped. */
 static PT_DBLINK_MERGE_VERDICT
-pt_dblink_merge_check_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_MERGE_READS * reads)
+pt_dblink_merge_check_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_MERGE_READS * reads, PT_NODE ** at)
 {
   if (expr == NULL)
     {
@@ -13745,6 +13761,7 @@ pt_dblink_merge_check_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_
   pt_dblink_merge_scan (parser, expr, reads);
   if (reads->unsupported)
     {
+      *at = reads->found_at;
       return PT_DBLINK_MERGE_REJECT_COLUMN;
     }
 
@@ -13753,11 +13770,13 @@ pt_dblink_merge_check_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_
    * source here instead. */
   if (reads->unqualified_source)
     {
+      *at = reads->found_at;
       return PT_DBLINK_MERGE_REJECT_SOURCE_NAME;
     }
 
   if (pt_dblink_dml_classify_value (expr, pt_dblink_merge_value_leaf, &reads->refs) == PT_DBLINK_VALUE_REJECT)
     {
+      *at = expr;
       return PT_DBLINK_MERGE_REJECT_SHAPE;
     }
 
@@ -13770,6 +13789,7 @@ struct pt_dblink_merge_on_check
 {
   int num_keys;
   PT_DBLINK_MERGE_VERDICT verdict;
+  PT_NODE *at;
 };
 
 /* A pt_dblink_merge_walk_on callback. A term must be a key. */
@@ -13782,11 +13802,13 @@ pt_dblink_merge_check_on_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE 
   if (source_col == NULL)
     {
       check->verdict = PT_DBLINK_MERGE_REJECT_ON;
+      check->at = term;
       return false;
     }
   if (!PT_NAME_INFO_IS_FLAGED (source_col, PT_NAME_INFO_DOT_NAME))
     {
       check->verdict = PT_DBLINK_MERGE_REJECT_SOURCE_NAME;
+      check->at = source_col;
       return false;
     }
   check->num_keys++;
@@ -13795,7 +13817,7 @@ pt_dblink_merge_check_on_term (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE 
 
 /* Every AND-ed term of the ON is a key (pt_dblink_merge_on_key), and there is a key */
 static PT_DBLINK_MERGE_VERDICT
-pt_dblink_merge_check_on (PARSER_CONTEXT * parser, PT_NODE * cond, PT_DBLINK_MERGE_REFS * refs)
+pt_dblink_merge_check_on (PARSER_CONTEXT * parser, PT_NODE * cond, PT_DBLINK_MERGE_REFS * refs, PT_NODE ** at)
 {
   PT_DBLINK_MERGE_ON_CHECK check;
 
@@ -13803,17 +13825,30 @@ pt_dblink_merge_check_on (PARSER_CONTEXT * parser, PT_NODE * cond, PT_DBLINK_MER
 
   if (!pt_dblink_merge_walk_on (parser, cond, refs, pt_dblink_merge_check_on_term, &check))
     {
+      if (check.at != NULL)
+	{
+	  *at = check.at;
+	}
       return check.verdict;
     }
 
-  return (check.num_keys > 0) ? PT_DBLINK_MERGE_ADMIT : PT_DBLINK_MERGE_REJECT_ON;
+  if (check.num_keys == 0)
+    {
+      if (cond != NULL)
+	{
+	  *at = cond;
+	}
+      return PT_DBLINK_MERGE_REJECT_ON;
+    }
+
+  return PT_DBLINK_MERGE_ADMIT;
 }
 
 /* Every SET assignment writes one target column with a value pt_dblink_merge_check_value admits.
  * The list is walked directly. pt_get_next_assignment () reads any LHS that is not a PT_NAME as a
  * multi-column one. */
 static PT_DBLINK_MERGE_VERDICT
-pt_dblink_merge_check_set (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_DBLINK_MERGE_READS * reads)
+pt_dblink_merge_check_set (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_DBLINK_MERGE_READS * reads, PT_NODE ** at)
 {
   PT_NODE *assign, *lhs;
   PT_DBLINK_MERGE_VERDICT verdict;
@@ -13822,6 +13857,7 @@ pt_dblink_merge_check_set (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_DB
     {
       if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN || assign->info.expr.arg1 == NULL)
 	{
+	  *at = assign;
 	  return PT_DBLINK_MERGE_REJECT_SHAPE;
 	}
 
@@ -13830,10 +13866,11 @@ pt_dblink_merge_check_set (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_DB
       lhs = assign->info.expr.arg1;
       if (pt_dblink_merge_value_leaf (lhs, &reads->refs) != PT_DBLINK_LEAF_REMOTE)
 	{
+	  *at = assign;
 	  return PT_DBLINK_MERGE_REJECT_SHAPE;
 	}
 
-      verdict = pt_dblink_merge_check_value (parser, assign->info.expr.arg2, reads);
+      verdict = pt_dblink_merge_check_value (parser, assign->info.expr.arg2, reads, at);
       if (verdict != PT_DBLINK_MERGE_ADMIT)
 	{
 	  return verdict;
@@ -13846,7 +13883,7 @@ pt_dblink_merge_check_set (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_DB
 /* Every INSERT column is a target column. Name resolution has filled in the list an INSERT
  * omits. */
 static PT_DBLINK_MERGE_VERDICT
-pt_dblink_merge_check_attrs (PT_NODE * attrs, PT_DBLINK_MERGE_READS * reads)
+pt_dblink_merge_check_attrs (PT_NODE * attrs, PT_DBLINK_MERGE_READS * reads, PT_NODE ** at)
 {
   PT_NODE *attr;
 
@@ -13854,6 +13891,7 @@ pt_dblink_merge_check_attrs (PT_NODE * attrs, PT_DBLINK_MERGE_READS * reads)
     {
       if (pt_dblink_merge_value_leaf (attr, &reads->refs) != PT_DBLINK_LEAF_REMOTE)
 	{
+	  *at = attr;
 	  return PT_DBLINK_MERGE_REJECT_SHAPE;
 	}
     }
@@ -13863,7 +13901,8 @@ pt_dblink_merge_check_attrs (PT_NODE * attrs, PT_DBLINK_MERGE_READS * reads)
 
 /* The INSERT row is one VALUES list whose values pt_dblink_merge_check_value admits */
 static PT_DBLINK_MERGE_VERDICT
-pt_dblink_merge_check_values (PARSER_CONTEXT * parser, PT_NODE * value_clauses, PT_DBLINK_MERGE_READS * reads)
+pt_dblink_merge_check_values (PARSER_CONTEXT * parser, PT_NODE * value_clauses, PT_DBLINK_MERGE_READS * reads,
+			      PT_NODE ** at)
 {
   PT_NODE *val;
   PT_DBLINK_MERGE_VERDICT verdict;
@@ -13871,12 +13910,16 @@ pt_dblink_merge_check_values (PARSER_CONTEXT * parser, PT_NODE * value_clauses, 
   if (value_clauses == NULL || value_clauses->next != NULL
       || value_clauses->info.node_list.list_type == PT_IS_DEFAULT_VALUE)
     {
+      if (value_clauses != NULL)
+	{
+	  *at = value_clauses;
+	}
       return PT_DBLINK_MERGE_REJECT_SHAPE;
     }
 
   for (val = value_clauses->info.node_list.list; val != NULL; val = val->next)
     {
-      verdict = pt_dblink_merge_check_value (parser, val, reads);
+      verdict = pt_dblink_merge_check_value (parser, val, reads, at);
       if (verdict != PT_DBLINK_MERGE_ADMIT)
 	{
 	  return verdict;
@@ -13892,6 +13935,7 @@ struct pt_dblink_merge_kept_check
 {
   PT_MERGE_INFO *merge;
   PT_DBLINK_MERGE_VERDICT verdict;
+  PT_NODE *at;
 };
 
 /* A pt_dblink_merge_walk_on callback. Do the clauses keep this key as the source row has it? The
@@ -13923,6 +13967,7 @@ pt_dblink_merge_check_key_kept (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
       if (pt_name_equal (parser, assign->info.expr.arg1, target_col))
 	{
 	  check->verdict = PT_DBLINK_MERGE_REJECT_SET_KEY;
+	  check->at = assign;
 	  return false;
 	}
     }
@@ -13935,6 +13980,7 @@ pt_dblink_merge_check_key_kept (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
   /* Every value written to the key's target column. A column named twice is checked at each
    * place. */
   written = false;
+  check->at = merge->insert.value_clauses;
   for (attr = merge->insert.attr_list, val = merge->insert.value_clauses->info.node_list.list;
        attr != NULL && val != NULL; attr = attr->next, val = val->next)
     {
@@ -13946,6 +13992,7 @@ pt_dblink_merge_check_key_kept (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
       if (!pt_name_equal (parser, val, source_col))
 	{
 	  written = false;
+	  check->at = val;
 	  break;
 	}
       written = true;
@@ -13961,15 +14008,21 @@ pt_dblink_merge_check_key_kept (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
 
 /* Every ON key is kept as the source row has it (pt_dblink_merge_check_key_kept) */
 static PT_DBLINK_MERGE_VERDICT
-pt_dblink_merge_check_keys_kept (PARSER_CONTEXT * parser, PT_MERGE_INFO * merge, PT_DBLINK_MERGE_REFS * refs)
+pt_dblink_merge_check_keys_kept (PARSER_CONTEXT * parser, PT_MERGE_INFO * merge, PT_DBLINK_MERGE_REFS * refs,
+				 PT_NODE ** at)
 {
   PT_DBLINK_MERGE_KEPT_CHECK check;
 
   check.merge = merge;
   check.verdict = PT_DBLINK_MERGE_ADMIT;
+  check.at = NULL;
 
   if (!pt_dblink_merge_walk_on (parser, merge->search_cond, refs, pt_dblink_merge_check_key_kept, &check))
     {
+      if (check.at != NULL)
+	{
+	  *at = check.at;
+	}
       return check.verdict;
     }
 
@@ -13979,11 +14032,12 @@ pt_dblink_merge_check_keys_kept (PARSER_CONTEXT * parser, PT_MERGE_INFO * merge,
 /*
  * pt_dblink_merge_is_inscope () - Can a remote MERGE whose source is local go to the value-push
  *   sink?
- *   return: true when it can; otherwise a reason is raised on the statement and false returned
+ *   return: true when it can; otherwise a reason is raised and false returned
  *   parser(in): parser context
  *   merge(in): the statement's remote_stmt_as_written, name-resolved and not type-checked
  *
- * Note: the checks run in clause order and the first reason found is raised. Whether the clauses
+ * Note: the checks run in clause order and the first reason found is raised. It is raised on the
+ *   node the reason is found at, or on the statement when a check names none. Whether the clauses
  *   keep the ON keys is checked last, as it needs keys and clauses of an admitted shape. The key
  *   types are checked before the gate, on the type-checked statement
  *   (pt_dblink_merge_check_key_types). The walk that builds the source SELECT reports only the
@@ -13999,6 +14053,7 @@ pt_dblink_merge_is_inscope (PARSER_CONTEXT * parser, PT_NODE * merge)
   PT_MERGE_INFO *info = &merge->info.merge;
   PT_DBLINK_MERGE_READS reads;
   PT_DBLINK_MERGE_VERDICT verdict;
+  PT_NODE *at = merge;
 
   /* Only mq_translate () fills check_where and insert.class_where, from a view's check option and
    * WHERE, and a remote DML skips it (db_vdb.c). So the gate and the bind walk need not look at
@@ -14008,32 +14063,45 @@ pt_dblink_merge_is_inscope (PARSER_CONTEXT * parser, PT_NODE * merge)
   memset (&reads, 0, sizeof (reads));
   pt_dblink_merge_init_refs (merge, &reads.refs);
 
-  verdict = pt_dblink_merge_check_on (parser, info->search_cond, &reads.refs);
+  verdict = pt_dblink_merge_check_on (parser, info->search_cond, &reads.refs, &at);
   if (verdict == PT_DBLINK_MERGE_ADMIT
       && (info->update.search_cond != NULL || info->update.has_delete || info->insert.search_cond != NULL))
     {
       verdict = PT_DBLINK_MERGE_REJECT_WHERE;
+      if (info->update.search_cond != NULL)
+	{
+	  at = info->update.search_cond;
+	}
+      else if (info->update.del_search_cond != NULL)
+	{
+	  at = info->update.del_search_cond;
+	}
+      else if (info->insert.search_cond != NULL)
+	{
+	  at = info->insert.search_cond;
+	}
     }
   if (verdict == PT_DBLINK_MERGE_ADMIT)
     {
-      verdict = pt_dblink_merge_check_set (parser, info->update.assignment, &reads);
+      verdict = pt_dblink_merge_check_set (parser, info->update.assignment, &reads, &at);
     }
   if (verdict == PT_DBLINK_MERGE_ADMIT)
     {
-      verdict = pt_dblink_merge_check_attrs (info->insert.attr_list, &reads);
+      verdict = pt_dblink_merge_check_attrs (info->insert.attr_list, &reads, &at);
     }
   if (verdict == PT_DBLINK_MERGE_ADMIT && info->insert.value_clauses != NULL)
     {
-      verdict = pt_dblink_merge_check_values (parser, info->insert.value_clauses, &reads);
+      verdict = pt_dblink_merge_check_values (parser, info->insert.value_clauses, &reads, &at);
     }
   if (verdict == PT_DBLINK_MERGE_ADMIT)
     {
-      verdict = pt_dblink_merge_check_keys_kept (parser, info, &reads.refs);
+      verdict = pt_dblink_merge_check_keys_kept (parser, info, &reads.refs, &at);
     }
 
   if (verdict != PT_DBLINK_MERGE_ADMIT)
     {
-      PT_ERRORf (parser, merge, "%s", pt_dblink_merge_reject_msg (verdict));
+      assert (at != NULL);
+      PT_ERRORf (parser, at, "%s", pt_dblink_merge_reject_msg (verdict));
       return false;
     }
 
