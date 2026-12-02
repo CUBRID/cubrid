@@ -115,7 +115,6 @@ static UINT64 la_Gate_dispatch_version = 0;
 static UINT64 la_Gate_state_version = 0;
 static UINT64 la_Gate_earliest_version = UINT64_MAX;	/* state version the values below were read at */
 static std::int64_t la_Gate_earliest_undispatched = LA_GATE_NO_POSITION;
-static std::vector<std::int64_t> la_Gate_earliest_of_worker;
 
 /* bit w set when worker w held an unfinished predecessor of the unit the last la_gate_route call told to wait */
 static UINT64 la_Gate_wait_owners = 0;
@@ -128,6 +127,11 @@ static UINT64 la_Gate_wait_owners = 0;
 #define LA_GATE_MAX_WORKERS HB_MAX_APPLY_WORKER_COUNT
 static_assert (LA_GATE_MAX_WORKERS <= 64, "la_Gate_wait_owners keeps one bit per worker");
 static std::int64_t la_Gate_heavy_of_worker[LA_GATE_MAX_WORKERS];
+
+/* the earliest unfinished position of the first la_Gate_earliest_count workers (see la_Gate_state_version above);
+ * a fixed array, so that reading them allocates nothing and cannot fail */
+static std::int64_t la_Gate_earliest_of_worker[LA_GATE_MAX_WORKERS];
+static int la_Gate_earliest_count = 0;
 static UINT64 la_Gate_dispatch_no = 0;
 
 static LA_GATE_ORDER *la_gate_order_at (int pos);
@@ -211,8 +215,8 @@ la_gate_earliest_unfinished (int owner, std::int64_t *pos)
  * la_gate_read_earliest() - read the earliest unfinished position of every owner unless nothing changed since
  *   the last read (la_Gate_state_version)
  *
- * Note: an out-of-memory resize leaves the values unread, so the next route reads them again; until then every
- *       owner reads as holding a unit at the start and the route waits. bad_alloc does not leave this function.
+ * Note: the values go to a fixed array, so the read allocates nothing and cannot fail. A route left waiting on
+ *       values it could not read would have nothing to wake its parked task once no unit is in flight.
  */
 static void
 la_gate_read_earliest (void)
@@ -227,23 +231,11 @@ la_gate_read_earliest (void)
   la_Gate_earliest_undispatched =
 	  la_gate_earliest_unfinished (LA_GATE_UNDISPATCHED, &earliest) ? earliest : LA_GATE_NO_POSITION;
 
-  if (la_Gate_earliest_of_worker.size () != la_Gate_unfinished.size ())
-    {
-      try
-	{
-	  la_Gate_earliest_of_worker.resize (la_Gate_unfinished.size ());
-	}
-      catch (const std::bad_alloc &)
-	{
-	  /* every worker reads as holding a unit at the start: the route waits, and the next one reads again */
-	  la_Gate_earliest_of_worker.assign (la_Gate_earliest_of_worker.size (), 0);
-	  la_Gate_earliest_undispatched = 0;
-	  la_Gate_earliest_version = UINT64_MAX;
-	  return;
-	}
-    }
+  /* a worker index stays below the most workers the applier starts (la_gate_unfinished_of) */
+  assert (la_Gate_unfinished.size () <= LA_GATE_MAX_WORKERS);
+  la_Gate_earliest_count = std::min ((int) la_Gate_unfinished.size (), LA_GATE_MAX_WORKERS);
 
-  for (int w = 0; w < (int) la_Gate_unfinished.size (); w++)
+  for (int w = 0; w < la_Gate_earliest_count; w++)
     {
       la_Gate_earliest_of_worker[w] = la_gate_earliest_unfinished (w, &earliest) ? earliest : LA_GATE_NO_POSITION;
     }
@@ -915,7 +907,7 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
   /* an earlier unit has no worker yet, so there is no worker to follow */
   undispatched = (la_Gate_earliest_undispatched <= dependency_pos);
 
-  for (int w = 0; w < (int) la_Gate_earliest_of_worker.size (); w++)
+  for (int w = 0; w < la_Gate_earliest_count; w++)
     {
       if (la_Gate_earliest_of_worker[w] > dependency_pos)
 	{
@@ -963,10 +955,9 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
 
   /* the workers holding an unfinished predecessor, for a commit request to them alone (la_gate_get_wait_owners) */
   la_Gate_wait_owners = 0;
-  for (int w = 0; w < (int) la_Gate_unfinished.size () && w < LA_GATE_MAX_WORKERS; w++)
+  for (int w = 0; w < la_Gate_earliest_count; w++)
     {
-      /* a worker past the earliest positions read (they could not grow, la_gate_read_earliest) may hold one */
-      if (w >= (int) la_Gate_earliest_of_worker.size () || la_Gate_earliest_of_worker[w] <= dependency_pos)
+      if (la_Gate_earliest_of_worker[w] <= dependency_pos)
 	{
 	  la_Gate_wait_owners |= (1ULL << w);
 	}
