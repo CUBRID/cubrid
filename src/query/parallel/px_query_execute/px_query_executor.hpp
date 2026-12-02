@@ -65,6 +65,8 @@ namespace parallel_query_execute
       queue *m_job_execution_queue;
       wake_event *m_wake_event_p;
       bool *m_is_task_running_p;
+      interrupt *m_interrupt_p;
+      err_messages_with_lock *m_error_messages_p;
       int m_parallelism;
     public:
       xasl_state *m_xasl_state;
@@ -72,14 +74,13 @@ namespace parallel_query_execute
       /* child's own */
       query_executor_stats m_stats;
       join_context m_join_context;
-      interrupt m_interrupt;
-      err_messages_with_lock m_error_messages;
       trace_context m_trace_context;
       bool m_is_root_executor;
       job m_job;
       bool m_has_job;
       bool m_on_trace;
       bool m_ran_after_workers;
+      bool m_cleared_px_error_interrupt;
   };
 
 }

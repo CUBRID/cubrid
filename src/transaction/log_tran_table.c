@@ -4563,6 +4563,7 @@ MVCC_SNAPSHOT *
 logtb_get_catalog_read_snapshot (THREAD_ENTRY * thread_p, MVCC_SNAPSHOT * local, bool * holds_vacuum)
 {
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  THREAD_ENTRY *main_thread_p = NULL;
 
   *holds_vacuum = false;
   if (!tdes->is_active_worker_transaction ())
@@ -4570,10 +4571,22 @@ logtb_get_catalog_read_snapshot (THREAD_ENTRY * thread_p, MVCC_SNAPSHOT * local,
       return NULL;
     }
 
-  /* no parallel worker reads the catalog this way, so the main thread's snapshot mutex is not needed */
-  assert (thread_p->m_px_orig_thread_entry == NULL);
+  /* No parallel worker reads the catalog this way. A leader keeps itself marked after a parallel scan until its
+   * request ends, so it gets here marked when it commits in that request (an auto commit that writes
+   * _db_global_tran), and takes the snapshot mutex its workers would take, as logtb_get_mvcc_snapshot () does. */
+  assert (!thread_is_px_worker (thread_p));
+  if (thread_p->m_px_orig_thread_entry != NULL)
+    {
+      main_thread_p = thread_get_main_thread (thread_p);
+      pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
+    }
 
   *holds_vacuum = log_Gl.mvcc_table.build_snapshot (tdes->tran_index, *local, false);
+
+  if (main_thread_p != NULL)
+    {
+      pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
+    }
   return local;
 }
 
@@ -4591,13 +4604,24 @@ void
 logtb_release_catalog_read_snapshot (THREAD_ENTRY * thread_p, const MVCC_SNAPSHOT * local)
 {
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  THREAD_ENTRY *main_thread_p = NULL;
 
-  assert (thread_p->m_px_orig_thread_entry == NULL);
+  assert (!thread_is_px_worker (thread_p));
+  if (thread_p->m_px_orig_thread_entry != NULL)
+    {
+      main_thread_p = thread_get_main_thread (thread_p);
+      pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
+    }
 
   /* a transaction snapshot built in the meantime relies on the same registration */
   if (!tdes->mvccinfo.snapshot.valid)
     {
       log_Gl.mvcc_table.reset_transaction_lowest_active (tdes->tran_index, *local);
+    }
+
+  if (main_thread_p != NULL)
+    {
+      pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
     }
 }
 
