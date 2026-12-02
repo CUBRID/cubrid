@@ -127,6 +127,12 @@ namespace parallel_scan
 	return err_code;
       }
 
+    err_code = m_pre_execution_info->bind_cte_lists (m_xasl_state->xasl, m_borrowed_ctes);
+    if (err_code != NO_ERROR)
+      {
+	return err_code;
+      }
+
     if constexpr (ST != SCAN_TYPE::LIST)
       {
 	hsidp = &m_scan_id->s.hsid;
@@ -492,6 +498,7 @@ namespace parallel_scan
     pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
 
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
+    pre_execution_info::restore_cte_lists (m_borrowed_ctes);
     if (!m_uses_xasl_clone)
       {
 	/* A worker XASL that is not a cached clone is freed right below, so its compiled expression
@@ -634,6 +641,8 @@ namespace parallel_scan
 	return ER_FAILED;
       }
     m_vd = &m_xasl_state->vd;
+    /* the worker runs the clone: a scan it opens finds the clone's CTEs */
+    m_xasl_state->xasl = m_uses_xasl_clone ? m_xasl_clone.xasl : m_xasl_tree;
     return NO_ERROR;
   }
 

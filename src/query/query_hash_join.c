@@ -6968,6 +6968,7 @@ private:
 	return ER_FAILED;
       }
     m_vd = &m_xasl_state->vd;
+    m_xasl_state->xasl = m_ctx->uses_xasl_clone ? m_xasl_clone.xasl : m_xasl_tree;
     return NO_ERROR;
   }
 
@@ -6990,6 +6991,12 @@ private:
       }
 
     err_code = m_ctx->pre_exec_info.inject_precomp_into_clone (m_xasl, m_injected_precomps);
+    if (err_code != NO_ERROR)
+      {
+	return err_code;
+      }
+
+    err_code = m_ctx->pre_exec_info.bind_cte_lists (m_xasl_state->xasl, m_borrowed_ctes);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -7854,6 +7861,7 @@ private:
       }
 
     parallel_scan::pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
+    parallel_scan::pre_execution_info::restore_cte_lists (m_borrowed_ctes);
     if (m_xasl != nullptr)
       {
 	if (!m_ctx->uses_xasl_clone)
@@ -7918,6 +7926,7 @@ private:
   UINT64 m_local_matched_rows;
   HJOIN_TRACE_WORK m_own;
   std::vector<parallel_scan::pre_execution_info::injected_precomp> m_injected_precomps;
+  std::vector<parallel_scan::pre_execution_info::borrowed_cte> m_borrowed_ctes;
 };
 
 static int
@@ -8120,6 +8129,10 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
     }
 
   ctx->pre_exec_info.capture_precomp_vals (root_xasl);
+  if (xasl_state != nullptr && xasl_state->xasl != nullptr)
+    {
+      ctx->pre_exec_info.capture_cte_lists (xasl_state->xasl);
+    }
   if (stage_xasl->scan_ptr != nullptr)
     {
       ctx->pre_exec_info.capture_pre_execution_info (stage_xasl->scan_ptr);
@@ -9753,6 +9766,7 @@ private:
 	return ER_FAILED;
       }
     m_vd = &m_xasl_state->vd;
+    m_xasl_state->xasl = m_exch->uses_xasl_clone ? m_xasl_clone.xasl : m_xasl_tree;
     return NO_ERROR;
   }
 
@@ -9775,6 +9789,12 @@ private:
       }
 
     err_code = m_exch->pre_exec_info.inject_precomp_into_clone (m_xasl, m_injected_precomps);
+    if (err_code != NO_ERROR)
+      {
+	return err_code;
+      }
+
+    err_code = m_exch->pre_exec_info.bind_cte_lists (m_xasl_state->xasl, m_borrowed_ctes);
     if (err_code != NO_ERROR)
       {
 	return err_code;
@@ -10030,6 +10050,7 @@ private:
       }
 
     parallel_scan::pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
+    parallel_scan::pre_execution_info::restore_cte_lists (m_borrowed_ctes);
     if (m_xasl != nullptr)
       {
 	if (!m_exch->uses_xasl_clone)
@@ -10079,6 +10100,7 @@ private:
   HJOIN_UPSTREAM_TUPLE m_w_upstream;
   bool m_handlers_initialized;
   std::vector<parallel_scan::pre_execution_info::injected_precomp> m_injected_precomps;
+  std::vector<parallel_scan::pre_execution_info::borrowed_cte> m_borrowed_ctes;
 };
 
 static int
@@ -10222,6 +10244,10 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
     }
 
   exch->pre_exec_info.capture_precomp_vals (exch->root_xasl);
+  if (xasl_state != nullptr && xasl_state->xasl != nullptr)
+    {
+      exch->pre_exec_info.capture_cte_lists (xasl_state->xasl);
+    }
   exch->pre_exec_info.capture_pre_execution_info (exch->dist_xasl);
   for (XASL_NODE * xptr = exch->dist_xasl->scan_ptr; xptr != nullptr; xptr = xptr->scan_ptr)
     {

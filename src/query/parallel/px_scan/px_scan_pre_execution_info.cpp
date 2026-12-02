@@ -31,6 +31,8 @@
 #include "scan_manager.h"
 #include "xasl.h"
 
+#include <algorithm>
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -40,6 +42,7 @@ namespace parallel_scan
     :  m_scan_infos ()
     , m_precomp_vals ()
     , m_precomp_lists ()
+    , m_cte_lists ()
   {
   }
 
@@ -495,6 +498,107 @@ namespace parallel_scan
 	return NULL;
       }
     return &it->second;
+  }
+
+  void collect_run_once_ctes (xasl_node *xasl, std::vector<xasl_node *> &ctes)
+  {
+    for (xasl_node *xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
+      {
+	for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
+	  {
+	    if (aptr->type != CTE_PROC)
+	      {
+		collect_run_once_ctes (aptr, ctes);
+		continue;
+	      }
+	    if (std::find (ctes.begin (), ctes.end (), aptr) != ctes.end ())
+	      {
+		continue;
+	      }
+	    ctes.push_back (aptr);
+	    /* the recursive part runs once per iteration: a CTE under it is not run once */
+	    collect_run_once_ctes (aptr->proc.cte.non_recursive_part, ctes);
+	  }
+      }
+  }
+
+  /* main thread, before workers: a CTE that ran (XASL_SUCCESS) holds its result in its own list, which a WITH
+   * clause's readers name, and in its non-recursive part's, which a shared view's readers name; the leader keeps both
+   * until the end of the query; idempotent (emplace skips existing). */
+  void pre_execution_info::capture_cte_lists (xasl_node *root)
+  {
+    std::vector<xasl_node *> ctes;
+
+    collect_run_once_ctes (root, ctes);
+    for (xasl_node *cte : ctes)
+      {
+	xasl_node *part = cte->proc.cte.non_recursive_part;
+	if (cte->status == XASL_SUCCESS && part != NULL && cte->list_id != NULL && part->list_id != NULL)
+	  {
+	    m_cte_lists.emplace (cte->header.id, cte->list_id);
+	    m_cte_lists.emplace (part->header.id, part->list_id);
+	  }
+      }
+  }
+
+  QFILE_LIST_ID *pre_execution_info::find_cte_list (XASL_NODE_ID xasl_id) const
+  {
+    auto it = m_cte_lists.find (xasl_id);
+    if (it == m_cte_lists.end ())
+      {
+	return NULL;
+      }
+    return it->second;
+  }
+
+  int pre_execution_info::bind_cte_lists (xasl_node *clone_root, std::vector<borrowed_cte> &out_borrowed) const
+  {
+    if (clone_root == nullptr || m_cte_lists.empty ())
+      {
+	return NO_ERROR;
+      }
+    std::vector<xasl_node *> ctes;
+    try
+      {
+	collect_run_once_ctes (clone_root, ctes);
+	for (xasl_node *cte : ctes)
+	  {
+	    xasl_node *part = cte->proc.cte.non_recursive_part;
+	    QFILE_LIST_ID *leader_list_id = find_cte_list (cte->header.id);
+	    QFILE_LIST_ID *leader_part_list_id =
+		    part != nullptr ? find_cte_list (part->header.id) : nullptr;
+	    if (leader_list_id == nullptr || leader_part_list_id == nullptr)
+	      {
+		continue;
+	      }
+	    out_borrowed.push_back ({ cte, cte->status, part->status, cte->list_id, part->list_id });
+	    cte->list_id = leader_list_id;
+	    part->list_id = leader_part_list_id;
+	    part->status = XASL_SUCCESS;
+	    /* the clone's copy runs no more: qexec_execute_cte () returns at once */
+	    cte->status = XASL_SUCCESS;
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (borrowed_cte));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+    return NO_ERROR;
+  }
+
+  void pre_execution_info::restore_cte_lists (std::vector<borrowed_cte> &borrowed)
+  {
+    for (borrowed_cte &entry : borrowed)
+      {
+	xasl_node *part = entry.cte->proc.cte.non_recursive_part;
+	entry.cte->list_id = entry.own_list_id;
+	part->list_id = entry.own_part_list_id;
+	part->status = entry.part_status;
+	entry.cte->status = entry.cte_status;
+      }
+    /* freed on this worker's heap, which made it */
+    std::vector<borrowed_cte> ().swap (borrowed);
   }
 
   QFILE_LIST_ID *pre_execution_info::find_precomp_list (XASL_NODE_ID subquery_id) const
