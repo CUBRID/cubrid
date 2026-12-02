@@ -8942,6 +8942,7 @@ static bool update_check_having_meta_attr (PARSER_CONTEXT * parser, PT_NODE * as
 static int update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_started);
 static XASL_NODE *statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 static int do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
+static int do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_null_attrs, int *has_uniques,
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
@@ -16581,6 +16582,62 @@ do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp,
 }
 
 /*
+ * do_append_share_key () - CBRD-27351: write the share groups of a query after its hash text, as the bind-value
+ *   variant key is: a query sharing a view result and one that does not may print alike, the views expanded and
+ *   their constants turned into host variables, and must not use each other's plan. Each group is written as
+ *   "view:members", a member by its position among the specs of the query
+ * return : error code
+ */
+static int
+do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement)
+{
+  PT_SHARE_COLLECTION collection;
+  char buf[32];
+  char *text;
+
+  if (!PT_IS_QUERY (statement) || !statement->info.query.flag.has_share_groups || contextp->sql_hash_text == NULL)
+    {
+      /* no share group: the hash text is as without sharing */
+      return NO_ERROR;
+    }
+
+  pt_share_collect_groups (parser, statement, PT_SHARE_COLLECT_POSITIONS, &collection);
+  if (collection.groups == NULL && !collection.failed)
+    {
+      /* no member is left */
+      return NO_ERROR;
+    }
+
+  /* append to a copy: the hash text is the statement's alias_print */
+  text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
+  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
+    {
+      const char *name = sm_get_ch_name (group->view);
+
+      text = pt_append_string (parser, text, " ");
+      text = (text != NULL) ? pt_append_string (parser, text, (name != NULL) ? name : "?") : NULL;
+      text = (text != NULL) ? pt_append_string (parser, text, ":") : NULL;
+      for (int i = 0; i < group->n_collected && text != NULL; i++)
+	{
+	  snprintf (buf, sizeof (buf), "%s%d", (i > 0) ? "," : "", group->member_positions[i]);
+	  text = pt_append_string (parser, text, buf);
+	}
+    }
+  text = (text != NULL) ? pt_append_string (parser, text, "]") : NULL;
+  pt_share_release_groups (&collection);
+  if (text == NULL)
+    {
+      int err;
+
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+  contextp->sql_hash_text = text;
+  return NO_ERROR;
+}
+
+/*
  * do_prepare_select() - Prepare the SELECT statement including optimization and
  *                       plan generation, and creating XASL as the result
  *   return: Error code
@@ -16650,6 +16707,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   contextp->sql_hash_text = (char *) statement->alias_print;
   err = do_append_bind_variant_key (parser, contextp, statement);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  err = do_append_share_key (parser, contextp, statement);
   if (err != NO_ERROR)
     {
       return err;

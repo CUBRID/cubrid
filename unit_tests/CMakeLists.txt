@@ -48,6 +48,7 @@ option (UNIT_TEST_STREAM_SESSION "Unit testing: byte-stream transport consumer r
 option (UNIT_TEST_RADIX_SORT "Unit testing: radix run sorter")
 option (UNIT_TEST_SCOPE_EXIT "Unit testing: scope_exit guard")
 option (UNIT_TEST_BTREE_SORT_MERGE "Unit testing: merge run sorter")
+option (UNIT_TEST_CONNECTION "Unit testing: connection placement")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
 
@@ -161,6 +162,10 @@ if (UNIT_TESTS OR UNIT_TEST_BTREE_SORT_MERGE)
   add_subdirectory(btree_sort_merge)
 endif(UNIT_TESTS OR UNIT_TEST_BTREE_SORT_MERGE)
 
+if (UNIT_TESTS OR UNIT_TEST_CONNECTION)
+  message("    connection")
+  add_subdirectory(connection)
+endif(UNIT_TESTS OR UNIT_TEST_CONNECTION)
 if (UNIT_TESTS OR UNIT_TEST_WORKER_POOL_ELASTIC)
   message("    worker_pool_elastic")
   add_subdirectory(worker_pool_elastic)

@@ -65,7 +65,9 @@ struct oos_chain_ref
 /* Reclaim intents (ADR-0008). A unit that decides chains are dead records them as a postpone, so the
  * chunks are deleted only after that unit commits, with redo-only records:
  *   RVOOS_RECLAIM_POSTPONE      : REMOVE (vacuum sysop) and the SA/non-MVCC eager path. The postpone
- *                                 runs oos_delete on each reference.
+ *                                 runs oos_delete on each reference. The eager path holds heap data
+ *                                 pages, so its intent names the heap file and the postpone finds the
+ *                                 OOS file in the heap header (oos_log_heap_reclaim_intent).
  *   RVOOS_UPDATE_DROP_POSTPONE  : an MVCC UPDATE. The postpone appends RVOOS_NOTIFY_VACUUM under the
  *                                 UPDATE's MVCCID; vacuum runs oos_delete once no snapshot can still
  *                                 read the old version.
@@ -79,6 +81,8 @@ enum oos_reclaim_intent_flag
 
 extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
 				   const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
+					int flags, const char *op_ctx, const std::vector<oos_chain_ref> &refs);
 extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
 				       const std::vector<oos_chain_ref> &refs);
 /* Vacuum's consumer of one RVOOS_NOTIFY_VACUUM record. emptied_vpids receives the pages the deletes
