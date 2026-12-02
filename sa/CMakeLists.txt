@@ -204,6 +204,7 @@ set(COMMUNICATION_SOURCES
   ${COMMUNICATION_DIR}/stream_session.cpp
   ${COMMUNICATION_DIR}/stream_handle.cpp
   ${COMMUNICATION_DIR}/stream_client.c
+  ${COMMUNICATION_DIR}/stream_debug_echo.cpp
   )
 
 set(DEBUGGING_HEADERS
@@ -528,6 +529,7 @@ set(TRANSACTION_HEADERS
 
 set(STORAGE_SOURCES
   ${STORAGE_DIR}/bestspace.cpp
+  ${STORAGE_DIR}/bestspace_map.cpp
   ${STORAGE_DIR}/btree.c
   ${STORAGE_DIR}/btree_load.c
   ${STORAGE_DIR}/btree_lock.cpp
@@ -570,6 +572,7 @@ set(STORAGE_SOURCES
   )
 set(STORAGE_HEADERS
   ${STORAGE_DIR}/bestspace.hpp
+  ${STORAGE_DIR}/bestspace_map.hpp
   ${STORAGE_DIR}/btree_lock.hpp
   ${STORAGE_DIR}/btree_unique.hpp
   ${STORAGE_DIR}/ftab_set.hpp

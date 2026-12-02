@@ -1751,7 +1751,7 @@ smt_check_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, SM_
 		    }
 		}
 
-	      if (pk->attributes[i]->id == ref_attr->id)
+	      if (pk->attributes[i] == ref_attr)
 		{
 		  found = true;
 		  break;
