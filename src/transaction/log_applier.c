@@ -529,6 +529,13 @@ static thread_local int la_oos_unpaired_count = 0;
  * counted as failed). Cleared when the row ends. */
 static thread_local bool la_oos_row_failed = false;
 
+/* Rows a flush of the worker's open slave transaction failed while the counter of their operation in the stats the
+ * flush was given was already 0: an earlier task of the transaction applied them. la_worker_commit_batch takes them
+ * off the tasks of the batch (la_worker_take_flush_failures); an abort drops them with the tasks. */
+static thread_local unsigned long la_Flush_uncounted_inserts = 0;
+static thread_local unsigned long la_Flush_uncounted_updates = 0;
+static thread_local unsigned long la_Flush_uncounted_deletes = 0;
+
 static bool la_applier_need_shutdown = false;
 /* A worker stopped the applier after an error of its own. That stop does not count as a forced shutdown
  * (la_force_shutdown): the worker's error decides, as an error of the serial applier does, whether applylogdb
@@ -890,7 +897,8 @@ static int la_worker_flush_batch (LA_APPLY_WORKER_CONTEXT * context, LA_STATS * 
 static void la_worker_finish_task (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, int trace_level,
 				   const LA_STATS * stats, unsigned long long *worker_applied_item_count);
 static int la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count,
-				   unsigned long long worker_applied_item_count, LA_STATS * stats);
+				   unsigned long long worker_applied_item_count, LA_RESULT * results);
+static void la_worker_take_flush_failures (LA_RESULT * results, int task_count);
 static void la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context);
 #if !defined (NDEBUG)
 static void la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task,
@@ -1432,7 +1440,8 @@ la_worker_finish_task (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, 
  *   context(in): the worker's apply context
  *   task_count(in): tasks in the transaction, for the trace
  *   worker_applied_item_count(in): items this worker has applied so far
- *   stats(in/out): apply statistics of the last task in the transaction
+ *   results(in/out): results of the tasks in the transaction, in the order they were applied; the flush counts its
+ *                    failures in the statistics of the last one
  *
  * Note:
  *   Called by the worker module (LA_WORKER_CONFIG.commit_batch). The buffered changes are flushed first. A
@@ -1441,8 +1450,9 @@ la_worker_finish_task (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, 
  */
 static int
 la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count, unsigned long long worker_applied_item_count,
-			LA_STATS * stats)
+			LA_RESULT * results)
 {
+  LA_STATS *stats = &results[task_count - 1].stats;
   int error = NO_ERROR;
 
   error = la_add_batch_markers (context, stats);
@@ -1472,7 +1482,49 @@ la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count, unsig
   LSA_SET_NULL (&context->batch_run_last);
   context->tran_applied_tasks = 0;
 
+  la_worker_take_flush_failures (results, task_count);
+
   return NO_ERROR;
+}
+
+/*
+ * la_take_uncounted() - take uncounted failed rows off one counter, as many as it holds
+ *   counter(in/out): the counter of a task
+ *   uncounted(in/out): failed rows not yet taken off any counter
+ */
+static void
+la_take_uncounted (unsigned long *counter, unsigned long *uncounted)
+{
+  unsigned long n = (*counter < *uncounted) ? *counter : *uncounted;
+
+  *counter -= n;
+  *uncounted -= n;
+}
+
+/*
+ * la_worker_take_flush_failures() - take the failed rows no flush could count off the tasks of a committed batch
+ *   results(in/out): results of the tasks in the batch, in the order they were applied
+ *   task_count(in): number of them
+ *
+ * Note:
+ *   A flush sends the rows of every task in the open slave transaction but takes a failed row off the counter of
+ *   the task it flushes for, which may have applied no row of that operation. The serial applier took it off a
+ *   global counter. The rows left over are taken here off the latest tasks that count them, so the totals the
+ *   coordinator sums (applyinfo) match the rows applied.
+ */
+static void
+la_worker_take_flush_failures (LA_RESULT * results, int task_count)
+{
+  for (int i = task_count - 1; i >= 0; i--)
+    {
+      la_take_uncounted (&results[i].stats.insert_counter, &la_Flush_uncounted_inserts);
+      la_take_uncounted (&results[i].stats.update_counter, &la_Flush_uncounted_updates);
+      la_take_uncounted (&results[i].stats.delete_counter, &la_Flush_uncounted_deletes);
+    }
+
+  la_Flush_uncounted_inserts = 0;
+  la_Flush_uncounted_updates = 0;
+  la_Flush_uncounted_deletes = 0;
 }
 
 /*
@@ -1497,6 +1549,9 @@ la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
   la_release_oversized_recdes (context);
   la_oos_pending_flush = false;
   la_oos_unpaired_count = 0;
+  la_Flush_uncounted_inserts = 0;
+  la_Flush_uncounted_updates = 0;
+  la_Flush_uncounted_deletes = 0;
 }
 
 #if !defined (NDEBUG)
@@ -8546,6 +8601,10 @@ la_flush_repl_items (bool immediate, LA_STATS * stats, const OID * marker_class_
 		    {
 		      stats->insert_counter--;
 		    }
+		  else
+		    {
+		      la_Flush_uncounted_inserts++;
+		    }
 		}
 	      else if (LC_IS_FLUSH_UPDATE (flush_err->operation) == true)
 		{
@@ -8554,6 +8613,10 @@ la_flush_repl_items (bool immediate, LA_STATS * stats, const OID * marker_class_
 		    {
 		      stats->update_counter--;
 		    }
+		  else
+		    {
+		      la_Flush_uncounted_updates++;
+		    }
 		}
 	      else if (flush_err->operation == LC_FLUSH_DELETE)
 		{
@@ -8561,6 +8624,10 @@ la_flush_repl_items (bool immediate, LA_STATS * stats, const OID * marker_class_
 		  if (stats->delete_counter > 0)
 		    {
 		      stats->delete_counter--;
+		    }
+		  else
+		    {
+		      la_Flush_uncounted_deletes++;
 		    }
 		}
 	      else

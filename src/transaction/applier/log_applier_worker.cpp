@@ -557,8 +557,7 @@ la_worker_commit_and_report (LA_APPLY_WORKER_CONTEXT *context, LA_WORKER_BATCH *
   /* this commit answers every commit request made so far (see LA_WORKER_BATCH.answered_request_seq) */
   batch->answered_request_seq = la_task_queue_get_commit_request_seq ();
   commit_begin_ns = la_monotonic_now_ns ();
-  error = la_Worker_config.commit_batch (context, batch->count, worker_applied_item_count,
-					 &batch->results[batch->count - 1].stats);
+  error = la_Worker_config.commit_batch (context, batch->count, worker_applied_item_count, batch->results);
   if (error != NO_ERROR)
     {
       batch->results[0].error = error;

@@ -85,7 +85,7 @@ namespace
   }
 
   int
-  commit_batch_never (LA_APPLY_WORKER_CONTEXT *, int, unsigned long long, LA_STATS *)
+  commit_batch_never (LA_APPLY_WORKER_CONTEXT *, int, unsigned long long, LA_RESULT *)
   {
     FAIL ("no task is queued in these tests");
     return NO_ERROR;
@@ -162,7 +162,7 @@ namespace
   }
 
   int
-  commit_batch_count (LA_APPLY_WORKER_CONTEXT *, int task_count, unsigned long long, LA_STATS *)
+  commit_batch_count (LA_APPLY_WORKER_CONTEXT *, int task_count, unsigned long long, LA_RESULT *)
   {
     committed_tasks += task_count;
     commits++;

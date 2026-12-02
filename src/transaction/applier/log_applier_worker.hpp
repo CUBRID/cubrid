@@ -102,10 +102,10 @@ struct la_worker_session
 typedef void (*LA_WORKER_RUN_TASK_FUNC) (LA_APPLY_WORKER_CONTEXT *context, LA_TASK *task, int trace_level,
     unsigned long long *applied_item_count, LA_RESULT *result);
 
-/* Flushes and commits the tasks applied in the worker's open slave transaction; stats are those of the last task.
- * Owned by log_applier.c. */
+/* Flushes and commits the tasks applied in the worker's open slave transaction; results are those of the tasks, in the
+ * order they were applied. Owned by log_applier.c. */
 typedef int (*LA_WORKER_COMMIT_BATCH_FUNC) (LA_APPLY_WORKER_CONTEXT *context, int task_count,
-    unsigned long long applied_item_count, LA_STATS *stats);
+    unsigned long long applied_item_count, LA_RESULT *results);
 
 /* Rolls back the worker's open slave transaction; owned by log_applier.c. */
 typedef void (*LA_WORKER_ABORT_BATCH_FUNC) (LA_APPLY_WORKER_CONTEXT *context);
