@@ -26,6 +26,7 @@
 #include "log_lsa.hpp"
 
 #include <cstdint>
+#include <ctime>
 
 /* An LSA as one integer that keeps the LSA order (the offset fits in 16 bits), so positions compare as numbers.
  * It is not a hash. */
@@ -53,6 +54,13 @@ extern int la_gate_order_push (const LOG_LSA *commit_lsa);
 extern void la_gate_advance_frontier (void);
 extern void la_gate_mark_completed (const LOG_LSA *commit_lsa);
 extern bool la_gate_is_satisfied (const LOG_LSA *dependency_lsa);
+
+/* the master time of a log record read ahead of the apply, held until everything up to that record is applied;
+ * at most this many are held, the latest taking the place of the last one when they are full */
+#define LA_GATE_DEFERRED_TIMES 64
+
+extern void la_gate_defer_record_time (const LOG_LSA *lsa, time_t record_time);
+extern time_t la_gate_take_applied_record_time (bool all_applied);
 
 /* where an apply unit may run now (la_gate_route) */
 typedef enum

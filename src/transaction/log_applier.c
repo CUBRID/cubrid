@@ -1030,6 +1030,28 @@ la_coordinator_release_apply_slot (LA_INFLIGHT_ENTRY * entry)
   la_release_apply_slot (apply);
 }
 
+/*
+ * la_coordinator_show_applied_record_time() - show the master time of the held records that are applied now
+ *
+ * Note:
+ *   A COMMIT the coordinator completes without a task, and an HA server state record, are read while the workers
+ *   may still apply many units before them. Their master time is held (la_gate_defer_record_time) and shows here
+ *   once everything up to them is applied, as the serial applier shows it right after applying: log_record_time
+ *   gives the delay of _db_ha_apply_info and applyinfo, and the adaptive commit interval
+ *   (la_get_adaptive_time_commit_interval). Called where the frontier may have moved and once per pass of the
+ *   coordinator's read loop.
+ */
+static void
+la_coordinator_show_applied_record_time (void)
+{
+  time_t record_time = la_gate_take_applied_record_time (la_coordinator_drain_complete ());
+
+  if (record_time > la_Info.log_record_time)
+    {
+      la_Info.log_record_time = record_time;
+    }
+}
+
 static void
 la_coordinator_retire_entry (void *context, LA_INFLIGHT_ENTRY * entry, const LOG_LSA * frontier)
 {
@@ -1049,6 +1071,7 @@ la_coordinator_retire_entry (void *context, LA_INFLIGHT_ENTRY * entry, const LOG
       LSA_COPY (&la_Info.committed_lsa, frontier);
     }
   la_coordinator_add_result_stats (result);
+  la_coordinator_show_applied_record_time ();
 }
 
 /*
@@ -1076,8 +1099,9 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
   la_Info.total_rows += result->total_rows;
 
   /* a SYSOP fragment has no master COMMIT time (log_record_time 0); as in the serial applier, only a COMMIT shows
-   * when the master wrote it. A later commit completed without a task may have shown its time first
-   * (la_coordinator_process_commit), so an earlier time does not replace it. */
+   * when the master wrote it. Results retire in hand-over order, not commit order, and a held record time
+   * (la_coordinator_show_applied_record_time) may have shown a later time first, so an earlier time does not
+   * replace it. */
   if (result->rectype == LOG_COMMIT)
     {
       if (result->log_record_time > la_Info.log_record_time)
@@ -10918,15 +10942,13 @@ la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PA
 	  return error;
 	}
 
-      /* as a retire does: count the commit and show when the master wrote it. A task before it that retires later
-       * does not move the time back (la_coordinator_add_result_stats). */
+      /* as a retire does: count the commit and show when the master wrote it, but only once everything up to it
+       * is applied. The workers may still apply many units before it (a SELECT INCR read in a backlog of
+       * INSERTs): shown now, its time made the delay look like none and halved the commit interval. */
       if (task.rectype == LOG_COMMIT)
 	{
 	  la_Info.commit_counter++;
-	  if (eot_time > la_Info.log_record_time)
-	    {
-	      la_Info.log_record_time = eot_time;
-	    }
+	  la_gate_defer_record_time (final, eot_time);
 	}
 
       /* as a retire does: with no task to retire after it, committed_lsa would wait for the next one */
@@ -10935,6 +10957,7 @@ la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PA
 	{
 	  LSA_COPY (&la_Info.committed_lsa, &frontier);
 	}
+      la_coordinator_show_applied_record_time ();
 
       return NO_ERROR;
     }
@@ -11131,10 +11154,14 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 	{
 	  if (la_is_repl_lists_empty ())
 	    {
-	      /* The apply info shows when the master last wrote a record. The apply info thread stores it: a commit
-	       * here would stop the coordinator for the server's log flush each time the master writes this record,
-	       * while the workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
-	      la_Info.log_record_time = ha_server_state->at_time;
+	      /* The apply info shows when the master last wrote a record, once everything before it is applied: with
+	       * no transaction left half read, the serial applier had applied all of them here, but the workers may
+	       * still hold units read before it. Its time shows when they are applied, at once when none is left
+	       * (la_coordinator_show_applied_record_time). The apply info thread stores it: a commit here would stop
+	       * the coordinator for the server's log flush each time the master writes this record, while the
+	       * workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
+	      la_gate_defer_record_time (final, ha_server_state->at_time);
+	      la_coordinator_show_applied_record_time ();
 	      error = la_log_commit_in_background (true);
 	      if (error != NO_ERROR)
 		{
@@ -13469,6 +13496,9 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    {
 	      la_coordinator_exit ("collect_and_retire", error);
 	    }
+	  /* a retire shows the held record times the frontier passed; the last one leaves nothing to apply only
+	   * once it is popped, after the time was looked at */
+	  la_coordinator_show_applied_record_time ();
 	  if (error == ER_NET_CANT_CONNECT_SERVER)
 	    {
 	      la_shutdown ();
@@ -13975,6 +14005,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    }
 	  if (la_Info.is_role_changed == true && la_coordinator_drain_complete ())
 	    {
+	      /* everything read is applied: no record time is left held */
+	      la_coordinator_show_applied_record_time ();
 	      clear_owner = true;
 	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
 	      assert_release (error == NO_ERROR);

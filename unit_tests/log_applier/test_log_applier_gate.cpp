@@ -524,3 +524,71 @@ TEST_CASE ("gate routes again by the current owners after a unit completes out o
   REQUIRE (la_gate_route (&l40, &worker, &wait_reason) == LA_GATE_ROUTE_WORKER);
   REQUIRE (worker == 0);
 }
+
+TEST_CASE ("gate holds a record's master time until the frontier reaches the record", "[log_applier_gate]")
+{
+  /* a COMMIT completed without a task, or an HA server state record, is read while the workers still apply units
+   * before it; its time shows only once they are applied (la_coordinator_show_applied_record_time) */
+  LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30), l35 = test_lsa (35);
+
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_take_applied_record_time (false) == 0);
+
+  /* a unit at 20 is still applied when the commit at 30, which has nothing to apply, is read and completed */
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_mark_completed (&l30);
+  la_gate_advance_frontier ();
+  la_gate_defer_record_time (&l30, 300);
+  REQUIRE (la_gate_take_applied_record_time (false) == 0);
+
+  /* an HA server state record after it */
+  la_gate_defer_record_time (&l35, 350);
+  REQUIRE (la_gate_take_applied_record_time (false) == 0);
+
+  /* the unit at 20 is applied: the frontier passes the commit at 30, not the record at 35 */
+  la_gate_mark_completed (&l20);
+  la_gate_advance_frontier ();
+  REQUIRE (la_gate_take_applied_record_time (false) == 300);
+  REQUIRE (la_gate_take_applied_record_time (false) == 0);
+
+  /* nothing is left to apply: the record at 35 is applied too */
+  REQUIRE (la_gate_take_applied_record_time (true) == 350);
+  REQUIRE (la_gate_take_applied_record_time (true) == 0);
+}
+
+TEST_CASE ("gate holds a bounded number of record times and never shows one early", "[log_applier_gate]")
+{
+  LOG_LSA l1 = test_lsa (1);
+  LOG_LSA last = test_lsa (1000);
+  LOG_LSA frontier_lsa;
+
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l1);
+
+  for (int i = 0; i < LA_GATE_DEFERRED_TIMES; i++)
+    {
+      LOG_LSA lsa = test_lsa (100 + i);
+      la_gate_defer_record_time (&lsa, 1000 + i);
+    }
+  /* full: the latest takes the place of the last one, whose time now waits for the later position */
+  la_gate_defer_record_time (&last, 5000);
+
+  /* the frontier at the last position held before the overflow: everything before it shows, its own time not */
+  frontier_lsa = test_lsa (100 + LA_GATE_DEFERRED_TIMES - 1);
+  REQUIRE (la_gate_order_push (&frontier_lsa) == NO_ERROR);
+  la_gate_mark_completed (&frontier_lsa);
+  la_gate_advance_frontier ();
+  REQUIRE (la_gate_take_applied_record_time (false) == 1000 + LA_GATE_DEFERRED_TIMES - 2);
+
+  REQUIRE (la_gate_order_push (&last) == NO_ERROR);
+  la_gate_mark_completed (&last);
+  la_gate_advance_frontier ();
+  REQUIRE (la_gate_take_applied_record_time (false) == 5000);
+
+  /* a new run starts with none held */
+  la_gate_defer_record_time (&last, 6000);
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  REQUIRE (la_gate_take_applied_record_time (true) == 0);
+}

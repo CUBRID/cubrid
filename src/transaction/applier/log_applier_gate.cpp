@@ -59,6 +59,18 @@ struct la_gate_order
 				 * applies its queue in this order */
 };
 
+/* Master times of log records read ahead of the apply (la_gate_defer_record_time), oldest first. */
+typedef struct la_gate_deferred_time LA_GATE_DEFERRED_TIME;
+struct la_gate_deferred_time
+{
+  LOG_LSA lsa;			/* the record: its time shows once everything up to here is applied */
+  time_t record_time;
+};
+
+static LA_GATE_DEFERRED_TIME la_Gate_deferred_times[LA_GATE_DEFERRED_TIMES];
+static int la_Gate_deferred_head = 0;
+static int la_Gate_deferred_count = 0;
+
 /* Gap-free completion frontier: the last COMMIT or independent SYSOP_END through which every apply unit
  * is applied. A later unit finishing first does not advance this boundary. */
 static LOG_LSA la_Gate_frontier = LSA_INITIALIZER;	/* NULL until the completion baseline is set */
@@ -286,6 +298,8 @@ la_gate_init (int commit_order_capacity, bool routing)
       la_Gate_heavy_of_worker[w] = -1;
     }
   la_Gate_dispatch_no = 0;
+  la_Gate_deferred_head = 0;
+  la_Gate_deferred_count = 0;
   la_Gate_routing = routing;
   la_Gate_state_version++;
 
@@ -549,6 +563,84 @@ la_gate_is_satisfied (const LOG_LSA *dependency_lsa)
     }
 
   return !LSA_ISNULL (&la_Gate_frontier) && LSA_LE (dependency_lsa, &la_Gate_frontier);
+}
+
+/*
+ * la_gate_defer_record_time() - hold the master time of a log record until everything up to it is applied
+ *   lsa(in): position of the record (a COMMIT completed without a task, or an HA server state record)
+ *   record_time(in): when the master wrote it
+ *
+ * Note:
+ *   The applier shows the master time of the last record applied (log_record_time), and the delay it reports
+ *   and its adaptive commit interval come from it. The coordinator reads records ahead of the workers, so a
+ *   record it handles itself is not applied when it is read: its time is taken once the frontier reaches it
+ *   (la_gate_take_applied_record_time). Records are read in log order, so the positions held only grow. When
+ *   LA_GATE_DEFERRED_TIMES are held, the latest takes the place of the last one: that time then shows only
+ *   when the later record is applied, later than it could, never before.
+ */
+void
+la_gate_defer_record_time (const LOG_LSA *lsa, time_t record_time)
+{
+  LA_GATE_DEFERRED_TIME *entry;
+
+  assert (lsa != NULL && !LSA_ISNULL (lsa));
+
+  if (la_Gate_deferred_count == LA_GATE_DEFERRED_TIMES)
+    {
+      entry = &la_Gate_deferred_times[(la_Gate_deferred_head + la_Gate_deferred_count - 1) % LA_GATE_DEFERRED_TIMES];
+      assert (LSA_LE (&entry->lsa, lsa));
+      LSA_COPY (&entry->lsa, lsa);
+      if (record_time > entry->record_time)
+	{
+	  entry->record_time = record_time;
+	}
+      return;
+    }
+
+  entry = &la_Gate_deferred_times[(la_Gate_deferred_head + la_Gate_deferred_count) % LA_GATE_DEFERRED_TIMES];
+  assert (la_Gate_deferred_count == 0
+	  || LSA_LE (&la_Gate_deferred_times[(la_Gate_deferred_head + la_Gate_deferred_count - 1)
+					     % LA_GATE_DEFERRED_TIMES].lsa, lsa));
+  LSA_COPY (&entry->lsa, lsa);
+  entry->record_time = record_time;
+  la_Gate_deferred_count++;
+}
+
+/*
+ * la_gate_take_applied_record_time() - take the times held for the records that are applied now
+ *   return: the latest of their times, or 0 when none is applied yet
+ *   all_applied(in): nothing read is left to apply (no task pending, in flight or on the ring), so every held
+ *                    record is applied
+ *
+ * Note:
+ *   A record is applied when the frontier is at or past it: every apply unit up to the frontier is applied. An
+ *   HA server state record is not an apply unit, so the frontier passes it only with the next unit after it;
+ *   until then it is applied once nothing is left (all_applied), so an idle slave still follows the master's
+ *   time.
+ */
+time_t
+la_gate_take_applied_record_time (bool all_applied)
+{
+  time_t latest = 0;
+  bool has_frontier = !LSA_ISNULL (&la_Gate_frontier);
+
+  while (la_Gate_deferred_count > 0)
+    {
+      LA_GATE_DEFERRED_TIME *entry = &la_Gate_deferred_times[la_Gate_deferred_head];
+
+      if (!all_applied && !(has_frontier && LSA_LE (&entry->lsa, &la_Gate_frontier)))
+	{
+	  break;
+	}
+      if (entry->record_time > latest)
+	{
+	  latest = entry->record_time;
+	}
+      la_Gate_deferred_head = (la_Gate_deferred_head + 1) % LA_GATE_DEFERRED_TIMES;
+      la_Gate_deferred_count--;
+    }
+
+  return latest;
 }
 
 /*
