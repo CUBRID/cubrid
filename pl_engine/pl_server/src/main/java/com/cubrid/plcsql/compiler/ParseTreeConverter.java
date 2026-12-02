@@ -426,8 +426,6 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             // If it actually is, and is also a table name, then it is considered to be a cursor.
             // That is, a cursor definition overrides a table definition.
             ExprId id;
-            // decided here because the call below throws the same UndeclaredId for a hidden name
-            boolean hidden = isHiddenCorrelationName(symbolStack.getDeclForIdExpr(row));
             try {
                 id = visitNonFuncIdentifier(ctx.row_name().name);
                 if (id.decl instanceof DeclCursor) {
@@ -440,9 +438,6 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 }
             } catch (UndeclaredId e) {
                 // OK: 'row' is not a local variable
-                if (hidden) {
-                    noteHiddenCorrelationName(row, ctx, row + "%ROWTYPE");
-                }
             }
         } else {
             row = row.replaceAll(" ", ""); // it can have spaces
@@ -980,14 +975,13 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         }
 
         try {
-            ExprId record = visitRecordOfField(ctx.record);
+            ExprId record = visitNonFuncIdentifier(ctx.record);
             if (!isRecordId(record)) {
                 throw new SemanticError(
                         Misc.getLineColumnOf(ctx.record), // s008
                         "field lookup is only allowed for records");
             }
 
-            noteCorrelationField(record, fieldName);
             return new ExprField(ctx, record, fieldName);
 
         } catch (UndeclaredId e) {
@@ -1050,14 +1044,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             }
         }
 
-        // a correlation name is a record only before a field, so a call of it is a global one
-        boolean hidden = isHiddenCorrelationName(symbolStack.getDecl(name));
-        DeclFunc decl = hidden ? null : symbolStack.getDeclFunc(name);
+        DeclFunc decl = symbolStack.getDeclFunc(name);
         if (decl == null) {
-
-            if (hidden) {
-                noteHiddenCorrelationName(name, ctx, name + "()");
-            }
 
             setConnectionRequired(ctx);
 
@@ -1645,10 +1633,6 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         }
 
         Decl decl = symbolStack.getDeclForIdExpr(name);
-        boolean hidden = isHiddenCorrelationName(decl);
-        if (hidden) {
-            decl = null; // a correlation name is a record only before a field
-        }
         if (decl == null) {
 
             if (idUsedInCurrentDeclPart != null) {
@@ -1708,16 +1692,10 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 }
             }
 
-            if (ret != null && hidden) {
-                noteHiddenCorrelationName(name, ctx, name + "()");
-            }
-
             if (ret == null) {
                 throw new SemanticError(
                         Misc.getLineColumnOf(ctx), // s094
-                        hidden
-                                ? correlationNameUseMessage(name)
-                                : "undeclared identifier '" + name + "'");
+                        "undeclared identifier '" + name + "'");
             }
 
             return ret;
@@ -2540,14 +2518,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             name = "DBMS_OUTPUT$" + name;
         }
 
-        // a correlation name is a record only before a field, so a call of it is a global one
-        boolean hidden = isHiddenCorrelationName(symbolStack.getDecl(name));
-        DeclProc decl = hidden ? null : symbolStack.getDeclProc(name);
+        DeclProc decl = symbolStack.getDeclProc(name);
         if (decl == null) {
-
-            if (hidden) {
-                noteHiddenCorrelationName(name, ctx, name + "()");
-            }
 
             setConnectionRequired(ctx);
 
@@ -2834,12 +2806,6 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
     // correlation names of a trigger given by the request, in upper case
     private final Set<String> correlationNames = new HashSet<>();
-    // true while resolving the record of a field, the only place a correlation name is a record
-    private boolean resolvingRecordOfField = false;
-    // correlation names resolved as a table or a function, with their first use
-    // and the form of the use qualified by an owner, such as OBJ%ROWTYPE or OBJ()
-    private final LinkedHashMap<String, Misc.Pair<ParserRuleContext, String>>
-            hiddenCorrelationNameUses = new LinkedHashMap<>();
     // fields of the correlation names that are read, keyed by "NAME.FIELD"
     private final LinkedHashMap<String, CompileInfo.CorrelationUse> correlationUses =
             new LinkedHashMap<>();
@@ -2848,71 +2814,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         return decl instanceof DeclVar && ((DeclVar) decl).isCorrelationName;
     }
 
-    // A correlation name is resolved as a record only before a field, such as OBJ of OBJ.QTY.
-    // Elsewhere it is resolved as if it were not declared, so it may be a table or a function.
-    // The procedure the engine stores declares only the names whose fields are read,
-    // so the check resolves the other uses as that procedure will.
-    // A name whose fields are also read is a record in that procedure.
-    // checkCorrelationNameUses refuses such a name.
-    private boolean isHiddenCorrelationName(Decl decl) {
-        return !resolvingRecordOfField && isCorrelationName(decl);
-    }
-
-    private static String correlationNameUseMessage(String name) {
-        return "correlation name "
-                + name
-                + " can be used only with a column, such as "
-                + name
-                + ".column";
-    }
-
-    private ExprId visitRecordOfField(IdentifierContext ctx) {
-        return visitRecordOfField(Misc.getNormalizedText(ctx), ctx);
-    }
-
-    private ExprId visitRecordOfField(String name, ParserRuleContext ctx) {
-        boolean saved = resolvingRecordOfField;
-        resolvingRecordOfField = true;
-        try {
-            return visitNonFuncIdentifier(name, ctx);
-        } finally {
-            resolvingRecordOfField = saved;
-        }
-    }
-
-    private void noteHiddenCorrelationName(String name, ParserRuleContext ctx, String form) {
-        hiddenCorrelationNameUses.putIfAbsent(name, new Misc.Pair<>(ctx, form));
-    }
-
-    // Refuses a correlation name that is read with a field and also used as a table or a function.
-    // The procedure the engine stores declares that name as a record.
-    // So the other use would change its meaning there.
-    public void checkCorrelationNameUses() {
-        Set<String> readNames = new HashSet<>();
-        for (CompileInfo.CorrelationUse u : correlationUses.values()) {
-            readNames.add(u.name);
-        }
-
-        for (Map.Entry<String, Misc.Pair<ParserRuleContext, String>> e :
-                hiddenCorrelationNameUses.entrySet()) {
-            String name = e.getKey();
-            if (readNames.contains(name)) {
-                throw new SemanticError(
-                        Misc.getLineColumnOf(e.getValue().e1),
-                        "correlation name "
-                                + name
-                                + " is read as "
-                                + name
-                                + ".column, so "
-                                + name
-                                + " cannot also be used for a table or a function."
-                                + " Qualify it with its owner, such as dba."
-                                + e.getValue().e2);
-            }
-        }
-    }
-
-    // prefix of the record the engine declares for a correlation name, such as __TRSP_OBJ for :OBJ
+    // prefix the engine puts on the record of a correlation name, such as __TRSP_OBJ
     private static final String CORRELATION_RECORD_PREFIX = "__TRSP_";
     // prefix of the name the compiler keeps the record under, such as $OBJ.
     // A block cannot write a $ in a name, and Java takes it
@@ -2934,7 +2836,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         ExprId record;
         try {
-            record = visitRecordOfField(CORRELATION_SYMBOL_PREFIX + name, ctx);
+            record = visitNonFuncIdentifier(CORRELATION_SYMBOL_PREFIX + name, ctx);
         } catch (UndeclaredId e) {
             throw new SemanticError(
                     Misc.getLineColumnOf(ctx),
@@ -3017,10 +2919,6 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             String name, ParserRuleContext ctx, boolean throwIfNotFound) {
         ExprId ret;
         Decl decl = symbolStack.getDeclForIdExpr(name);
-        boolean hidden = isHiddenCorrelationName(decl);
-        if (hidden) {
-            decl = null; // a correlation name is a record only before a field
-        }
         if (decl == null) {
             ret = null; // no such id at all
         } else if (decl instanceof DeclId) {
@@ -3038,9 +2936,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         }
 
         if (ret == null && throwIfNotFound) {
-            throw new UndeclaredId(
-                    Misc.getLineColumnOf(ctx),
-                    hidden ? correlationNameUseMessage(name) : "undeclared id " + name);
+            throw new UndeclaredId(Misc.getLineColumnOf(ctx), "undeclared id " + name);
         } else {
             return ret;
         }
@@ -3280,14 +3176,13 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         } else if (split.length == 2) {
 
-            ExprId record = visitRecordOfField(split[0], ctx); // s432: undeclared id ...
+            ExprId record = visitNonFuncIdentifier(split[0], ctx); // s432: undeclared id ...
             if (!isRecordId(record)) {
                 throw new SemanticError(
                         Misc.getLineColumnOf(ctx), // s433
                         split[0] + " is not a record");
             }
 
-            noteCorrelationField(record, split[1]);
             return new ExprField(ctx, record, split[1]);
 
         } else {
