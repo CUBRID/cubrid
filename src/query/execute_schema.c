@@ -1834,7 +1834,13 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool do_rollback = false;
   int au_save = 0;
   DB_OBJECT *histogram_obj = NULL;
+  MOP class_mop = NULL;
+  bool do_update_class_timestamp = false;
   CHECK_MODIFICATION_ERROR ();
+
+  /* RENAME TO and OWNER TO change the class name but not its MOP */
+  class_mop = alter->info.alter.entity_name->info.name.db_object;
+  assert (class_mop != NULL);
 
   /* Multiple alter operations in a single statement need to be atomic. */
   error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_MULTIPLE_ALTER);
@@ -2033,7 +2039,22 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	{
 	  goto error_exit;
 	}
+
+      /* ANALYZE PARTITION only updates the statistics */
+      if (alter_code != PT_ANALYZE_PARTITION)
+	{
+	  do_update_class_timestamp = true;
+	}
       do_semantic_checks = true;
+    }
+
+  if (do_update_class_timestamp)
+    {
+      error_code = sm_update_class_timestamp (class_mop);
+      if (error_code != NO_ERROR)
+	{
+	  goto error_exit;
+	}
     }
 
   return error_code;
@@ -10273,6 +10294,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	       * Remove them, as the builder of the system vclasses does, so that they do not pile up in the class
 	       * record each time the view is replaced. */
 	      error = sm_destroy_representations (class_obj);
+	    }
+	  if (error == NO_ERROR)
+	    {
+	      error = sm_update_class_timestamp (class_obj);
 	    }
 	  if (error != NO_ERROR)
 	    {

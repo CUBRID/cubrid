@@ -347,4 +347,6 @@ SM_DOMAIN *sm_domain_alloc ();
 void sm_domain_free (SM_DOMAIN * ptr);
 SM_DOMAIN *sm_domain_copy (SM_DOMAIN * ptr);
 
+extern int sm_update_class_timestamp (MOP classop);
+
 #endif /* _SCHEMA_MANAGER_H_ */

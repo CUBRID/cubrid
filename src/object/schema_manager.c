@@ -16889,3 +16889,34 @@ sm_is_catcls_disabled (void)
   return false;
 #endif
 }
+
+/*
+ * sm_update_class_timestamp() - set updated_time of the class a statement names to the statement time, and flush
+ *				 the class
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ */
+int
+sm_update_class_timestamp (MOP classop)
+{
+  SM_CLASS *class_ = NULL;
+  DB_VALUE current_datetime;
+  int error;
+
+  error = au_fetch_class_force (classop, &class_, AU_FETCH_UPDATE);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = db_get_statement_datetime (&current_datetime);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  class_->updated_time = *db_get_datetime (&current_datetime);
+
+  /* flush now: _db_class is written only when the class is flushed, and a
+   * later SELECT on the catalog in the same transaction does not flush it */
+  return locator_flush_class (classop);
+}
