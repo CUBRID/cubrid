@@ -13398,6 +13398,12 @@ heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * r
       return NO_ERROR;
     }
 
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      *repl_on = true;
+      return NO_ERROR;
+    }
+
   (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
 
   if (heap_get_class_record (thread_p, class_oid, &recdes, &scan_cache, PEEK) != S_SUCCESS)

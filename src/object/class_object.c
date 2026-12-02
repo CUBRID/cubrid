@@ -51,6 +51,7 @@
 #include "dbtype.h"
 #include "printer.hpp"
 #include "string_opfunc.h"
+#include "system_parameter.h"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -3976,6 +3977,7 @@ classobj_find_cons_primary_key (SM_CLASS_CONSTRAINT * cons_list)
  *       still being built online is skipped. The server picks the first candidate of its representation in the same
  *       way (or_is_replication_candidate_key), and both lists keep the same order, so the client and the server
  *       choose the same RK.
+ *       When replication options are disabled, both sides consider only PRIMARY KEY.
  */
 SM_CLASS_CONSTRAINT *
 classobj_find_cons_replication_key (SM_CLASS_CONSTRAINT * cons_list)
@@ -3985,8 +3987,9 @@ classobj_find_cons_replication_key (SM_CLASS_CONSTRAINT * cons_list)
     SM_CONSTRAINT_UNIQUE,
     SM_CONSTRAINT_REVERSE_UNIQUE
   };
+  size_t type_count = prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION) ? sizeof (types) / sizeof (types[0]) : 1;
 
-  for (size_t i = 0; i < sizeof (types) / sizeof (types[0]); i++)
+  for (size_t i = 0; i < type_count; i++)
     {
       for (SM_CLASS_CONSTRAINT * cons = cons_list; cons != NULL; cons = cons->next)
 	{

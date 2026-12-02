@@ -3571,6 +3571,11 @@ is_data_repl_log_enabled (PARSER_CONTEXT * parser, PT_NODE * statement)
       return false;
     }
 
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return true;
+    }
+
   switch (statement->node_type)
     {
     case PT_INSERT:

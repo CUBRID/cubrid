@@ -3350,6 +3350,11 @@ rkcheck (UTIL_FUNCTION_ARG * arg)
       goto end2;
     }
 
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      goto end1;
+    }
+
   /* Create the list file only after the server is confirmed to be running
    * normally, in order to avoid generating unnecessary files.
    */

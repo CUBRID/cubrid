@@ -2938,7 +2938,7 @@ collect_subclasses_to_validate (const char *class_name, DB_OBJLIST ** subclasses
   DB_OBJLIST *subclass = NULL;
   int error = NO_ERROR;
 
-  if (HA_DISABLED ())
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
     {
       return NO_ERROR;
     }
@@ -3009,7 +3009,7 @@ do_drop (PARSER_CONTEXT * parser, PT_NODE * statement)
       return error;
     }
 
-  if (!HA_DISABLED ())
+  if (!HA_DISABLED () && prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
     {
       entity_spec_list = statement->info.drop.spec_list;
       for (entity_spec = entity_spec_list; entity_spec != NULL; entity_spec = entity_spec->next)
@@ -3798,7 +3798,7 @@ do_drop_index (PARSER_CONTEXT * parser, const PT_NODE * statement)
       is_unique = statement->info.index.unique;
     }
 
-  check_repl_constraint = is_unique && !HA_DISABLED ();
+  check_repl_constraint = is_unique && !HA_DISABLED () && prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION);
   if (check_repl_constraint)
     {
       error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_DROP_INDEX);
@@ -10330,7 +10330,7 @@ check_ha_repl_constraint (DB_OBJECT * class_obj)
   int error = NO_ERROR;
   int is_vclass;
 
-  if (HA_DISABLED ())
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
     {
       return NO_ERROR;
     }
@@ -10376,6 +10376,11 @@ check_ha_repl_constraints_in_subclass_list (const char *superclass_name, DB_OBJL
 {
   DB_OBJLIST *subclass;
   int error = NO_ERROR;
+
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return NO_ERROR;
+    }
 
   for (subclass = subclasses; subclass != NULL; subclass = subclass->next)
     {
@@ -10462,7 +10467,7 @@ check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
   const char *superclass_name = NULL;
   int error = NO_ERROR;
 
-  if (HA_DISABLED ())
+  if (HA_DISABLED () || !prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
     {
       return NO_ERROR;
     }
@@ -12442,7 +12447,7 @@ do_alter_change_replication (PARSER_CONTEXT * const parser, PT_NODE * const alte
   PT_NODE *replication_node = alter->info.alter.alter_clause.replication.tbl_replication;
   bool replication_off = !IS_ALTER_STMT_SET_REPL_OPTION (replication_node);
 
-  if (!HA_DISABLED ())
+  if (!HA_DISABLED () && prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
     {
       error = ER_HA_REPLICATION_OPTION_CHANGE_NOT_ALLOWED;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
