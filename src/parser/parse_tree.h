@@ -2844,6 +2844,7 @@ struct pt_name_info
   int db_object_chn;
   int chn_schema_undo_epoch;	/* tran_get_schema_undo_epoch () when db_object_chn was recorded */
   DB_OBJECT *virt_object;	/* the top level view this this class is being viewed through. */
+  int virt_object_chn;		/* CHN of virt_object, recorded at compile to detect a later change of the view */
   SM_PARTITION *partition;	/* partition info reference */
   PT_NODE *path_correlation;	/* as in a.b.c [path_correlation].d.e.f */
   PT_TYPE_ENUM virt_type_enum;	/* type of oid's in ldb for proxies. */
@@ -4022,6 +4023,8 @@ struct parser_node
 					 * Set in do_prepare_select () -- the driver-neutral prepare path --
 					 * because the SQL-level PREPARE/EXECUTE consumer of that header flag
 					 * is not reached by CCI/JDBC prepared statements. */
+    unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
+					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
     unsigned has_sp_call:1;	/* the semantic check found a stored procedure call in this query, and the root of a
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
@@ -4284,6 +4287,7 @@ struct parser_context
     unsigned is_system_generated_stmt:1;
     unsigned is_auto_commit:1;	/* set to true, if auto commit. */
     unsigned is_parsing_static_sql:1;	/* For PL/CSQL's static SQL: parameterize PL/CSQL variable symbols (to host variable) */
+    unsigned is_in_only_bind:1;	/* the USING values of EXECUTE IMMEDIATE or a SQL EXECUTE are IN values only */
     unsigned is_unloading_plcsql_def:1;
     unsigned is_parsing_trigger:1;
     unsigned bind_signature_changed:1;	/* CBRD-27583: a value pushed into a value-typed position has another type
@@ -4297,6 +4301,8 @@ struct parser_context
 					 * that execution only */
     unsigned host_var_assign_failed:1;	/* CBRD-27583: the positions of the compiled statement failed after its
 					 * translation (pt_assign_host_var_positions): a semantic error */
+    unsigned limit_guess_priced:1;	/* CBRD-28454: a query of the statement this XASL generation planned was
+					 * charged by a LIMIT it saw no value of (qo_plan_priced_limit_guess) */
     unsigned compile_uncached:1;	/* CBRD-27478: the statement compiles through do_statement (), outside the XASL
 					 * cache, so it compiles again at every execution: the planner reads no rows
 					 * (row snapshot) for a plan nothing keeps */
