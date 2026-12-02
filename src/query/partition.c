@@ -2146,6 +2146,8 @@ partition_is_unread_join_value (const PRUNING_CONTEXT * pinfo, const DB_VALUE * 
   return false;
 }
 
+static bool partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr);
+
 /*
  * partition_is_reguvar_const () - test if a regu_variable is a constant
  * return : true if constant, false otherwise
@@ -2184,6 +2186,12 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
 	  {
 	    return false;
 	  }
+	/* the condition of a CASE or an IF is an operand too: one that reads a column cannot be computed before the
+	 * scan reads a row (CBRD-28561) */
+	if (arithptr->pred != NULL && !partition_is_pred_const (pinfo, arithptr->pred))
+	  {
+	    return false;
+	  }
 	/* either all arguments are constants of this is an expression with no arguments */
 	return true;
       }
@@ -2219,6 +2227,60 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
 	  }
 	return true;
       }
+    default:
+      return false;
+    }
+}
+
+/*
+ * partition_is_pred_const () - test if a predicate reads only constants: the condition of a CASE or an IF that
+ *				partition_is_reguvar_const () takes for a value
+ * return : true if every operand of the predicate is a constant, false otherwise
+ * pinfo (in) : pruning context
+ * pr (in) : predicate
+ */
+static bool
+partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr)
+{
+  const EVAL_TERM *et;
+
+  if (pr == NULL)
+    {
+      return false;
+    }
+
+  switch (pr->type)
+    {
+    case T_PRED:
+      return (partition_is_pred_const (pinfo, pr->pe.m_pred.lhs) && partition_is_pred_const (pinfo, pr->pe.m_pred.rhs));
+
+    case T_NOT_TERM:
+      return partition_is_pred_const (pinfo, pr->pe.m_not_term);
+
+    case T_EVAL_TERM:
+      et = &pr->pe.m_eval_term;
+      /* an operand a term does not have (the right side of IS NULL, a LIKE without ESCAPE) reads nothing */
+      switch (et->et_type)
+	{
+	case T_COMP_EVAL_TERM:
+	  return ((et->et.et_comp.lhs == NULL || partition_is_reguvar_const (pinfo, et->et.et_comp.lhs))
+		  && (et->et.et_comp.rhs == NULL || partition_is_reguvar_const (pinfo, et->et.et_comp.rhs)));
+	case T_ALSM_EVAL_TERM:
+	  return ((et->et.et_alsm.elem == NULL || partition_is_reguvar_const (pinfo, et->et.et_alsm.elem))
+		  && (et->et.et_alsm.elemset == NULL || partition_is_reguvar_const (pinfo, et->et.et_alsm.elemset)));
+	case T_LIKE_EVAL_TERM:
+	  return ((et->et.et_like.src == NULL || partition_is_reguvar_const (pinfo, et->et.et_like.src))
+		  && (et->et.et_like.pattern == NULL || partition_is_reguvar_const (pinfo, et->et.et_like.pattern))
+		  && (et->et.et_like.esc_char == NULL || partition_is_reguvar_const (pinfo, et->et.et_like.esc_char)));
+	case T_RLIKE_EVAL_TERM:
+	  return ((et->et.et_rlike.src == NULL || partition_is_reguvar_const (pinfo, et->et.et_rlike.src))
+		  && (et->et.et_rlike.pattern == NULL || partition_is_reguvar_const (pinfo, et->et.et_rlike.pattern))
+		  && (et->et.et_rlike.case_sensitive == NULL
+		      || partition_is_reguvar_const (pinfo, et->et.et_rlike.case_sensitive)));
+	default:
+	  return false;
+	}
+
     default:
       return false;
     }
