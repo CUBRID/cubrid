@@ -1831,9 +1831,11 @@
 #define ER_AU_PASSWORD_NOT_ALLOWED                  -1424
 #define ER_VACUUM_OOS_RECLAIM_DEFERRED              -1425
 #define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
-#define ER_BO_COPY_VACUUM_INCOMPLETE                -1427
 
-#define ER_LAST_ERROR                               -1428
+#define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
+#define ER_BO_COPY_VACUUM_INCOMPLETE                -1428
+
+#define ER_LAST_ERROR                               -1429
 
 /*
  * CAUTION!
