@@ -146,7 +146,7 @@ wset_string_hash (const VFID *index_vfid, DB_VALUE *v, UINT64 *hash_out)
  * Note: Strings the index compares as equal pack to the same bytes. The collation pseudo key (mht2str) gives
  *       collation-equal strings one value, except under a collation with expansions, whose compare skips zero
  *       weights the pseudo key folds in: there the weights the compare looks at are hashed into the value
- *       (lang_uca_weight_key). The 0xC5 tag keeps it apart from a packed value of another type.
+ *       (lang_uca_weight_key_fnv1a). The 0xC5 tag keeps it apart from a packed value of another type.
  */
 static int
 wset_pack_string_key (const LANG_COLLATION *lc, DB_TYPE type, const unsigned char *s, int size,
@@ -154,16 +154,14 @@ wset_pack_string_key (const LANG_COLLATION *lc, DB_TYPE type, const unsigned cha
 {
   bool strip_space = (type == DB_TYPE_CHAR || prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE));
   unsigned char *copy = NULL;
-  unsigned char *weights = NULL;
-  int weights_size = 0;
   unsigned int pseudo;
-  int error;
   int i;
 
   /* a collation with expansions compares by its full UCA weights, which its pseudo key does not follow
-   * (lang_uca_weight_key); the weights the compare looks at are hashed instead. The compare sees the bytes as
-   * they are: a NUL inside the string is a zero weight it skips, so the NUL-to-space rewrite below is not
-   * for this path; the trailing spaces the index ignores are cut here as for the pseudo key. */
+   * (lang_uca_weight_key); the weights the compare looks at are hashed instead, as they are read
+   * (lang_uca_weight_key_fnv1a, the FNV-1a of that weight sequence). The compare sees the bytes as they are: a
+   * NUL inside the string is a zero weight it skips, so the NUL-to-space rewrite below is not for this path; the
+   * trailing spaces the index ignores are cut here as for the pseudo key. */
   {
     int uca_size = size;
 
@@ -171,21 +169,8 @@ wset_pack_string_key (const LANG_COLLATION *lc, DB_TYPE type, const unsigned cha
       {
 	uca_size--;
       }
-    error = lang_uca_weight_key (lc, s, uca_size, strip_space, &weights, &weights_size);
-    if (error != NO_ERROR)
+    if (lang_uca_weight_key_fnv1a (lc, s, uca_size, strip_space, &pseudo))
       {
-	return error;
-      }
-    if (weights != NULL)
-      {
-	/* FNV-1a over the weight sequence, in the 4 bytes the pseudo key takes */
-	pseudo = 2166136261u;
-	for (i = 0; i < weights_size; i++)
-	  {
-	    pseudo = (pseudo ^ weights[i]) * 16777619u;
-	  }
-	free_and_init (weights);
-
 	pbytes[0] = 0xC5;
 	pbytes[1] = (unsigned char) (pseudo & 0xff);
 	pbytes[2] = (unsigned char) ((pseudo >> 8) & 0xff);

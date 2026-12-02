@@ -4274,6 +4274,135 @@ lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str,
   return NO_ERROR;
 }
 
+/*
+ * lang_uca_weight_key_fnv1a() - the 32-bit FNV-1a hash of the sequence lang_uca_weight_key gives for a string,
+ *				 computed as the weights are read, without building the sequence
+ *   return: true, or false when the collation does not compare by full UCA weights (lang_uca_weight_key gives no
+ *	     sequence then) and *hash_out is not set
+ *   lang_coll(in): collation
+ *   str(in): string
+ *   size(in): string size in bytes
+ *   ignore_trailing_space(in): the ignore_trailing_space the compare is called with
+ *   hash_out(out): FNV-1a (offset basis 2166136261, prime 16777619) over the bytes of that sequence, in order
+ *
+ * Note: lang_uca_weight_key writes a space's zero weight and takes it back at the end of a level when only zero
+ *	 weights follow it and trailing spaces are ignored; a hash cannot take bytes back. So a space's zero weight
+ *	 is only counted here, and its bytes are hashed when a non-zero weight follows it, or at the end of the
+ *	 level unless trailing spaces are ignored. Every byte lang_uca_weight_key writes after the last non-zero
+ *	 weight of a level is such a zero weight or a 0x02 after them, so the bytes hashed are the bytes of its
+ *	 sequence in the same order, and the hash is the one of that sequence (checked by the writeset unit tests).
+ */
+bool
+lang_uca_weight_key_fnv1a (const LANG_COLLATION * lang_coll, const unsigned char *str, const int size,
+			   const bool ignore_trailing_space, unsigned int *hash_out)
+{
+#define LANG_FNV1A_BYTE(h, b) ((h) = ((h) ^ (unsigned char) (b)) * 16777619u)
+  const COLL_DATA *coll_data = &(lang_coll->coll);
+  const unsigned char *str_end = str + size;
+  unsigned int hash = 2166136261u;
+  int level;
+
+  assert (hash_out != NULL);
+  assert (size >= 0);
+
+  if (lang_coll->fastcmp != lang_strcmp_utf8_uca)
+    {
+      return false;
+    }
+
+  for (level = 0; level < (int) coll_data->uca_opt.sett_strength; level++)
+    {
+      const unsigned char *cur = str;
+      unsigned char *next = (unsigned char *) str;
+      UCA_L13_W *uca_w_l13 = NULL;
+      UCA_L4_W *uca_w_l4 = NULL;
+      unsigned int cp_contr = 0;
+      int num_ce = 0;
+      int ce_index = 0;
+      int trailing_zero = 0;
+      int pending_space = 0;
+
+      for (;;)
+	{
+	  unsigned int w;
+
+	  if (num_ce == 0)
+	    {
+	      cur = next;
+	      if (cur >= str_end)
+		{
+		  break;
+		}
+
+	      if (level == 3)
+		{
+		  lang_get_uca_w_l4 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l4, &num_ce, &next,
+				     &cp_contr);
+		}
+	      else
+		{
+		  lang_get_uca_w_l13 (coll_data, true, cur, CAST_BUFLEN (str_end - cur), &uca_w_l13, &num_ce, &next,
+				      &cp_contr);
+		}
+	      assert (num_ce > 0);
+	      ce_index = 0;
+	    }
+
+	  w = GET_UCA_WEIGHT (level, ce_index, uca_w_l13, uca_w_l4);
+	  ce_index++;
+	  num_ce--;
+
+	  /* the compare ignores zero weights (unless character is space) that a weight follows */
+	  if (w == 0 && *cur != ASCII_SPACE)
+	    {
+	      trailing_zero++;
+	      continue;
+	    }
+	  trailing_zero = 0;
+
+	  if (w == 0)
+	    {
+	      /* a space's zero weight: kept only if a non-zero weight follows or trailing spaces count */
+	      pending_space++;
+	      continue;
+	    }
+
+	  for (; pending_space > 0; pending_space--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x01);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	    }
+	  LANG_FNV1A_BYTE (hash, 0x01);
+	  LANG_FNV1A_BYTE (hash, (w >> 8) & 0xff);
+	  LANG_FNV1A_BYTE (hash, w & 0xff);
+	}
+
+      /* zero weights at the end of the string, a space's among them: skipped when trailing spaces are ignored,
+       * otherwise the string that has them is the greater one */
+      if (!ignore_trailing_space)
+	{
+	  for (; pending_space > 0; pending_space--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x01);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	      LANG_FNV1A_BYTE (hash, 0x00);
+	    }
+	  for (; trailing_zero > 0; trailing_zero--)
+	    {
+	      LANG_FNV1A_BYTE (hash, 0x02);
+	    }
+	}
+
+      LANG_FNV1A_BYTE (hash, 0x00);
+    }
+
+  *hash_out = hash;
+
+  return true;
+#undef LANG_FNV1A_BYTE
+}
+
 
 /*
  * lang_back_strmatch_utf8_uca_w_level() - string match or compare for UTF8

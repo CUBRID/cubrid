@@ -38,6 +38,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <string>
+#include <vector>
 
 using namespace wstest;
 
@@ -1230,6 +1232,116 @@ TEST_CASE ("a string key under an expansion collation hashes like its compare", 
     weight_key (plain, "ae", &key, &size);
     REQUIRE (key == NULL);
     REQUIRE (size == 0);
+
+    unsigned int hash = 12345;
+    REQUIRE_FALSE (lang_uca_weight_key_fnv1a (plain, (const unsigned char *) "ae", 2, false, &hash));
+    REQUIRE (hash == 12345);
+  }
+
+  SECTION ("the hash taken as the weights are read is the FNV-1a of the weight key")
+  {
+    /* the writeset hashes the weights as it reads them (lang_uca_weight_key_fnv1a) instead of building the weight
+     * key and hashing it; the hash must stay the one of the weight key for every string. Spaces and zero weights
+     * (accents, NUL) at the start, inside and at the end, with and without ignore_trailing_space, are where the
+     * two differ in how they get there: the weight key writes a space's zero weight and may take it back. */
+    const char *collations[] = { "utf8_de_exp_ai_ci", "utf8_de_exp", "utf8_fr_exp_ab", "utf8_ja_exp", "utf8_ja_exp_cbm",
+				 "utf8_km_exp"
+			       };
+    const char *pieces[] = { "a", "e", "\xcc\x81", " ", "\0", "\xc3\xa6", "\xc3\x9f", "Z", "\xc3\xa9",
+			     "\xe3\x81\x8b", "\xe3\x82\x99", "\xe1\x9e\x80", "\xe1\x9f\x92", "-"
+			   };
+    const int piece_count = (int) (sizeof pieces / sizeof pieces[0]);
+    int checked = 0;
+
+    for (const char *name : collations)
+      {
+	LANG_COLLATION *lc = lang_get_collation_by_name (name);
+
+	if (lc == NULL)
+	  {
+	    WARN (name << " is not loaded: its streamed hash not checked");
+	    continue;
+	  }
+	if (lc->fastcmp != coll->fastcmp)
+	  {
+	    continue;
+	  }
+
+	/* every string of up to 4 pieces, and some longer ones from a fixed generator */
+	std::vector<std::string> texts;
+	texts.emplace_back ("");
+	for (int len = 1; len <= 4; len++)
+	  {
+	    int total = 1;
+	    for (int k = 0; k < len; k++)
+	      {
+		total *= piece_count;
+	      }
+	    for (int n = 0; n < total; n++)
+	      {
+		std::string text;
+		int m = n;
+		for (int k = 0; k < len; k++)
+		  {
+		    const char *piece = pieces[m % piece_count];
+		    text.append (piece, piece[0] == '\0' ? 1 : strlen (piece));
+		    m /= piece_count;
+		  }
+		texts.push_back (text);
+	      }
+	  }
+	unsigned int seed = 12345;
+	for (int n = 0; n < 2000; n++)
+	  {
+	    std::string text;
+	    seed = seed * 1103515245u + 12345u;
+	    int len = 5 + (int) ((seed >> 16) % 40);
+	    for (int k = 0; k < len; k++)
+	      {
+		seed = seed * 1103515245u + 12345u;
+		const char *piece = pieces[(seed >> 16) % piece_count];
+		text.append (piece, piece[0] == '\0' ? 1 : strlen (piece));
+	      }
+	    texts.push_back (text);
+	  }
+
+	for (const std::string &text : texts)
+	  {
+	    for (int ignore = 0; ignore < 2; ignore++)
+	      {
+		unsigned char *key = NULL;
+		int size = 0;
+		unsigned int expected = 2166136261u;
+		unsigned int streamed = 0;
+
+		bool built = (lang_uca_weight_key (lc, (const unsigned char *) text.data (), (int) text.size (),
+						   ignore == 1, &key, &size) == NO_ERROR && key != NULL);
+		bool streamed_ok;
+
+		for (int b = 0; built && b < size; b++)
+		  {
+		    expected = (expected ^ key[b]) * 16777619u;
+		  }
+		if (key != NULL)
+		  {
+		    free_and_init (key);
+		  }
+		streamed_ok = lang_uca_weight_key_fnv1a (lc, (const unsigned char *) text.data (), (int) text.size (),
+				ignore == 1, &streamed);
+		/* one REQUIRE per string would be most of the run time: check, and report only a failure */
+		if (!built || !streamed_ok || streamed != expected)
+		  {
+		    INFO (name << " text size " << text.size () << " ignore_trailing_space=" << ignore);
+		    REQUIRE (built);
+		    REQUIRE (streamed_ok);
+		    REQUIRE (streamed == expected);
+		  }
+		checked++;
+	      }
+	  }
+      }
+    INFO ("strings checked: " << checked);
+    REQUIRE (checked > 0);
   }
 
   SECTION ("composite key: an expansion element gives one hash")
