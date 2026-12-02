@@ -27,7 +27,8 @@
 #include <chrono>
 #include <cstring>
 
-#define ERR(format, ...) printf ("ERR " format "\n", __VA_ARGS__)
+static int error_count = 0; // ERR () calls; main () fails the run when it is not zero
+#define ERR(format, ...) (++error_count, printf ("ERR " format "\n", __VA_ARGS__))
 #define WRN(format, ...) printf ("WRN " format "\n", __VA_ARGS__)
 
 struct prefix
@@ -53,12 +54,37 @@ char stack_buf[sizeof (prefix) + N + sizeof (suffix)]; // working buffer
 allocator::stack stack_allocator (stack_buf, sizeof (stack_buf));
 allocator::affix<allocator::stack, prefix, suffix> affix_allocator (stack_allocator);
 
-void temp_extend (cubmem::block &block, size_t len)
+// the block that m_sb holds; string_buffer does not expose its size, and affix check () needs it
+size_t Sb_block_dim = 0;
+char *Sb_block_ptr = NULL;
+
+// size is the new total size, as for every cubmem::block_allocator (see extensible_block::extend_by)
+void temp_extend (cubmem::block &block, size_t size)
 {
-  cubmem::block b = affix_allocator.allocate (block.dim + len);
-  memcpy (b.ptr, block.ptr, block.dim);
+  cubmem::block b = affix_allocator.allocate (size);
+  if (b.ptr == NULL)
+    {
+      ERR ("[%s(%d)] temp_extend() out of stack memory size=%zu", __FILE__, __LINE__, size);
+      return;
+    }
+  if (block.ptr != NULL)
+    {
+      memcpy (b.ptr, block.ptr, block.dim);
+    }
   affix_allocator.deallocate (std::move (block));
   block = std::move (b);
+  Sb_block_dim = block.dim;
+  Sb_block_ptr = block.ptr;
+}
+
+bool sb_block_corrupted (const char *sb_buffer)
+{
+  if (sb_buffer != Sb_block_ptr)
+    {
+      return true;
+    }
+  const cubmem::block block { Sb_block_dim, Sb_block_ptr };
+  return affix_allocator.check (block) != 0;
 }
 
 void temp_dealloc (cubmem::block &block)
@@ -124,6 +150,9 @@ class test_string_buffer
 
     template<typename... Args> void format (const char *file, int line, Args &&... args)
     {
+      // The format is a literal at each SB_FORMAT () call but not in here; string_buffer::operator () does the same
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-security"
       int len = snprintf (NULL, 0, args...);
       if (len < 0)
 	{
@@ -136,6 +165,7 @@ class test_string_buffer
 	  len = snprintf (m_ref + m_len, m_dim - m_len, args...);
 	  m_len += len;
 	}
+#pragma GCC diagnostic pop
       m_sb (args...);
       if (m_sb.len () != m_len)//check length
 	{
@@ -147,8 +177,7 @@ class test_string_buffer
 	  ERR ("[%s(%d)] StrBuf() {\"%s\"} expect{\"%s\"}", file, line, m_sb.get_buffer (), m_ref);
 	  return;
 	}
-      const cubmem::block block { m_sb.len (), const_cast<char *> (m_sb.get_buffer ()) };
-      if (affix_allocator.check (block))//check overflow
+      if (sb_block_corrupted (m_sb.get_buffer ()))//check overflow
 	{
 	  ERR ("[%s(%d)] StrBuf() memory corruption", file, line);
 	  return;
@@ -172,8 +201,7 @@ class test_string_buffer
 	  ERR ("[%s(%d)] StrBuf() {\"%s\"} expect {\"%s\"}", file, line, m_sb.get_buffer (), m_ref);
 	  return;
 	}
-      const cubmem::block block { m_sb.len (), const_cast<char *> (m_sb.get_buffer ()) };
-      if (affix_allocator.check (block))
+      if (sb_block_corrupted (m_sb.get_buffer ()))
 	{
 	  ERR ("[%s(%d)] StrBuf() memory corruption", file, line);
 	}
@@ -242,5 +270,10 @@ int main (int argc, char **argv)
     }
 #endif
 
+  if (error_count != 0)
+    {
+      printf ("FAILED: %d error(s)\n", error_count);
+      return 1;
+    }
   return 0;
 }
