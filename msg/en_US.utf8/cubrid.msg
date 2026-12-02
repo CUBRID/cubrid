@@ -1504,7 +1504,6 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1390 The secret of session %1$u does not match.
 1391 Cannot end or keep session %1$u because it is not attached to this connection.
-
 1392 A connection used transaction index %1$d, but the server assigned it index %2$d. The assigned index was used instead.
 
 1393 Altering system generated stored procedure is not allowed.
@@ -1527,7 +1526,45 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1402 Vacuum could not find the OOS file of heap file %1$d|%2$d (error %3$d). Object %4$d|%5$d|%6$d and the rest of that heap file in the current log block are left for a later run of the block.
 
-1403 Last Error
+1403 The binary section of the object file is corrupted or truncated at offset %1$lld.
+
+1404 Index %1$s is built with logging because an online backup is in progress; --no-logging-index is not applied to it.
+
+1405 Cannot perform %1$s inside a query or DML statement.
+1406 Cannot perform %1$s in a trigger.
+1407 Cannot perform a DML operation inside a query.
+1408 The stored procedure cannot modify table "%1$s" because the statement references it.
+
+1409 Replacing system generated stored procedure is not allowed.
+
+1410 Unused error code.
+1411 Unused error code.
+1412 Unused error code.
+1413 Unused error code.
+1414 Unused error code.
+1415 Unused error code.
+1416 Unused error code.
+1417 Unused error code.
+1418 Unused error code.
+1419 Unused error code.
+
+1420 The login method cannot be called through a broker.
+
+1421 session renewed: %1$u -> %2$u (%3$s)
+
+1422 Cannot restore the login user %2$s of session %1$u. Open a new connection.
+
+1423 A restore of database %1$s did not finish. Run restoredb again: the database cannot be used until a restore of it ends without an error. If the restore fails again with the same backup, use another backup or restore up to an earlier time (-d).
+1424 The password is not allowed.
+
+1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
+
+$ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
+1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
+
+1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
+
+1428 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -2047,6 +2084,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 344 Attribute '%1$s' has different types in classes %2$s and %3$s.
 345 SELECT INTO is not allowed in an operand of UNION, INTERSECT or EXCEPT in Static SQL.
 346 Argument %1$d of %2$s must be a bind variable (? or :name) because it is passed to an %3$s parameter.
+347 Argument %1$d of %2$s is bound as an IN value by a USING clause but is passed to an %3$s parameter.
 
 
 
@@ -2230,6 +2268,9 @@ $set 14 MSGCAT_SET_LOCK
 48 class %1$s
 49 instance %1$d|%2$d|%3$d of class %4$s
 50 transaction MVCCID %1$llu
+51 %1$s (%2$s on %3$s)
+52 Object type: Transaction lock (MVCCID = %1$llu).\n
+53 \t%1$13s Wait_for_row = %2$s, Wanted_mode = %3$s\n
 
 $set 15 MSGCAT_SET_IO
 1 \n*************************************************************************\n
@@ -2338,7 +2379,8 @@ including those from the current backup level and higher.\n
 29 COMMENT: Log archive %1$s, which contains log pages before %2$lld, is not needed any longer by any HA utilities.\n
 30 Number of active log archives has been exceeded the max desired number.
 
-31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a time before it.
+$ The first sentence of 31 is also the first sentence of 1426 in MSGCAT_SET_ERROR: change them together.
+31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d).
 32 An error occurred during a database restore, while formatting the pages that no backup level holds\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
