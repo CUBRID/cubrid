@@ -4399,25 +4399,13 @@ scan_heap_init_oos_read_ahead (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       return NO_ERROR;
     }
 
-  VFID oos_vfid = VFID_INITIALIZER;
-  if (!heap_oos_find_vfid (thread_p, &hsidp->hfid, &oos_vfid, false))
-    {
-      if (er_errid () == ER_INTERRUPTED)
-	{
-	  return ER_INTERRUPTED;
-	}
-      er_clear ();
-      return NO_ERROR;
-    }
-
-  if (!VFID_ISNULL (&oos_vfid))
-    {
-      hsidp->oos_ra.enabled = true;
-      hsidp->oos_ra.target_pred = target_pred;
-      hsidp->oos_ra.eager_only = eager_only;
-      hsidp->oos_ra.skip_first_page = (scan_id->single_fetch == QPROC_SINGLE_INNER || hsidp->ahead_single);
-      hsidp->oos_ra.max_pages = ra_max_pages;
-    }
+  /* Arm only: the first listed page holding an OOS record enables the read-ahead (scan_heap_oos_count_page ()).
+   * Asking the heap header for the OOS file here would fix that page on every scan, OOS or not. */
+  hsidp->oos_ra.armed = true;
+  hsidp->oos_ra.target_pred = target_pred;
+  hsidp->oos_ra.eager_only = eager_only;
+  hsidp->oos_ra.skip_first_page = (scan_id->single_fetch == QPROC_SINGLE_INNER || hsidp->ahead_single);
+  hsidp->oos_ra.max_pages = ra_max_pages;
 
   return NO_ERROR;
 }
@@ -4823,6 +4811,7 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 	  if (!s_id->s.hsid.sector_order)
 	    {
 	      s_id->s.hsid.oos_ra.enabled = false;
+	      s_id->s.hsid.oos_ra.armed = false;
 	    }
 	  s_id->s.hsid.oos_ra.ahead_eof = false;
 	  s_id->s.hsid.oos_ra.window_pages = 0;
@@ -6335,6 +6324,32 @@ scan_heap_oos_read_ahead (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
 }
 
 /*
+ * scan_heap_oos_count_page () - count a listed page the scan fixed for the OOS read-ahead window, or enable an armed
+ *				  read-ahead at the first page that holds an OOS record
+ *   hsidp(in/out): the heap scan
+ *   page_ptr(in): the page just fixed in the scan cache's watcher
+ *
+ * Note: the page is already latched, so arming costs no page fix; a heap without OOS records never enables it.
+ */
+static void
+scan_heap_oos_count_page (HEAP_SCAN_ID * hsidp, PAGE_PTR page_ptr)
+{
+  SCAN_OOS_READ_AHEAD *ra = &hsidp->oos_ra;
+
+  if (ra->enabled)
+    {
+      ra->pages_consumed++;
+    }
+  else if (ra->armed && heap_oos_page_has_oos_record (page_ptr))
+    {
+      ra->armed = false;
+      ra->enabled = true;
+      /* this page is consumed: the window starts at the next listed page */
+      ra->pages_consumed = 1;
+    }
+}
+
+/*
  * scan_heap_next_listed_page () - the sector-based heap scan's next page: fix it, letting the held page go
  *   return: S_SUCCESS (the page is held in the scan cache's watcher), S_END past the bitmap (no page held), S_ERROR
  *   hsidp(in/out): the heap scan; its page bitmap and the walk's position
@@ -6362,9 +6377,9 @@ scan_heap_next_listed_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, VPID 
 						&hsidp->page_list_pgoffset, watcher, vpid_out);
       if (code != S_END)
 	{
-	  if (code == S_SUCCESS && hsidp->oos_ra.enabled)
+	  if (code == S_SUCCESS)
 	    {
-	      hsidp->oos_ra.pages_consumed++;
+	      scan_heap_oos_count_page (hsidp, watcher->pgptr);
 	    }
 	  return code;
 	}
