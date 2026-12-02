@@ -64,12 +64,14 @@ void temp_extend (cubmem::block &block, size_t size)
   cubmem::block b = affix_allocator.allocate (size);
   if (b.ptr == NULL)
     {
+      // string_buffer writes through the block whether or not it grew: stop here
       ERR ("[%s(%d)] temp_extend() out of stack memory size=%zu", __FILE__, __LINE__, size);
-      return;
+      abort ();
     }
   if (block.ptr != NULL)
     {
-      memcpy (b.ptr, block.ptr, block.dim);
+      // after operator () (size_t) resets the stack, the new block can start where the old one does
+      memmove (b.ptr, block.ptr, block.dim);
     }
   affix_allocator.deallocate (std::move (block));
   block = std::move (b);

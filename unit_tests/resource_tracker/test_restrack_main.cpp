@@ -57,7 +57,11 @@ int
 main (int, char **)
 {
   // the tracker reports leaks and misuse through the error log
-  er_init ("./test_resource_tracker_log", ER_NEVER_EXIT);
+  if (er_init ("./test_resource_tracker_log", ER_NEVER_EXIT) != NO_ERROR)
+    {
+      std::printf ("FAILED: er_init ()\n");
+      return 1;
+    }
   cubbase::restrack_set_suppress_assert (true);
 
   test_push_pop ();
