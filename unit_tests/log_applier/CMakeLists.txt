@@ -119,6 +119,14 @@ function (test_log_applier_private target)
     )
 endfunction ()
 
+# Parsing and lookup of the applied-transaction markers a restart loads (la_applied_tx_marker_set_add_list,
+# la_applied_tx_marker_exists).
+test_log_applier_private(test_log_applier_marker
+  test_main.cpp
+  test_log_applier_marker.cpp
+  )
+target_link_libraries(test_log_applier_marker PRIVATE test_common)
+
 # Allocation failures inside log_applier.c. The string unpacking it calls is in object_representation.c, compiled in
 # too, so that GNU --wrap=malloc reaches its allocation as well; the test fails one allocation of a given size at a
 # time. run_allocation_fault.py builds the same test from an existing build tree, with AddressSanitizer if asked.
@@ -128,7 +136,14 @@ test_log_applier_private(test_log_applier_allocation_fault
   )
 target_link_options(test_log_applier_allocation_fault PRIVATE "LINKER:--wrap=malloc" "LINKER:--wrap=realloc")
 
-# Needs CUBRID set to an installed CUBRID when ctest runs: lang_init reads the locales from it. No server or database
-# is used.
+# Every test needs CUBRID set to an installed CUBRID when ctest runs: the client library reads its message catalogs
+# and locales from it. None of them needs a server or a database.
+add_test(NAME test_log_applier COMMAND test_log_applier)
+add_test(NAME test_log_applier_marker COMMAND test_log_applier_marker)
 add_test(NAME test_log_applier_allocation_fault COMMAND test_log_applier_allocation_fault)
-set_tests_properties(test_log_applier_allocation_fault PROPERTIES TIMEOUT 300)
+set_tests_properties(test_log_applier test_log_applier_marker test_log_applier_allocation_fault
+  PROPERTIES TIMEOUT 300
+  )
+
+# Not registered: test_marker_stream_id.py creates a database with cub_admin of a debug build (upgradedb
+# --apply-script-list) over the resources of an installed CUBRID, so it is run by hand after a full debug build.

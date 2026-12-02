@@ -66,3 +66,8 @@ add_dependencies(test_writeset
   ${TESTS_EXTERNAL_TARGETS}
   ${TBB_TARGETS}
   )
+
+# Needs CUBRID set to an installed CUBRID when ctest runs: the collation checks load its locale libraries, and skip
+# with a warning the ones that are not there. No server or database is used.
+add_test(NAME test_writeset COMMAND test_writeset)
+set_tests_properties(test_writeset PROPERTIES TIMEOUT 600)
