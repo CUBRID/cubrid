@@ -392,7 +392,6 @@ static int lock_subclasses (SM_TEMPLATE * def, DB_OBJLIST * newsupers, DB_OBJLIS
 static int flatten_subclasses (DB_OBJLIST * subclasses, MOP deleted_class);
 static void abort_subclasses (DB_OBJLIST * subclasses);
 static int update_subclasses (DB_OBJLIST * subclasses);
-static INT64 sm_min_record_size (SM_ATTRIBUTE * attributes);
 static int check_min_record_size (const char *class_name, SM_CLASS * class_, SM_TEMPLATE * flat);
 static int check_min_record_size_of_subclasses (DB_OBJLIST * subclasses);
 static int lockhint_subclasses (SM_TEMPLATE * temp, SM_CLASS * class_);
@@ -13076,7 +13075,7 @@ update_subclasses (DB_OBJLIST * subclasses)
  *	  with the offset width that size needs, the bound bits of the fixed columns and the fixed columns themselves.
  *	  Nothing is rounded up, so a schema at the limit is not rejected.
  */
-static INT64
+INT64
 sm_min_record_size (SM_ATTRIBUTE * attributes)
 {
   SM_ATTRIBUTE *att;
