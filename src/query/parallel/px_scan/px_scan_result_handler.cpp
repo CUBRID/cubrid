@@ -299,7 +299,8 @@ namespace parallel_scan
 	  {
 	    tl.xasl = curr_xasl;
 	    struct hjoin_px_build_worker *w =
-		    hjoin_px_build_worker_create (thread_p, m_.orig_xasl, curr_xasl, m_query_id, m_.hashbuild_append);
+		    hjoin_px_build_worker_create (thread_p, m_.orig_xasl, curr_xasl, m_query_id, m_.hashbuild_append,
+						  m_parallelism);
 	    if (w == nullptr)
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
@@ -478,8 +479,13 @@ namespace parallel_scan
 	    bool has_error = (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT);
 	    if (tl.build_worker != nullptr)
 	      {
-		hjoin_px_build_worker_finish (thread_p, tl.build_worker, has_error);
+		int ferr = hjoin_px_build_worker_finish (thread_p, tl.build_worker, has_error);
 		tl.build_worker = nullptr;
+		if (ferr != NO_ERROR)
+		  {
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		  }
 	      }
 	    tl.vd = nullptr;
 	    tl.xasl = nullptr;

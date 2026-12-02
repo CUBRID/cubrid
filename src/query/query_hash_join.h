@@ -39,10 +39,10 @@ typedef struct val_list_node VAL_LIST;
 typedef struct xasl_node XASL_NODE;
 struct xasl_state;
 
+#define HJOIN_MIN_NUM_PARTS		2
 #define HJOIN_DEFAULT_NUM_PARTS		16
-#define HJOIN_MAX_NUM_PARTS		64
-#define HJOIN_RADIX_BITS		6
-#define HJOIN_RADIX_SLICES		(1 << HJOIN_RADIX_BITS)	/* 64 disjoint radix slices */
+#define HJOIN_UNKNOWN_MAX_PARTS		256
+#define HJOIN_MAX_NUM_PARTS		2048
 
 #define HJOIN_RTF_MAX_KEYS		8
 #define HJOIN_RTF_MAX_PER_SCAN		8
@@ -173,6 +173,7 @@ struct hashprobe_stats
   UINT64 p2_ioreads;
   UINT64 p2_probe_rows;
   UINT64 p2_matched_rows;
+  bool reversed;		/* true if any spilled JOIN_INNER partition reversed build and probe roles */
 };
 
 /* Opaque runtime state structs owned by HASHBUILD_PROC and TARGET_HASH_PROBE */
@@ -229,7 +230,7 @@ extern int hjoin_rtf_bind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, con
 extern void hjoin_rtf_unbind_clone (THREAD_ENTRY * thread_p, XASL_NODE * clone, XASL_NODE * orig);
 extern void hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl);
 
-/* HASHBUILD_PROC lifecycle (serial + parallel 2-wave radix) */
+/* HASHBUILD_PROC lifecycle (serial + parallel co-operative exchange) */
 extern int hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID query_id, VAL_DESCR * vd);
 extern int hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DESCR * vd);
 extern int hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl);
@@ -239,11 +240,11 @@ extern int hjoin_px_build_leader_append (THREAD_ENTRY * thread_p, XASL_NODE * or
 					 struct hjoin_px_build_worker **workers, int n_workers);
 extern struct hjoin_px_build_worker *hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
 								   XASL_NODE * clone_build_xasl, QUERY_ID query_id,
-								   bool append);
+								   bool append, int parallelism);
 extern int hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
 					 XASL_NODE * clone_build_xasl, VAL_DESCR * vd);
-extern void hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
-					  bool has_error);
+extern int hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker *worker,
+					 bool has_error);
 extern int hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl,
 					   struct hjoin_px_build_worker **workers, int n_workers,
 					   void *px_worker_manager_p);

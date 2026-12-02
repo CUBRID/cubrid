@@ -3598,6 +3598,10 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 	      trace_json_object_set_new (part, "ioread", trace_json_integer (st->p2_ioreads));
 	      trace_json_object_set_new (part, "readrows", trace_json_integer (st->p2_probe_rows));
 	      trace_json_object_set_new (part, "rows", trace_json_integer (st->p2_matched_rows));
+	      if (st->reversed)
+		{
+		  trace_json_object_set_new (part, "reversed", trace_json_true ());
+		}
 	      trace_json_object_set_new (scan, "spill", part);
 	    }
 	}
@@ -4392,9 +4396,10 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		{
 		  fprintf (fp, "time: %llu", (unsigned long long) (st->p2_time_usec.max / 1000));
 		}
-	      fprintf (fp, ", fetch: %llu, ioread: %llu, readrows: %llu, rows: %llu)",
+	      fprintf (fp, ", fetch: %llu, ioread: %llu, readrows: %llu, rows: %llu%s)",
 		       (unsigned long long) st->p2_fetches, (unsigned long long) st->p2_ioreads,
-		       (unsigned long long) st->p2_probe_rows, (unsigned long long) st->p2_matched_rows);
+		       (unsigned long long) st->p2_probe_rows, (unsigned long long) st->p2_matched_rows,
+		       st->reversed ? ", reversed: true" : "");
 	    }
 	}
       else

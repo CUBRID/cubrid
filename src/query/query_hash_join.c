@@ -23,6 +23,7 @@
 
 #include "query_hash_join.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -82,31 +83,38 @@
 #define HJOIN_RTF_MAX_WORDS		524288	/* 4 MiB max Blocked Bloom filter */
 #define HJOIN_RTF_MAX_BUILD_KEYS	4194304	/* 4M build keys cap for Bloom effectiveness */
 
-#define HJOIN_PX_BUDGET_BATCH_BYTES	(64 * 1024)
-#define HJOIN_PX_WAVE_B2_THRESHOLD	4096
+#define HJOIN_S2_BLOOM_MIN_WORDS	8	/* 64 B (1 cache line, 512 bits) minimum per partition */
+#define HJOIN_S2_BLOOM_SAMPLE		1000
+#define HJOIN_S2_BLOOM_SEED		0x517CC1B7U
+#define HJOIN_DEPTH2_SEED		0x9E3779B9U
+
+#define HJOIN_PX_BUILD_HT_THRESHOLD	4096
+#define HJOIN_EXCH_SCATTER_BYTES	(16 * 1024)
 #define HJOIN_EXCH_BUF_BYTES		(32 * 1024)
 #define HJOIN_EXCH_MAX_POOL		64
 
-static inline size_t
-hjoin_radix_slice (UINT64 h64)
-{
-  return (size_t) ((h64 >> 32) & (UINT64) (HJOIN_RADIX_SLICES - 1));
-}
-
-static inline size_t
-hjoin_bucket_idx (UINT64 h64, unsigned int bucket_bits)
-{
-  size_t r = hjoin_radix_slice (h64);
-  unsigned int low_bits = bucket_bits - HJOIN_RADIX_BITS;
-  size_t low = (low_bits > 0) ? ((size_t) h64 & (((size_t) 1 << low_bits) - 1)) : 0;
-  return (r << low_bits) | low;
-}
+#define HJOIN_SPAGE_OVERFLOW_HEAD	1U
 
 static inline size_t
 hjoin_next_pow2 (size_t v)
 {
   size_t p = 1;
   while (p < v)
+    {
+      p <<= 1;
+    }
+  return p;
+}
+
+static inline size_t
+hjoin_prev_pow2 (size_t v)
+{
+  if (v == 0)
+    {
+      return 0;
+    }
+  size_t p = 1;
+  while ((p << 1) <= v)
     {
       p <<= 1;
     }
@@ -125,8 +133,11 @@ hjoin_log2_pow2 (size_t p)
 }
 
 /*
- * Arena & Inline MinimalTuple Hash Table (malloc-owned)
+ * ============================================================================
+ * Compact Record Layout, Zero-Copy Hash Table & Single-VFID Slot Spill Store
+ * ============================================================================
  */
+
 typedef struct hjoin_arena_chunk HJOIN_ARENA_CHUNK;
 struct hjoin_arena_chunk
 {
@@ -141,60 +152,394 @@ hjoin_chunk_data (HJOIN_ARENA_CHUNK * c)
   return (char *) (c + 1);
 }
 
-typedef struct hjoin_entry HJOIN_ENTRY;
-struct hjoin_entry
+/*
+ * Wire/memory record layout shared by retain chunks, slot buffers, exchange batches, and spill pages:
+ *   [UINT32 hash32 | MinimalTuple (4B-aligned; first 4B = QFILE_GET_TUPLE_LENGTH(tpl))]
+ * Every record starts on a 4-byte boundary so bit 0 of any HJOIN_REC_HDR* is always 0.
+ */
+typedef struct hjoin_rec_hdr HJOIN_REC_HDR;
+struct hjoin_rec_hdr
 {
-  HJOIN_ENTRY *next;
   UINT32 hash32;
-  UINT32 tuple_size;
-  /* Packed QFILE MinimalTuple (forward header) follows inline immediately after this header. */
 };
 
 static inline char *
-hjoin_entry_tuple (HJOIN_ENTRY * e)
+hjoin_rec_tuple (HJOIN_REC_HDR * rec)
 {
-  return (char *) (e + 1);
+  return (char *) (rec + 1);
 }
+
+static inline UINT32
+hjoin_rec_tuple_size (const HJOIN_REC_HDR * rec)
+{
+  return (UINT32) QFILE_GET_TUPLE_LENGTH ((const char *) (rec + 1));
+}
+
+static inline size_t
+hjoin_rec_total_bytes (UINT32 tpl_size)
+{
+  return sizeof (HJOIN_REC_HDR) + (size_t) DB_ALIGN (tpl_size, 4);
+}
+
+/*
+ * On-disk PAGE_QRESULT spill page header placed at QFILE_PAGE_HEADER_SIZE (8-byte aligned).
+ */
+typedef struct hjoin_spill_page_hdr HJOIN_SPILL_PAGE_HDR;
+struct hjoin_spill_page_hdr
+{
+  VPID next_vpid;		/* next data/overflow-head page in partition chain */
+  VPID ovf_vpid;		/* continuation chain when HJOIN_SPAGE_OVERFLOW_HEAD is set */
+  UINT32 used_bytes;		/* payload bytes in this page */
+  UINT32 tuple_cnt;		/* record count in this page (1 for overflow head, 0 for continuation) */
+  UINT32 total_rec_len;		/* total bytes of oversized record on head page */
+  UINT32 flags;
+};
+
+static inline size_t
+hjoin_spill_page_hdr_off (void)
+{
+  return (size_t) DB_ALIGN (QFILE_PAGE_HEADER_SIZE, 8);
+}
+
+static inline size_t
+hjoin_spill_page_data_off (void)
+{
+  return hjoin_spill_page_hdr_off () + sizeof (HJOIN_SPILL_PAGE_HDR);
+}
+
+static inline size_t
+hjoin_spill_page_payload (void)
+{
+  return (size_t) DB_PAGESIZE - hjoin_spill_page_data_off ();
+}
+
+static inline HJOIN_SPILL_PAGE_HDR *
+hjoin_spill_page_hdr (PAGE_PTR pg)
+{
+  return (HJOIN_SPILL_PAGE_HDR *) ((char *) pg + hjoin_spill_page_hdr_off ());
+}
+
+static inline char *
+hjoin_spill_page_data (PAGE_PTR pg)
+{
+  return (char *) pg + hjoin_spill_page_data_off ();
+}
+
+/*
+ * Fixed-size multi-page private slot buffer (bps in {1, 2, 4}).
+ * Data is laid out as bps contiguous page slices of hjoin_spill_page_payload() bytes each so flushing
+ * a slot to disk is a direct memcpy per page with zero record re-parsing.
+ */
+typedef struct hjoin_slot HJOIN_SLOT;
+struct hjoin_slot
+{
+  HJOIN_SLOT *next;
+  UINT16 cur_page;
+  UINT16 bps;
+  UINT32 pad;
+  UINT32 page_used[4];
+  UINT32 page_tuples[4];
+};
+
+static inline char *
+hjoin_slot_page_data (HJOIN_SLOT * slot, int page_idx)
+{
+  return (char *) (slot + 1) + (size_t) page_idx * hjoin_spill_page_payload ();
+}
+
+static inline size_t
+hjoin_slot_alloc_bytes (int bps)
+{
+  return sizeof (HJOIN_SLOT) + (size_t) bps * hjoin_spill_page_payload ();
+}
+
+typedef struct hjoin_part HJOIN_PART;
+struct hjoin_part
+{
+  HJOIN_SLOT *mem_slots;	/* head = active writable slot; tail = full slots */
+  UINT32 mem_slot_cnt;
+  UINT64 mem_bytes;
+  UINT64 mem_tuples;
+
+  VPID first_vpid;		/* head of prepended disk page chain (NULL_VPID if none) */
+  UINT64 disk_pages;
+  UINT64 disk_bytes;
+  UINT64 disk_tuples;
+
+  bool was_flushed;
+};
+
+typedef struct hjoin_spill_store HJOIN_SPILL_STORE;
+struct hjoin_spill_store
+{
+  QUERY_ID query_id;
+  int num_parts;
+  int bps;
+  size_t max_slots;		/* 0 = unlimited */
+  size_t alloc_slots;
+  HJOIN_SLOT *free_slots;
+  HJOIN_PART *parts;		/* [num_parts] */
+  QMGR_TEMP_FILE *tfile;	/* single TEMP_FILE_MEMBUF_NONE file for all partitions in this store */
+  bool stream_flush;		/* true: probe/repartition output store; flush full head slot in place */
+};
+
+typedef struct hjoin_part_seg HJOIN_PART_SEG;
+struct hjoin_part_seg
+{
+  QMGR_TEMP_FILE *tfile;
+  VPID first_vpid;
+  UINT64 pages;
+  UINT64 bytes;
+  UINT64 tuples;
+};
+
+/* *INDENT-OFF* */
+struct hjoin_part_data
+{
+  std::vector<HJOIN_PART_SEG> segs;
+  UINT64 total_pages = 0;
+  UINT64 total_bytes = 0;
+  UINT64 total_tuples = 0;
+};
+/* *INDENT-ON* */
+
+typedef struct hjoin_part_scanner HJOIN_PART_SCANNER;
+struct hjoin_part_scanner
+{
+  const hjoin_part_data *data;
+  size_t seg_idx;
+  VPID next_vpid;
+  QMGR_TEMP_FILE *cur_tfile;
+  PAGE_PTR cur_pg;
+  UINT32 cur_off;
+  UINT32 cur_used;
+  char *ovf_buf;
+  size_t ovf_cap;
+};
+
+/*
+ * Zero-copy hash table:
+ *   buckets[b] == 0            -> empty
+ *   (buckets[b] & 1) == 0      -> single-entry direct HJOIN_REC_HDR* (zero collision node overhead)
+ *   (buckets[b] & 1) == 1      -> head of HJOIN_COLL_NODE chain (masked with ~1)
+ */
+typedef struct hjoin_coll_node HJOIN_COLL_NODE;
+struct hjoin_coll_node
+{
+  HJOIN_COLL_NODE *next;
+  HJOIN_REC_HDR *rec;
+};
+
+typedef struct hjoin_ht_iter HJOIN_HT_ITER;
+struct hjoin_ht_iter
+{
+  uintptr_t state;
+};
 
 typedef struct hjoin_ht HJOIN_HT;
 struct hjoin_ht
 {
-  HJOIN_ENTRY **buckets;
+  uintptr_t *buckets;
   size_t n_buckets;
-  size_t max_buckets;		/* 0 = unlimited; when mem_limit > 0, caps bucket array at <= 1/8 of mem_limit */
+  size_t max_buckets;
   unsigned int bucket_bits;
+  unsigned int lane_bits;	/* 0 = flat; >0 = top lane_bits select disjoint build lane bucket slices */
+  unsigned int low_bits;
+  UINT64 lane_mask;
+  UINT64 low_mask;
   size_t n_entries;
   size_t resident_bytes;
 
-  HJOIN_ARENA_CHUNK *tuple_chunks;	/* inline [HJOIN_ENTRY + MinimalTuple] arena chunks */
+  HJOIN_ARENA_CHUNK *tuple_chunks;	/* Phase 2 copied [HJOIN_REC_HDR | MinimalTuple] chunks */
   size_t next_tuple_chunk_cap;
-  HJOIN_ARENA_CHUNK *adopted_chunks;	/* worker radix slabs adopted by Wave B2 */
+  HJOIN_ARENA_CHUNK *coll_chunks;	/* HJOIN_COLL_NODE arena chunks */
+  size_t next_coll_chunk_cap;
+  HJOIN_ARENA_CHUNK *adopted_chunks;	/* Retain chunks adopted zero-copy into ht0 */
+  HJOIN_SLOT *adopted_slots;	/* Resident partition slot buffers adopted zero-copy into ht0 */
 };
+
+static inline size_t
+hjoin_ht_bucket_idx (const HJOIN_HT * ht, UINT64 h64)
+{
+  if (ht->lane_bits == 0)
+    {
+      return (size_t) (h64 & ht->low_mask);
+    }
+  size_t lane = (size_t) ((h64 >> 48) & ht->lane_mask);
+  size_t low = (size_t) (h64 & ht->low_mask);
+  return (lane << ht->low_bits) | low;
+}
+
+static inline HJOIN_HT_ITER
+hjoin_ht_bucket_iter (const HJOIN_HT * ht, UINT64 h64)
+{
+  HJOIN_HT_ITER it;
+  it.state = ht->buckets[hjoin_ht_bucket_idx (ht, h64)];
+  return it;
+}
+
+static inline HJOIN_REC_HDR *
+hjoin_ht_iter_next (HJOIN_HT_ITER * it)
+{
+  uintptr_t s = it->state;
+  if (s == 0)
+    {
+      return NULL;
+    }
+  if ((s & (uintptr_t) 1) == 0)
+    {
+      it->state = 0;
+      return (HJOIN_REC_HDR *) s;
+    }
+  HJOIN_COLL_NODE *node = (HJOIN_COLL_NODE *) (s & ~(uintptr_t) 1);
+  it->state = (node->next != NULL) ? ((uintptr_t) node->next | (uintptr_t) 1) : 0;
+  return node->rec;
+}
+
+static inline bool
+hjoin_ht_iter_has_more (const HJOIN_HT_ITER * it)
+{
+  return it->state != 0;
+}
+
+/*
+ * Stage 2 per-partition 2-bit Blocked Bloom filter (allocated only when spilling and
+ * (!stage1_rtf_active || LEFT || ANTI); 64-byte minimum per partition avoids false sharing).
+ */
+typedef struct hjoin_s2_bloom HJOIN_S2_BLOOM;
+struct hjoin_s2_bloom
+{
+  UINT64 *words;
+  UINT64 word_mask;
+  UINT32 words_per_part;
+  UINT32 num_parts;
+  size_t total_bytes;
+};
+
+static inline void
+hjoin_s2_bloom_insert (HJOIN_S2_BLOOM * s2, int p, UINT32 h32)
+{
+  UINT64 h = hjoin_mix64 (h32 ^ HJOIN_S2_BLOOM_SEED);
+  UINT64 *pw = s2->words + (size_t) p * (size_t) s2->words_per_part;
+  UINT64 idx = (h >> 6) & s2->word_mask;
+  UINT64 mask = (1ULL << (h & 63)) | (1ULL << ((h >> 26) & 63));
+  pw[idx] |= mask;
+}
+
+static inline bool
+hjoin_s2_bloom_test (const HJOIN_S2_BLOOM * s2, int p, UINT32 h32)
+{
+  UINT64 h = hjoin_mix64 (h32 ^ HJOIN_S2_BLOOM_SEED);
+  const UINT64 *pw = s2->words + (size_t) p * (size_t) s2->words_per_part;
+  UINT64 idx = (h >> 6) & s2->word_mask;
+  UINT64 mask = (1ULL << (h & 63)) | (1ULL << ((h >> 26) & 63));
+  return (pw[idx] & mask) == mask;
+}
+
+typedef struct hjoin_exch_batch HJOIN_EXCH_BATCH;
+struct hjoin_exch_batch
+{
+  HJOIN_EXCH_BATCH *next;
+  UINT32 used;
+  UINT32 cap;
+  UINT32 rows;
+  UINT32 pad;
+};
+
+static inline char *
+hjoin_exch_batch_data (HJOIN_EXCH_BATCH * b)
+{
+  return (char *) (b + 1);
+}
+
+/* *INDENT-OFF* */
+struct alignas (64) hjoin_build_lane
+{
+  int lane_id = 0;
+  bool in_retain = true;
+
+  HJOIN_ARENA_CHUNK *retain_chunks = NULL;
+  size_t next_retain_cap = HJOIN_SMALL_CHUNK_BYTES;
+  size_t retain_bytes = 0;
+  UINT64 retain_rows = 0;
+  HJOIN_HT *dedup_ht = NULL;
+
+  HJOIN_SPILL_STORE store;
+  bool store_inited = false;
+  UINT64 lane_mem_limit = 0;
+  UINT64 total_rows = 0;
+
+  std::mutex inbox_mu;
+  HJOIN_EXCH_BATCH *inbox_head = NULL;
+  HJOIN_EXCH_BATCH *inbox_tail = NULL;
+  std::mutex owner_mu;
+
+  hjoin_build_lane ()
+  {
+    memset (&store, 0, sizeof (store));
+  }
+};
+
+struct alignas (64) hjoin_probe_exch_lane
+{
+  int lane_id = 0;
+  size_t max_slots = 0;
+  HJOIN_SPILL_STORE store;
+  bool store_inited = false;
+  std::mutex inbox_mu;
+  HJOIN_EXCH_BATCH *inbox_head = NULL;
+  HJOIN_EXCH_BATCH *inbox_tail = NULL;
+  std::mutex owner_mu;
+
+  hjoin_probe_exch_lane ()
+  {
+    memset (&store, 0, sizeof (store));
+  }
+};
+
+struct hjoin_probe_exch
+{
+  int num_lanes = 0;
+  unsigned int lane_bits = 0;
+  int num_parts = 0;
+  int bps = 1;
+  QUERY_ID query_id = NULL_QUERY_ID;
+  hjoin_probe_exch_lane *lanes = NULL;
+  std::atomic<int> next_worker_id{ 0 };
+  std::atomic<int> error_code{ NO_ERROR };
+#if defined (SERVER_MODE)
+  parallel_query::err_messages_with_lock err_msgs;
+#endif
+};
+/* *INDENT-ON* */
 
 typedef struct hjoin_build_state HJOIN_BUILD_STATE;
 struct hjoin_build_state
 {
   QUERY_ID query_id;
   UINT64 mem_limit;
+  UINT64 est_build_bytes;
+  UINT64 est_build_keys;
   int key_cnt;
   int col_cnt;
   JOIN_TYPE join_type;
   bool has_during_join_pred;
   bool dedup_keys;
+  bool has_nested_probe;
   const HJOIN_KEY_DOMAIN *key_domains;
 
   QFILE_TUPLE_VALUE_TYPE_LIST type_list;
   HJOIN_HT *ht0;
 
   int num_parts;
-  int resident_parts;		/* partitions [0 .. resident_parts - 1] stay in ht0; [resident_parts .. num_parts - 1] spill */
+  int bps;
+  size_t max_slots;
+  int num_lanes;
+  unsigned int lane_bits;
   bool spilled;
   bool part0_evicted;
-  QFILE_LIST_ID *build_spill[HJOIN_MAX_NUM_PARTS];
-  bool spill_closed[HJOIN_MAX_NUM_PARTS];
-/* *INDENT-OFF* */
-  std::vector<QFILE_LIST_ID *> extra_build_spill[HJOIN_MAX_NUM_PARTS];
-/* *INDENT-ON* */
+  UINT8 *is_resident;		/* [(num_parts + 7) / 8] bitmap of partitions kept in ht0 */
+  hjoin_build_lane *lanes;	/* [num_lanes] */
 
   bool want_rtf;
   bool rtf_live_during_spill;
@@ -202,23 +547,28 @@ struct hjoin_build_state
   HJOIN_RUNTIME_FILTER *rtf;
   UINT64 px_rtf_word_mask;
 
-  /* Parallel Wave B1/B2 coordination (px_resident_parts is monotonically non-increasing: num_parts -> ... -> 0) */
 /* *INDENT-OFF* */
-  std::atomic<int> px_resident_parts{ HJOIN_DEFAULT_NUM_PARTS };
-  std::atomic<UINT64> px_resident_bytes{ 0 };
-  std::atomic<UINT64> px_part_bytes[HJOIN_MAX_NUM_PARTS];
+  std::mutex px_init_mu;
+  std::atomic<bool> any_spilled{ false };
+  std::atomic<int> px_next_worker_id{ 0 };
+  std::atomic<int> px_lane_err{ NO_ERROR };
+  std::mutex s2_init_mu;
 /* *INDENT-ON* */
+  HJOIN_S2_BLOOM *s2_bloom;
+  bool s2_tried;
+  bool px_lanes_inited;
+  bool ht0_built;
   bool px_finalized;
   UINT32 px_num_threads;
 
   UINT64 total_rows;
   UINT64 null_key_rows;
   UINT64 spilled_rows;
+  UINT32 spilled_parts;
 
   char *tpl_buf;
   size_t tpl_cap;
   DB_VALUE *key_conv_buf;
-  DB_VALUE *cmp_key_buf;
 
   TSC_TICKS start_tick;
   UINT64 start_fetches;
@@ -226,6 +576,26 @@ struct hjoin_build_state
   bool on_trace;
   bool finalized;
 };
+
+static inline bool
+hjoin_part_is_resident (const HJOIN_BUILD_STATE * bs, int p)
+{
+  if (!bs->spilled)
+    {
+      return true;
+    }
+  if (bs->is_resident == NULL)
+    {
+      return false;
+    }
+  return (bs->is_resident[p >> 3] & (UINT8) (1U << (p & 7))) != 0;
+}
+
+static inline void
+hjoin_part_set_resident (HJOIN_BUILD_STATE * bs, int p)
+{
+  bs->is_resident[p >> 3] |= (UINT8) (1U << (p & 7));
+}
 
 /*
  * Snapshot of upstream val_list / fptr_list slots [root_xasl .. stop_xasl) packed as MinimalTuple.
@@ -284,7 +654,7 @@ struct hjoin_probe_state
   JOIN_TYPE join_type;
 
   HJOIN_PROBE_PHASE state;
-  HJOIN_ENTRY *curr_entry;
+  HJOIN_HT_ITER curr_iter;
   UINT32 curr_hash32;
   bool matched;
 
@@ -292,10 +662,20 @@ struct hjoin_probe_state
   DB_VALUE *build_key_vals;
 
   HJOIN_UPSTREAM_TUPLE upstream;
-  QFILE_LIST_ID *probe_spill[HJOIN_MAX_NUM_PARTS];
-  bool probe_spill_closed[HJOIN_MAX_NUM_PARTS];
+  HJOIN_SPILL_STORE probe_store;
+  bool probe_store_inited;
+  hjoin_probe_exch *probe_exch;	/* leader-owned co-operative probe exchange */
+  hjoin_probe_exch *worker_exch;	/* borrowed pointer on probe workers */
+  int worker_lane;
+  HJOIN_EXCH_BATCH **worker_scatter;	/* [worker_exch->num_lanes] */
+  bool p2_started;
+  bool reversed;
+
+  bool s2_active;
+  UINT64 s2_probed;
+  UINT64 s2_dropped;
+
 /* *INDENT-OFF* */
-  std::vector<QFILE_LIST_ID *> extra_probe_spill[HJOIN_MAX_NUM_PARTS];
   std::mutex spill_merge_mutex;
   int spill_merge_err = NO_ERROR;
 /* *INDENT-ON* */
@@ -472,10 +852,33 @@ hjoin_free_chunks (HJOIN_ARENA_CHUNK * head)
     }
 }
 
-static char *
-hjoin_arena_alloc (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t bytes)
+static void
+hjoin_free_slots (HJOIN_SLOT * head)
 {
-  size_t aligned = DB_ALIGN (bytes, 8);
+  while (head != NULL)
+    {
+      HJOIN_SLOT *next = head->next;
+      free (head);
+      head = next;
+    }
+}
+
+static void
+hjoin_free_batches (HJOIN_EXCH_BATCH * head)
+{
+  while (head != NULL)
+    {
+      HJOIN_EXCH_BATCH *next = head->next;
+      free (head);
+      head = next;
+    }
+}
+
+static char *
+hjoin_arena_alloc_align (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t bytes,
+			 size_t align)
+{
+  size_t aligned = DB_ALIGN (bytes, align);
   HJOIN_ARENA_CHUNK *c = *head;
 
   if (c == NULL || c->cap - c->used < aligned)
@@ -514,6 +917,19 @@ hjoin_arena_alloc (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * reside
   return ptr;
 }
 
+static inline char *
+hjoin_arena_alloc (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t bytes)
+{
+  return hjoin_arena_alloc_align (head, next_cap, resident_bytes, bytes, 8);
+}
+
+static inline char *
+hjoin_arena_alloc_rec (HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes, size_t rec_len)
+{
+  assert ((rec_len & 3) == 0);
+  return hjoin_arena_alloc_align (head, next_cap, resident_bytes, rec_len, 4);
+}
+
 static inline size_t
 hjoin_max_buckets_for_limit (UINT64 mem_limit)
 {
@@ -521,7 +937,7 @@ hjoin_max_buckets_for_limit (UINT64 mem_limit)
     {
       return 0;
     }
-  size_t max_nb = (size_t) (mem_limit / (8ULL * sizeof (HJOIN_ENTRY *)));
+  size_t max_nb = (size_t) (mem_limit / (8ULL * sizeof (uintptr_t)));
   size_t pow2 = (size_t) HJOIN_MIN_BUCKETS;
   while (pow2 * 2 <= max_nb && pow2 < (1ULL << 26))
     {
@@ -531,9 +947,10 @@ hjoin_max_buckets_for_limit (UINT64 mem_limit)
 }
 
 static HJOIN_HT *
-hjoin_ht_create (size_t initial_buckets)
+hjoin_ht_create_sliced (size_t initial_buckets, unsigned int lane_bits)
 {
-  size_t nb = hjoin_next_pow2 (MAX (initial_buckets, (size_t) HJOIN_MIN_BUCKETS));
+  size_t min_b = MAX ((size_t) HJOIN_MIN_BUCKETS, ((size_t) 1 << lane_bits) * 8ULL);
+  size_t nb = hjoin_next_pow2 (MAX (initial_buckets, min_b));
   HJOIN_HT *ht = (HJOIN_HT *) calloc (1, sizeof (HJOIN_HT));
   if (ht == NULL)
     {
@@ -541,19 +958,30 @@ hjoin_ht_create (size_t initial_buckets)
       return NULL;
     }
 
-  ht->buckets = (HJOIN_ENTRY **) calloc (nb, sizeof (HJOIN_ENTRY *));
+  ht->buckets = (uintptr_t *) calloc (nb, sizeof (uintptr_t));
   if (ht->buckets == NULL)
     {
       free (ht);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nb * sizeof (HJOIN_ENTRY *));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nb * sizeof (uintptr_t));
       return NULL;
     }
   ht->n_buckets = nb;
   ht->max_buckets = 0;
   ht->bucket_bits = hjoin_log2_pow2 (nb);
+  ht->lane_bits = lane_bits;
+  ht->low_bits = ht->bucket_bits - lane_bits;
+  ht->lane_mask = (lane_bits > 0) ? (((UINT64) 1 << lane_bits) - 1) : 0;
+  ht->low_mask = ((UINT64) 1 << ht->low_bits) - 1;
   ht->next_tuple_chunk_cap = HJOIN_SMALL_CHUNK_BYTES;
-  ht->resident_bytes = sizeof (HJOIN_HT) + nb * sizeof (HJOIN_ENTRY *);
+  ht->next_coll_chunk_cap = HJOIN_SMALL_CHUNK_BYTES;
+  ht->resident_bytes = sizeof (HJOIN_HT) + nb * sizeof (uintptr_t);
   return ht;
+}
+
+static inline HJOIN_HT *
+hjoin_ht_create (size_t initial_buckets)
+{
+  return hjoin_ht_create_sliced (initial_buckets, 0);
 }
 
 static void
@@ -564,48 +992,151 @@ hjoin_ht_destroy (HJOIN_HT * ht)
       return;
     }
   hjoin_free_chunks (ht->tuple_chunks);
+  hjoin_free_chunks (ht->coll_chunks);
   hjoin_free_chunks (ht->adopted_chunks);
+  hjoin_free_slots (ht->adopted_slots);
   free (ht->buckets);
   free (ht);
+}
+
+static inline int
+hjoin_ht_insert_rec_arena (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, HJOIN_ARENA_CHUNK ** coll_head,
+			   size_t * coll_next_cap, size_t * bytes_acc)
+{
+  assert (((uintptr_t) rec & (uintptr_t) 1) == 0);
+  size_t b = hjoin_ht_bucket_idx (ht, h64);
+  uintptr_t cur = ht->buckets[b];
+
+  if (cur == 0)
+    {
+      ht->buckets[b] = (uintptr_t) rec;
+      return NO_ERROR;
+    }
+  if ((cur & (uintptr_t) 1) == 0)
+    {
+      HJOIN_COLL_NODE *pair =
+	(HJOIN_COLL_NODE *) hjoin_arena_alloc (coll_head, coll_next_cap, bytes_acc, 2 * sizeof (HJOIN_COLL_NODE));
+      if (pair == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      pair[0].rec = (HJOIN_REC_HDR *) cur;
+      pair[0].next = NULL;
+      pair[1].rec = rec;
+      pair[1].next = &pair[0];
+      ht->buckets[b] = (uintptr_t) (&pair[1]) | (uintptr_t) 1;
+      return NO_ERROR;
+    }
+
+  HJOIN_COLL_NODE *node =
+    (HJOIN_COLL_NODE *) hjoin_arena_alloc (coll_head, coll_next_cap, bytes_acc, sizeof (HJOIN_COLL_NODE));
+  if (node == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  node->rec = rec;
+  node->next = (HJOIN_COLL_NODE *) (cur & ~(uintptr_t) 1);
+  ht->buckets[b] = (uintptr_t) node | (uintptr_t) 1;
+  return NO_ERROR;
 }
 
 static int
 hjoin_ht_rehash (HJOIN_HT * ht)
 {
+  assert (ht->lane_bits == 0);
   size_t new_nb = ht->n_buckets * 2;
   unsigned int new_bits = ht->bucket_bits + 1;
-  HJOIN_ENTRY **new_buckets = (HJOIN_ENTRY **) calloc (new_nb, sizeof (HJOIN_ENTRY *));
+  uintptr_t *new_buckets = (uintptr_t *) calloc (new_nb, sizeof (uintptr_t));
   if (new_buckets == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_nb * sizeof (HJOIN_ENTRY *));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_nb * sizeof (uintptr_t));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+  HJOIN_ARENA_CHUNK *new_coll = NULL;
+  size_t new_coll_cap = HJOIN_SMALL_CHUNK_BYTES;
+  size_t new_coll_bytes = 0;
+  UINT64 new_low_mask = ((UINT64) 1 << new_bits) - 1;
+
   for (size_t i = 0; i < ht->n_buckets; i++)
     {
-      HJOIN_ENTRY *e = ht->buckets[i];
-      while (e != NULL)
+      HJOIN_HT_ITER it;
+      it.state = ht->buckets[i];
+      HJOIN_REC_HDR *rec;
+      while ((rec = hjoin_ht_iter_next (&it)) != NULL)
 	{
-	  HJOIN_ENTRY *nxt = e->next;
-	  size_t b = hjoin_bucket_idx (hjoin_mix64 (e->hash32), new_bits);
-	  e->next = new_buckets[b];
-	  new_buckets[b] = e;
-	  e = nxt;
+	  size_t b = (size_t) (hjoin_mix64 (rec->hash32) & new_low_mask);
+	  uintptr_t cur = new_buckets[b];
+	  if (cur == 0)
+	    {
+	      new_buckets[b] = (uintptr_t) rec;
+	    }
+	  else if ((cur & (uintptr_t) 1) == 0)
+	    {
+	      HJOIN_COLL_NODE *pair =
+		(HJOIN_COLL_NODE *) hjoin_arena_alloc (&new_coll, &new_coll_cap, &new_coll_bytes,
+						       2 * sizeof (HJOIN_COLL_NODE));
+	      if (pair == NULL)
+		{
+		  hjoin_free_chunks (new_coll);
+		  free (new_buckets);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      pair[0].rec = (HJOIN_REC_HDR *) cur;
+	      pair[0].next = NULL;
+	      pair[1].rec = rec;
+	      pair[1].next = &pair[0];
+	      new_buckets[b] = (uintptr_t) (&pair[1]) | (uintptr_t) 1;
+	    }
+	  else
+	    {
+	      HJOIN_COLL_NODE *node =
+		(HJOIN_COLL_NODE *) hjoin_arena_alloc (&new_coll, &new_coll_cap, &new_coll_bytes,
+						       sizeof (HJOIN_COLL_NODE));
+	      if (node == NULL)
+		{
+		  hjoin_free_chunks (new_coll);
+		  free (new_buckets);
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      node->rec = rec;
+	      node->next = (HJOIN_COLL_NODE *) (cur & ~(uintptr_t) 1);
+	      new_buckets[b] = (uintptr_t) node | (uintptr_t) 1;
+	    }
 	}
     }
 
-  ht->resident_bytes += (new_nb - ht->n_buckets) * sizeof (HJOIN_ENTRY *);
+  /* Subtract old coll chunks estimate by recomputing bucket+coll contribution cleanly. */
+  size_t old_coll_bytes = 0;
+  for (HJOIN_ARENA_CHUNK * c = ht->coll_chunks; c != NULL; c = c->next)
+    {
+      old_coll_bytes += sizeof (HJOIN_ARENA_CHUNK) + c->used;
+    }
+  size_t old_b_bytes = ht->n_buckets * sizeof (uintptr_t);
+  size_t new_b_bytes = new_nb * sizeof (uintptr_t);
+  if (ht->resident_bytes >= old_b_bytes + old_coll_bytes)
+    {
+      ht->resident_bytes -= (old_b_bytes + old_coll_bytes);
+    }
+  ht->resident_bytes += new_b_bytes + new_coll_bytes;
+
+  hjoin_free_chunks (ht->coll_chunks);
   free (ht->buckets);
   ht->buckets = new_buckets;
+  ht->coll_chunks = new_coll;
+  ht->next_coll_chunk_cap = new_coll_cap;
   ht->n_buckets = new_nb;
   ht->bucket_bits = new_bits;
+  ht->low_bits = new_bits;
+  ht->low_mask = new_low_mask;
   return NO_ERROR;
 }
 
 static int
-hjoin_ht_insert_tuple (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char *tpl_bytes, UINT32 tpl_size)
+hjoin_ht_insert_rec (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, bool allow_rehash)
 {
-  if (ht->n_entries >= ht->n_buckets && (ht->max_buckets == 0 || ht->n_buckets < ht->max_buckets))
+  if (allow_rehash && ht->lane_bits == 0 && ht->n_entries >= ht->n_buckets
+      && (ht->max_buckets == 0 || ht->n_buckets < ht->max_buckets))
     {
       int err = hjoin_ht_rehash (ht);
       if (err != NO_ERROR)
@@ -614,26 +1145,874 @@ hjoin_ht_insert_tuple (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char *tpl
 	}
     }
 
-  HJOIN_ENTRY *entry =
-    (HJOIN_ENTRY *) hjoin_arena_alloc (&ht->tuple_chunks, &ht->next_tuple_chunk_cap, &ht->resident_bytes,
-				       sizeof (HJOIN_ENTRY) + (size_t) tpl_size);
-  if (entry == NULL)
+  int err = hjoin_ht_insert_rec_arena (ht, rec, h64, &ht->coll_chunks, &ht->next_coll_chunk_cap, &ht->resident_bytes);
+  if (err == NO_ERROR)
+    {
+      ht->n_entries++;
+    }
+  return err;
+}
+
+static int
+hjoin_ht_insert_tuple_copy (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char *tpl_bytes, UINT32 tpl_size,
+			    bool allow_rehash)
+{
+  size_t rec_len = hjoin_rec_total_bytes (tpl_size);
+  HJOIN_REC_HDR *rec =
+    (HJOIN_REC_HDR *) hjoin_arena_alloc_rec (&ht->tuple_chunks, &ht->next_tuple_chunk_cap, &ht->resident_bytes,
+					     rec_len);
+  if (rec == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-
-  entry->hash32 = hash32;
-  entry->tuple_size = tpl_size;
+  rec->hash32 = hash32;
   if (tpl_size > 0)
     {
-      memcpy (hjoin_entry_tuple (entry), tpl_bytes, tpl_size);
+      memcpy (hjoin_rec_tuple (rec), tpl_bytes, tpl_size);
+    }
+  return hjoin_ht_insert_rec (ht, rec, h64, allow_rehash);
+}
+
+/*
+ * ============================================================================
+ * Stage 2 Per-Partition Blocked Bloom Filter & Dynamic (Fanout, BPS) Sizing
+ * ============================================================================
+ */
+
+static HJOIN_S2_BLOOM *
+hjoin_s2_bloom_create (int num_parts, UINT64 mem_limit)
+{
+  if (num_parts <= 0 || mem_limit == 0)
+    {
+      return NULL;
+    }
+  UINT64 budget = mem_limit / 20ULL;
+  UINT64 min_total = (UINT64) num_parts * (UINT64) HJOIN_S2_BLOOM_MIN_WORDS * sizeof (UINT64);
+  if (budget < min_total)
+    {
+      return NULL;
+    }
+  size_t raw_wpp = (size_t) (budget / ((UINT64) num_parts * sizeof (UINT64)));
+  size_t wpp = hjoin_prev_pow2 (raw_wpp);
+  if (wpp < HJOIN_S2_BLOOM_MIN_WORDS)
+    {
+      wpp = HJOIN_S2_BLOOM_MIN_WORDS;
+    }
+  size_t total_words = (size_t) num_parts * wpp;
+  size_t total_bytes = total_words * sizeof (UINT64);
+
+  HJOIN_S2_BLOOM *s2 = (HJOIN_S2_BLOOM *) calloc (1, sizeof (HJOIN_S2_BLOOM));
+  if (s2 == NULL)
+    {
+      return NULL;
+    }
+  s2->words = (UINT64 *) calloc (total_words, sizeof (UINT64));
+  if (s2->words == NULL)
+    {
+      free (s2);
+      return NULL;
+    }
+  s2->words_per_part = (UINT32) wpp;
+  s2->word_mask = (UINT64) (wpp - 1);
+  s2->num_parts = (UINT32) num_parts;
+  s2->total_bytes = total_bytes;
+  return s2;
+}
+
+static void
+hjoin_s2_bloom_destroy (HJOIN_S2_BLOOM * s2)
+{
+  if (s2 == NULL)
+    {
+      return;
+    }
+  free (s2->words);
+  free (s2);
+}
+
+/*
+ * Compute dynamic (fanout, bps, max_slots) from workarea budget M and estimated build input bytes.
+ * Selects the largest bps in {4, 2, 1} satisfying mSlots > 1.5 * F, F >= 8, and est_build_bytes / F < usable.
+ */
+static void
+hjoin_compute_fanout_and_bps (UINT64 mem_limit, UINT64 est_build_bytes, int min_lanes, int *out_parts, int *out_bps,
+			      size_t * out_max_slots)
+{
+  if (mem_limit == 0)
+    {
+      int p = MAX (HJOIN_DEFAULT_NUM_PARTS, (int) hjoin_next_pow2 ((size_t) MAX (min_lanes, 1)));
+      *out_parts = MIN (p, HJOIN_MAX_NUM_PARTS);
+      *out_bps = 4;
+      *out_max_slots = 0;
+      return;
     }
 
-  size_t b = hjoin_bucket_idx (h64, ht->bucket_bits);
-  entry->next = ht->buckets[b];
-  ht->buckets[b] = entry;
-  ht->n_entries++;
+  UINT64 overhead = MIN (mem_limit / 8ULL, (mem_limit / 20ULL) + 32768ULL);
+  UINT64 usable = (mem_limit > overhead) ? (mem_limit - overhead) : mem_limit;
+  const int bps_candidates[3] = { 4, 2, 1 };
+
+  for (int ci = 0; ci < 3; ci++)
+    {
+      int bps = bps_candidates[ci];
+      UINT64 slot_bytes = (UINT64) bps * (UINT64) DB_PAGESIZE;
+      UINT64 m_slots = usable / slot_bytes;
+      /* Largest power-of-2 F with m_slots > 1.5 * F (i.e. 2 * m_slots > 3 * F). */
+      UINT64 f_max = 0;
+      if (m_slots >= 4)
+	{
+	  UINT64 raw_f = (m_slots * 2ULL - 1ULL) / 3ULL;
+	  f_max = (UINT64) hjoin_prev_pow2 ((size_t) raw_f);
+	  if (f_max > (UINT64) HJOIN_MAX_NUM_PARTS)
+	    {
+	      f_max = (UINT64) HJOIN_MAX_NUM_PARTS;
+	    }
+	}
+
+      bool viable = false;
+      if (f_max >= 8)
+	{
+	  if (est_build_bytes == 0)
+	    {
+	      viable = (f_max >= (UINT64) HJOIN_UNKNOWN_MAX_PARTS || bps == 1);
+	    }
+	  else
+	    {
+	      viable = (est_build_bytes <= usable * f_max);
+	    }
+	}
+
+      if (viable || bps == 1)
+	{
+	  if (f_max < (UINT64) HJOIN_MIN_NUM_PARTS)
+	    {
+	      *out_parts = HJOIN_MIN_NUM_PARTS;
+	      *out_bps = 1;
+	      *out_max_slots = (size_t) MAX (m_slots, (UINT64) HJOIN_MIN_NUM_PARTS);
+	      return;
+	    }
+
+	  UINT64 f;
+	  if (est_build_bytes == 0)
+	    {
+	      f = MIN (f_max, (UINT64) HJOIN_UNKNOWN_MAX_PARTS);
+	      if (f < (UINT64) HJOIN_MIN_NUM_PARTS)
+		{
+		  f = (UINT64) HJOIN_MIN_NUM_PARTS;
+		}
+	    }
+	  else
+	    {
+	      UINT64 i_slots = (est_build_bytes + slot_bytes - 1ULL) / slot_bytes;
+	      f = MIN ((UINT64) HJOIN_DEFAULT_NUM_PARTS, f_max);
+	      if (f < (UINT64) HJOIN_MIN_NUM_PARTS)
+		{
+		  f = (UINT64) HJOIN_MIN_NUM_PARTS;
+		}
+	      while (f < f_max && (f * f < f + i_slots || est_build_bytes > usable * f))
+		{
+		  f <<= 1;
+		}
+	    }
+
+	  *out_parts = (int) f;
+	  *out_bps = bps;
+	  *out_max_slots = (size_t) MAX (m_slots, (UINT64) f + 2ULL);
+	  return;
+	}
+    }
+
+  *out_parts = HJOIN_MIN_NUM_PARTS;
+  *out_bps = 1;
+  *out_max_slots = (size_t) HJOIN_MIN_NUM_PARTS;
+}
+
+/*
+ * ============================================================================
+ * Single Temp-VFID Spill Store & Private Slot Pool (0 pinned pgbuf pages)
+ * ============================================================================
+ */
+
+static int
+hjoin_spill_store_init (HJOIN_SPILL_STORE * st, QUERY_ID query_id, int num_parts, int bps, size_t max_slots)
+{
+  memset (st, 0, sizeof (*st));
+  st->query_id = query_id;
+  st->num_parts = num_parts;
+  st->bps = bps;
+  st->max_slots = max_slots;
+  st->parts = (HJOIN_PART *) calloc ((size_t) num_parts, sizeof (HJOIN_PART));
+  if (st->parts == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) num_parts * sizeof (HJOIN_PART));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  for (int i = 0; i < num_parts; i++)
+    {
+      VPID_SET_NULL (&st->parts[i].first_vpid);
+    }
   return NO_ERROR;
+}
+
+static int
+hjoin_spill_store_ensure_tfile (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
+{
+  if (st->tfile != NULL)
+    {
+      return NO_ERROR;
+    }
+  st->tfile = qmgr_create_new_temp_file (thread_p, st->query_id, TEMP_FILE_MEMBUF_NONE);
+  if (st->tfile == NULL)
+    {
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+static inline void
+hjoin_slot_reset (HJOIN_SLOT * slot, int bps)
+{
+  slot->next = NULL;
+  slot->cur_page = 0;
+  slot->bps = (UINT16) bps;
+  slot->page_used[0] = 0;
+  slot->page_used[1] = 0;
+  slot->page_used[2] = 0;
+  slot->page_used[3] = 0;
+  slot->page_tuples[0] = 0;
+  slot->page_tuples[1] = 0;
+  slot->page_tuples[2] = 0;
+  slot->page_tuples[3] = 0;
+}
+
+static HJOIN_SLOT *
+hjoin_spill_store_alloc_slot (HJOIN_SPILL_STORE * st)
+{
+  if (st->free_slots != NULL)
+    {
+      HJOIN_SLOT *s = st->free_slots;
+      st->free_slots = s->next;
+      hjoin_slot_reset (s, st->bps);
+      return s;
+    }
+  size_t sz = hjoin_slot_alloc_bytes (st->bps);
+  HJOIN_SLOT *s = (HJOIN_SLOT *) malloc (sz);
+  if (s == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sz);
+      return NULL;
+    }
+  hjoin_slot_reset (s, st->bps);
+  st->alloc_slots++;
+  return s;
+}
+
+static int
+hjoin_spill_store_flush_slot (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, HJOIN_PART * part, HJOIN_SLOT * slot,
+			      bool return_to_pool)
+{
+  UINT64 flushed_bytes = 0;
+  UINT64 flushed_tuples = 0;
+  int err = NO_ERROR;
+
+  for (int i = 0; i <= (int) slot->cur_page; i++)
+    {
+      flushed_bytes += slot->page_used[i];
+      flushed_tuples += slot->page_tuples[i];
+    }
+
+  if (flushed_tuples > 0)
+    {
+      err = hjoin_spill_store_ensure_tfile (thread_p, st);
+      if (err == NO_ERROR)
+	{
+	  for (int i = 0; i <= (int) slot->cur_page; i++)
+	    {
+	      if (slot->page_used[i] == 0)
+		{
+		  continue;
+		}
+	      VPID vpid;
+	      PAGE_PTR pg = qmgr_get_new_page (thread_p, &vpid, st->tfile);
+	      if (pg == NULL)
+		{
+		  int er = er_errid ();
+		  err = (er != NO_ERROR) ? er : ER_FAILED;
+		  break;
+		}
+	      HJOIN_SPILL_PAGE_HDR *hdr = hjoin_spill_page_hdr (pg);
+	      hdr->next_vpid = part->first_vpid;
+	      VPID_SET_NULL (&hdr->ovf_vpid);
+	      hdr->used_bytes = slot->page_used[i];
+	      hdr->tuple_cnt = slot->page_tuples[i];
+	      hdr->total_rec_len = 0;
+	      hdr->flags = 0;
+	      memcpy (hjoin_spill_page_data (pg), hjoin_slot_page_data (slot, i), slot->page_used[i]);
+	      qmgr_set_dirty_page (thread_p, pg, FREE, NULL, st->tfile);
+
+	      part->first_vpid = vpid;
+	      part->disk_pages++;
+	      part->disk_bytes += slot->page_used[i];
+	      part->disk_tuples += slot->page_tuples[i];
+	    }
+	}
+      if (part->mem_bytes >= flushed_bytes)
+	{
+	  part->mem_bytes -= flushed_bytes;
+	}
+      else
+	{
+	  part->mem_bytes = 0;
+	}
+      if (part->mem_tuples >= flushed_tuples)
+	{
+	  part->mem_tuples -= flushed_tuples;
+	}
+      else
+	{
+	  part->mem_tuples = 0;
+	}
+      part->was_flushed = true;
+    }
+
+  HJOIN_SLOT *saved_next = return_to_pool ? NULL : slot->next;
+  hjoin_slot_reset (slot, st->bps);
+  if (return_to_pool)
+    {
+      slot->next = st->free_slots;
+      st->free_slots = slot;
+    }
+  else
+    {
+      slot->next = saved_next;
+    }
+  return err;
+}
+
+static int
+hjoin_spill_store_write_overflow (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, HJOIN_PART * part, UINT32 h32,
+				  const char *tpl, UINT32 tpl_size)
+{
+  int err = hjoin_spill_store_ensure_tfile (thread_p, st);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  size_t payload = hjoin_spill_page_payload ();
+  size_t total_len = hjoin_rec_total_bytes (tpl_size);
+  assert (total_len > payload);
+
+  VPID head_vpid;
+  PAGE_PTR head_pg = qmgr_get_new_page (thread_p, &head_vpid, st->tfile);
+  if (head_pg == NULL)
+    {
+      int er = er_errid ();
+      return (er != NO_ERROR) ? er : ER_FAILED;
+    }
+
+  char *head_dst = hjoin_spill_page_data (head_pg);
+  ((HJOIN_REC_HDR *) head_dst)->hash32 = h32;
+  size_t first_tpl_bytes = payload - sizeof (HJOIN_REC_HDR);
+  memcpy (head_dst + sizeof (HJOIN_REC_HDR), tpl, first_tpl_bytes);
+
+  HJOIN_SPILL_PAGE_HDR *head_hdr = hjoin_spill_page_hdr (head_pg);
+  head_hdr->next_vpid = part->first_vpid;
+  VPID_SET_NULL (&head_hdr->ovf_vpid);
+  head_hdr->used_bytes = (UINT32) payload;
+  head_hdr->tuple_cnt = 1;
+  head_hdr->total_rec_len = (UINT32) total_len;
+  head_hdr->flags = HJOIN_SPAGE_OVERFLOW_HEAD;
+
+  /* Link continuation pages while holding at most 2 pages fixed at once. */
+  size_t tpl_off = first_tpl_bytes;
+  PAGE_PTR prev_pg = head_pg;
+  bool prev_is_head = true;
+  UINT64 pages_written = 1;
+
+  while (tpl_off < (size_t) tpl_size)
+    {
+      VPID cont_vpid;
+      PAGE_PTR cont_pg = qmgr_get_new_page (thread_p, &cont_vpid, st->tfile);
+      if (cont_pg == NULL)
+	{
+	  int er = er_errid ();
+	  qmgr_set_dirty_page (thread_p, prev_pg, FREE, NULL, st->tfile);
+	  return (er != NO_ERROR) ? er : ER_FAILED;
+	}
+      pages_written++;
+
+      if (prev_is_head)
+	{
+	  hjoin_spill_page_hdr (prev_pg)->ovf_vpid = cont_vpid;
+	}
+      else
+	{
+	  hjoin_spill_page_hdr (prev_pg)->next_vpid = cont_vpid;
+	}
+      qmgr_set_dirty_page (thread_p, prev_pg, FREE, NULL, st->tfile);
+
+      size_t chunk = MIN ((size_t) tpl_size - tpl_off, payload);
+      HJOIN_SPILL_PAGE_HDR *chdr = hjoin_spill_page_hdr (cont_pg);
+      VPID_SET_NULL (&chdr->next_vpid);
+      VPID_SET_NULL (&chdr->ovf_vpid);
+      chdr->used_bytes = (UINT32) chunk;
+      chdr->tuple_cnt = 0;
+      chdr->total_rec_len = 0;
+      chdr->flags = 0;
+      memcpy (hjoin_spill_page_data (cont_pg), tpl + tpl_off, chunk);
+      tpl_off += chunk;
+
+      prev_pg = cont_pg;
+      prev_is_head = false;
+    }
+
+  qmgr_set_dirty_page (thread_p, prev_pg, FREE, NULL, st->tfile);
+
+  part->first_vpid = head_vpid;
+  part->disk_pages += pages_written;
+  part->disk_bytes += total_len;
+  part->disk_tuples++;
+  part->was_flushed = true;
+  return NO_ERROR;
+}
+
+static int
+hjoin_spill_store_flush_non_head_slots (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, HJOIN_PART * part)
+{
+  if (part->mem_slots == NULL || part->mem_slots->next == NULL)
+    {
+      return NO_ERROR;
+    }
+  HJOIN_SLOT *cur = part->mem_slots->next;
+  part->mem_slots->next = NULL;
+  part->mem_slot_cnt = 1;
+  int err = NO_ERROR;
+
+  while (cur != NULL)
+    {
+      HJOIN_SLOT *nxt = cur->next;
+      cur->next = NULL;
+      int ferr = hjoin_spill_store_flush_slot (thread_p, st, part, cur, true);
+      if (err == NO_ERROR && ferr != NO_ERROR)
+	{
+	  err = ferr;
+	}
+      cur = nxt;
+    }
+  return err;
+}
+
+static int
+hjoin_spill_store_flush_part (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, int local_p)
+{
+  HJOIN_PART *part = &st->parts[local_p];
+  HJOIN_SLOT *cur = part->mem_slots;
+  part->mem_slots = NULL;
+  part->mem_slot_cnt = 0;
+  int err = NO_ERROR;
+
+  while (cur != NULL)
+    {
+      HJOIN_SLOT *nxt = cur->next;
+      cur->next = NULL;
+      int ferr = hjoin_spill_store_flush_slot (thread_p, st, part, cur, true);
+      if (err == NO_ERROR && ferr != NO_ERROR)
+	{
+	  err = ferr;
+	}
+      cur = nxt;
+    }
+  return err;
+}
+
+static int
+hjoin_spill_store_evict_one (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, int skip_local_p)
+{
+  /* 1. Prefer an already-flushed partition holding extra full slots. */
+  for (int i = 0; i < st->num_parts; i++)
+    {
+      if (st->parts[i].was_flushed && st->parts[i].mem_slot_cnt > 1)
+	{
+	  return hjoin_spill_store_flush_non_head_slots (thread_p, st, &st->parts[i]);
+	}
+    }
+
+  /* 2. Evict full slots from the largest unflushed in-memory partition (on-demand flush). */
+  int best = -1;
+  UINT32 best_slots = 0;
+  UINT64 best_bytes = 0;
+  for (int i = 0; i < st->num_parts; i++)
+    {
+      if (i == skip_local_p || st->parts[i].was_flushed || st->parts[i].mem_slots == NULL)
+	{
+	  continue;
+	}
+      if (st->parts[i].mem_slot_cnt > best_slots
+	  || (st->parts[i].mem_slot_cnt == best_slots && st->parts[i].mem_bytes > best_bytes))
+	{
+	  best = i;
+	  best_slots = st->parts[i].mem_slot_cnt;
+	  best_bytes = st->parts[i].mem_bytes;
+	}
+    }
+  if (best < 0 && skip_local_p >= 0 && skip_local_p < st->num_parts && !st->parts[skip_local_p].was_flushed
+      && st->parts[skip_local_p].mem_slots != NULL)
+    {
+      best = skip_local_p;
+    }
+  if (best >= 0)
+    {
+      if (st->parts[best].mem_slot_cnt > 1)
+	{
+	  return hjoin_spill_store_flush_non_head_slots (thread_p, st, &st->parts[best]);
+	}
+      return hjoin_spill_store_flush_part (thread_p, st, best);
+    }
+
+  /* 3. Defensive fallback (tight M): flush the fullest partial slot of any partition. */
+  best = -1;
+  best_bytes = 0;
+  for (int i = 0; i < st->num_parts; i++)
+    {
+      if (st->parts[i].mem_slots != NULL && st->parts[i].mem_bytes >= best_bytes)
+	{
+	  best = i;
+	  best_bytes = st->parts[i].mem_bytes;
+	}
+    }
+  if (best >= 0)
+    {
+      return hjoin_spill_store_flush_part (thread_p, st, best);
+    }
+  return NO_ERROR;
+}
+
+static inline bool
+hjoin_slot_try_append (HJOIN_SLOT * slot, UINT32 h32, const char *tpl, UINT32 tpl_size, size_t rec_len, size_t payload)
+{
+  if ((size_t) slot->page_used[slot->cur_page] + rec_len > payload)
+    {
+      if ((int) slot->cur_page + 1 >= (int) slot->bps)
+	{
+	  return false;
+	}
+      slot->cur_page++;
+    }
+  char *dst = hjoin_slot_page_data (slot, (int) slot->cur_page) + slot->page_used[slot->cur_page];
+  ((HJOIN_REC_HDR *) dst)->hash32 = h32;
+  if (tpl_size > 0)
+    {
+      memcpy (dst + sizeof (HJOIN_REC_HDR), tpl, tpl_size);
+    }
+  slot->page_used[slot->cur_page] += (UINT32) rec_len;
+  slot->page_tuples[slot->cur_page]++;
+  return true;
+}
+
+static int
+hjoin_spill_store_insert (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st, int local_p, UINT32 h32, const char *tpl,
+			  UINT32 tpl_size)
+{
+  assert (local_p >= 0 && local_p < st->num_parts);
+  HJOIN_PART *part = &st->parts[local_p];
+  size_t payload = hjoin_spill_page_payload ();
+  size_t rec_len = hjoin_rec_total_bytes (tpl_size);
+
+  if (unlikely (rec_len > payload))
+    {
+      return hjoin_spill_store_write_overflow (thread_p, st, part, h32, tpl, tpl_size);
+    }
+
+  HJOIN_SLOT *head = part->mem_slots;
+  if (head != NULL)
+    {
+      if (hjoin_slot_try_append (head, h32, tpl, tpl_size, rec_len, payload))
+	{
+	  part->mem_bytes += rec_len;
+	  part->mem_tuples++;
+	  return NO_ERROR;
+	}
+      /* Head slot is full: flush in place and reuse it for spilled or streaming-output stores. */
+      if (part->was_flushed || st->stream_flush)
+	{
+	  int err = hjoin_spill_store_flush_slot (thread_p, st, part, head, false);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	  bool ok = hjoin_slot_try_append (head, h32, tpl, tpl_size, rec_len, payload);
+	  assert (ok);
+	  (void) ok;
+	  part->mem_bytes += rec_len;
+	  part->mem_tuples++;
+	  return NO_ERROR;
+	}
+    }
+
+  if (st->free_slots == NULL && st->max_slots > 0 && st->alloc_slots >= st->max_slots)
+    {
+      int err = hjoin_spill_store_evict_one (thread_p, st, local_p);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      /* If eviction marked this partition flushed while leaving its full head slot in place, flush head in place. */
+      if (part->was_flushed && part->mem_slots != NULL)
+	{
+	  HJOIN_SLOT *cur_head = part->mem_slots;
+	  if (!hjoin_slot_try_append (cur_head, h32, tpl, tpl_size, rec_len, payload))
+	    {
+	      err = hjoin_spill_store_flush_slot (thread_p, st, part, cur_head, false);
+	      if (err != NO_ERROR)
+		{
+		  return err;
+		}
+	      bool ok = hjoin_slot_try_append (cur_head, h32, tpl, tpl_size, rec_len, payload);
+	      assert (ok);
+	      (void) ok;
+	    }
+	  part->mem_bytes += rec_len;
+	  part->mem_tuples++;
+	  return NO_ERROR;
+	}
+    }
+
+  HJOIN_SLOT *slot = hjoin_spill_store_alloc_slot (st);
+  if (slot == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  slot->next = part->mem_slots;
+  part->mem_slots = slot;
+  part->mem_slot_cnt++;
+
+  bool ok = hjoin_slot_try_append (slot, h32, tpl, tpl_size, rec_len, payload);
+  assert (ok);
+  (void) ok;
+  part->mem_bytes += rec_len;
+  part->mem_tuples++;
+  return NO_ERROR;
+}
+
+static int
+hjoin_spill_store_flush_all (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
+{
+  int err = NO_ERROR;
+  if (st->parts == NULL)
+    {
+      return NO_ERROR;
+    }
+  for (int i = 0; i < st->num_parts && err == NO_ERROR; i++)
+    {
+      if (st->parts[i].mem_slots != NULL)
+	{
+	  err = hjoin_spill_store_flush_part (thread_p, st, i);
+	}
+    }
+  return err;
+}
+
+static void
+hjoin_spill_store_free_pool_unused (HJOIN_SPILL_STORE * st)
+{
+  while (st->free_slots != NULL)
+    {
+      HJOIN_SLOT *nxt = st->free_slots->next;
+      free (st->free_slots);
+      st->free_slots = nxt;
+      if (st->alloc_slots > 0)
+	{
+	  st->alloc_slots--;
+	}
+    }
+}
+
+static void
+hjoin_spill_store_destroy (THREAD_ENTRY * thread_p, HJOIN_SPILL_STORE * st)
+{
+  if (st == NULL)
+    {
+      return;
+    }
+  if (st->parts != NULL)
+    {
+      for (int i = 0; i < st->num_parts; i++)
+	{
+	  hjoin_free_slots (st->parts[i].mem_slots);
+	  st->parts[i].mem_slots = NULL;
+	}
+      free_and_init (st->parts);
+    }
+  hjoin_free_slots (st->free_slots);
+  st->free_slots = NULL;
+  st->alloc_slots = 0;
+  if (st->tfile != NULL)
+    {
+      (void) qmgr_free_list_temp_file (thread_p, st->query_id, st->tfile);
+      st->tfile = NULL;
+    }
+  st->num_parts = 0;
+}
+
+static int
+hjoin_part_data_add_part (hjoin_part_data * dst, QMGR_TEMP_FILE * tfile, const HJOIN_PART * part)
+{
+  if (part == NULL || part->disk_tuples == 0 || VPID_ISNULL (&part->first_vpid) || tfile == NULL)
+    {
+      return NO_ERROR;
+    }
+  HJOIN_PART_SEG seg;
+  seg.tfile = tfile;
+  seg.first_vpid = part->first_vpid;
+  seg.pages = part->disk_pages;
+  seg.bytes = part->disk_bytes;
+  seg.tuples = part->disk_tuples;
+/* *INDENT-OFF* */
+  try
+    {
+      dst->segs.push_back (seg);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_PART_SEG));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+/* *INDENT-ON* */
+  dst->total_pages += seg.pages;
+  dst->total_bytes += seg.bytes;
+  dst->total_tuples += seg.tuples;
+  return NO_ERROR;
+}
+
+/* Assemble an oversized record starting at overflow head page pg (already fixed read-only by caller). */
+static int
+hjoin_part_read_page_overflow (THREAD_ENTRY * thread_p, PAGE_PTR head_pg, QMGR_TEMP_FILE * tfile, char **ovf_buf_p,
+			       size_t * ovf_cap_p, HJOIN_REC_HDR ** rec_out)
+{
+  const HJOIN_SPILL_PAGE_HDR *hdr = hjoin_spill_page_hdr (head_pg);
+  size_t total_len = (size_t) hdr->total_rec_len;
+
+  if (total_len > *ovf_cap_p)
+    {
+      size_t new_cap = DB_ALIGN (total_len, 4096);
+      char *nb = (char *) realloc (*ovf_buf_p, new_cap);
+      if (nb == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_cap);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      *ovf_buf_p = nb;
+      *ovf_cap_p = new_cap;
+    }
+
+  size_t copied = (size_t) hdr->used_bytes;
+  if (copied > total_len)
+    {
+      copied = total_len;
+    }
+  memcpy (*ovf_buf_p, hjoin_spill_page_data (head_pg), copied);
+
+  VPID cont = hdr->ovf_vpid;
+  while (!VPID_ISNULL (&cont) && copied < total_len)
+    {
+      PAGE_PTR cpg = qmgr_get_old_page_read_only (thread_p, &cont, tfile);
+      if (cpg == NULL)
+	{
+	  return ER_FAILED;
+	}
+      const HJOIN_SPILL_PAGE_HDR *chdr = hjoin_spill_page_hdr (cpg);
+      size_t chunk = MIN ((size_t) chdr->used_bytes, total_len - copied);
+      memcpy (*ovf_buf_p + copied, hjoin_spill_page_data (cpg), chunk);
+      copied += chunk;
+      cont = chdr->next_vpid;
+      qmgr_free_old_page (thread_p, cpg, tfile);
+    }
+
+  *rec_out = (HJOIN_REC_HDR *) (*ovf_buf_p);
+  return NO_ERROR;
+}
+
+static void
+hjoin_part_scan_open (HJOIN_PART_SCANNER * sc, const hjoin_part_data * data)
+{
+  memset (sc, 0, sizeof (*sc));
+  sc->data = data;
+  VPID_SET_NULL (&sc->next_vpid);
+}
+
+static void
+hjoin_part_scan_close (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * sc)
+{
+  if (sc->cur_pg != NULL)
+    {
+      qmgr_free_old_page (thread_p, sc->cur_pg, sc->cur_tfile);
+      sc->cur_pg = NULL;
+    }
+  free_and_init (sc->ovf_buf);
+  sc->ovf_cap = 0;
+}
+
+static SCAN_CODE
+hjoin_part_scan_next (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * sc, HJOIN_REC_HDR ** rec_out)
+{
+  for (;;)
+    {
+      if (sc->cur_pg != NULL && sc->cur_off < sc->cur_used)
+	{
+	  HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (hjoin_spill_page_data (sc->cur_pg) + sc->cur_off);
+	  UINT32 tsz = hjoin_rec_tuple_size (rec);
+	  sc->cur_off += (UINT32) hjoin_rec_total_bytes (tsz);
+	  *rec_out = rec;
+	  return S_SUCCESS;
+	}
+
+      if (sc->cur_pg != NULL)
+	{
+	  qmgr_free_old_page (thread_p, sc->cur_pg, sc->cur_tfile);
+	  sc->cur_pg = NULL;
+	}
+
+      while (VPID_ISNULL (&sc->next_vpid))
+	{
+	  if (sc->data == NULL || sc->seg_idx >= sc->data->segs.size ())
+	    {
+	      return S_END;
+	    }
+	  const HJOIN_PART_SEG & seg = sc->data->segs[sc->seg_idx++];
+	  sc->cur_tfile = seg.tfile;
+	  sc->next_vpid = seg.first_vpid;
+	}
+
+      VPID cur_vpid = sc->next_vpid;
+      PAGE_PTR pg = qmgr_get_old_page_read_only (thread_p, &cur_vpid, sc->cur_tfile);
+      if (pg == NULL)
+	{
+	  return S_ERROR;
+	}
+      const HJOIN_SPILL_PAGE_HDR *hdr = hjoin_spill_page_hdr (pg);
+      sc->next_vpid = hdr->next_vpid;
+
+      if (unlikely ((hdr->flags & HJOIN_SPAGE_OVERFLOW_HEAD) != 0))
+	{
+	  int err = hjoin_part_read_page_overflow (thread_p, pg, sc->cur_tfile, &sc->ovf_buf, &sc->ovf_cap, rec_out);
+	  qmgr_free_old_page (thread_p, pg, sc->cur_tfile);
+	  if (err != NO_ERROR)
+	    {
+	      return S_ERROR;
+	    }
+	  return S_SUCCESS;
+	}
+
+      if (hdr->used_bytes == 0 || hdr->tuple_cnt == 0)
+	{
+	  qmgr_free_old_page (thread_p, pg, sc->cur_tfile);
+	  continue;
+	}
+
+      sc->cur_pg = pg;
+      sc->cur_off = 0;
+      sc->cur_used = hdr->used_bytes;
+    }
 }
 
 /*
@@ -1550,148 +2929,391 @@ hjoin_rtf_free_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 
 /*
  * ============================================================================
- * HASHBUILD_PROC Lifecycle (Serial + Dynamic Hybrid Hash Spill)
+ * HASHBUILD_PROC Lifecycle (Retain Fast-Path, Slot Spill & Co-operative Exchange)
  * ============================================================================
  */
 
-static int
-hjoin_build_open_spill_part (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, int p)
+static void
+hjoin_build_lane_clear (THREAD_ENTRY * thread_p, hjoin_build_lane * lane, int key_cnt)
 {
-  if (bs->build_spill[p] != NULL)
+  if (lane == NULL)
     {
-      return NO_ERROR;
+      return;
     }
-  bs->build_spill[p] = qfile_open_list (thread_p, &bs->type_list, NULL, bs->query_id, QFILE_FLAG_ALL, NULL);
-  if (bs->build_spill[p] == NULL)
+  hjoin_ht_destroy (lane->dedup_ht);
+  lane->dedup_ht = NULL;
+  hjoin_free_chunks (lane->retain_chunks);
+  lane->retain_chunks = NULL;
+  lane->retain_bytes = 0;
+  lane->retain_rows = 0;
+  (void) key_cnt;
+  if (lane->store_inited)
     {
-      return ER_FAILED;
+      hjoin_spill_store_destroy (thread_p, &lane->store);
+      lane->store_inited = false;
     }
-  bs->spill_closed[p] = false;
-  return NO_ERROR;
+  hjoin_free_batches (lane->inbox_head);
+  lane->inbox_head = NULL;
+  lane->inbox_tail = NULL;
+}
+
+static void
+hjoin_ensure_leader_err (int err)
+{
+  if (err == NO_ERROR || er_errid () != NO_ERROR)
+    {
+      return;
+    }
+  if (err == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *));
+    }
+  else if (err == ER_INTERRUPTED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+    }
+  else
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+    }
+}
+
+static void
+hjoin_build_ensure_s2_bloom (HJOIN_BUILD_STATE * bs, bool force_no_rtf)
+{
+/* *INDENT-OFF* */
+  std::lock_guard<std::mutex> lk (bs->s2_init_mu);
+/* *INDENT-ON* */
+  if (bs->s2_tried)
+    {
+      return;
+    }
+  bs->s2_tried = true;
+
+  /* Allocate Stage 2 per-partition Blocked Bloom only when spilling and Stage 1 does not already filter this join. */
+  bool want_s2 = (force_no_rtf || !bs->want_rtf || bs->join_type == JOIN_LEFT || bs->join_type == JOIN_ANTI
+		  || bs->est_build_keys > HJOIN_RTF_MAX_BUILD_KEYS);
+  if (!want_s2 || bs->mem_limit == 0)
+    {
+      return;
+    }
+  bs->s2_bloom = hjoin_s2_bloom_create (bs->num_parts, bs->mem_limit);
 }
 
 static int
-hjoin_build_shrink_resident (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs)
+hjoin_build_lane_dedup_check (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, UINT32 h32, UINT64 h64, const char *tpl)
 {
-  int err = NO_ERROR;
-  bool newly_alloc_rtf = false;
-
-  if (!bs->spilled)
+  if (lane->dedup_ht == NULL)
     {
-      bs->spilled = true;
-      /* If RTF is wanted and not already live (or aborted in parallel Wave B1), allocate live RTF now. */
-      if (!bs->px_rtf_aborted && bs->want_rtf && bs->rtf == NULL && bs->ht0 != NULL
-	  && bs->ht0->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
+      lane->dedup_ht = hjoin_ht_create (HJOIN_MIN_BUCKETS);
+      if (lane->dedup_ht == NULL)
 	{
-	  size_t rtf_words = hjoin_rtf_words_for_keys (MAX (bs->ht0->n_entries * 4ULL, 4096ULL), HJOIN_RTF_MAX_WORDS);
-	  bs->rtf = hjoin_rtf_alloc (rtf_words);
-	  if (bs->rtf != NULL)
+	  return -1;
+	}
+      lane->dedup_ht->max_buckets = hjoin_max_buckets_for_limit (lane->lane_mem_limit);
+      return 0;
+    }
+
+  if (lane->dedup_ht->n_entries == 0)
+    {
+      return 0;
+    }
+
+  HJOIN_HT_ITER it = hjoin_ht_bucket_iter (lane->dedup_ht, h64);
+  HJOIN_REC_HDR *e;
+  bool in_keys_decoded = false;
+  int ret = 0;
+
+  /* Thread-local scratch DB_VALUE buffers so values allocated on a worker's private heap are cleared on the same thread. */
+  DB_VALUE cmp_stack[8];
+  DB_VALUE raw_stack[8];
+  DB_VALUE conv_stack[8];
+  DB_VALUE *cmp_buf = cmp_stack;
+  DB_VALUE *raw_buf = raw_stack;
+  DB_VALUE *conv_buf = conv_stack;
+  int key_cnt = bs->key_cnt;
+  if (key_cnt > 8)
+    {
+      cmp_buf = (DB_VALUE *) malloc ((size_t) key_cnt * sizeof (DB_VALUE));
+      raw_buf = (DB_VALUE *) malloc ((size_t) key_cnt * sizeof (DB_VALUE));
+      conv_buf = (DB_VALUE *) malloc ((size_t) key_cnt * sizeof (DB_VALUE));
+      if (cmp_buf == NULL || raw_buf == NULL || conv_buf == NULL)
+	{
+	  free (cmp_buf);
+	  free (raw_buf);
+	  free (conv_buf);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) key_cnt * sizeof (DB_VALUE));
+	  return -1;
+	}
+    }
+  for (int i = 0; i < key_cnt; i++)
+    {
+      db_make_null (&cmp_buf[i]);
+      db_make_null (&raw_buf[i]);
+      db_make_null (&conv_buf[i]);
+    }
+
+  while ((e = hjoin_ht_iter_next (&it)) != NULL)
+    {
+      if (e->hash32 != h32)
+	{
+	  continue;
+	}
+      if (!in_keys_decoded)
+	{
+	  QFILE_TUPLE_RECORD rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	  qfile_slot_set_tuple_ptr_and_layout (&rec, CONST_CAST (char *, tpl), 0, &bs->type_list);
+	  for (int i = 0; i < key_cnt; i++)
 	    {
-	      bs->rtf_live_during_spill = true;
-	      newly_alloc_rtf = true;
+	      bool is_null = false;
+	      const DB_VALUE *cmp_val = NULL;
+	      bool nc = qfile_col_body_needs_copy (&bs->type_list.column_layout_array[i], bs->type_list.domp[i]);
+	      hjoin_clear_val_fast (&raw_buf[i]);
+	      if (qfile_slot_read_column_value (&rec, i, bs->type_list.domp[i], &raw_buf[i], nc, &is_null) != NO_ERROR)
+		{
+		  ret = -1;
+		  goto done;
+		}
+	      if (is_null)
+		{
+		  ret = 0;
+		  goto done;
+		}
+	      int crc = hjoin_convert_key_value (&bs->key_domains[i], false, &raw_buf[i], &conv_buf[i], &cmp_val);
+	      if (crc < 0)
+		{
+		  ret = -1;
+		  goto done;
+		}
+	      if (crc == 0)
+		{
+		  ret = 0;
+		  goto done;
+		}
+	      if (cmp_val != &conv_buf[i])
+		{
+		  hjoin_clear_val_fast (&conv_buf[i]);
+		  pr_share_value (CONST_CAST (DB_VALUE *, cmp_val), &conv_buf[i]);
+		}
 	    }
-	  else
+	  in_keys_decoded = true;
+	}
+
+      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), bs->key_domains, key_cnt, conv_buf,
+				       cmp_buf);
+      if (eq < 0)
+	{
+	  ret = -1;
+	  goto done;
+	}
+      if (eq > 0)
+	{
+	  ret = 1;
+	  goto done;
+	}
+    }
+
+done:
+  for (int i = 0; i < key_cnt; i++)
+    {
+      hjoin_clear_val_fast (&cmp_buf[i]);
+      hjoin_clear_val_fast (&raw_buf[i]);
+      hjoin_clear_val_fast (&conv_buf[i]);
+    }
+  if (cmp_buf != cmp_stack)
+    {
+      free (cmp_buf);
+      free (raw_buf);
+      free (conv_buf);
+    }
+  return ret;
+}
+
+/* One-time migration of a lane's retain chunks into partition slots using stored hash32 (zero re-hashing). */
+static int
+hjoin_build_lane_migrate_to_spill (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane,
+				   bool is_serial)
+{
+  if (!lane->in_retain)
+    {
+      return NO_ERROR;
+    }
+
+  bs->any_spilled.store (true, std::memory_order_release);
+
+  bool force_no_rtf = (is_serial && bs->want_rtf && bs->rtf == NULL && lane->total_rows > HJOIN_RTF_MAX_BUILD_KEYS);
+  hjoin_build_ensure_s2_bloom (bs, force_no_rtf);
+
+  bool newly_alloc_rtf = false;
+  if (is_serial && !bs->px_rtf_aborted && bs->want_rtf && bs->rtf == NULL
+      && lane->total_rows <= HJOIN_RTF_MAX_BUILD_KEYS)
+    {
+      UINT64 est_k = MAX (lane->retain_rows * 4ULL, MAX (bs->est_build_keys, 4096ULL));
+      size_t rtf_words = hjoin_rtf_words_for_keys (est_k, HJOIN_RTF_MAX_WORDS);
+      bs->rtf = hjoin_rtf_alloc (rtf_words);
+      if (bs->rtf != NULL)
+	{
+	  bs->rtf_live_during_spill = true;
+	  newly_alloc_rtf = true;
+	}
+      else
+	{
+	  er_clear ();
+	}
+    }
+
+  hjoin_ht_destroy (lane->dedup_ht);
+  lane->dedup_ht = NULL;
+
+  int local_parts = bs->num_parts >> bs->lane_bits;
+  size_t lane_max_slots = (bs->max_slots > 0) ? MAX ((size_t) local_parts, bs->max_slots >> bs->lane_bits) : 0;
+  int err = hjoin_spill_store_init (&lane->store, bs->query_id, local_parts, bs->bps, lane_max_slots);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  lane->store_inited = true;
+
+  for (HJOIN_ARENA_CHUNK * c = lane->retain_chunks; c != NULL && err == NO_ERROR; c = c->next)
+    {
+      size_t off = 0;
+      char *base = hjoin_chunk_data (c);
+      while (off < c->used)
+	{
+	  HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+	  UINT32 tsz = hjoin_rec_tuple_size (rec);
+	  off += hjoin_rec_total_bytes (tsz);
+
+	  UINT64 mh64 = hjoin_mix64 (rec->hash32);
+	  int mp = hjoin_part_of_hash (mh64, bs->num_parts);
+	  assert ((mp & ((1 << bs->lane_bits) - 1)) == lane->lane_id);
+	  int local_p = mp >> bs->lane_bits;
+
+	  if (newly_alloc_rtf && bs->rtf != NULL)
 	    {
-	      /* RTF OOM is non-fatal: clear error and continue without RTF. */
-	      er_clear ();
+	      hjoin_rtf_insert_hash64 (bs->rtf, mh64);
+	      bs->rtf->n_keys++;
+	    }
+	  if (bs->s2_bloom != NULL)
+	    {
+	      hjoin_s2_bloom_insert (bs->s2_bloom, mp, rec->hash32);
+	    }
+	  err = hjoin_spill_store_insert (thread_p, &lane->store, local_p, rec->hash32, hjoin_rec_tuple (rec), tsz);
+	  if (err != NO_ERROR)
+	    {
+	      break;
 	    }
 	}
     }
 
-  while (bs->resident_parts > 0 && bs->ht0 != NULL && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
+  hjoin_free_chunks (lane->retain_chunks);
+  lane->retain_chunks = NULL;
+  lane->retain_bytes = 0;
+  lane->retain_rows = 0;
+  lane->in_retain = false;
+  return err;
+}
+
+static int
+hjoin_build_lane_ingest_rec (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, UINT32 h32,
+			     UINT64 h64, const char *tpl, UINT32 tpl_size, bool is_serial, bool in_filter)
+{
+  if (bs->dedup_keys && lane->in_retain)
     {
-      int new_res = (bs->resident_parts <= 1) ? 0 : (bs->resident_parts / 2);
-      HJOIN_HT *old_ht = bs->ht0;
-
-      if (new_res == 0)
+      int drc = hjoin_build_lane_dedup_check (bs, lane, h32, h64, tpl);
+      if (drc < 0)
 	{
-	  for (size_t b = 0; b < old_ht->n_buckets; b++)
-	    {
-	      for (HJOIN_ENTRY * e = old_ht->buckets[b]; e != NULL; e = e->next)
-		{
-		  UINT64 h64 = hjoin_mix64 (e->hash32);
-		  int p = hjoin_part_of_hash (h64, bs->num_parts);
-		  if (newly_alloc_rtf && bs->rtf != NULL)
-		    {
-		      hjoin_rtf_insert_hash64 (bs->rtf, h64);
-		      bs->rtf->n_keys++;
-		    }
-		  err = hjoin_build_open_spill_part (thread_p, bs, p);
-		  if (err != NO_ERROR)
-		    {
-		      return err;
-		    }
-		  err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], hjoin_entry_tuple (e));
-		  if (err != NO_ERROR)
-		    {
-		      return err;
-		    }
-		  bs->spilled_rows++;
-		}
-	    }
-	  hjoin_ht_destroy (old_ht);
-	  bs->ht0 = NULL;
-	  bs->resident_parts = 0;
-	  bs->part0_evicted = true;
-	  newly_alloc_rtf = false;
-	  break;
+	  return ER_FAILED;
 	}
+      if (drc > 0)
+	{
+	  return NO_ERROR;
+	}
+    }
 
-      HJOIN_HT *new_ht = hjoin_ht_create (HJOIN_MIN_BUCKETS);
-      if (new_ht == NULL)
+  size_t rec_len = hjoin_rec_total_bytes (tpl_size);
+  if (lane->in_retain && lane->lane_mem_limit > 0)
+    {
+      size_t ht_est = (lane->dedup_ht != NULL) ? lane->dedup_ht->resident_bytes : ((lane->retain_rows + 1ULL) * 16ULL);
+      if ((UINT64) lane->retain_bytes + (UINT64) rec_len + (UINT64) ht_est > lane->lane_mem_limit)
+	{
+	  int merr = hjoin_build_lane_migrate_to_spill (thread_p, bs, lane, is_serial);
+	  if (merr != NO_ERROR)
+	    {
+	      return merr;
+	    }
+	}
+    }
+
+  if (lane->in_retain)
+    {
+      HJOIN_REC_HDR *rec =
+	(HJOIN_REC_HDR *) hjoin_arena_alloc_rec (&lane->retain_chunks, &lane->next_retain_cap, &lane->retain_bytes,
+						 rec_len);
+      if (rec == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
-      new_ht->max_buckets = hjoin_max_buckets_for_limit (bs->mem_limit);
-
-      for (size_t b = 0; b < old_ht->n_buckets; b++)
+      rec->hash32 = h32;
+      if (tpl_size > 0)
 	{
-	  for (HJOIN_ENTRY * e = old_ht->buckets[b]; e != NULL; e = e->next)
+	  memcpy (hjoin_rec_tuple (rec), tpl, tpl_size);
+	}
+      lane->retain_rows++;
+      lane->total_rows++;
+
+      if (bs->dedup_keys && lane->dedup_ht != NULL)
+	{
+	  int herr = hjoin_ht_insert_rec (lane->dedup_ht, rec, h64, true);
+	  if (herr != NO_ERROR)
 	    {
-	      UINT64 h64 = hjoin_mix64 (e->hash32);
-	      int p = hjoin_part_of_hash (h64, bs->num_parts);
-
-	      if (newly_alloc_rtf && bs->rtf != NULL)
-		{
-		  hjoin_rtf_insert_hash64 (bs->rtf, h64);
-		  bs->rtf->n_keys++;
-		}
-
-	      if (p < new_res)
-		{
-		  err = hjoin_ht_insert_tuple (new_ht, e->hash32, h64, hjoin_entry_tuple (e), e->tuple_size);
-		  if (err != NO_ERROR)
-		    {
-		      hjoin_ht_destroy (new_ht);
-		      return err;
-		    }
-		}
-	      else
-		{
-		  err = hjoin_build_open_spill_part (thread_p, bs, p);
-		  if (err != NO_ERROR)
-		    {
-		      hjoin_ht_destroy (new_ht);
-		      return err;
-		    }
-		  err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], hjoin_entry_tuple (e));
-		  if (err != NO_ERROR)
-		    {
-		      hjoin_ht_destroy (new_ht);
-		      return err;
-		    }
-		  bs->spilled_rows++;
-		}
+	      return herr;
 	    }
 	}
-
-      hjoin_ht_destroy (old_ht);
-      bs->ht0 = new_ht;
-      bs->resident_parts = new_res;
-      newly_alloc_rtf = false;
+      /* Keep live Stage 1 RTF updated if a nested Phase 2 appends serially into a single-lane retain build. */
+      if (is_serial && bs->rtf_live_during_spill && bs->rtf != NULL)
+	{
+	  if (lane->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
+	    {
+	      hjoin_rtf_destroy (bs->rtf);
+	      bs->rtf = NULL;
+	      bs->rtf_live_during_spill = false;
+	      bs->px_rtf_aborted = true;
+	    }
+	  else if (!in_filter)
+	    {
+	      hjoin_rtf_insert_hash64 (bs->rtf, h64);
+	      bs->rtf->n_keys++;
+	    }
+	}
+      return NO_ERROR;
     }
 
-  return NO_ERROR;
+  lane->total_rows++;
+  if (is_serial && bs->rtf_live_during_spill && bs->rtf != NULL)
+    {
+      if (lane->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
+	{
+	  hjoin_rtf_destroy (bs->rtf);
+	  bs->rtf = NULL;
+	  bs->rtf_live_during_spill = false;
+	  bs->px_rtf_aborted = true;
+	}
+      else if (!in_filter)
+	{
+	  hjoin_rtf_insert_hash64 (bs->rtf, h64);
+	  bs->rtf->n_keys++;
+	}
+    }
+
+  int p = hjoin_part_of_hash (h64, bs->num_parts);
+  assert ((p & ((1 << bs->lane_bits) - 1)) == lane->lane_id);
+  int local_p = p >> bs->lane_bits;
+  if (bs->s2_bloom != NULL)
+    {
+      hjoin_s2_bloom_insert (bs->s2_bloom, p, h32);
+    }
+  return hjoin_spill_store_insert (thread_p, &lane->store, local_p, h32, tpl, tpl_size);
 }
 
 static int
@@ -1717,31 +3339,6 @@ hjoin_build_init_type_list (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QFI
   db_private_free_and_init (thread_p, tmp.domp);
   qfile_set_layout (dst);
   return NO_ERROR;
-}
-
-/*
- * hjoin_num_parts () - partitions of a build: enough for a spilled one to fit the budget, so that Phase 2 joins it in
- *			one pass over its probe rows
- *   input_pages(in): pages of the build's input; 0 when it is not known (a join result, a subquery's rows)
- */
-static int
-hjoin_num_parts (UINT64 mem_limit, int input_pages)
-{
-  int parts = HJOIN_DEFAULT_NUM_PARTS;
-
-  if (mem_limit == 0)
-    {
-      return parts;
-    }
-  if (input_pages <= 0)
-    {
-      return HJOIN_MAX_NUM_PARTS;
-    }
-  while (parts < HJOIN_MAX_NUM_PARTS && (UINT64) input_pages * (UINT64) IO_PAGESIZE > mem_limit * (UINT64) parts)
-    {
-      parts <<= 1;
-    }
-  return parts;
 }
 
 int
@@ -1800,48 +3397,43 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 	  est_build_keys = (lid->tuple_cnt > 0) ? (UINT64) lid->tuple_cnt : ((UINT64) MAX (est_pages, 0) * 128ULL);
 	}
     }
-  bs->num_parts = hjoin_num_parts (bs->mem_limit, est_pages);
-  bs->resident_parts = bs->num_parts;
+
+  bs->est_build_bytes = (est_pages > 0) ? ((UINT64) est_pages * (UINT64) DB_PAGESIZE) : 0ULL;
+  bs->est_build_keys = est_build_keys;
+  UINT64 est_for_parts = (bs->est_build_bytes > 0) ? MAX (bs->est_build_bytes, bs->mem_limit * 2ULL) : 0ULL;
+  hjoin_compute_fanout_and_bps (bs->mem_limit, est_for_parts, 1, &bs->num_parts, &bs->bps, &bs->max_slots);
+
   bs->spilled = false;
   bs->part0_evicted = false;
+  bs->is_resident = NULL;
   bs->key_cnt = node->key_cnt;
   bs->join_type = node->join_type;
   bs->has_during_join_pred = node->has_during_join_pred;
   bs->dedup_keys = ((node->join_type == JOIN_SEMI || node->join_type == JOIN_ANTI) && !node->has_during_join_pred);
+  bs->has_nested_probe = hjoin_chain_has_hash_probe (build_xasl);
   bs->want_rtf = node->want_rtf;
   bs->rtf_live_during_spill = false;
   bs->px_rtf_aborted = false;
   bs->rtf = NULL;
-  if (est_build_keys == 0)
-    {
-      est_build_keys = 65536ULL;
-    }
-  else
-    {
-      est_build_keys = MIN (MAX (est_build_keys, 4096ULL), (UINT64) HJOIN_RTF_MAX_BUILD_KEYS);
-    }
-  bs->px_rtf_word_mask = (UINT64) (hjoin_rtf_words_for_keys (est_build_keys, HJOIN_RTF_MAX_WORDS) - 1);
-  bs->px_resident_parts.store (bs->num_parts, std::memory_order_relaxed);
-  bs->px_resident_bytes.store (0, std::memory_order_relaxed);
-  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
-    {
-      bs->px_part_bytes[p].store (0, std::memory_order_relaxed);
-    }
+  bs->s2_bloom = NULL;
+  bs->s2_tried = false;
+  bs->px_lanes_inited = false;
+  bs->ht0_built = false;
   bs->px_finalized = false;
   bs->px_num_threads = 0;
+
+  UINT64 rtf_est = (est_build_keys == 0) ? 65536ULL
+    : MIN (MAX (est_build_keys, 4096ULL), (UINT64) HJOIN_RTF_MAX_BUILD_KEYS);
+  bs->px_rtf_word_mask = (UINT64) (hjoin_rtf_words_for_keys (rtf_est, HJOIN_RTF_MAX_WORDS) - 1);
   bs->key_domains = node->key_domains;
-  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
-    {
-      bs->build_spill[p] = NULL;
-      bs->spill_closed[p] = false;
-    }
+  bs->ht0 = NULL;
   bs->total_rows = 0;
   bs->null_key_rows = 0;
   bs->spilled_rows = 0;
+  bs->spilled_parts = 0;
   bs->tpl_buf = NULL;
   bs->tpl_cap = 0;
   bs->key_conv_buf = NULL;
-  bs->cmp_key_buf = NULL;
   bs->finalized = false;
 
   err = hjoin_build_init_type_list (thread_p, build_xasl, &bs->type_list);
@@ -1852,22 +3444,33 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
     }
   bs->col_cnt = bs->type_list.type_cnt;
 
-  bs->ht0 = hjoin_ht_create (HJOIN_MIN_BUCKETS);
-  if (bs->ht0 == NULL)
+/* *INDENT-OFF* */
+  try
+    {
+      bs->lanes = new hjoin_build_lane[1] ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      bs->lanes = NULL;
+    }
+/* *INDENT-ON* */
+  if (bs->lanes == NULL)
     {
       free_and_init (bs->type_list.domp);
       delete bs;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_build_lane));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  bs->ht0->max_buckets = hjoin_max_buckets_for_limit (bs->mem_limit);
+  bs->num_lanes = 1;
+  bs->lane_bits = 0;
+  bs->lanes[0].lane_id = 0;
+  bs->lanes[0].in_retain = true;
+  bs->lanes[0].lane_mem_limit = bs->mem_limit;
 
   bs->key_conv_buf = (DB_VALUE *) calloc (bs->key_cnt, sizeof (DB_VALUE));
-  bs->cmp_key_buf = (DB_VALUE *) calloc (bs->key_cnt, sizeof (DB_VALUE));
-  if (bs->key_conv_buf == NULL || bs->cmp_key_buf == NULL)
+  if (bs->key_conv_buf == NULL)
     {
-      free_and_init (bs->key_conv_buf);
-      free_and_init (bs->cmp_key_buf);
-      hjoin_ht_destroy (bs->ht0);
+      delete[]bs->lanes;
       free_and_init (bs->type_list.domp);
       delete bs;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * bs->key_cnt);
@@ -1876,7 +3479,6 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   for (int i = 0; i < bs->key_cnt; i++)
     {
       db_make_null (&bs->key_conv_buf[i]);
-      db_make_null (&bs->cmp_key_buf[i]);
     }
 
   memset (&node->stats, 0, sizeof (node->stats));
@@ -1891,69 +3493,6 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
 
   node->build_state = bs;
   return NO_ERROR;
-}
-
-/*
- * hjoin_build_store_tuple () - a packed build row goes into the table in memory or into the file of its partition
- *   in_filter(in): the row's key is in the runtime filter already
- */
-static int
-hjoin_build_store_tuple (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, UINT32 h32, UINT64 h64, char *tpl,
-			 UINT32 tpl_size, bool in_filter)
-{
-  int err = NO_ERROR;
-
-  bs->total_rows++;
-
-  if (bs->rtf_live_during_spill && bs->rtf != NULL)
-    {
-      if (bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
-	{
-	  hjoin_rtf_destroy (bs->rtf);
-	  bs->rtf = NULL;
-	  bs->rtf_live_during_spill = false;
-	}
-      else if (!in_filter)
-	{
-	  hjoin_rtf_insert_hash64 (bs->rtf, h64);
-	  bs->rtf->n_keys++;
-	}
-    }
-
-  if (!bs->spilled)
-    {
-      err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, tpl, tpl_size);
-      if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
-	{
-	  err = hjoin_build_shrink_resident (thread_p, bs);
-	}
-    }
-  else
-    {
-      int p = hjoin_part_of_hash (h64, bs->num_parts);
-      if (p < bs->resident_parts && bs->ht0 != NULL)
-	{
-	  err = hjoin_ht_insert_tuple (bs->ht0, h32, h64, tpl, tpl_size);
-	  if (err == NO_ERROR && bs->mem_limit > 0 && bs->ht0->resident_bytes > bs->mem_limit)
-	    {
-	      err = hjoin_build_shrink_resident (thread_p, bs);
-	    }
-	}
-      else
-	{
-	  err = hjoin_build_open_spill_part (thread_p, bs, p);
-	  if (err == NO_ERROR)
-	    {
-	      err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], tpl);
-	      if (err == NO_ERROR)
-		{
-		  bs->spilled_rows++;
-		}
-	    }
-	}
-    }
-
-  return err;
 }
 
 int
@@ -1983,14 +3522,14 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
     }
   if (bs->key_cnt > HJOIN_RTF_MAX_KEYS)
     {
-      key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * bs->key_cnt);
+      key_ptrs = (const DB_VALUE **) malloc (sizeof (const DB_VALUE *) * bs->key_cnt);
       if (key_ptrs == NULL)
 	{
 	  if (vals != vals_stack)
 	    {
 	      free (vals);
 	    }
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE *) * bs->key_cnt);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (const DB_VALUE *) * bs->key_cnt);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
     }
@@ -2026,51 +3565,7 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
   h32 = hjoin_hash_key_values (key_ptrs, bs->key_cnt);
   h64 = hjoin_mix64 (h32);
 
-  /* 2. SEMI/ANTI without during_join_pred: deduplicate keys while in-memory. */
-  if (bs->dedup_keys && !bs->spilled && bs->ht0 != NULL && bs->ht0->n_entries > 0)
-    {
-      size_t b = hjoin_bucket_idx (h64, bs->ht0->bucket_bits);
-      for (HJOIN_ENTRY * e = bs->ht0->buckets[b]; e != NULL; e = e->next)
-	{
-	  if (e->hash32 != h32)
-	    {
-	      continue;
-	    }
-	  /* Compare candidate build tuple keys against converted keys of this row. */
-	  DB_VALUE cur_keys_stack[HJOIN_RTF_MAX_KEYS];
-	  DB_VALUE *cur_keys = (bs->key_cnt <= HJOIN_RTF_MAX_KEYS) ? cur_keys_stack : NULL;
-	  if (cur_keys == NULL)
-	    {
-	      cur_keys = (DB_VALUE *) malloc (sizeof (DB_VALUE) * bs->key_cnt);
-	      if (cur_keys == NULL)
-		{
-		  err = ER_OUT_OF_VIRTUAL_MEMORY;
-		  goto cleanup;
-		}
-	    }
-	  for (int k = 0; k < bs->key_cnt; k++)
-	    {
-	      cur_keys[k] = *key_ptrs[k];
-	    }
-	  int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_entry_tuple (e), bs->key_domains, bs->key_cnt,
-					   cur_keys, bs->cmp_key_buf);
-	  if (cur_keys != cur_keys_stack)
-	    {
-	      free (cur_keys);
-	    }
-	  if (eq < 0)
-	    {
-	      err = ER_FAILED;
-	      goto cleanup;
-	    }
-	  if (eq > 0)
-	    {
-	      goto cleanup;
-	    }
-	}
-    }
-
-  /* 3. Evaluate remaining payload columns [key_cnt..col_cnt-1] and pack MinimalTuple. */
+  /* 2. Evaluate remaining payload columns [key_cnt..col_cnt-1] and pack MinimalTuple. */
   for (int i = bs->key_cnt; i < col_cnt; valptrp = valptrp->next)
     {
       assert (valptrp != NULL);
@@ -2093,7 +3588,33 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
       goto cleanup;
     }
 
-  err = hjoin_build_store_tuple (thread_p, bs, h32, h64, bs->tpl_buf, tpl_size, false);
+  {
+    int lane_idx = (bs->lane_bits > 0) ? (hjoin_part_of_hash (h64, bs->num_parts) & (bs->num_lanes - 1)) : 0;
+    bool is_serial = (bs->num_lanes == 1);
+    err = hjoin_build_lane_ingest_rec (thread_p, bs, &bs->lanes[lane_idx], h32, h64, bs->tpl_buf, tpl_size, is_serial,
+				       false);
+    /* If serial nested Phase 2 appends to a build that already built parallel RTF, keep RTF up to date too. */
+    if (err == NO_ERROR && !is_serial && bs->rtf_live_during_spill && bs->rtf != NULL)
+      {
+	UINT64 sum_rows = 0;
+	for (int l = 0; l < bs->num_lanes; l++)
+	  {
+	    sum_rows += bs->lanes[l].total_rows;
+	  }
+	if (sum_rows > HJOIN_RTF_MAX_BUILD_KEYS)
+	  {
+	    hjoin_rtf_destroy (bs->rtf);
+	    bs->rtf = NULL;
+	    bs->rtf_live_during_spill = false;
+	    bs->px_rtf_aborted = true;
+	  }
+	else
+	  {
+	    hjoin_rtf_insert_hash64 (bs->rtf, h64);
+	    bs->rtf->n_keys++;
+	  }
+      }
+  }
 
 cleanup:
   if (bs->key_conv_buf != NULL)
@@ -2114,11 +3635,595 @@ cleanup:
   return err;
 }
 
+/*
+ * Parallel zero-copy ht0 construction across disjoint build lanes.
+ */
+struct hjoin_ht0_build_lane_out
+{
+  HJOIN_ARENA_CHUNK *coll_chunks;
+  size_t coll_bytes;
+  size_t entries;
+  int err;
+};
+
+struct hjoin_ht0_build_ctx
+{
+  HJOIN_BUILD_STATE *bs;
+  HJOIN_HT *ht;
+  bool from_retain;
+  hjoin_ht0_build_lane_out *outs;
+/* *INDENT-OFF* */
+  std::atomic<int> next_lane;
+/* *INDENT-ON* */
+};
+
+static void
+hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
+{
+  HJOIN_BUILD_STATE *bs = ctx->bs;
+  HJOIN_HT *ht = ctx->ht;
+  hjoin_build_lane *lane = &bs->lanes[lane_id];
+  hjoin_ht0_build_lane_out *out = &ctx->outs[lane_id];
+  HJOIN_ARENA_CHUNK *local_coll = NULL;
+  size_t local_coll_cap = HJOIN_SMALL_CHUNK_BYTES;
+  size_t local_coll_bytes = 0;
+  size_t local_entries = 0;
+  int err = NO_ERROR;
+
+  if (ctx->from_retain)
+    {
+      for (HJOIN_ARENA_CHUNK * c = lane->retain_chunks; c != NULL && err == NO_ERROR; c = c->next)
+	{
+	  size_t off = 0;
+	  char *base = hjoin_chunk_data (c);
+	  while (off < c->used)
+	    {
+	      HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+	      UINT32 tsz = hjoin_rec_tuple_size (rec);
+	      off += hjoin_rec_total_bytes (tsz);
+	      UINT64 h64 = hjoin_mix64 (rec->hash32);
+	      err = hjoin_ht_insert_rec_arena (ht, rec, h64, &local_coll, &local_coll_cap, &local_coll_bytes);
+	      if (err != NO_ERROR)
+		{
+		  break;
+		}
+	      local_entries++;
+	    }
+	}
+    }
+  else
+    {
+      int local_parts = lane->store.num_parts;
+      for (int lp = 0; lp < local_parts && err == NO_ERROR; lp++)
+	{
+	  int gp = (lp << bs->lane_bits) | lane_id;
+	  if (!hjoin_part_is_resident (bs, gp))
+	    {
+	      continue;
+	    }
+	  HJOIN_PART *part = &lane->store.parts[lp];
+	  for (HJOIN_SLOT * s = part->mem_slots; s != NULL && err == NO_ERROR; s = s->next)
+	    {
+	      for (int pi = 0; pi <= (int) s->cur_page && err == NO_ERROR; pi++)
+		{
+		  UINT32 used = s->page_used[pi];
+		  if (used == 0)
+		    {
+		      continue;
+		    }
+		  char *base = hjoin_slot_page_data (s, pi);
+		  UINT32 off = 0;
+		  while (off < used)
+		    {
+		      HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+		      UINT32 tsz = hjoin_rec_tuple_size (rec);
+		      off += (UINT32) hjoin_rec_total_bytes (tsz);
+		      UINT64 h64 = hjoin_mix64 (rec->hash32);
+		      err = hjoin_ht_insert_rec_arena (ht, rec, h64, &local_coll, &local_coll_cap, &local_coll_bytes);
+		      if (err != NO_ERROR)
+			{
+			  break;
+			}
+		      local_entries++;
+		    }
+		}
+	    }
+	}
+    }
+
+  out->coll_chunks = local_coll;
+  out->coll_bytes = local_coll_bytes;
+  out->entries = local_entries;
+  out->err = err;
+}
+
+#if defined (SERVER_MODE)
+/* *INDENT-OFF* */
+class hjoin_ht0_build_task : public cubthread::entry_task
+{
+public:
+  hjoin_ht0_build_task (hjoin_ht0_build_ctx * ctx, parallel_query::worker_manager * wm)
+    : m_ctx (ctx), m_wm (wm)
+  {
+  }
+  void execute (cubthread::entry & thread_ref) override
+  {
+    (void) thread_ref;
+    int n_lanes = m_ctx->bs->num_lanes;
+    for (;;)
+      {
+	int l = m_ctx->next_lane.fetch_add (1, std::memory_order_relaxed);
+	if (l >= n_lanes)
+	  {
+	    break;
+	  }
+	hjoin_ht0_build_run_lane (m_ctx, l);
+      }
+  }
+  void retire () override
+  {
+    parallel_query::worker_manager *wm = m_wm;
+    this->~hjoin_ht0_build_task ();
+    free (this);
+    wm->pop_task ();
+  }
+private:
+  hjoin_ht0_build_ctx *m_ctx;
+  parallel_query::worker_manager *m_wm;
+};
+/* *INDENT-ON* */
+#endif /* SERVER_MODE */
+
+static int
+hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, size_t total_rows,
+		      void *px_worker_manager_p)
+{
+  int n_lanes = bs->num_lanes;
+  hjoin_ht0_build_lane_out *outs = (hjoin_ht0_build_lane_out *) calloc ((size_t) n_lanes, sizeof (*outs));
+  if (outs == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) n_lanes * sizeof (*outs));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  hjoin_ht0_build_ctx ctx;
+  ctx.bs = bs;
+  ctx.ht = ht;
+  ctx.from_retain = from_retain;
+  ctx.outs = outs;
+  ctx.next_lane.store (0, std::memory_order_relaxed);
+
+#if defined (SERVER_MODE)
+  auto *wm = static_cast<parallel_query::worker_manager *> (px_worker_manager_p);
+  if (wm != nullptr && n_lanes > 1 && wm->get_reserved_workers () > 1 && total_rows >= HJOIN_PX_BUILD_HT_THRESHOLD)
+    {
+      int b_workers = MIN (wm->get_reserved_workers (), n_lanes);
+      for (int t = 0; t < b_workers; t++)
+	{
+	  void *mem = malloc (sizeof (hjoin_ht0_build_task));
+	  if (mem == NULL)
+	    {
+	      break;
+	    }
+	  hjoin_ht0_build_task *task = placement_new (static_cast<hjoin_ht0_build_task *> (mem), &ctx, wm);
+	  wm->push_task (task);
+	}
+      for (;;)
+	{
+	  int l = ctx.next_lane.fetch_add (1, std::memory_order_relaxed);
+	  if (l >= n_lanes)
+	    {
+	      break;
+	    }
+	  hjoin_ht0_build_run_lane (&ctx, l);
+	}
+      wm->wait_workers ();
+    }
+  else
+#else
+  (void) px_worker_manager_p;
+  (void) total_rows;
+#endif /* SERVER_MODE */
+    {
+      for (int l = 0; l < n_lanes; l++)
+	{
+	  hjoin_ht0_build_run_lane (&ctx, l);
+	}
+    }
+
+  int err = NO_ERROR;
+  for (int l = 0; l < n_lanes; l++)
+    {
+      if (outs[l].coll_chunks != NULL)
+	{
+	  HJOIN_ARENA_CHUNK *tail = outs[l].coll_chunks;
+	  while (tail->next != NULL)
+	    {
+	      tail = tail->next;
+	    }
+	  tail->next = ht->coll_chunks;
+	  ht->coll_chunks = outs[l].coll_chunks;
+	}
+      ht->resident_bytes += outs[l].coll_bytes;
+      ht->n_entries += outs[l].entries;
+      if (err == NO_ERROR && outs[l].err != NO_ERROR)
+	{
+	  err = outs[l].err;
+	}
+    }
+  free (outs);
+  if (err != NO_ERROR)
+    {
+      hjoin_ensure_leader_err (err);
+    }
+  return err;
+}
+
+struct hjoin_fit_cand
+{
+  int global_p;
+  UINT64 mem_bytes;
+  UINT64 mem_tuples;
+  UINT32 mem_slot_cnt;
+};
+
+/*
+ * Build-EOF FitInMemory + zero-copy ht0 construction:
+ *   1. If all lanes stayed in Retain Mode and total fits within M, build ht0 directly over retain chunks.
+ *   2. Otherwise migrate remaining retain lanes to slots, sort unflushed partitions ascending by size,
+ *      keep maximal prefix in is_resident[p], flush remaining partitions, and build zero-copy ht0 over
+ *      resident slot buffers.
+ */
+static int
+hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void *px_worker_manager_p)
+{
+  if (bs->ht0_built)
+    {
+      return NO_ERROR;
+    }
+
+  UINT64 total_rows = 0;
+  size_t total_retain_bytes = 0;
+  size_t total_retain_rows = 0;
+  for (int l = 0; l < bs->num_lanes; l++)
+    {
+      total_rows += bs->lanes[l].total_rows;
+      total_retain_bytes += bs->lanes[l].retain_bytes;
+      total_retain_rows += (size_t) bs->lanes[l].retain_rows;
+    }
+  bs->total_rows = total_rows;
+
+  if (total_rows == 0)
+    {
+      bs->spilled = false;
+      bs->part0_evicted = false;
+      bs->ht0_built = true;
+      return NO_ERROR;
+    }
+
+  bool any_spilled = bs->any_spilled.load (std::memory_order_acquire);
+  size_t nb = hjoin_next_pow2 (MAX (total_retain_rows, (size_t) HJOIN_MIN_BUCKETS));
+  size_t max_b = hjoin_max_buckets_for_limit (bs->mem_limit);
+  if (max_b > 0 && nb > max_b)
+    {
+      nb = max_b;
+    }
+  size_t min_lane_b = ((size_t) 1 << bs->lane_bits) * 8ULL;
+  if (nb < min_lane_b)
+    {
+      nb = min_lane_b;
+    }
+  size_t est_ht_bytes = sizeof (HJOIN_HT) + nb * sizeof (uintptr_t) + (total_retain_rows / 4ULL) * sizeof (HJOIN_COLL_NODE);
+
+  /* Case 1: Pure Retain Fast-Path (0 spills, 0 partition slot overhead, 0 tuple copy). */
+  if (!any_spilled && (bs->mem_limit == 0 || (UINT64) total_retain_bytes + (UINT64) est_ht_bytes <= bs->mem_limit))
+    {
+      if (bs->num_lanes == 1 && bs->lanes[0].dedup_ht != NULL)
+	{
+	  bs->ht0 = bs->lanes[0].dedup_ht;
+	  bs->lanes[0].dedup_ht = NULL;
+	  bs->ht0->adopted_chunks = bs->lanes[0].retain_chunks;
+	  bs->lanes[0].retain_chunks = NULL;
+	  bs->ht0->resident_bytes += bs->lanes[0].retain_bytes;
+	  bs->lanes[0].retain_bytes = 0;
+	  bs->lanes[0].retain_rows = 0;
+	}
+      else
+	{
+	  for (int l = 0; l < bs->num_lanes; l++)
+	    {
+	      hjoin_ht_destroy (bs->lanes[l].dedup_ht);
+	      bs->lanes[l].dedup_ht = NULL;
+	    }
+	  HJOIN_HT *ht = hjoin_ht_create_sliced (nb, bs->lane_bits);
+	  if (ht == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  ht->max_buckets = max_b;
+	  int lerr = hjoin_build_link_ht0 (bs, ht, true, total_retain_rows, px_worker_manager_p);
+	  if (lerr != NO_ERROR)
+	    {
+	      hjoin_ht_destroy (ht);
+	      return lerr;
+	    }
+	  for (int l = 0; l < bs->num_lanes; l++)
+	    {
+	      if (bs->lanes[l].retain_chunks != NULL)
+		{
+		  HJOIN_ARENA_CHUNK *tail = bs->lanes[l].retain_chunks;
+		  while (tail->next != NULL)
+		    {
+		      tail = tail->next;
+		    }
+		  tail->next = ht->adopted_chunks;
+		  ht->adopted_chunks = bs->lanes[l].retain_chunks;
+		  bs->lanes[l].retain_chunks = NULL;
+		}
+	      ht->resident_bytes += bs->lanes[l].retain_bytes;
+	      bs->lanes[l].retain_bytes = 0;
+	      bs->lanes[l].retain_rows = 0;
+	    }
+	  bs->ht0 = ht;
+	}
+
+      /* Build Stage 1 Blocked Bloom RTF after in-memory build finishes if not already built in parallel. */
+      if (!bs->px_rtf_aborted && bs->want_rtf && bs->rtf == NULL && bs->ht0 != NULL && bs->ht0->n_entries > 0
+	  && bs->ht0->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
+	{
+	  size_t rtf_words = hjoin_rtf_words_for_keys (bs->ht0->n_entries, HJOIN_RTF_MAX_WORDS);
+	  bs->rtf = hjoin_rtf_alloc (rtf_words);
+	  if (bs->rtf != NULL)
+	    {
+	      for (HJOIN_ARENA_CHUNK * c = bs->ht0->adopted_chunks; c != NULL; c = c->next)
+		{
+		  size_t off = 0;
+		  char *base = hjoin_chunk_data (c);
+		  while (off < c->used)
+		    {
+		      HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+		      off += hjoin_rec_total_bytes (hjoin_rec_tuple_size (rec));
+		      hjoin_rtf_insert_hash64 (bs->rtf, hjoin_mix64 (rec->hash32));
+		      bs->rtf->n_keys++;
+		    }
+		}
+	    }
+	  else
+	    {
+	      er_clear ();
+	    }
+	}
+
+      bs->spilled = false;
+      bs->part0_evicted = false;
+      bs->ht0_built = true;
+      return NO_ERROR;
+    }
+
+  /* Case 2: Spill Mode + FitInMemory. */
+  bs->spilled = true;
+  for (int l = 0; l < bs->num_lanes; l++)
+    {
+      if (bs->lanes[l].in_retain)
+	{
+	  int merr = hjoin_build_lane_migrate_to_spill (thread_p, bs, &bs->lanes[l], bs->num_lanes == 1);
+	  if (merr != NO_ERROR)
+	    {
+	      return merr;
+	    }
+	}
+    }
+
+  /* If Stage 1 RTF survived for INNER/SEMI, discard Stage 2 Bloom to avoid duplicating filter memory. */
+  if (bs->s2_bloom != NULL && bs->rtf != NULL && (bs->join_type == JOIN_INNER || bs->join_type == JOIN_SEMI))
+    {
+      hjoin_s2_bloom_destroy (bs->s2_bloom);
+      bs->s2_bloom = NULL;
+    }
+
+  size_t bm_bytes = (size_t) ((bs->num_parts + 7) / 8);
+  free_and_init (bs->is_resident);
+  bs->is_resident = (UINT8 *) calloc (MAX (bm_bytes, (size_t) 1), 1);
+  if (bs->is_resident == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+/* *INDENT-OFF* */
+  std::vector<hjoin_fit_cand> cands;
+  int total_non_empty = 0;
+  try
+    {
+      cands.reserve ((size_t) bs->num_parts);
+      for (int p = 0; p < bs->num_parts; p++)
+	{
+	  int lid = p & (bs->num_lanes - 1);
+	  int lp = p >> bs->lane_bits;
+	  const HJOIN_PART *part = &bs->lanes[lid].store.parts[lp];
+	  if (part->mem_tuples == 0 && part->disk_tuples == 0)
+	    {
+	      /* Empty build partition costs 0 bytes: marking resident avoids all probe spill I/O for it. */
+	      hjoin_part_set_resident (bs, p);
+	      continue;
+	    }
+	  total_non_empty++;
+	  if (!part->was_flushed && part->mem_tuples > 0)
+	    {
+	      hjoin_fit_cand c;
+	      c.global_p = p;
+	      c.mem_bytes = part->mem_bytes;
+	      c.mem_tuples = part->mem_tuples;
+	      c.mem_slot_cnt = part->mem_slot_cnt;
+	      cands.push_back (c);
+	    }
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_fit_cand) * bs->num_parts);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  std::sort (cands.begin (), cands.end (), [] (const hjoin_fit_cand & a, const hjoin_fit_cand & b) {
+    if (a.mem_bytes != b.mem_bytes)
+      {
+	return a.mem_bytes < b.mem_bytes;
+      }
+    if (a.mem_tuples != b.mem_tuples)
+      {
+	return a.mem_tuples < b.mem_tuples;
+      }
+    return a.global_p < b.global_p;
+  });
+/* *INDENT-ON* */
+
+  UINT64 s2_bytes = (bs->s2_bloom != NULL) ? (UINT64) bs->s2_bloom->total_bytes : 0ULL;
+  UINT64 usable_m = (bs->mem_limit > s2_bytes) ? (bs->mem_limit - s2_bytes) : bs->mem_limit;
+  UINT64 slot_alloc_sz = (UINT64) hjoin_slot_alloc_bytes (bs->bps);
+  int probe_bps = bs->bps;
+  while (probe_bps > 1 && (UINT64) total_non_empty * (UINT64) hjoin_slot_alloc_bytes (probe_bps) > usable_m / 2ULL)
+    {
+      probe_bps >>= 1;
+    }
+  UINT64 probe_slot_sz = (UINT64) hjoin_slot_alloc_bytes (probe_bps);
+
+  UINT64 kept_rows = 0;
+  UINT64 kept_slots = 0;
+  int kept_non_empty_parts = 0;
+
+  for (size_t ci = 0; ci < cands.size (); ci++)
+    {
+      const hjoin_fit_cand & c = cands[ci];
+      UINT64 cand_rows = kept_rows + c.mem_tuples;
+      UINT64 cand_slots = kept_slots + c.mem_slot_cnt;
+      size_t cand_nb = hjoin_next_pow2 (MAX ((size_t) cand_rows, (size_t) HJOIN_MIN_BUCKETS));
+      if (max_b > 0 && cand_nb > max_b)
+	{
+	  cand_nb = max_b;
+	}
+      if (cand_nb < min_lane_b)
+	{
+	  cand_nb = min_lane_b;
+	}
+      UINT64 cand_ht = (UINT64) sizeof (HJOIN_HT) + (UINT64) cand_nb * sizeof (uintptr_t)
+	+ (cand_rows / 3ULL) * (UINT64) sizeof (HJOIN_COLL_NODE)
+	+ (UINT64) bs->num_lanes * (UINT64) HJOIN_SMALL_CHUNK_BYTES;
+      int rem_spilled = total_non_empty - (kept_non_empty_parts + 1);
+      UINT64 probe_res = (UINT64) MAX (rem_spilled, 0) * probe_slot_sz;
+      if (cand_slots * slot_alloc_sz + cand_ht + probe_res <= usable_m)
+	{
+	  hjoin_part_set_resident (bs, c.global_p);
+	  kept_rows = cand_rows;
+	  kept_slots = cand_slots;
+	  kept_non_empty_parts++;
+	}
+      else
+	{
+	  break;
+	}
+    }
+
+  /* Flush every non-resident partition to its lane's single temp VFID and reclaim unused slot buffers. */
+  bs->spilled_rows = 0;
+  bs->spilled_parts = 0;
+  for (int p = 0; p < bs->num_parts; p++)
+    {
+      int lid = p & (bs->num_lanes - 1);
+      int lp = p >> bs->lane_bits;
+      HJOIN_SPILL_STORE *st = &bs->lanes[lid].store;
+      if (!hjoin_part_is_resident (bs, p))
+	{
+	  if (st->parts[lp].mem_slots != NULL)
+	    {
+	      int ferr = hjoin_spill_store_flush_part (thread_p, st, lp);
+	      if (ferr != NO_ERROR)
+		{
+		  return ferr;
+		}
+	    }
+	  if (st->parts[lp].disk_tuples > 0)
+	    {
+	      bs->spilled_rows += st->parts[lp].disk_tuples;
+	      bs->spilled_parts++;
+	    }
+	}
+    }
+  for (int l = 0; l < bs->num_lanes; l++)
+    {
+      hjoin_spill_store_free_pool_unused (&bs->lanes[l].store);
+    }
+
+  bs->part0_evicted = (kept_non_empty_parts == 0);
+
+  if (kept_rows > 0)
+    {
+      size_t kept_nb = hjoin_next_pow2 (MAX ((size_t) kept_rows, (size_t) HJOIN_MIN_BUCKETS));
+      if (max_b > 0 && kept_nb > max_b)
+	{
+	  kept_nb = max_b;
+	}
+      if (kept_nb < min_lane_b)
+	{
+	  kept_nb = min_lane_b;
+	}
+      HJOIN_HT *ht = hjoin_ht_create_sliced (kept_nb, bs->lane_bits);
+      if (ht == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      ht->max_buckets = max_b;
+      int lerr = hjoin_build_link_ht0 (bs, ht, false, (size_t) kept_rows, px_worker_manager_p);
+      if (lerr != NO_ERROR)
+	{
+	  hjoin_ht_destroy (ht);
+	  return lerr;
+	}
+      /* Adopt resident partition slot buffers zero-copy into ht0 so hjoin_ht_destroy frees them before Phase 2. */
+      for (int p = 0; p < bs->num_parts; p++)
+	{
+	  if (!hjoin_part_is_resident (bs, p))
+	    {
+	      continue;
+	    }
+	  int lid = p & (bs->num_lanes - 1);
+	  int lp = p >> bs->lane_bits;
+	  HJOIN_PART *part = &bs->lanes[lid].store.parts[lp];
+	  if (part->mem_slots != NULL)
+	    {
+	      HJOIN_SLOT *tail = part->mem_slots;
+	      while (tail->next != NULL)
+		{
+		  tail = tail->next;
+		}
+	      tail->next = ht->adopted_slots;
+	      ht->adopted_slots = part->mem_slots;
+	      part->mem_slots = NULL;
+	      part->mem_slot_cnt = 0;
+	    }
+	}
+      ht->resident_bytes += (size_t) (kept_slots * slot_alloc_sz);
+      bs->ht0 = ht;
+    }
+
+  if (bs->spilled_parts == 0 && bs->spilled_rows == 0)
+    {
+      bs->spilled = false;
+      hjoin_s2_bloom_destroy (bs->s2_bloom);
+      bs->s2_bloom = NULL;
+      free_and_init (bs->is_resident);
+    }
+
+  bs->ht0_built = true;
+  return NO_ERROR;
+}
+
 int
 hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 {
   HASHBUILD_PROC_NODE *node = &build_xasl->proc.hashbuild;
   HJOIN_BUILD_STATE *bs = node->build_state;
+  int err = NO_ERROR;
 
   if (bs == NULL || bs->finalized)
     {
@@ -2126,26 +4231,9 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
     }
   bs->finalized = true;
 
-  /* Close any build spill partition list files so Phase 2 can scan them. */
-  UINT32 spilled_parts = 0;
-  for (int p = 0; p < bs->num_parts; p++)
+  if (!bs->ht0_built)
     {
-      if (bs->build_spill[p] != NULL)
-	{
-	  if (!bs->spill_closed[p])
-	    {
-	      qfile_close_list (thread_p, bs->build_spill[p]);
-	      bs->spill_closed[p] = true;
-	    }
-	  if (bs->build_spill[p]->tuple_cnt > 0)
-	    {
-	      spilled_parts++;
-	    }
-	}
-      else if (!bs->extra_build_spill[p].empty ())
-	{
-	  spilled_parts++;
-	}
+      err = hjoin_build_finalize_ht0 (thread_p, bs, NULL);
     }
 
   free_and_init (bs->tpl_buf);
@@ -2158,37 +4246,10 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 	}
       free_and_init (bs->key_conv_buf);
     }
-  if (bs->cmp_key_buf != NULL)
-    {
-      for (int i = 0; i < bs->key_cnt; i++)
-	{
-	  pr_clear_value (&bs->cmp_key_buf[i]);
-	}
-      free_and_init (bs->cmp_key_buf);
-    }
 
-  /* Build Blocked Bloom RTF after in-memory build finishes (when not already populated live or aborted in parallel). */
-  if (!bs->px_rtf_aborted && bs->want_rtf && bs->rtf == NULL && !bs->spilled && bs->ht0 != NULL
-      && bs->ht0->n_entries > 0 && bs->ht0->n_entries <= HJOIN_RTF_MAX_BUILD_KEYS)
+  if (err != NO_ERROR)
     {
-      size_t rtf_words = hjoin_rtf_words_for_keys (bs->ht0->n_entries, HJOIN_RTF_MAX_WORDS);
-      bs->rtf = hjoin_rtf_alloc (rtf_words);
-      if (bs->rtf != NULL)
-	{
-	  for (size_t b = 0; b < bs->ht0->n_buckets; b++)
-	    {
-	      for (HJOIN_ENTRY * e = bs->ht0->buckets[b]; e != NULL; e = e->next)
-		{
-		  hjoin_rtf_insert_hash64 (bs->rtf, hjoin_mix64 (e->hash32));
-		  bs->rtf->n_keys++;
-		}
-	    }
-	}
-      else
-	{
-	  /* RTF OOM is non-fatal: clear error and continue without RTF. */
-	  er_clear ();
-	}
+      return err;
     }
 
   HASHBUILD_STATS *st = &node->stats;
@@ -2197,7 +4258,7 @@ hjoin_build_end (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
   st->resident_rows = (bs->ht0 != NULL) ? bs->ht0->n_entries : 0;
   st->resident_bytes = (bs->ht0 != NULL) ? bs->ht0->resident_bytes : 0;
   st->spilled_rows = bs->spilled_rows;
-  st->spilled_parts = spilled_parts;
+  st->spilled_parts = bs->spilled_parts;
   st->num_parallel_threads = bs->px_num_threads;
   st->part0_evicted = bs->part0_evicted;
   st->rtf_keys = (bs->rtf != NULL) ? (INT64) bs->rtf->n_keys : -1;
@@ -2229,37 +4290,26 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
       return;
     }
 
-  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
-    {
-      if (bs->build_spill[p] != NULL)
-	{
-	  if (!bs->spill_closed[p])
-	    {
-	      qfile_close_list (thread_p, bs->build_spill[p]);
-	      bs->spill_closed[p] = true;
-	    }
-	  qfile_destroy_list (thread_p, bs->build_spill[p]);
-	  QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
-	}
-/* *INDENT-OFF* */
-      for (QFILE_LIST_ID * extra : bs->extra_build_spill[p])
-	{
-	  if (extra != NULL)
-	    {
-	      qfile_destroy_list (thread_p, extra);
-	      QFILE_FREE_AND_INIT_LIST_ID (extra);
-	    }
-	}
-/* *INDENT-ON* */
-      bs->extra_build_spill[p].clear ();
-    }
-
-  hjoin_rtf_destroy (bs->rtf);
-  bs->rtf = NULL;
   hjoin_ht_destroy (bs->ht0);
   bs->ht0 = NULL;
-  free_and_init (bs->tpl_buf);
+  hjoin_s2_bloom_destroy (bs->s2_bloom);
+  bs->s2_bloom = NULL;
+  hjoin_rtf_destroy (bs->rtf);
+  bs->rtf = NULL;
+  free_and_init (bs->is_resident);
 
+  if (bs->lanes != NULL)
+    {
+      for (int l = 0; l < bs->num_lanes; l++)
+	{
+	  hjoin_build_lane_clear (thread_p, &bs->lanes[l], bs->key_cnt);
+	}
+      delete[]bs->lanes;
+      bs->lanes = NULL;
+      bs->num_lanes = 0;
+    }
+
+  free_and_init (bs->tpl_buf);
   if (bs->key_conv_buf != NULL)
     {
       for (int i = 0; i < bs->key_cnt; i++)
@@ -2267,14 +4317,6 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 	  pr_clear_value (&bs->key_conv_buf[i]);
 	}
       free_and_init (bs->key_conv_buf);
-    }
-  if (bs->cmp_key_buf != NULL)
-    {
-      for (int i = 0; i < bs->key_cnt; i++)
-	{
-	  pr_clear_value (&bs->cmp_key_buf[i]);
-	}
-      free_and_init (bs->cmp_key_buf);
     }
 
   free_and_init (bs->type_list.domp);
@@ -2284,7 +4326,7 @@ hjoin_build_clear (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl)
 
 /*
  * ============================================================================
- * Parallel 2-Wave Radix Build (Wave B1 worker slabs -> barrier -> Wave B2 lock-free slice insert)
+ * Parallel Co-operative Hash Exchange Build (scatter[E] -> inbox[owner] -> lane)
  * ============================================================================
  */
 
@@ -2295,79 +4337,202 @@ struct hjoin_px_build_worker
   QUERY_ID query_id;
   int key_cnt;
   int col_cnt;
-
-  HJOIN_ARENA_CHUNK *radix_chunks[HJOIN_RADIX_SLICES];
-  size_t radix_counts[HJOIN_RADIX_SLICES];
-  size_t radix_bytes;
-  UINT64 uncharged_bytes;
-  UINT64 uncharged_part_bytes[HJOIN_MAX_NUM_PARTS];
-
-  QFILE_LIST_ID *w_build_spill[HJOIN_MAX_NUM_PARTS];
+  int num_lanes;
+  int my_lane;
+  HJOIN_EXCH_BATCH **scatter;	/* [num_lanes] outgoing 16 KiB scatter buffers */
   HJOIN_RUNTIME_FILTER *w_rtf;
-
   DB_VALUE *key_conv_buf;
   char *spill_tpl_buf;
   size_t spill_tpl_cap;
-
   UINT64 local_rows;
   UINT64 local_null_rows;
-  UINT64 local_spilled_rows;
   bool finished;
-  bool append;			/* every row goes to the worker's own partition files: the leader adds them to a build
-				 * that already holds rows */
+  bool append;
 };
 
-static char *
-hjoin_px_radix_alloc (HJOIN_ARENA_CHUNK ** head, size_t * total_bytes, size_t bytes)
+static HJOIN_EXCH_BATCH *
+hjoin_exch_batch_alloc (size_t min_cap)
 {
-  size_t aligned = DB_ALIGN (bytes, 8);
-  HJOIN_ARENA_CHUNK *c = *head;
-
-  if (c == NULL || c->cap - c->used < aligned)
+  size_t cap = MAX ((size_t) HJOIN_EXCH_SCATTER_BYTES, DB_ALIGN (min_cap, 4096));
+  HJOIN_EXCH_BATCH *b = (HJOIN_EXCH_BATCH *) malloc (sizeof (HJOIN_EXCH_BATCH) + cap);
+  if (b == NULL)
     {
-      size_t cap = MAX ((size_t) HJOIN_SMALL_CHUNK_BYTES, aligned);
-      if (c != NULL && c->cap < HJOIN_MAX_CHUNK_BYTES)
-	{
-	  cap = MAX (MIN (c->cap * 2, (size_t) HJOIN_MAX_CHUNK_BYTES), aligned);
-	}
-      c = (HJOIN_ARENA_CHUNK *) malloc (sizeof (HJOIN_ARENA_CHUNK) + cap);
-      if (c == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_ARENA_CHUNK) + cap);
-	  return NULL;
-	}
-      c->next = *head;
-      c->cap = cap;
-      c->used = 0;
-      *head = c;
-      *total_bytes += sizeof (HJOIN_ARENA_CHUNK);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BATCH) + cap);
+      return NULL;
     }
-
-  char *ptr = hjoin_chunk_data (c) + c->used;
-  c->used += aligned;
-  *total_bytes += aligned;
-  return ptr;
+  b->next = NULL;
+  b->used = 0;
+  b->cap = (UINT32) cap;
+  b->rows = 0;
+  b->pad = 0;
+  return b;
 }
 
+static void
+hjoin_build_lane_push_batch (hjoin_build_lane * lane, HJOIN_EXCH_BATCH * batch)
+{
+  batch->next = NULL;
 /* *INDENT-OFF* */
-static inline void
-hjoin_atomic_fetch_min (std::atomic<int> & target, int val)
-{
-  int cur = target.load (std::memory_order_acquire);
-  while (cur > val && !target.compare_exchange_weak (cur, val, std::memory_order_acq_rel, std::memory_order_acquire))
+  std::lock_guard<std::mutex> lk (lane->inbox_mu);
+/* *INDENT-ON* */
+  if (lane->inbox_tail != NULL)
     {
+      lane->inbox_tail->next = batch;
+      lane->inbox_tail = batch;
+    }
+  else
+    {
+      lane->inbox_head = batch;
+      lane->inbox_tail = batch;
     }
 }
+
+static int
+hjoin_build_lane_drain_inbox (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, bool blocking)
+{
+/* *INDENT-OFF* */
+  std::unique_lock<std::mutex> owner_lk (lane->owner_mu, std::defer_lock);
+  if (blocking)
+    {
+      owner_lk.lock ();
+    }
+  else if (!owner_lk.try_lock ())
+    {
+      return NO_ERROR;
+    }
+
+  int err = NO_ERROR;
+  for (;;)
+    {
+      HJOIN_EXCH_BATCH *head = NULL;
+      {
+	std::lock_guard<std::mutex> lk (lane->inbox_mu);
+	head = lane->inbox_head;
+	lane->inbox_head = NULL;
+	lane->inbox_tail = NULL;
+      }
+      if (head == NULL)
+	{
+	  break;
+	}
+      while (head != NULL)
+	{
+	  HJOIN_EXCH_BATCH *b = head;
+	  head = b->next;
+	  if (err == NO_ERROR && bs->px_lane_err.load (std::memory_order_acquire) == NO_ERROR)
+	    {
+	      char *base = hjoin_exch_batch_data (b);
+	      UINT32 off = 0;
+	      while (off < b->used)
+		{
+		  HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+		  UINT32 tsz = hjoin_rec_tuple_size (rec);
+		  off += (UINT32) hjoin_rec_total_bytes (tsz);
+		  err = hjoin_build_lane_ingest_rec (thread_p, bs, lane, rec->hash32, hjoin_mix64 (rec->hash32),
+						     hjoin_rec_tuple (rec), tsz, false, true);
+		  if (err != NO_ERROR)
+		    {
+		      int actual = (er_errid () != NO_ERROR) ? er_errid () : err;
+		      int expected = NO_ERROR;
+		      bs->px_lane_err.compare_exchange_strong (expected, actual, std::memory_order_acq_rel);
+		      err = actual;
+		      break;
+		    }
+		}
+	    }
+	  free (b);
+	}
+      if (err != NO_ERROR)
+	{
+	  break;
+	}
+    }
+  return err;
 /* *INDENT-ON* */
+}
+
+static int
+hjoin_px_build_ensure_lanes (HJOIN_BUILD_STATE * bs, int parallelism, bool append)
+{
+/* *INDENT-OFF* */
+  std::lock_guard<std::mutex> lk (bs->px_init_mu);
+/* *INDENT-ON* */
+  if (append || bs->px_lanes_inited)
+    {
+      return NO_ERROR;
+    }
+
+  int want = (int) hjoin_next_pow2 ((size_t) MAX (parallelism, 1));
+  if (bs->mem_limit == 0)
+    {
+      want = MIN (want, HJOIN_MAX_NUM_PARTS);
+      if (want > bs->num_parts)
+	{
+	  bs->num_parts = want;
+	}
+    }
+  else
+    {
+      if (want > bs->num_parts)
+	{
+	  want = bs->num_parts;
+	}
+      int max_for_m = MAX (1, (int) hjoin_prev_pow2 ((size_t) MAX (1ULL, bs->mem_limit / (2ULL * (UINT64) DB_PAGESIZE))));
+      if (want > max_for_m)
+	{
+	  want = max_for_m;
+	}
+    }
+
+  if (want > 1 && bs->lanes[0].total_rows == 0)
+    {
+      hjoin_build_lane *new_lanes = NULL;
+/* *INDENT-OFF* */
+      try
+	{
+	  new_lanes = new hjoin_build_lane[want] ();
+	}
+      catch (const std::bad_alloc &)
+	{
+	  new_lanes = NULL;
+	}
+/* *INDENT-ON* */
+      if (new_lanes == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) want * sizeof (hjoin_build_lane));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      delete[]bs->lanes;
+      bs->lanes = new_lanes;
+      bs->num_lanes = want;
+      bs->lane_bits = hjoin_log2_pow2 ((size_t) want);
+      UINT64 lane_lim = (bs->mem_limit > 0) ? (bs->mem_limit / (UINT64) want) : 0ULL;
+      for (int l = 0; l < want; l++)
+	{
+	  bs->lanes[l].lane_id = l;
+	  bs->lanes[l].in_retain = true;
+	  bs->lanes[l].lane_mem_limit = lane_lim;
+	}
+    }
+
+  bs->px_lanes_inited = true;
+  return NO_ERROR;
+}
 
 HJOIN_PX_BUILD_WORKER *
 hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, XASL_NODE * clone_build_xasl,
-			      QUERY_ID query_id, bool append)
+			      QUERY_ID query_id, bool append, int parallelism)
 {
   (void) thread_p;
   (void) clone_build_xasl;
   HJOIN_BUILD_STATE *bs = orig_build_xasl->proc.hashbuild.build_state;
   assert (bs != NULL);
+
+  if (hjoin_px_build_ensure_lanes (bs, parallelism, append) != NO_ERROR)
+    {
+      return NULL;
+    }
 
   HJOIN_PX_BUILD_WORKER *w = (HJOIN_PX_BUILD_WORKER *) calloc (1, sizeof (HJOIN_PX_BUILD_WORKER));
   if (w == NULL)
@@ -2380,11 +4545,16 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
   w->query_id = query_id;
   w->key_cnt = bs->key_cnt;
   w->col_cnt = bs->col_cnt;
+  w->num_lanes = bs->num_lanes;
+  w->my_lane = bs->px_next_worker_id.fetch_add (1, std::memory_order_relaxed) & (bs->num_lanes - 1);
   w->append = append;
 
+  w->scatter = (HJOIN_EXCH_BATCH **) calloc ((size_t) w->num_lanes, sizeof (HJOIN_EXCH_BATCH *));
   w->key_conv_buf = (DB_VALUE *) calloc (w->key_cnt, sizeof (DB_VALUE));
-  if (w->key_conv_buf == NULL)
+  if (w->scatter == NULL || w->key_conv_buf == NULL)
     {
+      free (w->scatter);
+      free (w->key_conv_buf);
       free (w);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * w->key_cnt);
       return NULL;
@@ -2399,13 +4569,11 @@ hjoin_px_build_worker_create (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xa
       size_t n_words = (bs->px_rtf_word_mask > 0) ? (size_t) (bs->px_rtf_word_mask + 1) : 16384;
       if (append)
 	{
-	  /* merged into the filter the build already has */
 	  n_words = (size_t) (bs->rtf->word_mask + 1);
 	}
       w->w_rtf = hjoin_rtf_alloc (n_words);
       if (w->w_rtf == NULL)
 	{
-	  /* RTF OOM is non-fatal: clear error and continue without worker RTF. */
 	  er_clear ();
 	}
     }
@@ -2430,10 +4598,15 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
   UINT64 h64;
   UINT32 tpl_size = 0;
 
+  if (unlikely (bs->px_lane_err.load (std::memory_order_acquire) != NO_ERROR))
+    {
+      return bs->px_lane_err.load (std::memory_order_acquire);
+    }
+
   if (col_cnt > HJOIN_STACK_COLS)
     {
       vals = (DB_VALUE **) malloc (sizeof (DB_VALUE *) * col_cnt);
-      key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * key_cnt);
+      key_ptrs = (const DB_VALUE **) malloc (sizeof (const DB_VALUE *) * key_cnt);
       if (vals == NULL || key_ptrs == NULL)
 	{
 	  free (vals);
@@ -2499,7 +4672,6 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
     }
 
   w->local_rows++;
-
   if (w->w_rtf != NULL)
     {
       hjoin_rtf_insert_hash64 (w->w_rtf, h64);
@@ -2507,82 +4679,47 @@ hjoin_px_build_worker_insert (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
     }
 
   {
-    int res_parts = bs->px_resident_parts.load (std::memory_order_acquire);
-    int p = hjoin_part_of_hash (h64, bs->num_parts);
+    int owner = (w->num_lanes > 1) ? (hjoin_part_of_hash (h64, bs->num_parts) & (w->num_lanes - 1)) : 0;
+    size_t rec_len = hjoin_rec_total_bytes (tpl_size);
+    HJOIN_EXCH_BATCH *b = w->scatter[owner];
 
-    if (!w->append && p < res_parts)
+    if (b != NULL && (size_t) b->used + rec_len > (size_t) b->cap)
       {
-	size_t slice = hjoin_radix_slice (h64);
-	size_t rec_bytes = sizeof (HJOIN_ENTRY) + tpl_size;
-	size_t prev_bytes = w->radix_bytes;
-	char *dst = hjoin_px_radix_alloc (&w->radix_chunks[slice], &w->radix_bytes, rec_bytes);
-	if (dst == NULL)
-	  {
-	    err = ER_OUT_OF_VIRTUAL_MEMORY;
-	    goto cleanup;
-	  }
-	HJOIN_ENTRY *hdr = (HJOIN_ENTRY *) dst;
-	hdr->next = NULL;
-	hdr->hash32 = h32;
-	hdr->tuple_size = tpl_size;
-	memcpy (hjoin_entry_tuple (hdr), w->spill_tpl_buf, tpl_size);
-	w->radix_counts[slice]++;
+	hjoin_build_lane_push_batch (&bs->lanes[owner], b);
+	w->scatter[owner] = NULL;
+	b = NULL;
 
-	UINT64 delta = (UINT64) (w->radix_bytes - prev_bytes) + (UINT64) sizeof (HJOIN_ENTRY *);
-	w->uncharged_bytes += delta;
-	w->uncharged_part_bytes[p] += delta;
-	if (w->uncharged_bytes >= HJOIN_PX_BUDGET_BATCH_BYTES)
+	/* Co-operatively drain own lane (and target lane if idle) to bound in-flight exchange memory. */
+	err = hjoin_build_lane_drain_inbox (thread_p, bs, &bs->lanes[w->my_lane], false);
+	if (err == NO_ERROR && owner != w->my_lane)
 	  {
-	    bs->px_resident_bytes.fetch_add (w->uncharged_bytes, std::memory_order_relaxed);
-	    w->uncharged_bytes = 0;
-	    for (int q = 0; q < bs->num_parts; q++)
-	      {
-		if (w->uncharged_part_bytes[q] > 0)
-		  {
-		    bs->px_part_bytes[q].fetch_add (w->uncharged_part_bytes[q], std::memory_order_relaxed);
-		    w->uncharged_part_bytes[q] = 0;
-		  }
-	      }
-	    if (bs->mem_limit > 0)
-	      {
-		int cur_res = bs->px_resident_parts.load (std::memory_order_acquire);
-		while (cur_res > 0)
-		  {
-		    UINT64 live_res = 0;
-		    for (int q = 0; q < cur_res; q++)
-		      {
-			live_res += bs->px_part_bytes[q].load (std::memory_order_relaxed);
-		      }
-		    if (live_res <= bs->mem_limit)
-		      {
-			break;
-		      }
-		    int next_res = (cur_res > 1) ? (cur_res / 2) : 0;
-		    hjoin_atomic_fetch_min (bs->px_resident_parts, next_res);
-		    cur_res = bs->px_resident_parts.load (std::memory_order_acquire);
-		  }
-	      }
+	    err = hjoin_build_lane_drain_inbox (thread_p, bs, &bs->lanes[owner], false);
 	  }
-      }
-    else
-      {
-	if (w->w_build_spill[p] == NULL)
-	  {
-	    w->w_build_spill[p] = qfile_open_list (thread_p, &bs->type_list, NULL, w->query_id,
-						   QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF, NULL);
-	    if (w->w_build_spill[p] == NULL)
-	      {
-		err = ER_FAILED;
-		goto cleanup;
-	      }
-	  }
-	err = qfile_add_tuple_to_list (thread_p, w->w_build_spill[p], w->spill_tpl_buf);
 	if (err != NO_ERROR)
 	  {
 	    goto cleanup;
 	  }
-	w->local_spilled_rows++;
       }
+
+    if (b == NULL)
+      {
+	b = hjoin_exch_batch_alloc (rec_len);
+	if (b == NULL)
+	  {
+	    err = ER_OUT_OF_VIRTUAL_MEMORY;
+	    goto cleanup;
+	  }
+	w->scatter[owner] = b;
+      }
+
+    char *dst = hjoin_exch_batch_data (b) + b->used;
+    ((HJOIN_REC_HDR *) dst)->hash32 = h32;
+    if (tpl_size > 0)
+      {
+	memcpy (dst + sizeof (HJOIN_REC_HDR), w->spill_tpl_buf, tpl_size);
+      }
+    b->used += (UINT32) rec_len;
+    b->rows++;
   }
 
 cleanup:
@@ -2598,26 +4735,41 @@ cleanup:
   return err;
 }
 
-void
+int
 hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w, bool has_error)
 {
   if (w == NULL || w->finished)
     {
-      return;
+      return NO_ERROR;
     }
   w->finished = true;
 
-  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
+  int err = NO_ERROR;
+  HJOIN_BUILD_STATE *bs = w->shared;
+  if (w->scatter != NULL)
     {
-      if (w->w_build_spill[p] != NULL)
+      for (int l = 0; l < w->num_lanes; l++)
 	{
-	  qfile_close_list (thread_p, w->w_build_spill[p]);
-	  if (has_error)
+	  HJOIN_EXCH_BATCH *b = w->scatter[l];
+	  w->scatter[l] = NULL;
+	  if (b == NULL)
 	    {
-	      qfile_destroy_list (thread_p, w->w_build_spill[p]);
-	      QFILE_FREE_AND_INIT_LIST_ID (w->w_build_spill[p]);
+	      continue;
+	    }
+	  if (!has_error && b->used > 0 && bs->px_lane_err.load (std::memory_order_acquire) == NO_ERROR)
+	    {
+	      hjoin_build_lane_push_batch (&bs->lanes[l], b);
+	    }
+	  else
+	    {
+	      free (b);
 	    }
 	}
+    }
+
+  if (!has_error && bs->px_lane_err.load (std::memory_order_acquire) == NO_ERROR)
+    {
+      err = hjoin_build_lane_drain_inbox (thread_p, bs, &bs->lanes[w->my_lane], true);
     }
 
   free_and_init (w->spill_tpl_buf);
@@ -2630,11 +4782,13 @@ hjoin_px_build_worker_finish (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER * w
 	}
       free_and_init (w->key_conv_buf);
     }
+  return err;
 }
 
 void
 hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER ** workers, int n_workers)
 {
+  (void) thread_p;
   if (workers == NULL)
     {
       return;
@@ -2646,22 +4800,16 @@ hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER *
 	{
 	  continue;
 	}
-      for (int r = 0; r < HJOIN_RADIX_SLICES; r++)
+      if (w->scatter != NULL)
 	{
-	  hjoin_free_chunks (w->radix_chunks[r]);
-	  w->radix_chunks[r] = NULL;
+	  for (int l = 0; l < w->num_lanes; l++)
+	    {
+	      free_and_init (w->scatter[l]);
+	    }
+	  free_and_init (w->scatter);
 	}
       hjoin_rtf_destroy (w->w_rtf);
       w->w_rtf = NULL;
-      for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
-	{
-	  if (w->w_build_spill[p] != NULL)
-	    {
-	      qfile_close_list (thread_p, w->w_build_spill[p]);
-	      qfile_destroy_list (thread_p, w->w_build_spill[p]);
-	      QFILE_FREE_AND_INIT_LIST_ID (w->w_build_spill[p]);
-	    }
-	}
       free_and_init (w->spill_tpl_buf);
       if (w->key_conv_buf != NULL)
 	{
@@ -2676,109 +4824,11 @@ hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, HJOIN_PX_BUILD_WORKER *
     }
 }
 
-struct hjoin_wave_b2_ctx
+static int
+hjoin_px_build_sweep_inboxes (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, HJOIN_PX_BUILD_WORKER ** workers,
+			      int n_workers, bool merge_rtf_append)
 {
-  HJOIN_HT *ht;
-  HJOIN_PX_BUILD_WORKER **workers;
-  int n_workers;
-  bool spilled;
-  int num_parts;
-  int resident_parts;
-/* *INDENT-OFF* */
-  std::atomic<int> next_slice;
-/* *INDENT-ON* */
-};
-
-static void
-hjoin_wave_b2_run_slice (hjoin_wave_b2_ctx * ctx, int slice)
-{
-  HJOIN_HT *ht = ctx->ht;
-
-  for (int wi = 0; wi < ctx->n_workers; wi++)
-    {
-      HJOIN_PX_BUILD_WORKER *w = ctx->workers[wi];
-      if (w == NULL)
-	{
-	  continue;
-	}
-      for (HJOIN_ARENA_CHUNK * c = w->radix_chunks[slice]; c != NULL; c = c->next)
-	{
-	  size_t off = 0;
-	  char *base = hjoin_chunk_data (c);
-	  while (off < c->used)
-	    {
-	      HJOIN_ENTRY *e = (HJOIN_ENTRY *) (base + off);
-	      off += DB_ALIGN (sizeof (HJOIN_ENTRY) + e->tuple_size, 8);
-
-	      UINT64 h64 = hjoin_mix64 (e->hash32);
-	      if (ctx->spilled && hjoin_part_of_hash (h64, ctx->num_parts) >= ctx->resident_parts)
-		{
-		  continue;
-		}
-
-	      size_t b = hjoin_bucket_idx (h64, ht->bucket_bits);
-	      e->next = ht->buckets[b];
-	      ht->buckets[b] = e;
-	    }
-	}
-    }
-}
-
-#if defined (SERVER_MODE)
-/* *INDENT-OFF* */
-class hjoin_wave_b2_task : public cubthread::entry_task
-{
-public:
-  hjoin_wave_b2_task (hjoin_wave_b2_ctx * ctx, parallel_query::worker_manager * wm)
-    : m_ctx (ctx), m_wm (wm)
-  {
-  }
-  void execute (cubthread::entry & thread_ref) override
-  {
-    (void) thread_ref;
-    for (;;)
-      {
-	int s = m_ctx->next_slice.fetch_add (1, std::memory_order_relaxed);
-	if (s >= HJOIN_RADIX_SLICES)
-	  {
-	    break;
-	  }
-	hjoin_wave_b2_run_slice (m_ctx, s);
-      }
-  }
-  void retire () override
-  {
-    m_wm->pop_task ();
-    this->~hjoin_wave_b2_task ();
-    free (this);
-  }
-private:
-  hjoin_wave_b2_ctx *m_ctx;
-  parallel_query::worker_manager *m_wm;
-};
-#endif /* SERVER_MODE */
-
-int
-hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, HJOIN_PX_BUILD_WORKER ** workers,
-				int n_workers, void *px_worker_manager_p)
-{
-  HASHBUILD_PROC_NODE *node = &orig_build_xasl->proc.hashbuild;
-  HJOIN_BUILD_STATE *bs = node->build_state;
-  int err = NO_ERROR;
-
-  assert (bs != NULL);
-
-  hjoin_ht_destroy (bs->ht0);
-  bs->ht0 = NULL;
-
-  int res_parts = bs->px_resident_parts.load (std::memory_order_acquire);
-  bs->px_num_threads = (UINT32) MAX (n_workers, 1);
-
-  size_t total_res_rows = 0;
-  size_t total_res_bytes = 0;
-  bool all_workers_have_rtf = bs->want_rtf;
-
-  /* 1. Merge counts, OR-merge Blocked Bloom RTFs, and O(1) push worker spill lists. */
+  /* Flush any scatter buffers not yet pushed and sweep all lane inboxes. */
   for (int wi = 0; wi < n_workers; wi++)
     {
       HJOIN_PX_BUILD_WORKER *w = workers[wi];
@@ -2786,542 +4836,177 @@ hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_
 	{
 	  continue;
 	}
-      bs->total_rows += w->local_rows;
       bs->null_key_rows += w->local_null_rows;
-      bs->spilled_rows += w->local_spilled_rows;
-      total_res_bytes += w->radix_bytes;
-
-      if (w->w_rtf == NULL && w->local_rows > 0)
+      if (w->scatter != NULL)
 	{
-	  /* A worker hit RTF OOM so its keys are absent from RTF: discard RTF to prevent false negatives. */
-	  all_workers_have_rtf = false;
-	}
-
-      for (int p = 0; p < bs->num_parts; p++)
-	{
-	  if (w->w_build_spill[p] == NULL)
+	  for (int l = 0; l < w->num_lanes; l++)
 	    {
-	      continue;
+	      if (w->scatter[l] != NULL)
+		{
+		  if (w->scatter[l]->used > 0)
+		    {
+		      hjoin_build_lane_push_batch (&bs->lanes[l], w->scatter[l]);
+		    }
+		  else
+		    {
+		      free (w->scatter[l]);
+		    }
+		  w->scatter[l] = NULL;
+		}
 	    }
-	  assert (p >= res_parts);
-	  if (w->w_build_spill[p]->tuple_cnt == 0)
-	    {
-	      qfile_destroy_list (thread_p, w->w_build_spill[p]);
-	      QFILE_FREE_AND_INIT_LIST_ID (w->w_build_spill[p]);
-	      continue;
-	    }
-	  try
-	    {
-	      bs->extra_build_spill[p].push_back (w->w_build_spill[p]);
-	    }
-	  catch (const std::bad_alloc &)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID *));
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
-	  w->w_build_spill[p] = NULL;
 	}
     }
 
-  if (all_workers_have_rtf && bs->total_rows > 0 && bs->total_rows <= HJOIN_RTF_MAX_BUILD_KEYS)
+  int lane_err = bs->px_lane_err.load (std::memory_order_acquire);
+  if (lane_err != NO_ERROR)
     {
-      for (int wi = 0; wi < n_workers; wi++)
+      hjoin_ensure_leader_err (lane_err);
+      return lane_err;
+    }
+
+  for (int l = 0; l < bs->num_lanes; l++)
+    {
+      int derr = hjoin_build_lane_drain_inbox (thread_p, bs, &bs->lanes[l], true);
+      if (derr != NO_ERROR)
 	{
-	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  if (w == NULL || w->w_rtf == NULL)
+	  return derr;
+	}
+    }
+
+  UINT64 sum_rows = 0;
+  for (int l = 0; l < bs->num_lanes; l++)
+    {
+      sum_rows += bs->lanes[l].total_rows;
+    }
+
+  if (merge_rtf_append)
+    {
+      if (bs->rtf != NULL)
+	{
+	  bool mergeable = (sum_rows <= HJOIN_RTF_MAX_BUILD_KEYS);
+	  for (int wi = 0; wi < n_workers && mergeable; wi++)
 	    {
-	      continue;
+	      HJOIN_PX_BUILD_WORKER *w = workers[wi];
+	      if (w != NULL && w->local_rows > 0 && (w->w_rtf == NULL || w->w_rtf->word_mask != bs->rtf->word_mask))
+		{
+		  mergeable = false;
+		}
 	    }
-	  if (bs->rtf == NULL)
+	  if (mergeable)
 	    {
-	      bs->rtf = w->w_rtf;
-	      w->w_rtf = NULL;
+	      size_t nw = (size_t) (bs->rtf->word_mask + 1);
+	      for (int wi = 0; wi < n_workers; wi++)
+		{
+		  HJOIN_PX_BUILD_WORKER *w = workers[wi];
+		  if (w == NULL || w->w_rtf == NULL || w->local_rows == 0)
+		    {
+		      continue;
+		    }
+		  for (size_t i = 0; i < nw; i++)
+		    {
+		      bs->rtf->words[i] |= w->w_rtf->words[i];
+		    }
+		  bs->rtf->n_keys += w->w_rtf->n_keys;
+		}
 	    }
 	  else
 	    {
-	      assert (bs->rtf->word_mask == w->w_rtf->word_mask);
-	      size_t nw = (size_t) (bs->rtf->word_mask + 1);
-	      for (size_t i = 0; i < nw; i++)
-		{
-		  bs->rtf->words[i] |= w->w_rtf->words[i];
-		}
-	      bs->rtf->n_keys += w->w_rtf->n_keys;
-	      hjoin_rtf_destroy (w->w_rtf);
-	      w->w_rtf = NULL;
+	      hjoin_rtf_destroy (bs->rtf);
+	      bs->rtf = NULL;
+	      bs->rtf_live_during_spill = false;
+	      bs->px_rtf_aborted = true;
 	    }
-	}
-      if (bs->rtf != NULL)
-	{
-	  /* Keep RTF live so any Phase 2 rows inserted from a nested spilled probe update bs->rtf too. */
-	  bs->rtf_live_during_spill = true;
 	}
     }
   else
     {
-      if (!all_workers_have_rtf || bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
-	{
-	  bs->px_rtf_aborted = true;
-	}
-      hjoin_rtf_destroy (bs->rtf);
-      bs->rtf = NULL;
-    }
-
-  /* 2. Check exact resident budget across radix slabs; shrink res_parts by halves if slabs exceed mem_limit. */
-  if (bs->mem_limit > 0 && res_parts > 0)
-    {
-      size_t raw_rows = 0;
+      bool all_have_rtf = bs->want_rtf;
       for (int wi = 0; wi < n_workers; wi++)
 	{
 	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  if (w == NULL)
+	  if (w != NULL && w->w_rtf == NULL && w->local_rows > 0)
 	    {
-	      continue;
-	    }
-	  for (int s = 0; s < HJOIN_RADIX_SLICES; s++)
-	    {
-	      raw_rows += w->radix_counts[s];
+	      all_have_rtf = false;
 	    }
 	}
-      size_t est_buckets = hjoin_next_pow2 (MAX (raw_rows, (size_t) HJOIN_MIN_BUCKETS));
-      if (res_parts < bs->num_parts || total_res_bytes + est_buckets * sizeof (HJOIN_ENTRY *) > bs->mem_limit)
+      if (all_have_rtf && sum_rows > 0 && sum_rows <= HJOIN_RTF_MAX_BUILD_KEYS)
 	{
-	  size_t part_rows[HJOIN_MAX_NUM_PARTS] = { 0 };
-	  size_t part_bytes[HJOIN_MAX_NUM_PARTS] = { 0 };
 	  for (int wi = 0; wi < n_workers; wi++)
 	    {
 	      HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	      if (w == NULL)
+	      if (w == NULL || w->w_rtf == NULL)
 		{
 		  continue;
 		}
-	      for (int s = 0; s < HJOIN_RADIX_SLICES; s++)
+	      if (bs->rtf == NULL)
 		{
-		  for (HJOIN_ARENA_CHUNK * c = w->radix_chunks[s]; c != NULL; c = c->next)
+		  bs->rtf = w->w_rtf;
+		  w->w_rtf = NULL;
+		}
+	      else
+		{
+		  assert (bs->rtf->word_mask == w->w_rtf->word_mask);
+		  size_t nw = (size_t) (bs->rtf->word_mask + 1);
+		  for (size_t i = 0; i < nw; i++)
 		    {
-		      size_t off = 0;
-		      char *base = hjoin_chunk_data (c);
-		      while (off < c->used)
-			{
-			  HJOIN_ENTRY *e = (HJOIN_ENTRY *) (base + off);
-			  size_t rec = DB_ALIGN (sizeof (HJOIN_ENTRY) + e->tuple_size, 8);
-			  off += rec;
-			  int p = hjoin_part_of_hash (hjoin_mix64 (e->hash32), bs->num_parts);
-			  part_rows[p]++;
-			  part_bytes[p] += rec;
-			}
+		      bs->rtf->words[i] |= w->w_rtf->words[i];
 		    }
+		  bs->rtf->n_keys += w->w_rtf->n_keys;
+		  hjoin_rtf_destroy (w->w_rtf);
+		  w->w_rtf = NULL;
 		}
 	    }
-	  while (res_parts > 0)
+	  if (bs->rtf != NULL)
 	    {
-	      size_t r_rows = 0;
-	      size_t r_bytes = 0;
-	      for (int p = 0; p < res_parts; p++)
-		{
-		  r_rows += part_rows[p];
-		  r_bytes += part_bytes[p];
-		}
-	      size_t nb = hjoin_next_pow2 (MAX (r_rows, (size_t) HJOIN_MIN_BUCKETS));
-	      if (r_bytes + nb * sizeof (HJOIN_ENTRY *) <= bs->mem_limit)
-		{
-		  break;
-		}
-	      res_parts = (res_parts <= 1) ? 0 : (res_parts / 2);
+	      bs->rtf_live_during_spill = true;
 	    }
-	}
-    }
-
-  bool spilled = (res_parts < bs->num_parts);
-  bs->resident_parts = res_parts;
-  bs->spilled = spilled;
-  bs->part0_evicted = (res_parts == 0);
-
-  /* 3. If spilled, flush pre-spill non-resident radix records to bs->build_spill[p] (keep lists open for Phase 2). */
-  if (spilled)
-    {
-      total_res_bytes = 0;
-      for (int wi = 0; wi < n_workers && err == NO_ERROR; wi++)
-	{
-	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  if (w == NULL)
-	    {
-	      continue;
-	    }
-	  for (int s = 0; s < HJOIN_RADIX_SLICES && err == NO_ERROR; s++)
-	    {
-	      for (HJOIN_ARENA_CHUNK * c = w->radix_chunks[s]; c != NULL && err == NO_ERROR; c = c->next)
-		{
-		  size_t off = 0;
-		  char *base = hjoin_chunk_data (c);
-		  while (off < c->used)
-		    {
-		      HJOIN_ENTRY *e = (HJOIN_ENTRY *) (base + off);
-		      size_t rec = DB_ALIGN (sizeof (HJOIN_ENTRY) + e->tuple_size, 8);
-		      off += rec;
-
-		      int p = hjoin_part_of_hash (hjoin_mix64 (e->hash32), bs->num_parts);
-		      if (p < res_parts)
-			{
-			  total_res_rows++;
-			  total_res_bytes += rec;
-			}
-		      else
-			{
-			  err = hjoin_build_open_spill_part (thread_p, bs, p);
-			  if (err != NO_ERROR)
-			    {
-			      break;
-			    }
-			  err = qfile_add_tuple_to_list (thread_p, bs->build_spill[p], hjoin_entry_tuple (e));
-			  if (err != NO_ERROR)
-			    {
-			      break;
-			    }
-			  bs->spilled_rows++;
-			}
-		    }
-		}
-	    }
-	}
-      if (err != NO_ERROR)
-	{
-	  return err;
-	}
-    }
-  else
-    {
-      for (int wi = 0; wi < n_workers; wi++)
-	{
-	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  if (w == NULL)
-	    {
-	      continue;
-	    }
-	  for (int s = 0; s < HJOIN_RADIX_SLICES; s++)
-	    {
-	      total_res_rows += w->radix_counts[s];
-	    }
-	}
-    }
-
-  /* 4. Build shared HT[0] in place via Wave B2 disjoint slice linking (or empty HT if res_parts > 0 for Phase 2). */
-  if (res_parts > 0 && total_res_rows > 0)
-    {
-      size_t n_buckets = hjoin_next_pow2 (MAX (total_res_rows, (size_t) HJOIN_MIN_BUCKETS));
-      size_t max_b = hjoin_max_buckets_for_limit (bs->mem_limit);
-      if (max_b > 0 && n_buckets > max_b)
-	{
-	  n_buckets = max_b;
-	}
-      HJOIN_HT *ht = hjoin_ht_create (n_buckets);
-      if (ht == NULL)
-	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-      ht->max_buckets = max_b;
-      ht->n_entries = total_res_rows;
-      ht->resident_bytes += total_res_bytes;
-
-      hjoin_wave_b2_ctx ctx;
-      ctx.ht = ht;
-      ctx.workers = workers;
-      ctx.n_workers = n_workers;
-      ctx.spilled = spilled;
-      ctx.num_parts = bs->num_parts;
-      ctx.resident_parts = res_parts;
-      ctx.next_slice.store (0, std::memory_order_relaxed);
-
-#if defined (SERVER_MODE)
-      auto *wm = static_cast<parallel_query::worker_manager *> (px_worker_manager_p);
-      if (wm != nullptr && wm->get_reserved_workers () > 1 && total_res_rows >= HJOIN_PX_WAVE_B2_THRESHOLD)
-	{
-	  int b2_workers = MIN (wm->get_reserved_workers (), HJOIN_RADIX_SLICES);
-	  for (int t = 0; t < b2_workers; t++)
-	    {
-	      void *mem = malloc (sizeof (hjoin_wave_b2_task));
-	      if (mem == NULL)
-		{
-		  break;
-		}
-	      hjoin_wave_b2_task *task = placement_new (static_cast<hjoin_wave_b2_task *> (mem), &ctx, wm);
-	      wm->push_task (task);
-	    }
-	  /* Leader participates too while waiting for all Wave B2 slices. */
-	  for (;;)
-	    {
-	      int s = ctx.next_slice.fetch_add (1, std::memory_order_relaxed);
-	      if (s >= HJOIN_RADIX_SLICES)
-		{
-		  break;
-		}
-	      hjoin_wave_b2_run_slice (&ctx, s);
-	    }
-	  wm->wait_workers ();
 	}
       else
-#else
-      (void) px_worker_manager_p;
-#endif /* SERVER_MODE */
 	{
-	  for (int s = 0; s < HJOIN_RADIX_SLICES; s++)
+	  if (!all_have_rtf || sum_rows > HJOIN_RTF_MAX_BUILD_KEYS)
 	    {
-	      hjoin_wave_b2_run_slice (&ctx, s);
+	      bs->px_rtf_aborted = true;
 	    }
+	  hjoin_rtf_destroy (bs->rtf);
+	  bs->rtf = NULL;
 	}
-
-      /* Adopt worker radix chunks into ht->adopted_chunks so inline entries remain valid until ht destroy.
-       * shortcut: a slab also keeps the rows of partitions that spilled after they were stored (each halving of the
-       * resident partitions leaves at most the budget behind), uncounted in resident_bytes until the table is
-       * freed; copy the resident rows out if a build is seen holding several budgets this way. */
-      for (int wi = 0; wi < n_workers; wi++)
-	{
-	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  if (w == NULL)
-	    {
-	      continue;
-	    }
-	  for (int s = 0; s < HJOIN_RADIX_SLICES; s++)
-	    {
-	      if (w->radix_chunks[s] != NULL)
-		{
-		  HJOIN_ARENA_CHUNK *tail = w->radix_chunks[s];
-		  while (tail->next != NULL)
-		    {
-		      tail = tail->next;
-		    }
-		  tail->next = ht->adopted_chunks;
-		  ht->adopted_chunks = w->radix_chunks[s];
-		  w->radix_chunks[s] = NULL;
-		}
-	    }
-	}
-
-      bs->ht0 = ht;
     }
-  else if (res_parts > 0)
+
+  return NO_ERROR;
+}
+
+int
+hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, HJOIN_PX_BUILD_WORKER ** workers,
+				int n_workers, void *px_worker_manager_p)
+{
+  HASHBUILD_PROC_NODE *node = &orig_build_xasl->proc.hashbuild;
+  HJOIN_BUILD_STATE *bs = node->build_state;
+  assert (bs != NULL);
+
+  bs->px_num_threads = (UINT32) MAX (n_workers, 1);
+
+  int err = hjoin_px_build_sweep_inboxes (thread_p, bs, workers, n_workers, false);
+  if (err != NO_ERROR)
     {
-      /* Ensure ht0 is ready in case a nested spilled probe feeds Phase 2 rows into this HASHBUILD_PROC. */
-      bs->ht0 = hjoin_ht_create (HJOIN_MIN_BUCKETS);
-      if (bs->ht0 == NULL)
-	{
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-      bs->ht0->max_buckets = hjoin_max_buckets_for_limit (bs->mem_limit);
+      return err;
     }
 
   bs->px_finalized = true;
-  return NO_ERROR;
-}
-/* *INDENT-ON* */
-
-/*
- * hjoin_build_append_list () - the rows of a worker's file are stored in the build one by one
- */
-static int
-hjoin_build_append_list (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, QFILE_LIST_ID * list, bool in_filter,
-			 DB_VALUE * key_raw, const DB_VALUE ** key_ptrs)
-{
-  QFILE_LIST_SCAN_ID scan;
-  QFILE_TUPLE_RECORD rec = QFILE_TUPLE_RECORD_INITIALIZER;
-  SCAN_CODE sc;
-  int err = NO_ERROR;
-
-  if (qfile_open_list_scan (list, &scan) != NO_ERROR)
+  if (!bs->has_nested_probe)
     {
-      return ER_FAILED;
-    }
-  while (err == NO_ERROR && (sc = qfile_scan_list_next (thread_p, &scan, &rec, PEEK)) == S_SUCCESS)
-    {
-      bool any_null = false;
-
-      for (int i = 0; i < bs->key_cnt && err == NO_ERROR && !any_null; i++)
-	{
-	  bool is_null = false;
-	  bool nc = qfile_col_body_needs_copy (&bs->type_list.column_layout_array[i], bs->type_list.domp[i]);
-
-	  pr_clear_value (&key_raw[i]);
-	  err = qfile_slot_read_column_value (&rec, i, bs->type_list.domp[i], &key_raw[i], nc, &is_null);
-	  if (err == NO_ERROR && !is_null)
-	    {
-	      int crc = hjoin_convert_key_value (&bs->key_domains[i], false, &key_raw[i], &bs->key_conv_buf[i],
-						 &key_ptrs[i]);
-	      if (crc < 0)
-		{
-		  err = ER_FAILED;
-		}
-	      is_null = (crc == 0);
-	    }
-	  any_null = is_null;
-	}
-      if (err == NO_ERROR && !any_null)
-	{
-	  UINT32 h32 = hjoin_hash_key_values (key_ptrs, bs->key_cnt);
-
-	  err = hjoin_build_store_tuple (thread_p, bs, h32, hjoin_mix64 (h32), rec.tpl,
-					 (UINT32) QFILE_GET_TUPLE_LENGTH (rec.tpl), in_filter);
-	}
-      for (int i = 0; i < bs->key_cnt; i++)
-	{
-	  hjoin_clear_val_fast (&bs->key_conv_buf[i]);
-	}
-    }
-  qfile_close_scan (thread_p, &scan);
-  if (err == NO_ERROR && sc == S_ERROR)
-    {
-      err = ER_FAILED;
+      err = hjoin_build_finalize_ht0 (thread_p, bs, px_worker_manager_p);
     }
   return err;
 }
 
-/*
- * hjoin_px_build_leader_append () - the rows workers wrote after the build's first scan ended (the spilled partitions
- *				     of a hash join in the build's input) are added to the build
- *
- * A file of a partition the build keeps on disk is handed over as it is; the rows of a partition the build keeps in
- * memory, and the rows the runtime filter does not know yet, are stored one by one.
- */
-/* *INDENT-OFF* */
 int
 hjoin_px_build_leader_append (THREAD_ENTRY * thread_p, XASL_NODE * orig_build_xasl, HJOIN_PX_BUILD_WORKER ** workers,
 			      int n_workers)
 {
   HJOIN_BUILD_STATE *bs = orig_build_xasl->proc.hashbuild.build_state;
-  DB_VALUE *key_raw = NULL;
-  const DB_VALUE **key_ptrs = NULL;
-  bool in_filter = false;
-  int err = NO_ERROR;
-
   assert (bs != NULL && !bs->finalized);
-
-  for (int wi = 0; wi < n_workers; wi++)
-    {
-      if (workers[wi] != NULL)
-	{
-	  bs->null_key_rows += workers[wi]->local_null_rows;
-	}
-    }
-
-  if (bs->rtf != NULL)
-    {
-      bool mergeable = true;
-
-      for (int wi = 0; wi < n_workers; wi++)
-	{
-	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  if (w != NULL && w->local_rows > 0 && (w->w_rtf == NULL || w->w_rtf->word_mask != bs->rtf->word_mask))
-	    {
-	      mergeable = false;
-	    }
-	}
-      if (mergeable)
-	{
-	  size_t nw = (size_t) (bs->rtf->word_mask + 1);
-
-	  for (int wi = 0; wi < n_workers; wi++)
-	    {
-	      HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	      if (w == NULL || w->w_rtf == NULL || w->local_rows == 0)
-		{
-		  continue;
-		}
-	      for (size_t i = 0; i < nw; i++)
-		{
-		  bs->rtf->words[i] |= w->w_rtf->words[i];
-		}
-	      bs->rtf->n_keys += w->w_rtf->n_keys;
-	    }
-	  in_filter = true;
-	}
-      else
-	{
-	  /* the filter would not know these rows: the build goes on without one */
-	  hjoin_rtf_destroy (bs->rtf);
-	  bs->rtf = NULL;
-	  bs->rtf_live_during_spill = false;
-	  bs->px_rtf_aborted = true;
-	}
-    }
-
-  for (int p = 0; p < bs->num_parts && err == NO_ERROR; p++)
-    {
-      for (int wi = 0; wi < n_workers && err == NO_ERROR; wi++)
-	{
-	  HJOIN_PX_BUILD_WORKER *w = workers[wi];
-	  QFILE_LIST_ID *list = (w != NULL) ? w->w_build_spill[p] : NULL;
-
-	  if (list == NULL)
-	    {
-	      continue;
-	    }
-	  w->w_build_spill[p] = NULL;
-	  if (list->tuple_cnt > 0 && p >= bs->resident_parts && (bs->rtf == NULL || in_filter))
-	    {
-	      assert (bs->spilled);
-	      try
-		{
-		  bs->extra_build_spill[p].push_back (list);
-		}
-	      catch (const std::bad_alloc &)
-		{
-		  qfile_destroy_list (thread_p, list);
-		  QFILE_FREE_AND_INIT_LIST_ID (list);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID *));
-		  err = ER_OUT_OF_VIRTUAL_MEMORY;
-		  break;
-		}
-	      bs->total_rows += (UINT64) list->tuple_cnt;
-	      bs->spilled_rows += (UINT64) list->tuple_cnt;
-	      continue;
-	    }
-	  if (list->tuple_cnt > 0)
-	    {
-	      if (key_raw == NULL)
-		{
-		  key_raw = (DB_VALUE *) calloc (bs->key_cnt, sizeof (DB_VALUE));
-		  key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * bs->key_cnt);
-		  if (key_raw == NULL || key_ptrs == NULL)
-		    {
-		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			      sizeof (DB_VALUE) * bs->key_cnt);
-		      err = ER_OUT_OF_VIRTUAL_MEMORY;
-		    }
-		  else
-		    {
-		      for (int i = 0; i < bs->key_cnt; i++)
-			{
-			  db_make_null (&key_raw[i]);
-			}
-		    }
-		}
-	      if (err == NO_ERROR)
-		{
-		  err = hjoin_build_append_list (thread_p, bs, list, in_filter, key_raw, key_ptrs);
-		}
-	    }
-	  qfile_destroy_list (thread_p, list);
-	  QFILE_FREE_AND_INIT_LIST_ID (list);
-	}
-    }
-
-  if (bs->rtf != NULL && bs->total_rows > HJOIN_RTF_MAX_BUILD_KEYS)
-    {
-      hjoin_rtf_destroy (bs->rtf);
-      bs->rtf = NULL;
-      bs->rtf_live_during_spill = false;
-    }
-
-  if (key_raw != NULL)
-    {
-      for (int i = 0; i < bs->key_cnt; i++)
-	{
-	  pr_clear_value (&key_raw[i]);
-	}
-    }
-  free (key_raw);
-  free (key_ptrs);
-  return err;
+  return hjoin_px_build_sweep_inboxes (thread_p, bs, workers, n_workers, true);
 }
-/* *INDENT-ON* */
 
 /*
  * ============================================================================
@@ -3482,12 +5167,260 @@ hjoin_upstream_restore (THREAD_ENTRY * thread_p, const HJOIN_UPSTREAM_TUPLE * up
 
 /*
  * ============================================================================
- * TARGET_HASH_PROBE Lifecycle & Streaming Probe State Machine
+ * TARGET_HASH_PROBE Lifecycle, Co-operative Probe Spill & Streaming State Machine
  * ============================================================================
  */
 
+static void
+hjoin_probe_exch_destroy (THREAD_ENTRY * thread_p, hjoin_probe_exch * exch)
+{
+  if (exch == NULL)
+    {
+      return;
+    }
+  if (exch->lanes != NULL)
+    {
+      for (int l = 0; l < exch->num_lanes; l++)
+	{
+	  if (exch->lanes[l].store_inited)
+	    {
+	      hjoin_spill_store_destroy (thread_p, &exch->lanes[l].store);
+	      exch->lanes[l].store_inited = false;
+	    }
+	  hjoin_free_batches (exch->lanes[l].inbox_head);
+	  exch->lanes[l].inbox_head = NULL;
+	  exch->lanes[l].inbox_tail = NULL;
+	}
+      delete[]exch->lanes;
+      exch->lanes = NULL;
+    }
+  delete exch;
+}
+
+static void
+hjoin_probe_exch_push_batch (hjoin_probe_exch_lane * lane, HJOIN_EXCH_BATCH * batch)
+{
+  batch->next = NULL;
+/* *INDENT-OFF* */
+  std::lock_guard<std::mutex> lk (lane->inbox_mu);
+/* *INDENT-ON* */
+  if (lane->inbox_tail != NULL)
+    {
+      lane->inbox_tail->next = batch;
+      lane->inbox_tail = batch;
+    }
+  else
+    {
+      lane->inbox_head = batch;
+      lane->inbox_tail = batch;
+    }
+}
+
 static int
-hjoin_probe_spill_current_row (THREAD_ENTRY * thread_p, HJOIN_PROBE_STATE * ps, int part)
+hjoin_probe_exch_drain_lane (THREAD_ENTRY * thread_p, hjoin_probe_exch * exch, hjoin_probe_exch_lane * lane,
+			     bool blocking, bool capture_err_msg)
+{
+/* *INDENT-OFF* */
+  std::unique_lock<std::mutex> owner_lk (lane->owner_mu, std::defer_lock);
+  if (blocking)
+    {
+      owner_lk.lock ();
+    }
+  else if (!owner_lk.try_lock ())
+    {
+      return NO_ERROR;
+    }
+
+  int err = NO_ERROR;
+  for (;;)
+    {
+      HJOIN_EXCH_BATCH *head = NULL;
+      {
+	std::lock_guard<std::mutex> lk (lane->inbox_mu);
+	head = lane->inbox_head;
+	lane->inbox_head = NULL;
+	lane->inbox_tail = NULL;
+      }
+      if (head == NULL)
+	{
+	  break;
+	}
+      if (err == NO_ERROR && exch->error_code.load (std::memory_order_acquire) == NO_ERROR && !lane->store_inited)
+	{
+	  int local_parts = exch->num_parts >> exch->lane_bits;
+	  err = hjoin_spill_store_init (&lane->store, exch->query_id, local_parts, exch->bps, lane->max_slots);
+	  if (err == NO_ERROR)
+	    {
+	      lane->store.stream_flush = true;
+	      lane->store_inited = true;
+	    }
+	  else
+	    {
+	      int actual = (er_errid () != NO_ERROR) ? er_errid () : err;
+#if defined (SERVER_MODE)
+	      if (capture_err_msg)
+		{
+		  exch->err_msgs.move_top_error_message_to_this ();
+		}
+#else
+	      (void) capture_err_msg;
+#endif
+	      int expected = NO_ERROR;
+	      exch->error_code.compare_exchange_strong (expected, actual, std::memory_order_acq_rel);
+	      err = actual;
+	    }
+	}
+      while (head != NULL)
+	{
+	  HJOIN_EXCH_BATCH *b = head;
+	  head = b->next;
+	  if (err == NO_ERROR && exch->error_code.load (std::memory_order_acquire) == NO_ERROR)
+	    {
+	      char *base = hjoin_exch_batch_data (b);
+	      UINT32 off = 0;
+	      while (off < b->used)
+		{
+		  HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+		  UINT32 tsz = hjoin_rec_tuple_size (rec);
+		  off += (UINT32) hjoin_rec_total_bytes (tsz);
+		  int p = hjoin_part_of_hash (hjoin_mix64 (rec->hash32), exch->num_parts);
+		  assert ((p & ((1 << exch->lane_bits) - 1)) == lane->lane_id);
+		  int lp = p >> exch->lane_bits;
+		  err = hjoin_spill_store_insert (thread_p, &lane->store, lp, rec->hash32, hjoin_rec_tuple (rec), tsz);
+		  if (err != NO_ERROR)
+		    {
+		      int actual = (er_errid () != NO_ERROR) ? er_errid () : err;
+#if defined (SERVER_MODE)
+		      if (capture_err_msg)
+			{
+			  exch->err_msgs.move_top_error_message_to_this ();
+			}
+#else
+		      (void) capture_err_msg;
+#endif
+		      int expected = NO_ERROR;
+		      exch->error_code.compare_exchange_strong (expected, actual, std::memory_order_acq_rel);
+		      err = actual;
+		      break;
+		    }
+		}
+	    }
+	  free (b);
+	}
+      if (err != NO_ERROR)
+	{
+	  break;
+	}
+    }
+  return err;
+/* *INDENT-ON* */
+}
+
+static void
+hjoin_probe_compute_store_budget (const HJOIN_BUILD_STATE * bs, int *out_bps, size_t * out_max_slots)
+{
+  if (bs->mem_limit == 0)
+    {
+      *out_bps = bs->bps;
+      *out_max_slots = 0;
+      return;
+    }
+  UINT64 ht0_bytes = (bs->ht0 != NULL) ? (UINT64) bs->ht0->resident_bytes : 0ULL;
+  UINT64 s2_bytes = (bs->s2_bloom != NULL) ? (UINT64) bs->s2_bloom->total_bytes : 0ULL;
+  UINT64 used = ht0_bytes + s2_bytes;
+  UINT64 avail = (bs->mem_limit > used) ? (bs->mem_limit - used) : 0ULL;
+  UINT32 sp = MAX (bs->spilled_parts, 1U);
+  int pbps = bs->bps;
+  while (pbps > 1 && (UINT64) sp * (UINT64) hjoin_slot_alloc_bytes (pbps) > avail)
+    {
+      pbps >>= 1;
+    }
+  /* Guarantee at least 1 output slot per spilled partition (16 KiB at bps=1) to prevent partial-page thrashing. */
+  size_t mslots = (size_t) (avail / (UINT64) hjoin_slot_alloc_bytes (pbps));
+  if (mslots < (size_t) sp)
+    {
+      pbps = 1;
+      mslots = (size_t) sp;
+    }
+  *out_bps = pbps;
+  *out_max_slots = mslots;
+}
+
+/* Caller must hold lps->spill_merge_mutex. */
+static int
+hjoin_probe_ensure_exch (HJOIN_PROBE_STATE * lps)
+{
+  if (lps->probe_exch != NULL)
+    {
+      return NO_ERROR;
+    }
+  HJOIN_BUILD_STATE *bs = lps->build_state;
+  assert (bs != NULL && bs->spilled);
+
+  int pbps = 1;
+  size_t total_slots = 0;
+  hjoin_probe_compute_store_budget (bs, &pbps, &total_slots);
+
+  int est_w = (lps->root_xasl != NULL && lps->root_xasl->parallelism > 1)
+    ? lps->root_xasl->parallelism : prm_get_integer_value (PRM_ID_PARALLELISM);
+  int want = (int) hjoin_next_pow2 ((size_t) MIN (MAX (est_w, 2), 16));
+  if (want > bs->num_parts)
+    {
+      want = bs->num_parts;
+    }
+
+  hjoin_probe_exch *exch = NULL;
+/* *INDENT-OFF* */
+  try
+    {
+      exch = new hjoin_probe_exch ();
+      exch->lanes = new hjoin_probe_exch_lane[want] ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      delete exch;
+      exch = NULL;
+    }
+/* *INDENT-ON* */
+  if (exch == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      sizeof (hjoin_probe_exch) + (size_t) want * sizeof (hjoin_probe_exch_lane));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  exch->num_lanes = want;
+  exch->lane_bits = hjoin_log2_pow2 ((size_t) want);
+  exch->num_parts = bs->num_parts;
+  exch->bps = pbps;
+  exch->query_id = lps->query_id;
+  for (int l = 0; l < want; l++)
+    {
+      exch->lanes[l].lane_id = l;
+      if (total_slots == 0)
+	{
+	  exch->lanes[l].max_slots = 0;
+	}
+      else
+	{
+	  size_t local_spilled = 0;
+	  for (int p = l; p < bs->num_parts; p += want)
+	    {
+	      if (!hjoin_part_is_resident (bs, p))
+		{
+		  local_spilled++;
+		}
+	    }
+	  exch->lanes[l].max_slots = MAX ((size_t) 1, local_spilled);
+	}
+    }
+
+  lps->probe_exch = exch;
+  return NO_ERROR;
+}
+
+static int
+hjoin_probe_spill_current_row (THREAD_ENTRY * thread_p, HJOIN_PROBE_STATE * ps, UINT32 h32, int part)
 {
   UINT32 tpl_size = 0;
   int err = hjoin_upstream_pack (&ps->upstream, &tpl_size);
@@ -3496,18 +5429,73 @@ hjoin_probe_spill_current_row (THREAD_ENTRY * thread_p, HJOIN_PROBE_STATE * ps, 
       return err;
     }
 
-  if (ps->probe_spill[part] == NULL)
+  if (ps->worker_exch != NULL)
     {
-      int ls_flag = ps->is_worker ? (QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF) : QFILE_FLAG_ALL;
-      ps->probe_spill[part] = qfile_open_list (thread_p, &ps->upstream.type_list, NULL, ps->query_id, ls_flag, NULL);
-      if (ps->probe_spill[part] == NULL)
+      hjoin_probe_exch *exch = ps->worker_exch;
+      int ecode = exch->error_code.load (std::memory_order_acquire);
+      if (unlikely (ecode != NO_ERROR))
 	{
-	  return ER_FAILED;
+	  return ecode;
 	}
-      ps->probe_spill_closed[part] = false;
+
+      int owner = (exch->num_lanes > 1) ? (part & (exch->num_lanes - 1)) : 0;
+      size_t rec_len = hjoin_rec_total_bytes (tpl_size);
+      HJOIN_EXCH_BATCH *b = ps->worker_scatter[owner];
+
+      if (b != NULL && (size_t) b->used + rec_len > (size_t) b->cap)
+	{
+	  hjoin_probe_exch_push_batch (&exch->lanes[owner], b);
+	  ps->worker_scatter[owner] = NULL;
+	  b = NULL;
+
+	  err = hjoin_probe_exch_drain_lane (thread_p, exch, &exch->lanes[ps->worker_lane], false, false);
+	  if (err == NO_ERROR && owner != ps->worker_lane)
+	    {
+	      err = hjoin_probe_exch_drain_lane (thread_p, exch, &exch->lanes[owner], false, false);
+	    }
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	}
+
+      if (b == NULL)
+	{
+	  b = hjoin_exch_batch_alloc (rec_len);
+	  if (b == NULL)
+	    {
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  ps->worker_scatter[owner] = b;
+	}
+
+      char *dst = hjoin_exch_batch_data (b) + b->used;
+      ((HJOIN_REC_HDR *) dst)->hash32 = h32;
+      if (tpl_size > 0)
+	{
+	  memcpy (dst + sizeof (HJOIN_REC_HDR), ps->upstream.pack_buf, tpl_size);
+	}
+      b->used += (UINT32) rec_len;
+      b->rows++;
+      ps->spilled_probe_rows++;
+      return NO_ERROR;
     }
 
-  err = qfile_add_tuple_to_list (thread_p, ps->probe_spill[part], ps->upstream.pack_buf);
+  if (!ps->probe_store_inited)
+    {
+      int pbps = 1;
+      size_t mslots = 0;
+      hjoin_probe_compute_store_budget (ps->build_state, &pbps, &mslots);
+      err = hjoin_spill_store_init (&ps->probe_store, ps->query_id, ps->build_state->num_parts, pbps, mslots);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      ps->probe_store.stream_flush = true;
+      ps->probe_store_inited = true;
+    }
+
+  err = hjoin_spill_store_insert (thread_p, &ps->probe_store, part, h32, ps->upstream.pack_buf, tpl_size);
   if (err != NO_ERROR)
     {
       return err;
@@ -3552,15 +5540,21 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
   ps->build_val_pos = spec->build_val_pos;
   ps->join_type = spec->join_type;
   ps->state = HJOIN_PROBE_INIT;
-  ps->curr_entry = NULL;
+  ps->curr_iter.state = 0;
   ps->curr_hash32 = 0;
   ps->matched = false;
   memset (&ps->upstream, 0, sizeof (ps->upstream));
-  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
-    {
-      ps->probe_spill[p] = NULL;
-      ps->probe_spill_closed[p] = false;
-    }
+  memset (&ps->probe_store, 0, sizeof (ps->probe_store));
+  ps->probe_store_inited = false;
+  ps->probe_exch = NULL;
+  ps->worker_exch = NULL;
+  ps->worker_lane = 0;
+  ps->worker_scatter = NULL;
+  ps->p2_started = false;
+  ps->reversed = false;
+  ps->s2_active = (leader_bs != NULL && leader_bs->spilled && leader_bs->s2_bloom != NULL);
+  ps->s2_probed = 0;
+  ps->s2_dropped = 0;
   ps->is_worker = is_worker;
   ps->on_trace = thread_is_on_trace (thread_p);
   ps->exch_worker = false;
@@ -3600,8 +5594,13 @@ hjoin_probe_open_common (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_N
   if (ps->build_state != NULL && ps->build_state->spilled)
     {
       int err = hjoin_upstream_init (root_xasl, probe_xasl, &ps->upstream);
+      if (err == NO_ERROR)
+	{
+	  err = hjoin_upstream_ensure_layout (&ps->upstream);
+	}
       if (err != NO_ERROR)
 	{
+	  hjoin_upstream_clear (&ps->upstream);
 	  free_and_init (ps->probe_key_vals);
 	  free_and_init (ps->build_key_vals);
 	  delete ps;
@@ -3655,10 +5654,11 @@ hjoin_probe_bind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, 
 	}
 
       HASH_PROBE_SPEC_TYPE *orig_spec = &ACCESS_SPEC_HASH_PROBE_SPEC (ox->spec_list);
+      HJOIN_PROBE_STATE *lps = orig_spec->probe_state;
       HJOIN_BUILD_STATE *leader_bs = NULL;
-      if (orig_spec->probe_state != NULL)
+      if (lps != NULL)
 	{
-	  leader_bs = orig_spec->probe_state->build_state;
+	  leader_bs = lps->build_state;
 	}
       else if (orig_spec->build_xasl != NULL && orig_spec->build_xasl->type == HASHBUILD_PROC)
 	{
@@ -3672,6 +5672,36 @@ hjoin_probe_bind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root, 
 	  return err;
 	}
       cx->curr_spec = cx->spec_list;
+
+      /* Attach worker to leader's co-operative probe spill exchange if this stage may spill during Phase 1. */
+      if (lps != NULL && leader_bs != NULL && leader_bs->spilled && !lps->p2_started)
+	{
+	  HJOIN_PROBE_STATE *wps = ACCESS_SPEC_HASH_PROBE_SPEC (cx->spec_list).probe_state;
+	  {
+/* *INDENT-OFF* */
+	    std::lock_guard<std::mutex> lk (lps->spill_merge_mutex);
+/* *INDENT-ON* */
+	    err = hjoin_probe_ensure_exch (lps);
+	  }
+	  if (err != NO_ERROR)
+	    {
+	      hjoin_probe_unbind_worker_chain (thread_p, clone_root, orig_root, true);
+	      return err;
+	    }
+	  wps->worker_exch = lps->probe_exch;
+	  wps->worker_lane =
+	    lps->probe_exch->next_worker_id.fetch_add (1, std::memory_order_relaxed) & (lps->probe_exch->num_lanes - 1);
+	  wps->worker_scatter =
+	    (HJOIN_EXCH_BATCH **) calloc ((size_t) lps->probe_exch->num_lanes, sizeof (HJOIN_EXCH_BATCH *));
+	  if (wps->worker_scatter == NULL)
+	    {
+	      wps->worker_exch = NULL;
+	      hjoin_probe_unbind_worker_chain (thread_p, clone_root, orig_root, true);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (size_t) lps->probe_exch->num_lanes * sizeof (HJOIN_EXCH_BATCH *));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
     }
 
   return NO_ERROR;
@@ -3699,14 +5729,32 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 	  continue;
 	}
 
-      /* Close every worker spill list before transferring ownership to the leader (no membuf -> O(1) connect). */
-      for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
+      if (wps->worker_exch != NULL && wps->worker_scatter != NULL)
 	{
-	  if (wps->probe_spill[p] != NULL && !wps->probe_spill_closed[p])
+	  hjoin_probe_exch *exch = wps->worker_exch;
+	  for (int l = 0; l < exch->num_lanes; l++)
 	    {
-	      qfile_close_list (thread_p, wps->probe_spill[p]);
-	      wps->probe_spill_closed[p] = true;
+	      HJOIN_EXCH_BATCH *b = wps->worker_scatter[l];
+	      wps->worker_scatter[l] = NULL;
+	      if (b == NULL)
+		{
+		  continue;
+		}
+	      if (!has_error && b->used > 0 && exch->error_code.load (std::memory_order_acquire) == NO_ERROR)
+		{
+		  hjoin_probe_exch_push_batch (&exch->lanes[l], b);
+		}
+	      else
+		{
+		  free (b);
+		}
 	    }
+	  if (!has_error && exch->error_code.load (std::memory_order_acquire) == NO_ERROR)
+	    {
+	      (void) hjoin_probe_exch_drain_lane (thread_p, exch, &exch->lanes[wps->worker_lane], true, true);
+	    }
+	  free_and_init (wps->worker_scatter);
+	  wps->worker_exch = NULL;
 	}
 
       HJOIN_PROBE_STATE *lps =
@@ -3734,27 +5782,6 @@ hjoin_probe_unbind_worker_chain (THREAD_ENTRY * thread_p, XASL_NODE * clone_root
 	      hjoin_stat_range_add (&lps->exch_probe_rows, wps->probe_rows, first);
 	      hjoin_stat_range_add (&lps->exch_matched_rows, wps->matched_rows, first);
 	    }
-	  if (!has_error && lps->spill_merge_err == NO_ERROR)
-	    {
-/* *INDENT-OFF* */
-	      for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
-		{
-		  if (wps->probe_spill[p] != NULL && wps->probe_spill[p]->tuple_cnt > 0)
-		    {
-		      try
-			{
-			  lps->extra_probe_spill[p].push_back (wps->probe_spill[p]);
-			  wps->probe_spill[p] = NULL;
-			}
-		      catch (const std::bad_alloc &)
-			{
-			  lps->spill_merge_err = ER_OUT_OF_VIRTUAL_MEMORY;
-			  break;
-			}
-		    }
-		}
-/* *INDENT-ON* */
-	    }
 	}
 
       hjoin_probe_clear (thread_p, cx);
@@ -3773,7 +5800,7 @@ hjoin_probe_reset_row (XASL_NODE * probe_xasl)
   if (ps != NULL)
     {
       ps->state = HJOIN_PROBE_INIT;
-      ps->curr_entry = NULL;
+      ps->curr_iter.state = 0;
       ps->matched = false;
     }
   probe_xasl->next_scan_on = false;
@@ -3830,31 +5857,30 @@ hjoin_probe_clear (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl)
       st->p2_ioreads = (UINT64) MAX (ps->p2_own.ioreads, 0);
       st->p2_probe_rows = ps->phase2_probe_rows;
       st->p2_matched_rows = ps->phase2_matched_rows;
+      st->reversed = ps->reversed;
     }
 
-  for (int p = 0; p < HJOIN_MAX_NUM_PARTS; p++)
+  if (ps->worker_scatter != NULL)
     {
-      if (ps->probe_spill[p] != NULL)
+      int nl = (ps->worker_exch != NULL) ? ps->worker_exch->num_lanes : 0;
+      for (int l = 0; l < nl; l++)
 	{
-	  if (!ps->probe_spill_closed[p])
-	    {
-	      qfile_close_list (thread_p, ps->probe_spill[p]);
-	      ps->probe_spill_closed[p] = true;
-	    }
-	  qfile_destroy_list (thread_p, ps->probe_spill[p]);
-	  QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+	  free_and_init (ps->worker_scatter[l]);
 	}
-/* *INDENT-OFF* */
-      for (QFILE_LIST_ID * extra : ps->extra_probe_spill[p])
-	{
-	  if (extra != NULL)
-	    {
-	      qfile_destroy_list (thread_p, extra);
-	      QFILE_FREE_AND_INIT_LIST_ID (extra);
-	    }
-	}
-/* *INDENT-ON* */
-      ps->extra_probe_spill[p].clear ();
+      free_and_init (ps->worker_scatter);
+      ps->worker_exch = NULL;
+    }
+
+  if (ps->probe_store_inited)
+    {
+      hjoin_spill_store_destroy (thread_p, &ps->probe_store);
+      ps->probe_store_inited = false;
+    }
+
+  if (ps->probe_exch != NULL)
+    {
+      hjoin_probe_exch_destroy (thread_p, ps->probe_exch);
+      ps->probe_exch = NULL;
     }
 
   hjoin_upstream_clear (&ps->upstream);
@@ -4140,7 +6166,8 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	{
 	  return S_END;
 	}
-      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd, ps->curr_entry != NULL) != NO_ERROR)
+      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd, hjoin_ht_iter_has_more (&ps->curr_iter))
+	  != NO_ERROR)
 	{
 	  ps->state = HJOIN_PROBE_DONE;
 	  return S_ERROR;
@@ -4189,9 +6216,44 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
       if (bs->spilled)
 	{
 	  int p = hjoin_part_of_hash (h64, bs->num_parts);
-	  if (p >= bs->resident_parts)
+	  if (!hjoin_part_is_resident (bs, p))
 	    {
-	      if (hjoin_probe_spill_current_row (thread_p, ps, p) != NO_ERROR)
+	      /* Stage 2 per-partition Blocked Bloom check immediately before spilling. */
+	      if (ps->s2_active && bs->s2_bloom != NULL)
+		{
+		  ps->s2_probed++;
+		  if (!hjoin_s2_bloom_test (bs->s2_bloom, p, h32))
+		    {
+		      ps->s2_dropped++;
+		      if (ps->s2_probed == HJOIN_S2_BLOOM_SAMPLE && ps->s2_dropped * 10ULL < ps->s2_probed)
+			{
+			  ps->s2_active = false;
+			}
+		      ps->state = HJOIN_PROBE_DONE;
+		      if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
+			{
+			  hjoin_null_pad_val_list (xasl->val_list);
+			  int pf = hjoin_probe_eval_post_filters (thread_p, xasl, xasl_state);
+			  if (pf < 0)
+			    {
+			      return S_ERROR;
+			    }
+			  if (pf == 0)
+			    {
+			      return S_END;
+			    }
+			  ps->matched_rows++;
+			  return hjoin_probe_emit_downstream (thread_p, xasl, xasl_state, ignore, next_scan_fnc);
+			}
+		      return S_END;
+		    }
+		  if (ps->s2_probed == HJOIN_S2_BLOOM_SAMPLE && ps->s2_dropped * 10ULL < ps->s2_probed)
+		    {
+		      ps->s2_active = false;
+		    }
+		}
+
+	      if (hjoin_probe_spill_current_row (thread_p, ps, h32, p) != NO_ERROR)
 		{
 		  ps->state = HJOIN_PROBE_DONE;
 		  return S_ERROR;
@@ -4222,8 +6284,7 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	  return S_END;
 	}
 
-      size_t b = hjoin_bucket_idx (h64, bs->ht0->bucket_bits);
-      ps->curr_entry = bs->ht0->buckets[b];
+      ps->curr_iter = hjoin_ht_bucket_iter (bs->ht0, h64);
       ps->curr_hash32 = h32;
       ps->state = HJOIN_PROBE_SCAN;
     }
@@ -4233,17 +6294,15 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
       return S_END;
     }
 
-  while (ps->curr_entry != NULL)
+  HJOIN_REC_HDR *e;
+  while ((e = hjoin_ht_iter_next (&ps->curr_iter)) != NULL)
     {
-      HJOIN_ENTRY *e = ps->curr_entry;
-      ps->curr_entry = e->next;
-
       if (e->hash32 != ps->curr_hash32)
 	{
 	  continue;
 	}
 
-      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_entry_tuple (e), ps->key_domains, ps->key_cnt,
+      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), ps->key_domains, ps->key_cnt,
 				       ps->probe_key_vals, ps->build_key_vals);
       if (eq < 0)
 	{
@@ -4256,7 +6315,7 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	}
 
       if (ps->build_val_cnt > 0
-	  && hjoin_decode_build_payload (&bs->type_list, hjoin_entry_tuple (e), xasl->val_list, ps->build_val_pos,
+	  && hjoin_decode_build_payload (&bs->type_list, hjoin_rec_tuple (e), xasl->val_list, ps->build_val_pos,
 					 ps->build_val_cnt, false) != NO_ERROR)
 	{
 	  ps->state = HJOIN_PROBE_DONE;
@@ -4286,7 +6345,7 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
       ps->matched = true;
       if (ps->join_type == JOIN_SEMI)
 	{
-	  ps->curr_entry = NULL;
+	  ps->curr_iter.state = 0;
 	  ps->state = HJOIN_PROBE_DONE;
 	}
 
@@ -4307,7 +6366,8 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	{
 	  return xs;
 	}
-      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd, ps->curr_entry != NULL) != NO_ERROR)
+      if (hjoin_probe_rebind_keys (thread_p, xasl, spec, ps, &xasl_state->vd, hjoin_ht_iter_has_more (&ps->curr_iter))
+	  != NO_ERROR)
 	{
 	  ps->state = HJOIN_PROBE_DONE;
 	  return S_ERROR;
@@ -4527,70 +6587,6 @@ hjoin_p2_join_rows (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * 
   return (xs == S_ERROR) ? ER_FAILED : NO_ERROR;
 }
 
-/* *INDENT-OFF* */
-static int
-hjoin_merge_spill_extras (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** base_p, bool * base_closed_p,
-			  std::vector<QFILE_LIST_ID *> &extras)
-{
-  if (*base_p != NULL && !(*base_closed_p))
-    {
-      qfile_close_list (thread_p, *base_p);
-      *base_closed_p = true;
-    }
-
-  for (size_t ei = 0; ei < extras.size (); ei++)
-    {
-      QFILE_LIST_ID *extra = extras[ei];
-      extras[ei] = NULL;
-      if (extra == NULL)
-	{
-	  continue;
-	}
-      if (extra->tuple_cnt == 0)
-	{
-	  qfile_destroy_list (thread_p, extra);
-	  QFILE_FREE_AND_INIT_LIST_ID (extra);
-	  continue;
-	}
-      if (*base_p == NULL || (*base_p)->tuple_cnt == 0)
-	{
-	  if (*base_p != NULL)
-	    {
-	      qfile_destroy_list (thread_p, *base_p);
-	      QFILE_FREE_AND_INIT_LIST_ID (*base_p);
-	    }
-	  *base_p = extra;
-	  *base_closed_p = true;
-	}
-      else if (extra->tfile_vfid != NULL && extra->tfile_vfid->membuf == NULL)
-	{
-	  if (qfile_connect_list (thread_p, *base_p, extra) != NO_ERROR)
-	    {
-	      qfile_destroy_list (thread_p, extra);
-	      QFILE_FREE_AND_INIT_LIST_ID (extra);
-	      return ER_FAILED;
-	    }
-	}
-      else
-	{
-	  QFILE_LIST_ID *merged = qfile_combine_two_list (thread_p, *base_p, extra, QFILE_FLAG_ALL);
-	  qfile_destroy_list (thread_p, *base_p);
-	  QFILE_FREE_AND_INIT_LIST_ID (*base_p);
-	  qfile_destroy_list (thread_p, extra);
-	  QFILE_FREE_AND_INIT_LIST_ID (extra);
-	  if (merged == NULL)
-	    {
-	      return ER_FAILED;
-	    }
-	  *base_p = merged;
-	  *base_closed_p = true;
-	}
-    }
-  extras.clear ();
-  return NO_ERROR;
-}
-/* *INDENT-ON* */
-
 static int
 hjoin_ensure_root_list_appendable (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
 {
@@ -4616,11 +6612,136 @@ hjoin_ensure_root_list_appendable (THREAD_ENTRY * thread_p, XASL_NODE * root_xas
   return NO_ERROR;
 }
 
+/*
+ * ============================================================================
+ * Phase 2 Partition Execution Helpers (Role Reversal, Depth-2, Parallel Waves)
+ * ============================================================================
+ */
+
+/* *INDENT-OFF* */
+struct hjoin_p2_part
+{
+  hjoin_part_data build_part;
+  hjoin_part_data probe_part;
+  int depth = 1;
+  bool reversed = false;
+};
+/* *INDENT-ON* */
+
+static inline UINT64
+hjoin_p2_est_ht_bytes (const hjoin_part_data * d, UINT64 mem_limit)
+{
+  size_t nb = hjoin_next_pow2 (MAX ((size_t) MIN (d->total_tuples, (UINT64) (1ULL << 24)), (size_t) HJOIN_MIN_BUCKETS));
+  size_t max_b = hjoin_max_buckets_for_limit (mem_limit);
+  if (max_b > 0 && nb > max_b)
+    {
+      nb = max_b;
+    }
+  return (UINT64) sizeof (HJOIN_HT) + d->total_bytes + (UINT64) nb * sizeof (uintptr_t)
+    + (d->total_tuples / 4ULL) * (UINT64) sizeof (HJOIN_COLL_NODE);
+}
+
+static int
+hjoin_p2_load_ht_chunk (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * scan, HJOIN_REC_HDR ** lookahead_p, bool * eof_p,
+			UINT64 est_rem_tuples, UINT64 budget, HJOIN_HT ** ht_out)
+{
+  *ht_out = NULL;
+  size_t init_nb =
+    hjoin_next_pow2 (MAX ((size_t) MIN (est_rem_tuples, (UINT64) (1ULL << 24)), (size_t) HJOIN_MIN_BUCKETS));
+  size_t max_b = hjoin_max_buckets_for_limit (budget);
+  if (max_b > 0 && init_nb > max_b)
+    {
+      init_nb = max_b;
+    }
+
+  HJOIN_HT *ht_p = hjoin_ht_create (init_nb);
+  if (ht_p == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ht_p->max_buckets = max_b;
+
+  int err = NO_ERROR;
+  while (!(*eof_p))
+    {
+      if (ht_p->n_entries > 0 && budget > 0 && (UINT64) ht_p->resident_bytes >= budget)
+	{
+	  break;
+	}
+      HJOIN_REC_HDR *rec = *lookahead_p;
+      UINT32 h32 = rec->hash32;
+      UINT32 tsz = hjoin_rec_tuple_size (rec);
+      err = hjoin_ht_insert_tuple_copy (ht_p, h32, hjoin_mix64 (h32), hjoin_rec_tuple (rec), tsz, false);
+      if (err != NO_ERROR)
+	{
+	  break;
+	}
+
+      SCAN_CODE sc = hjoin_part_scan_next (thread_p, scan, lookahead_p);
+      if (sc == S_ERROR)
+	{
+	  err = ER_FAILED;
+	  break;
+	}
+      if (sc == S_END)
+	{
+	  *eof_p = true;
+	}
+    }
+
+  if (err != NO_ERROR)
+    {
+      hjoin_ht_destroy (ht_p);
+      return err;
+    }
+  *ht_out = ht_p;
+  return NO_ERROR;
+}
+
+static int
+hjoin_p2_load_ht_whole (THREAD_ENTRY * thread_p, const hjoin_part_data * data, UINT64 budget, HJOIN_HT ** ht_out)
+{
+  *ht_out = NULL;
+  HJOIN_PART_SCANNER sc;
+  hjoin_part_scan_open (&sc, data);
+
+  HJOIN_REC_HDR *rec = NULL;
+  SCAN_CODE s = hjoin_part_scan_next (thread_p, &sc, &rec);
+  if (s == S_ERROR)
+    {
+      hjoin_part_scan_close (thread_p, &sc);
+      return ER_FAILED;
+    }
+  bool eof = (s == S_END);
+  int err = NO_ERROR;
+  if (!eof)
+    {
+      err = hjoin_p2_load_ht_chunk (thread_p, &sc, &rec, &eof, data->total_tuples, budget, ht_out);
+    }
+  hjoin_part_scan_close (thread_p, &sc);
+  return err;
+}
+
+static inline bool
+hjoin_ht_bucket_has_hash32 (const HJOIN_HT * ht, UINT64 h64, UINT32 h32)
+{
+  HJOIN_HT_ITER it = hjoin_ht_bucket_iter (ht, h64);
+  HJOIN_REC_HDR *e;
+  while ((e = hjoin_ht_iter_next (&it)) != NULL)
+    {
+      if (e->hash32 == h32)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 #if defined (SERVER_MODE)
 
 /*
  * ============================================================================
- * Parallel Phase 2 Spilled-Partition Probe (shared read-only ht_p per partition)
+ * Parallel Phase 2 Spilled-Partition Drain (Small-Part Parallel + Large-Page Wave)
  * ============================================================================
  */
 
@@ -4628,6 +6749,12 @@ struct hjoin_p2_page_ref
 {
   VPID vpid;
   QMGR_TEMP_FILE *tfile;
+};
+
+enum hjoin_p2_wave_mode
+{
+  HJOIN_P2_WAVE_LARGE_PAGES = 0,
+  HJOIN_P2_WAVE_SMALL_PARTS = 1
 };
 
 /*
@@ -4679,13 +6806,17 @@ struct hjoin_p2_px_ctx
   UINT64 *px_stats;
 
   /* Current wave state (leader writes before incrementing wave_gen; workers read-only during wave). */
+  hjoin_p2_wave_mode wave_mode;
   HJOIN_HT *wave_ht;
-  QFILE_LIST_ID *wave_p_list;
-  std::vector<hjoin_p2_page_ref> pages;
-  std::vector<std::vector<uint8_t>> page_matched;
+  bool wave_reversed;
   bool wave_is_multi_chunk;
   bool wave_is_final_chunk;
+  std::vector<hjoin_p2_page_ref> pages;
+  std::vector<std::vector<uint8_t>> page_matched;
   std::atomic<size_t> next_page;
+
+  const std::vector<hjoin_p2_part> *small_parts;
+  std::atomic<size_t> next_small_part;
 
   /* 2-phase generation barrier protecting init handshake and per-partition waves. */
   std::mutex wave_mu;
@@ -4701,9 +6832,10 @@ struct hjoin_p2_px_ctx
   std::mutex stat_mu;
   UINT64 p2_probe_rows;
   UINT64 p2_matched_rows;
-  HJOIN_TRACE_WORK p2_work;	/* the workers' own work: the pages are summed, the time is in p2_usec */
+  HJOIN_TRACE_WORK p2_work;
   HJOIN_STAT_RANGE p2_usec;
   int p2_merged;
+  bool p2_reversed;
 
   hjoin_p2_px_ctx ()
     : root_xasl (nullptr),
@@ -4720,11 +6852,14 @@ struct hjoin_p2_px_ctx
       list_rh (nullptr),
       bv_rh (nullptr),
       px_stats (nullptr),
+      wave_mode (HJOIN_P2_WAVE_LARGE_PAGES),
       wave_ht (nullptr),
-      wave_p_list (nullptr),
+      wave_reversed (false),
       wave_is_multi_chunk (false),
       wave_is_final_chunk (false),
       next_page (0),
+      small_parts (nullptr),
+      next_small_part (0),
       init_done_cnt (0),
       init_failed (false),
       wave_gen (0),
@@ -4734,7 +6869,8 @@ struct hjoin_p2_px_ctx
       p2_matched_rows (0),
       p2_work { 0, 0, 0 },
       p2_usec { 0, 0 },
-      p2_merged (0)
+      p2_merged (0),
+      p2_reversed (false)
   {
   }
 };
@@ -4750,31 +6886,37 @@ public:
       m_stage_xasl (nullptr),
       m_xasl_unpack_info (nullptr),
       m_xasl_cache_entry (nullptr),
-      m_xasl_clone { nullptr, nullptr },
+      m_xasl_clone (XASL_CLONE_INITIALIZER),
       m_xasl_state (nullptr),
       m_vd (nullptr),
       m_scan_func_ptr (nullptr),
+      m_w_upstream {},
+      m_ovf_buf (nullptr),
+      m_ovf_cap (0),
       m_handlers_initialized (false),
+      m_local_reversed (false),
       m_local_probe_rows (0),
       m_local_matched_rows (0),
       m_own { 0, 0, 0 }
   {
-    memset (&m_w_upstream, 0, sizeof (m_w_upstream));
-    m_ovf_rec = QFILE_TUPLE_RECORD_INITIALIZER;
   }
 
-  ~hjoin_p2_worker_task ()
+  ~hjoin_p2_worker_task () override
   {
-    if (m_ctx != nullptr && m_ctx->worker_manager != nullptr)
-      {
-	m_ctx->worker_manager->pop_task ();
-      }
+    assert (m_xasl_state == nullptr);
+    assert (m_scan_func_ptr == nullptr);
+    assert (m_ovf_buf == nullptr);
   }
 
   void retire () override
   {
+    parallel_query::worker_manager *wm = m_ctx->worker_manager;
     this->~hjoin_p2_worker_task ();
     free (this);
+    if (wm != nullptr)
+      {
+	wm->pop_task ();
+      }
   }
 
   void execute (cubthread::entry & thread_ref) override
@@ -4787,18 +6929,18 @@ public:
 					   }
 				       });
 
-    int init_err = initialize (thread_ref);
+    int err_code = initialize (thread_ref);
     {
       std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
-      if (init_err != NO_ERROR)
+      if (err_code != NO_ERROR)
 	{
+	  m_ctx->init_failed = true;
 	  m_ctx->err_messages.move_top_error_message_to_this ();
 	  if (m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
 	    {
 	      m_ctx->interrupt.set_code (
 		parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	    }
-	  m_ctx->init_failed = true;
 	}
       m_ctx->init_done_cnt++;
       if (m_ctx->init_done_cnt == m_ctx->num_workers)
@@ -4807,7 +6949,7 @@ public:
 	}
     }
 
-    if (init_err == NO_ERROR)
+    if (err_code == NO_ERROR)
       {
 	wave_loop (thread_ref);
       }
@@ -4816,6 +6958,12 @@ public:
   }
 
 private:
+  void set_worker_error ()
+  {
+    m_ctx->err_messages.move_top_error_message_to_this ();
+    m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+  }
+
   int clone_xasl (cubthread::entry & thread_ref)
   {
     THREAD_ENTRY *main_thread_p = thread_get_main_thread (m_parent_thread_p);
@@ -4938,12 +7086,15 @@ private:
     m_stage_xasl = cx;
 
     err_code = hjoin_upstream_init (m_xasl, m_stage_xasl, &m_w_upstream);
+    if (err_code == NO_ERROR)
+      {
+	err_code = hjoin_upstream_ensure_layout (&m_w_upstream);
+      }
     if (err_code != NO_ERROR)
       {
 	return err_code;
       }
 
-    /* Open any downstream non-TARGET_HASH_PROBE scans strictly below m_stage_xasl and bind the probe states. */
     int downstream_depth = 0;
     err_code = hjoin_worker_open_chain (&thread_ref, m_xasl, m_stage_xasl->scan_ptr, m_ctx->root_xasl,
 					&m_ctx->pre_exec_info, m_ctx->query_id, m_vd, &downstream_depth);
@@ -4964,7 +7115,6 @@ private:
 	memset (m_scan_func_ptr, 0, (size_t) (downstream_depth + 1) * sizeof (UINTPTR));
       }
 
-    /* this worker is the outer of the scan after the stage: that scan may hold its rows across the spilled rows */
     qexec_nl_batch_arm_phase2 (&thread_ref, m_xasl, m_stage_xasl);
 
     if (m_ctx->is_buildvalue)
@@ -4985,7 +7135,6 @@ private:
     return NO_ERROR;
   }
 
-  /* a joined row goes on to the scans after the stage or to the result: not the stage's own work */
   bool emit_row (cubthread::entry & thread_ref)
   {
     HJOIN_TRACE_MARK mark;
@@ -5008,19 +7157,21 @@ private:
       {
 	bool ok = m_ctx->is_buildvalue ? m_ctx->bv_rh->write (&thread_ref)
 	  : m_ctx->list_rh->write (&thread_ref, m_xasl->outptr_list);
-	if (!ok && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	if (!ok || m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
 	  {
-	    m_ctx->err_messages.move_top_error_message_to_this ();
-	    m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    if (!ok && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	      {
+		set_worker_error ();
+	      }
+	    return false;
 	  }
-	return ok && (m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT);
+	return true;
       }
 
     m_stage_xasl->scan_ptr->next_scan_on = false;
     if (qexec_reset_sa_inner_scan_block (&thread_ref, m_stage_xasl->scan_ptr) == S_ERROR)
       {
-	m_ctx->err_messages.move_top_error_message_to_this ();
-	m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	set_worker_error ();
 	return false;
       }
     if (m_stage_xasl->scan_ptr->memoize_storage != nullptr)
@@ -5031,7 +7182,6 @@ private:
     return join_rows (thread_ref);
   }
 
-  /* the rows the scans after the stage have, for the row handed to them or for the rows they held */
   bool join_rows (cubthread::entry & thread_ref)
   {
     SCAN_CODE xs = S_END;
@@ -5044,31 +7194,428 @@ private:
 	  {
 	    if (!ok && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
 	      {
-		m_ctx->err_messages.move_top_error_message_to_this ();
-		m_ctx->interrupt.set_code (
-		  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		set_worker_error ();
 	      }
 	    return false;
 	  }
       }
     if (xs == S_ERROR)
       {
-	m_ctx->err_messages.move_top_error_message_to_this ();
-	m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	set_worker_error ();
 	return false;
       }
     return true;
   }
 
-  void run_one_wave (cubthread::entry & thread_ref)
+  /* Probe one normal (non-reversed) probe spill record against ht_p (which may be nullptr for empty build LEFT/ANTI). */
+  bool probe_one_normal (cubthread::entry & thread_ref, HASH_PROBE_SPEC_TYPE * spec, HJOIN_PROBE_STATE * wps,
+			 HJOIN_BUILD_STATE * bs, HJOIN_HT * ht_p, HJOIN_REC_HDR * p_hdr, uint8_t * matched_slot,
+			 bool is_final_chunk)
+  {
+    bool already_matched = (matched_slot != nullptr && *matched_slot != 0);
+    if (already_matched && (wps->join_type == JOIN_SEMI || wps->join_type == JOIN_ANTI))
+      {
+	return true;
+      }
+
+    m_local_probe_rows++;
+
+    if (ht_p == nullptr)
+      {
+	QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (p_hdr), 0, &m_w_upstream.type_list);
+	if (hjoin_upstream_restore (&thread_ref, &m_w_upstream, m_xasl, m_stage_xasl, &p_rec, m_xasl_state) != NO_ERROR)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	hjoin_null_pad_val_list (m_stage_xasl->val_list);
+	int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
+	if (pf < 0)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	if (pf > 0)
+	  {
+	    m_local_matched_rows++;
+	    return emit_row (thread_ref);
+	  }
+	return true;
+      }
+
+    UINT32 ph32 = p_hdr->hash32;
+    UINT64 ph64 = hjoin_mix64 (ph32);
+    bool has_cand = (ht_p->n_entries > 0) && hjoin_ht_bucket_has_hash32 (ht_p, ph64, ph32);
+
+    if (!has_cand)
+      {
+	if (!is_final_chunk || already_matched || (wps->join_type != JOIN_LEFT && wps->join_type != JOIN_ANTI))
+	  {
+	    return true;
+	  }
+	QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (p_hdr), 0, &m_w_upstream.type_list);
+	if (hjoin_upstream_restore (&thread_ref, &m_w_upstream, m_xasl, m_stage_xasl, &p_rec, m_xasl_state) != NO_ERROR)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	hjoin_null_pad_val_list (m_stage_xasl->val_list);
+	int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
+	if (pf < 0)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	if (pf > 0)
+	  {
+	    m_local_matched_rows++;
+	    return emit_row (thread_ref);
+	  }
+	return true;
+      }
+
+    QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+    qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (p_hdr), 0, &m_w_upstream.type_list);
+    if (hjoin_upstream_restore (&thread_ref, &m_w_upstream, m_xasl, m_stage_xasl, &p_rec, m_xasl_state) != NO_ERROR)
+      {
+	set_worker_error ();
+	return false;
+      }
+
+    UINT32 eval_h32 = 0;
+    int krc = hjoin_probe_eval_keys (&thread_ref, spec, wps, m_vd, &eval_h32);
+    if (krc < 0)
+      {
+	set_worker_error ();
+	return false;
+      }
+
+    bool row_matched_now = false;
+    if (krc > 0)
+      {
+	HJOIN_HT_ITER it = hjoin_ht_bucket_iter (ht_p, ph64);
+	HJOIN_REC_HDR *e;
+	while ((e = hjoin_ht_iter_next (&it)) != nullptr)
+	  {
+	    if (e->hash32 != ph32)
+	      {
+		continue;
+	      }
+	    int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), wps->key_domains, wps->key_cnt,
+					     wps->probe_key_vals, wps->build_key_vals);
+	    if (eq < 0)
+	      {
+		set_worker_error ();
+		return false;
+	      }
+	    if (eq == 0)
+	      {
+		continue;
+	      }
+
+	    if (wps->build_val_cnt > 0
+		&& hjoin_decode_build_payload (&bs->type_list, hjoin_rec_tuple (e), m_stage_xasl->val_list,
+					       wps->build_val_pos, wps->build_val_cnt, true) != NO_ERROR)
+	      {
+		set_worker_error ();
+		return false;
+	      }
+
+	    if (m_stage_xasl->during_join_pred != nullptr)
+	      {
+		DB_LOGICAL dj = eval_pred (&thread_ref, m_stage_xasl->during_join_pred, m_vd, nullptr);
+		if (dj == V_ERROR)
+		  {
+		    set_worker_error ();
+		    return false;
+		  }
+		if (dj != V_TRUE)
+		  {
+		    continue;
+		  }
+	      }
+
+	    row_matched_now = true;
+	    if (matched_slot != nullptr)
+	      {
+		*matched_slot = 1;
+	      }
+	    if (wps->join_type == JOIN_ANTI)
+	      {
+		break;
+	      }
+
+	    int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
+	    if (pf < 0)
+	      {
+		set_worker_error ();
+		return false;
+	      }
+	    if (pf > 0)
+	      {
+		m_local_matched_rows++;
+		if (!emit_row (thread_ref))
+		  {
+		    return false;
+		  }
+		if (hjoin_probe_rebind_keys (&thread_ref, m_stage_xasl, spec, wps, m_vd,
+					     hjoin_ht_iter_has_more (&it) && wps->join_type != JOIN_SEMI) != NO_ERROR)
+		  {
+		    set_worker_error ();
+		    return false;
+		  }
+	      }
+
+	    if (wps->join_type == JOIN_SEMI)
+	      {
+		break;
+	      }
+	  }
+      }
+
+    if (is_final_chunk && (wps->join_type == JOIN_LEFT || wps->join_type == JOIN_ANTI)
+	&& !(row_matched_now || already_matched))
+      {
+	hjoin_null_pad_val_list (m_stage_xasl->val_list);
+	int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
+	if (pf < 0)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	if (pf > 0)
+	  {
+	    m_local_matched_rows++;
+	    return emit_row (thread_ref);
+	  }
+      }
+
+    return true;
+  }
+
+  /* Probe one reversed (JOIN_INNER) build spill record against ht_p (which holds probe upstream tuples). */
+  bool probe_one_reversed (cubthread::entry & thread_ref, HASH_PROBE_SPEC_TYPE * spec, HJOIN_PROBE_STATE * wps,
+			   HJOIN_BUILD_STATE * bs, HJOIN_HT * ht_p, HJOIN_REC_HDR * b_hdr)
+  {
+    assert (wps->join_type == JOIN_INNER);
+    m_local_probe_rows++;
+
+    if (ht_p == nullptr || ht_p->n_entries == 0)
+      {
+	return true;
+      }
+
+    UINT32 bh32 = b_hdr->hash32;
+    UINT64 bh64 = hjoin_mix64 (bh32);
+    char *build_tpl = hjoin_rec_tuple (b_hdr);
+
+    HJOIN_HT_ITER it = hjoin_ht_bucket_iter (ht_p, bh64);
+    HJOIN_REC_HDR *pe;
+    while ((pe = hjoin_ht_iter_next (&it)) != nullptr)
+      {
+	if (pe->hash32 != bh32)
+	  {
+	    continue;
+	  }
+	QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (pe), 0, &m_w_upstream.type_list);
+	if (hjoin_upstream_restore (&thread_ref, &m_w_upstream, m_xasl, m_stage_xasl, &p_rec, m_xasl_state) != NO_ERROR)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+
+	UINT32 ph32 = 0;
+	int krc = hjoin_probe_eval_keys (&thread_ref, spec, wps, m_vd, &ph32);
+	if (krc < 0)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	if (krc == 0)
+	  {
+	    continue;
+	  }
+
+	int eq = hjoin_tuple_keys_equal (&bs->type_list, build_tpl, wps->key_domains, wps->key_cnt,
+					 wps->probe_key_vals, wps->build_key_vals);
+	if (eq < 0)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	if (eq == 0)
+	  {
+	    continue;
+	  }
+
+	if (wps->build_val_cnt > 0
+	    && hjoin_decode_build_payload (&bs->type_list, build_tpl, m_stage_xasl->val_list, wps->build_val_pos,
+					   wps->build_val_cnt, true) != NO_ERROR)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+
+	if (m_stage_xasl->during_join_pred != nullptr)
+	  {
+	    DB_LOGICAL dj = eval_pred (&thread_ref, m_stage_xasl->during_join_pred, m_vd, nullptr);
+	    if (dj == V_ERROR)
+	      {
+		set_worker_error ();
+		return false;
+	      }
+	    if (dj != V_TRUE)
+	      {
+		continue;
+	      }
+	  }
+
+	int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
+	if (pf < 0)
+	  {
+	    set_worker_error ();
+	    return false;
+	  }
+	if (pf > 0)
+	  {
+	    m_local_matched_rows++;
+	    if (!emit_row (thread_ref))
+	      {
+		return false;
+	      }
+	  }
+      }
+    return true;
+  }
+
+  void run_small_parts_wave (cubthread::entry & thread_ref)
+  {
+    HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (m_stage_xasl->spec_list);
+    HJOIN_PROBE_STATE *wps = spec->probe_state;
+    HJOIN_BUILD_STATE *bs = wps->build_state;
+    const std::vector<hjoin_p2_part> & parts = *m_ctx->small_parts;
+    size_t n_parts = parts.size ();
+    bool stop = false;
+
+    while (!stop)
+      {
+	if (m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	  {
+	    break;
+	  }
+	bool continue_checking = false;
+	if (logtb_is_interrupted_tran (&thread_ref, false, &continue_checking, thread_ref.tran_index))
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	    m_ctx->err_messages.move_top_error_message_to_this ();
+	    m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD);
+	    break;
+	  }
+
+	size_t idx = m_ctx->next_small_part.fetch_add (1, std::memory_order_relaxed);
+	if (idx >= n_parts)
+	  {
+	    break;
+	  }
+
+	const hjoin_p2_part & part = parts[idx];
+	HJOIN_HT *local_ht = nullptr;
+	const hjoin_part_data *outer_data = nullptr;
+	UINT64 part_budget = (bs->mem_limit > 0) ? (bs->mem_limit / (UINT64) MAX (m_ctx->num_workers, 1)) : 0ULL;
+
+	if (part.build_part.total_tuples == 0)
+	  {
+	    outer_data = &part.probe_part;
+	  }
+	else if (part.reversed)
+	  {
+	    m_local_reversed = true;
+	    if (hjoin_p2_load_ht_whole (&thread_ref, &part.probe_part, part_budget, &local_ht) != NO_ERROR)
+	      {
+		set_worker_error ();
+		break;
+	      }
+	    outer_data = &part.build_part;
+	  }
+	else
+	  {
+	    if (hjoin_p2_load_ht_whole (&thread_ref, &part.build_part, part_budget, &local_ht) != NO_ERROR)
+	      {
+		set_worker_error ();
+		break;
+	      }
+	    outer_data = &part.probe_part;
+	  }
+
+	HJOIN_PART_SCANNER sc;
+	hjoin_part_scan_open (&sc, outer_data);
+	HJOIN_REC_HDR *rec = nullptr;
+	SCAN_CODE rsc = S_END;
+	UINT64 cnt = 0;
+
+	while (!stop && (rsc = hjoin_part_scan_next (&thread_ref, &sc, &rec)) == S_SUCCESS)
+	  {
+	    UINT64 cur_cnt = cnt++;
+	    if ((cur_cnt & 63ULL) == 0)
+	      {
+		if (m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+		  {
+		    stop = true;
+		    break;
+		  }
+		if ((cur_cnt & 255ULL) == 0
+		    && logtb_is_interrupted_tran (&thread_ref, false, &continue_checking, thread_ref.tran_index))
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+		    m_ctx->err_messages.move_top_error_message_to_this ();
+		    m_ctx->interrupt.set_code (
+		      parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD);
+		    stop = true;
+		    break;
+		  }
+	      }
+	    bool ok = part.reversed ? probe_one_reversed (thread_ref, spec, wps, bs, local_ht, rec)
+	      : probe_one_normal (thread_ref, spec, wps, bs, local_ht, rec, nullptr, true);
+	    if (!ok)
+	      {
+		stop = true;
+		break;
+	      }
+	  }
+
+	hjoin_part_scan_close (&thread_ref, &sc);
+	if (!stop && rsc == S_ERROR)
+	  {
+	    set_worker_error ();
+	    stop = true;
+	  }
+	hjoin_null_pad_val_list (m_stage_xasl->val_list);
+	hjoin_ht_destroy (local_ht);
+      }
+
+    if (!stop && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+	&& m_stage_xasl->scan_ptr != nullptr && qexec_nl_batch_flush_worker (m_stage_xasl))
+      {
+	HJOIN_TRACE_MARK mark;
+	hjoin_trace_mark (&thread_ref, &mark);
+	(void) join_rows (thread_ref);
+	hjoin_trace_add (&thread_ref, &mark, &m_own, -1);
+      }
+    hjoin_null_pad_val_list (m_stage_xasl->val_list);
+  }
+
+  void run_large_pages_wave (cubthread::entry & thread_ref)
   {
     HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (m_stage_xasl->spec_list);
     HJOIN_PROBE_STATE *wps = spec->probe_state;
     HJOIN_BUILD_STATE *bs = wps->build_state;
     HJOIN_HT *ht_p = m_ctx->wave_ht;
-    QFILE_LIST_ID *p_list = m_ctx->wave_p_list;
+    bool reversed = m_ctx->wave_reversed;
+    bool use_bm = (!reversed && m_ctx->wave_is_multi_chunk && !m_ctx->page_matched.empty ());
     size_t n_pages = m_ctx->pages.size ();
-    bool use_bm = (m_ctx->wave_is_multi_chunk && !m_ctx->page_matched.empty ());
     bool stop = false;
 
     while (!stop)
@@ -5097,36 +7644,31 @@ private:
 	PAGE_PTR pg = qmgr_get_old_page_read_only (&thread_ref, CONST_CAST (VPID *, &ref.vpid), ref.tfile);
 	if (pg == nullptr)
 	  {
-	    m_ctx->err_messages.move_top_error_message_to_this ();
-	    m_ctx->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    set_worker_error ();
 	    break;
 	  }
 
-	int tpl_cnt = QFILE_GET_TUPLE_COUNT (pg);
-	if (tpl_cnt == QFILE_OVERFLOW_TUPLE_COUNT_FLAG || tpl_cnt <= 0)
+	const HJOIN_SPILL_PAGE_HDR *hdr = hjoin_spill_page_hdr (pg);
+	if (hdr->tuple_cnt == 0 || hdr->used_bytes == 0)
 	  {
 	    qmgr_free_old_page (&thread_ref, pg, ref.tfile);
 	    continue;
 	  }
 
-	bool has_ovf = (QFILE_GET_OVERFLOW_PAGE_ID (pg) != NULL_PAGEID);
-	char *cur_tpl = (char *) pg + QFILE_PAGE_HEADER_SIZE;
 	uint8_t *bm = nullptr;
 	if (use_bm)
 	  {
 	    std::vector<uint8_t> & pbm = m_ctx->page_matched[page_idx];
-	    if (pbm.size () < (size_t) tpl_cnt)
+	    if (pbm.size () < (size_t) hdr->tuple_cnt)
 	      {
 		try
 		  {
-		    pbm.assign ((size_t) tpl_cnt, 0);
+		    pbm.assign ((size_t) hdr->tuple_cnt, 0);
 		  }
 		catch (const std::bad_alloc &)
 		  {
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) tpl_cnt);
-		    m_ctx->err_messages.move_top_error_message_to_this ();
-		    m_ctx->interrupt.set_code (
-		      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) hdr->tuple_cnt);
+		    set_worker_error ();
 		    qmgr_free_old_page (&thread_ref, pg, ref.tfile);
 		    stop = true;
 		    break;
@@ -5135,233 +7677,82 @@ private:
 	    bm = pbm.data ();
 	  }
 
-	for (int t = 0; t < tpl_cnt && !stop; t++)
+	if (unlikely ((hdr->flags & HJOIN_SPAGE_OVERFLOW_HEAD) != 0))
 	  {
-	    QFILE_TUPLE tpl_ptr = nullptr;
-	    if (has_ovf)
+	    HJOIN_REC_HDR *ovf_rec = nullptr;
+	    if (hjoin_part_read_page_overflow (&thread_ref, pg, ref.tfile, &m_ovf_buf, &m_ovf_cap, &ovf_rec) != NO_ERROR)
 	      {
-		if (qfile_assemble_overflow_tuple (&thread_ref, pg, &m_ovf_rec, ref.tfile) != NO_ERROR)
-		  {
-		    m_ctx->err_messages.move_top_error_message_to_this ();
-		    m_ctx->interrupt.set_code (
-		      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    stop = true;
-		    break;
-		  }
-		tpl_ptr = m_ovf_rec.tpl;
+		set_worker_error ();
+		qmgr_free_old_page (&thread_ref, pg, ref.tfile);
+		stop = true;
+		break;
 	      }
-	    else
+	    bool ok = reversed ? probe_one_reversed (thread_ref, spec, wps, bs, ht_p, ovf_rec)
+	      : probe_one_normal (thread_ref, spec, wps, bs, ht_p, ovf_rec, (bm != nullptr) ? &bm[0] : nullptr,
+				  m_ctx->wave_is_final_chunk);
+	    qmgr_free_old_page (&thread_ref, pg, ref.tfile);
+	    if (!ok)
 	      {
-		tpl_ptr = cur_tpl;
+		stop = true;
+		break;
 	      }
-	    cur_tpl += QFILE_GET_TUPLE_LENGTH (cur_tpl);
+	    continue;
+	  }
 
-	    bool already_matched = (bm != nullptr && bm[t] != 0);
-	    if (already_matched && (wps->join_type == JOIN_SEMI || wps->join_type == JOIN_ANTI))
-	      {
-		continue;
-	      }
+	char *base = hjoin_spill_page_data (pg);
+	UINT32 off = 0;
+	UINT32 used = hdr->used_bytes;
+	UINT32 t = 0;
 
-	    if ((t & 63) == 0 && m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	while (off < used && !stop)
+	  {
+	    HJOIN_REC_HDR *rec = (HJOIN_REC_HDR *) (base + off);
+	    UINT32 tsz = hjoin_rec_tuple_size (rec);
+	    off += (UINT32) hjoin_rec_total_bytes (tsz);
+
+	    if ((t & 63U) == 0
+		&& m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
 	      {
 		stop = true;
 		break;
 	      }
 
-	    m_local_probe_rows++;
-
-	    QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
-	    qfile_slot_set_tuple_ptr_and_layout (&p_rec, tpl_ptr, 0, &p_list->type_list);
-
-	    if (hjoin_upstream_restore (&thread_ref, &m_w_upstream, m_xasl, m_stage_xasl, &p_rec, m_xasl_state)
-		!= NO_ERROR)
+	    bool ok = reversed ? probe_one_reversed (thread_ref, spec, wps, bs, ht_p, rec)
+	      : probe_one_normal (thread_ref, spec, wps, bs, ht_p, rec, (bm != nullptr) ? &bm[t] : nullptr,
+				  m_ctx->wave_is_final_chunk);
+	    if (!ok)
 	      {
-		m_ctx->err_messages.move_top_error_message_to_this ();
-		m_ctx->interrupt.set_code (
-		  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		stop = true;
 		break;
 	      }
-
-	    if (ht_p == nullptr)
-	      {
-		/* Empty build partition: LEFT/ANTI emit unmatched probe rows once. */
-		hjoin_null_pad_val_list (m_stage_xasl->val_list);
-		int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
-		if (pf < 0)
-		  {
-		    m_ctx->err_messages.move_top_error_message_to_this ();
-		    m_ctx->interrupt.set_code (
-		      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    stop = true;
-		    break;
-		  }
-		if (pf > 0)
-		  {
-		    m_local_matched_rows++;
-		    if (!emit_row (thread_ref))
-		      {
-			stop = true;
-			break;
-		      }
-		  }
-		continue;
-	      }
-
-	    UINT32 h32 = 0;
-	    int krc = hjoin_probe_eval_keys (&thread_ref, spec, wps, m_vd, &h32);
-	    if (krc < 0)
-	      {
-		m_ctx->err_messages.move_top_error_message_to_this ();
-		m_ctx->interrupt.set_code (
-		  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		stop = true;
-		break;
-	      }
-
-	    bool row_matched_now = false;
-	    if (krc > 0 && ht_p->n_entries > 0)
-	      {
-		size_t b = hjoin_bucket_idx (hjoin_mix64 (h32), ht_p->bucket_bits);
-		for (HJOIN_ENTRY * e = ht_p->buckets[b]; e != nullptr && !stop; e = e->next)
-		  {
-		    if (e->hash32 != h32)
-		      {
-			continue;
-		      }
-		    int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_entry_tuple (e), wps->key_domains,
-						     wps->key_cnt, wps->probe_key_vals, wps->build_key_vals);
-		    if (eq < 0)
-		      {
-			m_ctx->err_messages.move_top_error_message_to_this ();
-			m_ctx->interrupt.set_code (
-			  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			stop = true;
-			break;
-		      }
-		    if (eq == 0)
-		      {
-			continue;
-		      }
-
-		    if (wps->build_val_cnt > 0
-			&& hjoin_decode_build_payload (&bs->type_list, hjoin_entry_tuple (e), m_stage_xasl->val_list,
-						       wps->build_val_pos, wps->build_val_cnt, true) != NO_ERROR)
-		      {
-			m_ctx->err_messages.move_top_error_message_to_this ();
-			m_ctx->interrupt.set_code (
-			  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			stop = true;
-			break;
-		      }
-
-		    if (m_stage_xasl->during_join_pred != nullptr)
-		      {
-			DB_LOGICAL dj = eval_pred (&thread_ref, m_stage_xasl->during_join_pred, m_vd, nullptr);
-			if (dj == V_ERROR)
-			  {
-			    m_ctx->err_messages.move_top_error_message_to_this ();
-			    m_ctx->interrupt.set_code (
-			      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			    stop = true;
-			    break;
-			  }
-			if (dj != V_TRUE)
-			  {
-			    continue;
-			  }
-		      }
-
-		    row_matched_now = true;
-		    if (bm != nullptr)
-		      {
-			bm[t] = 1;
-		      }
-
-		    if (wps->join_type == JOIN_ANTI)
-		      {
-			break;
-		      }
-
-		    int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
-		    if (pf < 0)
-		      {
-			m_ctx->err_messages.move_top_error_message_to_this ();
-			m_ctx->interrupt.set_code (
-			  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			stop = true;
-			break;
-		      }
-		    if (pf > 0)
-		      {
-			m_local_matched_rows++;
-			if (!emit_row (thread_ref))
-			  {
-			    stop = true;
-			    break;
-			  }
-			if (hjoin_probe_rebind_keys (&thread_ref, m_stage_xasl, spec, wps, m_vd,
-						     e->next != nullptr && wps->join_type != JOIN_SEMI) != NO_ERROR)
-			  {
-			    m_ctx->err_messages.move_top_error_message_to_this ();
-			    m_ctx->interrupt.set_code (
-			      parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			    stop = true;
-			    break;
-			  }
-		      }
-
-		    if (wps->join_type == JOIN_SEMI)
-		      {
-			break;
-		      }
-		  }
-	      }
-
-	    if (!stop && m_ctx->wave_is_final_chunk
-		&& (wps->join_type == JOIN_LEFT || wps->join_type == JOIN_ANTI))
-	      {
-		if (!(row_matched_now || already_matched))
-		  {
-		    hjoin_null_pad_val_list (m_stage_xasl->val_list);
-		    int pf = hjoin_probe_eval_post_filters (&thread_ref, m_stage_xasl, m_xasl_state);
-		    if (pf < 0)
-		      {
-			m_ctx->err_messages.move_top_error_message_to_this ();
-			m_ctx->interrupt.set_code (
-			  parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			stop = true;
-			break;
-		      }
-		    if (pf > 0)
-		      {
-			m_local_matched_rows++;
-			if (!emit_row (thread_ref))
-			  {
-			    stop = true;
-			    break;
-			  }
-		      }
-		  }
-	      }
+	    t++;
 	  }
 
 	qmgr_free_old_page (&thread_ref, pg, ref.tfile);
       }
 
-    /* the rows the scans after the stage still hold in a batch are joined before the wave ends */
     if (!stop && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
 	&& m_stage_xasl->scan_ptr != nullptr && qexec_nl_batch_flush_worker (m_stage_xasl))
       {
 	HJOIN_TRACE_MARK mark;
-
 	hjoin_trace_mark (&thread_ref, &mark);
 	(void) join_rows (thread_ref);
 	hjoin_trace_add (&thread_ref, &mark, &m_own, -1);
       }
 
-    /* Clear borrowed build payload slots before the leader destroys wave_ht after the wave barrier. */
     hjoin_null_pad_val_list (m_stage_xasl->val_list);
+  }
+
+  void run_one_wave (cubthread::entry & thread_ref)
+  {
+    if (m_ctx->wave_mode == HJOIN_P2_WAVE_SMALL_PARTS)
+      {
+	run_small_parts_wave (thread_ref);
+      }
+    else
+      {
+	run_large_pages_wave (thread_ref);
+      }
   }
 
   void wave_loop (cubthread::entry & thread_ref)
@@ -5381,7 +7772,6 @@ private:
 	}
 
 	HJOIN_TRACE_MARK mark;
-
 	hjoin_trace_mark (&thread_ref, &mark);
 	run_one_wave (thread_ref);
 	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
@@ -5401,11 +7791,8 @@ private:
   {
     THREAD_ENTRY *main_thread_p = thread_get_main_thread (m_parent_thread_p);
 
-    if (m_ovf_rec.tpl != nullptr)
-      {
-	db_private_free_and_init (&thread_ref, m_ovf_rec.tpl);
-	m_ovf_rec.size = 0;
-      }
+    free_and_init (m_ovf_buf);
+    m_ovf_cap = 0;
 
     if (m_scan_func_ptr != nullptr)
       {
@@ -5431,6 +7818,10 @@ private:
       m_ctx->p2_work.fetches += m_own.fetches;
       m_ctx->p2_work.ioreads += m_own.ioreads;
       hjoin_stat_range_add (&m_ctx->p2_usec, (UINT64) MAX (m_own.usec, 0), m_ctx->p2_merged++ == 0);
+      if (m_local_reversed)
+	{
+	  m_ctx->p2_reversed = true;
+	}
     }
 
     hjoin_upstream_clear (&m_w_upstream);
@@ -5530,67 +7921,56 @@ private:
   VAL_DESCR *m_vd;
   UINTPTR *m_scan_func_ptr;
   HJOIN_UPSTREAM_TUPLE m_w_upstream;
-  QFILE_TUPLE_RECORD m_ovf_rec;
+  char *m_ovf_buf;
+  size_t m_ovf_cap;
   bool m_handlers_initialized;
+  bool m_local_reversed;
   UINT64 m_local_probe_rows;
   UINT64 m_local_matched_rows;
-  HJOIN_TRACE_WORK m_own;	/* reading and joining the spilled rows, without the scans after the stage */
+  HJOIN_TRACE_WORK m_own;
 };
 
 static int
-hjoin_p2_px_collect_pages (THREAD_ENTRY * thread_p, QFILE_LIST_ID * p_list, std::vector<hjoin_p2_page_ref> & out_pages)
+hjoin_p2_px_collect_part_pages (THREAD_ENTRY * thread_p, const hjoin_part_data * data,
+				std::vector<hjoin_p2_page_ref> & out_pages)
 {
   out_pages.clear ();
-  if (p_list == nullptr || p_list->tuple_cnt <= 0)
+  if (data == nullptr || data->total_tuples == 0)
     {
       return NO_ERROR;
     }
 
-  QFILE_LIST_SECTOR_SCAN_INFO sscan;
-  int err = qfile_open_list_sector_scan (thread_p, p_list, &sscan);
-  if (err != NO_ERROR)
-    {
-      return err;
-    }
-
   try
     {
-      if (sscan.sector_info.membuf_tfile != nullptr)
+      out_pages.reserve ((size_t) data->total_pages);
+      for (size_t si = 0; si < data->segs.size (); si++)
 	{
-	  for (int pid = 0; pid <= sscan.sector_info.membuf_tfile->membuf_last; pid++)
+	  const HJOIN_PART_SEG & seg = data->segs[si];
+	  VPID vpid = seg.first_vpid;
+	  while (!VPID_ISNULL (&vpid))
 	    {
-	      hjoin_p2_page_ref ref;
-	      ref.vpid.volid = NULL_VOLID;
-	      ref.vpid.pageid = pid;
-	      ref.tfile = sscan.sector_info.membuf_tfile;
-	      out_pages.push_back (ref);
-	    }
-	}
-
-      for (int s = 0; s < sscan.sector_info.sector_cnt; s++)
-	{
-	  VSID vsid = sscan.sector_info.sectors[s].vsid;
-	  UINT64 bm = sscan.sector_info.sectors[s].page_bitmap;
-	  QMGR_TEMP_FILE *tf = (QMGR_TEMP_FILE *) sscan.sector_info.tfiles[s];
-	  VPID vpid;
-	  while (qfile_sector_bitmap_next_vpid (&vsid, &bm, &vpid))
-	    {
+	      PAGE_PTR pg = qmgr_get_old_page_read_only (thread_p, &vpid, seg.tfile);
+	      if (pg == nullptr)
+		{
+		  out_pages.clear ();
+		  return ER_FAILED;
+		}
 	      hjoin_p2_page_ref ref;
 	      ref.vpid = vpid;
-	      ref.tfile = tf;
+	      ref.tfile = seg.tfile;
 	      out_pages.push_back (ref);
+	      vpid = hjoin_spill_page_hdr (pg)->next_vpid;
+	      qmgr_free_old_page (thread_p, pg, seg.tfile);
 	    }
 	}
     }
   catch (const std::bad_alloc &)
     {
-      qfile_close_list_sector_scan (thread_p, &sscan);
       out_pages.clear ();
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_p2_page_ref));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  qfile_close_list_sector_scan (thread_p, &sscan);
   return NO_ERROR;
 }
 /* *INDENT-ON* */
@@ -5609,13 +7989,17 @@ hjoin_p2_px_destroy (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx)
     }
   if (ctx->list_rh != nullptr)
     {
-      /* the workers' lists that read () did not take (an error, a cancel) are freed here, not by the destructor */
       ctx->list_rh->read_finalize (thread_p);
       delete ctx->list_rh;
       ctx->list_rh = nullptr;
     }
   if (ctx->bv_rh != nullptr)
     {
+      if (ctx->is_buildvalue && ctx->bv_borrowed)
+	{
+	  (void) ctx->bv_rh->rehome_agg_list (thread_p, parallel_scan::agg_rehome_dir::DISCARD);
+	  ctx->bv_borrowed = false;
+	}
       ctx->bv_rh->read_finalize (thread_p);
       delete ctx->bv_rh;
       ctx->bv_rh = nullptr;
@@ -5804,7 +8188,6 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
       ctx->list_rh->set_instnum_seed ((root_xasl->list_id != nullptr) ? root_xasl->list_id->tuple_cnt : 0);
       if (root_xasl->type == HASHBUILD_PROC)
 	{
-	  /* the build holds the rows of its first scan already */
 	  ctx->list_rh->set_hashbuild_append ();
 	}
       ctx->list_rh->read_initialize (thread_p);
@@ -5839,7 +8222,6 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
       pushed++;
     }
 
-  /* Wait for every worker to complete initialize() before releasing wave 1. */
   {
     std::unique_lock<std::mutex> lk (ctx->wave_mu);
     ctx->done_cv.wait (lk, [&] () { return ctx->init_done_cnt == w_cnt; });
@@ -5869,24 +8251,10 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
   *out_ctx = ctx;
   return NO_ERROR;
 }
-/* *INDENT-ON* */
 
-/* *INDENT-OFF* */
 static int
-hjoin_p2_px_run_wave (hjoin_p2_px_ctx * ctx, HJOIN_HT * ht_p, QFILE_LIST_ID * p_list, bool is_multi_chunk,
-		      bool is_final_chunk, bool * stop_early)
+hjoin_p2_px_dispatch_wave (hjoin_p2_px_ctx * ctx, bool * stop_early)
 {
-  if (ctx->pages.empty ())
-    {
-      return NO_ERROR;
-    }
-
-  ctx->wave_ht = ht_p;
-  ctx->wave_p_list = p_list;
-  ctx->wave_is_multi_chunk = is_multi_chunk;
-  ctx->wave_is_final_chunk = is_final_chunk;
-  ctx->next_page.store (0, std::memory_order_relaxed);
-
   {
     std::lock_guard<std::mutex> lk (ctx->wave_mu);
     ctx->wave_pending = ctx->num_workers;
@@ -5911,9 +8279,38 @@ hjoin_p2_px_run_wave (hjoin_p2_px_ctx * ctx, HJOIN_HT * ht_p, QFILE_LIST_ID * p_
     }
   return NO_ERROR;
 }
-/* *INDENT-ON* */
 
-/* *INDENT-OFF* */
+static int
+hjoin_p2_px_run_large_wave (hjoin_p2_px_ctx * ctx, HJOIN_HT * ht_p, bool reversed, bool is_multi_chunk,
+			    bool is_final_chunk, bool * stop_early)
+{
+  if (ctx->pages.empty ())
+    {
+      return NO_ERROR;
+    }
+  ctx->wave_mode = HJOIN_P2_WAVE_LARGE_PAGES;
+  ctx->wave_ht = ht_p;
+  ctx->wave_reversed = reversed;
+  ctx->wave_is_multi_chunk = is_multi_chunk;
+  ctx->wave_is_final_chunk = is_final_chunk;
+  ctx->next_page.store (0, std::memory_order_relaxed);
+  return hjoin_p2_px_dispatch_wave (ctx, stop_early);
+}
+
+static int
+hjoin_p2_px_run_small_parts_wave (hjoin_p2_px_ctx * ctx, const std::vector<hjoin_p2_part> * small_parts,
+				  bool * stop_early)
+{
+  if (small_parts == nullptr || small_parts->empty ())
+    {
+      return NO_ERROR;
+    }
+  ctx->wave_mode = HJOIN_P2_WAVE_SMALL_PARTS;
+  ctx->small_parts = small_parts;
+  ctx->next_small_part.store (0, std::memory_order_relaxed);
+  return hjoin_p2_px_dispatch_wave (ctx, stop_early);
+}
+
 static int
 hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_STATE * ps, bool had_leader_error,
 		    bool * stop_early)
@@ -5951,6 +8348,10 @@ hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_
   ps->p2_own.fetches += ctx->p2_work.fetches;
   ps->p2_own.ioreads += ctx->p2_work.ioreads;
   ps->p2_worker_usec = ctx->p2_usec;
+  if (ctx->p2_reversed)
+    {
+      ps->reversed = true;
+    }
 
   parallel_query::interrupt::interrupt_code code = ctx->interrupt.get_code ();
   bool ok_or_limit = (!had_leader_error
@@ -6011,7 +8412,805 @@ hjoin_p2_px_finish (THREAD_ENTRY * thread_p, hjoin_p2_px_ctx * ctx, HJOIN_PROBE_
 }
 /* *INDENT-ON* */
 
+#else
+struct hjoin_p2_px_ctx;
 #endif /* SERVER_MODE */
+
+static int
+hjoin_p2_serial_probe_normal (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+			      XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs,
+			      const hjoin_part_data * probe_data, HJOIN_HT * ht_p, unsigned char *p2_matched,
+			      bool is_multi_chunk, bool is_final_chunk, bool * stop_early)
+{
+  HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list);
+  HJOIN_PROBE_STATE *ps = spec->probe_state;
+  HJOIN_BUILD_STATE *bs = ps->build_state;
+  HJOIN_PART_SCANNER p_scan;
+  hjoin_part_scan_open (&p_scan, probe_data);
+
+  int err = NO_ERROR;
+  INT64 row_idx = 0;
+  HJOIN_REC_HDR *p_hdr = NULL;
+  SCAN_CODE psc = S_END;
+
+  while (!(*stop_early) && err == NO_ERROR && (psc = hjoin_part_scan_next (thread_p, &p_scan, &p_hdr)) == S_SUCCESS)
+    {
+      if ((row_idx & 255) == 0 && hjoin_check_interrupted (thread_p))
+	{
+	  err = ER_INTERRUPTED;
+	  break;
+	}
+
+      bool already_matched = (is_multi_chunk && p2_matched != NULL)
+	? ((p2_matched[row_idx >> 3] & (1U << (row_idx & 7))) != 0) : false;
+
+      if (already_matched && (ps->join_type == JOIN_SEMI || ps->join_type == JOIN_ANTI))
+	{
+	  row_idx++;
+	  continue;
+	}
+
+      ps->phase2_probe_rows++;
+
+      if (ht_p == NULL)
+	{
+	  QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	  qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (p_hdr), 0, &ps->upstream.type_list);
+	  if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state) != NO_ERROR)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  hjoin_null_pad_val_list (stage_xasl->val_list);
+	  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+	  if (pf < 0)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  if (pf > 0)
+	    {
+	      ps->matched_rows++;
+	      ps->phase2_matched_rows++;
+	      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+	    }
+	  row_idx++;
+	  continue;
+	}
+
+      UINT32 ph32 = p_hdr->hash32;
+      UINT64 ph64 = hjoin_mix64 (ph32);
+      bool has_cand = (ht_p->n_entries > 0) && hjoin_ht_bucket_has_hash32 (ht_p, ph64, ph32);
+
+      if (!has_cand)
+	{
+	  if (is_final_chunk && !already_matched && (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI))
+	    {
+	      QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	      qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (p_hdr), 0, &ps->upstream.type_list);
+	      if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state)
+		  != NO_ERROR)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+	      hjoin_null_pad_val_list (stage_xasl->val_list);
+	      int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+	      if (pf < 0)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+	      if (pf > 0)
+		{
+		  ps->matched_rows++;
+		  ps->phase2_matched_rows++;
+		  err =
+		    hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+				       stop_early);
+		}
+	    }
+	  row_idx++;
+	  continue;
+	}
+
+      QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+      qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (p_hdr), 0, &ps->upstream.type_list);
+      if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state) != NO_ERROR)
+	{
+	  err = ER_FAILED;
+	  break;
+	}
+
+      UINT32 eval_h32 = 0;
+      int krc = hjoin_probe_eval_keys (thread_p, spec, ps, &xasl_state->vd, &eval_h32);
+      if (krc < 0)
+	{
+	  err = ER_FAILED;
+	  break;
+	}
+
+      bool row_matched_now = false;
+      if (krc > 0)
+	{
+	  HJOIN_HT_ITER it = hjoin_ht_bucket_iter (ht_p, ph64);
+	  HJOIN_REC_HDR *e;
+	  while ((e = hjoin_ht_iter_next (&it)) != NULL && !(*stop_early))
+	    {
+	      if (e->hash32 != ph32)
+		{
+		  continue;
+		}
+	      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), ps->key_domains, ps->key_cnt,
+					       ps->probe_key_vals, ps->build_key_vals);
+	      if (eq < 0)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+	      if (eq == 0)
+		{
+		  continue;
+		}
+
+	      if (ps->build_val_cnt > 0
+		  && hjoin_decode_build_payload (&bs->type_list, hjoin_rec_tuple (e), stage_xasl->val_list,
+						 ps->build_val_pos, ps->build_val_cnt, true) != NO_ERROR)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+
+	      if (stage_xasl->during_join_pred != NULL)
+		{
+		  DB_LOGICAL dj = eval_pred (thread_p, stage_xasl->during_join_pred, &xasl_state->vd, NULL);
+		  if (dj == V_ERROR)
+		    {
+		      err = ER_FAILED;
+		      break;
+		    }
+		  if (dj != V_TRUE)
+		    {
+		      continue;
+		    }
+		}
+
+	      row_matched_now = true;
+	      if (p2_matched != NULL)
+		{
+		  p2_matched[row_idx >> 3] |= (unsigned char) (1U << (row_idx & 7));
+		}
+
+	      if (ps->join_type == JOIN_ANTI)
+		{
+		  break;
+		}
+
+	      int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+	      if (pf < 0)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+	      if (pf > 0)
+		{
+		  ps->matched_rows++;
+		  ps->phase2_matched_rows++;
+		  err =
+		    hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+				       stop_early);
+		  if (err == NO_ERROR)
+		    {
+		      err = hjoin_probe_rebind_keys (thread_p, stage_xasl, spec, ps, &xasl_state->vd,
+						     hjoin_ht_iter_has_more (&it) && ps->join_type != JOIN_SEMI);
+		    }
+		  if (err != NO_ERROR)
+		    {
+		      break;
+		    }
+		}
+
+	      if (ps->join_type == JOIN_SEMI)
+		{
+		  break;
+		}
+	    }
+	}
+
+      if (err != NO_ERROR)
+	{
+	  break;
+	}
+
+      if (is_final_chunk && !(*stop_early) && (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
+	  && !(row_matched_now || already_matched))
+	{
+	  hjoin_null_pad_val_list (stage_xasl->val_list);
+	  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+	  if (pf < 0)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  if (pf > 0)
+	    {
+	      ps->matched_rows++;
+	      ps->phase2_matched_rows++;
+	      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+	    }
+	}
+
+      row_idx++;
+    }
+
+  hjoin_part_scan_close (thread_p, &p_scan);
+  hjoin_null_pad_val_list (stage_xasl->val_list);
+  if (err == NO_ERROR && psc == S_ERROR)
+    {
+      err = ER_FAILED;
+    }
+  return err;
+}
+
+static int
+hjoin_p2_serial_probe_reversed (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+				XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec,
+				HJOIN_SCAN_FNC_PTR downstream_fncs, const hjoin_part_data * build_data, HJOIN_HT * ht_p,
+				bool * stop_early)
+{
+  HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list);
+  HJOIN_PROBE_STATE *ps = spec->probe_state;
+  HJOIN_BUILD_STATE *bs = ps->build_state;
+  assert (ps->join_type == JOIN_INNER);
+
+  HJOIN_PART_SCANNER b_scan;
+  hjoin_part_scan_open (&b_scan, build_data);
+
+  int err = NO_ERROR;
+  INT64 row_idx = 0;
+  HJOIN_REC_HDR *b_hdr = NULL;
+  SCAN_CODE bsc = S_END;
+
+  while (!(*stop_early) && err == NO_ERROR && (bsc = hjoin_part_scan_next (thread_p, &b_scan, &b_hdr)) == S_SUCCESS)
+    {
+      if ((row_idx++ & 255) == 0 && hjoin_check_interrupted (thread_p))
+	{
+	  err = ER_INTERRUPTED;
+	  break;
+	}
+
+      ps->phase2_probe_rows++;
+      if (ht_p == NULL || ht_p->n_entries == 0)
+	{
+	  continue;
+	}
+
+      UINT32 bh32 = b_hdr->hash32;
+      UINT64 bh64 = hjoin_mix64 (bh32);
+      char *build_tpl = hjoin_rec_tuple (b_hdr);
+
+      HJOIN_HT_ITER it = hjoin_ht_bucket_iter (ht_p, bh64);
+      HJOIN_REC_HDR *pe;
+      while ((pe = hjoin_ht_iter_next (&it)) != NULL && !(*stop_early))
+	{
+	  if (pe->hash32 != bh32)
+	    {
+	      continue;
+	    }
+
+	  QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
+	  qfile_slot_set_tuple_ptr_and_layout (&p_rec, hjoin_rec_tuple (pe), 0, &ps->upstream.type_list);
+	  if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state) != NO_ERROR)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+
+	  UINT32 ph32 = 0;
+	  int krc = hjoin_probe_eval_keys (thread_p, spec, ps, &xasl_state->vd, &ph32);
+	  if (krc < 0)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  if (krc == 0)
+	    {
+	      continue;
+	    }
+
+	  int eq = hjoin_tuple_keys_equal (&bs->type_list, build_tpl, ps->key_domains, ps->key_cnt,
+					   ps->probe_key_vals, ps->build_key_vals);
+	  if (eq < 0)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  if (eq == 0)
+	    {
+	      continue;
+	    }
+
+	  if (ps->build_val_cnt > 0
+	      && hjoin_decode_build_payload (&bs->type_list, build_tpl, stage_xasl->val_list, ps->build_val_pos,
+					     ps->build_val_cnt, true) != NO_ERROR)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+
+	  if (stage_xasl->during_join_pred != NULL)
+	    {
+	      DB_LOGICAL dj = eval_pred (thread_p, stage_xasl->during_join_pred, &xasl_state->vd, NULL);
+	      if (dj == V_ERROR)
+		{
+		  err = ER_FAILED;
+		  break;
+		}
+	      if (dj != V_TRUE)
+		{
+		  continue;
+		}
+	    }
+
+	  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
+	  if (pf < 0)
+	    {
+	      err = ER_FAILED;
+	      break;
+	    }
+	  if (pf > 0)
+	    {
+	      ps->matched_rows++;
+	      ps->phase2_matched_rows++;
+	      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+	      if (err != NO_ERROR)
+		{
+		  break;
+		}
+	    }
+	}
+    }
+
+  hjoin_part_scan_close (thread_p, &b_scan);
+  hjoin_null_pad_val_list (stage_xasl->val_list);
+  if (err == NO_ERROR && bsc == S_ERROR)
+    {
+      err = ER_FAILED;
+    }
+  return err;
+}
+
+static int hjoin_p2_drain_part_list (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+				     XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec,
+				     HJOIN_SCAN_FNC_PTR downstream_fncs, hjoin_p2_px_ctx * p2_ctx,
+				     std::vector<hjoin_p2_part> & parts, bool * stop_early);
+
+static int
+hjoin_p2_exec_chunked (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, XASL_STATE * xasl_state,
+		       QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs, hjoin_p2_px_ctx * p2_ctx,
+		       const hjoin_p2_part & part, bool * stop_early)
+{
+  HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list);
+  HJOIN_PROBE_STATE *ps = spec->probe_state;
+  HJOIN_BUILD_STATE *bs = ps->build_state;
+  int err = NO_ERROR;
+
+  /* Empty build partition: LEFT/ANTI emit unmatched probe rows once. */
+  if (part.build_part.total_tuples == 0)
+    {
+      if (ps->join_type != JOIN_LEFT && ps->join_type != JOIN_ANTI)
+	{
+	  return NO_ERROR;
+	}
+#if defined (SERVER_MODE)
+      if (p2_ctx != nullptr)
+	{
+	  err = hjoin_p2_px_collect_part_pages (thread_p, &part.probe_part, p2_ctx->pages);
+	  p2_ctx->page_matched.clear ();
+	  if (err == NO_ERROR)
+	    {
+	      HJOIN_TRACE_MARK mark;
+	      hjoin_trace_mark (thread_p, &mark);
+	      err = hjoin_p2_px_run_large_wave (p2_ctx, nullptr, false, false, true, stop_early);
+	      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+	    }
+	  return err;
+	}
+#endif /* SERVER_MODE */
+      return hjoin_p2_serial_probe_normal (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+					   &part.probe_part, NULL, NULL, false, true, stop_early);
+    }
+
+  const hjoin_part_data *inner_data = part.reversed ? &part.probe_part : &part.build_part;
+  const hjoin_part_data *outer_data = part.reversed ? &part.build_part : &part.probe_part;
+  if (part.reversed)
+    {
+      ps->reversed = true;
+    }
+
+#if defined (SERVER_MODE)
+  if (p2_ctx != nullptr)
+    {
+      err = hjoin_p2_px_collect_part_pages (thread_p, outer_data, p2_ctx->pages);
+      p2_ctx->page_matched.clear ();
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+    }
+#endif /* SERVER_MODE */
+
+  HJOIN_PART_SCANNER inner_scan;
+  hjoin_part_scan_open (&inner_scan, inner_data);
+  HJOIN_REC_HDR *lookahead = NULL;
+  SCAN_CODE isc = hjoin_part_scan_next (thread_p, &inner_scan, &lookahead);
+  if (isc == S_ERROR)
+    {
+      hjoin_part_scan_close (thread_p, &inner_scan);
+      return ER_FAILED;
+    }
+
+  bool inner_eof = (isc == S_END);
+  bool is_multi_chunk = false;
+  unsigned char *p2_matched = NULL;
+  UINT64 rem_tuples = inner_data->total_tuples;
+
+  while (!inner_eof && !(*stop_early) && err == NO_ERROR)
+    {
+      if (hjoin_check_interrupted (thread_p))
+	{
+	  err = ER_INTERRUPTED;
+	  break;
+	}
+
+      HJOIN_HT *ht_p = NULL;
+      err = hjoin_p2_load_ht_chunk (thread_p, &inner_scan, &lookahead, &inner_eof, rem_tuples, bs->mem_limit, &ht_p);
+      if (err != NO_ERROR)
+	{
+	  break;
+	}
+      if (rem_tuples >= ht_p->n_entries)
+	{
+	  rem_tuples -= ht_p->n_entries;
+	}
+      else
+	{
+	  rem_tuples = 0;
+	}
+
+      if (!inner_eof && !is_multi_chunk)
+	{
+	  is_multi_chunk = true;
+	  if (!part.reversed && (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_SEMI || ps->join_type == JOIN_ANTI))
+	    {
+#if defined (SERVER_MODE)
+	      if (p2_ctx != nullptr)
+		{
+/* *INDENT-OFF* */
+		  try
+		    {
+		      p2_ctx->page_matched.resize (p2_ctx->pages.size ());
+		    }
+		  catch (const std::bad_alloc &)
+		    {
+		      hjoin_ht_destroy (ht_p);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			      p2_ctx->pages.size () * sizeof (std::vector<uint8_t>));
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		      break;
+		    }
+/* *INDENT-ON* */
+		}
+	      else
+#endif /* SERVER_MODE */
+		{
+		  size_t bm_bytes = (size_t) ((outer_data->total_tuples + 7ULL) / 8ULL);
+		  p2_matched = (unsigned char *) calloc (MAX (bm_bytes, (size_t) 1), 1);
+		  if (p2_matched == NULL)
+		    {
+		      hjoin_ht_destroy (ht_p);
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
+		      err = ER_OUT_OF_VIRTUAL_MEMORY;
+		      break;
+		    }
+		}
+	    }
+	}
+
+#if defined (SERVER_MODE)
+      if (p2_ctx != nullptr)
+	{
+	  HJOIN_TRACE_MARK mark;
+	  hjoin_trace_mark (thread_p, &mark);
+	  err = hjoin_p2_px_run_large_wave (p2_ctx, ht_p, part.reversed, is_multi_chunk, inner_eof, stop_early);
+	  hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+	}
+      else
+#endif /* SERVER_MODE */
+	{
+	  if (part.reversed)
+	    {
+	      err = hjoin_p2_serial_probe_reversed (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
+						    downstream_fncs, outer_data, ht_p, stop_early);
+	    }
+	  else
+	    {
+	      err = hjoin_p2_serial_probe_normal (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+						  outer_data, ht_p, p2_matched, is_multi_chunk, inner_eof, stop_early);
+	    }
+	}
+
+      hjoin_ht_destroy (ht_p);
+    }
+
+  hjoin_part_scan_close (thread_p, &inner_scan);
+  free_and_init (p2_matched);
+  return err;
+}
+
+static int
+hjoin_p2_repartition_store_from_data (THREAD_ENTRY * thread_p, const hjoin_part_data * src, HJOIN_SPILL_STORE * dst,
+				      int f2)
+{
+  HJOIN_PART_SCANNER sc;
+  hjoin_part_scan_open (&sc, src);
+  HJOIN_REC_HDR *rec = NULL;
+  SCAN_CODE s = S_END;
+  int err = NO_ERROR;
+  UINT64 cnt = 0;
+
+  while (err == NO_ERROR && (s = hjoin_part_scan_next (thread_p, &sc, &rec)) == S_SUCCESS)
+    {
+      if ((cnt++ & 255ULL) == 0 && hjoin_check_interrupted (thread_p))
+	{
+	  err = ER_INTERRUPTED;
+	  break;
+	}
+      UINT32 h32 = rec->hash32;
+      UINT32 tsz = hjoin_rec_tuple_size (rec);
+      int sub_p = hjoin_part_of_hash (hjoin_mix64 (h32 ^ HJOIN_DEPTH2_SEED), f2);
+      err = hjoin_spill_store_insert (thread_p, dst, sub_p, h32, hjoin_rec_tuple (rec), tsz);
+    }
+
+  hjoin_part_scan_close (thread_p, &sc);
+  if (err == NO_ERROR && s == S_ERROR)
+    {
+      err = ER_FAILED;
+    }
+  if (err == NO_ERROR)
+    {
+      err = hjoin_spill_store_flush_all (thread_p, dst);
+    }
+  hjoin_spill_store_free_pool_unused (dst);
+  return err;
+}
+
+static int
+hjoin_p2_repartition_and_drain (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+				XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec,
+				HJOIN_SCAN_FNC_PTR downstream_fncs, hjoin_p2_px_ctx * p2_ctx,
+				const hjoin_p2_part & parent, bool * stop_early)
+{
+  HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list);
+  HJOIN_PROBE_STATE *ps = spec->probe_state;
+  HJOIN_BUILD_STATE *bs = ps->build_state;
+  const hjoin_part_data *eff_build = parent.reversed ? &parent.probe_part : &parent.build_part;
+
+  int f2 = 0;
+  int bps2 = 1;
+  size_t max_slots2 = 0;
+  hjoin_compute_fanout_and_bps (bs->mem_limit, eff_build->total_bytes, 1, &f2, &bps2, &max_slots2);
+
+  HJOIN_SPILL_STORE d2_build;
+  HJOIN_SPILL_STORE d2_probe;
+  memset (&d2_build, 0, sizeof (d2_build));
+  memset (&d2_probe, 0, sizeof (d2_probe));
+
+  int err = hjoin_spill_store_init (&d2_build, ps->query_id, f2, bps2, max_slots2);
+  if (err == NO_ERROR)
+    {
+      d2_build.stream_flush = true;
+      err = hjoin_p2_repartition_store_from_data (thread_p, &parent.build_part, &d2_build, f2);
+    }
+  if (err == NO_ERROR)
+    {
+      err = hjoin_spill_store_init (&d2_probe, ps->query_id, f2, bps2, max_slots2);
+    }
+  if (err == NO_ERROR)
+    {
+      d2_probe.stream_flush = true;
+      err = hjoin_p2_repartition_store_from_data (thread_p, &parent.probe_part, &d2_probe, f2);
+    }
+
+  if (err == NO_ERROR)
+    {
+/* *INDENT-OFF* */
+      std::vector<hjoin_p2_part> children;
+      try
+	{
+	  children.reserve ((size_t) f2);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_p2_part) * f2);
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      for (int sp = 0; sp < f2 && err == NO_ERROR; sp++)
+	{
+	  const HJOIN_PART *bp = &d2_build.parts[sp];
+	  const HJOIN_PART *pp = &d2_probe.parts[sp];
+	  if (pp->disk_tuples == 0)
+	    {
+	      continue;
+	    }
+	  if (bp->disk_tuples == 0 && ps->join_type != JOIN_LEFT && ps->join_type != JOIN_ANTI)
+	    {
+	      continue;
+	    }
+	  hjoin_p2_part child;
+	  child.depth = parent.depth + 1;
+	  err = hjoin_part_data_add_part (&child.build_part, d2_build.tfile, bp);
+	  if (err == NO_ERROR)
+	    {
+	      err = hjoin_part_data_add_part (&child.probe_part, d2_probe.tfile, pp);
+	    }
+	  if (err == NO_ERROR)
+	    {
+	      if (ps->join_type == JOIN_INNER && child.build_part.total_tuples > 0
+		  && (child.probe_part.total_bytes < child.build_part.total_bytes
+		      || (child.probe_part.total_bytes == child.build_part.total_bytes
+			  && child.probe_part.total_tuples < child.build_part.total_tuples)))
+		{
+		  child.reversed = true;
+		}
+	      try
+		{
+		  children.push_back (std::move (child));
+		}
+	      catch (const std::bad_alloc &)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_p2_part));
+		  err = ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	    }
+	}
+      if (err == NO_ERROR && !children.empty ())
+	{
+	  err = hjoin_p2_drain_part_list (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, p2_ctx,
+					  children, stop_early);
+	}
+/* *INDENT-ON* */
+    }
+
+  /* Reclaim depth-2 temp VFIDs immediately once this parent partition finishes. */
+  hjoin_spill_store_destroy (thread_p, &d2_build);
+  hjoin_spill_store_destroy (thread_p, &d2_probe);
+  return err;
+}
+
+static int
+hjoin_p2_drain_part_list (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl,
+			  XASL_STATE * xasl_state, QFILE_TUPLE_RECORD * tplrec, HJOIN_SCAN_FNC_PTR downstream_fncs,
+			  hjoin_p2_px_ctx * p2_ctx, std::vector<hjoin_p2_part> & parts, bool * stop_early)
+{
+  HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (stage_xasl->spec_list);
+  HJOIN_PROBE_STATE *ps = spec->probe_state;
+  HJOIN_BUILD_STATE *bs = ps->build_state;
+  int err = NO_ERROR;
+
+#if defined (SERVER_MODE)
+  if (p2_ctx != nullptr && parts.size () > 1)
+    {
+      /* Classify into Small (<= M / W: parallel per-partition work-stealing) vs Large (> M / W: shared ht_p wave). */
+      UINT64 per_worker_budget = (bs->mem_limit > 0) ? (bs->mem_limit / (UINT64) p2_ctx->num_workers) : 0ULL;
+/* *INDENT-OFF* */
+      std::vector<hjoin_p2_part> small_parts;
+      std::vector<hjoin_p2_part> large_parts;
+      try
+	{
+	  small_parts.reserve (parts.size ());
+	  large_parts.reserve (parts.size ());
+	  for (size_t i = 0; i < parts.size (); i++)
+	    {
+	      const hjoin_part_data *eff_b = parts[i].reversed ? &parts[i].probe_part : &parts[i].build_part;
+	      const hjoin_part_data *eff_p = parts[i].reversed ? &parts[i].build_part : &parts[i].probe_part;
+	      UINT64 est_ht = (parts[i].build_part.total_tuples == 0) ? 0ULL
+		: hjoin_p2_est_ht_bytes (eff_b, bs->mem_limit);
+	      if (eff_p->total_pages <= 256ULL && (bs->mem_limit == 0 || est_ht <= per_worker_budget))
+		{
+		  small_parts.push_back (std::move (parts[i]));
+		}
+	      else
+		{
+		  large_parts.push_back (std::move (parts[i]));
+		}
+	    }
+	}
+      catch (const std::bad_alloc &)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_p2_part));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+/* *INDENT-ON* */
+
+      if (!small_parts.empty () && !(*stop_early))
+	{
+	  HJOIN_TRACE_MARK mark;
+	  hjoin_trace_mark (thread_p, &mark);
+	  err = hjoin_p2_px_run_small_parts_wave (p2_ctx, &small_parts, stop_early);
+	  hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+	}
+
+      for (size_t i = 0; i < large_parts.size () && !(*stop_early) && err == NO_ERROR; i++)
+	{
+	  if (hjoin_check_interrupted (thread_p))
+	    {
+	      err = ER_INTERRUPTED;
+	      break;
+	    }
+	  const hjoin_p2_part & part = large_parts[i];
+	  const hjoin_part_data *eff_b = part.reversed ? &part.probe_part : &part.build_part;
+	  const hjoin_part_data *eff_p = part.reversed ? &part.build_part : &part.probe_part;
+	  UINT64 est_ht = (part.build_part.total_tuples == 0) ? 0ULL : hjoin_p2_est_ht_bytes (eff_b, bs->mem_limit);
+	  bool do_repart = false;
+	  if (part.depth < 2 && part.build_part.total_tuples > 0 && bs->mem_limit > 0 && est_ht > bs->mem_limit
+	      && eff_b->total_tuples >= 64)
+	    {
+	      UINT64 k = (est_ht + bs->mem_limit - 1ULL) / bs->mem_limit;
+	      if (k >= 4 && 2ULL * (eff_b->total_bytes + eff_p->total_bytes) < (k - 1ULL) * eff_p->total_bytes)
+		{
+		  do_repart = true;
+		}
+	    }
+	  if (do_repart)
+	    {
+	      err = hjoin_p2_repartition_and_drain (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
+						    downstream_fncs, p2_ctx, part, stop_early);
+	    }
+	  else
+	    {
+	      err = hjoin_p2_exec_chunked (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+					   p2_ctx, part, stop_early);
+	    }
+	}
+      return err;
+    }
+#endif /* SERVER_MODE */
+
+  for (size_t i = 0; i < parts.size () && !(*stop_early) && err == NO_ERROR; i++)
+    {
+      if (hjoin_check_interrupted (thread_p))
+	{
+	  err = ER_INTERRUPTED;
+	  break;
+	}
+      const hjoin_p2_part & part = parts[i];
+      const hjoin_part_data *eff_b = part.reversed ? &part.probe_part : &part.build_part;
+      const hjoin_part_data *eff_p = part.reversed ? &part.build_part : &part.probe_part;
+      UINT64 est_ht = (part.build_part.total_tuples == 0) ? 0ULL : hjoin_p2_est_ht_bytes (eff_b, bs->mem_limit);
+      bool do_repart = false;
+      if (part.depth < 2 && part.build_part.total_tuples > 0 && bs->mem_limit > 0 && est_ht > bs->mem_limit
+	  && eff_b->total_tuples >= 64)
+	{
+	  UINT64 k = (est_ht + bs->mem_limit - 1ULL) / bs->mem_limit;
+	  if (k >= 4 && 2ULL * (eff_b->total_bytes + eff_p->total_bytes) < (k - 1ULL) * eff_p->total_bytes)
+	    {
+	      do_repart = true;
+	    }
+	}
+      if (do_repart)
+	{
+	  err = hjoin_p2_repartition_and_drain (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+						p2_ctx, part, stop_early);
+	}
+      else
+	{
+	  err = hjoin_p2_exec_chunked (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, p2_ctx,
+				       part, stop_early);
+	}
+    }
+  return err;
+}
 
 static int
 hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE * stage_xasl, int stage_level,
@@ -6024,627 +9223,212 @@ hjoin_p2_drain_stage (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE 
   int err = NO_ERROR;
   (void) stage_level;
 
-  if (ps != NULL && ps->spill_merge_err != NO_ERROR)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ps->spill_merge_err, 1, sizeof (QFILE_LIST_ID *));
-      return ps->spill_merge_err;
-    }
-
   if (ps == NULL || bs == NULL || !bs->spilled)
     {
       return NO_ERROR;
     }
 
-  /* Free resident HT_k[0] immediately before loading spilled partitions to stay within per-node budget. */
+  ps->p2_started = true;
+
+  /* Free resident ht0 and Stage 2 Bloom before Phase 2 starts so the full M budget is available. */
   hjoin_ht_destroy (bs->ht0);
   bs->ht0 = NULL;
+  hjoin_s2_bloom_destroy (bs->s2_bloom);
+  bs->s2_bloom = NULL;
 
-  int first_part = bs->resident_parts;
-
-  /* Pre-merge leader + worker spill lists across all spilled partitions so we know exact total probe pages. The
-   * workers are counted from the pages of the larger side: a few probe rows may match many build rows. A build
-   * that workers wrote is in many files, each with a partly filled last page: one page a file is left out. */
-  UINT64 total_p2_probe_pages = 0;
-  UINT64 total_p2_build_pages = 0;
-  for (int p = first_part; p < bs->num_parts; p++)
+  /* Sweep any remaining probe exchange inboxes and flush all in-memory probe spill slots to disk. */
+  if (ps->probe_exch != NULL)
     {
-      UINT64 build_files = (UINT64) bs->extra_build_spill[p].size () + (bs->build_spill[p] != NULL ? 1 : 0);
-
-      err = hjoin_merge_spill_extras (thread_p, &ps->probe_spill[p], &ps->probe_spill_closed[p],
-				      ps->extra_probe_spill[p]);
-      if (err != NO_ERROR)
+      int exch_err = ps->probe_exch->error_code.load (std::memory_order_acquire);
+      if (exch_err != NO_ERROR)
 	{
-	  return err;
-	}
-      err = hjoin_merge_spill_extras (thread_p, &bs->build_spill[p], &bs->spill_closed[p], bs->extra_build_spill[p]);
-      if (err != NO_ERROR)
-	{
-	  return err;
-	}
-      if (ps->probe_spill[p] != NULL && ps->probe_spill[p]->tuple_cnt > 0)
-	{
-	  total_p2_probe_pages += (UINT64) MAX (ps->probe_spill[p]->page_cnt, 1);
-	  if (bs->build_spill[p] != NULL && (UINT64) MAX (bs->build_spill[p]->page_cnt, 0) > build_files)
-	    {
-	      total_p2_build_pages += (UINT64) bs->build_spill[p]->page_cnt - build_files;
-	    }
-	}
-    }
-
 #if defined (SERVER_MODE)
-  hjoin_p2_px_ctx *p2_ctx = nullptr;
-  if (total_p2_probe_pages > 0)
-    {
-      err = hjoin_p2_px_try_start (thread_p, root_xasl, stage_xasl, stage_level, xasl_state,
-				   MAX (total_p2_probe_pages, total_p2_build_pages), &p2_ctx);
-      if (err != NO_ERROR)
-	{
-	  return err;
-	}
-    }
-  if (p2_ctx == nullptr)
-#endif /* SERVER_MODE */
-    {
-      err = hjoin_ensure_root_list_appendable (thread_p, root_xasl);
-      if (err != NO_ERROR)
-	{
-	  return err;
-	}
-    }
-
-  for (int p = first_part; p < bs->num_parts && !(*stop_early) && err == NO_ERROR; p++)
-    {
-      if (hjoin_check_interrupted (thread_p))
-	{
-	  err = ER_INTERRUPTED;
-	  break;
-	}
-
-      QFILE_LIST_ID *p_list = ps->probe_spill[p];
-      QFILE_LIST_ID *b_list = bs->build_spill[p];
-
-      if (p_list == NULL || p_list->tuple_cnt == 0)
-	{
-	  if (b_list != NULL)
-	    {
-	      qfile_destroy_list (thread_p, b_list);
-	      QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
-	    }
-	  if (p_list != NULL)
-	    {
-	      qfile_destroy_list (thread_p, p_list);
-	      QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
-	    }
-	  continue;
-	}
-
-      /* Empty build partition: INNER/SEMI skip completely; LEFT/ANTI emit unmatched probe rows once. */
-      if (b_list == NULL || b_list->tuple_cnt == 0)
-	{
-	  if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI)
-	    {
-#if defined (SERVER_MODE)
-	      if (p2_ctx != nullptr)
-		{
-		  err = hjoin_p2_px_collect_pages (thread_p, p_list, p2_ctx->pages);
-		  p2_ctx->page_matched.clear ();
-		  if (err == NO_ERROR)
-		    {
-		      HJOIN_TRACE_MARK mark;
-
-		      /* waiting for the workers is not this thread's work */
-		      hjoin_trace_mark (thread_p, &mark);
-		      err = hjoin_p2_px_run_wave (p2_ctx, nullptr, p_list, false, true, stop_early);
-		      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
-		    }
-		}
-	      else
-#endif /* SERVER_MODE */
-		{
-		  QFILE_LIST_SCAN_ID p_scan;
-		  QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
-		  if (qfile_open_list_scan (p_list, &p_scan) != NO_ERROR)
-		    {
-		      err = ER_FAILED;
-		    }
-		  else
-		    {
-		      SCAN_CODE sc = S_END;
-		      while (!(*stop_early) && err == NO_ERROR
-			     && (sc = qfile_scan_list_next (thread_p, &p_scan, &p_rec, PEEK)) == S_SUCCESS)
-			{
-			  if (hjoin_check_interrupted (thread_p))
-			    {
-			      err = ER_INTERRUPTED;
-			      break;
-			    }
-			  ps->phase2_probe_rows++;
-			  if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec,
-						      xasl_state) != NO_ERROR)
-			    {
-			      err = ER_FAILED;
-			      break;
-			    }
-			  hjoin_null_pad_val_list (stage_xasl->val_list);
-			  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
-			  if (pf < 0)
-			    {
-			      err = ER_FAILED;
-			      break;
-			    }
-			  if (pf > 0)
-			    {
-			      ps->matched_rows++;
-			      ps->phase2_matched_rows++;
-			      if (hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
-						     downstream_fncs, stop_early) != NO_ERROR)
-				{
-				  err = ER_FAILED;
-				  break;
-				}
-			    }
-			}
-		      qfile_close_scan (thread_p, &p_scan);
-		      if (err == NO_ERROR && sc == S_ERROR)
-			{
-			  err = ER_FAILED;
-			}
-		    }
-		}
-	    }
-	  if (b_list != NULL)
-	    {
-	      qfile_destroy_list (thread_p, b_list);
-	      QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
-	    }
-	  qfile_destroy_list (thread_p, p_list);
-	  QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
-	  continue;
-	}
-
-      /* Non-empty build_spill[p] and probe_spill[p]: budget-bounded chunked multi-pass. */
-      QFILE_LIST_SCAN_ID b_scan;
-      QFILE_TUPLE_RECORD b_rec = QFILE_TUPLE_RECORD_INITIALIZER;
-      bool build_eof = false;
-      bool is_multi_chunk = false;
-      unsigned char *p2_matched = NULL;
-      INT64 n_probe_rows = p_list->tuple_cnt;
-      DB_VALUE *b_key_raw = (DB_VALUE *) calloc (ps->key_cnt, sizeof (DB_VALUE));
-      const DB_VALUE **b_key_ptrs = (const DB_VALUE **) malloc (sizeof (DB_VALUE *) * ps->key_cnt);
-
-      if (b_key_raw == NULL || b_key_ptrs == NULL)
-	{
-	  free (b_key_raw);
-	  free (b_key_ptrs);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_VALUE) * ps->key_cnt);
-	  err = ER_OUT_OF_VIRTUAL_MEMORY;
-	  break;
-	}
-      for (int i = 0; i < ps->key_cnt; i++)
-	{
-	  db_make_null (&b_key_raw[i]);
-	}
-
-#if defined (SERVER_MODE)
-      if (p2_ctx != nullptr)
-	{
-	  err = hjoin_p2_px_collect_pages (thread_p, p_list, p2_ctx->pages);
-	  p2_ctx->page_matched.clear ();
-	  if (err != NO_ERROR)
-	    {
-	      for (int i = 0; i < ps->key_cnt; i++)
-		{
-		  pr_clear_value (&b_key_raw[i]);
-		}
-	      free (b_key_raw);
-	      free (b_key_ptrs);
-	      break;
-	    }
-	}
-#endif /* SERVER_MODE */
-
-      if (qfile_open_list_scan (b_list, &b_scan) != NO_ERROR)
-	{
-	  for (int i = 0; i < ps->key_cnt; i++)
-	    {
-	      pr_clear_value (&b_key_raw[i]);
-	    }
-	  free (b_key_raw);
-	  free (b_key_ptrs);
-	  err = ER_FAILED;
-	  break;
-	}
-
-      /* Pull one lookahead build tuple so we know exact build_eof at chunk boundary. */
-      SCAN_CODE bsc = qfile_scan_list_next (thread_p, &b_scan, &b_rec, PEEK);
-      if (bsc == S_ERROR)
-	{
-	  qfile_close_scan (thread_p, &b_scan);
-	  for (int i = 0; i < ps->key_cnt; i++)
-	    {
-	      pr_clear_value (&b_key_raw[i]);
-	    }
-	  free (b_key_raw);
-	  free (b_key_ptrs);
-	  err = ER_FAILED;
-	  break;
-	}
-      if (bsc == S_END)
-	{
-	  build_eof = true;
-	}
-
-      while (!build_eof && !(*stop_early))
-	{
-	  if (hjoin_check_interrupted (thread_p))
-	    {
-	      err = ER_INTERRUPTED;
-	      break;
-	    }
-
-	  HJOIN_HT *ht_p = hjoin_ht_create (HJOIN_MIN_BUCKETS);
-	  if (ht_p == NULL)
-	    {
-	      err = ER_OUT_OF_VIRTUAL_MEMORY;
-	      break;
-	    }
-	  ht_p->max_buckets = hjoin_max_buckets_for_limit (bs->mem_limit);
-
-	  /* Fill ht_p up to mem_limit (guaranteeing at least 1 tuple per chunk for forward progress). */
-	  while (!build_eof)
-	    {
-	      if (ht_p->n_entries > 0 && bs->mem_limit > 0 && ht_p->resident_bytes >= bs->mem_limit)
-		{
-		  break;
-		}
-
-	      bool any_null = false;
-	      for (int i = 0; i < ps->key_cnt; i++)
-		{
-		  bool is_null = false;
-		  bool nc = qfile_col_body_needs_copy (&bs->type_list.column_layout_array[i], bs->type_list.domp[i]);
-		  pr_clear_value (&b_key_raw[i]);
-		  err = qfile_slot_read_column_value (&b_rec, i, bs->type_list.domp[i], &b_key_raw[i], nc, &is_null);
-		  if (err != NO_ERROR)
-		    {
-		      break;
-		    }
-		  if (is_null)
-		    {
-		      any_null = true;
-		      break;
-		    }
-		  int crc = hjoin_convert_key_value (&ps->key_domains[i], false, &b_key_raw[i], &ps->build_key_vals[i],
-						     &b_key_ptrs[i]);
-		  if (crc < 0)
-		    {
-		      err = ER_FAILED;
-		      break;
-		    }
-		  if (crc == 0)
-		    {
-		      any_null = true;
-		      break;
-		    }
-		}
-	      if (err != NO_ERROR)
-		{
-		  break;
-		}
-
-	      if (!any_null)
-		{
-		  UINT32 h32 = hjoin_hash_key_values (b_key_ptrs, ps->key_cnt);
-		  UINT64 h64 = hjoin_mix64 (h32);
-		  UINT32 tsz = (UINT32) QFILE_GET_TUPLE_LENGTH (b_rec.tpl);
-		  err = hjoin_ht_insert_tuple (ht_p, h32, h64, b_rec.tpl, tsz);
-		  if (err != NO_ERROR)
-		    {
-		      break;
-		    }
-		}
-
-	      bsc = qfile_scan_list_next (thread_p, &b_scan, &b_rec, PEEK);
-	      if (bsc == S_ERROR)
-		{
-		  err = ER_FAILED;
-		  break;
-		}
-	      if (bsc == S_END)
-		{
-		  build_eof = true;
-		}
-	    }
-
-	  if (err != NO_ERROR)
-	    {
-	      hjoin_ht_destroy (ht_p);
-	      break;
-	    }
-
-	  if (!build_eof && !is_multi_chunk)
-	    {
-	      is_multi_chunk = true;
-	      if (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_SEMI || ps->join_type == JOIN_ANTI)
-		{
-#if defined (SERVER_MODE)
-		  if (p2_ctx != nullptr)
-		    {
+	  {
 /* *INDENT-OFF* */
-		      try
-			{
-			  p2_ctx->page_matched.resize (p2_ctx->pages.size ());
-			}
-		      catch (const std::bad_alloc &)
-			{
-			  hjoin_ht_destroy (ht_p);
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-				  p2_ctx->pages.size () * sizeof (std::vector<uint8_t>));
-			  err = ER_OUT_OF_VIRTUAL_MEMORY;
-			  break;
-			}
+	    std::lock_guard<std::mutex> elock (ps->probe_exch->err_msgs.m_mutex);
 /* *INDENT-ON* */
-		    }
-		  else
-#endif /* SERVER_MODE */
-		    {
-		      size_t bm_bytes = (size_t) ((n_probe_rows + 7) / 8);
-		      p2_matched = (unsigned char *) calloc (MAX (bm_bytes, (size_t) 1), 1);
-		      if (p2_matched == NULL)
-			{
-			  hjoin_ht_destroy (ht_p);
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bm_bytes);
-			  err = ER_OUT_OF_VIRTUAL_MEMORY;
-			  break;
-			}
-		    }
-		}
-	    }
-
-	  /* Probe shared read-only ht_p with every row in probe_spill[p] (parallel when p2_ctx != nullptr). */
-#if defined (SERVER_MODE)
-	  if (p2_ctx != nullptr)
-	    {
-	      HJOIN_TRACE_MARK mark;
-
-	      hjoin_trace_mark (thread_p, &mark);
-	      err = hjoin_p2_px_run_wave (p2_ctx, ht_p, p_list, is_multi_chunk, build_eof, stop_early);
-	      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
-	      hjoin_ht_destroy (ht_p);
-	      if (err != NO_ERROR)
-		{
-		  break;
-		}
-	    }
-	  else
-#endif /* SERVER_MODE */
-	    {
-	      QFILE_LIST_SCAN_ID p_scan;
-	      QFILE_TUPLE_RECORD p_rec = QFILE_TUPLE_RECORD_INITIALIZER;
-	      if (qfile_open_list_scan (p_list, &p_scan) != NO_ERROR)
-		{
-		  hjoin_ht_destroy (ht_p);
-		  err = ER_FAILED;
-		  break;
-		}
-
-	      INT64 row_idx = 0;
-	      SCAN_CODE psc = S_END;
-	      while (!(*stop_early) && (psc = qfile_scan_list_next (thread_p, &p_scan, &p_rec, PEEK)) == S_SUCCESS)
-		{
-		  if ((row_idx & 255) == 0 && hjoin_check_interrupted (thread_p))
-		    {
-		      err = ER_INTERRUPTED;
-		      break;
-		    }
-
-		  bool already_matched = (is_multi_chunk && p2_matched != NULL)
-		    ? ((p2_matched[row_idx >> 3] & (1U << (row_idx & 7))) != 0) : false;
-
-		  if (already_matched && (ps->join_type == JOIN_SEMI || ps->join_type == JOIN_ANTI))
-		    {
-		      row_idx++;
-		      continue;
-		    }
-
-		  ps->phase2_probe_rows++;
-		  if (hjoin_upstream_restore (thread_p, &ps->upstream, root_xasl, stage_xasl, &p_rec, xasl_state)
-		      != NO_ERROR)
-		    {
-		      err = ER_FAILED;
-		      break;
-		    }
-
-		  UINT32 h32 = 0;
-		  int krc = hjoin_probe_eval_keys (thread_p, spec, ps, &xasl_state->vd, &h32);
-		  if (krc < 0)
-		    {
-		      err = ER_FAILED;
-		      break;
-		    }
-
-		  bool row_matched_now = false;
-		  if (krc > 0 && ht_p->n_entries > 0)
-		    {
-		      size_t b = hjoin_bucket_idx (hjoin_mix64 (h32), ht_p->bucket_bits);
-		      for (HJOIN_ENTRY * e = ht_p->buckets[b]; e != NULL && !(*stop_early); e = e->next)
-			{
-			  if (e->hash32 != h32)
-			    {
-			      continue;
-			    }
-			  int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_entry_tuple (e), ps->key_domains,
-							   ps->key_cnt, ps->probe_key_vals, ps->build_key_vals);
-			  if (eq < 0)
-			    {
-			      err = ER_FAILED;
-			      break;
-			    }
-			  if (eq == 0)
-			    {
-			      continue;
-			    }
-
-			  if (ps->build_val_cnt > 0
-			      && hjoin_decode_build_payload (&bs->type_list, hjoin_entry_tuple (e),
-							     stage_xasl->val_list, ps->build_val_pos, ps->build_val_cnt,
-							     true) != NO_ERROR)
-			    {
-			      err = ER_FAILED;
-			      break;
-			    }
-
-			  if (stage_xasl->during_join_pred != NULL)
-			    {
-			      DB_LOGICAL dj = eval_pred (thread_p, stage_xasl->during_join_pred, &xasl_state->vd, NULL);
-			      if (dj == V_ERROR)
-				{
-				  err = ER_FAILED;
-				  break;
-				}
-			      if (dj != V_TRUE)
-				{
-				  continue;
-				}
-			    }
-
-			  row_matched_now = true;
-			  if (p2_matched != NULL)
-			    {
-			      p2_matched[row_idx >> 3] |= (unsigned char) (1U << (row_idx & 7));
-			    }
-
-			  if (ps->join_type == JOIN_ANTI)
-			    {
-			      break;
-			    }
-
-			  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
-			  if (pf < 0)
-			    {
-			      err = ER_FAILED;
-			      break;
-			    }
-			  if (pf > 0)
-			    {
-			      ps->matched_rows++;
-			      ps->phase2_matched_rows++;
-			      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
-						       downstream_fncs, stop_early);
-			      if (err == NO_ERROR)
-				{
-				  err = hjoin_probe_rebind_keys (thread_p, stage_xasl, spec, ps, &xasl_state->vd,
-								 e->next != NULL && ps->join_type != JOIN_SEMI);
-				}
-			      if (err != NO_ERROR)
-				{
-				  break;
-				}
-			    }
-
-			  if (ps->join_type == JOIN_SEMI)
-			    {
-			      break;
-			    }
-			}
-		    }
-
-		  if (err != NO_ERROR)
-		    {
-		      break;
-		    }
-
-		  /* Final chunk: emit unmatched LEFT (NULL-padded) or surviving ANTI row once. */
-		  if (build_eof && !(*stop_early) && (ps->join_type == JOIN_LEFT || ps->join_type == JOIN_ANTI))
-		    {
-		      bool ever_matched = row_matched_now || already_matched;
-		      if (!ever_matched)
-			{
-			  hjoin_null_pad_val_list (stage_xasl->val_list);
-			  int pf = hjoin_probe_eval_post_filters (thread_p, stage_xasl, xasl_state);
-			  if (pf < 0)
-			    {
-			      err = ER_FAILED;
-			      break;
-			    }
-			  if (pf > 0)
-			    {
-			      ps->matched_rows++;
-			      ps->phase2_matched_rows++;
-			      err = hjoin_p2_emit_row (thread_p, root_xasl, stage_xasl, xasl_state, tplrec,
-						       downstream_fncs, stop_early);
-			      if (err != NO_ERROR)
-				{
-				  break;
-				}
-			    }
-			}
-		    }
-
-		  row_idx++;
-		}
-
-	      qfile_close_scan (thread_p, &p_scan);
-	      hjoin_null_pad_val_list (stage_xasl->val_list);
-	      hjoin_ht_destroy (ht_p);
-
-	      if (err == NO_ERROR && psc == S_ERROR)
-		{
-		  err = ER_FAILED;
-		}
-	      if (err != NO_ERROR)
-		{
-		  break;
-		}
-	    }
+	    if (!ps->probe_exch->err_msgs.m_error_messages.empty () && er_errid () == NO_ERROR)
+	      {
+		cuberr::context::get_thread_local_error ().swap (*ps->probe_exch->err_msgs.m_error_messages[0]);
+	      }
+	  }
+#endif
+	  hjoin_ensure_leader_err (exch_err);
+	  err = exch_err;
+	  goto reclaim_stores;
 	}
-
-      qfile_close_scan (thread_p, &b_scan);
-      free_and_init (p2_matched);
-      for (int i = 0; i < ps->key_cnt; i++)
+      for (int l = 0; l < ps->probe_exch->num_lanes && err == NO_ERROR; l++)
 	{
-	  pr_clear_value (&b_key_raw[i]);
+	  err = hjoin_probe_exch_drain_lane (thread_p, ps->probe_exch, &ps->probe_exch->lanes[l], true, false);
+	  if (err == NO_ERROR && ps->probe_exch->lanes[l].store_inited)
+	    {
+	      err = hjoin_spill_store_flush_all (thread_p, &ps->probe_exch->lanes[l].store);
+	      hjoin_spill_store_free_pool_unused (&ps->probe_exch->lanes[l].store);
+	    }
 	}
-      free (b_key_raw);
-      free (b_key_ptrs);
-
-      /* Reclaim spill files for partition p immediately. */
-      qfile_destroy_list (thread_p, b_list);
-      QFILE_FREE_AND_INIT_LIST_ID (bs->build_spill[p]);
-      qfile_destroy_list (thread_p, p_list);
-      QFILE_FREE_AND_INIT_LIST_ID (ps->probe_spill[p]);
+      if (err != NO_ERROR)
+	{
+	  goto reclaim_stores;
+	}
     }
-
-  /* the rows the scans after the stage still hold in a batch are joined now */
-  if (err == NO_ERROR && !(*stop_early) && stage_xasl->scan_ptr != NULL && qexec_nl_batch_flush_worker (stage_xasl))
+  if (ps->probe_store_inited)
     {
-      HJOIN_TRACE_MARK mark;
-
-      hjoin_trace_mark (thread_p, &mark);
-      err = hjoin_p2_join_rows (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
-      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+      err = hjoin_spill_store_flush_all (thread_p, &ps->probe_store);
+      hjoin_spill_store_free_pool_unused (&ps->probe_store);
+      if (err != NO_ERROR)
+	{
+	  goto reclaim_stores;
+	}
     }
+
+  /* Collect all active spilled partitions, decide JOIN_INNER Role Reversal, and sum page counts. */
+  {
+/* *INDENT-OFF* */
+    std::vector<hjoin_p2_part> active_parts;
+    UINT64 total_p2_probe_pages = 0;
+    UINT64 total_p2_build_pages = 0;
+
+    for (int p = 0; p < bs->num_parts && err == NO_ERROR; p++)
+      {
+	if (hjoin_part_is_resident (bs, p))
+	  {
+	    continue;
+	  }
+
+	hjoin_p2_part item;
+	item.depth = 1;
+
+	/* Gather probe segments (leader serial store + parallel probe exchange owner lane, if any). */
+	if (ps->probe_store_inited)
+	  {
+	    err = hjoin_part_data_add_part (&item.probe_part, ps->probe_store.tfile, &ps->probe_store.parts[p]);
+	  }
+	if (err == NO_ERROR && ps->probe_exch != NULL)
+	  {
+	    int plid = p & (ps->probe_exch->num_lanes - 1);
+	    int plp = p >> ps->probe_exch->lane_bits;
+	    if (ps->probe_exch->lanes[plid].store_inited)
+	      {
+		err = hjoin_part_data_add_part (&item.probe_part, ps->probe_exch->lanes[plid].store.tfile,
+						&ps->probe_exch->lanes[plid].store.parts[plp]);
+	      }
+	  }
+	if (err != NO_ERROR || item.probe_part.total_tuples == 0)
+	  {
+	    continue;
+	  }
+
+	/* Gather build segment from owner build lane. */
+	int blid = p & (bs->num_lanes - 1);
+	int blp = p >> bs->lane_bits;
+	if (bs->lanes != NULL && bs->lanes[blid].store_inited)
+	  {
+	    err = hjoin_part_data_add_part (&item.build_part, bs->lanes[blid].store.tfile,
+					    &bs->lanes[blid].store.parts[blp]);
+	  }
+	if (err != NO_ERROR)
+	  {
+	    break;
+	  }
+
+	if (item.build_part.total_tuples == 0 && ps->join_type != JOIN_LEFT && ps->join_type != JOIN_ANTI)
+	  {
+	    continue;
+	  }
+
+	if (ps->join_type == JOIN_INNER && item.build_part.total_tuples > 0
+	    && (item.probe_part.total_bytes < item.build_part.total_bytes
+		|| (item.probe_part.total_bytes == item.build_part.total_bytes
+		    && item.probe_part.total_tuples < item.build_part.total_tuples)))
+	  {
+	    item.reversed = true;
+	  }
+
+	total_p2_probe_pages += MAX (item.probe_part.total_pages, 1ULL);
+	total_p2_build_pages += item.build_part.total_pages;
+
+	try
+	  {
+	    active_parts.push_back (std::move (item));
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (hjoin_p2_part));
+	    err = ER_OUT_OF_VIRTUAL_MEMORY;
+	    break;
+	  }
+      }
+
+    if (err == NO_ERROR && !active_parts.empty ())
+      {
+	hjoin_p2_px_ctx *p2_ctx = nullptr;
+#if defined (SERVER_MODE)
+	err = hjoin_p2_px_try_start (thread_p, root_xasl, stage_xasl, stage_level, xasl_state,
+				     MAX (total_p2_probe_pages, total_p2_build_pages), &p2_ctx);
+	if (err == NO_ERROR && p2_ctx == nullptr)
+#endif /* SERVER_MODE */
+	  {
+	    err = hjoin_ensure_root_list_appendable (thread_p, root_xasl);
+	  }
+
+	if (err == NO_ERROR)
+	  {
+	    err = hjoin_p2_drain_part_list (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs,
+					    p2_ctx, active_parts, stop_early);
+	  }
+
+	if (err == NO_ERROR && !(*stop_early) && stage_xasl->scan_ptr != NULL
+	    && qexec_nl_batch_flush_worker (stage_xasl))
+	  {
+	    HJOIN_TRACE_MARK mark;
+	    hjoin_trace_mark (thread_p, &mark);
+	    err = hjoin_p2_join_rows (thread_p, root_xasl, stage_xasl, xasl_state, tplrec, downstream_fncs, stop_early);
+	    hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+	  }
 
 #if defined (SERVER_MODE)
-  if (p2_ctx != nullptr)
-    {
-      HJOIN_TRACE_MARK mark;
+	if (p2_ctx != nullptr)
+	  {
+	    HJOIN_TRACE_MARK mark;
+	    hjoin_trace_mark (thread_p, &mark);
+	    int ferr = hjoin_p2_px_finish (thread_p, p2_ctx, ps, err != NO_ERROR, stop_early);
+	    hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
+	    if (err == NO_ERROR && ferr != NO_ERROR)
+	      {
+		err = ferr;
+	      }
+	    if (err == NO_ERROR)
+	      {
+		err = hjoin_ensure_root_list_appendable (thread_p, root_xasl);
+	      }
+	  }
+#endif /* SERVER_MODE */
+      }
+/* *INDENT-ON* */
+  }
 
-      /* the workers' page counts arrive in this thread's counters here: their own part is added by itself */
-      hjoin_trace_mark (thread_p, &mark);
-      int ferr = hjoin_p2_px_finish (thread_p, p2_ctx, ps, err != NO_ERROR, stop_early);
-      hjoin_trace_add (thread_p, &mark, &ps->p2_own, -1);
-      if (err == NO_ERROR && ferr != NO_ERROR)
+reclaim_stores:
+  if (ps->probe_store_inited)
+    {
+      hjoin_spill_store_destroy (thread_p, &ps->probe_store);
+      ps->probe_store_inited = false;
+    }
+  if (ps->probe_exch != NULL)
+    {
+      hjoin_probe_exch_destroy (thread_p, ps->probe_exch);
+      ps->probe_exch = NULL;
+    }
+  if (bs->lanes != NULL)
+    {
+      for (int l = 0; l < bs->num_lanes; l++)
 	{
-	  err = ferr;
-	}
-      if (err == NO_ERROR)
-	{
-	  err = hjoin_ensure_root_list_appendable (thread_p, root_xasl);
+	  if (bs->lanes[l].store_inited)
+	    {
+	      hjoin_spill_store_destroy (thread_p, &bs->lanes[l].store);
+	      bs->lanes[l].store_inited = false;
+	    }
 	}
     }
-#endif /* SERVER_MODE */
-
   return err;
 }
 
