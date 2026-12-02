@@ -3865,20 +3865,86 @@ jsp_rewrite_pkg_code (PARSER_CONTEXT *parser, PT_NODE *statement)
   return rewritten_code;
 }
 
+/*
+ * jsp_compile_pkg_body - compile the body of a package with its spec, and keep what the body gives: the compile id,
+ *                        the SQL data access of the routines, the body source and the object code
+ *   return: error code
+ *   scode_spec(in): the spec source, or NULL if the package has no spec. Then the body is only checked for its
+ *                   syntax, and kept without object code.
+ *   scode_body(in): the body source to compile
+ *   scode_body_to_save(in): the body source to keep
+ *
+ * Note: The SQL statements in the body are checked against the catalog. A call in them of a routine of the same
+ *       package (SELECT pk.f () ... in the body of pk) needs the rows of the package, so the body is compiled after
+ *       the rows are made from the spec.
+ */
+static int
+jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner_mop, const char *owner_name,
+		      const char *scode_spec, const char *scode_body, const char *scode_body_to_save)
+{
+  int err;
+  PLCSQL_COMPILE_REQUEST pkg_compile_request;
+  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+
+  if (scode_spec == NULL)
+    {
+      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_BODY;
+    }
+  else
+    {
+      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
+      pkg_compile_request.code.assign (scode_spec);
+    }
+  pkg_compile_request.body_code.assign (scode_body);
+  pkg_compile_request.owner.assign (owner_name);
+
+  au_perform_push_user (owner_mop);
+  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
+  au_perform_pop_user ();
+
+  if (err != NO_ERROR || pkg_compile_response.err_code != NO_ERROR)
+    {
+      err = ER_PKG_COMPILE_ERROR;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
+      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
+		       er_msg (), NULL);
+      return err;
+    }
+
+  if (scode_spec == NULL)
+    {
+      return jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, scode_body_to_save, NULL);
+    }
+
+  err = jsp_set_pkg_compile_id (unique_name, pkg_compile_response.compile_id.data ());
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  return jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, scode_body_to_save,
+	 pkg_compile_response.compiled_code.data ());
+}
+
 static int
 jsp_create_pkg_body (PARSER_CONTEXT *parser, PT_NODE *statement, const char *unique_name, const char *owner_name,
 		     MOP owner_mop)
 {
   int err;
-  PLCSQL_COMPILE_REQUEST pkg_compile_request;
-  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
   DB_VALUE value;
+  const char *source;
 
   // does it already exist?
   err = jsp_get_pkg_scode_body (unique_name, &value);
   if (err != NO_ERROR)
     {
-      goto error_exit;
+      return err;
     }
   if (!DB_IS_NULL (&value))
     {
@@ -3891,91 +3957,30 @@ jsp_create_pkg_body (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
 	{
 	  err = ER_PKG_BODY_ALREADY_EXIST;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
-	  goto error_exit;
+	  return err;
 	}
     }
 
-  // send package compile request with only body code set to PL server and receive the response
-  assert (statement->sql_user_text && statement->sql_user_text_len);
-  pkg_compile_request.body_code.assign (statement->sql_user_text, statement->sql_user_text_len);
-  pkg_compile_request.owner.assign (owner_name);
+  // save the rewritten code, not the user code sent to the compiler
+  source = jsp_rewrite_pkg_code (parser, statement);
+  if (source == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
 
   err = jsp_get_pkg_scode_spec (unique_name, &value);
   if (err != NO_ERROR)
     {
-      goto error_exit;
-    }
-  if (DB_IS_NULL (&value))
-    {
-      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_BODY;
-    }
-  else
-    {
-      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
-      pkg_compile_request.code.assign (db_get_string (&value));
-      pr_clear_value (&value);
+      return err;
     }
 
-  au_perform_push_user (owner_mop);
-  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
-  au_perform_pop_user ();
-
-  if (err == NO_ERROR && pkg_compile_response.err_code == NO_ERROR)
-    {
-      const char *ocode, *compile_id, *source;
-      if (pkg_compile_request.type == PLCSQL_COMPILE_TYPE_PKG_SPEC)
-	{
-	  compile_id = pkg_compile_response.compile_id.data();
-	  ocode = pkg_compile_response.compiled_code.data();
-	}
-      else
-	{
-	  compile_id = NULL;
-	  ocode = NULL;
-	}
-
-      if (compile_id)
-	{
-	  err = jsp_set_pkg_compile_id (unique_name, compile_id);
-	  if (err != NO_ERROR)
-	    {
-	      goto error_exit;
-	    }
-
-	  err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
-	  if (err != NO_ERROR)
-	    {
-	      goto error_exit;
-	    }
-	}
-
-      // package spec has not been updated, and hence no spec-related updates in system tables
-      // save the rewritten code, not the user code sent to the compiler
-      source = jsp_rewrite_pkg_code (parser, statement);
-      if (source == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto error_exit;
-	}
-      err = jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, source, ocode);
-      if (err != NO_ERROR)
-	{
-	  goto error_exit;
-	}
-    }
-  else
-    {
-      err = ER_PKG_COMPILE_ERROR;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
-      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
-		       er_msg (),
-		       NULL);
-      goto error_exit;
-    }
-
-  return NO_ERROR;
-
-error_exit:
+  // package spec has not been updated, and hence no spec-related updates in system tables
+  assert (statement->sql_user_text && statement->sql_user_text_len);
+  std::string body_code (statement->sql_user_text, statement->sql_user_text_len);
+  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name,
+			      DB_IS_NULL (&value) ? NULL : db_get_string (&value), body_code.c_str (), source);
+  pr_clear_value (&value);
 
   return err;
 }
@@ -4027,14 +4032,11 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
   // send package compile request to PL server and receive the response
 
   assert (statement->sql_user_text && statement->sql_user_text_len);
+  // The spec is compiled alone first, and the rows of the package are made from it. The body, if any, is compiled
+  // with the spec after that (see jsp_compile_pkg_body ()).
   pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
   pkg_compile_request.code.assign (statement->sql_user_text, statement->sql_user_text_len);
   pkg_compile_request.owner.assign (owner_name);
-  if (!DB_IS_NULL (&scode_body_value))
-    {
-      pkg_compile_request.body_code.assign (db_get_string (&scode_body_value));
-      pr_clear_value (&scode_body_value);
-    }
 
   au_perform_push_user (owner_mop);
   err = plcsql_compile (pkg_compile_request, pkg_compile_response);
@@ -4042,15 +4044,23 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
 
   if (err == NO_ERROR && pkg_compile_response.err_code == NO_ERROR)
     {
-      // save the rewritten spec code, not the user code sent to the compiler. the body code is the saved one.
+      // save the rewritten spec code, not the user code sent to the compiler
       const char *source = jsp_rewrite_pkg_code (parser, statement);
       if (source == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (err);
+	  pr_clear_value (&scode_body_value);
 	  goto error_exit;
 	}
-      err = sp_add_pkg_and_related (unique_name, owner_name, owner_mop, source, pkg_compile_request.body_code.data(),
-				    comment, pkg_compile_response, pkg_mop);
+      err = sp_add_pkg_and_related (unique_name, owner_name, owner_mop, source, "", comment, pkg_compile_response,
+				    pkg_mop);
+      if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
+	{
+	  // the body code is the saved one
+	  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name, pkg_compile_request.code.c_str (),
+				      db_get_string (&scode_body_value), db_get_string (&scode_body_value));
+	}
+      pr_clear_value (&scode_body_value);
       if (err != NO_ERROR)
 	{
 	  goto error_exit;
@@ -4058,6 +4068,7 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
     }
   else
     {
+      pr_clear_value (&scode_body_value);
       err = ER_PKG_COMPILE_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
       pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
@@ -4269,12 +4280,9 @@ jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, M
       comment.assign (db_get_string (&comment_value));
     }
 
+  // as jsp_create_pkg_spec () does, the spec is compiled alone first, and the body with it after the rows are made
   pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
   pkg_compile_request.code.assign (db_get_string (&scode_spec_value));
-  if (!DB_IS_NULL (&scode_body_value))
-    {
-      pkg_compile_request.body_code.assign (db_get_string (&scode_body_value));
-    }
   pkg_compile_request.owner.assign (owner_name);
 
   // as jsp_create_pkg_spec () does, delete the rows of the package but its _db_package row before compiling it
@@ -4297,8 +4305,13 @@ jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, M
       goto exit;
     }
 
-  err = sp_add_pkg_and_related (new_unique_name, owner_name, owner, pkg_compile_request.code.data (),
-				pkg_compile_request.body_code.data (), comment.c_str (), pkg_compile_response, pkg_mop);
+  err = sp_add_pkg_and_related (new_unique_name, owner_name, owner, pkg_compile_request.code.data (), "",
+				comment.c_str (), pkg_compile_response, pkg_mop);
+  if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
+    {
+      err = jsp_compile_pkg_body (parser, new_unique_name, owner, owner_name, pkg_compile_request.code.data (),
+				  db_get_string (&scode_body_value), db_get_string (&scode_body_value));
+    }
 
 exit:
   AU_RESTORE (save);
