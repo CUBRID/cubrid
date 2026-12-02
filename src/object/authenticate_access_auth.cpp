@@ -43,6 +43,13 @@ static int update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop
 using AuthorizationKey = std::tuple<MOP, MOP, MOP>;
 using AuthKey = std::tuple<MOP, MOP, MOP, DB_AUTH>;
 
+struct SavedAuth
+{
+  int is_grantable;
+  DB_VALUE created_time;
+  DB_VALUE updated_time;
+};
+
 inline void hash_combine (std::size_t &seed, std::size_t hash)
 {
   /* referenced boost::hash_combine. */
@@ -1553,13 +1560,15 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
   int error = NO_ERROR, save;
   char obj_fetch_query[256];
   const char *sql_query =
-	  "SELECT [au].object, [au].grantor, [au].grantee, [au].object_of, [au].auth_type, [au].is_grantable FROM ["
+	  "SELECT [au].object, [au].grantor, [au].grantee, [au].object_of, [au].auth_type, [au].is_grantable,"
+	  " [au].created_time, [au].updated_time FROM ["
 	  CT_CLASSAUTH_NAME "] [au]"
 	  " WHERE [au].[object_of] = (%s)";
   DB_SESSION *session = NULL;
   int stmt_id;
   DB_QUERY_RESULT *result = NULL;
   DB_VALUE val, db_auth_object_value, grantor_value, grantee_value, object_of_value, auth_type_value, is_grantable_value;
+  DB_VALUE created_time_value, updated_time_value;
   MOP db_auth_object_mop = NULL, grantor_mop = NULL, grantee_mop = NULL, object_of_mop = NULL;
   const char *auth_type_char;
   DB_AUTH db_auth = DB_AUTH_NONE;
@@ -1567,8 +1576,9 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
   MOP auth;
   size_t au_db_auth_size;
   au_auth_accessor accessor;
-  std::unordered_map<AuthKey, int, tuple_hash<AuthKey>, tuple_equal<AuthKey>> auth_unordered_map;
+  std::unordered_map<AuthKey, SavedAuth, tuple_hash<AuthKey>, tuple_equal<AuthKey>> auth_unordered_map;
   AuthKey key;
+  MOP new_auth_mop;
 
   assert (old_owner_mop != NULL && new_owner_mop != NULL && unique_name != NULL);
 
@@ -1581,6 +1591,8 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
   db_make_null (&object_of_value);
   db_make_null (&auth_type_value);
   db_make_null (&is_grantable_value);
+  db_make_null (&created_time_value);
+  db_make_null (&updated_time_value);
 
   switch (obj_type)
     {
@@ -1752,6 +1764,13 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
 	  is_grantable = db_get_int (&is_grantable_value);
 	}
 
+      if (db_query_get_tuple_value (result, 6, &created_time_value) != NO_ERROR
+	  || db_query_get_tuple_value (result, 7, &updated_time_value) != NO_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto exit;
+	}
+
       assert (db_auth_object_mop != NULL && grantor_mop != NULL && grantee_mop != NULL && object_of_mop != NULL
 	      && db_auth != DB_AUTH_NONE && is_grantable != -1);
 
@@ -1778,9 +1797,24 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
 	  std::get<2> (key) = object_of_mop;
 	  std::get<3> (key) = db_auth;
 
-	  if (auth_unordered_map.find (key) == auth_unordered_map.end() || auth_unordered_map[key] < is_grantable)
+	  auto found = auth_unordered_map.find (key);
+	  if (found == auth_unordered_map.end ())
 	    {
-	      auth_unordered_map[key] = is_grantable;
+	      auth_unordered_map[key] = { is_grantable, created_time_value, updated_time_value };
+	    }
+	  else
+	    {
+	      SavedAuth &merged = found->second;
+
+	      merged.is_grantable = MAX (merged.is_grantable, is_grantable);
+	      if (db_value_compare (&created_time_value, &merged.created_time) == DB_LT)
+		{
+		  merged.created_time = created_time_value;
+		}
+	      if (db_value_compare (&updated_time_value, &merged.updated_time) == DB_GT)
+		{
+		  merged.updated_time = updated_time_value;
+		}
 	    }
 	}
 
@@ -1800,10 +1834,11 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
     }
 
   /* reinsert the merged temp data */
-  for (const auto &entry : auth_unordered_map)
+  for (auto &entry : auth_unordered_map)
     {
       const auto &key = entry.first;
-      is_grantable = entry.second;
+      SavedAuth &saved = entry.second;
+      is_grantable = saved.is_grantable;
 
       error =
 	      accessor.insert_auth (obj_type, std::get<0> (key), std::get<1> (key), std::get<2> (key), std::get<3> (key),
@@ -1812,6 +1847,15 @@ update_auth_for_new_owner (DB_OBJECT_TYPE obj_type, MOP old_owner_mop, MOP new_o
       /* Fail to insert, do not add data to the _auth catalog. */
       if (error != NO_ERROR)
 	{
+	  goto exit;
+	}
+
+      /* the privilege is the one granted before, so the row keeps its times */
+      new_auth_mop = accessor.get_auth_object ();
+      if (obj_set (new_auth_mop, "created_time", &saved.created_time) != NO_ERROR
+	  || obj_set (new_auth_mop, "updated_time", &saved.updated_time) != NO_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error);
 	  goto exit;
 	}
     }
@@ -1834,6 +1878,8 @@ exit:
   db_value_clear (&object_of_value);
   db_value_clear (&auth_type_value);
   db_value_clear (&is_grantable_value);
+  db_value_clear (&created_time_value);
+  db_value_clear (&updated_time_value);
 
   if (db_auth_object_mop == NULL && grantor_mop == NULL && grantee_mop == NULL && object_of_mop == NULL &&
       db_auth == DB_AUTH_NONE && is_grantable == -1 && er_errid () == NO_ERROR)
