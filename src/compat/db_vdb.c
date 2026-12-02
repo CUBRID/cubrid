@@ -48,6 +48,7 @@
 #include "object_primitive.h"
 #include "schema_manager.h"
 #include "view_transform.h"
+#include "semantic_check.h"
 #include "execute_statement.h"
 #include "locator_cl.h"
 #include "server_interface.h"
@@ -94,8 +95,7 @@ static int db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE 
 				      const PARSER_CONTEXT * bind_domains_from, DB_SESSION ** typed_p);
 static int db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * values);
 static int db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result);
-static void db_mark_set_operations_stay_queries (PT_NODE * node);
-static void db_mark_statement_stay_queries (PT_NODE * statement);
+static void db_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement);
 static DB_OBJLIST *db_get_all_chosen_classes (int (*p) (MOBJ o));
 static int is_vclass_object (MOBJ class_);
 static char *get_reasonable_predicate (DB_ATTRIBUTE * att, char *predicate, int predicate_buf_sz);
@@ -1807,7 +1807,7 @@ db_compile_statement_local (DB_SESSION * session)
    * are marked, and those of the query an INSERT takes its rows from or a CREATE TABLE ... AS SELECT or a view takes
    * its columns from (db_mark_statement_stay_queries ()): one in a subquery or a derived table folds into a value as
    * before (CBRD-27957). */
-  db_mark_statement_stay_queries (statement);
+  db_mark_statement_stay_queries (parser, statement);
 
   /* do semantic check for the statement */
   statement_result = pt_compile (parser, statement);
@@ -3251,53 +3251,21 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
 }
 
 /*
- * db_mark_set_operations_stay_queries() - mark the set operations and SELECTs a statement is made of, to fold into
- *					    an empty operand instead of a value
- *   return: void
- *   node(in): the statement, or one of its operands
- *
- * Note: called when the statement is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy that is
- *	 typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is not a
- *	 query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries and
- *	 derived tables are not marked.
- *
- * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
- *	 not fold a SELECT operand into a value. It folds a set operation whose operands are all empty, which would
- *	 then leave the set operation above it without a query to fold into.
- */
-static void
-db_mark_set_operations_stay_queries (PT_NODE * node)
-{
-  while (PT_IS_UNION (node) || PT_IS_DIFFERENCE (node) || PT_IS_INTERSECTION (node))
-    {
-      node->info.query.flag.stays_query = 1;
-      db_mark_set_operations_stay_queries (node->info.query.q.union_.arg2);
-      node = node->info.query.q.union_.arg1;
-    }
-
-  /* A SELECT in parentheses is typed as a subquery, which folds into a value when its WHERE turns out false only
-   * after its CTE is folded (pt_eval_type ()): the statement, or the operand its set operation folds into, would be
-   * left without a query. */
-  if (node != NULL && node->node_type == PT_SELECT)
-    {
-      node->info.query.flag.stays_query = 1;
-    }
-}
-
-/*
  * db_mark_statement_stay_queries() - mark the queries of a statement that stay queries: the statement itself, or the
  *				      query it takes its rows or columns from
  *   return: void
+ *   parser(in): parser context
  *   statement(in): the statement
  *
  * Note: INSERT ... SELECT (and REPLACE) takes its rows from its query, and CREATE TABLE ... AS SELECT, CREATE VIEW and
  *	 ALTER VIEW (AS, ADD QUERY, CHANGE QUERY) take their columns from theirs. A set operation there whose operands
  *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
  *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
- *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there.
+ *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there. A view
+ *	 also keeps the queries of its derived tables and CTEs (pt_mark_view_query_stay_queries ()).
  */
 static void
-db_mark_statement_stay_queries (PT_NODE * statement)
+db_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *query;
 
@@ -3312,15 +3280,22 @@ db_mark_statement_stay_queries (PT_NODE * statement)
       if (statement->info.insert.value_clauses != NULL
 	  && statement->info.insert.value_clauses->info.node_list.list_type == PT_IS_SUBQUERY)
 	{
-	  db_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
+	  pt_mark_set_operations_stay_queries (statement->info.insert.value_clauses->info.node_list.list);
 	}
       break;
 
     case PT_CREATE_ENTITY:
-      db_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
+      pt_mark_set_operations_stay_queries (statement->info.create_entity.create_select);
       for (query = statement->info.create_entity.as_query_list; query != NULL; query = query->next)
 	{
-	  db_mark_set_operations_stay_queries (query);
+	  if (statement->info.create_entity.entity_type == PT_VCLASS)
+	    {
+	      pt_mark_view_query_stay_queries (parser, query);
+	    }
+	  else
+	    {
+	      pt_mark_set_operations_stay_queries (query);
+	    }
 	}
       break;
 
@@ -3330,13 +3305,13 @@ db_mark_statement_stay_queries (PT_NODE * statement)
 	{
 	  for (query = statement->info.alter.alter_clause.query.query; query != NULL; query = query->next)
 	    {
-	      db_mark_set_operations_stay_queries (query);
+	      pt_mark_view_query_stay_queries (parser, query);
 	    }
 	}
       break;
 
     default:
-      db_mark_set_operations_stay_queries (statement);
+      pt_mark_set_operations_stay_queries (statement);
       break;
     }
 }
@@ -3762,7 +3737,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	   * row (pt_check_union_is_foldable ()). A copy that failed is reported below. */
 	  if (statement != NULL)
 	    {
-	      db_mark_statement_stay_queries (statement);
+	      db_mark_statement_stay_queries (parser, statement);
 	    }
 
 	  sc_info.top_node = statement;

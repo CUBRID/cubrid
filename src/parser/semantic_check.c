@@ -19224,6 +19224,93 @@ pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
 
 
 /*
+ * pt_mark_set_operations_stay_queries () - mark the set operations and SELECTs a query is made of, to fold into an
+ *					     empty operand instead of a value
+ *   return: void
+ *   node(in): the query, or one of its operands
+ *
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy
+ *	 that is typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is
+ *	 not a query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ *	 and derived tables are not marked; a view marks those of its derived tables and CTEs as well
+ *	 (pt_mark_view_query_stay_queries ()).
+ *
+ * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
+ *	 not fold a SELECT operand into a value. It folds a set operation whose operands are all empty, which would
+ *	 then leave the set operation above it without a query to fold into.
+ */
+void
+pt_mark_set_operations_stay_queries (PT_NODE * node)
+{
+  while (PT_IS_UNION (node) || PT_IS_DIFFERENCE (node) || PT_IS_INTERSECTION (node))
+    {
+      node->info.query.flag.stays_query = 1;
+      pt_mark_set_operations_stay_queries (node->info.query.q.union_.arg2);
+      node = node->info.query.q.union_.arg1;
+    }
+
+  /* A SELECT in parentheses is typed as a subquery, which folds into a value when its WHERE turns out false only
+   * after its CTE is folded (pt_eval_type ()): the statement, or the operand its set operation folds into, would be
+   * left without a query. */
+  if (node != NULL && node->node_type == PT_SELECT)
+    {
+      node->info.query.flag.stays_query = 1;
+    }
+}
+
+/*
+ * pt_mark_view_subqueries_stay_queries () - mark the query of a derived table or a CTE (parser_walk_tree pre function
+ *					      of pt_mark_view_query_stay_queries ())
+ *   return: node
+ *   parser(in): parser context
+ *   node(in): a node of the view's query
+ *   arg(in): not used
+ *   continue_walk(in): not used
+ */
+static PT_NODE *
+pt_mark_view_subqueries_stay_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->node_type == PT_SPEC && PT_IS_QUERY (node->info.spec.derived_table))
+    {
+      pt_mark_set_operations_stay_queries (node->info.spec.derived_table);
+    }
+  else if (node->node_type == PT_CTE)
+    {
+      pt_mark_set_operations_stay_queries (node->info.cte.non_recursive_part);
+      pt_mark_set_operations_stay_queries (node->info.cte.recursive_part);
+    }
+
+  return node;
+}
+
+/*
+ * pt_mark_view_query_stay_queries () - mark the query of a view, and the queries of its derived tables and CTEs, to
+ *					 fold into an empty operand instead of a value
+ *   return: void
+ *   parser(in): parser context
+ *   query(in): the query of CREATE VIEW or ALTER VIEW, or the query spec of a view that a statement reads
+ *
+ * Note: a view keeps the text of its query as it prints after typing. A derived table or a CTE whose WHERE turns out
+ *	 false folded into a value there, and the view kept "(null) [d]" or "with [c]([x]) as (null)", which no
+ *	 statement parses: reading or showing the view failed with a syntax error (CBRD-28385). A statement that reads
+ *	 the view types its query again from that text (mq_translate_subqueries ()), where a set operation over a CTE that
+ *	 folded there folded into a value in turn and left the view no query. Marked when the view is made and when it
+ *	 is read, they stay queries that return no row. A scalar or IN subquery still folds into a value, which prints as
+ *	 SQL.
+ */
+void
+pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  if (!PT_IS_QUERY (query))
+    {
+      return;
+    }
+
+  pt_mark_set_operations_stay_queries (query);
+  (void) parser_walk_tree (parser, query, pt_mark_view_subqueries_stay_queries, NULL, NULL, NULL);
+}
+
+/*
  * pt_check_union_is_foldable - decide if union can be folded
  *
  *  return : union foldability
@@ -19291,7 +19378,7 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
   if (fold_as == STATEMENT_SET_FOLD_AS_NULL && union_node->info.query.flag.stays_query)
     {
       /* A set operation of a statement, as compiled or typed again with its bound values, is not folded into a
-       * value, which would leave nothing to execute (db_mark_set_operations_stay_queries ()). It folds into an empty
+       * value, which would leave nothing to execute (pt_mark_set_operations_stay_queries ()). It folds into an empty
        * operand instead, which returns no row; a SELECT with a false WHERE on top is not even sent to the server
        * (do_select_internal ()). An operand already folded into a value cannot take its place. */
       if (arg1_is_null && PT_IS_QUERY_NODE_TYPE (arg1->node_type))

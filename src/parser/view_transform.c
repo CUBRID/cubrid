@@ -9830,6 +9830,10 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	  return NULL;
 	}
 
+      /* the view's query, and the queries of its derived tables and CTEs, stay queries as when the view was made:
+       * folded into a value here, a set operation over an empty CTE left the view no query (CBRD-28385) */
+      pt_mark_view_query_stay_queries (parser, query_spec);
+
       /* apply semantic checks */
       query_spec = pt_compile (parser, query_spec);
 

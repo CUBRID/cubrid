@@ -3098,7 +3098,7 @@ struct pt_query_info
 				 * first, so the subquery keeps its XASL_ZERO_CORR_LEVEL
 				 * (uncorrelated, parallel-executable) marking. */
     unsigned stays_query:1;	/* a set operation or SELECT of the statement itself, as compiled or typed
-				 * again with its bound values (db_mark_set_operations_stay_queries ()): it
+				 * again with its bound values (pt_mark_set_operations_stay_queries ()): it
 				 * folds into an empty operand, never into a value (pt_check_union_is_foldable (),
 				 * pt_eval_type ()) */
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
