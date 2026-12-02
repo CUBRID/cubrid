@@ -1165,13 +1165,6 @@ do_update_auto_increment_serial_on_rename (MOP serial_obj, const char *class_nam
       goto update_auto_increment_error;
     }
 
-  /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
-  if (error != NO_ERROR)
-    {
-      goto update_auto_increment_error;
-    }
-
   serial_object = dbt_finish_object (obj_tmpl);
 
   AU_RESTORE (save);
@@ -1447,13 +1440,6 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
 
   db_make_int (&started, 0);
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_STARTED, &started);
-  if (error_code != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
-  /* updated_time */
-  error_code = db_update_otmpl_timestamp (obj_tmpl);
   if (error_code != NO_ERROR)
     {
       goto error_exit;

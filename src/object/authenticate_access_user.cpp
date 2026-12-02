@@ -1051,11 +1051,6 @@ au_add_member_internal (MOP group, MOP member, int new_user)
 	}
     }
 
-  if (error == NO_ERROR)
-    {
-      error = au_update_timestamps (member);
-    }
-
   AU_RESTORE (save);
   return (error);
 }
@@ -1153,11 +1148,6 @@ au_drop_member (MOP group, MOP member)
 	  set_free (groups);
 	}
       set_free (member_groups);
-    }
-
-  if (error == NO_ERROR)
-    {
-      error = au_update_timestamps (member);
     }
 
   AU_RESTORE (save);
@@ -1407,7 +1397,6 @@ au_drop_user (MOP user)
 		    {
 		      db_make_set (&value, new_groups);
 		      obj_set (auser, "groups", &value);
-		      error = au_update_timestamps (auser);
 		    }
 
 		  if (new_groups)
