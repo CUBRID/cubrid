@@ -158,7 +158,7 @@ static int do_drop_synonym_internal (const char *synonym_name, const int is_publ
 				     DB_OBJECT * synonym_class_obj, DB_OBJECT * synonym_obj);
 static int do_rename_synonym_internal (const char *old_synonym_name, const char *new_synonym_name);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
-#define MAX_SERIAL_INVARIANT	8
+#define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
 
 /* an invariant which serial must hold */
@@ -1269,7 +1269,7 @@ do_reset_auto_increment_serial (MOP serial_obj)
    * on rollback be undone with it. */
   (void) serial_decache (ws_oid (serial_object));
 
-  error_code = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &start_value);
+  error_code = db_get (serial_object, SERIAL_ATTR_START_VAL, &start_value);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -1349,7 +1349,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
    * 1. obtain NUMERIC value from node_new_val
    * 2. obtain max value of the serial.
    * 3. if the new value is greater than max, throw an error
-   * 4. reset the serial: started = 0, cur = min = new cur;
+   * 4. reset the serial: started = 0, cur = min = start = new cur;
    */
 
 
@@ -1423,7 +1423,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   /*
-   * RESET serial: min = new_val; cur = new_val; started = 0 */
+   * RESET serial: min = new_val; start = new_val; cur = new_val; started = 0 */
 
   obj_tmpl = dbt_edit_object (serial_object);
   if (obj_tmpl == NULL)
@@ -1434,6 +1434,12 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &new_val);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &new_val);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -2453,7 +2459,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   int error = NO_ERROR;
   PT_NODE *dtyp;
   char *att_name = NULL, serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0', };
-  DB_VALUE e38, current_val, max_val, value;
+  DB_VALUE e38, current_val, start_val, max_val, value;
   int i, compare_result, save;
   char *p, num[DB_MAX_FIXED_NUMERIC_PRECISION + 1];
   char att_downcase_name[SM_MAX_IDENTIFIER_LENGTH];
@@ -2462,6 +2468,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   db_make_null (&e38);
   db_make_null (&value);
   db_make_null (&current_val);
+  db_make_null (&start_val);
   db_make_null (&max_val);
   OID_SET_NULL (&serial_obj_id);
 
@@ -2530,6 +2537,12 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
       goto end;
     }
 
+  error = db_get (serial_mop, SERIAL_ATTR_START_VAL, &start_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
   /* max value - depends on att's domain */
   db_value_domain_init (&max_val, DB_TYPE_NUMERIC, DB_MAX_FIXED_NUMERIC_PRECISION, 0);
 
@@ -2570,6 +2583,15 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
 
   /* check (current_val <= max_val) */
   compare_result = tp_value_compare (&current_val, &max_val, 1, 0);
+  if (compare_result != DB_LT && compare_result != DB_EQ)
+    {
+      error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end;
+    }
+
+  /* check (start_val <= max_val): TRUNCATE restarts at start_val */
+  compare_result = tp_value_compare (&start_val, &max_val, 1, 0);
   if (compare_result != DB_LT && compare_result != DB_EQ)
     {
       error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
@@ -2620,6 +2642,7 @@ end:
   pr_clear_value (&e38);
   pr_clear_value (&value);
   pr_clear_value (&current_val);
+  pr_clear_value (&start_val);
   pr_clear_value (&max_val);
 
   if (obj_tmpl != NULL)
@@ -2655,7 +2678,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   DB_VALUE zero, e38, negative_e38;
   DB_DATA_STATUS data_stat;
-  DB_VALUE old_inc_val, old_max_val, old_min_val, old_cached_num;
+  DB_VALUE old_inc_val, old_max_val, old_min_val, old_start_val, old_cached_num;
   DB_VALUE current_val, start_val, cached_num_val;
   DB_VALUE new_inc_val, new_max_val, new_min_val;
   DB_VALUE cmp_result;
@@ -2690,6 +2713,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   db_make_null (&old_inc_val);
   db_make_null (&old_max_val);
   db_make_null (&old_min_val);
+  db_make_null (&old_start_val);
   db_make_null (&new_inc_val);
   db_make_null (&new_max_val);
   db_make_null (&new_min_val);
@@ -2788,6 +2812,12 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   error = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &old_min_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
+  error = db_get (serial_object, SERIAL_ATTR_START_VAL, &old_start_val);
   if (error < 0)
     {
       goto end;
@@ -3077,6 +3107,18 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 			       (cur_val_change) ? MSGCAT_SEMANTIC_SERIAL_START_VAL_INVALID : 0,
 			       ER_INVALID_SERIAL_VALUE);
 
+  /* without START WITH, start_val above is current_val; the stored start_val must fit a new bound too */
+  if (!cur_val_change && min_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_min_val, old_start_val, PT_LE,
+				   MSGCAT_SEMANTIC_SERIAL_MIN_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+  if (!cur_val_change && max_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_max_val, old_start_val, PT_GE,
+				   MSGCAT_SEMANTIC_SERIAL_MAX_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+
   /* invariant for inc_val != zero */
   initialize_serial_invariant (&invariants[ninvars++], new_inc_val, zero, PT_NE, MSGCAT_SEMANTIC_SERIAL_INC_VAL_ZERO, 0,
 			       ER_INVALID_SERIAL_VALUE);
@@ -3176,6 +3218,11 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (cur_val_change)
 	{
 	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &start_val);
+	  if (error < 0)
+	    {
+	      goto end;
+	    }
+	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &start_val);
 	  if (error < 0)
 	    {
 	      goto end;
@@ -3479,6 +3526,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   unsigned save_compile_uncached = parser->flag.compile_uncached;
   sp_frame_guard dblink_dml_frame (statement != NULL && statement->flag.has_sp_call
 				   && PT_IS_DBLINK_DML_QUERY (statement), parser, statement);
+  UINT64 outer_rand_execution;
 
   /* what compiles here is not cached: a trigger action at every firing, a statement that cannot be prepared */
   parser->flag.compile_uncached = 1;
@@ -3488,6 +3536,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* If it is an internally created statement, set its host variable info again to search host variables at parent
    * parser */
   SET_HOST_VARIABLES_IF_INTERNAL_STATEMENT (parser);
+
+  /* a fixed-seed random call evaluated on the client starts its sequence again, as a server execution does */
+  outer_rand_execution = pt_start_rand_execution (parser);
 
   if (statement)
     {
@@ -3941,6 +3992,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 end:
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
+  pt_end_rand_execution (parser, outer_rand_execution);
   /* There may be parse tree fragments that were collected during the execution of the statement that should be freed
    * now. */
   pt_free_orphans (parser);
@@ -4326,6 +4378,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   OID *reserved_oid = NULL;
   sp_frame_guard dblink_dml_frame (statement->flag.has_sp_call && PT_IS_DBLINK_DML_QUERY (statement), parser,
 				   statement);
+  UINT64 outer_rand_execution;
 
   assert (parser->query_id == NULL_QUERY_ID);
   /* save old read fetch instance version */
@@ -4334,6 +4387,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* If it is an internally created statement, set its host variable info again to search host variables at parent
    * parser */
   SET_HOST_VARIABLES_IF_INTERNAL_STATEMENT (parser);
+
+  /* a fixed-seed random call evaluated on the client starts its sequence again, as a server execution does */
+  outer_rand_execution = pt_start_rand_execution (parser);
 
   /* skip ddl execution in case of parameter or opt. level */
   if (pt_is_ddl_statement (statement) != 0)
@@ -4730,6 +4786,7 @@ end:
 
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
+  pt_end_rand_execution (parser, outer_rand_execution);
 
   /* There may be parse tree fragments that were collected during the execution of the statement that should be freed
    * now. */
@@ -12937,6 +12994,7 @@ static int check_for_cons (PARSER_CONTEXT * parser, int *has_unique, PT_NODE ** 
 			   const PT_NODE * attr_list, DB_OBJECT * class_obj);
 static int is_server_insert_allowed (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * result, bool constants);
 static int insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * values_list,
 				    PT_NODE * class_, const char **savepoint_name);
 static int is_attr_not_in_insert_list (const PARSER_CONTEXT * parser, PT_NODE * name_list, const char *name);
@@ -12994,6 +13052,44 @@ insert_object_attr (const PARSER_CONTEXT * parser, DB_OTMPL * otemplate, DB_VALU
 
       att = db_get_attribute (otemplate->classobj, name->info.name.original);
       error = dbt_dput_internal (otemplate, attr_desc, value);
+    }
+
+  return error;
+}
+
+/*
+ * evaluate_given_defaults () - evaluate the DEFAULTs of a view that an INSERT ... SELECT on the view gives to its last
+ *				attributes: the constants once before the rows, the others for each row as the server
+ *				does
+ *
+ * return	  : Error code.
+ * value (in)	  : the DEFAULTs (default_values of the insert).
+ * result (in/out) : one for each of them.
+ * constants (in) : the constants, or the others.
+ */
+static int
+evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * result, bool constants)
+{
+  PT_NODE *value_next;
+  int error = NO_ERROR;
+
+  for (; error == NO_ERROR && value != NULL; value = value->next, result++)
+    {
+      if ((value->node_type == PT_VALUE) != constants)
+	{
+	  continue;
+	}
+
+      pr_clear_value (result);
+      value_next = value->next;
+      value->next = NULL;
+      pt_evaluate_tree (parser, value, result, 1);
+      value->next = value_next;
+      if (pt_has_error (parser))
+	{
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  ASSERT_ERROR_AND_SET (error);
+	}
     }
 
   return error;
@@ -14856,6 +14952,8 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
   DB_SEQ *seq = NULL;
   DB_VALUE db_value;
   DB_VALUE *value = NULL;
+  PT_NODE *given = NULL;
+  int num_given = 0;
 
   assert (parser != NULL);
 
@@ -14941,36 +15039,53 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	    }
 	}
 
+      if (statement->node_type == PT_INSERT)
+	{
+	  /* the DEFAULTs of a view the insert gives to its last attributes take the slots after the columns of the
+	   * source, and are put as the columns are */
+	  given = statement->info.insert.default_values;
+	  num_given = pt_length_of_list (given);
+	}
+
       /* insert subquery results into target class */
       if (cursor_open (&cursor_id, (QFILE_LIST_ID *) qry->etc, false, false))
 	{
 	  cursor_id.query_id = parser->query_id;
 
-	  vals = (DB_VALUE *) malloc (degree * sizeof (DB_VALUE));
+	  vals = (DB_VALUE *) malloc ((degree + num_given) * sizeof (DB_VALUE));
 	  if (vals == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, degree * sizeof (DB_VALUE));
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (degree + num_given) * sizeof (DB_VALUE));
 	      cnt = ER_OUT_OF_VIRTUAL_MEMORY;
 	      goto cleanup;
 	    }
 
-	  for (i = 0; i < degree; i++)
+	  for (i = 0; i < degree + num_given; i++)
 	    {
 	      db_make_null (&vals[i]);
+	    }
+
+	  error = evaluate_given_defaults (parser, given, vals + degree, true);
+	  if (error != NO_ERROR)
+	    {
+	      cursor_close (&cursor_id);
+	      cnt = error;
+	      goto cleanup;
 	    }
 
 	  /* allocate attribute descriptor array */
 	  if (degree)
 	    {
-	      attr_descs = (DB_ATTDESC **) malloc ((degree) * sizeof (DB_ATTDESC *));
+	      attr_descs = (DB_ATTDESC **) malloc ((degree + num_given) * sizeof (DB_ATTDESC *));
 	      if (attr_descs == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			  degree * sizeof (DB_ATTDESC *));
+			  (degree + num_given) * sizeof (DB_ATTDESC *));
 		  cnt = ER_OUT_OF_VIRTUAL_MEMORY;
 		  goto cleanup;
 		}
-	      for (i = 0; i < degree; i++)
+	      for (i = 0; i < degree + num_given; i++)
 		{
 		  attr_descs[i] = NULL;
 		}
@@ -14991,10 +15106,21 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	      /* for each tuple in subquery result do */
 	      while (cursor_next_tuple (&cursor_id) == DB_CURSOR_SUCCESS)
 		{
+		  /* the template of the previous tuple has copied its values and is freed */
+		  pr_clear_value_array (vals, degree);
+
 		  /* get current tuple of subquery result */
 		  if (cursor_get_tuple_value_list (&cursor_id, degree, vals) != NO_ERROR)
 		    {
 		      break;
+		    }
+
+		  error = evaluate_given_defaults (parser, given, vals + degree, false);
+		  if (error != NO_ERROR)
+		    {
+		      cursor_close (&cursor_id);
+		      cnt = error;
+		      goto cleanup;
 		    }
 
 		  /* create an instance of the target class using templates */
@@ -15009,10 +15135,18 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      obt_set_force_flush (otemplate);
 		    }
 		  /* update new instance with current tuple of subquery result */
-		  for (attr = attrs, val = vals, k = 0; attr != NULL && k < degree; attr = attr->next, val++, k++)
+		  for (attr = attrs, val = vals, k = 0; attr != NULL && k < degree + num_given;
+		       attr = attr->next, val++, k++)
 		    {
+		      if (attr->node_type != PT_NAME)
+			{
+			  /* the view translation has made the attributes names of the real class */
+			  assert (false);
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+			  error = ER_OBJ_INVALID_ARGUMENTS;
+			}
 		      /* if this is the first tuple, get the attr descriptor */
-		      if (attr_descs != NULL)
+		      else if (attr_descs != NULL)
 			{
 			  if (attr_descs[k] == NULL)
 			    {
@@ -15055,6 +15189,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		  error = do_evaluate_row_default_expr_for_otemplate (parser, otemplate);
 		  if (error != NO_ERROR)
 		    {
+		      cursor_close (&cursor_id);
 		      dbt_abort_object (otemplate);
 		      otemplate = NULL;
 		      cnt = error;
@@ -15213,7 +15348,7 @@ cleanup:
     }
   if (vals != NULL)
     {
-      for (val = vals, k = 0; k < degree; val++, k++)
+      for (val = vals, k = 0; k < degree + num_given; val++, k++)
 	{
 	  db_value_clear (val);
 	}
@@ -15222,7 +15357,7 @@ cleanup:
 
   if (attr_descs != NULL)
     {
-      for (i = 0; i < degree; i++)
+      for (i = 0; i < degree + num_given; i++)
 	{
 	  if (attr_descs[i] != NULL)
 	    {
