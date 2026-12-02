@@ -126,7 +126,8 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
     }
   /* Reserve the full MVCC header, even when part of it is already present. Existing stubs must be
    * rebuilt in the destination heap regardless of the compact record's size. */
-  if (record->length > heap_oos_inline_target_size () - OR_MVCC_MAX_HEADER_SIZE || heap_recdes_contains_oos (record))
+  if (record->length > heap_oos_inline_target_size (class_oid) - OR_MVCC_MAX_HEADER_SIZE
+      || heap_recdes_contains_oos (record))
     {
       return NO_ERROR;
     }
@@ -349,8 +350,6 @@ static std::atomic<int> heap_Oos_test_last_skipped_cleanup_count { 0 };
 
 static int heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
     const RECDES *new_recdes, const char *op_ctx, OOS_REF_VECTOR &dropped_out);
-static int heap_oos_resolve_vfid (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const char *op_ctx,
-				  VFID *oos_vfid_out);
 
 /*
  * heap_oos_parse_vot () - Walk the source VOT and collect each entry (including flag bits).
@@ -1041,41 +1040,6 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
 }
 
 /*
- * heap_oos_resolve_vfid () - Find the heap's OOS file for an eager reclaim intent. The OOS header flag is set by
- *   the record transformer and read via heap_recdes_contains_oos, so a missing OOS file indicates real corruption;
- *   a failed lookup (I/O, interrupt) is an operational error and is propagated as the error it set.
- */
-static int
-heap_oos_resolve_vfid (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const char *op_ctx, VFID *oos_vfid_out)
-{
-  int error_code = NO_ERROR;
-  if (!heap_oos_find_vfid (thread_p, &context->hfid, oos_vfid_out, false))
-    {
-      /* A false return is a failure to read the heap header (I/O, interrupt), never "no OOS file";
-       * it is an operational error with its own code, not a skip and not corruption. */
-      ASSERT_ERROR_AND_SET (error_code);
-      er_log_debug (ARG_FILE_LINE,
-		    "OOS cleanup (%s): OOS file lookup failed for hfid %d|%d (oid=%d|%d|%d).",
-		    op_ctx, VFID_AS_ARGS (&context->hfid.vfid),
-		    context->oid.volid, context->oid.pageid, context->oid.slotid);
-      return error_code;
-    }
-  if (VFID_ISNULL (oos_vfid_out))
-    {
-      er_log_debug (ARG_FILE_LINE,
-		    "OOS cleanup (%s): OOS flag set but no OOS VFID found for hfid %d|%d"
-		    " (oid=%d|%d|%d).",
-		    op_ctx, VFID_AS_ARGS (&context->hfid.vfid),
-		    context->oid.volid, context->oid.pageid, context->oid.slotid);
-      assert_release (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
-      return ER_HEAP_OOS_CORRUPTED_RECORD;
-    }
-
-  return NO_ERROR;
-}
-
-/*
  * heap_oos_delete_unreferenced () - Record, as a postpone of the current unit, the reclaim of the OOS
  *   value chains old_recdes references and new_recdes does not (ADR-0008). The chains are deleted when
  *   the unit commits; an abort discards the intent and the restored record finds its chains intact.
@@ -1096,6 +1060,13 @@ heap_oos_resolve_vfid (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, 
  * Empty-page reclaim (oos_reclaim_empty_pages) is not wired here; the pages the commit empties enter
  * the file's emptied-page set, and the next growth returns them.
  *
+ * No page is fixed here. The callers hold the home page, and the forward page of a relocated record,
+ * while heap_alloc_new_pages and heap_remove_page_on_vacuum hold the heap header and then fix a heap
+ * page. Page latches have no deadlock detection, so this function must not wait for the heap header
+ * (CBRD-28012). The intent names the heap file, and its commit, which holds no heap page, finds the
+ * OOS file in the heap header (oos_rv_reclaim_on_postpone). This holds with logging on; with the hidden
+ * no_logging parameter the intent runs at once, under the caller's latches (oos_log_heap_reclaim_intent).
+ *
  * op_ctx (in): short operation tag for diagnostics, e.g. "update home", "delete relocation".
  */
 int
@@ -1103,18 +1074,14 @@ heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *co
 			      const RECDES *old_recdes, const RECDES *new_recdes, const char *op_ctx)
 {
   OOS_REF_VECTOR dropped_refs;
-  VFID oos_vfid = VFID_INITIALIZER;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, op_ctx, dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
       return error_code;
     }
-  error_code = heap_oos_resolve_vfid (thread_p, context, op_ctx, &oos_vfid);
-  if (error_code != NO_ERROR)
-    {
-      return error_code;
-    }
-  return oos_log_reclaim_intent (thread_p, oos_vfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx, dropped_refs);
+  /* The caller holds heap data pages; the commit resolves the OOS file (CBRD-28012). */
+  return oos_log_heap_reclaim_intent (thread_p, context->hfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx,
+				      dropped_refs);
 }
 
 /*

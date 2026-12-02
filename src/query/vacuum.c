@@ -539,7 +539,6 @@ struct vacuum_heap_helper
 
   int n_bulk_vacuumed;		/* Number of vacuumed objects to be logged in bulk mode. */
   int n_vacuumed;		/* Number of vacuumed objects. */
-  int initial_home_free_space;	/* Free space in home page before vacuum */
 
   /* Performance tracking. */
   PERF_UTIME_TRACKER time_track;
@@ -771,6 +770,7 @@ static void vacuum_verify_vacuum_data_page_fix_count (THREAD_ENTRY * thread_p);
 #define VACUUM_VERIFY_VACUUM_DATA(thread_p)
 #endif /* NDEBUG */
 static void vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_code);
+static bool vacuum_is_oos_deferral (int error_code);
 
 /* *INDENT-OFF* */
 void
@@ -1719,7 +1719,6 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
   helper.n_vacuumed = 0;
   helper.n_bulk_vacuumed = 0;
   helper.can_vacuum = VACUUM_RECORD_CANNOT_VACUUM;
-  helper.initial_home_free_space = -1;
   VFID_SET_NULL (&helper.overflow_vfid);
   VFID_SET_NULL (&helper.oos_vfid);
 
@@ -1780,8 +1779,6 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 #if !defined (NDEBUG)
   (void) pgbuf_check_page_ptype (thread_p, helper.home_page, PAGE_HEAP);
 #endif /* !NDEBUG */
-
-  helper.initial_home_free_space = spage_get_free_space_without_saving (thread_p, helper.home_page);
 
   if (HFID_IS_NULL (hfid))
     {
@@ -1950,6 +1947,11 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 	  /* Set page dirty. */
 	  pgbuf_set_dirty (thread_p, helper.home_page, DONT_FREE);
 
+	  /* before the removal below: its ordered fixes can release the latch, and a checkpoint can then flush the page
+	   * and write the map */
+	  assert (!HFID_IS_NULL (&helper.hfid));
+	  heap_bestspace_feedback (thread_p, &helper.hfid, helper.home_page);
+
 	  if (spage_number_of_records (helper.home_page) <= 1 && helper.reusable)
 	    {
 	      /* Try to remove page from heap. */
@@ -1975,9 +1977,6 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 
 	  if (helper.home_page != NULL)
 	    {
-	      assert (!HFID_IS_NULL (&helper.hfid));
-	      heap_add_bestpage (thread_p, &helper.hfid, helper.home_page,
-				 helper.can_vacuum == VACUUM_RECORD_REMOVE ? 0 : helper.initial_home_free_space);
 	      pgbuf_unfix_and_init (thread_p, helper.home_page);
 	    }
 	  goto end;
@@ -2474,6 +2473,10 @@ vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_
 	  return ER_FAILED;
 	}
 
+      /* feed the forward page now: the end of the visit feeds only the home page */
+      assert (!HFID_IS_NULL (&helper->hfid));
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->forward_page);
+
       /* Since forward page was vacuumed, log it immediately. Then unfix forward page. */
       vacuum_log_vacuum_heap_page (thread_p, helper->forward_page, 1, &helper->forward_oid.slotid, &helper->can_vacuum,
 				   helper->reusable, false);
@@ -2668,6 +2671,8 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 
       spage_vacuum_slot (thread_p, helper->forward_page, helper->forward_oid.slotid, true);
 
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->forward_page);
+
       VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
 
       /* Log changes in forward page immediately. */
@@ -2691,10 +2696,11 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 	    }
 	}
 
-      vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, oos_emptied_pages_out);
+      /* report the home page now, with the slots logged before the system operation: in SA mode the commit can run a
+       * checkpoint, which flushes this latched page and writes the map */
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
 
-      /* add candidate page into bestspace candidates */
-      heap_add_bestpage (thread_p, &helper->hfid, helper->forward_page);
+      vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, oos_emptied_pages_out);
 
       pgbuf_unfix_and_init (thread_p, helper->forward_page);
 
@@ -2729,6 +2735,9 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 
       VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
 
+      /* as for REC_RELOCATION above */
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
+
       log_sysop_commit (thread_p);
 
       VACUUM_PERF_HEAP_TRACK_LOGGING (thread_p, helper);
@@ -2756,6 +2765,9 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 	      log_sysop_abort (thread_p);
 	      return oos_err;
 	    }
+
+	  /* as for REC_RELOCATION above */
+	  heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
 
 	  vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, oos_emptied_pages_out);
 	}
@@ -2861,16 +2873,18 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
  * return	 : Void.
  * thread_p (in) : Thread entry.
  * helper (in)	 : Vacuum heap helper.
- * update_best_space_stat (in)	 :
- * unlatch_page (in) :
+ * update_best_space_stat (in)	 : The visit of the page ends here.
+ * unlatch_page (in) : Release the page latch.
+ *
+ * Note: the slots logged here are reported to the bestspace map when the visit ends or the latch is released. A call
+ *	 that keeps the latch comes right before a removal in a system operation (REC_RELOCATION, REC_BIGONE, or a
+ *	 REC_HOME with OOS values), which reports the page before its system operation commits. The other changes of
+ *	 the home page are reported when they are logged.
  */
 static void
 vacuum_heap_page_log_and_reset (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, bool update_best_space_stat,
 				bool unlatch_page)
 {
-  int bestspace_prev_freespace;
-  int i;
-
   assert (helper != NULL);
   assert (helper->home_page != NULL);
 
@@ -2892,20 +2906,10 @@ vacuum_heap_page_log_and_reset (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * he
 
   /* Update statistics only for home pages; We assume that fwd pages (from relocated records) are home pages for other
    * OIDs and their statistics are updated in that context */
-  if (update_best_space_stat == true && helper->initial_home_free_space != -1)
+  if (update_best_space_stat == true || unlatch_page == true)
     {
-      bestspace_prev_freespace = helper->initial_home_free_space;
-      for (i = 0; i < helper->n_bulk_vacuumed; i++)
-	{
-	  if (helper->results[i] == VACUUM_RECORD_REMOVE)
-	    {
-	      bestspace_prev_freespace = 0;
-	      break;
-	    }
-	}
-
       assert (!HFID_IS_NULL (&helper->hfid));
-      heap_add_bestpage (thread_p, &helper->hfid, helper->home_page, bestspace_prev_freespace);
+      heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
     }
 
   VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
@@ -3581,6 +3585,7 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
   bool was_interrupted = false;
   bool is_file_dropped = false;
   bool oos_deferred = false;
+  int oos_deferral_code = NO_ERROR;	/* the first OOS deferral of the block */
   VACUUM_OOS_DEFERRED_HEAPS oos_deferred_heaps;
 
   PERF_UTIME_TRACKER perf_tracker;
@@ -3876,12 +3881,14 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	   * UPDATE's MVCCID precedes every active snapshot, so no reader can still reach them through the old
 	   * version. */
 	  error_code = vacuum_oos_reclaim_notified_chains (thread_p, undo_data, undo_data_size, &oos_deferred_heaps);
-	  if (error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED)
+	  if (vacuum_is_oos_deferral (error_code))
 	    {
-	      /* Keep the first deferral and finish the rest of the block, as vacuum_heap does. The end of the block
-	       * leaves it for a later run, which reclaims the deferred chains. */
+	      /* The OOS file lookup failed, or a wait timed out in the reclaim (CBRD-28377). Keep the first deferral
+	       * and finish the rest of the block, as vacuum_heap does. The end of the block leaves it for a later run,
+	       * which reclaims the deferred chains. */
 	      if (!oos_deferred)
 		{
+		  oos_deferral_code = error_code;
 		  er_stack_push ();
 		  oos_deferred = true;
 		}
@@ -3939,8 +3946,10 @@ end:
     {
       if (error_code == NO_ERROR)
 	{
+	  /* The first deferral's error is back. */
 	  er_stack_pop ();
-	  error_code = ER_VACUUM_OOS_LOOKUP_DEFERRED;
+	  error_code = oos_deferral_code;
+	  assert (er_errid () == oos_deferral_code);
 	}
       else
 	{
@@ -4098,23 +4107,23 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
     }
   else
     {
-      /* Shutdown, allocation failures and deferred OOS lookups leave the block available for a later retry. */
+      /* Shutdown, allocation failures and deferred OOS lookups and reclaims leave the block available for a later
+       * retry. */
       int error_level =
 #if defined (SERVER_MODE)
 	thread_p->shutdown ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;
 
 #if !defined (NDEBUG)
       /* Other reasons for abandoning a worker job remain unexpected. */
-      assert (thread_p->shutdown || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
-	      || er_errid () == ER_VACUUM_OOS_LOOKUP_DEFERRED);
+      assert (thread_p->shutdown || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || vacuum_is_oos_deferral (er_errid ()));
       assert (vacuum_Data.shutdown_sequence.is_shutdown_requested () || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
-	      || er_errid () == ER_VACUUM_OOS_LOOKUP_DEFERRED);
+	      || vacuum_is_oos_deferral (er_errid ()));
 #endif /* !NDEBUG */
 
 #else /* !SERVER_MODE */
 	er_errid () == ER_INTERRUPTED ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;
       assert (er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
-	      || er_errid () == ER_VACUUM_OOS_LOOKUP_DEFERRED);
+	      || vacuum_is_oos_deferral (er_errid ()));
 #endif /* !SERVER_MODE */
 
       /* Vacuum will have to be re-run */
@@ -5260,7 +5269,8 @@ vacuum_data_empty_page (THREAD_ENTRY * thread_p, VACUUM_DATA_PAGE * prev_data_pa
 	{
 	  assert_release (false);
 	  vacuum_er_log_error (VACUUM_ER_LOG_VACUUM_DATA,
-			       "Failed to update file descriptor!!!", save_first_vpid.volid, save_first_vpid.pageid);
+			       "Failed to update file descriptor!!! first vpid %d|%d", save_first_vpid.volid,
+			       save_first_vpid.pageid);
 	  log_sysop_abort (thread_p);
 
 	  return;
@@ -6842,10 +6852,13 @@ vacuum_rv_notify_dropped_file (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       error = vacuum_add_dropped_file (thread_p, &rcv_data->vfid, mvccid);
       if (error != NO_ERROR)
 	{
-	  /* workers were not notified, so destroying the bestspace here would reintroduce the use-after-free */
+	  /* workers were not notified, so destroying the bestspace here would reintroduce the use-after-free. The file
+	   * is destroyed anyway (the postpone's error is ignored): stop the bestspace upkeep on this heap for good */
 	  vacuum_er_log_error (VACUUM_ER_LOG_DROPPED_FILES,
 			       "failed to add dropped file %d|%d; its bestspace entry is left behind",
 			       VFID_AS_ARGS (&rcv_data->vfid));
+	  heap_bestspace_quiesce (&rcv_data->vfid, true);
+	  heap_bestspace_end_quiesce (&rcv_data->vfid);
 	  return error;
 	}
 
@@ -6864,6 +6877,8 @@ vacuum_rv_notify_dropped_file (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     {
       (void) heap_delete_hfid_from_cache (thread_p, class_oid);
     }
+  /* the pending feedback first: without the bestspace, a checkpoint would write it into the dropped heap */
+  heap_bestspace_drop (&rcv_data->vfid);
   cubstorage::bestspaces.destroy (&rcv_data->vfid);
 
   /* Success */
@@ -8427,7 +8442,19 @@ vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_cod
   // 2. or server is shutting down
   // 3. or the block is left for a later run
   assert (!vacuum_is_thread_vacuum_worker (thread_p) || (thread_p->shutdown && error_code == ER_INTERRUPTED)
-	  || error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED);
+	  || vacuum_is_oos_deferral (error_code));
+}
+
+//
+// vacuum_is_oos_deferral () - is the error one that leaves a log block for a later run because of its OOS work?
+//
+// return          : true for a failed OOS file lookup (CBRD-27933) or a timed-out wait in an OOS reclaim (CBRD-28377)
+// error_code (in) : error code
+//
+static bool
+vacuum_is_oos_deferral (int error_code)
+{
+  return error_code == ER_VACUUM_OOS_LOOKUP_DEFERRED || error_code == ER_VACUUM_OOS_RECLAIM_DEFERRED;
 }
 
 //

@@ -355,6 +355,7 @@ struct buildlist_proc_node
   bool g_with_rollup;		/* WITH ROLLUP clause for GROUP BY */
   int g_hash_eligible;		/* eligible for hash aggregate evaluation */
   int g_first_tuple;		/* XASL_G_FIRST_TUPLE_*: where a hash GROUP BY keeps each group's first row */
+  int g_order_free;		/* XASL_G_ORDER_*: whether the order of the groups may reach the result */
   int g_hkey_size;		/* group by key size */
   int g_func_count;		/* aggregate function count */
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -577,6 +578,13 @@ struct cte_proc_node
 #define XASL_G_FIRST_TUPLE_OUTPUT   1	/* in the list as it is: WITH ROLLUP sorts every group's first row */
 #define XASL_G_FIRST_TUPLE_NONE     2	/* nowhere: the first row is aggregated like the others */
 
+/* buildlist_proc_node::g_order_free (CBRD-28181): the order of the groups does not reach the result, as long as nothing
+ * reads it before the result is made (a row or group number, a limit, analytics: qexec_gby_order_reaches_result ()) */
+#define XASL_G_ORDER_FREE_SET       0x1	/* the query of a set predicate (IN, EXISTS, ...) */
+#define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
+#define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
+					 * stored routine, ...): the order reaches the result anyway */
+
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
 #define XASL_G_GRBYNUM_FLAG_SCAN_STOP       0x04
@@ -644,6 +652,9 @@ struct cte_proc_node
 	      /* clear correlated subquery list files */ \
 	      if (IS_XASL_INITIAL_STATUS((_x)->status)) \
 		{ \
+		  /* a nested statement starts with no heap or B-tree page held: it may wait for a page, a lock or \
+		   * another thread (CBRD-28426) */ \
+		  assert (!pgbuf_holds_heap_or_btree_page (thread_p)); \
 		  /* execute xasl query */ \
 		  if (_x->sub_xasl_id) \
 		    { \
@@ -963,8 +974,9 @@ typedef enum
   ACCESS_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x1 << 7,	/* a DML target left to the force-phase reevaluation.
 								 * Locked at select, as FOR UPDATE, where it does not
 								 * run: see qexec_spec_is_for_update (). */
-  ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8	/* an index scan reads its heap rows in file order, through a bitmap
+  ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
 						 * of the rows the index found (CBRD-28032) */
+  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9	/* reads the result of its share group's producer (CBRD-27351) */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)
@@ -1479,6 +1491,9 @@ struct xasl_node
   int query_in_progress;	/* flag which tells if the query is currently executing.  Used by
 				 * qmgr_clear_trans_wakeup() to determine how much of the xasl tree to clean up. */
   int next_scan_on;		/* next scan is initiated ? */
+  int nl_state;			/* a scan of a batched nested-loop join: its entry goes to the row path without
+				 * looking at its batch, and the outer rows left to go that way (QEXEC_NL_ROW_PATH_*,
+				 * run time) */
   int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
   // *INDENT-OFF*
@@ -1501,6 +1516,10 @@ struct xasl_node
 				 * filter on the node (the row loop, the page batch, a worker's clone), merged like them */
   HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
 				 * hjoin_prehash_arm ()), or NULL */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
