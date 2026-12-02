@@ -45,7 +45,8 @@ public class DeclVar extends DeclIdTypeSpeced {
     public final boolean notNull;
     public final Expr val;
 
-    // a correlation name of a trigger, such as OBJ, declared at the top of the procedure
+    // the record of a correlation name :OBJ of a trigger, $OBJ, when the request names the
+    // correlation names to check the block
     public boolean isCorrelationName = false;
 
     public DeclVar(

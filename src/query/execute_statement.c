@@ -7353,6 +7353,9 @@ append_block_name (PARSER_CONTEXT * parser, char *text, const char *name)
  *    JSP_TRIGGER_BLOCK_LINE_OFFSET counts the two lines. Change it with this layout.
  *    A correlation name is a record of a cursor that selects a NULL of each column type.
  *    So the procedure reads no table and needs no privilege on the class.
+ *    The record of OBJ is declared as [__trsp_obj], and the block reads it as :obj.column.
+ *    The PL/CSQL compiler keeps the record under the name $OBJ, which the block cannot write.
+ *    So a variable, a function or a table named obj in the block is another name.
  *    The names made here carry the prefix of the procedure.
  *    So a column the block names in its SQL is not taken for one of them.
  */
@@ -7425,17 +7428,18 @@ make_block_procedure_sql (PARSER_CONTEXT * parser, const char *quoted_name, cons
       sql = append_block_text (parser, sql, "; ");
     }
 
-  /* obj [__trsp_c_obj]%ROWTYPE; new [__trsp_c_new]%ROWTYPE; */
+  /* [__trsp_obj] [__trsp_c_obj]%ROWTYPE; [__trsp_new] [__trsp_c_new]%ROWTYPE; */
   for (i = 0; i < n_names; i++)
     {
+      sql = append_block_text (parser, sql, "[" TRIGGER_BLOCK_SP_PREFIX);
       sql = append_block_text (parser, sql, names[i]);
-      sql = append_block_text (parser, sql, " [" TRIGGER_BLOCK_SP_PREFIX "c_");
+      sql = append_block_text (parser, sql, "] [" TRIGGER_BLOCK_SP_PREFIX "c_");
       sql = append_block_text (parser, sql, names[i]);
       sql = append_block_text (parser, sql, "]%ROWTYPE; ");
     }
   sql = append_block_text (parser, sql, "BEGIN ");
 
-  /* obj.[c1] := [__trsp_obj__c1]; obj.[c2] := [__trsp_obj__c2]; new.[c1] := ... */
+  /* :obj.[c1] := [__trsp_obj__c1]; :obj.[c2] := [__trsp_obj__c2]; :new.[c1] := ... */
   for (i = 0; i < n_names && reads != NULL; i++)
     {
       for (j = 0; j < n_columns; j++)
@@ -7444,6 +7448,7 @@ make_block_procedure_sql (PARSER_CONTEXT * parser, const char *quoted_name, cons
 	    {
 	      continue;
 	    }
+	  sql = append_block_text (parser, sql, ":");
 	  sql = append_block_text (parser, sql, names[i]);
 	  sql = append_block_text (parser, sql, ".");
 	  sql = append_block_name (parser, sql, columns[j].name);

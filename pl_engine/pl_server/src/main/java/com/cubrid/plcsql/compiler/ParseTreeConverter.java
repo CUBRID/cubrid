@@ -975,6 +975,10 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String fieldName = Misc.getNormalizedText(ctx.field);
 
+        if (ctx.COLON() != null) {
+            return visitCorrelationField(Misc.getNormalizedText(ctx.record), fieldName, ctx);
+        }
+
         try {
             ExprId record = visitRecordOfField(ctx.record);
             if (!isRecordId(record)) {
@@ -1405,10 +1409,22 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
             }
         }
 
+        boolean isCorrelationRecord =
+                isTriggerBlock()
+                        && symbolStack.getCurrentScope().level == SymbolStack.LEVEL_MAIN + 1
+                        && name.startsWith(CORRELATION_RECORD_PREFIX);
+        String correlationName = null;
+        if (isCorrelationRecord) {
+            // The engine declares the record of :OBJ as __TRSP_OBJ among the declarations of
+            // the procedure. The compiler keeps it under the name $OBJ instead. A block cannot
+            // write a $ in a name, so no name of the block resolves to the record.
+            correlationName = name.substring(CORRELATION_RECORD_PREFIX.length());
+            name = CORRELATION_SYMBOL_PREFIX + correlationName;
+        }
+
         DeclVar ret = new DeclVar(ctx, name, ty, ctx.NOT() != null, val);
-        if (symbolStack.getCurrentScope().level == SymbolStack.LEVEL_MAIN + 1
-                && correlationNames.contains(name)) {
-            ret.isCorrelationName = true;
+        if (isCorrelationRecord) {
+            ret.isCorrelationName = correlationNames.contains(correlationName);
         }
         symbolStack.putDecl(name, ret);
 
@@ -1604,7 +1620,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 if (!field.isAssignableTo()) {
                     throw new SemanticError(
                             Misc.getLineColumnOf(ctx.record_field()), // s080
-                            field.name() + " is not updatable");
+                            nameInMessage(field.name()) + " is not updatable");
                 }
 
                 return field;
@@ -2896,12 +2912,52 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         }
     }
 
+    // prefix of the record the engine declares for a correlation name, such as __TRSP_OBJ for :OBJ
+    private static final String CORRELATION_RECORD_PREFIX = "__TRSP_";
+    // prefix of the name the compiler keeps the record under, such as $OBJ.
+    // A block cannot write a $ in a name, and Java takes it
+    private static final String CORRELATION_SYMBOL_PREFIX = "$";
+
+    // The engine gives a line offset only for the procedure of a trigger block.
+    private boolean isTriggerBlock() {
+        return lineOffset > 0;
+    }
+
+    // :NAME.FIELD reads a field of the correlation name NAME of a trigger. The bare NAME is
+    // an ordinary name. A colon on another name is refused, as Oracle does.
+    private ExprField visitCorrelationField(String name, String field, ParserRuleContext ctx) {
+        if (!isTriggerBlock()) {
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx),
+                    ":" + name + " is not a correlation name. Only a trigger block has them");
+        }
+
+        ExprId record;
+        try {
+            record = visitRecordOfField(CORRELATION_SYMBOL_PREFIX + name, ctx);
+        } catch (UndeclaredId e) {
+            throw new SemanticError(
+                    Misc.getLineColumnOf(ctx),
+                    ":" + name + " is not a correlation name of this trigger");
+        }
+        String f = Misc.getNormalizedText(field);
+        noteCorrelationField(record, f);
+        return new ExprField(ctx, record, f);
+    }
+
+    // the name a message shows for a target, such as :NEW.QTY for a field of a correlation name
+    private static String nameInMessage(String name) {
+        if (name.startsWith(CORRELATION_SYMBOL_PREFIX)) {
+            return ":" + name.substring(CORRELATION_SYMBOL_PREFIX.length());
+        }
+        return name;
+    }
+
     private void noteCorrelationField(ExprId record, String field) {
         if (isCorrelationName(record.decl)) {
             String f = Misc.getNormalizedText(field);
-            correlationUses.putIfAbsent(
-                    record.decl.name() + "." + f,
-                    new CompileInfo.CorrelationUse(record.decl.name(), f));
+            String n = record.decl.name().substring(CORRELATION_SYMBOL_PREFIX.length());
+            correlationUses.putIfAbsent(n + "." + f, new CompileInfo.CorrelationUse(n, f));
         }
     }
 
@@ -3209,6 +3265,14 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
         String hostExpr = Misc.getNormalizedText(s);
         hostExpr = hostExpr.replaceAll(" ", "");
+        if (hostExpr.startsWith(":")) {
+            hostExpr = hostExpr.substring(1);
+            String[] cs = hostExpr.split("\\.");
+            if (cs.length == 2 && isTriggerBlock()) {
+                return visitCorrelationField(cs[0], cs[1], ctx);
+            }
+            // :R.F of a record of a procedure is taken for R.F, as before
+        }
         String[] split = hostExpr.split("\\.");
         if (split.length == 1) {
 
@@ -3407,7 +3471,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                     if (!((AssignTarget) target).isAssignableTo()) {
                         throw new SemanticError(
                                 Misc.getLineColumnOf(ctx), // s056
-                                ((AssignTarget) target).name()
+                                nameInMessage(((AssignTarget) target).name())
                                         + " in the INTO clause is not updatable");
                     }
                     intoTargetList.add(target);
