@@ -45,6 +45,7 @@
 #include "schema_manager.h"
 #include "histogram_cl.hpp"
 #include "dbi.h"
+#include "db.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -1926,7 +1927,7 @@ end:
 int
 classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * cons, const char *comment)
 {
-  DB_VALUE prop_val, cnstr_val, curr_comment, new_comment;
+  DB_VALUE prop_val, cnstr_val, curr_comment, new_comment, updated_time;
   DB_SEQ *prop_seq, *idx_seq;
   const char *property_type;
   int found = 0;
@@ -1939,6 +1940,7 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
   db_make_null (&cnstr_val);
   db_make_null (&curr_comment);
   db_make_null (&new_comment);
+  db_make_null (&updated_time);
 
   property_type = classobj_map_constraint_to_property (cons->type);
 
@@ -1979,6 +1981,20 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
       goto end;
     }
 
+  error = db_get_statement_datetime (&updated_time);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  if (set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_UPDATED_TIME_INDEX), &updated_time)
+      != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
+      error = ER_SM_INVALID_PROPERTY;
+      goto end;
+    }
+
   db_make_sequence (&cnstr_val, idx_seq);
   found = classobj_put_prop (prop_seq, cons->name, &cnstr_val);
   if (found == 0)
@@ -2002,6 +2018,7 @@ end:
   pr_clear_value (&cnstr_val);
   pr_clear_value (&curr_comment);
   pr_clear_value (&new_comment);
+  pr_clear_value (&updated_time);
 
   return error;
 }
@@ -8777,6 +8794,20 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
 
   if (db_make_int (&new_status, index_status) != NO_ERROR ||
       set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_STATUS_INDEX), &new_status) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
+      error = ER_SM_INVALID_PROPERTY;
+      goto end;
+    }
+
+  error = db_get_statement_datetime (&updated_time);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  if (set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_UPDATED_TIME_INDEX), &updated_time)
+      != NO_ERROR)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
       error = ER_SM_INVALID_PROPERTY;
