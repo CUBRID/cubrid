@@ -779,10 +779,13 @@ enum
 					 * first execution replans under the actual bind values */
   XASL_TRACE_PLAN_DETAIL = 0x1 << 19,	/* the session shows its plans in detail (csql ;plan detail): the trace
 					 * carries the compiled expression programs' section too */
-  BIND_WATCH_CANDIDATE = 0x1 << 20	/* the statement passed target selection for bind-value plan
+  BIND_WATCH_CANDIDATE = 0x1 << 20,	/* the statement passed target selection for bind-value plan
 					 * variants (joined nodes, a skewed host-var predicate not
 					 * pinned by a unique key): its executions choose among the
 					 * query's plans by fingerprint (bind_variant.h) */
+  LIMIT_GUESS_UNPEEKED = 0x1 << 21	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
+					 * the compilation saw no value of; the first execution replans under
+					 * the actual values even when no histogram prices them */
 };
 
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */
