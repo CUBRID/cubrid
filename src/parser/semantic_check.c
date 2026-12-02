@@ -4287,8 +4287,9 @@ pt_attr_check_default_cs_coll (PARSER_CONTEXT * parser, PT_NODE * attr, int defa
 
   if (attr->data_type == NULL)
     {
-      /* A view column derived from a NULL value (e.g. "select null m") is typed VARCHAR without a data type node.
-       * Leave it as is: the default domain is used, the same as when the view is first created. */
+      /* A view column derived from a NULL literal or a NULL-typed expression (e.g. "select null m",
+       * "select concat (null, null) m") is typed VARCHAR without a data type node. Leave it as is: the default domain
+       * is used, the same as when the view is first created. */
       return NO_ERROR;
     }
 
