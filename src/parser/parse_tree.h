@@ -2604,6 +2604,10 @@ struct pt_host_var_info
   TP_DOMAIN *pads_to;		/* CBRD-27583: of a bind copy an equality with a CHAR column made
 				 * (qo_reduce_equality_terms), the column's CHAR(n) it reads the value padded into; it
 				 * neither types nor presets its user position (type checking runs again on the copy) */
+  bool bind_copy;		/* CBRD-28563: a copy of a user position an equality reduction put where the column was
+				 * (qo_reduce_equality_terms); like pads_to it neither types nor presets its user position,
+				 * and a context that types it moves it to a derived position of that domain
+				 * (pt_assign_host_var_position) */
 };
 
 /* Info for lists of PT_NODE */

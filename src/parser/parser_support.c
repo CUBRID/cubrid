@@ -5684,6 +5684,7 @@ pt_derive_host_var_position (PARSER_CONTEXT * parser, PT_NODE * hv, int user_ind
       hv->info.host_var.index = k;
       hv->info.host_var.rule_cast = false;
       hv->info.host_var.pads_to = NULL;
+      hv->info.host_var.bind_copy = false;
       hv->expected_domain = domain;
     }
   return NO_ERROR;
@@ -5714,7 +5715,16 @@ pt_assign_host_var_position (PARSER_CONTEXT * parser, PT_NODE * hv, PT_NODE * pa
 					  walk->assign || parser->flag.host_var_derive_later);
     }
 
-  if (walk->assign && !walk->seen[i])
+  if (hv->info.host_var.bind_copy && own != NULL)
+    {
+      /* CBRD-28563: a bind copy of another type reads the user value in the domain its own context gives it, from a
+       * derived position; it does not decide the user position's domain either: in substr (c, ?:0, ?:0) is not null
+       * and n = ?:0 it comes first, and its INTEGER would convert the value the reduced equality reads */
+      return pt_derive_host_var_position (parser, hv, i, own, false, walk->assign
+					  || parser->flag.host_var_derive_later);
+    }
+
+  if (walk->assign && !walk->seen[i] && !hv->info.host_var.bind_copy)
     {
       walk->seen[i] = true;
 #if !defined (NDEBUG)
