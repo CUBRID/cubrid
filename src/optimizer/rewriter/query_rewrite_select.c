@@ -26,7 +26,6 @@
 #include <assert.h>
 #include "query_rewrite.h"
 #include "authenticate.h"
-#include "query_graph.h"
 #include "query_planner.h"
 #include "xasl_generation.h"
 #include "numeric_opfunc.h"
@@ -5548,15 +5547,14 @@ static PT_NODE *qo_gbp_check_output_pre (PARSER_CONTEXT * parser, PT_NODE * node
 static PT_NODE *qo_gbp_has_name_or_agg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static bool qo_gbp_limit_reads_groups_in_key_order (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool qo_gbp_check_term (PARSER_CONTEXT * parser, QO_GBP_ENV * env, PT_NODE * term, QO_GBP_MASK * maskp);
-static bool qo_gbp_analyze (PARSER_CONTEXT * parser, PT_NODE * query, QO_GBP_ENV * env);
 static QO_GBP_MASK qo_gbp_term_mask (PARSER_CONTEXT * parser, QO_GBP_ENV * env, PT_NODE * term);
+static bool qo_gbp_analyze (PARSER_CONTEXT * parser, PT_NODE * query, QO_GBP_ENV * env);
+static bool qo_gbp_is_connected (QO_GBP_ENV * env, QO_GBP_MASK cmask);
+static bool qo_gbp_is_candidate (QO_GBP_ENV * env, QO_GBP_MASK cmask);
 static PT_NODE *qo_gbp_collect_needed_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_gbp_needed_columns (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask);
 static bool qo_gbp_needed_is_image_equal (PT_NODE * needed);
 static bool qo_gbp_needed_has_key (QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed);
-static bool qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, int t);
-static bool qo_gbp_is_connected (QO_GBP_ENV * env, QO_GBP_MASK cmask);
-static bool qo_gbp_is_candidate (QO_GBP_ENV * env, QO_GBP_MASK cmask);
 static bool qo_gbp_can_remove_group_by (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed);
 static PT_NODE *qo_gbp_add_column (PARSER_CONTEXT * parser, QO_GBP_BUILD * build, PT_NODE * expr, bool group);
 static PT_NODE *qo_gbp_make_agg (PARSER_CONTEXT * parser, FUNC_CODE function, PT_NODE * arg);
@@ -5566,6 +5564,7 @@ static PT_NODE *qo_gbp_replace_agg_post (PARSER_CONTEXT * parser, PT_NODE * node
 static PT_NODE *qo_gbp_replace_name_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_gbp_relocate_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_gbp_transform (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool remove_group_by);
+static bool qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, int t);
 static CLASS_STATS *qo_gbp_class_stats (PT_NODE * spec);
 static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
 static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
