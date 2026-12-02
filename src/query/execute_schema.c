@@ -2458,8 +2458,12 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   set_savepoint = true;
 
+  /* the password is optional, but enable_account_policy refuses a user without one */
+  node = statement->info.create_user.password;
+  password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
+
   exists = 0;
-  user = db_add_user (user_name, &exists);
+  user = db_add_user_with_password (user_name, password, &exists);
   if (user == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -2473,19 +2477,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto end;
     }
 
-  /* Now treats optional password, login capability, group, member and comment of the created user */
-
-  /* password */
-  node = statement->info.create_user.password;
-  password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
-  if (password != NULL)
-    {
-      error = au_set_password_encrypt (user, password);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
-    }
+  /* Now treats optional login capability, group, member and comment of the created user */
 
   /* login capability */
   login_capability = statement->info.create_user.login_capability;
@@ -5234,6 +5226,8 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 		  goto end_create;
 		}
 
+	      /* the template holds a copy of the partition info of the class (classobj_make_template ()) */
+	      classobj_free_partition_info (newpci->temp->partition);
 	      newpci->temp->partition =
 		pt_node_to_partition_info (parser, parts, NULL, class_name, newpci->pname, NULL);
 	      if (newpci->temp->partition == NULL)
@@ -8660,8 +8654,7 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
 	}
     }
 
-  return error;
-
+  /* smt_add_attribute_w_dflt () keeps a clone of default_value */
 error_exit:
   db_value_clear (&default_value);
   return error;

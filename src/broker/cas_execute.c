@@ -322,7 +322,7 @@ static int ux_get_generated_keys_client_insert (T_SRV_HANDLE * srv_handle, T_NET
 
 static bool do_commit_after_execute (const t_srv_handle & server_handle);
 static bool refuse_stream_opened_mid_request (void);
-static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version);
+static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag);
 static void ux_stream_give_up_after_error (void);
 static void ux_stream_log_open (int stream_kind);
 static bool call_value_survives_commit (const T_SRV_HANDLE * srv_handle, char stmt_type);
@@ -2057,7 +2057,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
-  if (refuse_stream_client_cannot_carry (client_version))
+  if (refuse_stream_client_cannot_carry (client_version, flag))
     {
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       db_query_end (result);
@@ -2463,7 +2463,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	}
 
       if ((db_statement_count (session) > 1 && refuse_stream_opened_mid_request ())
-	  || refuse_stream_client_cannot_carry (req_info->client_version))
+	  || refuse_stream_client_cannot_carry (req_info->client_version, flag))
 	{
 	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
 	  goto execute_all_error;
@@ -5039,38 +5039,57 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
       break;
     case CCI_U_TYPE_NUMERIC:
       {
-	char *value, *p;
-	int val_size;
+	char *value, *p, *input;
+	int val_size, input_len;
 	int precision, scale;
 	char tmp[BUFSIZ];
 
 	net_arg_get_str (&value, &val_size, net_value);
-	if (value != NULL)
+	if (val_size >= (int) sizeof (tmp))
 	  {
-	    strcpy (tmp, value);
-	  }
-	tmp[val_size] = '\0';
-	ut_trim (tmp);
-	precision = strlen (tmp);
-	p = strchr (tmp, '.');
-	if (p == NULL)
-	  {
-	    scale = 0;
+	    /* longer than any NUMERIC string, so it is parsed into a float NUMERIC without a copy into tmp */
+	    input = value;
+	    input_len = (int) strnlen (value, val_size);
+	    precision = DB_DEFAULT_NUMERIC_PRECISION;
+	    scale = DB_DEFAULT_NUMERIC_SCALE;
 	  }
 	else
 	  {
-	    scale = strlen (p + 1);
-	    precision--;
-	  }
-	if (tmp[0] == '-')
-	  {
-	    precision--;
+	    if (value != NULL)
+	      {
+		memcpy (tmp, value, val_size);
+	      }
+	    tmp[val_size] = '\0';
+	    ut_trim (tmp);
+	    precision = strlen (tmp);
+	    p = strchr (tmp, '.');
+	    if (p == NULL)
+	      {
+		scale = 0;
+	      }
+	    else
+	      {
+		scale = strlen (p + 1);
+		precision--;
+	      }
+	    if (tmp[0] == '-')
+	      {
+		precision--;
+	      }
+	    if (precision > DB_MAX_FIXED_NUMERIC_PRECISION)
+	      {
+		/* more digits than a fixed NUMERIC holds, so db_value_put parses it as a literal into a float NUMERIC */
+		precision = DB_DEFAULT_NUMERIC_PRECISION;
+		scale = DB_DEFAULT_NUMERIC_SCALE;
+	      }
+	    input = tmp;
+	    input_len = strlen (tmp);
 	  }
 
 	err_code = db_value_domain_init (&db_val, DB_TYPE_NUMERIC, precision, scale);
 	if (err_code == 0)
 	  {
-	    err_code = db_value_put (&db_val, DB_TYPE_C_CHAR, tmp, strlen (tmp));
+	    err_code = db_value_put (&db_val, DB_TYPE_C_CHAR, input, input_len);
 	  }
       }
       coercion_flag = FALSE;
@@ -12222,24 +12241,27 @@ ux_stream_status_to_restore (void)
 }
 
 /*
- * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that cannot drive it
+ * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that does not drive it
  *
- * The bytes travel in requests 45-51: a driver older than PROTOCOL_V13 has none, and a SHARD proxy passes none to its
- * CAS. Left open, the stream would refuse every later statement of the connection (ux_stream_admits_request).
+ * The bytes travel in requests 45-51, and only an execute with CCI_EXEC_STREAM promises to send them: a driver older
+ * than PROTOCOL_V13 has no such requests, a SHARD proxy passes none to its CAS, and an execute without the flag may
+ * come from code that runs whatever SQL it is given and has no data to send. Left open, the stream would refuse every
+ * later statement of the connection (ux_stream_admits_request).
  */
 static bool
-refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version)
+refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag)
 {
-  if (!stream_from_is_open ()
-      || (cas_shard_flag != ON && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)))
+  bool can_request = DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13);
+
+  if (!stream_from_is_open () || (cas_shard_flag != ON && can_request && (flag & CCI_EXEC_STREAM)))
     {
       return false;
     }
 
   (void) stream_from_abort ();
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_NOT_SUPPORTED, 1,
-	  cas_shard_flag == ON ? "a statement that opens a stream cannot run through a SHARD broker"
-	  : "a statement that opens a stream needs a PROTOCOL_V13 driver");
+	  cas_shard_flag == ON ? "a SHARD broker cannot carry a stream"
+	  : can_request ? "the execute did not request the stream" : "the driver is too old to request a stream");
   return true;
 }
 
