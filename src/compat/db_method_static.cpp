@@ -23,6 +23,7 @@
 #include "msgcat_glossary.hpp"
 
 #include "dbi.h" /* db_ */
+#include "db.h" /* db_put_obj_timestamps */
 #include "dbtype.h"
 #include "dbtype_def.h"
 
@@ -383,6 +384,10 @@ au_add_member_method (MOP user, DB_VALUE *returnval, DB_VALUE *memval)
 	  if (ws_is_same_object (user, Au_user) || au_is_dba_group_member (Au_user))
 	    {
 	      error = au_add_member (user, member);
+	      if (error == NO_ERROR)
+		{
+		  error = db_put_obj_timestamps (user, false);
+		}
 	    }
 	  else
 	    {
@@ -450,6 +455,10 @@ au_drop_member_method (MOP user, DB_VALUE *returnval, DB_VALUE *memval)
 	  if (ws_is_same_object (user, Au_user) || au_is_dba_group_member (Au_user))
 	    {
 	      error = au_drop_member (user, member);
+	      if (error == NO_ERROR)
+		{
+		  error = db_put_obj_timestamps (user, false);
+		}
 	    }
 	  else
 	    {

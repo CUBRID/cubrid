@@ -2810,17 +2810,11 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	}
     }
 
-/*
- * Timestamp already updated during add/drop members (member_name != NULL)
- * in db_add_member() or db_drop_member(); update only for password or comment changes.
- */
-  if (statement->info.alter_user.members == NULL)
+  /* only the user ALTER USER names; ADD or DROP MEMBERS leaves the members' times */
+  error = db_put_obj_timestamps (user, false);
+  if (error != NO_ERROR)
     {
-      error = db_put_obj_timestamps (user, false);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
+      goto end;
     }
 
 end:
