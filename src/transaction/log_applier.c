@@ -892,9 +892,9 @@ static void la_worker_finish_task (LA_APPLY_WORKER_CONTEXT * context, const LA_T
 static int la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_count,
 				   unsigned long long worker_applied_item_count, LA_STATS * stats);
 static void la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context);
+#if !defined (NDEBUG)
 static void la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task,
 						const LA_STATS * stats);
-#if !defined (NDEBUG)
 static bool la_worker_test_abort_at_task (LA_APPLY_WORKER_CONTEXT * context);
 #endif /* !NDEBUG */
 
@@ -1416,8 +1416,9 @@ la_worker_finish_task (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, 
   *worker_applied_item_count +=
     stats->insert_counter + stats->update_counter + stats->delete_counter + stats->fail_counter;
 
-  /* TODO: test-only crash-injection hook; remove with la_worker_test_block_before_commit */
+#if !defined (NDEBUG)
   la_worker_test_block_before_commit (context, task, stats);
+#endif /* !NDEBUG */
 
   LA_WSET_TRACE_IF (trace_level >= 2,
 		    "worker apply finish trid=%d commit_lsa=%lld|%d worker=%zu dispatch=%llu\n",
@@ -1498,6 +1499,7 @@ la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
   la_oos_unpaired_count = 0;
 }
 
+#if !defined (NDEBUG)
 /*
  * la_worker_test_block_before_commit() - crash-injection test hook that stalls one class before commit
  *   context(in): the worker's apply context
@@ -1505,14 +1507,10 @@ la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
  *   stats(in): the transaction's apply statistics; the class of the task's rows selects the stalled class
  *
  * Note:
- *   Inert unless CUBRID_HA_TEST_BLOCK_CLASS names the last applied class. Holding that class while
- *   other workers commit past it lets a kill leave a deterministic gap of applied-but-uncommitted
- *   work. Kept in release builds and gated only by the environment variable; the stall length is
- *   CUBRID_HA_TEST_BLOCK_MSEC (default 60000 ms).
- *
- *   TODO: Test-only code. Remove it, with its call in la_worker_commit_task, once the restart and
- *         hole tests no longer need it. If they keep needing it, build it only in debug builds or read the
- *         environment variables once at startup instead of on every commit.
+ *   Debug builds only; inert unless CUBRID_HA_TEST_BLOCK_CLASS names the last applied class. Called by
+ *   la_worker_finish_task before the worker's open slave transaction is committed. Holding that class while
+ *   other workers commit past it lets a kill leave a deterministic gap of applied-but-uncommitted work, which
+ *   the restart and hole tests need. The stall length is CUBRID_HA_TEST_BLOCK_MSEC (default 60000 ms).
  */
 static void
 la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, const LA_STATS * stats)
@@ -1542,7 +1540,6 @@ la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_
   usleep ((useconds_t) block_msec * 1000);
 }
 
-#if !defined (NDEBUG)
 /*
  * la_worker_test_abort_at_task() - test hook that rolls the worker's slave transaction back as the server does
  *   return: true when the item must fail with ER_LK_UNILATERALLY_ABORTED
