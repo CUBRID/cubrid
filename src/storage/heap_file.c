@@ -617,6 +617,26 @@ static int heap_Maxslotted_reclength;
 static int heap_Slotted_overhead = 4;	/* sizeof (SPAGE_SLOT) */
 
 static HEAP_CLASSREPR_CACHE *heap_Classrepr = NULL;
+
+/*
+ * Latest class representations a query execution on this thread keeps fixed, to hand them out again without the
+ * cache mutexes every statement on a hot class would queue on.  None changes under the execution: it locks the
+ * class, and no DDL runs inside a statement.
+ */
+#define HEAP_CLASSREPR_PIN_MAX 4
+
+typedef struct heap_classrepr_pin HEAP_CLASSREPR_PIN;
+struct heap_classrepr_pin
+{
+  OID class_oid;
+  OR_CLASSREP *repr;
+  int idx;			/* cache index of the fix the pin keeps */
+  int lent;			/* handed out and not given back yet */
+};
+
+static thread_local int heap_Classrepr_pin_depth = 0;
+static thread_local int heap_Classrepr_pin_count = 0;
+static thread_local HEAP_CLASSREPR_PIN heap_Classrepr_pins[HEAP_CLASSREPR_PIN_MAX];
 static HEAP_CHNGUESS heap_Guesschn_area = { NULL, NULL, NULL, false, 0,
   0, 0, 0
 };
@@ -737,6 +757,10 @@ static int heap_classrepr_entry_remove_from_LRU (HEAP_CLASSREPR_ENTRY * cache_en
 static HEAP_CLASSREPR_ENTRY *heap_classrepr_entry_alloc (void);
 static int heap_classrepr_entry_free (HEAP_CLASSREPR_ENTRY * cache_entry);
 
+static OR_CLASSREP *heap_classrepr_get_from_cache (THREAD_ENTRY * thread_p, const OID * class_oid,
+						   RECDES * class_recdes, REPR_ID reprid, int *idx_incache);
+static OR_CLASSREP *heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_incache);
+static bool heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache);
 static OR_CLASSREP *heap_classrepr_get_from_record (THREAD_ENTRY * thread_p, REPR_ID * last_reprid,
 						    const OID * class_oid, RECDES * class_recdes, REPR_ID reprid);
 
@@ -1832,6 +1856,12 @@ heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache)
   int rv;
   int ret = NO_ERROR;
 
+  if (heap_classrepr_take_back (classrep, *idx_incache))
+    {
+      *idx_incache = -1;
+      return NO_ERROR;
+    }
+
   if (*idx_incache < 0)
     {
       or_free_classrep (classrep);
@@ -2234,6 +2264,137 @@ end:
 OR_CLASSREP *
 heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
 		    int *idx_incache)
+{
+  if (heap_Classrepr_pin_depth > 0 && class_recdes == NULL && reprid == NULL_REPRID)
+    {
+      return heap_classrepr_lend (thread_p, class_oid, idx_incache);
+    }
+  return heap_classrepr_get_from_cache (thread_p, class_oid, class_recdes, reprid, idx_incache);
+}
+
+/*
+ * heap_classrepr_pin_begin () - Start keeping the latest representations a query execution asks for
+ *
+ * Note: executions nest; the outermost one's heap_classrepr_pin_end () gives the fixes back.
+ */
+void
+heap_classrepr_pin_begin (void)
+{
+  assert (heap_Classrepr_pin_depth > 0 || heap_Classrepr_pin_count == 0);
+  heap_Classrepr_pin_depth++;
+}
+
+/*
+ * heap_classrepr_pin_end () - Give back the fixes the query execution kept
+ *
+ * Note: a representation still lent out is freed after the execution through the cache, so it gets a fix of its own.
+ */
+void
+heap_classrepr_pin_end (void)
+{
+  HEAP_CLASSREPR_PIN pins[HEAP_CLASSREPR_PIN_MAX];
+  HEAP_CLASSREPR_ENTRY *cache_entry;
+  int i, count;
+
+  assert (heap_Classrepr_pin_depth > 0);
+  if (--heap_Classrepr_pin_depth > 0)
+    {
+      return;
+    }
+
+  count = heap_Classrepr_pin_count;
+  memcpy (pins, heap_Classrepr_pins, count * sizeof (pins[0]));
+  heap_Classrepr_pin_count = 0;
+
+  for (i = 0; i < count; i++)
+    {
+      if (pins[i].lent > 0)
+	{
+	  cache_entry = &heap_Classrepr->area[pins[i].idx];
+	  pthread_mutex_lock (&cache_entry->mutex);
+	  cache_entry->fcnt += pins[i].lent;
+	  pthread_mutex_unlock (&cache_entry->mutex);
+	}
+      (void) heap_classrepr_free (pins[i].repr, &pins[i].idx);
+    }
+}
+
+/*
+ * heap_classrepr_lend () - The latest representation of a class, kept fixed for the running query execution
+ *   return: classrepr
+ *   class_oid(in): the class
+ *   idx_incache(out): its cache index, or -1 when it is not cached
+ *
+ * Note: give it back on this thread; a free elsewhere would drop a fix the pin never took.
+ */
+static OR_CLASSREP *
+heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_incache)
+{
+  HEAP_CLASSREPR_PIN *pin;
+  OR_CLASSREP *repr;
+  int i;
+
+  for (i = 0; i < heap_Classrepr_pin_count; i++)
+    {
+      pin = &heap_Classrepr_pins[i];
+      if (OID_EQ (&pin->class_oid, class_oid))
+	{
+	  pin->lent++;
+	  *idx_incache = pin->idx;
+	  return pin->repr;
+	}
+    }
+
+  repr = heap_classrepr_get_from_cache (thread_p, class_oid, NULL, NULL_REPRID, idx_incache);
+  if (repr != NULL && *idx_incache >= 0 && heap_Classrepr_pin_count < HEAP_CLASSREPR_PIN_MAX)
+    {
+      /* the pin keeps this fix; the caller's free gives the representation back to it */
+      pin = &heap_Classrepr_pins[heap_Classrepr_pin_count++];
+      COPY_OID (&pin->class_oid, class_oid);
+      pin->repr = repr;
+      pin->idx = *idx_incache;
+      pin->lent = 1;
+    }
+
+  return repr;
+}
+
+/*
+ * heap_classrepr_take_back () - Is this free the return of a representation the running execution lent?
+ *   return: true when it was, and the pin has taken it back
+ *   classrep(in): the representation being freed
+ *   idx_incache(in): its cache index
+ */
+static bool
+heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache)
+{
+  int i;
+
+  for (i = 0; i < heap_Classrepr_pin_count; i++)
+    {
+      if (heap_Classrepr_pins[i].repr == classrep && heap_Classrepr_pins[i].idx == idx_incache
+	  && heap_Classrepr_pins[i].lent > 0)
+	{
+	  heap_Classrepr_pins[i].lent--;
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * heap_classrepr_get_from_cache () - Obtain the desired class representation through the cache
+ *   return: classrepr
+ *   class_oid(in): The class identifier
+ *   class_recdes(in): The class recdes (when know) or NULL
+ *   reprid(in): Representation of the class or NULL_REPRID for last one
+ *   idx_incache(in): An index if the desired class representation is part
+ *                    of the cache
+ */
+static OR_CLASSREP *
+heap_classrepr_get_from_cache (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			       int *idx_incache)
 {
   HEAP_CLASSREPR_ENTRY *cache_entry;
   HEAP_CLASSREPR_HASH *hash_anchor;

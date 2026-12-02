@@ -27586,6 +27586,8 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
     }
 #endif /* ENABLE_SYSTEMTAP */
 
+  heap_classrepr_pin_begin ();
+
 #if defined(CUBRID_DEBUG)
   /* check the consistency of the XASL tree */
   if (!qdump_check_xasl_tree (xasl))
@@ -27819,6 +27821,7 @@ query_error:
 #endif /* CUBRID_DEBUG */
 
 end:
+  heap_classrepr_pin_end ();
 
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
