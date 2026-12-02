@@ -9926,9 +9926,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		}
 
 	      /* a record that runs past the received pages: la_get_page () would wait in a loop for the next page,
-	       * which never arrives from a dead source */
+	       * which never arrives from a dead source. a record whose next record starts at the beginning of the
+	       * page after the append page ends in the append page: it is received whole when the source is dead */
 	      if (final_log_hdr.ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED
-		  && lrec->forw_lsa.pageid > final_log_hdr.append_lsa.load ().pageid)
+		  && lrec->forw_lsa.pageid > final_log_hdr.append_lsa.load ().pageid
+		  && !(la_is_received_log_end (&final_log_hdr)
+		       && lrec->forw_lsa.pageid == final_log_hdr.append_lsa.load ().pageid + 1
+		       && lrec->forw_lsa.offset == 0))
 		{
 		  if (la_is_received_log_end (&final_log_hdr))
 		    {
@@ -9987,6 +9991,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      /* set the prev/next record */
 	      LSA_COPY (&prev_final, &la_Info.final_lsa);
 	      LSA_COPY (&la_Info.final_lsa, &lrec->forw_lsa);
+	    }
+
+	  /* the last record applied ended the append page: the pages after it never arrive from a dead source */
+	  if (la_is_received_log_end (&final_log_hdr)
+	      && la_Info.final_lsa.pageid > final_log_hdr.append_lsa.load ().pageid)
+	    {
+	      la_Info.is_end_of_record = true;
 	    }
 
 	  /* commit */
