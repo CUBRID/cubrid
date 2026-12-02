@@ -200,6 +200,8 @@ static std::atomic<bool> oos_Test_fail_next_reclaim_write_fix_armed { false };
 static std::atomic<bool> oos_Test_fail_next_reclaim_read_fix_armed { false };
 /* Error the next oos_find_best_page header fix fails with instead of fixing; NO_ERROR when disarmed. */
 static std::atomic<int> oos_Test_fail_next_find_best_page_header_fix { NO_ERROR };
+/* Header fixes that still succeed before the armed one fails (1 fails the re-fix after the sync scan). */
+static std::atomic<int> oos_Test_find_best_page_header_fixes_to_skip { 0 };
 /* Chunk deletes the reclaimer still performs before it fails with oos_Test_fail_reclaim_error; -1 when disarmed. */
 static std::atomic<int> oos_Test_fail_reclaim_after_chunk_deletes { -1 };
 static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
@@ -3194,8 +3196,18 @@ oos_find_best_page_fix_header (THREAD_ENTRY *thread_p, const VPID &hdr_vpid, PAG
   oos_hdr = NULL;
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
-  const int injected_error = oos_Test_fail_next_find_best_page_header_fix.exchange (NO_ERROR,
-			     std::memory_order_relaxed);
+  int injected_error = NO_ERROR;
+  if (oos_Test_fail_next_find_best_page_header_fix.load (std::memory_order_relaxed) != NO_ERROR)
+    {
+      if (oos_Test_find_best_page_header_fixes_to_skip.load (std::memory_order_relaxed) > 0)
+	{
+	  oos_Test_find_best_page_header_fixes_to_skip.fetch_sub (1, std::memory_order_relaxed);
+	}
+      else
+	{
+	  injected_error = oos_Test_fail_next_find_best_page_header_fix.exchange (NO_ERROR, std::memory_order_relaxed);
+	}
+    }
   if (injected_error == ER_PAGE_LATCH_TIMEDOUT)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected_error, 2, hdr_vpid.volid, hdr_vpid.pageid);
@@ -3239,7 +3251,12 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
   err = file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid);
   if (err != NO_ERROR)
     {
-      ASSERT_ERROR ();
+      if (er_errid () == NO_ERROR)
+	{
+	  /* A NULL sticky first page fails through assert_release, which sets no error in a release
+	   * build. The file has lost its header. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+	}
       return nullptr;
     }
   /* file_get_sticky_first_page returns an error for a NULL sticky first page. */
@@ -5172,9 +5189,12 @@ oos_test_fail_next_reclaim_read_fix ()
 }
 
 void
-oos_test_fail_next_find_best_page_header_fix (int error)
+oos_test_fail_next_find_best_page_header_fix (int error, int fixes_to_skip)
 {
-  assert (error == ER_INTERRUPTED || error == ER_PAGE_LATCH_TIMEDOUT || error == ER_GENERIC_ERROR);
+  assert (error == NO_ERROR || error == ER_INTERRUPTED || error == ER_PAGE_LATCH_TIMEDOUT
+	  || error == ER_GENERIC_ERROR);
+  assert (fixes_to_skip >= 0);
+  oos_Test_find_best_page_header_fixes_to_skip.store (fixes_to_skip, std::memory_order_relaxed);
   oos_Test_fail_next_find_best_page_header_fix.store (error, std::memory_order_relaxed);
 }
 
