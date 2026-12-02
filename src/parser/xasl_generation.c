@@ -25737,10 +25737,11 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
  *
  * Note: Only a trigger action comes here. db_vdb.c rewrites a statement executed directly before
  *   XASL generation, so its remote_server_name is no longer a PT_NAME at the callers. A trigger
- *   action is checked when the trigger is compiled, ahead of the gate. Its target had no columns
- *   then, so every name passed as a column of it. The gate runs when the action runs. A sink is
- *   then checked again here, as a statement of its own is. The target takes its columns, the names
- *   are resolved to them and the local subqueries are translated.
+ *   compile checks the action ahead of the gate. Its target has no columns then, so every name
+ *   passes as a column of it. A sink is checked here after the gate, as a statement of its own is.
+ *   The target takes its columns, the names are resolved to them and the local subqueries are
+ *   translated. XASL generation comes here when the action runs. CREATE TRIGGER comes here with
+ *   a copy of the action (pt_check_dblink_dml_sink_of_trigger_action ()).
  */
 static void
 pt_check_dblink_dml_sink_in_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * target)
@@ -25754,6 +25755,153 @@ pt_check_dblink_dml_sink_in_trigger (PARSER_CONTEXT * parser, PT_NODE * statemen
     {
       PT_INTERNAL_ERROR (parser, "remote DML sink: the check replaced the statement");
     }
+}
+
+/*
+ * pt_trigger_oid_to_typed_null () - Put a NULL of its type in place of a trigger correlation value
+ *   (obj.c) of a copied action.
+ *   return: the node, or the NULL that takes its place
+ *   parser(in): parser context
+ *   node(in): a node of the copy
+ *   arg(in): the FROM list of the SCOPE, its correlation specs
+ *   continue_walk(in/out): walk flag
+ *
+ * Note: CREATE TRIGGER has no row yet. At execution pt_check_dblink_trigger () puts the row's
+ *   value, a literal, in place of the name. A NULL of the name's type gives the check the same
+ *   shape. A compiled action still names the correlation spec of the SCOPE, so the name is found
+ *   by its spec id.
+ */
+static PT_NODE *
+pt_trigger_oid_to_typed_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *corr = (PT_NODE *) arg;
+  PT_NODE *val;
+  bool is_corr = false;
+
+  if (node == NULL || node->node_type != PT_NAME)
+    {
+      return node;
+    }
+
+  is_corr = (node->info.name.meta_class == PT_TRIGGER_OID);
+  for (; corr != NULL && !is_corr && node->info.name.spec_id != 0; corr = corr->next)
+    {
+      if (corr->info.spec.entity_name != NULL
+	  && corr->info.spec.entity_name->info.name.spec_id == node->info.name.spec_id)
+	{
+	  is_corr = true;
+	}
+    }
+  if (!is_corr)
+    {
+      return node;
+    }
+
+  val = parser_new_node (parser, PT_VALUE);
+  if (val == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_new_node");
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+  val->type_enum = node->type_enum;
+  val->data_type = parser_copy_tree (parser, node->data_type);
+  val->info.value.db_value_is_initialized = false;
+  db_make_null (&val->info.value.db_value);
+  val->line_number = node->line_number;
+  val->column_number = node->column_number;
+  val->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return val;
+}
+
+/*
+ * pt_check_dblink_dml_sink_of_trigger_action () - Check a remote DML sink of a trigger action when
+ *   the trigger is compiled.
+ *   return: none. On failure the parser error is set.
+ *   parser(in): parser context
+ *   scope(in): the compiled SCOPE statement of the action
+ *
+ * Note: The action is judged a sink only when it runs (pt_check_dblink_dml_sink_in_trigger ()).
+ *   This does the same on a copy, so CREATE TRIGGER refuses a shape the sink does not take. The
+ *   copy is freed. The compiled action keeps its remote server name for the check at execution.
+ */
+void
+pt_check_dblink_dml_sink_of_trigger_action (PARSER_CONTEXT * parser, PT_NODE * scope)
+{
+  PT_NODE *action, *copy, *target;
+
+  if (scope == NULL || scope->node_type != PT_SCOPE || pt_has_error (parser))
+    {
+      return;
+    }
+
+  action = scope->info.scope.stmt;
+  if (action == NULL || action->node_type != PT_TRIGGER_ACTION || action->info.trigger_action.expression == NULL)
+    {
+      return;
+    }
+  action = action->info.trigger_action.expression;
+
+  switch (action->node_type)
+    {
+    case PT_INSERT:
+      target = action->info.insert.spec;
+      break;
+    case PT_UPDATE:
+      target = action->info.update.spec;
+      break;
+    case PT_DELETE:
+      target = action->info.delete_.spec;
+      break;
+    default:
+      return;
+    }
+
+  if (target == NULL || target->info.spec.remote_server_name == NULL
+      || target->info.spec.remote_server_name->node_type != PT_NAME)
+    {
+      return;
+    }
+
+  copy = parser_copy_tree (parser, action);
+  if (copy == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_copy_tree");
+      return;
+    }
+  copy = parser_walk_tree (parser, copy, pt_trigger_oid_to_typed_null, scope->info.scope.from, NULL, NULL);
+  if (pt_has_error (parser))
+    {
+      parser_free_tree (parser, copy);
+      return;
+    }
+  /* as pt_exec_trigger_stmt () does after its copy */
+  copy = mq_reset_ids_in_statement (parser, copy);
+  if (copy == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "mq_reset_ids_in_statement");
+      return;
+    }
+
+  pt_rewrite_for_dblink (parser, copy);
+  switch (copy->node_type)
+    {
+    case PT_INSERT:
+      target = copy->info.insert.spec;
+      break;
+    case PT_UPDATE:
+      target = copy->info.update.spec;
+      break;
+    default:
+      target = copy->info.delete_.spec;
+      break;
+    }
+  pt_check_dblink_dml_sink_in_trigger (parser, copy, target);
+
+  parser_free_tree (parser, copy);
 }
 
 /*
