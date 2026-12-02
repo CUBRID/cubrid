@@ -6790,6 +6790,9 @@ classobj_make_class (const char *name)
 
   class_->tde_algorithm = (int) TDE_ALGORITHM_NONE;
 
+  class_->created_time = DATETIME_NULL_VALUE;
+  class_->updated_time = DATETIME_NULL_VALUE;
+
   if (name != NULL)
     {
       class_->header.ch_name = ws_copy_string (name);

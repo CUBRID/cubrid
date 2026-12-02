@@ -12372,12 +12372,24 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   SM_ATTRIBUTE *a;
   SM_METHOD *m;
   int needrep, newrep;
+  DB_VALUE current_datetime;
 
   assert (classop != NULL);
 
   if (classop == NULL)
     {
       return ER_FAILED;
+    }
+
+  if (DATETIME_IS_NULL (&class_->created_time))
+    {
+      error = db_get_statement_datetime (&current_datetime);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      class_->created_time = *db_get_datetime (&current_datetime);
+      class_->updated_time = class_->created_time;
     }
 
   /* now that we're ready, make sure attribute/methods are stamped with the proper class mop */
