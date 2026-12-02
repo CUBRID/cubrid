@@ -20770,8 +20770,11 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
   DB_OBJECT *instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
+  DB_VALUE created_time;
   int error = NO_ERROR;
   int save = 0;
+
+  db_make_null (&created_time);
 
   AU_SAVE_AND_DISABLE (save);
 
@@ -20794,6 +20797,13 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
 
       /* or_replace == TRUE */
+      error = db_get (instance_obj, "created_time", &created_time);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto end;
+	}
+
       error = do_drop_synonym_internal (synonym_name, FALSE, FALSE, class_obj, instance_obj);
       if (error != NO_ERROR)
 	{
@@ -20938,7 +20948,11 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
     }
   /* created_time && updated_time */
-  error = db_put_otmpl_timestamps (obj_tmpl, true);
+  error = db_put_otmpl_timestamps (obj_tmpl, DB_IS_NULL (&created_time));
+  if (error == NO_ERROR && !DB_IS_NULL (&created_time))
+    {
+      error = dbt_put_internal (obj_tmpl, "created_time", &created_time);
+    }
   if (error != NO_ERROR)
     {
       goto end;
