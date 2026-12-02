@@ -97,7 +97,16 @@ struct log_2pc_global_data log_2pc_Userfun =
 struct log_2pc_global_data log_2pc_Userfun = { NULL, NULL, NULL, NULL, NULL, NULL };
 #endif
 
+/* Prepares that passed log_2pc_reserve_prepared_slot () but have not yet set their state to TRAN_UNACTIVE_2PC_PREPARE.
+ * Protected by TR_TABLE_CS. */
+static int log_2pc_Num_preparing = 0;
+
+/* How long a prepare sleeps between two looks at the transaction table while every prepared slot is taken. */
+#define LOG_2PC_PREPARED_SLOT_POLL_MSECS 10
+
 static void log_2pc_restore_mvccid_from_locks (log_tdes * tdes, const LK_ACQUIRED_LOCKS * acq_locks);
+static int log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+static void log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p);
 static int log_2pc_reacquire_lock_chunk (THREAD_ENTRY * thread_p, log_tdes * tdes, LK_ACQ_LOCK * locks,
 					 unsigned int nlocks);
 static int log_2pc_get_num_participants (int *partid_len, void **block_particps_ids);
@@ -1431,6 +1440,90 @@ error:
 }
 
 /*
+ * log_2pc_reserve_prepared_slot - Take one of the transaction indices kept for prepared transactions
+ *
+ * return: NO_ERROR, or an error when no slot frees up in time
+ *
+ *   tdes(in): Transaction descriptor of the transaction that is about to prepare
+ *
+ * NOTE: A prepared transaction keeps its transaction index until its decision arrives, also after its client leaves,
+ *       and the connection limit does not count it. The transaction table has NUM_PREPARED_TRANS indices on top of
+ *       the connections for such transactions, so the number of prepared transactions must stay within it.
+ *       Otherwise they could take every index and leave none for the connection that delivers their decision, and
+ *       the database would refuse every connection for good.
+ *
+ *       When every slot is taken, wait like for a lock: a slot frees up as soon as the decision of a prepared
+ *       transaction is delivered. The lock timeout of the transaction bounds the wait.
+ *       The caller gives the slot back with log_2pc_release_prepared_slot () once the transaction is prepared (it then
+ *       counts by its state) or once the prepare fails.
+ */
+static int
+log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  const int max_prepared = NUM_PREPARED_TRANS;
+  int num_prepared;
+  int waited_msecs = 0;
+  bool continue_checking = true;
+  LOG_TDES *other_tdes;
+  int i;
+
+  while (true)
+    {
+      TR_TABLE_CS_ENTER (thread_p);
+
+      num_prepared = log_2pc_Num_preparing;
+      for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+	{
+	  other_tdes = LOG_FIND_TDES (i);
+	  if (other_tdes != NULL && other_tdes != tdes && other_tdes->trid != NULL_TRANID
+	      && LOG_ISTRAN_2PC_PREPARE (other_tdes))
+	    {
+	      num_prepared++;
+	    }
+	}
+
+      if (num_prepared < max_prepared)
+	{
+	  log_2pc_Num_preparing++;
+	  TR_TABLE_CS_EXIT (thread_p);
+	  return NO_ERROR;
+	}
+
+      TR_TABLE_CS_EXIT (thread_p);
+
+      if (tdes->wait_msecs == LK_ZERO_WAIT || tdes->wait_msecs == LK_FORCE_ZERO_WAIT
+	  || (tdes->wait_msecs > 0 && waited_msecs >= tdes->wait_msecs))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_TOO_MANY_PREPARED, 1, num_prepared);
+	  return ER_LOG_2PC_TOO_MANY_PREPARED;
+	}
+
+      if (logtb_is_interrupted (thread_p, true, &continue_checking))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  return ER_INTERRUPTED;
+	}
+
+      thread_sleep (LOG_2PC_PREPARED_SLOT_POLL_MSECS);
+      waited_msecs += LOG_2PC_PREPARED_SLOT_POLL_MSECS;
+    }
+}
+
+/*
+ * log_2pc_release_prepared_slot - Give back the slot taken by log_2pc_reserve_prepared_slot ()
+ *
+ * return: nothing
+ */
+static void
+log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p)
+{
+  TR_TABLE_CS_ENTER (thread_p);
+  assert (log_2pc_Num_preparing > 0);
+  log_2pc_Num_preparing--;
+  TR_TABLE_CS_EXIT (thread_p);
+}
+
+/*
  * log_2pc_prepare_global_tran - Prepare the transaction to commit
  *
  * return: TRAN_STATE
@@ -1541,6 +1634,12 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
     }
   TR_TABLE_CS_EXIT (thread_p);
 
+  if (log_2pc_reserve_prepared_slot (thread_p, tdes) != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return tdes->state;
+    }
+
   /*
    * Check if the current site is not only a participant but also a
    * coordinator for some other participants. If the current site is a
@@ -1560,6 +1659,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
       state = log_2pc_commit (thread_p, tdes, LOG_2PC_EXECUTE_PREPARE, &decision);
       if (decision == false)
 	{
+	  log_2pc_release_prepared_slot (thread_p);
 	  return state;
 	}
 
@@ -1592,6 +1692,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  free_and_init (acq_locks.locks);
 	}
 
+      log_2pc_release_prepared_slot (thread_p);
       return TRAN_UNACTIVE_UNKNOWN;
     }
 
@@ -1619,6 +1720,8 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    */
 
   tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
+  /* from here on the transaction counts by its state */
+  log_2pc_release_prepared_slot (thread_p);
   logpb_flush_pages (thread_p, &start_lsa);
 
   return tdes->state;

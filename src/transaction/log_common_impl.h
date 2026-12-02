@@ -48,8 +48,16 @@
 #define NUM_NORMAL_TRANS (prm_get_integer_value (PRM_ID_CSS_MAX_CLIENTS))
 #define NUM_SYSTEM_TRANS 1
 #define NUM_NON_SYSTEM_TRANS (css_get_max_conn ())
+/* Indices kept for 2PC branches that are prepared and wait for their decision. Such a branch keeps its index after its
+ * client leaves, and the connection limit does not count it, so without these indices the branches could take every
+ * index and leave none for the connection that delivers their decision. log_2pc_prepare_global_tran () keeps the
+ * number of prepared branches within this. 0 in max_prepared_transactions takes 10 percent of max_clients. */
+#define NUM_PREPARED_TRANS \
+  (prm_get_integer_value (PRM_ID_MAX_PREPARED_TRANSACTIONS) > 0 \
+   ? prm_get_integer_value (PRM_ID_MAX_PREPARED_TRANSACTIONS) \
+   : MAX (1, (NUM_NORMAL_TRANS + 9) / 10))
 #define MAX_NTRANS \
-  (NUM_NON_SYSTEM_TRANS + NUM_SYSTEM_TRANS)
+  (NUM_NON_SYSTEM_TRANS + NUM_SYSTEM_TRANS + NUM_PREPARED_TRANS)
 
 #define VACUUM_NULL_LOG_BLOCKID -1
 

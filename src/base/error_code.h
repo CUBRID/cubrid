@@ -1834,7 +1834,9 @@
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
-#define ER_LAST_ERROR                               -1428
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1428
+
+#define ER_LAST_ERROR                               -1429
 
 /*
  * CAUTION!
