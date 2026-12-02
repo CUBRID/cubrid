@@ -55,11 +55,11 @@ static const char *wset_fallback_reason_name (WSET_FALLBACK_REASON reason);
 static void wset_trace_log_collected_key (LOG_TDES *tdes, const OID *class_oid, const VFID *index_vfid,
     DB_VALUE *key, UINT64 hash, LOG_WSET_KIND kind);
 static int wset_cast_value_to_domain (DB_VALUE *source, DB_VALUE *destination, TP_DOMAIN *domain,
-				      bool *has_reference);
+				      bool *has_reference, bool *castable);
 static int wset_cast_midxkey_element (DB_MIDXKEY *fk_midxkey, int index, TP_DOMAIN *parent_domain,
-				      DB_VALUE *parent_value, bool *has_reference);
+				      DB_VALUE *parent_value, bool *has_reference, bool *castable);
 static int wset_make_parent_midxkey (DB_VALUE *fk_value, TP_DOMAIN *parent_pk_domain, DB_VALUE *parent_key,
-				     bool *has_reference);
+				     bool *has_reference, bool *castable);
 static int wset_append_entry (LOG_TDES *tdes, UINT64 hash, LOG_WSET_KIND kind);
 
 /*
@@ -254,30 +254,44 @@ wset_add_write_key (LOG_TDES *tdes, const OID *class_oid, const VFID *index_vfid
  * Note: A value that overflows the parent domain cannot equal any parent key, so it references no
  *       parent row. Set has_reference to false and return NO_ERROR; the foreign-key check that runs
  *       after key collection then reports the invalid reference instead of a cast error.
+ *       A value the parent domain cannot take otherwise sets castable to false and returns NO_ERROR. The
+ *       foreign-key check does not cast by value: an ENUM child refers to an ENUM parent with other elements
+ *       by element index, which develop accepts. The REF cannot be built, so the caller orders the
+ *       transaction by commit order instead of failing the DML.
+ *       In both cases an error the cast set is cleared, unless an error was already set before the cast.
  */
 static int
-wset_cast_value_to_domain (DB_VALUE *source, DB_VALUE *destination, TP_DOMAIN *domain, bool *has_reference)
+wset_cast_value_to_domain (DB_VALUE *source, DB_VALUE *destination, TP_DOMAIN *domain, bool *has_reference,
+			   bool *castable)
 {
+  int previous_error = er_errid ();
   TP_DOMAIN_STATUS status = tp_value_cast (source, destination, domain, false);
 
   assert (has_reference != NULL);
+  assert (castable != NULL);
 
   if (status == DOMAIN_ERROR && er_errid () != NO_ERROR)
     {
       return er_errid ();
     }
-  if (status == DOMAIN_OVERFLOW)
-    {
-      pr_clear_value (destination);
-      *has_reference = false;
-
-      return NO_ERROR;
-    }
   if (status != DOMAIN_COMPATIBLE)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TP_CANT_COERCE, 2,
-	      pr_type_name (DB_VALUE_DOMAIN_TYPE (source)), pr_type_name (TP_DOMAIN_TYPE (domain)));
-      return ER_TP_CANT_COERCE;
+      /* the DML goes on: do not leave behind an error the rejected cast set */
+      if (previous_error == NO_ERROR && er_errid () != NO_ERROR)
+	{
+	  er_clear ();
+	}
+      pr_clear_value (destination);
+      if (status == DOMAIN_OVERFLOW)
+	{
+	  *has_reference = false;
+	}
+      else
+	{
+	  *castable = false;
+	}
+
+      return NO_ERROR;
     }
 
   return NO_ERROR;
@@ -293,7 +307,7 @@ wset_cast_value_to_domain (DB_VALUE *source, DB_VALUE *destination, TP_DOMAIN *d
  */
 static int
 wset_cast_midxkey_element (DB_MIDXKEY *fk_midxkey, int index, TP_DOMAIN *parent_domain,
-			   DB_VALUE *parent_value, bool *has_reference)
+			   DB_VALUE *parent_value, bool *has_reference, bool *castable)
 {
   DB_VALUE fk_element;
   int error;
@@ -313,7 +327,7 @@ wset_cast_midxkey_element (DB_MIDXKEY *fk_midxkey, int index, TP_DOMAIN *parent_
       return NO_ERROR;
     }
 
-  error = wset_cast_value_to_domain (&fk_element, parent_value, parent_domain, has_reference);
+  error = wset_cast_value_to_domain (&fk_element, parent_value, parent_domain, has_reference, castable);
   pr_clear_value (&fk_element);
 
   return error;
@@ -329,7 +343,7 @@ wset_cast_midxkey_element (DB_MIDXKEY *fk_midxkey, int index, TP_DOMAIN *parent_
  */
 static int
 wset_make_parent_midxkey (DB_VALUE *fk_value, TP_DOMAIN *parent_pk_domain, DB_VALUE *parent_key,
-			  bool *has_reference)
+			  bool *has_reference, bool *castable)
 {
   DB_MIDXKEY *fk_midxkey;
   DB_MIDXKEY parent_midxkey;
@@ -371,8 +385,9 @@ wset_make_parent_midxkey (DB_VALUE *fk_value, TP_DOMAIN *parent_pk_domain, DB_VA
   parent_domain = parent_pk_domain->setdomain;
   for (i = 0; i < column_count; i++, parent_domain = parent_domain->next)
     {
-      error = wset_cast_midxkey_element (fk_midxkey, i, parent_domain, &parent_values[i], has_reference);
-      if (error != NO_ERROR || !*has_reference)
+      error = wset_cast_midxkey_element (fk_midxkey, i, parent_domain, &parent_values[i], has_reference,
+					 castable);
+      if (error != NO_ERROR || !*has_reference || !*castable)
 	{
 	  goto end;
 	}
@@ -426,6 +441,9 @@ end:
  *       NULL FKs have no parent reference and produce no REF. Composite FKs are rebuilt as one complete
  *       MIDXKEY in the parent PK domain before hashing.
  *       An FK value that overflows the parent domain cannot match a parent row and produces no REF.
+ *       An FK value the parent domain cannot take otherwise (an ENUM child referring to an ENUM parent with
+ *       other elements, which the foreign-key check matches by element index) produces no REF either; the
+ *       transaction falls back to commit order, as for a key it cannot read.
  */
 int
 wset_add_ref_key (LOG_TDES *tdes, const OID *ref_class_oid,
@@ -435,6 +453,7 @@ wset_add_ref_key (LOG_TDES *tdes, const OID *ref_class_oid,
   UINT64 hash = 0;
   int error;
   bool has_reference = true;
+  bool castable = true;
   bool is_nan = false;
 
   assert (tdes != NULL);
@@ -462,19 +481,27 @@ wset_add_ref_key (LOG_TDES *tdes, const OID *ref_class_oid,
 	  return wset_ensure_key_error (NO_ERROR, "composite parent PK requires a composite child FK key");
 	}
 
-      error = wset_make_parent_midxkey (fk_value, parent_pk_domain, &casted, &has_reference);
-      if (error != NO_ERROR || !has_reference)
+      error = wset_make_parent_midxkey (fk_value, parent_pk_domain, &casted, &has_reference, &castable);
+      if (error != NO_ERROR || !has_reference || !castable)
 	{
 	  pr_clear_value (&casted);
+	  if (error == NO_ERROR && !castable)
+	    {
+	      wset_switch_to_commit_order (tdes, WSET_FALLBACK_KEY_UNAVAILABLE);
+	    }
 	  return error;
 	}
     }
   else
     {
-      error = wset_cast_value_to_domain (fk_value, &casted, parent_pk_domain, &has_reference);
-      if (error != NO_ERROR || !has_reference)
+      error = wset_cast_value_to_domain (fk_value, &casted, parent_pk_domain, &has_reference, &castable);
+      if (error != NO_ERROR || !has_reference || !castable)
 	{
 	  pr_clear_value (&casted);
+	  if (error == NO_ERROR && !castable)
+	    {
+	      wset_switch_to_commit_order (tdes, WSET_FALLBACK_KEY_UNAVAILABLE);
+	    }
 	  return error;
 	}
 
