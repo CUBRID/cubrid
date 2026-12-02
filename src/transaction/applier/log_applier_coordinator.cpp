@@ -574,20 +574,27 @@ la_coordinator_queues_empty (void)
  *       transactions, or to the transactions not submitted yet; the workers are then asked to commit, so that the
  *       units in flight retire instead of waiting for the commit interval.
  *
- *       The wait ends when no unit is in flight: nothing would free an item then, and the unit at hand must go. A
- *       unit larger than the whole budget therefore goes alone, and a long transaction keeps only its first item.
+ *       The wait ends as soon as a unit in flight retires, not when all of them have: over the budget, one unit
+ *       goes for each one that retires, so the units in flight stay as many as when the budget was reached and the
+ *       workers keep applying them side by side. Waiting for all of them would apply one unit at a time when the
+ *       charge is held by what waiting cannot free (open master transactions, parked tasks, the items a worker has
+ *       not handed back yet). It also ends when no unit is in flight: nothing would free an item then, and the unit
+ *       at hand must go. A unit larger than the whole budget therefore goes alone, and a long transaction keeps only
+ *       its first item.
  */
 static int
 la_coordinator_wait_for_read_ahead_budget (void)
 {
   int error;
+  int inflight_at_start;
 
   if (la_Coordinator_config.read_ahead_over_budget == NULL)
     {
       return NO_ERROR;
     }
 
-  while (la_inflight_get_count () > 0 && la_Coordinator_config.read_ahead_over_budget (la_Coordinator_config.context))
+  inflight_at_start = la_inflight_get_count ();
+  while (inflight_at_start > 0 && la_Coordinator_config.read_ahead_over_budget (la_Coordinator_config.context))
     {
       if (la_Coordinator_config.shutdown_requested (la_Coordinator_config.context))
 	{
@@ -600,7 +607,7 @@ la_coordinator_wait_for_read_ahead_budget (void)
 	  return error;
 	}
 
-      if (la_inflight_get_count () == 0
+      if (la_inflight_get_count () < inflight_at_start
 	  || !la_Coordinator_config.read_ahead_over_budget (la_Coordinator_config.context))
 	{
 	  break;
