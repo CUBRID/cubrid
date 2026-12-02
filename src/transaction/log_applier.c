@@ -14074,6 +14074,14 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
     }
   while (la_applier_need_shutdown == false);
 
+  /* stopped by a signal, not by a worker's error: end as develop does, with success. A wait of the coordinator
+   * (the budget, a commit-order slot, room in the pending list) returns ER_FAILED when the signal comes in it, and
+   * that is not a failure of applylogdb. */
+  if (la_applier_shutdown_by_signal && !la_applier_stop_by_worker)
+    {
+      error = NO_ERROR;
+    }
+
   /* stopped by a worker's error and by nothing before it: return that error, so applylogdb does not exit with
    * success and util_cs connects again when it is a server error or ER_LC_PARTIALLY_FAILED_TO_FLUSH (a deadlock
    * victim included, see la_flush_repl_items); other errors end the process for the heartbeat to restart it */
