@@ -2460,6 +2460,8 @@ jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_respons
 		    }
 		}
 
+	      bool is_expr = (default_node != NULL);
+
 	      if (default_node != NULL)
 		{
 		  // the errors below are not to show the statement made above as their context
@@ -2471,17 +2473,26 @@ jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_respons
 	      if (default_node == NULL || pt_has_error (parser)
 		  || jsp_default_value_string (parser, default_node, d.is_null, d.value) != NO_ERROR)
 		{
-		  const char *msg = NULL;
-		  int stmt_no, line_no, col_no;
-
-		  if (pt_has_error (parser))
-		    {
-		      (void) pt_get_next_error (pt_get_errors (parser), &stmt_no, &line_no, &col_no, &msg);
-		    }
-
 		  std::string err_msg = "the DEFAULT of the parameter " + pl_downcase_identifier (a.name) + " of "
-					+ pl_downcase_identifier (sp.name) + ": "
-					+ (msg ? msg : a.default_value);
+					+ pl_downcase_identifier (sp.name) + ": ";
+
+		  if (!is_expr)
+		    {
+		      // The syntax error has the position in the statement made above, which the user did not write.
+		      // Show the DEFAULT instead.
+		      err_msg += "syntax error in '" + a.default_value + "'";
+		    }
+		  else
+		    {
+		      const char *msg = NULL;
+		      int stmt_no, line_no, col_no;
+
+		      if (pt_has_error (parser))
+			{
+			  (void) pt_get_next_error (pt_get_errors (parser), &stmt_no, &line_no, &col_no, &msg);
+			}
+		      err_msg += (msg ? msg : a.default_value);
+		    }
 		  err = ER_PKG_COMPILE_ERROR;
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, err_msg.c_str ());
 		  goto end;
