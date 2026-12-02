@@ -3298,6 +3298,90 @@ error:
 }
 
 /*
+ * perfmon_expand_tran_stats () - Grow the statistics kept per transaction index
+ *
+ * return	  : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY.
+ * num_trans (in) : New number of transaction indices.
+ *
+ * Note: perfmon_initialize () sizes the statistics from MAX_NTRANS, while logtb_expand_trantable () can grow the
+ *       transaction table past it during recovery. The statistics of the existing indices are kept.
+ *       The arrays are replaced, not grown in place, so a failure leaves the old ones as they were. Replacing them is
+ *       safe for the same reason lock_expand_tran_lock_table () gives: during recovery the expanding thread is the
+ *       only one that uses them.
+ */
+int
+perfmon_expand_tran_stats (int num_trans)
+{
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  int new_n_trans = num_trans + 1;	/* 1 more for easier indexing with tran_index, as in perfmon_initialize () */
+  UINT64 **new_tran_stats = NULL;
+  UINT64 *new_values = NULL;
+  bool *new_is_watching = NULL;
+  size_t memsize;
+  int idx;
+
+  if (!pstat_Global.initialized || pstat_Global.tran_stats == NULL || new_n_trans <= pstat_Global.n_trans)
+    {
+      return NO_ERROR;
+    }
+
+  memsize = new_n_trans * sizeof (UINT64 *);
+  new_tran_stats = (UINT64 **) malloc (memsize);
+  if (new_tran_stats == NULL)
+    {
+      goto error;
+    }
+
+  memsize = new_n_trans * PERFMON_VALUES_MEMSIZE;
+  new_values = (UINT64 *) malloc (memsize);
+  if (new_values == NULL)
+    {
+      goto error;
+    }
+  memset (new_values, 0, memsize);
+  memcpy (new_values, pstat_Global.tran_stats[0], pstat_Global.n_trans * PERFMON_VALUES_MEMSIZE);
+
+  memsize = new_n_trans * sizeof (bool);
+  new_is_watching = (bool *) malloc (memsize);
+  if (new_is_watching == NULL)
+    {
+      goto error;
+    }
+  memset (new_is_watching, 0, memsize);
+  memcpy (new_is_watching, pstat_Global.is_watching, pstat_Global.n_trans * sizeof (bool));
+
+  for (idx = 0; idx < new_n_trans; idx++)
+    {
+      new_tran_stats[idx] = new_values + pstat_Global.n_stat_values * idx;
+    }
+
+  free_and_init (pstat_Global.tran_stats[0]);
+  free_and_init (pstat_Global.tran_stats);
+  free_and_init (pstat_Global.is_watching);
+
+  pstat_Global.tran_stats = new_tran_stats;
+  pstat_Global.is_watching = new_is_watching;
+  pstat_Global.n_trans = new_n_trans;
+
+  return NO_ERROR;
+
+error:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
+  if (new_tran_stats != NULL)
+    {
+      free_and_init (new_tran_stats);
+    }
+  if (new_values != NULL)
+    {
+      free_and_init (new_values);
+    }
+  return ER_OUT_OF_VIRTUAL_MEMORY;
+#else /* SERVER_MODE || SA_MODE */
+  return NO_ERROR;
+#endif /* SERVER_MODE || SA_MODE */
+}
+
+/*
  * perfmon_finalize () - Frees all the allocated memory for performance monitor data structures
  *
  * return :

@@ -56,6 +56,7 @@
 #include "system_parameter.h"
 #include "xserver_interface.h"
 #include "file_manager.h"
+#include "perf_monitor.h"
 #include "query_manager.h"
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
@@ -362,6 +363,16 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
     }
 
   error_code = file_manager_expand_tran_entries (total_indices);
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
+  error_code = perfmon_expand_tran_stats (total_indices);
   if (error_code != NO_ERROR)
     {
       /* *INDENT-OFF* */
