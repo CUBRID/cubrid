@@ -2485,6 +2485,36 @@ error_return:
   return (error);
 }
 
+/*
+ * smt_add_foreign_key() - Adds a foreign key constraint to a template.
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   template(in/out): schema template
+ *   constraint_name(in): constraint name
+ *   att_names(in): array of attribute names
+ *   ref_class(in): name of the referenced class
+ *   ref_attrs(in): array of the referenced attribute names
+ *   delete_action(in): ON DELETE action
+ *   update_action(in): ON UPDATE action
+ *   comment(in): constraint comment
+ */
+int
+smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const char **att_names,
+		     const char *ref_class, const char **ref_attrs, SM_FOREIGN_KEY_ACTION delete_action,
+		     SM_FOREIGN_KEY_ACTION update_action, const char *comment)
+{
+  SM_FOREIGN_KEY_INFO fk_info;
+
+  fk_info.ref_class = ref_class;
+  fk_info.ref_attrs = ref_attrs;
+  fk_info.delete_action = delete_action;
+  fk_info.update_action = update_action;
+  fk_info.is_dropped = false;
+  fk_info.ref_match_option = SM_FK_MATCH_NONE;
+
+  return smt_add_constraint (template_, DB_CONSTRAINT_FOREIGN_KEY, constraint_name, att_names, NULL, NULL, 0,
+			     &fk_info, NULL, NULL, comment, SM_NORMAL_INDEX);
+}
+
 /* TEMPLATE METHOD FUNCTIONS */
 /*
  * smt_add_method_any() - This will add an instance method or class method to
