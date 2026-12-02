@@ -274,6 +274,7 @@ static QO_CLASS_INFO *qo_get_class_info (QO_ENV * env, QO_NODE * node);
 static QO_SEGMENT *qo_eqclass_wrt (QO_EQCLASS *, BITSET *);
 static void qo_env_dump (QO_ENV *, FILE *);
 static int qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static bool qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
@@ -9050,17 +9051,88 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
   if (!pt_is_single_tuple (env->parser, env->pt_tree))
     {
       /* if not a single tuple query, then we either have a GROUP BY clause or we don't have any kind of aggregation;
-       * in these cases, pure NULL keys qualify iff no terms are used
+       * a row whose key is all NULL is not in the index, so the loose scan would lose its group or its DISTINCT row.
+       * Such a row qualifies when no term is used, and CBRD-28564: also when the terms used do not reject it, as a
+       * NOT EXISTS whose subquery reads the key, an IS NULL or the ON condition of an outer join does not
        */
-      if (bitset_cardinality (&index_entry->terms) <= 0)
+      if (bitset_cardinality (&index_entry->terms) <= 0 || !qo_all_null_key_rejected (env, nodep, index_entry))
 	{
-	  /* no terms specified, so NULL keys can't be skipped; disable ILS */
+	  /* NULL keys can't be skipped; disable ILS */
 	  return 0;
 	}
     }
 
   /* all done */
   return prefix_len;
+}
+
+/*
+ * qo_all_null_key_rejected () - CBRD-28564: can no row whose key is all NULL satisfy the terms of the query? The
+ *   index holds no such key, so a scan of the index alone (a loose index scan) would leave that row out.
+ *   returns: true if such a row cannot qualify
+ *   env(in): environment
+ *   nodep(in): graph node
+ *   index_entry(in): index structure that covers every column of the node the query reads
+ */
+static bool
+qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
+{
+  BITSET_ITERATOR iter;
+  QO_TERM *termp;
+  QO_SEGMENT *segp;
+  PT_NODE *expr, *name;
+  UINTPTR spec_id;
+  bool func_index;
+  int t, i;
+
+  /* a key column NOT NULL by schema, or a term that rejects a NULL of a key column, as the sort skip asks */
+  if (qo_index_holds_all_rows (env, index_entry))
+    {
+      return true;
+    }
+
+  spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
+  func_index = (index_entry->constraints->func_index_info != NULL);
+
+  for (t = bitset_iterate (&index_entry->terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      termp = QO_ENV_TERM (env, t);
+      expr = QO_TERM_PT_EXPR (termp);
+      if (expr == NULL || QO_ON_COND_TERM (termp) || QO_IS_PATH_TERM (termp) || QO_IS_FAKE_TERM (termp))
+	{
+	  /* an ON condition of an outer join does not filter the preserved rows */
+	  continue;
+	}
+
+      if (!func_index)
+	{
+	  /* the index covers the columns of the node the term reads, so taking all of them as NULL takes the key as
+	   * all NULL: also an OR over two key columns rejects the row, which the check by column above gives up on */
+	  if (qo_expr_rejects_null (env->parser, expr, spec_id, NULL))
+	    {
+	      return true;
+	    }
+	  continue;
+	}
+
+      /* an indexed expression can be NULL while its argument is not: take only a key column as NULL */
+      for (i = 0; i < index_entry->nsegs; i++)
+	{
+	  if (index_entry->seg_idxs[i] == -1)
+	    {
+	      continue;
+	    }
+	  segp = QO_ENV_SEG (env, index_entry->seg_idxs[i]);
+	  name = QO_SEG_PT_NODE (segp);
+	  if (!QO_SEG_FUNC_INDEX (segp) && name != NULL && name->node_type == PT_NAME
+	      && qo_expr_rejects_null (env->parser, expr, spec_id, name))
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
 }
 
 /*
