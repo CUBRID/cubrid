@@ -7821,9 +7821,11 @@ la_remove_cut_lsa (const char *reason)
  *
  * Note: the applier reported done at the cut and the local server failed over from there. When the source comes
  *       back, its copied log receives what it wrote past the cut before it died: those transactions are not on
- *       the local server, which went on without them. Their records are skipped up to the record the source writes
- *       when it becomes active again; past that, it is a source again. The transactions unfinished at the cut
- *       never commit on the local server either.
+ *       the local server, which went on without them. Their records are skipped up to where the source stops
+ *       being the active it was: the record of its crash recovery when it restarts, or the record of its state
+ *       when it becomes standby or maintenance. An active server writes the record of its state every second
+ *       (log_check_ha_delay_info_execute), so a state of active does not end the skip. Past that, it is a source
+ *       again. The transactions unfinished at the cut never commit on the local server either.
  *       When the local server did not fail over after all (it is neither active nor to-be-active when the first
  *       record past the cut arrives), the cut is dropped and the records are applied.
  */
@@ -7864,18 +7866,29 @@ la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
 
       snprintf (buffer, sizeof (buffer),
 		"the source (%s@%s) came back with the log it wrote past %lld|%d after the local server failed over "
-		"from there. skip it up to where the source becomes active again", la_slave_db_name, la_peer_host,
-		LSA_AS_ARGS (&la_Info.cut_lsa));
+		"from there. skip it up to where the source restarts or becomes standby", la_slave_db_name,
+		la_peer_host, LSA_AS_ARGS (&la_Info.cut_lsa));
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
+
+  if (lrec->type == LOG_DUMMY_CRASH_RECOVERY)
+    {
+      snprintf (buffer, sizeof (buffer), "skipped up to %lld|%d where the source restarted",
+		LSA_AS_ARGS (&la_Info.final_lsa));
+      la_remove_cut_lsa (buffer);
+      return false;
     }
 
   if (lrec->type == LOG_DUMMY_HA_SERVER_STATE)
     {
       ha_server_state = la_get_ha_server_state (pg_ptr, &la_Info.final_lsa);
-      if (ha_server_state != NULL && ha_server_state->state == HA_SERVER_STATE_ACTIVE)
+      if (ha_server_state != NULL
+	  && (ha_server_state->state == HA_SERVER_STATE_STANDBY
+	      || ha_server_state->state == HA_SERVER_STATE_MAINTENANCE))
 	{
-	  snprintf (buffer, sizeof (buffer), "skipped up to %lld|%d where the source became active again",
-		    LSA_AS_ARGS (&la_Info.final_lsa));
+	  snprintf (buffer, sizeof (buffer), "skipped up to %lld|%d where the source became %s",
+		    LSA_AS_ARGS (&la_Info.final_lsa),
+		    css_ha_server_state_string ((HA_SERVER_STATE) ha_server_state->state));
 	  la_remove_cut_lsa (buffer);
 	  return false;
 	}
