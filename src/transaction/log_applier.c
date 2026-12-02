@@ -858,6 +858,7 @@ static void la_free_unretired_fragments (void);
 static void la_free_pending_fragment (const LA_TASK * task, void *arg);
 static int la_coordinator_commit_apply_info (bool final_store);
 static int la_apply_info_store (bool final_store, bool * stored);
+static void la_apply_info_delete_markers (const LOG_LSA * upto_lsa);
 static void la_apply_info_collect (LA_APPLY_INFO_VALUES * values);
 static void la_apply_info_publish (void);
 static void la_apply_info_thread_start (void);
@@ -1758,6 +1759,41 @@ la_coordinator_commit_apply_info (bool final_store)
 }
 
 /*
+ * la_apply_info_delete_markers() - delete one bounded batch of applied-transaction markers at or below a stored
+ *                                  position, in a transaction of its own
+ *   upto_lsa(in): committed_lsa of the apply info just stored and committed
+ *
+ * Note: runs inside the coordinator section of la_apply_info_store, after its commit. Delete at most one batch, then
+ *       commit to release its locks; the remaining markers are covered by the stored position and ignored on
+ *       restart. A failed delete or commit is aborted and leaves la_Marker_cleanup_pending set, so the next store
+ *       tries again; it never moves the stored position back.
+ */
+static void
+la_apply_info_delete_markers (const LOG_LSA * upto_lsa)
+{
+  int deleted;
+
+  deleted = la_delete_applied_tx_markers (upto_lsa);
+  if (deleted < 0)
+    {
+      (void) db_abort_transaction ();
+      la_Marker_cleanup_pending = true;
+      er_log_debug (ARG_FILE_LINE, "cannot delete applied-tx markers up to %lld|%d (error %d)\n",
+		    LSA_AS_ARGS (upto_lsa), deleted);
+      return;
+    }
+
+  if (db_commit_transaction () != NO_ERROR)
+    {
+      (void) db_abort_transaction ();
+      la_Marker_cleanup_pending = true;
+      return;
+    }
+
+  la_Marker_cleanup_pending = (deleted == LA_MAX_MARKER_DELETE_ROWS);
+}
+
+/*
  * la_apply_info_store() - store the latest published values in _db_ha_apply_info and commit
  *   return: NO_ERROR, or the commit error, or ER_NET_CANT_CONNECT_SERVER when the server is down
  *   final_store(in): store the statistics regardless of their interval
@@ -1767,9 +1803,15 @@ la_coordinator_commit_apply_info (bool final_store)
  *   Runs on the apply info thread, or on the coordinator (la_coordinator_commit_apply_info). The values are taken
  *   inside the transaction section, so a store never writes values older than the ones a store before it wrote.
  *   The apply position is stored every time. In the same transaction the statistics rows are stored at most once
- *   per LA_STAT_STORE_INTERVAL_MSECS, and one bounded delete of markers at or below committed_lsa runs at most once
- *   per LA_MARKER_DELETE_INTERVAL_MSECS, or every time while a previous delete left markers behind. The workers
- *   commit the replicated transactions themselves.
+ *   per LA_STAT_STORE_INTERVAL_MSECS. After that transaction commits, one bounded delete of markers at or below
+ *   committed_lsa runs in a transaction of its own, at most once per LA_MARKER_DELETE_INTERVAL_MSECS, or every time
+ *   while a previous delete left markers behind or failed. The workers commit the replicated transactions
+ *   themselves.
+ *   The delete runs apart from the position: the server can roll back the delete with its whole transaction (a
+ *   lock escalation with rollback_on_lock_escalation, ER_LK_UNILATERALLY_ABORTED), and a commit after it would
+ *   commit an empty transaction while stored_required_lsa moves on, so la_remove_archive_logs would remove copied
+ *   archives a restart still needs. A delete that fails only leaves the markers for the next store; the markers it
+ *   would delete are at or below a position already stored.
  *   A failed update is counted and reported but does not stop the applier unless the server is down, as
  *   in the serial applier. The positions stay at their last stored values until the next store succeeds; a
  *   restart reads that range again and skips the commits marked as applied.
@@ -1804,7 +1846,6 @@ la_apply_info_store (bool final_store, bool * stored)
   res = la_update_ha_last_applied_info (&values);
   if (res > 0)
     {
-      /* before the marker delete, which must be the last statement before the commit (see below) */
       if (do_stat_store)
 	{
 	  res = la_stat_store (&values.applier, la_update_query_execute_with_values);
@@ -1816,34 +1857,20 @@ la_apply_info_store (bool final_store, bool * stored)
 	}
       if (res == NO_ERROR)
 	{
-	  /* Delete at most one batch per transaction, then commit to release its locks. Remaining markers are
-	   * already covered by the stored position and are ignored on restart. Do not drain them in a loop here. */
-	  int deleted = 0;
-
-	  if (do_marker_delete)
-	    {
-	      deleted = la_delete_applied_tx_markers (&values.committed_lsa);
-	      last_marker_delete_ns = now_ns;
-	      la_Marker_cleanup_pending = (deleted < 0 || deleted == LA_MAX_MARKER_DELETE_ROWS);
-	    }
-	  if (deleted < 0)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "cannot delete applied-tx markers up to %lld|%d\n",
-			    LSA_AS_ARGS (&values.committed_lsa));
-	    }
-
 	  res = db_commit_transaction ();
-	  if (res != NO_ERROR)
-	    {
-	      la_Marker_cleanup_pending = true;
-	    }
-	  else
+	  if (res == NO_ERROR)
 	    {
 	      /* a restart now starts from here; la_remove_archive_logs keeps the archives from it on */
 	      pthread_mutex_lock (&la_Apply_info_mutex);
 	      LSA_COPY (&la_Info.stored_required_lsa, &values.required_lsa);
 	      pthread_mutex_unlock (&la_Apply_info_mutex);
 	      *stored = true;
+
+	      if (do_marker_delete)
+		{
+		  la_apply_info_delete_markers (&values.committed_lsa);
+		  last_marker_delete_ns = now_ns;
+		}
 	    }
 
 	  la_coordinator_tran_end (save_wait_msecs);
