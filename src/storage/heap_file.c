@@ -716,6 +716,9 @@ static PAGE_PTR heap_scan_pb_latch_and_fetch_debug (THREAD_ENTRY * thread_p, con
 #endif /* !NDEBUG */
 
 static int heap_classrepr_initialize_cache (void);
+static int heap_max_slotted_reclength_for_page_size (PGLENGTH db_page_size);
+static int heap_nonheader_page_capacity_for_page_size (PGLENGTH db_page_size);
+static int heap_oos_auto_inline_target_size_for_page_size (PGLENGTH db_page_size);
 static int heap_classrepr_finalize_cache (void);
 static int heap_classrepr_decache_guessed_last (const OID * class_oid);
 #ifdef SERVER_MODE
@@ -4568,6 +4571,19 @@ heap_vpid_prev (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr, VPID
 }
 
 /*
+ * heap_max_slotted_reclength_for_page_size () - Find the largest record a heap page of the given size holds
+ *   return: the largest record length that is not stored in overflow
+ *   db_page_size(in): database (user) page size
+ */
+static int
+heap_max_slotted_reclength_for_page_size (PGLENGTH db_page_size)
+{
+  return DB_ALIGN_BELOW (spage_max_record_size_for_page_size (db_page_size)
+			 - DB_ALIGN (sizeof (HEAP_CHAIN), HEAP_MAX_ALIGN) - 8 * SPAGE_SLOT_SIZE /* margin */ ,
+			 HEAP_MAX_ALIGN);
+}
+
+/*
  * heap_manager_initialize () -
  *   return: NO_ERROR
  *
@@ -4580,9 +4596,7 @@ heap_manager_initialize (void)
 {
   int ret;
 
-  heap_Maxslotted_reclength =
-    DB_ALIGN_BELOW (spage_max_record_size () - DB_ALIGN (sizeof (HEAP_CHAIN), HEAP_MAX_ALIGN) -
-		    8 * SPAGE_SLOT_SIZE /* margin */ , HEAP_MAX_ALIGN);
+  heap_Maxslotted_reclength = heap_max_slotted_reclength_for_page_size (DB_PAGESIZE);
   heap_Slotted_overhead = SPAGE_SLOT_SIZE;
 
   /* Initialize the class representation cache */
@@ -14868,7 +14882,17 @@ heap_attrinfo_get_record_header_size (HEAP_CACHE_ATTRINFO * attr_info, int paylo
 int
 heap_oos_auto_inline_target_size (void)
 {
-  const int page_capacity = heap_nonheader_page_capacity ();
+  return heap_oos_auto_inline_target_size_for_page_size (DB_PAGESIZE);
+}
+
+/*
+ * heap_oos_auto_inline_target_size_for_page_size () - Return the automatic target for a heap page of the given size
+ *   db_page_size(in): database (user) page size
+ */
+static int
+heap_oos_auto_inline_target_size_for_page_size (PGLENGTH db_page_size)
+{
+  const int page_capacity = heap_nonheader_page_capacity_for_page_size (db_page_size);
   int target_size;
   int packed_size;
   int next_packed_size;
@@ -14889,15 +14913,31 @@ heap_oos_auto_inline_target_size (void)
  *   return: NO_ERROR or ER_PRM_BAD_VALUE
  *
  * An explicit threshold may only raise the automatic target, up to the largest record a heap page holds.
- * Call it after heap_manager_initialize, once the database page size is known.
+ * Call it once the database page size is known.
  */
 int
 heap_oos_check_trigger_threshold (void)
 {
+  return heap_oos_check_trigger_threshold_for_page_size (IO_PAGESIZE);
+}
+
+/*
+ * heap_oos_check_trigger_threshold_for_page_size () - Reject an oos_trigger_threshold outside the range for a
+ *                                                     database of the given IO page size
+ *   return: NO_ERROR or ER_PRM_BAD_VALUE
+ *   io_page_size(in): IO page size of the database, as given to db_set_page_size
+ *
+ * It does not depend on the page size of the system, so createdb can check the page size of the new database before
+ * it removes the database it replaces.
+ */
+int
+heap_oos_check_trigger_threshold_for_page_size (PGLENGTH io_page_size)
+{
+  const PGLENGTH db_page_size = db_user_page_size_for_io_page_size (io_page_size);
   const UINT64 oos_trigger_threshold = prm_get_bigint_value (PRM_ID_OOS_TRIGGER_THRESHOLD);
   if (oos_trigger_threshold != 0
-      && (oos_trigger_threshold < (UINT64) heap_oos_auto_inline_target_size ()
-	  || oos_trigger_threshold > (UINT64) heap_Maxslotted_reclength))
+      && (oos_trigger_threshold < (UINT64) heap_oos_auto_inline_target_size_for_page_size (db_page_size)
+	  || oos_trigger_threshold > (UINT64) heap_max_slotted_reclength_for_page_size (db_page_size)))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm_get_name (PRM_ID_OOS_TRIGGER_THRESHOLD));
       return ER_PRM_BAD_VALUE;
@@ -34930,7 +34970,13 @@ error:
 int
 heap_nonheader_page_capacity ()
 {
-  return spage_max_record_size () - sizeof (HEAP_CHAIN);
+  return heap_nonheader_page_capacity_for_page_size (DB_PAGESIZE);
+}
+
+static int
+heap_nonheader_page_capacity_for_page_size (PGLENGTH db_page_size)
+{
+  return spage_max_record_size_for_page_size (db_page_size) - sizeof (HEAP_CHAIN);
 }
 
 // *INDENT-OFF*
