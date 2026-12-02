@@ -1373,7 +1373,6 @@ int
 classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_info)
 {
   DB_VALUE prop_val, pk_val, fk_container_val, fk_val;
-  DB_VALUE status, index_type, options, comment;
   DB_SEQ *pk_property, *pk_seq, *fk_container, *fk_seq;
   int size;
   int fk_container_pos;
@@ -1384,10 +1383,6 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
   PRIM_SET_NULL (&pk_val);
   PRIM_SET_NULL (&fk_container_val);
   PRIM_SET_NULL (&fk_val);
-  PRIM_SET_NULL (&status);
-  PRIM_SET_NULL (&index_type);
-  PRIM_SET_NULL (&options);
-  PRIM_SET_NULL (&comment);
 
   if (classobj_get_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) <= 0)
     {
@@ -1456,58 +1451,8 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
     }
   else
     {
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_STATUS_INDEX), &status);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_INDEX_TYPE_INDEX), &index_type);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_OPTIONS_INDEX), &options);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_COMMENT_INDEX), &comment);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err =
-	set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_OPTIONAL_INFO_INDEX),
-			 &fk_container_val);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_STATUS_INDEX), &status);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err =
-	set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_INDEX_TYPE_INDEX), &index_type);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_OPTIONS_INDEX), &options);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_COMMENT_INDEX), &comment);
+      err = set_insert_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_STATUS_INDEX),
+				&fk_container_val);
       if (err != NO_ERROR)
 	{
 	  goto end;
@@ -1532,10 +1477,6 @@ end:
   pr_clear_value (&pk_val);
   pr_clear_value (&fk_container_val);
   pr_clear_value (&fk_val);
-  pr_clear_value (&status);
-  pr_clear_value (&index_type);
-  pr_clear_value (&options);
-  pr_clear_value (&comment);
 
   return err;
 }
