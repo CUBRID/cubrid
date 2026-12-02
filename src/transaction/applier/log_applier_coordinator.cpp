@@ -571,7 +571,7 @@ la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int
   /* record the owner on the ring, so a later unit waiting for this one can follow it to the same worker; before
    * the in-flight list takes the task, so a failure leaves the task with the caller */
   assert (worker >= 0 && worker < la_Coordinator_config.worker_count);
-  error = la_gate_set_owner (&task.commit_lsa, worker);
+  error = la_gate_set_owner (&task.commit_lsa, worker, task.is_heavy);
   if (error != NO_ERROR)
     {
       return error;
@@ -729,7 +729,7 @@ la_coordinator_route (const LA_TASK *task, int *worker)
 	{
 	  la_Coordinator_pending_waits_dispatch = true;
 	}
-      if (wait_reason & 2)
+      if (wait_reason & (2 | 4))
 	{
 	  la_Coordinator_pending_waits_completion = true;
 	  la_Coordinator_pending_commit_workers |= la_gate_get_wait_owners ();

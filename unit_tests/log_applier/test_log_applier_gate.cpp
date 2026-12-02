@@ -102,7 +102,7 @@ TEST_CASE ("gate without routing keeps the ring, the frontier and the completion
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
   REQUIRE (la_gate_order_get_count () == 3);
-  REQUIRE (la_gate_set_owner (&l20, 0) == NO_ERROR);
+  REQUIRE (la_gate_set_owner (&l20, 0, false) == NO_ERROR);
 
   /* a later result first: the frontier still waits for the earlier one */
   completions = la_gate_get_completion_version ();
@@ -123,7 +123,7 @@ TEST_CASE ("gate without routing keeps the ring, the frontier and the completion
   REQUIRE (la_gate_init (8, true) == NO_ERROR);
   la_gate_set_initial_frontier (&l10);
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
-  REQUIRE (la_gate_set_owner (&l20, 0) == NO_ERROR);
+  REQUIRE (la_gate_set_owner (&l20, 0, false) == NO_ERROR);
 }
 
 TEST_CASE ("gate does not pass a dependency that finished above the frontier", "[log_applier_gate]")
@@ -296,9 +296,9 @@ TEST_CASE ("gate routes a unit to any worker once every unit through its depende
 
   /* a unit past the dependency is still running; it does not hold back a dependency below it */
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
-  la_gate_set_owner (&l20, 0);
+  la_gate_set_owner (&l20, 0, false);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
-  la_gate_set_owner (&l30, 1);
+  la_gate_set_owner (&l30, 1, false);
   la_gate_mark_completed (&l20);
   la_gate_advance_frontier ();
   REQUIRE (la_gate_route (&l20, &worker, &wait_reason) == LA_GATE_ROUTE_ANY);
@@ -319,8 +319,8 @@ TEST_CASE ("gate routes a unit to the one worker that holds every unfinished uni
   REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
 
   dispatch_version = la_gate_get_dispatch_version ();
-  la_gate_set_owner (&l20, 2);
-  la_gate_set_owner (&l30, 2);
+  la_gate_set_owner (&l20, 2, false);
+  la_gate_set_owner (&l30, 2, false);
   REQUIRE (la_gate_get_dispatch_version () != dispatch_version);
 
   /* the unit at 40 is the one being routed; only the units through 30 count */
@@ -336,6 +336,86 @@ TEST_CASE ("gate routes a unit to the one worker that holds every unfinished uni
   REQUIRE (worker == 2);
 }
 
+TEST_CASE ("gate does not send a unit behind a heavy unit it does not depend on", "[log_applier_gate]")
+{
+  LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30), l40 = test_lsa (40);
+  int worker, wait_reason;
+
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
+
+  /* worker 1 holds the predecessor at 20 and, after it, a heavy unit at 30 the routed unit does not depend on */
+  la_gate_set_owner (&l20, 1, false);
+  la_gate_set_owner (&l30, 1, true);
+  REQUIRE (la_gate_route (&l20, &worker, &wait_reason) == LA_GATE_ROUTE_WAIT);
+  REQUIRE (wait_reason == 4);
+  REQUIRE (la_gate_get_wait_owners () == (1ULL << 1));
+
+  /* a small unit after the predecessor does not count: a chain keeps following its owner */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_set_owner (&l20, 1, false);
+  la_gate_set_owner (&l30, 1, false);
+  REQUIRE (la_gate_route (&l20, &worker, &wait_reason) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 1);
+
+  /* once the heavy unit is applied it no longer stands in the way */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_set_owner (&l20, 1, false);
+  la_gate_set_owner (&l30, 1, true);
+  la_gate_mark_completed (&l30);
+  REQUIRE (la_gate_route (&l20, &worker, &wait_reason) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 1);
+
+  /* a predecessor given to the worker after the heavy unit is applied after it anyway: follow */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_set_owner (&l30, 1, true);
+  la_gate_set_owner (&l20, 1, false);
+  REQUIRE (la_gate_route (&l20, &worker, &wait_reason) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 1);
+}
+
+TEST_CASE ("gate compares with the heavy unit given last and with the predecessor at or before the dependency",
+	   "[log_applier_gate]")
+{
+  LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l25 = test_lsa (25), l30 = test_lsa (30), l40 = test_lsa (40);
+  int worker, wait_reason;
+
+  /* worker 1 is given the heavy unit at 40, then the predecessor at 20, then the heavy unit at 30 (released late from
+   * the pending list): the unit given last, at 30, is behind the predecessor, so following worker 1 waits for it */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
+  la_gate_set_owner (&l40, 1, true);
+  la_gate_set_owner (&l20, 1, false);
+  la_gate_set_owner (&l30, 1, true);
+  REQUIRE (la_gate_route (&l20, &worker, &wait_reason) == LA_GATE_ROUTE_WAIT);
+  REQUIRE (wait_reason == 4);
+
+  /* a dependency between two ring positions: the predecessor is the unit just before it, given after the heavy unit */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_set_owner (&l30, 1, true);
+  la_gate_set_owner (&l20, 1, false);
+  REQUIRE (la_gate_route (&l25, &worker, &wait_reason) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 1);
+}
+
 TEST_CASE ("gate holds a unit whose unfinished predecessors are on several workers or not dispatched yet",
 	   "[log_applier_gate]")
 {
@@ -348,8 +428,8 @@ TEST_CASE ("gate holds a unit whose unfinished predecessors are on several worke
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
-  la_gate_set_owner (&l20, 0);
-  la_gate_set_owner (&l30, 1);
+  la_gate_set_owner (&l20, 0, false);
+  la_gate_set_owner (&l30, 1, false);
 
   REQUIRE (la_gate_route (&l30, &worker, &wait_reason) == LA_GATE_ROUTE_WAIT);
   REQUIRE (worker == -1);
@@ -387,17 +467,17 @@ TEST_CASE ("gate follows a unit to its new worker and forgets the old one", "[lo
   REQUIRE (la_gate_route (&l20, &worker, &reason) == LA_GATE_ROUTE_WAIT);
   REQUIRE (reason == 1);
 
-  REQUIRE (la_gate_set_owner (&l20, 0) == NO_ERROR);
+  REQUIRE (la_gate_set_owner (&l20, 0, false) == NO_ERROR);
   REQUIRE (la_gate_route (&l20, &worker, &reason) == LA_GATE_ROUTE_WORKER);
   REQUIRE (worker == 0);
 
   /* given to worker 1 instead: worker 0's stale copy must not make the route look split */
-  REQUIRE (la_gate_set_owner (&l20, 1) == NO_ERROR);
+  REQUIRE (la_gate_set_owner (&l20, 1, false) == NO_ERROR);
   REQUIRE (la_gate_route (&l20, &worker, &reason) == LA_GATE_ROUTE_WORKER);
   REQUIRE (worker == 1);
 
   /* l30 on worker 0: a dependency on l30 sees units on two workers */
-  REQUIRE (la_gate_set_owner (&l30, 0) == NO_ERROR);
+  REQUIRE (la_gate_set_owner (&l30, 0, false) == NO_ERROR);
   REQUIRE (la_gate_route (&l30, &worker, &reason) == LA_GATE_ROUTE_WAIT);
   REQUIRE (reason == 2);
 
@@ -423,8 +503,8 @@ TEST_CASE ("gate routes again by the current owners after a unit completes out o
   REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
   REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
-  la_gate_set_owner (&l20, 0);
-  la_gate_set_owner (&l30, 1);
+  la_gate_set_owner (&l20, 0, false);
+  la_gate_set_owner (&l30, 1, false);
 
   /* asked twice with nothing changed in between: the same answer */
   REQUIRE (la_gate_route (&l30, &worker, &wait_reason) == LA_GATE_ROUTE_WAIT);
@@ -440,7 +520,7 @@ TEST_CASE ("gate routes again by the current owners after a unit completes out o
   /* a new unit entering the ring is undispatched: a dependency on it waits */
   REQUIRE (la_gate_route (&l40, &worker, &wait_reason) == LA_GATE_ROUTE_WAIT);
   REQUIRE (wait_reason == 1);
-  la_gate_set_owner (&l40, 0);
+  la_gate_set_owner (&l40, 0, false);
   REQUIRE (la_gate_route (&l40, &worker, &wait_reason) == LA_GATE_ROUTE_WORKER);
   REQUIRE (worker == 0);
 }

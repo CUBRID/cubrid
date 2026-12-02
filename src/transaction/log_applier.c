@@ -10460,6 +10460,7 @@ la_coordinator_process_sysop_end (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG
 	  task.apply = fragment;
 	  LSA_COPY (&task.hold_lsa, &fragment->start_lsa);
 	  task.has_items = true;
+	  task.is_heavy = (fragment->is_long_trans || fragment->num_items >= LA_GATE_HEAVY_ITEMS);
 	  /* a statement takes la_sql_compile_mutex, so the worker must not apply it holding other tasks' locks */
 	  task.has_statement = fragment->has_statement;
 	  if (labeled)
@@ -10645,6 +10646,9 @@ la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PA
       LSA_SET_NULL (&task.hold_lsa);
     }
   task.has_items = (task.apply != NULL && task.apply->head != NULL);
+  /* a long transaction drops its items past LA_MAX_REPL_ITEMS and counts only the ones it keeps */
+  task.is_heavy = (task.apply != NULL
+		   && (task.apply->is_long_trans || task.apply->num_items >= LA_GATE_HEAVY_ITEMS));
   task.has_statement = (task.apply != NULL && task.apply->has_statement);
   has_label = la_coordinator_set_commit_dependency (&task);
   if (task.has_items)

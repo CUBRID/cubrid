@@ -50,6 +50,8 @@ struct la_task
   LOG_LSA hold_lsa;		/* apply->start_lsa when the task was made, NULL without a slot: the oldest log
 				 * position the task may still read, kept by the pending list for required_lsa */
   bool has_items;		/* false for a commit without replicated items; the worker does not trace it */
+  bool is_heavy;		/* the unit takes long to apply: a long transaction (more items than the applier keeps
+				 * in memory) or one with LA_GATE_HEAVY_ITEMS items or more (la_gate_set_owner) */
   bool has_statement;		/* the transaction has a statement item (DDL); the worker applies the task in a slave
 				 * transaction of its own, because the statement takes la_sql_compile_mutex and the
 				 * worker must not hold a lock from other tasks then */

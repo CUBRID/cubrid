@@ -62,7 +62,11 @@ typedef enum
   LA_GATE_ROUTE_WAIT		/* not now: the unfinished units before it span workers or one is not dispatched */
 } LA_GATE_ROUTE;
 
-extern int la_gate_set_owner (const LOG_LSA *commit_lsa, int worker);
+/* a unit with at least this many items, or a long transaction, is heavy: la_gate_route does not send a unit that
+ * does not depend on it to the worker behind it */
+#define LA_GATE_HEAVY_ITEMS 1024
+
+extern int la_gate_set_owner (const LOG_LSA *commit_lsa, int worker, bool heavy);
 /* changes whenever a unit completes or the frontier advances */
 extern UINT64 la_gate_get_completion_version (void);
 /* changes whenever a unit is dispatched to a worker */

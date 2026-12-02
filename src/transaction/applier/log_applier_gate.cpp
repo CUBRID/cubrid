@@ -31,6 +31,7 @@
 #include "log_applier_gate.hpp"
 #include "log_applier_debug.hpp"	/* LA_DEBUG_LOG */
 #include "error_manager.h"
+#include "heartbeat.h"		/* HB_MAX_APPLY_WORKER_COUNT */
 #include "memory_alloc.h"	/* free_and_init */
 #include "system_parameter.h"	/* PRM_ID_ER_LOG_DEBUG, read by LA_DEBUG_LOG */
 #include "porting.h"
@@ -54,6 +55,8 @@ struct la_gate_order
   LOG_LSA commit_lsa;
   bool completed;
   int owner;			/* the worker the unit was dispatched to; LA_GATE_UNDISPATCHED until dispatched */
+  UINT64 dispatch_no;		/* order in which the units were given to their workers (la_gate_set_owner); a worker
+				 * applies its queue in this order */
 };
 
 /* Gap-free completion frontier: the last COMMIT or independent SYSOP_END through which every apply unit
@@ -104,6 +107,16 @@ static std::vector<std::int64_t> la_Gate_earliest_of_worker;
 
 /* bit w set when worker w held an unfinished predecessor of the unit the last la_gate_route call told to wait */
 static UINT64 la_Gate_wait_owners = 0;
+
+/* Per worker, the position of the heavy unit (LA_TASK.is_heavy) it was given last, or -1, and the dispatch count
+ * so far. A worker applies its queue in the order it was given, so a unit routed to it after a heavy unit waits for
+ * that unit even when it does not depend on it (la_gate_route). The heavy unit given last is the one to look at:
+ * while it is unfinished it is still queued or being applied, and once it is finished so is every heavy unit given
+ * to that worker before it. A fixed array, as a worker index is below the most workers the applier starts. */
+#define LA_GATE_MAX_WORKERS HB_MAX_APPLY_WORKER_COUNT
+static_assert (LA_GATE_MAX_WORKERS <= 64, "la_Gate_wait_owners keeps one bit per worker");
+static std::int64_t la_Gate_heavy_of_worker[LA_GATE_MAX_WORKERS];
+static UINT64 la_Gate_dispatch_no = 0;
 
 static LA_GATE_ORDER *la_gate_order_at (int pos);
 static LA_GATE_ORDER *la_gate_order_find (const LOG_LSA *commit_lsa);
@@ -268,6 +281,11 @@ la_gate_init (int commit_order_capacity, bool routing)
   LSA_SET_NULL (&la_Gate_frontier);
   la_Gate_undispatched.clear ();
   la_Gate_unfinished.clear ();
+  for (int w = 0; w < LA_GATE_MAX_WORKERS; w++)
+    {
+      la_Gate_heavy_of_worker[w] = -1;
+    }
+  la_Gate_dispatch_no = 0;
   la_Gate_routing = routing;
   la_Gate_state_version++;
 
@@ -414,6 +432,7 @@ la_gate_order_push (const LOG_LSA *commit_lsa)
   LSA_COPY (&entry->commit_lsa, commit_lsa);
   entry->completed = false;
   entry->owner = LA_GATE_UNDISPATCHED;
+  entry->dispatch_no = 0;
   la_Gate_order_count++;
   if (!la_Gate_routing)
     {
@@ -611,10 +630,45 @@ la_gate_order_find (const LOG_LSA *commit_lsa)
 }
 
 /*
+ * la_gate_order_find_at_or_before() - the latest apply unit on the commit-order ring at or before a position
+ *   return: the ring entry, or NULL when every unit on the ring is past it
+ *   lsa(in): the position
+ *
+ * Note: a dependency may lie between two ring positions (a REF slot or a history floor); the unit just before it is
+ *       then the latest predecessor on the ring.
+ */
+static LA_GATE_ORDER *
+la_gate_order_find_at_or_before (const LOG_LSA *lsa)
+{
+  int low = 0;
+  int high = la_Gate_order_count - 1;
+  LA_GATE_ORDER *found = NULL;
+
+  while (low <= high)
+    {
+      int mid = low + (high - low) / 2;
+      LA_GATE_ORDER *entry = la_gate_order_at (mid);
+
+      if (LSA_LE (&entry->commit_lsa, lsa))
+	{
+	  found = entry;
+	  low = mid + 1;
+	}
+      else
+	{
+	  high = mid - 1;
+	}
+    }
+
+  return found;
+}
+
+/*
  * la_gate_set_owner() - record the worker an apply unit on the commit-order ring was dispatched to
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when the worker's position set cannot grow
  *   commit_lsa(in): COMMIT or independent SYSOP_END position of the unit
  *   worker(in): index of the worker
+ *   heavy(in): the unit is a long transaction or has LA_GATE_HEAVY_ITEMS items or more (la_gate_route)
  *
  * Note: called by the coordinator only, like every other ring update. The position is added to the new owner
  *       before it is removed from the old one, so a failed allocation leaves the gate as it was.
@@ -622,7 +676,7 @@ la_gate_order_find (const LOG_LSA *commit_lsa)
  *       no later unit follows this one to its worker.
  */
 int
-la_gate_set_owner (const LOG_LSA *commit_lsa, int worker)
+la_gate_set_owner (const LOG_LSA *commit_lsa, int worker, bool heavy)
 {
   LA_GATE_ORDER *entry;
 
@@ -653,6 +707,11 @@ la_gate_set_owner (const LOG_LSA *commit_lsa, int worker)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (std::int64_t));
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
+      if (heavy && worker < LA_GATE_MAX_WORKERS)
+	{
+	  la_Gate_heavy_of_worker[worker] = pos;
+	}
+      entry->dispatch_no = ++la_Gate_dispatch_no;
       /* the copy in the old owner's heap is dropped when it reaches the top (la_gate_earliest_unfinished) */
       la_Gate_dispatch_version++;
       la_Gate_state_version++;
@@ -675,6 +734,51 @@ la_gate_get_dispatch_version (void)
 }
 
 /*
+ * la_gate_owner_holds_heavy() - whether a unit depending on dependency_lsa, routed to owner, would queue behind a heavy
+ *                               unit it does not depend on
+ *   return: true when owner still holds an unfinished heavy unit past the dependency that it was given after the
+ *           latest predecessor (the unit at or before dependency_lsa)
+ *   owner(in): the only worker that holds unfinished units through the dependency
+ *   dependency_lsa(in), dependency_pos(in): the dependency
+ *
+ * Note: a predecessor given to the owner after the heavy unit is applied after it anyway, so following costs
+ *       nothing. When the latest predecessor is on another worker or already applied, the order on the owner is not
+ *       known, and the unit waits.
+ */
+static bool
+la_gate_owner_holds_heavy (int owner, const LOG_LSA *dependency_lsa, std::int64_t dependency_pos)
+{
+  LOG_LSA heavy_lsa;
+  LA_GATE_ORDER *heavy;
+  LA_GATE_ORDER *predecessor;
+
+  if (owner >= LA_GATE_MAX_WORKERS || la_Gate_heavy_of_worker[owner] <= dependency_pos)
+    {
+      return false;
+    }
+
+  la_gate_int_to_lsa (la_Gate_heavy_of_worker[owner], &heavy_lsa);
+  heavy = la_gate_order_find (&heavy_lsa);
+  if (heavy == NULL || heavy->completed || heavy->owner != owner)
+    {
+      /* applied, or given back to another worker: nothing heavy stands in the way any more */
+      la_Gate_heavy_of_worker[owner] = -1;
+      return false;
+    }
+
+  /* the latest unit at or before the dependency; when it is on the owner and was given after the heavy unit, the
+   * routed unit would come after the heavy unit anyway */
+  predecessor = la_gate_order_find_at_or_before (dependency_lsa);
+  if (predecessor != NULL && !predecessor->completed && predecessor->owner == owner
+      && predecessor->dispatch_no > heavy->dispatch_no)
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * la_gate_route() - decide where an apply unit may run now
  *   return: LA_GATE_ROUTE_ANY when every unit through dependency_lsa is applied (any worker may run it),
  *           LA_GATE_ROUTE_WORKER when the unfinished units through dependency_lsa were all dispatched to one
@@ -683,7 +787,8 @@ la_gate_get_dispatch_version (void)
  *   dependency_lsa(in): dependency of the unit
  *   worker(out): the worker for LA_GATE_ROUTE_WORKER
  *   wait_reason(out): for LA_GATE_ROUTE_WAIT, 1 when an unfinished unit through dependency_lsa is not dispatched
- *                     yet, 2 when such units are on several workers, 3 for both
+ *                     yet, 2 when such units are on several workers, 3 for both, 4 when they are all on one worker
+ *                     that holds a heavy unit the unit does not depend on
  *
  * Note: the gate passes a unit only when the gap-free frontier reaches its dependency, as
  *       la_gate_is_satisfied does; a unit routed to the worker that holds every unfinished predecessor needs no
@@ -745,6 +850,18 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
 
   if (owner >= 0 && !mixed && !undispatched)
     {
+      /* Following the owner would apply this unit after a heavy unit it does not depend on. When many units depend
+       * on one commit (as after the writeset history on the master is cleared), they would all follow its worker
+       * and queue behind that heavy unit while the other workers stay idle. Wait for the predecessors instead; the
+       * owner is asked to commit, and then any worker may take the unit. A small unit does not count, so a chain of
+       * small transactions keeps following its owner without a commit per link. */
+      if (la_gate_owner_holds_heavy (owner, dependency_lsa, dependency_pos))
+	{
+	  *wait_reason = 4;
+	  la_Gate_wait_owners = (owner < LA_GATE_MAX_WORKERS) ? (1ULL << owner) : 0;
+	  return LA_GATE_ROUTE_WAIT;
+	}
+
       *worker = owner;
       return LA_GATE_ROUTE_WORKER;
     }
@@ -754,9 +871,10 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
 
   /* the workers holding an unfinished predecessor, for a commit request to them alone (la_gate_get_wait_owners) */
   la_Gate_wait_owners = 0;
-  for (int w = 0; w < (int) la_Gate_earliest_of_worker.size () && w < 64; w++)
+  for (int w = 0; w < (int) la_Gate_unfinished.size () && w < LA_GATE_MAX_WORKERS; w++)
     {
-      if (la_Gate_earliest_of_worker[w] <= dependency_pos)
+      /* a worker past the earliest positions read (they could not grow, la_gate_read_earliest) may hold one */
+      if (w >= (int) la_Gate_earliest_of_worker.size () || la_Gate_earliest_of_worker[w] <= dependency_pos)
 	{
 	  la_Gate_wait_owners |= (1ULL << w);
 	}
