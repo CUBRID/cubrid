@@ -394,7 +394,7 @@ test_mvcc_get_snapshot (void *param)
 
   UINT64 local_ns = 0, local_overlaps = 0, local_early = 0, local_stale = 0, local_order = 0, local_vacuum = 0;
   MVCC_SNAPSHOT *snapshot;
-  MVCCID done_before[TEST_ORDER_WRITERS], oldest_visible;
+  MVCCID done_before[TEST_ORDER_WRITERS], started_before[TEST_ORDER_WRITERS], oldest_visible;
   MVCCID started;
   int published[TEST_ORDER_WRITERS], published_after, k, w;
   bool overlapped;
@@ -408,6 +408,7 @@ test_mvcc_get_snapshot (void *param)
 	{
 	  done_before[w] = order_last_completed[w].load (std::memory_order_acquire);
 	  published[w] = order_pairs_published[w].load (std::memory_order_acquire);
+	  started_before[w] = order_commit_started[w].load (std::memory_order_acquire);
 	}
 
       t0 = test_now_ns ();
@@ -436,7 +437,9 @@ test_mvcc_get_snapshot (void *param)
 	    }
 	  /* read after the snapshot: if the writer is still on the first commit of its last pair, the second commit had
 	   * not started while the snapshot was built (a completion published to the snapshot happens after the writer
-	   * stored the second id here), so the second id must not be visible */
+	   * stored the second id here), so the second id must not be visible.  The snapshot overlapped the pair only
+	   * if the writer had already stored the first id before the snapshot started, too: then the whole snapshot was
+	   * built between the start of the first commit and the start of the second one */
 	  overlapped = false;
 	  for (w = 0; w < TEST_ORDER_WRITERS; w++)
 	    {
@@ -444,11 +447,14 @@ test_mvcc_get_snapshot (void *param)
 	      published_after = order_pairs_published[w].load (std::memory_order_acquire);
 	      if (published_after > 0 && started == order_pairs[w][published_after - 1].first_completed)
 		{
-		  overlapped = true;
 		  if (test_is_committed_in_snapshot (thread_p, order_pairs[w][published_after - 1].second_completed,
 						     snapshot))
 		    {
 		      local_early++;
+		    }
+		  if (published[w] == published_after && started_before[w] == started)
+		    {
+		      overlapped = true;
 		    }
 		}
 	    }
