@@ -23781,14 +23781,17 @@ pt_plan_query_summary (PARSER_CONTEXT * parser, PT_NODE * select_node)
 static double
 pt_plan_filtered_rows (PARSER_CONTEXT * parser, PT_NODE * select_node, PT_NODE * spec)
 {
-  PT_NODE *query, *cnf, *where = NULL;
+  PT_NODE *query, *cnf, *save_next, *where = NULL;
   double rows = -1.0;
   bool has_subquery;
 
   for (cnf = select_node->info.query.q.select.where; cnf != NULL; cnf = cnf->next)
     {
+      save_next = cnf->next;
+      cnf->next = NULL;
       has_subquery = false;
       (void) parser_walk_tree (parser, cnf, pt_check_subquery_pre, NULL, pt_check_subquery_post, &has_subquery);
+      cnf->next = save_next;
       if (!has_subquery)
 	{
 	  where = parser_append_node (parser_copy_tree (parser, cnf), where);
