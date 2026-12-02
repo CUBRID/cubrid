@@ -97,6 +97,7 @@
 #define LA_STATUS_IDLE                          0
 
 #define LA_LOCK_SUFFIX                          "_lgla__lock"
+#define LA_CUT_SUFFIX                           "_lgla__cut"
 
 #define LA_QUERY_BUF_SIZE                       2048
 
@@ -345,6 +346,9 @@ struct la_info
   bool is_failing_over;		/* the local server is to-be-active: heartbeat fails over to it */
   bool last_is_failing_over;
   time_t failing_over_asked_time;	/* when the local server was last asked for is_failing_over */
+  LOG_LSA cut_lsa;		/* where the applier reported done on the received log of a dead source */
+  bool is_skipping_tail;	/* skipping the records the dead source wrote past cut_lsa */
+  char cut_path[PATH_MAX];	/* the file that keeps cut_lsa over applier restarts */
 
   /* _db_ha_apply_info */
   LOG_LSA append_lsa;		/* append lsa of active log header */
@@ -601,6 +605,10 @@ static bool la_is_done_state (int ha_server_state);
 static bool la_record_end_is_stale (const LOG_HEADER * iter_log_hdr);
 static bool la_is_received_log_end (const LOG_HEADER * iter_log_hdr);
 static int la_change_state (void);
+static void la_write_cut_lsa (const LOG_LSA * cut_lsa);
+static void la_read_cut_lsa (void);
+static void la_remove_cut_lsa (const char *reason);
+static bool la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr);
 static int la_log_commit (bool update_commit_time);
 static unsigned long la_get_mem_size (void);
 static int la_check_mem_size (void);
@@ -7721,6 +7729,161 @@ la_is_received_log_end (const LOG_HEADER * iter_log_hdr)
     && iter_log_hdr->ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED && la_Info.is_failing_over;
 }
 
+/*
+ * la_write_cut_lsa() - keep where the applier reported done on the received log of a dead source
+ *   cut_lsa(in): the record end the applier reached in the received pages
+ *
+ * Note: the file outlives the applier: heartbeat restarts it, and it reads the copied log again from the required
+ *       LSA, which is before the cut. It names the copied log by its creation time, as the source can be rebuilt.
+ */
+static void
+la_write_cut_lsa (const LOG_LSA * cut_lsa)
+{
+  FILE *fp;
+  char buffer[LINE_MAX];
+
+  LSA_COPY (&la_Info.cut_lsa, cut_lsa);
+  la_Info.is_skipping_tail = false;
+
+  fp = fopen (la_Info.cut_path, "w");
+  if (fp == NULL
+      || fprintf (fp, "%lld %lld %d\n", (long long int) la_Info.act_log.log_hdr->db_creation,
+		  LSA_AS_ARGS (cut_lsa)) < 0 || fflush (fp) != 0 || fsync (fileno (fp)) != 0)
+    {
+      snprintf (buffer, sizeof (buffer), "failed to keep the cut %lld|%d of the copied log in %s",
+		LSA_AS_ARGS (cut_lsa), la_Info.cut_path);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
+
+  if (fp != NULL)
+    {
+      fclose (fp);
+    }
+}
+
+/*
+ * la_read_cut_lsa() - read where the applier reported done on the received log of a dead source
+ */
+static void
+la_read_cut_lsa (void)
+{
+  FILE *fp;
+  long long int db_creation;
+  long long int pageid;
+  int offset;
+  int count;
+
+  LSA_SET_NULL (&la_Info.cut_lsa);
+  la_Info.is_skipping_tail = false;
+
+  fp = fopen (la_Info.cut_path, "r");
+  if (fp == NULL)
+    {
+      return;
+    }
+
+  count = fscanf (fp, "%lld %lld %d", &db_creation, &pageid, &offset);
+  fclose (fp);
+
+  if (count != 3 || db_creation != (long long int) la_Info.act_log.log_hdr->db_creation)
+    {
+      la_remove_cut_lsa ("it does not belong to the copied log");
+      return;
+    }
+
+  la_Info.cut_lsa.pageid = pageid;
+  la_Info.cut_lsa.offset = offset;
+}
+
+/*
+ * la_remove_cut_lsa() - forget the cut of the copied log
+ *   reason(in): why, to notify
+ */
+static void
+la_remove_cut_lsa (const char *reason)
+{
+  char buffer[LINE_MAX];
+
+  snprintf (buffer, sizeof (buffer), "removed the cut %lld|%d of the copied log (%s@%s): %s",
+	    LSA_AS_ARGS (&la_Info.cut_lsa), la_slave_db_name, la_peer_host, reason);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+  (void) unlink (la_Info.cut_path);
+  LSA_SET_NULL (&la_Info.cut_lsa);
+  la_Info.is_skipping_tail = false;
+}
+
+/*
+ * la_skip_tail_record() - check whether a record is one the dead source wrote past the cut
+ *   return: true if the record must not be applied
+ *   lrec(in): the record at la_Info.final_lsa
+ *   pg_ptr(in): the page it starts in
+ *
+ * Note: the applier reported done at the cut and the local server failed over from there. When the source comes
+ *       back, its copied log receives what it wrote past the cut before it died: those transactions are not on
+ *       the local server, which went on without them. Their records are skipped up to the record the source writes
+ *       when it becomes active again; past that, it is a source again. The transactions unfinished at the cut
+ *       never commit on the local server either.
+ *       When the local server did not fail over after all (it is neither active nor to-be-active when the first
+ *       record past the cut arrives), the cut is dropped and the records are applied.
+ */
+static bool
+la_skip_tail_record (const LOG_RECORD_HEADER * lrec, LOG_PAGE * pg_ptr)
+{
+  LOG_REC_HA_SERVER_STATE *ha_server_state;
+  HA_SERVER_STATE local_state;
+  char buffer[LINE_MAX];
+
+  /* the end of the log, and a record that ends an archive (no forw_lsa) or is broken, go on to
+   * la_log_record_process (): it moves to the next page or reports the record */
+  if (LSA_ISNULL (&la_Info.cut_lsa) || lrec->type == LOG_END_OF_LOG || lrec->forw_lsa.pageid == -1
+      || lrec->type <= LOG_SMALLER_LOGREC_TYPE || lrec->type >= LOG_LARGER_LOGREC_TYPE)
+    {
+      return false;
+    }
+
+  if (!la_Info.is_skipping_tail)
+    {
+      if (la_Info.final_lsa < la_Info.cut_lsa)
+	{
+	  return false;
+	}
+
+      /* HA_SERVER_STATE_NA asks the current state without changing it */
+      local_state = boot_change_ha_mode (HA_SERVER_STATE_NA, false, 0);
+      if (local_state != HA_SERVER_STATE_ACTIVE && local_state != HA_SERVER_STATE_TO_BE_ACTIVE)
+	{
+	  snprintf (buffer, sizeof (buffer), "the local server is %s, it did not fail over",
+		    css_ha_server_state_string (local_state));
+	  la_remove_cut_lsa (buffer);
+	  return false;
+	}
+
+      la_clear_all_repl_and_commit_list ();
+      la_Info.is_skipping_tail = true;
+
+      snprintf (buffer, sizeof (buffer),
+		"the source (%s@%s) came back with the log it wrote past %lld|%d after the local server failed over "
+		"from there. skip it up to where the source becomes active again", la_slave_db_name, la_peer_host,
+		LSA_AS_ARGS (&la_Info.cut_lsa));
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
+
+  if (lrec->type == LOG_DUMMY_HA_SERVER_STATE)
+    {
+      ha_server_state = la_get_ha_server_state (pg_ptr, &la_Info.final_lsa);
+      if (ha_server_state != NULL && ha_server_state->state == HA_SERVER_STATE_ACTIVE)
+	{
+	  snprintf (buffer, sizeof (buffer), "skipped up to %lld|%d where the source became active again",
+		    LSA_AS_ARGS (&la_Info.final_lsa));
+	  la_remove_cut_lsa (buffer);
+	  return false;
+	}
+    }
+
+  return true;
+}
+
 static int
 la_change_state (void)
 {
@@ -7852,6 +8015,10 @@ la_change_state (void)
 			la_slave_db_name, la_peer_host, LSA_AS_ARGS (&la_Info.final_lsa),
 			(long long int) append_lsa.pageid, LSA_AS_ARGS (&eof_lsa));
 	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+	      /* the source wrote records past final_lsa that were not received. if it comes back, they arrive in the
+	       * copied log, but the local server has failed over from there: they must not be applied */
+	      la_write_cut_lsa (&la_Info.final_lsa);
 	    }
 
 	  la_Info.apply_state = new_state;
@@ -8281,6 +8448,7 @@ la_init (const char *log_path, const int max_mem_size)
   LSA_SET_NULL (&la_Info.final_lsa);
   LSA_SET_NULL (&la_Info.last_committed_lsa);
   LSA_SET_NULL (&la_Info.last_committed_rep_lsa);
+  LSA_SET_NULL (&la_Info.cut_lsa);
 
   la_Info.last_deleted_archive_num = -1;
   la_Info.is_role_changed = false;
@@ -9536,6 +9704,11 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   /* get log info path */
   fileio_make_log_info_name (la_Info.loginf_path, la_Info.log_path, la_slave_db_name);
 
+  /* get the record end the applier reported done at on the received log of a dead source */
+  snprintf (la_Info.cut_path, sizeof (la_Info.cut_path), "%s%s%s%s", la_Info.log_path,
+	    FILEIO_PATH_SEPARATOR (la_Info.log_path), la_slave_db_name, LA_CUT_SUFFIX);
+  la_read_cut_lsa ();
+
   /* get last deleted archive number */
   if (la_Info.last_deleted_archive_num == (-1))
     {
@@ -9940,6 +10113,14 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		    }
 		  la_invalidate_page_buffer (log_buf);
 		  break;
+		}
+
+	      /* the records a dead source wrote past where the local server failed over from */
+	      if (la_skip_tail_record (lrec, pg_ptr))
+		{
+		  LSA_COPY (&prev_final, &la_Info.final_lsa);
+		  LSA_COPY (&la_Info.final_lsa, &lrec->forw_lsa);
+		  continue;
 		}
 
 	      /* process the log record */
