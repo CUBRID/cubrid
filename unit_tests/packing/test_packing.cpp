@@ -184,6 +184,7 @@ namespace test_packing
 	  case 4:
 	    str_size = std::rand () % 1000 + 1;
 	    tmp_str = new char[str_size + 1];
+	    generate_str (tmp_str, str_size);
 	    db_make_char (&values[i], (int) str_size, tmp_str, (int) str_size, INTL_CODESET_ISO88591,
 			  LANG_COLL_ISO_BINARY);
 	    break;
