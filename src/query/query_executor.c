@@ -12193,6 +12193,16 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 						   && ((curr_spec->indexptr->use_desc_index != 0)
 						       != xasl->proc.buildvalue.agg_list->flag.part_key_descending));
 
+	    /* a pass of a min/max only scan over a covering index reads one key, the MIN or MAX, only when nothing above
+	     * the index can reject that key: a term with a subquery (if_pred), the other joins' terms, inst_num () or
+	     * a fetch would otherwise leave the pass with no row although the next key qualifies (CBRD-28565): the
+	     * same test as the key limit of a semi or anti join (mark_access_as_semi_anti_join ()) */
+	    s_id->s.isid.min_max_one_key = (ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN)
+					    && SCAN_IS_INDEX_COVERED (&s_id->s.isid) && xasl->if_pred == NULL
+					    && xasl->after_join_pred == NULL && xasl->instnum_pred == NULL
+					    && xasl->scan_ptr == NULL && xasl->bptr_list == NULL
+					    && xasl->dptr_list == NULL && xasl->fptr_list == NULL);
+
 #if SERVER_MODE && !WINDOWS
 	    error_code = scan_open_parallel_index_scan (thread_p, s_id, vd, curr_spec,
 							&ACCESS_SPEC_CLS_OID (curr_spec), &ACCESS_SPEC_HFID (curr_spec),
