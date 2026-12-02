@@ -170,9 +170,6 @@ extern int boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_cla
 			    OID * last_processed_class_oid, OID * last_processed_oid, int *total_objects,
 			    int *failed_objects, int *modified_objects, int *big_objects, int *initial_last_repr_id);
 extern int boot_heap_compact_pages (THREAD_ENTRY * thread_p, OID * class_oid);
-#if defined (SA_MODE)
-extern int boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid);
-#endif /* SA_MODE */
 extern int boot_compact_start (THREAD_ENTRY * thread_p);
 extern int boot_compact_stop (THREAD_ENTRY * thread_p);
 extern bool boot_can_compact (THREAD_ENTRY * thread_p);

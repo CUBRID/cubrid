@@ -35,7 +35,6 @@
 #include "db.h"
 #include "locator_cl.h"
 #include "locator_sr.h"
-#include "boot_sr.h"
 #include "schema_manager.h"
 #include "heap_file.h"
 #include "system_catalog.h"
@@ -253,11 +252,16 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	      total_objects - failed_objects, total_objects);
       status = 1;
       /*
-       * TODO Processing should not continue in this case as we cannot be sure
-       * that all references to deleted objects have been set to NULL. Most of
-       * the code in the offline compactdb should be modified to check for
-       * error conditions.
+       * A row that was not rewritten can still reference a deleted object, for example a row that would need
+       * REC_BIGONE (CBRD-27924). Pass 2 would make the address of that object reusable, so that the reference
+       * would point to the next object stored there. Skip pass 2.
        */
+      if (verbose_flag)
+	{
+	  printf ("%s",
+		  msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_RECLAIM_SKIPPED));
+	}
+      goto phase3;
     }
   else
     {
@@ -434,6 +438,8 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
 		  class_objects++;
 		  total_objects++;
 		  LC_RECDES_TO_GET_ONEOBJ (fetch_area, obj, &recdes);
+		  /* desc_disk_to_obj sets the flag only for a row in an old representation */
+		  desc_obj->updated_flag = 0;
 		  if (desc_disk_to_obj (class_, class_ptr, &recdes, desc_obj, false) == NO_ERROR)
 		    {
 		      process_object (thread_p, desc_obj, &obj->oid, verbose_flag);
@@ -574,6 +580,11 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 
 	if (scan_code != S_SUCCESS)
 	  {
+	    if (scan_code != S_ERROR)
+	      {
+		/* the object is gone; its not-found error would make desc_disk_to_obj () fail the next object */
+		er_clear ();
+	      }
 	    /* Set NULL link. */
 	    OID_SET_NULL (ref_oid);
 	    return_value = 1;
@@ -669,10 +680,14 @@ disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID 
       return (0);
     }
 
-  if (boot_compact_rewrite_instance (thread_p, hfid, WS_OID (classop), oid) != NO_ERROR)
+  if (boot_compact_rewrite_instance (hfid, WS_OID (classop), oid) != NO_ERROR)
     {
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_CANT_UPDATE));
-      printf ("oid: %d|%d|%d, %s\n", oid->volid, oid->pageid, oid->slotid, er_msg ());
+      printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_OID), oid->volid,
+	      oid->pageid, oid->slotid);
+      printf ("%s\n", er_msg ());
+      util_log_write_errstr ("%d|%d|%d: %s\n", oid->volid, oid->pageid, oid->slotid, er_msg ());
+      /* the row is skipped: a pending error would fail the next row (desc_disk_to_obj checks er_errid ()) */
       er_clear ();
       return (0);
     }

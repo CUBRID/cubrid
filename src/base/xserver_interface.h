@@ -262,6 +262,9 @@ extern int xboot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_cl
 			     int instance_lock_timeout, int class_lock_timeout, bool delete_old_repr,
 			     OID * last_processed_class_oid, OID * last_processed_oid, int *total_objects,
 			     int *failed_objects, int *modified_objects, int *big_objects, int *initial_last_repr_id);
+#if defined (SA_MODE)
+extern int xboot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid);
+#endif /* SA_MODE */
 
 extern int xboot_heap_compact (THREAD_ENTRY * thread_p, OID * class_oid);
 

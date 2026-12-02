@@ -122,6 +122,8 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	  }
 	else if (scan_code != S_SUCCESS)
 	  {
+	    /* the object is gone; the probe left its not-found error, which must not fail a later call */
+	    er_clear ();
 	    OID_SET_NULL (ref_oid);
 	    return_value = 1;
 	    break;
@@ -504,7 +506,68 @@ end:
 
 #if defined (SA_MODE)
 /*
- * boot_compact_rewrite_instance () - rewrite an instance in the last representation of its class, for the standalone
+ * compact_rewrite_needed () - whether the standalone compactdb must rewrite a row
+ *    return: true when a reference was set to NULL or the row is not in the last representation
+ *    attr_info(in): the values of the row
+ *    n_atts_id(in): the number of attributes whose reference was set to NULL
+ *
+ * Note: The same rule as process_object () of the client-server compactdb.
+ */
+static bool
+compact_rewrite_needed (const HEAP_CACHE_ATTRINFO * attr_info, int n_atts_id)
+{
+  return (n_atts_id > 0
+	  || (attr_info->read_classrepr != NULL && attr_info->last_classrepr != NULL
+	      && attr_info->read_classrepr->id != attr_info->last_classrepr->id));
+}
+
+/*
+ * compact_force_row () - write a row of the standalone compactdb in one system operation
+ *    return: NO_ERROR or error code
+ *
+ * Note: When the write fails, the system operation is aborted, so the row, its OOS chains and its index entries stay
+ *       as they were. When it succeeds, the operation is attached to the transaction, and its postpones run at commit.
+ */
+static int
+compact_force_row (THREAD_ENTRY * thread_p, const HFID * hfid, OID * oid, HEAP_CACHE_ATTRINFO * attr_info,
+		   ATTR_ID * atts_id, int n_atts_id, HEAP_SCANCACHE * upd_scancache, RECDES * copy_recdes)
+{
+  int force_count = 0;
+  int error_code;
+#if !defined (NDEBUG)
+  int sysop_level;
+#endif
+
+  log_sysop_start (thread_p);
+#if !defined (NDEBUG)
+  sysop_level = log_get_system_op_level (thread_p);
+#endif
+  /* Foreign keys are not checked: the rewrite changes no key value, and a reference that it sets to NULL cannot
+   * violate a foreign key. The standalone loaddb loads rows without the check, so such a row can have no parent. */
+  error_code =
+    locator_attribute_info_force (thread_p, hfid, oid, attr_info, atts_id, n_atts_id, LC_FLUSH_UPDATE,
+				  SINGLE_ROW_UPDATE, upd_scancache, &force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
+				  DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL, UPDATE_INPLACE_CURRENT_MVCCID,
+				  copy_recdes, LOCATOR_LOCK_AT_SELECT);
+  /* the update ends every system operation it starts, so the one of this row is still the innermost */
+  assert (log_get_system_op_level (thread_p) == sysop_level);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      /* drop the OOS insert state of the failed row, as the other callers do */
+      (void) heap_oos_begin_insert_publication (thread_p);
+      log_sysop_abort (thread_p);
+    }
+  else
+    {
+      log_sysop_attach_to_outer (thread_p);
+    }
+
+  return error_code;
+}
+
+/*
+ * xboot_compact_rewrite_instance () - rewrite an instance in the last representation of its class, for the standalone
  *				       compactdb
  *    return: NO_ERROR or error code
  *    hfid(in): the heap of the class
@@ -517,15 +580,14 @@ end:
  *       longer exists is set to NULL. The row is updated in place; the chains its old version referenced and the new
  *       one does not are reclaimed when the transaction commits.
  *
- *       Foreign keys are not checked: the rewrite changes no key value, and a reference that it sets to NULL cannot
- *       violate a foreign key. The standalone loaddb loads rows without the check, so such a row can have no parent.
+ *       A row that has no reference to clear and is already in the last representation is not written. The writes
+ *       of a row are in one system operation (compact_force_row), so a failed row stays as it was.
  *
- *       The writes of the row are in one system operation. When the rewrite fails, the operation is aborted, so the
- *       row, its OOS chains and its index entries stay as they were, and the caller can go on with the next row.
- *       When it succeeds, the operation is attached to the transaction, and its postpones run at commit.
+ *       The client reaches this function through boot_compact_rewrite_instance (), which enters the server, so the
+ *       attribute layer reads every reference, also one in a collection, as an OID.
  */
 int
-boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid)
+xboot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid)
 {
   HEAP_SCANCACHE upd_scancache;
   HEAP_CACHE_ATTRINFO attr_info;
@@ -534,12 +596,9 @@ boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID *
   RECDES copy_recdes;
   SCAN_CODE scan_code;
   ATTR_ID *atts_id = NULL;
-  int n_atts_id = 0, force_count = 0, i;
+  int n_atts_id = 0, i;
   int error_code = NO_ERROR;
   bool attr_info_started = false;
-#if !defined (NDEBUG)
-  int sysop_level;
-#endif
 
   assert (hfid != NULL && class_oid != NULL && oid != NULL);
 
@@ -600,27 +659,10 @@ boot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID *
 	}
     }
 
-  log_sysop_start (thread_p);
-#if !defined (NDEBUG)
-  sysop_level = log_get_system_op_level (thread_p);
-#endif
-  error_code =
-    locator_attribute_info_force (thread_p, hfid, oid, &attr_info, atts_id, n_atts_id, LC_FLUSH_UPDATE,
-				  SINGLE_ROW_UPDATE, &upd_scancache, &force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
-				  DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL, UPDATE_INPLACE_CURRENT_MVCCID,
-				  &copy_recdes, LOCATOR_LOCK_AT_SELECT);
-  /* the update ends every system operation it starts, so the one of this row is still the innermost */
-  assert (log_get_system_op_level (thread_p) == sysop_level);
-  if (error_code != NO_ERROR)
+  if (compact_rewrite_needed (&attr_info, n_atts_id))
     {
-      ASSERT_ERROR ();
-      /* drop the OOS insert state of the failed row, as the other callers do */
-      (void) heap_oos_begin_insert_publication (thread_p);
-      log_sysop_abort (thread_p);
-    }
-  else
-    {
-      log_sysop_attach_to_outer (thread_p);
+      error_code =
+	compact_force_row (thread_p, hfid, oid, &attr_info, atts_id, n_atts_id, &upd_scancache, &copy_recdes);
     }
 
 end:
