@@ -210,6 +210,8 @@ static std::atomic<bool> oos_Test_throw_bad_alloc_on_next_oid_publication { fals
 static std::atomic<int> oos_Test_reclaim_waiters { 0 };
 static std::atomic<bool> oos_Test_fail_next_reclaim_write_fix_armed { false };
 static std::atomic<bool> oos_Test_fail_next_reclaim_read_fix_armed { false };
+/* The error the next header page lookup of an insert fails with; NO_ERROR when disarmed. */
+static std::atomic<int> oos_Test_fail_next_header_lookup_error { NO_ERROR };
 /* Chunk deletes the reclaimer still performs before it fails with oos_Test_fail_reclaim_error; -1 when disarmed. */
 static std::atomic<int> oos_Test_fail_reclaim_after_chunk_deletes { -1 };
 static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
@@ -1310,7 +1312,8 @@ struct oos_reclaim_file_state
 						 * since; a page leaves only under a latch that proves it
 						 * non-empty or takes it */
   bool unknown = true;		/* emptied may miss an empty page (boot, out of memory, size limit);
-				 * the next growth walks the sector bitmap once */
+				 * the next growth laps the sector bitmap, and a lap that fills the set
+				 * leaves it set, so a later growth laps again */
   bool sweep_in_progress = false;	/* the growth lock: one grower per file, from its first reuse step
 					 * through file_alloc */
   VPID sweep_cursor = VPID_INITIALIZER;	/* the last page a lap reused; the next lap starts just after it */
@@ -3170,7 +3173,8 @@ oos_grow_into_existing_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const
  *   cycle can form.
  *
  *   An interrupt propagates; any other failure of the reuse steps is absorbed, because a space hint
- *   must never turn a healthy INSERT into an error.
+ *   must never turn a healthy INSERT into an error. A null hdr_vpid (the header lookup failed) skips the
+ *   reuse steps and allocates.
  */
 static auto_unfix_page_ptr
 oos_grow (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_vpid, int rec_length, bool sync_may_help,
@@ -3187,7 +3191,7 @@ oos_grow (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_vpid, in
   });
 
   PAGE_PTR page_ptr = NULL;
-  if (err == NO_ERROR && claimed)
+  if (err == NO_ERROR && claimed && !VPID_ISNULL (&hdr_vpid))
     {
       err = oos_grow_into_existing_page (thread_p, oos_vfid, hdr_vpid, rec_length, sync_may_help, vpid_out,
 					 page_ptr);
@@ -3227,10 +3231,27 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
 {
   VPID hdr_vpid;
   int err = file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  const int injected = oos_Test_fail_next_header_lookup_error.exchange (NO_ERROR, std::memory_order_relaxed);
+  if (err == NO_ERROR && injected != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected, 0);
+      err = injected;
+    }
+#endif
   if (err != NO_ERROR)
     {
+      /* Without the header page the file can still grow; only an interrupt fails the INSERT. The
+       * null header skips the hints and the reuse steps, which need it to tell the header from a data page. */
       ASSERT_ERROR ();
-      return nullptr;
+      if (err == ER_INTERRUPTED)
+	{
+	  return nullptr;
+	}
+      oos_warn ("OOS header page lookup failed with error %d on file %d|%d; allocating a new page", err,
+		VFID_AS_ARGS (&oos_vfid));
+      er_clear ();
+      VPID_SET_NULL (&hdr_vpid);
     }
 
   bool sync_may_help = false;
@@ -3639,8 +3660,10 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       VPID chunk_vpid = {chunk.head_oid.pageid, chunk.head_oid.volid};
       if (spage_number_of_records (page_ptr) == 0)
 	{
-	  /* An empty page reaches inserts through the emptied-page set. A bestspace entry for it would take one of
-	   * the cache's fixed number of entries from a partly filled page, which only bestspace hints offer. */
+	  /* An empty page reaches a growth through the emptied-page set. Its entry leaves the global bestspace
+	   * cache, whose fixed number of entries is kept for partly filled pages, which only bestspace hints offer.
+	   * The header's best[] array may still name the page; an insert that takes it from there reuses it too,
+	   * and the next check of the set drops it as filled. */
 	  (void) oos_stats_del_bestspace_by_vpid (thread_p, &chunk_vpid);
 	  oos_reclaim_add_emptied (oos_vfid, chunk_vpid);
 	}
@@ -4914,6 +4937,12 @@ void
 oos_test_fail_next_reclaim_read_fix ()
 {
   oos_Test_fail_next_reclaim_read_fix_armed.store (true, std::memory_order_relaxed);
+}
+
+void
+oos_test_fail_next_header_lookup (int error)
+{
+  oos_Test_fail_next_header_lookup_error.store (error, std::memory_order_relaxed);
 }
 
 void

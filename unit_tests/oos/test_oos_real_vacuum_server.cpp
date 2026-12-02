@@ -2002,6 +2002,26 @@ class OosRealVacuumUpdateNotify : public OosRealVacuum
       ASSERT_EQ (heap_update_mvcc (hfid, class_oid, scan_cache, heap_oid, new_heap_rec), NO_ERROR);
     }
 
+    /* Commits filler rows until the log enters a new block. A case that needs its UPDATE, its rollback and the
+     * witness delete in one block starts there, so they fit whatever the log held before: on a new database the
+     * case can start near the end of a block, and the witness delete then falls into the next one. */
+    void start_new_log_block ()
+    {
+      const VACUUM_LOG_BLOCKID block = current_log_blockid ();
+      for (int guard = 0; current_log_blockid () == block; guard++)
+	{
+	  ASSERT_LT (guard, 20000) << "the log did not enter a new block; filler ineffective?";
+
+	  RECDES filler {};
+	  ASSERT_EQ (build_plain_heap_recdes (4096, filler), NO_ERROR);
+	  OID dummy = OID_INITIALIZER;
+	  const int err = heap_insert_mvcc (hfid, class_oid, scan_cache, filler, dummy);
+	  recdes_free_data_area (&filler);
+	  ASSERT_EQ (err, NO_ERROR);
+	}
+      commit_current_tran ();
+    }
+
     /* Deletes the witness row in the current log block, commits, closes the block, and waits until vacuum
      * reclaimed the witness's OOS. Returns the block. */
     VACUUM_LOG_BLOCKID delete_witness_and_wait (OID &witness_heap_oid, const OID &witness_oos_oid,
@@ -2033,6 +2053,7 @@ TEST_F (OosRealVacuumUpdateNotify, RolledBackUpdateKeepsTheRestoredVersionsChain
   OID heap_oid, old_oos_oid, witness_heap_oid, witness_oos_oid;
   insert_row_with_oos (value, heap_oid, old_oos_oid);
   insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (3000), witness_heap_oid, witness_oos_oid);
+  ASSERT_NO_FATAL_FAILURE (start_new_log_block ());
 
   OID new_oos_oid;
   update_row_uncommitted (heap_oid, test_oos_utils::make_repeated_pattern_string (5000), new_oos_oid);
@@ -2051,6 +2072,7 @@ TEST_F (OosRealVacuumUpdateNotify, SavepointRolledBackUpdateKeepsItsChainAndLate
   OID heap_oid, old_oos_oid, witness_heap_oid, witness_oos_oid;
   insert_row_with_oos (value, heap_oid, old_oos_oid);
   insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (3000), witness_heap_oid, witness_oos_oid);
+  ASSERT_NO_FATAL_FAILURE (start_new_log_block ());
 
   LOG_LSA savept_lsa;
   ASSERT_EQ (xtran_server_savepoint (thread_p, "oos_sp", &savept_lsa), NO_ERROR);

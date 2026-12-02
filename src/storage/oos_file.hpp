@@ -310,6 +310,8 @@ extern int oos_test_reclaim_claim_growth (const VFID &oos_vfid);
 extern int oos_test_reclaim_waiter_count ();
 extern void oos_test_fail_next_reclaim_write_fix ();
 extern void oos_test_fail_next_reclaim_read_fix ();
+/* The next header page lookup of an insert fails with error, which takes no arguments (NO_ERROR disarms). */
+extern void oos_test_fail_next_header_lookup (int error);
 /* Sets how many pages a file's emptied-page set holds before it marks the file unknown; 0 restores
  * the default. */
 extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);

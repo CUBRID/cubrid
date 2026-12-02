@@ -635,6 +635,34 @@ TEST (OosGrowthSweepTest, StaleBadPageIdErrorDoesNotStrandABusyPage)
   remove_file_and_commit (oos_vfid);
 }
 
+// A failed lookup of the header page does not fail the INSERT: the file grows by one page, as when a reuse step
+// fails. Only an interrupt fails it (PR #8493 review).
+TEST (OosGrowthSweepTest, FailedHeaderLookupAllocatesInsteadOfFailingTheInsert)
+{
+  VFID oos_vfid;
+  ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+  OID first_oid = OID_INITIALIZER;
+  ASSERT_EQ (insert_page_filling_record (oos_vfid, first_oid), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  ASSERT_EQ (count_user_pages (oos_vfid), 2);
+
+  oos_test_fail_next_header_lookup (ER_GENERIC_ERROR);
+  OID grown_oid = OID_INITIALIZER;
+  ASSERT_EQ (insert_page_filling_record (oos_vfid, grown_oid), NO_ERROR) << "a failed header lookup failed the insert";
+  ASSERT_EQ (count_user_pages (oos_vfid), 3);
+  assert_value_intact (grown_oid);
+
+  oos_test_fail_next_header_lookup (ER_INTERRUPTED);
+  OID interrupted_oid = OID_INITIALIZER;
+  EXPECT_NE (insert_page_filling_record (oos_vfid, interrupted_oid), NO_ERROR) << "an interrupt must fail the insert";
+  oos_test_fail_next_header_lookup (NO_ERROR);
+  er_clear ();
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  remove_file_and_commit (oos_vfid);
+}
+
 // ADR-0010 consequence 5: a delete that leaves records on its page arms nothing, so the next growth
 // checks no page.
 TEST (OosGrowthSweepTest, DeleteThatEmptiesNoPageCostsGrowthNothing)
