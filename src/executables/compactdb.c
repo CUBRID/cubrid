@@ -257,7 +257,7 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
       /*
        * A row that was not rewritten can still reference a deleted object, for example a row that would need
        * REC_BIGONE (CBRD-27924). Pass 2 would make the address of that object reusable, so that the reference
-       * would point to the next object stored there. Skip pass 2.
+       * would point to the next object stored there. Skip pass 2, and in pass 3 keep the files of dropped classes.
        */
       if (verbose_flag)
 	{
@@ -319,13 +319,18 @@ phase3:
   catalog_reclaim_space (thread_p);
   db_commit_transaction ();
 
-  if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
+  /* As for pass 2: the files of dropped classes hold the objects that a row that was not rewritten can still
+   * reference. Destroying them would let new objects take those addresses. */
+  if (failed_objects == 0)
     {
-      /* how to handle error? */
-      ASSERT_ERROR ();
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
+	{
+	  /* how to handle error? */
+	  ASSERT_ERROR ();
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      db_commit_transaction ();
     }
-  db_commit_transaction ();
 
   /*
    * Cleanup
