@@ -1756,6 +1756,11 @@ la_coordinator_initialize_resources (void)
 		"(ha_apply_max_mem_size %d MB)", la_Info.worker_count, la_Info.batch_max_tasks,
 		la_Info.commit_order_capacity, la_Info.max_mem_size);
   la_Item_budget_bytes = (INT64) la_read_ahead_item_budget_bytes (la_Info.max_mem_size);
+  /* the previous run in this process (util_cs connects again after a server error) freed all its items through
+   * la_free_repl_item_memory; start from zero in a release build even if one was missed, so the run does not start
+   * over the budget */
+  assert (la_Item_charged_bytes.load (std::memory_order_relaxed) == 0);
+  la_Item_charged_bytes.store (0, std::memory_order_relaxed);
 
   config.commit_order_capacity = la_Info.commit_order_capacity;
   config.worker_count = la_Info.worker_count;
