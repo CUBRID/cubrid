@@ -6677,30 +6677,6 @@ hjoin_p2_load_ht_chunk (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * scan, HJOI
   return NO_ERROR;
 }
 
-static int
-hjoin_p2_load_ht_whole (THREAD_ENTRY * thread_p, const hjoin_part_data * data, UINT64 budget, HJOIN_HT ** ht_out)
-{
-  *ht_out = NULL;
-  HJOIN_PART_SCANNER sc;
-  hjoin_part_scan_open (&sc, data);
-
-  HJOIN_REC_HDR *rec = NULL;
-  SCAN_CODE s = hjoin_part_scan_next (thread_p, &sc, &rec);
-  if (s == S_ERROR)
-    {
-      hjoin_part_scan_close (thread_p, &sc);
-      return ER_FAILED;
-    }
-  bool eof = (s == S_END);
-  int err = NO_ERROR;
-  if (!eof)
-    {
-      err = hjoin_p2_load_ht_chunk (thread_p, &sc, &rec, &eof, data->total_tuples, budget, ht_out);
-    }
-  hjoin_part_scan_close (thread_p, &sc);
-  return err;
-}
-
 static inline bool
 hjoin_ht_bucket_has_hash32 (const HJOIN_HT * ht, UINT64 h64, UINT32 h32)
 {
@@ -7437,6 +7413,54 @@ private:
     return true;
   }
 
+  bool probe_small_part_outer (cubthread::entry & thread_ref, HASH_PROBE_SPEC_TYPE * spec, HJOIN_PROBE_STATE * wps,
+			       HJOIN_BUILD_STATE * bs, const hjoin_part_data * outer_data, HJOIN_HT * local_ht,
+			       bool reversed, uint8_t * bm, size_t bm_size, bool is_final_chunk)
+  {
+    HJOIN_PART_SCANNER sc;
+    hjoin_part_scan_open (&sc, outer_data);
+    HJOIN_REC_HDR *rec = nullptr;
+    SCAN_CODE rsc = S_END;
+    UINT64 cnt = 0;
+    bool ok = true;
+    bool continue_checking = false;
+
+    while (ok && (rsc = hjoin_part_scan_next (&thread_ref, &sc, &rec)) == S_SUCCESS)
+      {
+	UINT64 cur_cnt = cnt++;
+	if ((cur_cnt & 63ULL) == 0)
+	  {
+	    if (m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	      {
+		ok = false;
+		break;
+	      }
+	    if ((cur_cnt & 255ULL) == 0
+		&& logtb_is_interrupted_tran (&thread_ref, false, &continue_checking, thread_ref.tran_index))
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+		m_ctx->err_messages.move_top_error_message_to_this ();
+		m_ctx->interrupt.set_code (
+		  parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD);
+		ok = false;
+		break;
+	      }
+	  }
+	uint8_t *mslot = (bm != nullptr && cur_cnt < bm_size) ? &bm[cur_cnt] : nullptr;
+	ok = reversed ? probe_one_reversed (thread_ref, spec, wps, bs, local_ht, rec)
+	  : probe_one_normal (thread_ref, spec, wps, bs, local_ht, rec, mslot, is_final_chunk);
+      }
+
+    hjoin_part_scan_close (&thread_ref, &sc);
+    if (ok && rsc == S_ERROR)
+      {
+	set_worker_error ();
+	ok = false;
+      }
+    hjoin_null_pad_val_list (m_stage_xasl->val_list);
+    return ok;
+  }
+
   void run_small_parts_wave (cubthread::entry & thread_ref)
   {
     HASH_PROBE_SPEC_TYPE *spec = &ACCESS_SPEC_HASH_PROBE_SPEC (m_stage_xasl->spec_list);
@@ -7468,78 +7492,96 @@ private:
 	  }
 
 	const hjoin_p2_part & part = parts[idx];
-	HJOIN_HT *local_ht = nullptr;
-	const hjoin_part_data *outer_data = nullptr;
 	UINT64 part_budget = (bs->mem_limit > 0) ? (bs->mem_limit / (UINT64) MAX (m_ctx->num_workers, 1)) : 0ULL;
 
 	if (part.build_part.total_tuples == 0)
 	  {
-	    outer_data = &part.probe_part;
+	    if (!probe_small_part_outer (thread_ref, spec, wps, bs, &part.probe_part, nullptr, false, nullptr, 0, true))
+	      {
+		stop = true;
+	      }
+	    continue;
 	  }
-	else if (part.reversed)
+
+	const hjoin_part_data *inner_data = part.reversed ? &part.probe_part : &part.build_part;
+	const hjoin_part_data *outer_data = part.reversed ? &part.build_part : &part.probe_part;
+	if (part.reversed)
 	  {
 	    m_local_reversed = true;
-	    if (hjoin_p2_load_ht_whole (&thread_ref, &part.probe_part, part_budget, &local_ht) != NO_ERROR)
-	      {
-		set_worker_error ();
-		break;
-	      }
-	    outer_data = &part.build_part;
-	  }
-	else
-	  {
-	    if (hjoin_p2_load_ht_whole (&thread_ref, &part.build_part, part_budget, &local_ht) != NO_ERROR)
-	      {
-		set_worker_error ();
-		break;
-	      }
-	    outer_data = &part.probe_part;
 	  }
 
-	HJOIN_PART_SCANNER sc;
-	hjoin_part_scan_open (&sc, outer_data);
-	HJOIN_REC_HDR *rec = nullptr;
-	SCAN_CODE rsc = S_END;
-	UINT64 cnt = 0;
-
-	while (!stop && (rsc = hjoin_part_scan_next (&thread_ref, &sc, &rec)) == S_SUCCESS)
+	HJOIN_PART_SCANNER inner_scan;
+	hjoin_part_scan_open (&inner_scan, inner_data);
+	HJOIN_REC_HDR *lookahead = nullptr;
+	SCAN_CODE isc = hjoin_part_scan_next (&thread_ref, &inner_scan, &lookahead);
+	if (isc == S_ERROR)
 	  {
-	    UINT64 cur_cnt = cnt++;
-	    if ((cur_cnt & 63ULL) == 0)
-	      {
-		if (m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
-		  {
-		    stop = true;
-		    break;
-		  }
-		if ((cur_cnt & 255ULL) == 0
-		    && logtb_is_interrupted_tran (&thread_ref, false, &continue_checking, thread_ref.tran_index))
-		  {
-		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-		    m_ctx->err_messages.move_top_error_message_to_this ();
-		    m_ctx->interrupt.set_code (
-		      parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD);
-		    stop = true;
-		    break;
-		  }
-	      }
-	    bool ok = part.reversed ? probe_one_reversed (thread_ref, spec, wps, bs, local_ht, rec)
-	      : probe_one_normal (thread_ref, spec, wps, bs, local_ht, rec, nullptr, true);
-	    if (!ok)
+	    hjoin_part_scan_close (&thread_ref, &inner_scan);
+	    set_worker_error ();
+	    stop = true;
+	    break;
+	  }
+
+	bool inner_eof = (isc == S_END);
+	UINT64 rem_tuples = inner_data->total_tuples;
+	std::vector<uint8_t> matched_bm;
+
+	while (!inner_eof && !stop)
+	  {
+	    if (m_ctx->interrupt.get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
 	      {
 		stop = true;
 		break;
 	      }
+	    if (logtb_is_interrupted_tran (&thread_ref, false, &continue_checking, thread_ref.tran_index))
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+		m_ctx->err_messages.move_top_error_message_to_this ();
+		m_ctx->interrupt.set_code (
+		  parallel_query::interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD);
+		stop = true;
+		break;
+	      }
+
+	    HJOIN_HT *local_ht = nullptr;
+	    if (hjoin_p2_load_ht_chunk (&thread_ref, &inner_scan, &lookahead, &inner_eof, rem_tuples, part_budget,
+					&local_ht) != NO_ERROR)
+	      {
+		set_worker_error ();
+		stop = true;
+		break;
+	      }
+	    rem_tuples = (rem_tuples >= local_ht->n_entries) ? (rem_tuples - local_ht->n_entries) : 0ULL;
+
+	    /* Allocate matched bitmap lazily only when actual HT memory exceeds part_budget and spills to >1 chunk. */
+	    if (!inner_eof && matched_bm.empty () && !part.reversed
+		&& (wps->join_type == JOIN_LEFT || wps->join_type == JOIN_SEMI || wps->join_type == JOIN_ANTI))
+	      {
+		try
+		  {
+		    matched_bm.assign ((size_t) outer_data->total_tuples, 0);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    hjoin_ht_destroy (local_ht);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    (size_t) outer_data->total_tuples);
+		    set_worker_error ();
+		    stop = true;
+		    break;
+		  }
+	      }
+
+	    uint8_t *bm = matched_bm.empty () ? nullptr : matched_bm.data ();
+	    if (!probe_small_part_outer (thread_ref, spec, wps, bs, outer_data, local_ht, part.reversed, bm,
+					 matched_bm.size (), inner_eof))
+	      {
+		stop = true;
+	      }
+	    hjoin_ht_destroy (local_ht);
 	  }
 
-	hjoin_part_scan_close (&thread_ref, &sc);
-	if (!stop && rsc == S_ERROR)
-	  {
-	    set_worker_error ();
-	    stop = true;
-	  }
-	hjoin_null_pad_val_list (m_stage_xasl->val_list);
-	hjoin_ht_destroy (local_ht);
+	hjoin_part_scan_close (&thread_ref, &inner_scan);
       }
 
     if (!stop && m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT
