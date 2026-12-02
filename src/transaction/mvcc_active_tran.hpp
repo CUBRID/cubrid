@@ -61,8 +61,8 @@ struct mvcc_active_tran
     void check_valid () const;
 
     /* make room for count long transactions; the array is sized from the transaction table, which recovery can
-     * grow after the array was made */
-    void reserve_long_transactions (size_t count);
+     * grow after the array was made. On a failure the array stays as it was. */
+    int reserve_long_transactions (size_t count);
 
   private:
     using unit_type = std::uint64_t;

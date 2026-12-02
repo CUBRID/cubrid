@@ -307,8 +307,16 @@ mvcc_active_tran::copy_to (mvcc_active_tran &dest, copy_safety safety) const
   size_t long_tran_length = m_long_tran_mvccids_length;
   if (long_tran_length > 0)
     {
-      /* dest may have been made before recovery grew the transaction table */
-      dest.reserve_long_transactions (long_tran_length);
+      /* logtb_expand_trantable () grows every array that existed when it grew the table, and an array made after
+       * that has the new size, so dest has room. The copy must still stay in its array if it does not. */
+      if (long_tran_length > dest.m_long_tran_mvccids_capacity)
+	{
+	  assert (false);
+	  if (dest.reserve_long_transactions (long_tran_length) != NO_ERROR)
+	    {
+	      long_tran_length = dest.m_long_tran_mvccids_capacity;
+	    }
+	}
       std::memcpy (dest.m_long_tran_mvccids, m_long_tran_mvccids, long_tran_length * sizeof (MVCCID));
     }
 
@@ -532,20 +540,24 @@ mvcc_active_tran::rv_reactivate_mvccid (MVCCID mvccid)
   check_valid ();
 }
 
-void
+int
 mvcc_active_tran::reserve_long_transactions (size_t count)
 {
   MVCCID *new_mvccids;
 
   if (!m_initialized || count <= m_long_tran_mvccids_capacity)
     {
-      return;
+      return NO_ERROR;
     }
 
-  /* Replacing the array is safe only when no other thread reads it: the arrays that threads share grow while
-   * recovery grows the transaction table (mvcctable::alloc_transaction_lowest_active ()), and the others belong to
-   * the thread that copies into them. */
+  /* Replacing the array is safe only when no other thread reads it: logtb_expand_trantable () grows the arrays of
+   * the MVCC table and of the transaction descriptors while recovery runs alone. */
   new_mvccids = new MVCCID[count] ();
+  if (new_mvccids == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, count * sizeof (MVCCID));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   if (m_long_tran_mvccids_length > 0)
     {
       std::memcpy (new_mvccids, m_long_tran_mvccids, get_long_tran_memsize ());
@@ -553,6 +565,8 @@ mvcc_active_tran::reserve_long_transactions (size_t count)
   delete [] m_long_tran_mvccids;
   m_long_tran_mvccids = new_mvccids;
   m_long_tran_mvccids_capacity = count;
+
+  return NO_ERROR;
 }
 
 void

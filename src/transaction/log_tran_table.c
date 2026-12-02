@@ -382,6 +382,23 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
       goto error;
     }
 
+  /* The MVCC arrays of long transactions are sized from the transaction table too: the ones the MVCC table shares
+   * and the snapshots of the descriptors that exist. The new descriptors make theirs with the new size. */
+  error_code = log_Gl.mvcc_table.reserve_long_transactions (total_indices);
+  for (i = 0; error_code == NO_ERROR && i < NUM_TOTAL_TRAN_INDICES; i++)
+    {
+      error_code =
+	log_Gl.trantable.all_tdes[i]->mvccinfo.snapshot.m_active_mvccs.reserve_long_transactions (total_indices);
+    }
+  if (error_code != NO_ERROR)
+    {
+      /* *INDENT-OFF* */
+      delete [] area->tdesarea;
+      /* *INDENT-ON* */
+      free_and_init (area);
+      goto error;
+    }
+
   log_Gl.trantable.area = area;
   log_Gl.trantable.hint_free_index = NUM_TOTAL_TRAN_INDICES;
   logtb_set_number_of_total_tran_indices (total_indices);
@@ -985,6 +1002,38 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->first_save_entry = NULL;
   tdes->lob_locator_root.init ();
   tdes->m_log_postpone_cache.reset ();
+}
+
+/*
+ * logtb_keep_free_indices_after_recovery - make sure the connections find free indices next to the transactions
+ *                                          that recovery restored
+ *
+ * return: NO_ERROR, or an error when the table cannot grow
+ *
+ * Note: Recovery restores the prepared transactions that wait for their decision, and they keep their indices.
+ *       The table holds NUM_PREPARED_TRANS indices for them on top of the connections, but a restart with a lower
+ *       max_prepared_transactions or max_clients than the server had can restore more of them. Recovery grows the
+ *       table only when one of them finds it full, so the restored transactions can leave no index or fewer than
+ *       the connections need, and the restart then fails on its first index (boot_restart_server ()).
+ *       Called once recovery is done and before the server counts as restarted, while the table can still grow.
+ */
+int
+logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p)
+{
+  int num_free;
+  int error_code = NO_ERROR;
+
+  assert (log_Gl.rcv_phase != LOG_RESTARTED);
+
+  TR_TABLE_CS_ENTER (thread_p);
+  num_free = NUM_TOTAL_TRAN_INDICES - NUM_ASSIGNED_TRAN_INDICES;
+  if (num_free < NUM_NON_SYSTEM_TRANS)
+    {
+      error_code = logtb_expand_trantable (thread_p, NUM_NON_SYSTEM_TRANS - num_free);
+    }
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return error_code;
 }
 
 /*
