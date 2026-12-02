@@ -93,7 +93,7 @@ namespace parallel_index_scan
   /* cap==parallelism + producer/late-joiner time-disjoint => -1 unreachable; -1 is defense-in-depth. */
   int
   overflow_chain_pool::try_publish (THREAD_ENTRY *thread_p, VPID first_ovf_vpid,
-				    const DB_VALUE *key, int range_idx)
+				    const DB_VALUE *key, int range_idx, const overflow_chain_cursor *by_key)
   {
     std::unique_lock<std::mutex> lock (m_overflow_mutex);
     /* producer still owns an active worker slot; another worker may have already called signal_no_more_leaves. */
@@ -109,6 +109,11 @@ namespace parallel_index_scan
 	    slot.chain_walked = false;
 	    slot.claim_in_flight = false;
 	    slot.active = true;
+	    slot.by_key = by_key != nullptr;
+	    if (by_key != nullptr)
+	      {
+		slot.cursor = *by_key;
+	      }
 	    /* null before clone (slot-reuse safety). */
 	    db_make_null (&slot.key);
 	    if (clone_key_common_heap (&slot.key, key) != NO_ERROR)
@@ -191,6 +196,44 @@ namespace parallel_index_scan
     out_page = page;
     out_range_idx = slot.range_idx;
     return S_SUCCESS;
+  }
+
+  SCAN_CODE
+  overflow_chain_pool::begin_claim (int slot_idx, overflow_chain_cursor &out_cursor)
+  {
+    std::unique_lock<std::mutex> lock (m_overflow_mutex);
+    assert (slot_idx >= 0 && slot_idx < static_cast<int> (m_overflow_slots.size ()));
+    overflow_slot &slot = m_overflow_slots[slot_idx];
+
+    assert (slot.by_key);
+    while (slot.active && !slot.chain_walked && slot.claim_in_flight)
+      {
+	m_overflow_cv.wait (lock);
+      }
+    if (!slot.active || slot.chain_walked)
+      {
+	return S_END;
+      }
+    slot.claim_in_flight = true;
+    out_cursor = slot.cursor;
+    return S_SUCCESS;
+  }
+
+  void
+  overflow_chain_pool::end_claim (int slot_idx, const overflow_chain_cursor &cursor, bool walked)
+  {
+    std::unique_lock<std::mutex> lock (m_overflow_mutex);
+    overflow_slot &slot = m_overflow_slots[slot_idx];
+
+    /* the claimer is counted in helpers: the slot is still its chain's */
+    assert (slot.active && slot.by_key && slot.claim_in_flight);
+    slot.cursor = cursor;
+    slot.claim_in_flight = false;
+    if (walked)
+      {
+	slot.chain_walked = true;
+      }
+    m_overflow_cv.notify_all ();
   }
 
   void
@@ -294,6 +337,14 @@ namespace parallel_index_scan
 		return S_ERROR;
 	      }
 	    *out_local_clear_key = true;
+	    if (ps.by_key)
+	      {
+		/* the helper claims with its drain (begin_claim): no page comes with the key */
+		out_page = nullptr;
+		out_range_idx = ps.range_idx;
+		out_slot_idx = picked;
+		return S_SUCCESS;
+	      }
 	    lock.unlock ();
 
 	    /* claim_next manages its own mutex; fix happens outside m_overflow_mutex (no inversion). */

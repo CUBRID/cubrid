@@ -241,6 +241,8 @@ static REGU_VARIABLE *pt_make_regu_reguvalues_list (PARSER_CONTEXT * parser, con
 static REGU_VARIABLE *pt_make_regu_constant (PARSER_CONTEXT * parser, DB_VALUE * db_value, const DB_TYPE db_type,
 					     const PT_NODE * node);
 static REGU_VARIABLE *pt_make_regu_pred (const PRED_EXPR * pred);
+static REGU_VARIABLE *pt_make_regu_rand (PARSER_CONTEXT * parser, PT_NODE * node, const REGU_VARIABLE * seed,
+					 const OPERATOR_TYPE op, const TP_DOMAIN * domain);
 static REGU_VARIABLE *pt_make_function (PARSER_CONTEXT * parser, int function_code, const REGU_VARIABLE_LIST arg_list,
 					const DB_TYPE result_type, const PT_NODE * node);
 
@@ -512,10 +514,14 @@ static PT_NODE *parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * nod
 static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp,
 					   int **lock_listp, int **tcard_listp, int *nump, int *sizep,
 					   int includes_tde_class);
+static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
+							 XASL_SUPP_INFO * info);
 static int pt_serial_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * serial, OID ** oid_listp,
 					     int **lock_listp, int **tcard_listp, int *nump, int *sizep);
 static PT_NODE *parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static XASL_NODE *pt_make_aptr_parent_node (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE type);
+static int pt_add_insert_given_defaults (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * statement,
+					 int num_source_vals);
 static int pt_to_constraint_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * spec, PT_NODE * non_null_attrs,
 				  PT_NODE * attr_list, int attr_offset);
 static XASL_NODE *pt_to_fetch_as_scan_proc (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * join_term,
@@ -5248,7 +5254,7 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
  *   name(in):
  *   attributes(in):
  *   check_func_index_exprs(in): if true, a function-index expression name
- *                              also matches an identical expression in the list
+ *                              also matches an identical expression of the same spec in the list
  */
 int
 pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE * name, const PT_NODE * attributes,
@@ -5299,6 +5305,12 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 	   * (parser_print_function_index_expr, as the optimizer does in lookup_seg),
 	   * so the same expression at different parse tree nodes still matches. */
 	  const char *name_str = NULL;
+	  UINTPTR name_spec_id = 0, attr_spec_id = 0;
+	  bool is_single_spec;
+
+	  /* The printed form qualifies a column by its table name, so the expressions of two specs of one table
+	   * (a self join) print the same. Match the printed form only between expressions of the same single spec. */
+	  is_single_spec = !pt_is_join_expr ((PT_NODE *) name, &name_spec_id);
 
 	  for (attr = (PT_NODE *) attributes; attr != NULL; attr = attr->next)
 	    {
@@ -5311,7 +5323,8 @@ pt_find_attribute_with_func_index_expr (PARSER_CONTEXT * parser, const PT_NODE *
 		  return i;
 		}
 
-	      if (pt_is_function_index_expression (attr))
+	      if (pt_is_function_index_expression (attr)
+		  && is_single_spec && !pt_is_join_expr (attr, &attr_spec_id) && attr_spec_id == name_spec_id)
 		{
 		  const char *attr_str;
 
@@ -7137,7 +7150,10 @@ failure:
  *   to the value (LEAVE) or enforced over the value the client sends as it is (ENFORCE), as the server receives the
  *   value: an auto-parameter's literal, cast here, has its own domain (its session collation); the client casts a user
  *   or derived position's value into the position's domain - a string takes the position's type in the enforced
- *   collation (LEAVE: the value's), any other value passes an ENFORCE cast as it is; a NULL value has no type
+ *   collation (LEAVE: the value's), any other value passes an ENFORCE cast as it is; a NULL value has no type. A
+ *   compilation that does not set the host variables (a PREPARE without values, or a bind type signature compilation,
+ *   which binds a plain NULL) has no value of the position: a context-typed user position's value will come cast into
+ *   its domain, which stands in for it (CBRD-28413)
  */
 static TP_DOMAIN *
 pt_decide_position_collation (PARSER_CONTEXT * parser, int index, TP_DOMAIN * compiled)
@@ -7148,7 +7164,23 @@ pt_decide_position_collation (PARSER_CONTEXT * parser, int index, TP_DOMAIN * co
     }
   const int user = index < parser->host_var_count ? index : parser->host_var_derived_from[index];
   const TP_DOMAIN *value = pt_host_var_value_domain (parser, user);
-  if (value == NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_NULL)
+  if ((value == NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_NULL) && !parser->flag.set_host_var)
+    {
+      /* the compilation does not set the host variables (set_host_var 0): a PREPARE without values, or a bind type
+       * signature compilation (db_bind_value_types ()), which binds a plain NULL. The plan runs with the values of the
+       * later executions, which the client casts into a context-typed user position's domain first; a NULL of them
+       * passes that domain too (expr_k_hostvar () takes it). A NULL the execution sets (set_host_var 1) is NULL at
+       * every execution of its plan: no stand-in. A LEAVE string keeps the collation of the value, unknown before it
+       * comes: no stand-in */
+      const TP_DOMAIN *expected =
+	parser->host_var_expected_domains != NULL ? parser->host_var_expected_domains[user] : NULL;
+      if (pt_host_var_is_context_typed (expected) && !pt_host_var_is_leave_typed (expected))
+	{
+	  value = pt_host_var_position_domain (parser, user);
+	}
+    }
+  if (value == NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_NULL || TP_DOMAIN_TYPE (value) == DB_TYPE_VARIABLE
+      || TP_DOMAIN_TYPE (value) == DB_TYPE_UNKNOWN)
     {
       return &tp_Null_domain;
     }
@@ -7355,6 +7387,9 @@ struct pt_cte_null_reader
 
 /* the readers noted while parser_generate_xasl generates a statement */
 static PT_CTE_NULL_READER *pt_Cte_null_readers = NULL;
+
+/* parser_generate_xasl () is generating: a call made meanwhile is one for a query of the same statement */
+static bool pt_Generating_xasl = false;
 
 /* note regu (and its value list slot) when it reads column pos of a CTE the recursive part is generating, a column
  * the non-recursive part writes NULL-typed (pt_type_cte_null_readers types it later) */
@@ -9257,6 +9292,38 @@ pt_make_regu_arith (const REGU_VARIABLE * arg1, const REGU_VARIABLE * arg2, cons
 }
 
 /*
+ * pt_make_regu_rand () - makes the regu arith of a RAND, DRAND, RANDOM or DRANDOM call
+ *   return: A NULL return indicates an error occurred
+ *   parser(in):
+ *   node(in): the call
+ *   seed(in): regu of the seed
+ *   op(in):
+ *   domain(in):
+ *
+ * Note: a seeded call gets a third operand, 1 when its seed may change from row to row so that the server reseeds on
+ *       every evaluation, 0 when the call keeps one generator (fetch_rand_reseeds ()).
+ */
+static REGU_VARIABLE *
+pt_make_regu_rand (PARSER_CONTEXT * parser, PT_NODE * node, const REGU_VARIABLE * seed, const OPERATOR_TYPE op,
+		   const TP_DOMAIN * domain)
+{
+  REGU_VARIABLE *reseeds = NULL;
+  DB_VALUE value;
+
+  if (node->info.expr.arg1 != NULL)
+    {
+      db_make_int (&value, pt_is_fixed_in_statement (parser, node->info.expr.arg1) ? 0 : 1);
+      reseeds = pt_make_regu_constant (parser, &value, DB_TYPE_INTEGER, NULL);
+      if (reseeds == NULL)
+	{
+	  return NULL;
+	}
+    }
+
+  return pt_make_regu_arith (NULL, seed, reseeds, op, domain);
+}
+
+/*
  * pt_make_regu_pred () - takes a pred expr and makes a special arith
  *			  regu variable, with T_PREDICATE as opcode,
  *			  that holds the predicate expression.
@@ -10072,6 +10139,15 @@ pt_make_regu_subquery (PARSER_CONTEXT * parser, XASL_NODE * xasl, const UNBOX un
 	      regu->type = TYPE_LIST_ID;
 	      regu->value.srlist_id = srlist_id;
 	      srlist_id->list_id = xasl->list_id;
+	      /* an uncorrelated table subquery (ALL, SOME, IN) runs before the block's scans open too, through this
+	       * regu: run at its first evaluation it would start under the page the evaluating scan holds. One that
+	       * reads a block beyond the one it is in would run again for every execution of that block, whether a
+	       * row evaluates it or not: it stays with its first evaluation, and the optimizer keeps its term out of
+	       * the key filter (check_subquery_pre ()) */
+	      if (XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL))
+		{
+		  xasl->precomp_owner_regu = regu;
+		}
 	    }
 	  else
 	    {
@@ -10449,9 +10525,10 @@ pt_set_numbering_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
     }
   else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC)
     {
-      /* don't continue if it's not an expression, function or sort spec (analytic window's ORDER BY ROWNUM and
-       * PARTITION BY ROWNUM) */
-      *continue_walk = PT_STOP_WALK;
+      /* don't walk under a node that is not an expression, function or sort spec (analytic window's ORDER BY ROWNUM
+       * and PARTITION BY ROWNUM), but do walk the nodes after it: a stop here skipped the next arguments of a function
+       * and the next items of a list too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -12381,19 +12458,19 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  break;
 
 		case PT_RAND:
-		  regu = pt_make_regu_arith (NULL, r2, NULL, T_RAND, domain);
+		  regu = pt_make_regu_rand (parser, node, r2, T_RAND, domain);
 		  break;
 
 		case PT_DRAND:
-		  regu = pt_make_regu_arith (NULL, r2, NULL, T_DRAND, domain);
+		  regu = pt_make_regu_rand (parser, node, r2, T_DRAND, domain);
 		  break;
 
 		case PT_RANDOM:
-		  regu = pt_make_regu_arith (NULL, r2, NULL, T_RANDOM, domain);
+		  regu = pt_make_regu_rand (parser, node, r2, T_RANDOM, domain);
 		  break;
 
 		case PT_DRANDOM:
-		  regu = pt_make_regu_arith (NULL, r2, NULL, T_DRANDOM, domain);
+		  regu = pt_make_regu_rand (parser, node, r2, T_DRANDOM, domain);
 		  break;
 
 		case PT_FLOOR:
@@ -18552,8 +18629,8 @@ pt_uncorr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
   if (node->node_type == PT_CTE)
     {
-      /* don't want to include the subqueries from the PT_CTE */
-      *continue_walk = PT_STOP_WALK;
+      /* don't want to include the subqueries from the PT_CTE; its next list is walked above */
+      *continue_walk = PT_SKIP_WALK;
     }
   /* increment level as we dive into subqueries */
   info->level++;
@@ -19064,6 +19141,15 @@ pt_to_outlist (PARSER_CONTEXT * parser, PT_NODE * node_list, SELUPD_LIST ** selu
 		      /* set as linked to regu var */
 		      XASL_SET_FLAG (xasl, XASL_LINK_TO_REGU_VARIABLE);
 		      regu->xasl = xasl;
+		      /* an uncorrelated one runs before the block's scans open, through this regu (pt_make_regu_subquery ()):
+		       * run at its first evaluation it would start under the page the evaluating scan holds, and once in
+		       * every worker of a parallel scan. The flag keeps the order of the list among such items. One that
+		       * reads a block beyond the one it is in stays with the first output row, as a table subquery does */
+		      if (XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL))
+			{
+			  xasl->precomp_owner_regu = regu;
+			  REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_OUTPUT_SUBQUERY);
+			}
 		    }
 
 		  if (xasl->is_single_tuple)
@@ -22983,6 +23069,13 @@ pt_plan_set_query (PARSER_CONTEXT * parser, PT_NODE * node, PROC_TYPE proc_type)
   /* no optimization for now */
   xasl = pt_to_union_proc (parser, node, proc_type);
 
+  if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0 && parser->flag.limit_guess_priced)
+    {
+      /* a member was charged by a LIMIT it saw no value of (CBRD-28454): the first execution plans the statement
+       * again under the values, as pt_plan_query () marks a SELECT */
+      xasl->header.xasl_flag |= (HV_PRED_PLAN_UNPEEKED | LIMIT_GUESS_UNPEEKED);
+    }
+
   return xasl;
 }
 
@@ -23483,15 +23576,26 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
       xasl = pt_to_buildlist_proc (parser, select_node, plan);
     }
 
+  if (qo_plan_priced_limit_guess (plan))
+    {
+      parser->flag.limit_guess_priced = 1;
+    }
+
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, select_node))
+      && (histogram_stmt_has_hv_predicate (parser, select_node) || parser->flag.limit_guess_priced))
     {
       /* the plan was chosen with unbound host-variable predicate markers (default
        * selectivity), e.g. at PREPARE. The first EXECUTE detects this flag and replans
        * once under the actual bind values; the value-bound regeneration runs with
        * set_host_var on, so its plan does not carry the flag and later executions reuse
-       * the fixed plan. */
+       * the fixed plan. A LIMIT the compilation saw no value of and priced by its guess
+       * (qo_plan_priced_limit_guess (), CBRD-28454), in this query or in a subquery planned
+       * before it, is planned again the same way. */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
 
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
@@ -24173,6 +24277,27 @@ error:
   *nump = *sizep = 0;
 
   return -1;
+}
+
+/*
+ * pt_fk_reduced_classes_to_xasl_class_oid_list () - add the classes of the PK tables removed by the FK join
+ *						      elimination to the class OID list of the XASL
+ *   return: same as pt_spec_to_xasl_class_oid_list ()
+ *   parser(in): parser context
+ *   classes(in): PT_NAME list (fk_reduced_classes of a SELECT)
+ *   info(in/out): XASL cache related information
+ */
+static int
+pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes, XASL_SUPP_INFO * info)
+{
+  PT_NODE spec;
+
+  memset (&spec, 0, sizeof (PT_NODE));
+  spec.node_type = PT_SPEC;
+  spec.info.spec.flat_entity_list = classes;
+
+  return pt_spec_to_xasl_class_oid_list (parser, &spec, &info->class_oid_list, &info->class_locks, &info->tcard_list,
+					 &info->n_oid_list, &info->oid_list_size, &info->includes_tde_class);
 }
 
 
@@ -25622,6 +25747,72 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * pt_add_insert_given_defaults () - make an INSERT ... SELECT on a view read, with each row its source has made, the
+ *   DEFAULTs of the view for its last attributes
+ *   return: error code
+ *   parser(in):
+ *   xasl(in/out): INSERT_PROC reading the list of its source (pt_make_aptr_parent_node)
+ *   statement(in): translated insert
+ *   num_source_vals(in): the visible columns of the source
+ *
+ * Note: the scan of the list of the source evaluates the DEFAULTs after DISTINCT or a set operation has made the
+ *   rows. Their value slots follow the visible columns, as the insert reads its values in a row, before the slots of
+ *   the columns ON DUPLICATE KEY UPDATE reads, which are bound before (pt_to_odku_info).
+ */
+static int
+pt_add_insert_given_defaults (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * statement, int num_source_vals)
+{
+  PT_NODE *values = statement->info.insert.default_values;
+  ACCESS_SPEC_TYPE *spec = xasl->spec_list;
+  SYMBOL_INFO *save_symbols = parser->symbols;
+  VAL_LIST *slots;
+  REGU_VARIABLE_LIST regus = NULL;
+  QPROC_DB_VALUE_LIST *link, last;
+  int *offsets;
+  int i;
+
+  assert (spec != NULL && spec->type == TARGET_LIST && xasl->val_list != NULL);
+
+  parser->symbols = pt_symbol_info_alloc ();
+  slots = pt_make_val_list (parser, values);
+  offsets = pt_make_identity_offsets (values);
+  if (parser->symbols != NULL && slots != NULL && offsets != NULL)
+    {
+      regus = pt_to_regu_variable_list (parser, values, UNBOX_AS_VALUE, slots, offsets);
+    }
+  if (offsets != NULL)
+    {
+      free_and_init (offsets);
+    }
+  parser->symbols = save_symbols;
+  if (regus == NULL)
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	}
+      return ER_FAILED;
+    }
+
+  for (link = &xasl->val_list->valp, i = 0; i < num_source_vals && *link != NULL; i++)
+    {
+      link = &(*link)->next;
+    }
+  for (last = slots->valp; last->next != NULL; last = last->next)
+    {
+      ;
+    }
+  last->next = *link;
+  *link = slots->valp;
+  xasl->val_list->val_cnt += slots->val_cnt;
+
+  /* the predicate list reads the columns by position (fetch_val_list); the DEFAULTs are the rest */
+  pt_merge_regu_var_lists (&spec->s.list_node.list_regu_list_rest, regus);
+
+  return NO_ERROR;
+}
+
+/*
  * pt_to_insert_xasl () - Converts an insert parse tree to an XASL tree for insert server execution.
  *
  * return	  : Xasl node.
@@ -25641,7 +25832,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj = NULL;
   SM_CLASS *smclass = NULL;
   HFID *hfid = NULL;
-  int num_vals, num_default_expr;
+  int num_vals, num_default_expr, num_given_defaults = 0;
   int a, i, has_uniques;
   int error = NO_ERROR;
   PT_NODE *hint_arg = NULL;
@@ -25717,6 +25908,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
+  /* an INSERT ... SELECT on a view: the DEFAULTs of the view for the last attributes (pt_add_insert_given_defaults) */
+  num_given_defaults = pt_length_of_list (statement->info.insert.default_values);
+
   error = pt_find_omitted_default_expr (parser, class_obj, attrs, &default_expr_attrs);
   if (error != NO_ERROR)
     {
@@ -25730,7 +25924,8 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       assert (PT_IS_QUERY (query));
 
-      num_vals = pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS);
+      num_vals = pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS)
+	+ num_given_defaults;
       /* also add columns referenced in assignments */
       if (PT_IS_SELECT (query) && statement->info.insert.odku_assignments != NULL)
 	{
@@ -25968,6 +26163,25 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       ASSERT_ERROR_AND_SET (error);
     }
 
+  if (xasl && statement->info.insert.odku_assignments)
+    {
+      /* before the DEFAULTs of a view take their value slots: the assignments read the source by its select list */
+      xasl->proc.insert.odku = pt_to_odku_info (parser, statement, xasl);
+      if (xasl->proc.insert.odku == NULL)
+	{
+	  if (pt_has_error (parser))
+	    {
+	      pt_report_to_ersys (parser, PT_SEMANTIC);
+	    }
+	  return NULL;
+	}
+    }
+
+  if (xasl != NULL && error >= NO_ERROR && num_given_defaults > 0)
+    {
+      error = pt_add_insert_given_defaults (parser, xasl, statement, num_vals - num_given_defaults);
+    }
+
   if (xasl != NULL && error >= NO_ERROR)
     {
       error = pt_to_constraint_pred (parser, xasl, statement->info.insert.spec, non_null_attrs, attrs, 0);
@@ -26067,19 +26281,6 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    {
 	      XASL_SET_FLAG (xasl, XASL_INCLUDES_TDE_CLASS);
 	    }
-	}
-    }
-
-  if (xasl && statement->info.insert.odku_assignments)
-    {
-      xasl->proc.insert.odku = pt_to_odku_info (parser, statement, xasl);
-      if (xasl->proc.insert.odku == NULL)
-	{
-	  if (pt_has_error (parser))
-	    {
-	      pt_report_to_ersys (parser, PT_SEMANTIC);
-	    }
-	  return NULL;
 	}
     }
 
@@ -28256,12 +28457,16 @@ pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, statement))
+      && (histogram_stmt_has_hv_predicate (parser, statement) || parser->flag.limit_guess_priced))
     {
       /* same contract as the SELECT producer in pt_plan_query (): the plan was chosen with
        * unbound host-variable predicate markers, so the first execution replans once under
        * the actual bind values */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
   if (xasl != NULL && histogram_bind_watch_candidate (parser, statement))
     {
@@ -29136,12 +29341,16 @@ cleanup:
     }
 
   if (xasl != NULL && !parser->flag.set_host_var && parser->host_var_count > 0
-      && histogram_stmt_has_hv_predicate (parser, statement))
+      && (histogram_stmt_has_hv_predicate (parser, statement) || parser->flag.limit_guess_priced))
     {
       /* same contract as the SELECT producer in pt_plan_query (): the plan was chosen with
        * unbound host-variable predicate markers, so the first execution replans once under
        * the actual bind values */
       xasl->header.xasl_flag |= HV_PRED_PLAN_UNPEEKED;
+      if (parser->flag.limit_guess_priced)
+	{
+	  xasl->header.xasl_flag |= LIMIT_GUESS_UNPEEKED;
+	}
     }
   if (xasl != NULL && histogram_bind_watch_candidate (parser, statement))
     {
@@ -29652,9 +29861,13 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	{
 	  /* fill in XASL cache related information; list of class OIDs used in this XASL */
 	  if (xasl
-	      && pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
-						 &info->class_locks, &info->tcard_list, &info->n_oid_list,
-						 &info->oid_list_size, &info->includes_tde_class) < 0)
+	      && (pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
+						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
+						  &info->oid_list_size, &info->includes_tde_class) < 0
+		  || (node->info.query.q.select.fk_reduced_classes != NULL
+		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
+								       node->info.query.q.select.fk_reduced_classes,
+								       info) < 0)))
 	    {
 	      /* might be memory allocation error */
 	      PT_INTERNAL_ERROR (parser, "generate xasl");
@@ -29694,12 +29907,20 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
   bool is_system_generated_stmt;
   PT_COLLECTED_CLASS_OIDS outer;
   bool class_oids_failed = false;
+  bool nested = pt_Generating_xasl;
 
   assert (parser != NULL && node != NULL);
 
   next = node->next;
   node->next = NULL;
   parser->dbval_cnt = 0;
+  if (!nested)
+    {
+      /* a call made while another generates (a subquery pt_to_regu_variable () finds no XASL of) keeps the mark the
+       * queries planned before it left for the statement that holds them (CBRD-28454) */
+      parser->flag.limit_guess_priced = 0;
+    }
+  pt_Generating_xasl = true;
 
   is_system_generated_stmt = node->flag.is_system_generated_stmt;
 
@@ -29714,6 +29935,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
    * and propagate the error messages */
   if (parser->flag.abort || node == NULL)
     {
+      pt_Generating_xasl = nested;
       return NULL;
     }
 
@@ -29860,6 +30082,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
     }
 
   pt_pop_collected_class_oids (&outer);
+  pt_Generating_xasl = nested;
   if (class_oids_failed)
     {
       return NULL;
@@ -30268,7 +30491,8 @@ pt_set_qprior_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
   else if (node->node_type == PT_SELECT || node->node_type == PT_UNION || node->node_type == PT_DIFFERENCE
 	   || node->node_type == PT_INTERSECTION)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
