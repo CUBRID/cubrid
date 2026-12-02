@@ -8608,6 +8608,24 @@ la_flush_repl_items (bool immediate, LA_STATS * stats, const OID * marker_class_
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_FAILED_TO_FLUSH_REPL_ITEMS, 1, error);
 	  er_stack_pop ();
 
+	  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+	    {
+	      /* A deadlock victim: xlocator_repl_force failed the whole call and the slave transaction is rolled back.
+	       * The serial applier got the victim as a row error and reconnected in the process; return the error
+	       * util_cs connects again on, so that the applier is not restarted as a new process. The macro also takes
+	       * ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED, a transaction aborted as the server went down, which is the
+	       * same case: the whole slave transaction is rolled back, so neither can be skipped as a row error by
+	       * ha_applylogdb_ignore_error_list, and both are applied again after the reconnection. */
+	      snprintf (buf, sizeof (buf),
+			"applylogdb will reconnect to server due to a failure in flushing changes. server error: %d",
+			error);
+	      er_stack_push ();
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buf);
+	      er_stack_pop ();
+
+	      return ER_LC_PARTIALLY_FAILED_TO_FLUSH;
+	    }
+
 	  return ER_LC_FAILED_TO_FLUSH_REPL_ITEMS;
 	}
 
@@ -13813,7 +13831,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   while (la_applier_need_shutdown == false);
 
   /* stopped by a worker's error and by nothing before it: return that error, so applylogdb does not exit with
-   * success and util_cs connects again when it is a server or flush error */
+   * success and util_cs connects again when it is a server error or ER_LC_PARTIALLY_FAILED_TO_FLUSH (a deadlock
+   * victim included, see la_flush_repl_items); other errors end the process for the heartbeat to restart it */
   if (error == NO_ERROR)
     {
       error = la_Worker_exit_error;
