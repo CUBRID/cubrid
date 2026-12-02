@@ -265,7 +265,7 @@ static void log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPP
 						   const void *data, TDE_ALGORITHM tde_algo);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
-static void log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, UINT64 unit_key_hash);
+static void log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa,
 					  LOG_RECTYPE iscommitted, enum LOG_PRIOR_LSA_LOCK with_lock);
 static void log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted,
@@ -4844,7 +4844,6 @@ void
 log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
 			   int data_size, const char *data, bool by_keys, size_t key_begin, LOG_LSA * sysop_end_lsa_out)
 {
-  UINT64 unit_key_hash = 0;
   wset_dependency_candidate candidate;
 
   assert (tdes != NULL && sysop_end_lsa_out != NULL);
@@ -4853,16 +4852,6 @@ log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYS
   if (by_keys)
     {
       wset_order_probe_keys (tdes, key_begin, &candidate);
-      /* one key, possibly collected more than once (an INCR of two columns of one row) */
-      unit_key_hash = tdes->wset_entries[key_begin].hash;
-      for (size_t i = key_begin; i < tdes->wset_entries.size (); i++)
-	{
-	  if (tdes->wset_entries[i].kind != LOG_WSET_KIND_WRITE || tdes->wset_entries[i].hash != unit_key_hash)
-	    {
-	      unit_key_hash = 0;
-	      break;
-	    }
-	}
     }
 
   /* Both records must be ready before either is appended. Preparation can allocate and fix a TDE header page. */
@@ -4893,7 +4882,6 @@ log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYS
     }
   LOG_REC_WSET_LABEL *label = (LOG_REC_WSET_LABEL *) label_node->data_header;
   LSA_COPY (&label->dependency_lsa, &tdes->wset_dependency_lsa);
-  label->unit_key_hash = unit_key_hash;
   (void) prior_lsa_next_record_with_lock (thread_p, label_node, tdes);
   *sysop_end_lsa_out = prior_lsa_next_record_with_lock (thread_p, end_node, tdes);
   assert (!LSA_ISNULL (sysop_end_lsa_out));
@@ -5052,7 +5040,7 @@ log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, L
   /* Re-read the boundaries in log order: clear or a barrier may have raised the history floor since probing.
    * Only constant-time correction remains here; label, commit and baseline still change atomically. */
   wset_order_resolve_dependency (tdes, &candidate, &tdes->wset_dependency_lsa);
-  log_append_wset_label_with_lock (thread_p, tdes, 0);
+  log_append_wset_label_with_lock (thread_p, tdes);
   log_append_commit_log_with_lock (thread_p, tdes, commit_lsa);
   wset_order_record_commit (tdes, commit_lsa);
 
@@ -5063,14 +5051,13 @@ log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, L
  * log_append_wset_label_with_lock - append the writeset dependency label record
  *
  *   tdes(in): transaction whose selected writeset dependency is carried
- *   unit_key_hash(in): hash of the only key of an independent replication unit ordered by keys, or 0
  *
  * NOTE: Appended inside prior_lsa_mutex, immediately before the transaction's commit record.
  *       No-op for crash recovery; read by the replication applier to set the apply task's
  *       dependency_lsa.
  */
 static void
-log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, UINT64 unit_key_hash)
+log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   LOG_REC_WSET_LABEL *wset_label;
   LOG_PRIOR_NODE *node;
@@ -5084,7 +5071,6 @@ log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, UINT6
 
   wset_label = (LOG_REC_WSET_LABEL *) node->data_header;
   LSA_COPY (&wset_label->dependency_lsa, &tdes->wset_dependency_lsa);
-  wset_label->unit_key_hash = unit_key_hash;
 
   (void) prior_lsa_next_record_with_lock (thread_p, node, tdes);
 }

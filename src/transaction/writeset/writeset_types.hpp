@@ -33,7 +33,7 @@
  * commit_lsa: the unit's ending log position; ordering uses LSAs, not integer sequence numbers.
  * dependency_lsa: the position through which earlier apply units must complete before this unit executes.
  * write_lsa/ref_lsa: the latest commit_lsa published to a key's WRITE/REF slot.
- * Label: LOG_DUMMY_WSET_LABEL, carrying the dependency_lsa and an optional independent-unit key hash.
+ * Label: LOG_DUMMY_WSET_LABEL, carrying the dependency_lsa.
  * SYSOP fragment: replication items separated from the outer transaction at an independent SYSOP_END.
  * Task/result: a worker submission and its outcome; a task may include merged SYSOP fragments.
  * dispatch_seq: the integer assigned at dispatch to match a result with its in-flight entry for retire.
