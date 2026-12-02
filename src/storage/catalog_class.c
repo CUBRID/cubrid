@@ -175,17 +175,11 @@ static int catcls_replace_entry_oid (THREAD_ENTRY * thread_p, OID * entry_class_
 static int catcls_get_or_value_from_partition (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VALUE * value_p);
 static int catcls_filter_attflag (int or_flags);
 
-static void catcls_set_or_value_timestamps (OR_VALUE * value_p);
-static void catcls_update_or_value_updated_time (OR_VALUE * value_p);
-static void catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p);
+static void catcls_copy_or_value_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p);
 static void catcls_update_or_value_class_stats_fields (OR_VALUE * value_p, unsigned int ci_time_stamp,
 						       bool with_fullscan);
 static int catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p);
 
-static int _gv_ct_Class_created_time_idx = -1;
-static int _gv_ct_Class_updated_time_idx = -1;
-static int _gv_ct_Index_created_time_idx = -1;
-static int _gv_ct_Index_updated_time_idx = -1;
 static int _gv_ct_Class_checked_time_idx = -1;
 static int _gv_ct_Class_statistics_strategy_idx = -1;
 
@@ -3872,11 +3866,6 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       COPY_OID (root_oid_p, oid_p);
     }
 
-  if (OID_EQ (class_oid_p, &ct_Class.cc_classoid) || OID_EQ (class_oid_p, &ct_Index.cc_classoid))
-    {
-      catcls_set_or_value_timestamps (value_p);
-    }
-
   for (attrs = value_p->sub.value, i = 0; i < value_p->sub.count; i++)
     {
       if (IS_SUBSET (attrs[i]))
@@ -4071,73 +4060,19 @@ error:
 }
 
 static void
-catcls_set_or_value_timestamps (OR_VALUE * value_p)
+catcls_copy_or_value_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p)
 {
-  DB_VALUE datetime_val;
-  DB_DATETIME *datetime;
-  int created_time_idx, updated_time_idx;
-
-  if (OID_EQ (&value_p->id.classoid, &ct_Class.cc_classoid))
-    {
-      created_time_idx = CT_CLASS_CREATED_TIME_INDEX;
-      updated_time_idx = CT_CLASS_UPDATED_TIME_INDEX;
-    }
-  else
-    {
-      /* OID_EQ(value_p->id.classoid, &ct_Index.cc_classoid) */
-      created_time_idx = CT_INDEX_CREATED_TIME_INDEX;
-      updated_time_idx = CT_INDEX_UPDATED_TIME_INDEX;
-    }
-
-  db_sys_datetime (&datetime_val);
-  datetime = db_get_datetime (&datetime_val);
-
-  db_make_datetime (&value_p->sub.value[created_time_idx].value, datetime);
-  db_make_datetime (&value_p->sub.value[updated_time_idx].value, datetime);
-}
-
-static void
-catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p)
-{
-  int created_time_idx, updated_time_idx;
-  DB_DATETIME *created_time_dt = NULL;
-  DB_DATETIME *updated_time_dt = NULL;
   OR_VALUE *new_value = value_p->sub.value;
   OR_VALUE *old_value = old_value_p->sub.value;
 
-  if (OID_EQ (&value_p->id.classoid, &ct_Class.cc_classoid))
+  if (!db_value_is_null (&old_value[_gv_ct_Class_checked_time_idx].value) &&
+      !db_value_is_null (&old_value[_gv_ct_Class_statistics_strategy_idx].value))
     {
-      if (!db_value_is_null (&old_value[_gv_ct_Class_checked_time_idx].value) &&
-	  !db_value_is_null (&old_value[_gv_ct_Class_statistics_strategy_idx].value))
-	{
-	  db_make_datetime (&new_value[_gv_ct_Class_checked_time_idx].value,
-			    db_get_datetime (&old_value[_gv_ct_Class_checked_time_idx].value));
-	  db_make_int (&new_value[_gv_ct_Class_statistics_strategy_idx].value,
-		       db_get_int (&old_value[_gv_ct_Class_statistics_strategy_idx].value));
-	}
-      created_time_idx = _gv_ct_Class_created_time_idx;
-      updated_time_idx = _gv_ct_Class_updated_time_idx;
+      db_make_datetime (&new_value[_gv_ct_Class_checked_time_idx].value,
+			db_get_datetime (&old_value[_gv_ct_Class_checked_time_idx].value));
+      db_make_int (&new_value[_gv_ct_Class_statistics_strategy_idx].value,
+		   db_get_int (&old_value[_gv_ct_Class_statistics_strategy_idx].value));
     }
-  else
-    {
-      /* OID_EQ(value_p->id.classoid, &ct_Index.cc_classoid) */
-      created_time_idx = _gv_ct_Index_created_time_idx;
-      updated_time_idx = _gv_ct_Index_updated_time_idx;
-    }
-
-  created_time_dt = db_get_datetime (&old_value[created_time_idx].value);
-  updated_time_dt = db_get_datetime (&old_value[updated_time_idx].value);
-
-  db_make_datetime (&new_value[created_time_idx].value, created_time_dt);
-  db_make_datetime (&new_value[updated_time_idx].value, updated_time_dt);
-}
-
-static void
-catcls_update_or_value_updated_time (OR_VALUE * value_p)
-{
-  int updated_time_idx = OID_EQ (&value_p->id.classoid, &ct_Class.cc_classoid) ?
-    _gv_ct_Class_updated_time_idx : _gv_ct_Index_updated_time_idx;
-  db_sys_datetime (&value_p->sub.value[updated_time_idx].value);
 }
 
 static void
@@ -4197,9 +4132,9 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       goto error;
     }
 
-  if (OID_EQ (class_oid_p, &ct_Class.cc_classoid) || OID_EQ (class_oid_p, &ct_Index.cc_classoid))
+  if (OID_EQ (class_oid_p, &ct_Class.cc_classoid))
     {
-      catcls_copy_or_value_times_and_statistics (value_p, old_value_p);
+      catcls_copy_or_value_statistics (value_p, old_value_p);
     }
 
   /* update old_value */
@@ -4249,11 +4184,6 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
   if (uflag == true)
     {
       HEAP_OPERATION_CONTEXT update_context;
-
-      if (OID_EQ (class_oid_p, &ct_Class.cc_classoid) || OID_EQ (class_oid_p, &ct_Index.cc_classoid))
-	{
-	  catcls_update_or_value_updated_time (value_p);
-	}
 
       record.length = catcls_guess_record_length (value_p);
       record.area_size = record.length;
@@ -4663,13 +4593,10 @@ static int
 catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p)
 {
   OID *ct_Class_oid_p = &ct_Class.cc_classoid;
-  OID *ct_Index_oid_p = &ct_Index.cc_classoid;
   int error = NO_ERROR;
-  REPR_ID ct_Class_repr_id, ct_Index_repr_id;
+  REPR_ID ct_Class_repr_id;
   DISK_REPR *ct_Class_repr_p = NULL;
-  DISK_REPR *ct_Index_repr_p = NULL;
   DISK_ATTR *ct_Class_fixed_p = NULL;
-  DISK_ATTR *ct_Index_fixed_p = NULL;
 
   error = catalog_get_last_representation_id (thread_p, ct_Class_oid_p, &ct_Class_repr_id);
   if (error != NO_ERROR)
@@ -4686,15 +4613,7 @@ catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p)
   ct_Class_fixed_p = ct_Class_repr_p->fixed;
   for (int i = 0; i < ct_Class_repr_p->n_fixed; i++)
     {
-      if (ct_Class_fixed_p[i].id == ct_Class.cc_atts[CT_CLASS_CREATED_TIME_INDEX].ca_id)
-	{
-	  _gv_ct_Class_created_time_idx = i;
-	}
-      else if (ct_Class_fixed_p[i].id == ct_Class.cc_atts[CT_CLASS_UPDATED_TIME_INDEX].ca_id)
-	{
-	  _gv_ct_Class_updated_time_idx = i;
-	}
-      else if (ct_Class_fixed_p[i].id == ct_Class.cc_atts[CT_CLASS_CHECKED_TIME_INDEX].ca_id)
+      if (ct_Class_fixed_p[i].id == ct_Class.cc_atts[CT_CLASS_CHECKED_TIME_INDEX].ca_id)
 	{
 	  _gv_ct_Class_checked_time_idx = i;
 	}
@@ -4704,42 +4623,11 @@ catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p)
 	}
     }
 
-  assert (_gv_ct_Class_created_time_idx != -1);
-  assert (_gv_ct_Class_updated_time_idx != -1);
   assert (_gv_ct_Class_checked_time_idx != -1);
   assert (_gv_ct_Class_statistics_strategy_idx != -1);
 
-  error = catalog_get_last_representation_id (thread_p, ct_Index_oid_p, &ct_Index_repr_id);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-  ct_Index_repr_p = catalog_get_representation (thread_p, ct_Index_oid_p, ct_Index_repr_id, NULL);
-  if (ct_Index_repr_p == NULL)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      goto end;
-    }
-
-  ct_Index_fixed_p = ct_Index_repr_p->fixed;
-  for (int i = 0; i < ct_Index_repr_p->n_fixed; i++)
-    {
-      if (ct_Index_fixed_p[i].id == ct_Index.cc_atts[CT_INDEX_CREATED_TIME_INDEX].ca_id)
-	{
-	  _gv_ct_Index_created_time_idx = i;
-	}
-      else if (ct_Index_fixed_p[i].id == ct_Index.cc_atts[CT_INDEX_UPDATED_TIME_INDEX].ca_id)
-	{
-	  _gv_ct_Index_updated_time_idx = i;
-	}
-    }
-
-  assert (_gv_ct_Index_created_time_idx != -1);
-  assert (_gv_ct_Index_updated_time_idx != -1);
-
 end:
   catalog_free_representation_and_init (ct_Class_repr_p);
-  catalog_free_representation_and_init (ct_Index_repr_p);
 
   return error;
 }
