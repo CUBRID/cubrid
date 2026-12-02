@@ -100,7 +100,8 @@ public class DeclParamIn extends DeclParam {
         // the text as written, which the server parses and evaluates as an SQL expression
         // (getText () would join the tokens without the spaces between them)
         ParserRuleContext c = defaultVal.ctx;
-        return c.start.getInputStream()
+        return c.start
+                .getInputStream()
                 .getText(Interval.of(c.start.getStartIndex(), c.stop.getStopIndex()));
     }
 }
