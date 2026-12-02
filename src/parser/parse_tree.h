@@ -962,13 +962,27 @@ struct trace_json_t;
  functions to manipulate it and put these in the tables. Else crash and burn.
 */
 
-/* enumeration for parser_walk_tree() */
+/* enumeration for parser_walk_tree()
+ *
+ * A pre function sets the mode for the node it is called on; the mode applies to that node only, every node is
+ * entered in PT_CONTINUE_WALK whatever an earlier node set.
+ *   PT_CONTINUE_WALK: walk the children, the or_next list and the next list of the node
+ *   PT_LEAF_WALK:     walk the children and the or_next list, not the next list
+ *   PT_LIST_WALK:     walk the or_next list and the next list, not the children
+ *   PT_SKIP_WALK:     walk none of them; the walk goes on with the rest of the tree
+ *   PT_STOP_WALK:     end the walk; no node is entered after it, and the nodes already entered get their post
+ *                     function, which may set another mode to go on with the walk after that node.  The children,
+ *                     the or_next list and the next list of a node are walked before its post, so the ones a stop
+ *                     skipped stay skipped: a pre that stops at a node and a post that goes on at it skip the node
+ *                     as PT_SKIP_WALK does, its next list included
+ */
 enum
 {
   PT_STOP_WALK = 0,
   PT_CONTINUE_WALK,
   PT_LEAF_WALK,
-  PT_LIST_WALK
+  PT_LIST_WALK,
+  PT_SKIP_WALK
 };
 
 enum
@@ -1706,7 +1720,10 @@ typedef enum
   PT_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x80000,	/* a DML target left to the force-phase reevaluation; locked
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
-  PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000	/* the spec's index scan reads its heap rows through a bitmap */
+  PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000	/* the dblink rewrite found the name the statement gave the spec not to be a
+					 * synonym, and the class prefetches of the compilation do not ask again;
+					 * unset: not checked, or a synonym */
 } PT_SPEC_FLAG;
 
 typedef enum
@@ -2534,6 +2551,11 @@ struct pt_expr_info
 					 * by type checking or restored from a Compact DEFAULT Tree; the node's own
 					 * value, not its operands' (pt_get_expr_tree_volatility combines them) */
   int expr_si_requirement;	/* SI requirement of that overload (bitmask of PT_SI_REQUIREMENT bits) */
+  bool rand_reseeds;		/* a seeded random call the client evaluates: its seed may change from row to row, so
+				 * every evaluation reseeds */
+  UINT64 rand_execution;	/* the statement execution (parser->rand_execution) that decided rand_reseeds and, for a
+				 * fixed seed, seeded rand_buf; 0 for none; a copy starts with none */
+  struct drand48_data rand_buf;	/* a fixed-seed call's generator, as the server keeps one in the arithmetic node */
 };
 
 /* FILE PATH INFO */
@@ -2647,6 +2669,8 @@ struct pt_insert_info
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */
   PT_NODE *odku_non_null_attrs;	/* attributes with not null constraint in odku assignments */
+  PT_NODE *default_values;	/* INSERT ... SELECT on a view: the DEFAULTs of the view for the last attributes of
+				 * attr_list, which the statement leaves out; the source does not select them */
   int has_uniques;		/* class has unique constraints */
   SERVER_INSERT_ALLOWED server_allowed;	/* is insert allowed on server */
   unsigned execute_with_commit_allowed:1;	/* true, if execute with commit allowed. */
@@ -2856,6 +2880,7 @@ struct pt_name_info
   const char *resolved;		/* the string of the resolved name */
   DB_OBJECT *db_object;		/* the object, if this is a class or instance */
   int db_object_chn;
+  int chn_schema_undo_epoch;	/* tran_get_schema_undo_epoch () when db_object_chn was recorded */
   DB_OBJECT *virt_object;	/* the top level view this this class is being viewed through. */
   SM_PARTITION *partition;	/* partition info reference */
   PT_NODE *path_correlation;	/* as in a.b.c [path_correlation].d.e.f */
@@ -3021,6 +3046,7 @@ struct pt_select_info
   PT_NODE *use_merge;		/* PT_NAME (list) */
   PT_NODE *no_use_hash;		/* PT_NAME (list) */
   PT_NODE *use_hash;		/* PT_NAME (list) */
+  PT_NODE *fk_reduced_classes;	/* PT_NAME (list), classes of the PK tables removed by the FK join elimination */
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_NODE *jdbc_life_time;	/* jdbc cache life time */
   struct qo_summary *qo_summary;
@@ -4138,6 +4164,10 @@ struct pt_static_sql_star
   PT_STATIC_SQL_STAR *next;
 };
 
+/* parser->rand_execution outside any statement execution; each seeded random call evaluated there is a statement of
+ * its own */
+#define PT_RAND_OUTSIDE_EXECUTION 1
+
 struct parser_context
 {
   PT_INT_FUNCTION next_char;	/* the next character function */
@@ -4240,15 +4270,14 @@ struct parser_context
 
   long int lrand;		/* integer random value used by rand() */
   double drand;			/* floating-point random value used by drand() */
+  UINT64 rand_execution;	/* the statement execution running now, for the fixed-seed random calls' generators;
+				 * PT_RAND_OUTSIDE_EXECUTION when none runs */
+  UINT64 rand_executions;	/* the last number given to a statement execution; never given twice */
   UINT64 uuidv7_last_ms;	/* last used millisecond timestamp for local UUIDv7 generation */
   UINT8 uuidv7_seq;		/* local UUIDv7 sequence within the same millisecond */
   struct pt_cdt_registry_entry *cdt_registry;	/* CDT registry: rehydrated Compact DEFAULT Trees, one per
 						 * attribute per parser (pt_cdt_registry_tree); a parser_alloc'd
 						 * list released with the parser, NULL until used */
-  struct pt_rand_state **rand_states;	/* while set, each seeded RAND/DRAND/RANDOM/DRANDOM call keeps its
-					 * generator in this list (pt_evaluate_seeded_rand); NULL otherwise */
-  struct pt_rand_state **default_rand_states;	/* while set, a DEFAULT grafted into an expression is evaluated
-						 * with this list as rand_states; NULL otherwise */
 
   COMPILE_CONTEXT context;
   struct xasl_node *parent_proc_xasl;
@@ -4269,6 +4298,7 @@ struct parser_context
   int static_sql_edit_status;	/* 0: not collected, 1: collected, -1: can not be expressed as text edits */
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
+  char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
 
   HIDE_PWD_INFO hide_pwd_info;
@@ -4300,6 +4330,7 @@ struct parser_context
     unsigned is_system_generated_stmt:1;
     unsigned is_auto_commit:1;	/* set to true, if auto commit. */
     unsigned is_parsing_static_sql:1;	/* For PL/CSQL's static SQL: parameterize PL/CSQL variable symbols (to host variable) */
+    unsigned is_in_only_bind:1;	/* the USING values of EXECUTE IMMEDIATE or a SQL EXECUTE are IN values only */
     unsigned is_unloading_plcsql_def:1;
     unsigned is_parsing_trigger:1;
     unsigned bind_signature_changed:1;	/* CBRD-27583: a value pushed into a value-typed position has another type

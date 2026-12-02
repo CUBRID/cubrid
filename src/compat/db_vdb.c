@@ -1112,6 +1112,10 @@ db_open_buffer_local (const char *buffer)
 	{
 	  session->parser->flag.is_parsing_static_sql = 1;
 	}
+      if (g_open_buffer_control_flags & PARSER_FOR_IN_ONLY_BIND)
+	{
+	  session->parser->flag.is_in_only_bind = 1;
+	}
 
       session->statements = parser_parse_string_with_escapes (session->parser, buffer, false);
       if (session->statements)
@@ -3024,6 +3028,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
 
   typed->include_oid = session->include_oid;
   typed->parser->flag.is_holdable = old_parser->flag.is_holdable;
+  typed->parser->flag.is_in_only_bind = old_parser->flag.is_in_only_bind;
   typed->parser->flag.is_auto_commit = old_parser->flag.is_auto_commit;
   typed->parser->flag.return_generated_keys = old_parser->flag.return_generated_keys;
   typed->parser->flag.is_xasl_pinned_reference = old_parser->flag.is_xasl_pinned_reference;
@@ -5090,6 +5095,20 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
   int err;
   unsigned int save_recompile = statement->flag.recompile;
   int save_level;
+  DB_CLASS_MODIFICATION_STATUS cls_status;
+
+  /* a FK join elimination of the kept tree holds only while the removed PK tables keep their schema */
+  cls_status = pt_has_modified_fk_reduced_class (parser, statement);
+  if (cls_status == DB_CLASS_MODIFIED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+  else if (cls_status == DB_CLASS_ERROR)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
 
   if (statement->xasl_id != NULL)
     {
@@ -5299,6 +5318,12 @@ compile_text:
     }
 
   new_session->is_subsession_for_prepared = true;
+  /* The USING values are values, not variables, so an OUT or IN OUT parameter cannot return into them.
+   * jsp_check_out_args_of_call rejects them there. */
+  if (statement->info.execute.using_list != NULL)
+    {
+      new_session->parser->flag.is_in_only_bind = 1;
+    }
   /* CBRD-27583: the second compilation of this signature, when the bind converts a value of the first one into another
    * type than it planned the position with (a SELECT compiled before its values are bound); the first one stays among
    * the subsessions */

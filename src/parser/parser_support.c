@@ -1840,7 +1840,8 @@ pt_check_instnum_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 {
   if (node->node_type == PT_SELECT)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it: a stop here skipped the next list of the subquery too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -1885,7 +1886,8 @@ pt_check_groupbynum_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 {
   if (node->node_type == PT_SELECT)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it: a stop here skipped the next list of the subquery too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -1930,7 +1932,8 @@ pt_check_orderbynum_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 {
   if (node->node_type == PT_SELECT)
     {
-      *continue_walk = PT_STOP_WALK;
+      /* not in the subquery, but in the nodes after it: a stop here skipped the next list of the subquery too */
+      *continue_walk = PT_LIST_WALK;
     }
 
   return node;
@@ -2872,9 +2875,12 @@ pt_is_filtering_skip_and_or (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   if (pt_is_filtering_predicate (parser, node))
     {
       *already_found_filtering = true;
+      *continue_walk = PT_STOP_WALK;
+      return node;
     }
 
-  *continue_walk = PT_STOP_WALK;
+  /* a leaf of the AND/OR tree: not under it, but the leaves after it are still checked */
+  *continue_walk = PT_LIST_WALK;
 
   return node;
 }
@@ -13884,6 +13890,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP synonym_mop = NULL;
   int error = NO_ERROR;
+  bool is_qualified;
 
   if (spec->node_type != PT_SPEC || spec->info.spec.remote_server_name != NULL || spec->info.spec.entity_name == NULL)
     {
@@ -13894,6 +13901,17 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
   class_name = (char *) spec->info.spec.entity_name->info.name.original;
   if (class_name == NULL)
     {
+      return spec;
+    }
+
+  /* a qualified name keeps its owner in resolved until pt_set_user_specified_name () joins the two after this rewrite;
+   * an answer about the name without its owner is not kept for such a spec */
+  is_qualified = spec->info.spec.entity_name->info.name.resolved != NULL;
+  if ((spec->info.spec.flag & PT_SPEC_FLAG_NOT_SYNONYM) || (!is_qualified && pt_is_locked_class_name (class_name)))
+    {
+      /* no synonym: clear the error state as a lookup that finds no synonym does */
+      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+      er_clear ();
       return spec;
     }
 
@@ -13941,6 +13959,10 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	{
 	  er_clear ();
 	  error = NO_ERROR;
+	  if (!is_qualified)
+	    {
+	      spec->info.spec.flag = (PT_SPEC_FLAG) (spec->info.spec.flag | PT_SPEC_FLAG_NOT_SYNONYM);
+	    }
 	}
     }
 
@@ -16758,4 +16780,33 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->static_sql_edits = list.edits;
   parser->static_sql_edit_count = list.count;
   parser->static_sql_edit_status = 1;
+}
+
+/*
+ * pt_keep_static_sql_tree () - keep what the rewritten query of a PL/CSQL static SQL needs from the statement right
+ *				after name resolution
+ *   return: none
+ *   parser(in):
+ *   statement(in): the statement right after name resolution
+ *
+ * Note: an INSERT given the DEFAULTs of a view is printed before view translation: the compiled tree names the base
+ *	 class, and the DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
+ */
+void
+pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  unsigned int save_custom;
+
+  if (statement == NULL)
+    {
+      return;
+    }
+
+  if (statement->node_type == PT_INSERT && statement->info.insert.default_values != NULL)
+    {
+      save_custom = parser->custom_print;
+      parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
+      parser->static_sql_untranslated_text = parser_print_tree (parser, statement);
+      parser->custom_print = save_custom;
+    }
 }

@@ -566,9 +566,9 @@ is_stmt_based_repl_type (const PT_NODE * node)
  * built for a class, VOLATILE ones once per row, by walking the set itself.
  * Re-evaluating the SAME tree per row is safe because pt_evaluate_tree recomputes
  * volatile leaves (UUID/...) on every call and never memoizes a result onto the
- * node.  A seeded RAND/DRAND/RANDOM/DRANDOM keeps its generator in rand_states
- * instead, one per call node, so it advances per row as on the server; the states
- * last for the whole statement, across a rebuild for another (partition) class.
+ * node.  A seeded RAND/DRAND/RANDOM/DRANDOM with a fixed seed keeps its generator
+ * in the call node for the statement execution, so it advances per row as on the
+ * server.
  * The set is owned by the row-loop owner (do_insert_template,
  * insert_subquery_results) and is the only place a DEFAULT is evaluated on this
  * path (do_evaluate_row_default_expr_for_otemplate).
@@ -596,8 +596,6 @@ struct cdt_eval_set
 				 * trigger altering the class) rebuilds the attributes of smclass in place */
   int count;			/* number of residual entries */
   CDT_EVAL_ENTRY *entries;
-  struct pt_rand_state *rand_states;	/* seeded random generators of the DEFAULTs of this statement, those in
-					 * its ON DUPLICATE KEY UPDATE assignments too (pt_free_rand_states) */
   MOP class_mop;		/* the object of smclass, to tell at release whether smclass is still its cached class */
 };
 
@@ -677,7 +675,6 @@ do_clear_cdt_eval_set (CDT_EVAL_SET * eval_set)
       return;
     }
   do_release_cdt_eval_entries (eval_set);
-  pt_free_rand_states (&eval_set->rand_states);
 }
 
 /*
@@ -783,22 +780,18 @@ do_build_cdt_eval_set (PARSER_CONTEXT * parser, SM_CLASS * smclass, const DB_OTM
  * do_evaluate_cdt () - evaluate one rehydrated residual DEFAULT tree
  *	and refresh the attribute's in-memory default value with the result, cast to
  *	the attribute domain.  att->default_value.value is what the object template
- *	consumes (populate_defaults).  Seeded random calls in the tree draw on
- *	rand_states (see CDT_EVAL_SET).
+ *	consumes (populate_defaults).
  *   return: NO_ERROR or ER_code
  */
 static int
-do_evaluate_cdt (PARSER_CONTEXT * parser, SM_ATTRIBUTE * att, PT_NODE * residual, struct pt_rand_state **rand_states)
+do_evaluate_cdt (PARSER_CONTEXT * parser, SM_ATTRIBUTE * att, PT_NODE * residual)
 {
   DB_VALUE default_value;
   TP_DOMAIN_STATUS dom_status;
-  struct pt_rand_state **save_rand_states = parser->rand_states;
   int error;
 
   db_make_null (&default_value);
-  parser->rand_states = rand_states;
   pt_evaluate_tree (parser, residual, &default_value, 1);
-  parser->rand_states = save_rand_states;
   if (pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_EXECUTION);
@@ -846,7 +839,7 @@ do_evaluate_stable_cdts (PARSER_CONTEXT * parser, CDT_EVAL_SET * eval_set)
 	{
 	  continue;
 	}
-      error = do_evaluate_cdt (parser, eval_set->entries[j].att, eval_set->entries[j].tree, &eval_set->rand_states);
+      error = do_evaluate_cdt (parser, eval_set->entries[j].att, eval_set->entries[j].tree);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -901,7 +894,7 @@ do_evaluate_row_default_expr_for_otemplate (PARSER_CONTEXT * parser, DB_OTMPL * 
 	{
 	  continue;
 	}
-      error = do_evaluate_cdt (parser, eval_set->entries[j].att, eval_set->entries[j].tree, &eval_set->rand_states);
+      error = do_evaluate_cdt (parser, eval_set->entries[j].att, eval_set->entries[j].tree);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -3543,6 +3536,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   unsigned save_compile_uncached = parser->flag.compile_uncached;
   sp_frame_guard dblink_dml_frame (statement != NULL && statement->flag.has_sp_call
 				   && PT_IS_DBLINK_DML_QUERY (statement), parser, statement);
+  UINT64 outer_rand_execution;
 
   /* what compiles here is not cached: a trigger action at every firing, a statement that cannot be prepared */
   parser->flag.compile_uncached = 1;
@@ -3552,6 +3546,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* If it is an internally created statement, set its host variable info again to search host variables at parent
    * parser */
   SET_HOST_VARIABLES_IF_INTERNAL_STATEMENT (parser);
+
+  /* a fixed-seed random call evaluated on the client starts its sequence again, as a server execution does */
+  outer_rand_execution = pt_start_rand_execution (parser);
 
   if (statement)
     {
@@ -4005,6 +4002,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 end:
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
+  pt_end_rand_execution (parser, outer_rand_execution);
   /* There may be parse tree fragments that were collected during the execution of the statement that should be freed
    * now. */
   pt_free_orphans (parser);
@@ -4390,6 +4388,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   OID *reserved_oid = NULL;
   sp_frame_guard dblink_dml_frame (statement->flag.has_sp_call && PT_IS_DBLINK_DML_QUERY (statement), parser,
 				   statement);
+  UINT64 outer_rand_execution;
 
   assert (parser->query_id == NULL_QUERY_ID);
   /* save old read fetch instance version */
@@ -4398,6 +4397,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* If it is an internally created statement, set its host variable info again to search host variables at parent
    * parser */
   SET_HOST_VARIABLES_IF_INTERNAL_STATEMENT (parser);
+
+  /* a fixed-seed random call evaluated on the client starts its sequence again, as a server execution does */
+  outer_rand_execution = pt_start_rand_execution (parser);
 
   /* skip ddl execution in case of parameter or opt. level */
   if (pt_is_ddl_statement (statement) != 0)
@@ -4794,6 +4796,7 @@ end:
 
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
+  pt_end_rand_execution (parser, outer_rand_execution);
 
   /* There may be parse tree fragments that were collected during the execution of the statement that should be freed
    * now. */
@@ -13000,6 +13003,7 @@ static int check_for_cons (PARSER_CONTEXT * parser, int *has_unique, PT_NODE ** 
 			   const PT_NODE * attr_list, DB_OBJECT * class_obj);
 static int is_server_insert_allowed (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * result, bool constants);
 static int insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * values_list,
 				    PT_NODE * class_, const char **savepoint_name);
 static int is_attr_not_in_insert_list (const PARSER_CONTEXT * parser, PT_NODE * name_list, const char *name);
@@ -13010,8 +13014,7 @@ static PT_NODE *test_check_option (PARSER_CONTEXT * parser, PT_NODE * node, void
 static int insert_local (PARSER_CONTEXT * parser, PT_NODE * statement);
 static PT_NODE *do_create_odku_stmt (PARSER_CONTEXT * parser, PT_NODE * insert);
 static int do_find_unique_constraint_violations (DB_OTMPL * tmpl, bool for_update, OID ** oids, int *oids_count);
-static int do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tpl, PT_NODE * update_stmt,
-				       struct pt_rand_state **rand_states);
+static int do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tpl, PT_NODE * update_stmt);
 static int do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * spec, PT_NODE * class_specs);
 static int is_replace_or_odku_allowed (DB_OBJECT * obj, int *allowed);
 static PT_NODE *pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -13058,6 +13061,44 @@ insert_object_attr (const PARSER_CONTEXT * parser, DB_OTMPL * otemplate, DB_VALU
 
       att = db_get_attribute (otemplate->classobj, name->info.name.original);
       error = dbt_dput_internal (otemplate, attr_desc, value);
+    }
+
+  return error;
+}
+
+/*
+ * evaluate_given_defaults () - evaluate the DEFAULTs of a view that an INSERT ... SELECT on the view gives to its last
+ *				attributes: the constants once before the rows, the others for each row as the server
+ *				does
+ *
+ * return	  : Error code.
+ * value (in)	  : the DEFAULTs (default_values of the insert).
+ * result (in/out) : one for each of them.
+ * constants (in) : the constants, or the others.
+ */
+static int
+evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * result, bool constants)
+{
+  PT_NODE *value_next;
+  int error = NO_ERROR;
+
+  for (; error == NO_ERROR && value != NULL; value = value->next, result++)
+    {
+      if ((value->node_type == PT_VALUE) != constants)
+	{
+	  continue;
+	}
+
+      pr_clear_value (result);
+      value_next = value->next;
+      value->next = NULL;
+      pt_evaluate_tree (parser, value, result, 1);
+      value->next = value_next;
+      if (pt_has_error (parser))
+	{
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  ASSERT_ERROR_AND_SET (error);
+	}
     }
 
   return error;
@@ -14168,8 +14209,6 @@ cleanup:
  *   tmpl(in)	      : object template to be inserted
  *   update_stmt(in)  : the update statement to run if there are unique
  *			constraint violations
- *   rand_states(in/out): seeded random generators of the statement, so a seeded
- *			random in a DEFAULT of update_stmt advances per updated row
  *
  * Notes: This function creates a SELECT statement based on the values
  *        supplied in the template object and runs update_stmt for one
@@ -14178,14 +14217,12 @@ cleanup:
  *	  should proceed with the insert.
  */
 static int
-do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * update_stmt,
-			    struct pt_rand_state **rand_states)
+do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * update_stmt)
 {
   int retval = NO_ERROR;
   int ret_code = 0;
   OID *oids = NULL;
   int oids_count = 0;
-  struct pt_rand_state **save_rand_states;
 
   retval = do_find_unique_constraint_violations (tmpl, true, &oids, &oids_count);
   if (retval != NO_ERROR)
@@ -14201,10 +14238,7 @@ do_on_duplicate_key_update (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
 
   update_stmt->info.update.object = ws_mop (oids, NULL);
 
-  save_rand_states = parser->default_rand_states;
-  parser->default_rand_states = rand_states;
   ret_code = update_object_by_oid (parser, update_stmt, ON_DUPLICATE_KEY_UPDATE);
-  parser->default_rand_states = save_rand_states;
   update_stmt->info.update.object = NULL;
   if (ret_code < NO_ERROR)
     {
@@ -14370,7 +14404,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
   DB_VALUE *value = NULL;
   DB_SEQ *seq = NULL;
   int obj_count = 0;
-  CDT_EVAL_SET cdt_eval = { NULL, 0, 0, NULL, NULL, NULL };	/* rehydrate residual DEFAULTs once, reuse across rows */
+  CDT_EVAL_SET cdt_eval = { NULL, 0, 0, NULL, NULL };	/* rehydrate residual DEFAULTs once, reuse across rows */
 
   assert (otemplate != NULL);
   if (otemplate == NULL)
@@ -14623,7 +14657,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	  if ((*otemplate) != NULL && statement->info.insert.odku_assignments)
 	    {
 	      assert (update != NULL);
-	      error = do_on_duplicate_key_update (parser, *otemplate, update, &cdt_eval.rand_states);
+	      error = do_on_duplicate_key_update (parser, *otemplate, update);
 	      if (error < 0)
 		{
 		  dbt_abort_object (*otemplate);
@@ -14929,7 +14963,9 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
   DB_SEQ *seq = NULL;
   DB_VALUE db_value;
   DB_VALUE *value = NULL;
-  CDT_EVAL_SET cdt_eval = { NULL, 0, 0, NULL, NULL, NULL };	/* rehydrate residual DEFAULTs once, reuse across rows */
+  CDT_EVAL_SET cdt_eval = { NULL, 0, 0, NULL, NULL };	/* rehydrate residual DEFAULTs once, reuse across rows */
+  PT_NODE *given = NULL;
+  int num_given = 0;
 
   assert (parser != NULL);
 
@@ -15015,36 +15051,53 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	    }
 	}
 
+      if (statement->node_type == PT_INSERT)
+	{
+	  /* the DEFAULTs of a view the insert gives to its last attributes take the slots after the columns of the
+	   * source, and are put as the columns are */
+	  given = statement->info.insert.default_values;
+	  num_given = pt_length_of_list (given);
+	}
+
       /* insert subquery results into target class */
       if (cursor_open (&cursor_id, (QFILE_LIST_ID *) qry->etc, false, false))
 	{
 	  cursor_id.query_id = parser->query_id;
 
-	  vals = (DB_VALUE *) malloc (degree * sizeof (DB_VALUE));
+	  vals = (DB_VALUE *) malloc ((degree + num_given) * sizeof (DB_VALUE));
 	  if (vals == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, degree * sizeof (DB_VALUE));
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (degree + num_given) * sizeof (DB_VALUE));
 	      cnt = ER_OUT_OF_VIRTUAL_MEMORY;
 	      goto cleanup;
 	    }
 
-	  for (i = 0; i < degree; i++)
+	  for (i = 0; i < degree + num_given; i++)
 	    {
 	      db_make_null (&vals[i]);
+	    }
+
+	  error = evaluate_given_defaults (parser, given, vals + degree, true);
+	  if (error != NO_ERROR)
+	    {
+	      cursor_close (&cursor_id);
+	      cnt = error;
+	      goto cleanup;
 	    }
 
 	  /* allocate attribute descriptor array */
 	  if (degree)
 	    {
-	      attr_descs = (DB_ATTDESC **) malloc ((degree) * sizeof (DB_ATTDESC *));
+	      attr_descs = (DB_ATTDESC **) malloc ((degree + num_given) * sizeof (DB_ATTDESC *));
 	      if (attr_descs == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			  degree * sizeof (DB_ATTDESC *));
+			  (degree + num_given) * sizeof (DB_ATTDESC *));
 		  cnt = ER_OUT_OF_VIRTUAL_MEMORY;
 		  goto cleanup;
 		}
-	      for (i = 0; i < degree; i++)
+	      for (i = 0; i < degree + num_given; i++)
 		{
 		  attr_descs[i] = NULL;
 		}
@@ -15071,6 +15124,14 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      break;
 		    }
 
+		  error = evaluate_given_defaults (parser, given, vals + degree, false);
+		  if (error != NO_ERROR)
+		    {
+		      cursor_close (&cursor_id);
+		      cnt = error;
+		      goto cleanup;
+		    }
+
 		  /* create an instance of the target class using templates */
 		  otemplate = dbt_create_object_internal (class_->info.name.db_object, false);
 		  if (otemplate == NULL)
@@ -15083,10 +15144,18 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      obt_set_force_flush (otemplate);
 		    }
 		  /* update new instance with current tuple of subquery result */
-		  for (attr = attrs, val = vals, k = 0; attr != NULL && k < degree; attr = attr->next, val++, k++)
+		  for (attr = attrs, val = vals, k = 0; attr != NULL && k < degree + num_given;
+		       attr = attr->next, val++, k++)
 		    {
+		      if (attr->node_type != PT_NAME)
+			{
+			  /* the view translation has made the attributes names of the real class */
+			  assert (false);
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+			  error = ER_OBJ_INVALID_ARGUMENTS;
+			}
 		      /* if this is the first tuple, get the attr descriptor */
-		      if (attr_descs != NULL)
+		      else if (attr_descs != NULL)
 			{
 			  if (attr_descs[k] == NULL)
 			    {
@@ -15129,6 +15198,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		  error = do_evaluate_row_default_expr_for_otemplate (parser, otemplate, &cdt_eval);
 		  if (error != NO_ERROR)
 		    {
+		      cursor_close (&cursor_id);
 		      dbt_abort_object (otemplate);
 		      otemplate = NULL;
 		      cnt = error;
@@ -15147,7 +15217,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 			      goto cleanup;
 			    }
 			}
-		      error = do_on_duplicate_key_update (parser, otemplate, update, &cdt_eval.rand_states);
+		      error = do_on_duplicate_key_update (parser, otemplate, update);
 		      if (error < 0)
 			{
 			  /* there was an error, cleanup and return */
@@ -15289,7 +15359,7 @@ cleanup:
     }
   if (vals != NULL)
     {
-      for (val = vals, k = 0; k < degree; val++, k++)
+      for (val = vals, k = 0; k < degree + num_given; val++, k++)
 	{
 	  db_value_clear (val);
 	}
@@ -15298,7 +15368,7 @@ cleanup:
 
   if (attr_descs != NULL)
     {
-      for (i = 0; i < degree; i++)
+      for (i = 0; i < degree + num_given; i++)
 	{
 	  if (attr_descs[i] != NULL)
 	    {
@@ -21543,8 +21613,6 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
   bool free_temp = false;
   PT_NODE **own_defaults = NULL;	/* per listed attribute, the value every row filling it with its own DEFAULT
 					 * evaluates, so that they share one evaluation as on the server */
-  struct pt_rand_state *rand_states = NULL;	/* the seeded random generators of those values */
-  struct pt_rand_state **save_rand_states;
   int error = NO_ERROR;
 
   attr_list = insert_statement->info.insert.attr_list;
@@ -21626,14 +21694,11 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 		  temp = val->info.insert_value.original_node;
 		}
 	      /* obtain evaluated value */
-	      save_rand_states = parser->rand_states;
 	      if (!free_temp && pt_own_default_tree (temp) != NULL)
 		{
 		  temp = do_own_default_value (own_defaults, eval.crt_attr_index, temp);
-		  parser->rand_states = &rand_states;
 		}
 	      pt_evaluate_tree_having_serial (parser, temp, &val->info.insert_value.value, 1);
-	      parser->rand_states = save_rand_states;
 	      if (free_temp)
 		{
 		  /* free temp */
@@ -21692,13 +21757,7 @@ do_evaluate_insert_values (PARSER_CONTEXT * parser, PT_NODE * insert_statement)
 	  assert (temp != NULL);
 	  /* evaluate temp to obtain a value */
 	  db_value_clear (&eval_value);
-	  save_rand_states = parser->rand_states;
-	  if (pt_own_default_tree (temp) != NULL)
-	    {
-	      parser->rand_states = &rand_states;
-	    }
 	  pt_evaluate_tree_having_serial (parser, temp, &eval_value, 1);
-	  parser->rand_states = save_rand_states;
 	  if (pt_has_error (parser))
 	    {
 	      val->next = save_next;
@@ -21788,7 +21847,6 @@ end_error:
     }
 
 end:
-  pt_free_rand_states (&rand_states);
   if (own_defaults != NULL)
     {
       free_and_init (own_defaults);

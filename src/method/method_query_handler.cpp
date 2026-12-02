@@ -126,6 +126,12 @@ namespace cubmethod
     return m_user;
   }
 
+  bool
+  query_handler::is_in_only_bind () const
+  {
+    return (m_prepare_flag & PREPARE_IN_ONLY_BIND) != 0;
+  }
+
   std::string
   query_handler::get_sql_stmt () const
   {
@@ -874,6 +880,11 @@ namespace cubmethod
 	g_open_buffer_control_flags |= PARSER_FOR_PLCSQL_STATIC_SQL;
       }
 
+    if (flag & PREPARE_IN_ONLY_BIND)
+      {
+	g_open_buffer_control_flags |= PARSER_FOR_IN_ONLY_BIND;
+      }
+
     db_init_lexer_lineno();
     m_session = db_open_buffer (m_sql_stmt.c_str());
     g_open_buffer_control_flags = 0;
@@ -1027,7 +1038,7 @@ namespace cubmethod
     if (stmt_type == CUBRID_STMT_SELECT)
       {
 	// TODO: updatable
-	if (m_prepare_flag)
+	if (m_prepare_flag & PREPARE_INCLUDE_OID)
 	  {
 	    if (db_query_produce_updatable_result (m_session, stmt_id) <= 0)
 	      {
