@@ -50,6 +50,7 @@
 #include "storage_common.h"
 #include "system_parameter.h"
 #include "fault_injection.h"
+#include "thread_manager.hpp"
 
 #if !defined(WINDOWS)
 #include "tcp.h"		/* for css_gethostid */
@@ -1453,7 +1454,9 @@ error:
  *       the database would refuse every connection for good.
  *
  *       When every slot is taken, wait like for a lock: a slot frees up as soon as the decision of a prepared
- *       transaction is delivered. The lock timeout of the transaction bounds the wait.
+ *       transaction is delivered. The lock timeout of the transaction bounds the wait. While it waits, the thread
+ *       gives its request concurrency slot back, as a thread does that waits for a lock, so that the request that
+ *       delivers the decision can run.
  *       The caller gives the slot back with log_2pc_release_prepared_slot () once the transaction is prepared (it then
  *       counts by its state) or once the prepare fails.
  */
@@ -1466,6 +1469,11 @@ log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   bool continue_checking = true;
   LOG_TDES *other_tdes;
   int i;
+  int error_code = NO_ERROR;
+#if defined (SERVER_MODE)
+  bool slot_released = false;
+  cubthread::concurrency_slot_pool * slot_holder = NULL;
+#endif /* SERVER_MODE */
 
   while (true)
     {
@@ -1486,7 +1494,7 @@ log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 	{
 	  log_2pc_Num_preparing++;
 	  TR_TABLE_CS_EXIT (thread_p);
-	  return NO_ERROR;
+	  break;
 	}
 
       TR_TABLE_CS_EXIT (thread_p);
@@ -1495,18 +1503,37 @@ log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 	  || (tdes->wait_msecs > 0 && waited_msecs >= tdes->wait_msecs))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_TOO_MANY_PREPARED, 1, num_prepared);
-	  return ER_LOG_2PC_TOO_MANY_PREPARED;
+	  error_code = ER_LOG_2PC_TOO_MANY_PREPARED;
+	  break;
 	}
 
       if (logtb_is_interrupted (thread_p, true, &continue_checking))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	  return ER_INTERRUPTED;
+	  error_code = ER_INTERRUPTED;
+	  break;
 	}
+
+#if defined (SERVER_MODE)
+      if (!slot_released)
+	{
+	  slot_holder = thread_concurrency_slot_release (thread_p);
+	  slot_released = true;
+	}
+#endif /* SERVER_MODE */
 
       thread_sleep (LOG_2PC_PREPARED_SLOT_POLL_MSECS);
       waited_msecs += LOG_2PC_PREPARED_SLOT_POLL_MSECS;
     }
+
+#if defined (SERVER_MODE)
+  if (slot_released)
+    {
+      thread_concurrency_slot_acquire (thread_p, slot_holder);
+    }
+#endif /* SERVER_MODE */
+
+  return error_code;
 }
 
 /*
