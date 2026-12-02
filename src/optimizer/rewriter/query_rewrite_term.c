@@ -2709,7 +2709,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  /* CBRD-28563: the copies share their user position with the reduced term, so the context they land in (a
 	   * SUBSTR position is INTEGER) would type that position and convert the bind for the equality too: n = ? with
 	   * 0.9 read 1. They neither type nor preset the position, and their own context's domain gives them a derived
-	   * position (pt_assign_host_var_position); the reduced term keeps the node that does */
+	   * position (pt_assign_host_var_position); the node that does stays in the reduced term, or, for a derived
+	   * table's constant column, whose term is dropped for its copy, inside the derived table */
 	  if (!copy_arg2)
 	    {
 	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
