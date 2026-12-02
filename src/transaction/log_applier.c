@@ -296,6 +296,8 @@ struct la_item
   int packed_prior_value_length;
   char *packed_prior_value;	/* _db_serial write-back: disk image of the value it replaced, or NULL */
   bool serial_issue;		/* a _db_serial write that issued values (LOG_REPL_SERIAL_ISSUE_MAGIC) */
+  bool worker_made;		/* allocated by a worker (the items it reads from the log for a long transaction), which
+				 * frees it itself instead of handing it back (see la_Item_free_deferred) */
   LOG_LSA lsa;			/* the LSA of the replication log record */
   LOG_LSA target_lsa;		/* the LSA of the target log record */
 };
@@ -558,8 +560,11 @@ static thread_local int la_Wall_offset_tasks_left = 0;
 /* Replication items are allocated by the coordinator as it reads the log. glibc frees a chunk of another thread's
  * arena under that arena's lock, so a free in a worker would contend with the coordinator's next malloc. A worker
  * therefore hands its spent items back in groups (la_Item_return_*) and the coordinator frees them
- * (la_free_returned_items), so the chunks go back to the thread that allocates them. Only what the worker made itself
- * (the unpacked key) is released in the worker. */
+ * (la_free_returned_items), so the chunks go back to the thread that allocates them. What the worker made itself is
+ * released in the worker: the unpacked key, and the items it reads from the log for a long transaction
+ * (LA_ITEM.worker_made), whose task the coordinator keeps only the first item of. The coordinator frees the items
+ * handed back only when it retires a task, so handing those back too kept every item of a long transaction until its
+ * task retired, and applylogdb grew with the rows of the transaction. */
 #define LA_ITEM_RETURN_GROUP 256
 static thread_local bool la_Item_free_deferred = false;	/* this thread is a worker */
 static thread_local LA_ITEM *la_Item_return_head = NULL;	/* this worker's spent items, not handed back yet */
@@ -5603,6 +5608,7 @@ la_new_repl_item (LOG_LSA * lsa, LOG_LSA * target_lsa)
   item->packed_prior_value_length = 0;
   item->packed_prior_value = NULL;
   item->serial_issue = false;
+  item->worker_made = la_Item_free_deferred;
 
   item->next = NULL;
   item->prev = NULL;
@@ -5974,6 +5980,14 @@ la_unlink_repl_item (LA_APPLY * apply, LA_ITEM * item)
   return;
 }
 
+/*
+ * la_free_repl_item () - take an item out of its list and free it
+ *   apply(in/out): the transaction the item belongs to
+ *   item(in): the item; an item a worker read from the log for a long transaction is in no list
+ *
+ * Note: on a worker, an item the coordinator allocated is handed back to it (la_Item_free_deferred); one the worker
+ *       allocated itself (LA_ITEM.worker_made) is freed here.
+ */
 static void
 la_free_repl_item (LA_APPLY * apply, LA_ITEM * item)
 {
@@ -5983,7 +5997,7 @@ la_free_repl_item (LA_APPLY * apply, LA_ITEM * item)
   la_unlink_repl_item (apply, item);
   la_clear_repl_item_key (item);
 
-  if (la_Item_free_deferred)
+  if (la_Item_free_deferred && !item->worker_made)
     {
       /* a worker: hand the item back to the coordinator that allocated it */
       item->next = NULL;
