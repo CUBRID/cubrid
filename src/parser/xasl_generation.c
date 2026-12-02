@@ -23937,11 +23937,9 @@ pt_plan_semi_anti_joins (PARSER_CONTEXT * parser, PT_NODE * select_node)
       /* a spec run as its subquery is freed */
       next_spec = spec->next;
 
-      /* a derived table unnested from a subquery is compared with that subquery; USE_MERGE naming the spec asks for
-       * the join */
+      /* a derived table unnested from a subquery is compared with that subquery */
       if ((spec->info.spec.join_type != PT_JOIN_SEMI && spec->info.spec.join_type != PT_JOIN_ANTI)
-	  || !(spec->info.spec.flag & PT_SPEC_FLAG_UNNESTED_SUBQUERY) || spec == select_node->info.query.q.select.from
-	  || qo_is_spec_in_hint (select_node, spec, PT_HINT_USE_MERGE, select_node->info.query.q.select.use_merge))
+	  || !(spec->info.spec.flag & PT_SPEC_FLAG_UNNESTED_SUBQUERY) || spec == select_node->info.query.q.select.from)
 	{
 	  continue;
 	}

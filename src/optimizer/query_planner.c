@@ -11701,7 +11701,9 @@ exit:
  *
  *       merge join a SEMI JOIN inner in that form only and never an ANTI JOIN inner, so USE_MERGE on a SEMI/ANTI JOIN
  *       inner left without it is dropped here: it would leave the node no plan.  USE_HASH stays: a hash join takes a
- *       SEMI/ANTI JOIN inner as it is.
+ *       SEMI/ANTI JOIN inner as it is.  USE_MERGE on a derived table unnested from a subquery
+ *       (PT_SPEC_FLAG_UNNESTED_SUBQUERY) is dropped too: no argument of a hint names it, so a USE_MERGE naming every
+ *       spec reaches it, and it would force that form on a join the statement does not hold.
  */
 static void
 qo_prepare_distinct_info (QO_PLANNER * planner)
@@ -11850,7 +11852,9 @@ exit:
   for (i = 0; i < (signed) planner->N; i++)
     {
       node = &planner->node[i];
-      if (QO_NODE_IS_SEMI_ANTI_JOIN (node) && planner->distinct_info[i] == NULL)
+      if (QO_NODE_IS_SEMI_ANTI_JOIN (node)
+	  && (planner->distinct_info[i] == NULL
+	      || (QO_NODE_ENTITY_SPEC (node)->info.spec.flag & PT_SPEC_FLAG_UNNESTED_SUBQUERY)))
 	{
 	  QO_NODE_HINT (node) = (PT_HINT_ENUM) (QO_NODE_HINT (node) & ~PT_HINT_USE_MERGE);
 	}

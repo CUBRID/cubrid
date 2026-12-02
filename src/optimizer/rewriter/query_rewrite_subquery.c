@@ -473,8 +473,11 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
       new_expr->info.expr.op = PT_EQ;
       new_expr->info.expr.arg1 = lhs;	/* still owned by cnf_node until the caller commits */
       new_expr->info.expr.arg2 = item;	/* likewise by the subquery select list */
-      /* found again when the spec is run as the subquery it was (qo_make_semi_anti_subquery_cond ()) */
-      PT_EXPR_INFO_SET_FLAG (new_expr, PT_EXPR_INFO_UNNESTED_IN);
+      /* found again when the derived table is run as the subquery it was (qo_make_semi_anti_subquery_cond ()) */
+      if (info->is_derived)
+	{
+	  PT_EXPR_INFO_SET_FLAG (new_expr, PT_EXPR_INFO_UNNESTED_IN);
+	}
 
       /* if the subquery WHERE already holds this equality, do not add it again */
       if (lhs->node_type == PT_NAME && item->node_type == PT_NAME)
@@ -1186,40 +1189,6 @@ qo_is_unique_semi_inner (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * spe
 	}
 
       if (cons->attributes[i] == NULL)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
-/*
- * qo_is_spec_in_hint () - does a hint of the SELECT name the spec? With no argument it names every spec
- *   return: bool
- *   node(in): the PT_SELECT
- *   spec(in): the spec
- *   hint(in): the hint bit
- *   args(in): the argument list of 'hint' in 'node'
- */
-bool
-qo_is_spec_in_hint (PT_NODE * node, PT_NODE * spec, PT_HINT_ENUM hint, PT_NODE * args)
-{
-  PT_NODE *arg;
-
-  if (!(node->info.query.q.select.hint & hint))
-    {
-      return false;
-    }
-
-  if (args == NULL)
-    {
-      return true;
-    }
-
-  for (arg = args; arg != NULL; arg = arg->next)
-    {
-      if (arg->info.name.spec_id == spec->info.spec.id)
 	{
 	  return true;
 	}
