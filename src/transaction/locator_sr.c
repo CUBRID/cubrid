@@ -6765,8 +6765,8 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
                             bool from_copyarea, bool from_workspace, heap_pending_record *pending,
                             heap_pending_record *received, RECDES *converted)
 {
-  if ((from_copyarea || from_workspace) && catcls_Enable && !OID_IS_ROOTOID (class_oid)
-      && !oid_is_system_class (class_oid) && (*record)->length > 0)
+  if ((from_copyarea || from_workspace) && catcls_Enable && !oid_is_oos_excluded_class (class_oid)
+      && (*record)->length > 0)
     {
       bool needs_preparation;
       int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
@@ -9650,8 +9650,7 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 	  (void) or_replace_rep_id (&recdes, source_rep_id);
 	}
 
-      if (error_code != NO_ERROR && catcls_Enable
-	  && !OID_IS_ROOTOID (&obj->class_oid) && !oid_is_system_class (&obj->class_oid))
+      if (error_code != NO_ERROR && catcls_Enable && !oid_is_oos_excluded_class (&obj->class_oid))
 	{
 	  (void) heap_oos_begin_insert_publication (thread_p);
 	}
