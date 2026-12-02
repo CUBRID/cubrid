@@ -961,6 +961,8 @@ eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * l
     {
       return V_ERROR;
     }
+  /* the list is complete, and the workers of a parallel scan read the leader's at the same time */
+  s_id.is_read_only = true;
 
   pr_type = list_id->type_list.domp[0]->type;
   if (pr_type == NULL)
@@ -3464,7 +3466,14 @@ eval_key_filter (THREAD_ENTRY * thread_p, DB_VALUE * value, int prefix_size, DB_
 
   if (scan_predp->regu_list == NULL)
     {
-      return V_TRUE;
+      if (scan_predp->pr_eval_fnc == NULL || scan_predp->pred_expr == NULL)
+	{
+	  return V_TRUE;
+	}
+
+      /* A filter that reads no key column: an ON term of an outer join that reads only the preserved side, or no table,
+       * which gen_outer () puts on the key filter of a covering scan of the inner. It is still a filter. */
+      return (*scan_predp->pr_eval_fnc) (thread_p, scan_predp->pred_expr, filterp->val_descr, NULL /* obj_oid */ );
     }
 
   ev_res = V_TRUE;

@@ -75,6 +75,8 @@ extern int tran_commit (bool retain_lock);
 extern int tran_abort (void);
 extern int tran_unilaterally_abort (void);
 extern int tran_abort_only_client (bool is_server_down);
+extern void tran_set_schema_changed (void);
+extern int tran_get_schema_undo_epoch (void);
 extern bool tran_has_updated (void);
 extern bool tran_is_active_and_has_updated (void);
 extern int tran_set_global_tran_info (int gtrid, void *info, int size);
@@ -99,6 +101,10 @@ extern void tran_end_libcas_function (void);
 extern void tran_reset_libcas_function (void);
 extern bool tran_is_in_libcas (void);
 extern int tran_get_libcas_depth (void);
+#if !defined (NDEBUG)
+extern void tran_set_in_no_reply_callback (bool in);
+extern bool tran_is_in_no_reply_callback (void);
+#endif
 
 extern bool tran_set_check_interrupt (bool flag);
 extern bool tran_get_check_interrupt (void);
