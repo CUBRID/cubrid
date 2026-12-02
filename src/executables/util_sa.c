@@ -55,6 +55,7 @@
 #include "btree.h"
 #include "extendible_hash.h"
 #include "locator_sr.h"
+#include "serial.h"
 #include "xserver_interface.h"
 #include "file_io_backup.h"
 #include "utility.h"
@@ -5520,7 +5521,7 @@ upgradedb_drop_catalog_class_representations (void)
 }
 
 /*
- * upgradedb_rebuild_catalog () - recompile catalog classes (skipped at boot via
+ * upgradedb_rebuild_catalog () - recompile catalog classes and build the serial cache (both skipped at boot via
  *     boot_set_skip_check_ct_classes) and flush metadata to disk
  *   return: error code
  */
@@ -5531,6 +5532,7 @@ upgradedb_rebuild_catalog (void)
 
   if (sm_mark_system_classes () != NO_ERROR
       || catcls_compile_catalog_classes (NULL) != NO_ERROR
+      || serial_initialize_cache_pool (thread_get_thread_entry_info (), true) != NO_ERROR
       || sm_force_write_all_classes () != NO_ERROR
       || au_force_write_new_auth () != NO_ERROR || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
     {
