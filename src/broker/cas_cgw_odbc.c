@@ -1330,7 +1330,9 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    net_arg_get_str (&value, &val_size, net_value);
 	  }
 
-	if (curr_dbms_type != CAS_CGW_DBMS_MARIADB)
+	/* Oracle reads a bound string with the decimal character of the session (NLS_NUMERIC_CHARACTERS), so a
+	 * value that fits SQL_NUMERIC_STRUCT goes as a number. The MySQL driver sends the struct as a string anyway. */
+	if (curr_dbms_type == CAS_CGW_DBMS_ORACLE)
 	  {
 	    err_code = numeric_string_to_struct (&value_list->ns_val, value, val_size, &fits_struct);
 	    if (err_code < 0)
@@ -1341,8 +1343,9 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 
 	if (!fits_struct)
 	  {
-	    /* MariaDB, or a value past SQL_NUMERIC_STRUCT (e.g. a float NUMERIC): the remote DBMS reads the string.
-	     * A BIGINT always fits, so bigint_str is never bound here. */
+	    /* MySQL, MariaDB, or an Oracle value past SQL_NUMERIC_STRUCT (e.g. a float NUMERIC): the remote DBMS
+	     * reads the string. Only Oracle turns a BIGINT into a NUMERIC, and it always fits, so bigint_str is never
+	     * bound here. */
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_CHAR;
 
