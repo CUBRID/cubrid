@@ -8315,50 +8315,61 @@ la_get_next_update_log (LA_APPLY_WORKER_CONTEXT * context, LOG_RECORD_HEADER * p
 		{
 		  return error;
 		}
-	      if (error == NO_ERROR)
+	      if (is_mvcc_log == true)
 		{
-		  if (is_mvcc_log == true)
+		  mvcc_undoredo = (LOG_REC_MVCC_UNDOREDO *) ((char *) pg->area + offset);
+		  undoredo = &mvcc_undoredo->undoredo;
+		}
+	      else
+		{
+		  undoredo = (LOG_REC_UNDOREDO *) ((char *) pg->area + offset);
+		}
+
+	      undo_length = undoredo->ulength;
+	      temp_length = undoredo->rlength;
+	      length = GET_ZIP_LEN (undoredo->rlength);
+
+	      if ((undoredo->data.rcvindex == RVHF_UPDATE || undoredo->data.rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
+		  && undoredo->data.pageid == prev_log->data.pageid
+		  && undoredo->data.offset == prev_log->data.offset && undoredo->data.volid == prev_log->data.volid)
+		{
+		  LA_LOG_READ_ADD_ALIGN (error, log_size, offset, pageid, pg);
+		  if (error != NO_ERROR)
 		    {
-		      mvcc_undoredo = (LOG_REC_MVCC_UNDOREDO *) ((char *) pg->area + offset);
-		      undoredo = &mvcc_undoredo->undoredo;
+		      return error;
+		    }
+		  if (is_diff)
+		    {
+		      error = la_get_undoredo_diff (context, &pg, &pageid, &offset, &is_undo_zip, &undo_data,
+						    &undo_length);
+		      if (error != NO_ERROR)
+			{
+
+			  if (undo_data != NULL)
+			    {
+			      free_and_init (undo_data);
+			    }
+			  return error;
+			}
 		    }
 		  else
 		    {
-		      undoredo = (LOG_REC_UNDOREDO *) ((char *) pg->area + offset);
+		      LA_LOG_READ_ADD_ALIGN (error, GET_ZIP_LEN (undo_length), offset, pageid, pg);
 		    }
 
-		  undo_length = undoredo->ulength;
-		  temp_length = undoredo->rlength;
-		  length = GET_ZIP_LEN (undoredo->rlength);
-
-		  if ((undoredo->data.rcvindex == RVHF_UPDATE || undoredo->data.rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
-		      && undoredo->data.pageid == prev_log->data.pageid
-		      && undoredo->data.offset == prev_log->data.offset && undoredo->data.volid == prev_log->data.volid)
+		  if (error != NO_ERROR)
 		    {
-		      LA_LOG_READ_ADD_ALIGN (error, log_size, offset, pageid, pg);
-		      if (error != NO_ERROR)
+		      if (undo_data != NULL)
 			{
-			  return error;
+			  free_and_init (undo_data);
 			}
-		      if (is_diff)
-			{
-			  error = la_get_undoredo_diff (context, &pg, &pageid, &offset, &is_undo_zip, &undo_data,
-							&undo_length);
-			  if (error != NO_ERROR)
-			    {
+		      return error;
+		    }
 
-			      if (undo_data != NULL)
-				{
-				  free_and_init (undo_data);
-				}
-			      return error;
-			    }
-			}
-		      else
-			{
-			  LA_LOG_READ_ADD_ALIGN (error, GET_ZIP_LEN (undo_length), offset, pageid, pg);
-			}
-
+		  if (ZIP_CHECK (temp_length))
+		    {
+		      zip_len = GET_ZIP_LEN (temp_length);
+		      error = la_log_copy_fromlog (NULL, *data, &zip_len, pageid, offset, pg);
 		      if (error != NO_ERROR)
 			{
 			  if (undo_data != NULL)
@@ -8368,55 +8379,41 @@ la_get_next_update_log (LA_APPLY_WORKER_CONTEXT * context, LOG_RECORD_HEADER * p
 			  return error;
 			}
 
-		      if (ZIP_CHECK (temp_length))
+		      if (zip_len != 0)
 			{
-			  zip_len = GET_ZIP_LEN (temp_length);
-			  error = la_log_copy_fromlog (NULL, *data, &zip_len, pageid, offset, pg);
-			  if (error != NO_ERROR)
+			  if (!log_unzip (redo_unzip_data, zip_len, *data))
 			    {
 			      if (undo_data != NULL)
 				{
 				  free_and_init (undo_data);
 				}
-			      return error;
-			    }
-
-			  if (zip_len != 0)
-			    {
-			      if (!log_unzip (redo_unzip_data, zip_len, *data))
-				{
-				  if (undo_data != NULL)
-				    {
-				      free_and_init (undo_data);
-				    }
-				  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
-				  return ER_IO_LZ4_DECOMPRESS_FAIL;
-				}
-			    }
-
-			  *data =
-			    la_get_zipped_data (context, undo_data, undo_length, is_diff, is_undo_zip, false, rec_type,
-						data, &length);
-			  if (*data == NULL)
-			    {
-			      assert (er_errid () != NO_ERROR);
-			      error = er_errid ();
+			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_LZ4_DECOMPRESS_FAIL, 0);
+			      return ER_IO_LZ4_DECOMPRESS_FAIL;
 			    }
 			}
-		      else
+
+		      *data =
+			la_get_zipped_data (context, undo_data, undo_length, is_diff, is_undo_zip, false, rec_type,
+					    data, &length);
+		      if (*data == NULL)
 			{
-			  error = la_log_copy_fromlog (rec_type ? *rec_type : NULL, *data, &length, pageid, offset, pg);
+			  assert (er_errid () != NO_ERROR);
+			  error = er_errid ();
 			}
-
-		      *d_length = length;
-
-		      if (undo_data != NULL)
-			{
-			  free_and_init (undo_data);
-			}
-
-		      return error;
 		    }
+		  else
+		    {
+		      error = la_log_copy_fromlog (rec_type ? *rec_type : NULL, *data, &length, pageid, offset, pg);
+		    }
+
+		  *d_length = length;
+
+		  if (undo_data != NULL)
+		    {
+		      free_and_init (undo_data);
+		    }
+
+		  return error;
 		}
 	    }
 	  else if (lrec->trid == prev_lrec->trid && (lrec->type == LOG_COMMIT || lrec->type == LOG_ABORT))
