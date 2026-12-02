@@ -1213,6 +1213,14 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   db_make_string (&value, con->comment);
   classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
 
+  /* created_time */
+  db_make_datetime (&value, &con->created_time);
+  classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
+
+  /* updated_time */
+  db_make_datetime (&value, &con->updated_time);
+  classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
+
   /* Append the constraint to the unique property sequence */
   db_make_sequence (&value, constraint);
   constraint = NULL;
@@ -2584,6 +2592,8 @@ classobj_make_class_constraint (const char *name, SM_CONSTRAINT_TYPE type)
   new_->comment = NULL;
   new_->extra_status = SM_FLAG_NORMALLY_INITIALIZED;
   new_->index_status = SM_NO_INDEX;
+  new_->created_time = DATETIME_NULL_VALUE;
+  new_->updated_time = DATETIME_NULL_VALUE;
 
   return new_;
 }
@@ -3092,7 +3102,7 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   SM_CLASS_CONSTRAINT *constraints, *last, *new_;
   DB_SET *props, *info, *fk;
   DB_VALUE pvalue, uvalue, bvalue, avalue, fvalue, statusval;
-  DB_VALUE index_type, options, cvalue;
+  DB_VALUE index_type, options, cvalue, created_time, updated_time;
   int i, j, k, e, len, info_len, att_cnt;
   int *asc_desc;
   int num_constraint_types = NUM_CONSTRAINT_TYPES;
@@ -3112,6 +3122,8 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   db_make_null (&index_type);
   db_make_null (&options);
   db_make_null (&cvalue);
+  db_make_null (&created_time);
+  db_make_null (&updated_time);
 
   constraints = last = NULL;
 
@@ -3496,6 +3508,22 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
 		  goto structure_error;
 		}
 
+	      if (set_get_element
+		  (info, get_class_constraint_index (info_len, SM_CONSTRAINT_CREATED_TIME_INDEX),
+		   &created_time) != NO_ERROR)
+		{
+		  goto structure_error;
+		}
+	      new_->created_time = *db_get_datetime (&created_time);
+
+	      if (set_get_element
+		  (info, get_class_constraint_index (info_len, SM_CONSTRAINT_UPDATED_TIME_INDEX),
+		   &updated_time) != NO_ERROR)
+		{
+		  goto structure_error;
+		}
+	      new_->updated_time = *db_get_datetime (&updated_time);
+
 	      /* clear each unique info sequence value */
 	      pr_clear_value (&uvalue);
 	    }
@@ -3533,6 +3561,8 @@ other_error:
   pr_clear_value (&statusval);
   pr_clear_value (&index_type);
   pr_clear_value (&options);
+  pr_clear_value (&created_time);
+  pr_clear_value (&updated_time);
 
   classobj_free_class_constraints (constraints);
 

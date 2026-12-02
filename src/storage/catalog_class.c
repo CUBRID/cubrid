@@ -2415,6 +2415,22 @@ catcls_get_or_value_from_indexes (DB_SEQ * seq_p, OR_VALUE * values, int is_uniq
 	}
       db_string_truncate (&attrs[CT_INDEX_COMMENT_INDEX].value, DB_MAX_COMMENT_LENGTH);
 
+      error =
+	set_get_element (key_seq_p, get_class_constraint_index (key_size, SM_CONSTRAINT_CREATED_TIME_INDEX),
+			 &attrs[CT_INDEX_CREATED_TIME_INDEX].value);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      error =
+	set_get_element (key_seq_p, get_class_constraint_index (key_size, SM_CONSTRAINT_UPDATED_TIME_INDEX),
+			 &attrs[CT_INDEX_UPDATED_TIME_INDEX].value);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
+
       if (!is_primary_key && !is_foreign_key)
 	{
 	  error =

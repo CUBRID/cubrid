@@ -539,7 +539,7 @@ typedef enum
  * - property_name: SM_CONSTRAINT_TYPE (ex. "*U", "*I", ...)
  * - constraint: { name, info }
  *   - name: constraint name
- *   - info: { BTID, [att_name|id, asc_desc]..., optional_info?, status, index_type, options, comment }
+ *   - info: { BTID, [att_name|id, asc_desc]..., optional_info?, status, index_type, options, comment, created_time, updated_time }
  *     - BTID: volid|pageid|fileid
  *     - [att_name|id, asc_desc] can repeat for multiple attributes
  *     - optional_info appears only when applicable:
@@ -568,6 +568,8 @@ struct sm_class_constraint
   SM_INDEX_STATUS index_status;
   SM_INDEX_TYPE index_type;
   int options;			/* reserved */
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 };
 
 

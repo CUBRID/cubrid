@@ -14675,7 +14675,9 @@ sm_add_secondary_index_on_partition (MOP classop, DB_CONSTRAINT_TYPE constraint_
 				     const char *constraint_name, const char **att_names, const int *asc_desc,
 				     const int *attrs_prefix_length, int class_attributes,
 				     SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index,
-				     const char *comment, SM_INDEX_STATUS index_status, MOP * sub_partitions)
+				     const char *comment, SM_INDEX_STATUS index_status,
+				     const DB_DATETIME * created_time, const DB_DATETIME * updated_time,
+				     MOP * sub_partitions)
 {
   int error, i;
   bool set_savept = false;
@@ -14783,7 +14785,7 @@ sm_add_secondary_index_on_partition (MOP classop, DB_CONSTRAINT_TYPE constraint_
 
       error = sm_add_constraint (sub_partitions[i], constraint_type, constraint_name, att_names, asc_desc,
 				 attrs_prefix_length, class_attributes, new_filter_index_info, new_func_index_info,
-				 comment, index_status);
+				 comment, index_status, created_time, updated_time);
     }
 
 end:
@@ -14821,6 +14823,9 @@ end:
  *     		refer to instance attributes.
  *   comment(in): constraint comment
  *   is_online_index(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  *
  *  Note: When adding NOT NULL constraint, this function doesn't check the
  *	  existing values of the attribute. To make sure NOT NULL constraint
@@ -14830,7 +14835,7 @@ int
 sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name, const char **att_names,
 		   const int *asc_desc, const int *attrs_prefix_length, int class_attributes,
 		   SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index, const char *comment,
-		   SM_INDEX_STATUS index_status)
+		   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time, const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   SM_TEMPLATE *def = NULL;
@@ -14974,7 +14979,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 	      error = sm_add_secondary_index_on_partition (classop, constraint_type, constraint_name, att_names,
 							   asc_desc, attrs_prefix_length, class_attributes,
 							   filter_index, function_index, comment, index_status,
-							   sub_partitions);
+							   created_time, updated_time, sub_partitions);
 	      if (error != NO_ERROR)
 		{
 		  if (sub_partitions != NULL)
@@ -14993,7 +14998,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 	}
 
       error = smt_add_constraint (def, constraint_type, constraint_name, att_names, asc_desc, attrs_prefix_length,
-				  class_attributes, NULL, filter_index, function_index, comment, index_status);
+				  class_attributes, NULL, filter_index, function_index, comment, index_status,
+				  created_time, updated_time);
       if (error != NO_ERROR)
 	{
 	  smt_quit (def);
@@ -15396,6 +15402,8 @@ sm_save_constraint_info (SM_CONSTRAINT_INFO ** save_info, const SM_CLASS_CONSTRA
 
   new_constraint->comment = (c->comment == NULL) ? NULL : strdup (c->comment);
   new_constraint->index_status = c->index_status;
+  new_constraint->created_time = c->created_time;
+  new_constraint->updated_time = c->updated_time;
 
   assert (c->attributes != NULL);
   for (crt_att_p = c->attributes, num_atts = 0; *crt_att_p != NULL; ++crt_att_p)
