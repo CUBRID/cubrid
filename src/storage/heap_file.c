@@ -35217,8 +35217,8 @@ heap_rv_lob_remove_dir (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   if (error_code != NO_ERROR && !LOG_ISRESTARTED ())
     {
-      /* Restart recovery treats a failed undo or postpone as fatal and would stop the server. Leave the directory as
-       * a rollback at run time does and keep going: only its space is lost. */
+      /* Restart recovery stops the server on a failed undo (a fatal error), and a debug build also on a failed
+       * postpone (an assert). Leave the directory and keep going: only its space is lost. */
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", rcv->data);
       return NO_ERROR;
     }

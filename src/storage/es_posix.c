@@ -572,8 +572,8 @@ es_posix_unlink (const char *path, bool missing_ok)
     {
       int unlink_errno = errno;
 
-      /* A missing base directory (no LOB path at startup, an unmounted volume) also gives ENOENT: keep that an error,
-       * or the caller would drop its record of a file it can never delete afterwards. */
+      /* A missing base directory (no LOB path at startup, a LOB path below an unmounted mount point) also gives
+       * ENOENT: keep that an error, so that the error log shows a delete that is lost (no caller retries it). */
       if (missing_ok && unlink_errno == ENOENT && access (es_base_dir, F_OK) == 0)
 	{
 	  return NO_ERROR;
