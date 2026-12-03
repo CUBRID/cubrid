@@ -44,6 +44,7 @@ Declared in `es.h`:
 - `es_create_file()`
 - `es_write_file()`, `es_read_file()`
 - `es_delete_file()`
+- `es_delete_file_if_exists()`
 - `es_copy_file()`, `es_copy_file_with_prefix()`
 - `es_rename_file()`, `es_move_file_with_prefix()`
 - `es_get_file_size()`
@@ -90,13 +91,16 @@ OWFS maintains backend connection handles behind a mutex and parses path tokens 
 transactional creates, deletes, and renames through commit, abort, and savepoint rollback. The raw `es_*` operations
 do not provide that transaction protocol. At server commit, `LOB_PERMANENT_DELETED` cleanup notifies vacuum. A
 `LOB_TRANSIENT_DELETED` file (committed by an earlier transaction) is not deleted at commit: a postpone
-(`RVES_DELETE_POSTPONE`) appends `RVES_NOTIFY_VACUUM_COMMITTED` under the deleter's MVCCID after the commit record, and
-vacuum deletes the file once that record is on disk and no snapshot sees the old row; standalone deletes it once the
-commit is on disk. These deletes use `es_delete_file_if_exists()`: a DDL that dropped the LOB directory of the class
-meanwhile, or a restart that runs the delete again, already removed the file. A `LOB_TRANSIENT_DELETED` entry undone
-by a savepoint rollback is forgotten without a delete.
+(`RVES_DELETE_POSTPONE`) appends `RVES_NOTIFY_VACUUM_COMMITTED` under the deleter's MVCCID after
+`LOG_COMMIT_WITH_POSTPONE`, and vacuum deletes the file once that record is on disk and no snapshot sees the old row;
+standalone deletes it once the commit is on disk. Vacuum deletes both kinds with `es_delete_file_if_exists()`: a DDL
+that dropped the LOB directory of the class meanwhile, or a restart that runs the delete again, already removed the
+file. A `LOB_TRANSIENT_DELETED` entry undone by a savepoint rollback is forgotten without a delete.
 Preserve the locator states and rollback name restoration in
-`tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp).
+`tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp), which decides
+which entry is deleted when. The postpone is logged (`vacuum_log_es_delete_postpone()`) and run
+(`vacuum_rv_es_delete_on_postpone()`, including the standalone delete) in [vacuum.c](../../query/vacuum.c), which also
+consumes the notifications (`vacuum_process_log_block()`).
 
 ## Gotchas
 
@@ -106,3 +110,6 @@ Preserve the locator states and rollback name restoration in
   semantics.
 - URI creation/copy/rename operations must keep locator strings valid for object-layer LOB code.
 - Where OWFS is built, keep its disabled-backend stubs in sync with declarations.
+- The server initializes external storage (`es_init()` in `boot_restart_server()`) before restart recovery, because
+  recovery runs the LOB file and directory deletes of the postpones and undos it finishes. A directory delete that fails
+  during recovery leaves the directory and only raises a notification (`heap_rv_lob_remove_dir()`).

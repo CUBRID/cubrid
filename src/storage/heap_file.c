@@ -35213,7 +35213,17 @@ heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const HFID * hfid,
 int
 heap_rv_lob_remove_dir (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
-  return fileio_lob_remove_matching_dir (rcv->data);
+  int error_code = fileio_lob_remove_matching_dir (rcv->data);
+
+  if (error_code != NO_ERROR && !LOG_ISRESTARTED ())
+    {
+      /* Restart recovery treats a failed undo or postpone as fatal and would stop the server. Leave the directory as
+       * a rollback at run time does and keep going: only its space is lost. */
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", rcv->data);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 bool

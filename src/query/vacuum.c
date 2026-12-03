@@ -3871,18 +3871,18 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
 	}
       else if (LOG_IS_ES_NOTIFY_VACUUM (log_record_data.rcvindex))
 	{
-	  /* A lob file must be deleted. RVES_NOTIFY_VACUUM_COMMITTED follows the commit (with postpone, or the 2PC
-	   * commit decision) of its deleter, so it must be on disk first: a crash that loses it would also lose that
-	   * commit, and restart recovery would bring back a row pointing to the file. RVES_NOTIFY_VACUUM needs no
-	   * flush: its file was created by the same transaction, so no committed row points to it if the commit is
-	   * lost. */
+	  /* A lob file must be deleted. RVES_NOTIFY_VACUUM_COMMITTED follows the commit with postpone of its deleter,
+	   * so it must be on disk first: a crash that loses it would also lose that commit, and restart recovery would
+	   * bring back a row pointing to the file. RVES_NOTIFY_VACUUM needs no flush: its file was created by the same
+	   * transaction, so no committed row points to it if the commit is lost. */
 	  if (log_record_data.rcvindex == RVES_NOTIFY_VACUUM_COMMITTED)
 	    {
 	      logpb_flush_log_for_wal (thread_p, &rcv_lsa);
 	    }
 	  (void) or_unpack_string (undo_data, &es_uri);
-	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri, LSA_AS_ARGS (&rcv_lsa));
-	  if (es_delete_file_if_exists (es_uri) != NO_ERROR)
+	  vacuum_er_log (VACUUM_ER_LOG_WORKER, "Delete lob %s based on %lld|%d", es_uri != NULL ? es_uri : "(null)",
+			 LSA_AS_ARGS (&rcv_lsa));
+	  if (es_uri == NULL || es_delete_file_if_exists (es_uri) != NO_ERROR)
 	    {
 	      er_clear ();
 	    }
@@ -8449,6 +8449,7 @@ vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri)
  *
  * A transaction that is not active (the commit of a two-phase commit) logs nothing outside a system operation
  * (log_append_undo_data), so the notification is wrapped in one there; otherwise the file would leak.
+ * With the hidden no_logging parameter nothing is appended, so the file of a committed delete is left behind.
  */
 static int
 vacuum_append_es_notify (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int length, const char *data, MVCCID mvccid)

@@ -2446,7 +2446,7 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
  *   mvccid(in): MVCCID the record carries
  *
  * NOTE: For a record appended after its transaction completed its MVCC info, e.g. by a commit postpone.
- *       Vacuum reads the record once mvccid precedes every active snapshot (RVOOS_NOTIFY_VACUUM).
+ *       Vacuum reads the record once mvccid precedes every active snapshot (LOG_IS_EXPLICIT_MVCCID_NOTIFY).
  */
 int
 log_append_mvcc_undo_data_with_mvccid (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,

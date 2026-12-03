@@ -570,10 +570,15 @@ es_posix_unlink (const char *path, bool missing_ok)
   ret = unlink (abs_path);
   if (ret < 0)
     {
-      if (missing_ok && errno == ENOENT)
+      int unlink_errno = errno;
+
+      /* A missing base directory (no LOB path at startup, an unmounted volume) also gives ENOENT: keep that an error,
+       * or the caller would drop its record of a file it can never delete afterwards. */
+      if (missing_ok && unlink_errno == ENOENT && access (es_base_dir, F_OK) == 0)
 	{
 	  return NO_ERROR;
 	}
+      errno = unlink_errno;
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", abs_path);
       return ER_ES_GENERAL;
     }
