@@ -8526,8 +8526,9 @@ vacuum_log_es_delete_postpone (THREAD_ENTRY * thread_p, const char *uri)
   mvccid = (tdes != NULL) ? tdes->mvccinfo.id : MVCCID_NULL;
   if (!MVCCID_IS_VALID (mvccid))
     {
-      /* The transaction changed no row (e.g. a MERGE or DELETE whose re-evaluation skipped the row), so a row
-       * still points to the file: keep it. */
+      /* The transaction changed no row, so the row that points to the file is still there: keep it. A row skipped
+       * on re-evaluation does not come here: its LOB is not marked deleted (only rows actually deleted or updated
+       * are). */
       return NO_ERROR;
     }
 #endif /* SERVER_MODE */
