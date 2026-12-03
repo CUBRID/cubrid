@@ -8927,6 +8927,25 @@ log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 }
 
 /*
+ * log_flush_commit_with_postpone () - flush the log up to the commit with postpone of the current transaction
+ *
+ *   thread_p(in): thread entry
+ *
+ * For a postpone whose effect the log does not cover: run before the commit is on disk, a crash would undo the
+ * transaction and keep the effect. Nothing to flush when the transaction is not running its postpones.
+ */
+void
+log_flush_commit_with_postpone (THREAD_ENTRY * thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes != NULL && !LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa))
+    {
+      logpb_flush_log_for_wal (thread_p, &tdes->rcv.tran_start_postpone_lsa);
+    }
+}
+
+/*
  * log_execute_run_postpone () - Execute run postpone.
  *
  * return	      : Error code.
@@ -8976,13 +8995,8 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
 
   if (RCV_IS_POSTPONE_NOT_UNDOABLE (rcvindex))
     {
-      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
-
       /* The log does not cover this postpone's effect, so the commit that postponed it must be on disk first. */
-      if (tdes != NULL && !LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa))
-	{
-	  logpb_flush_log_for_wal (thread_p, &tdes->rcv.tran_start_postpone_lsa);
-	}
+      log_flush_commit_with_postpone (thread_p);
     }
 
   /* Now call the REDO recovery function */

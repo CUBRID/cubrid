@@ -8641,12 +8641,8 @@ static void
 vacuum_es_delete_after_commit_on_disk (THREAD_ENTRY * thread_p, char *uri_data)
 {
   char *es_uri = NULL;
-  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
-  if (tdes != NULL && !LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa))
-    {
-      logpb_flush_log_for_wal (thread_p, &tdes->rcv.tran_start_postpone_lsa);
-    }
+  log_flush_commit_with_postpone (thread_p);
   (void) or_unpack_string (uri_data, &es_uri);
   if (es_uri != NULL)
     {
