@@ -9098,7 +9098,7 @@ qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 /*
  * qo_ils_agg_arg_pre () - CBRD-28564: is the argument of every aggregate a plain column of the node a loose index
  *   scan reads? Such a column is NULL in a row whose key is all NULL, which the aggregate skips; NVL (c, 'z'), an
- *   expression or another node's column is not
+ *   expression or another node's column is not. A subquery is not entered
  *   return: node
  *   parser(in):
  *   node(in):
@@ -9110,6 +9110,14 @@ qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 {
   QO_ILS_AGG_CHECK *check = (QO_ILS_AGG_CHECK *) arg;
   PT_NODE *agg_arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* an aggregate in a subquery is the subquery's, evaluated over its own rows: a query with no GROUP BY does not
+       * own one even when it reads only the columns of this query (pt_find_aggregate_names ()) */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
 
   if (node->node_type == PT_FUNCTION && pt_is_aggregate_function (parser, node))
     {
