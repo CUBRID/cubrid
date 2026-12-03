@@ -1604,6 +1604,30 @@ qr_node_kind (PT_NODE * stmt, int *merge_clauses)
     }
 }
 
+/* parser_walk_tree pre-callback: stops at the first expression that changes data although it
+ * may stand in a SELECT -- INCR/DECR (also WITH INCREMENT FOR) and a serial NEXT_VALUE, which
+ * every spelling (s.NEXT_VALUE, s.NEXTVAL, SERIAL_NEXT_VALUE ()) parses into.  arg is a bool. */
+static PT_NODE *
+qr_find_data_change (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_INCR:
+	case PT_DECR:
+	case PT_NEXT_VALUE:
+	  *(bool *) arg = true;
+	  *continue_walk = PT_STOP_WALK;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  return node;
+}
+
 /* the name of a kind in the kind mismatch reason, e.g. "MERGE [UPDATE+DELETE, INSERT]". */
 static const char *
 qr_kind_label (QR_STMT_KIND kind, int merge_clauses, char *buf, int bufsz)
@@ -1778,6 +1802,21 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
     {
       snprintf (reason, reasonsz, "non-SELECT replacement disallowed (QUERY_REPLACE_ALLOW_NON_SELECT=OFF)");
       goto done;
+    }
+  if (rw_kind == QR_K_SELECT && allow_non_select == 0)
+    {
+      bool changes_data = false;
+
+      /* a SELECT-only broker promises read-only replacements, so this holds even when ORIG has
+       * the same expression.  DML inside a stored procedure called from a SELECT is not looked
+       * for: the engine refuses it at execution time (ER_SP_DML_IN_QUERY). */
+      (void) parser_walk_tree (parser, node, qr_find_data_change, &changes_data, NULL, NULL);
+      if (changes_data)
+	{
+	  snprintf (reason, reasonsz, "data-modifying SELECT replacement disallowed (INCR/DECR or serial NEXT_VALUE;"
+		    " QUERY_REPLACE_ALLOW_NON_SELECT=OFF)");
+	  goto done;
+	}
     }
   /* parser_parse_string alone fills host_var_count with the explicit '?' count: constants
    * stay PT_VALUE and auto-parameterization only happens later, in the prepare path. */
