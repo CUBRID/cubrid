@@ -143,15 +143,30 @@ namespace parallel_scan
 	    if (!clone_subq->is_single_tuple)
 	      {
 		/* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker only
-		 * reads the leader's list; finalize () points the operand back at the clone's own list (CBRD-28426) */
+		 * reads the leader's list. The clone's list object takes it, not the operand: every operand of the
+		 * subquery names that object, and there may be several (an aggregate compiles its argument twice, each
+		 * with its own sorted list id). finalize () gives the object its own content back (CBRD-28426) */
 		QFILE_LIST_ID *leader_list = m_pre_execution_info->find_precomp_list (clone_subq->header.id);
-		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq
+		    || clone_subq->list_id == nullptr || regu->value.srlist_id->list_id != clone_subq->list_id)
 		  {
 		    assert (false);
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 		    return ER_QPROC_INVALID_XASLNODE;
 		  }
-		regu->value.srlist_id->list_id = leader_list;
+		try
+		  {
+		    m_lent_lists.emplace_back (clone_subq->list_id, *clone_subq->list_id);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    /* nothing lent yet for this subquery: finalize () gives back the ones before it */
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    sizeof (std::pair<QFILE_LIST_ID *, QFILE_LIST_ID>));
+		    return ER_OUT_OF_VIRTUAL_MEMORY;
+		  }
+		/* a shallow copy: the worker reads it only, and gives it back before qexec_clear_xasl () would destroy it */
+		*clone_subq->list_id = *leader_list;
 		clone_subq->status = XASL_SUCCESS;
 		continue;
 	      }
@@ -484,17 +499,28 @@ namespace parallel_scan
 	return err_code;
       }
 
-    if (level > 1)
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
-	m_scan_func_ptr = (UINTPTR *)db_private_alloc (&thread_ref, level * sizeof (UINTPTR));
-	for (int i = 0; i < level; i++)
+	if (level > 1)
 	  {
-	    m_scan_func_ptr[i] = (UINTPTR)NULL;
+	    m_scan_func_ptr = (UINTPTR *) db_private_alloc (&thread_ref, level * sizeof (UINTPTR));
+	    if (m_scan_func_ptr == nullptr)
+	      {
+		if (er_errid () == NO_ERROR)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, level * sizeof (UINTPTR));
+		  }
+		return ER_OUT_OF_VIRTUAL_MEMORY;
+	      }
+	    for (int i = 0; i < level; i++)
+	      {
+		m_scan_func_ptr[i] = (UINTPTR) NULL;
+	      }
 	  }
-      }
-    else
-      {
-	m_scan_func_ptr = nullptr;
+	else
+	  {
+	    m_scan_func_ptr = nullptr;
+	  }
       }
 
     m_slot_iterator.initialize (&thread_ref, m_scan_id, m_vd);
@@ -693,19 +719,13 @@ namespace parallel_scan
 	  }
       }
 
-    /* the table subquery operands initialize () pointed at the leader's lists: back to the clone's own list before
-     * the clone is cleared and retired to the pool, where a leader may pick it up */
-    for (xptr = m_xasl; xptr != NULL; xptr = xptr->scan_ptr)
+    /* the list objects initialize () gave the leader's lists: their own content back before the clone is cleared,
+     * which would destroy the leader's list file, and retired to the pool, where a leader may pick it up */
+    for (std::pair<QFILE_LIST_ID *, QFILE_LIST_ID> &lent : m_lent_lists)
       {
-	for (xasl_node *clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	  {
-	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	    if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
-	      {
-		regu->value.srlist_id->list_id = clone_subq->list_id;
-	      }
-	  }
+	*lent.first = lent.second;
       }
+    m_lent_lists.clear ();
 
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
     /* the leader's runtime filter bound in initialize () is the leader's to free: drop the alias before the clone
@@ -717,21 +737,24 @@ namespace parallel_scan
 	hjoin_rtf_unbind_clone (m_xasl, m_orig_xasl);
       }
     unbind_cte_lists ();
-    if (!m_uses_xasl_clone)
+    if (m_xasl != nullptr)
       {
-	/* A worker XASL that is not a cached clone is freed right below, so its compiled expression
-	 * programs (which a clone would keep across executions) have to go with it -- that is what
-	 * the XASL_DECACHE_CLONE pass does.  It takes two passes, not one.  This tree was unpacked
-	 * with use_xasl_clone off, so nothing in it carries CLEAR_AT_CLONE_DECACHE, and the clear
-	 * routines read that mark in opposite directions: the flagged pass releases only the values
-	 * that carry it, the unflagged pass only the values that do not.  A flagged pass alone would
-	 * therefore release no value at all and leak them into this worker's private heap, which
-	 * lives as long as the thread.  Clear unflagged first for the values, then flagged for the
-	 * programs -- the same two-pass shape qmgr_process_query () uses for a one-shot XASL. */
+	if (!m_uses_xasl_clone)
+	  {
+	    /* A worker XASL that is not a cached clone is freed right below, so its compiled expression
+	     * programs (which a clone would keep across executions) have to go with it -- that is what
+	     * the XASL_DECACHE_CLONE pass does.  It takes two passes, not one.  This tree was unpacked
+	     * with use_xasl_clone off, so nothing in it carries CLEAR_AT_CLONE_DECACHE, and the clear
+	     * routines read that mark in opposite directions: the flagged pass releases only the values
+	     * that carry it, the unflagged pass only the values that do not.  A flagged pass alone would
+	     * therefore release no value at all and leak them into this worker's private heap, which
+	     * lives as long as the thread.  Clear unflagged first for the values, then flagged for the
+	     * programs -- the same two-pass shape qmgr_process_query () uses for a one-shot XASL. */
+	    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
+	    XASL_SET_FLAG (m_xasl, XASL_DECACHE_CLONE);
+	  }
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
-	XASL_SET_FLAG (m_xasl, XASL_DECACHE_CLONE);
       }
-    qexec_clear_xasl (&thread_ref, m_xasl, true, false);
 
     pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
     if (m_uses_xasl_clone)

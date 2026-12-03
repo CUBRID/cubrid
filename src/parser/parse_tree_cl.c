@@ -304,6 +304,9 @@ static PT_NODE *pt_apply_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * p, vo
 static PT_NODE *pt_apply_create_synonym (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PT_NODE *pt_apply_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PT_NODE *pt_apply_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
+static PT_NODE *pt_apply_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
+static PT_NODE *pt_apply_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
+static PT_NODE *pt_apply_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 static PT_NODE *pt_apply_sp_body (PARSER_CONTEXT * parser, PT_NODE * p, void *arg);
 
 static PARSER_APPLY_NODE_FUNC pt_apply_func_array[PT_NODE_NUMBER];
@@ -332,6 +335,7 @@ static PT_NODE *pt_init_name (PT_NODE * p);
 static PT_NODE *pt_init_node_list (PT_NODE * p);
 static PT_NODE *pt_init_pointer (PT_NODE * node);
 static PT_NODE *pt_init_resolution (PT_NODE * p);
+static PT_NODE *pt_init_revoke (PT_NODE * p);
 static PT_NODE *pt_init_select (PT_NODE * p);
 static PT_NODE *pt_init_showstmt (PT_NODE * p);
 static PT_NODE *pt_init_sort_spec (PT_NODE * p);
@@ -429,6 +433,7 @@ static PARSER_VARCHAR *pt_print_set_xaction (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_showstmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list);
 static PT_NODE *pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list);
 static PARSER_VARCHAR *pt_print_sp_parameter (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -471,6 +476,9 @@ static PARSER_VARCHAR *pt_print_alter_synonym (PARSER_CONTEXT * parser, PT_NODE 
 static PARSER_VARCHAR *pt_print_create_synonym (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sp_body (PARSER_CONTEXT * parser, PT_NODE * p);
 
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -1030,6 +1038,20 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
   if (new_node->node_type == PT_EXPR)
     {
       new_node->info.expr.rand_execution = 0;
+    }
+
+  /* a false where value keeps the query it was folded from, which the parser of the value owns
+   * (pt_register_false_query ()): the copy, which may be in another parser that outlives it, takes its own */
+  if (new_node->node_type == PT_VALUE && new_node->info.value.is_false_where
+      && new_node->info.value.false_query != NULL)
+    {
+      new_node->info.value.false_query =
+	pt_register_false_query (parser, parser_copy_tree (parser, old_node->info.value.false_query));
+      if (new_node->info.value.false_query == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
     }
 
   /* clone XASL_ID; aliasing old_node's would double-free in parser_free_node_resources () */
@@ -3973,6 +3995,18 @@ pt_show_misc_type (PT_MISC_TYPE p)
       return "public";
     case PT_SYNONYM:
       return "synonym";
+    case PT_SENSITIVITY_LABEL_GRADE:
+      return "grade";
+    case PT_SENSITIVITY_LABEL_INFO_TYPE:
+      return "info_type";
+    case PT_SENSITIVITY_LABEL_SOURCE:
+      return "source";
+    case PT_SENSITIVITY_LABEL_COLUMN:
+      return "on column";
+    case PT_SENSITIVITY_LABEL_TABLE:
+      return "on all columns in table";
+    case PT_SENSITIVITY_LABEL_SCHEMA:
+      return "on all columns in schema";
     default:
       return "MISC_TYPE: type unknown";
     }
@@ -4497,6 +4531,8 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "estimated_data_length";
     case PT_ESTIMATED_DATA_FREE:
       return "estimated_data_free";
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+      return "sensitivity_label_grade_level";
     case PT_EVALUATE_VARIABLE:
       return "evaluate_variable";
     case PT_DEFINE_VARIABLE:
@@ -5591,6 +5627,9 @@ pt_init_apply_f (void)
   pt_apply_func_array[PT_CREATE_SYNONYM] = pt_apply_create_synonym;
   pt_apply_func_array[PT_DROP_SYNONYM] = pt_apply_drop_synonym;
   pt_apply_func_array[PT_RENAME_SYNONYM] = pt_apply_rename_synonym;
+  pt_apply_func_array[PT_CREATE_SENSITIVITY_LABEL] = pt_apply_create_sensitivity_label;
+  pt_apply_func_array[PT_ALTER_SENSITIVITY_LABEL] = pt_apply_alter_sensitivity_label;
+  pt_apply_func_array[PT_DROP_SENSITIVITY_LABEL] = pt_apply_drop_sensitivity_label;
   pt_apply_func_array[PT_SP_BODY] = pt_apply_sp_body;
 
   pt_apply_f = pt_apply_func_array;
@@ -5662,7 +5701,7 @@ pt_init_init_f (void)
   pt_init_func_array[PT_RENAME] = pt_init_func_null_function;
   pt_init_func_array[PT_RENAME_TRIGGER] = pt_init_func_null_function;
   pt_init_func_array[PT_RESOLUTION] = pt_init_resolution;
-  pt_init_func_array[PT_REVOKE] = pt_init_func_null_function;
+  pt_init_func_array[PT_REVOKE] = pt_init_revoke;
   pt_init_func_array[PT_ROLLBACK_WORK] = pt_init_func_null_function;
   pt_init_func_array[PT_SAVEPOINT] = pt_init_func_null_function;
   pt_init_func_array[PT_SCOPE] = pt_init_func_null_function;
@@ -5726,6 +5765,9 @@ pt_init_init_f (void)
   pt_init_func_array[PT_CREATE_SYNONYM] = pt_init_func_null_function;
   pt_init_func_array[PT_DROP_SYNONYM] = pt_init_func_null_function;
   pt_init_func_array[PT_RENAME_SYNONYM] = pt_init_func_null_function;
+  pt_init_func_array[PT_CREATE_SENSITIVITY_LABEL] = pt_init_func_null_function;
+  pt_init_func_array[PT_ALTER_SENSITIVITY_LABEL] = pt_init_func_null_function;
+  pt_init_func_array[PT_DROP_SENSITIVITY_LABEL] = pt_init_func_null_function;
   pt_init_func_array[PT_SP_BODY] = pt_init_func_null_function;
 
   pt_init_f = pt_init_func_array;
@@ -5854,6 +5896,9 @@ pt_init_print_f (void)
   pt_print_func_array[PT_CREATE_SYNONYM] = pt_print_create_synonym;
   pt_print_func_array[PT_DROP_SYNONYM] = pt_print_drop_synonym;
   pt_print_func_array[PT_RENAME_SYNONYM] = pt_print_rename_synonym;
+  pt_print_func_array[PT_CREATE_SENSITIVITY_LABEL] = pt_print_create_sensitivity_label;
+  pt_print_func_array[PT_ALTER_SENSITIVITY_LABEL] = pt_print_alter_sensitivity_label;
+  pt_print_func_array[PT_DROP_SENSITIVITY_LABEL] = pt_print_drop_sensitivity_label;
   pt_print_func_array[PT_SP_BODY] = pt_print_sp_body;
 
   pt_print_f = pt_print_func_array;
@@ -10018,6 +10063,39 @@ pt_init_spec (PT_NODE * p)
 }
 
 /*
+ * pt_print_false_query () - print the query that a derived table or a CTE definition folded to a false where value
+ *			     returns no row of
+ *   return:
+ *   parser(in):
+ *   value(in): the false where value (PT_IS_FALSE_WHERE_VALUE)
+ *   attr_list(in): the columns of the derived table or the CTE
+ *
+ * Note: constant folding (pt_to_false_subquery ()) replaces a derived table or a CTE definition that returns no row by
+ *	 a NULL value, which the grammar does not take in their place. They are printed as a query instead, so that a
+ *	 stored view definition reads back: the query folded, which keeps the types of the columns, or else (a set
+ *	 operation folded by pt_fold_union ()) an empty query of NULL columns
+ */
+static PARSER_VARCHAR *
+pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list)
+{
+  PARSER_VARCHAR *q = NULL;
+
+  if (value->info.value.is_false_where && value->info.value.false_query != NULL)
+    {
+      return pt_print_bytes (parser, value->info.value.false_query);
+    }
+
+  q = pt_append_nulstring (parser, q, "select null");
+  for (attr_list = (attr_list != NULL) ? attr_list->next : NULL; attr_list != NULL; attr_list = attr_list->next)
+    {
+      q = pt_append_nulstring (parser, q, ", null");
+    }
+  q = pt_append_nulstring (parser, q, " from db_root where 0 <> 0");
+
+  return q;
+}
+
+/*
  * pt_print_spec () -
  *   return:
  *   parser(in):
@@ -10170,7 +10248,14 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, "table");
 	}
-      r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+      if (p->info.spec.derived_table_type == PT_IS_SUBQUERY && PT_IS_FALSE_WHERE_VALUE (p->info.spec.derived_table))
+	{
+	  r1 = pt_print_false_query (parser, p->info.spec.derived_table, p->info.spec.as_attr_list);
+	}
+      else
+	{
+	  r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+	}
 
       if (r1 != NULL)
 	{
@@ -12759,6 +12844,13 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
       break;
 
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " sensitivity_label_grade_level(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
     case PT_TO_ENUMERATION_VALUE:
       /* only print argument */
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -13577,6 +13669,7 @@ static PT_NODE *
 pt_init_grant (PT_NODE * p)
 {
   p->info.grant.grant_option = (PT_MISC_TYPE) 0;
+  p->info.grant.system_object = DB_OBJECT_UNKNOWN;
 
   return (p);
 }
@@ -13602,7 +13695,14 @@ pt_print_grant (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_nulstring (parser, q, "grant ");
   q = pt_append_varchar (parser, q, r1);
   q = pt_append_nulstring (parser, q, " on ");
-  q = pt_append_varchar (parser, q, r2);
+  if (p->info.grant.system_object != DB_OBJECT_UNKNOWN)
+    {
+      q = pt_append_nulstring (parser, q, au_find_system_object (p->info.grant.system_object)->name);
+    }
+  else
+    {
+      q = pt_append_varchar (parser, q, r2);
+    }
   q = pt_append_nulstring (parser, q, " to ");
   q = pt_append_varchar (parser, q, r3);
 
@@ -15087,6 +15187,19 @@ pt_apply_revoke (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
 }
 
 /*
+ * pt_init_revoke () -
+ *   return:
+ *   p(in):
+ */
+static PT_NODE *
+pt_init_revoke (PT_NODE * p)
+{
+  p->info.revoke.system_object = DB_OBJECT_UNKNOWN;
+
+  return (p);
+}
+
+/*
  * pt_print_revoke () -
  *   return:
  *   parser(in):
@@ -15107,7 +15220,14 @@ pt_print_revoke (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_nulstring (parser, q, "revoke ");
   q = pt_append_varchar (parser, q, r1);
   q = pt_append_nulstring (parser, q, " on ");
-  q = pt_append_varchar (parser, q, r2);
+  if (p->info.revoke.system_object != DB_OBJECT_UNKNOWN)
+    {
+      q = pt_append_nulstring (parser, q, au_find_system_object (p->info.revoke.system_object)->name);
+    }
+  else
+    {
+      q = pt_append_varchar (parser, q, r2);
+    }
   q = pt_append_nulstring (parser, q, " from ");
   q = pt_append_varchar (parser, q, r3);
 
@@ -18850,7 +18970,14 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
   /* cte definition */
   q = pt_append_nulstring (parser, q, "(");
 
-  r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+  if (PT_IS_FALSE_WHERE_VALUE (p->info.cte.non_recursive_part))
+    {
+      r1 = pt_print_false_query (parser, p->info.cte.non_recursive_part, as_attr_list);
+    }
+  else
+    {
+      r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+    }
   q = pt_append_varchar (parser, q, r1);
 
   if (p->info.cte.recursive_part)
@@ -21443,6 +21570,164 @@ pt_print_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_varchar (parser, q, r1);
 
   parser->custom_print = save_custom;
+
+  return q;
+}
+
+static PT_NODE *
+pt_apply_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
+{
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.name, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.level, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.comment, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.target_list, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.grade, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.info_type, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.source, arg);
+  return p;
+}
+
+static PT_NODE *
+pt_apply_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
+{
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.name, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.new_name, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.level, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.comment, arg);
+  return p;
+}
+
+static PT_NODE *
+pt_apply_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
+{
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.name, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.target_list, arg);
+  PT_APPLY_WALK (parser, p->info.sensitivity_label.dropped_columns, arg);
+  return p;
+}
+
+static PARSER_VARCHAR *
+pt_print_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+
+  q = pt_append_nulstring (parser, q, "create ");
+  if (p->info.sensitivity_label.or_replace)
+    {
+      q = pt_append_nulstring (parser, q, "or replace ");
+    }
+  q = pt_append_nulstring (parser, q, "sensitivity label ");
+  q = pt_append_nulstring (parser, q, pt_show_misc_type (p->info.sensitivity_label.kind));
+  q = pt_append_nulstring (parser, q, " ");
+
+  if (p->info.sensitivity_label.kind == PT_SENSITIVITY_LABEL_COLUMN)
+    {
+      r1 = pt_print_bytes_l (parser, p->info.sensitivity_label.target_list);
+      q = pt_append_varchar (parser, q, r1);
+
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.grade);
+      q = pt_append_nulstring (parser, q, " (grade = ");
+      q = pt_append_varchar (parser, q, r1);
+
+      if (p->info.sensitivity_label.info_type != NULL)
+	{
+	  r1 = pt_print_bytes (parser, p->info.sensitivity_label.info_type);
+	  q = pt_append_nulstring (parser, q, ", info_type = ");
+	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      if (p->info.sensitivity_label.source != NULL)
+	{
+	  r1 = pt_print_bytes (parser, p->info.sensitivity_label.source);
+	  q = pt_append_nulstring (parser, q, ", source = ");
+	  q = pt_append_varchar (parser, q, r1);
+	}
+
+      q = pt_append_nulstring (parser, q, ")");
+
+      return q;
+    }
+
+  r1 = pt_print_bytes (parser, p->info.sensitivity_label.name);
+  q = pt_append_varchar (parser, q, r1);
+
+  if (p->info.sensitivity_label.level != NULL)
+    {
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.level);
+      q = pt_append_nulstring (parser, q, " level ");
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  if (p->info.sensitivity_label.comment != NULL)
+    {
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.comment);
+      q = pt_append_nulstring (parser, q, " comment ");
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  return q;
+}
+
+static PARSER_VARCHAR *
+pt_print_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+
+  r1 = pt_print_bytes (parser, p->info.sensitivity_label.name);
+  q = pt_append_nulstring (parser, q, "alter sensitivity label ");
+  q = pt_append_nulstring (parser, q, pt_show_misc_type (p->info.sensitivity_label.kind));
+  q = pt_append_nulstring (parser, q, " ");
+  q = pt_append_varchar (parser, q, r1);
+
+  if (p->info.sensitivity_label.new_name != NULL)
+    {
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.new_name);
+      q = pt_append_nulstring (parser, q, " rename as ");
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  if (p->info.sensitivity_label.level != NULL)
+    {
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.level);
+      q = pt_append_nulstring (parser, q, " level ");
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  if (p->info.sensitivity_label.comment != NULL)
+    {
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.comment);
+      q = pt_append_nulstring (parser, q, " comment ");
+      q = pt_append_varchar (parser, q, r1);
+    }
+
+  return q;
+}
+
+static PARSER_VARCHAR *
+pt_print_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+  PT_MISC_TYPE kind = p->info.sensitivity_label.kind;
+
+  if (p->info.sensitivity_label.dropped_columns != NULL)
+    {
+      /* after execution, print what it dropped as DROP ... ON COLUMN: HA replicates this text */
+      kind = PT_SENSITIVITY_LABEL_COLUMN;
+      r1 = pt_print_bytes_l (parser, p->info.sensitivity_label.dropped_columns);
+    }
+  else if (p->info.sensitivity_label.target_list != NULL)
+    {
+      r1 = pt_print_bytes_l (parser, p->info.sensitivity_label.target_list);
+    }
+  else
+    {
+      r1 = pt_print_bytes (parser, p->info.sensitivity_label.name);
+    }
+
+  q = pt_append_nulstring (parser, q, "drop sensitivity label ");
+  q = pt_append_nulstring (parser, q, pt_show_misc_type (kind));
+  q = pt_append_nulstring (parser, q, " ");
+  q = pt_append_varchar (parser, q, r1);
 
   return q;
 }
