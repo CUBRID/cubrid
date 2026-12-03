@@ -1197,6 +1197,7 @@ parser_create_parser (void)
   srand48_r (t.tv_usec, &rand_buf);
   lrand48_r (&rand_buf, &parser->lrand);
   drand48_r (&rand_buf, &parser->drand);
+  parser->rand_execution = parser->rand_executions = PT_RAND_OUTSIDE_EXECUTION;
   parser->uuidv7_last_ms = 0;
   parser->uuidv7_seq = 0;
   db_make_null (&parser->sys_datetime);
@@ -1244,6 +1245,13 @@ parser_free_parser (PARSER_CONTEXT * parser)
 
   /* free remote dblink cols */
   pt_free_dblink_remote_cols (parser);
+
+  /* free the queries pt_to_false_subquery () folded and kept for printing, and the values of their nodes */
+  if (parser->false_queries != NULL)
+    {
+      parser_free_tree (parser, parser->false_queries);
+      parser->false_queries = NULL;
+    }
 
   /* free string blocks */
   pt_free_string_blocks (parser);

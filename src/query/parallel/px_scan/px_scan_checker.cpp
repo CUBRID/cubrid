@@ -302,6 +302,11 @@ namespace parallel_scan
 	 * trust model puts that on the declarer. */
 	break;
       case TYPE_FUNC:
+	if (arg->value.funcp->ftype == F_CLASS_OF)
+	  {
+	    /* reads the object's heap page */
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
 	temp = check<is_outptr_list> (arg->value.funcp->operand);
 	result |= temp;
 	break;
@@ -388,7 +393,7 @@ namespace parallel_scan
     result |= check<is_outptr_list> (arg->pred);
     /* also listed in qo_check_serial_block_expr () (query_planner.c) */
     if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE
-	|| arg->opcode == T_CURRENT_VALUE || arg->opcode == T_CURRENT_VALUE_BY_OID || arg->opcode == T_NEXT_VALUE)
+	|| regu_opcode_may_wait (arg->opcode))
       {
 	set_flag (result, CANNOT_PARALLEL_SCAN);
       }
@@ -441,7 +446,14 @@ namespace parallel_scan
       {
 	return 0;
       }
-    return check<is_outptr_list> (arg->lhs) | check<is_outptr_list> (arg->rhs);
+    possible_flags result = check<is_outptr_list> (arg->lhs) | check<is_outptr_list> (arg->rhs);
+    if (arg->rel_op != R_EXISTS && ((arg->lhs != nullptr && arg->lhs->type == TYPE_LIST_ID)
+				    || (arg->rhs != nullptr && arg->rhs->type == TYPE_LIST_ID)))
+      {
+	/* eval_set_list_cmp () sorts the subquery's list in place: not the list the leader shares with its workers */
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
+    return result;
   }
 
   template <bool is_outptr_list>
@@ -511,10 +523,9 @@ namespace parallel_scan
 		    set_flag (result, CANNOT_PARALLEL_SCAN);
 		  }
 
-		/* the workers walk the leaf pages without the key limit, so a KEYLIMIT hint or any key limit keeps the
-		 * scan serial. This includes the one made from a ROWNUM predicate or LIMIT, which drops that predicate. */
-		if (arg->indexptr->key_info.is_user_given_keylimit || arg->indexptr->key_info.key_limit_l != NULL
-		    || arg->indexptr->key_info.key_limit_u != NULL)
+		/* the workers walk the leaf pages without the key limit, so any key limit keeps the scan serial. This
+		 * includes the one made from a ROWNUM predicate or LIMIT, which drops that predicate. */
+		if (arg->indexptr->key_info.key_limit_l != NULL || arg->indexptr->key_info.key_limit_u != NULL)
 		  {
 		    set_flag (result, CANNOT_PARALLEL_SCAN);
 		  }
@@ -1219,7 +1230,8 @@ namespace parallel_scan
       {
 	/* regu-linked subqueries force-blocked from parallelism (CBRD-26722) except uncorrelated
 	 * scalar ones (precomp_owner_regu set), which recurse so inner scans parallelize. */
-	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE) && xaslp->precomp_owner_regu == NULL)
+	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE)
+	    && (xaslp->precomp_owner_regu == NULL || !xaslp->is_single_tuple))
 	  {
 	    process_xasl_node_recursive_force_cannot_parallel (xaslp);
 	  }

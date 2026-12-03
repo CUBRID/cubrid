@@ -8117,38 +8117,48 @@ error:
  *   return: true when at least one index is in OR_ONLINE_INDEX_BUILDING_IN_PROGRESS
  *   thread_p(in): thread entry
  *   class_oid(in): the class
+ *   classrep(in): its latest representation if the caller holds one, else NULL
  *
  * Note: an online build's index entry state carries no MVCCID and names no owner, so the row lock is what keeps
  *	 two writers apart there; such a class keeps it to commit.  One answer holds for the whole statement: the
  *	 status changes only under SCH_M, and a DML statement holds IX on the class to commit.  When the class
- *	 representation cannot be read, the answer is to keep the lock.
+ *	 representation cannot be read, the answer is to keep the lock.  A caller holding the representation
+ *	 spares asking for it again.
  */
-bool
-locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid)
+static bool
+locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  OR_CLASSREP *classrep = NULL;
+  OR_CLASSREP *own_classrep = NULL;
+  const OR_CLASSREP *rep = classrep;
   int idx_in_cache = -1;
   bool found = false;
   int i;
 
   assert (class_oid != NULL && !OID_ISNULL (class_oid));
 
-  classrep = heap_classrepr_get (thread_p, (OID *) class_oid, NULL, NULL_REPRID, &idx_in_cache);
-  if (classrep == NULL)
+  if (rep == NULL)
     {
-      return true;
+      own_classrep = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &idx_in_cache);
+      if (own_classrep == NULL)
+	{
+	  return true;
+	}
+      rep = own_classrep;
     }
 
-  for (i = 0; i < classrep->n_indexes; i++)
+  for (i = 0; i < rep->n_indexes; i++)
     {
-      if (classrep->indexes[i].index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
+      if (rep->indexes[i].index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
 	{
 	  found = true;
 	  break;
 	}
     }
 
-  heap_classrepr_free_and_init (classrep, &idx_in_cache);
+  if (own_classrep != NULL)
+    {
+      heap_classrepr_free_and_init (own_classrep, &idx_in_cache);
+    }
 
   return found;
 }
@@ -8208,6 +8218,7 @@ locator_class_keeps_oids (THREAD_ENTRY * thread_p, const OID * class_oid)
  *   return: true when a row lock of the class cannot end with its statement
  *   thread_p(in): thread entry
  *   class_oid(in): the class
+ *   classrep(in): its latest representation if the caller holds one, else NULL
  *
  * Note: four kinds of class keep them.  One MVCC does not apply to leaves no stamp for a later writer to wait on.
  *	 One with an index being built online: see locator_class_has_online_index ().  The other two have rows the
@@ -8217,9 +8228,9 @@ locator_class_keeps_oids (THREAD_ENTRY * thread_p, const OID * class_oid)
  *	 class can be updated through a view or an updatable result set, and both run on the client.
  */
 bool
-locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid)
+locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  return (mvcc_is_mvcc_disabled_class (class_oid) || locator_class_has_online_index (thread_p, class_oid)
+  return (mvcc_is_mvcc_disabled_class (class_oid) || locator_class_has_online_index (thread_p, class_oid, classrep)
 	  || locator_class_has_triggers (thread_p, class_oid) || locator_class_keeps_oids (thread_p, class_oid));
 }
 
@@ -8258,7 +8269,7 @@ bool
 locator_can_release_row_lock_at_statement_end (THREAD_ENTRY * thread_p, const OID * class_oid, STMT_ROW_CHANGE change)
 {
   return (locator_statement_ends_row_locks (thread_p, change)
-	  && (change != STMT_ROW_CHANGE_UNCOMMITTED || !locator_class_keeps_row_locks (thread_p, class_oid)));
+	  && (change != STMT_ROW_CHANGE_UNCOMMITTED || !locator_class_keeps_row_locks (thread_p, class_oid, NULL)));
 }
 
 /*
@@ -10473,6 +10484,8 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
       if (need_replication && index->type == BTREE_PRIMARY_KEY && error_code == NO_ERROR
 	  && !LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
 	{
+	  /* OOS replication records describe an inserted post-image. A delete only needs its primary key;
+	   * partition moves have already consumed the OOS insert LSAs while inserting the destination row. */
 	  if (is_insert && heap_recdes_contains_oos (recdes))
 	    {
 	      // insert oos replication log
@@ -15989,9 +16002,10 @@ locator_lock_and_get_object_with_evaluation (THREAD_ENTRY * thread_p, OID * oid,
 
   if (recdes == NULL && mvcc_reev_data != NULL)
     {
-      /* peek if only for reevaluation */
+      /* only for reevaluation: a copy when there is a cache to copy into, so that the page is let go before the
+       * conditions and assignments are evaluated again */
       recdes = &recdes_local;
-      ispeeking = PEEK;
+      ispeeking = (scan_cache != NULL) ? COPY : PEEK;
       old_chn = NULL_CHN;
     }
 
@@ -16063,6 +16077,13 @@ locator_lock_and_get_object_with_evaluation (THREAD_ENTRY * thread_p, OID * oid,
 	       * which was already evaluated. */
 	      goto exit;
 	    }
+	}
+      if (ispeeking == COPY && scan == S_SUCCESS)
+	{
+	  /* The last version is another transaction's and the row was copied: the reevaluation may run a subquery or
+	   * a stored procedure (a condition, the right side of an assignment), which starts with no heap page held
+	   * (CBRD-28426). A fixed scan's cache keeps its page; its block evaluates nothing that waits. */
+	  heap_clean_get_context (thread_p, &context);
 	}
       ev_res = locator_mvcc_reev_cond_and_assignment (thread_p, scan_cache, mvcc_reev_data, &mvcc_header, oid, recdes);
       if (ev_res != V_TRUE)
@@ -16578,10 +16599,12 @@ locator_mvcc_reeval_scan_filters (THREAD_ENTRY * thread_p, const OID * oid, HEAP
 	    }
 	  scan_cache_inited = true;
 	  local_scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+	  /* the row is copied: its page is let go at once, not kept in the cache while the filters below are evaluated */
+	  local_scan_cache.cache_last_fix_page = false;
 
 	  /* record is consumed only through the attribute layer for MVCC reevaluation (CBRD-26847) */
 	  scan_code =
-	    heap_get_visible_version (thread_p, oid_inst, NULL, recdesp, &local_scan_cache, PEEK, NULL_CHN,
+	    heap_get_visible_version (thread_p, oid_inst, NULL, recdesp, &local_scan_cache, COPY, NULL_CHN,
 				      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 	  if (scan_code != S_SUCCESS)
 	    {
@@ -16921,17 +16944,6 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   return error_code;
 }
 
-bool
-has_errors_filtered_for_insert (std::vector<int> error_filter_array)
-{
-  if (std::find (error_filter_array.begin(), error_filter_array.end(), ER_BTREE_UNIQUE_FAILED)
-                 != error_filter_array.end ())
-  {
-    return true;
-  }
-
-  return false;
-}
 // *INDENT-ON*
 
 void
