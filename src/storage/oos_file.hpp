@@ -277,6 +277,7 @@ enum oos_check_verdict
   OOS_CHECK_PAGE_GONE,		/* the page of the chunk is deallocated or no longer an OOS page */
   OOS_CHECK_SLOT_EMPTY,		/* the slot of the chunk holds no record */
   OOS_CHECK_SHORT_RECORD,	/* the slot holds a record shorter than a chunk header */
+  OOS_CHECK_RECORD_OUT_OF_PAGE,	/* the slot holds a record that reaches past the end of its page */
   OOS_CHECK_STAMP_MISMATCH,	/* the chunk carries another identity stamp than the stub or the link expects */
   OOS_CHECK_BAD_CHUNK_INDEX,	/* the chunk is not the next one of the chain (the head must have index 0) */
   OOS_CHECK_BAD_TOTAL_LENGTH,	/* the chunk's chain length differs from the length the stub stores */

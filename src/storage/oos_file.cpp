@@ -4849,6 +4849,25 @@ oos_get_stats_by_vfid (THREAD_ENTRY *thread_p, const VFID &oos_vfid, OOS_STATS_I
 // ****************************************************************************
 
 /*
+ * oos_check_record_in_page () - checkdb: does the record a slot gives end inside its page?
+ *
+ *   return: true when the record lies inside the page
+ *   page_ptr(in): the slotted page
+ *   recdes(in): the record, peeked from the page
+ *
+ * A peek takes the offset and the length the slot stores as they are, so a damaged slot can give a record that reaches
+ * past the page, and reading its header would read the memory after the page. The bound is the one the slotted page
+ * applies when it copies a record (SPAGE_OVERFLOW).
+ */
+static bool
+oos_check_record_in_page (PAGE_PTR page_ptr, const RECDES &recdes)
+{
+  const std::ptrdiff_t offset = recdes.data - (const char *) page_ptr;
+
+  return offset >= 0 && recdes.length >= 0 && offset + recdes.length <= DB_PAGESIZE;
+}
+
+/*
  * oos_check_peek_chunk () - checkdb: read the header of the chunk at oid
  *
  *   return: NO_ERROR, or the error of an operational failure (I/O, interrupt)
@@ -4859,7 +4878,8 @@ oos_get_stats_by_vfid (THREAD_ENTRY *thread_p, const VFID &oos_vfid, OOS_STATS_I
  *   verdict_out(out): OOS_CHECK_CHAIN_OK when a record of at least a chunk header occupies the slot, or why none does
  *
  * The page is fixed with the deallocation-tolerant fix and its type is checked before it is read as a slotted page.
- * An empty slot is a verdict here, so the slot is looked up without the checks that report it as an error.
+ * An empty slot is a verdict here, so the slot is looked up without the checks that report it as an error. A peek
+ * does not check that the record ends inside the page, so a damaged slot is a verdict too (oos_check_record_in_page).
  */
 static int
 oos_check_peek_chunk (THREAD_ENTRY *thread_p, const OID &oid, OOS_RECORD_HEADER &header_out, int &record_length_out,
@@ -4895,6 +4915,12 @@ oos_check_peek_chunk (THREAD_ENTRY *thread_p, const OID &oid, OOS_RECORD_HEADER 
     }
 
   record_length_out = oos_recdes.length;
+  if (!oos_check_record_in_page (page_ptr, oos_recdes))
+    {
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      verdict_out = OOS_CHECK_RECORD_OUT_OF_PAGE;
+      return NO_ERROR;
+    }
   if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
     {
       pgbuf_unfix_and_init (thread_p, page_ptr);
@@ -5048,6 +5074,10 @@ oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_s
       (void) snprintf (buf, buf_size, "%s is a record of %lld bytes, shorter than a chunk header", chunk,
 		       (long long) report.found);
       break;
+    case OOS_CHECK_RECORD_OUT_OF_PAGE:
+      (void) snprintf (buf, buf_size, "%s is a record of %lld bytes that reaches past the end of its page", chunk,
+		       (long long) report.found);
+      break;
     case OOS_CHECK_STAMP_MISMATCH:
       (void) snprintf (buf, buf_size, "%s carries identity stamp %lld|%d instead of %lld|%d, so its slot holds a chunk"
 		       " of another chain", chunk, (long long) report.found_stamp.pageid, (int) report.found_stamp.offset,
@@ -5140,9 +5170,9 @@ oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
       while (spage_next_record (page_ptr, &slotid, &recdes, PEEK) == S_SUCCESS)
 	{
 	  OOS_RECORD_HEADER header;
-	  if (recdes.length < OOS_RECORD_HEADER_SIZE)
+	  if (recdes.length < OOS_RECORD_HEADER_SIZE || !oos_check_record_in_page (page_ptr, recdes))
 	    {
-	      /* not a chunk; a chain whose link names it is reported by the reference check */
+	      /* not a chunk, or a damaged slot; a chain whose link names it is reported by the reference check */
 	      continue;
 	    }
 	  std::memcpy (&header, recdes.data, OOS_RECORD_HEADER_SIZE);
