@@ -646,6 +646,7 @@ typedef enum
 /* storage common functions                                             */
 /************************************************************************/
 extern int db_set_page_size (INT16 io_page_size, INT16 log_page_size);
+extern PGLENGTH db_user_page_size_for_io_page_size (PGLENGTH io_page_size);
 extern INT16 db_network_page_size (void);
 extern void db_print_data (DB_TYPE type, DB_DATA * data, FILE * fd);
 

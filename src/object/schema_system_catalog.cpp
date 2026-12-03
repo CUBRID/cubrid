@@ -194,4 +194,48 @@ end:
   AU_RESTORE (au_save);
   return error;
 }
+
+/*
+ * sm_drop_stale_system_vclasses () - drop the system vclasses the running binary no longer defines
+ *   return: error code
+ */
+int
+sm_drop_stale_system_vclasses (void)
+{
+  int error = NO_ERROR;
+  int au_save;
+  DB_OBJLIST *classes, *cl;
+  std::vector<MOP> stale;
+
+  AU_SAVE_AND_DISABLE (au_save);
+
+  classes = db_get_all_vclasses ();
+  if (classes == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      AU_RESTORE (au_save);
+      return error;
+    }
+
+  for (cl = classes; cl != NULL; cl = cl->next)
+    {
+      if (sm_is_system_class (cl->op) && !sm_is_system_vclass (sm_get_ch_name (cl->op)))
+	{
+	  stale.push_back (cl->op);
+	}
+    }
+  db_objlist_free (classes);
+
+  for (MOP class_mop : stale)
+    {
+      error = db_drop_class (class_mop);
+      if (error != NO_ERROR)
+	{
+	  break;
+	}
+    }
+
+  AU_RESTORE (au_save);
+  return error;
+}
 #endif
