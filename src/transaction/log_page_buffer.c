@@ -8395,8 +8395,8 @@ loop:
 #endif /* SERVER_MODE */
 
   /*
-   * Step 3 (server only): wait until no checkpoint and no no-logging index build is running, then block checkpoints.
-   * Read the checkpoint LSA and the log end where the page copy starts.
+   * Step 3: under LOG_CS, wait until no checkpoint and no no-logging index build is running and block checkpoints
+   * (server only), then read the checkpoint LSA and the log end where the page copy starts (both modes).
    */
   // actually, it is not really necessary for SA but just for code consistency.
   LOG_CS_ENTER (thread_p);
@@ -8720,7 +8720,8 @@ loop:
   /*
    * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
    * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
-   * counts), an error removes the backup volumes this backup has written. An error before that leaves them on disk.
+   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
+   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
    */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
@@ -9010,8 +9011,8 @@ loop:
     }
 
   /*
-   * Step 10: finish the backup volumes, write the final backup information file, then record the backup in the log
-   * header. Recording it is the success point.
+   * Step 10: finish the backup volumes, stop the read workers (server only), write the final backup information file,
+   * then record the backup in the log header. Recording it is the success point.
    */
   if (fileio_finish_backup (thread_p, &session) == NULL)
     {
@@ -9077,8 +9078,8 @@ loop:
 
   /*
    * Step 12: clean up. With false, fileio_abort_backup () ends the session without removing the backup volumes.
-   * Then (server only) let checkpoints run again and clear the backup flags. The error label below does the same, and
-   * also removes the backup volumes this backup has written when bkup_in_progress is set.
+   * Then (server only) let checkpoints run again and clear the backup flags. The error label below does the same, also
+   * stops the read workers, and removes the backup volumes this backup has written when bkup_in_progress is set.
    */
   fileio_abort_backup (thread_p, &session, false);
 
