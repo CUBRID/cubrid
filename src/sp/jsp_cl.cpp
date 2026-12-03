@@ -343,8 +343,11 @@ jsp_check_out_param_in_query (PARSER_CONTEXT *parser, PT_NODE *node, int arg_mod
  *   node(in): a PT_METHOD_CALL node of a CALL statement that calls a stored procedure or function
  *
  * Note: An argument for an OUT or IN OUT parameter must be a bind variable, a ? or a csql :name.
+ *       A ? is rejected too when a USING clause binds it, since USING binds IN values only.
+ *       That is PL/CSQL EXECUTE IMMEDIATE and a SQL EXECUTE.
  *       This runs in the semantic check so that CREATE TRIGGER and PREPARE fail early,
  *       and before hostvar_late_binding turns a ? into a value.
+ *       A SQL EXECUTE is checked at each EXECUTE, not at its PREPARE.
  *       A statement already prepared or a trigger action already compiled is not checked again
  *       when the procedure is redefined.
  */
@@ -420,7 +423,17 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	    }
 
 	  int mode = db_get_int (&mode_val);
-	  if (mode == SP_MODE_IN || PT_IS_HOSTVAR (arg) || PT_IS_PARAMETER (arg))
+	  if (mode == SP_MODE_IN)
+	    {
+	      continue;
+	    }
+
+	  bool in_only_bind = false;
+	  if (PT_IS_HOSTVAR (arg) && parser->flag.is_in_only_bind)
+	    {
+	      in_only_bind = true;
+	    }
+	  else if (PT_IS_HOSTVAR (arg) || PT_IS_PARAMETER (arg))
 	    {
 	      continue;
 	    }
@@ -434,8 +447,13 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	      shown_name = name;
 	    }
 
-	  PT_ERRORmf3 (parser, arg, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SP_OUT_ARG_NOT_BIND_VARIABLE, i + 1,
-		       shown_name, (mode == SP_MODE_OUT) ? "OUT" : "IN OUT");
+	  int msg_no = MSGCAT_SEMANTIC_SP_OUT_ARG_NOT_BIND_VARIABLE;
+	  if (in_only_bind)
+	    {
+	      msg_no = MSGCAT_SEMANTIC_SP_IN_BIND_TO_OUT_PARAM;
+	    }
+	  PT_ERRORmf3 (parser, arg, MSGCAT_SET_PARSER_SEMANTIC, msg_no, i + 1, shown_name,
+		       (mode == SP_MODE_OUT) ? "OUT" : "IN OUT");
 	  error = ER_PT_SEMANTIC;
 	  break;
 	}
@@ -989,6 +1007,34 @@ jsp_map_sp_type_to_pt_misc (SP_TYPE_ENUM sp_type)
     }
 }
 
+/*
+ * jsp_free_arguments () - free the argument values jsp_evaluate_arguments () made
+ *   arg_list(in): the argument list of the CALL
+ *   args(in/out): the argument values, emptied
+ */
+static void
+jsp_free_arguments (PT_NODE *arg_list, std::vector <std::reference_wrapper <DB_VALUE>> &args)
+{
+  PT_NODE *vc = arg_list;
+
+  for (int i = 0; i < (int) args.size () && vc != NULL; i++, vc = vc->next)
+    {
+      DB_VALUE &arg = args[i];
+
+      if (PT_IS_CONST (vc))
+	{
+	  /* the value belongs to the parse tree or the host variables, so free only the buffer packing it attached */
+	  pr_clear_compressed_string (&arg);
+	}
+      else
+	{
+	  db_value_clear (&arg);
+	  free (&arg);
+	}
+    }
+  args.clear ();
+}
+
 static int
 jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 			std::vector <std::reference_wrapper <DB_VALUE>> &args)
@@ -1024,8 +1070,8 @@ jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 	  pt_evaluate_tree_having_serial (parser, vc, db_value, 1);
 	  if (pt_has_error (parser))
 	    {
-	      /* to maintain the list to free all the allocated */
 	      db_value_clear (db_value);
+	      free (db_value);
 	      goto exit_on_error;
 	    }
 	}
@@ -1038,11 +1084,7 @@ jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 
 exit_on_error:
 
-  for (DB_VALUE &val : args)
-    {
-      db_value_clear (&val);
-    }
-  args.clear ();
+  jsp_free_arguments (statement->info.method_call.arg_list, args);
 
   return ER_FAILED;
 }
@@ -1118,23 +1160,7 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-  PT_NODE *vc = statement->info.method_call.arg_list;
-  for (int i = 0; i < (int) args.size () && vc; i++)
-    {
-      if (!PT_IS_CONST (vc))
-	{
-	  DB_VALUE &arg = args[i];
-	  db_value_clear (&arg);
-	  free (&arg);
-	}
-      else
-	{
-	  /* the value belongs to the parse tree or the host variables, so free only the buffer packing it attached */
-	  DB_VALUE &arg = args[i];
-	  pr_clear_compressed_string (&arg);
-	}
-      vc = vc->next;
-    }
+  jsp_free_arguments (statement->info.method_call.arg_list, args);
 
   if (error == NO_ERROR)
     {
@@ -2656,8 +2682,6 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 
 	/* semantic check */
 	int directive = db_get_int (&entry.vals[INDEX_SP_ATTR_DIRECTIVE]);
-	const char *auth_name = (! (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_RIGHTS_CALLER) ? jsp_get_owner_name (
-					 name, user_name_buffer, DB_MAX_USER_LENGTH) : au_get_current_user_name ());
 
 	int result_type = db_get_int (&entry.vals[INDEX_SP_ATTR_RETURN_TYPE]);
 	error = jsp_check_return_type_supported ((DB_TYPE) result_type);
@@ -2676,7 +2700,6 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	  }
 
 #if defined (CS_MODE)
-	sig.auth = db_private_strdup (NULL, auth_name);
 	if (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_PARALLEL_ENABLE)
 	  {
 	    sig.is_parallel_enabled = true;
@@ -2775,6 +2798,8 @@ jsp_make_pl_args (PARSER_CONTEXT *parser, PT_NODE *node, int num_params, DB_SET 
 
 	for (int i = 0; i < NUM_SP_ARG_ATTR; i++)
 	  {
+	    /* the previous parameter left its attribute here */
+	    pr_clear_value (&entry.vals[i]);
 	    error = obj_get (arg_mop_p, sp_args_get_entry_name (i).data (), &entry.vals[i]);
 	    if (error != NO_ERROR)
 	      {

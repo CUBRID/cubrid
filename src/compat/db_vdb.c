@@ -308,10 +308,12 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
   replan = histogram_bind_watch_check (parser, statement, ws, hinted ? BIND_WATCH_HINT_BAND : BIND_WATCH_BAND, &usable);
   if (!usable)
     {
-      if (statement->flag.hv_pred_plan_unpeeked && histogram_stmt_has_having_hv_predicate (parser, statement))
+      if (statement->flag.hv_pred_plan_unpeeked
+	  && (histogram_stmt_has_having_hv_predicate (parser, statement) || statement->flag.limit_guess_unpeeked))
 	{
 	  /* the plan was chosen with unbound markers on HAVING aggregates the planner prices with a value
-	   * but the fingerprint cannot watch -- COUNT (*) > ? or SUM (x) > ? (CBRD-27811): price them
+	   * but the fingerprint cannot watch -- COUNT (*) > ? or SUM (x) > ? (CBRD-27811) -- or with the
+	   * guessed rows of a LIMIT or ORDERBY_NUM () bound it saw no value of (CBRD-28454): price them
 	   * once with the first values */
 	  return BIND_WATCH_REPLAN;
 	}
@@ -1112,6 +1114,10 @@ db_open_buffer_local (const char *buffer)
       if (g_open_buffer_control_flags & PARSER_FOR_PLCSQL_STATIC_SQL)
 	{
 	  session->parser->flag.is_parsing_static_sql = 1;
+	}
+      if (g_open_buffer_control_flags & PARSER_FOR_IN_ONLY_BIND)
+	{
+	  session->parser->flag.is_in_only_bind = 1;
 	}
 
       session->statements = parser_parse_string_with_escapes (session->parser, buffer, false);
@@ -3031,6 +3037,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
 
   typed->include_oid = session->include_oid;
   typed->parser->flag.is_holdable = old_parser->flag.is_holdable;
+  typed->parser->flag.is_in_only_bind = old_parser->flag.is_in_only_bind;
   typed->parser->flag.is_auto_commit = old_parser->flag.is_auto_commit;
   typed->parser->flag.return_generated_keys = old_parser->flag.return_generated_keys;
   typed->parser->flag.is_xasl_pinned_reference = old_parser->flag.is_xasl_pinned_reference;
@@ -4404,7 +4411,14 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
 
   info_len = err;
 
-  err = csession_create_prepared_statement (name, prepared_stmt->alias_print, stmt_info, info_len);
+  {
+    /* CBRD-27351: a SELECT's XASL is cached under its hash text, which may carry the share key
+     * (do_append_share_key ()); EXECUTE looks the plan up by the text registered here */
+    const char *key_text = prepared_session->parser->context.sql_hash_text;
+
+    err = csession_create_prepared_statement (name, key_text != NULL ? key_text : prepared_stmt->alias_print, stmt_info,
+					      info_len);
+  }
 
 cleanup:
   if (err < 0 && name != NULL)
@@ -5365,6 +5379,12 @@ compile_text:
     }
 
   new_session->is_subsession_for_prepared = true;
+  /* The USING values are values, not variables, so an OUT or IN OUT parameter cannot return into them.
+   * jsp_check_out_args_of_call rejects them there. */
+  if (statement->info.execute.using_list != NULL)
+    {
+      new_session->parser->flag.is_in_only_bind = 1;
+    }
   /* CBRD-27583: the second compilation of this signature, when the bind converts a value of the first one into another
    * type than it planned the position with (a SELECT compiled before its values are bound); the first one stays among
    * the subsessions */
@@ -5917,6 +5937,64 @@ db_compile_and_execute_queries_internal (const char *CSQL_query, void *result, D
     }
 
   db_close_session_local (session);
+
+  return error;
+}
+
+/*
+ * db_execute_internal_query () - run sql and close its session
+ *   return: the number of rows (NO_ERROR if result is NULL), or an error code if negative
+ *   sql(in): the query
+ *   values(in): its host variables
+ *   count(in): the number of values
+ *   result(out): the result for the caller to end with db_query_end, or NULL to end it here
+ */
+int
+db_execute_internal_query (const char *sql, DB_VALUE * values, int count, DB_QUERY_RESULT ** result)
+{
+  DB_SESSION *session;
+  DB_QUERY_RESULT *query_result = NULL;
+  STATEMENT_ID stmt_id;
+  int error;
+
+  session = db_open_buffer_local (sql);
+  if (session == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = db_set_system_generated_statement (session);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  stmt_id = db_compile_statement_local (session);
+  if (stmt_id < 0)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto exit;
+    }
+
+  error = db_push_values (session, count, values);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  error = db_execute_statement_local (session, stmt_id, &query_result);
+  if (result != NULL)
+    {
+      *result = query_result;
+    }
+  else if (error >= 0)
+    {
+      error = db_query_end (query_result);
+    }
+
+exit:
+  db_close_session (session);
 
   return error;
 }

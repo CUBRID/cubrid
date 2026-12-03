@@ -815,6 +815,8 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
 
   /* the node and the domains it computes in (fetch_arith_node_domains); the operand fetch rules read the node's
    * domain (T_ADD's oracle_style_empty_string) */
+  assert (!regu_opcode_may_wait (arithptr->opcode) || !pgbuf_holds_heap_or_btree_page (thread_p));
+
   FETCH_ARITH_ARGS args;
   args.regu_var = regu_var;
   args.arithptr = arithptr;
@@ -1313,6 +1315,7 @@ fetch_peek_arith (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_descr *
     case T_ESTIMATED_AVG_ROW_LENGTH:
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
     case T_COLLECTION_TO_STRING:
       /* fetch rhs value */
       if (fetch_peek_dbval (thread_p, arithptr->rightptr, vd, NULL, obj_oid, tplrec, &peek_right) != NO_ERROR)
@@ -1861,6 +1864,8 @@ fetch_peek_dbval_slow (THREAD_ENTRY * thread_p, REGU_VARIABLE * regu_var, val_de
 	    tsc_getticks (&start_tick);
 	  }
 
+	/* the stored routine's SQL runs on another thread: this one holds no heap or B-tree page (CBRD-28426) */
+	assert (!pgbuf_holds_heap_or_btree_page (thread_p));
 	cubpl::executor executor (*regu_var->value.sp_ptr->sig);
 	if (er_errid () != NO_ERROR)
 	  {
@@ -2310,7 +2315,7 @@ fetch_init_val_list (regu_variable_list_node * regu_list)
  *   is_null(out)  : set to true when a NULL takes part in the expression
  *
  * Note: Key limits are built from T_SUB (rownum < N is N - 1, a range is upper - lower), T_LEAST and
- *       T_GREATEST (merge with a user KEYLIMIT). The optimizer marks those nodes with
+ *       T_GREATEST (merge of two key limits). The optimizer marks those nodes with
  *       REGU_VARIABLE_KEY_LIMIT_ARITH and they are computed here in BIGINT, so a bound beyond the BIGINT
  *       range never reaches the generic arithmetic. Any other node, including arithmetic written by the
  *       user such as rownum <= ? - ?, is fetched as a whole and only its value is looked at.
@@ -2319,7 +2324,7 @@ fetch_init_val_list (regu_variable_list_node * regu_list)
  *       from N as ceil (N) - 1, not rounded after the subtraction (rownum < 2.4 keeps 2 rows, not 1).
  *
  *       A negative bound only means "nothing to skip" or "nothing to read", so it becomes -1 whatever its
- *       magnitude. The sign is kept for the KEYLIMIT check and the upper += lower adjustment in
+ *       magnitude. The sign is kept for the upper += lower adjustment in
  *       scan_init_index_key_limit (). A positive bound beyond the BIGINT range becomes DB_BIGINT_MAX.
  */
 static int
