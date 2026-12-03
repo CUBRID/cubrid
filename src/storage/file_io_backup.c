@@ -1409,7 +1409,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
   node_p->zip_info = NULL;
   size = FILEIO_DBVOLS_IO_PAGE_SIZE (backup_header_p);
   node_p->area = (FILEIO_BACKUP_PAGE *) malloc (size);
-  if (node_p == NULL)
+  if (node_p->area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
       goto exit_on_error;
