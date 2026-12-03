@@ -2767,15 +2767,16 @@ qr_admin_find_active (char *base, const char *rulepath)
 }
 
 /*
- * index of the active rule with the same (db, user, normalized ORIG) as *p, ignoring every
- * entry whose rulepath is skip_path (NULL = ignore nothing), or -1.
+ * index of the active rule with the same (db, user, normalized ORIG), ignoring every entry
+ * whose rulepath is skip_path (NULL = ignore nothing), or -1.
  * qr_shm_create rejects such duplicates so a bucket never holds two rules with the same
- * key and lookup stays deterministic; qr add / qr reload must enforce the same invariant.
- * reload passes its own rulepath because the entries it is about to replace legitimately
- * carry the same ORIG.
+ * key and lookup stays deterministic; qr add / qr reload / qr enable must enforce the same
+ * invariant.  reload passes its own rulepath because the entries it is about to replace
+ * legitimately carry the same ORIG.
  */
 static int
-qr_admin_find_active_orig (char *base, const T_QR_PARSED * p, const char *skip_path)
+qr_admin_find_active_orig (char *base, const char *db_name, const char *user_name, const char *orig_norm,
+			   const char *skip_path)
 {
   T_QR_SHM_HEADER *hdr = (T_QR_SHM_HEADER *) base;
   T_QR_RULE *rule = (T_QR_RULE *) (base + hdr->rule_off);
@@ -2792,9 +2793,9 @@ qr_admin_find_active_orig (char *base, const T_QR_PARSED * p, const char *skip_p
 	{
 	  continue;
 	}
-      if (strncmp (rule[i].db_name, p->db_name, QR_NAME_LEN) == 0
-	  && strncmp (rule[i].user_name, p->user_name, QR_NAME_LEN) == 0
-	  && strcmp (qr_slot_orig (pool, hdr, i), p->orig_norm) == 0)
+      if (strncmp (rule[i].db_name, db_name, QR_NAME_LEN) == 0
+	  && strncmp (rule[i].user_name, user_name, QR_NAME_LEN) == 0
+	  && strcmp (qr_slot_orig (pool, hdr, i), orig_norm) == 0)
 	{
 	  return i;
 	}
@@ -3012,7 +3013,7 @@ qr_admin_add (const T_BROKER_INFO * br_info_p, const char *rulepath, char *msg, 
     {
       snprintf (msg, msgsz, "rule '%s' is already loaded; use 'qr reload'", rulepath);
     }
-  else if ((dupidx = qr_admin_find_active_orig (base, &p, NULL)) >= 0)
+  else if ((dupidx = qr_admin_find_active_orig (base, p.db_name, p.user_name, p.orig_norm, NULL)) >= 0)
     {
       snprintf (msg, msgsz, "same ORIG is already rewritten by active rule '%s'", qr_admin_rule_name (base, dupidx));
     }
@@ -3077,7 +3078,7 @@ qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
     {
       snprintf (msg, msgsz, "rule '%s' is not loaded; use 'qr add'", rulepath);
     }
-  else if ((newidx = qr_admin_find_active_orig (base, &p, rulepath)) >= 0)
+  else if ((newidx = qr_admin_find_active_orig (base, p.db_name, p.user_name, p.orig_norm, rulepath)) >= 0)
     {
       /* the file's new ORIG collides with a *different* active rule */
       snprintf (msg, msgsz, "same ORIG is already rewritten by active rule '%s'", qr_admin_rule_name (base, newidx));
@@ -3169,7 +3170,7 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
   return -1;
 #else
   char *base;
-  int lock_fd, rc = -1, i, target = -1;
+  int lock_fd, rc = -1, i, target = -1, dupidx;
   T_QR_SHM_HEADER *hdr;
   T_QR_RULE *rule;
   char *pool;
@@ -3187,7 +3188,18 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
 
   if (qr_admin_find_active (base, rulepath) >= 0)
     {
-      snprintf (msg, msgsz, "rule '%s' is already active", rulepath);
+      /* the rule is ON in the segment but may be disabled locally in some CAS after failures,
+       * which qr status cannot show.  bumping admin_seq lifts those local disables (see
+       * qr_is_disabled) and leaves the rule in effect elsewhere, unlike disable + enable. */
+      for (i = 0; i < hdr->rule_count; i++)
+	{
+	  if (!rule[i].disabled && strcmp (qr_slot_name (pool, hdr, i), rulepath) == 0)
+	    {
+	      rule[i].admin_seq++;
+	    }
+	}
+      hdr->generation++;
+      rc = 0;
     }
   else
     {
@@ -3204,6 +3216,13 @@ qr_admin_enable (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
       if (target < 0)
 	{
 	  snprintf (msg, msgsz, "no disabled rule named '%s'", rulepath);
+	}
+      else if ((dupidx = qr_admin_find_active_orig (base, rule[target].db_name, rule[target].user_name,
+						    qr_slot_orig (pool, hdr, target), NULL)) >= 0)
+	{
+	  /* enable revives the slot, not the file, so the slot's own ORIG is compared */
+	  snprintf (msg, msgsz, "same ORIG is already rewritten by active rule '%s'",
+		    qr_admin_rule_name (base, dupidx));
 	}
       else
 	{
