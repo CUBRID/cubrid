@@ -26018,6 +26018,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  PT_ERRORm (parser, statement->info.insert.spec, MSGCAT_SET_PARSER_RUNTIME,
 		     MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	  parser->symbols = NULL;
 	  return NULL;
 	}
       if (parser->symbols->table_info != NULL)
@@ -26058,6 +26059,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       xasl->val_list = pt_make_val_list (parser, attrs);
       if (xasl->val_list == NULL)
 	{
+	  parser->symbols = NULL;
 	  return NULL;
 	}
 
@@ -26076,6 +26078,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       regu_array_alloc (&insert->valptr_lists, insert->num_val_lists);
       if (insert->valptr_lists == NULL)
 	{
+	  parser->symbols = NULL;
 	  return NULL;
 	}
 
@@ -26092,9 +26095,13 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 						   UNBOX_AS_VALUE);
 	  if (insert->valptr_lists[i] == NULL)
 	    {
+	      parser->symbols = NULL;
 	      return NULL;
 	    }
 	}
+
+      /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+      parser->symbols = NULL;
     }
 
   if (xasl)
@@ -26709,6 +26716,8 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
       parser_free_tree (parser, pt_pred);
     }
 
+  /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+  parser->symbols = NULL;
   return odku;
 
 exit_on_error:
@@ -26731,6 +26740,7 @@ exit_on_error:
     {
       parser_free_tree (parser, pt_pred);
     }
+  parser->symbols = NULL;
   return NULL;
 }
 
@@ -29787,8 +29797,10 @@ parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
       return (node);
     }
 
-  /* the next of a query is walked before the post of the query pops its scope */
-  if (parser->symbols != NULL && parser->symbols->query_node != NULL && parser->symbols->query_node->next == node)
+  /* the next of a query is walked before the post of the query pops its scope. At the root of a generation (arg) the
+   * top scope is not one this walk pushed: it may be the scope of an earlier generation, freed with its buffer */
+  if (node != (PT_NODE *) arg && parser->symbols != NULL && parser->symbols->query_node != NULL
+      && parser->symbols->query_node->next == node)
     {
       parser->symbols->passed = true;
     }
@@ -30024,7 +30036,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	  PT_CTE_NULL_READER *save_cte_null_readers = pt_Cte_null_readers;
 	  pt_Cte_null_readers = NULL;
 	  node =
-	    parser_walk_tree (parser, node, parser_generate_xasl_pre, NULL, parser_generate_xasl_post, &xasl_Supp_info);
+	    parser_walk_tree (parser, node, parser_generate_xasl_pre, node, parser_generate_xasl_post, &xasl_Supp_info);
 	  pt_Cte_null_readers = save_cte_null_readers;
 
 	  /* close file handle for query plan if this function open it */
@@ -33253,13 +33265,13 @@ pt_to_func_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * expr)
   class_ = locator_create_heap_if_needed (class_obj, sm_is_reuse_oid_class (class_obj));
   if (class_ == NULL)
     {
-      return NULL;
+      goto end;
     }
 
   hfid = sm_ch_heap (class_);
   if (hfid == NULL)
     {
-      return NULL;
+      goto end;
     }
 
   regu_alloc (func_pred);
@@ -33275,11 +33287,15 @@ pt_to_func_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * expr)
       func_pred = NULL;
     }
 
+end:
+  /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+  parser->symbols = NULL;
   return func_pred;
 
 outofmem:
   PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 
+  parser->symbols = NULL;
   return NULL;
 }
 
