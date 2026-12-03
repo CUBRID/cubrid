@@ -8122,41 +8122,42 @@ error:
  * Note: an online build's index entry state carries no MVCCID and names no owner, so the row lock is what keeps
  *	 two writers apart there; such a class keeps it to commit.  One answer holds for the whole statement: the
  *	 status changes only under SCH_M, and a DML statement holds IX on the class to commit.  When the class
- *	 representation cannot be read, the answer is to keep the lock.  A held representation spares a fix of the
- *	 cache entry, whose mutex every statement on the class shares.
+ *	 representation cannot be read, the answer is to keep the lock.  A caller holding the representation
+ *	 spares asking for it again.
  */
-bool
+static bool
 locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  OR_CLASSREP *cached = NULL;
+  OR_CLASSREP *own_classrep = NULL;
+  const OR_CLASSREP *rep = classrep;
   int idx_in_cache = -1;
   bool found = false;
   int i;
 
   assert (class_oid != NULL && !OID_ISNULL (class_oid));
 
-  if (classrep == NULL)
+  if (rep == NULL)
     {
-      cached = heap_classrepr_get (thread_p, (OID *) class_oid, NULL, NULL_REPRID, &idx_in_cache);
-      if (cached == NULL)
+      own_classrep = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &idx_in_cache);
+      if (own_classrep == NULL)
 	{
 	  return true;
 	}
-      classrep = cached;
+      rep = own_classrep;
     }
 
-  for (i = 0; i < classrep->n_indexes; i++)
+  for (i = 0; i < rep->n_indexes; i++)
     {
-      if (classrep->indexes[i].index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
+      if (rep->indexes[i].index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
 	{
 	  found = true;
 	  break;
 	}
     }
 
-  if (cached != NULL)
+  if (own_classrep != NULL)
     {
-      heap_classrepr_free_and_init (cached, &idx_in_cache);
+      heap_classrepr_free_and_init (own_classrep, &idx_in_cache);
     }
 
   return found;

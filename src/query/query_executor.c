@@ -55,6 +55,7 @@
 #include "stream_to_xasl.h"
 #include "query_manager.h"
 #include "query_reevaluation.hpp"
+#include "scope_exit.hpp"
 #include "extendible_hash.h"
 #include "replication.h"
 #include "elo.h"
@@ -27587,6 +27588,9 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 #endif /* ENABLE_SYSTEMTAP */
 
   heap_classrepr_pin_begin ();
+  // *INDENT-OFF*
+  scope_exit classrepr_unpin {[] { heap_classrepr_pin_end (); }};
+  // *INDENT-ON*
 
 #if defined(CUBRID_DEBUG)
   /* check the consistency of the XASL tree */
@@ -27821,8 +27825,6 @@ query_error:
 #endif /* CUBRID_DEBUG */
 
 end:
-  heap_classrepr_pin_end ();
-
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
     {

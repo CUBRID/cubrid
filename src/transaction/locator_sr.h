@@ -96,8 +96,6 @@ struct locator_referenced_key
   int pk_i;			/* the primary key among the indexes, -1 when none is referenced */
 };
 
-extern bool locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid,
-					    const OR_CLASSREP * classrep);
 extern bool locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid,
 					   const OR_CLASSREP * classrep);
 extern bool locator_statement_ends_row_locks (THREAD_ENTRY * thread_p, STMT_ROW_CHANGE change);
