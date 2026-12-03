@@ -10325,7 +10325,7 @@ logwr_get_log_pages (LOGWR_CONTEXT * ctx_ptr)
 	    }
 	  /* Write the server is dead at the log header */
 	  logwr_Gl.hdr.ha_server_state = HA_SERVER_STATE_DEAD;
-	  logwr_flush_header_page ();
+	  logwr_flush_header_page (true);
 	  ctx_ptr->shutdown = true;
 	}
       else if (error == ER_HA_LW_FAILED_GET_LOG_PAGE)
