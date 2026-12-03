@@ -749,7 +749,7 @@ test_mvcc_operations (int num_snapshot_threads, int num_complete_threads, int nu
   order_start.store (false);
   first_mvccid = log_Gl.hdr.mvcc_next_id;	/* before the threads start */
   idx_thread_entry = 0;
-  /* order writers first, so they are already committing when the snapshot threads start */
+  /* order writers first; they and the snapshot threads all wait for order_start, so a short run still overlaps */
   order_writer_first_entry = idx_thread_entry;
   for (i = 0; i < TEST_ORDER_WRITERS && error == NO_ERROR; i++, idx_thread_entry++)
     {
