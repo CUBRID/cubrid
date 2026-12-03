@@ -78,20 +78,24 @@ namespace stmt_cache
       void drop (entry &e);
       void drop_entries ();
 
-      /* how far back a repeated key is recognized, apart from the capacity: a small store must still see a key that
-       * recurs among one-time ones */
-      static constexpr std::size_t RECENT_PREPARES = 256;
+      /* a key is recognized when it recurs within the last max (RECENT_PREPARES_MIN, 4 * capacity) prepares: as many
+       * repeated keys as the store holds still do among three times as many one-time ones */
+      static constexpr std::size_t RECENT_PREPARES_MIN = 256;
       struct recent_prepare
       {
 	std::size_t sql_hash;
 	int variant;
 	MOP user;
+	unsigned long long seq;	/* the number of its last prepare; 0 in a slot never used */
       };
 
       bool seen_recently (const char *sql, int variant);
+      void rebuild_recent ();
       std::vector<entry> m_entries;
-      std::vector<recent_prepare> m_recent;
-      std::size_t m_recent_next;
+      std::vector<recent_prepare> m_recent;	/* open addressing, at least twice the window */
+      std::size_t m_recent_window;
+      std::size_t m_recent_unused;	/* slots never used since the table was built */
+      unsigned long long m_prepares;
       unsigned long long m_clock;
       unsigned int m_generation;
       unsigned int m_schema_version;

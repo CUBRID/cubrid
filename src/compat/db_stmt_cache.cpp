@@ -246,14 +246,33 @@ namespace stmt_cache
 
   store::store (int capacity)
     : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, 0 })
-    , m_recent (m_entries.empty () ? 0 : RECENT_PREPARES)
-    , m_recent_next (0)
+    , m_recent ()
+    , m_recent_window (std::max (RECENT_PREPARES_MIN, 4 * m_entries.size ()))
+    , m_recent_unused (0)
+    , m_prepares (0)
     , m_clock (0)
     , m_generation (0)
     , m_schema_version (sm_local_schema_version ())
     , m_compile_env_version (db_compile_environment_version ())
     , m_owner (std::this_thread::get_id ())
   {
+    if (!m_entries.empty ())
+      {
+	std::size_t slots = 1;
+	while (slots < 2 * m_recent_window)
+	  {
+	    slots <<= 1;
+	  }
+	m_recent.assign (slots, recent_prepare {});
+	m_recent_unused = slots;
+      }
+  }
+
+  /* where a key's probe starts in a table of mask + 1 slots */
+  static std::size_t
+  home_slot (std::size_t sql_hash, int variant, std::size_t mask)
+  {
+    return (sql_hash ^ (std::size_t) variant) & mask;
   }
 
   bool
@@ -265,15 +284,68 @@ namespace stmt_cache
       }
 
     /* Only admission uses the hash. take () still compares the full SQL text. */
-    const recent_prepare key { std::hash<std::string_view> {} (sql), variant, Au_user };
-    const bool seen = std::any_of (m_recent.begin (), m_recent.end (), [&key] (const recent_prepare & prior)
-    {
-      return prior.user == key.user && prior.variant == key.variant && prior.sql_hash == key.sql_hash;
-    });
+    const recent_prepare key { std::hash<std::string_view> {} (sql), variant, Au_user, ++m_prepares };
+    const std::size_t mask = m_recent.size () - 1;
+    recent_prepare *slot = NULL;
 
-    m_recent[m_recent_next] = key;
-    m_recent_next = (m_recent_next + 1) % m_recent.size ();
-    return seen;
+    /* a key has one slot, before the first slot never used on its probe */
+    for (std::size_t i = home_slot (key.sql_hash, variant, mask);; i = (i + 1) & mask)
+      {
+	recent_prepare &r = m_recent[i];
+
+	if (r.seq == 0)
+	  {
+	    if (slot == NULL)
+	      {
+		slot = &r;
+		m_recent_unused--;
+	      }
+	    break;
+	  }
+	if (r.sql_hash == key.sql_hash && r.variant == key.variant && r.user == key.user)
+	  {
+	    const bool seen = r.seq + m_recent_window >= key.seq;
+
+	    r.seq = key.seq;
+	    return seen;
+	  }
+	if (slot == NULL && r.seq + m_recent_window < key.seq)
+	  {
+	    slot = &r;		/* a key out of the window, overwritten in place */
+	  }
+      }
+    *slot = key;
+    if (m_recent_unused < m_recent.size () / 4)
+      {
+	rebuild_recent ();
+      }
+    return false;
+  }
+
+  /* only the keys still within the window, into slots never used: with none left, a key not recorded would be looked
+   * for in every slot */
+  void
+  store::rebuild_recent ()
+  {
+    std::vector<recent_prepare> old (m_recent.size (), recent_prepare {});
+    const std::size_t mask = m_recent.size () - 1;
+
+    old.swap (m_recent);
+    m_recent_unused = m_recent.size ();
+    for (const recent_prepare &r : old)
+      {
+	if (r.seq == 0 || r.seq + m_recent_window <= m_prepares)
+	  {
+	    continue;
+	  }
+	std::size_t i = home_slot (r.sql_hash, r.variant, mask);
+	while (m_recent[i].seq != 0)
+	  {
+	    i = (i + 1) & mask;
+	  }
+	m_recent[i] = r;
+	m_recent_unused--;
+      }
   }
 
   store::~store ()
@@ -402,6 +474,6 @@ namespace stmt_cache
     assert (m_owner == std::this_thread::get_id ());
     drop_entries ();
     std::fill (m_recent.begin (), m_recent.end (), recent_prepare {});
-    m_recent_next = 0;
+    m_recent_unused = m_recent.size ();
   }
 }
