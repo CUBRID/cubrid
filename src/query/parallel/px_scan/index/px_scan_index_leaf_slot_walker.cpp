@@ -75,10 +75,19 @@ namespace parallel_index_scan
       m_ahead_slot (0),
       m_ahead_end (false),
       m_ahead_skipped_keys (0),
-      m_ahead_interrupted (false)
+      m_ahead_interrupted (false),
+      m_chains (),
+      m_chain_head (0),
+      m_unit_open (false),
+      m_unit_next_oid (0),
+      m_bm_worker (nullptr),
+      m_filter_keeps_page (false),
+      m_bm_sector_hint (-1)
   {
     db_make_null (&m_slot_key);
     db_make_null (&m_ahead_last.key);
+    VPID_SET_NULL (&m_unit_vpid);
+    LSA_SET_NULL (&m_unit_lsa);
   }
 
   void
@@ -485,6 +494,12 @@ namespace parallel_index_scan
 	return S_SUCCESS;
       }
 
+    if (m_bm_worker != nullptr)
+      {
+	/* bitmap heap scan, index step: the heap step looks the row up */
+	return m_input_handler->bitmap ().mark (thread_p, m_bm_worker, oid, &m_bm_sector_hint) == NO_ERROR ? S_END : S_ERROR;
+      }
+
     /* Non-covering index path: read values from heap record */
     read_ahead (thread_p);
     if (m_ahead_interrupted)
@@ -492,6 +507,13 @@ namespace parallel_index_scan
 	return S_ERROR;
       }
 
+    return lookup_heap_row (thread_p, oid);
+  }
+
+  SCAN_CODE
+  leaf_slot_walker::lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid)
+  {
+    INDX_SCAN_ID *isidp = &m_scan_id->s.isid;
     RECDES heap_recdes = RECDES_INITIALIZER;
     if (m_scan_id->fixed == false)
       {
@@ -514,6 +536,21 @@ namespace parallel_index_scan
 	return S_ERROR;
       }
 
+    if (!m_scan_id->fixed && !keeps_bitmap_page () && !m_filter_keeps_page
+	&& isidp->scan_cache.page_watcher.pgptr != NULL)
+      {
+	/* as scan_next_index_lookup_heap (): a filter that may start a statement or wait starts with no page held */
+	pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
+      }
+
+    return finish_heap_row (thread_p, oid, &heap_recdes);
+  }
+
+  SCAN_CODE
+  leaf_slot_walker::finish_heap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *heap_recdes)
+  {
+    INDX_SCAN_ID *isidp = &m_scan_id->s.isid;
+
     if (isidp->scan_pred.pr_eval_fnc != nullptr && isidp->scan_pred.pred_expr != nullptr)
       {
 	FILTER_INFO data_filter;
@@ -524,7 +561,7 @@ namespace parallel_index_scan
 	data_filter.val_descr = m_vd;
 	data_filter.class_oid = &isidp->cls_oid;
 
-	DB_LOGICAL ev_res = eval_data_filter (thread_p, oid, &heap_recdes, &isidp->scan_cache, &data_filter);
+	DB_LOGICAL ev_res = eval_data_filter (thread_p, oid, heap_recdes, &isidp->scan_cache, &data_filter);
 	ev_res = update_logical_result (thread_p, ev_res, (int *) &m_scan_id->qualification);
 	if (ev_res != V_TRUE)
 	  {
@@ -541,7 +578,7 @@ namespace parallel_index_scan
 
     if (isidp->rest_regu_list != nullptr)
       {
-	if (heap_attrinfo_read_dbvalues (thread_p, oid, &heap_recdes, isidp->rest_attrs.attr_cache) != NO_ERROR)
+	if (heap_attrinfo_read_dbvalues (thread_p, oid, heap_recdes, isidp->rest_attrs.attr_cache) != NO_ERROR)
 	  {
 	    return S_ERROR;
 	  }
@@ -557,6 +594,37 @@ namespace parallel_index_scan
       }
 
     return S_SUCCESS;
+  }
+
+  int
+  leaf_slot_walker::fix_bitmap_page (THREAD_ENTRY *thread_p, const VPID *vpid, bool *is_fixed)
+  {
+    return scan_fix_bitmap_heap_page (thread_p, &m_scan_id->s.isid.scan_cache, vpid, is_fixed);
+  }
+
+  SCAN_CODE
+  leaf_slot_walker::process_bitmap_row (THREAD_ENTRY *thread_p, OID *oid)
+  {
+    HEAP_SCANCACHE *scan_cache = &m_scan_id->s.isid.scan_cache;
+    const auto keep_page_save = scan_cache->cache_last_fix_page;
+    SCAN_CODE scan;
+
+    /* the lookup takes the page fix_bitmap_page holds from the scan cache and hands it back */
+    scan_cache->cache_last_fix_page = true;
+    scan = lookup_heap_row (thread_p, oid);
+    scan_cache->cache_last_fix_page = keep_page_save;
+    return scan;
+  }
+
+  void
+  leaf_slot_walker::release_bitmap_page (THREAD_ENTRY *thread_p)
+  {
+    HEAP_SCANCACHE *scan_cache = &m_scan_id->s.isid.scan_cache;
+
+    if (scan_cache->page_watcher.pgptr != NULL)
+      {
+	pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
+      }
   }
 
   /* the slot's key failed: as the lookups reach it, the error is raised and the range's end signaled; looked at
@@ -790,6 +858,24 @@ namespace parallel_index_scan
     db_make_null (&m_ahead_last.key);
     m_ahead_last.clear_key = false;
     VPID_SET_NULL (&m_ahead_last.ovfl);
+    /* read_leaf: the keys not handed out own their values */
+    for (size_t i = m_ahead_head; i < m_ahead.size (); i++)
+      {
+	if (m_ahead[i].clear_key)
+	  {
+	    pr_clear_value (&m_ahead[i].key);
+	  }
+      }
+    for (size_t i = m_chain_head; i < m_chains.size (); i++)
+      {
+	if (m_chains[i].clear_key)
+	  {
+	    pr_clear_value (&m_chains[i].key);
+	  }
+      }
+    m_chains.clear ();
+    m_chain_head = 0;
+    m_unit_open = false;
     m_ahead.clear ();
     m_ahead_head = 0;
     if (m_scan_id != nullptr)
@@ -817,7 +903,7 @@ namespace parallel_index_scan
 	m_ahead_end = true;
 	return false;
       }
-    m_ahead.push_back ({ m_scan_id->s.isid.oid_list->oid_cnt, slot, read_keys });
+    m_ahead.push_back ({ m_scan_id->s.isid.oid_list->oid_cnt, slot, read_keys, {}, false });
     if (!VPID_ISNULL (&k.ovfl))
       {
 	/* the walk goes no further than a key with an overflow chain: its value is kept to publish the chain */
@@ -859,13 +945,148 @@ namespace parallel_index_scan
 	  }
       }
     isidp->oids_count = oids->oid_cnt;
-    scan_index_read_ahead (thread_p, isidp, more);
+    m_scan_id->scan_stats.read_ahead_pages += scan_index_read_ahead (thread_p, isidp, more);
+  }
+
+  bool
+  leaf_slot_walker::read_leaf (THREAD_ENTRY *thread_p)
+  {
+    BTREE_ISCAN_OID_LIST *oids = m_scan_id->s.isid.oid_list;
+    int slot = m_current_slot;
+    slot_result r;
+
+    assert (ahead_empty () && m_chains.empty ());
+    pgbuf_get_vpid (m_page, &m_unit_vpid);
+    m_unit_lsa = *pgbuf_get_lsa (m_page);
+    oids->oid_cnt = 0;
+    m_unit_next_oid = 0;
+    m_scan_id->s.isid.ahead_next = 0;
+    for (;;)
+      {
+	key_read k;
+	int read_keys = 0;
+	const int at_oids = oids->oid_cnt;
+
+	db_make_null (&k.key);
+	/* an error ends the scan here, the range's end is signaled here: the leaf is not read again */
+	r = next_key (thread_p, &slot, false, &k, &read_keys);
+	m_scan_id->scan_stats.read_keys += read_keys;
+	if (r != slot_result::QUALIFIED)
+	  {
+	    break;
+	  }
+	if (!VPID_ISNULL (&k.ovfl))
+	  {
+	    /* its record's objects are read with its chain, under one latch on the leaf (read_key_chain ()) */
+	    oids->oid_cnt = at_oids;
+	    m_chains.push_back ({ k.key, k.clear_key, (INT16) (m_use_desc_index ? slot + 1 : slot - 1),
+				  m_current_range_idx });
+	  }
+	else if (m_is_covering)
+	  {
+	    /* the covered columns are read from the key when its rows are handed out */
+	    m_ahead.push_back ({ oids->oid_cnt, slot, 0, k.key, k.clear_key });
+	  }
+	else
+	  {
+	    if (k.clear_key)
+	      {
+		pr_clear_value (&k.key);
+	      }
+	    m_ahead.push_back ({ oids->oid_cnt, slot, 0, {}, false });
+	  }
+      }
+    m_current_slot = slot;
+    /* the range's end and an error let it go already (signal_chain_ended ()) */
+    release_leaf (thread_p);
+    if (r == slot_result::ERROR)
+      {
+	clear_ahead ();
+	return false;
+      }
+    m_unit_open = true;
+    return true;
+  }
+
+  SCAN_CODE
+  leaf_slot_walker::scan_next_released (THREAD_ENTRY *thread_p)
+  {
+    if (m_slot_key_valid && m_slot_clear_key)
+      {
+	pr_clear_value (&m_slot_key);
+      }
+    m_slot_key_valid = false;
+    m_slot_clear_key = false;
+
+    if (m_page != nullptr && !read_leaf (thread_p))
+      {
+	return S_ERROR;
+      }
+    assert (m_page == nullptr);
+
+    while (m_unit_open)
+      {
+	if (!ahead_empty ())
+	  {
+	    ahead_key &a = m_ahead[m_ahead_head++];
+	    const int begin = m_unit_next_oid;
+
+	    m_unit_next_oid = a.end;
+	    m_scan_id->scan_stats.qualified_keys++;
+	    m_scan_id->scan_stats.key_qualified_rows += a.end - begin;
+	    m_scan_id->scan_stats.read_rows += a.end - begin;
+	    if (m_is_covering)
+	      {
+		m_slot_key = a.key;
+		m_slot_key_valid = true;
+		m_slot_clear_key = a.clear_key;
+		a.clear_key = false;
+	      }
+	    begin_key_record ();
+	    VPID no_ovfl = VPID_INITIALIZER;
+	    m_drain_fsm->begin_leaf_drain (begin, a.end, no_ovfl);
+	  }
+	else if (m_chain_head < m_chains.size ())
+	  {
+	    chain_key &c = m_chains[m_chain_head++];
+
+	    m_scan_id->scan_stats.qualified_keys++;
+	    m_slot_key = c.key;
+	    m_slot_key_valid = true;
+	    m_slot_clear_key = c.clear_key;
+	    c.clear_key = false;
+	    m_current_range_idx = c.range_idx;
+	    begin_key_record ();
+	    if (m_drain_fsm->begin_key_chain (thread_p, m_unit_vpid, m_unit_lsa, c.slot) != S_SUCCESS)
+	      {
+		clear_ahead ();
+		return S_ERROR;
+	      }
+	  }
+	else
+	  {
+	    clear_ahead ();
+	    break;
+	  }
+
+	SCAN_CODE drain_sc = m_drain_fsm->drain_next_oid (thread_p);
+	if (drain_sc != S_END)
+	  {
+	    return drain_sc;
+	  }
+      }
+    return S_END;
   }
 
   /* Walk remaining slots on m_page until a row qualifies (delegates OID drain to FSM). */
   SCAN_CODE
   leaf_slot_walker::scan_next_slot (THREAD_ENTRY *thread_p)
   {
+    if (m_input_handler->leaf_released ())
+      {
+	return scan_next_released (thread_p);
+      }
+
     /* Clear previous slot's key if any. */
     if (m_slot_key_valid && m_slot_clear_key)
       {
