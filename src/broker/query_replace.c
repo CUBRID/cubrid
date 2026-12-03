@@ -1529,27 +1529,38 @@ qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p)
 #endif
 }
 
-/* statement-type kind used by the build-time replace policy.
- * the INSERT "replace" modifier is folded in so INSERT and REPLACE are distinct. */
+/* statement-type kind used by the build-time replace policy.  the forms of INSERT that change
+ * existing rows (REPLACE deletes and inserts, ON DUPLICATE KEY UPDATE updates) are kinds of
+ * their own, and so is each clause composition of MERGE, so that a rule cannot turn a query
+ * that only adds rows into one that overwrites or deletes them. */
 typedef enum
 {
   QR_K_OTHER = 0,		/* DDL / DCL / CALL / method / unsupported */
   QR_K_SELECT,			/* SELECT and set queries (UNION/DIFFERENCE/INTERSECTION) */
   QR_K_INSERT,
+  QR_K_INSERT_ODKU,		/* INSERT ... ON DUPLICATE KEY UPDATE */
   QR_K_REPLACE,
   QR_K_UPDATE,
   QR_K_DELETE,
-  QR_K_MERGE
+  QR_K_MERGE			/* refined by QR_MERGE_* */
 } QR_STMT_KIND;
+
+/* the clauses of a MERGE, part of its kind.  DELETE only comes inside WHEN MATCHED UPDATE. */
+#define QR_MERGE_UPDATE  0x1
+#define QR_MERGE_DELETE  0x2
+#define QR_MERGE_INSERT  0x4
 
 /*
  * qr_node_kind () - classify a parsed statement into a replace-policy kind.
  *   return: QR_STMT_KIND
  *   stmt(in): first parsed statement node, or NULL
+ *   merge_clauses(out): QR_MERGE_* of a MERGE, 0 for any other kind
  */
 static QR_STMT_KIND
-qr_node_kind (PT_NODE * stmt)
+qr_node_kind (PT_NODE * stmt, int *merge_clauses)
 {
+  *merge_clauses = 0;
+
   if (stmt == NULL)
     {
       return QR_K_OTHER;
@@ -1564,16 +1575,68 @@ qr_node_kind (PT_NODE * stmt)
       /* set queries are read-only: same category as SELECT */
       return QR_K_SELECT;
     case PT_INSERT:
-      return stmt->info.insert.do_replace ? QR_K_REPLACE : QR_K_INSERT;
+      if (stmt->info.insert.do_replace)
+	{
+	  return QR_K_REPLACE;
+	}
+      return (stmt->info.insert.odku_assignments != NULL) ? QR_K_INSERT_ODKU : QR_K_INSERT;
     case PT_UPDATE:
       return QR_K_UPDATE;
     case PT_DELETE:
       return QR_K_DELETE;
     case PT_MERGE:
+      if (stmt->info.merge.update.assignment != NULL)
+	{
+	  *merge_clauses |= QR_MERGE_UPDATE;
+	}
+      if (stmt->info.merge.update.has_delete)
+	{
+	  *merge_clauses |= QR_MERGE_DELETE;
+	}
+      if (stmt->info.merge.insert.value_clauses != NULL)
+	{
+	  *merge_clauses |= QR_MERGE_INSERT;
+	}
       return QR_K_MERGE;
     default:
       /* DDL / DCL (GRANT/REVOKE) / CALL / method / everything else */
       return QR_K_OTHER;
+    }
+}
+
+/* the name of a kind in the kind mismatch reason, e.g. "MERGE [UPDATE+DELETE, INSERT]". */
+static const char *
+qr_kind_label (QR_STMT_KIND kind, int merge_clauses, char *buf, int bufsz)
+{
+  switch (kind)
+    {
+    case QR_K_SELECT:
+      return "SELECT";
+    case QR_K_INSERT:
+      return "INSERT";
+    case QR_K_INSERT_ODKU:
+      return "INSERT ... ON DUPLICATE KEY UPDATE";
+    case QR_K_REPLACE:
+      return "REPLACE";
+    case QR_K_UPDATE:
+      return "UPDATE";
+    case QR_K_DELETE:
+      return "DELETE";
+    case QR_K_MERGE:
+      {
+	const char *update_part = "";
+
+	if (merge_clauses & QR_MERGE_UPDATE)
+	  {
+	    update_part = (merge_clauses & QR_MERGE_DELETE) ? "UPDATE+DELETE" : "UPDATE";
+	  }
+	snprintf (buf, bufsz, "MERGE [%s%s%s]", update_part,
+		  (update_part[0] != '\0' && (merge_clauses & QR_MERGE_INSERT)) ? ", " : "",
+		  (merge_clauses & QR_MERGE_INSERT) ? "INSERT" : "");
+	return buf;
+      }
+    default:
+      return "OTHER";
     }
 }
 
@@ -1654,6 +1717,7 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
   PT_NODE **tree;
   PT_NODE *node;
   QR_STMT_KIND rw_kind, or_kind;
+  int rw_merge, or_merge;
   int k_orig = 0, k_replace = 0;
   int rc = -1;
 
@@ -1704,7 +1768,7 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
       snprintf (reason, reasonsz, "DDL replacement is not allowed");
       goto done;
     }
-  rw_kind = qr_node_kind (node);
+  rw_kind = qr_node_kind (node, &rw_merge);
   if (rw_kind == QR_K_OTHER)
     {
       snprintf (reason, reasonsz, "CALL/method/unsupported replacement is not allowed");
@@ -1744,13 +1808,18 @@ qr_check_replace_policy (const T_QR_PARSED * p, int allow_non_select, char *reas
       goto done;
     }
   k_orig = parser->host_var_count;
-  or_kind = qr_node_kind (node);
+  or_kind = qr_node_kind (node, &or_merge);
 
-  /* kind preservation: a replace must not change the statement kind (this also
-   * blocks INSERT<->REPLACE since do_replace is folded into the kind). */
-  if (rw_kind != or_kind)
+  /* kind preservation, both ways: a replace must not change the statement kind, including the
+   * INSERT forms and the MERGE clauses folded into it.  narrowing (e.g. ON DUPLICATE KEY UPDATE
+   * to plain INSERT) is refused too, to keep the rule a single "same kind" test. */
+  if (rw_kind != or_kind || rw_merge != or_merge)
     {
-      snprintf (reason, reasonsz, "statement kind mismatch between ORIG and REPLACE");
+      char or_buf[40], rw_buf[40];
+
+      snprintf (reason, reasonsz, "statement kind mismatch between ORIG and REPLACE (ORIG: %s, REPLACE: %s)",
+		qr_kind_label (or_kind, or_merge, or_buf, sizeof (or_buf)),
+		qr_kind_label (rw_kind, rw_merge, rw_buf, sizeof (rw_buf)));
       goto done;
     }
 
