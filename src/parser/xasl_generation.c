@@ -33694,12 +33694,9 @@ pt_dblink_merge_print_clauses (PARSER_CONTEXT * parser, PT_NODE * merge)
 }
 
 /*
- * pt_dblink_merge_bind_cast () - The casts a bound source column gets, from its declared domain. A
- *   CUBRID remote casts every placeholder to the source column's type. A gateway remote casts only
- *   a CHAR one, to its length. pr_type_name () spells the type. CHAR and BIT add a precision. The
- *   other names need none. CAST(? AS numeric) keeps the bound value's scale, and character varying
- *   its length. An ENUM, a result set, an index key and an internal type keep a bare "?", as CAST
- *   does not take them.
+ * pt_dblink_merge_bind_cast () - The type a bound source column is cast to in the remote MERGE,
+ *   spelled by pr_type_name () from the column's declared domain. A CUBRID remote casts every
+ *   placeholder to it, a gateway remote only a CHAR one.
  *   return: NO_ERROR, or an error code with the parser error set
  *   col(in): the column of the source SELECT
  *   cast(out): the CUBRID type name, or NULL for a bare "?"
@@ -33729,11 +33726,13 @@ pt_dblink_merge_bind_cast (PARSER_CONTEXT * parser, PT_NODE * col, char **cast, 
   if (name == NULL || name[0] == '*' || type == DB_TYPE_ENUMERATION || type == DB_TYPE_RESULTSET
       || type == DB_TYPE_MIDXKEY)
     {
+      /* CAST does not take an internal type, an ENUM, a result set or an index key */
       return NO_ERROR;
     }
 
   if (type == DB_TYPE_CHAR || type == DB_TYPE_BIT)
     {
+      /* the name alone is refused, so the precision is added */
       if (dom->precision <= 0)
 	{
 	  return NO_ERROR;
@@ -33744,8 +33743,15 @@ pt_dblink_merge_bind_cast (PARSER_CONTEXT * parser, PT_NODE * col, char **cast, 
 	  *char_len = dom->precision;
 	}
     }
+  else if (type == DB_TYPE_NUMERIC && dom->precision != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      /* A remote may round the value to the scale of a bare numeric. A floating NUMERIC (an
+       * expression's) keeps the bare name, as CAST does not take its precision. */
+      ret = snprintf (buf, sizeof (buf), "%s(%d,%d)", name, dom->precision, dom->scale);
+    }
   else
     {
+      /* the name alone keeps the value */
       ret = snprintf (buf, sizeof (buf), "%s", name);
     }
 
