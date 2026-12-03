@@ -15208,12 +15208,33 @@ heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES
   return error;
 }
 
-/* Whether PATH (a POSIX LOB path) is under the directory DIR of the LOB base path. */
+/* PATH (a POSIX LOB path) relative to the LOB base path, or NULL if it is outside the base path. A locator
+ * CUBRID makes is relative ("ces_NNN/name", "<hfid><attrid>/ces_NNN/name"; es_posix.c); an absolute one under
+ * the base path (two-depth layout, user data) is reduced to the same form. */
+static const char *
+heap_lob_path_relative (const char *path)
+{
+  size_t len;
+
+  if (!IS_ABS_PATH (path))
+    {
+      return path;
+    }
+  len = strlen (es_base_dir);
+  if (len > 0 && strncmp (path, es_base_dir, len) == 0 && path[len] == PATH_SEPARATOR)
+    {
+      return path + len + 1;
+    }
+  return NULL;
+}
+
+/* Whether PATH (a POSIX LOB path) is under the directory DIR (relative to the LOB base path). */
 static bool
 heap_lob_path_is_under (const char *path, const char *dir)
 {
+  const char *rel = heap_lob_path_relative (path);
   size_t len = strlen (dir);
-  return strncmp (path, dir, len) == 0 && path[len] == PATH_SEPARATOR;
+  return rel != NULL && strncmp (rel, dir, len) == 0 && rel[len] == PATH_SEPARATOR;
 }
 
 /* Whether PATH is under a top-level "ces*" directory of the LOB base path, which boot and shutdown
@@ -15221,8 +15242,8 @@ heap_lob_path_is_under (const char *path, const char *dir)
 static bool
 heap_lob_path_is_temporary (const char *path)
 {
-  size_t len = strlen (es_base_dir);
-  return len > 0 && heap_lob_path_is_under (path, es_base_dir) && strncmp (path + len + 1, "ces", 3) == 0;
+  const char *rel = heap_lob_path_relative (path);
+  return rel != NULL && strncmp (rel, "ces", 3) == 0;
 }
 
 /* CBRD-27892: a LOB a stored row points to must be in the column directory "<hfid><attrid>" of the class
