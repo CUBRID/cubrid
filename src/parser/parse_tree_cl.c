@@ -10675,7 +10675,8 @@ pt_print_range_op (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_buf, PT_NODE
  *   continued_sep(in): what the enclosing arm leaves out before a continued arm (" else ", ", ")
  *
  * Note: the operand and the WHEN value of a folded comparison cannot be printed apart, so the arm prints as a searched
- *       CASE of the comparison (its text before folding where the caller asks for it). An arm that continues the one
+ *       CASE of the comparison (its text before folding where the caller asks for it; for DECODE the truth it folded
+ *       into, since that text prints DECODE's NULL-equal comparison as "="). An arm that continues the one
  *       before it becomes that arm's ELSE or default, and the arms after it print whole, as the ELSE of this one.
  *       Printing the folded comparison on both sides made it compare with itself, always true (CBRD-28562).
  */
@@ -10684,8 +10685,21 @@ pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE *
 {
   PT_NODE *rest = p->info.expr.arg2;
   PARSER_VARCHAR *cond, *result, *else_part = NULL;
+  DB_VALUE *truth;
 
-  cond = pt_print_bytes (parser, p->info.expr.arg3);
+  truth = (p->info.expr.op == PT_DECODE) ? pt_value_to_db (parser, p->info.expr.arg3) : NULL;
+  if (truth != NULL && (DB_IS_NULL (truth) || DB_VALUE_TYPE (truth) == DB_TYPE_INTEGER))
+    {
+      /* DECODE compares with NULL equal to NULL (PT_EQ_TORDER), but the text of its comparison prints "=", which a view
+       * reads back as unknown for NULL: print what the comparison folded into, not that text */
+      const char *folded = DB_IS_NULL (truth) ? "null" : (db_get_int (truth) != 0) ? "1=1" : "1=0";
+
+      cond = pt_append_nulstring (parser, NULL, folded);
+    }
+  else
+    {
+      cond = pt_print_bytes (parser, p->info.expr.arg3);
+    }
   result = pt_print_bytes (parser, p->info.expr.arg1);
   if (rest != NULL && rest->type_enum != PT_TYPE_NULL)
     {
