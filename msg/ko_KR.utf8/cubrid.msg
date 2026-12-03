@@ -1563,7 +1563,12 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
 
-1428 마지막 에러
+1428 언로드 파일의 LOB charset(%1$s) 이 이 데이터베이스(%2$s) 와 다릅니다; 적재를 중단합니다.
+1429 LOB 로케이터에 대한 현재 사용자 또는 세션의 접근 권한이 없습니다.
+1430 LOB 사이드카 파일이 없거나, 적재 파일의 참조가 사이드카에 없습니다.
+1431 이 로케이터가 가리키는 LOB 값이 더 이상 없습니다. 행을 다시 조회하십시오.
+
+1432 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1732,6 +1737,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 저장 프로시저/함수의 인수 타입과 결과 타입에는 정밀도를 지정할 수 없습니다.
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
+142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2090,6 +2096,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
 351 sensitivity label에는 GRADE를 지정해야 합니다.
 352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
+353 CLOB 리터럴은 1GiB를 넘을 수 없습니다. 1GiB를 넘는 값은 CLOB_FROM_FILE 또는 CFILE_TO_CLOB으로 넣을 수 있습니다(최대 4GiB).
+354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
 
 
 

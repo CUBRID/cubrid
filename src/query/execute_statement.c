@@ -90,6 +90,7 @@
 #include "arithmetic.h"
 #include "xasl_to_stream.h"
 #include "query_cl.h"
+#include "internal_lob_marker.h"
 #include "parser_support.h"
 #include "string_opfunc.h"
 #include "tz_support.h"
@@ -229,9 +230,13 @@ static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, P
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
 
-static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd,
+static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, bool to_client,
 			       const PT_NODE * write_stmt);
 static const PT_NODE *do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades);
+static int do_prepare_and_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement,
+							XASL_STREAM * stream, QFILE_LIST_ID ** list_id,
+							QUERY_FLAG query_flag);
+static const OID *do_get_internal_lob_update_class_oid (PT_NODE * statement);
 
 static int get_dblink_password_encrypt (const char *passwd, DB_VALUE * encrypt_val);
 static int get_dblink_password_decrypt (const char *passwd_cipher, DB_VALUE * decrypt_val);
@@ -3804,7 +3809,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DIFFERENCE:
 	case PT_INTERSECTION:
 	case PT_SELECT:
-	  error = do_select (parser, statement, NULL);
+	  error = do_select_internal (parser, statement, false, true, NULL);
 	  break;
 
 	case PT_TRUNCATE:
@@ -10384,10 +10389,7 @@ update_at_server (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * statement, 
 
       AU_SAVE_AND_ENABLE (au_save);	/* this insures authorization checking for method */
 
-      error =
-	prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
-				   parser->host_var_count + parser->auto_param_count, parser->host_variables,
-				   &list_id, query_flag);
+      error = do_prepare_and_execute_query_with_host_vars (parser, statement, &stream, &list_id, query_flag);
       AU_RESTORE (au_save);
     }
 
@@ -11090,6 +11092,13 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  statement->info.update.execute_with_commit_allowed = 1;
 	}
 
+      err = pt_fold_internal_lob_direct_source_assignments (parser, statement->info.update.assignment);
+      if (err != NO_ERROR)
+	{
+	  break;
+	}
+      qo_auto_parameterize (parser, statement->info.update.assignment);
+
       /* if we are updating class attributes, not need to prepare */
       if (lhs->info.name.meta_class == PT_META_ATTR)
 	{
@@ -11376,6 +11385,356 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * do_get_internal_lob_direct_class_oid () - The class whose LOB file an Internal LOB DML value can be written to
+ *                                           while it streams in, before its row exists
+ *   return: that class's OID, or NULL to let the server hold the value until the row's class is known
+ *   class_obj(in): the class the statement names
+ *
+ * NULL for a partitioned class: its rows and their LOB values go to the partition chosen at insert time, so writing
+ * to the partitioned class's LOB file first would leave an unused second copy there.
+ */
+static const OID *
+do_get_internal_lob_direct_class_oid (DB_OBJECT * class_obj)
+{
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+
+  if (class_obj == NULL || sm_partitioned_class_type (class_obj, &partition_type, NULL, NULL) != NO_ERROR
+      || partition_type == DB_PARTITIONED_CLASS)
+    {
+      return NULL;
+    }
+  return ws_oid (class_obj);
+}
+
+static PT_NODE *
+do_mark_used_host_var (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *used_vars = (bool *) arg;
+  const PT_NODE *host_var = node;
+
+  /* a host variable bound to a name is not walked into; see pt_sub_host_vars_index () */
+  if (node->node_type == PT_NAME && node->info.name.constant_value != NULL)
+    {
+      host_var = node->info.name.constant_value;
+    }
+  if (host_var->node_type == PT_HOST_VAR && host_var->info.host_var.index >= 0
+      && host_var->info.host_var.index < parser->host_var_count + parser->auto_param_count)
+    {
+      used_vars[host_var->info.host_var.index] = true;
+    }
+
+  *continue_walk = PT_CONTINUE_WALK;
+  return node;
+}
+
+/* a value a LOB column takes as it is: a host variable, possibly under a CAST */
+static void
+do_mark_internal_lob_direct_value (PARSER_CONTEXT * parser, PT_NODE * value, bool * direct_vars)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+
+  while (value != NULL && value->node_type == PT_EXPR && value->info.expr.op == PT_CAST)
+    {
+      value = value->info.expr.arg1;
+    }
+  if (value != NULL && value->node_type == PT_NAME && value->info.name.constant_value != NULL)
+    {
+      value = value->info.name.constant_value;
+    }
+  if (value != NULL && value->node_type == PT_HOST_VAR && value->info.host_var.index >= 0
+      && value->info.host_var.index < var_count)
+    {
+      direct_vars[value->info.host_var.index] = true;
+    }
+}
+
+static void
+do_mark_internal_lob_direct_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments, bool * direct_vars)
+{
+  PT_ASSIGNMENTS_HELPER ea;
+
+  if (assignments == NULL)
+    {
+      return;
+    }
+  pt_init_assignments_helper (parser, &ea, assignments);
+  while (pt_get_next_assignment (&ea))
+    {
+      do_mark_internal_lob_direct_value (parser, ea.rhs, direct_vars);
+    }
+}
+
+/*
+ * do_get_internal_lob_direct_host_vars () - Flag the host variables that are LOB column values as they are
+ *   return: error code
+ *   direct_vars_out (out): one flag per host variable, or NULL to treat all as such; free with free_and_init ()
+ *
+ * Only such a value is streamed as a DML slot, resolved when the row is written. A LOB parameter inside an
+ * expression, CLOB_TO_CHAR (?) for one, is sent with its content like any other parameter.
+ */
+static int
+do_get_internal_lob_direct_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** direct_vars_out)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  PT_NODE *value_clauses = NULL, *assignments = NULL, *odku = NULL, *list, *value;
+  bool *direct_vars;
+
+  *direct_vars_out = NULL;
+  if (var_count <= 0)
+    {
+      return NO_ERROR;
+    }
+  direct_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
+  if (direct_vars == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      value_clauses = statement->info.insert.value_clauses;
+      odku = statement->info.insert.odku_assignments;
+      break;
+    case PT_UPDATE:
+      assignments = statement->info.update.assignment;
+      break;
+    case PT_MERGE:
+      value_clauses = statement->info.merge.insert.value_clauses;
+      assignments = statement->info.merge.update.assignment;
+      break;
+    default:
+      break;
+    }
+  for (list = value_clauses; list != NULL; list = list->next)
+    {
+      for (value = list->info.node_list.list; value != NULL; value = value->next)
+	{
+	  if (PT_IS_QUERY (value))
+	    {
+	      /* INSERT ... SELECT: the select list feeds the columns */
+	      PT_NODE *select_item;
+
+	      for (select_item = pt_get_select_list (parser, value); select_item != NULL;
+		   select_item = select_item->next)
+		{
+		  do_mark_internal_lob_direct_value (parser, select_item, direct_vars);
+		}
+	    }
+	  else
+	    {
+	      do_mark_internal_lob_direct_value (parser, value, direct_vars);
+	    }
+	}
+    }
+  do_mark_internal_lob_direct_assignments (parser, assignments, direct_vars);
+  do_mark_internal_lob_direct_assignments (parser, odku, direct_vars);
+  *direct_vars_out = direct_vars;
+  return NO_ERROR;
+}
+
+/*
+ * do_get_internal_lob_used_host_vars () - Flag the host variables a statement uses
+ *   return: error code
+ *   used_vars_out (out): one flag per host variable of the parser, or NULL to treat all as used;
+ *                        free with free_and_init ()
+ *
+ * The statements of one buffer share a host variable array, so it still holds the LOB values of earlier statements;
+ * only flagged ones are streamed for this statement.
+ */
+static int
+do_get_internal_lob_used_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, bool ** used_vars_out)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  bool *used_vars;
+
+  *used_vars_out = NULL;
+  if (var_count <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  used_vars = (bool *) calloc ((size_t) var_count, sizeof (bool));
+  if (used_vars == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) var_count * sizeof (bool));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  (void) parser_walk_tree (parser, statement, do_mark_used_host_var, used_vars, NULL, NULL);
+  *used_vars_out = used_vars;
+  return NO_ERROR;
+}
+
+/*
+ * do_get_statement_host_vars () - The parser's host variables, except that a LOB file source or pending value this
+ *   statement does not use is NULL
+ *   return: error code
+ *   vars_out(out): parser->host_variables, or a copy to free with free_and_init ()
+ *
+ * The statements of one buffer share the host variable array, so it can still hold such a value of an earlier
+ * statement, and the server refuses one from a client whether or not the statement uses it.
+ */
+static int
+do_get_statement_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, DB_VALUE ** vars_out)
+{
+  int err = NO_ERROR;
+
+  *vars_out = parser->host_variables;
+
+#if defined(CS_MODE)
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  DB_VALUE *copy = NULL;
+  bool *used_vars = NULL;
+  int i;
+
+  for (i = 0; i < var_count; i++)
+    {
+      if (query_is_internal_lob_file_source (&parser->host_variables[i]))
+	{
+	  break;
+	}
+    }
+  if (i < var_count)
+    {
+      err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+      if (err == NO_ERROR)
+	{
+	  err = query_copy_without_unused_file_sources (var_count, parser->host_variables, used_vars, &copy);
+	}
+      free_and_init (used_vars);
+      if (copy != NULL)
+	{
+	  *vars_out = copy;
+	}
+    }
+#endif /* CS_MODE */
+
+  return err;
+}
+
+/*
+ * do_execute_query_with_host_vars () - execute_query () with the host variables of do_get_statement_host_vars ()
+ *   return: error code
+ */
+static int
+do_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID ** list_id,
+				 QUERY_FLAG query_flag, CACHE_TIME * clt_cache_time, CACHE_TIME * srv_cache_time)
+{
+  DB_VALUE *vars;
+  int err;
+
+  err = do_get_statement_host_vars (parser, statement, &vars);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  err = execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count, vars,
+		       list_id, query_flag, clt_cache_time, srv_cache_time);
+  if (vars != parser->host_variables)
+    {
+      free_and_init (vars);
+    }
+  return err;
+}
+
+#if defined(CS_MODE)
+/*
+ * do_prepare_and_execute_internal_lob_dml () - Run an INSERT/UPDATE that was not prepared through the Internal LOB
+ *   DML stream, as a prepared one runs, when a LOB column value must be streamed
+ *   return: error code
+ *   streamed(out): false when no value needs the stream; nothing ran then
+ *
+ * The server refuses a LOB file source among the values of prepare_and_execute_query ().
+ */
+static int
+do_prepare_and_execute_internal_lob_dml (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_STREAM * stream,
+					 QFILE_LIST_ID ** list_id, QUERY_FLAG query_flag, bool * streamed)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  const OID *direct_class_oid = NULL;
+  bool *used_vars = NULL, *direct_vars = NULL;
+  int err;
+
+  *streamed = false;
+  if (!query_needs_internal_lob_dml_stream (var_count, parser->host_variables, NULL, NULL))
+    {
+      return NO_ERROR;
+    }
+
+  err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+  if (err == NO_ERROR)
+    {
+      err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+    }
+  if (err == NO_ERROR
+      && query_needs_internal_lob_dml_stream (var_count, parser->host_variables, used_vars, direct_vars))
+    {
+      if (statement->node_type == PT_UPDATE)
+	{
+	  direct_class_oid = do_get_internal_lob_update_class_oid (statement);
+	}
+      else
+	{
+	  PT_NODE *flat = statement->info.insert.spec->info.spec.flat_entity_list;
+
+	  direct_class_oid = do_get_internal_lob_direct_class_oid (flat != NULL ? flat->info.name.db_object : NULL);
+	  if (parser->flag.return_generated_keys)
+	    {
+	      query_flag |= RETURN_GENERATED_KEYS;
+	    }
+	}
+      *streamed = true;
+      err = prepare_and_execute_query_with_internal_lob_dml (stream->buffer, stream->buffer_size, &parser->query_id,
+							     var_count, parser->host_variables, list_id, query_flag,
+							     direct_class_oid, used_vars, direct_vars);
+    }
+  free_and_init (used_vars);
+  free_and_init (direct_vars);
+  return err;
+}
+#endif /* CS_MODE */
+
+/*
+ * do_prepare_and_execute_query_with_host_vars () - prepare_and_execute_query () with the host variables of
+ *   do_get_statement_host_vars ()
+ *   return: error code
+ */
+static int
+do_prepare_and_execute_query_with_host_vars (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_STREAM * stream,
+					     QFILE_LIST_ID ** list_id, QUERY_FLAG query_flag)
+{
+  DB_VALUE *vars;
+  int err;
+
+#if defined(CS_MODE)
+  if (statement->node_type == PT_INSERT || statement->node_type == PT_UPDATE)
+    {
+      bool streamed;
+
+      err = do_prepare_and_execute_internal_lob_dml (parser, statement, stream, list_id, query_flag, &streamed);
+      if (err != NO_ERROR || streamed)
+	{
+	  return err;
+	}
+    }
+#endif /* CS_MODE */
+
+  err = do_get_statement_host_vars (parser, statement, &vars);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  err = prepare_and_execute_query (stream->buffer, stream->buffer_size, &parser->query_id,
+				   parser->host_var_count + parser->auto_param_count, vars, list_id, query_flag);
+  if (vars != parser->host_variables)
+    {
+      free_and_init (vars);
+    }
+  return err;
+}
+
+/*
  * do_execute_update() - Execute the prepared UPDATE statement
  *   return: Error code
  *   parser(in): Parser context
@@ -11383,6 +11742,39 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
  *
  * Note:
  */
+static const OID *
+do_get_internal_lob_update_class_oid (PT_NODE * statement)
+{
+  const OID *class_oid = NULL;
+
+  for (PT_NODE * spec = statement != NULL ? statement->info.update.spec : NULL; spec != NULL; spec = spec->next)
+    {
+      PT_NODE *flat;
+      DB_OBJECT *class_obj;
+      const OID *candidate;
+
+      if ((spec->info.spec.flag & PT_SPEC_FLAG_UPDATE) == 0)
+	{
+	  continue;
+	}
+
+      flat = spec->info.spec.flat_entity_list;
+      class_obj = flat != NULL ? flat->info.name.db_object : NULL;
+      candidate = do_get_internal_lob_direct_class_oid (class_obj);
+      if (candidate == NULL || OID_ISNULL (candidate))
+	{
+	  return NULL;
+	}
+      if (class_oid != NULL && !OID_EQ (class_oid, candidate))
+	{
+	  return NULL;
+	}
+      class_oid = candidate;
+    }
+
+  return class_oid;
+}
+
 int
 do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
@@ -11395,6 +11787,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
   int old_wait_msecs = -2;
   QUERY_ID query_id_self = parser->query_id;
   bool savepoint_started = false;
+  QUERY_CLIENT_LOB_UPLOADS lob_uploads = { 0, NULL, NULL, NULL };
 
   assert (parser->query_id == NULL_QUERY_ID);
 
@@ -11520,9 +11913,37 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      qo_auto_parameterize (parser, statement->info.update.orderby_for);
 	    }
 
-	  err =
-	    execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-			   parser->host_variables, &list_id, query_flag, NULL, NULL);
+	  bool *used_vars = NULL, *direct_vars = NULL;
+
+	  err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+	  if (err == NO_ERROR)
+	    {
+	      err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+	    }
+	  if (err != NO_ERROR)
+	    {
+	      ;			/* fall through to the cleanup below */
+	    }
+	  else if (statement->info.update.server_update)
+	    {
+	      err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
+							 parser->host_var_count + parser->auto_param_count,
+							 parser->host_variables, &list_id, query_flag, NULL, NULL,
+							 do_get_internal_lob_update_class_oid (statement), used_vars,
+							 direct_vars);
+	    }
+	  else
+	    {
+	      /* the uploads stand in for their values until the rows are updated below */
+	      err = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+								 parser->host_variables, used_vars, &lob_uploads);
+	      if (err == NO_ERROR)
+		{
+		  err = do_execute_query_with_host_vars (parser, statement, &list_id, query_flag, NULL, NULL);
+		}
+	    }
+	  free_and_init (used_vars);
+	  free_and_init (direct_vars);
 
 	  AU_RESTORE (au_save);
 	  if (err != NO_ERROR)
@@ -11544,6 +11965,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      /* in the case of OID list update, now update the selected OIDs */
 	      err = update_objs_for_list_file (parser, list_id, statement, savepoint_started);
 	    }
+	  err = query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, (int) err);
 
 	  AU_RESTORE (au_save);
 	  if (old_wait_msecs >= -1)
@@ -11631,6 +12053,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       (void) tran_reset_wait_times (old_wait_msecs);
     }
+  (void) query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, ER_FAILED);
 
   /* If error and a savepoint was created, rollback to savepoint. No need to rollback if the TM aborted the
    * transaction. */
@@ -12078,10 +12501,7 @@ build_xasl_for_server_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       AU_SAVE_AND_ENABLE (au_save);	/* this insures authorization checking for method */
 
-      error =
-	prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
-				   parser->host_var_count + parser->auto_param_count, parser->host_variables,
-				   &list_id, query_flag);
+      error = do_prepare_and_execute_query_with_host_vars (parser, statement, &stream, &list_id, query_flag);
       AU_RESTORE (au_save);
     }
 
@@ -12836,8 +13256,7 @@ do_execute_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       assert (parser->query_id == NULL_QUERY_ID);
       list_id = NULL;
-      err = execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-			   parser->host_variables, &list_id, query_flag, NULL, NULL);
+      err = do_execute_query_with_host_vars (parser, statement, &list_id, query_flag, NULL, NULL);
 
       AU_RESTORE (au_save);
 
@@ -13138,6 +13557,75 @@ evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * re
 }
 
 
+static int
+do_prepare_internal_lob_value_list (PARSER_CONTEXT * parser, PT_NODE ** values)
+{
+  int error = NO_ERROR;
+  PT_NODE *val = NULL, *head = NULL, *prev = NULL;
+
+  error = pt_fold_internal_lob_direct_source_values (parser, values);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (val = *values; val != NULL; val = val->next)
+    {
+      if (pt_is_const_not_hostvar (val) && !PT_IS_NULL_NODE (val))
+	{
+	  val = pt_rewrite_to_auto_param (parser, val);
+	  if (prev != NULL)
+	    {
+	      prev->next = val;
+	    }
+
+	  if (val == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      return error;
+	    }
+	}
+
+      if (head == NULL)
+	{
+	  head = val;
+	}
+
+      prev = val;
+    }
+  *values = head;
+  return error;
+}
+
+static int
+do_prepare_internal_lob_insert_values (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  int error = NO_ERROR;
+  PT_NODE *value_list = NULL;
+
+  if (statement->info.insert.odku_assignments != NULL)
+    {
+      error = pt_fold_internal_lob_direct_source_assignments (parser, statement->info.insert.odku_assignments);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      qo_auto_parameterize (parser, statement->info.insert.odku_assignments);
+    }
+
+  /* insert value auto parameterize */
+  for (value_list = statement->info.insert.value_clauses; value_list != NULL; value_list = value_list->next)
+    {
+      error = do_prepare_internal_lob_value_list (parser, &value_list->info.node_list.list);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
 /*
  * do_prepare_insert_internal () - Prepares insert statement for server
  *				   execution.
@@ -13150,8 +13638,6 @@ static int
 do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
-  PT_NODE *val = NULL, *head = NULL, *prev = NULL;
-  PT_NODE *value_list = NULL;
 
   COMPILE_CONTEXT *contextp;
   XASL_STREAM stream;
@@ -13169,35 +13655,10 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
   contextp->sql_user_text = statement->sql_user_text;
   contextp->sql_user_text_len = statement->sql_user_text_len;
 
-  /* insert value auto parameterize */
-  for (value_list = statement->info.insert.value_clauses; value_list != NULL; value_list = value_list->next)
+  error = do_prepare_internal_lob_insert_values (parser, statement);
+  if (error != NO_ERROR)
     {
-      head = NULL;
-      prev = NULL;
-      for (val = value_list->info.node_list.list; val != NULL; val = val->next)
-	{
-	  if (pt_is_const_not_hostvar (val) && !PT_IS_NULL_NODE (val))
-	    {
-	      val = pt_rewrite_to_auto_param (parser, val);
-	      if (prev != NULL)
-		{
-		  prev->next = val;
-		}
-
-	      if (val == NULL)
-		{
-		  break;
-		}
-	    }
-
-	  if (head == NULL)
-	    {
-	      head = val;
-	    }
-
-	  prev = val;
-	}
-      value_list->info.node_list.list = head;
+      return error;
     }
 
   /* make query string */
@@ -13391,10 +13852,7 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       AU_SAVE_AND_ENABLE (au_save);	/* this insures authorization checking for method */
 
-      error =
-	prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
-				   (parser->host_var_count + parser->auto_param_count), parser->host_variables,
-				   &list_id, query_flag);
+      error = do_prepare_and_execute_query_with_host_vars (parser, statement, &stream, &list_id, query_flag);
       AU_RESTORE (au_save);
     }
 
@@ -15920,6 +16378,7 @@ do_prepare_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (statement->info.insert.server_allowed != SERVER_INSERT_IS_ALLOWED)
 	{
+	  error = do_prepare_internal_lob_insert_values (parser, statement);
 	  goto cleanup;
 	}
     }
@@ -15978,7 +16437,23 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  statement->etc = NULL;
 	  return NO_ERROR;
 	}
-      return do_insert (parser, statement);
+
+      bool *used_vars = NULL;
+      QUERY_CLIENT_LOB_UPLOADS lob_uploads;
+
+      err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+      if (err == NO_ERROR)
+	{
+	  err = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+							     parser->host_variables, used_vars, &lob_uploads);
+	}
+      free_and_init (used_vars);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      err = do_insert (parser, statement);
+      return query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, err);
     }
 
   query_flag = DEFAULT_EXEC_MODE;
@@ -16032,8 +16507,30 @@ do_execute_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
   assert (parser->query_id == NULL_QUERY_ID);
   list_id = NULL;
 
-  err = execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-		       parser->host_variables, &list_id, query_flag, NULL, NULL);
+  const OID *direct_class_oid = NULL;
+  if (statement->info.insert.spec != NULL)
+    {
+      PT_NODE *direct_flat = statement->info.insert.spec->info.spec.flat_entity_list;
+      DB_OBJECT *direct_class_obj = direct_flat != NULL ? direct_flat->info.name.db_object : NULL;
+      direct_class_oid = do_get_internal_lob_direct_class_oid (direct_class_obj);
+    }
+
+  bool *used_vars = NULL, *direct_vars = NULL;
+
+  err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+  if (err == NO_ERROR)
+    {
+      err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+    }
+  if (err == NO_ERROR)
+    {
+      err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
+						 parser->host_var_count + parser->auto_param_count,
+						 parser->host_variables, &list_id, query_flag, NULL, NULL,
+						 direct_class_oid, used_vars, direct_vars);
+    }
+  free_and_init (used_vars);
+  free_and_init (direct_vars);
 
   /* free returned QFILE_LIST_ID */
   if (list_id)
@@ -16279,6 +16776,15 @@ do_call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
  *
  */
 
+/* a top-level query (mq_translate marks it -1), not one whose values the caller keeps (INTO): its rows go to the
+ * client as they are */
+static bool
+do_select_rows_go_to_client (const PT_NODE * statement)
+{
+  return (statement->info.query.is_subquery == PT_MISC_NONE
+	  || statement->info.query.is_subquery == (PT_MISC_TYPE) (-1)) && statement->info.query.into_list == NULL;
+}
+
 /*
  * do_select() -
  *   return: Error code
@@ -16292,7 +16798,7 @@ do_call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
 int
 do_select (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt)
 {
-  return do_select_internal (parser, statement, false, write_stmt);
+  return do_select_internal (parser, statement, false, false, write_stmt);
 }
 
 /*
@@ -16307,7 +16813,7 @@ do_select (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_s
 int
 do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt)
 {
-  return do_select_internal (parser, statement, true, write_stmt);
+  return do_select_internal (parser, statement, true, false, write_stmt);
 }
 
 /*
@@ -16345,12 +16851,14 @@ do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades)
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
  *   for_inst_upd: check insert/update statement
+ *   to_client: the statement's own rows go to the caller
  *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 static int
-do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, const PT_NODE * write_stmt)
+do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, bool to_client,
+		    const PT_NODE * write_stmt)
 {
   bool write_cascades = false;
   const PT_NODE *write_spec = do_get_select_write_spec (write_stmt, &write_cascades);
@@ -16398,6 +16906,11 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
   if (parser->flag.is_auto_commit)
     {
       query_flag |= TRAN_AUTO_COMMIT;
+    }
+
+  if (to_client && do_select_rows_go_to_client (statement))
+    {
+      query_flag |= INTERNAL_LOB_STREAM_TO_CLIENT;
     }
 
 #if defined(CUBRID_DEBUG)
@@ -16463,10 +16976,7 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 
 	  if (error >= NO_ERROR)
 	    {
-	      error =
-		prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
-					   parser->host_var_count + parser->auto_param_count, parser->host_variables,
-					   &list_id, query_flag);
+	      error = do_prepare_and_execute_query_with_host_vars (parser, statement, &stream, &list_id, query_flag);
 	    }
 	  statement->etc = list_id;
 
@@ -17446,6 +17956,11 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       query_flag |= RESULT_CACHE_REQUIRED;
     }
 
+  if (statement->info.execute.stmt_type == CUBRID_STMT_SELECT && statement->info.execute.into_list == NULL)
+    {
+      query_flag |= INTERNAL_LOB_STREAM_TO_CLIENT;
+    }
+
   if (query_trace == true)
     {
       do_set_trace_to_query_flag (&query_flag);
@@ -17481,9 +17996,8 @@ do_execute_session_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   CACHE_TIME_RESET (&statement->cache_time);
   statement->flag.clt_cache_reusable = 0;
 
-  err =
-    execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-		   parser->host_variables, &list_id, query_flag, &clt_cache_time, &statement->cache_time);
+  err = do_execute_query_with_host_vars (parser, statement, &list_id, query_flag, &clt_cache_time,
+					 &statement->cache_time);
 
   AU_RESTORE (au_save);
 
@@ -17641,6 +18155,11 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
       query_flag |= TRAN_AUTO_COMMIT;
     }
 
+  if (do_select_rows_go_to_client (statement))
+    {
+      query_flag |= INTERNAL_LOB_STREAM_TO_CLIENT;
+    }
+
   if (query_trace == true)
     {
       do_set_trace_to_query_flag (&query_flag);
@@ -17678,9 +18197,8 @@ do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   CACHE_TIME_RESET (&statement->cache_time);
   statement->flag.clt_cache_reusable = 0;
 
-  err =
-    execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-		   parser->host_variables, &list_id, query_flag, &clt_cache_time, &statement->cache_time);
+  err = do_execute_query_with_host_vars (parser, statement, &list_id, query_flag, &clt_cache_time,
+					 &statement->cache_time);
 
   AU_RESTORE (au_save);
 
@@ -19072,10 +19590,7 @@ do_execute_do (PARSER_CONTEXT * parser, PT_NODE * statement)
       goto end;
     }
 
-  error =
-    prepare_and_execute_query (stream.buffer, stream.buffer_size, &parser->query_id,
-			       parser->host_var_count + parser->auto_param_count, parser->host_variables, &list_id,
-			       query_flag);
+  error = do_prepare_and_execute_query_with_host_vars (parser, statement, &stream, &list_id, query_flag);
 
   if (error != NO_ERROR)
     {
@@ -19400,6 +19915,62 @@ exit:
 }
 
 /*
+ * do_merge_internal_lob_at_server () - Run a MERGE that was not prepared as a prepared one runs, server-side, when a
+ *   LOB column value is a payload not in storage yet (a file source), which the client object path cannot write
+ *   return: error code or the row count
+ *   done(out): false when there is no such value or the MERGE needs the client path; nothing ran then
+ */
+static int
+do_merge_internal_lob_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, bool * done)
+{
+  const int var_count = parser->host_var_count + parser->auto_param_count;
+  bool *used_vars = NULL, *direct_vars = NULL;
+  bool has_payload = false;
+  int err, i;
+
+  *done = false;
+  err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+  if (err == NO_ERROR)
+    {
+      err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+    }
+  for (i = 0; err == NO_ERROR && i < var_count && !has_payload; i++)
+    {
+      const DB_VALUE *value = &parser->host_variables[i];
+
+      has_payload = (used_vars[i] && direct_vars[i]
+		     && (DB_VALUE_TYPE (value) == DB_TYPE_BLOB || DB_VALUE_TYPE (value) == DB_TYPE_CLOB)
+		     && internal_lob_marker_is_unresolved_transport (db_value_get_internal_lob_marker (value)));
+    }
+  free_and_init (used_vars);
+  free_and_init (direct_vars);
+  if (err != NO_ERROR || !has_payload)
+    {
+      *done = (err != NO_ERROR);
+      return err;
+    }
+
+  /* do_prepare_merge () caches the plan of a MERGE that cannot be prepared for this execution only */
+  err = do_prepare_merge (parser, statement);
+  if (err == NO_ERROR && (statement->info.merge.flags & PT_MERGE_INFO_SERVER_OP))
+    {
+      *done = true;
+      err = do_execute_merge (parser, statement);
+      if (statement->xasl_id != NULL)
+	{
+	  query_drop_one_shot_plan (&parser->context);
+	  pt_free_statement_xasl_id (statement);
+	}
+    }
+  else
+    {
+      *done = (err != NO_ERROR);
+    }
+  statement->info.merge.flags &= ~PT_MERGE_INFO_SERVER_OP;
+  return err;
+}
+
+/*
  * do_merge () - MERGE statement
  *   return:
  *   parser(in):
@@ -19430,10 +20001,17 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   int au_save = 0;
   int outer_au_save = 0;
   bool insert_only = false;
+  bool done = false;
   PT_NODE *copy_assigns, *save_assigns;
   sp_frame_guard merge_frame (statement->flag.has_sp_call, parser, statement);
 
   CHECK_MODIFICATION_ERROR ();
+
+  err = do_merge_internal_lob_at_server (parser, statement, &done);
+  if (done)
+    {
+      return err;
+    }
 
   /* savepoint for statement atomicity */
   savepoint_name = mq_generate_name (parser, "UmsP", &merge_savepoint_number);
@@ -20023,6 +20601,27 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       server_op = (server_insert && server_update);
     }
 
+  if (statement->info.merge.update.assignment != NULL && !insert_only)
+    {
+      err = pt_fold_internal_lob_direct_source_assignments (parser, statement->info.merge.update.assignment);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+      qo_auto_parameterize (parser, statement->info.merge.update.assignment);
+    }
+
+  if (statement->info.merge.insert.value_clauses != NULL
+      && statement->info.merge.insert.value_clauses->info.node_list.list_type == PT_IS_VALUE)
+    {
+      err =
+	do_prepare_internal_lob_value_list (parser, &statement->info.merge.insert.value_clauses->info.node_list.list);
+      if (err != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+    }
+
   if (server_op)
     {
       statement->info.merge.flags |= PT_MERGE_INFO_SERVER_OP;
@@ -20041,16 +20640,25 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  return err;
 	}
       parser->flag.dont_prt_long_string = 0;
-      if (parser->flag.long_string_skipped || parser->flag.print_type_ambiguity)
+      if (statement->flag.cannot_prepare)
+	{
+	  /* run once by do_merge (): the plan holds values read now, such as a file length */
+	  err = query_set_one_shot_plan_key (contextp);
+	  if (err != NO_ERROR)
+	    {
+	      goto cleanup;
+	    }
+	}
+      else if (parser->flag.long_string_skipped || parser->flag.print_type_ambiguity)
 	{
 	  statement->flag.cannot_prepare = 1;
 	  statement->info.merge.flags &= ~PT_MERGE_INFO_SERVER_OP;
 	  goto cleanup;
 	}
 
-      /* lookup in XASL cache */
-      contextp->recompile_xasl = statement->flag.recompile;
-      if (statement->flag.recompile == 0)
+      /* lookup in XASL cache; never for a one-shot plan */
+      contextp->recompile_xasl = statement->flag.recompile || statement->flag.cannot_prepare;
+      if (!contextp->recompile_xasl)
 	{
 	  err = prepare_query (contextp, &stream);
 	  if (err != NO_ERROR)
@@ -20172,8 +20780,9 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  goto cleanup;
 	}
     }
-  else
+  else if (!statement->flag.cannot_prepare)
     {
+      /* do_merge () runs one that cannot be prepared client-side by itself */
       if (statement->info.merge.update.assignment && !insert_only)
 	{
 	  /* make the SELECT statement for OID list to be updated */
@@ -20264,7 +20873,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   INT64 result = 0;
   int error = NO_ERROR;
   PT_NODE *flat = NULL, *spec = NULL, *values_list = NULL;
-  const char *savepoint_name;
+  const char *savepoint_name = NULL;
   DB_OBJECT *class_obj;
   QFILE_LIST_ID *list_id = NULL;
   int au_save;
@@ -20273,6 +20882,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   QUERY_ID ins_query_id = NULL_QUERY_ID;
   QUERY_ID query_id_self = parser->query_id;
   bool insert_only = (statement->info.merge.flags & PT_MERGE_INFO_INSERT_ONLY);
+  QUERY_CLIENT_LOB_UPLOADS lob_uploads = { 0, NULL, NULL, NULL };
 
   assert (parser->query_id == NULL_QUERY_ID);
 
@@ -20313,6 +20923,23 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       class_obj = flat->info.name.db_object;
     }
 
+  if (!(statement->info.merge.flags & PT_MERGE_INFO_SERVER_OP))
+    {
+      bool *used_vars = NULL;
+
+      err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+      if (err == NO_ERROR)
+	{
+	  /* the uploads stand in for their values until the rows are written below */
+	  err = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+							     parser->host_variables, used_vars, &lob_uploads);
+	}
+      free_and_init (used_vars);
+      if (err != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
 
   if (statement->info.merge.flags & PT_MERGE_INFO_SERVER_OP)
     {
@@ -20375,8 +21002,23 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       assert (parser->query_id == NULL_QUERY_ID);
       list_id = NULL;
 
-      err = execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-			   parser->host_variables, &list_id, query_flag, NULL, NULL);
+      bool *used_vars = NULL, *direct_vars = NULL;
+
+      err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
+      if (err == NO_ERROR)
+	{
+	  err = do_get_internal_lob_direct_host_vars (parser, statement, &direct_vars);
+	}
+      if (err == NO_ERROR)
+	{
+	  err = execute_query_with_internal_lob_dml (statement->xasl_id, &parser->query_id,
+						     parser->host_var_count + parser->auto_param_count,
+						     parser->host_variables, &list_id, query_flag, NULL, NULL,
+						     do_get_internal_lob_direct_class_oid (class_obj), used_vars,
+						     direct_vars);
+	}
+      free_and_init (used_vars);
+      free_and_init (direct_vars);
 
       AU_RESTORE (au_save);
       if (err != NO_ERROR)
@@ -20441,9 +21083,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  assert (parser->query_id == NULL_QUERY_ID);
 	  list_id = NULL;
-	  err =
-	    execute_query (statement->xasl_id, &parser->query_id, parser->host_var_count + parser->auto_param_count,
-			   parser->host_variables, &list_id, query_flag, NULL, NULL);
+	  err = do_execute_query_with_host_vars (parser, statement, &list_id, query_flag, NULL, NULL);
 	  AU_RESTORE (au_save);
 	  if (err != NO_ERROR)
 	    {
@@ -20599,6 +21239,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = sm_flush_objects (class_obj);
 	    }
 	}
+      err = query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, err);
     }
 
 exit:
@@ -20624,6 +21265,8 @@ exit:
     {
       cursor_free_self_list_id (list_id);
     }
+  /* a goto above skips the end of the client side execution */
+  (void) query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, ER_FAILED);
 
   /* If err == er_errid () and parser has error, we already record the parser error to sys error, no need to call
    * pt_record_error (..) */

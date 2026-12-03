@@ -1842,7 +1842,12 @@
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
-#define ER_LAST_ERROR                               -1428
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1428
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1429
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1430
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1431
+
+#define ER_LAST_ERROR                               -1432
 
 /*
  * CAUTION!
