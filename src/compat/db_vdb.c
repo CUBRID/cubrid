@@ -1077,6 +1077,7 @@ db_open_local (void)
   session->signature_plans = NULL;
   session->bind_domains_from = NULL;
   session->stmt_cache_record = NULL;
+  session->stmt_cache_taken = false;
 
   return session;
 }
@@ -3707,8 +3708,11 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
       /* now, execute the statement by calling do_execute_statement() */
       err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+      /* a session the statement cache handed out runs as a new compilation would: its XASL may have left the cache
+       * since its last execution */
       if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
-	    || err == ER_QPROC_RESULT_CACHE_INVALID) && session->stage[stmt_ndx] == StatementPreparedStage)
+	    || err == ER_QPROC_RESULT_CACHE_INVALID)
+	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
 	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
 	  /* The cache entry was deleted before 'execute' */
@@ -3850,6 +3854,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
   /* so now, the statement is executed */
   session->stage[stmt_ndx] = StatementExecutedStage;
+  session->stmt_cache_taken = false;
 
   /* execution succeeded, maybe. process result of the query */
   if (result && !(err < 0))

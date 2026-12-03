@@ -53,6 +53,7 @@ struct db_session
 						 * signature, the first one, whose bind domains (the types the bind
 						 * converts the values into) it takes when it compiles */
   void *stmt_cache_record;	/* malloc'd stmt_cache::privilege_record of a session the statement cache may keep */
+  bool stmt_cache_taken;	/* handed out by the statement cache, not executed since (stmt_cache::store::take ()) */
 };
 
 #endif /* _DB_SESSION_H_ */

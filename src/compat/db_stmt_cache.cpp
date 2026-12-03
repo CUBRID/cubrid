@@ -428,6 +428,7 @@ namespace stmt_cache
 	  {
 	    /* checked in this transaction: its privileges stay cached until it ends */
 	    record_of (session)->auth_version = au_authorization_cache_version ();
+	    session->stmt_cache_taken = true;
 	    e.session = NULL;
 	  }
 	else
