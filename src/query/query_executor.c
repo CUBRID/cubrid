@@ -33742,7 +33742,7 @@ static int
 query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
 {
   DB_VALUE **sort_col_out_val_ref = NULL;
-  int i = 0, count = 0, index = 0, att_id, sort_index_pos;
+  int i = 0, count = 0, index = 0, att_id, sort_index_pos, func_idx_col_id;
   REGU_VARIABLE_LIST regu_list = NULL;
   SORT_LIST *orderby_list = NULL;
   int error = NO_ERROR;
@@ -33827,6 +33827,8 @@ query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * x
       assert (0);
     }
 
+  /* bt_attr_ids has no slot for the function result, while the key has one at func_idx_col_id */
+  func_idx_col_id = spec->s_id.s.isid.indx_info->func_idx_col_id;
   for (index = 0, orderby_list = xasl->orderby_list; index < count; index++, orderby_list = orderby_list->next)
     {
       const DB_VALUE *valp = sort_col_out_val_ref[index];
@@ -33849,7 +33851,7 @@ query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * x
 	    {
 	      if (att_id == spec->s_id.s.isid.bt_attr_ids[i])
 		{
-		  sort_index_pos = i;
+		  sort_index_pos = (func_idx_col_id == -1 || i < func_idx_col_id) ? i : i + 1;
 		  break;
 		}
 	    }
