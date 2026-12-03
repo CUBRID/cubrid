@@ -75,6 +75,9 @@ static int prev_ha_server_state = HA_SERVER_STATE_NA;
  * an existing active log. Until then every header flush is synchronized: a restart treats an active log whose header
  * is still only formatted as an empty file and removes it (logwr_read_log_header). */
 static bool logwr_active_hdr_on_disk = false;
+
+/* The background archive file (lgar_t) catches up with the active log when this many completed pages are behind. */
+#define LOGWR_BGARV_CATCH_UP_NPAGES 64
 static bool logwr_need_shutdown = false;
 
 typedef struct log_bgarv_header LOG_BGARV_HEADER;
@@ -184,6 +187,7 @@ static LOG_PAGE **logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npag
 static int logwr_flush_all_append_pages (void);
 static int logwr_archive_active_log (void);
 static int logwr_flush_bgarv_header_page (bool do_sync);
+static int logwr_bgarv_catch_up (void);
 static void logwr_reinit_copylog (void);
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
 static int logwr_load_tde (void);
@@ -1224,6 +1228,65 @@ logwr_flush_bgarv_header_page (bool do_sync)
 }
 
 /*
+ * logwr_bgarv_catch_up - copy the completed pages that the background archive file does not have yet from the active
+ *                        log
+ *
+ * return: error code
+ * Note: The background archive file is a copy of the active log: an archive switch copies the pages from
+ *       current_page_id to the end of the archive from the active log (logwr_archive_active_log). So it does not have
+ *       to be written and synchronized with every received batch; it is caught up here once
+ *       LOGWR_BGARV_CATCH_UP_NPAGES completed pages are behind. current_page_id is advanced only after the copied
+ *       pages are synchronized, and the header that records it is not synchronized by itself: a header on disk that
+ *       lags behind only makes a restart or an archive switch copy the pages again.
+ */
+static int
+logwr_bgarv_catch_up (void)
+{
+  BACKGROUND_ARCHIVING_INFO *bg_arv_info = &logwr_Gl.bg_archive_info;
+  LOG_PAGEID from_pageid, to_pageid;
+  int error;
+
+  if (!prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
+    {
+      return NO_ERROR;
+    }
+
+  if (bg_arv_info->vdes == NULL_VOLDES)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "invalid temporary archive log file");
+      return ER_HA_GENERIC_ERROR;
+    }
+
+  /* The pages before the eof page are complete. In a delayed write, append_lsa is the last received page and the pages
+   * after it are not in the active log yet. */
+  to_pageid = MIN (logwr_Gl.hdr.eof_lsa.load ().pageid, logwr_Gl.hdr.append_lsa.load ().pageid);
+  from_pageid = (bg_arv_info->current_page_id == NULL_PAGEID) ? bg_arv_info->start_page_id
+    : bg_arv_info->current_page_id;
+  if (to_pageid - from_pageid < LOGWR_BGARV_CATCH_UP_NPAGES)
+    {
+      return NO_ERROR;
+    }
+
+  error = logwr_copy_necessary_log (to_pageid);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (fileio_synchronize (NULL, bg_arv_info->vdes, logwr_Gl.bg_archive_name, false) == NULL_VOLDES)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+
+  bg_arv_info->current_page_id = to_pageid - 1;
+  logwr_er_log ("background archiving current_page_id[%lld], from_pageid[%lld], to_pageid[%lld]",
+		bg_arv_info->current_page_id, from_pageid, to_pageid);
+
+  return logwr_flush_bgarv_header_page (false);
+}
+
+/*
  * logwr_flush_header_page -
  *
  * return:
@@ -1612,6 +1675,13 @@ logwr_write_log_pages (void)
     }
 
   logwr_flush_header_page (true);
+
+  /* The pages to flush are already cleared, so nothing is left to write again when this fails. */
+  error = logwr_bgarv_catch_up ();
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   gettimeofday (&logwr_Gl.last_flush_time, NULL);
 
