@@ -3170,6 +3170,12 @@ ws_set_lock (MOP mop, LOCK lock)
     {
       WS_SET_LOCK (mop, lock);
     }
+
+  if (lock == SCH_M_LOCK)
+    {
+      /* a class is changed only under SCH_M_LOCK, and partial rollbacks reset the cached lock but not this mark */
+      tran_set_schema_changed ();
+    }
 }
 
 /*

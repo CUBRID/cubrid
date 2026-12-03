@@ -2200,7 +2200,7 @@ au_force_write_new_auth (void)
 	  auth = (DB_AUTH) db_get_int (&auth_val);
 
 	  error = accessor.insert_auth (obj_type, grantor, grantee, obj_, (DB_AUTH) (auth & AU_TYPE_MASK),
-					(auth & AU_GRANT_MASK));
+					((auth & AU_GRANT_MASK) >> AU_GRANT_SHIFT));
 	  if (error != NO_ERROR)
 	    {
 	      goto end;

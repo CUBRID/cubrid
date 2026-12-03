@@ -3695,6 +3695,7 @@ xts_process_buildlist_proc (char *ptr, const BUILDLIST_PROC_NODE * build_list_pr
   ptr = or_pack_int (ptr, build_list_proc->g_hash_eligible);
 
   ptr = or_pack_int (ptr, build_list_proc->g_first_tuple);
+  ptr = or_pack_int (ptr, build_list_proc->g_order_free);
   ptr = or_pack_int (ptr, build_list_proc->g_hkey_size);
 
   offset = xts_save_regu_variable_list (build_list_proc->g_hk_scan_regu_list);
@@ -5337,7 +5338,6 @@ xts_process_key_info (char *ptr, const KEY_INFO * key_info)
 
   ptr = or_pack_int (ptr, key_info->is_constant);
   ptr = or_pack_int (ptr, key_info->key_limit_reset);
-  ptr = or_pack_int (ptr, key_info->is_user_given_keylimit);
 
   offset = xts_save_regu_variable (key_info->key_limit_l);
   if (offset == ER_FAILED)
@@ -6909,6 +6909,7 @@ xts_sizeof_buildlist_proc (const BUILDLIST_PROC_NODE * build_list)
 	   + OR_INT_SIZE	/* g_with_rollup */
 	   + OR_INT_SIZE	/* g_hash_eligible */
 	   + OR_INT_SIZE	/* g_first_tuple */
+	   + OR_INT_SIZE	/* g_order_free */
 	   + OR_INT_SIZE	/* g_hkey_size */
 	   + OR_INT_SIZE	/* g_func_count */
 	   + PTR_SIZE		/* g_agg_list */
@@ -8308,7 +8309,6 @@ xts_sizeof_key_info (const KEY_INFO * key_info)
 	   + PTR_SIZE		/* key_vals */
 	   + OR_INT_SIZE	/* is_constant */
 	   + OR_INT_SIZE	/* key_limit_reset */
-	   + OR_INT_SIZE	/* is_user_given_keylimit */
 	   + PTR_SIZE		/* key_limit_l */
 	   + PTR_SIZE);		/* key_limit_u */
 

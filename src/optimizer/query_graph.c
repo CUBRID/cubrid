@@ -171,6 +171,11 @@ static PT_NODE *qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, v
 static QO_TERM *qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env);
 static void qo_add_dep_term (QO_NODE * derived_node, BITSET * depend_nodes, BITSET * depend_segs, QO_ENV * env);
 static QO_TERM *qo_add_dummy_join_term (QO_ENV * env, QO_NODE * p_node, QO_NODE * on_node);
+static QO_TERM *qo_add_inner_dummy_join_term (QO_ENV * env, QO_NODE * head_node, QO_NODE * tail_node);
+static void qo_add_connected_dummy_join_terms (QO_ENV * env);
+static void qo_add_cross_dummy_join_terms (QO_ENV * env);
+static void qo_get_joined_nodes (QO_ENV * env, BITSET * scope_set, int node_idx, BITSET * node_set);
+static bool qo_can_visit_all_nodes (QO_ENV * env, BITSET * node_set);
 static void qo_analyze_term (QO_TERM * term, int term_type);
 static PT_NODE *set_seg_expr (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void set_seg_node (PT_NODE * attr, QO_ENV * env, BITSET * bitset);
@@ -440,6 +445,49 @@ qo_split_and_terms (PARSER_CONTEXT * parser, PT_NODE * list)
 }
 
 /*
+ * qo_range_join_to_eq () - turn a key range of one '=' on another column back into '='
+ *   return: void
+ *   parser(in):
+ *   list(in/out): a WHERE or an ON condition, as a CNF list
+ *
+ * Note: the rewrites do not make a RANGE of a lone '=' term (qo_convert_to_range ()), but make one of a disjunct
+ *	 of an OR or of an IN list, and more than one step can then leave the join range alone:
+ *	 - the constant folding of the XASL preparation drops the false disjuncts before it:
+ *	   (3 = 2 or w2.c range (x.c =)) leaves w2.c range (x.c =);
+ *	 - qo_apply_range_intersection () drops the constant ranges another term rules out:
+ *	   w2.c range (x.c =, 5 =) and w2.c < 3 leaves w2.c range (x.c =).
+ *	 The planner takes it for an equi-join term (QO_TERM_EQUAL_OP), while the hash keys of a hash join or of a
+ *	 hash list scan are made from the operands of '=' only. It is turned back here, where every such term arrives,
+ *	 rather than at each step that may make one. A bound that is a constant is left as it is: a key range on one
+ *	 column, not a join term.
+ */
+static void
+qo_range_join_to_eq (PARSER_CONTEXT * parser, PT_NODE * list)
+{
+  PT_NODE *term, *range;
+
+  for (term = list; term != NULL; term = term->next)
+    {
+      if (!PT_IS_EXPR_NODE_WITH_OPERATOR (term, PT_RANGE) || term->or_next != NULL)
+	{
+	  continue;
+	}
+
+      range = term->info.expr.arg2;
+      if (range == NULL || range->or_next != NULL || !PT_IS_EXPR_NODE_WITH_OPERATOR (range, PT_BETWEEN_EQ_NA)
+	  || range->info.expr.arg1 == NULL || PT_IS_CONST (range->info.expr.arg1))
+	{
+	  continue;
+	}
+
+      term->info.expr.op = PT_EQ;
+      term->info.expr.arg2 = range->info.expr.arg1;
+      range->info.expr.arg1 = NULL;
+      parser_free_tree (parser, range);
+    }
+}
+
+/*
  * qo_optimize_query () - optimize a single select statement, skip nested
  *			  selects since embedded selects are optimized first
  *   return: void
@@ -470,11 +518,13 @@ qo_optimize_query (PARSER_CONTEXT * parser, PT_NODE * tree)
     }
 
   tree->info.query.q.select.where = qo_split_and_terms (parser, tree->info.query.q.select.where);
+  qo_range_join_to_eq (parser, tree->info.query.q.select.where);
   for (spec = tree->info.query.q.select.from; spec != NULL; spec = spec->next)
     {
       if (spec->node_type == PT_SPEC)
 	{
 	  spec->info.spec.on_cond = qo_split_and_terms (parser, spec->info.spec.on_cond);
+	  qo_range_join_to_eq (parser, spec->info.spec.on_cond);
 	}
     }
 
@@ -532,7 +582,8 @@ qo_optimize_helper (QO_ENV * env)
 {
   PARSER_CONTEXT *parser;
   PT_NODE *tree;
-  PT_NODE *spec, *conj, *next;
+  PT_NODE *spec, *conj;
+  QO_DETACHED_LINK link;
   QO_ENV *local_env;		/* So we can safely take its address */
   QO_PLAN *plan;
   int level;
@@ -607,8 +658,7 @@ qo_optimize_helper (QO_ENV * env)
 	{
 	  for (conj = spec->info.spec.on_cond; conj; conj = conj->next)
 	    {
-	      next = conj->next;
-	      conj->next = NULL;
+	      qo_detach_link (env, &link, &conj->next);
 
 	      /* The conjuct could be PT_VALUE(0) if an explicit join condition was derived/transformed to the
 	       * always-false search condition when type checking, expression evaluation or query rewrite
@@ -625,7 +675,7 @@ qo_optimize_helper (QO_ENV * env)
 		  bitset_add (&nodeset, QO_NODE_IDX (QO_TERM_TAIL (term)));
 		}
 
-	      conj->next = next;
+	      qo_reattach_link (env, &link);
 	    }
 	}
     }
@@ -633,11 +683,10 @@ qo_optimize_helper (QO_ENV * env)
   /* add term in the WHERE clause */
   for (conj = tree->info.query.q.select.where; conj; conj = conj->next)
     {
-      next = conj->next;
-      conj->next = NULL;
+      qo_detach_link (env, &link, &conj->next);
 
       term = qo_add_term (conj, PREDICATE_TERM, env);
-      conj->next = next;
+      qo_reattach_link (env, &link);
     }
 
   /* check join-edge for ansi(explicit) join */
@@ -659,7 +708,8 @@ qo_optimize_helper (QO_ENV * env)
 	  p_node = QO_ENV_NODE (env, k);
 	  QO_ADD_OUTER_DEP_SET (node, p_node);
 
-	  while (k > 0 && QO_NODE_IS_ANSI_JOIN (p_node))
+	  /* a cross join keeps the join expression; only a comma closes it */
+	  while (k > 0 && (QO_NODE_IS_ANSI_JOIN (p_node) || QO_NODE_PT_JOIN_TYPE (p_node) == PT_JOIN_CROSS))
 	    {
 	      p_node = QO_ENV_NODE (env, --k);
 	      QO_ADD_OUTER_DEP_SET (node, p_node);
@@ -701,6 +751,17 @@ qo_optimize_helper (QO_ENV * env)
       (void) parser_walk_tree (parser, tree->info.query.q.select.after_cb_filter, qo_add_final_segment, &local_env,
 			       pt_continue_walk, NULL);
     }
+
+  /* Add the dummy join terms after qo_classify_outerjoin_terms (), which demotes a QO_TC_JOIN term whose node
+   * an outer join null-pads to QO_TC_AFTER_JOIN. QO_TC_AFTER_JOIN is no join edge,
+   * so an earlier run would count the term as one and leave out a dummy join term the graph needs.
+   *
+   * Add them before qo_generate_implied_join_terms (), which stops when env->Nterms runs out.
+   * A dummy join term that finds no room goes through qo_abort ().
+   *
+   * Run qo_add_cross_dummy_join_terms () last, as it checks which nodes share a partition. */
+  qo_add_connected_dummy_join_terms (env);
+  qo_add_cross_dummy_join_terms (env);
 
   /* Generate implied join terms from the union-find segment groups before
    * qo_discover_edges() rearranges the term array.  New terms are appended at
@@ -829,6 +890,13 @@ qo_env_init (PARSER_CONTEXT * parser, PT_NODE * query)
    * practice).  Sufficient for typical queries; generation stops gracefully if exceeded.
    * This avoids realloc after setup, which would require rebinding inline bitset pointers. */
   extra_term_cap = env->nnodes * (env->nnodes - 1) / 2;
+
+  /* Plus room for the dummy join terms.
+   * Each term of qo_add_connected_dummy_join_terms () joins two nodes that the terms it added before do not connect,
+   * so it adds nnodes - 1 terms at most.
+   * qo_add_cross_dummy_join_terms () adds one term at most per node after the first. */
+  extra_term_cap += 2 * MAX (env->nnodes - 1, 0);
+
   env->terms = NULL;
   if (env->nterms + extra_term_cap > 0)
     {
@@ -1879,6 +1947,7 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 {
   QO_TERM *term;
   QO_NODE *node;
+  int idx;
 
   QO_ASSERT (env, conjunct->next == NULL);
 
@@ -1963,7 +2032,13 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node));
 	      break;
 	    case PT_JOIN_RIGHT_OUTER:
-	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node) - 1);
+	      /* emptying an anti join inner keeps every outer row instead of none, so skip to the node before it */
+	      idx = QO_NODE_IDX (node) - 1;
+	      while (QO_NODE_PT_JOIN_TYPE (QO_ENV_NODE (env, idx)) == PT_JOIN_ANTI)
+		{
+		  idx--;
+		}
+	      bitset_add (&(QO_TERM_NODES (term)), idx);
 	      break;
 	    case PT_JOIN_FULL_OUTER:	/* not used */
 	      /* I don't know what is to be done for full outer. */
@@ -2151,6 +2226,592 @@ qo_add_dummy_join_term (QO_ENV * env, QO_NODE * p_node, QO_NODE * on_node)
   QO_ASSERT (env, QO_TERM_CAN_USE_INDEX (term) == 0);
 
   return term;
+}
+
+/*
+ * qo_add_inner_dummy_join_term () - make and add an inner dummy join term between two nodes
+ *   return: the term added
+ *   env(in): optimizer environment
+ *   head_node(in): the node with the lower index
+ *   tail_node(in): the node with the higher index
+ *
+ * Behavior:
+ *   - The term stands for no ON clause: location 0 keeps QO_ON_COND_TERM () false, and JOIN_INNER keeps
+ *     QO_OUTER_JOIN_TERM () false. It adds no node to a dependency set.
+ *   - qo_add_dummy_join_term () makes the dummy join term of an ANSI join node instead. It gives the term the location
+ *     of the node, and it adds the node before it to the dependency set of a right outer, semi or anti join node,
+ *     and of a left outer join node that has no outer join term.
+ */
+static QO_TERM *
+qo_add_inner_dummy_join_term (QO_ENV * env, QO_NODE * head_node, QO_NODE * tail_node)
+{
+  QO_TERM *term;
+
+  QO_ASSERT (env, env->nterms < env->Nterms);
+  QO_ASSERT (env, QO_NODE_IDX (head_node) >= 0);
+  QO_ASSERT (env, QO_NODE_IDX (head_node) < QO_NODE_IDX (tail_node));
+
+  term = QO_ENV_TERM (env, env->nterms);
+
+  /* fill in term */
+  QO_TERM_CLASS (term) = QO_TC_DUMMY_JOIN;
+  bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (head_node));
+  bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (tail_node));
+  QO_TERM_HEAD (term) = head_node;
+  QO_TERM_TAIL (term) = tail_node;
+  QO_TERM_PT_EXPR (term) = NULL;
+  QO_TERM_LOCATION (term) = 0;
+  QO_TERM_SELECTIVITY (term) = 1.0;
+  QO_TERM_RANK (term) = 0;
+
+  QO_TERM_JOIN_TYPE (term) = JOIN_INNER;
+  QO_TERM_FLAG (term) = 0;
+  QO_TERM_IDX (term) = env->nterms;
+
+  env->nterms++;
+
+  QO_ASSERT (env, QO_TERM_CAN_USE_INDEX (term) == 0);
+
+  return term;
+}
+
+/*
+ * qo_add_connected_dummy_join_terms () - add dummy join terms until the nodes each ON clause reads are connected
+ *   without going through the node of that ON clause
+ *   return: void
+ *   env(in): optimizer environment
+ *
+ * Behavior:
+ *   - The terms are for the nodes that come after a node their ON clause reads: an outer, semi or anti join node, and
+ *     an inner join node whose ON clause reads a node an earlier outer join null-pads.
+ *   - Each dummy join term joins one more group of joined nodes to the nodes already joined to the first node
+ *     the ON clause reads. The nodes in between that the ON clause does not read get no term.
+ *
+ * Reason:
+ *   - planner_visit_node () grows a join order along join edges only. When only the node of an ON clause connects
+ *     the nodes the ON clause reads, and the node comes after them, the planner finds no join order.
+ *   - These leave no join edge between the nodes an ON clause reads:
+ *     a cross join, which has no ON clause;
+ *     a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs;
+ *     an ON clause condition over three or more nodes, which is no join edge.
+ *
+ * Steps (for each node, as on_node):
+ *   Step 1: add the node before on_node to visitable_set.
+ *   Step 2: go on only when on_node comes after a node its ON clause reads.
+ *   Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
+ *           expression to its left.
+ *   Step 4: add dummy join terms until dependent_set is connected without going through on_node, unless on_node is
+ *           an inner join node.
+ */
+static void
+qo_add_connected_dummy_join_terms (QO_ENV * env)
+{
+  int on_node_idx, first_idx, unconnected_idx, node_idx, link_idx, target_idx, term_idx;
+  BITSET visitable_set, dependent_set, connected_set, target_set, supplier_set;
+  QO_NODE *on_node, *node;
+  QO_TERM *term;
+
+  bitset_init (&visitable_set, env);
+  bitset_init (&dependent_set, env);
+  bitset_init (&connected_set, env);
+  bitset_init (&target_set, env);
+  bitset_init (&supplier_set, env);
+
+  /* The Step comments below follow this query.
+   *
+   * e.g. select count(*)
+   *        from ta
+   *             cross join tb
+   *             left outer join tc on tc.ca = ta.ca
+   *             cross join td
+   *             left outer join te on te.ca = tb.ca and te.cb = td.cb;
+   *
+   * Step 2 lets tc and te through. tc reads ta alone, so it needs no term.
+   * te reads tb and td, so it needs one; see the rounds in Step 4. */
+  for (on_node_idx = 1; on_node_idx < env->nnodes; on_node_idx++)
+    {
+      /* Step 1: add the node before on_node to visitable_set.
+       *
+       * visitable_set = { i : 0 <= i < on_node_idx }.
+       * One node enters it at the top of each iteration, before any continue, so it holds every node before on_node.
+       *
+       * Only join edges inside visitable_set count.
+       * The planner cannot go through on_node to reach a node on_node comes after.
+       * A later node can come after the same nodes, so a path through a later node does not count either. */
+      bitset_add (&visitable_set, on_node_idx - 1);
+
+      on_node = QO_ENV_NODE (env, on_node_idx);
+
+      /* Step 2: go on only when on_node comes after a node its ON clause reads.
+       *
+       * An outer join node always does.
+       * A semi or anti join node, which an IN or EXISTS subquery unnests into, does as well.
+       * Only a semi join node read with its duplicates removed can come first, and it gets the terms all the same.
+       *
+       * e.g. select count(*)
+       *        from ta
+       *             cross join tb
+       *       where cast (1 as varchar) in (select tc.ca from tc where tc.ca = tc.ca or ta.cb = ta.cb);
+       *
+       *      The rewrite turns it into ta cross join tb semi join tc
+       *      on tc.ca = cast (1 as varchar) and (cast (1 as varchar) = cast (1 as varchar) or ta.cb = ta.cb).
+       *
+       *      No term joins tc with ta, and qo_optimize_helper () adds a dummy join term from tb to tc,
+       *      so tc comes after ta and tb. */
+      if (!QO_NODE_IS_OUTER_JOIN (on_node) && !QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+	{
+	  /* An inner join node comes after the earlier outer joins that null-pad a node its ON clause reads.
+	   * It does not come after the other nodes its ON clause reads,
+	   * but a condition over three or more nodes is no join edge, so those nodes can be left unconnected. */
+	  BITSET_CLEAR (supplier_set);
+	  qo_get_on_cond_null_suppliers (env, on_node, &supplier_set);
+	  if (bitset_is_empty (&supplier_set))
+	    {
+	      continue;
+	    }
+
+	  /* The planner can join an inner join node before the other nodes its ON clause reads, so a path through on_node
+	   * counts. The ON clause filters like a WHERE clause, and its condition on such a node is checked when the node
+	   * is joined.
+	   *
+	   * e.g. select count(*)
+	   *        from ta
+	   *             cross join tb
+	   *             left outer join tc on tc.ca = tb.ca
+	   *             inner join td on td.ca = tc.ca and td.cb = ta.cb;
+	   *
+	   *      td reads ta and tc, and its join edges connect them, so tb -> tc -> td -> ta needs no term.
+	   *      A term between ta and tb would add the cartesian product of ta and tb as a join order.
+	   *
+	   * Step 1 of the next on_node adds on_node to visitable_set all the same. */
+	  bitset_add (&visitable_set, on_node_idx);
+	}
+
+      /* Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
+       * expression to its left.
+       *
+       * dependent_set = U { QO_TERM_NODES (term) : term is an ON cond term at the location of on_node }.
+       *
+       * e.g. on tc.ca = ta.ca                    ->  {ta, tc}
+       *      on te.ca = tb.ca and te.cb = td.cb  ->  {tb, td, te}
+       *
+       * QO_NODE_OUTER_DEP_SET (on_node) cannot stand in for this scan.
+       * add_hint () writes the join order of an ORDERED or LEADING hint into that set as well,
+       * so a term added to reach a node in it would make up a join the query does not have. */
+      BITSET_CLEAR (dependent_set);
+      for (term_idx = 0; term_idx < env->nterms; term_idx++)
+	{
+	  term = QO_ENV_TERM (env, term_idx);
+	  if (QO_ON_COND_TERM (term) && (QO_TERM_LOCATION (term) == QO_NODE_LOCATION (on_node)))
+	    {
+	      bitset_union (&dependent_set, &(QO_TERM_NODES (term)));
+	    }
+	}
+
+      /* dependent_set -= { on_node_idx }, which its own ON clause terms carry.
+       *
+       * e.g. tc  ->  {ta}
+       *      te  ->  {tb, td} */
+      bitset_remove (&dependent_set, on_node_idx);
+
+      /* A right outer join preserves its rows against the whole join expression to its left,
+       * not only against the nodes its ON clause reads.
+       *
+       * qo_optimize_helper () walks that chain to record the order;
+       * walk the same chain here so dependent_set covers it.
+       * A cross join keeps the join expression; only a comma closes it.
+       *
+       * In both queries below the ON clause reads tb alone, so the scan above gives {tb}.
+       * Only the join written before tb tells them apart.
+       *
+       *        table  ca
+       *        -----  -------
+       *        ta     1, 2, 3
+       *        tb     1, 2
+       *        tc     1, 2, 4
+       *
+       * e.g. select count(*), count(ta.ca), count(tb.ca), count(tc.ca)
+       *        from ta
+       *             cross join tb
+       *             right outer join tc
+       *             on tb.ca = tc.ca  ->  {ta, tb}
+       *
+       *        count(*)  count(ta.ca)  count(tb.ca)  count(tc.ca)
+       *        --------  ------------  ------------  ------------
+       *               7             6             6             7
+       *
+       *      The cross join keeps tb in the chain, so the walk goes back to ta.
+       *      Without ta in dependent_set, the planner can multiply the null-padded rows by ta.
+       *
+       * e.g. select count(*), count(ta.ca), count(tb.ca), count(tc.ca)
+       *        from ta, tb
+       *             right outer join tc
+       *             on tb.ca = tc.ca  ->  {tb}
+       *
+       *        count(*)  count(ta.ca)  count(tb.ca)  count(tc.ca)
+       *        --------  ------------  ------------  ------------
+       *               9             9             6             9
+       *
+       *      The comma closes the chain at tb, so ta stays out. */
+      if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_RIGHT_OUTER)
+	{
+	  for (node_idx = on_node_idx - 1; node_idx >= 0; node_idx--)
+	    {
+	      bitset_add (&dependent_set, node_idx);
+
+	      node = QO_ENV_NODE (env, node_idx);
+	      if (!QO_NODE_IS_ANSI_JOIN (node) && QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_CROSS)
+		{
+		  break;
+		}
+	    }
+	}
+
+      /* Step 4: add dummy join terms until dependent_set is connected without going through on_node, unless on_node
+       * is an inner join node.
+       *
+       * first_idx = the lowest node in dependent_set.
+       *
+       * e.g. {ta}      ->  ta
+       *      {tb, td}  ->  tb
+       *
+       * dependent_set is never empty: qo_optimize_helper () gave on_node a join term or a dummy join term to an earlier
+       * node at its location, and an inner join node got past Step 2 because its ON clause reads an earlier node. */
+      first_idx = bitset_first_member (&dependent_set);
+      QO_ASSERT (env, first_idx >= 0);
+
+      /* unconnected_idx starts right above first_idx and only moves up, as connected_set only grows. */
+      unconnected_idx = first_idx + 1;
+
+      /* e.g. te works through these rounds.
+       *
+       *   round 1  connected_set = {tb}      ->  td missing, target_set = {td}, add tb-td
+       *   round 2  connected_set = {tb, td}  ->  dependent_set covered, stop
+       *
+       *   ta and tc get no term, as te reads neither. */
+      while (true)
+	{
+	  /* connected_set = the nodes joined to first_idx */
+	  qo_get_joined_nodes (env, &visitable_set, first_idx, &connected_set);
+
+	  /* stop once dependent_set - connected_set = {}, so there is nothing left to connect.
+	   *
+	   * e.g. tc  round 1  {ta}      - {ta}      = {}    ->  break
+	   *      te  round 1  {tb, td}  - {tb}      = {td}  ->  add a dummy join term
+	   *          round 2  {tb, td}  - {tb, td}  = {}    ->  break */
+	  if (bitset_subset (&connected_set, &dependent_set))
+	    {
+	      break;		/* move on to the next on_node_idx */
+	    }
+
+	  /* node_idx = the lowest node of dependent_set - connected_set */
+	  bitset_assign (&target_set, &dependent_set);
+	  bitset_difference (&target_set, &connected_set);
+	  node_idx = bitset_first_member (&target_set);
+
+	  /* target_set = the nodes joined to node_idx */
+	  qo_get_joined_nodes (env, &visitable_set, node_idx, &target_set);
+
+	  /* unconnected_idx = min { i : i >= unconnected_idx, i not in connected_set }.
+	   * node_idx is not in connected_set, so the scan halts there at the latest. */
+	  while (BITSET_MEMBER (connected_set, unconnected_idx))
+	    {
+	      unconnected_idx++;
+	    }
+
+	  /* unconnected_idx < on_node_idx: dependent_set still has a node outside connected_set,
+	   * its index is below on_node_idx, and unconnected_idx does not pass it.
+	   *
+	   * dependent_set has no node at or after on_node_idx. An ON clause reads only the specs up to its own.
+	   * Path entity nodes come after every spec, but no ON clause reads one: a join condition rejects a path
+	   * expression, and a subquery with one is not unnested. */
+	  QO_ASSERT (env, unconnected_idx < on_node_idx);
+
+	  /* If the node right after the connected nodes is in target_set, link it to the node before it,
+	   * which is connected.
+	   * Otherwise link the lowest node of target_set to the highest connected node below it,
+	   * so the nodes in between that on_node does not read get no term. */
+	  if (BITSET_MEMBER (target_set, unconnected_idx))
+	    {
+	      target_idx = unconnected_idx;
+	      link_idx = unconnected_idx - 1;
+	    }
+	  else
+	    {
+	      target_idx = bitset_first_member (&target_set);
+	      link_idx = target_idx - 1;
+	      while (link_idx >= 0 && !BITSET_MEMBER (connected_set, link_idx))
+		{
+		  link_idx--;
+		}
+	      if (link_idx < 0)
+		{
+		  /* every connected node is above target_set */
+		  link_idx = bitset_first_member (&connected_set);
+		}
+	    }
+
+	  /* the next round reaches target_set over this term, so the loop always makes progress */
+	  (void) qo_add_inner_dummy_join_term (env, QO_ENV_NODE (env, MIN (link_idx, target_idx)),
+					       QO_ENV_NODE (env, MAX (link_idx, target_idx)));
+	}
+    }
+
+  bitset_delset (&visitable_set);
+  bitset_delset (&dependent_set);
+  bitset_delset (&connected_set);
+  bitset_delset (&target_set);
+  bitset_delset (&supplier_set);
+}
+
+/*
+ * qo_add_cross_dummy_join_terms () - add a dummy join term between a cross join or comma node and the nearest node
+ *   before it in its partition
+ *   return: void
+ *   env(in): optimizer environment
+ *
+ * Behavior:
+ *   - The term goes to the nearest node before the node in its partition. A term to a node of another partition would
+ *     merge two partitions, so the nodes in between that are in another partition get no term.
+ *
+ * Reason:
+ *   - planner_visit_node () grows a join order along join edges only, and a join order starts at one node.
+ *     When a partition holds two nodes that can be placed only at the start of a join order, such as the first nodes
+ *     of two outer join chains that a later condition joins, the planner finds no join order.
+ *   - A cross join or a comma allows a cartesian product at its place in the FROM clause, so a term there gives
+ *     the planner a join order without merging partitions.
+ *
+ * Steps (for each node):
+ *   Step 1: go on only when the node is a cross join node or a table after a comma in the FROM clause.
+ *   Step 2: go on only when a node before the node is in its partition, and take the nearest one.
+ *   Step 3: go on only when no join edge joins the node to a node before it.
+ *   Step 4: go on only when the planner cannot visit every node of the partition.
+ *   Step 5: add a dummy join term between the two.
+ */
+static void
+qo_add_cross_dummy_join_terms (QO_ENV * env)
+{
+  int node_idx, link_idx, term_idx;
+  BITSET all_set, partition_set, before_set;
+  QO_NODE *node;
+  QO_TERM *term;
+
+  bitset_init (&all_set, env);
+  bitset_init (&partition_set, env);
+  bitset_init (&before_set, env);
+
+  /* all_set = every node, as a partition follows every join edge */
+  for (node_idx = 0; node_idx < env->nnodes; node_idx++)
+    {
+      bitset_add (&all_set, node_idx);
+    }
+
+  for (node_idx = 1; node_idx < env->nnodes; node_idx++)
+    {
+      node = QO_ENV_NODE (env, node_idx);
+
+      /* before_set = the nodes before node_idx */
+      bitset_add (&before_set, node_idx - 1);
+
+      /* Step 1: go on only when the node is a cross join node or a table after a comma in the FROM clause;
+       * a node of a path expression has no location in the FROM clause, though its join type is PT_JOIN_NONE */
+      if (QO_NODE_LOCATION (node) <= 0
+	  || (QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_CROSS && QO_NODE_PT_JOIN_TYPE (node) != PT_JOIN_NONE))
+	{
+	  continue;
+	}
+
+      /* Step 2: go on only when a node before the node is in its partition.
+       * partition_set = the nodes joined to node_idx
+       * link_idx = max { i : i < node_idx, i in partition_set }
+       *
+       * e.g. ta right join tb on tb.ca = ta.ca cross join tx cross join tc left join td on td.ca = tc.ca
+       *        inner join te on te.ca = td.ca where te.cb = tb.cb
+       *
+       *      For tc, partition_set = {ta, tb, tc, td, te} and link_idx = tb.
+       *      The term is tb-tc, and tx gets no term. */
+      qo_get_joined_nodes (env, &all_set, node_idx, &partition_set);
+      link_idx = node_idx - 1;
+      while (link_idx >= 0 && !BITSET_MEMBER (partition_set, link_idx))
+	{
+	  link_idx--;
+	}
+      if (link_idx < 0)
+	{
+	  continue;
+	}
+
+      /* Step 3: go on only when no join edge joins the node to a node before it;
+       * with one, a join order can go from the nodes before it to the node */
+      for (term_idx = 0; term_idx < env->nterms; term_idx++)
+	{
+	  term = QO_ENV_TERM (env, term_idx);
+	  if (QO_IS_EDGE_TERM (term) && BITSET_MEMBER (QO_TERM_NODES (term), node_idx)
+	      && bitset_intersects (&(QO_TERM_NODES (term)), &before_set))
+	    {
+	      break;
+	    }
+	}
+      if (term_idx < env->nterms)
+	{
+	  continue;
+	}
+
+      /* Step 4: go on only when the planner cannot visit every node of the partition;
+       * a term where the planner visits every node already only adds join orders and changes the plan */
+      if (qo_can_visit_all_nodes (env, &partition_set))
+	{
+	  continue;
+	}
+
+      /* Step 5: add a dummy join term between the two */
+      (void) qo_add_inner_dummy_join_term (env, QO_ENV_NODE (env, link_idx), QO_ENV_NODE (env, node_idx));
+    }
+
+  bitset_delset (&all_set);
+  bitset_delset (&partition_set);
+  bitset_delset (&before_set);
+}
+
+/*
+ * qo_get_joined_nodes () - get the nodes that join edges inside scope_set reach from a node
+ *   return: void
+ *   env(in): optimizer environment
+ *   scope_set(in): the nodes every join edge it follows has to stay inside
+ *   node_idx(in): the node to start from
+ *   node_set(out): node_idx and every node reached from it
+ *
+ * Behavior:
+ *   - A join edge is a term QO_IS_EDGE_TERM () accepts. The direction of the edge and the dependency sets of its
+ *     nodes are not looked at.
+ *   - A term can come before the term that brings its first node into node_set, so the scan over the terms repeats
+ *     until no node enters node_set.
+ */
+static void
+qo_get_joined_nodes (QO_ENV * env, BITSET * scope_set, int node_idx, BITSET * node_set)
+{
+  int term_idx, prev_size;
+  QO_TERM *term;
+
+  BITSET_CLEAR (*node_set);
+  bitset_add (node_set, node_idx);
+
+  do
+    {
+      prev_size = bitset_cardinality (node_set);
+      for (term_idx = 0; term_idx < env->nterms; term_idx++)
+	{
+	  term = QO_ENV_TERM (env, term_idx);
+	  if (QO_IS_EDGE_TERM (term) && bitset_subset (scope_set, &(QO_TERM_NODES (term)))
+	      && bitset_intersects (node_set, &(QO_TERM_NODES (term))))
+	    {
+	      bitset_union (node_set, &(QO_TERM_NODES (term)));
+	    }
+	}
+    }
+  while (prev_size != bitset_cardinality (node_set));	/* stop once no node enters */
+}
+
+/*
+ * qo_can_visit_all_nodes () - check whether the planner can visit every node of a node set
+ *   return: true if the planner can visit every node of node_set
+ *   env(in): optimizer environment
+ *   node_set(in): the nodes joined to a node (qo_get_joined_nodes ())
+ *
+ * Behavior:
+ *   - The planner visits a node next when the node comes after visited nodes only (qo_node_can_be_placed ()) and
+ *     a join edge joins the node to a visited node (planner_visit_node ()).
+ *   - The planner can visit a SEMI join node read with its duplicates removed before the nodes its ON clause reads,
+ *     and it also follows the join edges that qo_generate_implied_join_terms () adds after this check.
+ *     This check follows neither, so it can return false where the planner visits every node, and then a dummy join
+ *     term the planner does not need is added.
+ *
+ * Method:
+ *   Both conditions hold for more nodes as more nodes are visited, so visiting any node that can come next until none
+ *   is left visits every node that the planner can visit from the same start, whatever the order of visiting.
+ *
+ * Steps (for each node of the set):
+ *   Step 1: go on only when the node comes after no node.
+ *   Step 2: visit the node first.
+ *   Step 3: return true when the visited nodes cover the set.
+ *   Step 4: look for a node to visit next; when none is found, go on to the next start.
+ *   Step 5: take a node that is not visited yet and comes after visited nodes only.
+ *   Step 6: visit the node when a join edge joins it to a visited node, and go back to Step 3.
+ */
+static bool
+qo_can_visit_all_nodes (QO_ENV * env, BITSET * node_set)
+{
+  int start_idx, node_idx, term_idx;
+  bool all_visited, is_visited;
+  BITSET visited_set, other_set;
+  BITSET_ITERATOR start_iter, node_iter;
+  QO_NODE *node;
+  QO_TERM *term;
+
+  bitset_init (&visited_set, env);
+  bitset_init (&other_set, env);
+
+  all_visited = false;
+  for (start_idx = bitset_iterate (node_set, &start_iter); start_idx != -1 && !all_visited;
+       start_idx = bitset_next_member (&start_iter))
+    {
+      /* Step 1: go on only when the node comes after no node */
+      node = QO_ENV_NODE (env, start_idx);
+      if (!bitset_is_empty (&(QO_NODE_DEP_SET (node))) || !bitset_is_empty (&(QO_NODE_OUTER_DEP_SET (node)))
+	  || !bitset_is_empty (&(QO_NODE_SEMI_ANTI_DEP_SET (node))))
+	{
+	  continue;
+	}
+
+      /* Step 2: visit the node first */
+      BITSET_CLEAR (visited_set);
+      bitset_add (&visited_set, start_idx);
+
+      do
+	{
+	  /* Step 3: return true when the visited nodes cover the set */
+	  all_visited = bitset_subset (&visited_set, node_set);
+
+	  /* Step 4: look for a node to visit next; when none is found, go on to the next start */
+	  is_visited = false;
+	  for (node_idx = bitset_iterate (node_set, &node_iter); node_idx != -1 && !is_visited && !all_visited;
+	       node_idx = bitset_next_member (&node_iter))
+	    {
+	      /* Step 5: take a node that is not visited yet and comes after visited nodes only */
+	      node = QO_ENV_NODE (env, node_idx);
+	      if (BITSET_MEMBER (visited_set, node_idx) || !bitset_subset (&visited_set, &(QO_NODE_DEP_SET (node)))
+		  || !bitset_subset (&visited_set, &(QO_NODE_OUTER_DEP_SET (node)))
+		  || !bitset_subset (&visited_set, &(QO_NODE_SEMI_ANTI_DEP_SET (node))))
+		{
+		  continue;
+		}
+
+	      /* Step 6: visit the node when a join edge joins it to a visited node, and go back to Step 3 */
+	      for (term_idx = 0; term_idx < env->nterms && !is_visited; term_idx++)
+		{
+		  term = QO_ENV_TERM (env, term_idx);
+		  if (!QO_IS_EDGE_TERM (term) || !BITSET_MEMBER (QO_TERM_NODES (term), node_idx))
+		    {
+		      continue;
+		    }
+
+		  bitset_assign (&other_set, &(QO_TERM_NODES (term)));
+		  bitset_remove (&other_set, node_idx);
+		  if (!bitset_is_empty (&other_set) && bitset_subset (&visited_set, &other_set))
+		    {
+		      bitset_add (&visited_set, node_idx);
+		      is_visited = true;
+		    }
+		}
+	    }
+	}
+      while (is_visited);
+    }
+
+  bitset_delset (&visited_set);
+  bitset_delset (&other_set);
+
+  return all_visited;
 }
 
 /*
@@ -3050,7 +3711,7 @@ wrapup:
 void
 qo_expr_segs (QO_ENV * env, PT_NODE * pt_expr, BITSET * result)
 {
-  PT_NODE *next;
+  QO_DETACHED_LINK link;
 
   if (pt_expr == NULL)
     {
@@ -3059,8 +3720,7 @@ qo_expr_segs (QO_ENV * env, PT_NODE * pt_expr, BITSET * result)
     }
 
   /* remember the next link and then break it */
-  next = pt_expr->next;
-  pt_expr->next = NULL;
+  qo_detach_link (env, &link, &pt_expr->next);
 
   /* use env to get the bitset to the walk functions */
   QO_ENV_TMP_BITSET (env) = result;
@@ -3068,7 +3728,7 @@ qo_expr_segs (QO_ENV * env, PT_NODE * pt_expr, BITSET * result)
   (void) parser_walk_tree (env->parser, pt_expr, set_seg_expr, &env, pt_continue_walk, NULL);
 
   /* recover the next link */
-  pt_expr->next = next;
+  qo_reattach_link (env, &link);
 
   /* reset the temp pointer so we don't have a dangler */
   QO_ENV_TMP_BITSET (env) = NULL;
@@ -3833,6 +4493,137 @@ get_term_rank (QO_ENV * env, QO_TERM * term)
 }
 
 /*
+ * qo_expr_op_may_wait () - the PT counterpart of regu_opcode_may_wait () (regu_var.hpp): an operator whose evaluation
+ *			    may wait for what the row does not hold. The two lists are the same
+ *   return: true if it is one
+ *   op(in): operator
+ */
+bool
+qo_expr_op_may_wait (PT_OP_TYPE op)
+{
+  switch (op)
+    {
+    case PT_NEXT_VALUE:
+    case PT_CURRENT_VALUE:
+    case PT_CURRENT_VALUE_BY_OID:
+    case PT_INDEX_CARDINALITY:
+    case PT_ESTIMATED_TABLE_ROWS:
+    case PT_ESTIMATED_AVG_ROW_LENGTH:
+    case PT_ESTIMATED_DATA_LENGTH:
+    case PT_ESTIMATED_DATA_FREE:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_is_lazy_table_subquery () - is the operand a table subquery its block does not run before its scans?
+ *   return: true if it is one
+ *   node(in): operand an operator reads as a table
+ *
+ * Note: a table subquery that reads no outer block runs once, before the scans of the block it is in and the
+ *	 inputs of its hash or merge join open (pt_make_regu_subquery (), qexec_execute_mainblock_internal ()), and
+ *	 one that reads that block is in QO_TERM_SUBQUERIES. One that reads a block beyond it is run by the first
+ *	 evaluation of the term in each execution of the block: under the leaf latch if the term were a key filter.
+ *	 The level a regeneration finds overwritten was 0 (uncorr_hoisted).
+ */
+static bool
+qo_is_lazy_table_subquery (PT_NODE * node)
+{
+  return (node != NULL && PT_IS_QUERY (node) && node->info.query.correlation_level > 1
+	  && !node->info.query.flag.uncorr_hoisted);
+}
+
+/*
+ * qo_term_on_node () - the node whose ON clause the term is in
+ *   return: the node, or NULL
+ *   term(in): an ON condition
+ */
+static QO_NODE *
+qo_term_on_node (QO_TERM * term)
+{
+  QO_ENV *env = QO_TERM_ENV (term);
+  int i;
+
+  for (i = 0; i < env->nnodes; i++)
+    {
+      if (QO_NODE_LOCATION (QO_ENV_NODE (env, i)) == QO_TERM_LOCATION (term))
+	{
+	  return QO_ENV_NODE (env, i);
+	}
+    }
+  return NULL;
+}
+
+/*
+ * qo_is_padding_on_cond_term () - is the term an ON condition of a join that pads rows?
+ *   return: true if it is one
+ *   term(in):
+ *
+ * Note: such a term stays with the scan of the padded side: evaluated after the join, as a WHERE term may be, it
+ *	 would drop the padded rows. The ON condition of an inner join is not one, unless a right outer join after
+ *	 it pads the tables before it.
+ */
+bool
+qo_is_padding_on_cond_term (QO_TERM * term)
+{
+  QO_ENV *env = QO_TERM_ENV (term);
+  QO_NODE *on_node, *node;
+  int i;
+
+  if (!QO_ON_COND_TERM (term))
+    {
+      return false;
+    }
+  on_node = qo_term_on_node (term);
+  if (on_node == NULL || QO_NODE_PT_JOIN_TYPE (on_node) != PT_JOIN_INNER)
+    {
+      return true;
+    }
+  for (i = 0; i < env->nnodes; i++)
+    {
+      node = QO_ENV_NODE (env, i);
+      if (QO_NODE_LOCATION (node) > QO_NODE_LOCATION (on_node)
+	  && (QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_RIGHT_OUTER || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_FULL_OUTER))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * qo_padding_on_cond_term_reaches () - may the scan of a node be given a padding ON condition as its data filter?
+ *   return: true if it may
+ *   term(in): qo_is_padding_on_cond_term ()
+ *   node(in):
+ *
+ * Note: a left outer, semi or anti join evaluates its ON condition at the scan of its own table, the inner one. A
+ *	 right outer join's padded side is every table before it. Otherwise (an inner join padded by a later right
+ *	 outer join) any table the term reads may be the one.
+ */
+bool
+qo_padding_on_cond_term_reaches (QO_TERM * term, QO_NODE * node)
+{
+  QO_NODE *on_node = qo_term_on_node (term);
+
+  if (on_node == NULL)
+    {
+      return true;
+    }
+  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_LEFT_OUTER || QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+    {
+      return node == on_node;
+    }
+  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_RIGHT_OUTER || QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_FULL_OUTER)
+    {
+      return QO_NODE_LOCATION (node) < QO_NODE_LOCATION (on_node);
+    }
+  return node == on_node || BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (node));
+}
+
+/*
  * check_subquery_pre () - Pre routine to add to some bitset all correlated
  *			   subqueries found in an expression
  *   return: PT_NODE *
@@ -3879,6 +4670,66 @@ check_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 		  bitset_add (&(QO_TERM_SUBQUERIES (info->term)), i);
 		  break;
 		}
+	    }
+	}
+    }
+  else if (node->node_type == PT_METHOD_CALL
+	   || (node->node_type == PT_FUNCTION && node->info.function.function_type == F_CLASS_OF))
+    {
+      /* a stored procedure runs its SQL on another thread of the transaction; CLASS OF reads the object's heap */
+      QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+    }
+  else if (node->node_type == PT_FUNCTION && node->info.function.function_type < F_TOP_TABLE_FUNC)
+    {
+      /* SET, MULTISET or SEQUENCE of a subquery: its argument is a table */
+      PT_NODE *arg;
+
+      for (arg = node->info.function.arg_list; arg != NULL; arg = arg->next)
+	{
+	  if (qo_is_lazy_table_subquery (arg))
+	    {
+	      QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+	    }
+	}
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      if (qo_expr_op_may_wait (node->info.expr.op))
+	{
+	  QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+	}
+      else
+	{
+	  switch (node->info.expr.op)
+	    {
+	    case PT_IS_IN:
+	    case PT_IS_NOT_IN:
+	    case PT_EQ_SOME:
+	    case PT_NE_SOME:
+	    case PT_GE_SOME:
+	    case PT_GT_SOME:
+	    case PT_LT_SOME:
+	    case PT_LE_SOME:
+	    case PT_EQ_ALL:
+	    case PT_NE_ALL:
+	    case PT_GE_ALL:
+	    case PT_GT_ALL:
+	    case PT_LT_ALL:
+	    case PT_LE_ALL:
+	      /* the operators whose second operand is a table (pt_to_pred_expr_local_with_arg ()) */
+	      if (qo_is_lazy_table_subquery (node->info.expr.arg2))
+		{
+		  QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+		}
+	      break;
+	    case PT_EXISTS:
+	      if (qo_is_lazy_table_subquery (node->info.expr.arg1))
+		{
+		  QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+		}
+	      break;
+	    default:
+	      break;
 	    }
 	}
     }
@@ -4514,23 +5365,20 @@ get_local_subqueries (QO_ENV * env, PT_NODE * node)
 {
   PARSER_CONTEXT *parser;
   PT_NODE *tree;
-  PT_NODE *select_list_ptr;
-  PT_NODE *next_ptr;
+  QO_DETACHED_LINK next_link, select_list_link;
   int i;
 
   parser = QO_ENV_PARSER (env);
   tree = QO_ENV_PT_TREE (env);
 
-  next_ptr = tree->next;
-  tree->next = NULL;
-  select_list_ptr = tree->info.query.q.select.list;
-  tree->info.query.q.select.list = NULL;
+  qo_detach_link (env, &next_link, &tree->next);
+  qo_detach_link (env, &select_list_link, &tree->info.query.q.select.list);
 
   parser_walk_leaves (parser, tree, get_local_subqueries_pre, env, get_local_subqueries_post, env);
 
   /* restore next list pointer */
-  tree->next = next_ptr;
-  tree->info.query.q.select.list = select_list_ptr;
+  qo_reattach_link (env, &select_list_link);
+  qo_reattach_link (env, &next_link);
 
   /*
    * Now that all of the subqueries have been discovered, make
@@ -4776,61 +5624,17 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 static void
 add_using_index (QO_ENV * env, PT_NODE * using_index)
 {
-  int i, j, n;
+  int i, n;
   QO_NODE *nodep;
   QO_USING_INDEX *uip;
-  PT_NODE *indexp, *indexp_nokl;
-  bool is_none, is_ignored;
-  PT_NODE **idx_ignore_list = NULL;
-  int idx_ignore_list_capacity = 0;
-  int idx_ignore_list_size = 0;
+  PT_NODE *indexp;
+  bool is_none;
 
   if (!using_index)
     {
       /* no USING INDEX clause in the query; all QO_NODE_USING_INDEX(node) will contain NULL */
-      goto cleanup;
+      return;
     }
-
-  /* allocate memory for index ignore list; by default, the capacity of the list is the number of index hints in the
-   * USING INDEX clause
-   */
-  idx_ignore_list_capacity = 0;
-  for (indexp = using_index; indexp; indexp = indexp->next)
-    {
-      idx_ignore_list_capacity++;
-    }
-
-  idx_ignore_list = (PT_NODE **) malloc (idx_ignore_list_capacity * sizeof (PT_NODE *));
-  if (idx_ignore_list == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      idx_ignore_list_capacity * sizeof (PT_NODE *));
-      goto cleanup;
-    }
-
-  /* if an index occurs more than once and at least one occurrence has a keylimit, we should ignore the occurrences
-   * without keylimit; we now build an ignore list containing indexes which should not be attached to the QO_NODE
-   */
-  idx_ignore_list_size = 0;
-  for (indexp_nokl = using_index; indexp_nokl; indexp_nokl = indexp_nokl->next)
-    {
-      if (indexp_nokl->info.name.original && indexp_nokl->info.name.resolved && !indexp_nokl->info.name.indx_key_limit)
-	{
-	  /* it's a normal index without a keylimit; search for same index with keylimit */
-	  for (indexp = using_index; indexp; indexp = indexp->next)
-	    {
-	      if (indexp->info.name.original && indexp->info.name.resolved && indexp->info.name.indx_key_limit
-		  && indexp->etc == indexp_nokl->etc
-		  && !intl_identifier_casecmp (indexp->info.name.original, indexp_nokl->info.name.original)
-		  && !intl_identifier_casecmp (indexp->info.name.resolved, indexp_nokl->info.name.resolved))
-		{
-		  /* same index found, with keylimit; add to ignore list */
-		  idx_ignore_list[idx_ignore_list_size++] = indexp_nokl;
-		  break;
-		}
-	    }			/* for (indexp ...) */
-	}
-    }				/* for (indexp_nokl ...) */
 
   /* for each node */
   for (i = 0; i < env->nnodes; i++)
@@ -4856,21 +5660,6 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	      n = 0;		/* USING INDEX class_name.NONE,... case */
 	      is_none = true;
 	      break;
-	    }
-
-	  /* check if index is in ignore list (pointer comparison) */
-	  is_ignored = false;
-	  for (j = 0; j < idx_ignore_list_size; j++)
-	    {
-	      if (indexp == idx_ignore_list[j])
-		{
-		  is_ignored = true;
-		  break;
-		}
-	    }
-	  if (is_ignored)
-	    {
-	      continue;
 	    }
 
 	  /* check index type and count it accordingly */
@@ -4906,7 +5695,7 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
       if (uip == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, SIZEOF_USING_INDEX (n ? n : 1));
-	  goto cleanup;
+	  return;
 	}
 
       QO_UI_N (uip) = n;
@@ -4927,21 +5716,6 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	      break;		/* USING INDEX NONE case */
 	    }
 
-	  /* check if index is in ignore list (pointer comparison) */
-	  is_ignored = false;
-	  for (j = 0; j < idx_ignore_list_size; j++)
-	    {
-	      if (indexp == idx_ignore_list[j])
-		{
-		  is_ignored = true;
-		  break;
-		}
-	    }
-	  if (is_ignored)
-	    {
-	      continue;
-	    }
-
 	  /* attach index if necessary */
 	  if (indexp->info.name.original == NULL && indexp->info.name.resolved[0] == '*')
 	    {
@@ -4952,17 +5726,9 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	  if (indexp->info.name.original && !intl_identifier_casecmp (QO_NODE_NAME (nodep), indexp->info.name.resolved))
 	    {
 	      QO_UI_INDEX (uip, n) = indexp->info.name.original;
-	      QO_UI_KEYLIMIT (uip, n) = indexp->info.name.indx_key_limit;
 	      QO_UI_FORCE (uip, n++) = (int) (UINT64) (indexp->etc);
 	    }
 	}
-    }
-
-cleanup:
-  /* free memory of index ignore list */
-  if (idx_ignore_list != NULL)
-    {
-      free (idx_ignore_list);
     }
 }
 
@@ -5012,7 +5778,6 @@ qo_alloc_index (QO_ENV * env, int n)
       entryp->groupby_skip = false;
       entryp->use_descending = false;
       entryp->statistics_attribute_name = NULL;
-      entryp->key_limit = NULL;
       entryp->constraints = NULL;
       entryp->ils_prefix_len = 0;
       entryp->rangelist_term_idx = -1;
@@ -6226,6 +6991,8 @@ qo_env_new (PARSER_CONTEXT * parser, PT_NODE * query)
   bitset_init (&(env->fake_terms), env);
   bitset_init (&QO_ENV_SORT_LIMIT_NODES (env), env);
   db_make_null (&QO_ENV_LIMIT_VALUE (env));
+  env->limit_guessed = false;
+  env->limit_guess_priced = false;
 
   assert (query->node_type == PT_SELECT);
   if (PT_SELECT_INFO_IS_FLAGED (query, PT_SELECT_INFO_COLS_SCHEMA)
@@ -6243,6 +7010,7 @@ qo_env_new (PARSER_CONTEXT * parser, PT_NODE * query)
   env->sel_hist_fallback = false;
   env->fk_join_info = NULL;
   env->n_fk_join_info = 0;
+  env->detached_links = NULL;
 
   return env;
 }
@@ -6282,8 +7050,57 @@ qo_malloc (QO_ENV * env, unsigned size, const char *file, int line)
 void
 qo_abort (QO_ENV * env, const char *file, int line)
 {
+  QO_DETACHED_LINK *link;
+
   er_set (ER_WARNING_SEVERITY, file, line, ER_FAILED_ASSERTION, 1, "false");
+
+  /* the statement runs without a plan from here: give it back the tree as it was. The frames that
+   * cut these links are not unwound yet, and will never run their own restore */
+  for (link = env->detached_links; link != NULL; link = link->prev)
+    {
+      *link->slot = link->saved;
+    }
+  env->detached_links = NULL;
+
   longjmp (env->catch_, 2);
+}
+
+/*
+ * qo_detach_link () - cut a parse tree link for the moment
+ *   return:
+ *   env(in):
+ *   link(out): the record of the cut, in the frame of the caller
+ *   slot(in/out): the link
+ *
+ * Note: the optimizer cuts the next link of a conjunct to look at that conjunct alone, and a failed
+ *	 assertion beneath (QO_ASSERT, QO_ABORT) jumps out past the statement that would put the link
+ *	 back. The statement then ran without a plan and without the conjuncts after the cut. A link
+ *	 cut where qo_abort() may be reached before it is put back is to be cut here.
+ */
+void
+qo_detach_link (QO_ENV * env, QO_DETACHED_LINK * link, PT_NODE ** slot)
+{
+  link->slot = slot;
+  link->saved = *slot;
+  link->prev = env->detached_links;
+  env->detached_links = link;
+
+  *slot = NULL;
+}
+
+/*
+ * qo_reattach_link () - put back the link qo_detach_link () cut last
+ *   return:
+ *   env(in):
+ *   link(in):
+ */
+void
+qo_reattach_link (QO_ENV * env, QO_DETACHED_LINK * link)
+{
+  assert (env->detached_links == link);
+
+  *link->slot = link->saved;
+  env->detached_links = link->prev;
 }
 
 /*
@@ -6729,11 +7546,11 @@ qo_add_null_supplier_dep_set (QO_ENV * env)
  * --+-----+---------------------+----------+---------------+------------------
  * NO|Major|Minor                |nidx_self |dep_set        | Classify
  * --+-----+---------------------+----------+---------------+------------------
+ * N1|ON   |TC_sarg/other        |-         |pad ref        |TC_dj
  * O1|ON   |TC_sarg(on_conn)     |!Right    |!Outer(ex R_on)|TC_sarg(ow TC_dj)
  * O2|ON   |TC_join              |term_tail=|=on_node       |TC_join(ow O3)
  * O3|ON   |TC_other(n>0,on_conn)|-         |!Outer(ex R_on)|TC_dj
  * O4|ON   |TC_other(n==0)       |-         |-              |TC_dj
- * I1|ON   |TC_sarg/other(inner) |-         |pad ref        |TC_dj
  * W1|WHERE|TC_sarg              |!Left     |!Right         |TC_sarg(ow TC_aj)
  * W2|WHERE|TC_join              |!Outer    |!Right,!pad ref|TC_join(ow TC_aj)
  * W3|WHERE|TC_other(n>0)        |!Outer    |!Right,!pad ref|TC_other(ow TC_aj)
@@ -6788,25 +7605,22 @@ qo_classify_outerjoin_terms (QO_ENV * env)
 	  /* is explicit join ON cond */
 	  QO_ASSERT (env, QO_TERM_LOCATION (term) == QO_NODE_LOCATION (on_node));
 
-	  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_INNER || QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_SEMI)
+	  /* an ON term that reads a node a preceding outer join fills with NULL is not a scan filter of that node
+	   * nor an edge of that outer join: evaluate it when on_node joins, after the padding */
+	  if (QO_TERM_CLASS (term) == QO_TC_SARG || QO_TERM_CLASS (term) == QO_TC_OTHER)
 	    {
-	      /* an inner or semi join ON term that reads a node a preceding outer join fills with NULL is not a scan
-	       * filter of that node nor an edge of that outer join: evaluate it when on_node joins, after the padding */
-	      if (QO_TERM_CLASS (term) == QO_TC_SARG || QO_TERM_CLASS (term) == QO_TC_OTHER)
+	      BITSET_CLEAR (suppliers);
+	      qo_get_null_suppliers_of_nodes (env, on_node, &(QO_TERM_NODES (term)), &suppliers);
+	      if (!bitset_is_empty (&suppliers))
 		{
-		  BITSET_CLEAR (suppliers);
-		  qo_get_null_suppliers_of_nodes (env, on_node, &(QO_TERM_NODES (term)), &suppliers);
-		  if (!bitset_is_empty (&suppliers))
-		    {
-		      QO_TERM_CLASS (term) = QO_TC_DURING_JOIN;
-		    }
+		  QO_TERM_CLASS (term) = QO_TC_DURING_JOIN;
+		  continue;
 		}
-	      continue;
 	    }
 
-	  if (QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+	  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_INNER || QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
 	    {
-	      /* anti: structurally inner, qo_classify_antijoin_terms () classifies its ON terms */
+	      /* inner / semi / anti: structurally inner, no outer-join classification */
 	      continue;
 	    }
 
@@ -7037,7 +7851,8 @@ qo_classify_outerjoin_terms (QO_ENV * env)
  *   return:
  *   env(in):
  *
- * Note: qo_classify_outerjoin_terms () skips the ON-clause terms of semi/anti joins.
+ * Note: qo_classify_outerjoin_terms () only turns the ON-clause terms of semi/anti joins that read a NULL-padded
+ *   node into during-join terms, and leaves the rest of them to this function.
  *   An anti join emits an outer row only when no inner row satisfies its whole ON clause,
  *   so an ON-clause term that does not read the anti node must not become a sarg of an outer node.
  *
@@ -8604,9 +9419,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      index_entryp->col_num = col_num;
 	      index_entryp->key_type = NULL;
 	      index_entryp->constraints = consp;
-
-	      /* set key limits */
-	      index_entryp->key_limit = (j == -1) ? NULL : QO_UI_KEYLIMIT (uip, j);
 
 	      /* assign seg_idx[] and seg_terms[] */
 	      for (j = 0; j < index_entryp->nsegs; j++)
@@ -10670,7 +11482,8 @@ qo_term_clear (QO_ENV * env, int idx)
 static void
 qo_discover_sort_limit_nodes (QO_ENV * env)
 {
-  PT_NODE *query, *orderby, *sort_col, *select_list, *col, *save_next;
+  PT_NODE *query, *orderby, *sort_col, *select_list, *col;
+  QO_DETACHED_LINK col_link;
   int i, pos_spec, limit_max_count;
   QO_NODE *node;
   BITSET order_nodes, dep_nodes, expr_segs, tmp_bitset;
@@ -10768,12 +11581,11 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
 	  goto abandon_stop_limit;
 	}
 
-      save_next = col->next;
-      col->next = NULL;
+      qo_detach_link (env, &col_link, &col->next);
       if (pt_has_analytic (QO_ENV_PARSER (env), col) || pt_has_aggregate (QO_ENV_PARSER (env), col))
 	{
 	  /* abandon search because these expressions cannot be evaluated during SORT_LIMIT evaluation */
-	  col->next = save_next;
+	  qo_reattach_link (env, &col_link);
 	  goto abandon_stop_limit;
 	}
 
@@ -10788,7 +11600,7 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
       bitset_delset (&expr_segs);
       bitset_delset (&tmp_bitset);
 
-      col->next = save_next;
+      qo_reattach_link (env, &col_link);
     }
 
   for (i = bitset_iterate (&order_nodes, &bi); i != -1; i = bitset_next_member (&bi))

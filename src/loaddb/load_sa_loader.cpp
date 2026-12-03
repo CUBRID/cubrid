@@ -5195,7 +5195,6 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
       int len = 0, sub_len = 0;
 
       len = STATIC_CAST (int, strlen (class_name));
-      sub_len = len;
 
       dot = strchr (class_name, '.');
       if (dot)
@@ -5219,11 +5218,10 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
 	      ldr_abort ();
 	      goto error_exit;
 	    }
-
-	  /* class name of user specified name */
-	  sub_len = STATIC_CAST (int, strlen (dot + 1));
 	}
 
+      /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
+      sub_len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
       if (sub_len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
 	{
 	  display_error_line (0);
