@@ -32764,6 +32764,7 @@ heap_mvcc_log_redistribute (THREAD_ENTRY * thread_p, RECDES * p_recdes, LOG_DATA
   int n_redo_crumbs = 0, data_copy_offset = 0;
   LOG_CRUMB redo_crumbs[HEAP_LOG_MVCC_REDISTRIBUTE_MAX_REDO_CRUMBS];
   MVCCID delid;
+  char packed_delid[OR_MVCCID_SIZE];
   MVCC_REC_HEADER mvcc_rec_header;
   HEAP_PAGE_VACUUM_STATUS vacuum_status;
 
@@ -32794,8 +32795,11 @@ heap_mvcc_log_redistribute (THREAD_ENTRY * thread_p, RECDES * p_recdes, LOG_DATA
       redo_crumbs[n_redo_crumbs].length = OR_INT_SIZE;
       redo_crumbs[n_redo_crumbs++].data = p_recdes->data;
 
+      /* Add the delete MVCCID in disk byte order; heap_rv_mvcc_redo_redistribute reads it with OR_GET_MVCCID. */
+      delid = MVCC_GET_DELID (&mvcc_rec_header);
+      OR_PUT_MVCCID (packed_delid, &delid);
       redo_crumbs[n_redo_crumbs].length = OR_MVCCID_SIZE;
-      redo_crumbs[n_redo_crumbs++].data = &delid;
+      redo_crumbs[n_redo_crumbs++].data = packed_delid;
 
       /* Set data copy offset after the record header */
       data_copy_offset = OR_HEADER_SIZE (p_recdes->data);
@@ -32826,9 +32830,12 @@ heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   RECDES recdes;
   int sp_success;
   MVCCID delid;
-  MVCC_REC_HEADER mvcc_rec_header;
+  /* The log does not carry the CHN; leave it as NULL_CHN instead of stack garbage. */
+  MVCC_REC_HEADER mvcc_rec_header = MVCC_REC_HEADER_INITIALIZER;
   INT16 record_type;
   bool vacuum_status_change = false;
+  /* recdes may point into this buffer until spage_insert_for_recovery, so it must live in the function scope. */
+  char data_buffer[IO_DEFAULT_PAGE_SIZE + OR_MVCC_MAX_HEADER_SIZE + MAX_ALIGNMENT];
 
   assert (rcv->pgptr != NULL);
 
@@ -32849,7 +32856,6 @@ heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
   else
     {
-      char data_buffer[IO_DEFAULT_PAGE_SIZE + OR_MVCC_MAX_HEADER_SIZE + MAX_ALIGNMENT];
       int repid_and_flags, offset, record_flags, offset_size;
 
       offset = sizeof (record_type);
@@ -32861,6 +32867,8 @@ heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       offset += OR_MVCCID_SIZE;
 
       record_flags = (char) ((repid_and_flags >> OR_RECORD_FLAG_SHIFT_BITS) & OR_RECORD_FLAG_MASK);
+
+      assert (record_flags & OR_MVCC_FLAG_VALID_DELID);
 
       if ((repid_and_flags & OR_OFFSET_SIZE_FLAG) == OR_OFFSET_SIZE_1BYTE)
 	{
