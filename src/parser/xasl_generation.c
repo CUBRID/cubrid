@@ -405,6 +405,11 @@ static int pt_Num_subinsert_class_oids = 0;
 static OID *pt_Click_counter_class_oids = NULL;
 static int pt_Num_click_counter_class_oids = 0;
 
+/* CBRD-27351: the statement parser_generate_xasl () generates and the collection of the share groups whose producers
+ * it made, which a nested call keeps for the call it is in */
+static PT_NODE *pt_Share_statement = NULL;
+static PT_SHARE_COLLECTION *pt_Share_collection = NULL;
+
 static const int OID_LIST_GROWTH = 10;
 
 
@@ -417,8 +422,8 @@ static int pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int n
 			   KEY_INFO * key_infop);
 static int pt_to_rangelist_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool multi_col,
 				KEY_INFO * key_infop, int rangelist_idx, int *multi_col_pos);
-static int pt_to_key_limit (PARSER_CONTEXT * parser, PT_NODE * key_limit, QO_LIMIT_INFO * limit_infop,
-			    KEY_INFO * key_infop, bool key_limit_reset);
+static int pt_to_key_limit (PARSER_CONTEXT * parser, QO_LIMIT_INFO * limit_infop, KEY_INFO * key_infop,
+			    bool key_limit_reset);
 static int pt_instnum_to_key_limit (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xasl);
 static int pt_ordbynum_to_key_limit_multiple_ranges (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xasl);
 static const TP_DOMAIN *pt_key_element_domain (const REGU_VARIABLE * regu);
@@ -7489,12 +7494,76 @@ pt_reader_domain (TP_DOMAIN * parse_tree, TP_DOMAIN * producer)
   return collated != NULL ? collated : parse_tree;
 }
 
+/*
+ * pt_share_producer_pos () - CBRD-27351: the column of the list a member of a share group reads, its producer's
+ *   result, that holds column pos of the member: found by its name, the producer computing the columns of all the
+ *   members in its own order (mq_share_make_producer ()); pos for another spec
+ */
+static int
+pt_share_producer_pos (PARSER_CONTEXT * parser, const PT_NODE * spec, int pos)
+{
+  const PT_NODE *attr, *col;
+  int i;
+
+  if (spec == NULL || spec->node_type != PT_SPEC || spec->info.spec.share_group == NULL
+      || spec->info.spec.share_group->producer == NULL || pos < 0)
+    {
+      return pos;
+    }
+  for (attr = spec->info.spec.as_attr_list, i = 0; attr != NULL && i < pos; attr = attr->next, i++)
+    {
+      ;
+    }
+  if (attr != NULL && attr->node_type != PT_NAME)
+    {
+      /* the constant of a member that reads no column of the view, as COUNT (*): it reads the rows of any column */
+      return 0;
+    }
+  if (attr != NULL)
+    {
+      for (col = spec->info.spec.share_group->producer_cols, i = 0; col != NULL; col = col->next, i++)
+	{
+	  if (col->node_type == PT_NAME
+	      && pt_str_compare (col->info.name.original, attr->info.name.original, CASE_INSENSITIVE) == 0)
+	    {
+	      return i;
+	    }
+	}
+    }
+  /* the producer computes every column a member reads */
+  assert (false);
+  PT_INTERNAL_ERROR (parser, "share group column");
+  return pos;
+}
+
+/*
+ * pt_share_producer_positions () - CBRD-27351: the positions a member of a share group reads become the columns of
+ *   its producer's result that hold them (pt_share_producer_pos ()), in their order there, in which a list scan
+ *   fetches them (fetch_peek_dbval_pos ()); the value list slots they fill stay the member's own
+ */
+static void
+pt_share_producer_positions (PARSER_CONTEXT * parser, const PT_NODE * spec, REGU_VARIABLE_LIST * positions)
+{
+  if (spec == NULL || spec->info.spec.share_group == NULL || spec->info.spec.share_group->producer == NULL)
+    {
+      return;
+    }
+  for (REGU_VARIABLE_LIST position = *positions; position != NULL; position = position->next)
+    {
+      assert (position->value.type == TYPE_POSITION);
+      position->value.value.pos_descr.pos_no =
+	pt_share_producer_pos (parser, spec, position->value.value.pos_descr.pos_no);
+    }
+  pt_sort_pos_regu_list_by_pos_no (positions);
+}
+
 /* CBRD-27583: the domain of a regu reading column pos of the list a derived table's or a CTE's spec reads */
 static TP_DOMAIN *
 pt_list_reader_domain (PARSER_CONTEXT * parser, const PT_NODE * spec, int pos, const PT_NODE * attr)
 {
   return pt_reader_domain (pt_xasl_node_to_domain (parser, attr),
-			   domain_list_column_of (pt_spec_list_producer (spec), pos));
+			   domain_list_column_of (pt_spec_list_producer (spec),
+						  pt_share_producer_pos (parser, spec, pos)));
 }
 
 /* CBRD-27583: the slot of values that holds value, NULL for none */
@@ -9220,7 +9289,7 @@ pt_make_regu_arith_over_copies (const REGU_VARIABLE * arg1, const REGU_VARIABLE 
 
 /*
  * pt_make_key_limit_arith () - build a key limit node (rownum < N is N - 1, a range is upper - lower,
- *                              a merge with a user KEYLIMIT is LEAST/GREATEST) and mark it as such,
+ *                              a merge of two key limits is LEAST/GREATEST) and mark it as such,
  *                              so key_limit_eval () can tell it from arithmetic written by the user
  *   return: a regu variable or NULL on error
  *   arg1(in), arg2(in): operands
@@ -12103,7 +12172,8 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 	      else if (node->info.expr.op == PT_ESTIMATED_TABLE_ROWS
 		       || node->info.expr.op == PT_ESTIMATED_AVG_ROW_LENGTH
 		       || node->info.expr.op == PT_ESTIMATED_DATA_LENGTH
-		       || node->info.expr.op == PT_ESTIMATED_DATA_FREE)
+		       || node->info.expr.op == PT_ESTIMATED_DATA_FREE
+		       || node->info.expr.op == PT_SENSITIVITY_LABEL_GRADE_LEVEL)
 		{
 		  r1 = NULL;
 		  r2 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
@@ -13381,6 +13451,15 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 
 		case PT_ESTIMATED_DATA_FREE:
 		  regu = pt_make_regu_arith (r1, r2, NULL, T_ESTIMATED_DATA_FREE, domain);
+		  if (parser->parent_proc_xasl != NULL)
+		    {
+		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
+		    }
+		  /* else: no scan context (e.g., INSERT VALUES), flag not needed */
+		  break;
+
+		case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+		  regu = pt_make_regu_arith (r1, r2, NULL, T_SENSITIVITY_LABEL_GRADE_LEVEL, domain);
 		  if (parser->parent_proc_xasl != NULL)
 		    {
 		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
@@ -15499,51 +15578,15 @@ error:
  * pt_to_key_limit () - Create index key limit regu variables
  *   return:
  *   parser(in):
- *   key_limit(in):
+ *   limit_infop(in):
  *   key_infop(in):
  *   key_limit_reset(in);
  */
 static int
-pt_to_key_limit (PARSER_CONTEXT * parser, PT_NODE * key_limit, QO_LIMIT_INFO * limit_infop, KEY_INFO * key_infop,
-		 bool key_limit_reset)
+pt_to_key_limit (PARSER_CONTEXT * parser, QO_LIMIT_INFO * limit_infop, KEY_INFO * key_infop, bool key_limit_reset)
 {
   REGU_VARIABLE *regu_var_u = NULL, *regu_var_l = NULL;
-  PT_NODE *limit_u, *limit_l;
   TP_DOMAIN *dom_bigint = tp_domain_resolve_default (DB_TYPE_BIGINT);
-
-  /* at least one of them should be NULL, although they both can */
-  assert (key_limit == NULL || limit_infop == NULL);
-
-  limit_u = key_limit;
-  if (limit_u != NULL)
-    {
-      /* user explicitly specifies keylimit */
-      key_infop->is_user_given_keylimit = true;
-
-      if (limit_u->type_enum == PT_TYPE_MAYBE)
-	{
-	  limit_u->expected_domain = dom_bigint;
-	}
-      regu_var_u = pt_to_regu_variable (parser, limit_u, UNBOX_AS_VALUE);
-      if (regu_var_u == NULL)
-	{
-	  goto error;
-	}
-
-      limit_l = limit_u->next;
-      if (limit_l != NULL)
-	{
-	  if (limit_l->type_enum == PT_TYPE_MAYBE)
-	    {
-	      limit_l->expected_domain = dom_bigint;
-	    }
-	  regu_var_l = pt_to_regu_variable (parser, limit_l, UNBOX_AS_VALUE);
-	  if (regu_var_l == NULL)
-	    {
-	      goto error;
-	    }
-	}
-    }
 
   if (limit_infop != NULL)
     {
@@ -15710,7 +15753,7 @@ pt_instnum_to_key_limit (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xa
 		  continue;
 		}
 
-	      ret = pt_to_key_limit (parser, NULL, limit_infop, &(spec_list->indexptr->key_info), false);
+	      ret = pt_to_key_limit (parser, limit_infop, &(spec_list->indexptr->key_info), false);
 	      if (ret != NO_ERROR)
 		{
 		  goto exit_on_error;
@@ -16586,7 +16629,6 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       assert (QO_ENTRY_MULTI_COL (index_entryp) == QO_ENTRY_MULTI_COL (head_idxp));
 
       assert (index_entryp->ils_prefix_len == head_idxp->ils_prefix_len);
-      assert (index_entryp->key_limit == head_idxp->key_limit);
 
       assert ((index_entryp->constraints->filter_predicate == NULL && head_idxp->constraints->filter_predicate == NULL)
 	      || (index_entryp->constraints->filter_predicate != NULL
@@ -16789,13 +16831,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       return NULL;
     }
 
-  /* key limits */
   key_infop = &indx_infop->key_info;
-  if (pt_to_key_limit (parser, index_entryp->key_limit, NULL, key_infop, false) != NO_ERROR)
-    {
-      PT_INTERNAL_ERROR (parser, "index plan generation - invalid key limit");
-      return NULL;
-    }
 
   if (nterms == 0)
     {
@@ -17765,6 +17801,9 @@ pt_to_subquery_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE
    * which describes a type and index into a list file. */
   regu_attributes_pred = pt_to_position_regu_variable_list (parser, pred_attrs, tbl_info->value_list, pred_offsets);
   regu_attributes_rest = pt_to_position_regu_variable_list (parser, rest_attrs, tbl_info->value_list, rest_offsets);
+  /* CBRD-27351: a member of a share group reads its producer's result, which holds the columns in its own order */
+  pt_share_producer_positions (parser, spec, &regu_attributes_pred);
+  pt_share_producer_positions (parser, spec, &regu_attributes_rest);
   pt_set_list_position_domains (regu_attributes_pred, tbl_info->value_list, subquery_proc, NULL);
   pt_set_list_position_domains (regu_attributes_rest, tbl_info->value_list, subquery_proc, NULL);
 
@@ -17802,6 +17841,10 @@ pt_to_subquery_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE
 
   if (access && subquery_proc && (regu_attributes_pred || regu_attributes_rest || !spec->info.spec.as_attr_list))
     {
+      if (spec->info.spec.share_group != NULL && spec->info.spec.share_group->producer != NULL)
+	{
+	  ACCESS_SPEC_SET_FLAG (access, ACCESS_SPEC_FLAG_SHARED_VIEW_READER);
+	}
       if (PT_IS_SPEC_FLAG_SET (spec, PT_SPEC_FLAG_NO_PARALLEL_SCAN))
 	{
 	  ACCESS_SPEC_SET_FLAG (access, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
@@ -18441,6 +18484,19 @@ pt_set_dptr (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl, UINTPTR 
  *   select_node(in):
  *   xasl(in):
  */
+static XASL_NODE *
+pt_find_shared_view_cte (XASL_NODE * list, const XASL_NODE * shared)
+{
+  for (; list != NULL; list = list->next)
+    {
+      if (list->type == CTE_PROC && list->proc.cte.non_recursive_part == shared)
+	{
+	  return list;
+	}
+    }
+  return NULL;
+}
+
 static void
 pt_set_aptr (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl)
 {
@@ -18448,6 +18504,38 @@ pt_set_aptr (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NODE * xasl)
     {
       xasl->aptr_list =
 	pt_remove_xasl (pt_append_xasl (xasl->aptr_list, pt_to_uncorr_subquery_list (parser, select_node)), xasl);
+
+      /* CBRD-27351: the result of a share group runs as a CTE of the statement, before anything that reads it */
+      XASL_NODE **insert_at = &xasl->aptr_list;
+      for (PT_SHARE_GROUP * group =
+	   (select_node == pt_Share_statement && pt_Share_collection != NULL) ? pt_Share_collection->groups : NULL;
+	   group != NULL; group = group->next_collected)
+	{
+	  XASL_NODE *shared = group->producer != NULL ? (XASL_NODE *) group->producer->info.query.xasl : NULL;
+	  XASL_NODE *cte;
+
+	  if (shared == NULL || pt_find_shared_view_cte (xasl->aptr_list, shared) != NULL)
+	    {
+	      /* no producer, as for a member left alone in a copy of the statement (pt_make_share_producers ()), or a
+	       * second call for the block, as of an analytic function */
+	      continue;
+	    }
+	  assert (shared->next == NULL);
+	  cte = regu_xasl_node_alloc (CTE_PROC);
+	  if (cte == NULL)
+	    {
+	      PT_ERRORm (parser, select_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return;
+	    }
+	  cte->proc.cte.non_recursive_part = shared;
+	  cte->proc.cte.recursive_part = NULL;
+	  cte->projected_size = shared->projected_size;
+	  cte->cardinality = shared->cardinality;
+	  XASL_SET_FLAG (cte, XASL_ZERO_CORR_LEVEL);
+	  cte->next = *insert_at;
+	  *insert_at = cte;
+	  insert_at = &cte->next;
+	}
     }
 }
 
@@ -18683,6 +18771,12 @@ pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
     case PT_INTERSECTION:
       info->level--;
       xasl = (XASL_NODE *) node->info.query.xasl;
+
+      if (node->info.query.flag.shared_view_body)
+	{
+	  /* CBRD-27351: the statement runs the result of a share group first (pt_set_aptr ()) */
+	  break;
+	}
 
       /* subquery or cached subquery */
       if (xasl && pt_is_subquery (node))
@@ -27227,7 +27321,7 @@ static bool
 pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * aptr_statement,
 				 bool has_partitioned, bool has_lob)
 {
-  PT_NODE *spec, *select_spec, *where, *limit, *using_index, *assignments = NULL;
+  PT_NODE *spec, *select_spec, *where, *limit, *assignments = NULL;
   bool row_local = true;
 
   if (statement->node_type == PT_DELETE)
@@ -27235,7 +27329,6 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
       spec = statement->info.delete_.spec;
       where = statement->info.delete_.search_cond;
       limit = statement->info.delete_.limit;
-      using_index = statement->info.delete_.using_index;
 
       /* qexec_execute_delete () schedules the removal of a row's LOB files before the force phase re-checks it */
       if (has_lob)
@@ -27249,7 +27342,6 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
       spec = statement->info.update.spec;
       where = statement->info.update.search_cond;
       limit = statement->info.update.limit;
-      using_index = statement->info.update.using_index;
       assignments = statement->info.update.assignment;
 
       if (statement->info.update.order_by != NULL || statement->info.update.check_where != NULL
@@ -27277,14 +27369,6 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
   if (limit != NULL || aptr_statement->info.query.q.select.group_by != NULL)
     {
       return false;
-    }
-  for (; using_index != NULL; using_index = using_index->next)
-    {
-      /* USING INDEX ... KEYLIMIT counts rows as LIMIT does */
-      if (using_index->node_type == PT_NAME && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return false;
-	}
     }
 
   (void) parser_walk_tree (parser, where, pt_reev_check_row_local, &row_local, NULL, NULL);
@@ -29609,6 +29693,239 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 }
 
 /*
+ * pt_share_reserve () - CBRD-27351: room for member n in an array of the members of a share group, allocated once as
+ *   long as the members the group was made with, which no tree exceeds, and kept for the next collection
+ *   return: false on no memory
+ */
+static bool
+pt_share_reserve (PARSER_CONTEXT * parser, void **array, int *max, int n, int elem_size, int n_members)
+{
+  void *grown;
+  int new_max;
+
+  if (n < *max)
+    {
+      return true;
+    }
+  /* the first member of the first collection; a tree holding more members than the group was made with grows it */
+  assert (*max == 0);
+
+  new_max = (*max == 0) ? MAX (n_members, 2) : *max * 2;
+  grown = parser_alloc (parser, new_max * elem_size);
+  if (grown == NULL)
+    {
+      return false;
+    }
+  if (n > 0)
+    {
+      memcpy (grown, *array, n * elem_size);
+    }
+  *array = grown;
+  *max = new_max;
+  return true;
+}
+
+/*
+ * pt_share_collect_pre () - CBRD-27351: add a member of a share group to the collection. Its group joins the collection
+ *   when no collection holds it, before anything is allocated for it, so that releasing the collection finds it; a
+ *   group another collection holds, as the one of the call a nested XASL generation is made in, is left to it
+ */
+static PT_NODE *
+pt_share_collect_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_SHARE_COLLECTION *collection = (PT_SHARE_COLLECTION *) arg;
+  PT_SHARE_GROUP *group;
+  bool reserved;
+
+  *continue_walk = PT_CONTINUE_WALK;
+  if (node->node_type != PT_SPEC)
+    {
+      return node;
+    }
+  if (collection->mode == PT_SHARE_COLLECT_POSITIONS)
+    {
+      collection->n_specs_visited++;
+    }
+  group = node->info.spec.share_group;
+  if (group == NULL)
+    {
+      return node;
+    }
+  /* a member keeps its derived table, which the group's producer stands for */
+  assert (node->info.spec.derived_table != NULL && node->info.spec.derived_table->info.query.flag.shared_view_body);
+
+  if (group->collection == NULL)
+    {
+      group->collection = collection;
+      group->next_collected = NULL;
+      group->n_collected = 0;
+      *collection->tail = group;
+      collection->tail = &group->next_collected;
+    }
+  else if (group->collection != collection)
+    {
+      /* only a nested XASL generation meets a group another collection holds, never a cache key */
+      assert (collection->mode == PT_SHARE_COLLECT_SPECS);
+      return node;
+    }
+
+  if (collection->mode == PT_SHARE_COLLECT_SPECS)
+    {
+      reserved = pt_share_reserve (parser, (void **) &group->member_specs, &group->max_member_specs,
+				   group->n_collected, (int) sizeof (PT_NODE *), group->n_members);
+      if (reserved)
+	{
+	  group->member_specs[group->n_collected++] = node;
+	}
+    }
+  else
+    {
+      reserved = pt_share_reserve (parser, (void **) &group->member_positions, &group->max_member_positions,
+				   group->n_collected, (int) sizeof (int), group->n_members);
+      if (reserved)
+	{
+	  group->member_positions[group->n_collected++] = collection->n_specs_visited;
+	}
+    }
+  if (!reserved)
+    {
+      collection->failed = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_share_collect_groups () - CBRD-27351: collect the share groups of statement, in the order of their first members
+ *   in it, and of each member what mode asks; released by pt_share_release_groups (), also when collection->failed
+ *   parser(in):
+ *   statement(in):
+ *   mode(in):
+ *   collection(out): the collection, which the groups hold until it is released
+ */
+void
+pt_share_collect_groups (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_COLLECT_MODE mode,
+			 PT_SHARE_COLLECTION * collection)
+{
+  PT_NODE *next;
+
+  collection->mode = mode;
+  collection->groups = NULL;
+  collection->tail = &collection->groups;
+  collection->n_specs_visited = 0;
+  collection->failed = false;
+  if (statement == NULL || !PT_IS_QUERY (statement) || !statement->info.query.flag.has_share_groups)
+    {
+      return;
+    }
+
+  next = statement->next;
+  statement->next = NULL;
+  (void) parser_walk_tree (parser, statement, pt_share_collect_pre, collection, NULL, NULL);
+  statement->next = next;
+}
+
+/*
+ * pt_share_release_groups () - CBRD-27351: let the groups of the collection go, keeping their arrays for the next one
+ */
+void
+pt_share_release_groups (PT_SHARE_COLLECTION * collection)
+{
+  PT_SHARE_GROUP *group, *next;
+
+  for (group = collection->groups; group != NULL; group = next)
+    {
+      next = group->next_collected;
+      assert (group->collection == collection);
+      group->collection = NULL;
+      group->next_collected = NULL;
+      group->n_collected = 0;
+    }
+  collection->groups = NULL;
+  collection->tail = &collection->groups;
+}
+
+/*
+ * pt_make_share_producers () - CBRD-27351: make the producer of each share group of statement, and its XASL, before
+ *   anything that reads it is generated: from the members in the tree being generated, which may have lost some of
+ *   the members the groups were made with, as a copy of the statement executed with its host variables bound whose
+ *   set operation folded (db_execute_and_keep_statement_local ()); a member left alone is no member any more, and
+ *   reads its own derived table as on develop
+ *   parser(in):
+ *   statement(in): the query whose XASL is generated
+ *   collection(out): the groups, released after the generation even if it fails (pt_free_share_producers ())
+ */
+static void
+pt_make_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_COLLECTION * collection)
+{
+  pt_share_collect_groups (parser, statement, PT_SHARE_COLLECT_SPECS, collection);
+  if (collection->failed)
+    {
+      PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return;
+    }
+
+  for (PT_SHARE_GROUP * group = collection->groups; group != NULL && !pt_has_error (parser);
+       group = group->next_collected)
+    {
+      PT_NODE *producer, *attrs;
+
+      /* no producer is left from another generation (pt_free_share_producers ()) */
+      assert (group->producer == NULL && group->producer_cols == NULL);
+
+      if (group->n_collected < 2)
+	{
+	  for (int i = 0; i < group->n_collected; i++)
+	    {
+	      group->member_specs[i]->info.spec.share_group = NULL;
+	      group->member_specs[i]->info.spec.derived_table->info.query.flag.shared_view_body = 0;
+	    }
+	  continue;
+	}
+
+      producer = mq_share_make_producer (parser, group->member_specs, group->n_collected, &attrs);
+      if (producer == NULL)
+	{
+	  assert (pt_has_error (parser));
+	  return;
+	}
+      group->producer = producer;
+      group->producer_cols = attrs;
+      group->producer =
+	parser_walk_tree (parser, producer, parser_generate_xasl_pre, producer, parser_generate_xasl_post,
+			  &xasl_Supp_info);
+      if (!pt_has_error (parser) && (group->producer == NULL || group->producer->info.query.xasl == NULL))
+	{
+	  PT_INTERNAL_ERROR (parser, "share group producer");
+	}
+    }
+}
+
+/*
+ * pt_free_share_producers () - CBRD-27351: free the producers pt_make_share_producers () made once the XASL of its
+ *   statement is generated, and release the collection: the XASL keeps copies of the values it reads from them, as
+ *   from a statement it is generated from and that is freed before the XASL is packed (pt_to_update_xasl ())
+ */
+static void
+pt_free_share_producers (PARSER_CONTEXT * parser, PT_SHARE_COLLECTION * collection)
+{
+  for (PT_SHARE_GROUP * group = collection->groups; group != NULL; group = group->next_collected)
+    {
+      if (group->producer != NULL)
+	{
+	  parser_free_tree (parser, group->producer);
+	  group->producer = NULL;
+	}
+      if (group->producer_cols != NULL)
+	{
+	  parser_free_tree (parser, group->producer_cols);
+	  group->producer_cols = NULL;
+	}
+    }
+  pt_share_release_groups (collection);
+}
+
+/*
  * pt_generate_ctes_and_derived_tables () - CBRD-27583: the XASL of the subqueries of a SELECT's FROM list, made
  *   before its select list, whose correlated subqueries read their columns' domains, after the CTEs
  *   of its WITH clause, which they may read; the walk then skips the WITH clause and their specs
@@ -29633,7 +29950,22 @@ pt_generate_ctes_and_derived_tables (PARSER_CONTEXT * parser, PT_NODE * query)
     }
   for (PT_NODE * spec = query->info.query.q.select.from; spec != NULL && !pt_has_error (parser); spec = spec->next)
     {
-      if (spec->info.spec.derived_table_type == PT_IS_SUBQUERY && spec->info.spec.derived_table != NULL)
+      if (spec->info.spec.derived_table_type == PT_IS_SUBQUERY && spec->info.spec.derived_table != NULL
+	  && spec->info.spec.share_group != NULL)
+	{
+	  /* CBRD-27351: a member of a share group reads the result of its group's producer, made first
+	   * (pt_make_share_producers ()); its own derived table is not generated */
+	  const PT_NODE *producer = spec->info.spec.share_group->producer;
+
+	  if (producer == NULL || producer->info.query.xasl == NULL)
+	    {
+	      assert (false);
+	      PT_INTERNAL_ERROR (parser, "share group producer");
+	      return;
+	    }
+	  spec->info.spec.derived_table->info.query.xasl = producer->info.query.xasl;
+	}
+      else if (spec->info.spec.derived_table_type == PT_IS_SUBQUERY && spec->info.spec.derived_table != NULL)
 	{
 	  spec->info.spec.derived_table =
 	    parser_walk_tree (parser, spec->info.spec.derived_table, parser_generate_xasl_pre, NULL,
@@ -30035,8 +30367,23 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	  /* a nested call keeps the readers of the statement it is called from */
 	  PT_CTE_NULL_READER *save_cte_null_readers = pt_Cte_null_readers;
 	  pt_Cte_null_readers = NULL;
-	  node =
-	    parser_walk_tree (parser, node, parser_generate_xasl_pre, node, parser_generate_xasl_post, &xasl_Supp_info);
+	  /* CBRD-27351: the producers of the share groups, made before anything that reads them; a nested call keeps
+	   * those of the statement it is called from */
+	  PT_NODE *save_share_statement = pt_Share_statement;
+	  PT_SHARE_COLLECTION *save_share_collection = pt_Share_collection;
+	  PT_SHARE_COLLECTION share_collection;
+	  pt_Share_statement = node;
+	  pt_Share_collection = &share_collection;
+	  pt_make_share_producers (parser, node, &share_collection);
+	  if (!pt_has_error (parser))
+	    {
+	      node =
+		parser_walk_tree (parser, node, parser_generate_xasl_pre, node, parser_generate_xasl_post,
+				  &xasl_Supp_info);
+	    }
+	  pt_free_share_producers (parser, &share_collection);
+	  pt_Share_statement = save_share_statement;
+	  pt_Share_collection = save_share_collection;
 	  pt_Cte_null_readers = save_cte_null_readers;
 
 	  /* close file handle for query plan if this function open it */
@@ -31905,7 +32252,7 @@ pt_ordbynum_to_key_limit_multiple_ranges (PARSER_CONTEXT * parser, QO_PLAN * pla
     }
 
   /* set an auto-resetting key limit for the iscan */
-  ret = pt_to_key_limit (parser, NULL, limit_infop, &scan->spec_list->indexptr->key_info, true);
+  ret = pt_to_key_limit (parser, limit_infop, &scan->spec_list->indexptr->key_info, true);
   db_private_free (NULL, limit_infop);
 
   if (ret != NO_ERROR)
@@ -36475,6 +36822,12 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
 	{
 	  return 0;
 	}
+      /* a partitioned class or a class hierarchy is scanned one class at a time, which does not keep the index order
+       * across the classes */
+      if (QO_NODE_IS_CLASS_HIERARCHY (qo_plan->plan_un.scan.node))
+	{
+	  return 0;
+	}
       if (QO_ENV_PT_TREE (env)->info.query.q.select.connect_by != NULL)
 	{
 	  return 0;
@@ -36489,7 +36842,9 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
       return pt_count_analytic_covered_sort_list (parser, qo_plan->plan_un.sort.subplan, eval, info);
 
     case QO_PLANTYPE_JOIN:
-      if (!QO_IS_NL_JOIN (qo_plan))
+      /* an inner that scans a class hierarchy class by class reads each class over the whole outer scan
+       * (qexec_next_scan_block_iterations ()) */
+      if (!QO_IS_NL_JOIN (qo_plan) || qo_nl_inner_scans_per_class (qo_plan->plan_un.join.inner))
 	{
 	  return 0;
 	}

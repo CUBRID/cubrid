@@ -2353,11 +2353,16 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	    }
 	  /* pruning to no partition leaves parts NULL: a cached clone must still prune again for its next values */
 	  p->pruned = false;
-	  partition_clear_spec_row_pruning (p);
 	  p->row_rewind_pending = false;
 
 	  /* free table-wide sampling pick once (all paths); idempotent */
 	}
+
+      /* The per-row pruning context is not a trace and goes whatever except_trace says: partition_prune_spec_for_row ()
+       * unpacked it in the private heap of the thread that ran the spec (pinfo->thread_p), and a parallel aptr worker
+       * clears its block with except_trace (qexec_clear_xasl_for_parallel_aptr ()). Left to the main thread, it would
+       * free into the worker's heap while the worker runs another session's job. */
+      partition_clear_spec_row_pruning (p);
 
       if (XASL_IS_FLAGED (xasl_p, XASL_DECACHE_CLONE))
 	{
@@ -4220,6 +4225,7 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
     }
   new_xasl_state->qp_xasl_line = xasl_state_p->qp_xasl_line;
   new_xasl_state->query_id = xasl_state_p->query_id;
+  new_xasl_state->xasl = xasl_state_p->xasl;
   new_xasl_state->vd.xasl_state = new_xasl_state;
   new_xasl_state->vd.dbval_cnt = xasl_state_p->vd.dbval_cnt;
   new_xasl_state->vd.drand = xasl_state_p->vd.drand;
@@ -12294,6 +12300,9 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 	else
 	  {
 	    list_id = ACCESS_SPEC_LIST_ID (curr_spec);
+	    assert (!ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_SHARED_VIEW_READER)
+		    || (ACCESS_SPEC_XASL_NODE (curr_spec) != NULL
+			&& ACCESS_SPEC_XASL_NODE (curr_spec)->status == XASL_SUCCESS));
 	  }
 
 #if SERVER_MODE && !WINDOWS
@@ -13270,6 +13279,15 @@ qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * inner)
   if (inner->curr_spec == NULL)
     {
       return S_SUCCESS;
+    }
+
+  if (inner->curr_spec->s_id.status == S_ENDED)
+    {
+      /* a parallel scan of the outer ended this inner's scan before its workers took over the join
+       * (parallel_scan::manager::next ()), and the block iterator rewinds it for the outer's next partition:
+       * start it again. A rewind would reopen its list scan under the ended status, which neither the next
+       * pass nor the query's clear closes again, and the list file would outlive the query (CBRD-28237). */
+      return (scan_start_scan (thread_p, &inner->curr_spec->s_id) != NO_ERROR) ? S_ERROR : S_SUCCESS;
     }
 
   return scan_reset_scan_block (thread_p, &inner->curr_spec->s_id);
@@ -17082,9 +17100,9 @@ qexec_batch_eligible (const XASL_NODE * xasl)
  *
  * A partitioned class is asked block by block too, each partition's scan getting its own filter plan
  * (qexec_batch_eligible ()).  A block the compiler marked XASL_NO_FIXED_SCAN -- an operator in it reads the catalog
- * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*), or a serial -- keeps its filter on the row
- * path: the iterator holds its page while a chunk's terms and constant steps run, which develop does not allow such a
- * block.
+ * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial --
+ * keeps its filter on the row path: the iterator holds its page while a chunk's terms and constant steps run, which
+ * develop does not allow such a block.
  */
 bool
 qexec_batch_filter_eligible (const XASL_NODE * xasl)
@@ -27669,6 +27687,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 
   /* initialize error line */
   xasl_state.qp_xasl_line = 0;
+  xasl_state.xasl = xasl;
 
   time_t sec;
   int millisec;
