@@ -111,6 +111,8 @@ static XASL_NODE *preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 
 static int is_normal_access_term (QO_TERM *);
 static int is_normal_if_term (QO_TERM *);
+static int is_covered_access_term (QO_TERM *);
+static int is_covered_if_term (QO_TERM *);
 static int is_after_join_term (QO_TERM *);
 static int is_totally_after_join_term (QO_TERM *);
 static int is_follow_if_term (QO_TERM *);
@@ -1102,8 +1104,6 @@ mark_access_as_outer_join (PARSER_CONTEXT * parser, XASL_NODE * xasl)
  * join bypasses that rewrite (the EXISTS node is gone before the rewriter reaches
  * it), and the join-level first-match gate (QPROC_SINGLE_INNER) does not stop the
  * btree: it only stops re-entry after the batch is read.  Restore the limit here.
- * A user KEYLIMIT already on the spec is merged with LEAST(); key_limit_reset is
- * left alone in that case so a multi-range user limit keeps its per-range reset.
  * The limit is re-evaluated by scan_init_index_key_limit on every scan block reset,
  * i.e. for every outer row, so a constant is enough.
  */
@@ -1112,7 +1112,8 @@ add_semi_anti_key_limit (PARSER_CONTEXT * parser, KEY_INFO * key_infop)
 {
   PT_NODE *node_one;
   REGU_VARIABLE *regu_one;
-  TP_DOMAIN *dom_bigint = tp_domain_resolve_default (DB_TYPE_BIGINT);
+
+  assert (key_infop->key_limit_u == NULL && key_infop->key_limit_l == NULL);
 
   node_one = pt_make_integer_value (parser, 1);
   if (node_one == NULL)
@@ -1127,24 +1128,8 @@ add_semi_anti_key_limit (PARSER_CONTEXT * parser, KEY_INFO * key_infop)
       return ER_FAILED;
     }
 
-  if (key_infop->key_limit_u != NULL)
-    {
-      /* replace the user limit only once the merged node exists: on failure the caller carries on
-         without our limit, and the user's KEYLIMIT must survive that */
-      REGU_VARIABLE *merged = pt_make_key_limit_arith (key_infop->key_limit_u, regu_one, T_LEAST, dom_bigint);
-
-      if (merged == NULL)
-	{
-	  return ER_FAILED;
-	}
-      merged->domain = dom_bigint;
-      key_infop->key_limit_u = merged;
-    }
-  else
-    {
-      key_infop->key_limit_u = regu_one;
-      key_infop->key_limit_reset = false;
-    }
+  key_infop->key_limit_u = regu_one;
+  key_infop->key_limit_reset = false;
 
   return NO_ERROR;
 }
@@ -1798,7 +1783,8 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	   * (where a < 2999 order by id limit 3 would read 3 keys and drop some of them) */
 	  if ((qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
 	      && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
-		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL)
+		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL
+	      && xasl->if_pred == NULL)
 	    {
 	      assert (xasl->instnum_pred == NULL);
 	      assert (xasl->ordbynum_pred != NULL);
@@ -1961,6 +1947,40 @@ is_normal_if_term (QO_TERM * term)
     }
 
   return 0;
+}
+
+/*
+ * is_covered_access_term () - is_normal_access_term () for a covering index scan
+ *   return:
+ *   term(in):
+ *
+ * Note: a covering index scan runs no data filter, and its key filter runs under the leaf latch. A term whose
+ *	 evaluation may wait (QO_TERM_MAY_WAIT) is neither: the block evaluates it, as it does a term with a
+ *	 correlated subquery. The ON condition of a join that pads rows is not moved: the planner makes no scan it
+ *	 reaches a covering one (qo_index_scan_new ())
+ */
+static int
+is_covered_access_term (QO_TERM * term)
+{
+  if (QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT) && is_normal_access_term (term))
+    {
+      assert (!qo_is_padding_on_cond_term (term));
+      return qo_is_padding_on_cond_term (term);
+    }
+  return is_normal_access_term (term);
+}
+
+/*
+ * is_covered_if_term () - is_normal_if_term () for a covering index scan, see is_covered_access_term ()
+ *   return:
+ *   term(in):
+ */
+static int
+is_covered_if_term (QO_TERM * term)
+{
+  return (is_normal_if_term (term)
+	  || (QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT) && !qo_is_padding_on_cond_term (term)
+	      && is_normal_access_term (term)));
 }
 
 /*
@@ -2241,14 +2261,18 @@ make_pred_from_plan (QO_ENV * env, QO_PLAN * plan, PT_NODE ** key_predp, PT_NODE
   if (predp != NULL && (key_predp == NULL || qo_index_infop == NULL))
     {
       *predp = (make_pred_from_bitset (env, &(plan->sarged_terms), bitset_has_path (env, &(plan->sarged_terms))
-				       ? path_access_term : is_normal_access_term));
+				       ? path_access_term
+				       : (qo_is_index_covering_scan (plan)
+					  ? is_covered_access_term : is_normal_access_term)));
       return;
     }
 
   /* make predicate list for key filter */
   if (key_predp != NULL)
     {
-      if (qo_index_infop && qo_index_infop->need_copy_multi_range_term != -1 && qo_index_infop->need_copy_to_sarg_term)
+      if (qo_index_infop && qo_index_infop->need_copy_multi_range_term != -1
+	  && (qo_index_infop->need_copy_to_sarg_term
+	      || QO_TERM_IS_FLAGED (QO_ENV_TERM (env, qo_index_infop->need_copy_multi_range_term), QO_TERM_MAY_WAIT)))
 	{
 	  bitset_add (&(plan->sarged_terms), qo_index_infop->need_copy_multi_range_term);
 	}
@@ -2275,7 +2299,9 @@ make_pred_from_plan (QO_ENV * env, QO_PLAN * plan, PT_NODE ** key_predp, PT_NODE
   if (predp != NULL)
     {
       *predp = (make_pred_from_bitset (env, &(plan->sarged_terms), bitset_has_path (env, &(plan->sarged_terms))
-				       ? path_access_term : is_normal_access_term));
+				       ? path_access_term
+				       : (qo_is_index_covering_scan (plan)
+					  ? is_covered_access_term : is_normal_access_term)));
     }
 }
 
@@ -2303,7 +2329,8 @@ make_if_pred_from_plan (QO_ENV * env, QO_PLAN * plan)
     }
   else
     {
-      test = bitset_has_path (env, &(plan->sarged_terms)) ? path_if_term : is_normal_if_term;
+      test = (bitset_has_path (env, &(plan->sarged_terms))
+	      ? path_if_term : (qo_is_index_covering_scan (plan) ? is_covered_if_term : is_normal_if_term));
     }
 
   return make_pred_from_bitset (env, &(plan->sarged_terms), test);
@@ -2911,7 +2938,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 		{
 		  bitset_add (&taj_terms, i);
 		}
-	      else if (is_normal_access_term (term))
+	      else if (is_normal_access_term (term) && !QO_TERM_IS_FLAGED (term, QO_TERM_MAY_WAIT))
 		{
 		  /* Check if join term can be pushed to key filter instead of sargable terms. The index used for inner
 		   * index scan must include all term segments that belong to inner node */
@@ -5661,6 +5688,12 @@ qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, b
 	  return NO_ERROR;
 	}
 
+      if (QO_TERM_IS_FLAGED (termp, QO_TERM_MAY_WAIT)
+	  && BITSET_MEMBER (QO_TERM_NODES (termp), QO_NODE_IDX (node_of_plan)))
+	{
+	  /* a term of this node that is no key filter: the rows it drops are dropped after the keys are counted */
+	  return NO_ERROR;
+	}
 
       if (bitset_is_empty (&(termp->segments)))
 	{

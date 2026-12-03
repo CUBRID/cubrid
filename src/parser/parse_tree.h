@@ -1758,6 +1758,8 @@ typedef struct pt_histogram_info PT_HISTOGRAM_INFO;
 typedef struct pt_create_user_info PT_CREATE_USER_INFO;
 typedef struct pt_create_trigger_info PT_CREATE_TRIGGER_INFO;
 typedef struct pt_cte_info PT_CTE_INFO;
+typedef struct pt_share_group PT_SHARE_GROUP;
+typedef struct pt_share_collection PT_SHARE_COLLECTION;
 typedef struct pt_serial_info PT_SERIAL_INFO;
 typedef struct pt_data_default_info PT_DATA_DEFAULT_INFO;
 typedef struct pt_auto_increment_info PT_AUTO_INCREMENT_INFO;
@@ -2392,6 +2394,46 @@ struct pt_spec_info
   DB_AUTH auth_bypass_mask;	/* flag to bypass normal authorization : used only by SHOW statements currently */
   PT_SPEC_FLAG flag;		/* flag wich marks this spec for DELETE or UPDATE operations */
   int num_parallel_threads;	/* number of parallel threads for this spec */
+  DB_OBJECT *orig_view;		/* CBRD-27351: the view this derived table was expanded from, NULL for none */
+  PT_SHARE_GROUP *share_group;	/* CBRD-27351: the group of a view reference that reads one result of the view with
+				 * the other references of the group, NULL for none */
+};
+
+/* CBRD-27351: the references to one view whose derived tables are the same query but for the columns they read,
+ * which read one result of it */
+struct pt_share_group
+{
+  DB_OBJECT *view;		/* the view */
+  int n_members;		/* the members the group was made with; a tree holds no more (a copy may hold fewer) */
+  PT_NODE *producer;		/* while the XASL of the statement is generated: the query that makes the result the
+				 * members read, made from their derived tables (pt_make_share_producers ()) */
+  PT_NODE *producer_cols;	/* while the XASL of the statement is generated: the names of the producer's columns */
+
+  /* while a collection holds the group (pt_share_collect_groups () to pt_share_release_groups ()) */
+  const PT_SHARE_COLLECTION *collection;	/* the collection that holds the group, NULL for none */
+  PT_SHARE_GROUP *next_collected;	/* the next group of the collection */
+  int n_collected;		/* the members collected */
+  PT_NODE **member_specs;	/* the members, kept for the next collection */
+  int max_member_specs;
+  int *member_positions;	/* the position of each member among the specs of the tree, kept as member_specs */
+  int max_member_positions;
+};
+
+/* CBRD-27351: what a collection of the share groups of a tree records of each member */
+typedef enum
+{
+  PT_SHARE_COLLECT_POSITIONS,	/* its position among the specs (the cache key) */
+  PT_SHARE_COLLECT_SPECS	/* the spec (the producer and the readers of XASL generation) */
+} PT_SHARE_COLLECT_MODE;
+
+/* CBRD-27351: the share groups of a tree, in the order of their first members in it */
+struct pt_share_collection
+{
+  PT_SHARE_COLLECT_MODE mode;
+  PT_SHARE_GROUP *groups;
+  PT_SHARE_GROUP **tail;
+  int n_specs_visited;		/* the specs visited so far (PT_SHARE_COLLECT_POSITIONS) */
+  bool failed;
 };
 
 /* Info for an EVALUATE object */
@@ -2517,6 +2559,11 @@ struct pt_expr_info
   PT_TYPE_ENUM recursive_type;	/* common type for recursive expression arguments (like PT_GREATEST, PT_LEAST,...) */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int pred_order;		/* for view-merge or predicate-push. pred is ordered by pred_order in qo_discover_edges */
+  bool rand_reseeds;		/* a seeded random call the client evaluates: its seed may change from row to row, so
+				 * every evaluation reseeds */
+  UINT64 rand_execution;	/* the statement execution (parser->rand_execution) that decided rand_reseeds and, for a
+				 * fixed seed, seeded rand_buf; 0 for none; a copy starts with none */
+  struct drand48_data rand_buf;	/* a fixed-seed call's generator, as the server keeps one in the arithmetic node */
 };
 
 /* FILE PATH INFO */
@@ -2626,6 +2673,8 @@ struct pt_insert_info
   PT_NODE *insert_mode;		/* insert execution mode */
   PT_NODE *non_null_attrs;	/* attributes with not null constraint */
   PT_NODE *odku_non_null_attrs;	/* attributes with not null constraint in odku assignments */
+  PT_NODE *default_values;	/* INSERT ... SELECT on a view: the DEFAULTs of the view for the last attributes of
+				 * attr_list, which the statement leaves out; the source does not select them */
   int has_uniques;		/* class has unique constraints */
   SERVER_INSERT_ALLOWED server_allowed;	/* is insert allowed on server */
   unsigned execute_with_commit_allowed:1;	/* true, if execute with commit allowed. */
@@ -2837,6 +2886,7 @@ struct pt_name_info
   int db_object_chn;
   int chn_schema_undo_epoch;	/* tran_get_schema_undo_epoch () when db_object_chn was recorded */
   DB_OBJECT *virt_object;	/* the top level view this this class is being viewed through. */
+  int virt_object_chn;		/* CHN of virt_object, recorded at compile to detect a later change of the view */
   SM_PARTITION *partition;	/* partition info reference */
   PT_NODE *path_correlation;	/* as in a.b.c [path_correlation].d.e.f */
   PT_TYPE_ENUM virt_type_enum;	/* type of oid's in ldb for proxies. */
@@ -2875,7 +2925,6 @@ struct pt_name_info
 #define PT_NAME_INFO_CLEAR_FLAG(e, f)   (e)->info.name.flag &= (int) ~(f)
   short location;		/* 0: WHERE; n: join condition of n-th FROM */
   short tag_click_counter;	/* 0: normal name, 1: click counter name */
-  PT_NODE *indx_key_limit;	/* key limits for index name */
   int coll_modifier;		/* collation modifier = collation + 1 */
   PT_RESERVED_NAME_ID reserved_id;	/* used to identify reserved name */
   size_t json_table_column_index;	/* will be used only for json_table to gather attributes in the correct order */
@@ -3090,12 +3139,18 @@ struct pt_query_info
 				 * do_replan_statement_with_bind_peek ()) restore the level to 0
 				 * first, so the subquery keeps its XASL_ZERO_CORR_LEVEL
 				 * (uncorrelated, parallel-executable) marking. */
-    unsigned stays_query:1;	/* a set operation of a statement typed again with its bound values
-				 * (db_execute_and_keep_statement_local ()): it folds into an empty operand,
-				 * never into a value (pt_check_union_is_foldable ()) */
+    unsigned stays_query:1;	/* a query that is not folded into a value: a set operation of a statement
+				 * typed again with its bound values (db_execute_and_keep_statement_local ())
+				 * or an operand of a set operation (pt_mark_union_leaf_nodes (),
+				 * pt_eval_type_pre ()). An empty SELECT stays a query
+				 * (pt_eval_type ()), and a set operation whose operands are all empty
+				 * folds into an empty operand (pt_check_union_is_foldable ()), so a set
+				 * operation above still reads the domains of its columns (pt_fold_union ()) */
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
 				 * without ALL folded to (pt_fold_union_as_derived ()): where only the set of
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
+    unsigned shared_view_body:1;	/* CBRD-27351: the derived table of a member of a share group */
+    unsigned has_share_groups:1;	/* CBRD-27351: the statement has a share group */
   } flag;
   PT_NODE *order_by;		/* PT_EXPR (list) */
   PT_NODE *orderby_for;		/* PT_EXPR (list) */
@@ -4015,6 +4070,8 @@ struct parser_node
 					 * Set in do_prepare_select () -- the driver-neutral prepare path --
 					 * because the SQL-level PREPARE/EXECUTE consumer of that header flag
 					 * is not reached by CCI/JDBC prepared statements. */
+    unsigned limit_guess_unpeeked:1;	/* CBRD-28454: the plan carries LIMIT_GUESS_UNPEEKED: one of the reasons
+					 * for hv_pred_plan_unpeeked is a LIMIT priced by its guess */
     unsigned has_sp_call:1;	/* the semantic check found a stored procedure call in this query, and the root of a
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
@@ -4113,6 +4170,10 @@ struct pt_static_sql_star
   bool qualify;			/* qualify the columns with their range variables */
   PT_STATIC_SQL_STAR *next;
 };
+
+/* parser->rand_execution outside any statement execution; each seeded random call evaluated there is a statement of
+ * its own */
+#define PT_RAND_OUTSIDE_EXECUTION 1
 
 struct parser_context
 {
@@ -4216,6 +4277,9 @@ struct parser_context
 
   long int lrand;		/* integer random value used by rand() */
   double drand;			/* floating-point random value used by drand() */
+  UINT64 rand_execution;	/* the statement execution running now, for the fixed-seed random calls' generators;
+				 * PT_RAND_OUTSIDE_EXECUTION when none runs */
+  UINT64 rand_executions;	/* the last number given to a statement execution; never given twice */
   UINT64 uuidv7_last_ms;	/* last used millisecond timestamp for local UUIDv7 generation */
   UINT8 uuidv7_seq;		/* local UUIDv7 sequence within the same millisecond */
 
@@ -4238,6 +4302,7 @@ struct parser_context
   int static_sql_edit_status;	/* 0: not collected, 1: collected, -1: can not be expressed as text edits */
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
+  char *static_sql_untranslated_text;	/* the statement printed before view translation, if the compiled tree can not be */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
 
   HIDE_PWD_INFO hide_pwd_info;
@@ -4269,6 +4334,7 @@ struct parser_context
     unsigned is_system_generated_stmt:1;
     unsigned is_auto_commit:1;	/* set to true, if auto commit. */
     unsigned is_parsing_static_sql:1;	/* For PL/CSQL's static SQL: parameterize PL/CSQL variable symbols (to host variable) */
+    unsigned is_in_only_bind:1;	/* the USING values of EXECUTE IMMEDIATE or a SQL EXECUTE are IN values only */
     unsigned is_unloading_plcsql_def:1;
     unsigned is_parsing_trigger:1;
     unsigned bind_signature_changed:1;	/* CBRD-27583: a value pushed into a value-typed position has another type
@@ -4282,6 +4348,8 @@ struct parser_context
 					 * that execution only */
     unsigned host_var_assign_failed:1;	/* CBRD-27583: the positions of the compiled statement failed after its
 					 * translation (pt_assign_host_var_positions): a semantic error */
+    unsigned limit_guess_priced:1;	/* CBRD-28454: a query of the statement this XASL generation planned was
+					 * charged by a LIMIT it saw no value of (qo_plan_priced_limit_guess) */
     unsigned compile_uncached:1;	/* CBRD-27478: the statement compiles through do_statement (), outside the XASL
 					 * cache, so it compiles again at every execution: the planner reads no rows
 					 * (row snapshot) for a plan nothing keeps */
