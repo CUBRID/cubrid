@@ -72,9 +72,10 @@ namespace parallel_index_scan
       /* unfixes m_page through the dispatcher, which must know when the frontier leaf goes away. */
       void release_leaf (THREAD_ENTRY *thread_p);
 
-      bool has_page () const
+      /* a leaf is being walked: held, or read and let go with keys of it still to hand out */
+      bool in_leaf () const
       {
-	return m_page != nullptr;
+	return m_page != nullptr || m_unit_open;
       }
 
       /* the leaf this worker holds until its next leaf is fixed; get_next_page_with_fix may release it. */
@@ -112,6 +113,12 @@ namespace parallel_index_scan
       bool keeps_bitmap_page () const
       {
 	return m_scan_id->s.isid.bitmap_keep_page;
+      }
+      /* ... a scan that keeps no page still keeps it over its own filter when no expression of its node starts a
+       * statement or waits: the page goes when a row leaves the scan, not with each row the filter drops */
+      void set_filter_keeps_page (bool keeps)
+      {
+	m_filter_keeps_page = keeps;
       }
 
       /* a key record starts (a new slot, or a helper session on another key's overflow chain): a group by skip scan
@@ -161,6 +168,17 @@ namespace parallel_index_scan
 	int end;                                      /* its OIDs end here in the scan's OID buffer */
 	int next_slot;                                /* the slot after this key */
 	int read_keys;                                /* keys read since the key before it, itself included */
+	DB_VALUE key;                                 /* read_leaf, covering scan: the key's value (COPY) */
+	bool clear_key;
+      };
+
+      /* read_leaf: a key with an overflow chain; its objects are read with the chain, after the leaf's other keys */
+      struct chain_key
+      {
+	DB_VALUE key;
+	bool clear_key;
+	INT16 slot;                                   /* where it was on the leaf */
+	int range_idx;                                /* its range */
       };
 
       enum class slot_result
@@ -179,6 +197,12 @@ namespace parallel_index_scan
       slot_result next_key (THREAD_ENTRY *thread_p, int *slot, bool ahead, key_read *out, int *read_keys);
       slot_result stop_at_error (THREAD_ENTRY *thread_p, bool ahead);
       bool evaluate_ahead (THREAD_ENTRY *thread_p);
+
+      /* a scan whose workers let their leaf go (input_handler_index::leaf_released ()): reads every key left on m_page
+       * (range, key filter, visible OIDs) into the keys to hand out and lets the leaf go; false: an error */
+      bool read_leaf (THREAD_ENTRY *thread_p);
+      /* ... and scan_next_slot of such a scan: the next row of the keys read_leaf queued, then of the chains */
+      SCAN_CODE scan_next_released (THREAD_ENTRY *thread_p);
 
       /* the heap row of a non-covering lookup, as the snapshot sees it, through finish_heap_row */
       SCAN_CODE lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid);
@@ -216,7 +240,15 @@ namespace parallel_index_scan
       bool m_ahead_end;                               /* evaluate_ahead found no more key to queue on m_page. */
       int m_ahead_skipped_keys;                       /* read_keys of the slots skipped before that stop. */
       bool m_ahead_interrupted;                       /* evaluate_ahead took the query's interrupt. */
+      /* read_leaf: the leaf's keys are in m_ahead (all of them, [m_ahead_head, size) to hand out) and m_chains */
+      std::vector<chain_key> m_chains;
+      size_t m_chain_head;
+      bool m_unit_open;                               /* the leaf was read and let go; keys of it are left. */
+      VPID m_unit_vpid;                               /* that leaf ... */
+      LOG_LSA m_unit_lsa;                             /* ... as it was read. */
+      int m_unit_next_oid;                            /* the next key's OIDs start here in the OID buffer. */
       scan_bitmap_worker *m_bm_worker;      /* bitmap heap scan, index step: OIDs are recorded here. */
+      bool m_filter_keeps_page;                       /* set_filter_keeps_page (). */
       int m_bm_sector_hint;                           /* sector of the last mark. */
   };
 }

@@ -41,6 +41,7 @@
 #include "query_aggregate.hpp"
 #include "query_analytic.hpp"
 #include "query_hash_lookup.hpp"
+#include "expr_compile.h"
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_analytic.hpp"
@@ -2244,6 +2245,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->limit_compare = NULL;
   int offset;
   int tmp, i;
+  XASL_NODE *head, *node;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
   /* the outer node's, kept for the terms it unpacks after this node: this node sets its own below */
@@ -2991,6 +2993,16 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->rtf_applied = false;
   xasl->hj_prehash = NULL;
   xasl->executed_parallelism = 0;
+  /* asked of every node the block would be made of if this node is its first: a block runs the uncorrelated
+   * subqueries of all its nodes before its scans open. A node of a longer join is asked again when the join's first
+   * node is unpacked, after it */
+  for (head = xasl; head != NULL; head = (head == xasl ? xasl->connect_by_ptr : NULL))
+    {
+      for (node = head; node != NULL; node = node->scan_ptr)
+	{
+	  node->runs_query_per_row = expr_xasl_node_runs_query (node, xasl);
+	}
+    }
 
   /* back to the outer node's, for the terms it unpacks after this node */
   xasl_unpack_info->hash_lookup_eval_xasl = save_hash_lookup_eval_xasl;
@@ -6534,9 +6546,6 @@ stx_build_key_info (THREAD_ENTRY * thread_p, char *ptr, KEY_INFO * key_info)
 
   ptr = or_unpack_int (ptr, &i);
   key_info->key_limit_reset = (bool) i;
-
-  ptr = or_unpack_int (ptr, &i);
-  key_info->is_user_given_keylimit = (bool) i;
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)

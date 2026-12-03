@@ -445,6 +445,49 @@ qo_split_and_terms (PARSER_CONTEXT * parser, PT_NODE * list)
 }
 
 /*
+ * qo_range_join_to_eq () - turn a key range of one '=' on another column back into '='
+ *   return: void
+ *   parser(in):
+ *   list(in/out): a WHERE or an ON condition, as a CNF list
+ *
+ * Note: the rewrites do not make a RANGE of a lone '=' term (qo_convert_to_range ()), but make one of a disjunct
+ *	 of an OR or of an IN list, and more than one step can then leave the join range alone:
+ *	 - the constant folding of the XASL preparation drops the false disjuncts before it:
+ *	   (3 = 2 or w2.c range (x.c =)) leaves w2.c range (x.c =);
+ *	 - qo_apply_range_intersection () drops the constant ranges another term rules out:
+ *	   w2.c range (x.c =, 5 =) and w2.c < 3 leaves w2.c range (x.c =).
+ *	 The planner takes it for an equi-join term (QO_TERM_EQUAL_OP), while the hash keys of a hash join or of a
+ *	 hash list scan are made from the operands of '=' only. It is turned back here, where every such term arrives,
+ *	 rather than at each step that may make one. A bound that is a constant is left as it is: a key range on one
+ *	 column, not a join term.
+ */
+static void
+qo_range_join_to_eq (PARSER_CONTEXT * parser, PT_NODE * list)
+{
+  PT_NODE *term, *range;
+
+  for (term = list; term != NULL; term = term->next)
+    {
+      if (!PT_IS_EXPR_NODE_WITH_OPERATOR (term, PT_RANGE) || term->or_next != NULL)
+	{
+	  continue;
+	}
+
+      range = term->info.expr.arg2;
+      if (range == NULL || range->or_next != NULL || !PT_IS_EXPR_NODE_WITH_OPERATOR (range, PT_BETWEEN_EQ_NA)
+	  || range->info.expr.arg1 == NULL || PT_IS_CONST (range->info.expr.arg1))
+	{
+	  continue;
+	}
+
+      term->info.expr.op = PT_EQ;
+      term->info.expr.arg2 = range->info.expr.arg1;
+      range->info.expr.arg1 = NULL;
+      parser_free_tree (parser, range);
+    }
+}
+
+/*
  * qo_optimize_query () - optimize a single select statement, skip nested
  *			  selects since embedded selects are optimized first
  *   return: void
@@ -475,11 +518,13 @@ qo_optimize_query (PARSER_CONTEXT * parser, PT_NODE * tree)
     }
 
   tree->info.query.q.select.where = qo_split_and_terms (parser, tree->info.query.q.select.where);
+  qo_range_join_to_eq (parser, tree->info.query.q.select.where);
   for (spec = tree->info.query.q.select.from; spec != NULL; spec = spec->next)
     {
       if (spec->node_type == PT_SPEC)
 	{
 	  spec->info.spec.on_cond = qo_split_and_terms (parser, spec->info.spec.on_cond);
+	  qo_range_join_to_eq (parser, spec->info.spec.on_cond);
 	}
     }
 
@@ -1902,6 +1947,7 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 {
   QO_TERM *term;
   QO_NODE *node;
+  int idx;
 
   QO_ASSERT (env, conjunct->next == NULL);
 
@@ -1986,7 +2032,13 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node));
 	      break;
 	    case PT_JOIN_RIGHT_OUTER:
-	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node) - 1);
+	      /* emptying an anti join inner keeps every outer row instead of none, so skip to the node before it */
+	      idx = QO_NODE_IDX (node) - 1;
+	      while (QO_NODE_PT_JOIN_TYPE (QO_ENV_NODE (env, idx)) == PT_JOIN_ANTI)
+		{
+		  idx--;
+		}
+	      bitset_add (&(QO_TERM_NODES (term)), idx);
 	      break;
 	    case PT_JOIN_FULL_OUTER:	/* not used */
 	      /* I don't know what is to be done for full outer. */
@@ -4441,6 +4493,137 @@ get_term_rank (QO_ENV * env, QO_TERM * term)
 }
 
 /*
+ * qo_expr_op_may_wait () - the PT counterpart of regu_opcode_may_wait () (regu_var.hpp): an operator whose evaluation
+ *			    may wait for what the row does not hold. The two lists are the same
+ *   return: true if it is one
+ *   op(in): operator
+ */
+bool
+qo_expr_op_may_wait (PT_OP_TYPE op)
+{
+  switch (op)
+    {
+    case PT_NEXT_VALUE:
+    case PT_CURRENT_VALUE:
+    case PT_CURRENT_VALUE_BY_OID:
+    case PT_INDEX_CARDINALITY:
+    case PT_ESTIMATED_TABLE_ROWS:
+    case PT_ESTIMATED_AVG_ROW_LENGTH:
+    case PT_ESTIMATED_DATA_LENGTH:
+    case PT_ESTIMATED_DATA_FREE:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_is_lazy_table_subquery () - is the operand a table subquery its block does not run before its scans?
+ *   return: true if it is one
+ *   node(in): operand an operator reads as a table
+ *
+ * Note: a table subquery that reads no outer block runs once, before the scans of the block it is in and the
+ *	 inputs of its hash or merge join open (pt_make_regu_subquery (), qexec_execute_mainblock_internal ()), and
+ *	 one that reads that block is in QO_TERM_SUBQUERIES. One that reads a block beyond it is run by the first
+ *	 evaluation of the term in each execution of the block: under the leaf latch if the term were a key filter.
+ *	 The level a regeneration finds overwritten was 0 (uncorr_hoisted).
+ */
+static bool
+qo_is_lazy_table_subquery (PT_NODE * node)
+{
+  return (node != NULL && PT_IS_QUERY (node) && node->info.query.correlation_level > 1
+	  && !node->info.query.flag.uncorr_hoisted);
+}
+
+/*
+ * qo_term_on_node () - the node whose ON clause the term is in
+ *   return: the node, or NULL
+ *   term(in): an ON condition
+ */
+static QO_NODE *
+qo_term_on_node (QO_TERM * term)
+{
+  QO_ENV *env = QO_TERM_ENV (term);
+  int i;
+
+  for (i = 0; i < env->nnodes; i++)
+    {
+      if (QO_NODE_LOCATION (QO_ENV_NODE (env, i)) == QO_TERM_LOCATION (term))
+	{
+	  return QO_ENV_NODE (env, i);
+	}
+    }
+  return NULL;
+}
+
+/*
+ * qo_is_padding_on_cond_term () - is the term an ON condition of a join that pads rows?
+ *   return: true if it is one
+ *   term(in):
+ *
+ * Note: such a term stays with the scan of the padded side: evaluated after the join, as a WHERE term may be, it
+ *	 would drop the padded rows. The ON condition of an inner join is not one, unless a right outer join after
+ *	 it pads the tables before it.
+ */
+bool
+qo_is_padding_on_cond_term (QO_TERM * term)
+{
+  QO_ENV *env = QO_TERM_ENV (term);
+  QO_NODE *on_node, *node;
+  int i;
+
+  if (!QO_ON_COND_TERM (term))
+    {
+      return false;
+    }
+  on_node = qo_term_on_node (term);
+  if (on_node == NULL || QO_NODE_PT_JOIN_TYPE (on_node) != PT_JOIN_INNER)
+    {
+      return true;
+    }
+  for (i = 0; i < env->nnodes; i++)
+    {
+      node = QO_ENV_NODE (env, i);
+      if (QO_NODE_LOCATION (node) > QO_NODE_LOCATION (on_node)
+	  && (QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_RIGHT_OUTER || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_FULL_OUTER))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * qo_padding_on_cond_term_reaches () - may the scan of a node be given a padding ON condition as its data filter?
+ *   return: true if it may
+ *   term(in): qo_is_padding_on_cond_term ()
+ *   node(in):
+ *
+ * Note: a left outer, semi or anti join evaluates its ON condition at the scan of its own table, the inner one. A
+ *	 right outer join's padded side is every table before it. Otherwise (an inner join padded by a later right
+ *	 outer join) any table the term reads may be the one.
+ */
+bool
+qo_padding_on_cond_term_reaches (QO_TERM * term, QO_NODE * node)
+{
+  QO_NODE *on_node = qo_term_on_node (term);
+
+  if (on_node == NULL)
+    {
+      return true;
+    }
+  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_LEFT_OUTER || QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+    {
+      return node == on_node;
+    }
+  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_RIGHT_OUTER || QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_FULL_OUTER)
+    {
+      return QO_NODE_LOCATION (node) < QO_NODE_LOCATION (on_node);
+    }
+  return node == on_node || BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (node));
+}
+
+/*
  * check_subquery_pre () - Pre routine to add to some bitset all correlated
  *			   subqueries found in an expression
  *   return: PT_NODE *
@@ -4487,6 +4670,66 @@ check_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 		  bitset_add (&(QO_TERM_SUBQUERIES (info->term)), i);
 		  break;
 		}
+	    }
+	}
+    }
+  else if (node->node_type == PT_METHOD_CALL
+	   || (node->node_type == PT_FUNCTION && node->info.function.function_type == F_CLASS_OF))
+    {
+      /* a stored procedure runs its SQL on another thread of the transaction; CLASS OF reads the object's heap */
+      QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+    }
+  else if (node->node_type == PT_FUNCTION && node->info.function.function_type < F_TOP_TABLE_FUNC)
+    {
+      /* SET, MULTISET or SEQUENCE of a subquery: its argument is a table */
+      PT_NODE *arg;
+
+      for (arg = node->info.function.arg_list; arg != NULL; arg = arg->next)
+	{
+	  if (qo_is_lazy_table_subquery (arg))
+	    {
+	      QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+	    }
+	}
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      if (qo_expr_op_may_wait (node->info.expr.op))
+	{
+	  QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+	}
+      else
+	{
+	  switch (node->info.expr.op)
+	    {
+	    case PT_IS_IN:
+	    case PT_IS_NOT_IN:
+	    case PT_EQ_SOME:
+	    case PT_NE_SOME:
+	    case PT_GE_SOME:
+	    case PT_GT_SOME:
+	    case PT_LT_SOME:
+	    case PT_LE_SOME:
+	    case PT_EQ_ALL:
+	    case PT_NE_ALL:
+	    case PT_GE_ALL:
+	    case PT_GT_ALL:
+	    case PT_LT_ALL:
+	    case PT_LE_ALL:
+	      /* the operators whose second operand is a table (pt_to_pred_expr_local_with_arg ()) */
+	      if (qo_is_lazy_table_subquery (node->info.expr.arg2))
+		{
+		  QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+		}
+	      break;
+	    case PT_EXISTS:
+	      if (qo_is_lazy_table_subquery (node->info.expr.arg1))
+		{
+		  QO_TERM_SET_FLAG (info->term, QO_TERM_MAY_WAIT);
+		}
+	      break;
+	    default:
+	      break;
 	    }
 	}
     }
@@ -5381,61 +5624,17 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 static void
 add_using_index (QO_ENV * env, PT_NODE * using_index)
 {
-  int i, j, n;
+  int i, n;
   QO_NODE *nodep;
   QO_USING_INDEX *uip;
-  PT_NODE *indexp, *indexp_nokl;
-  bool is_none, is_ignored;
-  PT_NODE **idx_ignore_list = NULL;
-  int idx_ignore_list_capacity = 0;
-  int idx_ignore_list_size = 0;
+  PT_NODE *indexp;
+  bool is_none;
 
   if (!using_index)
     {
       /* no USING INDEX clause in the query; all QO_NODE_USING_INDEX(node) will contain NULL */
-      goto cleanup;
+      return;
     }
-
-  /* allocate memory for index ignore list; by default, the capacity of the list is the number of index hints in the
-   * USING INDEX clause
-   */
-  idx_ignore_list_capacity = 0;
-  for (indexp = using_index; indexp; indexp = indexp->next)
-    {
-      idx_ignore_list_capacity++;
-    }
-
-  idx_ignore_list = (PT_NODE **) malloc (idx_ignore_list_capacity * sizeof (PT_NODE *));
-  if (idx_ignore_list == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      idx_ignore_list_capacity * sizeof (PT_NODE *));
-      goto cleanup;
-    }
-
-  /* if an index occurs more than once and at least one occurrence has a keylimit, we should ignore the occurrences
-   * without keylimit; we now build an ignore list containing indexes which should not be attached to the QO_NODE
-   */
-  idx_ignore_list_size = 0;
-  for (indexp_nokl = using_index; indexp_nokl; indexp_nokl = indexp_nokl->next)
-    {
-      if (indexp_nokl->info.name.original && indexp_nokl->info.name.resolved && !indexp_nokl->info.name.indx_key_limit)
-	{
-	  /* it's a normal index without a keylimit; search for same index with keylimit */
-	  for (indexp = using_index; indexp; indexp = indexp->next)
-	    {
-	      if (indexp->info.name.original && indexp->info.name.resolved && indexp->info.name.indx_key_limit
-		  && indexp->etc == indexp_nokl->etc
-		  && !intl_identifier_casecmp (indexp->info.name.original, indexp_nokl->info.name.original)
-		  && !intl_identifier_casecmp (indexp->info.name.resolved, indexp_nokl->info.name.resolved))
-		{
-		  /* same index found, with keylimit; add to ignore list */
-		  idx_ignore_list[idx_ignore_list_size++] = indexp_nokl;
-		  break;
-		}
-	    }			/* for (indexp ...) */
-	}
-    }				/* for (indexp_nokl ...) */
 
   /* for each node */
   for (i = 0; i < env->nnodes; i++)
@@ -5461,21 +5660,6 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	      n = 0;		/* USING INDEX class_name.NONE,... case */
 	      is_none = true;
 	      break;
-	    }
-
-	  /* check if index is in ignore list (pointer comparison) */
-	  is_ignored = false;
-	  for (j = 0; j < idx_ignore_list_size; j++)
-	    {
-	      if (indexp == idx_ignore_list[j])
-		{
-		  is_ignored = true;
-		  break;
-		}
-	    }
-	  if (is_ignored)
-	    {
-	      continue;
 	    }
 
 	  /* check index type and count it accordingly */
@@ -5511,7 +5695,7 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
       if (uip == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, SIZEOF_USING_INDEX (n ? n : 1));
-	  goto cleanup;
+	  return;
 	}
 
       QO_UI_N (uip) = n;
@@ -5532,21 +5716,6 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	      break;		/* USING INDEX NONE case */
 	    }
 
-	  /* check if index is in ignore list (pointer comparison) */
-	  is_ignored = false;
-	  for (j = 0; j < idx_ignore_list_size; j++)
-	    {
-	      if (indexp == idx_ignore_list[j])
-		{
-		  is_ignored = true;
-		  break;
-		}
-	    }
-	  if (is_ignored)
-	    {
-	      continue;
-	    }
-
 	  /* attach index if necessary */
 	  if (indexp->info.name.original == NULL && indexp->info.name.resolved[0] == '*')
 	    {
@@ -5557,17 +5726,9 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	  if (indexp->info.name.original && !intl_identifier_casecmp (QO_NODE_NAME (nodep), indexp->info.name.resolved))
 	    {
 	      QO_UI_INDEX (uip, n) = indexp->info.name.original;
-	      QO_UI_KEYLIMIT (uip, n) = indexp->info.name.indx_key_limit;
 	      QO_UI_FORCE (uip, n++) = (int) (UINT64) (indexp->etc);
 	    }
 	}
-    }
-
-cleanup:
-  /* free memory of index ignore list */
-  if (idx_ignore_list != NULL)
-    {
-      free (idx_ignore_list);
     }
 }
 
@@ -5617,7 +5778,6 @@ qo_alloc_index (QO_ENV * env, int n)
       entryp->groupby_skip = false;
       entryp->use_descending = false;
       entryp->statistics_attribute_name = NULL;
-      entryp->key_limit = NULL;
       entryp->constraints = NULL;
       entryp->ils_prefix_len = 0;
       entryp->rangelist_term_idx = -1;
@@ -6831,6 +6991,8 @@ qo_env_new (PARSER_CONTEXT * parser, PT_NODE * query)
   bitset_init (&(env->fake_terms), env);
   bitset_init (&QO_ENV_SORT_LIMIT_NODES (env), env);
   db_make_null (&QO_ENV_LIMIT_VALUE (env));
+  env->limit_guessed = false;
+  env->limit_guess_priced = false;
 
   assert (query->node_type == PT_SELECT);
   if (PT_SELECT_INFO_IS_FLAGED (query, PT_SELECT_INFO_COLS_SCHEMA)
@@ -7384,11 +7546,11 @@ qo_add_null_supplier_dep_set (QO_ENV * env)
  * --+-----+---------------------+----------+---------------+------------------
  * NO|Major|Minor                |nidx_self |dep_set        | Classify
  * --+-----+---------------------+----------+---------------+------------------
+ * N1|ON   |TC_sarg/other        |-         |pad ref        |TC_dj
  * O1|ON   |TC_sarg(on_conn)     |!Right    |!Outer(ex R_on)|TC_sarg(ow TC_dj)
  * O2|ON   |TC_join              |term_tail=|=on_node       |TC_join(ow O3)
  * O3|ON   |TC_other(n>0,on_conn)|-         |!Outer(ex R_on)|TC_dj
  * O4|ON   |TC_other(n==0)       |-         |-              |TC_dj
- * I1|ON   |TC_sarg/other(inner) |-         |pad ref        |TC_dj
  * W1|WHERE|TC_sarg              |!Left     |!Right         |TC_sarg(ow TC_aj)
  * W2|WHERE|TC_join              |!Outer    |!Right,!pad ref|TC_join(ow TC_aj)
  * W3|WHERE|TC_other(n>0)        |!Outer    |!Right,!pad ref|TC_other(ow TC_aj)
@@ -7443,25 +7605,22 @@ qo_classify_outerjoin_terms (QO_ENV * env)
 	  /* is explicit join ON cond */
 	  QO_ASSERT (env, QO_TERM_LOCATION (term) == QO_NODE_LOCATION (on_node));
 
-	  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_INNER || QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_SEMI)
+	  /* an ON term that reads a node a preceding outer join fills with NULL is not a scan filter of that node
+	   * nor an edge of that outer join: evaluate it when on_node joins, after the padding */
+	  if (QO_TERM_CLASS (term) == QO_TC_SARG || QO_TERM_CLASS (term) == QO_TC_OTHER)
 	    {
-	      /* an inner or semi join ON term that reads a node a preceding outer join fills with NULL is not a scan
-	       * filter of that node nor an edge of that outer join: evaluate it when on_node joins, after the padding */
-	      if (QO_TERM_CLASS (term) == QO_TC_SARG || QO_TERM_CLASS (term) == QO_TC_OTHER)
+	      BITSET_CLEAR (suppliers);
+	      qo_get_null_suppliers_of_nodes (env, on_node, &(QO_TERM_NODES (term)), &suppliers);
+	      if (!bitset_is_empty (&suppliers))
 		{
-		  BITSET_CLEAR (suppliers);
-		  qo_get_null_suppliers_of_nodes (env, on_node, &(QO_TERM_NODES (term)), &suppliers);
-		  if (!bitset_is_empty (&suppliers))
-		    {
-		      QO_TERM_CLASS (term) = QO_TC_DURING_JOIN;
-		    }
+		  QO_TERM_CLASS (term) = QO_TC_DURING_JOIN;
+		  continue;
 		}
-	      continue;
 	    }
 
-	  if (QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
+	  if (QO_NODE_PT_JOIN_TYPE (on_node) == PT_JOIN_INNER || QO_NODE_IS_SEMI_ANTI_JOIN (on_node))
 	    {
-	      /* anti: structurally inner, qo_classify_antijoin_terms () classifies its ON terms */
+	      /* inner / semi / anti: structurally inner, no outer-join classification */
 	      continue;
 	    }
 
@@ -7692,7 +7851,8 @@ qo_classify_outerjoin_terms (QO_ENV * env)
  *   return:
  *   env(in):
  *
- * Note: qo_classify_outerjoin_terms () skips the ON-clause terms of semi/anti joins.
+ * Note: qo_classify_outerjoin_terms () only turns the ON-clause terms of semi/anti joins that read a NULL-padded
+ *   node into during-join terms, and leaves the rest of them to this function.
  *   An anti join emits an outer row only when no inner row satisfies its whole ON clause,
  *   so an ON-clause term that does not read the anti node must not become a sarg of an outer node.
  *
@@ -9259,9 +9419,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      index_entryp->col_num = col_num;
 	      index_entryp->key_type = NULL;
 	      index_entryp->constraints = consp;
-
-	      /* set key limits */
-	      index_entryp->key_limit = (j == -1) ? NULL : QO_UI_KEYLIMIT (uip, j);
 
 	      /* assign seg_idx[] and seg_terms[] */
 	      for (j = 0; j < index_entryp->nsegs; j++)
