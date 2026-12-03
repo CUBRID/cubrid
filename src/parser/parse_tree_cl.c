@@ -1945,8 +1945,9 @@ binarygetin (PARSER_CONTEXT * p)
 int
 pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-#define INITIAL_EXTENT 512
-#define DELTA          512
+  /* most parses push one statement, so the stack starts small and doubles as it fills; an outgrown stack stays in
+   * the parser's memory until parser_free_parser */
+#define INITIAL_EXTENT 16
 
   int new_siz, old_siz;
   PT_NODE **new_stk;
@@ -1961,7 +1962,7 @@ pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       /* expand the node_stack */
       old_siz = parser->stack_size;
-      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz + DELTA;
+      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz * 2;
       new_stk = (PT_NODE **) parser_alloc (parser, new_siz * sizeof (PT_NODE *));
       if (!new_stk)
 	{
