@@ -8473,8 +8473,9 @@ vacuum_is_oos_deferral (int error_code)
 
 //
 // vacuum_reset_data_after_copydb () - reset vacuum data after copydb. the source database was completely vacuumed
-//                                     before the copy (xboot_copy refuses to copy otherwise), so there should be no
-//                                     actual data; however, last_blockid remains set in first data entry
+//                                     before the copy (xboot_copy refuses to copy otherwise, unless vacuum is
+//                                     disabled), so there should be no actual data; however, last_blockid remains
+//                                     set in first data entry
 //
 int
 vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)

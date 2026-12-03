@@ -3450,7 +3450,8 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
 
   /* Look at the slot before reading it: a rerun that finds its chunk already deleted is an expected outcome, not an
    * error. spage_get_record and spage_get_record_type check for an unknown slot, which writes to the error log for a
-   * deleted slot (an error, or an assertion notification in release builds); spage_get_slot checks only the range. */
+   * deleted slot (an error, and in release builds also an assertion notification); spage_get_slot checks only the
+   * range. */
   const SPAGE_SLOT *slot_p = spage_get_slot (page_out, expected.head_oid.slotid);
   if (slot_p == NULL || slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED)
     {
