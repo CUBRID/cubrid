@@ -1228,8 +1228,8 @@ db_compile_environment_version (void)
   return compile_env_version;
 }
 
-/* the values bound to the user's host variables, as before the first bind; the auto-parameterized constants after
- * them are the statement's own */
+/* the values bound to the user's host variables and the copies of them that derived positions hold, as before the
+ * first bind; the auto-parameterized constants are the statement's own */
 static void
 db_clear_parser_bind_values (PARSER_CONTEXT * parser)
 {
@@ -1237,9 +1237,12 @@ db_clear_parser_bind_values (PARSER_CONTEXT * parser)
     {
       return;
     }
-  for (int i = 0; i < parser->host_var_count; i++)
+  for (int i = 0; i < parser->host_var_count + parser->auto_param_count; i++)
     {
-      pr_clear_value (&parser->host_variables[i]);
+      if (i < parser->host_var_count || pt_is_derived_host_var (parser, i))
+	{
+	  pr_clear_value (&parser->host_variables[i]);
+	}
     }
   parser->flag.set_host_var = 0;
 }
