@@ -8395,7 +8395,7 @@ loop:
 #endif /* SERVER_MODE */
 
   /*
-   * Step 3: (server only) wait until no checkpoint and no no-logging index build is running, then block checkpoints.
+   * Step 3 (server only): wait until no checkpoint and no no-logging index build is running, then block checkpoints.
    * Read the checkpoint LSA and the log end where the page copy starts.
    */
   // actually, it is not really necessary for SA but just for code consistency.
@@ -8719,8 +8719,8 @@ loop:
 
   /*
    * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
-   * volumes, in this order. After the first pass of the loop (bkup_in_progress), an error removes this backup and
-   * every backup volume of this level and higher.
+   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
+   * counts), an error removes the backup volumes this backup has written. An error before that leaves them on disk.
    */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
@@ -8773,7 +8773,8 @@ loop:
 	case LOG_DBLOG_INFO_VOLID:
 	case LOG_DBLOG_BKUPINFO_VOLID:
 	  /*
-	   * These information volumes are backed-up at the very end.
+	   * The log information volume is copied in step 8. The backup
+	   * information file is not copied; step 8 and step 10 rewrite it.
 	   */
 	  volid++;
 	  continue;
@@ -8821,8 +8822,8 @@ loop:
 
   /*
    * Step 8: under LOG_CS, flush the log, choose the archives this backup needs and pin them (the pin is server only),
-   * copy the log information volume and the active log, and stamp end_time. Every error inside exits LOG_CS before it
-   * jumps to the error label.
+   * copy the log information volume, write the backup information file, copy the active log, then stamp end_time and
+   * wait for the next second. Every error inside exits LOG_CS before it jumps to the error label.
    */
 
   /* at here, diable multi-thread usage for fast Log copy */
@@ -8991,7 +8992,7 @@ loop:
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_BACKUP_CS_EXIT, 1, log_Name_active);
 
-  /* Step 9: out of LOG_CS, copy the pinned archives. */
+  /* Step 9: out of LOG_CS, copy the archives chosen in step 8. */
   if (first_arv_needed >= 0 && first_arv_needed <= last_arv_needed)
     {
       /* Once per backup: the only trace of a phase that ER_LOG_BACKUP_CS_ENTER and _EXIT no longer bracket. */
@@ -9028,9 +9029,9 @@ loop:
       goto error;
     }
 
-  /* Past the last point that can destroy the backup: every error path above calls fileio_abort_backup (), which
-   * removes all backup volumes of this level. Recording only here makes the outcome atomic with nothing to undo -
-   * a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
+  /* Past the last point that can destroy the backup: every error path above (after step 1) leaves through the error
+   * label before the log header records this backup. Recording only here makes the outcome atomic with nothing to
+   * undo - a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
    * point.
    *
    * The active log image was copied before this, so it carries the previous backup's record. Taking an
@@ -9076,8 +9077,8 @@ loop:
 
   /*
    * Step 12: clean up. With false, fileio_abort_backup () ends the session without removing the backup volumes.
-   * Then let checkpoints run again and clear the backup flags. The error label below does the same, and also removes
-   * this backup and every backup volume of this level and higher when bkup_in_progress is set.
+   * Then (server only) let checkpoints run again and clear the backup flags. The error label below does the same, and
+   * also removes the backup volumes this backup has written when bkup_in_progress is set.
    */
   fileio_abort_backup (thread_p, &session, false);
 
