@@ -363,9 +363,14 @@ namespace parallel_scan
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
 	int index;
+	tl.list_id_header_p = nullptr;
 	tl.tpl_buf.tpl = (char *)db_private_alloc (thread_p, DB_PAGESIZE);
 	if (tl.tpl_buf.tpl == nullptr)
 	  {
+	    if (er_errid () == NO_ERROR)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_PAGESIZE);
+	      }
 	    m_err_messages_p->move_top_error_message_to_this();
 	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	    return;
@@ -532,7 +537,11 @@ namespace parallel_scan
 	    db_private_free_and_init (thread_p, tl.tpl_buf.tpl);
 	    tl.tpl_buf.size = 0;
 	  }
-	assert (tl.list_id_header_p != nullptr);
+	if (tl.list_id_header_p == nullptr)
+	  {
+	    /* write_initialize () failed before claiming a list_id_header slot */
+	    return;
+	  }
 	if (tl.list_id_header_p->m_list_id_p != nullptr)
 	  {
 	    qfile_close_list (thread_p, tl.list_id_header_p->m_list_id_p);
@@ -571,6 +580,12 @@ namespace parallel_scan
 	VPID next_vpid;
 	do
 	  {
+	    parallel_query::interrupt::interrupt_code code = m_interrupt_p->get_code ();
+	    if (code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+		&& code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
+	      {
+		break;
+	      }
 	    found = false;
 	    ended_count = 0;
 	    for (int i = 0; i < m_parallelism; i++)
@@ -656,25 +671,38 @@ namespace parallel_scan
       {
 	assert (list_id != nullptr);
 	assert (list_id->last_pgptr == nullptr);
-	if (list_id->tuple_cnt > 0)
+	if (error == NO_ERROR && list_id->tuple_cnt > 0)
 	  {
 	    if (tmp_merged_list == nullptr)
 	      {
 		tmp_merged_list = list_id;
+		continue;
 	      }
-	    else if (qfile_connect_list (thread_p, tmp_merged_list, list_id) != NO_ERROR)
+	    if (qfile_connect_list (thread_p, tmp_merged_list, list_id) == NO_ERROR)
 	      {
-		error = ER_FAILED;
+		continue;
 	      }
+	    /* a page fix fails once another job interrupted the transaction (CBRD-28416). No list is connected after a
+	     * failure, as px_merge_join does: a later connect would succeed over the error left set
+	     * (ASSERT_NO_ERROR_OR_INTERRUPTED () of qfile_connect_list ()) */
+	    error = ER_FAILED;
 	  }
-	else
-	  {
-	    qfile_destroy_list (thread_p, list_id);
-	    QFILE_FREE_AND_INIT_LIST_ID (list_id);
-	  }
-	list_id = nullptr;
+	/* an empty list, the one not chained and every one after it: lists is cleared below, so nothing else would
+	 * destroy them -- their count would stay on the main thread */
+	qfile_destroy_list (thread_p, list_id);
+	QFILE_FREE_AND_INIT_LIST_ID (list_id);
       }
     lists.clear();
+    if (error != NO_ERROR)
+      {
+	/* dest is left as it was: the merged list and the lists chained to it have no other owner */
+	if (tmp_merged_list != nullptr)
+	  {
+	    qfile_destroy_list (thread_p, tmp_merged_list);
+	    QFILE_FREE_AND_INIT_LIST_ID (tmp_merged_list);
+	  }
+	return error;
+      }
     if (tmp_merged_list != nullptr)
       {
 	if (dest->tuple_cnt > 0)
@@ -685,7 +713,10 @@ namespace parallel_scan
 	      }
 	    if (qfile_connect_list (thread_p, dest, tmp_merged_list) != NO_ERROR)
 	      {
+		/* not chained to dest: the merged list and the lists chained to it have no other owner */
 		error = ER_FAILED;
+		qfile_destroy_list (thread_p, tmp_merged_list);
+		QFILE_FREE_AND_INIT_LIST_ID (tmp_merged_list);
 	      }
 	  }
 	else
@@ -873,6 +904,12 @@ namespace parallel_scan
 		get_valid_read_spec ();
 		if (m_.current_read_spec == nullptr)
 		  {
+		    parallel_query::interrupt::interrupt_code code = m_interrupt_p->get_code ();
+		    if (code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+			&& code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
+		      {
+			return S_ERROR;
+		      }
 		    return S_END;
 		  }
 	      }
@@ -2380,7 +2417,10 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    free_and_init (list_id_p);
+		    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		     * the clear of cur_agg_p->list_id below only drops the descriptor */
+		    qfile_destroy_list (thread_p, list_id_p);
+		    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 		  }
 		qfile_clear_list_id (cur_agg_p->list_id);
 		return;
@@ -2445,7 +2485,10 @@ namespace parallel_scan
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		free_and_init (list_id_p);
+		/* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		 * the clear of cur_agg_p->list_id below only drops the descriptor */
+		qfile_destroy_list (thread_p, list_id_p);
+		QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 	      }
 	    qfile_clear_list_id (cur_agg_p->list_id);
 	  }
@@ -2514,7 +2557,10 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    free_and_init (list_id_p);
+		    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		     * the clear of cur_agg_p->list_id below only drops the descriptor */
+		    qfile_destroy_list (thread_p, list_id_p);
+		    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 		  }
 		qfile_clear_list_id (cur_agg_p->list_id);
 	      }

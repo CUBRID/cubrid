@@ -6816,6 +6816,10 @@ la_apply_statement_log (LA_ITEM * item)
     case CUBRID_STMT_DROP_SYNONYM:
     case CUBRID_STMT_RENAME_SYNONYM:
 
+    case CUBRID_STMT_ALTER_SENSITIVITY_LABEL:
+    case CUBRID_STMT_CREATE_SENSITIVITY_LABEL:
+    case CUBRID_STMT_DROP_SENSITIVITY_LABEL:
+
     case CUBRID_STMT_TRUNCATE:
 
       /* TODO: check it */
@@ -6846,9 +6850,7 @@ la_apply_statement_log (LA_ITEM * item)
 	}
 
       // *INDENT-OFF*
-      if (item->item_type == CUBRID_STMT_ALTER_STORED_PROCEDURE
-	   || item->item_type == CUBRID_STMT_DROP_STORED_PROCEDURE
-	   || item->item_type == CUBRID_STMT_CREATE_USER
+      if (item->item_type == CUBRID_STMT_CREATE_USER
 	   || item->item_type == CUBRID_STMT_ALTER_USER
 	   || item->item_type == CUBRID_STMT_DROP_USER)
 	{
