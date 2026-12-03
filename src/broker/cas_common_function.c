@@ -158,8 +158,8 @@ static const struct
   {"JSON", bind_write_string},		/* CCI_U_TYPE_JSON */
   {"BFILE", bind_write_lob},		/* CCI_U_TYPE_BFILE */
   {"CFILE", bind_write_lob},		/* CCI_U_TYPE_CFILE */
-  {"INTERNAL_BLOB_UPLOAD", bind_write_internal_lob_upload},	/* CCI_U_TYPE_INTERNAL_BLOB_UPLOAD */
-  {"INTERNAL_CLOB_UPLOAD", bind_write_internal_lob_upload},	/* CCI_U_TYPE_INTERNAL_CLOB_UPLOAD */
+  {"BLOB_UPLOAD", bind_write_internal_lob_upload},	/* CCI_U_TYPE_INTERNAL_BLOB_UPLOAD */
+  {"CLOB_UPLOAD", bind_write_internal_lob_upload},	/* CCI_U_TYPE_INTERNAL_CLOB_UPLOAD */
 };
 /* *INDENT-ON* */
 
@@ -496,7 +496,7 @@ static void
 bind_write_internal_lob_upload (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
 				INTL_CODESET charset)
 {
-  BIND_PRINT (line, header, "%s", "<streamed internal LOB>");
+  BIND_PRINT (line, header, "%s", "<streamed LOB>");
 }
 
 void

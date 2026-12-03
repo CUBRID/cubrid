@@ -203,14 +203,14 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
 
   if (error_code == NULL || config == NULL || config_len < 0)
     {
-      return internal_lob_dml_config_error (error_code, "invalid internal LOB DML configuration");
+      return internal_lob_dml_config_error (error_code, "invalid LOB DML configuration");
     }
   *error_code = NO_ERROR;
   ptr = const_cast<char *> (config);
   end = ptr + config_len;
   if (config_len < OR_INT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE)
     {
-      return internal_lob_dml_config_error (error_code, "incomplete internal LOB DML configuration");
+      return internal_lob_dml_config_error (error_code, "incomplete LOB DML configuration");
     }
 
   ptr = or_unpack_int (ptr, &version);
@@ -228,7 +228,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
       || end - ptr < (std::ptrdiff_t) slot_count * INTERNAL_LOB_DML_SLOT_CONFIG_SIZE
       || end - ptr - (std::ptrdiff_t) slot_count * INTERNAL_LOB_DML_SLOT_CONFIG_SIZE != dbval_data_size)
     {
-      return internal_lob_dml_config_error (error_code, "invalid internal LOB DML configuration");
+      return internal_lob_dml_config_error (error_code, "invalid LOB DML configuration");
     }
 
   /* END unpacks dbval_count values from the data, and a packed value takes at least one int */

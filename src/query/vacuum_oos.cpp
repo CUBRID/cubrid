@@ -214,7 +214,7 @@ vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid
       if (vfids[i] == NULL || VFID_ISNULL (vfids[i]))
 	{
 	  vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "%s reference %d|%d|%d without its file; skipped (bounded leak)",
-			       i == 0 ? "OOS" : "Internal LOB", OID_AS_ARGS (&refs[i]->front ().head_oid));
+			       i == 0 ? "OOS" : "LOB", OID_AS_ARGS (&refs[i]->front ().head_oid));
 	  assert (false);
 	  continue;
 	}

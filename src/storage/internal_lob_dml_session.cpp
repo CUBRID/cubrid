@@ -55,12 +55,12 @@ internal_lob_repl_tracking_mark (THREAD_ENTRY *thread_p, internal_lob_repl_track
 
   if (thread_p == NULL)
     {
-      return stream_session_set_error ("missing server thread for internal LOB replication tracking");
+      return stream_session_set_error ("missing server thread for LOB replication tracking");
     }
   tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   if (tdes == NULL)
     {
-      return stream_session_set_error ("missing transaction for internal LOB replication tracking");
+      return stream_session_set_error ("missing transaction for LOB replication tracking");
     }
 
   tracking.oid_start = thread_p->oos_oids.size ();
@@ -79,13 +79,13 @@ internal_lob_repl_tracking_capture (THREAD_ENTRY *thread_p, internal_lob_repl_tr
 
   if (thread_p == NULL)
     {
-      return stream_session_set_error ("missing server thread for internal LOB replication tracking");
+      return stream_session_set_error ("missing server thread for LOB replication tracking");
     }
   tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   if (tdes == NULL || tracking.oid_start > thread_p->oos_oids.size ()
       || tracking.lsa_start > tdes->oos_insert_lsa_queue.m_queue.size ())
     {
-      return stream_session_set_error ("invalid internal LOB replication tracking state");
+      return stream_session_set_error ("invalid LOB replication tracking state");
     }
 
   tracking.oids.insert (tracking.oids.end (), thread_p->oos_oids.begin () + tracking.oid_start,
@@ -108,12 +108,12 @@ internal_lob_repl_tracking_restore (THREAD_ENTRY *thread_p, internal_lob_repl_tr
 
   if (thread_p == NULL)
     {
-      return stream_session_set_error ("missing server thread for internal LOB replication tracking");
+      return stream_session_set_error ("missing server thread for LOB replication tracking");
     }
   tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   if (tdes == NULL)
     {
-      return stream_session_set_error ("missing transaction for internal LOB adoption");
+      return stream_session_set_error ("missing transaction for LOB adoption");
     }
 
   for (const LOG_LSA &lsa : tracking.lsas)
@@ -151,7 +151,7 @@ internal_lob_dml_staging_context::init (THREAD_ENTRY *thread_p)
 {
   if (m_initialized || m_slots.empty ())
     {
-      return stream_session_set_error ("invalid internal LOB DML slot configuration");
+      return stream_session_set_error ("invalid LOB DML slot configuration");
     }
 
   for (slot_state &slot : m_slots)
@@ -167,7 +167,7 @@ internal_lob_dml_staging_context::init (THREAD_ENTRY *thread_p)
 	      && (slot.config.data_length < 0 || slot.config.logical_length < 0
 		  || OID_ISNULL (&slot.config.class_oid))))
 	{
-	  return stream_session_set_error ("invalid internal LOB DML slot metadata");
+	  return stream_session_set_error ("invalid LOB DML slot metadata");
 	}
 
       slot.direct_enabled = (slot.config.flags & INTERNAL_LOB_DML_SLOT_FLAG_DIRECT_REVERSE) != 0;
@@ -178,7 +178,7 @@ internal_lob_dml_staging_context::init (THREAD_ENTRY *thread_p)
     {
       if (thread_p == NULL)
 	{
-	  return stream_session_set_error ("direct internal LOB DML requires a server transaction");
+	  return stream_session_set_error ("direct LOB DML requires a server transaction");
 	}
 
       for (slot_state &slot : m_slots)
@@ -297,14 +297,14 @@ internal_lob_dml_staging_context::receive_lob_chunk (THREAD_ENTRY *thread_p, int
   if (!m_initialized || m_finished || slot_index < 0 || slot_index >= (int) m_slots.size () || offset < 0
       || data_len < 0 || (data_len > 0 && data == NULL))
     {
-      return stream_session_set_error ("invalid internal LOB DML payload chunk");
+      return stream_session_set_error ("invalid LOB DML payload chunk");
     }
 
   slot = &m_slots[slot_index];
   if (slot->received > DB_MAX_INTERNAL_LOB_LENGTH - data_len
       || (slot->config.data_length >= 0 && slot->received + data_len > slot->config.data_length))
     {
-      return stream_session_set_error ("internal LOB DML payload exceeds declared length");
+      return stream_session_set_error ("LOB DML payload exceeds declared length");
     }
 
   next_size = slot->received + data_len;
@@ -314,7 +314,7 @@ internal_lob_dml_staging_context::receive_lob_chunk (THREAD_ENTRY *thread_p, int
 
       if (thread_p == NULL || data_len == 0)
 	{
-	  return stream_session_set_error ("invalid direct internal LOB DML payload chunk");
+	  return stream_session_set_error ("invalid direct LOB DML payload chunk");
 	}
       error = internal_lob_repl_tracking_mark (thread_p, slot->direct_tracking);
       if (error != NO_ERROR)
@@ -339,7 +339,7 @@ internal_lob_dml_staging_context::receive_lob_chunk (THREAD_ENTRY *thread_p, int
 
   if (offset != slot->received)
     {
-      return stream_session_set_error ("non-contiguous internal LOB DML payload");
+      return stream_session_set_error ("non-contiguous LOB DML payload");
     }
 
   if (data_len > 0)
@@ -352,7 +352,7 @@ internal_lob_dml_staging_context::receive_lob_chunk (THREAD_ENTRY *thread_p, int
 	}
       if (slot->spool_base + slot->received != m_spool.size ())
 	{
-	  return stream_session_set_error ("non-contiguous internal LOB DML payload");
+	  return stream_session_set_error ("non-contiguous LOB DML payload");
 	}
       error = m_spool.append (thread_p, data, data_len);
       if (error != NO_ERROR)
@@ -369,7 +369,7 @@ internal_lob_dml_staging_context::validate_slot (const slot_state &slot) const
 {
   if (slot.config.data_length >= 0 && slot.received != slot.config.data_length)
     {
-      return stream_session_set_error ("incomplete internal LOB DML payload");
+      return stream_session_set_error ("incomplete LOB DML payload");
     }
   if (slot.config.type == DB_TYPE_BLOB && slot.config.logical_length >= 0
       && !internal_lob_is_valid_blob_bit_length (slot.received, slot.config.logical_length))
@@ -395,13 +395,13 @@ internal_lob_dml_staging_context::consume_lob_slot (THREAD_ENTRY *thread_p, int 
 
   if (!m_initialized || m_finished || slot_index < 0 || slot_index >= (int) m_slots.size ())
     {
-      return stream_session_set_error ("invalid internal LOB DML slot consumption");
+      return stream_session_set_error ("invalid LOB DML slot consumption");
     }
 
   slot = &m_slots[slot_index];
   if (slot->config.type != expected_type)
     {
-      return stream_session_set_error ("internal LOB DML slot type mismatch");
+      return stream_session_set_error ("LOB DML slot type mismatch");
     }
   error = validate_slot (*slot);
   if (error != NO_ERROR)
@@ -463,7 +463,7 @@ internal_lob_dml_staging_context::finish_dml (THREAD_ENTRY *thread_p, std::int64
 
   if (!m_initialized || m_finished)
     {
-      return stream_session_set_error ("internal LOB DML context is not active");
+      return stream_session_set_error ("LOB DML context is not active");
     }
   for (slot_state &slot : m_slots)
     {
@@ -540,7 +540,7 @@ internal_lob_dml_session::init (internal_lob_dml_context *context, int slot_coun
 {
   if (context == NULL || slot_count <= 0 || m_context != NULL)
     {
-      return stream_session_set_error ("invalid internal LOB DML stream configuration");
+      return stream_session_set_error ("invalid LOB DML stream configuration");
     }
 
   m_context = context;
@@ -557,18 +557,18 @@ internal_lob_dml_session::receive_chunk (THREAD_ENTRY *thread_p, const char *dat
 
   if (!m_active || m_context == NULL)
     {
-      return stream_session_set_error ("internal LOB DML stream is not active");
+      return stream_session_set_error ("LOB DML stream is not active");
     }
   if (data == NULL || data_len < INTERNAL_LOB_DML_FRAME_HEADER_SIZE)
     {
-      return stream_session_set_error ("invalid internal LOB DML stream frame");
+      return stream_session_set_error ("invalid LOB DML stream frame");
     }
 
   slot = OR_GET_INT (data);
   OR_GET_INT64 (data + OR_INT_SIZE, &offset);
   if (slot < 0 || slot >= m_slot_count)
     {
-      return stream_session_set_error ("invalid internal LOB DML stream slot");
+      return stream_session_set_error ("invalid LOB DML stream slot");
     }
 
   try
@@ -589,11 +589,11 @@ internal_lob_dml_session::consume_lob_slot (THREAD_ENTRY *thread_p, int slot, co
 {
   if (!m_active || m_context == NULL)
     {
-      return stream_session_set_error ("internal LOB DML stream is not active");
+      return stream_session_set_error ("LOB DML stream is not active");
     }
   if (slot < 0 || slot >= m_slot_count)
     {
-      return stream_session_set_error ("invalid internal LOB DML stream slot");
+      return stream_session_set_error ("invalid LOB DML stream slot");
     }
 
   try
@@ -614,7 +614,7 @@ internal_lob_dml_session::finish (THREAD_ENTRY *thread_p, stream_result *result)
 
   if (!m_active || m_context == NULL || result == NULL)
     {
-      return stream_session_set_error ("internal LOB DML stream is not active");
+      return stream_session_set_error ("LOB DML stream is not active");
     }
 
   try

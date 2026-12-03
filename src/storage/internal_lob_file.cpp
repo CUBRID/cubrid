@@ -1103,7 +1103,7 @@ internal_lob_spool_range_reader (void *ctx, DB_BIGINT offset, char *buf, int siz
   if (range == NULL || range->spool == NULL || buf == NULL || size <= 0 || offset < 0
       || offset > range->length - size)
     {
-      return stream_session_set_error ("invalid internal LOB staged range read");
+      return stream_session_set_error ("invalid LOB staged range read");
     }
   return range->spool->read (thread_get_thread_entry_info (), range->base + offset, buf, size, range->cursor);
 }

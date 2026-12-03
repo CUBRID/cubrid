@@ -444,7 +444,7 @@ query_initialize_internal_lob_dml_input (const DB_VALUE * value, INTERNAL_LOB_DM
       if (input->data_length < 0 || input->data_length > DB_MAX_INTERNAL_LOB_LENGTH
 	  || input->logical_length < 0 || (input->data_length > 0 && input->data == NULL))
 	{
-	  return stream_session_set_error ("invalid materialized internal LOB DML payload");
+	  return stream_session_set_error ("invalid materialized LOB DML payload");
 	}
       return NO_ERROR;
     }
@@ -454,7 +454,7 @@ query_initialize_internal_lob_dml_input (const DB_VALUE * value, INTERNAL_LOB_DM
        && !query_parse_internal_lob_file_source (value, input))
       || (marker == DB_VALUE_INTERNAL_LOB_MARKER_PENDING && !query_parse_internal_lob_pending_source (value, input)))
     {
-      return stream_session_set_error ("invalid external internal LOB DML source marker");
+      return stream_session_set_error ("invalid external LOB DML source marker");
     }
 
   input->elo.size = -1;
@@ -609,7 +609,7 @@ query_prepare_internal_lob_dml_inputs (int var_cnt, const DB_VALUE * varptr, con
     }
   if (slot_count > 1024)
     {
-      return stream_session_set_error ("too many internal LOB DML payload slots");
+      return stream_session_set_error ("too many LOB DML payload slots");
     }
 
   stream_values = (DB_VALUE *) malloc ((size_t) var_cnt * sizeof (DB_VALUE));
@@ -1191,7 +1191,7 @@ query_set_one_shot_plan_key (COMPILE_CONTEXT * context)
   static CUB_THREAD_LOCAL unsigned int one_shot_count = 0;
   static CUB_THREAD_LOCAL char hash_text[64];
 
-  snprintf (hash_text, sizeof (hash_text), "internal LOB one-shot DML %d %u", tm_Tran_index, ++one_shot_count);
+  snprintf (hash_text, sizeof (hash_text), "LOB one-shot DML %d %u", tm_Tran_index, ++one_shot_count);
   context->sql_hash_text = hash_text;
   /* insert even if the key were taken: never run another statement's plan */
   context->recompile_xasl = true;

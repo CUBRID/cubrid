@@ -7347,16 +7347,15 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 	is_internal_lob = true;
 	if (attrid == NULL_ATTRID)
 	  {
-	    return locator_oos_repl_reject ("missing target attribute for replicated Internal LOB insert");
+	    return locator_oos_repl_reject ("missing target attribute for replicated LOB insert");
 	  }
 	if (repl_tdes == NULL)
 	  {
-	    return locator_oos_repl_reject ("missing transaction while applying a replicated internal LOB chunk");
+	    return locator_oos_repl_reject ("missing transaction while applying a replicated LOB chunk");
 	  }
 	if (!heap_internal_lob_find_vfid (thread_p, &hfid, &vfid, true))
 	  {
-	    return locator_oos_repl_fail (er_errid (),
-					  "failed to find or create Internal LOB file for replication insert");
+	    return locator_oos_repl_fail (er_errid (), "failed to find or create LOB file for replication insert");
 	  }
 
 	memcpy (&master_header, recdes->data, OOS_RECORD_HEADER_SIZE);
@@ -7370,8 +7369,7 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 	    if (chain == NULL || chain->total_data_length != master_header.total_data_length
 		|| chain->last_chunk_index != master_header.chunk_index + 1)
 	      {
-		return
-		  locator_oos_repl_reject ("replicated internal LOB chunk does not continue the chain applied so far");
+		return locator_oos_repl_reject ("replicated LOB chunk does not continue the chain applied so far");
 	      }
 	    slave_next_oid = chain->last_chunk_oid;
 	    slave_next_stamp = chain->last_chunk_identity_stamp;
@@ -7385,7 +7383,7 @@ locator_oos_insert_force (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * rec
 				  slave_next_stamp, oos_oid, &chunk_identity_stamp);
 	if (error_code != NO_ERROR)
 	  {
-	    return locator_oos_repl_fail (error_code, "failed to insert replicated internal LOB chunk");
+	    return locator_oos_repl_fail (error_code, "failed to insert replicated LOB chunk");
 	  }
 
 	/* Remember where this chunk landed: the next one links to it and the one that arrives last
@@ -18127,7 +18125,7 @@ for (int attrid:thread_p->oos_attrids)
 	      if (chain_index < 0 || repl_tdes->oos_repl_lob_chains[chain_index].last_chunk_index != 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
-			  "no complete internal LOB chunk chain for the target attribute");
+			  "no complete LOB chunk chain for the target attribute");
 		  error = ER_HA_GENERIC_ERROR;
 		  goto end;
 		}

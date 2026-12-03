@@ -13025,13 +13025,13 @@ internal_lob_dml_make_slot_value (DB_VALUE * value, DB_TYPE type, int slot)
 
   if (value == NULL || (type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || slot < 0)
     {
-      return stream_session_set_error ("invalid internal LOB DML slot value");
+      return stream_session_set_error ("invalid LOB DML slot value");
     }
 
   marker_len = snprintf (marker_text, sizeof (marker_text), INTERNAL_LOB_DML_SLOT_PREFIX "%d", slot);
   if (marker_len <= 0 || marker_len >= (int) sizeof (marker_text))
     {
-      return stream_session_set_error ("internal LOB DML slot value is too large");
+      return stream_session_set_error ("LOB DML slot value is too large");
     }
 
   return db_make_internal_lob_marker_value (value, type, marker_text, marker_len,
@@ -13058,7 +13058,7 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
       || client_cache_time == NULL || query_timeout < 0 || slot_configs == NULL || slot_count <= 0
       || slot_count > 1024 || IS_QUERY_EXECUTE_WITH_COMMIT (query_flag) || IS_TRAN_AUTO_COMMIT (query_flag))
     {
-      return stream_session_set_error ("invalid internal LOB DML client configuration");
+      return stream_session_set_error ("invalid LOB DML client configuration");
     }
 
   for (int i = 0; i < dbval_count; i++)
@@ -13075,7 +13075,7 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
       packed_dbvals_size += OR_VALUE_ALIGNED_SIZE ((DB_VALUE *) & dbvals[i]);
       if (packed_dbvals_size > INT_MAX)
 	{
-	  return stream_session_set_error ("internal LOB DML parameter data is too large");
+	  return stream_session_set_error ("LOB DML parameter data is too large");
 	}
     }
 
@@ -13083,7 +13083,7 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
     + (size_t) slot_count *INTERNAL_LOB_DML_SLOT_CONFIG_SIZE + packed_dbvals_size;
   if (config_size > INT_MAX)
     {
-      return stream_session_set_error ("internal LOB DML configuration is too large");
+      return stream_session_set_error ("LOB DML configuration is too large");
     }
 
   config = (char *) malloc (config_size);
@@ -13143,7 +13143,7 @@ exit:
   return error;
 #else /* SA_MODE */
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_UNIMPLEMENTED, 1,
-	  "internal LOB DML stream is only used in client/server mode");
+	  "LOB DML stream is only used in client/server mode");
   return ER_DB_UNIMPLEMENTED;
 #endif /* CS_MODE */
 }
@@ -13160,7 +13160,7 @@ internal_lob_dml_from_send_data (int slot, DB_BIGINT offset, const char *data, i
   if (slot < 0 || offset < 0 || data_len < 0 || (data_len > 0 && data == NULL)
       || data_len > INT_MAX - frame_header_size)
     {
-      return stream_session_set_error ("invalid internal LOB DML payload frame");
+      return stream_session_set_error ("invalid LOB DML payload frame");
     }
 
   frame = (char *) malloc ((size_t) frame_header_size + data_len);
@@ -13180,7 +13180,7 @@ internal_lob_dml_from_send_data (int slot, DB_BIGINT offset, const char *data, i
   return error;
 #else /* SA_MODE */
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_UNIMPLEMENTED, 1,
-	  "internal LOB DML stream is only used in client/server mode");
+	  "LOB DML stream is only used in client/server mode");
   return ER_DB_UNIMPLEMENTED;
 #endif /* CS_MODE */
 }
@@ -13230,7 +13230,7 @@ internal_lob_dml_from_end (INT64 * count)
 #else /* SA_MODE */
   *count = 0;
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DB_UNIMPLEMENTED, 1,
-	  "internal LOB DML stream is only used in client/server mode");
+	  "LOB DML stream is only used in client/server mode");
   return ER_DB_UNIMPLEMENTED;
 #endif /* CS_MODE */
 }
@@ -13477,7 +13477,7 @@ internal_lob_read_authorize (const char *config, int config_len)
       || !internal_lob_marker_parse_locator_fields (config + INTERNAL_LOB_READ_CONFIG_HEADER_SIZE, locator_len,
 						    &fields, &consumed) || consumed != locator_len)
     {
-      return stream_session_set_error ("invalid internal LOB read configuration");
+      return stream_session_set_error ("invalid LOB read configuration");
     }
 
   return internal_lob_locator_check_access (config + INTERNAL_LOB_READ_CONFIG_HEADER_SIZE, locator_len);
@@ -13534,7 +13534,7 @@ internal_lob_read_from_open (const char *locator, int locator_len, INT64 start_o
 
   if (locator == NULL || locator_len <= 0 || locator_len > INT_MAX - INTERNAL_LOB_READ_CONFIG_HEADER_SIZE)
     {
-      return stream_session_set_error ("invalid internal LOB read configuration");
+      return stream_session_set_error ("invalid LOB read configuration");
     }
 
   config_len = INTERNAL_LOB_READ_CONFIG_HEADER_SIZE + locator_len;

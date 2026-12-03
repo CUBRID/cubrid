@@ -4024,13 +4024,13 @@ session_internal_lob_dml_consume (THREAD_ENTRY * thread_p, int slot, const OID *
 
   if (locator == NULL)
     {
-      return stream_session_set_error ("internal LOB DML stream is unavailable");
+      return stream_session_set_error ("LOB DML stream is unavailable");
     }
 
   dml_session_p = dynamic_cast < internal_lob_dml_session * >(session_held_stream_session (thread_p));
   if (dml_session_p == NULL)
     {
-      return stream_session_set_error ("active stream does not own internal LOB DML");
+      return stream_session_set_error ("active stream does not own LOB DML");
     }
 
   return dml_session_p->consume_lob_slot (thread_p, slot, class_oid, expected_type, *locator);
@@ -4044,7 +4044,7 @@ session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIG
 
   if (state_p == NULL || state_p->internal_lob_upload_store_p == NULL || token == NULL)
     {
-      return stream_session_set_error ("internal LOB upload store is unavailable");
+      return stream_session_set_error ("LOB upload store is unavailable");
     }
   return state_p->internal_lob_upload_store_p->begin (type, data_length, logical_length, *token);
 }
@@ -4056,7 +4056,7 @@ session_internal_lob_upload_append (THREAD_ENTRY * thread_p, INT64 token, const 
 
   if (state_p == NULL || state_p->internal_lob_upload_store_p == NULL)
     {
-      return stream_session_set_error ("internal LOB upload store is unavailable");
+      return stream_session_set_error ("LOB upload store is unavailable");
     }
   return state_p->internal_lob_upload_store_p->append (token, data, data_size);
 }
@@ -4068,7 +4068,7 @@ session_internal_lob_upload_end (THREAD_ENTRY * thread_p, INT64 token)
 
   if (state_p == NULL || state_p->internal_lob_upload_store_p == NULL)
     {
-      return stream_session_set_error ("internal LOB upload store is unavailable");
+      return stream_session_set_error ("LOB upload store is unavailable");
     }
   return state_p->internal_lob_upload_store_p->end (token);
 }
@@ -4080,7 +4080,7 @@ session_internal_lob_upload_abort (THREAD_ENTRY * thread_p, INT64 token)
 
   if (state_p == NULL || state_p->internal_lob_upload_store_p == NULL)
     {
-      return stream_session_set_error ("internal LOB upload store is unavailable");
+      return stream_session_set_error ("LOB upload store is unavailable");
     }
   return state_p->internal_lob_upload_store_p->abort (token);
 }
@@ -4126,7 +4126,7 @@ session_internal_lob_upload_consume (THREAD_ENTRY * thread_p, INT64 token, const
 
   if (state_p == NULL || state_p->internal_lob_upload_store_p == NULL || locator == NULL)
     {
-      return stream_session_set_error ("internal LOB upload store is unavailable");
+      return stream_session_set_error ("LOB upload store is unavailable");
     }
   return state_p->internal_lob_upload_store_p->consume (thread_p, token, class_oid, expected_type, *locator);
 }
@@ -4145,11 +4145,11 @@ session_internal_lob_load_consume (THREAD_ENTRY * thread_p, INT64 slot, const OI
 
   if (state_p == NULL || state_p->load_session_p == NULL || locator == NULL)
     {
-      return stream_session_set_error ("internal LOB load slot is unavailable");
+      return stream_session_set_error ("LOB load slot is unavailable");
     }
   return state_p->load_session_p->internal_lob_consume_slot (*thread_p, slot, class_oid, expected_type, *locator);
 #else /* SERVER_MODE */
-  return stream_session_set_error ("internal LOB load slot is unavailable");
+  return stream_session_set_error ("LOB load slot is unavailable");
 #endif /* not SERVER_MODE */
 }
 

@@ -57,7 +57,7 @@ internal_lob_stream_session::receive_chunk (THREAD_ENTRY *thread_p, const char *
 {
   if (!m_active)
     {
-      return stream_session_set_error ("internal LOB stream is not active");
+      return stream_session_set_error ("LOB stream is not active");
     }
   return session_internal_lob_upload_append (thread_p, m_token, data, data_len);
 }
@@ -69,7 +69,7 @@ internal_lob_stream_session::finish (THREAD_ENTRY *thread_p, stream_result *resu
 
   if (!m_active || result == NULL)
     {
-      return stream_session_set_error ("internal LOB stream is not active");
+      return stream_session_set_error ("LOB stream is not active");
     }
 
   error = session_internal_lob_upload_end (thread_p, m_token);
@@ -109,7 +109,7 @@ internal_lob_stream_session_create (THREAD_ENTRY *thread_p, const char *config, 
   /* the transport checked the version (1, the only layout) before calling here */
   if (config == NULL || config_len != INTERNAL_LOB_STREAM_CONFIG_SIZE)
     {
-      *error_code = stream_session_set_error ("invalid internal LOB stream configuration");
+      *error_code = stream_session_set_error ("invalid LOB stream configuration");
       return NULL;
     }
   type = OR_GET_INT (config + OR_INT_SIZE);
@@ -117,7 +117,7 @@ internal_lob_stream_session_create (THREAD_ENTRY *thread_p, const char *config, 
   OR_GET_INT64 (config + OR_INT_SIZE * 2 + OR_INT64_SIZE, &logical_length);
   if (type != INTERNAL_LOB_STREAM_TYPE_BLOB && type != INTERNAL_LOB_STREAM_TYPE_CLOB)
     {
-      *error_code = stream_session_set_error ("invalid internal LOB stream type");
+      *error_code = stream_session_set_error ("invalid LOB stream type");
       return NULL;
     }
 
@@ -218,12 +218,12 @@ internal_lob_read_source_create (THREAD_ENTRY *thread_p, const char *config, int
 
   if (config == NULL || config_len <= INTERNAL_LOB_READ_CONFIG_HEADER_SIZE || OR_GET_INT (config) < 1)
     {
-      *error_code = stream_session_set_error ("invalid internal LOB read configuration");
+      *error_code = stream_session_set_error ("invalid LOB read configuration");
       return NULL;
     }
   if (OR_GET_INT (config) > INTERNAL_LOB_READ_CONFIG_VERSION)
     {
-      *error_code = stream_session_set_error ("internal LOB read configuration newer than version 1");
+      *error_code = stream_session_set_error ("LOB read configuration newer than version 1");
       return NULL;
     }
   OR_GET_INT64 (config + OR_INT_SIZE * 2, &start_offset);
@@ -231,7 +231,7 @@ internal_lob_read_source_create (THREAD_ENTRY *thread_p, const char *config, int
       || !internal_lob_parse_locator_string (config + INTERNAL_LOB_READ_CONFIG_HEADER_SIZE,
 	  config_len - INTERNAL_LOB_READ_CONFIG_HEADER_SIZE, &locator))
     {
-      *error_code = stream_session_set_error ("invalid internal LOB read configuration");
+      *error_code = stream_session_set_error ("invalid LOB read configuration");
       return NULL;
     }
 

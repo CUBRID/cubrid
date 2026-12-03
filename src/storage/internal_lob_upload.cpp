@@ -147,14 +147,14 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
   if ((type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || data_length < -1
       || data_length > DB_MAX_INTERNAL_LOB_LENGTH || logical_length < -1)
     {
-      return stream_session_set_error ("invalid internal LOB upload metadata");
+      return stream_session_set_error ("invalid LOB upload metadata");
     }
   if ((data_length < 0) != (logical_length < 0)
       || (data_length >= 0 && type == DB_TYPE_CLOB && logical_length != data_length)
       || (data_length >= 0 && type == DB_TYPE_BLOB && ((logical_length + 7) / 8) != data_length))
     {
       snprintf (error_message, sizeof (error_message),
-		"inconsistent internal LOB upload lengths (type=%d, data=%lld, logical=%lld)", (int) type,
+		"inconsistent LOB upload lengths (type=%d, data=%lld, logical=%lld)", (int) type,
 		(long long) data_length, (long long) logical_length);
       return stream_session_set_error (error_message);
     }
@@ -216,7 +216,7 @@ internal_lob_upload_store::append (INT64 token, const char *data, int data_size)
       || found->second.received > DB_MAX_INTERNAL_LOB_LENGTH - data_size
       || (found->second.data_length >= 0 && found->second.received > found->second.data_length - data_size))
     {
-      return stream_session_set_error ("invalid internal LOB upload chunk or token");
+      return stream_session_set_error ("invalid LOB upload chunk or token");
     }
   /* only an upload of unknown length grows to a sector in a shared spool; it is copied out first */
   move = found->second.in_shared && found->second.received + data_size >= DB_SECTORSIZE;
@@ -232,7 +232,7 @@ internal_lob_upload_store::append (INT64 token, const char *data, int data_size)
   else if (found->second.in_shared
 	   && found->second.base + found->second.received != found->second.shared->spool.size ())
     {
-      error = stream_session_set_error ("non-contiguous internal LOB upload payload");
+      error = stream_session_set_error ("non-contiguous LOB upload payload");
     }
   if (error == NO_ERROR)
     {
@@ -257,7 +257,7 @@ internal_lob_upload_store::end (INT64 token)
   if (token <= 0 || found == m_payloads.end ()
       || (found->second.data_length >= 0 && found->second.received != found->second.data_length))
     {
-      return stream_session_set_error ("cannot finish incomplete internal LOB upload");
+      return stream_session_set_error ("cannot finish incomplete LOB upload");
     }
   if (found->second.data_length < 0)
     {
@@ -282,7 +282,7 @@ internal_lob_upload_store::abort (INT64 token)
 
   if (token <= 0 || found == m_payloads.end ())
     {
-      return stream_session_set_error ("cannot abort unknown internal LOB upload token");
+      return stream_session_set_error ("cannot abort unknown LOB upload token");
     }
   if (found->second.use_count > 0)
     {
@@ -309,19 +309,19 @@ internal_lob_upload_store::consume (THREAD_ENTRY *thread_p, INT64 token, const O
     auto found = m_payloads.find (token);
     if (token <= 0 || class_oid == NULL)
       {
-	return stream_session_set_error ("invalid internal LOB upload consume arguments");
+	return stream_session_set_error ("invalid LOB upload consume arguments");
       }
     if (found == m_payloads.end ())
       {
-	return stream_session_set_error ("internal LOB upload token does not belong to this session");
+	return stream_session_set_error ("LOB upload token does not belong to this session");
       }
     if (!found->second.complete)
       {
-	return stream_session_set_error ("internal LOB upload is not complete");
+	return stream_session_set_error ("LOB upload is not complete");
       }
     if (found->second.type != expected_type)
       {
-	return stream_session_set_error ("internal LOB upload type does not match the target value");
+	return stream_session_set_error ("LOB upload type does not match the target value");
       }
     /* The staged payload stays: one token can be bound to several records of the same statement (UPDATE of
      * many rows, one value in two columns). */
