@@ -3269,7 +3269,7 @@ db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
  *	 are all empty from constant conditions folded into a value, which has no column: the INSERT failed on the
  *	 number of its columns, CREATE TABLE with no error message and the view with an internal error (CBRD-28385).
  *	 Marked, it folds into one of its empty operands, as a SELECT with a false WHERE stays a query there. A view
- *	 also keeps the queries of its derived tables and CTEs (pt_mark_view_query_stay_queries ()).
+ *	 marks its query when it is read as well (pt_mark_view_query_stay_queries ()).
  */
 static void
 db_mark_statement_stay_queries (PARSER_CONTEXT * parser, PT_NODE * statement)
