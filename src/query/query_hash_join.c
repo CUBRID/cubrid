@@ -1671,6 +1671,7 @@ hjoin_split_qlist (THREAD_ENTRY * thread_p, HASHJOIN_MANAGER * manager, HASHJOIN
     {
       goto error_exit;
     }
+  list_scan_id.is_read_only = false;	/* hjoin_update_tuple_hash_key writes into the scanned page */
 
   while ((scan_code = qfile_scan_list_next (thread_p, &list_scan_id, &tuple_record, PEEK)) == S_SUCCESS)
     {

@@ -152,7 +152,7 @@ namespace parallel_query
 	      break;		/* error_exit */
 	    }
 
-	  page = m_page_iter.get_next_page (&thread_ref, m_shared_info->sector_scan);
+	  page = m_page_iter.get_next_page (&thread_ref, m_shared_info->sector_scan, true /* for_update: the hash key */);
 	  if (page == nullptr)
 	    {
 	      /* a failed fetch, not the end: the iterator says which (a stale error on the thread would not) */
