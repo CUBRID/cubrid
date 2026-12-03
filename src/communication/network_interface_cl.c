@@ -13576,7 +13576,7 @@ internal_lob_read_from_open (const char *locator, int locator_len, INT64 start_o
   error = stream_kind_client_authorize (STREAM_KIND_INTERNAL_LOB_READ, config, config_len);
   if (error == NO_ERROR)
     {
-      /* SA runs the core in this process, on a table its transaction end purges (tran_server_end_streams) */
+      /* SA runs the core in this process, on a table its transaction end purges (session_end_tran_streams) */
       THREAD_ENTRY *thread_p = enter_server ();
       stream_handle_table *handles = session_sa_stream_handles ();
 

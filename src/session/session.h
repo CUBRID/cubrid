@@ -114,9 +114,6 @@ extern bool session_is_pl_session_running (THREAD_ENTRY * thread_p);
 extern bool session_is_pl_callback (THREAD_ENTRY * thread_p);
 extern void session_clear_pl_session_interrupt (THREAD_ENTRY * thread_p);
 
-#if !defined (SERVER_MODE)
-extern stream_handle_table *session_sa_stream_handles (void);
-#endif /* !SERVER_MODE */
 extern bool session_has_internal_lob_dml_stream (THREAD_ENTRY * thread_p);
 extern int session_internal_lob_dml_consume (THREAD_ENTRY * thread_p, int slot, const OID * class_oid,
 					     DB_TYPE expected_type, INTERNAL_LOB_LOCATOR * locator);

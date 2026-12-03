@@ -4001,22 +4001,6 @@ session_get_pl_session (THREAD_ENTRY * thread_p, REFPTR (PL_SESSION, pl_session_
   return error;
 }
 
-#if !defined (SERVER_MODE)
-/*
- * session_sa_stream_handles () - The download handles of SA, which has one client and no connection
- *
- *   One table for the process, so a transaction end purges it without a session lookup that could set an error
- *   inside the commit. Never freed, as it may hold handles at exit.
- */
-stream_handle_table *
-session_sa_stream_handles (void)
-{
-  static stream_handle_table *table = new stream_handle_table ();
-
-  return table;
-}
-#endif /* !SERVER_MODE */
-
 /* the stream session the caller's request holds: a DML stream's statement runs inside its finish () */
 static stream_session *
 session_held_stream_session (THREAD_ENTRY * thread_p)

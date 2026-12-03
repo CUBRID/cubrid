@@ -4176,6 +4176,8 @@ do_check_result_cache_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void
 	case PT_TRACE_STATS:
 	case PT_INCR:
 	case PT_DECR:
+	case PT_BFILE_FROM_FILE:
+	case PT_CFILE_FROM_FILE:
 	case PT_BLOB_FROM_FILE:
 	case PT_CLOB_FROM_FILE:
 	  *safe = false;
