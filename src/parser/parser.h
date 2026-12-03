@@ -181,6 +181,7 @@ extern "C"
   extern int *pt_host_var_format_classes (PARSER_CONTEXT * parser);
   extern int pt_set_host_var_format_classes (PARSER_CONTEXT * parser, int count, const DB_VALUE * values);
   extern bool pt_has_session_variable (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern bool pt_is_result_reuse_safe (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern int pt_type_session_variables (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_host_var_is_context_typed (const TP_DOMAIN * expected);
   extern bool pt_host_var_is_leave_typed (const TP_DOMAIN * expected);
@@ -275,8 +276,6 @@ extern "C"
   extern int pt_wrap_select_list_with_cast_op (PARSER_CONTEXT * parser, PT_NODE * query, PT_TYPE_ENUM new_type, int p,
 					       int s, PT_NODE * data_type, bool force_wrap);
 
-  extern PT_NODE *pt_append_query_select_list (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * attrs);
-
   extern PT_NODE *pt_bind_type_from_dbval (PARSER_CONTEXT *, PT_NODE *, DB_VALUE *);
 
   extern PT_NODE *pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -299,6 +298,9 @@ extern "C"
   extern void pt_evaluate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * db_values, int values_count);
   extern void pt_evaluate_tree_having_serial (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * db_value,
 					      int vals_cnt);
+  extern bool pt_is_fixed_in_statement (PARSER_CONTEXT * parser, PT_NODE * expr);
+  extern UINT64 pt_start_rand_execution (PARSER_CONTEXT * parser);
+  extern void pt_end_rand_execution (PARSER_CONTEXT * parser, UINT64 outer);
   extern int pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE op, DB_VALUE * arg1,
 					DB_VALUE * arg2, DB_VALUE * arg3, DB_VALUE * result, TP_DOMAIN * domain,
 					PT_NODE * o1, PT_NODE * o2, PT_NODE * o3, PT_MISC_TYPE qualifier);
@@ -592,6 +594,7 @@ extern "C"
   extern bool pt_is_orderby_for_upper_bound (PT_NODE * orderby_for);
   extern bool pt_has_orderby_for_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);
   extern void pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern void pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern void pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos,
 					 PT_NODE * columns, bool qualify);
   extern bool pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node);
