@@ -8732,17 +8732,6 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       break;
 
     case PT_NAME:
-      /* a key limit bind is always a BIGINT position, so the token, the plan and the bound value agree */
-      for (PT_NODE * limit = node->info.name.indx_key_limit; limit != NULL; limit = limit->next)
-	{
-	  if (limit->node_type == PT_HOST_VAR && limit->type_enum == PT_TYPE_MAYBE && limit->expected_domain == NULL)
-	    {
-	      SET_EXPECTED_DOMAIN (limit, tp_domain_resolve_default (DB_TYPE_BIGINT));
-	      pt_preset_hostvar_domain (parser, limit, false);
-	    }
-	}
-      break;
-
     case PT_VALUE:
     case PT_DOT_:
       /* these cases have types already assigned to them by parser and semantic name resolution. */
@@ -19161,7 +19150,17 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  db_make_int (&dbval_res, 0);
 	  break;
 	}
-      result = pt_dbval_to_value (parser, &dbval_res);
+      if (expr->or_next != NULL && db_get_int (&dbval_res) == 0)
+	{
+	  /* The predicate is a disjunct of a CNF term: the rest of the OR hangs on its or_next, which end: frees
+	   * together with the predicate. FALSE drops out of the OR and the rest of it stays, as the evaluation below
+	   * folds a disjunct; TRUE takes the whole OR. No value node is made for the FALSE that drops out. */
+	  result = parser_copy_tree_list (parser, expr->or_next);
+	}
+      else
+	{
+	  result = pt_dbval_to_value (parser, &dbval_res);
+	}
       if (result == NULL)
 	{
 	  has_error = true;
