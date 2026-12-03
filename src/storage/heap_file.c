@@ -15221,9 +15221,16 @@ heap_lob_path_relative (const char *path)
       return path;
     }
   len = strlen (es_base_dir);
-  if (len > 0 && strncmp (path, es_base_dir, len) == 0 && path[len] == PATH_SEPARATOR)
+  /* es_posix.c joins the base path and the rest with a separator, even when the base path ends with one */
+  if (len > 0 && strncmp (path, es_base_dir, len) == 0
+      && (path[len] == PATH_SEPARATOR || es_base_dir[len - 1] == PATH_SEPARATOR))
     {
-      return path + len + 1;
+      path += len;
+      while (*path == PATH_SEPARATOR)
+        {
+          path++;
+        }
+      return path;
     }
   return NULL;
 }
