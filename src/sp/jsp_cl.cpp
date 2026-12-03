@@ -2400,8 +2400,116 @@ pl_downcase_leading_identifier (const std::string &entry)
   return pl_downcase_identifier (entry.substr (0, colon)) + entry.substr (colon);
 }
 
+// the DEFAULT of a parameter of a package routine as the catalog keeps it, as for a standalone routine
+struct pkg_sp_arg_default
+{
+  bool is_null;		// DEFAULT NULL
+  std::string value;	// the value, or the default expression such as SYS_DATETIME, when not is_null
+};
+
+/*
+ * jsp_eval_pkg_sp_arg_defaults - check and evaluate the DEFAULTs of the parameters of the routines of a package
+ *   return: error code
+ *   pkg_compile_response(in): the routines, whose parameters have the DEFAULTs as written
+ *   arg_defaults(out): the DEFAULTs as the catalog keeps them, one for each parameter of the routines in order
+ *
+ * Note: A call through the server (a call in SQL, or a call that omits arguments in PL/CSQL) takes the DEFAULTs from
+ *       the catalog. So the DEFAULT of a package routine goes through the checks of the DEFAULT of a standalone
+ *       routine (see pt_check_default_value_param_for_stored_procedure ()) and is kept in the same form, before
+ *       any row of the package is written.
+ */
 static int
-sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg)
+jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_response,
+			      std::vector<pkg_sp_arg_default> &arg_defaults)
+{
+  PARSER_CONTEXT *parser;
+  int err = NO_ERROR;
+
+  arg_defaults.clear ();
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  for (const cubpl::pkg_sp &sp: pkg_compile_response.sp)
+    {
+      for (const cubpl::pkg_sp_arg &a: sp.args)
+	{
+	  pkg_sp_arg_default d = { false, "" };
+
+	  if (!a.default_value.empty ())
+	    {
+	      // Parse the DEFAULT as an expression of a select list. In the parameter list of CREATE PROCEDURE, the
+	      // grammar of a standalone routine takes AS and END for the start and the end of the body, and cannot
+	      // parse CAST (... AS ...) or CASE ... END in a DEFAULT.
+	      std::string sql = "SELECT " + a.default_value + "\n";
+	      PT_NODE **statements = parser_parse_string (parser, sql.c_str ());
+	      PT_NODE *default_node = NULL;
+
+	      if (statements != NULL && !pt_has_error (parser) && statements[0] != NULL && statements[1] == NULL
+		  && statements[0]->node_type == PT_SELECT && statements[0]->info.query.q.select.from == NULL)
+		{
+		  PT_NODE *expr = statements[0]->info.query.q.select.list;
+		  if (expr != NULL && expr->next == NULL && expr->alias_print == NULL)
+		    {
+		      statements[0]->info.query.q.select.list = NULL;
+		      default_node = pt_make_data_default_expr_node (parser, expr);
+		    }
+		}
+
+	      bool is_expr = (default_node != NULL);
+
+	      if (default_node != NULL)
+		{
+		  // the errors below are not to show the statement made above as their context
+		  parser->original_buffer = NULL;
+		  default_node = pt_check_pkg_sp_param_default (parser, default_node,
+				 pt_db_to_type_enum ((DB_TYPE) a.data_type));
+		}
+
+	      if (default_node == NULL || pt_has_error (parser)
+		  || jsp_default_value_string (parser, default_node, d.is_null, d.value) != NO_ERROR)
+		{
+		  std::string err_msg = "the DEFAULT of the parameter " + pl_downcase_identifier (a.name) + " of "
+					+ pl_downcase_identifier (sp.name) + ": ";
+
+		  if (!is_expr)
+		    {
+		      // The syntax error has the position in the statement made above, which the user did not write.
+		      // Show the DEFAULT instead.
+		      err_msg += "syntax error in '" + a.default_value + "'";
+		    }
+		  else
+		    {
+		      const char *msg = NULL;
+		      int stmt_no, line_no, col_no;
+
+		      if (pt_has_error (parser))
+			{
+			  (void) pt_get_next_error (pt_get_errors (parser), &stmt_no, &line_no, &col_no, &msg);
+			}
+		      err_msg += (msg ? msg : a.default_value);
+		    }
+		  err = ER_PKG_COMPILE_ERROR;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, err_msg.c_str ());
+		  goto end;
+		}
+	    }
+
+	  arg_defaults.push_back (d);
+	}
+    }
+
+end:
+  parser_free_parser (parser);
+  return err;
+}
+
+static int
+sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg, const pkg_sp_arg_default &arg_default)
 {
   std::string arg_name;
 
@@ -2469,9 +2577,9 @@ sp_add_pkg_sp_arg (MOP *mop_out, const int idx, const cubpl::pkg_sp_arg arg)
     }
 
   // attribute default_value
-  if (arg.default_value.length() > 0)
+  if (arg.default_value.length() > 0 && !arg_default.is_null)
     {
-      db_make_string (&value, arg.default_value.data());
+      db_make_string (&value, arg_default.value.data());
       err = dbt_put_internal (obt, SP_ARG_ATTR_DEFAULT_VALUE, &value);
       pr_clear_value (&value);
       if (err != NO_ERROR)
@@ -2530,7 +2638,8 @@ error:
 
 static int
 sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
-	       const char *pkg_unique_name, const char *class_name, const cubpl::pkg_sp &sp)
+	       const char *pkg_unique_name, const char *class_name, const cubpl::pkg_sp &sp,
+	       const pkg_sp_arg_default *arg_defaults)
 {
   std::string sp_name;
   DB_OTMPL *obt;
@@ -2728,7 +2837,7 @@ sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
       i = 0;
       for (const cubpl::pkg_sp_arg &a: sp.args)
 	{
-	  err = sp_add_pkg_sp_arg (&mop_list[i], i, a);
+	  err = sp_add_pkg_sp_arg (&mop_list[i], i, a, arg_defaults[i]);
 	  if (err != NO_ERROR)
 	    {
 	      set_free (seq);
@@ -3300,6 +3409,8 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
   const char *pkg_name, *class_name, *compile_id;
   DB_SET *seq;
   MOP mop, code_mop;
+  std::vector<pkg_sp_arg_default> arg_defaults;
+  size_t n_args;
 
   err = NO_ERROR;
   obt = NULL;
@@ -3307,6 +3418,13 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
   pkg_name = unique_name + strlen (owner_name) + 1;	// +1: dot in <user>.<package>
   compile_id = pkg_compile_response.compile_id.data();
   class_name = pkg_compile_response.class_name.data();
+
+  // before writing any row of the package
+  err = jsp_eval_pkg_sp_arg_defaults (pkg_compile_response, arg_defaults);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
 
   err = db_sys_datetime (&current_datetime);
   if (err != NO_ERROR)
@@ -3465,9 +3583,12 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
       }
 
     i = 0;
+    n_args = 0;
     for (const cubpl::pkg_sp &sp: pkg_compile_response.sp)
       {
-	err = sp_add_pkg_sp (&mop, object, owner, current_datetime, unique_name, class_name, sp);
+	err = sp_add_pkg_sp (&mop, object, owner, current_datetime, unique_name, class_name, sp,
+			     arg_defaults.data () + n_args);
+	n_args += sp.args.size ();
 	if (err != NO_ERROR)
 	  {
 	    set_free (seq);
@@ -3744,20 +3865,86 @@ jsp_rewrite_pkg_code (PARSER_CONTEXT *parser, PT_NODE *statement)
   return rewritten_code;
 }
 
+/*
+ * jsp_compile_pkg_body - compile the body of a package with its spec, and keep what the body gives: the compile id,
+ *                        the SQL data access of the routines, the body source and the object code
+ *   return: error code
+ *   scode_spec(in): the spec source, or NULL if the package has no spec. Then the body is only checked for its
+ *                   syntax, and kept without object code.
+ *   scode_body(in): the body source to compile
+ *   scode_body_to_save(in): the body source to keep
+ *
+ * Note: The SQL statements in the body are checked against the catalog. A call in them of a routine of the same
+ *       package (SELECT pk.f () ... in the body of pk) needs the rows of the package, so the body is compiled after
+ *       the rows are made from the spec.
+ */
+static int
+jsp_compile_pkg_body (PARSER_CONTEXT *parser, const char *unique_name, MOP owner_mop, const char *owner_name,
+		      const char *scode_spec, const char *scode_body, const char *scode_body_to_save)
+{
+  int err;
+  PLCSQL_COMPILE_REQUEST pkg_compile_request;
+  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
+
+  if (scode_spec == NULL)
+    {
+      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_BODY;
+    }
+  else
+    {
+      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
+      pkg_compile_request.code.assign (scode_spec);
+    }
+  pkg_compile_request.body_code.assign (scode_body);
+  pkg_compile_request.owner.assign (owner_name);
+
+  au_perform_push_user (owner_mop);
+  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
+  au_perform_pop_user ();
+
+  if (err != NO_ERROR || pkg_compile_response.err_code != NO_ERROR)
+    {
+      err = ER_PKG_COMPILE_ERROR;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
+      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
+		       er_msg (), NULL);
+      return err;
+    }
+
+  if (scode_spec == NULL)
+    {
+      return jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, scode_body_to_save, NULL);
+    }
+
+  err = jsp_set_pkg_compile_id (unique_name, pkg_compile_response.compile_id.data ());
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  return jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, scode_body_to_save,
+	 pkg_compile_response.compiled_code.data ());
+}
+
 static int
 jsp_create_pkg_body (PARSER_CONTEXT *parser, PT_NODE *statement, const char *unique_name, const char *owner_name,
 		     MOP owner_mop)
 {
   int err;
-  PLCSQL_COMPILE_REQUEST pkg_compile_request;
-  PLCSQL_COMPILE_RESPONSE pkg_compile_response;
   DB_VALUE value;
+  const char *source;
 
   // does it already exist?
   err = jsp_get_pkg_scode_body (unique_name, &value);
   if (err != NO_ERROR)
     {
-      goto error_exit;
+      return err;
     }
   if (!DB_IS_NULL (&value))
     {
@@ -3770,91 +3957,30 @@ jsp_create_pkg_body (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
 	{
 	  err = ER_PKG_BODY_ALREADY_EXIST;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, unique_name);
-	  goto error_exit;
+	  return err;
 	}
     }
 
-  // send package compile request with only body code set to PL server and receive the response
-  assert (statement->sql_user_text && statement->sql_user_text_len);
-  pkg_compile_request.body_code.assign (statement->sql_user_text, statement->sql_user_text_len);
-  pkg_compile_request.owner.assign (owner_name);
+  // save the rewritten code, not the user code sent to the compiler
+  source = jsp_rewrite_pkg_code (parser, statement);
+  if (source == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
 
   err = jsp_get_pkg_scode_spec (unique_name, &value);
   if (err != NO_ERROR)
     {
-      goto error_exit;
-    }
-  if (DB_IS_NULL (&value))
-    {
-      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_BODY;
-    }
-  else
-    {
-      pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
-      pkg_compile_request.code.assign (db_get_string (&value));
-      pr_clear_value (&value);
+      return err;
     }
 
-  au_perform_push_user (owner_mop);
-  err = plcsql_compile (pkg_compile_request, pkg_compile_response);
-  au_perform_pop_user ();
-
-  if (err == NO_ERROR && pkg_compile_response.err_code == NO_ERROR)
-    {
-      const char *ocode, *compile_id, *source;
-      if (pkg_compile_request.type == PLCSQL_COMPILE_TYPE_PKG_SPEC)
-	{
-	  compile_id = pkg_compile_response.compile_id.data();
-	  ocode = pkg_compile_response.compiled_code.data();
-	}
-      else
-	{
-	  compile_id = NULL;
-	  ocode = NULL;
-	}
-
-      if (compile_id)
-	{
-	  err = jsp_set_pkg_compile_id (unique_name, compile_id);
-	  if (err != NO_ERROR)
-	    {
-	      goto error_exit;
-	    }
-
-	  err = jsp_set_pkg_sp_sql_data_access (unique_name, pkg_compile_response.sp);
-	  if (err != NO_ERROR)
-	    {
-	      goto error_exit;
-	    }
-	}
-
-      // package spec has not been updated, and hence no spec-related updates in system tables
-      // save the rewritten code, not the user code sent to the compiler
-      source = jsp_rewrite_pkg_code (parser, statement);
-      if (source == NULL)
-	{
-	  ASSERT_ERROR_AND_SET (err);
-	  goto error_exit;
-	}
-      err = jsp_set_pkg_scode_body_and_ocode (unique_name, owner_mop, source, ocode);
-      if (err != NO_ERROR)
-	{
-	  goto error_exit;
-	}
-    }
-  else
-    {
-      err = ER_PKG_COMPILE_ERROR;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
-      pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
-		       er_msg (),
-		       NULL);
-      goto error_exit;
-    }
-
-  return NO_ERROR;
-
-error_exit:
+  // package spec has not been updated, and hence no spec-related updates in system tables
+  assert (statement->sql_user_text && statement->sql_user_text_len);
+  std::string body_code (statement->sql_user_text, statement->sql_user_text_len);
+  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name,
+			      DB_IS_NULL (&value) ? NULL : db_get_string (&value), body_code.c_str (), source);
+  pr_clear_value (&value);
 
   return err;
 }
@@ -3906,14 +4032,11 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
   // send package compile request to PL server and receive the response
 
   assert (statement->sql_user_text && statement->sql_user_text_len);
+  // The spec is compiled alone first, and the rows of the package are made from it. The body, if any, is compiled
+  // with the spec after that (see jsp_compile_pkg_body ()).
   pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
   pkg_compile_request.code.assign (statement->sql_user_text, statement->sql_user_text_len);
   pkg_compile_request.owner.assign (owner_name);
-  if (!DB_IS_NULL (&scode_body_value))
-    {
-      pkg_compile_request.body_code.assign (db_get_string (&scode_body_value));
-      pr_clear_value (&scode_body_value);
-    }
 
   au_perform_push_user (owner_mop);
   err = plcsql_compile (pkg_compile_request, pkg_compile_response);
@@ -3921,15 +4044,23 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
 
   if (err == NO_ERROR && pkg_compile_response.err_code == NO_ERROR)
     {
-      // save the rewritten spec code, not the user code sent to the compiler. the body code is the saved one.
+      // save the rewritten spec code, not the user code sent to the compiler
       const char *source = jsp_rewrite_pkg_code (parser, statement);
       if (source == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (err);
+	  pr_clear_value (&scode_body_value);
 	  goto error_exit;
 	}
-      err = sp_add_pkg_and_related (unique_name, owner_name, owner_mop, source, pkg_compile_request.body_code.data(),
-				    comment, pkg_compile_response, pkg_mop);
+      err = sp_add_pkg_and_related (unique_name, owner_name, owner_mop, source, "", comment, pkg_compile_response,
+				    pkg_mop);
+      if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
+	{
+	  // the body code is the saved one
+	  err = jsp_compile_pkg_body (parser, unique_name, owner_mop, owner_name, pkg_compile_request.code.c_str (),
+				      db_get_string (&scode_body_value), db_get_string (&scode_body_value));
+	}
+      pr_clear_value (&scode_body_value);
       if (err != NO_ERROR)
 	{
 	  goto error_exit;
@@ -3937,6 +4068,7 @@ jsp_create_pkg_spec (PARSER_CONTEXT *parser, PT_NODE *statement, const char *uni
     }
   else
     {
+      pr_clear_value (&scode_body_value);
       err = ER_PKG_COMPILE_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, pkg_compile_response.err_msg.c_str ());
       pt_record_error (parser, parser->statement_number, pkg_compile_response.err_line, pkg_compile_response.err_column,
@@ -4148,12 +4280,9 @@ jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, M
       comment.assign (db_get_string (&comment_value));
     }
 
+  // as jsp_create_pkg_spec () does, the spec is compiled alone first, and the body with it after the rows are made
   pkg_compile_request.type = PLCSQL_COMPILE_TYPE_PKG_SPEC;
   pkg_compile_request.code.assign (db_get_string (&scode_spec_value));
-  if (!DB_IS_NULL (&scode_body_value))
-    {
-      pkg_compile_request.body_code.assign (db_get_string (&scode_body_value));
-    }
   pkg_compile_request.owner.assign (owner_name);
 
   // as jsp_create_pkg_spec () does, delete the rows of the package but its _db_package row before compiling it
@@ -4176,8 +4305,13 @@ jsp_rebuild_pkg (PARSER_CONTEXT *parser, const char *unique_name, MOP pkg_mop, M
       goto exit;
     }
 
-  err = sp_add_pkg_and_related (new_unique_name, owner_name, owner, pkg_compile_request.code.data (),
-				pkg_compile_request.body_code.data (), comment.c_str (), pkg_compile_response, pkg_mop);
+  err = sp_add_pkg_and_related (new_unique_name, owner_name, owner, pkg_compile_request.code.data (), "",
+				comment.c_str (), pkg_compile_response, pkg_mop);
+  if (err == NO_ERROR && !DB_IS_NULL (&scode_body_value))
+    {
+      err = jsp_compile_pkg_body (parser, new_unique_name, owner, owner_name, pkg_compile_request.code.data (),
+				  db_get_string (&scode_body_value), db_get_string (&scode_body_value));
+    }
 
 exit:
   AU_RESTORE (save);
@@ -4924,22 +5058,54 @@ error_exit:
 }
 
 /*
- * jsp_find_standalone_routine - find the routine that ALTER PROCEDURE/FUNCTION, change_sp_owner or
- *                               GRANT/REVOKE ... ON PROCEDURE names
+ * jsp_is_function - is the routine a function?
+ *   return: true if it is a function, false if it is a procedure or its type cannot be read
+ *   sp_mop(in): a routine
+ */
+static bool
+jsp_is_function (MOP sp_mop)
+{
+  DB_VALUE sp_type_val;
+  int save;
+  bool is_function = false;
+
+  AU_SAVE_AND_DISABLE (save);
+  if (db_get (sp_mop, SP_ATTR_SP_TYPE, &sp_type_val) == NO_ERROR)
+    {
+      is_function = (db_get_int (&sp_type_val) == SP_TYPE_FUNCTION);
+    }
+  else
+    {
+      er_clear ();
+    }
+  AU_RESTORE (save);
+
+  return is_function;
+}
+
+/*
+ * jsp_resolve_routine - find the routine that a name written by the user refers to
  *   return: error code
  *   name(in): the routine name as given: <routine>, <a>.<b>, or <user>.<package>.<routine>
- *   op_name(in): the operation, for the error message
+ *   functions_only(in): count functions only. A routine called in an expression must be a function
  *   sp_mop_p(out): the routine found
  *
  * Note: <a>.<b> reads as <user>.<routine> or as <package>.<routine> of the current user, the two
  *       readings that get_user_defined_routine_info () in method_callback.cpp tries too. A name
- *       matching both is ambiguous. A package routine cannot be altered or granted on its own.
+ *       matching both is ambiguous. The routines are counted whether or not the current user may
+ *       execute them, so that the name refers to the same routine for every user.
+ *
+ *       With functions_only, a procedure is not counted. If no function is found but a procedure
+ *       is, the procedure is returned so that the caller can report that a procedure cannot be
+ *       called in an expression.
+ *
+ *       If no routine is found, the error of looking the name up as <user>.<routine> is set.
  */
 int
-jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_p)
+jsp_resolve_routine (const char *name, bool functions_only, MOP *sp_mop_p)
 {
   const char *dot = strchr (name, '.');
-  MOP sp_mop, pkg_routine_mop = NULL, pkg_mop = NULL;
+  MOP sp_mop, pkg_routine_mop = NULL;
   int err;
 
   *sp_mop_p = NULL;
@@ -4972,7 +5138,7 @@ jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_
       free_and_init (user_pkg_name);
     }
 
-  // <routine>, or <user>.<routine>
+  // <routine>, <user>.<routine>, or <user>.<package>.<routine>
   sp_mop = jsp_find_stored_procedure (name);
   if (sp_mop == NULL)
     {
@@ -4982,12 +5148,71 @@ jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_
 	  return err;
 	}
       er_clear ();
-      sp_mop = pkg_routine_mop;
     }
-  else if (pkg_routine_mop != NULL)
+
+  if (sp_mop == pkg_routine_mop)
+    {
+      // both readings are the same routine: dbms_output.<routine> of the user public
+      pkg_routine_mop = NULL;
+    }
+
+  if (sp_mop != NULL && pkg_routine_mop != NULL && functions_only)
+    {
+      bool is_function = jsp_is_function (sp_mop);
+      bool is_pkg_function = jsp_is_function (pkg_routine_mop);
+
+      if (is_function != is_pkg_function)
+	{
+	  // only one of them is a function
+	  if (is_pkg_function)
+	    {
+	      sp_mop = NULL;
+	    }
+	  else
+	    {
+	      pkg_routine_mop = NULL;
+	    }
+	}
+      else if (!is_function)
+	{
+	  // two procedures: report the one read as <user>.<routine>, which cannot be called here either
+	  pkg_routine_mop = NULL;
+	}
+    }
+
+  if (sp_mop != NULL && pkg_routine_mop != NULL)
     {
       err = ER_SP_AMBIGUOUS_NAME;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, name);
+      return err;
+    }
+
+  *sp_mop_p = (sp_mop != NULL) ? sp_mop : pkg_routine_mop;
+  return NO_ERROR;
+}
+
+/*
+ * jsp_find_standalone_routine - find the routine that ALTER PROCEDURE/FUNCTION, change_sp_owner or
+ *                               GRANT/REVOKE ... ON PROCEDURE names
+ *   return: error code
+ *   name(in): the routine name as given: <routine>, <a>.<b>, or <user>.<package>.<routine>
+ *   op_name(in): the operation, for the error message
+ *   sp_mop_p(out): the routine found
+ *
+ * Note: the name is read as jsp_resolve_routine () reads it. A package routine cannot be
+ *       altered or granted on its own.
+ */
+int
+jsp_find_standalone_routine (const char *name, const char *op_name, MOP *sp_mop_p)
+{
+  MOP sp_mop, pkg_mop = NULL;
+  int err;
+
+  *sp_mop_p = NULL;
+
+  err = jsp_resolve_routine (name, false, &sp_mop);
+  if (err != NO_ERROR)
+    {
       return err;
     }
 
@@ -6188,6 +6413,9 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	      }
 	    if (!DB_IS_NULL (&pkg_code))
 	      {
+		// the code of a package member called directly from SQL is read from this row
+		// (see sp_get_code_attr ())
+		sig.ext.sp.code_oid = *WS_OID (db_get_object (&pkg_code));
 		error = db_get (db_get_object (&pkg_code), PKG_CODE_ATTR_COMPILE_ID, &cid);
 		pr_clear_value (&pkg_code);
 		if (error != NO_ERROR)

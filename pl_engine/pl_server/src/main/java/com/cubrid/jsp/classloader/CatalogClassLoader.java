@@ -34,6 +34,7 @@ package com.cubrid.jsp.classloader;
 import com.cubrid.jsp.code.ClassAccess;
 import com.cubrid.jsp.code.CompiledCode;
 import com.cubrid.jsp.code.CompiledCodeSet;
+import com.cubrid.plcsql.compiler.ast.Unit;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -54,7 +55,8 @@ public class CatalogClassLoader extends ClassLoader {
         this.codeSet = ClassAccess.getObjectCodeOfCurrentInvoke();
         if (codeSet == null) {
             throw new IllegalStateException(
-                    "retrieving object code failed for a class " + mainClassName);
+                    "retrieving executable code from server failed for "
+                            + Unit.decodeClassName(mainClassName));
         }
         this.codeSet.setCompileId(compileId);
     }
@@ -93,7 +95,9 @@ public class CatalogClassLoader extends ClassLoader {
 
             CompiledCode code = codeSet.codeMap.get(name);
             if (code == null) {
-                throw new ClassNotFoundException(name);
+                // the message is shown to users: not the name of the class
+                throw new ClassNotFoundException(
+                        "finding executable code failed for " + Unit.decodeClassName(name));
             }
 
             byte[] classBytes = code.getByteCode();
