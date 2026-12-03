@@ -62,8 +62,9 @@ namespace stmt_cache
        * that ended the transaction, cancelled the request or timed out a lock while the kept one was checked, for the
        * caller to report as that of a new compilation. */
       DB_SESSION *take (const char *sql, int variant, int *error);
-      /* the store owns a session with a record from here on; the least recently kept entry makes room. One recorded
-       * before the store was last emptied is closed instead: what emptied it may have made it stale. */
+      /* the store owns a session with a record from here on; the least recently kept entry makes room unless it was
+       * kept within the last 2 * capacity calls, when the session is closed instead. So is one recorded before the
+       * store was last emptied: what emptied it may have made it stale. */
       void keep (const char *sql, int variant, DB_SESSION *session);
       void clear ();
 
@@ -98,7 +99,7 @@ namespace stmt_cache
       std::size_t m_recent_window;
       std::size_t m_recent_unused;	/* slots never used since the table was built */
       unsigned long long m_prepares;
-      unsigned long long m_clock;
+      unsigned long long m_clock;	/* keep () calls */
       unsigned int m_generation;
       unsigned int m_schema_version;
       unsigned int m_compile_env_version;

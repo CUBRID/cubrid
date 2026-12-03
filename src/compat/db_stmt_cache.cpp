@@ -447,6 +447,8 @@ namespace stmt_cache
     assert (m_owner == std::this_thread::get_id ());
     assert (has_record (session));
     sync ();
+    /* every call counts, kept or not: a new working set that is all refused would otherwise never age the old one */
+    const unsigned long long now = ++m_clock;
     if (m_entries.empty () || record_of (session)->generation != m_generation)
       {
 	db_close_session (session);
@@ -466,6 +468,12 @@ namespace stmt_cache
 	    victim = &e;
 	  }
       }
+    /* under LRU, capacity + 1 statements used in turn evict each other just before their next use */
+    if (victim->session != NULL && victim->kept_at + 2 * m_entries.size () >= now)
+      {
+	db_close_session (session);
+	return;
+      }
     drop (*victim);
 
     /* the values of its last execution: the next one binds its own */
@@ -474,7 +482,7 @@ namespace stmt_cache
     victim->variant = variant;
     victim->session = session;
     record_of (session)->kept = true;
-    victim->kept_at = ++m_clock;
+    victim->kept_at = now;
   }
 
   void
