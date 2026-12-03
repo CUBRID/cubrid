@@ -14840,10 +14840,18 @@ heap_oos_find_vfid (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * oos_vfid,
   return heap_oos_find_vfid_internal (thread_p, hfid, oos_vfid, docreate, PGBUF_UNCONDITIONAL_LATCH);
 }
 
+/* Name of the column directory "<hfid><attrid>" of the attribute ATTRID of the class whose heap is HFID, relative to
+ * the LOB base path, as locator_lob_make_dir_path () names it for DROP and TRUNCATE. */
+static void
+heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
+{
+  snprintf (dir, size, "%d%d%d%d", HFID_AS_ARGS (hfid), attrid);
+}
+
 /*
  * heap_lob_copy_to_column_dir () - Copy the LOB in DBVALUE into the column directory of an attribute
  *   return: error code
- *   class_oid(in): class that stores the row (a partition, not its root)
+ *   class_oid(in): class whose column directory keeps the LOB
  *   attrid(in): LOB attribute
  *   dbvalue(in/out): LOB value; points to the copy on success
  *
@@ -14877,7 +14885,7 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
       return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
     }
 
-  snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), attrid);
+  heap_lob_column_dir (&hfid, attrid, lob_path_prefix, sizeof (lob_path_prefix));
   save_meta_data = elo_p->meta_data;
   elo_p->meta_data = new_meta_data;
   rv = db_elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo);
@@ -15245,20 +15253,68 @@ heap_lob_path_is_under (const char *path, const char *dir)
 }
 
 /* Whether PATH is under a top-level "ces*" directory of the LOB base path, which boot and shutdown
- * remove (fileio_lob_remove_matching_dir ("ces")). Files a client creates are there. */
+ * remove (fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD)). Files a client creates are there. */
 static bool
 heap_lob_path_is_temporary (const char *path)
 {
   const char *rel = heap_lob_path_relative (path);
-  return rel != NULL && strncmp (rel, "ces", 3) == 0;
+  return rel != NULL && strncmp (rel, BOOT_LOB_TEMP_DIR_KEYWORD, strlen (BOOT_LOB_TEMP_DIR_KEYWORD)) == 0;
 }
 
-/* CBRD-27892: a LOB a stored row points to must be in the column directory "<hfid><attrid>" of the class
- * that stores the row, which DROP and TRUNCATE remove; a top-level "ces*" directory is removed at boot and
- * shutdown. The server write path copies an assigned LOB there while it builds the row
+/* The class whose column directories keep the LOBs of a row of CLASS_OID: the root of a partitioned class when
+ * CLASS_OID is one of its partitions, as a server INSERT names them (qexec_execute_insert () transforms the row
+ * with the root), so that moving a row between partitions or dropping, coalescing or reorganizing a partition
+ * does not lose them; otherwise CLASS_OID itself. */
+static int
+heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
+{
+  OR_PARTITION part;
+  REPR_ID repr_id;
+  OID *supers = NULL;
+  int has_partition_info = 0, super_count = 0;
+  int error;
+
+  COPY_OID (owner, class_oid);
+  part.values = NULL;
+  error = heap_class_get_partition_info (thread_p, class_oid, &part, NULL, &repr_id, &has_partition_info);
+  if (part.values != NULL)
+    {
+      db_seq_free (part.values);
+      part.values = NULL;
+    }
+  if (error != NO_ERROR || !has_partition_info)
+    {
+      return error;
+    }
+
+  /* a partition has one superclass, the partitioned class; the partitioned class has none */
+  error = heap_get_class_supers (thread_p, class_oid, &supers, &super_count);
+  if (error == NO_ERROR && super_count == 1)
+    {
+      has_partition_info = 0;
+      error = heap_class_get_partition_info (thread_p, &supers[0], &part, NULL, &repr_id, &has_partition_info);
+      if (part.values != NULL)
+	{
+	  db_seq_free (part.values);
+	}
+      if (error == NO_ERROR && has_partition_info)
+	{
+	  COPY_OID (owner, &supers[0]);
+	}
+    }
+  if (supers != NULL)
+    {
+      free_and_init (supers);
+    }
+  return error;
+}
+
+/* CBRD-27892: a LOB a stored row points to must be in a column directory "<hfid><attrid>" of the class
+ * that keeps it (heap_lob_owner_class ()), which DROP and TRUNCATE remove; a top-level "ces*" directory is
+ * removed at boot and shutdown. The server write path copies an assigned LOB there while it builds the row
  * (heap_attrinfo_dbvalue_to_recdes ()); a client workspace flush (the object template path of triggers,
- * views, ...) sends a LOB still where the client created it. Here, once the class (the partition) of the row
- * is known, move every LOB this transaction created outside its column directory there. A LOB the
+ * views, ...) sends a LOB still where the client created it. Here, once the class of the row is known, move
+ * every LOB this transaction created outside that column directory there. A LOB the
  * transaction did not create is left as it is: the row already stored it, or it is user data. A source in a
  * top-level directory is referenced by nothing else (the client copied it for this row), so it is moved, not
  * copied. RELOCATED tells whether PENDING holds the rebuilt record. */
@@ -15267,6 +15323,7 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
                               heap_pending_record *pending, bool *relocated)
 {
   HEAP_CACHE_ATTRINFO attr_info;
+  OID owner_oid;
   HFID hfid;
   char column_dir[PATH_MAX];
   bool has_lob = false, hfid_read = false;
@@ -15309,14 +15366,18 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
         }
       if (!hfid_read)
         {
-          error = heap_get_class_hfid (thread_p, class_oid, &hfid, NULL);
+          error = heap_lob_owner_class (thread_p, class_oid, &owner_oid);
+          if (error == NO_ERROR)
+            {
+              error = heap_get_class_hfid (thread_p, &owner_oid, &hfid, NULL);
+            }
           if (error != NO_ERROR)
             {
               break;
             }
           hfid_read = true;
         }
-      snprintf (column_dir, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
+      heap_lob_column_dir (&hfid, value->attrid, column_dir, sizeof (column_dir));
       if (heap_lob_path_is_under (ES_POSIX_PATH_POS (elo->locator), column_dir))
         {
           continue;
@@ -15342,7 +15403,7 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
           move_source = true;
         }
 
-      error = heap_lob_copy_to_column_dir (thread_p, class_oid, value->attrid, &value->dbvalue);
+      error = heap_lob_copy_to_column_dir (thread_p, &owner_oid, value->attrid, &value->dbvalue);
       if (error != NO_ERROR)
         {
           /* the source was not moved; keep it, or commit deletes the file the client object still names */

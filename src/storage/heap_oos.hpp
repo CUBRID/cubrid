@@ -43,7 +43,7 @@ extern int heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID 
 extern int heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES *source,
 				    heap_pending_record *pending);
 /* Put a LOB this transaction created that a client workspace record carries outside the column directory of
- * CLASS_OID into that directory: a transient source, or a top-level ces source the locator entry still names, is
+ * CLASS_OID (of its partitioned class when CLASS_OID is a partition) into that directory: a transient source, or a top-level ces source the locator entry still names, is
  * moved; any other source is copied (CBRD-27892). */
 extern int heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
     heap_pending_record *pending, bool *relocated);

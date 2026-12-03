@@ -6787,20 +6787,17 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
 	      return error;
 	    }
 	}
-      if (relocated)
-	{
-	  *converted = received->get_recdes ();
-	  *record = converted;
-	  pending = received;
-	  return heap_oos_finalize_record (thread_p, class_oid, *record, pending);
-	}
-      if (needs_preparation)
+      /* a relocation rebuilt the record into RECEIVED, as a preparation does */
+      if (needs_preparation && !relocated)
 	{
 	  error = heap_prepare_oos_record (thread_p, class_oid, *record, received);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
+	}
+      if (needs_preparation || relocated)
+	{
 	  *converted = received->get_recdes ();
 	  *record = converted;
 	  pending = received;
