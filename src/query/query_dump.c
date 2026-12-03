@@ -652,7 +652,6 @@ qdump_print_key_info (KEY_INFO * key_info_p)
       fprintf (foutput, "]");
     }
   fprintf (foutput, "<is constant:%d>", key_info_p->is_constant);
-  fprintf (foutput, "<is user given keylimit:%d>", key_info_p->is_user_given_keylimit);
   fprintf (foutput, "<reset:%d>", key_info_p->key_limit_reset);
 
   fprintf (foutput, " key limit: [");
@@ -2072,6 +2071,8 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_ESTIMATED_DATA_LENGTH";
     case T_ESTIMATED_DATA_FREE:
       return "T_ESTIMATED_DATA_FREE";
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
+      return "T_SENSITIVITY_LABEL_GRADE_LEVEL";
     case T_EVALUATE_VARIABLE:
       return "T_EVALUATE_VARIABLE";
     case T_DEFINE_VARIABLE:
