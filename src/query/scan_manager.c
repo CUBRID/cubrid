@@ -5018,7 +5018,30 @@ scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 }
 
 /*
- * scan_end_scan () - End the scan process on the given scan identifier.
+ * scan_clear_iss_key_value () - release the value that index skip scan wrote into the first operand of a key
+ *				 range bound and put back the NULL of the term XASL generation made up for it
+ *   key(in/out): key1 or key2 of a key range (may be NULL)
+ */
+static void
+scan_clear_iss_key_value (REGU_VARIABLE * key)
+{
+  REGU_VARIABLE *first;
+
+  if (key == NULL || key->type != TYPE_FUNC || key->value.funcp == NULL || key->value.funcp->operand == NULL)
+    {
+      return;
+    }
+
+  first = &key->value.funcp->operand->value;
+  if (first->type == TYPE_DBVAL)
+    {
+      pr_clear_value (&first->value.dbval);
+      db_make_null (&first->value.dbval);
+    }
+}
+
+/*
+ * scan_end_scan () -End the scan process on the given scan identifier.
  *   return:
  *   scan_id(in/out): Scan identifier
  *
@@ -5125,6 +5148,21 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       scan_clear_index_key_vals (isidp);
       /* clear all the used keys */
       btree_scan_clear_key (&(isidp->bt_scan));
+      if (isidp->iss.use && isidp->indx_info != NULL)
+	{
+	  /* scan_get_next_iss_value () copied the first column's values into the first operand of the key ranges,
+	   * in the heap of the thread that ran the scan. Release them here, on that thread: a parallel worker runs
+	   * the scan of a block for the main thread, and the main thread's qexec_clear_xasl () would free them in
+	   * its own heap. */
+	  KEY_INFO *key_info = &isidp->indx_info->key_info;
+	  int i;
+
+	  for (i = 0; i < key_info->key_cnt; i++)
+	    {
+	      scan_clear_iss_key_value (key_info->key_ranges[i].key1);
+	      scan_clear_iss_key_value (key_info->key_ranges[i].key2);
+	    }
+	}
       /* clear last_key */
       (void) scan_init_iss (isidp);
       break;
@@ -8620,6 +8658,13 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
   else
     {
       assert (sp_scan == S_SUCCESS || sp_scan == S_SUCCESS_CHN_UPTODATE);
+    }
+
+  if (!scan_id->fixed && !isidp->bitmap_keep_page && isidp->scan_cache.page_watcher.pgptr != NULL)
+    {
+      /* the heap step of a bitmap heap scan got its page back from the lookup. The row is a copy, and a block that
+       * keeps no page evaluates the filter below, which may wait, with no page held */
+      pgbuf_ordered_unfix (thread_p, &isidp->scan_cache.page_watcher);
     }
 
   /* evaluate the predicates to see if the object qualifies */

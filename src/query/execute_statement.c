@@ -158,7 +158,7 @@ static int do_drop_synonym_internal (const char *synonym_name, const int is_publ
 				     DB_OBJECT * synonym_class_obj, DB_OBJECT * synonym_obj);
 static int do_rename_synonym_internal (const char *old_synonym_name, const char *new_synonym_name);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
-#define MAX_SERIAL_INVARIANT	8
+#define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
 
 /* an invariant which serial must hold */
@@ -1269,7 +1269,7 @@ do_reset_auto_increment_serial (MOP serial_obj)
    * on rollback be undone with it. */
   (void) serial_decache (ws_oid (serial_object));
 
-  error_code = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &start_value);
+  error_code = db_get (serial_object, SERIAL_ATTR_START_VAL, &start_value);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -1349,7 +1349,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
    * 1. obtain NUMERIC value from node_new_val
    * 2. obtain max value of the serial.
    * 3. if the new value is greater than max, throw an error
-   * 4. reset the serial: started = 0, cur = min = new cur;
+   * 4. reset the serial: started = 0, cur = min = start = new cur;
    */
 
 
@@ -1423,7 +1423,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   /*
-   * RESET serial: min = new_val; cur = new_val; started = 0 */
+   * RESET serial: min = new_val; start = new_val; cur = new_val; started = 0 */
 
   obj_tmpl = dbt_edit_object (serial_object);
   if (obj_tmpl == NULL)
@@ -1434,6 +1434,12 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &new_val);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &new_val);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -2453,7 +2459,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   int error = NO_ERROR;
   PT_NODE *dtyp;
   char *att_name = NULL, serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0', };
-  DB_VALUE e38, current_val, max_val, value;
+  DB_VALUE e38, current_val, start_val, max_val, value;
   int i, compare_result, save;
   char *p, num[DB_MAX_FIXED_NUMERIC_PRECISION + 1];
   char att_downcase_name[SM_MAX_IDENTIFIER_LENGTH];
@@ -2462,6 +2468,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   db_make_null (&e38);
   db_make_null (&value);
   db_make_null (&current_val);
+  db_make_null (&start_val);
   db_make_null (&max_val);
   OID_SET_NULL (&serial_obj_id);
 
@@ -2530,6 +2537,12 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
       goto end;
     }
 
+  error = db_get (serial_mop, SERIAL_ATTR_START_VAL, &start_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
   /* max value - depends on att's domain */
   db_value_domain_init (&max_val, DB_TYPE_NUMERIC, DB_MAX_FIXED_NUMERIC_PRECISION, 0);
 
@@ -2570,6 +2583,15 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
 
   /* check (current_val <= max_val) */
   compare_result = tp_value_compare (&current_val, &max_val, 1, 0);
+  if (compare_result != DB_LT && compare_result != DB_EQ)
+    {
+      error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end;
+    }
+
+  /* check (start_val <= max_val): TRUNCATE restarts at start_val */
+  compare_result = tp_value_compare (&start_val, &max_val, 1, 0);
   if (compare_result != DB_LT && compare_result != DB_EQ)
     {
       error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
@@ -2620,6 +2642,7 @@ end:
   pr_clear_value (&e38);
   pr_clear_value (&value);
   pr_clear_value (&current_val);
+  pr_clear_value (&start_val);
   pr_clear_value (&max_val);
 
   if (obj_tmpl != NULL)
@@ -2655,7 +2678,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   DB_VALUE zero, e38, negative_e38;
   DB_DATA_STATUS data_stat;
-  DB_VALUE old_inc_val, old_max_val, old_min_val, old_cached_num;
+  DB_VALUE old_inc_val, old_max_val, old_min_val, old_start_val, old_cached_num;
   DB_VALUE current_val, start_val, cached_num_val;
   DB_VALUE new_inc_val, new_max_val, new_min_val;
   DB_VALUE cmp_result;
@@ -2690,6 +2713,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   db_make_null (&old_inc_val);
   db_make_null (&old_max_val);
   db_make_null (&old_min_val);
+  db_make_null (&old_start_val);
   db_make_null (&new_inc_val);
   db_make_null (&new_max_val);
   db_make_null (&new_min_val);
@@ -2788,6 +2812,12 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   error = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &old_min_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
+  error = db_get (serial_object, SERIAL_ATTR_START_VAL, &old_start_val);
   if (error < 0)
     {
       goto end;
@@ -3077,6 +3107,18 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 			       (cur_val_change) ? MSGCAT_SEMANTIC_SERIAL_START_VAL_INVALID : 0,
 			       ER_INVALID_SERIAL_VALUE);
 
+  /* without START WITH, start_val above is current_val; the stored start_val must fit a new bound too */
+  if (!cur_val_change && min_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_min_val, old_start_val, PT_LE,
+				   MSGCAT_SEMANTIC_SERIAL_MIN_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+  if (!cur_val_change && max_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_max_val, old_start_val, PT_GE,
+				   MSGCAT_SEMANTIC_SERIAL_MAX_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+
   /* invariant for inc_val != zero */
   initialize_serial_invariant (&invariants[ninvars++], new_inc_val, zero, PT_NE, MSGCAT_SEMANTIC_SERIAL_INC_VAL_ZERO, 0,
 			       ER_INVALID_SERIAL_VALUE);
@@ -3176,6 +3218,11 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (cur_val_change)
 	{
 	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &start_val);
+	  if (error < 0)
+	    {
+	      goto end;
+	    }
+	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &start_val);
 	  if (error < 0)
 	    {
 	      goto end;
@@ -8895,6 +8942,7 @@ static bool update_check_having_meta_attr (PARSER_CONTEXT * parser, PT_NODE * as
 static int update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_started);
 static XASL_NODE *statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 static int do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
+static int do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_null_attrs, int *has_uniques,
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
@@ -11082,6 +11130,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		   * record it so the first execution replans under the real values (same
 		   * driver-neutral recording as do_prepare_select ()) */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (xasl_header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (err == NO_ERROR && stream.xasl_id != NULL && (xasl_header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -11106,6 +11155,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  /* freshly compiled with unbound host-variable markers */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -12454,6 +12504,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		   * record it so the first execution replans under the real values (same
 		   * driver-neutral recording as do_prepare_select ()) */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (xasl_header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (err == NO_ERROR && stream.xasl_id != NULL && (xasl_header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -12477,6 +12528,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		{
 		  /* freshly compiled with unbound host-variable markers */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -15058,6 +15110,9 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	      /* for each tuple in subquery result do */
 	      while (cursor_next_tuple (&cursor_id) == DB_CURSOR_SUCCESS)
 		{
+		  /* the template of the previous tuple has copied its values and is freed */
+		  pr_clear_value_array (vals, degree);
+
 		  /* get current tuple of subquery result */
 		  if (cursor_get_tuple_value_list (&cursor_id, degree, vals) != NO_ERROR)
 		    {
@@ -16527,6 +16582,62 @@ do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp,
 }
 
 /*
+ * do_append_share_key () - CBRD-27351: write the share groups of a query after its hash text, as the bind-value
+ *   variant key is: a query sharing a view result and one that does not may print alike, the views expanded and
+ *   their constants turned into host variables, and must not use each other's plan. Each group is written as
+ *   "view:members", a member by its position among the specs of the query
+ * return : error code
+ */
+static int
+do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement)
+{
+  PT_SHARE_COLLECTION collection;
+  char buf[32];
+  char *text;
+
+  if (!PT_IS_QUERY (statement) || !statement->info.query.flag.has_share_groups || contextp->sql_hash_text == NULL)
+    {
+      /* no share group: the hash text is as without sharing */
+      return NO_ERROR;
+    }
+
+  pt_share_collect_groups (parser, statement, PT_SHARE_COLLECT_POSITIONS, &collection);
+  if (collection.groups == NULL && !collection.failed)
+    {
+      /* no member is left */
+      return NO_ERROR;
+    }
+
+  /* append to a copy: the hash text is the statement's alias_print */
+  text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
+  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
+    {
+      const char *name = sm_get_ch_name (group->view);
+
+      text = pt_append_string (parser, text, " ");
+      text = (text != NULL) ? pt_append_string (parser, text, (name != NULL) ? name : "?") : NULL;
+      text = (text != NULL) ? pt_append_string (parser, text, ":") : NULL;
+      for (int i = 0; i < group->n_collected && text != NULL; i++)
+	{
+	  snprintf (buf, sizeof (buf), "%s%d", (i > 0) ? "," : "", group->member_positions[i]);
+	  text = pt_append_string (parser, text, buf);
+	}
+    }
+  text = (text != NULL) ? pt_append_string (parser, text, "]") : NULL;
+  pt_share_release_groups (&collection);
+  if (text == NULL)
+    {
+      int err;
+
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+  contextp->sql_hash_text = text;
+  return NO_ERROR;
+}
+
+/*
  * do_prepare_select() - Prepare the SELECT statement including optimization and
  *                       plan generation, and creating XASL as the result
  *   return: Error code
@@ -16600,6 +16711,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       return err;
     }
+  err = do_append_share_key (parser, contextp, statement);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
   err =
     SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 		 &contextp->sha1);
@@ -16664,6 +16780,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	       * consumer of this header flag (do_get_prepared_statement_info ()) is never reached by
 	       * CCI/JDBC prepared statements, which arrive through this driver-neutral path. */
 	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = (stream.xasl_header->xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	    }
 	  if (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE)
 	    {
@@ -16693,6 +16810,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  /* freshly compiled with unbound host-variable markers (see the cache-hit branch above) */
 	  statement->flag.hv_pred_plan_unpeeked = 1;
+	  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	}
       if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 	{
