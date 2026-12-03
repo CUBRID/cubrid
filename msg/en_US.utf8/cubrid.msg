@@ -2104,8 +2104,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 346 Argument %1$d of %2$s must be a bind variable (? or :name) because it is passed to an %3$s parameter.
 347 Argument %1$d of %2$s is bound as an IN value by a USING clause but is passed to an %3$s parameter.
 
-339 Package "%1$s" does not exist.
-347 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
+348 Package "%1$s" does not exist.
+349 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
