@@ -1854,7 +1854,7 @@ qo_is_reduceable_const (PT_NODE * expr)
 
 /*
  * qo_compare_const_type () - the type of a constant compared with an expression
- *   return: a host variable's is the type its position is compiled for, if it has one
+ *   return: the type a host variable's position is compiled for, else the node's type
  *   parser(in):
  *   val(in): constant side of the comparison
  */
@@ -2046,6 +2046,7 @@ qo_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
   /* folded, the value would print in fewer digits than it has, and a statement that differs only in the literal
    * would share the cached plan */
   PT_EXPR_INFO_CLEAR_FLAG (cast, PT_EXPR_INFO_CAST_SHOULD_FOLD);
+  cast->flag.auto_param_cast_arg = 1;
 
   return cast;
 }

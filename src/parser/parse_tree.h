@@ -4005,6 +4005,8 @@ struct parser_node
 				 * view cache or a statement also gets it from a view under it or from the
 				 * statement it is made from, which mq_mark_sp_call () and the stored procedure
 				 * checks read */
+    unsigned auto_param_cast_arg:1;	/* a CAST of a literal whose literal qo_auto_parameterize () turns into a
+					 * host variable, as it does a bare literal */
   } flag;
   PT_STATEMENT_INFO info;	/* depends on 'node_type' field */
 };
