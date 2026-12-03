@@ -55,6 +55,7 @@
 #include "stream_to_xasl.h"
 #include "query_manager.h"
 #include "query_reevaluation.hpp"
+#include "scope_exit.hpp"
 #include "extendible_hash.h"
 #include "replication.h"
 #include "elo.h"
@@ -13279,6 +13280,15 @@ qexec_reset_sa_inner_scan_block (THREAD_ENTRY * thread_p, XASL_NODE * inner)
   if (inner->curr_spec == NULL)
     {
       return S_SUCCESS;
+    }
+
+  if (inner->curr_spec->s_id.status == S_ENDED)
+    {
+      /* a parallel scan of the outer ended this inner's scan before its workers took over the join
+       * (parallel_scan::manager::next ()), and the block iterator rewinds it for the outer's next partition:
+       * start it again. A rewind would reopen its list scan under the ended status, which neither the next
+       * pass nor the query's clear closes again, and the list file would outlive the query (CBRD-28237). */
+      return (scan_start_scan (thread_p, &inner->curr_spec->s_id) != NO_ERROR) ? S_ERROR : S_SUCCESS;
     }
 
   return scan_reset_scan_block (thread_p, &inner->curr_spec->s_id);
@@ -27586,6 +27596,11 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
     }
 #endif /* ENABLE_SYSTEMTAP */
 
+  heap_classrepr_pin_begin ();
+  // *INDENT-OFF*
+  scope_exit classrepr_unpin {[] { heap_classrepr_pin_end (); }};
+  // *INDENT-ON*
+
 #if defined(CUBRID_DEBUG)
   /* check the consistency of the XASL tree */
   if (!qdump_check_xasl_tree (xasl))
@@ -27819,7 +27834,6 @@ query_error:
 #endif /* CUBRID_DEBUG */
 
 end:
-
 #if defined (SERVER_MODE)
   if (prm_get_bool_value (PRM_ID_LOG_QUERY_LISTS))
     {
@@ -39147,8 +39161,14 @@ qexec_class_ends_locks_with_statement (THREAD_ENTRY * thread_p, UPDDEL_CLASS_INF
     }
   if (!OID_EQ (&internal_class->lock_policy_class, class_oid))
     {
+      const OR_CLASSREP *classrep = NULL;
+
+      if (internal_class->is_attr_info_inited && OID_EQ (&internal_class->attr_info.class_oid, class_oid))
+	{
+	  classrep = internal_class->attr_info.last_classrepr;
+	}
       COPY_OID (&internal_class->lock_policy_class, class_oid);
-      internal_class->keeps_row_locks = locator_class_keeps_row_locks (thread_p, class_oid);
+      internal_class->keeps_row_locks = locator_class_keeps_row_locks (thread_p, class_oid, classrep);
     }
 
   return !internal_class->keeps_row_locks;
