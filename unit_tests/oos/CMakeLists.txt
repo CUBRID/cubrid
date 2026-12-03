@@ -53,6 +53,7 @@ set(SA_MODE_TESTS
   test_oos_reference_errors
   test_byte_span_writer
   test_oos_tde_gate
+  test_oos_boundaries
   test_oos_workspace
 )
 
@@ -83,6 +84,7 @@ set(SERVER_MODE_TESTS
   test_oos_real_vacuum_server
   test_oos_server_crash_recovery
   test_oos_update_reuse_server
+  test_pgbuf_conditional_latch_server
 )
 
 foreach(test_name ${SERVER_MODE_TESTS})
@@ -125,6 +127,38 @@ add_test(NAME test_oos_fixture_lifecycle
   COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_unittestdb_lifecycle.sh"
 )
 set_tests_properties(test_oos_fixture_lifecycle PROPERTIES TIMEOUT 30)
+
+add_test(NAME test_oos_trigger_threshold
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" startup
+)
+set_tests_properties(test_oos_trigger_threshold PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+add_test(NAME test_oos_trigger_threshold_system
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" system
+)
+set_tests_properties(test_oos_trigger_threshold_system PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+add_test(NAME test_oos_trigger_threshold_replace
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" replace
+)
+set_tests_properties(test_oos_trigger_threshold_replace PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+add_test(NAME test_oos_trigger_threshold_copy
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" copy
+)
+set_tests_properties(test_oos_trigger_threshold_copy PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
 # =============================================================================
 # CTest fixtures: databases owned by a single binary
@@ -307,6 +341,8 @@ set_tests_properties(test_oos_concurrent_insert_driver PROPERTIES TIMEOUT 30)
 # Register SA_MODE tests
 # =============================================================================
 add_test(NAME test_oos COMMAND test_oos)
+add_test(NAME test_oos_boundaries COMMAND test_oos_boundaries)
+set_tests_properties(test_oos_boundaries PROPERTIES FIXTURES_REQUIRED OOS_DB RESOURCE_LOCK OOS_SHARED_UNITTESTDB TIMEOUT 60)
 add_test(NAME test_oos_delete COMMAND test_oos_delete)
 # the OOS reclaimer and reclaim intents (ADR-0008, CBRD-27781): redo-only, tail first, link stamps, fail-stop.
 add_test(NAME test_oos_reclaim COMMAND test_oos_reclaim)
@@ -379,6 +415,13 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# A page buffer test (CBRD-28379) that reuses the in-process server boot and the unittestdb fixture of the OOS tests.
+add_test(NAME test_pgbuf_conditional_latch_server COMMAND test_pgbuf_conditional_latch_server)
+set_tests_properties(
+  test_pgbuf_conditional_latch_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
 set_tests_properties(
   test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
@@ -417,6 +460,16 @@ set_tests_properties(
   test_oos_real_vacuum_latch_timeout_shutdown
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
+)
+
+# A timed-out wait in vacuum's reclaim of a committed UPDATE's dropped chain leaves the log block for a later run
+# instead of stopping the server (CBRD-28377). The cases inject the failure through a unit-test hook, so they need
+# no fault injection list.
+add_test(NAME test_oos_real_vacuum_reclaim_fault
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumReclaimFault.*
+)
+set_tests_properties(test_oos_real_vacuum_reclaim_fault
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
 # test_oos_update_reuse_server updates rows of user tables, which a SERVER_MODE binary booted without a client cannot
