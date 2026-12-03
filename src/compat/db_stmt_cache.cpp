@@ -48,6 +48,7 @@ namespace stmt_cache
     MOP user;
     unsigned int auth_version;
     unsigned int generation;	/* of the store when recorded (store::keep ()) */
+    bool kept;
     int num_classes;		/* parser->num_lcks_classes; their privileges follow the struct */
   };
 
@@ -188,6 +189,7 @@ namespace stmt_cache
     record->user = Au_user;
     record->auth_version = au_authorization_cache_version ();
     record->generation = m_generation;
+    record->kept = false;
     record->num_classes = parser->num_lcks_classes;
     for (int i = 0; i < parser->num_lcks_classes; i++)
       {
@@ -205,6 +207,12 @@ namespace stmt_cache
   has_record (const DB_SESSION *session)
   {
     return session->stmt_cache_record != NULL;
+  }
+
+  bool
+  was_kept (const DB_SESSION *session)
+  {
+    return record_of (session)->kept;
   }
 
   /* whether a kept compilation is what a new one would be in a later transaction than the one it was last checked in:
@@ -465,6 +473,7 @@ namespace stmt_cache
     victim->sql.assign (sql);
     victim->variant = variant;
     victim->session = session;
+    record_of (session)->kept = true;
     victim->kept_at = ++m_clock;
   }
 

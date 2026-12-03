@@ -39,6 +39,8 @@ namespace stmt_cache
 
   /* the record goes with its session (db_close_session ()): a compilation that replaces it has none */
   bool has_record (const DB_SESSION *session);
+  /* whether a store kept the session before (store::keep ()) */
+  bool was_kept (const DB_SESSION *session);
 
   /* one client connection's kept compilations: a store belongs to that connection and the thread that runs it, and is
    * never shared, since its sessions hold the connection's workspace objects */

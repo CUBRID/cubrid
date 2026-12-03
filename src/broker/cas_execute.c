@@ -1491,6 +1491,11 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
 	  return;
 	}
     }
+  /* one new to the store grows the CAS toward a restart, and freeing those it holds would not shrink it */
+  if (!stmt_cache::was_kept (session) && restart_is_near ())
+    {
+      return;
+    }
 
   hm_stmt_cache_keep (srv_handle->sql_stmt, srv_handle->prepare_flag, srv_handle->auto_commit_mode, session);
   srv_handle->session = NULL;
