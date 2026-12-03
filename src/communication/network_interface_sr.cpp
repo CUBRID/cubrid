@@ -163,6 +163,7 @@ static bool net_check_lock_mode (int lock, int min_lock, const char *where);
 static bool net_check_request_string (const char *request, int reqlen, const char *ptr);
 static int net_compare_int (const void *a, const void *b);
 static bool net_check_unique_attr_ids (THREAD_ENTRY *thread_p, const int *attr_ids, int n_attrs);
+static bool net_check_lob_locator_key (const char *locator);
 static bool net_check_lob_locator (const char *locator);
 static bool auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name);
 static char *cdc_flashback_unpack_bounded_string (char *ptr, char *request, int reqlen, char **out_string);
@@ -1659,25 +1660,57 @@ net_check_unique_attr_ids (THREAD_ENTRY *thread_p, const int *attr_ids, int n_at
 }
 
 /*
- * net_check_lob_locator - check the form of a LOB locator that the client sent
+ * net_check_lob_locator_key - check a LOB locator that the server only looks up by its key
  *
  * return: true if the locator fits and has a key, false otherwise (the error is set)
  *
- *   locator(in): locator, not NULL and terminated within the request
+ *   locator(in): locator terminated within the request, or NULL
  *
- * NOTE: The server keeps a locator in ES_URI and copies it into buffers of that size. It takes the key of a locator
- *       after its last '.' and the meta part up to its last path separator, which must come before the key (see
- *       lob_locator_key (), lob_locator_meta () and lob_locator_is_valid ()).
+ * NOTE: The server keeps a locator in ES_URI and copies it into buffers of that size, and it finds, drops and
+ *       changes the state of a locator by its key after the last '.' (see lob_locator_key ()). Such a locator may
+ *       come from row data (loaddb stores the locator string as it is), so its path is not checked here.
+ */
+static bool
+net_check_lob_locator_key (const char *locator)
+{
+  if (locator == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return false;
+    }
+
+  if (strnlen (locator, ES_MAX_URI_LEN) >= ES_MAX_URI_LEN || strrchr (locator, '.') == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * net_check_lob_locator - check a LOB locator that the server keeps as the locator of a LOB in the transaction
+ *
+ * return: true if the locator fits, has a key and a meta part before it, false otherwise (the error is set)
+ *
+ *   locator(in): locator terminated within the request, or NULL
+ *
+ * NOTE: A partial rollback renames the file of a LOB back to a kept locator, taking the meta part up to its last
+ *       path separator, which must come before the key (see lob_locator_put_meta () and lob_locator_is_valid ()).
+ *       The kept locators are the locator of an added LOB and the new locator of a state change.
  */
 static bool
 net_check_lob_locator (const char *locator)
 {
-  const char *last_dot, *last_separator;
+  const char *last_separator;
 
-  last_dot = strrchr (locator, '.');
+  if (!net_check_lob_locator_key (locator))
+    {
+      return false;
+    }
+
   last_separator = strrchr (locator, PATH_SEPARATOR);
-  if (strnlen (locator, ES_MAX_URI_LEN) >= ES_MAX_URI_LEN || last_dot == NULL || last_separator == NULL
-      || last_dot < last_separator)
+  if (last_separator == NULL || strrchr (locator, '.') < last_separator)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
       return false;
@@ -3480,15 +3513,9 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
       return;
     }
   (void) or_unpack_string_nocopy (request, &locator);
-  if (locator == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      css_send_abort_to_client (thread_p->conn_entry, rid);
-      return;
-    }
 
   /* a locator that is not found is copied into real_locator below */
-  if (!net_check_lob_locator (locator))
+  if (!net_check_lob_locator_key (locator))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
@@ -3548,12 +3575,10 @@ slog_add_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   ptr = or_unpack_int (ptr, &tmp_int);
   state = (LOB_LOCATOR_STATE) tmp_int;
 
-  if (locator == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      error = ER_OBJ_INVALID_ARGUMENTS;
-    }
-  else if (!net_check_lob_locator (locator))
+  /* a LOB added as deleted keeps the locator of its row, which may come from row data (see elo_delete ()), and is
+   * never renamed. A locator of another state is made by the server, and a partial rollback may rename a file back
+   * to it */
+  if (state == LOB_TRANSIENT_DELETED ? !net_check_lob_locator_key (locator) : !net_check_lob_locator (locator))
     {
       error = er_errid ();
     }
@@ -3611,13 +3636,9 @@ slog_change_state_of_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   ptr = or_unpack_int (ptr, &tmp_int);
   state = (LOB_LOCATOR_STATE) tmp_int;
 
-  /* new_locator is NULL when the LOB is deleted (see elo_delete ()), and is kept as the locator otherwise */
-  if (locator == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      error = ER_OBJ_INVALID_ARGUMENTS;
-    }
-  else if (!net_check_lob_locator (locator) || (new_locator != NULL && !net_check_lob_locator (new_locator)))
+  /* the current locator is only looked up by its key. new_locator is NULL when the LOB is deleted (see
+   * elo_delete ()), and is kept as the locator otherwise */
+  if (!net_check_lob_locator_key (locator) || (new_locator != NULL && !net_check_lob_locator (new_locator)))
     {
       error = er_errid ();
     }
@@ -3661,12 +3682,7 @@ slog_drop_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
     }
   ptr = or_unpack_string_nocopy (request, &locator);
 
-  if (locator == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
-      error = ER_OBJ_INVALID_ARGUMENTS;
-    }
-  else if (!net_check_lob_locator (locator))
+  if (!net_check_lob_locator_key (locator))
     {
       error = er_errid ();
     }
