@@ -831,6 +831,9 @@ typedef enum cdc_producer_request
 typedef struct cdc_loginfo_entry
 {
   LOG_LSA next_lsa;
+  /* Oldest log a resume from next_lsa reads: next_lsa, or the RVOOS_INSERT of an OOS value whose DML is logged
+   * after next_lsa (cdc reads that value from the log, LOG_SUPPLEMENT_OOS_REF). */
+  LOG_LSA keep_lsa;
   int length;
   char *log_info;
 } CDC_LOGINFO_ENTRY;
@@ -868,7 +871,14 @@ typedef struct cdc_producer
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
   std::unordered_map<TRANID, int > tran_ignore;
+  /* First RVOOS_INSERT of each transaction that no DML supplemental record has followed yet: the oldest log
+   * the next DML of the transaction may point cdc at. */
+  std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
   /* *INDENT-ON* */
+  /* When the producer restarts at oos_rebuild_to_lsa, it re-reads the log from oos_rebuild_from_lsa to fill
+   * oos_insert_lsa again. NULL when what was pending there is not known. */
+  LOG_LSA oos_rebuild_from_lsa;
+  LOG_LSA oos_rebuild_to_lsa;
 } CDC_PRODUCER;
 
 typedef struct cdc_consumer
@@ -907,6 +917,11 @@ typedef struct cdc_global
    * ending its session - the case a restart has to be able to resume from. Ending the session does give
    * the protection up; that is cdc_release_arv_num_to_keep()'s job. */
   LOG_LSA arv_keep_lsa;
+
+  /* The end of the last log info handed to a client and its keep_lsa: a client resuming from resume_lsa, in
+   * this session or a new one, reads the log from resume_keep_lsa. */
+  LOG_LSA resume_lsa;
+  LOG_LSA resume_keep_lsa;
 
 } CDC_GLOBAL;
 

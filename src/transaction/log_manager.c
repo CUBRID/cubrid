@@ -75,6 +75,8 @@
 #include "partition_sr.h"
 #include "filter_pred_cache.h"
 #include "heap_file.h"
+#include "heap_oos.hpp"
+#include "oos_file.hpp"
 #include "slotted_page.h"
 #include "object_primitive.h"
 #include "object_representation.h"
@@ -366,6 +368,7 @@ static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, voi
 static void log_build_full_path (const char *input_path, char *full_path);
 /*for CDC */
 static int cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry);
+static int cdc_rebuild_pending_oos_inserts (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
 static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES * recdes,
 				    LOG_LSA lsa, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
@@ -1251,6 +1254,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
    * Zero is a valid pageid, so archive removal would take it for a position cdc still needs, hold on to the volume
    * that contains it and write that volume into the log header, where it outlives the utility. */
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
 
   log_Gl.loghdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
   if (log_Gl.loghdr_pgptr == NULL)
@@ -11358,6 +11363,27 @@ log_build_full_path (const char *input_path, char *full_path)
     }
 }
 
+/*
+ * cdc_is_dml_supplement - Whether a supplemental record is the one of a DML, which follows the OOS values the DML
+ *                         inserted (LOG_SUPPLEMENT_OOS_REF points at them)
+ */
+static bool
+cdc_is_dml_supplement (SUPPLEMENT_REC_TYPE rec_type)
+{
+  switch (rec_type)
+    {
+    case LOG_SUPPLEMENT_INSERT:
+    case LOG_SUPPLEMENT_TRIGGER_INSERT:
+    case LOG_SUPPLEMENT_UPDATE:
+    case LOG_SUPPLEMENT_TRIGGER_UPDATE:
+    case LOG_SUPPLEMENT_DELETE:
+    case LOG_SUPPLEMENT_TRIGGER_DELETE:
+      return true;
+    default:
+      return false;
+    }
+}
+
 static int
 cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry)
 {
@@ -11422,6 +11448,8 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
 
+      cdc_Gl.producer.oos_insert_lsa.erase (trid);
+
       if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	{
 	  cdc_Gl.producer.tran_ignore.erase (trid);
@@ -11475,6 +11503,24 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       break;
 
+    case LOG_UNDOREDO_DATA:
+      {
+	LOG_REC_UNDOREDO *undoredo;
+
+	LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*undoredo), process_lsa, log_page_p);
+
+	CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
+
+	undoredo = (LOG_REC_UNDOREDO *) (log_page_p->area + process_lsa->offset);
+	if (undoredo->data.rcvindex == RVOOS_INSERT)
+	  {
+	    /* A value of several chunks logs its tail first; the first one is the oldest log it needs. */
+	    cdc_Gl.producer.oos_insert_lsa.emplace (trid, cur_log_rec_lsa);
+	  }
+
+	break;
+      }
+
     case LOG_SUPPLEMENTAL_INFO:
       {
 	/*supplemental log info types : time, tran_user, undo image */
@@ -11493,12 +11539,17 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
 
+	supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa->offset);
+	if (cdc_is_dml_supplement (supplement->rec_type))
+	  {
+	    cdc_Gl.producer.oos_insert_lsa.erase (trid);
+	  }
+
 	if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	  {
 	    goto end;
 	  }
 
-	supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa->offset);
 	supplement_length = supplement->length;
 	rec_type = supplement->rec_type;
 
@@ -11605,7 +11656,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	    error =
 	      cdc_make_dml_loginfo (thread_p, trid, tran_user,
 				    rec_type == LOG_SUPPLEMENT_INSERT ? CDC_INSERT : CDC_TRIGGER_INSERT, classoid, NULL,
-				    &redo_recdes, log_info_entry, false);
+				    &redo_recdes, log_info_entry, false, &cur_log_rec_lsa);
 
 	    if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
 	      {
@@ -11646,14 +11697,14 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 		error =
 		  cdc_make_dml_loginfo (thread_p, trid, tran_user, CDC_TRIGGER_INSERT, classoid, NULL, &redo_recdes,
-					log_info_entry, false);
+					log_info_entry, false, &cur_log_rec_lsa);
 	      }
 	    else
 	      {
 		error =
 		  cdc_make_dml_loginfo (thread_p, trid, tran_user,
 					rec_type == LOG_SUPPLEMENT_UPDATE ? CDC_UPDATE : CDC_TRIGGER_UPDATE, classoid,
-					&undo_recdes, &redo_recdes, log_info_entry, false);
+					&undo_recdes, &redo_recdes, log_info_entry, false, &cur_log_rec_lsa);
 	      }
 
 	    if (error == ER_CDC_IGNORE_LOG_INFO || error == ER_CDC_IGNORE_LOG_INFO_INTERNAL)
@@ -11689,7 +11740,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	    error =
 	      cdc_make_dml_loginfo (thread_p, trid, tran_user,
 				    rec_type == LOG_SUPPLEMENT_DELETE ? CDC_DELETE : CDC_TRIGGER_DELETE, classoid,
-				    &undo_recdes, NULL, log_info_entry, false);
+				    &undo_recdes, NULL, log_info_entry, false, &cur_log_rec_lsa);
 
 	    if (error != ER_CDC_LOGINFO_ENTRY_GENERATED)
 	      {
@@ -11773,6 +11824,7 @@ static void
 cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 {
   LOG_LSA cur_log_rec_lsa = LSA_INITIALIZER;
+  LOG_LSA rebuild_from_lsa = LSA_INITIALIZER;
   LOG_LSA process_lsa = LSA_INITIALIZER;
   LOG_LSA nxio_lsa = LSA_INITIALIZER;
 
@@ -11857,9 +11909,15 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
        * then copy that stale local position back into next_extraction_lsa and
        * resume ahead of the requested LSA, skipping log records.  Reset it to
        * NULL so the block below adopts next_extraction_lsa instead. */
+      LSA_SET_NULL (&rebuild_from_lsa);
       if (cdc_Gl.producer.is_reset_process_lsa)
 	{
 	  LSA_SET_NULL (&process_lsa);
+	  cdc_Gl.producer.oos_insert_lsa.clear ();
+	  if (LSA_EQ (&cdc_Gl.producer.oos_rebuild_to_lsa, &cdc_Gl.producer.next_extraction_lsa))
+	    {
+	      rebuild_from_lsa = cdc_Gl.producer.oos_rebuild_from_lsa;
+	    }
 	  cdc_Gl.producer.is_reset_process_lsa = false;
 	}
 
@@ -11876,6 +11934,17 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       LSA_COPY (&cur_log_rec_lsa, &process_lsa);
 
       pthread_mutex_unlock (&cdc_Gl.producer.lock);
+
+      if (!LSA_ISNULL (&rebuild_from_lsa))
+	{
+	  error = cdc_rebuild_pending_oos_inserts (thread_p, &rebuild_from_lsa, &process_lsa);
+	  if (error != NO_ERROR)
+	    {
+	      cdc_log ("cdc_loginfo_producer_execute : could not re-read the OOS values pending at (%lld | %d) "
+		       "from (%lld | %d), error %d", LSA_AS_ARGS (&process_lsa), LSA_AS_ARGS (&rebuild_from_lsa),
+		       error);
+	    }
+	}
 
       error = cdc_log_extract (thread_p, &process_lsa, &log_info_entry);
       if (!(error == NO_ERROR || error == ER_CDC_LOGINFO_ENTRY_GENERATED))
@@ -11913,6 +11982,16 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  tmp->length = log_info_entry.length;
 	  tmp->log_info = log_info_entry.log_info;
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
+	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
+          /* *INDENT-OFF* */
+	  for (const auto &pending : cdc_Gl.producer.oos_insert_lsa)
+	    {
+	      if (LSA_LT (&pending.second, &tmp->keep_lsa))
+		{
+		  LSA_COPY (&tmp->keep_lsa, &pending.second);
+		}
+	    }
+          /* *INDENT-ON* */
 
           /* *INDENT-OFF* */
 	  cdc_Gl.loginfo_queue->produce (tmp);
@@ -13568,11 +13647,600 @@ cdc_get_attribute_size (DB_VALUE * value)
 
 }
 
+/* *INDENT-OFF* */
+/*
+ * cdc_log_cursor - Reads log records for cdc and flashback the way LOG_READ_* do, but returns an error instead of
+ *                  stopping the server when a page cannot be read.
+ */
+class cdc_log_cursor
+{
+  public:
+    explicit cdc_log_cursor (THREAD_ENTRY *thread_p)
+      : m_thread_p (thread_p), m_lsa (NULL_LSA), m_loaded_pageid (NULL_PAGEID)
+    {
+      m_page = (LOG_PAGE *) PTR_ALIGN (m_page_buffer, MAX_ALIGNMENT);
+    }
+
+    /* position at the start of the log record at lsa and read its header */
+    int read_record_header (const LOG_LSA &lsa, LOG_RECORD_HEADER &header)
+    {
+      m_lsa = lsa;
+      int error_code = fetch ();
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      memcpy (&header, m_page->area + m_lsa.offset, sizeof (header));
+      return add_align (sizeof (header));
+    }
+
+    template <typename T>
+    int read_struct (T &out)
+    {
+      if (m_lsa.offset + (int) sizeof (T) >= (int) LOGAREA_SIZE)
+	{
+	  m_lsa.pageid++;
+	  m_lsa.offset = 0;
+	}
+      int error_code = fetch ();
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      memcpy (&out, m_page->area + m_lsa.offset, sizeof (T));
+      return add_align (sizeof (T));
+    }
+
+    /* read length bytes of record data, which may span pages, into dest (NULL skips them), then align */
+    int read_data (char *dest, int length)
+    {
+      while (length > 0)
+	{
+	  if (m_lsa.offset >= (int) LOGAREA_SIZE)
+	    {
+	      m_lsa.pageid++;
+	      m_lsa.offset = 0;
+	    }
+	  int error_code = fetch ();
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  const int piece = MIN (length, (int) LOGAREA_SIZE - (int) m_lsa.offset);
+	  if (dest != NULL)
+	    {
+	      memcpy (dest, m_page->area + m_lsa.offset, piece);
+	      dest += piece;
+	    }
+	  m_lsa.offset += piece;
+	  length -= piece;
+	}
+      return align ();
+    }
+
+  private:
+    int fetch ()
+    {
+      if (m_loaded_pageid == m_lsa.pageid)
+	{
+	  return NO_ERROR;
+	}
+      if (logpb_is_page_in_archive (m_lsa.pageid))
+	{
+	  /* Not through logpb_fetch_page (), which stops the server when the archive holding the page is gone. */
+	  LOG_CS_ENTER_READ_MODE (m_thread_p);
+	  LOG_PAGE *page = logpb_fetch_from_archive (m_thread_p, m_lsa.pageid, m_page, NULL, NULL, false);
+	  LOG_CS_EXIT (m_thread_p);
+	  if (page == NULL)
+	    {
+	      m_loaded_pageid = NULL_PAGEID;
+	      er_clear ();
+	      return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	    }
+	  m_loaded_pageid = m_lsa.pageid;
+	  return NO_ERROR;
+	}
+      if (logpb_fetch_page (m_thread_p, &m_lsa, LOG_CS_SAFE_READER, m_page) != NO_ERROR)
+	{
+	  m_loaded_pageid = NULL_PAGEID;
+	  return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+	}
+      m_loaded_pageid = m_lsa.pageid;
+      return NO_ERROR;
+    }
+
+    int align ()
+    {
+      m_lsa.offset = DB_ALIGN (m_lsa.offset, DOUBLE_ALIGNMENT);
+      while (m_lsa.offset >= (int) LOGAREA_SIZE)
+	{
+	  m_lsa.pageid++;
+	  m_lsa.offset -= LOGAREA_SIZE;
+	  m_lsa.offset = DB_ALIGN (m_lsa.offset, DOUBLE_ALIGNMENT);
+	}
+      return fetch ();
+    }
+
+    int add_align (int size)
+    {
+      m_lsa.offset += size;
+      return align ();
+    }
+
+    THREAD_ENTRY *m_thread_p;
+    LOG_LSA m_lsa;
+    LOG_PAGEID m_loaded_pageid;
+    char m_page_buffer[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+    LOG_PAGE *m_page;
+};
+
+/*
+ * cdc_rebuild_pending_oos_inserts - Fill cdc_Gl.producer.oos_insert_lsa for a producer that restarts at to_lsa
+ *
+ * return: error code
+ *
+ *   from_lsa(in): the keep_lsa of to_lsa: no OOS value pending at to_lsa was logged before it
+ *   to_lsa(in): where the producer restarts
+ *
+ * NOTE: Replays over [from_lsa, to_lsa) what cdc_log_extract () does to oos_insert_lsa, without producing anything.
+ */
+static int
+cdc_rebuild_pending_oos_inserts (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa)
+{
+  cdc_log_cursor cursor (thread_p);
+  LOG_RECORD_HEADER header;
+  LOG_LSA lsa = *from_lsa;
+  int error_code;
+
+  while (!LSA_ISNULL (&lsa) && LSA_LT (&lsa, to_lsa))
+    {
+      error_code = cursor.read_record_header (lsa, header);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      switch (header.type)
+	{
+	case LOG_UNDOREDO_DATA:
+	  {
+	    LOG_REC_UNDOREDO undoredo;
+
+	    error_code = cursor.read_struct (undoredo);
+	    if (error_code != NO_ERROR)
+	      {
+		return error_code;
+	      }
+	    if (undoredo.data.rcvindex == RVOOS_INSERT)
+	      {
+		cdc_Gl.producer.oos_insert_lsa.emplace (header.trid, lsa);
+	      }
+	    break;
+	  }
+	case LOG_SUPPLEMENTAL_INFO:
+	  {
+	    LOG_REC_SUPPLEMENT supplement;
+
+	    error_code = cursor.read_struct (supplement);
+	    if (error_code != NO_ERROR)
+	      {
+		return error_code;
+	      }
+	    if (cdc_is_dml_supplement (supplement.rec_type))
+	      {
+		cdc_Gl.producer.oos_insert_lsa.erase (header.trid);
+	      }
+	    break;
+	  }
+	case LOG_COMMIT:
+	case LOG_ABORT:
+	  cdc_Gl.producer.oos_insert_lsa.erase (header.trid);
+	  break;
+	default:
+	  break;
+	}
+
+      lsa = header.forw_lsa;
+    }
+
+  cdc_log ("cdc_rebuild_pending_oos_inserts : %d transactions have OOS values pending at (%lld | %d) from (%lld | %d)",
+	   (int) cdc_Gl.producer.oos_insert_lsa.size (), LSA_AS_ARGS (to_lsa), LSA_AS_ARGS (from_lsa));
+
+  return NO_ERROR;
+}
+
+/* An OOS value the supplemental log of one DML recorded (LOG_SUPPLEMENT_OOS_REF/COPY), by chain. */
+struct cdc_oos_value
+{
+  OID head_oid;
+  LOG_LSA identity_stamp;
+  LOG_LSA head_log_lsa;		/* OOS_REF: the RVOOS_INSERT of the head chunk */
+  INT64 total_length;		/* OOS_COPY: the value's length, and the bytes copied so far */
+  INT64 copied_length;
+  std::vector<char> bytes;
+};
+/* *INDENT-ON* */
+
+/*
+ * cdc_read_log_data - Read the data of a log record, unzipping it when the length says it is zipped
+ */
+static int
+cdc_read_log_data (cdc_log_cursor & cursor, int length, std::vector < char >&out)
+{
+  const bool is_zip = ZIP_CHECK (length);
+  const int stored_length = is_zip ? (int) GET_ZIP_LEN (length) : length;
+  std::vector < char >stored;
+
+  stored.resize (stored_length);
+  int error_code = cursor.read_data (stored.data (), stored_length);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  if (!is_zip)
+    {
+      out.swap (stored);
+      return NO_ERROR;
+    }
+
+  LOG_ZIP *unzip = log_zip_alloc (IO_MAX_PAGE_SIZE);
+  if (unzip == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_MAX_PAGE_SIZE);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (!log_unzip (unzip, stored_length, stored.data ()))
+    {
+      log_zip_free (unzip);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  out.assign (unzip->log_data, unzip->log_data + unzip->data_length);
+  log_zip_free (unzip);
+  return NO_ERROR;
+}
+
+/*
+ * cdc_find_oos_value - The recorded value of the chain (head OID + identity stamp), or NULL
+ */
+static cdc_oos_value *
+cdc_find_oos_value (std::vector < cdc_oos_value > &values, const OID & head_oid, const LOG_LSA & identity_stamp)
+{
+  for (std::size_t i = 0; i < values.size (); i++)
+    {
+      if (OID_EQ (&values[i].head_oid, &head_oid) && LSA_EQ (&values[i].identity_stamp, &identity_stamp))
+	{
+	  return &values[i];
+	}
+    }
+  return NULL;
+}
+
+/*
+ * cdc_collect_supplemental_oos_values - Collect the LOG_SUPPLEMENT_OOS_REF/COPY records that the DML whose
+ *   supplemental record is at dml_lsa logged right before it in the same transaction.
+ *
+ * return: NO_ERROR or error code
+ *
+ *   dml_lsa(in): the LOG_SUPPLEMENTAL_INFO record of the INSERT, UPDATE or DELETE
+ *   values(out): the recorded values, by chain
+ */
+static int
+cdc_collect_supplemental_oos_values (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa,
+				     std::vector < cdc_oos_value > &values)
+{
+  cdc_log_cursor cursor (thread_p);
+  LOG_RECORD_HEADER header;
+  LOG_REC_SUPPLEMENT supplement;
+  std::vector < char >data;
+  LOG_LSA lsa;
+
+  int error_code = cursor.read_record_header (*dml_lsa, header);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  for (lsa = header.prev_tranlsa; !LSA_ISNULL (&lsa); lsa = header.prev_tranlsa)
+    {
+      error_code = cursor.read_record_header (lsa, header);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      if (header.type != LOG_SUPPLEMENTAL_INFO)
+	{
+	  break;
+	}
+
+      error_code = cursor.read_struct (supplement);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      if (supplement.rec_type != LOG_SUPPLEMENT_OOS_REF && supplement.rec_type != LOG_SUPPLEMENT_OOS_COPY)
+	{
+	  break;
+	}
+
+      error_code = cdc_read_log_data (cursor, supplement.length, data);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      if (supplement.rec_type == LOG_SUPPLEMENT_OOS_REF)
+	{
+	  const std::size_t entry_size = sizeof (OID) + sizeof (LOG_LSA) + sizeof (LOG_LSA);
+	  int count = 0;
+
+	  if (data.size () < sizeof (int))
+	    {
+	      break;
+	    }
+	  memcpy (&count, data.data (), sizeof (int));
+	  if (count < 0 || data.size () != sizeof (int) + (std::size_t) count * entry_size)
+	    {
+	      break;
+	    }
+	  for (int i = 0; i < count; i++)
+	    {
+	      const char *entry = data.data () + sizeof (int) + i * entry_size;
+	      cdc_oos_value value = { };
+
+	      memcpy (&value.head_oid, entry, sizeof (OID));
+	      memcpy (&value.identity_stamp, entry + sizeof (OID), sizeof (LOG_LSA));
+	      memcpy (&value.head_log_lsa, entry + sizeof (OID) + sizeof (LOG_LSA), sizeof (LOG_LSA));
+	      if (cdc_find_oos_value (values, value.head_oid, value.identity_stamp) == NULL)
+		{
+		  values.push_back (std::move (value));
+		}
+	    }
+	}
+      else
+	{
+	  const std::size_t header_size = sizeof (OID) + sizeof (LOG_LSA) + sizeof (INT64) + sizeof (INT64);
+	  OID head_oid;
+	  LOG_LSA identity_stamp;
+	  INT64 total_length, offset;
+
+	  if (data.size () < header_size)
+	    {
+	      break;
+	    }
+	  memcpy (&head_oid, data.data (), sizeof (OID));
+	  memcpy (&identity_stamp, data.data () + sizeof (OID), sizeof (LOG_LSA));
+	  memcpy (&total_length, data.data () + sizeof (OID) + sizeof (LOG_LSA), sizeof (INT64));
+	  memcpy (&offset, data.data () + sizeof (OID) + sizeof (LOG_LSA) + sizeof (INT64), sizeof (INT64));
+
+	  const INT64 piece_length = (INT64) (data.size () - header_size);
+	  if (total_length <= 0 || offset < 0 || offset + piece_length > total_length)
+	    {
+	      break;
+	    }
+
+	  cdc_oos_value *value = cdc_find_oos_value (values, head_oid, identity_stamp);
+	  if (value == NULL)
+	    {
+	      cdc_oos_value new_value = { };
+
+	      new_value.head_oid = head_oid;
+	      new_value.identity_stamp = identity_stamp;
+	      new_value.head_log_lsa = NULL_LSA;
+	      new_value.total_length = total_length;
+	      new_value.bytes.resize ((std::size_t) total_length);
+	      values.push_back (std::move (new_value));
+	      value = &values.back ();
+	    }
+	  if (!LSA_ISNULL (&value->head_log_lsa) || value->total_length != total_length)
+	    {
+	      break;
+	    }
+	  memcpy (value->bytes.data () + offset, data.data () + header_size, (std::size_t) piece_length);
+	  value->copied_length += piece_length;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * cdc_read_oos_value_from_log - Rebuild an OOS value from the RVOOS_INSERT records of the transaction that inserted it
+ *
+ * return: NO_ERROR or error code
+ *
+ *   head_log_lsa(in): the RVOOS_INSERT of the head chunk; the other chunks were logged before it (tail first)
+ *   ref(in): the chain (head OID + identity stamp)
+ *   length(in): the value's full length
+ *   value(out): the value
+ */
+static int
+cdc_read_oos_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_lsa, const oos_chain_ref & ref,
+			     DB_BIGINT length, std::vector < char >&value)
+{
+  cdc_log_cursor cursor (thread_p);
+  LOG_RECORD_HEADER header;
+  LOG_REC_UNDOREDO undoredo;
+  std::vector < char >redo;
+  OID chunk_oid = ref.head_oid;
+  LOG_LSA chunk_stamp = ref.identity_stamp;
+  LOG_LSA lsa = head_log_lsa;
+  int chunk_index = 0;
+  DB_BIGINT filled = 0;
+  int error_code = NO_ERROR;
+
+  value.resize ((std::size_t) length);
+
+  while (true)
+    {
+      bool found = false;
+
+      /* the chunk's RVOOS_INSERT, at lsa or earlier in the transaction */
+      while (!LSA_ISNULL (&lsa))
+	{
+	  error_code = cursor.read_record_header (lsa, header);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (header.type == LOG_UNDOREDO_DATA)
+	    {
+	      error_code = cursor.read_struct (undoredo);
+	      if (error_code != NO_ERROR)
+		{
+		  return error_code;
+		}
+	      if (undoredo.data.rcvindex == RVOOS_INSERT && undoredo.data.volid == chunk_oid.volid
+		  && undoredo.data.pageid == chunk_oid.pageid && undoredo.data.offset == chunk_oid.slotid)
+		{
+		  found = true;
+		  break;
+		}
+	    }
+	  lsa = header.prev_tranlsa;
+	}
+      if (!found)
+	{
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+
+      /* the undo image names the OOS file; the redo image is the record type and the chunk */
+      error_code = cursor.read_data (NULL, ZIP_CHECK (undoredo.ulength) ? (int) GET_ZIP_LEN (undoredo.ulength)
+				     : undoredo.ulength);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+      error_code = cdc_read_log_data (cursor, undoredo.rlength, redo);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      OOS_RECORD_HEADER chunk_header;
+      const std::size_t prefix = sizeof (INT16) + OOS_RECORD_HEADER_SIZE;
+      if (redo.size () < prefix)
+	{
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+      memcpy (&chunk_header, redo.data () + sizeof (INT16), OOS_RECORD_HEADER_SIZE);
+
+      const DB_BIGINT body_length = (DB_BIGINT) (redo.size () - prefix);
+      if (chunk_header.chunk_index != chunk_index || !LSA_EQ (&chunk_header.identity_stamp, &chunk_stamp)
+	  || chunk_header.total_data_length != length || filled + body_length > length)
+	{
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+      memcpy (value.data () + filled, redo.data () + prefix, (std::size_t) body_length);
+      filled += body_length;
+
+      if (OID_ISNULL (&chunk_header.next_chunk_oid))
+	{
+	  break;
+	}
+      chunk_oid = chunk_header.next_chunk_oid;
+      chunk_stamp = chunk_header.next_chunk_stamp;
+      chunk_index++;
+      lsa = header.prev_tranlsa;
+    }
+
+  return filled == length ? NO_ERROR : ER_CDC_OOS_VALUE_NOT_IN_LOG;
+}
+
+/*
+ * cdc_expand_oos_record - Replace the OOS stubs of a row image with the values the supplemental log of its DML
+ *   recorded, so that the image is read without the OOS file
+ *
+ * return: NO_ERROR or error code
+ *
+ *   dml_lsa(in): the LOG_SUPPLEMENTAL_INFO record of the DML
+ *   values(in/out): the recorded values; collected on the first call
+ *   recdes(in/out): the row image; on success it points at expanded
+ *   expanded(out): the expanded row image
+ */
+static int
+cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::vector < cdc_oos_value > &values,
+		       bool & values_collected, RECDES ** recdes, RECDES * expanded_recdes,
+		       std::vector < char >&expanded)
+{
+  int error_code;
+
+  if (*recdes == NULL || !heap_recdes_contains_oos (*recdes))
+    {
+      return NO_ERROR;
+    }
+
+  if (!values_collected)
+    {
+      if (dml_lsa == NULL || LSA_ISNULL (dml_lsa))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&oid_Null_oid),
+		  (long long) NULL_PAGEID, (int) NULL_OFFSET);
+	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
+	}
+      error_code = cdc_collect_supplemental_oos_values (thread_p, dml_lsa, values);
+      if (error_code != NO_ERROR)
+	{
+	  if (error_code == ER_CDC_OOS_VALUE_NOT_IN_LOG && er_errid () != error_code)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&oid_Null_oid),
+		      LSA_AS_ARGS (dml_lsa));
+	    }
+	  return error_code;
+	}
+      values_collected = true;
+    }
+
+  /* *INDENT-OFF* */
+  const heap_oos_value_fetch fetch = [&] (const oos_chain_ref &ref, DB_BIGINT length, std::vector<char> &value)
+  {
+    int fetch_error = ER_CDC_OOS_VALUE_NOT_IN_LOG;
+    cdc_oos_value *recorded = cdc_find_oos_value (values, ref.head_oid, ref.identity_stamp);
+
+    if (recorded != NULL && !LSA_ISNULL (&recorded->head_log_lsa))
+      {
+	fetch_error = cdc_read_oos_value_from_log (thread_p, recorded->head_log_lsa, ref, length, value);
+      }
+    else if (recorded != NULL && recorded->total_length == length && recorded->copied_length == length)
+      {
+	value = recorded->bytes;
+	fetch_error = NO_ERROR;
+      }
+
+    if (fetch_error == ER_CDC_OOS_VALUE_NOT_IN_LOG)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&ref.head_oid),
+		LSA_AS_ARGS (dml_lsa));
+      }
+    return fetch_error;
+  };
+  /* *INDENT-ON* */
+
+  error_code = heap_oos_expand_record_with (*recdes, fetch, expanded);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  expanded_recdes->area_size = expanded_recdes->length = (int) expanded.size ();
+  expanded_recdes->type = (*recdes)->type;
+  expanded_recdes->data = expanded.data ();
+  *recdes = expanded_recdes;
+  return NO_ERROR;
+}
+
 int
 cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type,
 		      OID classoid, RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
-		      bool is_flashback)
+		      bool is_flashback, const LOG_LSA * dml_lsa)
 {
+  /* the OOS values of the row images, which are read from the log and never from the OOS file */
+  std::vector < cdc_oos_value > oos_values;
+  bool oos_values_collected = false;
+  std::vector < char >expanded_undo, expanded_redo;
+  RECDES expanded_undo_recdes, expanded_redo_recdes;
+
   /*this is for constructing dml data item */
   int has_pk = 0;
   int *pk_attr_index = NULL;	/*not attr_id, def_order array */
@@ -13658,6 +14326,19 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
   else
     {
       attrinfo_inited = true;
+    }
+
+  error_code = cdc_expand_oos_record (thread_p, dml_lsa, oos_values, oos_values_collected, &undo_recdes,
+				      &expanded_undo_recdes, expanded_undo);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
+    }
+  error_code = cdc_expand_oos_record (thread_p, dml_lsa, oos_values, oos_values_collected, &redo_recdes,
+				      &expanded_redo_recdes, expanded_redo);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
     }
 
   if (undo_recdes != NULL)
@@ -14825,11 +15506,21 @@ void
 cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_start_lsa)
 {
   int arv_num;
+  LOG_LSA keep_lsa;
 
   if (LSA_ISNULL (bundle_start_lsa))
     {
       return;
     }
+
+  /* Extracting from the end of what was handed out may read an OOS value logged before it
+   * (LOG_SUPPLEMENT_OOS_REF). Anywhere else, the history before the position is not known. */
+  keep_lsa = *bundle_start_lsa;
+  if (LSA_EQ (bundle_start_lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, &keep_lsa))
+    {
+      keep_lsa = cdc_Gl.resume_keep_lsa;
+    }
+  bundle_start_lsa = &keep_lsa;
 
   /* A session that is keeping up changes nothing here: the position is still in the active log and the header
    * already names the volume it will land in. Settle that in read mode so that the log flush daemon, which
@@ -14936,6 +15627,8 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
   LOG_CS_ENTER (thread_p);
 
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
 
   if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr))
     {
@@ -14984,6 +15677,8 @@ cdc_loginfo_producer_daemon_init ()
   pthread_cond_init (&cdc_Gl.producer.wait_cond, NULL);
 
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_to_lsa);
 
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
 
@@ -16310,6 +17005,17 @@ cdc_set_extraction_lsa (LOG_LSA * lsa)
 {
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_COPY (&cdc_Gl.producer.next_extraction_lsa, lsa);
+  /* Resuming from the end of what was handed out, the producer can learn again which OOS values logged before lsa
+   * a later DML may point at: they all lie after the keep_lsa of that end. */
+  LSA_COPY (&cdc_Gl.producer.oos_rebuild_to_lsa, lsa);
+  if (LSA_EQ (lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, lsa))
+    {
+      LSA_COPY (&cdc_Gl.producer.oos_rebuild_from_lsa, &cdc_Gl.resume_keep_lsa);
+    }
+  else
+    {
+      LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
+    }
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   LSA_COPY (&cdc_Gl.consumer.next_lsa, lsa);
@@ -16806,6 +17512,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
 	  LSA_COPY (start_lsa, &consume->next_lsa);
+	  LSA_COPY (&cdc_Gl.resume_lsa, &consume->next_lsa);
+	  LSA_COPY (&cdc_Gl.resume_keep_lsa, &consume->keep_lsa);
 
 	  cdc_Gl.consumer.consumed_queue_size += consume->length;
 
@@ -16878,6 +17586,8 @@ cdc_initialize ()
   LSA_SET_NULL (&cdc_Gl.first_loginfo_queue_lsa);
   LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_lsa);
+  LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
 
   cdc_Gl.producer.temp_logbuf[0].log_page_p =
     (LOG_PAGE *) PTR_ALIGN (cdc_Gl.producer.temp_logbuf[0].log_page, MAX_ALIGNMENT);
@@ -16977,6 +17687,8 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   /*communication buffer from server to client initialization */
@@ -17051,6 +17763,8 @@ cdc_finalize ()
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);
