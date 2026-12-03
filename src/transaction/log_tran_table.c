@@ -103,7 +103,7 @@
 #endif /* not SERVER_MODE */
 
 static const int LOG_MAX_NUM_CONTIGUOUS_TDES = INT_MAX / sizeof (LOG_TDES);
-static const float LOG_EXPAND_TRANTABLE_RATIO = 1.25;	/* Increase table by 25% */
+static const float LOG_EXPAND_TRANTABLE_RATIO = 0.25;	/* Increase table by 25% */
 static const int LOG_TOPOPS_STACK_INCREMENT = 3;	/* No more than 3 nested top system operations */
 static BOOT_CLIENT_CREDENTIAL log_Client_credential;
 
@@ -258,6 +258,11 @@ logtb_allocate_tdes_area (int num_indices)
  *                       (i.e., threads/clients of execution)
  *
  * Note: Expand the transaction table with the number of given indices.
+ *
+ *       The tables other modules index by transaction index grow with it, before the new size is published: qmgr, the
+ *       lock manager (tran_lock_table, TWFG_node), the temporary file cache, the per transaction statistics of perfmon,
+ *       and the MVCC arrays of long transactions. After recovery the table never grows (see the SERVER_MODE check below). The heap CHN cache does not follow; it
+ *       treats an index beyond it as a miss (heap_chnguess_put ()).
  */
 static int
 logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
@@ -272,7 +277,7 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
    * When second time this function invoked during normal processing,
    * just return.
    */
-  total_indices = MAX_NTRANS;
+  total_indices = MAX_NTRAN_INDICES;
   if (log_Gl.rcv_phase == LOG_RESTARTED && total_indices <= NUM_TOTAL_TRAN_INDICES)
     {
       return NO_ERROR;
@@ -412,13 +417,25 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
      * reach the new count. One left behind reads past the end of its own table the
      * moment one of the new indices is used, and when the memory beyond happens to be
      * zero it does so silently. A capacity of zero means the check does not apply -
-     * see the getters. qmgr and the MVCC table resize themselves and report nothing
-     * yet; they can join the same way if it ever pays to check them too. */
+     * see the getters. qmgr resizes itself and reports nothing yet; it can join the
+     * same way if it ever pays to check it too. */
     const int lock_capacity = lock_get_tran_index_capacity ();
     const int file_capacity = file_manager_get_tran_index_capacity ();
+    /* perfmon keeps one more for easier indexing; 0 before perfmon_initialize () */
+    const int perfmon_capacity = pstat_Global.tran_stats == NULL ? 0 : pstat_Global.n_trans - 1;
+    const size_t mvcc_capacity = log_Gl.mvcc_table.get_long_tran_capacity ();
 
     assert (lock_capacity == 0 || lock_capacity >= NUM_TOTAL_TRAN_INDICES);
     assert (file_capacity == 0 || file_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (perfmon_capacity == 0 || perfmon_capacity >= NUM_TOTAL_TRAN_INDICES);
+    assert (mvcc_capacity == 0 || mvcc_capacity >= (size_t) NUM_TOTAL_TRAN_INDICES);
+    for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+      {
+	const size_t snapshot_capacity =
+	  log_Gl.trantable.all_tdes[i]->mvccinfo.snapshot.m_active_mvccs.get_long_tran_capacity ();
+
+	assert (snapshot_capacity == 0 || snapshot_capacity >= (size_t) NUM_TOTAL_TRAN_INDICES);
+      }
   }
 #endif /* !defined (NDEBUG) */
 
@@ -488,9 +505,9 @@ logtb_define_trantable_log_latch (THREAD_ENTRY * thread_p, int num_expected_tran
    *                 table after recovery.
    *
    * Total number of transaction descriptor is set to the value of
-   * MAX_NTRANS
+   * MAX_NTRAN_INDICES
    */
-  num_expected_tran_indices = MAX (num_expected_tran_indices, MAX_NTRANS);
+  num_expected_tran_indices = MAX (num_expected_tran_indices, MAX_NTRAN_INDICES);
 
   num_expected_tran_indices = MAX (num_expected_tran_indices, LOG_SYSTEM_TRAN_INDEX + 1);
 
@@ -1103,7 +1120,10 @@ logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE stat
 	}
 #endif /* SERVER_MODE */
 
-      i = (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5);
+      /* Grow by a quarter, at least one. Each growth reallocates every table indexed by transaction index, so it
+       * does not grow one at a time, and recovery tops the free indices up only once it is done
+       * (logtb_keep_free_indices_after_recovery ()). */
+      i = MAX (1, (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5));
       if (logtb_expand_trantable (thread_p, i) != NO_ERROR)
 	{
 	  /* Out of memory or something like that */
@@ -1687,6 +1707,9 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->commit_abort_lsa);
   tdes->topops.last = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
   tdes->gtrinfo.info_length = 0;
   if (tdes->gtrinfo.info_data != NULL)
     {
@@ -1806,6 +1829,9 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->coord = NULL;
   tdes->client_id = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
   tdes->gtrinfo.info_length = 0;
   tdes->gtrinfo.info_data = NULL;
   tdes->interrupt = false;

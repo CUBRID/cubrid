@@ -209,6 +209,22 @@ mvcctable::alloc_transaction_lowest_active ()
     }
 }
 
+// the smallest room for long transactions among the arrays reserve_long_transactions () grows; 0 before initialize ()
+size_t
+mvcctable::get_long_tran_capacity () const
+{
+  size_t capacity = m_current_trans_status.m_active_mvccs.get_long_tran_capacity ();
+
+  if (m_trans_status_history != NULL)
+    {
+      for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
+	{
+	  capacity = std::min (capacity, m_trans_status_history[idx].m_active_mvccs.get_long_tran_capacity ());
+	}
+    }
+  return capacity;
+}
+
 int
 mvcctable::reserve_long_transactions (size_t count)
 {

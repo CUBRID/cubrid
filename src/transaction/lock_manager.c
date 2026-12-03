@@ -88,7 +88,7 @@
   ((OID_ISTEMP(oid)) ? (unsigned int)(-((oid)->pageid) % htsize) :\
                        lock_get_hash_value(oid, htsize))
 
-/* Object-lock hash bucket count = num_trans * k * lock_escalation, clamped to
+/* Object-lock hash bucket count = num_concurrent_trans * k * lock_escalation, clamped to
  * [initial_object_locks, LK_OBJ_HASH_SIZE_MAX = 2^23 buckets = 64 MB at 8 B/slot].
  * k = 3/1000 reproduces the legacy num_trans * 300 at the default lock_escalation. */
 #define LK_OBJ_HASH_SIZE_RATIO_NUM 3
@@ -140,6 +140,7 @@ struct lk_config
   int tran_local_pool_max_size;
 
   /* Object lock hash table/freelist sizing. */
+  int num_concurrent_trans;	/* transactions that can work at once; num_trans also counts prepared ones */
   int initial_object_locks;
   int object_res_block_count;
   int object_entry_block_count;
@@ -678,6 +679,7 @@ static unsigned int lock_get_hash_value (const OID * oid, int htsize);
 static LK_CONFIG lock_make_runtime_config (void);
 static int lock_initialize_with_config (const LK_CONFIG * config);
 static int lock_initialize_tran_lock_table (void);
+static int lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index);
 static int lock_initialize_object_lock_structures (void);
 static int lock_initialize_deadlock_detection (void);
 static int lock_expand_tran_lock_slots (int total_indices);
@@ -1371,9 +1373,8 @@ lock_reset_transient_state (LK_TRAN_LOCK * tran_lock)
 static int
 lock_initialize_tran_lock_table (void)
 {
-  LK_TRAN_LOCK *tran_lock;	/* pointer to transaction hold entry */
-  int i, j;			/* loop variable */
-  LK_ENTRY *entry = NULL;
+  int i;			/* loop variable */
+  int error_code;
 
   /* allocate memory space for transaction lock table */
   lk_Gl.tran_lock_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans);
@@ -1386,31 +1387,65 @@ lock_initialize_tran_lock_table (void)
   lk_Gl.init_state.tran_lock_table_initialized = true;
 
   /* initialize all the entries of transaction lock table */
-  memset ((void *) lk_Gl.tran_lock_table, 0, SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans);
   for (i = 0; i < lk_Gl.config.num_trans; i++)
     {
-      tran_lock = &lk_Gl.tran_lock_table[i];
-      lock_reset_transient_state (tran_lock);
-      pthread_mutex_init (&tran_lock->hold_mutex, NULL);
-      pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
-      placement_new (&tran_lock->group, i);
-      lk_Gl.init_state.tran_lock_table_initialized_count++;
-
-      for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
+      error_code = lock_initialize_tran_lock_slot (&lk_Gl.tran_lock_table[i], i);
+      if (error_code != NO_ERROR)
 	{
-	  entry = (LK_ENTRY *) malloc (sizeof (LK_ENTRY));
-	  if (entry == NULL)
-	    {
-	      lock_finalize_tran_lock_table ();
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (LK_ENTRY)));
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
-	  lock_initialize_entry (entry);
-	  entry->next = tran_lock->lk_entry_pool;
-	  tran_lock->lk_entry_pool = entry;
+	  lock_finalize_tran_lock_table ();
+	  return error_code;
 	}
-      tran_lock->lk_entry_pool_count = lk_Gl.config.tran_local_pool_max_size;
+      lk_Gl.init_state.tran_lock_table_initialized_count++;
     }
+
+  return NO_ERROR;
+}
+
+/*
+ * lock_initialize_tran_lock_slot - Set up the transaction lock hold entry of one transaction index
+ *
+ * return: error code
+ *
+ *   tran_lock(out): the slot
+ *   tran_index(in): its transaction index
+ *
+ * Note: lock_initialize_tran_lock_table () and lock_expand_tran_lock_slots () set up their slots with this. The
+ *     entry pool is built aside first, so a failure leaves the slot untouched and owning nothing; the caller counts
+ *     the slot in tran_lock_table_initialized_count only once this succeeds.
+ */
+static int
+lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
+{
+  LK_ENTRY *pool = NULL;	/* entry pool built aside */
+  LK_ENTRY *entry;
+  int j;
+
+  for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
+    {
+      entry = (LK_ENTRY *) malloc (sizeof (LK_ENTRY));
+      if (entry == NULL)
+	{
+	  while (pool != NULL)
+	    {
+	      entry = pool;
+	      pool = pool->next;
+	      free_and_init (entry);
+	    }
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (LK_ENTRY)));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      lock_initialize_entry (entry);
+      entry->next = pool;
+      pool = entry;
+    }
+
+  memset ((void *) tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
+  lock_reset_transient_state (tran_lock);
+  pthread_mutex_init (&tran_lock->hold_mutex, NULL);
+  pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
+  placement_new (&tran_lock->group, tran_index);
+  tran_lock->lk_entry_pool = pool;
+  tran_lock->lk_entry_pool_count = lk_Gl.config.tran_local_pool_max_size;
 
   return NO_ERROR;
 }
@@ -1443,11 +1478,9 @@ lock_initialize_tran_lock_table (void)
 static int
 lock_expand_tran_lock_slots (int total_indices)
 {
-  LK_TRAN_LOCK *tran_lock;	/* pointer to transaction hold entry */
   LK_TRAN_LOCK *new_table;	/* grown table */
-  LK_ENTRY *pool;		/* entry pool built aside for one slot */
-  LK_ENTRY *entry = NULL;
-  int i, j;			/* loop variable */
+  int i;			/* loop variable */
+  int error_code;
 
   new_table = (LK_TRAN_LOCK *) realloc (lk_Gl.tran_lock_table, SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
@@ -1460,36 +1493,12 @@ lock_expand_tran_lock_slots (int total_indices)
 
   for (i = lk_Gl.init_state.tran_lock_table_initialized_count; i < total_indices; i++)
     {
-      /* build the entry pool aside, so that a failure leaves the slot untouched */
-      pool = NULL;
-      for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
+      /* a failure leaves the slot untouched */
+      error_code = lock_initialize_tran_lock_slot (&lk_Gl.tran_lock_table[i], i);
+      if (error_code != NO_ERROR)
 	{
-	  entry = (LK_ENTRY *) malloc (sizeof (LK_ENTRY));
-	  if (entry == NULL)
-	    {
-	      while (pool != NULL)
-		{
-		  entry = pool;
-		  pool = pool->next;
-		  free_and_init (entry);
-		}
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (LK_ENTRY)));
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
-	  lock_initialize_entry (entry);
-	  entry->next = pool;
-	  pool = entry;
+	  return error_code;
 	}
-
-      tran_lock = &lk_Gl.tran_lock_table[i];
-      /* the same as lock_initialize_tran_lock_table () does for a slot, the lock group included */
-      memset ((void *) tran_lock, 0, SIZEOF_LK_TRAN_LOCK);
-      lock_reset_transient_state (tran_lock);
-      pthread_mutex_init (&tran_lock->hold_mutex, NULL);
-      pthread_mutex_init (&tran_lock->non2pl_mutex, NULL);
-      placement_new (&tran_lock->group, i);
-      tran_lock->lk_entry_pool = pool;
-      tran_lock->lk_entry_pool_count = lk_Gl.config.tran_local_pool_max_size;
 
       /* lock_finalize_tran_lock_table() cleans up [0, count), so the slot is only
        * counted once it actually owns a mutex pair and an entry pool */
@@ -1509,11 +1518,12 @@ lock_make_default_config (void)
   {
   };
 
-  /* Transaction lock table sizing. */
-  config.num_trans = MAX_NTRANS;
+  /* Transaction lock table sizing: indexed by transaction index. */
+  config.num_trans = MAX_NTRAN_INDICES;
   config.tran_local_pool_max_size = DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
 
   /* Object lock hash table/freelist sizing. */
+  config.num_concurrent_trans = MAX_NTRANS;
   config.initial_object_locks = 10000;
   config.object_res_block_count = 2;
   config.object_entry_block_count = 1;
@@ -1525,7 +1535,7 @@ lock_make_default_config (void)
   config.max_deadlock_victims = 300;
   config.min_twfg_edge_count = 200;
   config.mid_twfg_edge_count = 1000;
-  config.max_twfg_edge_count = MAX_NTRANS * MAX_NTRANS;
+  config.max_twfg_edge_count = config.num_trans * config.num_trans;
 
   /* Optional diagnostics toggled at initialization time. */
 #if defined(CUBRID_DEBUG)
@@ -1618,7 +1628,8 @@ lock_initialize_object_lock_structures (void)
    * lock_escalation online does not resize this array. */
   const int lock_escalation = prm_get_integer_value (PRM_ID_LK_ESCALATION_AT);
   const INT64 scaled_buckets =
-    (INT64) lk_Gl.config.num_trans * lock_escalation * LK_OBJ_HASH_SIZE_RATIO_NUM / LK_OBJ_HASH_SIZE_RATIO_DEN;
+    (INT64) lk_Gl.config.num_concurrent_trans * lock_escalation * LK_OBJ_HASH_SIZE_RATIO_NUM /
+    LK_OBJ_HASH_SIZE_RATIO_DEN;
   const int obj_hash_size = (int) MAX (lk_Gl.config.initial_object_locks, MIN (scaled_buckets, LK_OBJ_HASH_SIZE_MAX));
 
   lk_Obj_lock_res_desc.max_alloc_cnt = lock_escalation;
@@ -7065,7 +7076,7 @@ lock_initialize (void)
  *   total_indices(in): new number of transaction indices
  *
  * Note: The tables indexed by tran_index must cover every index the transaction
- *     table can hand out. They are sized from MAX_NTRANS at startup, while
+ *     table can hand out. They are sized from MAX_NTRAN_INDICES at startup, while
  *     logtb_expand_trantable() grows the transaction table past it during
  *     recovery; without this the lock manager reads past tran_lock_table.
  *

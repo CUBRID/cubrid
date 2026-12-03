@@ -745,6 +745,7 @@ STATIC_INLINE int file_temp_retire_internal (THREAD_ENTRY * thread_p, const VFID
 
 static int file_tempcache_init (void);
 static int file_tempcache_expand (int total_indices);
+static void file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry);
 static void file_tempcache_final (void);
 STATIC_INLINE void file_tempcache_lock (void) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void file_tempcache_unlock (void) __attribute__ ((ALWAYS_INLINE));
@@ -9507,7 +9508,7 @@ file_temp_preserve (THREAD_ENTRY * thread_p, const VFID * vfid)
 static int
 file_tempcache_init (void)
 {
-  int memsize = 0;
+  size_t memsize = 0;
 #if defined (SERVER_MODE)
   int ntrans = logtb_get_number_of_total_tran_indices () + 1;
 #else
@@ -9544,15 +9545,9 @@ file_tempcache_init (void)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (file_Tempcache.tran_files, 0, memsize);
-
-
   for (int i = 0; i < ntrans; i++)
     {
-      pthread_mutex_init (&file_Tempcache.tran_files[i].mutex, NULL);
-#if !defined (NDEBUG)
-      file_Tempcache.tran_files[i].owner_mutex = -1;
-#endif
+      file_tempcache_init_tran_entry (&file_Tempcache.tran_files[i]);
     }
   file_Tempcache.ntran_files = ntrans;
 
@@ -9582,7 +9577,7 @@ file_tempcache_expand (int total_indices)
 {
   FILE_TEMPCACHE_TRAN_ENTRY *new_tran_files;
   int ntrans = total_indices + 1;	/* the spare slot file_tempcache_init () keeps */
-  int memsize;
+  size_t memsize;
   int i;
 
   if (file_Tempcache.tran_files == NULL || ntrans <= file_Tempcache.ntran_files)
@@ -9602,17 +9597,32 @@ file_tempcache_expand (int total_indices)
 
   for (i = file_Tempcache.ntran_files; i < ntrans; i++)
     {
-      memset (&file_Tempcache.tran_files[i], 0, sizeof (FILE_TEMPCACHE_TRAN_ENTRY));
-      pthread_mutex_init (&file_Tempcache.tran_files[i].mutex, NULL);
-#if !defined (NDEBUG)
-      file_Tempcache.tran_files[i].owner_mutex = -1;
-#endif
+      file_tempcache_init_tran_entry (&file_Tempcache.tran_files[i]);
     }
 
   file_Tempcache.ntran_files = ntrans;
   file_Tempcache.nfree_entries_max = ntrans * 8;	/* same per transaction budget as init */
 
   return NO_ERROR;
+}
+
+/*
+ * file_tempcache_init_tran_entry () - set up the temporary file list of one transaction index
+ *
+ * return : void
+ *
+ *   entry (out) : the list
+ *
+ * Note: file_tempcache_init () and file_tempcache_expand () set up their lists with this.
+ */
+static void
+file_tempcache_init_tran_entry (FILE_TEMPCACHE_TRAN_ENTRY * entry)
+{
+  memset (entry, 0, sizeof (FILE_TEMPCACHE_TRAN_ENTRY));
+  pthread_mutex_init (&entry->mutex, NULL);
+#if !defined (NDEBUG)
+  entry->owner_mutex = -1;
+#endif
 }
 
 /*

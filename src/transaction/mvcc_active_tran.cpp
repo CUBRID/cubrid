@@ -308,14 +308,12 @@ mvcc_active_tran::copy_to (mvcc_active_tran &dest, copy_safety safety) const
   if (long_tran_length > 0)
     {
       /* logtb_expand_trantable () grows every array that existed when it grew the table, and an array made after
-       * that has the new size, so dest has room. The copy must still stay in its array if it does not. */
+       * that has the new size, so dest has room. If it does not, the snapshot would miss active transactions, so
+       * say so loudly; the copy still stays in its array rather than write past it. */
       if (long_tran_length > dest.m_long_tran_mvccids_capacity)
 	{
-	  assert (false);
-	  if (dest.reserve_long_transactions (long_tran_length) != NO_ERROR)
-	    {
-	      long_tran_length = dest.m_long_tran_mvccids_capacity;
-	    }
+	  assert_release (long_tran_length <= dest.m_long_tran_mvccids_capacity);
+	  long_tran_length = dest.m_long_tran_mvccids_capacity;
 	}
       std::memcpy (dest.m_long_tran_mvccids, m_long_tran_mvccids, long_tran_length * sizeof (MVCCID));
     }

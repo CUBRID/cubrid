@@ -63,6 +63,11 @@ struct mvcc_active_tran
     /* make room for count long transactions; the array is sized from the transaction table, which recovery can
      * grow after the array was made. On a failure the array stays as it was. */
     int reserve_long_transactions (size_t count);
+    /* number of long transactions the array has room for; 0 before initialize () */
+    size_t get_long_tran_capacity () const
+    {
+      return m_long_tran_mvccids_capacity;
+    }
 
   private:
     using unit_type = std::uint64_t;

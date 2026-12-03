@@ -75,6 +75,7 @@ class mvcctable
 
     void alloc_transaction_lowest_active ();
     int reserve_long_transactions (size_t count);
+    size_t get_long_tran_capacity () const;
     void reset_transaction_lowest_active (int tran_index);
     void reset_transaction_lowest_active (int tran_index, const mvcc_snapshot &snapshot);
 
