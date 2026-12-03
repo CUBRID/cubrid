@@ -363,9 +363,14 @@ namespace parallel_scan
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
 	int index;
+	tl.list_id_header_p = nullptr;
 	tl.tpl_buf.tpl = (char *)db_private_alloc (thread_p, DB_PAGESIZE);
 	if (tl.tpl_buf.tpl == nullptr)
 	  {
+	    if (er_errid () == NO_ERROR)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_PAGESIZE);
+	      }
 	    m_err_messages_p->move_top_error_message_to_this();
 	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	    return;
@@ -532,7 +537,11 @@ namespace parallel_scan
 	    db_private_free_and_init (thread_p, tl.tpl_buf.tpl);
 	    tl.tpl_buf.size = 0;
 	  }
-	assert (tl.list_id_header_p != nullptr);
+	if (tl.list_id_header_p == nullptr)
+	  {
+	    /* write_initialize () failed before claiming a list_id_header slot */
+	    return;
+	  }
 	if (tl.list_id_header_p->m_list_id_p != nullptr)
 	  {
 	    qfile_close_list (thread_p, tl.list_id_header_p->m_list_id_p);
@@ -571,6 +580,12 @@ namespace parallel_scan
 	VPID next_vpid;
 	do
 	  {
+	    parallel_query::interrupt::interrupt_code code = m_interrupt_p->get_code ();
+	    if (code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+		&& code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
+	      {
+		break;
+	      }
 	    found = false;
 	    ended_count = 0;
 	    for (int i = 0; i < m_parallelism; i++)
@@ -889,6 +904,12 @@ namespace parallel_scan
 		get_valid_read_spec ();
 		if (m_.current_read_spec == nullptr)
 		  {
+		    parallel_query::interrupt::interrupt_code code = m_interrupt_p->get_code ();
+		    if (code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+			&& code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
+		      {
+			return S_ERROR;
+		      }
 		    return S_END;
 		  }
 	      }
