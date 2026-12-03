@@ -207,7 +207,7 @@ TEST (OosReferenceErrors, EagerCleanupReturnsOldRecordOom)
   RECDES record;
   make_record (bytes, 1, record);
   HEAP_OPERATION_CONTEXT context = {};
-  // Failure precedes OOS file lookup and deletion, so no thread or database is needed.
+  // Failure precedes recording the reclaim intent, so no thread or database is needed.
   expect_allocation_error (1, [&]
   {
     return heap_oos_delete_unreferenced (nullptr, &context, &record, nullptr, "reference error test");
