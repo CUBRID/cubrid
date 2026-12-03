@@ -162,6 +162,7 @@ static LC_FIND_CLASSNAME locator_find_class_by_oid (MOP * class_mop, const char 
 static LIST_MOPS *locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ class_obj),
 					    LC_FETCH_VERSION_TYPE * force_fetch_version_type);
 static int locator_internal_flush_instance (MOP inst_mop, bool decache);
+static bool locator_class_has_lob_attribute (MOBJ class_obj);
 
 static int locator_add_to_oidset_when_temp_oid (MOP mop, void *data);
 
@@ -4474,6 +4475,37 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
 }
 
 /*
+ * locator_class_has_lob_attribute () - Whether the instances of a class have a BLOB or CLOB attribute
+ *   return: true if so
+ *   class_obj(in): class
+ *
+ * Note: The server copies a LOB an instance flush carries into the column directory of the class and stores
+ *       the row with the copy (heap_relocate_workspace_lobs ()), so the flushed instance in the workspace is
+ *       stale: decache it to fetch the row again. The log applier does not handle LOBs.
+ */
+static bool
+locator_class_has_lob_attribute (MOBJ class_obj)
+{
+  SM_CLASS *class_ = (SM_CLASS *) class_obj;
+  SM_ATTRIBUTE *att;
+
+  if (db_get_client_type () == DB_CLIENT_TYPE_LOG_APPLIER)
+    {
+      return false;
+    }
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (att->type->id == DB_TYPE_BLOB || att->type->id == DB_TYPE_CLOB)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * locator_mflush () - Prepare object for flushing
  *
  * return: either of WS_MAP_CONTINUE, WS_MAP_FAIL, or WS_MAP_STOP
@@ -4501,6 +4533,7 @@ locator_mflush (MOP mop, void *mf)
   bool has_unique_index;	/* is an unique maintained on the instances? */
   int status;
   bool decache;
+  bool decache_lob = false;
   WS_MAP_STATUS map_status;
   int class_type = DB_NOT_PARTITIONED_CLASS;
   int wasted_length;
@@ -4744,10 +4777,12 @@ locator_mflush (MOP mop, void *mf)
 	    {
 	      return WS_MAP_FAIL;
 	    }
+	  /* a pinned object is in use (obt_apply_assignments ()) and stays dirty, so it is flushed again */
+	  decache_lob = !WS_ISPINNED (mop) && locator_class_has_lob_attribute (mflush->class_obj);
 	}
     }
 
-  if (mflush->decache || operation == LC_FLUSH_DELETE)
+  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_lob)
     {
       ws_decache (mop);
     }

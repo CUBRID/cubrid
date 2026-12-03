@@ -42,6 +42,9 @@ extern int heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID 
     bool *needs_preparation);
 extern int heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES *source,
 				    heap_pending_record *pending);
+/* Copy LOBs of a client workspace record outside the column directories of CLASS_OID there (CBRD-27892). */
+extern int heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
+    heap_pending_record *pending, bool *relocated);
 
 enum heap_oos_demote_priority
 {
