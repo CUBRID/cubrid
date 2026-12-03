@@ -5570,7 +5570,7 @@ static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
 static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
 static double qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k);
 static bool qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k);
-static double qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK cmask, int k);
+static double qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK closer, int k);
 static bool qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed,
 				 bool remove_group_by);
 static bool qo_gbp_try (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool * remove_group_by);
@@ -7688,14 +7688,16 @@ qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k)
 }
 
 /*
- * qo_gbp_join_coverage () - the fraction of the values of C's join columns a table outside C may meet, estimated from
- *			     the numbers of distinct values of the two sides of each equality that joins it to C (a
- *			     table of 10 ids meets at most 10 of the 100000 groups of C on its join column), 0 when
- *			     either side has no statistics
- *   k(in): a table outside C that keeps its rows only where it meets C
+ * qo_gbp_join_coverage () - the fraction of the values of the closer tables' join columns a table outside C may meet,
+ *			     estimated from the numbers of distinct values of the two sides of each equality that
+ *			     joins it to a table one step closer to C (a table of 10 ids meets at most 10 of the 100000
+ *			     groups of C on its join column, and so does it through a table that joins the two), 0
+ *			     when either side has no statistics
+ *   closer(in): the tables one step closer to C than k along the equalities, C itself for a table joined to C
+ *   k(in): a table outside C that keeps its rows only where it meets the closer tables
  */
 static double
-qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK cmask, int k)
+qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK closer, int k)
 {
   PT_NODE *term, *a, *b;
   double coverage = 1.0, ndv_k, ndv_c;
@@ -7720,14 +7722,14 @@ qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK cmask, int k)
 	  ib = qo_gbp_spec_index (env, b->info.name.spec_id);
 	  if (ib == k)
 	    {
-	      /* a on C, b on k */
+	      /* a on a closer table, b on k */
 	      i = ia;
 	      ia = ib;
 	      ib = i;
 	      a = term->info.expr.arg2;
 	      b = term->info.expr.arg1;
 	    }
-	  if (ia != k || ib < 0 || !(cmask & QO_GBP_BIT (ib)))
+	  if (ia != k || ib < 0 || !(closer & QO_GBP_BIT (ib)))
 	    {
 	      continue;
 	    }
@@ -7761,8 +7763,26 @@ qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmas
 {
   CLASS_STATS *stats;
   PT_NODE *col;
+  QO_GBP_MASK closer[QO_GBP_MAX_SPECS], seen = cmask, frontier = cmask, next;
   double reached = 1.0, rows = 0.0, sel = 1.0, groups = 1.0, ndv;
   int k;
+
+  /* the tables of each step away from C along the equalities: a table one step farther meets C through them */
+  memset (closer, 0, sizeof (closer));
+  while (frontier != 0)
+    {
+      next = 0;
+      for (k = 0; k < env->nspecs; k++)
+	{
+	  if (!(seen & QO_GBP_BIT (k)) && (env->edge[k] & frontier))
+	    {
+	      closer[k] = frontier;
+	      next |= QO_GBP_BIT (k);
+	    }
+	}
+      seen |= next;
+      frontier = next;
+    }
 
   for (k = 0; k < env->nspecs; k++)
     {
@@ -7779,11 +7799,11 @@ qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmas
       else
 	{
 	  reached *= qo_gbp_table_selectivity (parser, env, k);
-	  /* a null-supplying table keeps every row of C; any other meets at most the values of C its join columns
-	   * have */
+	  /* a null-supplying table keeps every row of C; any other meets at most the values its join columns have of
+	   * the tables one step closer to C, which a table joined only through another one restricts as well */
 	  if (!qo_gbp_is_null_supplying (env, k))
 	    {
-	      reached *= qo_gbp_join_coverage (env, cmask, k);
+	      reached *= qo_gbp_join_coverage (env, closer[k], k);
 	    }
 	}
     }
