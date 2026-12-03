@@ -65,6 +65,7 @@
 #include "network_interface_cl.h"
 #include "parser.h"
 #include "trigger_manager.h"
+#include "sensitivity_label.hpp"
 #include "oid.h"
 #include "storage_common.h"
 #include "transform.h"
@@ -4464,7 +4465,9 @@ sm_update_all_catalog_statistics (bool with_fullscan)
     CT_PARTITION_NAME, CT_SERIAL_NAME, CT_HA_APPLY_INFO_NAME,
     CT_COLLATION_NAME, CT_USER_NAME, CT_TRIGGER_NAME,
     CT_AUTHORIZATION_NAME, CT_CHARSET_NAME, CT_DUAL_NAME,
-    CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME, NULL
+    CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME,
+    CT_SENSITIVITY_LABEL_NAME, CT_SENSITIVITY_LABEL_GRADE_NAME, CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+    CT_SENSITIVITY_LABEL_SOURCE_NAME, NULL
   };
 
   for (i = 0; classes[i] != NULL && error == NO_ERROR; i++)
@@ -12433,6 +12436,13 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
       assign_method_id (class_, m, 1);
     }
 
+  /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
+  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
   /* if the representation changed but there have been no objects created with the previous representation, don't
    * create a new one, otherwise, flush all resident instances */
   newrep = 0;
@@ -13947,6 +13957,12 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 
   /* now delete _db_auth tuples refers to the table */
   error = au_delete_auth_of_dropping_database_object (DB_OBJECT_CLASS, table_name);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  error = sensitivity_label_drop_of_dropped_class (class_);
   if (error != NO_ERROR)
     {
       goto end;
