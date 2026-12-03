@@ -869,16 +869,15 @@ logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npages)
   char log_pgbuf[IO_MAX_PAGE_SIZE * LOGPB_IO_NPAGES + MAX_ALIGNMENT];
   LOG_PAGEID fpageid;
   LOG_PHY_PAGEID phy_pageid;
-  BACKGROUND_ARCHIVING_INFO *bg_arv_info = NULL;
   LOG_PAGE *log_pgptr = NULL;
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
   LOG_PAGE *buf_pgptr = NULL;
+  int error = NO_ERROR;
+  int tde_load_retries = 3;
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
   FILEIO_WRITE_MODE write_mode = FILEIO_WRITE_DEFAULT_WRITE;
   const TDE_ALGORITHM tde_algo = (TDE_ALGORITHM) prm_get_integer_value (PRM_ID_TDE_DEFAULT_ALGORITHM);
-  int error = NO_ERROR;
   int i;
-  int tde_load_retries = 3;
 
 #if !defined (CS_MODE)
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
@@ -894,94 +893,7 @@ logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npages)
 
       (void) logwr_check_page_checksum (NULL, *to_flush);
 
-      /* 1. archive temp write */
-      if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
-	{
-	  bg_arv_info = &logwr_Gl.bg_archive_info;
-	  /* check archive temp descriptor */
-	  if (bg_arv_info->vdes == NULL_VOLDES)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "invalid temporary archive log file");
-	      to_flush = NULL;
-	      return to_flush;
-	    }
-
-	  /* If there exist empty page between current_page_id and (fpageid-1) copy missing logs to background archive
-	   * log file */
-	  if (bg_arv_info->current_page_id < fpageid - 1 || bg_arv_info->current_page_id == NULL_PAGEID)
-	    {
-	      if (logwr_copy_necessary_log (fpageid) != NO_ERROR)
-		{
-		  to_flush = NULL;
-		  return to_flush;
-		}
-	    }
-
-	  phy_pageid = (LOG_PHY_PAGEID) (fpageid - bg_arv_info->start_page_id + 1);
-	  for (i = 0; i < npages; i++)
-	    {
-	      log_pgptr = to_flush[i];
-#ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
-	      if (LOG_IS_PAGE_TDE_ENCRYPTED (log_pgptr))
-		{
-		  logwr_set_tde_algorithm (NULL, log_pgptr, tde_algo);
-
-		  while (!tde_is_loaded ())
-		    {
-		      error = logwr_load_tde ();
-		      if (error != NO_ERROR)
-			{
-			  ASSERT_ERROR ();
-			  if (tde_load_retries-- > 0)
-			    {
-			      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_TDE_CIPHER_LOAD_FAIL, 0);
-			      sleep (1);
-			      er_clear ();
-			      continue;
-			    }
-			  return NULL;
-			}
-		    }
-
-		  if (tde_encrypt_log_page (log_pgptr, tde_algo, buf_pgptr) != NO_ERROR)
-		    {
-		      return NULL;
-		    }
-		  log_pgptr = buf_pgptr;
-		}
-#endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
-	      if (fileio_write (NULL, bg_arv_info->vdes, log_pgptr, phy_pageid + i, LOG_PAGESIZE, write_mode) == NULL)
-		{
-		  if (er_errid () == ER_IO_WRITE_OUT_OF_SPACE)
-		    {
-		      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE_OUT_OF_SPACE, 4, fpageid, phy_pageid,
-			      logwr_Gl.bg_archive_name, logwr_Gl.hdr.db_logpagesize);
-		    }
-		  else
-		    {
-		      er_set_with_oserror (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, fpageid, phy_pageid,
-					   logwr_Gl.bg_archive_name);
-		    }
-		  to_flush = NULL;
-		  return to_flush;
-		}
-	    }
-
-	  bg_arv_info->current_page_id = fpageid + (npages - 1);
-	  logwr_er_log ("background archiving  current_page_id[%lld], fpageid[%lld], npages[%d]",
-			bg_arv_info->current_page_id, fpageid, npages);
-
-	  error = logwr_flush_bgarv_header_page (true);
-	  if (error != NO_ERROR)
-	    {
-	      to_flush = NULL;
-	      return to_flush;
-	    }
-	}
-
-      tde_load_retries = 3;
-
-      /* 2. active write */
+      /* The background archive file is caught up from the active log later (logwr_bgarv_catch_up). */
       phy_pageid = logwr_to_physical_pageid (fpageid);
       for (i = 0; i < npages; i++)
 	{
@@ -1140,16 +1052,6 @@ logwr_flush_all_append_pages (void)
     {
       assert (er_errid () != NO_ERROR);
       return er_errid ();
-    }
-
-  /* It's for dual write. */
-  if (need_sync == true && prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
-    {
-      if (fileio_synchronize (NULL, logwr_Gl.bg_archive_info.vdes, logwr_Gl.bg_archive_name, false) == NULL_VOLDES)
-	{
-	  assert (er_errid () != NO_ERROR);
-	  return er_errid ();
-	}
     }
 
   /* Initialize flush info */
@@ -1674,7 +1576,8 @@ logwr_write_log_pages (void)
       return error;
     }
 
-  logwr_flush_header_page (true);
+  /* The header reaches the disk with the next flush of append pages. */
+  logwr_flush_header_page (false);
 
   /* The pages to flush are already cleared, so nothing is left to write again when this fails. */
   error = logwr_bgarv_catch_up ();
