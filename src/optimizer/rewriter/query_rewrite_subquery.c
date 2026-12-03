@@ -740,7 +740,8 @@ qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_
  *
  * Note: both are planned on copies (qo_prefer_correlated_subquery ()): the subquery, with the LIMIT 1 the rewrite
  *   gives an EXISTS, and the derived table made of another copy.  Left to the rewrite are an IN subquery that is not
- *   correlated, run once, and a subquery with a host variable, whose value the statement is rewritten without.
+ *   correlated, run once, a subquery of a correlated query, run again for each row of the query it reads while its
+ *   derived table is built once, and a subquery with a host variable, whose value the statement is rewritten without.
  */
 static bool
 qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node, QO_UNNEST_INFO * info)
@@ -752,7 +753,7 @@ qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_
   int type_arg[2];
   bool skip_unnesting = false;
 
-  if (info->subq->info.query.correlation_level == 0)
+  if (info->subq->info.query.correlation_level == 0 || node->info.query.correlation_level != 0)
     {
       return false;
     }
