@@ -151,6 +151,7 @@ static PT_NODE *pt_make_collection_type_subquery_node (PARSER_CONTEXT * parser, 
 static PT_NODE *pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name);
 static PT_NODE *pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name);
 static void pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string_buffer & strbuf);
+static bool pt_is_limit_bound_arith (PT_NODE * node);
 static int pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
 						bool * has_limit);
 static int pt_get_query_limit_from_limit (PARSER_CONTEXT * parser, PT_NODE * limit, DB_VALUE * limit_val,
@@ -1523,6 +1524,9 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_CREATE_SYNONYM:
     case PT_DROP_SYNONYM:
     case PT_RENAME_SYNONYM:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
       return true;
     default:
       return false;
@@ -3675,16 +3679,11 @@ bool
 pt_has_inst_in_where_and_select_list (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having, *using_index;
+  PT_NODE *where, *select_list, *orderby_for, *having;
 
   switch (node->node_type)
     {
     case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      if (using_index != NULL && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return true;
-	}
       where = node->info.query.q.select.where;
       (void) parser_walk_tree (parser, where, pt_is_inst_or_inst_num_node, &has_inst_orderby_num,
 			       pt_is_inst_or_orderby_num_node_post, &has_inst_orderby_num);
@@ -3830,16 +3829,11 @@ bool
 pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having, *using_index;
+  PT_NODE *where, *select_list, *orderby_for, *having;
 
   switch (node->node_type)
     {
     case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      if (using_index != NULL && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return true;
-	}
       where = node->info.query.q.select.where;
       (void) parser_walk_tree (parser, where, pt_is_inst_or_inst_num_node, &has_inst_orderby_num,
 			       pt_is_inst_or_orderby_num_node_post, &has_inst_orderby_num);
@@ -9048,21 +9042,53 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                         "[u].[name] = '%1$s'"
                                 ") "
                         ") "
+        "UNION ALL "
+                /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        /* au_make_system_object_when_clauses () */
+                        "CAST (CASE [a].[object_type] %2$s END AS VARCHAR(255)) AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a] "
+                "WHERE "
+                        "[a].[object_of] IS NULL "
+                        "AND [a].[object_type] >= 100 "
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
         ") "
         "GROUP BY "
                 "[grantee_name], [object_type], [unique_name], [is_grantable] ASC "
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (1303) + identifier (255) * 4 < 1024
+  const int buffer_size = 4096;	// length of query (2131) + identifier (255) * 6 + WHEN clauses (256) < 4096
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
+  char system_object_when_clauses[256];
 
   /* conversion to uppercase can cause <original_user_name> to double size, if internationalization is used : size
    * <user_name> accordingly */
   intl_identifier_upper (original_user_name, user_name);
 
-  snprintf (buffer, buffer_size, query, user_name);
+  int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
+  assert (n > 0);
+
+  snprintf (buffer, buffer_size, query, user_name, system_object_when_clauses);
 
   /* parser ';' will empty and reset the stack of parser, this make the status machine be right for the next statement,
    * and avoid nested parser statement. */
@@ -11111,6 +11137,52 @@ end:
  *	  3. Any number of #1 and #2 expressions linked by PT_AND logical operator.
  *	  Lower limits are allowed.
  */
+/*
+ * pt_is_limit_bound_arith () - is an ORDERBY_NUM () bound arithmetic of values and host variables only
+ *   return: true/false
+ *   node(in):
+ *
+ * Note: CBRD-28454. Such a bound evaluates at compile without a side effect: a serial (NEXT_VALUE), a function or a
+ *	 subquery, which the evaluation would run or advance, is not one.
+ */
+static bool
+pt_is_limit_bound_arith (PT_NODE * node)
+{
+  if (node == NULL)
+    {
+      return false;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+    case PT_HOST_VAR:
+      return true;
+
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_PLUS:
+	case PT_MINUS:
+	case PT_TIMES:
+	case PT_DIVIDE:
+	case PT_DIV:
+	case PT_MOD:
+	  return pt_is_limit_bound_arith (node->info.expr.arg1) && pt_is_limit_bound_arith (node->info.expr.arg2);
+
+	case PT_UNARY_MINUS:
+	case PT_CAST:
+	  return pt_is_limit_bound_arith (node->info.expr.arg1);
+
+	default:
+	  return false;
+	}
+
+    default:
+      return false;
+    }
+}
+
 static int
 pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
 				     bool * has_limit)
@@ -11253,6 +11325,20 @@ pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_
   if (PT_IS_CONST (rhs) || PT_IS_CAST_CONST_INPUT_HOSTVAR (rhs))
     {
       pt_evaluate_tree_having_serial (parser, rhs, &limit, 1);
+    }
+  else if (pt_is_limit_bound_arith (rhs) && !pt_has_error (parser))
+    {
+      /* CBRD-28454: a bound computed from constants and host variables, like the ? + ? of a ROWNUM paging query,
+       * has a value once they are bound. One that fails to evaluate (a division by zero) is an unusable bound, not
+       * an error of the query. */
+      pt_evaluate_tree (parser, rhs, &limit, 1);
+      if (pt_has_error (parser))
+	{
+	  pt_reset_error (parser);
+	  parser->flag.has_internal_error = 0;
+	  pr_clear_value (&limit);
+	  db_make_null (&limit);
+	}
     }
 
   /* the rows the comparison keeps: floor (n) for <= n, ceil (n) - 1 for < n */
