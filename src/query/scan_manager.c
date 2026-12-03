@@ -3398,8 +3398,9 @@ exit_on_error:
  * Note: the partitions have the same attributes, so each cache keeps its attribute ids and its value array and takes
  *	 the class representation of the partition from the server-wide cache (heap_attrinfo_switch_class ()). Only the
  *	 partition the scan reads holds an entry of that cache, as when the scan is opened on each partition, and the
- *	 entries of the partitions a walk comes back to stay cached (CBRD-27866). regu variables point at the caches
- *	 themselves and the partition switch resets the value pointers they cache.
+ *	 entries of the partitions a walk comes back to stay cached (CBRD-27866). The query execution also keeps the
+ *	 entries of the first classes it asks for until it ends (heap_classrepr_pin_begin ()). regu variables point at
+ *	 the caches themselves and the partition switch resets the value pointers they cache.
  */
 static int
 scan_switch_index_attr_caches (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, OID * cls_oid)

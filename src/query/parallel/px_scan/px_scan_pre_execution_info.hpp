@@ -75,6 +75,7 @@ namespace parallel_scan
       {
 	xasl_node *subq;
 	bool had_sq_cache;
+	QFILE_LIST_ID saved_list_id;
       };
 
       /* precomputed scalar values, keyed by subquery xasl header.id; never operator[] (default-inserts NULL on miss) -- find/at/emplace only. */

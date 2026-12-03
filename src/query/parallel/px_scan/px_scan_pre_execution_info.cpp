@@ -381,6 +381,11 @@ namespace parallel_scan
 		  }
 		if (!clone_subq->is_single_tuple)
 		  {
+		    /* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker
+		     * only reads the leader's list. The clone's list object takes it, not the operand: every operand
+		     * of the subquery names that object, and there may be several (an aggregate compiles its argument
+		     * twice, each with its own sorted list id). restore_precomp_in_clone () gives the object its own
+		     * content back (CBRD-28426) */
 		    QFILE_LIST_ID *leader_list = find_precomp_list (clone_subq->header.id);
 		    if (leader_list == nullptr)
 		      {
@@ -392,7 +397,8 @@ namespace parallel_scan
 			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 			return ER_QPROC_INVALID_XASLNODE;
 		      }
-		    if (regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		    if (regu->type != TYPE_LIST_ID || regu->xasl != clone_subq || clone_subq->list_id == nullptr
+			|| regu->value.srlist_id->list_id != clone_subq->list_id)
 		      {
 			assert (false);
 			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
@@ -400,14 +406,16 @@ namespace parallel_scan
 		      }
 		    try
 		      {
-			out_injected.push_back ({ clone_subq, false });
+			out_injected.push_back ({ clone_subq, false, *clone_subq->list_id });
 		      }
 		    catch (const std::bad_alloc &)
 		      {
 			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (injected_precomp));
 			return ER_OUT_OF_VIRTUAL_MEMORY;
 		      }
-		    regu->value.srlist_id->list_id = leader_list;
+		    /* a shallow copy: the worker reads it only, and gives it back before qexec_clear_xasl () would
+		     * destroy it */
+		    *clone_subq->list_id = *leader_list;
 		    clone_subq->status = XASL_SUCCESS;
 		    continue;
 		  }
@@ -433,7 +441,7 @@ namespace parallel_scan
 		const bool had_sq_cache = XASL_IS_FLAGED (clone_subq, XASL_USES_SQ_CACHE) != 0;
 		try
 		  {
-		    out_injected.push_back ({ clone_subq, had_sq_cache });
+		    out_injected.push_back ({ clone_subq, had_sq_cache, {} });
 		  }
 		catch (const std::bad_alloc &)
 		  {
@@ -465,12 +473,11 @@ namespace parallel_scan
 	  {
 	    continue;
 	  }
-	REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
 	if (!clone_subq->is_single_tuple)
 	  {
-	    if (regu != nullptr && regu->type == TYPE_LIST_ID)
+	    if (clone_subq->list_id != nullptr)
 	      {
-		regu->value.srlist_id->list_id = clone_subq->list_id;
+		*clone_subq->list_id = entry.saved_list_id;
 	      }
 	  }
 	else

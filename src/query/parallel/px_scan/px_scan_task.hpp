@@ -33,6 +33,8 @@
 #include "px_scan_pre_execution_info.hpp"
 #include "px_scan_type.hpp"
 
+#include <vector>
+
 namespace parallel_scan
 {
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
