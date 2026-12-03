@@ -63,8 +63,9 @@ namespace stmt_cache
        * caller to report as that of a new compilation. */
       DB_SESSION *take (const char *sql, int variant, int *error);
       /* the store owns a session with a record from here on. It replaces the entry of its key, or else the least
-       * recently kept entry unless that was kept within the last 2 * capacity calls. A session that finds no room, or
-       * was recorded before the store was last emptied (what emptied it may have made it stale), is closed instead. */
+       * recently kept entry unless that was kept within the last 2 * capacity calls. A session that finds no room,
+       * whose text cannot be copied (std::bad_alloc), or that was recorded before the store was last emptied (what
+       * emptied it may have made it stale), is closed instead. */
       void keep (const char *sql, int variant, DB_SESSION *session);
       void clear ();
 
@@ -74,7 +75,7 @@ namespace stmt_cache
 	std::string sql;
 	std::size_t sql_hash;
 	int variant;
-	DB_SESSION *session;
+	DB_SESSION *session;	/* NULL in an empty entry, whatever sql holds */
 	unsigned long long kept_at;
 
 	bool holds (std::size_t hash, const char *text, int var, MOP user) const;

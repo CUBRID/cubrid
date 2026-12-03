@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <new>
 #include <string_view>
 
 #include "authenticate.h"
@@ -291,6 +292,20 @@ namespace stmt_cache
 	return false;
       }
 
+    /* before a key is added: a table that cannot be rebuilt keeps its slots never used, and this prepare goes
+     * unrecorded */
+    if (m_recent_unused < m_recent.size () / 4)
+      {
+	try
+	  {
+	    rebuild_recent ();
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    return false;
+	  }
+      }
+
     /* admission rests on the hash alone; take () and keep () compare the full SQL text after it */
     const recent_prepare key { std::hash<std::string_view> {} (sql), variant, Au_user, ++m_prepares };
     const std::size_t mask = m_recent.size () - 1;
@@ -323,10 +338,6 @@ namespace stmt_cache
 	  }
       }
     *slot = key;
-    if (m_recent_unused < m_recent.size () / 4)
-      {
-	rebuild_recent ();
-      }
     return false;
   }
 
@@ -372,7 +383,6 @@ namespace stmt_cache
 	db_close_session (e.session);
 	e.session = NULL;
       }
-    e.sql.clear ();
   }
 
   void
@@ -494,11 +504,20 @@ namespace stmt_cache
 	  }
 	victim = oldest;
       }
+    /* the one step that may fail, before the victim is closed: a string that throws is left as it was */
+    try
+      {
+	victim->sql.assign (sql);
+      }
+    catch (const std::bad_alloc &)
+      {
+	db_close_session (session);
+	return;
+      }
     drop (*victim);
 
     /* the values of its last execution: the next one binds its own */
     db_clear_bind_values (session);
-    victim->sql.assign (sql);
     victim->sql_hash = hash;
     victim->variant = variant;
     victim->session = session;
