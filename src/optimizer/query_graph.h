@@ -163,9 +163,6 @@ struct qo_index_entry
    */
   char *statistics_attribute_name;
 
-  /* key limits */
-  PT_NODE *key_limit;
-
   /*
    * if the first indexed attribute is actually a function expression,
    * statistics will be retrieved from the B-tree , rather that attribute
@@ -245,7 +242,6 @@ struct qo_using_index_entry
 {
   const char *name;
   int force;
-  PT_NODE *key_limit;
 };
 
 struct qo_using_index
@@ -260,7 +256,6 @@ struct qo_using_index
 #define QO_UI_N(ui)	      ((ui)->n)
 #define QO_UI_INDEX(ui, n)    ((ui)->index[(n)].name)
 #define QO_UI_FORCE(ui, n)    ((ui)->index[(n)].force)
-#define QO_UI_KEYLIMIT(ui, n) ((ui)->index[(n)].key_limit)
 
 
 struct qo_node
@@ -993,6 +988,11 @@ struct qo_env
 
   /* stopping cardinality for the plan (LIMIT, ORDERBY_FOR, etc) */
   DB_VALUE limit_value;
+
+  /* CBRD-28454: the LIMIT of an ORDER BY or GROUP BY skip is a host variable this compilation sees no value of
+   * (GUESSED_BIND_LIMIT_CARD stands in), and a cost charged a scan or a join by that guess */
+  bool limit_guessed;
+  bool limit_guess_priced;
 
   /* true if we should consider generating SORT-LIMIT plans */
   QO_SORT_LIMIT_USE use_sort_limit;
