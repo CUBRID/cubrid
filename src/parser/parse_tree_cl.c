@@ -1014,6 +1014,24 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       new_node->info.delete_.bind_variant_key = NULL;
     }
 
+  /* the select list of a set operation is not walked, so the copy takes its own copy of it instead of sharing it.
+   * free_node_in_tree_pre () frees it with the set operation */
+  if (PT_IS_UNION (new_node) || PT_IS_INTERSECTION (new_node) || PT_IS_DIFFERENCE (new_node))
+    {
+      new_node->info.query.q.union_.select_list = NULL;
+      if (old_node->info.query.q.union_.select_list != NULL)
+	{
+	  new_node->info.query.q.union_.select_list =
+	    parser_copy_tree_list (parser, old_node->info.query.q.union_.select_list);
+	}
+    }
+
+  /* a copy of a fixed-seed random call is another call, with a generator of its own */
+  if (new_node->node_type == PT_EXPR)
+    {
+      new_node->info.expr.rand_execution = 0;
+    }
+
   /* clone XASL_ID; aliasing old_node's would double-free in parser_free_node_resources () */
   new_node->xasl_id = NULL;
   if (old_node->xasl_id != NULL)
@@ -1748,6 +1766,12 @@ free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
     {
       /* do must not free original node; cut-off link to original node */
       node->info.pointer.node = NULL;
+    }
+  else if (PT_IS_UNION (node) || PT_IS_INTERSECTION (node) || PT_IS_DIFFERENCE (node))
+    {
+      /* the select list a set operation keeps (pt_get_select_list ()) is not walked */
+      parser_free_tree (parser, node->info.query.q.union_.select_list);
+      node->info.query.q.union_.select_list = NULL;
     }
   return node;
 }
@@ -6180,6 +6204,8 @@ pt_apply_alter (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
     case PT_REMOVE_PARTITION:
       break;
     case PT_ADD_PARTITION:
+      /* info is the MAXVALUE of the last partition, set by pt_check_alter_partition () */
+      PT_APPLY_WALK (parser, p->info.alter.alter_clause.partition.info, arg);
       PT_APPLY_WALK (parser, p->info.alter.alter_clause.partition.parts, arg);
       break;
     case PT_ADD_HASHPARTITION:
@@ -10666,7 +10692,17 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_UNARY_MINUS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_nulstring (parser, q, "-");
-      q = pt_append_varchar (parser, q, r1);
+      if (r1 && r1->bytes[0] == '-')
+	{
+	  /* "--" would start a comment */
+	  q = pt_append_nulstring (parser, q, "(");
+	  q = pt_append_varchar (parser, q, r1);
+	  q = pt_append_nulstring (parser, q, ")");
+	}
+      else
+	{
+	  q = pt_append_varchar (parser, q, r1);
+	}
       break;
     case PT_BIT_NOT:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -12807,7 +12843,7 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_varchar (parser, q, r2);
 	  q = pt_append_nulstring (parser, q, ")");
 	}
-      if (p->info.expr.op == PT_RANGE)
+      else if (p->info.expr.op == PT_RANGE)
 	{
 	  q = pt_append_nulstring (parser, q, "(");
 	  q = pt_append_varchar (parser, q, r2);
@@ -13916,6 +13952,7 @@ pt_apply_insert (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.insert.odku_assignments, arg);
   PT_APPLY_WALK (parser, p->info.insert.odku_non_null_attrs, arg);
   PT_APPLY_WALK (parser, p->info.insert.non_null_attrs, arg);
+  PT_APPLY_WALK (parser, p->info.insert.default_values, arg);
   return p;
 }
 
@@ -13944,6 +13981,7 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *b = NULL, *r1, *r2;
   PT_NODE *crt_list = NULL;
+  PT_NODE *named_last = NULL, *defaulted = NULL, *entity;
   bool is_first_list = true, multiple_values_insert = false;
   PT_PRINT_BUFFER print_buf = PT_PRINT_BUFFER_INITIALIZER;
 
@@ -13953,6 +13991,24 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
     {
       parser->custom_print |= PT_SUPPRESS_RESOLVED;
       parser->custom_print & ~PT_PRINT_ALIAS;
+    }
+
+  if (p->info.insert.default_values != NULL && (parser->custom_print & PT_PRINT_HOST_VAR_COUNT) == 0)
+    {
+      /* a text parsed again (the action of a trigger, or a PL/CSQL static SQL) is printed before view translation:
+       * naming only the attributes the statement named, parsing it gives the DEFAULTs of the view again */
+      entity = p->info.insert.spec != NULL ? p->info.insert.spec->info.spec.entity_name : NULL;
+      if (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
+	  && db_is_vclass (entity->info.name.db_object) > 0)
+	{
+	  named_last = pt_get_node_from_list (p->info.insert.attr_list, pt_length_of_list (p->info.insert.attr_list)
+					      - pt_length_of_list (p->info.insert.default_values) - 1);
+	  if (named_last != NULL)
+	    {
+	      defaulted = named_last->next;
+	      named_last->next = NULL;
+	    }
+	}
     }
 
   r1 = pt_print_bytes (parser, p->info.insert.spec);
@@ -14041,6 +14097,10 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
     {
       b = pt_append_nulstring (parser, b, " ");
     }
+  if (named_last != NULL)
+    {
+      named_last->next = defaulted;
+    }
 
   for (crt_list = p->info.insert.value_clauses, is_first_list = true,
        multiple_values_insert = (crt_list != NULL && crt_list->next != NULL);
@@ -14105,6 +14165,17 @@ pt_print_insert (PARSER_CONTEXT * parser, PT_NODE * p)
       /* an append failed; going on would start a new PARSER_VARCHAR
        * and print the statement without what came before */
       return NULL;
+    }
+
+  if (p->info.insert.default_values != NULL && named_last == NULL)
+    {
+      /* translated (the cache key text, or a message): the plan holds the DEFAULTs of the view the statement was
+       * written on, which no other part of the translated statement shows; a comment, as the text is shown with the
+       * plan */
+      r1 = pt_print_bytes_l (parser, p->info.insert.default_values);
+      b = pt_append_nulstring (parser, b, " /* view defaults (");
+      b = pt_append_varchar (parser, b, r1);
+      b = pt_append_nulstring (parser, b, ") */");
     }
 
   if (p->info.insert.into_var)
@@ -14511,7 +14582,6 @@ pt_apply_name (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.name.path_correlation, arg);
   PT_APPLY_WALK (parser, p->info.name.default_value, arg);
   PT_APPLY_WALK (parser, p->info.name.constant_value, arg);
-  PT_APPLY_WALK (parser, p->info.name.indx_key_limit, arg);
   return p;
 }
 
@@ -14524,6 +14594,7 @@ static PT_NODE *
 pt_init_name (PT_NODE * p)
 {
   p->info.name.db_object_chn = NULL_CHN;
+  p->info.name.virt_object_chn = NULL_CHN;
   return p;
 }
 
@@ -14673,18 +14744,6 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
 		  q = pt_append_nulstring (parser, q, "(-)");
 		}
 	    }
-	  if (p->info.name.indx_key_limit)
-	    {
-	      q = pt_append_nulstring (parser, q, " keylimit ");
-	      if (p->info.name.indx_key_limit->next)
-		{
-		  r1 = pt_print_bytes (parser, p->info.name.indx_key_limit->next);
-		  q = pt_append_varchar (parser, q, r1);
-		  q = pt_append_nulstring (parser, q, ",");
-		}
-	      r1 = pt_print_bytes (parser, p->info.name.indx_key_limit);
-	      q = pt_append_varchar (parser, q, r1);
-	    }
 	}
       if (p->info.name.meta_class == PT_INDEX_NAME && p->info.name.original == NULL
 	  && p->etc == (void *) PT_IDX_HINT_CLASS_NONE)
@@ -14722,18 +14781,6 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
 		{
 		  q = pt_append_nulstring (parser, q, "(-)");
 		}
-	    }
-	  if (p->info.name.indx_key_limit)
-	    {
-	      q = pt_append_nulstring (parser, q, " keylimit ");
-	      if (p->info.name.indx_key_limit->next)
-		{
-		  r1 = pt_print_bytes (parser, p->info.name.indx_key_limit->next);
-		  q = pt_append_varchar (parser, q, r1);
-		  q = pt_append_nulstring (parser, q, ",");
-		}
-	      r1 = pt_print_bytes (parser, p->info.name.indx_key_limit);
-	      q = pt_append_varchar (parser, q, r1);
 	    }
 	}
       else
