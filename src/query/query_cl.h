@@ -42,7 +42,6 @@ extern int execute_query_with_internal_lob_dml (const XASL_ID * xasl_id, QUERY_I
 						CACHE_TIME * clt_cache_time, CACHE_TIME * srv_cache_time,
 						const OID * direct_class_oid, const bool * used_vars,
 						const bool * direct_vars);
-extern int check_client_internal_lob_dml_params (int var_cnt, const DB_VALUE * varptr, const bool * used_vars);
 
 /* The LOB parameters a client-owned DML statement (trigger, view) runs with as uploads, since its records carry no
  * file source or slot: the host variables they stand in for, restored when the statement ends. */

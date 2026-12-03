@@ -20503,6 +20503,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   QUERY_ID ins_query_id = NULL_QUERY_ID;
   QUERY_ID query_id_self = parser->query_id;
   bool insert_only = (statement->info.merge.flags & PT_MERGE_INFO_INSERT_ONLY);
+  QUERY_CLIENT_LOB_UPLOADS lob_uploads = { 0, NULL, NULL, NULL };
 
   assert (parser->query_id == NULL_QUERY_ID);
 
@@ -20550,8 +20551,9 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       err = do_get_internal_lob_used_host_vars (parser, statement, &used_vars);
       if (err == NO_ERROR)
 	{
-	  err = check_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
-						      parser->host_variables, used_vars);
+	  /* the uploads stand in for their values until the rows are written below */
+	  err = query_upload_client_internal_lob_dml_params (parser->host_var_count + parser->auto_param_count,
+							     parser->host_variables, used_vars, &lob_uploads);
 	}
       free_and_init (used_vars);
       if (err != NO_ERROR)
@@ -20858,6 +20860,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = sm_flush_objects (class_obj);
 	    }
 	}
+      err = query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, err);
     }
 
 exit:
@@ -20883,6 +20886,8 @@ exit:
     {
       cursor_free_self_list_id (list_id);
     }
+  /* a goto above skips the end of the client side execution */
+  (void) query_end_client_internal_lob_dml_params (parser->host_variables, &lob_uploads, ER_FAILED);
 
   /* If err == er_errid () and parser has error, we already record the parser error to sys error, no need to call
    * pt_record_error (..) */

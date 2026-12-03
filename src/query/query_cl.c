@@ -777,41 +777,6 @@ query_needs_internal_lob_dml_stream (int var_cnt, const DB_VALUE * varptr, const
 }
 #endif /* CS_MODE */
 
-/*
- * check_client_internal_lob_dml_params () - Refuse Internal LOB parameters on a client-owned DML path.
- */
-int
-check_client_internal_lob_dml_params (int var_cnt, const DB_VALUE * varptr, const bool * used_vars)
-{
-#if defined(CS_MODE)
-  DB_VALUE *stream_values = NULL;
-  INTERNAL_LOB_DML_INPUT *inputs = NULL;
-  internal_lob_dml_slot_config *slot_configs = NULL;
-  int slot_count = 0;
-  int error;
-
-  if (var_cnt <= 0 || varptr == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  error = query_prepare_internal_lob_dml_inputs (var_cnt, varptr, used_vars, &stream_values, &inputs, &slot_configs,
-						 &slot_count, NULL, NULL);
-  if (error == NO_ERROR && slot_count > 0)
-    {
-      /* The client object path (trigger, view or object-level DML) assigns through obj_assign_value (), which
-       * refuses an unresolved Internal LOB envelope, so fail here before any payload is sent. */
-      error = stream_session_set_error ("LOB payload cannot be written through the client object path; a "
-					"trigger, a view, or object-level DML forces that path");
-    }
-
-  query_free_internal_lob_dml_inputs (var_cnt, stream_values, inputs, slot_configs);
-  return error;
-#else /* CS_MODE */
-  return NO_ERROR;
-#endif /* !CS_MODE */
-}
-
 #if defined(CS_MODE)
 /*
  * query_upload_internal_lob_dml_input () - Stream one LOB parameter up as the upload a driver sends
