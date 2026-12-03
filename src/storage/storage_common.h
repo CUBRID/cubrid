@@ -874,6 +874,7 @@ typedef enum
   T_CONV_TZ,
   T_COLLECTION_TO_STRING,
   T_CURRENT_VALUE_BY_OID,
+  T_SENSITIVITY_LABEL_GRADE_LEVEL,
 } OPERATOR_TYPE;		/* arithmetic operator types */
 
 /************************************************************************/

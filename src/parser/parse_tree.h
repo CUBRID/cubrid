@@ -745,6 +745,14 @@ struct trace_json_t;
 	}						    \
     } while (0)
 
+#define PT_GET_AUTH_CMD_LIST(p)								\
+  (((p)->node_type == PT_GRANT) ? (p)->info.grant.auth_cmd_list :			\
+   ((p)->node_type == PT_REVOKE) ? (p)->info.revoke.auth_cmd_list : NULL)
+
+#define PT_GET_SYSTEM_OBJECT(p)								\
+  (((p)->node_type == PT_GRANT) ? (p)->info.grant.system_object :			\
+   ((p)->node_type == PT_REVOKE) ? (p)->info.revoke.system_object : DB_OBJECT_UNKNOWN)
+
 /* Check if spec is flagged with any of flags_ */
 #define PT_IS_SPEC_FLAG_SET(spec_, flags_)		    \
   (((spec_)->info.spec.flag & (flags_)) != 0)
@@ -1124,6 +1132,10 @@ enum pt_node_type
   PT_CREATE_SYNONYM = CUBRID_STMT_CREATE_SYNONYM,
   PT_DROP_SYNONYM = CUBRID_STMT_DROP_SYNONYM,
   PT_RENAME_SYNONYM = CUBRID_STMT_RENAME_SYNONYM,
+
+  PT_CREATE_SENSITIVITY_LABEL = CUBRID_STMT_CREATE_SENSITIVITY_LABEL,
+  PT_ALTER_SENSITIVITY_LABEL = CUBRID_STMT_ALTER_SENSITIVITY_LABEL,
+  PT_DROP_SENSITIVITY_LABEL = CUBRID_STMT_DROP_SENSITIVITY_LABEL,
 
   PT_DIFFERENCE = CUBRID_MAX_STMT_TYPE,	/* these enumerations must be distinct from statements */
   PT_INTERSECTION,		/* difference intersection and union are reported as CUBRID_STMT_SELECT. */
@@ -1634,6 +1646,7 @@ typedef enum
   PT_SCHEMA_DEF,
   PT_CONV_TZ,
   PT_COLLECTION_TO_STRING,
+  PT_SENSITIVITY_LABEL_GRADE_LEVEL,
 
   /* This is the last entry. Please add a new one before it. */
   PT_LAST_OPCODE
@@ -1874,6 +1887,8 @@ typedef struct pt_json_table_node_info PT_JSON_TABLE_NODE_INFO;
 typedef struct pt_json_table_column_info PT_JSON_TABLE_COLUMN_INFO;
 
 typedef struct pt_synonym_info PT_SYNONYM_INFO;
+
+typedef struct pt_sensitivity_label_info PT_SENSITIVITY_LABEL_INFO;
 
 typedef PT_NODE *(*PT_NODE_WALK_FUNCTION) (PARSER_CONTEXT * p, PT_NODE * tree, void *arg, int *continue_walk);
 
@@ -2626,8 +2641,9 @@ struct pt_grant_info
 {
   PT_NODE *auth_cmd_list;	/* PT_AUTH_CMD(list) */
   PT_NODE *user_list;		/* PT_NAME */
-  PT_NODE *spec_list;		/* PT_SPEC (class) or PT_NAME (procedure) */
+  PT_NODE *spec_list;		/* PT_SPEC (class) or PT_NAME (procedure); NULL for a system object */
   PT_MISC_TYPE grant_option;	/* = PT_GRANT_OPTION or PT_NO_GRANT_OPTION */
+  DB_OBJECT_TYPE system_object;	/* DB_OBJECT_UNKNOWN unless on a system object */
 };
 
 /* Info for Host_Var */
@@ -2925,7 +2941,6 @@ struct pt_name_info
 #define PT_NAME_INFO_CLEAR_FLAG(e, f)   (e)->info.name.flag &= (int) ~(f)
   short location;		/* 0: WHERE; n: join condition of n-th FROM */
   short tag_click_counter;	/* 0: normal name, 1: click counter name */
-  PT_NODE *indx_key_limit;	/* key limits for index name */
   int coll_modifier;		/* collation modifier = collation + 1 */
   PT_RESERVED_NAME_ID reserved_id;	/* used to identify reserved name */
   size_t json_table_column_index;	/* will be used only for json_table to gather attributes in the correct order */
@@ -2999,7 +3014,8 @@ struct pt_revoke_info
 {
   PT_NODE *auth_cmd_list;
   PT_NODE *user_list;
-  PT_NODE *spec_list;
+  PT_NODE *spec_list;		/* NULL for a system object */
+  DB_OBJECT_TYPE system_object;	/* DB_OBJECT_UNKNOWN unless on a system object */
 };
 
 /* Info ROLLBACK  */
@@ -3140,9 +3156,13 @@ struct pt_query_info
 				 * do_replan_statement_with_bind_peek ()) restore the level to 0
 				 * first, so the subquery keeps its XASL_ZERO_CORR_LEVEL
 				 * (uncorrelated, parallel-executable) marking. */
-    unsigned stays_query:1;	/* a set operation of a statement typed again with its bound values
-				 * (db_execute_and_keep_statement_local ()): it folds into an empty operand,
-				 * never into a value (pt_check_union_is_foldable ()) */
+    unsigned stays_query:1;	/* a query that is not folded into a value: a set operation of a statement
+				 * typed again with its bound values (db_execute_and_keep_statement_local ())
+				 * or an operand of a set operation (pt_mark_union_leaf_nodes (),
+				 * pt_eval_type_pre ()). An empty SELECT stays a query
+				 * (pt_eval_type ()), and a set operation whose operands are all empty
+				 * folds into an empty operand (pt_check_union_is_foldable ()), so a set
+				 * operation above still reads the domains of its columns (pt_fold_union ()) */
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
 				 * without ALL folded to (pt_fold_union_as_derived ()): where only the set of
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
@@ -3810,6 +3830,21 @@ struct pt_synonym_info
   unsigned is_dblinked:1;	/* server name specified */
 };
 
+struct pt_sensitivity_label_info
+{
+  PT_MISC_TYPE kind;		/* PT_SENSITIVITY_LABEL_GRADE, ... */
+  PT_NODE *name;		/* PT_VALUE */
+  PT_NODE *new_name;		/* PT_VALUE */
+  PT_NODE *level;		/* PT_VALUE */
+  PT_NODE *comment;		/* PT_VALUE */
+  PT_NODE *target_list;		/* by kind: [schema.]table.column (PT_DOT_), [schema.]table or schema (PT_NAME) list */
+  PT_NODE *dropped_columns;	/* PT_DOT_ (table.column) list: what a DROP ... IN TABLE or IN SCHEMA dropped */
+  PT_NODE *grade;		/* PT_VALUE */
+  PT_NODE *info_type;		/* PT_VALUE */
+  PT_NODE *source;		/* PT_VALUE */
+  unsigned or_replace:1;	/* OR REPLACE clause for CREATE SENSITIVITY LABEL ON COLUMN */
+};
+
 /* Info field of the basic NODE
   If 'xyz' is the name of the field, then the structure type should be
   struct PT_XYZ_INFO xyz;
@@ -3890,6 +3925,7 @@ union pt_statement_info
   PT_ROLLBACK_WORK_INFO rollback_work;
   PT_SAVEPOINT_INFO savepoint;
   PT_SCOPE_INFO scope;
+  PT_SENSITIVITY_LABEL_INFO sensitivity_label;
   PT_SERIAL_INFO serial;
   PT_SET_NAMES_INFO set_names;
   PT_SET_TIMEZONE_INFO set_timezone;

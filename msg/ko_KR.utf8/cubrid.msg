@@ -1536,13 +1536,13 @@ $ LOADDB
 
 1409 시스템 생성 stored procedure를 교체(replace)할 수 없습니다.
 
-1410 사용하지 않는 에러코드입니다.
-1411 사용하지 않는 에러코드입니다.
-1412 사용하지 않는 에러코드입니다.
-1413 사용하지 않는 에러코드입니다.
-1414 사용하지 않는 에러코드입니다.
-1415 사용하지 않는 에러코드입니다.
-1416 사용하지 않는 에러코드입니다.
+1410 Sensitivity label %1$s "%2$s"이(가) 이미 존재합니다.
+1411 Sensitivity label %1$s "%2$s"이(가) 존재하지 않습니다.
+1412 Sensitivity label %1$s "%2$s"을(를) 참조하는 라벨이 있습니다.
+1413 Sensitivity label grade level %1$d이(가) 이미 존재합니다.
+1414 "%2$s"의 컬럼 "%1$s"에 이미 sensitivity label이 있습니다.
+1415 "%2$s"의 컬럼 "%1$s"에 sensitivity label이 없습니다.
+1416 "%1$s"은(는) 시스템 클래스, 뷰 또는 파티션이므로 sensitivity label을 가질 수 없습니다.
 1417 사용하지 않는 에러코드입니다.
 1418 사용하지 않는 에러코드입니다.
 1419 사용하지 않는 에러코드입니다.
@@ -1731,6 +1731,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 137 Server의 USER 최대 길이는 %1$d 바이트입니다.
 139 저장 프로시저/함수의 인수 타입과 결과 타입에는 정밀도를 지정할 수 없습니다.
 140 FILL_FACTOR 인자 값은 %1$d에서 %2$d까지 허용됩니다.
+141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2084,6 +2085,11 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 345 Static SQL에서 UNION, INTERSECT, EXCEPT의 피연산자에는 SELECT INTO를 사용할 수 없습니다.
 346 %2$s의 %1$d번째 인자는 %3$s 매개변수로 전달되므로 바인드 변수(? 또는 :name)여야 합니다.
 347 %2$s의 %1$d번째 인자는 USING 절에서 IN 값으로 바인드되었지만 %3$s 매개변수로 전달됩니다.
+348 ALTER SENSITIVITY LABEL에 대해 지정된 옵션이 없습니다.
+349 sensitivity label grade의 level은 1 이상이어야 합니다.
+350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
+351 sensitivity label에는 GRADE를 지정해야 합니다.
+352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
 
 
 
