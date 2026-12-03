@@ -6226,6 +6226,19 @@ pgbuf_is_temporary_volume (VOLID volid)
 }
 
 /*
+ * pgbuf_is_temporary_purpose_volume () - Find if the given permanent volume has been declared for temporary storage
+ *					   purposes, by the same rule the page buffer uses to bypass the double write
+ *					   buffer for its pages
+ *   return: true/false (always false until the database is restarted)
+ *   volid(in): Volume identifier
+ */
+bool
+pgbuf_is_temporary_purpose_volume (VOLID volid)
+{
+  return pgbuf_is_temporary_volume (volid);
+}
+
+/*
  * pgbuf_init_BCB_table () - Initializes page buffer BCB table
  *   return: NO_ERROR, or ER_code
  */

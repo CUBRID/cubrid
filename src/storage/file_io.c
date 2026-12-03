@@ -2585,6 +2585,8 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
     }
   free_and_init (malloc_io_page_p);
 
+  /* Flush the DWB copy of the header page here: disk_format writes the header page of a temporary purpose volume
+   * directly after this. */
 #if !defined(CS_MODE)
   if (dwb_synchronize (thread_p, vol_fd, vlabel) != vol_fd)
 #else
@@ -3712,18 +3714,25 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
 	  io_page_p->prv.volid = vol_info_p->volid;
 	  io_page_p->prv.pageid = page_id;
 
-	  error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);
-	  if (error_code != NO_ERROR)
+	  /* The pages of a volume with temporary purposes are not used by recovery, so they are written directly like
+	   * the page buffer does (see pgbuf_bcb_flush_with_wal). The header page still goes to DWB. The caller must
+	   * synchronize the volume after writing such pages, since DWB synchronizes only the volumes of its own
+	   * pages. */
+	  if (page_id == DISK_VOLHEADER_PAGE || !pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
 	    {
-	      return NULL;
-	    }
-	  else if (p_dwb_slot != NULL)
-	    {
-	      /* The page was successfully added to DWB. It will be written later. */
-	      return io_page_p;
+	      error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);
+	      if (error_code != NO_ERROR)
+		{
+		  return NULL;
+		}
+	      else if (p_dwb_slot != NULL)
+		{
+		  /* The page was successfully added to DWB. It will be written later. */
+		  return io_page_p;
+		}
 	    }
 
-	  /* DWB disabled, write the page. */
+	  /* DWB disabled or temporary purpose page, write the page. */
 	}
       /* Not permanent volume - write the page. */
     }
