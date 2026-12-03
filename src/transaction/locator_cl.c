@@ -5092,7 +5092,10 @@ retry:
 		  if (mflush.mobjs->num_objs != 0)
 		    {
 		      error_code = locator_mflush_force (&mflush);
-		      if (error_code == NO_ERROR && chn != CHN_UNKNOWN_ATCLIENT && chn == WS_CHN (inst))
+		      /* the flush may have decached the instance (decache, or a LOB the server relocated), which frees
+		       * inst; a decached instance was flushed, so it needs no retry */
+		      if (error_code == NO_ERROR && chn != CHN_UNKNOWN_ATCLIENT && inst_mop->object != NULL
+			  && chn == WS_CHN (inst_mop->object))
 			{
 			  locator_mflush_end (&mflush);
 			  /*
