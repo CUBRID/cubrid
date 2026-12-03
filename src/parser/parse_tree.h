@@ -4279,8 +4279,9 @@ struct parser_context
 					 * its nodes need */
     unsigned has_session_variable:1;	/* CBRD-27583: the grammar made a session variable node in this parser, the
 					 * only place one is made: pt_has_session_variable walks a tree only then */
-    unsigned has_interpreter_parameter:1;	/* the grammar made an interpreter parameter (:name) node in this parser:
-						 * a compilation takes in its value as a constant */
+    unsigned has_interpreter_parameter:1;	/* the grammar made an interpreter parameter (:name) node in this parser,
+						 * or name resolution bound a name to a label's value (:name, or a bare
+						 * name): a compilation takes in the value as a constant */
     unsigned has_str_to_date_or_elt:1;	/* CBRD-27583: the grammar made a STR_TO_DATE or ELT node in this parser, the
 					 * only place one is made: only then can type checking mark a STR_TO_DATE
 					 * format or ELT index position, and pt_set_host_var_format_classes computes
