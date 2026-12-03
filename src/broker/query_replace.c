@@ -753,6 +753,16 @@ qr_has_rule_suffix (const char *name)
   return (n > s && strcmp (name + n - s, QR_RULE_SUFFIX) == 0);
 }
 
+/* true if a rule directory or file name may be loaded: it does not start with '.' (hidden by
+ * convention, e.g. editor backups) and has no space, which would break the space-separated
+ * qr status listing and rule log.  qr add / qr reload apply the same test as the startup scan,
+ * so that a rule loaded at runtime is not dropped by the next restart. */
+static bool
+qr_rule_name_ok (const char *name)
+{
+  return name[0] != '.' && strchr (name, ' ') == NULL;
+}
+
 /* NOTE: the authoritative marker count for a prepare comes from CUBRID's
  * get_num_markers() (cas_common_execute.c) at CAS prepare time.  the broker stores query
  * strings + BIND_MAP and counts markers from its load-time parse only to validate a rule
@@ -1979,7 +1989,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 
       ent = ents[e];
 
-      if (ent->d_name[0] == '.')
+      if (!qr_rule_name_ok (ent->d_name))
 	{
 	  continue;
 	}
@@ -1990,7 +2000,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	{
 	  continue;
 	}
-      if (stat (subdir, &st) != 0 || !S_ISDIR (st.st_mode) || strchr (ent->d_name, ' ') != NULL)
+      if (stat (subdir, &st) != 0 || !S_ISDIR (st.st_mode))
 	{
 	  continue;		/* ignore non-directory entries */
 	}
@@ -2060,7 +2070,7 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	    {
 	      continue;		/* same as above: it would not be openable anyway */
 	    }
-	  if (stat (fullpath, &st) != 0 || !S_ISREG (st.st_mode) || strchr (sub_ent->d_name, ' ') != NULL)
+	  if (stat (fullpath, &st) != 0 || !S_ISREG (st.st_mode))
 	    {
 	      continue;
 	    }
@@ -2068,6 +2078,13 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 	  /* source file relative path (literal dir name + file), used both for the
 	   * loaded-rule listing and for the rule error log. */
 	  snprintf (rulepath, sizeof (rulepath), "%s/%s", ent->d_name, sub_ent->d_name);
+
+	  /* a leading '.' was skipped above; a space in a .rule file is most likely a mistake */
+	  if (!qr_rule_name_ok (sub_ent->d_name))
+	    {
+	      QR_RULE_LOG_WRITE (rulepath, "file name contains a space; rule ignored");
+	      continue;
+	    }
 
 	  if (qr_parse_file (fullpath, up_db, up_user, &tmp, errbuf, sizeof (errbuf)) < 0)
 	    {
@@ -2792,6 +2809,12 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
       return -1;
     }
 
+  if (!qr_rule_name_ok (slash + 1))
+    {
+      snprintf (msg, msgsz, "rule file name must not start with '.' or contain a space");
+      return -1;
+    }
+
   dlen = (int) (slash - rulepath);
   if (dlen >= (int) sizeof (dirname))
     {
@@ -2801,7 +2824,7 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
 
   memcpy (dirname, rulepath, dlen);
   dirname[dlen] = '\0';
-  if (qr_parse_dir_name (dirname, up_user, up_db) < 0)
+  if (!qr_rule_name_ok (dirname) || qr_parse_dir_name (dirname, up_user, up_db) < 0)
     {
       snprintf (msg, msgsz, "invalid \"user@dbname\" directory in rule name");
       return -1;
