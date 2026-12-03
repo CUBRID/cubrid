@@ -276,8 +276,8 @@ namespace parallel_index_scan
   {
     std::unique_lock<std::mutex> lock = lock_holding (thread_p, held_leaf);
     SCAN_CODE sc = dispatch_next_leaf (thread_p, worker_scan_id, out_page, out_slot_hint, out_range_idx);
-    /* ascending: out_page stays latched by its worker until its right leaf is fixed */
-    bool chain_goes_on = sc == S_SUCCESS && !m_leaf_ended && !m_ranges->is_desc_index ();
+    /* ascending: out_page stays latched by its worker until its right leaf is fixed, unless the workers let go */
+    bool chain_goes_on = sc == S_SUCCESS && !m_leaf_ended && !m_ranges->is_desc_index () && !m_release;
     m_frontier.store (chain_goes_on ? out_page : nullptr, std::memory_order_release);
     return sc;
   }
@@ -346,7 +346,7 @@ retry:
 	m_leaf_ended = VPID_ISNULL (&next);
 	m_descent_done = true;
 	m_current_range_idx = target;
-	if (use_desc_index && save_last_leaf (thread_p, leaf, true) != NO_ERROR)
+	if ((use_desc_index || m_release) && save_last_leaf (thread_p, leaf, true) != NO_ERROR)
 	  {
 	    pgbuf_unfix (thread_p, leaf);
 	    m_leaf_ended = true;
@@ -369,7 +369,7 @@ retry:
     PAGE_PTR page = nullptr;
     INT16 slot_hint = NULL_SLOTID;
     int err = NO_ERROR;
-    if (!use_desc_index)
+    if (!use_desc_index && !m_release)
       {
 	/* the frontier is still latched by its worker, so vacuum cannot merge this right leaf into it and free it */
 	page = pgbuf_fix (thread_p, &m_current_leaf_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
@@ -380,10 +380,10 @@ retry:
       }
     else
       {
-	err = fix_prev_leaf (thread_p, page);
+	err = use_desc_index ? fix_prev_leaf (thread_p, page) : fix_next_leaf (thread_p, page);
 	if (err == NO_ERROR && page == nullptr)
 	  {
-	    /* the left leaf no longer links to the last dispatched leaf; locate the next key again */
+	    /* the next leaf no longer follows the last dispatched leaf as it did; locate the next key again */
 	    err = resume_after_last_key (thread_p, worker_scan_id, page, &slot_hint);
 	    if (err == NO_ERROR && page == nullptr)
 	      {
@@ -416,7 +416,7 @@ retry:
 	m_current_leaf_vpid = next;
       }
 
-    if (use_desc_index && save_last_leaf (thread_p, page, false) != NO_ERROR)
+    if ((use_desc_index || m_release) && save_last_leaf (thread_p, page, false) != NO_ERROR)
       {
 	pgbuf_unfix (thread_p, page);
 	m_leaf_ended = true;
@@ -465,10 +465,12 @@ retry:
 	clear_last_key ();
       }
 
-    /* descending walk order: the last live key is the smallest */
+    /* the last live key in walk order: the smallest of a descending walk, the biggest of an ascending one */
+    const bool use_desc_index = m_ranges->is_desc_index ();
     int key_cnt = btree_node_number_of_keys (thread_p, leaf);
-    for (INT16 slot_id = 1; slot_id <= key_cnt; slot_id++)
+    for (int i = 0; i < key_cnt; i++)
       {
+	const INT16 slot_id = (INT16) (use_desc_index ? i + 1 : key_cnt - i);
 	RECDES rec;
 	rec.data = NULL;
 	rec.area_size = -1;
@@ -562,10 +564,50 @@ retry:
     return NO_ERROR;
   }
 
+  /* the right link read when the last leaf was handed out is its right leaf while that leaf is unchanged: a split of
+   * it, or a merge of its right leaf into it, changes the leaf. The last leaf stays latched until the right leaf is
+   * fixed (left to right, as splits and merges latch), so the right leaf cannot be merged away meanwhile. A page
+   * that was freed and used again is logged anew, so its LSA differs. */
+  int
+  leaf_page_dispatcher::fix_next_leaf (THREAD_ENTRY *thread_p, PAGE_PTR &out_page)
+  {
+    out_page = nullptr;
+
+    PAGE_PTR last_page = pgbuf_fix (thread_p, &m_last_leaf_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ,
+				    PGBUF_UNCONDITIONAL_LATCH);
+    if (last_page == nullptr)
+      {
+	int err = er_errid ();
+	if (err != NO_ERROR && err != ER_PB_BAD_PAGEID)
+	  {
+	    return err;
+	  }
+	/* deallocated */
+	er_clear ();
+	return NO_ERROR;
+      }
+    if (!LSA_EQ (pgbuf_get_lsa (last_page), &m_last_leaf_lsa))
+      {
+	pgbuf_unfix (thread_p, last_page);
+	return NO_ERROR;
+      }
+
+    int err = NO_ERROR;
+    out_page = pgbuf_fix (thread_p, &m_current_leaf_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    if (out_page == nullptr)
+      {
+	ASSERT_ERROR_AND_SET (err);
+      }
+    pgbuf_unfix (thread_p, last_page);
+    return err;
+  }
+
   int
   leaf_page_dispatcher::resume_after_last_key (THREAD_ENTRY *thread_p, SCAN_ID *worker_scan_id, PAGE_PTR &out_page,
       INT16 *out_slot_hint)
   {
+    const bool use_desc_index = m_ranges->is_desc_index ();
+
     out_page = nullptr;
     *out_slot_hint = NULL_SLOTID;
 
@@ -601,10 +643,35 @@ retry:
 	return err;
       }
 
+    if (leaf_unchanged && use_desc_index)
+      {
+	/* The left leaf refused the link of a leaf that has not changed since it was handed out. Either link changes
+	 * only together with this leaf's previous link, under its WRITE latch, which would have changed the leaf: the
+	 * link was written wrong (a split or merge that gave up on this leaf's latch, CBRD-28426). Walking on from
+	 * here reads the same link again, for ever. */
+	BTID_INT *btid_int = m_ranges->get_btid_int ();
+	char *index_name = nullptr;
+
+	pgbuf_unfix (thread_p, leaf);
+	if (heap_get_indexinfo_of_btid (thread_p, &btid_int->topclass_oid, btid_int->sys_btid, NULL, NULL, NULL, NULL,
+					&index_name, NULL) != NO_ERROR)
+	  {
+	    er_clear ();
+	  }
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BTREE_CORRUPT_PREV_LINK, 3, index_name != nullptr ? index_name : "*",
+		leaf_vpid.volid, leaf_vpid.pageid);
+	if (index_name != nullptr)
+	  {
+	    free_and_init (index_name);
+	  }
+	return ER_BTREE_CORRUPT_PREV_LINK;
+      }
+
     int key_cnt = btree_node_number_of_keys (thread_p, leaf);
-    /* unchanged leaf was handed out whole; else slot_id = key slot if found, or slot of the next bigger key, so the
-     * next smaller key is at slot_id - 1 */
-    int start = leaf_unchanged ? 0 : (slot_id - 1);
+    /* slot_id = key slot if found, or slot of the next bigger key, so the next smaller key is at slot_id - 1 and the
+     * next bigger one at slot_id + 1 if found, else at slot_id (1 when every key of the leaf is bigger). An ascending
+     * walk comes here only for a leaf that changed; one that did not is passed by its right link */
+    int start = use_desc_index ? slot_id - 1 : (leaf_unchanged ? key_cnt + 1 : (found ? slot_id + 1 : MAX (slot_id, 1)));
     if (start >= 1 && start <= key_cnt)
       {
 	out_page = leaf;
@@ -620,7 +687,7 @@ retry:
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
 	return ER_FAILED;
       }
-    VPID next = hdr->prev_vpid;
+    VPID next = use_desc_index ? hdr->prev_vpid : hdr->next_vpid;
     m_last_leaf_vpid = leaf_vpid;
     m_last_leaf_lsa = *pgbuf_get_lsa (leaf);
     pgbuf_unfix (thread_p, leaf);
