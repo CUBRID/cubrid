@@ -1388,6 +1388,8 @@ $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 11 System metadata upgrade script %1$s failed at line %2$d.\n
 12 System metadata upgrade script %1$s failed at line %2$d: COMMIT and ROLLBACK cannot be used.\n
 13 System metadata upgrade script %1$s failed at an unknown line.\n
+14 %1$s %2$s.%3$s uses the name of a system view that upgradedb creates.\n
+15 Rename or drop these objects with the previous version of CUBRID, then run upgradedb again.\n
 60 \
 upgradedb: upgrade system metadata to match the current CUBRID version.\n\
 usage: %1$s upgradedb [OPTION] database-name\n\

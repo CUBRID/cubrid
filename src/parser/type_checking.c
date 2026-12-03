@@ -3054,6 +3054,20 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       def->overloads_count = num;
       break;
 
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+      num = 0;
+
+      /* one overload */
+
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_CHAR;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_INTEGER;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
     case PT_SIGN:
       num = 0;
 
@@ -7839,16 +7853,25 @@ pt_eval_type_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* propagate to children */
+      /* propagate to children. An operand that returns no row is folded by the set operation, which still reads the
+       * domains of its columns then (pt_fold_union ()), not into a value by itself (pt_eval_type ()) */
       arg1 = node->info.query.q.union_.arg1;
       arg2 = node->info.query.q.union_.arg2;
       if (arg1 != NULL)
 	{
 	  arg1->info.query.flag.has_outer_spec = node->info.query.flag.has_outer_spec;
+	  if (PT_IS_QUERY_NODE_TYPE (arg1->node_type))
+	    {
+	      arg1->info.query.flag.stays_query = 1;
+	    }
 	}
       if (arg2 != NULL)
 	{
 	  arg2->info.query.flag.has_outer_spec = node->info.query.flag.has_outer_spec;
+	  if (PT_IS_QUERY_NODE_TYPE (arg2->node_type))
+	    {
+	      arg2->info.query.flag.stays_query = 1;
+	    }
 	}
 
       /* rewrite limit clause as numbering expression and add it to the corresponding predicate */
@@ -8588,10 +8611,13 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 
       is_subquery = node->info.query.is_subquery;
 
+      /* An operand of a set operation stays a query (stays_query): the set operation folds it (pt_fold_union ()),
+       * and the collations in which the set operation compares the columns of the operand it folds to are read
+       * from the select list of the empty operand, which a value no longer has (pt_fold_union_collation ()). */
       if (sc_info->donot_fold == false
 	  && (is_subquery == PT_IS_SUBQUERY || is_subquery == PT_IS_UNION_SUBQUERY
 	      || is_subquery == PT_IS_CTE_NON_REC_SUBQUERY || is_subquery == PT_IS_CTE_REC_SUBQUERY)
-	  && pt_false_where (parser, node))
+	  && !node->info.query.flag.stays_query && pt_false_where (parser, node))
 	{
 	  node = pt_to_false_subquery (parser, node);
 	}
@@ -8732,17 +8758,6 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       break;
 
     case PT_NAME:
-      /* a key limit bind is always a BIGINT position, so the token, the plan and the bound value agree */
-      for (PT_NODE * limit = node->info.name.indx_key_limit; limit != NULL; limit = limit->next)
-	{
-	  if (limit->node_type == PT_HOST_VAR && limit->type_enum == PT_TYPE_MAYBE && limit->expected_domain == NULL)
-	    {
-	      SET_EXPECTED_DOMAIN (limit, tp_domain_resolve_default (DB_TYPE_BIGINT));
-	      pt_preset_hostvar_domain (parser, limit, false);
-	    }
-	}
-      break;
-
     case PT_VALUE:
     case PT_DOT_:
       /* these cases have types already assigned to them by parser and semantic name resolution. */
@@ -18702,6 +18717,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
     case PT_CURRENT_VALUE_BY_OID:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       /* constant folding for this expression is never performed : is always resolved on server */
       return 0;
     case PT_LIST_DBS:
