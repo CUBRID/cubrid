@@ -2071,6 +2071,8 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_ESTIMATED_DATA_LENGTH";
     case T_ESTIMATED_DATA_FREE:
       return "T_ESTIMATED_DATA_FREE";
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
+      return "T_SENSITIVITY_LABEL_GRADE_LEVEL";
     case T_EVALUATE_VARIABLE:
       return "T_EVALUATE_VARIABLE";
     case T_DEFINE_VARIABLE:
