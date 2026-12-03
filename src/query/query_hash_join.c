@@ -3635,8 +3635,7 @@ hjoin_build_insert_row (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, VAL_DES
   {
     OUTPTR_LIST *outptr_list = build_xasl->outptr_list;
     int prog_err = NO_ERROR;
-    EXPR_PROG *eval_prog =
-      (EXPR_PROG *) qdata_valptr_prog_ensure_row (thread_p, outptr_list, vd, &prog_err);
+    EXPR_PROG *eval_prog = (EXPR_PROG *) qdata_valptr_prog_ensure_row (thread_p, outptr_list, vd, &prog_err);
     if (prog_err != NO_ERROR)
       {
 	err = ER_FAILED;
@@ -7475,7 +7474,7 @@ hjoin_p2_est_ht_bytes (const hjoin_part_data * d, UINT64 mem_limit, bool track_m
       nb = max_b;
     }
   UINT64 flag_bytes = track_matched ? (d->total_tuples * (UINT64) sizeof (uint32_t)) : 0ULL;
-  return (UINT64) sizeof (HJOIN_HT) + d->total_bytes + flag_bytes + (UINT64) nb * sizeof (uintptr_t)
+  return (UINT64) sizeof (HJOIN_HT) + d->total_bytes + flag_bytes + (UINT64) nb *sizeof (uintptr_t)
     + (d->total_tuples / 4ULL) * (UINT64) sizeof (HJOIN_COLL_NODE);
 }
 
@@ -7509,8 +7508,7 @@ hjoin_p2_load_ht_chunk (THREAD_ENTRY * thread_p, HJOIN_PART_SCANNER * scan, HJOI
       HJOIN_REC_HDR *rec = *lookahead_p;
       UINT32 h32 = rec->hash32;
       UINT32 tsz = hjoin_rec_tuple_size (rec);
-      err = hjoin_ht_insert_tuple_copy (ht_p, h32, hjoin_mix64 (h32), hjoin_rec_tuple (rec), tsz, false,
-					track_matched);
+      err = hjoin_ht_insert_tuple_copy (ht_p, h32, hjoin_mix64 (h32), hjoin_rec_tuple (rec), tsz, false, track_matched);
       if (err != NO_ERROR)
 	{
 	  break;

@@ -246,7 +246,8 @@ extern bool expr_batch_proj_row (const EXPR_BATCH_PLAN * plan, int r, struct val
 extern bool expr_batch_hbuild_direct (const EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_hbuild_all_fixed (const EXPR_BATCH_PLAN * plan);
 extern int expr_batch_hbuild_col_count (const EXPR_BATCH_PLAN * plan);
-extern void expr_batch_hbuild_col_views (const EXPR_BATCH_PLAN * plan, EXPR_BATCH_HBUILD_COL_VIEW * views, int max_cols);
+extern void expr_batch_hbuild_col_views (const EXPR_BATCH_PLAN * plan, EXPR_BATCH_HBUILD_COL_VIEW * views,
+					 int max_cols);
 extern int expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int *kept_rows,
 					 UINT32 * kept_h32, int *n_kept_out, int *n_null_out);
 extern bool expr_batch_hbuild_pack_col (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col_idx, int r,
