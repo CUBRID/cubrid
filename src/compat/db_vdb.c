@@ -446,7 +446,8 @@ db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
       if (xasl_id != NULL)
 	{
 	  XASL_ID_COPY (xasl_id, &ws->variant_id[variant]);
-	  pt_free_statement_xasl_id (statement);
+	  /* only the plan picked by bind values changes; the split-off DELETEs keep theirs */
+	  free_and_init (statement->xasl_id);
 	  statement->xasl_id = xasl_id;
 	  ws->cur_variant = variant;
 	  return NO_ERROR;
