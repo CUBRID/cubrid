@@ -253,7 +253,7 @@ namespace stmt_cache
   }
 
   store::store (int capacity)
-    : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, NULL, 0 })
+    : m_entries (capacity > 0 ? capacity : 0, entry { std::string (), 0, 0, NULL, 0 })
     , m_recent ()
     , m_recent_window (std::max (RECENT_PREPARES_MIN, 4 * m_entries.size ()))
     , m_recent_unused (0)
@@ -291,7 +291,7 @@ namespace stmt_cache
 	return false;
       }
 
-    /* Only admission uses the hash. take () still compares the full SQL text. */
+    /* admission rests on the hash alone; take () and keep () compare the full SQL text after it */
     const recent_prepare key { std::hash<std::string_view> {} (sql), variant, Au_user, ++m_prepares };
     const std::size_t mask = m_recent.size () - 1;
     recent_prepare *slot = NULL;
@@ -399,17 +399,25 @@ namespace stmt_cache
       }
   }
 
+  /* the text only when the hash matches: a text compare is a strlen and a memcmp, for every entry */
+  bool
+  store::entry::holds (std::size_t hash, const char *text, int var, MOP user) const
+  {
+    return session != NULL && variant == var && sql_hash == hash && record_of (session)->user == user
+	   && sql.compare (text) == 0;
+  }
+
   DB_SESSION *
   store::take (const char *sql, int variant, int *error)
   {
     assert (m_owner == std::this_thread::get_id ());
     *error = NO_ERROR;
     sync ();
+    const std::size_t hash = std::hash<std::string_view> {} (sql);
     for (entry &e : m_entries)
       {
 	/* the user is part of the key: an owner's rights routine runs the same text as another user */
-	if (e.session == NULL || e.variant != variant || record_of (e.session)->user != Au_user
-	    || e.sql.compare (sql) != 0)
+	if (!e.holds (hash, sql, variant, Au_user))
 	  {
 	    continue;
 	  }
@@ -455,6 +463,7 @@ namespace stmt_cache
 	return;
       }
 
+    const std::size_t hash = std::hash<std::string_view> {} (sql);
     entry *victim = NULL, *oldest = NULL;
     for (entry &e : m_entries)
       {
@@ -464,8 +473,7 @@ namespace stmt_cache
 	    continue;
 	  }
 	/* two handles of one text open at once: the one closed last was checked last */
-	if (e.variant == variant && record_of (e.session)->user == record_of (session)->user
-	    && e.sql.compare (sql) == 0)
+	if (e.holds (hash, sql, variant, record_of (session)->user))
 	  {
 	    victim = &e;
 	    break;
@@ -490,6 +498,7 @@ namespace stmt_cache
     /* the values of its last execution: the next one binds its own */
     db_clear_bind_values (session);
     victim->sql.assign (sql);
+    victim->sql_hash = hash;
     victim->variant = variant;
     victim->session = session;
     record_of (session)->kept = true;

@@ -72,9 +72,12 @@ namespace stmt_cache
       struct entry		/* keyed by sql, variant (the caller's) and the user of the session's record */
       {
 	std::string sql;
+	std::size_t sql_hash;
 	int variant;
 	DB_SESSION *session;
 	unsigned long long kept_at;
+
+	bool holds (std::size_t hash, const char *text, int var, MOP user) const;
       };
 
       void sync ();
