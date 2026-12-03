@@ -94,23 +94,36 @@ internal_lob_upload_store::append_to (internal_lob_temp_spool &spool, const char
 int
 internal_lob_upload_store::move_to_own_spool (payload_map::iterator it)
 {
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   FILE_FIND_NTH_CURSOR cursor = FILE_FIND_NTH_CURSOR_INITIALIZER;
-  char buffer[IO_MAX_PAGE_SIZE];
+  char *buffer = NULL;
   payload &moved = it->second;
   DB_BIGINT done;
   int count;
   int error = NO_ERROR;
 
+  if (moved.received > 0)
+    {
+      buffer = (char *) db_private_alloc (thread_p, DB_PAGESIZE);
+      if (buffer == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	}
+    }
   for (done = 0; done < moved.received && error == NO_ERROR; done += count)
     {
       DB_BIGINT left = moved.received - done;
 
-      count = (left > (DB_BIGINT) sizeof (buffer)) ? (int) sizeof (buffer) : (int) left;
-      error = moved.shared->spool.read (thread_get_thread_entry_info (), moved.base + done, buffer, count, &cursor);
+      count = (left > (DB_BIGINT) DB_PAGESIZE) ? DB_PAGESIZE : (int) left;
+      error = moved.shared->spool.read (thread_p, moved.base + done, buffer, count, &cursor);
       if (error == NO_ERROR)
 	{
 	  error = append_to (moved.spool, buffer, count);
 	}
+    }
+  if (buffer != NULL)
+    {
+      db_private_free_and_init (thread_p, buffer);
     }
   leave_shared (it);
   return error;
@@ -128,6 +141,7 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
   payload_map::iterator entry;
   char error_message[192];
   bool shared;
+  bool added_shared = false;
 
   token = 0;
   if ((type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || data_length < -1
@@ -160,11 +174,16 @@ internal_lob_upload_store::begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT
       if (shared && (m_shared.empty () || m_shared.back ().spool.size () >= DB_SECTORSIZE))
 	{
 	  m_shared.emplace_back ();
+	  added_shared = true;
 	}
       entry = m_payloads.try_emplace (token).first;
     }
   catch (std::bad_alloc &)
     {
+      if (added_shared)
+	{
+	  m_shared.pop_back ();
+	}
       /* Called from a C request handler: convert instead of letting the exception terminate the server. */
       token = 0;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (payload));
