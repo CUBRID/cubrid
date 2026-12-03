@@ -178,12 +178,15 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
   lob_locator_entry *entry = NULL;
   lob_savepoint_entry *savept = NULL;
 
-  if (state == LOB_TRANSIENT_DELETED)
+  if (lob_locator_key (locator) == NULL)
     {
-      /* a LOB added as deleted keeps the locator of its row (see elo_delete ()), which is only looked up by its key */
-      assert (locator != NULL && std::strrchr (locator, '.') != NULL);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
     }
-  else
+
+  /* a LOB added as deleted keeps the locator of its row (see elo_delete ()), which is only looked up by its key.
+   * A locator of another state is made by the server, and a partial rollback may rename a file back to it */
+  if (state != LOB_TRANSIENT_DELETED)
     {
       assert (lob_locator_is_valid (locator));
     }
@@ -220,9 +223,14 @@ xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *rea
   int tran_index;
   LOG_TDES *tdes;
 
-  /* the locator may come from row data, and it is only looked up by its key (see lob_locator_key ()) */
-  assert (locator != NULL && std::strrchr (locator, '.') != NULL);
   assert (real_locator != NULL);
+
+  if (lob_locator_key (locator) == NULL)
+    {
+      /* a locator without a key can never have been added; it comes from user data (e.g. loaddb) */
+      strlcpy (real_locator, locator, sizeof (ES_URI));
+      return LOB_NOT_FOUND;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -258,8 +266,11 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
   LOG_TDES *tdes;
   lob_locator_entry *entry, find;
 
-  /* the locator may come from row data, and it is only looked up by its key (see lob_locator_key ()) */
-  assert (locator != NULL && std::strrchr (locator, '.') != NULL);
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -329,8 +340,11 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   LOG_TDES *tdes;
   lob_locator_entry *entry, find;
 
-  /* the locator may come from row data, and it is only looked up by its key (see lob_locator_key ()) */
-  assert (locator != NULL && std::strrchr (locator, '.') != NULL);
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -362,7 +376,7 @@ lob_locator_put_meta (const char *locator, std::string &meta_name)
   const char *keyp = lob_locator_key (locator);
   const char *metap = lob_locator_meta (locator);
 
-  if (keyp - 1 <= metap)
+  if (keyp == NULL || metap == NULL || keyp - 1 <= metap)
     {
       assert (false);
       return;

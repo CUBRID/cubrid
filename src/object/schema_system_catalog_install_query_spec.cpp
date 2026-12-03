@@ -497,9 +497,13 @@ std::string
 sm_define_view_auth_spec (void)
 {
   char stmt [4096];
+  char system_object_when_clauses [256];
+
+  int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
+  assert (n > 0);
 
   // *INDENT-OFF*
-  int n = snprintf (stmt, sizeof(stmt),
+  n = snprintf (stmt, sizeof(stmt),
 	"SELECT "
 	  "[a].[grantor].[name] AS [grantor_name], "
 	  "[a].[grantee].[name] AS [grantee_name], "
@@ -534,12 +538,34 @@ sm_define_view_auth_spec (void)
 	"WHERE "
           "[a].[object_of] = [s] "
           "AND [a].[object_type] = 5 "
-          "AND " AUTH_CHECK_USER ("[s].[owner].[name], [a].[grantee].[name], [a].[grantor].[name]") " ",
+          "AND " AUTH_CHECK_USER ("[s].[owner].[name], [a].[grantee].[name], [a].[grantor].[name]") " "
+   "UNION ALL "
+        "SELECT "
+	  "[a].[grantor].[name] AS [grantor_name], "
+	  "[a].[grantee].[name] AS [grantee_name], "
+          /* au_make_system_object_when_clauses () */
+          "CASE [a].[object_type] %s END AS [object_type], "
+          "NULL AS [object_name], "
+          "'DBA' AS [owner_name], "
+          "[a].[auth_type] AS [auth_type], "
+          "CASE [a].[is_grantable] WHEN 0 THEN 'NO' ELSE 'YES' END AS [is_grantable], "
+          "[a].[created_time] AS [created_time], "
+          "[a].[updated_time] AS [updated_time] "
+        "FROM "
+          /* CT_CLASSAUTH_NAME */
+	  "[%s] AS [a] "
+	"WHERE "
+          "[a].[object_of] IS NULL "
+          "AND [a].[object_type] >= 100 "
+          "AND " AUTH_CHECK_USER ("[a].[grantee].[name]") " ",
 	CT_CLASSAUTH_NAME,
         CT_CLASS_NAME,
 
         CT_CLASSAUTH_NAME,
-        CT_STORED_PROC_NAME
+        CT_STORED_PROC_NAME,
+
+        system_object_when_clauses,
+        CT_CLASSAUTH_NAME
         );
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
@@ -1012,6 +1038,117 @@ sm_define_view_histogram_spec (void)
 	  "AND " AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[h].[class_of]", "SELECT"),
 	CT_HISTOGRAM_NAME,
 	CT_CLASS_NAME);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
+sm_define_view_sensitivity_label_spec (void)
+{
+  char stmt [4096];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof(stmt),
+	"SELECT "
+	  "[c].[owner].[name] AS [owner_name], "
+	  "[c].[class_name] AS [class_name], "
+	  "[a].[attr_name] AS [attr_name], "
+	  "[l].[grade].[name] AS [grade], "
+	  "[l].[grade].[grade_level] AS [grade_level], "
+	  "[l].[info_type].[name] AS [info_type], "
+	  "[l].[source].[name] AS [source], "
+	  "[l].[labeled_by] AS [labeled_by], "
+	  "[l].[created_time] AS [created_time], "
+	  "[l].[updated_time] AS [updated_time] "
+	"FROM "
+	  /* CT_SENSITIVITY_LABEL_NAME */
+	  "[%s] AS [l], "
+	  /* CT_CLASS_NAME */
+	  "[%s] AS [c], "
+	  /* CT_ATTRIBUTE_NAME */
+	  "[%s] AS [a] "
+	"WHERE "
+	  "[l].[class_of] = [c].[class_of] "
+	  "AND [a].[class_of] = [c] "
+	  "AND [a].[attr_id] = [l].[attr_id] "
+	  "AND ("
+	    AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[class_of]", "SELECT") " "
+	    /* DB_OBJECT_SENSITIVITY_LABEL */
+	    "OR " AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE ("%d", "SELECT")
+	  ")",
+	CT_SENSITIVITY_LABEL_NAME,
+	CT_CLASS_NAME,
+	CT_ATTRIBUTE_NAME,
+	DB_OBJECT_SENSITIVITY_LABEL);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
+sm_define_view_sensitivity_label_grade_spec (void)
+{
+  char stmt [2048];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof(stmt),
+	"SELECT "
+	  "[g].[name] AS [name], "
+	  "[g].[grade_level] AS [grade_level], "
+	  "[g].[comment] AS [comment], "
+	  "[g].[created_time] AS [created_time], "
+	  "[g].[updated_time] AS [updated_time] "
+	"FROM "
+	  /* CT_SENSITIVITY_LABEL_GRADE_NAME */
+	  "[%s] AS [g]",
+	CT_SENSITIVITY_LABEL_GRADE_NAME);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
+sm_define_view_sensitivity_label_info_type_spec (void)
+{
+  char stmt [2048];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof(stmt),
+	"SELECT "
+	  "[i].[name] AS [name], "
+	  "[i].[comment] AS [comment], "
+	  "[i].[created_time] AS [created_time], "
+	  "[i].[updated_time] AS [updated_time] "
+	"FROM "
+	  /* CT_SENSITIVITY_LABEL_INFO_TYPE_NAME */
+	  "[%s] AS [i]",
+	CT_SENSITIVITY_LABEL_INFO_TYPE_NAME);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
+sm_define_view_sensitivity_label_source_spec (void)
+{
+  char stmt [2048];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof(stmt),
+	"SELECT "
+	  "[s].[name] AS [name], "
+	  "[s].[comment] AS [comment], "
+	  "[s].[created_time] AS [created_time], "
+	  "[s].[updated_time] AS [updated_time] "
+	"FROM "
+	  /* CT_SENSITIVITY_LABEL_SOURCE_NAME */
+	  "[%s] AS [s]",
+	CT_SENSITIVITY_LABEL_SOURCE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
 
