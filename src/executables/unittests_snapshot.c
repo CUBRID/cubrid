@@ -43,7 +43,7 @@
 #define NOPS_COMPLPETE  1000000
 #define NOPS_OLDEST     2000000
 
-/* operations per thread; main () may lower them for a single benchmark run */
+/* operations per thread; main () sets them from the command line for a single benchmark run */
 static int nops_snapshot = NOPS_SNAPSHOT;
 static int nops_complete = NOPS_COMPLPETE;
 static int nops_oldest = NOPS_OLDEST;
@@ -145,16 +145,19 @@ test_now_ns (void)
  * they build:
  *  - real time: an id whose commit returned before the snapshot started is visible;
  *  - order: if a pair's second commit is visible, its first commit is visible too (the last two pairs are checked:
- *    the last one may be between its commits, the one before it is done);
+ *    the last one may be between its commits, the one before it is done, so both of its ids are visible);
  *  - not early: if the writer had not started committing a pair's second id when the snapshot was done, the second
  *    id is not visible;
  *  - vacuum bound: the global oldest visible MVCCID never passes the snapshot's lowest active MVCCID.
  * Every writer keeps its own pairs.  The writers keep going while snapshot threads run (at least one round each, at
  * most nops_snapshot rounds each).  A run fails unless some snapshot was built while a writer was between the two
- * commits of a pair, so the checks cannot pass only because no snapshot overlapped a commit.
- * The current table serializes commits under one mutex; a table that lets commits and snapshots overlap must keep
- * passing.  Not covered: rollback (a snapshot treats it like a commit), the vacuum guard between a commit and its
- * LOG_COMMIT, unique statistics (the transactions here have none), long transactions and sub-transactions.
+ * commits of a pair, so the checks cannot pass only because no snapshot overlapped a commit.  The writers and the
+ * snapshot threads start together, so a short run still overlaps.  Two of every three snapshots of a thread are
+ * built again from the slot the previous one registered, as READ COMMITTED does for each statement.
+ * The current table serializes commits under one mutex; a table that lets commits run concurrently with one another
+ * must keep passing.  Not covered: rollback (a snapshot treats it like a commit), the vacuum guard between a commit
+ * and its LOG_COMMIT, unique statistics (the transactions here have none), long transactions and sub-transactions,
+ * the catalog read snapshot (logtb_get_catalog_read_snapshot ()), and mvcctable::is_active ().
  */
 typedef struct test_order_pair TEST_ORDER_PAIR;
 struct test_order_pair
@@ -168,6 +171,7 @@ static int nops_order = 0;
 static int order_writer_first_entry = 0;
 // *INDENT-OFF*
 static std::atomic<int> snapshot_threads_running (0);
+static std::atomic<bool> order_start (false);
 static std::atomic<int> order_pairs_published[TEST_ORDER_WRITERS];
 static std::atomic<MVCCID> order_last_completed[TEST_ORDER_WRITERS];
 /* the id the writer is committing or last committed; stored before the commit starts */
@@ -176,6 +180,7 @@ static std::atomic<MVCCID> order_commit_started[TEST_ORDER_WRITERS];
 
 static UINT64 count_order_rounds = 0;
 static UINT64 count_overlaps = 0;
+static UINT64 count_split = 0;
 static UINT64 count_early = 0;
 static UINT64 count_stale = 0;
 static UINT64 count_order_violations = 0;
@@ -374,6 +379,16 @@ logtb_finalize_mvcc_testing (THREAD_ENTRY ** thread_array)
     }
 }
 
+/* the writers and the snapshot threads start together, so the snapshots overlap the commits even in a short run */
+static void
+test_wait_order_start (void)
+{
+  while (!order_start.load (std::memory_order_acquire))
+    {
+      sched_yield ();
+    }
+}
+
 static UINT64 count_snapshots = 0;
 static UINT64 count_complete = 0;
 static UINT64 count_oldest = 0;
@@ -393,14 +408,16 @@ test_mvcc_get_snapshot (void *param)
   // *INDENT-ON*
 
   UINT64 local_ns = 0, local_overlaps = 0, local_early = 0, local_stale = 0, local_order = 0, local_vacuum = 0;
+  UINT64 local_split = 0;
   MVCC_SNAPSHOT *snapshot;
   MVCCID done_before[TEST_ORDER_WRITERS], started_before[TEST_ORDER_WRITERS], oldest_visible;
   MVCCID started;
   int published[TEST_ORDER_WRITERS], published_after, k, w;
-  bool overlapped;
+  bool overlapped, split, first_visible, second_visible;
   TEST_ORDER_PAIR *pair;
   UINT64 t0;
 
+  test_wait_order_start ();
   for (i = 0; i < nops_snapshot; i++)
     {
       /* everything read here happened before the snapshot started */
@@ -418,6 +435,7 @@ test_mvcc_get_snapshot (void *param)
 	{
 	  local_count_snapshots++;
 
+	  split = false;
 	  for (w = 0; w < TEST_ORDER_WRITERS; w++)
 	    {
 	      if (MVCCID_IS_VALID (done_before[w])
@@ -428,12 +446,27 @@ test_mvcc_get_snapshot (void *param)
 	      for (k = published[w] - 1; k >= 0 && k >= published[w] - 2; k--)
 		{
 		  pair = &order_pairs[w][k];
-		  if (test_is_committed_in_snapshot (thread_p, pair->second_completed, snapshot)
-		      && !test_is_committed_in_snapshot (thread_p, pair->first_completed, snapshot))
+		  first_visible = test_is_committed_in_snapshot (thread_p, pair->first_completed, snapshot);
+		  second_visible = test_is_committed_in_snapshot (thread_p, pair->second_completed, snapshot);
+		  if (second_visible && !first_visible)
 		    {
 		      local_order++;
 		    }
+		  if (first_visible && !second_visible)
+		    {
+		      /* the order check saw a snapshot between the two commits of this pair */
+		      split = true;
+		    }
+		  if (k == published[w] - 2 && (!first_visible || !second_visible))
+		    {
+		      /* the writer published the next pair after both commits of this one returned */
+		      local_stale++;
+		    }
 		}
+	    }
+	  if (split)
+	    {
+	      local_split++;
 	    }
 	  /* read after the snapshot: if the writer is still on the first commit of its last pair, the second commit had
 	   * not started while the snapshot was built (a completion published to the snapshot happens after the writer
@@ -470,14 +503,23 @@ test_mvcc_get_snapshot (void *param)
 	    }
 	}
 
-      /* Invalidate snapshot */
-      log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
-      curr_mvcc_info->reset ();
+      if (i % 3 == 2 || i == nops_snapshot - 1)
+	{
+	  /* end the transaction's snapshot: the next one registers its slot again */
+	  log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
+	  curr_mvcc_info->reset ();
+	}
+      else
+	{
+	  /* keep the registered slot and build the next snapshot again from it, like a READ COMMITTED statement */
+	  curr_mvcc_info->snapshot.valid = false;
+	}
     }
 
   ATOMIC_INC_64 (&count_snapshots, local_count_snapshots);
   ATOMIC_INC_64 (&total_snapshot_ns, local_ns);
   ATOMIC_INC_64 (&count_overlaps, local_overlaps);
+  ATOMIC_INC_64 (&count_split, local_split);
   ATOMIC_INC_64 (&count_early, local_early);
   ATOMIC_INC_64 (&count_stale, local_stale);
   ATOMIC_INC_64 (&count_order_violations, local_order);
@@ -604,6 +646,7 @@ test_mvcc_order_writer (void *param)
   cubthread::set_thread_local_entry (*thread_p);
   // *INDENT-ON*
 
+  test_wait_order_start ();
   for (i = 0; i < nops_order && (i == 0 || snapshot_threads_running.load () > 0); i++)
     {
       thread_p->tran_index = own_tran_index;
@@ -664,8 +707,8 @@ test_mvcc_operations (int num_snapshot_threads, int num_complete_threads, int nu
   MVCCID first_mvccid, oldest_visible;
 
   numthreads = num_snapshot_threads + num_complete_threads + num_oldest_mvccid_threads + TEST_ORDER_WRITERS;
-  sprintf (msg, "test_mvcc_operations (%d snapshot threads, %d complete threads, %d oldest threads)",
-	   num_snapshot_threads, num_complete_threads, num_oldest_mvccid_threads);
+  sprintf (msg, "test_mvcc_operations (%d snapshot threads, %d complete threads, %d oldest threads, %d order writers)",
+	   num_snapshot_threads, num_complete_threads, num_oldest_mvccid_threads, TEST_ORDER_WRITERS);
   begin (msg);
 
   if (num_snapshot_threads < 0 || num_complete_threads < 0 || num_oldest_mvccid_threads < 0)
@@ -681,6 +724,7 @@ test_mvcc_operations (int num_snapshot_threads, int num_complete_threads, int nu
     }
 
   count_snapshots = count_complete = count_oldest = 0;
+  count_split = 0;
   count_order_rounds = count_overlaps = count_early = count_stale = count_order_violations = 0;
   count_vacuum_violations = 0;
   total_snapshot_ns = total_complete_ns = 0;
@@ -702,6 +746,7 @@ test_mvcc_operations (int num_snapshot_threads, int num_complete_threads, int nu
       order_commit_started[i].store (MVCCID_NULL);
     }
   snapshot_threads_running.store (num_snapshot_threads);
+  order_start.store (false);
   first_mvccid = log_Gl.hdr.mvcc_next_id;	/* before the threads start */
   idx_thread_entry = 0;
   /* order writers first, so they are already committing when the snapshot threads start */
@@ -729,6 +774,8 @@ test_mvcc_operations (int num_snapshot_threads, int num_complete_threads, int nu
     }
   /* the writers stop when the started snapshot threads end; do not wait for those never started */
   snapshot_threads_running.fetch_sub (num_snapshot_threads - i);
+  /* also after a failure, so the started threads do not wait forever */
+  order_start.store (true, std::memory_order_release);
 
   for (i = 0; i < num_complete_threads && error == NO_ERROR; i++, idx_thread_entry++)
     {
@@ -795,10 +842,12 @@ test_mvcc_operations (int num_snapshot_threads, int num_complete_threads, int nu
       return ER_FAILED;
     }
 
-  printf ("  snapshot avg %.0f ns, complete avg %.0f ns, order rounds %llu, snapshots between a pair's commits %llu\n",
+  printf ("  snapshot avg %.0f ns, complete avg %.0f ns, order rounds %llu, snapshots between a pair's commits %llu, "
+	  "snapshots that saw only a pair's first commit %llu\n",
 	  count_snapshots > 0 ? (double) total_snapshot_ns / count_snapshots : 0.0,
 	  count_complete > 0 ? (double) total_complete_ns / count_complete : 0.0,
-	  (unsigned long long) count_order_rounds, (unsigned long long) count_overlaps);
+	  (unsigned long long) count_order_rounds, (unsigned long long) count_overlaps,
+	  (unsigned long long) count_split);
   if ((num_snapshot_threads > 0 && count_overlaps == 0) || count_stale != 0 || count_order_violations != 0
       || count_early != 0 || count_vacuum_violations != 0)
     {
@@ -857,12 +906,13 @@ main (int argc, char **argv)
   if (argc > 1)
     {
       /* one run with the given thread counts, e.g. to compare the cost per operation as threads grow */
-      if (test_parse_count (argv[1], 0, TEST_MAX_THREADS, &num_snapshot_threads) != NO_ERROR
-	  || test_parse_count (argv[2], 0, TEST_MAX_THREADS, &num_complete_threads) != NO_ERROR
+      if (test_parse_count (argv[1], 0, TEST_MAX_THREADS - 1 - TEST_ORDER_WRITERS, &num_snapshot_threads) != NO_ERROR
+	  || test_parse_count (argv[2], 0, TEST_MAX_THREADS - 1 - TEST_ORDER_WRITERS,
+			       &num_complete_threads) != NO_ERROR
 	  || (argc == 4 && test_parse_count (argv[3], 1, TEST_MAX_OPS, &nops_snapshot) != NO_ERROR))
 	{
 	  printf ("invalid argument: thread counts 0..%d (snapshot + complete up to %d), operations 1..%d\n",
-		  TEST_MAX_THREADS, TEST_MAX_THREADS - 1 - TEST_ORDER_WRITERS, TEST_MAX_OPS);
+		  TEST_MAX_THREADS - 1 - TEST_ORDER_WRITERS, TEST_MAX_THREADS - 1 - TEST_ORDER_WRITERS, TEST_MAX_OPS);
 	  goto fail;
 	}
       nops_complete = nops_snapshot;
