@@ -15251,8 +15251,10 @@ heap_lob_path_is_temporary (const char *path)
  * shutdown. The server write path copies an assigned LOB there while it builds the row
  * (heap_attrinfo_dbvalue_to_recdes ()); a client workspace flush (the object template path of triggers,
  * views, ...) sends a LOB still where the client created it. Here, once the class (the partition) of the row
- * is known, copy every LOB outside its column directory there, and delete a source this transaction created
- * in a top-level directory at commit. RELOCATED tells whether PENDING holds the rebuilt record. */
+ * is known, move every LOB this transaction created outside its column directory there. A LOB the
+ * transaction did not create is left as it is: the row already stored it, or it is user data. A source in a
+ * top-level directory is referenced by nothing else (the client copied it for this row), so it is moved, not
+ * copied. RELOCATED tells whether PENDING holds the rebuilt record. */
 int
 heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
                               heap_pending_record *pending, bool *relocated)
@@ -15313,9 +15315,23 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
           continue;
         }
 
-      ES_URI source_locator, real_locator;
-      bool is_temporary = heap_lob_path_is_temporary (ES_POSIX_PATH_POS (elo->locator));
-      strlcpy (source_locator, elo->locator, sizeof (source_locator));
+      ES_URI real_locator;
+      LOB_LOCATOR_STATE state = lob_locator_find (elo->locator, real_locator);
+      if (state != LOB_TRANSIENT_CREATED && state != LOB_PERMANENT_CREATED)
+        {
+          continue;
+        }
+      /* elo_copy_with_prefix () moves a deleted source. Only when the entry still names the source itself:
+       * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
+      if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_temporary (ES_POSIX_PATH_POS (elo->locator))
+          && strcmp (real_locator, elo->locator) == 0)
+        {
+          error = lob_locator_change_state (elo->locator, NULL, LOB_PERMANENT_DELETED);
+          if (error != NO_ERROR)
+            {
+              break;
+            }
+        }
 
       error = heap_lob_copy_to_column_dir (thread_p, class_oid, value->attrid, &value->dbvalue);
       if (error != NO_ERROR)
@@ -15324,13 +15340,6 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
         }
       value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
       *relocated = true;
-
-      /* The source the client created for this row is referenced by nothing else; delete it at commit (and
-       * at rollback, as any file this transaction created). A moved source is no longer in the table. */
-      if (is_temporary && lob_locator_find (source_locator, real_locator) == LOB_PERMANENT_CREATED)
-        {
-          error = lob_locator_change_state (source_locator, NULL, LOB_PERMANENT_DELETED);
-        }
     }
 
   if (error == NO_ERROR && *relocated)
