@@ -62,9 +62,9 @@ namespace stmt_cache
        * that ended the transaction, cancelled the request or timed out a lock while the kept one was checked, for the
        * caller to report as that of a new compilation. */
       DB_SESSION *take (const char *sql, int variant, int *error);
-      /* the store owns a session with a record from here on; the least recently kept entry makes room unless it was
-       * kept within the last 2 * capacity calls, when the session is closed instead. So is one recorded before the
-       * store was last emptied: what emptied it may have made it stale. */
+      /* the store owns a session with a record from here on. It replaces the entry of its key, or else the least
+       * recently kept entry unless that was kept within the last 2 * capacity calls. A session that finds no room, or
+       * was recorded before the store was last emptied (what emptied it may have made it stale), is closed instead. */
       void keep (const char *sql, int variant, DB_SESSION *session);
       void clear ();
 

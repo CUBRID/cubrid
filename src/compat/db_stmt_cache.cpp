@@ -455,24 +455,35 @@ namespace stmt_cache
 	return;
       }
 
-    entry *victim = &m_entries[0];
+    entry *victim = NULL, *oldest = NULL;
     for (entry &e : m_entries)
       {
 	if (e.session == NULL)
 	  {
+	    victim = (victim != NULL) ? victim : &e;
+	    continue;
+	  }
+	/* two handles of one text open at once: the one closed last was checked last */
+	if (e.variant == variant && record_of (e.session)->user == record_of (session)->user
+	    && e.sql.compare (sql) == 0)
+	  {
 	    victim = &e;
 	    break;
 	  }
-	if (e.kept_at < victim->kept_at)
+	if (oldest == NULL || e.kept_at < oldest->kept_at)
 	  {
-	    victim = &e;
+	    oldest = &e;
 	  }
       }
-    /* under LRU, capacity + 1 statements used in turn evict each other just before their next use */
-    if (victim->session != NULL && victim->kept_at + 2 * m_entries.size () >= now)
+    if (victim == NULL)
       {
-	db_close_session (session);
-	return;
+	/* under LRU, capacity + 1 statements used in turn evict each other just before their next use */
+	if (oldest->kept_at + 2 * m_entries.size () >= now)
+	  {
+	    db_close_session (session);
+	    return;
+	  }
+	victim = oldest;
       }
     drop (*victim);
 
