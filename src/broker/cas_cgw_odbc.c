@@ -28,6 +28,7 @@
 #endif
 
 #include <ctype.h>
+#include <assert.h>
 
 #include "cas_cgw_odbc.h"
 #include "cas_util.h"
@@ -1346,6 +1347,8 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    /* MySQL, MariaDB, or an Oracle value past SQL_NUMERIC_STRUCT (e.g. a float NUMERIC): the remote DBMS
 	     * reads the string. Only Oracle turns a BIGINT into a NUMERIC, and it always fits, so bigint_str is never
 	     * bound here. */
+	    assert (src_type != CCI_U_TYPE_BIGINT);
+
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_CHAR;
 
@@ -1364,15 +1367,7 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	  }
 	else
 	  {
-	    SQLHDESC hdesc = NULL;
-
-	    if (hdbc == NULL)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CGW_INVALID_DBC_HANDLE, 0);
-		return ER_CGW_INVALID_DBC_HANDLE;
-	      }
-
-	    SQL_CHK_ERR (hdbc, SQL_HANDLE_DBC, err_code = SQLAllocHandle (SQL_HANDLE_DESC, hdbc, &hdesc));
+	    SQLHDESC hapd = NULL;
 
 	    c_data_type = SQL_C_NUMERIC;
 	    sql_bind_type = SQL_DECIMAL;
@@ -1389,29 +1384,34 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 						      value_list->ns_val.scale,
 						      &value_list->ns_val, 0, &value_list->cbValue));
 
-	    SQL_CHK_ERR (hdesc,
-			 SQL_HANDLE_DESC,
-			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_TYPE, (SQLPOINTER) SQL_C_NUMERIC, SQL_NTS));
+	    /* ODBC takes the precision and scale of an SQL_C_NUMERIC parameter from the statement's APD (the Oracle
+	     * driver reads those of the struct). Setting any field but SQL_DESC_DATA_PTR unbinds the record, so it
+	     * goes last. */
+	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
+			 SQL_HANDLE_STMT,
+			 err_code = SQLGetStmtAttr (srv_handle->cgw_hstmt, SQL_ATTR_APP_PARAM_DESC, &hapd, 0, NULL));
 
-	    SQL_CHK_ERR (hdesc,
+	    SQL_CHK_ERR (hapd,
 			 SQL_HANDLE_DESC,
 			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_PRECISION,
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_TYPE, (SQLPOINTER) SQL_C_NUMERIC, SQL_NTS));
+
+	    SQL_CHK_ERR (hapd,
+			 SQL_HANDLE_DESC,
+			 err_code =
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_PRECISION,
 					  (SQLPOINTER) (uintptr_t) value_list->ns_val.precision, 0));
 
-	    SQL_CHK_ERR (hdesc,
+	    SQL_CHK_ERR (hapd,
 			 SQL_HANDLE_DESC,
 			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_SCALE,
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_SCALE,
 					  (SQLPOINTER) (uintptr_t) value_list->ns_val.scale, 0));
 
-	    SQL_CHK_ERR (hdesc,
+	    SQL_CHK_ERR (hapd,
 			 SQL_HANDLE_DESC,
 			 err_code =
-			 SQLSetDescField (hdesc, bind_num, SQL_DESC_DATA_PTR, (SQLPOINTER) & value_list->ns_val, 0));
-
-	    SQLFreeHandle (SQL_HANDLE_DESC, hdesc);
+			 SQLSetDescField (hapd, bind_num, SQL_DESC_DATA_PTR, (SQLPOINTER) & value_list->ns_val, 0));
 	  }
       }
       break;
