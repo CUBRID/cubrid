@@ -1838,9 +1838,13 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
   bool do_update_class_timestamp = false;
   CHECK_MODIFICATION_ERROR ();
 
-  /* RENAME TO and OWNER TO change the class name but not its MOP */
-  class_mop = alter->info.alter.entity_name->info.name.db_object;
-  assert (class_mop != NULL);
+  /* by name, before a clause renames it: a statement run again keeps the MOP of a class dropped after its compile */
+  class_mop = sm_find_class (alter->info.alter.entity_name->info.name.original);
+  if (class_mop == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
 
   /* Multiple alter operations in a single statement need to be atomic. */
   error_code = tran_system_savepoint (UNIQUE_SAVEPOINT_MULTIPLE_ALTER);
