@@ -60,6 +60,7 @@
 #include "px_sort.h"
 #include "xasl.h"		/* GROUPBY_STATS / ANALYTIC_STATS — for GROUP_BY / ANALYTIC parallel trace */
 
+#include <algorithm>
 #include <functional>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -72,7 +73,7 @@
  * (i.e., this number specifies the upper limit on the number of total input
  * or total output files at each stage of the merging process.
  */
-#define SORT_MAX_HALF_FILES      4
+#define SORT_MAX_HALF_FILES      8
 #define SORT_MAX_TOT_FILES      SORT_MAX_HALF_FILES * 2
 
 /* Lower limit on the half of the total number of the temporary files.
@@ -1164,6 +1165,451 @@ sort_run_merge (char **low, char **high, SORT_STACK * st_p, SORT_CMP_FUNC * comp
 }
 
 /*
+ * The in-buffer sort of records with a normalized key (CBRD-28358)
+ *
+ * When every record of a list sort carries a normalized key (qfile_sort_nk_key_info), sort_run_sort () sorts the
+ * slots on it instead of merging runs with the comparator:
+ *   - each slot becomes an entry with a pointer to its normalized key, its length and the next 8 bytes of it from the
+ *     current depth as one integer (the key prefix), so most comparisons are integer comparisons in the entry array;
+ *   - a large group is distributed into 256 buckets on its next byte (no comparison at all), a smaller one is split in
+ *     three on the key prefix; the entries of a group share their bytes before the depth, so its next step reads from
+ *     there (the common prefix is not compared again);
+ *   - entries whose normalized key ends in the group, and small groups, are ordered with a whole comparison.
+ * Input already in order (or in reverse order) is found with one pass and not sorted.
+ *
+ * The result is the one sort_run_sort () gives: the slots in key order, the records of equal keys chained in one slot
+ * in descending slot order (sort_run_find () and sort_run_merge () append the earlier slot to the later one), and
+ * only the last slot of equal keys kept when eliminating duplicates.
+ */
+
+#define SORT_NK_INSERTION_MAX   16	/* a group of at most this many entries is sorted by insertion */
+#define SORT_NK_RADIX_MIN       1024	/* a group of at least this many entries is distributed on its next byte */
+
+typedef struct sort_nk_ent SORT_NK_ENT;
+struct sort_nk_ent
+{
+  UINT64 pfx;			/* the 8 bytes of the normalized key from the current depth, big-endian, zero past its end */
+  const unsigned char *nk;	/* the normalized key */
+  int len;			/* its length */
+  int flags;			/* QFILE_SORT_NK_TRUNCATED, QFILE_SORT_NK_COMPLETE */
+  long idx;			/* the slot */
+};
+
+typedef struct sort_nk_ctx SORT_NK_CTX;
+struct sort_nk_ctx
+{
+  char **base;			/* the slots */
+  SORT_CMP_FUNC *cmp_fn;
+  void *cmp_arg;
+  SORT_NK_ENT *tmp;		/* distribution area, as long as the entries */
+};
+
+/*
+ * sort_nk_cmp_key () - compare the keys of two entries whose normalized keys are equal before depth
+ */
+static int
+sort_nk_cmp_key (const SORT_NK_CTX * ctx, const SORT_NK_ENT * a, const SORT_NK_ENT * b, int depth)
+{
+  int l = MIN (a->len, b->len);
+  int ta, tb, c = 0;
+
+  if (l > depth)
+    {
+      c = memcmp (a->nk + depth, b->nk + depth, l - depth);
+      if (c != 0)
+	{
+	  return c;
+	}
+    }
+
+  /* the rules of qfile_compare_sort_nk () */
+  ta = a->flags & QFILE_SORT_NK_TRUNCATED;
+  tb = b->flags & QFILE_SORT_NK_TRUNCATED;
+  if (ta == 0 && tb == 0)
+    {
+      if (a->len != b->len)
+	{
+	  return (a->len < b->len) ? -1 : 1;
+	}
+      if (a->flags & b->flags & QFILE_SORT_NK_COMPLETE)
+	{
+	  return 0;
+	}
+    }
+  else if (ta == 0 || tb == 0)
+    {
+      return (ta != 0) ? 1 : -1;
+    }
+
+  return (*ctx->cmp_fn) (&ctx->base[a->idx], &ctx->base[b->idx], ctx->cmp_arg);
+}
+
+/* the order of the sort: the keys, then the later slot first */
+static inline int
+sort_nk_cmp (const SORT_NK_CTX * ctx, const SORT_NK_ENT * a, const SORT_NK_ENT * b, int depth)
+{
+  int c = sort_nk_cmp_key (ctx, a, b, depth);
+
+  if (c != 0)
+    {
+      return c;
+    }
+  return (a->idx > b->idx) ? -1 : (a->idx < b->idx) ? 1 : 0;
+}
+
+static inline UINT64
+sort_nk_pfx (const SORT_NK_ENT * e, int depth)
+{
+  UINT64 v = 0;
+  int rem = e->len - depth;
+  int i;
+
+  if (rem >= (int) sizeof (UINT64))
+    {
+      INT64 packed;
+      OR_GET_INT64 (e->nk + depth, &packed);
+      return (UINT64) packed;
+    }
+  for (i = 0; i < (int) sizeof (UINT64); i++)
+    {
+      v = (v << 8) | ((i < rem) ? e->nk[depth + i] : 0);
+    }
+  return v;
+}
+
+static void
+sort_nk_insertion (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
+{
+  long i, j;
+  SORT_NK_ENT x;
+
+  for (i = 1; i < n; i++)
+    {
+      x = e[i];
+      for (j = i; j > 0 && sort_nk_cmp (ctx, &x, &e[j - 1], depth) < 0; j--)
+	{
+	  e[j] = e[j - 1];
+	}
+      e[j] = x;
+    }
+}
+
+/* a group ordered with whole comparisons: entries whose normalized key ends here, or that only the keys can order */
+static void
+sort_nk_whole (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
+{
+  if (n <= SORT_NK_INSERTION_MAX)
+    {
+      sort_nk_insertion (ctx, e, n, depth);
+      return;
+    }
+  std::sort (e, e + n,[ctx, depth] (const SORT_NK_ENT & a, const SORT_NK_ENT & b)
+	     {
+	     return sort_nk_cmp (ctx, &a, &b, depth) < 0;
+	     }
+  );
+}
+
+static void sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool pfx_valid);
+
+/*
+ * sort_nk_sort_equal () - a group whose key prefixes at depth are equal: the entries whose normalized key ends in
+ *   those 8 bytes are prefixes of the others' (zero past the end), so they come first
+ */
+static void
+sort_nk_sort_equal (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
+{
+  long i, k = 0;
+  SORT_NK_ENT x;
+
+  for (i = 0; i < n; i++)
+    {
+      if (e[i].len <= depth + (int) sizeof (UINT64))
+	{
+	  x = e[k];
+	  e[k] = e[i];
+	  e[i] = x;
+	  k++;
+	}
+    }
+  if (k > 1)
+    {
+      sort_nk_whole (ctx, e, k, depth);
+    }
+  if (n - k > 1)
+    {
+      sort_nk_sort (ctx, e + k, n - k, depth + (int) sizeof (UINT64), false);
+    }
+}
+
+/*
+ * sort_nk_sort () - sort entries whose normalized keys are equal before depth
+ */
+static void
+sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool pfx_valid)
+{
+  while (n > 1)
+    {
+      if (n <= SORT_NK_INSERTION_MAX)
+	{
+	  sort_nk_insertion (ctx, e, n, depth);
+	  return;
+	}
+
+      if (n >= SORT_NK_RADIX_MIN)
+	{
+	  /* distribute on the byte at depth; bucket 0 holds the entries whose normalized key ends before it */
+	  long count[257], start[257], off, i;
+	  int b, big;
+
+	  memset (count, 0, sizeof (count));
+	  for (i = 0; i < n; i++)
+	    {
+	      count[(e[i].len > depth) ? 1 + e[i].nk[depth] : 0]++;
+	    }
+	  if (count[0] == n)
+	    {
+	      sort_nk_whole (ctx, e, n, depth);
+	      return;
+	    }
+	  big = 1;
+	  for (b = 2; b < 257; b++)
+	    {
+	      if (count[b] > count[big])
+		{
+		  big = b;
+		}
+	    }
+	  if (count[big] == n)
+	    {
+	      /* one byte value: the group goes on at the next byte */
+	      depth++;
+	      pfx_valid = false;
+	      continue;
+	    }
+
+	  for (off = 0, b = 0; b < 257; b++)
+	    {
+	      start[b] = off;
+	      off += count[b];
+	    }
+	  for (i = 0; i < n; i++)
+	    {
+	      b = (e[i].len > depth) ? 1 + e[i].nk[depth] : 0;
+	      ctx->tmp[start[b]++] = e[i];
+	    }
+	  memcpy (e, ctx->tmp, n * sizeof (SORT_NK_ENT));
+
+	  /* every bucket but the largest one now (smaller than half of the group, so the recursion stays shallow), then
+	   * the largest one in this loop */
+	  for (off = 0, b = 0; b < 257; off += count[b], b++)
+	    {
+	      if (b == big || count[b] < 2)
+		{
+		  continue;
+		}
+	      if (b == 0)
+		{
+		  sort_nk_whole (ctx, e + off, count[b], depth);
+		}
+	      else
+		{
+		  sort_nk_sort (ctx, e + off, count[b], depth + 1, false);
+		}
+	    }
+	  for (off = 0, b = 0; b < big; b++)
+	    {
+	      off += count[b];
+	    }
+	  e += off;
+	  n = count[big];
+	  depth++;
+	  pfx_valid = false;
+	  continue;
+	}
+
+      /* split in three on the key prefix */
+      {
+	long i, lt, gt;
+	UINT64 p0, p1, p2, pivot;
+	SORT_NK_ENT x;
+
+	if (!pfx_valid)
+	  {
+	    for (i = 0; i < n; i++)
+	      {
+		e[i].pfx = sort_nk_pfx (&e[i], depth);
+	      }
+	    pfx_valid = true;
+	  }
+
+	p0 = e[0].pfx;
+	p1 = e[n / 2].pfx;
+	p2 = e[n - 1].pfx;
+	pivot = (p0 < p1) ? ((p1 < p2) ? p1 : (p0 < p2) ? p2 : p0) : ((p0 < p2) ? p0 : (p1 < p2) ? p2 : p1);
+
+	lt = 0;
+	i = 0;
+	gt = n;
+	while (i < gt)
+	  {
+	    if (e[i].pfx < pivot)
+	      {
+		x = e[lt];
+		e[lt] = e[i];
+		e[i] = x;
+		lt++;
+		i++;
+	      }
+	    else if (e[i].pfx > pivot)
+	      {
+		gt--;
+		x = e[gt];
+		e[gt] = e[i];
+		e[i] = x;
+	      }
+	    else
+	      {
+		i++;
+	      }
+	  }
+
+	sort_nk_sort_equal (ctx, e + lt, gt - lt, depth);
+
+	/* the smaller side by recursion, the larger one in this loop */
+	if (lt < n - gt)
+	  {
+	    sort_nk_sort (ctx, e, lt, depth, true);
+	    e += gt;
+	    n -= gt;
+	  }
+	else
+	  {
+	    sort_nk_sort (ctx, e + gt, n - gt, depth, true);
+	    n = lt;
+	  }
+      }
+    }
+}
+
+/*
+ * sort_nk_run_sort () - sort_run_sort () of the records of a list sort with a normalized key
+ *   return: pointer to the sorted slots (the last *srun_limit slots of base), or NULL to sort the usual way
+ *   base(in/out): the slots; the last sort_numrecs of them are sorted already
+ *   limit(in): number of slots
+ *   otherbase(in): an area of limit slots
+ *   srun_limit(out): number of slots in the result
+ */
+static char **
+sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO * key_info_p, char **base,
+		  long limit, char **otherbase, long *srun_limit)
+{
+  SORT_NK_CTX ctx;
+  SORT_NK_ENT *ents;
+  long n = limit, i, s, t, m;
+  bool asc = true, desc = true, reversed_groups;
+  char *head, *tail;
+
+  ents = (SORT_NK_ENT *) db_private_alloc (thread_p, n * sizeof (SORT_NK_ENT));
+  if (ents == NULL)
+    {
+      er_clear ();
+      return NULL;
+    }
+  ctx.base = base;
+  ctx.cmp_fn = sort_param->cmp_fn;
+  ctx.cmp_arg = sort_param->cmp_arg;
+  ctx.tmp = NULL;
+
+  for (i = 0; i < n; i++)
+    {
+      ents[i].nk = qfile_sort_rec_nk (key_info_p, base[i], &ents[i].len, &ents[i].flags);
+      ents[i].idx = i;
+      ents[i].pfx = 0;
+    }
+
+  /* input in order, or in reverse order */
+  for (i = 1; i < n && (asc || desc); i++)
+    {
+      int c = sort_nk_cmp_key (&ctx, &ents[i - 1], &ents[i], 0);
+      if (c > 0)
+	{
+	  asc = false;
+	}
+      else if (c < 0)
+	{
+	  desc = false;
+	}
+    }
+
+  reversed_groups = false;
+  if (asc)
+    {
+      /* equal keys are in ascending slot order */
+      reversed_groups = true;
+    }
+  else if (desc)
+    {
+      /* reversed: ascending keys, equal keys in descending slot order */
+      std::reverse (ents, ents + n);
+    }
+  else
+    {
+      if (n >= SORT_NK_RADIX_MIN)
+	{
+	  ctx.tmp = (SORT_NK_ENT *) db_private_alloc (thread_p, n * sizeof (SORT_NK_ENT));
+	  if (ctx.tmp == NULL)
+	    {
+	      er_clear ();
+	      db_private_free_and_init (thread_p, ents);
+	      return NULL;
+	    }
+	}
+      sort_nk_sort (&ctx, ents, n, 0, false);
+    }
+
+  /* one slot per key: the records of equal keys chained from the last slot back */
+  m = 0;
+  for (s = 0; s < n; s = t)
+    {
+      for (t = s + 1; t < n && sort_nk_cmp_key (&ctx, &ents[s], &ents[t], 0) == 0; t++)
+	{
+	  ;
+	}
+
+      head = base[ents[reversed_groups ? t - 1 : s].idx];
+      if (sort_param->option == SORT_DUP && t - s > 1)
+	{
+	  for (tail = head; ((SORT_REC *) tail)->next != NULL; tail = (char *) ((SORT_REC *) tail)->next)
+	    {
+	      ;
+	    }
+	  for (i = 1; i < t - s; i++)
+	    {
+	      char *rec = base[ents[reversed_groups ? t - 1 - i : s + i].idx];
+
+	      ((SORT_REC *) tail)->next = (SORT_REC *) rec;
+	      for (tail = rec; ((SORT_REC *) tail)->next != NULL; tail = (char *) ((SORT_REC *) tail)->next)
+		{
+		  ;
+		}
+	    }
+	}
+      otherbase[m++] = head;
+    }
+
+  if (ctx.tmp != NULL)
+    {
+      db_private_free_and_init (thread_p, ctx.tmp);
+    }
+  db_private_free_and_init (thread_p, ents);
+
+  memcpy (base + (n - m), otherbase, m * sizeof (char *));
+  *srun_limit = m;
+  return base + (n - m);
+}
+
+/*
  * sort_run_sort () - An implementation of a run-sort algorithm
  *   return: pointer to the sorted area
  *   thread_p(in):
@@ -1207,6 +1653,27 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
     {
       return base;
     }
+
+  /* records with a normalized key sort on it (CBRD-28358); the already sorted slots are sorted with the others */
+  {
+    SORTKEY_INFO *nk_key_info = qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg);
+
+    if (nk_key_info != NULL)
+      {
+	result =
+	  sort_nk_run_sort (thread_p, sort_param, nk_key_info, base, limit + sort_numrecs, otherbase, srun_limit);
+	if (result != NULL)
+	  {
+#if !defined(NDEBUG)
+	    if (sort_validate (result, *srun_limit, sort_param->cmp_fn, sort_param->cmp_arg) != NO_ERROR)
+	      {
+		result = NULL;
+	      }
+#endif
+	    return result;
+	  }
+      }
+  }
 
   /* init */
   compare = sort_param->cmp_fn;

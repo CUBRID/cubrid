@@ -162,6 +162,13 @@ struct SUBKEY_INFO
   int is_nulls_first;
 
   bool use_cmp_dom;		/* when true, use cmp_dom to make comparing */
+
+  /* the normalized key (CBRD-28357): how this key is encoded in it (QFILE_SORT_NK_*, 0 = cannot be), and for a string
+   * key its collation (LANG_COLLATION *), the collation's LANG_SORT_KEY_KIND and the trailing space flag of sort_f */
+  int nk_kind;
+  const void *nk_coll;
+  int nk_lang_kind;
+  bool nk_ti;
 };
 
 struct SORTKEY_INFO
@@ -182,6 +189,12 @@ struct SORTKEY_INFO
   int *col_src;			/* per list column: key index i (>= 0), or -1 - carried column index j */
   int col_cnt;			/* number of list columns */
   struct qfile_sort_carry_sample *carry_sample;	/* the sample while undecided */
+
+  /* The normalized key (CBRD-28357): a sort record also carries its first nk_nkeys keys as one byte string whose
+   * memcmp orders the records as the keys do (qfile_build_sort_rec). 0: no normalized key. nk_key_cnt is the nkeys the
+   * records are built with; while a caller compares fewer keys (nkeys < nk_key_cnt), the comparators read the keys. */
+  int nk_nkeys;
+  int nk_key_cnt;
 };
 
 struct SORT_INFO
