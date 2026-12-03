@@ -12329,7 +12329,7 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 			       curr_spec->where_pred, curr_spec->s.list_node.list_regu_list_rest,
 			       curr_spec->s.list_node.list_regu_list_build,
 			       curr_spec->s.list_node.list_regu_list_probe,
-			       curr_spec->s.list_node.hash_list_scan_yn, false);
+			       curr_spec->s.list_node.hash_list_scan_yn);
 	if (error_code != NO_ERROR)
 	  {
 	    ASSERT_ERROR ();
@@ -31246,6 +31246,9 @@ qexec_recalc_tuples_parent_pos_in_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID *
     {
       goto exit_on_error;
     }
+  /* the parent position is overwritten in the scans' pages */
+  s_id.is_read_only = false;
+  prev_s_id.is_read_only = false;
 
   prev_level = 1;
   started = false;

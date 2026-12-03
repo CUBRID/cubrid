@@ -215,7 +215,7 @@ namespace parallel_scan
 						list_node->list_regu_list_pred, spec->where_pred,
 						list_node->list_regu_list_rest, list_node->list_regu_list_build,
 						list_node->list_regu_list_probe,
-						list_node->hash_list_scan_yn, false);
+						list_node->hash_list_scan_yn);
 		if (err_code != NO_ERROR)
 		  {
 		    return err_code;
@@ -333,7 +333,7 @@ namespace parallel_scan
 			    scan_open_list_scan (&thread_ref, &specp->s_id, specp->s_id.grouped, specp->single_fetch, specp->s_dbval,xptr->val_list,
 						 m_vd,open_list_id, specp->s.list_node.list_regu_list_pred,specp->where_pred,
 						 specp->s.list_node.list_regu_list_rest,specp->s.list_node.list_regu_list_build, specp->s.list_node.list_regu_list_probe,
-						 specp->s.list_node.hash_list_scan_yn,true);
+						 specp->s.list_node.hash_list_scan_yn);
 		    if (err_code != NO_ERROR)
 		      {
 			return err_code;

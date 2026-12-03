@@ -7275,6 +7275,9 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
   else
     {
       /* block the request */
+      /* a list file is not written while another thread reads it (CBRD-28243) */
+      assert (request_mode != PGBUF_LATCH_WRITE || old_impl.impl.latch_mode != PGBUF_LATCH_READ
+	      || bufptr->iopage_buffer->iopage.prv.ptype != PAGE_QRESULT);
       unlock_BCB.release ();
       if (pgbuf_block_bcb (thread_p, bufptr, request_mode, request_fcnt, false) != NO_ERROR)
 	{

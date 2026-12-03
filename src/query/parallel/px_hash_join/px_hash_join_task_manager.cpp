@@ -725,7 +725,6 @@ namespace parallel_query
 	  m_task_manager.handle_error (thread_ref);
 	  goto cleanup;		/* error_exit */
 	}
-      m_context->build->list_scan_id.is_read_only = true;
 
       /* probe input is consumed via sector_page_iterator — no list_scan_id needed */
 
