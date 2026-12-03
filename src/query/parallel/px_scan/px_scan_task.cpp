@@ -143,15 +143,30 @@ namespace parallel_scan
 	    if (!clone_subq->is_single_tuple)
 	      {
 		/* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker only
-		 * reads the leader's list; finalize () points the operand back at the clone's own list (CBRD-28426) */
+		 * reads the leader's list. The clone's list object takes it, not the operand: every operand of the
+		 * subquery names that object, and there may be several (an aggregate compiles its argument twice, each
+		 * with its own sorted list id). finalize () gives the object its own content back (CBRD-28426) */
 		QFILE_LIST_ID *leader_list = m_pre_execution_info->find_precomp_list (clone_subq->header.id);
-		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq)
+		if (leader_list == nullptr || regu->type != TYPE_LIST_ID || regu->xasl != clone_subq
+		    || clone_subq->list_id == nullptr || regu->value.srlist_id->list_id != clone_subq->list_id)
 		  {
 		    assert (false);
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
 		    return ER_QPROC_INVALID_XASLNODE;
 		  }
-		regu->value.srlist_id->list_id = leader_list;
+		try
+		  {
+		    m_lent_lists.emplace_back (clone_subq->list_id, *clone_subq->list_id);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    /* nothing lent yet for this subquery: finalize () gives back the ones before it */
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    sizeof (std::pair<QFILE_LIST_ID *, QFILE_LIST_ID>));
+		    return ER_OUT_OF_VIRTUAL_MEMORY;
+		  }
+		/* a shallow copy: the worker reads it only, and gives it back before qexec_clear_xasl () would destroy it */
+		*clone_subq->list_id = *leader_list;
 		clone_subq->status = XASL_SUCCESS;
 		continue;
 	      }
@@ -704,19 +719,13 @@ namespace parallel_scan
 	  }
       }
 
-    /* the table subquery operands initialize () pointed at the leader's lists: back to the clone's own list before
-     * the clone is cleared and retired to the pool, where a leader may pick it up */
-    for (xptr = m_xasl; xptr != NULL; xptr = xptr->scan_ptr)
+    /* the list objects initialize () gave the leader's lists: their own content back before the clone is cleared,
+     * which would destroy the leader's list file, and retired to the pool, where a leader may pick it up */
+    for (std::pair<QFILE_LIST_ID *, QFILE_LIST_ID> &lent : m_lent_lists)
       {
-	for (xasl_node *clone_subq = xptr->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
-	  {
-	    REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
-	    if (regu != nullptr && !clone_subq->is_single_tuple && regu->type == TYPE_LIST_ID)
-	      {
-		regu->value.srlist_id->list_id = clone_subq->list_id;
-	      }
-	  }
+	*lent.first = lent.second;
       }
+    m_lent_lists.clear ();
 
     qexec_free_xasl_state (&thread_ref, m_xasl_state);
     /* the leader's runtime filter bound in initialize () is the leader's to free: drop the alias before the clone

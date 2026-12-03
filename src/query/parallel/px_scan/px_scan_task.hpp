@@ -33,6 +33,9 @@
 #include "px_scan_pre_execution_info.hpp"
 #include "px_scan_type.hpp"
 
+#include <utility>
+#include <vector>
+
 namespace parallel_scan
 {
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
@@ -134,6 +137,9 @@ namespace parallel_scan
       bool m_uses_xasl_clone;
       bool m_run_nonlinked_dptr;
       bool m_handlers_initialized;	/* write_initialize () reached; finalize () may finalize the handlers */
+      /* the list objects of the clone's uncorrelated table subqueries that initialize () gave the leader's list, each
+       * with the content it held before: finalize () puts that back before the clone is cleared (CBRD-28426) */
+      std::vector<std::pair<QFILE_LIST_ID *, QFILE_LIST_ID>> m_lent_lists;
       TSC_TICKS m_start_tick;
 
       struct scan_fixes
