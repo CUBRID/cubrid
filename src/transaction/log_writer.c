@@ -846,8 +846,14 @@ logwr_copy_necessary_log (LOG_PAGEID to_pageid)
       if (fileio_write_pages (NULL, bg_arv_info->vdes, (char *) log_pgptr, ar_phy_pageid, num_pages, LOG_PAGESIZE,
 			      FILEIO_WRITE_DEFAULT_WRITE) == NULL)
 	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, pageid, ar_phy_pageid,
-		  logwr_Gl.bg_archive_name);
+	  if (er_errid () == ER_IO_WRITE_OUT_OF_SPACE)
+	    {
+	      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE_OUT_OF_SPACE, 4, pageid, ar_phy_pageid,
+		      logwr_Gl.bg_archive_name, logwr_Gl.hdr.db_logpagesize);
+	      return ER_LOG_WRITE_OUT_OF_SPACE;
+	    }
+	  er_set_with_oserror (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, pageid, ar_phy_pageid,
+			       logwr_Gl.bg_archive_name);
 	  return ER_LOG_WRITE;
 	}
     }
@@ -1157,6 +1163,14 @@ logwr_bgarv_catch_up (void)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "invalid temporary archive log file");
       return ER_HA_GENERIC_ERROR;
+    }
+
+  /* The background archive file on disk may still hold the start page id it was created with, which the first batch
+   * replaced only in memory, or the one of an older archive. Fill it again from the first page of the archive. */
+  if (logwr_Gl.last_arv_fpageid != NULL_PAGEID && bg_arv_info->start_page_id != logwr_Gl.last_arv_fpageid)
+    {
+      bg_arv_info->start_page_id = logwr_Gl.last_arv_fpageid;
+      bg_arv_info->current_page_id = NULL_PAGEID;
     }
 
   /* The pages before the eof page are complete. In a delayed write, append_lsa is the last received page and the pages
@@ -1576,8 +1590,9 @@ logwr_write_log_pages (void)
       return error;
     }
 
-  /* The header reaches the disk with the next flush of append pages. */
-  logwr_flush_header_page (false);
+  /* In the sync mode the server takes the next request as the reply that the pages are on the disk, so the header
+   * that tells how far they are valid has to be on the disk too. Otherwise it reaches the disk with the next flush. */
+  logwr_flush_header_page (logwr_Gl.mode == LOGWR_MODE_SYNC);
 
   /* The pages to flush are already cleared, so nothing is left to write again when this fails. */
   error = logwr_bgarv_catch_up ();
