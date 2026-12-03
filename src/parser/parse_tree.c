@@ -214,10 +214,6 @@ PT_RESERVED_NAME pt_Reserved_name_table[] = {
 };
 
 #if defined(SERVER_MODE)
-/* this is a kludge because many platforms do not handle extern
- * linking per ANSI. This should be deleted when nodes get used in server.
- */
-static pthread_mutex_t parser_memory_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t parser_id_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif /* SERVER_MODE */
 
@@ -261,7 +257,7 @@ parser_create_node_block (const PARSER_CONTEXT * parser)
     {
       node_count = NODE_BLOCK_MAX_COUNT;
     }
-  alloc_size = sizeof (PARSER_NODE_BLOCK) + (node_count - 1) * sizeof (PT_NODE);
+  alloc_size = offsetof (PARSER_NODE_BLOCK, nodes) + node_count * sizeof (PT_NODE);
 
   block = (PARSER_NODE_BLOCK *) malloc (alloc_size);
   if (!block)
