@@ -1499,7 +1499,6 @@ namespace test_lockfree
   {
     const int error_code = hash.init (transys, hash_size, 100, 100, g_edesc);
     test_common::custom_assert (error_code == NO_ERROR);
-    (void) error_code;
   }
 
   static void
@@ -1507,6 +1506,5 @@ namespace test_lockfree
   {
     const int error_code = hash.init (transys, hash_size, 100, 100, g_edesc);
     test_common::custom_assert (error_code == NO_ERROR);
-    (void) error_code;
   }
 } // namespace test_lockfree

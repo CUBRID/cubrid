@@ -334,10 +334,9 @@ namespace test_packing
     for (int i = 0; i < 100; i++)
       {
 	bm.allocate_bufer (buf[i], 1024);
+	test_common::custom_assert (buf[i] != NULL);
 
 	memset (buf[i]->get_buffer (), 33, buf[i]->get_buffer_size ());
-
-	test_common::custom_assert (buf[i] != NULL);
       }
 
     bm.unpin (buf[0]);
