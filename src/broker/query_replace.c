@@ -3105,6 +3105,7 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
 #else
   int mid;
   char *base;
+  int active_count = 0;
   char qr_msg[QR_RELPATH_LEN + 128];
 
   qr_shm = NULL;
@@ -3223,9 +3224,17 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
       qr_local_seq[i] = qr_rule[i].admin_seq;
       qr_local_k_orig[i] = -1;
       qr_local_k_replace[i] = -1;
+
+      if (i < qr_shm->rule_count && !qr_rule[i].disabled)
+	{
+	  active_count++;
+	}
     }
 
-  snprintf (qr_msg, sizeof (qr_msg), "query replace enabled: %d rules loaded (max_rules %d, max_query_len %d)",
+  /* rule_count also counts the slots of disabled rules, so it is reported apart from the
+   * rules that are in effect (what qr status shows as LOADED and SLOTS). */
+  snprintf (qr_msg, sizeof (qr_msg),
+	    "query replace enabled: %d rules loaded, %d slots (max_rules %d, max_query_len %d)", active_count,
 	    qr_shm->rule_count, qr_shm->max_rules, qr_shm->cfg_max_query_len);
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, qr_msg);
 

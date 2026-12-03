@@ -373,6 +373,7 @@ static char database_name[MAX_HA_DBINFO_LENGTH] = "";
 static char database_user[SRV_CON_DBUSER_SIZE] = "";
 static char database_passwd[SRV_CON_DBPASSWD_SIZE] = "";
 static char cas_db_sys_param[128] = "";
+static bool cas_qr_attach_tried = false;
 
 /*
  * What a client changed that is not kept by the session itself, kept in the session variable
@@ -586,6 +587,16 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
 	{
 	  /* the conf has just been loaded again */
 	  ux_init_client_prms ();
+	}
+
+      if (!cas_qr_attach_tried)
+	{
+	  /* not at process start: qr_init reports through the CAS error log, whose file is bound
+	   * only when db_restart_ex loads the system parameters.  tried once per process, whatever
+	   * the result; the segment lives as long as the broker, and restarting the broker starts
+	   * new CAS processes. */
+	  cas_qr_attach_tried = true;
+	  qr_init (shm_appl);
 	}
     }
   else
