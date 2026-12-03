@@ -3624,7 +3624,7 @@ qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int c
  *   chars, or the compressed form
  */
 static int
-qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned char *dest, int pos, int cap)
+qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned char *dest, int pos, int cap, int limit)
 {
   const LANG_COLLATION *coll = (const LANG_COLLATION *) key->nk_coll;
   const LANG_SORT_KEY_KIND kind = (LANG_SORT_KEY_KIND) key->nk_lang_kind;
@@ -3635,7 +3635,7 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
   if (str_length < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
     {
       len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) data + OR_BYTE_SIZE, str_length,
-			       dest + MIN (pos, cap), room);
+			       dest + MIN (pos, cap), room, limit - pos);
     }
   else
     {
@@ -3659,7 +3659,7 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 	  return -1;
 	}
       len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) string, decompressed_length,
-			       dest + MIN (pos, cap), room);
+			       dest + MIN (pos, cap), room, limit - pos);
       db_private_free_and_init (NULL, string);
     }
 
@@ -3672,14 +3672,16 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 
 /*
  * qfile_sort_nk_put () - write the normalized key of the key columns src[0 .. nk_nkeys - 1]
- *   return: its whole length (only its first cap bytes are written), or -1 on error
+ *   return: its whole length, or at least limit when it is longer (it stops there: the bytes past it are not kept);
+ *           only its first cap bytes are written. -1 on error
  */
 static int
-qfile_sort_nk_put (const SORTKEY_INFO * key_info_p, const QFILE_TUPLE_COL_SRC * src, unsigned char *dest, int cap)
+qfile_sort_nk_put (const SORTKEY_INFO * key_info_p, const QFILE_TUPLE_COL_SRC * src, unsigned char *dest, int cap,
+		   int limit)
 {
   int pos = 0, start, i;
 
-  for (i = 0; i < key_info_p->nk_nkeys; i++)
+  for (i = 0; i < key_info_p->nk_nkeys && pos < limit; i++)
     {
       const SUBKEY_INFO *key = &key_info_p->key[i];
       const char *data = src[i].data;
@@ -3801,7 +3803,7 @@ qfile_sort_nk_put (const SORTKEY_INFO * key_info_p, const QFILE_TUPLE_COL_SRC * 
 	  break;
 
 	case QFILE_SORT_NK_STRING:
-	  pos = qfile_sort_nk_put_string (key, data, dest, pos, cap);
+	  pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit);
 	  if (pos < 0)
 	    {
 	      return -1;
@@ -3838,7 +3840,9 @@ qfile_sort_nk_write (const SORTKEY_INFO * key_info_p, const QFILE_TUPLE_COL_SRC 
   unsigned char flags;
 
   cap = MIN (QFILE_SORT_NK_MAX_SIZE, room - QFILE_SORT_NK_HDR_SIZE);
-  len = qfile_sort_nk_put (key_info_p, src, (unsigned char *) dest + QFILE_SORT_NK_HDR_SIZE, MAX (cap, 0));
+  /* the encoding stops past the kept size: that is enough to know the key is cut */
+  len = qfile_sort_nk_put (key_info_p, src, (unsigned char *) dest + QFILE_SORT_NK_HDR_SIZE, MAX (cap, 0),
+			   QFILE_SORT_NK_MAX_SIZE + 1);
   if (len < 0)
     {
       return -1;

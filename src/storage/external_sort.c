@@ -1189,11 +1189,18 @@ typedef struct sort_nk_ent SORT_NK_ENT;
 struct sort_nk_ent
 {
   UINT64 pfx;			/* the 8 bytes of the normalized key from the current depth, big-endian, zero past its end */
-  const unsigned char *nk;	/* the normalized key */
-  int len;			/* its length */
-  int flags;			/* QFILE_SORT_NK_TRUNCATED, QFILE_SORT_NK_COMPLETE */
-  long idx;			/* the slot */
+  INT32 idx;			/* the slot */
+  UINT16 nk_off;		/* where the normalized key is in the record */
+  UINT8 len;			/* its length (at most QFILE_SORT_NK_MAX_SIZE) */
+  UINT8 flags;			/* QFILE_SORT_NK_TRUNCATED, QFILE_SORT_NK_COMPLETE */
 };
+
+/* The entries and the distribution and merge area come out of the sort buffer, so the sort keeps to its size:
+ * sort_inphase_sort () sets this many pointer slots aside for every record besides the two it takes anyway, and
+ * sort_nk_run_sort () finds them right after the slots of otherbase. */
+#define SORT_NK_RESERVED_SLOTS  ((int) (2 * sizeof (SORT_NK_ENT) / sizeof (char *)))
+
+#define SORT_NK_KEY(ctx, e)     ((const unsigned char *) (ctx)->base[(e)->idx] + (e)->nk_off)
 
 typedef struct sort_nk_ctx SORT_NK_CTX;
 struct sort_nk_ctx
@@ -1215,7 +1222,7 @@ sort_nk_cmp_key (const SORT_NK_CTX * ctx, const SORT_NK_ENT * a, const SORT_NK_E
 
   if (l > depth)
     {
-      c = memcmp (a->nk + depth, b->nk + depth, l - depth);
+      c = memcmp (SORT_NK_KEY (ctx, a) + depth, SORT_NK_KEY (ctx, b) + depth, l - depth);
       if (c != 0)
 	{
 	  return c;
@@ -1258,8 +1265,9 @@ sort_nk_cmp (const SORT_NK_CTX * ctx, const SORT_NK_ENT * a, const SORT_NK_ENT *
 }
 
 static inline UINT64
-sort_nk_pfx (const SORT_NK_ENT * e, int depth)
+sort_nk_pfx (const SORT_NK_CTX * ctx, const SORT_NK_ENT * e, int depth)
 {
+  const unsigned char *nk = SORT_NK_KEY (ctx, e);
   UINT64 v = 0;
   int rem = e->len - depth;
   int i;
@@ -1267,12 +1275,12 @@ sort_nk_pfx (const SORT_NK_ENT * e, int depth)
   if (rem >= (int) sizeof (UINT64))
     {
       INT64 packed;
-      OR_GET_INT64 (e->nk + depth, &packed);
+      OR_GET_INT64 (nk + depth, &packed);
       return (UINT64) packed;
     }
   for (i = 0; i < (int) sizeof (UINT64); i++)
     {
-      v = (v << 8) | ((i < rem) ? e->nk[depth + i] : 0);
+      v = (v << 8) | ((i < rem) ? nk[depth + i] : 0);
     }
   return v;
 }
@@ -1302,7 +1310,7 @@ sort_nk_whole (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
   SORT_NK_ENT *src, *dst, *swap;
   long width, lo, mid, hi, i, j, k;
 
-  if (n <= SORT_NK_INSERTION_MAX || ctx->tmp == NULL)
+  if (n <= SORT_NK_INSERTION_MAX)
     {
       sort_nk_insertion (ctx, e, n, depth);
       return;
@@ -1398,7 +1406,7 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool 
 	  memset (count, 0, sizeof (count));
 	  for (i = 0; i < n; i++)
 	    {
-	      count[(e[i].len > depth) ? 1 + e[i].nk[depth] : 0]++;
+	      count[(e[i].len > depth) ? 1 + SORT_NK_KEY (ctx, &e[i])[depth] : 0]++;
 	    }
 	  if (count[0] == n)
 	    {
@@ -1428,7 +1436,7 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool 
 	    }
 	  for (i = 0; i < n; i++)
 	    {
-	      b = (e[i].len > depth) ? 1 + e[i].nk[depth] : 0;
+	      b = (e[i].len > depth) ? 1 + SORT_NK_KEY (ctx, &e[i])[depth] : 0;
 	      ctx->tmp[start[b]++] = e[i];
 	    }
 	  memcpy (e, ctx->tmp, n * sizeof (SORT_NK_ENT));
@@ -1471,7 +1479,7 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool 
 	  {
 	    for (i = 0; i < n; i++)
 	      {
-		e[i].pfx = sort_nk_pfx (&e[i], depth);
+		e[i].pfx = sort_nk_pfx (ctx, &e[i], depth);
 	      }
 	    pfx_valid = true;
 	  }
@@ -1527,10 +1535,10 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool 
 
 /*
  * sort_nk_run_sort () - sort_run_sort () of the records of a list sort with a normalized key
- *   return: pointer to the sorted slots (the last *srun_limit slots of base), or NULL to sort the usual way
+ *   return: pointer to the sorted slots (the last *srun_limit slots of base)
  *   base(in/out): the slots; the last sort_numrecs of them are sorted already
  *   limit(in): number of slots
- *   otherbase(in): an area of limit slots
+ *   otherbase(in): an area of limit slots, followed by SORT_NK_RESERVED_SLOTS slots per record (sort_inphase_sort)
  *   srun_limit(out): number of slots in the result
  */
 static char **
@@ -1543,21 +1551,25 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
   bool asc = true, desc = true, reversed_groups;
   char *head, *tail;
 
-  ents = (SORT_NK_ENT *) db_private_alloc (thread_p, n * sizeof (SORT_NK_ENT));
-  if (ents == NULL)
-    {
-      er_clear ();
-      return NULL;
-    }
+  ents = (SORT_NK_ENT *) (otherbase + n);
+  assert ((char *) (ents + 2 * n) <= (char *) base);
   ctx.base = base;
   ctx.cmp_fn = sort_param->cmp_fn;
   ctx.cmp_arg = sort_param->cmp_arg;
-  ctx.tmp = NULL;
+  ctx.tmp = ents + n;
 
   for (i = 0; i < n; i++)
     {
-      ents[i].nk = qfile_sort_rec_nk (key_info_p, base[i], &ents[i].len, &ents[i].flags);
-      ents[i].idx = i;
+      const unsigned char *nk;
+      int len, flags;
+
+      nk = qfile_sort_rec_nk (key_info_p, base[i], &len, &flags);
+      assert (nk > (const unsigned char *) base[i] && nk - (const unsigned char *) base[i] <= UINT16_MAX);
+      assert (len <= UINT8_MAX);
+      ents[i].nk_off = (UINT16) (nk - (const unsigned char *) base[i]);
+      ents[i].len = (UINT8) len;
+      ents[i].flags = (UINT8) flags;
+      ents[i].idx = (INT32) i;
       ents[i].pfx = 0;
     }
 
@@ -1588,13 +1600,6 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
     }
   else
     {
-      ctx.tmp = (SORT_NK_ENT *) db_private_alloc (thread_p, n * sizeof (SORT_NK_ENT));
-      if (ctx.tmp == NULL)
-	{
-	  er_clear ();
-	  db_private_free_and_init (thread_p, ents);
-	  return NULL;
-	}
       sort_nk_sort (&ctx, ents, n, 0, false);
     }
 
@@ -1627,12 +1632,6 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
 	}
       otherbase[m++] = head;
     }
-
-  if (ctx.tmp != NULL)
-    {
-      db_private_free_and_init (thread_p, ctx.tmp);
-    }
-  db_private_free_and_init (thread_p, ents);
 
   memcpy (base + (n - m), otherbase, m * sizeof (char *));
   *srun_limit = m;
@@ -1684,7 +1683,8 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
       return base;
     }
 
-  /* records with a normalized key sort on it (CBRD-28358); the already sorted slots are sorted with the others */
+  /* records with a normalized key sort on it (CBRD-28358), in the slots sort_inphase_sort () set aside for it; the
+   * already sorted slots are sorted with the others */
   {
     SORTKEY_INFO *nk_key_info = qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg);
 
@@ -1692,16 +1692,13 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
       {
 	result =
 	  sort_nk_run_sort (thread_p, sort_param, nk_key_info, base, limit + sort_numrecs, otherbase, srun_limit);
-	if (result != NULL)
-	  {
 #if !defined(NDEBUG)
-	    if (sort_validate (result, *srun_limit, sort_param->cmp_fn, sort_param->cmp_arg) != NO_ERROR)
-	      {
-		result = NULL;
-	      }
-#endif
-	    return result;
+	if (sort_validate (result, *srun_limit, sort_param->cmp_fn, sort_param->cmp_arg) != NO_ERROR)
+	  {
+	    result = NULL;
 	  }
+#endif
+	return result;
       }
   }
 
@@ -2391,6 +2388,10 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
   char **index_buff;		/* buffer area to sort indexes. */
   int i;
   int error = NO_ERROR;
+  /* pointer slots set aside per record for the normalized key sort of sort_run_sort () (CBRD-28358), so its entries
+   * stay in the sort buffer: index_buff is always index_area - 1 - numrecs * (1 + nk_slots) */
+  const int nk_slots =
+    (qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg) != NULL) ? SORT_NK_RESERVED_SLOTS : 0;
 
 #if defined (SERVER_MODE)
   int rv = NO_ERROR;
@@ -2435,9 +2436,11 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 	{
 	  /* Internal memory is not full; try to get the next item */
 	  temp_recdes.data = item_ptr;
-	  if (((int) ((char *) index_buff - item_ptr)) < SORT_MAXREC_LENGTH)
+	  /* keep room for the slots this record takes besides its bytes, the normalized key sort's share included */
+	  if (((int) ((char *) index_buff - item_ptr))
+	      < SORT_MAXREC_LENGTH + ((nk_slots > 0) ? (4 + nk_slots) * (int) sizeof (char *) : 0))
 	    {
-	      temp_recdes.area_size = (int) ((char *) index_buff - item_ptr) - (4 * sizeof (char *));
+	      temp_recdes.area_size = (int) ((char *) index_buff - item_ptr) - ((4 + nk_slots) * sizeof (char *));
 	    }
 
 	  if (temp_recdes.area_size <= SSIZEOF (SORT_REC))
@@ -2500,7 +2503,7 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 		  && temp_recdes.length <= SORT_MAXREC_LENGTH)
 		{
 		  /* still, remaining key area enough; do not flush, go on internal sorting */
-		  index_buff = index_area - numrecs;
+		  index_buff = index_area - numrecs * (1 + nk_slots);
 		  index_area--;
 		  index_buff--;	/* decrement once for pointer, */
 		  index_buff--;	/* once for pointer buffer */
@@ -2670,6 +2673,7 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 	  index_area--;
 	  index_buff--;		/* decrease once for pointer, once for pointer buffer */
 	  index_buff--;		/* must keep track because index_buff is used to detect when sort buffer is full */
+	  index_buff -= nk_slots;	/* the normalized key sort's share */
 
 	  item_ptr += DB_ALIGN (temp_recdes.length, MAX_ALIGNMENT) + SORT_RECORD_LENGTH_SIZE;
 	  break;

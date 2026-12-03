@@ -6695,16 +6695,18 @@ lang_sort_key_kind (const LANG_COLLATION * lang_coll, bool ignore_trailing_space
 
 /*
  * lang_sort_key_put () - write the sort key of a string (see above)
- *   return: the length of the whole key; only its first cap bytes are written
+ *   return: the length of the whole key, or at least limit; only its first cap bytes are written
  *   lang_coll(in): collation
  *   kind(in): lang_sort_key_kind () of the collation and of ignore_trailing_space
  *   ignore_trailing_space(in): the flag the comparator passes to fastcmp
  *   str(in), size(in): the string
  *   dest(out), cap(in): where to write
+ *   limit(in): stop once the key reaches this length (the caller keeps only its first bytes); the return value is then
+ *              at least limit
  */
 int
 lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
-		   const unsigned char *str, int size, unsigned char *dest, int cap)
+		   const unsigned char *str, int size, unsigned char *dest, int cap, int limit)
 {
   const unsigned int *weight;
   const unsigned int *tail_weight;
@@ -6721,7 +6723,7 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	{
 	  size--;
 	}
-      for (i = 0; i < size; i++)
+      for (i = 0; i < size && pos < limit; i++)
 	{
 	  pos = lang_sort_key_put_unit (str[i], dest, pos, cap);
 	}
@@ -6741,7 +6743,7 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	      size--;
 	    }
 	}
-      for (i = 0; i < size; i++)
+      for (i = 0; i < size && pos < limit; i++)
 	{
 	  w = (str[i] == SPACE) ? ZERO : weight[str[i]];
 	  if (kind == LANG_SORT_KEY_BYTE_UNIT)
@@ -6773,7 +6775,7 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
       tail_weight = (lang_coll->built_in) ? lang_coll->coll.weights_ti : lang_coll->coll.weights;
       end = str + size;
       zeros = 0;
-      while (str < end)
+      while (str < end && pos < limit)
 	{
 	  cp = intl_utf8_to_cp (str, CAST_BUFLEN (end - str), &str_next);
 	  next = str_next;
