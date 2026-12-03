@@ -33,6 +33,8 @@
 
 #include "lock_free.h"
 
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <sstream>
 
@@ -44,10 +46,14 @@ namespace test_thread
     return 1;
   });
 
+  static std::atomic<int> Dummy_exec_count { 0 };
+
   class dummy_exec : public cubthread::entry_task
   {
       void execute (cubthread::entry &context)
       {
+	++Dummy_exec_count;
+
 	std::stringstream ss;
 	ss << "entry_p: " << &context << std::endl;
 	test_common::sync_cout (ss.str ());
@@ -80,22 +86,43 @@ namespace test_thread
     cubthread::finalize ();
   }
 
-  void
+  int
   run (void)
   {
     cubthread::manager *thread_mgr = cubthread::get_manager ();
 
     auto *dummy_pool = thread_create_worker_pool (1, 1, nullptr, thread_mgr->get_entry_manager ());
+    if (dummy_pool == nullptr)
+      {
+	std::cout << "  test_manager failed: thread_create_worker_pool () returned NULL" << std::endl;
+	return 1;
+      }
     thread_mgr->destroy_worker_pool (dummy_pool);
 
     auto *daemon = thread_mgr->create_daemon (cubthread::looper (), new dummy_exec ());
+    if (daemon == nullptr)
+      {
+	std::cout << "  test_manager failed: create_daemon () returned NULL" << std::endl;
+	return 1;
+      }
 
-    // give daemon a chance to loop
-    std::this_thread::sleep_for (std::chrono::duration<std::size_t> (1));
+    // wait for the daemon to execute its task; a loaded host can take a while to schedule it
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (30);
+    while (Dummy_exec_count.load () == 0 && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (10));
+      }
 
     thread_mgr->destroy_daemon (daemon);
 
+    if (Dummy_exec_count.load () == 0)
+      {
+	std::cout << "  test_manager failed: the daemon never executed its task" << std::endl;
+	return 1;
+      }
+
     std::cout << "  test_manager successful" << std::endl;
+    return 0;
   }
 
   int
@@ -107,9 +134,9 @@ namespace test_thread
 	std::cout << "  test_manager failed: initialize_thread_entries () = " << error_code << std::endl;
 	return error_code;
       }
-    run ();
+    error_code = run ();
     end ();
 
-    return 0;
+    return error_code;
   }
 } // namespace test_thread

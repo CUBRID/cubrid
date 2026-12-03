@@ -16,7 +16,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 | `system_catalog/` | GoogleTest | `test_catalog_record_gaps` with DB fixtures |
 
 - Follow the framework the module already uses. A Catch2 `TEST_CASE` added to an own-`main` module is never compiled into a runner.
-- An own-`main` module must return non-zero, or abort, on a failed check. Do not check with `assert`: release builds define `NDEBUG`, and the test then passes whatever happens. Count failures and return them, or use `test_common::custom_assert` (`common/test_debug.hpp`), which aborts in every build.
+- An own-`main` module must return non-zero, or abort, on a failed check. Do not check with `assert`: release builds define `NDEBUG`, and the test then passes whatever happens. Count failures and return non-zero (for example 1) when the count is not 0, since a count returned as is wraps to 0 at 256; or use `test_common::custom_assert` (`common/test_debug.hpp`), which aborts in every build.
 - `loaddb/` and `memory_monitor/` do not compile and are disabled inside `#[[ ... ]]` blocks.
 
 ## Build and Run
@@ -34,7 +34,8 @@ ctest --test-dir build_unit_debug --no-tests=error -R 'test_(scope_exit|string_b
 - `ctest` runs only tests that a `CMakeLists.txt` registers with `add_test`. With no matching test, plain `ctest` prints "No tests were found!!!" and exits 0, which looks like a pass. Use `--no-tests=error`.
 - `-DUNIT_TESTS=ON` also enables `oos/`, whose fixtures need a scratch install (see [oos/AGENTS.md](oos/AGENTS.md)).
 - `test_resource_tracker` is skipped in release builds: the tracker checks only in debug builds.
-- `test_packing` and `test_resource_tracker` read `$CUBRID` at startup (`lang_init`, `er_init`) and fail at once with "The directory in $CUBRID is invalid" unless it points to an install. Run `cmake --install` into the scratch `$CUBRID` before `ctest`.
+- `test_memory_alloc` checks for leaked private allocators only in debug builds: the counter it reads exists only there.
+- `test_packing` and `test_resource_tracker` read `$CUBRID` at startup (`lang_init`, `er_init`). They fail at once with "The root directory environment variable $CUBRID is not set." when it is unset, or "The directory in $CUBRID is invalid." when it does not name a directory, and the error manager also needs the message catalogs under `$CUBRID/msg`. Run `cmake --install` into the scratch `$CUBRID` before `ctest`.
 
 ## Engine Side Effect
 

@@ -28,5 +28,6 @@
 int
 main (void)
 {
-  return test_lockfree::test_inflight_ring_functional ();
+  /* a count of failures could wrap to 0 as an exit status */
+  return test_lockfree::test_inflight_ring_functional () == 0 ? 0 : 1;
 }
