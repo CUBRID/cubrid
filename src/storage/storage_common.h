@@ -876,6 +876,7 @@ typedef enum
   T_CURRENT_VALUE_BY_OID,
   T_CLASS_LAST_ANALYZED_BY_OID,
   T_CLASS_STATS_STRATEGY_BY_OID,
+  T_SENSITIVITY_LABEL_GRADE_LEVEL,
 } OPERATOR_TYPE;		/* arithmetic operator types */
 
 /************************************************************************/

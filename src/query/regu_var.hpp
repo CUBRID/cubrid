@@ -424,6 +424,7 @@ regu_opcode_may_wait (OPERATOR_TYPE opcode)
     case T_ESTIMATED_DATA_FREE:
     case T_CLASS_LAST_ANALYZED_BY_OID:
     case T_CLASS_STATS_STRATEGY_BY_OID:
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
       return true;
     default:
       return false;

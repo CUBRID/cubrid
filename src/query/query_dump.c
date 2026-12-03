@@ -2075,6 +2075,8 @@ qdump_arith_opcode_name (OPERATOR_TYPE opcode)
       return "T_CLASS_LAST_ANALYZED_BY_OID";
     case T_CLASS_STATS_STRATEGY_BY_OID:
       return "T_CLASS_STATS_STRATEGY_BY_OID";
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
+      return "T_SENSITIVITY_LABEL_GRADE_LEVEL";
     case T_EVALUATE_VARIABLE:
       return "T_EVALUATE_VARIABLE";
     case T_DEFINE_VARIABLE:

@@ -287,7 +287,11 @@ catcls_get_class_definitions (void)
     system_catalog_initializer::get_synonym (),
     system_catalog_initializer::get_server (),
     system_catalog_initializer::get_histogram (),
-    system_catalog_initializer::get_global_tran ()
+    system_catalog_initializer::get_global_tran (),
+    system_catalog_initializer::get_sensitivity_label (),
+    system_catalog_initializer::get_sensitivity_label_grade (),
+    system_catalog_initializer::get_sensitivity_label_info_type (),
+    system_catalog_initializer::get_sensitivity_label_source ()
   };
 }
 
@@ -322,7 +326,11 @@ catcls_get_vclass_definitions (void)
     system_catalog_initializer::get_view_charset (),
     system_catalog_initializer::get_view_server (),
     system_catalog_initializer::get_view_synonym (),
-    system_catalog_initializer::get_view_db_histogram ()
+    system_catalog_initializer::get_view_db_histogram (),
+    system_catalog_initializer::get_view_sensitivity_label (),
+    system_catalog_initializer::get_view_sensitivity_label_grade (),
+    system_catalog_initializer::get_view_sensitivity_label_info_type (),
+    system_catalog_initializer::get_view_sensitivity_label_source ()
   };
 }
 
@@ -656,6 +664,7 @@ namespace cubschema
 		   // columns
     {
       {"class_of", CT_CLASS_NAME},
+      {"attr_id", "integer"},
       {"attr_name", format_varchar (255)},
       {"attr_type", "integer"},
       {"from_class_of", CT_CLASS_NAME},
@@ -670,7 +679,8 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}}
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_name", "attr_type", nullptr}},
+      {DB_CONSTRAINT_INDEX, "", {"class_of", "attr_id", nullptr}}
     },
 // authorization
     make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
@@ -1398,6 +1408,111 @@ namespace cubschema
 	   );
   }
 
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_NAME,
+		   // columns
+    {
+      // the class object and attr_id, not _db_class/_db_attribute rows: upgradedb truncates and rebuilds those rows
+      {"class_of", "object"},
+      {"attr_id", "integer"},
+      {"grade", CT_SENSITIVITY_LABEL_GRADE_NAME},
+      {"info_type", CT_SENSITIVITY_LABEL_INFO_TYPE_NAME},
+      {"source", CT_SENSITIVITY_LABEL_SOURCE_NAME},
+      {"labeled_by", format_varchar (DB_MAX_USER_LENGTH)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"class_of", "attr_id", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"grade", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label_grade ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_GRADE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}},
+      {DB_CONSTRAINT_UNIQUE, "", {"grade_level", nullptr}},
+      {DB_CONSTRAINT_NOT_NULL, "", {"grade_level", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label_info_type ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_sensitivity_label_source ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CT_SENSITIVITY_LABEL_SOURCE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"name", nullptr}}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_information_schema_user}, AU_SELECT),
+// initializer
+    nullptr
+	   );
+  }
+
   /* ========================================================================== */
   /* DEFINITION (VCLASS) */
   /* ========================================================================== */
@@ -1710,7 +1825,7 @@ namespace cubschema
     {
       {"grantor_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"grantee_name", format_varchar (DB_MAX_USER_LENGTH)},
-      {"object_type", format_varchar (16)},
+      {"object_type", format_varchar (32)},
       {"object_name", format_varchar (255)},
       {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"auth_type", format_varchar (7)},
@@ -2079,6 +2194,97 @@ namespace cubschema
       {"null_frequency", format_numeric (18, 12)},
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_histogram_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_NAME,
+		   // columns
+    {
+      {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
+      {"class_name", format_varchar (255)},
+      {"attr_name", format_varchar (255)},
+      {"grade", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"info_type", format_varchar (255)},
+      {"source", format_varchar (255)},
+      {"labeled_by", format_varchar (DB_MAX_USER_LENGTH)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label_grade ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_GRADE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_grade_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label_info_type ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_info_type_spec ()}
+    },
+// authorization
+    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
+	   );
+
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_view_sensitivity_label_source ()
+  {
+    return system_metadata_definition (
+		   // name
+		   CTV_SENSITIVITY_LABEL_SOURCE_NAME,
+		   // columns
+    {
+      {"name", format_varchar (255)},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // query specs
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_label_source_spec ()}
     },
 // authorization
     make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
