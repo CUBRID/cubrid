@@ -1687,11 +1687,9 @@ typedef enum
 							 * at select as FOR UPDATE where the executor does not
 							 * reevaluate */
   PT_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x100000,	/* the spec's index scan reads its heap rows through a bitmap */
-  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000,	/* the dblink rewrite found the name the statement gave the spec not to be a
+  PT_SPEC_FLAG_NOT_SYNONYM = 0x200000	/* the dblink rewrite found the name the statement gave the spec not to be a
 					 * synonym, and the class prefetches of the compilation do not ask again;
 					 * unset: not checked, or a synonym */
-  PT_SPEC_FLAG_UNNESTED_SUBQUERY = 0x400000	/* derived SEMI/ANTI spec unnested from a [NOT] EXISTS / [NOT] IN subquery
-						 * over several tables.  No argument of a hint names it */
 } PT_SPEC_FLAG;
 
 typedef enum

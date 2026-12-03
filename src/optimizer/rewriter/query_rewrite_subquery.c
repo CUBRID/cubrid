@@ -897,8 +897,6 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 	      break;		/* PT_INTERNAL_ERROR () is set */
 	    }
 
-	  inner_spec->info.spec.flag = (PT_SPEC_FLAG) (inner_spec->info.spec.flag | PT_SPEC_FLAG_UNNESTED_SUBQUERY);
-
 	  /* unhook it from the conjunct freed below, with the lhs the synthesized equality owns */
 	  expr = (cnf_node->info.expr.op == PT_NOT) ? cnf_node->info.expr.arg1 : cnf_node;
 	  if (expr->info.expr.op == PT_EXISTS)
