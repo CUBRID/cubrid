@@ -132,6 +132,7 @@ extern "C"
   extern int qr_make_shm_key (int appl_server_shm_id);
 
   extern void qr_admin_dump_info (FILE * fp, const T_BROKER_INFO * br_info_p);
+  extern const char *qr_admin_get_warning (void);
   extern int qr_admin_add (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);
   extern int qr_admin_disable (const T_BROKER_INFO * br_info_p, const char *relpath, char *msg, int msgsz);

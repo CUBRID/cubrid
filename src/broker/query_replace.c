@@ -1590,6 +1590,33 @@ qr_parse_error_detail (PARSER_CONTEXT * parser, char *buf, int bufsz)
     }
 }
 
+/*
+ * qr_check_query_len () - the per-query length cap, shared by the startup build and qr add /
+ *   qr reload so that both report an over-length rule the same way.  ORIG is measured after
+ *   normalization, which is what the slot stores, so its length can differ from the file.
+ *   return: 0 if both queries fit, -1 otherwise (reason filled)
+ */
+static int
+qr_check_query_len (const T_QR_PARSED * p, int max_len, char *reason, int reasonsz)
+{
+  int orig_len = (int) strlen (p->orig_norm);
+  int replace_len = (int) strlen (p->replace_query);
+
+  if (orig_len > max_len)
+    {
+      snprintf (reason, reasonsz, "ORIG query exceeds %d bytes after normalization (%d)", max_len, orig_len);
+      return -1;
+    }
+
+  if (replace_len > max_len)
+    {
+      snprintf (reason, reasonsz, "REPLACE query exceeds %d bytes (%d)", max_len, replace_len);
+      return -1;
+    }
+
+  return 0;
+}
+
 /* locale for the build-time parser.  fixed on purpose: taking it from the environment
  * would let the same rule file pass on one machine and fail on another. */
 #define QR_PARSER_LOCALE "en_US.utf8"
@@ -2051,9 +2078,8 @@ qr_shm_create (T_BROKER_INFO * br_info_p, T_SHM_APPL_SERVER * shm_as_p)
 
 	  snprintf (tmp.rulepath, sizeof (tmp.rulepath), "%s", rulepath);
 	  /* enforce the per-query length cap (slot size is sized for cfg_qlen) */
-	  if ((int) strlen (tmp.orig_norm) > cfg_qlen || (int) strlen (tmp.replace_query) > cfg_qlen)
+	  if (qr_check_query_len (&tmp, cfg_qlen, errbuf, sizeof (errbuf)) < 0)
 	    {
-	      snprintf (errbuf, sizeof (errbuf), "query exceeds %d bytes", cfg_qlen);
 	      QR_RULE_LOG_WRITE (rulepath, errbuf);
 	      free_and_init (tmp.orig_norm);
 	      free_and_init (tmp.replace_query);
@@ -2499,6 +2525,9 @@ qr_admin_reclaim (char *base)
   return n;
 }
 
+/* a warning about the segment found by the running qr command (qr_admin_begin); "" if none. */
+static char qr_admin_warning[256] = "";
+
 /* acquire the rule-dir lock and attach the segment RW for a runtime mutation.
  * returns base with *lock_fd set (>= 0) on success; returns NULL (msg filled,
  * lock already released) on failure.  paired with qr_admin_end(). */
@@ -2534,6 +2563,10 @@ qr_admin_begin (const T_BROKER_INFO * br, char *msg, int msgsz, int *lock_fd)
 		"warning: a query replace command (pid %d) was interrupted; %d unpublished slot(s) reclaimed",
 		hdr->writer_pid, reclaimed);
       qr_rule_log_write (br, false, "(segment)", why);
+
+      /* the caller also prints it.  not through msg: on success admin_qr_cmd writes msg to the
+       * rule log under the rule's name, which would record the warning twice. */
+      snprintf (qr_admin_warning, sizeof (qr_admin_warning), "%s", why);
     }
 
   hdr->writer_pid = (int) getpid ();
@@ -2677,10 +2710,8 @@ qr_admin_append (char *base, T_QR_PARSED * src, char *msg, int msgsz)
       return -1;
     }
 
-  if ((int) strlen (src->orig_norm) > hdr->cfg_max_query_len
-      || (int) strlen (src->replace_query) > hdr->cfg_max_query_len)
+  if (qr_check_query_len (src, hdr->cfg_max_query_len, msg, msgsz) < 0)
     {
-      snprintf (msg, msgsz, "query exceeds MAX QUERY LEN (%d)", hdr->cfg_max_query_len);
       return -1;
     }
 
@@ -2795,6 +2826,16 @@ qr_admin_parse_rulepath (const T_BROKER_INFO * br, const char *rulepath, T_QR_PA
 }
 #endif /* !WINDOWS */
 
+const char *
+qr_admin_get_warning (void)
+{
+#if defined(WINDOWS)
+  return "";
+#else
+  return qr_admin_warning;
+#endif
+}
+
 int
 qr_admin_add (const T_BROKER_INFO * br_info_p, const char *rulepath, char *msg, int msgsz)
 {
@@ -2818,7 +2859,6 @@ qr_admin_add (const T_BROKER_INFO * br_info_p, const char *rulepath, char *msg, 
    * non-SELECT/kind-mismatch/multi-statement replacements before touching shm. */
   if (qr_check_replace_policy (&p, br_info_p->query_replace_allow_non_select, msg, msgsz, warn, sizeof (warn)) < 0)
     {
-      qr_rule_log_write (br_info_p, false, rulepath, msg);
       free_and_init (p.orig_norm);
       free_and_init (p.replace_query);
       return -1;
@@ -2884,7 +2924,6 @@ qr_admin_reload (const T_BROKER_INFO * br_info_p, const char *rulepath, char *ms
    * non-SELECT/kind-mismatch/multi-statement replacements before touching shm. */
   if (qr_check_replace_policy (&p, br_info_p->query_replace_allow_non_select, msg, msgsz, warn, sizeof (warn)) < 0)
     {
-      qr_rule_log_write (br_info_p, false, rulepath, msg);
       free_and_init (p.orig_norm);
       free_and_init (p.replace_query);
       return -1;

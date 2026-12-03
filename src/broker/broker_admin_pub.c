@@ -1476,6 +1476,13 @@ admin_qr_cmd (int master_shm_id, QRCMD subcmd, const char *subcmd_str, const cha
 	  break;
 	}
 
+      /* a warning about an earlier command, so it is shown whether or not this one succeeded;
+       * the rule log already has it */
+      if (qr_admin_get_warning ()[0] != '\0')
+	{
+	  fprintf (stdout, "%s\n", qr_admin_get_warning ());
+	}
+
       if (rc < 0)
 	{
 	  char reason[BROKER_PATH_MAX + 256 + 64];
