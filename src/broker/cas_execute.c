@@ -3548,7 +3548,8 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
   /* query replace: decide whether this batch's failures should demote the rule.
    * demote = disable for future prepares + self-heal this handle to the original
    * (num_query>=2 && every row failed, or the per-rule N-strike streak; see
-   * qr_exec_error_tier).  the current batch's per-row errors are already in net_buf.
+   * qr_exec_error_tier).  a batch with a row that succeeded is a success.
+   * the current batch's per-row errors are already in net_buf.
    * NOTE: unlike single execute, a self-healed handle re-executed via executeArray
    * recompiles the original per call (no prepared-plan reuse in this path). */
   if (srv_handle->replace_rule_idx >= 0)
@@ -3558,15 +3559,18 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	  /* nothing executed (e.g. fewer bind values than one row's stride): neither a
 	   * success nor a failure, so leave the N-strike streak untouched. */
 	}
-      else if (failed_rows == 0)
+      else if (failed_rows < num_query)
 	{
+	  /* a row that ran shows the replacement plan works, so the other rows failed on their
+	   * values, not on the rule, whatever their error.  counting them toward the N-strike
+	   * streak would turn off a working rule for bad input. */
 	  qr_record_exec_result (srv_handle->replace_rule_idx, true, QR_ERR_DATA, false);
 	  as_info->num_query_replace_execute++;	/* counted once per batch */
 	}
       else
 	{
 	  QR_ERR_TIER tier = qr_exec_error_tier (qr_rep_err);
-	  bool all_rows = (num_query >= 2 && failed_rows == num_query);
+	  bool all_rows = (num_query >= 2);
 
 	  if (qr_record_exec_result (srv_handle->replace_rule_idx, false, tier, all_rows))
 	    {
@@ -3584,10 +3588,6 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 	      /* defer the handle swap to fn_execute_array, which applies it after all logging
 	       * so sql.log/slow-log still name the replacement query that really ran. */
 	      srv_handle->qr_demote_pending = 1;
-	    }
-	  else if (num_query - failed_rows > 0)
-	    {
-	      as_info->num_query_replace_execute++;
 	    }
 	}
     }
