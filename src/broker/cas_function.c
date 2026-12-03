@@ -394,7 +394,7 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 #endif
       snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=%s", qr_get_rulepath (replace_rule_idx),
 		qr_reason);
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
       /* a marker/BIND_MAP validation failure is a defect in the rule itself, so it disables
        * the rule whatever its tier: qr_exec_error_tier maps every CAS layer code (including
@@ -837,7 +837,7 @@ fn_execute_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 #endif
 	      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=execution failed (err:%d)",
 			qr_get_rulepath (srv_handle->replace_rule_idx), err_number_execute);
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
 	      qr_set_disabled (srv_handle->replace_rule_idx);
 	      as_info->num_query_replace_fallback++;

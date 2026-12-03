@@ -3227,14 +3227,14 @@ qr_init (T_SHM_APPL_SERVER * shm_as_p)
 
   snprintf (qr_msg, sizeof (qr_msg), "query replace enabled: %d rules loaded (max_rules %d, max_query_len %d)",
 	    qr_shm->rule_count, qr_shm->max_rules, qr_shm->cfg_max_query_len);
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, qr_msg);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, qr_msg);
 
   return 0;
 
 error:
   snprintf (qr_msg, sizeof (qr_msg), "query replace disabled: cannot attach rule segment (shm key 0x%x)",
 	    shm_as_p->query_replace_shm_key);
-  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, qr_msg);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, qr_msg);
 
   return -1;
 #endif

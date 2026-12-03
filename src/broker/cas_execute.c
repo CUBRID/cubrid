@@ -3565,7 +3565,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
 			     "[REPLACE-FAILED] execute_array %d/%d rows failed, disabled", failed_rows, num_query);
 	      snprintf (msg, sizeof (msg), "query replace rule disabled: %s reason=execute_array failed",
 			qr_get_rulepath (srv_handle->replace_rule_idx));
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, msg);
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_QUERY_REPLACE_NOTICE, 1, msg);
 
 	      qr_set_disabled (srv_handle->replace_rule_idx);
 	      as_info->num_query_replace_fallback++;
