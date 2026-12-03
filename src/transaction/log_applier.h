@@ -48,6 +48,11 @@
 #define LA_IS_FLUSH_ERROR(err) \
   ((err) == ER_LC_PARTIALLY_FAILED_TO_FLUSH || (err) == ER_LC_FAILED_TO_FLUSH_REPL_ITEMS)
 
+/* applylogdb restarts and applies the item again from the last commit instead of skipping it:
+ * a flush failed, or memory ran out, which is no fault of the item */
+#define LA_IS_RESTART_ERROR(err) \
+  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY)
+
 typedef enum
 {
   REPL_FILTER_NONE,

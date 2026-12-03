@@ -70,6 +70,10 @@ namespace cubschema
     system_metadata_definition get_ha_apply_stat ();
     system_metadata_definition get_ha_apply_worker_stat ();
     system_metadata_definition get_ha_applied_tx_marker ();
+    system_metadata_definition get_sensitivity_label ();
+    system_metadata_definition get_sensitivity_label_grade ();
+    system_metadata_definition get_sensitivity_label_info_type ();
+    system_metadata_definition get_sensitivity_label_source ();
 
     // views
     system_metadata_definition get_view_class ();
@@ -97,6 +101,10 @@ namespace cubschema
     system_metadata_definition get_view_synonym ();
     system_metadata_definition get_view_server ();
     system_metadata_definition get_view_db_histogram ();
+    system_metadata_definition get_view_sensitivity_label ();
+    system_metadata_definition get_view_sensitivity_label_grade ();
+    system_metadata_definition get_view_sensitivity_label_info_type ();
+    system_metadata_definition get_view_sensitivity_label_source ();
   }
 } // namespace cubschema
 
@@ -125,5 +133,9 @@ std::string sm_define_view_charset_spec (void);
 std::string sm_define_view_synonym_spec (void);
 std::string sm_define_view_server_spec (void);
 std::string sm_define_view_histogram_spec (void);
+std::string sm_define_view_sensitivity_label_spec (void);
+std::string sm_define_view_sensitivity_label_grade_spec (void);
+std::string sm_define_view_sensitivity_label_info_type_spec (void);
+std::string sm_define_view_sensitivity_label_source_spec (void);
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_INSTALL_HPP_ */

@@ -9148,7 +9148,7 @@ la_apply_update_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
 {
   int error = NO_ERROR;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGE *pgptr = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   DB_OBJECT *class_obj;
@@ -9405,7 +9405,7 @@ la_apply_oos_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex = 0;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool rebuild_oos = apply->need_oos_rebuild;
   OID oos_head_oid = OID_INITIALIZER;	/* master's chunk_index=0 OID — sql.log cache key */
@@ -9622,7 +9622,7 @@ la_apply_insert_log (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * item, LA_STATS
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool is_mvcc_class;
 
@@ -9935,6 +9935,10 @@ la_apply_statement_log (LA_ITEM * item, LA_STATS * stats)
     case CUBRID_STMT_CREATE_SYNONYM:
     case CUBRID_STMT_DROP_SYNONYM:
     case CUBRID_STMT_RENAME_SYNONYM:
+
+    case CUBRID_STMT_ALTER_SENSITIVITY_LABEL:
+    case CUBRID_STMT_CREATE_SENSITIVITY_LABEL:
+    case CUBRID_STMT_DROP_SENSITIVITY_LABEL:
 
     case CUBRID_STMT_TRUNCATE:
 
@@ -10277,8 +10281,16 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 	  else
 	    {
 	      /* A failed log read allocation must abort the task; it cannot be skipped as a data-row error. */
-	      if (LA_IS_FLUSH_ERROR (error) || error == ER_OUT_OF_VIRTUAL_MEMORY)
+	      if (LA_IS_RESTART_ERROR (error))
 		{
+		  if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      snprintf (buf, sizeof (buf), "applylogdb will restart and apply the replication log again "
+				"due to out of memory. class: %s", item->class_name);
+		      er_stack_push ();
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buf);
+		      er_stack_pop ();
+		    }
 		  goto end;
 		}
 
@@ -13895,7 +13907,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      la_applier_need_shutdown = true;
 		      break;
 		    }
-		  else if (LA_IS_FLUSH_ERROR (error))
+		  else if (LA_IS_RESTART_ERROR (error))
 		    {
 		      la_coordinator_exit ("log_record_process_flush_error", error);
 		      la_shutdown ();

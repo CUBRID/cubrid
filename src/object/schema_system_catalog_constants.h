@@ -58,6 +58,10 @@
 #define CT_HA_APPLY_STAT_NAME      "_db_ha_apply_stat"
 #define CT_HA_APPLY_WORKER_STAT_NAME "_db_ha_apply_worker_stat"
 #define CT_HA_APPLIED_TX_MARKER_NAME "_db_ha_applied_tx_marker"
+#define CT_SENSITIVITY_LABEL_NAME            "_db_sensitivity_label"
+#define CT_SENSITIVITY_LABEL_GRADE_NAME      "_db_sensitivity_label_grade"
+#define CT_SENSITIVITY_LABEL_INFO_TYPE_NAME  "_db_sensitivity_label_info_type"
+#define CT_SENSITIVITY_LABEL_SOURCE_NAME     "_db_sensitivity_label_source"
 
 /* catalog vclasses */
 #define CTV_CLASS_NAME             "db_class"
@@ -85,6 +89,10 @@
 #define CTV_SERVER_NAME         "db_server"
 #define CTV_SYNONYM_NAME           "db_synonym"
 #define CTV_HISTOGRAM_NAME      "db_histogram"
+#define CTV_SENSITIVITY_LABEL_NAME            "db_sensitivity_label"
+#define CTV_SENSITIVITY_LABEL_GRADE_NAME      "db_sensitivity_label_grade"
+#define CTV_SENSITIVITY_LABEL_INFO_TYPE_NAME  "db_sensitivity_label_info_type"
+#define CTV_SENSITIVITY_LABEL_SOURCE_NAME     "db_sensitivity_label_source"
 
 #define CT_DBCOLL_COLL_ID_COLUMN	   "coll_id"
 #define CT_DBCOLL_COLL_NAME_COLUMN	   "coll_name"
@@ -119,7 +127,7 @@
  * and if the SELECT result exceeds this number, we assume that at least one
  * general object domain exists in a user class.
  *
- * The number of general object domains in system classes is currently 6 and
+ * The number of general object domains in system classes is currently 7 and
  * is hard-coded. Therefore, when a general object domain is added to or
  * removed from any system class, this value MUST be reviewed.
  *
@@ -134,6 +142,6 @@
  * See CBRD-23983 and CBRD-25697 for details.
  */
 
-#define CNT_CATCLS_OBJECTS              (6)	/* number of general object domains in system classes */
+#define CNT_CATCLS_OBJECTS              (7)	/* number of general object domains in system classes */
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_CONSTANTS_H_ */
