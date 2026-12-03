@@ -4479,8 +4479,8 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
  *   return: true if so
  *   class_obj(in): class
  *
- * Note: The server moves (or copies) a LOB an instance flush carries into the column directory of the class
- *       and stores the row with the new locator (heap_relocate_workspace_lobs ()), so the flushed instance in
+ * Note: The server moves (or copies) a LOB an instance flush carries into a column directory of the class
+ *       (of its partitioned class for a partition, heap_lob_owner_class ()) and stores the row with the new locator (heap_relocate_workspace_lobs ()), so the flushed instance in
  *       the workspace may be stale: decache it to fetch the row again. The log applier does not handle LOBs.
  */
 static bool

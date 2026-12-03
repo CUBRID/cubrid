@@ -15263,8 +15263,9 @@ heap_lob_path_is_temporary (const char *path)
 
 /* The class whose column directories keep the LOBs of a row of CLASS_OID: the root of a partitioned class when
  * CLASS_OID is one of its partitions, as a server INSERT names them (qexec_execute_insert () transforms the row
- * with the root), so that moving a row between partitions or dropping, coalescing or reorganizing a partition
- * does not lose them; otherwise CLASS_OID itself. */
+ * with the root), so that a row moved to another partition keeps its LOBs when its old partition is dropped,
+ * coalesced or reorganized; otherwise CLASS_OID itself. A server UPDATE still transforms with the partition
+ * and keeps an assigned LOB in the partition directory (existing behavior, not changed here). */
 static int
 heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
 {
@@ -15309,15 +15310,15 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
   return error;
 }
 
-/* CBRD-27892: a LOB a stored row points to must be in a column directory "<hfid><attrid>" of the class
- * that keeps it (heap_lob_owner_class ()), which DROP and TRUNCATE remove; a top-level "ces*" directory is
- * removed at boot and shutdown. The server write path copies an assigned LOB there while it builds the row
- * (heap_attrinfo_dbvalue_to_recdes ()); a client workspace flush (the object template path of triggers,
- * views, ...) sends a LOB still where the client created it. Here, once the class of the row is known, move
- * every LOB this transaction created outside that column directory there. A LOB the
- * transaction did not create is left as it is: the row already stored it, or it is user data. A source in a
- * top-level directory is referenced by nothing else (the client copied it for this row), so it is moved, not
- * copied. RELOCATED tells whether PENDING holds the rebuilt record. */
+/* CBRD-27892: a LOB a stored row points to must be in a column directory "<hfid><attrid>", which DROP and
+ * TRUNCATE remove; a top-level "ces*" directory is removed at boot and shutdown. The server write path puts an
+ * assigned LOB in a column directory while it builds the row (heap_attrinfo_dbvalue_to_recdes ()); a client
+ * workspace flush (the object template path of triggers, views, ...) sends a LOB still where the client created
+ * it. Here, once the class of the row is known, put every LOB this transaction created outside the column
+ * directory of heap_lob_owner_class () there. A LOB the transaction did not create is left as it is: the row
+ * already stored it, or it is user data. A transient source, or a top-level source the locator entry still
+ * names, is referenced by nothing else (the client copied it for this row), so it is moved; any other source
+ * is copied. RELOCATED tells whether PENDING holds the rebuilt record. */
 int
 heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
                               heap_pending_record *pending, bool *relocated)
@@ -15330,25 +15331,29 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
   int i, error;
 
   *relocated = false;
+  /* most flushed rows have no LOB column; tell from the cached representation, before an attribute
+   * information is built for the row */
+  int cache_index = -1;
+  OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
+  if (repr == nullptr)
+    {
+      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+    }
+  for (i = 0; i < repr->n_attributes && !has_lob; i++)
+    {
+      has_lob = repr->attributes[i].type == DB_TYPE_BLOB || repr->attributes[i].type == DB_TYPE_CLOB;
+    }
+  heap_classrepr_free_and_init (repr, &cache_index);
+  if (!has_lob)
+    {
+      return NO_ERROR;
+    }
+
   error = heap_attrinfo_start (thread_p, class_oid, -1, nullptr, &attr_info);
   if (error != NO_ERROR)
     {
       return error;
     }
-  for (i = 0; i < attr_info.num_values; i++)
-    {
-      DB_TYPE type = attr_info.values[i].last_attrepr->type;
-      if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
-        {
-          has_lob = true;
-          break;
-        }
-    }
-  if (!has_lob)
-    {
-      goto end;
-    }
-
   error = heap_attrinfo_read_dbvalues (thread_p, &oid_Null_oid, source, &attr_info);
   for (i = 0; error == NO_ERROR && i < attr_info.num_values; i++)
     {
@@ -15422,7 +15427,6 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
       error = heap_prepare_record_keep_header (thread_p, &attr_info, source, pending);
     }
 
-end:
   heap_attrinfo_end (thread_p, &attr_info);
   return error;
 }
