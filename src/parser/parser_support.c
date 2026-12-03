@@ -151,6 +151,7 @@ static PT_NODE *pt_make_collection_type_subquery_node (PARSER_CONTEXT * parser, 
 static PT_NODE *pt_make_dummy_query_check_table (PARSER_CONTEXT * parser, const char *table_name);
 static PT_NODE *pt_make_query_user_groups (PARSER_CONTEXT * parser, const char *user_name);
 static void pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string_buffer & strbuf);
+static bool pt_is_limit_bound_arith (PT_NODE * node);
 static int pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
 						bool * has_limit);
 static int pt_get_query_limit_from_limit (PARSER_CONTEXT * parser, PT_NODE * limit, DB_VALUE * limit_val,
@@ -3675,16 +3676,11 @@ bool
 pt_has_inst_in_where_and_select_list (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having, *using_index;
+  PT_NODE *where, *select_list, *orderby_for, *having;
 
   switch (node->node_type)
     {
     case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      if (using_index != NULL && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return true;
-	}
       where = node->info.query.q.select.where;
       (void) parser_walk_tree (parser, where, pt_is_inst_or_inst_num_node, &has_inst_orderby_num,
 			       pt_is_inst_or_orderby_num_node_post, &has_inst_orderby_num);
@@ -3830,16 +3826,11 @@ bool
 pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having, *using_index;
+  PT_NODE *where, *select_list, *orderby_for, *having;
 
   switch (node->node_type)
     {
     case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      if (using_index != NULL && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return true;
-	}
       where = node->info.query.q.select.where;
       (void) parser_walk_tree (parser, where, pt_is_inst_or_inst_num_node, &has_inst_orderby_num,
 			       pt_is_inst_or_orderby_num_node_post, &has_inst_orderby_num);
@@ -11111,6 +11102,52 @@ end:
  *	  3. Any number of #1 and #2 expressions linked by PT_AND logical operator.
  *	  Lower limits are allowed.
  */
+/*
+ * pt_is_limit_bound_arith () - is an ORDERBY_NUM () bound arithmetic of values and host variables only
+ *   return: true/false
+ *   node(in):
+ *
+ * Note: CBRD-28454. Such a bound evaluates at compile without a side effect: a serial (NEXT_VALUE), a function or a
+ *	 subquery, which the evaluation would run or advance, is not one.
+ */
+static bool
+pt_is_limit_bound_arith (PT_NODE * node)
+{
+  if (node == NULL)
+    {
+      return false;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+    case PT_HOST_VAR:
+      return true;
+
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_PLUS:
+	case PT_MINUS:
+	case PT_TIMES:
+	case PT_DIVIDE:
+	case PT_DIV:
+	case PT_MOD:
+	  return pt_is_limit_bound_arith (node->info.expr.arg1) && pt_is_limit_bound_arith (node->info.expr.arg2);
+
+	case PT_UNARY_MINUS:
+	case PT_CAST:
+	  return pt_is_limit_bound_arith (node->info.expr.arg1);
+
+	default:
+	  return false;
+	}
+
+    default:
+      return false;
+    }
+}
+
 static int
 pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_for, DB_VALUE * upper_limit,
 				     bool * has_limit)
@@ -11253,6 +11290,20 @@ pt_get_query_limit_from_orderby_for (PARSER_CONTEXT * parser, PT_NODE * orderby_
   if (PT_IS_CONST (rhs) || PT_IS_CAST_CONST_INPUT_HOSTVAR (rhs))
     {
       pt_evaluate_tree_having_serial (parser, rhs, &limit, 1);
+    }
+  else if (pt_is_limit_bound_arith (rhs) && !pt_has_error (parser))
+    {
+      /* CBRD-28454: a bound computed from constants and host variables, like the ? + ? of a ROWNUM paging query,
+       * has a value once they are bound. One that fails to evaluate (a division by zero) is an unusable bound, not
+       * an error of the query. */
+      pt_evaluate_tree (parser, rhs, &limit, 1);
+      if (pt_has_error (parser))
+	{
+	  pt_reset_error (parser);
+	  parser->flag.has_internal_error = 0;
+	  pr_clear_value (&limit);
+	  db_make_null (&limit);
+	}
     }
 
   /* the rows the comparison keeps: floor (n) for <= n, ceil (n) - 1 for < n */

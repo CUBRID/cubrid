@@ -1014,6 +1014,18 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
       new_node->info.delete_.bind_variant_key = NULL;
     }
 
+  /* the select list of a set operation is not walked, so the copy takes its own copy of it instead of sharing it.
+   * free_node_in_tree_pre () frees it with the set operation */
+  if (PT_IS_UNION (new_node) || PT_IS_INTERSECTION (new_node) || PT_IS_DIFFERENCE (new_node))
+    {
+      new_node->info.query.q.union_.select_list = NULL;
+      if (old_node->info.query.q.union_.select_list != NULL)
+	{
+	  new_node->info.query.q.union_.select_list =
+	    parser_copy_tree_list (parser, old_node->info.query.q.union_.select_list);
+	}
+    }
+
   /* a copy of a fixed-seed random call is another call, with a generator of its own */
   if (new_node->node_type == PT_EXPR)
     {
@@ -1754,6 +1766,12 @@ free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
     {
       /* do must not free original node; cut-off link to original node */
       node->info.pointer.node = NULL;
+    }
+  else if (PT_IS_UNION (node) || PT_IS_INTERSECTION (node) || PT_IS_DIFFERENCE (node))
+    {
+      /* the select list a set operation keeps (pt_get_select_list ()) is not walked */
+      parser_free_tree (parser, node->info.query.q.union_.select_list);
+      node->info.query.q.union_.select_list = NULL;
     }
   return node;
 }
@@ -6186,6 +6204,8 @@ pt_apply_alter (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
     case PT_REMOVE_PARTITION:
       break;
     case PT_ADD_PARTITION:
+      /* info is the MAXVALUE of the last partition, set by pt_check_alter_partition () */
+      PT_APPLY_WALK (parser, p->info.alter.alter_clause.partition.info, arg);
       PT_APPLY_WALK (parser, p->info.alter.alter_clause.partition.parts, arg);
       break;
     case PT_ADD_HASHPARTITION:
@@ -14562,7 +14582,6 @@ pt_apply_name (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.name.path_correlation, arg);
   PT_APPLY_WALK (parser, p->info.name.default_value, arg);
   PT_APPLY_WALK (parser, p->info.name.constant_value, arg);
-  PT_APPLY_WALK (parser, p->info.name.indx_key_limit, arg);
   return p;
 }
 
@@ -14575,6 +14594,7 @@ static PT_NODE *
 pt_init_name (PT_NODE * p)
 {
   p->info.name.db_object_chn = NULL_CHN;
+  p->info.name.virt_object_chn = NULL_CHN;
   return p;
 }
 
@@ -14724,18 +14744,6 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
 		  q = pt_append_nulstring (parser, q, "(-)");
 		}
 	    }
-	  if (p->info.name.indx_key_limit)
-	    {
-	      q = pt_append_nulstring (parser, q, " keylimit ");
-	      if (p->info.name.indx_key_limit->next)
-		{
-		  r1 = pt_print_bytes (parser, p->info.name.indx_key_limit->next);
-		  q = pt_append_varchar (parser, q, r1);
-		  q = pt_append_nulstring (parser, q, ",");
-		}
-	      r1 = pt_print_bytes (parser, p->info.name.indx_key_limit);
-	      q = pt_append_varchar (parser, q, r1);
-	    }
 	}
       if (p->info.name.meta_class == PT_INDEX_NAME && p->info.name.original == NULL
 	  && p->etc == (void *) PT_IDX_HINT_CLASS_NONE)
@@ -14773,18 +14781,6 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
 		{
 		  q = pt_append_nulstring (parser, q, "(-)");
 		}
-	    }
-	  if (p->info.name.indx_key_limit)
-	    {
-	      q = pt_append_nulstring (parser, q, " keylimit ");
-	      if (p->info.name.indx_key_limit->next)
-		{
-		  r1 = pt_print_bytes (parser, p->info.name.indx_key_limit->next);
-		  q = pt_append_varchar (parser, q, r1);
-		  q = pt_append_nulstring (parser, q, ",");
-		}
-	      r1 = pt_print_bytes (parser, p->info.name.indx_key_limit);
-	      q = pt_append_varchar (parser, q, r1);
 	    }
 	}
       else
