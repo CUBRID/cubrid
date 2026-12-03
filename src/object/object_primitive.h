@@ -365,6 +365,8 @@ extern int pr_data_compress_string (const char *string, int str_length, char *co
 extern int pr_clear_compressed_string (DB_VALUE * value);
 extern int pr_do_db_value_string_compression (DB_VALUE * value);
 
+extern bool pr_lob_mem_is_upload (const void *memptr);
+
 #define PRIM_TEMPORARY_DISK_SIZE 256
 #define PRIM_COMPRESSION_LENGTH_OFFSET 4
 

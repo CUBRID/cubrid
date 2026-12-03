@@ -1828,7 +1828,12 @@
 #define ER_SES_SESSION_RENEWED                      -1421
 #define ER_SES_LOGIN_NOT_RESTORED                   -1422
 
-#define ER_LAST_ERROR                               -1423
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1423
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1424
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1425
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1426
+
+#define ER_LAST_ERROR                               -1427
 
 /*
  * CAUTION!
