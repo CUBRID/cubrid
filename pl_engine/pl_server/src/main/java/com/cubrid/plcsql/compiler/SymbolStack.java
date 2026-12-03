@@ -785,7 +785,7 @@ public class SymbolStack {
         }
     }
 
-    Decl getDecl(String name) {
+    private Decl getDecl(String name) {
         assert name != null;
 
         for (SymbolTable t : symbolTableStack) {
