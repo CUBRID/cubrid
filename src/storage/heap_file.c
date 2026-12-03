@@ -15330,6 +15330,7 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
         }
       /* elo_copy_with_prefix () moves a deleted source. Only when the entry still names the source itself:
        * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
+      bool move_source = false;
       if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_temporary (ES_POSIX_PATH_POS (elo->locator))
           && strcmp (real_locator, elo->locator) == 0)
         {
@@ -15338,11 +15339,17 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
             {
               break;
             }
+          move_source = true;
         }
 
       error = heap_lob_copy_to_column_dir (thread_p, class_oid, value->attrid, &value->dbvalue);
       if (error != NO_ERROR)
         {
+          /* the source was not moved; keep it, or commit deletes the file the client object still names */
+          if (move_source)
+            {
+              (void) lob_locator_change_state (elo->locator, NULL, LOB_PERMANENT_CREATED);
+            }
           break;
         }
       value->state = HEAP_WRITTEN_LOB_ATTRVALUE;

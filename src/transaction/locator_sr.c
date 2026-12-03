@@ -6770,7 +6770,12 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
     {
       bool needs_preparation = false;
       bool relocated = false;
-      int error;
+      /* validates the header of a received record before anything decodes it */
+      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
       /* A client flush can carry a LOB outside the column directory of the class (CBRD-27892). The log
        * applier does not handle LOBs (obt_apply_assignments ()), so their paths are not on this host. */
       if (from_workspace && !LOG_CHECK_LOG_APPLIER (thread_p))
@@ -6788,11 +6793,6 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
 	  *record = converted;
 	  pending = received;
 	  return heap_oos_finalize_record (thread_p, class_oid, *record, pending);
-	}
-      error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
-      if (error != NO_ERROR)
-	{
-	  return error;
 	}
       if (needs_preparation)
 	{
