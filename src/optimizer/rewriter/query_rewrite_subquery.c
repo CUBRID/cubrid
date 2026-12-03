@@ -775,6 +775,15 @@ qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_
       goto exit;
     }
 
+  /* due to the tree copy, the spec ids are those of the subquery: reset them on every name, not on the names of the ON
+   * alone as qo_rewrite_inner_as_derived () does.  The item of an IN form is the select list item, as on the subquery */
+  if (info->is_in_form)
+    {
+      parser_free_tree (parser, derived_info.on_cond->info.expr.arg2);
+      derived_info.on_cond->info.expr.arg2 = derived_info.subq->info.query.q.select.list;
+    }
+  derived_info.subq = mq_reset_ids_in_statement (parser, derived_info.subq);
+
   expr = (cnf_node->info.expr.op == PT_NOT) ? cnf_node->info.expr.arg1 : cnf_node;
   if (expr->info.expr.op == PT_EXISTS)
     {
