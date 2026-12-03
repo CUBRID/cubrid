@@ -9910,7 +9910,7 @@ assign_attribute_id (SM_CLASS * class_, SM_ATTRIBUTE * attribute, int class_attr
 	    }
 	}
 
-      if (attribute->id)
+      if (attribute->id == -1)
 	{
 	  /* couldn't find an existing one, generate a new one */
 	  attribute->id = class_->att_ids++;
