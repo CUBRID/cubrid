@@ -1393,6 +1393,8 @@ $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 11 시스템 메타데이터 업그레이드 스크립트 %1$s 의 라인 %2$d 에서 실패했습니다.\n
 12 시스템 메타데이터 업그레이드 스크립트 %1$s 의 라인 %2$d 에서 실패했습니다: COMMIT, ROLLBACK 은 사용할 수 없습니다.\n
 13 시스템 메타데이터 업그레이드 스크립트 %1$s 에서 실패했습니다. 실패한 라인은 알 수 없습니다.\n
+14 %1$s %2$s.%3$s이(가) upgradedb가 생성할 시스템 뷰의 이름을 사용합니다.\n
+15 이전 버전의 CUBRID로 이 객체들의 이름을 바꾸거나 삭제한 뒤 upgradedb를 다시 실행하십시오.\n
 60 \
 upgradedb: 시스템 메타데이터를 현재 CUBRID 버전에 맞게 업그레이드합니다.\n\
 usage: %1$s upgradedb [옵션] database-name\n\
