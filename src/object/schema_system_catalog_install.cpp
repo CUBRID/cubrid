@@ -347,6 +347,67 @@ catcls_install (void)
   return error_code;
 }
 
+/*
+ * sm_check_vclass_names () - collect the objects whose name, after name_prefix, is a system vclass name
+ *   return: error code
+ *   query(in): a query that returns the name, owner name and kind of each object
+ *   name_prefix(in): the owner prefix the returned names lack
+ *   conflicts(out): the kind, owner and name appended for each name that is a system vclass name
+ */
+int
+sm_check_vclass_names (const char *query, const char *name_prefix, std::vector<sm_vclass_name_conflict> &conflicts)
+{
+  DB_QUERY_RESULT *query_result = NULL;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE values[3];
+  int cursor;
+  int error_code = NO_ERROR;
+  int save;
+
+  AU_SAVE_AND_DISABLE (save);
+  error_code = db_compile_and_execute_local (query, &query_result, &query_error);
+  if (error_code >= 0)
+    {
+      error_code = NO_ERROR;
+      for (cursor = db_query_first_tuple (query_result); cursor == DB_CURSOR_SUCCESS;
+	   cursor = db_query_next_tuple (query_result))
+	{
+	  if (db_query_get_tuple_valuelist (query_result, 3, values) != NO_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      break;
+	    }
+	  const std::string name = db_get_string (&values[0]);
+	  if (sm_is_system_vclass (std::string (name_prefix) + name))
+	    {
+	      conflicts.push_back ({db_get_string (&values[2]), db_get_string (&values[1]), name});
+	    }
+	  db_value_clear (&values[0]);
+	  db_value_clear (&values[1]);
+	  db_value_clear (&values[2]);
+	}
+      if (cursor == DB_CURSOR_ERROR)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
+      db_query_end (query_result);
+    }
+  AU_RESTORE (save);
+
+  return error_code;
+}
+
+int
+catcls_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts)
+{
+  /* a catalog vclass name is resolved without an owner, so a class or synonym of any owner takes it */
+  const char *query = "SELECT [class_name], [owner].[name], CASE [class_type] WHEN 0 THEN 'table' ELSE 'view' END "
+		      "FROM [" CT_CLASS_NAME "] WHERE [class_name] LIKE 'db_%' AND [is_system_class] = 0 UNION ALL "
+		      "SELECT [name], [owner].[name], 'synonym' FROM [" CT_SYNONYM_NAME "] WHERE [name] LIKE 'db_%'";
+
+  return sm_check_vclass_names (query, "", conflicts);
+}
+
 int
 catcls_rebuild_vclasses (void)
 {
@@ -367,6 +428,151 @@ catcls_rebuild_vclasses (void)
 
 namespace cubschema
 {
+  /* ========================================================================== */
+  /* DEFINITION (AUTHORIZATION CLASS) */
+  /* ========================================================================== */
+
+  /*
+   * The authorization classes are defined by au_install () before any user exists, so their definitions carry
+   * no authorization: once the users are created, au_install () changes their owner to DBA, grants SELECT and
+   * EXECUTE on db_root to PUBLIC, and grants SELECT on db_root, _db_user and _db_authorization to
+   * INFORMATION_SCHEMA. _db_password gets no grant.
+   */
+
+  system_metadata_definition
+  system_catalog_initializer::get_root ()
+  {
+    /*
+     * Authorization root, might not need this if we restrict the generation of
+     * user and group objects but could be useful in other ways.
+     */
+    return system_metadata_definition (
+		   // name
+		   AU_ROOT_CLASS_NAME,
+		   // columns
+    {
+      {"charset", "integer"},
+      {"lang", "string"},
+      {"timezone_checksum", "string"},
+      // class methods (only find_user declares its argument domain)
+      {attribute_kind::CLASS_METHOD, "add_user", "au_add_user_method"},
+      {attribute_kind::CLASS_METHOD, "drop_user", "au_drop_user_method"},
+      {attribute_kind::CLASS_METHOD, "find_user", "au_find_user_method", {"string"}},
+      {attribute_kind::CLASS_METHOD, "print_authorizations", "au_describe_root_method"},
+      {attribute_kind::CLASS_METHOD, "info", "au_info_method"},
+      {attribute_kind::CLASS_METHOD, "change_owner", "au_change_owner_method"},
+      {attribute_kind::CLASS_METHOD, "change_trigger_owner", "au_change_trigger_owner_method"},
+      {attribute_kind::CLASS_METHOD, "get_owner", "au_get_owner_method"},
+      {attribute_kind::CLASS_METHOD, "change_sp_owner", "au_change_sp_owner_method"}
+    },
+// constraints
+    {},
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer (au_install () creates the single root object)
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_user ()
+  {
+    return system_metadata_definition (
+		   // name
+		   AU_USER_CLASS_NAME,
+		   // columns
+    {
+      /* If the attribute configuration is changed, the CATCLS_USER_ATTR_IDX_NAME also be changed.
+       *   - CATCLS_USER_ATTR_IDX_NAME is defined in the cubload::server_class_installer::locate_class () function.
+       */
+      {"name", format_varchar (DB_MAX_USER_LENGTH)},
+      {"id", "integer"},
+      {"password", AU_PASSWORD_CLASS_NAME},
+      {"direct_groups", "set of (_db_user)"},
+      {"groups", "set of (_db_user)"},
+      {"authorization", AU_AUTH_CLASS_NAME},
+      {AU_USER_ATTR_IS_LOGINABLE, "integer"},
+      {AU_USER_ATTR_IS_SYSTEM_CREATED, "integer"},
+      {"comment", format_varchar (1024)},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      // methods (no argument domains are declared)
+      {attribute_kind::METHOD, "set_password", "au_set_password_method"},
+      {attribute_kind::METHOD, "set_password_encoded", "au_set_password_encoded_method"},
+      {attribute_kind::METHOD, "set_password_encoded_sha1", "au_set_password_encoded_sha1_method"},
+      {attribute_kind::METHOD, "add_member", "au_add_member_method"},
+      {attribute_kind::METHOD, "drop_member", "au_drop_member_method"},
+      {attribute_kind::METHOD, "print_authorizations", "au_describe_user_method"},
+      // class methods
+      {attribute_kind::CLASS_METHOD, "add_user", "au_add_user_method"},
+      {attribute_kind::CLASS_METHOD, "drop_user", "au_drop_user_method"},
+      {attribute_kind::CLASS_METHOD, "find_user", "au_find_user_method", {"string"}},
+      {attribute_kind::CLASS_METHOD, "login", "au_login_method"}
+    },
+// constraints
+    {
+      {DB_CONSTRAINT_UNIQUE, "", {"name", nullptr}}
+    },
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_password ()
+  {
+    return system_metadata_definition (
+		   // name
+		   AU_PASSWORD_CLASS_NAME,
+		   // columns
+    {
+      {"password", "string"},
+      {"created_time", "datetime"},
+      {"updated_time", "datetime"},
+      /* not yet implemented */
+      {"expire_time", "datetime"}
+    },
+// constraints
+    {},
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer
+    nullptr
+	   );
+  }
+
+  system_metadata_definition
+  system_catalog_initializer::get_authorization ()
+  {
+    /*
+     * Authorization object, the grant set could go directly in the user object
+     * but it might be better to keep it separate in order to use the special
+     * read-once lock for the authorization object only.
+     */
+    return system_metadata_definition (
+		   // name
+		   AU_AUTH_CLASS_NAME,
+		   // columns
+    {
+      {"owner", AU_USER_CLASS_NAME},
+      {"grants", "sequence"},
+      // class methods
+      {
+	attribute_kind::CLASS_METHOD, "check_authorization", "au_check_authorization_method",
+	{"integer", format_varchar (255), "integer"}
+      }
+    },
+// constraints
+    {},
+// authorization (applied by au_install ())
+    {nullptr, {}},
+// initializer
+    nullptr
+	   );
+  }
+
   /* ========================================================================== */
   /* DEFINITION (CLASS) */
   /* ========================================================================== */
