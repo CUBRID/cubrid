@@ -206,6 +206,7 @@ static bool partition_decrement_value (DB_VALUE * val);
 
 static void partition_set_cache_dbvalp_for_attribute (REGU_VARIABLE * var, DB_VALUE * val);
 static bool partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr);
+static bool partition_is_volatile_opcode (OPERATOR_TYPE opcode);
 static bool partition_supports_pruning_op_for_function (const PRUNING_OP op, const REGU_VARIABLE * part_expr);
 static MATCH_STATUS partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * left,
 						  const REGU_VARIABLE * right, REGU_VARIABLE * part_expr,
@@ -2172,6 +2173,11 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
     case TYPE_OUTARITH:
       {
 	ARITH_TYPE *arithptr = regu_var->value.arithptr;
+	if (partition_is_volatile_opcode (arithptr->opcode))
+	  {
+	    /* a new value at each evaluation: pruning would compute it once, but each row compares with its own */
+	    return false;
+	  }
 	if (arithptr->leftptr != NULL && !partition_is_reguvar_const (pinfo, arithptr->leftptr))
 	  {
 	    return false;
@@ -2226,6 +2232,31 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
 	  }
 	return true;
       }
+    default:
+      return false;
+    }
+}
+
+/*
+ * partition_is_volatile_opcode () - test if an operator takes a new value at each evaluation whatever its operands
+ * return : true for a random number or a generated identifier
+ * opcode (in) : operator
+ *
+ * Note: fetch_opcode_caches () also counts serials, variables and statistics, which keep their value for the scan
+ *	 when the statement does not change them, so pruning keeps taking them for constants as before (CBRD-28561).
+ */
+static bool
+partition_is_volatile_opcode (OPERATOR_TYPE opcode)
+{
+  switch (opcode)
+    {
+    case T_RAND:
+    case T_RANDOM:
+    case T_DRAND:
+    case T_DRANDOM:
+    case T_SYS_GUID:
+    case T_UUID:
+      return true;
     default:
       return false;
     }
