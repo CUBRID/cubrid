@@ -1775,7 +1775,12 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
       state = log_2pc_commit (thread_p, tdes, LOG_2PC_EXECUTE_PREPARE, &decision);
       if (decision == false)
 	{
-	  log_2pc_release_prepared_slot (thread_p, tdes);
+	  /* With CCI_XA the nested 2PC completes the transaction in phase 1 (log_complete ()), and logtb_clear_tdes ()
+	   * has given the slot back already. */
+	  if (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT)
+	    {
+	      log_2pc_release_prepared_slot (thread_p, tdes);
+	    }
 	  return state;
 	}
 
