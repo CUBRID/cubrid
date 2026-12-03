@@ -187,8 +187,8 @@ static LF_ENTRY_DESCRIPTOR serial_Cache_entry_descriptor = {
 BTID serial_Cached_btid = BTID_INITIALIZER;
 #endif /* SERVER_MODE */
 
-/* _db_serial attribute layout; loaded from the catalog once at boot (serial_initialize_cache_pool)
- * and read-only afterwards, so value-generation paths read it without any lock. */
+/* _db_serial attribute layout; loaded from the catalog once at boot, or by upgradedb after its scripts
+ * (serial_initialize_cache_pool), and read-only afterwards, so value-generation paths read it without any lock. */
 ATTR_ID serial_Attrs_id[SERIAL_ATTR_MAX_INDEX];
 int serial_Num_attrs = -1;
 
@@ -1716,7 +1716,13 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   addr.offset = serial_oidp->slotid;
   addr.pgptr = pgptr;
 
-  assert (spage_is_updatable (thread_p, addr.pgptr, serial_oidp->slotid, (int) new_recdesc.get_size ()));
+  /* Check the space before logging, as heap_update_home () does. Nothing undoes a redo-only record, so one that is
+   * logged for a row the page cannot hold stops restart recovery, which fails to apply it as spage_update fails here. */
+  if (!spage_is_updatable (thread_p, addr.pgptr, serial_oidp->slotid, (int) new_recdesc.get_size ()))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
+      goto exit_on_error;
+    }
 
   log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
 
@@ -1935,8 +1941,9 @@ serial_get_nth_value_internal (DB_VALUE * inc_val, DB_VALUE * cur_val, DB_VALUE 
 /*
  * serial_initialize_cache_pool () -
  *   return: NO_ERROR, or ER_status
- *   load_attr_info(in): load the _db_serial attribute layout now. Pass false only when restarting
- *                       from a backup, which has no client workspace.
+ *   load_attr_info(in): load the _db_serial attribute layout now. Pass false when restarting from a backup,
+ *                       which has no client workspace, and at the boot of upgradedb, which calls it again
+ *                       after its scripts.
  */
 int
 serial_initialize_cache_pool (THREAD_ENTRY * thread_p, bool load_attr_info)
@@ -3111,8 +3118,8 @@ serial_load_attribute_info_of_db_serial (THREAD_ENTRY * thread_p)
 	}
       if (serial_Attrs_id[i] == NULL_ATTRID)
 	{
-	  assert (false);
-	  error = ER_FAILED;
+	  error = ER_SM_ATTRIBUTE_NOT_FOUND;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, serial_attr_names[i]);
 	  goto exit_on_error;
 	}
     }

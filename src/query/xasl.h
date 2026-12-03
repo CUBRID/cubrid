@@ -652,6 +652,9 @@ struct cte_proc_node
 	      /* clear correlated subquery list files */ \
 	      if (IS_XASL_INITIAL_STATUS((_x)->status)) \
 		{ \
+		  /* a nested statement starts with no heap or B-tree page held: it may wait for a page, a lock or \
+		   * another thread (CBRD-28426) */ \
+		  assert (!pgbuf_holds_heap_or_btree_page (thread_p)); \
 		  /* execute xasl query */ \
 		  if (_x->sub_xasl_id) \
 		    { \
@@ -971,8 +974,9 @@ typedef enum
   ACCESS_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x1 << 7,	/* a DML target left to the force-phase reevaluation.
 								 * Locked at select, as FOR UPDATE, where it does not
 								 * run: see qexec_spec_is_for_update (). */
-  ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8	/* an index scan reads its heap rows in file order, through a bitmap
+  ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
 						 * of the rows the index found (CBRD-28032) */
+  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9	/* reads the result of its share group's producer (CBRD-27351) */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)
@@ -1512,6 +1516,10 @@ struct xasl_node
 				 * filter on the node (the row loop, the page batch, a worker's clone), merged like them */
   HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
 				 * hjoin_prehash_arm ()), or NULL */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

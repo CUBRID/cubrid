@@ -184,7 +184,7 @@ typedef enum
   RVPGBUF_SET_TDE_ALGORITHM = 127,
   RVFL_FHEAD_SET_TDE_ALGORITHM = 128,
   RVHF_LOB_REMOVE_DIR = 129,
-  RVHF_UPDATE_BESTSPACE_ENTRIES = 130,
+  RVHF_BESTSPACE_MAP_ENTRIES = 130,
   RVHF_MARK_PAGES_IN_HEAP = 131,
   RVHF_UPDATE_PAGE_IN_HEAP_FLAG = 132,
 
@@ -210,7 +210,10 @@ typedef enum
   RVOOS_UPDATE_DROP_POSTPONE = 143,	/* logical postpone: append RVOOS_NOTIFY_VACUUM once an UPDATE commits */
   RVREPL_OOS_REUSE = 144,	/* OOS replication marker: the UPDATE reused this column's chain */
   RVHF_SERIAL_DDL_UPDATE_UNDO = 145,
-  RVBT_2PC_UNIQUE_STATS = 146,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
+
+  RVHF_BESTSPACE_MAP_INIT = 146,
+  RVHF_BESTSPACE_MAP_LINK = 147,
+  RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
 
   RV_LAST_LOGID = RVBT_2PC_UNIQUE_STATS,
 
