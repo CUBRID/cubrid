@@ -29,6 +29,7 @@
 #include "query_planner.h"
 #include "xasl_generation.h"
 #include "numeric_opfunc.h"
+#include "histogram_cl.hpp"
 
 
 static PT_NODE *qo_reset_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -5570,7 +5571,8 @@ static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
 static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
 static double qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k);
 static bool qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k);
-static double qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK closer, int k);
+static DB_VALUE *qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name);
+static double qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK closer, int k);
 static bool qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed,
 				 bool remove_group_by);
 static bool qo_gbp_try (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool * remove_group_by);
@@ -7688,19 +7690,75 @@ qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k)
 }
 
 /*
- * qo_gbp_join_coverage () - the fraction of the values of the closer tables' join columns a table outside C may meet,
- *			     estimated from the numbers of distinct values of the two sides of each equality that
- *			     joins it to a table one step closer to C (a table of 10 ids meets at most 10 of the 100000
- *			     groups of C on its join column, and so does it through a table that joins the two), 0
+ * qo_gbp_column_histogram () - the histogram of a column of the block, NULL when its class has none; the optimizer
+ *				reads it into the name later (qo_get_attr_info ()), so it is taken from the class here
+ */
+static DB_VALUE *
+qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
+{
+  DB_OBJECT *classop = NULL;
+  SM_CLASS *smclass;
+  int k, h, attr_id;
+
+  k = qo_gbp_spec_index (env, name->info.name.spec_id);
+  if (k < 0)
+    {
+      return NULL;
+    }
+  PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
+  if (classop == NULL || qo_gbp_class_stats (env->specs[k]) == NULL)
+    {
+      return NULL;
+    }
+
+  smclass = sm_get_class_with_statistics (classop);
+  if (smclass == NULL)
+    {
+      return NULL;
+    }
+  if (smclass->histogram == NULL && stats_get_histogram (classop, &smclass->histogram) != NO_ERROR)
+    {
+      /* the histogram is optional, as for sm_get_class_with_statistics () */
+      stats_free_histogram_and_init (smclass->histogram);
+      smclass->histogram = NULL;
+      er_clear ();
+      return NULL;
+    }
+  if (smclass->histogram == NULL || smclass->histogram->attr_ids == NULL)
+    {
+      return NULL;
+    }
+
+  attr_id = sm_att_id (classop, name->info.name.original);
+  for (h = 0; h < smclass->histogram->n_attrs; h++)
+    {
+      if (smclass->histogram->attr_ids[h] == attr_id)
+	{
+	  return smclass->histogram->histogram[h];
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * qo_gbp_join_coverage () - the fraction of the rows of the closer tables a table outside C may meet, estimated for
+ *			     each equality that joins it to a table one step closer to C: from the histograms of the
+ *			     two columns as the optimizer prices the join (histogram_get_join_selectivity ()), the
+ *			     rows of the table times the selectivity being the partners a closer row finds, and else
+ *			     from their numbers of distinct values (a table of 10 ids meets at most 10 of the 100000
+ *			     groups of C on its join column, and so does it through a table that joins the two); 0
  *			     when either side has no statistics
  *   closer(in): the tables one step closer to C than k along the equalities, C itself for a table joined to C
  *   k(in): a table outside C that keeps its rows only where it meets the closer tables
  */
 static double
-qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK closer, int k)
+qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK closer, int k)
 {
-  PT_NODE *term, *a, *b;
-  double coverage = 1.0, ndv_k, ndv_c;
+  PT_NODE *term, *a, *b, *ha, *hb;
+  CLASS_STATS *stats;
+  double coverage = 1.0, ndv_k, ndv_c, sel = 0.0;
+  bool has_sel = false;
   int i, j, ia, ib;
 
   for (j = -1; j < env->nspecs; j++)
@@ -7735,12 +7793,37 @@ qo_gbp_join_coverage (QO_GBP_ENV * env, QO_GBP_MASK closer, int k)
 	    }
 	  ndv_k = qo_gbp_column_ndv (env, a);
 	  ndv_c = qo_gbp_column_ndv (env, b);
-	  if (ndv_k < 1.0 || ndv_c < 1.0)
+	  stats = qo_gbp_class_stats (env->specs[k]);
+	  if (ndv_k < 1.0 || ndv_c < 1.0 || stats == NULL)
 	    {
 	      /* a table without statistics may be a small one: unknown is taken as no gain, as for C */
 	      return 0.0;
 	    }
-	  if (ndv_k < ndv_c)
+
+	  /* the histograms tell how far the two value sets overlap, the numbers of distinct values only how many
+	   * values the sides have */
+	  has_sel = false;
+	  ha = parser_copy_tree (parser, a);
+	  hb = parser_copy_tree (parser, b);
+	  if (ha != NULL && hb != NULL)
+	    {
+	      ha->info.name.histogram = qo_gbp_column_histogram (env, a);
+	      hb->info.name.histogram = qo_gbp_column_histogram (env, b);
+	      if (ha->info.name.histogram != NULL && hb->info.name.histogram != NULL)
+		{
+		  histogram_get_join_selectivity (ha, hb, &sel, &has_sel);
+		}
+	      ha->info.name.histogram = NULL;
+	      hb->info.name.histogram = NULL;
+	    }
+	  parser_free_tree (parser, ha);
+	  parser_free_tree (parser, hb);
+
+	  if (has_sel)
+	    {
+	      coverage = MIN (coverage, sel * (double) stats->heap_num_objects);
+	    }
+	  else if (ndv_k < ndv_c)
 	    {
 	      coverage = MIN (coverage, ndv_k / ndv_c);
 	    }
@@ -7803,7 +7886,7 @@ qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmas
 	   * the tables one step closer to C, which a table joined only through another one restricts as well */
 	  if (!qo_gbp_is_null_supplying (env, k))
 	    {
-	      reached *= qo_gbp_join_coverage (env, closer[k], k);
+	      reached *= qo_gbp_join_coverage (parser, env, closer[k], k);
 	    }
 	}
     }
