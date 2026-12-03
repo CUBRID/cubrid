@@ -4289,6 +4289,7 @@ pt_symbol_info_alloc (void)
 
       symbols->query_node = NULL;
       symbols->correlation_level = 0;
+      symbols->passed = false;
       symbols->func_idx_cover_list = NULL;
       symbols->func_idx_routed_list = NULL;
       symbols->heap_scan_filter = false;
@@ -14191,20 +14192,30 @@ pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 		  while (symbols->stack && !table_info)
 		    {
 		      symbols = symbols->stack;
-		      level++;
+		      if (!symbols->passed)
+			{
+			  level++;
+			}
 		      table_info = pt_find_table_info (attr->info.name.spec_id, symbols->table_info);
 		    }
 
 		  if (table_info)
 		    {
 		      /* every scope between the name and its home reads the home: the closest home is the scope's
-		       * correlation level, as name resolution counts it */
-		      for (scope = parser->symbols; level > 0; scope = scope->stack, level--)
+		       * correlation level, as name resolution counts it. The stack also holds the scopes of queries
+		       * earlier in a list this query or an enclosing one is in (passed): they enclose neither. */
+		      assert (!parser->symbols->passed && !symbols->passed);
+		      for (scope = parser->symbols; level > 0; scope = scope->stack)
 			{
+			  if (scope->passed)
+			    {
+			      continue;
+			    }
 			  if (scope->correlation_level == 0 || scope->correlation_level > level)
 			    {
 			      scope->correlation_level = level;
 			    }
+			  level--;
 			}
 
 		      const int index = pt_find_attribute (parser, attr, table_info->attribute_list);
@@ -24031,9 +24042,11 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	  xasl->mvcc_reev_extra_cls_cnt = node->info.query.mvcc_reev_extra_cls_cnt;
 	}
 
-      /* a rewrite after name resolution can remove the names that made the query correlated (a folded predicate,
-       * a column replaced by the constant it equals): the level is the one this generation found */
-      if (PT_IS_QUERY (node) && node->info.query.correlation_level != 0 && parser->symbols != NULL
+      /* a rewrite after name resolution can remove the names that made the query read the enclosing block (a folded
+       * predicate, a column replaced by the constant it equals): the level is the one this generation found. A level
+       * beyond the enclosing block stays as the rewrite that wrote it counted it: the list the query is put on
+       * follows that count (a pushed predicate gives the arms of a union the level of the union) */
+      if (PT_IS_QUERY (node) && node->info.query.correlation_level == 1 && parser->symbols != NULL
 	  && parser->symbols->query_node == node)
 	{
 	  node->info.query.correlation_level = parser->symbols->correlation_level;
@@ -29774,6 +29787,12 @@ parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
       return (node);
     }
 
+  /* the next of a query is walked before the post of the query pops its scope */
+  if (parser->symbols != NULL && parser->symbols->query_node != NULL && parser->symbols->query_node->next == node)
+    {
+      parser->symbols->passed = true;
+    }
+
   switch (node->node_type)
     {
     case PT_SELECT:
@@ -29875,6 +29894,10 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       assert (node->info.query.xasl == NULL);
 
       /* build XASL for the query */
+      if (parser->symbols != NULL)
+	{
+	  parser->symbols->passed = false;
+	}
       xasl = parser_generate_xasl_proc (parser, node, info->query_list);
       pt_pop_symbol_info (parser);
       if (node->node_type == PT_SELECT)

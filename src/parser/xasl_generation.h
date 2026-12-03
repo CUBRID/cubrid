@@ -104,6 +104,7 @@ struct symbol_info
   int listfile_attr_offset;
   PT_NODE *query_node;		/* the query node that is being translated */
   int correlation_level;	/* the closest enclosing scope a name of this query was found in, 0 if none */
+  bool passed;			/* the walk is in the next list of query_node, whose queries this scope does not enclose */
   DB_VALUE **reserved_values;	/* db_values array used for reserved attributes */
   PT_FUNC_INDEX_COVER *func_idx_cover_list;	/* function index expressions to route to their result attribute */
   PT_FUNC_INDEX_COVER *func_idx_routed_list;	/* covered scans of the query whose output is routed */
