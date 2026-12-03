@@ -136,6 +136,7 @@ void object_printer::describe_partition_parts (const sm_partition &parts, class_
 	  if (set_get_element (parts.values, i, &ele) == NO_ERROR)
 	    {
 	      obj_print.describe_value (&ele);
+	      pr_clear_value (&ele);
 	    }
 	}
       m_buf (")");
@@ -510,6 +511,25 @@ void object_printer::describe_attribute (const struct db_object &cls, const sm_a
   if (attribute.flags & SM_ATTFLAG_INVISIBLE_COLUMN)
     {
       m_buf (" INVISIBLE");
+    }
+
+  switch (attribute.flags & SM_ATTFLAG_OOS_STORAGE_MASK)
+    {
+    case SM_ATTFLAG_OOS_PREFER_INLINE:
+      m_buf (" STORAGE PREFER_INLINE");
+      break;
+
+    case SM_ATTFLAG_OOS_FORCE_OUTLINE:
+      m_buf (" STORAGE FORCE_OUTLINE");
+      break;
+
+    case SM_ATTFLAG_OOS_FORCE_INLINE:
+      m_buf (" STORAGE FORCE_INLINE");
+      break;
+
+    default:
+      assert ((attribute.flags & SM_ATTFLAG_OOS_STORAGE_MASK) == 0);
+      break;
     }
 
   if (attribute.header.name_space == ID_SHARED_ATTRIBUTE)

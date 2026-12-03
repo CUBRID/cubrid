@@ -71,7 +71,6 @@
 #define UNIQUE_SAVEPOINT_ADD_ATTR_MTHD "aDDaTTRmTHD"
 #define UNIQUE_SAVEPOINT_CREATE_ENTITY "cREATEeNTITY"
 #define UNIQUE_SAVEPOINT_DROP_ENTITY "dROPeNTITY"
-#define UNIQUE_SAVEPOINT_REPLACE_VIEW "rEPlACE"
 #define UNIQUE_SAVEPOINT_RENAME "rENAME"
 #define UNIQUE_SAVEPOINT_MULTIPLE_ALTER "mULTIPLEaLTER"
 #define UNIQUE_SAVEPOINT_TRUNCATE "tRUnCATE"
@@ -174,6 +173,9 @@ enum
   P_TYPE,			/* type (domain) change */
   P_IS_PARTITION_COL,		/* class has partitions */
   P_COMMENT,			/* has comment */
+  P_OOS_PREFER_INLINE,		/* STORAGE PREFER_INLINE (lower OOS demotion priority) */
+  P_OOS_FORCE_OUTLINE,		/* STORAGE FORCE_OUTLINE (bypass record gate for values larger than OOS stub) */
+  P_OOS_FORCE_INLINE,
   NUM_ATT_CHG_PROP
 };
 
@@ -193,6 +195,21 @@ struct sm_attr_properties_chg
   SM_NAME_SPACE new_name_space;	/* class, shared or normal attribute */
   bool class_has_subclass;	/* if class is part of a hierarchy and if it has subclasses */
 };
+
+typedef struct oos_policy_flag OOS_POLICY_FLAG;
+struct oos_policy_flag
+{
+  int prop;
+  int flag;
+};
+
+static const OOS_POLICY_FLAG oos_Policy_flags[] = {
+  {P_OOS_PREFER_INLINE, SM_ATTFLAG_OOS_PREFER_INLINE},
+  {P_OOS_FORCE_OUTLINE, SM_ATTFLAG_OOS_FORCE_OUTLINE},
+  {P_OOS_FORCE_INLINE, SM_ATTFLAG_OOS_FORCE_INLINE}
+};
+
+#define OOS_POLICY_FLAG_COUNT (sizeof (oos_Policy_flags) / sizeof (oos_Policy_flags[0]))
 
 /* sm_partition_alter_info :
  * helper object for altering partitioning
@@ -281,6 +298,8 @@ static int build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate,
 				  PT_NODE * attr_old_name, PT_NODE * constraints,
 				  SM_ATTR_PROP_CHG * attr_chg_properties);
 
+static void build_attr_flag_change_property (int *prop, bool was_set, bool is_unspecified, bool is_requested);
+
 static int build_att_type_change_map (TP_DOMAIN * curr_domain, TP_DOMAIN * req_domain,
 				      SM_ATTR_PROP_CHG * attr_chg_properties);
 static int build_att_coll_change_map (TP_DOMAIN * curr_domain, TP_DOMAIN * req_domain,
@@ -303,6 +322,7 @@ static int check_default_on_update_clause (PARSER_CONTEXT * parser, PT_NODE * at
 
 static int get_att_default_from_def (PARSER_CONTEXT * parser, PT_NODE * attribute, DB_VALUE ** default_value,
 				     const char *classname);
+static int do_check_kept_default_expr (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute);
 
 static int do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * alter, MOP class_mop);
 
@@ -315,7 +335,8 @@ static bool is_attribute_primary_key (const char *class_name, const char *attr_n
 
 static const char *get_hard_default_for_type (PT_TYPE_ENUM type);
 
-static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id);
+static int do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only);
+static int do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id);
 
 static int do_drop_att_constraints (MOP class_mop, SM_CONSTRAINT_INFO * constr_info_list);
 
@@ -2377,8 +2398,12 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
     }
   set_savepoint = true;
 
+  /* the password is optional, but enable_account_policy refuses a user without one */
+  node = statement->info.create_user.password;
+  password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
+
   exists = 0;
-  user = db_add_user (user_name, &exists);
+  user = db_add_user_with_password (user_name, password, &exists);
   if (user == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -2392,19 +2417,7 @@ do_create_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       goto end;
     }
 
-  /* Now treats optional password, login capability, group, member and comment of the created user */
-
-  /* password */
-  node = statement->info.create_user.password;
-  password = (node && IS_STRING (node)) ? GET_STRING (node) : NULL;
-  if (password != NULL)
-    {
-      error = au_set_password_encrypt (user, password);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
-    }
+  /* Now treats optional login capability, group, member and comment of the created user */
 
   /* login capability */
   login_capability = statement->info.create_user.login_capability;
@@ -5153,6 +5166,8 @@ do_create_partition (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITION_ALTE
 		  goto end_create;
 		}
 
+	      /* the template holds a copy of the partition info of the class (classobj_make_template ()) */
+	      classobj_free_partition_info (newpci->temp->partition);
 	      newpci->temp->partition =
 		pt_node_to_partition_info (parser, parts, NULL, class_name, newpci->pname, NULL);
 	      if (newpci->temp->partition == NULL)
@@ -8207,6 +8222,69 @@ get_attr_name (PT_NODE * attribute)
 	  ? attribute->info.attr_def.attr_name->alias_print : attribute->info.attr_def.attr_name->info.name.original);
 }
 
+static bool
+do_is_normal_attribute_of_class (DB_CTMPL * ctemplate, SM_NAME_SPACE name_space)
+{
+  assert (ctemplate != NULL);
+
+  return name_space == ID_ATTRIBUTE && smt_get_class_type (ctemplate) == SM_CLASS_CT;
+}
+
+static bool
+do_is_oos_storage_eligible_attribute (DB_CTMPL * ctemplate, SM_NAME_SPACE name_space, const TP_DOMAIN * domain)
+{
+  assert (domain != NULL);
+
+  return do_is_normal_attribute_of_class (ctemplate, name_space) && pr_is_variable_type (TP_DOMAIN_TYPE (domain));
+}
+
+static int
+do_resolve_oos_storage_flag (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attribute,
+			     SM_NAME_SPACE name_space, const TP_DOMAIN * domain, int *oos_flag)
+{
+  const PT_ATTR_STORAGE_SETTING setting = attribute->info.attr_def.attr_storage;
+  bool is_variable;
+  bool is_allowed_on_fixed_type;
+
+  *oos_flag = 0;
+  if (setting == PT_ATTR_STORAGE_UNSET)
+    {
+      return NO_ERROR;
+    }
+
+  is_variable = do_is_oos_storage_eligible_attribute (ctemplate, name_space, domain);
+  is_allowed_on_fixed_type = (setting == PT_ATTR_STORAGE_DEFAULT || setting == PT_ATTR_STORAGE_FORCE_INLINE);
+  if (!do_is_normal_attribute_of_class (ctemplate, name_space) || (!is_variable && !is_allowed_on_fixed_type))
+    {
+      PT_ERRORmf (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC,
+		  MSGCAT_SEMANTIC_STORAGE_REQUIRES_VARIABLE_NORMAL_ATT, get_attr_name (attribute));
+      return ER_PT_SEMANTIC;
+    }
+
+  if (is_variable)
+    {
+      switch (setting)
+	{
+	case PT_ATTR_STORAGE_PREFER_INLINE:
+	  *oos_flag = SM_ATTFLAG_OOS_PREFER_INLINE;
+	  break;
+
+	case PT_ATTR_STORAGE_FORCE_OUTLINE:
+	  *oos_flag = SM_ATTFLAG_OOS_FORCE_OUTLINE;
+	  break;
+
+	case PT_ATTR_STORAGE_FORCE_INLINE:
+	  *oos_flag = SM_ATTFLAG_OOS_FORCE_INLINE;
+	  break;
+
+	default:
+	  break;
+	}
+    }
+
+  return NO_ERROR;
+}
+
 /*
  * do_add_attribute() - Adds an attribute to a class object
  *   return: Error code
@@ -8232,6 +8310,7 @@ do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attri
   MOP auto_increment_obj = NULL;
   SM_ATTRIBUTE *att = NULL;
   SM_NAME_SPACE name_space = ID_NULL;
+  int oos_flag = 0;
   bool add_first = false;
   const char *add_after_attr = NULL;
   PT_NODE *cnstr, *pk_attr, *comment;
@@ -8378,6 +8457,29 @@ do_add_attribute (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * attri
 	}
     }
 
+  if (error == NO_ERROR && attribute->info.attr_def.attr_storage != PT_ATTR_STORAGE_UNSET)
+    {
+      /* Validated after the pre-existing checks so that errors such as a duplicate attribute name keep their
+       * original precedence.  attr_db_domain may have been freed by domain caching inside
+       * smt_add_attribute_w_dflt_w_order, so consult the domain owned by the template attribute. */
+
+      /* skip finding attribute if att is already available */
+      if (att == NULL)
+	{
+	  error = smt_find_attribute (ctemplate, attr_name, meta ? 1 : 0, &att);
+	}
+
+      if (error == NO_ERROR)
+	{
+	  error = do_resolve_oos_storage_flag (parser, ctemplate, attribute, name_space, att->domain, &oos_flag);
+	}
+
+      if (error == NO_ERROR)
+	{
+	  att->flags |= oos_flag;
+	}
+    }
+
   comment = attribute->info.attr_def.comment;
   if (error == NO_ERROR && comment != NULL)
     {
@@ -8492,8 +8594,7 @@ do_add_attribute_from_select_column (PARSER_CONTEXT * parser, DB_CTMPL * ctempla
 	}
     }
 
-  return error;
-
+  /* smt_add_attribute_w_dflt () keeps a clone of default_value */
 error_exit:
   db_value_clear (&default_value);
   return error;
@@ -9837,6 +9938,7 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_NODE *tbl_opt_encrypt, *encrypt_node;
   const char *comment_str = NULL;
   MOP super_class = NULL;
+  MOP replaced_view = NULL;
   int tde_algo_opt = -1;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
@@ -10017,32 +10119,32 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
       do_rollback_on_error = true;
 
-      if (node->info.create_entity.or_replace && db_find_class (class_name))
+      if (node->info.create_entity.or_replace)
 	{
-	  /* drop existing view */
-	  if (do_is_partitioned_subclass (NULL, class_name, NULL))
+	  replaced_view = db_find_class (class_name);
+	}
+
+      if (replaced_view != NULL)
+	{
+	  if (db_is_vclass (replaced_view) <= 0)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INVALID_PARTITION_REQUEST, 0);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_NOT_A_VIRTUAL_CLASS, 1, class_name);
 	      error = er_errid ();
 	      goto error_exit;
 	    }
 
-	  error = drop_class_name (class_name, false);
-	  if (error != NO_ERROR)
+	  /* Define the existing view again in place instead of dropping it and creating it again. The view keeps its
+	   * OID, and so the privileges granted on it, which refer to the OID. */
+	  ctemplate = dbt_edit_class (replaced_view);
+	  if (ctemplate != NULL)
 	    {
-	      goto error_exit;
-	    }
-
-	  /* Quick fix: create a savepoint to mark deleted transient state. */
-	  /* NOTE: Without this savepoint, creating view will completely replace deleted classname. */
-	  error = tran_system_savepoint (UNIQUE_SAVEPOINT_REPLACE_VIEW);
-	  if (error != NO_ERROR)
-	    {
-	      goto error_exit;
+	      smt_reset_vclass_definition (ctemplate);
 	    }
 	}
-
-      ctemplate = dbt_create_vclass (class_name);
+      else
+	{
+	  ctemplate = dbt_create_vclass (class_name);
+	}
       break;
 
     default:
@@ -10106,6 +10208,32 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   switch (node->info.create_entity.entity_type)
     {
     case PT_VCLASS:
+      if (replaced_view != NULL)
+	{
+	  /* the check option and the comment of the replaced view are not kept */
+	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_WITHCHECKOPTION, 0);
+	  if (error == NO_ERROR)
+	    {
+	      error = sm_set_class_flag (class_obj, SM_CLASSFLAG_LOCALCHECKOPTION, 0);
+	    }
+	  if (error == NO_ERROR && node->info.create_entity.vclass_comment == NULL)
+	    {
+	      error = sm_set_class_comment (class_obj, NULL);
+	    }
+	  if (error == NO_ERROR)
+	    {
+	      /* A view has no instances, so the old representations that the new definition appended are not needed.
+	       * Remove them, as the builder of the system vclasses does, so that they do not pile up in the class
+	       * record each time the view is replaced. */
+	      error = sm_destroy_representations (class_obj);
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      goto error_exit;
+	    }
+	  do_flush_class_mop = true;
+	}
+
       if (node->info.create_entity.with_check_option == PT_CASCADED)
 	{
 	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_WITHCHECKOPTION, 1);
@@ -10113,6 +10241,10 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
       else if (node->info.create_entity.with_check_option == PT_LOCAL)
 	{
 	  error = sm_set_class_flag (class_obj, SM_CLASSFLAG_LOCALCHECKOPTION, 1);
+	}
+      if (error != NO_ERROR)
+	{
+	  goto error_exit;
 	}
 
       comment_node = node->info.create_entity.vclass_comment;
@@ -10881,9 +11013,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
       goto exit;
     }
 
-  is_srv_update_needed = (((change_mode == SM_ATTR_CHG_WITH_ROW_UPDATE || change_mode == SM_ATTR_CHG_BEST_EFFORT)
-			   && attr_chg_prop.name_space == ID_ATTRIBUTE)
-			  || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_NUMERIC_PREC_INCR)) ? true : false;
+  /* ATT_CHG_TYPE_NUMERIC_PREC_INCR changes only the schema, the rows keep their digits and scale */
+  is_srv_update_needed = ((change_mode == SM_ATTR_CHG_WITH_ROW_UPDATE || change_mode == SM_ATTR_CHG_BEST_EFFORT)
+			  && attr_chg_prop.name_space == ID_ATTRIBUTE) ? true : false;
   if (is_srv_update_needed)
     {
       COPY_OID (&class_oid, &(ctemplate->op->oid_info.oid));
@@ -10907,6 +11039,20 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
     }
   /* set NULL, avoid 'abort_class' in case of error */
   ctemplate = NULL;
+
+  /* ALTER does not move stored values, so a value already in OOS stays there after its column gains FORCE_INLINE.
+   * Reject the ALTER if any existing row would no longer fit in a page under FORCE_INLINE; otherwise every later
+   * UPDATE of that row, and loading its unloaded data, would fail. A row update already rewrites rows under the
+   * new policy. */
+  if (!is_srv_update_needed && attr_chg_prop.name_space == ID_ATTRIBUTE
+      && is_att_prop_set (attr_chg_prop.p[P_OOS_FORCE_INLINE], ATT_CHG_PROPERTY_GAINED))
+    {
+      error = do_check_rows_fit_in_hierarchy (parser, class_mop, attr_chg_prop.att_id);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+    }
 
   if (attr_chg_prop.constr_info != NULL)
     {
@@ -10981,7 +11127,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	}
     }
 
-  if (is_srv_update_needed || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_PREC_INCR))
+  /* the indexes of a NUMERIC changed by its schema only are made again for the new key domain */
+  if (is_srv_update_needed || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_PREC_INCR)
+      || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_NUMERIC_PREC_INCR))
     {
       error = do_drop_att_constraints (class_mop, attr_chg_prop.constr_info);
       if (error != NO_ERROR)
@@ -11002,7 +11150,7 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 
 	      for (i = 0; i < user_count; i++)
 		{
-		  error = do_run_upgrade_instances_domain (parser, &(usr_oid_array[i]), att_id);
+		  error = do_run_upgrade_instances_domain (parser, &(usr_oid_array[i]), att_id, false);
 		  if (error != NO_ERROR)
 		    {
 		      goto exit;
@@ -11011,7 +11159,7 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	    }
 	  else
 	    {
-	      error = do_run_upgrade_instances_domain (parser, &class_oid, att_id);
+	      error = do_run_upgrade_instances_domain (parser, &class_oid, att_id, false);
 	      if (error != NO_ERROR)
 		{
 		  goto exit;
@@ -11745,6 +11893,41 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
   /* default_value is either NULL or pointing to address of stack_value */
   assert (default_value == NULL || default_value == &stack_value);
   new_default = default_value;
+
+  /* without a DEFAULT / ON UPDATE clause the old expression is kept: it must fit the new type as in CREATE */
+  if (attr_chg_prop->name_space == ID_ATTRIBUTE && attr_chg_prop->new_name_space == ID_ATTRIBUTE
+      && !is_att_prop_set (attr_chg_prop->p[P_TYPE], ATT_CHG_PROPERTY_UNCHANGED)
+      && (attribute->info.attr_def.data_default == NULL || attribute->info.attr_def.on_update == DB_DEFAULT_NONE))
+    {
+      SM_ATTRIBUTE *old_att = NULL;
+
+      error = smt_find_attribute (ctemplate, attr_name, 0, &old_att);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+      /* an AUTO_INCREMENT drops the DEFAULT instead of keeping it */
+      if (attribute->info.attr_def.data_default == NULL
+	  && !is_att_prop_set (attr_chg_prop->p[P_DEFAULT_VALUE], ATT_CHG_PROPERTY_LOST))
+	{
+	  error = do_check_kept_default_expr (parser, old_att, attribute);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+	}
+      if (attribute->info.attr_def.on_update == DB_DEFAULT_NONE)
+	{
+	  attribute->info.attr_def.on_update = old_att->on_update_default_expr;
+	  error = check_default_on_update_clause (parser, attribute);
+	  attribute->info.attr_def.on_update = DB_DEFAULT_NONE;
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+	}
+    }
+
   pt_get_default_expression_from_data_default_node (parser, attribute->info.attr_def.data_default, &new_default_expr);
 
   attr_db_domain = pt_node_to_db_domain (parser, attribute, ctemplate->name);
@@ -11874,6 +12057,21 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
       found_att->flags &= ~(SM_ATTFLAG_INVISIBLE_COLUMN);
     }
 
+  for (size_t policy = 0; policy < OOS_POLICY_FLAG_COUNT; policy++)
+    {
+      const int prop = attr_chg_prop->p[oos_Policy_flags[policy].prop];
+      const int flag = oos_Policy_flags[policy].flag;
+
+      if (is_att_prop_set (prop, ATT_CHG_PROPERTY_GAINED))
+	{
+	  found_att->flags = (found_att->flags & ~SM_ATTFLAG_OOS_STORAGE_MASK) | flag;
+	}
+      else if (is_att_prop_set (prop, ATT_CHG_PROPERTY_LOST))
+	{
+	  found_att->flags &= ~flag;
+	}
+    }
+
   /* delete or (re-)create auto_increment attribute's serial object */
   if (is_att_prop_set (attr_chg_prop->p[P_AUTO_INCR], ATT_CHG_PROPERTY_DIFF)
       || is_att_prop_set (attr_chg_prop->p[P_AUTO_INCR], ATT_CHG_PROPERTY_LOST))
@@ -11923,6 +12121,8 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
 
       AU_SAVE_AND_DISABLE (save);
 
+      /* before the delete takes the row's X lock, as in do_drop_serial () */
+      (void) serial_decache (&serial_obj_id);
       error = obj_delete (found_att->auto_increment);
 
       AU_RESTORE (save);
@@ -12057,6 +12257,40 @@ do_change_att_schema_only (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NOD
 exit:
   db_value_clear (&stack_value);
   return error;
+}
+
+/*
+ * build_attr_flag_change_property() - Builds the change property of an attribute flag (INVISIBLE, STORAGE option)
+ *   return: none
+ *   prop(out): change property to build
+ *   was_set(in): the flag is set on the existing attribute
+ *   is_unspecified(in): the new attribute definition does not mention the flag's clause
+ *   is_requested(in): the new attribute definition sets the flag
+ *
+ */
+static void
+build_attr_flag_change_property (int *prop, bool was_set, bool is_unspecified, bool is_requested)
+{
+  *prop = 0;
+  if (was_set)
+    {
+      *prop |= ATT_CHG_PROPERTY_PRESENT_OLD;
+    }
+  if (is_unspecified)
+    {
+      *prop |= ATT_CHG_PROPERTY_UNCHANGED;
+    }
+  else if (is_requested)
+    {
+      /* PRESENT_NEW without PRESENT_OLD becomes GAINED in the consolidate loop of build_attr_change_map */
+      *prop |= ATT_CHG_PROPERTY_PRESENT_NEW;
+    }
+  else if (*prop & ATT_CHG_PROPERTY_PRESENT_OLD)
+    {
+      /* the flag was set and the new definition clears it: the attribute lost it */
+      *prop |= ATT_CHG_PROPERTY_LOST;
+      *prop &= ~ATT_CHG_PROPERTY_PRESENT_OLD;
+    }
 }
 
 /*
@@ -12247,33 +12481,11 @@ build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * 
   /* constraint CHECK : not supported, just mark as checked */
   attr_chg_properties->p[P_CONSTR_CHECK] = 0;
 
-  /* INVISIBLE COLUMN */
-  attr_chg_properties->p[P_INVISIBLE] = 0;
-  if (att->flags & SM_ATTFLAG_INVISIBLE_COLUMN)
-    {
-      attr_chg_properties->p[P_INVISIBLE] |= ATT_CHG_PROPERTY_PRESENT_OLD;
-    }
-  if (attr_def->info.attr_def.attr_invisible == PT_ATTR_INVISIBLE_UNSET)
-    {
-      attr_chg_properties->p[P_INVISIBLE] |= ATT_CHG_PROPERTY_UNCHANGED;
-    }
-  else if (attr_def->info.attr_def.attr_invisible == PT_ATTR_INVISIBLE)
-    {
-      /* PRESENT_NEW without PRESENT_OLD will be converted to GAINED by the consolidate properties loop below */
-      attr_chg_properties->p[P_INVISIBLE] |= ATT_CHG_PROPERTY_PRESENT_NEW;
-    }
-  else if (attr_chg_properties->p[P_INVISIBLE] & ATT_CHG_PROPERTY_PRESENT_OLD)
-    {
-      /*
-       * attr_invisible == PT_ATTR_VISIBLE  -> NOW VISIBLE
-       * P_INVISIBLE & PRESENT_OLD          -> WAS INVISIBLE
-       *
-       * it changed from invisible to visible.
-       * This means the attribute has lost its invisible state
-       */
-      attr_chg_properties->p[P_INVISIBLE] |= ATT_CHG_PROPERTY_LOST;
-      attr_chg_properties->p[P_INVISIBLE] &= ~ATT_CHG_PROPERTY_PRESENT_OLD;
-    }
+  /* INVISIBLE COLUMN: lost when the new definition says VISIBLE */
+  build_attr_flag_change_property (&attr_chg_properties->p[P_INVISIBLE],
+				   (att->flags & SM_ATTFLAG_INVISIBLE_COLUMN) != 0,
+				   attr_def->info.attr_def.attr_invisible == PT_ATTR_INVISIBLE_UNSET,
+				   attr_def->info.attr_def.attr_invisible == PT_ATTR_INVISIBLE);
 
   /* check for existing constraints: FK referenced, unique, non-unique idx */
   if (ctemplate->current != NULL)
@@ -12529,6 +12741,29 @@ build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * 
       assert (er_errid () != NO_ERROR);
       return (er_errid ());
     }
+
+  {
+    int oos_flag = 0;
+    const bool keeps_current_policy = attr_def->info.attr_def.attr_storage == PT_ATTR_STORAGE_UNSET
+      && do_is_oos_storage_eligible_attribute (ctemplate, attr_chg_properties->new_name_space, attr_db_domain);
+
+    error = do_resolve_oos_storage_flag (parser, ctemplate, attr_def, attr_chg_properties->new_name_space,
+					 attr_db_domain, &oos_flag);
+    if (error != NO_ERROR)
+      {
+	tp_domain_free (attr_db_domain);
+	return error;
+      }
+
+    for (size_t policy = 0; policy < OOS_POLICY_FLAG_COUNT; policy++)
+      {
+	const int flag = oos_Policy_flags[policy].flag;
+
+	build_attr_flag_change_property (&attr_chg_properties->p[oos_Policy_flags[policy].prop],
+					 (att->flags & flag) != 0, keeps_current_policy, oos_flag == flag);
+      }
+  }
+
   attr_chg_properties->p[P_TYPE] = 0;
   attr_chg_properties->p[P_TYPE] |= ATT_CHG_PROPERTY_PRESENT_NEW;
   attr_chg_properties->p[P_TYPE] |= ATT_CHG_PROPERTY_PRESENT_OLD;
@@ -12628,7 +12863,11 @@ build_attr_change_map (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, PT_NODE * 
       else if (TP_DOMAIN_TYPE (attr_db_domain) == TP_DOMAIN_TYPE (att->domain)
 	       && TP_DOMAIN_TYPE (attr_db_domain) == DB_TYPE_NUMERIC)
 	{
-	  if (attr_db_domain->scale == att->domain->scale && attr_db_domain->precision > att->domain->precision)
+	  /* a stored value carries its digits and scale, so a fixed NUMERIC read as a float one, or with more
+	   * precision and the same scale, needs no change to its rows */
+	  if ((attr_db_domain->precision == DB_DEFAULT_NUMERIC_PRECISION
+	       && att->domain->precision != DB_DEFAULT_NUMERIC_PRECISION)
+	      || (attr_db_domain->scale == att->domain->scale && attr_db_domain->precision > att->domain->precision))
 	    {
 	      attr_chg_properties->p[P_TYPE] |= ATT_CHG_TYPE_NUMERIC_PREC_INCR;
 	    }
@@ -14340,6 +14579,61 @@ exit_on_coerce_error:
 
 
 /*
+ * do_check_kept_default_expr () - check the default expression an attribute keeps through MODIFY / CHANGE
+ *	without a DEFAULT clause against its new type, the way CREATE checks a DEFAULT it is given
+ *   return: error code
+ *   parser(in): parser context
+ *   att(in): the attribute as it is before the change
+ *   attribute(in): its PT_ATTR_DEF, of the new type and without a DEFAULT clause
+ */
+static int
+do_check_kept_default_expr (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * attribute)
+{
+  PT_NODE *expr, *data_default;
+  DB_VALUE value;
+  DB_VALUE *value_p = &value;
+  int error;
+
+  assert (attribute->info.attr_def.data_default == NULL);
+
+  if (att->default_value.default_expr.default_expr_type == DB_DEFAULT_NONE)
+    {
+      return NO_ERROR;
+    }
+
+  expr = pt_make_default_value_tree_from_default_expr (parser, &att->default_value.default_expr);
+  if (expr == NULL)
+    {
+      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+
+  /* the rebuilt tree has no source position: report its errors at the column */
+  expr->buffer_pos = attribute->buffer_pos;
+  expr->line_number = attribute->line_number;
+  expr->column_number = attribute->column_number;
+
+  data_default = pt_make_data_default_expr_node (parser, expr);
+  if (data_default == NULL)
+    {
+      parser_free_tree (parser, expr);
+      PT_ERRORm (parser, attribute, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      return er_errid ();
+    }
+
+  /* the check only: the attribute keeps its stored default expression */
+  db_make_null (&value);
+  attribute->info.attr_def.data_default = data_default;
+  error = get_att_default_from_def (parser, attribute, &value_p, NULL);
+  attribute->info.attr_def.data_default = NULL;
+  pr_clear_value (&value);
+
+  return error;
+}
+
+/*
  * get_hard_default_for_type() - Get a hard-coded default value for the given
  *				 type, or NULL if there is no such value.
  *
@@ -14847,15 +15141,53 @@ end:
 }
 
 /*
+ * do_check_rows_fit_in_hierarchy() - check that every row of a class and of every class under it still fits
+ *				      under the latest schema, without rewriting any row
+ *   return: Error code
+ *   parser(in): Parser context
+ *   class_mop(in): the class
+ *   att_id(in): attribute id of the changed attribute
+ *
+ *  Note: The users of a class are its partitions or subclasses. Each keeps its own rows and inherits the changed
+ *	  attribute.
+ */
+static int
+do_check_rows_fit_in_hierarchy (PARSER_CONTEXT * parser, MOP class_mop, int att_id)
+{
+  SM_CLASS *smclass = NULL;
+  DB_OBJLIST *user;
+  int error = NO_ERROR;
+  int au_save;
+
+  AU_SAVE_AND_DISABLE (au_save);
+  error = au_fetch_class_by_classmop (class_mop, &smclass, AU_FETCH_READ, AU_SELECT);
+  AU_RESTORE (au_save);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = do_run_upgrade_instances_domain (parser, ws_oid (class_mop), att_id, true);
+
+  for (user = smclass->users; user != NULL && error == NO_ERROR; user = user->next)
+    {
+      error = do_check_rows_fit_in_hierarchy (parser, user->op, att_id);
+    }
+
+  return error;
+}
+
+/*
  * do_run_upgrade_instances_domain() - proxy function for server function
  *				       'xlocator_upgrade_instances_domain'
  *
  *  parser(in):
  *  p_class_oid(in): class OID
  *  att_id(in): constraint list
+ *  check_only(in): check that every instance fits the new schema, without rewriting it
  */
 static int
-do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id)
+do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int att_id, bool check_only)
 {
   int error = NO_ERROR;
 
@@ -14863,7 +15195,7 @@ do_run_upgrade_instances_domain (PARSER_CONTEXT * parser, OID * p_class_oid, int
   assert (p_class_oid != NULL);
   assert (att_id >= 0);
 
-  error = locator_upgrade_instances_domain (p_class_oid, att_id);
+  error = locator_upgrade_instances_domain (p_class_oid, att_id, check_only);
 
   return error;
 

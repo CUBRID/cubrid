@@ -24,9 +24,21 @@
 #ifndef _SCHEMA_SYSTEM_CATALOG_HPP_
 #define _SCHEMA_SYSTEM_CATALOG_HPP_
 
+#include <string>
 #include <string_view>
+#include <vector>
+
+struct sm_vclass_name_conflict
+{
+  std::string kind;
+  std::string owner;
+  std::string name;
+};
 
 int catcls_install (void);
+int sm_check_vclass_names (const char *query, const char *name_prefix,
+			   std::vector<sm_vclass_name_conflict> &conflicts);
+int catcls_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts);
 int catcls_rebuild_vclasses (void);
 
 bool sm_check_system_class_by_name (const std::string_view class_name);
@@ -42,6 +54,7 @@ int catcls_add_collations (struct db_object *class_mop);
 
 #if defined (SA_MODE)
 int sm_mark_system_classes (void);
+int sm_drop_stale_system_vclasses (void);
 #endif
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_HPP_ */

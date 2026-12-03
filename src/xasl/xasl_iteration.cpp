@@ -85,6 +85,30 @@ extern "C" {
     _er_log_debug (ARG_FILE_LINE, "%s", result.c_str());
   }
 
+  /* like the scan's own figures: the longest clone's time, the clones' page counts added */
+  static void merge_oos_reads (OOS_READ_STATS &dst, const OOS_READ_STATS &src)
+  {
+    if (timercmp (&src.elapsed, &dst.elapsed, >))
+      {
+	dst.elapsed = src.elapsed;
+      }
+    dst.fetches += src.fetches;
+    dst.ioreads += src.ioreads;
+  }
+
+  /* the heap step of a bitmap heap scan a clone ran, into the main thread's scan */
+  static void xasl_merge_bitmap_heap_stats (SCAN_STATS *dst, const SCAN_STATS *src)
+  {
+    dst->bitmap_heap |= src->bitmap_heap;
+    if (timercmp (&src->bitmap_heap_time, &dst->bitmap_heap_time, >))
+      {
+	dst->bitmap_heap_time = src->bitmap_heap_time;
+      }
+    dst->bitmap_heap_fetches += src->bitmap_heap_fetches;
+    dst->bitmap_heap_ioreads += src->bitmap_heap_ioreads;
+    dst->bitmap_heap_pages += src->bitmap_heap_pages;
+  }
+
   /* the statistics of one partition of a clone's scan into the main thread's (xasl_merge_stats ()) */
   static void xasl_merge_partition_stats (SCAN_STATS *dst, const SCAN_STATS *src)
   {
@@ -94,9 +118,11 @@ extern "C" {
       }
     dst->num_fetches += src->num_fetches;
     dst->num_ioreads += src->num_ioreads;
+    merge_oos_reads (dst->oos_reads, src->oos_reads);
     dst->read_rows += src->read_rows;
     dst->qualified_rows += src->qualified_rows;
     dst->read_keys += src->read_keys;
+    dst->read_ahead_pages += src->read_ahead_pages;
     dst->qualified_keys += src->qualified_keys;
     dst->key_qualified_rows += src->key_qualified_rows;
     dst->data_qualified_rows += src->data_qualified_rows;
@@ -104,6 +130,7 @@ extern "C" {
       {
 	dst->elapsed_lookup = src->elapsed_lookup;
       }
+    xasl_merge_bitmap_heap_stats (dst, src);
     dst->covered_index = dst->covered_index ? true : src->covered_index;
     dst->multi_range_opt = dst->multi_range_opt ? true : src->multi_range_opt;
     dst->index_skip_scan = dst->index_skip_scan ? true : src->index_skip_scan;
@@ -155,6 +182,7 @@ extern "C" {
 	    }
 	  dst_node->spec_list->s_id.scan_stats.num_fetches += src_node->spec_list->s_id.scan_stats.num_fetches;
 	  dst_node->spec_list->s_id.scan_stats.num_ioreads += src_node->spec_list->s_id.scan_stats.num_ioreads;
+	  merge_oos_reads (dst_node->spec_list->s_id.scan_stats.oos_reads, src_node->spec_list->s_id.scan_stats.oos_reads);
 	  dst_node->spec_list->s_id.scan_stats.read_rows += src_node->spec_list->s_id.scan_stats.read_rows;
 	  dst_node->spec_list->s_id.scan_stats.qualified_rows += src_node->spec_list->s_id.scan_stats.qualified_rows;
 	  dst_node->spec_list->s_id.type = dst_node->spec_list->s_id.type == 0 ? src_node->spec_list->s_id.type :
@@ -168,6 +196,8 @@ extern "C" {
 	  dst_node->spec_list->s_id.scan_stats.qualified_keys += src_node->spec_list->s_id.scan_stats.qualified_keys;
 	  dst_node->spec_list->s_id.scan_stats.key_qualified_rows += src_node->spec_list->s_id.scan_stats.key_qualified_rows;
 	  dst_node->spec_list->s_id.scan_stats.data_qualified_rows += src_node->spec_list->s_id.scan_stats.data_qualified_rows;
+	  dst_node->spec_list->s_id.scan_stats.read_ahead_pages += src_node->spec_list->s_id.scan_stats.read_ahead_pages;
+	  xasl_merge_bitmap_heap_stats (&dst_node->spec_list->s_id.scan_stats, &src_node->spec_list->s_id.scan_stats);
 	  dst_node->spec_list->s_id.scan_stats.index_skip_scan = dst_node->spec_list->s_id.scan_stats.index_skip_scan ? true :
 	      src_node->spec_list->s_id.scan_stats.index_skip_scan;
 	  dst_node->spec_list->s_id.scan_stats.loose_index_scan = dst_node->spec_list->s_id.scan_stats.loose_index_scan ? true :

@@ -466,6 +466,15 @@ assign_null_value (MOP op, SM_ATTRIBUTE * att, char *mem)
 
   if (mem == NULL)
     {
+      /* a set of a class or shared attribute is connected to the class, which keeps the clear below from freeing it */
+      if (TP_IS_SET_TYPE (DB_VALUE_TYPE (&att->default_value.value)))
+	{
+	  SETREF *current_set = db_get_set (&att->default_value.value);
+	  if (current_set != NULL)
+	    {
+	      set_disconnect (current_set);
+	    }
+	}
       pr_clear_value (&att->default_value.value);
     }
   else
@@ -502,8 +511,11 @@ assign_null_value (MOP op, SM_ATTRIBUTE * att, char *mem)
  * Note:
  *    This is used to assign a set value to an attribute.  Sets have extra
  *    overhead in assignment to maintain the ownership information in the
- *    set descriptor.  Unlike strings, sets are not freed when they are
- *    replaced in an assignment.  They will be subject to gargabe collection.
+ *    set descriptor.  Unlike strings, the set an instance attribute replaces
+ *    is not freed in the assignment; it will be subject to garbage collection.
+ *    For a class or shared attribute, the reference of the class to the
+ *    replaced set is released, so the set is freed when nothing else refers
+ *    to it.
  *
  *    Make sure the set is checked for compliance with the attribute domain
  *    if the set currently has no domain specification.
@@ -581,8 +593,7 @@ assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref)
       else
 	{
 	  /*
-	   * remove ownership information in the current set,
-	   * need to be able to free this !!!
+	   * remove ownership information in the current set
 	   */
 	  current_set = db_get_set (&att->default_value.value);
 	  if (current_set != NULL)
@@ -617,9 +628,16 @@ assign_set_value (MOP op, SM_ATTRIBUTE * att, char *mem, SETREF * setref)
 		  db_make_null (&att->default_value.value);
 		}
 
-	      if (new_set != NULL)
+	      /* a copy made by set_change_owner () already has the reference of the class */
+	      if (new_set != NULL && new_set == setref)
 		{
 		  new_set->ref_count++;
+		}
+
+	      /* release the reference of the class to the replaced set */
+	      if (current_set != NULL)
+		{
+		  set_free (current_set);
 		}
 	    }
 	}
@@ -2098,6 +2116,7 @@ obj_delete (MOP op)
   int pin = 0;
   int pin2 = 0;
   bool unpin_on_error = false;
+  bool was_dirty;
   TR_STATE *trstate = NULL;
 
   /* op must be an object */
@@ -2127,6 +2146,7 @@ obj_delete (MOP op)
       goto error_exit;
     }
 
+  was_dirty = WS_ISDIRTY (op);
   error = au_fetch_instance (op, &obj, AU_FETCH_UPDATE, LC_FETCH_MVCC_VERSION, AU_DELETE);
   if (error != NO_ERROR)
     {
@@ -2154,6 +2174,12 @@ obj_delete (MOP op)
 	  goto error_exit;
 	}
       au_fetch_class (base_op, &base_class, AU_FETCH_READ, AU_DELETE);
+    }
+
+  /* the fetch for update marks the row dirty before it is deleted: a flush in a BEFORE trigger would write it again */
+  if (!was_dirty && base_op == op && !op->is_vid)
+    {
+      ws_clean (op);
     }
 
   /* We need to keep it pinned for the duration of trigger processing. */
@@ -3692,7 +3718,7 @@ obj_make_key_value (DB_VALUE * key, const DB_VALUE * values[], int size)
 
 /*
  * obj_find_multi_attr_internal - Work function of obj_find_multi_attr (),
- *                                obj_find_multi_attr_committed () and
+ *                                obj_find_multi_attr_catalog () and
  *                                obj_find_multi_attr_for_update ()
  *   return :  object with the key value
  *   op(in): class pointer
@@ -3704,7 +3730,7 @@ obj_make_key_value (DB_VALUE * key, const DB_VALUE * values[], int size)
  *   lookup(in): OBJ_FIND_LOCKED_READ  -- S-lock the found object (btree_find_unique () is
  *                                        S_SELECT_WITH_LOCK) and fetch its dirty version;
  *                                        an AU_FETCH_UPDATE fetch then upgrades that S to X
- *               OBJ_FIND_COMMITTED_READ -- read the latest committed version without a lock
+ *               OBJ_FIND_CATALOG_READ  -- read without a lock, under a catalog read snapshot
  *                                        (fetchmode must be AU_FETCH_READ)
  *               OBJ_FIND_FOR_UPDATE    -- X-lock the found object already at the index lookup
  *                                        (S_UPDATE), so a writer never holds an intermediate S
@@ -3714,7 +3740,7 @@ obj_make_key_value (DB_VALUE * key, const DB_VALUE * values[], int size)
 typedef enum
 {
   OBJ_FIND_LOCKED_READ,
-  OBJ_FIND_COMMITTED_READ,
+  OBJ_FIND_CATALOG_READ,
   OBJ_FIND_FOR_UPDATE
 } OBJ_FIND_LOOKUP;
 
@@ -3735,7 +3761,7 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
   BTREE_SEARCH result;
   OID oid;
 
-  assert (lookup != OBJ_FIND_COMMITTED_READ || fetchmode == AU_FETCH_READ);
+  assert (lookup != OBJ_FIND_CATALOG_READ || fetchmode == AU_FETCH_READ);
   assert (lookup != OBJ_FIND_FOR_UPDATE || fetchmode == AU_FETCH_UPDATE);
 
   if (op == NULL || attr_names == NULL || values == NULL || size < 1)
@@ -3750,6 +3776,7 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
     {
       goto end_find;
     }
+  assert (lookup != OBJ_FIND_CATALOG_READ || strcmp (sm_ch_name ((MOBJ) class_), CT_HISTOGRAM_NAME) == 0);
   if (!TM_TRAN_ASYNC_WS () && sm_flush_objects (op) != NO_ERROR)
     {
       goto end_find;
@@ -3833,7 +3860,7 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
     {
       /* btree_find_unique () is fixed to S_SELECT_WITH_LOCK; go through btree_find_multi_uniques () to choose the
        * lookup's own lock: S_SELECT answers without a lock for the classes that allow it (see xbtree_find_unique ()),
-       * and the found object is then fetched as its latest committed version, unlocked; S_UPDATE X-locks the found
+       * and the found object is then fetched unlocked, under a catalog read snapshot; S_UPDATE X-locks the found
        * object right at the lookup, so the write fetch below finds the X already held and no S is ever taken.
        * NOTE: no partition pruning here (DB_NOT_PARTITIONED_CLASS), unlike btree_find_unique () -- these two
        * lookups are meant for catalog-like, non-partitioned classes such as _db_histogram; on a partitioned
@@ -3843,7 +3870,7 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
 
       result =
 	btree_find_multi_uniques (ws_oid (op), DB_NOT_PARTITIONED_CLASS, &unique_btid, &unique_key, 1,
-				  (lookup == OBJ_FIND_COMMITTED_READ) ? S_SELECT : S_UPDATE, &found_oids, &found_count);
+				  (lookup == OBJ_FIND_CATALOG_READ) ? S_SELECT : S_UPDATE, &found_oids, &found_count);
       if (result == BTREE_KEY_FOUND)
 	{
 	  assert (found_oids != NULL && found_count == 1);
@@ -3863,7 +3890,7 @@ obj_find_multi_attr_internal (MOP op, int size, const char *attr_names[], const 
     {
       obj = ws_mop (&oid, NULL);
       if (au_fetch_instance_force (obj, NULL, fetchmode,
-				   (lookup == OBJ_FIND_COMMITTED_READ) ? LC_FETCH_COMMITTED_VERSION :
+				   (lookup == OBJ_FIND_CATALOG_READ) ? LC_FETCH_CATALOG_VERSION :
 				   LC_FETCH_DIRTY_VERSION) != NO_ERROR)
 	{
 	  obj = NULL;
@@ -3906,29 +3933,30 @@ obj_find_multi_attr (MOP op, int size, const char *attr_names[], const DB_VALUE 
 }
 
 /*
- * obj_find_multi_attr_committed - Locate the instance whose key has a
- *                                 particular unique value and read its latest
- *                                 committed version without locking it
+ * obj_find_multi_attr_catalog - Locate the instance whose key has a
+ *                               particular unique value and read it without
+ *                               locking it
  *   return :  object with the key value
  *   op(in): class pointer
  *   size(in): size of value array
  *   attr_names(in): array of attribute names
  *   values(in): array of value to look for
  *
- * Note: obj_find_multi_attr () S-locks the object it finds and fetches its
- *       dirty version, so a concurrent writer holding the row X-locked blocks
- *       the caller until it commits. This variant instead returns the last
- *       committed state of the row -- lookup and fetch take no lock and do not
- *       build the transaction's MVCC snapshot (LC_FETCH_COMMITTED_VERSION). It
- *       is for catalog data whose last committed value is good enough for the
- *       reader, e.g. the optimizer's histogram read (CBRD-27369); the returned
- *       object must not be used as the base of an update. The server honors the
- *       unlocked lookup only for the classes listed in xbtree_find_unique ().
+ * Note: obj_find_multi_attr () S-locks the object it finds, so a writer holding
+ *       the row X-locked blocks the caller until it commits. This variant takes
+ *       no lock. The lookup and the fetch are two server requests, and each
+ *       reads under its own catalog read snapshot: the rows committed when it
+ *       runs plus this transaction's own changes, with the transaction
+ *       snapshot left alone. A copy this transaction locked or changed is read
+ *       from the workspace instead. It is for the optimizer's histograms; the
+ *       returned object must not be used as the base of an update. Only
+ *       _db_histogram is read this way: it is the one class
+ *       btree_find_unique_internal () looks up under a catalog read snapshot.
  */
 MOP
-obj_find_multi_attr_committed (MOP op, int size, const char *attr_names[], const DB_VALUE * values[])
+obj_find_multi_attr_catalog (MOP op, int size, const char *attr_names[], const DB_VALUE * values[])
 {
-  return obj_find_multi_attr_internal (op, size, attr_names, values, AU_FETCH_READ, OBJ_FIND_COMMITTED_READ);
+  return obj_find_multi_attr_internal (op, size, attr_names, values, AU_FETCH_READ, OBJ_FIND_CATALOG_READ);
 }
 
 /*
@@ -3990,6 +4018,11 @@ obj_find_multi_desc (MOP op, int size, const SM_DESCRIPTOR * desc[], const DB_VA
   if (obj_make_key_value (&key, values, size) == NULL)
     {
       return NULL;
+    }
+  if (size == 1 && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (&key)))
+    {
+      /* key is a structure copy of the caller's value, so let it get a compressed buffer of its own */
+      db_set_compressed_string (&key, NULL, DB_NOT_YET_COMPRESSED, false);
     }
 
   if (au_fetch_class (op, &class_, AU_FETCH_READ, AU_SELECT) != NO_ERROR)
@@ -4062,6 +4095,10 @@ end_find:
   if (size > 1)			/* must clear a multi-column index key */
     {
       pr_clear_value (&key);
+    }
+  else
+    {
+      pr_clear_compressed_string (&key);
     }
 
   return obj;
