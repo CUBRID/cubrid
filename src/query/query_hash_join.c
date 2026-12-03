@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -348,6 +349,7 @@ struct hjoin_ht
   UINT64 lane_mask;
   UINT64 low_mask;
   size_t n_entries;
+  size_t n_nonempty_buckets;
   size_t resident_bytes;
 
   HJOIN_ARENA_CHUNK *tuple_chunks;	/* Phase 2 copied [HJOIN_REC_HDR | MinimalTuple] chunks */
@@ -565,6 +567,7 @@ struct hjoin_build_state
   UINT64 null_key_rows;
   UINT64 spilled_rows;
   UINT32 spilled_parts;
+  double est_fanout;		/* Linear Counting estimate of average rows per distinct build key (>= 1.0) */
 
   char *tpl_buf;
   size_t tpl_cap;
@@ -1001,7 +1004,7 @@ hjoin_ht_destroy (HJOIN_HT * ht)
 
 static inline int
 hjoin_ht_insert_rec_arena (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, HJOIN_ARENA_CHUNK ** coll_head,
-			   size_t * coll_next_cap, size_t * bytes_acc)
+			   size_t * coll_next_cap, size_t * bytes_acc, size_t * nonempty_cnt)
 {
   assert (((uintptr_t) rec & (uintptr_t) 1) == 0);
   size_t b = hjoin_ht_bucket_idx (ht, h64);
@@ -1010,6 +1013,7 @@ hjoin_ht_insert_rec_arena (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, HJOIN
   if (cur == 0)
     {
       ht->buckets[b] = (uintptr_t) rec;
+      (*nonempty_cnt)++;
       return NO_ERROR;
     }
   if ((cur & (uintptr_t) 1) == 0)
@@ -1058,6 +1062,7 @@ hjoin_ht_rehash (HJOIN_HT * ht)
   size_t new_coll_bytes = 0;
   UINT64 new_low_mask = ((UINT64) 1 << new_bits) - 1;
 
+  size_t new_nonempty = 0;
   for (size_t i = 0; i < ht->n_buckets; i++)
     {
       HJOIN_HT_ITER it;
@@ -1070,6 +1075,7 @@ hjoin_ht_rehash (HJOIN_HT * ht)
 	  if (cur == 0)
 	    {
 	      new_buckets[b] = (uintptr_t) rec;
+	      new_nonempty++;
 	    }
 	  else if ((cur & (uintptr_t) 1) == 0)
 	    {
@@ -1124,6 +1130,7 @@ hjoin_ht_rehash (HJOIN_HT * ht)
   ht->coll_chunks = new_coll;
   ht->next_coll_chunk_cap = new_coll_cap;
   ht->n_buckets = new_nb;
+  ht->n_nonempty_buckets = new_nonempty;
   ht->bucket_bits = new_bits;
   ht->low_bits = new_bits;
   ht->low_mask = new_low_mask;
@@ -1143,7 +1150,8 @@ hjoin_ht_insert_rec (HJOIN_HT * ht, HJOIN_REC_HDR * rec, UINT64 h64, bool allow_
 	}
     }
 
-  int err = hjoin_ht_insert_rec_arena (ht, rec, h64, &ht->coll_chunks, &ht->next_coll_chunk_cap, &ht->resident_bytes);
+  int err = hjoin_ht_insert_rec_arena (ht, rec, h64, &ht->coll_chunks, &ht->next_coll_chunk_cap, &ht->resident_bytes,
+				       &ht->n_nonempty_buckets);
   if (err == NO_ERROR)
     {
       ht->n_entries++;
@@ -2241,6 +2249,100 @@ hjoin_chain_has_hash_probe (const XASL_NODE * root_xasl)
 	}
     }
   return false;
+}
+
+static void
+hjoin_build_update_est_fanout (HJOIN_BUILD_STATE * bs)
+{
+  bs->est_fanout = 1.0;
+  if (bs->join_type == JOIN_SEMI || bs->join_type == JOIN_ANTI)
+    {
+      return;
+    }
+  const HJOIN_HT *ht = bs->ht0;
+  if (ht == NULL || ht->n_entries < 2 || ht->n_buckets == 0 || ht->n_nonempty_buckets == 0)
+    {
+      return;
+    }
+
+  /* Linear Counting (Whang et al., ACM TODS 1990) estimates distinct hashed keys D = -B * ln(1 - U / B)
+   * from bucket occupancy U / B, separating unique 1:1 keys (mult ~ 1.0) from 1:N / M:N join expansion. */
+  double n = (double) ht->n_entries;
+  double b = (double) ht->n_buckets;
+  double u = (double) ht->n_nonempty_buckets;
+  double est_distinct = (u < b) ? (-b * std::log (1.0 - (u / b))) : b;
+  if (est_distinct < 1.0)
+    {
+      est_distinct = 1.0;
+    }
+  else if (est_distinct > n)
+    {
+      est_distinct = n;
+    }
+
+  double mult = n / est_distinct;
+  if (mult < 1.5)
+    {
+      bs->est_fanout = 1.0;
+    }
+  else if (mult > 4096.0)
+    {
+      bs->est_fanout = 4096.0;
+    }
+  else
+    {
+      bs->est_fanout = mult;
+    }
+}
+
+UINT64
+hjoin_chain_effective_probe_pages (const XASL_NODE * root_xasl, UINT64 driving_pages)
+{
+  if (root_xasl == NULL || driving_pages == 0 || root_xasl->parallelism == 0 || root_xasl->parallelism == 1)
+    {
+      return driving_pages;
+    }
+
+  double fanout = 1.0;
+  bool has_probe = false;
+  for (const XASL_NODE * sx = root_xasl->scan_ptr; sx != NULL; sx = sx->scan_ptr)
+    {
+      if (sx->spec_list != NULL && sx->spec_list->type == TARGET_HASH_PROBE)
+	{
+	  if (ACCESS_SPEC_IS_FLAGED (sx->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+	    {
+	      return driving_pages;
+	    }
+	  has_probe = true;
+	  const HASH_PROBE_SPEC_TYPE *hsp = &ACCESS_SPEC_HASH_PROBE_SPEC (sx->spec_list);
+	  if (hsp->build_xasl != NULL && hsp->build_xasl->type == HASHBUILD_PROC
+	      && hsp->build_xasl->proc.hashbuild.build_state != NULL)
+	    {
+	      double f = hsp->build_xasl->proc.hashbuild.build_state->est_fanout;
+	      if (f > 1.0)
+		{
+		  fanout *= f;
+		  if (fanout > 4096.0)
+		    {
+		      fanout = 4096.0;
+		    }
+		}
+	    }
+	}
+    }
+
+  if (!has_probe || fanout <= 1.0)
+    {
+      return driving_pages;
+    }
+
+  double scaled = (double) driving_pages * fanout;
+  if (scaled > (double) (1ULL << 40))
+    {
+      scaled = (double) (1ULL << 40);
+    }
+  UINT64 eff = (UINT64) scaled;
+  return (eff > driving_pages) ? eff : driving_pages;
 }
 
 static HJOIN_RUNTIME_FILTER *
@@ -3350,7 +3452,8 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
     }
 
   bs->query_id = query_id;
-  bs->mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+  bs->mem_limit =
+    (node->mem_limit > 0) ? node->mem_limit : (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
   int est_pages = 0;
   UINT64 est_build_keys = 0;
   if (build_xasl->spec_list != NULL && build_xasl->spec_list->next == NULL && build_xasl->scan_ptr == NULL)
@@ -3410,6 +3513,7 @@ hjoin_build_start (THREAD_ENTRY * thread_p, XASL_NODE * build_xasl, QUERY_ID que
   bs->null_key_rows = 0;
   bs->spilled_rows = 0;
   bs->spilled_parts = 0;
+  bs->est_fanout = 1.0;
   bs->tpl_buf = NULL;
   bs->tpl_cap = 0;
   bs->key_conv_buf = NULL;
@@ -3623,6 +3727,7 @@ struct hjoin_ht0_build_lane_out
   HJOIN_ARENA_CHUNK *coll_chunks;
   size_t coll_bytes;
   size_t entries;
+  size_t nonempty;
   int err;
 };
 
@@ -3648,6 +3753,7 @@ hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
   size_t local_coll_cap = HJOIN_SMALL_CHUNK_BYTES;
   size_t local_coll_bytes = 0;
   size_t local_entries = 0;
+  size_t local_nonempty = 0;
   int err = NO_ERROR;
 
   if (ctx->from_retain)
@@ -3662,7 +3768,9 @@ hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
 	      UINT32 tsz = hjoin_rec_tuple_size (rec);
 	      off += hjoin_rec_total_bytes (tsz);
 	      UINT64 h64 = hjoin_mix64 (rec->hash32);
-	      err = hjoin_ht_insert_rec_arena (ht, rec, h64, &local_coll, &local_coll_cap, &local_coll_bytes);
+	      err =
+		hjoin_ht_insert_rec_arena (ht, rec, h64, &local_coll, &local_coll_cap, &local_coll_bytes,
+					   &local_nonempty);
 	      if (err != NO_ERROR)
 		{
 		  break;
@@ -3699,7 +3807,9 @@ hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
 		      UINT32 tsz = hjoin_rec_tuple_size (rec);
 		      off += (UINT32) hjoin_rec_total_bytes (tsz);
 		      UINT64 h64 = hjoin_mix64 (rec->hash32);
-		      err = hjoin_ht_insert_rec_arena (ht, rec, h64, &local_coll, &local_coll_cap, &local_coll_bytes);
+		      err =
+			hjoin_ht_insert_rec_arena (ht, rec, h64, &local_coll, &local_coll_cap, &local_coll_bytes,
+						   &local_nonempty);
 		      if (err != NO_ERROR)
 			{
 			  break;
@@ -3714,6 +3824,7 @@ hjoin_ht0_build_run_lane (hjoin_ht0_build_ctx * ctx, int lane_id)
   out->coll_chunks = local_coll;
   out->coll_bytes = local_coll_bytes;
   out->entries = local_entries;
+  out->nonempty = local_nonempty;
   out->err = err;
 }
 
@@ -3826,6 +3937,7 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
 	}
       ht->resident_bytes += outs[l].coll_bytes;
       ht->n_entries += outs[l].entries;
+      ht->n_nonempty_buckets += outs[l].nonempty;
       if (err == NO_ERROR && outs[l].err != NO_ERROR)
 	{
 	  err = outs[l].err;
@@ -3875,6 +3987,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 
   if (total_rows == 0)
     {
+      hjoin_build_update_est_fanout (bs);
       bs->spilled = false;
       bs->part0_evicted = false;
       bs->ht0_built = true;
@@ -3975,6 +4088,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
 	    }
 	}
 
+      hjoin_build_update_est_fanout (bs);
       bs->spilled = false;
       bs->part0_evicted = false;
       bs->ht0_built = true;
@@ -4195,6 +4309,7 @@ hjoin_build_finalize_ht0 (THREAD_ENTRY * thread_p, HJOIN_BUILD_STATE * bs, void 
       free_and_init (bs->is_resident);
     }
 
+  hjoin_build_update_est_fanout (bs);
   bs->ht0_built = true;
   return NO_ERROR;
 }
@@ -9589,6 +9704,7 @@ struct hjoin_px_exchange
 {
   XASL_NODE *root_xasl;
   XASL_NODE *dist_xasl;
+  XASL_NODE *last_probe_xasl;
   int dist_stage_idx;
   QUERY_ID query_id;
   bool is_buildvalue;
@@ -9602,6 +9718,10 @@ struct hjoin_px_exchange
 
   UINT64 threshold_bytes;
   UINT64 serial_bytes;
+  UINT64 serial_rows;
+  UINT64 serial_out_rows;
+  double chain_fanout;
+  UINT32 max_buf_rows;
   UINT64 queued_rows;
 
   HJOIN_UPSTREAM_TUPLE upstream;
@@ -9624,9 +9744,11 @@ struct hjoin_px_exchange
   UINT64 *px_stats;
 
   hjoin_px_exchange ()
-    : root_xasl (nullptr), dist_xasl (nullptr), dist_stage_idx (0), query_id (NULL_QUERY_ID), is_buildvalue (false),
+    : root_xasl (nullptr), dist_xasl (nullptr), last_probe_xasl (nullptr), dist_stage_idx (0),
+      query_id (NULL_QUERY_ID), is_buildvalue (false),
       promoted (false), promo_failed (false), finished (false), bv_borrowed (false), uses_xasl_clone (false),
-      num_workers (0), pool_cnt (0), threshold_bytes (0), serial_bytes (0), queued_rows (0),
+      num_workers (0), pool_cnt (0), threshold_bytes (0), serial_bytes (0), serial_rows (0), serial_out_rows (0),
+      chain_fanout (1.0), max_buf_rows (0), queued_rows (0),
       query_entry (nullptr), snapshot_xasl_state (nullptr),
       worker_manager (nullptr), work_q (nullptr), free_q (nullptr), list_rh (nullptr), bv_rh (nullptr),
       pool (nullptr), cur_buf (nullptr), px_stats (nullptr)
@@ -10108,13 +10230,37 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
 {
   UINT64 actual_pages = (exch->serial_bytes + (UINT64) IO_PAGESIZE - 1) / (UINT64) IO_PAGESIZE;
   int hint_deg = exch->root_xasl->parallelism;
+  double obs_fanout = (exch->serial_rows > 0 && exch->serial_out_rows > exch->serial_rows)
+    ? ((double) exch->serial_out_rows / (double) exch->serial_rows) : 1.0;
+  double eff_fanout = MAX (obs_fanout, exch->chain_fanout);
+  UINT64 work_pages = actual_pages;
+  if (eff_fanout > 1.0)
+    {
+      UINT64 thresh_pages = (UINT64) MAX (prm_get_integer_value (PRM_ID_PARALLEL_HASH_JOIN_PAGE_THRESHOLD), 2);
+      double scaled = (double) MAX (actual_pages, thresh_pages) * eff_fanout;
+      if (scaled > (double) (1ULL << 40))
+	{
+	  scaled = (double) (1ULL << 40);
+	}
+      work_pages = MAX (work_pages, (UINT64) scaled);
+    }
 
-  int deg = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN, actual_pages,
+  int deg = (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN, work_pages,
 							   hint_deg);
   if (deg < 2)
     {
       exch->promo_failed = true;
       return NO_ERROR;
+    }
+
+  if (eff_fanout >= 4.0)
+    {
+      UINT32 cap_rows = (UINT32) MAX (8.0, 2048.0 / eff_fanout);
+      exch->max_buf_rows = MIN (cap_rows, 256U);
+    }
+  else
+    {
+      exch->max_buf_rows = 0;
     }
 
   /* In auto mode, inherit the highest build-stage worker degree used anywhere in the hash-join chain
@@ -10403,7 +10549,9 @@ hjoin_px_exchange_enqueue_row (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch
       return NO_ERROR;
     }
 
-  if (exch->cur_buf != nullptr && exch->cur_buf->used + rec_bytes > HJOIN_EXCH_BUF_BYTES)
+  if (exch->cur_buf != nullptr
+      && (exch->cur_buf->used + rec_bytes > HJOIN_EXCH_BUF_BYTES
+	  || (exch->max_buf_rows > 0 && exch->cur_buf->row_cnt >= exch->max_buf_rows)))
     {
       HJOIN_EXCH_BUF *full = exch->cur_buf;
       exch->cur_buf = nullptr;
@@ -10479,8 +10627,10 @@ hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
       return NO_ERROR;
     }
 
-  /* Locate first TARGET_HASH_PROBE stage (dist_stage_idx >= 1) and verify NO_PARALLEL_HASH_JOIN is not set. */
+  /* Locate first and last TARGET_HASH_PROBE stages and verify NO_PARALLEL_HASH_JOIN is not set. */
   XASL_NODE *dist_xasl = nullptr;
+  XASL_NODE *last_probe_xasl = nullptr;
+  double chain_fanout = 1.0;
   int dist_idx = 0;
   int idx = 1;
   for (XASL_NODE * sx = root_xasl->scan_ptr; sx != nullptr; sx = sx->scan_ptr, idx++)
@@ -10495,6 +10645,21 @@ hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
 	    {
 	      dist_xasl = sx;
 	      dist_idx = idx;
+	    }
+	  last_probe_xasl = sx;
+	  const HASH_PROBE_SPEC_TYPE *hsp = &ACCESS_SPEC_HASH_PROBE_SPEC (sx->spec_list);
+	  if (hsp->build_xasl != nullptr && hsp->build_xasl->type == HASHBUILD_PROC
+	      && hsp->build_xasl->proc.hashbuild.build_state != nullptr)
+	    {
+	      double f = hsp->build_xasl->proc.hashbuild.build_state->est_fanout;
+	      if (f > 1.0)
+		{
+		  chain_fanout *= f;
+		  if (chain_fanout > 4096.0)
+		    {
+		      chain_fanout = 4096.0;
+		    }
+		}
 	    }
 	}
     }
@@ -10524,6 +10689,8 @@ hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, X
 
   exch->root_xasl = root_xasl;
   exch->dist_xasl = dist_xasl;
+  exch->last_probe_xasl = last_probe_xasl;
+  exch->chain_fanout = chain_fanout;
   exch->dist_stage_idx = dist_idx;
   exch->query_id = xasl_state->query_id;
   exch->is_buildvalue = (root_xasl->type == BUILDVALUE_PROC);
@@ -10565,8 +10732,22 @@ qexec_execute_hash_probe_exchange (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XA
 	  return qexec_execute_hash_probe (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
 	}
 
+      exch->serial_rows++;
       exch->serial_bytes += hjoin_upstream_row_bytes (&exch->upstream);
-      if (exch->serial_bytes < exch->threshold_bytes)
+      bool fanout_trigger = false;
+      if (exch->last_probe_xasl != nullptr && exch->last_probe_xasl->spec_list != nullptr)
+	{
+	  const HJOIN_PROBE_STATE *last_ps = ACCESS_SPEC_HASH_PROBE_SPEC (exch->last_probe_xasl->spec_list).probe_state;
+	  if (last_ps != nullptr)
+	    {
+	      exch->serial_out_rows = last_ps->matched_rows;
+	      if (exch->serial_out_rows >= 8192ULL && exch->serial_out_rows >= exch->serial_rows * 2ULL)
+		{
+		  fanout_trigger = true;
+		}
+	    }
+	}
+      if (exch->serial_bytes < exch->threshold_bytes && !fanout_trigger)
 	{
 	  return qexec_execute_hash_probe (thread_p, xasl, xasl_state, ignore, next_scan_fnc_void);
 	}

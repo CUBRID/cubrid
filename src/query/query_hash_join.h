@@ -266,6 +266,7 @@ extern SCAN_CODE hjoin_probe_next_row (THREAD_ENTRY * thread_p, XASL_NODE * xasl
 				       QFILE_TUPLE_RECORD * ignore, void *next_scan_fnc_void);
 extern bool hjoin_probe_passes_batch (const XASL_NODE * probe_xasl);
 extern bool hjoin_probe_follows_plain_scans (const XASL_NODE * probe_xasl);
+extern UINT64 hjoin_chain_effective_probe_pages (const XASL_NODE * root_xasl, UINT64 driving_pages);
 
 /* Adaptive serial-to-parallel probe exchange queue (CBRD-28345) */
 extern int hjoin_px_exchange_maybe_setup (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl,

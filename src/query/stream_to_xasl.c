@@ -3980,6 +3980,7 @@ static char *
 stx_build_hashbuild_proc (THREAD_ENTRY * thread_p, char *ptr, HASHBUILD_PROC_NODE * node_p)
 {
   int tmp = 0;
+  INT64 mem_limit = 0;
 
   (void) thread_p;
   memset (node_p, 0, sizeof (HASHBUILD_PROC_NODE));
@@ -3992,6 +3993,8 @@ stx_build_hashbuild_proc (THREAD_ENTRY * thread_p, char *ptr, HASHBUILD_PROC_NOD
   node_p->has_during_join_pred = (tmp != 0);
   ptr = or_unpack_int (ptr, &tmp);
   node_p->swapped = (tmp != 0);
+  ptr = or_unpack_int64 (ptr, &mem_limit);
+  node_p->mem_limit = (mem_limit > 0) ? (UINT64) mem_limit : 0ULL;
 
   return ptr;
 }

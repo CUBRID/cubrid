@@ -3427,7 +3427,7 @@ qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, XASL_NODE * xasl, b
 	      XASL_SET_FLAG (aptr, decache_clone_flag);
 	      pg_cnt += qexec_clear_xasl_for_parallel_aptr (thread_p, aptr, is_final);
 	    }
-	  if (aptr->px_executor == NULL)
+	  else if (aptr->px_executor == NULL || aptr->type == HASHBUILD_PROC)
 	    {
 	      XASL_SET_FLAG (aptr, decache_clone_flag);
 	      pg_cnt += qexec_clear_xasl_for_parallel_aptr (thread_p, aptr, is_final);
@@ -17363,6 +17363,14 @@ qexec_batch_eligible (const XASL_NODE * xasl)
 	  return false;
 	}
     }
+  else if (xasl->type == HASHBUILD_PROC)
+    {
+      if (xasl->scan_op_type != S_SELECT || QEXEC_IS_MULTI_TABLE_UPDATE_DELETE (xasl)
+	  || xasl->selected_upd_list != NULL)
+	{
+	  return false;
+	}
+    }
   else
     {
       return false;
@@ -18398,7 +18406,7 @@ qexec_batch_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
       agg_state.agg_list = xasl->proc.buildvalue.agg_list;
       expr_chunk_node_init (&tail_node, "aggregate", qdata_agg_chunk_consume, &agg_state, NULL);
     }
-  else if (xasl->proc.buildlist.groupby_list != NULL)
+  else if (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.groupby_list != NULL)
     {
       gby = qexec_batch_gby_create (thread_p, xasl, &xasl_state->vd, &project_state, qexec_batch_gby_list_serial, NULL,
 				    xasl);
@@ -18730,9 +18738,9 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	      agg_list = xasl->proc.buildvalue.agg_list;
 	      (void) qdata_agg_operand_prog_ensure (thread_p, agg_list, &xasl_state->vd);
 	    }
-	  else if (xasl->proc.buildlist.groupby_list == NULL)
+	  else if (xasl->type == HASHBUILD_PROC || xasl->proc.buildlist.groupby_list == NULL)
 	    {
-	      /* a projection: its output list, the program settled as the first row would settle it */
+	      /* a projection (or hash build input): its output list, the program settled as the first row would settle it */
 	      proj = xasl->outptr_list;
 	      (void) qdata_valptr_prog_settle (thread_p, xasl->outptr_list, &xasl_state->vd);
 	    }

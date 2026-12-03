@@ -9795,6 +9795,8 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   in.pred_expr = hsidp->scan_pred.pred_expr;
   in.vd = vd;
   in.is_peeking = true;		/* the batch holds the page: its records are peeked whatever the scan's own mode */
+  in.scan_val_list = scan_id->val_list;
+  in.xasl = xasl;
   in.rtf_list = (xasl != NULL && xasl->rtf_list != NULL && xasl->rtf_list->count > 0) ? xasl->rtf_list : NULL;
   if (in.rtf_list != NULL)
     {
@@ -10715,6 +10717,10 @@ scan_batch_rewind (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   if (hsidp->batch != NULL)
     {
       hsidp->batch->n_sel = 0;
+    }
+  if (hsidp->batch_plan != NULL)
+    {
+      expr_batch_plan_reset_consts (hsidp->batch_plan);
     }
 }
 

@@ -409,6 +409,7 @@ struct hashbuild_proc_node
   JOIN_TYPE join_type;		/* JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI */
   bool has_during_join_pred;	/* true if probe stage has during_join_pred */
   bool swapped;			/* true if plan_generation swapped outer and inner */
+  UINT64 mem_limit;		/* max_hash_list_scan_size captured at plan/XASL generation */
 #if defined (SERVER_MODE) || defined (SA_MODE)
   struct hjoin_build_state *build_state;	/* runtime HT[0] + spill lists + Blocked Bloom RTF (owned) */
   struct hjoin_key_domain *key_domains;	/* [key_cnt] borrowed from probe_spec (not owned) */

@@ -358,6 +358,7 @@ struct eb_leaf_src
   DB_VALUE *const *cell;	/* ... a program cell (read after the filter's prologues ran) */
   int step;			/* CBRD-28249: 0, or the cell is the slot of the filter's step step - 1, which the row loop
 				 * computes once per execution and eb_load_leaf_constants () computes first */
+  bool is_outer_const;		/* true when value points into an outer val_list slot (correlated/join outer) */
 };
 
 typedef struct eb_agg EB_AGG;
@@ -1261,6 +1262,42 @@ eb_rel_op_column_left (const EXPR_RAW_LEAF_INFO * info)
     }
 }
 
+/* true when val points to a slot populated per row of this scan (its own val_list, fetched attribute slots, or
+ * per-row XASL counters): such a TYPE_CONSTANT cannot be loaded once per scan pass as an outer constant. */
+static bool
+eb_val_is_local_slot (const EB_BUILD * b, const DB_VALUE * val)
+{
+  if (val == NULL)
+    {
+      return true;
+    }
+  for (int i = 0; i < b->n_slots; i++)
+    {
+      if (b->slots[i].slot == val)
+	{
+	  return true;
+	}
+    }
+  if (b->in->scan_val_list != NULL)
+    {
+      for (QPROC_DB_VALUE_LIST vp = b->in->scan_val_list->valp; vp != NULL; vp = vp->next)
+	{
+	  if (vp->val == val)
+	    {
+	      return true;
+	    }
+	}
+    }
+  const XASL_NODE *xasl = b->in->xasl;
+  if (xasl != NULL
+      && (val == xasl->instnum_val || val == xasl->ordbynum_val || val == xasl->level_val || val == xasl->isleaf_val
+	  || val == xasl->iscycle_val))
+    {
+      return true;
+    }
+  return false;
+}
+
 /* A raw leaf for one filter term: *out the leaf's index, or -1 when the term is not one the batch runs as a leaf
  * (the compiled filter runs it per row).  NO_ERROR, or an allocation error. */
 static int
@@ -1271,6 +1308,10 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   int etype, vec, vec2 = -1, cap;
 
   *out = -1;
+  if (info->k_is_outer_const && eb_val_is_local_slot (b, info->k_value))
+    {
+      return NO_ERROR;
+    }
   if (info->k_set != NULL)
     {
       return eb_add_in_leaf (b, info, out);
@@ -1293,7 +1334,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
       return NO_ERROR;
     }
   if (!eb_etype_of (info->fast_type, &etype) || info->col_regu->value.attr_descr.cache_attrinfo == NULL
-      || (etype == EB_NUM && info->k_value != NULL && !DB_IS_NULL (info->k_value)
+      || (etype == EB_NUM && !info->k_is_outer_const && info->k_value != NULL && !DB_IS_NULL (info->k_value)
 	  && !expr_numeric_cmp_const_ok (info->k_value)))
     {
       return NO_ERROR;
@@ -1343,6 +1384,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
   plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -1475,7 +1517,7 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
    * path does; no ESCAPE clause reaches here (expr_pred_term_string_info ()), so a backslash is a literal.  A NULL
    * host variable compares as UNKNOWN for every row, whatever the collation (k_null).  A value a program cell holds
    * is not known yet: eb_load_leaf_constants () checks it */
-  if (k != NULL && !DB_IS_NULL (k)
+  if (!info->k_is_outer_const && k != NULL && !DB_IS_NULL (k)
       && (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation))
     {
       return NO_ERROR;
@@ -1500,6 +1542,7 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
   plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -1610,6 +1653,7 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
   plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].is_outer_const = false;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -2168,6 +2212,7 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
   plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].is_outer_const = false;
   *out = plan->n_leaves++;
   return NO_ERROR;
 }
@@ -4405,8 +4450,13 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    }
 	  continue;
 	}
-      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583) */
-      assert (DB_VALUE_DOMAIN_TYPE (k) == leaf->k_type);
+      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583); an outer column slot
+       * whose runtime value differs falls back cleanly to the row path */
+      if (DB_VALUE_DOMAIN_TYPE (k) != leaf->k_type)
+	{
+	  assert (plan->lsrc[i].is_outer_const);
+	  return eb_fallback (plan, "a filter constant of another type");
+	}
       /* the types eb_add_raw_leaf () admits a scalar leaf for; eb_etype_of () is wider (the aggregates) */
       switch (leaf->k_type)
 	{
@@ -7181,6 +7231,16 @@ expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan)
   for (i = 0; i < plan->n_cols; i++)
     {
       plan->cols[i].decoded = 0;
+    }
+}
+
+void
+expr_batch_plan_reset_consts (EXPR_BATCH_PLAN * plan)
+{
+  if (plan != NULL)
+    {
+      plan->consts_loaded = false;
+      plan->consts_why = NULL;
     }
 }
 

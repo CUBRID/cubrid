@@ -3937,6 +3937,7 @@ xts_process_hashbuild_proc (char *ptr, const HASHBUILD_PROC_NODE * node_p)
   ptr = or_pack_int (ptr, (int) node_p->join_type);
   ptr = or_pack_int (ptr, node_p->has_during_join_pred ? 1 : 0);
   ptr = or_pack_int (ptr, node_p->swapped ? 1 : 0);
+  ptr = or_pack_int64 (ptr, (INT64) node_p->mem_limit);
   return ptr;
 }
 
@@ -7041,7 +7042,7 @@ static int
 xts_sizeof_hashbuild_proc (const HASHBUILD_PROC_NODE * node_p)
 {
   (void) node_p;
-  return 4 * OR_INT_SIZE;
+  return 4 * OR_INT_SIZE + OR_BIGINT_ALIGNED_SIZE;
 }
 
 static int

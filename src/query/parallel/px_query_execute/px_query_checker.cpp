@@ -484,9 +484,13 @@ namespace parallel_query_execute
 	    m_is_parallel_executable = false;
 	  }
 	break;
+      case TARGET_HASH_PROBE:
+      {
+	check_regu_var_list (access_spec_type->s.hash_probe_node.probe_key_list);
+      }
+      break;
       case TARGET_CLASS_ATTR:
       case TARGET_DBLINK:
-      case TARGET_HASH_PROBE:
       case TARGET_REGUVAL_LIST:
       case TARGET_SET:
       case TARGET_SHOWSTMT:

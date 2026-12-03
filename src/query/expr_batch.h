@@ -66,6 +66,8 @@ struct heap_page_row;
 struct heap_rec_layout;
 struct access_spec_node;
 struct val_descr;
+struct val_list_node;
+struct xasl_node;
 struct hjoin_rtf_list;
 struct valptr_list_node;
 namespace cubxasl
@@ -135,6 +137,8 @@ struct expr_batch_inputs
   /* Multi-stage Blocked Bloom runtime filters pushed onto this driving scan (query_hash_join.h), or NULL.
    * Eligible entries are marked in_batch=true and evaluated as the AND chain's trailing terms. */
   struct hjoin_rtf_list *rtf_list;
+  const struct val_list_node *scan_val_list;	/* this scan's own val_list (guards outer TYPE_CONSTANT leaves) */
+  const struct xasl_node *xasl;	/* enclosing block (guards per-row counter slots on outer TYPE_CONSTANT leaves) */
 };
 
 typedef struct expr_batch_plan EXPR_BATCH_PLAN;
@@ -274,6 +278,7 @@ extern void expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char
  * caller builds anew then. */
 extern void expr_batch_reset (EXPR_BATCH * batch);
 extern void expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan);
+extern void expr_batch_plan_reset_consts (EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_list);
 extern void expr_batch_plan_rtf_off_mask (EXPR_BATCH_PLAN * plan, unsigned int disabled_mask);
 

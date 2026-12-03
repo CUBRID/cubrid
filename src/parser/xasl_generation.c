@@ -19896,6 +19896,7 @@ pt_skeleton_hashbuild_proc (PARSER_CONTEXT * parser, PT_NODE * out_list, int key
   xasl->proc.hashbuild.join_type = join_type;
   xasl->proc.hashbuild.has_during_join_pred = has_during_join_pred;
   xasl->proc.hashbuild.swapped = swapped;
+  xasl->proc.hashbuild.mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
 
   return xasl;
 }

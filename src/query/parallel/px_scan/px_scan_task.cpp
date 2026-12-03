@@ -339,7 +339,7 @@ namespace parallel_scan
 	      {
 		/* the filter first, as the first row compiles it: the programs settled below share its values */
 		scan_batch_settle_filter (&thread_ref, m_scan_id);
-		if (m_xasl->proc.buildlist.groupby_list == NULL)
+		if (m_xasl->type == HASHBUILD_PROC || m_xasl->proc.buildlist.groupby_list == NULL)
 		  {
 		    /* the output list's program settled as the first row's write () would settle it: the plan
 		     * computes the list's columns as vectors */

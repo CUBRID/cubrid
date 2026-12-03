@@ -26,6 +26,7 @@
 #include "object_primitive.h"
 #include "perf_monitor.h"
 #include "query_evaluator.h"
+#include "query_hash_join.h"
 #include "error_context.hpp"
 #include "query_executor.h"
 #include "query_aggregate.hpp"		/* qdata_link_shared_accumulators */
@@ -443,8 +444,17 @@ extern "C"
       }
     else
       {
+	UINT64 eff_pages = (UINT64) num_data_pages;
+	if (num_data_pages >= 8)
+	  {
+	    eff_pages = hjoin_chain_effective_probe_pages (xasl, (UINT64) num_data_pages);
+	  }
 	num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN,
-			       num_data_pages, spec->num_parallel_threads /* hint */);
+			       eff_pages, spec->num_parallel_threads /* hint */);
+	if (num_parallel_threads > num_data_pages)
+	  {
+	    num_parallel_threads = num_data_pages;
+	  }
       }
     if (num_parallel_threads < 2)
       {
@@ -926,8 +936,13 @@ extern "C"
       }
     else
       {
+	UINT64 eff_pages = (UINT64) list_id->page_cnt;
+	if (list_id->page_cnt >= 128)
+	  {
+	    eff_pages = hjoin_chain_effective_probe_pages (xasl, (UINT64) list_id->page_cnt);
+	  }
 	num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN,
-			       list_id->page_cnt, spec->num_parallel_threads /* hint */);
+			       eff_pages, spec->num_parallel_threads /* hint */);
       }
     if (num_parallel_threads < 2)
       {
@@ -1790,7 +1805,8 @@ namespace parallel_scan
 	}
       else
 	{
-	  init_err = m_input_handler->init_on_main (m_thread_p, m_hfid, m_parallelism, m_page_list);
+	  const bool use_page_granules = (hjoin_chain_effective_probe_pages (m_xasl, 100) > 100);
+	  init_err = m_input_handler->init_on_main (m_thread_p, m_hfid, m_parallelism, m_page_list, use_page_granules);
 	}
       if (init_err != NO_ERROR)
 	{
