@@ -19695,14 +19695,6 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
       return true;
     }
 
-  if (PT_IS_VALUE_QUERY (active))
-    {
-      /* pt_apply_union_select_list_collation () puts the cast of the first column of a VALUES query in place of its
-       * row list and the type checking crashes on it (CBRD-28219): a VALUES node folds as before until then */
-      free_and_init (*cinfo);
-      return false;
-    }
-
   *cinfo_cnt = cnt;
   return true;
 }
