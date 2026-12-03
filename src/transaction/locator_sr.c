@@ -16933,17 +16933,6 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   return error_code;
 }
 
-bool
-has_errors_filtered_for_insert (std::vector<int> error_filter_array)
-{
-  if (std::find (error_filter_array.begin(), error_filter_array.end(), ER_BTREE_UNIQUE_FAILED)
-                 != error_filter_array.end ())
-  {
-    return true;
-  }
-
-  return false;
-}
 // *INDENT-ON*
 
 void
