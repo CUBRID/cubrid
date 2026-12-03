@@ -8395,8 +8395,9 @@ loop:
 #endif /* SERVER_MODE */
 
   /*
-   * Step 3: under LOG_CS, wait until no checkpoint and no no-logging index build is running and block checkpoints
-   * (server only), then read the checkpoint LSA and the log end where the page copy starts (both modes).
+   * Step 3: (server only) wait until no checkpoint and no no-logging index build is running, leaving LOG_CS while it
+   * sleeps, and block checkpoints. Then, in both modes, read the checkpoint LSA and the log end where the page copy
+   * starts, and leave LOG_CS.
    */
   // actually, it is not really necessary for SA but just for code consistency.
   LOG_CS_ENTER (thread_p);
