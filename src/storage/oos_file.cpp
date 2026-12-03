@@ -4958,6 +4958,365 @@ oos_get_stats_by_vfid (THREAD_ENTRY *thread_p, const VFID &oos_vfid, OOS_STATS_I
   return NO_ERROR;
 }
 
+// ****************************************************************************
+// checkdb
+// ****************************************************************************
+
+/*
+ * oos_check_record_in_page () - checkdb: does the record a slot gives end inside its page?
+ *
+ *   return: true when the record lies inside the page
+ *   page_ptr(in): the slotted page
+ *   recdes(in): the record, peeked from the page
+ *
+ * A peek takes the offset and the length the slot stores as they are, so a damaged slot can give a record that reaches
+ * past the page, and reading its header would read the memory after the page. The bound is the one the slotted page
+ * applies when it copies a record (SPAGE_OVERFLOW).
+ */
+static bool
+oos_check_record_in_page (PAGE_PTR page_ptr, const RECDES &recdes)
+{
+  const std::ptrdiff_t offset = recdes.data - (const char *) page_ptr;
+
+  return offset >= 0 && recdes.length >= 0 && offset + recdes.length <= DB_PAGESIZE;
+}
+
+/*
+ * oos_check_peek_chunk () - checkdb: read the header of the chunk at oid
+ *
+ *   return: NO_ERROR, or the error of an operational failure (I/O, interrupt)
+ *   thread_p(in): thread entry
+ *   oid(in): OID of the chunk
+ *   header_out(out): the chunk header, when verdict_out is OOS_CHECK_CHAIN_OK
+ *   record_length_out(out): the length of the record in the slot, header included, when a record is there
+ *   verdict_out(out): OOS_CHECK_CHAIN_OK when a record of at least a chunk header occupies the slot, or why none does
+ *
+ * The page is fixed with the deallocation-tolerant fix and its type is checked before it is read as a slotted page.
+ * An empty slot is a verdict here, so the slot is looked up without the checks that report it as an error. A peek
+ * does not check that the record ends inside the page, so a damaged slot is a verdict too (oos_check_record_in_page).
+ */
+static int
+oos_check_peek_chunk (THREAD_ENTRY *thread_p, const OID &oid, OOS_RECORD_HEADER &header_out, int &record_length_out,
+		      oos_check_verdict &verdict_out)
+{
+  PAGE_PTR page_ptr = NULL;
+  int error = oos_fix_page_if_oos (thread_p, oid, PGBUF_LATCH_READ, page_ptr);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (page_ptr == NULL)
+    {
+      verdict_out = OOS_CHECK_PAGE_GONE;
+      return NO_ERROR;
+    }
+
+  OOS_RECDES oos_recdes = RECDES_INITIALIZER;
+  const SPAGE_SLOT *slot_p = spage_get_slot (page_ptr, oid.slotid);
+  bool slot_empty = (slot_p == NULL || slot_p->record_type == REC_UNKNOWN || slot_p->record_type == REC_MARKDELETED
+		     || slot_p->record_type == REC_DELETED_WILL_REUSE);
+  if (!slot_empty && spage_get_record (thread_p, page_ptr, oid.slotid, &oos_recdes, PEEK) != S_SUCCESS)
+    {
+      /* only a slot whose offset is out of the page fails here; it holds no record either */
+      er_clear ();
+      slot_empty = true;
+    }
+  if (slot_empty)
+    {
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      verdict_out = OOS_CHECK_SLOT_EMPTY;
+      return NO_ERROR;
+    }
+
+  record_length_out = oos_recdes.length;
+  if (!oos_check_record_in_page (page_ptr, oos_recdes))
+    {
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      verdict_out = OOS_CHECK_RECORD_OUT_OF_PAGE;
+      return NO_ERROR;
+    }
+  if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
+    {
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+      verdict_out = OOS_CHECK_SHORT_RECORD;
+      return NO_ERROR;
+    }
+
+  std::memcpy (&header_out, oos_recdes.data, OOS_RECORD_HEADER_SIZE);
+  pgbuf_unfix_and_init (thread_p, page_ptr);
+  verdict_out = OOS_CHECK_CHAIN_OK;
+  return NO_ERROR;
+}
+
+/*
+ * oos_check_chain () - checkdb: check the chain an OOS inline stub names, reading the chunk headers only
+ *
+ *   return: NO_ERROR when the check reached a verdict, or the error of an operational failure (I/O, interrupt)
+ *   thread_p(in): thread entry
+ *   ref(in): head OOS OID and identity stamp the stub stores
+ *   length(in): value length the stub stores
+ *   report_out(out): the verdict, and the chunk it is about
+ *
+ * NOTE: The rules are those of oos_read and of the reclaimer, which follows a link only into a slot that carries the
+ *       stamp the link stores. Identity is checked first at every chunk, because a chunk that carries another stamp
+ *       belongs to another chain and its other properties say nothing about this one. Only one OOS page is fixed at a
+ *       time. The caller keeps the owning heap record from changing (the heap page latch): the chains a record names
+ *       are reclaimed only after the record no longer names them.
+ */
+int
+oos_check_chain (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, DB_BIGINT length, oos_check_report &report_out)
+{
+  /* A chain holds at most one chunk per DB_PAGESIZE / 2 bytes of payload; the bound stops a link cycle. */
+  const INT64 max_chunks = (INT64) MAX (length, 0) / (DB_PAGESIZE / 2) + 2;
+  oos_chain_ref expected = ref;
+  INT64 data_length = 0;
+
+  report_out.verdict = OOS_CHECK_CHAIN_OK;
+  report_out.chunk_index = 0;
+  report_out.chunk_oid = ref.head_oid;
+  LSA_SET_NULL (&report_out.expected_stamp);
+  LSA_SET_NULL (&report_out.found_stamp);
+  report_out.expected = 0;
+  report_out.found = 0;
+
+  for (int index = 0;; index++)
+    {
+      OOS_RECORD_HEADER header;
+      int record_length = 0;
+      oos_check_verdict verdict = OOS_CHECK_CHAIN_OK;
+
+      report_out.chunk_index = index;
+      report_out.chunk_oid = expected.head_oid;
+      if (index >= max_chunks)
+	{
+	  report_out.verdict = OOS_CHECK_TOO_MANY_CHUNKS;
+	  report_out.expected = max_chunks;
+	  return NO_ERROR;
+	}
+
+      int error = oos_check_peek_chunk (thread_p, expected.head_oid, header, record_length, verdict);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      if (verdict != OOS_CHECK_CHAIN_OK)
+	{
+	  report_out.verdict = verdict;
+	  report_out.found = record_length;
+	  return NO_ERROR;
+	}
+
+      if (!LSA_EQ (&header.identity_stamp, &expected.identity_stamp))
+	{
+	  report_out.verdict = OOS_CHECK_STAMP_MISMATCH;
+	  report_out.expected_stamp = expected.identity_stamp;
+	  report_out.found_stamp = header.identity_stamp;
+	  return NO_ERROR;
+	}
+      if (header.chunk_index != index)
+	{
+	  report_out.verdict = OOS_CHECK_BAD_CHUNK_INDEX;
+	  report_out.expected = index;
+	  report_out.found = header.chunk_index;
+	  return NO_ERROR;
+	}
+      if (header.total_data_length != length)
+	{
+	  report_out.verdict = OOS_CHECK_BAD_TOTAL_LENGTH;
+	  report_out.expected = length;
+	  report_out.found = header.total_data_length;
+	  return NO_ERROR;
+	}
+      if (record_length == OOS_RECORD_HEADER_SIZE)
+	{
+	  report_out.verdict = OOS_CHECK_EMPTY_CHUNK;
+	  return NO_ERROR;
+	}
+
+      data_length += record_length - OOS_RECORD_HEADER_SIZE;
+      if (data_length > length || (OID_ISNULL (&header.next_chunk_oid) && data_length != length))
+	{
+	  report_out.verdict = OOS_CHECK_BAD_DATA_LENGTH;
+	  report_out.expected = length;
+	  report_out.found = data_length;
+	  return NO_ERROR;
+	}
+      if (OID_ISNULL (&header.next_chunk_oid))
+	{
+	  return NO_ERROR;
+	}
+
+      expected.head_oid = header.next_chunk_oid;
+      expected.identity_stamp = header.next_chunk_stamp;
+    }
+}
+
+/*
+ * oos_check_describe () - checkdb: describe a verdict of oos_check_chain in English
+ *
+ *   report(in): the report oos_check_chain filled
+ *   buf(out): the description, without a final period
+ *   buf_size(in): size of buf
+ */
+void
+oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_size)
+{
+  char chunk[64];
+
+  if (report.chunk_index == 0)
+    {
+      (void) snprintf (chunk, sizeof (chunk), "the head chunk");
+    }
+  else
+    {
+      (void) snprintf (chunk, sizeof (chunk), "chunk %d at OOS OID %d|%d|%d", report.chunk_index,
+		       OID_AS_ARGS (&report.chunk_oid));
+    }
+
+  switch (report.verdict)
+    {
+    case OOS_CHECK_CHAIN_OK:
+      (void) snprintf (buf, buf_size, "no problem");
+      break;
+    case OOS_CHECK_PAGE_GONE:
+      (void) snprintf (buf, buf_size, "%s is gone: its page is deallocated or is no longer an OOS page", chunk);
+      break;
+    case OOS_CHECK_SLOT_EMPTY:
+      (void) snprintf (buf, buf_size, "%s is gone: its slot holds no record", chunk);
+      break;
+    case OOS_CHECK_SHORT_RECORD:
+      (void) snprintf (buf, buf_size, "%s is a record of %lld bytes, shorter than a chunk header", chunk,
+		       (long long) report.found);
+      break;
+    case OOS_CHECK_RECORD_OUT_OF_PAGE:
+      (void) snprintf (buf, buf_size, "%s is a record of %lld bytes that reaches past the end of its page", chunk,
+		       (long long) report.found);
+      break;
+    case OOS_CHECK_STAMP_MISMATCH:
+      (void) snprintf (buf, buf_size, "%s carries identity stamp %lld|%d instead of %lld|%d, so its slot holds a chunk"
+		       " of another chain", chunk, (long long) report.found_stamp.pageid, (int) report.found_stamp.offset,
+		       (long long) report.expected_stamp.pageid, (int) report.expected_stamp.offset);
+      break;
+    case OOS_CHECK_BAD_CHUNK_INDEX:
+      (void) snprintf (buf, buf_size, "%s has chunk index %lld instead of %lld", chunk, (long long) report.found,
+		       (long long) report.expected);
+      break;
+    case OOS_CHECK_BAD_TOTAL_LENGTH:
+      (void) snprintf (buf, buf_size, "%s stores value length %lld instead of %lld", chunk, (long long) report.found,
+		       (long long) report.expected);
+      break;
+    case OOS_CHECK_EMPTY_CHUNK:
+      (void) snprintf (buf, buf_size, "%s holds no data", chunk);
+      break;
+    case OOS_CHECK_BAD_DATA_LENGTH:
+      (void) snprintf (buf, buf_size, "the chunks up to %s hold %lld bytes, but the value length is %lld", chunk,
+		       (long long) report.found, (long long) report.expected);
+      break;
+    case OOS_CHECK_TOO_MANY_CHUNKS:
+      (void) snprintf (buf, buf_size, "the links do not end within %lld chunks", (long long) report.expected);
+      break;
+    default:
+      assert (false);
+      (void) snprintf (buf, buf_size, "unknown verdict %d", (int) report.verdict);
+      break;
+    }
+}
+
+/*
+ * oos_check_find_unreferenced_heads () - checkdb: list the chain heads of an OOS file that no reference names
+ *
+ *   return: NO_ERROR or the error of an operational failure (I/O, interrupt, memory)
+ *   thread_p(in): thread entry
+ *   oos_vfid(in): OOS file
+ *   sorted_refs(in): the chain references the records of the owning heap file store, sorted by oos_chain_ref_less
+ *   unreferenced_out(out): every chunk with chunk index 0 whose OID and identity stamp no reference has is appended
+ *
+ * NOTE: The data pages are read from the file's sector table, so every page the file owns is visited, including one a
+ *       broken chain no longer leads to. The result is exact only while nothing writes the file and no reclaim of its
+ *       chains is pending; the caller checks that. A head whose chain lost its tail to an interrupted reclaim is listed
+ *       as well: no record names it either.
+ */
+int
+oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
+				   const std::vector<oos_chain_ref> &sorted_refs,
+				   std::vector<oos_check_head> &unreferenced_out)
+{
+  VPID hdr_vpid;
+  VPID_SET_NULL (&hdr_vpid);
+  int error = file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+
+  std::vector<VPID> vpids;
+  error = oos_collect_data_page_vpids (thread_p, &oos_vfid, vpids);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+
+  for (const VPID &vpid : vpids)
+    {
+      if (VPID_EQ (&vpid, &hdr_vpid))
+	{
+	  /* the header page holds no chunk */
+	  continue;
+	}
+
+      PAGE_PTR page_ptr = NULL;
+      OID oid = { vpid.pageid, NULL_SLOTID, vpid.volid };
+      error = oos_fix_page_if_oos (thread_p, oid, PGBUF_LATCH_READ, page_ptr);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      if (page_ptr == NULL)
+	{
+	  /* the page is allocated but was never formatted as an OOS page */
+	  continue;
+	}
+
+      RECDES recdes = RECDES_INITIALIZER;
+      PGSLOTID slotid = NULL_SLOTID;
+      while (spage_next_record (page_ptr, &slotid, &recdes, PEEK) == S_SUCCESS)
+	{
+	  OOS_RECORD_HEADER header;
+	  if (recdes.length < OOS_RECORD_HEADER_SIZE || !oos_check_record_in_page (page_ptr, recdes))
+	    {
+	      /* not a chunk, or a damaged slot; a chain whose link names it is reported by the reference check */
+	      continue;
+	    }
+	  std::memcpy (&header, recdes.data, OOS_RECORD_HEADER_SIZE);
+	  if (header.chunk_index != 0)
+	    {
+	      continue;
+	    }
+
+	  oos_chain_ref head = { { vpid.pageid, (short) slotid, vpid.volid }, header.identity_stamp };
+	  if (std::binary_search (sorted_refs.begin (), sorted_refs.end (), head, oos_chain_ref_less))
+	    {
+	      continue;
+	    }
+	  try
+	    {
+	      unreferenced_out.push_back ({ head, header.total_data_length });
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      pgbuf_unfix_and_init (thread_p, page_ptr);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (oos_check_head));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
+      pgbuf_unfix_and_init (thread_p, page_ptr);
+    }
+
+  return NO_ERROR;
+}
+
 #if defined(CUBRID_UNIT_TEST_ENABLED)
 int
 bridge_oos_get_max_chunk_size_within_page ()

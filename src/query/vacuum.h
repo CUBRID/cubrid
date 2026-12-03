@@ -283,4 +283,7 @@ extern void vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri);
 extern int vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p);
 
 extern void vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p);
+#if defined (SA_MODE)
+extern bool vacuum_sa_is_complete (void);
+#endif /* SA_MODE */
 #endif /* _VACUUM_H_ */

@@ -1841,8 +1841,11 @@
 #define ER_LOG_RESTORE_REFUSED_NO_LOGGING_INDEX     -1426
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
+#define ER_HEAP_OOS_CHECK_BAD_REFERENCE             -1428
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN        -1429
+#define ER_HEAP_OOS_CHECK_UNREFERENCED_SKIPPED      -1430
 
-#define ER_LAST_ERROR                               -1428
+#define ER_LAST_ERROR                               -1431
 
 /*
  * CAUTION!
