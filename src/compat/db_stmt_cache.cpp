@@ -144,9 +144,10 @@ namespace stmt_cache
     assert (m_owner == std::this_thread::get_id ());
     assert (session->stmt_cache_record == NULL);
     sync ();
-    /* a session variable: its value is no class's */
+    /* a session variable or an interpreter parameter (SELECT ... INTO :x changes it): its value is no class's */
     if (db_statement_count (session) != 1 || session->statements[0]->flag.cannot_prepare
-	|| !keeps_type (db_get_statement_type (session, 1)) || pt_has_session_variable (parser, session->statements[0]))
+	|| !keeps_type (db_get_statement_type (session, 1)) || pt_has_session_variable (parser, session->statements[0])
+	|| parser->flag.has_interpreter_parameter)
       {
 	return;
       }
