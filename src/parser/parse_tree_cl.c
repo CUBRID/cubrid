@@ -433,6 +433,7 @@ static PARSER_VARCHAR *pt_print_set_xaction (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_showstmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list);
 static PT_NODE *pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list);
 static PARSER_VARCHAR *pt_print_sp_parameter (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -1037,6 +1038,20 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
   if (new_node->node_type == PT_EXPR)
     {
       new_node->info.expr.rand_execution = 0;
+    }
+
+  /* a false where value keeps the query it was folded from, which the parser of the value owns
+   * (pt_register_false_query ()): the copy, which may be in another parser that outlives it, takes its own */
+  if (new_node->node_type == PT_VALUE && new_node->info.value.is_false_where
+      && new_node->info.value.false_query != NULL)
+    {
+      new_node->info.value.false_query =
+	pt_register_false_query (parser, parser_copy_tree (parser, old_node->info.value.false_query));
+      if (new_node->info.value.false_query == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
     }
 
   /* clone XASL_ID; aliasing old_node's would double-free in parser_free_node_resources () */
@@ -10067,6 +10082,39 @@ pt_init_spec (PT_NODE * p)
 }
 
 /*
+ * pt_print_false_query () - print the query that a derived table or a CTE definition folded to a false where value
+ *			     returns no row of
+ *   return:
+ *   parser(in):
+ *   value(in): the false where value (PT_IS_FALSE_WHERE_VALUE)
+ *   attr_list(in): the columns of the derived table or the CTE
+ *
+ * Note: constant folding (pt_to_false_subquery ()) replaces a derived table or a CTE definition that returns no row by
+ *	 a NULL value, which the grammar does not take in their place. They are printed as a query instead, so that a
+ *	 stored view definition reads back: the query folded, which keeps the types of the columns, or else (a set
+ *	 operation folded by pt_fold_union ()) an empty query of NULL columns
+ */
+static PARSER_VARCHAR *
+pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list)
+{
+  PARSER_VARCHAR *q = NULL;
+
+  if (value->info.value.is_false_where && value->info.value.false_query != NULL)
+    {
+      return pt_print_bytes (parser, value->info.value.false_query);
+    }
+
+  q = pt_append_nulstring (parser, q, "select null");
+  for (attr_list = (attr_list != NULL) ? attr_list->next : NULL; attr_list != NULL; attr_list = attr_list->next)
+    {
+      q = pt_append_nulstring (parser, q, ", null");
+    }
+  q = pt_append_nulstring (parser, q, " from db_root where 0 <> 0");
+
+  return q;
+}
+
+/*
  * pt_print_spec () -
  *   return:
  *   parser(in):
@@ -10219,7 +10267,14 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, "table");
 	}
-      r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+      if (p->info.spec.derived_table_type == PT_IS_SUBQUERY && PT_IS_FALSE_WHERE_VALUE (p->info.spec.derived_table))
+	{
+	  r1 = pt_print_false_query (parser, p->info.spec.derived_table, p->info.spec.as_attr_list);
+	}
+      else
+	{
+	  r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+	}
 
       if (r1 != NULL)
 	{
@@ -18913,7 +18968,14 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
   /* cte definition */
   q = pt_append_nulstring (parser, q, "(");
 
-  r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+  if (PT_IS_FALSE_WHERE_VALUE (p->info.cte.non_recursive_part))
+    {
+      r1 = pt_print_false_query (parser, p->info.cte.non_recursive_part, as_attr_list);
+    }
+  else
+    {
+      r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+    }
   q = pt_append_varchar (parser, q, r1);
 
   if (p->info.cte.recursive_part)

@@ -180,6 +180,11 @@
 #define LA_IS_FLUSH_ERROR(err) \
   ((err) == ER_LC_PARTIALLY_FAILED_TO_FLUSH || (err) == ER_LC_FAILED_TO_FLUSH_REPL_ITEMS)
 
+/* applylogdb restarts and applies the item again from the last commit instead of skipping it:
+ * a flush failed, or memory ran out, which is no fault of the item */
+#define LA_IS_RESTART_ERROR(err) \
+  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY)
+
 typedef struct la_cache_buffer LA_CACHE_BUFFER;
 struct la_cache_buffer
 {
@@ -403,6 +408,13 @@ struct la_ovf_page_list
   LA_OVF_PAGE_LIST *next;	/* next page */
 };
 
+typedef struct la_recdes_extra LA_RECDES_EXTRA;
+struct la_recdes_extra
+{
+  RECDES recdes;		/* its db page size area follows this struct */
+  LA_RECDES_EXTRA *next;
+};
+
 typedef struct la_recdes_pool LA_RECDES_POOL;
 struct la_recdes_pool
 {
@@ -411,6 +423,8 @@ struct la_recdes_pool
   int next_idx;
   int db_page_size;
   int num_recdes;
+  int num_assigned;		/* recdes assigned since the last flush; repl objects may still point to them */
+  LA_RECDES_EXTRA *extras;	/* recdes assigned after all num_recdes are taken, freed after the flush */
   bool is_initialized;
 };
 
@@ -519,7 +533,11 @@ static bool la_retry_on_error (int errid);
 
 static int la_init_recdes_pool (int page_size, int num_recdes);
 static RECDES *la_assign_recdes_from_pool (void);
+static RECDES *la_assign_extra_recdes (void);
+static void la_free_extra_recdes (LA_RECDES_EXTRA * extra);
+static void la_return_recdes_to_pool (RECDES * recdes);
 static int la_realloc_recdes_data (RECDES * recdes, int data_size);
+static void la_release_recdes_pool (void);
 static void la_clear_recdes_pool (void);
 
 static LA_CACHE_PB *la_init_cache_pb (void);
@@ -2380,6 +2398,8 @@ la_clear_recdes_pool (void)
       return;
     }
 
+  la_release_recdes_pool ();
+
   if (la_recdes_pool.recdes_arr != NULL)
     {
       for (i = 0; i < la_recdes_pool.num_recdes; i++)
@@ -2443,10 +2463,11 @@ la_realloc_recdes_data (RECDES * recdes, int data_size)
 
 /*
  * la_assign_recdes_from_pool() - get a recdes from pool
- *   return: a recdes having area with size of db page size
+ *   return: a recdes having area with size of db page size, or NULL
  *
  * Note: if a recdes that is about to be assigned has an area
  * greater than db page size, then it first frees the area.
+ * When every recdes of the pool was assigned since the last flush, the recdes comes from outside the pool.
  */
 static RECDES *
 la_assign_recdes_from_pool (void)
@@ -2456,6 +2477,14 @@ la_assign_recdes_from_pool (void)
   if (la_recdes_pool.is_initialized == false)
     {
       return NULL;
+    }
+
+  if (la_recdes_pool.num_assigned >= la_recdes_pool.num_recdes)
+    {
+      /* The repl objects added since the last flush may point to every recdes of the pool:
+       * la_flush_repl_items () does not flush between OOS items and the heap record that follows them,
+       * even past LA_MAX_UNFLUSHED_REPL_ITEMS. Reusing a recdes here would overwrite an unflushed item. */
+      return la_assign_extra_recdes ();
     }
 
   recdes = &la_recdes_pool.recdes_arr[la_recdes_pool.next_idx];
@@ -2473,8 +2502,105 @@ la_assign_recdes_from_pool (void)
   recdes->length = 0;
   la_recdes_pool.next_idx++;
   la_recdes_pool.next_idx %= la_recdes_pool.num_recdes;
+  la_recdes_pool.num_assigned++;
 
   return recdes;
+}
+
+/*
+ * la_assign_extra_recdes() - get a recdes from outside the pool
+ *   return: a recdes having area with size of db page size, or NULL
+ *
+ * Note: the recdes is freed by la_release_recdes_pool () after the flush.
+ */
+static RECDES *
+la_assign_extra_recdes (void)
+{
+  LA_RECDES_EXTRA *extra;
+  size_t size = sizeof (LA_RECDES_EXTRA) + la_recdes_pool.db_page_size;
+
+  extra = (LA_RECDES_EXTRA *) malloc (size);
+  if (extra == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
+
+  /* same as a recdes of the pool, so that la_realloc_recdes_data () frees only the area it allocated */
+  extra->recdes.data = (char *) (extra + 1);
+  extra->recdes.area_size = la_recdes_pool.db_page_size;
+  extra->recdes.length = 0;
+
+  extra->next = la_recdes_pool.extras;
+  la_recdes_pool.extras = extra;
+
+  return &extra->recdes;
+}
+
+/*
+ * la_free_extra_recdes() - free a recdes that la_assign_extra_recdes () allocated
+ *   extra(in): the recdes, already unlinked from la_recdes_pool.extras
+ */
+static void
+la_free_extra_recdes (LA_RECDES_EXTRA * extra)
+{
+  if (extra->recdes.area_size > la_recdes_pool.db_page_size)
+    {
+      /* recdes.data was realloced by previous operation */
+      free_and_init (extra->recdes.data);
+    }
+  free_and_init (extra);
+}
+
+/*
+ * la_return_recdes_to_pool() - give back the recdes that la_assign_recdes_from_pool () assigned last
+ *   recdes(in): the recdes of an item that failed; no repl object points to it
+ *
+ * Note: an item applied again after a failure (la_retry_on_error ()) then takes the same recdes of the pool,
+ * or a new one from outside the pool in place of the freed one.
+ */
+static void
+la_return_recdes_to_pool (RECDES * recdes)
+{
+  LA_RECDES_EXTRA *extra = la_recdes_pool.extras;
+  int prev_idx = (la_recdes_pool.next_idx + la_recdes_pool.num_recdes - 1) % la_recdes_pool.num_recdes;
+
+  if (extra != NULL && &extra->recdes == recdes)
+    {
+      la_recdes_pool.extras = extra->next;
+      la_free_extra_recdes (extra);
+    }
+  else if (extra == NULL && &la_recdes_pool.recdes_arr[prev_idx] == recdes)
+    {
+      assert (la_recdes_pool.num_assigned > 0);
+      la_recdes_pool.next_idx = prev_idx;
+      la_recdes_pool.num_assigned--;
+    }
+  else
+    {
+      /* not the one assigned last: it stays assigned until the flush, which is safe */
+      assert (false);
+    }
+}
+
+/*
+ * la_release_recdes_pool() - make every recdes of the pool assignable again
+ *
+ * Note: call it only when no repl object points to a recdes of the pool, as after a flush.
+ */
+static void
+la_release_recdes_pool (void)
+{
+  LA_RECDES_EXTRA *extra;
+
+  while (la_recdes_pool.extras != NULL)
+    {
+      extra = la_recdes_pool.extras;
+      la_recdes_pool.extras = extra->next;
+      la_free_extra_recdes (extra);
+    }
+
+  la_recdes_pool.num_assigned = 0;
 }
 
 /*
@@ -2491,6 +2617,9 @@ la_init_recdes_pool (int page_size, int num_recdes)
   RECDES *recdes;
 
   assert (page_size >= IO_MIN_PAGE_SIZE && page_size <= IO_MAX_PAGE_SIZE);
+
+  /* before db_page_size changes: it tells which extra recdes area was realloced */
+  la_release_recdes_pool ();
 
   if (la_recdes_pool.is_initialized == false)
     {
@@ -5789,6 +5918,8 @@ la_flush_repl_items (bool immediate)
 
   if (la_Info.num_unflushed == 0)
     {
+      /* no repl object is left to point to a recdes */
+      la_release_recdes_pool ();
       return NO_ERROR;
     }
 
@@ -5901,6 +6032,7 @@ la_flush_repl_items (bool immediate)
       la_Info.num_unflushed = 0;
       la_Info.pending_oos_flush = false;
       __gv_loc_repl.ws_clear_all_repl_objs ();
+      la_release_recdes_pool ();
     }
 
   return error;
@@ -6186,7 +6318,7 @@ la_apply_update_log (LA_ITEM * item)
 {
   int error = NO_ERROR;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGE *pgptr = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   DB_OBJECT *class_obj;
@@ -6207,6 +6339,11 @@ la_apply_update_log (LA_ITEM * item)
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
 
   /* retrieve the target record description */
   error = la_get_recdes (&item->target_lsa, pgptr, recdes, &rcvindex, la_Info.rec_type, false);
@@ -6236,10 +6373,7 @@ la_apply_update_log (LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
@@ -6268,6 +6402,10 @@ la_apply_update_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_log_apply_error ("apply_update", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error);
     }
   else
@@ -6412,7 +6550,7 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex = 0;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool rebuild_oos = apply->need_oos_rebuild;
   OID oos_head_oid = OID_INITIALIZER;	/* master's chunk_index=0 OID — sql.log cache key */
@@ -6427,15 +6565,17 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
 
   if (rebuild_oos)
     {
@@ -6530,6 +6670,10 @@ end:
 
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_Info.pending_oos_flush = false;
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
@@ -6632,7 +6776,7 @@ la_apply_insert_log (LA_ITEM * item)
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool is_mvcc_class;
 
@@ -6646,15 +6790,17 @@ la_apply_insert_log (LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
   is_mvcc_class = la_is_mvcc_class (ws_oid (class_obj));
 
   /* get the target log page */
@@ -6713,6 +6859,10 @@ la_apply_insert_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_Info.pending_oos_flush = false;
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
@@ -7194,9 +7344,17 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 	    }
 	  else
 	    {
-	      /* reconnect to server due to error while flushing repl items */
-	      if (LA_IS_FLUSH_ERROR (error))
+	      /* reconnect to server due to error while flushing repl items, or memory ran out */
+	      if (LA_IS_RESTART_ERROR (error))
 		{
+		  if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      snprintf (buf, sizeof (buf), "applylogdb will restart and apply the replication log again "
+				"due to out of memory. class: %s", item->class_name);
+		      er_stack_push ();
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buf);
+		      er_stack_pop ();
+		    }
 		  goto end;
 		}
 
@@ -7615,7 +7773,7 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 		  la_applier_need_shutdown = true;
 		  return error;
 		}
-	      else if (LA_IS_FLUSH_ERROR (error))
+	      else if (LA_IS_RESTART_ERROR (error))
 		{
 		  return error;
 		}
@@ -9968,7 +10126,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      la_applier_need_shutdown = true;
 		      break;
 		    }
-		  else if (LA_IS_FLUSH_ERROR (error))
+		  else if (LA_IS_RESTART_ERROR (error))
 		    {
 		      la_shutdown ();
 		      return error;

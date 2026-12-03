@@ -3497,6 +3497,8 @@ struct pt_value_info
   bool is_collate_allowed;	/* 1 if this is a PT_VALUE allowed to have the COLLATE modifier (the grammar context in
 				 * which is created allows it) */
   bool is_false_where;		/* reduced node from false where */
+  PT_NODE *false_query;		/* the query a false where value was folded from (pt_to_false_subquery ()), printed in
+				 * place of the value where a query is expected: a derived table or a CTE definition */
   bool is_reserved_hash_key;	/* the hash key placeholder at the front of a hash join input list */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int host_var_index;		/* save the host_var index which it comes from. -1 means it is a normal value. it does
@@ -4230,6 +4232,9 @@ struct parser_context
   int stack_size;		/* total number of slots in node_stack */
   PT_NODE **node_stack;		/* the parser stack */
   PT_NODE *orphans;		/* list of parse tree fragments freed later */
+  PT_NODE *false_queries;	/* queries pt_to_false_subquery () folded, each the arg1 of a holder node: kept for
+				 * printing on their false where values (PT_VALUE_INFO.false_query) as long as the trees
+				 * that hold the values, so freed only with the parser (parser_free_parser ()) */
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
 
   char *error_buffer;		/* for parse error messages */
