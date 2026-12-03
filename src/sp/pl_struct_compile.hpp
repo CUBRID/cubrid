@@ -102,7 +102,7 @@ namespace cubpl
     std::string obj_uniq_name;
   };
 
-  /* a field of a correlation name the code reads, such as qty of obj.qty */
+  /* a field of a correlation name the code reads, such as qty of :obj.qty */
   struct EXPORT_IMPORT plcsql_correlation_use: public cubpacking::packable_object
   {
     plcsql_correlation_use ();

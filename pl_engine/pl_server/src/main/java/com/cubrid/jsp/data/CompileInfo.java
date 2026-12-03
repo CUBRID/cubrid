@@ -54,7 +54,7 @@ public class CompileInfo implements PackableObject {
 
     private Set<Dependency> dependencies = null;
 
-    // a field of a correlation name the code reads, such as QTY of OBJ.QTY
+    // a field of a correlation name the code reads, such as QTY of :OBJ.QTY
     public static class CorrelationUse {
         public final String name;
         public final String field;
