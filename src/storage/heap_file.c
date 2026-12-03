@@ -443,6 +443,7 @@ struct heap_chkoos
   DISK_ISVALID valid;		/* DISK_INVALID once a problem was reported */
   bool check_unreferenced;	/* collect every reference into refs, then look for chains none of them names */
   bool refs_complete;		/* the walk saw every record of the heap file */
+  bool failed;			/* an operational failure (I/O, interrupt) stopped the check of a chain, and the walk */
   const char *skip_reason;	/* why chains no record references are not looked for, when not check_unreferenced */
   bool skip_reason_is_global;	/* skip_reason holds for every heap file of this run */
   char skip_reason_buf[256];
@@ -17949,12 +17950,32 @@ heap_check_all_pages_internal (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_CHKOOS
     {
       /* the OOS values of every record were checked only if the walk ran the record checks to the last page */
       chk_oos->refs_complete = (chk_objs != NULL && valid_pg == DISK_VALID);
+      if (chk_oos->failed)
+	{
+	  /* An operational failure (I/O, interrupt) in the check of an OOS chain stopped the walk, so the pages after it
+	   * were not seen: neither the relocations nor the page count can be checked. The failure is the result, and its
+	   * error stays the current one (heap_chkreloc_end () may still report the records found not vacuumed). */
+	  assert (valid_pg == DISK_ERROR);
+	  if (chk_objs != NULL)
+	    {
+	      chk_objs->verify = false;
+	      er_stack_push ();
+	      (void) heap_chkreloc_end (chk_objs);
+	      er_stack_pop ();
+	    }
+	  return DISK_ERROR;
+	}
     }
 
 #if defined (SA_MODE)
   if (file_get_num_user_pages (thread_p, &hfid->vfid, &file_numpages) != NO_ERROR)
     {
       ASSERT_ERROR ();
+      if (chk_oos != NULL)
+	{
+	  /* without the page count, the walk is not known to have seen every record */
+	  chk_oos->refs_complete = false;
+	}
       return valid_pg == DISK_VALID ? DISK_ERROR : valid_pg;
     }
   if (file_numpages != -1 && file_numpages != npages)
@@ -18543,6 +18564,7 @@ heap_chkoos_start (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const HFID * 
   chk_oos->valid = DISK_VALID;
   chk_oos->check_unreferenced = false;
   chk_oos->refs_complete = false;
+  chk_oos->failed = false;
   chk_oos->skip_reason = NULL;
   chk_oos->skip_reason_is_global = false;
   chk_oos->skip_reason_buf[0] = '\0';
@@ -18644,6 +18666,13 @@ heap_chkoos_end (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, bool * oos_skip
     }
   chk_oos->pending.clear ();
 
+  if (!VFID_ISNULL (&chk_oos->oos_vfid) && chk_oos->check_unreferenced && !chk_oos->refs_complete)
+    {
+      /* The walk stopped early, or its record checks could not start: a chain that only the unseen records name would
+       * look unreferenced. */
+      heap_chkoos_skip_unreferenced (chk_oos, "the check did not see every record of the heap file", false);
+    }
+
   if (VFID_ISNULL (&chk_oos->oos_vfid))
     {
       /* nothing to look for */
@@ -18664,15 +18693,20 @@ heap_chkoos_end (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, bool * oos_skip
       /* *INDENT-ON* */
       if (error_code != NO_ERROR)
 	{
+	  /* the failure is the result: what a search that stopped part way found is not reported, and its error stays */
 	  ASSERT_ERROR ();
 	  valid = DISK_ERROR;
 	}
-      for (i = 0; i < unreferenced.size (); i++)
+      else
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN, 7,
-		  OID_AS_ARGS (&unreferenced[i].ref.head_oid), unreferenced[i].length,
-		  VFID_AS_ARGS (&chk_oos->oos_vfid), (chk_oos->class_name != NULL) ? chk_oos->class_name : "(unknown)");
-	  chk_oos->valid = DISK_INVALID;
+	  for (i = 0; i < unreferenced.size (); i++)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CHECK_UNREFERENCED_CHAIN, 7,
+		      OID_AS_ARGS (&unreferenced[i].ref.head_oid), unreferenced[i].length,
+		      VFID_AS_ARGS (&chk_oos->oos_vfid),
+		      (chk_oos->class_name != NULL) ? chk_oos->class_name : "(unknown)");
+	      chk_oos->valid = DISK_INVALID;
+	    }
 	}
     }
   else if (chk_oos->skip_reason != NULL && (!chk_oos->skip_reason_is_global || !*oos_skip_noticed))
@@ -18691,7 +18725,7 @@ heap_chkoos_end (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, bool * oos_skip
       free_and_init (chk_oos->class_name);
     }
 
-  return (valid == DISK_ERROR) ? DISK_ERROR : chk_oos->valid;
+  return (valid == DISK_ERROR || chk_oos->failed) ? DISK_ERROR : chk_oos->valid;
 }
 
 /*
@@ -18724,7 +18758,8 @@ heap_chkoos_skip_unreferenced (HEAP_CHKOOS * chk_oos, const char *reason, bool i
 
 /*
  * heap_chkoos_record () - check the chains the OOS inline stubs of one record name
- *   return: DISK_VALID, or DISK_ERROR for an operational failure; a problem is counted in chk_oos
+ *   return: DISK_VALID, or DISK_ERROR for an operational failure, which chk_oos->failed remembers; a problem is
+ *	     counted in chk_oos
  *   chk_oos(in/out): the OOS check of the heap file
  *   oid(in): the record
  *   home_oid(in): the object the record stores: oid for REC_HOME, the home of a REC_NEWHOME record, or NULL when that
@@ -18808,6 +18843,7 @@ heap_chkoos_record (THREAD_ENTRY * thread_p, HEAP_CHKOOS * chk_oos, const OID * 
 	      if (oos_check_chain (thread_p, ref, length, problem.report) != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
+		  chk_oos->failed = true;
 		  return DISK_ERROR;
 		}
 	      if (problem.report.verdict != OOS_CHECK_CHAIN_OK)
