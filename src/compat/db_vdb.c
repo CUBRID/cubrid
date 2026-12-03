@@ -1194,8 +1194,8 @@ db_open_buffer_copy (const char *buffer)
 }
 
 /*
- * db_may_change_compile_environment () - whether a statement may change how later ones compile when it runs: any but
- *   SELECT, DML, CALL and the transaction statements (SET, PREPARE, DDL, ...)
+ * db_may_change_compile_environment () - whether a statement may change how later ones compile when it runs (SET,
+ *   PREPARE, DDL, ...). A statement that a stored function runs is judged here on its own, not with its caller.
  */
 static bool
 db_may_change_compile_environment (int stmt_type)
@@ -1212,6 +1212,16 @@ db_may_change_compile_environment (int stmt_type)
     case CUBRID_STMT_COMMIT_WORK:
     case CUBRID_STMT_ROLLBACK_WORK:
     case CUBRID_STMT_SAVEPOINT:
+      /* read a setting, or assign a session variable or :x, which no kept compilation takes in */
+    case CUBRID_STMT_GET_ISO_LVL:
+    case CUBRID_STMT_GET_TIMEOUT:
+    case CUBRID_STMT_GET_OPT_LVL:
+    case CUBRID_STMT_GET_TRIGGER:
+    case CUBRID_STMT_GET_STATS:
+    case CUBRID_STMT_EVALUATE:
+    case CUBRID_STMT_DO:
+    case CUBRID_STMT_SET_SESSION_VARIABLES:
+    case CUBRID_STMT_DROP_SESSION_VARIABLES:
       return false;
     default:
       return true;
