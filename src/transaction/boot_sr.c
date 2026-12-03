@@ -197,6 +197,8 @@ static int boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_C
 				    const char *db_comments, DKNPAGES db_npages, const char *file_addmore_vols,
 				    const char *log_path, const char *log_prefix, DKNPAGES log_npages,
 				    int client_lock_wait, TRAN_ISOLATION client_isolation);
+static int boot_load_new_db_parameters (const BOOT_CLIENT_CREDENTIAL * client_credential, PGLENGTH db_pagesize,
+					PGLENGTH log_pagesize);
 static int boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log_path,
 				    const char *log_prefix, bool dirty_rem, bool force_delete);
 static char *boot_volume_info_log_path (char *log_path);
@@ -1599,6 +1601,14 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   sysprm_load_and_init (boot_Db_full_name, NULL, SYSPRM_LOAD_ALL);
 #endif /* SERVER_MODE */
 
+  /* boot_create_all_volumes checks the threshold too, but only after a database being replaced has been removed.
+   * Check it here against the page size of the new database, which is set later. */
+  error_code = heap_oos_check_trigger_threshold_for_page_size (db_desired_pagesize);
+  if (error_code != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   /* If the server is already restarted, shutdown the server */
   if (BO_IS_SERVER_RESTARTED ())
     {
@@ -1702,7 +1712,22 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	  /* Compose the original full name of the database */
 	  snprintf (original_namebuf, sizeof (original_namebuf), "%s%c%s", db->pathname, PATH_SEPARATOR, db->name);
 
+	  /* Stop on a parameter value the new database cannot use before the old database is removed */
+	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+
 	  error_code = boot_remove_all_volumes (thread_p, original_namebuf, db->logpath, log_prefix, false, true);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+
+	  /* boot_remove_all_volumes sets the page sizes of the old database and reloads the system parameters without
+	   * the [@db_name] section. Load them again as checked above. */
+	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
 	  if (error_code != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -5295,6 +5320,30 @@ error:
   er_stack_pop ();
 
   return NULL_TRAN_INDEX;
+}
+
+/*
+ * boot_load_new_db_parameters () - Load the system parameters of a database being created, at its page sizes
+ *   return: NO_ERROR or ER_BO_CANT_LOAD_SYSPRM
+ *   client_credential(in): credential of the client creating the database
+ *   db_pagesize(in): IO page size of the new database
+ *   log_pagesize(in): log page size of the new database
+ *
+ * Note: Size parameters are converted to pages, and checked, at the page sizes set when they are loaded.
+ */
+static int
+boot_load_new_db_parameters (const BOOT_CLIENT_CREDENTIAL * client_credential, PGLENGTH db_pagesize,
+			     PGLENGTH log_pagesize)
+{
+  (void) db_set_page_size (db_pagesize, log_pagesize);
+
+  if (sysprm_load_and_init (client_credential->get_db_name (), NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
+      return ER_BO_CANT_LOAD_SYSPRM;
+    }
+
+  return NO_ERROR;
 }
 
 /*
