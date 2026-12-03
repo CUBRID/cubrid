@@ -5303,6 +5303,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  MOP me = NULL;
 	  MOP owner = NULL;
 	  bool change_owner_flag = false;
+	  PT_NODE *const save_next = qry->next;
+	  PT_NODE *checked = NULL;
 
 	  if (db_client_type_is_loaddb ())
 	    {
@@ -5320,7 +5322,15 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  pt_validate_query_spec (parser, qry, db);
+	  if (pt_validate_query_spec (parser, qry, db, &checked) == NO_ERROR && checked != NULL)
+	    {
+	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
+	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
+	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
+	       * and CHANGE QUERY failed (CBRD-28385) */
+	      checked->next = save_next;
+	      alter->info.alter.alter_clause.query.query = checked;
+	    }
 
 	  if (change_owner_flag)
 	    {
@@ -16486,16 +16496,24 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
+ *   checked(out): if not NULL, the query_spec as the checks left it, or NULL on an error. The checks can leave another
+ *		   node in its place and free it, as a set operation whose operands are all empty folds into one of them
+ *		   (CBRD-28385), so a caller that keeps the query_spec takes this node
  */
 
 int
-pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
+pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_NODE ** checked)
 {
   PT_NODE *attrs = NULL;
   int error_code = NO_ERROR;
   bool do_not_replace_orderby;
 
   assert (parser != NULL && s != NULL && c != NULL);
+
+  if (checked != NULL)
+    {
+      *checked = NULL;
+    }
 
   /* a syntax error for query_spec */
   if (pt_has_error (parser))
@@ -16554,6 +16572,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
       error_code = ER_GENERIC_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 0);
       goto error_exit;
+    }
+
+  if (checked != NULL)
+    {
+      *checked = s;
     }
 
   return error_code;
