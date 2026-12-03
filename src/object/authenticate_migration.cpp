@@ -103,6 +103,9 @@ static int class_grant_loop (extract_context &ctxt, print_output &output_ctx, CL
  * au_export_users - Generates a sequence of add_user method calls and
  *                   ALTER USER statements that when evaluated, will
  *                   re-create the current user/group hierarchy.
+ *                   Without DBA privilege (DBA, or a DBA group member
+ *                   with --as-dba), only the login user's own information
+ *                   is written, without group membership.
  *   return: error code
  *   output_ctx(in/out): print context
  */
@@ -121,11 +124,8 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
   DB_QUERY_RESULT *query_result = NULL;
   DB_QUERY_ERROR query_error;
   DB_VALUE user_val;
-  DB_VALUE user_group[2] = {};
   const char *dba_query = "select [%s] from [%s];";
   const char *user_query = "select [%s] from [%s] where name='%s';";
-  const char *group_query =
-	  "select u.name, [t].[g].name from [_db_user] [u], TABLE([u].[groups]) [t]([g]) where [t].[g].name = '%s';";
   char encrypt_mode = ENCODE_PREFIX_DEFAULT;
   char *upper_case_name = NULL;
   size_t upper_case_name_size = 0;
@@ -304,7 +304,13 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 	}
     }
 
-  /* group hierarchy */
+  /*
+   * group hierarchy
+   *
+   * Without DBA privilege, no group membership is written. That output has no owner names,
+   * so any user can load it into the user's own schema, but only the group itself or
+   * a DBA group member can add a member to a group.
+   */
   if (has_dba_privilege)
     {
       if (db_query_first_tuple (query_result) == DB_CURSOR_SUCCESS)
@@ -376,87 +382,6 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 		}
 	    }
 	  while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS);
-	}
-    }
-  else
-    {
-      // Initializing memory used by user query ("select [%s] from [%s] where name='%s';")
-      if (query_result != NULL)
-	{
-	  db_query_end (query_result);
-	  query_result = NULL;
-	}
-
-      if (upper_case_name != NULL)
-	{
-	  free_and_init (upper_case_name);
-	}
-
-      if (query != NULL)
-	{
-	  free_and_init (query);
-	}
-
-      upper_case_name_size = intl_identifier_upper_string_size (ctxt.login_user);
-      upper_case_name = (char *) malloc (upper_case_name_size + 1);
-      if (upper_case_name == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, upper_case_name_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-
-      intl_identifier_upper (ctxt.login_user, upper_case_name);
-
-      query_size = strlen (group_query) + strlen (upper_case_name);
-      query = (char *) malloc (query_size);
-      if (query == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, query_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-
-      sprintf (query, group_query, upper_case_name);
-
-      error = db_compile_and_execute_local (query, &query_result, &query_error);
-
-      /* error is row count if not negative. */
-      if (error < NO_ERROR)
-	{
-	  goto end;
-	}
-
-      while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS)
-	{
-	  if (db_query_get_tuple_value (query_result, 0, &user_group[0]) != NO_ERROR ||
-	      db_query_get_tuple_value (query_result, 1, &user_group[1]) != NO_ERROR)
-	    {
-	      continue;
-	    }
-
-	  uname = DB_IS_NULL (&user_group[0]) ? NULL : db_get_string (&user_group[0]);
-	  gname = DB_IS_NULL (&user_group[1]) ? NULL : db_get_string (&user_group[1]);
-
-	  if (uname != NULL && gname != NULL)
-	    {
-	      /* Skip if member is a system user (e.g. INFORMATION_SCHEMA in PUBLIC group) */
-	      MOP member_user = au_find_user (uname);
-	      if (member_user == NULL || !au_ctx ()->is_system_user (member_user))
-		{
-		  output_ctx ("ALTER USER [%s] ADD MEMBERS [%s];\n", gname, uname);
-		}
-	    }
-
-	  if (uname != NULL)
-	    {
-	      ws_free_string_and_init (uname);
-	    }
-
-	  if (gname != NULL)
-	    {
-	      ws_free_string_and_init (gname);
-	    }
 	}
     }
 
