@@ -15333,6 +15333,7 @@ cdc_find_user_oid (THREAD_ENTRY * thread_p, const char *user_name, OID * user_oi
  *   password_oid (in)  : oid held by db_user.password (a real password object)
  *   password (out)     : the stored string, which is already encrypted
  *   password_size (in) : size of the output buffer
+ *   snapshot (in)      : the snapshot the account was read under
  *
  * The caller only reaches here when db_user.password holds an object, so a
  * failure to read that object is a genuine error, not a passwordless account:
@@ -15341,10 +15342,12 @@ cdc_find_user_oid (THREAD_ENTRY * thread_p, const char *user_name, OID * user_oi
  * challenge with a hash of the public nonce alone.
  */
 static bool
-cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, char *password, int password_size)
+cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, char *password, int password_size,
+			  MVCC_SNAPSHOT * snapshot)
 {
   HEAP_SCANCACHE scan;
-  RECDES recdes;
+  /* no area of its own: a version read from the log is copied into the area of the scan cache */
+  RECDES recdes = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info;
   OID class_oid;
   DB_VALUE *value;
@@ -15374,7 +15377,7 @@ cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, cha
   scan_started = true;
   /* read the committed version only: without a snapshot the latest version is
    * returned, which may be an uncommitted change of another transaction */
-  scan.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  scan.mvcc_snapshot = snapshot;
 
   if (heap_get_visible_version (thread_p, password_oid, &class_oid, &recdes, &scan, PEEK, NULL_CHN,
 				HEAP_RECDES_DONT_CONSUME_RAW_BYTES) != S_SUCCESS)
@@ -15481,12 +15484,14 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
 		    bool * is_dba_group, bool * is_loginable)
 {
   HEAP_SCANCACHE scan;
-  RECDES recdes;
+  /* no area of its own: a version read from the log is copied into the area of the scan cache */
+  RECDES recdes = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info;
+  MVCC_SNAPSHOT account_snapshot;
   DB_VALUE *value;
   OID user_oid, dba_oid;
   int saved_tran_index = thread_p->tran_index;
-  bool dba_found, borrowed_tran = false;
+  bool dba_found, borrowed_tran = false, holds_vacuum = false;
   bool scan_started = false, attrinfo_started = false;
   int result = ER_FAILED;
 
@@ -15533,8 +15538,11 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
     }
   scan_started = true;
   /* decide on the committed account only: without a snapshot the latest version
-   * is returned, which may be an uncommitted change of another transaction */
-  scan.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+   * is returned, which may be an uncommitted change of another transaction. The
+   * snapshot is built for this lookup alone, not taken from the caller's
+   * transaction: a password or group change committed after that transaction's
+   * snapshot is seen, and the lookup does not fix the snapshot its statements see */
+  scan.mvcc_snapshot = logtb_get_catalog_read_snapshot (thread_p, &account_snapshot, &holds_vacuum);
 
   if (heap_get_visible_version (thread_p, &user_oid, oid_User_class_oid, &recdes, &scan, PEEK, NULL_CHN,
 				HEAP_RECDES_DONT_CONSUME_RAW_BYTES) != S_SUCCESS)
@@ -15574,7 +15582,7 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
   value = heap_attrinfo_access (cdc_User_attr_password, &attr_info);
   if (value != NULL && !DB_IS_NULL (value) && DB_VALUE_TYPE (value) == DB_TYPE_OID)
     {
-      if (!cdc_read_password_string (thread_p, db_get_oid (value), password, password_size))
+      if (!cdc_read_password_string (thread_p, db_get_oid (value), password, password_size, scan.mvcc_snapshot))
 	{
 	  /* the account has a password but it could not be read -- fail closed */
 	  *is_dba_group = false;
@@ -15601,6 +15609,10 @@ end:
   if (scan_started)
     {
       (void) heap_scancache_end (thread_p, &scan);
+    }
+  if (holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &account_snapshot);
     }
   if (borrowed_tran)
     {
