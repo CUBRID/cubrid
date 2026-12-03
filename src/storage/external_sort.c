@@ -73,8 +73,12 @@
  * (i.e., this number specifies the upper limit on the number of total input
  * or total output files at each stage of the merging process.
  */
-#define SORT_MAX_HALF_FILES      8
+#define SORT_MAX_HALF_FILES      4
 #define SORT_MAX_TOT_FILES      SORT_MAX_HALF_FILES * 2
+
+/* a parallel merge of SORT_PX_MERGE_FILES worker runs uses SORT_MAX_TOT_FILES temp file slots of a SORT_PARAM
+ * (sort_merge_queue_setup_ctx) */
+static_assert (SORT_PX_MERGE_FILES <= SORT_MAX_HALF_FILES, "SORT_PX_MERGE_FILES must not exceed SORT_MAX_HALF_FILES");
 
 /* Lower limit on the half of the total number of the temporary files.
  * The exact lower limit on total number of temp files is twice this number.

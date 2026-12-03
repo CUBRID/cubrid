@@ -208,10 +208,9 @@ enum
   QO_SERIAL_SCANS = 1,		/* the scans, so the nested-loop blocks they drive; a hash join decides itself */
   QO_SERIAL_ALL = 2		/* everything */
 };
-#define SORT_MERGE_FAN_IN 4.0	/* the merge passes of an external sort in the cost model. The executor
-				   merges up to SORT_MAX_HALF_FILES (8 since CBRD-28359) runs per pass
-				   (external_sort.c, server-only); the cost model keeps 4 so that no plan
-				   changes with it, pricing a sort of more than 4 runs a pass too high. */
+#define SORT_MERGE_FAN_IN 4.0	/* the executor merges at most SORT_MAX_HALF_FILES (4) runs per pass
+				   (external_sort.c); that file is server-only, so the value cannot be
+				   included here -- keep in sync manually. */
 #define SSCAN_DEFAULT_CARD 50
 /* The rows a LIMIT whose value the compilation does not see is assumed to stop at. Paging, the common use of a
  * host-variable LIMIT, takes 10 to 100 rows a page (CBRD-28454). A LIMIT priced by this guess is planned again under
