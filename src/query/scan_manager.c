@@ -193,7 +193,8 @@ static SCAN_CODE scan_heap_next_listed_row (THREAD_ENTRY * thread_p, HEAP_SCAN_I
 					    int is_peeking);
 static int scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec,
 				     XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-				     const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj, bool cached_ok);
+				     const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj,
+				     const EXPR_BATCH_HBUILD_MAP * hbuild, bool cached_ok);
 static SCAN_CODE scan_batch_iter_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_batch_rewind (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_batch_release_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp);
@@ -9677,9 +9678,9 @@ exit_on_error:
 int
 scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl,
 		 cubxasl::aggregate_list_node * agg_list, val_descr * vd, const EXPR_BATCH_GBY_MAP * gby,
-		 const valptr_list_node * proj)
+		 const valptr_list_node * proj, const EXPR_BATCH_HBUILD_MAP * hbuild)
 {
-  return scan_batch_open_internal (thread_p, scan_id, spec, xasl, agg_list, vd, gby, proj, false);
+  return scan_batch_open_internal (thread_p, scan_id, spec, xasl, agg_list, vd, gby, proj, hbuild, false);
 }
 
 /* The heap scan's data filter compiled as its first row compiles it (eval_data_filter ()).  The row path compiles
@@ -9710,7 +9711,8 @@ scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 static int
 scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec,
 			  XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-			  const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj, bool cached_ok)
+			  const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj,
+			  const EXPR_BATCH_HBUILD_MAP * hbuild, bool cached_ok)
 {
   HEAP_SCAN_ID *hsidp = &scan_id->s.hsid;
   SCAN_BATCH_KEEP *keep = (spec != NULL) ? spec->batch_keep : NULL;
@@ -9771,6 +9773,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
     ? hsidp->scan_pred.pred_expr->scan_prog : NULL;
   in.agg_list = agg_list;
   in.gby = gby;
+  in.hbuild = hbuild;
   in.proj = proj;
   in.pred_expr = hsidp->scan_pred.pred_expr;
   in.vd = vd;
@@ -9933,10 +9936,13 @@ scan_batch_keep_note (SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsidp, const 
   keep->pred_expr = hsidp->scan_pred.pred_expr;
   keep->agg_list = in->agg_list;
   keep->proj = in->proj;
+  keep->proj_prog = (in->proj != NULL && in->proj->eval_prog_state == 1) ? in->proj->eval_prog : NULL;
   keep->has_gby = (in->gby != NULL);
   keep->gby_prog = (in->gby != NULL) ? in->gby->proj_prog : NULL;
   keep->gby_n_aggs = (in->gby != NULL) ? in->gby->n_aggs : 0;
   keep->gby_n_keys = (in->gby != NULL) ? in->gby->n_keys : 0;
+  keep->has_hbuild = (in->hbuild != NULL);
+  keep->hbuild_key_cnt = (in->hbuild != NULL) ? in->hbuild->key_cnt : 0;
   keep->for_consumer = for_consumer;
   keep->pred_attr_cache = in->pred_attr_cache;
   keep->rest_attr_cache = in->rest_attr_cache;
@@ -9949,14 +9955,18 @@ static bool
 scan_batch_keep_matches (const SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsidp, const EXPR_BATCH_INPUTS * in,
 			 bool for_consumer)
 {
+  const void *cur_proj_prog = (in->proj != NULL && in->proj->eval_prog_state == 1) ? in->proj->eval_prog : NULL;
   return (OID_EQ (&keep->class_oid, &hsidp->cls_oid) && keep->scan_prog == in->scan_pred_compiled
 	  && keep->pred_expr == in->pred_expr && keep->agg_list == in->agg_list && keep->proj == in->proj
-	  && keep->has_gby == (in->gby != NULL)
+	  && keep->proj_prog == cur_proj_prog && keep->has_gby == (in->gby != NULL)
 	  && (in->gby == NULL
 	      || (keep->gby_prog == in->gby->proj_prog && keep->gby_n_aggs == in->gby->n_aggs
-		  && keep->gby_n_keys == in->gby->n_keys)) && keep->for_consumer == for_consumer
-	  && keep->pred_attr_cache == in->pred_attr_cache && keep->rest_attr_cache == in->rest_attr_cache
-	  && keep->vd == in->vd && !keep->has_rtf && in->rtf_list == NULL);
+		  && keep->gby_n_keys == in->gby->n_keys))
+	  && keep->has_hbuild == (in->hbuild != NULL)
+	  && (in->hbuild == NULL || keep->hbuild_key_cnt == in->hbuild->key_cnt)
+	  && keep->for_consumer == for_consumer && keep->pred_attr_cache == in->pred_attr_cache
+	  && keep->rest_attr_cache == in->rest_attr_cache && keep->vd == in->vd && !keep->has_rtf
+	  && in->rtf_list == NULL);
 }
 
 /* the keep's objects, not the keep: the next open fills it again */
@@ -10441,7 +10451,7 @@ scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_
     {
       return false;
     }
-  if (scan_batch_open_internal (thread_p, scan_id, spec, xasl, NULL, vd, NULL, NULL, true) != 1)
+  if (scan_batch_open_internal (thread_p, scan_id, spec, xasl, NULL, vd, NULL, NULL, NULL, true) != 1)
     {
       return false;
     }
@@ -10482,7 +10492,7 @@ scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TY
     {
       return false;
     }
-  if (scan_batch_open_internal (thread_p, scan_id, spec, xasl, NULL, vd, NULL, NULL, true) != 1)
+  if (scan_batch_open_internal (thread_p, scan_id, spec, xasl, NULL, vd, NULL, NULL, NULL, true) != 1)
     {
       return false;
     }

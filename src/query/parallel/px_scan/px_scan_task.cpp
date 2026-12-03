@@ -325,7 +325,7 @@ namespace parallel_scan
 		 * row path's write () does (qdata_link_shared_accumulators_by_cell ()) */
 		qdata_link_shared_accumulators (m_xasl->proc.buildvalue.agg_list, m_vd);
 		(void) scan_batch_open (&thread_ref, m_scan_id, m_xasl->spec_list, m_xasl, m_xasl->proc.buildvalue.agg_list,
-					m_vd, NULL, NULL);
+					m_vd, NULL, NULL, NULL);
 	      }
 	    else if (er_errid () == NO_ERROR && qexec_batch_filter_eligible (m_xasl))
 	      {
@@ -348,11 +348,21 @@ namespace parallel_scan
 		scan_batch_settle_filter (&thread_ref, m_scan_id);
 		if (m_xasl->type == HASHBUILD_PROC || m_xasl->proc.buildlist.groupby_list == NULL)
 		  {
+		    EXPR_BATCH_HBUILD_MAP hbuild_map;
+		    const EXPR_BATCH_HBUILD_MAP *hbuild_map_p = NULL;
 		    /* the output list's program settled as the first row's write () would settle it: the plan
 		     * computes the list's columns as vectors */
 		    (void) qdata_valptr_prog_settle (&thread_ref, m_xasl->outptr_list, m_vd);
+		    if (m_xasl->type == HASHBUILD_PROC)
+		      {
+			struct hjoin_px_build_worker *bw = m_result_handler->hashbuild_worker ();
+			if (bw != nullptr && hjoin_batch_build_init_map (m_xasl, bw, &hbuild_map))
+			  {
+			    hbuild_map_p = &hbuild_map;
+			  }
+		      }
 		    (void) scan_batch_open (&thread_ref, m_scan_id, m_xasl->spec_list, m_xasl, NULL, m_vd, NULL,
-					    m_xasl->outptr_list);
+					    m_xasl->outptr_list, hbuild_map_p);
 		  }
 		else
 		  {
@@ -367,7 +377,7 @@ namespace parallel_scan
 
 		    if (gby_map != NULL
 			&& scan_batch_open (&thread_ref, m_scan_id, m_xasl->spec_list, m_xasl,
-					    m_xasl->proc.buildlist.g_agg_list, m_vd, gby_map, NULL) == 1)
+					    m_xasl->proc.buildlist.g_agg_list, m_vd, gby_map, NULL, NULL) == 1)
 		      {
 			SCAN_BATCH_PROJECT row = { m_scan_id, emit_row, this, NULL };
 
@@ -712,12 +722,13 @@ namespace parallel_scan
 	    QDATA_AGG_CHUNK_STATE agg_state = { NULL, m_vd, false };
 	    SCAN_BATCH_PROJECT project_state = { m_scan_id, emit_row, this, m_xasl->outptr_list };
 	    SCAN_BATCH_PROJECT rows_state = { m_scan_id, emit_row_body, this, NULL };
+	    HJOIN_BATCH_BUILD_STATE hbuild_state = { m_xasl, m_vd, nullptr, &project_state };
 	    EXPR_CHUNK_NODE tail_node, eval_node;
 
 	    m_drain_stop = &stop;	/* this block's frame: emit_row_body () runs only in the expr_chunk_push () below */
 
-	    /* the chain: evaluation -> the worker's aggregate, its hash GROUP BY, or the projection into its
-	     * result handler */
+	    /* the chain: evaluation -> the worker's aggregate, its hash GROUP BY, its hash build,
+	     * or the projection into its result handler */
 	    if (m_batch_rows)
 	      {
 		/* the filter only: the kept rows, copied out of the page, through the row loop's body */
@@ -727,6 +738,11 @@ namespace parallel_scan
 	      {
 		agg_state.agg_list = m_xasl->proc.buildvalue.agg_list;
 		expr_chunk_node_init (&tail_node, "aggregate", qdata_agg_chunk_consume, &agg_state, NULL);
+	      }
+	    else if (m_xasl->type == HASHBUILD_PROC
+		     && (hbuild_state.px_worker = m_result_handler->hashbuild_worker ()) != nullptr)
+	      {
+		expr_chunk_node_init (&tail_node, "hash build", hjoin_batch_build_consume, &hbuild_state, NULL);
 	      }
 	    else if (m_batch_gby != nullptr)
 	      {

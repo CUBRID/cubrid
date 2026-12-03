@@ -475,6 +475,16 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  struct hjoin_px_build_worker *result_handler<result_type>::hashbuild_worker ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	return m_.is_hashbuild ? tl.build_worker : nullptr;
+      }
+    return nullptr;
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::write_finalize (THREAD_ENTRY *thread_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)

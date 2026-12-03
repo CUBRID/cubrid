@@ -74,6 +74,7 @@
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "qfile_tuple_layout.h"
 #include "query_hash_join.h"
 #include "query_opfunc.h"
 #include "query_sum_accumulator.h"
@@ -174,6 +175,15 @@ struct eb_rtf_slot
   int key_cnt;
   bool active;
   EB_RTF_KEY keys[HJOIN_RTF_MAX_KEYS];
+};
+
+typedef struct eb_hbuild_col EB_HBUILD_COL;
+struct eb_hbuild_col
+{
+  int vec;
+  int col;			/* plan->cols index for EB_STR, else -1 */
+  EXPR_BATCH_HBUILD_COL_KIND kind;
+  DB_TYPE dbtype;
 };
 
 /* The per-page loops read only these four words per vector; what a vector is made of
@@ -459,6 +469,12 @@ struct expr_batch_plan
   int n_proj_rows;		/* and the ones the row path evaluates */
   const void *proj_prog;	/* the output list's program the plan computes (EXPR_PROG), or NULL */
   const char *proj_why_not;	/* why the output list's program stays on the row path, or NULL */
+  EB_RTF_KEY *hbuild_keys;	/* dedicated HASHBUILD_PROC direct key hashers [n_hbuild_keys] */
+  int n_hbuild_keys;
+  EB_HBUILD_COL *hbuild_cols;	/* dedicated HASHBUILD_PROC direct output columns [n_hbuild_cols] */
+  int n_hbuild_cols;
+  bool hbuild_direct;		/* true when all keys & cols can be hashed/packed directly from vectors */
+  bool hbuild_all_fixed;	/* true when every hbuild_col is EB_HBC_FIXED_I64 or EB_HBC_FIXED_F64 */
 
   void *filter;			/* the compiled scan filter (EXPR_PRED) */
   EXPR_PROG *prog;		/* the aggregate operand program, when one is active */
@@ -2356,6 +2372,146 @@ eb_build_filter (EB_BUILD * b)
  * multi-column keys for exact-domain and compile-time fixed converted domains (integers, DATE, FLOAT/DOUBLE, fixed
  * NUMERIC scale-up, same-codeset CHAR/VARCHAR). Entries the batch cannot evaluate stay on the row path
  * (entry->in_batch = false) without declining unrelated filter terms. */
+static bool
+eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_DOMAIN * target_dom, EB_RTF_KEY * rk)
+{
+  const EB_VEC *v = &plan->vecs[vec];
+  DB_TYPE target_type = TP_DOMAIN_TYPE (target_dom);
+  DB_TYPE col_type = (DB_TYPE) v->dbtype;
+  int col_etype = v->etype;
+
+  rk->vec = vec;
+  rk->col = col;
+  rk->target_prec = 0;
+  rk->target_scale = 0;
+  rk->scale_diff = 0;
+  rk->target_collation = 0;
+  rk->outer_val = NULL;
+  rk->outer_kd = NULL;
+
+  switch (target_type)
+    {
+    case DB_TYPE_SMALLINT:
+      if (col_type == DB_TYPE_SMALLINT && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT16;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_INTEGER:
+      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER) && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT32;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_DATE:
+      if (col_type == DB_TYPE_DATE && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT32;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_BIGINT:
+      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+	  && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT64;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_FLOAT:
+      if (col_type == DB_TYPE_FLOAT && col_etype == EB_F64)
+	{
+	  rk->mode = EB_RTF_KEY_FLOAT;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_DOUBLE:
+      if ((col_type == DB_TYPE_FLOAT || col_type == DB_TYPE_DOUBLE) && col_etype == EB_F64)
+	{
+	  rk->mode = EB_RTF_KEY_DOUBLE_FROM_F;
+	  return true;
+	}
+      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+	  && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_DOUBLE_FROM_I;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_NUMERIC:
+      {
+	int tprec = target_dom->precision;
+	int tscale = target_dom->scale;
+	if (tprec <= 0 || tprec > 38 || tprec == DB_DEFAULT_NUMERIC_PRECISION || tscale < 0 || tscale > tprec)
+	  {
+	    return false;
+	  }
+	if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+	    && col_etype == EB_I64)
+	  {
+	    rk->mode = EB_RTF_KEY_NUM_FROM_I;
+	    rk->target_prec = tprec;
+	    rk->target_scale = tscale;
+	    rk->scale_diff = tscale;
+	    return true;
+	  }
+	if (col_type == DB_TYPE_NUMERIC && EB_IS_NUM (col_etype))
+	  {
+	    if (col >= 0)
+	      {
+		if (plan->cols[col].scale < 0 || tscale < plan->cols[col].scale)
+		  {
+		    return false;
+		  }
+		rk->scale_diff = tscale - plan->cols[col].scale;
+	      }
+	    else if (v->kind == EB_VK_SLOT || v->kind == EB_VK_SHARED)
+	      {
+		/* Per-row dynamic scale checked in eb_hbuild_hash_one_key (). */
+		rk->scale_diff = -1;
+	      }
+	    else if (v->scale >= 0 && tscale >= v->scale)
+	      {
+		rk->scale_diff = tscale - v->scale;
+	      }
+	    else
+	      {
+		return false;
+	      }
+	    rk->mode = EB_RTF_KEY_NUM_FROM_N;
+	    rk->target_prec = tprec;
+	    rk->target_scale = tscale;
+	    return true;
+	  }
+	return false;
+      }
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      if (col >= 0 && (col_type == DB_TYPE_CHAR || col_type == DB_TYPE_VARCHAR) && col_etype == EB_STR
+	  && plan->cols[col].codeset == TP_DOMAIN_CODESET (target_dom)
+	  && (target_dom->precision == TP_FLOATING_PRECISION_VALUE || target_dom->precision == DB_DEFAULT_PRECISION
+	      || plan->vsrc[vec].precision <= target_dom->precision))
+	{
+	  rk->mode = EB_RTF_KEY_STR;
+	  rk->target_collation = target_dom->collation_id;
+	  return true;
+	}
+      return false;
+
+    default:
+      return false;
+    }
+}
+
 static int
 eb_build_rtf_leaf (EB_BUILD * b)
 {
@@ -2443,146 +2599,9 @@ eb_build_rtf_leaf (EB_BUILD * b)
 	      break;
 	    }
 
-	  DB_TYPE col_type = (DB_TYPE) plan->vecs[vec].dbtype;
-	  int col_etype = plan->vecs[vec].etype;
-	  EB_RTF_KEY *rk = &slot.keys[k];
-	  rk->vec = vec;
-	  rk->col = col;
-	  rk->target_prec = 0;
-	  rk->target_scale = 0;
-	  rk->scale_diff = 0;
-	  rk->target_collation = 0;
-
-	  switch (target_type)
+	  if (!eb_bind_key_hash_mode (plan, vec, col, target_dom, &slot.keys[k]))
 	    {
-	    case DB_TYPE_SMALLINT:
-	      if (col_type == DB_TYPE_SMALLINT && col_etype == EB_I64)
-		{
-		  rk->mode = EB_RTF_KEY_INT16;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    case DB_TYPE_INTEGER:
-	      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER) && col_etype == EB_I64)
-		{
-		  rk->mode = EB_RTF_KEY_INT32;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    case DB_TYPE_DATE:
-	      if (col_type == DB_TYPE_DATE && col_etype == EB_I64)
-		{
-		  rk->mode = EB_RTF_KEY_INT32;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    case DB_TYPE_BIGINT:
-	      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
-		  && col_etype == EB_I64)
-		{
-		  rk->mode = EB_RTF_KEY_INT64;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    case DB_TYPE_FLOAT:
-	      if (col_type == DB_TYPE_FLOAT && col_etype == EB_F64)
-		{
-		  rk->mode = EB_RTF_KEY_FLOAT;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    case DB_TYPE_DOUBLE:
-	      if ((col_type == DB_TYPE_FLOAT || col_type == DB_TYPE_DOUBLE) && col_etype == EB_F64)
-		{
-		  rk->mode = EB_RTF_KEY_DOUBLE_FROM_F;
-		}
-	      else if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
-		       && col_etype == EB_I64)
-		{
-		  rk->mode = EB_RTF_KEY_DOUBLE_FROM_I;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    case DB_TYPE_NUMERIC:
-	      {
-		int tprec = target_dom->precision;
-		int tscale = target_dom->scale;
-		if (tprec <= 0 || tprec > 38 || tprec == DB_DEFAULT_NUMERIC_PRECISION || tscale < 0 || tscale > tprec)
-		  {
-		    ok = false;
-		    break;
-		  }
-		if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
-		    && col_etype == EB_I64)
-		  {
-		    rk->mode = EB_RTF_KEY_NUM_FROM_I;
-		    rk->target_prec = tprec;
-		    rk->target_scale = tscale;
-		    rk->scale_diff = tscale;
-		  }
-		else if (col_type == DB_TYPE_NUMERIC && EB_IS_NUM (col_etype) && plan->cols[col].scale >= 0
-			 && tscale >= plan->cols[col].scale)
-		  {
-		    rk->mode = EB_RTF_KEY_NUM_FROM_N;
-		    rk->target_prec = tprec;
-		    rk->target_scale = tscale;
-		    rk->scale_diff = tscale - plan->cols[col].scale;
-		  }
-		else
-		  {
-		    ok = false;
-		  }
-	      }
-	      break;
-
-	    case DB_TYPE_CHAR:
-	    case DB_TYPE_VARCHAR:
-	      if ((col_type == DB_TYPE_CHAR || col_type == DB_TYPE_VARCHAR) && col_etype == EB_STR
-		  && plan->cols[col].codeset == TP_DOMAIN_CODESET (target_dom)
-		  && (target_dom->precision == TP_FLOATING_PRECISION_VALUE
-		      || target_dom->precision == DB_DEFAULT_PRECISION
-		      || plan->vsrc[vec].precision <= target_dom->precision))
-		{
-		  rk->mode = EB_RTF_KEY_STR;
-		  rk->target_collation = target_dom->collation_id;
-		}
-	      else
-		{
-		  ok = false;
-		}
-	      break;
-
-	    default:
 	      ok = false;
-	      break;
-	    }
-
-	  if (!ok)
-	    {
 	      break;
 	    }
 	}
@@ -2816,6 +2835,190 @@ eb_build_proj (EB_BUILD * b)
   return NO_ERROR;
 }
 
+/* Direct vectorized hashing and MinimalTuple packing descriptor for HASHBUILD_PROC.
+ * Reuses vectors already built by eb_build_proj (), additionally admitting plain CHAR/VARCHAR columns
+ * via EB_STR. Any unsupported key conversion or output column type cleanly disables direct mode and
+ * rolls back newly added EB_STR columns so the chunk falls back to the row path (or declines when filterless). */
+static int
+eb_build_hbuild (EB_BUILD * b)
+{
+  EXPR_BATCH_PLAN *plan = b->plan;
+  const EXPR_BATCH_HBUILD_MAP *hb = b->in->hbuild;
+  const valptr_list_node *list = b->in->proj;
+  const QFILE_TUPLE_VALUE_TYPE_LIST *tl;
+  int n_vecs0 = plan->n_vecs;
+  int n_cols0 = plan->n_cols;
+  const char *why0 = b->why_not;
+  EB_RTF_KEY *keys = NULL;
+  EB_HBUILD_COL *hcols = NULL;
+  REGU_VARIABLE_LIST rl;
+  int col_cnt, col_idx = 0;
+  bool ok = true;
+  bool all_fixed = true;
+
+  if (hb == NULL || list == NULL || hb->key_cnt <= 0 || hb->key_domains == NULL || hb->type_list == NULL
+      || !hb->type_list->layout_ready || hb->type_list->type_cnt < hb->key_cnt)
+    {
+      return NO_ERROR;
+    }
+
+  tl = hb->type_list;
+  col_cnt = tl->type_cnt;
+  keys = (EB_RTF_KEY *) db_private_alloc (b->thread_p, sizeof (EB_RTF_KEY) * hb->key_cnt);
+  hcols = (EB_HBUILD_COL *) db_private_alloc (b->thread_p, sizeof (EB_HBUILD_COL) * col_cnt);
+  if (keys == NULL || hcols == NULL)
+    {
+      db_private_free_and_init (b->thread_p, keys);
+      db_private_free_and_init (b->thread_p, hcols);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (keys, 0, sizeof (EB_RTF_KEY) * hb->key_cnt);
+  memset (hcols, 0, sizeof (EB_HBUILD_COL) * col_cnt);
+
+  for (rl = list->valptrp; rl != NULL && col_idx < col_cnt; rl = rl->next)
+    {
+      const REGU_VARIABLE *regu = &rl->value;
+      const QFILE_COL_LAYOUT *cl;
+      const TP_DOMAIN *col_dom;
+      const EB_VEC *v;
+      const EB_VEC_SRC *vs;
+      int vec = -1;
+      int col = -1;
+
+      if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_HIDDEN_COLUMN))
+	{
+	  continue;
+	}
+
+      if (col_idx < plan->n_proj && plan->proj[col_idx].vec >= 0)
+	{
+	  vec = plan->proj[col_idx].vec;
+	}
+      else if (regu->type == TYPE_CONSTANT && regu->xasl == NULL)
+	{
+	  ATTR_ID attrid;
+	  HEAP_CACHE_ATTRINFO *attr_cache;
+
+	  if (eb_slot_lookup (b, regu->value.dbvalptr, &attrid, &attr_cache))
+	    {
+	      bool saved_allow_str = b->allow_str;
+	      b->allow_str = true;
+	      vec = eb_new_col_vec (b, attr_cache, attrid);
+	      b->allow_str = saved_allow_str;
+	      b->why_not = why0;
+	    }
+	}
+
+      if (vec < 0)
+	{
+	  ok = false;
+	  break;
+	}
+
+      v = &plan->vecs[vec];
+      vs = &plan->vsrc[vec];
+      col = (v->kind == EB_VK_COL || v->kind == EB_VK_PTR) ? eb_col_of_vec (plan, vec) : -1;
+      cl = &tl->column_layout_array[col_idx];
+      col_dom = tl->domp[col_idx];
+      if (col_dom == NULL || cl->type_id == DB_TYPE_VARIABLE || cl->type_id == DB_TYPE_NULL
+	  || v->dbtype != (DB_TYPE) cl->type_id)
+	{
+	  ok = false;
+	  break;
+	}
+
+      hcols[col_idx].vec = vec;
+      hcols[col_idx].col = (v->etype == EB_STR) ? col : -1;
+      hcols[col_idx].dbtype = (DB_TYPE) v->dbtype;
+
+      if (cl->kind == QFILE_COL_FIXED)
+	{
+	  if (v->etype == EB_I64
+	      && ((v->dbtype == DB_TYPE_SHORT && cl->size == OR_SHORT_SIZE)
+		  || (v->dbtype == DB_TYPE_INTEGER && cl->size == OR_INT_SIZE)
+		  || (v->dbtype == DB_TYPE_DATE && cl->size == OR_DATE_SIZE)
+		  || (v->dbtype == DB_TYPE_BIGINT && cl->size == OR_BIGINT_SIZE)))
+	    {
+	      hcols[col_idx].kind = EB_HBC_FIXED_I64;
+	    }
+	  else if (v->etype == EB_F64
+		   && ((v->dbtype == DB_TYPE_FLOAT && cl->size == OR_FLOAT_SIZE)
+		       || (v->dbtype == DB_TYPE_DOUBLE && cl->size == OR_DOUBLE_SIZE)))
+	    {
+	      hcols[col_idx].kind = EB_HBC_FIXED_F64;
+	    }
+	  else
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+      else
+	{
+	  all_fixed = false;
+	  if (v->etype == EB_STR)
+	    {
+	      if (col < 0 || plan->cols[col].codeset != TP_DOMAIN_CODESET (col_dom)
+		  || plan->cols[col].collation != col_dom->collation_id
+		  || (col_dom->precision != TP_FLOATING_PRECISION_VALUE && col_dom->precision != DB_DEFAULT_PRECISION
+		      && vs->precision > col_dom->precision))
+		{
+		  ok = false;
+		  break;
+		}
+	      hcols[col_idx].kind = EB_HBC_VAR_PACK;
+	    }
+	  else if (EB_IS_NUM (v->etype))
+	    {
+	      if (col_dom->precision != DB_DEFAULT_NUMERIC_PRECISION
+		  && !((v->kind == EB_VK_COL || vs->packed_domain) && vs->precision == col_dom->precision
+		       && vs->scale == col_dom->scale))
+		{
+		  ok = false;
+		  break;
+		}
+	      hcols[col_idx].kind = EB_HBC_VAR_PACK;
+	    }
+	  else
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+
+      if (col_idx < hb->key_cnt)
+	{
+	  const HJOIN_KEY_DOMAIN *kd = &hb->key_domains[col_idx];
+	  const TP_DOMAIN *target_dom = (kd->common_dom != NULL) ? kd->common_dom : kd->build_dom;
+	  if (target_dom == NULL || !eb_bind_key_hash_mode (plan, vec, col, target_dom, &keys[col_idx]))
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+
+      col_idx++;
+    }
+
+  if (!ok || col_idx != col_cnt)
+    {
+      plan->n_vecs = n_vecs0;
+      plan->n_cols = n_cols0;
+      b->why_not = why0;
+      db_private_free_and_init (b->thread_p, keys);
+      db_private_free_and_init (b->thread_p, hcols);
+      return NO_ERROR;
+    }
+
+  plan->hbuild_keys = keys;
+  plan->n_hbuild_keys = hb->key_cnt;
+  plan->hbuild_cols = hcols;
+  plan->n_hbuild_cols = col_cnt;
+  plan->hbuild_direct = true;
+  plan->hbuild_all_fixed = all_fixed;
+  return NO_ERROR;
+}
+
 /* Which columns are pointed (EB_VK_PTR) rather than decoded: a fixed-area column only raw
  * leaves read -- a comparison reads its cell with a byte swap, cheaper than writing and
  * reading it back -- and a NUMERIC with a single consumer, a raw leaf or an arithmetic step
@@ -2884,6 +3087,10 @@ eb_choose_pointed (EXPR_BATCH_PLAN * plan)
       for (i = 0; i < plan->n_proj; i++)
 	{
 	  other_uses += (plan->proj[i].vec == col->vec);
+	}
+      for (i = 0; i < plan->n_hbuild_cols; i++)
+	{
+	  other_uses += (plan->hbuild_cols[i].vec == col->vec);
 	}
       for (i = 0; i < plan->n_shared; i++)
 	{
@@ -3992,6 +4199,10 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
   else if (rc == NO_ERROR && in->proj != NULL)
     {
       rc = eb_build_proj (&b);
+      if (rc == NO_ERROR && in->hbuild != NULL)
+	{
+	  rc = eb_build_hbuild (&b);
+	}
     }
   if (rc == NO_ERROR)
     {
@@ -4006,14 +4217,17 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
 	  rc = eb_decline (&b, "the recursion limit reaches the expressions");
 	}
     }
-  if (rc == NO_ERROR && in->agg_list == NULL && plan->n_raw_kids == 0 && plan->n_rtfs == 0 && plan->proj_prog == NULL)
+  if (rc == NO_ERROR && in->agg_list == NULL && !plan->hbuild_direct && plan->n_raw_kids == 0 && plan->n_rtfs == 0
+      && plan->proj_prog == NULL)
     {
       /* a projection gains from a filter term the batch runs as arrays -- a raw leaf, or the runtime filter's
        * lookup (eb_build_rtf_leaf ()), whose dropped rows leave before any column but the key is read -- or from
-       * its program run as vectors */
+       * its program run as vectors; a direct HASHBUILD_PROC also gains without a filter by hashing and packing
+       * build tuples straight from vectors */
       rc = eb_decline (&b, "no filter term the batch runs as arrays");
     }
-  if (rc == NO_ERROR && plan->n_cols == 0 && plan->n_kids > 0 && plan->n_shared_used == 0 && plan->n_proj_vec == 0)
+  if (rc == NO_ERROR && !plan->hbuild_direct && plan->n_cols == 0 && plan->n_kids > 0 && plan->n_shared_used == 0
+      && plan->n_proj_vec == 0)
     {
       /* a filter of ROW terms only, no value of it read as a vector: nothing for the batch to do per page */
       rc = eb_decline (&b, "no column the batch decodes");
@@ -4109,6 +4323,8 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
   db_private_free_and_init (thread_p, plan->keys);
   db_private_free_and_init (thread_p, plan->shared);
   db_private_free_and_init (thread_p, plan->proj);
+  db_private_free_and_init (thread_p, plan->hbuild_keys);
+  db_private_free_and_init (thread_p, plan->hbuild_cols);
   db_private_free_and_init (thread_p, plan);
 }
 
@@ -6562,6 +6778,346 @@ expr_batch_proj_row (const EXPR_BATCH_PLAN * plan, int r, valptr_list_node * lis
     {
       list->eval_prog_row_external = true;
     }
+  return true;
+}
+
+bool
+expr_batch_hbuild_direct (const EXPR_BATCH_PLAN * plan)
+{
+  return plan != NULL && plan->hbuild_direct;
+}
+
+bool
+expr_batch_hbuild_all_fixed (const EXPR_BATCH_PLAN * plan)
+{
+  return plan != NULL && plan->hbuild_direct && plan->hbuild_all_fixed;
+}
+
+int
+expr_batch_hbuild_col_count (const EXPR_BATCH_PLAN * plan)
+{
+  return (plan != NULL && plan->hbuild_direct) ? plan->n_hbuild_cols : 0;
+}
+
+void
+expr_batch_hbuild_col_views (const EXPR_BATCH_PLAN * plan, EXPR_BATCH_HBUILD_COL_VIEW * views, int max_cols)
+{
+  int n = MIN (plan->n_hbuild_cols, max_cols);
+
+  for (int i = 0; i < n; i++)
+    {
+      const EB_HBUILD_COL *hc = &plan->hbuild_cols[i];
+      const EB_VEC *v = &plan->vecs[hc->vec];
+
+      views[i].kind = hc->kind;
+      views[i].dbtype = hc->dbtype;
+      views[i].is_scalar = (v->kind == EB_VK_SCALAR);
+      views[i].data = (hc->kind != EB_HBC_VAR_PACK) ? v->data : NULL;
+      views[i].isnull = (hc->kind != EB_HBC_VAR_PACK) ? v->isnull : NULL;
+    }
+}
+
+/* Hash one decoded/expression/string key vector element matching qdata_hash_scan_value(..., UINT_MAX).
+ * Returns 1 with *tmp_out set, 0 if NULL, -1 to fallback chunk atomically to the row path. */
+static inline int
+eb_hbuild_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const EB_RTF_KEY * rk, int r,
+			unsigned int *tmp_out)
+{
+  const EB_VEC *v = &plan->vecs[rk->vec];
+
+  if (rk->mode == EB_RTF_KEY_STR)
+    {
+      return eb_rtf_hash_one_key (plan, batch, rk, r, tmp_out);
+    }
+
+  const int idx = EB_IDX (v, r);
+  if (v->isnull[idx])
+    {
+      return 0;
+    }
+
+  switch (rk->mode)
+    {
+    case EB_RTF_KEY_INT16:
+      *tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) (short) ((const int64_t *) v->data)[idx]);
+      return 1;
+
+    case EB_RTF_KEY_INT32:
+      *tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) ((const int64_t *) v->data)[idx]);
+      return 1;
+
+    case EB_RTF_KEY_INT64:
+      {
+	int64_t iv = ((const int64_t *) v->data)[idx];
+	unsigned int x = (unsigned int) (iv >> 32);
+	unsigned int y = (unsigned int) (uint64_t) iv;
+	*tmp_out = eb_rtf_shiftmult32 (x ^ y);
+	return 1;
+      }
+
+    case EB_RTF_KEY_FLOAT:
+      {
+	float fv = (float) ((const double *) v->data)[idx];
+	if (fv == 0.0f)
+	  {
+	    fv = 0.0f;
+	  }
+	else if (isnan (fv))
+	  {
+	    fv = NAN;
+	  }
+	unsigned int x = 0;
+	memcpy (&x, &fv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 (x & 0xFFFFFFF0u);
+	return 1;
+      }
+
+    case EB_RTF_KEY_DOUBLE_FROM_F:
+    case EB_RTF_KEY_DOUBLE_FROM_I:
+      {
+	double dv = (rk->mode == EB_RTF_KEY_DOUBLE_FROM_I) ? (double) ((const int64_t *) v->data)[idx]
+	  : ((const double *) v->data)[idx];
+	if (dv == 0.0)
+	  {
+	    dv = 0.0;
+	  }
+	else if (isnan (dv))
+	  {
+	    dv = NAN;
+	  }
+	unsigned int x[2];
+	memcpy (x, &dv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 ((x[0] & 0xFFFFFFF0u) ^ (x[1] & 0xFFFFFFF0u));
+	return 1;
+      }
+
+    case EB_RTF_KEY_NUM_FROM_I:
+    case EB_RTF_KEY_NUM_FROM_N:
+      {
+	uint128_t mag = 0;
+	int sd = rk->scale_diff;
+	if (rk->mode == EB_RTF_KEY_NUM_FROM_I)
+	  {
+	    int64_t iv = ((const int64_t *) v->data)[idx];
+	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
+	  }
+	else
+	  {
+	    int row_scale = 0;
+	    __int128 c = eb_num_signed (v, idx, &row_scale);
+	    if (sd < 0)
+	      {
+		if (row_scale < 0 || row_scale > rk->target_scale)
+		  {
+		    return -1;
+		  }
+		sd = rk->target_scale - row_scale;
+	      }
+	    mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
+	  }
+
+	uint128_t limit = (uint128_t) eb_pow10_i128 (rk->target_prec);
+	if (sd > 0)
+	  {
+	    uint128_t mul = (uint128_t) eb_pow10_i128 (sd);
+	    if (mul == 0 || mag > (limit - 1) / mul)
+	      {
+		return -1;
+	      }
+	    mag *= mul;
+	  }
+	if (mag >= limit)
+	  {
+	    return -1;
+	  }
+
+	unsigned char buf[DB_NUMERIC_BUF_SIZE];
+	for (int bi = DB_NUMERIC_BUF_SIZE - 1; bi >= 0; bi--)
+	  {
+	    buf[bi] = (unsigned char) (mag & 0xFFu);
+	    mag >>= 8;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 (numeric_repr_fold32 (buf));
+	return 1;
+      }
+
+    default:
+      return -1;
+    }
+}
+
+int
+expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int *kept_rows, UINT32 * kept_h32,
+			      int *n_kept_out, int *n_null_out)
+{
+  const int *sel = batch->sel;
+  const int n_sel = batch->n_sel;
+  const int key_cnt = plan->n_hbuild_keys;
+  int n_kept = 0;
+  int n_null = 0;
+
+  if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT32
+      && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR)
+    {
+      const EB_VEC *v = &plan->vecs[plan->hbuild_keys[0].vec];
+      const int64_t *vals = (const int64_t *) v->data;
+      const unsigned char *isnull = v->isnull;
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  if (isnull[r])
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = eb_rtf_shiftmult32 ((unsigned int) (int) vals[r]);
+	  n_kept++;
+	}
+    }
+  else if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT64
+	   && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR)
+    {
+      const EB_VEC *v = &plan->vecs[plan->hbuild_keys[0].vec];
+      const int64_t *vals = (const int64_t *) v->data;
+      const unsigned char *isnull = v->isnull;
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  if (isnull[r])
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  int64_t iv = vals[r];
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = eb_rtf_shiftmult32 (((unsigned int) (iv >> 32)) ^ ((unsigned int) (uint64_t) iv));
+	  n_kept++;
+	}
+    }
+  else if (key_cnt == 2 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT32
+	   && plan->hbuild_keys[1].mode == EB_RTF_KEY_INT32
+	   && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR
+	   && plan->vecs[plan->hbuild_keys[1].vec].kind != EB_VK_SCALAR)
+    {
+      const int64_t *v0 = (const int64_t *) plan->vecs[plan->hbuild_keys[0].vec].data;
+      const unsigned char *n0 = plan->vecs[plan->hbuild_keys[0].vec].isnull;
+      const int64_t *v1 = (const int64_t *) plan->vecs[plan->hbuild_keys[1].vec].data;
+      const unsigned char *n1 = plan->vecs[plan->hbuild_keys[1].vec].isnull;
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  if (n0[r] | n1[r])
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  UINT32 h0 = eb_rtf_shiftmult32 ((unsigned int) (int) v0[r]);
+	  UINT32 h1 = eb_rtf_shiftmult32 ((unsigned int) (int) v1[r]);
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = eb_rtf_fold_step (h0, h1);
+	  n_kept++;
+	}
+    }
+  else
+    {
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  unsigned int h32 = 0;
+	  bool is_null = false;
+	  for (int k = 0; k < key_cnt; k++)
+	    {
+	      unsigned int tmp = 0;
+	      int got = eb_hbuild_hash_one_key (plan, batch, &plan->hbuild_keys[k], r, &tmp);
+	      if (got < 0)
+		{
+		  return eb_fallback (plan, "a hash build key the batch does not hash");
+		}
+	      if (got == 0)
+		{
+		  is_null = true;
+		  break;
+		}
+	      h32 = eb_rtf_fold_step (h32, tmp);
+	    }
+	  if (is_null)
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = h32;
+	  n_kept++;
+	}
+    }
+
+  /* Pre-validate (and decompress into scratch) any EB_STR payload columns before the consumer mutates state,
+   * guaranteeing atomic EXPR_BATCH_FALLBACK with zero partial inserts. */
+  if (!plan->hbuild_all_fixed && n_kept > 0)
+    {
+      for (int c = key_cnt; c < plan->n_hbuild_cols; c++)
+	{
+	  int col_idx = plan->hbuild_cols[c].col;
+	  if (col_idx < 0)
+	    {
+	      continue;
+	    }
+	  const EB_COL *col = &plan->cols[col_idx];
+	  for (int m = 0; m < n_kept; m++)
+	    {
+	      int r = kept_rows[m];
+	      const char *str = NULL;
+	      int len = 0;
+	      if (eb_cell_str (col, r, eb_col_loc (plan, batch, col_idx, r), &batch->layout[r], &str, &len) < 0)
+		{
+		  return eb_fallback (plan, "a string column the batch does not decode");
+		}
+	    }
+	}
+    }
+
+  *n_kept_out = n_kept;
+  *n_null_out = n_null;
+  return NO_ERROR;
+}
+
+bool
+expr_batch_hbuild_pack_col (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col_idx, int r, DB_VALUE * out)
+{
+  const EB_HBUILD_COL *hc = &plan->hbuild_cols[col_idx];
+  const EB_VEC *v = &plan->vecs[hc->vec];
+
+  if (v->etype == EB_STR)
+    {
+      const EB_COL *col = &plan->cols[hc->col];
+      const EB_VEC_SRC *vs = &plan->vsrc[hc->vec];
+      const char *str = NULL;
+      int len = 0;
+      int got = eb_cell_str (col, r, eb_col_loc (plan, batch, hc->col, r), &batch->layout[r], &str, &len);
+      assert (got >= 0);
+      if (got <= 0)
+	{
+	  db_make_null (out);
+	  return false;
+	}
+      if (hc->dbtype == DB_TYPE_CHAR)
+	{
+	  db_make_char (out, vs->precision, str, len, col->codeset, col->collation);
+	}
+      else
+	{
+	  db_make_varchar (out, vs->precision, str, len, col->codeset, col->collation);
+	}
+      return true;
+    }
+
+  if (v->isnull[EB_IDX (v, r)])
+    {
+      db_make_null (out);
+      return false;
+    }
+  eb_pack_dbv (plan, v, r, out);
   return true;
 }
 

@@ -249,6 +249,25 @@ extern int hjoin_px_build_leader_finalize (THREAD_ENTRY * thread_p, XASL_NODE * 
 extern void hjoin_px_build_workers_destroy (THREAD_ENTRY * thread_p, struct hjoin_px_build_worker **workers,
 					    int n_workers);
 
+/* Dedicated EXPR_CHUNK_NODE batch consumer for HASHBUILD_PROC (serial + parallel). */
+struct expr_batch_hbuild_map;
+struct expr_chunk_node;
+struct expr_batch_plan;
+struct expr_batch;
+struct scan_batch_project;
+typedef struct hjoin_batch_build_state HJOIN_BATCH_BUILD_STATE;
+struct hjoin_batch_build_state
+{
+  XASL_NODE *build_xasl;	/* leader or worker clone HASHBUILD_PROC */
+  VAL_DESCR *vd;
+  struct hjoin_px_build_worker *px_worker;	/* NULL for serial build */
+  struct scan_batch_project *fallback;	/* row-path fallback when !expr_batch_hbuild_direct () */
+};
+extern bool hjoin_batch_build_init_map (XASL_NODE * build_xasl, struct hjoin_px_build_worker *px_worker,
+					struct expr_batch_hbuild_map *map_out);
+extern int hjoin_batch_build_consume (THREAD_ENTRY * thread_p, struct expr_chunk_node *node,
+				      struct expr_batch_plan *plan, struct expr_batch *batch);
+
 /* TARGET_HASH_PROBE lifecycle (serial + parallel px_scan) */
 extern int hjoin_probe_open (THREAD_ENTRY * thread_p, XASL_NODE * probe_xasl, XASL_NODE * root_xasl, QUERY_ID query_id,
 			     VAL_DESCR * vd);

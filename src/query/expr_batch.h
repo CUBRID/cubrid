@@ -69,6 +69,8 @@ struct val_descr;
 struct val_list_node;
 struct xasl_node;
 struct hjoin_rtf_list;
+struct hjoin_key_domain;
+struct qfile_tuple_value_type_list;
 struct valptr_list_node;
 namespace cubxasl
 {
@@ -115,6 +117,32 @@ struct expr_batch_gby_map
   DB_VALUE *const *key_slot;	/* per key: the key column's value-list slot */
 };
 
+/* A HASHBUILD_PROC over the scan: key domains and MinimalTuple layout for direct vectorized hashing and packing. */
+typedef struct expr_batch_hbuild_map EXPR_BATCH_HBUILD_MAP;
+struct expr_batch_hbuild_map
+{
+  int key_cnt;
+  const struct hjoin_key_domain *key_domains;	/* [key_cnt] */
+  const struct qfile_tuple_value_type_list *type_list;	/* MinimalTuple column layouts */
+};
+
+typedef enum expr_batch_hbuild_col_kind
+{
+  EB_HBC_FIXED_I64 = 0,		/* int64_t data[] + isnull[] -> SHORT/INTEGER/BIGINT/DATE */
+  EB_HBC_FIXED_F64,		/* double data[] + isnull[] -> FLOAT/DOUBLE */
+  EB_HBC_VAR_PACK		/* NUMERIC / CHAR / VARCHAR: packed via expr_batch_hbuild_pack_col () */
+} EXPR_BATCH_HBUILD_COL_KIND;
+
+typedef struct expr_batch_hbuild_col_view EXPR_BATCH_HBUILD_COL_VIEW;
+struct expr_batch_hbuild_col_view
+{
+  EXPR_BATCH_HBUILD_COL_KIND kind;
+  DB_TYPE dbtype;
+  bool is_scalar;
+  const void *data;		/* EB_HBC_FIXED_I64: const int64_t *; EB_HBC_FIXED_F64: const double * */
+  const unsigned char *isnull;
+};
+
 /* what the plan is built from: the worker's own clone state, settled for this execution */
 typedef struct expr_batch_inputs EXPR_BATCH_INPUTS;
 struct expr_batch_inputs
@@ -130,6 +158,7 @@ struct expr_batch_inputs
 						 * NULL: a projection, which takes the rows the filter keeps */
   struct val_descr *vd;
   const EXPR_BATCH_GBY_MAP *gby;	/* a hash GROUP BY's mapping (agg_list is its g_agg_list), or NULL */
+  const EXPR_BATCH_HBUILD_MAP *hbuild;	/* a HASHBUILD_PROC's direct build mapping (with proj == outptr_list), or NULL */
   /* a projecting block's output list (agg_list NULL, gby NULL), its program settled for this execution
    * (qdata_valptr_prog_settle ()): the plan computes its columns as vectors where it can (expr_batch_proj_row ()) */
   const struct valptr_list_node *proj;
@@ -213,6 +242,15 @@ extern DB_TYPE expr_batch_agg_type (const EXPR_BATCH_PLAN * plan, int node_ord);
 extern bool expr_batch_proj_active (const EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_proj_needs_values (const EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_proj_row (const EXPR_BATCH_PLAN * plan, int r, struct valptr_list_node *list, bool columns_too);
+/* Dedicated HASHBUILD_PROC batch consumer accessors (EXPR_BATCH_INPUTS.hbuild). */
+extern bool expr_batch_hbuild_direct (const EXPR_BATCH_PLAN * plan);
+extern bool expr_batch_hbuild_all_fixed (const EXPR_BATCH_PLAN * plan);
+extern int expr_batch_hbuild_col_count (const EXPR_BATCH_PLAN * plan);
+extern void expr_batch_hbuild_col_views (const EXPR_BATCH_PLAN * plan, EXPR_BATCH_HBUILD_COL_VIEW * views, int max_cols);
+extern int expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int *kept_rows,
+					 UINT32 * kept_h32, int *n_kept_out, int *n_null_out);
+extern bool expr_batch_hbuild_pack_col (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col_idx, int r,
+					DB_VALUE * out);
 /* Row r of the chunk goes to the row path's consumers (its values read into the value list, its tuple built by
  * the row path's programs): the values the filter computed for it and shares with those programs, back into the
  * filter's slots, where the row path's programs read them.  Nothing to do for a plan without shared values. */

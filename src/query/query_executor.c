@@ -11966,7 +11966,7 @@ qexec_set_expr_share_spec (XASL_NODE * xasl, ACCESS_SPEC_TYPE * spec)
     {
       return;
     }
-  if (xasl->type == BUILDLIST_PROC && xasl->outptr_list != NULL)
+  if ((xasl->type == BUILDLIST_PROC || xasl->type == HASHBUILD_PROC) && xasl->outptr_list != NULL)
     {
       xasl->outptr_list->eval_prog_share_spec = spec;
     }
@@ -18395,16 +18395,21 @@ qexec_batch_scan (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
   QDATA_AGG_CHUNK_STATE agg_state = { NULL, &xasl_state->vd, true };
   QEXEC_BATCH_EMIT emit_state = { xasl, xasl_state, tplrec };
   SCAN_BATCH_PROJECT project_state = { s_id, qexec_batch_emit_row, &emit_state, xasl->outptr_list };
+  HJOIN_BATCH_BUILD_STATE hbuild_state = { xasl, &xasl_state->vd, NULL, &project_state };
   QEXEC_BATCH_GBY *gby = NULL;
   EXPR_CHUNK_NODE tail_node, eval_node;
   SCAN_CODE code;
 
-  /* the chain: evaluation (filter, operand steps) -> the aggregate, the hash GROUP BY, or the projection into
-   * the list file */
+  /* the chain: evaluation (filter, operand steps) -> the aggregate, the hash GROUP BY, the hash build,
+   * or the projection into the list file */
   if (xasl->type == BUILDVALUE_PROC)
     {
       agg_state.agg_list = xasl->proc.buildvalue.agg_list;
       expr_chunk_node_init (&tail_node, "aggregate", qdata_agg_chunk_consume, &agg_state, NULL);
+    }
+  else if (xasl->type == HASHBUILD_PROC && xasl->proc.hashbuild.build_state != NULL)
+    {
+      expr_chunk_node_init (&tail_node, "hash build", hjoin_batch_build_consume, &hbuild_state, NULL);
     }
   else if (xasl->type == BUILDLIST_PROC && xasl->proc.buildlist.groupby_list != NULL)
     {
@@ -18728,6 +18733,8 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	{
 	  cubxasl::aggregate_list_node * agg_list = NULL;
 	  EXPR_BATCH_GBY_MAP *gby_map = NULL;
+	  EXPR_BATCH_HBUILD_MAP hbuild_map;
+	  const EXPR_BATCH_HBUILD_MAP *hbuild_map_p = NULL;
 	  const valptr_list_node *proj = NULL;
 	  int opened;
 
@@ -18743,6 +18750,10 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	      /* a projection (or hash build input): its output list, the program settled as the first row would settle it */
 	      proj = xasl->outptr_list;
 	      (void) qdata_valptr_prog_settle (thread_p, xasl->outptr_list, &xasl_state->vd);
+	      if (xasl->type == HASHBUILD_PROC && hjoin_batch_build_init_map (xasl, NULL, &hbuild_map))
+		{
+		  hbuild_map_p = &hbuild_map;
+		}
 	    }
 	  else
 	    {
@@ -18757,7 +18768,7 @@ qexec_intprt_fnc (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	    }
 	  opened = (agg_list != NULL && gby_map == NULL && xasl->type == BUILDLIST_PROC) ? 0
 	    : scan_batch_open (thread_p, &xasl->curr_spec->s_id, xasl->curr_spec, xasl, agg_list, &xasl_state->vd,
-			       gby_map, proj);
+			       gby_map, proj, hbuild_map_p);
 	  qexec_batch_gby_map_destroy (thread_p, gby_map);
 	  if (opened == 1)
 	    {

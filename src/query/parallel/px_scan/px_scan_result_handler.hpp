@@ -75,6 +75,7 @@ namespace parallel_scan
        * goes to, and this worker's copy of the table's state brought in line after the node changed it */
       QFILE_LIST_ID *gby_list ();
       void gby_sync ();
+      struct hjoin_px_build_worker *hashbuild_worker ();
       void set_orig_vd (VAL_DESCR *orig_vd);
       void set_worker_manager (void *worker_manager_p);
       /* the workers add rows to a hash build that already holds the rows of its first scan */

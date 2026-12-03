@@ -135,10 +135,13 @@ struct scan_batch_keep
   const PRED_EXPR *pred_expr;
   const void *agg_list;
   const void *proj;
+  const void *proj_prog;
   const void *gby_prog;		/* a hash GROUP BY's mapping: its program and counts (the map itself is made per open) */
   int gby_n_aggs;
   int gby_n_keys;
   bool has_gby;
+  bool has_hbuild;
+  int hbuild_key_cnt;
   bool for_consumer;		/* opened by a consumer (scan_batch_open ()), not by a filter iterator */
   HEAP_CACHE_ATTRINFO *pred_attr_cache;
   HEAP_CACHE_ATTRINFO *rest_attr_cache;
@@ -873,9 +876,11 @@ extern void scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id
 /* the consumer's block: any hash join runtime filters on it (xasl->rtf_list) become trailing filter terms; proj is
  * a projecting block's output list (its program settled), whose columns the plan computes as vectors.  The spec
  * keeps the plan between the scan's opens (SCAN_BATCH_KEEP) */
+struct expr_batch_hbuild_map;
 extern int scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
 			    struct xasl_node *xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-			    const struct expr_batch_gby_map *gby, const struct valptr_list_node *proj);
+			    const struct expr_batch_gby_map *gby, const struct valptr_list_node *proj,
+			    const struct expr_batch_hbuild_map *hbuild);
 /* the spec's kept plan and what the scan still holds of the batch, for good: the end of the execution
  * (qexec_clear_xasl ()), on the thread that executed the clone */
 extern void scan_batch_keep_free (THREAD_ENTRY * thread_p, struct access_spec_node *spec);
