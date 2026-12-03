@@ -640,7 +640,7 @@ typedef struct heap_classrepr_pins HEAP_CLASSREPR_PINS;
 struct heap_classrepr_pins
 {
   int depth;			/* query executions running on this thread, nested */
-  int count;
+  int count;			/* slots of pin[] in use */
   HEAP_CLASSREPR_PIN pin[HEAP_CLASSREPR_PIN_MAX];
 };
 
@@ -1846,11 +1846,12 @@ heap_classrepr_restart_cache (void)
  * heap_classrepr_free () - Free a class representation
  *   return: NO_ERROR
  *   classrep(in): The class representation structure
- *   idx_incache(in): An index if the desired class representation is part of
- *                    the cache, otherwise -1 (no part of cache)
+ *   idx_incache(in/out): An index if the desired class representation is part of
+ *                    the cache, otherwise -1 (no part of cache); -1 on return
  *
- * Note: Free a class representation. A representation the running query
- * execution lent (see heap_classrepr_get ()) goes back to its pin.
+ * Note: Free a class representation. While the running query execution
+ * has loans of it out, a representation the execution keeps pinned goes
+ * back to the pin (see heap_classrepr_take_back ()).
  * Otherwise, if the class representation was
  * part of the class representation cache, the fix count is
  * decremented and the class representation will continue be
@@ -2283,10 +2284,10 @@ end:
  *   idx_incache(out): An index if the desired class representation is part
  *                    of the cache
  *
- * Note: Inside a query execution the latest representation asked for without the class record is lent from the
- *	 execution's pin (heap_classrepr_pin_begin ()), not fixed for the caller.  Free it on the thread that got it: a
- *	 free on another thread drops a fix the pin still holds, and the cache may give the entry to another class
- *	 while the execution uses it.
+ * Note: Inside a query execution the latest representation asked for without the class record may be lent from the
+ *	 execution's pin (heap_classrepr_pin_begin ()) instead of fixed for the caller.  Free it on the thread that
+ *	 got it: a free on another thread drops a fix the pin still holds, and the cache may give the entry to another
+ *	 class while the execution uses it.
  */
 OR_CLASSREP *
 heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
@@ -2335,16 +2336,23 @@ heap_classrepr_pin_end (void)
   for (i = 0; i < pins->count; i++)
     {
       pin = &pins->pin[i];
+      cache_entry = &heap_Classrepr->area[pin->idx_incache];
+#if !defined (NDEBUG)
+      /* fails when a loan was freed on another thread: that free took the pin's fix, so the entry may have been
+       * released, reset or given to another class while the execution used it */
+      pthread_mutex_lock (&cache_entry->mutex);
+      assert (cache_entry->fcnt >= 1 && OID_EQ (&cache_entry->class_oid, &pin->class_oid)
+	      && cache_entry->repr != NULL && cache_entry->last_reprid > NULL_REPRID
+	      && cache_entry->repr[cache_entry->last_reprid] == pin->repr);
+      pthread_mutex_unlock (&cache_entry->mutex);
+#endif
       if (pin->lent == 0)
 	{
 	  (void) heap_classrepr_free_to_cache (pin->repr, &pin->idx_incache);
 	  continue;
 	}
 
-      cache_entry = &heap_Classrepr->area[pin->idx_incache];
       pthread_mutex_lock (&cache_entry->mutex);
-      /* a loan freed on another thread took the pin's fix, and the entry may hold another class by now */
-      assert (cache_entry->fcnt >= 1 && OID_EQ (&cache_entry->class_oid, &pin->class_oid));
       cache_entry->fcnt += pin->lent - 1;
       pthread_mutex_unlock (&cache_entry->mutex);
     }
@@ -2398,8 +2406,8 @@ heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_in
  *   classrep(in): the representation being freed
  *   idx_incache(in): its cache index
  *
- * Note: a fix of the same entry taken through the cache is taken back as a loan just the same.  Loans and fixes of
- *	 one entry are interchangeable, so the counts balance when the execution ends.
+ * Note: a fix of the same representation taken through the cache is taken back as a loan just the same.  Loans and
+ *	 fixes of one representation are interchangeable, so the counts balance when the execution ends.
  */
 static bool
 heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache)
