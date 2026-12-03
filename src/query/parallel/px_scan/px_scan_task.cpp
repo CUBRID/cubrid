@@ -1692,7 +1692,8 @@ namespace parallel_scan
    *   thread_ref(in): the worker's thread entry
    *
    * Behavior:
-   *   - The leader executed each such subquery and built its hash (eval_hash_lookup_prepare ()).
+   *   - The leader executed each such subquery whose list can get a hash, and built the hash
+   *     (eval_hash_lookup_prepare ()).
    *   - The clone reads both in place of executing the subquery and building a hash itself.
    *   - unbind_lookup_lists () gives them back.
    *

@@ -80,6 +80,7 @@ static DB_LOGICAL eval_some_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item,
 static DB_LOGICAL eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id,
 					 REL_OP rel_operator, const DOMAIN_COMPARE * compare, const val_descr * vd,
 					 XASL_NODE * subquery);
+STATIC_INLINE bool eval_is_hash_lookup_subquery (const XASL_NODE * subquery) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID * list_id)
   __attribute__ ((ALWAYS_INLINE));
 static DB_LOGICAL eval_all_list_eval (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id,
@@ -1125,24 +1126,38 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
 }
 
 /*
+ * eval_is_hash_lookup_subquery () - whether a subquery may get a hash, by what is known before it executes
+ *   return: true for an uncorrelated subquery without XASL_NO_HASH_LOOKUP
+ *   subquery(in): the subquery
+ *
+ * Reason:
+ *   A correlated subquery executes again for each outer row, so its list is seldom looked up twice.
+ */
+STATIC_INLINE bool
+eval_is_hash_lookup_subquery (const XASL_NODE * subquery)
+{
+  assert (subquery != NULL);
+
+  return XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP);
+}
+
+/*
  * eval_is_hash_lookup_candidate () - whether a subquery's list may get a hash for its R_EQ lookups
- *   return: true for an uncorrelated subquery's list of one column without XASL_NO_HASH_LOOKUP
+ *   return: true for a list of one column of a subquery eval_is_hash_lookup_subquery () takes
  *   subquery(in): the subquery
  *   list_id(in): the subquery's list
  *
  * Reason:
- *   - A correlated subquery executes again for each outer row, so its list is seldom looked up twice.
+ *   - The list's column count is known only after the subquery executes: the unpacked list_id has no type list.
  *   - hash_lookup_get () decides by the comparison.
  *   - A PX hash join worker evaluates no term with a subquery: plan_generation.c keeps it out of the join's predicates.
  */
 STATIC_INLINE bool
 eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID * list_id)
 {
-  assert (subquery != NULL);
   assert (list_id != NULL);
 
-  return XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL) && !XASL_IS_FLAGED (subquery, XASL_NO_HASH_LOOKUP)
-    && list_id->type_list.type_cnt == 1;
+  return eval_is_hash_lookup_subquery (subquery) && list_id->type_list.type_cnt == 1;
 }
 
 /*
@@ -1154,18 +1169,22 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
  *
  * Behavior:
  *   - A PX scan calls it before its workers start.
+ *   - Only a subquery whose list can get a hash is executed: the others execute at the term's first evaluation, as in
+ *     a serial scan.
  *   - The hash hash_lookup_get () gives is left unused: the hash is the subquery's, and the lookups get it themselves.
  *
  * Steps:
- *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, or a correlated
- *           subquery.
+ *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, a subquery
+ *           eval_is_hash_lookup_subquery () refuses, or a comparison hash_lookup_comparable () refuses.
  *   Step 2: execute the subquery.
- *   Step 3: leave an empty list, or one eval_is_hash_lookup_candidate () refuses.
+ *   Step 3: leave an empty list, or one eval_is_hash_lookup_candidate () refuses by its column count.
  *   Step 4: build the hash (hash_lookup_get ()).
  *
  * Reason:
- *   The workers then share the list and the hash (hash_lookup_bind_clone ()) in place of executing the subquery and
- *   building a hash each.
+ *   - The workers then share the list and the hash (hash_lookup_bind_clone ()) in place of executing the subquery and
+ *     building a hash each.
+ *   - A subquery executed before any row reaches its term can raise an error a serial scan would not, so the checks
+ *     that need no list come first. The list's size and column count are known only after it executes.
  */
 int
 eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_descr * vd)
@@ -1193,7 +1212,13 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_des
       return NO_ERROR;
     }
 
-  if (!XASL_IS_FLAGED (subquery, XASL_ZERO_CORR_LEVEL))
+  if (!eval_is_hash_lookup_subquery (subquery))
+    {
+      return NO_ERROR;
+    }
+
+  eval_resolved_elements (et_alsm, &elements);
+  if (!hash_lookup_comparable (elements.all))
     {
       return NO_ERROR;
     }
@@ -1208,13 +1233,12 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_des
 
   /* Step 3: a list that gets a hash */
   list_id = et_alsm->elemset->value.srlist_id->list_id;
-  if (list_id->tuple_cnt == 0 || !eval_is_hash_lookup_candidate (subquery, list_id))
+  if (list_id->tuple_cnt == 0 || list_id->type_list.type_cnt != 1)
     {
       return NO_ERROR;
     }
 
   /* Step 4: build the hash */
-  eval_resolved_elements (et_alsm, &elements);
   return hash_lookup_get (thread_p, subquery, list_id, elements.all, &lookup);
 }
 

@@ -88,7 +88,6 @@ struct hash_lookup
 
 /* the hash of a value: the comparisons and the values it takes */
 static bool hash_lookup_type (DB_TYPE type);
-static bool hash_lookup_comparable (const DOMAIN_COMPARE *compare);
 static bool hash_lookup_key (const DOMAIN_COMPARE *compare, int side, const DB_VALUE *value, unsigned int *hash_key);
 static bool hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key);
 
@@ -149,10 +148,15 @@ hash_lookup_type (DB_TYPE type)
  * Reason:
  *   A string brought to an ENUM's codeset is left out: hash_lookup_key () converts by conv and target alone.
  */
-static bool
+bool
 hash_lookup_comparable (const DOMAIN_COMPARE *compare)
 {
-  assert (compare != NULL);
+  if (compare == NULL)
+    {
+      /* the caller reads the list */
+      assert (false);
+      return false;
+    }
 
   return (compare->method == DOMAIN_COMPARE_DIRECT || compare->method == DOMAIN_COMPARE_CONVERT)
 	 && compare->codeset_side < 0 && compare->cmp != NULL && hash_lookup_type (compare->cmp->id);

@@ -61,8 +61,8 @@ struct hash_lookup_info
   struct hash_lookup *lookup;	/* the subquery's hash, made by the first lookup of an execution
 				 * (query_hash_lookup.cpp) */
   ALSM_EVAL_TERM *term;		/* the ALL/SOME term that reads the subquery's list, set as the term is unpacked: a PX
-				 * scan executes the subquery and builds its hash before its workers start
-				 * (eval_hash_lookup_prepare ()) */
+				 * scan executes a subquery whose list can get a hash, and builds the hash, before its
+				 * workers start (eval_hash_lookup_prepare ()) */
 
   /* where the trace prints the hashes, told apart as the terms are unpacked (stx_register_hash_lookup ()) */
   struct
@@ -76,6 +76,9 @@ struct hash_lookup_info
 
   HASH_LOOKUP_STATS stats;	/* the subquery's hash's trace */
 };
+
+/* the comparisons the hash answers for; a PX scan asks before it executes the subquery (eval_hash_lookup_prepare ()) */
+extern bool hash_lookup_comparable (const DOMAIN_COMPARE *compare);
 
 /* each lookup: the hash, built by the first lookup of an execution */
 extern int hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, qfile_list_id *list_id,

@@ -1850,9 +1850,9 @@ namespace parallel_scan
 
     if (unlikely (!m_task_started))
       {
-	/* an uncorrelated list subquery of an IN or NOT IN term: execute it and build its hash here, before
-	 * start_tasks (), so the workers find both on the leader's node (bind_lookup_lists ()) in place of executing
-	 * the subquery and building a hash each */
+	/* an uncorrelated list subquery of an IN or NOT IN term whose list can get a hash: execute it and build its hash
+	 * here, before start_tasks (), so the workers find both on the leader's node (bind_lookup_lists ()) in place of
+	 * executing the subquery and building a hash each */
 	for (XASL_NODE *node = m_xasl; node != nullptr; node = node->scan_ptr)
 	  {
 	    for (XASL_NODE *subquery = node->aptr_list; subquery != nullptr; subquery = subquery->next)
