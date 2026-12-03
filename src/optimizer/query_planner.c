@@ -215,8 +215,11 @@ enum
 #define GUESSED_BIND_LIMIT_CARD 2000	/* When limit is a bind variable, assume that fewer rows will be assigned. */
 
 /* a subquery over several tables is left nested when building and joining the derived table it would be unnested into
- * costs more than this many times the subquery run for each outer row (CBRD-27929) */
-#define SEMI_ANTI_SUBQUERY_COST_RATIO 2.0
+ * costs more than this many times the subquery run for each outer row (CBRD-27929).  Calibrated on the release build
+ * with inner tables of 200,000 rows: the join gets faster between 10 and 100 outer rows without an index on the
+ * correlated column and between 20,000 and 50,000 with it, where the costs cross with 1.0 at about 78 and 12,000 outer
+ * rows.  Below 0.78 the former is left nested at 100 outer rows, where the join is 5.4 times faster */
+#define SEMI_ANTI_SUBQUERY_COST_RATIO 1.0
 
 #define RBO_CHECK_COST 50
 #define RBO_CHECK_RATIO 1.2
@@ -2005,23 +2008,25 @@ qo_get_query_cost (PARSER_CONTEXT * parser, PT_NODE * select_node, double *cost,
 }
 
 /*
- * qo_plan_spec_rows () - the rows of a spec, under its conditions when they are given
+ * qo_plan_spec_rows () - the rows of a spec, under the conditions of the WHERE that read it alone
  *   return: the rows; -1.0 if not known
  *   parser(in):
  *   spec(in): a spec of the FROM
- *   where(in): the conditions of the WHERE the spec is read under, or NULL
+ *   from(in): the FROM the spec is in
+ *   where(in): the conditions of the WHERE
  *
  * Note: the rows of its classes, as qo_add_node () counts them, are not known without their statistics (time stamp
- *   0).  Under the conditions they are the rows a plan of the spec alone expects; a condition with a subquery or a
- *   host variable is left out, its value not known, and so is the ON of a join, parked in the WHERE with its
- *   location (qo_move_on_of_explicit_join_to_where ()).
+ *   0).  Under the conditions they are the rows a plan of the spec alone expects; a condition reading another spec of
+ *   the FROM is left out, and so is one with a subquery or a host variable, its value not known, and the ON of a join,
+ *   parked in the WHERE with its location (qo_move_on_of_explicit_join_to_where ()).
  */
 double
-qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where)
+qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_NODE * where)
 {
-  PT_NODE *flat, *cnf, *save_next, *query, *conds = NULL;
+  PT_NODE *flat, *cnf, *save_next, *other, *query, *conds = NULL;
   SM_CLASS *smclass;
   double rows = 0.0, filtered_rows;
+  UINTPTR ref;
   int type_arg[2];
   bool has_subquery;
 
@@ -2050,13 +2055,26 @@ qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where)
 
       save_next = cnf->next;
       cnf->next = NULL;
+      for (other = from; other != NULL; other = other->next)
+	{
+	  if (other == spec)
+	    {
+	      continue;
+	    }
+	  ref = other->info.spec.id;
+	  (void) parser_walk_tree (parser, cnf, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+	  if (ref == 0)
+	    {
+	      break;
+	    }
+	}
       has_subquery = false;
       (void) parser_walk_tree (parser, cnf, pt_check_subquery_pre, NULL, pt_check_subquery_post, &has_subquery);
       type_arg[0] = PT_HOST_VAR;
       type_arg[1] = 0;		/* found */
       (void) parser_walk_tree (parser, cnf, pt_find_node_type_pre, type_arg, NULL, NULL);
       cnf->next = save_next;
-      if (!has_subquery && type_arg[1] == 0)
+      if (other == NULL && !has_subquery && type_arg[1] == 0)
 	{
 	  conds = parser_append_node (parser_copy_tree (parser, cnf), conds);
 	}

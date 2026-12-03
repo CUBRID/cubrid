@@ -747,7 +747,7 @@ static bool
 qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node, QO_UNNEST_INFO * info)
 {
   QO_UNNEST_INFO derived_info;
-  PT_NODE *cnf, *spec, *where, *expr, *subq, *derived_spec = NULL;
+  PT_NODE *cnf, *expr, *subq, *derived_spec = NULL;
   double outer_cardinality;
   int idx = 0;
   int type_arg[2];
@@ -810,18 +810,8 @@ qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_
 	}
     }
 
-  /* joined to another table, the table the ON reads may be read for each row of it in the plan of the query */
-  where = node->info.query.q.select.where;
-  for (spec = node->info.query.q.select.from; spec != NULL; spec = spec->next)
-    {
-      if (spec != info->outer_spec && spec->info.spec.join_type != PT_JOIN_SEMI
-	  && spec->info.spec.join_type != PT_JOIN_ANTI)
-	{
-	  where = NULL;
-	  break;
-	}
-    }
-  outer_cardinality = qo_plan_spec_rows (parser, info->outer_spec, where);
+  outer_cardinality = qo_plan_spec_rows (parser, info->outer_spec, node->info.query.q.select.from,
+					 node->info.query.q.select.where);
   if (outer_cardinality < 0.0)
     {
       goto exit;
