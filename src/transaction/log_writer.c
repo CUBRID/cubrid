@@ -1408,8 +1408,10 @@ logwr_archive_active_log (void)
       goto error;
     }
 
+  /* current_page_id is NULL_PAGEID until the first pages are copied to a new background archive file; then all pages
+   * of the archive are copied from the active log. */
   if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES
-      && logwr_Gl.last_arv_fpageid == bg_arv_info->start_page_id)
+      && logwr_Gl.last_arv_fpageid == bg_arv_info->start_page_id && bg_arv_info->current_page_id != NULL_PAGEID)
     {
       pageid = bg_arv_info->current_page_id;
       ar_phy_pageid = (LOG_PHY_PAGEID) (bg_arv_info->current_page_id - bg_arv_info->start_page_id + 1);
