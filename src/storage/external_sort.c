@@ -1201,7 +1201,7 @@ struct sort_nk_ctx
   char **base;			/* the slots */
   SORT_CMP_FUNC *cmp_fn;
   void *cmp_arg;
-  SORT_NK_ENT *tmp;		/* distribution area, as long as the entries */
+  SORT_NK_ENT *tmp;		/* distribution and merge area, as long as the entries */
 };
 
 /*
@@ -1294,20 +1294,53 @@ sort_nk_insertion (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
     }
 }
 
-/* a group ordered with whole comparisons: entries whose normalized key ends here, or that only the keys can order */
+/* a group ordered with whole comparisons: entries whose normalized key ends here, or that only the keys can order;
+ * a merge sort through ctx->tmp (free here: the distribution has copied its entries back) */
 static void
 sort_nk_whole (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
 {
-  if (n <= SORT_NK_INSERTION_MAX)
+  SORT_NK_ENT *src, *dst, *swap;
+  long width, lo, mid, hi, i, j, k;
+
+  if (n <= SORT_NK_INSERTION_MAX || ctx->tmp == NULL)
     {
       sort_nk_insertion (ctx, e, n, depth);
       return;
     }
-  std::sort (e, e + n,[ctx, depth] (const SORT_NK_ENT & a, const SORT_NK_ENT & b)
-	     {
-	     return sort_nk_cmp (ctx, &a, &b, depth) < 0;
-	     }
-  );
+
+  for (lo = 0; lo < n; lo += SORT_NK_INSERTION_MAX)
+    {
+      sort_nk_insertion (ctx, e + lo, MIN (SORT_NK_INSERTION_MAX, n - lo), depth);
+    }
+
+  src = e;
+  dst = ctx->tmp;
+  for (width = SORT_NK_INSERTION_MAX; width < n; width *= 2)
+    {
+      for (lo = 0; lo < n; lo += 2 * width)
+	{
+	  mid = MIN (lo + width, n);
+	  hi = MIN (lo + 2 * width, n);
+	  for (i = lo, j = mid, k = lo; k < hi; k++)
+	    {
+	      if (i < mid && (j >= hi || sort_nk_cmp (ctx, &src[i], &src[j], depth) <= 0))
+		{
+		  dst[k] = src[i++];
+		}
+	      else
+		{
+		  dst[k] = src[j++];
+		}
+	    }
+	}
+      swap = src;
+      src = dst;
+      dst = swap;
+    }
+  if (src != e)
+    {
+      memcpy (e, src, n * sizeof (SORT_NK_ENT));
+    }
 }
 
 static void sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth, bool pfx_valid);
@@ -1555,15 +1588,12 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
     }
   else
     {
-      if (n >= SORT_NK_RADIX_MIN)
+      ctx.tmp = (SORT_NK_ENT *) db_private_alloc (thread_p, n * sizeof (SORT_NK_ENT));
+      if (ctx.tmp == NULL)
 	{
-	  ctx.tmp = (SORT_NK_ENT *) db_private_alloc (thread_p, n * sizeof (SORT_NK_ENT));
-	  if (ctx.tmp == NULL)
-	    {
-	      er_clear ();
-	      db_private_free_and_init (thread_p, ents);
-	      return NULL;
-	    }
+	  er_clear ();
+	  db_private_free_and_init (thread_p, ents);
+	  return NULL;
 	}
       sort_nk_sort (&ctx, ents, n, 0, false);
     }
