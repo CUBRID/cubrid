@@ -10661,12 +10661,6 @@ pt_print_range_op (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_buf, PT_NODE
 }
 
 /*
- * pt_print_expr () -
- *   return:
- *   parser(in):
- *   p(in):
- */
-/*
  * pt_print_folded_case_arm () - print an arm of a simple CASE or a DECODE whose comparison folded into a value
  *   return: q with the arm appended
  *   parser(in):
@@ -10675,9 +10669,10 @@ pt_print_range_op (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_buf, PT_NODE
  *   continued_sep(in): what the enclosing arm leaves out before a continued arm (" else ", ", ")
  *
  * Note: the operand and the WHEN value of a folded comparison cannot be printed apart, so the arm prints as a searched
- *       CASE of the comparison (its text before folding where the caller asks for it; for DECODE the truth it folded
- *       into, since that text prints DECODE's NULL-equal comparison as "="). An arm that continues the one
- *       before it becomes that arm's ELSE or default, and the arms after it print whole, as the ELSE of this one.
+ *       CASE of the truth the comparison folded into ("1=1", "1=0" or "null"), not of its text before folding, which
+ *       need not compare as the arm did (DECODE compares NULL equal to NULL, and its text prints "="). An arm that
+ *       continues the one before it becomes that arm's ELSE or default, and the arms after it print whole, as the
+ *       ELSE of this one.
  *       Printing the folded comparison on both sides made it compare with itself, always true (CBRD-28562).
  */
 static PARSER_VARCHAR *
@@ -10687,11 +10682,11 @@ pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE *
   PARSER_VARCHAR *cond, *result, *else_part = NULL;
   DB_VALUE *truth;
 
-  truth = (p->info.expr.op == PT_DECODE) ? pt_value_to_db (parser, p->info.expr.arg3) : NULL;
+  truth = pt_value_to_db (parser, p->info.expr.arg3);
   if (truth != NULL && (DB_IS_NULL (truth) || DB_VALUE_TYPE (truth) == DB_TYPE_INTEGER))
     {
-      /* DECODE compares with NULL equal to NULL (PT_EQ_TORDER), but the text of its comparison prints "=", which a view
-       * reads back as unknown for NULL: print what the comparison folded into, not that text */
+      /* the truth, not the text of the comparison, which a view reads back: DECODE compares with NULL equal to NULL
+       * (PT_EQ_TORDER), but its text prints "=" */
       const char *folded = DB_IS_NULL (truth) ? "null" : (db_get_int (truth) != 0) ? "1=1" : "1=0";
 
       cond = pt_append_nulstring (parser, NULL, folded);
@@ -10733,6 +10728,12 @@ pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE *
   return q;
 }
 
+/*
+ * pt_print_expr () -
+ *   return:
+ *   parser(in):
+ *   p(in):
+ */
 static PARSER_VARCHAR *
 pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 {
