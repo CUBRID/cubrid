@@ -33,6 +33,7 @@ ctest --test-dir build_unit_debug --no-tests=error -R 'test_(scope_exit|string_b
 
 - `ctest` runs only tests that a `CMakeLists.txt` registers with `add_test`. With no matching test, plain `ctest` prints "No tests were found!!!" and exits 0, which looks like a pass. Use `--no-tests=error`.
 - `-DUNIT_TESTS=ON` also enables `oos/`, whose fixtures need a scratch install (see [oos/AGENTS.md](oos/AGENTS.md)).
+- `test_resource_tracker` is skipped in release builds: the tracker checks only in debug builds.
 - `test_packing` and `test_resource_tracker` read `$CUBRID` at startup (`lang_init`, `er_init`) and fail at once with "The directory in $CUBRID is invalid" unless it points to an install. Run `cmake --install` into the scratch `$CUBRID` before `ctest`.
 
 ## Engine Side Effect

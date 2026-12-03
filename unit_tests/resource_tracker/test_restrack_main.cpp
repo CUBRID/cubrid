@@ -56,6 +56,12 @@ static void test_csect (void);
 int
 main (int, char **)
 {
+#if defined (NDEBUG)
+  // restrack_assert () does nothing in release builds, so the tracker reports no misuse to check
+  std::printf ("SKIPPED: resource tracker checks need a debug build\n");
+  return 77;  // SKIP_RETURN_CODE in CMakeLists.txt
+#endif // NDEBUG
+
   // the tracker reports leaks and misuse through the error log
   if (er_init ("./test_resource_tracker_log", ER_NEVER_EXIT) != NO_ERROR)
     {
