@@ -205,6 +205,7 @@ static int partition_attrinfo_get_key (THREAD_ENTRY * thread_p, PRUNING_CONTEXT 
 static bool partition_decrement_value (DB_VALUE * val);
 
 static void partition_set_cache_dbvalp_for_attribute (REGU_VARIABLE * var, DB_VALUE * val);
+static bool partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr);
 static bool partition_supports_pruning_op_for_function (const PRUNING_OP op, const REGU_VARIABLE * part_expr);
 static MATCH_STATUS partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * left,
 						  const REGU_VARIABLE * right, REGU_VARIABLE * part_expr,
@@ -2146,8 +2147,6 @@ partition_is_unread_join_value (const PRUNING_CONTEXT * pinfo, const DB_VALUE * 
   return false;
 }
 
-static bool partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr);
-
 /*
  * partition_is_reguvar_const () - test if a regu_variable is a constant
  * return : true if constant, false otherwise
@@ -2186,8 +2185,8 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
 	  {
 	    return false;
 	  }
-	/* the condition of a CASE or an IF is an operand too: one that reads a column cannot be computed before the
-	 * scan reads a row (CBRD-28561) */
+	/* the condition of a CASE, an IF or a DECODE, and the predicate a T_PREDICATE takes for a value (c0 = (c1 > 1)),
+	 * is an operand too: one that reads a column cannot be computed before the scan reads a row (CBRD-28561) */
 	if (arithptr->pred != NULL && !partition_is_pred_const (pinfo, arithptr->pred))
 	  {
 	    return false;
@@ -2233,8 +2232,9 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
 }
 
 /*
- * partition_is_pred_const () - test if a predicate reads only constants: the condition of a CASE or an IF that
- *				partition_is_reguvar_const () takes for a value
+ * partition_is_pred_const () - test if a predicate reads only constants: the condition of a CASE, an IF or a
+ *				DECODE, or the predicate of a T_PREDICATE, that partition_is_reguvar_const () takes for
+ *				a value
  * return : true if every operand of the predicate is a constant, false otherwise
  * pinfo (in) : pruning context
  * pr (in) : predicate
@@ -2244,6 +2244,17 @@ partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr)
 {
   const EVAL_TERM *et;
 
+  /* an AND or OR chain leans right: follow its right side in this loop, as eval_pred () does, and recurse only into
+   * the left side, so that a long condition does not take a stack frame for each of its terms */
+  while (pr != NULL && pr->type == T_PRED)
+    {
+      if (!partition_is_pred_const (pinfo, pr->pe.m_pred.lhs))
+	{
+	  return false;
+	}
+      pr = pr->pe.m_pred.rhs;
+    }
+
   if (pr == NULL)
     {
       return false;
@@ -2251,9 +2262,6 @@ partition_is_pred_const (const PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr)
 
   switch (pr->type)
     {
-    case T_PRED:
-      return (partition_is_pred_const (pinfo, pr->pe.m_pred.lhs) && partition_is_pred_const (pinfo, pr->pe.m_pred.rhs));
-
     case T_NOT_TERM:
       return partition_is_pred_const (pinfo, pr->pe.m_not_term);
 
