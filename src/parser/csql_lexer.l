@@ -442,6 +442,8 @@ IDL       [a-zA-Z0-9_]
 [gG][lL][oO][bB][aA][lL]						{ return GLOBAL; }
 [gG][oO]								{ return GO; }
 [gG][oO][tT][oO]							{ return GOTO; }
+[gG][rR][aA][dD][eE]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return GRADE; }
 [gG][rR][aA][nN][tT]							{ return GRANT; }
 [gG][rR][aA][nN][tT][sS]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return GRANTS; }
@@ -495,6 +497,8 @@ IDL       [a-zA-Z0-9_]
 									  return INF_LE_; }
 [iI][nN][fF]_[lL][tT]							{ csql_yylval.cptr = pt_makename(yytext);
 									  return INF_LT_; }
+[iI][nN][fF][oO]_[tT][yY][pP][eE]					{ csql_yylval.cptr = pt_makename(yytext);
+									  return INFO_TYPE; }
 [iI][nN][hH][eE][rR][iI][tT]						{ return INHERIT; }
 [iI][nN][iI][tT][iI][aA][lL][lL][yY]					{ return INITIALLY; }
 [iI][nN][nN][eE][rR]							{ return INNER; }
@@ -590,6 +594,8 @@ IDL       [a-zA-Z0-9_]
 									  return KEYS; }
 [kK][iI][lL][lL]							{ csql_yylval.cptr = pt_makename(yytext);
                                                                           return KILL; }
+[lL][aA][bB][eE][lL]							{ csql_yylval.cptr = pt_makename(yytext);
+									  return LABEL; }
 [lL][aA][nN][gG][uU][aA][gG][eE]					{ return LANGUAGE; }
 [lL][aA][gG]								{ csql_yylval.cptr = pt_makename(yytext);
 									  return LAG; }
@@ -847,6 +853,8 @@ IDL       [a-zA-Z0-9_]
 [sS][eE][lL][eE][cC][tT]						{ return SELECT; }
 [sS][eE][mM][iI]							{ return SEMI; }
 [sS][eE][nN][sS][iI][tT][iI][vV][eE]					{ return SENSITIVE; }
+[sS][eE][nN][sS][iI][tT][iI][vV][iI][tT][yY]				{ csql_yylval.cptr = pt_makename(yytext);
+									  return SENSITIVITY; }
 [sS][eE][pP][aA][rR][aA][tT][oO][rR]					{ csql_yylval.cptr = pt_makename(yytext);
 									  return SEPARATOR; }
 [sS][eE][qQ][uU][eE][nN][cC][eE]					{ return SEQUENCE; }
@@ -876,6 +884,8 @@ IDL       [a-zA-Z0-9_]
 [sS][lL][oO][tT][tT][eE][dD]						{ csql_yylval.cptr = pt_makename(yytext);
 									  return SLOTTED; }
 [sS][oO][mM][eE]							{ return SOME; }
+[sS][oO][uU][rR][cC][eE]						{ csql_yylval.cptr = pt_makename(yytext);
+									  return SOURCE; }
 [sS][qQ][lL]								{ return SQL; }
 [sS][qQ][lL][cC][oO][dD][eE]						{ return SQLCODE; }
 [sS][qQ][lL][eE][rR][rR][oO][rR]					{ return SQLERROR; }

@@ -178,7 +178,11 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
   lob_locator_entry *entry = NULL;
   lob_savepoint_entry *savept = NULL;
 
-  assert (lob_locator_is_valid (locator));
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -212,8 +216,14 @@ xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *rea
   int tran_index;
   LOG_TDES *tdes;
 
-  assert (lob_locator_is_valid (locator));
   assert (real_locator != NULL);
+
+  if (lob_locator_key (locator) == NULL)
+    {
+      /* a locator without a key can never have been added; it comes from user data (e.g. loaddb) */
+      strlcpy (real_locator, locator, sizeof (ES_URI));
+      return LOB_NOT_FOUND;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -249,7 +259,11 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
   LOG_TDES *tdes;
   lob_locator_entry *entry, find;
 
-  assert (lob_locator_is_valid (locator));
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -311,7 +325,11 @@ xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator)
   LOG_TDES *tdes;
   lob_locator_entry *entry, find;
 
-  assert (lob_locator_is_valid (locator));
+  if (lob_locator_key (locator) == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, locator);
+      return ER_ES_INVALID_PATH;
+    }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -343,7 +361,7 @@ lob_locator_put_meta (const char *locator, std::string &meta_name)
   const char *keyp = lob_locator_key (locator);
   const char *metap = lob_locator_meta (locator);
 
-  if (keyp - 1 <= metap)
+  if (keyp == NULL || metap == NULL || keyp - 1 <= metap)
     {
       assert (false);
       return;
