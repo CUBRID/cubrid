@@ -33,7 +33,7 @@
 std::string
 sm_define_view_class_spec (void)
 {
-  char stmt [2048];
+  char stmt [4096];
   char replication_column_spec[160] = "";
 
   if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
