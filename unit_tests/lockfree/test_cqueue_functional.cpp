@@ -263,9 +263,11 @@ namespace test_lockfree
   {
     const size_t MAGIC_HARDWARE_CONCURRENCY = 24;
     size_t core_count = std::thread::hardware_concurrency ();
-    // cap it: the work is 2 * core_count * one million ops through one queue, and on a large host (80 cores) the
-    // run did not finish in ten minutes
-    core_count = (core_count == 0 || core_count > MAGIC_HARDWARE_CONCURRENCY) ? MAGIC_HARDWARE_CONCURRENCY : core_count;
+    // cap it: the work is 2 * core_count * one million ops through one queue. Uncapped, an 80-core host did not
+    // finish in ten minutes; at 24 cores it took 100 to 280 s depending on host load
+    const size_t MAX_CORE_COUNT = 8;
+    core_count = core_count == 0 ? MAGIC_HARDWARE_CONCURRENCY : core_count;
+    core_count = core_count > MAX_CORE_COUNT ? MAX_CORE_COUNT : core_count;
 
     size_t one_thread_count = 1;
     size_t core_count_x2 = 2 * core_count;

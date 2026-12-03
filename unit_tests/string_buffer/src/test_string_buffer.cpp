@@ -143,6 +143,9 @@ class test_string_buffer
 	}
     }
 
+    // Resets the stack but m_sb keeps its block, so a later extension would place its new block over the old one.
+    // The text is the same each iteration, so the block grows only in the first one; temp_extend () uses
+    // memmove and the suffix check would report a change of that.
     void operator () (size_t size) // prepare for a test with a buffer of <size> bytes
     {
       m_len = 0;

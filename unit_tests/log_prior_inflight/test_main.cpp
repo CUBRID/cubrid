@@ -19,9 +19,8 @@
 /*
  * test_main.cpp - entry point for log_prior_inflight testing
  *
- * A module of its own only because unit_tests/lockfree/ does not compile, and its three older tests are
- * the reason rather than this one. The ring test keeps the test_lockfree namespace so that folding it
- * back in, once that module builds again, is a move and nothing else.
+ * A module of its own for historical reasons: unit_tests/lockfree/ did not compile when it was added. The ring
+ * test keeps the test_lockfree namespace so that folding it into lockfree/ is a move and nothing else.
  */
 
 #include "test_inflight_ring.hpp"
