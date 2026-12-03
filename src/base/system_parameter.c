@@ -5826,7 +5826,8 @@ SYSPRM_PARAM prm_Def[] = {
   /* Temporary test switch for replication-option validation, filtering and schema output.
    * Disabled by default for existing tests; HA tests must enable it explicitly.
    * Disabling it also restores PRIMARY KEY-only selection for row replication.
-   * Catalog columns (including db_class.is_replication_class) and stored class flags remain unchanged.
+   * The db_class view includes is_replication_class only when enabled at view creation/rebuild time.
+   * Stored class flags remain unchanged.
    * Not changeable on-line; clients use the server value after connecting. */
   {PRM_ID_HA_ENABLE_REPLICATION_OPTION,
    PRM_NAME_HA_ENABLE_REPLICATION_OPTION,
