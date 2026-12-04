@@ -767,9 +767,6 @@ hjoin_key_converter (int conv_kind, DB_TYPE source, const TP_DOMAIN * common)
     : conv_kind == DOMAIN_HASH_KEY_CONVERTED ? tp_value_find_converter (source, common, DOMAIN_CONVERT_IMPLICIT) : NULL;
 }
 
-typedef DB_VALUE_COMPARE_RESULT (*HJOIN_KEY_COMPARE_FUNC) (const DOMAIN_COMPARE * compare, const DB_VALUE * v1,
-							   const DB_VALUE * v2);
-
 static inline DB_VALUE_COMPARE_RESULT
 hjoin_compare_key (const DOMAIN_COMPARE * compare, const DB_VALUE * v1, const DB_VALUE * v2)
 {
@@ -778,15 +775,6 @@ hjoin_compare_key (const DOMAIN_COMPARE * compare, const DB_VALUE * v1, const DB
     {
       return domain_compare_values (compare, v1, v2, 0, NULL);
     }
-  return tp_value_compare_with_error (v1, v2, 1, 0, NULL);
-}
-
-/* Two build keys: the key's comparison is decided for a probe and a build value, which a pair of one hash type
- * keeps in their own domains (domain_decide_hash_join_key ()), so two build values compare by their values. */
-static DB_VALUE_COMPARE_RESULT
-hjoin_compare_build_keys (const DOMAIN_COMPARE * compare, const DB_VALUE * v1, const DB_VALUE * v2)
-{
-  (void) compare;
   return tp_value_compare_with_error (v1, v2, 1, 0, NULL);
 }
 
@@ -2115,11 +2103,43 @@ hjoin_clear_val_fast (DB_VALUE * v)
   pr_clear_value (v);
 }
 
+/* Build key i of a tuple, converted as its comparison takes it. Returns: 1 ok (*cmp_val points into raw_val or
+ * tmp_build_key; the caller clears raw_val after comparing), 0 NULL, -1 error. */
+static inline int
+hjoin_read_build_key (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, QFILE_TUPLE_RECORD * rec, int i,
+		      const HJOIN_KEY_DOMAIN * kd, DB_VALUE * raw_val, DB_VALUE * tmp_build_key,
+		      const DB_VALUE ** cmp_val)
+{
+  bool is_null = false;
+  bool need_copy = qfile_col_body_needs_copy (&build_type_list->column_layout_array[i], build_type_list->domp[i]);
+  int rc;
+
+  db_make_null (raw_val);
+  rc = qfile_slot_read_column_value (rec, i, build_type_list->domp[i], raw_val, need_copy, &is_null);
+  if (rc != NO_ERROR)
+    {
+      hjoin_clear_val_fast (raw_val);
+      return -1;
+    }
+  if (is_null)
+    {
+      hjoin_clear_val_fast (raw_val);
+      return 0;
+    }
+
+  int conv_rc = hjoin_convert_key_value (kd, false, raw_val, tmp_build_key, cmp_val);
+  if (conv_rc <= 0)
+    {
+      hjoin_clear_val_fast (raw_val);
+    }
+  return conv_rc;
+}
+
 /* Returns: 1 match, 0 mismatch, -1 error. */
 static int
 hjoin_tuple_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, char *build_tpl,
 			const HJOIN_KEY_DOMAIN * key_domains, int key_cnt, const DB_VALUE * probe_keys,
-			DB_VALUE * tmp_build_keys, HJOIN_KEY_COMPARE_FUNC compare_key)
+			DB_VALUE * tmp_build_keys)
 {
   QFILE_TUPLE_RECORD rec = QFILE_TUPLE_RECORD_INITIALIZER;
   qfile_slot_set_tuple_ptr_and_layout (&rec, build_tpl, 0, build_type_list);
@@ -2128,37 +2148,47 @@ hjoin_tuple_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, cha
     {
       DB_VALUE raw_val;
       const DB_VALUE *cmp_val = NULL;
-      bool is_null = false;
       const HJOIN_KEY_DOMAIN *kd = &key_domains[i];
-      bool need_copy = qfile_col_body_needs_copy (&build_type_list->column_layout_array[i], build_type_list->domp[i]);
-      int rc;
+      int rc = hjoin_read_build_key (build_type_list, &rec, i, kd, &raw_val, &tmp_build_keys[i], &cmp_val);
 
-      db_make_null (&raw_val);
-      rc = qfile_slot_read_column_value (&rec, i, build_type_list->domp[i], &raw_val, need_copy, &is_null);
-      if (rc != NO_ERROR)
+      if (rc <= 0)
 	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return -1;
+	  return rc;
 	}
-      if (is_null)
+      DB_VALUE_COMPARE_RESULT cmp = hjoin_compare_key (&kd->compare, &probe_keys[i], cmp_val);
+      hjoin_clear_val_fast (&raw_val);
+      if (cmp != DB_EQ)
 	{
-	  hjoin_clear_val_fast (&raw_val);
 	  return 0;
 	}
+    }
 
-      int conv_rc = hjoin_convert_key_value (kd, false, &raw_val, &tmp_build_keys[i], &cmp_val);
-      if (conv_rc < 0)
-	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return -1;
-	}
-      if (conv_rc == 0)
-	{
-	  hjoin_clear_val_fast (&raw_val);
-	  return 0;
-	}
+  return 1;
+}
 
-      DB_VALUE_COMPARE_RESULT cmp = compare_key (&kd->compare, &probe_keys[i], cmp_val);
+/* hjoin_tuple_keys_equal () for the keys of another build tuple. The key's comparison is decided for a probe and a
+ * build value, which a pair of one hash type keeps in their own domains (domain_decide_hash_join_key ()), so two
+ * build values compare by their values. Returns: 1 match, 0 mismatch, -1 error. */
+static int
+hjoin_build_keys_equal (const QFILE_TUPLE_VALUE_TYPE_LIST * build_type_list, char *build_tpl,
+			const HJOIN_KEY_DOMAIN * key_domains, int key_cnt, const DB_VALUE * build_keys,
+			DB_VALUE * tmp_build_keys)
+{
+  QFILE_TUPLE_RECORD rec = QFILE_TUPLE_RECORD_INITIALIZER;
+  qfile_slot_set_tuple_ptr_and_layout (&rec, build_tpl, 0, build_type_list);
+
+  for (int i = 0; i < key_cnt; i++)
+    {
+      DB_VALUE raw_val;
+      const DB_VALUE *cmp_val = NULL;
+      int rc = hjoin_read_build_key (build_type_list, &rec, i, &key_domains[i], &raw_val, &tmp_build_keys[i],
+				     &cmp_val);
+
+      if (rc <= 0)
+	{
+	  return rc;
+	}
+      DB_VALUE_COMPARE_RESULT cmp = tp_value_compare_with_error (&build_keys[i], cmp_val, 1, 0, NULL);
       hjoin_clear_val_fast (&raw_val);
       if (cmp != DB_EQ)
 	{
@@ -3194,8 +3224,8 @@ hjoin_build_lane_dedup_check (HJOIN_BUILD_STATE * bs, hjoin_build_lane * lane, U
 	  in_keys_decoded = true;
 	}
 
-      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), bs->key_domains, key_cnt, conv_buf,
-				       cmp_buf, hjoin_compare_build_keys);
+      int eq = hjoin_build_keys_equal (&bs->type_list, hjoin_rec_tuple (e), bs->key_domains, key_cnt, conv_buf,
+				       cmp_buf);
       if (eq < 0)
 	{
 	  ret = -1;
@@ -7126,7 +7156,7 @@ hjoin_probe_step (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_s
 	}
 
       int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), ps->key_domains, ps->key_cnt,
-				       ps->probe_key_vals, ps->build_key_vals, hjoin_compare_key);
+				       ps->probe_key_vals, ps->build_key_vals);
       if (eq < 0)
 	{
 	  ps->state = HJOIN_PROBE_DONE;
@@ -8095,7 +8125,7 @@ private:
 		continue;
 	      }
 	    int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), wps->key_domains, wps->key_cnt,
-					     wps->probe_key_vals, wps->build_key_vals, hjoin_compare_key);
+					     wps->probe_key_vals, wps->build_key_vals);
 	    if (eq < 0)
 	      {
 		set_worker_error ();
@@ -8247,7 +8277,7 @@ private:
 	  }
 
 	int eq = hjoin_tuple_keys_equal (&bs->type_list, build_tpl, wps->key_domains, wps->key_cnt,
-					 wps->probe_key_vals, wps->build_key_vals, hjoin_compare_key);
+					 wps->probe_key_vals, wps->build_key_vals);
 	if (eq < 0)
 	  {
 	    set_worker_error ();
@@ -9596,7 +9626,7 @@ hjoin_p2_serial_probe_normal (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XA
 		  continue;
 		}
 	      int eq = hjoin_tuple_keys_equal (&bs->type_list, hjoin_rec_tuple (e), ps->key_domains, ps->key_cnt,
-					       ps->probe_key_vals, ps->build_key_vals, hjoin_compare_key);
+					       ps->probe_key_vals, ps->build_key_vals);
 	      if (eq < 0)
 		{
 		  err = ER_FAILED;
@@ -9782,7 +9812,7 @@ hjoin_p2_serial_probe_reversed (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, 
 	    }
 
 	  int eq = hjoin_tuple_keys_equal (&bs->type_list, build_tpl, ps->key_domains, ps->key_cnt,
-					   ps->probe_key_vals, ps->build_key_vals, hjoin_compare_key);
+					   ps->probe_key_vals, ps->build_key_vals);
 	  if (eq < 0)
 	    {
 	      err = ER_FAILED;
