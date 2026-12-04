@@ -6795,7 +6795,7 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	    }
 	  else
 	    {
-	      for (; zeros > 0; zeros--)
+	      for (; zeros > 0 && pos < limit; zeros--)
 		{
 		  pos = lang_sort_key_put_varint (0, dest, pos, cap);
 		}

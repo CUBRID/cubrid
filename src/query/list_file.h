@@ -186,10 +186,9 @@ extern QFILE_TUPLE qfile_generate_sort_tuple (SORTKEY_INFO * info, SORT_REC * so
 extern int qfile_compare_partial_sort_record (const void *pk0, const void *pk1, void *arg);
 extern int qfile_compare_all_sort_record (const void *pk0, const void *pk1, void *arg);
 
-/* the normalized key of a sort record (CBRD-28357): qfile_sort_rec_nk () flags */
-#define QFILE_SORT_NK_TRUNCATED         0x01	/* only its first bytes are kept */
-#define QFILE_SORT_NK_COMPLETE          0x02	/* it orders the records by itself */
-extern const unsigned char *qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int *len, int *flags);
+/* the normalized key of a sort record (CBRD-28357): at most this many of its bytes are read */
+#define QFILE_SORT_NK_MAX_SIZE          240
+extern int qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, unsigned char *dest, int cap);
 extern SORTKEY_INFO *qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg);
 extern void qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys);
 extern int qfile_get_estimated_pages_for_sorting (QFILE_LIST_ID * listid, SORTKEY_INFO * info);

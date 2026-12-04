@@ -190,9 +190,9 @@ struct SORTKEY_INFO
   int col_cnt;			/* number of list columns */
   struct qfile_sort_carry_sample *carry_sample;	/* the sample while undecided */
 
-  /* The normalized key (CBRD-28357): a sort record also carries its first nk_nkeys keys as one byte string whose
-   * memcmp orders the records as the keys do (qfile_build_sort_rec). 0: no normalized key. nk_key_cnt is the nkeys the
-   * records are built with; while a caller compares fewer keys (nkeys < nk_key_cnt), the comparators read the keys. */
+  /* The normalized key (CBRD-28357): the first nk_nkeys keys of a sort record as one byte string whose memcmp orders
+   * the records as the keys do, for the in-buffer sort (qfile_sort_rec_nk). 0: none. nk_key_cnt is the nkeys it was
+   * decided for; while nkeys differs, the sort does not use it. */
   int nk_nkeys;
   int nk_key_cnt;
 };
