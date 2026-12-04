@@ -1947,6 +1947,7 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 {
   QO_TERM *term;
   QO_NODE *node;
+  int idx;
 
   QO_ASSERT (env, conjunct->next == NULL);
 
@@ -2031,7 +2032,13 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node));
 	      break;
 	    case PT_JOIN_RIGHT_OUTER:
-	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node) - 1);
+	      /* emptying an anti join inner keeps every outer row instead of none, so skip to the node before it */
+	      idx = QO_NODE_IDX (node) - 1;
+	      while (QO_NODE_PT_JOIN_TYPE (QO_ENV_NODE (env, idx)) == PT_JOIN_ANTI)
+		{
+		  idx--;
+		}
+	      bitset_add (&(QO_TERM_NODES (term)), idx);
 	      break;
 	    case PT_JOIN_FULL_OUTER:	/* not used */
 	      /* I don't know what is to be done for full outer. */
@@ -4311,6 +4318,7 @@ get_opcode_rank (PT_OP_TYPE opcode)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
     case PT_TO_BASE64:
     case PT_FROM_BASE64:
     case PT_SYS_GUID:
@@ -4504,6 +4512,7 @@ qo_expr_op_may_wait (PT_OP_TYPE op)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return true;
     default:
       return false;

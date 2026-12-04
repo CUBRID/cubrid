@@ -141,14 +141,20 @@ namespace parallel_query_execute
 	m_has_job = true;
 	return true;
       }
-    /* push_slow () refuses a job once the interrupt is set: count only what the queue took, or run_jobs ()
-     * would wait for a job nobody runs */
-    if (m_job_execution_queue->push (job (xasl, m_xasl_state, &m_join_context, &m_trace_context),
-				     *m_interrupt_p))
+    /* a job raised the interrupt: the statement fails, so this job is not queued */
+    if (m_interrupt_p->get_code () != interrupt::interrupt_code::NO_INTERRUPT)
       {
-	m_join_context.add_running_jobs();
-	m_wake_event_p->wake_all();
+	return true;
       }
+    /* count only what the queue took, or run_jobs () would wait for a job nobody runs. A full queue never
+     * blocks this thread (the queue sleeps without a timeout, and after an interrupt nobody pops): the
+     * caller runs the job itself. */
+    if (!m_job_execution_queue->try_push (job (xasl, m_xasl_state, &m_join_context, &m_trace_context)))
+      {
+	return false;
+      }
+    m_join_context.add_running_jobs();
+    m_wake_event_p->wake_all();
     return true;
   }
   int query_executor::run_jobs (THREAD_ENTRY *thread_p)
@@ -360,14 +366,17 @@ extern "C" {
     {
       int estimated_jobs_local = 0;
       if (!XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
-	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == HASHJOIN_PROC || xasl_p->type == MERGELIST_PROC))
+	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == MERGELIST_PROC || xasl_p->type == HASHBUILD_PROC))
 	{
 	  for (xasl_node *xptr = xasl_p; xptr != NULL; xptr = xptr->scan_ptr)
 	    {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
-		  /* SP/method-containing subqueries and CTEs run inline, not as px jobs */
-		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC)
+		  /* SP/method-containing subqueries, CTEs, and HASHBUILD_PROC run inline on the main thread
+		   * (parallel_query_execute::execute_job_internal preserves only xasl->list_id and destroys
+		   * build_state on clear). */
+		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC
+		      && aptr->type != HASHBUILD_PROC)
 		    {
 		      estimated_jobs_local++;
 		    }
@@ -386,7 +395,7 @@ extern "C" {
 						parallelism, estimated_jobs, &on_trace, &executor_p, xasl_state] (xasl_node *xasl_p) -> bool
     {
       if (xasl_p->px_executor == NULL && !XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
-	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == HASHJOIN_PROC || xasl_p->type == MERGELIST_PROC))
+	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == MERGELIST_PROC || xasl_p->type == HASHBUILD_PROC))
 	{
 	  int aptr_cnts = 0;
 	  for (xasl_node *xptr = xasl_p; xptr != NULL; xptr = xptr->scan_ptr)
@@ -394,7 +403,8 @@ extern "C" {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
 		  if (!XASL_IS_FLAGED (aptr, XASL_LINK_TO_REGU_VARIABLE)
-		      && !XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC)
+		      && !XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC
+		      && aptr->type != HASHBUILD_PROC)
 		    {
 		      aptr_cnts++;
 		      if (aptr_cnts > 1)
