@@ -8702,6 +8702,22 @@ exit_on_error:
 }
 
 /*
+ * xbtree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				   multi-column index (btree_find_min_or_max_key ())
+ *
+ * return	      : Error code.
+ * thread_p (in)      : Thread entry
+ * btid (in)	      : B-tree identifier
+ * key (out)	      : the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ * find_min_key (in)  : nonzero for the smallest key, zero for the largest
+ */
+int
+xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  return btree_find_min_or_max_key (thread_p, btid, key, find_min_key);
+}
+
+/*
  * xbtree_get_key_type () - Obtains index key type.
  *
  * return	  : Error code.
