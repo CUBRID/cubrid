@@ -6287,6 +6287,7 @@ static void sysprm_clear_sysprm_value (SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 static char *sysprm_pack_sysprm_value (char *ptr, SYSPRM_VALUE value, SYSPRM_DATATYPE datatype);
 static int sysprm_packed_sysprm_value_length (SYSPRM_VALUE value, SYSPRM_DATATYPE datatype, int offset);
 static char *sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE datatype);
+static bool sysprm_is_required_string (PARAM_ID id);
 
 static bool prm_set_default_internal (SYSPRM_PARAM * prm);
 static int sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag, bool duplicate);
@@ -10048,6 +10049,14 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 	  return PRM_ERR_UNKNOWN_PARAM;
 	}
 
+      /* The value may come from a client request (NET_SERVER_PRM_SET_PARAMETERS). Reject NULL before strlen () below
+       * and before it is stored as the session value. Nothing to free: duplicate makes no copy of a NULL string. */
+      if (sysprm_is_required_string (prm->id) && value.str == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm->name);
+	  return PRM_ERR_BAD_VALUE;
+	}
+
       if (prm->id == PRM_ID_TIMEZONE)
 	{
 	  session_tz_region = session_get_session_tz_region (thread_p);
@@ -10088,6 +10097,15 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
       return PRM_ERR_NO_ERROR;
     }
 #endif
+
+  /* The value may come from a client request (NET_SERVER_PRM_SET_PARAMETERS). Reject NULL before it replaces the
+   * global value and reaches strlen () below. TIMEZONE is not checked here because it calls no strlen () on this
+   * path in SERVER_MODE, so a NULL there does not crash today. */
+  if (prm->id == PRM_ID_SERVER_TIMEZONE && value.str == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm->name);
+      return PRM_ERR_BAD_VALUE;
+    }
 
   sysprm_set_system_parameter_value (prm, value, set_flag);
 
@@ -12021,6 +12039,10 @@ sysprm_packed_sysprm_value_length (SYSPRM_VALUE value, SYSPRM_DATATYPE datatype,
     }
 }
 
+/* Largest number of entries an integer list parameter can hold: sysprm_generate_new_value () parses a list into a
+ * buffer of 1024 ints whose first int is the count. */
+#define SYSPRM_MAX_INTEGER_LIST_COUNT 1023
+
 /*
  * sysprm_unpack_sysprm_value () - unpacks a sysprm_value.
  *
@@ -12083,18 +12105,29 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
     case PRM_INTEGER_LIST:
       {
 	int temp, i;
+	INT64 list_size;
+
 	ptr = or_unpack_int (ptr, &temp);
+
+	/* The count comes from the peer (a client request or a server reply), so check it before it sizes the
+	 * allocation and the unpack loop. -1 means a NULL list. */
+	list_size = ((INT64) temp + 1) * OR_INT_SIZE;
+	if (temp < -1 || list_size > (INT64) (SYSPRM_MAX_INTEGER_LIST_COUNT + 1) * OR_INT_SIZE)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DATASIZE_MISMATCH, 2, SYSPRM_MAX_INTEGER_LIST_COUNT, temp);
+	    return NULL;
+	  }
+
 	if (temp == -1)
 	  {
 	    value->integer_list = NULL;
 	  }
 	else
 	  {
-	    value->integer_list = (int *) malloc ((temp + 1) * OR_INT_SIZE);
+	    value->integer_list = (int *) malloc ((size_t) list_size);
 	    if (value->integer_list == NULL)
 	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			(size_t) ((temp + 1) * OR_INT_SIZE));
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) list_size);
 		return NULL;
 	      }
 	    else
@@ -12186,6 +12219,20 @@ sysprm_packed_session_parameters_length (SESSION_PARAM * session_parameters, int
 }
 
 /*
+ * sysprm_is_required_string () - check whether a string session parameter must not get a NULL session value.
+ *
+ * return  : true if the session value of the parameter must not be NULL
+ * id (in) : parameter id
+ *
+ * NOTE: readers of these values call strlen () on them without a NULL check.
+ */
+static bool
+sysprm_is_required_string (PARAM_ID id)
+{
+  return id == PRM_ID_TIMEZONE;
+}
+
+/*
  * sysprm_unpack_session_parameters () - unpacks an array of session parameters
  *					 from buffer
  *
@@ -12224,12 +12271,29 @@ sysprm_unpack_session_parameters (char *ptr, SESSION_PARAM ** session_parameters
       prm = &session_params[prm_index];
 
       ptr = or_unpack_int (ptr, &tmp);
+
+      /* The array comes from the peer, but readers find a session parameter by its position
+       * (prm_Def_session_idx), not by prm_id. Require the id that belongs to this position: this also rejects
+       * out-of-range, non-session and duplicate ids. */
+      if (tmp < 0 || tmp >= MAX_SYSTEM_PARAMS || prm_Def_session_idx[tmp] != prm_index)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, "session parameter id");
+	  goto error;
+	}
       prm->prm_id = (PARAM_ID) tmp;
 
       ptr = or_unpack_int (ptr, &flag);
       prm->flag = (unsigned int) flag;
 
       ptr = or_unpack_int (ptr, &prm->datatype);
+
+      /* Unpack the value only with the data type the parameter is defined with. The value is still zeroed, so the
+       * cleanup below frees nothing even with a wrong datatype stored. */
+      if (prm->datatype != GET_PRM (prm->prm_id)->datatype)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, GET_PRM (prm->prm_id)->name);
+	  goto error;
+	}
 
       ptr = sysprm_unpack_sysprm_value (ptr, &prm->value, (SYSPRM_DATATYPE) prm->datatype);
       if (ptr == NULL)
@@ -12238,6 +12302,12 @@ sysprm_unpack_session_parameters (char *ptr, SESSION_PARAM ** session_parameters
 	  goto error;
 	}
       sysprm_update_session_prm_flag_allocated (prm);
+
+      if (sysprm_is_required_string (prm->prm_id) && prm->value.str == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, GET_PRM (prm->prm_id)->name);
+	  goto error;
+	}
     }
 
   *session_parameters_ptr = session_params;

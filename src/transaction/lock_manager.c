@@ -5326,7 +5326,9 @@ lock_demote_class_lock (THREAD_ENTRY * thread_p, const OID * oid, LOCK lock, LOC
   if (entry_ptr == NULL)
     {
       assert (entry_ptr != NULL);
-      return ER_FAILED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_NOTFOUND_IN_TRAN_HOLD_LIST, 7, lock_to_lockmode_string (lock),
+	      "CLASS", OID_AS_ARGS (oid), tran_index, 0);
+      return ER_LK_NOTFOUND_IN_TRAN_HOLD_LIST;
     }
 
   return lock_internal_demote_class_lock (thread_p, entry_ptr, lock, ex_lock);
@@ -5383,8 +5385,16 @@ lock_internal_demote_class_lock (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, 
       return ER_LK_NOTFOUND_IN_LOCK_HOLDER_LIST;
     }
 
-  // to_be_lock mode should be weaker than the current lock.
-  assert (NULL_LOCK < to_be_lock && to_be_lock < holder->granted_mode);
+  /* to_be_lock mode should be weaker than the current lock: converting it with the current lock must give the current
+   * lock. Comparing the lock modes as numbers is not enough, e.g. IX_LOCK and S_LOCK convert to SIX_LOCK. */
+  if (to_be_lock <= NULL_LOCK || to_be_lock >= LOCK_COUNT || to_be_lock == holder->granted_mode
+      || lock_Conv[to_be_lock][holder->granted_mode] != holder->granted_mode)
+    {
+      /* reject a lock mode that is not weaker than the granted one */
+      pthread_mutex_unlock (&res_ptr->res_mutex);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_BAD_ARGUMENT, 2, "lock_demote_class_lock", "lock mode");
+      return ER_LK_BAD_ARGUMENT;
+    }
 
 #if defined(LK_DUMP)
   if (lk_Gl.config.dump_level >= 1)

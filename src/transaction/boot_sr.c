@@ -3435,6 +3435,15 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   db_user_save = client_credential->get_db_user ();
   if (!client_credential->db_user.empty ())
     {
+      /* The name comes from the client, so check it fits before it is copied in upper case. The byte length is
+       * bounded first, so that the check does not depend only on the size computed for the conversion. */
+      if (strlen (client_credential->get_db_user ()) >= sizeof (db_user_upper) / INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER
+	  || intl_identifier_upper_string_size (client_credential->get_db_user ()) >= (int) sizeof (db_user_upper))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_USER_NAME_TOO_LONG, 0);
+	  *tran_state = TRAN_UNACTIVE_UNKNOWN;
+	  return NULL_TRAN_INDEX;
+	}
       intl_identifier_upper (client_credential->get_db_user (), db_user_upper);
       client_credential->db_user = db_user_upper;
     }

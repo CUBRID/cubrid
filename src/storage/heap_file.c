@@ -1066,6 +1066,7 @@ static int heap_fix_forward_page (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 static void heap_build_forwarding_recdes (RECDES * recdes_p, INT16 rec_type, OID * forward_oid);
 
 /* heap insert related functions */
+static int heap_check_mvcc_header_room (const RECDES * recdes_p, const MVCC_REC_HEADER * mvcc_rec_header);
 static int heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
 					     bool is_mvcc_class);
 static int heap_update_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * update_context,
@@ -27942,6 +27943,29 @@ heap_build_forwarding_recdes (RECDES * recdes_p, INT16 rec_type, OID * forward_o
 }
 
 /*
+ * heap_check_mvcc_header_room () - check that a record has room for the MVCC header it is about to get
+ *   return: NO_ERROR or ER_OBJ_INVALID_ARGUMENTS
+ *   recdes_p(in): record with its current header
+ *   mvcc_rec_header(in): the header that or_mvcc_set_header () is about to write
+ *
+ * NOTE: The record may come from a client (see xlocator_repl_force), whose record area holds no room after it.
+ */
+static int
+heap_check_mvcc_header_room (const RECDES * recdes_p, const MVCC_REC_HEADER * mvcc_rec_header)
+{
+  int old_header_size = mvcc_header_size_lookup[OR_GET_MVCC_FLAGS (recdes_p->data)];
+  int new_header_size = mvcc_header_size_lookup[mvcc_rec_header->mvcc_flag & OR_RECORD_MVCC_FLAG_MASK];
+
+  if (new_header_size > old_header_size && recdes_p->area_size < recdes_p->length + new_header_size - old_header_size)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+      return ER_OBJ_INVALID_ARGUMENTS;
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * heap_insert_adjust_recdes_header () - adjust record header for insert
  *                                       operation
  *   thread_p(in): thread entry
@@ -27955,6 +27979,7 @@ heap_build_forwarding_recdes (RECDES * recdes_p, INT16 rec_type, OID * forward_o
 static int
 heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * insert_context, bool is_mvcc_class)
 {
+  int error_code = NO_ERROR;
   MVCC_REC_HEADER mvcc_rec_header;
   int record_size;
   int repid_and_flag_bits = 0, record_flags = 0;
@@ -27986,12 +28011,23 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
        * Most common case. Since is UPDATE_INPLACE_NONE, the header does not have DELID.
        * Optimize header adjustment.
        */
-      assert (!(record_flags & OR_MVCC_FLAG_VALID_DELID));
       mvcc_id = logtb_get_current_mvccid (thread_p);
 
       start_p = insert_context->recdes_p->data;
       /* Skip bytes up to insid_offset */
       new_ins_mvccid_pos_p = start_p + OR_MVCC_INSERT_ID_OFFSET;
+
+      /* The record may come from a client (see slocator_force and xlocator_repl_force). It must hold the header up to
+       * INSID if it has one, or the header up to INSID and room for INSID if it does not, and no DELID. */
+      if ((record_flags & OR_MVCC_FLAG_VALID_DELID)
+	  || ((record_flags & OR_MVCC_FLAG_VALID_INSID)
+	      ? (insert_context->recdes_p->length < OR_MVCC_INSERT_ID_OFFSET + OR_MVCCID_SIZE)
+	      : (insert_context->recdes_p->length < OR_MVCC_INSERT_ID_OFFSET
+		 || insert_context->recdes_p->area_size < insert_context->recdes_p->length + OR_MVCCID_SIZE)))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	  return ER_OBJ_INVALID_ARGUMENTS;
+	}
 
       if (!(record_flags & OR_MVCC_FLAG_VALID_INSID))
 	{
@@ -28000,7 +28036,6 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 	  OR_PUT_INT (start_p, repid_and_flag_bits);
 
 	  /* Move the record data before inserting INSID */
-	  assert (insert_context->recdes_p->area_size >= insert_context->recdes_p->length + OR_MVCCID_SIZE);
 	  existing_data_p = new_ins_mvccid_pos_p;
 	  memmove (new_ins_mvccid_pos_p + OR_MVCCID_SIZE, existing_data_p,
 		   insert_context->recdes_p->length - OR_MVCC_INSERT_ID_OFFSET);
@@ -28064,6 +28099,11 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
     }
 
   /* write the header back to the record */
+  error_code = heap_check_mvcc_header_room (insert_context->recdes_p, &mvcc_rec_header);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
   if (or_mvcc_set_header (insert_context->recdes_p, &mvcc_rec_header) != NO_ERROR)
     {
       return ER_FAILED;
@@ -28089,6 +28129,7 @@ heap_insert_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
 static int
 heap_update_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * update_context, bool is_mvcc_class)
 {
+  int error_code = NO_ERROR;
   MVCC_REC_HEADER mvcc_rec_header;
   int record_size;
   int repid_and_flag_bits = 0, record_flags = 0, update_mvcc_flags;
@@ -28151,39 +28192,47 @@ heap_update_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
        * Most common case. Since is UPDATE_INPLACE_NONE, the header does not have DELID.
        * Optimize header adjustment.
        */
-      assert (!(record_flags & OR_MVCC_FLAG_VALID_DELID));
       mvcc_id = logtb_get_current_mvccid (thread_p);
       start_p = update_context->recdes_p->data;
 
       /* Skip bytes up to insid_offset */
       new_ins_mvccid_pos_p = start_p + OR_MVCC_INSERT_ID_OFFSET;
 
+      /* Computes the end of the existing header up to PREV LSA and the end of the new one */
+      existing_data_p = new_ins_mvccid_pos_p;
+      if (record_flags & OR_MVCC_FLAG_VALID_INSID)
+	{
+	  existing_data_p += OR_MVCCID_SIZE;
+	}
+      if (record_flags & OR_MVCC_FLAG_VALID_PREV_VERSION)
+	{
+	  existing_data_p += OR_MVCC_PREV_VERSION_LSA_SIZE;
+	}
+      new_data_p = new_ins_mvccid_pos_p + OR_MVCCID_SIZE + OR_MVCC_PREV_VERSION_LSA_SIZE;
+
+      /* The record may come from a client (see slocator_force and xlocator_repl_force). It must hold its existing
+       * header, have room for the new one if the header grows, and have no DELID. */
+      if ((record_flags & OR_MVCC_FLAG_VALID_DELID)
+	  || update_context->recdes_p->length < CAST_BUFLEN (existing_data_p - start_p)
+	  || (existing_data_p != new_data_p
+	      && (update_context->recdes_p->area_size
+		  < update_context->recdes_p->length + CAST_BUFLEN (new_data_p - existing_data_p))))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+	  return ER_OBJ_INVALID_ARGUMENTS;
+	}
+
       /* Check whether we need to set flags and to reserve space. */
       if ((record_flags & update_mvcc_flags) != update_mvcc_flags)
 	{
 	  /* Need to set flags and reserve space for MVCCID and/or PREV LSA */
-	  existing_data_p = new_ins_mvccid_pos_p;
-
-	  /* Computes added bytes and new flags */
-	  if (record_flags & OR_MVCC_FLAG_VALID_INSID)
-	    {
-	      existing_data_p += OR_MVCCID_SIZE;
-	    }
-
-	  if (record_flags & OR_MVCC_FLAG_VALID_PREV_VERSION)
-	    {
-	      existing_data_p += OR_MVCC_PREV_VERSION_LSA_SIZE;
-	    }
 
 	  /* Sets the new flags, overwrite first four bytes. */
 	  repid_and_flag_bits |= (update_mvcc_flags << OR_RECORD_FLAG_SHIFT_BITS);
 	  OR_PUT_INT (start_p, repid_and_flag_bits);
 
 	  /* Move the record data before inserting INSID and LOG_LSA */
-	  new_data_p = new_ins_mvccid_pos_p + OR_MVCCID_SIZE + OR_MVCC_PREV_VERSION_LSA_SIZE;
 	  assert (existing_data_p < new_data_p);
-	  assert (update_context->recdes_p->area_size >= update_context->recdes_p->length
-		  + CAST_BUFLEN (new_data_p - existing_data_p));
 	  memmove (new_data_p, existing_data_p,
 		   update_context->recdes_p->length - CAST_BUFLEN (existing_data_p - start_p));
 	  update_context->recdes_p->length += (CAST_BUFLEN (new_data_p - existing_data_p));
@@ -28272,6 +28321,11 @@ heap_update_adjust_recdes_header (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEX
     }
 
   /* write the header back to the record */
+  error_code = heap_check_mvcc_header_room (update_context->recdes_p, &mvcc_rec_header);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
   if (or_mvcc_set_header (update_context->recdes_p, &mvcc_rec_header) != NO_ERROR)
     {
       return ER_FAILED;

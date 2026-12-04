@@ -95,9 +95,10 @@ namespace cubload
        *    return: NO_ERROR in case of success or a error code in case of failure.
        *    thread_ref(in): thread entry
        *    batch(in)     : a batch from loaddb object
+       *    is_batch_taken(out): whether a task took the batch, which then frees it. Otherwise the caller frees it.
        */
       int load_batch (cubthread::entry &thread_ref, const batch *batch, bool use_temp_batch, bool &is_batch_accepted,
-		      load_status &status);
+		      bool &is_batch_taken, load_status &status);
 
       void wait_for_completion ();
       void wait_for_previous_batch (batch_id id);
