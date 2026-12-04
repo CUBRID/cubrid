@@ -5056,7 +5056,10 @@ hjoin_vec_row_measure (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, c
       else
 	{
 	  /* the previous row's value may own the compressed copy qfile_tuple_size_add_value () attached to it */
-	  pr_clear_compressed_string (&var_vals[i]);
+	  if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (&var_vals[i])) && var_vals[i].data.ch.info.compressed_need_clear)
+	    {
+	      pr_clear_compressed_string (&var_vals[i]);
+	    }
 	  bool bound = expr_batch_hbuild_pack_col (plan, batch, i, r, &var_vals[i]);
 	  assert (!var_vals[i].need_clear);
 	  if (!bound)
