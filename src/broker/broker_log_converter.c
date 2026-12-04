@@ -290,13 +290,21 @@ log_bind_value (char *str, int bind_len, int lineno, FILE * outfp)
 	{
 	  type = CCI_U_TYPE_BIT;
 	}
+      else if (memcmp (p, "BFILE", 6) == 0)
+	{
+	  type = CCI_U_TYPE_NULL;
+	  fprintf (stderr, "%s\nBFILE type is not implemented. Replaced with NULL\n", value_p);
+	  value_p = (char *) "";
+	  bind_len = 0;
+	  /* type = CCI_U_TYPE_BFILE; */
+	}
       else if (memcmp (p, "BLOB", 5) == 0)
 	{
+	  /* the SQL log does not keep a LOB value, so it is replayed as NULL */
 	  type = CCI_U_TYPE_NULL;
 	  fprintf (stderr, "%s\nBLOB type is not implemented. Replaced with NULL\n", value_p);
 	  value_p = (char *) "";
 	  bind_len = 0;
-	  /* type = CCI_U_TYPE_BLOB; */
 	}
       break;
 
@@ -305,13 +313,21 @@ log_bind_value (char *str, int bind_len, int lineno, FILE * outfp)
 	{
 	  type = CCI_U_TYPE_CHAR;
 	}
+      else if (memcmp (p, "CFILE", 6) == 0)
+	{
+	  type = CCI_U_TYPE_NULL;
+	  fprintf (stderr, "%s\nCFILE type is not implemented. Replaced with NULL\n", value_p);
+	  value_p = (char *) "";
+	  bind_len = 0;
+	  /* type = CCI_U_TYPE_CFILE; */
+	}
       else if (memcmp (p, "CLOB", 5) == 0)
 	{
+	  /* as BLOB above */
 	  type = CCI_U_TYPE_NULL;
 	  fprintf (stderr, "%s\nCLOB type is not implemented. Replaced with NULL\n", value_p);
 	  value_p = (char *) "";
 	  bind_len = 0;
-	  /* type = CCI_U_TYPE_CLOB; */
 	}
       break;
 

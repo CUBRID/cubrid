@@ -2759,6 +2759,20 @@ tp_value_convert_varbit_to_bit (const DB_VALUE *src, DB_VALUE *target, const TP_
   return status;
 }
 
+/* the bytes of a BLOB, or of a BFILE (develop's BLOB) */
+static int
+tp_lob_to_bit (const DB_VALUE *src, DB_VALUE *bits)
+{
+  return DB_VALUE_TYPE (src) == DB_TYPE_BFILE ? db_bfile_to_bit (src, NULL, bits) : db_blob_to_bit (src, NULL, bits);
+}
+
+/* the text of a CLOB, or of a CFILE (develop's CLOB), in the codeset cs */
+static int
+tp_lob_to_char (const DB_VALUE *src, const DB_VALUE *cs, DB_VALUE *chars)
+{
+  return DB_VALUE_TYPE (src) == DB_TYPE_CFILE ? db_cfile_to_char (src, cs, chars) : db_clob_to_char (src, cs, chars);
+}
+
 static TP_DOMAIN_STATUS
 tp_value_convert_blob_to_bit (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 			      date_conversion_error *error)
@@ -2771,26 +2785,19 @@ tp_value_convert_blob_to_bit (const DB_VALUE *src, DB_VALUE *target, const TP_DO
 
     db_make_null (&tmpval);
 
-    err = db_blob_to_bit (src, NULL, &tmpval);
+    err = tp_lob_to_bit (src, &tmpval);
     if (err == NO_ERROR)
       {
-	TP_DOMAIN_STATUS nested_status =
-		tp_value_convert_varbit_to_bit (&tmpval, target, desired_domain, error);
-	if (nested_status == DOMAIN_COMPATIBLE || nested_status == DOMAIN_TRUNCATED)
-	  {
-	    status = nested_status;
-	  }
-	else
-	  {
-	    /* The old outer LOB cast returned success with a NULL result. */
-	    pr_clear_value (target);
-	    db_make_null (target);
-	  }
+	status = tp_value_convert_varbit_to_bit (&tmpval, target, desired_domain, error);
+      }
+    else
+      {
+	status = DOMAIN_INCOMPATIBLE;
       }
     (void) pr_clear_value (&tmpval);
   }
 
-  return err < 0 ? DOMAIN_ERROR : status;
+  return status;
 }
 
 static TP_DOMAIN_STATUS
@@ -2824,26 +2831,19 @@ tp_value_convert_blob_to_varbit (const DB_VALUE *src, DB_VALUE *target, const TP
 
     db_make_null (&tmpval);
 
-    err = db_blob_to_bit (src, NULL, &tmpval);
+    err = tp_lob_to_bit (src, &tmpval);
     if (err == NO_ERROR)
       {
-	TP_DOMAIN_STATUS nested_status =
-		tp_value_convert_bit_to_bit (&tmpval, target, desired_domain, error);
-	if (nested_status == DOMAIN_COMPATIBLE || nested_status == DOMAIN_TRUNCATED)
-	  {
-	    status = nested_status;
-	  }
-	else
-	  {
-	    /* The old outer LOB cast returned success with a NULL result. */
-	    pr_clear_value (target);
-	    db_make_null (target);
-	  }
+	status = tp_value_convert_bit_to_bit (&tmpval, target, desired_domain, error);
+      }
+    else
+      {
+	status = DOMAIN_INCOMPATIBLE;
       }
     (void) pr_clear_value (&tmpval);
   }
 
-  return err < 0 ? DOMAIN_ERROR : status;
+  return status;
 }
 
 static TP_DOMAIN_STATUS
@@ -3650,7 +3650,7 @@ tp_value_convert_clob_to_varchar (const DB_VALUE *src, DB_VALUE *target, const T
     db_make_null (&tmpval);
     /* convert directly from CLOB into charset of desired domain string */
     db_make_int (&cs, desired_domain->codeset);
-    err = db_clob_to_char (src, &cs, &tmpval);
+    err = tp_lob_to_char (src, &cs, &tmpval);
     if (err == NO_ERROR)
       {
 	TP_DOMAIN_STATUS nested_status =
@@ -3661,9 +3661,10 @@ tp_value_convert_clob_to_varchar (const DB_VALUE *src, DB_VALUE *target, const T
 	  }
 	else
 	  {
-	    /* The old outer LOB cast returned success with a NULL result. */
+	    /* a rejected string conversion fails the CLOB cast */
 	    pr_clear_value (target);
 	    db_make_null (target);
+	    status = DOMAIN_INCOMPATIBLE;
 	  }
       }
 
@@ -4437,7 +4438,7 @@ tp_value_convert_clob_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_D
     db_make_null (&tmpval);
     /* convert directly from CLOB into charset of desired domain string */
     db_make_int (&cs, desired_domain->codeset);
-    err = db_clob_to_char (src, &cs, &tmpval);
+    err = tp_lob_to_char (src, &cs, &tmpval);
     if (err == NO_ERROR)
       {
 	TP_DOMAIN_STATUS nested_status =
@@ -4448,9 +4449,10 @@ tp_value_convert_clob_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_D
 	  }
 	else
 	  {
-	    /* The old outer LOB cast returned success with a NULL result. */
+	    /* a rejected string conversion fails the CLOB cast */
 	    pr_clear_value (target);
 	    db_make_null (target);
+	    status = DOMAIN_INCOMPATIBLE;
 	  }
       }
 
@@ -4490,37 +4492,6 @@ tp_value_convert_json_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_D
 }
 
 static TP_DOMAIN_STATUS
-tp_value_convert_char_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
-			       date_conversion_error *error)
-{
-  int err = NO_ERROR;
-  TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
-
-  err = db_char_to_blob (src, target);
-
-  return err < 0 ? DOMAIN_ERROR : status;
-}
-
-static TP_DOMAIN_STATUS
-tp_value_convert_enumeration_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
-				      date_conversion_error *error)
-{
-  TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
-
-  {
-    DB_VALUE varchar_val;
-
-    if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
-      {
-	return DOMAIN_ERROR;
-      }
-    status = tp_value_convert_char_to_blob (&varchar_val, target, desired_domain, error);
-  }
-
-  return status;
-}
-
-static TP_DOMAIN_STATUS
 tp_value_convert_bit_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 			      date_conversion_error *error)
 {
@@ -4530,6 +4501,26 @@ tp_value_convert_bit_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DO
   err = db_bit_to_blob (src, target);
 
   return err < 0 ? DOMAIN_ERROR : status;
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_char_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+			       date_conversion_error *error)
+{
+  return db_char_to_blob (src, target) < 0 ? DOMAIN_ERROR : DOMAIN_COMPATIBLE;
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_enumeration_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				      date_conversion_error *error)
+{
+  DB_VALUE varchar_val;
+
+  if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
+    {
+      return DOMAIN_ERROR;
+    }
+  return tp_value_convert_char_to_blob (&varchar_val, target, desired_domain, error);
 }
 
 static TP_DOMAIN_STATUS
@@ -4561,6 +4552,54 @@ tp_value_convert_enumeration_to_clob (const DB_VALUE *src, DB_VALUE *target, con
   }
 
   return status;
+}
+
+/* a string or bytes assigned to BFILE/CFILE is written to a new external file, as develop's BLOB/CLOB */
+static TP_DOMAIN_STATUS
+tp_value_convert_char_to_bfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				date_conversion_error *error)
+{
+  return db_char_to_bfile (src, target) < 0 ? DOMAIN_ERROR : DOMAIN_COMPATIBLE;
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_bit_to_bfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+			       date_conversion_error *error)
+{
+  return db_bit_to_bfile (src, target) < 0 ? DOMAIN_ERROR : DOMAIN_COMPATIBLE;
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_enumeration_to_bfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				       date_conversion_error *error)
+{
+  DB_VALUE varchar_val;
+
+  if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
+    {
+      return DOMAIN_ERROR;
+    }
+  return tp_value_convert_char_to_bfile (&varchar_val, target, desired_domain, error);
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_char_to_cfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				date_conversion_error *error)
+{
+  return db_char_to_cfile (src, target) < 0 ? DOMAIN_ERROR : DOMAIN_COMPATIBLE;
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_enumeration_to_cfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				       date_conversion_error *error)
+{
+  DB_VALUE varchar_val;
+
+  if (tp_enumeration_to_varchar (src, &varchar_val) != NO_ERROR)
+    {
+      return DOMAIN_ERROR;
+    }
+  return tp_value_convert_char_to_cfile (&varchar_val, target, desired_domain, error);
 }
 
 static TP_DOMAIN_STATUS
@@ -5490,41 +5529,30 @@ tp_value_convert_clob_to_enumeration (const DB_VALUE *src, DB_VALUE *target, con
 				      date_conversion_error *error)
 {
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
+  unsigned short val_idx = 0;
+  int val_str_size = 0;
+  const char *val_str = NULL;
+  bool exit = false;
+  DB_VALUE conv_val;
+  const TP_DOMAIN *string_domain = tp_domain_resolve_default (DB_TYPE_STRING);
 
-  {
-    unsigned short val_idx = 0;
-    int val_str_size = 0;
-    const char *val_str = NULL;
-    bool exit = false;
-    DB_VALUE conv_val;
-
-    db_make_null (&conv_val);
-
-    if (src->domain.general_info.is_null)
-      {
-	db_make_null (target);
-	return DOMAIN_COMPATIBLE;
-      }
-
+  db_make_null (&conv_val);
+  if (src->domain.general_info.is_null)
     {
-      const TP_DOMAIN *string_domain = tp_domain_resolve_default (DB_TYPE_STRING);
-      db_value_domain_init (&conv_val, DB_TYPE_VARCHAR, string_domain->precision, string_domain->scale);
-      db_string_put_cs_and_collation (&conv_val, TP_DOMAIN_CODESET (string_domain),
-				      TP_DOMAIN_COLLATION (string_domain));
-      status =
-	      tp_value_convert_clob_to_varchar (src, &conv_val, tp_domain_resolve_default (DB_TYPE_STRING),
-		  error);
-      if (status == DOMAIN_COMPATIBLE)
-	{
-	  val_str = db_get_string (&conv_val);
-	  val_str_size = db_get_string_size (&conv_val);
-	}
+      db_make_null (target);
+      return DOMAIN_COMPATIBLE;
     }
 
-    return tp_finish_enumeration_conversion (target, desired_domain, conv_val, val_idx, val_str, val_str_size,
-	   status, exit);
-  }
-  return DOMAIN_COMPATIBLE;
+  db_value_domain_init (&conv_val, DB_TYPE_VARCHAR, string_domain->precision, string_domain->scale);
+  db_string_put_cs_and_collation (&conv_val, TP_DOMAIN_CODESET (string_domain), TP_DOMAIN_COLLATION (string_domain));
+  status = tp_value_convert_clob_to_varchar (src, &conv_val, string_domain, error);
+  if (status == DOMAIN_COMPATIBLE)
+    {
+      val_str = db_get_string (&conv_val);
+      val_str_size = db_get_string_size (&conv_val);
+    }
+  return tp_finish_enumeration_conversion (target, desired_domain, conv_val, val_idx, val_str, val_str_size, status,
+	 exit);
 }
 
 static TP_DOMAIN_STATUS
@@ -7283,6 +7311,37 @@ tp_value_convert_json_scalar_to_varbit (const DB_VALUE *src, DB_VALUE *target, c
 }
 
 static TP_DOMAIN_STATUS
+tp_value_convert_json_scalar_to_clob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				      date_conversion_error *error)
+{
+  DB_VALUE scalar;
+  db_make_null (&scalar);
+  if (!tp_json_unwrap_scalar (src, true, &scalar))
+    {
+      return DOMAIN_INCOMPATIBLE;
+    }
+  TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;
+  switch (db_json_get_type (db_get_json_document (src)))
+    {
+    case DB_JSON_DOUBLE:
+      break;
+    case DB_JSON_INT:
+      break;
+    case DB_JSON_BIGINT:
+      break;
+    case DB_JSON_BOOL:
+    case DB_JSON_STRING:
+      status = tp_value_convert_char_to_clob (&scalar, target, desired_domain, error);
+      break;
+    default:
+      break;
+    }
+  pr_clear_value (&scalar);
+  return status;
+}
+
+/* only a JSON string goes into BLOB/BFILE/CFILE, as develop's BLOB/CLOB */
+static TP_DOMAIN_STATUS
 tp_value_convert_json_scalar_to_blob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
 				      date_conversion_error *error)
 {
@@ -7293,29 +7352,17 @@ tp_value_convert_json_scalar_to_blob (const DB_VALUE *src, DB_VALUE *target, con
       return DOMAIN_INCOMPATIBLE;
     }
   TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;
-  switch (db_json_get_type (db_get_json_document (src)))
+  if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
     {
-    case DB_JSON_DOUBLE:
-      break;
-    case DB_JSON_INT:
-      break;
-    case DB_JSON_BIGINT:
-      break;
-    case DB_JSON_BOOL:
-      break;
-    case DB_JSON_STRING:
       status = tp_value_convert_char_to_blob (&scalar, target, desired_domain, error);
-      break;
-    default:
-      break;
     }
   pr_clear_value (&scalar);
   return status;
 }
 
 static TP_DOMAIN_STATUS
-tp_value_convert_json_scalar_to_clob (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
-				      date_conversion_error *error)
+tp_value_convert_json_scalar_to_bfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				       date_conversion_error *error)
 {
   DB_VALUE scalar;
   db_make_null (&scalar);
@@ -7324,21 +7371,28 @@ tp_value_convert_json_scalar_to_clob (const DB_VALUE *src, DB_VALUE *target, con
       return DOMAIN_INCOMPATIBLE;
     }
   TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;
-  switch (db_json_get_type (db_get_json_document (src)))
+  if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
     {
-    case DB_JSON_DOUBLE:
-      break;
-    case DB_JSON_INT:
-      break;
-    case DB_JSON_BIGINT:
-      break;
-    case DB_JSON_BOOL:
-      break;
-    case DB_JSON_STRING:
-      status = tp_value_convert_char_to_clob (&scalar, target, desired_domain, error);
-      break;
-    default:
-      break;
+      status = tp_value_convert_char_to_bfile (&scalar, target, desired_domain, error);
+    }
+  pr_clear_value (&scalar);
+  return status;
+}
+
+static TP_DOMAIN_STATUS
+tp_value_convert_json_scalar_to_cfile (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN *desired_domain,
+				       date_conversion_error *error)
+{
+  DB_VALUE scalar;
+  db_make_null (&scalar);
+  if (!tp_json_unwrap_scalar (src, false, &scalar))
+    {
+      return DOMAIN_INCOMPATIBLE;
+    }
+  TP_DOMAIN_STATUS status = DOMAIN_INCOMPATIBLE;
+  if (db_json_get_type (db_get_json_document (src)) == DB_JSON_STRING)
+    {
+      status = tp_value_convert_char_to_cfile (&scalar, target, desired_domain, error);
     }
   pr_clear_value (&scalar);
   return status;
@@ -7485,57 +7539,59 @@ tp_value_convert_collection (const DB_VALUE *src, DB_VALUE *target, const TP_DOM
  *    a  ASSIGN and IMPLICIT convert; COMPARE and OPERAND refuse the pair (the conversion drops a part of the
  *       value or parses a name, so it cannot stand as an equivalence between operands; a CAST may)
  *    upper case (O C A): IMPLICIT refuses it as well (TP_IMPLICIT_COERCION_NOT_ALLOWED): a string only to
- *       string, date/time, number or ENUM; only a string or an ENUM to a string; a LOB never. 'A' is then
- *       ASSIGN only.
+ *       string, date/time, number or ENUM; only a string or an ENUM to a string; a BLOB/CLOB/BFILE/CFILE
+ *       never. 'A' is then ASSIGN only.
  *
- *                            NIFDVOSMSETTDMVSPESVODNBVCNVRMTBDBCETTDDJ
- *                            UNLOABEUELIIAOAUORHOIBUIAHCAEIAIALLNIIAAS
- *                            LTOURJTLQOMMTNRBIROBD_MTRAHRSDBGTOOUMMTTO
- *                                      1111111111222222222233333333334
- *                            01234567890123456789012345678901234567890   src ->
- *  NULL                 0  =........................................
- *  INTEGER              1  .=ccc........c....c...c..c.....c...o....o
- *  FLOAT                2  .c=cc........c....c...c..c.....c...o....o
- *  DOUBLE               3  .cc=c........c....c...c..c.....c...o....o
- *  VARCHAR              4  .OOOo.....OOOO....O...OOOo.....OO.AoOOOOO
- *  OBJECT               5  .....o..........o..oo....................
- *  SET                  6  ......ooo................................
- *  MULTISET             7  ......ooo................................
- *  SEQUENCE             8  ......ooo................................
- *  ELO                  9  .........=...............................
- *  TIME                10  .aaac.....=a.a....a......c.....aa..aaaaao
- *  TIMESTAMP           11  .aaac......=ca....a...a..c.....ac..acccco
- *  DATE                12  ....c......c=............c......c..acccco
- *  MONETARY            13  .cccc........=....c...c..c.....c...o....o
- *  VARIABLE            14  .........................................
- *  SUB                 15  .........................................
- *  POINTER             16  ................=........................
- *  ERROR               17  .................=.......................
- *  SHORT               18  .cccc........c....=...c..c.....c...o....o
- *  VOBJ                19  .....o.............oo....................
- *  OID                 20  ....................o....................
- *  DB_VALUE            21  .........................................
- *  NUMERIC             22  .cccc........c....c...c..c.....c...o....o
- *  BIT                 23  ....O..................ooO.......A.o....o
- *  VARBIT              24  ....O..................ooO.......A.o....o
- *  CHAR                25  .OOOo.....OOOO....O...OOOo.....OO.AoOOOOO
- *  NCHAR_DEPRECATED    26  .........................................
- *  VARNCHAR_DEPRECATED 27  .........................................
- *  RESULTSET           28  ............................=............
- *  MIDXKEY             29  .........................................
- *  TABLE               30  .........................................
- *  BIGINT              31  .cccc........c....c...c..c.....=...o....o
- *  DATETIME            32  ....c......cc............c......=..acccco
- *  BLOB                33  ....A..................AAA.......=.A....O
- *  CLOB                34  ....A....................A........=A....O
- *  ENUMERATION         35  .oooo.....oooo....o...oooo.....ooAAoooooo
- *  TIMESTAMPTZ         36  .aaac......cca....a...a..c.....ac..a=ccco
- *  TIMESTAMPLTZ        37  .aaac......cca....a...a..c.....ac..ac=cco
- *  DATETIMETZ          38  ....c......cc............c......c..acc=co
- *  DATETIMELTZ         39  ....c......cc............c......c..accc=o
- *  JSON                40  .oooO.............o...o..O.....o........o
+ *                            NIFDVOSMSETTDMVSPESVODNBVCNVRMTBDBCETTDDJBC
+ *                            UNLOABEUELIIAOAUORHOIBUIAHCAEIAIALLNIIAASFF
+ *                            LTOURJTLQOMMTNRBIROBD_MTRAHRSDBGTOOUMMTTOII
+ *                                      111111111122222222223333333333444
+ *                            0123456789012345678901234567890123456789012   src ->
+ *  NULL                 0  =..........................................
+ *  INTEGER              1  .=ccc........c....c...c..c.....c...o....o..
+ *  FLOAT                2  .c=cc........c....c...c..c.....c...o....o..
+ *  DOUBLE               3  .cc=c........c....c...c..c.....c...o....o..
+ *  VARCHAR              4  .OOOo.....OOOO....O...OOOo.....OO.AoOOOOO.A
+ *  OBJECT               5  .....o..........o..oo......................
+ *  SET                  6  ......ooo..................................
+ *  MULTISET             7  ......ooo..................................
+ *  SEQUENCE             8  ......ooo..................................
+ *  ELO                  9  .........=.................................
+ *  TIME                10  .aaac.....=a.a....a......c.....aa..aaaaao..
+ *  TIMESTAMP           11  .aaac......=ca....a...a..c.....ac..acccco..
+ *  DATE                12  ....c......c=............c......c..acccco..
+ *  MONETARY            13  .cccc........=....c...c..c.....c...o....o..
+ *  VARIABLE            14  ...........................................
+ *  SUB                 15  ...........................................
+ *  POINTER             16  ................=..........................
+ *  ERROR               17  .................=.........................
+ *  SHORT               18  .cccc........c....=...c..c.....c...o....o..
+ *  VOBJ                19  .....o.............oo......................
+ *  OID                 20  ....................o......................
+ *  DB_VALUE            21  ...........................................
+ *  NUMERIC             22  .cccc........c....c...c..c.....c...o....o..
+ *  BIT                 23  ....O..................ooO.......A.o....oA.
+ *  VARBIT              24  ....O..................ooO.......A.o....oA.
+ *  CHAR                25  .OOOo.....OOOO....O...OOOo.....OO.AoOOOOO.A
+ *  NCHAR_DEPRECATED    26  ...........................................
+ *  VARNCHAR_DEPRECATED 27  ...........................................
+ *  RESULTSET           28  ............................=..............
+ *  MIDXKEY             29  ...........................................
+ *  TABLE               30  ...........................................
+ *  BIGINT              31  .cccc........c....c...c..c.....=...o....o..
+ *  DATETIME            32  ....c......cc............c......=..acccco..
+ *  BLOB                33  ....A..................AAA.......=.A....O..
+ *  CLOB                34  ....A....................A........=A....O..
+ *  ENUMERATION         35  .oooo.....oooo....o...oooo.....ooAAooooooAA
+ *  TIMESTAMPTZ         36  .aaac......cca....a...a..c.....ac..a=ccco..
+ *  TIMESTAMPLTZ        37  .aaac......cca....a...a..c.....ac..ac=cco..
+ *  DATETIMETZ          38  ....c......cc............c......c..acc=co..
+ *  DATETIMELTZ         39  ....c......cc............c......c..accc=o..
+ *  JSON                40  .oooO.............o...o..O.....o........o..
+ *  BFILE               41  ....A..................AAA.........A....O=.
+ *  CFILE               42  ....A....................A.........A....O.=
  *
- *  125 o, 115 c, 55 a (58 cells upper case), 21 =, 1365 '.'. JSON is one column but several inside:
+ *  127 o, 115 c, 69 a (74 cells upper case), 23 =, 1515 '.'. JSON is one column but several inside:
  *  tp_value_convert_json_scalar_to_<dst> accepts some scalar kinds only (a DATE takes DB_JSON_STRING alone); a kind not
  *  listed is DOMAIN_INCOMPATIBLE at the value.
  */
@@ -7778,6 +7834,7 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
 	case DB_TYPE_DATETIMETZ:
 	  return tp_value_convert_datetimetz_to_char;
 	case DB_TYPE_CLOB:
+	case DB_TYPE_CFILE:
 	  return strict ? tp_value_convert_incompatible : tp_value_convert_clob_to_char;
 	case DB_TYPE_ENUMERATION:
 	  return tp_value_convert_enumeration_to_char;
@@ -7828,6 +7885,7 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
 	case DB_TYPE_DATETIMETZ:
 	  return tp_value_convert_datetimetz_to_varchar;
 	case DB_TYPE_CLOB:
+	case DB_TYPE_CFILE:
 	  return strict ? tp_value_convert_incompatible : tp_value_convert_clob_to_varchar;
 	case DB_TYPE_ENUMERATION:
 	  return tp_value_convert_enumeration_to_varchar;
@@ -7866,6 +7924,7 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
 	case DB_TYPE_VARBIT:
 	  return tp_value_convert_varbit_to_bit;
 	case DB_TYPE_BLOB:
+	case DB_TYPE_BFILE:
 	  return strict ? tp_value_convert_incompatible : tp_value_convert_blob_to_bit;
 	case DB_TYPE_ENUMERATION:
 	  return tp_value_convert_enumeration_to_bit;
@@ -7886,6 +7945,7 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
 	case DB_TYPE_VARBIT:
 	  return tp_value_convert_bit_to_bit;
 	case DB_TYPE_BLOB:
+	case DB_TYPE_BFILE:
 	  return strict ? tp_value_convert_incompatible : tp_value_convert_blob_to_varbit;
 	case DB_TYPE_ENUMERATION:
 	  return tp_value_convert_enumeration_to_varbit;
@@ -8168,7 +8228,41 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
 	  break;
 	}
       break;
+    case DB_TYPE_BFILE:
+      /* develop's BLOB row: a cast or an assignment writes the string or bytes into a new external file */
+      switch (src)
+	{
+	case DB_TYPE_CHAR:
+	case DB_TYPE_VARCHAR:
+	  return strict ? tp_value_convert_incompatible : tp_value_convert_char_to_bfile;
+	case DB_TYPE_BIT:
+	case DB_TYPE_VARBIT:
+	  return strict ? tp_value_convert_incompatible : tp_value_convert_bit_to_bfile;
+	case DB_TYPE_ENUMERATION:
+	  return strict ? tp_value_convert_incompatible : tp_value_convert_enumeration_to_bfile;
+	case DB_TYPE_JSON:
+	  return tp_value_convert_json_scalar_to_bfile;
+	default:
+	  break;
+	}
+      break;
+    case DB_TYPE_CFILE:
+      /* develop's CLOB row */
+      switch (src)
+	{
+	case DB_TYPE_CHAR:
+	case DB_TYPE_VARCHAR:
+	  return strict ? tp_value_convert_incompatible : tp_value_convert_char_to_cfile;
+	case DB_TYPE_ENUMERATION:
+	  return strict ? tp_value_convert_incompatible : tp_value_convert_enumeration_to_cfile;
+	case DB_TYPE_JSON:
+	  return tp_value_convert_json_scalar_to_cfile;
+	default:
+	  break;
+	}
+      break;
     case DB_TYPE_BLOB:
+      /* develop's BLOB row, as BFILE */
       switch (src)
 	{
 	case DB_TYPE_CHAR:
@@ -8241,8 +8335,10 @@ tp_value_find_converter (DB_TYPE src, DB_TYPE dst)
 	case DB_TYPE_DATETIMETZ:
 	  return tp_value_convert_datetimetz_to_enumeration;
 	case DB_TYPE_BLOB:
+	case DB_TYPE_BFILE:
 	  return strict ? tp_value_convert_incompatible : tp_value_convert_blob_to_enumeration;
 	case DB_TYPE_CLOB:
+	case DB_TYPE_CFILE:
 	  return strict ? tp_value_convert_incompatible : tp_value_convert_clob_to_enumeration;
 	case DB_TYPE_ENUMERATION:
 	  return tp_value_convert_enumeration_to_enumeration;

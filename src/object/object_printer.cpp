@@ -218,8 +218,8 @@ void object_printer::describe_domain (/*const*/tp_domain &domain, class_descript
 	case DB_TYPE_BIGINT:
 	case DB_TYPE_FLOAT:
 	case DB_TYPE_DOUBLE:
-	case DB_TYPE_BLOB:
-	case DB_TYPE_CLOB:
+	case DB_TYPE_BFILE:
+	case DB_TYPE_CFILE:
 	case DB_TYPE_TIME:
 	case DB_TYPE_TIMESTAMP:
 	case DB_TYPE_TIMESTAMPTZ:
@@ -270,6 +270,28 @@ void object_printer::describe_domain (/*const*/tp_domain &domain, class_descript
 	  if (temp_domain->precision == TP_FLOATING_PRECISION_VALUE)
 	    {
 	      precision = DB_MAX_STRING_LENGTH;
+	    }
+	  else
+	    {
+	      precision = temp_domain->precision;
+	    }
+	  m_buf ("%s(%d)", ustr_upper (temp_buffer), precision);
+	  break;
+
+	case DB_TYPE_CLOB:
+	  has_collation = 1;
+	  if (temp_domain->precision == TP_FLOATING_PRECISION_VALUE)
+	    {
+	      m_buf ("CLOB");
+	      break;
+	    }
+	  [[fallthrough]];
+
+	case DB_TYPE_BLOB:
+	  strcpy (temp_buffer, temp_domain->type->name);
+	  if (temp_domain->precision == TP_FLOATING_PRECISION_VALUE)
+	    {
+	      precision = DB_MAX_LOB_LENGTH;
 	    }
 	  else
 	    {

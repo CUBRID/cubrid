@@ -303,7 +303,7 @@ install_static_methods (void)
  * db_path(in)	    :
  * vol_path(in)     :
  * log_path(in)     :
- * lob_path(in)     :
+ * lobfile_path(in)     :
  * host_name(in)    :
  * overwrite(in)    :
  * comments(in)     : additional comments to be added to the label
@@ -318,9 +318,9 @@ install_static_methods (void)
 
 int
 db_init (const char *program, int print_version, const char *dbname, const char *db_path, const char *vol_path,
-	 const char *log_path, const char *lob_path, const char *host_name, const bool overwrite, const char *comments,
-	 const char *addmore_vols_file, int npages, int desired_pagesize, int log_npages, int desired_log_page_size,
-	 const char *lang_charset)
+	 const char *log_path, const char *lobfile_path, const char *host_name, const bool overwrite,
+	 const char *comments, const char *addmore_vols_file, int npages, int desired_pagesize, int log_npages,
+	 int desired_log_page_size, const char *lang_charset)
 {
 #if defined (CUBRID_DEBUG)
   int value;
@@ -420,7 +420,7 @@ db_init (const char *program, int print_version, const char *dbname, const char 
   db_path_info.db_path = (char *) db_path;
   db_path_info.vol_path = (char *) vol_path;
   db_path_info.log_path = (char *) log_path;
-  db_path_info.lob_path = (char *) lob_path;
+  db_path_info.lobfile_path = (char *) lobfile_path;
   db_path_info.db_host = (char *) host_name;
   db_path_info.db_comments = (char *) comments;
 
@@ -1459,6 +1459,9 @@ int
 db_end_session (void)
 {
   int retval;
+
+  /* the locators this session was given go with it, also when the server is gone: a CAS serves another client next */
+  internal_lob_locator_forget_issued ();
 
   CHECK_CONNECT_ERROR ();
 

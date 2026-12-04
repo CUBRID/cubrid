@@ -1273,7 +1273,7 @@
 #define ER_ES_GENERAL                               -1016
 #define ER_ES_INVALID_PATH                          -1017
 #define ER_ES_COPY_TO_DIFFERENT_TYPE                -1018
-#define ER_ES_NO_LOB_PATH			    -1019
+#define ER_ES_NO_LOBFILE_PATH			    -1019
 #define ER_ES_FILE_NOT_FOUND                        -1020
 #define ER_LK_DEADLOCK_CYCLE_DETECTED		    -1021
 
@@ -1842,7 +1842,12 @@
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
-#define ER_LAST_ERROR                               -1428
+#define ER_LDR_INTERNAL_LOB_CHARSET_MISMATCH         -1428
+#define ER_INTERNAL_LOB_LOCATOR_NOT_AUTHORIZED       -1429
+#define ER_LDR_INTERNAL_LOB_SIDECAR                  -1430
+#define ER_INTERNAL_LOB_VALUE_GONE                   -1431
+
+#define ER_LAST_ERROR                               -1432
 
 /*
  * CAUTION!
