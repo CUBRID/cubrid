@@ -1360,6 +1360,7 @@ typedef UINT64 PT_HINT_ENUM;
 #define  PT_HINT_ROW_SNAPSHOT			(1ULL << 48)	/* read the rows a constant filter selects while planning,
 								 * even with row_snapshot_max_rows=0 (CBRD-27478) */
 #define  PT_HINT_NO_ROW_SNAPSHOT		(1ULL << 49)	/* do not read them (CBRD-27478) */
+#define  PT_HINT_NO_PUSH_GROUP_BY		(1ULL << 50)	/* do not group tables before the join (CBRD-28183) */
 
 /* Codes for error messages */
 typedef enum
@@ -1412,6 +1413,7 @@ typedef enum
   PT_CHANGE_AUTO_INCREMENT,
   PT_CHANGE_OWNER,
   PT_CHANGE_COLLATION,
+  PT_CHANGE_REPLICATION,
 #if defined (ENABLE_RENAME_CONSTRAINT)
   PT_RENAME_CONSTRAINT,
   PT_RENAME_INDEX,
@@ -1475,7 +1477,8 @@ typedef enum
   PT_TABLE_OPTION_COLLATION,
   PT_TABLE_OPTION_COMMENT,
   PT_TABLE_OPTION_ENCRYPT,
-  PT_TABLE_OPTION_DONT_REUSE_OID
+  PT_TABLE_OPTION_DONT_REUSE_OID,
+  PT_TABLE_OPTION_REPLICATION
 } PT_TABLE_OPTION_TYPE;
 
 typedef enum
@@ -1742,6 +1745,7 @@ typedef enum
  */
 
 typedef struct parser_string_block PARSER_STRING_BLOCK;	/* defined in parse_tree.c */
+typedef struct parser_node_pool PARSER_NODE_POOL;	/* defined in parse_tree.c */
 
 typedef struct parser_varchar PARSER_VARCHAR;
 
@@ -2029,6 +2033,10 @@ struct pt_alter_info
     {
       PT_NODE *tbl_comment;	/* PT_VALUE, comment for table/view */
     } comment;
+    struct
+    {
+      PT_NODE *tbl_replication;	/* Stores the replication option (ON/OFF) parsed from the table definition */
+    } replication;
   } alter_clause;
   PT_NODE *constraint_list;	/* constraints from ADD and CHANGE clauses */
   PT_NODE *create_index;	/* PT_CREATE_INDEX from ALTER ADD INDEX */
@@ -3491,6 +3499,8 @@ struct pt_value_info
   bool is_collate_allowed;	/* 1 if this is a PT_VALUE allowed to have the COLLATE modifier (the grammar context in
 				 * which is created allows it) */
   bool is_false_where;		/* reduced node from false where */
+  PT_NODE *false_query;		/* the query a false where value was folded from (pt_to_false_subquery ()), printed in
+				 * place of the value where a query is expected: a derived table or a CTE definition */
   bool is_reserved_hash_key;	/* the hash key placeholder at the front of a hash join input list */
   int coll_modifier;		/* collation modifier = collation + 1 */
   int host_var_index;		/* save the host_var index which it comes from. -1 means it is a normal value. it does
@@ -4224,7 +4234,12 @@ struct parser_context
   int stack_size;		/* total number of slots in node_stack */
   PT_NODE **node_stack;		/* the parser stack */
   PT_NODE *orphans;		/* list of parse tree fragments freed later */
+  PT_NODE *false_queries;	/* queries pt_to_false_subquery () folded, each the arg1 of a holder node: kept for
+				 * printing on their false where values (PT_VALUE_INFO.false_query) as long as the trees
+				 * that hold the values, so freed only with the parser (parser_free_parser ()) */
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
+  PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
+				 * of the context (do_prepare_subquery) shares it */
 
   char *error_buffer;		/* for parse error messages */
 
