@@ -26,6 +26,18 @@
 #include <float.h>
 #include "query_rewrite.h"
 
+/* the specs a bound of a comparison term reads; a bound of more specs is not paired */
+#define QO_COMP_PAIR_BOUND_MAX_SPECS 4
+
+typedef struct qo_comp_pair_bound_info QO_COMP_PAIR_BOUND_INFO;
+struct qo_comp_pair_bound_info
+{
+  UINTPTR col_spec_id;		/* the spec of the compared column */
+  UINTPTR spec_ids[QO_COMP_PAIR_BOUND_MAX_SPECS];	/* the other specs the bound reads */
+  int spec_cnt;
+  bool give_up;			/* the bound cannot be paired */
+};
+
 static void qo_converse_sarg_terms (PARSER_CONTEXT * parser, PT_NODE * where, bool in_tree);
 static void qo_reduce_comp_pair_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep);
 static void qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep);
@@ -3603,6 +3615,113 @@ qo_fold_is_and_not_null (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE ** whe
 }
 
 /*
+ * qo_collect_comp_pair_bound_spec () - collect the specs a bound of a comparison term reads
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_COMP_PAIR_BOUND_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_collect_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_COMP_PAIR_BOUND_INFO *info = (QO_COMP_PAIR_BOUND_INFO *) arg;
+  int i;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_DOT_:
+    case PT_METHOD_CALL:
+      info->give_up = true;
+      break;
+
+    case PT_EXPR:
+      if (node->info.expr.op == PT_PRIOR || node->info.expr.op == PT_NEXT_VALUE
+	  || node->info.expr.op == PT_CURRENT_VALUE || node->info.expr.op == PT_CURRENT_VALUE_BY_OID)
+	{
+	  info->give_up = true;
+	}
+      break;
+
+    case PT_NAME:
+      *continue_walk = PT_LIST_WALK;
+      if (node->info.name.spec_id == 0)
+	{
+	  /* not a column of a spec */
+	  break;
+	}
+      if (node->info.name.spec_id == info->col_spec_id)
+	{
+	  /* the bound reads the row the column is on */
+	  info->give_up = true;
+	  break;
+	}
+      for (i = 0; i < info->spec_cnt; i++)
+	{
+	  if (info->spec_ids[i] == node->info.name.spec_id)
+	    {
+	      break;
+	    }
+	}
+      if (i == info->spec_cnt)
+	{
+	  if (info->spec_cnt == QO_COMP_PAIR_BOUND_MAX_SPECS)
+	    {
+	      info->give_up = true;
+	      break;
+	    }
+	  info->spec_ids[info->spec_cnt++] = node->info.name.spec_id;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (info->give_up)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_get_comp_pair_bound_spec () - can the bound be one end of a range on the column, and which specs does it read?
+ *   return: true if the bound is an expression of other specs' columns that an index scan can take as a key bound
+ *   parser(in):
+ *   col(in): the compared column
+ *   bound(in): the operand compared with the column
+ *   info(out): the specs the bound reads
+ *
+ * Note: pt_is_pseudo_const () is the test the planner makes for an indexable term. It accepts any column, so the
+ *	 walk rejects a bound that reads the spec of the column itself; it also rejects a subquery, a serial, a
+ *	 method call and PRIOR. A bound that reads no spec is a constant, which the caller pairs on its own.
+ */
+static bool
+qo_get_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * col, PT_NODE * bound, QO_COMP_PAIR_BOUND_INFO * info)
+{
+  info->col_spec_id = col->info.name.spec_id;
+  info->spec_cnt = 0;
+  info->give_up = false;
+
+  if (!pt_is_pseudo_const (bound))
+    {
+      return false;
+    }
+
+  (void) parser_walk_tree (parser, bound, qo_collect_comp_pair_bound_spec, info, NULL, NULL);
+
+  return (!info->give_up && info->spec_cnt > 0);
+}
+
+/*
  * qo_search_comp_pair_term () -
  *   return:
  *   parser(in):
@@ -3614,7 +3733,10 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
   PT_NODE *node, *arg2;
   PT_OP_TYPE op_type1, op_type2;
   int find_const, find_attr;
+  bool find_expr;
   PT_NODE *arg_prior, *arg_prior_start;
+  QO_COMP_PAIR_BOUND_INFO start_info, node_info;
+  int i, j;
 
   arg_prior = arg_prior_start = NULL;
 
@@ -3647,6 +3769,10 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
     {
       arg_prior_start = arg_prior_start->info.expr.arg1;
     }
+
+  /* a bound computed from the columns of other specs, such as 'attr >= substr (B.b, 1, 3)' */
+  find_expr = (!find_const && arg_prior_start->node_type == PT_NAME
+	       && qo_get_comp_pair_bound_spec (parser, arg_prior_start, start->info.expr.arg2, &start_info));
 
   /* search CNF list */
   for (node = start; node; node = node->next)
@@ -3689,6 +3815,32 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
 	      /* found 'attr op attr' term */
 	      break;
 	    }
+	  if (find_expr && arg_prior->node_type == PT_NAME
+	      && (pt_check_path_eq (parser, arg_prior_start, arg_prior) == 0)
+	      && qo_get_comp_pair_bound_spec (parser, arg_prior, node->info.expr.arg2, &node_info)
+	      && node_info.spec_cnt == start_info.spec_cnt)
+	    {
+	      /* the pair is one join term; both bounds have to read the same specs to keep it one join edge */
+	      for (i = 0; i < start_info.spec_cnt; i++)
+		{
+		  for (j = 0; j < node_info.spec_cnt; j++)
+		    {
+		      if (start_info.spec_ids[i] == node_info.spec_ids[j])
+			{
+			  break;
+			}
+		    }
+		  if (j == node_info.spec_cnt)
+		    {
+		      break;
+		    }
+		}
+	      if (i == start_info.spec_cnt)
+		{
+		  /* found 'attr op expr' term */
+		  break;
+		}
+	    }
 	}
     }
 
@@ -3707,6 +3859,7 @@ qo_search_comp_pair_term (PARSER_CONTEXT * parser, PT_NODE * start)
  *  	1) where a<=20 and a=>10        -->  where a between 10 and(ge_le) 20
  *  	2) where a<20 and a>10          -->  where a between 10 gt_lt 20
  *  	3) where a<B.b and a>=B.c       -->  where a between B.c ge_lt B.b
+ *  	4) where a<f(B.b) and a>=g(B.b) -->  where a between g(B.b) ge_lt f(B.b)
  */
 static void
 qo_reduce_comp_pair_terms (PARSER_CONTEXT * parser, PT_NODE ** wherep)
