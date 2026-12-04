@@ -786,16 +786,13 @@ mht_valhash64 (const DB_VALUE * val)
   switch (db_value_type (val))
     {
     case DB_TYPE_SMALLINT:
-      hash = numeric_hash_int64 (db_get_short (val));
-      break;
+      return mht_inthash64 (db_get_short (val));
 
     case DB_TYPE_INTEGER:
-      hash = numeric_hash_int64 (db_get_int (val));
-      break;
+      return mht_inthash64 (db_get_int (val));
 
     case DB_TYPE_BIGINT:
-      hash = numeric_hash_int64 (db_get_bigint (val));
-      break;
+      return mht_inthash64 (db_get_bigint (val));
 
     case DB_TYPE_NUMERIC:
       /* 1.0 and 1.00, of any precision and scale, hash alike */

@@ -5448,14 +5448,8 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
  * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
  * whole selection went through: a chunk the row path re-runs is counted there. */
 /* A key value's hash as mht_valhash64 () gives it. The batch's hash of a key has to equal the row path's
- * (hjoin_hash_key_values ()): a runtime filter tests and a hash build inserts the row path's hash. */
-static inline UINT64
-eb_hash_int (int64_t iv)
-{
-  /* SMALLINT, INTEGER and BIGINT by their value; a DATE is its own hash, which a value below 2^61 keeps */
-  return mht_mixhash64 (numeric_hash_int64 (iv));
-}
-
+ * (hjoin_hash_key_values ()): a runtime filter tests and a hash build inserts the row path's hash. SMALLINT, INTEGER
+ * and BIGINT hash by mht_inthash64 (); so does a DATE, its own hash, which a value below 2^61 keeps. */
 static inline UINT64
 eb_hash_double (double dv)
 {
@@ -5465,29 +5459,11 @@ eb_hash_double (double dv)
   return mht_valhash64 (&v);
 }
 
-/* numeric_db_value_hash ()'s Steps 3 to 5 over the magnitude and scale of a NUMERIC */
+/* numeric_db_value_hash () over the magnitude, sign and scale of a NUMERIC, mixed as mht_valhash64 () mixes it */
 static inline UINT64
 eb_hash_numeric (uint128_t mag, bool is_negative, int scale)
 {
-  uint64_t residue = numeric_hash_mod ((uint128_t) (uint64_t) (mag >> 64) * 8 + (uint64_t) mag);
-
-  if (scale != 0)
-    {
-      residue = numeric_hash_mul (residue, numeric_hash_inverse_pow10.value[scale - DB_MIN_NUMERIC_SCALE]);
-    }
-  if (is_negative && residue != 0)
-    {
-      residue = NUMERIC_HASH_PRIME - residue;
-    }
-  return mht_mixhash64 (residue);
-}
-
-/* qdata_hash_scan_key_combine () over a value's hash */
-static inline UINT64
-eb_hash_combine (UINT64 h64, UINT64 value_hash)
-{
-  h64 = mht_combinehash64 (h64, value_hash);
-  return (h64 != 0) ? h64 : value_hash;
+  return mht_mixhash64 (numeric_hash_magnitude (0, (uint64_t) (mag >> 64), (uint64_t) mag, scale, is_negative));
 }
 
 /* Compute the per-column hash mht_valhash64 () gives the key value.
@@ -5507,7 +5483,7 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 	  {
 	    return got;
 	  }
-	*tmp_out = eb_hash_int (iv);
+	*tmp_out = mht_inthash64 (iv);
 	return 1;
       }
 
@@ -5520,7 +5496,7 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 	  {
 	    return got;
 	  }
-	*tmp_out = eb_hash_int (iv);
+	*tmp_out = mht_inthash64 (iv);
 	return 1;
       }
 
@@ -5533,7 +5509,7 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 	  {
 	    return got;
 	  }
-	*tmp_out = eb_hash_int (iv);
+	*tmp_out = mht_inthash64 (iv);
 	return 1;
       }
 
@@ -5582,7 +5558,7 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
 		return got;
 	      }
 	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
-	    *tmp_out = eb_hash_int (iv);
+	    *tmp_out = mht_inthash64 (iv);
 	  }
 	else
 	  {
@@ -5737,7 +5713,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	      seen++;
 	      if (!isnull[r])
 		{
-		  UINT32 h32 = mht_foldhash64_to_32 (eb_hash_int (vals[r]));
+		  UINT32 h32 = mht_foldhash64_to_32 (mht_inthash64 (vals[r]));
 		  if (eb_rtf_test_hoisted (words, wmask, h32))
 		    {
 		      sel[n++] = r;
@@ -5763,7 +5739,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		  return eb_fallback (plan, "a pointed cell the batch does not decode");
 		}
 	      seen++;
-	      if (got > 0 && eb_rtf_test_hoisted (words, wmask, mht_foldhash64_to_32 (eb_hash_int ((int) iv))))
+	      if (got > 0 && eb_rtf_test_hoisted (words, wmask, mht_foldhash64_to_32 (mht_inthash64 ((int) iv))))
 		{
 		  sel[n++] = r;
 		  kept++;
@@ -5812,7 +5788,8 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	  seen++;
 	  if (g1 > 0)
 	    {
-	      UINT32 h32 = mht_foldhash64_to_32 (eb_hash_combine (eb_hash_int ((int) iv0), eb_hash_int ((int) iv1)));
+	      UINT32 h32 = mht_foldhash64_to_32 (qdata_hash_scan_key_combine_hash (mht_inthash64 ((int) iv0),
+										   mht_inthash64 ((int) iv1)));
 	      if (eb_rtf_test_hoisted (words, wmask, h32))
 		{
 		  sel[n++] = r;
@@ -5853,8 +5830,9 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 	  seen++;
 	  if (got > 0)
 	    {
-	      UINT64 lh = eb_hash_int ((int) iv);
-	      UINT32 h32 = mht_foldhash64_to_32 (local_first ? eb_hash_combine (lh, oh) : eb_hash_combine (oh, lh));
+	      UINT64 lh = mht_inthash64 ((int) iv);
+	      UINT32 h32 = mht_foldhash64_to_32 (local_first ? qdata_hash_scan_key_combine_hash (lh, oh)
+						 : qdata_hash_scan_key_combine_hash (oh, lh));
 	      if (eb_rtf_test_hoisted (words, wmask, h32))
 		{
 		  sel[n++] = r;
@@ -5895,7 +5873,7 @@ eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
 		      break;
 		    }
 		}
-	      h64 = eb_hash_combine (h64, tmp);
+	      h64 = qdata_hash_scan_key_combine_hash (h64, tmp);
 	    }
 	  seen++;
 	  if (!is_null && eb_rtf_test_hoisted (words, wmask, mht_foldhash64_to_32 (h64)))
@@ -6809,7 +6787,7 @@ eb_hbuild_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
     case EB_RTF_KEY_INT16:
     case EB_RTF_KEY_INT32:
     case EB_RTF_KEY_INT64:
-      *tmp_out = eb_hash_int (((const int64_t *) v->data)[idx]);
+      *tmp_out = mht_inthash64 (((const int64_t *) v->data)[idx]);
       return 1;
 
     case EB_RTF_KEY_FLOAT:
@@ -6834,7 +6812,7 @@ eb_hbuild_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	  {
 	    int64_t iv = ((const int64_t *) v->data)[idx];
 	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
-	    *tmp_out = eb_hash_int (iv);
+	    *tmp_out = mht_inthash64 (iv);
 	  }
 	else
 	  {
@@ -6900,7 +6878,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	      continue;
 	    }
 	  kept_rows[n_kept] = r;
-	  kept_h32[n_kept] = mht_foldhash64_to_32 (eb_hash_int (vals[r]));
+	  kept_h32[n_kept] = mht_foldhash64_to_32 (mht_inthash64 (vals[r]));
 	  n_kept++;
 	}
     }
@@ -6920,7 +6898,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	    }
 	  int64_t iv = vals[r];
 	  kept_rows[n_kept] = r;
-	  kept_h32[n_kept] = mht_foldhash64_to_32 (eb_hash_int (iv));
+	  kept_h32[n_kept] = mht_foldhash64_to_32 (mht_inthash64 (iv));
 	  n_kept++;
 	}
     }
@@ -6942,7 +6920,8 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	      continue;
 	    }
 	  kept_rows[n_kept] = r;
-	  kept_h32[n_kept] = mht_foldhash64_to_32 (eb_hash_combine (eb_hash_int (v0[r]), eb_hash_int (v1[r])));
+	  kept_h32[n_kept] =
+	    mht_foldhash64_to_32 (qdata_hash_scan_key_combine_hash (mht_inthash64 (v0[r]), mht_inthash64 (v1[r])));
 	  n_kept++;
 	}
     }
@@ -6966,7 +6945,7 @@ expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 		  is_null = true;
 		  break;
 		}
-	      h64 = eb_hash_combine (h64, tmp);
+	      h64 = qdata_hash_scan_key_combine_hash (h64, tmp);
 	    }
 	  if (is_null)
 	    {

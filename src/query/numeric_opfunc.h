@@ -243,6 +243,8 @@ STATIC_INLINE constexpr uint64_t numeric_hash_mod (uint128_t value) __attribute_
 STATIC_INLINE constexpr uint64_t numeric_hash_mul (uint64_t residue1, uint64_t residue2)
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE constexpr uint64_t numeric_hash_int64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE uint64_t numeric_hash_magnitude (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+  __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE uint64_t numeric_db_value_hash (const DB_VALUE * value) __attribute__ ((ALWAYS_INLINE));
 #endif /* __cplusplus */
 
@@ -452,6 +454,36 @@ static_assert (numeric_hash_int64 ((int64_t) NUMERIC_HASH_PRIME) == 0, "the prim
 static_assert (numeric_hash_int64 (INT64_MIN) == NUMERIC_HASH_PRIME - 4, "2^63 is 4 mod 2^61 - 1");
 
 /*
+ * numeric_hash_magnitude () - numeric_db_value_hash ()'s Steps 3 to 5 over a NUMERIC's magnitude, scale and sign
+ *   return: the value mod 2^61 - 1, its bits not mixed
+ *   top(in): bits 128 - 135 of the magnitude
+ *   high(in): bits 64 - 127 of the magnitude
+ *   low(in): bits 0 - 63 of the magnitude
+ *   scale(in): the scale
+ *   is_negative(in): the sign
+ */
+STATIC_INLINE uint64_t
+numeric_hash_magnitude (uint64_t top, uint64_t high, uint64_t low, int scale, bool is_negative)
+{
+  /* Step 3: reduce the magnitude mod the prime, 2^128 being 64 and 2^64 being 8 mod it */
+  uint64_t residue = numeric_hash_mod ((uint128_t) top * 64 + (uint128_t) high * 8 + low);
+
+  /* Step 4: divide by 10^scale, multiplying by 10^-scale mod the prime */
+  if (scale != 0)
+    {
+      residue = numeric_hash_mul (residue, numeric_hash_inverse_pow10.value[scale - DB_MIN_NUMERIC_SCALE]);
+    }
+
+  /* Step 5: negate a negative value */
+  if (is_negative && residue != 0)
+    {
+      residue = NUMERIC_HASH_PRIME - residue;
+    }
+
+  return residue;
+}
+
+/*
  * numeric_db_value_hash () - hash a NUMERIC value
  *   return: the value mod 2^61 - 1, its bits not mixed
  *   value(in): a NUMERIC value, fixed or float
@@ -480,7 +512,7 @@ STATIC_INLINE uint64_t
 numeric_db_value_hash (const DB_VALUE * value)
 {
   const DB_C_NUMERIC num = db_locate_numeric (value);
-  uint64_t high, low, residue;
+  uint64_t high, low;
   int scale;
 
   /* Step 1: read the scale: a float NUMERIC keeps it in the value, a fixed one in its domain */
@@ -499,22 +531,8 @@ numeric_db_value_hash (const DB_VALUE * value)
   high = NUMERIC_BSWAP64 (high);
   low = NUMERIC_BSWAP64 (low);
 
-  /* Step 3: reduce the magnitude mod the prime, 2^128 being 64 and 2^64 being 8 mod it */
-  residue = numeric_hash_mod ((uint128_t) num[0] * 64 + (uint128_t) high * 8 + low);
-
-  /* Step 4: divide by 10^scale, multiplying by 10^-scale mod the prime */
-  if (scale != 0)
-    {
-      residue = numeric_hash_mul (residue, numeric_hash_inverse_pow10.value[scale - DB_MIN_NUMERIC_SCALE]);
-    }
-
-  /* Step 5: negate a negative value */
-  if (value->domain.numeric_info.is_value_negative && residue != 0)
-    {
-      residue = NUMERIC_HASH_PRIME - residue;
-    }
-
-  return residue;
+  /* Steps 3 to 5 */
+  return numeric_hash_magnitude (num[0], high, low, scale, value->domain.numeric_info.is_value_negative);
 }
 #endif /* __cplusplus */
 

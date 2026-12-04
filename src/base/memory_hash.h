@@ -27,6 +27,7 @@
 #ident "$Id$"
 
 #include "dbtype_def.h"
+#include "numeric_opfunc.h"	/* numeric_hash_int64 () */
 #include "memory_alloc.h"
 #include "porting_inline.hpp"
 #include "thread_compat.hpp"
@@ -105,6 +106,7 @@ extern unsigned int mht_ptrhash (const void *ptr, const unsigned int ht_size);
 extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
 extern UINT64 mht_valhash64 (const DB_VALUE * val);
 STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE UINT64 mht_inthash64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 extern int mht_compare_identifiers_equal (const void *key1, const void *key2);
@@ -231,6 +233,17 @@ mht_mixhash64 (UINT64 hash)
   hash ^= hash >> 33;
 
   return hash;
+}
+
+/*
+ * mht_inthash64 - hash an integer as mht_valhash64 () hashes a SMALLINT, an INTEGER or a BIGINT of its value
+ *   return: hash value
+ *   value(in): the integer
+ */
+STATIC_INLINE UINT64
+mht_inthash64 (int64_t value)
+{
+  return mht_mixhash64 (numeric_hash_int64 (value));
 }
 
 /*

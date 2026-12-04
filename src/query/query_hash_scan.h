@@ -143,6 +143,8 @@ void qdata_free_hscan_key (THREAD_ENTRY * thread_p, HASH_SCAN_KEY * key, int val
 
 int qdata_build_hscan_key (THREAD_ENTRY * thread_p, VAL_DESCR * vd, REGU_VARIABLE_LIST regu_list, HASH_SCAN_KEY * key);
 unsigned int qdata_hash_scan_key (const void *key, unsigned int ht_size, HASH_METHOD hash_method);
+STATIC_INLINE UINT64 qdata_hash_scan_key_combine_hash (UINT64 hash_val, UINT64 value_hash)
+  __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 qdata_hash_scan_key_combine (UINT64 hash_val, const DB_VALUE * value)
   __attribute__ ((ALWAYS_INLINE));
 unsigned int qdata_hash_scan_key_finish (unsigned int hash_val, HASH_METHOD hash_method);
@@ -189,8 +191,18 @@ extern void fhs_dump (THREAD_ENTRY * thread_p, FHSID * fhsid);
 STATIC_INLINE UINT64
 qdata_hash_scan_key_combine (UINT64 hash_val, const DB_VALUE * value)
 {
-  UINT64 value_hash = mht_valhash64 (value);
+  return qdata_hash_scan_key_combine_hash (hash_val, mht_valhash64 (value));
+}
 
+/*
+ * qdata_hash_scan_key_combine_hash () - qdata_hash_scan_key_combine () over the value's hash (mht_valhash64 ())
+ *   returns: the hash of the values so far
+ *   hash_val(in): the hash of the values before this one (0 before the first)
+ *   value_hash(in): the hash of the key value
+ */
+STATIC_INLINE UINT64
+qdata_hash_scan_key_combine_hash (UINT64 hash_val, UINT64 value_hash)
+{
   hash_val = mht_combinehash64 (hash_val, value_hash);
   return (hash_val != 0) ? hash_val : value_hash;
 }
