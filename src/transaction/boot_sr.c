@@ -2410,6 +2410,17 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       lang_set_charset (db_charset_db_header);
     }
 
+  if (!from_backup && !prm_get_bool_value (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY)
+      && logpb_is_restore_incomplete_in_header ())
+    {
+      /* log_initialize refuses this restart (ER_LOG_RESTORE_INCOMPLETE). tell it before the volumes are looked for: an
+       * interrupted restore can leave volumes that do not match their links or the volume information file (e.g. a
+       * volume deleted while it replayed the log), and mounting them fails or reads pages of a missing volume */
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RESTORE_INCOMPLETE, 1, boot_Db_full_name);
+      error_code = ER_LOG_RESTORE_INCOMPLETE;
+      goto error;
+    }
+
   /* Find the rest of the volumes and mount them */
 
   error_code = boot_find_rest_volumes (thread_p, from_backup ? r_args : NULL, LOG_DBFIRST_VOLID, boot_mount, NULL);

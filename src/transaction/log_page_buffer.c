@@ -1568,6 +1568,9 @@ logpb_fetch_header_with_buffer (THREAD_ENTRY * thread_p, LOG_HEADER * hdr, LOG_P
   assert (log_pgptr->hdr.offset == NULL_OFFSET);
 }
 
+/* the log header read by logpb_find_header_parameters shows a restore that did not end (is_restore_incomplete) */
+static bool logpb_Header_restore_incomplete = false;
+
 /*
  * logpb_fetch_header_from_active_log - Fetch log header directly from active log file
  *
@@ -2456,6 +2459,20 @@ logpb_write_page_to_disk (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr, LOG_PAG
 }
 
 /*
+ * logpb_is_restore_incomplete_in_header () - whether the log header read at boot shows a restore that did not end
+ *
+ * return: true if logpb_find_header_parameters read a header with is_restore_incomplete set
+ *
+ * NOTE: restart finds the volumes before log_initialize checks the header (ER_LOG_RESTORE_INCOMPLETE). volumes left by
+ *       an interrupted restore may not be found at all, and the user must be told to run restoredb again instead.
+ */
+bool
+logpb_is_restore_incomplete_in_header (void)
+{
+  return logpb_Header_restore_incomplete;
+}
+
+/*
  * logpb_find_header_parameters - Find some database creation parameters
  *
  * return: iopagesize or -1
@@ -2555,6 +2572,7 @@ logpb_find_header_parameters (THREAD_ENTRY * thread_p, const bool force_read_log
   *creation_time = hdr.db_creation;
   *db_compatibility = hdr.db_compatibility;
   *db_charset = (int) hdr.db_charset;
+  logpb_Header_restore_incomplete = (hdr.is_restore_incomplete != 0);
 
   if (is_log_header_validated)
     {
