@@ -288,6 +288,11 @@ pack_repl_fixture (packed_repl_fixture &fixture, bool statement, int null_string
       /* make_repl_item only copies the key; DB_VALUE decoding is deliberately outside this experiment. */
       memset (ptr, 0x5a, 37);
       ptr += 37;
+      /* the digest of the master's replication key follows the key; its content is not checked here */
+      ptr = reinterpret_cast<char *> (DB_ALIGN (reinterpret_cast<UINTPTR> (ptr), INT_ALIGNMENT));
+      ptr = or_pack_int (ptr, REPL_KEY_DIGEST_SIZE);
+      memset (ptr, 0x33, REPL_KEY_DIGEST_SIZE);
+      ptr += REPL_KEY_DIGEST_SIZE;
     }
   fixture.payload_size = static_cast<int> (ptr - payload);
   CHECK_FAULT (payload_offset + fixture.payload_size < LA_LOGAREA_SIZE);
@@ -339,7 +344,8 @@ test_make_repl_item_allocation_failures ()
       const bool statement = site >= 2;
       pack_repl_fixture (fixture, statement);
       const int string_index = statement ? site - 2 : 0;
-      const size_t target = site == 0 ? 37 : fixture.string_sizes[string_index];
+      /* the key and the digest after it share one allocation */
+      const size_t target = site == 0 ? 37 + REPL_KEY_DIGEST_SIZE : fixture.string_sizes[string_index];
       CHECK_FAULT (target > 0 && target != static_cast<size_t> (fixture.payload_size));
       CHECK_FAULT (target != sizeof (LA_ITEM));
       if (statement)

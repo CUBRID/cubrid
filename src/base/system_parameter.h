@@ -591,6 +591,11 @@ enum param_id
   PRM_ID_ENABLE_ACCOUNT_POLICY,
   PRM_ID_OOS_TRIGGER_THRESHOLD,
 
+  PRM_ID_HA_ENABLE_REPLICATION_OPTION,
+
+  /* eager receive: the transaction thread waits on its socket for the next request */
+  PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
+
   PRM_ID_HA_WRITESET_MAX_KEYS,
 
   PRM_ID_HA_WRITESET_TRACE_LEVEL,
