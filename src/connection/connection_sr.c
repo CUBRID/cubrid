@@ -1347,6 +1347,23 @@ error_return:
 int
 css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 {
+  return css_shutdown_conn_by_tran_index_and_client_id (tran_index, -1, wait_time);
+}
+
+/*
+ * css_shutdown_conn_by_tran_index_and_client_id() - shutdown connection having given transaction index, if it is the
+ *                                                   connection of the given client
+ *   return: error code
+ *   tran_index(in): transaction index
+ *   client_id(in): client id of the connection the caller saw at the index; -1 for whichever has the index
+ *   wait_time(in): wait time (-1: infinite, 0: no wait, : wait time)
+ *
+ * NOTE: a transaction index is given to another connection once its client has left. The client id is not: a caller
+ *       that chose the transaction a while ago passes it so that a newcomer at the index is not shut down.
+ */
+int
+css_shutdown_conn_by_tran_index_and_client_id (int tran_index, int client_id, int wait_time)
+{
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;
   int r;
@@ -1359,7 +1376,7 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 	{
 	  if (conn->get_tran_index () == tran_index)
 	    {
-	      if (conn->status == CONN_OPEN)
+	      if (conn->status == CONN_OPEN && (client_id == -1 || conn->client_id == client_id))
 		{
 		  conn->status = CONN_CLOSING;
 

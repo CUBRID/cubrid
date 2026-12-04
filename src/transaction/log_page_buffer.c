@@ -6321,13 +6321,10 @@ logpb_report_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRA
   static TRANID reported_trid[2] = { NULL_TRANID, NULL_TRANID };
   static int reported_num_arv_held[2] = { 0, 0 };
   const int kind = for_snapshot ? 0 : 1;
-  const char *prog_name, *user_name, *host_name;
-  int pid;
+  LOG_TRAN_CLIENT_NAMES names;
   int max_held = prm_get_integer_value (PRM_ID_LOG_MAX_ARCHIVES_HELD_BY_TRAN);
-  LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
 
-  if (tdes == NULL || tdes->trid != trid
-      || logtb_find_client_name_host_pid (tran_index, &prog_name, &user_name, &host_name, &pid) != NO_ERROR)
+  if (!logtb_get_client_of_tran_holding_archives (thread_p, tran_index, trid, &names))
     {
       /* it has ended meanwhile */
       return;
@@ -6340,15 +6337,14 @@ logpb_report_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRA
 
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE,
 	      for_snapshot ? ER_LOG_ARCHIVES_HELD_BY_TRAN_SNAPSHOT : ER_LOG_ARCHIVES_HELD_BY_TRAN_UNDO, 6, tran_index,
-	      user_name, host_name, pid, prog_name, num_arv_held);
+	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held);
     }
 
-  if (num_arv_held > max_held)
+  /* say that it is aborted only if it is: a prepared transaction or a replication client is named above and stays */
+  if (num_arv_held > max_held && logtb_abort_tran_holding_archives (thread_p, tran_index, trid, &names))
     {
-      /* build the report before the abort: the client names are gone with the transaction */
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES, 7, tran_index, user_name,
-	      host_name, pid, prog_name, num_arv_held, max_held);
-      (void) logtb_abort_tran_holding_archives (thread_p, tran_index, trid);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES, 7, tran_index,
+	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held, max_held);
     }
 }
 #endif /* SERVER_MODE */
@@ -6667,14 +6663,27 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
    * A transaction that keeps one archive may be any transaction that was open when the last archive was made (with
    * log_max_archives = 0 there is one at about every archive). It is named from two on: it is older than a whole
    * archive then. */
-  if (num_arv_held_for_snapshot > 1)
+  if (snapshot_tran_index != NULL_TRAN_INDEX && undo_tran_index != NULL_TRAN_INDEX && snapshot_trid == undo_trid)
     {
-      logpb_report_tran_holding_archives (thread_p, snapshot_tran_index, snapshot_trid, num_arv_held_for_snapshot,
-					  true);
+      /* one transaction holds the archives back both ways: it is judged by the larger number, and named once */
+      if (MAX (num_arv_held_for_snapshot, num_arv_held_for_undo) > 1)
+	{
+	  logpb_report_tran_holding_archives (thread_p, snapshot_tran_index, snapshot_trid,
+					      MAX (num_arv_held_for_snapshot, num_arv_held_for_undo),
+					      num_arv_held_for_snapshot >= num_arv_held_for_undo);
+	}
     }
-  if (num_arv_held_for_undo > 1 && (num_arv_held_for_snapshot <= 1 || undo_trid != snapshot_trid))
+  else
     {
-      logpb_report_tran_holding_archives (thread_p, undo_tran_index, undo_trid, num_arv_held_for_undo, false);
+      if (num_arv_held_for_snapshot > 1)
+	{
+	  logpb_report_tran_holding_archives (thread_p, snapshot_tran_index, snapshot_trid,
+					      num_arv_held_for_snapshot, true);
+	}
+      if (num_arv_held_for_undo > 1)
+	{
+	  logpb_report_tran_holding_archives (thread_p, undo_tran_index, undo_trid, num_arv_held_for_undo, false);
+	}
     }
 #endif /* SERVER_MODE */
 

@@ -5173,36 +5173,84 @@ logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID
 }
 
 /*
- * logtb_abort_tran_holding_archives - abort a client transaction that keeps log archives from being removed, the way
- *                                     killtran does: interrupt it and shut its connection down
+ * logtb_get_client_of_tran_holding_archives - copy who a transaction that keeps log archives from being removed is
  *
- * return: true if the transaction was told to abort
+ * return: false if the transaction is not at the index any longer
  *
  *   tran_index(in):
- *   trid(in): the transaction that was found at the index; nothing is done if another one took its place
+ *   trid(in): the transaction that was found at the index
+ *   names(out): its client. names->can_abort tells whether the server may abort it: only an active transaction of
+ *               an ordinary client. A prepared (2PC) transaction waits for its coordinator, and the replication
+ *               clients are not to be disconnected by a log retention limit.
  *
- * NOTE: only an active transaction of an ordinary client is aborted. A prepared (2PC) transaction waits for its
- *       coordinator, and the replication clients are not to be disconnected by a log retention limit.
+ * NOTE: the names are copied under the transaction table lock. A client that leaves, and the next one that registers
+ *       at the index, change them under it.
  */
 bool
-logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid)
+logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
+					   LOG_TRAN_CLIENT_NAMES * names)
 {
   LOG_TDES *tdes;
+  bool found = false;
 
   if (tran_index == LOG_SYSTEM_TRAN_INDEX || tran_index == NULL_TRAN_INDEX)
     {
       return false;
     }
 
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+
   tdes = LOG_FIND_TDES (tran_index);
-  if (tdes == NULL || tdes->trid != trid || tdes->state != TRAN_ACTIVE
-      || BOOT_LOG_REPLICATOR_TYPE (tdes->client.client_type))
+  if (tdes != NULL && tdes->trid == trid)
+    {
+      strncpy_bufsize (names->db_user, tdes->client.get_db_user ());
+      strncpy_bufsize (names->host_name, tdes->client.get_host_name ());
+      strncpy_bufsize (names->program_name, tdes->client.get_program_name ());
+      names->process_id = tdes->client.process_id;
+      names->client_id = tdes->client_id;
+      names->can_abort = (tdes->state == TRAN_ACTIVE && !BOOT_LOG_REPLICATOR_TYPE (tdes->client.client_type));
+      found = true;
+    }
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return found;
+}
+
+/*
+ * logtb_abort_tran_holding_archives - abort a client transaction that keeps log archives from being removed, the way
+ *                                     killtran does: interrupt it and shut its connection down
+ *
+ * return: true if the transaction was told to abort
+ *
+ *   tran_index(in):
+ *   trid(in): the transaction that was found at the index
+ *   names(in): its client, from logtb_get_client_of_tran_holding_archives
+ *
+ * NOTE: nothing is done if another transaction has taken the index. The connection is shut down only if it is the
+ *       one of the client that was seen, so a client that has come to the index meanwhile is left alone. What is not
+ *       excluded is the same client ending the transaction at this very moment: its connection is closed all the same.
+ */
+bool
+logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
+				   const LOG_TRAN_CLIENT_NAMES * names)
+{
+  LOG_TDES *tdes;
+
+  if (!names->can_abort || names->client_id == -1)
     {
       return false;
     }
 
-  logtb_slam_transaction (thread_p, tran_index);
-  return true;
+  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes == NULL || tdes->trid != trid || tdes->client_id != names->client_id)
+    {
+      return false;
+    }
+
+  logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+  return css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, LOGTB_RETRY_SLAM_MAX_TIMES)
+    == NO_ERROR;
 }
 #endif /* SERVER_MODE */
 
