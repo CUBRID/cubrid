@@ -636,7 +636,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   cubconn::master::connector connector;
   cubconn::connection::pool connections;
   std::size_t max_request_concurrency, max_request_worker;
-  std::size_t max_connection_workers, min_connection_workers;
+  std::size_t max_connection_workers;
   std::size_t max_connections;
   std::string name;
   int status = NO_ERROR;
@@ -651,7 +651,6 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
-  min_connection_workers = prm_get_integer_value (PRM_ID_CSS_MIN_CONNECTION_WORKER);
 
   max_connections = css_get_max_connections ();
 
@@ -681,7 +680,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     }
 
   /* initialize epoll worker pool */
-  if (!connections.initialize (max_connections, max_connection_workers, min_connection_workers))
+  if (!connections.initialize (max_connections, max_connection_workers))
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
@@ -1164,12 +1163,17 @@ css_receive_data_from_client_with_timeout (CSS_CONN_ENTRY * conn, unsigned int e
 					   int timeout)
 {
   int rc = 0;
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  bool yielded;
 
   assert (conn != NULL);
 
   *size = 0;
 
+  /* a callback's reply waits for the requests the client sends meanwhile, which need the execution token */
+  yielded = logtb_exec_yield (thread_p);
   rc = css_receive_data (conn, CSS_RID_FROM_EID (eid), buffer, size, timeout);
+  logtb_exec_resume (thread_p, yielded);
   if (rc == NO_ERRORS || rc == RECORD_TRUNCATED)
     {
       css_test_for_client_errors (conn, eid);
@@ -1942,6 +1946,78 @@ css_check_accessibility (SOCKET new_fd)
   return err_code;
 }
 
+/*
+ * css_ip_in_ha_list () - is ip_addr the address of one of the hosts in an HA list?
+ *   return: true if so
+ *   list(in): an ha_node_list or ha_replica_list value, group@host1:host2:...
+ *   ip_addr(in): an IPv4 address in network byte order
+ */
+static bool
+css_ip_in_ha_list (const char *list, const unsigned char *ip_addr)
+{
+  char hosts[LINE_MAX];
+  char *host, *save = NULL;
+  const char *at;
+  unsigned char node_ip[4];
+
+  /* hosts are split as cub_master splits them */
+  at = (list != NULL) ? strchr (list, '@') : NULL;
+  if (at == NULL)
+    {
+      return false;
+    }
+  strncpy_bufsize (hosts, at + 1);
+  for (host = strtok_r (hosts, " ,:", &save); host != NULL; host = strtok_r (NULL, " ,:", &save))
+    {
+      /* a node that does not resolve is simply not this peer, which is no error to log */
+      if (css_hostname_to_ip_quiet (host, node_ip) != NO_ERROR)
+	{
+	  continue;
+	}
+      if (memcmp (ip_addr, node_ip, sizeof (node_ip)) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * css_is_ha_node_address () - does a connection come from one of the HA nodes?
+ *   return: true when HA is on and the peer's address is that of a host in
+ *           ha_node_list or ha_replica_list
+ *   fd(in): the client connection socket
+ *
+ * Note: the lists are read as sysprm_read_ha_node_lists () has them now, not
+ *   taken from what cub_master applied: the server loads them once at startup,
+ *   while cubrid heartbeat reload lets the nodes take a node added to or
+ *   removed from the files later. When they cannot be read, no peer is taken
+ *   for a node: the lists loaded at startup may still have a node removed
+ *   since. The hosts are resolved on each call, as cub_master's
+ *   hb_check_request_eligibility () does, so that a node whose address
+ *   changed is followed at once.
+ */
+bool
+css_is_ha_node_address (SOCKET fd)
+{
+  char node_list[LINE_MAX], replica_list[LINE_MAX];
+  unsigned char peer_ip[4];
+
+  if (HA_DISABLED () || css_get_peer_ipv4 (fd, peer_ip) != NO_ERROR)
+    {
+      return false;
+    }
+
+  if (sysprm_read_ha_node_lists (boot_db_name (), node_list, sizeof (node_list), replica_list, sizeof (replica_list))
+      != NO_ERROR)
+    {
+      return false;
+    }
+
+  return css_ip_in_ha_list (node_list, peer_ip) || css_ip_in_ha_list (replica_list, peer_ip);
+}
+
 int
 css_set_accessible_ip_info (void)
 {
@@ -2464,23 +2540,16 @@ css_get_thread_runtime_stats (UINT64 *total_slots, UINT64 *target_slots, UINT64 
 }
 
 //
-// css_get_task_stats () - get task statistics for server request handlers
-//
-// stats_out (out) : output statistics
-//
-void
-css_get_task_stats (UINT64 *stats_out)
-{
-//  css_Server_request_worker_pool->get_task_stats (stats_out);
-}
-
-//
-// css_get_num_request_workers () - get max number of workers executing server requests
+// css_get_num_request_workers () - get number of workers executing server requests
 //
 size_t
 css_get_num_request_workers (void)
 {
-  return css_Server_request_worker_pool->get_max_worker ();
+  UINT64 total_slots, target_slots, busy_slots, total_workers, target_workers, busy_workers;
+
+  css_get_thread_runtime_stats (&total_slots, &target_slots, &busy_slots, &total_workers, &target_workers,
+				&busy_workers);
+  return busy_workers;
 }
 
 //
@@ -2583,11 +2652,45 @@ css_are_all_request_handlers_suspended (void)
       return false;
     }
 
-  // the hard worker cap is a resource ceiling, not a deadlock detection threshold. waiting for the elastic pool to
-  // consume all remaining headroom could create thousands of blocked threads before the fallback victimizer runs.
-  // if every running handler is suspended and undispatched work remains, another worker alone has not proven that it
-  // can make progress. let the lock manager's delayed fallback break the stall independently of elastic headroom.
-  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks ();
+  // suspended handlers stall the server only if the pool can start no worker for the queued work. until then it adds
+  // workers, so max_request_worker, not this check, bounds how many threads may wait.
+  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks_at_worker_limit ();
+}
+
+//
+// css_get_request_core () - get the request worker core that runs the requests of the thread's connection, or -1
+//
+int
+css_get_request_core (const THREAD_ENTRY &thread_ref)
+{
+  // the core css_push_server_task () pushes the connection's requests to
+  const CSS_CONN_ENTRY *conn = thread_ref.conn_entry;
+  return conn != NULL ? conn->idx % (int) css_Server_request_worker_pool->get_core_count () : -1;
+}
+
+//
+// css_get_queued_transaction_request_core () - get the request worker core where a request of a connection inside a
+//                                              transaction waits to start, or -1
+//
+int
+css_get_queued_transaction_request_core (void)
+{
+  CSS_CONN_ENTRY *conn;
+  int core = -1;
+  int r;
+
+  START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+  for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+    {
+      if (conn->in_transaction && conn->has_pending_request ())
+	{
+	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
+	  break;
+	}
+    }
+  END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+  return core;
 }
 
 //

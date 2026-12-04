@@ -33,6 +33,8 @@
 #include "px_scan_pre_execution_info.hpp"
 #include "px_scan_type.hpp"
 
+#include <vector>
+
 namespace parallel_scan
 {
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
@@ -75,6 +77,8 @@ namespace parallel_scan
       m_batch_rows (false),
       m_drain_stop (nullptr),
       m_pre_execution_info (pre_exec_info),
+      m_injected_precomps (),
+      m_borrowed_ctes (),
       m_is_fixed (is_fixed),
       m_is_grouped (is_grouped),
       m_is_cached_scan (is_cached_scan),
@@ -117,6 +121,9 @@ namespace parallel_scan
 				 * that call's frame, valid only inside its page batch block -- emit_row_body () is reached from
 				 * the expr_chunk_push () of that block alone, never from a rows node consumed elsewhere */
       pre_execution_info *m_pre_execution_info;
+      std::vector<pre_execution_info::injected_precomp> m_injected_precomps;
+      /* the clone's CTEs that read the leader's results (bind_cte_lists ()), given back before the clone is cleared */
+      std::vector<pre_execution_info::borrowed_cte> m_borrowed_ctes;
       bool m_is_fixed;
       bool m_is_grouped;
       bool m_is_cached_scan;	/* from manager, propagated to scan_open_heap_scan */
@@ -136,6 +143,8 @@ namespace parallel_scan
        * scan_next_scan_local () counts a serial scan; the NL inner scans, dptr subqueries and result
        * writes a worker runs per row stay outside, as they do for a serial scan */
       scan_fixes m_scan_fixes;
+      scan_fixes m_bitmap_fixes;	/* the scan's own fixes of a bitmap heap scan's heap step */
+      bool m_bitmap_heap_step;	/* add_scan_fixes () counts into m_bitmap_fixes */
 
       worker_manager *m_worker_manager;
 
@@ -145,6 +154,7 @@ namespace parallel_scan
       void loop (cubthread::entry &thread_ref);
       SCAN_CODE drain_slot_oids (cubthread::entry &thread_ref, bool &stop);
       SCAN_CODE row_body (cubthread::entry &thread_ref, bool &stop);
+      SCAN_CODE join_rows (cubthread::entry &thread_ref, bool &stop);
       static int emit_row (cubthread::entry *thread_p, void *arg);
       static int emit_row_body (cubthread::entry *thread_p, void *arg);
       static QFILE_LIST_ID *gby_list (void *arg);
@@ -153,6 +163,8 @@ namespace parallel_scan
       void add_scan_fixes (cubthread::entry &thread_ref, const scan_fixes &since);
       /* INDEX-only: after leaf supply exhausted, help drain remaining shared overflow chains. No-op otherwise. */
       void drain_late_joiner_chains (cubthread::entry &thread_ref, bool &stop);
+      /* INDEX-only, bitmap heap scan: read the heap pages the index step recorded. No-op otherwise. */
+      void bitmap_heap_step (cubthread::entry &thread_ref, bool &stop);
   };
 }
 
