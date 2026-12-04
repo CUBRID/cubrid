@@ -39,7 +39,6 @@
 #include <random>
 #include <string>
 #include <vector>
-#include <algorithm>
 #include "parser.h"
 #include "class_object.h"
 #include "object_accessor.h"
@@ -671,17 +670,10 @@ bind_copy_histogram_value (PARSER_CONTEXT *parser, DB_VALUE *src)
 }
 
 static DB_VALUE *
-histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_NODE *name, bool *resolved)
+histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_NODE *name)
 {
   const char *class_name = histogram_spec_class_name (parser, statement, name);
   const char *attr_name = name->info.name.original;
-
-  if (resolved != NULL)
-    {
-      /* set once the class and the state of its histogram are known: NULL is then "the column has
-       * no histogram", not "the column could not be looked up" */
-      *resolved = false;
-    }
 
   if (class_name == NULL || attr_name == NULL)
     {
@@ -715,10 +707,6 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
     }
   if (class_->histogram == NULL || class_->histogram->attr_ids == NULL)
     {
-      if (resolved != NULL)
-	{
-	  *resolved = true;
-	}
       return NULL;
     }
 
@@ -729,10 +717,6 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
       return NULL;
     }
 
-  if (resolved != NULL)
-    {
-      *resolved = true;
-    }
   for (int h = 0; h < class_->histogram->n_attrs; h++)
     {
       if (class_->histogram->attr_ids[h] == attr_id)
@@ -755,62 +739,119 @@ bind_same_histogram_blob (DB_VALUE *a, DB_VALUE *b)
 	  && memcmp (bytes_a, bytes_b, static_cast<std::size_t> ((len_a + 7) / 8)) == 0);
 }
 
+struct bind_refresh_class
+{
+  UINTPTR spec_id;
+  DB_OBJECT *classop;
+  bool refreshed;		/* its statistics were checked against the server */
+};
+
 struct bind_refresh_ctx
 {
-  PT_NODE *statement;
-  std::vector<DB_OBJECT *> classes;
+  std::vector<bind_refresh_class> specs;
 };
 
 /* bring the class cache of every class the statement reads up to the statistics on the server: the
  * same check the optimizer makes when it compiles (sm_get_class_with_statistics () compares the
- * statistics time stamp and refetches the statistics and the histogram when they moved) */
+ * statistics time stamp and refetches the statistics and the histogram when they moved). Each class
+ * is checked once; each spec remembers its class for the name walk. */
 static PT_NODE *
 bind_refresh_class_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
 {
   bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
-  DB_OBJECT *classop;
+  bind_refresh_class spec;
 
   if (node == NULL || node->node_type != PT_SPEC || node->info.spec.entity_name == NULL
-      || node->info.spec.entity_name->node_type != PT_NAME)
+      || node->info.spec.entity_name->node_type != PT_NAME
+      || node->info.spec.entity_name->info.name.db_object == NULL)
     {
       return node;
     }
-  classop = node->info.spec.entity_name->info.name.db_object;
-  if (classop == NULL || std::find (ctx->classes.begin (), ctx->classes.end (), classop) != ctx->classes.end ())
+
+  spec.spec_id = node->info.spec.id;
+  spec.classop = node->info.spec.entity_name->info.name.db_object;
+  spec.refreshed = false;
+  for (const bind_refresh_class &seen : ctx->specs)
     {
-      return node;
+      if (seen.classop == spec.classop)
+	{
+	  spec.refreshed = seen.refreshed;
+	  ctx->specs.push_back (spec);
+	  return node;
+	}
     }
-  ctx->classes.push_back (classop);
-  if (sm_get_class_with_statistics (classop) == NULL)
+
+  if (sm_get_class_with_statistics (spec.classop) != NULL)
     {
-      /* the statistics are optional here as they are to the optimizer: price with what the cache holds */
+      spec.refreshed = true;
+    }
+  else
+    {
+      /* the statistics are optional here as they are to the optimizer: price with what the copies hold */
       er_clear ();
     }
+  ctx->specs.push_back (spec);
   return node;
 }
 
 /* a histogram copy the last compile (qo_get_attr_info ()) or an earlier fingerprint attached to a
- * column name is the histogram of that time. After the class cache is refreshed, replace a copy that is
- * no longer the column's histogram, and drop it when the column has none any more. A new copy is a new
- * annotation, so the memo of the fingerprint prices the column again. */
+ * column name is the histogram of that time. Once the class cache is up to date, replace a copy that
+ * is no longer the column's histogram, and drop it when the column has none any more. A new copy is a
+ * new annotation, so the memo of the fingerprint prices the column again. A name whose class could
+ * not be checked keeps its copy. */
 static PT_NODE *
 bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
 {
   bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
-  DB_VALUE *now;
-  bool resolved = false;
+  const bind_refresh_class *spec = NULL;
+  SM_CLASS *class_ = NULL;
+  DB_VALUE *now = NULL;
+  int attr_id;
 
-  if (node == NULL || node->node_type != PT_NAME || node->info.name.histogram == NULL)
+  if (node == NULL || node->node_type != PT_NAME || node->info.name.histogram == NULL
+      || node->info.name.original == NULL)
     {
       return node;
     }
 
-  now = histogram_blob_from_class_cache (parser, ctx->statement, node, &resolved);
-  if (!resolved)
+  for (const bind_refresh_class &s : ctx->specs)
     {
-      /* the column could not be looked up: keep what the compile attached */
+      if (s.spec_id == node->info.name.spec_id)
+	{
+	  spec = &s;
+	  break;
+	}
+    }
+  if (spec == NULL || !spec->refreshed)
+    {
       return node;
     }
+
+  /* the class walk fetched the class in this transaction: this reads the workspace */
+  if (au_fetch_class (spec->classop, &class_, AU_FETCH_READ, AU_SELECT) != NO_ERROR || class_ == NULL)
+    {
+      er_clear ();
+      return node;
+    }
+  attr_id = sm_att_id (spec->classop, node->info.name.original);
+  if (attr_id < 0)
+    {
+      er_clear ();
+      return node;
+    }
+
+  if (class_->histogram != NULL && class_->histogram->attr_ids != NULL)
+    {
+      for (int h = 0; h < class_->histogram->n_attrs; h++)
+	{
+	  if (class_->histogram->attr_ids[h] == attr_id)
+	    {
+	      now = class_->histogram->histogram[h];
+	      break;
+	    }
+	}
+    }
+
   if (now == NULL)
     {
       node->info.name.histogram = NULL;
@@ -838,9 +879,8 @@ bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
   bind_refresh_ctx ctx;
 
-  ctx.statement = statement;
   (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
-  if (ctx.classes.empty ())
+  if (ctx.specs.empty ())
     {
       return;
     }
@@ -864,7 +904,7 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
   DB_VALUE *histogram_value = lhs->info.name.histogram;
   if (histogram_value == NULL && bind_fp_active_statement != NULL)
     {
-      histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs, NULL);
+      histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
       if (histogram_value != NULL && bind_fp_active_parser != NULL)
 	{
 	  /* annotate the name the way the optimizer does, with a parser-arena copy (the class
