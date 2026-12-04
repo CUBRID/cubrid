@@ -4256,14 +4256,15 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
 }
 
 /*
- * catalog_get_class_info_nowait () - get the class information of a class that no other transaction is changing
+ * catalog_get_class_info_nowait () - get the class information unless another transaction is changing the schema
  *   return: error code; *class_info_p is left NULL when there is no value
  *   class_oid_p(in): class identifier, possibly of a class dropped since the caller read it
  *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
  *
  * Note: never waits for a lock, and leaves none behind outside a parallel section. There is no value for an object
- *	 that is not a class, a dropped class, a class another transaction holds in SCH_M, and a class whose catalog
- *	 directory another transaction holds or waits for in X.
+ *	 that is not a class, a dropped class, a class another transaction holds in SCH_M, a class whose catalog
+ *	 directory another transaction holds or waits for in X, and, in a parallel section, a request that the lock
+ *	 group turns away while a sibling thread sleeps for a lock.
  */
 int
 catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
@@ -4306,7 +4307,8 @@ catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_I
   if (lock_result == LK_GRANTED)
     {
       /* the directory lock keeps out one catalog write at a time, not a DDL between its writes or in its rollback,
-       * which holds SCH_M throughout; a catalog write under any other class lock commits at once */
+       * which holds SCH_M throughout but in an online index load, whose writes keep the time and the strategy;
+       * a catalog write under any other class lock commits at once */
       if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, SCH_S_LOCK))
 	{
 	  /* an access info not started tells catalog_get_class_info () that the directory lock is held here */
