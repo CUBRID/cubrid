@@ -1524,6 +1524,9 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_CREATE_SYNONYM:
     case PT_DROP_SYNONYM:
     case PT_RENAME_SYNONYM:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
       return true;
     default:
       return false;
@@ -4414,6 +4417,39 @@ pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan)
       dummy->info.value.db_value = *orphan;	/* structure copy */
       parser->orphans = parser_append_node (dummy, parser->orphans);
     }
+}
+
+/*
+ * pt_register_false_query () - Puts a query pt_to_false_subquery () folded on the parser's list of the queries kept
+ *				for printing (PT_VALUE_INFO.false_query), which only parser_free_parser () frees
+ *   return: query, or NULL on an out of memory error
+ *   parser(in): the parser that owns the query
+ *   query(in):
+ *
+ * Note: unlike the orphans (pt_free_orphans ()), the query is not freed after an execution, since the tree that holds
+ *	 its value can be printed again when it is executed again
+ */
+PT_NODE *
+pt_register_false_query (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *holder;
+
+  if (query == NULL)
+    {
+      return NULL;
+    }
+
+  holder = parser_new_node (parser, PT_EXPR);
+  if (holder == NULL)
+    {
+      return NULL;
+    }
+
+  holder->info.expr.op = PT_NOT;
+  holder->info.expr.arg1 = query;
+  parser->false_queries = parser_append_node (holder, parser->false_queries);
+
+  return query;
 }
 
 /*
@@ -9039,21 +9075,53 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                         "[u].[name] = '%1$s'"
                                 ") "
                         ") "
+        "UNION ALL "
+                /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        /* au_make_system_object_when_clauses () */
+                        "CAST (CASE [a].[object_type] %2$s END AS VARCHAR(255)) AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a] "
+                "WHERE "
+                        "[a].[object_of] IS NULL "
+                        "AND [a].[object_type] >= 100 "
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
         ") "
         "GROUP BY "
                 "[grantee_name], [object_type], [unique_name], [is_grantable] ASC "
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (1303) + identifier (255) * 4 < 1024
+  const int buffer_size = 4096;	// length of query (2131) + identifier (255) * 6 + WHEN clauses (256) < 4096
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
+  char system_object_when_clauses[256];
 
   /* conversion to uppercase can cause <original_user_name> to double size, if internationalization is used : size
    * <user_name> accordingly */
   intl_identifier_upper (original_user_name, user_name);
 
-  snprintf (buffer, buffer_size, query, user_name);
+  int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
+  assert (n > 0);
+
+  snprintf (buffer, buffer_size, query, user_name, system_object_when_clauses);
 
   /* parser ';' will empty and reset the stack of parser, this make the status machine be right for the next statement,
    * and avoid nested parser statement. */
@@ -14212,6 +14280,9 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
   if (remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
+      /* A source that reads no local table reads remote tables only, or no table at all, e.g.
+       * USING (SELECT 1 AS id) s. The remote server can compute either, so it is sent as text.
+       * Host variables in it are bound there as in any remote statement sent as text. */
       if (snl->local_cnt > 0 && snl->has_dblink_query)
 	{
 	  /* a source that mixes local tables and DBLINK () */
@@ -14224,11 +14295,6 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
 	   * that also reads remote tables keeps the sink only if they are on the target's server
 	   * (pt_convert_dblink_dml_query). */
 	  snl->sink_kind = DBLINK_REMOTE_SINK_MERGE_LOCAL_SRC;
-	}
-      else
-	{
-	  /* only remote merge */
-	  assert (snl->server_cnt > 0);
 	}
     }
 
