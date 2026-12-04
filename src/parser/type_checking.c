@@ -5151,9 +5151,11 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
       return ER_FAILED;
     }
 
-  /* a BFILE/CFILE converts only explicitly; a CLOB/BLOB is wrapped in a CAST below, as develop's LOB was */
+  /* a BFILE/CFILE converts only explicitly, except a CFILE in LIKE (read as text, as the manual shows);
+   * a CLOB/BLOB is wrapped in a CAST below, as develop's LOB was */
   if (PT_IS_LOBFILE_TYPE (node->type_enum) && !PT_IS_LOB_FAMILY_TYPE (def_type) && expr != NULL
-      && expr->node_type == PT_EXPR)
+      && expr->node_type == PT_EXPR
+      && !(node->type_enum == PT_TYPE_CFILE && (expr->info.expr.op == PT_LIKE || expr->info.expr.op == PT_NOT_LIKE)))
     {
       PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OP_NOT_DEFINED_ON_1,
 		   pt_show_binopcode (expr->info.expr.op), pt_show_type_enum (node->type_enum));
