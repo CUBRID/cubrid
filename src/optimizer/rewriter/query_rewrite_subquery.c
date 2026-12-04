@@ -1489,6 +1489,36 @@ qo_rewrite_hidden_col_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_NO
 }
 
 /*
+ * qo_limit_cuts_aggregate () - would LIMIT 1 cut the rows an aggregate of the query, or of one of its
+ *				set operation operands, is computed from?
+ *   return: true for an aggregate query without GROUP BY whose HAVING may reject its one row
+ *   parser(in):
+ *   node(in): QUERY node
+ *
+ * Note: without GROUP BY the limit becomes inst_num () <= 1 on the rows before they are aggregated,
+ *	 so HAVING would test the aggregate of one row. With no HAVING the query gives its one row
+ *	 whatever it aggregates, and with GROUP BY the limit counts groups.
+ */
+static bool
+qo_limit_cuts_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+      return (node->info.query.q.select.group_by == NULL && pt_has_having_with_predicate (parser, node));
+
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      return (qo_limit_cuts_aggregate (parser, node->info.query.q.union_.arg1)
+	      || qo_limit_cuts_aggregate (parser, node->info.query.q.union_.arg2));
+
+    default:
+      return false;
+    }
+}
+
+/*
  * qo_add_keylimit_clause () - Add limit clause to subquery exists
  *   return: void
  *   parser(in):
@@ -1498,6 +1528,13 @@ void
 qo_add_limit_clause (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_instnum = false, has_orderbynum = false, has_groupbynum = false;
+
+  if (qo_limit_cuts_aggregate (parser, node))
+    {
+      /* EXISTS (SELECT MAX (v) FROM t HAVING MAX (v) > 10) needs every row aggregated */
+      return;
+    }
+
   if (PT_IS_SELECT (node))
     {
       (void) parser_walk_tree (parser, node->info.query.q.select.where, pt_check_instnum_pre, NULL,
