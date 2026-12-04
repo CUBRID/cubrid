@@ -25572,8 +25572,9 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   date/time or a JSON value is cast. With any other value the result does not change, and a cast
  *   would rewrite every statement keyed on a numeric column.
  *   The name is pr_type_name (), the text db_get_type_name () publishes. CHAR and BIT need their
- *   precision. CAST(? AS character) is "Cannot coerce host var to type char". A type whose name is
- *   not CAST syntax is sent bare, and the sink refuses its value by name at the bind.
+ *   precision. CAST(? AS character) is "Cannot coerce host var to type char". A fixed NUMERIC
+ *   takes its precision and scale. A type whose name is not CAST syntax is sent bare, and the sink
+ *   refuses its value by name at the bind.
  */
 static const char *
 pt_dblink_dml_key_cast_type (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * value)
@@ -25631,6 +25632,12 @@ pt_dblink_dml_key_cast_type (PARSER_CONTEXT * parser, PT_NODE * key, PT_NODE * v
 	  return NULL;
 	}
       ret = snprintf (buf, sizeof (buf), "%s(%d)", name, prec);
+    }
+  else if (src_type == DB_TYPE_NUMERIC && prec > 0 && prec != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      /* A remote may round the value to the scale of a bare numeric. A floating NUMERIC (an
+       * expression's) keeps the bare name, as CAST does not take its precision. */
+      ret = snprintf (buf, sizeof (buf), "%s(%d,%d)", name, prec, value->data_type->info.data_type.dec_precision);
     }
   else
     {
