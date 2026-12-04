@@ -9270,6 +9270,12 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
       return ER_FAILED;
     }
 
+  /* a re-prepare of the same tree finds it split already */
+  if (delete_stmt->info.delete_.del_stmt_list != NULL)
+    {
+      return NO_ERROR;
+    }
+
   /* if we have hints that refers globally to the join statement then we skip the split */
   if ((delete_stmt->info.delete_.hint & PT_HINT_ORDERED)
       || ((delete_stmt->info.delete_.hint & PT_HINT_USE_NL) && delete_stmt->info.delete_.use_nl_hint == NULL)
@@ -13401,15 +13407,13 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
   if (remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
+      /* A source not refused below reads remote tables only, or no table at all, e.g. USING (SELECT 1 AS id) s.
+       * The remote server can compute either, so neither is refused here. Host variables in it are bound
+       * there as in any remote statement sent as text. */
       if (snl->local_cnt > 0)
 	{
 	  /* not allowed to merge multi-server */
 	  PT_ERROR (parser, source, "dblink: multi-remote DML is not allowed");
-	}
-      else
-	{
-	  /* only remote merge */
-	  assert (snl->server_cnt > 0);
 	}
     }
 
