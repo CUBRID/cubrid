@@ -837,6 +837,104 @@ TEST_F (OosRealVacuum, UpdateSnapshotBlocksOldVersionReclaim)
 }
 
 // ============================================================================
+// TC-R6b: An UPDATE by a transaction older than a heap DROP is reclaimed in a new heap (CBRD-27982)
+//
+// DROP TABLE of a DONT_REUSE_OID class keeps its FILE_HEAP file, marks it deleted for reuse, and adds the
+// dropped-file entry (VFID, D), where D is the next MVCCID at the drop's commit. Vacuum skips every record of that
+// VFID whose MVCCID precedes D. A transaction T that took its MVCCID before the drop and is still active can write
+// a heap created after the drop. If that heap reused the dropped file, the RVOOS_NOTIFY_VACUUM of T's UPDATE
+// carries the dropped VFID and an MVCCID before D: vacuum skipped it and the dropped chain leaked. The dropped
+// file must not be reused while T is active, and must be reusable again after T ends.
+// ============================================================================
+TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
+{
+  const int worker_idx = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  /* T takes its MVCCID before the drop and stays active through it. */
+  TRAN_STATE t_state;
+  const int t_idx = logtb_assign_tran_index (thread_p, NULL_TRANID, TRAN_ACTIVE, NULL, &t_state,
+		    TRAN_LOCK_INFINITE_WAIT, TRAN_READ_COMMITTED);
+  ASSERT_NE (t_idx, NULL_TRAN_INDEX);
+  const MVCCID t_mvccid = logtb_get_current_mvccid (thread_p);
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
+
+  /* Drop a FILE_HEAP heap as DROP TABLE does (locator_remove_class): its file is marked deleted, not destroyed. */
+  HFID dropped_hfid;
+  ASSERT_EQ (xheap_create (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+  ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+  const MVCCID after_drop_mvccid = log_Gl.hdr.mvcc_next_id;
+
+  bool t_records_skipped = false;
+  ASSERT_EQ (vacuum_is_file_dropped (thread_p, &t_records_skipped, &dropped_hfid.vfid, t_mvccid), NO_ERROR);
+  ASSERT_TRUE (t_records_skipped) << "vacuum must treat T's records of the dropped VFID as the dropped file's";
+
+  /* Heap reuse offers every marked-deleted heap in tracker order, so older ones left by other tests come first.
+   * Create heaps until one reuses the dropped file, within a bound. */
+  std::vector<HFID> new_hfids;
+  auto create_until_dropped_file_reused =[this, &new_hfids, &dropped_hfid] ()
+  {
+    for (int i = 0; i < 16; i++)
+      {
+	HFID new_hfid;
+	if (xheap_create (thread_p, &new_hfid, &class_oid, false) != NO_ERROR)
+	  {
+	    return false;
+	  }
+	(void) xtran_server_commit (thread_p, false);
+	new_hfids.push_back (new_hfid);
+	if (VFID_EQ (&new_hfid.vfid, &dropped_hfid.vfid))
+	  {
+	    return true;
+	  }
+      }
+    return false;
+  };
+
+  const bool reused_while_t_active = create_until_dropped_file_reused ();
+  ASSERT_FALSE (new_hfids.empty ());
+
+  /* The fixture works on the last new heap from here. TearDown destroys it; the loop at the end destroys the
+   * fixture's own heap with the other new heaps. */
+  (void) heap_scancache_end (thread_p, &scan_cache);
+  std::swap (hfid, new_hfids.back ());
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
+  commit_current_tran ();
+  start_heap_scan_cache (hfid, class_oid, scan_cache);
+
+  OID heap_oid, old_oos_oid;
+  insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (4096), heap_oid, old_oos_oid);
+
+  /* T updates the row and commits, which logs RVOOS_NOTIFY_VACUUM for the old chain under T's MVCCID. */
+  OID new_oos_oid;
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, t_idx);
+  update_row_to_new_oos (heap_oid, test_oos_utils::make_repeated_pattern_string (4096), new_oos_oid);
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
+  logtb_release_tran_index (thread_p, t_idx);
+
+  EXPECT_TRUE (wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); }, 30))
+      << "vacuum skipped the chain that T's UPDATE dropped in heap file " << hfid.vfid.volid << "|" << hfid.vfid.fileid
+      << (VFID_EQ (&hfid.vfid, &dropped_hfid.vfid) ? ", which reuses the dropped file" : "");
+  EXPECT_FALSE (oos_unreadable (new_oos_oid)) << "vacuum reclaimed the chain of the row's live version";
+  EXPECT_FALSE (reused_while_t_active)
+      << "a new heap reused the dropped heap file while T, whose MVCCID precedes the drop, was active";
+
+  /* With T gone, the dropped file is reusable again once the oldest visible MVCCID passes the drop. */
+  EXPECT_TRUE (wait_for_vacuum ([after_drop_mvccid]
+  {
+    return !MVCC_ID_PRECEDES (log_Gl.mvcc_table.get_global_oldest_visible (), after_drop_mvccid);
+  }, 30));
+  EXPECT_TRUE (create_until_dropped_file_reused ()) << "the dropped heap file was not reused after T ended";
+
+  for (const HFID &new_hfid : new_hfids)
+    {
+      (void) xheap_destroy (thread_p, &new_hfid, &class_oid);
+      commit_current_tran ();
+    }
+}
+
+// ============================================================================
 // TC-R7: Negative control — a live (never-deleted) row's OOS is never reclaimed
 //
 // Nothing else proves the drains are CAUSED by vacuum reclaiming dead versions
