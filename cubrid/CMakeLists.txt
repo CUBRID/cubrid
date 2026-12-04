@@ -220,6 +220,7 @@ set(CONNECTION_SOURCES
   ${CONNECTION_DIR}/connection_pool.cpp
   ${CONNECTION_DIR}/connection_worker.cpp
   ${CONNECTION_DIR}/coordinator.cpp
+  ${CONNECTION_DIR}/placement.cpp
   ${CONNECTION_DIR}/receiver.cpp
   ${CONNECTION_DIR}/transmitter.cpp
   ${CONNECTION_DIR}/buffer.cpp
@@ -232,6 +233,7 @@ set(CONNECTION_HEADERS
   ${CONNECTION_DIR}/connection_pool.hpp
   ${CONNECTION_DIR}/connection_worker.hpp
   ${CONNECTION_DIR}/coordinator.hpp
+  ${CONNECTION_DIR}/placement.hpp
   ${CONNECTION_DIR}/connection_statistics.hpp
   ${CONNECTION_DIR}/receiver.hpp
   ${CONNECTION_DIR}/transmitter.hpp
@@ -362,18 +364,6 @@ set(SP_HEADERS
   ${SP_DIR}/pl_execution_stack_context.hpp
   ${SP_DIR}/pl_signature.hpp
   ${SP_DIR}/pl_struct_compile.cpp
-)
-
-set(PARALLEL_HASH_JOIN_SOURCES
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_spawn_manager.cpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_task_manager.cpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join.cpp
-)
-
-set(PARALLEL_HASH_JOIN_HEADERS
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_spawn_manager.hpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_task_manager.hpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join.hpp
 )
 
 set(PARALLEL_MERGE_JOIN_SOURCES
@@ -601,7 +591,6 @@ set(XASL_SOURCES
   ${XASL_DIR}/access_json_table.cpp
   ${XASL_DIR}/xasl_analytic.cpp
   ${XASL_DIR}/xasl_predicate.cpp
-  ${XASL_DIR}/xasl_spawner.cpp
   ${XASL_DIR}/xasl_stream.cpp
   ${XASL_DIR}/xasl_unpack_info.cpp
   ${XASL_DIR}/xasl_iteration.cpp
@@ -614,7 +603,6 @@ set(XASL_HEADERS
   ${XASL_DIR}/xasl_analytic.hpp
   ${XASL_DIR}/xasl_unpack_info.hpp
   ${XASL_DIR}/xasl_predicate.hpp
-  ${XASL_DIR}/xasl_spawner.hpp
   ${XASL_DIR}/xasl_stream.hpp
   ${XASL_DIR}/xasl_iteration.hpp
   )
@@ -717,7 +705,6 @@ set (CUBRID_LIB_SOURCES
   ${THREAD_SOURCES}
   ${TRANSACTION_SOURCES}
   ${XASL_SOURCES}
-  ${PARALLEL_HASH_JOIN_SOURCES}
   ${PARALLEL_MERGE_JOIN_SOURCES}
   ${PARALLEL_SCAN_SOURCES}
   ${PARALLEL_QUERY_SOURCES}
@@ -744,7 +731,6 @@ set (CUBRID_LIB_HEADERS
   ${TRANSACTION_HEADERS}
   ${XASL_HEADERS}
   ${LOADDB_HEADERS}
-  ${PARALLEL_HASH_JOIN_HEADERS}
   ${PARALLEL_MERGE_JOIN_HEADERS}
   ${PARALLEL_SCAN_HEADERS}
   ${PARALLEL_QUERY_HEADERS}

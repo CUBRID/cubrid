@@ -215,6 +215,7 @@ static void pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
+static void pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -285,6 +286,9 @@ static PT_NODE *pt_get_assignments (PT_NODE * node, bool * dblinked);
 static int pt_check_cume_dist_percent_rank_order_by (PARSER_CONTEXT * parser, PT_NODE * func);
 static PT_UNION_COMPATIBLE pt_get_select_list_coll_compat (PARSER_CONTEXT * parser, PT_NODE * query,
 							   SEMAN_COMPATIBLE_INFO * cinfo, int num_cinfo);
+static PT_UNION_COMPATIBLE pt_apply_attr_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE ** attrs,
+							 bool set_query_type, SEMAN_COMPATIBLE_INFO * cinfo,
+							 int num_cinfo);
 static PT_UNION_COMPATIBLE pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query,
 								 SEMAN_COMPATIBLE_INFO * cinfo, int num_cinfo);
 static PT_NODE *pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -471,6 +475,7 @@ pt_values_query_to_compatible_cast (PARSER_CONTEXT * parser, PT_NODE * node, SEM
   bool need_to_cast;
   PT_NODE_LIST_INFO *cur_node_list_info;
   bool is_select_data_type_set = false;
+  SEMAN_COMPATIBLE_INFO att_cinfo;
 
   assert (parser != NULL && node != NULL && cinfo != NULL);
   assert (node->node_type == PT_SELECT && PT_IS_VALUE_QUERY (node));
@@ -513,7 +518,17 @@ pt_values_query_to_compatible_cast (PARSER_CONTEXT * parser, PT_NODE * node, SEM
 		  goto end;
 		}
 
-	      new_att = pt_make_cast_with_compatible_info (parser, att, next_att, cinfo + i, &new_cast_added);
+	      memcpy (&att_cinfo, &(cinfo[i]), sizeof (att_cinfo));
+
+	      if (PT_HAS_COLLATION (att->type_enum) && att->data_type != NULL)
+		{
+		  /* keep the collation of the value, as pt_to_compatible_cast () does for a select list: the one in cinfo
+		   * is not inferred, and the collation of a set operation already cast to it must stay */
+		  att_cinfo.coll_infer.coll_id = att->data_type->info.data_type.collation_id;
+		  att_cinfo.coll_infer.codeset = (INTL_CODESET) att->data_type->info.data_type.units;
+		}
+
+	      new_att = pt_make_cast_with_compatible_info (parser, att, next_att, &att_cinfo, &new_cast_added);
 	      if (new_att == NULL)
 		{
 		  goto out_of_mem;
@@ -4284,12 +4299,23 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 int
 pt_attr_check_default_cs_coll (PARSER_CONTEXT * parser, PT_NODE * attr, int default_cs, int default_coll)
 {
-  int attr_cs = attr->data_type->info.data_type.units;
-  int attr_coll = attr->data_type->info.data_type.collation_id;
+  int attr_cs;
+  int attr_coll;
   LANG_COLLATION *lc;
   int err = NO_ERROR;
 
   assert (default_coll >= 0);
+
+  if (attr->data_type == NULL)
+    {
+      /* A view column derived from a NULL literal or a NULL-typed expression (e.g. "select null m",
+       * "select concat (null, null) m") is typed VARCHAR without a data type node. Leave it as is: the default domain
+       * is used, the same as when the view is first created. */
+      return NO_ERROR;
+    }
+
+  attr_cs = attr->data_type->info.data_type.units;
+  attr_coll = attr->data_type->info.data_type.collation_id;
 
   if (attr->data_type->info.data_type.has_cs_spec)
     {
@@ -9591,6 +9617,58 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
   /* old_synonym_obj != NULL && new_synonym_obj == NULL && er_errid () == ER_LC_UNKNOWN_CLASSNAME */
 }
 
+/*
+ * pt_check_sensitivity_label () - static checks of CREATE/ALTER/DROP SENSITIVITY LABEL
+ *   return: none
+ *   parser(in): parser context
+ *   node(in): the statement
+ *
+ *   Whether a name or a level is registered is checked at execution, since it can change after prepare.
+ */
+static void
+pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &node->info.sensitivity_label;
+  PT_NODE *target, *other;
+
+  if (info->level != NULL && info->level->info.value.data_value.i < 1)
+    {
+      PT_ERRORm (parser, info->level, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_INVALID_LEVEL);
+      return;
+    }
+
+  if (node->node_type == PT_ALTER_SENSITIVITY_LABEL && info->new_name == NULL && info->level == NULL
+      && info->comment == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_ALTER_NO_OPTION);
+      return;
+    }
+
+  if (info->kind != PT_SENSITIVITY_LABEL_COLUMN)
+    {
+      return;
+    }
+
+  /* pt_set_user_specified_name () has put the current user on each class name written without an owner, so t.a and
+   * <current user>.t.a compare equal */
+  for (target = info->target_list; target != NULL; target = target->next)
+    {
+      for (other = target->next; other != NULL; other = other->next)
+	{
+	  if (!pt_str_compare (PT_NAME_ORIGINAL (target->info.dot.arg1), PT_NAME_ORIGINAL (other->info.dot.arg1),
+			       CASE_INSENSITIVE)
+	      && !pt_str_compare (PT_NAME_ORIGINAL (target->info.dot.arg2), PT_NAME_ORIGINAL (other->info.dot.arg2),
+				  CASE_INSENSITIVE))
+	    {
+	      PT_ERRORmf2 (parser, other, MSGCAT_SET_PARSER_SEMANTIC,
+			   MSGCAT_SEMANTIC_SENSITIVITY_LABEL_DUPLICATE_COLUMN, PT_NAME_ORIGINAL (other->info.dot.arg2),
+			   PT_NAME_ORIGINAL (other->info.dot.arg1));
+	      return;
+	    }
+	}
+    }
+}
+
 static bool
 pt_is_defined_class (PARSER_CONTEXT * parser, PT_NODE * data_type)
 {
@@ -10192,6 +10270,8 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
 
   bool is_for_spec = true;
   PT_NODE *auth_cmd_list = node->info.grant.auth_cmd_list;
+  const AU_SYSTEM_OBJECT *sys_obj = au_find_system_object (PT_GET_SYSTEM_OBJECT (node));
+
   while (auth_cmd_list)
     {
       PT_PRIV_TYPE pt_auth = auth_cmd_list->info.auth_cmd.auth_cmd;
@@ -10204,7 +10284,25 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
       auth_cmd_list = auth_cmd_list->next;
     }
 
-  if (is_for_spec == true)
+  if (sys_obj != NULL)
+    {
+      if (node->node_type == PT_GRANT && node->info.grant.grant_option == PT_GRANT_OPTION)
+	{
+	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AU_GRANT_OPTION_NOT_ALLOWED,
+		      sys_obj->name);
+	}
+
+      for (auth_cmd_list = PT_GET_AUTH_CMD_LIST (node); auth_cmd_list != NULL; auth_cmd_list = auth_cmd_list->next)
+	{
+	  if ((pt_auth_to_db_auth (auth_cmd_list) & sys_obj->privileges) == 0)
+	    {
+	      PT_ERRORmf (parser, auth_cmd_list, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_ALLOWED_HERE,
+			  pt_show_priv (auth_cmd_list->info.auth_cmd.auth_cmd));
+	      break;
+	    }
+	}
+    }
+  else if (is_for_spec == true)
     {
       /* Replace each Entity Spec with an Equivalent flat list */
       info.spec_parent = NULL;
@@ -14234,6 +14332,12 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 
     case PT_RENAME_SYNONYM:
       pt_check_rename_synonym (parser, node);
+      break;
+
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
+      pt_check_sensitivity_label (parser, node);
       break;
 
     case PT_CREATE_STORED_PROCEDURE:
@@ -19264,6 +19368,95 @@ pt_get_select_list_coll_compat (PARSER_CONTEXT * parser, PT_NODE * query, SEMAN_
 }
 
 /*
+ * pt_apply_attr_list_collation () - casts each column of a select list, or of a row of a VALUES query, whose
+ *				     collation differs from the one of the column in 'cinfo' array
+ *
+ *   return:  union compatibility status
+ *   parser(in): the parser context
+ *   query(in): the SELECT node that owns the list
+ *   attrs(in/out): the head of the list, replaced when its first column gets a cast
+ *   set_query_type(in): take the type of the query from the first column when it gets a cast
+ *   cinfo(in): compatibility info array structure
+ *   num_cinfo(in): number of elements in cinfo
+ */
+static PT_UNION_COMPATIBLE
+pt_apply_attr_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE ** attrs, bool set_query_type,
+			      SEMAN_COMPATIBLE_INFO * cinfo, int num_cinfo)
+{
+  PT_NODE *att, *prev_att, *next_att, *new_att;
+  int i;
+  PT_UNION_COMPATIBLE status = PT_UNION_COMP;
+
+  prev_att = NULL;
+  next_att = NULL;
+
+  for (att = *attrs, i = 0; i < num_cinfo && att != NULL; ++i, prev_att = att, att = next_att)
+    {
+      SEMAN_COMPATIBLE_INFO cinfo_att;
+
+      next_att = att->next;
+
+      if (!PT_HAS_COLLATION (att->type_enum))
+	{
+	  continue;
+	}
+
+      assert (PT_HAS_COLLATION (cinfo[i].type_enum));
+
+      pt_get_compatible_info_from_node (att, &cinfo_att);
+
+      if (cinfo_att.coll_infer.coll_id != cinfo[i].coll_infer.coll_id)
+	{
+	  bool new_cast_added = false;
+
+	  if (pt_common_collation (&cinfo_att.coll_infer, &(cinfo[i].coll_infer), NULL, 2, false,
+				   &cinfo_att.coll_infer.coll_id, &cinfo_att.coll_infer.codeset) != 0)
+	    {
+	      PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			   pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
+	      return PT_UNION_INCOMP_CANNOT_FIX;
+	    }
+
+	  new_att = pt_make_cast_with_compatible_info (parser, att, next_att, &cinfo_att, &new_cast_added);
+	  if (new_att == NULL)
+	    {
+	      PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
+			   pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
+	      return PT_UNION_INCOMP_CANNOT_FIX;
+	    }
+
+	  att = new_att;
+
+	  if (new_cast_added)
+	    {
+	      if (prev_att == NULL)
+		{
+		  *attrs = att;
+		  if (set_query_type)
+		    {
+		      query->type_enum = att->type_enum;
+		      if (query->data_type)
+			{
+			  parser_free_tree (parser, query->data_type);
+			}
+
+		      query->data_type = parser_copy_tree_list (parser, att->data_type);
+		    }
+		}
+	      else
+		{
+		  prev_att->next = att;
+		}
+	    }
+
+	  status = PT_UNION_INCOMP;
+	}
+    }
+
+  return status;
+}
+
+/*
  * pt_apply_union_select_list_collation () - scans a UNION parse tree and
  *		sets for each node with collation the collation corresponding
  *		of the column in 'cinfo' array
@@ -19278,8 +19471,7 @@ static PT_UNION_COMPATIBLE
 pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, SEMAN_COMPATIBLE_INFO * cinfo,
 				      int num_cinfo)
 {
-  PT_NODE *attrs, *att, *prev_att, *next_att, *new_att;
-  int i;
+  PT_NODE *row;
   PT_UNION_COMPATIBLE status = PT_UNION_COMP, status2;
 
   assert (query != NULL);
@@ -19287,70 +19479,29 @@ pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, 
   switch (query->node_type)
     {
     case PT_SELECT:
-
-      attrs = pt_get_select_list (parser, query);
-
-      prev_att = NULL;
-      next_att = NULL;
-
-      for (att = attrs, i = 0; i < num_cinfo && att != NULL; ++i, prev_att = att, att = next_att)
+      if (PT_IS_VALUE_QUERY (query))
 	{
-	  SEMAN_COMPATIBLE_INFO cinfo_att;
-
-	  next_att = att->next;
-
-	  if (!PT_HAS_COLLATION (att->type_enum))
+	  /* the select list of a VALUES query is its list of rows (pt_get_select_list () returns the values of the
+	   * first one): each row takes the collations */
+	  for (row = query->info.query.q.select.list; row != NULL; row = row->next)
 	    {
-	      continue;
+	      status2 = pt_apply_attr_list_collation (parser, query, &row->info.node_list.list,
+						      row == query->info.query.q.select.list, cinfo, num_cinfo);
+	      if (status2 != PT_UNION_COMP && status2 != PT_UNION_INCOMP)
+		{
+		  return status2;
+		}
+
+	      if (status2 != PT_UNION_COMP)
+		{
+		  status = status2;
+		}
 	    }
-
-	  assert (PT_HAS_COLLATION (cinfo[i].type_enum));
-
-	  pt_get_compatible_info_from_node (att, &cinfo_att);
-
-	  if (cinfo_att.coll_infer.coll_id != cinfo[i].coll_infer.coll_id)
-	    {
-	      bool new_cast_added = false;
-
-	      if (pt_common_collation (&cinfo_att.coll_infer, &(cinfo[i].coll_infer), NULL, 2, false,
-				       &cinfo_att.coll_infer.coll_id, &cinfo_att.coll_infer.codeset) != 0)
-		{
-		  PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
-			       pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
-		  return PT_UNION_INCOMP_CANNOT_FIX;
-		}
-
-	      new_att = pt_make_cast_with_compatible_info (parser, att, next_att, &cinfo_att, &new_cast_added);
-	      if (new_att == NULL)
-		{
-		  PT_ERRORmf2 (parser, att, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UNION_INCOMPATIBLE,
-			       pt_short_print (parser, att), pt_short_print (parser, cinfo[i].ref_att));
-		  return PT_UNION_INCOMP_CANNOT_FIX;
-		}
-
-	      att = new_att;
-
-	      if (new_cast_added)
-		{
-		  if (prev_att == NULL)
-		    {
-		      query->info.query.q.select.list = att;
-		      query->type_enum = att->type_enum;
-		      if (query->data_type)
-			{
-			  parser_free_tree (parser, query->data_type);
-			}
-
-		      query->data_type = parser_copy_tree_list (parser, att->data_type);
-		    }
-		  else
-		    {
-		      prev_att->next = att;
-		    }
-		}
-
-	      status = PT_UNION_INCOMP;
-	    }
+	}
+      else
+	{
+	  status = pt_apply_attr_list_collation (parser, query, &query->info.query.q.select.list, true, cinfo,
+						 num_cinfo);
 	}
       break;
     case PT_UNION:
@@ -19394,12 +19545,17 @@ pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, 
 /*
  * pt_mark_union_leaf_nodes () - walking function for setting for each UNION
  *				 DIFFERENCE/INTERSECTION query if it is a root
- *				 of a leaf node.
+ *				 of a leaf node, and for each of its operands
+ *				 that it is one.
  *   return:
  *   parser(in):
  *   node(in):
  *   arg(in):
  *   continue_walk(in/out):
+ *
+ * Note: the semantic check types an operand before it reaches the set operation (pt_semantic_check_local ()): an
+ *	 operand is marked to stay a query here, ahead of the check, so that one that returns no row is left to the
+ *	 set operation to fold (pt_eval_type ()).
  */
 static PT_NODE *
 pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -19413,11 +19569,19 @@ pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
 	{
 	  arg->info.query.q.union_.is_leaf_node = 1;
 	}
+      if (arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type))
+	{
+	  arg->info.query.flag.stays_query = 1;
+	}
 
       arg = node->info.query.q.union_.arg2;
       if (PT_IS_UNION (arg) || PT_IS_INTERSECTION (arg) || PT_IS_DIFFERENCE (arg))
 	{
 	  arg->info.query.q.union_.is_leaf_node = 1;
+	}
+      if (arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type))
+	{
+	  arg->info.query.flag.stays_query = 1;
 	}
     }
 
@@ -19755,7 +19919,9 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
       /* A set operation of a statement typed again with its bound values is not folded into a value, which would
        * leave nothing to execute (db_execute_and_keep_statement_local ()). It folds into an empty operand instead,
        * which returns no row; a SELECT with a false WHERE on top is not even sent to the server
-       * (do_select_internal ()). An operand already folded into a value cannot take its place. */
+       * (do_select_internal ()). Neither is one that is itself an operand of a set operation, which reads the
+       * domains of its columns when it folds (pt_fold_union_collation ()). An operand already folded into a value
+       * cannot take its place. */
       if (arg1_is_null && PT_IS_QUERY_NODE_TYPE (arg1->node_type))
 	{
 	  fold_as = STATEMENT_SET_FOLD_AS_ARG1;
@@ -20458,6 +20624,8 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 	{
 	  new_node->info.query.flag.stays_query = union_node->info.query.flag.stays_query;
 	  new_node->info.query.is_subquery = union_node->info.query.is_subquery;
+	  /* CBRD-27351: and the share groups of the set operation, whose members it keeps */
+	  new_node->info.query.flag.has_share_groups |= union_node->info.query.flag.has_share_groups;
 	}
 
       /* free union node */

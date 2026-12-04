@@ -680,6 +680,8 @@ extern int heap_dump_capacity (THREAD_ENTRY * thread_p, FILE * fp, const HFID * 
 extern OR_CLASSREP *heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes,
 					REPR_ID reprid, int *idx_incache);
 extern int heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache);
+extern void heap_classrepr_pin_begin (void);
+extern void heap_classrepr_pin_end (void);
 extern REPR_ID heap_get_class_repr_id (THREAD_ENTRY * thread_p, OID * class_oid);
 extern int heap_classrepr_find_index_id (OR_CLASSREP * classrepr, const BTID * btid);
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -881,6 +883,7 @@ extern int heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npage
 extern int heap_nonheader_page_capacity ();
 extern int heap_oos_auto_inline_target_size (void);
 extern int heap_oos_check_trigger_threshold (void);
+extern int heap_oos_check_trigger_threshold_for_page_size (PGLENGTH io_page_size);
 extern int heap_oos_inline_target_size (const OID * class_oid);
 
 extern int heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv);
