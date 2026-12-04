@@ -35,12 +35,21 @@ for table in t_reuse_inline t_reuse_mixed t_reuse_vacuum t_reuse_snapshot t_reus
 	     t_reuse_incr_repl t_reuse_inplace_snapshot t_reuse_delete_snapshot; do
   sql+="DROP TABLE IF EXISTS $table; CREATE TABLE $table ($columns); "
 done
-sql+="DROP TABLE IF EXISTS t_reuse_part; "
-sql+="CREATE TABLE t_reuse_part ($columns) PARTITION BY HASH (id) PARTITIONS 2; "
-sql+="INSERT INTO t_reuse_part VALUES (1, 0, REPEAT (X'A1', 6000), REPEAT (X'B2', 6000)); "
+row="(1, 0, REPEAT (X'A1', 6000), REPEAT (X'B2', 6000))"
+hash_partitions="PARTITION BY HASH (id) PARTITIONS 2"
+range_partitions="PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)"
+list_partitions="PARTITION BY LIST (id) (PARTITION p0 VALUES IN (1, 2, 3), PARTITION p1 VALUES IN (11, 12, 13))"
+# Each partitioned table has one row, id 1, which RANGE and LIST tables keep in p0 (CBRD-28614).
+for spec in "t_reuse_part:$hash_partitions" "t_reuse_part_range:$range_partitions" \
+	    "t_reuse_part_list:$list_partitions" "t_reuse_part_key:$range_partitions" \
+	    "t_reuse_part_move:$list_partitions" "t_reuse_part_vacuum:$hash_partitions" \
+	    "t_reuse_part_repl:$range_partitions"; do
+  table=${spec%%:*}
+  sql+="DROP TABLE IF EXISTS $table; CREATE TABLE $table ($columns) ${spec#*:}; INSERT INTO $table VALUES $row; "
+done
 sql+="DROP TABLE IF EXISTS t_reuse_repr; "
 sql+="CREATE TABLE t_reuse_repr ($columns); "
-sql+="INSERT INTO t_reuse_repr VALUES (1, 0, REPEAT (X'A1', 6000), REPEAT (X'B2', 6000)); "
+sql+="INSERT INTO t_reuse_repr VALUES $row; "
 sql+="ALTER TABLE t_reuse_repr ADD COLUMN extra INT DEFAULT 7;"
 
 csql -S -u dba "$OOS_UNITTESTDB_NAME" -c "$sql"

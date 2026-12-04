@@ -10154,11 +10154,12 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
       old_recdes = &copy_recdes;
 
       /* old_recdes is the row's latest version, locked above, so a stub it holds names a chain no committed version
-       * dropped. Only an MVCC update of a row that stays in this heap copies the stubs of the OOS columns it does
-       * not assign: vacuum, not the update, reclaims a chain a later version drops, once no snapshot can read the
-       * versions sharing it (CBRD-27230). */
-      reuse_oos_stubs = (pruning_type == DB_NOT_PARTITIONED_CLASS
-			 && HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace));
+       * dropped. An MVCC update copies the stubs of the OOS columns it does not assign: vacuum, not the update,
+       * reclaims a chain a later version drops, once no snapshot can read the versions sharing it (CBRD-27230).
+       * A stub names a chain of the OOS file of attr_info's class. When pruning puts the row in another class, such
+       * as another partition, heap_oos_finalize_record () writes the value to the destination's OOS file instead
+       * (CBRD-28614). */
+      reuse_oos_stubs = HEAP_UPDATE_IS_MVCC_OP (!mvcc_is_mvcc_disabled_class (&class_oid), force_update_inplace);
 
       [[fallthrough]];
 

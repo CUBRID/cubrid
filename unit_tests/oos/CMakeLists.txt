@@ -492,6 +492,7 @@ string(CONCAT oos_update_reuse_write_filter
   "OosUpdateReuse.IncrementReusesTheOtherColumnsChains:"
   "OosUpdateReuse.IncrementReusesTheOtherColumnsChainsUnderReplication:"
   "OosUpdateReuseSetupRow.*"
+  "-OosUpdateReuseSetupRow.VacuumReclaimsOnlyTheChainAPartitionRowDrops"
 )
 add_test(NAME test_oos_update_reuse_write COMMAND test_oos_update_reuse_server
   "--gtest_filter=${oos_update_reuse_write_filter}")
@@ -500,7 +501,8 @@ string(CONCAT oos_update_reuse_reclaim_filter
   "OosUpdateReuse.VacuumReclaimsAReusedChainOnceAVersionDropsIt:"
   "OosUpdateReuse.SnapshotOfTheReusingVersionHoldsTheReclaim:"
   "OosUpdateReuse.OldSnapshotAcrossInPlaceRewriteOfReusedChainMatchesNewChains:"
-  "OosUpdateReuse.OldSnapshotReadsTheReusedChainAfterTheRowIsDeleted"
+  "OosUpdateReuse.OldSnapshotReadsTheReusedChainAfterTheRowIsDeleted:"
+  "OosUpdateReuseSetupRow.VacuumReclaimsOnlyTheChainAPartitionRowDrops"
 )
 add_test(NAME test_oos_update_reuse_reclaim COMMAND test_oos_update_reuse_server
   "--gtest_filter=${oos_update_reuse_reclaim_filter}")

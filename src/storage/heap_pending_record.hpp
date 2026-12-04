@@ -83,6 +83,10 @@ class heap_pending_record
     {
       return OID_EQ (&m_reused_stubs_class, &class_oid);
     }
+    bool reuses_stubs () const
+    {
+      return !OID_ISNULL (&m_reused_stubs_class);
+    }
 
   private:
     record_descriptor m_record;
