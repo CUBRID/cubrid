@@ -39,6 +39,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include "parser.h"
 #include "class_object.h"
 #include "object_accessor.h"
@@ -60,6 +61,8 @@ static bool string_values_equal_under_collation (std::string_view v1, std::strin
     int collation);
 static bool string_values_equal_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
     int collation);
+static int string_values_compare_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
+    int collation, bool *failed);
 static void histogram_lhs_string_domain (PT_NODE *lhs, int fallback_codeset, int fallback_collation,
     int *codeset, int *collation);
 static void mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
@@ -1675,9 +1678,15 @@ mcv_join_parts (const hist::HistogramReader &r1, const hist::HistogramReader &r2
  * mcv_join_parts_str () - collation-aware variant of mcv_join_parts () for string columns.
  * The MCV lists are byte-sorted, but runtime join equality resolves the common collation of
  * the two columns, under which byte-distant values can be equal (case variants under a _ci
- * collation) -- a two-pointer merge over byte order would miss them. Compare every pair with
- * the runtime comparator instead; the lists are capped (MCV count), so the nested loop stays
- * cheap at plan time.
+ * collation) -- a two-pointer merge over byte order would miss them.
+ *
+ * Every pair used to be compared, which costs n1 * n2 comparisons per join term: 90,000 with the
+ * default 300 buckets, and the term is priced again on every compile. Instead side 2 is sorted once
+ * under the same runtime comparator and each side-1 value binary-searches its run of equal values,
+ * about (n1 + n2) * log2 (n2) comparisons. The comparator is the one the executor's join uses (a
+ * total order -- the B-tree order of the collation), so a value finds exactly the side-2 values it
+ * used to match. The sort is stable, so a run keeps side 2's original order and the products are
+ * summed in the same order as the pairwise loop did: the estimate does not change by a bit.
  */
 static void
 mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
@@ -1689,6 +1698,7 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
   const int n2 = static_cast<int> (r2.mcv_count ());
   int codeset1, collation1, codeset2, collation2;
   int common_coll_id = -1;
+  bool failed = false;
 
   matchprodfreq = 0.0;
   matchfreq1 = 0.0;
@@ -1707,22 +1717,48 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
       return;			/* incompatible collations: execution would error out too */
     }
 
+  if (n1 <= 0 || n2 <= 0)
+    {
+      return;
+    }
+
+  auto compare = [&] (std::string_view a, std::string_view b)
+  {
+    return string_values_compare_under_collation_unshielded (a, b, codeset1, common_coll_id, &failed);
+  };
+
+  std::vector<int> order2 (static_cast<std::size_t> (n2));
   std::vector<bool> matched2 (static_cast<std::size_t> (n2), false);
 
-  for (int i = 0; i < n1; i++)
+  for (int j = 0; j < n2; j++)
+    {
+      order2[static_cast<std::size_t> (j)] = j;
+    }
+
+  /* one shield around the whole sweep: a push and a pop per comparison cost more than the
+   * comparison itself (see string_values_equal_under_collation_unshielded) */
+  er_stack_push ();
+
+  std::stable_sort (order2.begin (), order2.end (), [&] (int a, int b)
+  {
+    return compare (r2.mcv_hi<std::string_view> (a), r2.mcv_hi<std::string_view> (b)) < 0;
+  });
+
+  for (int i = 0; i < n1 && !failed; i++)
     {
       const std::string_view v1 = r1.mcv_hi<std::string_view> (i);
       bool matched_i = false;
 
-      for (int j = 0; j < n2; j++)
+      auto it = std::lower_bound (order2.begin (), order2.end (), v1, [&] (int j, std::string_view v)
+      {
+	return compare (r2.mcv_hi<std::string_view> (j), v) < 0;
+      });
+
+      for (; it != order2.end () && compare (r2.mcv_hi<std::string_view> (*it), v1) == 0; ++it)
 	{
-	  if (string_values_equal_under_collation (v1, r2.mcv_hi<std::string_view> (j),
-	      codeset1, common_coll_id))
-	    {
-	      matchprodfreq += r1.mcv_freq (i) * r2.mcv_freq (j);
-	      matched_i = true;
-	      matched2[static_cast<std::size_t> (j)] = true;
-	    }
+	  matchprodfreq += r1.mcv_freq (i) * r2.mcv_freq (*it);
+	  matched_i = true;
+	  matched2[static_cast<std::size_t> (*it)] = true;
 	}
 
       if (matched_i)
@@ -1730,6 +1766,19 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
 	  matchfreq1 += r1.mcv_freq (i);
 	  nmatches1++;
 	}
+    }
+
+  er_stack_pop ();
+
+  if (failed)
+    {
+      /* both operands are built with one codeset and one collation, so the comparator does not
+       * fail; if it ever does, the order above is not to be trusted -- count no MCV match, as for
+       * incompatible collations, rather than a partial one */
+      matchprodfreq = 0.0;
+      matchfreq1 = 0.0;
+      nmatches1 = 0;
+      return;
     }
 
   for (int j = 0; j < n2; j++)
@@ -2099,6 +2148,19 @@ static bool
 string_values_equal_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
     int collation)
 {
+  bool failed = false;
+
+  return (string_values_compare_under_collation_unshielded (v1, v2, codeset, collation, &failed) == 0 && !failed);
+}
+
+/* the order behind string_values_equal_under_collation_unshielded (): -1, 0 or 1 as db_string_compare ()
+ * orders v1 and v2 under the common collation. Equality and order come from this one function, so a
+ * sorted search over it finds exactly the values the equality matched. On a comparator error *failed is
+ * set and 0 is no answer -- the caller discards whatever it ordered with it. Unshielded: see above. */
+static int
+string_values_compare_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
+    int collation, bool *failed)
+{
   DB_VALUE dbval1, dbval2, cmp_result;
   int err;
 
@@ -2109,8 +2171,13 @@ string_values_equal_under_collation_unshielded (std::string_view v1, std::string
   db_make_null (&cmp_result);
 
   err = db_string_compare (&dbval1, &dbval2, &cmp_result);
+  if (err != NO_ERROR || DB_VALUE_TYPE (&cmp_result) != DB_TYPE_INTEGER)
+    {
+      *failed = true;
+      return 0;
+    }
 
-  return (err == NO_ERROR && DB_VALUE_TYPE (&cmp_result) == DB_TYPE_INTEGER && db_get_int (&cmp_result) == 0);
+  return db_get_int (&cmp_result);
 }
 
 /* the same, shielded on its own: for a single comparison */
