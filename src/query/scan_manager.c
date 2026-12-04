@@ -3141,11 +3141,6 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
       goto exit_on_error;
     }
 
-  if (min_max_optimzied_scan && SCAN_IS_INDEX_COVERED (isidp))
-    {
-      isidp->key_limit_upper = 1;
-    }
-
   /* attribute information of the index key */
   if (heap_get_indexinfo_of_btid (thread_p, cls_oid, &indx_info->btid, &isidp->bt_type, &isidp->bt_num_attrs,
 				  &isidp->bt_attr_ids, &isidp->bt_attrs_prefix_length, NULL,
@@ -3302,6 +3297,8 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
    * sorts the rows that one scan_get_index_oidset () call reads by OID */
   isidp->iscan_oid_order = iscan_oid_order && !min_max_optimzied_scan;
   isidp->min_max_only_desc_pass = false;
+  /* the key limit of one a pass is the executor's to set, which sees the conditions above the index scan */
+  isidp->min_max_one_key = false;
   isidp->ahead_next = INT_MAX;
   isidp->ahead_distance = 0;
   isidp->ahead_limit = SCAN_INDEX_READ_AHEAD_DISTANCE;
@@ -3897,7 +3894,7 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 		     /* fields of LLIST_SCAN_ID */
 		     QFILE_LIST_ID * list_id, regu_variable_list_node * regu_list_pred, PRED_EXPR * pr,
 		     regu_variable_list_node * regu_list_rest, regu_variable_list_node * regu_list_build,
-		     regu_variable_list_node * regu_list_probe, int hash_list_scan_yn, bool is_read_only)
+		     regu_variable_list_node * regu_list_probe, int hash_list_scan_yn)
 {
   LLIST_SCAN_ID *llsidp;
   int val_cnt;
@@ -3927,8 +3924,6 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   /* regulator variable list for build, probe */
   llsidp->hlsid.build_regu_list = regu_list_build;
   llsidp->hlsid.probe_regu_list = regu_list_probe;
-
-  llsidp->is_read_only = is_read_only;
 
   /* check if hash list scan is possible? */
   llsidp->hlsid.hash_list_scan_type = check_hash_list_scan (llsidp, &val_cnt, hash_list_scan_yn);
@@ -4598,7 +4593,6 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	{
 	  goto exit_on_error;
 	}
-      llsidp->lsid.is_read_only = llsidp->is_read_only;
       qfile_start_scan_fix (thread_p, &llsidp->lsid);
       break;
 
@@ -7105,6 +7099,11 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      /* Either we are not using ISS, or we are using it, and in this case, we are supposed to be here for the
 	       * first time */
 	      assert_release (!isidp->iss.use || isidp->iss.current_op == ISS_OP_NONE);
+	      if (isidp->min_max_one_key)
+		{
+		  /* the first key of the pass is the MIN or MAX: no condition above the index can reject it */
+		  isidp->key_limit_upper = 1;
+		}
 	      /* a scan opened again may have got a smaller OID buffer than the one its OIDs were read with, after
 	       * index_scan_oid_buffer_size was lowered: the index is read again then */
 	      if (isidp->nl_slice_cnt >= 0 && isidp->nl_slice_cnt <= isidp->oid_list->capacity)
@@ -7159,8 +7158,18 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      isidp->curr_keyno = -1;
 	      if (SCAN_IS_INDEX_COVERED (isidp))
 		{
-		  isidp->key_limit_upper = 1;
-		  qfile_reopen_list_as_append_mode (thread_p, isidp->indx_cov.list_id);
+		  /* read the other end into an empty list: a pass with no key limit, whose first rows a condition above
+		   * the index rejected, left rows of its own unread there, and they would be read before the appended
+		   * ones (CBRD-28565) */
+		  qfile_close_scan (thread_p, isidp->indx_cov.lsid);
+		  if (qfile_truncate_list (thread_p, isidp->indx_cov.list_id) != NO_ERROR)
+		    {
+		      return S_ERROR;
+		    }
+		  if (isidp->min_max_one_key)
+		    {
+		      isidp->key_limit_upper = 1;
+		    }
 		}
 	      ret = call_get_next_index_oidset (thread_p, scan_id, isidp, true);
 	      if (ret != S_SUCCESS)
@@ -7170,7 +7179,15 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
 	      isidp->curr_oidno = 0;	/* first oid number */
 	      scan_id->position = S_ON;
-	      if (!SCAN_IS_INDEX_COVERED (isidp))
+	      if (SCAN_IS_INDEX_COVERED (isidp))
+		{
+		  qfile_close_list (thread_p, isidp->indx_cov.list_id);
+		  if (qfile_open_list_scan (isidp->indx_cov.list_id, isidp->indx_cov.lsid) != NO_ERROR)
+		    {
+		      return S_ERROR;
+		    }
+		}
+	      else
 		{
 		  /* the OIDs were read again from the other end: point at the first one, as S_BEFORE does.  The pointer
 		   * was left at the slot where the forward scan found its row, so when a data filter had rejected the
