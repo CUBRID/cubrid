@@ -6276,18 +6276,33 @@ upgradedb_process_internal_scripts (const UPGRADEDB_SCRIPT_LIST * script_list, U
  * delvoldb_read_reply () - read one line of user input for a delvoldb prompt
  *
  * return    : false at the end of input, true otherwise
- * reply (out): input line without surrounding white spaces
+ * reply (out): input line without surrounding white spaces; empty if the line does not fit in the buffer
  * size (in) : size of reply buffer
+ *
+ * Note: a line longer than the buffer is read up to its end and rejected, so that its remainder is never taken
+ *       as the answer to the next prompt.
  */
 static bool
 delvoldb_read_reply (char *reply, int size)
 {
   char *start, *end;
+  int c;
 
   if (fgets (reply, size, stdin) == NULL)
     {
       /* end of input: never prompt again */
       return false;
+    }
+
+  if (strchr (reply, '\n') == NULL && !feof (stdin))
+    {
+      /* the line is too long: discard the rest of it and reject the whole line */
+      while ((c = fgetc (stdin)) != EOF && c != '\n')
+	{
+	  ;
+	}
+      reply[0] = '\0';
+      return true;
     }
 
   for (start = reply; *start != '\0' && char_isspace (*start); start++)
@@ -6468,17 +6483,30 @@ delvoldb (UTIL_FUNCTION_ARG * arg)
 	      volid = chosen;
 	      break;
 	    }
+
+	  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_INVALID_VOLUME_ID),
+		   reply);
 	}
     }
 
-  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_VERIFY), volid);
-  fflush (stdout);
-
-  if (!delvoldb_read_reply (reply, sizeof (reply)) || (reply[0] != 'y' && reply[0] != 'Y') || reply[1] != '\0')
+  /* delete only on an explicit yes; cancel only on an explicit no or at the end of input; ask again otherwise */
+  while (true)
     {
-      fprintf (stdout, "\n");
-      fputs (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_CANCELED), stdout);
-      goto cancel_exit;
+      fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_VERIFY), volid);
+      fflush (stdout);
+
+      if (!delvoldb_read_reply (reply, sizeof (reply)) || strcasecmp (reply, "n") == 0
+	  || strcasecmp (reply, "no") == 0)
+	{
+	  fprintf (stdout, "\n");
+	  fputs (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_CANCELED), stdout);
+	  goto cancel_exit;
+	}
+
+      if (strcasecmp (reply, "y") == 0 || strcasecmp (reply, "yes") == 0)
+	{
+	  break;
+	}
     }
 
   if (boot_delete_volume_extension ((VOLID) volid) != NO_ERROR)
