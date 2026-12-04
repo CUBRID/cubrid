@@ -156,7 +156,7 @@ namespace parallel_scan
 						list_node->list_regu_list_pred, spec->where_pred,
 						list_node->list_regu_list_rest, list_node->list_regu_list_build,
 						list_node->list_regu_list_probe,
-						list_node->hash_list_scan_yn, false);
+						list_node->hash_list_scan_yn);
 		if (err_code != NO_ERROR)
 		  {
 		    return err_code;
