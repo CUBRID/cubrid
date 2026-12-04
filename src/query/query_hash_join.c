@@ -7801,9 +7801,10 @@ private:
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
+	/* the query's stream, not the main thread's unpack info pointer (CBRD-28602, as task::clone_xasl ()) */
 	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false,
-					   main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+					   m_ctx->query_entry->xasl_unpack_info->packed_xasl,
+					   m_ctx->query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
@@ -9104,8 +9105,7 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
 
   int sha_nz = qentry->xasl_id.sha1.h[0] | qentry->xasl_id.sha1.h[1] | qentry->xasl_id.sha1.h[2]
     | qentry->xasl_id.sha1.h[3] | qentry->xasl_id.sha1.h[4];
-  THREAD_ENTRY *main_thread_p = thread_get_main_thread (thread_p);
-  if (sha_nz == 0 && main_thread_p->xasl_unpack_info_ptr == nullptr)
+  if (sha_nz == 0 && qentry->xasl_unpack_info == nullptr)
     {
       return NO_ERROR;
     }
@@ -10882,9 +10882,10 @@ private:
     else
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
+	/* the query's stream, not the main thread's unpack info pointer (CBRD-28602, as task::clone_xasl ()) */
 	err_code = stx_map_stream_to_xasl (&thread_ref, &m_xasl_tree, false,
-					   main_thread_p->xasl_unpack_info_ptr->packed_xasl,
-					   main_thread_p->xasl_unpack_info_ptr->packed_size, &m_xasl_unpack_info);
+					   m_exch->query_entry->xasl_unpack_info->packed_xasl,
+					   m_exch->query_entry->xasl_unpack_info->packed_size, &m_xasl_unpack_info);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
@@ -11339,8 +11340,7 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
 
   int sha_nz = qentry->xasl_id.sha1.h[0] | qentry->xasl_id.sha1.h[1] | qentry->xasl_id.sha1.h[2]
     | qentry->xasl_id.sha1.h[3] | qentry->xasl_id.sha1.h[4];
-  THREAD_ENTRY *main_thread_p = thread_get_main_thread (thread_p);
-  if (sha_nz == 0 && main_thread_p->xasl_unpack_info_ptr == nullptr)
+  if (sha_nz == 0 && qentry->xasl_unpack_info == nullptr)
     {
       wm->release_workers ();
       exch->promo_failed = true;
