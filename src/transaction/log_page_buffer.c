@@ -4134,11 +4134,11 @@ logpb_note_commit_batch_wait (THREAD_ENTRY * thread_p, const LOG_LSA * flush_lsa
   /* a waiter that holds fixed pages or 2PC locks cannot wait for the window */
   if (pgbuf_has_perm_pages_fixed (thread_p))
     {
-      cublog::commit_batch.on_urgent_request (*flush_lsa, cublog::commit_batch_urgent_source::PAGES_FIXED);
+      cublog::commit_batch.on_urgent_request (thread_p, *flush_lsa, cublog::commit_batch_urgent_source::PAGES_FIXED);
     }
   else if (tdes != NULL && LOG_ISTRAN_2PC (tdes))
     {
-      cublog::commit_batch.on_urgent_request (*flush_lsa, cublog::commit_batch_urgent_source::TWO_PC);
+      cublog::commit_batch.on_urgent_request (thread_p, *flush_lsa, cublog::commit_batch_urgent_source::TWO_PC);
     }
 
   return tdes;
@@ -4176,6 +4176,7 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
   bool async_commit, group_commit;
   bool woken = false;
   UINT64 epoch = 0;
+  UINT64 slept_epoch;
   LOG_GROUP_COMMIT_INFO *group_commit_info = &log_Gl.group_commit_info;
   LOG_TDES *tdes = NULL;
 
@@ -4268,12 +4269,13 @@ logpb_flush_pages (THREAD_ENTRY * thread_p, LOG_LSA * flush_lsa)
 	    {
 	      log_wakeup_log_flush_daemon ();
 	    }
+	  slept_epoch = cublog::commit_batch.epoch ();
 	  (void) pthread_cond_timedwait (&group_commit_info->gc_cond, &group_commit_info->gc_mutex, &to);
 	  if (tdes != NULL)
 	    {
-	      /* a broadcast moves the epoch under gc_mutex; after the 1 s timeout this is the epoch still current */
+	      /* only a broadcast moves the epoch, under gc_mutex: a timeout or a spurious wakeup leaves it as it was */
 	      epoch = cublog::commit_batch.epoch ();
-	      woken = true;
+	      woken = epoch != slept_epoch;
 	    }
 	  pthread_mutex_unlock (&group_commit_info->gc_mutex);
 

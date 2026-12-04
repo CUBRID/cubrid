@@ -20,8 +20,8 @@
  * log_commit_batch.hpp - commit batching window of the log flush daemon (server only)
  *
  * The window holds the daemon's drain until the waiters its last broadcast released are back. A waiter keeps in its
- * LOG_TDES the epoch current when it woke from its wait (the broadcast moves it under gc_mutex), or 0 when a flush
- * ended the wait before it slept; its next flush wait is a return while that epoch is still current.
+ * LOG_TDES the epoch of the broadcast that woke it from its wait (the broadcast moves it under gc_mutex), or 0 when no
+ * broadcast ended the wait; its next flush wait is a return while that epoch is still current.
  * The rules are in log_commit_batch_policy.hpp.
  *
  * Windows has no window: its timer resolution cannot keep one under max_wait, and its porting layer has no condition
@@ -34,6 +34,7 @@
 #if defined (SERVER_MODE)
 
 #include "log_lsa.hpp"
+#include "thread_compat.hpp"
 
 #include <cstdint>
 #if !defined (WINDOWS)
@@ -77,7 +78,7 @@ namespace cublog
       /* a waiter in logpb_flush_pages () whose record is not on disk yet; waiter_epoch = the one its LOG_TDES keeps */
       void note_arrival (std::uint64_t waiter_epoch);
       /* a flush request that cannot wait for the window, for the record at lsa */
-      void on_urgent_request (const log_lsa &lsa, commit_batch_urgent_source source);
+      void on_urgent_request (THREAD_ENTRY *thread_p, const log_lsa &lsa, commit_batch_urgent_source source);
       /* logpb_flush_pages_direct (), with LOG_CS held, after the flush */
       void on_flushed ();
 
@@ -157,7 +158,7 @@ namespace cublog
 	return 0;
       }
       void note_arrival (std::uint64_t) {}
-      void on_urgent_request (const log_lsa &, commit_batch_urgent_source) {}
+      void on_urgent_request (THREAD_ENTRY *, const log_lsa &, commit_batch_urgent_source) {}
       void on_flushed () {}
       void refresh () {}
       void wait_before_drain () {}

@@ -1605,7 +1605,7 @@ prior_lsa_wait_if_list_full (THREAD_ENTRY *thread_p, const LOG_LSA *last_lsa)
 #if defined(SERVER_MODE)
       if (!log_is_in_crash_recovery ())
 	{
-	  log_wakeup_log_flush_daemon_for_full_prior_list (last_lsa);
+	  log_wakeup_log_flush_daemon_for_full_prior_list (thread_p, last_lsa);
 
 	  thread_sleep (1);	/* 1msec */
 	}

@@ -3483,7 +3483,7 @@ log_append_ha_server_state (THREAD_ENTRY * thread_p, int state)
 
 #if defined (SERVER_MODE)
   /* the callers hold CSECT_HA_SERVER_STATE over this flush: it cannot wait for the commit batching window */
-  cublog::commit_batch.on_urgent_request (start_lsa, cublog::commit_batch_urgent_source::HA_SERVER_STATE);
+  cublog::commit_batch.on_urgent_request (thread_p, start_lsa, cublog::commit_batch_urgent_source::HA_SERVER_STATE);
 #endif /* SERVER_MODE */
   logpb_flush_pages (thread_p, &start_lsa);
 }
@@ -5040,7 +5040,7 @@ log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECT
 #if defined (SERVER_MODE)
       if (holds_locks)
 	{
-	  cublog::commit_batch.on_urgent_request (*lsa, cublog::commit_batch_urgent_source::TWO_PC);
+	  cublog::commit_batch.on_urgent_request (thread_p, *lsa, cublog::commit_batch_urgent_source::TWO_PC);
 	}
 #endif /* SERVER_MODE */
       logpb_flush_pages (thread_p, lsa);
@@ -5064,7 +5064,7 @@ log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECT
 	   */
 	  if (holds_locks)
 	    {
-	      cublog::commit_batch.on_urgent_request (*lsa, cublog::commit_batch_urgent_source::TWO_PC);
+	      cublog::commit_batch.on_urgent_request (thread_p, *lsa, cublog::commit_batch_urgent_source::TWO_PC);
 	    }
 	  logpb_flush_pages (thread_p, lsa);
 	}
@@ -5587,7 +5587,8 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	    {
 	      lock_deferred_wake_clear (thread_p, tdes->tran_index);
 #if defined (SERVER_MODE)
-	      cublog::commit_batch.on_urgent_request (commit_lsa, cublog::commit_batch_urgent_source::RETAINED_LOCKS);
+	      cublog::commit_batch.on_urgent_request (thread_p, commit_lsa,
+						      cublog::commit_batch_urgent_source::RETAINED_LOCKS);
 #endif /* SERVER_MODE */
 	    }
 
@@ -10866,10 +10867,10 @@ log_wakeup_log_flush_daemon ()
  *   lsa(in): the last record appended
  */
 void
-log_wakeup_log_flush_daemon_for_full_prior_list (const LOG_LSA * lsa)
+log_wakeup_log_flush_daemon_for_full_prior_list (THREAD_ENTRY * thread_p, const LOG_LSA * lsa)
 {
 #if defined (SERVER_MODE)
-  cublog::commit_batch.on_urgent_request (*lsa, cublog::commit_batch_urgent_source::PRIOR_LIST);
+  cublog::commit_batch.on_urgent_request (thread_p, *lsa, cublog::commit_batch_urgent_source::PRIOR_LIST);
 #endif /* SERVER_MODE */
   log_wakeup_log_flush_daemon ();
 }

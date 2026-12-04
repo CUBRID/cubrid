@@ -168,7 +168,7 @@ namespace cublog
   }
 
   void
-  commit_batch_window::on_urgent_request (const log_lsa &lsa, commit_batch_urgent_source source)
+  commit_batch_window::on_urgent_request (THREAD_ENTRY *thread_p, const log_lsa &lsa, commit_batch_urgent_source source)
   {
     std::uint64_t v = pack (lsa);
     std::uint64_t cur = m_urgent_lsa.load ();
@@ -182,7 +182,7 @@ namespace cublog
       {
 	;
       }
-    perfmon_inc_stat (NULL, urgent_stats[ (int) source]);
+    perfmon_inc_stat (thread_p, urgent_stats[ (int) source]);
     if (window_open ())
       {
 	signal ();
@@ -214,7 +214,8 @@ namespace cublog
   commit_batch_window::reset ()
   {
 #if defined (LINUX)
-    /* the default 50 us timer slack would blur the end of a window of a few hundred us */
+    /* the default 50 us timer slack would blur the end of a window of a few hundred us; it stays after the window is
+     * off, where the daemon's other waits last 1 s or the group commit interval */
     (void) prctl (PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
 #endif /* LINUX */
     m_last_drain = { m_arrivals.load (), now_ns () };
