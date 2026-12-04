@@ -1540,7 +1540,8 @@ classobj_rename_foreign_key_ref (DB_SEQ ** properties, const BTID * btid, const 
   pk_seq = db_get_set (&pk_val);
   size = set_size (pk_seq);
 
-  err = set_get_element (pk_seq, size - 4, &fk_container_val);
+  err =
+    set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_OPTIONAL_INFO_INDEX), &fk_container_val);
   if (err != NO_ERROR)
     {
       goto end;
