@@ -317,7 +317,10 @@
   \
   /* password proof for a client login or user switch, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  \
+  /* the smallest or largest key of an index, for the optimizer's estimate past a stale histogram */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY)
 
 enum net_server_request
 {

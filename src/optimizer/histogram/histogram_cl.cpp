@@ -1596,6 +1596,208 @@ histogram_get_comp_selectivity (PT_NODE *lhs, DB_VALUE *rhs_db_value, bool is_ge
   return;
 }
 
+/* a numeric or temporal probe value as a position on the column's key scale (the scale the
+ * histogram interpolates on); false for a kind that has no such scale or a value it cannot place */
+static bool
+histogram_key_position (const hist::HistogramReader &reader, const DB_VALUE *value, double *pos)
+{
+  hist::histogram_key key;
+  const hist::histogram_key_kind col_kind = histogram_key_kind_for_type (reader.value_type ());
+
+  if (value == NULL || DB_IS_NULL (value) || !histogram_extract_key (value, reader.value_type (), key))
+    {
+      return false;
+    }
+  switch (col_kind)
+    {
+    case hist::histogram_key_kind::i64:
+      if (key.kind == hist::histogram_key_kind::i64)
+	{
+	  *pos = static_cast<double> (key.i64);
+	  return true;
+	}
+      if (key.kind == hist::histogram_key_kind::dbl)
+	{
+	  *pos = key.dbl;
+	  return true;
+	}
+      return false;
+    case hist::histogram_key_kind::dbl:
+      if (key.kind == hist::histogram_key_kind::dbl)
+	{
+	  *pos = key.dbl;
+	  return true;
+	}
+      if (key.kind == hist::histogram_key_kind::i64)
+	{
+	  *pos = static_cast<double> (key.i64);
+	  return true;
+	}
+      return false;
+    case hist::histogram_key_kind::u64:
+      if (key.kind == hist::histogram_key_kind::u64)
+	{
+	  *pos = static_cast<double> (key.u64);
+	  return true;
+	}
+      return false;
+    default:
+      return false;
+    }
+}
+
+/* the largest value the histogram saw and the values one row spans above its first bucket, on the
+ * key scale. The first bucket's lower bound is not stored, so the span is measured from its endpoint
+ * over the rows above it. */
+template <typename T>
+static bool
+histogram_upper_scale (const hist::HistogramReader &reader, double *max_pos, double *span_per_row)
+{
+  const int nb = static_cast<int> (reader.bucket_count ());
+  const int nmcv = static_cast<int> (reader.mcv_count ());
+  const double total_rows = static_cast<double> (reader.total_rows ());
+  double low, high, rows_above_low;
+
+  if (nb < 2 || total_rows <= 0.0)
+    {
+      return false;
+    }
+  low = static_cast<double> (reader.bucket_hi<T> (0));
+  high = static_cast<double> (reader.bucket_hi<T> (nb - 1));
+  rows_above_low = static_cast<double> (reader.bucket_cumulative (nb - 1));
+  rows_above_low -= static_cast<double> (reader.bucket_cumulative (0));
+  for (int i = 0; i < nmcv; i++)
+    {
+      const double v = static_cast<double> (reader.mcv_hi<T> (i));
+
+      if (v > high)
+	{
+	  high = v;
+	}
+      if (v > low)
+	{
+	  rows_above_low += reader.mcv_freq (i) * total_rows;
+	}
+    }
+  if (high <= low || rows_above_low < 1.0)
+    {
+      return false;
+    }
+  *max_pos = high;
+  *span_per_row = (high - low) / rows_above_low;
+  return true;
+}
+
+/*
+ * histogram_get_stale_upper_selectivity () - the part of a range above the histogram's largest value,
+ *   when rows were added there after the statistics were gathered
+ *   return           : true when sel was estimated; false leaves the caller's estimate as it is
+ *   lhs (in)         : column node
+ *   lo (in)          : lower bound of the range (NULL: none)
+ *   hi (in)          : upper bound of the range, unless hi_unbounded
+ *   hi_unbounded (in): the range has no upper bound (col > lo, col >= lo)
+ *   live_extent (in) : the rows the column's class holds now and the column's largest value now (from an
+ *                      index on it); asked only when the range reaches above the histogram. false: unknown
+ *   selectivity (out): the rows of that part as a fraction of the current rows
+ *
+ * A probe past the histogram's upper bound reads as one row (see histogram_get_comp_selectivity ()),
+ * and so does a range between two such bounds. On a column whose values only grow -- a creation time,
+ * a sequence number -- every row added after UPDATE STATISTICS lies up there: a "latest" range that
+ * holds a tenth of the table was priced at one row and won over a far more selective index
+ * (CBRD-28110). So when the range reaches above the histogram, ask how far the column's values reach
+ * now (the largest key of an index on it) and how many rows the class holds now. Values above the
+ * histogram's largest one are counted at the density the histogram measured, at most as many as the
+ * rows added, and the range is priced by its overlap with them. When nothing lies above the histogram
+ * -- no rows added, or added among the old values, as on a column of random values -- nothing changes.
+ */
+bool
+histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi, bool hi_unbounded,
+				       bool (*live_extent) (void *arg, double *current_rows, DB_VALUE *max_value),
+				       void *arg, double *selectivity)
+{
+  hist::HistogramReader reader;
+  DB_VALUE live_max;
+  double max_pos = 0.0, span_per_row = 0.0, lo_pos = 0.0, hi_pos = 0.0, live_max_pos = 0.0;
+  double total_rows, now_rows = 0.0, added_rows, rows_above, from, to;
+  bool has_lo, scaled, placed;
+
+  assert (selectivity != NULL);
+
+  if (!histogram_init_reader_from_lhs (lhs, reader))
+    {
+      return false;
+    }
+  switch (histogram_key_kind_for_type (reader.value_type ()))
+    {
+    case hist::histogram_key_kind::i64:
+      scaled = histogram_upper_scale<std::int64_t> (reader, &max_pos, &span_per_row);
+      break;
+    case hist::histogram_key_kind::dbl:
+      scaled = histogram_upper_scale<double> (reader, &max_pos, &span_per_row);
+      break;
+    case hist::histogram_key_kind::u64:
+      scaled = histogram_upper_scale<std::uint64_t> (reader, &max_pos, &span_per_row);
+      break;
+    default:
+      /* strings have no scale to count values on */
+      return false;
+    }
+  if (!scaled)
+    {
+      return false;
+    }
+
+  has_lo = histogram_key_position (reader, lo, &lo_pos);
+  if (lo != NULL && !has_lo)
+    {
+      return false;
+    }
+  if (!hi_unbounded)
+    {
+      if (!histogram_key_position (reader, hi, &hi_pos))
+	{
+	  return false;
+	}
+      if (hi_pos <= max_pos)
+	{
+	  /* the range ends inside the histogram: nothing to add, and no reason to ask the server */
+	  return false;
+	}
+    }
+
+  db_make_null (&live_max);
+  if (!live_extent (arg, &now_rows, &live_max))
+    {
+      db_value_clear (&live_max);
+      return false;
+    }
+  placed = histogram_key_position (reader, &live_max, &live_max_pos);
+  db_value_clear (&live_max);
+
+  total_rows = static_cast<double> (reader.total_rows ());
+  if (!placed || now_rows <= total_rows || live_max_pos <= max_pos)
+    {
+      return false;
+    }
+
+  /* the added rows hold values in the same proportion as the counted ones */
+  added_rows = (now_rows - total_rows) * (1.0 - reader.null_frequency ());
+  rows_above = (live_max_pos - max_pos) / span_per_row;
+  if (rows_above > added_rows)
+    {
+      rows_above = added_rows;
+    }
+  from = (has_lo && lo_pos > max_pos) ? lo_pos : max_pos;
+  to = (hi_unbounded || hi_pos > live_max_pos) ? live_max_pos : hi_pos;
+  if (to <= from || rows_above <= 0.0)
+    {
+      return false;
+    }
+
+  *selectivity = clamp01 (rows_above * (to - from) / (live_max_pos - max_pos) / now_rows);
+  return true;
+}
+
 /*
  * histogram_get_total_rows () - the row count the column's histogram was built from
  *   return               : true when the column has a usable histogram (total_rows is then set)

@@ -250,6 +250,9 @@ void histogram_get_group_size_selectivity (PT_NODE *attr, double min_rows, doubl
  * need the same one-row floor the single probes apply. Returns false when the column has no
  * usable histogram. */
 bool histogram_get_total_rows (PT_NODE *lhs, double *total_rows);
+bool histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi, bool hi_unbounded,
+    bool (*live_extent) (void *arg, double *current_rows, DB_VALUE *max_value), void *arg,
+    double *selectivity);
 /* histogram utility functions */
 int db_get_histogram (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
 int db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
