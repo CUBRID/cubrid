@@ -3082,7 +3082,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move prev orderby_for to orderby_for */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  statement->info.query.orderby_for = parser_append_node (prev_orderby_for, statement->info.query.orderby_for);
 	}
 
@@ -3107,7 +3107,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move orderby_for of subquery to where of mainquery */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  prev_orderby_for = pt_lambda_with_arg (parser, prev_orderby_for, ord_num, ins_num, false, 2, false);
 	  statement->info.query.q.select.where =
 	    parser_append_node (prev_orderby_for, statement->info.query.q.select.where);
