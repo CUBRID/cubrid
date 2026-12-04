@@ -1452,6 +1452,198 @@ TEST_F (OosIdentityStampTest, RecoveryCallbackWritesBackTheChunkImageStampInclud
   ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
 }
 
+// ===========================================================================
+// CBRD-27981: a read that overlaps a reclaim checks every continuation chunk like the head
+// ===========================================================================
+//
+// The reclaimer deletes a chain from the tail and the head last (ADR-0008), so a reader that holds
+// nothing that orders it against the reclaim can pass the head check and then follow a link into a
+// continuation slot that is already free, that another chain reused, or whose page was reclaimed.
+// The tests stop a real reclaim after its tail delete with the unit-test hook, which leaves exactly
+// the state such a reader meets, and read through the head reference that is still valid.
+
+namespace
+{
+  /* The chunk header stored at oid, read under a plain fix of a live page. */
+  OOS_RECORD_HEADER
+  peek_chunk_header (const OID &oid)
+  {
+    OOS_RECORD_HEADER header{};
+    VPID vpid = { oid.pageid, oid.volid };
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    EXPECT_NE (page_ptr, nullptr);
+    if (page_ptr == nullptr)
+      {
+	return header;
+      }
+    RECDES rec = RECDES_INITIALIZER;
+    EXPECT_EQ (spage_get_record (thread_p, page_ptr, oid.slotid, &rec, PEEK), S_SUCCESS);
+    if (rec.length >= OOS_RECORD_HEADER_SIZE)
+      {
+	std::memcpy (&header, rec.data, OOS_RECORD_HEADER_SIZE);
+      }
+    pgbuf_unfix_and_init (thread_p, page_ptr);
+    return header;
+  }
+}
+
+class OosReadDuringReclaimTest : public OosIdentityStampTest
+{
+  protected:
+    void TearDown () override
+    {
+      oos_test_fail_reclaim_after_chunk_deletes (-1);
+      OosIdentityStampTest::TearDown ();
+    }
+
+    /* Inserts a two-chunk value, then runs a reclaim of it that deletes the tail chunk and fails before
+     * the head. ref stays a valid reference to an intact head whose link names the freed tail slot. */
+    void insert_and_reclaim_tail_only (const std::string &payload, oos_chain_ref &ref, oos_chain_ref &tail)
+    {
+      ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+      const OOS_RECORD_HEADER head = peek_chunk_header (ref.head_oid);
+      ASSERT_EQ (head.chunk_index, 0);
+      ASSERT_FALSE (OID_ISNULL (&head.next_chunk_oid)) << "the scenario requires a two-chunk value";
+      tail.head_oid = head.next_chunk_oid;
+      tail.identity_stamp = head.next_chunk_stamp;
+      const OOS_RECORD_HEADER tail_header = peek_chunk_header (tail.head_oid);
+      ASSERT_TRUE (OID_ISNULL (&tail_header.next_chunk_oid)) << "the scenario requires a two-chunk value";
+
+      oos_test_fail_reclaim_after_chunk_deletes (1);
+      er_clear ();
+      ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref), ER_GENERIC_ERROR);
+      oos_test_fail_reclaim_after_chunk_deletes (-1);
+      er_clear ();
+
+      LOG_LSA stored = NULL_LSA;
+      ASSERT_EQ (oos_get_identity_stamp (thread_p, ref.head_oid, &stored), NO_ERROR) << "the head must survive";
+      ASSERT_TRUE (LSA_EQ (&stored, &ref.identity_stamp));
+      bool tail_exists = true;
+      ASSERT_EQ (oos_chunk_exists (thread_p, tail.head_oid, &tail_exists), NO_ERROR);
+      ASSERT_FALSE (tail_exists) << "the reclaim must have deleted the tail";
+    }
+
+    /* Both read APIs fail through ref with ER_HEAP_OOS_CORRUPTED_RECORD, and neither delivers a byte that
+     * does not belong to the value ref names: only fill and the bytes of its own head chunk. */
+    void expect_both_reads_fail_cleanly (const oos_chain_ref &ref, std::size_t length, char own_byte)
+    {
+      std::string out;
+      er_clear ();
+      EXPECT_EQ (read_scalar (ref, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (out.find_first_not_of (std::string ("?") + own_byte), std::string::npos)
+	  << "the scalar read delivered bytes of another value";
+      er_clear ();
+      EXPECT_EQ (read_grouped (ref, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (out.find_first_not_of (std::string ("?") + own_byte), std::string::npos)
+	  << "the grouped read delivered bytes of another value";
+      er_clear ();
+    }
+};
+
+TEST_F (OosReadDuringReclaimTest, ReadThatPassesTheHeadFailsAtTheDeletedContinuation)
+{
+  const std::string payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  /* The stored value carries the string's terminator. */
+  expect_both_reads_fail_cleanly (ref, payload.size () + 1, 'A');
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadDeliversNoBytesOfAChainThatReusedTheContinuationSlot)
+{
+  /* Equal lengths and equal shape: the follower's tail chunk carries the same chunk index and the same
+   * full length as the reclaimed tail, so only the link stamp tells the two occupants apart. Before
+   * CBRD-27981 the read returned the follower's tail bytes as the end of this value, without error. */
+  const std::string reclaimed_payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  const std::string follower_payload (reclaimed_payload.size (), 'B');
+  /* The stored value carries the string's terminator. */
+  const std::size_t length = reclaimed_payload.size () + 1;
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (reclaimed_payload, ref, tail);
+
+  oos_chain_ref follower;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, follower_payload, follower.head_oid, follower.identity_stamp), NO_ERROR);
+  const OOS_RECORD_HEADER follower_head = peek_chunk_header (follower.head_oid);
+  ASSERT_TRUE (OID_EQ (&follower_head.next_chunk_oid, &tail.head_oid))
+      << "the scenario requires the follower's tail chunk to reuse the reclaimed tail slot";
+  const OOS_RECORD_HEADER occupant = peek_chunk_header (tail.head_oid);
+  ASSERT_EQ (occupant.chunk_index, 1);
+  ASSERT_EQ (occupant.total_data_length, (int) length);
+  ASSERT_FALSE (LSA_EQ (&occupant.identity_stamp, &tail.identity_stamp));
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+
+  /* The follower reads back whole through its own reference. */
+  std::string out;
+  ASSERT_EQ (read_scalar (follower, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), follower_payload.c_str ());
+  ASSERT_EQ (read_grouped (follower, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), follower_payload.c_str ());
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadFailsCleanlyAtADeallocatedContinuationPage)
+{
+  /* The tail fills its own page, so its delete empties the page and the page can be reclaimed. Before
+   * CBRD-27981 the plain continuation fix asserted in a debug build and failed with ER_PB_BAD_PAGEID in
+   * a release build. */
+  const std::string payload (2 * (std::size_t) bridge_oos_get_max_chunk_size_within_page () - 50, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  const VPID tail_page = { tail.head_oid.pageid, tail.head_oid.volid };
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  std::vector<VPID> candidates = { tail_page };
+  ASSERT_EQ (oos_reclaim_empty_pages (thread_p, oos_vfid, candidates), NO_ERROR);
+  ASSERT_TRUE (page_is_deallocated (tail_page)) << "the scenario requires the tail page to be deallocated";
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadFailsCleanlyAtAContinuationPageReusedAsFileMetadata)
+{
+  /* The reclaimed tail page is reused by the same file as a page that is not a slotted page. Its type is
+   * checked under the latch before any slotted-page interpretation, so the metadata is never read as an
+   * OOS chunk. */
+  const std::string payload (2 * (std::size_t) bridge_oos_get_max_chunk_size_within_page () - 50, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  const VPID tail_page = { tail.head_oid.pageid, tail.head_oid.volid };
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  std::vector<VPID> candidates = { tail_page };
+  ASSERT_EQ (oos_reclaim_empty_pages (thread_p, oos_vfid, candidates), NO_ERROR);
+  ASSERT_TRUE (page_is_deallocated (tail_page));
+  reuse_reclaimed_page_as_metadata (tail_page);
+  ASSERT_TRUE (metadata_page_is_intact (tail_page));
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+  EXPECT_TRUE (metadata_page_is_intact (tail_page));
+
+  release_metadata_page (tail_page);
+}
+
+TEST_F (OosReadDuringReclaimTest, IntactMultiChunkChainReadsBackThroughEveryLink)
+{
+  /* Every link of an intact chain carries the stamp of the chunk it names, so the continuation checks
+   * never reject a live value. */
+  const std::string payload =
+	  test_oos_utils::make_repeated_pattern_string (3 * bridge_oos_get_max_chunk_size_within_page () + 100);
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+
+  std::string out;
+  ASSERT_EQ (read_scalar (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+  ASSERT_EQ (read_grouped (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+}
+
 int
 main (int argc, char **argv)
 {

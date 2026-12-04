@@ -37,7 +37,9 @@ struct oos_record_header
   LOG_LSA next_chunk_stamp;	/* identity stamp the next chunk carries, or NULL_LSA if this is the last.
 				 * Chains are written tail first, so it is known when this link is written.
 				 * The reclaimer follows a link only when the slot it names still carries
-				 * this stamp, so a rerun never walks into a reused slot (ADR-0008). */
+				 * this stamp, so a rerun never walks into a reused slot (ADR-0008), and a
+				 * read checks it the same way, so a read that overlaps a reclaim never
+				 * returns bytes of a reused slot (CBRD-27981). */
   LOG_LSA identity_stamp;	/* Identity stamp of this chunk (CBRD-26950): the page LSA observed under
 				 * the write latch immediately before this chunk's insert was logged. The
 				 * head chunk's value is also stored in the owning heap record's OOS inline
@@ -233,10 +235,14 @@ extern int oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbas
  * with ER_HEAP_OOS_CORRUPTED_RECORD and never delivers another chain's bytes into dest: a
  * deallocated head page, a head page that is no longer an OOS page, a missing head slot, a head
  * chunk whose identity stamp differs from ref.identity_stamp, and a stamp-matching target that is
- * not a chain head are all rejected before any payload is copied. Identity is compared before any
- * other property of the current occupant is interpreted. Operational failures (I/O, interrupt)
- * keep their own error. The head page is fixed with the deallocation-tolerant fix, which adds a
- * sector-reservation check (two fixes of cached volume pages) per head page (CBRD-26950). */
+ * not a chain head are all rejected before any payload is copied. Every continuation chunk is
+ * checked the same way against the link of the chunk before it (next-chunk OID and next-chunk
+ * stamp), so a read that passed the head check while the reclaimer was deleting the chain from its
+ * tail fails at the first deleted, reused or deallocated continuation instead of returning bytes of
+ * another chain (CBRD-27981). Identity is compared before any other property of the current
+ * occupant is interpreted. Operational failures (I/O, interrupt) keep their own error. Every chunk
+ * page is fixed with the deallocation-tolerant fix, which adds a sector-reservation check (two
+ * fixes of cached volume pages) per chunk page (CBRD-26950). */
 extern int oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest);
 extern int oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests);
 /* The OOS reclaimer (ADR-0008): deletes the OOS value chain ref names with redo-only records, so a
