@@ -28,11 +28,21 @@
 #include "schema_system_metadata_query_spec.hpp"
 #include "sp_catalog.hpp"
 #include "trigger_manager.h"
+#include "system_parameter.h"
 
 std::string
 sm_define_view_class_spec (void)
 {
-  char stmt [2048];
+  char stmt [4096];
+  char replication_column_spec[160] = "";
+
+  if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      int n = snprintf (replication_column_spec, sizeof (replication_column_spec),
+			"CASE WHEN ([c].[flags] & %d) <> 0 THEN 'NO' ELSE 'YES' END AS [is_replication_class], ",
+			SM_CLASSFLAG_DATA_REPLICATION_OFF);
+      assert (n > 0 && n < (int) sizeof (replication_column_spec));
+    }
 
   // *INDENT-OFF*
   int n = snprintf (stmt, sizeof(stmt),
@@ -41,6 +51,7 @@ sm_define_view_class_spec (void)
 	  "[c].[owner].[name] AS [owner_name], "
 	  "CASE [c].[class_type] WHEN 0 THEN 'CLASS' WHEN 1 THEN 'VCLASS' ELSE 'UNKNOWN' END AS [class_type], "
 	  "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END AS [is_system_class], "
+          "%s"
 	  "CASE [c].[tde_algorithm] WHEN 0 THEN 'NONE' WHEN 1 THEN 'AES' WHEN 2 THEN 'ARIA' END AS [tde_algorithm], "
 	  "CASE [c].[statistics_strategy] "
             "WHEN 0 THEN 'SAMPLING' "
@@ -67,6 +78,7 @@ sm_define_view_class_spec (void)
 	"WHERE "
 	  "[c].[collation_id] = [coll].[coll_id] "
 	  "AND " AUTH_CHECK_PRIVILEGE ("[c].[owner].[name]", "[c].[class_of]", "SELECT"),
+        replication_column_spec,
 	CT_PARTITION_NAME,
         SM_CLASSFLAG_REUSE_OID,
 	CT_CLASS_NAME,
