@@ -59,6 +59,7 @@ class print_output;
 #define Au_dba_user                     au_ctx ()->dba_user
 #define Au_public_user                  au_ctx ()->public_user
 #define Au_information_schema_user      au_ctx ()->information_schema_user
+#define Au_cub_select_catalog_user      au_ctx ()->cub_select_catalog_user
 #define Au_disable                      au_ctx ()->disable_auth_check
 
 #define Au_root_class                   au_ctx ()->root_class
@@ -107,6 +108,7 @@ class print_output;
 // FIXME: To migrate legacy
 // AU_DISABLE_PASSWORDS () is called in serveral places without calling au_init ()
 #define AU_DISABLE_PASSWORDS()          au_ctx ()->disable_passwords ()
+#define AU_ENABLE_PASSWORDS()           au_ctx ()->enable_passwords ()
 
 /* Au_disable: true skips authorization checks, false performs them.
    Pair every AU_SAVE_AND_* with AU_RESTORE on each exit path or the state leaks. */
@@ -147,6 +149,21 @@ extern int au_prove_password (const char *user_name, const char *des, const char
 
 extern int au_grant (DB_OBJECT_TYPE obj_type, MOP user, MOP class_mop, DB_AUTH type, bool grant_option);
 extern int au_revoke (DB_OBJECT_TYPE obj_type, MOP user, MOP class_mop, DB_AUTH type, MOP drop_user);
+
+/* a system object: a privilege on it covers every object of its type, and the DBA owns it */
+typedef struct au_system_object AU_SYSTEM_OBJECT;
+struct au_system_object
+{
+  DB_OBJECT_TYPE type;
+  const char *name;		/* the keywords that name it in SQL */
+  DB_AUTH privileges;		/* the privileges that can be granted on it */
+};
+
+extern const AU_SYSTEM_OBJECT AU_SYSTEM_OBJECTS[];
+extern const int AU_SYSTEM_OBJECTS_COUNT;
+
+extern const AU_SYSTEM_OBJECT *au_find_system_object (DB_OBJECT_TYPE obj_type);
+extern int au_make_system_object_when_clauses (char *buf, int buf_size);
 
 #if defined (SA_MODE)
 extern int au_force_write_new_auth (void);
@@ -198,6 +215,7 @@ extern int au_check_class_authorization (MOP op, DB_AUTH auth);	// legacy name -
 extern int au_check_serial_authorization (MOP serial_object);
 extern int au_check_server_authorization (MOP server_object);
 extern int au_check_procedure_authorization (MOP procedure_object);
+extern int au_check_system_object_authorization (DB_OBJECT_TYPE obj_type, DB_AUTH type);
 extern bool au_is_server_authorized_user (DB_VALUE * owner_val);
 //
 
