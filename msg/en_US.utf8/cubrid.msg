@@ -1563,8 +1563,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
+1428 Database %1$s was not copied: its stand-alone vacuum stopped before it processed the whole log, and the copy, which starts with a new log, would lose the work left in it. Check the vacuum error in the error log and run copydb again.
 
-1428 Last Error
+1429 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

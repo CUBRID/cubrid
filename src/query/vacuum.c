@@ -8255,6 +8255,20 @@ vacuum_is_empty (void)
   return false;
 }
 
+#if defined (SA_MODE)
+/*
+ * vacuum_sa_is_complete () - Did the stand-alone vacuum of this process run to the end?
+ *
+ * return : true when xvacuum processed every log block, the last partial one included, so no MVCC garbage and no
+ *	    reclaim that vacuum owes is left; false when vacuum is disabled, was skipped, failed or was interrupted.
+ */
+bool
+vacuum_sa_is_complete (void)
+{
+  return vacuum_Data.is_vacuum_complete;
+}
+#endif /* SA_MODE */
+
 /*
  *  vacuum_sa_reflect_last_blockid () - Update vacuum last blockid on SA_MODE
  *
@@ -8490,9 +8504,10 @@ vacuum_is_oos_deferral (int error_code)
 }
 
 //
-// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. since complete vacuum is run on copied database
-//                                     there should be no actual data; however, last_blockid remains set in first
-//                                     data entry
+// vacuum_reset_data_after_copydb () - reset vacuum data after copydb. the source database was completely vacuumed
+//                                     before the copy (xboot_copy refuses to copy otherwise, unless vacuum is
+//                                     disabled), so there should be no actual data; however, last_blockid remains
+//                                     set in first data entry
 //
 int
 vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p)
