@@ -56,6 +56,8 @@ static PT_NODE *qo_rewrite_subquery_as_derived (PARSER_CONTEXT * parser, PT_NODE
 static bool qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node,
 				       QO_UNNEST_INFO * info);
 static PT_NODE *qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_INFO * info, int *idx);
+static PT_NODE *qo_make_not_exists_copy (PARSER_CONTEXT * parser, PT_NODE * subq, bool item_is_null);
+static PT_NODE *qo_make_not_in_null_guards (PARSER_CONTEXT * parser, PT_NODE * cnf_node, const QO_UNNEST_INFO * info);
 
 
 /*
@@ -363,6 +365,8 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
   info->is_anti = false;
   info->is_in_form = false;
   info->is_derived = false;
+  info->lhs_nullable = false;
+  info->item_nullable = false;
 
   /* a plain conjunct only: an OR-ed alternative can hold with the subquery false, which no join expresses */
   if (cnf_node->or_next != NULL || cnf_node->node_type != PT_EXPR)
@@ -447,14 +451,25 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	  return false;
 	}
 
-      /* ANTI JOIN keeps a row whose key is NULL where NOT IN drops it.  The item side reads the
-       * subquery's own WHERE: the synthesized equality joins 'on_cond' below and would answer for itself. */
-      if (info->is_anti
-	  && !(qo_operand_is_non_null (parser, lhs, node->info.query.q.select.from,
-				       node->info.query.q.select.where)
-	       && qo_operand_is_non_null (parser, item, inner_spec, subq->info.query.q.select.where)))
+      /* ANTI JOIN keeps a row whose key is NULL where NOT IN drops it, and NOT IN drops every row once the
+       * subquery returns a NULL; the caller adds a WHERE guard for each side that may be NULL
+       * (qo_make_not_in_null_guards ()).  The item side reads the subquery's own WHERE: the synthesized
+       * equality joins 'on_cond' below and would answer for itself. */
+      if (info->is_anti)
 	{
-	  return false;
+	  info->lhs_nullable = !qo_operand_is_non_null (parser, lhs, node->info.query.q.select.from,
+							node->info.query.q.select.where);
+	  info->item_nullable = !qo_operand_is_non_null (parser, item, inner_spec, subq->info.query.q.select.where);
+
+	  /* a guard evaluates a copy of the subquery once per query and the lhs once more: a correlated subquery would
+	   * answer per outer row, and a random value, serial or nondeterministic stored function could differ from the
+	   * one the join compares */
+	  if ((info->lhs_nullable || info->item_nullable)
+	      && (subq->info.query.correlation_level != 0 || !pt_is_result_reuse_safe (parser, subq)
+		  || !pt_is_result_reuse_safe (parser, lhs)))
+	    {
+	      return false;
+	    }
 	}
 
       new_expr = parser_new_node (parser, PT_EXPR);
@@ -719,6 +734,117 @@ qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_
   return spec;
 }
 
+/*
+ * qo_make_not_exists_copy () - NOT EXISTS over a copy of an uncorrelated NOT IN subquery
+ *   return: the new PT_NOT node; NULL on allocation failure
+ *   parser(in):
+ *   subq(in): the subquery, left untouched
+ *   item_is_null(in): restrict the copy to the rows whose select-list item is NULL
+ */
+static PT_NODE *
+qo_make_not_exists_copy (PARSER_CONTEXT * parser, PT_NODE * subq, bool item_is_null)
+{
+  PT_NODE *copy, *item, *is_null, *exists, *not_exists;
+
+  copy = parser_copy_tree (parser, subq);
+  if (copy == NULL)
+    {
+      return NULL;
+    }
+
+  /* the copy runs as a subquery of its own; it must not share spec ids with the inner spec moving up */
+  copy = mq_reset_ids_in_statement (parser, copy);
+
+  /* EXISTS asks for one row: drop the DISTINCT pt_coerce_range_expr_arguments () put on the IN subquery */
+  copy->info.query.all_distinct = PT_ALL;
+
+  if (item_is_null)
+    {
+      item = parser_copy_tree (parser, copy->info.query.q.select.list);
+      is_null = parser_make_expression (parser, PT_IS_NULL, item, NULL, NULL);
+      if (item == NULL || is_null == NULL)
+	{
+	  parser_free_tree (parser, item);
+	  parser_free_tree (parser, copy);
+	  return NULL;
+	}
+      copy->info.query.q.select.where = parser_append_node (is_null, copy->info.query.q.select.where);
+    }
+
+  exists = parser_make_expression (parser, PT_EXISTS, copy, NULL, NULL);
+  if (exists == NULL)
+    {
+      parser_free_tree (parser, copy);
+      return NULL;
+    }
+  not_exists = parser_make_expression (parser, PT_NOT, exists, NULL, NULL);
+  if (not_exists == NULL)
+    {
+      parser_free_tree (parser, exists);
+      return NULL;
+    }
+
+  return not_exists;
+}
+
+/*
+ * qo_make_not_in_null_guards () - the WHERE conjuncts that make an ANTI JOIN answer as a NOT IN whose operands may
+ *      be NULL
+ *   return: the conjunct list, NULL when no side may be NULL or on allocation failure (PT_INTERNAL_ERROR () set)
+ *   parser(in):
+ *   cnf_node(in): the NOT IN / <> ALL conjunct, still whole
+ *   info(in): the classification of qo_conjunct_is_unnestable ()
+ *
+ * Note: NOT IN is true for every row when the subquery returns no row, for no row when it returns a NULL, and
+ *   otherwise for a row whose lhs is not NULL and matches nothing.  The ANTI JOIN gives the first case and the
+ *   unmatched rows, so the guards only drop rows:
+ *     the item may be NULL:  NOT EXISTS (subquery WHERE item IS NULL)
+ *     the lhs may be NULL:   lhs IS NOT NULL OR NOT EXISTS (subquery)
+ *   Both subqueries are uncorrelated copies and run once per query.
+ */
+static PT_NODE *
+qo_make_not_in_null_guards (PARSER_CONTEXT * parser, PT_NODE * cnf_node, const QO_UNNEST_INFO * info)
+{
+  PT_NODE *subq = cnf_node->info.expr.arg2;
+  PT_NODE *guards = NULL, *item_guard, *lhs, *lhs_guard, *not_exists;
+
+  if (info->item_nullable)
+    {
+      item_guard = qo_make_not_exists_copy (parser, subq, true);
+      if (item_guard == NULL)
+	{
+	  goto error;
+	}
+      guards = parser_append_node (item_guard, guards);
+    }
+
+  if (info->lhs_nullable)
+    {
+      lhs = parser_copy_tree (parser, cnf_node->info.expr.arg1);
+      lhs_guard = parser_make_expression (parser, PT_IS_NOT_NULL, lhs, NULL, NULL);
+      if (lhs == NULL || lhs_guard == NULL)
+	{
+	  parser_free_tree (parser, lhs);
+	  goto error;
+	}
+      guards = parser_append_node (lhs_guard, guards);
+
+      not_exists = qo_make_not_exists_copy (parser, subq, false);
+      if (not_exists == NULL)
+	{
+	  goto error;
+	}
+      lhs_guard->or_next = not_exists;
+    }
+
+  return guards;
+
+error:
+  parser_free_tree (parser, guards);
+  PT_INTERNAL_ERROR (parser, "allocate new node");
+  return NULL;
+}
+
 
 /*
  * qo_rewrite_exists_semi_anti () - unnest [NOT] EXISTS / [NOT] IN conjuncts in a SELECT's WHERE into
@@ -731,6 +857,7 @@ void
 qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_NODE *prev, *cnf_node, *next, *subq, *inner_spec, *spec, *after, *on_conds, *expr;
+  PT_NODE *null_guards = NULL;
   QO_UNNEST_INFO info;
   short loc;
   int idx = 0;
@@ -752,6 +879,17 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  prev = cnf_node;
 	  continue;
+	}
+
+      /* copied from the subquery before the reshaping below takes it apart */
+      if (info.lhs_nullable || info.item_nullable)
+	{
+	  expr = qo_make_not_in_null_guards (parser, cnf_node, &info);
+	  if (expr == NULL)
+	    {
+	      break;		/* PT_INTERNAL_ERROR () is set */
+	    }
+	  null_guards = parser_append_node (expr, null_guards);
 	}
 
       /* from here on only an allocation can fail: the tree is reshaped in place */
@@ -871,6 +1009,7 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
     }
 
   node->info.query.q.select.where = parser_append_node (on_conds, node->info.query.q.select.where);
+  node->info.query.q.select.where = parser_append_node (null_guards, node->info.query.q.select.where);
 
   for (spec = node->info.query.q.select.from; spec != NULL; spec = spec->next)
     {
