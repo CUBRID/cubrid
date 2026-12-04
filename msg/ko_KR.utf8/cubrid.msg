@@ -1563,7 +1563,7 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1427 힙 파일 %1$d|%2$d(헤더 페이지 %3$d)의 bestspace 맵: 페이지 %5$d장 중 %4$d장 낮게 기록, %6$d장 누락, %7$d장 미검증%8$s.
 
-1428 CDC: %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서 읽을 수 없습니다.
+1428 CDC 또는 flashback 이 %4$lld|%5$d 에 기록된 변경의 out-of-row 값(head OOS OID %1$d|%2$d|%3$d)을 로그에서도 OOS 파일에서도 읽을 수 없습니다.
 
 1429 마지막 에러
 

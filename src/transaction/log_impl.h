@@ -831,8 +831,8 @@ typedef enum cdc_producer_request
 typedef struct cdc_loginfo_entry
 {
   LOG_LSA next_lsa;
-  /* Oldest log a resume from next_lsa reads: next_lsa, or the RVOOS_INSERT of an OOS value whose DML is logged
-   * after next_lsa (cdc reads that value from the log, LOG_SUPPLEMENT_OOS_REF). */
+  /* Oldest log a resume from next_lsa reads: next_lsa, or the first pending log (dml_pending_lsa) of a transaction
+   * whose next DML is logged after next_lsa. */
   LOG_LSA keep_lsa;
   int length;
   char *log_info;
@@ -871,14 +871,14 @@ typedef struct cdc_producer
 /* *INDENT-OFF* */
   std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
   std::unordered_map<TRANID, int > tran_ignore;
-  /* First RVOOS_INSERT of each transaction that no DML supplemental record has followed yet: the oldest log
-   * the next DML of the transaction may point cdc at. */
-  std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
+  /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
+   * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
+  std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
   /* *INDENT-ON* */
-  /* When the producer restarts at oos_rebuild_to_lsa, it re-reads the log from oos_rebuild_from_lsa to fill
-   * oos_insert_lsa again. NULL when what was pending there is not known. */
-  LOG_LSA oos_rebuild_from_lsa;
-  LOG_LSA oos_rebuild_to_lsa;
+  /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
+   * dml_pending_lsa again. NULL when what was pending there is not known. */
+  LOG_LSA pending_rebuild_from_lsa;
+  LOG_LSA pending_rebuild_to_lsa;
 } CDC_PRODUCER;
 
 typedef struct cdc_consumer

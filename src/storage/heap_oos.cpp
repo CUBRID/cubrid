@@ -1280,7 +1280,7 @@ heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner
  *   one page each, so that a large value is not built into a single log record.
  */
 static int
-heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const oos_chain_ref &ref)
+heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, TDE_ALGORITHM tde_algo)
 {
   const int header_size = (int) (sizeof (OID) + sizeof (LOG_LSA) + sizeof (INT64) + sizeof (INT64));
   const int length = oos_get_length (thread_p, ref.head_oid);
@@ -1327,7 +1327,7 @@ heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const oos_chain_ref &
       ptr += sizeof (INT64);
       memcpy (ptr, value.data () + offset, piece_length);
 
-      log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_OOS_COPY, header_size + piece_length, piece.data ());
+      log_append_supplemental_oos_copy (thread_p, header_size + piece_length, piece.data (), tde_algo);
       offset += piece_length;
     }
 
@@ -1347,8 +1347,8 @@ heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const oos_chain_ref &
  *                             remembered
  */
 int
-heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *owner_oid, const RECDES *new_recdes,
-				     bool replaces_old_version)
+heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oid, const OID *owner_oid,
+				     const RECDES *new_recdes, bool replaces_old_version)
 {
   const int ref_entry_size = (int) (sizeof (OID) + sizeof (LOG_LSA) + sizeof (LOG_LSA));
   OOS_REF_VECTOR new_refs;
@@ -1435,9 +1435,17 @@ heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *owner_oi
       log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_OOS_REF, (int) ref_payload.size (), ref_payload.data ());
     }
 
+  /* a copy holds the value itself, so it is logged encrypted like the OOS file and the RVOOS_INSERT it comes from */
+  TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+  if (!copies.empty () && heap_get_class_tde_algorithm (thread_p, class_oid, &tde_algo) != NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
   for (const oos_chain_ref &copy : copies)
     {
-      error_code = heap_oos_append_supplemental_copy (thread_p, copy);
+      error_code = heap_oos_append_supplemental_copy (thread_p, copy, tde_algo);
       if (error_code != NO_ERROR)
 	{
 	  return error_code;

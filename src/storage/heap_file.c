@@ -29537,7 +29537,8 @@ heap_delete_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 	}
     }
 
-  if (context->do_supplemental_log)
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
     {
       int capture_error = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
       if (capture_error != NO_ERROR)
@@ -30736,7 +30737,8 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
    * SA_MODE, for an MVCC-disabled class, or for an in-place update) reclaims them when its unit commits; an MVCC
    * update keeps them for concurrent readers of the old version and hands them to vacuum after its commit (A',
    * ADR-0008). Either intent is a postpone, so a rollback of the update keeps them. */
-  if (context->do_supplemental_log)
+  /* a REC_ASSIGN_ADDRESS slot holds no record yet, only whatever bytes the page had there */
+  if (context->do_supplemental_log && context->home_recdes.type == REC_HOME)
     {
       error_code = heap_oos_capture_supplemental_old_refs (thread_p, &context->oid, &context->home_recdes);
       if (error_code != NO_ERROR)
@@ -31214,7 +31216,9 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
   if (context->do_supplemental_log && !LSA_ISNULL (&context->supp_redo_lsa)
       && context->recdes_p->type != REC_ASSIGN_ADDRESS)
     {
-      rc = heap_oos_append_supplemental_values (thread_p, &context->res_oid, context->recdes_p, false);
+      rc =
+	heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->res_oid, context->recdes_p,
+					     false);
       if (rc != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -31429,7 +31433,7 @@ heap_delete_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 
   if (context->do_supplemental_log == true)
     {
-      rc = heap_oos_append_supplemental_values (thread_p, &context->oid, NULL, true);
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, NULL, true);
       if (rc != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -31726,7 +31730,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 
   if (context->do_supplemental_log == true)
     {
-      rc = heap_oos_append_supplemental_values (thread_p, &context->oid, context->recdes_p, true);
+      rc = heap_oos_append_supplemental_values (thread_p, &context->class_oid, &context->oid, context->recdes_p, true);
       if (rc != NO_ERROR)
 	{
 	  ASSERT_ERROR ();

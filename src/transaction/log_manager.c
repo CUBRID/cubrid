@@ -368,7 +368,7 @@ static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, voi
 static void log_build_full_path (const char *input_path, char *full_path);
 /*for CDC */
 static int cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry);
-static int cdc_rebuild_pending_oos_inserts (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
+static int cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
 static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES * recdes,
 				    LOG_LSA lsa, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
@@ -5311,6 +5311,21 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
   free_and_init (data);
 
   return NO_ERROR;
+}
+
+/*
+ * log_append_supplemental_oos_copy - append a piece of an OOS value as a LOG_SUPPLEMENT_OOS_COPY record
+ *
+ * return: nothing
+ *
+ *   length (in) : length of data
+ *   data (in) : the piece, with its header
+ *   tde_algo (in) : TDE algorithm of the table the value belongs to
+ */
+void
+log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data, TDE_ALGORITHM tde_algo)
+{
+  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_OOS_COPY, length, data, tde_algo);
 }
 
 int
@@ -11364,11 +11379,12 @@ log_build_full_path (const char *input_path, char *full_path)
 }
 
 /*
- * cdc_is_dml_supplement - Whether a supplemental record is the one of a DML, which follows the OOS values the DML
- *                         inserted (LOG_SUPPLEMENT_OOS_REF points at them)
+ * cdc_ends_pending_logs - Whether a supplemental record closes a DML or DDL. Everything cdc reads for a DML - its heap
+ *                         record, the OOS values it logged and the supplemental records of their values - lies after
+ *                         the previous such record of the same transaction.
  */
 static bool
-cdc_is_dml_supplement (SUPPLEMENT_REC_TYPE rec_type)
+cdc_ends_pending_logs (SUPPLEMENT_REC_TYPE rec_type)
 {
   switch (rec_type)
     {
@@ -11378,6 +11394,7 @@ cdc_is_dml_supplement (SUPPLEMENT_REC_TYPE rec_type)
     case LOG_SUPPLEMENT_TRIGGER_UPDATE:
     case LOG_SUPPLEMENT_DELETE:
     case LOG_SUPPLEMENT_TRIGGER_DELETE:
+    case LOG_SUPPLEMENT_DDL:
       return true;
     default:
       return false;
@@ -11436,6 +11453,24 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
   LSA_COPY (&next_log_rec_lsa, &log_rec_header->forw_lsa);
 
+  /* The first log of a transaction since its last DML or DDL supplemental record is the oldest one its next DML may
+   * be read from (cdc_ends_pending_logs). A resume after this record has to keep it. */
+  if (trid > LOG_SYSTEM_TRANID)
+    {
+      /* *INDENT-OFF* */
+      try
+        {
+          cdc_Gl.producer.dml_pending_lsa.emplace (trid, cur_log_rec_lsa);
+        }
+      catch (const std::bad_alloc &)
+        {
+          er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+          error = ER_OUT_OF_VIRTUAL_MEMORY;
+          goto error;
+        }
+      /* *INDENT-ON* */
+    }
+
   LOG_READ_ADD_ALIGN (thread_p, sizeof (*log_rec_header), process_lsa, log_page_p);
 
   switch (log_type)
@@ -11448,7 +11483,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
 
-      cdc_Gl.producer.oos_insert_lsa.erase (trid);
+      cdc_Gl.producer.dml_pending_lsa.erase (trid);
 
       if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	{
@@ -11503,24 +11538,6 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       break;
 
-    case LOG_UNDOREDO_DATA:
-      {
-	LOG_REC_UNDOREDO *undoredo;
-
-	LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*undoredo), process_lsa, log_page_p);
-
-	CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
-
-	undoredo = (LOG_REC_UNDOREDO *) (log_page_p->area + process_lsa->offset);
-	if (undoredo->data.rcvindex == RVOOS_INSERT)
-	  {
-	    /* A value of several chunks logs its tail first; the first one is the oldest log it needs. */
-	    cdc_Gl.producer.oos_insert_lsa.emplace (trid, cur_log_rec_lsa);
-	  }
-
-	break;
-      }
-
     case LOG_SUPPLEMENTAL_INFO:
       {
 	/*supplemental log info types : time, tran_user, undo image */
@@ -11540,9 +11557,9 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
 
 	supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa->offset);
-	if (cdc_is_dml_supplement (supplement->rec_type))
+	if (cdc_ends_pending_logs (supplement->rec_type))
 	  {
-	    cdc_Gl.producer.oos_insert_lsa.erase (trid);
+	    cdc_Gl.producer.dml_pending_lsa.erase (trid);
 	  }
 
 	if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
@@ -11552,6 +11569,12 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	supplement_length = supplement->length;
 	rec_type = supplement->rec_type;
+
+	if (rec_type == LOG_SUPPLEMENT_OOS_REF || rec_type == LOG_SUPPLEMENT_OOS_COPY)
+	  {
+	    /* read with the DML they belong to (cdc_collect_supplemental_oos_values) */
+	    goto end;
+	  }
 
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (*supplement), process_lsa, log_page_p);
 
@@ -11913,10 +11936,10 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       if (cdc_Gl.producer.is_reset_process_lsa)
 	{
 	  LSA_SET_NULL (&process_lsa);
-	  cdc_Gl.producer.oos_insert_lsa.clear ();
-	  if (LSA_EQ (&cdc_Gl.producer.oos_rebuild_to_lsa, &cdc_Gl.producer.next_extraction_lsa))
+	  cdc_Gl.producer.dml_pending_lsa.clear ();
+	  if (LSA_EQ (&cdc_Gl.producer.pending_rebuild_to_lsa, &cdc_Gl.producer.next_extraction_lsa))
 	    {
-	      rebuild_from_lsa = cdc_Gl.producer.oos_rebuild_from_lsa;
+	      rebuild_from_lsa = cdc_Gl.producer.pending_rebuild_from_lsa;
 	    }
 	  cdc_Gl.producer.is_reset_process_lsa = false;
 	}
@@ -11937,10 +11960,10 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
       if (!LSA_ISNULL (&rebuild_from_lsa))
 	{
-	  error = cdc_rebuild_pending_oos_inserts (thread_p, &rebuild_from_lsa, &process_lsa);
+	  error = cdc_rebuild_pending_dml_logs (thread_p, &rebuild_from_lsa, &process_lsa);
 	  if (error != NO_ERROR)
 	    {
-	      cdc_log ("cdc_loginfo_producer_execute : could not re-read the OOS values pending at (%lld | %d) "
+	      cdc_log ("cdc_loginfo_producer_execute : could not re-read the logs pending at (%lld | %d) "
 		       "from (%lld | %d), error %d", LSA_AS_ARGS (&process_lsa), LSA_AS_ARGS (&rebuild_from_lsa),
 		       error);
 	    }
@@ -11955,6 +11978,11 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
 	  if (!CDC_IS_IGNORE_LOGINFO_ERROR (error))
 	    {
+	      if (error == ER_CDC_OOS_VALUE_NOT_IN_LOG || error == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  /* neither changes from one try to the next: do not spin on the same record */
+		  thread_sleep (1000);
+		}
 	      continue;
 	    }
 	}
@@ -11984,7 +12012,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  LSA_COPY (&tmp->next_lsa, &process_lsa);
 	  LSA_COPY (&tmp->keep_lsa, &process_lsa);
           /* *INDENT-OFF* */
-	  for (const auto &pending : cdc_Gl.producer.oos_insert_lsa)
+	  for (const auto &pending : cdc_Gl.producer.dml_pending_lsa)
 	    {
 	      if (LSA_LT (&pending.second, &tmp->keep_lsa))
 		{
@@ -13775,17 +13803,17 @@ class cdc_log_cursor
 };
 
 /*
- * cdc_rebuild_pending_oos_inserts - Fill cdc_Gl.producer.oos_insert_lsa for a producer that restarts at to_lsa
+ * cdc_rebuild_pending_dml_logs - Fill cdc_Gl.producer.dml_pending_lsa for a producer that restarts at to_lsa
  *
  * return: error code
  *
- *   from_lsa(in): the keep_lsa of to_lsa: no OOS value pending at to_lsa was logged before it
+ *   from_lsa(in): the keep_lsa of to_lsa: no transaction had a log pending at to_lsa that is older than it
  *   to_lsa(in): where the producer restarts
  *
- * NOTE: Replays over [from_lsa, to_lsa) what cdc_log_extract () does to oos_insert_lsa, without producing anything.
+ * NOTE: Replays over [from_lsa, to_lsa) what cdc_log_extract () does to dml_pending_lsa, without producing anything.
  */
 static int
-cdc_rebuild_pending_oos_inserts (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa)
+cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa)
 {
   cdc_log_cursor cursor (thread_p);
   LOG_RECORD_HEADER header;
@@ -13800,51 +13828,43 @@ cdc_rebuild_pending_oos_inserts (THREAD_ENTRY * thread_p, const LOG_LSA * from_l
 	  return error_code;
 	}
 
-      switch (header.type)
+      if (header.trid > LOG_SYSTEM_TRANID)
 	{
-	case LOG_UNDOREDO_DATA:
-	  {
-	    LOG_REC_UNDOREDO undoredo;
+	  try
+	    {
+	      cdc_Gl.producer.dml_pending_lsa.emplace (header.trid, lsa);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	}
 
-	    error_code = cursor.read_struct (undoredo);
-	    if (error_code != NO_ERROR)
-	      {
-		return error_code;
-	      }
-	    if (undoredo.data.rcvindex == RVOOS_INSERT)
-	      {
-		cdc_Gl.producer.oos_insert_lsa.emplace (header.trid, lsa);
-	      }
-	    break;
-	  }
-	case LOG_SUPPLEMENTAL_INFO:
-	  {
-	    LOG_REC_SUPPLEMENT supplement;
+      if (header.type == LOG_SUPPLEMENTAL_INFO)
+	{
+	  LOG_REC_SUPPLEMENT supplement;
 
-	    error_code = cursor.read_struct (supplement);
-	    if (error_code != NO_ERROR)
-	      {
-		return error_code;
-	      }
-	    if (cdc_is_dml_supplement (supplement.rec_type))
-	      {
-		cdc_Gl.producer.oos_insert_lsa.erase (header.trid);
-	      }
-	    break;
-	  }
-	case LOG_COMMIT:
-	case LOG_ABORT:
-	  cdc_Gl.producer.oos_insert_lsa.erase (header.trid);
-	  break;
-	default:
-	  break;
+	  error_code = cursor.read_struct (supplement);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  if (cdc_ends_pending_logs (supplement.rec_type))
+	    {
+	      cdc_Gl.producer.dml_pending_lsa.erase (header.trid);
+	    }
+	}
+      else if (header.type == LOG_COMMIT || header.type == LOG_ABORT)
+	{
+	  cdc_Gl.producer.dml_pending_lsa.erase (header.trid);
 	}
 
       lsa = header.forw_lsa;
     }
 
-  cdc_log ("cdc_rebuild_pending_oos_inserts : %d transactions have OOS values pending at (%lld | %d) from (%lld | %d)",
-	   (int) cdc_Gl.producer.oos_insert_lsa.size (), LSA_AS_ARGS (to_lsa), LSA_AS_ARGS (from_lsa));
+  cdc_log ("cdc_rebuild_pending_dml_logs : %d transactions have logs pending at (%lld | %d) from (%lld | %d)",
+	   (int) cdc_Gl.producer.dml_pending_lsa.size (), LSA_AS_ARGS (to_lsa), LSA_AS_ARGS (from_lsa));
 
   return NO_ERROR;
 }
@@ -14164,6 +14184,7 @@ cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::ve
 		       bool & values_collected, RECDES ** recdes, RECDES * expanded_recdes,
 		       std::vector < char >&expanded)
 {
+  const LOG_LSA where = (dml_lsa != NULL) ? *dml_lsa : NULL_LSA;
   int error_code;
 
   if (*recdes == NULL || !heap_recdes_contains_oos (*recdes))
@@ -14171,57 +14192,70 @@ cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::ve
       return NO_ERROR;
     }
 
-  if (!values_collected)
-    {
-      if (dml_lsa == NULL || LSA_ISNULL (dml_lsa))
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&oid_Null_oid),
-		  (long long) NULL_PAGEID, (int) NULL_OFFSET);
-	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
-	}
-      error_code = cdc_collect_supplemental_oos_values (thread_p, dml_lsa, values);
-      if (error_code != NO_ERROR)
-	{
-	  if (error_code == ER_CDC_OOS_VALUE_NOT_IN_LOG && er_errid () != error_code)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&oid_Null_oid),
-		      LSA_AS_ARGS (dml_lsa));
-	    }
-	  return error_code;
-	}
-      values_collected = true;
-    }
-
   /* *INDENT-OFF* */
-  const heap_oos_value_fetch fetch = [&] (const oos_chain_ref &ref, DB_BIGINT length, std::vector<char> &value)
-  {
-    int fetch_error = ER_CDC_OOS_VALUE_NOT_IN_LOG;
-    cdc_oos_value *recorded = cdc_find_oos_value (values, ref.head_oid, ref.identity_stamp);
-
-    if (recorded != NULL && !LSA_ISNULL (&recorded->head_log_lsa))
-      {
-	fetch_error = cdc_read_oos_value_from_log (thread_p, recorded->head_log_lsa, ref, length, value);
-      }
-    else if (recorded != NULL && recorded->total_length == length && recorded->copied_length == length)
-      {
-	value = recorded->bytes;
-	fetch_error = NO_ERROR;
-      }
-
-    if (fetch_error == ER_CDC_OOS_VALUE_NOT_IN_LOG)
-      {
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&ref.head_oid),
-		LSA_AS_ARGS (dml_lsa));
-      }
-    return fetch_error;
-  };
-  /* *INDENT-ON* */
-
-  error_code = heap_oos_expand_record_with (*recdes, fetch, expanded);
-  if (error_code != NO_ERROR)
+  try
     {
-      return error_code;
+      if (!values_collected)
+        {
+          error_code = LSA_ISNULL (&where) ? ER_CDC_OOS_VALUE_NOT_IN_LOG
+                                           : cdc_collect_supplemental_oos_values (thread_p, &where, values);
+          if (error_code == ER_CDC_OOS_VALUE_NOT_IN_LOG)
+            {
+              /* the records are gone with their archive: every value is taken from the OOS file below */
+              values.clear ();
+              er_clear ();
+            }
+          else if (error_code != NO_ERROR)
+            {
+              return error_code;
+            }
+          values_collected = true;
+        }
+
+      const heap_oos_value_fetch fetch = [&] (const oos_chain_ref &ref, DB_BIGINT length, std::vector<char> &value)
+      {
+        int fetch_error = ER_CDC_OOS_VALUE_NOT_IN_LOG;
+        cdc_oos_value *recorded = cdc_find_oos_value (values, ref.head_oid, ref.identity_stamp);
+
+        if (recorded != NULL && !LSA_ISNULL (&recorded->head_log_lsa))
+          {
+            fetch_error = cdc_read_oos_value_from_log (thread_p, recorded->head_log_lsa, ref, length, value);
+          }
+        else if (recorded != NULL && recorded->total_length == length && recorded->copied_length == length)
+          {
+            value = recorded->bytes;
+            fetch_error = NO_ERROR;
+          }
+
+        if (fetch_error == ER_CDC_OOS_VALUE_NOT_IN_LOG)
+          {
+            /* Not in the log any more, when extraction resumes from a position whose logs were not all kept. Take
+             * it from the OOS file as before, which has it unless vacuum or a rollback reclaimed the chain; the
+             * identity stamp keeps a chain that took its place over from being read instead. */
+            er_clear ();
+            value.resize ((std::size_t) length);
+            if (oos_read (thread_p, ref, oos_buffer (value.data (), value.size ())) == NO_ERROR)
+              {
+                return NO_ERROR;
+              }
+            er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CDC_OOS_VALUE_NOT_IN_LOG, 5, OID_AS_ARGS (&ref.head_oid),
+                    LSA_AS_ARGS (&where));
+          }
+        return fetch_error;
+      };
+
+      error_code = heap_oos_expand_record_with (*recdes, fetch, expanded);
+      if (error_code != NO_ERROR)
+        {
+          return error_code;
+        }
     }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (*recdes)->length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
 
   expanded_recdes->area_size = expanded_recdes->length = (int) expanded.size ();
   expanded_recdes->type = (*recdes)->type;
@@ -15513,8 +15547,8 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
       return;
     }
 
-  /* Extracting from the end of what was handed out may read an OOS value logged before it
-   * (LOG_SUPPLEMENT_OOS_REF). Anywhere else, the history before the position is not known. */
+  /* Extracting from the end of what was handed out may read logs of a DML in progress there, logged before it
+   * (cdc_ends_pending_logs). Anywhere else, the history before the position is not known. */
   keep_lsa = *bundle_start_lsa;
   if (LSA_EQ (bundle_start_lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, &keep_lsa))
     {
@@ -15677,8 +15711,8 @@ cdc_loginfo_producer_daemon_init ()
   pthread_cond_init (&cdc_Gl.producer.wait_cond, NULL);
 
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_to_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
 
   cdc_Gl.producer.request = CDC_REQUEST_PRODUCER_TO_WAIT;
 
@@ -17005,16 +17039,16 @@ cdc_set_extraction_lsa (LOG_LSA * lsa)
 {
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_COPY (&cdc_Gl.producer.next_extraction_lsa, lsa);
-  /* Resuming from the end of what was handed out, the producer can learn again which OOS values logged before lsa
-   * a later DML may point at: they all lie after the keep_lsa of that end. */
-  LSA_COPY (&cdc_Gl.producer.oos_rebuild_to_lsa, lsa);
+  /* Resuming from the end of what was handed out, the producer can learn again which logs before lsa a later DML
+   * may be read from: they all lie after the keep_lsa of that end. */
+  LSA_COPY (&cdc_Gl.producer.pending_rebuild_to_lsa, lsa);
   if (LSA_EQ (lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, lsa))
     {
-      LSA_COPY (&cdc_Gl.producer.oos_rebuild_from_lsa, &cdc_Gl.resume_keep_lsa);
+      LSA_COPY (&cdc_Gl.producer.pending_rebuild_from_lsa, &cdc_Gl.resume_keep_lsa);
     }
   else
     {
-      LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
+      LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
     }
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
@@ -17687,8 +17721,8 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_to_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   /*communication buffer from server to client initialization */
@@ -17763,8 +17797,8 @@ cdc_finalize ()
 
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_SET_NULL (&cdc_Gl.producer.next_extraction_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_from_lsa);
-  LSA_SET_NULL (&cdc_Gl.producer.oos_rebuild_to_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_from_lsa);
+  LSA_SET_NULL (&cdc_Gl.producer.pending_rebuild_to_lsa);
   pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
   LSA_SET_NULL (&cdc_Gl.last_loginfo_queue_lsa);

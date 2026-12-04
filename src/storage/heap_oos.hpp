@@ -142,7 +142,7 @@ extern void heap_oos_diagnose_skipped_cleanup (const OID &owner_oid, const char 
 extern void heap_oos_reset_supplemental_old_refs (THREAD_ENTRY *thread_p);
 extern int heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner_oid,
     const RECDES *old_recdes);
-extern int heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *owner_oid,
+extern int heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oid, const OID *owner_oid,
     const RECDES *new_recdes, bool replaces_old_version);
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
