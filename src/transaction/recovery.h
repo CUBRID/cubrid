@@ -215,8 +215,9 @@ typedef enum
   RVHF_BESTSPACE_MAP_LINK = 147,
 
   RVDK_DELETE_VOLUME = 148,
+  RVDK_UNLINK_VOLUME = 149,	/* undo only: bring the restored link of the previous volume to disk */
 
-  RV_LAST_LOGID = RVDK_DELETE_VOLUME,
+  RV_LAST_LOGID = RVDK_UNLINK_VOLUME,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;
@@ -316,6 +317,7 @@ extern void rv_check_rvfuns (void);
    || RCV_IS_BTREE_LOGICAL_LOG (idx) \
    || (idx) == RVBT_MVCC_INCREMENTS_UPD \
    || (idx) == RVPGBUF_FLUSH_PAGE \
+   || (idx) == RVDK_UNLINK_VOLUME \
    || (idx) == RVFL_DESTROY \
    || (idx) == RVFL_ALLOC \
    || (idx) == RVFL_DEALLOC \

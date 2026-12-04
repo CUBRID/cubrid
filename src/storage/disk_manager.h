@@ -171,6 +171,7 @@ extern int disk_check_delete_volume (THREAD_ENTRY * thread_p, VOLID volid, DISK_
 				     DISK_DELVOL_INFO * info);
 extern int disk_delete_volume_extension (THREAD_ENTRY * thread_p, VOLID volid);
 extern int disk_rv_redo_delete_volume (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int disk_rv_undo_unlink_volume (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void disk_rv_dump_delete_volume (FILE * fp, int length_ignore, void *data);
 extern void disk_rv_complete_delete_volume (THREAD_ENTRY * thread_p);
 

@@ -956,7 +956,13 @@ struct rvfun RV_fun[] = {
    NULL,
    disk_rv_redo_delete_volume,
    NULL,
-   disk_rv_dump_delete_volume}
+   disk_rv_dump_delete_volume},
+  {RVDK_UNLINK_VOLUME,
+   "RVDK_UNLINK_VOLUME",
+   disk_rv_undo_unlink_volume,
+   NULL,
+   pgbuf_rv_flush_page_dump,
+   NULL}
 };
 
 /*

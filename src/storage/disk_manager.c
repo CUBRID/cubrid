@@ -2622,6 +2622,9 @@ static bool disk_Delvol_volinfo_stale = false;
 static void disk_delete_volume_finish (THREAD_ENTRY * thread_p, VOLID volid, const char *vol_fullname,
 				       bool recreate_volinfo);
 static int disk_delete_volume_rollback (THREAD_ENTRY * thread_p, VOLID volid, const char *vol_fullname);
+#if !defined (SERVER_MODE)
+static int disk_unlink_volume (THREAD_ENTRY * thread_p, VOLID volid);
+#endif /* !SERVER_MODE */
 static int disk_delvol_pending_compare_desc (const void *a, const void *b);
 
 /*
@@ -2707,6 +2710,41 @@ disk_check_delete_volume (THREAD_ENTRY * thread_p, VOLID volid, DISK_DELVOL_STAT
   return NO_ERROR;
 }
 
+#if !defined (SERVER_MODE)
+/*
+ * disk_unlink_volume () - unlink the last permanent volume from the previous one and bring the change to disk
+ *
+ * return        : error code
+ * thread_p (in) : thread entry
+ * volid (in)    : the previous permanent volume, which becomes the last
+ *
+ * note: restart walks the volume links before recovery and before it recovers the double write buffer
+ *       (boot_find_rest_volumes), and fails when it finds fewer volumes than boot_Db_parm counts. so the link must
+ *       reach the disk before the file is removed, and its rollback must reach the disk before the rollback of
+ *       boot_Db_parm: RVDK_UNLINK_VOLUME is logged before the link change so that it is undone right after it.
+ */
+static int
+disk_unlink_volume (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  VPID vpid;
+  int error_code;
+
+  vpid.volid = volid;
+  vpid.pageid = DISK_VOLHEADER_PAGE;
+  log_append_undo_data2 (thread_p, RVDK_UNLINK_VOLUME, NULL, NULL, 0, sizeof (vpid), &vpid);
+
+  error_code = disk_set_link (thread_p, volid, NULL_VOLID, "", true, DISK_FLUSH);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  (void) dwb_synchronize (thread_p, fileio_get_volume_descriptor (volid), NULL);
+  return NO_ERROR;
+}
+#endif /* !SERVER_MODE */
+
 /*
  * disk_delete_volume_extension () - delete the last permanent volume when it is empty
  *
@@ -2731,7 +2769,6 @@ disk_delete_volume_extension (THREAD_ENTRY * thread_p, VOLID volid)
   DISK_DELVOL_INFO info;
   DISK_DELVOL_PENDING redo_data;
   VOLID prev_volid;
-  VPID vpid_prev_volheader;
   int error_code = NO_ERROR;
 
   error_code = disk_check_delete_volume (thread_p, volid, &status, &info);
@@ -2791,22 +2828,12 @@ disk_delete_volume_extension (THREAD_ENTRY * thread_p, VOLID volid)
 
   (void) FI_TEST_ARG (thread_p, FI_TEST_DISK_MANAGER_VOLUME_DELETE_BEFORE_UNLINK, &fi_exit_now, 0);
 
-  /* the undo of the unlink below changes the link only in the page buffer, and the undo of boot_Db_parm above flushes
-   * its page. without double write buffer nothing orders the two pages on disk, and a crash in between leaves fewer
-   * linked volumes than boot_Db_parm counts. flush the link first (disk_set_link logs this only for a new link) */
-  vpid_prev_volheader.volid = prev_volid;
-  vpid_prev_volheader.pageid = DISK_VOLHEADER_PAGE;
-  log_append_undo_data2 (thread_p, RVPGBUF_FLUSH_PAGE, NULL, NULL, 0, sizeof (vpid_prev_volheader),
-			 &vpid_prev_volheader);
-
-  error_code = disk_set_link (thread_p, prev_volid, NULL_VOLID, "", true, DISK_FLUSH);
+  error_code = disk_unlink_volume (thread_p, prev_volid);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
       goto error;
     }
-  /* like boot_Db_parm: the link must be on disk before the file is removed, or restart looks for the removed file */
-  (void) dwb_synchronize (thread_p, fileio_get_volume_descriptor (prev_volid), NULL);
 
   (void) FI_TEST_ARG (thread_p, FI_TEST_DISK_MANAGER_VOLUME_DELETE_BEFORE_COMMIT, &fi_exit_now, 0);
 
@@ -3044,6 +3071,38 @@ disk_delete_volume_rollback (THREAD_ENTRY * thread_p, VOLID volid, const char *v
 
   disk_log ("disk_delete_volume_rollback", "volume %d (%s) is kept (mounted again = %d, cached again = %d)", volid,
 	    vol_fullname, mounted, cached);
+  return NO_ERROR;
+}
+
+/*
+ * disk_rv_undo_unlink_volume () - undo of RVDK_UNLINK_VOLUME: write the header of the previous volume, whose link is
+ *                                 already restored in the page buffer, through to the disk (see disk_unlink_volume)
+ *
+ * return        : error code
+ * thread_p (in) : thread entry
+ * rcv (in)      : recovery data (VPID of the volume header page)
+ */
+int
+disk_rv_undo_unlink_volume (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  VPID vpid;
+  int error_code;
+
+  assert (rcv->length == sizeof (VPID));
+  VPID_COPY (&vpid, (VPID *) rcv->data);
+
+  error_code = pgbuf_rv_flush_page (thread_p, rcv);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  /* with the double write buffer the flush above may stay in its block, written after boot_Db_parm on volume 0 */
+  if (dwb_synchronize (thread_p, fileio_get_volume_descriptor (vpid.volid), NULL) == NULL_VOLDES)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
   return NO_ERROR;
 }
 
