@@ -39,6 +39,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include "parser.h"
 #include "class_object.h"
 #include "object_accessor.h"
@@ -670,10 +671,17 @@ bind_copy_histogram_value (PARSER_CONTEXT *parser, DB_VALUE *src)
 }
 
 static DB_VALUE *
-histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_NODE *name)
+histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_NODE *name, bool *resolved)
 {
   const char *class_name = histogram_spec_class_name (parser, statement, name);
   const char *attr_name = name->info.name.original;
+
+  if (resolved != NULL)
+    {
+      /* set once the class and the state of its histogram are known: NULL is then "the column has
+       * no histogram", not "the column could not be looked up" */
+      *resolved = false;
+    }
 
   if (class_name == NULL || attr_name == NULL)
     {
@@ -707,6 +715,10 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
     }
   if (class_->histogram == NULL || class_->histogram->attr_ids == NULL)
     {
+      if (resolved != NULL)
+	{
+	  *resolved = true;
+	}
       return NULL;
     }
 
@@ -717,6 +729,10 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
       return NULL;
     }
 
+  if (resolved != NULL)
+    {
+      *resolved = true;
+    }
   for (int h = 0; h < class_->histogram->n_attrs; h++)
     {
       if (class_->histogram->attr_ids[h] == attr_id)
@@ -725,6 +741,110 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
 	}
     }
   return NULL;
+}
+
+/* do two histogram blobs hold the same bytes? */
+static bool
+bind_same_histogram_blob (DB_VALUE *a, DB_VALUE *b)
+{
+  int len_a = 0, len_b = 0;
+  const char *bytes_a = db_get_bit (a, &len_a);
+  const char *bytes_b = db_get_bit (b, &len_b);
+
+  return (bytes_a != NULL && bytes_b != NULL && len_a == len_b
+	  && memcmp (bytes_a, bytes_b, static_cast<std::size_t> ((len_a + 7) / 8)) == 0);
+}
+
+struct bind_refresh_ctx
+{
+  PT_NODE *statement;
+  std::vector<DB_OBJECT *> classes;
+};
+
+/* bring the class cache of every class the statement reads up to the statistics on the server: the
+ * same check the optimizer makes when it compiles (sm_get_class_with_statistics () compares the
+ * statistics time stamp and refetches the statistics and the histogram when they moved) */
+static PT_NODE *
+bind_refresh_class_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
+  DB_OBJECT *classop;
+
+  if (node == NULL || node->node_type != PT_SPEC || node->info.spec.entity_name == NULL
+      || node->info.spec.entity_name->node_type != PT_NAME)
+    {
+      return node;
+    }
+  classop = node->info.spec.entity_name->info.name.db_object;
+  if (classop == NULL || std::find (ctx->classes.begin (), ctx->classes.end (), classop) != ctx->classes.end ())
+    {
+      return node;
+    }
+  ctx->classes.push_back (classop);
+  if (sm_get_class_with_statistics (classop) == NULL)
+    {
+      /* the statistics are optional here as they are to the optimizer: price with what the cache holds */
+      er_clear ();
+    }
+  return node;
+}
+
+/* a histogram copy the last compile (qo_get_attr_info ()) or an earlier fingerprint attached to a
+ * column name is the histogram of that time. After the class cache is refreshed, replace a copy that is
+ * no longer the column's histogram, and drop it when the column has none any more. A new copy is a new
+ * annotation, so the memo of the fingerprint prices the column again. */
+static PT_NODE *
+bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
+  DB_VALUE *now;
+  bool resolved = false;
+
+  if (node == NULL || node->node_type != PT_NAME || node->info.name.histogram == NULL)
+    {
+      return node;
+    }
+
+  now = histogram_blob_from_class_cache (parser, ctx->statement, node, &resolved);
+  if (!resolved)
+    {
+      /* the column could not be looked up: keep what the compile attached */
+      return node;
+    }
+  if (now == NULL)
+    {
+      node->info.name.histogram = NULL;
+    }
+  else if (!bind_same_histogram_blob (now, node->info.name.histogram))
+    {
+      /* NULL when the copy cannot be made: the fingerprint then reads the class cache itself */
+      node->info.name.histogram = bind_copy_histogram_value (parser, now);
+    }
+  return node;
+}
+
+/*
+ * bind_refresh_histograms () - make the histograms a fingerprint reads the ones of the current statistics
+ *
+ * The fingerprint prices a predicate with the histogram copy on its column name, else with the class
+ * cache. Neither is checked against the statistics on the server, and UPDATE STATISTICS does not drop
+ * the cached plan: a long-lived client kept pricing the bound values with the histogram of before the
+ * statistics were gathered again and kept the plan that no longer suits them (CBRD-28311). This costs one
+ * request per class of the statement, which the server answers without statistics when they have not
+ * moved -- the same request each compile makes.
+ */
+static void
+bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement)
+{
+  bind_refresh_ctx ctx;
+
+  ctx.statement = statement;
+  (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
+  if (ctx.classes.empty ())
+    {
+      return;
+    }
+  (void) parser_walk_tree (parser, statement, bind_refresh_name_walk, &ctx, NULL, NULL);
 }
 
 static bool
@@ -744,7 +864,7 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
   DB_VALUE *histogram_value = lhs->info.name.histogram;
   if (histogram_value == NULL && bind_fp_active_statement != NULL)
     {
-      histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
+      histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs, NULL);
       if (histogram_value != NULL && bind_fp_active_parser != NULL)
 	{
 	  /* annotate the name the way the optimizer does, with a parser-arena copy (the class
@@ -3677,6 +3797,8 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   ctx->want_names = want_names;
   ctx->memo = memo;
   ctx->count = 0;
+
+  bind_refresh_histograms (parser, statement);
 
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
