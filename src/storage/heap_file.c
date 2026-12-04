@@ -1262,6 +1262,25 @@ heap_is_big_length (int length)
   return (length > heap_Maxslotted_reclength) ? true : false;
 }
 
+#if !defined (NDEBUG)
+/*
+ * heap_may_write_bigone () - whether an insert or update may write a record of this heap operation as REC_BIGONE
+ *   return: true/false
+ *   context(in): operation context
+ *
+ * Note: Only a class object, or a record of a heap without a class (TDE keys), may be REC_BIGONE. A row of any other
+ *       class puts a variable column that does not fit in OOS (CBRD-28567), and
+ *       heap_attrinfo_transform_to_disk_internal rejects one that would still need REC_BIGONE (CBRD-27259). The heap
+ *       layer itself does not check, so this catches a writer that skips that layout (CBRD-27924). A delete is not
+ *       checked: a record stored before the rule may grow into REC_BIGONE.
+ */
+static bool
+heap_may_write_bigone (const HEAP_OPERATION_CONTEXT * context)
+{
+  return OID_ISNULL (&context->class_oid) || OID_IS_ROOTOID (&context->class_oid);
+}
+#endif /* !NDEBUG */
+
 /*
  * xheap_get_maxslotted_reclength () -
  *   return: NO_ERROR
@@ -15392,6 +15411,12 @@ heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES
         {
           RECDES target = record->get_recdes ();
           header.repid = attr_info.last_classrepr->id;
+          if (mvcc_is_mvcc_disabled_class (source_class))
+            {
+              /* heap_attrinfo_prepare_record lays out a row of an MVCC-disabled class (_db_ha_apply_info,
+               * _db_collation) with the non-MVCC header, so the MVCC flags of the received row must not resize it */
+              header.mvcc_flag &= ~OR_RECORD_MVCC_FLAG_MASK;
+            }
           header.mvcc_flag = (header.mvcc_flag & ~OR_RECORD_FLAG_HAS_OOS)
                              | (heap_recdes_contains_oos (&target) ? OR_RECORD_FLAG_HAS_OOS : 0);
           error = or_mvcc_set_header (&target, &header);
@@ -16017,12 +16042,12 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       inline_size_after_oos += OR_MVCC_MAX_HEADER_SIZE - OR_MVCC_INSERT_HEADER_SIZE;
     }
 
-  /* Reject a non-system-class row that would need REC_BIGONE. heap_attrinfo_determine_disk_layout already demoted
-   * every OOS-eligible variable column, so the check runs before any OOS record is written. The size includes the
-   * full MVCC header, so a later header change cannot turn an accepted row into REC_BIGONE. Only writers that lay
-   * out rows here are covered; the heap layer does not check, and system classes keep REC_BIGONE for catalog rows. */
+  /* Reject a row that would need REC_BIGONE unless its class is kept out of OOS (oid_is_oos_excluded_class).
+   * heap_attrinfo_determine_disk_layout already demoted every OOS-eligible variable column, so the check runs before
+   * any OOS record is written. The size includes the full MVCC header, so a later header change cannot turn an
+   * accepted row into REC_BIGONE. Only writers that lay out rows here are covered; the heap layer does not check. */
   if (unlikely (heap_is_big_length ((int) inline_size_after_oos)
-		&& (has_oos || !oid_is_system_class (&attr_info->class_oid))))
+		&& (has_oos || !oid_is_oos_excluded_class (&attr_info->class_oid))))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE, 2, (int) inline_size_after_oos,
 	      heap_Maxslotted_reclength);
@@ -28304,6 +28329,8 @@ heap_insert_handle_multipage_record (THREAD_ENTRY * thread_p, HEAP_OPERATION_CON
       return NO_ERROR;
     }
 
+  assert (heap_may_write_bigone (context));
+
   /* insert overflow record */
   if (heap_ovf_insert (thread_p, &context->hfid, &context->ovf_oid, context->recdes_p) == NULL)
     {
@@ -30241,6 +30268,8 @@ heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
   /* Proceed with the update. the new record is prepared and for mvcc it should have the prev version lsa set */
   if (heap_is_big_length (context->recdes_p->length))
     {
+      assert (heap_may_write_bigone (context));
+
       /* overflow -> overflow update */
       is_old_home_updated = false;
 
@@ -30469,6 +30498,8 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
   /* determine what operations on home/forward pages are necessary and execute extra operations for each case */
   if (heap_is_big_length (context->recdes_p->length))
     {
+      assert (heap_may_write_bigone (context));
+
       /* insert new overflow record */
       if (heap_ovf_insert (thread_p, &context->hfid, &new_forward_oid, context->recdes_p) == NULL)
 	{
@@ -30780,6 +30811,8 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 
   if (heap_is_big_length (context->recdes_p->length))
     {
+      assert (heap_may_write_bigone (context));
+
       /* fix header page */
       error_code = heap_fix_header_page (thread_p, context);
       if (error_code != NO_ERROR)

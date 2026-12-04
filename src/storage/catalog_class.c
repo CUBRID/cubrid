@@ -46,6 +46,8 @@
 #include "string_opfunc.h"
 #include "thread_manager.hpp"
 #include "storage_common.h"
+#include "heap_oos.hpp"
+#include "heap_pending_record.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -3553,6 +3555,60 @@ catcls_put_or_value_into_record (THREAD_ENTRY * thread_p, OR_VALUE * value_p, in
   return NO_ERROR;
 }
 
+/* *INDENT-OFF* */
+/*
+ * catcls_prepare_oos_record () - Put the large variable columns of a catalog row built by catcls into OOS, as the
+ *				  copy-area path does for the rows a client sends
+ *   return: error code
+ *   class_oid_p(in): the catalog class
+ *   record_p(in): the row catcls_put_or_value_into_record built; index maintenance keeps using it
+ *   pending(in/out): owns the prepared row
+ *   prepared_p(out): the prepared row, valid while pending lives
+ *   write_p(out): the row to give heap_update_logical: record_p or prepared_p
+ *
+ * Note: Without this a catalog row larger than a page, such as a long view definition in _db_query_spec, would be
+ *	 stored as REC_BIGONE. Only class objects may be (CBRD-28567).
+ */
+static int
+catcls_prepare_oos_record (THREAD_ENTRY * thread_p, OID * class_oid_p, RECDES * record_p, heap_pending_record * pending,
+			   RECDES * prepared_p, RECDES ** write_p)
+{
+  bool needs_preparation = false;
+  int error;
+
+  *write_p = record_p;
+  if (oid_is_oos_excluded_class (class_oid_p))
+    {
+      return NO_ERROR;
+    }
+
+  error = heap_oos_needs_record_preparation (thread_p, class_oid_p, record_p, &needs_preparation);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (!needs_preparation)
+    {
+      return heap_oos_begin_insert_publication (thread_p) == S_SUCCESS ? NO_ERROR
+	: (er_errid () == NO_ERROR ? ER_FAILED : er_errid ());
+    }
+
+  error = heap_prepare_oos_record (thread_p, class_oid_p, record_p, pending);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  *prepared_p = pending->get_recdes ();
+  error = heap_oos_finalize_record (thread_p, class_oid_p, prepared_p, pending);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  *write_p = prepared_p;
+  return NO_ERROR;
+}
+/* *INDENT-ON* */
+
 /*
  * catcls_get_or_value_from_class_record () -
  *   return:
@@ -3850,6 +3906,11 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 {
   HEAP_OPERATION_CONTEXT update_context;
   RECDES record;
+  /* *INDENT-OFF* */
+  heap_pending_record pending;
+  /* *INDENT-ON* */
+  RECDES prepared;
+  RECDES *write_record;
   OR_VALUE *attrs;
   OR_VALUE *subset_p, *attr_p;
   int i, j, k;
@@ -3952,7 +4013,13 @@ catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
       goto error;
     }
 
-  heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, &record, scan_p,
+  error = catcls_prepare_oos_record (thread_p, class_oid_p, &record, &pending, &prepared, &write_record);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
+
+  heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, write_record, scan_p,
 			      UPDATE_INPLACE_CURRENT_MVCCID);
   if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
     {
@@ -4249,6 +4316,11 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
   if (uflag == true)
     {
       HEAP_OPERATION_CONTEXT update_context;
+      /* *INDENT-OFF* */
+      heap_pending_record pending;
+      /* *INDENT-ON* */
+      RECDES prepared;
+      RECDES *write_record;
 
       if (OID_EQ (class_oid_p, &ct_Class.cc_classoid) || OID_EQ (class_oid_p, &ct_Index.cc_classoid))
 	{
@@ -4282,8 +4354,14 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 	  goto error;
 	}
 
+      error = catcls_prepare_oos_record (thread_p, class_oid_p, &record, &pending, &prepared, &write_record);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
+
       /* update in place */
-      heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, &record, scan_p, force_in_place);
+      heap_create_update_context (&update_context, hfid_p, oid_p, class_oid_p, write_record, scan_p, force_in_place);
       if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
@@ -4479,6 +4557,11 @@ catcls_update_class_stats (THREAD_ENTRY * thread_p, const char *class_name, unsi
    * scan-cache-owned buffer when the read succeeded but the parse below did not. */
   RECDES record = RECDES_INITIALIZER, old_record = RECDES_INITIALIZER;
   HEAP_OPERATION_CONTEXT update_context;
+  /* *INDENT-OFF* */
+  heap_pending_record pending;
+  /* *INDENT-ON* */
+  RECDES prepared;
+  RECDES *write_record;
 
   error = catcls_find_oid_by_class_name (thread_p, class_name, &oid);
   if (error != NO_ERROR)
@@ -4543,7 +4626,14 @@ catcls_update_class_stats (THREAD_ENTRY * thread_p, const char *class_name, unsi
       goto error;
     }
 
-  heap_create_update_context (&update_context, hfid_p, &oid, catalog_class_oid_p, &record, &scan, UPDATE_INPLACE_NONE);
+  error = catcls_prepare_oos_record (thread_p, catalog_class_oid_p, &record, &pending, &prepared, &write_record);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
+
+  heap_create_update_context (&update_context, hfid_p, &oid, catalog_class_oid_p, write_record, &scan,
+			      UPDATE_INPLACE_NONE);
   if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
     {
       ASSERT_ERROR_AND_SET (error);
