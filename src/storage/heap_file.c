@@ -989,6 +989,7 @@ static SCAN_CODE heap_attrinfo_transform_header_to_disk (THREAD_ENTRY * thread_p
 							 bool is_update, bool has_oos);
 
 // *INDENT-OFF*
+static int heap_lob_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid, OID * owner);
 static int heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid,
 					DB_VALUE * dbvalue);
 static SCAN_CODE heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, OR_BUF * buf,
@@ -15187,7 +15188,13 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 	  return S_SUCCESS;
 	}
 
-      rv = heap_lob_copy_to_column_dir (thread_p, &class_oid, value->attrid, dbvalue);
+      /* see heap_attrinfo_transform_variable_to_disk (): a partition row keeps its LOBs with the partitioned class */
+      OID lob_owner_oid;
+      rv = heap_lob_owner_class (thread_p, &class_oid, &lob_owner_oid);
+      if (rv == NO_ERROR)
+	{
+	  rv = heap_lob_copy_to_column_dir (thread_p, &lob_owner_oid, value->attrid, dbvalue);
+	}
 
       /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
        * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
@@ -15499,8 +15506,8 @@ heap_lob_path_is_temporary (const char *path)
 /* The class whose column directories keep the LOBs of a row of CLASS_OID: the root of a partitioned class when
  * CLASS_OID is one of its partitions, as a server INSERT names them (qexec_execute_insert () transforms the row
  * with the root), so that a row moved to another partition keeps its LOBs when its old partition is dropped,
- * coalesced or reorganized; otherwise CLASS_OID itself. A server UPDATE still transforms with the partition
- * and keeps an assigned LOB in the partition directory (existing behavior, not changed here). */
+ * coalesced or reorganized; otherwise CLASS_OID itself. A server UPDATE transforms with the partition and
+ * uses this too (heap_attrinfo_dbvalue_to_recdes ()). */
 static int
 heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
 {
@@ -15944,6 +15951,7 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   DB_ELO *elo_p;
   int length;
   int rv;
+  OID lob_owner_oid;
 
   using namespace oos_log;
 
@@ -16039,7 +16047,14 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	      return S_SUCCESS;
 	    }
 
-	  rv = heap_lob_copy_to_column_dir (thread_p, &attr_info->class_oid, value->attrid, dbvalue);
+	  /* a partition row keeps its LOBs in the column directory of the partitioned class, as an INSERT and a
+	   * client flush do, so that an UPDATE that moves the row to another partition does not leave the LOB
+	   * in the directory of the old partition, which DROP PARTITION removes. */
+	  rv = heap_lob_owner_class (thread_p, &attr_info->class_oid, &lob_owner_oid);
+	  if (rv == NO_ERROR)
+	    {
+	      rv = heap_lob_copy_to_column_dir (thread_p, &lob_owner_oid, value->attrid, dbvalue);
+	    }
 
 	  /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
 	   * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
