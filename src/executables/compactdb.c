@@ -206,6 +206,7 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   int num_referring_mops = 0;
   OID *referenced_class_oids = NULL;
   int num_referenced_class_oids = 0;
+  bool skip_reclaim = false;
 
   /*
    * Build class name table
@@ -248,21 +249,39 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
+  if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 2)
+    {
+      goto phase3;
+    }
+
+  thread_p = thread_get_thread_entry_info ();
+
+  /*
+   * A deleted object address can be reclaimed only if every reference to the object has been set to NULL. Pass 1
+   * never processes the values stored in the class objects (shared and class attributes, and default values). Do not
+   * reclaim the addresses of a class with a deleted instance that such a value refers to. Find them before pass 1,
+   * which sets to NULL the OID of the MOP of a deleted object, and the MOP is shared by the values in the classes.
+   */
+  referring_mops = get_referring_class_mops (&num_referring_mops);
+  if (referring_mops == NULL
+      || get_classes_of_deleted_references (thread_p, referring_mops, num_referring_mops, &referenced_class_oids,
+					    &num_referenced_class_oids) != NO_ERROR)
+    {
+      /* the addresses are not reclaimed */
+      status = 1;
+      er_clear ();
+      skip_reclaim = true;
+    }
+
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1)
     {
       goto phase2;
-    }
-  else if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 2)
-    {
-      goto phase3;
     }
 
   if (verbose_flag)
     {
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_PASS1));
     }
-
-  thread_p = thread_get_thread_entry_info ();
 
   /*
    * Dump the object definitions
@@ -308,30 +327,17 @@ phase2:
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_PASS2));
     }
 
-  thread_p = thread_get_thread_entry_info ();
+  if (skip_reclaim)
+    {
+      goto phase3;
+    }
 
   /*
-   * A deleted object address can be reclaimed only if every reference to the object has been set to NULL. Pass 1
-   * never processes the values stored in the class objects (shared and class attributes, and default values). Do not
-   * reclaim the addresses of a class with a deleted instance that such a value refers to. Pass 1 does not process the
-   * instances either if some classes are given or if it is skipped. Then do not reclaim the addresses of a class
-   * whose instances can be referenced from the instances, which is decided by the attribute domains.
+   * Pass 1 does not process the instances if some classes are given or if it is skipped. Then do not reclaim the
+   * addresses of a class whose instances can be referenced from the instances, which is decided by the attribute
+   * domains.
    */
   check_instance_attributes = (skip_phase3 || prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1);
-  referring_mops = get_referring_class_mops (&num_referring_mops);
-  if (referring_mops == NULL)
-    {
-      status = 1;
-      goto phase3;
-    }
-
-  if (get_classes_of_deleted_references (thread_p, referring_mops, num_referring_mops, &referenced_class_oids,
-					 &num_referenced_class_oids) != NO_ERROR)
-    {
-      /* the addresses are not reclaimed */
-      status = 1;
-      goto phase3;
-    }
 
   for (i = 0; i < num_class_mops; i++)
     {
@@ -498,7 +504,7 @@ object_exists (THREAD_ENTRY * thread_p, const OID * oid, bool * const exists)
     }
   else if (scan_code != S_SUCCESS)
     {
-      /* Clear the error that the read sets for a deleted object. */
+      /* No visible version: clear the error that the read may set. */
       er_clear ();
       *exists = false;
     }
@@ -592,7 +598,6 @@ add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OI
   OID *ref_oid;
   SET_ITERATOR *it;
   DB_VALUE *element_value;
-  bool exists = false;
   int error_code = NO_ERROR;
 
   switch (DB_VALUE_TYPE (value))
@@ -613,12 +618,6 @@ add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OI
 	}
 
       if (OID_ISNULL (ref_oid) || OID_ISTEMP (ref_oid))
-	{
-	  break;
-	}
-
-      error_code = object_exists (thread_p, ref_oid, &exists);
-      if (error_code != NO_ERROR || exists)
 	{
 	  break;
 	}
@@ -649,6 +648,7 @@ add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OI
       break;
 
     default:
+      /* a value stored in a class does not hold an object reference in the other types (DB_TYPE_VOBJ for a view) */
       break;
     }
 
@@ -656,9 +656,9 @@ add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OI
 }
 
 /*
- * add_class_of_deleted_object - add the class whose heap holds the address of a deleted object
+ * add_class_of_deleted_object - add the class whose heap holds the address of an object if the object is deleted
  *    return: NO_ERROR or error code
- *    oid(in): the deleted object
+ *    oid(in): the referenced object
  *    class_oids(in/out): the classes of the deleted objects
  *    num_class_oids(in/out): the number of classes in class_oids
  *    size_class_oids(in/out): the allocated number of classes of class_oids
@@ -674,6 +674,7 @@ add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** cl
   OID class_oid;
   OID *new_class_oids;
   DISK_ISVALID valid;
+  bool exists = true;
   int i;
   int error_code = NO_ERROR;
 
@@ -689,13 +690,13 @@ add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** cl
     }
 
   VPID_GET_FROM_OID (&vpid, oid);
-  pgptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  pgptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
   if (pgptr == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
       if (error_code == ER_PB_BAD_PAGEID)
 	{
-	  /* the page is not allocated */
+	  /* the page is deallocated */
 	  er_clear ();
 	  return NO_ERROR;
 	}
@@ -711,6 +712,13 @@ add_class_of_deleted_object (THREAD_ENTRY * thread_p, const OID * oid, OID ** cl
   error_code = heap_get_class_oid_from_page (thread_p, pgptr, &class_oid);
   pgbuf_unfix_and_init (thread_p, pgptr);
   if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  /* the page is a heap page, so the read does not fix a deallocated page */
+  error_code = object_exists (thread_p, oid, &exists);
+  if (error_code != NO_ERROR || exists)
     {
       return error_code;
     }
@@ -797,7 +805,7 @@ can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const refer
       return NO_ERROR;
     }
 
-  if (check_instance_attributes && (class_->flags & SM_CLASSFLAG_SYSTEM))
+  if (class_->flags & SM_CLASSFLAG_SYSTEM)
     {
       /* the instances of system classes are referenced by the instances of system classes, which are not checked */
       return NO_ERROR;
