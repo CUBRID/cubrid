@@ -144,6 +144,11 @@ typedef enum
   HEAP_SCAN_READ_LOCAL_CACHE = 1
 } HEAP_SCAN_READ_MODE;
 
+/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041).  A scan opened as a cached one
+ * whose local page buffer could not be allocated reads in COPY mode instead (heap_scancache_start_internal ()). */
+#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
+  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
+
 // *INDENT-OFF*
 typedef struct heap_scancache HEAP_SCANCACHE;
 struct heap_scancache

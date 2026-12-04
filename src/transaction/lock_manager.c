@@ -10178,6 +10178,38 @@ lock_class_has_other_writer (THREAD_ENTRY * thread_p, const OID * class_oid)
 }
 
 /*
+ * lock_class_has_conflicting_holder () - does another transaction hold the class in a mode that conflicts with lock?
+ *
+ * Note: only granted modes count, not the mode a waiter or a converting holder waits for.
+ */
+bool
+lock_class_has_conflicting_holder (THREAD_ENTRY * thread_p, const OID * class_oid, LOCK lock)
+{
+#if !defined (SERVER_MODE)
+  return false;
+#else /* !SERVER_MODE */
+  LK_RES_KEY search_key = lock_create_search_key (class_oid, oid_Root_class_oid);
+  LK_RES *res_ptr;
+  LK_ENTRY *holder;
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool found = false;
+
+  res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, search_key);
+  if (res_ptr == NULL)
+    {
+      return false;
+    }
+  /* find() leaves the resource mutex locked. */
+  for (holder = res_ptr->holder; holder != NULL && !found; holder = holder->next)
+    {
+      found = (holder->tran_index != tran_index && lock_compat (lock, holder->granted_mode) == LOCK_COMPAT_NO);
+    }
+  pthread_mutex_unlock (&res_ptr->res_mutex);
+  return found;
+#endif /* !SERVER_MODE */
+}
+
+/*
  * lock_has_xlock - Does transaction have an exclusive lock on any resource ?
  *
  * return:
