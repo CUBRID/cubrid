@@ -3367,8 +3367,11 @@ catcls_get_or_value_from_buffer (THREAD_ENTRY * thread_p, OR_BUF * buf_p, OR_VAL
 
   offset_size = OR_GET_OFFSET_SIZE (buf_p->ptr);
 
-  /* header */
-  assert (offset_size == BIG_VAR_OFFSET_SIZE || offset_size == SHORT_VAR_OFFSET_SIZE);
+  /* header
+   * Catalog writers use 4-byte offsets, but rows rewritten by the generic object path (compactdb pass 1 nulls a
+   * reference to a deleted object, a migration tool) may carry 1- or 2-byte offsets; the variable table below is read
+   * with the record's own offset size. */
+  assert (offset_size == BIG_VAR_OFFSET_SIZE || offset_size == SHORT_VAR_OFFSET_SIZE || offset_size == OR_BYTE_SIZE);
 
   repr_id_bits = or_get_record_repid_and_flags (buf_p, &rc);
   /* get bound_bits_flag and skip other MVCC header fields */
