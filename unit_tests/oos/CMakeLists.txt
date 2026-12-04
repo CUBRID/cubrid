@@ -408,6 +408,14 @@ string(CONCAT oos_real_vacuum_snapshots_filter
 )
 add_test(NAME test_oos_real_vacuum_snapshots COMMAND test_oos_real_vacuum_server
   "--gtest_filter=${oos_real_vacuum_snapshots_filter}")
+# A committed UPDATE's notification (RVOOS_NOTIFY_VACUUM) can carry an MVCCID older than its log block's oldest
+# visible MVCCID, and a log block can hold notifications only; vacuum must still reclaim the chains they name.
+string(CONCAT oos_real_vacuum_notify_filter
+  "OosRealVacuum.NotifyOlderThanBlockOldestKeepsBlockOrderAndDrains:"
+  "OosRealVacuum.NotificationOnlyBlockIsProducedAndVacuumed"
+)
+add_test(NAME test_oos_real_vacuum_notify COMMAND test_oos_real_vacuum_server
+  "--gtest_filter=${oos_real_vacuum_notify_filter}")
 
 set_tests_properties(
   test_oos_server test_oos_delete_server test_oos_remove_file_server
@@ -423,7 +431,7 @@ set_tests_properties(
 )
 
 set_tests_properties(
-  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots
+  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots test_oos_real_vacuum_notify
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
@@ -451,13 +459,22 @@ string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry
   COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_latch_timeout_retry_filter}"
 )
+# The notification of a committed UPDATE names only its heap, so the same failed header lookup defers it.
+string(CONCAT oos_real_vacuum_latch_timeout_notify_filter
+  "OosRealVacuumHeaderHeld.UpdateNotificationDeferredWhileHeaderHeldThenReclaimed:"
+  "OosRealVacuumHeaderHeld.UpdateNotificationDeferralLeavesRestOfBlockToVacuum:"
+  "OosRealVacuumHeaderHeld.FailingHeapNotificationsCostOneLookupPerRun"
+)
+add_test(NAME test_oos_real_vacuum_latch_timeout_notify
+  COMMAND test_oos_real_vacuum_server "--gtest_filter=${oos_real_vacuum_latch_timeout_notify_filter}"
+)
 # Stopping the vacuum workers ends vacuum for the rest of the process, so this case runs alone.
 add_test(NAME test_oos_real_vacuum_latch_timeout_shutdown
   COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumHeaderHeld.Shutdown*
 )
 set_tests_properties(
   test_oos_real_vacuum_latch_timeout test_oos_real_vacuum_latch_timeout_retry
-  test_oos_real_vacuum_latch_timeout_shutdown
+  test_oos_real_vacuum_latch_timeout_notify test_oos_real_vacuum_latch_timeout_shutdown
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
 )
