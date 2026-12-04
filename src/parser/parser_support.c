@@ -12553,6 +12553,12 @@ pt_set_owner_to_table_column_type (PT_NODE * data_type, const char *owner)
 void
 pt_set_sp_owner_to_table_column_types (PT_NODE * sp_node)
 {
+  if (sp_node->info.sp.name == NULL)
+    {
+      /* the name was rejected by the parser (e.g. a quoted name containing a dot), and the error is already set */
+      return;
+    }
+
   const char *sp_owner = sp_node->info.sp.name->info.name.resolved;
   if (sp_owner == NULL)
     {
