@@ -56,6 +56,7 @@
 #include "config.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -69,9 +70,12 @@
 #include "fetch.h"
 #include "heap_file.h"
 #include "memory_alloc.h"
+#include "memory_hash.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "qfile_tuple_layout.h"
+#include "query_hash_join.h"
 #include "query_opfunc.h"
 #include "query_sum_accumulator.h"
 #include "language_support.h"
@@ -132,8 +136,55 @@ enum eb_op
 
 #define EB_MASK_DEPTH (8)
 
-/* kid_leaf: the runtime filter's lookup (eb_rtf_kid ()) */
-#define EB_KID_RTF (-2)
+/* kid_leaf: runtime filter slot s is encoded as EB_KID_RTF_BASE - s (i.e. -2, -3, ...) */
+#define EB_KID_RTF_BASE (-2)
+
+typedef enum eb_rtf_key_mode
+{
+  EB_RTF_KEY_INT16 = 0,		/* EB_I64 -> SMALLINT */
+  EB_RTF_KEY_INT32,		/* EB_I64 -> INTEGER or DATE */
+  EB_RTF_KEY_INT64,		/* EB_I64 -> BIGINT */
+  EB_RTF_KEY_FLOAT,		/* EB_F64 -> FLOAT (canon -0.0/NaN) */
+  EB_RTF_KEY_DOUBLE_FROM_F,	/* EB_F64 -> DOUBLE (canon -0.0/NaN) */
+  EB_RTF_KEY_DOUBLE_FROM_I,	/* EB_I64 -> DOUBLE (canon -0.0/NaN) */
+  EB_RTF_KEY_NUM_FROM_I,	/* EB_I64 -> fixed NUMERIC(target_prec, target_scale) */
+  EB_RTF_KEY_NUM_FROM_N,	/* EB_N64 / EB_NUM -> fixed NUMERIC(target_prec, target_scale) */
+  EB_RTF_KEY_STR,		/* EB_STR -> CHAR / VARCHAR same codeset, target_collation */
+  EB_RTF_KEY_OUTER_VAL		/* invariant outer-stage DB_VALUE hashed once per batch */
+} EB_RTF_KEY_MODE;
+
+typedef struct eb_rtf_key EB_RTF_KEY;
+struct eb_rtf_key
+{
+  int vec;
+  int col;
+  EB_RTF_KEY_MODE mode;
+  int target_prec;
+  int target_scale;
+  int scale_diff;		/* target_scale - col_scale (>= 0) */
+  int target_collation;
+  const DB_VALUE *outer_val;
+  const HJOIN_KEY_DOMAIN *outer_kd;
+};
+
+typedef struct eb_rtf_slot EB_RTF_SLOT;
+struct eb_rtf_slot
+{
+  const HJOIN_RUNTIME_FILTER *rtf;
+  int entry_idx;		/* index in HJOIN_RTF_LIST::entries[] */
+  int key_cnt;
+  bool active;
+  EB_RTF_KEY keys[HJOIN_RTF_MAX_KEYS];
+};
+
+typedef struct eb_hbuild_col EB_HBUILD_COL;
+struct eb_hbuild_col
+{
+  int vec;
+  int col;			/* plan->cols index for EB_STR, else -1 */
+  EXPR_BATCH_HBUILD_COL_KIND kind;
+  DB_TYPE dbtype;
+};
 
 /* The per-page loops read only these four words per vector; what a vector is made of
  * (its column, its scalar's source, a NUMERIC column's domain) sits in EB_VEC_SRC, read
@@ -158,9 +209,9 @@ struct eb_vec_src
 {
   const DB_VALUE *value;	/* EB_VK_SCALAR: the DB_VALUE, or ... */
   DB_VALUE *const *cell;	/* ... the program cell holding its address (read after the prologues ran) */
+  int precision;		/* column/cast domain precision (NUMERIC precision or CHAR/VARCHAR length) */
+  short scale;			/* NUMERIC column/cast domain scale */
   unsigned char conv;		/* eb_scalar_conv */
-  short precision;		/* NUMERIC column: the domain's precision and scale (the row path's DB_VALUE domain) */
-  short scale;
   unsigned char packed_domain;	/* a NUMERIC cast into (precision, scale): packed as that domain, as a column is */
 };
 
@@ -317,6 +368,7 @@ struct eb_leaf_src
   DB_VALUE *const *cell;	/* ... a program cell (read after the filter's prologues ran) */
   int step;			/* CBRD-28249: 0, or the cell is the slot of the filter's step step - 1, which the row loop
 				 * computes once per execution and eb_load_leaf_constants () computes first */
+  bool is_outer_const;		/* true when value points into an outer val_list slot (correlated/join outer) */
 };
 
 typedef struct eb_agg EB_AGG;
@@ -417,14 +469,18 @@ struct expr_batch_plan
   int n_proj_rows;		/* and the ones the row path evaluates */
   const void *proj_prog;	/* the output list's program the plan computes (EXPR_PROG), or NULL */
   const char *proj_why_not;	/* why the output list's program stays on the row path, or NULL */
+  EB_RTF_KEY *hbuild_keys;	/* dedicated HASHBUILD_PROC direct key hashers [n_hbuild_keys] */
+  int n_hbuild_keys;
+  EB_HBUILD_COL *hbuild_cols;	/* dedicated HASHBUILD_PROC direct output columns [n_hbuild_cols] */
+  int n_hbuild_cols;
+  bool hbuild_direct;		/* true when all keys & cols can be hashed/packed directly from vectors */
+  bool hbuild_all_fixed;	/* true when every hbuild_col is EB_HBC_FIXED_I64 or EB_HBC_FIXED_F64 */
 
   void *filter;			/* the compiled scan filter (EXPR_PRED) */
   EXPR_PROG *prog;		/* the aggregate operand program, when one is active */
-  /* the runtime filter (EXPR_BATCH_INPUTS), its lookup, and the key column's vector; NULL without one */
-  const struct hjoin_runtime_filter *rtf;
-  EXPR_BATCH_RTF_CONTAINS rtf_contains;
-  int rtf_vec;
-  int rtf_col;
+  /* Multi-stage Blocked Bloom runtime filters evaluated as trailing AND terms. */
+  EB_RTF_SLOT rtfs[HJOIN_RTF_MAX_PER_SCAN];
+  int n_rtfs;
   HEAP_CACHE_ATTRINFO *pred_attr_cache;	/* armed per surviving row for the per-row terms */
   bool arm_pred_cache;
 
@@ -482,8 +538,8 @@ static int eb_elem_size (int etype);
 struct expr_raw_leaf_info;
 static int eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
 static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
-static int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r,
-			 int64_t * i, double *d);
+static inline int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r,
+				int64_t * i, double *d);
 static int eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem);
 static int eb_new_vec (EB_BUILD * b, int kind, int etype, DB_TYPE dbtype);
 static int eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid);
@@ -651,6 +707,10 @@ eb_col_loc (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int c, int r
   return &plan->reprs[batch->repr_ix[r]].cols[c];
 }
 
+/* inlined into the per-row loops of its callers, whatever the size of this file leaves of the inlining budget */
+static inline int eb_cell_fixed (const EB_COL * col, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay, int64_t * i,
+				 double *d) __attribute__ ((ALWAYS_INLINE));
+
 /* One cell of a column straight from its record (loc: where it sits in that record's
  * representation): 1 a value, 0 NULL, -1 the chunk is for the row path (a type or a stored
  * value the batch does not reproduce). */
@@ -729,6 +789,10 @@ eb_num_from_disk (const unsigned char *disk, int avail, NUMERIC_AGG_EXPR_VAL * n
   num->is_negative = (c != 0 && (disk[0] & NUMERIC_VALUE_SIGN_BIT_MASK) != 0);
   return true;
 }
+
+/* inlined into the per-row loops of its callers, as eb_cell_fixed () */
+static inline int eb_cell_num (const EB_COL * col, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay,
+			       NUMERIC_AGG_EXPR_VAL * num) __attribute__ ((ALWAYS_INLINE));
 
 /* a NUMERIC in the variable area: the offset table brackets its bytes (heap_attrvalue_point_variable) */
 static inline int
@@ -1063,7 +1127,7 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
   col->max_bytes = max_bytes;
   col->scratch = NULL;
   col->scratch_set = NULL;
-  plan->vsrc[vec].precision = (short) loc.precision;
+  plan->vsrc[vec].precision = loc.precision;
   plan->vsrc[vec].scale = (short) loc.scale;
   return vec;
 }
@@ -1214,6 +1278,42 @@ eb_rel_op_column_left (const EXPR_RAW_LEAF_INFO * info)
     }
 }
 
+/* true when val points to a slot populated per row of this scan (its own val_list, fetched attribute slots, or
+ * per-row XASL counters): such a TYPE_CONSTANT cannot be loaded once per scan pass as an outer constant. */
+static bool
+eb_val_is_local_slot (const EB_BUILD * b, const DB_VALUE * val)
+{
+  if (val == NULL)
+    {
+      return true;
+    }
+  for (int i = 0; i < b->n_slots; i++)
+    {
+      if (b->slots[i].slot == val)
+	{
+	  return true;
+	}
+    }
+  if (b->in->scan_val_list != NULL)
+    {
+      for (QPROC_DB_VALUE_LIST vp = b->in->scan_val_list->valp; vp != NULL; vp = vp->next)
+	{
+	  if (vp->val == val)
+	    {
+	      return true;
+	    }
+	}
+    }
+  const XASL_NODE *xasl = b->in->xasl;
+  if (xasl != NULL
+      && (val == xasl->instnum_val || val == xasl->ordbynum_val || val == xasl->level_val || val == xasl->isleaf_val
+	  || val == xasl->iscycle_val))
+    {
+      return true;
+    }
+  return false;
+}
+
 /* A raw leaf for one filter term: *out the leaf's index, or -1 when the term is not one the batch runs as a leaf
  * (the compiled filter runs it per row).  NO_ERROR, or an allocation error. */
 static int
@@ -1224,6 +1324,10 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   int etype, vec, vec2 = -1, cap;
 
   *out = -1;
+  if (info->k_is_outer_const && eb_val_is_local_slot (b, info->k_value))
+    {
+      return NO_ERROR;
+    }
   if (info->k_set != NULL)
     {
       return eb_add_in_leaf (b, info, out);
@@ -1246,7 +1350,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
       return NO_ERROR;
     }
   if (!eb_etype_of (info->fast_type, &etype) || info->col_regu->value.attr_descr.cache_attrinfo == NULL
-      || (etype == EB_NUM && info->k_value != NULL && !DB_IS_NULL (info->k_value)
+      || (etype == EB_NUM && !info->k_is_outer_const && info->k_value != NULL && !DB_IS_NULL (info->k_value)
 	  && !expr_numeric_cmp_const_ok (info->k_value)))
     {
       return NO_ERROR;
@@ -1296,6 +1400,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
   plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   leaf->rel_op = (unsigned char) eb_rel_op_column_left (info);
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
@@ -1428,7 +1533,7 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
    * path does; no ESCAPE clause reaches here (expr_pred_term_string_info ()), so a backslash is a literal.  A NULL
    * host variable compares as UNKNOWN for every row, whatever the collation (k_null).  A value a program cell holds
    * is not known yet: eb_load_leaf_constants () checks it */
-  if (k != NULL && !DB_IS_NULL (k)
+  if (!info->k_is_outer_const && k != NULL && !DB_IS_NULL (k)
       && (db_get_string_codeset (k) != col->codeset || db_get_string_collation (k) != col->collation))
     {
       return NO_ERROR;
@@ -1453,6 +1558,7 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].value = info->k_value;
   plan->lsrc[plan->n_leaves].cell = info->k_cell;
   plan->lsrc[plan->n_leaves].step = info->k_cell_step;
+  plan->lsrc[plan->n_leaves].is_outer_const = info->k_is_outer_const;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -1563,6 +1669,7 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
   plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].is_outer_const = false;
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
@@ -2121,6 +2228,7 @@ eb_add_or_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const int *len, i
   plan->lsrc[plan->n_leaves].value = NULL;
   plan->lsrc[plan->n_leaves].cell = NULL;
   plan->lsrc[plan->n_leaves].step = 0;
+  plan->lsrc[plan->n_leaves].is_outer_const = false;
   *out = plan->n_leaves++;
   return NO_ERROR;
 }
@@ -2259,50 +2367,264 @@ eb_build_filter (EB_BUILD * b)
   return NO_ERROR;
 }
 
-/* The hash join's runtime filter over the scan's key column (query_hash_join.c, hjoin_rtf_*), the AND chain's
- * last term: the terms before it shrink the selection it looks up.  The key cell's attribute comes from the slot
- * map (the same regu lists hjoin_rtf_build () found the cell in), its vector from eb_new_col_vec ().  A key the
- * batch cannot place or would not compare as the filter does declines the plan: the row path, which applies the
- * filter itself, runs the scan instead. */
+/* Multi-stage Blocked Bloom runtime filter leaves (query_hash_join.h): each eligible entry in b->in->rtf_list becomes
+ * a trailing AND term so earlier selective filters shrink the rows before RTF probing. Supports single- and
+ * multi-column keys for exact-domain and compile-time fixed converted domains (integers, DATE, FLOAT/DOUBLE, fixed
+ * NUMERIC scale-up, same-codeset CHAR/VARCHAR). Entries the batch cannot evaluate stay on the row path
+ * (entry->in_batch = false) without declining unrelated filter terms. */
+static bool
+eb_bind_key_hash_mode (const EXPR_BATCH_PLAN * plan, int vec, int col, const TP_DOMAIN * target_dom, EB_RTF_KEY * rk)
+{
+  const EB_VEC *v = &plan->vecs[vec];
+  DB_TYPE target_type = TP_DOMAIN_TYPE (target_dom);
+  DB_TYPE col_type = (DB_TYPE) v->dbtype;
+  int col_etype = v->etype;
+
+  rk->vec = vec;
+  rk->col = col;
+  rk->target_prec = 0;
+  rk->target_scale = 0;
+  rk->scale_diff = 0;
+  rk->target_collation = 0;
+  rk->outer_val = NULL;
+  rk->outer_kd = NULL;
+
+  switch (target_type)
+    {
+    case DB_TYPE_SMALLINT:
+      if (col_type == DB_TYPE_SMALLINT && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT16;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_INTEGER:
+      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER) && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT32;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_DATE:
+      if (col_type == DB_TYPE_DATE && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT32;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_BIGINT:
+      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+	  && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_INT64;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_FLOAT:
+      if (col_type == DB_TYPE_FLOAT && col_etype == EB_F64)
+	{
+	  rk->mode = EB_RTF_KEY_FLOAT;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_DOUBLE:
+      if ((col_type == DB_TYPE_FLOAT || col_type == DB_TYPE_DOUBLE) && col_etype == EB_F64)
+	{
+	  rk->mode = EB_RTF_KEY_DOUBLE_FROM_F;
+	  return true;
+	}
+      if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+	  && col_etype == EB_I64)
+	{
+	  rk->mode = EB_RTF_KEY_DOUBLE_FROM_I;
+	  return true;
+	}
+      return false;
+
+    case DB_TYPE_NUMERIC:
+      {
+	int tprec = target_dom->precision;
+	int tscale = target_dom->scale;
+	if (tprec <= 0 || tprec > 38 || tprec == DB_DEFAULT_NUMERIC_PRECISION || tscale < 0 || tscale > tprec)
+	  {
+	    return false;
+	  }
+	if ((col_type == DB_TYPE_SMALLINT || col_type == DB_TYPE_INTEGER || col_type == DB_TYPE_BIGINT)
+	    && col_etype == EB_I64)
+	  {
+	    rk->mode = EB_RTF_KEY_NUM_FROM_I;
+	    rk->target_prec = tprec;
+	    rk->target_scale = tscale;
+	    rk->scale_diff = tscale;
+	    return true;
+	  }
+	if (col_type == DB_TYPE_NUMERIC && EB_IS_NUM (col_etype))
+	  {
+	    if (col >= 0)
+	      {
+		if (plan->cols[col].scale < 0 || tscale < plan->cols[col].scale)
+		  {
+		    return false;
+		  }
+		rk->scale_diff = tscale - plan->cols[col].scale;
+	      }
+	    else if (v->kind == EB_VK_SLOT || v->kind == EB_VK_SHARED)
+	      {
+		/* Per-row dynamic scale checked in eb_hbuild_hash_one_key (). */
+		rk->scale_diff = -1;
+	      }
+	    else if (v->scale >= 0 && tscale >= v->scale)
+	      {
+		rk->scale_diff = tscale - v->scale;
+	      }
+	    else
+	      {
+		return false;
+	      }
+	    rk->mode = EB_RTF_KEY_NUM_FROM_N;
+	    rk->target_prec = tprec;
+	    rk->target_scale = tscale;
+	    return true;
+	  }
+	return false;
+      }
+
+    case DB_TYPE_CHAR:
+    case DB_TYPE_VARCHAR:
+      if (col >= 0 && (col_type == DB_TYPE_CHAR || col_type == DB_TYPE_VARCHAR) && col_etype == EB_STR
+	  && plan->cols[col].codeset == TP_DOMAIN_CODESET (target_dom)
+	  && (target_dom->precision == TP_FLOATING_PRECISION_VALUE || target_dom->precision == DB_DEFAULT_PRECISION
+	      || plan->vsrc[vec].precision <= target_dom->precision))
+	{
+	  rk->mode = EB_RTF_KEY_STR;
+	  rk->target_collation = target_dom->collation_id;
+	  return true;
+	}
+      return false;
+
+    default:
+      return false;
+    }
+}
+
 static int
 eb_build_rtf_leaf (EB_BUILD * b)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
-  HEAP_CACHE_ATTRINFO *attr_cache = NULL;
-  ATTR_ID attrid = NULL_ATTRID;
-  int *kids;
-  int vec;
+  HJOIN_RTF_LIST *list = b->in->rtf_list;
 
-  if (b->in->rtf == NULL)
+  if (list == NULL || list->count <= 0)
     {
       return NO_ERROR;
     }
-  if (b->in->rtf_contains == NULL || b->in->rtf_val == NULL
-      || !eb_slot_lookup (b, b->in->rtf_val, &attrid, &attr_cache))
+
+  for (int i = 0; i < list->count; i++)
     {
-      return eb_decline (b, "the runtime filter's key is not a column the scan fetches");
+      HJOIN_RTF_ENTRY *e = &list->entries[i];
+      e->in_batch = false;
+
+      if (!e->active || e->rtf == NULL || e->key_cnt <= 0 || e->key_cnt > HJOIN_RTF_MAX_KEYS
+	  || e->key_domains == NULL || plan->n_rtfs >= HJOIN_RTF_MAX_PER_SCAN)
+	{
+	  continue;
+	}
+
+      EB_RTF_SLOT slot;
+      memset (&slot, 0, sizeof (slot));
+      slot.rtf = e->rtf;
+      slot.entry_idx = i;
+      slot.key_cnt = e->key_cnt;
+      slot.active = true;
+
+      bool ok = true;
+      int local_keys = 0;
+      for (int k = 0; k < e->key_cnt; k++)
+	{
+	  HEAP_CACHE_ATTRINFO *attr_cache = NULL;
+	  ATTR_ID attrid = NULL_ATTRID;
+	  const HJOIN_KEY_DOMAIN *kd = &e->key_domains[k];
+	  const TP_DOMAIN *target_dom = (kd->common_dom != NULL) ? kd->common_dom : kd->probe_dom;
+
+	  if (e->key_vals[k] == NULL || target_dom == NULL)
+	    {
+	      ok = false;
+	      break;
+	    }
+
+	  if (!eb_slot_lookup (b, e->key_vals[k], &attrid, &attr_cache))
+	    {
+	      if (!e->key_is_outer[k])
+		{
+		  /* A local key missing from b->slots (e.g., TYPE_OID, TYPE_SHARED_ATTR_ID, TYPE_CLASS_ATTR_ID,
+		   * TYPE_CLASSOID) is not populated in target->val_list before batch filtering; keep this entry on
+		   * the row RTF path. */
+		  ok = false;
+		  break;
+		}
+	      EB_RTF_KEY *rk = &slot.keys[k];
+	      rk->vec = -1;
+	      rk->col = -1;
+	      rk->mode = EB_RTF_KEY_OUTER_VAL;
+	      rk->outer_val = e->key_vals[k];
+	      rk->outer_kd = kd;
+	      continue;
+	    }
+
+	  local_keys++;
+
+	  DB_TYPE target_type = TP_DOMAIN_TYPE (target_dom);
+	  bool saved_allow_str = b->allow_str;
+	  if (target_type == DB_TYPE_CHAR || target_type == DB_TYPE_VARCHAR)
+	    {
+	      b->allow_str = true;
+	    }
+	  int vec = eb_new_col_vec (b, attr_cache, attrid);
+	  b->allow_str = saved_allow_str;
+	  if (vec < 0)
+	    {
+	      b->why_not = NULL;
+	      ok = false;
+	      break;
+	    }
+
+	  int col = eb_col_of_vec (plan, vec);
+	  if (col < 0)
+	    {
+	      ok = false;
+	      break;
+	    }
+
+	  if (!eb_bind_key_hash_mode (plan, vec, col, target_dom, &slot.keys[k]))
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+
+      if (!ok || local_keys == 0)
+	{
+	  continue;
+	}
+
+      int *kids = (plan->kid_leaf == NULL)
+	? (int *) db_private_alloc (b->thread_p, sizeof (int) * (plan->n_kids + 1))
+	: (int *) db_private_realloc (b->thread_p, plan->kid_leaf, sizeof (int) * (plan->n_kids + 1));
+      if (kids == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      int slot_idx = plan->n_rtfs++;
+      plan->rtfs[slot_idx] = slot;
+      plan->kid_leaf = kids;
+      plan->kid_leaf[plan->n_kids++] = EB_KID_RTF_BASE - slot_idx;
+      e->in_batch = true;
     }
-  vec = eb_new_col_vec (b, attr_cache, attrid);
-  if (vec < 0)
-    {
-      return eb_decline (b, "the runtime filter's key column is not one the batch decodes");
-    }
-  if (plan->vecs[vec].etype != EB_I64 || (plan->vecs[vec].dbtype == DB_TYPE_DATE) != b->in->rtf_is_date)
-    {
-      /* hjoin_rtf_key (): a key of another type is not compared, the join decides */
-      return eb_decline (b, "the runtime filter's key column is not one it compares");
-    }
-  kids = (int *) db_private_realloc (b->thread_p, plan->kid_leaf, sizeof (int) * (plan->n_kids + 1));
-  if (kids == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  plan->kid_leaf = kids;
-  plan->kid_leaf[plan->n_kids++] = EB_KID_RTF;
-  plan->rtf = b->in->rtf;
-  plan->rtf_contains = b->in->rtf_contains;
-  plan->rtf_vec = vec;
-  plan->rtf_col = eb_col_of_vec (plan, vec);
+
   return NO_ERROR;
 }
 
@@ -2513,6 +2835,190 @@ eb_build_proj (EB_BUILD * b)
   return NO_ERROR;
 }
 
+/* Direct vectorized hashing and MinimalTuple packing descriptor for HASHBUILD_PROC.
+ * Reuses vectors already built by eb_build_proj (), additionally admitting plain CHAR/VARCHAR columns
+ * via EB_STR. Any unsupported key conversion or output column type cleanly disables direct mode and
+ * rolls back newly added EB_STR columns so the chunk falls back to the row path (or declines when filterless). */
+static int
+eb_build_hbuild (EB_BUILD * b)
+{
+  EXPR_BATCH_PLAN *plan = b->plan;
+  const EXPR_BATCH_HBUILD_MAP *hb = b->in->hbuild;
+  const valptr_list_node *list = b->in->proj;
+  const QFILE_TUPLE_VALUE_TYPE_LIST *tl;
+  int n_vecs0 = plan->n_vecs;
+  int n_cols0 = plan->n_cols;
+  const char *why0 = b->why_not;
+  EB_RTF_KEY *keys = NULL;
+  EB_HBUILD_COL *hcols = NULL;
+  REGU_VARIABLE_LIST rl;
+  int col_cnt, col_idx = 0;
+  bool ok = true;
+  bool all_fixed = true;
+
+  if (hb == NULL || list == NULL || hb->key_cnt <= 0 || hb->key_domains == NULL || hb->type_list == NULL
+      || !hb->type_list->layout_ready || hb->type_list->type_cnt < hb->key_cnt)
+    {
+      return NO_ERROR;
+    }
+
+  tl = hb->type_list;
+  col_cnt = tl->type_cnt;
+  keys = (EB_RTF_KEY *) db_private_alloc (b->thread_p, sizeof (EB_RTF_KEY) * hb->key_cnt);
+  hcols = (EB_HBUILD_COL *) db_private_alloc (b->thread_p, sizeof (EB_HBUILD_COL) * col_cnt);
+  if (keys == NULL || hcols == NULL)
+    {
+      db_private_free_and_init (b->thread_p, keys);
+      db_private_free_and_init (b->thread_p, hcols);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  memset (keys, 0, sizeof (EB_RTF_KEY) * hb->key_cnt);
+  memset (hcols, 0, sizeof (EB_HBUILD_COL) * col_cnt);
+
+  for (rl = list->valptrp; rl != NULL && col_idx < col_cnt; rl = rl->next)
+    {
+      const REGU_VARIABLE *regu = &rl->value;
+      const QFILE_COL_LAYOUT *cl;
+      const TP_DOMAIN *col_dom;
+      const EB_VEC *v;
+      const EB_VEC_SRC *vs;
+      int vec = -1;
+      int col = -1;
+
+      if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_HIDDEN_COLUMN))
+	{
+	  continue;
+	}
+
+      if (col_idx < plan->n_proj && plan->proj[col_idx].vec >= 0)
+	{
+	  vec = plan->proj[col_idx].vec;
+	}
+      else if (regu->type == TYPE_CONSTANT && regu->xasl == NULL)
+	{
+	  ATTR_ID attrid;
+	  HEAP_CACHE_ATTRINFO *attr_cache;
+
+	  if (eb_slot_lookup (b, regu->value.dbvalptr, &attrid, &attr_cache))
+	    {
+	      bool saved_allow_str = b->allow_str;
+	      b->allow_str = true;
+	      vec = eb_new_col_vec (b, attr_cache, attrid);
+	      b->allow_str = saved_allow_str;
+	      b->why_not = why0;
+	    }
+	}
+
+      if (vec < 0)
+	{
+	  ok = false;
+	  break;
+	}
+
+      v = &plan->vecs[vec];
+      vs = &plan->vsrc[vec];
+      col = (v->kind == EB_VK_COL || v->kind == EB_VK_PTR) ? eb_col_of_vec (plan, vec) : -1;
+      cl = &tl->column_layout_array[col_idx];
+      col_dom = tl->domp[col_idx];
+      if (col_dom == NULL || cl->type_id == DB_TYPE_VARIABLE || cl->type_id == DB_TYPE_NULL
+	  || v->dbtype != (DB_TYPE) cl->type_id)
+	{
+	  ok = false;
+	  break;
+	}
+
+      hcols[col_idx].vec = vec;
+      hcols[col_idx].col = (v->etype == EB_STR) ? col : -1;
+      hcols[col_idx].dbtype = (DB_TYPE) v->dbtype;
+
+      if (cl->kind == QFILE_COL_FIXED)
+	{
+	  if (v->etype == EB_I64
+	      && ((v->dbtype == DB_TYPE_SHORT && cl->size == OR_SHORT_SIZE)
+		  || (v->dbtype == DB_TYPE_INTEGER && cl->size == OR_INT_SIZE)
+		  || (v->dbtype == DB_TYPE_DATE && cl->size == OR_DATE_SIZE)
+		  || (v->dbtype == DB_TYPE_BIGINT && cl->size == OR_BIGINT_SIZE)))
+	    {
+	      hcols[col_idx].kind = EB_HBC_FIXED_I64;
+	    }
+	  else if (v->etype == EB_F64
+		   && ((v->dbtype == DB_TYPE_FLOAT && cl->size == OR_FLOAT_SIZE)
+		       || (v->dbtype == DB_TYPE_DOUBLE && cl->size == OR_DOUBLE_SIZE)))
+	    {
+	      hcols[col_idx].kind = EB_HBC_FIXED_F64;
+	    }
+	  else
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+      else
+	{
+	  all_fixed = false;
+	  if (v->etype == EB_STR)
+	    {
+	      if (col < 0 || plan->cols[col].codeset != TP_DOMAIN_CODESET (col_dom)
+		  || plan->cols[col].collation != col_dom->collation_id
+		  || (col_dom->precision != TP_FLOATING_PRECISION_VALUE && col_dom->precision != DB_DEFAULT_PRECISION
+		      && vs->precision > col_dom->precision))
+		{
+		  ok = false;
+		  break;
+		}
+	      hcols[col_idx].kind = EB_HBC_VAR_PACK;
+	    }
+	  else if (EB_IS_NUM (v->etype))
+	    {
+	      if (col_dom->precision != DB_DEFAULT_NUMERIC_PRECISION
+		  && !((v->kind == EB_VK_COL || vs->packed_domain) && vs->precision == col_dom->precision
+		       && vs->scale == col_dom->scale))
+		{
+		  ok = false;
+		  break;
+		}
+	      hcols[col_idx].kind = EB_HBC_VAR_PACK;
+	    }
+	  else
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+
+      if (col_idx < hb->key_cnt)
+	{
+	  const HJOIN_KEY_DOMAIN *kd = &hb->key_domains[col_idx];
+	  const TP_DOMAIN *target_dom = (kd->common_dom != NULL) ? kd->common_dom : kd->build_dom;
+	  if (target_dom == NULL || !eb_bind_key_hash_mode (plan, vec, col, target_dom, &keys[col_idx]))
+	    {
+	      ok = false;
+	      break;
+	    }
+	}
+
+      col_idx++;
+    }
+
+  if (!ok || col_idx != col_cnt)
+    {
+      plan->n_vecs = n_vecs0;
+      plan->n_cols = n_cols0;
+      b->why_not = why0;
+      db_private_free_and_init (b->thread_p, keys);
+      db_private_free_and_init (b->thread_p, hcols);
+      return NO_ERROR;
+    }
+
+  plan->hbuild_keys = keys;
+  plan->n_hbuild_keys = hb->key_cnt;
+  plan->hbuild_cols = hcols;
+  plan->n_hbuild_cols = col_cnt;
+  plan->hbuild_direct = true;
+  plan->hbuild_all_fixed = all_fixed;
+  return NO_ERROR;
+}
+
 /* Which columns are pointed (EB_VK_PTR) rather than decoded: a fixed-area column only raw
  * leaves read -- a comparison reads its cell with a byte swap, cheaper than writing and
  * reading it back -- and a NUMERIC with a single consumer, a raw leaf or an arithmetic step
@@ -2537,7 +3043,24 @@ eb_choose_pointed (EXPR_BATCH_PLAN * plan)
 	{
 	  leaf_uses += (plan->leaves[i].vec == col->vec) + (plan->leaves[i].vec2 == col->vec);
 	}
-      leaf_uses += (plan->rtf != NULL && plan->rtf_vec == col->vec);	/* read like a raw leaf's column */
+      for (i = 0; i < plan->n_rtfs; i++)
+	{
+	  for (int k = 0; k < plan->rtfs[i].key_cnt; k++)
+	    {
+	      if (plan->rtfs[i].keys[k].vec == col->vec)
+		{
+		  if (EB_IS_NUM (v->etype))
+		    {
+		      /* NUMERIC RTF keys read decoded EB_N64 / EB_NUM vectors */
+		      other_uses++;
+		    }
+		  else
+		    {
+		      leaf_uses++;
+		    }
+		}
+	    }
+	}
       for (i = 0; i < plan->n_steps; i++)
 	{
 	  const EB_STEP *st = &plan->steps[i];
@@ -2564,6 +3087,10 @@ eb_choose_pointed (EXPR_BATCH_PLAN * plan)
       for (i = 0; i < plan->n_proj; i++)
 	{
 	  other_uses += (plan->proj[i].vec == col->vec);
+	}
+      for (i = 0; i < plan->n_hbuild_cols; i++)
+	{
+	  other_uses += (plan->hbuild_cols[i].vec == col->vec);
 	}
       for (i = 0; i < plan->n_shared; i++)
 	{
@@ -3638,7 +4165,7 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
       *why_not = "records are copied, not peeked";
       return NULL;
     }
-  if (in->agg_list == NULL && !in->has_filter && in->proj == NULL)
+  if (in->agg_list == NULL && !in->has_filter && (in->rtf_list == NULL || in->rtf_list->count <= 0) && in->proj == NULL)
     {
       *why_not = "neither a filter nor an aggregate for the batch to run";
       return NULL;
@@ -3672,6 +4199,10 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
   else if (rc == NO_ERROR && in->proj != NULL)
     {
       rc = eb_build_proj (&b);
+      if (rc == NO_ERROR && in->hbuild != NULL)
+	{
+	  rc = eb_build_hbuild (&b);
+	}
     }
   if (rc == NO_ERROR)
     {
@@ -3686,14 +4217,17 @@ expr_batch_plan_build (THREAD_ENTRY * thread_p, const EXPR_BATCH_INPUTS * in, co
 	  rc = eb_decline (&b, "the recursion limit reaches the expressions");
 	}
     }
-  if (rc == NO_ERROR && in->agg_list == NULL && plan->n_raw_kids == 0 && plan->rtf == NULL && plan->proj_prog == NULL)
+  if (rc == NO_ERROR && in->agg_list == NULL && !plan->hbuild_direct && plan->n_raw_kids == 0 && plan->n_rtfs == 0
+      && plan->proj_prog == NULL)
     {
       /* a projection gains from a filter term the batch runs as arrays -- a raw leaf, or the runtime filter's
        * lookup (eb_build_rtf_leaf ()), whose dropped rows leave before any column but the key is read -- or from
-       * its program run as vectors */
+       * its program run as vectors; a direct HASHBUILD_PROC also gains without a filter by hashing and packing
+       * build tuples straight from vectors */
       rc = eb_decline (&b, "no filter term the batch runs as arrays");
     }
-  if (rc == NO_ERROR && plan->n_cols == 0 && plan->n_kids > 0 && plan->n_shared_used == 0 && plan->n_proj_vec == 0)
+  if (rc == NO_ERROR && !plan->hbuild_direct && plan->n_cols == 0 && plan->n_kids > 0 && plan->n_shared_used == 0
+      && plan->n_proj_vec == 0)
     {
       /* a filter of ROW terms only, no value of it read as a vector: nothing for the batch to do per page */
       rc = eb_decline (&b, "no column the batch decodes");
@@ -3789,6 +4323,8 @@ expr_batch_plan_free (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan)
   db_private_free_and_init (thread_p, plan->keys);
   db_private_free_and_init (thread_p, plan->shared);
   db_private_free_and_init (thread_p, plan->proj);
+  db_private_free_and_init (thread_p, plan->hbuild_keys);
+  db_private_free_and_init (thread_p, plan->hbuild_cols);
   db_private_free_and_init (thread_p, plan);
 }
 
@@ -4130,8 +4666,13 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    }
 	  continue;
 	}
-      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583) */
-      assert (DB_VALUE_DOMAIN_TYPE (k) == leaf->k_type);
+      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583); an outer column slot
+       * whose runtime value differs falls back cleanly to the row path */
+      if (DB_VALUE_DOMAIN_TYPE (k) != leaf->k_type)
+	{
+	  assert (plan->lsrc[i].is_outer_const);
+	  return eb_fallback (plan, "a filter constant of another type");
+	}
       /* the types eb_add_raw_leaf () admits a scalar leaf for; eb_etype_of () is wider (the aggregates) */
       switch (leaf->k_type)
 	{
@@ -4431,7 +4972,7 @@ eb_extract (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const int *rows, i
 /* one raw term over the selection: FALSE rows leave, NULL rows stay marked UNKNOWN; NO_ERROR,
  * or EXPR_BATCH_FALLBACK for a pointed cell the batch does not read */
 /* one side of a two-column leaf for row r: 1 with its value, 0 NULL, -1 a cell the batch does not decode */
-static int
+static inline int
 eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r, int64_t * i, double *d)
 {
   const EB_VEC *v = &plan->vecs[vec];
@@ -4903,61 +5444,503 @@ eb_raw_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, const EB_LEAF * leaf)
 }
 
 /* The runtime filter's lookup over the selection: a NULL key, or one no build row has, drops the row, as the row
- * path's hjoin_rtf_pass () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
+ * path's hjoin_rtf_list_pass_row () does.  A row an earlier term left UNKNOWN is not looked up -- the row path never reaches
  * the filter with such a row -- and leaves with the chain's end.  The chunk's counts are committed only once the
  * whole selection went through: a chunk the row path re-runs is counted there. */
-static int
-eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch)
+static inline unsigned int
+eb_rtf_reduce_u32 (unsigned int hash)
 {
-  /* the keys read first, then looked up together (one call, the slots fetched ahead), then the selection kept:
-   * a row the filter left UNKNOWN stays, a NULL key goes */
-  INT64 keys[EB_CAP_MAX];
-  unsigned char got_key[EB_CAP_MAX], hit[EB_CAP_MAX];
-  int j, n = 0, n_keys = 0, seen = 0, kept = 0;
+  return (hash == UINT_MAX) ? 0u : hash;
+}
 
-  assert (batch->n_sel <= EB_CAP_MAX);
-  for (j = 0; j < batch->n_sel; j++)
+static inline unsigned int
+eb_rtf_shiftmult32 (unsigned int key)
+{
+  const unsigned int c2 = 0x27d4eb2du;
+
+  key = (key ^ 61u) ^ (key >> 16);
+  key += (key << 3);
+  key ^= (key >> 4);
+  key *= c2;
+  key ^= (key >> 15);
+  return eb_rtf_reduce_u32 (key);
+}
+
+static inline unsigned int
+eb_rtf_fold_step (unsigned int h, unsigned int tmp)
+{
+  h = ROTL32 (h, 13);
+  h ^= tmp;
+  if (h == 0)
     {
-      int r = batch->sel[j];
-      int64_t key = 0;
-      double unused = 0;
-      int got;
+      h = tmp;
+    }
+  return h;
+}
 
-      got_key[j] = 0;
-      if (plan->unk[r])
+/* Compute canonical per-column hash matching qdata_hash_scan_value(..., UINT_MAX).
+ * Returns 1 with *tmp_out set, 0 if NULL (drop row), -1 to fallback chunk to row path. */
+static inline int
+eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const EB_RTF_KEY * rk, int r,
+		     unsigned int *tmp_out)
+{
+  switch (rk->mode)
+    {
+    case EB_RTF_KEY_INT16:
+      {
+	int64_t iv = 0;
+	double unused = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) (short) iv);
+	return 1;
+      }
+
+    case EB_RTF_KEY_INT32:
+      {
+	int64_t iv = 0;
+	double unused = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) iv);
+	return 1;
+      }
+
+    case EB_RTF_KEY_INT64:
+      {
+	int64_t iv = 0;
+	double unused = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	unsigned int x = (unsigned int) (iv >> 32);
+	unsigned int y = (unsigned int) (uint64_t) iv;
+	*tmp_out = eb_rtf_shiftmult32 (x ^ y);
+	return 1;
+      }
+
+    case EB_RTF_KEY_FLOAT:
+      {
+	int64_t unused = 0;
+	double dv = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &unused, &dv);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	float fv = (float) dv;
+	if (fv == 0.0f)
+	  {
+	    fv = 0.0f;
+	  }
+	else if (isnan (fv))
+	  {
+	    fv = NAN;
+	  }
+	unsigned int x = 0;
+	memcpy (&x, &fv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 (x & 0xFFFFFFF0u);
+	return 1;
+      }
+
+    case EB_RTF_KEY_DOUBLE_FROM_F:
+    case EB_RTF_KEY_DOUBLE_FROM_I:
+      {
+	int64_t iv = 0;
+	double dv = 0.0;
+	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &dv);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	if (rk->mode == EB_RTF_KEY_DOUBLE_FROM_I)
+	  {
+	    dv = (double) iv;
+	  }
+	if (dv == 0.0)
+	  {
+	    dv = 0.0;
+	  }
+	else if (isnan (dv))
+	  {
+	    dv = NAN;
+	  }
+	unsigned int x[2];
+	memcpy (x, &dv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 ((x[0] & 0xFFFFFFF0u) ^ (x[1] & 0xFFFFFFF0u));
+	return 1;
+      }
+
+    case EB_RTF_KEY_NUM_FROM_I:
+    case EB_RTF_KEY_NUM_FROM_N:
+      {
+	uint128_t mag = 0;
+	if (rk->mode == EB_RTF_KEY_NUM_FROM_I)
+	  {
+	    int64_t iv = 0;
+	    double unused = 0.0;
+	    int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
+	    if (got <= 0)
+	      {
+		return got;
+	      }
+	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
+	  }
+	else
+	  {
+	    const EB_VEC *v = &plan->vecs[rk->vec];
+	    if (v->isnull[r])
+	      {
+		return 0;
+	      }
+	    int unused_scale = 0;
+	    __int128 c = eb_num_signed (v, r, &unused_scale);
+	    mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
+	  }
+
+	uint128_t limit = (uint128_t) eb_pow10_i128 (rk->target_prec);
+	if (rk->scale_diff > 0)
+	  {
+	    uint128_t mul = (uint128_t) eb_pow10_i128 (rk->scale_diff);
+	    if (mul == 0 || mag > (limit - 1) / mul)
+	      {
+		return -1;
+	      }
+	    mag *= mul;
+	  }
+	if (mag >= limit)
+	  {
+	    return -1;
+	  }
+
+	unsigned char buf[DB_NUMERIC_BUF_SIZE];
+	for (int bi = DB_NUMERIC_BUF_SIZE - 1; bi >= 0; bi--)
+	  {
+	    buf[bi] = (unsigned char) (mag & 0xFFu);
+	    mag >>= 8;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 (numeric_repr_fold32 (buf));
+	return 1;
+      }
+
+    case EB_RTF_KEY_STR:
+      {
+	const char *str = NULL;
+	int len = 0;
+	int got = eb_cell_str (&plan->cols[rk->col], r, eb_col_loc (plan, batch, rk->col, r), &batch->layout[r],
+			       &str, &len);
+	if (got <= 0)
+	  {
+	    return got;
+	  }
+	int i = len;
+	for (i--; 0 <= i && str[i]; i--)
+	  {
+	    if (str[i] != 0x20)
+	      {
+		break;
+	      }
+	  }
+	i++;
+	if (i <= 0 || str[0] == 0)
+	  {
+	    *tmp_out = 0u;
+	  }
+	else
+	  {
+	    unsigned int h = MHT2STR_COLL (rk->target_collation, (const unsigned char *) str, i);
+	    *tmp_out = eb_rtf_reduce_u32 (h);
+	  }
+	return 1;
+      }
+
+    case EB_RTF_KEY_OUTER_VAL:
+      return -1;
+    }
+  return -1;
+}
+
+static inline bool
+eb_rtf_test_hoisted (const UINT64 * words, UINT64 wmask, UINT32 h32)
+{
+  return hjoin_rtf_test_words (words, wmask, hjoin_mix64 (h32));
+}
+
+static inline int
+eb_rtf_read_i32_ptr (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col, int r, unsigned int *out)
+{
+  const EB_COL *c = &plan->cols[col];
+  const HEAP_REC_LAYOUT *lay = &batch->layout[r];
+  const EB_LOC *loc = eb_col_loc (plan, batch, col, r);
+
+  if (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
+    {
+      return 0;
+    }
+  const char *p = lay->fixed_base + loc->location;
+  if (c->type == DB_TYPE_INTEGER || c->type == DB_TYPE_DATE)
+    {
+      *out = (unsigned int) OR_GET_INT (p);
+      return 1;
+    }
+  if (c->type == DB_TYPE_SHORT)
+    {
+      *out = (unsigned int) (int) OR_GET_SHORT (p);
+      return 1;
+    }
+  return -1;
+}
+
+static int
+eb_rtf_kid (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, int slot_idx)
+{
+  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
+  const HJOIN_RUNTIME_FILTER *rtf = slot->rtf;
+  const UINT64 *words = rtf->words;
+  const UINT64 wmask = rtf->word_mask;
+  const unsigned char *unk = plan->unk;
+  int *sel = batch->sel;
+  const int n_in = batch->n_sel;
+  int j, n = 0, seen = 0, kept = 0;
+
+  assert (n_in <= EB_CAP_MAX);
+
+  /* Pre-hash any outer-stage invariant keys once per batch (outside the per-row loop). */
+  UINT32 outer_h32[HJOIN_RTF_MAX_KEYS];
+  for (int k = 0; k < slot->key_cnt; k++)
+    {
+      outer_h32[k] = 0;
+      if (slot->keys[k].mode == EB_RTF_KEY_OUTER_VAL)
 	{
-	  continue;
-	}
-      got = eb_leaf_side (plan, batch, plan->rtf_vec, plan->rtf_col, r, &key, &unused);
-      if (got < 0)
-	{
-	  return eb_fallback (plan, "a pointed cell the batch does not decode");
-	}
-      seen++;
-      if (got > 0)
-	{
-	  got_key[j] = 1;
-	  keys[n_keys++] = (INT64) key;
+	  int orc = hjoin_rtf_hash_outer_key (slot->keys[k].outer_kd, slot->keys[k].outer_val, &outer_h32[k]);
+	  if (orc < 0)
+	    {
+	      return eb_fallback (plan, "outer runtime filter key conversion");
+	    }
+	  if (orc == 0)
+	    {
+	      /* Outer key is NULL: no non-UNK row can match INNER/SEMI join. */
+	      for (j = 0; j < n_in; j++)
+		{
+		  int r = sel[j];
+		  if (unk[r])
+		    {
+		      sel[n++] = r;
+		    }
+		  else
+		    {
+		      seen++;
+		    }
+		}
+	      batch->n_sel = n;
+	      batch->rtf_rows[slot->entry_idx] += seen;
+	      batch->rtf_dropped[slot->entry_idx] += seen;
+	      return NO_ERROR;
+	    }
 	}
     }
-  plan->rtf_contains (plan->rtf, keys, n_keys, hit);
-  for (j = 0, n_keys = 0; j < batch->n_sel; j++)
-    {
-      int r = batch->sel[j];
 
-      if (plan->unk[r])
+  if (slot->key_cnt == 1 && slot->keys[0].mode == EB_RTF_KEY_INT32)
+    {
+      /* Hot-path specialization for single-column INT / DATE keys. */
+      const int vec = slot->keys[0].vec;
+      const int col = slot->keys[0].col;
+      const EB_VEC *v = &plan->vecs[vec];
+      if (v->kind != EB_VK_PTR)
 	{
-	  batch->sel[n++] = r;
+	  const int64_t *vals = (const int64_t *) v->data;
+	  const unsigned char *isnull = v->isnull;
+	  for (j = 0; j < n_in; j++)
+	    {
+	      int r = sel[j];
+	      if (unk[r])
+		{
+		  sel[n++] = r;
+		  continue;
+		}
+	      seen++;
+	      if (!isnull[r])
+		{
+		  UINT32 h32 = eb_rtf_shiftmult32 ((unsigned int) (int) vals[r]);
+		  if (eb_rtf_test_hoisted (words, wmask, h32))
+		    {
+		      sel[n++] = r;
+		      kept++;
+		    }
+		}
+	    }
 	}
-      else if (got_key[j] && hit[n_keys++])
+      else
 	{
-	  batch->sel[n++] = r;
-	  kept++;
+	  for (j = 0; j < n_in; j++)
+	    {
+	      int r = sel[j];
+	      if (unk[r])
+		{
+		  sel[n++] = r;
+		  continue;
+		}
+	      unsigned int iv = 0;
+	      int got = eb_rtf_read_i32_ptr (plan, batch, col, r, &iv);
+	      if (got < 0)
+		{
+		  return eb_fallback (plan, "a pointed cell the batch does not decode");
+		}
+	      seen++;
+	      if (got > 0 && eb_rtf_test_hoisted (words, wmask, eb_rtf_shiftmult32 (iv)))
+		{
+		  sel[n++] = r;
+		  kept++;
+		}
+	    }
 	}
     }
+  else if (slot->key_cnt == 2 && slot->keys[0].mode == EB_RTF_KEY_INT32 && slot->keys[1].mode == EB_RTF_KEY_INT32)
+    {
+      /* Hot-path specialization for 2-column local INT / DATE composite keys. */
+      const int v0 = slot->keys[0].vec, c0 = slot->keys[0].col;
+      const int v1 = slot->keys[1].vec, c1 = slot->keys[1].col;
+      const bool ptr0 = (plan->vecs[v0].kind == EB_VK_PTR);
+      const bool ptr1 = (plan->vecs[v1].kind == EB_VK_PTR);
+      const int64_t *vals0 = ptr0 ? NULL : (const int64_t *) plan->vecs[v0].data;
+      const unsigned char *null0 = ptr0 ? NULL : plan->vecs[v0].isnull;
+      const int64_t *vals1 = ptr1 ? NULL : (const int64_t *) plan->vecs[v1].data;
+      const unsigned char *null1 = ptr1 ? NULL : plan->vecs[v1].isnull;
+
+      for (j = 0; j < n_in; j++)
+	{
+	  int r = sel[j];
+	  if (unk[r])
+	    {
+	      sel[n++] = r;
+	      continue;
+	    }
+	  unsigned int iv0 = 0, iv1 = 0;
+	  int g0 = ptr0 ? eb_rtf_read_i32_ptr (plan, batch, c0, r,
+					       &iv0) : (null0[r] ? 0 : (iv0 = (unsigned int) (int) vals0[r], 1));
+	  if (g0 < 0)
+	    {
+	      return eb_fallback (plan, "a pointed cell the batch does not decode");
+	    }
+	  if (g0 == 0)
+	    {
+	      seen++;
+	      continue;
+	    }
+	  int g1 = ptr1 ? eb_rtf_read_i32_ptr (plan, batch, c1, r,
+					       &iv1) : (null1[r] ? 0 : (iv1 = (unsigned int) (int) vals1[r], 1));
+	  if (g1 < 0)
+	    {
+	      return eb_fallback (plan, "a pointed cell the batch does not decode");
+	    }
+	  seen++;
+	  if (g1 > 0)
+	    {
+	      UINT32 h32 = eb_rtf_fold_step (eb_rtf_shiftmult32 (iv0), eb_rtf_shiftmult32 (iv1));
+	      if (eb_rtf_test_hoisted (words, wmask, h32))
+		{
+		  sel[n++] = r;
+		  kept++;
+		}
+	    }
+	}
+    }
+  else if (slot->key_cnt == 2
+	   && ((slot->keys[0].mode == EB_RTF_KEY_INT32 && slot->keys[1].mode == EB_RTF_KEY_OUTER_VAL)
+	       || (slot->keys[0].mode == EB_RTF_KEY_OUTER_VAL && slot->keys[1].mode == EB_RTF_KEY_INT32)))
+    {
+      /* Hot-path specialization for 2-key RTF with 1 local INT/DATE column + 1 pre-hashed outer key. */
+      const bool local_first = (slot->keys[0].mode == EB_RTF_KEY_INT32);
+      const int lk = local_first ? 0 : 1;
+      const UINT32 oh = outer_h32[local_first ? 1 : 0];
+      const int lv = slot->keys[lk].vec;
+      const int lc = slot->keys[lk].col;
+      const bool is_ptr = (plan->vecs[lv].kind == EB_VK_PTR);
+      const int64_t *vals = is_ptr ? NULL : (const int64_t *) plan->vecs[lv].data;
+      const unsigned char *isnull = is_ptr ? NULL : plan->vecs[lv].isnull;
+
+      for (j = 0; j < n_in; j++)
+	{
+	  int r = sel[j];
+	  if (unk[r])
+	    {
+	      sel[n++] = r;
+	      continue;
+	    }
+	  unsigned int iv = 0;
+	  int got = is_ptr ? eb_rtf_read_i32_ptr (plan, batch, lc, r, &iv)
+	    : (isnull[r] ? 0 : (iv = (unsigned int) (int) vals[r], 1));
+	  if (got < 0)
+	    {
+	      return eb_fallback (plan, "a pointed cell the batch does not decode");
+	    }
+	  seen++;
+	  if (got > 0)
+	    {
+	      UINT32 lh = eb_rtf_shiftmult32 (iv);
+	      UINT32 h32 = local_first ? eb_rtf_fold_step (lh, oh) : eb_rtf_fold_step (oh, lh);
+	      if (eb_rtf_test_hoisted (words, wmask, h32))
+		{
+		  sel[n++] = r;
+		  kept++;
+		}
+	    }
+	}
+    }
+  else
+    {
+      for (j = 0; j < n_in; j++)
+	{
+	  int r = sel[j];
+	  if (unk[r])
+	    {
+	      sel[n++] = r;
+	      continue;
+	    }
+	  unsigned int h32 = 0;
+	  bool is_null = false;
+	  for (int k = 0; k < slot->key_cnt; k++)
+	    {
+	      unsigned int tmp = 0;
+	      if (slot->keys[k].mode == EB_RTF_KEY_OUTER_VAL)
+		{
+		  tmp = outer_h32[k];
+		}
+	      else
+		{
+		  int got = eb_rtf_hash_one_key (plan, batch, &slot->keys[k], r, &tmp);
+		  if (got < 0)
+		    {
+		      return eb_fallback (plan, "a runtime filter key the batch does not decode");
+		    }
+		  if (got == 0)
+		    {
+		      is_null = true;
+		      break;
+		    }
+		}
+	      h32 = eb_rtf_fold_step (h32, tmp);
+	    }
+	  seen++;
+	  if (!is_null && eb_rtf_test_hoisted (words, wmask, h32))
+	    {
+	      sel[n++] = r;
+	      kept++;
+	    }
+	}
+    }
+
   batch->n_sel = n;
-  batch->rtf_rows += seen;
-  batch->rtf_dropped += seen - kept;
+  batch->rtf_rows[slot->entry_idx] += seen;
+  batch->rtf_dropped[slot->entry_idx] += seen - kept;
   return NO_ERROR;
 }
 
@@ -4978,23 +5961,34 @@ eb_filter (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_p, 
   memset (plan->unk, 0, (size_t) batch->n_rows);
   for (i = 0; i < plan->n_kids; i++)
     {
-      if (plan->kid_leaf[i] == EB_KID_RTF)
+      if (plan->kid_leaf[i] <= EB_KID_RTF_BASE)
 	{
+	  int slot_idx = EB_KID_RTF_BASE - plan->kid_leaf[i];
+	  const EB_RTF_SLOT *slot = &plan->rtfs[slot_idx];
 	  int rc;
 
+	  if (!slot->active)
+	    {
+	      continue;
+	    }
 	  if (batch->n_sel == 0)
 	    {
 	      break;
 	    }
-	  if (plan->vecs[plan->rtf_vec].kind != EB_VK_PTR && !plan->cols[plan->rtf_col].decoded)
+	  for (int k = 0; k < slot->key_cnt; k++)
 	    {
-	      rc = eb_extract (plan, batch, batch->sel, batch->n_sel, plan->rtf_col);
-	      if (rc != NO_ERROR)
+	      int vec = slot->keys[k].vec;
+	      int col = slot->keys[k].col;
+	      if (vec >= 0 && plan->vecs[vec].kind != EB_VK_PTR && !plan->cols[col].decoded)
 		{
-		  return rc;
+		  rc = eb_extract (plan, batch, batch->sel, batch->n_sel, col);
+		  if (rc != NO_ERROR)
+		    {
+		      return rc;
+		    }
 		}
 	    }
-	  rc = eb_rtf_kid (plan, batch);
+	  rc = eb_rtf_kid (plan, batch, slot_idx);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
@@ -5535,8 +6529,8 @@ eb_run_chunk (EXPR_BATCH_PLAN * plan, EXPR_BATCH * batch, THREAD_ENTRY * thread_
 {
   int rc, i;
 
-  batch->rtf_rows = 0;
-  batch->rtf_dropped = 0;
+  memset (batch->rtf_rows, 0, sizeof (batch->rtf_rows));
+  memset (batch->rtf_dropped, 0, sizeof (batch->rtf_dropped));
   if (batch->n_rows == 0)
     {
       batch->n_sel = 0;
@@ -5784,6 +6778,346 @@ expr_batch_proj_row (const EXPR_BATCH_PLAN * plan, int r, valptr_list_node * lis
     {
       list->eval_prog_row_external = true;
     }
+  return true;
+}
+
+bool
+expr_batch_hbuild_direct (const EXPR_BATCH_PLAN * plan)
+{
+  return plan != NULL && plan->hbuild_direct;
+}
+
+bool
+expr_batch_hbuild_all_fixed (const EXPR_BATCH_PLAN * plan)
+{
+  return plan != NULL && plan->hbuild_direct && plan->hbuild_all_fixed;
+}
+
+int
+expr_batch_hbuild_col_count (const EXPR_BATCH_PLAN * plan)
+{
+  return (plan != NULL && plan->hbuild_direct) ? plan->n_hbuild_cols : 0;
+}
+
+void
+expr_batch_hbuild_col_views (const EXPR_BATCH_PLAN * plan, EXPR_BATCH_HBUILD_COL_VIEW * views, int max_cols)
+{
+  int n = MIN (plan->n_hbuild_cols, max_cols);
+
+  for (int i = 0; i < n; i++)
+    {
+      const EB_HBUILD_COL *hc = &plan->hbuild_cols[i];
+      const EB_VEC *v = &plan->vecs[hc->vec];
+
+      views[i].kind = hc->kind;
+      views[i].dbtype = hc->dbtype;
+      views[i].is_scalar = (v->kind == EB_VK_SCALAR);
+      views[i].data = (hc->kind != EB_HBC_VAR_PACK) ? v->data : NULL;
+      views[i].isnull = (hc->kind != EB_HBC_VAR_PACK) ? v->isnull : NULL;
+    }
+}
+
+/* Hash one decoded/expression/string key vector element matching qdata_hash_scan_value(..., UINT_MAX).
+ * Returns 1 with *tmp_out set, 0 if NULL, -1 to fallback chunk atomically to the row path. */
+static inline int
+eb_hbuild_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, const EB_RTF_KEY * rk, int r,
+			unsigned int *tmp_out)
+{
+  const EB_VEC *v = &plan->vecs[rk->vec];
+
+  if (rk->mode == EB_RTF_KEY_STR)
+    {
+      return eb_rtf_hash_one_key (plan, batch, rk, r, tmp_out);
+    }
+
+  const int idx = EB_IDX (v, r);
+  if (v->isnull[idx])
+    {
+      return 0;
+    }
+
+  switch (rk->mode)
+    {
+    case EB_RTF_KEY_INT16:
+      *tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) (short) ((const int64_t *) v->data)[idx]);
+      return 1;
+
+    case EB_RTF_KEY_INT32:
+      *tmp_out = eb_rtf_shiftmult32 ((unsigned int) (int) ((const int64_t *) v->data)[idx]);
+      return 1;
+
+    case EB_RTF_KEY_INT64:
+      {
+	int64_t iv = ((const int64_t *) v->data)[idx];
+	unsigned int x = (unsigned int) (iv >> 32);
+	unsigned int y = (unsigned int) (uint64_t) iv;
+	*tmp_out = eb_rtf_shiftmult32 (x ^ y);
+	return 1;
+      }
+
+    case EB_RTF_KEY_FLOAT:
+      {
+	float fv = (float) ((const double *) v->data)[idx];
+	if (fv == 0.0f)
+	  {
+	    fv = 0.0f;
+	  }
+	else if (isnan (fv))
+	  {
+	    fv = NAN;
+	  }
+	unsigned int x = 0;
+	memcpy (&x, &fv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 (x & 0xFFFFFFF0u);
+	return 1;
+      }
+
+    case EB_RTF_KEY_DOUBLE_FROM_F:
+    case EB_RTF_KEY_DOUBLE_FROM_I:
+      {
+	double dv = (rk->mode == EB_RTF_KEY_DOUBLE_FROM_I) ? (double) ((const int64_t *) v->data)[idx]
+	  : ((const double *) v->data)[idx];
+	if (dv == 0.0)
+	  {
+	    dv = 0.0;
+	  }
+	else if (isnan (dv))
+	  {
+	    dv = NAN;
+	  }
+	unsigned int x[2];
+	memcpy (x, &dv, sizeof (x));
+	*tmp_out = eb_rtf_shiftmult32 ((x[0] & 0xFFFFFFF0u) ^ (x[1] & 0xFFFFFFF0u));
+	return 1;
+      }
+
+    case EB_RTF_KEY_NUM_FROM_I:
+    case EB_RTF_KEY_NUM_FROM_N:
+      {
+	uint128_t mag = 0;
+	int sd = rk->scale_diff;
+	if (rk->mode == EB_RTF_KEY_NUM_FROM_I)
+	  {
+	    int64_t iv = ((const int64_t *) v->data)[idx];
+	    mag = (iv < 0) ? (uint128_t) (-(__int128) iv) : (uint128_t) iv;
+	  }
+	else
+	  {
+	    int row_scale = 0;
+	    __int128 c = eb_num_signed (v, idx, &row_scale);
+	    if (sd < 0)
+	      {
+		if (row_scale < 0 || row_scale > rk->target_scale)
+		  {
+		    return -1;
+		  }
+		sd = rk->target_scale - row_scale;
+	      }
+	    mag = (c < 0) ? (uint128_t) (-c) : (uint128_t) c;
+	  }
+
+	uint128_t limit = (uint128_t) eb_pow10_i128 (rk->target_prec);
+	if (sd > 0)
+	  {
+	    uint128_t mul = (uint128_t) eb_pow10_i128 (sd);
+	    if (mul == 0 || mag > (limit - 1) / mul)
+	      {
+		return -1;
+	      }
+	    mag *= mul;
+	  }
+	if (mag >= limit)
+	  {
+	    return -1;
+	  }
+
+	unsigned char buf[DB_NUMERIC_BUF_SIZE];
+	for (int bi = DB_NUMERIC_BUF_SIZE - 1; bi >= 0; bi--)
+	  {
+	    buf[bi] = (unsigned char) (mag & 0xFFu);
+	    mag >>= 8;
+	  }
+	*tmp_out = eb_rtf_shiftmult32 (numeric_repr_fold32 (buf));
+	return 1;
+      }
+
+    default:
+      return -1;
+    }
+}
+
+int
+expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int *kept_rows, UINT32 * kept_h32,
+			      int *n_kept_out, int *n_null_out)
+{
+  const int *sel = batch->sel;
+  const int n_sel = batch->n_sel;
+  const int key_cnt = plan->n_hbuild_keys;
+  int n_kept = 0;
+  int n_null = 0;
+
+  if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT32
+      && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR)
+    {
+      const EB_VEC *v = &plan->vecs[plan->hbuild_keys[0].vec];
+      const int64_t *vals = (const int64_t *) v->data;
+      const unsigned char *isnull = v->isnull;
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  if (isnull[r])
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = eb_rtf_shiftmult32 ((unsigned int) (int) vals[r]);
+	  n_kept++;
+	}
+    }
+  else if (key_cnt == 1 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT64
+	   && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR)
+    {
+      const EB_VEC *v = &plan->vecs[plan->hbuild_keys[0].vec];
+      const int64_t *vals = (const int64_t *) v->data;
+      const unsigned char *isnull = v->isnull;
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  if (isnull[r])
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  int64_t iv = vals[r];
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = eb_rtf_shiftmult32 (((unsigned int) (iv >> 32)) ^ ((unsigned int) (uint64_t) iv));
+	  n_kept++;
+	}
+    }
+  else if (key_cnt == 2 && plan->hbuild_keys[0].mode == EB_RTF_KEY_INT32
+	   && plan->hbuild_keys[1].mode == EB_RTF_KEY_INT32
+	   && plan->vecs[plan->hbuild_keys[0].vec].kind != EB_VK_SCALAR
+	   && plan->vecs[plan->hbuild_keys[1].vec].kind != EB_VK_SCALAR)
+    {
+      const int64_t *v0 = (const int64_t *) plan->vecs[plan->hbuild_keys[0].vec].data;
+      const unsigned char *n0 = plan->vecs[plan->hbuild_keys[0].vec].isnull;
+      const int64_t *v1 = (const int64_t *) plan->vecs[plan->hbuild_keys[1].vec].data;
+      const unsigned char *n1 = plan->vecs[plan->hbuild_keys[1].vec].isnull;
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  if (n0[r] | n1[r])
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  UINT32 h0 = eb_rtf_shiftmult32 ((unsigned int) (int) v0[r]);
+	  UINT32 h1 = eb_rtf_shiftmult32 ((unsigned int) (int) v1[r]);
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = eb_rtf_fold_step (h0, h1);
+	  n_kept++;
+	}
+    }
+  else
+    {
+      for (int j = 0; j < n_sel; j++)
+	{
+	  int r = sel[j];
+	  unsigned int h32 = 0;
+	  bool is_null = false;
+	  for (int k = 0; k < key_cnt; k++)
+	    {
+	      unsigned int tmp = 0;
+	      int got = eb_hbuild_hash_one_key (plan, batch, &plan->hbuild_keys[k], r, &tmp);
+	      if (got < 0)
+		{
+		  return eb_fallback (plan, "a hash build key the batch does not hash");
+		}
+	      if (got == 0)
+		{
+		  is_null = true;
+		  break;
+		}
+	      h32 = eb_rtf_fold_step (h32, tmp);
+	    }
+	  if (is_null)
+	    {
+	      n_null++;
+	      continue;
+	    }
+	  kept_rows[n_kept] = r;
+	  kept_h32[n_kept] = h32;
+	  n_kept++;
+	}
+    }
+
+  /* Pre-validate (and decompress into scratch) any EB_STR payload columns before the consumer mutates state,
+   * guaranteeing atomic EXPR_BATCH_FALLBACK with zero partial inserts. */
+  if (!plan->hbuild_all_fixed && n_kept > 0)
+    {
+      for (int c = key_cnt; c < plan->n_hbuild_cols; c++)
+	{
+	  int col_idx = plan->hbuild_cols[c].col;
+	  if (col_idx < 0)
+	    {
+	      continue;
+	    }
+	  const EB_COL *col = &plan->cols[col_idx];
+	  for (int m = 0; m < n_kept; m++)
+	    {
+	      int r = kept_rows[m];
+	      const char *str = NULL;
+	      int len = 0;
+	      if (eb_cell_str (col, r, eb_col_loc (plan, batch, col_idx, r), &batch->layout[r], &str, &len) < 0)
+		{
+		  return eb_fallback (plan, "a string column the batch does not decode");
+		}
+	    }
+	}
+    }
+
+  *n_kept_out = n_kept;
+  *n_null_out = n_null;
+  return NO_ERROR;
+}
+
+bool
+expr_batch_hbuild_pack_col (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col_idx, int r, DB_VALUE * out)
+{
+  const EB_HBUILD_COL *hc = &plan->hbuild_cols[col_idx];
+  const EB_VEC *v = &plan->vecs[hc->vec];
+
+  if (v->etype == EB_STR)
+    {
+      const EB_COL *col = &plan->cols[hc->col];
+      const EB_VEC_SRC *vs = &plan->vsrc[hc->vec];
+      const char *str = NULL;
+      int len = 0;
+      int got = eb_cell_str (col, r, eb_col_loc (plan, batch, hc->col, r), &batch->layout[r], &str, &len);
+      assert (got >= 0);
+      if (got <= 0)
+	{
+	  db_make_null (out);
+	  return false;
+	}
+      if (hc->dbtype == DB_TYPE_CHAR)
+	{
+	  db_make_char (out, vs->precision, str, len, col->codeset, col->collation);
+	}
+      else
+	{
+	  db_make_varchar (out, vs->precision, str, len, col->codeset, col->collation);
+	}
+      return true;
+    }
+
+  if (v->isnull[EB_IDX (v, r)])
+    {
+      db_make_null (out);
+      return false;
+    }
+  eb_pack_dbv (plan, v, r, out);
   return true;
 }
 
@@ -6405,7 +7739,7 @@ expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char *why_not, i
   fprintf (fp, "%*cEXPR_BATCH: active, usecols %d (pointed %d), chunk %d rows, filter terms raw %d / row %d%s, "
 	   "shared values %d, vector steps %d, aggregates %d, pages %lld (row path %lld%s%s%s%s)\n",
 	   indent, ' ', plan->n_cols, n_pointed, plan->cap, plan->n_raw_kids, plan->n_row_kids,
-	   (plan->rtf != NULL) ? " + runtime filter" : "", plan->n_shared, plan->n_steps, plan->n_aggs,
+	   (plan->n_rtfs > 0) ? " + runtime filter" : "", plan->n_shared, plan->n_steps, plan->n_aggs,
 	   (long long) plan->pages, (long long) plan->pages_fallback, off_page, reprs,
 	   (plan->fallback_why != NULL) ? ", last: " : "", (plan->fallback_why != NULL) ? plan->fallback_why : "");
   if (plan->n_proj > 0)
@@ -6425,8 +7759,8 @@ expr_batch_reset (EXPR_BATCH * batch)
 {
   batch->n_rows = 0;
   batch->n_sel = 0;
-  batch->rtf_rows = 0;
-  batch->rtf_dropped = 0;
+  memset (batch->rtf_rows, 0, sizeof (batch->rtf_rows));
+  memset (batch->rtf_dropped, 0, sizeof (batch->rtf_dropped));
   batch->page_watcher = NULL;
 }
 
@@ -6456,50 +7790,45 @@ expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan)
     }
 }
 
-/* The runtime filter of the open that reuses the plan.  hjoin_rtf_build () makes the filter once per run of its
- * join and hjoin_rtf_release () frees it once the target's scans are closed, so a plan built under one run of the
- * join may be opened again under the next (the join inside a correlated subquery) with another filter, or none.
- * rtf_contains marks a plan built with the filter's term (eb_build_rtf_leaf () alone sets it): a plan built with
- * the term takes a filter whose keys compare as its key column does (both DATE, or both integers) and declines
- * none; a plan built without one takes none.  The term is the chain's last (eb_build_rtf_leaf ()); the array has
- * room for it from the build. */
-bool
-expr_batch_plan_rebind (EXPR_BATCH_PLAN * plan, const struct hjoin_runtime_filter *rtf, bool rtf_is_date,
-			EXPR_BATCH_RTF_CONTAINS rtf_contains)
+void
+expr_batch_plan_reset_consts (EXPR_BATCH_PLAN * plan)
 {
-  bool built_with_rtf = (plan->rtf_contains != NULL);
-
-  if ((rtf != NULL) != built_with_rtf)
+  if (plan != NULL)
     {
-      return false;
+      plan->consts_loaded = false;
+      plan->consts_why = NULL;
     }
-  if (rtf == NULL)
+}
+
+/* Check whether a cached batch plan can be reused with the current open's runtime filter list.
+ * Plans with runtime filters are rebuilt per open so entry->in_batch flags, domains, and filter
+ * pointers stay exact. */
+bool
+expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_list)
+{
+  bool has_rtf = (rtf_list != NULL && rtf_list->count > 0);
+
+  if (plan->n_rtfs == 0 && !has_rtf)
     {
       return true;
     }
-  if (rtf_contains == NULL || (plan->vecs[plan->rtf_vec].dbtype == DB_TYPE_DATE) != rtf_is_date)
-    {
-      return false;
-    }
-  plan->rtf = rtf;
-  plan->rtf_contains = rtf_contains;
-  if (plan->n_kids == 0 || plan->kid_leaf[plan->n_kids - 1] != EB_KID_RTF)
-    {
-      /* the term expr_batch_plan_rtf_off () took out comes back for the new filter */
-      plan->kid_leaf[plan->n_kids++] = EB_KID_RTF;
-    }
-  return true;
+  /* Plans with runtime filters are rebuilt per open so entry->in_batch flags, domains, and filter pointers
+   * always match the active execution cleanly. */
+  return false;
 }
 
-/* The runtime filter's term is the chain's last (eb_build_rtf_leaf ()): dropping it from the count takes it out
- * of eb_filter ()'s loop, and the next chunk runs the other terms alone; the plan keeps its key column and the
- * term's slot, so a later open may bring it back (expr_batch_plan_rebind ()). */
 void
-expr_batch_plan_rtf_off (EXPR_BATCH_PLAN * plan)
+expr_batch_plan_rtf_off_mask (EXPR_BATCH_PLAN * plan, unsigned int disabled_mask)
 {
-  if (plan != NULL && plan->rtf != NULL && plan->n_kids > 0 && plan->kid_leaf[plan->n_kids - 1] == EB_KID_RTF)
+  if (plan == NULL || disabled_mask == 0)
     {
-      plan->n_kids--;
-      plan->rtf = NULL;
+      return;
+    }
+  for (int s = 0; s < plan->n_rtfs; s++)
+    {
+      if ((disabled_mask & (1u << plan->rtfs[s].entry_idx)) != 0)
+	{
+	  plan->rtfs[s].active = false;
+	}
     }
 }
