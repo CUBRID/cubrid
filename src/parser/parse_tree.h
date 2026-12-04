@@ -1360,6 +1360,7 @@ typedef UINT64 PT_HINT_ENUM;
 #define  PT_HINT_ROW_SNAPSHOT			(1ULL << 48)	/* read the rows a constant filter selects while planning,
 								 * even with row_snapshot_max_rows=0 (CBRD-27478) */
 #define  PT_HINT_NO_ROW_SNAPSHOT		(1ULL << 49)	/* do not read them (CBRD-27478) */
+#define  PT_HINT_NO_PUSH_GROUP_BY		(1ULL << 50)	/* do not group tables before the join (CBRD-28183) */
 
 /* Codes for error messages */
 typedef enum
@@ -1742,6 +1743,7 @@ typedef enum
  */
 
 typedef struct parser_string_block PARSER_STRING_BLOCK;	/* defined in parse_tree.c */
+typedef struct parser_node_pool PARSER_NODE_POOL;	/* defined in parse_tree.c */
 
 typedef struct parser_varchar PARSER_VARCHAR;
 
@@ -4230,6 +4232,8 @@ struct parser_context
 				 * printing on their false where values (PT_VALUE_INFO.false_query) as long as the trees
 				 * that hold the values, so freed only with the parser (parser_free_parser ()) */
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
+  PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
+				 * of the context (do_prepare_subquery) shares it */
 
   char *error_buffer;		/* for parse error messages */
 
