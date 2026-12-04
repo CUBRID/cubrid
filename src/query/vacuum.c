@@ -6095,8 +6095,13 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 
       /* A transaction restored in the 2PC prepared state is active again, and the global oldest visible MVCCID is not
        * newer than its MVCCID. Its records may be in an earlier block, so the MVCCIDs of this block do not show it,
-       * but it was active when this block was logged: the run-time oldest of the block was not newer than it either. */
-      if (MVCCID_IS_VALID (global_oldest_visible) && MVCC_ID_PRECEDES (global_oldest_visible, data.oldest_visible_mvccid))
+       * but it was active when this block was logged: the run-time oldest of the block was not newer than it either.
+       * Bounding by the global oldest keeps the entries ordered: the oldest of the last saved entry was not newer than
+       * the global oldest when that block was logged, and the global oldest now is not older than that. A transaction
+       * restored here was active then, so its MVCCID was not older than that global oldest, or it started later, with a
+       * newer MVCCID. vacuum_verify_vacuum_data_debug () checks the same for the saved entries. */
+      if (MVCCID_IS_VALID (global_oldest_visible)
+	  && MVCC_ID_PRECEDES (global_oldest_visible, data.oldest_visible_mvccid))
 	{
 	  data.oldest_visible_mvccid = global_oldest_visible;
 	}

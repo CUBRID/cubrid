@@ -88,7 +88,7 @@
   ((OID_ISTEMP(oid)) ? (unsigned int)(-((oid)->pageid) % htsize) :\
                        lock_get_hash_value(oid, htsize))
 
-/* Object-lock hash bucket count = num_concurrent_trans * k * lock_escalation, clamped to
+/* Object-lock hash bucket count = num_trans * k * lock_escalation, clamped to
  * [initial_object_locks, LK_OBJ_HASH_SIZE_MAX = 2^23 buckets = 64 MB at 8 B/slot].
  * k = 3/1000 reproduces the legacy num_trans * 300 at the default lock_escalation. */
 #define LK_OBJ_HASH_SIZE_RATIO_NUM 3
@@ -140,7 +140,6 @@ struct lk_config
   int tran_local_pool_max_size;
 
   /* Object lock hash table/freelist sizing. */
-  int num_concurrent_trans;	/* transactions that can work at once; num_trans also counts prepared ones */
   int initial_object_locks;
   int object_res_block_count;
   int object_entry_block_count;
@@ -577,6 +576,9 @@ struct lk_global_data
 
   /* transaction lock table */
   LK_TRAN_LOCK *tran_lock_table;	/* transaction lock hold table */
+  /* indices tran_lock_table and TWFG_node hold: every index the transaction table can hand out, prepared 2PC
+   * branches included. config.num_trans counts the transactions that work. */
+  int num_tran_indices;
 
   /* deadlock detection related fields */
   pthread_mutex_t DL_detection_mutex;
@@ -605,6 +607,7 @@ struct lk_global_data
     , m_obj_hash_table {}
     , obj_free_entry_list LF_FREELIST_INITIALIZER
     , tran_lock_table (NULL)
+    , num_tran_indices (0)
     , DL_detection_mutex PTHREAD_MUTEX_INITIALIZER
     , last_deadlock_run { 0, 0 }
     , TWFG_node (NULL)
@@ -1377,17 +1380,18 @@ lock_initialize_tran_lock_table (void)
   int error_code;
 
   /* allocate memory space for transaction lock table */
-  lk_Gl.tran_lock_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans);
+  lk_Gl.num_tran_indices = MAX_NTRAN_INDICES;
+  lk_Gl.tran_lock_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices);
   if (lk_Gl.tran_lock_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) (SIZEOF_LK_TRAN_LOCK * lk_Gl.config.num_trans));
+	      (size_t) (SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   lk_Gl.init_state.tran_lock_table_initialized = true;
 
   /* initialize all the entries of transaction lock table */
-  for (i = 0; i < lk_Gl.config.num_trans; i++)
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
     {
       error_code = lock_initialize_tran_lock_slot (&lk_Gl.tran_lock_table[i], i);
       if (error_code != NO_ERROR)
@@ -1518,12 +1522,11 @@ lock_make_default_config (void)
   {
   };
 
-  /* Transaction lock table sizing: indexed by transaction index. */
-  config.num_trans = MAX_NTRAN_INDICES;
+  /* Transaction lock table sizing. */
+  config.num_trans = MAX_NTRANS;
   config.tran_local_pool_max_size = DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
 
   /* Object lock hash table/freelist sizing. */
-  config.num_concurrent_trans = MAX_NTRANS;
   config.initial_object_locks = 10000;
   config.object_res_block_count = 2;
   config.object_entry_block_count = 1;
@@ -1535,7 +1538,8 @@ lock_make_default_config (void)
   config.max_deadlock_victims = 300;
   config.min_twfg_edge_count = 200;
   config.mid_twfg_edge_count = 1000;
-  config.max_twfg_edge_count = config.num_trans * config.num_trans;
+  /* an edge goes from a waiter, a transaction that works, to a holder, which may be a prepared 2PC branch */
+  config.max_twfg_edge_count = config.num_trans * MAX_NTRAN_INDICES;
 
   /* Optional diagnostics toggled at initialization time. */
 #if defined(CUBRID_DEBUG)
@@ -1570,7 +1574,7 @@ lock_make_runtime_config (void)
   const char *env_value;
 
   /* Derived sizing. */
-  runtime_config.max_twfg_edge_count = runtime_config.num_trans * runtime_config.num_trans;
+  runtime_config.max_twfg_edge_count = runtime_config.num_trans * MAX_NTRAN_INDICES;
   runtime_config.object_res_block_size =
     (int) MAX ((runtime_config.initial_object_locks * runtime_config.object_res_ratio) /
 	       runtime_config.object_res_block_count, 1);
@@ -1628,8 +1632,7 @@ lock_initialize_object_lock_structures (void)
    * lock_escalation online does not resize this array. */
   const int lock_escalation = prm_get_integer_value (PRM_ID_LK_ESCALATION_AT);
   const INT64 scaled_buckets =
-    (INT64) lk_Gl.config.num_concurrent_trans * lock_escalation * LK_OBJ_HASH_SIZE_RATIO_NUM /
-    LK_OBJ_HASH_SIZE_RATIO_DEN;
+    (INT64) lk_Gl.config.num_trans * lock_escalation * LK_OBJ_HASH_SIZE_RATIO_NUM / LK_OBJ_HASH_SIZE_RATIO_DEN;
   const int obj_hash_size = (int) MAX (lk_Gl.config.initial_object_locks, MIN (scaled_buckets, LK_OBJ_HASH_SIZE_MAX));
 
   lk_Obj_lock_res_desc.max_alloc_cnt = lock_escalation;
@@ -1672,15 +1675,15 @@ lock_initialize_deadlock_detection (void)
   gettimeofday (&lk_Gl.last_deadlock_run, NULL);
 
   /* allocate transaction WFG node table */
-  lk_Gl.TWFG_node = (LK_WFG_NODE *) malloc (SIZEOF_LK_WFG_NODE * lk_Gl.config.num_trans);
+  lk_Gl.TWFG_node = (LK_WFG_NODE *) malloc (SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
   if (lk_Gl.TWFG_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) (SIZEOF_LK_WFG_NODE * lk_Gl.config.num_trans));
+	      (size_t) (SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   /* initialize transaction WFG node table */
-  for (i = 0; i < lk_Gl.config.num_trans; i++)
+  for (i = 0; i < lk_Gl.num_tran_indices; i++)
     {
       lk_Gl.TWFG_node[i].DL_victim = false;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = false;
@@ -1729,10 +1732,10 @@ lock_initialize_deadlock_detection (void)
  *     it. realloc is the only failure point here, which is why the caller grows
  *     this table first. The new range gets the same three fields
  *     lock_initialize_deadlock_detection() sets; lock_detect_local_deadlock()
- *     lays the rest over [1, num_trans) at the start of every run.
+ *     lays the rest over [1, num_tran_indices) at the start of every run.
  *
  *     TWFG_edge_storage is not touched: it is not indexed by tran_index and grows
- *     on demand in lock_add_WFG_edge(). Only its ceiling follows num_trans.
+ *     on demand in lock_add_WFG_edge(). Only its ceiling follows num_tran_indices.
  */
 static int
 lock_expand_twfg_node (int total_indices)
@@ -1749,7 +1752,7 @@ lock_expand_twfg_node (int total_indices)
     }
   lk_Gl.TWFG_node = new_node;
 
-  for (i = lk_Gl.config.num_trans; i < total_indices; i++)
+  for (i = lk_Gl.num_tran_indices; i < total_indices; i++)
     {
       lk_Gl.TWFG_node[i].DL_victim = false;
       lk_Gl.TWFG_node[i].checked_by_deadlock_detector = false;
@@ -7104,7 +7107,7 @@ lock_expand_tran_lock_table (int total_indices)
       return NO_ERROR;
     }
 
-  if (total_indices <= lk_Gl.config.num_trans)
+  if (total_indices <= lk_Gl.num_tran_indices)
     {
       return NO_ERROR;
     }
@@ -7126,12 +7129,12 @@ lock_expand_tran_lock_table (int total_indices)
     }
 
   /* Publish the new size only after every table has reached it. A table larger than
-   * num_trans is harmless; num_trans larger than a table is the defect being fixed. */
-  lk_Gl.config.num_trans = total_indices;
+   * num_tran_indices is harmless; num_tran_indices larger than a table is the defect being fixed. */
+  lk_Gl.num_tran_indices = total_indices;
 
   /* Derive max_twfg_edge_count the way lock_make_runtime_config() does, keeping its
    * invariant against mid_twfg_edge_count. 64-bit intermediate avoids overflow. */
-  max_twfg_edge_count = total_indices;
+  max_twfg_edge_count = lk_Gl.config.num_trans;
   max_twfg_edge_count *= total_indices;
   lk_Gl.config.max_twfg_edge_count = (int) MIN (max_twfg_edge_count, INT_MAX);
   if (lk_Gl.config.max_twfg_edge_count < lk_Gl.config.mid_twfg_edge_count)
@@ -7159,7 +7162,7 @@ lock_get_tran_index_capacity (void)
 #if !defined(SERVER_MODE)
   return 0;
 #else /* !defined(SERVER_MODE) */
-  return lk_Gl.tran_lock_table == NULL ? 0 : lk_Gl.config.num_trans;
+  return lk_Gl.tran_lock_table == NULL ? 0 : lk_Gl.num_tran_indices;
 #endif /* !defined(SERVER_MODE) */
 }
 
@@ -10898,7 +10901,7 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
   /* initialize transaction WFG node table.. The current transaction might be old deadlock victim. And, the transaction
    * may have not been aborted, until now. Even if the transaction(old deadlock victim) has not been aborted, set
    * checked_by_deadlock_detector of the transaction to true. */
-  for (i = 1; i < lk_Gl.config.num_trans; i++)
+  for (i = 1; i < lk_Gl.num_tran_indices; i++)
     {
       lk_Gl.TWFG_node[i].first_edge = -1;
       lk_Gl.TWFG_node[i].tran_edge_seq_num = 0;
@@ -11051,12 +11054,12 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
    * deadlock detection and victim selection
    */
 
-  for (k = 1; k < lk_Gl.config.num_trans; k++)
+  for (k = 1; k < lk_Gl.num_tran_indices; k++)
     {
       TWFG_node[k].current = TWFG_node[k].first_edge;
       TWFG_node[k].ancestor = -1;
     }
-  for (k = 1; k < lk_Gl.config.num_trans; k++)
+  for (k = 1; k < lk_Gl.num_tran_indices; k++)
     {
       if (TWFG_node[k].current == -1)
 	{
@@ -11712,7 +11715,7 @@ xlock_dump (THREAD_ENTRY * thread_p, FILE * outfp, int is_contention)
 
   /* Dump some information about all transactions */
   fprintf (outfp, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOCK, MSGCAT_LK_NEWLINE));
-  for (tran_index = 0; tran_index < lk_Gl.config.num_trans; tran_index++)
+  for (tran_index = 0; tran_index < lk_Gl.num_tran_indices; tran_index++)
     {
       if (logtb_find_client_name_host_pid (tran_index, &client_prog_name, &client_user_name, &client_host_name,
 					   &client_pid) != NO_ERROR)

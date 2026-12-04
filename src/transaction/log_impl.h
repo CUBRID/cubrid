@@ -1131,6 +1131,7 @@ extern void logtb_undefine_trantable (THREAD_ENTRY * thread_p);
 extern int logtb_get_number_assigned_tran_indices (void);
 extern int logtb_get_number_of_total_tran_indices (void);
 extern int logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p);
+extern int logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);

@@ -1030,23 +1030,40 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
  * Note: Recovery restores the prepared transactions that wait for their decision, and they keep their indices.
  *       The table holds NUM_PREPARED_TRANS indices for them on top of the connections, but a restart with a lower
  *       max_prepared_transactions or max_clients than the server had can restore more of them. Recovery grows the
- *       table only when one of them finds it full, so the restored transactions can leave no index or fewer than
+ *       table only for the transactions it finds, so the restored transactions can leave no index or fewer than
  *       the connections need, and the restart then fails on its first index (boot_restart_server ()).
  *       Called once recovery is done and before the server counts as restarted, while the table can still grow.
  */
 int
 logtb_keep_free_indices_after_recovery (THREAD_ENTRY * thread_p)
 {
-  int num_free;
+  return logtb_rv_keep_free_indices (thread_p, NUM_NON_SYSTEM_TRANS);
+}
+
+/*
+ * logtb_rv_keep_free_indices - grow the transaction table during recovery, at once, to have a number of free indices
+ *
+ * return: NO_ERROR, or an error when the table cannot grow
+ *
+ *   num_free(in): free indices wanted
+ *
+ * Note: Each growth reallocates every table indexed by transaction index (see logtb_expand_trantable ()), so recovery
+ *       grows the table to the size it knows it needs rather than a quarter at a time: the analysis does it for the
+ *       transactions of the checkpoint record, and logtb_keep_free_indices_after_recovery () for the connections.
+ */
+int
+logtb_rv_keep_free_indices (THREAD_ENTRY * thread_p, int num_free)
+{
+  int num_unassigned;
   int error_code = NO_ERROR;
 
   assert (log_Gl.rcv_phase != LOG_RESTARTED);
 
   TR_TABLE_CS_ENTER (thread_p);
-  num_free = NUM_TOTAL_TRAN_INDICES - NUM_ASSIGNED_TRAN_INDICES;
-  if (num_free < NUM_NON_SYSTEM_TRANS)
+  num_unassigned = NUM_TOTAL_TRAN_INDICES - NUM_ASSIGNED_TRAN_INDICES;
+  if (num_unassigned < num_free)
     {
-      error_code = logtb_expand_trantable (thread_p, NUM_NON_SYSTEM_TRANS - num_free);
+      error_code = logtb_expand_trantable (thread_p, num_free - num_unassigned);
     }
   TR_TABLE_CS_EXIT (thread_p);
 
@@ -1121,8 +1138,9 @@ logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE stat
 #endif /* SERVER_MODE */
 
       /* Grow by a quarter, at least one. Each growth reallocates every table indexed by transaction index, so it
-       * does not grow one at a time, and recovery tops the free indices up only once it is done
-       * (logtb_keep_free_indices_after_recovery ()). */
+       * does not grow one at a time. Recovery grows the table at once for the transactions of the checkpoint record
+       * and for the connections (logtb_rv_keep_free_indices ()); this is left for the transactions that began after
+       * the checkpoint. */
       i = MAX (1, (int) (((float) NUM_TOTAL_TRAN_INDICES * LOG_EXPAND_TRANTABLE_RATIO) + 0.5));
       if (logtb_expand_trantable (thread_p, i) != NO_ERROR)
 	{

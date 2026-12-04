@@ -19602,6 +19602,7 @@ heap_chnguess_get (THREAD_ENTRY * thread_p, const OID * oid, int tran_index)
       return NULL_CHN;
     }
 
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
   /* an index beyond the bitmap misses; see heap_chnguess_put () */
   if (heap_Guesschn != NULL && tran_index < heap_Guesschn->num_clients)
     {
@@ -19650,6 +19651,7 @@ heap_chnguess_put (THREAD_ENTRY * thread_p, const OID * oid, int tran_index, int
    * (in-doubt 2PC branches, logtb_expand_trantable ()), and the cache does not follow, so an index beyond it is not
    * cached: the guess is only a hint, and a miss makes the client fetch the object. num_clients does not change
    * once the cache is made. */
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
   if (tran_index >= heap_Guesschn->num_clients)
     {
       return NULL_CHN;
@@ -19755,6 +19757,7 @@ heap_chnguess_clear (THREAD_ENTRY * thread_p, int tran_index)
       return;
     }
 
+  assert (tran_index < logtb_get_number_of_total_tran_indices ());
   /* an index beyond the bitmap has nothing cached; see heap_chnguess_put () */
   if (heap_Guesschn != NULL && tran_index < heap_Guesschn->num_clients)
     {

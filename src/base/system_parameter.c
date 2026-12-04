@@ -5855,7 +5855,7 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
   /* The transaction table keeps this many indices for 2PC branches that are prepared and wait for their decision,
-   * on top of the max_clients connections. 0 takes 10 percent of max_clients (at least 1); see NUM_PREPARED_TRANS. */
+   * on top of the max_clients connections. 0 takes 20 percent of max_clients (at least 1); see NUM_PREPARED_TRANS. */
   {PRM_ID_MAX_PREPARED_TRANSACTIONS,
    PRM_NAME_MAX_PREPARED_TRANSACTIONS,
    (PRM_FOR_SERVER),

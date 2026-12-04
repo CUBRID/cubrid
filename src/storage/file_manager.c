@@ -9511,8 +9511,11 @@ file_tempcache_init (void)
   size_t memsize = 0;
 #if defined (SERVER_MODE)
   int ntrans = logtb_get_number_of_total_tran_indices () + 1;
+  /* the free entries are a cache for the transactions that work, as in develop sized before 2PC branches had indices */
+  int nworking = MAX_NTRANS + 1;
 #else
   int ntrans = 1;
+  int nworking = 1;
 #endif
 
   /* file_Tempcache.tran_files cannot be NULL if file_Tempcache is initialized */
@@ -9520,7 +9523,7 @@ file_tempcache_init (void)
 
   /* initialize free entry list... used to avoid entry allocation/deallocation */
   file_Tempcache.free_entries = NULL;
-  file_Tempcache.nfree_entries_max = ntrans * 8;	/* I set 8 per transaction, maybe there is a better value */
+  file_Tempcache.nfree_entries_max = nworking * 8;	/* I set 8 per transaction, maybe there is a better value */
   file_Tempcache.nfree_entries = 0;
 
   /* initialize temporary file cache. we keep two separate lists for numerable and regular files */
@@ -9601,7 +9604,6 @@ file_tempcache_expand (int total_indices)
     }
 
   file_Tempcache.ntran_files = ntrans;
-  file_Tempcache.nfree_entries_max = ntrans * 8;	/* same per transaction budget as init */
 
   return NO_ERROR;
 }
