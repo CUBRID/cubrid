@@ -55,6 +55,7 @@ set(SA_MODE_TESTS
   test_oos_tde_gate
   test_oos_boundaries
   test_oos_workspace
+  test_oos_spacedb
 )
 
 foreach(test_name ${SA_MODE_TESTS})
@@ -362,6 +363,8 @@ add_test(NAME test_oos_remove_file COMMAND test_oos_remove_file)
 add_test(NAME test_oos_bestspace COMMAND test_oos_bestspace)
 # growth-gate incremental sweep: delete bursts must not grow the OOS file on re-insert (CBRD-26786).
 add_test(NAME test_oos_growth_sweep COMMAND test_oos_growth_sweep)
+# spacedb counts FILE_OOS under its own OOS category, not under HEAP, and its reply carries it (CBRD-27350).
+add_test(NAME test_oos_spacedb COMMAND test_oos_spacedb)
 # pure-logic test for separating record metadata from MVCC lifecycle flags.
 add_test(NAME test_oos_record_flags COMMAND test_oos_record_flags)
 # Allocation failures are simulated within this binary; it needs no database fixture.
@@ -374,7 +377,7 @@ add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
 set_tests_properties(test_oos_record_flags test_byte_span_writer test_oos_tde_gate PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
-  test_oos_delete test_oos_remove_file test_oos_bestspace test_oos_growth_sweep
+  test_oos_delete test_oos_remove_file test_oos_bestspace test_oos_growth_sweep test_oos_spacedb
   PROPERTIES FIXTURES_REQUIRED OOS_DB RESOURCE_LOCK OOS_SHARED_UNITTESTDB TIMEOUT 30
 )
 set_tests_properties(test_oos test_oos_identity_stamp test_oos_eager_diagnostics test_oos_reclaim

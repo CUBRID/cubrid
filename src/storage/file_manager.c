@@ -12549,9 +12549,8 @@ file_tracker_item_spacedb (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FILE_
       spacedb_ftype = SPACEDB_INDEX_FILE;
       break;
     case FILE_OOS:
-      /* OOS is table-owned storage, but FILE_OOS has no separate SPACEDB category. Fold it into heap totals to keep
-       * the spacedb wire/output format stable; a dedicated OOS line requires a separate output/protocol change. */
-      spacedb_ftype = SPACEDB_HEAP_FILE;
+      /* OOS file of a heap; counted apart from the heap file itself */
+      spacedb_ftype = SPACEDB_OOS_FILE;
       break;
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:
