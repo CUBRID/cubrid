@@ -2585,16 +2585,26 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
     }
   free_and_init (malloc_io_page_p);
 
-  /* Flush the DWB copy of the header page here: disk_format writes the header page of a temporary purpose volume
-   * directly after this. */
 #if !defined(CS_MODE)
+  /* This also writes out the DWB copy of the header page before disk_format writes the final header page directly
+   * (after restart, the page buffer does not use DWB for a volume with temporary purposes). */
   if (dwb_synchronize (thread_p, vol_fd, vlabel) != vol_fd)
-#else
-  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
-#endif
     {
       success = ER_FAILED;
     }
+  /* dwb_synchronize synchronizes only the volumes of the pages in DWB. Synchronize the pages written directly by
+   * fileio_write_or_add_to_dwb. */
+  else if (dwb_is_created () && pgbuf_is_temporary_purpose_volume (fileio_get_volume_id (vol_fd))
+	   && fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
+    {
+      success = ER_FAILED;
+    }
+#else
+  if (fileio_synchronize (thread_p, vol_fd, vlabel, true) != vol_fd)
+    {
+      success = ER_FAILED;
+    }
+#endif
 
   return success;
 }
@@ -3714,10 +3724,11 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
 	  io_page_p->prv.volid = vol_info_p->volid;
 	  io_page_p->prv.pageid = page_id;
 
-	  /* The pages of a volume with temporary purposes are not used by recovery, so they are written directly like
-	   * the page buffer does (see pgbuf_bcb_flush_with_wal). The header page still goes to DWB. The caller must
-	   * synchronize the volume after writing such pages, since DWB synchronizes only the volumes of its own
-	   * pages. */
+	  /* The pages of a volume with temporary purposes are not used by recovery, so they are written directly by
+	   * the same rule as the page buffer (see pgbuf_bcb_flush_with_wal; false until the database is restarted).
+	   * Unlike the page buffer, this function still puts the header page to DWB. The caller must synchronize the
+	   * volume after writing such pages, since DWB synchronizes only the volumes of its own pages
+	   * (see fileio_reset_volume). */
 	  if (page_id == DISK_VOLHEADER_PAGE || !pgbuf_is_temporary_purpose_volume (vol_info_p->volid))
 	    {
 	      error_code = dwb_add_page (thread_p, io_page_p, &vpid, ensure_metadata, &p_dwb_slot);

@@ -801,10 +801,10 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   (void) pgbuf_flush_all (thread_p, volid);
   (void) dwb_synchronize (thread_p, vdes, vol_fullname);
 
-  if (vol_purpose == DB_TEMPORARY_DATA_PURPOSE && ext_info->voltype == DB_PERMANENT_VOLTYPE)
+  if (ext_info->voltype == DB_PERMANENT_VOLTYPE && dwb_is_created () && pgbuf_is_temporary_purpose_volume (volid))
     {
-      /* the pages of a volume with temporary purposes, including the header page flushed above, bypass DWB, and
-       * dwb_synchronize does not synchronize a volume that has no page in DWB. synchronize the volume directly. */
+      /* the page buffer flushed the final header page above without DWB, and dwb_synchronize does not synchronize a
+       * volume that has no page in DWB. synchronize the volume directly. */
       if (fileio_synchronize (thread_p, vdes, vol_fullname, true) != vdes)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
