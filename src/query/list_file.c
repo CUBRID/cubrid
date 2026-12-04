@@ -3844,19 +3844,25 @@ qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, 
  *           error
  *   key_info_p(in): with nk_nkeys > 0
  *   rec(in): the sort record
- *   dest(out): its first cap bytes (fewer when it is shorter)
+ *   key(in), pos(in): start with the key of this index, whose bytes start at pos (0 and 0 for the whole key; the
+ *                     bytes of each key are told apart from those of a longer value, so records whose first pos bytes
+ *                     are equal have their keys start at the same places there)
+ *   key_start(out): if not NULL, where the bytes of each key from key on start, for the keys started before cap
+ *   dest(out): bytes [pos, cap) of the normalized key (fewer when it is shorter)
  *   cap(in): how many bytes are wanted
  */
 int
-qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, unsigned char *dest, int cap)
+qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
+		   unsigned char *dest, int cap)
 {
   const SORT_REC *sort_rec = (const SORT_REC *) rec;
   QFILE_TUPLE_RECORD slot = QFILE_TUPLE_RECORD_INITIALIZER;
   const char *data;
-  int pos = 0, len, i;
+  int len, i;
   bool is_null;
 
   assert (key_info_p->nk_nkeys > 0);
+  assert (key >= 0 && key < key_info_p->nk_nkeys && pos >= 0);
 
   if (key_info_p->use_original)
     {
@@ -3865,8 +3871,12 @@ qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, unsigned ch
 					   &key_info_p->key_tl);
     }
 
-  for (i = 0; i < key_info_p->nk_nkeys && pos <= cap; i++)
+  for (i = key; i < key_info_p->nk_nkeys && pos <= cap; i++)
     {
+      if (key_start != NULL)
+	{
+	  key_start[i] = pos;
+	}
       if (key_info_p->use_original)
 	{
 	  data = qfile_slot_get_column_data (&slot, i, &len, &is_null);
@@ -3885,6 +3895,34 @@ qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, unsigned ch
     }
 
   return pos;
+}
+
+/*
+ * qfile_sort_rec_same_keys () - whether two sort records hold the same key bytes, so their keys are equal; false when
+ *   that is not known cheaply (the keys may still be equal)
+ */
+bool
+qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2)
+{
+  const char *t1, *t2;
+  int len, hdr;
+
+  if (!key_info_p->use_original)
+    {
+      return false;
+    }
+
+  /* P_sort_key: the key mini tuples; the length word (with the null flag) and the bytes past the header, which hold
+   * the null bitmap and the key values (bytes that only pad may differ: then false) */
+  t1 = PTR_ALIGN (&(((const SORT_REC *) rec1)->s.original.body[0]), MAX_ALIGNMENT);
+  t2 = PTR_ALIGN (&(((const SORT_REC *) rec2)->s.original.body[0]), MAX_ALIGNMENT);
+  if (OR_GET_INT (t1 + QFILE_TUPLE_LENGTH_OFFSET) != OR_GET_INT (t2 + QFILE_TUPLE_LENGTH_OFFSET))
+    {
+      return false;
+    }
+  len = QFILE_GET_TUPLE_LENGTH (t1);
+  hdr = key_info_p->key_tl.hdr_size;
+  return memcmp (t1 + hdr, t2 + hdr, len - hdr) == 0;
 }
 
 /*

@@ -1180,7 +1180,9 @@ sort_run_merge (char **low, char **high, SORT_STACK * st_p, SORT_CMP_FUNC * comp
  *     the bytes all its entries share, a smaller one is split in three on the key prefix;
  *   - small groups, and entries whose normalized key ends in the group, are ordered with a whole comparison: the key
  *     prefix and the length, and the comparator where those cannot tell.
- * Input already in order (or in reverse order) is found with one pass and not sorted.
+ * Input already in order (or in reverse order) is found with one pass and not sorted. The same pass finds records whose
+ * keys equal those of the record before them (the rows of a GROUP BY that a join gives one after another, for one):
+ * only the first of each such run is sorted, and the others are put back after it.
  *
  * Two entries that end in different groups differ in their normalized keys, so the keys of two records can only be
  * equal within a group ordered with a whole comparison; that group marks them (SORT_NK_EQ_PREV).
@@ -1196,6 +1198,8 @@ sort_run_merge (char **low, char **high, SORT_STACK * st_p, SORT_CMP_FUNC * comp
 #define SORT_NK_PFX_SIZE        ((int) sizeof (UINT64))
 #define SORT_NK_LEN_LONGER      0xFF	/* len: the normalized key goes on past the key prefix */
 #define SORT_NK_EQ_PREV         0x01	/* flags: its keys equal those of the entry before it */
+#define SORT_NK_RUN_MAX         UINT8_MAX	/* the most records a run of equal keys in a row stands for (run) */
+#define SORT_NK_PROBE_MIN       64	/* comparator calls before the pass for equal neighbours may stop calling it */
 
 #if defined(__GNUC__)
 #define SORT_NK_NOINLINE        __attribute__ ((noinline))
@@ -1211,7 +1215,7 @@ struct sort_nk_ent
   UINT8 win;			/* where pfx starts in the normalized key */
   UINT8 len;			/* the length of the normalized key when it ends by win + 8, else SORT_NK_LEN_LONGER */
   UINT8 flags;			/* SORT_NK_EQ_PREV */
-  UINT8 unused;
+  UINT8 run;			/* while sorting the first entries of runs of equal keys in a row: the records the run has */
 };
 
 /* The entries come out of the sort buffer, so the sort keeps to its size: they take the slots of otherbase and
@@ -1238,12 +1242,18 @@ struct sort_nk_ctx
 
 /*
  * sort_nk_load () - build the key prefix of the entries from byte win of their normalized keys
+ *   The entries share the bytes before win, so their keys start at the same places there: the bytes from the key
+ *   that win falls in are built for each entry, not those before it.
+ *   same_prev(in): an entry marked SORT_NK_EQ_PREV has the keys of the one before it and takes its key prefix
  */
 static SORT_NK_NOINLINE int
-sort_nk_load (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int win)
+sort_nk_load (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int win, bool same_prev)
 {
   unsigned char buf[QFILE_SORT_NK_MAX_SIZE + SORT_NK_PFX_SIZE];
+  int key_start[QFILE_SORT_NK_MAX_SIZE + SORT_NK_PFX_SIZE + 1];
   int cap = win + SORT_NK_PFX_SIZE;
+  int nstart = MIN (ctx->key_info->nk_nkeys, (int) (sizeof (key_start) / sizeof (key_start[0])));
+  int key = 0, pos = 0;
   long i;
   int len, k;
   UINT64 v;
@@ -1251,11 +1261,45 @@ sort_nk_load (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int win)
   assert (cap <= (int) sizeof (buf));
   for (i = 0; i < n; i++)
     {
-      len = qfile_sort_rec_nk (ctx->key_info, ctx->base[e[i].idx], buf, cap);
+      if (same_prev && i > 0 && (e[i].flags & SORT_NK_EQ_PREV))
+	{
+	  e[i].pfx = e[i - 1].pfx;
+	  e[i].win = e[i - 1].win;
+	  e[i].len = e[i - 1].len;
+	  continue;
+	}
+      if (i == 0)
+	{
+	  /* a key that starts at pos is started before cap, and pos >= the index of the key */
+	  for (k = 0; k < nstart; k++)
+	    {
+	      key_start[k] = INT_MAX;
+	    }
+	  len = qfile_sort_rec_nk (ctx->key_info, ctx->base[e[i].idx], 0, 0, key_start, buf, cap);
+	  for (k = 0; k < nstart && key_start[k] <= win; k++)
+	    {
+	      key = k;
+	      pos = key_start[k];
+	    }
+	}
+      else
+	{
+	  len = qfile_sort_rec_nk (ctx->key_info, ctx->base[e[i].idx], key, pos, NULL, buf, cap);
+	}
       if (len < 0)
 	{
 	  return ER_FAILED;
 	}
+#if !defined(NDEBUG)
+      {
+	unsigned char whole[QFILE_SORT_NK_MAX_SIZE + SORT_NK_PFX_SIZE];
+	int whole_len = qfile_sort_rec_nk (ctx->key_info, ctx->base[e[i].idx], 0, 0, NULL, whole, cap);
+
+	/* the bytes from win are those of the whole key */
+	assert (whole_len == len);
+	assert (len <= win || memcmp (whole + win, buf + win, MIN (len, cap) - win) == 0);
+      }
+#endif
       v = 0;
       for (k = win; k < cap; k++)
 	{
@@ -1294,6 +1338,21 @@ sort_nk_cmp_key (const SORT_NK_CTX * ctx, const SORT_NK_ENT * a, const SORT_NK_E
 	}
     }
   return (*ctx->cmp_fn) (&ctx->base[a->idx], &ctx->base[b->idx], ctx->cmp_arg);
+}
+
+/* whether sort_nk_cmp_key () of two entries calls the comparator */
+static inline bool
+sort_nk_needs_cmp (const SORT_NK_CTX * ctx, const SORT_NK_ENT * a, const SORT_NK_ENT * b)
+{
+  if (a->pfx != b->pfx)
+    {
+      return false;
+    }
+  if (a->len == SORT_NK_LEN_LONGER && b->len == SORT_NK_LEN_LONGER)
+    {
+      return true;
+    }
+  return (a->len == b->len && !ctx->complete);
 }
 
 /* the order of the sort: the keys, then the later slot first */
@@ -1505,7 +1564,7 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
 	      sort_nk_leaf (ctx, e, n);
 	      return NO_ERROR;
 	    }
-	  error = sort_nk_load (ctx, e, n, depth);
+	  error = sort_nk_load (ctx, e, n, depth, false);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -1678,6 +1737,62 @@ sort_nk_sort (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long n, int depth)
 }
 
 /*
+ * sort_nk_runs_collapse () - keep the first entry of each run of entries marked SORT_NK_EQ_PREV in a row, in slot
+ *   order at the front, with the number of records of the run (at most SORT_NK_RUN_MAX, a longer run is split)
+ *   return: the number of entries kept
+ *   e(in/out): the entries in slot order (e[i].idx == i), SORT_NK_EQ_PREV marking the equal neighbours
+ */
+static long
+sort_nk_runs_collapse (SORT_NK_ENT * e, long n)
+{
+  long i, k = 0;
+
+  for (i = 0; i < n; i++)
+    {
+      if ((e[i].flags & SORT_NK_EQ_PREV) && k > 0 && e[k - 1].run < SORT_NK_RUN_MAX)
+	{
+	  assert (e[k - 1].idx + e[k - 1].run == e[i].idx);
+	  e[k - 1].run++;
+	  continue;
+	}
+      e[k] = e[i];
+      e[k].flags = 0;
+      e[k].run = 1;
+      k++;
+    }
+  return k;
+}
+
+/*
+ * sort_nk_runs_expand () - put back the records of each sorted run entry: the later slot first, the first of them in
+ *   the run entry's place in the order (with its SORT_NK_EQ_PREV), the others marked equal to the one before
+ *   e(in/out): k sorted run entries at the front; out: n entries
+ */
+static void
+sort_nk_runs_expand (SORT_NK_ENT * e, long k, long n)
+{
+  long j, w = n;
+  int r;
+  SORT_NK_ENT h;
+
+  /* backwards: the records of entry j go to [w - run, w), and w - run >= j, so no entry is written over before it is
+   * read */
+  for (j = k - 1; j >= 0; j--)
+    {
+      h = e[j];
+      for (r = 0; r < h.run; r++)
+	{
+	  w--;
+	  e[w] = h;
+	  e[w].idx = h.idx + r;
+	  e[w].flags = (r == h.run - 1) ? h.flags : (UINT8) (h.flags | SORT_NK_EQ_PREV);
+	  e[w].run = 1;
+	}
+    }
+  assert (w == 0);
+}
+
+/*
  * sort_nk_run_sort () - sort_run_sort () of the records of a list sort with a normalized key
  *   return: pointer to the sorted slots (the last *srun_limit slots of base), or NULL on error
  *   base(in/out): the slots; the last sort_numrecs of them are sorted already
@@ -1691,7 +1806,7 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
 {
   SORT_NK_CTX ctx;
   SORT_NK_ENT *ents;
-  long n = limit, i, s, t, m;
+  long n = limit, i, s, t, m, k, n_cmp = 0, n_cmp_eq = 0;
   bool asc = true, desc = true, reversed_groups;
   char *head, *tail;
 
@@ -1707,17 +1822,46 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
     {
       ents[i].idx = (INT32) i;
       ents[i].flags = 0;
-      ents[i].unused = 0;
+      ents[i].run = 1;
     }
-  if (sort_nk_load (&ctx, ents, n, 0) != NO_ERROR)
+  /* a record whose key bytes are those of the record before it (the rows of a GROUP BY that a join gives one after
+   * another, for one) has its keys: it is marked so without building its key prefix or calling the comparator */
+  for (i = 1; i < n; i++)
+    {
+      if (qfile_sort_rec_same_keys (key_info_p, base[i - 1], base[i]))
+	{
+	  assert ((*ctx.cmp_fn) (&base[i - 1], &base[i], ctx.cmp_arg) == 0);
+	  ents[i].flags = SORT_NK_EQ_PREV;
+	}
+    }
+  if (sort_nk_load (&ctx, ents, n, 0, true) != NO_ERROR)
     {
       return NULL;
     }
 
-  /* input in order, or in reverse order */
-  for (i = 1; i < n && (asc || desc); i++)
+  /* input in order or in reverse order, and the records whose keys equal those of the record before them; for the
+   * neighbours whose key prefixes cannot tell them apart, the comparator is called only while the order is in question
+   * or it finds equal keys often enough to pay for itself */
+  for (i = 1; i < n; i++)
     {
-      int c = sort_nk_cmp_key (&ctx, &ents[i - 1], &ents[i]);
+      int c;
+      bool by_cmp;
+
+      if (ents[i].flags & SORT_NK_EQ_PREV)
+	{
+	  continue;
+	}
+      by_cmp = sort_nk_needs_cmp (&ctx, &ents[i - 1], &ents[i]);
+
+      if (by_cmp)
+	{
+	  if (!asc && !desc && n_cmp >= SORT_NK_PROBE_MIN && n_cmp_eq * 4 < n_cmp)
+	    {
+	      continue;
+	    }
+	  n_cmp++;
+	}
+      c = sort_nk_cmp_key (&ctx, &ents[i - 1], &ents[i]);
       if (c > 0)
 	{
 	  asc = false;
@@ -1729,6 +1873,7 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
       else
 	{
 	  ents[i].flags |= SORT_NK_EQ_PREV;
+	  n_cmp_eq += (by_cmp ? 1 : 0);
 	}
     }
 
@@ -1750,14 +1895,13 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
     }
   else
     {
-      for (i = 0; i < n; i++)
-	{
-	  ents[i].flags = 0;
-	}
-      if (sort_nk_sort (&ctx, ents, n, 0) != NO_ERROR)
+      /* sort the first record of each run of equal keys in a row, then put the others back after it */
+      k = sort_nk_runs_collapse (ents, n);
+      if (sort_nk_sort (&ctx, ents, k, 0) != NO_ERROR)
 	{
 	  return NULL;
 	}
+      sort_nk_runs_expand (ents, k, n);
     }
 
   /* one slot per key: the records of equal keys chained from the last slot back; the slots are written over the
