@@ -153,6 +153,7 @@ typedef struct showstmt_spec_node SHOWSTMT_SPEC_TYPE;
 typedef struct set_spec_node SET_SPEC_TYPE;
 typedef struct method_spec_node METHOD_SPEC_TYPE;
 typedef struct dblink_spec_node DBLINK_SPEC_TYPE;
+typedef struct hash_probe_spec_node HASH_PROBE_SPEC_TYPE;
 typedef struct reguval_list_spec_node REGUVAL_LIST_SPEC_TYPE;
 typedef union hybrid_node HYBRID_NODE;
 
@@ -206,7 +207,7 @@ typedef enum
   BUILDVALUE_PROC,
   SCAN_PROC,
   MERGELIST_PROC,
-  HASHJOIN_PROC,
+  HASHBUILD_PROC,
   UPDATE_PROC,
   DELETE_PROC,
   INSERT_PROC,
@@ -401,27 +402,21 @@ struct mergelist_proc_node
   const struct DOMAIN_COMPARE *merge_compares;
 };
 
-typedef struct hashjoin_proc_node
+typedef struct hashbuild_proc_node HASHBUILD_PROC_NODE;
+struct hashbuild_proc_node
 {
-  HASHJOIN_INPUT outer;
-  HASHJOIN_INPUT inner;
-  QFILE_LIST_MERGE_INFO merge_info;
-  bool has_ineligible;		/* true if the out list calls a PL/CSQL or Java SP without PARALLEL_ENABLE */
+  int key_cnt;			/* leading outptr_list columns [0 .. key_cnt - 1] are join keys */
+  JOIN_TYPE join_type;		/* JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI */
+  bool has_during_join_pred;	/* true if probe stage has during_join_pred */
+  bool swapped;			/* true if plan_generation swapped outer and inner */
+  UINT64 mem_limit;		/* max_hash_list_scan_size captured at plan/XASL generation */
 #if defined (SERVER_MODE) || defined (SA_MODE)
-  HASHJOIN_DOMAIN_INFO domain_info;
-  HASHJOIN_STATS_GROUP stats_group;
-  struct hjoin_runtime_filter *rtf;	/* the runtime filter this join built for its other input, or NULL */
-  XASL_NODE *rtf_target;	/* the input it is on, until hjoin_rtf_release () */
-  INT64 rtf_keys;		/* trace: the filter's distinct keys, the rows it saw and dropped (-1: not built) */
-  INT64 rtf_rows;
-  INT64 rtf_dropped;
-  INT64 rtf_off;		/* trace: the rows checked when the filter left the target (hjoin_rtf_sample ()), 0 while on */
-  bool rtf_applied;		/* trace: a scan of the target consulted the filter */
-  HJOIN_PREHASH prehash;	/* the build input's key hashes, taken as its tuples are written */
-  bool has_pass_through;	/* once the join opened its list file: true unless hjoin_change_to_merge_type_list ()
-				 * dropped the out list; read by the pass-through wrapper above the join */
+  struct hjoin_build_state *build_state;	/* runtime HT[0] + spill lists + Blocked Bloom RTF (owned) */
+  struct hjoin_key_domain *key_domains;	/* [key_cnt] borrowed from probe_spec (not owned) */
+  bool want_rtf;		/* true when probe keys can push a runtime filter to driving scan */
+  HASHBUILD_STATS stats;	/* trace counters */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
-} HASHJOIN_PROC_NODE;
+};
 
 /* common DBLink remote push-sink fields, shared by any DML proc that pushes rows to a remote
  * table via a per-row CCI bind (INSERT SELECT, DELETE + local subquery, UPDATE + local subquery) */
@@ -622,7 +617,8 @@ struct cte_proc_node
 #define XASL_NO_MEMOIZE		(0x1 << 27)	/* the optimizer found that memoizing this NL inner would not pay off */
 #define XASL_NL_FOLLOWING_JOIN		(0x1 << 28)	/* this scan proc is a partitioned NL inner, or comes after one or after a
 							 * NL semi/anti inner in the scan chain: driven per outer row */
-#define XASL_PASS_THROUGH_WRAPPER	(0x1 << 29)	/* this proc takes over the list file its list scan would read, built by its last aptr (a hash join), as its own result when the join wrote this proc's out list (has_pass_through) */
+#define XASL_HASH_PROBE_EXCHANGE_ELIGIBLE (0x1 << 29)	/* scan chain has TARGET_HASH_PROBE and passes px_scan worker-safety rules
+							 * for adaptive serial-to-parallel probe exchange promotion */
 #define XASL_OUTPUT_READS_SCAN		(0x1 << 30)	/* a BUILDVALUE whose output reads a column of its scans (pt_buildvalue_output_reads_scan ()) */
 #define XASL_NO_ROW_BATCH		(0x1u << 31)	/* the block evaluates an expression whose value changes from row to row (pt_is_result_reuse_safe ()): its scans hold no rows to join later */
 
@@ -932,7 +928,8 @@ typedef enum
   TARGET_METHOD,
   TARGET_REGUVAL_LIST,
   TARGET_SHOWSTMT,
-  TARGET_DBLINK
+  TARGET_DBLINK,
+  TARGET_HASH_PROBE
 } TARGET_TYPE;
 
 typedef enum
@@ -1077,6 +1074,22 @@ struct dblink_spec_node
   char *conn_sql;		/* SQL command text for remote database */
 };
 
+struct hash_probe_spec_node
+{
+  XASL_NODE *build_xasl;	/* corresponding HASHBUILD_PROC on this probe SCAN_PROC's aptr_list */
+  JOIN_TYPE join_type;		/* JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI */
+  bool swapped;			/* true if plan_generation swapped outer and inner */
+  int key_cnt;			/* number of equi-join keys (> 0) */
+  REGU_VARIABLE_LIST probe_key_list;	/* key_cnt probe key expressions over upstream val_lists */
+  int build_val_cnt;		/* number of columns in probe SCAN_PROC's val_list */
+  int *build_val_pos;		/* [build_val_cnt] build tuple column index for each val_list cell */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  struct hjoin_key_domain *key_domains;	/* [key_cnt] resolved at unpack (stx_alloc_struct) */
+  struct hjoin_probe_state *probe_state;	/* runtime probe cursor + probe_spill[P] (owned) */
+  HASHPROBE_STATS stats;	/* trace counters */
+#endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
+};
+
 struct reguval_list_spec_node
 {
   VALPTR_LIST *valptr_list;	/* point to xasl.outptr_list */
@@ -1090,6 +1103,7 @@ union hybrid_node
   SET_SPEC_TYPE set_node;	/* set specification */
   METHOD_SPEC_TYPE method_node;	/* method specification */
   DBLINK_SPEC_TYPE dblink_node;	/* dblink specification */
+  HASH_PROBE_SPEC_TYPE hash_probe_node;	/* streaming hash join probe specification */
   REGUVAL_LIST_SPEC_TYPE reguval_list_node;	/* reguval_list specification */
   json_table_spec_node json_table_node;	/* json_table specification */
 };				/* class/list access specification */
@@ -1178,6 +1192,9 @@ union hybrid_node
 
 #define ACCESS_SPEC_DBLINK_LIST_ID(ptr) \
 	(ACCESS_SPEC_DBLINK_XASL_NODE(ptr)->list_id)
+
+#define ACCESS_SPEC_HASH_PROBE_SPEC(ptr) \
+	((ptr)->s.hash_probe_node)
 
 #define ACCESS_SPEC_FLAGS(ptr) \
 	((ptr)->flags)
@@ -1384,6 +1401,9 @@ struct xasl_node
   /* predicate-operand regu owning this uncorrelated scalar subquery (NULL otherwise);
    * gates the precompute/inject/checker-relax path. */
   REGU_VARIABLE *precomp_owner_regu;
+  /* enclosing query block whose aptr_list holds precomputed subqueries shared with this split subplan
+   * (e.g. HASHBUILD_PROC, MERGELIST_PROC input, derived table), set at compile time and serialized. */
+  struct xasl_node *precomp_parent;
 
   QUERY_OPTIONS option;		/* UNIQUE option */
   OUTPTR_LIST *outptr_list;	/* output pointer list */
@@ -1442,7 +1462,7 @@ struct xasl_node
     BUILDLIST_PROC_NODE buildlist;	/* BUILDLIST_PROC */
     BUILDVALUE_PROC_NODE buildvalue;	/* BUILDVALUE_PROC */
     MERGELIST_PROC_NODE mergelist;	/* MERGELIST_PROC */
-    HASHJOIN_PROC_NODE hashjoin;	/* HASHJOIN_PROC */
+    HASHBUILD_PROC_NODE hashbuild;	/* HASHBUILD_PROC */
     UPDATE_PROC_NODE update;	/* UPDATE_PROC */
     INSERT_PROC_NODE insert;	/* INSERT_PROC */
     DELETE_PROC_NODE delete_;	/* DELETE_PROC */
@@ -1504,18 +1524,8 @@ struct xasl_node
   struct qexec_nl_batch *nl_batch;	/* outer rows a batched nested-loop join holds for this inner scan (run time) */
   struct qexec_sq_batch *nl_sq_batch;	/* a correlated subquery: the rows its join step holds for it (run time, not
 					 * owned) */
-  struct hjoin_runtime_filter *rtf;	/* a hash join's runtime filter on this input's outermost scan (not owned) */
-  DB_VALUE *rtf_val;		/* ... and the value list cell its key is fetched into */
-  INT64 rtf_rows;		/* ... and the rows this node checked against it and dropped (trace): the thread that
-				 * runs the node adds to them; a worker's clone merges them into the leader's node once
-				 * (hjoin_rtf_unbind_clone ()) */
-  INT64 rtf_dropped;
-  INT64 rtf_off;		/* ... and the rows checked when the filter left this node (hjoin_rtf_sample ()): 0 while
-				 * it is on; merged into the leader's node like the counters */
-  bool rtf_applied;		/* ... and whether a scan of this node consulted it at all: set where the scan opens with the
-				 * filter on the node (the row loop, the page batch, a worker's clone), merged like them */
-  HJOIN_PREHASH *hj_prehash;	/* a hash join's build input hashes this node's written tuples append to (not owned;
-				 * hjoin_prehash_arm ()), or NULL */
+  struct hjoin_rtf_list *rtf_list;	/* multi-stage Blocked Bloom runtime filters pushed onto this driving scan */
+  struct hjoin_px_exchange *px_exchange;	/* runtime serial-to-parallel probe exchange state (when active) */
   bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
 				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
 				 * its block runs before the scans open is not counted. Decided when the block is
