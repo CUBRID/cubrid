@@ -659,6 +659,8 @@ static FUNCTION_MAP functions[] = {
   {0, "char_to_blob", PT_CHAR_TO_BLOB},
   {0, "char_to_clob", PT_CHAR_TO_CLOB},
   {0, "character_length", PT_CHAR_LENGTH},
+  {0, "class_last_analyzed_by_oid", PT_CLASS_LAST_ANALYZED_BY_OID},
+  {0, "class_stats_strategy_by_oid", PT_CLASS_STATS_STRATEGY_BY_OID},
   {0, "clob_from_file", PT_CLOB_FROM_FILE},
   {0, "clob_length", PT_CLOB_LENGTH},
   {0, "concat", PT_CONCAT},

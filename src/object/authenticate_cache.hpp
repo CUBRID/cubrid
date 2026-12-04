@@ -162,6 +162,10 @@ class authenticate_cache
     void reset_cache_for_user_and_class (SM_CLASS *sm_class);
     void reset_cache_for_user_and_procedure (MOP obj);
     void reset_authorization_caches (void);
+    unsigned int get_reset_version (void) const
+    {
+      return reset_version;
+    }
 
     void remove_user_cache (MOP user);
     void reset_user_cache (void);
@@ -169,6 +173,8 @@ class authenticate_cache
     void print_cache (int cache, FILE *fp);  // for debugging
 
   private:
+
+    unsigned int reset_version = 0;
 
     // procedure cache
     using procedure_cache_t = std::unordered_map<MOP, std::vector<unsigned int>*>; // <procedure, cache bits>

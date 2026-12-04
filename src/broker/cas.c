@@ -1282,6 +1282,11 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   set_hang_check_time ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   set_hang_check_time ();
+  if (err_info.err_number == CAS_ER_STMT_POOLING)
+    {
+      /* a compilation went stale: the ones the statement cache keeps may have too */
+      hm_stmt_cache_clear ();
+    }
 
   if (cas_shard_flag == OFF && ux_is_database_connected ())
     {
