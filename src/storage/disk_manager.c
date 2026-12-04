@@ -2800,9 +2800,9 @@ disk_delete_volume_extension (THREAD_ENTRY * thread_p, VOLID volid)
       error_code = er_errid ();
       if (error_code == NO_ERROR)
 	{
-	  /* the checkpoint does not always set an error */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DISK_CANNOT_DELETE_VOLUME, 1, volid);
-	  error_code = ER_DISK_CANNOT_DELETE_VOLUME;
+	  /* the checkpoint does not always set an error; ER_DISK_CANNOT_DELETE_VOLUME would blame the volume */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  error_code = ER_GENERIC_ERROR;
 	}
       return error_code;
     }
@@ -2966,8 +2966,9 @@ disk_delete_volume_finish (THREAD_ENTRY * thread_p, VOLID volid, const char *vol
 	  target_fullname = mounted_fullname;
 	}
 
-      disk_cache_remove_volume (thread_p, volid);
+      /* drop the pages before the cache entry, so that nothing finds a page of a volume the cache no longer knows */
       (void) pgbuf_invalidate_all (thread_p, volid);
+      disk_cache_remove_volume (thread_p, volid);
     }
 
   /* dismounts the volume if it is mounted */
