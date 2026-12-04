@@ -11797,8 +11797,11 @@ copy_unflushed_lsa:
     }
   else
     {
-      /* Record number of writes in statistics */
-      write_mode = (dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE);
+      /* Record number of writes in statistics.
+       * Pages of temporary purpose volumes are not synchronized by the compensating synchronization of the permanent
+       * volumes (fileio_synchronize_all), so their writes must not count toward it either. */
+      write_mode = ((dwb_is_created () == true || is_temp) ? FILEIO_WRITE_NO_COMPENSATE_WRITE
+		    : FILEIO_WRITE_DEFAULT_WRITE);
 
       perfmon_inc_stat (thread_p, PSTAT_PB_NUM_IOWRITES);
       if (fileio_write (thread_p, fileio_get_volume_descriptor (bufptr->vpid.volid), iopage, bufptr->vpid.pageid,
@@ -15894,6 +15897,13 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   pgbuf_set_dirty (thread_p, page_to_flush, DONT_FREE);
   pgbuf_flush (thread_p, page_to_flush, DONT_FREE);
   pgbuf_unfix (thread_p, page_to_flush);
+
+  /* A volume with temporary purposes is not synchronized by checkpoints, so synchronize the restored header here.
+   * A failure is only written to the error log (er_set in fileio_synchronize) and does not replace the error of the
+   * caller that is rolling back: an error from a recovery function while rolling back is not expected. */
+  er_stack_push ();
+  (void) disk_sync_if_temporary_purpose (thread_p, vpid_to_flush.volid);
+  er_stack_pop ();
 
   return NO_ERROR;
 }
