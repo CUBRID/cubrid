@@ -76,6 +76,7 @@
 #include "probes.h"
 #endif /* ENABLE_SYSTEMTAP */
 #include "thread_entry.hpp"
+#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -5451,6 +5452,10 @@ pgbuf_copy_temp_page_to_area_and_discard (THREAD_ENTRY * thread_p, const VPID * 
  *   area(in): Area where to copy the needed content of the page
  *   do_fetch(in): Do we want to cache the page in the buffer pool when it is
  *                 not already cached?
+ *   tde_algo(in): TDE algorithm of the page
+ *   write_through(in): Try to write the page to disk before releasing it, so that it
+ *                      is released clean (best effort: it stays dirty if the write
+ *                      fails or the flush daemon is already writing it)
  *
  * Note: Copy the content of the given area to the page starting at the given
  *       offset. If the page is not in the page buffer pool, it is only
@@ -5464,10 +5469,16 @@ pgbuf_copy_temp_page_to_area_and_discard (THREAD_ENTRY * thread_p, const VPID * 
  *       copied along with the write of the page. In this case, the page may
  *       not be able to be recovered.
  *       DO NOT USE THIS FEATURE IF YOU LOGGED ANYTHING RELATED TO THIS PAGE.
+ *
+ *       Use write_through for a page that is written once and read only once
+ *       much later (a sort run of an index build). Released dirty, such pages
+ *       can be replaced only after the flush daemon writes them, and threads
+ *       that need a free buffer wait for the daemon meanwhile. Released clean,
+ *       they can be replaced at once.
  */
 void *
 pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offset, int length, void *area,
-		      bool do_fetch, TDE_ALGORITHM tde_algo)
+		      bool do_fetch, TDE_ALGORITHM tde_algo, bool write_through)
 {
   PGBUF_BUFFER_HASH *hash_anchor;
   PGBUF_BCB *bufptr;
@@ -5536,7 +5547,37 @@ pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offs
       addr.pgptr = pgptr;
       addr.offset = 0;
       log_skip_logging (thread_p, &addr);
-      pgbuf_set_dirty (thread_p, pgptr, FREE);
+      if (write_through)
+	{
+	  int flush_error;
+
+	  pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
+
+	  /* Best effort: if the write fails the page stays dirty and the flush daemon writes it later, so keep the
+	   * error state of the caller. */
+	  er_stack_push ();
+	  flush_error = FI_TEST (thread_p, FI_TEST_BTREE_SORT_WRITE_THROUGH_FAIL, 0);
+	  if (flush_error == NO_ERROR)
+	    {
+	      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+	      PGBUF_BCB_LOCK (bufptr);
+	      /* not synchronous: if the flush daemon is already flushing the page, do not wait for it with the write
+	       * latch held; the page stays dirty and the daemon writes it. */
+	      flush_error = pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, false);
+	    }
+	  if (flush_error != NO_ERROR)
+	    {
+	      _er_log_debug (ARG_FILE_LINE, "pgbuf_copy_from_area: write-through of page (%d, %d) failed (error = %d); "
+			     "the page stays dirty for the flush daemon.", vpid->volid, vpid->pageid, er_errid ());
+	    }
+	  er_stack_pop ();
+
+	  pgbuf_unfix_and_init (thread_p, pgptr);
+	}
+      else
+	{
+	  pgbuf_set_dirty (thread_p, pgptr, FREE);
+	}
     }
   else
     {

@@ -392,7 +392,7 @@ extern void *pgbuf_copy_to_area (THREAD_ENTRY * thread_p, const VPID * vpid, int
 				 bool do_fetch);
 extern void *pgbuf_copy_temp_page_to_area_and_discard (THREAD_ENTRY * thread_p, const VPID * vpid, void *area);
 extern void *pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offset, int length, void *area,
-				   bool do_fetch, TDE_ALGORITHM tde_algo);
+				   bool do_fetch, TDE_ALGORITHM tde_algo, bool write_through);
 
 #if !defined(NDEBUG)
 #define pgbuf_set_dirty(...)  pgbuf_set_dirty_debug(__VA_ARGS__, ARG_FILE_LINE_FUNC)

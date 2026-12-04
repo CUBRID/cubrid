@@ -4867,6 +4867,14 @@ btsort_write_area (THREAD_ENTRY * thread_p, VFID * vfid, FILE_FIND_NTH_CURSOR * 
   int i;
   int ret = NO_ERROR;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+  /* A run page is read only once, by the next merge pass or the load. Write it to disk at once so that it is released
+   * clean and can be replaced without waiting for the flush daemon. Without the daemon (SA_MODE), the thread replaces
+   * its own dirty pages, so there is nothing to gain. */
+#if defined (SERVER_MODE)
+  const bool write_through = true;
+#else
+  const bool write_through = false;
+#endif
 
   if (tde_encrypted)
     {
@@ -4893,7 +4901,7 @@ btsort_write_area (THREAD_ENTRY * thread_p, VFID * vfid, FILE_FIND_NTH_CURSOR * 
 	  ASSERT_ERROR ();
 	  return ret;
 	}
-      if (pgbuf_copy_from_area (thread_p, &vpid, 0, DB_PAGESIZE, page_ptr, true, tde_algo) == NULL)
+      if (pgbuf_copy_from_area (thread_p, &vpid, 0, DB_PAGESIZE, page_ptr, true, tde_algo, write_through) == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (ret);
 	  return ret;
