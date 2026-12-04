@@ -5055,6 +5055,8 @@ hjoin_vec_row_measure (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, c
 	}
       else
 	{
+	  /* the previous row's value may own the compressed copy qfile_tuple_size_add_value () attached to it */
+	  pr_clear_compressed_string (&var_vals[i]);
 	  bool bound = expr_batch_hbuild_pack_col (plan, batch, i, r, &var_vals[i]);
 	  assert (!var_vals[i].need_clear);
 	  if (!bound)
@@ -5249,6 +5251,7 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
   int *no_null_off = no_null_off_stack;
   DB_VALUE *var_vals = var_vals_stack;
   int *var_lens = var_lens_stack;
+  int n_var_vals = 0;
   int n_kept = 0;
   int n_null = 0;
   int no_null_size = 0;
@@ -5300,6 +5303,14 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 	  err = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto cleanup;
 	}
+    }
+  if (!all_fixed)
+    {
+      for (int i = 0; i < col_cnt; i++)
+	{
+	  db_make_null (&var_vals[i]);
+	}
+      n_var_vals = col_cnt;
     }
 
   expr_batch_hbuild_col_views (plan, views, col_cnt);
@@ -5545,6 +5556,10 @@ cleanup:
   if (no_null_off != no_null_off_stack)
     {
       free (no_null_off);
+    }
+  for (int i = 0; i < n_var_vals; i++)
+    {
+      pr_clear_compressed_string (&var_vals[i]);
     }
   if (var_vals != var_vals_stack)
     {
