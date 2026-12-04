@@ -22,7 +22,13 @@
 
 #include "px_scan_pre_execution_info.hpp"
 
+#include "error_manager.h"
+#include "list_file.h"
+#include "memoize.hpp"
 #include "object_primitive.h"
+#include "partition_sr.h"
+#include "query_executor.h"
+#include "scan_manager.h"
 #include "xasl.h"
 
 #include <algorithm>
@@ -35,6 +41,7 @@ namespace parallel_scan
   pre_execution_info::pre_execution_info()
     :  m_scan_infos ()
     , m_precomp_vals ()
+    , m_precomp_lists ()
     , m_cte_lists ()
   {
   }
@@ -48,6 +55,218 @@ namespace parallel_scan
       }
   }
 
+  /*
+   * open_inner_scan () - opens and starts one scan of a worker's clone below its driving scan, as the leader's
+   *   qexec_open_scan () and qexec_execute_scan () do for the original, and makes its memoize storage
+   *   return: NO_ERROR or an error code
+   *   thread_p(in): the worker
+   *   clone_root(in): the block of the worker's clone
+   *   xptr(in/out): a scan_ptr node of that block; a hash probe is left to its own binding
+   *   vd(in): the worker's value descriptor
+   *   query_id(in):
+   *
+   * Note: every worker kind calls this for its clone (a parallel scan's task, a hash join's Phase 2 task and
+   *   its probe exchange task), so a rule about an inner scan is written once.
+   */
+  int pre_execution_info::open_inner_scan (THREAD_ENTRY *thread_p, xasl_node *clone_root, xasl_node *xptr,
+      val_descr *vd, QUERY_ID query_id)
+  {
+    int err_code = NO_ERROR;
+    bool fixed_scan = false;
+    bool partition_pruned = false;
+
+    if (xptr->spec_list == nullptr)
+      {
+	return NO_ERROR;
+      }
+    scan_info scan_info = get_scan_info (xptr->header.id);
+    ACCESS_SPEC_TYPE *specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
+    xptr->curr_spec = xptr->spec_list;
+    if (xptr->spec_list->type == TARGET_CLASS && IS_ANY_INDEX_ACCESS (xptr->spec_list->access)
+	&& qfile_is_sort_list_covered (xptr->after_iscan_list, xptr->orderby_list))
+      {
+	xptr->spec_list->grouped_scan = false;
+      }
+
+    if (specp->type == TARGET_HASH_PROBE)
+      {
+	/* bound by the caller once the chain's scans are open (hjoin_probe_bind_worker_chain ()) */
+	return NO_ERROR;
+      }
+    if (specp->type == TARGET_LIST)
+      {
+	QFILE_LIST_ID *open_list_id = scan_info.list_id;
+	XASL_NODE *src_xasl = specp->s.list_node.xasl_node;
+	if (src_xasl != NULL)
+	  {
+	    for (xasl_node *lv = clone_root; lv != nullptr && open_list_id != src_xasl->list_id;
+		 lv = lv->scan_ptr)
+	      {
+		for (xasl_node *dp = lv->dptr_list; dp != nullptr; dp = dp->next)
+		  {
+		    if (dp == src_xasl)
+		      {
+			open_list_id = src_xasl->list_id;
+			break;
+		      }
+		  }
+	      }
+	  }
+	assert_release_error (open_list_id != NULL);
+	if (er_errid() != NO_ERROR)
+	  {
+	    return er_errid();
+	  }
+	err_code =
+		scan_open_list_scan (thread_p, &specp->s_id, specp->s_id.grouped, specp->single_fetch, specp->s_dbval,xptr->val_list,
+				     vd,open_list_id, specp->s.list_node.list_regu_list_pred,specp->where_pred,
+				     specp->s.list_node.list_regu_list_rest,specp->s.list_node.list_regu_list_build, specp->s.list_node.list_regu_list_probe,
+				     specp->s.list_node.hash_list_scan_yn,true);
+	if (err_code != NO_ERROR)
+	  {
+	    return err_code;
+	  }
+      }
+    else if (specp->type == TARGET_CLASS)
+      {
+	bool inner_cached_scan = false;
+	/* The innermost heap scan of the chain keeps its page unless a node of the chain starts another
+	 * statement or waits for each row: the main thread's question, of the clone's nodes. A subquery
+	 * the leader ran before the scan is only read here: its value or list was given to the clone above.
+	 * An index lookup keeps no page, as in qexec_execute_mainblock_internal (): it would read the next
+	 * key's leaf with the heap page of its last row held, and a parallel index scan fixes a leaf, then
+	 * the row's heap page. With a writer waiting for each page the two orders never end */
+	bool chain_waits = false;
+	for (xasl_node *cn = clone_root; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
+	  {
+	    chain_waits = qexec_block_waits_per_row (cn);
+	  }
+	if (xptr->scan_ptr == NULL && !chain_waits)
+	  {
+	    fixed_scan = !IS_ANY_INDEX_ACCESS (specp->access);
+	  }
+	/* every heap scan of the chain that keeps no page reads from its copy of the page, as the serial
+	 * block's scans do */
+	inner_cached_scan = (!fixed_scan && !specp->s_id.grouped);
+
+	/* a partitioned SEMI / ANTI inner, or a following join after one (CBRD-27493), is not advanced
+	 * partition by partition by the main thread's scan-block iteration
+	 * (qexec_next_scan_block_iterations skips it); qexec_execute_scan walks every partition per outer
+	 * row itself, so the clone needs the pruned partition list the main thread got in qexec_open_scan,
+	 * or it probes only the one captured partition (CBRD-27485) */
+	if ((thread_p->on_trace || XASL_IS_PER_OUTER_ROW (xptr))
+	    && HFID_EQ (&xptr->curr_spec->s.cls_node.hfid, &scan_info.hfid) == false)
+	  {
+	    err_code = partition_prune_spec (thread_p, vd, xptr->curr_spec);
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
+	      }
+	    /* prune partition stats */
+	    for (PARTITION_SPEC_TYPE *part_spec = xptr->curr_spec->parts;
+		 thread_p->on_trace && part_spec != NULL; part_spec = part_spec->next)
+	      {
+		if (HFID_EQ (&part_spec->hfid, &scan_info.hfid))
+		  {
+		    specp->s_id.partition_stats = &part_spec->scan_stats;
+		    partition_pruned = true;
+		    break;
+		  }
+	      }
+	  }
+
+	switch (specp->access)
+	  {
+	  case ACCESS_METHOD_SEQUENTIAL:
+	  {
+	    err_code = scan_open_heap_scan (thread_p, &specp->s_id, false, false, false,
+					    S_SELECT, fixed_scan, specp->s_id.grouped,
+					    specp->single_fetch, specp->s_dbval, xptr->val_list, vd,
+					    &scan_info.oid, &scan_info.hfid, specp->s.cls_node.cls_regu_list_pred, specp->where_pred,
+					    specp->s.cls_node.cls_regu_list_rest, specp->s.cls_node.num_attrs_pred,
+					    specp->s.cls_node.attrids_pred, specp->s.cls_node.cache_pred,
+					    specp->s.cls_node.num_attrs_rest, specp->s.cls_node.attrids_rest,
+					    specp->s.cls_node.cache_rest, S_HEAP_SCAN, specp->s.cls_node.cache_reserved,
+					    specp->s.cls_node.cls_regu_list_reserved, inner_cached_scan);
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
+	      }
+	  }
+	  break;
+	  case ACCESS_METHOD_INDEX:
+	  {
+	    bool iscan_oid_order = specp->s_id.s.isid.iscan_oid_order;
+	    specp->indexptr->btid = scan_info.btid;
+	    err_code =
+		    scan_open_index_scan (thread_p, &specp->s_id, false, false, false,
+					  S_SELECT, fixed_scan, specp->s_id.grouped,
+					  specp->single_fetch, specp->s_dbval, xptr->val_list, vd,
+					  specp->indexptr, &scan_info.oid, &scan_info.hfid, specp->s.cls_node.cls_regu_list_key,
+					  specp->where_key, specp->s.cls_node.cls_regu_list_pred, specp->where_pred,
+					  specp->s.cls_node.cls_regu_list_rest, specp->where_range,
+					  specp->s.cls_node.cls_regu_list_range, specp->s.cls_node.cls_output_val_list,
+					  specp->s.cls_node.cls_regu_val_list, specp->s.cls_node.num_attrs_key,
+					  specp->s.cls_node.attrids_key, specp->s.cls_node.cache_key,
+					  specp->s.cls_node.num_attrs_pred, specp->s.cls_node.attrids_pred,
+					  specp->s.cls_node.cache_pred, specp->s.cls_node.num_attrs_rest,
+					  specp->s.cls_node.attrids_rest, specp->s.cls_node.cache_rest,
+					  specp->s.cls_node.num_attrs_range, specp->s.cls_node.attrids_range,
+					  specp->s.cls_node.cache_range, iscan_oid_order, query_id,
+					  ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
+	    if (err_code != NO_ERROR)
+	      {
+		return err_code;
+	      }
+	  }
+	  break;
+	  case ACCESS_METHOD_SEQUENTIAL_RECORD_INFO:
+	  case ACCESS_METHOD_SEQUENTIAL_PAGE_SCAN:
+	  case ACCESS_METHOD_JSON_TABLE:
+	  case ACCESS_METHOD_SCHEMA:
+	  case ACCESS_METHOD_INDEX_KEY_INFO:
+	  case ACCESS_METHOD_INDEX_NODE_INFO:
+	  default:
+	    assert (false);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	    return ER_QPROC_INVALID_XASLNODE;
+	  }
+      }
+    else
+      {
+	assert_release_error (false);
+	return ER_FAILED;
+      }
+
+    err_code = scan_start_scan (thread_p, &specp->s_id);
+    if (err_code != NO_ERROR)
+      {
+	return err_code;
+      }
+
+    /* a SEMI / ANTI inner memoizes only whether the key matched (match-only), as the serial path does */
+    err_code = new_memoize_storage (thread_p, xptr, XASL_IS_NL_SEMI_OR_ANTI (xptr));
+    if (err_code != NO_ERROR)
+      {
+	return err_code;
+      }
+
+    if (thread_p->on_trace && partition_pruned)
+      {
+	specp->s_id.partition_stats->covered_index = specp->s_id.scan_stats.covered_index;
+	specp->s_id.partition_stats->multi_range_opt = specp->s_id.scan_stats.multi_range_opt;
+	specp->s_id.partition_stats->index_skip_scan = specp->s_id.scan_stats.index_skip_scan;
+	specp->s_id.partition_stats->loose_index_scan = specp->s_id.scan_stats.loose_index_scan;
+	specp->s_id.partition_stats->noscan = specp->s_id.scan_stats.noscan;
+
+	/* SCAN_STATS for DB_PARTITION_CLASS does not support AGL (Aggregate Lookup Optimization). */
+	specp->s_id.partition_stats->agl = NULL;
+	partition_pruned = false;
+      }
+
+    return NO_ERROR;
+  }
+
   void pre_execution_info::capture_pre_execution_info (xasl_node *head)
   {
     xasl_node *xptr = head;
@@ -55,7 +274,22 @@ namespace parallel_scan
     scan_info scan_info;
     for (; xptr; xptr = xptr->scan_ptr)
       {
+	memset (&scan_info, 0, sizeof (scan_info));
 	specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
+	if (specp == NULL)
+	  {
+	    continue;
+	  }
+	if (specp->type == TARGET_HASH_PROBE)
+	  {
+	    scan_info.target_type = TARGET_HASH_PROBE;
+	    scan_info.access_method = specp->access;
+	    scan_info.list_id = NULL;
+	    scan_info.status = specp->s_id.status;
+	    scan_info.qualified_block = specp->s_id.qualified_block;
+	    m_scan_infos[xptr->header.id] = scan_info;
+	    continue;
+	  }
 	if (specp->curent != NULL)
 	  {
 	    COPY_OID (&scan_info.oid, &specp->curent->oid);
@@ -91,39 +325,176 @@ namespace parallel_scan
       }
   }
 
-  /* snapshot each uncorrelated scalar subquery (precomp_owner_regu set) in aptr lists across the scan_ptr chain, keyed by header.id; main thread, before workers; idempotent (emplace skips existing). */
+  /* snapshot each executed uncorrelated subquery (precomp_owner_regu set, status == XASL_SUCCESS) in aptr lists of
+   * head and any enclosing block linked via precomp_parent (compile-time link for split subplans such as
+   * HASHBUILD_PROC or MERGELIST_PROC inputs); main thread, before workers; idempotent. */
   void pre_execution_info::capture_precomp_vals (xasl_node *head)
   {
-    for (xasl_node *xptr = head; xptr != NULL; xptr = xptr->scan_ptr)
+    for (xasl_node *blk = head; blk != NULL; blk = blk->precomp_parent)
       {
-	for (xasl_node *subq = xptr->aptr_list; subq != NULL; subq = subq->next)
+	for (xasl_node *xptr = blk; xptr != NULL; xptr = xptr->scan_ptr)
 	  {
-	    if (subq->precomp_owner_regu == NULL)
+	    for (xasl_node *subq = xptr->aptr_list; subq != NULL; subq = subq->next)
 	      {
-		continue;
-	      }
-	    if (!subq->is_single_tuple)
-	      {
-		if (subq->status == XASL_SUCCESS && subq->list_id != NULL)
+		if (subq->precomp_owner_regu == NULL || subq->status != XASL_SUCCESS)
 		  {
-		    m_precomp_lists.emplace (subq->header.id, subq->list_id);
+		    continue;
 		  }
-		continue;
+		if (!subq->is_single_tuple)
+		  {
+		    if (subq->list_id != NULL)
+		      {
+			m_precomp_lists.emplace (subq->header.id, subq->list_id);
+		      }
+		    continue;
+		  }
+		if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
+		    || subq->single_tuple->valp->val == NULL)
+		  {
+		    continue;
+		  }
+		if (m_precomp_vals.find (subq->header.id) == m_precomp_vals.end ())
+		  {
+		    DB_VALUE v;
+		    pr_clone_value (subq->single_tuple->valp->val, &v);
+		    m_precomp_vals.emplace (subq->header.id, v);
+		  }
 	      }
-	    if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
-		|| subq->single_tuple->valp->val == NULL)
-	      {
-		continue;
-	      }
-	    if (m_precomp_vals.find (subq->header.id) != m_precomp_vals.end ())
-	      {
-		continue;
-	      }
-	    DB_VALUE v;
-	    pr_clone_value (subq->single_tuple->valp->val, &v);
-	    m_precomp_vals.emplace (subq->header.id, v);
 	  }
       }
+  }
+
+  int pre_execution_info::inject_precomp_into_clone (xasl_node *clone_block,
+      std::vector<injected_precomp> &out_injected) const
+  {
+    for (xasl_node *blk = clone_block; blk != nullptr; blk = blk->precomp_parent)
+      {
+	const bool own_block = (blk == clone_block);
+	for (xasl_node *cnode = blk; cnode != nullptr; cnode = cnode->scan_ptr)
+	  {
+	    for (xasl_node *clone_subq = cnode->aptr_list; clone_subq != nullptr; clone_subq = clone_subq->next)
+	      {
+		REGU_VARIABLE *regu = clone_subq->precomp_owner_regu;
+		if (regu == nullptr || clone_subq->status == XASL_SUCCESS)
+		  {
+		    continue;
+		  }
+		if (!clone_subq->is_single_tuple)
+		  {
+		    /* an uncorrelated table subquery (ALL, SOME, IN): the leader ran it before the scan and the worker
+		     * only reads the leader's list. The clone's list object takes it, not the operand: every operand
+		     * of the subquery names that object, and there may be several (an aggregate compiles its argument
+		     * twice, each with its own sorted list id). restore_precomp_in_clone () gives the object its own
+		     * content back (CBRD-28426) */
+		    QFILE_LIST_ID *leader_list = find_precomp_list (clone_subq->header.id);
+		    if (leader_list == nullptr)
+		      {
+			if (!own_block)
+			  {
+			    continue;
+			  }
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+			return ER_QPROC_INVALID_XASLNODE;
+		      }
+		    if (regu->type != TYPE_LIST_ID || regu->xasl != clone_subq || clone_subq->list_id == nullptr
+			|| regu->value.srlist_id->list_id != clone_subq->list_id)
+		      {
+			assert (false);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+			return ER_QPROC_INVALID_XASLNODE;
+		      }
+		    try
+		      {
+			out_injected.push_back ({ clone_subq, false, *clone_subq->list_id });
+		      }
+		    catch (const std::bad_alloc &)
+		      {
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (injected_precomp));
+			return ER_OUT_OF_VIRTUAL_MEMORY;
+		      }
+		    /* a shallow copy: the worker reads it only, and gives it back before qexec_clear_xasl () would
+		     * destroy it */
+		    *clone_subq->list_id = *leader_list;
+		    clone_subq->status = XASL_SUCCESS;
+		    continue;
+		  }
+
+		const DB_VALUE *map_val = find_precomp_val (clone_subq->header.id);
+		if (map_val == nullptr)
+		  {
+		    if (!own_block)
+		      {
+			continue;
+		      }
+		    assert (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		    return ER_QPROC_INVALID_XASLNODE;
+		  }
+		if (clone_subq->single_tuple == nullptr || clone_subq->single_tuple->valp == nullptr
+		    || clone_subq->single_tuple->valp->val == nullptr || regu->xasl != clone_subq)
+		  {
+		    assert (false);
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+		    return ER_QPROC_INVALID_XASLNODE;
+		  }
+		const bool had_sq_cache = XASL_IS_FLAGED (clone_subq, XASL_USES_SQ_CACHE) != 0;
+		try
+		  {
+		    out_injected.push_back ({ clone_subq, had_sq_cache, {} });
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (injected_precomp));
+		    return ER_OUT_OF_VIRTUAL_MEMORY;
+		  }
+		DB_VALUE *slot = clone_subq->single_tuple->valp->val;
+		if (regu->value.dbvalptr != nullptr && regu->value.dbvalptr != slot)
+		  {
+		    pr_clear_value (regu->value.dbvalptr);
+		  }
+		pr_clone_value (map_val, slot);
+		regu->value.dbvalptr = slot;
+		REGU_VARIABLE_CLEAR_FLAG (regu, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
+		clone_subq->status = XASL_SUCCESS;
+		XASL_CLEAR_FLAG (clone_subq, XASL_USES_SQ_CACHE);
+	      }
+	  }
+      }
+    return NO_ERROR;
+  }
+
+  void pre_execution_info::restore_precomp_in_clone (std::vector<injected_precomp> &injected)
+  {
+    for (const injected_precomp &entry : injected)
+      {
+	xasl_node *clone_subq = entry.subq;
+	if (clone_subq == nullptr)
+	  {
+	    continue;
+	  }
+	if (!clone_subq->is_single_tuple)
+	  {
+	    if (clone_subq->list_id != nullptr)
+	      {
+		*clone_subq->list_id = entry.saved_list_id;
+	      }
+	  }
+	else
+	  {
+	    if (clone_subq->single_tuple != nullptr && clone_subq->single_tuple->valp != nullptr
+		&& clone_subq->single_tuple->valp->val != nullptr)
+	      {
+		pr_clear_value (clone_subq->single_tuple->valp->val);
+	      }
+	    if (entry.had_sq_cache)
+	      {
+		XASL_SET_FLAG (clone_subq, XASL_USES_SQ_CACHE);
+	      }
+	  }
+	clone_subq->status = XASL_INITIALIZED;
+      }
+    injected.clear ();
   }
 
   const DB_VALUE *pre_execution_info::find_precomp_val (XASL_NODE_ID subquery_id) const
@@ -185,6 +556,56 @@ namespace parallel_scan
 	return NULL;
       }
     return it->second;
+  }
+
+  int pre_execution_info::bind_cte_lists (xasl_node *clone_root, std::vector<borrowed_cte> &out_borrowed) const
+  {
+    if (clone_root == nullptr || m_cte_lists.empty ())
+      {
+	return NO_ERROR;
+      }
+    std::vector<xasl_node *> ctes;
+    try
+      {
+	collect_run_once_ctes (clone_root, ctes);
+	for (xasl_node *cte : ctes)
+	  {
+	    xasl_node *part = cte->proc.cte.non_recursive_part;
+	    QFILE_LIST_ID *leader_list_id = find_cte_list (cte->header.id);
+	    QFILE_LIST_ID *leader_part_list_id =
+		    part != nullptr ? find_cte_list (part->header.id) : nullptr;
+	    if (leader_list_id == nullptr || leader_part_list_id == nullptr)
+	      {
+		continue;
+	      }
+	    out_borrowed.push_back ({ cte, cte->status, part->status, cte->list_id, part->list_id });
+	    cte->list_id = leader_list_id;
+	    part->list_id = leader_part_list_id;
+	    part->status = XASL_SUCCESS;
+	    /* the clone's copy runs no more: qexec_execute_cte () returns at once */
+	    cte->status = XASL_SUCCESS;
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (borrowed_cte));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+    return NO_ERROR;
+  }
+
+  void pre_execution_info::restore_cte_lists (std::vector<borrowed_cte> &borrowed)
+  {
+    for (borrowed_cte &entry : borrowed)
+      {
+	xasl_node *part = entry.cte->proc.cte.non_recursive_part;
+	entry.cte->list_id = entry.own_list_id;
+	part->list_id = entry.own_part_list_id;
+	part->status = entry.part_status;
+	entry.cte->status = entry.cte_status;
+      }
+    /* freed on this worker's heap, which made it */
+    std::vector<borrowed_cte> ().swap (borrowed);
   }
 
   QFILE_LIST_ID *pre_execution_info::find_precomp_list (XASL_NODE_ID subquery_id) const
