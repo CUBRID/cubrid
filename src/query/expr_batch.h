@@ -56,6 +56,7 @@
 
 #include "dbtype_def.h"
 #include "storage_common.h"
+#include "query_hash_join.h"
 #include "query_sum_accumulator.h"
 #include "thread_compat.hpp"
 
@@ -65,7 +66,11 @@ struct heap_page_row;
 struct heap_rec_layout;
 struct access_spec_node;
 struct val_descr;
-struct hjoin_runtime_filter;
+struct val_list_node;
+struct xasl_node;
+struct hjoin_rtf_list;
+struct hjoin_key_domain;
+struct qfile_tuple_value_type_list;
 struct valptr_list_node;
 namespace cubxasl
 {
@@ -89,9 +94,8 @@ struct expr_batch
   int n_sel;
   struct heap_rec_layout *layout;	/* per row: its record's layout, found once a chunk (expr_batch_run ()) */
   unsigned char *repr_ix;	/* per row: the index of its record's representation among the plan's */
-  INT64 rtf_rows;		/* this chunk: the rows the runtime filter leaf looked up and dropped (0 without one); the
-				 * caller adds them to its XASL node once the chunk went through */
-  INT64 rtf_dropped;
+  INT64 rtf_rows[HJOIN_RTF_MAX_PER_SCAN];	/* per RTF entry in this chunk: rows probed and dropped */
+  INT64 rtf_dropped[HJOIN_RTF_MAX_PER_SCAN];
   const struct pgbuf_watcher *page_watcher;	/* the scan cache's watcher that holds the rows' page, or NULL: a chunk
 						 * whose page it let go and fixed again (page_was_unfixed) is handed
 						 * back by expr_batch_run () */
@@ -113,10 +117,31 @@ struct expr_batch_gby_map
   DB_VALUE *const *key_slot;	/* per key: the key column's value-list slot */
 };
 
-/* the runtime filter's lookup over a chunk's keys (hjoin_rtf_contains_n ()): each read as an integer (a DATE as its
- * day count), hit[i] set to whether keys[i] is in the filter */
-typedef void (*EXPR_BATCH_RTF_CONTAINS) (const struct hjoin_runtime_filter * rtf, const INT64 * keys, int n,
-					 unsigned char *hit);
+/* A HASHBUILD_PROC over the scan: key domains and MinimalTuple layout for direct vectorized hashing and packing. */
+typedef struct expr_batch_hbuild_map EXPR_BATCH_HBUILD_MAP;
+struct expr_batch_hbuild_map
+{
+  int key_cnt;
+  const struct hjoin_key_domain *key_domains;	/* [key_cnt] */
+  const struct qfile_tuple_value_type_list *type_list;	/* MinimalTuple column layouts */
+};
+
+typedef enum expr_batch_hbuild_col_kind
+{
+  EB_HBC_FIXED_I64 = 0,		/* int64_t data[] + isnull[] -> SHORT/INTEGER/BIGINT/DATE */
+  EB_HBC_FIXED_F64,		/* double data[] + isnull[] -> FLOAT/DOUBLE */
+  EB_HBC_VAR_PACK		/* NUMERIC / CHAR / VARCHAR: packed via expr_batch_hbuild_pack_col () */
+} EXPR_BATCH_HBUILD_COL_KIND;
+
+typedef struct expr_batch_hbuild_col_view EXPR_BATCH_HBUILD_COL_VIEW;
+struct expr_batch_hbuild_col_view
+{
+  EXPR_BATCH_HBUILD_COL_KIND kind;
+  DB_TYPE dbtype;
+  bool is_scalar;
+  const void *data;		/* EB_HBC_FIXED_I64: const int64_t *; EB_HBC_FIXED_F64: const double * */
+  const unsigned char *isnull;
+};
 
 /* what the plan is built from: the worker's own clone state, settled for this execution */
 typedef struct expr_batch_inputs EXPR_BATCH_INPUTS;
@@ -133,17 +158,16 @@ struct expr_batch_inputs
 						 * NULL: a projection, which takes the rows the filter keeps */
   struct val_descr *vd;
   const EXPR_BATCH_GBY_MAP *gby;	/* a hash GROUP BY's mapping (agg_list is its g_agg_list), or NULL */
+  const EXPR_BATCH_HBUILD_MAP *hbuild;	/* a HASHBUILD_PROC's direct build mapping (with proj == outptr_list), or NULL */
   /* a projecting block's output list (agg_list NULL, gby NULL), its program settled for this execution
    * (qdata_valptr_prog_settle ()): the plan computes its columns as vectors where it can (expr_batch_proj_row ()) */
   const struct valptr_list_node *proj;
   bool is_peeking;		/* records are peeked, not copied into one buffer */
-  /* a hash join's runtime filter on the scan (query_hash_join.h, hjoin_rtf_*), or NULL: the filter, the value-list
-   * cell the scan fetches its key into (the spec's regu lists say which attribute), whether its keys are DATEs, and
-   * the lookup -- the plan runs the lookup as the AND chain's last term and never reads the filter itself */
-  const struct hjoin_runtime_filter *rtf;
-  const DB_VALUE *rtf_val;
-  bool rtf_is_date;
-  EXPR_BATCH_RTF_CONTAINS rtf_contains;
+  /* Multi-stage Blocked Bloom runtime filters pushed onto this driving scan (query_hash_join.h), or NULL.
+   * Eligible entries are marked in_batch=true and evaluated as the AND chain's trailing terms. */
+  struct hjoin_rtf_list *rtf_list;
+  const struct val_list_node *scan_val_list;	/* this scan's own val_list (guards outer TYPE_CONSTANT leaves) */
+  const struct xasl_node *xasl;	/* enclosing block (guards per-row counter slots on outer TYPE_CONSTANT leaves) */
 };
 
 typedef struct expr_batch_plan EXPR_BATCH_PLAN;
@@ -218,6 +242,16 @@ extern DB_TYPE expr_batch_agg_type (const EXPR_BATCH_PLAN * plan, int node_ord);
 extern bool expr_batch_proj_active (const EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_proj_needs_values (const EXPR_BATCH_PLAN * plan);
 extern bool expr_batch_proj_row (const EXPR_BATCH_PLAN * plan, int r, struct valptr_list_node *list, bool columns_too);
+/* Dedicated HASHBUILD_PROC batch consumer accessors (EXPR_BATCH_INPUTS.hbuild). */
+extern bool expr_batch_hbuild_direct (const EXPR_BATCH_PLAN * plan);
+extern bool expr_batch_hbuild_all_fixed (const EXPR_BATCH_PLAN * plan);
+extern int expr_batch_hbuild_col_count (const EXPR_BATCH_PLAN * plan);
+extern void expr_batch_hbuild_col_views (const EXPR_BATCH_PLAN * plan, EXPR_BATCH_HBUILD_COL_VIEW * views,
+					 int max_cols);
+extern int expr_batch_hbuild_hash_chunk (EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int *kept_rows,
+					 UINT32 * kept_h32, int *n_kept_out, int *n_null_out);
+extern bool expr_batch_hbuild_pack_col (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int col_idx, int r,
+					DB_VALUE * out);
 /* Row r of the chunk goes to the row path's consumers (its values read into the value list, its tuple built by
  * the row path's programs): the values the filter computed for it and shares with those programs, back into the
  * filter's slots, where the row path's programs read them.  Nothing to do for a plan without shared values. */
@@ -283,10 +317,8 @@ extern void expr_batch_dump (FILE * fp, const EXPR_BATCH_PLAN * plan, const char
  * caller builds anew then. */
 extern void expr_batch_reset (EXPR_BATCH * batch);
 extern void expr_batch_plan_reset_scan (EXPR_BATCH_PLAN * plan);
-extern bool expr_batch_plan_rebind (EXPR_BATCH_PLAN * plan, const struct hjoin_runtime_filter *rtf, bool rtf_is_date,
-				    EXPR_BATCH_RTF_CONTAINS rtf_contains);
-/* the runtime filter's term leaves the chain (the consumer took the filter off its node, hjoin_rtf_sample ());
- * a plan without one, or NULL, is left as it is */
-extern void expr_batch_plan_rtf_off (EXPR_BATCH_PLAN * plan);
+extern void expr_batch_plan_reset_consts (EXPR_BATCH_PLAN * plan);
+extern bool expr_batch_plan_rebind_rtfs (EXPR_BATCH_PLAN * plan, struct hjoin_rtf_list *rtf_list);
+extern void expr_batch_plan_rtf_off_mask (EXPR_BATCH_PLAN * plan, unsigned int disabled_mask);
 
 #endif /* _EXPR_BATCH_H_ */
