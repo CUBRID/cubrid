@@ -33406,7 +33406,7 @@ qexec_block_waits_per_row (const XASL_NODE * xasl)
 }
 
 /* true when regu evaluates from its operands alone: no subquery, stored procedure, serial, sleep or lock
- * (index_cardinality () locks its class) */
+ * (index_cardinality () locks its class, class_*_by_oid () lock its catalog directory) */
 static bool
 qexec_gby_skip_regu_is_local (REGU_VARIABLE * regu)
 {
