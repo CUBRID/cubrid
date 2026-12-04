@@ -13756,106 +13756,50 @@ pt_dblink_dml_reject_mixed_ref (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
   PT_ERROR (parser, loc, "dblink: this combination of local and remote references is not supported");
 }
 
-/* what an INSERT ... SELECT source holds, for pt_dblink_insert_source_goes_as_text () */
-typedef struct
-{
-  bool reads_table;		/* the source reads a remote table */
-  bool local_value;		/* a value the remote would compute differently, or not at all */
-  bool local_derived;		/* a derived table whose source would not go as text */
-} PT_DBLINK_INSERT_SOURCE;
-
-static bool pt_dblink_query_goes_as_text (PARSER_CONTEXT * parser, PT_NODE * query);
-
-/* A value that is the same wherever it is computed is a literal, a host variable, or + - * /,
- * a unary minus or a CAST over them. Anything else (a function, a session variable, a name) is
- * a local value. A local derived table is judged on its own. Its values are computed here before
- * they go to the remote, so a local value in it keeps the whole statement with the sink. */
+/* Stops at the first table that an INSERT ... SELECT source reads. A local derived table is walked
+ * into, as it reads a table only when its own query does. */
 static PT_NODE *
-pt_dblink_insert_source_kind (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+pt_dblink_insert_source_find_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_DBLINK_INSERT_SOURCE *source = (PT_DBLINK_INSERT_SOURCE *) arg;
+  bool *reads_table = (bool *) arg;
 
-  switch (node->node_type)
+  if (node->node_type != PT_SPEC)
     {
-    case PT_SPEC:
-      *continue_walk = PT_LIST_WALK;
-      if (node->info.spec.derived_table != NULL && node->info.spec.remote_server_name == NULL
-	  && node->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE)
-	{
-	  if (!pt_dblink_query_goes_as_text (parser, node->info.spec.derived_table))
-	    {
-	      source->local_derived = true;
-	      *continue_walk = PT_STOP_WALK;
-	    }
-	  return node;
-	}
-      source->reads_table = true;
       return node;
-
-    case PT_SELECT:
-    case PT_UNION:
-    case PT_DIFFERENCE:
-    case PT_INTERSECTION:
-    case PT_VALUE:
-    case PT_HOST_VAR:
-    case PT_DATA_TYPE:
-      return node;
-
-    case PT_EXPR:
-      switch (node->info.expr.op)
-	{
-	case PT_PLUS:
-	case PT_MINUS:
-	case PT_TIMES:
-	case PT_DIVIDE:
-	case PT_UNARY_MINUS:
-	case PT_CAST:
-	  return node;
-	default:
-	  break;
-	}
-      break;
-
-    default:
-      break;
     }
 
-  source->local_value = true;
+  if (node->info.spec.derived_table != NULL && node->info.spec.remote_server_name == NULL
+      && node->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE)
+    {
+      return node;
+    }
+
+  *reads_table = true;
+  *continue_walk = PT_STOP_WALK;
   return node;
 }
 
-/* true when a query that reads no local table goes to the remote as text: no derived table of it
- * holds a local value, and it reads a remote table or every value of it is the same wherever it is
- * computed */
+/* true when the source of an INSERT ... SELECT reads no table, a local derived table of no table
+ * aside */
 static bool
-pt_dblink_query_goes_as_text (PARSER_CONTEXT * parser, PT_NODE * query)
-{
-  PT_DBLINK_INSERT_SOURCE source = { false, false, false };
-
-  parser_walk_tree (parser, query, pt_dblink_insert_source_kind, &source, NULL, NULL);
-  return !source.local_derived && (source.reads_table || !source.local_value);
-}
-
-/* true when the source of an INSERT ... SELECT that reads no local table goes to the remote as
- * text. A local value (DATABASE (), a session variable) stays with the sink, as it does without an
- * ON DUPLICATE KEY UPDATE clause, so the clause does not change the value that goes in. */
-static bool
-pt_dblink_insert_source_goes_as_text (PARSER_CONTEXT * parser, PT_NODE * node)
+pt_dblink_insert_source_reads_no_table (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_NODE *query = pt_get_subquery_of_insert_select (node);
+  bool reads_table = false;
 
   if (query == NULL)
     {
       return false;
     }
 
-  return pt_dblink_query_goes_as_text (parser, query);
+  parser_walk_tree (parser, query, pt_dblink_insert_source_find_table, &reads_table, NULL, NULL);
+  return !reads_table;
 }
 
 /* Settle carve-out: convert same-server mix, keep sink only if no remote left, then diagnose.
- * INSERT SELECT takes the convert step, and leaves the sink when its source reads no local table,
- * holds no local value and it has an ON DUPLICATE KEY UPDATE clause. The keep and diagnose steps
- * are for DELETE and UPDATE.
+ * INSERT SELECT takes the convert step, and leaves the sink when its source reads no local table
+ * and either reads no table at all or has an ON DUPLICATE KEY UPDATE clause. The keep and diagnose
+ * steps are for DELETE and UPDATE.
  * After counter walks, before generic local-mixed-remote rejection.
  * return: true if an error was raised */
 static bool
@@ -13868,11 +13812,14 @@ pt_dblink_dml_settle_sink (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_NAME_
       pt_dblink_dml_convert_specs (parser, node, snl);
     }
 
-  /* A source that reads no local table has nothing local to send, unless a value of it is local.
-   * With an ON DUPLICATE KEY UPDATE clause, such a statement goes to the remote whole, which
-   * computes any value of the clause. The sink could not send some of those values. */
+  /* A source that reads no table has nothing local to send. Such a statement goes to the remote
+   * whole, as INSERT ... VALUES, UPDATE and DELETE do. The remote computes every value of it
+   * (DATABASE (), a function), with an ON DUPLICATE KEY UPDATE clause or without.
+   * A source that reads a remote table and no local table has lost the sink above, in
+   * pt_dblink_dml_convert_specs (). A source that still has the sink here and an ON DUPLICATE KEY
+   * UPDATE clause also goes as text. */
   if (snl->sink_kind == DBLINK_REMOTE_SINK_INSERT_SELECT && snl->local_cnt == 0
-      && node->info.insert.odku_assignments != NULL && pt_dblink_insert_source_goes_as_text (parser, node))
+      && (node->info.insert.odku_assignments != NULL || pt_dblink_insert_source_reads_no_table (parser, node)))
     {
       snl->sink_kind = DBLINK_REMOTE_SINK_NONE;
     }
