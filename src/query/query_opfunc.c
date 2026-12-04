@@ -559,6 +559,13 @@ qdata_valptr_prog_settle (THREAD_ENTRY * thread_p, valptr_list_node * valptr_lis
   return (valptr_list_p->eval_prog_state == 1) ? valptr_list_p->eval_prog : NULL;
 }
 
+void *
+qdata_valptr_prog_ensure_row (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list_p, val_descr * val_desc_p,
+			      int *error_p)
+{
+  return (void *) qdata_valptr_prog_ensure (thread_p, valptr_list_p, val_desc_p, false, error_p);
+}
+
 /*
  * qdata_get_dbval_from_prog () - a column's value from the evaluated program, read as
  *				  qdata_get_dbval_from_constant_regu_variable () reads it
@@ -5976,8 +5983,6 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
     {
       return ER_FAILED;
     }
-  /* the list is complete, and the workers of a parallel scan read the leader's at the same time */
-  scan_id.is_read_only = true;
 
   seq_pos = 0;
   while (true)

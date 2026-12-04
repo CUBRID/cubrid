@@ -4184,9 +4184,11 @@ expr_xasl_node_runs (const XASL_NODE * xasl, const EXPR_RUNS_WHAT * what)
 	    {
 	      return true;
 	    }
-	  /* what the scan's open evaluates for a row of the node before it: a set or a JSON document to scan */
+	  /* what the scan's open evaluates for a row of the node before it: a set, JSON document, or hash probe key */
 	  if ((spec->type == TARGET_SET && expr_regu_runs (spec->s.set_node.set_ptr, what))
-	      || (spec->type == TARGET_JSON_TABLE && expr_regu_runs (spec->s.json_table_node.m_json_reguvar, what)))
+	      || (spec->type == TARGET_JSON_TABLE && expr_regu_runs (spec->s.json_table_node.m_json_reguvar, what))
+	      || (spec->type == TARGET_HASH_PROBE
+		  && expr_regu_list_runs (spec->s.hash_probe_node.probe_key_list, what)))
 	    {
 	      return true;
 	    }
@@ -4465,6 +4467,14 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
       out->k_value = expr_raw_pos_value (k, vd);
       return out->k_value != NULL;
     }
+  if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
+      && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL
+      && TP_DOMAIN_TYPE (k->domain) == out->fast_type)
+    {
+      out->k_value = k->value.dbvalptr;
+      out->k_is_outer_const = true;
+      return true;
+    }
   return false;
 }
 
@@ -4549,6 +4559,7 @@ expr_pred_term_numeric_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RA
     {
       return false;
     }
+  bool is_outer_const = false;
   if (k->type == TYPE_DBVAL)
     {
       kv = &k->value.dbval;
@@ -4557,10 +4568,19 @@ expr_pred_term_numeric_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RA
     {
       kv = expr_raw_pos_value (k, vd);
     }
-  /* a NULL host variable makes the comparison UNKNOWN for every row of the execution (k_null,
-   * eb_load_leaf_constants ()): the leaf is its domain's (CBRD-27583) */
-  if (kv == NULL || (DB_IS_NULL (kv) && (k->type != TYPE_POS_VALUE || k->domain == NULL))
-      || (DB_IS_NULL (kv) ? !expr_numeric_cmp_type_ok (TP_DOMAIN_TYPE (k->domain)) : !expr_numeric_cmp_const_ok (kv)))
+  else if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
+	   && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL)
+    {
+      kv = k->value.dbvalptr;
+      is_outer_const = true;
+    }
+  /* a NULL host variable or correlated outer value makes the comparison UNKNOWN for every row of the pass
+   * (k_null, eb_load_leaf_constants ()): the leaf is its domain's (CBRD-27583) */
+  if (kv == NULL || (DB_IS_NULL (kv) && ((k->type != TYPE_POS_VALUE && !is_outer_const) || k->domain == NULL))
+      || (is_outer_const
+	  ? !expr_numeric_cmp_type_ok (TP_DOMAIN_TYPE (k->domain))
+	  : (DB_IS_NULL (kv) ? !expr_numeric_cmp_type_ok (TP_DOMAIN_TYPE (k->domain)) :
+	     !expr_numeric_cmp_const_ok (kv))))
     {
       return false;
     }
@@ -4569,6 +4589,7 @@ expr_pred_term_numeric_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RA
   out->fast_type = DB_TYPE_NUMERIC;
   out->rel_op = et->rel_op;
   out->k_value = kv;
+  out->k_is_outer_const = is_outer_const;
   return true;
 }
 
@@ -4753,6 +4774,7 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
     {
       return false;
     }
+  bool is_outer_const = false;
   if (k->type == TYPE_DBVAL)
     {
       kv = &k->value.dbval;
@@ -4761,10 +4783,17 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
     {
       kv = expr_raw_pos_value (k, vd);
     }
-  /* the constant's type is its compiled one: a host variable's domain (CBRD-27583).  A NULL host variable makes the
-   * comparison UNKNOWN for every row of the execution (k_null, eb_load_leaf_constants ()), so it is a leaf too */
-  if (kv == NULL || (DB_IS_NULL (kv) && (k->type != TYPE_POS_VALUE || k->domain == NULL))
-      || !expr_string_const_type_ok (DB_IS_NULL (kv) ? TP_DOMAIN_TYPE (k->domain) : DB_VALUE_DOMAIN_TYPE (kv)))
+  else if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
+	   && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL)
+    {
+      kv = k->value.dbvalptr;
+      is_outer_const = true;
+    }
+  /* the constant's type is its compiled one: a host variable's or outer column's domain (CBRD-27583).  A NULL value
+   * makes the comparison UNKNOWN for every row of the pass (k_null, eb_load_leaf_constants ()), so it is a leaf too */
+  if (kv == NULL || (DB_IS_NULL (kv) && ((k->type != TYPE_POS_VALUE && !is_outer_const) || k->domain == NULL))
+      || !expr_string_const_type_ok ((is_outer_const || DB_IS_NULL (kv)) ? TP_DOMAIN_TYPE (k->domain)
+				     : DB_VALUE_DOMAIN_TYPE (kv)))
     {
       return false;
     }
@@ -4773,6 +4802,7 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
   out->fast_type = TP_DOMAIN_TYPE (col->domain);
   out->rel_op = rel_op;
   out->k_value = kv;
+  out->k_is_outer_const = is_outer_const;
   out->like = like;
   out->negate = negate;
   return true;
