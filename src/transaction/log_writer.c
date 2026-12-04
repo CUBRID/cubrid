@@ -689,6 +689,8 @@ logwr_set_hdr_and_flush_info (void)
   /* Set the header and action information */
   if (num_toflush > 0)
     {
+      bool bgarv_moved_back = false;
+
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
       memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
       logwr_Gl.loghdr_pgptr = log_pgptr;
@@ -702,6 +704,7 @@ logwr_set_hdr_and_flush_info (void)
 	    {
 	      logwr_Gl.bg_archive_info.start_page_id = logwr_Gl.last_arv_fpageid;
 	      logwr_Gl.bg_archive_info.current_page_id = NULL_PAGEID;
+	      bgarv_moved_back = true;
 	    }
 	}
 
@@ -712,9 +715,21 @@ logwr_set_hdr_and_flush_info (void)
 	  && logwr_Gl.toflush[0]->hdr.logical_pageid <= logwr_Gl.bg_archive_info.current_page_id)
 	{
 	  logwr_Gl.bg_archive_info.current_page_id = logwr_Gl.toflush[0]->hdr.logical_pageid - 1;
+	  bgarv_moved_back = true;
 	  if (logwr_Gl.bg_archive_info.current_page_id < logwr_Gl.bg_archive_info.start_page_id)
 	    {
 	      logwr_Gl.bg_archive_info.current_page_id = NULL_PAGEID;
+	    }
+	}
+
+      /* A header on disk that records more pages than the file validly holds would let a restart keep the old
+       * contents, so it has to reach the disk before the active log takes the new contents. */
+      if (bgarv_moved_back && logwr_Gl.bg_archive_info.vdes != NULL_VOLDES)
+	{
+	  int error = logwr_flush_bgarv_header_page (true);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
 	    }
 	}
 
@@ -1354,7 +1369,6 @@ logwr_archive_active_log (void)
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
   fileio_make_log_archive_name (archive_name, logwr_Gl.log_path, logwr_Gl.db_name, arvhdr->arv_num);
-  bg_arv_info = &logwr_Gl.bg_archive_info;
   if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
     {
       if (bg_arv_info->vdes == NULL_VOLDES)
@@ -1459,7 +1473,8 @@ logwr_archive_active_log (void)
 
   /* The pages of the archive are not synchronized while they are copied, and the active log pages they come from are
    * reused once the header below records the archive. */
-  if (fileio_synchronize (NULL, vdes, archive_name, false) == NULL_VOLDES)
+  if (fileio_synchronize (NULL, vdes, (vdes == bg_arv_info->vdes) ? logwr_Gl.bg_archive_name : archive_name, false)
+      == NULL_VOLDES)
     {
       ASSERT_ERROR_AND_SET (error_code);
       goto error;
@@ -1487,8 +1502,9 @@ logwr_archive_active_log (void)
 	}
       else
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Unable to create temporary archive log");
-	  return ER_HA_GENERIC_ERROR;
+	  error_code = ER_HA_GENERIC_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, "Unable to create temporary archive log");
+	  goto error;
 	}
       error_code = logwr_flush_bgarv_header_page (true);
       if (error_code != NO_ERROR)
