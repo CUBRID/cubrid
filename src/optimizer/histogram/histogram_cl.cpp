@@ -930,10 +930,8 @@ bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *c
  * moved -- the same request each compile makes.
  */
 static void
-bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement)
+bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx)
 {
-  bind_refresh_ctx ctx;
-
   ctx.failed = false;
   (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
   if (ctx.failed || ctx.specs.empty ())
@@ -941,6 +939,30 @@ bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement)
       return;
     }
   (void) parser_walk_tree (parser, statement, bind_refresh_name_walk, &ctx, NULL, NULL);
+}
+
+/* the checked specs of the statement being fingerprinted, for the probes of a column the compile did
+ * not annotate (histogram_init_reader_from_lhs ()); NULL outside bind_term_vector () */
+static CUB_THREAD_LOCAL_PSR const bind_refresh_ctx *bind_fp_active_refresh = NULL;
+
+/* the histogram of a column without an annotation, chosen as the optimizer chooses it among the classes
+ * of its spec. false when the spec is not one the refresh checked: the caller then reads the class cache
+ * of the spec's own class as before */
+static bool
+bind_refresh_unannotated_histogram (PT_NODE *name, DB_VALUE **histogram)
+{
+  if (bind_fp_active_refresh == NULL || bind_fp_active_refresh->failed || name->info.name.original == NULL)
+    {
+      return false;
+    }
+  for (const bind_refresh_spec &s : bind_fp_active_refresh->specs)
+    {
+      if (s.spec_id == name->info.name.spec_id)
+	{
+	  return s.refreshed && bind_refresh_spec_histogram (s.classes, name->info.name.original, histogram);
+	}
+    }
+  return false;
 }
 
 static bool
@@ -960,7 +982,13 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
   DB_VALUE *histogram_value = lhs->info.name.histogram;
   if (histogram_value == NULL && bind_fp_active_statement != NULL)
     {
-      histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
+      /* under ALL the optimizer picks the column's histogram among the subclasses too: pick it the same
+       * way, so a statement the compile did not annotate (its plan came from the XASL cache) is priced
+       * with the histogram its plan was chosen with */
+      if (!bind_refresh_unannotated_histogram (lhs, &histogram_value))
+	{
+	  histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
+	}
       if (histogram_value != NULL && bind_fp_active_parser != NULL)
 	{
 	  /* annotate the name the way the optimizer does, with a parser-arena copy (the class
@@ -3894,15 +3922,19 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   ctx->memo = memo;
   ctx->count = 0;
 
-  bind_refresh_histograms (parser, statement);
+  bind_refresh_ctx refresh;
+
+  bind_refresh_histograms (parser, statement, refresh);
 
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
+  bind_fp_active_refresh = &refresh;
 
   (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
 
   bind_fp_active_parser = NULL;
   bind_fp_active_statement = NULL;
+  bind_fp_active_refresh = NULL;
 
   return ctx->count > 0;
 }
