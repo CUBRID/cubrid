@@ -23612,6 +23612,7 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
 {
   PT_MIN_MAX_OPT_INFO info;
   PT_NODE *from, *col_copy, *not_null;
+  bool has_instnum;
 
   if (select_node == NULL || select_node->node_type != PT_SELECT)
     {
@@ -23644,6 +23645,17 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
   /* a query without a WHERE clause uses the btree-statistics MIN/MAX optimization,
    * which already skips NULL keys; do not disturb it. */
   if (select_node->info.query.q.select.where == NULL)
+    {
+      return;
+    }
+
+  /* ROWNUM (inst_num ()) numbers the rows the WHERE keeps, in scan order: the filter would keep other
+   * rows under the same numbers (MIN (v) ... AND ROWNUM <= 3 over three leading NULL keys is NULL, not
+   * the MIN of the next rows), and the boundary scan reads in another order */
+  has_instnum = false;
+  (void) parser_walk_tree (parser, select_node->info.query.q.select.where, pt_check_instnum_pre, NULL,
+			   pt_check_instnum_post, &has_instnum);
+  if (has_instnum)
     {
       return;
     }
