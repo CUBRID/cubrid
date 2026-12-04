@@ -12340,8 +12340,7 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 			       list_id, curr_spec->s.list_node.list_regu_list_pred,
 			       curr_spec->where_pred, curr_spec->s.list_node.list_regu_list_rest,
 			       curr_spec->s.list_node.list_regu_list_build,
-			       curr_spec->s.list_node.list_regu_list_probe,
-			       curr_spec->s.list_node.hash_list_scan_yn, false);
+			       curr_spec->s.list_node.list_regu_list_probe, curr_spec->s.list_node.hash_list_scan_yn);
 	if (error_code != NO_ERROR)
 	  {
 	    ASSERT_ERROR ();
@@ -17424,16 +17423,20 @@ qexec_batch_eligible (const XASL_NODE * xasl)
  *
  * A partitioned class is asked block by block too, each partition's scan getting its own filter plan
  * (qexec_batch_eligible ()).  A block the compiler marked XASL_NO_FIXED_SCAN -- an operator in it reads the catalog
- * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial --
- * keeps its filter on the row path: the iterator holds its page while a chunk's terms and constant steps run, which
- * develop does not allow such a block.
+ * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial
+ * -- must not hold its page while a chunk's terms and constant steps run, so its filter runs a chunk at a time only
+ * when the scan reads a copy of its pages (HEAP_SCAN_IS_LOCAL_CACHE_READ: the chunk is collected from the copy and the
+ * page let go, heap_page_collect_visible ()); a term that draws a serial is declined by the plan itself (a side
+ * effect).
  */
 bool
 qexec_batch_filter_eligible (const XASL_NODE * xasl)
 {
   const ACCESS_SPEC_TYPE *spec = xasl->spec_list;
 
-  return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec && !XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
+  return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec
+	  && (!XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
+	      || (spec->s_id.type == S_HEAP_SCAN && HEAP_SCAN_IS_LOCAL_CACHE_READ (&spec->s_id.s.hsid.scan_cache)))
 	  && spec->type == TARGET_CLASS
 	  && spec->access == ACCESS_METHOD_SEQUENTIAL && spec->s_id.type == S_HEAP_SCAN
 	  && !spec->s_id.mvcc_select_lock_needed
@@ -18550,6 +18553,9 @@ qexec_batch_scan_chain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	  if (hsidp->batch->n_rows > 0)
 	    {
 	      rc = expr_chunk_push (thread_p, chain, hsidp->batch_plan, hsidp->batch);
+	      /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+	      assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+		      || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, &hsidp->batch_vpid));
 	      if (rc == NO_ERROR)
 		{
 		  s_id->scan_stats.read_rows += hsidp->batch->n_rows;
@@ -31575,6 +31581,9 @@ qexec_recalc_tuples_parent_pos_in_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID *
     {
       goto exit_on_error;
     }
+  /* the parent position is overwritten in the scans' pages */
+  s_id.is_read_only = false;
+  prev_s_id.is_read_only = false;
 
   prev_level = 1;
   started = false;
