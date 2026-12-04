@@ -673,6 +673,9 @@ admin_add_cmd (int master_shm_id, const char *broker)
 
   env = make_env (shm_br->br_info[br_index].source_env, &env_num);
 
+  /* this process forks the CAS instead of the broker; give it the copy of cubrid.conf the broker loads */
+  ENABLE_CUBRID_CONF_ENV;
+
   as_activate (shm_br, &(shm_br->br_info[br_index]), shm_appl_server, &(shm_appl_server->as_info[as_index]), as_index,
 	       env, env_num);
 

@@ -32,6 +32,7 @@
 #if defined(WINDOWS)
 #include <direct.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -442,6 +443,14 @@ copy_cubrid_conf (const char *dest)
       goto error;
     }
 
+  /* a copy left by a broker that did not stop is read only; open() cannot truncate it unless the user
+   * is root, so remove it first */
+  if (unlink (dest) < 0 && errno != ENOENT)
+    {
+      error_code = -6;
+      goto error;
+    }
+
   dest_fd = open (dest, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (dest_fd < 0)
     {
@@ -499,6 +508,9 @@ manage_cubrid_conf (T_CMD_CUBRID_CONF command)
       else
 	{
 	  _er_log_debug (ARG_FILE_LINE, "fail of copy_cubrid_conf : %d\n", error_code);
+	  fprintf (stderr, "Warning: cannot copy cubrid.conf to %s (error %d); "
+		   "the application servers load cubrid.conf\n", cubrid_conf, error_code);
+	  unsetenv (CUBRID_CONF_FOR_BROKER);
 	}
       break;
     case CMD_STOP:
@@ -512,6 +524,10 @@ manage_cubrid_conf (T_CMD_CUBRID_CONF command)
       if (access (cubrid_conf, F_OK) == 0)
 	{
 	  setenv (CUBRID_CONF_FOR_BROKER, cubrid_conf, 1);
+	}
+      else
+	{
+	  unsetenv (CUBRID_CONF_FOR_BROKER);
 	}
       break;
     case CMD_OFF:
