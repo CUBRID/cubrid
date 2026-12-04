@@ -322,7 +322,7 @@ static int ux_get_generated_keys_client_insert (T_SRV_HANDLE * srv_handle, T_NET
 
 static bool do_commit_after_execute (const t_srv_handle & server_handle);
 static bool refuse_stream_opened_mid_request (void);
-static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version);
+static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag);
 static void ux_stream_give_up_after_error (void);
 static void ux_stream_log_open (int stream_kind);
 static bool call_value_survives_commit (const T_SRV_HANDLE * srv_handle, char stmt_type);
@@ -2057,7 +2057,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
-  if (refuse_stream_client_cannot_carry (client_version))
+  if (refuse_stream_client_cannot_carry (client_version, flag))
     {
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       db_query_end (result);
@@ -2463,7 +2463,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	}
 
       if ((db_statement_count (session) > 1 && refuse_stream_opened_mid_request ())
-	  || refuse_stream_client_cannot_carry (req_info->client_version))
+	  || refuse_stream_client_cannot_carry (req_info->client_version, flag))
 	{
 	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
 	  goto execute_all_error;
@@ -6617,6 +6617,7 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
   char class_name_buf[DB_MAX_IDENTIFIER_LENGTH + 1];	/* unique_name = owner.class fits an identifier (DB_MAX_CLASS_LENGTH) */
   char attr_name_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
   DB_OBJECT *class_obj;
+  SM_CLASS *class_;
   DB_ATTRIBUTE *db_attr;
   const char *attr_name;
   const char *class_name, *p;
@@ -6624,6 +6625,7 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
   T_BROKER_VERSION client_version = req_info->client_version;
   char *default_value_string = NULL;
   bool alloced_default_value_string = false;
+  bool is_cub_select_catalog_member;
 
   q_result = (T_QUERY_RESULT *) (srv_handle->cur_result);
   if (q_result == NULL)
@@ -6658,6 +6660,8 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
     {
       net_buf_cp_int (net_buf, 0, &num_tuple_msg_offset);
     }
+
+  is_cub_select_catalog_member = au_is_user_group_member (Au_cub_select_catalog_user, Au_user);
 
   memset ((char *) &tuple_obj, 0, sizeof (T_OBJECT));
   num_tuple = 0;
@@ -6698,18 +6702,26 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
 	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	}
       attr_name = attr_name_buf;
-      if (srv_handle->schema_type == CCI_SCH_CLASS_ATTRIBUTE)
+
+      /* CUB_SELECT_CATALOG members can see every class in the catalog views, so they skip the check */
+      if (is_cub_select_catalog_member)
 	{
-	  db_attr = db_get_class_attribute (class_obj, attr_name);
+	  err_code = au_fetch_class_force (class_obj, &class_, AU_FETCH_READ);
 	}
       else
 	{
-	  db_attr = db_get_attribute (class_obj, attr_name);
+	  err_code = au_fetch_class (class_obj, &class_, AU_FETCH_READ, AU_SELECT);
+	}
+      if (err_code != NO_ERROR)
+	{
+	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	}
 
+      db_attr = classobj_find_attribute (class_, attr_name, srv_handle->schema_type == CCI_SCH_CLASS_ATTRIBUTE);
       if (db_attr == NULL)
 	{
-	  return ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, attr_name);
+	  return ERROR_INFO_SET (ER_OBJ_INVALID_ATTRIBUTE, DBMS_ERROR_INDICATOR);
 	}
 
       memset (&attr_info, 0, sizeof (attr_info));
@@ -12229,24 +12241,27 @@ ux_stream_status_to_restore (void)
 }
 
 /*
- * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that cannot drive it
+ * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that does not drive it
  *
- * The bytes travel in requests 45-51: a driver older than PROTOCOL_V13 has none, and a SHARD proxy passes none to its
- * CAS. Left open, the stream would refuse every later statement of the connection (ux_stream_admits_request).
+ * The bytes travel in requests 45-51, and only an execute with CCI_EXEC_STREAM promises to send them: a driver older
+ * than PROTOCOL_V13 has no such requests, a SHARD proxy passes none to its CAS, and an execute without the flag may
+ * come from code that runs whatever SQL it is given and has no data to send. Left open, the stream would refuse every
+ * later statement of the connection (ux_stream_admits_request).
  */
 static bool
-refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version)
+refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag)
 {
-  if (!stream_from_is_open ()
-      || (cas_shard_flag != ON && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)))
+  bool can_request = DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13);
+
+  if (!stream_from_is_open () || (cas_shard_flag != ON && can_request && (flag & CCI_EXEC_STREAM)))
     {
       return false;
     }
 
   (void) stream_from_abort ();
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_NOT_SUPPORTED, 1,
-	  cas_shard_flag == ON ? "a statement that opens a stream cannot run through a SHARD broker"
-	  : "a statement that opens a stream needs a PROTOCOL_V13 driver");
+	  cas_shard_flag == ON ? "a SHARD broker cannot carry a stream"
+	  : can_request ? "the execute did not request the stream" : "the driver is too old to request a stream");
   return true;
 }
 

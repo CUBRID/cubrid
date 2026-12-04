@@ -277,6 +277,8 @@ extern int expr_agg_prog_image_at_generation (const cubxasl::aggregate_list_node
 /* does the arithmetic subtree under regu contain an operator with a side effect (a serial, RAND, a session
  * variable, INCR)?  For a list that compiles only some of its expressions (the aggregate operand program) */
 extern bool expr_regu_has_side_effect (const REGU_VARIABLE * regu);
+extern bool expr_xasl_node_runs_query (const xasl_node * xasl, const xasl_node * block);
+extern bool expr_xasl_node_output_runs_query (const xasl_node * xasl, const xasl_node * block);
 
 /* end of an execution: release the slot values and re-arm the prologues, keep the program
  * for the clone's next execution (see the lifetime note on struct expr_prog) */
@@ -400,6 +402,8 @@ struct expr_raw_leaf_info
 				 * computes itself before the rows (expr_scan_pred_compute_step ()) */
   const REGU_VARIABLE *col2_regu;	/* instead of a constant, another column of the scan ("a < b"): the right
 					 * operand, col_regu the left; neither k_value nor k_cell is set */
+  bool k_is_outer_const;	/* k_value points to a plain TYPE_CONSTANT slot (e.g., correlated outer column),
+				 * fixed for the scan pass and reloaded on reopen/rewind */
   bool like;			/* a VARCHAR or CHAR column LIKE the constant pattern k_value (rel_op unused), ... */
   bool negate;			/* ... under a NOT */
   const REGU_VARIABLE *k_set;	/* "column IN (constants)": the set (a TYPE_FUNC of literals and host variables) */
