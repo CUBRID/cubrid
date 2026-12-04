@@ -6341,6 +6341,12 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   cum_statsp->pkeys = NULL;
   attr_infop->ndv = 0;
 
+  /* unknown until a class's statistics record the column: a class without attribute statistics, or without this
+   * attribute in them, leaves the loop below before its own reset, and the zero that parser_init_node () leaves would
+   * read as "no NULL" (CBRD-28310) */
+  QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+  QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
+
   /* set the statistics from the class information(QO_CLASS_INFO_ENTRY) */
   for (i = 0; i < n; class_info_entryp++, i++)
     {
