@@ -590,9 +590,10 @@ enum param_id
 
   PRM_ID_ENABLE_ACCOUNT_POLICY,
   PRM_ID_OOS_TRIGGER_THRESHOLD,
+  PRM_ID_OOS_READ_AHEAD_PAGES,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_OOS_TRIGGER_THRESHOLD
+  PRM_LAST_ID = PRM_ID_OOS_READ_AHEAD_PAGES
 };
 typedef enum param_id PARAM_ID;
 
