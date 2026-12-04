@@ -29,6 +29,8 @@
 
 #include "log_compress.h"
 #include "error_manager.h"
+#include "object_representation.h"
+#include "storage_common.h"
 #include "memory_alloc.h"
 #include "perf_monitor.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -88,7 +90,8 @@ log_zip (LOG_ZIP * log_zip, LOG_ZIP_SIZE_T length, const void *data)
     {
       log_zip->data_length = (LOG_ZIP_SIZE_T) zip_len + sizeof (LOG_ZIP_SIZE_T);
       /* if the compressed data length >= orginal length, then it means that compression failed */
-      if (log_zip->data_length < length)
+      /* a zipped length is stored with flags in its highest bits, see LOG_ZIP_LEN_MAX */
+      if (log_zip->data_length < length && log_zip->data_length <= LOG_ZIP_LEN_MAX)
 	{
 	  compressed = true;
 	}
@@ -186,6 +189,111 @@ log_diff (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo
   /* redo = redo xor undo */
   p = (unsigned char *) redo_data;
   q = (unsigned char *) undo_data;
+  for (i = 0; i < size; i++)
+    {
+      *(p++) ^= *(q++);
+    }
+
+  return true;
+}
+
+/*
+ * log_recdes_image_body_offset - offset of the record body in a logged record image
+ *   return: offset of the body, or -1 if the data is not the image of a home record
+ *   length(in): length of the data
+ *   data(in): the record type (INT16) followed by the record, as log_append_undoredo_recdes logs it
+ *
+ * Note: The body is what follows the record header. The length of the header depends on its MVCC flags.
+ */
+static LOG_ZIP_SIZE_T
+log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
+{
+  INT16 type;
+  LOG_ZIP_SIZE_T offset;
+
+  if (length < (LOG_ZIP_SIZE_T) (sizeof (INT16) + OR_MVCC_REP_SIZE))
+    {
+      return -1;
+    }
+
+  memcpy (&type, data, sizeof (INT16));
+  if (type != REC_HOME && type != REC_NEWHOME)
+    {
+      return -1;
+    }
+
+  offset = (LOG_ZIP_SIZE_T) sizeof (INT16) + OR_HEADER_SIZE ((const char *) data + sizeof (INT16));
+  if (length < offset)
+    {
+      return -1;
+    }
+
+  return offset;
+}
+
+/*
+ * log_diff_can_align_recdes_body - tell whether the diff of two record images must be made body to body
+ *   return: true if log_diff_recdes_body must be used, false if log_diff must be used
+ *   undo_length(in): length of undo data
+ *   undo_data(in): undo log data, the image of the record before the change
+ *   redo_length(in): length of redo data
+ *   redo_data(in): redo log data, the image of the record after the change
+ *
+ * Note: Both must be images of a home record, and their headers must differ in length. With headers of the same
+ *       length log_diff already XORs body to body.
+ */
+bool
+log_diff_can_align_recdes_body (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length,
+				const void *redo_data)
+{
+  LOG_ZIP_SIZE_T undo_offset, redo_offset;
+
+  assert (undo_length > 0 && undo_data != NULL);
+  assert (redo_length > 0 && redo_data != NULL);
+
+  undo_offset = log_recdes_image_body_offset (undo_length, undo_data);
+  redo_offset = log_recdes_image_body_offset (redo_length, redo_data);
+
+  return undo_offset > 0 && redo_offset > 0 && undo_offset != redo_offset;
+}
+
+/*
+ * log_diff_recdes_body - make log diff of two record images - redo body XORed with undo body
+ *   return: true
+ *   undo_length(in): length of undo data
+ *   undo_data(in): undo log data, the image of the record before the change
+ *   redo_length(in): length of redo data
+ *   redo_data(in/out): redo log data, the image of the record after the change; set as side effect
+ *
+ * Note: An update that changes the length of the record header (it adds the insert MVCCID and the previous version
+ *       LSA to a record that vacuum cleaned) moves the whole body. XORed from the first byte, as log_diff does, no
+ *       byte of the body meets its old value and the redo data does not shrink. Here the record type and the header
+ *       of the redo data are left as they are, and the body is XORed with the undo body from their first bytes.
+ *       The header of the redo data is not XORed, so the same call on the result gives the redo data back: it is used
+ *       both to make the diff and to read it. A redo length with LOG_DIFF_BODY_ALIGNED_LEN_FLAG tells it was used.
+ */
+bool
+log_diff_recdes_body (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length, void *redo_data)
+{
+  LOG_ZIP_SIZE_T i, size, undo_offset, redo_offset;
+  unsigned char *p, *q;
+
+  assert (undo_length > 0 && undo_data != NULL);
+  assert (redo_length > 0 && redo_data != NULL);
+
+  undo_offset = log_recdes_image_body_offset (undo_length, undo_data);
+  redo_offset = log_recdes_image_body_offset (redo_length, redo_data);
+  if (undo_offset <= 0 || redo_offset <= 0)
+    {
+      assert (false);
+      return false;
+    }
+
+  size = MIN (undo_length - undo_offset, redo_length - redo_offset);
+
+  /* redo body = redo body xor undo body */
+  p = (unsigned char *) redo_data + redo_offset;
+  q = (unsigned char *) undo_data + undo_offset;
   for (i = 0; i < size; i++)
     {
       *(p++) ^= *(q++);

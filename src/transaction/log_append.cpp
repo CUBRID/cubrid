@@ -702,6 +702,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
   bool has_undo = false;
   bool has_redo = false;
   bool is_undo_zip = false, is_redo_zip = false, is_diff = false;
+  bool is_diff_body_aligned = false;
   bool can_zip = false;
 
   assert (node->log_header.type != LOG_DIFF_UNDOREDO_DATA && node->log_header.type != LOG_MVCC_DIFF_UNDOREDO_DATA);
@@ -802,7 +803,17 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
 	  if (ulength >= log_Zip_min_size_to_compress && rlength >= log_Zip_min_size_to_compress)
 	    {
-	      (void) log_diff (ulength, undo_data, rlength, redo_data);
+	      if ((rcvindex == RVHF_UPDATE || rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
+		  && log_diff_can_align_recdes_body (ulength, undo_data, rlength, redo_data))
+		{
+		  /* the update changed the length of the record header: XOR body to body */
+		  (void) log_diff_recdes_body (ulength, undo_data, rlength, redo_data);
+		  is_diff_body_aligned = true;
+		}
+	      else
+		{
+		  (void) log_diff (ulength, undo_data, rlength, redo_data);
+		}
 
 	      is_undo_zip = log_zip (zip_undo, ulength, undo_data);
 	      is_redo_zip = log_zip (zip_redo, rlength, redo_data);
@@ -1048,7 +1059,14 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
     {
       assert (has_redo && (data_header_rlength_p != NULL));
 
-      *data_header_rlength_p = MAKE_ZIP_LEN (zip_redo->data_length);
+      if (is_diff && is_diff_body_aligned)
+	{
+	  *data_header_rlength_p = MAKE_DIFF_BODY_ALIGNED_ZIP_LEN (zip_redo->data_length);
+	}
+      else
+	{
+	  *data_header_rlength_p = MAKE_ZIP_LEN (zip_redo->data_length);
+	}
       error_code = prior_lsa_copy_redo_data_to_node (node, zip_redo->data_length, (char *) zip_redo->log_data);
     }
   else if (has_redo)

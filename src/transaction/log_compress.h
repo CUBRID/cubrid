@@ -30,14 +30,33 @@
 
 #include "compressor.hpp"
 
+/*
+ * The length of zipped log data is stored with flags in its two highest bits:
+ *   LOG_ZIP_LEN_FLAG - the data is zipped.
+ *   LOG_DIFF_BODY_ALIGNED_LEN_FLAG - only on the redo length of a diff undoredo record, together with
+ *     LOG_ZIP_LEN_FLAG: the redo data was XORed with the undo data body to body (log_diff_recdes_body), not from
+ *     the first byte (log_diff).
+ * log_zip does not zip data whose zipped length would not fit under the flags.
+ */
+#define LOG_ZIP_LEN_FLAG                  0x80000000
+#define LOG_DIFF_BODY_ALIGNED_LEN_FLAG    0x40000000
+#define LOG_ZIP_LEN_MAX                   0x3FFFFFFF
+
 #define MAKE_ZIP_LEN(length)                                                  \
-         ((length) | 0x80000000)
+         ((length) | LOG_ZIP_LEN_FLAG)
 
 #define GET_ZIP_LEN(length)                                                   \
-         ((length) & ~(0x80000000))
+         ((length) & ~(LOG_ZIP_LEN_FLAG | LOG_DIFF_BODY_ALIGNED_LEN_FLAG))
 
 #define ZIP_CHECK(length)                                                     \
-         (((length) & 0x80000000) ? true : false)
+         (((length) & LOG_ZIP_LEN_FLAG) ? true : false)
+
+#define MAKE_DIFF_BODY_ALIGNED_ZIP_LEN(length)                                \
+         ((length) | LOG_ZIP_LEN_FLAG | LOG_DIFF_BODY_ALIGNED_LEN_FLAG)
+
+#define DIFF_BODY_ALIGNED_CHECK(length)                                       \
+         ((((length) & (LOG_ZIP_LEN_FLAG | LOG_DIFF_BODY_ALIGNED_LEN_FLAG))  \
+           == (LOG_ZIP_LEN_FLAG | LOG_DIFF_BODY_ALIGNED_LEN_FLAG)) ? true : false)
 
 /* plus compression overhead to log_zip data size */
 #define LOG_ZIP_BUF_SIZE(type, length) \
@@ -74,5 +93,9 @@ extern void log_zip_free (LOG_ZIP * log_zip);
 extern bool log_zip (LOG_ZIP * log_zip, LOG_ZIP_SIZE_T length, const void *data);
 extern bool log_unzip (LOG_ZIP * log_unzip, LOG_ZIP_SIZE_T length, const void *data);
 extern bool log_diff (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length, void *redo_data);
+extern bool log_diff_can_align_recdes_body (LOG_ZIP_SIZE_T undo_length, const void *undo_data,
+					    LOG_ZIP_SIZE_T redo_length, const void *redo_data);
+extern bool log_diff_recdes_body (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length,
+				  void *redo_data);
 
 #endif /* _LOG_COMPRESS_H_ */

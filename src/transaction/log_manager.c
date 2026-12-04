@@ -12066,6 +12066,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
   LOG_RECTYPE log_type;
 
   int is_zipped_redo = false;
+  bool is_diff_body_aligned = false;
   int is_unzipped_redo = false;
   LOG_ZIP *redo_zip_ptr = NULL;
 
@@ -12476,6 +12477,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		if (ZIP_CHECK (redo_length))
 		  {
+		    is_diff_body_aligned = DIFF_BODY_ALIGNED_CHECK (redo_length);
 		    redo_length = (int) GET_ZIP_LEN (redo_length);
 		    is_zipped_redo = true;
 		  }
@@ -12530,7 +12532,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (is_diff_body_aligned)
+		      {
+			(void) log_diff_recdes_body (undo_length, undo_data, redo_length, redo_data);
+		      }
+		    else
+		      {
+			(void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		      }
 		  }
 
 		redo_recdes->type = *(INT16 *) redo_data;
@@ -12697,6 +12706,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		if (ZIP_CHECK (redo_length))
 		  {
+		    is_diff_body_aligned = DIFF_BODY_ALIGNED_CHECK (redo_length);
 		    redo_length = (int) GET_ZIP_LEN (redo_length);
 		    is_zipped_redo = true;
 		  }
@@ -12759,8 +12769,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-
-		    (void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		    if (is_diff_body_aligned)
+		      {
+			(void) log_diff_recdes_body (undo_length, undo_data, redo_length, redo_data);
+		      }
+		    else
+		      {
+			(void) log_diff (undo_length, undo_data, redo_length, redo_data);
+		      }
 		  }
 
 
