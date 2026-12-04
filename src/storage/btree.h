@@ -896,6 +896,7 @@ extern int btree_range_scan_select_visible_oids (THREAD_ENTRY * thread_p, BTREE_
 extern int btree_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, DB_VALUE * curr_key, BTREE_SCAN * bts,
 					 int *btree_att_ids, int btree_num_att, HEAP_CACHE_ATTRINFO * attr_info,
 					 int func_index_col_id, int *attr_idx_ptr);
+STATIC_INLINE int btree_key_pos_of_attr (int attr_pos, int func_index_col_id) __attribute__ ((ALWAYS_INLINE));
 extern int btree_coerce_key (DB_VALUE * src_keyp, int keysize, TP_DOMAIN * btree_domainp, int key_minmax);
 extern int btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_oid, const OID * class_oid,
 			    const BTID * btid, const char *bt_name, int severity, int err_id, const char *filename,
@@ -1048,5 +1049,19 @@ extern int btree_get_class_oid_of_unique_btid (THREAD_ENTRY * thread_p, BTID * b
 extern bool btree_is_btid_online_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid);
 
 extern void btree_range_scan_free_matched_idx (BTREE_SCAN * bts);
+
+/*
+ * btree_key_pos_of_attr () - The position in the index key of an index attribute
+ *   return: the position in the midxkey
+ *   attr_pos(in): the position of the attribute in the attribute ID array of the index
+ *   func_index_col_id(in): the position of the function result in the midxkey, or -1 for no function
+ *
+ * Note: The attribute ID array has no entry for the function result, while the midxkey has one.
+ */
+STATIC_INLINE int
+btree_key_pos_of_attr (int attr_pos, int func_index_col_id)
+{
+  return (func_index_col_id != -1 && attr_pos >= func_index_col_id) ? attr_pos + 1 : attr_pos;
+}
 
 #endif /* _BTREE_H_ */
