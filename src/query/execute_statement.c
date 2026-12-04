@@ -73,6 +73,7 @@
 #include "object_domain.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "sensitivity_label.hpp"
 #include "trigger_manager.h"
 #include "release_string.h"
 #include "object_accessor.h"
@@ -106,6 +107,7 @@
 #define DB_SERIAL_MIN "-99999999999999999999999999999999999999"
 
 #define UNIQUE_SAVEPOINT_ALTER_TRIGGER "aLTERtRIGGER"
+#define UNIQUE_SAVEPOINT_SENSITIVITY_LABEL "sENSITIVITYlABEL"
 #define UNIQUE_SAVEPOINT_CREATE_BLOCK_TRIGGER "cREATEbLOCKtRIGGER"
 
 /* the XASL cache key text; the parameters a compilation reads (PRM_FOR_QRY_STRING) are in it for DML too, as for
@@ -157,6 +159,13 @@ static int do_create_synonym_internal (const char *synonym_name, DB_OBJECT * syn
 static int do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym, const int if_exists,
 				     DB_OBJECT * synonym_class_obj, DB_OBJECT * synonym_obj);
 static int do_rename_synonym_internal (const char *old_synonym_name, const char *new_synonym_name);
+static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
+static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
+static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
+				   PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
+static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
 #define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
@@ -487,7 +496,7 @@ truncate_need_repl_log (PT_NODE * statement)
 	  return false;
 	}
 
-      cons = classobj_find_cons_primary_key (class_->constraints);
+      cons = classobj_find_cons_replication_key (class_->constraints);
       if (cons != NULL)
 	{
 	  return true;
@@ -3505,6 +3514,161 @@ static CUB_THREAD_LOCAL int do_Unique_check_deferred = 0;
  * Therefore, a separate global variable is set to distinguish whether the query is related to a trigger */
 CUB_THREAD_LOCAL bool cdc_Trigger_involved = false;
 
+static bool
+is_replication_class (const char *classname)
+{
+  DB_OBJECT *class_obj;
+
+  if (classname == NULL)
+    {
+      return false;
+    }
+
+  class_obj = db_find_class (classname);
+  if (class_obj == NULL)
+    {
+      assert (false);
+      return false;
+    }
+
+  return sm_is_replication_class (class_obj);
+}
+
+/* Safely extract the class name from a PT_SPEC; returns NULL when the spec has no entity name
+ * (e.g. a derived table). is_replication_class (NULL) is false, so callers stay null-safe. */
+static const char *
+get_spec_classname (PT_NODE * spec)
+{
+  if (spec == NULL || spec->info.spec.entity_name == NULL)
+    {
+      return NULL;
+    }
+
+  return spec->info.spec.entity_name->info.name.original;
+}
+
+/* parser_walk_tree callback: set *found when a spec in the (derived) subtree
+ * resolves to a replication class. Used for updatable vclass targets that
+ * mq_rewrite_vclass_spec_as_derived pushed into a derived table (the outer
+ * spec's entity_name/flat_entity_list are cleared, so the real base classes
+ * live only inside the derived subtree). */
+static PT_NODE *
+pt_spec_repl_class_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+  PT_NODE *cls;
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  if (node != NULL && node->node_type == PT_SPEC)
+    {
+      for (cls = node->info.spec.flat_entity_list; cls != NULL; cls = cls->next)
+	{
+	  if (cls->info.name.db_object != NULL && sm_is_replication_class (cls->info.name.db_object))
+	    {
+	      *found = true;
+	      *continue_walk = PT_STOP_WALK;
+	      return node;
+	    }
+	}
+    }
+
+  return node;
+}
+
+/* A modify target may be named directly (entity_name / flat_entity_list) or,
+ * when an updatable vclass is rewritten into a derived table, have its real
+ * base classes only inside the derived subtree. Inspect both so SBR is not
+ * skipped for a derived vclass INSERT/UPDATE/DELETE target. */
+static bool
+spec_has_replication_class (PARSER_CONTEXT * parser, PT_NODE * spec)
+{
+  PT_NODE *cls;
+  bool found = false;
+
+  if (spec == NULL)
+    {
+      return false;
+    }
+
+  /* named / non-derived target: entity_name + resolved flat_entity_list */
+  if (is_replication_class (get_spec_classname (spec)))
+    {
+      return true;
+    }
+  for (cls = spec->info.spec.flat_entity_list; cls != NULL; cls = cls->next)
+    {
+      if (cls->info.name.db_object != NULL && sm_is_replication_class (cls->info.name.db_object))
+	{
+	  return true;
+	}
+    }
+
+  /* derived vclass target: the real base classes are inside the derived subtree */
+  if (spec->info.spec.derived_table != NULL)
+    {
+      parser_walk_tree (parser, spec->info.spec.derived_table, pt_spec_repl_class_walk, &found, NULL, NULL);
+    }
+
+  return found;
+}
+
+bool
+is_data_repl_log_enabled (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *spec;
+
+  if (statement == NULL)
+    {
+      return false;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return true;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      /* INSERT has a single target spec. The INSERT...SELECT source tables are not modify targets and
+       * are intentionally not inspected here. */
+      return spec_has_replication_class (parser, statement->info.insert.spec);
+
+    case PT_UPDATE:
+      /* Only the specs actually updated decide replication, not join-only specs. In a multi-table UPDATE
+       * the modified tables are the ones flagged PT_SPEC_FLAG_UPDATE (the first FROM spec is not
+       * necessarily a target). Generate SBR when any updated target is a replication class. */
+      for (spec = statement->info.update.spec; spec != NULL; spec = spec->next)
+	{
+	  if ((spec->info.spec.flag & PT_SPEC_FLAG_UPDATE) && spec_has_replication_class (parser, spec))
+	    {
+	      return true;
+	    }
+	}
+      return false;
+
+    case PT_DELETE:
+      /* Only the specs actually deleted decide replication, not join-only specs. The deleted tables are
+       * the ones flagged PT_SPEC_FLAG_DELETE. Generate SBR when any deleted target is a replication class. */
+      for (spec = statement->info.delete_.spec; spec != NULL; spec = spec->next)
+	{
+	  if ((spec->info.spec.flag & PT_SPEC_FLAG_DELETE) && spec_has_replication_class (parser, spec))
+	    {
+	      return true;
+	    }
+	}
+      return false;
+
+    default:
+      return true;
+    }
+}
+
 /*
  * do_statement() -
  *   return: Error code
@@ -3570,7 +3734,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
        * error. */
 
       /* disable data replication log for schema replication log types in HA mode */
-      if (!HA_DISABLED () && is_stmt_based_repl_type (statement))
+      if (!HA_DISABLED () && is_stmt_based_repl_type (statement) && is_data_repl_log_enabled (parser, statement))
 	{
 	  need_stmt_replication = true;
 
@@ -3665,6 +3829,10 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_CREATE_SYNONYM:
 	case PT_DROP_SYNONYM:
 	case PT_RENAME_SYNONYM:
+
+	case PT_CREATE_SENSITIVITY_LABEL:
+	case PT_ALTER_SENSITIVITY_LABEL:
+	case PT_DROP_SENSITIVITY_LABEL:
 
 	  /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
 	  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
@@ -3950,6 +4118,18 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	case PT_RENAME_SYNONYM:
 	  error = do_rename_synonym (parser, statement);
+	  break;
+
+	case PT_CREATE_SENSITIVITY_LABEL:
+	  error = do_create_sensitivity_label (parser, statement);
+	  break;
+
+	case PT_ALTER_SENSITIVITY_LABEL:
+	  error = do_alter_sensitivity_label (parser, statement);
+	  break;
+
+	case PT_DROP_SENSITIVITY_LABEL:
+	  error = do_drop_sensitivity_label (parser, statement);
 	  break;
 
 	default:
@@ -4418,7 +4598,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* for the subset of nodes which represent top level statements, process them; for any other node, return an error */
 
   /* disable data replication log for schema replication log types in HA mode */
-  if (!HA_DISABLED () && is_stmt_based_repl_type (statement))
+  if (!HA_DISABLED () && is_stmt_based_repl_type (statement) && is_data_repl_log_enabled (parser, statement))
     {
       need_stmt_based_repl = true;
 
@@ -4514,6 +4694,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_CREATE_SYNONYM:
     case PT_DROP_SYNONYM:
     case PT_RENAME_SYNONYM:
+
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
       /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
       db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
       break;
@@ -4742,6 +4926,15 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     case PT_RENAME_SYNONYM:
       err = do_rename_synonym (parser, statement);
+      break;
+    case PT_CREATE_SENSITIVITY_LABEL:
+      err = do_create_sensitivity_label (parser, statement);
+      break;
+    case PT_ALTER_SENSITIVITY_LABEL:
+      err = do_alter_sensitivity_label (parser, statement);
+      break;
+    case PT_DROP_SENSITIVITY_LABEL:
+      err = do_drop_sensitivity_label (parser, statement);
       break;
 
     default:
@@ -18612,6 +18805,25 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       repl_stmt.statement_type = CUBRID_STMT_RENAME_SYNONYM;
       break;
 
+    case PT_ALTER_SENSITIVITY_LABEL:
+      repl_stmt.statement_type = CUBRID_STMT_ALTER_SENSITIVITY_LABEL;
+      break;
+
+    case PT_CREATE_SENSITIVITY_LABEL:
+      repl_stmt.statement_type = CUBRID_STMT_CREATE_SENSITIVITY_LABEL;
+      break;
+
+    case PT_DROP_SENSITIVITY_LABEL:
+      /* No replication log will be written when a DROP ... IN TABLE or IN SCHEMA dropped no label */
+      if ((statement->info.sensitivity_label.kind == PT_SENSITIVITY_LABEL_TABLE
+	   || statement->info.sensitivity_label.kind == PT_SENSITIVITY_LABEL_SCHEMA)
+	  && statement->info.sensitivity_label.dropped_columns == NULL)
+	{
+	  return NO_ERROR;
+	}
+      repl_stmt.statement_type = CUBRID_STMT_DROP_SENSITIVITY_LABEL;
+      break;
+
     case PT_CREATE_USER:
       repl_stmt.statement_type = CUBRID_STMT_CREATE_USER;
       break;
@@ -18784,6 +18996,13 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       sbr_text[n] = 0;
       repl_stmt.stmt_text = sbr_text;
+    }
+
+  /* after both branches: host_var_count counts every statement of the parser, so this DROP may have taken either */
+  if (statement->node_type == PT_DROP_SENSITIVITY_LABEL && statement->info.sensitivity_label.dropped_columns != NULL)
+    {
+      PARSER_VARCHAR *label_str = pt_print_bytes (parser, statement);
+      repl_stmt.stmt_text = (char *) pt_get_varchar_bytes (label_str);
     }
 
   repl_stmt.db_user = db_get_user_name ();
@@ -21523,6 +21742,457 @@ end:
     }
 
   AU_RESTORE (save);
+
+  return error;
+}
+
+/*
+ * do_create_sensitivity_label () - CREATE SENSITIVITY LABEL GRADE/INFO_TYPE/SOURCE and ON COLUMN
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in): the statement
+ */
+int
+do_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &statement->info.sensitivity_label;
+  int level = 0;
+  int error;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  error = au_check_system_object_authorization (DB_OBJECT_SENSITIVITY_LABEL, DB_AUTH_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a failed flush leaves the row dirty in the workspace */
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  switch (info->kind)
+    {
+    case PT_SENSITIVITY_LABEL_GRADE:
+      assert (info->level != NULL);
+      level = info->level->info.value.data_value.i;
+      [[fallthrough]];
+    case PT_SENSITIVITY_LABEL_INFO_TYPE:
+    case PT_SENSITIVITY_LABEL_SOURCE:
+      error = sensitivity_label_create_component (info->kind, (const char *) PT_VALUE_GET_BYTES (info->name), level,
+						  (const char *) PT_VALUE_GET_BYTES (info->comment));
+      break;
+
+    case PT_SENSITIVITY_LABEL_COLUMN:
+      error = do_create_sensitivity_label_on_column (info);
+      break;
+
+    default:
+      assert (false);
+      error = ER_FAILED;
+      break;
+    }
+
+  if (error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+    }
+
+  return error;
+}
+
+/*
+ * do_alter_sensitivity_label () - ALTER SENSITIVITY LABEL GRADE/INFO_TYPE/SOURCE, RENAME AS included
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in): the statement
+ */
+int
+do_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &statement->info.sensitivity_label;
+  int level = 0;
+  int error;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  error = au_check_system_object_authorization (DB_OBJECT_SENSITIVITY_LABEL, DB_AUTH_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a failed flush leaves the row dirty in the workspace */
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (info->level != NULL)
+    {
+      assert (info->kind == PT_SENSITIVITY_LABEL_GRADE);
+
+      level = info->level->info.value.data_value.i;
+    }
+
+  error = sensitivity_label_alter_component (info->kind, (const char *) PT_VALUE_GET_BYTES (info->name),
+					     (const char *) PT_VALUE_GET_BYTES (info->new_name), level,
+					     (const char *) PT_VALUE_GET_BYTES (info->comment));
+
+  if (error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+    }
+
+  return error;
+}
+
+/*
+ * do_drop_sensitivity_label () - DROP SENSITIVITY LABEL GRADE/INFO_TYPE/SOURCE, ON COLUMN and ON ALL COLUMNS
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in/out): the statement. With HA, a DROP ... IN TABLE or IN SCHEMA leaves the attributes whose
+ *                      label it dropped in dropped_columns: those are replicated, because a replica would look
+ *                      the classes up again in its own commit order and drop a label created there in between
+ */
+int
+do_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &statement->info.sensitivity_label;
+  int error;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  error = au_check_system_object_authorization (DB_OBJECT_SENSITIVITY_LABEL, DB_AUTH_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a failed flush leaves the row dirty in the workspace */
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  switch (info->kind)
+    {
+    case PT_SENSITIVITY_LABEL_GRADE:
+    case PT_SENSITIVITY_LABEL_INFO_TYPE:
+    case PT_SENSITIVITY_LABEL_SOURCE:
+      error = sensitivity_label_drop_component (info->kind, (const char *) PT_VALUE_GET_BYTES (info->name));
+      break;
+
+    case PT_SENSITIVITY_LABEL_COLUMN:
+      error = do_drop_sensitivity_label_on_column (info);
+      break;
+
+    case PT_SENSITIVITY_LABEL_TABLE:
+      error = do_drop_sensitivity_label_in_table (parser, info);
+      break;
+
+    case PT_SENSITIVITY_LABEL_SCHEMA:
+      error = do_drop_sensitivity_label_in_schema (parser, info);
+      break;
+
+    default:
+      assert (false);
+      error = ER_FAILED;
+      break;
+    }
+
+  if (error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+    }
+
+  return error;
+}
+
+/*
+ * do_create_sensitivity_label_on_column () - CREATE [OR REPLACE] SENSITIVITY LABEL ON COLUMN
+ *   return: error code
+ *   info(in): the statement
+ */
+static int
+do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info)
+{
+  DB_OBJECT *grade;
+  DB_OBJECT *info_type;
+  DB_OBJECT *source;
+  PT_NODE *column;
+  int error;
+
+  assert (info->grade != NULL);
+
+  error = sensitivity_label_find_components ((const char *) PT_VALUE_GET_BYTES (info->grade),
+					     (const char *) PT_VALUE_GET_BYTES (info->info_type),
+					     (const char *) PT_VALUE_GET_BYTES (info->source), &grade, &info_type,
+					     &source);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (column = info->target_list; column != NULL; column = column->next)
+    {
+      assert (column->node_type == PT_DOT_);
+
+      error = sensitivity_label_create_on_attribute (PT_NAME_ORIGINAL (column->info.dot.arg1),
+						     PT_NAME_ORIGINAL (column->info.dot.arg2), grade, info_type, source,
+						     info->or_replace);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_drop_sensitivity_label_on_column () - DROP SENSITIVITY LABEL ON COLUMN
+ *   return: error code
+ *   info(in): the statement
+ */
+static int
+do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info)
+{
+  PT_NODE *column;
+  int error;
+
+  for (column = info->target_list; column != NULL; column = column->next)
+    {
+      assert (column->node_type == PT_DOT_);
+
+      error = sensitivity_label_drop_on_attribute (PT_NAME_ORIGINAL (column->info.dot.arg1),
+						   PT_NAME_ORIGINAL (column->info.dot.arg2));
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * append_dropped_columns () - add the PT_DOT_ (table.column) of attributes of a class to dropped_columns
+ *   return: error code
+ *   parser(in): where the nodes are allocated
+ *   class_(in): the class structure
+ *   att_names(in): the names of the attributes
+ *   dropped_columns(in/out): the list
+ */
+static int
+append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names, PT_NODE ** dropped_columns)
+{
+  DB_NAMELIST *att_name;
+  PT_NODE *column;
+  int error;
+
+  for (att_name = att_names; att_name != NULL; att_name = att_name->next)
+    {
+      column = parser_new_node (parser, PT_DOT_);
+      if (column == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      column->info.dot.arg1 = pt_name (parser, sm_ch_name ((MOBJ) class_));
+      column->info.dot.arg2 = pt_name (parser, att_name->name);
+      if (column->info.dot.arg1 == NULL || column->info.dot.arg2 == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      /* the replicated statement does not depend on the order */
+      column->next = *dropped_columns;
+      *dropped_columns = column;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
+ *   return: error code
+ *   parser(in): where the nodes of dropped_columns are allocated
+ *   class_mop(in): the class
+ *   class_(in): the class structure
+ *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
+ */
+static int
+drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+{
+  DB_NAMELIST *dropped = NULL;
+  int error;
+
+  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  if (error == NO_ERROR)
+    {
+      error = append_dropped_columns (parser, class_, dropped, dropped_columns);
+    }
+
+  nlist_free (dropped);
+
+  return error;
+}
+
+/*
+ * do_drop_sensitivity_label_in_table () - DROP SENSITIVITY LABEL ON ALL COLUMNS IN TABLE
+ *   return: error code
+ *   parser(in): parser context
+ *   info(in/out): the statement
+ */
+static int
+do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info)
+{
+  PT_NODE *table;
+  MOP class_mop;
+  SM_CLASS *class_;
+  int error;
+
+  /* a prepared statement is executed again on this tree: discard what its last execution left */
+  parser_free_tree (parser, info->dropped_columns);
+  info->dropped_columns = NULL;
+
+  for (table = info->target_list; table != NULL; table = table->next)
+    {
+      assert (table->node_type == PT_NAME);
+
+      error = sensitivity_label_find_class (PT_NAME_ORIGINAL (table), &class_mop, &class_);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_drop_sensitivity_label_in_schema () - DROP SENSITIVITY LABEL ON ALL COLUMNS IN SCHEMA
+ *   return: error code
+ *   parser(in): parser context
+ *   info(in/out): the statement
+ *
+ * Note: once fetched, each class stays SCH-S locked to the end of the transaction, so it keeps its owner until then.
+ */
+static int
+do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info)
+{
+  PT_NODE *schema;
+  PT_NODE *listed;
+  DB_QUERY_RESULT *result = NULL;
+  DB_VALUE value;
+  MOP owner;
+  MOP class_mop;
+  SM_CLASS *class_;
+  char owner_name[DB_MAX_USER_LENGTH];
+  int cursor;
+  int error = NO_ERROR;
+  int save;
+
+  /* a prepared statement is executed again on this tree: discard what its last execution left */
+  parser_free_tree (parser, info->dropped_columns);
+  info->dropped_columns = NULL;
+
+  for (schema = info->target_list; schema != NULL; schema = schema->next)
+    {
+      assert (schema->node_type == PT_NAME);
+
+      owner = au_find_user (PT_NAME_ORIGINAL (schema));
+      if (owner == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      AU_SAVE_AND_DISABLE (save);
+      db_make_object (&value, owner);
+      error = db_execute_internal_query ("SELECT [class_of] FROM [" CT_CLASS_NAME "] WHERE [owner] = ?", &value, 1,
+					 &result);
+      AU_RESTORE (save);
+      if (error < NO_ERROR)
+	{
+	  goto end;
+	}
+      error = NO_ERROR;
+
+      for (cursor = db_query_first_tuple (result); cursor == DB_CURSOR_SUCCESS; cursor = db_query_next_tuple (result))
+	{
+	  error = db_query_get_tuple_value (result, 0, &value);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  class_mop = db_get_object (&value);
+
+	  /* a DDL statement the fetch waits for may have dropped the class or changed its owner since the query
+	   * read it */
+	  error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+	  if (error == ER_HEAP_UNKNOWN_OBJECT)
+	    {
+	      er_clear ();
+	      error = NO_ERROR;
+	      continue;
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+
+	  /* the waited-for OWNER TO may have moved the class to another listed schema, whose query may already have
+	   * run; it renames the class too, so the qualifier of the class name is its owner */
+	  sm_qualifier_name (sm_ch_name ((MOBJ) class_), owner_name, DB_MAX_USER_LENGTH);
+	  for (listed = info->target_list; listed != NULL; listed = listed->next)
+	    {
+	      if (intl_identifier_casecmp (owner_name, PT_NAME_ORIGINAL (listed)) == 0)
+		{
+		  break;
+		}
+	    }
+	  if (listed == NULL)
+	    {
+	      continue;
+	    }
+
+	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	}
+
+      if (cursor != DB_CURSOR_END)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto end;
+	}
+
+      db_query_end (result);
+      result = NULL;
+    }
+
+end:
+  if (result != NULL)
+    {
+      db_query_end (result);
+    }
 
   return error;
 }
