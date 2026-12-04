@@ -104,6 +104,7 @@ extern unsigned int mht_numhash (const void *key, const unsigned int ht_size);
 extern unsigned int mht_ptrhash (const void *ptr, const unsigned int ht_size);
 extern unsigned int mht_valhash (const void *key, const unsigned int ht_size);
 extern UINT64 mht_valhash64 (const DB_VALUE * val);
+STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 extern int mht_compare_identifiers_equal (const void *key1, const void *key2);
@@ -203,6 +204,34 @@ extern unsigned int mht_calculate_htsize (unsigned int ht_size);
 extern unsigned int mht_calculate_htsize_for_pow2 (unsigned int ht_size);
 extern unsigned int mht_hls_slot_count (int est_size);
 /* for HASH LIST SCAN (end) */
+
+/*
+ * mht_mixhash64 - mix the bits of a 64-bit hash by MurmurHash3's fmix64
+ *   return: hash value
+ *   hash(in): the hash
+ *
+ * Behavior:
+ *   mht_valhash64 () mixes with it once every value's hash that is not made of mht_valhash64 () results already.
+ *
+ * Reason:
+ *   - A table that indexes by the low bits (hash & mask, as mht_get_hls () does) sees only them, and a value's hash can
+ *     keep patterns there:
+ *       + a DATE is its own hash
+ *       + the low bits of FNV-1a depend only on the low bits of its inputs: a multiply carries only into the high bits
+ *   - The mix makes every bit depend on all the bits, so mht_valhash () can fold the halves: high ^ low of an unmixed
+ *     value would hash alike every value whose halves XOR to the same word, such as (a << 32) | a.
+ */
+STATIC_INLINE UINT64
+mht_mixhash64 (UINT64 hash)
+{
+  hash ^= hash >> 33;
+  hash *= 0xff51afd7ed558ccdULL;
+  hash ^= hash >> 33;
+  hash *= 0xc4ceb9fe1a85ec53ULL;
+  hash ^= hash >> 33;
+
+  return hash;
+}
 
 /*
  * mht_combinehash64 - combine the 64-bit hash of one value into the hash of the values before it

@@ -4304,6 +4304,8 @@ pt_symbol_info_alloc (void)
       symbols->listfile_attr_offset = 0;
 
       symbols->query_node = NULL;
+      symbols->correlation_level = 0;
+      symbols->passed = false;
       symbols->func_idx_cover_list = NULL;
       symbols->func_idx_routed_list = NULL;
       symbols->heap_scan_filter = false;
@@ -14096,10 +14098,11 @@ static REGU_VARIABLE *
 pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 {
   REGU_VARIABLE *regu = NULL;
-  SYMBOL_INFO *symbols;
+  SYMBOL_INFO *symbols, *scope;
   DB_VALUE *dbval = NULL;
   TABLE_INFO *table_info;
   int list_index;
+  int level = 0;
 
   CAST_POINTER_TO_NODE (attr);
 
@@ -14268,12 +14271,32 @@ pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 		  while (symbols->stack && !table_info)
 		    {
 		      symbols = symbols->stack;
-		      /* mark successive enclosing scopes correlated, until the attribute's "home" is found. */
+		      if (!symbols->passed)
+			{
+			  level++;
+			}
 		      table_info = pt_find_table_info (attr->info.name.spec_id, symbols->table_info);
 		    }
 
 		  if (table_info)
 		    {
+		      /* every scope between the name and its home reads the home: the closest home is the scope's
+		       * correlation level, as name resolution counts it. The stack also holds the scopes of queries
+		       * earlier in a list this query or an enclosing one is in (passed): they enclose neither. */
+		      assert (!parser->symbols->passed && !symbols->passed);
+		      for (scope = parser->symbols; level > 0; scope = scope->stack)
+			{
+			  if (scope->passed)
+			    {
+			      continue;
+			    }
+			  if (scope->correlation_level == 0 || scope->correlation_level > level)
+			    {
+			      scope->correlation_level = level;
+			    }
+			  level--;
+			}
+
 		      const int index = pt_find_attribute (parser, attr, table_info->attribute_list);
 		      regu->type = TYPE_CONSTANT;
 		      /* CBRD-27583: the enclosing block made its derived tables before this subquery */
@@ -19871,60 +19894,162 @@ ptqo_to_list_scan_proc (PARSER_CONTEXT * parser, XASL_NODE * xasl, PROC_TYPE pro
   return xasl;
 }
 
-/*
- * ptqo_to_pass_through_wrapper () - build the list scan of a pass-through wrapper over listfile
- *   return: xasl, or NULL on error
- *   parser(in): parser context
- *   xasl(in/out): the node that reads listfile; its val_list, spec_list and outptr_list are replaced
- *   listfile(in): the XASL node holding the list file to read
- *   namelist(in): this node's result columns in list file order, one entry per column
- *
- * ptqo_to_list_scan_proc () binds each scanned column to the DB_VALUE, looked up by name, that outptr_list reads.
- * namelist may hold a PT_VALUE, the hash key placeholder or a constant, with no such DB_VALUE, so this gives every
- * entry its own DB_VALUE and rebuilds outptr_list from them.
- */
 XASL_NODE *
-ptqo_to_pass_through_wrapper (PARSER_CONTEXT * parser, XASL_NODE * xasl, XASL_NODE * listfile, PT_NODE * namelist)
+pt_skeleton_hashbuild_proc (PARSER_CONTEXT * parser, PT_NODE * out_list, int key_cnt, JOIN_TYPE join_type,
+			    bool has_during_join_pred, bool swapped)
 {
-  REGU_VARIABLE_LIST scan_regu_list;
+  XASL_NODE *xasl;
 
-  assert (parser != NULL);
-  assert (xasl != NULL);
-  assert (listfile != NULL);
-  assert (namelist != NULL);
+  assert (parser != NULL && out_list != NULL && key_cnt > 0);
 
-  xasl->val_list = pt_make_val_list (parser, namelist);
-  if (xasl->val_list == NULL)
+  xasl = regu_xasl_node_alloc (HASHBUILD_PROC);
+  if (xasl == NULL)
     {
-      assert_release (er_errid () != NO_ERROR);
       return NULL;
     }
 
-  /* no offsets: column i of the list file goes to value i */
-  scan_regu_list = pt_to_position_regu_variable_list (parser, namelist, xasl->val_list, NULL);
-  if (scan_regu_list == NULL)
-    {
-      assert_release (er_errid () != NO_ERROR);
-      return NULL;
-    }
-  pt_set_list_position_domains (scan_regu_list, xasl->val_list, listfile, NULL);
-
-  xasl->spec_list =
-    pt_make_list_access_spec (listfile, ACCESS_METHOD_SEQUENTIAL, NULL, NULL, scan_regu_list, NULL, NULL, NULL);
-  if (xasl->spec_list == NULL)
-    {
-      assert_release (er_errid () != NO_ERROR);
-      return NULL;
-    }
-
-  xasl->outptr_list = pt_make_outlist_from_vallist (parser, xasl->val_list);
+  xasl->outptr_list = pt_to_outlist (parser, out_list, NULL, UNBOX_AS_VALUE);
   if (xasl->outptr_list == NULL)
     {
-      assert_release (er_errid () != NO_ERROR);
       return NULL;
     }
 
+  xasl->proc.hashbuild.key_cnt = key_cnt;
+  xasl->proc.hashbuild.join_type = join_type;
+  xasl->proc.hashbuild.has_during_join_pred = has_during_join_pred;
+  xasl->proc.hashbuild.swapped = swapped;
+  xasl->proc.hashbuild.mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+
   return xasl;
+}
+
+XASL_NODE *
+ptqo_to_hash_probe_proc (PARSER_CONTEXT * parser, XASL_NODE * build_xasl, JOIN_TYPE join_type, bool swapped,
+			 PT_NODE * probe_key_pt_list, PT_NODE * build_namelist, const int *build_val_pos,
+			 int build_val_cnt, PT_NODE * during_join_pred, PT_NODE * after_join_pred, PT_NODE * if_pred)
+{
+  XASL_NODE *xasl = NULL;
+  ACCESS_SPEC_TYPE *spec = NULL;
+  HASH_PROBE_SPEC_TYPE *hspec = NULL;
+  PT_NODE *saved_current_class;
+  PT_NODE *saved_current_listfile;
+  UNBOX saved_unbox;
+  REGU_VARIABLE_LIST key_head = NULL, key_tail = NULL;
+  int key_cnt = 0;
+
+  assert (parser != NULL && build_xasl != NULL && probe_key_pt_list != NULL);
+
+  xasl = regu_xasl_node_alloc (SCAN_PROC);
+  if (xasl == NULL)
+    {
+      return NULL;
+    }
+
+  saved_current_class = parser->symbols->current_class;
+  saved_current_listfile = parser->symbols->current_listfile;
+  saved_unbox = parser->symbols->listfile_unbox;
+  parser->symbols->current_class = NULL;
+  parser->symbols->current_listfile = NULL;
+  parser->symbols->listfile_unbox = UNBOX_AS_VALUE;
+
+  for (PT_NODE * k = probe_key_pt_list; k != NULL; k = k->next)
+    {
+      REGU_VARIABLE_LIST item = NULL;
+      REGU_VARIABLE *regu = pt_to_regu_variable (parser, k, UNBOX_AS_VALUE);
+      if (regu == NULL)
+	{
+	  goto error_exit;
+	}
+      regu_alloc (item);
+      if (item == NULL)
+	{
+	  goto error_exit;
+	}
+      item->value = *regu;
+      item->next = NULL;
+      if (key_tail == NULL)
+	{
+	  key_head = key_tail = item;
+	}
+      else
+	{
+	  key_tail->next = item;
+	  key_tail = item;
+	}
+      key_cnt++;
+    }
+
+  if (build_val_cnt > 0 && build_namelist != NULL)
+    {
+      xasl->val_list = pt_clone_val_list (parser, build_namelist);
+      if (xasl->val_list == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (during_join_pred != NULL)
+    {
+      xasl->during_join_pred = pt_to_pred_expr (parser, during_join_pred);
+      if (xasl->during_join_pred == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (after_join_pred != NULL)
+    {
+      xasl->after_join_pred = pt_to_pred_expr (parser, after_join_pred);
+      if (xasl->after_join_pred == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (if_pred != NULL)
+    {
+      xasl->if_pred = pt_to_pred_expr (parser, if_pred);
+      if (xasl->if_pred == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  spec = pt_make_access_spec (TARGET_HASH_PROBE, ACCESS_METHOD_SEQUENTIAL, NULL, NULL, NULL, NULL);
+  if (spec == NULL)
+    {
+      goto error_exit;
+    }
+
+  hspec = &ACCESS_SPEC_HASH_PROBE_SPEC (spec);
+  hspec->build_xasl = build_xasl;
+  hspec->join_type = join_type;
+  hspec->swapped = swapped;
+  hspec->key_cnt = key_cnt;
+  hspec->probe_key_list = key_head;
+  hspec->build_val_cnt = build_val_cnt;
+  if (build_val_cnt > 0)
+    {
+      hspec->build_val_pos = regu_int_array_alloc (build_val_cnt);
+      if (hspec->build_val_pos == NULL)
+	{
+	  goto error_exit;
+	}
+      memcpy (hspec->build_val_pos, build_val_pos, sizeof (int) * build_val_cnt);
+    }
+
+  xasl->spec_list = spec;
+
+  parser->symbols->current_class = saved_current_class;
+  parser->symbols->current_listfile = saved_current_listfile;
+  parser->symbols->listfile_unbox = saved_unbox;
+  return xasl;
+
+error_exit:
+  parser->symbols->current_class = saved_current_class;
+  parser->symbols->current_listfile = saved_current_listfile;
+  parser->symbols->listfile_unbox = saved_unbox;
+  return NULL;
 }
 
 /*
@@ -19976,43 +20101,6 @@ ptqo_to_merge_list_proc (PARSER_CONTEXT * parser, XASL_NODE * left, XASL_NODE * 
       left->next = right;
       xasl->aptr_list = left;
     }
-
-  return xasl;
-}
-
-
-/*
- * pt_to_hashjoin_proc() -
- *   return: XASL node for hash join execution; NULL on error.
- *   parser(in): Parser context.
- *   outer_xasl(in): XASL node for outer input of the hash join.
- *   inner_xasl(in): XASL node for inner input of the hash join.
- */
-XASL_NODE *
-pt_to_hashjoin_proc (PARSER_CONTEXT * parser, XASL_NODE * outer_xasl, XASL_NODE * inner_xasl)
-{
-  XASL_NODE *xasl;
-  HASHJOIN_PROC_NODE *proc;
-
-  assert (parser != NULL);
-  assert (outer_xasl != NULL);
-  assert (inner_xasl != NULL);
-
-  xasl = regu_xasl_node_alloc (HASHJOIN_PROC);
-  if (xasl == NULL)
-    {
-      assert_release_error (er_errid () != NO_ERROR);
-      return NULL;
-    }
-
-  outer_xasl->next = inner_xasl;
-  inner_xasl->next = NULL;
-
-  xasl->aptr_list = outer_xasl;
-
-  proc = &xasl->proc.hashjoin;
-  proc->outer.xasl = outer_xasl;
-  proc->inner.xasl = inner_xasl;
 
   return xasl;
 }
@@ -24145,6 +24233,16 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	  xasl->mvcc_reev_extra_cls_cnt = node->info.query.mvcc_reev_extra_cls_cnt;
 	}
 
+      /* a rewrite after name resolution can remove the names that made the query read the enclosing block (a folded
+       * predicate, a column replaced by the constant it equals): the level is the one this generation found. A level
+       * beyond the enclosing block stays as the rewrite that wrote it counted it: the list the query is put on
+       * follows that count (a pushed predicate gives the arms of a union the level of the union) */
+      if (PT_IS_QUERY (node) && node->info.query.correlation_level == 1 && parser->symbols != NULL
+	  && parser->symbols->query_node == node)
+	{
+	  node->info.query.correlation_level = parser->symbols->correlation_level;
+	}
+
       /* set as zero correlation-level; this uncorrelated subquery need to be executed at most one time */
       if ((PT_IS_QUERY (node) && node->info.query.correlation_level == 0) || node->node_type == PT_CTE)
 	{
@@ -26111,6 +26209,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  PT_ERRORm (parser, statement->info.insert.spec, MSGCAT_SET_PARSER_RUNTIME,
 		     MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	  parser->symbols = NULL;
 	  return NULL;
 	}
       if (parser->symbols->table_info != NULL)
@@ -26151,6 +26250,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       xasl->val_list = pt_make_val_list (parser, attrs);
       if (xasl->val_list == NULL)
 	{
+	  parser->symbols = NULL;
 	  return NULL;
 	}
 
@@ -26169,6 +26269,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       regu_array_alloc (&insert->valptr_lists, insert->num_val_lists);
       if (insert->valptr_lists == NULL)
 	{
+	  parser->symbols = NULL;
 	  return NULL;
 	}
 
@@ -26185,9 +26286,13 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 						   UNBOX_AS_VALUE);
 	  if (insert->valptr_lists[i] == NULL)
 	    {
+	      parser->symbols = NULL;
 	      return NULL;
 	    }
 	}
+
+      /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+      parser->symbols = NULL;
     }
 
   if (xasl)
@@ -26802,6 +26907,8 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
       parser_free_tree (parser, pt_pred);
     }
 
+  /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+  parser->symbols = NULL;
   return odku;
 
 exit_on_error:
@@ -26824,6 +26931,7 @@ exit_on_error:
     {
       parser_free_tree (parser, pt_pred);
     }
+  parser->symbols = NULL;
   return NULL;
 }
 
@@ -29881,7 +29989,8 @@ pt_make_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_
       group->producer = producer;
       group->producer_cols = attrs;
       group->producer =
-	parser_walk_tree (parser, producer, parser_generate_xasl_pre, NULL, parser_generate_xasl_post, &xasl_Supp_info);
+	parser_walk_tree (parser, producer, parser_generate_xasl_pre, producer, parser_generate_xasl_post,
+			  &xasl_Supp_info);
       if (!pt_has_error (parser) && (group->producer == NULL || group->producer->info.query.xasl == NULL))
 	{
 	  PT_INTERNAL_ERROR (parser, "share group producer");
@@ -30117,6 +30226,14 @@ parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
       return (node);
     }
 
+  /* the next of a query is walked before the post of the query pops its scope. At the root of a generation (arg) the
+   * top scope is not one this walk pushed: it may be the scope of an earlier generation, freed with its buffer */
+  if (node != (PT_NODE *) arg && parser->symbols != NULL && parser->symbols->query_node != NULL
+      && parser->symbols->query_node->next == node)
+    {
+      parser->symbols->passed = true;
+    }
+
   switch (node->node_type)
     {
     case PT_SELECT:
@@ -30218,6 +30335,10 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       assert (node->info.query.xasl == NULL);
 
       /* build XASL for the query */
+      if (parser->symbols != NULL)
+	{
+	  parser->symbols->passed = false;
+	}
       xasl = parser_generate_xasl_proc (parser, node, info->query_list);
       pt_pop_symbol_info (parser);
       if (node->node_type == PT_SELECT)
@@ -30354,7 +30475,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	  if (!pt_has_error (parser))
 	    {
 	      node =
-		parser_walk_tree (parser, node, parser_generate_xasl_pre, NULL, parser_generate_xasl_post,
+		parser_walk_tree (parser, node, parser_generate_xasl_pre, node, parser_generate_xasl_post,
 				  &xasl_Supp_info);
 	    }
 	  pt_free_share_producers (parser, &share_collection);
@@ -33588,13 +33709,13 @@ pt_to_func_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * expr)
   class_ = locator_create_heap_if_needed (class_obj, sm_is_reuse_oid_class (class_obj));
   if (class_ == NULL)
     {
-      return NULL;
+      goto end;
     }
 
   hfid = sm_ch_heap (class_);
   if (hfid == NULL)
     {
-      return NULL;
+      goto end;
     }
 
   regu_alloc (func_pred);
@@ -33610,11 +33731,15 @@ pt_to_func_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * expr)
       func_pred = NULL;
     }
 
+end:
+  /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+  parser->symbols = NULL;
   return func_pred;
 
 outofmem:
   PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 
+  parser->symbols = NULL;
   return NULL;
 }
 
@@ -36544,8 +36669,8 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
   SQ_KEY *key;
   int i, j, n = 0;
 
-  /* shortcut: a listfile context points names at other slots; an NL inner is generated outside one
-   * (make_hashjoin_proc () restores the symbols), handle it if an inner is ever generated inside one */
+  /* shortcut: a listfile context points names at other slots; an NL inner is generated outside one,
+   * handle it if an inner is ever generated inside one */
   if (symbols == NULL || symbols->current_listfile != NULL)
     {
       return NULL;

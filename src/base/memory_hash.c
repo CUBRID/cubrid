@@ -110,7 +110,6 @@ static unsigned int mht_3str_pseudo_key (const void *key, int key_size, const un
 static unsigned int mht_4str_pseudo_key (const void *key, int key_size);
 static unsigned int mht_5str_pseudo_key (const void *key, int key_size);
 
-STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_double (double d) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_multiset (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_hash_sequence (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
@@ -568,34 +567,6 @@ mht_ptrhash (const void *key, const unsigned int ht_size)
   assert (key != NULL);
 
   return GET_PTR_FOR_HASH (key) % ht_size;
-}
-
-/*
- * mht_mixhash64 - mix the bits of a 64-bit hash by MurmurHash3's fmix64
- *   return: hash value
- *   hash(in): the hash
- *
- * Behavior:
- *   mht_valhash64 () mixes with it once every value's hash that is not made of mht_valhash64 () results already.
- *
- * Reason:
- *   - A table that indexes by the low bits (hash & mask, as mht_get_hls () does) sees only them, and a value's hash can
- *     keep patterns there:
- *       + a DATE is its own hash
- *       + the low bits of FNV-1a depend only on the low bits of its inputs: a multiply carries only into the high bits
- *   - The mix makes every bit depend on all the bits, so mht_valhash () can fold the halves: high ^ low of an unmixed
- *     value would hash alike every value whose halves XOR to the same word, such as (a << 32) | a.
- */
-STATIC_INLINE UINT64
-mht_mixhash64 (UINT64 hash)
-{
-  hash ^= hash >> 33;
-  hash *= 0xff51afd7ed558ccdULL;
-  hash ^= hash >> 33;
-  hash *= 0xc4ceb9fe1a85ec53ULL;
-  hash ^= hash >> 33;
-
-  return hash;
 }
 
 /*
