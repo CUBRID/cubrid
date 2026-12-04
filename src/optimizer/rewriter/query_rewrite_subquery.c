@@ -747,7 +747,7 @@ static bool
 qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node, QO_UNNEST_INFO * info)
 {
   QO_UNNEST_INFO derived_info;
-  PT_NODE *cnf, *expr, *subq, *derived_spec = NULL;
+  PT_NODE *expr, *subq, *derived_spec = NULL;
   double outer_cardinality;
   int idx = 0;
   bool skip_unnesting = false;
@@ -786,19 +786,6 @@ qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_
   if (derived_spec == NULL)
     {
       goto exit;
-    }
-
-  /* the ON is evaluated in the subquery before its tables are joined, and in the join only on the rows they keep:
-   * only a comparison of columns of the same type, which computes nothing, is evaluated alike.  The select list item
-   * of an IN, ahead in the ON, is computed on the joined rows either way */
-  for (cnf = info->is_in_form ? derived_info.on_cond->next : derived_info.on_cond; cnf != NULL; cnf = cnf->next)
-    {
-      if (cnf->node_type != PT_EXPR || cnf->or_next != NULL || !pt_is_comp_op (cnf->info.expr.op)
-	  || !pt_is_attr (cnf->info.expr.arg1) || !pt_is_attr (cnf->info.expr.arg2)
-	  || !pt_check_same_datatype (parser, cnf->info.expr.arg1, cnf->info.expr.arg2))
-	{
-	  goto exit;
-	}
     }
 
   outer_cardinality = qo_plan_spec_rows (parser, info->outer_spec, node->info.query.q.select.from,
