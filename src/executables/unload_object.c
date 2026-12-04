@@ -258,6 +258,7 @@ class copyarea_list
 {
 private:
   pthread_mutex_t m_cs_lock;
+  pthread_cond_t m_not_full;	/* add () waits on it, from a full list until the list is down to half */
   LC_COPYAREA_NODE *m_root;
   LC_COPYAREA_NODE *m_tail;
 
@@ -295,6 +296,7 @@ public:
   copyarea_list (int max = 64)
   {
     pthread_mutex_init (&m_cs_lock, NULL);
+    pthread_cond_init (&m_not_full, NULL);
     m_root = m_tail = NULL;
     m_free = NULL;
     m_max = max;
@@ -317,6 +319,7 @@ public:
     m_root = m_tail = NULL;
 
     clear_freelist ();
+    (void) pthread_cond_destroy (&m_not_full);
     (void) pthread_mutex_destroy (&m_cs_lock);
   }
 
@@ -337,7 +340,12 @@ public:
     pthread_mutex_unlock (&m_cs_lock);
   }
 
-  void add (LC_COPYAREA * fetch_area, bool try_clear)
+  /*
+   * add () - append a copy area, waiting while the list is full
+   *    return: NO_ERROR when added; otherwise the caller still owns fetch_area:
+   *            ER_OUT_OF_VIRTUAL_MEMORY, or ER_FAILED when another thread failed and the unload fails
+   */
+  int add (LC_COPYAREA * fetch_area, bool try_clear)
   {
     LC_COPYAREA_NODE *pt;
     bool tm_chk_flag = false;
@@ -348,25 +356,38 @@ public:
       }
 
     pt = (LC_COPYAREA_NODE *) malloc (sizeof (LC_COPYAREA_NODE));
+    if (pt == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LC_COPYAREA_NODE));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
     pt->next = NULL;
     pt->lc_copy_area = fetch_area;
 
     pthread_mutex_lock (&m_cs_lock);
-    while (m_max <= m_used)
+    if (m_max <= m_used)
       {
-	pthread_mutex_unlock (&m_cs_lock);
-	if (!tm_chk_flag)
+	/* wait until the list is down to half, so that get () wakes the fetchers once for many copy areas, not on
+	 * every one; wake_up_adders () wakes them too: an extractor that stopped on an error no longer empties it */
+	TIMER_BEGIN ((g_sampling_records >= 0), &m_wi_add_list);
+	tm_chk_flag = true;
+	while (m_max / 2 < m_used && !error_occurred)
 	  {
-	    TIMER_BEGIN ((g_sampling_records >= 0), &m_wi_add_list);
-	    tm_chk_flag = true;
+	    pthread_cond_wait (&m_not_full, &m_cs_lock);
 	  }
-	YIELD_THREAD ();
-	pthread_mutex_lock (&m_cs_lock);
       }
 
     if (tm_chk_flag)
       {
 	TIMER_END ((g_sampling_records >= 0), &m_wi_add_list);
+      }
+
+    if (error_occurred)
+      {
+	/* the unload fails: the area is not worth printing, and the list may have no room */
+	pthread_mutex_unlock (&m_cs_lock);
+	free (pt);
+	return ER_FAILED;
       }
 
     if (m_root == NULL)
@@ -381,6 +402,15 @@ public:
 	m_tail = pt;
       }
     m_used++;
+    pthread_mutex_unlock (&m_cs_lock);
+    return NO_ERROR;
+  }
+
+  /* wake the fetchers waiting in add (), after error_occurred is set */
+  void wake_up_adders ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    pthread_cond_broadcast (&m_not_full);
     pthread_mutex_unlock (&m_cs_lock);
   }
 
@@ -398,6 +428,10 @@ public:
 	    m_tail = NULL;
 	  }
 	m_used--;
+	if (m_used == m_max / 2)
+	  {
+	    pthread_cond_broadcast (&m_not_full);
+	  }
       }
     pthread_mutex_unlock (&m_cs_lock);
     return pt;
@@ -1605,6 +1639,8 @@ unload_extractor_thread (void *param)
   if (thr_ret != NO_ERROR)
     {
       error_occurred = true;
+      /* the fetchers may wait for room in the list, which this thread no longer empties */
+      g_uci->cparea_lst_ref->wake_up_adders ();
     }
 
 #if defined(WINDOWS)
@@ -1673,7 +1709,17 @@ unload_fetch_part (LC_FETCH_VERSION_TYPE fetch_type, int nparts, int part, int r
 		}
 	      else
 		{
-		  g_uci->cparea_lst_ref->add (fetch_area, true);
+		  error = g_uci->cparea_lst_ref->add (fetch_area, true);
+		  if (error != NO_ERROR)
+		    {
+		      locator_free_copy_area (fetch_area);
+		      if (error == ER_FAILED)
+			{
+			  /* another thread failed and reports its own error: the unload fails, stop fetching */
+			  error = NO_ERROR;
+			}
+		      break;
+		    }
 		  fetch_area = NULL;
 		  pthread_mutex_lock (&g_uci->mtx);
 		  g_uci->signaled = true;
@@ -2161,13 +2207,7 @@ unload_writer_thread (void *param)
 	}
 
       TIMER_BEGIN ((g_sampling_records >= 0), &wi_w_blk_getQ);
-      usleep (100);
-#if !defined(WINDOWS)
-      if (ret == 0)
-	{
-	  wi_w_blk_getQ.cnt--;
-	}
-#endif
+      wait_write_blk_queue (&writer_thread_proc_terminate);
       TIMER_END ((g_sampling_records >= 0), &wi_w_blk_getQ);
     }
 
@@ -2183,6 +2223,8 @@ unload_writer_thread (void *param)
   if (thr_ret != NO_ERROR)
     {
       error_occurred = true;
+      /* the extractors may wait for room in the queue, which this thread no longer empties */
+      wake_up_write_blk_queue ();
     }
 
   er_context_p->deregister_thread_local ();
@@ -2683,6 +2725,7 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
 	}
 
       writer_thread_proc_terminate = true;
+      wake_up_write_blk_queue ();
       pthread_join (writer_tid, &retval);
 
       g_multi_thread_mode = false;

@@ -221,6 +221,8 @@ class write_block_queue
 {
 private:
   pthread_mutex_t m_cs_lock;
+  pthread_cond_t m_not_full;	/* the extractors wait on it while the queue is full */
+  pthread_cond_t m_not_empty;	/* the writer waits on it while the queue is empty */
   TEXT_BUFFER_BLK **m_q_blk;
   int m_q_size;
   int m_front;
@@ -231,6 +233,8 @@ public:
   {
     //m_cs_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_init (&m_cs_lock, NULL);
+    pthread_cond_init (&m_not_full, NULL);
+    pthread_cond_init (&m_not_empty, NULL);
     m_q_blk = NULL;
     m_q_size = 0;
     m_front = m_rear = 0;
@@ -261,6 +265,8 @@ public:
 	free (m_q_blk);
       }
 
+    (void) pthread_cond_destroy (&m_not_full);
+    (void) pthread_cond_destroy (&m_not_empty);
     (void) pthread_mutex_destroy (&m_cs_lock);
   }
 
@@ -294,8 +300,40 @@ public:
     ++m_rear %= m_q_size;
     assert (m_q_blk[m_rear] == NULL);
     m_q_blk[m_rear] = tout;
+    pthread_cond_signal (&m_not_empty);
     pthread_mutex_unlock (&m_cs_lock);
     return true;
+  }
+
+  /* wait until the queue has room, or an error stopped the unload */
+  void wait_not_full ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    while ((m_rear + 1) % m_q_size == m_front && !error_occurred)
+      {
+	pthread_cond_wait (&m_not_full, &m_cs_lock);
+      }
+    pthread_mutex_unlock (&m_cs_lock);
+  }
+
+  /* wait until the queue has a block, or *stop is set */
+  void wait_not_empty (const volatile bool * stop)
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    while (m_front == m_rear && !*stop)
+      {
+	pthread_cond_wait (&m_not_empty, &m_cs_lock);
+      }
+    pthread_mutex_unlock (&m_cs_lock);
+  }
+
+  /* wake every waiter, after a flag a waiter checks (error_occurred or *stop) is set */
+  void wake_up_all ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    pthread_cond_broadcast (&m_not_full);
+    pthread_cond_broadcast (&m_not_empty);
+    pthread_mutex_unlock (&m_cs_lock);
   }
 
   TEXT_BUFFER_BLK *dequeue ()
@@ -313,6 +351,7 @@ public:
 	++m_front %= m_q_size;
 	pt = m_q_blk[m_front];
 	m_q_blk[m_front] = NULL;
+	pthread_cond_signal (&m_not_full);
       }
     pthread_mutex_unlock (&m_cs_lock);
     return pt;
@@ -367,6 +406,27 @@ get_text_output_mem (TEXT_OUTPUT * tout, int alloc_sz)
   tout->tail_ptr = pt;
 
   return NO_ERROR;
+}
+
+/*
+ * wait_write_blk_queue - wait until the write block queue has a block, or *stop is set
+ *    stop(in): the flag; wake_up_write_blk_queue () after setting it
+ */
+void
+wait_write_blk_queue (const volatile bool * stop)
+{
+  c_write_blk_queue.wait_not_empty (stop);
+}
+
+/*
+ * wake_up_write_blk_queue - wake the threads waiting on the write block queue
+ *
+ * Note: call it after setting error_occurred, or the flag wait_write_blk_queue () was given.
+ */
+void
+wake_up_write_blk_queue ()
+{
+  c_write_blk_queue.wake_up_all ();
 }
 
 /*
@@ -1740,7 +1800,7 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
 	      flag++;
 	    }
 
-	  YIELD_THREAD ();
+	  c_write_blk_queue.wait_not_full ();
 	  if (error_occurred)
 	    {
 	      if (compress)
