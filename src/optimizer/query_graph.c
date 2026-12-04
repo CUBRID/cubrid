@@ -9055,12 +9055,21 @@ qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
     {
       termp = QO_ENV_TERM (env, t);
       expr = QO_TERM_PT_EXPR (termp);
-      if (expr == NULL || QO_ON_COND_TERM (termp) || QO_IS_PATH_TERM (termp) || QO_IS_FAKE_TERM (termp))
+      if (expr == NULL || QO_IS_PATH_TERM (termp) || QO_IS_FAKE_TERM (termp))
 	{
-	  /* the ON condition of a join is not counted: an outer join's does not filter its preserved rows and an anti
-	   * join's keeps the rows it does not match; an inner or semi join's, which would, is not counted either, and
-	   * the loose index scan is then not used */
 	  continue;
+	}
+      if (QO_ON_COND_TERM (termp))
+	{
+	  QO_NODE *join_nodep = QO_ENV_NODE (env, QO_TERM_LOCATION (termp));
+
+	  /* the ON condition of a join counts only where the join drops the rows it does not match: an inner join's,
+	   * and a semi join's (an IN subquery). An outer join's does not filter its preserved rows and an anti join's
+	   * keeps the rows it does not match, as qo_classify_antijoin_terms () reads the join of a term */
+	  if (QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_INNER && QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_SEMI)
+	    {
+	      continue;
+	    }
 	}
 
       if (!func_index)
