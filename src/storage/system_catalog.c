@@ -4261,9 +4261,9 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
  *   class_oid_p(in): class identifier, possibly of a class dropped since the caller read it
  *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
  *
- * Note: never waits for a lock and leaves none behind. There is no value for an object that is not a class, a dropped
- *	 class, a class another transaction holds in SCH_M, and a class whose catalog directory another transaction
- *	 holds or waits for in X.
+ * Note: never waits for a lock, and leaves none behind outside a parallel section. There is no value for an object
+ *	 that is not a class, a dropped class, a class another transaction holds in SCH_M, and a class whose catalog
+ *	 directory another transaction holds or waits for in X.
  */
 int
 catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
@@ -4323,7 +4323,9 @@ catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_I
       ASSERT_ERROR_AND_SET (error);
     }
 
-  if (dir_class_lock == NULL_LOCK)
+  /* the jobs of an open parallel section share the transaction's locks: another job may hold the directory S under
+   * this IS */
+  if (dir_class_lock == NULL_LOCK && !lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
     {
       lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_class_oid, oid_Root_class_oid, IS_LOCK);
     }
