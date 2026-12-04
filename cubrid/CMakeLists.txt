@@ -367,18 +367,6 @@ set(SP_HEADERS
   ${SP_DIR}/pl_struct_compile.cpp
 )
 
-set(PARALLEL_HASH_JOIN_SOURCES
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_spawn_manager.cpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_task_manager.cpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join.cpp
-)
-
-set(PARALLEL_HASH_JOIN_HEADERS
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_spawn_manager.hpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_task_manager.hpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join.hpp
-)
-
 set(PARALLEL_MERGE_JOIN_SOURCES
   ${PARALLEL_MERGE_JOIN_DIR}/px_merge_join_partition.cpp
   ${PARALLEL_MERGE_JOIN_DIR}/px_merge_join_task.cpp
@@ -604,7 +592,6 @@ set(XASL_SOURCES
   ${XASL_DIR}/access_json_table.cpp
   ${XASL_DIR}/xasl_analytic.cpp
   ${XASL_DIR}/xasl_predicate.cpp
-  ${XASL_DIR}/xasl_spawner.cpp
   ${XASL_DIR}/xasl_stream.cpp
   ${XASL_DIR}/xasl_unpack_info.cpp
   ${XASL_DIR}/xasl_iteration.cpp
@@ -617,7 +604,6 @@ set(XASL_HEADERS
   ${XASL_DIR}/xasl_analytic.hpp
   ${XASL_DIR}/xasl_unpack_info.hpp
   ${XASL_DIR}/xasl_predicate.hpp
-  ${XASL_DIR}/xasl_spawner.hpp
   ${XASL_DIR}/xasl_stream.hpp
   ${XASL_DIR}/xasl_iteration.hpp
   )
@@ -720,7 +706,6 @@ set (CUBRID_LIB_SOURCES
   ${THREAD_SOURCES}
   ${TRANSACTION_SOURCES}
   ${XASL_SOURCES}
-  ${PARALLEL_HASH_JOIN_SOURCES}
   ${PARALLEL_MERGE_JOIN_SOURCES}
   ${PARALLEL_SCAN_SOURCES}
   ${PARALLEL_QUERY_SOURCES}
@@ -747,7 +732,6 @@ set (CUBRID_LIB_HEADERS
   ${TRANSACTION_HEADERS}
   ${XASL_HEADERS}
   ${LOADDB_HEADERS}
-  ${PARALLEL_HASH_JOIN_HEADERS}
   ${PARALLEL_MERGE_JOIN_HEADERS}
   ${PARALLEL_SCAN_HEADERS}
   ${PARALLEL_QUERY_HEADERS}
