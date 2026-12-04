@@ -123,6 +123,11 @@ typedef enum
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
 
+  /* PAGE BUFFER */
+  /* (FI_INSERTED only, SERVER_MODE) every pgbuf_simple_fix () that does not fix the page finds the page as if
+   * the BCB mutex trylock of the search failed, while the code is listed */
+  FI_TEST_PAGE_BUFFER_SIMPLE_FIX_TRYLOCK_FAIL = 1100000,
+
   /* etc .... */
 
 } FI_TEST_CODE;

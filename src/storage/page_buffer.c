@@ -68,6 +68,7 @@
 #include "numeric_opfunc.h"
 #include "dbtype.h"
 #include "scope_exit.hpp"
+#include "fault_injection.h"
 
 #if defined(SERVER_MODE)
 #include "connection_error.h"
@@ -2762,6 +2763,16 @@ retry:
   /* Is this a resident page ? */
   hash_anchor = &(pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (vpid)]);
   bufptr = pgbuf_search_hash_chain (thread_p, hash_anchor, vpid, &search_error);
+#if defined (SERVER_MODE)
+  if (bufptr != NULL && !need_fix && FI_INSERTED (FI_TEST_PAGE_BUFFER_SIMPLE_FIX_TRYLOCK_FAIL))
+    {
+      /* as the search returns when the BCB mutex trylock fails: no BCB mutex, holding hash_anchor->hash_mutex */
+      PGBUF_BCB_UNLOCK (bufptr);
+      pthread_mutex_lock (&hash_anchor->hash_mutex);
+      bufptr = NULL;
+      search_error = ER_CSS_PTHREAD_MUTEX_TRYLOCK;
+    }
+#endif /* SERVER_MODE */
 
   if (bufptr == NULL)
     {
