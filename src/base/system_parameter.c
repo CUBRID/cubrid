@@ -843,6 +843,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_ENABLE_ACCOUNT_POLICY "enable_account_policy"
 #define PRM_NAME_OOS_TRIGGER_THRESHOLD "oos_trigger_threshold"
+#define PRM_NAME_HA_ENABLE_REPLICATION_OPTION "ha_enable_replication_option"
 
 // #endregion
 
@@ -5851,6 +5852,24 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.bi = 0}},
    {false, {.bi = IO_MAX_PAGE_SIZE}},
    {false, {.bi = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* Temporary test switch for replication-option validation, filtering and schema output.
+   * Disabled by default for existing tests; HA tests must enable it explicitly.
+   * Disabling it also restores PRIMARY KEY-only selection for row replication.
+   * The db_class view includes is_replication_class only when enabled at view creation/rebuild time.
+   * Stored class flags remain unchanged.
+   * Not changeable on-line; clients use the server value after connecting. */
+  {PRM_ID_HA_ENABLE_REPLICATION_OPTION,
+   PRM_NAME_HA_ENABLE_REPLICATION_OPTION,
+   (PRM_FOR_SERVER | PRM_FOR_CLIENT | PRM_FORCE_SERVER | PRM_HIDDEN),
+   PRM_BOOLEAN,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.b = false}},
+   {false, {.b = false}},
+   NULL_SYSPRM_PARAM_VALUE,
+   NULL_SYSPRM_PARAM_VALUE,
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
