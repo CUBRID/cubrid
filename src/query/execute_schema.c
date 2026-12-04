@@ -11285,8 +11285,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	  assert (att_id >= 0);
 	  assert (!OID_ISNULL (&class_oid));
 
-	  /* before the rows: a _db_class write after them stays in the last log block, and vacuum keeps the log
-	   * archives of the whole update until another log block starts */
+	  /* stamp before the rows: vacuum lets no log archive go while the last log block holds a pending MVCC record,
+	   * so a _db_class write after the rows would keep the archives of the whole update on an idle database */
 	  error = sm_update_class_timestamp (class_mop);
 	  if (error != NO_ERROR)
 	    {
