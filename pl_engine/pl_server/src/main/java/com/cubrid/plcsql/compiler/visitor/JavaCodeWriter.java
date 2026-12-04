@@ -399,13 +399,14 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
 
         Type ty = node.typeSpec.type;
         String tyJava = getJavaCodeOfType(ty);
+        String name = Misc.getJavaName(node.name);
         if (node.val == null) {
 
             String code;
             if (ty instanceof TypeRecord) {
-                code = String.format("%1$s[] %2$s = new %1$s[] { new %1$s() };", tyJava, node.name);
+                code = String.format("%1$s[] %2$s = new %1$s[] { new %1$s() };", tyJava, name);
             } else {
-                code = String.format("%1$s[] %2$s = new %1$s[] { null };", tyJava, node.name);
+                code = String.format("%1$s[] %2$s = new %1$s[] { null };", tyJava, name);
             }
             return new CodeTemplate("DeclVar", Misc.UNKNOWN_LINE_COLUMN, code);
         } else {
@@ -416,7 +417,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                     "%'TYPE'%",
                     tyJava,
                     "%'NAME'%",
-                    node.name,
+                    name,
                     "%'+VAL'%",
                     visit(node.val));
         }

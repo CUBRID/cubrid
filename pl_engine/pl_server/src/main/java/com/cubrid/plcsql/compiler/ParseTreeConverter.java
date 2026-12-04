@@ -1405,8 +1405,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         String correlationName = null;
         if (isCorrelationRecord) {
             // The engine declares the record of :OBJ as __TRSP_OBJ among the declarations of
-            // the procedure. The compiler keeps it under the name $OBJ instead. A block cannot
-            // write a $ in a name, so no name of the block resolves to the record.
+            // the procedure. The compiler keeps it under the name :OBJ instead. No PL/CSQL name
+            // has a colon, so a name written without one does not resolve to the record.
             correlationName = name.substring(CORRELATION_RECORD_PREFIX.length());
             name = CORRELATION_SYMBOL_PREFIX + correlationName;
         }
@@ -1609,7 +1609,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                 if (!field.isAssignableTo()) {
                     throw new SemanticError(
                             Misc.getLineColumnOf(ctx.record_field()), // s080
-                            nameInMessage(field.name()) + " is not updatable");
+                            field.name() + " is not updatable");
                 }
 
                 return field;
@@ -2817,9 +2817,9 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
     // prefix the engine puts on the record of a correlation name, such as __TRSP_OBJ
     private static final String CORRELATION_RECORD_PREFIX = "__TRSP_";
-    // prefix of the name the compiler keeps the record under, such as $OBJ.
-    // A block cannot write a $ in a name, and Java takes it
-    private static final String CORRELATION_SYMBOL_PREFIX = "$";
+    // prefix of the name the compiler keeps the record under, such as :OBJ.
+    // Misc.getJavaName() gives its name in the Java code
+    private static final String CORRELATION_SYMBOL_PREFIX = ":";
 
     // The engine gives a line offset only for the procedure of a trigger block.
     private boolean isTriggerBlock() {
@@ -2862,14 +2862,6 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                         + record
                         + "."
                         + field);
-    }
-
-    // the name a message shows for a target, such as :NEW.QTY for a field of a correlation name
-    private static String nameInMessage(String name) {
-        if (name.startsWith(CORRELATION_SYMBOL_PREFIX)) {
-            return ":" + name.substring(CORRELATION_SYMBOL_PREFIX.length());
-        }
-        return name;
     }
 
     private void noteCorrelationField(ExprId record, String field) {
@@ -3388,7 +3380,7 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                     if (!((AssignTarget) target).isAssignableTo()) {
                         throw new SemanticError(
                                 Misc.getLineColumnOf(ctx), // s056
-                                nameInMessage(((AssignTarget) target).name())
+                                ((AssignTarget) target).name()
                                         + " in the INTO clause is not updatable");
                     }
                     intoTargetList.add(target);

@@ -30,6 +30,7 @@
 
 package com.cubrid.plcsql.compiler.ast;
 
+import com.cubrid.plcsql.compiler.Misc;
 import com.cubrid.plcsql.compiler.Scope;
 import com.cubrid.plcsql.compiler.visitor.AstVisitor;
 import org.antlr.v4.runtime.ParserRuleContext;
@@ -57,6 +58,7 @@ public class ExprId extends Expr implements AssignTarget {
 
     @Override
     public String javaCode() {
+        String name = Misc.getJavaName(this.name);
         if (decl instanceof DeclParamOut) {
             return String.format("%s[0]", name);
         } else if (decl instanceof DeclParamIn) {
@@ -83,6 +85,7 @@ public class ExprId extends Expr implements AssignTarget {
 
     @Override
     public String javaCodeForOutParam() {
+        String name = Misc.getJavaName(this.name);
         if (decl instanceof DeclParamOut) {
             return name;
         } else if (decl instanceof DeclVar) {

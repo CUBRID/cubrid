@@ -7513,8 +7513,6 @@ append_block_name (PARSER_CONTEXT * parser, char *text, const char *name)
  *    A correlation name is a record of a cursor that selects a NULL of each column type.
  *    So the procedure reads no table and needs no privilege on the class.
  *    The record of OBJ is declared as [__trsp_obj], and the block reads it as :obj.column.
- *    The PL/CSQL compiler keeps the record under the name $OBJ, which the block cannot write.
- *    So a variable, a function or a table named obj in the block is another name.
  *    The names made here carry the prefix of the procedure.
  *    So a column the block names in its SQL is not taken for one of them.
  */
