@@ -136,6 +136,13 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_SERIAL_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# The OOS stub reuse and DDL merge branches of a _db_serial row write (CBRD-28273). Shares oosserialdb (4K pages).
+add_test(NAME test_oos_sql_serial_keep_form COMMAND test_oos_sql_serial_keep_form)
+set_tests_properties(
+  test_oos_sql_serial_keep_form
+  PROPERTIES FIXTURES_REQUIRED OOS_SERIAL_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
 get_property(oos_tests DIRECTORY PROPERTY TESTS)
 set_property(TEST ${oos_tests} APPEND PROPERTY ENVIRONMENT
   "CUBRID_CALL_STACK_DUMP_ON_ERROR=no" "CUBRID_CALL_STACK_DUMP_ACTIVATION_LIST=null")
