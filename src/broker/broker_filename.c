@@ -490,13 +490,27 @@ error:
   return error_code;
 }
 
+/*
+ * manage_cubrid_conf - make, remove or give the copy of cubrid.conf of a broker set
+ *   command(in): CMD_START, CMD_STOP, CMD_ON or CMD_OFF
+ *   master_shm_id(in): MASTER_SHM_ID of the broker set
+ *
+ * Note: the brokers and the gateways of one $CUBRID have their own copies, named by MASTER_SHM_ID, so that
+ *       starting or stopping one of them does not replace or remove the copy the other loads.
+ */
 void
-manage_cubrid_conf (T_CMD_CUBRID_CONF command)
+manage_cubrid_conf (T_CMD_CUBRID_CONF command, int master_shm_id)
 {
   char cubrid_conf[BROKER_PATH_MAX];
+  char copy_prefix[BROKER_PATH_MAX];
   int error_code = 0;
 
-  get_cubrid_file (FID_COPIED_CUBRID_CONF, cubrid_conf, BROKER_PATH_MAX);
+  get_cubrid_file (FID_COPIED_CUBRID_CONF, copy_prefix, BROKER_PATH_MAX);
+  if (snprintf (cubrid_conf, BROKER_PATH_MAX, "%s.%x", copy_prefix, master_shm_id) >= BROKER_PATH_MAX)
+    {
+      unsetenv (CUBRID_CONF_FOR_BROKER);
+      return;
+    }
 
   switch (command)
     {

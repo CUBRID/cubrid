@@ -385,7 +385,7 @@ admin_start_cmd (T_BROKER_INFO * br_info, int br_num, int master_shm_id, bool ac
       return -1;
     }
 
-  COPY_CUBRID_CONF;
+  COPY_CUBRID_CONF (master_shm_id);
 
   for (i = 0; i < br_num; i++)
     {
@@ -597,7 +597,7 @@ admin_stop_cmd (int master_shm_id)
 #endif /* WINDOWS */
   uw_shm_destroy (master_shm_id);
 
-  REMOVE_CUBRID_CONF;
+  REMOVE_CUBRID_CONF (master_shm_id);
 
   return 0;
 }
@@ -674,7 +674,7 @@ admin_add_cmd (int master_shm_id, const char *broker)
   env = make_env (shm_br->br_info[br_index].source_env, &env_num);
 
   /* this process forks the CAS instead of the broker; give it the copy of cubrid.conf the broker loads */
-  ENABLE_CUBRID_CONF_ENV;
+  ENABLE_CUBRID_CONF_ENV (master_shm_id);
 
   as_activate (shm_br, &(shm_br->br_info[br_index]), shm_appl_server, &(shm_appl_server->as_info[as_index]), as_index,
 	       env, env_num);
@@ -995,7 +995,7 @@ admin_on_cmd (int master_shm_id, const char *broker_name)
       putenv (shard_db_password_env_str[i]);
     }
 
-  ENABLE_CUBRID_CONF_ENV;
+  ENABLE_CUBRID_CONF_ENV (master_shm_id);
 
   for (i = 0; i < shm_br->num_broker; i++)
     {
@@ -1148,7 +1148,7 @@ admin_off_cmd (int master_shm_id, const char *broker_name)
     }
 #endif /* !WINDOWS */
 
-  DISABLE_CUBRID_CONF_ENV;
+  DISABLE_CUBRID_CONF_ENV (master_shm_id);
 
   for (i = 0; i < shm_br->num_broker; i++)
     {
