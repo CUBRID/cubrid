@@ -4262,8 +4262,8 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
  *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
  *
  * Note: never waits for a lock and leaves none behind. There is no value for an object that is not a class, a dropped
- *	 class, a class another transaction holds in SCH_M, X or BU, and a class whose catalog directory another
- *	 transaction holds or waits for in X.
+ *	 class, a class another transaction holds in SCH_M, and a class whose catalog directory another transaction
+ *	 holds or waits for in X.
  */
 int
 catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
@@ -4306,8 +4306,8 @@ catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_I
   if (lock_result == LK_GRANTED)
     {
       /* the directory lock keeps out one catalog write at a time, not a DDL between its writes or in its rollback,
-       * which holds SCH_M throughout; X and BU count too: compactdb writes the catalog under X, loaddb holds BU */
-      if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, IS_LOCK))
+       * which holds SCH_M throughout; a catalog write under any other class lock commits at once */
+      if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, SCH_S_LOCK))
 	{
 	  /* an access info not started tells catalog_get_class_info () that the directory lock is held here */
 	  *class_info_p = catalog_get_class_info (thread_p, class_oid_p, &locked_here);
