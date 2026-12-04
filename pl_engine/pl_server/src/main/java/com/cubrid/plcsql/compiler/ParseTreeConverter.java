@@ -2843,9 +2843,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
                     Misc.getLineColumnOf(ctx),
                     ":" + name + " is not a correlation name of this trigger");
         }
-        String f = Misc.getNormalizedText(field);
-        noteCorrelationField(record, f);
-        return new ExprField(ctx, record, f);
+        noteCorrelationField(record, field);
+        return new ExprField(ctx, record, field);
     }
 
     // A trigger block that writes NEW.QTY for a correlation name is told to write :NEW.QTY.
@@ -2866,9 +2865,8 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
 
     private void noteCorrelationField(ExprId record, String field) {
         if (isCorrelationName(record.decl)) {
-            String f = Misc.getNormalizedText(field);
             String n = record.decl.name().substring(CORRELATION_SYMBOL_PREFIX.length());
-            correlationUses.putIfAbsent(n + "." + f, new CompileInfo.CorrelationUse(n, f));
+            correlationUses.putIfAbsent(n + "." + field, new CompileInfo.CorrelationUse(n, field));
         }
     }
 
