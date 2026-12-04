@@ -22,6 +22,8 @@
 #include "dbtype_def.h"
 #include "schema_information_schema.hpp"
 #include "schema_information_schema_constants.h"
+#include "schema_system_catalog.hpp"
+#include "schema_system_catalog_constants.h"
 #include "schema_system_metadata_builder.hpp"
 #include "schema_system_metadata_definition.hpp"
 
@@ -49,6 +51,7 @@ info_schema_get_view_definitions (void)
     information_schema_initializer::get_view_routine_privileges (),
     information_schema_initializer::get_view_routines (),
     information_schema_initializer::get_view_schemata (),
+    information_schema_initializer::get_view_sensitivity_labels (),
     information_schema_initializer::get_view_sequences (),
     information_schema_initializer::get_view_statistics (),
     information_schema_initializer::get_view_synonyms (),
@@ -74,6 +77,17 @@ info_schema_install (void)
   AU_RESTORE (save);
 
   return error_code;
+}
+
+int
+info_schema_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts)
+{
+  const char *query = "SELECT [class_name], [owner].[name], CASE [class_type] WHEN 0 THEN 'table' ELSE 'view' END "
+		      "FROM [" CT_CLASS_NAME "] WHERE [owner].[name] = '" AU_INFORMATION_SCHEMA_USER_NAME
+		      "' AND [is_system_class] = 0 UNION ALL SELECT [name], [owner].[name], 'synonym' FROM ["
+		      CT_SYNONYM_NAME "] WHERE [owner].[name] = '" AU_INFORMATION_SCHEMA_USER_NAME "'";
+
+  return sm_check_vclass_names (query, AU_INFORMATION_SCHEMA_USER_NAME ".", conflicts);
 }
 
 int
@@ -443,6 +457,32 @@ namespace cubschema
       {"schema_comment", format_varchar (1024)},
       {"create_time", "datetime"},
       {attribute_kind::QUERY_SPEC, sm_define_view_schemata_spec ()}
+    },
+    // authorization
+    make_authorization (Au_information_schema_user, {Au_public_user}, AU_SELECT)
+	   );
+  }
+
+  system_metadata_definition
+  information_schema_initializer::get_view_sensitivity_labels ()
+  {
+    return system_metadata_definition (
+		   // name
+		   INFO_SCHEMA_SENSITIVITY_LABELS_NAME,
+		   // columns
+    {
+      {"table_catalog", format_varchar (255)},
+      {"table_schema", format_varchar (DB_MAX_USER_LENGTH)},
+      {"table_name", format_varchar (255)},
+      {"column_name", format_varchar (255)},
+      {"grade", format_varchar (255)},
+      {"grade_level", "integer"},
+      {"info_type", format_varchar (255)},
+      {"source", format_varchar (255)},
+      {"labeled_by", format_varchar (DB_MAX_USER_LENGTH)},
+      {"create_time", "datetime"},
+      {"update_time", "datetime"},
+      {attribute_kind::QUERY_SPEC, sm_define_view_sensitivity_labels_spec ()}
     },
     // authorization
     make_authorization (Au_information_schema_user, {Au_public_user}, AU_SELECT)

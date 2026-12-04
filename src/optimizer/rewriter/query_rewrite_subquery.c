@@ -189,16 +189,10 @@ qo_is_unnestable_subquery (PARSER_CONTEXT * parser, PT_NODE * subq, PT_HINT_ENUM
 
   /* USING INDEX travels to the enclosing SELECT when one table moves up. Every named form keeps applying to the spec
    * moving up, but USING INDEX NONE names no table and no index, applies to every table in scope, and lifted out
-   * would silence the outer tables too; reject that one.  A derived table keeps it.  KEYLIMIT is rejected on both
-   * paths: nested, its index scan restarts with each outer row; unnested, the planner may read that index first
-   * and cut its keys once for every outer row */
+   * would silence the outer tables too; reject that one.  A derived table keeps it. */
   for (hint = subq->info.query.q.select.using_index; hint != NULL; hint = hint->next)
     {
       if (inner_spec->next == NULL && hint->info.name.original == NULL && hint->info.name.resolved == NULL)
-	{
-	  return false;
-	}
-      if (hint->info.name.indx_key_limit != NULL)
 	{
 	  return false;
 	}
@@ -285,6 +279,62 @@ qo_operand_is_non_null (PARSER_CONTEXT * parser, PT_NODE * operand, PT_NODE * sp
   attr = db_get_attribute (flat->info.name.db_object, operand->info.name.original);
 
   return (attr != NULL && (db_attribute_is_non_null (attr) || db_attribute_is_primary_key (attr)));
+}
+
+/*
+ * qo_reads_inner_spec () - does one conjunct read a table of the subquery?
+ *   return: bool
+ *   parser(in):
+ *   node(in): a conjunct, or an operand of AND or OR inside one
+ *   inner_spec(in): the FROM list of the subquery
+ */
+static bool
+qo_reads_inner_spec (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * inner_spec)
+{
+  PT_NODE *spec, *save_next;
+  UINTPTR ref;
+
+  save_next = node->next;
+  node->next = NULL;
+  for (spec = inner_spec; spec != NULL; spec = spec->next)
+    {
+      ref = spec->info.spec.id;
+      (void) parser_walk_tree (parser, node, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+      if (ref == 0)
+	{
+	  break;
+	}
+    }
+  node->next = save_next;
+
+  return spec != NULL;
+}
+
+/*
+ * qo_factor_implies_outer_part () - does a factor pt_cnf () kept whole imply a condition on the outer tables alone?
+ *   return: true when every disjunct holds a conjunct that reads no table of the subquery
+ *   parser(in):
+ *   node(in): the factor, or an operand of AND or OR inside it
+ *   inner_spec(in): the FROM list of the subquery
+ *
+ * Note: distributing the factor gives that condition as a clause of its own, the disjunction of those
+ *	 conjuncts, and an ANTI JOIN has no place for a conjunct over the outer tables alone.
+ */
+static bool
+qo_factor_implies_outer_part (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * inner_spec)
+{
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_OR))
+    {
+      return (qo_factor_implies_outer_part (parser, node->info.expr.arg1, inner_spec)
+	      && qo_factor_implies_outer_part (parser, node->info.expr.arg2, inner_spec));
+    }
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_AND))
+    {
+      return (qo_factor_implies_outer_part (parser, node->info.expr.arg1, inner_spec)
+	      || qo_factor_implies_outer_part (parser, node->info.expr.arg2, inner_spec));
+    }
+
+  return !qo_reads_inner_spec (parser, node, inner_spec);
 }
 
 /*
@@ -498,6 +548,15 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	    }
 	  cnf->next = save_next;
 	  if (spec == NULL)
+	    {
+	      goto exit;
+	    }
+
+	  /* the same holds for the clause a factor kept whole would give if it were distributed: refused, the
+	   * NOT EXISTS stays a nested subquery, which checks that clause once per outer row before reading a
+	   * row of its own (qo_extract_or_restrictions () derives it there) */
+	  if (PT_IS_EXPR_NODE_WITH_OPERATOR (cnf, PT_OR) && cnf->or_next == NULL
+	      && qo_factor_implies_outer_part (parser, cnf, inner_spec))
 	    {
 	      goto exit;
 	    }
@@ -739,6 +798,11 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 	    parser_append_node (subq->info.query.q.select.using_index, node->info.query.q.select.using_index);
 	  subq->info.query.q.select.using_index = NULL;
 
+	  node->info.query.q.select.fk_reduced_classes =
+	    parser_append_node (subq->info.query.q.select.fk_reduced_classes,
+				node->info.query.q.select.fk_reduced_classes);
+	  subq->info.query.q.select.fk_reduced_classes = NULL;
+
 	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_USE_NL, &node->info.query.q.select.use_nl,
 			     &subq->info.query.q.select.use_nl);
 	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_USE_IDX, &node->info.query.q.select.use_idx,
@@ -831,15 +895,7 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 void
 qo_rewrite_unique_semi_inner (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  PT_NODE *spec, *hint;
-
-  for (hint = node->info.query.q.select.using_index; hint != NULL; hint = hint->next)
-    {
-      if (hint->info.name.indx_key_limit != NULL)
-	{
-	  return;
-	}
-    }
+  PT_NODE *spec;
 
   for (spec = node->info.query.q.select.from; spec != NULL; spec = spec->next)
     {

@@ -687,6 +687,46 @@ sm_define_view_schemata_spec (void)
 }
 
 std::string
+sm_define_view_sensitivity_labels_spec (void)
+{
+  char stmt [4096];
+
+  // *INDENT-OFF*
+  int n = snprintf (stmt, sizeof (stmt),
+    "SELECT "
+      "CAST (DATABASE () AS VARCHAR (255)) AS [table_catalog], " /* string -> varchar(255) */
+      "[cls].[owner].[name] AS [table_schema], "
+      "[cls].[class_name] AS [table_name], "
+      "[attr].[attr_name] AS [column_name], "
+      "[lbl].[grade].[name] AS [grade], "
+      "[lbl].[grade].[grade_level] AS [grade_level], "
+      "[lbl].[info_type].[name] AS [info_type], "
+      "[lbl].[source].[name] AS [source], "
+      "[lbl].[labeled_by] AS [labeled_by], "
+      "[lbl].[created_time] AS [create_time], "
+      "[lbl].[updated_time] AS [update_time] "
+    "FROM "
+      /* CT_SENSITIVITY_LABEL_NAME */
+      "[%s] AS [lbl] "
+      /* CT_CLASS_NAME */
+      "INNER JOIN [%s] AS [cls] ON [cls].[class_of] = [lbl].[class_of] "
+      /* CT_ATTRIBUTE_NAME */
+      "INNER JOIN [%s] AS [attr] ON [attr].[class_of] = [cls] AND [attr].[attr_id] = [lbl].[attr_id] "
+    "WHERE "
+      AUTH_CHECK_PRIVILEGE ("[cls].[owner].[name]", "[cls].[class_of]", "SELECT") " "
+      /* DB_OBJECT_SENSITIVITY_LABEL */
+      "OR " AUTH_CHECK_SYSTEM_OBJECT_PRIVILEGE ("%d", "SELECT"),
+    CT_SENSITIVITY_LABEL_NAME,
+    CT_CLASS_NAME,
+    CT_ATTRIBUTE_NAME,
+    DB_OBJECT_SENSITIVITY_LABEL);
+  // *INDENT-ON*
+  assert (n > 0 && n < (int) sizeof (stmt));
+
+  return stmt;
+}
+
+std::string
 sm_define_view_sequences_spec (void)
 {
   char stmt [2048];
@@ -913,15 +953,18 @@ sm_define_view_tables_spec (void)
       "estimated_data_free ([cls].[unique_name]) AS [data_free], "
       /* numeric -> numeric(38,0) */
       "CAST (CASE "
-        "WHEN [serial].[current_val] IS NULL THEN NULL "
-        "WHEN [serial].[started] = 0 THEN [serial].[current_val] "
-        /* Check overflow: increment_val > 0 and current_val > max_val - increment_val */
-        "WHEN [serial].[increment_val] > 0 "
-          "AND [serial].[current_val] > [serial].[max_val] - [serial].[increment_val] THEN NULL "
-        /* Check underflow: increment_val < 0 and current_val < min_val - increment_val */
-        "WHEN [serial].[increment_val] < 0 "
-          "AND [serial].[current_val] < [serial].[min_val] - [serial].[increment_val] THEN NULL "
-        "ELSE [serial].[current_val] + [serial].[increment_val] "
+        /* one read of serial_current_value_by_oid per row, so the bound check and the result see the same value */
+        "WHEN [serial].[started] = 0 THEN serial_current_value_by_oid ([serial]) "
+        /* Check overflow: LEAST caps current_val at max_val - increment_val + 1, which NULLIF turns into NULL */
+        "WHEN [serial].[increment_val] > 0 THEN "
+          "NULLIF (LEAST (serial_current_value_by_oid ([serial]), "
+                         "[serial].[max_val] - [serial].[increment_val] + 1), "
+                  "[serial].[max_val] - [serial].[increment_val] + 1) + [serial].[increment_val] "
+        /* Check underflow: GREATEST caps current_val at min_val - increment_val - 1, which NULLIF turns into NULL */
+        "ELSE "
+          "NULLIF (GREATEST (serial_current_value_by_oid ([serial]), "
+                            "[serial].[min_val] - [serial].[increment_val] - 1), "
+                  "[serial].[min_val] - [serial].[increment_val] - 1) + [serial].[increment_val] "
       "END AS NUMERIC (38, 0)) AS [auto_increment], "
       "[coll].[coll_name] AS [table_collation], "
       /* SM_CLASSFLAG_REUSE_OID */

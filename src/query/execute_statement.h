@@ -145,8 +145,8 @@ extern int do_rename (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_flush_before_trigger (void);
 extern int do_scope (PARSER_CONTEXT * parser, PT_NODE * statement);
 
-extern int do_select (PARSER_CONTEXT * parser, PT_NODE * statement);
-extern int do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern int do_select (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt);
+extern int do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt);
 extern int do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_execute_select (PARSER_CONTEXT * parser, PT_NODE * statement);
 
@@ -200,6 +200,10 @@ extern int do_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_create_synonym (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * statement);
+
+extern int do_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern int do_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern int do_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 extern int do_set_query_trace (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_kill (PARSER_CONTEXT * parser, PT_NODE * statement);

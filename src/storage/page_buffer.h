@@ -287,6 +287,7 @@ extern void pgbuf_discard_redo_bound_apply (LOG_LSA * redo_lsa, const LOG_LSA * 
 extern void pgbuf_rv_add_unreserved_sector (const VSID * vsid, const LOG_LSA * unreserve_lsa);
 extern void pgbuf_rv_discard_unreserved_pages (THREAD_ENTRY * thread_p);
 
+/* pgbuf_fix: a thread holding the page READ-latched must not request WRITE; use pgbuf_promote_read_latch (). */
 #if !defined(NDEBUG)
 
 #define pgbuf_fix(thread_p, vpid, fetch_mode, requestmode, condition) \
@@ -428,7 +429,7 @@ extern void pgbuf_force_to_check_for_interrupts (void);
 extern bool pgbuf_is_log_check_for_interrupts (THREAD_ENTRY * thread_p);
 extern int pgbuf_force_latch_wait (THREAD_ENTRY * thread_p);
 extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
-extern void pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
+extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
 extern void pgbuf_set_lsa_as_temporary (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 extern void pgbuf_set_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
 extern bool pgbuf_is_lsa_temporary (PAGE_PTR pgptr);
@@ -479,6 +480,9 @@ extern void pgbuf_rv_flush_page_dump (FILE * fp, int length, void *data);
 
 extern int pgbuf_get_fix_count (PAGE_PTR pgptr);
 extern int pgbuf_get_hold_count (THREAD_ENTRY * thread_p);
+#if !defined (NDEBUG)
+extern bool pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p);
+#endif
 
 extern PERF_PAGE_TYPE pgbuf_get_page_type_for_stat (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 
@@ -493,6 +497,8 @@ extern int pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 /* what pgbuf_dealloc_page does with the contents; also the offset of its RVPGBUF_DEALLOC record */
 #define PGBUF_DEALLOC_KEEP_CONTENTS	0	/* the page may come back to life with its contents */
 #define PGBUF_DEALLOC_CLEAR_CONTENTS	1	/* the deallocation is final: clear the body and the tde bits */
+#define PGBUF_DEALLOC_SAVE_CONTENTS	2	/* the same system operation reuses the page at once: log the body, so that
+						 * the page comes back to life with it */
 
 extern void pgbuf_dealloc_page (THREAD_ENTRY * thread_p, PAGE_PTR page_dealloc, int contents);
 extern int pgbuf_rv_dealloc_redo (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
