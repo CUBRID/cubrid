@@ -140,6 +140,7 @@ static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_create_btid_unique_stats (THREAD_E
 									const BTID * btid);
 static int logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static bool logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid);
 static int logtb_tran_load_global_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_reset_cos_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_create_unique_stats_from_repr (THREAD_ENTRY * thread_p, OID * class_oid);
@@ -3978,6 +3979,7 @@ static int
 logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  int *first_error = (int *) args;
   int error_code = NO_ERROR;
 
   if (unique_stats->deleted)
@@ -3986,12 +3988,53 @@ logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *ar
       return NO_ERROR;
     }
 
+  if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+    {
+      /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
+       * in doubt. Its root page is no longer an index, so there is nothing to update. */
+      er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
+		    unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
+      return NO_ERROR;
+    }
+
   error_code =
     logtb_update_global_unique_stats_by_delta (thread_p, &unique_stats->btid, unique_stats->tran_stats.num_oids,
 					       unique_stats->tran_stats.num_nulls, unique_stats->tran_stats.num_keys,
 					       true);
+  if (error_code != NO_ERROR && *first_error == NO_ERROR)
+    {
+      *first_error = error_code;
+    }
 
-  return error_code;
+  /* go on with the other indexes: a failure on one must not drop the counts of the rest */
+  return NO_ERROR;
+}
+
+/*
+ * logtb_unique_stats_index_exists () - is the index still there to take the unique statistics of a commit?
+ *
+ * return	    : false only when the root page of the index is no longer reserved
+ * thread_p(in)	    :
+ * btid(in)	    : index
+ *
+ * Note: An index whose statistics are cached is still there: dropping it removes the entry
+ *	 (logtb_delete_global_unique_stats). Otherwise the commit would load them from the root page
+ *	 (btree_get_unique_statistics), so check that the page still belongs to a file first.
+ */
+static bool
+logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid)
+{
+  LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
+  GLOBAL_UNIQUE_STATS *stats = NULL;
+
+  if (lf_hash_find (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, btid, (void **) &stats) == NO_ERROR
+      && stats != NULL)
+    {
+      pthread_mutex_unlock (&stats->mutex);
+      return true;
+    }
+
+  return disk_is_page_sector_reserved (thread_p, btid->vfid.volid, btid->root_pageid) != DISK_INVALID;
 }
 
 /*
@@ -4010,6 +4053,7 @@ logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
 {
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   int error_code = NO_ERROR;
+  int first_error = NO_ERROR;
   bool old_check_interrupt;
 
   if (tdes == NULL)
@@ -4023,16 +4067,24 @@ logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
   old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
 
   error_code =
-    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_update_delta_hash_func, thread_p);
+    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_update_delta_hash_func, &first_error);
 
   (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
 
-  return error_code;
+  return (error_code != NO_ERROR) ? error_code : first_error;
 }
 
 /* RVBT_2PC_UNIQUE_STATS data: the number of indexes, then for each index its BTID, whether it was deleted and the
  * transaction's null, oid and key counts. */
 #define LOG_2PC_UNIQUE_STATS_ENTRY_SIZE (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE + 3 * OR_BIGINT_SIZE)
+
+/* cursor of logtb_tran_pack_unique_stats_func */
+typedef struct log_2pc_unique_stats_pack LOG_2PC_UNIQUE_STATS_PACK;
+struct log_2pc_unique_stats_pack
+{
+  char *ptr;			/* where the next entry goes */
+  int count;			/* entries packed so far */
+};
 
 /*
  * logtb_tran_pack_unique_stats_func () - pack the statistics of one index into RVBT_2PC_UNIQUE_STATS data
@@ -4040,14 +4092,24 @@ logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
  * return	    : NO_ERROR
  * thread_p(in)	    :
  * data(in)	    : unique statistics of an index (LOG_TRAN_BTID_UNIQUE_STATS)
- * args(in/out)	    : address of the cursor in the data, moved past the packed entry
+ * args(in/out)	    : cursor (LOG_2PC_UNIQUE_STATS_PACK), moved past the packed entry
+ *
+ * Note: An index the transaction deleted, or whose counts did not change, is left out: the commit applies nothing
+ *	 for it (logtb_tran_update_delta_hash_func, logtb_update_global_unique_stats_by_delta).
  */
 static int
 logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
-  char **datap = (char **) args;
-  char *ptr = *datap;
+  LOG_2PC_UNIQUE_STATS_PACK *pack = (LOG_2PC_UNIQUE_STATS_PACK *) args;
+  char *ptr = pack->ptr;
+
+  if (unique_stats->deleted
+      || (unique_stats->tran_stats.num_nulls == 0 && unique_stats->tran_stats.num_oids == 0
+	  && unique_stats->tran_stats.num_keys == 0))
+    {
+      return NO_ERROR;
+    }
 
   OR_PUT_BTID (ptr, &unique_stats->btid);
   ptr += OR_BTID_ALIGNED_SIZE;
@@ -4060,7 +4122,8 @@ logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *ar
   OR_PUT_BIGINT (ptr, &unique_stats->tran_stats.num_keys);
   ptr += OR_BIGINT_SIZE;
 
-  *datap = ptr;
+  pack->ptr = ptr;
+  pack->count++;
   return NO_ERROR;
 }
 
@@ -4080,7 +4143,8 @@ logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   unsigned int count;
   int length;
-  char *data, *datap;
+  char *data;
+  LOG_2PC_UNIQUE_STATS_PACK pack;
   int error_code;
   LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
   LOG_CRUMB redo_crumb;
@@ -4110,14 +4174,22 @@ logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   /* OR_PUT_BTID leaves the alignment padding of each entry unset */
   memset (data, 0, length);
 
-  datap = data;
-  OR_PUT_INT (datap, (int) count);
-  datap += OR_INT_SIZE;
+  pack.ptr = data + OR_INT_SIZE;
+  pack.count = 0;
   error_code = mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_pack_unique_stats_func,
-			       &datap);
+			       &pack);
+  if (error_code == NO_ERROR && pack.count == 0)
+    {
+      /* nothing for the commit to apply; restart then restores nothing, which is the same */
+      db_private_free_and_init (thread_p, data);
+      return NO_ERROR;
+    }
   if (error_code == NO_ERROR)
     {
-      assert (datap == data + length);
+      assert (pack.count <= (int) count);
+      OR_PUT_INT (data, pack.count);
+      length = OR_INT_SIZE + LOG_2PC_UNIQUE_STATS_ENTRY_SIZE * pack.count;
+      assert (pack.ptr == data + length);
 
       /* Append directly rather than through log_append_redo_data2, which returns nothing when it cannot allocate the
        * record. The caller must then fail the prepare: a prepare record without this one loses the statistics. */
