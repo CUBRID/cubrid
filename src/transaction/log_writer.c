@@ -701,6 +701,20 @@ logwr_set_hdr_and_flush_info (void)
 	  if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING))
 	    {
 	      logwr_Gl.bg_archive_info.start_page_id = logwr_Gl.last_arv_fpageid;
+	      logwr_Gl.bg_archive_info.current_page_id = NULL_PAGEID;
+	    }
+	}
+
+      /* The server sends pages again from an earlier page when its log lost the tail that this copy already has. The
+       * background archive file holds the old contents of those pages, so they have to be copied again. */
+      if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING)
+	  && logwr_Gl.bg_archive_info.current_page_id != NULL_PAGEID
+	  && logwr_Gl.toflush[0]->hdr.logical_pageid <= logwr_Gl.bg_archive_info.current_page_id)
+	{
+	  logwr_Gl.bg_archive_info.current_page_id = logwr_Gl.toflush[0]->hdr.logical_pageid - 1;
+	  if (logwr_Gl.bg_archive_info.current_page_id < logwr_Gl.bg_archive_info.start_page_id)
+	    {
+	      logwr_Gl.bg_archive_info.current_page_id = NULL_PAGEID;
 	    }
 	}
 
@@ -1306,7 +1320,7 @@ logwr_archive_active_log (void)
   int num_pages = 0;
   const char *catmsg;
   char buffer[LINE_MAX];
-  BACKGROUND_ARCHIVING_INFO *bg_arv_info;
+  BACKGROUND_ARCHIVING_INFO *bg_arv_info = &logwr_Gl.bg_archive_info;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
@@ -1443,6 +1457,14 @@ logwr_archive_active_log (void)
 	}
     }
 
+  /* The pages of the archive are not synchronized while they are copied, and the active log pages they come from are
+   * reused once the header below records the archive. */
+  if (fileio_synchronize (NULL, vdes, archive_name, false) == NULL_VOLDES)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto error;
+    }
+
   fileio_dismount (NULL, vdes);
   vdes = NULL_VOLDES;
 
@@ -1451,6 +1473,8 @@ logwr_archive_active_log (void)
       bg_arv_info->vdes = NULL_VOLDES;
       if (fileio_rename (NULL_VOLID, logwr_Gl.bg_archive_name, archive_name) == NULL)
 	{
+	  /* Return the error before the pages of the archive in the active log are overwritten. */
+	  ASSERT_ERROR_AND_SET (error_code);
 	  goto error;
 	}
       bg_arv_info->vdes =
@@ -1515,8 +1539,17 @@ error:
 
   if (vdes != NULL_VOLDES)
     {
-      fileio_dismount (NULL, vdes);
-      fileio_unformat (NULL, archive_name);
+      if (vdes == bg_arv_info->vdes)
+	{
+	  /* The background archive file is mounted again when copylogdb restarts. */
+	  bg_arv_info->vdes = NULL_VOLDES;
+	  fileio_dismount (NULL, vdes);
+	}
+      else
+	{
+	  fileio_dismount (NULL, vdes);
+	  fileio_unformat (NULL, archive_name);
+	}
     }
 
   return error_code;
