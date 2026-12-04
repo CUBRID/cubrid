@@ -129,7 +129,7 @@ namespace parallel_scan
       }
 
     /* after clone_xasl () made the clone and before the worker's scan evaluates a term, so every lookup of the clone
-     * reads the leader's list */
+     * reads the leader's hash */
     err_code = bind_lookup_lists (thread_ref);
     if (err_code != NO_ERROR)
       {
@@ -528,8 +528,8 @@ namespace parallel_scan
     if (m_xasl != nullptr)
       {
 	/* after the scan above ended and before the clear below: qexec_clear_xasl () would free the leader's tables
-	 * with the clone's hashes, and the clone, back in the XASL cache, would read the leader's lists next time */
-	unbind_lookup_lists ();
+	 * with the clone's hashes */
+	unbind_lookup_lists (thread_ref);
 	if (!m_uses_xasl_clone)
 	  {
 	    /* A worker XASL that is not a cached clone is freed right below, so its compiled expression
@@ -1530,20 +1530,20 @@ namespace parallel_scan
   }
 
   /*
-   * bind_lookup_lists () - lend the leader's lists and hashes to the clone's list subqueries of IN or NOT IN terms
+   * bind_lookup_lists () - lend the leader's hashes to the clone's list subqueries of IN or NOT IN terms
    *   return: error code
    *   thread_ref(in): the worker's thread entry
    *
    * Behavior:
-   *   - The leader executed each such subquery whose list can get a hash, and built the hash
-   *     (eval_hash_lookup_prepare ()).
-   *   - The clone reads both in place of executing the subquery and building a hash itself.
-   *   - unbind_lookup_lists () gives them back.
+   *   - The leader built the hash of each such subquery whose list can get one (eval_hash_lookup_prepare ()).
+   *   - The clone's term reads the leader's list, which initialize () lends to every uncorrelated table subquery
+   *     (inject_precomp_into_clone (), CBRD-28426), so the clone borrows the hash over that list in place of building
+   *     one itself.
+   *   - unbind_lookup_lists () gives the hashes back.
    *
    * Steps (each subquery):
    *   Step 1: leave a subquery of no IN or NOT IN term, or one the leader did not execute.
    *   Step 2: borrow the leader's table (hash_lookup_bind_clone ()).
-   *   Step 3: point the term at the leader's list and mark the subquery executed.
    */
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   int task<result_type, ST>::bind_lookup_lists (cubthread::entry &thread_ref)
@@ -1551,42 +1551,43 @@ namespace parallel_scan
     assert (m_xasl != nullptr);
     assert (m_orig_xasl != nullptr);
 
-    for (xasl_node *clone_node = m_xasl; clone_node != nullptr; clone_node = clone_node->scan_ptr)
+    /* the clone's and the leader's blocks, each linked to its enclosing block as inject_precomp_into_clone () walks
+     * them */
+    for (xasl_node *clone_block = m_xasl, *leader_block = m_orig_xasl; clone_block != nullptr && leader_block != nullptr;
+	 clone_block = clone_block->precomp_parent, leader_block = leader_block->precomp_parent)
       {
-	for (xasl_node *clone_subquery = clone_node->aptr_list; clone_subquery != nullptr;
-	     clone_subquery = clone_subquery->next)
+	for (xasl_node *clone_node = clone_block; clone_node != nullptr; clone_node = clone_node->scan_ptr)
 	  {
-	    /* Step 1: a subquery of an IN or NOT IN term that the leader executed */
-	    const ALSM_EVAL_TERM *term = hash_lookup_get_term (clone_subquery);
-	    if (term == nullptr)
+	    for (xasl_node *clone_subquery = clone_node->aptr_list; clone_subquery != nullptr;
+		 clone_subquery = clone_subquery->next)
 	      {
-		continue;
+		/* Step 1: a subquery of an IN or NOT IN term that the leader executed */
+		const ALSM_EVAL_TERM *term = hash_lookup_get_term (clone_subquery);
+		if (term == nullptr)
+		  {
+		    continue;
+		  }
+
+		/* the clone is unpacked from the stream the leader's tree was, so a node keeps its header.id */
+		xasl_node *leader_subquery = xasl_find_by_id (leader_block, clone_subquery->header.id);
+		if (leader_subquery == nullptr || leader_subquery->status != XASL_SUCCESS)
+		  {
+		    /* the leader did not execute it: the clone executes it as the term reads it */
+		    continue;
+		  }
+
+		/* Step 2: the leader's table, a copy of the leader's tuples: only a subquery whose term reads the leader's
+		 * list has a hash, the one term an uncorrelated subquery's regu is (pt_make_regu_subquery (),
+		 * stx_build_alsm_eval_term ()) */
+		assert (!XASL_IS_FLAGED (clone_subquery, XASL_ZERO_CORR_LEVEL)
+			|| clone_subquery->precomp_owner_regu == term->elemset);
+
+		int err_code = hash_lookup_bind_clone (&thread_ref, clone_subquery, leader_subquery);
+		if (err_code != NO_ERROR)
+		  {
+		    return err_code;
+		  }
 	      }
-
-	    /* the clone is unpacked from the stream the leader's tree was, so a node keeps its header.id */
-	    xasl_node *leader_subquery = xasl_find_by_id (m_orig_xasl, clone_subquery->header.id);
-	    if (leader_subquery == nullptr || leader_subquery->status != XASL_SUCCESS)
-	      {
-		/* the leader did not execute it: the clone executes it as the term reads it */
-		continue;
-	      }
-
-	    /* Step 2: the leader's table */
-	    QFILE_SORTED_LIST_ID *term_list = term->elemset->value.srlist_id;
-	    /* the term reads the subquery's own list (pt_make_regu_subquery ()), which unbind_lookup_lists () gives back */
-	    assert (term_list->list_id == clone_subquery->list_id);
-
-	    int err_code = hash_lookup_bind_clone (&thread_ref, clone_subquery, leader_subquery);
-	    if (err_code != NO_ERROR)
-	      {
-		return err_code;
-	      }
-
-	    /* Step 3: the leader's list */
-	    term_list->list_id = leader_subquery->list_id;
-
-	    /* mark executed so EXECUTE_REGU_VARIABLE_XASL's status guard skips re-execution */
-	    clone_subquery->status = XASL_SUCCESS;
 	  }
       }
 
@@ -1595,36 +1596,35 @@ namespace parallel_scan
   }
 
   /*
-   * unbind_lookup_lists () - give the leader's lists and hashes back before the clone goes back to the XASL cache
+   * unbind_lookup_lists () - give the leader's hashes back and free the clone's, before the clone is cleared
+   *   thread_ref(in): the worker's thread entry
    *
    * Reason:
-   *   A later execution of the clone fills the clone's own lists.
+   *   qexec_clear_xasl () frees a hash with the clone's table, and the table a clone borrowed is the leader's.
    */
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
-  void task<result_type, ST>::unbind_lookup_lists ()
+  void task<result_type, ST>::unbind_lookup_lists (cubthread::entry &thread_ref)
   {
     assert (m_xasl != nullptr);
 
-    for (xasl_node *clone_node = m_xasl; clone_node != nullptr; clone_node = clone_node->scan_ptr)
+    /* the clone's and the leader's blocks, each linked to its enclosing block as inject_precomp_into_clone () walks
+     * them */
+    for (xasl_node *clone_block = m_xasl, *leader_block = m_orig_xasl; clone_block != nullptr && leader_block != nullptr;
+	 clone_block = clone_block->precomp_parent, leader_block = leader_block->precomp_parent)
       {
-	for (xasl_node *clone_subquery = clone_node->aptr_list; clone_subquery != nullptr;
-	     clone_subquery = clone_subquery->next)
+	for (xasl_node *clone_node = clone_block; clone_node != nullptr; clone_node = clone_node->scan_ptr)
 	  {
-	    const ALSM_EVAL_TERM *term = hash_lookup_get_term (clone_subquery);
-	    if (term == nullptr)
+	    for (xasl_node *clone_subquery = clone_node->aptr_list; clone_subquery != nullptr;
+		 clone_subquery = clone_subquery->next)
 	      {
-		continue;
-	      }
+		if (hash_lookup_get_term (clone_subquery) == nullptr)
+		  {
+		    continue;
+		  }
 
-	    QFILE_SORTED_LIST_ID *term_list = term->elemset->value.srlist_id;
-	    if (term_list->list_id == clone_subquery->list_id)
-	      {
-		/* not bound */
-		continue;
+		hash_lookup_unbind_clone (&thread_ref, clone_subquery,
+					  xasl_find_by_id (leader_block, clone_subquery->header.id));
 	      }
-
-	    hash_lookup_unbind_clone (clone_subquery);
-	    term_list->list_id = clone_subquery->list_id;
 	  }
       }
   }

@@ -50,7 +50,8 @@ struct hash_lookup_stat
   UINT64 read_rows;		/* the lookups those tables answered, as a hash join counts its probe rows */
   UINT64 read_keys;		/* the list values of those lookups' hash keys, given to the comparison */
   UINT64 qualified_rows;	/* the lookups whose hash key found list values in the tables */
-  HASH_METHOD hash_method;	/* the tables', HASH_METH_NOT_USE for none built: the trace prints no line */
+  HASH_METHOD hash_method;	/* HASH_METH_IN_MEM for a table built, HASH_METH_NOT_USE for none: the trace prints no
+				 * line */
   UINT32 num_parallel_threads;	/* PX scan: the workers whose lookups hash_lookup_merge_stats () merged */
 };
 
@@ -61,8 +62,8 @@ struct hash_lookup_info
   struct hash_lookup *lookup;	/* the subquery's hash, made by the first lookup of an execution
 				 * (query_hash_lookup.cpp) */
   ALSM_EVAL_TERM *term;		/* the ALL/SOME term that reads the subquery's list, set as the term is unpacked: a PX
-				 * scan executes a subquery whose list can get a hash, and builds the hash, before its
-				 * workers start (eval_hash_lookup_prepare ()) */
+				 * scan builds the hash of a subquery whose list can get one before its workers start
+				 * (eval_hash_lookup_prepare ()) */
 
   /* where the trace prints the hashes, told apart as the terms are unpacked (stx_register_hash_lookup ()) */
   struct
@@ -94,7 +95,7 @@ extern void hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup);
  * the leader's table, lent and given back */
 STATIC_INLINE ALSM_EVAL_TERM *hash_lookup_get_term (const xasl_node *subquery) __attribute__ ((ALWAYS_INLINE));
 extern int hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader);
-extern void hash_lookup_unbind_clone (xasl_node *clone);
+extern void hash_lookup_unbind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader);
 
 /* the hash's lifetime: a lookup creates it (hash_lookup_get ()), the clear of the subquery's XASL frees it */
 extern void hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery);

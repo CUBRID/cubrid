@@ -44,12 +44,11 @@
 #include "language_support.h"
 #include "list_file.h"
 #include "memory_alloc.h"
-#include "memory_hash.h"
 #include "numeric_opfunc.h"
 #include "object_primitive.h"
 #include "qfile_tuple_layout.h"
+#include "query_hash_join.h"
 #include "query_hash_scan.h"
-#include "query_manager.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
 #include "xasl.h"
@@ -62,9 +61,8 @@
 typedef struct hash_lookup_table HASH_LOOKUP_TABLE;
 struct hash_lookup_table
 {
-  MHT_HLS_TABLE *hash_table;	/* NULL: the lookups read the list (a comparison or a value the table cannot take, or a
-				 * list too large for memory) */
-  HASH_METHOD method;		/* HASH_METH_IN_MEM (the tuples) or HASH_METH_HYBRID (their positions) */
+  struct hjoin_ht *hash_table;	/* copies of the list's tuples (hjoin_lookup_create ()); NULL: the lookups read the list
+				 * (a comparison or a value the table cannot take, or a list too large for memory) */
   bool has_null_key;		/* the list holds a NULL, a key the hash table leaves out */
 };
 
@@ -77,12 +75,10 @@ struct hash_lookup
 {
   HASH_LOOKUP_TABLE *table;	/* NULL: none yet */
 
-  QFILE_LIST_SCAN_ID list_scan;	/* a scan of the list: a HYBRID table's tuples are read by their positions through it */
-  bool scan_open;		/* list_scan is open */
-
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list;	/* the list's, which the table's tuples have (hash_lookup_get ()) */
   unsigned int hash_key;	/* the item's hash key (hash_lookup_start ()) */
-  MHT_HLS_ENTRY *entry;		/* the entry of the tuple the last hash_lookup_next () found */
-  QFILE_TUPLE_RECORD tuple_record;	/* that tuple */
+  HJOIN_HT_ITER iter;		/* the table's tuples of that hash key */
+  QFILE_TUPLE_RECORD tuple_record;	/* the tuple the last hash_lookup_next () found */
   DB_VALUE value;		/* that tuple's list value */
 };
 
@@ -96,7 +92,7 @@ static HASH_LOOKUP *hash_lookup_create ();
 static int hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
 				     const DOMAIN_COMPARE *compare);
 static int hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_ID *list_id,
-			      const DOMAIN_COMPARE *compare, HASH_METHOD method);
+			      const DOMAIN_COMPARE *compare, UINT64 mem_limit);
 static void hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table);
 
 /*
@@ -332,9 +328,9 @@ hash_lookup_value_hash (const DB_VALUE *value, unsigned int *hash_key)
  *   return: the hash lookup, or NULL with an error set
  *
  * Reason:
- *   The hash lookup, its table and its scan of the list are not in the thread's private heap: a parallel aptr worker
- *   may build them for a subquery whose XASL another thread clears, and a block of a thread's private heap is freed
- *   only by that thread. The table's hash table is allocated by malloc too (mht_create_hls ()).
+ *   The hash lookup and its table are not in the thread's private heap: a parallel aptr worker may build them for a
+ *   subquery whose XASL another thread clears, and a block of a thread's private heap is freed only by that thread.
+ *   The table's hash table is allocated by malloc too (hjoin_lookup_create ()).
  */
 static HASH_LOOKUP *
 hash_lookup_create ()
@@ -348,7 +344,7 @@ hash_lookup_create ()
       return NULL;
     }
 
-  /* no table, no list scan open, and a NULL value */
+  /* no table, and a NULL value */
   memset (lookup, 0, sizeof (HASH_LOOKUP));
 
   return lookup;
@@ -364,8 +360,8 @@ hash_lookup_create ()
  *   compare(in): the comparison of the lookup that makes the table
  *
  * Behavior:
- *   - The table gets a hash table only for a list that fits in memory (HASH_METH_IN_MEM, HASH_METH_HYBRID) and a
- *     comparison hash_lookup_comparable () takes. Without one the lookups read the list.
+ *   - The table gets a hash table only for a list whose pages fit in memory and a comparison hash_lookup_comparable ()
+ *     takes. Without one the lookups read the list.
  *   - A build that fails reads the list too, as a hash join falls back to a simpler method. Only an interrupt is an
  *     error.
  *
@@ -376,7 +372,8 @@ hash_lookup_create ()
  *   Step 4: record the table's method for a traced query.
  *
  * Reason:
- *   - A hash file costs more to build than reading the list for a few lookups.
+ *   - A table spilled to a file, as a hash join spills its build, answers a lookup only after reading the file back:
+ *     that costs more than reading the list for a few lookups.
  *   - A term's comparison stays for the execution, so the later lookups of a table without a hash table keep reading
  *     the list without building again.
  */
@@ -384,8 +381,7 @@ static int
 hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_LIST_ID *list_id,
 			  const DOMAIN_COMPARE *compare)
 {
-  const HASH_METHOD method =
-	  qdata_hash_scan_method (list_id, (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE));
+  const UINT64 mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
   HASH_LOOKUP_TABLE *table;
   int error = NO_ERROR;
 
@@ -408,14 +404,15 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
   memset (table, 0, sizeof (HASH_LOOKUP_TABLE));
 
   /* Step 2: the hash table */
-  if ((method == HASH_METH_IN_MEM || method == HASH_METH_HYBRID) && hash_lookup_comparable (compare))
+  if (list_id->tuple_cnt > 0 && (UINT64) list_id->page_cnt * DB_PAGESIZE <= mem_limit
+      && hash_lookup_comparable (compare))
     {
       if (on_trace)
 	{
 	  hash_lookup_trace_start (&start_tick);
 	}
 
-      error = hash_lookup_build (thread_p, table, list_id, compare, method);
+      error = hash_lookup_build (thread_p, table, list_id, compare, mem_limit);
 
       if (on_trace)
 	{
@@ -440,7 +437,7 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
   /* Step 4: the trace */
   if (table->hash_table != NULL && on_trace)
     {
-      info->stats.hash_method = method;
+      info->stats.hash_method = HASH_METH_IN_MEM;
     }
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
@@ -454,12 +451,12 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
  *   table(in/out): the table, with no hash table yet
  *   list_id(in): the subquery's list
  *   compare(in): the comparison of the lookup that makes the table
- *   method(in): HASH_METH_IN_MEM or HASH_METH_HYBRID (qdata_hash_scan_method ())
+ *   mem_limit(in): the memory the hash table may take
  *
  * Behavior:
- *   - IN_MEM keeps a copy of each tuple, HYBRID its position.
+ *   - The hash table keeps a copy of each tuple (hjoin_lookup_insert ()).
  *   - The list's NULLs are not in the hash table; has_null_key records them.
- *   - The table keeps no hash table when a value has no hash or the build fails.
+ *   - The table keeps no hash table when a value has no hash, the hash table outgrows mem_limit or the build fails.
  *
  * Steps:
  *   Step 1: open a scan of the list and create the hash table.
@@ -468,21 +465,19 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
  */
 static int
 hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_ID *list_id,
-		   const DOMAIN_COMPARE *compare, HASH_METHOD method)
+		   const DOMAIN_COMPARE *compare, UINT64 mem_limit)
 {
   QFILE_LIST_SCAN_ID list_scan;
   QFILE_TUPLE_RECORD tuple_record = QFILE_TUPLE_RECORD_INITIALIZER;
-  MHT_HLS_ENTRY *entry;
   SCAN_CODE qp_scan;
   DB_VALUE value;
   unsigned int hash_key;
-  bool is_null, hashed = true;
+  bool is_null, hashed = true, fits = true;
   int error;
 
   assert (table != NULL && table->hash_table == NULL);
   assert (list_id != NULL);
   assert (compare != NULL);
-  assert (method == HASH_METH_IN_MEM || method == HASH_METH_HYBRID);
 
   /* Step 1: the scan and the hash table */
   error = qfile_open_list_scan (list_id, &list_scan);
@@ -491,7 +486,7 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
       return error;
     }
 
-  table->hash_table = mht_create_hls ("Hash Lookup", (int) list_id->tuple_cnt, NULL, NULL);
+  table->hash_table = hjoin_lookup_create (list_id->tuple_cnt);
   if (table->hash_table == NULL)
     {
       qfile_close_scan (thread_p, &list_scan);
@@ -499,9 +494,7 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
       return er_errid ();
     }
 
-  table->method = method;
-
-  /* Step 2: each value: a NULL is recorded, a value with no hash key stops the build */
+  /* Step 2: each value: a NULL is recorded, a value with no hash key or a table out of memory stops the build */
   while ((qp_scan = qfile_scan_list_next (thread_p, &list_scan, &tuple_record, PEEK)) == S_SUCCESS)
     {
       error = qfile_slot_read_column_value (&tuple_record, 0, list_id->type_list.domp[0], &value, false, &is_null);
@@ -523,37 +516,31 @@ hash_lookup_build (THREAD_ENTRY *thread_p, HASH_LOOKUP_TABLE *table, QFILE_LIST_
 	  break;
 	}
 
-      entry = (method == HASH_METH_IN_MEM
-	       ? qdata_alloc_hscan_value (thread_p, table->hash_table->heap_id, tuple_record.tpl)
-	       : qdata_alloc_hscan_value_OID (thread_p, table->hash_table->heap_id, &list_scan));
-      if (entry == NULL)
+      error = hjoin_lookup_insert (table->hash_table, hash_key, tuple_record.tpl);
+      if (error != NO_ERROR)
 	{
-	  ASSERT_ERROR ();
-	  error = er_errid ();
 	  break;
 	}
 
-      if (mht_put_hls (table->hash_table, &hash_key, entry) == NULL)
+      fits = (hjoin_lookup_resident_bytes (table->hash_table) <= mem_limit);
+      if (!fits)
 	{
-	  ASSERT_ERROR ();
-	  error = er_errid ();
 	  break;
 	}
     }
 
-  if (error == NO_ERROR && hashed && qp_scan != S_END)
+  if (error == NO_ERROR && hashed && fits && qp_scan != S_END)
     {
       ASSERT_ERROR ();
       error = er_errid ();
     }
 
-  /* Step 3: close the scan; a HYBRID table keeps the tuples' positions, which the lookups read through scans of their
-   * own */
+  /* Step 3: close the scan; the table holds copies of the tuples */
   qfile_close_scan (thread_p, &list_scan);
 
-  if (error != NO_ERROR || !hashed)
+  if (error != NO_ERROR || !hashed || !fits)
     {
-      mht_destroy_hls (table->hash_table);
+      hjoin_lookup_destroy (table->hash_table);
       table->hash_table = NULL;
     }
 
@@ -571,7 +558,7 @@ hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
 
   if (table->hash_table != NULL)
     {
-      mht_destroy_hls (table->hash_table);
+      hjoin_lookup_destroy (table->hash_table);
     }
   free_and_init (table);
 }
@@ -586,13 +573,12 @@ hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
  *   lookup(out): the hash lookup with its hash table, or NULL: the caller reads the list
  *
  * Behavior:
- *   - The first lookup of an execution makes the table (hash_lookup_create_table ()).
- *   - The hash opens a scan of the list of its own, through which it reads a HYBRID table's tuples by their positions.
+ *   The first lookup of an execution makes the table (hash_lookup_create_table ()).
  *
  * Steps:
  *   Step 1: the subquery's hash lookup, created by its first lookup.
  *   Step 2: the table, made by the first lookup of an execution; without a hash table the caller reads the list.
- *   Step 3: the scan of the list, opened once per hash lookup.
+ *   Step 3: the list's type list, which the table's tuples are read by.
  */
 int
 hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *list_id,
@@ -600,7 +586,6 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
 {
   HASH_LOOKUP_INFO *info;
   HASH_LOOKUP *subquery_lookup;
-  HL_HEAPID save_heap_id;
   int error;
 
   if (subquery == NULL || list_id == NULL || compare == NULL || lookup == NULL)
@@ -646,26 +631,9 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
       return NO_ERROR;
     }
 
-  /* Step 3: the scan, once per hash lookup and in the global heap, not the thread's private heap, as its hash lookup
-   * is (hash_lookup_create ()): it stays open for the execution's lookups, and hash_lookup_destroy () closes it */
-  if (!subquery_lookup->scan_open)
-    {
-      save_heap_id = db_change_private_heap (thread_p, 0);
-      error = qfile_open_list_scan (list_id, &subquery_lookup->list_scan);
-      (void) db_change_private_heap (thread_p, save_heap_id);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-      subquery_lookup->scan_open = true;
-      subquery_lookup->list_scan.is_read_only = true;
-
-      qfile_slot_set_layout (&subquery_lookup->tuple_record, &subquery_lookup->list_scan.list_id.type_list);
-    }
-
-  /* the list the table was built over: the subquery has not filled it again */
-  assert (subquery_lookup->list_scan.list_id.tuple_cnt == list_id->tuple_cnt
-	  && VPID_EQ (&subquery_lookup->list_scan.list_id.first_vpid, &list_id->first_vpid));
+  /* Step 3: the type list; a PX scan worker's list is a copy of the leader's (inject_precomp_into_clone ()), whose
+   * type list is the leader's too */
+  subquery_lookup->type_list = &list_id->type_list;
 
   *lookup = subquery_lookup;
 
@@ -699,7 +667,7 @@ hash_lookup_start (HASH_LOOKUP *lookup, const DOMAIN_COMPARE *compare, const DB_
     }
 
   *has_null_key = lookup->table->has_null_key;
-  qfile_slot_reset (&lookup->tuple_record);
+  hjoin_lookup_start (lookup->table->hash_table, lookup->hash_key, &lookup->iter);
   return true;
 }
 
@@ -709,18 +677,11 @@ hash_lookup_start (HASH_LOOKUP *lookup, const DOMAIN_COMPARE *compare, const DB_
  *   thread_p(in): thread entry
  *   lookup(in/out): the hash lookup
  *   value(out): the list value, read in place; it holds until the next call
- *
- * Steps:
- *   Step 1: the next entry of the item's hash key.
- *   Step 2: the entry's tuple: an IN_MEM table holds it, a HYBRID table its position in the list.
- *   Step 3: the tuple's list value.
  */
 SCAN_CODE
 hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value)
 {
-  const HASH_LOOKUP_TABLE *table;
-  QFILE_TUPLE_POSITION tuple_position;
-  MHT_HLS_ENTRY *entry;
+  QFILE_TUPLE tpl;
   bool is_null;
 
   if (lookup == NULL || lookup->table == NULL || lookup->table->hash_table == NULL || value == NULL)
@@ -729,44 +690,18 @@ hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value)
       return S_ERROR;
     }
 
-  table = lookup->table;
-
-  /* Step 1: the next entry; a reset tuple record starts at the item's first */
-  if (lookup->tuple_record.tpl == NULL)
-    {
-      entry = mht_get_hls (table->hash_table, &lookup->hash_key, &lookup->entry);
-    }
-  else
-    {
-      entry = mht_get_next_hls (table->hash_table, &lookup->hash_key, &lookup->entry);
-    }
-  if (entry == NULL)
+  /* the next tuple of the item's hash key, owned by the table */
+  tpl = hjoin_lookup_next (&lookup->iter, lookup->hash_key);
+  if (tpl == NULL)
     {
       return S_END;
     }
+  qfile_slot_set_tuple_ptr_and_layout (&lookup->tuple_record, tpl, 0, lookup->type_list);
 
-  /* Step 2: the tuple */
-  if (table->method == HASH_METH_IN_MEM)
-    {
-      /* the payload is a tuple of the list, owned by the table */
-      qfile_slot_set_tuple_ptr_and_layout (&lookup->tuple_record, (QFILE_TUPLE) MHT_HLS_ENTRY_PAYLOAD (entry), 0,
-					   &lookup->list_scan.list_id.type_list);
-    }
-  else
-    {
-      MAKE_TUPLE_POSTION (tuple_position, (QFILE_TUPLE_SIMPLE_POS *) MHT_HLS_ENTRY_PAYLOAD (entry), &lookup->list_scan);
-      if (qfile_jump_scan_tuple_position (thread_p, &lookup->list_scan, &tuple_position, &lookup->tuple_record, PEEK)
-	  != S_SUCCESS)
-	{
-	  ASSERT_ERROR ();
-	  return S_ERROR;
-	}
-    }
-
-  /* Step 3: the list value */
+  /* the tuple's list value */
   pr_clear_value (&lookup->value);
-  if (qfile_slot_read_column_value (&lookup->tuple_record, 0, lookup->list_scan.list_id.type_list.domp[0],
-				    &lookup->value, false, &is_null) != NO_ERROR)
+  if (qfile_slot_read_column_value (&lookup->tuple_record, 0, lookup->type_list->domp[0], &lookup->value, false,
+				    &is_null) != NO_ERROR)
     {
       /* a failed read may have freed what it left in the value */
       db_make_null (&lookup->value);
@@ -786,8 +721,7 @@ hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value)
  *   lookup(in/out): the hash lookup
  *
  * Reason:
- *   A tuple read by its position keeps its list page fixed, so the page is unfixed between rows, as a hash list scan
- *   does when a probe ends.
+ *   A compressed string is decompressed into the value's own buffer, which the item's last value holds.
  */
 void
 hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
@@ -798,20 +732,6 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
       return;
     }
 
-  if (lookup->list_scan.position == S_ON && lookup->list_scan.curr_pgptr != NULL)
-    {
-      qmgr_free_old_page_and_init (thread_p, lookup->list_scan.curr_pgptr, lookup->list_scan.list_id.tfile_vfid);
-      lookup->list_scan.position = S_AFTER;
-    }
-
-  /* read in the looking-up thread's own heap, not the hash's: freed here, before another thread frees the hash */
-  if (lookup->list_scan.tplrec.tpl != NULL)
-    {
-      /* a tuple larger than a page, assembled there */
-      db_private_free_and_init (thread_p, lookup->list_scan.tplrec.tpl);
-      lookup->list_scan.tplrec.size = 0;
-    }
-
   pr_clear_value (&lookup->value);
 }
 
@@ -820,7 +740,7 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup)
  *   return: error code
  *   thread_p(in): thread entry
  *   clone(in/out): the clone, whose term reads the leader's list
- *   leader(in): the leader's node, which executed the list (eval_hash_lookup_prepare ())
+ *   leader(in): the leader's node, which built the hash (eval_hash_lookup_prepare ())
  *
  * Behavior:
  *   - The clone gives the table back with hash_lookup_unbind_clone ().
@@ -870,22 +790,29 @@ hash_lookup_bind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_nod
 }
 
 /*
- * hash_lookup_unbind_clone () - drop the leader's table a clone borrowed, before the clone is cleared
- *   clone(in/out): the clone
- *
- * Behavior:
- *   The clone's clear then frees the clone's hash alone.
+ * hash_lookup_unbind_clone () - drop the leader's table a clone borrowed and free the clone's hash lookup
+ *   thread_p(in): thread entry
+ *   clone(in/out): the clone, which has no hash lookup after
+ *   leader(in): the leader's node the clone was bound from (hash_lookup_bind_clone ()), or NULL
  *
  * Reason:
- *   A bound clone has no hash or the leader's table: a leader with no hash lends none (hash_lookup_bind_clone ()).
+ *   - A clone the leader lent no table may have built its own.
+ *   - The clone's clear does not reach a subquery of an enclosing block (precomp_parent), whose hash lookup would
+ *     stay on the cached clone for its next execution.
  */
 void
-hash_lookup_unbind_clone (xasl_node *clone)
+hash_lookup_unbind_clone (THREAD_ENTRY *thread_p, xasl_node *clone, const xasl_node *leader)
 {
-  if (clone != NULL && clone->hash_lookup_info != NULL && clone->hash_lookup_info->lookup != NULL)
+  HASH_LOOKUP *clone_lookup, *leader_lookup;
+
+  clone_lookup = (clone != NULL && clone->hash_lookup_info != NULL) ? clone->hash_lookup_info->lookup : NULL;
+  leader_lookup = (leader != NULL && leader->hash_lookup_info != NULL) ? leader->hash_lookup_info->lookup : NULL;
+  if (clone_lookup != NULL && leader_lookup != NULL && clone_lookup->table == leader_lookup->table)
     {
-      clone->hash_lookup_info->lookup->table = NULL;
+      clone_lookup->table = NULL;
     }
+
+  hash_lookup_destroy (thread_p, clone);
 }
 
 /*
@@ -901,7 +828,6 @@ void
 hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery)
 {
   HASH_LOOKUP *lookup;
-  HL_HEAPID save_heap_id;
 
   if (subquery == NULL || subquery->hash_lookup_info == NULL || subquery->hash_lookup_info->lookup == NULL)
     {
@@ -909,14 +835,6 @@ hash_lookup_destroy (THREAD_ENTRY *thread_p, xasl_node *subquery)
     }
 
   lookup = subquery->hash_lookup_info->lookup;
-
-  if (lookup->scan_open)
-    {
-      /* the global heap the scan was opened in (hash_lookup_get ()) */
-      save_heap_id = db_change_private_heap (thread_p, 0);
-      qfile_close_scan (thread_p, &lookup->list_scan);
-      (void) db_change_private_heap (thread_p, save_heap_id);
-    }
 
   if (lookup->table != NULL)
     {

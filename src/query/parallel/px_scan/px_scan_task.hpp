@@ -166,9 +166,9 @@ namespace parallel_scan
       /* INDEX-only, bitmap heap scan: read the heap pages the index step recorded. No-op otherwise. */
       void bitmap_heap_step (cubthread::entry &thread_ref, bool &stop);
 
-      /* the clone's list subqueries of IN or NOT IN terms: the leader's lists and hashes, lent and given back */
+      /* the clone's list subqueries of IN or NOT IN terms: the leader's hashes, lent and given back */
       int bind_lookup_lists (cubthread::entry &thread_ref);
-      void unbind_lookup_lists ();
+      void unbind_lookup_lists (cubthread::entry &thread_ref);
   };
 }
 

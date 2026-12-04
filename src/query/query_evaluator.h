@@ -160,8 +160,8 @@ extern DB_VALUE_COMPARE_RESULT eval_compare_values_resolved (THREAD_ENTRY * thre
 							     const DB_VALUE * value2, int total_order,
 							     bool * can_compare);
 
-/* An uncorrelated list subquery's IN or NOT IN term: the subquery executed and its hash built (query_hash_lookup.cpp)
- * before a PX scan starts its workers. */
-extern int eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, xasl_node * subquery, val_descr * vd);
+/* An uncorrelated list subquery's IN or NOT IN term: its hash built (query_hash_lookup.cpp) over the list the subquery
+ * made, before a PX scan starts its workers. */
+extern int eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, xasl_node * subquery);
 
 #endif /* _QUERY_EVALUATOR_H_ */

@@ -1922,16 +1922,20 @@ namespace parallel_scan
 
     if (unlikely (!m_task_started))
       {
-	/* an uncorrelated list subquery of an IN or NOT IN term whose list can get a hash: execute it and build its hash
-	 * here, before start_tasks (), so the workers find both on the leader's node (bind_lookup_lists ()) in place of
-	 * executing the subquery and building a hash each */
-	for (XASL_NODE *node = m_xasl; node != nullptr; node = node->scan_ptr)
+	/* an uncorrelated list subquery of an IN or NOT IN term whose list can get a hash: build its hash here, before
+	 * start_tasks (), so the workers find it on the leader's node (bind_lookup_lists ()) in place of building a hash
+	 * each. The blocks are those whose lists the workers borrow (inject_precomp_into_clone ()): a hash join input's
+	 * term reads a subquery of the enclosing block */
+	for (XASL_NODE *block = m_xasl; block != nullptr; block = block->precomp_parent)
 	  {
-	    for (XASL_NODE *subquery = node->aptr_list; subquery != nullptr; subquery = subquery->next)
+	    for (XASL_NODE *node = block; node != nullptr; node = node->scan_ptr)
 	      {
-		if (eval_hash_lookup_prepare (m_thread_p, subquery, m_orig_vd) != NO_ERROR)
+		for (XASL_NODE *subquery = node->aptr_list; subquery != nullptr; subquery = subquery->next)
 		  {
-		    return S_ERROR;
+		    if (eval_hash_lookup_prepare (m_thread_p, subquery) != NO_ERROR)
+		      {
+			return S_ERROR;
+		      }
 		  }
 	      }
 	  }

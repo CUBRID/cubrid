@@ -1101,7 +1101,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
 	}
     }
 
-  /* Step 4: on every way out of the loop: the page of the last tuple is unfixed between rows */
+  /* Step 4: on every way out of the loop: the last value's decompressed string is freed */
   hash_lookup_end (thread_p, lookup);
 
   /* Step 5: the trace; the lookup's hash key found list values when it gave any */
@@ -1162,33 +1162,29 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
 }
 
 /*
- * eval_hash_lookup_prepare () - execute the uncorrelated list subquery of an IN or NOT IN term and build its hash
+ * eval_hash_lookup_prepare () - build the hash of an IN or NOT IN term's uncorrelated list subquery
  *   return: error code
  *   thread_p(in): thread entry
- *   subquery(in): an aptr subquery; only one a hash lookup term reads (hash_lookup_get_term ()) is executed
- *   vd(in): the value descriptor of the main block that evaluates the term
+ *   subquery(in): an aptr subquery; only one a hash lookup term reads (hash_lookup_get_term ()) gets a hash
  *
  * Behavior:
  *   - A PX scan calls it before its workers start.
- *   - Only a subquery whose list can get a hash is executed: the others execute at the term's first evaluation, as in
- *     a serial scan.
+ *   - The subquery has executed already: its block runs every uncorrelated table subquery before its scans open
+ *     (qexec_execute_mainblock_internal (), CBRD-28426), XASL_NO_HASH_LOOKUP or not.
  *   - The hash hash_lookup_get () gives is left unused: the hash is the subquery's, and the lookups get it themselves.
  *
  * Steps:
  *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, a subquery
  *           eval_is_hash_lookup_subquery () refuses, or a comparison hash_lookup_comparable () refuses.
- *   Step 2: execute the subquery.
- *   Step 3: leave an empty list, or one eval_is_hash_lookup_candidate () refuses by its column count.
- *   Step 4: build the hash (hash_lookup_get ()).
+ *   Step 2: leave a subquery that has not executed, an empty list, or one eval_is_hash_lookup_candidate () refuses by
+ *           its column count.
+ *   Step 3: build the hash (hash_lookup_get ()).
  *
  * Reason:
- *   - The workers then share the list and the hash (hash_lookup_bind_clone ()) in place of executing the subquery and
- *     building a hash each.
- *   - A subquery executed before any row reaches its term can raise an error a serial scan would not, so the checks
- *     that need no list come first. The list's size and column count are known only after it executes.
+ *   The workers then share the hash (hash_lookup_bind_clone ()) in place of building one each.
  */
 int
-eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_descr * vd)
+eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
 {
   const ALSM_EVAL_TERM *et_alsm;
   QFILE_LIST_ID *list_id;
@@ -1224,22 +1220,19 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery, val_des
       return NO_ERROR;
     }
 
-  /* Step 2: execute the subquery */
-  EXECUTE_REGU_VARIABLE_XASL (thread_p, et_alsm->elemset, vd);
+  /* Step 2: the list the subquery made */
   if (CHECK_REGU_VARIABLE_XASL_STATUS (et_alsm->elemset) != XASL_SUCCESS)
     {
-      ASSERT_ERROR ();
-      return er_errid ();
+      return NO_ERROR;
     }
 
-  /* Step 3: a list that gets a hash */
   list_id = et_alsm->elemset->value.srlist_id->list_id;
   if (list_id->tuple_cnt == 0 || list_id->type_list.type_cnt != 1)
     {
       return NO_ERROR;
     }
 
-  /* Step 4: build the hash */
+  /* Step 3: build the hash */
   return hash_lookup_get (thread_p, subquery, list_id, elements.all, &lookup);
 }
 

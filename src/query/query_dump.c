@@ -5036,10 +5036,9 @@ qdump_print_hash_lookup_text (FILE * fp, const xasl_node * subqueries, int inden
 	}
 
       fprintf (fp, "%*c", indent, ' ');
-      fprintf (fp, "HASH_LOOKUP (%s, build time: %d, time: %s, readrows: %llu, readkeys: %llu, rows: %llu)\n",
-	       (stats->hash_method == HASH_METH_HYBRID) ? "hash temp(h)" : "hash temp(m)", TO_MSEC (stats->build_time),
-	       time_str, (unsigned long long) stats->read_rows, (unsigned long long) stats->read_keys,
-	       (unsigned long long) stats->qualified_rows);
+      fprintf (fp, "HASH_LOOKUP (hash temp(m), build time: %d, time: %s, readrows: %llu, readkeys: %llu, rows: %llu)\n",
+	       TO_MSEC (stats->build_time), time_str, (unsigned long long) stats->read_rows,
+	       (unsigned long long) stats->read_keys, (unsigned long long) stats->qualified_rows);
     }
 }
 
@@ -5067,9 +5066,7 @@ qdump_print_hash_lookup_json (const xasl_node * subqueries, trace_json_t ** hash
 	}
 
       hash_lookup = trace_json_object ();
-      trace_json_object_set_new (hash_lookup, "access",
-				 trace_json_string ((stats->hash_method == HASH_METH_HYBRID) ? "hash temp(h)" :
-						    "hash temp(m)"));
+      trace_json_object_set_new (hash_lookup, "access", trace_json_string ("hash temp(m)"));
       trace_json_object_set_new (hash_lookup, "build time", trace_json_integer (TO_MSEC (stats->build_time)));
       if (stats->num_parallel_threads > 0)
 	{
