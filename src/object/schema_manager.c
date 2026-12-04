@@ -16901,9 +16901,10 @@ sm_update_class_timestamp (MOP classop)
 {
   SM_CLASS *class_ = NULL;
   DB_VALUE current_datetime;
+  const DB_DATETIME *now;
   int error;
 
-  error = au_fetch_class_force (classop, &class_, AU_FETCH_UPDATE);
+  error = au_fetch_class_force (classop, &class_, AU_FETCH_WRITE);
   if (error != NO_ERROR)
     {
       return error;
@@ -16914,7 +16915,16 @@ sm_update_class_timestamp (MOP classop)
     {
       return error;
     }
-  class_->updated_time = *db_get_datetime (&current_datetime);
+  now = db_get_datetime (&current_datetime);
+
+  /* stamped and flushed earlier in this statement */
+  if (class_->updated_time.date == now->date && class_->updated_time.time == now->time)
+    {
+      return NO_ERROR;
+    }
+
+  ws_dirty (classop);
+  class_->updated_time = *now;
 
   /* flush now: _db_class is written only when the class is flushed, and a
    * later SELECT on the catalog in the same transaction does not flush it */

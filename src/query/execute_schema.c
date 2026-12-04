@@ -11285,6 +11285,14 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	  assert (att_id >= 0);
 	  assert (!OID_ISNULL (&class_oid));
 
+	  /* before the rows: a _db_class write after them stays in the last log block, and vacuum keeps the log
+	   * archives of the whole update until another log block starts */
+	  error = sm_update_class_timestamp (class_mop);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
 	  if (has_partitions)
 	    {
 	      assert (user_count > 0);
