@@ -1930,7 +1930,8 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
  *   projected_size(in): the size of a row of the derived table
  *
  * Note: costed as qo_sort_cost () writes a list file, qo_nljoin_cost () scans it for each outer row and
- *   qo_hjoin_cost () builds on it, without the partitions of a hash join larger than memory.
+ *   qo_hjoin_cost () builds on it, without the partitions of a hash join larger than memory.  Keep it in sync with
+ *   them.
  */
 static double
 qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_cardinality, int projected_size)
