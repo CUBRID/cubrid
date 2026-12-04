@@ -48,6 +48,7 @@
 #include "utility.h"
 #include "authenticate.h"
 #include "transaction_cl.h"
+#include "execute_schema.h"
 
 #include "dbtype.h"
 #include "thread_manager.hpp"
@@ -70,9 +71,16 @@ static void disk_init (void);
 static void disk_final (void);
 static int update_indexes (THREAD_ENTRY * thread_p, OID * class_oid, OID * obj_oid, RECDES * rec);
 static void compact_usage (const char *argv0);
+static MOP *get_referring_class_mops (int *num_mops);
+static int can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const referring_mops,
+					const int num_referring_mops, const bool check_instance_attributes,
+					bool * const any_class_can_be_referenced, bool * const can_reclaim);
 
 extern int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
 extern int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
+extern int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
+					      bool * const any_class_can_be_referenced, MOP * const all_mops,
+					      const int num_mops, const bool check_instance_attributes);
 
 /*
  * compact_usage() - print an usage of the backup-utility
@@ -182,6 +190,11 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
   MOP *class_mops = NULL;
   int num_class_mops = 0;
   bool skip_phase3 = false;
+  bool check_instance_attributes = false;
+  bool any_class_can_be_referenced = false;
+  bool can_reclaim = false;
+  MOP *referring_mops = NULL;
+  int num_referring_mops = 0;
 
   /*
    * Build class name table
@@ -263,11 +276,10 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 			     total_objects - failed_objects, total_objects);
       status = 1;
       /*
-       * TODO Processing should not continue in this case as we cannot be sure
-       * that all references to deleted objects have been set to NULL. Most of
-       * the code in the offline compactdb should be modified to check for
-       * error conditions.
+       * We cannot be sure that all references to deleted objects have been set to NULL, so the addresses of deleted
+       * objects must not be reclaimed.
        */
+      goto phase3;
     }
   else
     {
@@ -283,6 +295,20 @@ phase2:
     {
       printf ("\n");
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_PASS2));
+    }
+
+  /*
+   * A deleted object address can be reclaimed only if every reference to the object has been set to NULL. Pass 1
+   * never processes the values stored in the class objects (shared and class attributes). It does not process the
+   * instances either if some classes are given or if it is skipped. Do not reclaim the addresses of a class whose
+   * instances can be referenced from such values.
+   */
+  check_instance_attributes = (skip_phase3 || prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1);
+  referring_mops = get_referring_class_mops (&num_referring_mops);
+  if (referring_mops == NULL)
+    {
+      status = 1;
+      goto phase3;
     }
 
   for (i = 0; i < num_class_mops; i++)
@@ -303,11 +329,30 @@ phase2:
 	{
 	  continue;
 	}
+
+      if (can_reclaim_class_addresses (class_mops[i], (SM_CLASS *) object, referring_mops, num_referring_mops,
+				       check_instance_attributes, &any_class_can_be_referenced,
+				       &can_reclaim) != NO_ERROR)
+	{
+	  /* the addresses are not reclaimed */
+	  status = 1;
+	  er_clear ();
+	  continue;
+	}
+      if (!can_reclaim)
+	{
+	  continue;
+	}
       (void) heap_reclaim_addresses (hfid);
 
     }
 
 phase3:
+  if (referring_mops != NULL)
+    {
+      free_and_init (referring_mops);
+    }
+
   if (skip_phase3)
     {
       goto clean;
@@ -354,6 +399,126 @@ clean:
   return status;
 }
 
+
+/*
+ * get_referring_class_mops - get the classes whose attributes can refer to the instances to reclaim
+ *    return: the array of the class mops (free it with free_and_init), or NULL on error
+ *    num_mops(out): the number of the class mops
+ *
+ * Note: the root class and the deleted classes are excluded, as they have no attributes to check.
+ */
+static MOP *
+get_referring_class_mops (int *num_mops)
+{
+  LIST_MOPS *class_table;
+  MOP *mops;
+  int i;
+
+  *num_mops = 0;
+
+  class_table = locator_get_all_mops (sm_Root_class_mop, DB_FETCH_QUERY_READ, NULL);
+  if (class_table == NULL)
+    {
+      return NULL;
+    }
+
+  mops = (MOP *) malloc (sizeof (MOP) * (class_table->num + 1));
+  if (mops == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (MOP) * (class_table->num + 1));
+      locator_free_list_mops (class_table);
+      return NULL;
+    }
+
+  for (i = 0; i < class_table->num; i++)
+    {
+      if (class_table->mops[i] != sm_Root_class_mop && !WS_IS_DELETED (class_table->mops[i]))
+	{
+	  mops[(*num_mops)++] = class_table->mops[i];
+	}
+    }
+
+  locator_free_list_mops (class_table);
+
+  return mops;
+}
+
+/*
+ * can_reclaim_class_addresses - determine whether the addresses of the deleted instances of a class can be reclaimed
+ *    return: NO_ERROR or error code
+ *    class_mop(in): the class whose addresses are reclaimed
+ *    class_(in): the class object of class_mop
+ *    referring_mops(in): the classes whose attributes can refer to the instances (see get_referring_class_mops)
+ *    num_referring_mops(in): the number of classes in referring_mops
+ *    check_instance_attributes(in): true if pass 1 has not set to NULL the references held by all the instances
+ *    any_class_can_be_referenced(in/out): true if an attribute domain is OBJECT without a class
+ *    can_reclaim(out): true if no reference to a deleted instance of the class can remain
+ */
+static int
+can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const referring_mops,
+			     const int num_referring_mops, const bool check_instance_attributes,
+			     bool * const any_class_can_be_referenced, bool * const can_reclaim)
+{
+  MOP parent_mop = NULL;
+  bool class_can_be_referenced = false;
+  int error_code = NO_ERROR;
+
+  *can_reclaim = false;
+
+  if (class_mop == sm_Root_class_mop)
+    {
+      /* the heap of the root class holds the class objects; reclaim it as before */
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (class_->flags & SM_CLASSFLAG_REUSE_OID)
+    {
+      /* no attribute can refer to the instances of a reusable OID class */
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (check_instance_attributes && (class_->flags & SM_CLASSFLAG_SYSTEM))
+    {
+      /* the instances of system classes are referenced by the instances of system classes, which are not checked */
+      return NO_ERROR;
+    }
+
+  if (*any_class_can_be_referenced)
+    {
+      /* some attribute can refer to the instances of any class */
+      return NO_ERROR;
+    }
+
+  if (num_referring_mops == 0)
+    {
+      *can_reclaim = true;
+      return NO_ERROR;
+    }
+
+  if (class_->partition != NULL)
+    {
+      /* a reference to the partitioned class can point to an instance of its partition */
+      error_code = do_get_partition_parent (class_mop, &parent_mop);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  error_code =
+    class_instances_can_be_referenced (class_mop, parent_mop, &class_can_be_referenced, any_class_can_be_referenced,
+				       referring_mops, num_referring_mops, check_instance_attributes);
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
+
+  *can_reclaim = (!class_can_be_referenced && !*any_class_can_be_referenced);
+
+  return NO_ERROR;
+}
 
 /*
  * process_class - dump objects for given class
