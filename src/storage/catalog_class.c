@@ -4700,6 +4700,8 @@ catcls_compile_catalog_classes (THREAD_ENTRY * thread_p)
 	}
       if (repr_p->n_fixed + repr_p->n_variable != n_atts)
 	{
+	  er_log_debug (ARG_FILE_LINE, "catalog class %s has %d attributes on disk and %d in this build\n",
+			class_name_p, repr_p->n_fixed + repr_p->n_variable, n_atts);
 	  error = ER_SYSMETA_UPGRADE_REQUIRED;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
 	}
