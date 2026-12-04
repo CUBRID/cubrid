@@ -4785,6 +4785,12 @@ locator_mflush (MOP mop, void *mf)
   if (mflush->decache || operation == LC_FLUSH_DELETE || decache_lob)
     {
       ws_decache (mop);
+      if (decache_lob && LC_IS_FLUSH_INSERT (operation))
+	{
+	  /* the server holds no lock on an instance it inserts, but locator_add_instance () cached X_LOCK on the mop;
+	   * once the object is decached that lock would make the next fetch ask for the dirty version without a lock */
+	  ws_set_lock (mop, NULL_LOCK);
+	}
     }
   else
     {
