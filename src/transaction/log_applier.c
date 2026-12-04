@@ -560,8 +560,8 @@ static volatile int la_Worker_exit_error = NO_ERROR;
 static thread_local LA_PINNED_PAGE_BUFFER *la_Pinned_page_buffers = NULL;
 static thread_local int la_Pinned_page_buffer_count = 0;
 
-/* The class of the rows the current task of this worker applied, for its trace and the block-class test hook. Kept
- * here rather than in the task's result, which is copied to the coordinator for every task. */
+/* The class of the rows the current task of this worker applied, for its trace. Kept here rather than in the task's
+ * result, which is copied to the coordinator for every task. */
 static thread_local char la_Task_class_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
 
 static thread_local bool la_Task_multi_class = false;	/* rows of more than one class were applied */
@@ -936,11 +936,6 @@ static int la_worker_commit_batch (LA_APPLY_WORKER_CONTEXT * context, int task_c
 				   unsigned long long worker_applied_item_count, LA_RESULT * results);
 static void la_worker_take_flush_failures (LA_RESULT * results, int task_count);
 static void la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context);
-#if !defined (NDEBUG)
-static void la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task,
-						const LA_STATS * stats);
-static bool la_worker_test_abort_at_task (LA_APPLY_WORKER_CONTEXT * context);
-#endif /* !NDEBUG */
 
 static bool la_need_filter_out (LA_ITEM * item);
 static int la_create_repl_filter (void);
@@ -1508,10 +1503,6 @@ la_worker_finish_task (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, 
   *worker_applied_item_count +=
     stats->insert_counter + stats->update_counter + stats->delete_counter + stats->fail_counter;
 
-#if !defined (NDEBUG)
-  la_worker_test_block_before_commit (context, task, stats);
-#endif /* !NDEBUG */
-
   LA_WSET_TRACE_IF (trace_level >= 2,
 		    "worker apply finish trid=%d commit_lsa=%lld|%d worker=%zu dispatch=%llu\n",
 		    task->tranid, LSA_AS_ARGS (&task->commit_lsa),
@@ -1637,103 +1628,6 @@ la_worker_abort_batch (LA_APPLY_WORKER_CONTEXT * context)
   la_Flush_uncounted_updates = 0;
   la_Flush_uncounted_deletes = 0;
 }
-
-#if !defined (NDEBUG)
-/*
- * la_worker_test_block_before_commit() - crash-injection test hook that stalls one class before commit
- *   context(in): the worker's apply context
- *   task(in): transaction being applied
- *   stats(in): the transaction's apply statistics; the class of the task's rows selects the stalled class
- *
- * Note:
- *   Debug builds only; inert unless CUBRID_HA_TEST_BLOCK_CLASS names the last applied class. Called by
- *   la_worker_finish_task before the worker's open slave transaction is committed. Holding that class while
- *   other workers commit past it lets a kill leave a deterministic gap of applied-but-uncommitted work, which
- *   the restart and hole tests need. The stall length is CUBRID_HA_TEST_BLOCK_MSEC (default 60000 ms).
- */
-static void
-la_worker_test_block_before_commit (LA_APPLY_WORKER_CONTEXT * context, const LA_TASK * task, const LA_STATS * stats)
-{
-  /* read once: the test sets it before the applier starts, and this runs for every task */
-  static const char *block_class = getenv ("CUBRID_HA_TEST_BLOCK_CLASS");
-  const char *block_msec_str;
-  int block_msec;
-
-  if (block_class == NULL || block_class[0] == '\0' || la_Task_class_name[0] == '\0'
-      || strcmp (block_class, la_Task_class_name) != 0)
-    {
-      return;
-    }
-
-  block_msec_str = getenv ("CUBRID_HA_TEST_BLOCK_MSEC");
-  block_msec = (block_msec_str != NULL) ? atoi (block_msec_str) : 60000;
-  if (block_msec <= 0)
-    {
-      return;
-    }
-
-  _er_log_debug (ARG_FILE_LINE,
-		 "ws_marker TEST block before commit worker=%d trid=%d class=%s commit_lsa=%lld|%d block_msec=%d\n",
-		 context->worker_idx, task->tranid, la_Task_class_name, (long long) task->commit_lsa.pageid,
-		 (int) task->commit_lsa.offset, block_msec);
-  usleep ((useconds_t) block_msec * 1000);
-}
-
-/*
- * la_worker_test_abort_at_task() - test hook that rolls the worker's slave transaction back as the server does
- *   return: true when the item must fail with ER_LK_UNILATERALLY_ABORTED
- *   context(in): the worker's apply context
- *
- * Note:
- *   Debug builds only; inert unless CUBRID_HA_TEST_ABORT_AT_TASK=<n> (n >= 1) is set. Called before the first
- *   item of a task is applied. When n - 1 earlier tasks of the worker's open slave transaction have applied an
- *   item, so this task is the n-th to apply items into it, the transaction is rolled back and the error a
- *   deadlock victim's request returns is set; the item then fails as if the server had rolled the transaction
- *   back while applying it. Fires once per process, in whichever worker reaches that point first, and with
- *   CUBRID_HA_TEST_ABORT_FLAG=<file> only while that file exists (it is removed when the hook fires).
- *   With n = 1 the transaction holds nothing yet and the item is retried; with n > 1 the task fails.
- */
-static bool
-la_worker_test_abort_at_task (LA_APPLY_WORKER_CONTEXT * context)
-{
-  static volatile INT32 fired = 0;
-  const char *abort_at_str = getenv ("CUBRID_HA_TEST_ABORT_AT_TASK");
-  const char *abort_flag = getenv ("CUBRID_HA_TEST_ABORT_FLAG");
-  int abort_at;
-
-  if (abort_at_str == NULL || abort_at_str[0] == '\0')
-    {
-      return false;
-    }
-
-  abort_at = atoi (abort_at_str);
-  if (abort_at < 1 || context->tran_applied_tasks + 1 != abort_at || fired != 0)
-    {
-      return false;
-    }
-
-  if (!ATOMIC_CAS_32 (&fired, 0, 1))
-    {
-      return false;
-    }
-
-  /* with CUBRID_HA_TEST_ABORT_FLAG=<file>, fire only while that file exists and remove it, so the applylogdb the
-   * heartbeat starts again after the failure does not fire once more */
-  if (abort_flag != NULL && abort_flag[0] != '\0' && unlink (abort_flag) != 0)
-    {
-      return false;
-    }
-
-  _er_log_debug (ARG_FILE_LINE, "ws_marker TEST abort slave transaction worker=%d applied_tasks=%d\n",
-		 context->worker_idx, context->tran_applied_tasks);
-
-  (void) db_abort_transaction ();
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, tm_Tran_index, "applylogdb", "test",
-	  (int) getpid ());
-
-  return true;
-}
-#endif /* !NDEBUG */
 
 /*
  * la_coordinator_initialize_resources() - configure the coordinator before any worker exists
@@ -10157,9 +10051,6 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
   char buf[256];
   bool already_committed;
   bool task_applied = false;	/* an item of this task was applied into the open slave transaction */
-#if !defined (NDEBUG)
-  bool first_attempt = true;
-#endif /* !NDEBUG */
 
   if (apply == NULL)
     {
@@ -10208,13 +10099,6 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 	}
       else if (la_need_filter_out (item) == false)
 	{
-#if !defined (NDEBUG)
-	  if (first_attempt && la_worker_test_abort_at_task (context))
-	    {
-	      error = ER_LK_UNILATERALLY_ABORTED;
-	    }
-	  else
-#endif /* !NDEBUG */
 	  if (item->log_type == LOG_REPLICATION_DATA)
 	    {
 	      switch (item->item_type)
@@ -10265,9 +10149,6 @@ la_apply_repl_log (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LOG_LSA 
 	    }
 
 	  apply_repl_log_cnt++;
-#if !defined (NDEBUG)
-	  first_attempt = false;
-#endif /* !NDEBUG */
 
 	  if (error == NO_ERROR)
 	    {

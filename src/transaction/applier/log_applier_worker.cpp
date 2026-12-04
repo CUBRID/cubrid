@@ -82,9 +82,6 @@ static int la_worker_run (LA_WORKER *worker, LA_APPLY_WORKER_CONTEXT *context, L
 			  unsigned long long *worker_applied_item_count);
 static void la_worker_startup_failed (const LA_WORKER *worker, const char *reason, int error);
 static void la_worker_set_start_state (int index, LA_WORKER_START_STATE state);
-#if !defined (NDEBUG)
-static int la_worker_test_fail_startup (const LA_WORKER *worker);
-#endif /* !NDEBUG */
 
 /*
  * la_worker_batch_max_tasks() - the most tasks one worker keeps in an open transaction
@@ -417,12 +414,6 @@ la_worker_main (void *arg)
   /* closed at the end even when it failed to start; until then the failed sub-client keeps the error context
    * the failure is reported through */
   session_started = true;
-#if !defined (NDEBUG)
-  if (error == NO_ERROR)
-    {
-      error = la_worker_test_fail_startup (worker);
-    }
-#endif /* !NDEBUG */
 
   if (error != NO_ERROR)
     {
@@ -934,35 +925,3 @@ la_worker_startup_failed (const LA_WORKER *worker, const char *reason, int error
       la_Worker_config.request_shutdown (error);
     }
 }
-
-#if !defined (NDEBUG)
-/*
- * la_worker_test_fail_startup() - test hook that makes one worker fail its startup
- *   return: NO_ERROR, or ER_FAILED when CUBRID_HA_TEST_FAIL_WORKER names this worker
- *   worker(in): the worker starting
- *
- * Note:
- *   Debug builds only. Called right after the worker opened its session, so the worker leaves through the same
- *   path as when db_restart_sub fails: it is taken out of the pool and its session is closed. The session is
- *   opened for real first, because closing a session that was never opened is not the state a failed
- *   db_restart_sub leaves.
- */
-static int
-la_worker_test_fail_startup (const LA_WORKER *worker)
-{
-  const char *fail_worker = getenv ("CUBRID_HA_TEST_FAIL_WORKER");
-  char buffer[128];
-
-  if (fail_worker == NULL || fail_worker[0] == '\0' || atoi (fail_worker) != worker->index)
-    {
-      return NO_ERROR;
-    }
-
-  snprintf (buffer, sizeof (buffer), "test: apply worker %d fails its startup (CUBRID_HA_TEST_FAIL_WORKER)",
-	    worker->index);
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
-
-  return ER_FAILED;
-}
-#endif /* !NDEBUG */
-
