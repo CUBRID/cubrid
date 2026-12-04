@@ -116,6 +116,8 @@ extern int yylex(void);
 
 static void pt_fill_conn_info_container(PARSER_CONTEXT *parser, int buffer_pos, container_10 *ctn, container_2 info);
 static void pt_fill_sp_option_container(PARSER_CONTEXT *parser, int buffer_pos, container_3 *ctn, container_2 info);
+static void pt_fill_sensitivity_label_component_container (PARSER_CONTEXT * parser, container_3 * ctn,
+							   container_2 component);
 /*%CODE_END%*/%}
 
 %{
@@ -598,6 +600,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <boolean> opt_cascade_constraints
 %type <number> plcsql_text
 %type <number> opt_replace
+%type <number> system_object
+%type <number> on_system_object
 %type <number> opt_of_inner_left_right
 %type <number> opt_class_type
 %type <number> opt_of_attr_column_method
@@ -682,6 +686,8 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <number> opt_access_modifier
 %type <number> opt_authid
 %type <number> opt_deterministic
+%type <number> sensitivity_label_kind
+%type <number> sensitivity_label_info_type_or_source
 %type <c3> opt_sp_option_list
 %type <c3> sp_option_list
 %type <c2> sp_option_item
@@ -738,6 +744,9 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> procedure_or_function_name
 %type <node> procedure_or_function_name_list
 %type <node> opt_alter_synonym
+%type <node> sensitivity_label_name
+%type <node> opt_sensitivity_label_level
+%type <node> sensitivity_label_on_column
 %type <node> opt_identifier
 %type <node> normal_or_class_attr_list_with_commas
 %type <node> normal_or_class_attr
@@ -1060,6 +1069,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> pl_language_spec
 %type <node> opt_sp_default_value
 %type <node> table_column
+%type <node> table_column_list
 
 /*}}}*/
 
@@ -1092,6 +1102,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c3> of_serial_owner_clause
 %type <c3> delete_from_using
 %type <c3> trigger_status_or_priority_or_change_owner
+%type <c3> sensitivity_label_component_list
 
 %type <c2> sp_return_type
 %type <c2> extended_table_spec_list
@@ -1118,6 +1129,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <c2> connect_item
 %type <c2> alter_server_item
 %type <c2> opt_create_synonym
+%type <c2> sensitivity_label_component
 %type <c2> class_name_with_server_name
 %type <number> opt_index_with_clause
 %type <number> index_with_item_list
@@ -1591,6 +1603,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> GE_INF_
 %token <cptr> GE_LE_
 %token <cptr> GE_LT_
+%token <cptr> GRADE
 %token <cptr> GRANTS
 %token <cptr> GROUP_CONCAT
 %token <cptr> GROUPS
@@ -1609,6 +1622,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> INF_LE_
 %token <cptr> INF_LT_
 %token <cptr> INFINITE_
+%token <cptr> INFO_TYPE
 %token <cptr> INSTANCES
 %token <cptr> INVALIDATE
 %token <cptr> INVISIBLE
@@ -1647,6 +1661,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> JSON_UNQUOTE
 %token <cptr> JSON_VALID
 %token <cptr> JOB
+%token <cptr> LABEL
 %token <cptr> LAG
 %token <cptr> LAST_VALUE
 %token <cptr> LCASE
@@ -1724,6 +1739,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> SEED_
 %token <cptr> SEMI
 %token <cptr> SEMICOLON
+%token <cptr> SENSITIVITY
 %token <cptr> SEPARATOR
 %token <cptr> SERIAL
 %token <cptr> SERVER
@@ -1731,6 +1747,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> SHOW
 %token <cptr> SLOTS
 %token <cptr> SLOTTED
+%token <cptr> SOURCE
 %token <cptr> STABILITY
 %token <cptr> START_
 %token <cptr> STATEMENT
@@ -3313,6 +3330,52 @@ create_stmt
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| CREATE SENSITIVITY LABEL GRADE sensitivity_label_name LEVEL unsigned_int32 opt_comment_spec
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_CREATE_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_GRADE;
+			    node->info.sensitivity_label.name = $5;
+			    node->info.sensitivity_label.level = $7;
+			    node->info.sensitivity_label.comment = $8;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| CREATE SENSITIVITY LABEL sensitivity_label_info_type_or_source sensitivity_label_name opt_comment_spec
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_CREATE_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = $4;
+			    node->info.sensitivity_label.name = $5;
+			    node->info.sensitivity_label.comment = $6;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| CREATE SENSITIVITY LABEL sensitivity_label_on_column
+		{{
+			$$ = $4;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| CREATE OR REPLACE SENSITIVITY LABEL sensitivity_label_on_column
+		{{
+			PT_NODE *node = $6;
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.or_replace = 1;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	;
 
 class_name_for_synonym
@@ -4301,6 +4364,64 @@ alter_stmt
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| ALTER SENSITIVITY LABEL GRADE sensitivity_label_name opt_sensitivity_label_level opt_comment_spec
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_ALTER_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_GRADE;
+			    node->info.sensitivity_label.name = $5;
+			    node->info.sensitivity_label.level = $6;
+			    node->info.sensitivity_label.comment = $7;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER SENSITIVITY LABEL sensitivity_label_info_type_or_source sensitivity_label_name opt_comment_spec
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_ALTER_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = $4;
+			    node->info.sensitivity_label.name = $5;
+			    node->info.sensitivity_label.comment = $6;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER SENSITIVITY LABEL GRADE sensitivity_label_name RENAME AS sensitivity_label_name
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_ALTER_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_GRADE;
+			    node->info.sensitivity_label.name = $5;
+			    node->info.sensitivity_label.new_name = $8;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| ALTER SENSITIVITY LABEL sensitivity_label_info_type_or_source sensitivity_label_name
+	  RENAME AS sensitivity_label_name
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_ALTER_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = $4;
+			    node->info.sensitivity_label.name = $5;
+			    node->info.sensitivity_label.new_name = $8;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	;
 
 view_or_vclass
@@ -4740,6 +4861,58 @@ drop_stmt
 			      {
 				PT_ERROR (this_parser, node, "PUBLIC SYNONYM is not supported.");
 			      }
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| DROP SENSITIVITY LABEL sensitivity_label_kind sensitivity_label_name
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = $4;
+			    node->info.sensitivity_label.name = $5;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| DROP SENSITIVITY LABEL ON_ COLUMN table_column_list
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_COLUMN;
+			    node->info.sensitivity_label.target_list = $6;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| DROP SENSITIVITY LABEL ON_ ALL COLUMNS IN_ TABLE class_name_list
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_TABLE;
+			    node->info.sensitivity_label.target_list = $9;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| DROP SENSITIVITY LABEL ON_ ALL COLUMNS IN_ SCHEMA identifier_list
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_DROP_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_SCHEMA;
+			    node->info.sensitivity_label.target_list = $9;
 			  }
 
 			$$ = node;
@@ -8535,6 +8708,21 @@ auth_stmt
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| revoke_cmd on_system_object from_id_list
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_REVOKE);
+
+			if (node)
+			  {
+			    node->info.revoke.user_list = $3;
+			    node->info.revoke.spec_list = NULL;
+			    node->info.revoke.auth_cmd_list = $1;
+			    node->info.revoke.system_object = (DB_OBJECT_TYPE) $2;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
 	;
 
 revoke_cmd
@@ -8625,6 +8813,28 @@ grant_head
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
+	| grant_cmd on_system_object to_id_list
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_GRANT);
+
+			if (node)
+			  {
+			    node->info.grant.user_list = $3;
+			    node->info.grant.spec_list = NULL;
+			    node->info.grant.auth_cmd_list = $1;
+			    node->info.grant.system_object = (DB_OBJECT_TYPE) $2;
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	;
+
+system_object
+	: SENSITIVITY LABEL
+		{{
+			$$ = DB_OBJECT_SENSITIVITY_LABEL;
+		}}
 	;
 
 opt_with_grant_option
@@ -8639,11 +8849,22 @@ opt_with_grant_option
 	;
 
 on_class_list
-	: ON_
-		{ push_msg(MSGCAT_SYNTAX_MISSING_CLASS_SPEC_LIST); }
+	: on_
 	  class_spec_list
 		{ pop_msg(); }
-		{ $$ = $3; }
+		{ $$ = $2; }
+	;
+
+on_system_object
+	: on_
+	  system_object
+		{ pop_msg(); }
+		{ $$ = $2; }
+	;
+
+on_
+	: ON_
+		{ push_msg(MSGCAT_SYNTAX_MISSING_CLASS_SPEC_LIST); }
 	;
 
 to_id_list
@@ -12145,6 +12366,19 @@ table_column
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
         ;
+
+table_column_list
+	: table_column_list ',' table_column
+		{{
+			$$ = parser_make_link ($1, $3);
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	| table_column
+		{{
+			$$ = $1;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	;
 
 opt_sp_in_out
 	: opt_in_out
@@ -20829,6 +21063,7 @@ identifier
 	| GE_INF_                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| GE_LE_                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| GE_LT_                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| GRADE                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| GRANTS                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| GROUPS                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| GROUP_CONCAT           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -20845,6 +21080,7 @@ identifier
 	| INDEXES                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| INDEX_PREFIX           {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| INFINITE_              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| INFO_TYPE              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| INF_LE_                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| INF_LT_                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| INSTANCES              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -20882,6 +21118,7 @@ identifier
 	| JSON_VALID             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KEYS                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| KILL                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| LABEL                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| LAG                    {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| LAST_VALUE             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| LCASE                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -20955,6 +21192,7 @@ identifier
 	| ROW_NUMBER             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SECTIONS               {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SEED_                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SENSITIVITY            {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SEPARATOR              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SERIAL                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SERVER                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -20962,6 +21200,7 @@ identifier
 	| SHOW                   {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SLOTS                  {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| SLOTTED                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| SOURCE                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| STABILITY              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| START_                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| STATEMENT              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -22782,6 +23021,119 @@ opt_alter_synonym
 		{{
 			$$ = $2;
 		}}
+	;
+
+sensitivity_label_kind
+	: GRADE
+		{{
+			$$ = PT_SENSITIVITY_LABEL_GRADE;
+		}}
+	| sensitivity_label_info_type_or_source
+		{{
+			$$ = $1;
+		}}
+	;
+
+sensitivity_label_info_type_or_source
+	: INFO_TYPE
+		{{
+			$$ = PT_SENSITIVITY_LABEL_INFO_TYPE;
+		}}
+	| SOURCE
+		{{
+			$$ = PT_SENSITIVITY_LABEL_SOURCE;
+		}}
+	;
+
+sensitivity_label_name
+	: char_string_literal
+		{{
+			PT_NODE *node = $1;
+
+			if (node)
+			  {
+			    node->type_enum = PT_TYPE_VARCHAR;
+
+			    if (node->info.value.data_value.str->length == 0
+				|| node->info.value.data_value.str->length >= DB_MAX_IDENTIFIER_LENGTH)
+			      {
+				PT_ERRORmf (this_parser, node, MSGCAT_SET_PARSER_SYNTAX,
+					    MSGCAT_SYNTAX_INVALID_SENSITIVITY_LABEL_NAME_LEN, DB_MAX_IDENTIFIER_LENGTH - 1);
+			      }
+			    else
+			      {
+				(void) pt_check_identifier (this_parser, node,
+							    (const char *) node->info.value.data_value.str->bytes);
+			      }
+			    PT_NODE_PRINT_VALUE_TO_TEXT (this_parser, node);
+			  }
+
+			$$ = node;
+		}}
+	;
+
+opt_sensitivity_label_level
+	: /* empty */
+		{{
+			$$ = NULL;
+		}}
+	| LEVEL unsigned_int32
+		{{
+			$$ = $2;
+		}}
+	;
+
+sensitivity_label_on_column
+	: ON_ COLUMN table_column_list '(' sensitivity_label_component_list ')'
+		{{
+			PT_NODE *node = parser_new_node (this_parser, PT_CREATE_SENSITIVITY_LABEL);
+
+			if (node)
+			  {
+			    node->info.sensitivity_label.kind = PT_SENSITIVITY_LABEL_COLUMN;
+			    node->info.sensitivity_label.target_list = $3;
+			    node->info.sensitivity_label.grade = CONTAINER_AT_0 ($5);
+			    node->info.sensitivity_label.info_type = CONTAINER_AT_1 ($5);
+			    node->info.sensitivity_label.source = CONTAINER_AT_2 ($5);
+
+			    if (node->info.sensitivity_label.grade == NULL)
+			      {
+				PT_ERRORm (this_parser, node, MSGCAT_SET_PARSER_SEMANTIC,
+					   MSGCAT_SEMANTIC_SENSITIVITY_LABEL_GRADE_REQUIRED);
+			      }
+			  }
+
+			$$ = node;
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+		}}
+	;
+
+sensitivity_label_component_list
+	: sensitivity_label_component_list ',' sensitivity_label_component
+		{{
+			container_3 ctn = $1;
+
+			pt_fill_sensitivity_label_component_container (this_parser, &ctn, $3);
+			$$ = ctn;
+		}}
+	| sensitivity_label_component
+		{{
+			container_3 ctn;
+			SET_CONTAINER_3 (ctn, NULL, NULL, NULL);
+
+			pt_fill_sensitivity_label_component_container (this_parser, &ctn, $1);
+			$$ = ctn;
+		}}
+	;
+
+sensitivity_label_component
+	: sensitivity_label_kind '=' sensitivity_label_name
+		{{
+			container_2 ctn;
+			SET_CONTAINER_2 (ctn, FROM_NUMBER ($1), $3);
+			$$ = ctn;
+		}}
+	;
 
 %%
 
@@ -24205,6 +24557,7 @@ PT_HINT parser_hint_table[] = {
   INIT_PT_HINT("NO_PUSH_PRED", PT_HINT_NO_PUSH_PRED),
   INIT_PT_HINT("NO_MERGE", PT_HINT_NO_MERGE),
   INIT_PT_HINT("NO_UNNEST", PT_HINT_NO_UNNEST),
+  INIT_PT_HINT("NO_PUSH_GROUP_BY", PT_HINT_NO_PUSH_GROUP_BY),
   INIT_PT_HINT("NO_SUBQUERY_CACHE", PT_HINT_NO_SUBQUERY_CACHE),
   INIT_PT_HINT("NO_HASH_LOOKUP", PT_HINT_NO_HASH_LOOKUP),
   INIT_PT_HINT("NO_PARALLEL_SCAN", PT_HINT_NO_PARALLEL_SCAN),
@@ -24384,11 +24737,17 @@ parser_keyword_func (const char *name, PT_NODE * args)
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
     case PT_COLLECTION_TO_STRING:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       {
 	PT_NODE *expr;
 	if (c != 1)
 	  {
 	    return NULL;
+	  }
+	if (key->op == PT_SENSITIVITY_LABEL_GRADE_LEVEL)
+	  {
+	    /* a change of a grade does not clear a cached result of the query: the query does not name the grades */
+	    parser_cannot_cache = true;
 	  }
 	a1 = args;
 	if (key->op == PT_COERCIBILITY && a1)
@@ -26154,6 +26513,48 @@ pt_fill_sp_option_container(PARSER_CONTEXT *parser,  int buffer_pos, container_3
 
     set_bits |= (0x01 << TO_NUMBER (CONTAINER_AT_0(info)));
     ctn->c3 = FROM_NUMBER(set_bits);
+}
+
+static void
+pt_fill_sensitivity_label_component_container (PARSER_CONTEXT * parser, container_3 * ctn, container_2 component)
+{
+  /* container order
+   * 1: GRADE
+   * 2: INFO_TYPE
+   * 3: SOURCE
+   */
+  PT_NODE *name = CONTAINER_AT_1 (component);
+
+  switch (TO_NUMBER (CONTAINER_AT_0 (component)))
+    {
+    case PT_SENSITIVITY_LABEL_GRADE:
+      if (ctn->c1 != NULL)
+	{
+	  PT_ERRORmf (parser, name, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_DUPLICATE_COMPONENT,
+		      "GRADE");
+	}
+      ctn->c1 = name;
+      break;
+    case PT_SENSITIVITY_LABEL_INFO_TYPE:
+      if (ctn->c2 != NULL)
+	{
+	  PT_ERRORmf (parser, name, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_DUPLICATE_COMPONENT,
+		      "INFO_TYPE");
+	}
+      ctn->c2 = name;
+      break;
+    case PT_SENSITIVITY_LABEL_SOURCE:
+      if (ctn->c3 != NULL)
+	{
+	  PT_ERRORmf (parser, name, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_DUPLICATE_COMPONENT,
+		      "SOURCE");
+	}
+      ctn->c3 = name;
+      break;
+    default:
+      assert (0);
+      break;
+    }
 }
 
 static bool

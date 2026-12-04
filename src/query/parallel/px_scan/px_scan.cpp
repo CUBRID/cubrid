@@ -26,6 +26,7 @@
 #include "object_primitive.h"
 #include "perf_monitor.h"
 #include "query_evaluator.h"
+#include "query_hash_join.h"
 #include "error_context.hpp"
 #include "query_executor.h"
 #include "query_aggregate.hpp"		/* qdata_link_shared_accumulators */
@@ -431,8 +432,30 @@ extern "C"
     assert (spec->num_parallel_threads == -1 /* auto-compute */
 	    || ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NUM_PARALLEL_THREADS));
 
-    num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN,
-			   num_data_pages, spec->num_parallel_threads /* hint */);
+    if (xasl->type == HASHBUILD_PROC)
+      {
+	if (spec->next != nullptr || spec->parts != nullptr || spec->pruning_type != DB_NOT_PARTITIONED_CLASS)
+	  {
+	    return NO_ERROR;
+	  }
+	int build_hint = (xasl->parallelism >= 0) ? xasl->parallelism : spec->num_parallel_threads;
+	num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN,
+			       num_data_pages, build_hint);
+      }
+    else
+      {
+	UINT64 eff_pages = (UINT64) num_data_pages;
+	if (num_data_pages >= 8)
+	  {
+	    eff_pages = hjoin_chain_effective_probe_pages (xasl, (UINT64) num_data_pages);
+	  }
+	num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN,
+			       eff_pages, spec->num_parallel_threads /* hint */);
+	if (num_parallel_threads > num_data_pages)
+	  {
+	    num_parallel_threads = num_data_pages;
+	  }
+      }
     if (num_parallel_threads < 2)
       {
 	/* try single-thread heap scan */
@@ -901,8 +924,26 @@ extern "C"
     assert (spec->num_parallel_threads == -1
 	    || ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_NUM_PARALLEL_THREADS));
 
-    num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN,
-			   list_id->page_cnt, spec->num_parallel_threads /* hint */);
+    if (xasl->type == HASHBUILD_PROC)
+      {
+	if (spec->next != nullptr || spec->parts != nullptr || spec->pruning_type != DB_NOT_PARTITIONED_CLASS)
+	  {
+	    return NO_ERROR;
+	  }
+	int build_hint = (xasl->parallelism >= 0) ? xasl->parallelism : spec->num_parallel_threads;
+	num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN,
+			       list_id->page_cnt, build_hint);
+      }
+    else
+      {
+	UINT64 eff_pages = (UINT64) list_id->page_cnt;
+	if (list_id->page_cnt >= 128)
+	  {
+	    eff_pages = hjoin_chain_effective_probe_pages (xasl, (UINT64) list_id->page_cnt);
+	  }
+	num_parallel_threads = parallel_query::compute_parallel_degree (parallel_query::parallel_type::SCAN,
+			       eff_pages, spec->num_parallel_threads /* hint */);
+      }
     if (num_parallel_threads < 2)
       {
 	/* try single-thread list scan */
@@ -1357,6 +1398,12 @@ extern "C"
 	return NO_ERROR;
       }
 
+    if (xasl->type == HASHBUILD_PROC
+	&& (spec->next != nullptr || spec->parts != nullptr || spec->pruning_type != DB_NOT_PARTITIONED_CLASS))
+      {
+	return NO_ERROR;
+      }
+
     /* mergeable results are flattened at the result-cache point in xqmgr_execute_query when the query is
      * cacheable; other cacheable result types would still leak worker intermediate state, so they stay blocked. */
     if (XASL_IS_FLAGED (xasl, XASL_TO_BE_CACHED)
@@ -1412,21 +1459,6 @@ extern "C"
     assert (xasl != nullptr);
     assert (vd != nullptr);
 
-    /* index scan degree set client-side by optimizer; re-gated below by actual index size and core/page limits. */
-    num_parallel_threads = spec->num_parallel_threads;
-    if (num_parallel_threads < 2)
-      {
-	assert (scan_id->type == S_INDX_SCAN);
-	return NO_ERROR;
-      }
-
-    /* this degree does not go through compute_parallel_degree (); apply its system operation check (CBRD-27492) */
-    if (parallel_query::is_under_system_operation ())
-      {
-	assert (scan_id->type == S_INDX_SCAN);
-	return NO_ERROR;
-      }
-
     /* server-side gate: actual index size (user pages of the b-tree file; overflow files excluded) */
     INDX_INFO *indx_info = scan_id->s.isid.indx_info;
     if (indx_info == nullptr)
@@ -1441,17 +1473,48 @@ extern "C"
 	assert_release_error (er_errid () != NO_ERROR);
 	return er_errid ();
       }
-    if (num_index_pages < prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD))
+
+    if (xasl->type == HASHBUILD_PROC)
       {
-	assert (scan_id->type == S_INDX_SCAN);
-	return NO_ERROR;
+	int build_hint = (xasl->parallelism >= 0) ? xasl->parallelism : spec->num_parallel_threads;
+	num_parallel_threads =
+		(int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::HASH_JOIN, num_index_pages,
+		    build_hint);
+	if (num_parallel_threads < 2)
+	  {
+	    assert (scan_id->type == S_INDX_SCAN);
+	    return NO_ERROR;
+	  }
       }
-    num_parallel_threads = MIN (num_parallel_threads, (int) cubthread::system_core_count ());
-    num_parallel_threads = MIN (num_parallel_threads, num_index_pages);
-    if (num_parallel_threads < 2)
+    else
       {
-	assert (scan_id->type == S_INDX_SCAN);
-	return NO_ERROR;
+	/* index scan degree set client-side by optimizer; re-gated below by actual index size and core/page limits. */
+	num_parallel_threads = spec->num_parallel_threads;
+	if (num_parallel_threads < 2)
+	  {
+	    assert (scan_id->type == S_INDX_SCAN);
+	    return NO_ERROR;
+	  }
+
+	/* this degree does not go through compute_parallel_degree (); apply its system operation check (CBRD-27492) */
+	if (parallel_query::is_under_system_operation ())
+	  {
+	    assert (scan_id->type == S_INDX_SCAN);
+	    return NO_ERROR;
+	  }
+
+	if (num_index_pages < prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD))
+	  {
+	    assert (scan_id->type == S_INDX_SCAN);
+	    return NO_ERROR;
+	  }
+	num_parallel_threads = MIN (num_parallel_threads, (int) cubthread::system_core_count ());
+	num_parallel_threads = MIN (num_parallel_threads, num_index_pages);
+	if (num_parallel_threads < 2)
+	  {
+	    assert (scan_id->type == S_INDX_SCAN);
+	    return NO_ERROR;
+	  }
       }
 
     worker_manager_p = parallel_query::worker_manager::try_reserve_workers (num_parallel_threads);
@@ -1742,7 +1805,8 @@ namespace parallel_scan
 	}
       else
 	{
-	  init_err = m_input_handler->init_on_main (m_thread_p, m_hfid, m_parallelism, m_page_list);
+	  const bool use_page_granules = (hjoin_chain_effective_probe_pages (m_xasl, 100) > 100);
+	  init_err = m_input_handler->init_on_main (m_thread_p, m_hfid, m_parallelism, m_page_list, use_page_granules);
 	}
       if (init_err != NO_ERROR)
 	{
@@ -1766,6 +1830,7 @@ namespace parallel_scan
 					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl);
 	m_result_handler->set_trace_handler (&m_trace_handler);
 	m_result_handler->set_orig_vd (m_orig_vd);
+	m_result_handler->set_worker_manager (m_worker_manager);
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
