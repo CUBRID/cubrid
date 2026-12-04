@@ -644,6 +644,7 @@ extern "C"
   extern void pt_register_orphan (PARSER_CONTEXT * parser, const PT_NODE * orphan);
   extern void pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan);
   extern void pt_free_orphans (PARSER_CONTEXT * parser);
+  extern PT_NODE *pt_register_false_query (PARSER_CONTEXT * parser, PT_NODE * query);
 
   extern void pt_free_escape_char (PARSER_CONTEXT * const parser, PT_NODE * const like, PT_NODE * const pattern,
 				   PT_NODE * const escape);
