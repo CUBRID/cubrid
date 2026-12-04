@@ -8910,13 +8910,17 @@ pt_check_cast_wrap_domain (PARSER_CONTEXT * parser, const REGU_VARIABLE * regu, 
 /*
  * pt_function_reader_domain () - CBRD-27583: the domain a reader of an aggregate's or an analytic function's
  *   value takes: the decided one where type checking left the result type to the argument's value, the parse tree's
- *   string type in the decided collation where it left only the collation (GROUP_CONCAT over a bind), the parse
- *   tree's otherwise - an AVG over an INTEGER bind decides INTEGER and yields a DOUBLE
+ *   string type in the decided collation where it left only the collation (GROUP_CONCAT over a bind), the decided
+ *   one where it left the collation of a string type the argument's value made another type (FIRST_VALUE over
+ *   t.s + ? : a DOUBLE for a number, a DATE for a date, NULL for a BIT, whose row raises), the parse tree's
+ *   otherwise - an AVG over an INTEGER bind decides INTEGER and yields a DOUBLE
  */
 static TP_DOMAIN *
 pt_function_reader_domain (TP_DOMAIN * parse_tree, TP_DOMAIN * decided)
 {
-  if (decided == NULL || TP_DOMAIN_TYPE (parse_tree) == DB_TYPE_VARIABLE)
+  if (decided == NULL || TP_DOMAIN_TYPE (parse_tree) == DB_TYPE_VARIABLE
+      || (TP_DOMAIN_COLLATION_FLAG (parse_tree) != TP_DOMAIN_COLL_NORMAL
+	  && !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (decided))))
     {
       return decided != NULL ? decided : parse_tree;
     }
