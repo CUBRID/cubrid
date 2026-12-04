@@ -13916,7 +13916,18 @@ cdc_read_log_data (cdc_log_cursor & cursor, int length, std::vector < char >&out
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_GENERIC_ERROR;
     }
-  out.assign (unzip->log_data, unzip->log_data + unzip->data_length);
+  /* *INDENT-OFF* */
+  try
+    {
+      out.assign (unzip->log_data, unzip->log_data + unzip->data_length);
+    }
+  catch (...)
+    {
+      /* freed on the way out; the caller turns the exception into an error */
+      log_zip_free (unzip);
+      throw;
+    }
+  /* *INDENT-ON* */
   log_zip_free (unzip);
   return NO_ERROR;
 }
