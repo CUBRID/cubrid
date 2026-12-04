@@ -393,6 +393,9 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
     {
       node->node_type = PT_VALUE;
       node->type_enum = PT_TYPE_NULL;
+      /* the value info lies over the name info: clear it, or a flag or a pointer of the name is read as one of the
+       * value (is_false_where, false_query) */
+      memset (&node->info, 0, sizeof (node->info));
     }
 
   if (node->node_type == PT_DOT_ && (name = node->info.dot.arg2) && name->info.name.spec_id == spec->info.spec.id)
@@ -403,8 +406,8 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       node->type_enum = PT_TYPE_NULL;
       /* By changing this node, we need to null the value container so that we protect parts of the code that ignore
        * type_enum set to PT_TYPE_NULL.  This is particularly problematic on PCs since they have different alignment
-       * requirements. */
-      node->info.value.data_value.set = NULL;
+       * requirements. The value info lies over the expression info: clear all of it, as above. */
+      memset (&node->info, 0, sizeof (node->info));
     }
 
   return node;

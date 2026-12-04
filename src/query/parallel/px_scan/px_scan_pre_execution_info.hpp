@@ -67,17 +67,43 @@ namespace parallel_scan
       }
       void record_pre_execution_info (XASL_NODE_ID xasl_id, xasl_node *xptr);
       void apply_pre_execution_info (xasl_node *xptr);
+      /* opens and starts one scan of a worker's clone below its driving scan, on the worker's thread */
+      int open_inner_scan (THREAD_ENTRY *thread_p, xasl_node *clone_root, xasl_node *xptr, val_descr *vd,
+			   QUERY_ID query_id);
+
+      struct injected_precomp
+      {
+	xasl_node *subq;
+	bool had_sq_cache;
+	QFILE_LIST_ID saved_list_id;
+      };
 
       /* precomputed scalar values, keyed by subquery xasl header.id; never operator[] (default-inserts NULL on miss) -- find/at/emplace only. */
       const DB_VALUE *find_precomp_val (XASL_NODE_ID subquery_id) const;
       void capture_precomp_vals (xasl_node *head);
       /* the leader's list of an uncorrelated table subquery it ran before the scan; workers only read it */
       QFILE_LIST_ID *find_precomp_list (XASL_NODE_ID subquery_id) const;
+      /* inject captured precomputed scalar values and table subquery lists into a worker's cloned block (and any
+       * enclosing parent blocks linked via precomp_parent) */
+      int inject_precomp_into_clone (xasl_node *clone_block, std::vector<injected_precomp> &out_injected) const;
+      /* restore injected operands and reset subquery status before clone teardown / retirement */
+      static void restore_precomp_in_clone (std::vector<injected_precomp> &injected);
 
       /* the result lists of the CTEs the leader ran before the scan, keyed by the header.id of the CTE and of its
        * non-recursive part, the nodes their readers' list specs name; find only, as for the precomputed values */
+      struct borrowed_cte
+      {
+	xasl_node *cte;
+	XASL_STATUS cte_status;
+	XASL_STATUS part_status;
+	QFILE_LIST_ID *own_list_id;
+	QFILE_LIST_ID *own_part_list_id;
+      };
       QFILE_LIST_ID *find_cte_list (XASL_NODE_ID xasl_id) const;
       void capture_cte_lists (xasl_node *root);
+      /* bind the leader's executed CTE lists into a worker's clone tree, and restore them before clone teardown */
+      int bind_cte_lists (xasl_node *clone_root, std::vector<borrowed_cte> &out_borrowed) const;
+      static void restore_cte_lists (std::vector<borrowed_cte> &borrowed);
 
     private:
       std::mutex m_mutex;

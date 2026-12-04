@@ -171,9 +171,8 @@
  * scale of the two factors above (a build+probe row pair, 40 + 20, is 0.95 us). Replaces the former
  * HJ_FILE_IO_WEIGHT (0.5 page per input row), which charged rows at a page price. */
 #define HJ_SPLIT_CPU_OVERHEAD_FACTOR 10
-#define HJ_PARTITION_FILL_FACTOR 0.8	/* must match PARTITION_FILL_FACTOR in query_hash_join.c:
-					   the executor spills to a partitioned hash join once the build
-					   entries exceed mem_limit * fill-factor, not the raw mem_limit */
+#define HJ_PARTITION_FILL_FACTOR 0.8	/* the costed join partitions once the build entries exceed
+					   mem_limit * fill-factor, not the raw mem_limit */
 #define HJ_HASH_ENTRY_POS_SIZE 12	/* sizeof (QFILE_TUPLE_SIMPLE_POS): the per-entry tuple-position size
 					   added to sizeof (MHT_HLS_ENTRY) for the spill threshold. The struct is
 					   SERVER/SA-only (query_hash_scan.h) so it cannot be sizeof'd in the
@@ -507,6 +506,7 @@ static void qo_generate_bitmap_heap_scan (QO_INFO * infop, QO_NODE * nodep, QO_N
 					  BITSET * range_terms);
 static int qo_check_groupby_iscan (QO_PLAN * plan, void *arg);
 static void qo_set_use_desc (QO_PLAN * plan);
+static void qo_set_sort_limit_use_desc (QO_PLAN * plan);
 static int qo_set_orderby_skip (QO_PLAN * plan, void *arg);
 static int qo_unset_hint_use_desc_idx (QO_PLAN * plan, void *arg);
 static int qo_validate_indexes_for_orderby (QO_PLAN * plan, void *arg);
@@ -2055,6 +2055,65 @@ qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg)
     }
 
   return NO_ERROR;
+}
+
+/*
+ * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan under a hash join descending when only its
+ *				   reversed key order covers the ORDER BY
+ *
+ * return: void
+ * plan(in): the chosen plan
+ *
+ * note: qo_set_use_desc () decides the direction when the top plan reads its rows in the order of that scan. A hash
+ *	 join keeps no order, so nothing above it decides, while the SORT-LIMIT plan below it still takes its first
+ *	 rows in key order (make_sort_limit_proc ()).
+ */
+static void
+qo_set_sort_limit_use_desc (QO_PLAN * plan)
+{
+  QO_ENV *env = plan->info->env;
+  QO_PLAN *subplan;
+  PT_NODE *sort_list;
+  bool below_hash_join = false;
+  bool is_index_w_prefix;
+
+  while (plan != NULL)
+    {
+      switch (plan->plan_type)
+	{
+	case QO_PLANTYPE_FOLLOW:
+	  plan = plan->plan_un.follow.head;
+	  break;
+
+	case QO_PLANTYPE_JOIN:
+	  below_hash_join = below_hash_join || plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN;
+	  plan = plan->plan_un.join.outer;
+	  break;
+
+	case QO_PLANTYPE_SORT:
+	  subplan = plan->plan_un.sort.subplan;
+	  if (below_hash_join && plan->plan_un.sort.sort_type == SORT_LIMIT
+	      && (qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
+	      && subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE)
+	    {
+	      sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
+	      if (sort_list != NULL)
+		{
+		  if (!pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
+		    {
+		      subplan->plan_un.scan.index->head->use_descending = true;
+		    }
+		  parser_free_tree (QO_ENV_PARSER (env), sort_list);
+		}
+	      return;
+	    }
+	  plan = subplan;
+	  break;
+
+	default:
+	  return;
+	}
+    }
 }
 
 /*
@@ -4214,7 +4273,7 @@ qo_bitmap_heap_gain (QO_PLAN * planp)
     }
   if (qo_is_index_covering_scan (planp) || qo_is_index_iss_scan (planp) || qo_is_index_loose_scan (planp)
       || qo_plan_multi_range_opt (planp) || bitset_is_empty (&(planp->plan_un.scan.terms)) || index_entryp->orderby_skip
-      || index_entryp->groupby_skip || index_entryp->key_limit != NULL)
+      || index_entryp->groupby_skip)
     {
       return 0.0;
     }
@@ -4280,29 +4339,6 @@ qo_scan_fprint (QO_PLAN * plan, FILE * f, int howfar)
     {
       fprintf (f, "\n" INDENTED_TITLE_FMT, (int) howfar, ' ', "index: ");
       fprintf (f, "%s ", plan->plan_un.scan.index->head->constraints->name);
-
-      /* print key limit */
-      if (plan->plan_un.scan.index->head->key_limit)
-	{
-	  PT_NODE *key_limit = plan->plan_un.scan.index->head->key_limit;
-	  PT_NODE *saved_next = key_limit->next;
-	  PARSER_CONTEXT *parser = QO_ENV_PARSER (plan->info->env);
-	  PT_PRINT_VALUE_FUNC saved_func = parser->print_db_value;
-
-	  parser->print_db_value = pt_print_node_value;
-	  if (saved_next)
-	    {
-	      saved_next->next = key_limit;
-	      key_limit->next = NULL;
-	    }
-	  fprintf (f, "keylimit %s ", parser_print_tree_list (parser, saved_next ? saved_next : key_limit));
-	  parser->print_db_value = saved_func;
-	  if (saved_next)
-	    {
-	      key_limit->next = saved_next;
-	      saved_next->next = NULL;
-	    }
-	}
 
       qo_termset_fprint ((plan->info)->env, &plan->plan_un.scan.terms, f);
 
@@ -4423,28 +4459,6 @@ qo_scan_info_internal (QO_PLAN * plan, FILE * f, int howfar, bool parallel_scan)
       separator = ", ";
 
       fprintf (f, "%s%s", separator, plan->plan_un.scan.index->head->constraints->name);
-
-      /* print key limit */
-      if (plan->plan_un.scan.index->head->key_limit)
-	{
-	  PT_NODE *key_limit = plan->plan_un.scan.index->head->key_limit;
-	  PT_NODE *saved_next = key_limit->next;
-	  PARSER_CONTEXT *parser = QO_ENV_PARSER (plan->info->env);
-	  PT_PRINT_VALUE_FUNC saved_func = parser->print_db_value;
-	  parser->print_db_value = pt_print_node_value;
-	  if (saved_next)
-	    {
-	      saved_next->next = key_limit;
-	      key_limit->next = NULL;
-	    }
-	  fprintf (f, "(keylimit %s) ", parser_print_tree_list (parser, saved_next ? saved_next : key_limit));
-	  parser->print_db_value = saved_func;
-	  if (saved_next)
-	    {
-	      key_limit->next = saved_next;
-	      saved_next->next = NULL;
-	    }
-	}
 
       for (i = bitset_iterate (&(plan->plan_un.scan.terms), &bi); i != -1; i = bitset_next_member (&bi))
 	{
@@ -5673,7 +5687,7 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
    * qo_or_extract_key_filters ()) is there for an index on the inner of a nested loop, which takes it
    * below the join.  A hash or merge join has no such index: there the term is implied by the factor it
    * was derived from, which the join evaluates anyway, and a hash join cannot even fetch a function
-   * index expression it reads (make_hashjoin_proc ()).  Drop it there, as make_pred_from_plan () drops
+   * index expression it reads.  Drop it there, as make_pred_from_plan () drops
    * it from a scan no index adopted it on. */
   if (join_method == QO_JOINMETHOD_HASH_JOIN || join_method == QO_JOINMETHOD_MERGE_JOIN)
     {
@@ -5714,6 +5728,11 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 
   qo_plan_compute_cost (plan);
 
+  if (join_method == QO_JOINMETHOD_HASH_JOIN)
+    {
+      plan->need_final_sort = true;
+    }
+
   if (QO_ENV_USE_SORT_LIMIT (info->env) && !plan->has_sort_limit
       && bitset_is_equivalent (&info->env->sort_limit_nodes, &info->nodes))
     {
@@ -5750,11 +5769,6 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
       plan = qo_sort_new (plan, plan->order, SORT_TEMP);
     }
 #endif /* MERGE_ALWAYS_MAKES_LISTFILE */
-
-  if (join_method == QO_JOINMETHOD_HASH_JOIN)
-    {
-      plan->need_final_sort = true;
-    }
 
   bitset_delset (&sarg_out_terms);
 
@@ -7621,10 +7635,10 @@ qo_plan_drives_parallel (QO_PLAN * plan)
  * Note: decided afresh for every hash join, whatever its inputs did. parallel_opt_use, set by
  *	 qo_join_new () before the join is costed, already folds in NO_PARALLEL_HASH_JOIN,
  *	 PARALLEL(0|1), a MERGE query and a join predicate calling a non-PARALLEL_ENABLE method.
- *	 The executor then has two paths: a partitioned join runs build and probe in parallel
- *	 when the larger input list reaches parallel_hash_join_page_threshold
- *	 (hjoin_try_parallel ()), an in-memory one only the probe, when the probe list does
- *	 (hjoin_try_parallel_probe ()). The threshold is the parameter's default (see
+ *	 The cost keeps the two paths of the hash join that wrote both inputs to list files,
+ *	 so that the plans it chose stay: a partitioned join ran build and probe in parallel
+ *	 when the larger input list reached parallel_hash_join_page_threshold, an in-memory one
+ *	 only the probe, when the probe list did. The threshold is the parameter's default (see
  *	 qo_scan_runs_parallel ()).
  */
 static bool
@@ -8499,7 +8513,8 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   outer_build_cpu_cost += HJ_MEM_ALLOC_CONSTANT;
   outer_build_io_cost = outer_pages * QO_COST_SEQ_PAGE;
 
-  /* Partitioned hash join, as hjoin_check_partition () and hjoin_split_qlist () run it: the join
+  /* Partitioned hash join, costed as the join that wrote both inputs to list files ran it, so that
+   * the plans it chose stay: the join
    * partitions once the hash entries of the build input exceed mem_limit * PARTITION_FILL_FACTOR
    * (one decision for the join, made before the build side of an inner join is chosen). Both inputs are then read, hashed and
    * written once into partition files and each partition is read back once, in order. The
@@ -8511,14 +8526,13 @@ qo_hjoin_cost (QO_PLAN * plan_p)
   {
     UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
 
-    /* Per-entry size must mirror hjoin_check_partition() in query_hash_join.c:
-     * ~2 open-addressing slots (load factor) + one entry + a tuple position.
-     * Keep the two in sync. */
+    /* Per-entry size of that join: ~2 open-addressing slots (load factor) + one entry + a tuple
+     * position. */
     UINT64 per_entry_size = 2 * sizeof (MHT_HLS_SLOT) + sizeof (MHT_HLS_ENTRY) + HJ_HASH_ENTRY_POS_SIZE;
 
     double build_cardinality;
 
-    /* the side hjoin_check_partition () sizes the partitions by: the build side the join type fixes
+    /* the side the partitions are sized by: the build side the join type fixes
      * (the inner of a LEFT OUTER, SEMI or ANTI join, the outer of a RIGHT OUTER join), else the smaller */
     if (plan_p->plan_un.join.join_type == JOIN_LEFT
 	|| (plan_p->plan_un.join.join_type == JOIN_INNER && qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE))
@@ -8585,7 +8599,7 @@ qo_hjoin_cost (QO_PLAN * plan_p)
     case JOIN_INNER:
       if (qo_plan_semi_anti_join_type (inner_plan_p) != PT_JOIN_NONE)
 	{
-	  /* semi/anti always builds the inner side (see hjoin_init_context ()) */
+	  /* semi/anti always builds the inner side */
 	  plan_p->variable_cpu_cost += inner_build_cpu_cost;
 	  plan_p->variable_io_cost += inner_build_io_cost;
 	  plan_p->parallel_driven = inner_build_parallel;
@@ -11842,7 +11856,6 @@ qo_prepare_distinct_info (QO_PLANNER * planner)
 {
   QO_ENV *env = planner->env;
   QO_NODE *node;
-  QO_NODE_INDEX *node_index;
   QO_INFO *node_info, *distinct_info;
   QO_PLAN *node_plan, *distinct_plan;
   QO_TERM *term;
@@ -11850,7 +11863,7 @@ qo_prepare_distinct_info (QO_PLANNER * planner)
   BITSET_ITERATOR si;
   double distinct_rows;
   bool ndv_known, eligible;
-  int i, j, t, sg;
+  int i, t, sg;
 
   if (planner->distinct_info == NULL)
     {
@@ -11864,18 +11877,6 @@ qo_prepare_distinct_info (QO_PLANNER * planner)
   if (QO_ENV_PT_TREE (env)->info.query.q.select.hint & (PT_HINT_ORDERED | PT_HINT_LEADING))
     {
       goto exit;
-    }
-
-  for (i = 0; i < (signed) planner->N; i++)
-    {
-      node_index = QO_NODE_INDEXES (&planner->node[i]);
-      for (j = 0; node_index != NULL && j < QO_NI_N (node_index); j++)
-	{
-	  if (QO_NI_ENTRY (node_index, j)->head->key_limit != NULL)
-	    {
-	      goto exit;
-	    }
-	}
     }
 
   for (i = 0; i < (signed) planner->N; i++)
@@ -12586,13 +12587,12 @@ qo_examine_hash_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_I
 		      int idx_join_cand)
 {
   QO_PLAN *outer_plan, *inner_plan;
-  QO_NODE *outer_node, *inner_node;
+  QO_NODE *inner_node;
   PT_HINT_ENUM hint;
-  QO_NODE_INDEX *node_index;
   QO_TERM *term;
   BITSET_ITERATOR bitset_iter;
   int bitset_index;
-  int i, n = 0;
+  int n = 0;
 
   UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
   if (mem_limit <= 0)
@@ -12642,7 +12642,7 @@ qo_examine_hash_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_I
 	}
     }
 
-  /* inner_node is the single-class inner used for the key-limit / index checks below. */
+  /* inner_node is the single-class inner used for the checks below. */
   inner_node = QO_ENV_NODE (inner->env, bitset_first_member (&(inner->nodes)));
 
   /* The parser rejects a subquery in an ON clause, but view merging can bring one in.
@@ -12718,37 +12718,6 @@ qo_examine_hash_join (QO_INFO * info, JOIN_TYPE join_type, QO_INFO * outer, QO_I
   if (QO_ENV_PT_TREE (info->env)->flag.is_click_counter)
     {
       goto exit;		/* give up */
-    }
-
-  /* Check if a key limit is set. */
-  node_index = QO_NODE_INDEXES (inner_node);
-  if (node_index != NULL)
-    {
-      for (i = 0; i < QO_NI_N (node_index); i++)
-	{
-	  if (QO_NI_ENTRY (node_index, i)->head->key_limit != NULL)
-	    {
-	      goto exit;	/* give up */
-	    }
-	}
-    }
-
-  for (bitset_index = bitset_iterate (&outer->nodes, &bitset_iter); bitset_index != -1;
-       bitset_index = bitset_next_member (&bitset_iter))
-    {
-      outer_node = QO_ENV_NODE (outer->env, bitset_index);
-
-      node_index = QO_NODE_INDEXES (outer_node);
-      if (node_index != NULL)
-	{
-	  for (i = 0; i < QO_NI_N (node_index); i++)
-	    {
-	      if (QO_NI_ENTRY (node_index, i)->head->key_limit != NULL)
-		{
-		  goto exit;	/* give up */
-		}
-	    }
-	}
     }
 
   outer_plan = qo_find_best_list_input_on_info (outer, QO_UNORDERED);
@@ -15882,6 +15851,7 @@ qo_search_planner (QO_PLANNER * planner)
     {
       qo_set_use_desc (plan);
     }
+  qo_set_sort_limit_use_desc (plan);
 
   tree = QO_ENV_PT_TREE (planner->env);
   assert (tree != NULL);
@@ -19821,7 +19791,15 @@ qo_plan_compute_iscan_sort_list (QO_PLAN * root, PT_NODE * group_by, bool * is_i
 	  break;
 
 	case QO_PLANTYPE_JOIN:
-	  plan = plan->plan_un.join.outer;
+	  if (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN)
+	    {
+	      /* Streaming hash join may swap, spill, or execute in parallel, so it does not preserve outer order. */
+	      plan = NULL;
+	    }
+	  else
+	    {
+	      plan = plan->plan_un.join.outer;
+	    }
 	  break;
 
 	case QO_PLANTYPE_SORT:
@@ -21219,11 +21197,8 @@ qo_check_hjoin_for_parallel_opt (QO_PLAN * plan)
    * classified as during/after join terms but stay in sarged_terms, and qo_init_projection_info () moves any of them
    * whose columns both children project into the hash join proc's after_join_pred, which the workers evaluate.
    *
-   * hash_terms are excluded on purpose: the key expressions are materialized into the child buildlist outputs and the
-   * workers read them by tuple position, so an SP in them never executes on a worker (its evaluation is governed by the
-   * scan-path judge). A child hash join can compute them in its own probe loop instead, and the child buildlist passes
-   * its result through, but hjoin_change_to_merge_type_list () leaves them to the child buildlist when the child join
-   * runs in parallel and an SP in them is not PARALLEL_ENABLE.
+   * hash_terms are excluded on purpose: a key expression is evaluated by the scan that probes or builds with it, and
+   * an SP in it is judged with that scan (the scan-path judge reads the probe keys too).
    */
   term_sets[0] = &plan->plan_un.join.during_join_terms;
   term_sets[1] = &plan->plan_un.join.after_join_terms;
