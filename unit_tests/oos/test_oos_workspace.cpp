@@ -284,10 +284,17 @@ TEST_F (OosWorkspaceTest, StandaloneLoaderStoresOos)
 
 TEST_F (OosWorkspaceTest, LoaderRejectsEveryBigoneUserRecord)
 {
-  sql ("CREATE TABLE t_guard(a BIT(140000), b BIT VARYING); "
-       "CREATE TABLE t_plain(a BIT(140000)); COMMIT;\n");
-  load ("%class t_guard (a b)\nB'1' X'" + payload + "'\n", {}, "maximum record size");
-  load ("%class t_plain (a)\nB'1'\n", {}, "maximum record size");
+  /* a fixed-length part over one page is rejected at CREATE, so a FORCE_INLINE value, which cannot move to OOS,
+   * makes the record larger than one page */
+  std::string bigone;
+  for (int i = 0; i < 4; ++i)
+    {
+      bigone += payload;
+    }
+  sql ("CREATE TABLE t_guard(a BIT VARYING STORAGE FORCE_INLINE, b BIT VARYING); "
+       "CREATE TABLE t_plain(a BIT VARYING STORAGE FORCE_INLINE); COMMIT;\n");
+  load ("%class t_guard (a b)\nX'" + bigone + "' X'" + payload + "'\n", {}, "maximum record size");
+  load ("%class t_plain (a)\nX'" + bigone + "'\n", {}, "maximum record size");
   for (const std::string table :
        {"t_guard", "t_plain"
        })

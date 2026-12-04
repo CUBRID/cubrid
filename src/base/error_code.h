@@ -1842,7 +1842,9 @@
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
-#define ER_LAST_ERROR                               -1428
+#define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1428
+
+#define ER_LAST_ERROR                               -1429
 
 /*
  * CAUTION!
