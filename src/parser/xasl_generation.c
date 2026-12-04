@@ -27055,15 +27055,21 @@ pt_to_pred_with_context (PARSER_CONTEXT * parser, PT_NODE * predicate, PT_NODE *
  * with set_host_var on the constant folding replaces a host variable by its bound value
  * (DATE'2024-01-31' + ? becomes DATE'2024-02-01'). Every later execution of the cached XASL would then
  * use the first values. Translate the query with the host variables unbound, as PREPARE does.
+ *
+ * A cache hit skips this translation and binds only the auto-parameters of the statement's own translation, so this
+ * one must add none: a subquery it builds (the NOT IN null guard) keeps its constants.
  */
 static PT_NODE *
 pt_translate_dml_query_unbound (PARSER_CONTEXT * parser, PT_NODE * query)
 {
   PT_NODE *result;
   int save_set_host_var = parser->flag.set_host_var;
+  bool save_skip_auto_parameterize = parser->flag.is_skip_auto_parameterize;
 
   parser->flag.set_host_var = 0;
+  parser->flag.is_skip_auto_parameterize = 1;
   result = mq_translate (parser, query);
+  parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
   parser->flag.set_host_var = save_set_host_var;
 
   return result;
