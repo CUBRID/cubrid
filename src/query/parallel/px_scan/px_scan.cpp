@@ -26,6 +26,7 @@
 #include "object_primitive.h"
 #include "perf_monitor.h"
 #include "query_evaluator.h"
+#include "query_hash_lookup.hpp"
 #include "query_hash_join.h"
 #include "error_context.hpp"
 #include "query_executor.h"
@@ -1924,19 +1925,17 @@ namespace parallel_scan
       {
 	/* an uncorrelated list subquery of an IN or NOT IN term whose list can get a hash: build its hash here, before
 	 * start_tasks (), so the workers find it on the leader's node (bind_lookup_lists ()) in place of building a hash
-	 * each. The blocks are those whose lists the workers borrow (inject_precomp_into_clone ()): a hash join input's
-	 * term reads a subquery of the enclosing block */
-	for (XASL_NODE *block = m_xasl; block != nullptr; block = block->precomp_parent)
+	 * each. The subqueries are those of the terms the scans evaluate, which may belong to the enclosing block (a
+	 * hash join input's term): a sibling block another thread executes reads none of them */
+	for (XASL_NODE *node = m_xasl; node != nullptr; node = node->scan_ptr)
 	  {
-	    for (XASL_NODE *node = block; node != nullptr; node = node->scan_ptr)
+	    int error = hash_lookup_for_each_subquery (node, [this] (XASL_NODE *subquery)
+	    {
+	      return eval_hash_lookup_prepare (m_thread_p, subquery);
+	    });
+	    if (error != NO_ERROR)
 	      {
-		for (XASL_NODE *subquery = node->aptr_list; subquery != nullptr; subquery = subquery->next)
-		  {
-		    if (eval_hash_lookup_prepare (m_thread_p, subquery) != NO_ERROR)
-		      {
-			return S_ERROR;
-		      }
-		  }
+		return S_ERROR;
 	      }
 	  }
 

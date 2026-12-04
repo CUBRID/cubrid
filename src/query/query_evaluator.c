@@ -1172,14 +1172,17 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
  *   - The hash hash_lookup_get () gives is left unused: the hash is the subquery's, and the lookups get it themselves.
  *
  * Steps:
- *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, a subquery
- *           eval_is_hash_lookup_subquery () refuses, or a comparison hash_lookup_comparable () refuses.
+ *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, or a subquery
+ *           eval_is_hash_lookup_subquery () refuses.
  *   Step 2: leave a subquery that has not executed, an empty list, or one eval_is_hash_lookup_candidate () refuses by
  *           its column count.
- *   Step 3: build the hash (hash_lookup_get ()).
+ *   Step 3: build the hash (hash_lookup_get ()); a comparison hash_lookup_comparable () refuses gets a table with no
+ *           hash, which the lookups read the list through.
  *
  * Reason:
- *   The workers then share the hash (hash_lookup_bind_clone ()) in place of building one each.
+ *   - The workers then share the hash (hash_lookup_bind_clone ()) in place of building one each.
+ *   - Every term a lookup can reach gets its table here, so the leader makes none after its workers start and read
+ *     its node.
  */
 int
 eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
@@ -1212,12 +1215,6 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
       return NO_ERROR;
     }
 
-  eval_resolved_elements (et_alsm, &elements);
-  if (!hash_lookup_comparable (elements.all))
-    {
-      return NO_ERROR;
-    }
-
   /* Step 2: the list the subquery made */
   if (CHECK_REGU_VARIABLE_XASL_STATUS (et_alsm->elemset) != XASL_SUCCESS)
     {
@@ -1231,6 +1228,7 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
     }
 
   /* Step 3: build the hash */
+  eval_resolved_elements (et_alsm, &elements);
   return hash_lookup_get (thread_p, subquery, list_id, elements.all, &lookup);
 }
 

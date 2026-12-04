@@ -127,4 +127,36 @@ hash_lookup_clear_stats (xasl_node *xasl)
     }
 }
 
+/* call fn (subquery) for each subquery whose hash lookup term the node evaluates, in its scans' filters and elsewhere
+ * (placement); the first error fn returns ends the walk */
+template <typename Func>
+inline int
+hash_lookup_for_each_subquery (xasl_node *node, Func &&fn)
+{
+  assert (node != NULL);
+
+  if (node->hash_lookup_info == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  for (xasl_node *subquery_list :
+       {
+	       node->hash_lookup_info->placement.scanned,
+	       node->hash_lookup_info->placement.unscanned
+       })
+    {
+      for (xasl_node *subquery = subquery_list; subquery != NULL; subquery = subquery->hash_lookup_info->placement.next)
+	{
+	  int error = fn (subquery);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
 #endif /* _QUERY_HASH_LOOKUP_HPP_ */
