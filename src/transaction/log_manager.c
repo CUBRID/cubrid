@@ -17045,9 +17045,92 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
   return ER_CDC_INVALID_LOG_LSA;
 }
 
+/*
+ * cdc_first_lsa_of_archive - The first log record that starts in archive volume arv_num
+ *
+ * return: NO_ERROR, or ER_FAILED when the volume cannot be read
+ *
+ *   arv_num(in): archive volume number
+ *   first_lsa(out): LSA of that record
+ */
+static int
+cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_lsa)
+{
+  char hdr_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *hdr_pgptr = (LOG_PAGE *) PTR_ALIGN (hdr_pgbuf, MAX_ALIGNMENT);
+  LOG_PAGE *log_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  char arv_name[PATH_MAX];
+  LOG_PAGEID fpageid = NULL_PAGEID;
+  LOG_PAGEID pageid;
+  int npages = 0;
+  int vdes;
+
+  LSA_SET_NULL (first_lsa);
+
+  LOG_CS_ENTER_READ_MODE (thread_p);
+  LOG_ARCHIVE_CS_ENTER (thread_p);
+  if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == arv_num)
+    {
+      fpageid = log_Gl.archive.hdr.fpageid;
+      npages = log_Gl.archive.hdr.npages;
+    }
+  else
+    {
+      fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, arv_num);
+      /* a descriptor someone else mounted would be closed under them by the dismount below */
+      if (fileio_is_volume_exist (arv_name) && fileio_find_volume_descriptor_with_label (arv_name) == NULL_VOLDES)
+	{
+	  vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
+	  if (vdes != NULL_VOLDES)
+	    {
+	      if (fileio_read (thread_p, vdes, hdr_pgptr, 0, LOG_PAGESIZE) != NULL)
+		{
+		  fpageid = ((LOG_ARV_HEADER *) hdr_pgptr->area)->fpageid;
+		  npages = ((LOG_ARV_HEADER *) hdr_pgptr->area)->npages;
+		}
+	      fileio_dismount (thread_p, vdes);
+	    }
+	}
+    }
+  LOG_ARCHIVE_CS_EXIT (thread_p);
+
+  /* the first pages may only carry the end of a record that began in the previous volume */
+  for (pageid = fpageid; pageid != NULL_PAGEID && pageid < fpageid + npages; pageid++)
+    {
+      if (logpb_fetch_from_archive (thread_p, pageid, log_pgptr, NULL, NULL, false) == NULL)
+	{
+	  break;
+	}
+      if (log_pgptr->hdr.offset != NULL_OFFSET)
+	{
+	  first_lsa->pageid = pageid;
+	  first_lsa->offset = log_pgptr->hdr.offset;
+	  break;
+	}
+    }
+  LOG_CS_EXIT (thread_p);
+
+  er_clear ();
+  return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
+}
+
 int
 cdc_set_extraction_lsa (LOG_LSA * lsa)
 {
+  LOG_LSA kept_from = LSA_INITIALIZER;
+
+  /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
+   * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
+   * keep it until they are known. */
+  if (LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
+      && cdc_first_lsa_of_archive (thread_get_thread_entry_info (), LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr),
+				   &kept_from) == NO_ERROR && LSA_LT (&kept_from, lsa))
+    {
+      LSA_COPY (&cdc_Gl.resume_lsa, lsa);
+      LSA_COPY (&cdc_Gl.resume_keep_lsa, &kept_from);
+    }
+
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_COPY (&cdc_Gl.producer.next_extraction_lsa, lsa);
   /* Resuming from the end of what was handed out, the producer can learn again which logs before lsa a later DML
