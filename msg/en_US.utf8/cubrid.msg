@@ -1574,7 +1574,13 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Last Error
+1433 Log archives cannot be removed: vacuum waits for transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s), which has been open since before them. It keeps %6$d archive(s) beyond log_max_archives.
+
+1434 Log archives cannot be removed: transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s) has not committed, and they are needed to roll it back. It keeps %6$d archive(s) beyond log_max_archives.
+
+1435 Transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s) is aborted: it keeps %6$d log archive(s) beyond log_max_archives from being removed, more than log_max_archives_held_by_transaction (%7$d).
+
+1436 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

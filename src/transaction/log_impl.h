@@ -1198,6 +1198,11 @@ extern int logtb_set_num_loose_end_trans (THREAD_ENTRY * thread_p);
 extern void logtb_rv_read_only_map_undo_tdes (THREAD_ENTRY * thread_p,
 					      const std::function < void (const log_tdes &) > map_func);
 extern void logtb_find_smallest_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
+#if defined (SERVER_MODE)
+extern int logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA * head_lsa);
+extern int logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID * mvccid);
+extern bool logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid);
+#endif /* SERVER_MODE */
 extern void logtb_find_smallest_and_largest_active_pages (THREAD_ENTRY * thread_p, LOG_PAGEID * smallest,
 							  LOG_PAGEID * largest);
 extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);

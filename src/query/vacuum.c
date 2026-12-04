@@ -373,6 +373,11 @@ struct vacuum_data
     vacuum_shutdown_sequence shutdown_sequence;
     bool is_archive_removal_safe;	/* Set to true after keep_from_log_pageid is updated. */
 
+    /* The block the master could not pass at its last iteration because an open transaction may still see its
+     * MVCCIDs, and the oldest visible MVCCID it compared with. VACUUM_NULL_LOG_BLOCKID when it was not stopped so. */
+    std::atomic<VACUUM_LOG_BLOCKID> blocked_blockid;
+    std::atomic<MVCCID> blocked_oldest_visible_mvccid;
+
     LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts. It will be used to go backward in the log
 				   * if data on log blocks must be recovered.
 				   */
@@ -393,6 +398,8 @@ struct vacuum_data
       , is_loaded (false)
       , shutdown_sequence ()
       , is_archive_removal_safe (false)
+      , blocked_blockid (VACUUM_NULL_LOG_BLOCKID)
+      , blocked_oldest_visible_mvccid (MVCCID_NULL)
       , recovery_lsa (LSA_INITIALIZER)
       , is_restoredb_session (false)
   #if defined (SA_MODE)
@@ -3356,11 +3363,19 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
 
   vacuum_er_log (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_JOBS, "Start searching jobs at " vacuum_job_cursor_print_format,
                  vacuum_job_cursor_print_args (m_cursor));
+  bool is_blocked_by_oldest_visible = false;
   for (; m_cursor.is_valid () && !should_interrupt_iteration (); m_cursor.increment_blockid ())
     {
       if (!is_cursor_entry_ready_to_vacuum ())
         {
           // next entries cannot be ready if current entry is not ready; stop this iteration
+          if (m_cursor.get_current_entry ().newest_mvccid >= m_oldest_visible_mvccid)
+            {
+              // an open transaction stops vacuum here; the archive purger reports it. see vacuum_get_blocking_mvccid.
+              is_blocked_by_oldest_visible = true;
+              vacuum_Data.blocked_oldest_visible_mvccid.store (m_oldest_visible_mvccid);
+              vacuum_Data.blocked_blockid.store (m_cursor.get_current_entry ().get_blockid ());
+            }
           break;
         }
 
@@ -3375,6 +3390,10 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
         {
 	  decrease_outstanding_job (m_cursor.force_data_update ());
         }
+    }
+  if (!is_blocked_by_oldest_visible)
+    {
+      vacuum_Data.blocked_blockid.store (VACUUM_NULL_LOG_BLOCKID);
     }
   m_cursor.unload ();
 #if !defined (NDEBUG)
@@ -6120,6 +6139,29 @@ vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p)
     }
 #endif /* defined (SA_MODE) */
   return vacuum_Data.keep_from_log_pageid;
+}
+
+/*
+ * vacuum_get_blocking_mvccid () - Is the first log page vacuum keeps (vacuum_min_log_pageid_to_keep) kept because of an
+ *                                 open transaction, and not because vacuum is merely behind?
+ *
+ * return    : MVCCID_NULL if not. Otherwise the oldest visible MVCCID that stops vacuum: a transaction whose snapshot
+ *             or own MVCCID is not newer than it is what vacuum waits for.
+ *
+ * NOTE: true only when every block before the one the master could not pass has been vacuumed, so the log kept for
+ *       vacuum starts exactly at the block an open transaction holds back.
+ */
+MVCCID
+vacuum_get_blocking_mvccid (void)
+{
+  VACUUM_LOG_BLOCKID blocked_blockid = vacuum_Data.blocked_blockid.load ();
+
+  if (blocked_blockid == VACUUM_NULL_LOG_BLOCKID
+      || VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blocked_blockid) != vacuum_Data.keep_from_log_pageid)
+    {
+      return MVCCID_NULL;
+    }
+  return vacuum_Data.blocked_oldest_visible_mvccid.load ();
 }
 
 /*

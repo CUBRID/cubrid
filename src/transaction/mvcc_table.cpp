@@ -660,6 +660,18 @@ mvcctable::get_global_oldest_visible () const
   return m_oldest_visible.load ();
 }
 
+// the lowest MVCCID the snapshot of the transaction may see, or MVCCID_NULL if it holds none. A racy read, for reports.
+MVCCID
+mvcctable::get_transaction_lowest_visible (int tran_index) const
+{
+  if (tran_index < 0 || (size_t) tran_index >= m_transaction_lowest_visible_mvccids_size)
+    {
+      return MVCCID_NULL;
+    }
+  MVCCID mvccid = m_transaction_lowest_visible_mvccids[tran_index].load ();
+  return MVCCID_IS_NORMAL (mvccid) ? mvccid : MVCCID_NULL;
+}
+
 MVCCID
 mvcctable::update_global_oldest_visible ()
 {

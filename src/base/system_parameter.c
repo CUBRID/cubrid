@@ -500,6 +500,8 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 
 #define PRM_NAME_FORCE_REMOVE_LOG_ARCHIVES "force_remove_log_archives"
 
+#define PRM_NAME_LOG_MAX_ARCHIVES_HELD_BY_TRAN "log_max_archives_held_by_transaction"
+
 #define PRM_NAME_REMOVE_LOG_ARCHIVES_INTERVAL "remove_log_archive_interval_in_secs"
 
 #define PRM_NAME_LOG_NO_LOGGING "no_logging"
@@ -5885,6 +5887,19 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 2}},
    {false, {.i = 50}},
    {false, {.i = 0}},		/* 0 disables */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  /* a transaction that keeps more log archives than this beyond log_max_archives, for its rollback or because vacuum
+   * waits for its snapshot, is aborted by the server. INT_MAX (the default) never aborts. Changeable on-line. */
+  {PRM_ID_LOG_MAX_ARCHIVES_HELD_BY_TRAN,
+   PRM_NAME_LOG_MAX_ARCHIVES_HELD_BY_TRAN,
+   (PRM_FOR_SERVER | PRM_USER_CHANGE),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = INT_MAX}},
+   {false, {.i = INT_MAX}},
+   NULL_SYSPRM_PARAM_VALUE, {false, {.i = 1}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
