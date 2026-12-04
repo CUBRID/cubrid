@@ -6688,12 +6688,11 @@ pt_is_string_argument (const PT_OP_TYPE op, const int arg_index)
   for (int i = 0; i < def.overloads_count; i++)
     {
       const EXPRESSION_SIGNATURE *sig = &def.overloads[i];
-      const PT_ARG_TYPE *arg =
-	arg_index == 0 ? &sig->arg1_type : arg_index == 1 ? &sig->arg2_type : &sig->arg3_type;
+      const PT_ARG_TYPE *arg = arg_index == 0 ? &sig->arg1_type : arg_index == 1 ? &sig->arg2_type : &sig->arg3_type;
       const bool takes_string = arg->type == pt_arg_type::NORMAL ? PT_IS_CHAR_STRING_TYPE (arg->val.type)
 	: arg->type == pt_arg_type::GENERIC && (arg->val.generic_type == PT_GENERIC_TYPE_STRING
-						 || arg->val.generic_type == PT_GENERIC_TYPE_STRING_VARYING
-						 || arg->val.generic_type == PT_GENERIC_TYPE_CHAR);
+						|| arg->val.generic_type == PT_GENERIC_TYPE_STRING_VARYING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_CHAR);
       if (!takes_string)
 	{
 	  return false;
