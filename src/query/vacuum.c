@@ -718,6 +718,9 @@ static int vacuum_heap_prepare_oos_vfid (THREAD_ENTRY * thread_p, VACUUM_HEAP_HE
 static int vacuum_heap_record_insid_and_prev_version (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper);
 static int vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 			       VACUUM_OOS_EMPTIED_PAGES * oos_emptied_pages_out);
+static void vacuum_heap_release_record_pages (THREAD_ENTRY * thread_p, void *helper_arg);
+static int vacuum_heap_commit_oos_sysop (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
+					 VACUUM_OOS_EMPTIED_PAGES * oos_emptied_pages_out);
 static int vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper, const VFID * vfid);
 static void vacuum_heap_page_log_and_reset (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 					    bool update_best_space_stat, bool unlatch_page);
@@ -2679,8 +2682,8 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
       vacuum_log_redoundo_vacuum_record (thread_p, helper->forward_page, helper->forward_oid.slotid, &helper->record,
 					 true);
 
-      /* Keep the forward page fixed until the sysop ends. Until then, an abort or the restart undo of this sysop
-       * puts REC_NEWHOME back into the vacuumed slot, so no other transaction may reuse the slot. */
+      /* Keep the forward page fixed until the sysop can no longer be rolled back. Until then, an abort or the restart
+       * undo of this sysop puts REC_NEWHOME back into the vacuumed slot, so no other transaction may reuse the slot. */
       pgbuf_set_dirty (thread_p, helper->forward_page, DONT_FREE);
 
       /* Record the OOS chains (if any) as a reclaim intent of this sysop; its commit reclaims them. */
@@ -2700,9 +2703,20 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
        * checkpoint, which flushes this latched page and writes the map */
       heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
 
-      vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, oos_emptied_pages_out);
-
-      pgbuf_unfix_and_init (thread_p, helper->forward_page);
+      if (has_oos)
+	{
+	  /* releases the home and forward pages before the reclaim runs, then fixes the home page again */
+	  int error_code = vacuum_heap_commit_oos_sysop (thread_p, helper, oos_emptied_pages_out);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	}
+      else
+	{
+	  log_sysop_commit (thread_p);
+	  pgbuf_unfix_and_init (thread_p, helper->forward_page);
+	}
 
       VACUUM_PERF_HEAP_TRACK_LOGGING (thread_p, helper);
 
@@ -2769,7 +2783,11 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 	  /* as for REC_RELOCATION above */
 	  heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
 
-	  vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, oos_emptied_pages_out);
+	  int error_code = vacuum_heap_commit_oos_sysop (thread_p, helper, oos_emptied_pages_out);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
 	}
       else
 	{
@@ -2790,6 +2808,73 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
   assert (helper->forward_page == NULL);
 
   VACUUM_PERF_HEAP_TRACK_EXECUTE (thread_p, helper);
+
+  return NO_ERROR;
+}
+
+/*
+ * vacuum_heap_release_record_pages () - Unfix the heap pages of the record being removed (LOG_SYSOP_RELEASE_FUNC).
+ *
+ * return	   : Void.
+ * thread_p (in)   : Thread entry.
+ * helper_arg (in) : Vacuum heap helper.
+ */
+static void
+vacuum_heap_release_record_pages (THREAD_ENTRY * thread_p, void *helper_arg)
+{
+  VACUUM_HEAP_HELPER *helper = (VACUUM_HEAP_HELPER *) helper_arg;
+
+  if (helper->forward_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, helper->forward_page);
+    }
+  if (helper->home_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, helper->home_page);
+    }
+}
+
+/*
+ * vacuum_heap_commit_oos_sysop () - Commit the sysop that removed a record with OOS values, and fix the home page
+ *				     again.
+ *
+ * return		       : Error code. On error the home page is not fixed.
+ * thread_p (in)	       : Thread entry.
+ * helper (in)		       : Vacuum heap helper. Its home page, and its forward page if any, are fixed on entry; on
+ *				 success only the home page is fixed.
+ * oos_emptied_pages_out (out) : OOS pages the sysop's reclaim emptied are appended, each once.
+ *
+ * The commit runs the reclaim postpone, which deletes every chunk of the record's OOS chains. The heap pages are
+ * released before it runs, as soon as LOG_SYSOP_START_POSTPONE makes the removal final: until then an abort or restart
+ * undo would write the removed slots back, so no other transaction may take them (CBRD-27858), but after it nothing
+ * is written back. Holding the pages through the reclaim would make every transaction that needs them wait for it,
+ * and when the home page is the heap header page, that includes every INSERT that allocates a heap page or
+ * synchronizes the best space (CBRD-28022).
+ */
+static int
+vacuum_heap_commit_oos_sysop (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
+			      VACUUM_OOS_EMPTIED_PAGES * oos_emptied_pages_out)
+{
+  int error_code = NO_ERROR;
+
+  assert (helper->home_page != NULL);
+
+  vacuum_oos_sysop_commit_collecting_emptied_pages (thread_p, vacuum_heap_release_record_pages, helper,
+						    oos_emptied_pages_out);
+  assert (helper->home_page == NULL && helper->forward_page == NULL);
+
+  /* the next records of the page, and the page vacuum status, need the home page */
+  helper->home_page = pgbuf_fix (thread_p, &helper->home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  if (helper->home_page == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "Failed to fix page %d|%d.", VPID_AS_ARGS (&helper->home_vpid));
+      return error_code;
+    }
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, helper->home_page, PAGE_HEAP);
+#endif /* !NDEBUG */
 
   return NO_ERROR;
 }

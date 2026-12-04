@@ -205,6 +205,7 @@ static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
 static std::vector<VFID> oos_Test_created_files;
 static std::mutex oos_Test_created_files_mutex;
 static void (*oos_Test_reclaim_fail_stop_hook) (int error) = NULL;
+static std::atomic<void (*) (THREAD_ENTRY *thread_p)> oos_Test_reclaim_postpone_hook { NULL };
 /* UPDATE drop postpones that still append their notification before the process stops; 0 when disarmed. */
 static std::atomic<int> oos_Test_exit_after_update_drop_notifications { 0 };
 static int oos_Test_exit_after_update_drop_notifications_code = 0;
@@ -4269,6 +4270,14 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
       return NO_ERROR;
     }
 
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  void (*postpone_hook) (THREAD_ENTRY *) = oos_Test_reclaim_postpone_hook.load ();
+  if (postpone_hook != NULL)
+    {
+      postpone_hook (thread_p);
+    }
+#endif
+
   /* A commit is not interruptible: an interrupt here would stop the server. For the same reason the page latches
    * wait even for a no-wait transaction (lock timeout 0), which would otherwise get a conditional latch and fail on
    * a busy page. */
@@ -5199,6 +5208,12 @@ void
 oos_test_set_reclaim_fail_stop_hook (void (*hook) (int error))
 {
   oos_Test_reclaim_fail_stop_hook = hook;
+}
+
+void
+oos_test_set_reclaim_postpone_hook (void (*hook) (THREAD_ENTRY *thread_p))
+{
+  oos_Test_reclaim_postpone_hook = hook;
 }
 
 void

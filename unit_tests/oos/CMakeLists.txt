@@ -472,6 +472,15 @@ set_tests_properties(test_oos_real_vacuum_reclaim_fault
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# Vacuum releases the heap pages of a removed row before the row's OOS reclaim runs, so an INSERT that needs the heap
+# header does not wait for the reclaim (CBRD-28022). A unit-test hook holds the reclaim.
+add_test(NAME test_oos_real_vacuum_reclaim_hold
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumReclaimHold.*
+)
+set_tests_properties(test_oos_real_vacuum_reclaim_hold
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
 # test_oos_update_reuse_server updates rows of user tables, which a SERVER_MODE binary booted without a client cannot
 # create; this fixture creates them in unittestdb in standalone mode (CBRD-27230).
 add_test(NAME oos_setup_update_reuse_tables
