@@ -209,6 +209,7 @@ static LOG_ZIP_SIZE_T
 log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
 {
   INT16 type;
+  int repid_and_flag_bits;
   LOG_ZIP_SIZE_T offset;
 
   if (length < (LOG_ZIP_SIZE_T) (sizeof (INT16) + OR_MVCC_REP_SIZE))
@@ -222,7 +223,9 @@ log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
       return -1;
     }
 
-  offset = (LOG_ZIP_SIZE_T) sizeof (INT16) + OR_HEADER_SIZE ((const char *) data + sizeof (INT16));
+  /* the record follows the 2 bytes of its type, so its header is not aligned: read the flags from a copy */
+  memcpy (&repid_and_flag_bits, (const char *) data + sizeof (INT16), OR_MVCC_REP_SIZE);
+  offset = (LOG_ZIP_SIZE_T) sizeof (INT16) + OR_HEADER_SIZE (&repid_and_flag_bits);
   if (length < offset)
     {
       return -1;
