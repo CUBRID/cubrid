@@ -393,8 +393,8 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 }
 
 /*
- * The statement cache: compilations of statements the client closed, for a later PREPARE of the same text on this
- * connection (stmt_cache::store). ux_stmt_cache_keep () decides what is kept.
+ * The statement cache: compilations of statements the client closed or its stored routines freed, for a later PREPARE
+ * of the same text on this connection (stmt_cache::store). cas_execute.c decides what is kept, under which variant.
  */
 static STMT_CACHE_STORE *stmt_cache_store = NULL;
 
@@ -417,17 +417,10 @@ stmt_cache_get (void)
   return stmt_cache_store;
 }
 
-/* the PREPARE flag and the auto commit mode change the compilation or its reply */
-static int
-stmt_cache_variant (char flag, char auto_commit_mode)
-{
-  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
-}
-
 /* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
  * cache is on, as hm_stmt_cache_keep (). */
 void *
-hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error)
+hm_stmt_cache_take (const char *sql, int variant, int *error)
 {
   STMT_CACHE_STORE *store = stmt_cache_get ();
 
@@ -436,16 +429,17 @@ hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *erro
       *error = NO_ERROR;
       return NULL;
     }
-  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode), error);
+  return store->take (sql, variant, error);
 }
 
-/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep (),
+ * ux_routine_stmt_cache_keep ()) */
 void
-hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session)
+hm_stmt_cache_keep (const char *sql, int variant, void *session)
 {
   /* a session with a record was recorded by the store, which is never freed */
   assert (stmt_cache_store != NULL);
-  stmt_cache_store->keep (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+  stmt_cache_store->keep (sql, variant, (DB_SESSION *) session);
 }
 
 void
@@ -459,13 +453,13 @@ hm_stmt_cache_clear (void)
 
 /* called only while the cache is on, as hm_stmt_cache_keep () */
 void
-hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session)
+hm_stmt_cache_record (const char *sql, int variant, void *session)
 {
   STMT_CACHE_STORE *store = stmt_cache_get ();
 
   if (store != NULL)
     {
-      store->make_record (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+      store->make_record (sql, variant, (DB_SESSION *) session);
     }
 }
 
