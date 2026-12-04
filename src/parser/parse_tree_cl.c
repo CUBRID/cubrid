@@ -1967,8 +1967,9 @@ binarygetin (PARSER_CONTEXT * p)
 int
 pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-#define INITIAL_EXTENT 512
-#define DELTA          512
+  /* most parses push one statement, so the stack starts small and doubles as it fills; an outgrown stack stays in
+   * the parser's memory until parser_free_parser */
+#define INITIAL_EXTENT 16
 
   int new_siz, old_siz;
   PT_NODE **new_stk;
@@ -1983,7 +1984,7 @@ pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       /* expand the node_stack */
       old_siz = parser->stack_size;
-      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz + DELTA;
+      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz * 2;
       new_stk = (PT_NODE **) parser_alloc (parser, new_siz * sizeof (PT_NODE *));
       if (!new_stk)
 	{
@@ -6297,6 +6298,16 @@ pt_print_alter_one_clause (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, " comment = ");
       q = pt_append_varchar (parser, q, r1);
       break;
+    case PT_CHANGE_REPLICATION:
+      {
+	const PT_NODE *replication_node = p->info.alter.alter_clause.replication.tbl_replication;
+	assert (replication_node != NULL);
+	assert (replication_node->node_type == PT_VALUE);
+	assert (replication_node->type_enum == PT_TYPE_INTEGER);
+	q = pt_append_nulstring (parser, q, " replication = ");
+	q = pt_append_nulstring (parser, q, replication_node->info.value.data_value.i ? "on" : "off");
+      }
+      break;
     case PT_CHANGE_COLLATION:
       if (p->info.alter.alter_clause.collation.charset != -1)
 	{
@@ -8460,6 +8471,9 @@ pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_TABLE_OPTION_ENCRYPT:
       q = pt_append_nulstring (parser, q, "encrypt = ");
       break;
+    case PT_TABLE_OPTION_REPLICATION:
+      q = pt_append_nulstring (parser, q, "replication = ");
+      break;
     default:
       break;
     }
@@ -8486,6 +8500,12 @@ pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p)
 	    {
 	      r1 = pt_append_bytes (parser, r1, tde_algo_name, strlen (tde_algo_name));
 	    }
+	}
+      else if (p->info.table_option.option == PT_TABLE_OPTION_REPLICATION)
+	{
+	  assert (p->info.table_option.val->node_type == PT_VALUE);
+	  assert (p->info.table_option.val->type_enum == PT_TYPE_INTEGER);
+	  r1 = pt_append_nulstring (parser, r1, p->info.table_option.val->info.value.data_value.i ? "on" : "off");
 	}
       else
 	{
@@ -14019,6 +14039,16 @@ pt_print_host_var (PARSER_CONTEXT * parser, PT_NODE * p)
       t->or_next = or_next;
     }
 
+  /* A derived table such as (SELECT ? AS id) names its column by this alias. The print_db_value branch
+   * above returns before this, without the alias. Its text goes to plan output and to a cache key hash,
+   * and is not parsed again. */
+  if ((parser->custom_print & PT_PRINT_ALIAS) && p->alias_print != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " as [");
+      q = pt_append_nulstring (parser, q, p->alias_print);
+      q = pt_append_nulstring (parser, q, "]");
+    }
+
   return q;
 }
 
@@ -15754,6 +15784,10 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	  if (p->info.query.q.select.hint & PT_HINT_NO_UNNEST)
 	    {
 	      q = pt_append_nulstring (parser, q, "NO_UNNEST ");
+	    }
+	  if (p->info.query.q.select.hint & PT_HINT_NO_PUSH_GROUP_BY)
+	    {
+	      q = pt_append_nulstring (parser, q, "NO_PUSH_GROUP_BY ");
 	    }
 
 	  if (p->info.query.q.select.hint & PT_HINT_NO_SUBQUERY_CACHE)
@@ -18515,6 +18549,7 @@ pt_print_merge (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = 0, *r1;
   PT_NODE_LIST_INFO *list_info = NULL;
+  unsigned int save_custom;
 
   q = pt_append_nulstring (parser, q, "merge ");
 
@@ -18586,7 +18621,17 @@ pt_print_merge (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_varchar (parser, q, r1);
 
   q = pt_append_nulstring (parser, q, " using ");
+  /* The text may be parsed again, by a remote server or as a trigger action. There a derived table names
+   * its columns by these aliases, so the aliases are printed. pt_print_select () does the same for a
+   * derived table in FROM. The clause can be NULL, as in a MERGE refused by the semantic check and printed
+   * for its error message, e.g. a MERGE into a derived table. */
+  save_custom = parser->custom_print;
+  if (p->info.merge.using_clause != NULL && PT_SPEC_IS_DERIVED (p->info.merge.using_clause))
+    {
+      parser->custom_print |= PT_PRINT_ALIAS;
+    }
   r1 = pt_print_bytes_spec_list (parser, p->info.merge.using_clause);
+  parser->custom_print = save_custom;
   q = pt_append_varchar (parser, q, r1);
 
   if (p->info.merge.search_cond)
