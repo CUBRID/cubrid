@@ -65,6 +65,8 @@
 
 /* The following two are for getpid */
 #include <sys/types.h>
+/* XID, which the CAS stores as the global transaction information (src/broker/xa.h includes the same) */
+#include "xa_xid.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -98,6 +100,11 @@ struct log_2pc_global_data log_2pc_Userfun = { NULL, NULL, NULL, NULL, NULL, NUL
 #endif
 
 static void log_2pc_restore_mvccid_from_locks (log_tdes * tdes, const LK_ACQUIRED_LOCKS * acq_locks);
+static void log_2pc_set_xa_gtrid (LOG_TDES * tdes);
+static bool log_2pc_is_same_global_tran (const LOG_TDES * tdes1, const LOG_TDES * tdes2);
+static LOG_2PC_PREPARED_SLOT_KIND log_2pc_get_prepared_slot (const LOG_TDES * tdes);
+static int log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int gtrid);
+static void log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static int log_2pc_reacquire_lock_chunk (THREAD_ENTRY * thread_p, log_tdes * tdes, LK_ACQ_LOCK * locks,
 					 unsigned int nlocks);
 static int log_2pc_get_num_participants (int *partid_len, void **block_particps_ids);
@@ -1431,6 +1438,235 @@ error:
 }
 
 /*
+ * log_2pc_set_xa_gtrid - Copy the global transaction of the XA XID in the global transaction information
+ *
+ * return: nothing
+ *
+ *   tdes(in/out): Transaction descriptor of the transaction that is about to prepare; only its own thread calls this
+ *
+ * NOTE: The CAS of an XA branch (DBLink 2PC, CCI XA) stores the XID of the branch as its global transaction
+ *       information (fn_xa_prepare ()); both include the XID of xa_xid.h.
+ *       Information of another size is not an XID and gets no global transaction (xa_format_id -1).
+ *       The copy lets log_2pc_reserve_prepared_slot () compare other transactions: their gtrinfo can be freed under it.
+ */
+static void
+log_2pc_set_xa_gtrid (LOG_TDES * tdes)
+{
+  static_assert (LOG_2PC_XA_MAX_GTRID_SIZE == MAXGTRIDSIZE, "the copy in LOG_TDES holds the longest gtrid");
+  const XID *xid;
+
+  tdes->xa_format_id = -1;
+  tdes->xa_gtrid_length = 0;
+
+  if (tdes->gtrinfo.info_length != (int) sizeof (XID) || tdes->gtrinfo.info_data == NULL)
+    {
+      return;
+    }
+
+  xid = (const XID *) tdes->gtrinfo.info_data;
+  if (xid->formatID == -1 || xid->gtrid_length <= 0 || xid->gtrid_length > LOG_2PC_XA_MAX_GTRID_SIZE)
+    {
+      return;
+    }
+
+  memcpy (tdes->xa_gtrid, xid->data, (size_t) xid->gtrid_length);
+  tdes->xa_gtrid_length = (int) xid->gtrid_length;
+  tdes->xa_format_id = (int) xid->formatID;
+}
+
+/*
+ * log_2pc_is_same_global_tran - Do two transaction branches carry the same XA global transaction?
+ *
+ * return: true when both carry an XA XID with the same format and global transaction id
+ *
+ *   tdes1(in): Transaction descriptor of the transaction that is about to prepare
+ *   tdes2(in): Transaction descriptor of another transaction; read under TR_TABLE_CS
+ *
+ * NOTE: Two branches of one global transaction differ only in their branch qualifier. The converse does not hold:
+ *       the global transaction id of DBLink (log_2pc_make_global_tran_id ()) repeats, within one coordinator every
+ *       1057 transactions and across coordinators by chance, and an XA client may reuse one. So a match is only a
+ *       likely relation, and the slots it gives are limited (NUM_PREPARED_SAME_GLOBAL_TRANS).
+ *       logtb_clear_tdes () clears the fields of tdes2 without TR_TABLE_CS; reading them while it does gives a wrong
+ *       answer for a transaction that is ending, never a read of freed memory.
+ */
+static bool
+log_2pc_is_same_global_tran (const LOG_TDES * tdes1, const LOG_TDES * tdes2)
+{
+  int length = tdes1->xa_gtrid_length;
+
+  if (tdes1->xa_format_id == -1 || length <= 0 || length > LOG_2PC_XA_MAX_GTRID_SIZE)
+    {
+      return false;
+    }
+
+  return (tdes2->xa_format_id == tdes1->xa_format_id && tdes2->xa_gtrid_length == length
+	  && memcmp (tdes2->xa_gtrid, tdes1->xa_gtrid, (size_t) length) == 0);
+}
+
+/*
+ * log_2pc_get_prepared_slot - The prepared slot a transaction holds
+ *
+ * return: LOG_2PC_NO_PREPARED_SLOT when it holds none
+ *
+ *   tdes(in): Transaction descriptor; read under TR_TABLE_CS
+ *
+ * NOTE: A transaction holds its slot from log_2pc_reserve_prepared_slot () until its decision: while it is still
+ *       active (preparing) or prepared. A transaction that recovery restored as prepared holds a regular slot.
+ */
+static LOG_2PC_PREPARED_SLOT_KIND
+log_2pc_get_prepared_slot (const LOG_TDES * tdes)
+{
+  if (tdes->trid == NULL_TRANID)
+    {
+      return LOG_2PC_NO_PREPARED_SLOT;
+    }
+
+  if (LOG_ISTRAN_2PC_PREPARE (tdes))
+    {
+      return (tdes->prepared_slot == LOG_2PC_PREPARED_SAME_GLOBAL_SLOT
+	      ? LOG_2PC_PREPARED_SAME_GLOBAL_SLOT : LOG_2PC_PREPARED_SLOT);
+    }
+
+  if (LOG_ISTRAN_ACTIVE (tdes))
+    {
+      return (LOG_2PC_PREPARED_SLOT_KIND) tdes->prepared_slot;
+    }
+
+  return LOG_2PC_NO_PREPARED_SLOT;
+}
+
+/*
+ * log_2pc_reserve_prepared_slot - Check the global transaction id, and take one of the transaction indices kept for
+ *                                 prepared transactions
+ *
+ * return: NO_ERROR, ER_LOG_2PC_NON_UNIQUE_GTID, ER_LOG_UNKNOWN_TRANINDEX, or ER_LOG_2PC_TOO_MANY_PREPARED when every
+ *         slot is taken
+ *
+ *   tdes(in/out): Transaction descriptor of the transaction that is about to prepare
+ *   gtrid(in): Its global transaction id, which no other transaction may use
+ *
+ * NOTE: A prepared transaction keeps its transaction index until its decision arrives, also after its client leaves,
+ *       and the connection limit does not count it. The transaction table has NUM_PREPARED_TRANS indices on top of
+ *       the connections for such transactions, so the number of prepared transactions must stay within it.
+ *       Otherwise they could take every index and leave none for the connection that delivers their decision, and
+ *       the database would refuse every connection for good.
+ *
+ *       When every slot is taken, the prepare fails at once instead of waiting for a slot. The decision that frees a
+ *       slot comes only after the coordinator has prepared all the branches of its transaction, so a prepare that
+ *       waits can wait for itself: for a branch of its own global transaction prepared here before it, or for a
+ *       transaction that waits, on another participant, for a slot this one would get.
+ *
+ *       A branch of a global transaction that already holds a slot here takes one of the NUM_PREPARED_SAME_GLOBAL_TRANS
+ *       slots kept for this, so that a transaction with two connections to this database is not aborted. Those slots
+ *       have a limit of their own, so the transaction table holds every prepared transaction in any case.
+ *
+ *       The slot is marked in tdes, so a transaction counts once, whether it is preparing or prepared, and from one
+ *       scan of the table under one TR_TABLE_CS. The caller gives the slot back with log_2pc_release_prepared_slot ()
+ *       if the prepare fails; otherwise the transaction holds it until its decision (log_2pc_get_prepared_slot ()).
+ */
+static int
+log_2pc_reserve_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int gtrid)
+{
+  const int max_prepared = NUM_PREPARED_TRANS;
+  const int max_same_global = NUM_PREPARED_SAME_GLOBAL_TRANS;
+  int num_prepared = 0;
+  int num_same_global = 0;
+  bool same_global_tran_prepared = false;
+  LOG_2PC_PREPARED_SLOT_KIND slot;
+  LOG_TDES *other_tdes;
+  int i;
+
+  /* only this thread writes the fields of tdes */
+  log_2pc_set_xa_gtrid (tdes);
+
+  /* Check if the given global transaction identifier is unique. Perform a linear search on the transaction table and
+   * make sure that the given identifier is not being used by another transaction. Since the number of entries in the
+   * transaction table is expected to be reasonably small, there is no need to use a hashing mechanism here. */
+
+  TR_TABLE_CS_ENTER (thread_p);
+
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      other_tdes = LOG_FIND_TDES (i);
+      if (other_tdes == NULL)
+	{
+	  TR_TABLE_CS_EXIT (thread_p);
+	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
+		  LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+	  return ER_LOG_UNKNOWN_TRANINDEX;
+	}
+
+      if (other_tdes == tdes || other_tdes->trid == NULL_TRANID)
+	{
+	  continue;
+	}
+
+      if (other_tdes->gtrid != LOG_2PC_NULL_GTRID && other_tdes->gtrid == gtrid)
+	{
+	  /* This gtrid is not unique; It is already been used */
+	  TR_TABLE_CS_EXIT (thread_p);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_NON_UNIQUE_GTID, 1, gtrid);
+	  return ER_LOG_2PC_NON_UNIQUE_GTID;
+	}
+
+      slot = log_2pc_get_prepared_slot (other_tdes);
+      if (slot == LOG_2PC_NO_PREPARED_SLOT)
+	{
+	  continue;
+	}
+
+      if (slot == LOG_2PC_PREPARED_SAME_GLOBAL_SLOT)
+	{
+	  num_same_global++;
+	}
+      else
+	{
+	  num_prepared++;
+	}
+      if (!same_global_tran_prepared && log_2pc_is_same_global_tran (tdes, other_tdes))
+	{
+	  same_global_tran_prepared = true;
+	}
+    }
+
+  if (same_global_tran_prepared && num_same_global < max_same_global)
+    {
+      slot = LOG_2PC_PREPARED_SAME_GLOBAL_SLOT;
+    }
+  else if (num_prepared < max_prepared)
+    {
+      slot = LOG_2PC_PREPARED_SLOT;
+    }
+  else
+    {
+      TR_TABLE_CS_EXIT (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_TOO_MANY_PREPARED, 1, num_prepared + num_same_global);
+      return ER_LOG_2PC_TOO_MANY_PREPARED;
+    }
+
+  tdes->prepared_slot = slot;
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return NO_ERROR;
+}
+
+/*
+ * log_2pc_release_prepared_slot - Give back the slot taken by log_2pc_reserve_prepared_slot () when the prepare fails
+ *
+ * return: nothing
+ *
+ *   tdes(in/out): Transaction descriptor of the transaction whose prepare failed
+ */
+static void
+log_2pc_release_prepared_slot (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  TR_TABLE_CS_ENTER (thread_p);
+  assert (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT);
+  tdes->prepared_slot = LOG_2PC_NO_PREPARED_SLOT;
+  TR_TABLE_CS_EXIT (thread_p);
+}
+
+/*
  * log_2pc_prepare_global_tran - Prepare the transaction to commit
  *
  * return: TRAN_STATE
@@ -1457,16 +1693,15 @@ TRAN_STATE
 log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
-  LOG_TDES *other_tdes;		/* Transaction descriptor */
   LOG_REC_2PC_PREPCOMMIT *prepared;	/* A prepare to commit log record */
   LK_ACQUIRED_LOCKS acq_locks;	/* List of acquired locks */
   bool decision;		/* The decision: success or failure */
   TRAN_STATE state;		/* The state of the transaction */
   int size;
-  int i;
   int tran_index;
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
+  int error_code;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
@@ -1513,33 +1748,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	}
     }
 
-  /* Check if the given global transaction identifier is unique. Perform a linear search on the transaction table and
-   * make sure that the given identifier is not being used by another transaction. Since the number of entries in the
-   * transaction table is expected to be reasonably small, there is no need to use a hashing mechanism here. */
-
-  TR_TABLE_CS_ENTER (thread_p);
-
-  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+  /* Check that the global transaction id is unique, and take a prepared slot, in one scan of the table */
+  error_code = log_2pc_reserve_prepared_slot (thread_p, tdes, gtrid);
+  if (error_code != NO_ERROR)
     {
-      other_tdes = LOG_FIND_TDES (i);
-      if (other_tdes == NULL)
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
-		  LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-	  TR_TABLE_CS_EXIT (thread_p);
-	  return TRAN_UNACTIVE_UNKNOWN;
-	}
-
-      if (other_tdes != tdes && other_tdes->trid != NULL_TRANID && other_tdes->gtrid != LOG_2PC_NULL_GTRID
-	  && other_tdes->gtrid == gtrid)
-	{
-	  /* This gtrid is not unique; It is already been used */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_NON_UNIQUE_GTID, 1, gtrid);
-	  TR_TABLE_CS_EXIT (thread_p);
-	  return tdes->state;
-	}
+      ASSERT_ERROR ();
+      return error_code == ER_LOG_UNKNOWN_TRANINDEX ? TRAN_UNACTIVE_UNKNOWN : tdes->state;
     }
-  TR_TABLE_CS_EXIT (thread_p);
 
   /*
    * Check if the current site is not only a participant but also a
@@ -1560,6 +1775,12 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
       state = log_2pc_commit (thread_p, tdes, LOG_2PC_EXECUTE_PREPARE, &decision);
       if (decision == false)
 	{
+	  /* With CCI_XA the nested 2PC completes the transaction in phase 1 (log_complete ()), and logtb_clear_tdes ()
+	   * has given the slot back already. */
+	  if (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT)
+	    {
+	      log_2pc_release_prepared_slot (thread_p, tdes);
+	    }
 	  return state;
 	}
 
@@ -1592,6 +1813,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  free_and_init (acq_locks.locks);
 	}
 
+      log_2pc_release_prepared_slot (thread_p, tdes);
       return TRAN_UNACTIVE_UNKNOWN;
     }
 
@@ -1619,6 +1841,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    */
 
   tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
+  /* it holds its prepared slot until its decision */
   logpb_flush_pages (thread_p, &start_lsa);
 
   return tdes->state;

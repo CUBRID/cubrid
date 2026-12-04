@@ -2197,7 +2197,8 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  error_code = perfmon_initialize (MAX_NTRANS);
+  /* the statistics are kept per transaction index */
+  error_code = perfmon_initialize (MAX_NTRAN_INDICES);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
