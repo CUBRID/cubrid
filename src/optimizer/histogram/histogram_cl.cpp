@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <new>
 #include "parser.h"
 #include "class_object.h"
 #include "object_accessor.h"
@@ -65,7 +66,7 @@ static int string_values_compare_under_collation_unshielded (std::string_view v1
     int collation, bool *failed);
 static void histogram_lhs_string_domain (PT_NODE *lhs, int fallback_codeset, int fallback_collation,
     int *codeset, int *collation);
-static void mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
+static bool mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
 				PT_NODE *lhs, PT_NODE *rhs,
 				double &matchprodfreq, double &matchfreq1, double &matchfreq2,
 				int &nmatches1, int &nmatches2);
@@ -1687,8 +1688,11 @@ mcv_join_parts (const hist::HistogramReader &r1, const hist::HistogramReader &r2
  * total order -- the B-tree order of the collation), so a value finds exactly the side-2 values it
  * used to match. The sort is stable, so a run keeps side 2's original order and the products are
  * summed in the same order as the pairwise loop did: the estimate does not change by a bit.
+ *
+ * return: false when the scratch arrays cannot be allocated -- the caller then has no estimate and falls
+ *         back to its default, as for a column without a histogram (no exception leaves the planner)
  */
-static void
+static bool
 mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader &r2,
 		    PT_NODE *lhs, PT_NODE *rhs,
 		    double &matchprodfreq, double &matchfreq1, double &matchfreq2,
@@ -1714,12 +1718,12 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
   LANG_RT_COMMON_COLL (collation1, collation2, common_coll_id);
   if (common_coll_id == -1)
     {
-      return;			/* incompatible collations: execution would error out too */
+      return true;		/* incompatible collations: execution would error out too */
     }
 
   if (n1 <= 0 || n2 <= 0)
     {
-      return;
+      return true;
     }
 
   auto compare = [&] (std::string_view a, std::string_view b)
@@ -1727,8 +1731,18 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
     return string_values_compare_under_collation_unshielded (a, b, codeset1, common_coll_id, &failed);
   };
 
-  std::vector<int> order2 (static_cast<std::size_t> (n2));
-  std::vector<bool> matched2 (static_cast<std::size_t> (n2), false);
+  std::vector<int> order2;
+  std::vector<bool> matched2;
+
+  try
+    {
+      order2.resize (static_cast<std::size_t> (n2));
+      matched2.resize (static_cast<std::size_t> (n2), false);
+    }
+  catch (const std::bad_alloc &)
+    {
+      return false;
+    }
 
   for (int j = 0; j < n2; j++)
     {
@@ -1778,7 +1792,7 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
       matchprodfreq = 0.0;
       matchfreq1 = 0.0;
       nmatches1 = 0;
-      return;
+      return true;
     }
 
   for (int j = 0; j < n2; j++)
@@ -1789,6 +1803,7 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
 	  nmatches2++;
 	}
     }
+  return true;
 }
 
 /*
@@ -1858,8 +1873,11 @@ histogram_get_join_selectivity (PT_NODE *lhs, PT_NODE *rhs, double *selectivity,
 	}
       else
 	{
-	  mcv_join_parts_str (reader1, reader2, lhs, rhs, matchprodfreq, matchfreq1, matchfreq2,
-			      nmatches1, nmatches2);
+	  if (!mcv_join_parts_str (reader1, reader2, lhs, rhs, matchprodfreq, matchfreq1, matchfreq2,
+				   nmatches1, nmatches2))
+	    {
+	      return;		/* *success stays false: the caller uses its default estimate */
+	    }
 	}
       break;
     case hist::histogram_key_kind::u64:
