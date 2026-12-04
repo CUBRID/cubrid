@@ -58,16 +58,9 @@ static int do_reclaim_addresses (OID * const *class_oids, const int num_class_oi
 static int do_reclaim_class_addresses (const OID class_oid, char **clas_name, bool * const any_class_can_be_referenced,
 				       bool * const correctly_processed, bool * const addresses_reclaimed,
 				       int *const error_while_processing);
-static int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
+extern int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
 					      bool * const any_class_can_be_referenced, MOP * const all_mops,
-					      const int num_mops);
-static int class_referenced_by_class (MOP referenced_mop, MOP parent_mop, MOP referring_mop,
-				      bool * const class_can_be_referenced, bool * const any_class_can_be_referenced);
-static int class_referenced_by_attributes (MOP referenced_class, MOP parent_mop, SM_ATTRIBUTE * const attributes_list,
-					   bool * const class_can_be_referenced,
-					   bool * const any_class_can_be_referenced);
-static void class_referenced_by_domain (MOP referenced_class, TP_DOMAIN * const domain,
-					bool * const class_can_be_referenced, bool * const any_class_can_be_referenced);
+					      const int num_mops, const bool check_instance_attributes);
 extern int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
 extern int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
 
@@ -1199,7 +1192,7 @@ do_reclaim_class_addresses (const OID class_oid, char **class_name, bool * const
 
 	  skipped_error_code =
 	    class_instances_can_be_referenced (class_mop, parent_mop, &class_can_be_referenced,
-					       any_class_can_be_referenced, lmops->mops, lmops->num);
+					       any_class_can_be_referenced, lmops->mops, lmops->num, true);
 	  if (skipped_error_code != NO_ERROR)
 	    {
 	      goto error_exit;
@@ -1288,198 +1281,4 @@ error_exit:
       error_code = ER_FAILED;
     }
   return error_code;
-}
-
-static int
-class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
-				   bool * const any_class_can_be_referenced, MOP * const all_mops, const int num_mops)
-{
-  int error_code = NO_ERROR;
-  int i = 0;
-
-  assert (mop != NULL);
-  assert (class_can_be_referenced != NULL);
-  assert (any_class_can_be_referenced != NULL);
-  assert (all_mops != NULL);
-  assert (num_mops > 0);
-
-  *class_can_be_referenced = false;
-
-  for (i = 0; i < num_mops; ++i)
-    {
-      error_code =
-	class_referenced_by_class (mop, parent_mop, all_mops[i], class_can_be_referenced, any_class_can_be_referenced);
-      if (error_code != NO_ERROR)
-	{
-	  goto error_exit;
-	}
-      if (*any_class_can_be_referenced)
-	{
-	  break;
-	}
-    }
-
-  return error_code;
-
-error_exit:
-  return error_code;
-}
-
-static int
-class_referenced_by_class (MOP referenced_mop, MOP parent_mop, MOP referring_mop, bool * const class_can_be_referenced,
-			   bool * const any_class_can_be_referenced)
-{
-  SM_CLASS *referring_class = NULL;
-  int error_code = NO_ERROR;
-  SM_ATTRIBUTE *attributes_list = NULL;
-
-  referring_class = (SM_CLASS *) locator_fetch_class (referring_mop, DB_FETCH_READ);
-  if (referring_class == NULL)
-    {
-      assert (er_errid () != NO_ERROR);
-      error_code = er_errid ();
-      goto error_exit;
-    }
-
-  /*
-   * System classes should not point to any instances of the non-system
-   * classes.
-   */
-  if (referring_class->flags & SM_CLASSFLAG_SYSTEM)
-    {
-      goto end;
-    }
-
-  attributes_list = referring_class->attributes;
-  if (referring_class->class_type == SM_CLASS_CT)
-    {
-      error_code =
-	class_referenced_by_attributes (referenced_mop, parent_mop, attributes_list, class_can_be_referenced,
-					any_class_can_be_referenced);
-      if (error_code != NO_ERROR)
-	{
-	  goto error_exit;
-	}
-      if (*any_class_can_be_referenced)
-	{
-	  goto end;
-	}
-    }
-  else
-    {
-      /*
-       * View attributes are not "real" references so we can safely ignore
-       * them.
-       */
-    }
-
-  attributes_list = referring_class->class_attributes;
-  error_code =
-    class_referenced_by_attributes (referenced_mop, parent_mop, attributes_list, class_can_be_referenced,
-				    any_class_can_be_referenced);
-  if (error_code != NO_ERROR)
-    {
-      goto error_exit;
-    }
-  if (*any_class_can_be_referenced)
-    {
-      goto end;
-    }
-
-  attributes_list = referring_class->shared;
-  error_code =
-    class_referenced_by_attributes (referenced_mop, parent_mop, attributes_list, class_can_be_referenced,
-				    any_class_can_be_referenced);
-  if (error_code != NO_ERROR)
-    {
-      goto error_exit;
-    }
-  if (*any_class_can_be_referenced)
-    {
-      goto end;
-    }
-
-end:
-  return error_code;
-
-error_exit:
-  if (error_code == NO_ERROR)
-    {
-      error_code = ER_FAILED;
-    }
-  return error_code;
-}
-
-static int
-class_referenced_by_attributes (MOP referenced_class, MOP parent_mop, SM_ATTRIBUTE * const attributes_list,
-				bool * const class_can_be_referenced, bool * const any_class_can_be_referenced)
-{
-  SM_ATTRIBUTE *crt_attr = NULL;
-
-  for (crt_attr = attributes_list; crt_attr != NULL; crt_attr = (SM_ATTRIBUTE *) crt_attr->header.next)
-    {
-      class_referenced_by_domain (referenced_class, crt_attr->domain, class_can_be_referenced,
-				  any_class_can_be_referenced);
-      if (*any_class_can_be_referenced)
-	{
-	  goto end;
-	}
-      if (parent_mop != NULL)
-	{
-	  class_referenced_by_domain (parent_mop, crt_attr->domain, class_can_be_referenced,
-				      any_class_can_be_referenced);
-	  if (*any_class_can_be_referenced)
-	    {
-	      goto end;
-	    }
-	}
-    }
-
-end:
-  return NO_ERROR;
-}
-
-static void
-class_referenced_by_domain (MOP referenced_class, TP_DOMAIN * const domain, bool * const class_can_be_referenced,
-			    bool * const any_class_can_be_referenced)
-{
-  TP_DOMAIN *crt_domain = NULL;
-
-  assert (domain != NULL);
-
-  for (crt_domain = domain; crt_domain != NULL; crt_domain = db_domain_next (crt_domain))
-    {
-      const DB_TYPE type = TP_DOMAIN_TYPE (crt_domain);
-
-      if (type == DB_TYPE_OBJECT)
-	{
-	  DB_OBJECT *class_ = db_domain_class (crt_domain);
-	  if (class_ == NULL)
-	    {
-	      *any_class_can_be_referenced = true;
-	    }
-	  else if (referenced_class == class_ || db_is_subclass (referenced_class, class_) > 0)
-	    {
-	      *class_can_be_referenced = true;
-	    }
-	  else
-	    {
-	      /* Cannot reference instances of the given class. */
-	    }
-	}
-      else if (pr_is_set_type (type))
-	{
-	  class_referenced_by_domain (referenced_class, db_domain_set (crt_domain), class_can_be_referenced,
-				      any_class_can_be_referenced);
-	}
-      else
-	{
-	  /* Cannot reference an object. */
-	}
-
-      if (*any_class_can_be_referenced)
-	{
-	  return;
-	}
-    }
 }
