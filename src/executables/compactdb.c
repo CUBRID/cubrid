@@ -268,6 +268,7 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 					    &num_referenced_class_oids) != NO_ERROR)
     {
       /* the addresses are not reclaimed */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
       status = 1;
       er_clear ();
       skip_reclaim = true;
@@ -363,6 +364,7 @@ phase2:
 				       &any_class_can_be_referenced, &can_reclaim) != NO_ERROR)
 	{
 	  /* the addresses are not reclaimed */
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
 	  status = 1;
 	  er_clear ();
 	  continue;
