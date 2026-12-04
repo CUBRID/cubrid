@@ -8707,8 +8707,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       /* a PT_CTE node is actually a union between two queries */
     case PT_CTE:
 
-      /* check if union can be folded */
-      do_fold = pt_check_union_is_foldable (parser, node);
+      /* check if union can be folded. A typing pass that must not fold (donot_fold) leaves it, as it leaves a SELECT
+       * with a false WHERE above: the name binding of a derived table types its query that way to take the columns
+       * of the derived table from its select list, which a set operation folded into a value no longer has, so a
+       * column of a derived table whose operands are all empty was "not defined" (CBRD-28644) */
+      do_fold = sc_info->donot_fold ? STATEMENT_SET_FOLD_NOTHING : pt_check_union_is_foldable (parser, node);
       if (do_fold != STATEMENT_SET_FOLD_NOTHING)
 	{
 	  node = pt_fold_union (parser, node, do_fold);
