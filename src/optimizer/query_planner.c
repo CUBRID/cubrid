@@ -2017,8 +2017,8 @@ qo_get_query_cost (PARSER_CONTEXT * parser, PT_NODE * select_node, double *cost,
  *
  * Note: the rows of its classes, as qo_add_node () counts them, are not known without their statistics (time stamp
  *   0).  Under the conditions they are the rows a plan of the spec alone expects; a condition reading another spec of
- *   the FROM is left out, and so is one with a subquery or a host variable, its value not known, and the ON of a join,
- *   parked in the WHERE with its location (qo_move_on_of_explicit_join_to_where ()).
+ *   the FROM is left out, and so is one with a subquery, and the ON of a join, parked in the WHERE with its location
+ *   (qo_move_on_of_explicit_join_to_where ()).
  */
 double
 qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_NODE * where)
@@ -2027,7 +2027,6 @@ qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_N
   SM_CLASS *smclass;
   double rows = 0.0, filtered_rows;
   UINTPTR ref;
-  int type_arg[2];
   bool has_subquery;
 
   if (spec->info.spec.flat_entity_list == NULL || PT_SPEC_IS_DERIVED (spec) || PT_SPEC_IS_CTE (spec))
@@ -2070,11 +2069,8 @@ qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_N
 	}
       has_subquery = false;
       (void) parser_walk_tree (parser, cnf, pt_check_subquery_pre, NULL, pt_check_subquery_post, &has_subquery);
-      type_arg[0] = PT_HOST_VAR;
-      type_arg[1] = 0;		/* found */
-      (void) parser_walk_tree (parser, cnf, pt_find_node_type_pre, type_arg, NULL, NULL);
       cnf->next = save_next;
-      if (other == NULL && !has_subquery && type_arg[1] == 0)
+      if (other == NULL && !has_subquery)
 	{
 	  conds = parser_append_node (parser_copy_tree (parser, cnf), conds);
 	}
