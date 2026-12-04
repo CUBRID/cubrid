@@ -710,8 +710,7 @@ class sector_page_iterator
   public:
     sector_page_iterator ();
 
-    /* for_update: the caller overwrites tuples of the returned page, so a disk page comes with a WRITE latch */
-    PAGE_PTR get_next_page (THREAD_ENTRY *thread_p, QFILE_LIST_SECTOR_SCAN_INFO &sector_scan, bool for_update = false);
+    PAGE_PTR get_next_page (THREAD_ENTRY *thread_p, QFILE_LIST_SECTOR_SCAN_INFO &sector_scan);
 
     inline struct qmgr_temp_file *get_current_tfile () const { return m_current_tfile; }
     inline VPID get_current_vpid () const { return m_last_vpid; }

@@ -3790,8 +3790,7 @@ sector_page_iterator::sector_page_iterator ()
 }
 
 PAGE_PTR
-sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_SCAN_INFO & sector_scan,
-				     bool for_update)
+sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_SCAN_INFO & sector_scan)
 {
   QFILE_LIST_SECTOR_INFO *sinfo = &sector_scan.sector_info;
   FILE_PARTIAL_SECTOR *sectors = sinfo->sectors;
@@ -3877,19 +3876,6 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	    {
 	      qmgr_free_old_page_and_init (thread_p, page, tfile);
 	      continue;
-	    }
-
-	  if (for_update)
-	    {
-	      /* only the pages the caller overwrites are latched WRITE: an overflow page may be read by another worker */
-	      qmgr_free_old_page_and_init (thread_p, page, tfile);
-	      page = qmgr_get_old_page (thread_p, &vpid, tfile);
-	      if (page == NULL)
-		{
-		  assert_release_error (er_errid () != NO_ERROR);
-		  m_failed = true;
-		  return NULL;
-		}
 	    }
 
 	  m_current_tfile = tfile;

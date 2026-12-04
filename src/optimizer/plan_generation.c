@@ -42,39 +42,15 @@
 
 typedef int (*ELIGIBILITY_FN) (QO_TERM *);
 
-/*
- * The out list a wrapper asks the hash join below it to build, and how the join builds it:
- *
- *   reused        wrapper_out_list  has_expr  has_ineligible  the join's result
- *   ------------  ----------------  --------  --------------  --------------------------------------------------------
- *   no            NULL              false     false           its own columns, which the wrapper reads and rewrites
- *   yes           the out list      false     false           the wrapper's out list, its columns copied by merge_info
- *   yes           the out list      true      false           the wrapper's out list, built from the join's outptr_list
- *   serial: yes   the out list      true      true            as the row above
- *   parallel: no  the out list      true      true            as the first row (hjoin_change_to_merge_type_list ())
- *
- * has_ineligible: the out list calls a PL/CSQL or Java SP without PARALLEL_ENABLE, which a parallel worker may not run.
- */
-typedef struct pass_through_info PASS_THROUGH_INFO;
-struct pass_through_info
-{
-  PT_NODE *wrapper_out_list;
-  bool has_expr;
-  bool has_ineligible;
-};
-
 static XASL_NODE *make_scan_proc (QO_ENV * env);
 static SORT_LIST *copy_merge_sort_list (PARSER_CONTEXT * parser, SORT_LIST * list);
 static XASL_NODE *make_mergelist_proc (QO_ENV * env, QO_PLAN * plan, XASL_NODE * left, PT_NODE * left_list,
 				       BITSET * left_exprs, PT_NODE * left_elist, XASL_NODE * rght, PT_NODE * rght_list,
 				       BITSET * rght_exprs, PT_NODE * rght_elist);
-static XASL_NODE *make_hashjoin_proc (QO_ENV * env, QO_PLAN * plan, XASL_NODE * outer_xasl, XASL_NODE * inner_xasl,
-				      PROJECTION_INFO * projection_info, PASS_THROUGH_INFO * pass_through_info);
 static XASL_NODE *make_fetch_proc (QO_ENV * env, QO_PLAN * plan);
 static XASL_NODE *make_buildlist_proc (QO_ENV * env, PT_NODE * namelist, int parallelism);
 
 static XASL_NODE *check_merge_xasl (QO_ENV * env, XASL_NODE * xasl);
-static XASL_NODE *check_hashjoin_xasl (QO_ENV * env, XASL_NODE * xasl);
 
 static XASL_NODE *init_class_scan_proc (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan);
 static XASL_NODE *init_list_scan_proc (QO_ENV * env, XASL_NODE * xasl, XASL_NODE * list, PT_NODE * namelist,
@@ -91,7 +67,6 @@ static XASL_NODE *add_uncorrelated (QO_ENV * env, XASL_NODE * xasl, XASL_NODE * 
 static XASL_NODE *add_subqueries (QO_ENV * env, XASL_NODE * xasl, BITSET *);
 static XASL_NODE *add_sort_spec (QO_ENV *, XASL_NODE *, QO_PLAN *, DB_VALUE *, bool);
 static XASL_NODE *add_if_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
-static XASL_NODE *add_during_join_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
 static XASL_NODE *add_after_join_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
 
 static PT_NODE *make_pred_from_bitset (QO_ENV * env, BITSET * predset, ELIGIBILITY_FN safe);
@@ -102,10 +77,10 @@ static PT_NODE *make_instnum_pred_from_plan (QO_ENV * env, QO_PLAN * plan);
 static PT_NODE *make_namelist_from_projected_segs (QO_ENV * env, QO_PLAN * plan);
 static PT_NODE *make_namelist_from_bitset (QO_ENV * env, BITSET * bitset, bool check_func_index_segs);
 
-static XASL_NODE *gen_outer (QO_ENV *, QO_PLAN *, BITSET *, XASL_NODE *, XASL_NODE *, XASL_NODE *, PT_NODE *);
+static XASL_NODE *gen_outer (QO_ENV *, QO_PLAN *, BITSET *, XASL_NODE *, XASL_NODE *, XASL_NODE *);
+static bool qo_hjoin_should_swap (QO_PLAN * plan);
 static XASL_NODE *gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueries,
-				XASL_NODE * inner_scans, XASL_NODE * fetches, XASL_NODE * xasl,
-				PT_NODE * wrapper_out_list);
+				XASL_NODE * inner_scans, XASL_NODE * fetches, XASL_NODE * xasl);
 static XASL_NODE *gen_inner (QO_ENV *, QO_PLAN *, BITSET *, BITSET *, XASL_NODE *, XASL_NODE *, int);
 static XASL_NODE *preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl);
 
@@ -150,21 +125,6 @@ static int qo_get_multi_col_range_segs (QO_ENV * env, QO_PLAN * plan, QO_INDEX_E
 
 static QO_PLAN *qo_find_driving_scan_plan (QO_PLAN * plan);
 static void qo_apply_parallel_index_scan_threshold (QO_PLAN * plan);
-
-static int qo_init_projection_info (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, PROJECTION_INFO * info);
-static void qo_clear_projection_info (QO_ENV * env, PROJECTION_INFO * info);
-static void qo_clear_projection_part_info (PARSER_CONTEXT * parser, PROJECTION_PART_INFO * part_info);
-static void qo_clear_projection_final_info (PARSER_CONTEXT * parser, PROJECTION_FINAL_INFO * final_info);
-
-static bool qo_check_pass_through_wrapper (QO_ENV * env, XASL_NODE * xasl);
-static bool qo_check_pass_through_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueries,
-					    PROJECTION_INFO * projection_info, PASS_THROUGH_INFO * pass_through_info);
-static PT_NODE *qo_check_pass_through_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
-static bool qo_is_unshareable_expr (PT_NODE * node);
-static bool qo_is_unshareable_function (PT_NODE * node);
-
-static int qo_init_merge_info (QO_ENV * env, QO_PLAN * plan, PROJECTION_INFO * projection_info,
-			       PASS_THROUGH_INFO * pass_through_info, QFILE_LIST_MERGE_INFO * merge_info);
 
 /*
  * make_scan_proc () -
@@ -683,347 +643,6 @@ exit_on_error:
 
   merge = NULL;
   goto exit_on_end;
-}
-
-/*
- * make_hashjoin_proc() -
- *   return: XASL node for hash join execution; NULL on error.
- *   env(in): Optimization environment.
- *   plan(in): Execution plan for hash join.
- *   outer_xasl(in): XASL node for outer input of the hash join.
- *   inner_xasl(in): XASL node for inner input of the hash join.
- *   projection_info(in): Projection information used in the hash join execution plan.
- *   pass_through_info(in): The out list the wrapper was built with, for the join to build its result in.
- *
- * STEP 1: the input columns fetched per row
- * STEP 2: the HASHJOIN_PROC node
- * STEP 3: the per-row reads of the input columns: fetches, predicates and the wrapper's out list
- * STEP 4: merge_info
- */
-static XASL_NODE *
-make_hashjoin_proc (QO_ENV * env, QO_PLAN * plan, XASL_NODE * outer_xasl, XASL_NODE * inner_xasl,
-		    PROJECTION_INFO * projection_info, PASS_THROUGH_INFO * pass_through_info)
-{
-  PARSER_CONTEXT *parser = NULL;
-  PT_NODE *pred;
-  PT_NODE *outer_fetch_list, *inner_fetch_list;
-  int outer_fetch_count, inner_fetch_count;
-
-  PROJECTION_PART_INFO *outer_info, *inner_info;
-
-  XASL_NODE *xasl = NULL;
-  HASHJOIN_PROC_NODE *proc;
-  REGU_VARIABLE_LIST regu;
-  int *pos_list = NULL;
-  int pos_cnt, pos_index, found_index;
-
-  int error = NO_ERROR;
-
-  assert (env != NULL);
-  assert (plan != NULL && plan->plan_type == QO_PLANTYPE_JOIN
-	  && plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN);
-  assert (outer_xasl != NULL);
-  assert (inner_xasl != NULL);
-  assert (projection_info != NULL);
-  assert (pass_through_info != NULL);
-
-  outer_info = &projection_info->outer;
-  inner_info = &projection_info->inner;
-
-  parser = QO_ENV_PARSER (env);
-  if (parser == NULL)
-    {
-      /* impossible case */
-      assert (false);
-      goto error_exit;
-    }
-
-  /* STEP 1: the input columns fetched per row.
-   * An expression of the wrapper's out list may read any input column, a predicate only the columns it names. */
-  if (pass_through_info->has_expr)
-    {
-      outer_fetch_list = outer_info->name_list;
-      outer_fetch_count = outer_info->name_count;
-      inner_fetch_list = inner_info->name_list;
-      inner_fetch_count = inner_info->name_count;
-    }
-  else
-    {
-      outer_fetch_list = outer_info->pred_list;
-      outer_fetch_count = outer_info->pred_count;
-      inner_fetch_list = inner_info->pred_list;
-      inner_fetch_count = inner_info->pred_count;
-    }
-
-  /* STEP 2: the HASHJOIN_PROC node */
-  xasl = pt_to_hashjoin_proc (parser, outer_xasl, inner_xasl);
-  if (xasl == NULL)
-    {
-      goto error_exit;
-    }
-
-  proc = &xasl->proc.hashjoin;
-
-  /* STEP 3: the per-row reads of the input columns: fetches, predicates and the wrapper's out list */
-  if (!bitset_is_empty (&plan->plan_un.join.during_join_terms)
-      || !bitset_is_empty (&projection_info->after_join_pred_set) || pass_through_info->has_expr)
-    {
-      /* One buffer per name_list column, in name_list order.
-       * The child XASL's val_list is not reusable: it follows the child subtree, not name_list. */
-      VAL_LIST *outer_name_val_list = pt_make_val_list (parser, outer_info->name_list);
-      VAL_LIST *inner_name_val_list = pt_make_val_list (parser, inner_info->name_list);
-
-      if (outer_name_val_list == NULL || inner_name_val_list == NULL)
-	{
-	  /* both live in the packing arena, freed at end of XASL generation:
-	   * no per-buffer cleanup, so a partial failure here is safe. */
-	  goto error_exit;
-	}
-
-      /* STEP 3-1: proc->outer.regu_list_pred */
-      if (outer_fetch_count > 0)
-	{
-	  pos_cnt = outer_fetch_count;
-
-	  pos_list = (int *) malloc (pos_cnt * sizeof (int));
-	  if (pos_list == NULL)
-	    {
-	      error = ER_OUT_OF_VIRTUAL_MEMORY;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, pos_cnt * sizeof (int));
-	      goto error_exit;
-	    }
-
-	  pred = outer_fetch_list;
-	  for (pos_index = 0; pos_index < pos_cnt; pos_index++)
-	    {
-	      found_index = pt_find_attribute_with_func_index_expr (parser, pred, outer_info->name_list, true);
-	      if (found_index == -1)
-		{
-		  free_and_init (pos_list);
-		  goto error_exit;
-		}
-
-	      pos_list[pos_index] = found_index;
-	      pred = pred->next;
-	    }
-
-	  proc->outer.regu_list_pred =
-	    pt_to_position_regu_variable_list (parser, outer_fetch_list, outer_name_val_list, pos_list);
-
-	  free_and_init (pos_list);
-
-	  if (proc->outer.regu_list_pred == NULL)
-	    {
-	      goto error_exit;
-	    }
-
-	  for (regu = proc->outer.regu_list_pred; regu != NULL; regu = regu->next)
-	    {
-	      regu->value.value.pos_descr.pos_no += outer_info->expr_count;
-	    }
-	  pt_set_list_position_domains (proc->outer.regu_list_pred, outer_name_val_list, outer_xasl, NULL);
-	}
-
-      /* STEP 3-2: proc->inner.regu_list_pred */
-      if (inner_fetch_count > 0)
-	{
-	  pos_cnt = inner_fetch_count;
-
-	  pos_list = (int *) malloc (pos_cnt * sizeof (int));
-	  if (pos_list == NULL)
-	    {
-	      error = ER_OUT_OF_VIRTUAL_MEMORY;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, pos_cnt * sizeof (int));
-	      goto error_exit;
-	    }
-
-	  pred = inner_fetch_list;
-	  for (pos_index = 0; pos_index < pos_cnt; pos_index++)
-	    {
-	      found_index = pt_find_attribute_with_func_index_expr (parser, pred, inner_info->name_list, true);
-	      if (found_index == -1)
-		{
-		  free_and_init (pos_list);
-		  goto error_exit;
-		}
-
-	      pos_list[pos_index] = found_index;
-	      pred = pred->next;
-	    }
-
-	  proc->inner.regu_list_pred =
-	    pt_to_position_regu_variable_list (parser, inner_fetch_list, inner_name_val_list, pos_list);
-
-	  free_and_init (pos_list);
-
-	  if (proc->inner.regu_list_pred == NULL)
-	    {
-	      goto error_exit;
-	    }
-
-	  for (regu = proc->inner.regu_list_pred; regu != NULL; regu = regu->next)
-	    {
-	      regu->value.value.pos_descr.pos_no += inner_info->expr_count;
-	    }
-	  pt_set_list_position_domains (proc->inner.regu_list_pred, inner_name_val_list, inner_xasl, NULL);
-	}
-
-      /* STEP 3-3: the binding context.
-       * During/after-join predicates and the wrapper's out list (STEP 3-6) reference columns from both inputs.
-       * Each column's value is fetched by regu_list_pred into the DB_VALUE
-       * buffers built from name_list above, but its own table_info may not
-       * resolve there, especially when the input is itself a join.
-       * Bind through a temporary combined listfile context (outer ++ inner), then restore. */
-      SYMBOL_INFO *symbols = parser->symbols;
-      SYMBOL_INFO save_symbol = *symbols;	/* save */
-      VAL_LIST *combined_val_list;
-      QPROC_DB_VALUE_LIST *tail_val_list;
-      PT_NODE *combined_name_list, *tail_name_list = NULL;
-      bool has_error = false;
-
-      combined_val_list = (VAL_LIST *) parser_alloc (parser, sizeof (VAL_LIST));
-      if (combined_val_list == NULL)
-	{
-	  goto error_exit;
-	}
-      combined_val_list->valp = NULL;
-      combined_val_list->val_cnt = 0;
-
-      tail_val_list = &combined_val_list->valp;
-
-      for (int i = 0; i < 2; i++)
-	{
-	  VAL_LIST *src_val_list = (i == 0) ? outer_name_val_list : inner_name_val_list;
-	  QPROC_DB_VALUE_LIST src_val = (src_val_list != NULL) ? src_val_list->valp : NULL;
-	  int count = (i == 0) ? outer_info->name_count : inner_info->name_count;
-
-	  for (int j = 0; j < count && src_val != NULL; j++, src_val = src_val->next)
-	    {
-	      QPROC_DB_VALUE_LIST new_val =
-		(QPROC_DB_VALUE_LIST) parser_alloc (parser, sizeof (struct qproc_db_value_list));
-	      if (new_val == NULL)
-		{
-		  goto error_exit;
-		}
-	      new_val->val = src_val->val;
-	      new_val->dom = src_val->dom;
-	      new_val->next = NULL;
-
-	      *tail_val_list = new_val;
-	      tail_val_list = &new_val->next;
-
-	      combined_val_list->val_cnt++;
-	    }
-	}
-
-      /* After linking outer ++ inner below, any error must cut off the name_list
-       * before goto error_exit (error_exit does not do it). */
-      combined_name_list = outer_info->name_list;
-      if (combined_name_list != NULL)
-	{
-	  for (tail_name_list = combined_name_list; tail_name_list->next != NULL; tail_name_list = tail_name_list->next)
-	    {
-	      /* find tail */
-	    }
-
-	  tail_name_list->next = inner_info->name_list;
-	}
-      else
-	{
-	  combined_name_list = inner_info->name_list;
-	}
-
-      symbols->current_listfile = combined_name_list;
-      symbols->listfile_value_list = combined_val_list;
-      symbols->listfile_attr_offset = 0;
-      symbols->current_class = NULL;
-
-      /* STEP 3-4: the during-join predicate */
-      if (!bitset_is_empty (&plan->plan_un.join.during_join_terms))
-	{
-	  pred = make_pred_from_bitset (env, &plan->plan_un.join.during_join_terms, is_always_true);
-	  if (pred == NULL)
-	    {
-	      has_error = true;
-	    }
-	  else
-	    {
-	      xasl = add_during_join_predicate (env, xasl, pred);
-	      parser_free_tree (parser, pred);
-	    }
-	}
-
-      /* STEP 3-5: the after-join predicate */
-      if (!has_error)
-	{
-	  if (!bitset_is_empty (&projection_info->after_join_pred_set))
-	    {
-	      pred = make_pred_from_bitset (env, &projection_info->after_join_pred_set, is_always_true);
-	      if (pred == NULL)
-		{
-		  has_error = true;
-		}
-	      else
-		{
-		  xasl = add_after_join_predicate (env, xasl, pred);
-		  parser_free_tree (parser, pred);
-		}
-	    }
-	}
-
-      /* STEP 3-6: the wrapper's out list, evaluated per result row over the buffers STEP 3-1 and 3-2 fill */
-      if (!has_error)
-	{
-	  if (pass_through_info->has_expr)
-	    {
-	      xasl->outptr_list = pt_to_outlist (parser, pass_through_info->wrapper_out_list, NULL, UNBOX_AS_VALUE);
-	      if (xasl->outptr_list == NULL)
-		{
-		  has_error = true;
-		}
-	    }
-	}
-
-      if (tail_name_list != NULL)
-	{
-	  tail_name_list->next = NULL;	/* cut-off */
-	}
-
-      *symbols = save_symbol;	/* restore */
-
-      if (has_error || pt_has_error (parser))
-	{
-	  goto error_exit;
-	}
-    }
-
-  /* STEP 4: merge_info */
-  error = qo_init_merge_info (env, plan, projection_info, pass_through_info, &proc->merge_info);
-  if (error != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
-  proc->has_ineligible = pass_through_info->has_ineligible;
-
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
-  assert (!pt_has_error (parser));
-
-  return xasl;
-
-error_exit:
-  if (error == NO_ERROR && pt_has_error (parser))
-    {
-      pt_report_to_ersys (parser, PT_SEMANTIC);
-      pt_reset_error (parser);
-    }
-
-  if (error == NO_ERROR || er_errid () == NO_ERROR)
-    {
-      assert_release_error (er_errid () != NO_ERROR);
-    }
-
-  return NULL;
 }
 
 /*
@@ -1842,27 +1461,6 @@ add_if_predicate (QO_ENV * env, XASL_NODE * xasl, PT_NODE * pred)
 
 
 /*
- * add_during_join_predicate () -
- *   return:
- *   env(in):
- *   xasl(in):
- *   pred(in):
- */
-static XASL_NODE *
-add_during_join_predicate (QO_ENV * env, XASL_NODE * xasl, PT_NODE * pred)
-{
-  PARSER_CONTEXT *parser;
-
-  if (xasl && pred)
-    {
-      parser = QO_ENV_PARSER (env);
-      xasl->during_join_pred = pt_to_pred_expr (parser, pred);
-    }
-
-  return xasl;
-}
-
-/*
  * add_after_join_predicate () -
  *   return:
  *   env(in):
@@ -2527,84 +2125,6 @@ check_merge_xasl (QO_ENV * env, XASL_NODE * xasl)
 }
 
 /*
- * check_hashjoin_xasl() -
- *   return: Validated XASL node for hash join; NULL on error.
- *   env(in): Optimization environment.
- *   xasl(in): XASL node for hash join execution.
- */
-static XASL_NODE *
-check_hashjoin_xasl (QO_ENV * env, XASL_NODE * xasl)
-{
-  XASL_NODE *hashjoin_xasl;
-  HASHJOIN_PROC_NODE *proc;
-  QFILE_LIST_MERGE_INFO *merge_info = NULL;
-  int value_cnt, value_index;
-
-  if (xasl == NULL)
-    {
-      /* impossible case */
-      assert (false);
-      goto error_exit;
-    }
-
-  /* Validate that the top-level XASL node is well-formed. */
-  if (xasl->spec_list == NULL || xasl->val_list == NULL || xasl->outptr_list == NULL)
-    {
-      goto error_exit;
-    }
-
-  /* The HASHJOIN_PROC XASL node may not appear first in aptr_list.
-   * Other types of XASL nodes may come before it, which is valid.
-   * Search until the HASHJOIN_PROC XASL node is found. */
-  for (hashjoin_xasl = xasl->aptr_list; hashjoin_xasl != NULL; hashjoin_xasl = hashjoin_xasl->next)
-    {
-      if (hashjoin_xasl->type == HASHJOIN_PROC)
-	{
-	  break;
-	}
-    }
-
-  if (hashjoin_xasl == NULL || hashjoin_xasl->type != HASHJOIN_PROC || hashjoin_xasl->aptr_list == NULL	/* outer */
-      || hashjoin_xasl->aptr_list->next == NULL /* inner */ )
-    {
-      goto error_exit;
-    }
-  assert (hashjoin_xasl->aptr_list->next->next == NULL);
-
-  proc = &hashjoin_xasl->proc.hashjoin;
-
-  if (proc->outer.xasl == NULL || proc->inner.xasl == NULL)
-    {
-      goto error_exit;
-    }
-
-  merge_info = &proc->merge_info;
-
-  value_cnt = merge_info->ls_column_cnt;
-  if (value_cnt <= 0)
-    {
-      goto error_exit;
-    }
-
-  for (value_index = 0; value_index < value_cnt; value_index++)
-    {
-      if (merge_info->ls_outer_column[value_index] < 0 || merge_info->ls_inner_column[value_index] < 0)
-	{
-	  goto error_exit;
-	}
-    }
-
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
-
-  return xasl;
-
-error_exit:
-  assert_release_error (er_errid () != NO_ERROR);
-
-  return NULL;
-}
-
-/*
  * make_outer_instnum () -
  *   return:
  *   env(in):
@@ -2647,7 +2167,7 @@ mark_following_joins (XASL_NODE * sa_scan)
 
   for (xp = sa_scan->scan_ptr; xp != NULL; xp = xp->scan_ptr)
     {
-      if (!XASL_IS_NL_SEMI_OR_ANTI (xp))
+      if (!XASL_IS_NL_SEMI_OR_ANTI (xp) && (xp->spec_list == NULL || xp->spec_list->type != TARGET_HASH_PROBE))
 	{
 	  XASL_SET_FLAG (xp, XASL_NL_FOLLOWING_JOIN);
 	}
@@ -2736,11 +2256,10 @@ nl_inner_prunes_per_row (QO_PLAN * outer, QO_PLAN * inner, BITSET * terms)
  *   fetches(in): A list of fetch procs that should be executed every time plan
  *		  produces a new row
  *   xasl(in): The xasl node that is receiving the various procs we generate
- *   wrapper_out_list(in): The out list xasl was built with, for the plan to build its result in; NULL for none
  */
 static XASL_NODE *
 gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_scans, XASL_NODE * fetches,
-	   XASL_NODE * xasl, PT_NODE * wrapper_out_list)
+	   XASL_NODE * xasl)
 {
   PARSER_CONTEXT *parser;
   XASL_NODE *scan, *listfile, *merge, *fetch;
@@ -2846,7 +2365,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	    {
 	      /* SORT-LIMIT plans should never be top rooted */
 	      assert (plan->plan_un.sort.sort_type != SORT_LIMIT);
-	      xasl = gen_outer (env, plan->plan_un.sort.subplan, &new_subqueries, inner_scans, fetches, xasl, NULL);
+	      xasl = gen_outer (env, plan->plan_un.sort.subplan, &new_subqueries, inner_scans, fetches, xasl);
 	      return xasl;
 	    }
 	}
@@ -2855,12 +2374,11 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
        * If inner_scans is not empty, this plan is really a subplan of
        * some outer join node, and we need to make xasl scan the
        * contents of the temp file intended to be created by this plan.
-       * If not, we're really at the "top" of a tree (we haven't gone
-       * through a join node yet) and we can simply recurse, tacking on
-       * our sort spec after the recursion. The exception to this rule is
-       * the SORT-LIMIT plan which must always be working on a temp file.
+       * HASHBUILD_PROC cannot sort or deduplicate in place, so a SORT
+       * subplan inside a hash build materializes its temp file too.
+       * SORT-LIMIT plans must always work on a temp file.
        */
-      if (inner_scans != NULL || plan->plan_un.sort.sort_type == SORT_LIMIT)
+      if (inner_scans != NULL || plan->plan_un.sort.sort_type == SORT_LIMIT || xasl->type == HASHBUILD_PROC)
 	{
 	  PT_NODE *namelist = NULL;
 
@@ -2872,7 +2390,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	  else
 	    {
 	      listfile = make_buildlist_proc (env, namelist, xasl->parallelism);
-	      listfile = gen_outer (env, plan->plan_un.sort.subplan, &EMPTY_SET, NULL, NULL, listfile, NULL);
+	      listfile = gen_outer (env, plan->plan_un.sort.subplan, &EMPTY_SET, NULL, NULL, listfile);
 	      listfile = add_sort_spec (env, listfile, plan, xasl->ordbynum_val, false);
 	      if (listfile != NULL && plan->plan_un.sort.sort_type == SORT_DISTINCT)
 		{
@@ -2894,7 +2412,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	}
       else
 	{
-	  xasl = gen_outer (env, plan->plan_un.sort.subplan, &new_subqueries, inner_scans, fetches, xasl, NULL);
+	  xasl = gen_outer (env, plan->plan_un.sort.subplan, &new_subqueries, inner_scans, fetches, xasl);
 	  xasl = add_sort_spec (env, xasl, plan, NULL, true /* add instnum pred */ );
 	  if (xasl != NULL && plan->plan_un.sort.sort_type == SORT_DISTINCT)
 	    {
@@ -3037,30 +2555,17 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	    }
 	  bitset_assign (&new_subqueries, &fake_subqueries);
 	  make_outer_instnum (env, outer, plan);
-	  xasl = gen_outer (env, outer, &new_subqueries, scan, NULL, xasl, NULL);
+	  xasl = gen_outer (env, outer, &new_subqueries, scan, NULL, xasl);
 	  break;
 
 	case QO_JOINMETHOD_MERGE_JOIN:
-	  /*
-	   * The optimizer isn't supposed to produce plans in which a
-	   * merge join isn't "shielded" by a sort (temp file) plan,
-	   * precisely because XASL has a difficult time coping with
-	   * that.  Because of that, inner_scans should ALWAYS be NULL
-	   * here.
-	   */
-	  assert (inner_scans == NULL);
-	  if (inner_scans)
-	    {
-	      xasl = NULL;
-	      break;
-	    }
-
 	  /*
 	   * In this case, we have to hold on to the accumulated
 	   * predicates and subqueries, and tack them on to the scan
 	   * proc that eventually reads the result of the join.  The
 	   * subplans for the two join components should start with
-	   * clean slates.
+	   * clean slates.  inner_scans (e.g. a downstream TARGET_HASH_PROBE)
+	   * is attached to the scan reading the merged result list.
 	   */
 	  {
 
@@ -3163,7 +2668,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	    bitset_union (&expr_segs, &plan_segs);
 	    bitset_assign (&((outer->info)->projected_segs), &temp_segs);
 	    bitset_intersect (&((outer->info)->projected_segs), &expr_segs);
-	    left_xasl = gen_outer (env, outer, &EMPTY_SET, NULL, NULL, left_xasl, NULL);
+	    left_xasl = gen_outer (env, outer, &EMPTY_SET, NULL, NULL, left_xasl);
 	    bitset_assign (&((outer->info)->projected_segs), &temp_segs);	/* restore */
 
 	    /* build inner segs namelist */
@@ -3178,7 +2683,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	    rght_xasl = make_buildlist_proc (env, rght_list, xasl->parallelism);
 	    bitset_assign (&((inner->info)->projected_segs), &temp_segs);
 	    bitset_intersect (&((inner->info)->projected_segs), &expr_segs);
-	    rght_xasl = gen_outer (env, inner, &EMPTY_SET, NULL, NULL, rght_xasl, NULL);
+	    rght_xasl = gen_outer (env, inner, &EMPTY_SET, NULL, NULL, rght_xasl);
 	    bitset_assign (&((inner->info)->projected_segs), &temp_segs);	/* restore */
 
 	    merge =
@@ -3351,6 +2856,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	    if (xasl)
 	      {
 		xasl = init_list_scan_proc (env, xasl, merge, seg_nlist, &predset, seg_pos_list);
+		xasl = add_scan_proc (env, xasl, inner_scans);
 		xasl = add_fetch_proc (env, xasl, fetches);
 		xasl = add_subqueries (env, xasl, &new_subqueries);
 	      }
@@ -3389,12 +2895,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 	  break;
 
 	case QO_JOINMETHOD_HASH_JOIN:
-	  /*
-	   * In this case, we have to hold on to the accumulated predicates and subqueries,
-	   * and tack them on to the scan proc that eventually reads the result of the join.
-	   * The subplans for the two join components should start with clean slates.
-	   */
-	  xasl = gen_hashjoin (env, plan, &predset, &new_subqueries, inner_scans, fetches, xasl, wrapper_out_list);
+	  xasl = gen_hashjoin (env, plan, &predset, &new_subqueries, inner_scans, fetches, xasl);
 	  break;
 
 	default:
@@ -3417,7 +2918,7 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
       fetch = add_fetch_proc (env, fetch, fetches);
       fetch = add_subqueries (env, fetch, &new_subqueries);
       make_outer_instnum (env, plan->plan_un.follow.head, plan);
-      xasl = gen_outer (env, plan->plan_un.follow.head, &EMPTY_SET, inner_scans, fetch, xasl, NULL);
+      xasl = gen_outer (env, plan->plan_un.follow.head, &EMPTY_SET, inner_scans, fetch, xasl);
       break;
 
     case QO_PLANTYPE_WORST:
@@ -3434,186 +2935,553 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 }
 
 /*
- * gen_hashjoin() -
- *   return: XASL node for hash join execution; NULL on error.
- *   env(in): Optimization environment.
- *   plan(in): Execution plan for hash join.
- *   pred_set(in): Bitset of predicates (SARGable, join, during-join, after-join).
- *   subqueries(in): Bitset of correlated subqueries to reevaluate for each produced row.
- *   inner_scans(in): List of SCAN_PROC XASL nodes to append to the scan_ptr list.
- *   fetches(in): List of OBJFETCH_PROC XASL nodes to execute for each produced row.
- *   xasl(in): Top-level XASL node that will include the HASHJOIN_PROC node.
- *   wrapper_out_list(in): The out list xasl was built with, for the join to build its result in; NULL for none.
+ * qo_hjoin_should_swap () - whether a hash join plan uses inner as probe and outer as build.
+ *   RIGHT joins always swap (becoming LEFT with inner as preserved probe); INNER joins
+ *   without SEMI/ANTI build the strictly smaller estimated side.
+ */
+static bool
+qo_hjoin_should_swap (QO_PLAN * plan)
+{
+  QO_PLAN *outer_plan, *inner_plan;
+  JOIN_TYPE join_type;
+  double outer_bytes, inner_bytes;
+
+  assert (plan != NULL && plan->plan_type == QO_PLANTYPE_JOIN
+	  && plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN);
+
+  join_type = plan->plan_un.join.join_type;
+  outer_plan = plan->plan_un.join.outer;
+  inner_plan = plan->plan_un.join.inner;
+
+  if (join_type == JOIN_RIGHT)
+    {
+      return true;
+    }
+  if (join_type != JOIN_INNER || qo_plan_semi_anti_join_type (inner_plan) != PT_JOIN_NONE)
+    {
+      return false;
+    }
+
+  /* Avoid breaking a streaming multi-join outer pipeline to build it against a small non-join inner
+   * that fits comfortably in the in-memory hash budget (guards against multi-join cardinality decay). */
+  if (outer_plan->plan_type == QO_PLANTYPE_JOIN && inner_plan->plan_type != QO_PLANTYPE_JOIN)
+    {
+      UINT64 mem_limit = prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+      double inner_est_bytes =
+	inner_plan->info->cardinality * ((double) MAX (inner_plan->info->projected_size, 8) + 44.0);
+      if (mem_limit > 0 && inner_est_bytes <= (double) (mem_limit / 4ULL))
+	{
+	  return false;
+	}
+    }
+
+  outer_bytes = outer_plan->info->cardinality * (double) MAX (outer_plan->info->projected_size, 1);
+  inner_bytes = inner_plan->info->cardinality * (double) MAX (inner_plan->info->projected_size, 1);
+  return outer_bytes < inner_bytes;
+}
+
+/*
+ * qo_expand_func_index_segs () - expand any function-index expression segment into its argument segments.
+ */
+static void
+qo_expand_func_index_segs (QO_ENV * env, BITSET * segs)
+{
+  BITSET_ITERATOR iter;
+  int seg_idx;
+
+  for (seg_idx = bitset_iterate (segs, &iter); seg_idx != -1; seg_idx = bitset_next_member (&iter))
+    {
+      QO_SEGMENT *seg = QO_ENV_SEG (env, seg_idx);
+      if (QO_SEG_FUNC_INDEX (seg) && QO_SEG_PT_NODE (seg)->node_type != PT_NAME)
+	{
+	  qo_expr_segs (env, QO_SEG_PT_NODE (seg), segs);
+	}
+    }
+}
+
+/*
+ * qo_hjoin_unmemoize_filter_target () - an NL inner that reads no outer column itself and is read sequentially
+ *   is not memoized when the hash join at probe_scan can push a runtime filter onto it that also reads a column
+ *   of an earlier scan: that filter drops inner rows per outer row, and a replayed result would miss them.
+ *   return: void
+ *   root(in): the block whose scan_ptr chain holds probe_scan
+ *   probe_scan(in): a TARGET_HASH_PROBE scan of that chain
  *
- * STEP 1: parallelism
- * STEP 2: projection_info, and whether the join builds the wrapper's out list
- * STEP 3: the input XASLs
- * STEP 4: hashjoin_xasl
- * STEP 5: the wrapper over the join's list file
- * STEP 6: the scans and fetches per result row, and the subqueries
+ * Note: decided here so that every copy of the plan reads one flag; the executor pushes such a filter only
+ *   onto a scan that carries XASL_NO_MEMOIZE.
+ */
+static void
+qo_hjoin_unmemoize_filter_target (XASL_NODE * root, XASL_NODE * probe_scan)
+{
+  HASH_PROBE_SPEC_TYPE *probe;
+  REGU_VARIABLE_LIST key;
+  XASL_NODE *target = root;
+  XASL_NODE *scan;
+  QPROC_DB_VALUE_LIST valp;
+  int target_depth = 0, min_depth = -1, depth;
+
+  if (root == NULL || probe_scan == NULL || probe_scan->spec_list == NULL
+      || probe_scan->spec_list->type != TARGET_HASH_PROBE)
+    {
+      return;
+    }
+  probe = &probe_scan->spec_list->s.hash_probe_node;
+  if (probe->join_type != JOIN_INNER && probe->join_type != JOIN_SEMI)
+    {
+      return;
+    }
+
+  for (key = probe->probe_key_list; key != NULL; key = key->next)
+    {
+      if (key->value.type != TYPE_CONSTANT || key->value.value.dbvalptr == NULL)
+	{
+	  return;
+	}
+      for (scan = root, depth = 0; scan != NULL && scan != probe_scan; scan = scan->scan_ptr, depth++)
+	{
+	  for (valp = (scan->val_list != NULL) ? scan->val_list->valp : NULL; valp != NULL; valp = valp->next)
+	    {
+	      if (valp->val == key->value.value.dbvalptr)
+		{
+		  break;
+		}
+	    }
+	  if (valp != NULL)
+	    {
+	      break;
+	    }
+	}
+      if (scan == NULL || scan == probe_scan)
+	{
+	  return;
+	}
+      if (depth > target_depth)
+	{
+	  target_depth = depth;
+	  target = scan;
+	}
+      if (min_depth < 0 || depth < min_depth)
+	{
+	  min_depth = depth;
+	}
+    }
+
+  if (target != root && min_depth < target_depth && target->memoize_key != NULL
+      && target->memoize_key->n_elements == 0 && target->spec_list != NULL && target->spec_list->type == TARGET_CLASS
+      && target->spec_list->access == ACCESS_METHOD_SEQUENTIAL)
+    {
+      XASL_SET_FLAG (target, XASL_NO_MEMOIZE);
+    }
+}
+
+/*
+ * gen_hashjoin () - generate streaming HASHBUILD_PROC (aptr) + TARGET_HASH_PROBE (scan_ptr).
  */
 static XASL_NODE *
 gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueries, XASL_NODE * inner_scans,
-	      XASL_NODE * fetches, XASL_NODE * xasl, PT_NODE * wrapper_out_list)
+	      XASL_NODE * fetches, XASL_NODE * xasl)
 {
+  PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
   QO_PLAN *outer_plan, *inner_plan;
-
-  PROJECTION_INFO projection_info;
-  PROJECTION_PART_INFO *outer_info, *inner_info;
-  PROJECTION_FINAL_INFO *final_info;
-
-  PASS_THROUGH_INFO pass_through_info;
-
-  XASL_NODE *hashjoin_xasl = NULL;
-  XASL_NODE *outer_xasl = NULL, *inner_xasl = NULL;
-
+  QO_PLAN *probe_plan, *build_plan;
+  JOIN_TYPE raw_join_type, effective_join_type;
+  PT_JOIN_TYPE semi_anti;
+  bool swapped;
   int parallelism;
+  int build_parallelism;
 
-  int error = NO_ERROR;
+  BITSET probe_input_segs, build_input_segs, required_segs, build_req_segs, temp_segs;
+  BITSET during_set, after_set, if_set, fake_subqueries, probe_subqueries;
+  BITSET_ITERATOR bi;
+  int term_idx;
 
-  assert (env != NULL);
-  assert (plan != NULL);
-  assert (plan->plan_type == QO_PLANTYPE_JOIN);
-  assert (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN);
-  assert (pred_set != NULL);
-  assert (xasl != NULL);
+  PT_NODE *probe_key_list = NULL;
+  PT_NODE *build_key_list = NULL;
+  PT_NODE *build_namelist = NULL;
+  PT_NODE *build_out_list = NULL;
+  PT_NODE *during_pred = NULL;
+  PT_NODE *after_pred = NULL;
+  PT_NODE *if_pred = NULL;
+  int *build_val_pos = NULL;
+  int key_cnt = 0;
+  int build_val_cnt = 0;
+
+  XASL_NODE *build_xasl = NULL;
+  XASL_NODE *probe_scan = NULL;
+
+  assert (env != NULL && parser != NULL && plan != NULL && pred_set != NULL && xasl != NULL);
+  assert (plan->plan_type == QO_PLANTYPE_JOIN && plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN);
   assert (xasl->selected_upd_list == NULL);
+  assert (bitset_is_equivalent (&plan->plan_un.join.join_terms, &plan->plan_un.join.hash_terms));
 
   outer_plan = plan->plan_un.join.outer;
   inner_plan = plan->plan_un.join.inner;
-  assert (outer_plan != NULL);
-  assert (inner_plan != NULL);
+  raw_join_type = plan->plan_un.join.join_type;
+  assert (raw_join_type != JOIN_OUTER);
 
-  /* STEP 1: parallelism */
+  semi_anti = (raw_join_type == JOIN_INNER) ? qo_plan_semi_anti_join_type (inner_plan) : PT_JOIN_NONE;
+  swapped = qo_hjoin_should_swap (plan);
+
+  if (raw_join_type == JOIN_RIGHT)
+    {
+      probe_plan = inner_plan;
+      build_plan = outer_plan;
+      effective_join_type = JOIN_LEFT;
+    }
+  else if (raw_join_type == JOIN_LEFT)
+    {
+      probe_plan = outer_plan;
+      build_plan = inner_plan;
+      effective_join_type = JOIN_LEFT;
+    }
+  else if (semi_anti == PT_JOIN_SEMI)
+    {
+      probe_plan = outer_plan;
+      build_plan = inner_plan;
+      effective_join_type = JOIN_SEMI;
+    }
+  else if (semi_anti == PT_JOIN_ANTI)
+    {
+      probe_plan = outer_plan;
+      build_plan = inner_plan;
+      effective_join_type = JOIN_ANTI;
+    }
+  else if (swapped)
+    {
+      probe_plan = inner_plan;
+      build_plan = outer_plan;
+      effective_join_type = JOIN_INNER;
+    }
+  else
+    {
+      probe_plan = outer_plan;
+      build_plan = inner_plan;
+      effective_join_type = JOIN_INNER;
+    }
+
   switch (plan->parallel_opt_use)
     {
     case PLAN_PARALLEL_OPT_USE:
       parallelism = xasl->parallelism;
       break;
-
     case PLAN_PARALLEL_OPT_NO:
     case PLAN_PARALLEL_OPT_CANNOT_USE:
-      parallelism = 0;		/* disable */
+      parallelism = 0;
       break;
-
     case PLAN_PARALLEL_OPT_CAN_USE:
-      parallelism = -1;		/* auto-compute */
+      parallelism = -1;
       break;
-
     default:
-      /* impossible case */
       assert (false);
       parallelism = 0;
       break;
     }
 
-  /* STEP 2: projection_info, and whether the join builds the wrapper's out list */
-  error = qo_init_projection_info (env, plan, pred_set, &projection_info);
-  if (error != NO_ERROR)
+  bitset_init (&probe_input_segs, env);
+  bitset_init (&build_input_segs, env);
+  bitset_init (&required_segs, env);
+  bitset_init (&build_req_segs, env);
+  bitset_init (&temp_segs, env);
+  bitset_init (&during_set, env);
+  bitset_init (&after_set, env);
+  bitset_init (&if_set, env);
+  bitset_init (&fake_subqueries, env);
+  bitset_init (&probe_subqueries, env);
+
+  bitset_assign (&probe_input_segs, &probe_plan->info->projected_segs);
+  qo_expand_func_index_segs (env, &probe_input_segs);
+  bitset_assign (&build_input_segs, &build_plan->info->projected_segs);
+  qo_expand_func_index_segs (env, &build_input_segs);
+
+  bitset_assign (&required_segs, &plan->info->projected_segs);
+  bitset_assign (&probe_subqueries, subqueries);
+
+  for (term_idx = bitset_iterate (pred_set, &bi); term_idx != -1; term_idx = bitset_next_member (&bi))
+    {
+      QO_TERM *term = QO_ENV_TERM (env, term_idx);
+      PT_NODE *term_expr = QO_TERM_PT_EXPR (term);
+
+      if (QO_IS_FAKE_TERM (term))
+	{
+	  bitset_union (&fake_subqueries, &(QO_TERM_SUBQUERIES (term)));
+	  continue;
+	}
+      if (is_totally_after_join_term (term))
+	{
+	  continue;
+	}
+
+      bitset_union (&required_segs, &QO_TERM_SEGS (term));
+
+      if (BITSET_MEMBER (plan->plan_un.join.join_terms, term_idx))
+	{
+	  PT_NODE *lhs, *rhs, *probe_part, *build_part;
+
+	  if (term_expr == NULL || term_expr->info.expr.op == PT_RANGE)
+	    {
+	      assert_release_error (false);
+	      goto error_exit;
+	    }
+
+	  lhs = pt_left_part (term_expr);
+	  rhs = pt_right_part (term_expr);
+	  BITSET_CLEAR (temp_segs);
+	  qo_expr_segs (env, lhs, &temp_segs);
+
+	  if (bitset_intersects (&temp_segs, &probe_input_segs))
+	    {
+	      probe_part = lhs;
+	      build_part = rhs;
+	    }
+	  else if (bitset_intersects (&temp_segs, &build_input_segs))
+	    {
+	      build_part = lhs;
+	      probe_part = rhs;
+	    }
+	  else
+	    {
+	      assert_release_error (false);
+	      goto error_exit;
+	    }
+
+	  probe_key_list = parser_append_node (pt_point (parser, probe_part), probe_key_list);
+	  build_key_list = parser_append_node (pt_point (parser, build_part), build_key_list);
+	  key_cnt++;
+	}
+      else if (BITSET_MEMBER (plan->plan_un.join.during_join_terms, term_idx))
+	{
+	  bitset_add (&during_set, term_idx);
+	}
+      else if (is_after_join_term (term))
+	{
+	  bitset_add (&after_set, term_idx);
+	}
+      else
+	{
+	  bool has_subq = !bitset_is_empty (&(QO_TERM_SUBQUERIES (term)));
+	  if (!has_subq && term_expr != NULL)
+	    {
+	      (void) parser_walk_tree (parser, term_expr, pt_check_subquery_pre, NULL, pt_check_subquery_post,
+				       &has_subq);
+	    }
+
+	  if (effective_join_type == JOIN_SEMI || effective_join_type == JOIN_ANTI)
+	    {
+	      if (bitset_intersects (&(QO_TERM_NODES (term)), &build_plan->info->nodes)
+		  && bitset_is_empty (&(QO_TERM_SUBQUERIES (term))))
+		{
+		  /* Non-equi SEMI/ANTI condition referencing build side must run before first-match / anti-drop. */
+		  bitset_add (&during_set, term_idx);
+		}
+	      else if (is_normal_if_term (term))
+		{
+		  bitset_add (&if_set, term_idx);
+		}
+	      else
+		{
+		  bitset_add (&after_set, term_idx);
+		}
+	    }
+	  else if (effective_join_type == JOIN_INNER && !has_subq)
+	    {
+	      bitset_add (&during_set, term_idx);
+	    }
+	  else if (is_normal_if_term (term))
+	    {
+	      bitset_add (&if_set, term_idx);
+	    }
+	  else
+	    {
+	      bitset_add (&after_set, term_idx);
+	    }
+	}
+    }
+
+  if (key_cnt <= 0)
+    {
+      assert_release_error (false);
+      goto error_exit;
+    }
+
+  bitset_difference (&probe_subqueries, &fake_subqueries);
+
+  /* Collect build columns needed by probe_scan predicates, downstream scans/fetches/subqueries, or output. */
+  bitset_assign (&build_req_segs, &build_plan->info->projected_segs);
+  bitset_intersect (&build_req_segs, &required_segs);
+  build_namelist = make_namelist_from_bitset (env, &build_req_segs, false);
+  build_val_cnt = pt_length_of_list (build_namelist);
+
+  /* Build outptr_list: [0 .. key_cnt - 1] are the join keys, followed by non-key payload columns. */
+  for (PT_NODE * bk = build_key_list; bk != NULL; bk = bk->next)
+    {
+      PT_NODE *real_bk = bk;
+      CAST_POINTER_TO_NODE (real_bk);
+      build_out_list = parser_append_node (pt_point (parser, real_bk), build_out_list);
+    }
+
+  if (build_val_cnt > 0)
+    {
+      int out_col_idx = key_cnt;
+      int j = 0;
+
+      build_val_pos = (int *) malloc (sizeof (int) * build_val_cnt);
+      if (build_val_pos == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * build_val_cnt);
+	  goto error_exit;
+	}
+
+      for (PT_NODE * nm = build_namelist; nm != NULL; nm = nm->next, j++)
+	{
+	  PT_NODE *real_nm = nm;
+	  int found = -1;
+	  int k = 0;
+
+	  CAST_POINTER_TO_NODE (real_nm);
+	  for (PT_NODE * bk = build_key_list; bk != NULL; bk = bk->next, k++)
+	    {
+	      PT_NODE *real_bk = bk;
+	      CAST_POINTER_TO_NODE (real_bk);
+	      if (pt_is_name_node (real_bk) && pt_is_name_node (real_nm) && pt_name_equal (parser, real_bk, real_nm))
+		{
+		  found = k;
+		  break;
+		}
+	    }
+
+	  if (found >= 0)
+	    {
+	      build_val_pos[j] = found;
+	    }
+	  else
+	    {
+	      build_out_list = parser_append_node (pt_point (parser, real_nm), build_out_list);
+	      build_val_pos[j] = out_col_idx++;
+	    }
+	}
+    }
+
+  /* Generate streaming HASHBUILD_PROC for build_plan (zero temp list unless build_plan has SORT/MERGE). */
+  build_xasl =
+    pt_skeleton_hashbuild_proc (parser, build_out_list, key_cnt, effective_join_type, !bitset_is_empty (&during_set),
+				swapped);
+  if (build_xasl == NULL)
     {
       goto error_exit;
     }
 
-  outer_info = &projection_info.outer;
-  inner_info = &projection_info.inner;
-  final_info = &projection_info.final;
+  build_parallelism = (parallelism == 0) ? 1 : ((parallelism > 0) ? parallelism : xasl->parallelism);
+  build_xasl->parallelism = build_parallelism;
 
-  pass_through_info.wrapper_out_list = wrapper_out_list;
-  if (!qo_check_pass_through_hashjoin (env, plan, pred_set, subqueries, &projection_info, &pass_through_info))
+  build_xasl = gen_outer (env, build_plan, &EMPTY_SET, NULL, NULL, build_xasl);
+  if (build_xasl == NULL)
     {
-      pass_through_info.wrapper_out_list = NULL;
+      goto error_exit;
+    }
+  build_xasl->orderby_list = NULL;
+  if (parallelism == 0)
+    {
+      for (ACCESS_SPEC_TYPE * sp = build_xasl->spec_list; sp != NULL; sp = sp->next)
+	{
+	  ACCESS_SPEC_SET_FLAG (sp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	}
     }
 
-  /* STEP 3: the input XASLs */
+  /* Generate TARGET_HASH_PROBE SCAN_PROC attached to the probe chain's scan_ptr. */
+  during_pred = make_pred_from_bitset (env, &during_set, is_always_true);
+  after_pred = make_pred_from_bitset (env, &after_set, is_always_true);
+  if_pred = make_pred_from_bitset (env, &if_set, is_always_true);
 
-  /* STEP 3-1: outer_xasl */
-  outer_xasl = make_buildlist_proc (env, outer_info->expr_name_list, parallelism);
-  if (outer_xasl == NULL)
+  probe_scan =
+    ptqo_to_hash_probe_proc (parser, build_xasl, effective_join_type, swapped, probe_key_list, build_namelist,
+			     build_val_pos, build_val_cnt, during_pred, after_pred, if_pred);
+  if (probe_scan == NULL)
+    {
+      goto error_exit;
+    }
+  if (parallelism == 0 && probe_scan->spec_list != NULL)
+    {
+      ACCESS_SPEC_SET_FLAG (probe_scan->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+    }
+
+  probe_scan = add_uncorrelated (env, probe_scan, build_xasl);
+  probe_scan = add_scan_proc (env, probe_scan, inner_scans);
+  if (probe_scan != NULL && probe_scan->scan_ptr != NULL)
+    {
+      mark_following_joins (probe_scan);
+    }
+  probe_scan = add_fetch_proc (env, probe_scan, fetches);
+  probe_scan = add_subqueries (env, probe_scan, &probe_subqueries);
+  if (probe_scan == NULL)
     {
       goto error_exit;
     }
 
-  outer_xasl = gen_outer (env, outer_plan, &EMPTY_SET, NULL, NULL, outer_xasl, outer_info->expr_name_list);
-  if (outer_xasl == NULL)
-    {
-      goto error_exit;
-    }
-  outer_xasl->orderby_list = NULL;
-
-  /* STEP 3-2: inner_xasl */
-  inner_xasl = make_buildlist_proc (env, inner_info->expr_name_list, parallelism);
-  if (inner_xasl == NULL)
-    {
-      goto error_exit;
-    }
-
-  inner_xasl = gen_outer (env, inner_plan, &EMPTY_SET, NULL, NULL, inner_xasl, inner_info->expr_name_list);
-  if (inner_xasl == NULL)
-    {
-      goto error_exit;
-    }
-  inner_xasl->orderby_list = NULL;
-
-  /* STEP 4: hashjoin_xasl */
-  hashjoin_xasl = make_hashjoin_proc (env, plan, outer_xasl, inner_xasl, &projection_info, &pass_through_info);
-  if (hashjoin_xasl == NULL)
-    {
-      goto error_exit;
-    }
-  hashjoin_xasl->parallelism = parallelism;
-
-  /* STEP 5: the wrapper over the join's list file */
-  xasl = add_uncorrelated (env, xasl, hashjoin_xasl);
+  make_outer_instnum (env, probe_plan, plan);
+  xasl = gen_outer (env, probe_plan, &fake_subqueries, probe_scan, NULL, xasl);
   if (xasl == NULL)
     {
       goto error_exit;
     }
-
-  if (pass_through_info.wrapper_out_list != NULL && !pass_through_info.has_ineligible)
-    {
-      xasl =
-	ptqo_to_pass_through_wrapper (QO_ENV_PARSER (env), xasl, hashjoin_xasl, pass_through_info.wrapper_out_list);
-    }
-  else
-    {
-      /* not reused, or reused in serial only: in parallel the scan reads the join's own columns */
-      xasl = init_list_scan_proc (env, xasl, hashjoin_xasl, final_info->name_list, pred_set, NULL);
-    }
-
-  if (xasl != NULL && pass_through_info.wrapper_out_list != NULL)
-    {
-      XASL_SET_FLAG (xasl, XASL_PASS_THROUGH_WRAPPER);
-    }
-
-  /* STEP 6: the scans and fetches per result row, and the subqueries */
-  xasl = add_scan_proc (env, xasl, inner_scans);
-  xasl = add_fetch_proc (env, xasl, fetches);
-  xasl = add_subqueries (env, xasl, subqueries);
-
-  xasl = check_hashjoin_xasl (env, xasl);
-  if (xasl == NULL)
-    {
-      goto error_exit;
-    }
+  qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
   ASSERT_NO_ERROR_OR_INTERRUPTED ();
 
 cleanup:
-  qo_clear_projection_info (env, &projection_info);
+  if (build_val_pos != NULL)
+    {
+      free_and_init (build_val_pos);
+    }
+  if (probe_key_list != NULL)
+    {
+      parser_free_tree (parser, probe_key_list);
+    }
+  if (build_key_list != NULL)
+    {
+      parser_free_tree (parser, build_key_list);
+    }
+  if (build_namelist != NULL)
+    {
+      parser_free_tree (parser, build_namelist);
+    }
+  if (build_out_list != NULL)
+    {
+      parser_free_tree (parser, build_out_list);
+    }
+  if (during_pred != NULL)
+    {
+      parser_free_tree (parser, during_pred);
+    }
+  if (after_pred != NULL)
+    {
+      parser_free_tree (parser, after_pred);
+    }
+  if (if_pred != NULL)
+    {
+      parser_free_tree (parser, if_pred);
+    }
+  bitset_delset (&probe_input_segs);
+  bitset_delset (&build_input_segs);
+  bitset_delset (&required_segs);
+  bitset_delset (&build_req_segs);
+  bitset_delset (&temp_segs);
+  bitset_delset (&during_set);
+  bitset_delset (&after_set);
+  bitset_delset (&if_set);
+  bitset_delset (&fake_subqueries);
+  bitset_delset (&probe_subqueries);
 
   return xasl;
 
 error_exit:
-  if (pt_has_error (QO_ENV_PARSER (env)))
+  if (pt_has_error (parser))
     {
-      pt_report_to_ersys (QO_ENV_PARSER (env), PT_SEMANTIC);
-      pt_reset_error (QO_ENV_PARSER (env));
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      pt_reset_error (parser);
     }
 
   assert_release_error (er_errid () != NO_ERROR);
-
   xasl = NULL;
-
   goto cleanup;
 }
 
@@ -3711,7 +3579,7 @@ gen_inner (QO_ENV * env, QO_PLAN * plan, BITSET * predset, BITSET * subqueries, 
 
       namelist = make_namelist_from_projected_segs (env, plan);
       listfile = make_buildlist_proc (env, namelist, parallelism);
-      listfile = gen_outer (env, plan, &EMPTY_SET, NULL, NULL, listfile, NULL);
+      listfile = gen_outer (env, plan, &EMPTY_SET, NULL, NULL, listfile);
       if (listfile == NULL)
 	{
 	  /* the plan of the temporary list failed: report it, a scan of no list would read as an inner with no row */
@@ -3805,7 +3673,14 @@ qo_find_driving_scan_plan (QO_PLAN * plan)
     {
       if (plan->plan_type == QO_PLANTYPE_JOIN)
 	{
-	  plan = plan->plan_un.join.outer;
+	  if (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN && qo_hjoin_should_swap (plan))
+	    {
+	      plan = plan->plan_un.join.inner;
+	    }
+	  else
+	    {
+	      plan = plan->plan_un.join.outer;
+	    }
 	}
       else if (plan->plan_type == QO_PLANTYPE_SORT && plan->plan_un.sort.sort_type != SORT_LIMIT)
 	{
@@ -4039,24 +3914,43 @@ qo_apply_parallel_index_scan_threshold (QO_PLAN * plan)
  *	grunge, such as setting up the code for the select list
  *	expressions, etc.
  */
+/*
+ * qo_set_precomp_parent () - link split-out non-regu child blocks (HASHBUILD_PROC, MERGELIST_PROC inputs,
+ *                            SORT/FOLLOW temp files, derived tables) to their enclosing query block so parallel
+ *                            workers inherit precomputed subqueries owned by the parent block's aptr_list.
+ */
+static void
+qo_set_precomp_parent (XASL_NODE * block, XASL_NODE * parent)
+{
+  for (XASL_NODE * node = block; node != NULL; node = node->scan_ptr)
+    {
+      for (XASL_NODE * aptr = node->aptr_list; aptr != NULL; aptr = aptr->next)
+	{
+	  if (XASL_IS_FLAGED (aptr, XASL_LINK_TO_REGU_VARIABLE) || aptr->type == CTE_PROC)
+	    {
+	      continue;
+	    }
+	  if (aptr->precomp_parent == NULL)
+	    {
+	      aptr->precomp_parent = parent;
+	      qo_set_precomp_parent (aptr, aptr);
+	    }
+	}
+    }
+}
+
 xasl_node *
 qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
 {
   QO_ENV *env;
   XASL_NODE *lastxasl;
-  PT_NODE *wrapper_out_list = NULL;
 
   if (plan && xasl && (env = (plan->info)->env))
     {
       qo_apply_parallel_index_scan_threshold (plan);
       qo_plan_mark_bitmap_heap (plan);
 
-      if (qo_check_pass_through_wrapper (env, xasl))
-	{
-	  wrapper_out_list = QO_ENV_PT_TREE (env)->info.query.q.select.list;
-	}
-
-      xasl = gen_outer (env, plan, &EMPTY_SET, NULL, NULL, xasl, wrapper_out_list);
+      xasl = gen_outer (env, plan, &EMPTY_SET, NULL, NULL, xasl);
 
       lastxasl = xasl;
       while (lastxasl)
@@ -4082,6 +3976,10 @@ qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
       (void) pt_set_dptr (env->parser, env->pt_tree->info.query.q.select.list, lastxasl, MATCH_ALL);
 
       xasl = preserve_info (env, plan, xasl);
+      if (xasl != NULL)
+	{
+	  qo_set_precomp_parent (xasl, xasl);
+	}
     }
   else
     {
@@ -6444,7 +6342,7 @@ make_sort_limit_proc (QO_ENV * env, QO_PLAN * plan, PT_NODE * namelist, XASL_NOD
   statement->info.query.order_by = new_order_by;
 
   listfile = make_buildlist_proc (env, node_list, xasl->parallelism);
-  listfile = gen_outer (env, plan->plan_un.sort.subplan, &EMPTY_SET, NULL, NULL, listfile, NULL);
+  listfile = gen_outer (env, plan->plan_un.sort.subplan, &EMPTY_SET, NULL, NULL, listfile);
   listfile = add_sort_spec (env, listfile, plan, xasl->ordbynum_val, false);
 
 cleanup:
@@ -6654,1178 +6552,4 @@ qo_get_multi_col_range_segs (QO_ENV * env, QO_PLAN * plan, QO_INDEX_ENTRY * inde
   bitset_assign (multi_col_range_segs, &(plan->plan_un.scan.multi_col_range_segs));
 
   return multi_term;
-}
-
-/*
- * qo_init_projection_info() -
- *   return: Error code (NO_ERROR if successful, error code otherwise).
- *   env(in): Optimization environment.
- *   plan(in): Execution plan for hash join.
- *   pred_set(in/out): Bitset of predicates (join, during-join, after-join, sarg).
- *   info(in/out): Projection information used in the hash join execution plan.
- */
-static int
-qo_init_projection_info (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, PROJECTION_INFO * info)
-{
-  PARSER_CONTEXT *parser;
-  PT_NODE *term_expr, *pred_node;
-  PT_NODE *outer_part, *inner_part;
-  PT_NODE *name_list;
-  PT_NODE *hash_key = NULL;
-
-  JOIN_TYPE join_type;
-
-  QO_PLAN *outer_plan, *inner_plan;
-  QO_TERM *term;
-  BITSET required_segs_set, final_segs_set, input_segs_set, pred_segs_set, temp_segs_set;
-  BITSET outer_input_segs_set, inner_input_segs_set;
-  BITSET_ITERATOR term_iter, seg_iter;
-  int term_index, seg_index;
-  bool has_subquery;
-
-  PROJECTION_PART_INFO *outer_info, *inner_info;
-  PROJECTION_FINAL_INFO *final_info;
-
-  int error = NO_ERROR;
-
-  assert (env != NULL);
-  assert (plan != NULL);
-  assert (pred_set != NULL);
-
-  assert (plan->plan_type == QO_PLANTYPE_JOIN);
-  assert (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN);
-
-  /* For a hash join, join_terms == hash_terms, so handling join_terms in the loop below also covers the hash keys. */
-  assert (bitset_is_equivalent (&plan->plan_un.join.join_terms, &plan->plan_un.join.hash_terms));
-
-  parser = QO_ENV_PARSER (env);
-  assert (parser != NULL);
-
-  join_type = plan->plan_un.join.join_type;
-  assert (join_type != JOIN_OUTER);
-
-  bitset_init (&required_segs_set, env);
-  bitset_init (&final_segs_set, env);
-  bitset_init (&input_segs_set, env);
-  bitset_init (&pred_segs_set, env);
-  bitset_init (&temp_segs_set, env);
-  bitset_init (&outer_input_segs_set, env);
-  bitset_init (&inner_input_segs_set, env);
-
-  outer_plan = plan->plan_un.join.outer;
-  inner_plan = plan->plan_un.join.inner;
-  assert (outer_plan != NULL);
-  assert (inner_plan != NULL);
-
-  /*
-   * A function-index expression segment stands for the expression value only,
-   * not its argument columns, which projected_segs does not list.
-   * The term loop below expands each pred's function-index segment into its argument columns
-   * via qo_expr_segs(), and the per-side sets drive the pred_list split below,
-   * so input_segs_set must include those argument columns too.
-   *
-   * This is safe: make_namelist_from_bitset() runs the same expansion
-   * when building each child's name_list, so the child list files really do carry them.
-   */
-  bitset_assign (&outer_input_segs_set, &outer_plan->info->projected_segs);
-  for (seg_index = bitset_iterate (&outer_plan->info->projected_segs, &seg_iter); seg_index != -1;
-       seg_index = bitset_next_member (&seg_iter))
-    {
-      if (QO_SEG_FUNC_INDEX (QO_ENV_SEG (env, seg_index))
-	  && QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index))->node_type != PT_NAME)
-	{
-	  qo_expr_segs (env, QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index)), &outer_input_segs_set);
-	}
-    }
-
-  bitset_assign (&inner_input_segs_set, &inner_plan->info->projected_segs);
-  for (seg_index = bitset_iterate (&inner_plan->info->projected_segs, &seg_iter); seg_index != -1;
-       seg_index = bitset_next_member (&seg_iter))
-    {
-      if (QO_SEG_FUNC_INDEX (QO_ENV_SEG (env, seg_index))
-	  && QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index))->node_type != PT_NAME)
-	{
-	  qo_expr_segs (env, QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index)), &inner_input_segs_set);
-	}
-    }
-
-  bitset_union (&input_segs_set, &outer_input_segs_set);
-  bitset_union (&input_segs_set, &inner_input_segs_set);
-
-  memset (info, 0, sizeof (PROJECTION_INFO));
-  bitset_init (&info->outer.exprs_set, env);
-  bitset_init (&info->inner.exprs_set, env);
-  bitset_init (&info->after_join_pred_set, env);
-  outer_info = &info->outer;
-  inner_info = &info->inner;
-  final_info = &info->final;
-
-  bitset_assign (&required_segs_set, &plan->info->projected_segs);
-
-  for (term_index = bitset_iterate (pred_set, &term_iter); term_index != -1;
-       term_index = bitset_next_member (&term_iter))
-    {
-      term = QO_ENV_TERM (env, term_index);
-      assert (bitset_subset (&plan->info->nodes, &(QO_TERM_NODES (term))));
-
-      bitset_union (&required_segs_set, &QO_TERM_SEGS (term));
-
-      if (BITSET_MEMBER (plan->plan_un.join.join_terms, term_index))
-	{
-	  BITSET_CLEAR (temp_segs_set);
-
-	  term_expr = QO_TERM_PT_EXPR (term);
-
-	  if (term_expr->info.expr.op == PT_RANGE)
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-
-	  qo_expr_segs (env, pt_left_part (term_expr), &temp_segs_set);
-
-	  if (bitset_intersects (&temp_segs_set, &outer_plan->info->projected_segs))
-	    {
-	      outer_part = pt_left_part (term_expr);
-	      inner_part = pt_right_part (term_expr);
-	    }
-	  else if (bitset_intersects (&temp_segs_set, &inner_plan->info->projected_segs))
-	    {
-	      inner_part = pt_left_part (term_expr);
-	      outer_part = pt_right_part (term_expr);
-	    }
-	  else
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-
-	  if (!pt_is_name_node (outer_part))
-	    {
-	      outer_info->expr_list = parser_append_node (pt_point (parser, outer_part), outer_info->expr_list);
-	      bitset_add (&outer_info->exprs_set, term_index);
-	    }
-
-	  if (!pt_is_name_node (inner_part))
-	    {
-	      inner_info->expr_list = parser_append_node (pt_point (parser, inner_part), inner_info->expr_list);
-	      bitset_add (&inner_info->exprs_set, term_index);
-	    }
-	}
-      else if (BITSET_MEMBER (plan->plan_un.join.during_join_terms, term_index))
-	{
-	  /* A during-join term has no subquery because the parser does not allow subqueries in ON clauses. */
-	  assert (bitset_is_empty (&(QO_TERM_SUBQUERIES (term))));
-
-	  /* collect the columns used by the during-join pred into pred_segs_set */
-	  bitset_assign (&temp_segs_set, &QO_TERM_SEGS (term));
-	  bitset_intersect (&temp_segs_set, &input_segs_set);
-
-	  for (seg_index = bitset_iterate (&temp_segs_set, &seg_iter);
-	       seg_index != -1; seg_index = bitset_next_member (&seg_iter))
-	    {
-	      pred_node = QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index));
-	      if (pred_node->node_type != PT_NAME)
-		{
-		  qo_expr_segs (env, pred_node, &temp_segs_set);
-		}
-	    }
-	  assert (bitset_subset (&input_segs_set, &temp_segs_set));
-	  bitset_union (&pred_segs_set, &temp_segs_set);
-	}
-      else
-	{
-	  if (QO_TERM_CLASS (term) == QO_TC_TOTALLY_AFTER_JOIN)
-	    {
-	      /* inst_num()/rownum depends on the output position, so it cannot be evaluated in the probe loop. */
-	      continue;
-	    }
-
-	  if (QO_IS_FAKE_TERM (term))
-	    {
-	      /* dep/dummy terms are plan-graph artifacts, not executable predicates;
-	       * make_pred_from_bitset () would drop them and return a NULL predicate. */
-	      continue;
-	    }
-
-	  if (!bitset_is_empty (&(QO_TERM_SUBQUERIES (term))))
-	    {
-	      /* correlated subquery: must run per-row via dptr in the parent scan, not the probe loop. */
-	      continue;
-	    }
-
-	  /* QO_TERM_SUBQUERIES covers only correlated ones; catch uncorrelated subqueries too. */
-	  has_subquery = false;
-	  if (QO_TERM_PT_EXPR (term) != NULL)
-	    {
-	      (void) parser_walk_tree (parser, QO_TERM_PT_EXPR (term), pt_check_subquery_pre, NULL,
-				       pt_check_subquery_post, &has_subquery);
-	    }
-	  if (has_subquery)
-	    {
-	      /* An uncorrelated subquery could in principle stay in the probe loop,
-	       * since its value is fixed and the parallel spawner could share it once computed.
-	       * But that widens the spawner's coverage,
-	       * so for now defer it and evaluate the predicate in the parent scan. */
-	      continue;
-	    }
-
-	  /* collect the columns used by the residual pred into pred_segs_set */
-	  bitset_assign (&temp_segs_set, &QO_TERM_SEGS (term));
-	  bitset_intersect (&temp_segs_set, &input_segs_set);
-
-	  for (seg_index = bitset_iterate (&temp_segs_set, &seg_iter);
-	       seg_index != -1; seg_index = bitset_next_member (&seg_iter))
-	    {
-	      pred_node = QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index));
-	      if (pred_node->node_type != PT_NAME)
-		{
-		  qo_expr_segs (env, pred_node, &temp_segs_set);
-		}
-	    }
-
-	  if (!bitset_subset (&input_segs_set, &temp_segs_set))
-	    {
-	      /* Defensive fallback: the expansion above already covers the function-index case.
-	       * But if some pred still needs a column no child projects, it cannot be bound in the
-	       * probe loop, so leave the term in pred_set for the parent list scan to evaluate. */
-	      continue;
-	    }
-
-	  /* add residual pred */
-	  bitset_add (&info->after_join_pred_set, term_index);
-
-	  bitset_union (&pred_segs_set, &temp_segs_set);
-	}
-    }				/* for (bitset_iterate (pred_set, &term_iter)) */
-
-  /* split the segments used by the during/after-join preds per side */
-  if (!bitset_is_empty (&pred_segs_set))
-    {
-      /* outer columns */
-      bitset_assign (&temp_segs_set, &pred_segs_set);
-      bitset_intersect (&temp_segs_set, &outer_input_segs_set);
-
-      for (seg_index = bitset_iterate (&temp_segs_set, &seg_iter); seg_index != -1;
-	   seg_index = bitset_next_member (&seg_iter))
-	{
-	  pred_node = QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index));
-	  if (pred_node->node_type == PT_NAME || QO_SEG_FUNC_INDEX (QO_ENV_SEG (env, seg_index)))
-	    {
-	      /* a function-index expression segment is fetched as a list column
-	       * and bound directly to that list column instead of re-evaluating.
-	       * Its argument columns are also carried as list columns for now;
-	       * a later change may drop them once they are confirmed unnecessary. */
-	      outer_info->pred_list = parser_append_node (pt_point (parser, pred_node), outer_info->pred_list);
-	    }
-	}
-
-      /* inner columns */
-      bitset_assign (&temp_segs_set, &pred_segs_set);
-      bitset_intersect (&temp_segs_set, &inner_input_segs_set);
-
-      for (seg_index = bitset_iterate (&temp_segs_set, &seg_iter); seg_index != -1;
-	   seg_index = bitset_next_member (&seg_iter))
-	{
-	  pred_node = QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index));
-	  if (pred_node->node_type == PT_NAME || QO_SEG_FUNC_INDEX (QO_ENV_SEG (env, seg_index)))
-	    {
-	      /* a function-index expression segment is fetched as a list column
-	       * and bound directly to that list column instead of re-evaluating.
-	       * Its argument columns are also carried as list columns for now;
-	       * a later change may drop them once they are confirmed unnecessary. */
-	      inner_info->pred_list = parser_append_node (pt_point (parser, pred_node), inner_info->pred_list);
-	    }
-	}
-    }
-
-  /* hash_key */
-  hash_key = pt_make_integer_value (parser, -1);
-  if (hash_key == NULL)
-    {
-      goto error_exit;
-    }
-  hash_key->info.value.is_reserved_hash_key = true;
-
-  /* outer_info */
-  outer_info->expr_list = parser_append_node (outer_info->expr_list /* back */ , hash_key /* front */ );
-  outer_info->expr_count = pt_length_of_list (outer_info->expr_list);
-
-  bitset_assign (&temp_segs_set, &outer_plan->info->projected_segs);
-  bitset_intersect (&temp_segs_set, &required_segs_set);
-  outer_info->name_list = make_namelist_from_bitset (env, &temp_segs_set, true);
-  outer_info->name_count = pt_length_of_list (outer_info->name_list);
-
-  outer_info->expr_name_list =
-    parser_append_node (outer_info->name_list /* back */ , outer_info->expr_list /* front */ );
-  assert (outer_info->expr_name_list != NULL);
-
-  outer_info->expr_name_count = pt_length_of_list (outer_info->expr_name_list);
-  assert (outer_info->expr_name_count > 0);
-  assert (outer_info->expr_name_count == outer_info->expr_count + outer_info->name_count);
-  assert (outer_info->expr_count == bitset_cardinality (&outer_info->exprs_set) + 1 /* hash_key */ );
-
-  outer_info->pred_count = pt_length_of_list (outer_info->pred_list);
-
-  /* hash_key */
-  hash_key = pt_make_integer_value (parser, -1);
-  if (hash_key == NULL)
-    {
-      goto error_exit;
-    }
-  hash_key->info.value.is_reserved_hash_key = true;
-
-  /* inner_info */
-  inner_info->expr_list = parser_append_node (inner_info->expr_list /* back */ , hash_key /* front */ );
-  inner_info->expr_count = pt_length_of_list (inner_info->expr_list);
-
-  bitset_assign (&temp_segs_set, &inner_plan->info->projected_segs);
-  bitset_intersect (&temp_segs_set, &required_segs_set);
-  inner_info->name_list = make_namelist_from_bitset (env, &temp_segs_set, true);
-  inner_info->name_count = pt_length_of_list (inner_info->name_list);
-
-  inner_info->expr_name_list =
-    parser_append_node (inner_info->name_list /* back */ , inner_info->expr_list /* front */ );
-  assert (inner_info->expr_name_list != NULL);
-
-  inner_info->expr_name_count = pt_length_of_list (inner_info->expr_name_list);
-  assert (inner_info->expr_name_count > 0);
-  assert (inner_info->expr_name_count == inner_info->expr_count + inner_info->name_count);
-  assert (inner_info->expr_count == bitset_cardinality (&inner_info->exprs_set) + 1 /* hash_key */ );
-
-  inner_info->pred_count = pt_length_of_list (inner_info->pred_list);
-
-  /* Remove join_terms, during_join_terms, and after_join_pred_set from pred_set in place.
-   * The terms remaining in pred_set are evaluated by the parent list scan.
-   * Each removed term is evaluated exactly once in the probe, and never by the parent. */
-  bitset_difference (pred_set, &plan->plan_un.join.join_terms);
-  if (IS_OUTER_JOIN_TYPE (join_type) || qo_plan_semi_anti_join_type (inner_plan) == PT_JOIN_ANTI)
-    {
-      bitset_difference (pred_set, &plan->plan_un.join.during_join_terms);
-    }
-  bitset_difference (pred_set, &info->after_join_pred_set);
-
-  /* final_segs_set is the join's projected_segs
-   * and the input segments required to evaluate the terms remaining in pred_set */
-  bitset_assign (&final_segs_set, &plan->info->projected_segs);
-  for (term_index = bitset_iterate (pred_set, &term_iter); term_index != -1;
-       term_index = bitset_next_member (&term_iter))
-    {
-      term = QO_ENV_TERM (env, term_index);
-      bitset_union (&final_segs_set, &QO_TERM_SEGS (term));
-    }
-
-  /* final_info: the parent list scan builds its val_list from names only (pt_clone_val_list),
-   * so carry a function-index expression's argument columns, not the expression itself */
-  bitset_assign (&temp_segs_set, &outer_plan->info->projected_segs);
-  bitset_intersect (&temp_segs_set, &final_segs_set);
-  name_list = make_namelist_from_bitset (env, &temp_segs_set, false);
-  final_info->name_list = parser_append_node (name_list, final_info->name_list);
-
-  bitset_assign (&temp_segs_set, &inner_plan->info->projected_segs);
-  bitset_intersect (&temp_segs_set, &final_segs_set);
-  name_list = make_namelist_from_bitset (env, &temp_segs_set, false);
-  final_info->name_list = parser_append_node (name_list, final_info->name_list);
-
-  final_info->name_count = pt_length_of_list (final_info->name_list);
-
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
-  assert (!pt_has_error (parser));
-
-cleanup:
-  bitset_delset (&required_segs_set);
-  bitset_delset (&final_segs_set);
-  bitset_delset (&input_segs_set);
-  bitset_delset (&pred_segs_set);
-  bitset_delset (&temp_segs_set);
-  bitset_delset (&outer_input_segs_set);
-  bitset_delset (&inner_input_segs_set);
-
-  return error;
-
-error_exit:
-  qo_clear_projection_info (env, info);
-
-  assert (!pt_has_error (parser));
-
-  if (error == NO_ERROR || er_errid () == NO_ERROR)
-    {
-      assert_release_error (er_errid () != NO_ERROR);
-      error = er_errid ();
-    }
-
-  goto cleanup;
-}
-
-/*
- * qo_clear_projection_info() -
- *   return: None.
- *   env(in): Optimization environment.
- *   info(in): Projection information to clear.
- */
-static void
-qo_clear_projection_info (QO_ENV * env, PROJECTION_INFO * info)
-{
-  PARSER_CONTEXT *parser;
-
-  assert (env != NULL);
-  assert (info != NULL);
-
-  parser = QO_ENV_PARSER (env);
-  assert (parser != NULL);
-
-  if (info != NULL)
-    {
-      qo_clear_projection_part_info (parser, &info->outer);
-      qo_clear_projection_part_info (parser, &info->inner);
-      qo_clear_projection_final_info (parser, &info->final);
-      bitset_delset (&info->after_join_pred_set);
-    }
-}
-
-/*
- * qo_clean_projection_info() -
- *   return: None.
- *   parser(in): Parser context.
- *   info(in): Projection part information to clear.
- */
-static void
-qo_clear_projection_part_info (PARSER_CONTEXT * parser, PROJECTION_PART_INFO * info)
-{
-  assert (parser != NULL);
-  assert (info != NULL);
-
-  if (info != NULL)
-    {
-      /* No need to free name_list and expr_list;
-       * they are linked through expr_name_list. */
-      if (info->expr_name_list)
-	{
-	  parser_free_tree (parser, info->expr_name_list);
-	}
-
-      if (info->pred_list)
-	{
-	  parser_free_tree (parser, info->pred_list);
-	}
-
-      bitset_delset (&info->exprs_set);
-    }
-}
-
-/*
- * qo_clear_projection_final_info() -
- *   return: None.
- *   parser(in): Parser context
- *   info(in): Projection final information to clear.
- */
-static void
-qo_clear_projection_final_info (PARSER_CONTEXT * parser, PROJECTION_FINAL_INFO * info)
-{
-  assert (parser != NULL);
-  assert (info != NULL);
-
-  if (info != NULL)
-    {
-      if (info->name_list)
-	{
-	  parser_free_tree (parser, info->name_list);
-	}
-    }
-}
-
-/*
- * qo_check_pass_through_wrapper () - can xasl pass the result of the plan below it through?
- *   return: true when the plan can do all xasl does per row, so the plan may build xasl's out list
- *   env(in): optimization environment
- *   xasl(in): the XASL node that holds the statement's result
- */
-static bool
-qo_check_pass_through_wrapper (QO_ENV * env, XASL_NODE * xasl)
-{
-  PT_NODE *query;
-  PT_NODE *select_list;
-
-  assert (env != NULL);
-  assert (xasl != NULL);
-
-  query = QO_ENV_PT_TREE (env);
-  assert (PT_IS_SELECT (query));
-
-  /* the node: only a BUILDLIST_PROC can take over the join's list file as its own result */
-  if (xasl->type != BUILDLIST_PROC)
-    {
-      return false;
-    }
-
-  /* the statement: the SELECT of an UPDATE/DELETE and FOR UPDATE are left to their usual plan until pass-through is
-   * checked with them */
-  if (PT_SELECT_INFO_IS_FLAGED (query, PT_SELECT_INFO_IS_UPD_DEL_QUERY | PT_SELECT_INFO_FOR_UPDATE))
-    {
-      return false;
-    }
-
-  /* The clauses. pt_to_buildlist_proc () calls this before it builds orderby_list, so they are read from the parse
-   * tree. A WHERE rownum is a term, which qo_check_pass_through_hashjoin () checks. */
-
-  /* before the scan: LIMIT */
-  if (query->info.query.limit != NULL)
-    {
-      return false;
-    }
-
-  /* each row: WITH CHECK OPTION checks it */
-  if (query->info.query.q.select.check_where != NULL)
-    {
-      return false;
-    }
-
-  /* each row: VALUES has one PT_NODE_LIST per row. The plan copies a name, and qo_check_pass_through_hashjoin ()
-   * checks an expression. */
-  select_list = query->info.query.q.select.list;
-
-  if (select_list->node_type == PT_NODE_LIST)
-    {
-      return false;
-    }
-
-  /* after the scan: CONNECT BY */
-  if (query->info.query.q.select.connect_by != NULL)
-    {
-      return false;
-    }
-
-  /* post processing: GROUP BY, aggregates, analytic functions, ORDER BY and DISTINCT */
-  if (PT_SELECT_INFO_IS_FLAGED (query, PT_SELECT_INFO_HAS_AGG | PT_SELECT_INFO_HAS_ANALYTIC))
-    {
-      return false;
-    }
-
-  if (query->info.query.order_by != NULL || query->info.query.orderby_for != NULL
-      || query->info.query.all_distinct != PT_ALL)
-    {
-      return false;
-    }
-
-  /* with no aggregate or analytic function, pt_to_outlist () makes one column per select list item */
-  assert (xasl->outptr_list->valptr_cnt == pt_length_of_list (select_list));
-
-  return true;
-}
-
-/*
- * qo_check_pass_through_hashjoin () - can this hash join build the out list of the wrapper above it?
- *   return: true when the wrapper has no work of its own and the join can build every column
- *   env(in): optimization environment
- *   plan(in): the hash join plan
- *   pred_set(in): terms left for the wrapper to evaluate
- *   subqueries(in): subqueries the wrapper would get: correlated ones run per row, uncorrelated ones follow the join
- *   projection_info(in): column lists of this join's two inputs
- *   pass_through_info(in/out): the out list the wrapper was built with, NULL for none;
- *			       has_expr and has_ineligible are set as PASS_THROUGH_INFO describes
- *
- * Subqueries and predicates left to the wrapper are known only from the plan, and an input wrapper (the BUILDLIST that
- * feeds a parent hash join) has no statement, so they are checked here rather than in qo_check_pass_through_wrapper ().
- *
- * STEP 1: the wrapper's own work: no subquery and no predicate may be left to it
- * STEP 2: the output columns: the join copies each name and evaluates each expression
- * STEP 3: the SPs: an SP a parallel worker may not run sets has_ineligible
- */
-static bool
-qo_check_pass_through_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueries,
-				PROJECTION_INFO * projection_info, PASS_THROUGH_INFO * pass_through_info)
-{
-  PARSER_CONTEXT *parser;
-  PT_NODE *node, *name, *save_next;
-
-  PT_NODE *wrapper_out_list;
-  bool has_expr, has_ineligible;
-  bool can_evaluate;
-
-  PROJECTION_PART_INFO *outer_info, *inner_info;
-
-  BITSET expr_segs;
-  BITSET_ITERATOR term_iter;
-  int term_index;
-
-  assert (env != NULL);
-  assert (plan != NULL);
-  assert (plan->plan_type == QO_PLANTYPE_JOIN);
-  assert (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN);
-  assert (pred_set != NULL);
-  assert (subqueries != NULL);
-  assert (projection_info != NULL);
-  assert (pass_through_info != NULL);
-
-  pass_through_info->has_expr = false;
-  pass_through_info->has_ineligible = false;
-
-  parser = QO_ENV_PARSER (env);
-  assert (parser != NULL);
-
-  wrapper_out_list = pass_through_info->wrapper_out_list;
-  if (wrapper_out_list == NULL)
-    {
-      return false;
-    }
-
-  outer_info = &projection_info->outer;
-  inner_info = &projection_info->inner;
-
-  /* STEP 1: the wrapper's own work: no subquery and no predicate may be left to it */
-  if (!bitset_is_empty (subqueries))
-    {
-      return false;
-    }
-
-  /* the predicates: make_pred_from_bitset () drops fake terms; any other term is one the wrapper evaluates */
-  for (term_index = bitset_iterate (pred_set, &term_iter); term_index != -1;
-       term_index = bitset_next_member (&term_iter))
-    {
-      if (!QO_IS_FAKE_TERM (QO_ENV_TERM (env, term_index)))
-	{
-	  return false;
-	}
-    }
-
-  /* STEP 2: the output columns: the join copies each name and evaluates each expression.
-   * The input lists wrap their names and expressions in pointer nodes and lead with the hash key placeholder
-   * (qo_init_projection_info ()). */
-  bitset_init (&expr_segs, env);
-
-  has_expr = false;
-  has_ineligible = false;
-  can_evaluate = true;
-
-  for (node = wrapper_out_list; node != NULL; node = node->next)
-    {
-      if (node == wrapper_out_list && node->node_type == PT_VALUE && node->info.value.is_reserved_hash_key)
-	{
-	  continue;
-	}
-
-      name = node;
-      CAST_POINTER_TO_NODE (name);
-
-      if (name->node_type == PT_NAME)
-	{
-	  /* the join copies a column from the input that has it, and has no value for a name neither input has */
-	  if (pt_find_attribute_with_func_index_expr (parser, node, outer_info->expr_name_list, true) == -1
-	      && pt_find_attribute_with_func_index_expr (parser, node, inner_info->expr_name_list, true) == -1)
-	    {
-	      can_evaluate = false;
-	      break;
-	    }
-
-	  continue;
-	}
-
-      /* the expression: a select list item, or in an input wrapper's out list a function index column
-       * (make_namelist_from_bitset ()) or a key expression of the hash join the wrapper feeds */
-      save_next = name->next;
-      name->next = NULL;
-      (void) parser_walk_tree (parser, name, qo_check_pass_through_expr_pre, &can_evaluate, NULL, NULL);
-      name->next = save_next;
-
-      if (!can_evaluate)
-	{
-	  break;
-	}
-
-      /* the probe loop binds the expression's columns through the input name lists, as it binds an after-join predicate
-       * (qo_init_projection_info ()), so the join must project every segment the expression reads */
-      BITSET_CLEAR (expr_segs);
-      qo_expr_segs (env, name, &expr_segs);
-      if (!bitset_subset (&plan->info->projected_segs, &expr_segs))
-	{
-	  can_evaluate = false;
-	  break;
-	}
-
-      has_expr = true;
-    }
-
-  bitset_delset (&expr_segs);
-
-  if (!can_evaluate)
-    {
-      return false;
-    }
-
-  /* STEP 3: the SPs: an SP a parallel worker may not run sets has_ineligible.
-   * Parallel workers run only a PARALLEL_ENABLE SP, as in the join predicates (qo_check_hjoin_for_parallel_opt ()). */
-  if (has_expr)
-    {
-      (void) parser_walk_tree (parser, wrapper_out_list, qo_check_method_call_parallel_eligibility,
-			       &has_ineligible, NULL, NULL);
-    }
-
-  pass_through_info->has_expr = has_expr;
-  pass_through_info->has_ineligible = has_ineligible;
-
-  return true;
-}
-
-/*
- * qo_check_pass_through_expr_pre () - stop at a node the plan must not evaluate in place of the wrapper
- *   return: node
- *   parser(in): parser context
- *   node(in): the node the walk visits
- *   arg(in/out): a bool cleared at such a node
- *   continue_walk(in/out): PT_STOP_WALK at such a node
- */
-static PT_NODE *
-qo_check_pass_through_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  bool *can_evaluate;
-
-  assert (node != NULL);
-
-  can_evaluate = (bool *) arg;
-  assert (can_evaluate != NULL);
-
-  if (PT_IS_QUERY (node) || PT_IS_METHOD (node)
-      || (PT_IS_EXPR_NODE (node) && qo_is_unshareable_expr (node))
-      || (PT_IS_FUNCTION (node) && qo_is_unshareable_function (node)))
-    {
-      *can_evaluate = false;
-      *continue_walk = PT_STOP_WALK;
-    }
-
-  return node;
-}
-
-/*
- * qo_is_unshareable_expr () - does the expression depend on more than its arguments, or have a side effect?
- *   return: true for such an expression
- *   node(in): a PT_EXPR
- *
- * The check is for evaluating the expression in the hash join, possibly on a parallel worker, not for sharing one
- * evaluation as pt_is_shareable_groupby_ref_pre () does.
- */
-static bool
-qo_is_unshareable_expr (PT_NODE * node)
-{
-  PT_OP_TYPE op;
-
-  assert (PT_IS_EXPR_NODE (node));
-
-  op = node->info.expr.op;
-
-  if (PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node) || PT_IS_SERIAL (op) || PT_IS_NUMBERING_AFTER_EXECUTION (op)
-      || PT_REQUIRES_HIERARCHICAL_QUERY (op))
-    {
-      return true;
-    }
-
-  switch (op)
-    {
-      /* reads session state the statement's own execution changes */
-    case PT_EVALUATE_VARIABLE:
-    case PT_ROW_COUNT:
-    case PT_LAST_INSERT_ID:
-    case PT_EXEC_STATS:
-    case PT_TRACE_STATS:
-
-      /* writes a session variable */
-    case PT_DEFINE_VARIABLE:
-
-      /* waits */
-    case PT_SLEEP:
-      return true;
-
-    case PT_INCR:
-    case PT_DECR:
-      /* a click counter, whose statement gets no hash join (qo_examine_hash_join ()) */
-    default:
-      return false;
-    }
-}
-
-/*
- * qo_is_unshareable_function () - does the function depend on more than its arguments, or have a side effect?
- *   return: true for such a function
- *   node(in): a PT_FUNCTION
- *
- * The check is for evaluating the function in the hash join, possibly on a parallel worker, not for sharing one
- * evaluation as pt_is_shareable_groupby_ref_pre () does. The aggregate and analytic functions are left to the
- * statement's flags (qo_check_pass_through_wrapper ()).
- */
-static bool
-qo_is_unshareable_function (PT_NODE * node)
-{
-  assert (PT_IS_FUNCTION (node));
-
-  if (node->info.function.is_order_dependent)
-    {
-      return true;
-    }
-
-  switch (node->info.function.function_type)
-    {
-      /* reads the wrapper's counter */
-    case PT_GROUPBY_NUM:
-
-      /* runs code the planner cannot see */
-    case PT_GENERIC:
-    case F_GENERIC:
-
-      /* reads the object behind its argument */
-    case F_VID:
-    case F_CLASS_OF:
-
-      /* spends time on purpose */
-    case F_BENCHMARK:
-      return true;
-
-    default:
-      return false;
-    }
-}
-
-/*
- * qo_init_merge_info() -
- *   return: Error code (NO_ERROR if successful, error code otherwise).
- *   env(in): Optimization environment.
- *   plan(in): Execution plan for hash join.
- *   projection_info(in/out): Projection information used in the hash join execution plan.
- *   pass_through_info(in): The out list the wrapper was built with, for the join to build its result in.
- *   merge_info(in/out): Information used to merge the joined result.
- */
-static int
-qo_init_merge_info (QO_ENV * env, QO_PLAN * plan, PROJECTION_INFO * projection_info,
-		    PASS_THROUGH_INFO * pass_through_info, QFILE_LIST_MERGE_INFO * merge_info)
-{
-  PARSER_CONTEXT *parser = NULL;
-  PT_NODE *wrapper_out_list;
-  PT_NODE *outer_part, *inner_part;
-  PT_NODE *outer_expr, *inner_expr;
-  PT_NODE *name_node;
-  int outer_expr_pos, inner_expr_pos;
-
-  QO_PLAN *outer_plan, *inner_plan;
-  QO_TERM *term;
-  BITSET term_segs_set;
-  BITSET_ITERATOR term_iter, seg_iter;
-  int term_index, seg_index;
-
-  PROJECTION_PART_INFO *outer_info, *inner_info;
-  PROJECTION_FINAL_INFO *final_info;
-
-  int *all_value_indexes = NULL;
-  int value_cnt, value_index, found_index;
-  int pos_cnt, pos_index;
-  bool need_update_pos;
-
-  int error = NO_ERROR;
-
-  assert (env != NULL);
-  assert (plan != NULL);
-  assert (projection_info != NULL);
-  assert (pass_through_info != NULL);
-  assert (merge_info != NULL);
-
-  parser = QO_ENV_PARSER (env);
-  assert (parser != NULL);
-
-  wrapper_out_list = pass_through_info->wrapper_out_list;
-  if (pass_through_info->has_ineligible)
-    {
-      /* reused in serial only: merge_info writes the join's own columns in parallel */
-      wrapper_out_list = NULL;
-    }
-
-  bitset_init (&term_segs_set, env);
-
-  outer_plan = plan->plan_un.join.outer;
-  inner_plan = plan->plan_un.join.inner;
-  assert (outer_plan != NULL);
-  assert (inner_plan != NULL);
-
-  outer_info = &projection_info->outer;
-  inner_info = &projection_info->inner;
-  final_info = &projection_info->final;
-
-  /* join_type */
-  switch (qo_plan_semi_anti_join_type (inner_plan))
-    {
-    case PT_JOIN_SEMI:
-      merge_info->join_type = JOIN_SEMI;
-      break;
-
-    case PT_JOIN_ANTI:
-      merge_info->join_type = JOIN_ANTI;
-      break;
-
-    default:
-      merge_info->join_type = plan->plan_un.join.join_type;
-      break;
-    }
-
-  /* ls_column_cnt */
-  merge_info->ls_column_cnt = bitset_cardinality (&plan->plan_un.join.join_terms);
-
-  value_cnt = merge_info->ls_column_cnt;
-  assert (value_cnt > 0);
-
-  /* ls_outer_column, ls_inner_column, ls_outer_unique, ls_inner_unique */
-  all_value_indexes = (int *) pt_alloc_packing_buf (sizeof (int) * value_cnt * 4);
-  if (all_value_indexes == NULL)
-    {
-      goto error_exit;
-    }
-  memset (all_value_indexes, 0, sizeof (int) * value_cnt * 4);
-
-  merge_info->ls_outer_column = all_value_indexes;
-  merge_info->ls_inner_column = all_value_indexes + value_cnt;
-
-  /* Unused, but required to avoid faults in qdump_print_list_merge_info. */
-  merge_info->ls_outer_unique = all_value_indexes + value_cnt * 2;
-  merge_info->ls_inner_unique = all_value_indexes + value_cnt * 3;
-
-  outer_expr = outer_info->expr_list;
-  inner_expr = inner_info->expr_list;
-
-  /* after hash_key */
-  outer_expr_pos = 1;
-  inner_expr_pos = 1;
-
-  value_index = 0;
-
-  for (term_index = bitset_iterate (&plan->plan_un.join.join_terms, &term_iter);
-       term_index != -1; term_index = bitset_next_member (&term_iter))
-    {
-      assert (value_index < value_cnt);
-
-      term = QO_ENV_TERM (env, term_index);
-
-      if (BITSET_MEMBER (outer_info->exprs_set, term_index) && outer_expr != NULL)
-	{
-	  /*
-	   * Then we added an "extra" column for the expression to the outer_expr_list.
-	   * We want to treat that expression as the outer expression,
-	   * but we want to leave it off of the list of segments that are projected out of the merge.
-	   * Take it off, but remember it in outer_part so that we can fix up domain info in a little while.
-	   */
-	  merge_info->ls_outer_column[value_index] = outer_expr_pos;
-	  assert (outer_expr_pos < outer_info->expr_count);
-
-	  outer_part = outer_expr;
-	  assert (outer_part != NULL);
-
-	  outer_expr = outer_expr->next;
-	  outer_expr_pos++;
-	}
-      else
-	{
-	  bitset_assign (&term_segs_set, &QO_TERM_SEGS (term));
-	  bitset_intersect (&term_segs_set, &outer_plan->info->projected_segs);
-
-	  seg_index = bitset_iterate (&term_segs_set, &seg_iter);
-	  if (seg_index == -1)
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-	  assert (bitset_next_member (&seg_iter) == -1);
-
-	  outer_part = QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index));
-
-	  found_index = pt_find_attribute (parser, outer_part, outer_info->expr_name_list);
-	  if (found_index == -1)
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-
-	  merge_info->ls_outer_column[value_index] = found_index;
-	}
-
-      if (BITSET_MEMBER (inner_info->exprs_set, term_index) && inner_expr != NULL)
-	{
-	  /*
-	   * This situation is exactly analogous to the one above,
-	   * except that we're concerned with the right (inner) side this time.
-	   */
-	  merge_info->ls_inner_column[value_index] = inner_expr_pos;
-	  assert (inner_expr_pos < inner_info->expr_count);
-
-	  inner_part = inner_expr;
-	  assert (inner_part != NULL);
-
-	  inner_expr = inner_expr->next;
-	  inner_expr_pos++;
-	}
-      else
-	{
-	  bitset_assign (&term_segs_set, &QO_TERM_SEGS (term));
-	  bitset_intersect (&term_segs_set, &inner_plan->info->projected_segs);
-
-	  seg_index = bitset_iterate (&term_segs_set, &seg_iter);
-	  if (seg_index == -1)
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-	  assert (bitset_next_member (&seg_iter) == -1);
-
-	  inner_part = QO_SEG_PT_NODE (QO_ENV_SEG (env, seg_index));
-
-	  found_index = pt_find_attribute (parser, inner_part, inner_info->expr_name_list);
-	  if (found_index == -1)
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-
-	  merge_info->ls_inner_column[value_index] = found_index;
-	}
-
-      merge_info->ls_outer_unique[value_index] = false;	/* Unused */
-      merge_info->ls_inner_unique[value_index] = false;	/* Unused */
-
-      value_index++;
-    }
-
-  assert (value_index == value_cnt);
-
-  if (pass_through_info->has_expr && !pass_through_info->has_ineligible)
-    {
-      /* the join writes its result from its outptr_list (make_hashjoin_proc ()), so ls_pos_cnt stays 0 */
-      goto cleanup;
-    }
-
-  /* ls_pos_cnt */
-  pos_cnt = outer_info->name_count + inner_info->name_count;
-  assert (pos_cnt > 0);
-
-  /*
-   * Reduce the projected segments of the outer and inner plans by filtering out unnecessary segments.
-   * The positions of the remaining segments must be set.
-   * 
-   * e.g.
-   *   drop table if exists probe_input, build_input;
-   *   create table probe_input (c1 int);
-   *   create table build_input (c1 int);
-   *
-   *   -- segs_len: 1 (b.c1)
-   *   -- outer_segs_len + inner_segs_len: 2 (a.c1, b.c1)
-   *   select --+ recompile use_hash
-   *     b.c1 from probe_input a, build_input b where a.c1 = b.c1;
-   */
-  need_update_pos = false;
-
-  if (wrapper_out_list != NULL)
-    {
-      pos_cnt = pt_length_of_list (wrapper_out_list);
-      need_update_pos = true;
-    }
-  else if (final_info->name_count != 0 && final_info->name_count < pos_cnt)
-    {
-      pos_cnt = final_info->name_count;
-      need_update_pos = true;
-    }
-
-  merge_info->ls_pos_cnt = pos_cnt;
-
-  /* ls_outer_inner_list, ls_pos_list */
-  all_value_indexes = NULL;
-  all_value_indexes = (int *) pt_alloc_packing_buf (sizeof (int) * pos_cnt * 2);
-  if (all_value_indexes == NULL)
-    {
-      goto error_exit;
-    }
-  memset (all_value_indexes, 0, sizeof (int) * pos_cnt * 2);
-
-  merge_info->ls_outer_inner_list = all_value_indexes;
-  merge_info->ls_pos_list = all_value_indexes + pos_cnt;
-
-  if (need_update_pos)
-    {
-      name_node = (wrapper_out_list != NULL) ? wrapper_out_list : final_info->name_list;
-
-      for (pos_index = 0; pos_index < pos_cnt; pos_index++)
-	{
-	  assert (name_node != NULL);
-
-	  /* the first entry, the only place the hash key placeholder can be (qo_init_projection_info ()) */
-	  if (name_node == wrapper_out_list && name_node->node_type == PT_VALUE
-	      && name_node->info.value.is_reserved_hash_key)
-	    {
-	      found_index = QFILE_RESERVED_HASH_KEY_POS;
-	    }
-	  else
-	    if ((found_index =
-		 pt_find_attribute_with_func_index_expr (parser, name_node, outer_info->expr_name_list, true)) != -1)
-	    {
-	      merge_info->ls_outer_inner_list[pos_index] = QFILE_OUTER_LIST;
-	    }
-	  else
-	    if ((found_index =
-		 pt_find_attribute_with_func_index_expr (parser, name_node, inner_info->expr_name_list, true)) != -1)
-	    {
-	      merge_info->ls_outer_inner_list[pos_index] = QFILE_INNER_LIST;
-	    }
-	  else
-	    {
-	      /* impossible case */
-	      assert_release_error (false);
-	      goto error_exit;
-	    }
-
-	  merge_info->ls_pos_list[pos_index] = found_index;
-
-	  name_node = name_node->next;
-	}
-    }
-  else
-    {
-      /*
-       * these could be sorted out arbitrily.
-       * This could make it easier to avoid the wrapper buildlist_proc,
-       * when no expressions, predicates, subqueries, fetches, or aggregation is involved.
-       * For now, we always build the same thing, with simple column concatenation.
-       */
-
-      for (pos_index = 0; pos_index < outer_info->name_count; pos_index++)
-	{
-	  merge_info->ls_outer_inner_list[pos_index] = QFILE_OUTER_LIST;
-	  merge_info->ls_pos_list[pos_index] = outer_info->expr_count + pos_index;
-	}
-
-      for (pos_index = 0; pos_index < inner_info->name_count; pos_index++)
-	{
-	  merge_info->ls_outer_inner_list[outer_info->name_count + pos_index] = QFILE_INNER_LIST;
-	  merge_info->ls_pos_list[outer_info->name_count + pos_index] = inner_info->expr_count + pos_index;
-	}
-    }
-
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
-  assert (!pt_has_error (parser));
-
-cleanup:
-  bitset_delset (&term_segs_set);
-
-  return error;
-
-error_exit:
-  if (error == NO_ERROR && pt_has_error (parser))
-    {
-      pt_report_to_ersys (parser, PT_SEMANTIC);
-      pt_reset_error (parser);
-    }
-
-  if (error == NO_ERROR || er_errid () == NO_ERROR)
-    {
-      assert_release_error (er_errid () != NO_ERROR);
-      error = er_errid ();
-    }
-
-  goto cleanup;
 }
