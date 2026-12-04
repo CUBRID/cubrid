@@ -192,8 +192,9 @@ static SCAN_CODE scan_heap_next_listed_page (THREAD_ENTRY * thread_p, HEAP_SCAN_
 static SCAN_CODE scan_heap_next_listed_row (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp, RECDES * recdes,
 					    int is_peeking);
 static int scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec,
-				     const XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-				     const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj);
+				     XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
+				     const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj,
+				     const EXPR_BATCH_HBUILD_MAP * hbuild, bool cached_ok);
 static SCAN_CODE scan_batch_iter_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_batch_rewind (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
 static void scan_batch_release_page (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp);
@@ -871,12 +872,6 @@ scan_init_index_key_limit (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, KEY_IN
 
   if (is_null)
     {
-      if (key_infop->is_user_given_keylimit == true)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
-	  return ER_QPROC_INVALID_DATATYPE;
-	}
-
       /* a NULL bound in the rownum predicate matches no row, as in the sequential scan */
       isidp->key_limit_lower = -1;
       isidp->key_limit_upper = 0;
@@ -885,13 +880,6 @@ scan_init_index_key_limit (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, KEY_IN
 
   if (key_infop->key_limit_l != NULL && isidp->key_limit_lower < 0)
     {
-      if (key_infop->is_user_given_keylimit == true)
-	{
-	  /* We don't allow users to give us a bad keylimit bound */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_PARAMETER, 0);
-	  return ER_QPROC_INVALID_PARAMETER;
-	}
-
       /* SELECT * from t where ROWNUM = 0 order by a: this would sometimes get optimized using keylimit, if the
        * circumstances are right. in this case, the lower limit would be "0-1", effectiveley -1. We cannot allow
        * that to happen, since -1 is a special value meaning "there is no lower limit", and certain critical
@@ -904,13 +892,6 @@ scan_init_index_key_limit (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, KEY_IN
 
   if (key_infop->key_limit_u != NULL && isidp->key_limit_upper < 0)
     {
-      if (key_infop->is_user_given_keylimit == true)
-	{
-	  /* We don't allow users to give us a bad keylimit bound */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_PARAMETER, 0);
-	  return ER_QPROC_INVALID_PARAMETER;
-	}
-
       /* Optimizer adopts keylimit optimization.
        * Try to sanitize the upper value — it might have been computed from operations on host variables,
        * which are unpredictable.
@@ -2883,6 +2864,7 @@ scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
   hsidp->batch_copy = NULL;
   hsidp->batch_copy_cap = 0;
   hsidp->batch_spec = NULL;
+  hsidp->batch_rtf_xasl = NULL;
 
   hsidp->sector_order = false;	/* the caller hands the page bitmap after the open (scan_heap_scan_set_page_list ()) */
   hsidp->page_list = NULL;
@@ -3416,8 +3398,9 @@ exit_on_error:
  * Note: the partitions have the same attributes, so each cache keeps its attribute ids and its value array and takes
  *	 the class representation of the partition from the server-wide cache (heap_attrinfo_switch_class ()). Only the
  *	 partition the scan reads holds an entry of that cache, as when the scan is opened on each partition, and the
- *	 entries of the partitions a walk comes back to stay cached (CBRD-27866). regu variables point at the caches
- *	 themselves and the partition switch resets the value pointers they cache.
+ *	 entries of the partitions a walk comes back to stay cached (CBRD-27866). The query execution also keeps the
+ *	 entries of the first classes it asks for until it ends (heap_classrepr_pin_begin ()). regu variables point at
+ *	 the caches themselves and the partition switch resets the value pointers they cache.
  */
 static int
 scan_switch_index_attr_caches (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, OID * cls_oid)
@@ -4653,6 +4636,9 @@ scan_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       // todo: what else to add here?
       break;
 
+    case S_HASH_PROBE_SCAN:
+      break;
+
     case S_METHOD_SCAN:
     case S_DBLINK_SCAN:
       break;
@@ -4855,6 +4841,7 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
     case S_CLASS_ATTR_SCAN:
     case S_SET_SCAN:
     case S_JSON_TABLE_SCAN:
+    case S_HASH_PROBE_SCAN:
       s_id->position = S_BEFORE;
       break;
 
@@ -5010,6 +4997,13 @@ scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
     case S_JSON_TABLE_SCAN:
     case S_VALUES_SCAN:
       return (s_id->position == S_BEFORE) ? S_SUCCESS : S_END;
+    case S_HASH_PROBE_SCAN:
+      if (s_id->position == S_BEFORE)
+	{
+	  s_id->position = S_ON;
+	  return S_SUCCESS;
+	}
+      return S_END;
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return S_ERROR;
@@ -5100,6 +5094,7 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       hsidp->batch_iter = false;
       hsidp->batch_page_more = false;
       hsidp->batch_pos = 0;
+      hsidp->batch_rtf_xasl = NULL;
 
       /* switch scan direction for further iterations */
       if (scan_id->direction == S_FORWARD)
@@ -5188,6 +5183,9 @@ scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
     case S_JSON_TABLE_SCAN:
       jtidp = &scan_id->s.jtid;
       jtidp->end (thread_p);
+      break;
+
+    case S_HASH_PROBE_SCAN:
       break;
 
     case S_METHOD_SCAN:
@@ -5443,6 +5441,7 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       break;
 
     case S_JSON_TABLE_SCAN:
+    case S_HASH_PROBE_SCAN:
       break;
 
     default:
@@ -5744,6 +5743,11 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
     case S_JSON_TABLE_SCAN:
       status = scan_next_json_table_scan (thread_p, scan_id);
+      break;
+
+    case S_HASH_PROBE_SCAN:
+      assert (false);
+      status = S_END;
       break;
 
     case S_METHOD_SCAN:
@@ -9659,7 +9663,7 @@ exit_on_error:
  *   return: the batch state: 1 active, 2 declined (the row path serves the scan)
  *   scan_id(in/out): the started heap scan
  *   spec(in): its access spec (the regu lists that map value-list slots to attributes)
- *   xasl(in): the consumer's block: a hash join's runtime filter on it (hjoin_rtf_build ()) is looked up by the
+ *   xasl(in): the consumer's block: a hash join's runtime filter on it is looked up by the
  *	       plan itself, as its last filter term, since the rows the batch keeps never pass the row loop's check
  *   agg_list(in): the aggregate list the consumer accumulates
  *   vd(in): the execution's value descriptor
@@ -9673,11 +9677,11 @@ exit_on_error:
  * path settles them on its first row, so the batch reads the forms this execution would use.
  */
 int
-scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, const XASL_NODE * xasl,
+scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl,
 		 cubxasl::aggregate_list_node * agg_list, val_descr * vd, const EXPR_BATCH_GBY_MAP * gby,
-		 const valptr_list_node * proj)
+		 const valptr_list_node * proj, const EXPR_BATCH_HBUILD_MAP * hbuild)
 {
-  return scan_batch_open_internal (thread_p, scan_id, spec, xasl, agg_list, vd, gby, proj);
+  return scan_batch_open_internal (thread_p, scan_id, spec, xasl, agg_list, vd, gby, proj, hbuild, false);
 }
 
 /* The heap scan's data filter compiled as its first row compiles it (eval_data_filter ()).  The row path compiles
@@ -9702,12 +9706,14 @@ scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   eval_data_filter_ensure_prog (thread_p, &data_filter);
 }
 
-/* scan_batch_open ().  xasl is NULL for the filter iterators (scan_batch_open_filter (), _rows ()): their rows go on
- * to the row loop, which checks the runtime filter itself. */
+/* scan_batch_open (); cached_ok: a filter iterator opens the scan (scan_batch_open_filter (), _rows ()), whose rows
+ * go on to the row loop: it fixes the page itself for each chunk, so the scan may read its pages in any mode.  xasl
+ * brings the block's runtime filters (in.rtf_list) to either. */
 static int
 scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec,
-			  const XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-			  const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj)
+			  XASL_NODE * xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
+			  const EXPR_BATCH_GBY_MAP * gby, const valptr_list_node * proj,
+			  const EXPR_BATCH_HBUILD_MAP * hbuild, bool cached_ok)
 {
   HEAP_SCAN_ID *hsidp = &scan_id->s.hsid;
   SCAN_BATCH_KEEP *keep = (spec != NULL) ? spec->batch_keep : NULL;
@@ -9747,18 +9753,18 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
       hsidp->batch_why_not = "a scan the batch does not take (qualification)";
       return hsidp->batch_state;
     }
-  /* A consumer (an aggregate, a projection, a hash GROUP BY) reads the chunk's rows where the walk found them and
-   * hands some of them to the row path, so they must stay as they are until the chunk is done: a fixed scan holds
-   * its page for it, and a cached scan reads a copy of the page (heap_page_collect_visible ()) that stays as it is
-   * until the scan copies its next page, holding no latch -- a block that may start another statement while a row is
-   * evaluated (qexec_execute_mainblock_internal (): a subquery, a catalog or serial read, or compiled so) opens its
-   * scan so (qexec_is_cached_scan_eligible ()).  A parallel worker's scan takes both flags from the leader's open.
-   * A scan that is neither -- a cached one that could not allocate its copy reads in COPY mode -- lets its page go
-   * between rows, and a consumer is not run on it.  Should a fixed scan's page still be let go and fixed again under a
-   * chunk, expr_batch_run () hands that chunk back.  The filter iterators (xasl == NULL) copy the rows they keep out
-   * of the page before those rows go out, so they are not held to it. */
+  /* A consumer (an aggregate, a projection, a hash GROUP BY, a hash join's build) reads the chunk's rows where the
+   * walk found them and hands some of them to the row path, so they must stay as they are until the chunk is done: a
+   * fixed scan holds its page for it, and a cached scan reads a copy of the page (heap_page_collect_visible ()) that
+   * stays as it is until the scan copies its next page, holding no latch -- a block that may start another statement
+   * while a row is evaluated (qexec_execute_mainblock_internal (): a subquery, a catalog or serial read, or compiled
+   * so) opens its scan so (qexec_is_cached_scan_eligible ()).  A parallel worker's scan takes both flags from the
+   * leader's open.  A scan that is neither -- a cached one that could not allocate its copy reads in COPY mode -- lets
+   * its page go between rows, and a consumer is not run on it.  Should a fixed scan's page still be let go and fixed
+   * again under a chunk, expr_batch_run () hands that chunk back.  The filter iterators (cached_ok) copy the rows they
+   * keep out of the page before those rows go out, so they are not held to it. */
   reads_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache);
-  if (xasl != NULL && !scan_id->fixed && !reads_copy)
+  if (!cached_ok && !scan_id->fixed && !reads_copy)
     {
       hsidp->batch_why_not = "a scan the batch does not take (it lets its page go between rows)";
       return hsidp->batch_state;
@@ -9777,32 +9783,28 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
     ? hsidp->scan_pred.pred_expr->scan_prog : NULL;
   in.agg_list = agg_list;
   in.gby = gby;
+  in.hbuild = hbuild;
   in.proj = proj;
   in.pred_expr = hsidp->scan_pred.pred_expr;
   in.vd = vd;
   in.is_peeking = true;		/* the batch holds the page or its copy: its records are peeked whatever the scan's own
 				 * mode */
   in.page_is_copy = reads_copy;
-  if (xasl != NULL && xasl->rtf != NULL)
+  in.scan_val_list = scan_id->val_list;
+  in.xasl = xasl;
+  in.rtf_list = (xasl != NULL && xasl->rtf_list != NULL && xasl->rtf_list->count > 0) ? xasl->rtf_list : NULL;
+  if (in.rtf_list != NULL)
     {
-      /* the filter outlives the plan: it is released once the block's scans are closed (hjoin_rtf_release ()),
-       * the plan with the scan (scan_end_scan ()) */
-      in.rtf = xasl->rtf;
-      in.rtf_val = xasl->rtf_val;
-      in.rtf_is_date = hjoin_rtf_is_date (xasl->rtf);
-      in.rtf_contains = hjoin_rtf_contains_n;
+      for (int i = 0; i < in.rtf_list->count; i++)
+	{
+	  in.rtf_list->entries[i].in_batch = false;
+	}
     }
 
   if (keep != NULL && keep->plan != NULL)
     {
-      /* The plan the scan's last open left on the spec (scan_batch_park ()).  Built from the same inputs, it is
-       * taken back with the chunk and the buffers, the runtime filter -- the execution's, not the clone's -- bound
-       * anew and the chunk pointed at this scan's page watcher; its per-scan state was cleared when it was parked,
-       * so the trace counts this scan alone.  Built from other inputs -- the next partition's class
-       * (qexec_init_next_partition () opens the same spec on another class), a filter iterator where a consumer
-       * was, a filter compiled since -- it is freed and this open builds its own. */
-      if (scan_batch_keep_matches (keep, hsidp, &in, xasl != NULL)
-	  && expr_batch_plan_rebind (keep->plan, in.rtf, in.rtf_is_date, in.rtf_contains))
+      if (scan_batch_keep_matches (keep, hsidp, &in, !cached_ok)
+	  && expr_batch_plan_rebind_rtfs (keep->plan, in.rtf_list))
 	{
 	  hsidp->batch_plan = keep->plan;
 	  hsidp->batch = keep->batch;
@@ -9824,9 +9826,7 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
     }
   if (keep != NULL && keep->declined_why != NULL)
     {
-      /* the build declined these same inputs at an earlier open (a correlated subquery's scan opens once per outer
-       * row): the same answer without building again */
-      if (scan_batch_keep_matches (keep, hsidp, &in, xasl != NULL))
+      if (scan_batch_keep_matches (keep, hsidp, &in, !cached_ok))
 	{
 	  hsidp->batch_why_not = keep->declined_why;
 	  return hsidp->batch_state;
@@ -9834,23 +9834,24 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
       keep->declined_why = NULL;
     }
 
-  /* a decline here is the row path, not a fault: an allocation that failed on the way leaves no error behind (a parallel
-   * worker takes a set error as its initialization failing, px_scan_task.cpp) -- unless one was set before.  Errors
-   * only: NUMERIC arithmetic sets ER_IT_DATA_OVERFLOW as a warning, and a warning left before must not keep the
-   * decline's error (CBRD-28049, as expr_batch_run ()) */
   err_before = er_errid_if_has_error ();
   hsidp->batch_plan = expr_batch_plan_build (thread_p, &in, &hsidp->batch_why_not);
   if (hsidp->batch_plan == NULL)
     {
-      /* a decline of the inputs, not an allocation that failed on the way (an error, or "out of memory"), is kept for
-       * the next open of the spec from the same inputs */
+      if (in.rtf_list != NULL)
+	{
+	  for (int i = 0; i < in.rtf_list->count; i++)
+	    {
+	      in.rtf_list->entries[i].in_batch = false;
+	    }
+	}
       if (spec != NULL && er_errid_if_has_error () == err_before && hsidp->batch_why_not != NULL
 	  && strstr (hsidp->batch_why_not, "memory") == NULL)
 	{
 	  keep = scan_batch_keep_for (thread_p, spec, keep);
 	  if (keep != NULL)
 	    {
-	      scan_batch_keep_note (keep, hsidp, &in, xasl != NULL);
+	      scan_batch_keep_note (keep, hsidp, &in, !cached_ok);
 	      keep->declined_why = hsidp->batch_why_not;
 	    }
 	}
@@ -9863,6 +9864,13 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   hsidp->batch = (EXPR_BATCH *) db_private_alloc (thread_p, sizeof (EXPR_BATCH));
   if (hsidp->batch == NULL)
     {
+      if (in.rtf_list != NULL)
+	{
+	  for (int i = 0; i < in.rtf_list->count; i++)
+	    {
+	      in.rtf_list->entries[i].in_batch = false;
+	    }
+	}
       expr_batch_plan_free (thread_p, hsidp->batch_plan);
       hsidp->batch_plan = NULL;
       hsidp->batch_why_not = "out of memory";
@@ -9874,6 +9882,13 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
     }
   if (expr_batch_init (hsidp->batch_plan, hsidp->batch) != NO_ERROR)
     {
+      if (in.rtf_list != NULL)
+	{
+	  for (int i = 0; i < in.rtf_list->count; i++)
+	    {
+	      in.rtf_list->entries[i].in_batch = false;
+	    }
+	}
       db_private_free_and_init (thread_p, hsidp->batch);
       expr_batch_plan_free (thread_p, hsidp->batch_plan);
       hsidp->batch_plan = NULL;
@@ -9893,15 +9908,13 @@ scan_batch_open_internal (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPE
   hsidp->batch_rowmode = false;
   hsidp->batch_state = 1;
 
-  /* the keep that will hold this plan between the scan's opens, with what it was built from; without one (no spec,
-   * or no memory for it: the batch runs all the same) scan_end_scan () frees the plan as it would without a keep */
   if (spec != NULL)
     {
       keep = scan_batch_keep_for (thread_p, spec, keep);
     }
   if (keep != NULL)
     {
-      scan_batch_keep_note (keep, hsidp, &in, xasl != NULL);
+      scan_batch_keep_note (keep, hsidp, &in, !cached_ok);
       hsidp->batch_spec = spec;
     }
   return hsidp->batch_state;
@@ -9936,43 +9949,38 @@ scan_batch_keep_note (SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsidp, const 
   keep->pred_expr = hsidp->scan_pred.pred_expr;
   keep->agg_list = in->agg_list;
   keep->proj = in->proj;
+  keep->proj_prog = (in->proj != NULL && in->proj->eval_prog_state == 1) ? in->proj->eval_prog : NULL;
   keep->has_gby = (in->gby != NULL);
   keep->gby_prog = (in->gby != NULL) ? in->gby->proj_prog : NULL;
   keep->gby_n_aggs = (in->gby != NULL) ? in->gby->n_aggs : 0;
   keep->gby_n_keys = (in->gby != NULL) ? in->gby->n_keys : 0;
+  keep->has_hbuild = (in->hbuild != NULL);
+  keep->hbuild_key_cnt = (in->hbuild != NULL) ? in->hbuild->key_cnt : 0;
   keep->for_consumer = for_consumer;
   keep->page_is_copy = in->page_is_copy;
   keep->pred_attr_cache = in->pred_attr_cache;
   keep->rest_attr_cache = in->rest_attr_cache;
   keep->vd = in->vd;
-  keep->has_rtf = (in->rtf != NULL);
-  keep->rtf_is_date = in->rtf_is_date;
-  keep->rtf_val = in->rtf_val;
+  keep->has_rtf = (in->rtf_list != NULL);
   keep->declined_why = NULL;
 }
 
-/* The kept plan was built from this open's inputs.  Per clone, the same through the execution's non-final clears:
- * the class scanned, the filter and its compiled form (a form compiled on a later open is another), the attribute
- * caches, the consumer -- its aggregate list, its output list, a hash GROUP BY's program and shape (the map is
- * made per open, so its address says nothing) -- whether a consumer or a filter iterator opened it, and whether the
- * scan reads a copy of its pages (a plan built for one evaluates per row a filter term that runs another query).  Per
- * execution: the value descriptor, through which the leaves resolved their host variables (the keep is freed at
- * the end of the execution, so it never differs), and the runtime filter's shape -- there is one on the same key
- * cell, comparing the same way -- the filter itself being rebound (expr_batch_plan_rebind ()). */
 static bool
 scan_batch_keep_matches (const SCAN_BATCH_KEEP * keep, const HEAP_SCAN_ID * hsidp, const EXPR_BATCH_INPUTS * in,
 			 bool for_consumer)
 {
+  const void *cur_proj_prog = (in->proj != NULL && in->proj->eval_prog_state == 1) ? in->proj->eval_prog : NULL;
   return (OID_EQ (&keep->class_oid, &hsidp->cls_oid) && keep->scan_prog == in->scan_pred_compiled
 	  && keep->pred_expr == in->pred_expr && keep->agg_list == in->agg_list && keep->proj == in->proj
-	  && keep->has_gby == (in->gby != NULL)
+	  && keep->proj_prog == cur_proj_prog && keep->has_gby == (in->gby != NULL)
 	  && (in->gby == NULL
 	      || (keep->gby_prog == in->gby->proj_prog && keep->gby_n_aggs == in->gby->n_aggs
-		  && keep->gby_n_keys == in->gby->n_keys)) && keep->for_consumer == for_consumer
-	  && keep->page_is_copy == in->page_is_copy
+		  && keep->gby_n_keys == in->gby->n_keys))
+	  && keep->has_hbuild == (in->hbuild != NULL)
+	  && (in->hbuild == NULL || keep->hbuild_key_cnt == in->hbuild->key_cnt)
+	  && keep->for_consumer == for_consumer && keep->page_is_copy == in->page_is_copy
 	  && keep->pred_attr_cache == in->pred_attr_cache && keep->rest_attr_cache == in->rest_attr_cache
-	  && keep->vd == in->vd && keep->has_rtf == (in->rtf != NULL)
-	  && (in->rtf == NULL || (keep->rtf_val == in->rtf_val && keep->rtf_is_date == in->rtf_is_date)));
+	  && keep->vd == in->vd && !keep->has_rtf && in->rtf_list == NULL);
 }
 
 /* the keep's objects, not the keep: the next open fills it again */
@@ -10030,6 +10038,7 @@ scan_batch_park (THREAD_ENTRY * thread_p, HEAP_SCAN_ID * hsidp)
   hsidp->batch_copy = NULL;
   hsidp->batch_copy_cap = 0;
   hsidp->batch_spec = NULL;
+  hsidp->batch_rtf_xasl = NULL;
 }
 
 /*
@@ -10450,15 +10459,17 @@ scan_batch_row_values (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, EXPR_BATCH_RO
  * page to the row path (scan_batch_page_rowmode ()).
  */
 bool
-scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, val_descr * vd)
+scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl,
+			val_descr * vd)
 {
   HEAP_SCAN_ID *hsidp = &scan_id->s.hsid;
+  bool has_rtf = (xasl != NULL && xasl->rtf_list != NULL && xasl->rtf_list->count > 0);
 
-  if (scan_id->type != S_HEAP_SCAN || hsidp->scan_pred.pred_expr == NULL)
+  if (scan_id->type != S_HEAP_SCAN || (hsidp->scan_pred.pred_expr == NULL && !has_rtf))
     {
       return false;
     }
-  if (scan_batch_open_internal (thread_p, scan_id, spec, NULL, NULL, vd, NULL, NULL) != 1)
+  if (scan_batch_open_internal (thread_p, scan_id, spec, xasl, NULL, vd, NULL, NULL, NULL, true) != 1)
     {
       return false;
     }
@@ -10467,6 +10478,7 @@ scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_
   hsidp->batch_pos = 0;
   hsidp->batch_slot = 0;
   hsidp->batch_last_slot = 0;
+  hsidp->batch_rtf_xasl = xasl;
   hsidp->batch->n_sel = 0;
   return true;
 }
@@ -10490,10 +10502,20 @@ scan_batch_retry_as_filter (SCAN_ID * scan_id)
 }
 
 bool
-scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, val_descr * vd)
+scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, ACCESS_SPEC_TYPE * spec, XASL_NODE * xasl,
+		      val_descr * vd)
 {
-  return (scan_id->type == S_HEAP_SCAN && scan_id->s.hsid.scan_pred.pred_expr != NULL
-	  && scan_batch_open_internal (thread_p, scan_id, spec, NULL, NULL, vd, NULL, NULL) == 1);
+  bool has_rtf = (xasl != NULL && xasl->rtf_list != NULL && xasl->rtf_list->count > 0);
+  if (scan_id->type != S_HEAP_SCAN || (scan_id->s.hsid.scan_pred.pred_expr == NULL && !has_rtf))
+    {
+      return false;
+    }
+  if (scan_batch_open_internal (thread_p, scan_id, spec, xasl, NULL, vd, NULL, NULL, NULL, true) != 1)
+    {
+      return false;
+    }
+  scan_id->s.hsid.batch_rtf_xasl = xasl;
+  return true;
 }
 
 /* the kept rows' records copied out of the page, the rows pointed at the copies.  Only each row's RECDES.data moves:
@@ -10610,6 +10632,15 @@ scan_batch_iter_next (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	    {
 	      scan_id->scan_stats.read_rows += batch->n_rows;
 	      scan_id->scan_stats.qualified_rows += batch->n_sel;
+	      if (hsidp->batch_rtf_xasl != NULL && hsidp->batch_rtf_xasl->rtf_list != NULL)
+		{
+		  unsigned int off_mask =
+		    hjoin_rtf_list_account_batch (hsidp->batch_rtf_xasl, batch->rtf_rows, batch->rtf_dropped);
+		  if (off_mask != 0)
+		    {
+		      expr_batch_plan_rtf_off_mask (hsidp->batch_plan, off_mask);
+		    }
+		}
 	    }
 	  else if (rc == EXPR_BATCH_FALLBACK)
 	    {
@@ -10695,6 +10726,10 @@ scan_batch_rewind (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   if (hsidp->batch != NULL)
     {
       hsidp->batch->n_sel = 0;
+    }
+  if (hsidp->batch_plan != NULL)
+    {
+      expr_batch_plan_reset_consts (hsidp->batch_plan);
     }
 }
 

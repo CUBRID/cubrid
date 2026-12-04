@@ -402,6 +402,8 @@ struct expr_raw_leaf_info
 				 * computes itself before the rows (expr_scan_pred_compute_step ()) */
   const REGU_VARIABLE *col2_regu;	/* instead of a constant, another column of the scan ("a < b"): the right
 					 * operand, col_regu the left; neither k_value nor k_cell is set */
+  bool k_is_outer_const;	/* k_value points to a plain TYPE_CONSTANT slot (e.g., correlated outer column),
+				 * fixed for the scan pass and reloaded on reopen/rewind */
   bool like;			/* a VARCHAR or CHAR column LIKE the constant pattern k_value (rel_op unused), ... */
   bool negate;			/* ... under a NOT */
   const REGU_VARIABLE *k_set;	/* "column IN (constants)": the set (a TYPE_FUNC of literals and host variables) */
