@@ -3866,6 +3866,13 @@ hb_resource_job_change_mode (HB_JOB_ARG * arg)
 	    {
 	      /* TODO : if error */
 	    }
+
+	  /* Count the requests that got no reply yet. hb_resource_receive_changemode () resets the count, and
+	   * hb_resource_send_changemode () terminates the server when the count reaches the limits. */
+	  if (proc->changemode_gap < HB_MAX_CHANGEMODE_DIFF_TO_KILL)
+	    {
+	      proc->changemode_gap++;
+	    }
 	}
     }
 
