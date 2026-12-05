@@ -19668,6 +19668,13 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 
 	  [[fallthrough]];
 	default:
+	  if (op == PT_EQ && expr->info.expr.qualifier == PT_EQ_TORDER)
+	    {
+	      /* the DECODE equality compares a NULL as a value: a NULL first operand equals only the NULLs of the
+	       * second, which a NULL standing for that operand would make it equal to on every row (CBRD-28613), as
+	       * the first operand's check above keeps */
+	      goto end;
+	    }
 	  db_make_null (&dummy);
 	  arg2 = &dummy;
 	  type2 = PT_TYPE_NULL;
