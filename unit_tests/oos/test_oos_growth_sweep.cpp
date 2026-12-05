@@ -162,16 +162,21 @@ namespace
     });
   }
 
-  // Waits until a grower waits for the growth lock, or the grower has returned.
-  void wait_for_growth_waiter (std::future<claim_result> &grower)
+  // Waits until a grower waits for the growth lock, or the grower has returned, and returns the waiter count it
+  // saw. Assert on that value: the count drops to 0 each time a waiter wakes up to check for an interrupt, so a
+  // later read can miss a grower that still waits.
+  int wait_for_growth_waiter (std::future<claim_result> &grower)
   {
     const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (5);
-    while (oos_test_reclaim_waiter_count () == 0
+    int waiters = oos_test_reclaim_waiter_count ();
+    while (waiters == 0
 	   && grower.wait_for (std::chrono::milliseconds (0)) == std::future_status::timeout
 	   && std::chrono::steady_clock::now () < deadline)
       {
 	std::this_thread::yield ();
+	waiters = oos_test_reclaim_waiter_count ();
       }
+    return waiters;
   }
 
   void raise_interrupt ()
@@ -263,15 +268,18 @@ TEST (OosGrowthSweepTest, ConcurrentGrowerWaitsForActiveSweep)
     return oos_test_reclaim_sweep_step (thread_p, oos_vfid);
   });
 
+  // Keep the count the loop saw: the count drops to 0 each time the waiter wakes up to check for an interrupt.
   const auto waiter_deadline = std::chrono::steady_clock::now () + std::chrono::seconds (1);
-  while (oos_test_reclaim_waiter_count () == 0
+  int waiters = oos_test_reclaim_waiter_count ();
+  while (waiters == 0
 	 && concurrent_sweep.wait_for (std::chrono::milliseconds (0)) == std::future_status::timeout
 	 && std::chrono::steady_clock::now () < waiter_deadline)
     {
       std::this_thread::yield ();
+      waiters = oos_test_reclaim_waiter_count ();
     }
 
-  EXPECT_EQ (oos_test_reclaim_waiter_count (), 1);
+  EXPECT_EQ (waiters, 1);
   EXPECT_EQ (concurrent_sweep.wait_for (std::chrono::milliseconds (0)), std::future_status::timeout)
       << "a concurrent grower bypassed the active reclaim sweep";
 
@@ -292,12 +300,17 @@ TEST (OosGrowthSweepTest, InterruptStopsAGrowerWaitingForTheGrowthLock)
 
   oos_test_reclaim_force_sweep_in_progress (oos_vfid);
   auto waiter = start_concurrent_growth (oos_vfid);
-  wait_for_growth_waiter (waiter);
-  ASSERT_EQ (oos_test_reclaim_waiter_count (), 1);
+  ASSERT_EQ (wait_for_growth_waiter (waiter), 1);
 
+  const auto interrupted_at = std::chrono::steady_clock::now ();
   raise_interrupt ();
   ASSERT_EQ (waiter.wait_for (std::chrono::seconds (5)), std::future_status::ready)
       << "the waiter did not respond to the interrupt while the growth lock was held";
+  // The waiter checks for an interrupt every 100 ms. The limit allows for a slow test machine, but it fails a
+  // response that takes seconds.
+  const auto response_ms = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now ()
+			   - interrupted_at).count ();
+  EXPECT_LT (response_ms, 1000) << "the waiter took " << response_ms << " ms to respond to the interrupt";
   const claim_result result = waiter.get ();
   EXPECT_EQ (result.error, ER_INTERRUPTED);
   EXPECT_EQ (result.errid, ER_INTERRUPTED);
@@ -306,8 +319,7 @@ TEST (OosGrowthSweepTest, InterruptStopsAGrowerWaitingForTheGrowthLock)
 
   // The growth lock is still held: a new grower waits for it again.
   auto next_grower = start_concurrent_growth (oos_vfid);
-  wait_for_growth_waiter (next_grower);
-  EXPECT_EQ (oos_test_reclaim_waiter_count (), 1);
+  EXPECT_EQ (wait_for_growth_waiter (next_grower), 1);
   EXPECT_EQ (next_grower.wait_for (std::chrono::milliseconds (0)), std::future_status::timeout)
       << "the interrupted waiter released the growth lock of another grower";
 
@@ -357,8 +369,7 @@ TEST (OosGrowthSweepTest, GrowerThatIgnoresInterruptsWaitsForTheRelease)
   oos_test_reclaim_force_sweep_in_progress (oos_vfid);
   raise_interrupt ();
   auto waiter = start_concurrent_growth (oos_vfid);
-  wait_for_growth_waiter (waiter);
-  EXPECT_EQ (oos_test_reclaim_waiter_count (), 1);
+  EXPECT_EQ (wait_for_growth_waiter (waiter), 1);
 
   // Several wait periods pass without the waiter leaving.
   EXPECT_EQ (waiter.wait_for (std::chrono::milliseconds (500)), std::future_status::timeout)

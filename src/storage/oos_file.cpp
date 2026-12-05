@@ -1815,7 +1815,8 @@ oos_reclaim_is_interrupted_unlocked (THREAD_ENTRY *thread_p)
  * oos_reclaim_wait_growth_locked () - Wait for a growth lock release, at most OOS_RECLAIM_GROWTH_WAIT_MSECS.
  *   Caller holds bestspace_mutex.
  *
- *   return: NO_ERROR on a wake-up or a timeout, ER_CSS_PTHREAD_COND_TIMEDWAIT on a failed wait (no error set)
+ *   return: NO_ERROR on a wake-up or a timeout, ER_CSS_PTHREAD_COND_TIMEDWAIT on a failed wait (no error set; errno
+ *           holds the wait's error code for er_set_with_oserror ())
  */
 static int
 oos_reclaim_wait_growth_locked (void)
@@ -1834,7 +1835,13 @@ oos_reclaim_wait_growth_locked (void)
 #if defined(CUBRID_UNIT_TEST_ENABLED)
   oos_Test_reclaim_waiters.fetch_sub (1, std::memory_order_relaxed);
 #endif
-  return (wait_error == 0 || wait_error == ETIMEDOUT) ? NO_ERROR : ER_CSS_PTHREAD_COND_TIMEDWAIT;
+  if (wait_error == 0 || wait_error == ETIMEDOUT)
+    {
+      return NO_ERROR;
+    }
+  /* pthread_cond_timedwait () returns its error code instead of setting errno. */
+  errno = wait_error;
+  return ER_CSS_PTHREAD_COND_TIMEDWAIT;
 }
 
 /*
