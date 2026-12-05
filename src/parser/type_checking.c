@@ -20018,6 +20018,14 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (pt_evaluate_db_value_expr (parser, expr, op, arg1, arg2, arg3, &dbval_res, domain, opd1, opd2, opd3,
 				     qualifier))
 	{
+	  if ((op == PT_LIKE_LOWER_BOUND || op == PT_LIKE_UPPER_BOUND) && !DB_IS_NULL (&dbval_res)
+	      && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (&dbval_res)) && dbval_res.data.ch.info.is_max_string)
+	    {
+	      /* the bound of a pattern with no fixed prefix is the largest string of the domain (db_value_domain_max ()),
+	       * which only this process holds: as a value it reaches the server as the empty string, which no row
+	       * precedes, and the LIKE range loses every row (CBRD-28566). The server computes the bound instead */
+	      goto end;
+	    }
 	  result = pt_dbval_to_value (parser, &dbval_res);
 	  if (result)
 	    {
