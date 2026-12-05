@@ -1571,11 +1571,10 @@ namespace parallel_scan
 	      return NO_ERROR;
 	    }
 
-	  /* Step 2: the leader's table, a copy of the leader's tuples: only a subquery whose term reads the leader's list
-	   * has a hash, the one term an uncorrelated subquery's regu is (pt_make_regu_subquery (),
-	   * stx_build_alsm_eval_term ()) */
-	  assert (!XASL_IS_FLAGED (clone_subquery, XASL_ZERO_CORR_LEVEL)
-		  || clone_subquery->precomp_owner_regu == term->elemset);
+	  /* Step 2: the leader's table, a copy of the leader's tuples: the term reads the subquery's list object, which
+	   * inject_precomp_into_clone () gave the leader's list, whichever operand of the subquery the term is (an
+	   * aggregate compiles its argument twice, CBRD-28426) */
+	  assert (term->elemset->value.srlist_id->list_id == clone_subquery->list_id);
 
 	  return hash_lookup_bind_clone (&thread_ref, clone_subquery, leader_subquery);
 	});
