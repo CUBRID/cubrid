@@ -374,9 +374,10 @@ struct vacuum_data
     bool is_archive_removal_safe;	/* Set to true after keep_from_log_pageid is updated. */
 
     /* The block the master could not pass at its last iteration because an open transaction may still see its
-     * MVCCIDs, and the oldest visible MVCCID it compared with. VACUUM_NULL_LOG_BLOCKID when it was not stopped so. */
-    std::atomic<VACUUM_LOG_BLOCKID> blocked_blockid;
-    std::atomic<MVCCID> blocked_oldest_visible_mvccid;
+     * MVCCIDs, and the oldest visible MVCCID it compared with. VACUUM_NULL_LOG_BLOCKID when it was not stopped so.
+     * The archive purger reads them without a lock: a stale value only makes it name no transaction this time. */
+    VACUUM_LOG_BLOCKID blocked_blockid;
+    MVCCID blocked_oldest_visible_mvccid;
 
     LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts. It will be used to go backward in the log
 				   * if data on log blocks must be recovered.
@@ -3373,8 +3374,8 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
             {
               // an open transaction stops vacuum here; the archive purger reports it. see vacuum_get_blocking_mvccid.
               is_blocked_by_oldest_visible = true;
-              vacuum_Data.blocked_oldest_visible_mvccid.store (m_oldest_visible_mvccid);
-              vacuum_Data.blocked_blockid.store (m_cursor.get_current_entry ().get_blockid ());
+              vacuum_Data.blocked_oldest_visible_mvccid = m_oldest_visible_mvccid;
+              vacuum_Data.blocked_blockid = m_cursor.get_current_entry ().get_blockid ();
             }
           break;
         }
@@ -3393,7 +3394,7 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
     }
   if (!is_blocked_by_oldest_visible)
     {
-      vacuum_Data.blocked_blockid.store (VACUUM_NULL_LOG_BLOCKID);
+      vacuum_Data.blocked_blockid = VACUUM_NULL_LOG_BLOCKID;
     }
   m_cursor.unload ();
 #if !defined (NDEBUG)
@@ -6154,14 +6155,14 @@ vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p)
 MVCCID
 vacuum_get_blocking_mvccid (void)
 {
-  VACUUM_LOG_BLOCKID blocked_blockid = vacuum_Data.blocked_blockid.load ();
+  VACUUM_LOG_BLOCKID blocked_blockid = vacuum_Data.blocked_blockid;
 
   if (blocked_blockid == VACUUM_NULL_LOG_BLOCKID
       || VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blocked_blockid) != vacuum_Data.keep_from_log_pageid)
     {
       return MVCCID_NULL;
     }
-  return vacuum_Data.blocked_oldest_visible_mvccid.load ();
+  return vacuum_Data.blocked_oldest_visible_mvccid;
 }
 
 /*
