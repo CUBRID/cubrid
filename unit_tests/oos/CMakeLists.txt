@@ -408,6 +408,10 @@ string(CONCAT oos_real_vacuum_snapshots_filter
 )
 add_test(NAME test_oos_real_vacuum_snapshots COMMAND test_oos_real_vacuum_server
   "--gtest_filter=${oos_real_vacuum_snapshots_filter}")
+# A' UPDATE notification (ADR-0008): the chains a committed UPDATE drops reach vacuum, and the page vacuum
+# empties is reused by the next insert; a rolled-back UPDATE keeps its chain.
+add_test(NAME test_oos_real_vacuum_update_notify COMMAND test_oos_real_vacuum_server
+  "--gtest_filter=OosRealVacuumUpdateNotify.*")
 
 set_tests_properties(
   test_oos_server test_oos_delete_server test_oos_remove_file_server
@@ -423,7 +427,7 @@ set_tests_properties(
 )
 
 set_tests_properties(
-  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots
+  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots test_oos_real_vacuum_update_notify
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
@@ -517,7 +521,8 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED "OOS_DB;OOS_UPDATE_REUSE_TABLES" RUN_SERIAL TRUE TIMEOUT 60
 )
 
-# Two children boot the database in turn; the second waits up to 40 seconds for vacuum.
+# Each of the 4 cases boots the database in two children in turn (8 boots); the second child waits up to 40 seconds
+# for vacuum.
 add_test(NAME test_oos_server_crash_recovery COMMAND test_oos_server_crash_recovery)
 set_tests_properties(
   test_oos_server_crash_recovery
