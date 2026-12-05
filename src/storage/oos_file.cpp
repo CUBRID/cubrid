@@ -78,17 +78,18 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 static int
 oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE latch_mode, PAGE_PTR &page_out);
 static int
-oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oid,
-			cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out,
-			const oos_chain_ref *head_ref);
+oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const oos_chain_ref &expected,
+			int expected_index, int expected_length, cubbase::byte_span_writer &writer,
+			OOS_RECORD_HEADER &header_out);
 static int
-oos_read_within_page (THREAD_ENTRY *thread_p, const OID &oid,
-		      cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out);
+oos_read_within_page (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, int expected_index,
+		      int expected_length, cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out);
 static int
-oos_read_across_pages (THREAD_ENTRY *thread_p, const OID &next_oid,
+oos_read_across_pages (THREAD_ENTRY *thread_p, const oos_chain_ref &next_ref,
 		       int total_data_length, cubbase::byte_span_writer &writer);
 static int
-oos_check_head_header (const OOS_RECORD_HEADER &header, int expected_length, const oos_chain_ref &ref);
+oos_check_chunk_header (const OOS_RECORD_HEADER &header, const oos_chain_ref &expected, int expected_index,
+			int expected_length);
 static void
 oos_log_insert_physical (THREAD_ENTRY *thread_p, PAGE_PTR page_p, VFID *vfid_p, OID *oid_p, RECDES *recdes_p);
 static void
@@ -2696,36 +2697,51 @@ oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE la
 }
 
 
-/* Reports a read through a stale reference whose head page is gone: deallocated, or no longer an
- * OOS page. The owning record's OOS metadata disagrees with storage, so both read APIs fail with
- * ER_HEAP_OOS_CORRUPTED_RECORD, the same error a stale slot or stamp produces (CBRD-26950). */
-static int
-oos_stale_head_page_read_error (const OID &head_oid)
+/* Log hint that tells a stale caller reference (chunk 0) from a stale continuation link (chunk 1 and
+ * later). The second is the expected outcome of a reader that overlaps a tail-first reclaim of the
+ * chain (CBRD-27981), not on-disk corruption, although both fail with ER_HEAP_OOS_CORRUPTED_RECORD. */
+static const char *
+oos_stale_read_hint (int chunk_index)
 {
-  oos_error ("OOS read through a stale reference: head page deallocated or no longer an OOS page at"
-	     " oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&head_oid));
+  return chunk_index == 0 ? "stale reference" : "stale continuation link, the chain may be under a concurrent reclaim";
+}
+
+
+/* Reports a read through a stale reference or link whose chunk page is gone: deallocated, or no
+ * longer an OOS page. The owning record's OOS metadata disagrees with storage, so both read APIs fail
+ * with ER_HEAP_OOS_CORRUPTED_RECORD, the same error a stale slot or stamp produces (CBRD-26950). */
+static int
+oos_stale_page_read_error (const OID &oid, int chunk_index)
+{
+  oos_error ("OOS read: page of chunk %d deallocated or no longer an OOS page (%s) at"
+	     " oid={vol=%d,page=%d,slot=%d}", chunk_index, oos_stale_read_hint (chunk_index), OID_AS_ARGS (&oid));
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
   return ER_HEAP_OOS_CORRUPTED_RECORD;
 }
 
 
 /* Reads one chunk from an already-fixed OOS page: copies the chain header to header_out and appends
- * the chunk payload to writer. For the head chunk of a chain the caller passes head_ref and the head
- * checks run on the header BEFORE the payload is copied, so a stale or malformed reference never
- * delivers a byte of the current occupant into the caller's buffer (CBRD-26950). Continuation
- * chunks pass NULL. */
+ * the chunk payload to writer. expected names the chunk the read is looking for: for the head chunk,
+ * the caller's reference; for a continuation chunk, the previous chunk's link (its next-chunk OID
+ * and next-chunk stamp). The chunk checks run on the header BEFORE the payload is copied, so a stale
+ * reference, a link into a reclaimed or reused slot, or a malformed chunk never delivers a byte of
+ * the current occupant into the caller's buffer (CBRD-26950, CBRD-27981). */
 static int
-oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oid,
-			cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out, const oos_chain_ref *head_ref)
+oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const oos_chain_ref &expected,
+			int expected_index, int expected_length, cubbase::byte_span_writer &writer,
+			OOS_RECORD_HEADER &header_out)
 {
+  const OID &oid = expected.head_oid;
   OOS_RECDES oos_recdes;
   SCAN_CODE code = spage_get_record (thread_p, page_ptr, oid.slotid, &oos_recdes, PEEK);
   if (code == S_DOESNT_EXIST)
     {
       /* No record occupies the slot the reference or chain link names: a stale reference whose chunk
-       * was reclaimed, or a broken link. Either way the owning record's OOS metadata disagrees with
-       * storage. Reported, never asserted: a stale reference is a legal input here. */
-      oos_error ("OOS slot holds no record at oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&oid));
+       * was reclaimed, a continuation chunk that a concurrent reclaimer already deleted, or a broken
+       * link. Either way the owning record's OOS metadata disagrees with storage. Reported, never
+       * asserted: a stale reference is a legal input here. */
+      oos_error ("OOS slot of chunk %d holds no record (%s) at oid={vol=%d,page=%d,slot=%d}", expected_index,
+		 oos_stale_read_hint (expected_index), OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -2740,7 +2756,10 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oi
       return er_errid ();
     }
 
-  /* Every OOS slot carries at least the chain header; shorter is on-disk corruption. */
+  /* Every OOS slot carries at least the chain header; shorter is on-disk corruption. A reader that
+   * overlaps a reclaim cannot meet it: the page type was checked under the latch, and every record of
+   * an OOS page (a chunk, or the header page's stats record) is longer than a chain header. So unlike
+   * the identity, position and length checks below, which a stale link legally fails, it is asserted. */
   assert (oos_recdes.length >= OOS_RECORD_HEADER_SIZE);
   if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
     {
@@ -2752,16 +2771,13 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oi
 
   std::memcpy (&header_out, oos_recdes.data, OOS_RECORD_HEADER_SIZE);
 
-  if (head_ref != NULL)
+  /* The head is always read into a fresh writer whose capacity is the caller's inline length; a
+   * partially written writer here would silently change what the length check means. */
+  assert (expected_index != 0 || writer.written () == 0);
+  int err = oos_check_chunk_header (header_out, expected, expected_index, expected_length);
+  if (err != NO_ERROR)
     {
-      /* The head is always read into a fresh writer, so its remaining capacity is the caller's inline
-       * length; a partially written writer here would silently change what the length check means. */
-      assert (writer.written () == 0);
-      int err = oos_check_head_header (header_out, static_cast<int> (writer.remaining ()), *head_ref);
-      if (err != NO_ERROR)
-	{
-	  return err;
-	}
+      return err;
     }
 
   const int payload_len = oos_recdes.length - OOS_RECORD_HEADER_SIZE;
@@ -2777,69 +2793,67 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const OID &oi
 
 
 
-/* Fixes the page of a continuation chunk and reads it. Continuation pages keep the plain fix: the
- * caller has already verified the head chunk's identity, which proves the chain is live and its
- * links intact, so a vanished continuation page is corruption rather than a stale reference. */
+/* Fixes the page of a continuation chunk and reads it. The head stamp does not prove that the rest of
+ * the chain is still there: the reclaimer deletes a chain from the tail and the head last
+ * (ADR-0008), and a reader that holds no heap page latch, instance lock or MVCC snapshot ordering
+ * against the reclaim can overlap it (CBRD-27981). Such a reader can pass the head check and then
+ * meet a continuation slot that the reclaimer already freed, that another chain reused, or a page
+ * that was reclaimed. So a continuation is checked like the head: its page is fixed with the
+ * deallocation-tolerant fix and its type checked before it is read as a slotted page, and the chunk
+ * must carry the stamp stored in the previous chunk's link, the same link check the reclaimer makes.
+ * Every such mismatch fails with ER_HEAP_OOS_CORRUPTED_RECORD before any payload byte is copied. */
 static int
-oos_read_within_page (THREAD_ENTRY *thread_p, const OID &oid,
-		      cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out)
+oos_read_within_page (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, int expected_index,
+		      int expected_length, cubbase::byte_span_writer &writer, OOS_RECORD_HEADER &header_out)
 {
-  auto vpid = VPID{oid.pageid, oid.volid};
-
-  PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-  if (page_ptr == nullptr)
+  PAGE_PTR page_ptr = NULL;
+  int err = oos_fix_page_if_oos (thread_p, expected.head_oid, PGBUF_LATCH_READ, page_ptr);
+  if (err != NO_ERROR)
     {
-      oos_error ("pgbuf_fix failed at oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&oid));
-      assert_release_error (er_errid () != NO_ERROR);
-      return er_errid ();
+      return err;
+    }
+  if (page_ptr == NULL)
+    {
+      return oos_stale_page_read_error (expected.head_oid, expected_index);
     }
   scope_exit page_unfixer ([&]()
   {
     pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
   });
 
-  return oos_read_chunk_in_page (thread_p, page_ptr, oid, writer, header_out, NULL);
+  return oos_read_chunk_in_page (thread_p, page_ptr, expected, expected_index, expected_length, writer, header_out);
 }
 
 
+/* Reads the continuation chunks of a chain, starting at the link the head chunk carries. */
 static int
-oos_read_across_pages (THREAD_ENTRY *thread_p, const OID &next_oid,
+oos_read_across_pages (THREAD_ENTRY *thread_p, const oos_chain_ref &next_ref,
 		       int total_data_length, cubbase::byte_span_writer &writer)
 {
   int idx = 1;
-  OID current = next_oid;
-  while (!OID_ISNULL (&current))
+  oos_chain_ref current = next_ref;
+  while (!OID_ISNULL (&current.head_oid))
     {
       OOS_RECORD_HEADER header;
       const std::size_t before = writer.written ();
 
-      int err = oos_read_within_page (thread_p, current, writer, header);
+      /* chunk_index must increment from 1 and total_data_length must match the head. */
+      int err = oos_read_within_page (thread_p, current, idx, total_data_length, writer, header);
       if (err != NO_ERROR)
 	{
 	  return err;
 	}
 
-      /* chunk_index must increment from 1 and total_data_length must match the head. */
-      assert (idx == header.chunk_index);
-      assert (header.total_data_length == total_data_length);
-      if (idx != header.chunk_index || header.total_data_length != total_data_length)
-	{
-	  oos_error ("OOS chain inconsistency at idx=%d: header.chunk_index=%d, header.total_data_length=%d,"
-		     " expected_total=%d at oid={vol=%d,page=%d,slot=%d}",
-		     idx, header.chunk_index, header.total_data_length, total_data_length, OID_AS_ARGS (&current));
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
-	  return ER_HEAP_OOS_CORRUPTED_RECORD;
-	}
-
       /* A 0-byte chunk would let a cyclic next_chunk_oid loop forever. */
       if (writer.written () == before)
 	{
-	  oos_error ("OOS empty chunk at idx=%d, oid={vol=%d,page=%d,slot=%d}", idx, OID_AS_ARGS (&current));
+	  oos_error ("OOS empty chunk at idx=%d, oid={vol=%d,page=%d,slot=%d}", idx, OID_AS_ARGS (&current.head_oid));
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
 	  return ER_HEAP_OOS_CORRUPTED_RECORD;
 	}
 
-      current = header.next_chunk_oid;
+      current.head_oid = header.next_chunk_oid;
+      current.identity_stamp = header.next_chunk_stamp;
       idx++;
     }
   return NO_ERROR;
@@ -2847,42 +2861,46 @@ oos_read_across_pages (THREAD_ENTRY *thread_p, const OID &next_oid,
 
 
 
-/* Head-chunk validation shared by oos_read and oos_read_many, run on the header BEFORE any payload is
- * copied (CBRD-26950). Identity comes first: only when the head chunk carries the stamp the caller's
- * reference was created with may the occupant's other properties be read as properties of the
- * referenced chain. A different stamp means the slot has begun a new slot incarnation, and whatever
+/* Chunk validation shared by oos_read and oos_read_many for the head and every continuation chunk,
+ * run on the header BEFORE any payload is copied (CBRD-26950, CBRD-27981). Identity comes first: only
+ * when the chunk carries the stamp the caller's reference (for the head) or the previous chunk's link
+ * (for a continuation) was created with may the occupant's other properties be read as properties of
+ * the expected chunk. A different stamp means the slot has begun a new slot incarnation, and whatever
  * occupies it now (its chunk index, its length) says nothing about this reference. With identity
- * proven, the chunk must be a chain head (a continuation chunk means a malformed reference) and the
- * caller's inline length must agree with the chain header. Nothing here is asserted: a stale
- * reference is a legal input, and an equal stamp does not prove the reference is well-formed
- * (no-logging operation can repeat stamps), so every mismatch is reported as
+ * proven, the chunk must sit at the expected position of the chain (a continuation chunk where a head
+ * is expected means a malformed reference) and its full length must agree with the caller's inline
+ * length. Nothing here is asserted: a stale reference, and a link into a chain that a concurrent
+ * reclaimer is deleting, are legal inputs, and an equal stamp does not prove the reference is
+ * well-formed (no-logging operation can repeat stamps), so every mismatch is reported as
  * ER_HEAP_OOS_CORRUPTED_RECORD. */
 static int
-oos_check_head_header (const OOS_RECORD_HEADER &header, int expected_length, const oos_chain_ref &ref)
+oos_check_chunk_header (const OOS_RECORD_HEADER &header, const oos_chain_ref &expected, int expected_index,
+			int expected_length)
 {
-  const OID &oid = ref.head_oid;
+  const OID &oid = expected.head_oid;
 
   /* NULL is an ordinary stamp value and is compared like any other. */
-  if (!LSA_EQ (&header.identity_stamp, &ref.identity_stamp))
+  if (!LSA_EQ (&header.identity_stamp, &expected.identity_stamp))
     {
-      oos_error ("OOS identity stamp mismatch: reference=%lld|%d head chunk=%lld|%d at oid={vol=%d,page=%d,slot=%d}",
-		 LSA_AS_ARGS (&ref.identity_stamp), LSA_AS_ARGS (&header.identity_stamp), OID_AS_ARGS (&oid));
+      oos_error ("OOS identity stamp mismatch at chunk %d (%s): expected=%lld|%d chunk=%lld|%d"
+		 " at oid={vol=%d,page=%d,slot=%d}", expected_index, oos_stale_read_hint (expected_index),
+		 LSA_AS_ARGS (&expected.identity_stamp), LSA_AS_ARGS (&header.identity_stamp), OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
 
-  if (header.chunk_index != 0)
+  if (header.chunk_index != expected_index)
     {
-      oos_error ("OOS read at non-head chunk: chunk_index=%d at oid={vol=%d,page=%d,slot=%d}",
-		 header.chunk_index, OID_AS_ARGS (&oid));
+      oos_error ("OOS chunk index mismatch: expected %d, chunk_index=%d at oid={vol=%d,page=%d,slot=%d}",
+		 expected_index, header.chunk_index, OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
 
   if (header.total_data_length != expected_length)
     {
-      oos_error ("OOS length mismatch: caller=%d header=%d at oid={vol=%d,page=%d,slot=%d}",
-		 expected_length, header.total_data_length, OID_AS_ARGS (&oid));
+      oos_error ("OOS length mismatch at chunk %d: caller=%d header=%d at oid={vol=%d,page=%d,slot=%d}",
+		 expected_index, expected_length, header.total_data_length, OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -2934,12 +2952,15 @@ class oos_read_trace_scope
 };
 
 
-/* Reads the chain ref names into dest. The head page goes through oos_fix_page_if_oos, so a reference
- * whose page was deallocated or retyped fails with ER_HEAP_OOS_CORRUPTED_RECORD instead of tripping
- * the page buffer's dead-page assertion; a missing slot, a stamp mismatch and a non-head target fail
- * the same way inside the chunk read, before any byte is copied. dest.size() is cross-validated
- * against the chain header's total_data_length, and byte_span_writer guards each chunk against
- * payload overflow inside the loop. */
+/* Reads the chain ref names into dest. The head page and every continuation page go through
+ * oos_fix_page_if_oos, so a reference or link whose page was deallocated or retyped fails with
+ * ER_HEAP_OOS_CORRUPTED_RECORD instead of tripping the page buffer's dead-page assertion; a missing
+ * slot, a stamp mismatch (against ref for the head, against the previous chunk's link for a
+ * continuation), a chunk out of position and a length mismatch fail the same way inside the chunk
+ * read, before any byte of that chunk is copied. dest.size() is cross-validated against every chunk
+ * header's total_data_length, and byte_span_writer guards each chunk against payload overflow
+ * inside the loop. On an error, dest may hold the payload of the chunks read before the failing one:
+ * bytes of the chain ref names, never bytes of another chain. */
 int
 oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 {
@@ -2960,14 +2981,14 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
     }
   if (page_ptr == NULL)
     {
-      return oos_stale_head_page_read_error (oid);
+      return oos_stale_page_read_error (oid, 0);
     }
   {
     scope_exit page_unfixer ([&]()
     {
       pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
     });
-    err = oos_read_chunk_in_page (thread_p, page_ptr, oid, writer, first_header, &ref);
+    err = oos_read_chunk_in_page (thread_p, page_ptr, ref, 0, expected_length, writer, first_header);
   }
   if (err != NO_ERROR)
     {
@@ -2976,8 +2997,8 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 
   if (!OID_ISNULL (&first_header.next_chunk_oid))
     {
-      err = oos_read_across_pages (thread_p, first_header.next_chunk_oid,
-				   expected_length, writer);
+      const oos_chain_ref next_ref = { first_header.next_chunk_oid, first_header.next_chunk_stamp };
+      err = oos_read_across_pages (thread_p, next_ref, expected_length, writer);
       if (err != NO_ERROR)
 	{
 	  return err;
@@ -2997,18 +3018,19 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
 /* Grouped OOS read: requests whose head chunks share a page are resolved under one
  * page fix. Multi-chunk chains are continued after the shared page is unfixed so
  * only one OOS page stays fixed at a time (same as the scalar oos_read). A stale
- * reference fails the group with ER_HEAP_OOS_CORRUPTED_RECORD exactly as the scalar
- * read fails: at the head page fix when the page is deallocated or retyped, and in
- * the head checks (identity first) before any payload byte is copied otherwise.
- * The head page fix goes through oos_fix_page_if_oos, so each distinct head page costs
- * the deallocation-tolerant fix's sector probe once per group, not once per request. */
+ * reference or link fails the group with ER_HEAP_OOS_CORRUPTED_RECORD exactly as the
+ * scalar read fails: at the page fix when the page is deallocated or retyped, and in
+ * the chunk checks (identity first) before any payload byte of that chunk is copied
+ * otherwise. The head page fix goes through oos_fix_page_if_oos, so each distinct head
+ * page costs the deallocation-tolerant fix's sector probe once per group, not once per
+ * request; every continuation chunk costs one probe, as in the scalar read. */
 int
 oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 {
   struct oos_read_continuation
   {
     oos_read_request *request;
-    OID next_oid;
+    oos_chain_ref next_ref;	/* the head chunk's link: next-chunk OID and next-chunk stamp */
     std::size_t head_payload_size;
   };
 
@@ -3060,7 +3082,7 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 	      }
 	    if (page_ptr == nullptr)
 	      {
-		return oos_stale_head_page_read_error (requests[i].ref.head_oid);
+		return oos_stale_page_read_error (requests[i].ref.head_oid, 0);
 	      }
 	    scope_exit page_unfixer ([&]()
 	    {
@@ -3083,8 +3105,8 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 		cubbase::byte_span_writer writer (requests[j].dest);
 		OOS_RECORD_HEADER header;
 
-		int err = oos_read_chunk_in_page (thread_p, page_ptr, requests[j].ref.head_oid, writer, header,
-						  &requests[j].ref);
+		int err = oos_read_chunk_in_page (thread_p, page_ptr, requests[j].ref, 0,
+						  static_cast<int> (requests[j].dest.size ()), writer, header);
 		if (err != NO_ERROR)
 		  {
 		    return err;
@@ -3092,7 +3114,8 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 
 		if (!OID_ISNULL (&header.next_chunk_oid))
 		  {
-		    continuations.push_back ({ &requests[j], header.next_chunk_oid, writer.written () });
+		    continuations.push_back ({ &requests[j], { header.next_chunk_oid, header.next_chunk_stamp },
+					       writer.written () });
 		  }
 		else if (!writer.full ())
 		  {
@@ -3109,7 +3132,7 @@ oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 	      oos_read_request &request = *continuation.request;
 	      cubbase::byte_span_writer writer (request.dest.subspan (continuation.head_payload_size));
 
-	      int err = oos_read_across_pages (thread_p, continuation.next_oid,
+	      int err = oos_read_across_pages (thread_p, continuation.next_ref,
 					       static_cast<int> (request.dest.size ()), writer);
 	      if (err != NO_ERROR)
 		{
