@@ -4224,11 +4224,14 @@ log_sysop_commit (THREAD_ENTRY * thread_p)
  *
  * return	     : Void.
  * thread_p (in)     : Thread entry.
- * release_func (in) : Releases what the caller held to keep the system operation undoable, for instance the latch of a
- *		       page whose slot an abort or restart undo of the system operation would write back. Neither an
- *		       abort nor restart recovery rolls a system operation back once its LOG_SYSOP_START_POSTPONE is
- *		       appended: recovery finishes its postpones. Any record logged later by another transaction follows
- *		       it in the log, so it cannot reach the disk without it. The function must not log.
+ * release_func (in) : Releases the page latches the caller held to keep the system operation undoable, such as the
+ *		       latch of a page whose slot an abort or restart undo of the system operation would write back.
+ *		       After LOG_SYSOP_START_POSTPONE is appended, log_sysop_abort no longer applies, and once the record
+ *		       is durable, restart recovery finishes the postpones instead of undoing the system operation. Until
+ *		       then a crash still undoes it, which is safe only for a resource whose every later change is logged:
+ *		       that change follows LOG_SYSOP_START_POSTPONE in the log, and WAL keeps it off the disk until the
+ *		       record is durable. A page latch qualifies; a resource whose reuse is not logged, such as a lock,
+ *		       does not. The function must not log.
  * release_arg (in)  : Argument of release_func.
  *
  * note: postpones can run long (vacuum's OOS reclaim deletes whole chains in one), and holding page latches through
@@ -8675,8 +8678,9 @@ log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_E
 
   if (tdes->state == TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE)
     {
-      /* LOG_SYSOP_START_POSTPONE is appended (prior_lsa_next_record set the state), so the system operation is final.
-       * If the append failed, the release waits for LOG_SYSOP_END. */
+      /* LOG_SYSOP_START_POSTPONE is appended (prior_lsa_next_record set the state), so no abort follows; a crash
+       * before it is durable also loses every change logged after it (see log_sysop_commit_and_release). If the
+       * append failed, the release waits for LOG_SYSOP_END. */
       log_sysop_release_now (thread_p, release);
     }
 

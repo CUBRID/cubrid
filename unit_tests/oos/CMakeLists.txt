@@ -473,9 +473,10 @@ set_tests_properties(test_oos_real_vacuum_reclaim_fault
 )
 
 # Vacuum releases the heap pages of a removed row before the row's OOS reclaim runs, so an INSERT that needs the heap
-# header does not wait for the reclaim (CBRD-28022). A unit-test hook holds the reclaim.
+# header does not wait for the reclaim (CBRD-28022). A unit-test hook holds the reclaim. The Reusable case removes the
+# emptied home page during the hold, as another vacuum worker may.
 add_test(NAME test_oos_real_vacuum_reclaim_hold
-  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumReclaimHold.*
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumReclaimHold.*:OosRealVacuumReclaimHoldReusable.*
 )
 set_tests_properties(test_oos_real_vacuum_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
@@ -527,9 +528,19 @@ set_tests_properties(
 )
 
 # Two children boot the database in turn; the second waits up to 40 seconds for vacuum.
-add_test(NAME test_oos_server_crash_recovery COMMAND test_oos_server_crash_recovery)
+add_test(NAME test_oos_server_crash_recovery COMMAND test_oos_server_crash_recovery
+  --gtest_filter=OosServerCrashRecovery.*)
 set_tests_properties(
   test_oos_server_crash_recovery
+  PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Vacuum releases the heap pages of a removed row before its OOS reclaim runs (CBRD-28022): a crash after another
+# transaction reused the row's slot, before the vacuum sysop ends, must keep that row and finish the reclaim.
+add_test(NAME test_oos_server_vacuum_crash_recovery COMMAND test_oos_server_crash_recovery
+  --gtest_filter=OosServerVacuumCrashRecovery.*)
+set_tests_properties(
+  test_oos_server_vacuum_crash_recovery
   PROPERTIES FIXTURES_REQUIRED OOS_SERVER_CRASH_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 

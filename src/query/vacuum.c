@@ -1890,6 +1890,11 @@ vacuum_heap_page (THREAD_ENTRY * thread_p, VACUUM_HEAP_OBJECT * heap_objects, in
 		  continue;
 		}
 	    }
+	  if (helper.home_page == NULL)
+	    {
+	      /* the page was deallocated while the OOS reclaim of its record ran (vacuum_heap_commit_oos_sysop) */
+	      goto end;
+	    }
 	  break;
 
 	default:
@@ -2699,8 +2704,9 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
 	    }
 	}
 
-      /* report the home page now, with the slots logged before the system operation: in SA mode the commit can run a
-       * checkpoint, which flushes this latched page and writes the map */
+      /* report the home page now, with the slots logged before the system operation, while it is still latched: the
+       * OOS commit below releases the page before it returns, and in SA mode the commit can run a checkpoint, which
+       * flushes the page and writes the map */
       heap_bestspace_feedback (thread_p, &helper->hfid, helper->home_page);
 
       if (has_oos)
@@ -2838,10 +2844,12 @@ vacuum_heap_release_record_pages (THREAD_ENTRY * thread_p, void *helper_arg)
  * vacuum_heap_commit_oos_sysop () - Commit the sysop that removed a record with OOS values, and fix the home page
  *				     again.
  *
- * return		       : Error code. On error the home page is not fixed.
+ * return		       : Error code. On error the home page is not fixed, but the removal is final: the sysop
+ *				 committed before the home page is fixed again.
  * thread_p (in)	       : Thread entry.
  * helper (in)		       : Vacuum heap helper. Its home page, and its forward page if any, are fixed on entry; on
- *				 success only the home page is fixed.
+ *				 return the forward page is not fixed, and the home page is fixed unless an error occurred
+ *				 or the page was deallocated meanwhile.
  * oos_emptied_pages_out (out) : OOS pages the sysop's reclaim emptied are appended, each once.
  *
  * The commit runs the reclaim postpone, which deletes every chunk of the record's OOS chains. The heap pages are
@@ -2863,18 +2871,26 @@ vacuum_heap_commit_oos_sysop (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * help
 						    oos_emptied_pages_out);
   assert (helper->home_page == NULL && helper->forward_page == NULL);
 
-  /* the next records of the page, and the page vacuum status, need the home page */
-  helper->home_page = pgbuf_fix (thread_p, &helper->home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
-  if (helper->home_page == NULL)
+  /* The next records of the page, and the page vacuum status, need the home page. While it was released, another
+   * vacuum worker may have removed it from the heap, if the removal emptied it: this worker reruns an interrupted
+   * block and the other one runs the block that deleted the record (heap_remove_page_on_vacuum). */
+  error_code = pgbuf_fix_if_not_deallocated (thread_p, &helper->home_vpid, PGBUF_LATCH_WRITE,
+					     PGBUF_UNCONDITIONAL_LATCH, &helper->home_page);
+  if (error_code != NO_ERROR)
     {
-      ASSERT_ERROR_AND_SET (error_code);
       vacuum_er_log_error (VACUUM_ER_LOG_HEAP, "Failed to fix page %d|%d.", VPID_AS_ARGS (&helper->home_vpid));
       return error_code;
     }
-
-#if !defined (NDEBUG)
-  (void) pgbuf_check_page_ptype (thread_p, helper->home_page, PAGE_HEAP);
-#endif /* !NDEBUG */
+  if (helper->home_page != NULL && pgbuf_get_page_ptype (thread_p, helper->home_page) != PAGE_HEAP)
+    {
+      /* deallocated and reused as a page of another type */
+      pgbuf_unfix_and_init (thread_p, helper->home_page);
+    }
+  if (helper->home_page == NULL)
+    {
+      vacuum_er_log_warning (VACUUM_ER_LOG_HEAP, "Heap page %d|%d was deallocated while its OOS reclaim ran.",
+			     VPID_AS_ARGS (&helper->home_vpid));
+    }
 
   return NO_ERROR;
 }

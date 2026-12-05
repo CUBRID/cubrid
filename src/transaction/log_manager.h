@@ -219,7 +219,9 @@ extern void log_sysop_abort (THREAD_ENTRY * thread_p);
 extern void log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa);
 extern void log_sysop_attach_to_outer (THREAD_ENTRY * thread_p);
 extern void log_sysop_commit (THREAD_ENTRY * thread_p);
-/* Releases what the caller held to keep its system operation undoable, such as page latches. It must not log. */
+/* Releases the page latches the caller held to keep its system operation undoable. A crash before
+ * LOG_SYSOP_START_POSTPONE is durable still undoes the operation, so release only what WAL orders after it: no locks.
+ * It must not log. */
 typedef void (*LOG_SYSOP_RELEASE_FUNC) (THREAD_ENTRY * thread_p, void *arg);
 extern void log_sysop_commit_and_release (THREAD_ENTRY * thread_p, LOG_SYSOP_RELEASE_FUNC release_func,
 					  void *release_arg);

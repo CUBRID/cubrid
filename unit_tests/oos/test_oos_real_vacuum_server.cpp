@@ -341,6 +341,13 @@ class OosRealVacuum : public ::testing::Test
     OID class_oid;
     HEAP_SCANCACHE scan_cache;
 
+    /* A heap that reuses slots (FILE_HEAP_REUSE_SLOTS): vacuum frees removed slots for reuse and removes emptied
+     * pages from the heap. */
+    virtual bool heap_reuses_slots () const
+    {
+      return false;
+    }
+
     void SetUp () override
     {
       HFID_SET_NULL (&hfid);
@@ -353,7 +360,7 @@ class OosRealVacuum : public ::testing::Test
       ASSERT_FALSE (OID_ISNULL (&class_oid));
       ASSERT_FALSE (mvcc_is_mvcc_disabled_class (&class_oid));
 
-      ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, false), NO_ERROR);
+      ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, heap_reuses_slots ()), NO_ERROR);
       ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
       ASSERT_FALSE (VFID_ISNULL (&oos_vfid));
       commit_current_tran ();
@@ -2384,6 +2391,11 @@ class OosRealVacuumReclaimHold : public OosRealVacuum
 	  return false;
 	}
       test_oos_utils::auto_freed_recdes_ptr defer_plain (&plain_rec, recdes_free_data_area);
+      return insert_into_new_page (plain_rec, oid_out);
+    }
+
+    bool insert_into_new_page (RECDES &rec, OID &oid_out)
+    {
       VPID new_vpid = VPID_INITIALIZER;
       PGBUF_WATCHER new_watcher;
       if (heap_alloc_new_pages (thread_p, &hfid, 1, &new_vpid, &new_watcher, NULL) != NO_ERROR)
@@ -2392,7 +2404,7 @@ class OosRealVacuumReclaimHold : public OosRealVacuum
 	  return false;
 	}
       HEAP_OPERATION_CONTEXT insert_ctx;
-      heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &plain_rec, &scan_cache);
+      heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &rec, &scan_cache);
       const bool inserted = heap_insert_logical (thread_p, &insert_ctx, &new_watcher) == NO_ERROR;
       if (new_watcher.pgptr != NULL)
 	{
@@ -2513,6 +2525,95 @@ TEST_F (OosRealVacuumReclaimHold, RelocatedRowHomeAndForwardPagesAreFreeWhileThe
   EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 30))
       << "the reclaim did not finish after the hold";
   EXPECT_TRUE (row_removed (slot_record_type (heap_oid))) << "the deleted row is still in its home slot";
+}
+
+/* A heap that reuses slots, so that vacuum may remove a page that the removal of a record emptied. */
+class OosRealVacuumReclaimHoldReusable : public OosRealVacuumReclaimHold
+{
+  protected:
+    bool heap_reuses_slots () const override
+    {
+      return true;
+    }
+};
+
+TEST_F (OosRealVacuumReclaimHoldReusable, HomePageRemovedWhileTheReclaimRunsEndsTheJobCleanly)
+{
+  /* The row is the only record of a page other than the header page, so its removal empties the page. */
+  RECDES oos_rec {};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes (test_oos_utils::make_repeated_pattern_string (4096), oos_rec),
+	     NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_oos (&oos_rec, recdes_free_data_area);
+  OID oos_oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, oos_vfid, oos_rec, oos_oid), NO_ERROR);
+  RECDES heap_rec {};
+  ASSERT_EQ (build_heap_recdes_with_oos ({oos_oid}, { (INT64) oos_rec.length}, heap_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
+  OID heap_oid = OID_INITIALIZER;
+  ASSERT_TRUE (insert_into_new_page (heap_rec, heap_oid));
+  commit_current_tran ();
+  ASSERT_NE (heap_oid.pageid, hfid.hpgid) << "the row must not live on the header page, which is never removed";
+  const VPID home_vpid = { heap_oid.pageid, heap_oid.volid };
+
+  /* The rows that move the log forward go to another heap, so the home page keeps only the row. */
+  HFID filler_hfid = HFID_INITIALIZER;
+  ASSERT_EQ (xheap_create (thread_p, &filler_hfid, &class_oid, false), NO_ERROR);
+  commit_current_tran ();
+  HEAP_SCANCACHE filler_cache;
+  start_heap_scan_cache (filler_hfid, class_oid, filler_cache);
+
+  oos_test_set_reclaim_postpone_hook (hold_reclaim);
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  const MVCCID delete_mvccid = logtb_get_current_mvccid (thread_p);
+  const VACUUM_LOG_BLOCKID delete_block = current_log_blockid ();
+  commit_current_tran ();
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, delete_block);
+  const bool held_in_reclaim = !HasFatalFailure () && wait_for_vacuum ([] { return reclaim_held (); }, 30);
+
+  /* What another vacuum worker does when it runs the block of the delete while this one reruns an interrupted block
+   * that removes the same record: the page is empty, nobody waits for it, so heap_remove_page_on_vacuum removes it. */
+  bool removed = false;
+  if (held_in_reclaim)
+    {
+      PAGE_PTR home_page = pgbuf_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+      if (home_page != NULL)
+	{
+	  if (spage_number_of_records (home_page) <= 1)
+	    {
+	      removed = heap_remove_page_on_vacuum (thread_p, &home_page, &hfid);
+	    }
+	  if (home_page != NULL)
+	    {
+	      pgbuf_unfix_and_init (thread_p, home_page);
+	    }
+	}
+      er_clear ();
+      commit_current_tran ();
+    }
+  PAGE_PTR probe_page = NULL;
+  const bool deallocated = removed
+			   && pgbuf_fix_if_not_deallocated (thread_p, &home_vpid, PGBUF_LATCH_READ,
+			       PGBUF_UNCONDITIONAL_LATCH, &probe_page) == NO_ERROR && probe_page == NULL;
+  if (probe_page != NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, probe_page);
+    }
+  release_reclaim ();
+
+  EXPECT_TRUE (held_in_reclaim) << "vacuum never reached the OOS reclaim of the deleted row";
+  EXPECT_TRUE (removed) << "the emptied home page could not be removed while the reclaim ran";
+  EXPECT_TRUE (deallocated) << "the removed home page is still allocated";
+
+  /* After the reclaim the worker fixes the home page again: a fix that expects the page to exist stops a debug server
+   * there, and a release server reports an error. The block of the delete is vacuumed only once the job ended. */
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 30))
+      << "the reclaim did not finish after the hold";
+  EXPECT_TRUE (wait_for_vacuum ([delete_mvccid] { return vacuum_is_mvccid_vacuumed (delete_mvccid); }, 30))
+      << "vacuum did not finish the job of the deleted row";
+
+  (void) heap_scancache_end (thread_p, &filler_cache);
+  (void) xheap_destroy (thread_p, &filler_hfid, &class_oid);
+  commit_current_tran ();
 }
 
 int
