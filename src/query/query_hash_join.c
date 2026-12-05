@@ -339,12 +339,6 @@ struct hjoin_coll_node
   HJOIN_REC_HDR *rec;
 };
 
-typedef struct hjoin_ht_iter HJOIN_HT_ITER;
-struct hjoin_ht_iter
-{
-  uintptr_t state;
-};
-
 typedef struct hjoin_ht HJOIN_HT;
 struct hjoin_ht
 {
@@ -1190,6 +1184,82 @@ hjoin_ht_insert_tuple_copy (HJOIN_HT * ht, UINT32 hash32, UINT64 h64, const char
       *(uint32_t *) ((char *) rec + base_len) = 0U;
     }
   return hjoin_ht_insert_rec (ht, rec, h64, allow_rehash);
+}
+
+/*
+ * hjoin_lookup_create () - create a table for a list's tuples (hjoin_lookup_insert ())
+ *   return: the table, or NULL with an error set
+ *   est_tuples(in): the tuples the list holds, which size the buckets
+ */
+HJOIN_HT *
+hjoin_lookup_create (INT64 est_tuples)
+{
+  return hjoin_ht_create ((size_t) MAX (est_tuples, 0));
+}
+
+/*
+ * hjoin_lookup_insert () - put a copy of a list tuple into the table under its hash
+ *   return: error code
+ *   ht(in/out): the table
+ *   hash32(in): the hash the reader looks the tuple up by
+ *   tpl(in): the tuple, which the table copies
+ */
+int
+hjoin_lookup_insert (HJOIN_HT * ht, UINT32 hash32, QFILE_TUPLE tpl)
+{
+  return hjoin_ht_insert_tuple_copy (ht, hash32, hjoin_mix64 (hash32), tpl, (UINT32) QFILE_GET_TUPLE_LENGTH (tpl), true,
+				     false);
+}
+
+/*
+ * hjoin_lookup_resident_bytes () - the memory the table takes: its buckets, collision nodes and tuple copies
+ */
+size_t
+hjoin_lookup_resident_bytes (const HJOIN_HT * ht)
+{
+  return ht->resident_bytes;
+}
+
+/*
+ * hjoin_lookup_start () - start the tuples of a hash (hjoin_lookup_next ())
+ *   ht(in): the table
+ *   hash32(in): the hash
+ *   iter(out): the reader's own position, so threads read one table at once
+ */
+void
+hjoin_lookup_start (const HJOIN_HT * ht, UINT32 hash32, HJOIN_HT_ITER * iter)
+{
+  *iter = hjoin_ht_bucket_iter (ht, hjoin_mix64 (hash32));
+}
+
+/*
+ * hjoin_lookup_next () - get the next tuple of the hash hjoin_lookup_start () started
+ *   return: the tuple, owned by the table, or NULL for no more
+ *   iter(in/out): the position
+ *   hash32(in): the hash: a bucket also holds the tuples of other hashes
+ */
+QFILE_TUPLE
+hjoin_lookup_next (HJOIN_HT_ITER * iter, UINT32 hash32)
+{
+  HJOIN_REC_HDR *rec;
+
+  while ((rec = hjoin_ht_iter_next (iter)) != NULL)
+    {
+      if (rec->hash32 == hash32)
+	{
+	  return (QFILE_TUPLE) hjoin_rec_tuple (rec);
+	}
+    }
+  return NULL;
+}
+
+/*
+ * hjoin_lookup_destroy () - free a table hjoin_lookup_create () made, with its tuple copies
+ */
+void
+hjoin_lookup_destroy (HJOIN_HT * ht)
+{
+  hjoin_ht_destroy (ht);
 }
 
 /*

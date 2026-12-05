@@ -32,21 +32,27 @@
 #include "system_parameter.h"
 #include "dbtype.h"
 #include "lock_table.h"		// lock_to_lockmode_string
+
 #if defined (SERVER_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #include "px_scan_trace_handler.hpp"
 #include "px_query_executor.hpp"
+#include "query_hash_lookup.hpp"	// HASH_LOOKUP_INFO
 #endif // SERVER_MODE
+
 #include "xasl.h"
 #include "xasl_aggregate.hpp"
 #include "xasl_predicate.hpp"
+
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "expr_compile.h"
 #include "query_opfunc.h"
 #endif
+
 #include "subquery_cache.h"
 #include "query_hash_join.h"
 #include "memoize.hpp"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -131,6 +137,9 @@ static int qdump_print_inconsistencies (QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_N
 static void qdump_print_px_subquery_stats_json (parallel_query_execute::query_executor * px_executor,
 						trace_json_t * parent);
 static void qdump_print_px_subquery_stats_text (FILE * fp, parallel_query_execute::query_executor * px_executor);
+
+static void qdump_print_hash_lookup_text (FILE * fp, const xasl_node * subqueries, int indent);
+static void qdump_print_hash_lookup_json (const xasl_node * subqueries, trace_json_t ** hash_lookups);
 
 /*
  * qdump_print_xasl_type () -
@@ -2797,7 +2806,8 @@ qdump_print_xasl (xasl_node * xasl_p)
 
   if (xasl_p->flag)
     {
-      int save_flag, nflag;
+      INT64 save_flag;
+      int nflag;
 
       save_flag = xasl_p->flag;
       nflag = 0;
@@ -2888,9 +2898,16 @@ qdump_print_xasl (xasl_node * xasl_p)
 	  nflag++;
 	}
 
+      if (XASL_IS_FLAGED (xasl_p, XASL_NO_HASH_LOOKUP))
+	{
+	  XASL_CLEAR_FLAG (xasl_p, XASL_NO_HASH_LOOKUP);
+	  fprintf (foutput, "%sXASL_NO_HASH_LOOKUP", (nflag ? "|" : ""));
+	  nflag++;
+	}
+
       if (xasl_p->flag)
 	{
-	  fprintf (foutput, "%s%d", (nflag ? "|" : ""), xasl_p->flag);
+	  fprintf (foutput, "%s%lld", (nflag ? "|" : ""), (long long) xasl_p->flag);
 	  nflag++;
 	}
 
@@ -3733,6 +3750,7 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
   xasl_node *xptr;
   trace_json_t *sq_cache;
   trace_json_t *memoize;
+  trace_json_t *scan_hash_lookup = NULL, *node_hash_lookup = NULL;
 
   if (xasl_p == NULL || parent == NULL)
     {
@@ -3911,6 +3929,20 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 
   if (scan != NULL)
     {
+      if (xasl_p->hash_lookup_info != NULL)
+	{
+	  /* under the scan whose time holds the lookups; several specs print as one SCAN array, so theirs start the
+	   * node's array, which the node's own lookups below append to */
+	  trace_json_t **scanned_hash_lookup = (xasl_p->spec_list != NULL && xasl_p->spec_list->next == NULL)
+	    ? &scan_hash_lookup : &node_hash_lookup;
+
+	  qdump_print_hash_lookup_json (xasl_p->hash_lookup_info->placement.scanned, scanned_hash_lookup);
+	  if (scan_hash_lookup != NULL)
+	    {
+	      trace_json_object_set_new (scan, "HASH_LOOKUP", scan_hash_lookup);
+	    }
+	}
+
       trace_json_object_set_new (proc, "SCAN", scan);
       qdump_print_stats_json (xasl_p->scan_ptr, scan);
     }
@@ -3920,6 +3952,17 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
     }
 
   qdump_print_stats_json (xasl_p->connect_by_ptr, proc);
+
+  /* terms outside the scans' filters (an IN of the select list, an after-join term), after those of several specs'
+   * scans: the node's time holds their lookups */
+  if (xasl_p->hash_lookup_info != NULL)
+    {
+      qdump_print_hash_lookup_json (xasl_p->hash_lookup_info->placement.unscanned, &node_hash_lookup);
+      if (node_hash_lookup != NULL)
+	{
+	  trace_json_object_set_new (proc, "HASH_LOOKUP", node_hash_lookup);
+	}
+    }
 
   if (xasl_p->sq_cache && XASL_IS_FLAGED (xasl_p, XASL_USES_SQ_CACHE) && SQ_CACHE_HIT (xasl_p) > 0)
     {
@@ -4747,6 +4790,12 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
     {
       qdump_print_access_spec_stats_text (fp, xasl_p->spec_list, indent);
       qdump_print_access_spec_stats_text (fp, xasl_p->merge_spec, indent);
+
+      /* under the scans whose time holds the lookups */
+      if (xasl_p->hash_lookup_info != NULL)
+	{
+	  qdump_print_hash_lookup_text (fp, xasl_p->hash_lookup_info->placement.scanned, indent + 2);
+	}
     }
 
   if (xasl_p->memoize_storage && xasl_p->memoize_storage->hit > 0)
@@ -4760,6 +4809,13 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
 
   qdump_print_stats_text (fp, xasl_p->scan_ptr, indent);
   qdump_print_stats_text (fp, xasl_p->connect_by_ptr, indent);
+
+  /* terms outside the scans' filters (an IN of the select list, an after-join term): the node's time holds their
+   * lookups */
+  if (xasl_p->hash_lookup_info != NULL)
+    {
+      qdump_print_hash_lookup_text (fp, xasl_p->hash_lookup_info->placement.unscanned, indent);
+    }
 
   if (xasl_p->sq_cache && XASL_IS_FLAGED (xasl_p, XASL_USES_SQ_CACHE) && SQ_CACHE_HIT (xasl_p) > 0)
     {
@@ -4951,5 +5007,91 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
     }
 }
 
+
+/*
+ * qdump_print_hash_lookup_text () - print the hashes of subqueries, one line each
+ *   fp(in): the trace's file
+ *   subqueries(in): the subqueries, linked by placement.next (stx_register_hash_lookup ())
+ *   indent(in): the indent of the lines
+ */
+static void
+qdump_print_hash_lookup_text (FILE * fp, const xasl_node * subqueries, int indent)
+{
+  const xasl_node *subquery;
+  const HASH_LOOKUP_STATS *stats;
+  char time_str[32];		/* "INT_MIN..INT_MAX" needs 25 bytes */
+
+  for (subquery = subqueries; subquery != NULL; subquery = subquery->hash_lookup_info->placement.next)
+    {
+      stats = &subquery->hash_lookup_info->stats;
+      if (stats->hash_method == HASH_METH_NOT_USE)
+	{
+	  continue;
+	}
+
+      if (stats->num_parallel_threads > 0)
+	{
+	  snprintf (time_str, sizeof (time_str), "%d..%d", TO_MSEC (stats->elapsed_time_min),
+		    TO_MSEC (stats->elapsed_time_max));
+	}
+      else
+	{
+	  snprintf (time_str, sizeof (time_str), "%d", TO_MSEC (stats->elapsed_time));
+	}
+
+      fprintf (fp, "%*c", indent, ' ');
+      fprintf (fp, "HASH_LOOKUP (hash temp(m), build time: %d, time: %s, readrows: %llu, readkeys: %llu, rows: %llu)\n",
+	       TO_MSEC (stats->build_time), time_str, (unsigned long long) stats->read_rows,
+	       (unsigned long long) stats->read_keys, (unsigned long long) stats->qualified_rows);
+    }
+}
+
+/*
+ * qdump_print_hash_lookup_json () - print the hashes of subqueries, one object each
+ *   subqueries(in): the subqueries, linked by placement.next (stx_register_hash_lookup ())
+ *   hash_lookups(in/out): the array each subquery's object is appended to, made by the first one; NULL is left for none
+ */
+static void
+qdump_print_hash_lookup_json (const xasl_node * subqueries, trace_json_t ** hash_lookups)
+{
+  const xasl_node *subquery;
+  const HASH_LOOKUP_STATS *stats;
+  char time_str[32];		/* "INT_MIN..INT_MAX" needs 25 bytes */
+  trace_json_t *hash_lookup;
+
+  assert (hash_lookups != NULL);
+
+  for (subquery = subqueries; subquery != NULL; subquery = subquery->hash_lookup_info->placement.next)
+    {
+      stats = &subquery->hash_lookup_info->stats;
+      if (stats->hash_method == HASH_METH_NOT_USE)
+	{
+	  continue;
+	}
+
+      hash_lookup = trace_json_object ();
+      trace_json_object_set_new (hash_lookup, "access", trace_json_string ("hash temp(m)"));
+      trace_json_object_set_new (hash_lookup, "build time", trace_json_integer (TO_MSEC (stats->build_time)));
+      if (stats->num_parallel_threads > 0)
+	{
+	  snprintf (time_str, sizeof (time_str), "%d..%d", TO_MSEC (stats->elapsed_time_min),
+		    TO_MSEC (stats->elapsed_time_max));
+	  trace_json_object_set_new (hash_lookup, "time", trace_json_string (time_str));
+	}
+      else
+	{
+	  trace_json_object_set_new (hash_lookup, "time", trace_json_integer (TO_MSEC (stats->elapsed_time)));
+	}
+      trace_json_object_set_new (hash_lookup, "readrows", trace_json_integer (stats->read_rows));
+      trace_json_object_set_new (hash_lookup, "readkeys", trace_json_integer (stats->read_keys));
+      trace_json_object_set_new (hash_lookup, "rows", trace_json_integer (stats->qualified_rows));
+
+      if (*hash_lookups == NULL)
+	{
+	  *hash_lookups = trace_json_array ();
+	}
+      trace_json_array_append_new (*hash_lookups, hash_lookup);
+    }
+}
 
 #endif /* SERVER_MODE */
