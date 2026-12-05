@@ -110,6 +110,7 @@
 #include <set>
 #include <vector>
 #include "dblink_scan.h"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -884,12 +885,10 @@ struct connect_by_path_index
 /* spilling stops at half the limit, so a chunk is at most a quarter of it; the limit is floored at four buffers */
 #define CONNECT_BY_SPILL_CHUNKS_PER_LIMIT 4
 #define CONNECT_BY_NODE_ARRAY_INIT_CAPACITY 32
-#define CONNECT_BY_HASH_MULTIPLIER 31u
 #define CONNECT_BY_PATH_INDEX_NONE (-1)
 #define CONNECT_BY_PATH_INDEX_MIN_BUCKETS (1 << 6)
 #define CONNECT_BY_PATH_INDEX_FIB 2654435769u
 
-static unsigned int qexec_connect_by_hash_column (const DB_VALUE * dbval);
 static void qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash_out);
 static QFILE_TUPLE_RECORD *qexec_connect_by_bind_tuple (QFILE_TUPLE_RECORD * slot, QFILE_TUPLE tpl,
 							const QFILE_TUPLE_VALUE_TYPE_LIST * tpl_layout);
@@ -5405,7 +5404,7 @@ qexec_gby_spill_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QF
    * table's key values are the output values themselves (qexec_build_agg_hkey (): vfetch_to of the outptr list), the
    * same DB_VALUEs the first tuple and the partial entry are written from with the lists' domains, and read back with
    * them; a value of another type than its column's would not round trip through the partial list of develop either */
-  int p = qexec_gby_merge_part_of_hash (value->key_hash, spill->n_parts, 1);
+  int p = qexec_gby_merge_part_of_hash (key->hash, spill->n_parts, 1);
   QFILE_LIST_ID *list;
   int rc = NO_ERROR;
 
@@ -5420,7 +5419,7 @@ qexec_gby_spill_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, QF
       list = qexec_gby_spill_open (thread_p, &spill->partials[p], &spill->part_type, ctx->part_list_id, true,
 				   &spill->n_spilled);
       rc = (list != NULL) ? qdata_save_agg_hentry_to_list (thread_p, key, value, ctx->temp_dbval_array, list,
-							   &value->key_hash) : ER_FAILED;
+							   &key->hash) : ER_FAILED;
     }
   return rc;
 }
@@ -5677,11 +5676,14 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
     {
       return rc;
     }
-  /* the key hashed once: the table takes its bucket (qdata_hash_agg_hkey_bucket ()), the sketch the hash */
+
+  /* the key hashed once: the table takes its bucket from the stored hash (qdata_hash_agg_hkey_bucket ()), the
+   * sketch the hash */
   h = qdata_hash_agg_hkey (key, 0xffffffffu);
+  key->hash = h;
 
   /* probe hash table */
-  value = (AGGREGATE_HASH_VALUE *) mht_get_hash (context->hash_table, (void *) key, h);
+  value = (AGGREGATE_HASH_VALUE *) mht_get (context->hash_table, (void *) key);
   if (value == NULL)
     {
       /* the sketch counts distinct keys and a key it has is a no-op: a group's key went in when the group was made
@@ -5721,7 +5723,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 					       new_value->first_tuple.size, &groupby_list->type_list);
 	}
       *output_tuple = false;
-      new_value->key_hash = h;
       mht_put (context->hash_table, (void *) new_key, (void *) new_value);
       context->tuple_count++;
       context->group_count++;
@@ -5794,7 +5795,6 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
 
       /* add to hash table */
-      new_value->key_hash = h;
       mht_put (context->hash_table, (void *) new_key, (void *) new_value);
 
       /* count new group and tuple; we're not aggregating the tuple just yet but the count is used for statistic
@@ -8990,12 +8990,16 @@ qexec_gby_aggs_follow_row_order (AGGREGATE_TYPE * agg_list)
  * qexec_gby_keys_hash_as_compared () - do the keys the comparison finds equal hash alike?
  *   return: false when two equal keys may hash apart
  *
- * The merge meets two groups only when their hashes are equal (qexec_gby_mtable_find (),
- * qexec_gby_merge_part_of ()), and where the group order does not reach the result it writes them out without the
- * sort that brings equal keys together.  A JSON key hashes its text while its comparison takes a scalar's value
- * (true as 'true', -0.0 as 0.0: mr_cmpval_json ()); a string of a collation with expansions hashes the weights its
- * comparison skips ('cafe' and 'café' of an accent-insensitive one: lang_mht2str_utf8_exp ()); and keys without
- * compiled comparisons compare by their values' own types: those keys keep the sort, as in develop.
+ * Behavior:
+ *   It returns false, so that the keys keep the sort, for:
+ *     - a string key without a loaded collation (lang_get_collation ()): it has no collation hash
+ *     - keys without compiled comparisons (g_hk_compares): they compare by their values' own types
+ *
+ * Reason:
+ *   The merge relies on equal keys hashing alike:
+ *     - it meets two groups only when their hashes are equal (qexec_gby_mtable_find (), qexec_gby_merge_part_of ())
+ *     - where the group order does not reach the result, it writes the groups out without the sort that brings equal
+ *       keys together
  */
 static bool
 qexec_gby_keys_hash_as_compared (const BUILDLIST_PROC_NODE * proc)
@@ -9010,18 +9014,9 @@ qexec_gby_keys_hash_as_compared (const BUILDLIST_PROC_NODE * proc)
     {
       const TP_DOMAIN *domain = proc->g_hk_compares[k];
 
-      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_JSON)
+      if (TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (domain)) && lang_get_collation (TP_DOMAIN_COLLATION (domain)) == NULL)
 	{
 	  return false;
-	}
-      if (TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (domain)))
-	{
-	  const LANG_COLLATION *coll = lang_get_collation (TP_DOMAIN_COLLATION (domain));
-
-	  if (coll == NULL || coll->coll.uca_exp_num > 1)
-	    {
-	      return false;
-	    }
 	}
     }
   return true;
@@ -9130,15 +9125,15 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       return NO_ERROR;
     }
   order_free = !qexec_gby_order_reaches_result (xasl);
-  if (spill != NULL)
+  /* The key sketch holds only the keys of the rows the table took. A spill's table hashed every row (it stops
+   * partitioning when it stops hashing: qexec_hash_gby_abandon ()). Without a spill the unsorted list is sampled
+   * instead when:
+   *   - the table stopped taking rows: the rows after that go to the list without passing the table
+   *   - the table took no row and its empty sketch estimates 0: a row with a set column, or one too big for a list
+   *     page, goes to the list without passing the table (qexec_end_one_iteration ()) */
+  groups = qdata_key_sketch_estimate (ctx->key_sketch);
+  if (spill == NULL && (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL || groups == 0))
     {
-      /* the table hashed every row (it stops partitioning when it stops hashing: qexec_hash_gby_abandon ()) */
-      groups = qdata_key_sketch_estimate (ctx->key_sketch);
-    }
-  else if (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL)
-    {
-      /* a table stopped taking rows (the rows after it go by the table without a call): their keys went by the
-       * sketch, so the unsorted list -- those rows themselves, mostly -- is sampled instead */
       qfile_close_list (thread_p, list_id);
       if (qexec_gby_merge_sample_groups (thread_p, gbstate, list_id, &groups) != NO_ERROR)
 	{
@@ -9146,10 +9141,7 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 	  goto end;		/* an error is set there, or end: sets one */
 	}
     }
-  else
-    {
-      groups = qdata_key_sketch_estimate (ctx->key_sketch);
-    }
+
   if (thread_is_on_trace (thread_p))
     {
       xasl->groupby_stats.groupby_hash_groups = (INT64) groups;
@@ -9642,8 +9634,8 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
       else if (gbstate.agg_hash_context->part_list_id->tuple_cnt == 0 && !qexec_gby_order_reaches_result (xasl)
 	       && qexec_gby_keys_hash_as_compared (buildlist))
 	{
-	  /* the groups as the table made them: keys whose hash does not follow their comparison (a collation with
-	   * expansions, JSON) may sit in two groups the sort would make one (qexec_gby_keys_hash_as_compared ()) */
+	  /* the groups as the table made them: keys whose hash may not follow their comparison keep the sort, which
+	   * brings equal keys into one group (qexec_gby_keys_hash_as_compared ()) */
 	  HENTRY_PTR head = gbstate.agg_hash_context->hash_table->act_head;
 	  AGGREGATE_HASH_VALUE *value = NULL;
 
@@ -16260,13 +16252,14 @@ qexec_sq_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl
     {
       /* ... and so is a row whose key an earlier row of the batch has: that one's execution fills the cache */
       SQ_KEY *key = SQ_CACHE_KEY_STRUCT (sq_xasl);
-      unsigned int hash = 0;
+      UINT64 hash = 0;
 
+      /* the key hashed as the subquery cache hashes it (sq_hash_func ()) */
       for (i = 0; i < key->n_elements; i++)
 	{
-	  hash = ROTL32 (hash, 13) ^ mht_get_hash_number (UINT_MAX, key->dbv_array[i]);
+	  hash = mht_combinehash64 (hash, mht_valhash64 (key->dbv_array[i]));
 	}
-      cached = qexec_nl_batch_seen (b, hash);
+      cached = qexec_nl_batch_seen (b, mht_foldhash64_to_32 (hash));
     }
   if (cached)
     {
@@ -27831,20 +27824,36 @@ qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_
 static unsigned int
 qexec_bind_checksum (int count, const DB_VALUE * values)
 {
-  unsigned int sum = (unsigned int) count;
+  UINT64 sum = (UINT64) count;
   for (int i = 0; i < count; i++)
     {
       const DB_VALUE *value = &values[i];
       const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
       sum = sum * 31 + (unsigned int) type;
-      /* the types mht_get_hash_number hashes; it aborts on another (an SA client binds an object as its MOP), which
-       * counts by its type */
+      /* hashed: the types mht_valhash64 () hashes by value, and a LOB, which it hashes by the address of its DB_ELO;
+       * any other type (an SA client binds an object as its MOP) counts by its type alone */
       const bool hashed = (TP_IS_NUMERIC_TYPE (type) || TP_IS_CHAR_BIT_TYPE (type) || TP_IS_DATE_OR_TIME_TYPE (type)
 			   || TP_IS_SET_TYPE (type) || TP_IS_LOB_TYPE (type) || type == DB_TYPE_OID
 			   || type == DB_TYPE_VOBJ || type == DB_TYPE_ENUMERATION || type == DB_TYPE_JSON);
-      sum = sum * 31 + (DB_IS_NULL (value) || !hashed ? 1 : mht_get_hash_number (UINT_MAX, value));
+      sum = sum * 31 + ((DB_IS_NULL (value) || !hashed) ? 1 : mht_valhash64 (value));
+
+      /* mht_valhash64 () hashes by value, which a coercion in place keeps (a NUMERIC 1.5 to 1.50, a -0.0 to 0.0) */
+      sum = sum * 31 + (unsigned int) DB_VALUE_PRECISION (value);
+      sum = sum * 31 + (unsigned int) DB_VALUE_SCALE (value);
+
+      /* the sign, which the hash of a zero leaves out: a -0.0, and a NUMERIC zero with its sign flag set */
+      if (!DB_IS_NULL (value) && TP_IS_FIXED_POINT_NUMBER_TYPE (type))
+	{
+	  sum = sum * 31 + (unsigned int) DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (value);
+	}
+      else if (!DB_IS_NULL (value) && TP_IS_FLOATING_POINT_NUMBER_TYPE (type))
+	{
+	  const double number = ((type == DB_TYPE_FLOAT) ? db_get_float (value)
+				 : (type == DB_TYPE_DOUBLE) ? db_get_double (value) : db_get_monetary (value)->amount);
+	  sum = sum * 31 + (unsigned int) std::signbit (number);
+	}
     }
-  return sum;
+  return mht_foldhash64_to_32 (sum);
 }
 #endif
 
@@ -30160,57 +30169,22 @@ qexec_compare_valptr_with_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD *
 }
 
 /*
- * qexec_connect_by_hash_column () - hash one cycle-key column for the cycle pre-filter
- *  return: hash value
- *  dbval(in):
- */
-static unsigned int
-qexec_connect_by_hash_column (const DB_VALUE * dbval)
-{
-  if (DB_IS_NULL (dbval))
-    {
-      return 0;
-    }
-
-  switch (DB_VALUE_DOMAIN_TYPE (dbval))
-    {
-    case DB_TYPE_SET:
-    case DB_TYPE_MULTISET:
-    case DB_TYPE_SEQUENCE:
-    case DB_TYPE_VOBJ:
-      /* the collection hash depends on whether the disk image is resident, which differs between a peeked
-       * scan value and a copied tuple value; leave these columns to the exact compare */
-      return 0;
-
-    case DB_TYPE_JSON:
-      /* the JSON compare converts scalars to SQL values ("true" = true, -0.0 = 0.0) but the hash uses the raw text */
-      return 0;
-
-    default:
-      break;
-    }
-
-  /* mht_get_hash_number hashes the raw bits, so a zero and a NaN are folded first, as a hash join folds them:
-   * the cycle compare finds -0.0 equal to +0.0 and a NaN equal to every other NaN */
-  return qdata_hash_scan_value (dbval, UINT_MAX);
-}
-
-/*
  * qexec_connect_by_hash_from_valptr () - hash the user columns of the current
  *    val_list values (same source as dbvalp2 in qexec_compare_valptr_with_tuple)
  *  outptr_list(in):
  *  hash_out(out):
  *
- *  Note: must fold the same columns, in the same order, with the same formula
- *  as qexec_connect_by_hash_from_tuple; non-TYPE_CONSTANT columns are skipped
- *  exactly like qexec_compare_valptr_with_tuple skips them.
+ * Behavior:
+ *   - A row hashes as qexec_connect_by_hash_from_tuple () hashes its stored tuple: the same columns, in the same order,
+ *     combined the same way (mht_combinehash64 () of mht_valhash64 (), folded by mht_foldhash64_to_32 ()).
+ *   - The non-TYPE_CONSTANT columns are skipped, as qexec_compare_valptr_with_tuple () skips them.
  */
 static void
 qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash_out)
 {
   REGU_VARIABLE_LIST regulist;
   DB_VALUE *dbvalp;
-  unsigned int h = 0, col_hash;
+  UINT64 h = 0;
   int i = 0;
 
   regulist = outptr_list->valptrp;
@@ -30220,15 +30194,14 @@ qexec_connect_by_hash_from_valptr (OUTPTR_LIST * outptr_list, unsigned int *hash
       if (regulist->value.type == TYPE_CONSTANT)
 	{
 	  dbvalp = regulist->value.value.dbvalptr;
-	  col_hash = qexec_connect_by_hash_column (dbvalp);
-	  h = h * CONNECT_BY_HASH_MULTIPLIER + col_hash;
+	  h = mht_combinehash64 (h, mht_valhash64 (dbvalp));
 	}
 
       regulist = regulist->next;
       i++;
     }
 
-  *hash_out = h;
+  *hash_out = mht_foldhash64_to_32 (h);
 }
 
 /*
@@ -30252,8 +30225,9 @@ qexec_connect_by_bind_tuple (QFILE_TUPLE_RECORD * slot, QFILE_TUPLE tpl, const Q
  *  type_list(in):
  *  hash_out(out):
  *
- *  Note: deserialization mirrors qexec_compare_valptr_with_tuple so both hash
- *  paths produce the same value for equal tuples.
+ * Reason:
+ *   The columns are read as qexec_compare_valptr_with_tuple () reads them, so equal rows hash alike here and in
+ *   qexec_connect_by_hash_from_valptr ().
  */
 static int
 qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD * tplrec,
@@ -30264,7 +30238,7 @@ qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD 
   TP_DOMAIN *domp;
   int i = 0;
   bool copy, is_null;
-  unsigned int h = 0, col_hash;
+  UINT64 h = 0, col_hash;
 
   regulist = outptr_list->valptrp;
 
@@ -30286,21 +30260,21 @@ qexec_connect_by_hash_from_tuple (OUTPTR_LIST * outptr_list, QFILE_TUPLE_RECORD 
 	    }
 	  else
 	    {
-	      col_hash = qexec_connect_by_hash_column (&dbval);
+	      col_hash = mht_valhash64 (&dbval);
 
 	      if (copy || DB_NEED_CLEAR (&dbval))
 		{
 		  pr_clear_value (&dbval);
 		}
 	    }
-	  h = h * CONNECT_BY_HASH_MULTIPLIER + col_hash;
+	  h = mht_combinehash64 (h, col_hash);
 	}
 
       regulist = regulist->next;
       i++;
     }
 
-  *hash_out = h;
+  *hash_out = mht_foldhash64_to_32 (h);
 
   return NO_ERROR;
 }
