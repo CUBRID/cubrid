@@ -6675,7 +6675,7 @@ null_list:
 	}
       else
 	{
-	  page_ptr = qmgr_get_old_page (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
+	  page_ptr = qmgr_get_old_page_read_only (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
 
 	  if (page_ptr != NULL)
 	    {
@@ -7196,7 +7196,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
       else
 	{
-	  page_ptr = qmgr_get_old_page (thread_p, &q_result->first_vpid, q_result->tfile_vfid);
+	  page_ptr = qmgr_get_old_page_read_only (thread_p, &q_result->first_vpid, q_result->tfile_vfid);
 	}
 
       if (page_ptr)

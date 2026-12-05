@@ -91,6 +91,8 @@ namespace cubthread
 
       // true if a core has queued work that cannot get a worker: none is idle and none can start
       bool has_queued_tasks_at_worker_limit (void) const;
+      // true if the core that core_hash maps to still has work that could not be dispatched
+      bool has_queued_task_on_core (std::size_t core_hash) const;
 
       void check_progress (void);
 
@@ -332,6 +334,7 @@ namespace cubthread
 
       // execute task
       void execute_task (task_type *task_p, task_submission_options options) override;
+      bool has_queued_task (void) const;
       bool has_queued_task_at_worker_limit (void) const;
       bool has_queued_task (std::unique_lock<std::mutex> &ulock);
 
@@ -668,6 +671,19 @@ namespace cubthread
 	  }
       }
     return false;
+  }
+
+  template <stats_t Stats>
+  bool
+  worker_pool_elastic<Stats>::has_queued_task_on_core (std::size_t core_hash) const
+  {
+    if (!this->is_running () || this->m_cores.empty ())
+      {
+	return false;
+      }
+    std::size_t index = this->get_core_index (core_hash);
+
+    return static_cast<const core_elastic *> (this->m_cores[index].get ())->has_queued_task ();
   }
 
   template <stats_t Stats>
@@ -1181,6 +1197,14 @@ namespace cubthread
     // wait for snapshot readers and erase itself, so the retirement count must also participate in shutdown.
     std::lock_guard<std::mutex> guard (this->m_core_mutex);
     return has_running_workers || m_retiring_worker_count > 0;
+  }
+
+  template <stats_t Stats>
+  bool
+  worker_pool_elastic<Stats>::core_elastic::has_queued_task (void) const
+  {
+    std::lock_guard<std::mutex> guard (this->m_core_mutex);
+    return has_queued_task_unlocked ();
   }
 
   template <stats_t Stats>
