@@ -32,6 +32,7 @@
 #include "schema_system_metadata_builder.hpp"
 #include "schema_system_metadata_definition.hpp"
 #include "authenticate.h"
+#include "system_parameter.h"
 
 #define CT_DUAL_DUMMY   "dummy"
 
@@ -606,7 +607,6 @@ namespace cubschema
       {"class_meth_count", "integer"},
       {"collation_id", "integer"},
       {"tde_algorithm", "integer"},
-      {"statistics_strategy", "integer"},
       {"flags", "integer"},
       {"sub_classes", format_sequence (CT_CLASS_NAME)},
       {"super_classes", format_sequence (CT_CLASS_NAME)},
@@ -621,8 +621,7 @@ namespace cubschema
       {"comment", format_varchar (2048)},
       {"partition", format_sequence (CT_PARTITION_NAME)},
       {"created_time", "datetime"},
-      {"updated_time", "datetime"},
-      {"checked_time", "datetime"}
+      {"updated_time", "datetime"}
     },
 // constraints
     {
@@ -1522,15 +1521,21 @@ namespace cubschema
   system_metadata_definition
   system_catalog_initializer::get_view_class ()
   {
-    return system_metadata_definition (
-		   // name
-		   CTV_CLASS_NAME,
-		   // columns
+    system_metadata_definition::attr_vec_type attributes =
     {
       {"class_name", format_varchar (255)},
       {"owner_name", format_varchar (DB_MAX_USER_LENGTH)},
       {"class_type", format_varchar (6)},
       {"is_system_class", format_varchar (3)},
+    };
+
+    if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+      {
+	attributes.emplace_back ("is_replication_class", format_varchar (3));
+      }
+
+    attributes.insert (attributes.end (),
+    {
       {"tde_algorithm", format_varchar (32)},
       {"statistics_strategy", format_varchar (8)},
       {"partitioned", format_varchar (3)},
@@ -1542,10 +1547,10 @@ namespace cubschema
       {"checked_time", "datetime"},
       // query specs
       {attribute_kind::QUERY_SPEC, sm_define_view_class_spec ()}
-    },
-// authorization
-    make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT)
-	   );
+    });
+
+    return system_metadata_definition (CTV_CLASS_NAME, attributes,
+				       make_authorization (Au_dba_user, {Au_public_user}, AU_SELECT));
   }
 
   system_metadata_definition

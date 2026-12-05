@@ -696,6 +696,9 @@ pt_bind_parameter (PARSER_CONTEXT * parser, PT_NODE * parameter)
   db_val = pt_find_value_of_label (name);
   if (db_val)			/* parameter found, resolve to its matching DB_VALUE */
     {
+      /* the compilation takes in the label's value as a constant, as for a :name parameter */
+      parser->flag.has_interpreter_parameter = 1;
+
       /* create a PT_VALUE image of the matching DB_VALUE */
 
       /* If type is object type, the referenced object may not exist. We need to first check its existence, then we

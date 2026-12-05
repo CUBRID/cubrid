@@ -1564,12 +1564,22 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
 
-1428 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
-1429 LOB locator is not authorized for the current user or session.
-1430 The LOB sidecar file is missing, or a reference in the load file is not in it.
-1431 The LOB value this locator refers to no longer exists; fetch the row again.
+1428 HA constraint violation: A replication key candidate (PRIMARY KEY or NOT NULL UNIQUE) is required in HA mode. Otherwise, set the replication option to OFF.
 
-1432 Last Error
+1429 HA constraint violation: Changing replication option is not allowed in HA mode.
+
+1430 HA constraint violation: A replication-enabled table cannot define a foreign key referencing a table with replication option OFF in HA mode.
+
+1431 HA constraint violation: %1$d constraint(s) failed, so HA mode cannot be started. Refer to '%2$s' for more details.
+
+1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
+
+1433 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
+1434 LOB locator is not authorized for the current user or session.
+1435 The LOB sidecar file is missing, or a reference in the load file is not in it.
+1436 The LOB value this locator refers to no longer exists; fetch the row again.
+
+1437 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

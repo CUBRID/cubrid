@@ -5983,8 +5983,6 @@ qdata_convert_table_to_set (THREAD_ENTRY * thread_p, DB_TYPE stype, REGU_VARIABL
     {
       return ER_FAILED;
     }
-  /* the list is complete, and the workers of a parallel scan read the leader's at the same time */
-  scan_id.is_read_only = true;
 
   seq_pos = 0;
   while (true)
@@ -8046,6 +8044,60 @@ exit:
     {
       heap_attrinfo_end (thread_p, &attr_info);
     }
+  return error;
+}
+
+/*
+ * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)    : thread context
+ *   class_value(in) : the class object
+ *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
+ *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
+ *                     class was never analyzed. A class analyzed before the strategy was recorded has the time only.
+ *   op(in)          : which of the two to return
+ */
+int
+qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
+{
+  OID class_oid;
+  CLS_INFO *cls_info_p = NULL;
+  DB_VALUE timestamp_val;
+  int error;
+
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (class_value) || DB_VALUE_DOMAIN_TYPE (class_value) != DB_TYPE_OID)
+    {
+      return NO_ERROR;
+    }
+  class_oid = *db_get_oid (class_value);
+  if (OID_ISNULL (&class_oid) || OID_ISTEMP (&class_oid))
+    {
+      return NO_ERROR;
+    }
+
+  error = catalog_get_class_info_nowait (thread_p, &class_oid, &cls_info_p);
+  if (cls_info_p == NULL)
+    {
+      return error;
+    }
+
+  if (cls_info_p->ci_time_stamp != 0)
+    {
+      if (op == T_CLASS_LAST_ANALYZED_BY_OID)
+	{
+	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
+	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
+	}
+      else if (cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
+	{
+	  assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
+	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
+	}
+    }
+
+  catalog_free_class_info_and_init (cls_info_p);
   return error;
 }
 
