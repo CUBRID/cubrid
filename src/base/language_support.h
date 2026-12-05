@@ -282,6 +282,16 @@ struct lang_locale_compat
 #define LANG_SYS_CODESET  lang_charset()
 #endif /* NDEBUG */
 
+/* how lang_sort_key_put () encodes the strings of a collation (see language_support.c) */
+typedef enum
+{
+  LANG_SORT_KEY_NONE = 0,	/* no sort key: compare with fastcmp */
+  LANG_SORT_KEY_BYTE_UNIT,	/* lang_fastcmp_byte, every weight at most 0xFF: one byte per character */
+  LANG_SORT_KEY_BYTE_VARINT,	/* lang_fastcmp_byte, larger weights */
+  LANG_SORT_KEY_UTF8,		/* lang_strcmp_utf8: code point weights */
+  LANG_SORT_KEY_BINARY		/* lang_fastcmp_binary */
+} LANG_SORT_KEY_KIND;
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -363,6 +373,9 @@ extern "C"
 				     const char *server_text);
   extern int lang_check_locale_compat (const LANG_LOCALE_COMPAT * loc_array, const int loc_cnt, const char *client_text,
 				       const char *server_text);
+  extern LANG_SORT_KEY_KIND lang_sort_key_kind (const LANG_COLLATION * lang_coll, bool ignore_trailing_space);
+  extern int lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+				const unsigned char *str, int size, unsigned char *dest, int cap, int limit);
 #ifdef __cplusplus
 }
 #endif
