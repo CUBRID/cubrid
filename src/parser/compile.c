@@ -1378,12 +1378,13 @@ change_trigger_action_query (PARSER_CONTEXT * parser, PT_NODE * statement, int w
  *   name2(in): name to resolve
  *   new_trigger_stmt(in):
  *   with_evaluate(in):
+ *   at_create(in): true when CREATE TRIGGER compiles it
  *
  */
 
 PT_NODE *
 pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op, const char *name1,
-			 const char *name2, char **new_trigger_stmt, int with_evaluate)
+			 const char *name2, char **new_trigger_stmt, int with_evaluate, bool at_create)
 {
   char *stmt_str = NULL;
   const char *class_name;
@@ -1491,6 +1492,13 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   statement = pt_compile (parser, statement);
 
   parser->flag.is_parsing_trigger = 0;
+
+  /* A remote DML sink in the action is checked when the action runs. CREATE TRIGGER checks it too,
+   * so a shape the sink does not take is refused before the trigger exists. */
+  if (at_create && !with_evaluate && statement != NULL)
+    {
+      pt_check_dblink_dml_sink_of_trigger_action (parser, statement);
+    }
 
   /* Remove those info we append, which users can't understand them */
   if (pt_has_error (parser))
