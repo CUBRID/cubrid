@@ -89,7 +89,7 @@ extern int get_class_mops (char **class_names, int num_class, MOP ** class_list,
 extern int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
 extern int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
 					      bool * const any_class_can_be_referenced, MOP * const all_mops,
-					      const int num_mops, const bool check_instance_attributes);
+					      const int num_mops);
 
 /*
  * compact_usage() - print an usage of the backup-utility
@@ -843,7 +843,7 @@ can_reclaim_class_addresses (MOP class_mop, SM_CLASS * class_, MOP * const refer
 
   error_code =
     class_instances_can_be_referenced (class_mop, parent_mop, &class_can_be_referenced, any_class_can_be_referenced,
-				       referring_mops, num_referring_mops, check_instance_attributes);
+				       referring_mops, num_referring_mops);
   if (error_code != NO_ERROR)
     {
       return error_code;

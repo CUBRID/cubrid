@@ -60,7 +60,7 @@ static int do_reclaim_class_addresses (const OID class_oid, char **clas_name, bo
 				       int *const error_while_processing);
 extern int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
 					      bool * const any_class_can_be_referenced, MOP * const all_mops,
-					      const int num_mops, const bool check_instance_attributes);
+					      const int num_mops);
 extern int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *num_class_list);
 extern int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
 
@@ -1192,7 +1192,7 @@ do_reclaim_class_addresses (const OID class_oid, char **class_name, bool * const
 
 	  skipped_error_code =
 	    class_instances_can_be_referenced (class_mop, parent_mop, &class_can_be_referenced,
-					       any_class_can_be_referenced, lmops->mops, lmops->num, true);
+					       any_class_can_be_referenced, lmops->mops, lmops->num);
 	  if (skipped_error_code != NO_ERROR)
 	    {
 	      goto error_exit;

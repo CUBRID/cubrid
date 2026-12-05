@@ -46,10 +46,9 @@ int get_class_mops (char **class_names, int num_class, MOP ** class_list, int *n
 int get_class_mops_from_file (const char *input_filename, MOP ** class_list, int *num_class_mops);
 int class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
 				       bool * const any_class_can_be_referenced, MOP * const all_mops,
-				       const int num_mops, const bool check_instance_attributes);
+				       const int num_mops);
 static int class_referenced_by_class (MOP referenced_mop, MOP parent_mop, MOP referring_mop,
-				      bool * const class_can_be_referenced, bool * const any_class_can_be_referenced,
-				      const bool check_instance_attributes);
+				      bool * const class_can_be_referenced, bool * const any_class_can_be_referenced);
 static int class_referenced_by_attributes (MOP referenced_class, MOP parent_mop, SM_ATTRIBUTE * const attributes_list,
 					   bool * const class_can_be_referenced,
 					   bool * const any_class_can_be_referenced);
@@ -306,13 +305,10 @@ end:
  *    any_class_can_be_referenced(in/out): set to true if an attribute domain is OBJECT without a class
  *    all_mops(in): the classes whose attributes are checked; system classes are skipped
  *    num_mops(in): the number of classes in all_mops
- *    check_instance_attributes(in): true to check the instance attributes in addition to the class attributes and the
- *                                   shared attributes
  */
 int
 class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_can_be_referenced,
-				   bool * const any_class_can_be_referenced, MOP * const all_mops, const int num_mops,
-				   const bool check_instance_attributes)
+				   bool * const any_class_can_be_referenced, MOP * const all_mops, const int num_mops)
 {
   int error_code = NO_ERROR;
   int i = 0;
@@ -328,8 +324,7 @@ class_instances_can_be_referenced (MOP mop, MOP parent_mop, bool * const class_c
   for (i = 0; i < num_mops; ++i)
     {
       error_code =
-	class_referenced_by_class (mop, parent_mop, all_mops[i], class_can_be_referenced, any_class_can_be_referenced,
-				   check_instance_attributes);
+	class_referenced_by_class (mop, parent_mop, all_mops[i], class_can_be_referenced, any_class_can_be_referenced);
       if (error_code != NO_ERROR)
 	{
 	  goto error_exit;
@@ -348,7 +343,7 @@ error_exit:
 
 static int
 class_referenced_by_class (MOP referenced_mop, MOP parent_mop, MOP referring_mop, bool * const class_can_be_referenced,
-			   bool * const any_class_can_be_referenced, const bool check_instance_attributes)
+			   bool * const any_class_can_be_referenced)
 {
   SM_CLASS *referring_class = NULL;
   int error_code = NO_ERROR;
@@ -372,11 +367,7 @@ class_referenced_by_class (MOP referenced_mop, MOP parent_mop, MOP referring_mop
     }
 
   attributes_list = referring_class->attributes;
-  if (!check_instance_attributes)
-    {
-      /* The caller has already set the references held by the instances to deleted objects to NULL. */
-    }
-  else if (referring_class->class_type == SM_CLASS_CT)
+  if (referring_class->class_type == SM_CLASS_CT)
     {
       error_code =
 	class_referenced_by_attributes (referenced_mop, parent_mop, attributes_list, class_can_be_referenced,
