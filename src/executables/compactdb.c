@@ -249,12 +249,12 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
+  thread_p = thread_get_thread_entry_info ();
+
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 2)
     {
       goto phase3;
     }
-
-  thread_p = thread_get_thread_entry_info ();
 
   /*
    * A deleted object address can be reclaimed only if every reference to the object has been set to NULL. Pass 1
