@@ -550,6 +550,7 @@ extern void qo_collect_inner_scan_terms (QO_PLAN * plan, BITSET * terms);
 extern bool qo_nl_inner_partitions_walk_per_row (QO_NODE * node);
 extern bool qo_nl_inner_scans_per_class (QO_PLAN * inner);
 extern bool qo_nl_inner_prunes_per_row (QO_NODE * node, BITSET * outer_nodes, BITSET * terms);
+extern bool qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp);
 
 /* selectivity of one between-range operator straight from the column histogram, with no
  * QO_ENV around it. Shared with the bind-value plan watch (histogram_cl.cpp), which prices the
