@@ -10716,6 +10716,7 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   int error_code = NO_ERROR;
 #if defined (SERVER_MODE)
   bool is_dropped = false;
+  MVCCID oldest_visible_mvccid;
 #endif
 
   assert (log_check_system_op_is_started (thread_p));
@@ -10734,9 +10735,13 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
   context->hfid_out->vfid.fileid = item->fileid;
 
 #if defined (SERVER_MODE)
-  /* we need it to check vacuum won't consider this dropped. */
-  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid,
-				       logtb_get_current_mvccid (thread_p));
+  /* vacuum skips every record of this VFID whose MVCCID precedes the one of its dropped-file entry. any active
+   * transaction, not only this one, may write the reused file, so check with the global oldest visible MVCCID, which
+   * never follows an active MVCCID: reuse the file only when no active transaction got its MVCCID before the drop.
+   * the oldest visible MVCCID also stays behind a snapshot older than the drop, so an old reader defers the reuse
+   * too; a new heap gets a new file meanwhile. */
+  oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
+  error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid, oldest_visible_mvccid);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -10745,9 +10750,9 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
     }
   if (is_dropped)
     {
-      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with mvccid %llu because vacuum thinks it "
-		"is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
-		(unsigned long long) logtb_get_current_mvccid (thread_p));
+      file_log ("file_tracker_item_reuse_heap", "can't reuse heap file %d|%d with oldest visible mvccid %llu because "
+		"vacuum thinks it is dropped.\n", VFID_AS_ARGS (&context->hfid_out->vfid),
+		(unsigned long long) oldest_visible_mvccid);
       VFID_SET_NULL (&context->hfid_out->vfid);
       return NO_ERROR;
     }

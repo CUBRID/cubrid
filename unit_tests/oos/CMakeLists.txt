@@ -422,8 +422,13 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
+# A transaction older than a heap DROP must not write a heap that reuses the dropped file, or vacuum skips its
+# records as the dropped file's (CBRD-27982).
+add_test(NAME test_oos_real_vacuum_reused_heap COMMAND test_oos_real_vacuum_server
+  --gtest_filter=OosRealVacuum.PreDropTransactionUpdateInNewHeapIsReclaimed)
+
 set_tests_properties(
-  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots
+  test_oos_real_vacuum_rows test_oos_real_vacuum_snapshots test_oos_real_vacuum_reused_heap
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
