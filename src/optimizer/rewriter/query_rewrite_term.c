@@ -1860,59 +1860,202 @@ qo_is_reduceable_const (PT_NODE * expr)
 }
 
 /*
+ * qo_compare_const_type () - the type of a constant compared with an expression
+ *   return: the type a host variable's position is compiled for, else the node's type
+ *   parser(in):
+ *   val(in): constant side of the comparison
+ */
+static PT_TYPE_ENUM
+qo_compare_const_type (PARSER_CONTEXT * parser, PT_NODE * val)
+{
+  if (val->node_type == PT_HOST_VAR && val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
+    {
+      TP_DOMAIN *domain = pt_host_var_position_domain (parser, val->info.host_var.index);
+      if (domain != NULL)
+	{
+	  return pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+	}
+    }
+
+  return val->type_enum;
+}
+
+/*
  * qo_is_exact_compare_const () - does 'expr = val' fix expr to a single value?
  *   return: false if the comparison may be done in an approximate numeric type
  *   parser(in):
  *   expr(in): expression compared with the constant
  *   val(in): constant side of the comparison
  *
- * Note: BIGINT/NUMERIC compared with a non exact numeric value is done in DOUBLE, so distinct values can match.
+ * Note: an integer or NUMERIC expression is compared in the type of an approximate numeric constant, so it is exact
+ *   only if that type keeps all the digits the expression can have (FLOAT FLT_DIG, DOUBLE and strings DBL_DIG).
  *   A host variable is judged by the type its position is compiled for (a plan is not reused for another bind
  *   type); an untyped one is not exact.
- *   NUMERIC of precision DBL_DIG or less is exact anyway: DOUBLE keeps its distinct values distinct.
  */
 bool
 qo_is_exact_compare_const (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * val)
 {
-  if (expr->type_enum != PT_TYPE_BIGINT && expr->type_enum != PT_TYPE_NUMERIC)
+  PT_TYPE_ENUM val_type;
+  int digits;
+
+  switch (expr->type_enum)
+    {
+    case PT_TYPE_INTEGER:
+      digits = DB_INTEGER_PRECISION;
+      break;
+    case PT_TYPE_BIGINT:
+      digits = DB_BIGINT_PRECISION;
+      break;
+    case PT_TYPE_NUMERIC:
+      digits = (expr->data_type != NULL) ? expr->data_type->info.data_type.precision : DB_MAX_NUMERIC_PRECISION;
+      break;
+    default:
+      return true;
+    }
+
+  if (digits <= FLT_DIG)
     {
       return true;
     }
 
-  if (expr->type_enum == PT_TYPE_NUMERIC && expr->data_type != NULL
-      && expr->data_type->info.data_type.precision <= DBL_DIG)
-    {
-      return true;
-    }
+  val_type = qo_compare_const_type (parser, val);
 
-  if (val->node_type == PT_HOST_VAR && val->info.host_var.var_type == PT_HOST_IN && val->info.host_var.index >= 0)
-    {
-      TP_DOMAIN *domain = pt_host_var_position_domain (parser, val->info.host_var.index);
-      if (domain != NULL)
-	{
-	  switch (TP_DOMAIN_TYPE (domain))
-	    {
-	    case DB_TYPE_SHORT:
-	    case DB_TYPE_INTEGER:
-	    case DB_TYPE_BIGINT:
-	    case DB_TYPE_NUMERIC:
-	      return true;
-	    default:
-	      return false;
-	    }
-	}
-    }
-
-  switch (val->type_enum)
+  switch (val_type)
     {
     case PT_TYPE_SMALLINT:
     case PT_TYPE_INTEGER:
     case PT_TYPE_BIGINT:
     case PT_TYPE_NUMERIC:
       return true;
+    case PT_TYPE_FLOAT:
+      return false;
+    case PT_TYPE_DOUBLE:
+    case PT_TYPE_MONETARY:
+    case PT_TYPE_CHAR:
+    case PT_TYPE_VARCHAR:
+      return digits <= DBL_DIG;
     default:
+      return val->node_type != PT_HOST_VAR && digits <= DBL_DIG;
+    }
+}
+
+/*
+ * qo_is_compare_const_of_type () - does 'attr = val' read val in the numeric type of attr?
+ *   return: true also if attr is not numeric
+ *   parser(in):
+ *   attr(in): attribute val stands for in the other terms
+ *   val(in): constant side of the comparison
+ *
+ * Note: a constant of another type would change the type the other terms compare in. Exact integers compare the
+ *   same in any of their types.
+ */
+static bool
+qo_is_compare_const_of_type (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  PT_TYPE_ENUM val_type;
+
+  if (!PT_IS_NUMERIC_TYPE (attr->type_enum) || attr->type_enum == PT_TYPE_LOGICAL)
+    {
+      return true;
+    }
+
+  if (val->node_type == PT_HOST_VAR && val->info.host_var.rule_cast && val->expected_domain != NULL)
+    {
+      val_type = pt_db_to_type_enum (TP_DOMAIN_TYPE (val->expected_domain));
+    }
+  else
+    {
+      val_type = qo_compare_const_type (parser, val);
+    }
+
+  if (val_type == attr->type_enum || val_type == PT_TYPE_NULL)
+    {
+      return true;
+    }
+
+  return PT_IS_DISCRETE_NUMBER_TYPE (attr->type_enum) && PT_IS_DISCRETE_NUMBER_TYPE (val_type);
+}
+
+/*
+ * qo_can_cast_compare_const () - can a literal compared with attr be cast to the type of attr?
+ *   return: false if val is not a literal or its value does not convert
+ *   parser(in):
+ *   attr(in): numeric attribute
+ *   val(in): constant side of the comparison
+ */
+static bool
+qo_can_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  DB_VALUE *dbval, coerced;
+  TP_DOMAIN_STATUS status;
+
+  if (val->node_type != PT_VALUE || (dbval = pt_value_to_db (parser, val)) == NULL || DB_IS_NULL (dbval))
+    {
       return false;
     }
+
+  db_make_null (&coerced);
+  status = tp_value_coerce (dbval, &coerced, tp_domain_resolve_default (pt_type_enum_to_db (attr->type_enum)));
+  pr_clear_value (&coerced);
+
+  return status == DOMAIN_COMPATIBLE;
+}
+
+/*
+ * qo_can_substitute_compare_const () - can val stand for attr in the other terms, as it is or cast to attr's type?
+ *   return: bool
+ *   parser(in):
+ *   attr(in): attribute compared with the constant
+ *   val(in): constant side of the comparison
+ */
+static bool
+qo_can_substitute_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  if (qo_is_compare_const_of_type (parser, attr, val))
+    {
+      return true;
+    }
+
+  if (PT_IS_PARAMETERIZED_TYPE (attr->type_enum))
+    {
+      /* the substitution casts a literal to the domain of attr */
+      return PT_IS_CONST_NOT_HOSTVAR (val);
+    }
+
+  return qo_can_cast_compare_const (parser, attr, val);
+}
+
+/*
+ * qo_cast_compare_const () - a literal compared with attr, cast to the type of attr
+ *   return: NULL if out of memory
+ *   parser(in):
+ *   attr(in): numeric attribute
+ *   val(in): literal side of the comparison
+ */
+static PT_NODE *
+qo_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
+{
+  TP_DOMAIN *domain = tp_domain_resolve_default (pt_type_enum_to_db (attr->type_enum));
+  PT_NODE *copy, *cast;
+
+  copy = parser_copy_tree (parser, val);
+  if (copy == NULL)
+    {
+      return NULL;
+    }
+
+  cast = pt_wrap_with_cast_op (parser, copy, attr->type_enum, domain->precision, domain->scale, NULL);
+  if (cast == NULL)
+    {
+      return NULL;
+    }
+
+  /* folded, the value would print in fewer digits than it has, and a statement that differs only in the literal
+   * would share the cached plan */
+  PT_EXPR_INFO_CLEAR_FLAG (cast, PT_EXPR_INFO_CAST_SHOULD_FOLD);
+  cast->flag.auto_param_cast_arg = 1;
+
+  return cast;
 }
 
 /*
@@ -2222,6 +2365,7 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
   DB_VALUE *dbv1, *dbv2;
   TP_DOMAIN *pad_domain;
   PT_NODE *cast_attr;
+  PT_NODE *cast_arg2;
   int pad_user;
 
   /* init */
@@ -2324,7 +2468,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		}
 	      if (qo_is_reduceable_const (arg2))
 		{
-		  if (qo_is_exact_compare_const (parser, arg1, arg2))
+		  if (qo_is_exact_compare_const (parser, arg1, arg2)
+		      && qo_can_substitute_compare_const (parser, arg1, arg2))
 		    {
 		      found_equality_term = true;
 		      break;	/* immediately break */
@@ -2409,7 +2554,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 		   * turns it into attr = const, so one that still gets here was left as it is */
 		  if (attr && col && !PT_IS_VALUE_QUERY (col) && qo_is_reduceable_const (col)
 		      && !PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_DO_NOT_AUTOPARAM)
-		      && !pt_reduce_eq_keeps_cast (parser, arg2->type_enum, arg2, cast_attr))
+		      && !pt_reduce_eq_keeps_cast (parser, arg2->type_enum, arg2, cast_attr)
+		      && qo_can_substitute_compare_const (parser, arg2, col))
 		    {
 		      /* add additional equailty-term; is reduced */
 		      PT_NODE *expr_copy = parser_copy_tree (parser, expr);
@@ -2450,6 +2596,25 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	}
 
       /* at here, arg1 is reduced attr */
+
+      cast_arg2 = NULL;
+      if (!PT_IS_PARAMETERIZED_TYPE (arg1->type_enum) && !qo_is_compare_const_of_type (parser, arg1, arg2))
+	{
+	  cast_arg2 = qo_cast_compare_const (parser, arg1, arg2);
+	  if (cast_arg2 == NULL)
+	    {
+	      /* leave the term as it is; a derived table's term as the copy added above */
+	      if (col != NULL)
+		{
+		  *wherep = expr->next;
+		}
+	      else
+		{
+		  wherep = &(*wherep)->next;
+		}
+	      continue;
+	    }
+	}
 
       *wherep = expr->next;
       if (col)
@@ -2704,6 +2869,11 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg2 = temp;
 
 	  copy_arg2 = true;	/* mark as copy */
+	}
+      else if (cast_arg2 != NULL)
+	{
+	  arg2 = cast_arg2;
+	  copy_arg2 = true;
 	}
 
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
