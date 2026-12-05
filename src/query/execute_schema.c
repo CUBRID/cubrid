@@ -63,6 +63,8 @@
 #include "jsp_cl.h"
 #include "msgcat_glossary.hpp"
 #include "histogram_cl.hpp"
+#include "object_printer.hpp"
+#include "string_buffer.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -429,6 +431,11 @@ static PT_NODE *create_select_to_insert_into (PARSER_CONTEXT * parser, const cha
 static int execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_name, PT_NODE * create_select,
 					PT_CREATE_SELECT_ACTION create_select_action, DB_QUERY_TYPE * query_columns,
 					PT_NODE * flagged_statement);
+#if defined (CS_MODE)
+static void do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj);
+static void do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index,
+						 DB_OBJECT * class_obj);
+#endif /* CS_MODE */
 
 static int do_set_auto_increment (PARSER_CONTEXT * parser, DB_CTMPL * ctemplate, const char *attr_name,
 				  PT_NODE * attribute, SM_ATTRIBUTE ** attr);
@@ -10506,6 +10513,131 @@ check_ha_repl_constraints_in_hierarchy (DB_OBJECT * class_obj)
   return check_ha_repl_constraints_in_subclass_list (superclass_name, class_->users, NULL);
 }
 
+#if defined (CS_MODE)
+/*
+ * do_supplemental_create_select_table () - Logs the CDC DDL of CREATE TABLE ... AS SELECT before its rows are inserted
+ *   return: none
+ *   node(in/out): CREATE statement; info.create_entity.cdc_ddl_logged is set when the DDL is logged
+ *   class_obj(in): the new class
+ *
+ * Note: do_supplemental_statement () logs the DDL at the end of the statement, which puts it after the INSERT items
+ *       of the rows. This logs it here instead, as CREATE TABLE text made from the class: the user's text has
+ *       AS SELECT, and a consumer that runs it would insert the rows that it also gets as INSERT items.
+ *       The indexes of the statement do not exist yet and are logged one by one after they are created,
+ *       by do_supplemental_create_select_index ().
+ *       If the text cannot be made or logged, or an index of the statement has no name, cdc_ddl_logged stays 0 and
+ *       the end of the statement logs the user's text.
+ */
+static void
+do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
+{
+  const char *const create_table = "CREATE TABLE ";
+  const char *class_name = NULL;
+  const char *described = NULL;
+  char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+  OID null_oid = OID_INITIALIZER;
+
+  assert (node != NULL && node->node_type == PT_CREATE_ENTITY);
+  assert (class_obj != NULL);
+
+  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) != 1 || node->sql_user_text == NULL
+      || node->sql_user_text_len == 0)
+    {
+      /* do_supplemental_statement () does not log it either */
+      return;
+    }
+
+  for (const PT_NODE * create_index = node->info.create_entity.create_index; create_index != NULL;
+       create_index = create_index->next)
+    {
+      if (create_index->info.index.index_name == NULL)
+	{
+	  /* the server names it; the CREATE INDEX text could not carry the name. No statement that succeeds was found
+	   * to give such an index, so leave the DDL to the end of the statement */
+	  return;
+	}
+    }
+
+  class_name = db_get_class_name (class_obj);
+  if (class_name == NULL || sm_qualifier_name (class_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+    {
+      er_clear ();
+      return;
+    }
+
+  string_buffer class_text;
+  object_printer printer (class_text);
+  printer.describe_class (class_obj);
+
+  string_buffer head;
+  head ("%s[%s]", create_table, sm_remove_qualifier_name (class_name));
+
+  described = class_text.get_buffer ();
+  if (class_text.len () == 0 || strncmp (described, head.get_buffer (), head.len ()) != 0)
+    {
+      /* describe_class () failed; leave the DDL to the end of the statement */
+      er_clear ();
+      return;
+    }
+
+  /* describe_class () prints the class name without the owner; the CDC DDL keeps the owner of the user's text */
+  string_buffer ddl_text;
+  ddl_text ("%s[%s].%s", create_table, owner_name, described + strlen (create_table));
+
+  if (log_supplement_statement (CDC_CREATE, CDC_TABLE, ws_oid (class_obj), &null_oid, ddl_text.get_buffer ())
+      == NO_ERROR)
+    {
+      node->info.create_entity.cdc_ddl_logged = 1;
+    }
+}
+
+/*
+ * do_supplemental_create_select_index () - Logs the CDC DDL of an index of CREATE TABLE ... AS SELECT
+ *   return: none
+ *   parser(in): Parser context
+ *   create_index(in): CREATE INDEX node of the statement, already created
+ *   class_obj(in): the new class
+ *
+ * Note: Called after the index is created, which is after the rows are inserted, in the order of the statement.
+ */
+static void
+do_supplemental_create_select_index (PARSER_CONTEXT * parser, PT_NODE * create_index, DB_OBJECT * class_obj)
+{
+  PT_INDEX_INFO *index_info = &create_index->info.index;
+  SM_CLASS_CONSTRAINT *cons = NULL;
+  OID index_oid = OID_INITIALIZER;
+  const char *index_name = NULL;
+  char *text = NULL;
+
+  assert (create_index->node_type == PT_CREATE_INDEX);
+
+  if (index_info->index_name == NULL)
+    {
+      /* do_supplemental_create_select_table () did not log the table */
+      assert (false);
+      return;
+    }
+
+  index_name = index_info->index_name->info.name.original;
+
+  /* the index is resolved by its constraint name, as do_supplemental_statement () does for CREATE INDEX */
+  cons = classobj_find_constraint_by_name (sm_class_constraints (class_obj), index_name);
+  if (cons != NULL)
+    {
+      memcpy (&index_oid, &cons->index_btid, sizeof (OID));
+    }
+
+  text = parser_print_tree (parser, create_index);
+  if (text == NULL)
+    {
+      er_clear ();
+      return;
+    }
+
+  (void) log_supplement_statement (CDC_CREATE, CDC_INDEX, ws_oid (class_obj), &index_oid, text);
+}
+#endif /* CS_MODE */
+
 /*
  * do_create_entity() - Creates a new class/vclass
  *   return: Error code if the class/vclass is not created
@@ -10544,6 +10676,9 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
 
   CHECK_MODIFICATION_ERROR ();
+
+  /* a prepared statement can run again; only this run sets it */
+  node->info.create_entity.cdc_ddl_logged = 0;
 
   tbl_opt_charset = tbl_opt_coll = cs_node = coll_node = NULL;
   tbl_opt_comment = comment_node = NULL;
@@ -11050,6 +11185,11 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (create_select)
     {
+#if defined (CS_MODE)
+      /* the CDC DDL goes before the INSERT items of the rows */
+      do_supplemental_create_select_table (node, class_obj);
+#endif /* CS_MODE */
+
       error =
 	execute_create_select_query (parser, class_name, create_select, node->info.create_entity.create_select_action,
 				     query_columns, node);
@@ -11091,6 +11231,13 @@ do_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  goto error_exit;
 	}
+
+#if defined (CS_MODE)
+      if (node->info.create_entity.cdc_ddl_logged)
+	{
+	  do_supplemental_create_select_index (parser, create_index, class_obj);
+	}
+#endif /* CS_MODE */
     }
 
   return error;
