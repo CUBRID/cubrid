@@ -1967,8 +1967,9 @@ binarygetin (PARSER_CONTEXT * p)
 int
 pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-#define INITIAL_EXTENT 512
-#define DELTA          512
+  /* most parses push one statement, so the stack starts small and doubles as it fills; an outgrown stack stays in
+   * the parser's memory until parser_free_parser */
+#define INITIAL_EXTENT 16
 
   int new_siz, old_siz;
   PT_NODE **new_stk;
@@ -1983,7 +1984,7 @@ pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       /* expand the node_stack */
       old_siz = parser->stack_size;
-      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz + DELTA;
+      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz * 2;
       new_stk = (PT_NODE **) parser_alloc (parser, new_siz * sizeof (PT_NODE *));
       if (!new_stk)
 	{
@@ -4531,6 +4532,10 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "estimated_data_length";
     case PT_ESTIMATED_DATA_FREE:
       return "estimated_data_free";
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      return "class_last_analyzed_by_oid";
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      return "class_stats_strategy_by_oid";
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return "sensitivity_label_grade_level";
     case PT_EVALUATE_VARIABLE:
@@ -6296,6 +6301,16 @@ pt_print_alter_one_clause (PARSER_CONTEXT * parser, PT_NODE * p)
       r1 = pt_print_bytes (parser, p->info.alter.alter_clause.comment.tbl_comment);
       q = pt_append_nulstring (parser, q, " comment = ");
       q = pt_append_varchar (parser, q, r1);
+      break;
+    case PT_CHANGE_REPLICATION:
+      {
+	const PT_NODE *replication_node = p->info.alter.alter_clause.replication.tbl_replication;
+	assert (replication_node != NULL);
+	assert (replication_node->node_type == PT_VALUE);
+	assert (replication_node->type_enum == PT_TYPE_INTEGER);
+	q = pt_append_nulstring (parser, q, " replication = ");
+	q = pt_append_nulstring (parser, q, replication_node->info.value.data_value.i ? "on" : "off");
+      }
       break;
     case PT_CHANGE_COLLATION:
       if (p->info.alter.alter_clause.collation.charset != -1)
@@ -8460,6 +8475,9 @@ pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_TABLE_OPTION_ENCRYPT:
       q = pt_append_nulstring (parser, q, "encrypt = ");
       break;
+    case PT_TABLE_OPTION_REPLICATION:
+      q = pt_append_nulstring (parser, q, "replication = ");
+      break;
     default:
       break;
     }
@@ -8486,6 +8504,12 @@ pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p)
 	    {
 	      r1 = pt_append_bytes (parser, r1, tde_algo_name, strlen (tde_algo_name));
 	    }
+	}
+      else if (p->info.table_option.option == PT_TABLE_OPTION_REPLICATION)
+	{
+	  assert (p->info.table_option.val->node_type == PT_VALUE);
+	  assert (p->info.table_option.val->type_enum == PT_TYPE_INTEGER);
+	  r1 = pt_append_nulstring (parser, r1, p->info.table_option.val->info.value.data_value.i ? "on" : "off");
 	}
       else
 	{
@@ -12851,6 +12875,20 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
       break;
 
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_last_analyzed_by_oid(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_stats_strategy_by_oid(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
     case PT_TO_ENUMERATION_VALUE:
       /* only print argument */
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -15764,6 +15802,10 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	  if (p->info.query.q.select.hint & PT_HINT_NO_UNNEST)
 	    {
 	      q = pt_append_nulstring (parser, q, "NO_UNNEST ");
+	    }
+	  if (p->info.query.q.select.hint & PT_HINT_NO_PUSH_GROUP_BY)
+	    {
+	      q = pt_append_nulstring (parser, q, "NO_PUSH_GROUP_BY ");
 	    }
 
 	  if (p->info.query.q.select.hint & PT_HINT_NO_SUBQUERY_CACHE)
