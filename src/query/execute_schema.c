@@ -2685,7 +2685,7 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 
   if (au_is_dba_group_member (Au_user) || intl_identifier_casecmp (user_name, sc_current_schema_name ()) == 0)
     {
-      /* X_LOCK at the lookup: changing the user later would upgrade the S_LOCK of a lookup, and deadlock */
+      /* X_LOCK right after the lookup: two ALTER USER that keep the lookup's S_LOCK until the change deadlock */
       error = au_find_user_to_update (user_name, &user);
     }
   else

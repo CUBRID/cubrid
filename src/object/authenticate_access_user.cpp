@@ -245,8 +245,8 @@ au_find_user_with_purpose (const char *upper_case_name, bool for_update)
  *   user_name(in): name
  *   user(out): user object
  *
- * Note:  X_Lock is taken on the user found, so the statement does not
- *        upgrade an S_Lock of the lookup when it changes the user
+ * Note:  the user found is X_Locked right after the lookup, not when the
+ *        statement changes it later
  */
 int
 au_find_user_to_update (const char *user_name, MOP *user)
