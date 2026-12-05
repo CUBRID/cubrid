@@ -6793,7 +6793,7 @@ qfile_end_use_of_list_cache_entry_local (THREAD_ENTRY * thread_p, void *data, vo
  */
 QFILE_LIST_CACHE_ENTRY *
 qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl, const DB_VALUE_ARRAY * params,
-			       bool * result_cached)
+			       bool * result_cached, bool * registered)
 {
   QFILE_LIST_CACHE_ENTRY *lent = NULL;
   QFILE_LIST_CACHE_KEY key;
@@ -6814,6 +6814,10 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 
 
   *result_cached = false;
+  if (registered != NULL)
+    {
+      *registered = false;
+    }
 
   if (QFILE_IS_LIST_CACHE_DISABLED)
     {
@@ -6891,6 +6895,10 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
 	    {
 	      num_elements = (int) lent->last_ta_idx;
 	      (void) lsearch (&tran_index, lent->tran_index_array, &num_elements, sizeof (int), qfile_compare_tran_id);
+	      if (registered != NULL && (size_t) num_elements > lent->last_ta_idx)
+		{
+		  *registered = true;
+		}
 	      lent->last_ta_idx = num_elements;
 	    }
 #if !defined (NDEBUG)

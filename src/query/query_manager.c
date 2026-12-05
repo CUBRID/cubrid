@@ -163,6 +163,8 @@ static void qmgr_put_page_header (PAGE_PTR page_p, QFILE_PAGE_HEADER * header_p)
 
 static QMGR_QUERY_ENTRY *qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_free_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p, QMGR_QUERY_ENTRY * q_ptr);
+static void qmgr_end_use_of_sub_list_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p,
+						    QMGR_QUERY_ENTRY * query_p);
 static void qmgr_deallocate_query_entries (QMGR_QUERY_ENTRY * q_ptr);
 static void qmgr_deallocate_oid_blocks (OID_BLOCK_LIST * oid_block);
 static void qmgr_add_query_entry (THREAD_ENTRY * thread_p, QMGR_QUERY_ENTRY * q_ptr, int trans_ind);
@@ -364,6 +366,8 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->xasl_ent = NULL;
   query_p->list_id = NULL;
   query_p->list_ent = NULL;
+  query_p->sub_list_ents = NULL;
+  query_p->sub_list_ent_count = 0;
   query_p->errid = NO_ERROR;
   query_p->er_msg = NULL;
   query_p->query_flag = 0;
@@ -406,12 +410,89 @@ qmgr_free_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p, 
       QFILE_FREE_AND_INIT_LIST_ID (query_p->list_id);
     }
 
+  qmgr_end_use_of_sub_list_cache_entries (thread_p, tran_entry_p, query_p);
+
   query_p->next = NULL;
 
   pthread_mutex_lock (&tran_entry_p->mutex);
   query_p->next = tran_entry_p->free_query_entry_list_p;
   tran_entry_p->free_query_entry_list_p = query_p;
   pthread_mutex_unlock (&tran_entry_p->mutex);
+}
+
+/*
+ * qmgr_add_sub_list_cache_entry () - remember a cached subquery result whose list cache entry this query registered
+ *                                    its transaction on, so that freeing the query entry ends that use
+ *   return: error code
+ *   query_id(in): the query that read the cached result
+ *   lent(in): list cache entry the lookup registered the transaction on
+ */
+int
+qmgr_add_sub_list_cache_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, QFILE_LIST_CACHE_ENTRY * lent)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  QMGR_QUERY_ENTRY *query_p;
+  QFILE_LIST_CACHE_ENTRY **ents;
+  int error_code = NO_ERROR;
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+  if (query_p == NULL)
+    {
+      error_code = ER_FAILED;
+    }
+  else
+    {
+      ents = (QFILE_LIST_CACHE_ENTRY **) realloc (query_p->sub_list_ents,
+						  sizeof (QFILE_LIST_CACHE_ENTRY *) * (query_p->sub_list_ent_count +
+										       1));
+      if (ents == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  sizeof (QFILE_LIST_CACHE_ENTRY *) * (query_p->sub_list_ent_count + 1));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      else
+	{
+	  ents[query_p->sub_list_ent_count++] = lent;
+	  query_p->sub_list_ents = ents;
+	}
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  return error_code;
+}
+
+/*
+ * qmgr_end_use_of_sub_list_cache_entries () - end the uses qmgr_add_sub_list_cache_entry () recorded on the query
+ *   return: void
+ *
+ * Note: the list is detached under the transaction entry mutex and the uses end outside of it, since ending a use
+ *       enters the list cache critical section.
+ */
+static void
+qmgr_end_use_of_sub_list_cache_entries (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry_p,
+					QMGR_QUERY_ENTRY * query_p)
+{
+  QFILE_LIST_CACHE_ENTRY **ents;
+  int count, i;
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  ents = query_p->sub_list_ents;
+  count = query_p->sub_list_ent_count;
+  query_p->sub_list_ents = NULL;
+  query_p->sub_list_ent_count = 0;
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  for (i = 0; i < count; i++)
+    {
+      (void) qfile_end_use_of_list_cache_entry (thread_p, ents[i], false);
+    }
+  if (ents != NULL)
+    {
+      free_and_init (ents);
+    }
 }
 
 /*
@@ -462,6 +543,11 @@ qmgr_deallocate_query_entries (QMGR_QUERY_ENTRY * query_p)
       if (p->list_id)
 	{
 	  QFILE_FREE_AND_INIT_LIST_ID (p->list_id);
+	}
+
+      if (p->sub_list_ents)
+	{
+	  free_and_init (p->sub_list_ents);
 	}
 
       free_and_init (p);
@@ -1499,7 +1585,8 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
       if (do_not_cache == false)
 	{
 	  /* lookup the list cache with the parameter values (DB_VALUE array) */
-	  list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result);
+	  list_cache_entry_p =
+	    qfile_lookup_list_cache_entry (thread_p, xasl_cache_entry_p, &params, &cached_result, NULL);
 
 	  /* If we've got the cached result, return it. */
 	  if (cached_result)
@@ -2009,6 +2096,7 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   XASL_ID_SET_NULL (&query_p->xasl_id);
   query_p->xasl_ent = NULL;
   query_p->list_ent = NULL;
+  assert (query_p->sub_list_ents == NULL && query_p->sub_list_ent_count == 0);
   query_p->query_status = QUERY_IN_PROGRESS;
   query_p->query_flag = *flag_p;
 

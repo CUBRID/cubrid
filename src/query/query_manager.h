@@ -128,6 +128,8 @@ struct qmgr_query_entry
   xasl_cache_ent *xasl_ent;	/* XASL cache entry for this query */
   QFILE_LIST_ID *list_id;	/* result list file identifier */
   QFILE_LIST_CACHE_ENTRY *list_ent;	/* list cache entry for this query */
+  QFILE_LIST_CACHE_ENTRY **sub_list_ents;	/* cached subquery results this query registered its transaction on */
+  int sub_list_ent_count;
   QMGR_QUERY_ENTRY *next;
   QMGR_TEMP_FILE *temp_vfid;	/* head of per query temp file VFID */
   int num_tmp;			/* number of tmpfiles allocated */
@@ -188,4 +190,5 @@ extern int qmgr_dblink_remove_conn_entry (THREAD_ENTRY * thread_p, int conn_hand
 extern void qmgr_dblink_set_sink_aborted (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
+extern int qmgr_add_sub_list_cache_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, QFILE_LIST_CACHE_ENTRY * lent);
 #endif /* _QUERY_MANAGER_H_ */
