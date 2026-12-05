@@ -26,44 +26,46 @@
 
 #include "config.h"
 
-#include <stdlib.h>
-#include <string.h>
-#include <assert.h>
-#include <math.h>
-
 #include "object_primitive.h"
 
+#include <assert.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <utility>
+
 #include "area_alloc.h"
-#include "db_value_printer.hpp"
+#include "compressor.hpp"
 #include "db_json.hpp"
+#include "db_value_printer.hpp"
+#include "dbtype.h"
 #include "elo.h"
 #include "error_manager.h"
 #include "file_io.h"
-#include "compressor.hpp"
-#include "numeric_opfunc.h"
 #include "mem_block.hpp"
+#include "memory_private_allocator.hpp"
+#include "numeric_opfunc.h"
+#include "object_domain_convert.h"
 #include "object_representation.h"
 #include "set_object.h"
 #include "string_buffer.hpp"
 #include "string_opfunc.h"
 #include "system_parameter.h"
 #include "tz_support.h"
+
 #if defined (SERVER_MODE) || defined (SA_MODE)
 /* domain_compare_by_type_pair: the server compares two JSON scalars by the type pair comparison table */
 #include "domain_rules.h"
-#endif
-
-#include <utility>
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 #if !defined (SERVER_MODE)
-#include "work_space.h"
-#include "virtual_object.h"
-#include "transform_cl.h"
 #include "dbi.h"
+#include "transform_cl.h"
+#include "virtual_object.h"
+#include "work_space.h"
 #endif /* !defined (SERVER_MODE) */
 
-#include "dbtype.h"
-#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -878,6 +880,7 @@ static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_json (void *mem1, void *mem2, TP_
 						     int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total_order,
 					       int *start_colp, int collation);
+static DB_VALUE_COMPARE_RESULT mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2);
 /*
  * Value_area
  *    Area used for allocation of value containers that may be given out
@@ -15395,15 +15398,112 @@ mr_cmpval_json (DB_VALUE * value1, DB_VALUE * value2, int do_coercion, int total
 	}
     }
 
-  /* the scalars' types are the documents' data: the server reads the key pair table, which holds the comparison of
-   * every pair of keys a value can have, resolved before any row */
+  /* of the scalar pairs a coercion converts, only an integer (or a string of one) against a DOUBLE or a string that
+   * converts to one compares through a DOUBLE, which rounds an integer above 2^53.
+   *
+   * mr_cmpval_json_number () compares two numbers by value and leaves the rest (DB_UNK) to the comparison below */
+  cmp_result = (do_coercion) ? mr_cmpval_json_number (&scalar_value1, &scalar_value2) : DB_UNK;
+  if (cmp_result == DB_UNK)
+    {
+      /* the scalars' types are the documents' data: the server reads the key pair table, which holds the comparison of
+       * every pair of keys a value can have, resolved before any row */
 #if defined (SERVER_MODE) || defined (SA_MODE)
-  cmp_result = domain_compare_by_type_pair (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
+      cmp_result = domain_compare_by_type_pair (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
 #else
-  cmp_result = tp_value_compare_with_error (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
+      cmp_result = tp_value_compare_with_error (&scalar_value1, &scalar_value2, do_coercion, total_order, NULL);
 #endif
+    }
 
   pr_clear_value (&scalar_value1);
   pr_clear_value (&scalar_value2);
   return cmp_result;
+}
+
+/*
+ * mr_cmpval_json_number - compare two JSON scalars that are numbers by their values
+ *   return: the comparison; DB_UNK to leave any other pair to the scalars' own comparison, which is exact for two
+ *	     DOUBLEs and compares two strings as strings
+ *   value1(in): the first value mr_cmpval_json () compares: a scalar's SQL value, or an array's or object's body text
+ *   value2(in): the second value, of the same kind
+ *
+ * Behavior:
+ *   Two numbers in the form tp_json_scalar_to_number () reads compare by value: two BIGINTs as BIGINTs, and a BIGINT
+ *   against a DOUBLE exactly. Two strings, two DOUBLEs and a pair with a value that is not a number return DB_UNK.
+ *
+ * Reason:
+ *   The comparison through DOUBLE rounds an integer above 2^53 (2^62 + 1 equals 2^62.0), and mht_hash_json () hashes
+ *   an integer by its value, so two values equal through DOUBLE would not hash alike.
+ */
+static DB_VALUE_COMPARE_RESULT
+mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
+{
+  DB_VALUE number1, number2;
+  bool is_bigint1, is_bigint2;
+  DB_BIGINT bigint;
+  double number, integral, fraction;
+  int sign;
+
+  /* two strings compare as strings: '1' and '1.0' differ */
+  if (TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value1)) && TP_IS_CHAR_TYPE (DB_VALUE_TYPE (value2)))
+    {
+      return DB_UNK;
+    }
+
+  if (!tp_json_scalar_to_number (value1, &number1) || !tp_json_scalar_to_number (value2, &number2))
+    {
+      return DB_UNK;
+    }
+
+  is_bigint1 = (DB_VALUE_TYPE (&number1) == DB_TYPE_BIGINT);
+  is_bigint2 = (DB_VALUE_TYPE (&number2) == DB_TYPE_BIGINT);
+  if (is_bigint1 && is_bigint2)
+    {
+      bigint = db_get_bigint (&number1);
+      return (bigint < db_get_bigint (&number2)) ? DB_LT : (bigint > db_get_bigint (&number2)) ? DB_GT : DB_EQ;
+    }
+  if (!is_bigint1 && !is_bigint2)
+    {
+      return DB_UNK;
+    }
+
+  /* a BIGINT against a DOUBLE that equals no BIGINT: it has a fraction, lies past the BIGINT range, or is NaN */
+  bigint = db_get_bigint ((is_bigint1) ? &number1 : &number2);
+  number = db_get_double ((is_bigint1) ? &number2 : &number1);
+
+  /* NaN ('nan' read as a number) has no BIGINT. The comparison through DOUBLE orders it after every number, and
+   * mht_hash_json () hashes it as a DOUBLE */
+  if (isnan (number))
+    {
+      return DB_UNK;
+    }
+
+  /* the integral part of -2^63 <= number < 2^63 converts to a BIGINT exactly; any other number is past every BIGINT */
+  if (number >= 9223372036854775808.0)
+    {
+      sign = -1;
+    }
+  else if (number < -9223372036854775808.0)
+    {
+      sign = 1;
+    }
+  else
+    {
+      fraction = modf (number, &integral);
+      if (bigint != (DB_BIGINT) integral)
+	{
+	  sign = (bigint < (DB_BIGINT) integral) ? -1 : 1;
+	}
+      else
+	{
+	  /* the fraction decides */
+	  sign = (fraction > 0) ? -1 : (fraction < 0) ? 1 : 0;
+	}
+    }
+
+  /* sign is the BIGINT against the DOUBLE: flip it when the BIGINT is value2 */
+  if (!is_bigint1)
+    {
+      sign = -sign;
+    }
+  return (sign < 0) ? DB_LT : (sign > 0) ? DB_GT : DB_EQ;
 }

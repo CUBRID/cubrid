@@ -4898,62 +4898,201 @@ tp_atonumeric (const DB_VALUE * src, DB_VALUE * temp)
 }
 
 /*
- * tp_atof - Coerce a string to a double.
+ * tp_json_scalar_to_number - read a JSON scalar as the number it equals
+ *   return: true when the scalar is a number: an integer, a DOUBLE or a string that converts to one
+ *   scalar(in): a JSON scalar's SQL value (db_convert_json_into_scalar ())
+ *   number(out): the number, when true is returned: a BIGINT when it is an integer in the BIGINT range, else a DOUBLE
+ *
+ * Behavior:
+ *   - A string of a discrete number (' -007 ') reads as the BIGINT (tp_string_is_discrete_number ()). Any other string
+ *     reads as the DOUBLE tp_value_coerce () makes of it, whole and without overflow ('1.5', '1e0' = 1, '0x10' = 16).
+ *   - A DOUBLE that equals an integer in the BIGINT range reads as the BIGINT, so equal numbers have one form.
+ *
+ * Reason:
+ *   mr_cmpval_json_number () compares two numbers in this form, and mht_hash_json () hashes a number in it, so two
+ *   values that compare equal hash alike. Through a DOUBLE, an integer above 2^53 would round (2^62 + 1 = 2^62.0).
+ */
+bool
+tp_json_scalar_to_number (const DB_VALUE * scalar, DB_VALUE * number)
+{
+  DB_BIGINT bigint;
+  double real;
+  DB_DATA_STATUS data_status;
+
+  switch (DB_VALUE_TYPE (scalar))
+    {
+    case DB_TYPE_INTEGER:
+      db_make_bigint (number, db_get_int (scalar));
+      return true;
+
+    case DB_TYPE_BIGINT:
+      db_make_bigint (number, db_get_bigint (scalar));
+      return true;
+
+    case DB_TYPE_DOUBLE:
+      real = db_get_double (scalar);
+      break;
+
+    default:
+      if (!TP_IS_CHAR_TYPE (DB_VALUE_TYPE (scalar)))
+	{
+	  return false;
+	}
+
+      if (tp_string_is_discrete_number (scalar, &bigint))
+	{
+	  db_make_bigint (number, bigint);
+	  return true;
+	}
+
+      /* tp_string_to_real () sets an error only when out of memory,
+       * so a string that does not convert leaves no error */
+      if (tp_string_to_real (scalar, &real, &data_status) != NO_ERROR || data_status != DATA_STATUS_OK)
+	{
+	  return false;
+	}
+      break;
+    }
+
+  /* -2^63 <= real < 2^63 converts to a BIGINT exactly */
+  if (real == trunc (real) && real >= -9223372036854775808.0 && real < 9223372036854775808.0)
+    {
+      db_make_bigint (number, (DB_BIGINT) real);
+    }
+  else
+    {
+      db_make_double (number, real);
+    }
+  return true;
+}
+
+/*
+ * tp_string_is_discrete_number - Check that a string is a discrete number, and read it.
+ *    return: true when the string is a sign (optional) and decimal digits in the BIGINT range
+ *    src(in): string DB_VALUE
+ *    num_value(out): bigint container, set when true is returned
+ *
+ * Behavior:
+ *   Accepts strings that are not null terminated. Don't call this unless src is a string db_value. ASCII spaces
+ *   (char_isspace ()) around the number are trimmed (' -007 ' = -7).
+ *
+ * Reason:
+ *   - A discrete number is a value of a type TP_IS_DISCRETE_NUMBER_TYPE () names (SMALLINT, INTEGER, BIGINT), so the
+ *     string must fall in the BIGINT range, the widest of them. "Integer" would read as the INTEGER type.
+ *   - tp_atobi () reads such a string exactly, and any other string it reads as the nearest integer: it rounds '1.5'
+ *     to 2 and reads '0x10' and '1e3'. So it reads the string only after the check.
+ */
+bool
+tp_string_is_discrete_number (const DB_VALUE * src, DB_BIGINT * num_value)
+{
+  const char *p = db_get_string (src);
+  const char *end;
+  const char *digits;
+  DB_DATA_STATUS data_status;
+
+  if (p == NULL)
+    {
+      return false;
+    }
+  end = p + db_get_string_size (src);
+
+  while (p < end && char_isspace (*p))
+    {
+      p++;
+    }
+
+  if (p < end && (*p == '-' || *p == '+'))
+    {
+      p++;
+    }
+
+  digits = p;
+  while (p < end && char_isdigit (*p))
+    {
+      p++;
+    }
+  if (p == digits)
+    {
+      return false;
+    }
+
+  /* only spaces may follow the digits */
+  while (p < end && char_isspace (*p))
+    {
+      p++;
+    }
+  if (p != end)
+    {
+      return false;
+    }
+
+  /* past the BIGINT range tp_atobi () reports DATA_STATUS_TRUNCATED */
+  return tp_atobi (src, num_value, &data_status) == NO_ERROR && data_status == DATA_STATUS_OK;
+}
+
+/*
+ * tp_string_to_real - Coerce a string to a double or a float.
  *    return: NO_ERROR or error code.
  *    src(in): string DB_VALUE
- *    num_value(out): float container
+ *    num_value(out): double or float container
  *    data_stat(out): if overflow is detected, this is set to
  *		      DATA_STATUS_TRUNCATED. If there exists some characters
  *		      that are not numeric codes or spaces then it is set to
  *		      DATA_STATUS_NOT_CONSUMED.
- * Note:
- *    Accepts strings that are not null terminated. Don't call this unless
- *    src is a string db_value.
+ *
+ * Behavior:
+ *   Accepts strings that are not null terminated. Don't call this unless src is a string db_value.
+ *
+ * Method:
+ *   A FLOAT is read by strtof (): rounding the double that strtod () reads to a float would round twice
+ *   ('1.0000000596046447753906250001' to 1.0, not to 1 + 2^-23).
  */
+/* *INDENT-OFF* */
+template <typename T>
 int
-tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
+tp_string_to_real (const DB_VALUE *src, T *num_value, DB_DATA_STATUS *data_stat)
 {
   char str[NUM_BUF_SIZE];
-  const char *strp = NULL;
+  const char *num_str = NULL;
   bool do_alloc = false;
-  double d;
-  const char *p, *end;
+  T d;
+  const char *start, *end;
   int status = NO_ERROR;
   unsigned int size;
   INTL_CODESET codeset;
 
   *data_stat = DATA_STATUS_OK;
 
-  p = db_get_string (src);
+  start = db_get_string (src);
   size = db_get_string_size (src);
   codeset = db_get_string_codeset (src);
-  end = p + size - 1;
+  end = (size > 0) ? start + size - 1 : start;
 
   if (size == 0)
     {
       /* An empty string is 0. Its bytes need not be followed by a NUL: a key value read from a multi-column index is
        * followed by the next key column, so the string must not be read past its size. */
-      strp = "";
+      num_str = "";
     }
   else if (*end)
     {
-      while (p <= end && char_isspace (*p))
+      while (start <= end && char_isspace (*start))
 	{
-	  p++;
+	  start++;
 	}
 
-      while (p < end && char_isspace (*end))
+      while (start < end && char_isspace (*end))
 	{
 	  end--;
 	}
 
-      char *strp_tmp = NULL;
-      size = CAST_BUFLEN (end - p) + 1;
+      char *trimmed = NULL;
+      size = CAST_BUFLEN (end - start) + 1;
 
       if (size > sizeof (str) - 1)
 	{
-	  strp_tmp = (char *) malloc (size + 1);
-	  if (strp_tmp == NULL)
+	  trimmed = (char *) malloc (size + 1);
+	  if (trimmed == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (size + 1));
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4962,35 +5101,40 @@ tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
 	}
       else
 	{
-	  strp_tmp = str;
+	  trimmed = str;
 	}
 
       if (size)
 	{
-	  memcpy (strp_tmp, p, size);
+	  memcpy (trimmed, start, size);
 	}
-      strp_tmp[size] = '\0';
+      trimmed[size] = '\0';
 
-      strp = strp_tmp;
+      num_str = trimmed;
     }
   else
     {
-      strp = p;
+      num_str = start;
     }
 
   /* don't use atof() which cannot detect the error. */
   errno = 0;
   char *end_ptr = NULL;
-  d = string_to_double (strp, &end_ptr);
-
-  if (errno == ERANGE)
+  if constexpr (std::is_same<T, double>::value)
     {
-      if (d != 0)
-	{
-	  /* overflow */
-	  *data_stat = DATA_STATUS_TRUNCATED;
-	}
-      /* d == 0 is underflow, we don't have an error for this */
+      d = strtod (num_str, &end_ptr);
+    }
+  else
+    {
+      static_assert (std::is_same<T, float>::value, "T is a double or a float");
+      d = strtof (num_str, &end_ptr);
+    }
+
+  /* ERANGE is overflow (an infinity) or underflow (a zero or a subnormal), and only overflow is an error. strtod ()
+   * and strtof () set it by the range of their own type, and std::isinf takes either, so one check covers both */
+  if (errno == ERANGE && std::isinf (d))
+    {
+      *data_stat = DATA_STATUS_TRUNCATED;
     }
 
   /* ignore trailing spaces */
@@ -5003,11 +5147,15 @@ tp_atof (const DB_VALUE * src, double *num_value, DB_DATA_STATUS * data_stat)
 
   if (do_alloc)
     {
-      free_and_init (strp);
+      free_and_init (num_str);
     }
 
   return status;
 }
+
+template int tp_string_to_real<double> (const DB_VALUE *, double *, DB_DATA_STATUS *);
+template int tp_string_to_real<float> (const DB_VALUE *, float *, DB_DATA_STATUS *);
+/* *INDENT-ON* */
 
 /*
  * tp_atobi - Coerce a string to a bigint.
@@ -5601,7 +5749,7 @@ tp_value_string_to_double (const DB_VALUE * value, DB_VALUE * result)
       return ER_FAILED;
     }
 
-  ret = tp_atof (value, &dbl, &data_stat);
+  ret = tp_string_to_real (value, &dbl, &data_stat);
   if (ret != NO_ERROR)
     {
       db_make_double (result, 0);

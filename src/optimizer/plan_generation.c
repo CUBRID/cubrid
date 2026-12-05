@@ -3217,14 +3217,21 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
 	{
 	  PT_NODE *lhs, *rhs, *probe_part, *build_part;
 
-	  if (term_expr == NULL || term_expr->info.expr.op == PT_RANGE)
+	  if (term_expr == NULL)
 	    {
 	      assert_release_error (false);
 	      goto error_exit;
 	    }
 
+	  /* besides '=', the mergeable terms include a RANGE of one equality range (expr_is_mergable ()),
+	   * whose right part is the bound of the range */
 	  lhs = pt_left_part (term_expr);
 	  rhs = pt_right_part (term_expr);
+	  if (term_expr->info.expr.op == PT_RANGE)
+	    {
+	      assert (rhs != NULL && rhs->or_next == NULL && rhs->info.expr.op == PT_BETWEEN_EQ_NA);
+	      rhs = rhs->info.expr.arg1;
+	    }
 	  BITSET_CLEAR (temp_segs);
 	  qo_expr_segs (env, lhs, &temp_segs);
 
