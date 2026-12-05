@@ -137,6 +137,8 @@ static constexpr int OOS_ALIGNMENT = MAX_ALIGNMENT;
 #define OOS_DROP_FREE_SPACE ((int)(DB_PAGESIZE * 0.3))
 #define OOS_BESTSPACE_SYNC_THRESHOLD (0.1f)
 #define BEST_PAGE_SEARCH_MAX_COUNT 100
+/* Busy hash candidates one lookup remembers and passes over; a lookup that meets more stops using the hash. */
+#define OOS_BESTSPACE_MAX_BUSY_SKIPS 16
 
 // ****************************************************************************
 // OOS Bestspace — cache data structures
@@ -183,7 +185,8 @@ static thread_local std::vector<VPID> *oos_Emptied_page_sink = NULL;
   OP (read_many_grouped_head_pages) \
   OP (read_values_per_fixed_page) \
   OP (reclaim_growth_examined_pages) \
-  OP (reclaim_growth_laps)
+  OP (reclaim_growth_laps) \
+  OP (bestspace_busy_candidates)
 
 struct oos_debug_atomic_counters
 {
@@ -198,6 +201,9 @@ static std::atomic<bool> oos_Test_throw_bad_alloc_on_next_oid_publication { fals
 static std::atomic<int> oos_Test_reclaim_waiters { 0 };
 static std::atomic<bool> oos_Test_fail_next_reclaim_write_fix_armed { false };
 static std::atomic<bool> oos_Test_fail_next_reclaim_read_fix_armed { false };
+/* A page every bestspace lookup sees as latched by another thread, until disarmed. */
+static std::atomic<bool> oos_Test_bestspace_busy_armed { false };
+static VPID oos_Test_bestspace_busy_vpid = VPID_INITIALIZER;
 /* Chunk deletes the reclaimer still performs before it fails with oos_Test_fail_reclaim_error; -1 when disarmed. */
 static std::atomic<int> oos_Test_fail_reclaim_after_chunk_deletes { -1 };
 static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
@@ -589,6 +595,52 @@ oos_stats_evict_stale_hint (THREAD_ENTRY *thread_p, VPID *candidate_vpid, bool f
     }
 }
 
+/* Withdraws every hint to vpid: the hash entry and each header best[] entry. A delete and a sync scan
+ * publish a page to both, so a page found through one of them is still named by the other. The caller
+ * holds the header page WRITE latch that guards best[].
+ *
+ * The inserter republishes the page to the hash only, on every exit path (oos_claimed_page_publisher). Two
+ * costs are accepted:
+ * - When the hash is full, another publisher can take the freed slot before the republish, which then
+ *   fails. The file then places values on new pages until hash entries are freed, which a file without an
+ *   entry already does when the hash is full; the saturation policy of the hash owns that problem.
+ * - The page leaves the header best[]. The hash does not survive a restart, so after one a page whose
+ *   best[] entry an insert consumed is found again only when a delete publishes it; at most
+ *   OOS_NUM_BEST_SPACESTATS pages per file. Republishing to best[] would add conditional fixes of the
+ *   header page, which every insert of the file latches. */
+static void
+oos_stats_withdraw_hints (THREAD_ENTRY *thread_p, VPID *vpid, OOS_BESTSPACE *bestspace)
+{
+  if (oos_Bestspace != NULL)
+    {
+      (void) oos_stats_del_bestspace_by_vpid (thread_p, vpid);
+    }
+  if (bestspace != NULL)
+    {
+      for (int i = 0; i < OOS_NUM_BEST_SPACESTATS; i++)
+	{
+	  if (VPID_EQ (&bestspace[i].vpid, vpid))
+	    {
+	      VPID_SET_NULL (&bestspace[i].vpid);
+	      bestspace[i].freespace = 0;
+	    }
+	}
+    }
+}
+
+static bool
+oos_vpid_in_list (const VPID *vpids, int count, const VPID &vpid)
+{
+  for (int i = 0; i < count; i++)
+    {
+      if (VPID_EQ (&vpids[i], &vpid))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
 static OOS_FINDSPACE
 oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 				  OOS_BESTSPACE *bestspace, int *idx_badspace,
@@ -600,6 +652,12 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
   int best_array_index = -1;
   int notfound_cnt = 0;
   VPID hdr_vpid;
+  /* Hash candidates this lookup found latched by another thread. Their hints stay in the hash, because the
+   * holder is not necessarily an inserter that publishes the page again, but this lookup passes over them:
+   * re-picking the first hint of the file after every failed conditional fix made each concurrent inserter
+   * retry one busy page up to BEST_PAGE_SEARCH_MAX_COUNT times (CBRD-28378). */
+  VPID busy_vpids[OOS_BESTSPACE_MAX_BUSY_SKIPS];
+  int num_busy = 0;
 
   *out_pgptr = NULL;
   VPID_SET_NULL (out_vpid);
@@ -616,14 +674,18 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
       VPID_SET_NULL (&candidate_vpid);
 
       /* Phase A: Search global hash table */
-      if (oos_Bestspace != NULL)
+      if (oos_Bestspace != NULL && num_busy < OOS_BESTSPACE_MAX_BUSY_SKIPS)
 	{
 	  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
 
+	  /* Walks the file's hints in hash order. A removed entry restores the cursor to the entry before it,
+	   * so the next mht_get2 call returns the entry after the removed one. */
+	  void *cursor = NULL;
 	  while (notfound_cnt < BEST_PAGE_SEARCH_MAX_COUNT)
 	    {
+	      void *prev_cursor = cursor;
 	      OOS_STATS_ENTRY *ent;
-	      ent = (OOS_STATS_ENTRY *) mht_get2 (oos_Bestspace->vfid_ht, vfid, NULL);
+	      ent = (OOS_STATS_ENTRY *) mht_get2 (oos_Bestspace->vfid_ht, vfid, &cursor);
 	      if (ent == NULL)
 		{
 		  break;
@@ -638,8 +700,15 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 		      (void) mht_rem (oos_Bestspace->vpid_ht, &ent->best.vpid, NULL, NULL);
 		      (void) oos_stats_entry_free (thread_p, ent, NULL);
 		      oos_Bestspace->num_stats_entries--;
+		      cursor = prev_cursor;
 		      continue;
 		    }
+
+		  if (oos_vpid_in_list (busy_vpids, num_busy, ent->best.vpid))
+		    {
+		      continue;
+		    }
+
 		  candidate_vpid = ent->best.vpid;
 		  found_in_hash = true;
 		  break;
@@ -650,6 +719,7 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	      (void) mht_rem (oos_Bestspace->vpid_ht, &ent->best.vpid, NULL, NULL);
 	      (void) oos_stats_entry_free (thread_p, ent, NULL);
 	      oos_Bestspace->num_stats_entries--;
+	      cursor = prev_cursor;
 	      notfound_cnt++;
 	    }
 
@@ -670,6 +740,11 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 		    {
 		      continue;
 		    }
+		  /* A page the hash already offered busy is named here too when a delete published it to both. */
+		  if (oos_vpid_in_list (busy_vpids, num_busy, bestspace[best_array_index].vpid))
+		    {
+		      continue;
+		    }
 		  candidate_vpid = bestspace[best_array_index].vpid;
 		  break;
 		}
@@ -683,8 +758,20 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 
       /* Phase C: Try to fix the candidate page with conditional latch. Hints can outlive the
        * page (reclaim deallocates), hence OLD_PAGE_MAYBE_DEALLOCATED. */
-      *out_pgptr = pgbuf_fix (thread_p, &candidate_vpid, OLD_PAGE_MAYBE_DEALLOCATED,
-			      PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+      if (oos_Test_bestspace_busy_armed.load (std::memory_order_acquire)
+	  && VPID_EQ (&candidate_vpid, &oos_Test_bestspace_busy_vpid))
+	{
+	  /* A page latched by another thread: no fix, no error. */
+	  er_clear ();
+	  *out_pgptr = NULL;
+	}
+      else
+#endif
+	{
+	  *out_pgptr = pgbuf_fix (thread_p, &candidate_vpid, OLD_PAGE_MAYBE_DEALLOCATED,
+				  PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+	}
       if (*out_pgptr == NULL)
 	{
 	  int err = er_errid ();
@@ -708,6 +795,13 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	      oos_trace ("conditional latch failed for vpid={vol=%d,page=%d}, er_errid=%d — skipping",
 			 candidate_vpid.volid, candidate_vpid.pageid, err);
 	      er_clear ();
+	    }
+	  OOS_COUNTER_INC (bestspace_busy_candidates);
+	  if (found_in_hash)
+	    {
+	      /* Phase A stops using the hash once this array is full. */
+	      assert (num_busy < OOS_BESTSPACE_MAX_BUSY_SKIPS);
+	      busy_vpids[num_busy++] = candidate_vpid;
 	    }
 	  notfound_cnt++;
 	  continue;
@@ -749,11 +843,11 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	  *out_vpid = candidate_vpid;
 	  found = OOS_FINDSPACE_FOUND;
 
-	  /* Update cache with actual freespace */
-	  if (found_in_hash)
-	    {
-	      (void) oos_stats_add_bestspace (thread_p, vfid, &candidate_vpid, actual_free);
-	    }
+	  /* Claim the page: withdraw its hints while this thread fills it under the WRITE latch. A hint to a
+	   * latched page only sends concurrent inserters into failed conditional fixes (CBRD-28378). The caller
+	   * publishes the page's remaining free space to the hash before it releases the latch, on every exit
+	   * path; see oos_claimed_page_publisher. */
+	  oos_stats_withdraw_hints (thread_p, &candidate_vpid, bestspace);
 	}
       else
 	{
@@ -2243,6 +2337,44 @@ oos_insert (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer src, OID &o
   return NO_ERROR;
 }
 
+/* Publishes the free space left on a page that oos_find_best_page returned, when the inserter leaves its scope on
+ * any path: success, error or exception. The lookup withdrew the page's hints, so without this an insert that fails
+ * would leave a reused page unhinted. Declare it after the auto_unfix_page_ptr that holds the page: it then runs
+ * first and publishes while the page is still WRITE latched. All publishes of a page then happen under its latch and
+ * land in the order of its changes, and the page is advertised only between this publish and the unfix. */
+class oos_claimed_page_publisher
+{
+  public:
+    oos_claimed_page_publisher (THREAD_ENTRY *thread_p, const VFID &vfid, const VPID &vpid,
+				const auto_unfix_page_ptr &page)
+      : m_thread_p (thread_p)
+      , m_vfid (vfid)
+      , m_vpid (vpid)
+      , m_page (page)
+    {
+    }
+
+    oos_claimed_page_publisher (const oos_claimed_page_publisher &) = delete;
+    oos_claimed_page_publisher &operator= (const oos_claimed_page_publisher &) = delete;
+
+    ~oos_claimed_page_publisher ()
+    {
+      if (m_page == nullptr)
+	{
+	  return;
+	}
+      /* spage_max_space_for_new_record is the measure the lookup checks. */
+      const int freespace = spage_max_space_for_new_record (m_thread_p, m_page.get ());
+      (void) oos_stats_add_bestspace (m_thread_p, &m_vfid, &m_vpid, freespace);
+    }
+
+  private:
+    THREAD_ENTRY *m_thread_p;
+    VFID m_vfid;
+    VPID m_vpid;
+    const auto_unfix_page_ptr &m_page;
+};
+
 static int
 oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 			      cubbase::span<oos_insert_request> requests,
@@ -2258,6 +2390,7 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
       return err;
     }
 
+  oos_claimed_page_publisher publish_on_exit (thread_p, oos_vfid, vpid, auto_page_ptr);
   PAGE_PTR page_ptr = auto_page_ptr.get ();
   /* Freshly allocated pages and fully emptied reused pages both give the batch a clean page. */
   const bool page_was_empty = (spage_number_of_records (page_ptr) == 0);
@@ -2290,9 +2423,6 @@ oos_insert_single_page_batch (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
     {
       oos_reclaim_drop_emptied (oos_vfid, vpid);
     }
-
-  int freespace_after = spage_max_space_for_new_record (thread_p, page_ptr);
-  (void) oos_stats_add_bestspace (thread_p, &oos_vfid, &vpid, freespace_after);
 
   OOS_COUNTER_INC (single_page_batch_count);
   OOS_COUNTER_ADD (insert_values_per_fixed_page, requests.size ());
@@ -2629,6 +2759,7 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
       ASSERT_ERROR_AND_SET (err);
       return err;
     }
+  oos_claimed_page_publisher publish_on_exit (thread_p, oos_vfid, vpid, auto_page_ptr);
   PAGE_PTR page_ptr = auto_page_ptr.get ();
   const bool page_was_empty = (spage_number_of_records (page_ptr) == 0);
   err = oos_insert_record_in_fixed_page (thread_p, oos_vfid, page_ptr, vpid, src, header, oid, identity_stamp_out);
@@ -2641,11 +2772,6 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
     {
       oos_reclaim_drop_emptied (oos_vfid, vpid);
     }
-
-  /* Update bestspace cache after insert — use spage_max_space_for_new_record
-   * for consistency with the lookup check in oos_stats_find_page_in_bestspace */
-  int freespace_after = spage_max_space_for_new_record (thread_p, page_ptr);
-  (void) oos_stats_add_bestspace (thread_p, &oos_vfid, &vpid, freespace_after);
 
   return NO_ERROR;
 }
@@ -3175,6 +3301,16 @@ oos_file_alloc_new (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 }
 
 
+/*
+ * oos_find_best_page () - Return a WRITE-latched page of the OOS file with rec_length bytes free, reusing a
+ *   hinted page or allocating a new one.
+ *
+ *   The returned page is not advertised while the caller fills it: a reused page's hint (hash or header best[])
+ *   is withdrawn and a new page is not published (CBRD-28378). The caller declares an oos_claimed_page_publisher,
+ *   which publishes the space left on the page just before the unfix, on every exit path. Deletes publish under
+ *   their latch too, so the hints of a page land in the order of its changes. Hints are still best effort: one
+ *   can be dropped when the hash is full, and every lookup re-checks the page under its latch.
+ */
 static const auto_unfix_page_ptr
 oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_length, VPID &vpid)
 {
@@ -3299,17 +3435,10 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
   /* No existing page found — allocate new */
   pgbuf_unfix_and_init_after_check (thread_p, hdr_page);
 
-  auto new_page = oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
-
-  /* Update bestspace cache with the new page — use spage_max_space_for_new_record
-   * for consistency with the lookup check in oos_stats_find_page_in_bestspace */
-  if (new_page != nullptr)
-    {
-      int free_space = spage_max_space_for_new_record (thread_p, new_page.get());
-      (void) oos_stats_add_bestspace (thread_p, &oos_vfid, &vpid, free_space);
-    }
-
-  return new_page;
+  /* The new page is not published here. It is still WRITE latched and its whole free space is about to be
+   * taken, so a hint would only send concurrent inserters into conditional fixes that fail. The caller
+   * publishes the space left after its insert once it releases the latch (CBRD-28378). */
+  return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
 }
 
 
@@ -5132,6 +5261,33 @@ void
 oos_test_fail_next_reclaim_read_fix ()
 {
   oos_Test_fail_next_reclaim_read_fix_armed.store (true, std::memory_order_relaxed);
+}
+
+void
+oos_test_bestspace_set_busy_page (const VPID *vpid)
+{
+  /* Arm and disarm from one thread while no lookup runs: the VPID itself is not atomic. */
+  oos_Test_bestspace_busy_armed.store (false, std::memory_order_release);
+  if (vpid == NULL)
+    {
+      VPID_SET_NULL (&oos_Test_bestspace_busy_vpid);
+      return;
+    }
+  oos_Test_bestspace_busy_vpid = *vpid;
+  oos_Test_bestspace_busy_armed.store (true, std::memory_order_release);
+}
+
+int
+oos_test_bestspace_hint_freespace (const VPID &vpid)
+{
+  assert (oos_Bestspace != NULL);
+
+  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
+  const OOS_STATS_ENTRY *ent = (const OOS_STATS_ENTRY *) mht_get (oos_Bestspace->vpid_ht, &vpid);
+  const int freespace = ent == NULL ? -1 : ent->best.freespace;
+  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+
+  return freespace;
 }
 
 void
