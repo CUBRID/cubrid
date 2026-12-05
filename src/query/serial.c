@@ -1138,6 +1138,16 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
     }
 
   oid_get_serial_oid (&serial_class_oid);
+
+  /* before any page of the row is latched: a class representation cache miss fixes the root class page in order,
+   * which can unfix the latched pages of the row and let the row move under the read record (CBRD-28272) */
+  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+  attr_info_p = &attr_info;
+
   heap_scancache_quick_start_modify_with_class_oid (thread_p, &scan_cache, &serial_class_oid);
 
   /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847).
@@ -1161,20 +1171,11 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
     }
 
   /* retrieve attribute */
-  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
+  ret = heap_attrinfo_read_dbvalues (thread_p, &entry->oid, &recdesc, attr_info_p);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
     }
-
-  ret = heap_attrinfo_read_dbvalues (thread_p, &entry->oid, &recdesc, &attr_info);
-  if (ret != NO_ERROR)
-    {
-      heap_attrinfo_end (thread_p, &attr_info);
-      goto exit_on_error;
-    }
-
-  attr_info_p = &attr_info;
 
   if (serial_get_attrid (thread_p, SERIAL_ATTR_UNIQUE_NAME_INDEX, attrid) != NO_ERROR)
     {
@@ -1405,6 +1406,15 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
   db_make_null (&key_val);
 
   oid_get_serial_oid (&serial_class_oid);
+
+  /* before any page of the row is latched, as in serial_store_cur_val_of_serial () */
+  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+  attr_info_p = &attr_info;
+
   heap_scancache_quick_start_modify_with_class_oid (thread_p, &scan_cache, &serial_class_oid);
 
   /* as in serial_store_cur_val_of_serial (): both pages of a relocated row stay latched up to the write */
@@ -1426,14 +1436,6 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
     }
 
   /* retrieve attribute */
-  ret = heap_attrinfo_start (thread_p, oid_Serial_class_oid, -1, NULL, &attr_info);
-  if (ret != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  attr_info_p = &attr_info;
-
   ret = heap_attrinfo_read_dbvalues (thread_p, serial_oidp, &recdesc, attr_info_p);
   if (ret != NO_ERROR)
     {
@@ -2690,6 +2692,9 @@ struct serial_ddl_undo
 };
 
 #define SERIAL_DDL_UNDO_VERSION 2	/* 1 had no rec_type: REC_HOME */
+/* rec_type took a padding byte of version 1, whose logs are still read with this layout */
+static_assert (offsetof (SERIAL_DDL_UNDO, repid) == 8 && sizeof (SERIAL_DDL_UNDO) == 112,
+	       "the layout of a version 1 RVHF_SERIAL_DDL_UPDATE_UNDO payload");
 
 typedef enum
 {

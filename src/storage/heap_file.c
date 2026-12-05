@@ -30474,9 +30474,9 @@ exit:
  *                     merges; context->recdes_p points to serial_merged_recdes when it merged
  *   serial_undo(in): the caller's storage for the undo serial_row_write_undo () builds
  *
- * A _db_serial row keeps the value NEXT_VALUE wrote in the forward slot, as heap_update () does for REC_HOME. Only
- * the in-place update of the forward slot logs the undo of serial_rv_undo_ddl_update (): a write that moves the row
- * changes two slots, and a one-slot undo cannot carry the values issued in the new slot back to the old one.
+ * A _db_serial row keeps the value NEXT_VALUE wrote in the forward slot, as heap_update_logical () does for REC_HOME.
+ * Only the in-place update of the forward slot logs the undo of serial_rv_undo_ddl_update (): a write that moves the
+ * row changes two slots, and a one-slot undo cannot carry the values issued in the new slot back to the old one.
  * A write that moves the row to a new forward page also lets the pages go while it fixes that page in order, and a
  * NEXT_VALUE in between is not merged; the move from REC_HOME (heap_update_home ()) has the same limit.
  */
