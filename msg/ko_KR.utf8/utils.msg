@@ -1047,7 +1047,8 @@ valid options:\n\
   -p, --page=ID               페이지 id; L옵션이 필요; 기본값: 0\n\
   -v, --verbose               상세 상태 정보 출력; 기본값: 사용하지 않음\n\
   -i, --interval=S            매 S 초마다 로그 정보 출력\n\
-      --dba-password=PASS     DBA 비밀번호. 서버 호스트나 HA 노드가 아닌 곳에서 실행하면 필요하며, 지정하지 않으면 터미널에서 입력받습니다.\n
+      --dba-password=PASS     DBA 비밀번호. 서버 호스트나 HA 노드가 아닌 곳에서 실행하면 필요하며, 지정하지 않으면 터미널에서 입력받습니다.\n\
+      --parallel              Parallel Apply Info 정보 출력; a옵션이 필요\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59  acldb는 독립 모드에서 실행할 수 없습니다.\n

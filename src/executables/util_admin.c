@@ -765,6 +765,7 @@ static UTIL_ARG_MAP ua_ApplyInfo_Option_Map[] = {
   {APPLYINFO_VERBOSE_S, {ARG_BOOLEAN}, {0}},
   {APPLYINFO_INTERVAL_S, {ARG_INTEGER}, {0}},
   {APPLYINFO_DBA_PASSWORD_S, {ARG_STRING}, {0}},
+  {APPLYINFO_PARALLEL_S, {ARG_BOOLEAN}, {0}},
   {0, {0}, {0}}
 };
 
@@ -776,6 +777,7 @@ static GETOPT_LONG ua_ApplyInfo_Option[] = {
   {APPLYINFO_VERBOSE_L, 0, 0, APPLYINFO_VERBOSE_S},
   {APPLYINFO_INTERVAL_L, 1, 0, APPLYINFO_INTERVAL_S},
   {APPLYINFO_DBA_PASSWORD_L, 1, 0, APPLYINFO_DBA_PASSWORD_S},
+  {APPLYINFO_PARALLEL_L, 0, 0, APPLYINFO_PARALLEL_S},
   {0, 0, 0, 0}
 };
 
@@ -1253,6 +1255,14 @@ util_get_library_name (int utility_index)
     case SA_ONLY:
       return LIB_UTIL_SA_NAME;
     case CS_ONLY:
+#if defined(LINUX)
+      /* the parallel apply workers of applylogdb each open their own connection (sub-client) to the server;
+       * libcubridcs_mc is built on Linux only, like HA */
+      if (utility_index == APPLYLOGDB)
+	{
+	  return LIB_UTIL_CS_MC_NAME;
+	}
+#endif /* LINUX */
       return LIB_UTIL_CS_NAME;
     case SA_CS:
       {
