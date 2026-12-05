@@ -3014,6 +3014,7 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   if (undo.version >= 2)
     {
       type = undo.rec_type;
+      assert (type == REC_HOME || type == REC_NEWHOME);
     }
   old_recdes.type = type;
   old_recdes.data = (char *) rcv->data + sizeof (undo);
