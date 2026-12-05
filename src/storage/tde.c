@@ -412,7 +412,9 @@ exit:
  * dest_fullname (in)     : Copy to
  * src_fullname (in)      : Copy from
  * keep_dest_mount (in)   : Whether to keep the destination file mount after this function finishes
- * keep_src_mount (in)    : Whether to keep the source file mount after this function finishes
+ * keep_src_mount (in)    : Whether to keep the source file mount after this function finishes, on success and on
+ *                          failure alike. If the caller has already mounted the source, fileio_mount () returns the
+ *                          caller's descriptor, so a caller that passes true keeps it and dismounts it itself.
  */
 int
 tde_copy_keys_file (THREAD_ENTRY * thread_p, const char *dest_fullname, const char *src_fullname, bool keep_dest_mount,
@@ -433,7 +435,10 @@ tde_copy_keys_file (THREAD_ENTRY * thread_p, const char *dest_fullname, const ch
 
   if (tde_validate_keys_file (from_vdes) == false)
     {
-      fileio_dismount (thread_p, from_vdes);
+      if (!keep_src_mount)
+	{
+	  fileio_dismount (thread_p, from_vdes);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TDE_INVALID_KEYS_FILE, 1, src_fullname);
       return ER_TDE_INVALID_KEYS_FILE;
     }
@@ -446,7 +451,10 @@ tde_copy_keys_file (THREAD_ENTRY * thread_p, const char *dest_fullname, const ch
   err = tde_create_keys_file (dest_fullname);
   if (err != NO_ERROR)
     {
-      fileio_dismount (thread_p, from_vdes);
+      if (!keep_src_mount)
+	{
+	  fileio_dismount (thread_p, from_vdes);
+	}
       return err;
     }
 
@@ -454,21 +462,36 @@ tde_copy_keys_file (THREAD_ENTRY * thread_p, const char *dest_fullname, const ch
   if (to_vdes == NULL_VOLDES)
     {
       ASSERT_ERROR_AND_SET (err);
-      fileio_dismount (thread_p, from_vdes);
-      return err;
+      goto error_remove_dest;
     }
 
   if (lseek (from_vdes, 0L, SEEK_SET) != 0L)
     {
-      fileio_dismount (thread_p, from_vdes);
-      fileio_unformat_and_rename (thread_p, dest_fullname, NULL);
-      return ER_FAILED;
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, -1, src_fullname);
+      err = ER_IO_READ;
+      goto error_remove_dest;
     }
 
-  while ((nread = read (from_vdes, buffer, 4096)) > 0)
+  while (true)
     {
       char *out_ptr = buffer;
       ssize_t nwritten = -1;
+
+      nread = read (from_vdes, buffer, 4096);
+      if (nread == 0)
+	{
+	  break;
+	}
+      else if (nread < 0)
+	{
+	  if (errno == EINTR)
+	    {
+	      continue;
+	    }
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, -1, src_fullname);
+	  err = ER_IO_READ;
+	  goto error_remove_dest;
+	}
 
       do
 	{
@@ -481,10 +504,9 @@ tde_copy_keys_file (THREAD_ENTRY * thread_p, const char *dest_fullname, const ch
 	    }
 	  else if (errno != EINTR)
 	    {
-	      fileio_dismount (thread_p, from_vdes);
-	      fileio_unformat_and_rename (thread_p, dest_fullname, NULL);
-	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 0);
-	      return ER_IO_WRITE;
+	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_WRITE, 2, -1, dest_fullname);
+	      err = ER_IO_WRITE;
+	      goto error_remove_dest;
 	    }
 	}
       while (nread > 0);
@@ -498,6 +520,15 @@ tde_copy_keys_file (THREAD_ENTRY * thread_p, const char *dest_fullname, const ch
     {
       fileio_dismount (thread_p, to_vdes);
     }
+  return err;
+
+error_remove_dest:
+  /* err is already set. fileio_unformat_and_rename () dismounts to_vdes if mounted and removes the destination. */
+  if (!keep_src_mount)
+    {
+      fileio_dismount (thread_p, from_vdes);
+    }
+  fileio_unformat_and_rename (thread_p, dest_fullname, NULL);
   return err;
 }
 
@@ -1580,8 +1611,8 @@ tde_add_mk (int vdes, const unsigned char *master_key, time_t created_time, int 
       if (ret < 0)
 	{
 	  err = ER_IO_READ;
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2,
-			       fileio_get_volume_label_by_fd (vdes, PEEK), -1);
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, -1,
+			       fileio_get_volume_label_by_fd (vdes, PEEK));
 	  goto exit;
 	}
       else if (ret == 0)
@@ -1733,8 +1764,8 @@ tde_find_first_mk (int vdes, int *mk_index, unsigned char *master_key, time_t * 
       if (ret < 0)
 	{
 	  err = ER_IO_READ;
-	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2,
-			       fileio_get_volume_label_by_fd (vdes, PEEK), -1);
+	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, -1,
+			       fileio_get_volume_label_by_fd (vdes, PEEK));
 	  goto exit;
 	}
       else if (ret != TDE_MK_FILE_ITEM_SIZE)
