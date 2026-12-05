@@ -950,7 +950,13 @@ struct rvfun RV_fun[] = {
    NULL,
    heap_rv_bsmap_link,
    NULL,
-   log_rv_dump_hexa}
+   log_rv_dump_hexa},
+  {RVDK_DELETE_VOLUME,
+   "RVDK_DELETE_VOLUME",
+   NULL,
+   disk_rv_redo_delete_volume,
+   NULL,
+   disk_rv_dump_delete_volume}
 };
 
 /*
