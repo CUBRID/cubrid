@@ -26,6 +26,7 @@
 #include "object_primitive.h"
 #include "perf_monitor.h"
 #include "query_evaluator.h"
+#include "query_hash_lookup.hpp"
 #include "query_hash_join.h"
 #include "error_context.hpp"
 #include "query_executor.h"
@@ -1922,6 +1923,22 @@ namespace parallel_scan
 
     if (unlikely (!m_task_started))
       {
+	/* an uncorrelated list subquery of an IN or NOT IN term whose list can get a hash: build its hash here, before
+	 * start_tasks (), so the workers find it on the leader's node (bind_lookup_lists ()) in place of building a hash
+	 * each. The subqueries are those of the terms the scans evaluate, which may belong to the enclosing block (a
+	 * hash join input's term): a sibling block another thread executes reads none of them */
+	for (XASL_NODE *node = m_xasl; node != nullptr; node = node->scan_ptr)
+	  {
+	    int error = hash_lookup_for_each_subquery (node, [this] (XASL_NODE *subquery)
+	    {
+	      return eval_hash_lookup_prepare (m_thread_p, subquery);
+	    });
+	    if (error != NO_ERROR)
+	      {
+		return S_ERROR;
+	      }
+	  }
+
 	/* snapshot precomputed scalar values for worker injection; unconditional so a single-table scan injects too
 	 * instead of re-executing per worker. Every gather mode needs it, the row-by-row XASL_SNAPSHOT included: its
 	 * workers evaluate the scan predicate too, and a worker that finds no value re-executes the subquery
