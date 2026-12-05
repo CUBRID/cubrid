@@ -2683,11 +2683,23 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
       return error;
     }
 
-  user = db_find_user (user_name);
-  if (user == NULL)
+  if (au_is_dba_group_member (Au_user) || intl_identifier_casecmp (user_name, sc_current_schema_name ()) == 0)
     {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
+      /* X_LOCK at the lookup: changing the user later would upgrade the S_LOCK of a lookup, and deadlock */
+      error = au_find_user_to_update (user_name, &user);
+    }
+  else
+    {
+      /* the statement fails on its change, so it does not hold an X_LOCK on another user */
+      user = db_find_user (user_name);
+      if (user == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  error = er_errid ();
+	}
+    }
+  if (error != NO_ERROR)
+    {
       return error;
     }
 
@@ -2744,14 +2756,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_ADD_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_add_member (user, member);
 		}
@@ -2769,14 +2775,8 @@ do_alter_user (const PARSER_CONTEXT * parser, const PT_NODE * statement)
 	case PT_DROP_MEMBERS:
 	  do
 	    {
-	      member = db_find_user (member_name);
-
-	      if (member == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  error = er_errid ();
-		}
-	      else
+	      error = au_find_user_to_update (member_name, &member);
+	      if (error == NO_ERROR)
 		{
 		  error = db_drop_member (user, member);
 		}
