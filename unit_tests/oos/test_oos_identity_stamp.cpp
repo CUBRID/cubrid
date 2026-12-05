@@ -1485,6 +1485,21 @@ namespace
     pgbuf_unfix_and_init (thread_p, page_ptr);
     return header;
   }
+
+  /* Overwrites the chain header of the chunk at oid in place, without logging; a test corrupts a chunk
+   * this way and restores it before TearDown. */
+  void
+  write_chunk_header (const OID &oid, const OOS_RECORD_HEADER &header)
+  {
+    VPID vpid = { oid.pageid, oid.volid };
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+    ASSERT_NE (page_ptr, nullptr);
+    RECDES rec = RECDES_INITIALIZER;
+    ASSERT_EQ (spage_get_record (thread_p, page_ptr, oid.slotid, &rec, PEEK), S_SUCCESS);
+    ASSERT_GE (rec.length, OOS_RECORD_HEADER_SIZE);
+    std::memcpy (rec.data, &header, OOS_RECORD_HEADER_SIZE);
+    pgbuf_set_dirty (thread_p, page_ptr, FREE);
+  }
 }
 
 class OosReadDuringReclaimTest : public OosIdentityStampTest
@@ -1642,6 +1657,104 @@ TEST_F (OosReadDuringReclaimTest, IntactMultiChunkChainReadsBackThroughEveryLink
   EXPECT_STREQ (out.c_str (), payload.c_str ());
   ASSERT_EQ (read_grouped (ref, length, out), NO_ERROR);
   EXPECT_STREQ (out.c_str (), payload.c_str ());
+}
+
+TEST_F (OosReadDuringReclaimTest, ContinuationWithTheLinkStampButAWrongPositionOrLengthIsRejected)
+{
+  /* The link stamp proves the slot still holds the chunk the link was created with; the position and
+   * length checks then reject a malformed continuation chunk before its payload is copied. */
+  const std::string payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+  const OOS_RECORD_HEADER head = peek_chunk_header (ref.head_oid);
+  ASSERT_FALSE (OID_ISNULL (&head.next_chunk_oid)) << "the scenario requires a two-chunk value";
+  const OID tail_oid = head.next_chunk_oid;
+  const OOS_RECORD_HEADER original = peek_chunk_header (tail_oid);
+  ASSERT_TRUE (LSA_EQ (&original.identity_stamp, &head.next_chunk_stamp));
+
+  OOS_RECORD_HEADER corrupted = original;
+  corrupted.chunk_index = 5;
+  write_chunk_header (tail_oid, corrupted);
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+
+  corrupted = original;
+  corrupted.total_data_length = original.total_data_length + 1;
+  write_chunk_header (tail_oid, corrupted);
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+
+  /* Restored, the same chain reads back whole: the failures came from the corrupted fields. */
+  write_chunk_header (tail_oid, original);
+  std::string out;
+  ASSERT_EQ (read_scalar (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+  ASSERT_EQ (read_grouped (ref, length, out), NO_ERROR);
+  EXPECT_STREQ (out.c_str (), payload.c_str ());
+}
+
+TEST_F (OosReadDuringReclaimTest, ReadOfAThreeChunkChainPassesTheIntactPrefixAndFailsAtTheDeletedTail)
+{
+  /* The reclaim stops after deleting the last of three chunks. The read follows two links: the first
+   * names an intact chunk and must be accepted, the second names the freed slot and must fail. */
+  const std::string payload (2 * (std::size_t) bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  const std::size_t length = payload.size () + 1;
+  oos_chain_ref ref;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, payload, ref.head_oid, ref.identity_stamp), NO_ERROR);
+  const OOS_RECORD_HEADER head = peek_chunk_header (ref.head_oid);
+  ASSERT_FALSE (OID_ISNULL (&head.next_chunk_oid));
+  const OID middle_oid = head.next_chunk_oid;
+  const OOS_RECORD_HEADER middle = peek_chunk_header (middle_oid);
+  ASSERT_EQ (middle.chunk_index, 1);
+  ASSERT_FALSE (OID_ISNULL (&middle.next_chunk_oid)) << "the scenario requires a three-chunk value";
+  const OID tail_oid = middle.next_chunk_oid;
+  const OOS_RECORD_HEADER tail = peek_chunk_header (tail_oid);
+  ASSERT_EQ (tail.chunk_index, 2);
+  ASSERT_TRUE (OID_ISNULL (&tail.next_chunk_oid)) << "the scenario requires exactly three chunks";
+
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  er_clear ();
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, ref), ER_GENERIC_ERROR);
+  oos_test_fail_reclaim_after_chunk_deletes (-1);
+  er_clear ();
+
+  bool exists = false;
+  ASSERT_EQ (oos_chunk_exists (thread_p, middle_oid, &exists), NO_ERROR);
+  ASSERT_TRUE (exists) << "the middle chunk must survive";
+  ASSERT_EQ (oos_chunk_exists (thread_p, tail_oid, &exists), NO_ERROR);
+  ASSERT_FALSE (exists) << "the reclaim must have deleted the tail";
+
+  expect_both_reads_fail_cleanly (ref, length, 'A');
+}
+
+TEST_F (OosReadDuringReclaimTest, GroupedReadFailsWhenALaterRequestMeetsADeletedContinuation)
+{
+  /* The first request of the group names an intact chain, the second a chain whose tail the reclaimer
+   * already deleted. The group fails, and the second buffer receives no byte of another value. */
+  const std::string intact_payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'B');
+  oos_chain_ref intact;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, intact_payload, intact.head_oid, intact.identity_stamp), NO_ERROR);
+
+  const std::string payload (bridge_oos_get_max_chunk_size_within_page () + 200, 'A');
+  oos_chain_ref ref, tail;
+  insert_and_reclaim_tail_only (payload, ref, tail);
+
+  std::string intact_out (intact_payload.size () + 1, '?');
+  std::string out (payload.size () + 1, '?');
+  oos_read_request requests[] =
+  {
+    { intact, oos_buffer (intact_out.data (), intact_out.size ()) },
+    { ref, oos_buffer (out.data (), out.size ()) },
+  };
+  er_clear ();
+  EXPECT_EQ (oos_read_many (thread_p, cubbase::span<oos_read_request> (requests, 2)), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (out.find_first_not_of ("?A"), std::string::npos) << "the grouped read delivered bytes of another value";
+  er_clear ();
+
+  /* The intact chain still reads back whole on its own. */
+  std::string alone;
+  ASSERT_EQ (read_grouped (intact, intact_payload.size () + 1, alone), NO_ERROR);
+  EXPECT_STREQ (alone.c_str (), intact_payload.c_str ());
 }
 
 int

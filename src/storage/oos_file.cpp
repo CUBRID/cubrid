@@ -2697,14 +2697,24 @@ oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE la
 }
 
 
+/* Log hint that tells a stale caller reference (chunk 0) from a stale continuation link (chunk 1 and
+ * later). The second is the expected outcome of a reader that overlaps a tail-first reclaim of the
+ * chain (CBRD-27981), not on-disk corruption, although both fail with ER_HEAP_OOS_CORRUPTED_RECORD. */
+static const char *
+oos_stale_read_hint (int chunk_index)
+{
+  return chunk_index == 0 ? "stale reference" : "stale continuation link, the chain may be under a concurrent reclaim";
+}
+
+
 /* Reports a read through a stale reference or link whose chunk page is gone: deallocated, or no
  * longer an OOS page. The owning record's OOS metadata disagrees with storage, so both read APIs fail
  * with ER_HEAP_OOS_CORRUPTED_RECORD, the same error a stale slot or stamp produces (CBRD-26950). */
 static int
 oos_stale_page_read_error (const OID &oid, int chunk_index)
 {
-  oos_error ("OOS read through a stale reference: page of chunk %d deallocated or no longer an OOS page at"
-	     " oid={vol=%d,page=%d,slot=%d}", chunk_index, OID_AS_ARGS (&oid));
+  oos_error ("OOS read: page of chunk %d deallocated or no longer an OOS page (%s) at"
+	     " oid={vol=%d,page=%d,slot=%d}", chunk_index, oos_stale_read_hint (chunk_index), OID_AS_ARGS (&oid));
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
   return ER_HEAP_OOS_CORRUPTED_RECORD;
 }
@@ -2730,8 +2740,8 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const oos_cha
        * was reclaimed, a continuation chunk that a concurrent reclaimer already deleted, or a broken
        * link. Either way the owning record's OOS metadata disagrees with storage. Reported, never
        * asserted: a stale reference is a legal input here. */
-      oos_error ("OOS slot of chunk %d holds no record at oid={vol=%d,page=%d,slot=%d}", expected_index,
-		 OID_AS_ARGS (&oid));
+      oos_error ("OOS slot of chunk %d holds no record (%s) at oid={vol=%d,page=%d,slot=%d}", expected_index,
+		 oos_stale_read_hint (expected_index), OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
@@ -2746,7 +2756,10 @@ oos_read_chunk_in_page (THREAD_ENTRY *thread_p, PAGE_PTR page_ptr, const oos_cha
       return er_errid ();
     }
 
-  /* Every OOS slot carries at least the chain header; shorter is on-disk corruption. */
+  /* Every OOS slot carries at least the chain header; shorter is on-disk corruption. A reader that
+   * overlaps a reclaim cannot meet it: the page type was checked under the latch, and every record of
+   * an OOS page (a chunk, or the header page's stats record) is longer than a chain header. So unlike
+   * the identity, position and length checks below, which a stale link legally fails, it is asserted. */
   assert (oos_recdes.length >= OOS_RECORD_HEADER_SIZE);
   if (oos_recdes.length < OOS_RECORD_HEADER_SIZE)
     {
@@ -2869,9 +2882,9 @@ oos_check_chunk_header (const OOS_RECORD_HEADER &header, const oos_chain_ref &ex
   /* NULL is an ordinary stamp value and is compared like any other. */
   if (!LSA_EQ (&header.identity_stamp, &expected.identity_stamp))
     {
-      oos_error ("OOS identity stamp mismatch at chunk %d: expected=%lld|%d chunk=%lld|%d"
-		 " at oid={vol=%d,page=%d,slot=%d}", expected_index, LSA_AS_ARGS (&expected.identity_stamp),
-		 LSA_AS_ARGS (&header.identity_stamp), OID_AS_ARGS (&oid));
+      oos_error ("OOS identity stamp mismatch at chunk %d (%s): expected=%lld|%d chunk=%lld|%d"
+		 " at oid={vol=%d,page=%d,slot=%d}", expected_index, oos_stale_read_hint (expected_index),
+		 LSA_AS_ARGS (&expected.identity_stamp), LSA_AS_ARGS (&header.identity_stamp), OID_AS_ARGS (&oid));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
       return ER_HEAP_OOS_CORRUPTED_RECORD;
     }
