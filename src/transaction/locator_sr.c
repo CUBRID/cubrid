@@ -6822,7 +6822,8 @@ locator_test_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, 
  *   oid(in/out): The new object identifier
  *   recdes(in): The object in disk format
  *   has_index(in): false if we now for sure that there is not any index on the
- *              instances of the class.
+ *              instances of the class, or if the record must get no index key;
+ *              false skips the index insert and the foreign key check.
  *   op_type(in):
  *   scan_cache(in/out): Scan cache used to estimate the best space pages
  *              between heap changes.
@@ -15372,6 +15373,8 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   OID cls_oid;
   LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   MVCCID threshold_mvccid = MVCCID_NULL;
+  MVCC_REC_HEADER mvcc_rec_header;
+  bool insert_index_keys;
 
   assert (tdes != NULL);
 
@@ -15530,6 +15533,17 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 		  goto exit;
 		}
 
+	      if (or_mvcc_get_header (&recdes, &mvcc_rec_header) != NO_ERROR)
+		{
+		  error = ER_FAILED;
+		  goto exit;
+		}
+	      /* A deleted version is copied with its delete MVCCID but gets no index key. The insert would add a live
+	       * key, and no delete log on the new partition lets vacuum remove it: scans would return the deleted row,
+	       * and the key would outlive the heap record once vacuum removes it. The same DELID test makes the heap
+	       * insert log the record with RVHF_MVCC_REDISTRIBUTE (is_redistribute_insert_with_delid). */
+	      insert_index_keys = !MVCC_IS_HEADER_DELID_VALID (&mvcc_rec_header);
+
 	      /* *INDENT-OFF* */
               heap_pending_record prepared;
 	      if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
@@ -15552,9 +15566,10 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 	      /* make sure that pruning does not change the given class OID */
 	      COPY_OID (&cls_oid, class_oid);
 	      error =
-		locator_insert_force (thread_p, &class_hfid, &cls_oid, &oid, write_record, true, SINGLE_ROW_INSERT,
-				      &parent_scan_cache, &force_count, DB_PARTITIONED_CLASS, &pcontext, NULL,
-				      UPDATE_INPLACE_OLD_MVCCID, NULL, LC_FORCE_FLAG_NONE, false, &prepared);
+		locator_insert_force (thread_p, &class_hfid, &cls_oid, &oid, write_record, insert_index_keys,
+				      SINGLE_ROW_INSERT, &parent_scan_cache, &force_count, DB_PARTITIONED_CLASS,
+				      &pcontext, NULL, UPDATE_INPLACE_OLD_MVCCID, NULL, LC_FORCE_FLAG_NONE, false,
+				      &prepared);
 
 	      thread_p->no_supplemental_log = false;
 
