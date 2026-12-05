@@ -12984,6 +12984,11 @@ pt_print_pl_host_expr (PARSER_CONTEXT * parser, PT_NODE * node)
 	  assert (field->info.name.original);
 
 	  PARSER_VARCHAR *q = NULL;
+	  if (rec->info.name.meta_class == PT_PARAMETER)
+	    {
+	      /* keep the colon of :obj.qty. The PL/CSQL compiler tells a correlation name of a trigger by it */
+	      q = pt_append_nulstring (parser, q, ":");
+	    }
 	  q = pt_append_nulstring (parser, q, rec->info.name.original);
 	  q = pt_append_nulstring (parser, q, ".");
 	  q = pt_append_nulstring (parser, q, field->info.name.original);
