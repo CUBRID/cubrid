@@ -165,7 +165,8 @@ namespace
   // Waits until a grower waits for the growth lock, or the grower has returned, and returns the waiter count it
   // saw. Assert on that value: the count drops to 0 each time a waiter wakes up to check for an interrupt, so a
   // later read can miss a grower that still waits.
-  int wait_for_growth_waiter (std::future<claim_result> &grower)
+  template <typename T>
+  int wait_for_growth_waiter (std::future<T> &grower)
   {
     const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (5);
     int waiters = oos_test_reclaim_waiter_count ();
@@ -268,18 +269,7 @@ TEST (OosGrowthSweepTest, ConcurrentGrowerWaitsForActiveSweep)
     return oos_test_reclaim_sweep_step (thread_p, oos_vfid);
   });
 
-  // Keep the count the loop saw: the count drops to 0 each time the waiter wakes up to check for an interrupt.
-  const auto waiter_deadline = std::chrono::steady_clock::now () + std::chrono::seconds (1);
-  int waiters = oos_test_reclaim_waiter_count ();
-  while (waiters == 0
-	 && concurrent_sweep.wait_for (std::chrono::milliseconds (0)) == std::future_status::timeout
-	 && std::chrono::steady_clock::now () < waiter_deadline)
-    {
-      std::this_thread::yield ();
-      waiters = oos_test_reclaim_waiter_count ();
-    }
-
-  EXPECT_EQ (waiters, 1);
+  EXPECT_EQ (wait_for_growth_waiter (concurrent_sweep), 1);
   EXPECT_EQ (concurrent_sweep.wait_for (std::chrono::milliseconds (0)), std::future_status::timeout)
       << "a concurrent grower bypassed the active reclaim sweep";
 

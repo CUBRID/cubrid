@@ -1815,11 +1815,11 @@ oos_reclaim_is_interrupted_unlocked (THREAD_ENTRY *thread_p)
  * oos_reclaim_wait_growth_locked () - Wait for a growth lock release, at most OOS_RECLAIM_GROWTH_WAIT_MSECS.
  *   Caller holds bestspace_mutex.
  *
- *   return: NO_ERROR on a wake-up or a timeout, ER_CSS_PTHREAD_COND_TIMEDWAIT on a failed wait (no error set; errno
- *           holds the wait's error code for er_set_with_oserror ())
+ *   return: NO_ERROR on a wake-up or a timeout, ER_CSS_PTHREAD_COND_TIMEDWAIT on a failed wait (no error set)
+ *   os_error(out): the error code of a failed wait, which pthread_cond_timedwait () returns instead of setting errno
  */
 static int
-oos_reclaim_wait_growth_locked (void)
+oos_reclaim_wait_growth_locked (int &os_error)
 {
   struct timeval now;
   struct timeval until_tv;
@@ -1839,8 +1839,7 @@ oos_reclaim_wait_growth_locked (void)
     {
       return NO_ERROR;
     }
-  /* pthread_cond_timedwait () returns its error code instead of setting errno. */
-  errno = wait_error;
+  os_error = wait_error;
   return ER_CSS_PTHREAD_COND_TIMEDWAIT;
 }
 
@@ -1862,6 +1861,7 @@ static int
 oos_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid, bool &claimed)
 {
   int err = NO_ERROR;
+  int os_error = 0;
 
   claimed = false;
   assert (oos_Bestspace != NULL);
@@ -1887,7 +1887,7 @@ oos_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid, bool &cl
 	      continue;
 	    }
 	  interrupt_checked = false;
-	  err = oos_reclaim_wait_growth_locked ();
+	  err = oos_reclaim_wait_growth_locked (os_error);
 	}
     }
   catch (std::bad_alloc &)
@@ -1903,6 +1903,8 @@ oos_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid, bool &cl
     }
   else if (err != NO_ERROR)
     {
+      /* Set errno just before er_set_with_oserror () reads it, so that the unlock cannot change it. */
+      errno = os_error;
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
     }
   return err;
