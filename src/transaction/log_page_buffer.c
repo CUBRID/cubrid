@@ -6300,8 +6300,8 @@ error:
 #if defined(SERVER_MODE)
 /*
  * logpb_report_tran_holding_archives - Report the transaction that keeps log archives beyond log_max_archives from
- *                                      being removed, and abort it if it keeps more than
- *                                      log_max_archives_held_by_transaction
+ *                                      being removed, and abort it if they are larger than
+ *                                      log_max_archive_size_held_by_transaction
  *
  * return: nothing
  *
@@ -6322,7 +6322,9 @@ logpb_report_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRA
   static int reported_num_arv_held[2] = { 0, 0 };
   const int kind = for_snapshot ? 0 : 1;
   LOG_TRAN_CLIENT_NAMES names;
-  int max_held = prm_get_integer_value (PRM_ID_LOG_MAX_ARCHIVES_HELD_BY_TRAN);
+  /* an archive has the pages of the active log */
+  INT64 size_held = (INT64) num_arv_held * log_Gl.hdr.npages * LOG_PAGESIZE;
+  INT64 max_size_held = (INT64) prm_get_bigint_value (PRM_ID_LOG_MAX_ARCHIVE_SIZE_HELD_BY_TRAN);	/* 0: no limit */
 
   if (!logtb_get_client_of_tran_holding_archives (thread_p, tran_index, trid, &names))
     {
@@ -6336,15 +6338,18 @@ logpb_report_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRA
       reported_num_arv_held[kind] = num_arv_held;
 
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE,
-	      for_snapshot ? ER_LOG_ARCHIVES_HELD_BY_TRAN_SNAPSHOT : ER_LOG_ARCHIVES_HELD_BY_TRAN_UNDO, 6, tran_index,
-	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held);
+	      for_snapshot ? ER_LOG_ARCHIVES_HELD_BY_TRAN_SNAPSHOT : ER_LOG_ARCHIVES_HELD_BY_TRAN_UNDO, 7, tran_index,
+	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held,
+	      (long long) size_held);
     }
 
   /* say that it is aborted only if it is: a prepared transaction or a replication client is named above and stays */
-  if (num_arv_held > max_held && logtb_abort_tran_holding_archives (thread_p, tran_index, trid, &names))
+  if (max_size_held > 0 && size_held > max_size_held
+      && logtb_abort_tran_holding_archives (thread_p, tran_index, trid, &names))
     {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES, 7, tran_index,
-	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held, max_held);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES, 8, tran_index,
+	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held,
+	      (long long) size_held, (long long) max_size_held);
     }
 }
 #endif /* SERVER_MODE */
