@@ -301,10 +301,14 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 
   if (failed_objects != 0 || failed_classes != 0)
     {
-      printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
-	      total_objects - failed_objects, total_objects);
-      util_log_write_errstr (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
-			     total_objects - failed_objects, total_objects);
+      if (failed_objects != 0)
+	{
+	  /* the objects of a failed class are not counted, and the error has been printed in process_class () */
+	  printf (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_FAILED),
+		  total_objects - failed_objects, total_objects);
+	  util_log_write_errstr (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+						 COMPACTDB_MSG_FAILED), total_objects - failed_objects, total_objects);
+	}
       status = 1;
       /*
        * We cannot be sure that all references to deleted objects have been set to NULL, so the addresses of deleted
@@ -914,6 +918,7 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
   if (locator_flush_all_instances (class_, DONT_DECACHE) != NO_ERROR)
     {
       /* the instances are not processed */
+      PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
       failed_classes++;
       er_clear ();
       if (verbose_flag)
@@ -971,6 +976,7 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
       else
 	{
 	  /* the remaining instances are not processed */
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", er_msg ());
 	  failed_classes++;
 	  er_clear ();
 	  break;
@@ -1201,6 +1207,7 @@ disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID 
   HFID *hfid;
   int save_newsize;
   bool has_indexes;
+  bool indexes_updated = true;
 
   assert (oid != NULL);
 
@@ -1238,9 +1245,10 @@ disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID 
       return (0);
     }
 
-  if (has_indexes)
+  if (has_indexes && update_indexes (thread_p, WS_OID (classop), oid, Diskrec) != NO_ERROR)
     {
-      update_indexes (thread_p, WS_OID (classop), oid, Diskrec);
+      /* update the heap as before, but an index key can still refer to a deleted object */
+      indexes_updated = false;
     }
 
   heap_create_update_context (&update_context, hfid, oid, WS_OID (classop), Diskrec, NULL,
@@ -1251,7 +1259,7 @@ disk_update_instance (THREAD_ENTRY * thread_p, MOP classop, DESC_OBJ * obj, OID 
       return (0);
     }
 
-  return 1;
+  return indexes_updated ? 1 : 0;
 }
 
 /*
