@@ -901,6 +901,46 @@ es_os_rename_file_abs (const char *src, const char *dst)
 
 
 /*
+ * es_make_lob_dir_name - make the name of the LOB directory of a table attribute
+ *
+ * return: error code
+ * buf(out): directory name
+ * size(in): size of buf
+ * hpgid, volid, fileid(in): HFID of the table (HFID_AS_ARGS)
+ * attrid(in): attribute id, or -1 to make the keyword that matches the directories of all attributes of the table
+ *
+ * Note: The fields are separated by '_' so that the names of different tables/attributes never prefix each other.
+ *       An attribute-level name never ends in '_', the table-level keyword always does; fileio_lob_remove_matching_dir
+ *       matches a keyword ending in '_' as a prefix and any other keyword exactly.
+ */
+int
+es_make_lob_dir_name (char *buf, size_t size, int hpgid, int volid, int fileid, int attrid)
+{
+  int n;
+
+  if (attrid == -1)
+    {
+      n = snprintf (buf, size, "%d_%d_%d_", hpgid, volid, fileid);
+    }
+  else
+    {
+      assert (attrid >= 0);
+      n = snprintf (buf, size, "%d_%d_%d_%d", hpgid, volid, fileid, attrid);
+    }
+
+  if (n < 0 || (size_t) n >= size)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
+    }
+
+  assert (attrid == -1 || buf[n - 1] != '_');
+
+  return NO_ERROR;
+}
+
+/*
  * xes_posix_get_file_size - get the size of the external file
  *
  * return: file size, or ER_ES_GENERAL
