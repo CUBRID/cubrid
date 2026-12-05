@@ -91,6 +91,7 @@ class mvcctable
     void rv_reactivate_mvccid (MVCCID mvccid);      // not thread safe; restart only
 
     MVCCID get_global_oldest_visible () const;
+    MVCCID get_transaction_lowest_visible (int tran_index) const;
     MVCCID update_global_oldest_visible ();
     void lock_global_oldest_visible ();
     void unlock_global_oldest_visible ();

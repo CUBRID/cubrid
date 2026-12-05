@@ -1848,7 +1848,11 @@
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
 #define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
 
-#define ER_LAST_ERROR                               -1433
+#define ER_LOG_ARCHIVES_HELD_BY_TRAN_SNAPSHOT        -1433
+#define ER_LOG_ARCHIVES_HELD_BY_TRAN_UNDO            -1434
+#define ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES         -1435
+
+#define ER_LAST_ERROR                               -1436
 
 /*
  * CAUTION!

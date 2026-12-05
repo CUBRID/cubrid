@@ -5068,6 +5068,192 @@ logtb_find_largest_lsa (THREAD_ENTRY * thread_p)
 }
 #endif /* ENABLE_UNUSED_FUNCTION */
 
+#if defined (SERVER_MODE)
+/*
+ * logtb_find_tran_of_smallest_lsa - the client transaction whose first log record is the oldest. The log from there
+ *                                   on is kept to roll the transaction back.
+ *
+ * return: transaction index, NULL_TRAN_INDEX if no client transaction has written log
+ *
+ *   trid(out): its transaction identifier
+ *   head_lsa(out): its first log record
+ */
+int
+logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA * head_lsa)
+{
+  int i;
+  int tran_index = NULL_TRAN_INDEX;
+  LOG_TDES *tdes;		/* Transaction descriptor */
+
+  *trid = NULL_TRANID;
+  LSA_SET_NULL (head_lsa);
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+
+  for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+    {
+      if (i == LOG_SYSTEM_TRAN_INDEX)
+	{
+	  continue;
+	}
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes != NULL && tdes->trid != NULL_TRANID && !LSA_ISNULL (&tdes->head_lsa)
+	  && (LSA_ISNULL (head_lsa) || LSA_LT (&tdes->head_lsa, head_lsa)))
+	{
+	  tran_index = i;
+	  *trid = tdes->trid;
+	  LSA_COPY (head_lsa, &tdes->head_lsa);
+	}
+    }
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return tran_index;
+}
+
+/*
+ * logtb_find_tran_of_oldest_mvccid - the client transaction that holds the oldest visible MVCCID back: the one whose
+ *                                    snapshot, or whose own MVCCID, is the oldest. Vacuum cannot pass that MVCCID.
+ *
+ * return: transaction index, NULL_TRAN_INDEX if no client transaction has a snapshot or an MVCCID
+ *
+ *   trid(out): its transaction identifier
+ *   mvccid(out): the MVCCID it holds back
+ *
+ * NOTE: the MVCCIDs are read without synchronization with their owners. The result is good for a report and for
+ *       choosing a transaction to abort by a limit, not for a visibility decision.
+ */
+int
+logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID * mvccid)
+{
+  int i;
+  int tran_index = NULL_TRAN_INDEX;
+  LOG_TDES *tdes;		/* Transaction descriptor */
+  MVCCID tran_mvccid, own_mvccid;
+
+  *trid = NULL_TRANID;
+  *mvccid = MVCCID_NULL;
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+
+  for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+    {
+      if (i == LOG_SYSTEM_TRAN_INDEX)
+	{
+	  continue;
+	}
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes == NULL || tdes->trid == NULL_TRANID)
+	{
+	  continue;
+	}
+
+      tran_mvccid = log_Gl.mvcc_table.get_transaction_lowest_visible (i);
+      own_mvccid = tdes->mvccinfo.id;
+      if (MVCCID_IS_NORMAL (own_mvccid) && (tran_mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (own_mvccid, tran_mvccid)))
+	{
+	  tran_mvccid = own_mvccid;
+	}
+
+      /* A snapshot taken while an older transaction was active starts at the MVCCID of that one. If both are still
+       * here, the owner of the MVCCID is the one to name: the other would hold nothing back without it. */
+      if (tran_mvccid != MVCCID_NULL
+	  && (*mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (tran_mvccid, *mvccid)
+	      || (tran_mvccid == *mvccid && own_mvccid == tran_mvccid)))
+	{
+	  tran_index = i;
+	  *trid = tdes->trid;
+	  *mvccid = tran_mvccid;
+	}
+    }
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return tran_index;
+}
+
+/*
+ * logtb_get_client_of_tran_holding_archives - copy who a transaction that keeps log archives from being removed is
+ *
+ * return: false if the transaction is not at the index any longer
+ *
+ *   tran_index(in):
+ *   trid(in): the transaction that was found at the index
+ *   names(out): its client. names->can_abort tells whether the server may abort it: only an active transaction of
+ *               an ordinary client. A prepared (2PC) transaction waits for its coordinator, and the replication
+ *               clients are not to be disconnected by a log retention limit.
+ *
+ * NOTE: the names are copied under the transaction table lock. A client that leaves, and the next one that registers
+ *       at the index, change them under it.
+ */
+bool
+logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
+					   LOG_TRAN_CLIENT_NAMES * names)
+{
+  LOG_TDES *tdes;
+  bool found = false;
+
+  if (tran_index == LOG_SYSTEM_TRAN_INDEX || tran_index == NULL_TRAN_INDEX)
+    {
+      return false;
+    }
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+
+  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes != NULL && tdes->trid == trid)
+    {
+      strncpy_bufsize (names->db_user, tdes->client.get_db_user ());
+      strncpy_bufsize (names->host_name, tdes->client.get_host_name ());
+      strncpy_bufsize (names->program_name, tdes->client.get_program_name ());
+      names->process_id = tdes->client.process_id;
+      names->client_id = tdes->client_id;
+      names->can_abort = (tdes->state == TRAN_ACTIVE && !BOOT_LOG_REPLICATOR_TYPE (tdes->client.client_type));
+      found = true;
+    }
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return found;
+}
+
+/*
+ * logtb_abort_tran_holding_archives - abort a client transaction that keeps log archives from being removed, the way
+ *                                     killtran does: interrupt it and shut its connection down
+ *
+ * return: true if the transaction was told to abort
+ *
+ *   tran_index(in):
+ *   trid(in): the transaction that was found at the index
+ *   names(in): its client, from logtb_get_client_of_tran_holding_archives
+ *
+ * NOTE: nothing is done if another transaction has taken the index. The connection is shut down only if it is the
+ *       one of the client that was seen, so a client that has come to the index meanwhile is left alone. What is not
+ *       excluded is the same client ending the transaction at this very moment: its connection is closed all the same.
+ */
+bool
+logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
+				   const LOG_TRAN_CLIENT_NAMES * names)
+{
+  LOG_TDES *tdes;
+
+  if (!names->can_abort || names->client_id == -1)
+    {
+      return false;
+    }
+
+  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes == NULL || tdes->trid != trid || tdes->client_id != names->client_id)
+    {
+      return false;
+    }
+
+  logtb_set_tran_index_interrupt (thread_p, tran_index, true);
+  return css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, LOGTB_RETRY_SLAM_MAX_TIMES)
+    == NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
 /*
  * logtb_find_smallest_and_largest_active_pages - smallest and larger active pages
  *
