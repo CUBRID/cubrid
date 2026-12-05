@@ -100,7 +100,8 @@ typedef enum
   S_HEAP_PAGE_SCAN,		/* scans heap pages and queries for page information */
   S_INDX_KEY_INFO_SCAN,		/* scans b-tree and queries for key info */
   S_INDX_NODE_INFO_SCAN,	/* scans b-tree nodes for info */
-  S_DBLINK_SCAN			/* scans dblink */
+  S_DBLINK_SCAN,		/* scans dblink */
+  S_HASH_PROBE_SCAN		/* streaming hash join probe stage */
 } SCAN_TYPE;
 
 typedef struct dblink_scan_id DBLINK_SCAN_ID;
@@ -134,17 +135,19 @@ struct scan_batch_keep
   const PRED_EXPR *pred_expr;
   const void *agg_list;
   const void *proj;
+  const void *proj_prog;
   const void *gby_prog;		/* a hash GROUP BY's mapping: its program and counts (the map itself is made per open) */
   int gby_n_aggs;
   int gby_n_keys;
   bool has_gby;
+  bool has_hbuild;
+  int hbuild_key_cnt;
   bool for_consumer;		/* opened by a consumer (scan_batch_open ()), not by a filter iterator */
+  bool page_is_copy;		/* built for a scan that reads a copy of its pages (EXPR_BATCH_INPUTS.page_is_copy) */
   HEAP_CACHE_ATTRINFO *pred_attr_cache;
   HEAP_CACHE_ATTRINFO *rest_attr_cache;
   const val_descr *vd;		/* the execution's: the constants the leaves resolved through it live as long as it */
-  bool has_rtf;			/* the plan has the runtime filter's term, on the key in rtf_val */
-  bool rtf_is_date;
-  const DB_VALUE *rtf_val;
+  bool has_rtf;			/* the plan was built with runtime filter term(s) */
   const char *declined_why;	/* no plan: the build declined these inputs, and why -- the next open from the same
 				 * inputs goes to the row path without building again */
 };
@@ -192,6 +195,7 @@ struct heap_scan_id
   size_t batch_copy_cap;
   struct access_spec_node *batch_spec;	/* the spec the batch was opened on: scan_end_scan () parks the plan in its
 					 * keep (SCAN_BATCH_KEEP); NULL frees it */
+  struct xasl_node *batch_rtf_xasl;	/* XASL node owning rtf_list for batch filter iterator accounting, or NULL */
 
   /* sector-based heap scan (CBRD-28043): the scan reads the page bitmap its open took (after the statement's
    * snapshot) in file order instead of following the page links; a rewind walks the same bitmap again, unless the
@@ -246,6 +250,7 @@ struct parallel_heap_scan_id
   char *batch_copy;
   size_t batch_copy_cap;
   struct access_spec_node *batch_spec;
+  struct xasl_node *batch_rtf_xasl;
   /* the sector-based heap scan fields of heap_scan_id, in the same place (a scan goes between the two layouts:
    * the parallel fields below must survive a serial open, e.g. the trace storage across partitions) */
   bool sector_order;
@@ -432,6 +437,8 @@ struct indx_scan_id
 				 * windows start after the first lookup */
   bool min_max_only_desc_pass;	/* a pass of a min/max only scan that reads the MIN/MAX aggregates' column descending:
 				 * it takes MAX from its first row, so it reads the key ranges from the last */
+  bool min_max_one_key;		/* a pass of a min/max only scan over a covering index reads one key: set by the
+				 * executor only when no condition outside the index can reject the scan's rows */
   int nl_slice_cnt;		/* OIDs of the next outer row, read from the index when a batched nested-loop join
 				 * collected the row; -1: none, the scan reads the index */
   OID *nl_slice;		/* ... and where they are */
@@ -501,6 +508,7 @@ struct parallel_index_scan_id
   int ahead_limit;		/* mirror of INDX_SCAN_ID::ahead_limit */
   bool ahead_single;		/* mirror of INDX_SCAN_ID::ahead_single */
   bool min_max_only_desc_pass;	/* mirror of INDX_SCAN_ID::min_max_only_desc_pass */
+  bool min_max_one_key;		/* mirror of INDX_SCAN_ID::min_max_one_key */
   int nl_slice_cnt;		/* mirror of INDX_SCAN_ID::nl_slice_cnt */
   OID *nl_slice;		/* mirror of INDX_SCAN_ID::nl_slice */
   int nl_slice_ahead;		/* mirror of INDX_SCAN_ID::nl_slice_ahead */
@@ -580,7 +588,6 @@ struct llist_scan_id
   regu_variable_list_node *rest_regu_list;	/* regulator variable list */
   QFILE_TUPLE_RECORD *tplrecp;	/* tuple record pointer; output param */
   HASH_LIST_SCAN hlsid;		/* for hash scan */
-  bool is_read_only;		/* flag; when set, does not latch write */
 };
 
 typedef struct showstmt_scan_id SHOWSTMT_SCAN_ID;
@@ -800,7 +807,7 @@ extern int scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				/* fields of LLIST_SCAN_ID */
 				QFILE_LIST_ID * list_id, regu_variable_list_node * regu_list_pred, PRED_EXPR * pr,
 				regu_variable_list_node * regu_list_rest, regu_variable_list_node * regu_list_build,
-				regu_variable_list_node * regu_list_probe, int hash_list_scan_yn, bool is_read_only);
+				regu_variable_list_node * regu_list_probe, int hash_list_scan_yn);
 extern int scan_open_showstmt_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				    /* fields of SCAN_ID */
 				    int grouped, QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval,
@@ -858,23 +865,25 @@ namespace cubxasl
   struct aggregate_list_node;
 }
 struct valptr_list_node;
-/* a heap scan whose rows go on row by row (a join, a subquery, ...): its filter run a chunk at a time inside
- * scan_next_scan (); true when it does */
+/* a heap scan whose rows go on row by row (a join, a subquery, ...): its filter (and any pushed hash-join RTFs on
+ * xasl->rtf_list) run a chunk at a time inside scan_next_scan (); true when it does */
 extern bool scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
-				    val_descr * vd);
+				    struct xasl_node *xasl, val_descr * vd);
 /* the same for a parallel worker's scan, whose rows go through the rows node (scan_batch_rows_consume ()) */
 extern bool scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
-				  val_descr * vd);
+				  struct xasl_node *xasl, val_descr * vd);
 extern bool scan_batch_retry_as_filter (SCAN_ID * scan_id);
 /* the heap scan's data filter compiled now, as its first row would compile it: before the block's programs are
  * settled for a page batch, which share the filter's values */
 extern void scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
-/* the consumer's block: a hash join's runtime filter on it (xasl->rtf) becomes the plan's last filter term; proj is
+/* the consumer's block: any hash join runtime filters on it (xasl->rtf_list) become trailing filter terms; proj is
  * a projecting block's output list (its program settled), whose columns the plan computes as vectors.  The spec
  * keeps the plan between the scan's opens (SCAN_BATCH_KEEP) */
+struct expr_batch_hbuild_map;
 extern int scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
-			    const struct xasl_node *xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
-			    const struct expr_batch_gby_map *gby, const struct valptr_list_node *proj);
+			    struct xasl_node *xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
+			    const struct expr_batch_gby_map *gby, const struct valptr_list_node *proj,
+			    const struct expr_batch_hbuild_map *hbuild);
 /* the spec's kept plan and what the scan still holds of the batch, for good: the end of the execution
  * (qexec_clear_xasl ()), on the thread that executed the clone */
 extern void scan_batch_keep_free (THREAD_ENTRY * thread_p, struct access_spec_node *spec);
