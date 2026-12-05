@@ -361,8 +361,6 @@ namespace cubthread
       entry *m_px_orig_thread_entry;
       bool m_uses_px_stats;
 
-      bool m_skip_end_resource_tracks_in_recycle;
-
       /* OOS value chains published by the current logical heap-record insert, in insert order: head
        * OOS OID plus the identity stamp the chain was created with (CBRD-26950). The HA applier's
        * stub fixup rewrites both fields of each OOS inline stub from these pairs, so the slave's

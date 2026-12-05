@@ -15804,6 +15804,8 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   else
     {
       length = CAST_BUFLEN (*ptr_varvals - buf->buffer - header_size);
+      /* the low 2 bits of a VOT offset are flags (OR_VAR_FLAG_MASK): an unaligned offset would be read as one */
+      assert ((length & OR_VAR_FLAG_MASK) == 0);
       if (oos_plan != nullptr && oos_plan->selected)
 	{
 	  assert (oos_plan->reused || (dbvalue != NULL && db_value_is_null (dbvalue) != true));
@@ -16009,6 +16011,7 @@ heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
       else
 	{
 	  const int end_of_vot_offset = CAST_BUFLEN (ptr_varvals - buf->buffer - header_size);
+	  assert ((end_of_vot_offset & OR_VAR_FLAG_MASK) == 0);
 	  or_put_offset_internal (buf, OR_SET_VAR_LAST_ELEMENT (end_of_vot_offset), offset_size);
 	}
 

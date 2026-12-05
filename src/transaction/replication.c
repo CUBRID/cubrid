@@ -624,7 +624,21 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	}
       else
 	{
+	  /* every OOS insert pushes its LSA before its replication record is added; without one this record would
+	   * keep the LSA of an earlier use of the slot, and the applier would read another log record as the chunk */
 	  assert (false);
+	  if (repl_rec->repl_data != NULL)
+	    {
+	      free_and_init (repl_rec->repl_data);
+	    }
+	  repl_rec->length = 0;
+	  if (class_name != NULL)
+	    {
+	      free_and_init (class_name);
+	    }
+	  error = ER_REPL_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "no OOS insert LSA to replicate");
+	  return error;
 	}
       break;
     case RVREPL_OOS_REUSE:
