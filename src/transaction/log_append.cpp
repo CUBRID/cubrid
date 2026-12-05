@@ -1502,6 +1502,14 @@ prior_lsa_next_record_internal (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LO
       /* for correct checkpoint, this state change must be done under the protection of prior_lsa_mutex */
       tdes->state = TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE;
     }
+  else if (node->log_header.type == LOG_2PC_PREPARE)
+    {
+      /* for correct checkpoint, this state change must be done under the protection of prior_lsa_mutex. otherwise a
+       * checkpoint taken after the record got its LSA could save the transaction as active, and restart would take it
+       * as a loser instead of restoring it as prepared: its undo stops at this record (an assert in debug builds), so
+       * the abort keeps the changes of the branch. */
+      tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
+    }
   else if (node->log_header.type == LOG_SYSOP_END)
     {
       /* reset tdes->rcv.sysop_start_postpone_lsa and tdes->rcv.atomic_sysop_start_lsa, if this system op is not nested.
