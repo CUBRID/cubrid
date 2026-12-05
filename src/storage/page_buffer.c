@@ -3019,6 +3019,9 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
       if (pgbuf_remove_thrd_holder (thread_p, holder) != NO_ERROR)
 	{
 	  /* We unfixed the page, but failed to remove holder entry; consider the page as unfixed */
+#if !defined (NDEBUG)
+	  thread_p->get_pgbuf_tracker ().decrement (*pgptr_p, fix_count);
+#endif /* !NDEBUG */
 	  *pgptr_p = NULL;
 
 	  /* shouldn't happen */
@@ -3035,6 +3038,10 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
       /* register as first blocker */
       if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_WRITE, fix_count, true) != NO_ERROR)
 	{
+	  /* the page was already unfixed above; release the fixes this thread recorded for it */
+#if !defined (NDEBUG)
+	  thread_p->get_pgbuf_tracker ().decrement (*pgptr_p, fix_count);
+#endif /* !NDEBUG */
 	  *pgptr_p = NULL;	/* we didn't get a new latch */
 	  thread_p->wait_for_latch_promote = false;
 	  return ER_FAILED;
