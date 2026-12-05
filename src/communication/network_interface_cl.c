@@ -9624,6 +9624,65 @@ btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p)
 }
 
 /*
+ * btree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				  multi-column index
+ *   return: error code
+ *   btid(in): index
+ *   key(out): the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ *   find_min_key(in): nonzero for the smallest key, zero for the largest
+ */
+int
+btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
+{
+#if defined(CS_MODE)
+  int error;
+  OR_ALIGNED_BUF (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  char *reply_data = NULL;
+  int reply_data_size = 0;
+
+  db_make_null (key);
+
+  ptr = or_pack_btid (request, btid);
+  ptr = or_pack_int (ptr, find_min_key);
+
+  error = net_client_request2 (NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			       OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &reply_data, &reply_data_size);
+  if (error == NO_ERROR)
+    {
+      ptr = or_unpack_int (reply, &reply_data_size);
+      ptr = or_unpack_int (ptr, &error);
+      if (error == NO_ERROR && reply_data != NULL && reply_data_size > 0)
+	{
+	  DB_VALUE unpacked;
+
+	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
+	  db_make_null (&unpacked);
+	  (void) or_unpack_value (reply_data, &unpacked);
+	  error = pr_clone_value (&unpacked, key);
+	  pr_clear_value (&unpacked);
+	}
+    }
+  if (reply_data != NULL)
+    {
+      free_and_init (reply_data);
+    }
+  return error;
+#else /* CS_MODE */
+  int error;
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xbtree_get_min_or_max_key (thread_p, btid, key, find_min_key);
+
+  exit_server (*thread_p);
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
  * db_local_transaction_id -
  *
  * return:
