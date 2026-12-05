@@ -121,8 +121,8 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_RECOVERY_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
-# A _db_serial row reaches OOS only on small pages, so this binary owns oosserialdb, created with 4K pages
-# (fixture in the parent directory).
+# A _db_serial row reaches OOS only on small pages, so the serial binaries share oosserialdb, created with
+# 4K pages (fixture in the parent directory).
 add_test(NAME test_oos_sql_serial COMMAND test_oos_sql_serial)
 set_tests_properties(
   test_oos_sql_serial

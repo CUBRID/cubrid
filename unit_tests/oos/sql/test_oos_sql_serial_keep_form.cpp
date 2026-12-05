@@ -33,6 +33,10 @@
  * NEXT VALUE did. The DDL merge test issues the NEXT VALUE on the server between the ALTER SERIAL, which leaves its
  * row in the workspace, and the commit that flushes it, so the branch runs without a second session.
  *
+ * The tests run in SA mode only. There NEXT VALUE always holds the serial's X_LOCK, so the SERVER_MODE branches of
+ * serial_update_serial_object () (own system operation, flush mark, replication) are not reached, and the DDL merge
+ * tests model a NEXT VALUE of the DDL's own transaction, not a second session that races it.
+ *
  * A comment is at most 1024 bytes, so the row reaches OOS only on small pages; this binary shares oosserialdb,
  * created with 4K pages.
  */
@@ -62,7 +66,7 @@ namespace
 {
   const char *SERIAL_DB_NAME = "oosserialdb";
 
-  const char *const SERIAL_NAMES[] = { "s_keep_stub", "s_keep_cached", "s_merge_inline", "s_merge_oos" };
+  const char *const SERIAL_NAMES[] = { "s_keep_stub", "s_keep_cached", "s_merge_inline", "s_merge_oos", "s_merge_first" };
 
   /* CUBRID compresses long strings, so a repetitive comment would stay inline. */
   std::string
@@ -577,6 +581,58 @@ TEST_F (OosSqlSerialKeepForm, AlterOverAConcurrentNextValueWritesAnOosRowInline)
   ASSERT_EQ (serial_oos_record_count (), oos_records_at_start + 1);
 
   ASSERT_NO_FATAL_FAILURE (alter_over_a_concurrent_next_value (name, comment, oos_records_at_start));
+}
+
+/*
+ * The first NEXT VALUE of a serial leaves current_val as it is and sets started from 0 to 1. An ALTER that read the
+ * row before it carries started 0, so the merge must take started from the page too: a row written back with
+ * started 0 would issue current_val, 1, again.
+ */
+TEST_F (OosSqlSerialKeepForm, AlterOverTheFirstNextValueKeepsStartedFromThePage)
+{
+  const char *name = "s_merge_first";
+  const std::string comment = incompressible_comment (1000);
+  ASSERT_NO_FATAL_FAILURE (create_serial (name, "NOCACHE", comment));
+
+  serial_row before;
+  ASSERT_NO_FATAL_FAILURE (read_serial_row (name, before));
+  ASSERT_TRUE (before.found && before.readable);
+  ASSERT_EQ (before.current_val, 1);
+  ASSERT_EQ (before.started, 0);
+
+  ASSERT_GE (exec_sql ((std::string ("ALTER SERIAL ") + name + " INCREMENT BY 10").c_str ()), 0)
+      << db_error_string (1);
+  serial_row unflushed;
+  ASSERT_NO_FATAL_FAILURE (read_serial_row (name, unflushed));
+  ASSERT_EQ (unflushed.increment_val, 1) << "the ALTER was written at once; the test would not reach the merge";
+
+  /* issued on the server, without the query that would first flush the workspace */
+  OID oid = before.oid;
+  DB_VALUE issued;
+  db_make_null (&issued);
+  ASSERT_EQ (serial_get_next_value (&issued, &oid, 0, 1, GENERATE_SERIAL), NO_ERROR) << er_msg ();
+  EXPECT_EQ (value_as_int (&issued), 1);
+  pr_clear_value (&issued);
+  serial_row issued_row;
+  ASSERT_NO_FATAL_FAILURE (read_serial_row (name, issued_row));
+  ASSERT_EQ (issued_row.current_val, 1);
+  ASSERT_EQ (issued_row.started, 1);
+
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR) << er_msg ();
+
+  serial_row merged;
+  ASSERT_NO_FATAL_FAILURE (read_serial_row (name, merged));
+  ASSERT_TRUE (merged.found);
+  ASSERT_TRUE (merged.readable);
+  EXPECT_EQ (merged.current_val, 1);
+  EXPECT_EQ (merged.started, 1) << "the merge branch did not keep started from the page";
+  EXPECT_EQ (merged.increment_val, 10) << "the ALTER was lost";
+  EXPECT_FALSE (merged.has_oos);
+  EXPECT_EQ (merged.comment, comment);
+  EXPECT_EQ (serial_oos_record_count (), oos_records_at_start);
+
+  EXPECT_EQ (next_value (name), 11) << "the value issued before the ALTER was issued again";
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
 }
 
 int
