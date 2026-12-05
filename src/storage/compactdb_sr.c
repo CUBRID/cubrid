@@ -37,6 +37,8 @@
 #include "dbtype.h"
 #include "boot_sr.h"
 #include "locator_sr.h"
+#include "log_manager.h"
+#include "heap_oos.hpp"
 #include "set_object.h"
 #include "xserver_interface.h"
 #include "server_interface.h"
@@ -97,6 +99,8 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	HEAP_SCANCACHE scan_cache;
 
 	ref_oid = db_get_oid (value);
+	/* heap_get_visible_version fills the class only when it is NULL */
+	OID_SET_NULL (&ref_class_oid);
 
 	if (OID_ISNULL (ref_oid))
 	  {
@@ -502,6 +506,182 @@ end:
   return ret;
 }
 
+
+#if defined (SA_MODE)
+/*
+ * compact_rewrite_needed () - whether the standalone compactdb must rewrite a row
+ *    return: true when a reference was set to NULL or the row is not in the last representation
+ *    attr_info(in): the values of the row
+ *    n_atts_id(in): the number of attributes whose reference was set to NULL
+ *
+ * Note: The same rule as process_object () of the client-server compactdb.
+ */
+static bool
+compact_rewrite_needed (const HEAP_CACHE_ATTRINFO * attr_info, int n_atts_id)
+{
+  return (n_atts_id > 0
+	  || (attr_info->read_classrepr != NULL && attr_info->last_classrepr != NULL
+	      && attr_info->read_classrepr->id != attr_info->last_classrepr->id));
+}
+
+/*
+ * compact_force_row () - write a row of the standalone compactdb in one system operation
+ *    return: NO_ERROR or error code
+ *
+ * Note: When the write fails, the system operation is aborted, so the row, its OOS chains and its index entries stay
+ *       as they were. When it succeeds, the operation is attached to the transaction, and its postpones run at commit.
+ */
+static int
+compact_force_row (THREAD_ENTRY * thread_p, const HFID * hfid, OID * oid, HEAP_CACHE_ATTRINFO * attr_info,
+		   ATTR_ID * atts_id, int n_atts_id, HEAP_SCANCACHE * upd_scancache, RECDES * copy_recdes)
+{
+  int force_count = 0;
+  int error_code;
+#if !defined (NDEBUG)
+  int sysop_level;
+#endif
+
+  log_sysop_start (thread_p);
+#if !defined (NDEBUG)
+  sysop_level = log_get_system_op_level (thread_p);
+#endif
+  /* Foreign keys are not checked: the rewrite changes no key value, and a reference that it sets to NULL cannot
+   * violate a foreign key. The standalone loaddb loads rows without the check, so such a row can have no parent. */
+  error_code =
+    locator_attribute_info_force (thread_p, hfid, oid, attr_info, atts_id, n_atts_id, LC_FLUSH_UPDATE,
+				  SINGLE_ROW_UPDATE, upd_scancache, &force_count, true, REPL_INFO_TYPE_RBR_NORMAL,
+				  DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL, UPDATE_INPLACE_CURRENT_MVCCID,
+				  copy_recdes, LOCATOR_LOCK_AT_SELECT);
+  /* the update ends every system operation it starts, so the one of this row is still the innermost */
+  assert (log_get_system_op_level (thread_p) == sysop_level);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      /* drop the OOS insert state of the failed row, as the other callers do */
+      (void) heap_oos_begin_insert_publication (thread_p);
+      log_sysop_abort (thread_p);
+    }
+  else
+    {
+      log_sysop_attach_to_outer (thread_p);
+    }
+
+  return error_code;
+}
+
+/*
+ * xboot_compact_rewrite_instance () - rewrite an instance in the last representation of its class, for the standalone
+ *				       compactdb
+ *    return: NO_ERROR or error code
+ *    hfid(in): the heap of the class
+ *    class_oid(in): the class of the instance
+ *    oid(in): the instance
+ *
+ * Note: The attribute layer lays out the row, as it does for an UPDATE and for the client-server compactdb, so a
+ *       large variable value moves to OOS and a non-system-class row that would need REC_BIGONE is rejected with
+ *       ER_HEAP_OOS_OVERPASS_MAXOBJ_SIZE before anything is written (CBRD-27924). A reference to an object that no
+ *       longer exists is set to NULL. The row is updated in place; the chains its old version referenced and the new
+ *       one does not are reclaimed when the transaction commits.
+ *
+ *       A row that has no reference to clear and is already in the last representation is not written. The writes
+ *       of a row are in one system operation (compact_force_row), so a failed row stays as it was.
+ *
+ *       The client reaches this function through boot_compact_rewrite_instance (), which enters the server, so the
+ *       attribute layer reads every reference, also one in a collection, as an OID.
+ */
+int
+xboot_compact_rewrite_instance (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid)
+{
+  HEAP_SCANCACHE upd_scancache;
+  HEAP_CACHE_ATTRINFO attr_info;
+  HEAP_GET_CONTEXT context;
+  HEAP_ATTRVALUE *value;
+  RECDES copy_recdes;
+  SCAN_CODE scan_code;
+  ATTR_ID *atts_id = NULL;
+  int n_atts_id = 0, i;
+  int error_code = NO_ERROR;
+  bool attr_info_started = false;
+
+  assert (hfid != NULL && class_oid != NULL && oid != NULL);
+
+  error_code = heap_scancache_start_modify (thread_p, &upd_scancache, hfid, class_oid, SINGLE_ROW_UPDATE, NULL);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  error_code = heap_attrinfo_start (thread_p, class_oid, -1, NULL, &attr_info);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto end;
+    }
+  attr_info_started = true;
+
+  /* the stored record, with its OOS stubs: the attribute layer reads their values, and the update compares them
+   * with the new record to reclaim the chains it drops */
+  copy_recdes.data = NULL;
+  heap_init_get_context (thread_p, &context, oid, class_oid, &copy_recdes, &upd_scancache, COPY, NULL_CHN,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  scan_code = heap_get_last_version (thread_p, &context);
+  heap_clean_get_context (thread_p, &context);
+  if (scan_code != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto end;
+    }
+
+  error_code = heap_attrinfo_read_dbvalues (thread_p, oid, &copy_recdes, &attr_info);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto end;
+    }
+
+  atts_id = (ATTR_ID *) db_private_alloc (thread_p, MAX (attr_info.num_values, 1) * sizeof (ATTR_ID));
+  if (atts_id == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      goto end;
+    }
+
+  for (i = 0, value = attr_info.values; i < attr_info.num_values; i++, value++)
+    {
+      int changed = process_value (thread_p, &value->dbvalue);
+      if (changed > 0)
+	{
+	  value->state = HEAP_WRITTEN_ATTRVALUE;
+	  atts_id[n_atts_id++] = value->attrid;
+	}
+      else if (changed != NO_ERROR)
+	{
+	  error_code = changed;
+	  goto end;
+	}
+    }
+
+  if (compact_rewrite_needed (&attr_info, n_atts_id))
+    {
+      error_code =
+	compact_force_row (thread_p, hfid, oid, &attr_info, atts_id, n_atts_id, &upd_scancache, &copy_recdes);
+    }
+
+end:
+  if (atts_id != NULL)
+    {
+      db_private_free_and_init (thread_p, atts_id);
+    }
+  if (attr_info_started)
+    {
+      heap_attrinfo_end (thread_p, &attr_info);
+    }
+  heap_scancache_end_modify (thread_p, &upd_scancache);
+
+  return error_code;
+}
+#endif /* SA_MODE */
 
  /*
   * boot_compact_db - compact specified classes
