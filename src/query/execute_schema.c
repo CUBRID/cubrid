@@ -10534,6 +10534,12 @@ do_supplemental_create_select_name (DB_OBJECT * class_obj, string_buffer & name)
       return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
     }
 
+  if (strchr (owner_name, ']') != NULL)
+    {
+      /* the SQL grammar rejects ']' in a name, but a user made by au_add_user () can have it; "[...]" cannot hold it */
+      return ER_FAILED;
+    }
+
   name ("[%s].[%s]", owner_name, sm_remove_qualifier_name (class_name));
   return NO_ERROR;
 }
@@ -10614,8 +10620,8 @@ do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
     {
       if (create_index->info.index.index_name == NULL)
 	{
-	  /* the server names it, and the CREATE INDEX text could not carry the name. No statement that succeeds was
-	   * found to give such an index, so leave the DDL to the end of the statement */
+	  /* the grammar requires the name of an index of CREATE TABLE; this is only a guard, as the server would name
+	   * it and the CREATE INDEX text could not carry the name */
 	  return;
 	}
     }
