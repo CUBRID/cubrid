@@ -6773,19 +6773,36 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
   if ((from_copyarea || from_workspace) && catcls_Enable && !OID_IS_ROOTOID (class_oid)
       && !oid_is_system_class (class_oid) && (*record)->length > 0)
     {
-      bool needs_preparation;
+      bool needs_preparation = false;
+      bool relocated = false;
+      /* validates the header of a received record before anything decodes it */
       int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
       if (error != NO_ERROR)
 	{
 	  return error;
 	}
-      if (needs_preparation)
+      /* A client flush can carry a LOB outside the column directory of the class (CBRD-27892). The log
+       * applier does not handle LOBs (obt_apply_assignments ()), so their paths are not on this host. */
+      if (from_workspace && !LOG_CHECK_LOG_APPLIER (thread_p))
+	{
+	  assert (received != nullptr);
+	  error = heap_relocate_workspace_lobs (thread_p, class_oid, *record, received, &relocated);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+      /* a relocation rebuilt the record into RECEIVED, as a preparation does */
+      if (needs_preparation && !relocated)
 	{
 	  error = heap_prepare_oos_record (thread_p, class_oid, *record, received);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
+	}
+      if (needs_preparation || relocated)
+	{
 	  *converted = received->get_recdes ();
 	  *record = converted;
 	  pending = received;

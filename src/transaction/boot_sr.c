@@ -117,8 +117,6 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces"
-
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
 {
