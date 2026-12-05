@@ -16674,6 +16674,101 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
 }
 
 /*
+ * qo_cast_keeps_value () - does a cast give every value of its operand back as it is?
+ *   return: true for a widening of the same kind of value
+ *   cast(in): PT_CAST expression
+ *   arg(in): its operand
+ *
+ * Note: an integer into an integer type at least as wide, and a VARCHAR, or a CHAR constant, into a VARCHAR at
+ *	 least as long, of the same collation and codeset. Such a cast is what makes the members of a UNION ALL
+ *	 view one type (CBRD-28538). A cast that converts between kinds, shortens, pads (CHAR) or changes the
+ *	 collation may change the value or how it compares, and is kept.
+ */
+static bool
+qo_cast_keeps_value (PT_NODE * cast, PT_NODE * arg)
+{
+  PT_TYPE_ENUM to = cast->type_enum;
+  PT_NODE *to_type;
+  PT_COLL_INFER arg_coll, cast_coll;
+  int to_prec, from_prec;
+
+  switch (arg->type_enum)
+    {
+    case PT_TYPE_SMALLINT:
+      return (to == PT_TYPE_SMALLINT || to == PT_TYPE_INTEGER || to == PT_TYPE_BIGINT);
+    case PT_TYPE_INTEGER:
+      return (to == PT_TYPE_INTEGER || to == PT_TYPE_BIGINT);
+    case PT_TYPE_BIGINT:
+      return (to == PT_TYPE_BIGINT);
+    case PT_TYPE_VARCHAR:
+    case PT_TYPE_CHAR:
+      break;
+    default:
+      return false;
+    }
+
+  if (to != PT_TYPE_VARCHAR || (arg->type_enum == PT_TYPE_CHAR && arg->node_type != PT_VALUE))
+    {
+      return false;
+    }
+
+  /* the same collation: a column's is fixed, a constant's follows the column it is compared with */
+  if (!pt_get_collation_info (arg, &arg_coll) || !pt_get_collation_info (cast, &cast_coll)
+      || arg_coll.codeset != cast_coll.codeset
+      || (arg_coll.coerc_level == PT_COLLATION_NOT_COERC && arg_coll.coll_id != cast_coll.coll_id))
+    {
+      return false;
+    }
+
+  to_type = (cast->info.expr.cast_type != NULL) ? cast->info.expr.cast_type : cast->data_type;
+  if (to_type == NULL)
+    {
+      return false;
+    }
+  to_prec = to_type->info.data_type.precision;
+  if (to_prec == TP_FLOATING_PRECISION_VALUE)
+    {
+      return true;
+    }
+
+  if (arg->data_type != NULL)
+    {
+      from_prec = arg->data_type->info.data_type.precision;
+    }
+  else if (arg->node_type == PT_VALUE && !DB_IS_NULL (&arg->info.value.db_value))
+    {
+      from_prec = db_get_string_length (&arg->info.value.db_value);
+    }
+  else
+    {
+      return false;
+    }
+
+  return (from_prec != TP_FLOATING_PRECISION_VALUE && from_prec <= to_prec);
+}
+
+/*
+ * qo_strip_value_preserving_cast () - a predicate operand without the casts that keep its values
+ *   return: the operand under such casts, or node itself
+ *   node(in): an operand of a predicate
+ *
+ * Note: the selectivity estimators read the statistics and the histogram of a bare column only (qo_classify ());
+ *	 a column under a cast that keeps its values has the same distribution, and a constant under one the same
+ *	 value. The predicate itself is not changed.
+ */
+static PT_NODE *
+qo_strip_value_preserving_cast (PT_NODE * node)
+{
+  while (node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+	 && node->info.expr.arg1 != NULL && qo_cast_keeps_value (node, node->info.expr.arg1))
+    {
+      node = node->info.expr.arg1;
+    }
+
+  return node;
+}
+
+/*
  * qo_expr_selectivity () -
  *   return: double
  *   env(in): optimizer environment
@@ -16683,7 +16778,7 @@ double
 qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
   double lhs_selectivity, rhs_selectivity, selectivity, total_selectivity;
-  PT_NODE *node;
+  PT_NODE *node, *nf_arg;
   bool not_null_calculated = false;
 
   QO_ASSERT (env, pt_expr != NULL);
@@ -16836,9 +16931,10 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PT_IS_NULL:
 	  env->sel_hist_fallback = true;
-	  if (node->info.expr.arg1->node_type == PT_NAME && node->info.expr.arg1->info.name.null_frequency >= 0.0)
+	  nf_arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+	  if (nf_arg->node_type == PT_NAME && nf_arg->info.name.null_frequency >= 0.0)
 	    {
-	      selectivity = node->info.expr.arg1->info.name.null_frequency;
+	      selectivity = nf_arg->info.name.null_frequency;
 	    }
 	  else
 	    {
@@ -16849,9 +16945,10 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PT_IS_NOT_NULL:
 	  env->sel_hist_fallback = true;
-	  if (node->info.expr.arg1->node_type == PT_NAME && node->info.expr.arg1->info.name.null_frequency >= 0.0)
+	  nf_arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+	  if (nf_arg->node_type == PT_NAME && nf_arg->info.name.null_frequency >= 0.0)
 	    {
-	      selectivity = node->info.expr.arg1->info.name.null_frequency;
+	      selectivity = nf_arg->info.name.null_frequency;
 	    }
 	  else
 	    {
@@ -16886,8 +16983,8 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	    /* a qualified reference kept as a PT_DOT_ chain resolves to its terminal name node --
 	     * the same unwrap the histogram readers apply, so the correction cannot be skipped
 	     * for an argument whose estimate was histogram-based */
-	    PT_NODE *corr_arg1 = pt_get_end_path_node (node->info.expr.arg1);
-	    PT_NODE *corr_arg2 = pt_get_end_path_node (node->info.expr.arg2);
+	    PT_NODE *corr_arg1 = pt_get_end_path_node (qo_strip_value_preserving_cast (node->info.expr.arg1));
+	    PT_NODE *corr_arg2 = pt_get_end_path_node (qo_strip_value_preserving_cast (node->info.expr.arg2));
 
 	    bool nf1_known = (corr_arg1 != NULL && corr_arg1->node_type == PT_NAME
 			      && corr_arg1->info.name.null_frequency >= 0.0);
@@ -16941,8 +17038,9 @@ qo_like_selectivity (QO_ENV * env, PT_NODE * pt_expr)
    * this function (fed to the LIKE estimator with a NULL or stale pattern, so it
    * degraded to the LIKE default selectivity) and once through its own operator
    * case in the caller. */
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   if (lhs && rhs)
     {
@@ -17008,8 +17106,9 @@ qo_rlike_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   fallback = (double) prm_get_float_value (PRM_ID_LIKE_TERM_SELECTIVITY);
   selectivity = fallback;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   if (lhs == NULL || rhs == NULL)
     {
@@ -17240,8 +17339,9 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
@@ -17570,8 +17670,9 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
@@ -17706,6 +17807,8 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 static DB_VALUE *
 qo_between_range_arg_value (QO_ENV * env, PT_NODE * arg)
 {
+  /* a constant under a cast that keeps its value is that value */
+  arg = qo_strip_value_preserving_cast (arg);
   if (arg == NULL)
     {
       return NULL;
@@ -17921,7 +18024,7 @@ qo_between_selectivity (QO_ENV * env, PT_NODE * pt_expr)
    * complement is not a single range. Estimating it from the histogram is what keeps
    * 'attr NOT BETWEEN a AND b' from being a flat 1 - DEFAULT_BETWEEN_SELECTIVITY (0.99)
    * regardless of the data (the caller inverts this result for PT_NOT_BETWEEN). */
-  lhs = pt_expr->info.expr.arg1;
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   if (qo_classify (lhs) == PC_ATTR)
     {
       arg1_val = qo_between_range_arg_value (env, and_node->info.expr.arg1);
@@ -17993,7 +18096,7 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *range_node;
   PT_OP_TYPE op_type;
 
-  lhs = pt_expr->info.expr.arg1;
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
 
   pc2 = qo_classify (lhs);
 
@@ -18045,8 +18148,8 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       op_type = range_node->info.expr.op;
       QO_ASSERT (env, pt_is_between_range_op (op_type));
 
-      arg1 = range_node->info.expr.arg1;
-      arg2 = range_node->info.expr.arg2;
+      arg1 = qo_strip_value_preserving_cast (range_node->info.expr.arg1);
+      arg2 = qo_strip_value_preserving_cast (range_node->info.expr.arg2);
 
       pc_arg1 = qo_classify (arg1);
       pc1 = pc_arg1;
@@ -18209,7 +18312,7 @@ qo_all_some_in_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *arg1, *arg2;
 
   /* To avoid repeated dereferencing */
-  arg1 = pt_expr->info.expr.arg1;
+  arg1 = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   arg2 = pt_expr->info.expr.arg2;
 
   /* determine the class of each side of the range */
