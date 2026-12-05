@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <algorithm>
 
 #include "slotted_page.h"
 
@@ -182,7 +183,6 @@ static int spage_get_saved_spaces_by_other_trans (THREAD_ENTRY * thread_p, SPAGE
 static int spage_get_total_saved_spaces (THREAD_ENTRY * thread_p, SPAGE_HEADER * page_header_p, PAGE_PTR page_p);
 static int spage_max_space_for_new_record_internal (SPAGE_HEADER * page_header_p, int total_saved);
 static void spage_dump_saved_spaces_by_other_trans (THREAD_ENTRY * thread_p, FILE * fp, VPID * vpid);
-static int spage_compare_slot_offset (const void *arg1, const void *arg2);
 static bool spage_is_slotted_page_type (PAGE_TYPE ptype);
 
 static int spage_check_space (THREAD_ENTRY * thread_p, PAGE_PTR page_p, SPAGE_HEADER * page_header_p, int space);
@@ -1137,26 +1137,6 @@ spage_initialize (THREAD_ENTRY * thread_p, PAGE_PTR page_p, INT16 slot_type, uns
 }
 
 /*
- * spage_compare_slot_offset () - Compare the location (offset) of slots
- *   return: s1 - s2
- *   s1(in): slot 1
- *   s2(in): slot 2
- */
-static int
-spage_compare_slot_offset (const void *arg1, const void *arg2)
-{
-  SPAGE_SLOT **s1, **s2;
-
-  assert (arg1 != NULL);
-  assert (arg2 != NULL);
-
-  s1 = (SPAGE_SLOT **) arg1;
-  s2 = (SPAGE_SLOT **) arg2;
-
-  return ((*s1)->offset_to_record - (*s2)->offset_to_record);
-}
-
-/*
  * spage_is_slotted_page_type () - Whether or not a slotted page type
  *   return: yes - true, no - false
  *
@@ -1192,7 +1172,8 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 {
   SPAGE_HEADER *page_header_p;
   SPAGE_SLOT *slot_p;
-  SPAGE_SLOT **slot_array = NULL;
+  /* offset_to_record in the upper 16 bits and the slot id in the lower 16 bits, so the keys sort by offset */
+  unsigned int slot_keys[IO_MAX_PAGE_SIZE / sizeof (SPAGE_SLOT)];
   int to_offset;
   int i, j;
   PAGE_TYPE ptype;
@@ -1207,15 +1188,14 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 
   if (page_header_p->num_records > 0)
     {
-      slot_array = (SPAGE_SLOT **) calloc ((unsigned int) (page_header_p->num_slots), sizeof (SPAGE_SLOT *));
-      if (slot_array == NULL)
+      if (page_header_p->num_slots > SPAGE_DB_PAGESIZE / (int) sizeof (SPAGE_SLOT))
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (page_header_p->num_slots) * sizeof (SPAGE_SLOT *));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  assert_release (false);
 	  return ER_FAILED;
 	}
 
-      /* Create an array of sorted offsets... actually pointers to slots */
+      /* Create an array of sorted offsets... actually keys of offsets and slot ids */
 
       slot_p = spage_find_slot (page_p, page_header_p, 0, false);
       for (j = 0, i = 0; i < page_header_p->num_slots; slot_p--, i++)
@@ -1228,7 +1208,7 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 	    }
 	  if (slot_p->offset_to_record != SPAGE_EMPTY_OFFSET)
 	    {
-	      slot_array[j++] = slot_p;
+	      slot_keys[j++] = ((unsigned int) slot_p->offset_to_record << 16) | (unsigned int) i;
 	    }
 	}
 
@@ -1242,43 +1222,40 @@ spage_compact (THREAD_ENTRY * thread_p, PAGE_PTR page_p)
 
 	  assert (false);
 
-	  free_and_init (slot_array);
-
 	  /* will exit here */
 	  logpb_fatal_error_exit_immediately_wo_flush (NULL, ARG_FILE_LINE, "spage_compact");
 	  return ER_FAILED;
 	}
 
-      qsort ((void *) slot_array, page_header_p->num_records, sizeof (SPAGE_SLOT *), spage_compare_slot_offset);
+      std::sort (slot_keys, slot_keys + page_header_p->num_records);
 
       /* Now start compacting the page */
       to_offset = sizeof (SPAGE_HEADER);
       for (i = 0; i < page_header_p->num_records; i++)
 	{
+	  slot_p = spage_find_slot (page_p, page_header_p, slot_keys[i] & 0xffff, false);
 	  /* Make sure that the offset is aligned */
 	  to_offset = DB_ALIGN (to_offset, page_header_p->alignment);
-	  if (to_offset == slot_array[i]->offset_to_record)
+	  if (to_offset == slot_p->offset_to_record)
 	    {
 	      /* Record slot is already in place */
-	      to_offset += slot_array[i]->record_length;
+	      to_offset += slot_p->record_length;
 	    }
 	  else
 	    {
 	      /* Move the record */
-	      if ((unsigned int) to_offset + slot_array[i]->record_length > (unsigned int) SPAGE_DB_PAGESIZE)
+	      if ((unsigned int) to_offset + slot_p->record_length > (unsigned int) SPAGE_DB_PAGESIZE)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  assert_release (false);
 		  return ER_FAILED;
 		}
-	      memmove ((char *) page_p + to_offset, (char *) page_p + slot_array[i]->offset_to_record,
-		       slot_array[i]->record_length);
-	      slot_array[i]->offset_to_record = to_offset;
-	      ASSERT_ALIGN ((char *) page_p + slot_array[i]->offset_to_record, page_header_p->alignment);
-	      to_offset += slot_array[i]->record_length;
+	      memmove ((char *) page_p + to_offset, (char *) page_p + slot_p->offset_to_record, slot_p->record_length);
+	      slot_p->offset_to_record = to_offset;
+	      ASSERT_ALIGN ((char *) page_p + slot_p->offset_to_record, page_header_p->alignment);
+	      to_offset += slot_p->record_length;
 	    }
 	}
-      free_and_init (slot_array);
     }
   else
     {
