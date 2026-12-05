@@ -22,10 +22,6 @@
 #ifndef _LOAD_OBJECT_THREADING_H_
 #define _LOAD_OBJECT_THREADING_H_
 
-#if !defined(WINDOWS) && defined(CS_MODE)
-#define SUPPORT_MULTIPLE_UNLOADDB	// MULTI_PROCESSING_UNLOADDB_WITH_FORK // TODO: ctshim
-#endif
-
 class print_output;
 
 #define INVALID_FILE_NO  (-1)
@@ -51,6 +47,12 @@ class print_output;
 
 
 #if defined(WINDOWS)
+/* no timers: only so that a timer can be passed around */
+typedef struct _waiting_info
+{
+  int unused;
+} S_WAITING_INFO;
+
 #define TIMER_CLEAR(pwi)
 #define TIMER_BEGIN(flag, pwi)
 #define TIMER_END(flag, pwi)
@@ -116,6 +118,9 @@ typedef struct _unloaddb_thread_param
 extern bool init_queue_n_list_for_object_file (int q_size, int blk_size);
 
 extern int flushing_write_blk_queue ();
+extern void wait_write_blk_queue (const volatile bool * stop);
+extern void wake_up_write_blk_queue ();
+extern int write_object_file_bytes (const char *buf, int len);
 
 extern int desc_value_special_fprint (TEXT_OUTPUT * tout, DB_VALUE * value);
 extern int desc_value_special_fprint_binary (TEXT_OUTPUT * tout, DB_VALUE * value);
@@ -131,6 +136,7 @@ extern volatile bool error_occurred;
 extern int g_sampling_records;
 extern int g_io_buffer_size;
 extern int g_fd_handle;
+extern char g_fd_name[PATH_MAX];
 extern bool g_multi_thread_mode;
 extern UNLD_THR_PARAM *g_thr_param;
 

@@ -740,6 +740,7 @@ static int lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_
 					      LK_ENTRY * class_entry, bool ahead_of_waiters = false,
 					      bool outlives_statement = true);
 static bool lock_res_held_only_by_writers (LK_RES * res_ptr);
+static bool lock_holder_is_snapshot_exporter (int tran_index, const LK_RES * res_ptr, LOCK lock);
 static bool lock_internal_unlock_entry (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool release_flag,
 					bool move_to_non2pl);
 static void lock_internal_perform_unlock_object (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr, bool release_flag,
@@ -4587,7 +4588,8 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 		  && res_ptr->total_holders_mode >= NULL_LOCK);
 	  compat1 = lock_compat (lock, res_ptr->total_waiters_mode);
 	  compat2 = lock_compat (lock, res_ptr->total_holders_mode);
-	  if (compat1 == LOCK_COMPAT_YES && compat2 == LOCK_COMPAT_YES)
+	  if ((compat1 == LOCK_COMPAT_YES && compat2 == LOCK_COMPAT_YES)
+	      || lock_holder_is_snapshot_exporter (tran_index, res_ptr, lock))
 	    {
 	      entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
 	      if (entry_ptr == NULL)
@@ -10045,6 +10047,52 @@ lock_has_lock_on_object (const OID * oid, const OID * class_oid, LOCK lock)
 }
 
 #if defined (SERVER_MODE)
+/*
+ * lock_holder_is_snapshot_exporter () - whether the transaction whose snapshot tran_index took over holds res_ptr,
+ *					  and lock goes with the modes the holders are granted
+ *   return: true if so
+ *   tran_index(in): a transaction that is not a holder of res_ptr
+ *   res_ptr(in): the resource, its mutex held
+ *   lock(in): the lock tran_index asks for
+ *
+ * Note: a transaction that took over the snapshot of another (xlogtb_import_mvcc_snapshot (), the fetchers of
+ *	 unloaddb) does one job with it, so its request is judged as a conversion of the other one would be (see
+ *	 LK_S_EXISTING_HOLDER): against the granted modes of the holders alone, neither the waiters nor a conversion a
+ *	 holder waits for (total_holders_mode takes that in already). Queued behind them it could wait for a DDL that
+ *	 waits for the other transaction, which in turn waits for this one in the client, out of sight of deadlock
+ *	 detection: unloaddb and a DDL on a class it has not read yet would hang, as with ALTER (a new requester of
+ *	 SCH_M) and with CREATE INDEX (a holder of SCH_S that converts to SCH_M). The lock it gets keeps the class from
+ *	 the DDL as long as it reads, even if the other transaction ends first.
+ */
+static bool
+lock_holder_is_snapshot_exporter (int tran_index, const LK_RES * res_ptr, LOCK lock)
+{
+  const LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
+  const LOG_TDES *exporter;
+  const LK_ENTRY *holder;
+  LOCK group_mode = NULL_LOCK;
+  bool exporter_holds = false;
+
+  if (tdes == NULL || tdes->snapshot_exporter_tran_index == NULL_TRAN_INDEX)
+    {
+      return false;
+    }
+
+  for (holder = res_ptr->holder; holder != NULL; holder = holder->next)
+    {
+      assert (holder->granted_mode >= NULL_LOCK && group_mode >= NULL_LOCK);
+      group_mode = lock_conv (holder->granted_mode, group_mode);
+      if (holder->tran_index == tdes->snapshot_exporter_tran_index && holder->granted_mode != NULL_LOCK)
+	{
+	  /* the same transaction, not a later one on its index */
+	  exporter = LOG_FIND_TDES (holder->tran_index);
+	  exporter_holds = (exporter != NULL && exporter->trid == tdes->snapshot_exporter_trid);
+	}
+    }
+
+  return exporter_holds && lock_compat (lock, group_mode) == LOCK_COMPAT_YES;
+}
+
 /*
  * lock_res_held_only_by_writers () - see lock_is_held_only_by_writers ()
  *   return: true when the resource has holders, each has X granted, and none has asked for S on it
