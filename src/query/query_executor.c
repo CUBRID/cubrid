@@ -16061,6 +16061,12 @@ qexec_sq_batch_arm (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
     {
       return NULL;
     }
+  /* a MIN/MAX only scan stops at the first row of a pass and reads the index again from the other end
+   * (qexec_intprt_fnc ()): the OIDs read ahead for the row would be dropped after its first one */
+  if (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN))
+    {
+      return NULL;
+    }
   /* a COUNT-star alone over an index without a data filter counts the OIDs of the index and reads no heap page
    * (need_count_only, set when the subquery first runs): OIDs read ahead for it would be counted and the index
    * then counted again */
