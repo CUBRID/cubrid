@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -38,6 +39,7 @@
 #include "cas_log.h"
 #include "dbtype.h"
 #include "cas_common_execute.h"
+#include "db_stmt_cache.hpp"
 
 #define SRV_HANDLE_ALLOC_SIZE		256
 
@@ -213,6 +215,7 @@ hm_srv_handle_free_all (bool free_holdable)
   max_handle_id = new_max_handle_id;
   if (free_holdable)
     {
+      hm_stmt_cache_clear ();
       current_handle_count = 0;
       as_info->num_holdable_results = 0;
     }
@@ -387,6 +390,83 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 
   srv_handle->cur_result = NULL;
   srv_handle->has_result_set = false;
+}
+
+/*
+ * The statement cache: compilations of statements the client closed, for a later PREPARE of the same text on this
+ * connection (stmt_cache::store). ux_stmt_cache_keep () decides what is kept.
+ */
+static STMT_CACHE_STORE *stmt_cache_store = NULL;
+
+/* NULL when the store cannot be allocated: the call goes on as with the cache off, and the next one tries again */
+static STMT_CACHE_STORE *
+stmt_cache_get (void)
+{
+  if (stmt_cache_store == NULL && shm_appl->max_cached_stmt_count > 0)
+    {
+      /* *INDENT-OFF* */
+      try
+	{
+	  stmt_cache_store = new stmt_cache::store (shm_appl->max_cached_stmt_count);
+	}
+      catch (const std::bad_alloc &)
+	{
+	}
+      /* *INDENT-ON* */
+    }
+  return stmt_cache_store;
+}
+
+/* the PREPARE flag and the auto commit mode change the compilation or its reply */
+static int
+stmt_cache_variant (char flag, char auto_commit_mode)
+{
+  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
+}
+
+/* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
+ * cache is on, as hm_stmt_cache_keep (). */
+void *
+hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store == NULL)
+    {
+      *error = NO_ERROR;
+      return NULL;
+    }
+  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode), error);
+}
+
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */
+void
+hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session)
+{
+  /* a session with a record was recorded by the store, which is never freed */
+  assert (stmt_cache_store != NULL);
+  stmt_cache_store->keep (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+}
+
+void
+hm_stmt_cache_clear (void)
+{
+  if (stmt_cache_store != NULL)
+    {
+      stmt_cache_store->clear ();
+    }
+}
+
+/* called only while the cache is on, as hm_stmt_cache_keep () */
+void
+hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store != NULL)
+    {
+      store->make_record (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+    }
 }
 
 void

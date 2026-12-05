@@ -51,6 +51,7 @@
 #include "log_lsa.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "replication_key.h"
 #include "oid.h"
 #include "oos_file.hpp"
 #include "db_value_printer.hpp"
@@ -179,6 +180,11 @@
 #define LA_IS_FLUSH_ERROR(err) \
   ((err) == ER_LC_PARTIALLY_FAILED_TO_FLUSH || (err) == ER_LC_FAILED_TO_FLUSH_REPL_ITEMS)
 
+/* applylogdb restarts and applies the item again from the last commit instead of skipping it:
+ * a flush failed, or memory ran out, which is no fault of the item */
+#define LA_IS_RESTART_ERROR(err) \
+  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY)
+
 typedef struct la_cache_buffer LA_CACHE_BUFFER;
 struct la_cache_buffer
 {
@@ -251,6 +257,8 @@ struct la_item
   char *ha_sys_prm;
   int packed_key_value_length;
   char *packed_key_value;	/* disk image of pkey value */
+  char *rk_metadata;		/* points inside packed_key_value */
+  int rk_metadata_length;
   DB_VALUE key;			/* it will be unpacked from packed_key_value on demand */
   int packed_prior_value_length;
   char *packed_prior_value;	/* _db_serial write-back: disk image of the value it replaced, or NULL */
@@ -400,6 +408,13 @@ struct la_ovf_page_list
   LA_OVF_PAGE_LIST *next;	/* next page */
 };
 
+typedef struct la_recdes_extra LA_RECDES_EXTRA;
+struct la_recdes_extra
+{
+  RECDES recdes;		/* its db page size area follows this struct */
+  LA_RECDES_EXTRA *next;
+};
+
 typedef struct la_recdes_pool LA_RECDES_POOL;
 struct la_recdes_pool
 {
@@ -408,6 +423,8 @@ struct la_recdes_pool
   int next_idx;
   int db_page_size;
   int num_recdes;
+  int num_assigned;		/* recdes assigned since the last flush; repl objects may still point to them */
+  LA_RECDES_EXTRA *extras;	/* recdes assigned after all num_recdes are taken, freed after the flush */
   bool is_initialized;
 };
 
@@ -516,7 +533,11 @@ static bool la_retry_on_error (int errid);
 
 static int la_init_recdes_pool (int page_size, int num_recdes);
 static RECDES *la_assign_recdes_from_pool (void);
+static RECDES *la_assign_extra_recdes (void);
+static void la_free_extra_recdes (LA_RECDES_EXTRA * extra);
+static void la_return_recdes_to_pool (RECDES * recdes);
 static int la_realloc_recdes_data (RECDES * recdes, int data_size);
+static void la_release_recdes_pool (void);
 static void la_clear_recdes_pool (void);
 
 static LA_CACHE_PB *la_init_cache_pb (void);
@@ -592,6 +613,7 @@ static int la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item);
 static int la_update_query_execute (const char *sql, bool au_disable);
 static int la_update_query_execute_with_values (const char *sql, int arg_count, DB_VALUE * vals, bool au_disable);
 static int la_apply_statement_log (LA_ITEM * item);
+static bool la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj);
 static int la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_rows, LOG_PAGEID final_pageid);
 static int la_apply_commit_list (LOG_LSA * lsa, LOG_PAGEID final_pageid);
 static void la_free_repl_items_by_tranid (int tranid);
@@ -2376,6 +2398,8 @@ la_clear_recdes_pool (void)
       return;
     }
 
+  la_release_recdes_pool ();
+
   if (la_recdes_pool.recdes_arr != NULL)
     {
       for (i = 0; i < la_recdes_pool.num_recdes; i++)
@@ -2439,10 +2463,11 @@ la_realloc_recdes_data (RECDES * recdes, int data_size)
 
 /*
  * la_assign_recdes_from_pool() - get a recdes from pool
- *   return: a recdes having area with size of db page size
+ *   return: a recdes having area with size of db page size, or NULL
  *
  * Note: if a recdes that is about to be assigned has an area
  * greater than db page size, then it first frees the area.
+ * When every recdes of the pool was assigned since the last flush, the recdes comes from outside the pool.
  */
 static RECDES *
 la_assign_recdes_from_pool (void)
@@ -2452,6 +2477,14 @@ la_assign_recdes_from_pool (void)
   if (la_recdes_pool.is_initialized == false)
     {
       return NULL;
+    }
+
+  if (la_recdes_pool.num_assigned >= la_recdes_pool.num_recdes)
+    {
+      /* The repl objects added since the last flush may point to every recdes of the pool:
+       * la_flush_repl_items () does not flush between OOS items and the heap record that follows them,
+       * even past LA_MAX_UNFLUSHED_REPL_ITEMS. Reusing a recdes here would overwrite an unflushed item. */
+      return la_assign_extra_recdes ();
     }
 
   recdes = &la_recdes_pool.recdes_arr[la_recdes_pool.next_idx];
@@ -2469,8 +2502,105 @@ la_assign_recdes_from_pool (void)
   recdes->length = 0;
   la_recdes_pool.next_idx++;
   la_recdes_pool.next_idx %= la_recdes_pool.num_recdes;
+  la_recdes_pool.num_assigned++;
 
   return recdes;
+}
+
+/*
+ * la_assign_extra_recdes() - get a recdes from outside the pool
+ *   return: a recdes having area with size of db page size, or NULL
+ *
+ * Note: the recdes is freed by la_release_recdes_pool () after the flush.
+ */
+static RECDES *
+la_assign_extra_recdes (void)
+{
+  LA_RECDES_EXTRA *extra;
+  size_t size = sizeof (LA_RECDES_EXTRA) + la_recdes_pool.db_page_size;
+
+  extra = (LA_RECDES_EXTRA *) malloc (size);
+  if (extra == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+      return NULL;
+    }
+
+  /* same as a recdes of the pool, so that la_realloc_recdes_data () frees only the area it allocated */
+  extra->recdes.data = (char *) (extra + 1);
+  extra->recdes.area_size = la_recdes_pool.db_page_size;
+  extra->recdes.length = 0;
+
+  extra->next = la_recdes_pool.extras;
+  la_recdes_pool.extras = extra;
+
+  return &extra->recdes;
+}
+
+/*
+ * la_free_extra_recdes() - free a recdes that la_assign_extra_recdes () allocated
+ *   extra(in): the recdes, already unlinked from la_recdes_pool.extras
+ */
+static void
+la_free_extra_recdes (LA_RECDES_EXTRA * extra)
+{
+  if (extra->recdes.area_size > la_recdes_pool.db_page_size)
+    {
+      /* recdes.data was realloced by previous operation */
+      free_and_init (extra->recdes.data);
+    }
+  free_and_init (extra);
+}
+
+/*
+ * la_return_recdes_to_pool() - give back the recdes that la_assign_recdes_from_pool () assigned last
+ *   recdes(in): the recdes of an item that failed; no repl object points to it
+ *
+ * Note: an item applied again after a failure (la_retry_on_error ()) then takes the same recdes of the pool,
+ * or a new one from outside the pool in place of the freed one.
+ */
+static void
+la_return_recdes_to_pool (RECDES * recdes)
+{
+  LA_RECDES_EXTRA *extra = la_recdes_pool.extras;
+  int prev_idx = (la_recdes_pool.next_idx + la_recdes_pool.num_recdes - 1) % la_recdes_pool.num_recdes;
+
+  if (extra != NULL && &extra->recdes == recdes)
+    {
+      la_recdes_pool.extras = extra->next;
+      la_free_extra_recdes (extra);
+    }
+  else if (extra == NULL && &la_recdes_pool.recdes_arr[prev_idx] == recdes)
+    {
+      assert (la_recdes_pool.num_assigned > 0);
+      la_recdes_pool.next_idx = prev_idx;
+      la_recdes_pool.num_assigned--;
+    }
+  else
+    {
+      /* not the one assigned last: it stays assigned until the flush, which is safe */
+      assert (false);
+    }
+}
+
+/*
+ * la_release_recdes_pool() - make every recdes of the pool assignable again
+ *
+ * Note: call it only when no repl object points to a recdes of the pool, as after a flush.
+ */
+static void
+la_release_recdes_pool (void)
+{
+  LA_RECDES_EXTRA *extra;
+
+  while (la_recdes_pool.extras != NULL)
+    {
+      extra = la_recdes_pool.extras;
+      la_recdes_pool.extras = extra->next;
+      la_free_extra_recdes (extra);
+    }
+
+  la_recdes_pool.num_assigned = 0;
 }
 
 /*
@@ -2487,6 +2617,9 @@ la_init_recdes_pool (int page_size, int num_recdes)
   RECDES *recdes;
 
   assert (page_size >= IO_MIN_PAGE_SIZE && page_size <= IO_MAX_PAGE_SIZE);
+
+  /* before db_page_size changes: it tells which extra recdes area was realloced */
+  la_release_recdes_pool ();
 
   if (la_recdes_pool.is_initialized == false)
     {
@@ -3151,6 +3284,8 @@ la_new_repl_item (LOG_LSA * lsa, LOG_LSA * target_lsa)
   db_make_null (&item->key);
   item->packed_key_value_length = 0;
   item->packed_key_value = NULL;
+  item->rk_metadata = NULL;
+  item->rk_metadata_length = 0;
   item->packed_prior_value_length = 0;
   item->packed_prior_value = NULL;
   item->serial_issue = false;
@@ -3320,28 +3455,48 @@ la_make_repl_item (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa
   switch (log_type)
     {
     case LOG_REPLICATION_DATA:
-      ptr = or_unpack_int (area, &item->packed_key_value_length);
-      ptr = or_unpack_string (ptr, &item->class_name);
+      {
+	const char *class_name, *key_bytes, *metadata;
+	if (!repl_key_unpack_log (area, length, &class_name, &key_bytes, &item->packed_key_value_length,
+				  &metadata, &item->rk_metadata_length))
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		    "Invalid replication-key metadata in data log.");
+	    goto error_return;
+	  }
+	if (metadata == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		    "Data log without a replication-key digest: it was written by a master that does not log "
+		    "the replication key. Upgrade the master first, then replicate from a log it wrote after "
+		    "the upgrade.");
+	    goto error_return;
+	  }
 
-      item->packed_key_value = (char *) malloc (item->packed_key_value_length);
-      if (item->packed_key_value == NULL)
-	{
-	  goto error_return;
-	}
+	item->class_name = db_private_strdup (NULL, class_name);
+	item->packed_key_value = (char *) malloc (item->packed_key_value_length + item->rk_metadata_length);
+	if (item->class_name == NULL || item->packed_key_value == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
+	    goto error_return;
+	  }
 
-      ptr = PTR_ALIGN (ptr, MAX_ALIGNMENT);	/* 8 bytes alignment. see or_pack_mem_value */
-      memcpy (item->packed_key_value, ptr, item->packed_key_value_length);
+	memcpy (item->packed_key_value, key_bytes, item->packed_key_value_length);
+	item->rk_metadata = item->packed_key_value + item->packed_key_value_length;
+	memcpy (item->rk_metadata, metadata, item->rk_metadata_length);
 
-      if (strcasecmp (item->class_name, CT_SERIAL_NAME) == 0)
-	{
-	  if (la_copy_serial_prior_value (item, ptr + item->packed_key_value_length, area + length) != NO_ERROR)
-	    {
-	      goto error_return;
-	    }
-	}
+	if (strcasecmp (item->class_name, CT_SERIAL_NAME) == 0)
+	  {
+	    /* a _db_serial write-back appends its prior value after the RK digest */
+	    if (la_copy_serial_prior_value (item, (char *) metadata + item->rk_metadata_length, area + length)
+		!= NO_ERROR)
+	      {
+		goto error_return;
+	      }
+	  }
 
-      item->item_type = repl_log->rcvindex;
-
+	item->item_type = repl_log->rcvindex;
+      }
       break;
 
     case LOG_REPLICATION_STATEMENT:
@@ -5763,6 +5918,8 @@ la_flush_repl_items (bool immediate)
 
   if (la_Info.num_unflushed == 0)
     {
+      /* no repl object is left to point to a recdes */
+      la_release_recdes_pool ();
       return NO_ERROR;
     }
 
@@ -5875,6 +6032,7 @@ la_flush_repl_items (bool immediate)
       la_Info.num_unflushed = 0;
       la_Info.pending_oos_flush = false;
       __gv_loc_repl.ws_clear_all_repl_objs ();
+      la_release_recdes_pool ();
     }
 
   return error;
@@ -5948,9 +6106,10 @@ la_repl_add_object (MOP classop, LA_ITEM * item, RECDES * recdes)
   has_index = classobj_class_has_indexes (class_);
 
   error =
-    __gv_loc_repl.ws_add_to_repl_obj_list (class_oid, item->packed_key_value, item->packed_key_value_length, recdes,
-					   operation, has_index, item->packed_prior_value,
-					   item->packed_prior_value_length, item->serial_issue);
+    __gv_loc_repl.ws_add_to_repl_obj_list (class_oid, item->packed_key_value, item->packed_key_value_length,
+					   item->rk_metadata, item->rk_metadata_length, recdes, operation, has_index,
+					   item->packed_prior_value, item->packed_prior_value_length,
+					   item->serial_issue);
   return error;
 }
 
@@ -6032,7 +6191,7 @@ la_apply_delete_log (LA_ITEM * item)
       goto end;
     }
 
-  if (la_enable_sql_logging)
+  if (la_enable_sql_logging && la_can_log_repl_sql (item, class_obj))
     {
       if (la_write_delete_sql_log (item, class_obj) != NO_ERROR)
 	{
@@ -6111,6 +6270,37 @@ end:
 }
 
 /*
+ * la_can_log_repl_sql() - check whether a SQL log can use the row log's RK
+ *   return: true if the local RK matches, false otherwise
+ *   item(in): row log with the digest of the master's RK descriptor
+ *   class_obj(in): local class used to select an RK
+ * Note: A different RK could make the SQL log's WHERE clause target another row.
+ */
+static bool
+la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj)
+{
+  char *local = NULL;
+  int length = 0;
+
+  er_stack_push ();
+  int error = repl_key_from_class (class_obj, &local, &length);
+  bool matches = false;
+
+  if (error == NO_ERROR)
+    {
+      matches = repl_key_matches_digest (item->rk_metadata, item->rk_metadata_length, local, length);
+    }
+
+  if (local != NULL)
+    {
+      free_and_init (local);
+    }
+
+  er_stack_pop ();
+  return matches;
+}
+
+/*
  * la_apply_update_log() - apply the update log to the target slave using server side update
  *   return: NO_ERROR or error code
  *   item : replication item
@@ -6128,7 +6318,7 @@ la_apply_update_log (LA_ITEM * item)
 {
   int error = NO_ERROR;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGE *pgptr = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   DB_OBJECT *class_obj;
@@ -6149,6 +6339,11 @@ la_apply_update_log (LA_ITEM * item)
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
 
   /* retrieve the target record description */
   error = la_get_recdes (&item->target_lsa, pgptr, recdes, &rcvindex, la_Info.rec_type, false);
@@ -6178,10 +6373,7 @@ la_apply_update_log (LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
@@ -6191,7 +6383,7 @@ la_apply_update_log (LA_ITEM * item)
    * we should write sql log.
    */
 
-  if (la_enable_sql_logging)
+  if (la_enable_sql_logging && la_can_log_repl_sql (item, class_obj))
     {
       int ret;
 
@@ -6210,6 +6402,10 @@ la_apply_update_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_log_apply_error ("apply_update", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error);
     }
   else
@@ -6354,7 +6550,7 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex = 0;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool rebuild_oos = apply->need_oos_rebuild;
   OID oos_head_oid = OID_INITIALIZER;	/* master's chunk_index=0 OID — sql.log cache key */
@@ -6369,15 +6565,17 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
 
   if (rebuild_oos)
     {
@@ -6472,6 +6670,10 @@ end:
 
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_Info.pending_oos_flush = false;
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
@@ -6574,7 +6776,7 @@ la_apply_insert_log (LA_ITEM * item)
   DB_OBJECT *class_obj;
   LOG_PAGE *pgptr = NULL;
   unsigned int rcvindex;
-  RECDES *recdes;
+  RECDES *recdes = NULL;
   LOG_PAGEID old_pageid = NULL_PAGEID;
   bool is_mvcc_class;
 
@@ -6588,15 +6790,17 @@ la_apply_insert_log (LA_ITEM * item)
   if (class_obj == NULL)
     {
       assert (er_errid () != NO_ERROR);
-      if (er_errid () == NO_ERROR)
-	{
-	  error = ER_FAILED;
-	}
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
 
       goto end;
     }
 
   recdes = la_assign_recdes_from_pool ();
+  if (recdes == NULL)
+    {
+      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+      goto end;
+    }
   is_mvcc_class = la_is_mvcc_class (ws_oid (class_obj));
 
   /* get the target log page */
@@ -6637,7 +6841,7 @@ la_apply_insert_log (LA_ITEM * item)
       goto end;
     }
 
-  if (la_enable_sql_logging)
+  if (la_enable_sql_logging && la_can_log_repl_sql (item, class_obj))
     {
       int ret;
 
@@ -6655,6 +6859,10 @@ la_apply_insert_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
+      if (recdes != NULL)
+	{
+	  la_return_recdes_to_pool (recdes);
+	}
       la_Info.pending_oos_flush = false;
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
@@ -6816,6 +7024,10 @@ la_apply_statement_log (LA_ITEM * item)
     case CUBRID_STMT_DROP_SYNONYM:
     case CUBRID_STMT_RENAME_SYNONYM:
 
+    case CUBRID_STMT_ALTER_SENSITIVITY_LABEL:
+    case CUBRID_STMT_CREATE_SENSITIVITY_LABEL:
+    case CUBRID_STMT_DROP_SENSITIVITY_LABEL:
+
     case CUBRID_STMT_TRUNCATE:
 
       /* TODO: check it */
@@ -6846,9 +7058,7 @@ la_apply_statement_log (LA_ITEM * item)
 	}
 
       // *INDENT-OFF*
-      if (item->item_type == CUBRID_STMT_ALTER_STORED_PROCEDURE
-	   || item->item_type == CUBRID_STMT_DROP_STORED_PROCEDURE
-	   || item->item_type == CUBRID_STMT_CREATE_USER
+      if (item->item_type == CUBRID_STMT_CREATE_USER
 	   || item->item_type == CUBRID_STMT_ALTER_USER
 	   || item->item_type == CUBRID_STMT_DROP_USER)
 	{
@@ -7120,7 +7330,8 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 	    }
 	  else
 	    {
-	      er_log_debug (ARG_FILE_LINE, "apply_repl_log : log_type %d item_type\n", item->log_type, item->item_type);
+	      er_log_debug (ARG_FILE_LINE, "apply_repl_log : log_type %d item_type %d\n", item->log_type,
+			    item->item_type);
 
 	      assert_release (false);
 	    }
@@ -7133,9 +7344,17 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 	    }
 	  else
 	    {
-	      /* reconnect to server due to error while flushing repl items */
-	      if (LA_IS_FLUSH_ERROR (error))
+	      /* reconnect to server due to error while flushing repl items, or memory ran out */
+	      if (LA_IS_RESTART_ERROR (error))
 		{
+		  if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      snprintf (buf, sizeof (buf), "applylogdb will restart and apply the replication log again "
+				"due to out of memory. class: %s", item->class_name);
+		      er_stack_push ();
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buf);
+		      er_stack_pop ();
+		    }
 		  goto end;
 		}
 
@@ -7554,7 +7773,7 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 		  la_applier_need_shutdown = true;
 		  return error;
 		}
-	      else if (LA_IS_FLUSH_ERROR (error))
+	      else if (LA_IS_RESTART_ERROR (error))
 		{
 		  return error;
 		}
@@ -9756,7 +9975,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	      if (retry_count++ < LA_GET_PAGE_RETRY_COUNT)
 		{
-		  er_log_debug (ARG_FILE_LINE, "but retry again...", la_Info.final_lsa.pageid);
+		  er_log_debug (ARG_FILE_LINE, "but retry again... (pageid %lld)",
+				(long long int) la_Info.final_lsa.pageid);
 		  usleep (300 * 1000 + (retry_count * 100));
 		  continue;
 		}
@@ -9906,7 +10126,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      la_applier_need_shutdown = true;
 		      break;
 		    }
-		  else if (LA_IS_FLUSH_ERROR (error))
+		  else if (LA_IS_RESTART_ERROR (error))
 		    {
 		      la_shutdown ();
 		      return error;

@@ -2258,6 +2258,9 @@ pgbuf_monitor_sum_pg_unfix (bool reset)
  *   fetch_mode(in): Page fetch mode.
  *   request_mode(in): Page latch mode.
  *   condition(in): Page latch condition.
+ *
+ * Note: a thread that already holds the page READ-latched must not request WRITE here; use
+ *       pgbuf_promote_read_latch (). debug builds assert on it.
  */
 #if !defined(NDEBUG)
 PAGE_PTR
@@ -2879,6 +2882,9 @@ pgbuf_dealloc_temp_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, bool need_free
  *   return: error code or NO_ERROR
  *   pgptr(in/out): page pointer
  *   condition(in): promotion condition (single reader holder/shared reader holder)
+ *
+ * Note: this is the only way to turn this thread's READ latch into WRITE; pgbuf_fix () with PGBUF_LATCH_WRITE on a
+ *       page this thread holds READ-latched breaks the fix contract.
  */
 #if !defined (NDEBUG)
 int
@@ -7006,6 +7012,21 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
       set_waiter_exists (&bufptr->atomic_latch, false);
     }
 #endif /* SERVER_MODE */
+
+  /* a WRITE fix on a page this thread already holds READ-latched is not a promotion; only
+   * pgbuf_promote_read_latch () promotes. catch the caller in debug builds as before the latch rework.
+   * one read is enough: every change of the latch mode is made under the bcb mutex, which this thread holds, and the
+   * bcb fcnt includes this thread's READ fixes, so no other thread can make the page WRITE-latched meanwhile. */
+  if (holder != NULL && request_mode == PGBUF_LATCH_WRITE
+      && get_impl (&bufptr->atomic_latch).impl.latch_mode == PGBUF_LATCH_READ)
+    {
+      er_log_debug (ARG_FILE_LINE, "pgbuf_latch_bcb_upon_fix: WRITE fix on page %d|%d this thread holds READ-latched\n",
+		    VPID_AS_ARGS (&bufptr->vpid));
+      /* release builds go on to Sub-case 2-2 below: a sole holder is switched to WRITE in place and the fix is
+       * counted; with other readers a conditional request fails keeping the READ fixes, and an unconditional one
+       * drops them and waits behind earlier waiters. */
+      assert_release (request_mode != PGBUF_LATCH_WRITE);
+    }
 // *INDENT-OFF*
   do
     {
@@ -7083,24 +7104,30 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
 		      can_latch = true;
 		      new_impl.impl.fcnt++;
 		    }
-		  /* Sub-case 2-2: Page is READ-latched and requesting WRITE latch (promotion) */
+		  /* Sub-case 2-2: Page is READ-latched by holder and WRITE is requested. this breaks the fix
+		   * contract (see the check above) and is reached only in release builds; it is not
+		   * pgbuf_promote_read_latch (). */
 		  else if (old_impl.impl.latch_mode == PGBUF_LATCH_READ)
 		    {
-		      /* If holder is the only one with fix count, can promote to WRITE */
+		      /* If holder is the only one with fix count, switch the latch to WRITE in place */
 		      if (old_impl.impl.fcnt == holder->fix_count)
 			{
 			  can_latch = true;
 			  new_impl.impl.latch_mode = request_mode;
-			  new_impl.impl.fcnt = 1;
+			  /* this fix adds one to the holder's fix count; keep bcb fcnt equal to it */
+			  new_impl.impl.fcnt++;
 			}
 		      else
 			{
-			  /* Other readers exist - need to release holder's READ latch first */
+			  /* Other readers exist - a conditional request fails keeping the READ fixes; an unconditional
+			   * one drops them and waits behind earlier waiters. unlike pgbuf_promote_read_latch (), the
+			   * page may change before WRITE is granted, and the READ fixes are not restored if the wait
+			   * fails. */
 			  if (condition == PGBUF_CONDITIONAL_LATCH)
 			    {
-			      /* Conditional latch fails */
+			      /* Conditional latch fails; it is refused below without waiting and leaves waiter_exists as
+			       * it is. */
 			      can_latch = false;
-			      new_impl.impl.waiter_exists = true;
 			    }
 			  else
 			    {
@@ -7116,7 +7143,13 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
 		{
 		  /* Case 3: Caller is not a holder - need to block and wait */
 		  can_latch = false;
-		  new_impl.impl.waiter_exists = true;
+		  if (condition == PGBUF_UNCONDITIONAL_LATCH)
+		    {
+		      /* only a request that queues on the BCB is a waiter. a conditional request is refused below
+		       * without waiting; a waiter_exists it set would stay behind it, block the READ requests of
+		       * non-holders and stop the last holder from placing the BCB in an LRU list on unfix. */
+		      new_impl.impl.waiter_exists = true;
+		    }
 		}
 	    }
 	}
@@ -7212,7 +7245,7 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
     }
   if (promote_needed)
     {
-      /* Release current READ latch to prepare for WRITE latch */
+      /* Drop the holder's READ fixes; the request waits for WRITE with them added (Sub-case 2-2) */
       request_fcnt += holder->fix_count;
 
       holder->fix_count = 0;
@@ -7269,6 +7302,9 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
   else
     {
       /* block the request */
+      /* a list file is not written while another thread reads it (CBRD-28243) */
+      assert (request_mode != PGBUF_LATCH_WRITE || old_impl.impl.latch_mode != PGBUF_LATCH_READ
+	      || bufptr->iopage_buffer->iopage.prv.ptype != PAGE_QRESULT);
       unlock_BCB.release ();
       if (pgbuf_block_bcb (thread_p, bufptr, request_mode, request_fcnt, false) != NO_ERROR)
 	{
@@ -7526,6 +7562,18 @@ pgbuf_unlatch_bcb_upon_unfix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, int h
 
 #if defined(SERVER_MODE)
       pgbuf_wakeup_reader_writer (thread_p, bufptr);
+
+      if (blocked_reader_writer && get_latch (&bufptr->atomic_latch) == PGBUF_NO_LATCH
+	  && pgbuf_bcb_get_zone (bufptr) == PGBUF_VOID_ZONE)
+	{
+	  /* the zone handling above was skipped for the waiter that takes the latch over, but no waiter took it: all
+	   * gave up (latch timeout or interrupt) before the wake-up. nobody else unfixes the bcb, and a void zone bcb
+	   * left here would be in no lru list, where it is neither flushed nor victimized. place it as an unfix
+	   * without waiters does. the bcb mutex is still held and the bcb is unlatched, as on that path. */
+	  pgbuf_unlatch_void_zone_bcb (thread_p, bufptr,
+				       PGBUF_THREAD_HAS_PRIVATE_LRU (thread_p) ?
+				       PGBUF_LRU_INDEX_FROM_PRIVATE (PGBUF_PRIVATE_LRU_FROM_THREAD (thread_p)) : -1);
+	}
 #endif /* SERVER_MODE */
     }
 
@@ -14858,7 +14906,7 @@ pgbuf_is_page_fixed_by_thread (THREAD_ENTRY * thread_p, const VPID * vpid_p)
   /* walk holders and try to find page */
   thrd_index = thread_get_entry_index (thread_p);
   thrd_holder_info = &(pgbuf_Pool.thrd_holder_info[thrd_index]);
-  for (thrd_holder = thrd_holder_info->thrd_hold_list; thrd_holder != NULL; thrd_holder = thrd_holder->next_holder)
+  for (thrd_holder = thrd_holder_info->thrd_hold_list; thrd_holder != NULL; thrd_holder = thrd_holder->thrd_link)
     {
       if (VPID_EQ (&thrd_holder->bufptr->vpid, vpid_p))
 	{
@@ -15996,6 +16044,40 @@ pgbuf_get_fix_count (PAGE_PTR pgptr)
 
   return get_fcnt (&bufptr->atomic_latch);
 }
+
+#if !defined (NDEBUG)
+/*
+ * pgbuf_holds_heap_or_btree_page () - Does the thread hold a page of a heap or of a B-tree? A temporary file's page
+ *				       does not count.
+ *
+ * return        : true if it does
+ * thread_p (in) : thread entry
+ */
+bool
+pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p)
+{
+  PGBUF_HOLDER *holder;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  for (holder = pgbuf_Pool.thrd_holder_info[thread_get_entry_index (thread_p)].thrd_hold_list; holder != NULL;
+       holder = holder->thrd_link)
+    {
+      switch (holder->bufptr->iopage_buffer->iopage.prv.ptype)
+	{
+	case PAGE_HEAP:
+	case PAGE_OVERFLOW:
+	case PAGE_BTREE:
+	  return true;
+	default:
+	  break;
+	}
+    }
+  return false;
+}
+#endif /* !NDEBUG */
 
 /*
  * pgbuf_get_hold_count () - Get hold count for current thread.

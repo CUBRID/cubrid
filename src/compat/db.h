@@ -273,12 +273,15 @@ extern int db_drop_attribute_internal (DB_OBJECT * classobj, const char *name);
 extern DB_SESSION *db_open_buffer_local (const char *buffer);
 extern void db_prepared_tree_free_all (void);
 extern int db_compile_statement_local (DB_SESSION * session);
+extern unsigned int db_compile_environment_version (void);
+extern void db_clear_bind_values (DB_SESSION * session);
 extern int db_execute_statement_local (DB_SESSION * session, int stmt, DB_QUERY_RESULT ** result);
 extern int db_open_buffer_and_compile_first_statement (const char *CSQL_query, DB_QUERY_ERROR * query_error,
 						       int include_oid, DB_SESSION ** session, int *stmt_no);
 extern int db_compile_and_execute_local (const char *CSQL_query, void *result, DB_QUERY_ERROR * query_error);
 extern int db_compile_and_execute_queries_internal (const char *CSQL_query, void *result, DB_QUERY_ERROR * query_error,
 						    int include_oid, int execute, bool is_new_statement);
+extern int db_execute_internal_query (const char *sql, DB_VALUE * values, int count, DB_QUERY_RESULT ** result);
 extern int db_set_system_generated_statement (DB_SESSION * session);
 extern void db_close_session_local (DB_SESSION * session);
 extern int db_savepoint_transaction_internal (const char *savepoint_name);
