@@ -4104,6 +4104,12 @@ qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot
 	      sort_record_p->s.original.volid = vpid->volid;
 	      sort_record_p->s.original.offset = tuple_offset;
 	    }
+	  if (key_info_p->nk_nkeys > 0)
+	    {
+	      /* qfile_tuple_fill () leaves the padding as it was (zeroed in debug builds only): zero it, so that
+	       * qfile_sort_rec_same_keys () finds records of equal keys by their bytes */
+	      memset (data, 0, size);
+	    }
 	  if (qfile_tuple_fill (&key_info_p->key_tl, src, nkeys, data, size, has_null) != NO_ERROR)
 	    {
 	      if (rest != NULL)
