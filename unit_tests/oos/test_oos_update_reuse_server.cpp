@@ -1195,6 +1195,91 @@ TEST_F (OosUpdateReuseSetupRow, PartitionMoveWritesChainsInTheDestination)
   EXPECT_EQ (value_of (moved, after, attr_c2), C2_VALUE);
 }
 
+/* A row that reuses its chains and then moves to another partition leaves them to its versions in the source
+ * partition. Vacuum reclaims them with the version the move deleted and keeps the destination's copies
+ * (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, VacuumReclaimsTheSourceChainsOfARowThatReusedThemAndMoved)
+{
+  OID oid;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_vacuum__p__p0", oid));
+  const std::string before = latest_record (oid);
+  const oos_column old_c1 = oos_column_of (before, attr_c1);
+  const oos_column old_c2 = oos_column_of (before, attr_c2);
+
+  const int k = 1;
+  ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+  commit_current_tran ();
+  const std::string reused = latest_record (oid);
+  ASSERT_EQ (oos_column_of (reused, attr_c1).stub, old_c1.stub);
+  ASSERT_EQ (oos_column_of (reused, attr_c2).stub, old_c2.stub);
+
+  ASSERT_EQ (update_partition_key (oid, 11), NO_ERROR);
+  const VACUUM_LOG_BLOCKID move_block = current_log_blockid ();
+  commit_current_tran ();
+
+  close_log_block (move_block);
+  ASSERT_TRUE (wait_for_vacuum ([&] { return !chain_live (old_c1) && !chain_live (old_c2); }, 50))
+      << "vacuum did not reclaim the chains the moved row left in the source partition";
+  EXPECT_EQ (oos_stats ().num_recs, 0) << "the source partition's OOS file kept a chain";
+
+  close_table ();
+  OID moved;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_vacuum__p__p1", moved));
+  const std::string after = latest_record (moved);
+  EXPECT_EQ (oos_stats ().num_recs, 2) << "the destination's OOS file does not hold the row's two chains";
+  EXPECT_TRUE (chain_live (oos_column_of (after, attr_c1)));
+  EXPECT_TRUE (chain_live (oos_column_of (after, attr_c2)));
+  EXPECT_EQ (value_of (moved, after, attr_row_id), "11");
+  EXPECT_EQ (value_of (moved, after, attr_k), "1");
+  EXPECT_EQ (value_of (moved, after, attr_c1), C1_VALUE);
+  EXPECT_EQ (value_of (moved, after, attr_c2), C2_VALUE);
+}
+
+/* A rollback of a transaction that reused a row's chains and then moved the row to another partition drops only the
+ * destination's copies and restores the row in the source partition with its chains (CBRD-28614). */
+TEST_F (OosUpdateReuseSetupRow, RollbackOfAMoveAfterReuseKeepsTheSourceChains)
+{
+  OID oid;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_abort__p__p0", oid));
+  const OID source = oid;
+  const std::string original = latest_record (oid);
+  const oos_column old_c1 = oos_column_of (original, attr_c1);
+  const oos_column old_c2 = oos_column_of (original, attr_c2);
+
+  const int k = 1;
+  ASSERT_EQ (update_row (oid, &k, nullptr, nullptr, UPDATE_INPLACE_NONE, DB_PARTITIONED_CLASS), NO_ERROR);
+  ASSERT_EQ (update_partition_key (oid, 11), NO_ERROR);
+
+  close_table ();
+  OID moved;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_abort__p__p1", moved));
+  EXPECT_TRUE (OID_EQ (&moved, &oid)) << "the move did not report the row's new OID";
+  const std::string moved_record = latest_record (moved);
+  const oos_column copy_c1 = oos_column_of (moved_record, attr_c1);
+  const oos_column copy_c2 = oos_column_of (moved_record, attr_c2);
+  ASSERT_TRUE (chain_live (copy_c1));
+  ASSERT_TRUE (chain_live (copy_c2));
+  EXPECT_FALSE (same_chain (copy_c1, old_c1));
+  EXPECT_FALSE (same_chain (copy_c2, old_c2));
+
+  const VACUUM_LOG_BLOCKID abort_block = current_log_blockid ();
+  ASSERT_EQ (xtran_server_abort (thread_p), TRAN_UNACTIVE_ABORTED);
+  EXPECT_FALSE (chain_live (copy_c1)) << "the rollback left the destination's copy";
+  EXPECT_FALSE (chain_live (copy_c2)) << "the rollback left the destination's copy";
+  EXPECT_EQ (oos_stats ().num_recs, 0) << "the destination's OOS file kept a chain of the rolled-back move";
+
+  close_table ();
+  OID restored;
+  ASSERT_TRUE (find_setup_row ("dba.t_reuse_part_move_abort__p__p0", restored));
+  EXPECT_TRUE (OID_EQ (&restored, &source));
+  EXPECT_EQ (latest_record (restored), original);
+  close_log_block (abort_block);
+  EXPECT_FALSE (wait_for_vacuum ([&] { return !chain_live (old_c1) || !chain_live (old_c2); }, 3))
+      << "a rolled-back move reclaimed a chain of the source partition";
+  EXPECT_EQ (value_of (restored, original, attr_c1), C1_VALUE);
+  EXPECT_EQ (value_of (restored, original, attr_c2), C2_VALUE);
+}
+
 /* Vacuum reclaims the chain a later UPDATE of a partition row drops and keeps the one the row still reuses
  * (CBRD-28614). */
 TEST_F (OosUpdateReuseSetupRow, VacuumReclaimsOnlyTheChainAPartitionRowDrops)

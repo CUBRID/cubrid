@@ -43,7 +43,8 @@ list_partitions="PARTITION BY LIST (id) (PARTITION p0 VALUES IN (1, 2, 3), PARTI
 for spec in "t_reuse_part:$hash_partitions" "t_reuse_part_range:$range_partitions" \
 	    "t_reuse_part_list:$list_partitions" "t_reuse_part_key:$range_partitions" \
 	    "t_reuse_part_move:$list_partitions" "t_reuse_part_vacuum:$hash_partitions" \
-	    "t_reuse_part_repl:$range_partitions"; do
+	    "t_reuse_part_repl:$range_partitions" "t_reuse_part_move_vacuum:$list_partitions" \
+	    "t_reuse_part_move_abort:$list_partitions"; do
   table=${spec%%:*}
   sql+="DROP TABLE IF EXISTS $table; CREATE TABLE $table ($columns) ${spec#*:}; INSERT INTO $table VALUES $row; "
 done

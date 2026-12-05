@@ -74,7 +74,9 @@ class heap_pending_record
 	  m_record.set_type (REC_HOME);
 	}
     }
-    // The record reuses stubs of an older version of a row of class_oid; they name chains of that class's OOS file.
+    // The record reuses stubs of an older version of a row, read through class_oid's attr_info. They name chains of
+    // class_oid's OOS file when the record goes to class_oid; for any other destination, finalization copies the
+    // values. ODKU on a partitioned table records the root, which owns no OOS file.
     void set_reused_stubs_class (const OID &class_oid)
     {
       m_reused_stubs_class = class_oid;

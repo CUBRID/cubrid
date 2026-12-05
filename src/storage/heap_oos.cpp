@@ -313,8 +313,9 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 		  reused.push_back (true);
 		  continue;
 		}
-	      /* The row goes to another class, such as another partition, so the stub names a chain of another OOS
-	       * file. Copy the value and write it to the destination's OOS file (CBRD-28614). */
+	      /* The row goes to a class other than the one recorded for its stubs: another partition, or any partition
+	       * when ODKU recorded the partitioned table's root. The chain can be in another OOS file, so copy the
+	       * value and write it to the destination's OOS file (CBRD-28614). */
 	      error = heap_oos_copy_reused_value (thread_p, ref, pending, payload);
 	      if (error != NO_ERROR)
 		{
