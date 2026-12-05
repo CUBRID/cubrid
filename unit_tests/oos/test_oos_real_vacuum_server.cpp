@@ -964,12 +964,15 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   start_heap_scan_cache (hfid, class_oid, scan_cache);
 
   OID heap_oid, old_oos_oid;
-  insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (4096), heap_oid, old_oos_oid);
+  ASSERT_NO_FATAL_FAILURE (insert_row_with_oos (test_oos_utils::make_repeated_pattern_string (4096), heap_oid,
+			   old_oos_oid));
 
-  /* T updates the row and commits, which logs RVOOS_NOTIFY_VACUUM for the old chain under T's MVCCID. */
+  /* T updates the row and commits, which logs RVOOS_NOTIFY_VACUUM for the old chain under T's MVCCID. On a fatal
+   * failure in the helper, the test ends here and the scope guard aborts and releases T. */
   OID new_oos_oid;
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, t_idx);
-  update_row_to_new_oos (heap_oid, test_oos_utils::make_repeated_pattern_string (4096), new_oos_oid);
+  ASSERT_NO_FATAL_FAILURE (update_row_to_new_oos (heap_oid, test_oos_utils::make_repeated_pattern_string (4096),
+			   new_oos_oid));
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
   logtb_release_tran_index (thread_p, t_idx);
   t_released = true;
@@ -980,6 +983,11 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   EXPECT_FALSE (oos_unreadable (new_oos_oid)) << "vacuum reclaimed the chain of the row's live version";
   EXPECT_FALSE (reused_while_t_active)
       << "a new heap reused the dropped heap file while T, whose MVCCID precedes the drop, was active";
+  if (reused_while_t_active)
+    {
+      /* the dropped file is in use, so the check below that it is reusable again would only add a false failure */
+      return;
+    }
 
   /* With T gone, the dropped file is reusable again once the oldest visible MVCCID passes the drop. Wait with the
    * check that heap reuse makes. */
