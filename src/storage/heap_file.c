@@ -13096,8 +13096,19 @@ heap_midxkey_get_oos_extra_size (RECDES * recdes, OR_ATTRIBUTE * att, const heap
       return 0;
     }
 
-  if (OR_VAR_IS_NULL (recdes->data, att->location))
+  /* Read both offset table entries bounding the attribute only after checking that the header and the
+   * entries lie inside the record (CBRD-27874). A malformed table sizes the buffer from recdes->length
+   * alone, like a malformed stub below. */
+  int entry = 0;
+  int next_entry = 0;
+  if (heap_recdes_get_var_offset_pair (recdes, att->location, &entry, &next_entry) != NO_ERROR)
     {
+      return 0;
+    }
+
+  if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
+    {
+      /* a NULL or an inline value: recdes->length already covers it */
       return 0;
     }
 
@@ -35678,6 +35689,16 @@ bridge_heap_attrvalue_read_oos_inline (RECDES * recdes, int location, RECDES * r
 				       int oos_scratch_size, bool * oos_owned_buffer)
 {
   return heap_attrvalue_read_oos_inline (recdes, location, raw, oos_scratch, oos_scratch_size, oos_owned_buffer);
+}
+
+/*
+ * bridge_heap_midxkey_get_oos_extra_size () - Unit-test seam exposing the static midxkey size
+ *   estimate of one variable attribute, so unit_tests/oos can feed it malformed records (CBRD-27874).
+ */
+int
+bridge_heap_midxkey_get_oos_extra_size (RECDES * recdes, OR_ATTRIBUTE * att)
+{
+  return heap_midxkey_get_oos_extra_size (recdes, att, NULL);
 }
 
 void
