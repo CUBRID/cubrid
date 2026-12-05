@@ -455,9 +455,14 @@ add_test(NAME test_oos_real_vacuum_latch_timeout_retry
 add_test(NAME test_oos_real_vacuum_latch_timeout_shutdown
   COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumHeaderHeld.Shutdown*
 )
+# The held header interrupts the first run of a delete's block. Its rerun releases the home page while the OOS reclaim
+# runs, and another vacuum worker may finish the page meanwhile (CBRD-28022).
+add_test(NAME test_oos_real_vacuum_latch_timeout_reclaim_hold
+  COMMAND test_oos_real_vacuum_server --gtest_filter=OosRealVacuumHeaderHeldReclaimHold.*
+)
 set_tests_properties(
   test_oos_real_vacuum_latch_timeout test_oos_real_vacuum_latch_timeout_retry
-  test_oos_real_vacuum_latch_timeout_shutdown
+  test_oos_real_vacuum_latch_timeout_shutdown test_oos_real_vacuum_latch_timeout_reclaim_hold
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "${OOS_HEADER_HELD_ENV}"
 )

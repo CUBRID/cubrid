@@ -538,7 +538,7 @@ struct vacuum_heap_helper
   RECDES forward_recdes;	/* Record descriptor to read forward links. */
 
   int n_bulk_vacuumed;		/* Number of vacuumed objects to be logged in bulk mode. */
-  int n_vacuumed;		/* Number of vacuumed objects. */
+  int n_vacuumed;		/* Number of vacuumed objects. A removal that releases the home page starts it again. */
 
   /* Performance tracking. */
   PERF_UTIME_TRACKER time_track;
@@ -2810,7 +2810,17 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
       return ER_FAILED;
     }
 
-  helper->n_vacuumed++;
+  if (has_oos)
+    {
+      /* vacuum_heap_commit_oos_sysop released the home page and fixed it again. Count the records again from zero:
+       * another vacuum worker may have finished the page meanwhile (HEAP_PAGE_VACUUM_NONE), and the page vacuum status
+       * that vacuum_heap_page reads next then belongs to a page in which this worker has vacuumed nothing. */
+      helper->n_vacuumed = 0;
+    }
+  else
+    {
+      helper->n_vacuumed++;
+    }
 
   assert (helper->forward_page == NULL);
 
