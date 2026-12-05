@@ -236,6 +236,7 @@ extern INT64 log_get_clock_msec (void);
 extern void log_wakeup_remove_log_archive_daemon ();
 extern void log_wakeup_checkpoint_daemon ();
 extern void log_wakeup_log_flush_daemon ();
+extern void log_wakeup_log_flush_daemon_for_full_prior_list (THREAD_ENTRY * thread_p, const LOG_LSA * lsa);
 
 extern bool log_is_log_flush_daemon_available ();
 #if defined (SERVER_MODE)

@@ -11,6 +11,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 | `btree_sort_merge/`, `log_recovery/`, `radix_sort/`, `scope_exit/` | Catch2 | yes |
 | `double_write_buffer/`, `json_builder/`, `stream_session/` | Catch2 | no |
 | `lockfree/`, `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/`, `thread/` | own `main` | no |
+| `log_commit_batch/` | own `main` | yes |
 | `oos/` | GoogleTest | yes |
 
 - Follow the framework the module already uses. A Catch2 `TEST_CASE` added to an own-`main` module is never compiled into a runner.
