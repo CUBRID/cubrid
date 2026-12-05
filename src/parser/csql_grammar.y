@@ -14255,6 +14255,7 @@ param_
 	: ':' identifier
 		{{
 			$2->info.name.meta_class = PT_PARAMETER;
+			this_parser->flag.has_interpreter_parameter = 1;
 			$$ = $2;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
@@ -24788,6 +24789,8 @@ parser_keyword_func (const char *name, PT_NODE * args)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_COLLECTION_TO_STRING:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       {

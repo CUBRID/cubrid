@@ -56,6 +56,8 @@ static PT_NODE *qo_rewrite_subquery_as_derived (PARSER_CONTEXT * parser, PT_NODE
 static bool qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node,
 				       QO_UNNEST_INFO * info);
 static PT_NODE *qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_INFO * info, int *idx);
+static bool qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node,
+				     QO_UNNEST_INFO * info);
 
 
 /*
@@ -76,7 +78,8 @@ static PT_NODE *qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
  * A subquery over several tables is wrapped into a derived table instead (CBRD-27376): the conjuncts naming
  * the enclosing query leave its WHERE for the new spec's ON, reading the inner columns through the derived
  * table's select list, and the rest stays inside with the tables, their join order and their hints.  The
- * derived table runs once, before the enclosing query.
+ * derived table runs once, before the enclosing query.  A subquery that costs far less run for each outer row
+ * than the derived table built and joined is left as it is (qo_check_skip_unnesting (), CBRD-27929).
  *
  * This runs after pt_check_semi_anti_join (), so the joins it builds are never checked there; the
  * direct-join invariant is reused explicitly below instead.
@@ -719,6 +722,93 @@ qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_
   return spec;
 }
 
+/*
+ * qo_check_skip_unnesting () - whether to leave a subquery over several tables as it is, run for each outer row,
+ *      rather than unnest it into a SEMI / ANTI JOIN with the derived table qo_rewrite_inner_as_derived () would make
+ *      of it (CBRD-27929)
+ *   return: true to leave the conjunct as it is
+ *   parser(in):
+ *   node(in): the enclosing PT_SELECT
+ *   cnf_node(in): the conjunct, unnestable into a derived table
+ *   info(in): the classification qo_conjunct_is_unnestable () made of it, not changed
+ *
+ * Note: both are planned on copies (qo_prefer_correlated_subquery ()): the subquery, with the LIMIT 1 the rewrite
+ *   gives an EXISTS, and the derived table made of another copy.  Left to the rewrite are an IN subquery that is not
+ *   correlated, run once, and a subquery of a correlated query, run again for each row of the query it reads while its
+ *   derived table is built once.
+ */
+static bool
+qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node, QO_UNNEST_INFO * info)
+{
+  QO_UNNEST_INFO derived_info;
+  PT_NODE *expr, *subq, *derived_spec = NULL;
+  double outer_cardinality;
+  int idx = 0;
+  bool skip_unnesting = false;
+
+  if (info->subq->info.query.correlation_level == 0 || node->info.query.correlation_level != 0)
+    {
+      return false;
+    }
+
+  subq = parser_copy_tree (parser, info->subq);
+  derived_info = *info;
+  derived_info.subq = parser_copy_tree (parser, info->subq);
+  derived_info.on_cond = info->is_in_form ? parser_copy_tree (parser, info->on_cond) : NULL;
+  if (subq == NULL || derived_info.subq == NULL || (info->is_in_form && derived_info.on_cond == NULL))
+    {
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      goto exit;
+    }
+
+  /* due to the tree copy, the spec ids are those of the subquery: reset them on every name, not on the names of the ON
+   * alone as qo_rewrite_inner_as_derived () does.  The item of an IN form is the select list item, as on the subquery */
+  if (info->is_in_form)
+    {
+      parser_free_tree (parser, derived_info.on_cond->info.expr.arg2);
+      derived_info.on_cond->info.expr.arg2 = derived_info.subq->info.query.q.select.list;
+    }
+  derived_info.subq = mq_reset_ids_in_statement (parser, derived_info.subq);
+
+  expr = (cnf_node->info.expr.op == PT_NOT) ? cnf_node->info.expr.arg1 : cnf_node;
+  if (expr->info.expr.op == PT_EXISTS)
+    {
+      qo_add_limit_clause (parser, subq);
+    }
+
+  derived_spec = qo_rewrite_inner_as_derived (parser, node, &derived_info, &idx);
+  if (derived_spec == NULL)
+    {
+      goto exit;
+    }
+
+  outer_cardinality = qo_plan_spec_rows (parser, info->outer_spec, node->info.query.q.select.from,
+					 node->info.query.q.select.where);
+  if (outer_cardinality < 0.0)
+    {
+      goto exit;
+    }
+
+  skip_unnesting =
+    qo_prefer_correlated_subquery (parser, outer_cardinality, subq, derived_spec->info.spec.derived_table)
+    && !pt_has_error (parser);
+
+exit:
+  parser_free_tree (parser, subq);
+  if (derived_spec != NULL)
+    {
+      /* the copy of the subquery is its derived table */
+      parser_free_tree (parser, derived_spec);
+    }
+  else
+    {
+      parser_free_tree (parser, derived_info.subq);
+    }
+  parser_free_tree (parser, derived_info.on_cond);
+
+  return skip_unnesting;
+}
+
 
 /*
  * qo_rewrite_exists_semi_anti () - unnest [NOT] EXISTS / [NOT] IN conjuncts in a SELECT's WHERE into
@@ -750,6 +840,20 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (!qo_conjunct_is_unnestable (parser, node, cnf_node, &info))
 	{
+	  prev = cnf_node;
+	  continue;
+	}
+
+      if (info.is_derived && qo_check_skip_unnesting (parser, node, cnf_node, &info))
+	{
+	  if (info.is_in_form)
+	    {
+	      /* discard the synthesized equality, as qo_conjunct_is_unnestable () does */
+	      info.on_cond->next = NULL;
+	      info.on_cond->info.expr.arg1 = NULL;
+	      info.on_cond->info.expr.arg2 = NULL;
+	      parser_free_tree (parser, info.on_cond);
+	    }
 	  prev = cnf_node;
 	  continue;
 	}

@@ -1651,6 +1651,8 @@ typedef enum
   PT_CONV_TZ,
   PT_COLLECTION_TO_STRING,
   PT_SENSITIVITY_LABEL_GRADE_LEVEL,
+  PT_CLASS_LAST_ANALYZED_BY_OID,
+  PT_CLASS_STATS_STRATEGY_BY_OID,
 
   /* This is the last entry. Please add a new one before it. */
   PT_LAST_OPCODE
@@ -4415,12 +4417,16 @@ struct parser_context
 					 * its nodes need */
     unsigned has_session_variable:1;	/* CBRD-27583: the grammar made a session variable node in this parser, the
 					 * only place one is made: pt_has_session_variable walks a tree only then */
+    unsigned has_interpreter_parameter:1;	/* the grammar made an interpreter parameter (:name) node in this parser,
+						 * or name resolution bound a name to a label's value (:name, or a bare
+						 * name): a compilation takes in the value as a constant */
     unsigned has_str_to_date_or_elt:1;	/* CBRD-27583: the grammar made a STR_TO_DATE or ELT node in this parser, the
 					 * only place one is made: only then can type checking mark a STR_TO_DATE
 					 * format or ELT index position, and pt_set_host_var_format_classes computes
 					 * the values' format classes and ELT indexes */
     unsigned needs_bound_hostvar:1;	/* set to 1 when the compile failed because a host variable has no value yet
 					 * (UPDATE OBJECT ?, m () ON ?, TABLE (?)); see db_statement_needs_bound_values () */
+    unsigned expanded_vclass:1;	/* the current compilation expanded a view (mq_translate) */
     unsigned view_has_sp_call:1;	/* the current mq_translate () expanded a view that calls a stored procedure,
 					 * and mq_translate () sets has_sp_call and cannot_prepare on the statement at
 					 * its end; while a view cache is built, has_sp_call on the view's root */

@@ -4532,6 +4532,10 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "estimated_data_length";
     case PT_ESTIMATED_DATA_FREE:
       return "estimated_data_free";
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      return "class_last_analyzed_by_oid";
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      return "class_stats_strategy_by_oid";
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return "sensitivity_label_grade_level";
     case PT_EVALUATE_VARIABLE:
@@ -12867,6 +12871,20 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_nulstring (parser, q, " sensitivity_label_grade_level(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_last_analyzed_by_oid(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_stats_strategy_by_oid(");
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, ")");
       break;
