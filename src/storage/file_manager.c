@@ -10737,7 +10737,9 @@ file_tracker_item_reuse_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FI
 #if defined (SERVER_MODE)
   /* vacuum skips every record of this VFID whose MVCCID precedes the one of its dropped-file entry. any active
    * transaction, not only this one, may write the reused file, so check with the global oldest visible MVCCID, which
-   * never follows an active MVCCID: reuse the file only when no active transaction got its MVCCID before the drop. */
+   * never follows an active MVCCID: reuse the file only when no active transaction got its MVCCID before the drop.
+   * the oldest visible MVCCID also stays behind a snapshot older than the drop, so an old reader defers the reuse
+   * too; a new heap gets a new file meanwhile. */
   oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
   error_code = vacuum_is_file_dropped (thread_p, &is_dropped, &context->hfid_out->vfid, oldest_visible_mvccid);
   if (error_code != NO_ERROR)

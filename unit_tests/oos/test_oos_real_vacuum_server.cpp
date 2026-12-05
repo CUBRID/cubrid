@@ -52,17 +52,21 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <set>
 #include <thread>
+#include <utility>
 
 #include "fault_injection.h"
 #include "mvcc.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
+#include "scope_exit.hpp"
 #include "vacuum.h"
 #include "xserver_interface.h"
 
@@ -309,6 +313,37 @@ wait_for_vacuum (const std::function<bool ()> &pred, int timeout_sec)
       std::this_thread::sleep_for (std::chrono::milliseconds (100));
     }
   return pred ();
+}
+
+/* VFIDs as (volid, fileid) pairs */
+using vfid_set = std::set<std::pair<int, int>>;
+
+/* VFIDs of the heap files that the file tracker has marked deleted, which heap reuse can take. */
+static vfid_set
+marked_deleted_heap_files ()
+{
+  vfid_set vfids;
+  FILE *dump_fp = tmpfile ();
+  if (dump_fp == nullptr)
+    {
+      return vfids;
+    }
+  if (xfile_tracker_dump_file_list (thread_p, dump_fp, false) == NO_ERROR)
+    {
+      rewind (dump_fp);
+      /* each file starts a line with "volid|fileid npages type", and a marked-deleted heap adds "Marked as deleted" */
+      char line[1024];
+      int volid, fileid;
+      while (fgets (line, sizeof (line), dump_fp) != nullptr)
+	{
+	  if (strstr (line, "Marked as deleted") != nullptr && sscanf (line, "%d|%d", &volid, &fileid) == 2)
+	    {
+	      vfids.emplace (volid, fileid);
+	    }
+	}
+    }
+  fclose (dump_fp);
+  return vfids;
 }
 
 /* Pre-shaped scancache so the DML paths never call heap_get_class_info:
@@ -858,45 +893,70 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   const MVCCID t_mvccid = logtb_get_current_mvccid (thread_p);
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
 
+  /* Release T and destroy the new heaps also when an ASSERT ends the test early. */
+  bool t_released = false;
+  std::vector<HFID> new_hfids;
+  scope_exit end_t_and_destroy_new_heaps ([&] () noexcept
+  {
+    if (!t_released)
+      {
+	LOG_SET_CURRENT_TRAN_INDEX (thread_p, t_idx);
+	(void) log_abort (thread_p, t_idx);
+	logtb_release_tran_index (thread_p, t_idx);
+	LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
+      }
+    for (const HFID &new_hfid : new_hfids)
+      {
+	(void) xheap_destroy (thread_p, &new_hfid, &class_oid);
+	(void) xtran_server_commit (thread_p, false);
+      }
+  });
+
   /* Drop a FILE_HEAP heap as DROP TABLE does (locator_remove_class): its file is marked deleted, not destroyed. */
   HFID dropped_hfid;
   ASSERT_EQ (xheap_create (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
   commit_current_tran ();
   ASSERT_EQ (xheap_destroy_newly_created (thread_p, &dropped_hfid, &class_oid, false), NO_ERROR);
   commit_current_tran ();
-  const MVCCID after_drop_mvccid = log_Gl.hdr.mvcc_next_id;
 
   bool t_records_skipped = false;
   ASSERT_EQ (vacuum_is_file_dropped (thread_p, &t_records_skipped, &dropped_hfid.vfid, t_mvccid), NO_ERROR);
   ASSERT_TRUE (t_records_skipped) << "vacuum must treat T's records of the dropped VFID as the dropped file's";
 
-  /* Heap reuse offers every marked-deleted heap in tracker order, so older ones left by other tests come first.
-   * Create heaps until one reuses the dropped file, within a bound. */
-  std::vector<HFID> new_hfids;
-  auto create_until_dropped_file_reused =[this, &new_hfids, &dropped_hfid] ()
+  /* Heap reuse scans the marked-deleted heap files in tracker order and takes the first one it may reuse, so the
+   * ones that other tests left can come before the dropped file. Take them as the reuse candidates. */
+  const vfid_set candidates = marked_deleted_heap_files ();
+  ASSERT_EQ (candidates.count ({dropped_hfid.vfid.volid, dropped_hfid.vfid.fileid}), 1U)
+      << "the dropped heap file is not in the tracker dump as marked deleted";
+
+  auto create_heap =[this, &new_hfids] ()
   {
-    for (int i = 0; i < 16; i++)
+    HFID new_hfid;
+    if (xheap_create (thread_p, &new_hfid, &class_oid, false) != NO_ERROR)
       {
-	HFID new_hfid;
-	if (xheap_create (thread_p, &new_hfid, &class_oid, false) != NO_ERROR)
-	  {
-	    return false;
-	  }
-	(void) xtran_server_commit (thread_p, false);
-	new_hfids.push_back (new_hfid);
-	if (VFID_EQ (&new_hfid.vfid, &dropped_hfid.vfid))
-	  {
-	    return true;
-	  }
+	return false;
       }
-    return false;
+    (void) xtran_server_commit (thread_p, false);
+    new_hfids.push_back (new_hfid);
+    return true;
   };
 
-  const bool reused_while_t_active = create_until_dropped_file_reused ();
-  ASSERT_FALSE (new_hfids.empty ());
+  /* Each new heap that reuses another candidate removes it. A new heap that is not a candidate is a new file: the
+   * scan rejected every candidate, the dropped file included. So the loop examines the dropped file before it
+   * ends, whatever the number of candidates before it. */
+  bool reused_while_t_active = false;
+  bool dropped_file_rejected = false;
+  for (size_t i = 0; i <= candidates.size () && !reused_while_t_active && !dropped_file_rejected; i++)
+    {
+      ASSERT_TRUE (create_heap ());
+      const VFID &new_vfid = new_hfids.back ().vfid;
+      reused_while_t_active = VFID_EQ (&new_vfid, &dropped_hfid.vfid);
+      dropped_file_rejected = candidates.count ({new_vfid.volid, new_vfid.fileid}) == 0;
+    }
+  ASSERT_TRUE (reused_while_t_active || dropped_file_rejected) << "no new heap examined the dropped heap file";
 
-  /* The fixture works on the last new heap from here. TearDown destroys it; the loop at the end destroys the
-   * fixture's own heap with the other new heaps. */
+  /* The fixture works on the last new heap from here. TearDown destroys it; the scope guard destroys the fixture's
+   * own heap with the other new heaps. */
   (void) heap_scancache_end (thread_p, &scan_cache);
   std::swap (hfid, new_hfids.back ());
   ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
@@ -912,6 +972,7 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   update_row_to_new_oos (heap_oid, test_oos_utils::make_repeated_pattern_string (4096), new_oos_oid);
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, worker_idx);
   logtb_release_tran_index (thread_p, t_idx);
+  t_released = true;
 
   EXPECT_TRUE (wait_for_vacuum ([this, &old_oos_oid] { return oos_unreadable (old_oos_oid); }, 30))
       << "vacuum skipped the chain that T's UPDATE dropped in heap file " << hfid.vfid.volid << "|" << hfid.vfid.fileid
@@ -920,18 +981,21 @@ TEST_F (OosRealVacuum, PreDropTransactionUpdateInNewHeapIsReclaimed)
   EXPECT_FALSE (reused_while_t_active)
       << "a new heap reused the dropped heap file while T, whose MVCCID precedes the drop, was active";
 
-  /* With T gone, the dropped file is reusable again once the oldest visible MVCCID passes the drop. */
-  EXPECT_TRUE (wait_for_vacuum ([after_drop_mvccid]
+  /* With T gone, the dropped file is reusable again once the oldest visible MVCCID passes the drop. Wait with the
+   * check that heap reuse makes. */
+  EXPECT_TRUE (wait_for_vacuum ([&dropped_hfid]
   {
-    return !MVCC_ID_PRECEDES (log_Gl.mvcc_table.get_global_oldest_visible (), after_drop_mvccid);
+    bool is_dropped = true;
+    return (vacuum_is_file_dropped (thread_p, &is_dropped, &dropped_hfid.vfid,
+				    log_Gl.mvcc_table.get_global_oldest_visible ()) == NO_ERROR && !is_dropped);
   }, 30));
-  EXPECT_TRUE (create_until_dropped_file_reused ()) << "the dropped heap file was not reused after T ended";
-
-  for (const HFID &new_hfid : new_hfids)
+  bool reused_after_t = false;
+  for (size_t i = 0; i <= candidates.size () && !reused_after_t; i++)
     {
-      (void) xheap_destroy (thread_p, &new_hfid, &class_oid);
-      commit_current_tran ();
+      ASSERT_TRUE (create_heap ());
+      reused_after_t = VFID_EQ (&new_hfids.back ().vfid, &dropped_hfid.vfid);
     }
+  EXPECT_TRUE (reused_after_t) << "the dropped heap file was not reused after T ended";
 }
 
 // ============================================================================
