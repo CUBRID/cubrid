@@ -338,6 +338,10 @@ struct HEAP_OOS_EXPAND_STATE
   int dst_vot_bytes;
   int fixed_bitmap_bytes;
   std::vector<int> vot_entries;
+  /* Indexed by variable attribute; set only for OOS-marked entries. oos_lengths come from the inline stubs and size
+   * the expanded record before any chunk is read; oos_payloads are filled only once the record is known to fit. */
+  std::vector<oos_chain_ref> oos_refs;
+  std::vector<std::size_t> oos_lengths;
   std::vector<std::vector<char>> oos_payloads;
 };
 
@@ -411,15 +415,16 @@ heap_oos_parse_vot (HEAP_OOS_EXPAND_STATE *state)
 }
 
 /*
- * heap_oos_read_values () - Read the OOS value for every OOS-tagged variable index.
- *   return: NO_ERROR or error code
- *   thread_p(in): thread entry
- *   state(in/out): oos_payloads must be resized to n_var (empty vectors)
+ * heap_oos_parse_stubs () - Parse the inline stub of every OOS-marked variable attribute, keeping its chain
+ *   reference and its full value length. Reads no OOS chunk.
+ *   return: NO_ERROR or ER_HEAP_OOS_BAD_INLINE_HEADER
+ *   state(in/out): fills oos_refs and oos_lengths (both resized to n_var)
  */
 static int
-heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
+heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 {
-  std::vector<oos_read_request> requests;
+  state->oos_refs.resize (state->n_var);
+  state->oos_lengths.assign (state->n_var, 0);
 
   for (int i = 0; i < state->n_var; ++i)
     {
@@ -428,20 +433,44 @@ heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      oos_chain_ref oos_ref;
       DB_BIGINT oos_len;
 
       /* Reuse the single inline-stub parser (same [OID | full_length | identity stamp] layout, the same
        * field-boundary and corruption checks the lazy Resolve path uses). It has already er_set on error. */
       const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
-      if (heap_oos_parse_inline_ref (&rec, i, &oos_ref, &oos_len) != NO_ERROR)
+      if (heap_oos_parse_inline_ref (&rec, i, &state->oos_refs[i], &oos_len) != NO_ERROR)
 	{
 	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	}
 
-      state->oos_payloads[i].resize ((std::size_t) oos_len);
-      oos_read_request request = { oos_ref,
-				   oos_buffer (state->oos_payloads[i].data (), (std::size_t) oos_len)
+      state->oos_lengths[i] = (std::size_t) oos_len;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_read_values () - Read the OOS value of every OOS-marked variable attribute through one oos_read_many.
+ *   return: NO_ERROR or error code
+ *   thread_p(in): thread entry
+ *   state(in/out): oos_refs and oos_lengths filled by heap_oos_parse_stubs; fills oos_payloads
+ */
+static int
+heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
+{
+  std::vector<oos_read_request> requests;
+
+  state->oos_payloads.resize (state->n_var);
+  for (int i = 0; i < state->n_var; ++i)
+    {
+      if (!OR_IS_OOS (state->vot_entries[i]))
+	{
+	  continue;
+	}
+
+      state->oos_payloads[i].resize (state->oos_lengths[i]);
+      oos_read_request request = { state->oos_refs[i],
+				   oos_buffer (state->oos_payloads[i].data (), state->oos_lengths[i])
 				 };
       requests.push_back (request);
     }
@@ -494,7 +523,7 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
       if (OR_IS_OOS (state->vot_entries[i]))
 	{
 	  assert_release (src_val_len == OR_OOS_INLINE_SIZE);
-	  new_values_bytes += (int64_t) state->oos_payloads[i].size ();
+	  new_values_bytes += (int64_t) state->oos_lengths[i];
 	}
       else
 	{
@@ -516,6 +545,32 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
 }
 
 /*
+ * heap_oos_expansion_doesnt_fit () - Tell whether an expansion of new_length bytes must answer S_DOESNT_FIT: it
+ *   outgrows the caller's COPY area (a PEEK always needs a new area), and no scan cache area may take its place,
+ *   because there is no scan cache or because the caller positioned recdes_p->data itself (keep_recdes_buffer).
+ *   The caller then grows its area to the negated length and retries.
+ *
+ *   heap_record_replace_oos_oids () asks this before any chunk is read, so a retry reads the chain only once.
+ *
+ *   return: true when the expansion does not fit
+ *   context(in): heap get context
+ *   new_length(in): expanded record length
+ */
+static bool
+heap_oos_expansion_doesnt_fit (const HEAP_GET_CONTEXT *context, int new_length)
+{
+  if (context->ispeeking != PEEK && context->recdes_p->area_size >= new_length)
+    {
+      return false;
+    }
+  if (context->scan_cache == NULL)
+    {
+      return true;
+    }
+  return context->ispeeking != PEEK && context->keep_recdes_buffer;
+}
+
+/*
  * heap_oos_build_record () - Assemble the expanded output record from the computed layout.
  *   return: SCAN_CODE
  *   thread_p(in): thread entry
@@ -528,20 +583,12 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
   RECDES *rec = context->recdes_p;
   const int dst_offset_size = BIG_VAR_OFFSET_SIZE;
 
-  const bool need_copy_realloc = (rec->area_size < state->new_length);
-  const bool need_realloc = (context->ispeeking == PEEK) || need_copy_realloc;
+  /* heap_record_replace_oos_oids () has already answered S_DOESNT_FIT when no area may take the record. */
+  assert (!heap_oos_expansion_doesnt_fit (context, state->new_length));
+
+  const bool need_realloc = (context->ispeeking == PEEK) || (rec->area_size < state->new_length);
   if (need_realloc)
     {
-      if (context->scan_cache == NULL)
-	{
-	  rec->length = - (state->new_length);
-	  return S_DOESNT_FIT;
-	}
-      if (context->ispeeking != PEEK && need_copy_realloc && context->keep_recdes_buffer)
-	{
-	  rec->length = - (state->new_length);
-	  return S_DOESNT_FIT;
-	}
       context->scan_cache->assign_recdes_to_area (*rec, (size_t) state->new_length);
       if (rec->data == NULL || rec->area_size < state->new_length)
 	{
@@ -569,7 +616,7 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
     {
       OR_PUT_INT (dst_vot + i * dst_offset_size, dst_first_value_rel + cumulative);
       const int val_len = (OR_IS_OOS (state->vot_entries[i])
-			   ? (int) state->oos_payloads[i].size ()
+			   ? (int) state->oos_lengths[i]
 			   : (OR_GET_VAR_OFFSET (state->vot_entries[i + 1]) - OR_GET_VAR_OFFSET (state->vot_entries[i])));
       cumulative += val_len;
     }
@@ -672,14 +719,25 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
 	  return S_ERROR;
 	}
 
-      state.oos_payloads.resize (state.n_var);
-
-      if (heap_oos_read_values (thread_p, &state) != NO_ERROR)
+      /* The inline stubs carry each value's full length, so size the expanded record before reading any chunk. */
+      if (heap_oos_parse_stubs (&state) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
 
       if (heap_oos_compute_layout (&state) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
+
+      /* A caller that gets S_DOESNT_FIT grows its area and retries; reading the chunks now would read them twice. */
+      if (heap_oos_expansion_doesnt_fit (context, state.new_length))
+	{
+	  rec->length = - (state.new_length);
+	  return S_DOESNT_FIT;
+	}
+
+      if (heap_oos_read_values (thread_p, &state) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
