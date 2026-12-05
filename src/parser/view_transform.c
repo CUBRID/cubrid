@@ -3082,7 +3082,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move prev orderby_for to orderby_for */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  statement->info.query.orderby_for = parser_append_node (prev_orderby_for, statement->info.query.orderby_for);
 	}
 
@@ -3107,7 +3107,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move orderby_for of subquery to where of mainquery */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  prev_orderby_for = pt_lambda_with_arg (parser, prev_orderby_for, ord_num, ins_num, false, 2, false);
 	  statement->info.query.q.select.where =
 	    parser_append_node (prev_orderby_for, statement->info.query.q.select.where);
@@ -4163,6 +4163,7 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	      else
 		{
 		  had_some_virtual_classes = 1;
+		  parser->flag.expanded_vclass = 1;
 
 		  if (pt_has_error (parser))
 		    {
@@ -9217,6 +9218,28 @@ mq_translate_local (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg
 
     case PT_MERGE:
       statement = mq_translate_merge (parser, statement);
+      break;
+
+    case PT_SPEC:
+      if (statement->info.spec.derived_table_type == PT_IS_SUBQUERY
+	  && PT_IS_SELECT (statement->info.spec.derived_table)
+	  && PT_IS_ORDER_DEPENDENT (statement->info.spec.derived_table))
+	{
+	  PT_NODE *attr = statement->info.spec.as_attr_list;
+	  int col_cnt = pt_length_of_select_list (statement->info.spec.derived_table->info.query.q.select.list,
+						  INCLUDE_HIDDEN_COLUMNS);
+
+	  /* the wrapper of an order dependent query drops the hidden columns semantic check made ha_N attrs for */
+	  for (int i = 1; attr != NULL && i < col_cnt; i++)
+	    {
+	      attr = attr->next;
+	    }
+	  if (col_cnt > 0 && attr != NULL && attr->next != NULL)
+	    {
+	      parser_free_tree (parser, attr->next);
+	      attr->next = NULL;
+	    }
+	}
       break;
 
     default:

@@ -312,7 +312,7 @@ namespace parallel_query
 	QMGR_TEMP_FILE *tfile = (vpid.volid == NULL_VOLID) ? dir.m_membuf_tfile : list_id->tfile_vfid;
 
 	st.fixes++;
-	return qmgr_get_old_page (thread_p, &vpid, tfile);
+	return qmgr_get_old_page_read_only (thread_p, &vpid, tfile);
       }
 
       void
@@ -668,7 +668,7 @@ namespace parallel_query
 	while (j < degree && !VPID_ISNULL (&vpid) && error == NO_ERROR && !incomparable)
 	  {
 	    st.fixes++;
-	    PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, list_id->tfile_vfid);
+	    PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, list_id->tfile_vfid);
 	    if (page == NULL)
 	      {
 		error = ER_FAILED;
@@ -835,7 +835,7 @@ namespace parallel_query
 	while (bi < boundaries.size () && !VPID_ISNULL (&vpid) && error == NO_ERROR && !incomparable)
 	  {
 	    st.fixes++;
-	    PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, list_id->tfile_vfid);
+	    PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, list_id->tfile_vfid);
 	    if (page == NULL)
 	      {
 		error = ER_FAILED;
