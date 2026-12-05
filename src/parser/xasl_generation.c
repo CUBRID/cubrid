@@ -209,6 +209,7 @@ static int mmddyyyyhhmissms (const DB_DATETIME * datetime, char *buf, int buflen
 static char *host_var_name (unsigned int custom_print);
 #endif
 static bool pt_check_current_value_by_oid (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_check_class_stats_by_oid_arg (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_table_compatible_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_info, int *continue_walk);
 static int pt_table_compatible (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * spec);
 static TABLE_INFO *pt_table_info_alloc (void);
@@ -422,8 +423,8 @@ static int pt_to_list_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int n
 			   KEY_INFO * key_infop);
 static int pt_to_rangelist_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool multi_col,
 				KEY_INFO * key_infop, int rangelist_idx, int *multi_col_pos);
-static int pt_to_key_limit (PARSER_CONTEXT * parser, PT_NODE * key_limit, QO_LIMIT_INFO * limit_infop,
-			    KEY_INFO * key_infop, bool key_limit_reset);
+static int pt_to_key_limit (PARSER_CONTEXT * parser, QO_LIMIT_INFO * limit_infop, KEY_INFO * key_infop,
+			    bool key_limit_reset);
 static int pt_instnum_to_key_limit (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xasl);
 static int pt_ordbynum_to_key_limit_multiple_ranges (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xasl);
 static const TP_DOMAIN *pt_key_element_domain (const REGU_VARIABLE * regu);
@@ -4293,6 +4294,8 @@ pt_symbol_info_alloc (void)
       symbols->listfile_attr_offset = 0;
 
       symbols->query_node = NULL;
+      symbols->correlation_level = 0;
+      symbols->passed = false;
       symbols->func_idx_cover_list = NULL;
       symbols->func_idx_routed_list = NULL;
       symbols->heap_scan_filter = false;
@@ -9287,7 +9290,7 @@ pt_make_regu_arith_over_copies (const REGU_VARIABLE * arg1, const REGU_VARIABLE 
 
 /*
  * pt_make_key_limit_arith () - build a key limit node (rownum < N is N - 1, a range is upper - lower,
- *                              a merge with a user KEYLIMIT is LEAST/GREATEST) and mark it as such,
+ *                              a merge of two key limits is LEAST/GREATEST) and mark it as such,
  *                              so key_limit_eval () can tell it from arithmetic written by the user
  *   return: a regu variable or NULL on error
  *   arg1(in), arg2(in): operands
@@ -11504,6 +11507,47 @@ pt_check_current_value_by_oid (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_check_class_stats_by_oid_arg () - Checks that the argument of class_last_analyzed_by_oid and
+ *	  class_stats_strategy_by_oid is _db_class.class_of, as pt_check_current_value_by_oid () checks its own
+ *	  The functions are internal: only the db_class and information_schema.tables view specs call them. The
+ *	  server fixes the page of the OID, and a class_of value is in the root heap, whose pages are not freed.
+ *   return: true if the argument is class_of of a _db_class scan; otherwise, false with an error set
+ *   parser(in):
+ *   node(in): the node to check
+ */
+static bool
+pt_check_class_stats_by_oid_arg (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *arg = node->info.expr.arg1;
+  SYMBOL_INFO *symbols;
+  TABLE_INFO *table_info = NULL;
+  PT_NODE *entity = NULL;
+
+  /* the spec of the argument may be in an enclosing scope, as in a correlated subquery */
+  if (arg->node_type == PT_NAME && !PT_IS_OID_NAME (arg)
+      && pt_str_compare (arg->info.name.original, "class_of", CASE_INSENSITIVE) == 0)
+    {
+      for (symbols = parser->symbols; symbols != NULL && table_info == NULL; symbols = symbols->stack)
+	{
+	  table_info = pt_find_table_info (arg->info.name.spec_id, symbols->table_info);
+	}
+    }
+  if (table_info != NULL && table_info->class_spec != NULL)
+    {
+      entity = table_info->class_spec->info.spec.flat_entity_list;
+    }
+
+  if (entity == NULL || entity->next != NULL || entity->info.name.db_object != sm_find_class (CT_CLASS_NAME))
+    {
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_ALLOWED_HERE,
+		  pt_show_binopcode (node->info.expr.op));
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * pt_to_regu_variable () - converts a parse expression tree to regu_variables
  *   return:
  *   parser(in):
@@ -12170,7 +12214,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 	      else if (node->info.expr.op == PT_ESTIMATED_TABLE_ROWS
 		       || node->info.expr.op == PT_ESTIMATED_AVG_ROW_LENGTH
 		       || node->info.expr.op == PT_ESTIMATED_DATA_LENGTH
-		       || node->info.expr.op == PT_ESTIMATED_DATA_FREE)
+		       || node->info.expr.op == PT_ESTIMATED_DATA_FREE
+		       || node->info.expr.op == PT_SENSITIVITY_LABEL_GRADE_LEVEL
+		       || node->info.expr.op == PT_CLASS_LAST_ANALYZED_BY_OID
+		       || node->info.expr.op == PT_CLASS_STATS_STRATEGY_BY_OID)
 		{
 		  r1 = NULL;
 		  r2 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
@@ -13455,6 +13502,29 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  /* else: no scan context (e.g., INSERT VALUES), flag not needed */
 		  break;
 
+		case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+		  regu = pt_make_regu_arith (r1, r2, NULL, T_SENSITIVITY_LABEL_GRADE_LEVEL, domain);
+		  if (parser->parent_proc_xasl != NULL)
+		    {
+		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
+		    }
+		  /* else: no scan context (e.g., INSERT VALUES), flag not needed */
+		  break;
+
+		case PT_CLASS_LAST_ANALYZED_BY_OID:
+		case PT_CLASS_STATS_STRATEGY_BY_OID:
+		  if (!pt_check_class_stats_by_oid_arg (parser, node))
+		    {
+		      break;
+		    }
+		  regu = pt_make_regu_arith (r1, r2, NULL, node->info.expr.op == PT_CLASS_LAST_ANALYZED_BY_OID
+					     ? T_CLASS_LAST_ANALYZED_BY_OID : T_CLASS_STATS_STRATEGY_BY_OID, domain);
+		  if (parser->parent_proc_xasl != NULL)
+		    {
+		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
+		    }
+		  break;
+
 		case PT_EXEC_STATS:
 		  regu = pt_make_regu_arith (r1, r2, r3, T_EXEC_STATS, domain);
 		  break;
@@ -14086,10 +14156,11 @@ static REGU_VARIABLE *
 pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 {
   REGU_VARIABLE *regu = NULL;
-  SYMBOL_INFO *symbols;
+  SYMBOL_INFO *symbols, *scope;
   DB_VALUE *dbval = NULL;
   TABLE_INFO *table_info;
   int list_index;
+  int level = 0;
 
   CAST_POINTER_TO_NODE (attr);
 
@@ -14258,12 +14329,32 @@ pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 		  while (symbols->stack && !table_info)
 		    {
 		      symbols = symbols->stack;
-		      /* mark successive enclosing scopes correlated, until the attribute's "home" is found. */
+		      if (!symbols->passed)
+			{
+			  level++;
+			}
 		      table_info = pt_find_table_info (attr->info.name.spec_id, symbols->table_info);
 		    }
 
 		  if (table_info)
 		    {
+		      /* every scope between the name and its home reads the home: the closest home is the scope's
+		       * correlation level, as name resolution counts it. The stack also holds the scopes of queries
+		       * earlier in a list this query or an enclosing one is in (passed): they enclose neither. */
+		      assert (!parser->symbols->passed && !symbols->passed);
+		      for (scope = parser->symbols; level > 0; scope = scope->stack)
+			{
+			  if (scope->passed)
+			    {
+			      continue;
+			    }
+			  if (scope->correlation_level == 0 || scope->correlation_level > level)
+			    {
+			      scope->correlation_level = level;
+			    }
+			  level--;
+			}
+
 		      const int index = pt_find_attribute (parser, attr, table_info->attribute_list);
 		      regu->type = TYPE_CONSTANT;
 		      /* CBRD-27583: the enclosing block made its derived tables before this subquery */
@@ -15545,51 +15636,15 @@ error:
  * pt_to_key_limit () - Create index key limit regu variables
  *   return:
  *   parser(in):
- *   key_limit(in):
+ *   limit_infop(in):
  *   key_infop(in):
  *   key_limit_reset(in);
  */
 static int
-pt_to_key_limit (PARSER_CONTEXT * parser, PT_NODE * key_limit, QO_LIMIT_INFO * limit_infop, KEY_INFO * key_infop,
-		 bool key_limit_reset)
+pt_to_key_limit (PARSER_CONTEXT * parser, QO_LIMIT_INFO * limit_infop, KEY_INFO * key_infop, bool key_limit_reset)
 {
   REGU_VARIABLE *regu_var_u = NULL, *regu_var_l = NULL;
-  PT_NODE *limit_u, *limit_l;
   TP_DOMAIN *dom_bigint = tp_domain_resolve_default (DB_TYPE_BIGINT);
-
-  /* at least one of them should be NULL, although they both can */
-  assert (key_limit == NULL || limit_infop == NULL);
-
-  limit_u = key_limit;
-  if (limit_u != NULL)
-    {
-      /* user explicitly specifies keylimit */
-      key_infop->is_user_given_keylimit = true;
-
-      if (limit_u->type_enum == PT_TYPE_MAYBE)
-	{
-	  limit_u->expected_domain = dom_bigint;
-	}
-      regu_var_u = pt_to_regu_variable (parser, limit_u, UNBOX_AS_VALUE);
-      if (regu_var_u == NULL)
-	{
-	  goto error;
-	}
-
-      limit_l = limit_u->next;
-      if (limit_l != NULL)
-	{
-	  if (limit_l->type_enum == PT_TYPE_MAYBE)
-	    {
-	      limit_l->expected_domain = dom_bigint;
-	    }
-	  regu_var_l = pt_to_regu_variable (parser, limit_l, UNBOX_AS_VALUE);
-	  if (regu_var_l == NULL)
-	    {
-	      goto error;
-	    }
-	}
-    }
 
   if (limit_infop != NULL)
     {
@@ -15756,7 +15811,7 @@ pt_instnum_to_key_limit (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xa
 		  continue;
 		}
 
-	      ret = pt_to_key_limit (parser, NULL, limit_infop, &(spec_list->indexptr->key_info), false);
+	      ret = pt_to_key_limit (parser, limit_infop, &(spec_list->indexptr->key_info), false);
 	      if (ret != NO_ERROR)
 		{
 		  goto exit_on_error;
@@ -16632,7 +16687,6 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       assert (QO_ENTRY_MULTI_COL (index_entryp) == QO_ENTRY_MULTI_COL (head_idxp));
 
       assert (index_entryp->ils_prefix_len == head_idxp->ils_prefix_len);
-      assert (index_entryp->key_limit == head_idxp->key_limit);
 
       assert ((index_entryp->constraints->filter_predicate == NULL && head_idxp->constraints->filter_predicate == NULL)
 	      || (index_entryp->constraints->filter_predicate != NULL
@@ -16835,13 +16889,7 @@ pt_to_index_info (PARSER_CONTEXT * parser, DB_OBJECT * class_, PRED_EXPR * where
       return NULL;
     }
 
-  /* key limits */
   key_infop = &indx_infop->key_info;
-  if (pt_to_key_limit (parser, index_entryp->key_limit, NULL, key_infop, false) != NO_ERROR)
-    {
-      PT_INTERNAL_ERROR (parser, "index plan generation - invalid key limit");
-      return NULL;
-    }
 
   if (nterms == 0)
     {
@@ -19872,60 +19920,162 @@ ptqo_to_list_scan_proc (PARSER_CONTEXT * parser, XASL_NODE * xasl, PROC_TYPE pro
   return xasl;
 }
 
-/*
- * ptqo_to_pass_through_wrapper () - build the list scan of a pass-through wrapper over listfile
- *   return: xasl, or NULL on error
- *   parser(in): parser context
- *   xasl(in/out): the node that reads listfile; its val_list, spec_list and outptr_list are replaced
- *   listfile(in): the XASL node holding the list file to read
- *   namelist(in): this node's result columns in list file order, one entry per column
- *
- * ptqo_to_list_scan_proc () binds each scanned column to the DB_VALUE, looked up by name, that outptr_list reads.
- * namelist may hold a PT_VALUE, the hash key placeholder or a constant, with no such DB_VALUE, so this gives every
- * entry its own DB_VALUE and rebuilds outptr_list from them.
- */
 XASL_NODE *
-ptqo_to_pass_through_wrapper (PARSER_CONTEXT * parser, XASL_NODE * xasl, XASL_NODE * listfile, PT_NODE * namelist)
+pt_skeleton_hashbuild_proc (PARSER_CONTEXT * parser, PT_NODE * out_list, int key_cnt, JOIN_TYPE join_type,
+			    bool has_during_join_pred, bool swapped)
 {
-  REGU_VARIABLE_LIST scan_regu_list;
+  XASL_NODE *xasl;
 
-  assert (parser != NULL);
-  assert (xasl != NULL);
-  assert (listfile != NULL);
-  assert (namelist != NULL);
+  assert (parser != NULL && out_list != NULL && key_cnt > 0);
 
-  xasl->val_list = pt_make_val_list (parser, namelist);
-  if (xasl->val_list == NULL)
+  xasl = regu_xasl_node_alloc (HASHBUILD_PROC);
+  if (xasl == NULL)
     {
-      assert_release (er_errid () != NO_ERROR);
       return NULL;
     }
 
-  /* no offsets: column i of the list file goes to value i */
-  scan_regu_list = pt_to_position_regu_variable_list (parser, namelist, xasl->val_list, NULL);
-  if (scan_regu_list == NULL)
-    {
-      assert_release (er_errid () != NO_ERROR);
-      return NULL;
-    }
-  pt_set_list_position_domains (scan_regu_list, xasl->val_list, listfile, NULL);
-
-  xasl->spec_list =
-    pt_make_list_access_spec (listfile, ACCESS_METHOD_SEQUENTIAL, NULL, NULL, scan_regu_list, NULL, NULL, NULL);
-  if (xasl->spec_list == NULL)
-    {
-      assert_release (er_errid () != NO_ERROR);
-      return NULL;
-    }
-
-  xasl->outptr_list = pt_make_outlist_from_vallist (parser, xasl->val_list);
+  xasl->outptr_list = pt_to_outlist (parser, out_list, NULL, UNBOX_AS_VALUE);
   if (xasl->outptr_list == NULL)
     {
-      assert_release (er_errid () != NO_ERROR);
       return NULL;
     }
 
+  xasl->proc.hashbuild.key_cnt = key_cnt;
+  xasl->proc.hashbuild.join_type = join_type;
+  xasl->proc.hashbuild.has_during_join_pred = has_during_join_pred;
+  xasl->proc.hashbuild.swapped = swapped;
+  xasl->proc.hashbuild.mem_limit = (UINT64) prm_get_bigint_value (PRM_ID_MAX_HASH_LIST_SCAN_SIZE);
+
   return xasl;
+}
+
+XASL_NODE *
+ptqo_to_hash_probe_proc (PARSER_CONTEXT * parser, XASL_NODE * build_xasl, JOIN_TYPE join_type, bool swapped,
+			 PT_NODE * probe_key_pt_list, PT_NODE * build_namelist, const int *build_val_pos,
+			 int build_val_cnt, PT_NODE * during_join_pred, PT_NODE * after_join_pred, PT_NODE * if_pred)
+{
+  XASL_NODE *xasl = NULL;
+  ACCESS_SPEC_TYPE *spec = NULL;
+  HASH_PROBE_SPEC_TYPE *hspec = NULL;
+  PT_NODE *saved_current_class;
+  PT_NODE *saved_current_listfile;
+  UNBOX saved_unbox;
+  REGU_VARIABLE_LIST key_head = NULL, key_tail = NULL;
+  int key_cnt = 0;
+
+  assert (parser != NULL && build_xasl != NULL && probe_key_pt_list != NULL);
+
+  xasl = regu_xasl_node_alloc (SCAN_PROC);
+  if (xasl == NULL)
+    {
+      return NULL;
+    }
+
+  saved_current_class = parser->symbols->current_class;
+  saved_current_listfile = parser->symbols->current_listfile;
+  saved_unbox = parser->symbols->listfile_unbox;
+  parser->symbols->current_class = NULL;
+  parser->symbols->current_listfile = NULL;
+  parser->symbols->listfile_unbox = UNBOX_AS_VALUE;
+
+  for (PT_NODE * k = probe_key_pt_list; k != NULL; k = k->next)
+    {
+      REGU_VARIABLE_LIST item = NULL;
+      REGU_VARIABLE *regu = pt_to_regu_variable (parser, k, UNBOX_AS_VALUE);
+      if (regu == NULL)
+	{
+	  goto error_exit;
+	}
+      regu_alloc (item);
+      if (item == NULL)
+	{
+	  goto error_exit;
+	}
+      item->value = *regu;
+      item->next = NULL;
+      if (key_tail == NULL)
+	{
+	  key_head = key_tail = item;
+	}
+      else
+	{
+	  key_tail->next = item;
+	  key_tail = item;
+	}
+      key_cnt++;
+    }
+
+  if (build_val_cnt > 0 && build_namelist != NULL)
+    {
+      xasl->val_list = pt_clone_val_list (parser, build_namelist);
+      if (xasl->val_list == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (during_join_pred != NULL)
+    {
+      xasl->during_join_pred = pt_to_pred_expr (parser, during_join_pred);
+      if (xasl->during_join_pred == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (after_join_pred != NULL)
+    {
+      xasl->after_join_pred = pt_to_pred_expr (parser, after_join_pred);
+      if (xasl->after_join_pred == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  if (if_pred != NULL)
+    {
+      xasl->if_pred = pt_to_pred_expr (parser, if_pred);
+      if (xasl->if_pred == NULL)
+	{
+	  goto error_exit;
+	}
+    }
+
+  spec = pt_make_access_spec (TARGET_HASH_PROBE, ACCESS_METHOD_SEQUENTIAL, NULL, NULL, NULL, NULL);
+  if (spec == NULL)
+    {
+      goto error_exit;
+    }
+
+  hspec = &ACCESS_SPEC_HASH_PROBE_SPEC (spec);
+  hspec->build_xasl = build_xasl;
+  hspec->join_type = join_type;
+  hspec->swapped = swapped;
+  hspec->key_cnt = key_cnt;
+  hspec->probe_key_list = key_head;
+  hspec->build_val_cnt = build_val_cnt;
+  if (build_val_cnt > 0)
+    {
+      hspec->build_val_pos = regu_int_array_alloc (build_val_cnt);
+      if (hspec->build_val_pos == NULL)
+	{
+	  goto error_exit;
+	}
+      memcpy (hspec->build_val_pos, build_val_pos, sizeof (int) * build_val_cnt);
+    }
+
+  xasl->spec_list = spec;
+
+  parser->symbols->current_class = saved_current_class;
+  parser->symbols->current_listfile = saved_current_listfile;
+  parser->symbols->listfile_unbox = saved_unbox;
+  return xasl;
+
+error_exit:
+  parser->symbols->current_class = saved_current_class;
+  parser->symbols->current_listfile = saved_current_listfile;
+  parser->symbols->listfile_unbox = saved_unbox;
+  return NULL;
 }
 
 /*
@@ -19977,43 +20127,6 @@ ptqo_to_merge_list_proc (PARSER_CONTEXT * parser, XASL_NODE * left, XASL_NODE * 
       left->next = right;
       xasl->aptr_list = left;
     }
-
-  return xasl;
-}
-
-
-/*
- * pt_to_hashjoin_proc() -
- *   return: XASL node for hash join execution; NULL on error.
- *   parser(in): Parser context.
- *   outer_xasl(in): XASL node for outer input of the hash join.
- *   inner_xasl(in): XASL node for inner input of the hash join.
- */
-XASL_NODE *
-pt_to_hashjoin_proc (PARSER_CONTEXT * parser, XASL_NODE * outer_xasl, XASL_NODE * inner_xasl)
-{
-  XASL_NODE *xasl;
-  HASHJOIN_PROC_NODE *proc;
-
-  assert (parser != NULL);
-  assert (outer_xasl != NULL);
-  assert (inner_xasl != NULL);
-
-  xasl = regu_xasl_node_alloc (HASHJOIN_PROC);
-  if (xasl == NULL)
-    {
-      assert_release_error (er_errid () != NO_ERROR);
-      return NULL;
-    }
-
-  outer_xasl->next = inner_xasl;
-  inner_xasl->next = NULL;
-
-  xasl->aptr_list = outer_xasl;
-
-  proc = &xasl->proc.hashjoin;
-  proc->outer.xasl = outer_xasl;
-  proc->inner.xasl = inner_xasl;
 
   return xasl;
 }
@@ -24146,6 +24259,16 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	  xasl->mvcc_reev_extra_cls_cnt = node->info.query.mvcc_reev_extra_cls_cnt;
 	}
 
+      /* a rewrite after name resolution can remove the names that made the query read the enclosing block (a folded
+       * predicate, a column replaced by the constant it equals): the level is the one this generation found. A level
+       * beyond the enclosing block stays as the rewrite that wrote it counted it: the list the query is put on
+       * follows that count (a pushed predicate gives the arms of a union the level of the union) */
+      if (PT_IS_QUERY (node) && node->info.query.correlation_level == 1 && parser->symbols != NULL
+	  && parser->symbols->query_node == node)
+	{
+	  node->info.query.correlation_level = parser->symbols->correlation_level;
+	}
+
       /* set as zero correlation-level; this uncorrelated subquery need to be executed at most one time */
       if ((PT_IS_QUERY (node) && node->info.query.correlation_level == 0) || node->node_type == PT_CTE)
 	{
@@ -26112,6 +26235,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  PT_ERRORm (parser, statement->info.insert.spec, MSGCAT_SET_PARSER_RUNTIME,
 		     MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	  parser->symbols = NULL;
 	  return NULL;
 	}
       if (parser->symbols->table_info != NULL)
@@ -26152,6 +26276,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       xasl->val_list = pt_make_val_list (parser, attrs);
       if (xasl->val_list == NULL)
 	{
+	  parser->symbols = NULL;
 	  return NULL;
 	}
 
@@ -26170,6 +26295,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       regu_array_alloc (&insert->valptr_lists, insert->num_val_lists);
       if (insert->valptr_lists == NULL)
 	{
+	  parser->symbols = NULL;
 	  return NULL;
 	}
 
@@ -26186,9 +26312,13 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 						   UNBOX_AS_VALUE);
 	  if (insert->valptr_lists[i] == NULL)
 	    {
+	      parser->symbols = NULL;
 	      return NULL;
 	    }
 	}
+
+      /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+      parser->symbols = NULL;
     }
 
   if (xasl)
@@ -26803,6 +26933,8 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
       parser_free_tree (parser, pt_pred);
     }
 
+  /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+  parser->symbols = NULL;
   return odku;
 
 exit_on_error:
@@ -26825,6 +26957,7 @@ exit_on_error:
     {
       parser_free_tree (parser, pt_pred);
     }
+  parser->symbols = NULL;
   return NULL;
 }
 
@@ -27311,7 +27444,7 @@ static bool
 pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * aptr_statement,
 				 bool has_partitioned, bool has_lob)
 {
-  PT_NODE *spec, *select_spec, *where, *limit, *using_index, *assignments = NULL;
+  PT_NODE *spec, *select_spec, *where, *limit, *assignments = NULL;
   bool row_local = true;
 
   if (statement->node_type == PT_DELETE)
@@ -27319,7 +27452,6 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
       spec = statement->info.delete_.spec;
       where = statement->info.delete_.search_cond;
       limit = statement->info.delete_.limit;
-      using_index = statement->info.delete_.using_index;
 
       /* qexec_execute_delete () schedules the removal of a row's LOB files before the force phase re-checks it */
       if (has_lob)
@@ -27333,7 +27465,6 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
       spec = statement->info.update.spec;
       where = statement->info.update.search_cond;
       limit = statement->info.update.limit;
-      using_index = statement->info.update.using_index;
       assignments = statement->info.update.assignment;
 
       if (statement->info.update.order_by != NULL || statement->info.update.check_where != NULL
@@ -27361,14 +27492,6 @@ pt_upd_del_reevaluates_at_force (PARSER_CONTEXT * parser, PT_NODE * statement, P
   if (limit != NULL || aptr_statement->info.query.q.select.group_by != NULL)
     {
       return false;
-    }
-  for (; using_index != NULL; using_index = using_index->next)
-    {
-      /* USING INDEX ... KEYLIMIT counts rows as LIMIT does */
-      if (using_index->node_type == PT_NAME && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return false;
-	}
     }
 
   (void) parser_walk_tree (parser, where, pt_reev_check_row_local, &row_local, NULL, NULL);
@@ -29892,7 +30015,8 @@ pt_make_share_producers (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_
       group->producer = producer;
       group->producer_cols = attrs;
       group->producer =
-	parser_walk_tree (parser, producer, parser_generate_xasl_pre, NULL, parser_generate_xasl_post, &xasl_Supp_info);
+	parser_walk_tree (parser, producer, parser_generate_xasl_pre, producer, parser_generate_xasl_post,
+			  &xasl_Supp_info);
       if (!pt_has_error (parser) && (group->producer == NULL || group->producer->info.query.xasl == NULL))
 	{
 	  PT_INTERNAL_ERROR (parser, "share group producer");
@@ -30128,6 +30252,14 @@ parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
       return (node);
     }
 
+  /* the next of a query is walked before the post of the query pops its scope. At the root of a generation (arg) the
+   * top scope is not one this walk pushed: it may be the scope of an earlier generation, freed with its buffer */
+  if (node != (PT_NODE *) arg && parser->symbols != NULL && parser->symbols->query_node != NULL
+      && parser->symbols->query_node->next == node)
+    {
+      parser->symbols->passed = true;
+    }
+
   switch (node->node_type)
     {
     case PT_SELECT:
@@ -30229,6 +30361,10 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       assert (node->info.query.xasl == NULL);
 
       /* build XASL for the query */
+      if (parser->symbols != NULL)
+	{
+	  parser->symbols->passed = false;
+	}
       xasl = parser_generate_xasl_proc (parser, node, info->query_list);
       pt_pop_symbol_info (parser);
       if (node->node_type == PT_SELECT)
@@ -30365,7 +30501,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 	  if (!pt_has_error (parser))
 	    {
 	      node =
-		parser_walk_tree (parser, node, parser_generate_xasl_pre, NULL, parser_generate_xasl_post,
+		parser_walk_tree (parser, node, parser_generate_xasl_pre, node, parser_generate_xasl_post,
 				  &xasl_Supp_info);
 	    }
 	  pt_free_share_producers (parser, &share_collection);
@@ -32239,7 +32375,7 @@ pt_ordbynum_to_key_limit_multiple_ranges (PARSER_CONTEXT * parser, QO_PLAN * pla
     }
 
   /* set an auto-resetting key limit for the iscan */
-  ret = pt_to_key_limit (parser, NULL, limit_infop, &scan->spec_list->indexptr->key_info, true);
+  ret = pt_to_key_limit (parser, limit_infop, &scan->spec_list->indexptr->key_info, true);
   db_private_free (NULL, limit_infop);
 
   if (ret != NO_ERROR)
@@ -33599,13 +33735,13 @@ pt_to_func_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * expr)
   class_ = locator_create_heap_if_needed (class_obj, sm_is_reuse_oid_class (class_obj));
   if (class_ == NULL)
     {
-      return NULL;
+      goto end;
     }
 
   hfid = sm_ch_heap (class_);
   if (hfid == NULL)
     {
-      return NULL;
+      goto end;
     }
 
   regu_alloc (func_pred);
@@ -33621,11 +33757,15 @@ pt_to_func_pred (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * expr)
       func_pred = NULL;
     }
 
+end:
+  /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
+  parser->symbols = NULL;
   return func_pred;
 
 outofmem:
   PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 
+  parser->symbols = NULL;
   return NULL;
 }
 
@@ -36557,8 +36697,8 @@ pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names)
   SQ_KEY *key;
   int i, j, n = 0;
 
-  /* shortcut: a listfile context points names at other slots; an NL inner is generated outside one
-   * (make_hashjoin_proc () restores the symbols), handle it if an inner is ever generated inside one */
+  /* shortcut: a listfile context points names at other slots; an NL inner is generated outside one,
+   * handle it if an inner is ever generated inside one */
   if (symbols == NULL || symbols->current_listfile != NULL)
     {
       return NULL;

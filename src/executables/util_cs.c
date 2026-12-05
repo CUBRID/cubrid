@@ -66,6 +66,7 @@
 #include "flashback_cl.h"
 #include "connection_support.hpp"
 #include "memory_monitor_cl.hpp"
+#include "execute_schema.h"
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -76,6 +77,9 @@
 #define MAX_KILLTRAN_INDEX_LIST_NUM  64
 #define MAX_DELVOL_ID_LIST_NUM       64
 
+#define REPL_CHECK_RK        0x01
+#define REPL_CHECK_FK        0x02
+
 #define VOL_PURPOSE_STRING(VOL_PURPOSE)		\
 	    ((VOL_PURPOSE == DB_PERMANENT_DATA_PURPOSE) ? "PERMANENT DATA"	\
 	    : (VOL_PURPOSE == DB_TEMPORARY_DATA_PURPOSE) ? "TEMPORARY DATA"     \
@@ -84,6 +88,43 @@
 #if defined(WINDOWS)
 #define STDIN_FILENO  _fileno (stdin)
 #endif
+
+#define PRINT_SECTION_TITLE(stream, title)                                    \
+  do                                                                          \
+    {                                                                         \
+      fprintf ((stream), "< %s >\n", (title));                                \
+    }                                                                         \
+  while (0)
+
+#define PRINT_BLANK_LINE(stream)                                              \
+  do                                                                          \
+    {                                                                         \
+      fprintf((stream), "\n\n");                                              \
+    }                                                                         \
+  while (0)
+
+#define PRINT_MESSAGE(stream, detail)  \
+  do {                                                          \
+    fprintf ((stream), "%s\n", detail);                                 \
+  } while (0)                                                   \
+
+
+#define RK_CONSTRAINT_VIOLATIONS_SECTION_TITLE  "Replication Key(PRIMARY KEY or NOT NULL UNIQUE KEY) Constraint Violations"
+#define RK_CONSTRAINT_COMPLIANCE_MESSAGE        "All replicated tables comply with the replication key constraints."
+#define FK_CONSTRAINT_VIOLATIONS_SECTION_TITLE  "Foreign Key Constraint Violations"
+#define FK_CONSTRAINT_COMPLIANCE_MESSAGE        "All replicated tables comply with the foreign key constraints."
+
+#define CONSTRAINT_VIOLATIONS_HOW_TO_FIX_TITLE                        "HOW TO FIX"
+
+#define REPLICATION_KEY_VIOLATIONS_HOW_TO_FIX \
+  "* Replication Key violations\n" \
+  "  - Run in single mode and add a PRIMARY KEY or a NOT NULL UNIQUE constraint to the table.\n" \
+  "  - Alternatively, set the table's replication option to OFF (data in the table will not be replicated)."
+
+#define FOREIGN_KEY_VIOLATIONS_HOW_TO_FIX \
+  "* Foreign Key violations\n" \
+  "  - Run in single mode and remove the foreign key, OR\n" \
+  "  - Change the replication option of the referenced table to ON."
 
 typedef enum
 {
@@ -131,6 +172,8 @@ static BOOL WINAPI intr_handler (int sig_no);
 static void intr_handler (int sig_no);
 #endif
 
+typedef int (*REPL_CONSTRAINT_CHECK_FUNC) (MOP classop, FILE * fp);
+
 static void crash_handler (int sig_no);
 static void backupdb_sig_interrupt_handler (int sig_no);
 STATIC_INLINE char *spacedb_get_size_str (char *buf, UINT64 num_pages, T_SPACEDB_SIZE_UNIT size_unit);
@@ -138,6 +181,14 @@ static void print_timestamp (FILE * outfp);
 static int print_tran_entry (const ONE_TRAN_INFO * tran_info, TRANDUMP_LEVEL dump_level, bool full_sqltext);
 static int tranlist_cmp_f (const void *p1, const void *p2);
 static OID *util_get_class_oids_and_index_btid (dynamic_array * darray, const char *index_name, BTID * index_btid);
+static char *generate_violation_list_file_name (char *out, char *database_name, const char *util_name);
+static FILE *open_violation_list_file (const char *database_name, const char *util_name, char *file_path,
+				       size_t file_path_size);
+static int get_print_flags (UTIL_ARG_MAP * arg_map);
+static int check_rk_constraint (MOP classop, FILE * fp);
+static int check_fk_constraint (MOP classop, FILE * fp);
+static int check_repl_constraint_violations (DB_OBJLIST * classes, FILE * fp, REPL_CONSTRAINT_CHECK_FUNC check_func,
+					     int *violation_count);
 
 /*
  * backupdb() - backupdb main routine
@@ -166,6 +217,7 @@ backupdb (UTIL_FUNCTION_ARG * arg)
   struct stat st_buf;
   char real_pathbuf[PATH_MAX];
   char verbose_file_realpath[PATH_MAX];
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -193,6 +245,7 @@ backupdb (UTIL_FUNCTION_ARG * arg)
   sleep_msecs = utility_get_option_int_value (arg_map, BACKUP_SLEEP_MSECS_S);
   sa_mode = utility_get_option_bool_value (arg_map, BACKUP_SA_MODE_S);
   separate_keys = utility_get_option_bool_value (arg_map, BACKUP_SEPARATE_KEYS_S);
+  dba_password = utility_get_option_string_value (arg_map, BACKUP_DBA_PASSWORD_S, 0);
 
   /* Range checking of input */
   if (backup_level < 0 || backup_level >= FILEIO_BACKUP_UNDEFINED_LEVEL)
@@ -281,11 +334,7 @@ backupdb (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  AU_DISABLE_PASSWORDS ();	/* disable authorization for this operation */
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
@@ -391,6 +440,7 @@ addvoldb (UTIL_FUNCTION_ARG * arg)
   char real_volext_path_buf[PATH_MAX];
   bool sa_mode;
   DBDEF_VOL_EXT_INFO ext_info;
+  const char *dba_password = NULL;
 
   ext_info.overwrite = false;
   ext_info.max_npages = 0;
@@ -447,6 +497,7 @@ addvoldb (UTIL_FUNCTION_ARG * arg)
 	}
     }
   ext_info.comments = utility_get_option_string_value (arg_map, ADDVOL_COMMENT_S, 0);
+  dba_password = utility_get_option_string_value (arg_map, ADDVOL_DBA_PASSWORD_S, 0);
   volext_string_purpose = utility_get_option_string_value (arg_map, ADDVOL_PURPOSE_S, 0);
   if (volext_string_purpose == NULL)
     {
@@ -540,10 +591,7 @@ addvoldb (UTIL_FUNCTION_ARG * arg)
   /* tuning system parameters */
   sysprm_set_force (PRM_ID_PB_NBUFFERS, "1024");
 
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-  if (db_restart (arg->command_name, TRUE, database_name) == NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) == NO_ERROR)
     {
       if (volext_size == 0)
 	{
@@ -711,6 +759,7 @@ checkdb (UTIL_FUNCTION_ARG * arg)
   OID *oids = NULL;
   BTID index_btid;
   dynamic_array *darray = NULL;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) < 1)
     {
@@ -782,6 +831,7 @@ checkdb (UTIL_FUNCTION_ARG * arg)
 
   fname = utility_get_option_string_value (arg_map, CHECK_INPUT_FILE_S, 0);
   index_name = utility_get_option_string_value (arg_map, CHECK_INDEXNAME_S, 0);
+  dba_password = utility_get_option_string_value (arg_map, CHECK_DBA_PASSWORD_S, 0);
   num_tables = utility_get_option_string_table_size (arg_map);
   num_tables -= 1;
 
@@ -842,10 +892,7 @@ checkdb (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-  if (db_restart (arg->command_name, TRUE, database_name) == NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) == NO_ERROR)
     {
       if (num_tables > 0)
 	{
@@ -955,6 +1002,7 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   const char *file_type_strings[] = {
     "INDEX", "HEAP", "SYSTEM", "TEMP", "-"
   };
+  const char *dba_password = NULL;
 
   /* todo: there is a lot of work to do here */
 
@@ -973,6 +1021,7 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   size_unit = utility_get_option_string_value (arg_map, SPACE_SIZE_UNIT_S, 0);
   summarize = utility_get_option_bool_value (arg_map, SPACE_SUMMARIZE_S);
   purpose = utility_get_option_bool_value (arg_map, SPACE_PURPOSE_S);
+  dba_password = utility_get_option_string_value (arg_map, SPACE_DBA_PASSWORD_S, 0);
 
   size_unit_type = SPACEDB_SIZE_UNIT_HUMAN_READABLE;
 
@@ -1029,11 +1078,7 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   sysprm_set_force (PRM_ID_PB_NBUFFERS, "1024");
 
   /* should have little copyright herald message ? */
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (ER_WARNING_SEVERITY));
       goto error_exit;
@@ -1220,6 +1265,7 @@ acldb (UTIL_FUNCTION_ARG * arg)
   const char *database_name;
   bool reload;
   int ret_code = EXIT_SUCCESS;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -1227,6 +1273,7 @@ acldb (UTIL_FUNCTION_ARG * arg)
     }
 
   reload = utility_get_option_bool_value (arg_map, ACLDB_RELOAD_S);
+  dba_password = utility_get_option_string_value (arg_map, ACLDB_DBA_PASSWORD_S, 0);
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   if (database_name == NULL)
@@ -1244,11 +1291,7 @@ acldb (UTIL_FUNCTION_ARG * arg)
   er_init (er_msg_file, ER_NEVER_EXIT);
 
   /* should have little copyright herald message ? */
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       fprintf (stderr, "%s\n", db_error_string (3));
       goto error_exit;
@@ -1296,6 +1339,7 @@ lockdb (UTIL_FUNCTION_ARG * arg)
   const char *output_file = NULL;
   FILE *outfp = NULL;
   int is_contention;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -1309,6 +1353,7 @@ lockdb (UTIL_FUNCTION_ARG * arg)
     }
 
   is_contention = utility_get_option_bool_value (arg_map, LOCK_DISPLAY_CONTENTION_S);
+  dba_password = utility_get_option_string_value (arg_map, LOCK_DBA_PASSWORD_S, 0);
   output_file = utility_get_option_string_value (arg_map, LOCK_OUTPUT_FILE_S, 0);
   if (output_file == NULL)
     {
@@ -1335,11 +1380,7 @@ lockdb (UTIL_FUNCTION_ARG * arg)
   er_init (er_msg_file, ER_NEVER_EXIT);
 
   /* should have little copyright herald message ? */
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
@@ -1776,6 +1817,7 @@ tranlist (UTIL_FUNCTION_ARG * arg)
   int error;
   bool is_summary, include_query_info, full_sqltext = false;
   TRANDUMP_LEVEL dump_level = TRANDUMP_FULL_INFO;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -1796,6 +1838,7 @@ tranlist (UTIL_FUNCTION_ARG * arg)
   tranlist_Sort_column = utility_get_option_int_value (arg_map, TRANLIST_SORT_KEY_S);
   tranlist_Sort_desc = utility_get_option_bool_value (arg_map, TRANLIST_REVERSE_S);
   full_sqltext = utility_get_option_bool_value (arg_map, TRANLIST_FULL_SQL_S);
+  dba_password = utility_get_option_string_value (arg_map, TRANLIST_DBA_PASSWORD_S, 0);
 
 #if defined(NEED_PRIVILEGE_PASSWORD)
   if (username == NULL)
@@ -1865,9 +1908,7 @@ tranlist (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 #else
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  if (db_login ("DBA", NULL) || db_restart (arg->command_name, TRUE, database_name))
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s: %s. \n\n", arg->command_name, db_error_string (3));
       goto error_exit;
@@ -2017,59 +2058,69 @@ killtran (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  /* disable password, if don't use kill option */
   if (isbatch == 0)
     {
+      /* -p goes only with a kill option. Without one, killtran only lists the transactions and connects as the
+       * other admin utilities do: the server's host and the HA nodes need no password, and from elsewhere the
+       * password is asked for on a terminal, or with none the error comes at once */
       if (dba_password != NULL)
 	{
 	  goto print_killtran_usage;
 	}
-      AU_DISABLE_PASSWORDS ();
-    }
-
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-
-  if (db_login ("DBA", dba_password) != NO_ERROR)
-    {
-      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
-      goto error_exit;
-    }
-
-  /* first try to restart with the password given (possibly none) */
-  error = db_restart (arg->command_name, TRUE, database_name);
-  if (error)
-    {
-      if ((error == ER_AU_REJECT_LOGIN && use_console_password) && (dba_password == NULL || strlen (dba_password) == 0))
+      error = util_restart_as_dba (arg->command_name, database_name, NULL, DB_CLIENT_TYPE_ADMIN_UTILITY);
+      if (error != NO_ERROR)
 	{
-	  /*
-	   * prompt for a valid password and try again, need a reusable
-	   * password prompter so we can use getpass() on platforms that
-	   * support it.
-	   */
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  goto error_exit;
+	}
+    }
+  else
+    {
+      db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
 
-	  /* get password interactively if interactive mode */
-	  passbuf = getpass (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
-					     KILLTRAN_MSG_DBA_PASSWORD));
-	  if (passbuf[0] == '\0')	/* to fit into db_login protocol */
+      if (db_login ("DBA", dba_password) != NO_ERROR)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  goto error_exit;
+	}
+
+      /* first try to restart with the password given (possibly none) */
+      error = db_restart (arg->command_name, TRUE, database_name);
+      if (error)
+	{
+	  if ((error == ER_AU_REJECT_LOGIN && use_console_password)
+	      && (dba_password == NULL || strlen (dba_password) == 0))
 	    {
-	      passbuf = (char *) NULL;
+	      /*
+	       * prompt for a valid password and try again, need a reusable
+	       * password prompter so we can use getpass() on platforms that
+	       * support it.
+	       */
+
+	      /* get password interactively if interactive mode */
+	      passbuf = getpass (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_KILLTRAN,
+						 KILLTRAN_MSG_DBA_PASSWORD));
+	      if (passbuf[0] == '\0')	/* to fit into db_login protocol */
+		{
+		  passbuf = (char *) NULL;
+		}
+	      dba_password = passbuf;
+	      if (db_login ("DBA", dba_password) != NO_ERROR)
+		{
+		  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+		  goto error_exit;
+		}
+	      else
+		{
+		  error = db_restart (arg->command_name, TRUE, database_name);
+		}
 	    }
-	  dba_password = passbuf;
-	  if (db_login ("DBA", dba_password) != NO_ERROR)
+
+	  if (error)
 	    {
 	      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	      goto error_exit;
 	    }
-	  else
-	    {
-	      error = db_restart (arg->command_name, TRUE, database_name);
-	    }
-	}
-
-      if (error)
-	{
-	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
-	  goto error_exit;
 	}
     }
 
@@ -2205,6 +2256,7 @@ plandump (UTIL_FUNCTION_ARG * arg)
   bool drop_flag = false;
   bool drop_clone_flag = false;
   FILE *outfp = NULL;
+  const char *dba_password = NULL;
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   if (database_name == NULL)
@@ -2216,6 +2268,7 @@ plandump (UTIL_FUNCTION_ARG * arg)
   output_file = utility_get_option_string_value (arg_map, PLANDUMP_OUTPUT_FILE_S, 0);
   sha1 = utility_get_option_string_value (arg_map, PLANDUMP_SHA1_S, 0);
   drop_clone_flag = utility_get_option_bool_value (arg_map, PLANDUMP_DROP_CLONE_S);
+  dba_password = utility_get_option_string_value (arg_map, PLANDUMP_DBA_PASSWORD_S, 0);
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -2253,11 +2306,7 @@ plandump (UTIL_FUNCTION_ARG * arg)
   er_init (er_msg_file, ER_NEVER_EXIT);
 
   /* should have little copyright herald message ? */
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
@@ -2336,6 +2385,7 @@ paramdump (UTIL_FUNCTION_ARG * arg)
   const char *hexa_string;
   FILE *outfp = NULL;
   unsigned int added_in_flags, out_flags, dump_flags;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -2352,6 +2402,7 @@ paramdump (UTIL_FUNCTION_ARG * arg)
   both_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_BOTH_S);
   ha_only_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_HA_ONLY_S);
   exclude_ha_flag = utility_get_option_bool_value (arg_map, PARAMDUMP_EXCLUDE_HA_S);
+  dba_password = utility_get_option_string_value (arg_map, PARAMDUMP_DBA_PASSWORD_S, 0);
 
   /* --dump-flag is hidden option intended for developers or technical supoort */
   hexa_string = utility_get_option_string_value (arg_map, PARAMDUMP_DUMP_FLAG_S, 0);
@@ -2414,11 +2465,7 @@ paramdump (UTIL_FUNCTION_ARG * arg)
     }
 
   /* should have little copyright herald message ? */
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
@@ -2519,6 +2566,7 @@ statdump (UTIL_FUNCTION_ARG * arg)
   bool cumulative;
   const char *substr;
   FILE *outfp = NULL;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -2539,6 +2587,7 @@ statdump (UTIL_FUNCTION_ARG * arg)
     }
   cumulative = utility_get_option_bool_value (arg_map, STATDUMP_CUMULATIVE_S);
   substr = utility_get_option_string_value (arg_map, STATDUMP_SUBSTR_S, 0);
+  dba_password = utility_get_option_string_value (arg_map, STATDUMP_DBA_PASSWORD_S, 0);
 
   if (interval == 0)
     {
@@ -2570,11 +2619,7 @@ statdump (UTIL_FUNCTION_ARG * arg)
   er_init (er_msg_file, ER_NEVER_EXIT);
 
   /* should have little copyright herald message ? */
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
@@ -2688,6 +2733,7 @@ changemode (UTIL_FUNCTION_ARG * arg)
   HA_SERVER_STATE ha_state = HA_SERVER_STATE_NA;
   bool force;
   int timeout;
+  const char *dba_password = NULL;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -2703,6 +2749,7 @@ changemode (UTIL_FUNCTION_ARG * arg)
   mode_name = utility_get_option_string_value (arg_map, CHANGEMODE_MODE_S, 0);
   force = utility_get_option_bool_value (arg_map, CHANGEMODE_FORCE_S);
   timeout = utility_get_option_int_value (arg_map, CHANGEMODE_TIMEOUT_S);
+  dba_password = utility_get_option_string_value (arg_map, CHANGEMODE_DBA_PASSWORD_S, 0);
 
   if (timeout == -1)
     {
@@ -2741,14 +2788,7 @@ changemode (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  AU_DISABLE_PASSWORDS ();
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  if (db_login ("DBA", NULL) != NO_ERROR)
-    {
-      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
-      goto error_exit;
-    }
-  error = db_restart (arg->command_name, TRUE, database_name);
+  error = util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY);
   if (error != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
@@ -2811,6 +2851,128 @@ error_exit:
   return EXIT_FAILURE;
 #endif /* !CS_MODE */
 #endif /* !WINDOWS */
+}
+
+static char *
+generate_violation_list_file_name (char *out, char *database_name, const char *util_name)
+{
+  time_t log_time;
+  struct tm log_tm, *log_tm_p = &log_tm;
+
+  log_time = time (NULL);
+  log_tm_p = localtime_r (&log_time, &log_tm);
+  if (log_tm_p != NULL)
+    {
+      snprintf (out, PATH_MAX - 1, "%s_%s_%04d%02d%02d_%02d%02d.list",
+		database_name, util_name, log_tm_p->tm_year + 1900, log_tm_p->tm_mon + 1, log_tm_p->tm_mday,
+		log_tm_p->tm_hour, log_tm_p->tm_min);
+    }
+  return out;
+}
+
+static FILE *
+open_violation_list_file (const char *database_name, const char *util_name, char *file_path, size_t file_path_size)
+{
+  char violation_list_file[PATH_MAX];
+  envvar_logdir_file (file_path, file_path_size,
+		      generate_violation_list_file_name (violation_list_file, (char *) database_name, util_name));
+  file_path[file_path_size - 1] = '\0';
+
+  return fopen (file_path, "w");
+}
+
+static int
+get_repl_check_flags (UTIL_ARG_MAP * arg_map)
+{
+  bool rk_flag = false, fk_flag = false;
+  int repl_check_flags = 0;
+
+  rk_flag = utility_get_option_bool_value (arg_map, RKCHECK_CHECK_RK_CONSTRAINT_S);
+  fk_flag = utility_get_option_bool_value (arg_map, RKCHECK_CHECK_FK_CONSTRAINT_S);
+
+  if (rk_flag)
+    {
+      repl_check_flags |= REPL_CHECK_RK;
+    }
+
+  if (fk_flag)
+    {
+      repl_check_flags |= REPL_CHECK_FK;
+    }
+
+  if (repl_check_flags == 0)
+    {
+      repl_check_flags = REPL_CHECK_RK | REPL_CHECK_FK;
+    }
+
+  return repl_check_flags;
+}
+
+/*
+ * check_rk_constraint - Check replication key constraint of a class.
+ *
+ * return: 1 if replication key constraint is missing, otherwise 0.
+ */
+static int
+check_rk_constraint (MOP classop, FILE * fp)
+{
+  if (!classobj_has_class_repl_key_constraint (db_get_constraints (classop)))
+    {
+      fprintf (fp, "%s\n", sm_get_ch_name (classop));
+      return 1;
+    }
+
+  return 0;
+}
+
+static int
+check_fk_constraint (MOP classop, FILE * fp)
+{
+  return log_ha_repl_fk_ref_all_replicated (classop, fp);
+}
+
+/*
+ * check_repl_constraint_violations - Check replication constraint violations
+ *                                   for replicated user classes.
+ *
+ * return: NO_ERROR on success, error code otherwise.
+ *
+ * NOTE:
+ *   - System classes are skipped.
+ *   - Only replication-enabled classes are checked.
+ *   - Vclasses are skipped because they can be created with replication ON,
+ *     but do not have replication constraints to validate.
+ */
+static int
+check_repl_constraint_violations (DB_OBJLIST * classes, FILE * fp, REPL_CONSTRAINT_CHECK_FUNC check_func,
+				  int *violation_count)
+{
+  DB_OBJLIST *c;
+  int is_vclass;
+  int check_result;
+
+  for (c = classes; c != NULL; c = c->next)
+    {
+      is_vclass = db_is_vclass (c->op);
+      if (is_vclass < 0)
+	{
+	  return is_vclass;
+	}
+
+      if (db_is_system_class (c->op) || is_vclass > 0 || !sm_is_replication_class (c->op))
+	{
+	  continue;
+	}
+
+      check_result = check_func (c->op, fp);
+      if (check_result < 0)
+	{
+	  return check_result;
+	}
+
+      *violation_count += check_result;
+    }
+  return NO_ERROR;
 }
 
 #if defined (CS_MODE) && !defined(WINDOWS)
@@ -3121,6 +3283,176 @@ stop_sigusr1_monitor (void)
   sigusr1_close_dump_output ();
 }
 #endif /* CS_MODE && !WINDOWS */
+
+/*
+ * rkcheck() - rkcheck(replication key check) main routine
+ *   return: 
+ */
+int
+rkcheck (UTIL_FUNCTION_ARG * arg)
+{
+  int err = NO_ERROR;
+  DB_OBJLIST *classes = NULL;
+  UTIL_ARG_MAP *arg_map = arg->arg_map;
+  char *database_name = NULL;
+  char tmp_database_name[CUB_MAXHOSTNAMELEN];
+  int rk_violation_count = 0, fk_violation_count = 0;
+  char er_msg_file[PATH_MAX];
+  char violation_list_file[PATH_MAX];
+  FILE *fp = NULL;
+  int repl_check_flags = 0;
+
+  database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
+  if (database_name == NULL)
+    {
+      err = EXIT_FAILURE;
+      goto print_rkcheck_usage;
+    }
+
+  repl_check_flags = get_repl_check_flags (arg_map);
+
+  /* error message log file */
+  snprintf (er_msg_file, PATH_MAX, "%s_%s.err", database_name, arg->command_name);
+  er_init (er_msg_file, ER_NEVER_EXIT);
+
+  AU_DISABLE_PASSWORDS ();	/* disable authorization for this operation */
+  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
+  db_login ("DBA", NULL);
+
+  if (strchr (database_name, '@') == NULL)
+    {
+      /* TODO: Handle truncation explicitly here; keep this in sync with applyinfo() local_database_name build path. */
+      snprintf (tmp_database_name, sizeof (tmp_database_name), "%s@localhost", database_name);
+      database_name = tmp_database_name;
+    }
+
+  if (check_database_name (database_name))
+    {
+      err = ER_FAILED;
+      goto end2;
+    }
+
+  if (db_restart (arg->command_name, TRUE, database_name))
+    {
+      err = ER_FAILED;
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", arg->command_name, db_error_string (3));
+      goto end2;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      goto end1;
+    }
+
+  /* Create the list file only after the server is confirmed to be running
+   * normally, in order to avoid generating unnecessary files.
+   */
+  fp = open_violation_list_file (database_name, arg->command_name, violation_list_file, PATH_MAX);
+  if (fp == NULL)
+    {
+      err = ER_FAILED;
+      PRINT_AND_LOG_ERR_MSG (utility_get_generic_message (MSGCAT_UTIL_GENERIC_FILEOPEN_ERROR), violation_list_file);
+      goto end1;
+    }
+
+  classes = db_get_all_classes ();
+  if (classes == NULL)
+    {
+      err = ER_FAILED;
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", arg->command_name, db_error_string (3));
+      goto end1;
+    }
+
+  if ((repl_check_flags & REPL_CHECK_RK) != 0)
+    {
+      PRINT_SECTION_TITLE (fp, RK_CONSTRAINT_VIOLATIONS_SECTION_TITLE);
+      err = check_repl_constraint_violations (classes, fp, check_rk_constraint, &rk_violation_count);
+      if (err != NO_ERROR)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s: RK constraint check failed (error=%d)\n", arg->command_name, err);
+	  goto end1;
+	}
+      if (rk_violation_count == 0)
+	{
+	  PRINT_MESSAGE (fp, RK_CONSTRAINT_COMPLIANCE_MESSAGE);
+	}
+      PRINT_BLANK_LINE (fp);
+    }
+
+  if ((repl_check_flags & REPL_CHECK_FK) != 0)
+    {
+      PRINT_SECTION_TITLE (fp, FK_CONSTRAINT_VIOLATIONS_SECTION_TITLE);
+      err = check_repl_constraint_violations (classes, fp, check_fk_constraint, &fk_violation_count);
+      if (err != NO_ERROR)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s: FK constraint check failed (error=%d)\n", arg->command_name, err);
+	  goto end1;
+	}
+      if (fk_violation_count == 0)
+	{
+	  PRINT_MESSAGE (fp, FK_CONSTRAINT_COMPLIANCE_MESSAGE);
+	}
+      PRINT_BLANK_LINE (fp);
+    }
+
+  if (rk_violation_count > 0 || fk_violation_count > 0)
+    {
+      // Print terminal
+      fprintf (stdout, " - check ha constraints: failed.\n");
+      if ((repl_check_flags & REPL_CHECK_RK) != 0)
+	{
+	  fprintf (stdout, " - Replication Key violations: %d\n", rk_violation_count);
+	}
+      if ((repl_check_flags & REPL_CHECK_FK) != 0)
+	{
+	  fprintf (stdout, " - Foreign Key violations: %d\n", fk_violation_count);
+	}
+
+      // Print how to fix (.list file)
+      PRINT_SECTION_TITLE (fp, CONSTRAINT_VIOLATIONS_HOW_TO_FIX_TITLE);
+      if ((repl_check_flags & REPL_CHECK_RK) != 0)
+	{
+	  PRINT_MESSAGE (fp, REPLICATION_KEY_VIOLATIONS_HOW_TO_FIX);
+	}
+      if ((repl_check_flags & REPL_CHECK_FK) != 0)
+	{
+	  PRINT_MESSAGE (fp, FOREIGN_KEY_VIOLATIONS_HOW_TO_FIX);
+	}
+
+      // Print .err file
+      err = ER_HA_REPLICATION_CONSTRAINT_VIOLATION;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 2, rk_violation_count + fk_violation_count, violation_list_file);
+
+      goto end1;
+    }
+
+  fprintf (stdout, "\nConstraint checks completed for all replication-enabled tables.\n\n");
+
+end1:
+  if (classes)
+    {
+      db_objlist_free (classes);
+    }
+
+  (void) db_shutdown ();
+
+  if (fp != NULL)
+    {
+      fclose (fp);
+    }
+
+end2:
+  er_final (ER_ALL_FINAL);
+
+  return err;
+
+print_rkcheck_usage:
+  fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_RKCHECK, RKCHECK_MSG_USAGE),
+	   basename (arg->argv0));
+  util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+
+  return err;
+}
 
 /*
  * copylogdb() - copylogdb main routine
@@ -3671,6 +4003,10 @@ spacedb_get_size_str (char *buf, UINT64 num_pages, T_SPACEDB_SIZE_UNIT size_unit
 #undef UNIT_STR
 }
 
+/* the server refused the login: a wrong or missing password, or an account that may not log in */
+#define APPLYINFO_LOGIN_REFUSED(error) \
+  ((error) == ER_AU_REJECT_LOGIN || (error) == ER_AU_INVALID_PASSWORD || (error) == ER_AU_LOGIN_DISABLED)
+
 /*
  * applyinfo() - ApplyInfo main routine
  *   return: EXIT_SUCCESS/EXIT_FAILURE
@@ -3706,6 +4042,7 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   LOG_LSA copied_append_lsa, copied_eof_lsa;
   LOG_LSA initial_copied_append_lsa, initial_applied_final_lsa;
   time_t start_time, cur_time;
+  const char *dba_password = NULL;
 
   start_time = time (NULL);
 
@@ -3763,6 +4100,7 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   check_replica_info = (HA_GET_MODE () == HA_MODE_REPLICA);
   pageid = utility_get_option_bigint_value (arg_map, APPLYINFO_PAGE_S);
   verbose = utility_get_option_bool_value (arg_map, APPLYINFO_VERBOSE_S);
+  dba_password = utility_get_option_string_value (arg_map, APPLYINFO_DBA_PASSWORD_S, 0);
 
   interval = utility_get_option_int_value (arg_map, APPLYINFO_INTERVAL_S);
 
@@ -3801,6 +4139,7 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   do
     {
       memset (local_database_name, 0x00, CUB_MAXHOSTNAMELEN);
+      /* TODO: Replace strcpy/strcat with bounded formatting and keep behavior aligned with rkcheck() tmp_database_name path. */
       strcpy (local_database_name, database_name);
       strcat (local_database_name, "@localhost");
 
@@ -3814,16 +4153,8 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
 	      goto check_applied_info_end;
 	    }
 
-	  AU_DISABLE_PASSWORDS ();
-	  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-
-	  error = db_login ("DBA", NULL);
-	  if (error != NO_ERROR)
-	    {
-	      goto check_applied_info_end;
-	    }
-
-	  error = db_restart (arg->command_name, TRUE, local_database_name);
+	  error =
+	    util_restart_as_dba (arg->command_name, local_database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY);
 	  if (error != NO_ERROR)
 	    {
 	      goto check_applied_info_end;
@@ -3850,6 +4181,10 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
       if (error != NO_ERROR)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  if (APPLYINFO_LOGIN_REFUSED (error))
+	    {
+	      goto login_refused;
+	    }
 	  check_applied_info_temp = false;
 	  error = NO_ERROR;
 	}
@@ -3885,15 +4220,8 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
 	      goto check_master_info_end;
 	    }
 
-	  AU_DISABLE_PASSWORDS ();
-	  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-
-	  if (db_login ("DBA", NULL) != NO_ERROR)
-	    {
-	      goto check_master_info_end;
-	    }
-
-	  error = db_restart (arg->command_name, TRUE, master_database_name);
+	  error =
+	    util_restart_as_dba (arg->command_name, master_database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY);
 	  if (error != NO_ERROR)
 	    {
 	      goto check_master_info_end;
@@ -3911,6 +4239,10 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
       if (error != NO_ERROR)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  if (APPLYINFO_LOGIN_REFUSED (error))
+	    {
+	      goto login_refused;
+	    }
 	  check_master_info_temp = false;
 	  error = NO_ERROR;
 	}
@@ -3965,6 +4297,14 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   while (interval > 0 && !is_Sigint_caught);
 
   return EXIT_SUCCESS;
+
+login_refused:
+  /* unlike a server that is down, a refused login fails the run, so that a script sees it */
+  if (BOOT_IS_CLIENT_RESTARTED ())
+    {
+      (void) db_shutdown ();
+    }
+  return EXIT_FAILURE;
 
 print_applyinfo_usage:
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_APPLYINFO, APPLYINFO_MSG_USAGE),
@@ -4158,6 +4498,10 @@ vacuumdb (UTIL_FUNCTION_ARG * arg)
   const char *database_name, *output_file = NULL;
   bool dump_flag;
   FILE *outfp = NULL;
+  const char *dba_password = NULL;
+#if defined(SA_MODE)
+  int client_type;
+#endif
 
   if (utility_get_option_string_table_size (arg_map) < 1)
     {
@@ -4176,6 +4520,7 @@ vacuumdb (UTIL_FUNCTION_ARG * arg)
     }
 
   dump_flag = utility_get_option_bool_value (arg_map, VACUUM_DUMP_S);
+  dba_password = utility_get_option_string_value (arg_map, VACUUM_DBA_PASSWORD_S, 0);
 
   if (dump_flag)
     {
@@ -4202,18 +4547,16 @@ vacuumdb (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  AU_DISABLE_PASSWORDS ();
   if (dump_flag)
     {
-      db_set_client_type (DB_CLIENT_TYPE_SKIP_VACUUM_ADMIN_CSQL);
+      client_type = DB_CLIENT_TYPE_SKIP_VACUUM_ADMIN_CSQL;
     }
   else
     {
       sysprm_set_force (PRM_ID_DISABLE_VACUUM, "no");
-      db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
+      client_type = DB_CLIENT_TYPE_ADMIN_UTILITY;
     }
-  db_login ("DBA", NULL);
-  if (db_restart (arg->command_name, TRUE, database_name) == NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, client_type) == NO_ERROR)
     {
       (void) db_set_isolation (TRAN_READ_COMMITTED);
 
@@ -4260,11 +4603,8 @@ vacuumdb (UTIL_FUNCTION_ARG * arg)
       snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
       er_init (er_msg_file, ER_NEVER_EXIT);
 
-      AU_DISABLE_PASSWORDS ();
-      db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-      db_login ("DBA", NULL);
-
-      if (db_restart (arg->command_name, TRUE, database_name) != NO_ERROR)
+      if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) !=
+	  NO_ERROR)
 	{
 	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  goto error_exit;
@@ -5108,9 +5448,11 @@ memmon (UTIL_FUNCTION_ARG * arg)
   FILE *outfile_fp = NULL;
   int error_code = NO_ERROR;
   MMON_SERVER_INFO server_info;
+  const char *dba_password = NULL;
 
   outfile_name = utility_get_option_string_value (arg_map, MEMMON_OUTPUT_S, 0);
   disable_force = utility_get_option_bool_value (arg_map, MEMMON_DISABLE_FORCE_S);
+  dba_password = utility_get_option_string_value (arg_map, MEMMON_DBA_PASSWORD_S, 0);
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   if (database_name == NULL)
@@ -5151,11 +5493,7 @@ memmon (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", database_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  AU_DISABLE_PASSWORDS ();	/* disable authorization for this operation */
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, database_name))
+  if (util_restart_as_dba (arg->command_name, database_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s: %s. \n\n", arg->command_name, db_error_string (3));
       goto error_exit;
@@ -5258,6 +5596,7 @@ cleanfiledb (UTIL_FUNCTION_ARG * arg)
   FILE *outfp = NULL;
   bool is_dump_file_list;
   bool is_clean_invalid_file;
+  const char *dba_password = NULL;
 
   db_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   if (db_name == NULL)
@@ -5284,6 +5623,7 @@ cleanfiledb (UTIL_FUNCTION_ARG * arg)
 
   is_dump_file_list = utility_get_option_bool_value (arg_map, CLEANFILEDB_DUMP_FILE_LIST_S);
   is_clean_invalid_file = utility_get_option_bool_value (arg_map, CLEANFILEDB_CLEAN_INVALID_FILE_S);
+  dba_password = utility_get_option_string_value (arg_map, CLEANFILEDB_DBA_PASSWORD_S, 0);
 #if !defined(NDEBUG)
   /*
    * INFO: Hidden option for debugging.
@@ -5302,13 +5642,7 @@ cleanfiledb (UTIL_FUNCTION_ARG * arg)
   snprintf (er_msg_file, sizeof (er_msg_file) - 1, "%s_%s.err", db_name, arg->command_name);
   er_init (er_msg_file, ER_NEVER_EXIT);
 
-  AU_DISABLE_PASSWORDS ();
-
-  db_set_client_type (DB_CLIENT_TYPE_ADMIN_UTILITY);
-
-  db_login ("DBA", NULL);
-
-  if (db_restart (arg->command_name, TRUE, db_name) != NO_ERROR)
+  if (util_restart_as_dba (arg->command_name, db_name, dba_password, DB_CLIENT_TYPE_ADMIN_UTILITY) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
       goto error_exit;
