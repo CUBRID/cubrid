@@ -2687,8 +2687,9 @@ vacuum_heap_record (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER * helper,
       vacuum_log_redoundo_vacuum_record (thread_p, helper->forward_page, helper->forward_oid.slotid, &helper->record,
 					 true);
 
-      /* Keep the forward page fixed until the sysop can no longer be rolled back. Until then, an abort or the restart
-       * undo of this sysop puts REC_NEWHOME back into the vacuumed slot, so no other transaction may reuse the slot. */
+      /* Keep the forward page fixed until no abort can roll the sysop back (LOG_SYSOP_START_POSTPONE). Until then, an
+       * abort puts REC_NEWHOME back into the vacuumed slot, so no other transaction may reuse the slot; a restart undo
+       * before that record is durable also undoes every later change to the slot, which WAL keeps off the disk. */
       pgbuf_set_dirty (thread_p, helper->forward_page, DONT_FREE);
 
       /* Record the OOS chains (if any) as a reclaim intent of this sysop; its commit reclaims them. */
@@ -2853,9 +2854,10 @@ vacuum_heap_release_record_pages (THREAD_ENTRY * thread_p, void *helper_arg)
  * oos_emptied_pages_out (out) : OOS pages the sysop's reclaim emptied are appended, each once.
  *
  * The commit runs the reclaim postpone, which deletes every chunk of the record's OOS chains. The heap pages are
- * released before it runs, as soon as LOG_SYSOP_START_POSTPONE makes the removal final: until then an abort or restart
- * undo would write the removed slots back, so no other transaction may take them (CBRD-27858), but after it nothing
- * is written back. Holding the pages through the reclaim would make every transaction that needs them wait for it,
+ * released before it runs, as soon as LOG_SYSOP_START_POSTPONE is appended: until then an abort would write the
+ * removed slots back, so no other transaction may take them (CBRD-27858). After it no abort follows, and a restart undo
+ * before the record is durable also loses every later change to those slots, because WAL orders such a change after
+ * the record. Holding the pages through the reclaim would make every transaction that needs them wait for it,
  * and when the home page is the heap header page, that includes every INSERT that allocates a heap page or
  * synchronizes the best space (CBRD-28022).
  */

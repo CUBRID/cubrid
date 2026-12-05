@@ -49,6 +49,7 @@
 #include <mutex>
 #include <thread>
 
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -640,11 +641,28 @@ namespace
     std::_Exit (0);
   }
 
+  /* Waits for the child at most 50 seconds, so that a hung child fails the case within the ctest timeout. */
   int
   wait_child (pid_t pid)
   {
     int status = -1;
-    if (pid < 0 || waitpid (pid, &status, 0) != pid)
+    if (pid < 0)
+      {
+	return -1;
+      }
+    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (50);
+    pid_t waited = 0;
+    while ((waited = waitpid (pid, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now () < deadline)
+      {
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+      }
+    if (waited == 0)
+      {
+	(void) kill (pid, SIGKILL);
+	(void) waitpid (pid, &status, 0);
+	return -2;
+      }
+    if (waited != pid)
       {
 	return -1;
       }
@@ -723,7 +741,7 @@ TEST (OosServerVacuumCrashRecovery, CrashAfterAnInsertReusedTheSlotDuringTheRecl
   const int recovered = wait_child (pid);
   EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_REUSED_ROW_LOST
 			   << ": the committed row in the reused slot was lost; " << EXIT_RECLAIM_LEFT_CHAIN
-			   << ": the reclaim of the removed row's chains did not finish; 134: abort (assert)";
+			   << ": the reclaim of the removed row's chains did not finish; 134: abort (assert); -2: hung, killed";
 }
 
 int

@@ -4218,9 +4218,9 @@ log_sysop_commit (THREAD_ENTRY * thread_p)
 
 /*
  * log_sysop_commit_and_release () - Commit system operation as log_sysop_commit does, and call release_func once, as
- *				     soon as the system operation can no longer be rolled back: right after
- *				     LOG_SYSOP_START_POSTPONE when it has postpones, before they run; otherwise after
- *				     LOG_SYSOP_END.
+ *				     soon as no abort can roll the system operation back: right after
+ *				     LOG_SYSOP_START_POSTPONE is appended when it has postpones, before they run; otherwise
+ *				     after LOG_SYSOP_END. Restart recovery still rolls it back until that record is durable.
  *
  * return	     : Void.
  * thread_p (in)     : Thread entry.

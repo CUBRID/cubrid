@@ -2575,7 +2575,18 @@ TEST_F (OosRealVacuumReclaimHoldReusable, HomePageRemovedWhileTheReclaimRunsEnds
   bool removed = false;
   if (held_in_reclaim)
     {
-      PAGE_PTR home_page = pgbuf_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+      /* a conditional latch, retried: the page is not held by the worker, but a flusher may hold it briefly */
+      PAGE_PTR home_page = NULL;
+      const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (2);
+      while (home_page == NULL && std::chrono::steady_clock::now () < deadline)
+	{
+	  home_page = pgbuf_fix (thread_p, &home_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
+	  if (home_page == NULL)
+	    {
+	      er_clear ();
+	      std::this_thread::sleep_for (std::chrono::milliseconds (20));
+	    }
+	}
       if (home_page != NULL)
 	{
 	  if (spage_number_of_records (home_page) <= 1)
@@ -2600,16 +2611,20 @@ TEST_F (OosRealVacuumReclaimHoldReusable, HomePageRemovedWhileTheReclaimRunsEnds
     }
   release_reclaim ();
 
+  /* Wait for the job to end before any expectation can stop the process: a process stopped before vacuum records the
+   * block as done leaves the shared database with a block to rerun on a page removed out of the page status protocol.
+   * After the reclaim the worker fixes the home page again: a fix that expects the page to exist stops a debug server
+   * there. The delete's MVCCID counts as vacuumed only once the oldest remaining block is newer than it, so move the
+   * log past one more block of the filler heap and let vacuum take that block too. */
+  const bool reclaimed = wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 20);
+  close_log_block_containing (filler_hfid, class_oid, filler_cache, current_log_blockid ());
+  const bool job_ended = wait_for_vacuum ([delete_mvccid] { return vacuum_is_mvccid_vacuumed (delete_mvccid); }, 30);
+
   EXPECT_TRUE (held_in_reclaim) << "vacuum never reached the OOS reclaim of the deleted row";
   EXPECT_TRUE (removed) << "the emptied home page could not be removed while the reclaim ran";
   EXPECT_TRUE (deallocated) << "the removed home page is still allocated";
-
-  /* After the reclaim the worker fixes the home page again: a fix that expects the page to exist stops a debug server
-   * there, and a release server reports an error. The block of the delete is vacuumed only once the job ended. */
-  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 30))
-      << "the reclaim did not finish after the hold";
-  EXPECT_TRUE (wait_for_vacuum ([delete_mvccid] { return vacuum_is_mvccid_vacuumed (delete_mvccid); }, 30))
-      << "vacuum did not finish the job of the deleted row";
+  EXPECT_TRUE (reclaimed) << "the reclaim did not finish after the hold";
+  EXPECT_TRUE (job_ended) << "vacuum did not finish the job of the deleted row";
 
   (void) heap_scancache_end (thread_p, &filler_cache);
   (void) xheap_destroy (thread_p, &filler_hfid, &class_oid);
