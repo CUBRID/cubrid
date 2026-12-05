@@ -2475,6 +2475,16 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   parallel_query::worker_manager_global::get_manager ().init ();
 #endif /* SERVER_MODE */
 
+  /* The recovery deletes the LOB files of the postpones it finishes, so the external storage comes first. */
+  if (boot_Lob_path[0] != '\0')
+    {
+      error_code = es_init (boot_Lob_path);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+
   /*
    * Now restart the recovery manager and execute any recovery actions
    */
@@ -2628,13 +2638,6 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   if (boot_Lob_path[0] != '\0')
     {
-      error_code = es_init (boot_Lob_path);
-
-      if (error_code != NO_ERROR)
-	{
-	  goto error;
-	}
-
       /* remove lob ces temp dir */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 

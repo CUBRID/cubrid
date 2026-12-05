@@ -547,13 +547,14 @@ xes_posix_read_file (const char *path, void *buf, size_t count, off_t offset)
 }
 
 /*
- * xes_posix_delete_file - delete the external file
+ * es_posix_unlink - delete the external file
  *
  * return: error code, ER_ES_GENERAL or NO_ERRROR
  * path(in): file path
+ * missing_ok(in): a file that does not exist is not an error
  */
-int
-xes_posix_delete_file (const char *path)
+static int
+es_posix_unlink (const char *path, bool missing_ok)
 {
   int ret;
   const char *abs_path = path;
@@ -569,11 +570,44 @@ xes_posix_delete_file (const char *path)
   ret = unlink (abs_path);
   if (ret < 0)
     {
+      int unlink_errno = errno;
+
+      /* A missing base directory (no LOB path at startup, a LOB path below an unmounted mount point) also gives
+       * ENOENT: keep that an error, so that the error log shows a delete that is lost (no caller retries it). */
+      if (missing_ok && unlink_errno == ENOENT && access (es_base_dir, F_OK) == 0)
+	{
+	  return NO_ERROR;
+	}
+      errno = unlink_errno;
       er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "POSIX", abs_path);
       return ER_ES_GENERAL;
     }
 
   return NO_ERROR;
+}
+
+/*
+ * xes_posix_delete_file - delete the external file
+ *
+ * return: error code, ER_ES_GENERAL or NO_ERRROR
+ * path(in): file path
+ */
+int
+xes_posix_delete_file (const char *path)
+{
+  return es_posix_unlink (path, false);
+}
+
+/*
+ * xes_posix_delete_file_if_exists - delete the external file, if it still exists
+ *
+ * return: error code, ER_ES_GENERAL or NO_ERRROR
+ * path(in): file path
+ */
+int
+xes_posix_delete_file_if_exists (const char *path)
+{
+  return es_posix_unlink (path, true);
 }
 
 /*

@@ -950,7 +950,18 @@ struct rvfun RV_fun[] = {
    NULL,
    heap_rv_bsmap_link,
    NULL,
-   log_rv_dump_hexa}
+   log_rv_dump_hexa},
+  {RVES_DELETE_POSTPONE,
+   "RVES_DELETE_POSTPONE",
+   NULL,
+   vacuum_rv_es_delete_on_postpone,
+   NULL,
+   log_rv_dump_hexa},
+  {RVES_NOTIFY_VACUUM_COMMITTED,
+   "RVES_NOTIFY_VACUUM_COMMITTED",
+   vacuum_rv_es_nop,
+   vacuum_rv_es_nop,
+   NULL, NULL}
 };
 
 /*
