@@ -51,6 +51,7 @@
 #include "elo.h"
 #include "recovery.h"
 #include "replication.h"
+#include "replication_key.h"
 #include "xserver_interface.h"
 #include "page_buffer.h"
 #include "disk_manager.h"
@@ -6467,12 +6468,18 @@ log_hexa_dump (FILE * out_fp, int length, void *data)
 static void
 log_repl_data_dump (FILE * out_fp, int length, void *data)
 {
-  char *ptr = (char *) data;
-  char *class_name;
+  const char *class_name, *key_bytes, *metadata;
+  int key_length, metadata_length;
   DB_VALUE value;
 
-  ptr = or_unpack_string_nocopy (ptr, &class_name);
-  ptr = or_unpack_mem_value (ptr, &value);
+  /* the log starts with the packed key length, not the class name: read it as the applier does */
+  if (!repl_key_unpack_log ((const char *) data, length, &class_name, &key_bytes, &key_length, &metadata,
+			    &metadata_length))
+    {
+      fprintf (out_fp, "Invalid replication data log\n");
+      return;
+    }
+  or_unpack_mem_value ((char *) key_bytes, &value);
 
   string_buffer sb;
   db_value_printer printer (sb);
