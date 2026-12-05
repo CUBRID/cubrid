@@ -730,6 +730,7 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
 {
   bool is_zip = false;
   LOG_ZIP *local_unzip_ptr = nullptr;
+  const bool is_diff_body_aligned = DIFF_BODY_ALIGNED_CHECK (rcv->length);
 
   if (log_rv_get_unzip_log_data (thread_p, rcv->length, log_pgptr_reader, &redo_unzip, is_zip) != NO_ERROR)
     {
@@ -741,7 +742,14 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
     {
       if (undo_length > 0 && undo_data != nullptr)
 	{
-	  (void) log_diff (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
+	  if (is_diff_body_aligned)
+	    {
+	      (void) log_diff_recdes_body (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
+	    }
+	  else
+	    {
+	      (void) log_diff (undo_length, undo_data, redo_unzip.data_length, redo_unzip.log_data);
+	    }
 	}
     }
   // *INDENT-OFF*
