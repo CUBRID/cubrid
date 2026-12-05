@@ -37,6 +37,7 @@ int bridge_oos_get_max_chunk_size_within_page ();
 typedef struct oos_stats_entry OOS_STATS_ENTRY;
 OOS_STATS_ENTRY *bridge_oos_stats_add_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid, VPID *vpid, int freespace);
 bool bridge_oos_stats_has_bestspace_for_vfid (const VFID *vfid);
+int bridge_oos_stats_del_bestspace_by_vfid (THREAD_ENTRY *thread_p, const VFID *vfid);
 
 namespace
 {
@@ -379,6 +380,8 @@ TEST (OosFileDestroyServerTest, OosHintOfReusedVfidIsDroppedAtCreate)
     {
       ASSERT_EQ (oos_remove_file (thread_p, new_vfid), NO_ERROR);
       ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+      /* do not leave the injected hint to a later test that reuses the VFID */
+      (void) bridge_oos_stats_del_bestspace_by_vfid (thread_p, &old_vfid);
       GTEST_SKIP () << "the new OOS file did not reuse VFID " << old_vfid.volid << "|" << old_vfid.fileid;
     }
 

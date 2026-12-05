@@ -4283,7 +4283,8 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   if (is_oos)
     {
-      /* vacuum was notified of the drop before this destroy, so no hint of the file can be added later. drop them
+      /* on DROP and cleanfiledb, vacuum was notified of the drop before this destroy, so no hint of the file can be
+       * added later. on the undo of a create, the file was never published, so nothing else could add one. drop them
        * before the sectors, and with them the VFID, can go to a new file (CBRD-28578). */
       oos_bestspace_drop_file (thread_p, *vfid);
     }
