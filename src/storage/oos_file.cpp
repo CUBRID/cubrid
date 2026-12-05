@@ -198,6 +198,10 @@ static std::atomic<bool> oos_Test_throw_bad_alloc_on_next_oid_publication { fals
 static std::atomic<int> oos_Test_reclaim_waiters { 0 };
 static std::atomic<bool> oos_Test_fail_next_reclaim_write_fix_armed { false };
 static std::atomic<bool> oos_Test_fail_next_reclaim_read_fix_armed { false };
+/* Error the next oos_find_best_page header fix fails with instead of fixing; NO_ERROR when disarmed. */
+static std::atomic<int> oos_Test_fail_next_find_best_page_header_fix { NO_ERROR };
+/* Header fixes that still succeed before the armed one fails (1 fails the re-fix after the sync scan). */
+static std::atomic<int> oos_Test_find_best_page_header_fixes_to_skip { 0 };
 /* Chunk deletes the reclaimer still performs before it fails with oos_Test_fail_reclaim_error; -1 when disarmed. */
 static std::atomic<int> oos_Test_fail_reclaim_after_chunk_deletes { -1 };
 static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
@@ -1159,7 +1163,6 @@ oos_create_file_internal (THREAD_ENTRY *thread_p, FILE_DESCRIPTORS des, VFID &oo
     {
       oos_error ("file_create failed");
       assert_release_error (er_errid () != NO_ERROR);
-      assert (false);
       return err;
     }
 
@@ -2145,7 +2148,6 @@ oos_prepend_header (oos_buffer src, const OOS_RECORD_HEADER &oos_header, OOS_REC
     {
       oos_error ("recdes_allocate_data_area failed in oos_prepend_header");
       assert_release_error (er_errid () != NO_ERROR);
-      assert (false);
       return err;
     }
 
@@ -3159,7 +3161,6 @@ oos_file_alloc_new (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
     {
       oos_error ("file_alloc failed");
       assert_release_error (er_errid () != NO_ERROR);
-      assert (false);
       log_sysop_abort (thread_p);
       return nullptr;
     }
@@ -3175,6 +3176,68 @@ oos_file_alloc_new (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
 }
 
 
+/*
+ * oos_find_best_page_fix_header () - Fix the OOS stats header page with an unconditional WRITE latch
+ *				       and return its stats.
+ *
+ *   The header is the file's sticky first page and lives as long as the file, so every failure
+ *   here is a real error: interrupt, query timeout, latch timeout, I/O error, or a header without
+ *   its stats record. The caller returns the error instead of growing the file (CBRD-28017).
+ *
+ *   return: NO_ERROR, or the error code with the error set; on error no page is held.
+ */
+static int
+oos_find_best_page_fix_header (THREAD_ENTRY *thread_p, const VPID &hdr_vpid, PAGE_PTR &hdr_page,
+			       OOS_HDR_STATS *&oos_hdr)
+{
+  int err = NO_ERROR;
+
+  hdr_page = NULL;
+  oos_hdr = NULL;
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  int injected_error = NO_ERROR;
+  if (oos_Test_fail_next_find_best_page_header_fix.load (std::memory_order_relaxed) != NO_ERROR)
+    {
+      if (oos_Test_find_best_page_header_fixes_to_skip.load (std::memory_order_relaxed) > 0)
+	{
+	  oos_Test_find_best_page_header_fixes_to_skip.fetch_sub (1, std::memory_order_relaxed);
+	}
+      else
+	{
+	  injected_error = oos_Test_fail_next_find_best_page_header_fix.exchange (NO_ERROR, std::memory_order_relaxed);
+	}
+    }
+  if (injected_error == ER_PAGE_LATCH_TIMEDOUT)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected_error, 2, hdr_vpid.volid, hdr_vpid.pageid);
+      return injected_error;
+    }
+  if (injected_error != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected_error, 0);
+      return injected_error;
+    }
+#endif
+
+  hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  if (hdr_page == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  oos_hdr = oos_get_header_stats_ptr (thread_p, hdr_page);
+  if (oos_hdr == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, hdr_page);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+      return ER_HEAP_OOS_CORRUPTED_RECORD;
+    }
+
+  return NO_ERROR;
+}
+
 static const auto_unfix_page_ptr
 oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_length, VPID &vpid)
 {
@@ -3182,27 +3245,29 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
   int idx_badspace = 0;
   int try_find = 0;
 
-  /* Get header page to access best[] hints */
+  /* Get header page to access best[] hints. Every header access failure returns its error: growing
+   * the file instead would ignore an interrupt and leave the error set for a later step (CBRD-28017). */
   VPID hdr_vpid;
   err = file_get_sticky_first_page (thread_p, &oos_vfid, &hdr_vpid);
-  if (err != NO_ERROR || VPID_ISNULL (&hdr_vpid))
+  if (err != NO_ERROR)
     {
-      /* No header page — fall back to allocating new page */
-      return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
+      if (er_errid () == NO_ERROR)
+	{
+	  /* A NULL sticky first page fails through assert_release, which sets no error in a release
+	   * build. The file has lost its header. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
+	}
+      return nullptr;
     }
+  /* file_get_sticky_first_page returns an error for a NULL sticky first page. */
+  assert (!VPID_ISNULL (&hdr_vpid));
 
-  PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE,
-				 PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
-  if (hdr_page == NULL)
+  PAGE_PTR hdr_page = NULL;
+  OOS_HDR_STATS *oos_hdr = NULL;
+  err = oos_find_best_page_fix_header (thread_p, hdr_vpid, hdr_page, oos_hdr);
+  if (err != NO_ERROR)
     {
-      return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
-    }
-
-  OOS_HDR_STATS *oos_hdr = oos_get_header_stats_ptr (thread_p, hdr_page);
-  if (oos_hdr == NULL)
-    {
-      pgbuf_unfix_and_init (thread_p, hdr_page);
-      return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
+      return nullptr;
     }
 
   int total_space = rec_length;
@@ -3260,22 +3325,11 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
 	  memset (&tmp_hdr, 0, sizeof (tmp_hdr));
 	  (void) oos_stats_sync_bestspace (thread_p, &oos_vfid, &tmp_hdr, &hdr_vpid, false);
 
-	  /* Re-acquire header latch after sync */
-	  hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE,
-				PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
-	  if (hdr_page == NULL)
+	  /* Re-acquire header latch after sync; a failure returns its error, as above. */
+	  err = oos_find_best_page_fix_header (thread_p, hdr_vpid, hdr_page, oos_hdr);
+	  if (err != NO_ERROR)
 	    {
-	      if (er_errid () == ER_INTERRUPTED)
-		{
-		  return nullptr;
-		}
-	      return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
-	    }
-	  oos_hdr = oos_get_header_stats_ptr (thread_p, hdr_page);
-	  if (oos_hdr == NULL)
-	    {
-	      pgbuf_unfix_and_init (thread_p, hdr_page);
-	      return oos_alloc_page_with_reclaim (thread_p, oos_vfid, vpid);
+	      return nullptr;
 	    }
 	}
       else
@@ -5132,6 +5186,16 @@ void
 oos_test_fail_next_reclaim_read_fix ()
 {
   oos_Test_fail_next_reclaim_read_fix_armed.store (true, std::memory_order_relaxed);
+}
+
+void
+oos_test_fail_next_find_best_page_header_fix (int error, int fixes_to_skip)
+{
+  assert (error == NO_ERROR || error == ER_INTERRUPTED || error == ER_PAGE_LATCH_TIMEDOUT
+	  || error == ER_GENERIC_ERROR);
+  assert (fixes_to_skip >= 0);
+  oos_Test_find_best_page_header_fixes_to_skip.store (fixes_to_skip, std::memory_order_relaxed);
+  oos_Test_fail_next_find_best_page_header_fix.store (error, std::memory_order_relaxed);
 }
 
 void

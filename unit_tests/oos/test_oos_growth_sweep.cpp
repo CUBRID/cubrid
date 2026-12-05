@@ -59,8 +59,9 @@ namespace
   }
 
   // num_other_high_best must also be zeroed, or the tier-3 sync scan refills the hints and the
-  // insert never reaches the growth path.
-  void simulate_hint_loss (const VFID &oos_vfid)
+  // insert never reaches the growth path. force_sync_scan instead sets num_other_high_best / num_pages
+  // above the sync threshold, so the next search misses the hints and runs the sync scan first.
+  void simulate_hint_loss (const VFID &oos_vfid, bool force_sync_scan = false)
   {
     (void) bridge_oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
 
@@ -84,6 +85,12 @@ namespace
     oos_hdr->estimates.head_second_best = 0;
     oos_hdr->estimates.tail_second_best = 0;
     oos_hdr->estimates.num_other_high_best = 0;
+    if (force_sync_scan)
+      {
+	// Only the sync scan sets these estimates, so the header may still hold zeros.
+	oos_hdr->estimates.num_pages = 1;
+	oos_hdr->estimates.num_other_high_best = 1;
+      }
 
     LOG_DATA_ADDR addr;
     addr.vfid = NULL;
@@ -740,6 +747,79 @@ TEST (OosGrowthSweepTest, SetOverflowFallsBackToOneLap)
   EXPECT_EQ (bridge_oos_debug_counters_get ().reclaim_growth_laps, 0ULL) << "the completed lap left the file unknown";
 
   remove_file_and_commit (oos_vfid);
+}
+
+// CBRD-28017: oos_find_best_page fixes the file's stats header before it looks for space. A failed fix
+// (interrupt, query timeout, latch timeout, I/O error) must fail the INSERT with that error, not fall
+// through to growth: the file must not grow, and the error must reach the caller.
+//
+// fail_refix fails the re-fix after the bestspace sync scan instead of the first fix: the first fix
+// succeeds, the hints miss, and num_other_high_best forces the sync scan.
+namespace
+{
+  void expect_header_fix_error_fails_insert (int injected_error, bool fail_refix = false)
+  {
+    VFID oos_vfid;
+    ASSERT_EQ (oos_create_file (thread_p, oos_vfid), NO_ERROR);
+
+    OID live_oid = OID_INITIALIZER;
+    ASSERT_EQ (insert_page_filling_record (oos_vfid, live_oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+    ASSERT_EQ (count_user_pages (oos_vfid), 2);
+
+    if (fail_refix)
+      {
+	simulate_hint_loss (oos_vfid, true);
+      }
+
+    er_clear ();
+    oos_test_fail_next_find_best_page_header_fix (injected_error, fail_refix ? 1 : 0);
+    OID failed_oid = OID_INITIALIZER;
+    const int insert_error = insert_page_filling_record (oos_vfid, failed_oid);
+    const int reported_error = er_errid ();
+    er_clear ();
+    // A search that never reached the armed fix leaves the hook armed; disarm it for later tests.
+    oos_test_fail_next_find_best_page_header_fix (NO_ERROR);
+    EXPECT_EQ (insert_error, injected_error) << "the header fix error did not reach the caller";
+    EXPECT_EQ (reported_error, injected_error) << "the error area lost the header fix error";
+    EXPECT_EQ (count_user_pages (oos_vfid), 2) << "a failed header fix fell through to growth";
+    ASSERT_EQ (xtran_server_abort (thread_p), TRAN_UNACTIVE_ABORTED);
+
+    // The fault was one-shot: the next INSERT finds the header and grows normally.
+    OID retry_oid = OID_INITIALIZER;
+    ASSERT_EQ (insert_page_filling_record (oos_vfid, retry_oid), NO_ERROR);
+    ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+    ASSERT_EQ (count_user_pages (oos_vfid), 3);
+    assert_value_intact (live_oid);
+    assert_value_intact (retry_oid);
+
+    remove_file_and_commit (oos_vfid);
+  }
+} // namespace
+
+TEST (OosGrowthSweepTest, HeaderFixInterruptFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_INTERRUPTED);
+}
+
+TEST (OosGrowthSweepTest, HeaderFixLatchTimeoutFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_PAGE_LATCH_TIMEDOUT);
+}
+
+TEST (OosGrowthSweepTest, HeaderFixGenericErrorFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_GENERIC_ERROR);
+}
+
+TEST (OosGrowthSweepTest, HeaderRefixInterruptFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_INTERRUPTED, true);
+}
+
+TEST (OosGrowthSweepTest, HeaderRefixLatchTimeoutFailsInsertWithoutGrowth)
+{
+  expect_header_fix_error_fails_insert (ER_PAGE_LATCH_TIMEDOUT, true);
 }
 
 int main (int argc, char **argv)
