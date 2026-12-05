@@ -11047,9 +11047,29 @@ mq_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       parser->flag.is_skip_auto_parameterize = 1;
     }
 
+  const bool save_translated_dml_target_view = parser->flag.translated_dml_target_view;
+  parser->flag.translated_dml_target_view = 0;
+
   return_node = mq_translate_helper (parser, node);
 
   parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
+
+  /* the statement text does not show a clock function the view brings in: have the statement clock fetched before
+   * the statement executes */
+  if (return_node != NULL && parser->flag.translated_dml_target_view)
+    {
+      switch (return_node->node_type)
+	{
+	case PT_INSERT:
+	case PT_UPDATE:
+	case PT_MERGE:
+	  ((PT_NODE *) return_node)->flag.si_datetime = 1;
+	  break;
+	default:
+	  break;
+	}
+    }
+  parser->flag.translated_dml_target_view = save_translated_dml_target_view;
 
   if (return_node != NULL && parser->flag.view_has_sp_call)
     {
@@ -13339,6 +13359,14 @@ mq_class_lambda (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * class_,
     default:
       /* system error */
       goto exit_on_error;
+    }
+
+  /* the view is the target of an INSERT, UPDATE or MERGE: the expansion adds the view's WITH CHECK OPTION predicate,
+   * inverts the view's column expressions into the new values and replaces the target with the base class, whose
+   * attributes the view hides get their DEFAULTs. The client may compute any of these with the statement clock. */
+  if (check_where_part != NULL && statement->node_type != PT_SELECT)
+    {
+      parser->flag.translated_dml_target_view = 1;
     }
 
   /* check found spec */
