@@ -46,11 +46,14 @@
 #include "db.h"
 #include "db_client_type.hpp"
 #include "dbi.h"
+#include "dbtype.h"
 #include "error_manager.h"
+#include "heap_file.h"
 #include "object_representation.h"
 #include "page_buffer.h"
 #include "slotted_page.h"
 #include "storage_common.h"
+#include "string_opfunc.h"
 #include "system_catalog.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
@@ -71,7 +74,8 @@ static const int DIRECTORY_SIZE = REPR_ITEM_SIZE * 2;
 
 /* class information record: every byte is a field or reserved, and the reserved tail is zero */
 static const int CLS_INFO_SIZE = 56;
-static const int CLS_INFO_RESERVED_OFF = 40;
+static const int CLS_INFO_STATS_STRATEGY_OFF = 40;
+static const int CLS_INFO_RESERVED_OFF = 44;
 
 /* disk representation header */
 static const int DISK_REPR_N_FIXED_OFF = 4;
@@ -266,9 +270,9 @@ disk_repr_gaps (const std::vector<char> &record, int *n_attributes, int *n_btsta
   return gaps;
 }
 
-/* checks every catalog record of a class; returns the number of representation records found */
+/* checks every catalog record of a class and its statistics strategy; returns the number of representation records */
 static int
-check_class_records (const char *class_name, int *n_btstats_out)
+check_class_records (const char *class_name, int strategy, int *n_btstats_out)
 {
   DB_OBJECT *class_mop = db_find_class (class_name);
 
@@ -325,6 +329,10 @@ check_class_records (const char *class_name, int *n_btstats_out)
       if (repr_id == NULL_REPRID)
 	{
 	  EXPECT_EQ (CLS_INFO_SIZE, (int) record.size ());
+	  if ((int) record.size () == CLS_INFO_SIZE)
+	    {
+	      EXPECT_EQ (strategy, OR_GET_INT (record.data () + CLS_INFO_STATS_STRATEGY_OFF)) << "class information";
+	    }
 	  expect_zero_gaps (record, {{"class information, reserved", CLS_INFO_RESERVED_OFF, CLS_INFO_SIZE}});
 	}
       else
@@ -341,6 +349,58 @@ check_class_records (const char *class_name, int *n_btstats_out)
   return n_reprs;
 }
 
+/* the class information of a class, as the catalog holds it */
+static CLS_INFO
+read_class_info (const char *class_name)
+{
+  CLS_INFO info = CLS_INFO_INITIALIZER;
+  DB_OBJECT *class_mop = db_find_class (class_name);
+
+  EXPECT_NE (nullptr, class_mop) << class_name;
+  if (class_mop != nullptr)
+    {
+      OID class_oid = *db_identifier (class_mop);
+      CLS_INFO *cls_info = catalog_get_class_info (thread_p, &class_oid, NULL);
+
+      EXPECT_NE (nullptr, cls_info) << class_name;
+      if (cls_info != nullptr)
+	{
+	  info = *cls_info;
+	  catalog_free_class_info_and_init (cls_info);
+	}
+    }
+  return info;
+}
+
+/* the two db_class columns of a class: the strategy as text and the time of time_stamp */
+static void
+expect_db_class_columns (const char *class_name, const char *strategy, unsigned int time_stamp)
+{
+  std::string sql = std::string ("select statistics_strategy, checked_time from db_class where class_name = '")
+		    + class_name + "'";
+  DB_QUERY_RESULT *result = nullptr;
+  DB_QUERY_ERROR query_error;
+  DB_VALUE value, time_stamp_value, expected_time;
+
+  ASSERT_GE (db_compile_and_execute_local (sql.c_str (), &result, &query_error), 0) << sql;
+  ASSERT_EQ (DB_CURSOR_SUCCESS, db_query_first_tuple (result)) << sql;
+
+  ASSERT_EQ (NO_ERROR, db_query_get_tuple_value (result, 0, &value));
+  ASSERT_FALSE (DB_IS_NULL (&value)) << "statistics_strategy";
+  EXPECT_STREQ (strategy, db_get_string (&value));
+  db_value_clear (&value);
+
+  ASSERT_EQ (NO_ERROR, db_query_get_tuple_value (result, 1, &value));
+  ASSERT_FALSE (DB_IS_NULL (&value)) << "checked_time";
+  db_make_timestamp (&time_stamp_value, time_stamp);
+  ASSERT_EQ (NO_ERROR, db_timestamp_to_datetime (&time_stamp_value, &expected_time));
+  EXPECT_EQ (db_get_datetime (&expected_time)->date, db_get_datetime (&value)->date) << "checked_time";
+  EXPECT_EQ (db_get_datetime (&expected_time)->time, db_get_datetime (&value)->time) << "checked_time";
+  db_value_clear (&value);
+
+  db_query_end (result);
+}
+
 TEST (CatalogRecordGaps, RecordsOfClassHoldNoResidualMemory)
 {
   ASSERT_NO_FATAL_FAILURE (expect_poisoned_allocation ());
@@ -352,17 +412,38 @@ TEST (CatalogRecordGaps, RecordsOfClassHoldNoResidualMemory)
   ASSERT_GE (exec_sql ("create index t28386_s on t28386 (s, b)"), 0);
   ASSERT_GE (exec_sql ("insert into t28386 (i, s, b, d) select rownum, 'v' || rownum, rownum % 7, rownum / 3.0"
 		       " from db_class a, db_class b limit 500"), 0);
+  ASSERT_GE (exec_sql ("update statistics on t28386"), 0);
+  ASSERT_EQ (NO_ERROR, db_commit_transaction ());
+
+  int n_btstats = 0;
+
+  EXPECT_EQ (1, check_class_records ("t28386", CLS_STATS_SAMPLING, &n_btstats));
+  expect_db_class_columns ("t28386", "SAMPLING", read_class_info ("t28386").ci_time_stamp);
+
   ASSERT_GE (exec_sql ("update statistics on t28386 with fullscan"), 0);
   /* a new representation replaces the directory item of the previous one */
   ASSERT_GE (exec_sql ("alter table t28386 add column e varchar(20) default 'added'"), 0);
   ASSERT_GE (exec_sql ("update statistics on t28386 with fullscan"), 0);
   ASSERT_EQ (NO_ERROR, db_commit_transaction ());
 
-  int n_btstats = 0;
+  /* neither collects statistics: TRUNCATE rewrites the class information for a new heap, ALTER adds a representation */
+  CLS_INFO analyzed = read_class_info ("t28386");
+
+  ASSERT_NE (0U, analyzed.ci_time_stamp);
+  ASSERT_GE (exec_sql ("truncate t28386"), 0);
+  CLS_INFO truncated = read_class_info ("t28386");
+
+  EXPECT_FALSE (HFID_EQ (&analyzed.ci_hfid, &truncated.ci_hfid)) << "TRUNCATE kept the heap";
+  EXPECT_EQ (analyzed.ci_time_stamp, truncated.ci_time_stamp) << "after TRUNCATE";
+  EXPECT_EQ (CLS_STATS_FULLSCAN, truncated.ci_stats_strategy) << "after TRUNCATE";
+  ASSERT_GE (exec_sql ("alter table t28386 add column f int"), 0);
+  ASSERT_EQ (NO_ERROR, db_commit_transaction ());
+  EXPECT_EQ (analyzed.ci_time_stamp, read_class_info ("t28386").ci_time_stamp) << "after ALTER";
 
   /* catalog_update () drops the previous representation before it adds the new one, so one is left */
-  EXPECT_EQ (1, check_class_records ("t28386", &n_btstats));
+  EXPECT_EQ (1, check_class_records ("t28386", CLS_STATS_FULLSCAN, &n_btstats));
   EXPECT_GE (n_btstats, 2) << "the representation holds no B-tree statistics to check";
+  expect_db_class_columns ("t28386", "FULLSCAN", analyzed.ci_time_stamp);
 
   ASSERT_GE (exec_sql ("drop table t28386"), 0);
   ASSERT_EQ (NO_ERROR, db_commit_transaction ());

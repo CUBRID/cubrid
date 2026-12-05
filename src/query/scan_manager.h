@@ -143,6 +143,7 @@ struct scan_batch_keep
   bool has_hbuild;
   int hbuild_key_cnt;
   bool for_consumer;		/* opened by a consumer (scan_batch_open ()), not by a filter iterator */
+  bool page_is_copy;		/* built for a scan that reads a copy of its pages (EXPR_BATCH_INPUTS.page_is_copy) */
   HEAP_CACHE_ATTRINFO *pred_attr_cache;
   HEAP_CACHE_ATTRINFO *rest_attr_cache;
   const val_descr *vd;		/* the execution's: the constants the leaves resolved through it live as long as it */
