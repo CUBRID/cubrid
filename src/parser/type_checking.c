@@ -8634,9 +8634,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 
       is_subquery = node->info.query.is_subquery;
 
-      /* An operand of a set operation stays a query (stays_query): the set operation folds it (pt_fold_union ()),
-       * and the collations in which the set operation compares the columns of the operand it folds to are read
-       * from the select list of the empty operand, which a value no longer has (pt_fold_union_collation ()). */
+      /* A query that stays a query (stays_query) is not folded into a value: an operand of a set operation, which
+       * the set operation folds (pt_fold_union ()) and whose select list holds the collations in which the set
+       * operation compares the columns of the operand it folds to (pt_fold_union_collation ()), and a SELECT of the
+       * statement itself, even in parentheses, which would leave the statement nothing to execute
+       * (pt_mark_set_operations_stay_queries (), CBRD-28385). */
       if (sc_info->donot_fold == false
 	  && (is_subquery == PT_IS_SUBQUERY || is_subquery == PT_IS_UNION_SUBQUERY
 	      || is_subquery == PT_IS_CTE_NON_REC_SUBQUERY || is_subquery == PT_IS_CTE_REC_SUBQUERY)

@@ -5332,6 +5332,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  MOP me = NULL;
 	  MOP owner = NULL;
 	  bool change_owner_flag = false;
+	  PT_NODE *const save_next = qry->next;
+	  PT_NODE *checked = NULL;
 
 	  if (db_client_type_is_loaddb ())
 	    {
@@ -5349,7 +5351,15 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  pt_validate_query_spec (parser, qry, db);
+	  if (pt_validate_query_spec (parser, qry, db, &checked) == NO_ERROR && checked != NULL)
+	    {
+	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
+	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
+	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
+	       * and CHANGE QUERY failed (CBRD-28385) */
+	      checked->next = save_next;
+	      alter->info.alter.alter_clause.query.query = checked;
+	    }
 
 	  if (change_owner_flag)
 	    {
@@ -16615,16 +16625,24 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
+ *   checked(out): if not NULL, the query_spec as the checks left it, or NULL on an error. The checks can leave another
+ *		   node in its place and free it, as a set operation whose operands are all empty folds into one of them
+ *		   (CBRD-28385), so a caller that keeps the query_spec takes this node
  */
 
 int
-pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
+pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_NODE ** checked)
 {
   PT_NODE *attrs = NULL;
   int error_code = NO_ERROR;
   bool do_not_replace_orderby;
 
   assert (parser != NULL && s != NULL && c != NULL);
+
+  if (checked != NULL)
+    {
+      *checked = NULL;
+    }
 
   /* a syntax error for query_spec */
   if (pt_has_error (parser))
@@ -16683,6 +16701,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
       error_code = ER_GENERIC_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 0);
       goto error_exit;
+    }
+
+  if (checked != NULL)
+    {
+      *checked = s;
     }
 
   return error_code;
@@ -19413,6 +19436,64 @@ pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
 
 
 /*
+ * pt_mark_set_operations_stay_queries () - mark the set operations and SELECTs a query is made of, to fold into an
+ *					     empty operand instead of a value
+ *   return: void
+ *   node(in): the query, or one of its operands
+ *
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy
+ *	 that is typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is
+ *	 not a query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ *	 and derived tables are not marked; neither are those of a view (pt_mark_view_query_stay_queries ()).
+ *
+ * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
+ *	 not fold a SELECT operand into a value. It folds a set operation whose operands are all empty, which would
+ *	 then leave the set operation above it without a query to fold into.
+ */
+void
+pt_mark_set_operations_stay_queries (PT_NODE * node)
+{
+  while (PT_IS_UNION (node) || PT_IS_DIFFERENCE (node) || PT_IS_INTERSECTION (node))
+    {
+      node->info.query.flag.stays_query = 1;
+      pt_mark_set_operations_stay_queries (node->info.query.q.union_.arg2);
+      node = node->info.query.q.union_.arg1;
+    }
+
+  /* A SELECT in parentheses is typed as a subquery, which folds into a value when its WHERE turns out false only
+   * after its CTE is folded (pt_eval_type ()): the statement, or the operand its set operation folds into, would be
+   * left without a query. */
+  if (node != NULL && node->node_type == PT_SELECT)
+    {
+      node->info.query.flag.stays_query = 1;
+    }
+}
+
+/*
+ * pt_mark_view_query_stay_queries () - mark the query of a view to fold into an empty operand instead of a value
+ *   return: void
+ *   parser(in): parser context
+ *   query(in): the query of CREATE VIEW or ALTER VIEW, or the query spec of a view that a statement reads
+ *
+ * Note: a view takes its columns from its query, and a statement that reads the view types the query again from the
+ *	 text the view keeps (mq_translate_subqueries ()): a set operation of empty operands, as over a CTE whose WHERE
+ *	 is false, folded into a value there and left the view no query (CBRD-28385). Marked when the view is made and
+ *	 when it is read, it stays a query that returns no row. The queries of its derived tables and CTEs fold as in
+ *	 any statement: a view prints such a folded query in its place, not "(null)" (pt_print_false_query (),
+ *	 CBRD-28222).
+ */
+void
+pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  if (!PT_IS_QUERY (query))
+    {
+      return;
+    }
+
+  pt_mark_set_operations_stay_queries (query);
+}
+
+/*
  * pt_check_union_is_foldable - decide if union can be folded
  *
  *  return : union foldability
@@ -19479,9 +19560,9 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
 
   if (fold_as == STATEMENT_SET_FOLD_AS_NULL && union_node->info.query.flag.stays_query)
     {
-      /* A set operation of a statement typed again with its bound values is not folded into a value, which would
-       * leave nothing to execute (db_execute_and_keep_statement_local ()). It folds into an empty operand instead,
-       * which returns no row; a SELECT with a false WHERE on top is not even sent to the server
+      /* A set operation of a statement, as compiled or typed again with its bound values, is not folded into a
+       * value, which would leave nothing to execute (pt_mark_set_operations_stay_queries ()). It folds into an empty
+       * operand instead, which returns no row; a SELECT with a false WHERE on top is not even sent to the server
        * (do_select_internal ()). Neither is one that is itself an operand of a set operation, which reads the
        * domains of its columns when it folds (pt_fold_union_collation ()). An operand already folded into a value
        * cannot take its place. */
@@ -20084,6 +20165,54 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       SEMAN_COMPATIBLE_INFO *cinfo = NULL;
       int cinfo_cnt = 0;
       bool keep_distinct, as_derived;
+      bool types_united = false;
+
+      /* An empty operand that takes the place of a set operation that stays a query returns no row but the columns
+       * of the statement, so they take the set operation's types, as they do when no operand is folded away
+       * (pt_eval_type ()): left as they are, they had the types of that operand (CBRD-28385). An operand with rows
+       * keeps its types, as before, and so does a VALUES operand, typed with its rows. Operands of types the set
+       * operation cannot unite fold as before, without an error. */
+      active = (fold_as == STATEMENT_SET_FOLD_AS_ARG1 ? union_node->info.query.q.union_.arg1
+		: union_node->info.query.q.union_.arg2);
+      if (!pt_has_error (parser) && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
+	  && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type)
+	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
+	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
+	{
+	  /* The types are tried on a copy first: a column the set operation cannot unite leaves its error there, which
+	   * is reset with the copy, and the node folds as before with its own types. pt_check_union_compatibility ()
+	   * casts the first operand before it gets to the second, so it is not tried on the node itself; there, after
+	   * the copy united, an error is a failure of its own (an allocation), which stays and fails the statement. */
+	  PT_NODE *probe = parser_copy_tree (parser, union_node);
+
+	  if (probe == NULL)
+	    {
+	      if (!pt_has_error (parser))
+		{
+		  PT_INTERNAL_ERROR (parser, "copy tree");
+		}
+	      return NULL;
+	    }
+	  (void) pt_check_union_compatibility (parser, probe);
+	  parser_free_tree (parser, probe);
+	  if (pt_has_error (parser))
+	    {
+	      /* pt_reset_error () also resets oid_included, which the statement keeps */
+	      PT_INCLUDE_OID_TYPE oid_included = parser->oid_included;
+
+	      pt_reset_error (parser);
+	      parser->oid_included = oid_included;
+	    }
+	  else
+	    {
+	      (void) pt_check_union_compatibility (parser, union_node);
+	      if (pt_has_error (parser))
+		{
+		  return NULL;
+		}
+	      types_united = true;
+	    }
+	}
 
       if (fold_as == STATEMENT_SET_FOLD_AS_ARG1)
 	{
@@ -20102,6 +20231,16 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
        * but not their domains: taken for the titles before the names are resolved, it is untyped (pt_get_titles ()),
        * and taken later, it carries the domains of the other operand (pt_get_select_list ()). */
       empty_list = (PT_IS_QUERY_NODE_TYPE (empty->node_type) ? pt_get_select_list (parser, empty) : NULL);
+
+      /* The empty operand that took the types of the set operation above takes its collations as well, which a set
+       * operation that is not folded compares and returns its columns in (pt_semantic_check_local ()), so that its
+       * columns are those of the statement with its conditions true. They are applied below with the ones that
+       * keep_distinct infers for an operand with rows, which this one is not. */
+      if (types_united && PT_IS_QUERY_NODE_TYPE (active->node_type)
+	  && !pt_fold_union_collation (parser, active, empty_list, &cinfo, &cinfo_cnt) && pt_has_error (parser))
+	{
+	  return NULL;
+	}
 
       /* A set operation without ALL returns each row once, and the empty operand took none away: the node takes over
        * that duplicate elimination (R UNION {} = R EXCEPT {} = DISTINCT R) as a SELECT DISTINCT from a derived table
