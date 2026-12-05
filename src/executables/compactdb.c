@@ -636,6 +636,12 @@ add_classes_of_deleted_references (THREAD_ENTRY * thread_p, DB_VALUE * value, OI
 	}
 
       it = set_iterate (db_get_set (value));
+      if (it == NULL)
+	{
+	  /* the set is not checked; do not reclaim the addresses */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  break;
+	}
       while ((element_value = set_iterator_value (it)) != NULL)
 	{
 	  error_code =
@@ -1138,6 +1144,12 @@ process_set (THREAD_ENTRY * thread_p, DB_SET * set)
   int error_code;
 
   it = set_iterate (set);
+  if (it == NULL)
+    {
+      /* the references in the set are not set to NULL; count the object as failed */
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
   while ((element_value = set_iterator_value (it)) != NULL)
     {
       error_code = process_value (thread_p, element_value);
