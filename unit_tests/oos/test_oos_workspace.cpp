@@ -205,7 +205,7 @@ class OosWorkspaceTest : public ::testing::Test
     std::map<fs::path, std::string> lob_files ()
     {
       std::map<fs::path, std::string> result;
-      for (const auto &entry : fs::recursive_directory_iterator (root / "lob"))
+      for (const auto &entry : fs::recursive_directory_iterator (root / "lobfile"))
 	{
 	  if (entry.is_regular_file ())
 	    {
@@ -225,7 +225,7 @@ class OosWorkspaceTest : public ::testing::Test
       ASSERT_NE (mkdtemp (name.data ()), nullptr);
       root = name;
       for (const auto *dir :
-	   {"conf", "log", "tmp", "var", "lob"
+	   {"conf", "log", "tmp", "var", "lobfile"
 	   })
 	{
 	  fs::create_directory (root / dir);
@@ -249,7 +249,7 @@ class OosWorkspaceTest : public ::testing::Test
 	  payload += hex[byte & 15];
 	}
       run ({"cubrid", "createdb", "--db-volume-size=32M", "--log-volume-size=32M", "--db-page-size=16K",
-	    "--lobfile-base-path=" + (root / "lob").string (), "-F", root.string (), "workspace_oos", "en_US.utf8"});
+	    "--lobfile-base-path=" + (root / "lobfile").string (), "-F", root.string (), "workspace_oos", "en_US.utf8"});
       ASSERT_FALSE (HasFailure ()) << "Evidence: " << root;
       created = true;
     }

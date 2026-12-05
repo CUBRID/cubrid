@@ -1330,7 +1330,7 @@ installdb (UTIL_FUNCTION_ARG * arg)
   if (db->lobfilepath == NULL)
     {
       /* assign the data volume directory */
-      snprintf (lobfile_path_buf, sizeof (lobfile_path_buf), "%s%s%clob", LOBFILE_PATH_DEFAULT_PREFIX, db->pathname,
+      snprintf (lobfile_path_buf, sizeof (lobfile_path_buf), "%s%s%clobfile", LOBFILE_PATH_DEFAULT_PREFIX, db->pathname,
 		PATH_SEPARATOR);
       lobfile_path_buf[PATH_MAX - 1] = '\0';
       db->lobfilepath = strdup (lobfile_path_buf);

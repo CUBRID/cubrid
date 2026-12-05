@@ -326,12 +326,12 @@ copydb: 复制一个数据库.\n\
       --server-name=HOST          指定服务器的主机名为HOST; 默认: 当前主机名\n\
   -F, --file-path=PATH            指定数据库的卷路径为 PATH; 默认: 当前目录\n\
   -L, --log-path=PATH             指定日志卷的路径为 PATH; 默认: 等于file-path\n\
-  -B, --lob-base-path=PATH        指定外部LOB数据基准路径为 PATH; 默认: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH    指定外部LOB数据基准路径为 PATH; 默认: <file-path>/lobfile\n\
   -E, --extended-volume-path=PATH 指定 PATH 作为复制/重命名 扩展卷的目录; 默认: 等于原始卷的路径或给定的control-file路径\n\
   -i, --control-file=FILE         FILE 用来控制 复制/重命名 在多个位置上的卷\n\
   -r, --replace                   替换一个存在的数据库; 默认: 不替换\n\
   -d, --delete-source             删除一个源数据库; 默认: 不删除\n\
-      --copy-lob-path             从源数据库复制LOB数据到外部存储路径. 不能与-B 参数一起使用; 默认: 不拷贝\n
+      --copy-lobfile-path         从源数据库复制LOB数据到外部存储路径. 不能与-B 参数一起使用; 默认: 不拷贝\n
 
 
 $set 4 MSGCAT_UTIL_SET_CREATEDB
@@ -360,7 +360,7 @@ createdb: 创建一个数据库.\n\
       --comment=COMMENT               用COMMENT来注释一个数据库; 默认: 空\n\
   -F, --file-path=PATH                用PATH作为数据库的卷目录; 默认: 当前目录\n\
   -L, --log-path=PATH                 用PATH作为日志卷的目录; 默认: 与file-path相同\n\
-  -B, --lob-base-path=PATH            用PATH作为外部LOB数据基准目录; 默认: <file-path>/lob\n\
+  -B, --lobfile-base-path=PATH        用PATH作为外部LOB数据基准目录; 默认: <file-path>/lobfile\n\
       --server-name=HOST              用HOST作为服务器的主机名; 默认: 当前主机名\n\
   -r, --replace                       替换一个已存在的数据库; 默认: 不替换\n\
       --more-volume-file=FILE         使用 FILE 中用于创建附加卷的详述; 默认: 无\n\
