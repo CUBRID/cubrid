@@ -15197,6 +15197,7 @@ heap_attrvalue_copy_lob (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_AT
   int rv;
 
   elo_p = db_get_elo (dbvalue);
+  assert (elo_p != NULL);
 
   if (heap_get_class_name (thread_p, class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
     {
