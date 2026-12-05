@@ -4034,7 +4034,8 @@ locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush)
 static void
 locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
 {
-  ws_dirty (mop);
+  /* the object did not reach the server, so it keeps the trigger bit of its changes */
+  ws_dirty_keep_trigger_involved (mop);
 }
 
 /*

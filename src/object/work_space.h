@@ -496,6 +496,7 @@ extern void ws_free_temp_mop (MOP op);
 
 /* Dirty list maintenance */
 extern void ws_dirty (MOP op);
+extern void ws_dirty_keep_trigger_involved (MOP op);
 extern int ws_is_dirty (MOP mop);
 extern int ws_is_deleted (MOP mop);
 extern void ws_set_deleted (MOP mop);

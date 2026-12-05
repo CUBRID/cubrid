@@ -180,11 +180,6 @@ execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int var_cnt, const
       return NO_ERROR;
     }
 
-  if (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
-    {
-      cdc_Trigger_involved = false;
-    }
-
   if (sp_In_sql_depth > 0 && xasl_id != NULL)
     {
       ret = check_sp_xasl_writes (xasl_id);
@@ -243,12 +238,7 @@ prepare_and_execute_query (char *stream, int stream_size, QUERY_ID * query_id, i
 
   if (do_Trigger_involved && prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
     {
-      cdc_Trigger_involved = true;
       flag |= TRIGGER_IS_INVOLVED;
-    }
-  else
-    {
-      cdc_Trigger_involved = false;
     }
 
   XASL_STMT_INFO stmt_info;
