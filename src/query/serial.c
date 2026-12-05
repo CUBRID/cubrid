@@ -221,7 +221,8 @@ static int serial_update_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACH
 					    DB_VALUE * new_last_val, int num_alloc, bool * row_moved);
 static int serial_flush_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry);
 static void serial_flush_entry_best_effort (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * entry);
-static int serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * recdesc,
+static int serial_row_target (const HEAP_GET_CONTEXT * context, PAGE_PTR * pgptr, PGSLOTID * slotid);
+static int serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID slotid, RECDES * recdesc,
 					HEAP_CACHE_ATTRINFO * attr_info, const OID * serial_class_oidp,
 					const OID * serial_oidp, DB_VALUE * key_val, DB_VALUE * prior_val);
 static int serial_get_nth_value_internal (DB_VALUE * inc_val, DB_VALUE * cur_val, DB_VALUE * min_val,
@@ -1117,6 +1118,7 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
 {
   int ret = NO_ERROR;
   HEAP_SCANCACHE scan_cache;
+  HEAP_GET_CONTEXT context;
   SCAN_CODE scan;
   RECDES recdesc = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info, *attr_info_p = NULL;
@@ -1124,6 +1126,8 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
   DB_VALUE key_val;
   ATTR_ID attrid;
   OID serial_class_oid;
+  PAGE_PTR row_pgptr;
+  PGSLOTID row_slotid;
 
   db_make_null (&key_val);
 
@@ -1136,10 +1140,12 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
   oid_get_serial_oid (&serial_class_oid);
   heap_scancache_quick_start_modify_with_class_oid (thread_p, &scan_cache, &serial_class_oid);
 
-  /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847) */
-  scan =
-    heap_get_visible_version (thread_p, &entry->oid, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
-			      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847).
+   * The context keeps the forward page of a relocated row latched too, for the write to the row where it is
+   * stored (CBRD-28272). _db_serial is not MVCC, so the last version is the visible one. */
+  heap_init_get_context (thread_p, &context, &entry->oid, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  scan = heap_get_last_version (thread_p, &context);
   if (scan != S_SUCCESS)
     {
       if (er_errid () == ER_PB_BAD_PAGEID)
@@ -1213,8 +1219,14 @@ serial_store_cur_val_of_serial (THREAD_ENTRY * thread_p, SERIAL_CACHE_ENTRY * en
       goto exit_on_error;
     }
 
+  ret = serial_row_target (&context, &row_pgptr, &row_slotid);
+  if (ret != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   ret =
-    serial_update_serial_object (thread_p, scan_cache.page_watcher.pgptr, &recdesc, attr_info_p, oid_Serial_class_oid,
+    serial_update_serial_object (thread_p, row_pgptr, row_slotid, &recdesc, attr_info_p, oid_Serial_class_oid,
 				 &entry->oid, &key_val, prior_val);
   if (ret != NO_ERROR)
     {
@@ -1244,6 +1256,7 @@ exit:
 
   heap_attrinfo_end (thread_p, attr_info_p);
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   return NO_ERROR;
@@ -1257,6 +1270,7 @@ exit_on_error:
       heap_attrinfo_end (thread_p, attr_info_p);
     }
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
@@ -1368,6 +1382,9 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
   SCAN_CODE scan;
   RECDES recdesc = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info, *attr_info_p = NULL;
+  HEAP_GET_CONTEXT context;
+  PAGE_PTR row_pgptr;
+  PGSLOTID row_slotid;
   DB_VALUE *val = NULL;
   DB_VALUE cur_val;
   DB_VALUE inc_val;
@@ -1390,10 +1407,10 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
   oid_get_serial_oid (&serial_class_oid);
   heap_scancache_quick_start_modify_with_class_oid (thread_p, &scan_cache, &serial_class_oid);
 
-  /* record body is consumed through the attribute layer; record type is copied separately (CBRD-26847) */
-  scan =
-    heap_get_visible_version (thread_p, serial_oidp, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
-			      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  /* as in serial_store_cur_val_of_serial (): both pages of a relocated row stay latched up to the write */
+  heap_init_get_context (thread_p, &context, serial_oidp, &serial_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
+			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+  scan = heap_get_last_version (thread_p, &context);
   if (scan != S_SUCCESS)
     {
       if (er_errid () == ER_PB_BAD_PAGEID)
@@ -1565,8 +1582,14 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
       goto exit_on_error;
     }
 
+  ret = serial_row_target (&context, &row_pgptr, &row_slotid);
+  if (ret != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   ret =
-    serial_update_serial_object (thread_p, scan_cache.page_watcher.pgptr, &recdesc, attr_info_p, oid_Serial_class_oid,
+    serial_update_serial_object (thread_p, row_pgptr, row_slotid, &recdesc, attr_info_p, oid_Serial_class_oid,
 				 serial_oidp, &key_val, NULL);
   if (ret != NO_ERROR)
     {
@@ -1599,6 +1622,7 @@ xserial_get_next_value_internal (THREAD_ENTRY * thread_p, DB_VALUE * result_num,
 
   heap_attrinfo_end (thread_p, attr_info_p);
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   if (claimed_entry != NULL)
@@ -1642,15 +1666,50 @@ exit_on_error:
       heap_attrinfo_end (thread_p, attr_info_p);
     }
 
+  heap_clean_get_context (thread_p, &context);
   heap_scancache_end (thread_p, &scan_cache);
 
   return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 }
 
 /*
+ * serial_row_target () - the page and slot where a fetched _db_serial row is stored
+ *   return: NO_ERROR, or ER_QPROC_CANNOT_UPDATE_SERIAL for a row stored in overflow pages
+ *   context(in): context of a successful heap_get_last_version (), its pages still latched
+ *   pgptr(out) : home page of a home row, forward page of a relocated row
+ *   slotid(out):
+ *
+ * The in-place write must reach the slot that holds the row. For a relocated row the home slot holds only the
+ * relocation link, and the row read through it is a copy of the REC_NEWHOME record in the forward page.
+ */
+static int
+serial_row_target (const HEAP_GET_CONTEXT * context, PAGE_PTR * pgptr, PGSLOTID * slotid)
+{
+  switch (context->record_type)
+    {
+    case REC_HOME:
+      *pgptr = context->home_page_watcher.pgptr;
+      *slotid = context->oid_p->slotid;
+      break;
+    case REC_RELOCATION:
+      *pgptr = context->fwd_page_watcher.pgptr;
+      *slotid = context->forward_oid.slotid;
+      break;
+    default:
+      /* a REC_BIGONE row is not written in place */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
+      return ER_QPROC_CANNOT_UPDATE_SERIAL;
+    }
+
+  assert (*pgptr != NULL);
+  return NO_ERROR;
+}
+
+/*
  * serial_update_serial_object () -
  *   return: NO_ERROR or error status
- *   pgptr(in)         :
+ *   pgptr(in)         : page that stores the row (serial_row_target ())
+ *   slotid(in)        : slot that stores the row
  *   recdesc(in)       :
  *   attr_info(in)     :
  *   serial_class_oidp(in)   :
@@ -1659,16 +1718,16 @@ exit_on_error:
  *   prior_val(in)     : NULL, or the cur_val a write-back replaces
  */
 static int
-serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * recdesc, HEAP_CACHE_ATTRINFO * attr_info,
-			     const OID * serial_class_oidp, const OID * serial_oidp, DB_VALUE * key_val,
-			     DB_VALUE * prior_val)
+serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID slotid, RECDES * recdesc,
+			     HEAP_CACHE_ATTRINFO * attr_info, const OID * serial_class_oidp, const OID * serial_oidp,
+			     DB_VALUE * key_val, DB_VALUE * prior_val)
 {
   // *INDENT-OFF*
   cubmem::stack_block<IO_MAX_PAGE_SIZE> copyarea;
   // *INDENT-ON*
   record_descriptor new_recdesc;
   SCAN_CODE scan;
-  LOG_DATA_ADDR addr;
+  LOG_DATA_ADDR addr (NULL, pgptr, slotid);
   int ret;
   int sp_success;
   int tran_index;
@@ -1715,14 +1774,12 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
       goto exit_on_error;
     }
 
-  /* Log the changes */
+  /* Log the changes; the type is the stored one, REC_HOME or the REC_NEWHOME of a relocated row */
   new_recdesc.set_type (recdesc->type);
-  addr.offset = serial_oidp->slotid;
-  addr.pgptr = pgptr;
 
   /* Check the space before logging, as heap_update_home () does. Nothing undoes a redo-only record, so one that is
    * logged for a row the page cannot hold stops restart recovery, which fails to apply it as spage_update fails here. */
-  if (!spage_is_updatable (thread_p, addr.pgptr, serial_oidp->slotid, (int) new_recdesc.get_size ()))
+  if (!spage_is_updatable (thread_p, addr.pgptr, slotid, (int) new_recdesc.get_size ()))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
       goto exit_on_error;
@@ -1731,7 +1788,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
   log_append_redo_recdes (thread_p, RVHF_UPDATE, &addr, &new_recdesc.get_recdes ());
 
   /* Now really update */
-  sp_success = spage_update (thread_p, addr.pgptr, serial_oidp->slotid, &new_recdesc.get_recdes ());
+  sp_success = spage_update (thread_p, addr.pgptr, slotid, &new_recdesc.get_recdes ());
   if (sp_success != SP_SUCCESS)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_CANNOT_UPDATE_SERIAL, 0);
