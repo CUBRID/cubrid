@@ -184,6 +184,8 @@ extern int log_append_supplemental_lsa (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_
 					LOG_LSA * undo_lsa, LOG_LSA * redo_lsa);
 
 extern int log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes, TDE_ALGORITHM tde_algo);
+extern void log_append_supplemental_oos_copy (THREAD_ENTRY * thread_p, int length, const void *data,
+					      TDE_ALGORITHM tde_algo);
 
 extern int log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name, int cached_num,
 					   OID * classoid, const OID * serial_oid);
@@ -346,7 +348,7 @@ extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES *
 			   RECDES * redo_recdes, bool is_flashback);
 extern int cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type, OID classoid,
 				 RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
-				 bool is_flashback);
+				 bool is_flashback, const LOG_LSA * dml_lsa);
 
 //
 // log critical section
