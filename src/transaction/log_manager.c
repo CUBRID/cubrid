@@ -16753,6 +16753,19 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
   while (cdc_Gl.loginfo_queue->is_empty ())
     {
       sleep (1);
+
+#if defined (SERVER_MODE)
+      /* A CDC task has no transaction, so closing its connection cannot interrupt it. The connection is not freed
+       * until this task ends (except during server shutdown, when it may already be closed), so stop waiting as soon
+       * as the connection is no longer open. The reply is best effort: a closing connection still sends, so a client
+       * that is alive (e.g. on takeover or slam) may receive the error. */
+      if (thread_p->conn_entry != NULL && thread_p->conn_entry->status != CONN_OPEN)
+	{
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  return ER_INTERRUPTED;
+	}
+#endif /* SERVER_MODE */
+
       end = (int) time (NULL);
       if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
 	{
