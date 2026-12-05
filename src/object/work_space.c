@@ -52,7 +52,6 @@
 #include "object_template.h"
 #include "view_transform.h"
 #include "dbtype.h"
-#include "execute_statement.h"
 #include "sp_context_rules.hpp"
 
 #if defined (SERVER_MODE)
@@ -1697,10 +1696,10 @@ ws_dirty_internal (MOP op, bool keep_trigger_involved)
   if (!keep_trigger_involved && prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG))
     {
       /*
-       * One flush of the object carries all its changes since the last flush, with one trigger bit that CDC reads as
-       * "a trigger made this change". The bit stays set only while every change comes from a trigger. A CDC client
-       * skips trigger changes and lets the triggers of its target make them again, so a user change counted as a
-       * trigger change would be lost there.
+       * One flush of the object carries all its changes since its dirty flag was last cleared, with one trigger bit
+       * that CDC reports as a trigger change (dml_type 3 to 5). The bit stays set only while every change comes from
+       * a trigger, because a CDC client that replicates may skip trigger changes and leave them to the triggers of
+       * its target, and a user change counted as a trigger change would be lost there.
        */
       if (!was_dirty)
 	{

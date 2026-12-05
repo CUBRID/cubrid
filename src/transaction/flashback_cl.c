@@ -1154,6 +1154,13 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 
       da_get (classlist, class_index, classname);
 
+      if (dml_type < FLASHBACK_INSERT || dml_type > FLASHBACK_TRIGGER_DELETE)
+	{
+	  /* the server sends no other DML type, and the length of an unknown item is unknown */
+	  assert (false);
+	  return ER_FAILED;
+	}
+
       switch (dml_type)
 	{
 	case FLASHBACK_INSERT:
@@ -1169,9 +1176,6 @@ flashback_print_loginfo (char *loginfo, int num_item, dynamic_array * classlist,
 	case FLASHBACK_TRIGGER_DELETE:
 	  /* DELETE */
 	  error = flashback_print_delete (&ptr, trid, user, classname, is_detail, outfp);
-	  break;
-	default:
-	  assert (false);
 	  break;
 	}
 
