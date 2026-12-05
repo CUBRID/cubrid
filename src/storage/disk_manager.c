@@ -799,7 +799,22 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   /* Flush all pages that were formatted. This is not needed, but it is done for security reasons to identify the volume
    * in case of a system crash. Note that the identification may not be possible during media crashes */
   (void) pgbuf_flush_all (thread_p, volid);
-  (void) dwb_synchronize (thread_p, vdes, vol_fullname);
+  if (ext_info->voltype != DB_TEMPORARY_VOLTYPE)
+    {
+      /* a temporary volume is removed at the next restart, so it is never identified after a crash */
+      (void) dwb_synchronize (thread_p, vdes, vol_fullname);
+    }
+
+  if (ext_info->voltype == DB_PERMANENT_VOLTYPE && dwb_is_created () && pgbuf_is_temporary_purpose_volume (volid))
+    {
+      /* the page buffer flushed the final header page above without DWB, and dwb_synchronize does not synchronize a
+       * volume that has no page in DWB. synchronize the volume directly. */
+      if (fileio_synchronize (thread_p, vdes, vol_fullname, true) != vdes)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
+    }
 
   fault_inject_random_crash ();
 
@@ -1123,7 +1138,8 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   addr.pgptr = NULL;
 
-  return NO_ERROR;
+  /* the link must be on disk before the checkpoint passes its log record */
+  return disk_sync_if_temporary_purpose (thread_p, volid);
 
 error:
   assert (addr.pgptr != NULL);
@@ -1133,6 +1149,36 @@ error:
   pgbuf_unfix_and_init (thread_p, addr.pgptr);
 
   return (error_code != NO_ERROR) ? error_code : ER_FAILED;
+}
+
+/*
+ * disk_sync_if_temporary_purpose () - Synchronize the volume if it is a permanent volume with temporary purposes
+ *   return: NO_ERROR or ER_FAILED
+ *   volid(in): Volume identifier
+ *
+ * Note: Once restart recovery is finished, a permanent volume with temporary purposes is not synchronized by
+ *	 checkpoints, backups or fileio_synchronize_all, and the page buffer writes its pages without DWB. The caller
+ *	 that has just flushed a logged change of its header page (the link to the next volume) must synchronize it,
+ *	 because restart recovery replays the log only from the last checkpoint.
+ */
+int
+disk_sync_if_temporary_purpose (THREAD_ENTRY * thread_p, VOLID volid)
+{
+  int vdes;
+
+  if (volid < LOG_DBFIRST_VOLID || !pgbuf_is_temporary_purpose_volume (volid))
+    {
+      return NO_ERROR;
+    }
+
+  vdes = fileio_get_volume_descriptor (volid);
+  if (fileio_synchronize (thread_p, vdes, fileio_get_volume_label (volid, PEEK), true) != vdes)
+    {
+      ASSERT_ERROR ();
+      return ER_FAILED;
+    }
+
+  return NO_ERROR;
 }
 
 /*
