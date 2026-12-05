@@ -15753,6 +15753,8 @@ do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * a
   PT_NODE *relevant_attrs = NULL;
   int error = NO_ERROR;
   int attr_count = 0;
+  int has_instance = 0;
+  bool is_instance_checked = false;
 
   PT_NODE *attr = NULL;
   PT_NODE *save = NULL;
@@ -15779,7 +15781,17 @@ do_update_new_notnull_cols_without_default (PARSER_CONTEXT * parser, PT_NODE * a
 	  continue;
 	}
 
-      if (!db_class_has_instance (class_mop))
+      if (!is_instance_checked)
+	{
+	  has_instance = db_class_has_instance (class_mop);
+	  if (has_instance < 0)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto end;
+	    }
+	  is_instance_checked = true;
+	}
+      if (has_instance == 0)
 	{
 	  continue;
 	}
@@ -15859,9 +15871,17 @@ do_update_new_cols_with_default_expression (PARSER_CONTEXT * parser, PT_NODE * a
   PT_NODE *save = NULL;
   PT_NODE *copy = NULL;
   DB_DEFAULT_EXPR default_expr;
+  int has_instance = 0;
+  bool is_instance_checked = false;
 
   assert (alter->node_type == PT_ALTER);
   assert (alter->info.alter.code == PT_ADD_ATTR_MTHD);
+
+  if (!db_is_class (class_mop))
+    {
+      /* a view has no rows to fill */
+      return NO_ERROR;
+    }
 
   /* Look for attributes that have a DEFAULT expression. */
   for (attr = alter->info.alter.alter_clause.attr_mthd.attr_def_list; attr; attr = attr->next)
@@ -15880,7 +15900,17 @@ do_update_new_cols_with_default_expression (PARSER_CONTEXT * parser, PT_NODE * a
 	  continue;
 	}
 
-      if (!db_is_class (class_mop) || !db_class_has_instance (class_mop))
+      if (!is_instance_checked)
+	{
+	  has_instance = db_class_has_instance (class_mop);
+	  if (has_instance < 0)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto end;
+	    }
+	  is_instance_checked = true;
+	}
+      if (has_instance == 0)
 	{
 	  continue;
 	}
