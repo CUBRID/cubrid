@@ -41700,6 +41700,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
     {
       DB_VALUE_ARRAY params;
       bool cached_result;
+      bool registered;
 
       if (host_var_count > 0)
 	{
@@ -41722,11 +41723,18 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
       params.size = host_var_count;
       params.vals = dbval_p;
 
-      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result);
+      list_cache_entry_p = qfile_lookup_list_cache_entry (thread_p, ent, &params, &cached_result, &registered);
       if (cached_result && list_cache_entry_p)
 	{
 	  list_id = &list_cache_entry_p->list_id;
 	  xasl->sub_cache_ref_count = list_cache_entry_p->ref_count;
+	  /* the lookup registered this transaction on the entry: the query entry ends that use */
+	  if (registered
+	      && qmgr_add_sub_list_cache_entry (thread_p, xasl_state->query_id, list_cache_entry_p) != NO_ERROR)
+	    {
+	      (void) qfile_end_use_of_list_cache_entry (thread_p, list_cache_entry_p, false);
+	      list_id = NULL;
+	    }
 	}
 
       if (host_var_count > 0)
