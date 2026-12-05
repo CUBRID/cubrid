@@ -11639,8 +11639,9 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 		 * INSERT record for reserve OID (REC_ASSIGN_ADDRESS) then UPDATE to some record.
 		 * And this is a sequence for INSERT a record with OID reservation.
 		 * undo record with REC_ASSIGN_ADDRESS type has no undo image to extract, so this will be treated as INSERT
-		 * A client that assigns permanent OIDs to its dirty objects before flushing them at commit
-		 * inserts them this way, whether or not a trigger is involved, and so does a trigger action.
+		 * A client inserts a new object this way when it assigns the object a permanent OID
+		 * before flushing it (at commit, for instance), whether or not a trigger is involved.
+		 * A trigger action whose insert runs on the client does the same.
 		 * Only rec_type tells whether a trigger made the change. */
 
 		error =
