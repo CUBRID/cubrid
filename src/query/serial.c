@@ -2672,6 +2672,7 @@ struct serial_ddl_undo
   char new_inc_sign;
   char old_cyclic;
   char new_cyclic;
+  char rec_type;		/* the replaced row's record type: REC_HOME, or REC_NEWHOME for a relocated row */
   int repid;
   int n_variable;
   int fixed_length;
@@ -2688,7 +2689,7 @@ struct serial_ddl_undo
   char bound[SERIAL_DDL_UNDO_VALUE_SIZE];
 };
 
-#define SERIAL_DDL_UNDO_VERSION 1
+#define SERIAL_DDL_UNDO_VERSION 2	/* 1 had no rec_type: REC_HOME */
 
 typedef enum
 {
@@ -2727,7 +2728,7 @@ serial_ddl_undo_put_value (TP_DOMAIN * domain, DB_VALUE * value, char *field, in
  * serial_row_write_undo () - build the undo of a client write that replaces a _db_serial row
  *   return: NO_ERROR, or ER_status
  *   write(in)     : after serial_row_write_keep_value (), which read both rows
- *   old_recdes(in): the row on the page
+ *   old_recdes(in): the row in the slot the write replaces: REC_HOME, or the REC_NEWHOME of a relocated row
  *   undo(out)     : payload of RVHF_SERIAL_DDL_UPDATE_UNDO, filled only when write->undo is set: a row without the
  *                   layout serial_rv_undo_ddl_update () expects logs its before-image as any row does
  *
@@ -2781,6 +2782,8 @@ serial_row_write_undo (THREAD_ENTRY * thread_p, SERIAL_ROW_WRITE * write, RECDES
   header.new_inc_sign = numeric_db_value_is_positive (new_inc) > 0 ? 1 : -1;
   header.old_cyclic = db_get_int (old_cyclic) != 0;
   header.new_cyclic = db_get_int (new_cyclic) != 0;
+  assert (old_recdes->type == REC_HOME || old_recdes->type == REC_NEWHOME);
+  header.rec_type = (char) old_recdes->type;
   if (!serial_ddl_undo_put_value (cur->read_attrepr->domain, new_cur, header.written, &header.written_length)
       || !serial_ddl_undo_put_value (cur->read_attrepr->domain, header.old_inc_sign > 0 ? new_max : new_min,
 				     header.bound, &header.bound_length))
@@ -3007,8 +3010,12 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   // *INDENT-ON*
 
   memcpy (&undo, rcv->data, sizeof (undo));
-  assert (undo.version == SERIAL_DDL_UNDO_VERSION && rcv->length > (int) sizeof (undo));
-  old_recdes.type = REC_HOME;
+  assert ((undo.version == 1 || undo.version == SERIAL_DDL_UNDO_VERSION) && rcv->length > (int) sizeof (undo));
+  if (undo.version >= 2)
+    {
+      type = undo.rec_type;
+    }
+  old_recdes.type = type;
   old_recdes.data = (char *) rcv->data + sizeof (undo);
   old_recdes.length = old_recdes.area_size = rcv->length - (int) sizeof (undo);
   undone = &old_recdes;
