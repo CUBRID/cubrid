@@ -12193,6 +12193,16 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 						   && ((curr_spec->indexptr->use_desc_index != 0)
 						       != xasl->proc.buildvalue.agg_list->flag.part_key_descending));
 
+	    /* a pass of a min/max only scan over a covering index reads one key, the MIN or MAX, only when nothing above
+	     * the index can reject that key: a term with a subquery (if_pred), the other joins' terms, inst_num () or
+	     * a fetch would otherwise leave the pass with no row although the next key qualifies (CBRD-28565): the
+	     * same test as the key limit of a semi or anti join (mark_access_as_semi_anti_join ()) */
+	    s_id->s.isid.min_max_one_key = (ACCESS_SPEC_IS_FLAGED (curr_spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN)
+					    && SCAN_IS_INDEX_COVERED (&s_id->s.isid) && xasl->if_pred == NULL
+					    && xasl->after_join_pred == NULL && xasl->instnum_pred == NULL
+					    && xasl->scan_ptr == NULL && xasl->bptr_list == NULL
+					    && xasl->dptr_list == NULL && xasl->fptr_list == NULL);
+
 #if SERVER_MODE && !WINDOWS
 	    error_code = scan_open_parallel_index_scan (thread_p, s_id, vd, curr_spec,
 							&ACCESS_SPEC_CLS_OID (curr_spec), &ACCESS_SPEC_HFID (curr_spec),
@@ -12322,8 +12332,7 @@ qexec_open_scan (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * curr_spec, VAL_LIST
 			       list_id, curr_spec->s.list_node.list_regu_list_pred,
 			       curr_spec->where_pred, curr_spec->s.list_node.list_regu_list_rest,
 			       curr_spec->s.list_node.list_regu_list_build,
-			       curr_spec->s.list_node.list_regu_list_probe,
-			       curr_spec->s.list_node.hash_list_scan_yn, false);
+			       curr_spec->s.list_node.list_regu_list_probe, curr_spec->s.list_node.hash_list_scan_yn);
 	if (error_code != NO_ERROR)
 	  {
 	    ASSERT_ERROR ();
@@ -17401,16 +17410,20 @@ qexec_batch_eligible (const XASL_NODE * xasl)
  *
  * A partitioned class is asked block by block too, each partition's scan getting its own filter plan
  * (qexec_batch_eligible ()).  A block the compiler marked XASL_NO_FIXED_SCAN -- an operator in it reads the catalog
- * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial --
- * keeps its filter on the row path: the iterator holds its page while a chunk's terms and constant steps run, which
- * develop does not allow such a block.
+ * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial
+ * -- must not hold its page while a chunk's terms and constant steps run, so its filter runs a chunk at a time only
+ * when the scan reads a copy of its pages (HEAP_SCAN_IS_LOCAL_CACHE_READ: the chunk is collected from the copy and the
+ * page let go, heap_page_collect_visible ()); a term that draws a serial is declined by the plan itself (a side
+ * effect).
  */
 bool
 qexec_batch_filter_eligible (const XASL_NODE * xasl)
 {
   const ACCESS_SPEC_TYPE *spec = xasl->spec_list;
 
-  return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec && !XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
+  return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec
+	  && (!XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
+	      || (spec->s_id.type == S_HEAP_SCAN && HEAP_SCAN_IS_LOCAL_CACHE_READ (&spec->s_id.s.hsid.scan_cache)))
 	  && spec->type == TARGET_CLASS
 	  && spec->access == ACCESS_METHOD_SEQUENTIAL && spec->s_id.type == S_HEAP_SCAN
 	  && !spec->s_id.mvcc_select_lock_needed
@@ -18527,6 +18540,9 @@ qexec_batch_scan_chain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	  if (hsidp->batch->n_rows > 0)
 	    {
 	      rc = expr_chunk_push (thread_p, chain, hsidp->batch_plan, hsidp->batch);
+	      /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+	      assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+		      || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, &hsidp->batch_vpid));
 	      if (rc == NO_ERROR)
 		{
 		  s_id->scan_stats.read_rows += hsidp->batch->n_rows;
@@ -31533,6 +31549,9 @@ qexec_recalc_tuples_parent_pos_in_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID *
     {
       goto exit_on_error;
     }
+  /* the parent position is overwritten in the scans' pages */
+  s_id.is_read_only = false;
+  prev_s_id.is_read_only = false;
 
   prev_level = 1;
   started = false;
@@ -33355,7 +33374,7 @@ qexec_block_waits_per_row (const XASL_NODE * xasl)
 }
 
 /* true when regu evaluates from its operands alone: no subquery, stored procedure, serial, sleep or lock
- * (index_cardinality () locks its class) */
+ * (index_cardinality () locks its class, class_*_by_oid () lock its catalog directory) */
 static bool
 qexec_gby_skip_regu_is_local (REGU_VARIABLE * regu)
 {

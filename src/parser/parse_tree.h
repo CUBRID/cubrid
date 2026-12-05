@@ -1360,6 +1360,7 @@ typedef UINT64 PT_HINT_ENUM;
 #define  PT_HINT_ROW_SNAPSHOT			(1ULL << 48)	/* read the rows a constant filter selects while planning,
 								 * even with row_snapshot_max_rows=0 (CBRD-27478) */
 #define  PT_HINT_NO_ROW_SNAPSHOT		(1ULL << 49)	/* do not read them (CBRD-27478) */
+#define  PT_HINT_NO_PUSH_GROUP_BY		(1ULL << 50)	/* do not group tables before the join (CBRD-28183) */
 
 /* Codes for error messages */
 typedef enum
@@ -1412,6 +1413,7 @@ typedef enum
   PT_CHANGE_AUTO_INCREMENT,
   PT_CHANGE_OWNER,
   PT_CHANGE_COLLATION,
+  PT_CHANGE_REPLICATION,
 #if defined (ENABLE_RENAME_CONSTRAINT)
   PT_RENAME_CONSTRAINT,
   PT_RENAME_INDEX,
@@ -1475,7 +1477,8 @@ typedef enum
   PT_TABLE_OPTION_COLLATION,
   PT_TABLE_OPTION_COMMENT,
   PT_TABLE_OPTION_ENCRYPT,
-  PT_TABLE_OPTION_DONT_REUSE_OID
+  PT_TABLE_OPTION_DONT_REUSE_OID,
+  PT_TABLE_OPTION_REPLICATION
 } PT_TABLE_OPTION_TYPE;
 
 typedef enum
@@ -1647,6 +1650,8 @@ typedef enum
   PT_CONV_TZ,
   PT_COLLECTION_TO_STRING,
   PT_SENSITIVITY_LABEL_GRADE_LEVEL,
+  PT_CLASS_LAST_ANALYZED_BY_OID,
+  PT_CLASS_STATS_STRATEGY_BY_OID,
 
   /* This is the last entry. Please add a new one before it. */
   PT_LAST_OPCODE
@@ -1742,6 +1747,7 @@ typedef enum
  */
 
 typedef struct parser_string_block PARSER_STRING_BLOCK;	/* defined in parse_tree.c */
+typedef struct parser_node_pool PARSER_NODE_POOL;	/* defined in parse_tree.c */
 
 typedef struct parser_varchar PARSER_VARCHAR;
 
@@ -2029,6 +2035,10 @@ struct pt_alter_info
     {
       PT_NODE *tbl_comment;	/* PT_VALUE, comment for table/view */
     } comment;
+    struct
+    {
+      PT_NODE *tbl_replication;	/* Stores the replication option (ON/OFF) parsed from the table definition */
+    } replication;
   } alter_clause;
   PT_NODE *constraint_list;	/* constraints from ADD and CHANGE clauses */
   PT_NODE *create_index;	/* PT_CREATE_INDEX from ALTER ADD INDEX */
@@ -4230,6 +4240,8 @@ struct parser_context
 				 * printing on their false where values (PT_VALUE_INFO.false_query) as long as the trees
 				 * that hold the values, so freed only with the parser (parser_free_parser ()) */
   PARSER_STRING_BLOCK *string_blocks;	/* this parser's string block list (private to parse_tree.c) */
+  PARSER_NODE_POOL *node_pool;	/* this parser's node blocks and freed nodes (private to parse_tree.c); a struct copy
+				 * of the context (do_prepare_subquery) shares it */
 
   char *error_buffer;		/* for parse error messages */
 
@@ -4404,12 +4416,16 @@ struct parser_context
 					 * its nodes need */
     unsigned has_session_variable:1;	/* CBRD-27583: the grammar made a session variable node in this parser, the
 					 * only place one is made: pt_has_session_variable walks a tree only then */
+    unsigned has_interpreter_parameter:1;	/* the grammar made an interpreter parameter (:name) node in this parser,
+						 * or name resolution bound a name to a label's value (:name, or a bare
+						 * name): a compilation takes in the value as a constant */
     unsigned has_str_to_date_or_elt:1;	/* CBRD-27583: the grammar made a STR_TO_DATE or ELT node in this parser, the
 					 * only place one is made: only then can type checking mark a STR_TO_DATE
 					 * format or ELT index position, and pt_set_host_var_format_classes computes
 					 * the values' format classes and ELT indexes */
     unsigned needs_bound_hostvar:1;	/* set to 1 when the compile failed because a host variable has no value yet
 					 * (UPDATE OBJECT ?, m () ON ?, TABLE (?)); see db_statement_needs_bound_values () */
+    unsigned expanded_vclass:1;	/* the current compilation expanded a view (mq_translate) */
     unsigned view_has_sp_call:1;	/* the current mq_translate () expanded a view that calls a stored procedure,
 					 * and mq_translate () sets has_sp_call and cannot_prepare on the statement at
 					 * its end; while a view cache is built, has_sp_call on the view's root */

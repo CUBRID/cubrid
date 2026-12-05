@@ -334,6 +334,7 @@ namespace parallel_scan
 	  {
 	    return ER_FAILED;
 	  }
+	s_id.is_read_only = false;	/* the column is overwritten in the scan's page */
 	QFILE_TUPLE_RECORD tuple_rec = QFILE_TUPLE_RECORD_INITIALIZER;
 	SCAN_CODE sc;
 	while ((sc = qfile_scan_list_next (thread_p, &s_id, &tuple_rec, PEEK)) == S_SUCCESS)
