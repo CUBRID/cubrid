@@ -148,15 +148,16 @@ namespace cubload
 	    return;
 	  }
 
-	logtb_assign_tran_index (&thread_ref, NULL_TRANID, TRAN_ACTIVE, NULL, NULL, TRAN_LOCK_INFINITE_WAIT,
+	// Assign the worker transaction with the clientids of the session, so that the transaction table never shows
+	// it without them.
+	LOG_TDES *session_tdes = log_Gl.trantable.all_tdes[m_conn_entry.get_tran_index ()];
+	BOOT_CLIENT_CREDENTIAL worker_credential;
+	worker_credential.set_ids (session_tdes->client);
+
+	logtb_assign_tran_index (&thread_ref, NULL_TRANID, TRAN_ACTIVE, &worker_credential, NULL, TRAN_LOCK_INFINITE_WAIT,
 				 TRAN_DEFAULT_ISOLATION_LEVEL ());
 	int tran_index = thread_ref.tran_index;
 	m_session.register_tran_start (tran_index);
-
-	// Get the clientids from the session and set it on the current worker.
-	LOG_TDES *session_tdes = log_Gl.trantable.all_tdes[m_conn_entry.get_tran_index ()];
-	LOG_TDES *worker_tdes = log_Gl.trantable.all_tdes[tran_index];
-	worker_tdes->client.set_ids (session_tdes->client);
 
 	bool parser_result = invoke_parser (driver, m_batch);
 
@@ -203,10 +204,7 @@ namespace cubload
 	    m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
 	  }
 
-	// Clear the clientids.
-	worker_tdes->client.reset ();
-
-	// notify session that batch is done
+	// notify session that batch is done; the clientids stay until the transaction index is freed
 	notify_done_and_tran_end (tran_index);
       }
 
