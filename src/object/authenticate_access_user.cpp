@@ -432,14 +432,10 @@ au_make_user (const char *name)
 	}
       else
 	{
-	  int name_size;
-
 	  user = obj_create (uclass);
-	  name_size = intl_identifier_upper_string_size (name);
-	  lname = (char *) malloc (name_size + 1);
+	  lname = au_make_upper_case_name (name);
 	  if (lname)
 	    {
-	      intl_identifier_upper (name, lname);
 	      db_make_string (&value, lname);
 	      error = obj_set (user, "name", &value);
 	      free_and_init (lname);
