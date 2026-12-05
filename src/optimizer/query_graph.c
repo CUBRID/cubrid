@@ -6345,6 +6345,12 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   cum_statsp->pkeys = NULL;
   attr_infop->ndv = 0;
 
+  /* unknown until a class's statistics record the column: a class without attribute statistics, or without this
+   * attribute in them, leaves the loop below before its own reset, and the zero that parser_init_node () leaves would
+   * read as "no NULL" (CBRD-28310) */
+  QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+  QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
+
   /* set the statistics from the class information(QO_CLASS_INFO_ENTRY) */
   for (i = 0; i < n; class_info_entryp++, i++)
     {
@@ -6397,7 +6403,10 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
        * NOT the attr_stats order searched above (attr_stats loses id order on schema updates such
        * as column drops), so match the slot by attribute id instead of reusing that index. */
       QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
-      QO_SEG_PT_NODE (seg)->info.name.null_frequency = 0.0;
+      /* -1 until the column's slot is found: unknown, so the planner falls back to its default selectivity. 0 would
+       * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
+       * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
+      QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
       if (hist_stats != NULL && hist_stats->attr_ids != NULL)
 	{
 	  int h;
