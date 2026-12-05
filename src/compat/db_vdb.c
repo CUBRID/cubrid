@@ -1724,6 +1724,7 @@ db_compile_statement_local (DB_SESSION * session)
   DB_QUERY_TYPE *qtype, *q;
   CUBRID_STMT_TYPE cmd_type;
   int err;
+  bool is_ddl;
   static long seed = 0;
 
   /* obvious error checking - invalid parameter */
@@ -1906,8 +1907,21 @@ db_compile_statement_local (DB_SESSION * session)
    * shares one plan), before type checking types the binds */
   parser->host_var_classified = n_markers > 0 ? statement : NULL;
 
+  /* pt_compile () also runs again on DDL nodes while the DDL executes, so only the top-level compile reports */
+  is_ddl = pt_is_ddl_statement (statement) != 0;
+  if (is_ddl)
+    {
+      tdes_set_query_start_info (statement->sql_user_text);
+    }
+
   /* do semantic check for the statement */
   statement_result = pt_compile (parser, statement);
+
+  if (is_ddl)
+    {
+      tdes_reset_query_start_info ();
+    }
+
   /* every planned statement resolves its names */
   assert (parser->host_var_classified == NULL || pt_has_error (parser) || !db_is_plan_statement (statement)
 	  || parser->host_var_count <= 0 || parser->host_var_derived_from != NULL

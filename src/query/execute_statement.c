@@ -3682,6 +3682,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int error = NO_ERROR;
   bool need_stmt_replication = false;
+  bool ddl_start_info_set = false;
   int suppress_repl_error = NO_ERROR;
   LC_FETCH_VERSION_TYPE read_fetch_instance_version;
 
@@ -3728,6 +3729,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      error = NO_ERROR;
 	      goto end;
 	    }
+
+	  tdes_set_query_start_info (statement->sql_user_text);
+	  ddl_start_info_set = true;
 	}
 
       /* for the subset of nodes which represent top level statements, process them. For any other node, return an
@@ -4170,6 +4174,11 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 end:
+  if (ddl_start_info_set)
+    {
+      tdes_reset_query_start_info ();
+    }
+
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
   pt_end_rand_execution (parser, outer_rand_execution);
@@ -4553,6 +4562,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
   bool need_stmt_based_repl = false;
+  bool ddl_start_info_set = false;
   int suppress_repl_error;
   LC_FETCH_VERSION_TYPE read_fetch_instance_version;
 
@@ -4595,6 +4605,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  err = NO_ERROR;
 	  goto end;
 	}
+
+      tdes_set_query_start_info (statement->sql_user_text);
+      ddl_start_info_set = true;
     }
 
   /* for the subset of nodes which represent top level statements, process them; for any other node, return an error */
@@ -4944,8 +4957,6 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
     }
 
-  tdes_reset_query_start_info (statement);
-
   /* enable data replication log */
   if (need_stmt_based_repl)
     {
@@ -4978,6 +4989,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 end:
+  if (ddl_start_info_set)
+    {
+      tdes_reset_query_start_info ();
+    }
 
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);

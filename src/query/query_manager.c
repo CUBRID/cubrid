@@ -3813,7 +3813,8 @@ qmgr_reset_query_exec_info (int tran_index)
   assert (tdes_p != NULL);
   if (tdes_p != NULL)
     {
-      tdes_p->query_start_time = 0;
+      /* a query run by a DDL hands tranlist back to the DDL */
+      tdes_p->query_start_time = tdes_p->ddl_start_time;
       XASL_ID_SET_NULL (&tdes_p->xasl_id);
       /* Hand the deadline to the commit path, which runs after this reset and lets it wait for the
        * 2PC decisions longer than its built-in bound when more than that is left. */
