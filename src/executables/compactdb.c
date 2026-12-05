@@ -224,6 +224,9 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
+  /* pass 3 also uses the thread entry, so get it before the jumps that skip pass 1 or pass 2 */
+  thread_p = thread_get_thread_entry_info ();
+
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1)
     {
       goto phase2;
@@ -237,8 +240,6 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
     {
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_PASS1));
     }
-
-  thread_p = thread_get_thread_entry_info ();
 
   /*
    * Dump the object definitions
