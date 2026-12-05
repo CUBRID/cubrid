@@ -15376,6 +15376,8 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
   assert (tdes != NULL);
 
   PGBUF_INIT_WATCHER (&old_page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
+  /* exit: checks scan_cache.page_watcher even when no partition scan has been started yet */
+  PGBUF_INIT_WATCHER (&scan_cache.page_watcher, PGBUF_ORDERED_RANK_UNDEFINED, PGBUF_ORDERED_NULL_HFID);
 
   error = heap_get_class_hfid (thread_p, class_oid, &class_hfid, NULL);
   if (error != NO_ERROR)
