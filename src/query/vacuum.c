@@ -5954,6 +5954,9 @@ vacuum_data_newest_mvccid (THREAD_ENTRY * thread_p)
  * was logged before the drop (the drop waits for the other transactions on the file), so its MVCCID precedes. The
  * MVCCID of the next ID at recovery time is not used: the records of a new file that got the same VFID would be
  * taken as dropped.
+ * The postpone record of a committed drop can precede the first block that vacuum still needs, and the archive with it
+ * can be removed already (vacuum_min_log_pageid_to_keep). Such a drop is skipped without reading the postpone record:
+ * every record of the file precedes it, so they are all in blocks vacuumed already.
  */
 static int
 vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID first_blockid)
@@ -5969,6 +5972,7 @@ vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID
   VACUUM_DROPPED_FILE dropped_file;
   MVCCID newest_mvccid;
   MVCCID mvccid;
+  LOG_PAGEID keep_from_pageid;
   int error_code = NO_ERROR;
   struct created_file
   {
@@ -5981,6 +5985,15 @@ vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID
   // *INDENT-ON*
 
   newest_mvccid = vacuum_data_newest_mvccid (thread_p);
+  /* the log before this page is not kept for vacuum (vacuum_update_keep_from_log_pageid) */
+  if (vacuum_is_empty ())
+    {
+      keep_from_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid);
+    }
+  else
+    {
+      keep_from_pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_first_blockid ());
+    }
 
   /* Find the first log record of the first block. */
   log_lsa.pageid = VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (first_blockid);
@@ -6076,6 +6089,11 @@ vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID
 		LOG_RECORD_HEADER posp_header;
 
 		copy_lsa = sysop_end.run_postpone.postpone_lsa;
+		if (copy_lsa.pageid < keep_from_pageid)
+		  {
+		    /* the records of the file, if dropped, are all vacuumed and the postpone log may be removed */
+		    break;
+		  }
 		error_code = logpb_fetch_page (thread_p, &copy_lsa, LOG_CS_SAFE_READER, aux_page_p);
 		if (error_code != NO_ERROR)
 		  {
