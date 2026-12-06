@@ -950,7 +950,13 @@ struct rvfun RV_fun[] = {
    NULL,
    heap_rv_bsmap_link,
    NULL,
-   log_rv_dump_hexa}
+   log_rv_dump_hexa},
+  {RVREPL_INTERNAL_LOB_INSERT,
+   "RVREPL_INTERNAL_LOB_INSERT",
+   NULL,
+   NULL,
+   NULL,
+   repl_data_insert_log_dump}
 };
 
 /*

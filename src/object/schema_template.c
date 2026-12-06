@@ -1068,6 +1068,12 @@ smt_add_attribute_any (SM_TEMPLATE * template_, const char *name, const char *do
       goto error_exit;
     }
 
+  if (name_space == ID_SHARED_ATTRIBUTE && TP_IS_LOB_FAMILY_TYPE (TP_DOMAIN_TYPE (domain)))
+    {
+      ERROR1 (error_code, ER_SM_DEFAULT_NOT_ALLOWED, domain->type->name);
+      goto error_exit;
+    }
+
   if (TP_DOMAIN_TYPE (domain) == DB_TYPE_OBJECT)
     {
       error_code = check_domain_class_type (template_, domain->class_mop);
@@ -1333,8 +1339,7 @@ smt_set_attribute_default (SM_TEMPLATE * template_, const char *name, int class_
   error = smt_find_attribute (template_, name, class_attribute, &att);
   if (error == NO_ERROR)
     {
-      if ((att->type->id == DB_TYPE_BLOB || att->type->id == DB_TYPE_CLOB) && proposed_value
-	  && !DB_IS_NULL (proposed_value))
+      if (TP_IS_LOB_FAMILY_TYPE (att->type->id) && proposed_value && !DB_IS_NULL (proposed_value))
 	{
 	  ERROR1 (error, ER_SM_DEFAULT_NOT_ALLOWED, att->type->name);
 	  return error;
@@ -2437,7 +2442,7 @@ smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type,
 	{
 	  ERROR0 (error, ER_SM_INVALID_CONSTRAINT);
 	}
-      else if (atts[0]->type->id == DB_TYPE_BLOB || atts[0]->type->id == DB_TYPE_CLOB)
+      else if (TP_IS_LOB_FAMILY_TYPE (atts[0]->type->id))
 	{
 	  ERROR1 (error, ER_SM_NOT_NULL_NOT_ALLOWED, atts[0]->type->name);
 	}

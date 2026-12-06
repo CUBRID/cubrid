@@ -207,6 +207,8 @@ extern const PR_TYPE tp_Date;
 extern const PR_TYPE tp_Datetime;
 extern const PR_TYPE tp_Monetary;
 extern const PR_TYPE tp_Elo;
+extern const PR_TYPE tp_Bfile;
+extern const PR_TYPE tp_Cfile;
 extern const PR_TYPE tp_Blob;
 extern const PR_TYPE tp_Clob;
 extern const PR_TYPE tp_Variable;
@@ -249,6 +251,8 @@ extern const PR_TYPE *tp_Type_utime;
 extern const PR_TYPE *tp_Type_date;
 extern const PR_TYPE *tp_Type_monetary;
 extern const PR_TYPE *tp_Type_elo;
+extern const PR_TYPE *tp_Type_bfile;
+extern const PR_TYPE *tp_Type_cfile;
 extern const PR_TYPE *tp_Type_blob;
 extern const PR_TYPE *tp_Type_clob;
 extern const PR_TYPE *tp_Type_variable;
@@ -361,6 +365,8 @@ extern int pr_data_compress_string (const char *string, int str_length, char *co
 
 extern int pr_clear_compressed_string (DB_VALUE * value);
 extern int pr_do_db_value_string_compression (DB_VALUE * value);
+
+extern bool pr_lob_mem_is_upload (const void *memptr);
 
 #define PRIM_TEMPORARY_DISK_SIZE 256
 #define PRIM_COMPRESSION_LENGTH_OFFSET 4

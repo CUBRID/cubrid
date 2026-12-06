@@ -214,7 +214,11 @@ typedef enum
   RVHF_BESTSPACE_MAP_INIT = 146,
   RVHF_BESTSPACE_MAP_LINK = 147,
 
-  RV_LAST_LOGID = RVHF_BESTSPACE_MAP_LINK,
+  /* Replication-only record. The target WAL record is still RVOOS_INSERT; this tag preserves
+   * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
+  RVREPL_INTERNAL_LOB_INSERT = 148,
+
+  RV_LAST_LOGID = RVREPL_INTERNAL_LOB_INSERT,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;

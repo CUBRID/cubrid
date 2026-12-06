@@ -50,6 +50,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "dbtype.h"
+#include "internal_lob_marker.h"
 #include "elo.h"
 #include "es_common.h"
 #include "db_elo.h"
@@ -59,6 +60,22 @@
 #if !defined (NDEBUG) && (defined (SERVER_MODE) || defined (SA_MODE))
 #include "domain_rules.h"
 #endif
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "boot.h"
+#include "internal_lob_file.hpp"
+#include "session.h"
+#include "thread_manager.hpp"
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+#if defined (SERVER_MODE)
+#include "connection_defs.h"
+#endif /* defined (SERVER_MODE) */
+#if defined (SA_MODE)
+#include "dbi.h"
+#endif /* defined (SA_MODE) */
+#if defined (CS_MODE)
+#include "network_interface_cl.h"
+#include "stream_session.hpp"
+#endif /* defined (CS_MODE) */
 
 #include <algorithm>
 #include <string>
@@ -173,7 +190,7 @@
 #define UINT64_MAX_HEX_DIGITS 16
 #define UINT64_MAX_BIN_DIGITS 64
 
-#define LOB_CHUNK_SIZE	(128 * 1024)
+#define LOBFILE_CHUNK_SIZE	(128 * 1024)
 #define DB_GET_UCHAR(dbval) (REINTERPRET_CAST (const unsigned char *, db_get_string ((dbval))))
 
 /*
@@ -338,9 +355,18 @@ static int date_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str
 			 DB_VALUE * result_str, const TP_DOMAIN * domain);
 static int number_to_char (const DB_VALUE * src_value, const DB_VALUE * format_str, const DB_VALUE * number_lang,
 			   DB_VALUE * result_str, const TP_DOMAIN * domain);
-static int lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type, int max_length);
-static int lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_value, DB_TYPE lob_type);
-static int lob_length (const DB_VALUE * src_value, DB_VALUE * result_value);
+static int lobfile_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lobfile_type,
+				int max_length);
+static int lobfile_to_lob (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type);
+static int lobfile_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lobfile_value,
+			      DB_TYPE lobfile_type);
+static int lobfile_get_path_and_size (const DB_VALUE * src_value, char *path_buf, size_t path_buf_size,
+				      INT64 * file_size);
+static bool lobfile_fits_materialized_lob (DB_TYPE lob_type, INT64 file_size);
+static int lobfile_path_to_file_source (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * result_value);
+static int lobfile_make_file_source_value (const char *path, INT64 file_size, DB_TYPE lob_type,
+					   DB_VALUE * result_value);
+static int lobfile_length (const DB_VALUE * src_value, DB_VALUE * result_value);
 
 static int make_number_to_char (const INTL_LANG lang, char *num_string, char *format_str, int *length,
 				DB_CURRENCY currency, char **result_str, INTL_CODESET codeset);
@@ -8528,7 +8554,8 @@ db_get_string_length (const DB_VALUE * value)
     {
       return value->data.ch.medium.length;
     }
-  if (value->domain.general_info.type != DB_TYPE_BIT && value->domain.general_info.type != DB_TYPE_VARBIT)
+  if (value->domain.general_info.type != DB_TYPE_BIT && value->domain.general_info.type != DB_TYPE_VARBIT
+      && value->domain.general_info.type != DB_TYPE_BLOB)
     {
       intl_char_count ((unsigned char *) str, size, codeset, &length);
     }
@@ -8582,6 +8609,14 @@ qstr_make_typed_string (const DB_TYPE db_type, DB_VALUE * value, const int preci
       error = db_make_varbit (value, precision, src, s_unit);
       break;
 
+    case DB_TYPE_CLOB:
+      error = db_make_clob (value, precision, src, s_unit);
+      break;
+
+    case DB_TYPE_BLOB:
+      error = db_make_blob (value, precision, src, s_unit);
+      break;
+
     default:
       assert (false);
       db_make_null (value);
@@ -8626,11 +8661,13 @@ qstr_get_category (const DB_VALUE * s)
 
     case DB_TYPE_VARCHAR:
     case DB_TYPE_CHAR:
+    case DB_TYPE_CLOB:
       code_set = QSTR_CHAR;
       break;
 
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
+    case DB_TYPE_BLOB:
       code_set = QSTR_BIT;
       break;
 
@@ -18137,17 +18174,17 @@ exit:
 }
 
 /*
- * lob_to_bit_char ()
+ * lobfile_to_bit_char ()
  */
 static int
-lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type, int max_length)
+lobfile_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lobfile_type, int max_length)
 {
   int error_status = NO_ERROR;
   DB_ELO *elo;
   char *cs = NULL;		/* current source string pointer */
   INT64 size = 0LL;
 
-  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+  assert (lobfile_type == DB_TYPE_BFILE || lobfile_type == DB_TYPE_CFILE);
 
   elo = db_get_elo (src_value);
   if (elo)
@@ -18157,7 +18194,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	{
 	  if (er_errid () == ER_ES_GENERAL)
 	    {
-	      /* by the spec, some lob handling functions treats the read error as a NULL value */
+	      /* by the spec, some lobfile handling functions treats the read error as a NULL value */
 	      db_make_null (result_value);
 	      /* clear the error set before */
 	      er_clear ();
@@ -18170,7 +18207,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	{
 	  max_length = DB_MAX_STRING_LENGTH;
 	}
-      if (lob_type == DB_TYPE_BLOB)
+      if (lobfile_type == DB_TYPE_BFILE)
 	{
 	  /* convert max_length, which is a number of bits, to number of bytes to read */
 	  max_length = QSTR_NUM_BYTES (max_length);
@@ -18191,7 +18228,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	  error_status = db_elo_read (elo, 0, cs, max_length, NULL);
 	  if (error_status == ER_ES_GENERAL)
 	    {
-	      /* by the spec, some lob handling functions treats the read error as a NULL value */
+	      /* by the spec, some lobfile handling functions treats the read error as a NULL value */
 	      db_make_null (result_value);
 	      db_private_free_and_init (NULL, cs);
 
@@ -18207,7 +18244,7 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 	}
       cs[max_length] = '\0';
 
-      if (lob_type == DB_TYPE_BLOB)
+      if (lobfile_type == DB_TYPE_BFILE)
 	{
 	  /* convert the converted max_length to number of bits */
 	  max_length *= 8;
@@ -18227,18 +18264,271 @@ lob_to_bit_char (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lo
 }
 
 /*
- * lob_from_file () -
+ * lobfile_from_file () -
  */
 static int
-lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_value, DB_TYPE lob_type)
+lobfile_get_path_and_size (const DB_VALUE * src_value, char *path_buf, size_t path_buf_size, INT64 * file_size)
+{
+  DB_TYPE src_type;
+  DB_ELO temp_elo;
+  const char *src = NULL;
+  int path_buf_len = 0;
+  int src_size = 0;
+  INT64 size = 0LL;
+  const char *default_prefix = ES_LOCAL_PATH_PREFIX;
+
+  assert (src_value != NULL && path_buf != NULL && file_size != NULL);
+
+  if (path_buf_size == 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  path_buf[0] = '\0';
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (!QSTR_IS_CHAR (src_type))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INVALID_DATA_TYPE, 0);
+      return ER_QSTR_INVALID_DATA_TYPE;
+    }
+
+  src = db_get_string (src_value);
+  if (src == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, "");
+      return ER_ES_INVALID_PATH;
+    }
+
+  src_size = db_get_string_size (src_value);
+  src_size = (src_size < 0) ? strlen (src) : src_size;
+  if (src_size == 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_EMPTY_STRING, 0);
+      return ER_QSTR_EMPTY_STRING;
+    }
+
+  if (es_get_type (src) == ES_NONE)
+    {
+      /* Set default prefix, if no valid prefix was set. */
+      strcpy (path_buf, default_prefix);
+      path_buf_len = strlen (path_buf);
+    }
+
+  if ((size_t) path_buf_len >= path_buf_size || src_size > (int) (path_buf_size - (size_t) path_buf_len - 1))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src);
+      return ER_ES_INVALID_PATH;
+    }
+
+  strncat (path_buf, src, src_size);
+  path_buf[path_buf_len + src_size] = '\0';
+
+  elo_init_structure (&temp_elo);
+  temp_elo.type = ELO_FBO;
+  temp_elo.locator = path_buf;
+  size = db_elo_size (&temp_elo);
+  if (size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_INVALID_PATH, 1, src);
+      return ER_ES_INVALID_PATH;
+    }
+
+  *file_size = size;
+  return NO_ERROR;
+}
+
+static bool
+lobfile_fits_materialized_lob (DB_TYPE lob_type, INT64 file_size)
+{
+  INT64 data_length;
+
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  if (file_size < 0 || file_size > (INT64) INT_MAX)
+    {
+      return false;
+    }
+
+  if (lob_type == DB_TYPE_BLOB)
+    {
+      if (file_size > DB_BIGINT_MAX / 8)
+	{
+	  return false;
+	}
+      data_length = file_size * 8;
+    }
+  else
+    {
+      data_length = file_size;
+    }
+
+  return data_length <= DB_MAX_LOB_PRECISION;
+}
+
+static int
+lobfile_validate_streaming_size (INT64 file_size)
+{
+  if (file_size < 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_BAD_LENGTH, 1, (int) file_size);
+      return ER_QSTR_BAD_LENGTH;
+    }
+
+  if (file_size > DB_MAX_INTERNAL_LOB_LENGTH)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB input", "source exceeds the 4 GiB LOB limit");
+      return ER_ES_GENERAL;
+    }
+
+  return NO_ERROR;
+}
+
+static int
+lobfile_make_file_source_value (const char *path, INT64 file_size, DB_TYPE lob_type, DB_VALUE * result_value)
+{
+  char stack_buf[PATH_MAX + 128];
+  int marker_len;
+  int error_status;
+  INT64 bit_length = -1LL;
+  char type_char;
+
+  assert (path != NULL && result_value != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  /* Rejects negative sizes and anything over the 4 GiB internal LOB limit, so file_size * 8 cannot overflow below. */
+  error_status = lobfile_validate_streaming_size (file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  if (lob_type == DB_TYPE_BLOB)
+    {
+      bit_length = file_size * 8;
+      type_char = 'B';
+    }
+  else
+    {
+      type_char = 'C';
+    }
+
+  marker_len = snprintf (stack_buf, sizeof (stack_buf), INTERNAL_LOB_FILE_SOURCE_FORMAT, type_char,
+			 (long long) file_size, (long long) bit_length, path);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (stack_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  return db_make_internal_lob_marker_value (result_value, lob_type, stack_buf, marker_len,
+					    DB_VALUE_INTERNAL_LOB_MARKER_FILE_SOURCE);
+}
+
+/*
+ * lobfile_path_to_file_source () - FILE_SOURCE marker of lob_type for the file path in src_value; NULL stays NULL
+ */
+static int
+lobfile_path_to_file_source (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+  char path_buf[PATH_MAX + 1];
+  INT64 file_size = 0LL;
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  error_status = lobfile_get_path_and_size (src_value, path_buf, sizeof (path_buf), &file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  /* Name the file and let the insert read it into the chunk chain once, in every mode and at any size. Copying
+   * it to an ES temp file first, only to read that copy back, would handle the same bytes three times. */
+  return lobfile_make_file_source_value (path_buf, file_size, lob_type, result_value);
+}
+
+
+static int
+lobfile_set_too_large_error (INT64 data_length)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2,
+	  (int) ((data_length > INT_MAX) ? INT_MAX : data_length), (int) DB_MAX_LOB_PRECISION);
+  return ER_QPROC_STRING_SIZE_TOO_BIG;
+}
+
+static int
+lobfile_to_pending_lob (const DB_VALUE * lobfile_value, DB_TYPE lob_type, DB_VALUE * result_value)
+{
+  DB_ELO *elo;
+  INT64 size;
+  char stack_buf[PATH_MAX + 64];
+  char type_char;
+  int marker_len;
+  int error_status;
+
+  assert (lobfile_value != NULL && result_value != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  if (DB_VALUE_DOMAIN_TYPE (lobfile_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  elo = db_get_elo (lobfile_value);
+  if (elo == NULL || elo->locator == NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  size = db_elo_size (elo);
+  if (size < 0)
+    {
+      if (er_errid () == ER_ES_GENERAL)
+	{
+	  db_make_null (result_value);
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_BAD_LENGTH, 1, size);
+      return ER_QSTR_BAD_LENGTH;
+    }
+
+  error_status = lobfile_validate_streaming_size (size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  type_char = (lob_type == DB_TYPE_CLOB) ? 'C' : 'B';
+  marker_len = snprintf (stack_buf, sizeof (stack_buf), INTERNAL_LOB_PENDING_FORMAT, type_char, (long long) size,
+			 elo->locator);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (stack_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  return db_make_internal_lob_marker_value (result_value, lob_type, stack_buf, marker_len,
+					    DB_VALUE_INTERNAL_LOB_MARKER_PENDING);
+}
+
+static int
+lobfile_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lobfile_value, DB_TYPE lobfile_type)
 {
   int error_status = NO_ERROR;
   DB_ELO temp_elo, *result_elo;
   INT64 size, chk_size;
   off_t pos;
-  char lob_chunk[LOB_CHUNK_SIZE + 1];
+  char lobfile_chunk[LOBFILE_CHUNK_SIZE + 1];
 
-  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+  assert (lobfile_type == DB_TYPE_BFILE || lobfile_type == DB_TYPE_CFILE);
 
   elo_init_structure (&temp_elo);
   temp_elo.type = ELO_FBO;
@@ -18251,23 +18541,23 @@ lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_valu
       return error_status;
     }
 
-  error_status = db_create_fbo (lob_value, lob_type);
+  error_status = db_create_fbo (lobfile_value, lobfile_type);
   if (error_status != NO_ERROR)
     {
       return error_status;
     }
-  result_elo = db_get_elo (lob_value);
+  result_elo = db_get_elo (lobfile_value);
 
   pos = 0;
   while (size > 0)
     {
-      chk_size = (size < LOB_CHUNK_SIZE) ? size : LOB_CHUNK_SIZE;
-      error_status = db_elo_read (&temp_elo, pos, lob_chunk, chk_size, &chk_size);
+      chk_size = (size < LOBFILE_CHUNK_SIZE) ? size : LOBFILE_CHUNK_SIZE;
+      error_status = db_elo_read (&temp_elo, pos, lobfile_chunk, chk_size, &chk_size);
       if (error_status < 0)
 	{
 	  return error_status;
 	}
-      error_status = db_elo_write (result_elo, pos, lob_chunk, chk_size, NULL);
+      error_status = db_elo_write (result_elo, pos, lobfile_chunk, chk_size, NULL);
       if (error_status < 0)
 	{
 	  return error_status;
@@ -18280,10 +18570,10 @@ lob_from_file (const char *path, const DB_VALUE * src_value, DB_VALUE * lob_valu
 }
 
 /*
- * lob_length () -
+ * lobfile_length () -
  */
 static int
-lob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+lobfile_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   int error_status = NO_ERROR;
   DB_ELO *elo;
@@ -18305,7 +18595,7 @@ lob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 	{
 	  if (er_errid () == ER_ES_GENERAL)
 	    {
-	      /* by the spec, some lob handling functions treats the read error as a NULL value */
+	      /* by the spec, some lobfile handling functions treats the read error as a NULL value */
 	      db_make_null (result_value);
 	      /* clear the error set before */
 	      er_clear ();
@@ -24737,13 +25027,13 @@ parse_time_string (const char *timestr, int timestr_size, int *sign, int *h, int
 }
 
 /*
- * db_bit_to_blob - convert bit string value to blob value
+ * db_bit_to_bfile - convert bit string value to bfile value
  *   return: NO_ERROR or error code
  *   src_value(in): bit string value
- *   result_value(out): blob value
+ *   result_value(out): bfile value
  */
 int
-db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_bit_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24759,9 +25049,9 @@ db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
       db_make_null (result_value);
       return NO_ERROR;
     }
-  else if (QSTR_IS_BIT (src_type))
+  else if (QSTR_IS_BIT (src_type) || src_type == DB_TYPE_BLOB)
     {
-      error_status = db_create_fbo (result_value, DB_TYPE_BLOB);
+      error_status = db_create_fbo (result_value, DB_TYPE_BFILE);
       if (error_status == NO_ERROR)
 	{
 	  elo = db_get_elo (result_value);
@@ -24782,13 +25072,13 @@ db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_char_to_blob - convert char string value to blob value
+ * db_char_to_bfile - convert char string value to bfile value
  *   return: NO_ERROR or error code
  *   src_value(in): char string value
- *   result_value(out): blob value
+ *   result_value(out): bfile value
  */
 int
-db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_char_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24805,9 +25095,9 @@ db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
       return NO_ERROR;
     }
 
-  if (QSTR_IS_ANY_CHAR (src_type))
+  if (QSTR_IS_ANY_CHAR (src_type) || src_type == DB_TYPE_CLOB)
     {
-      error_status = db_create_fbo (result_value, DB_TYPE_BLOB);
+      error_status = db_create_fbo (result_value, DB_TYPE_BFILE);
       if (error_status == NO_ERROR)
 	{
 	  elo = db_get_elo (result_value);
@@ -24829,14 +25119,14 @@ db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_blob_to_bit - convert blob value to bit string value
+ * db_bfile_to_bit - convert bfile value to bit string value
  *   return: NO_ERROR or error code
- *   src_value(in): blob value
+ *   src_value(in): bfile value
  *   length_value(in): the length to convert
  *   result_value(out): bit string value
  */
 int
-db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value)
+db_bfile_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value)
 {
   int error_status = NO_ERROR;
   DB_TYPE src_type, length_type;
@@ -24861,9 +25151,9 @@ db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VA
       return NO_ERROR;
     }
 
-  if (src_type == DB_TYPE_BLOB && length_type == DB_TYPE_INTEGER)
+  if (src_type == DB_TYPE_BFILE && length_type == DB_TYPE_INTEGER)
     {
-      error_status = lob_to_bit_char (src_value, result_value, DB_TYPE_BLOB, max_length);
+      error_status = lobfile_to_bit_char (src_value, result_value, DB_TYPE_BFILE, max_length);
     }
   else
     {
@@ -24875,13 +25165,13 @@ db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VA
 }
 
 /*
- * db_blob_from_file - construct blob value from the file (char string literal)
+ * db_bfile_from_file - construct bfile value from the file (char string literal)
  *   return: NO_ERROR or error code
  *   src_value(in): char string literal (file path)
- *   result_value(out): blob value
+ *   result_value(out): bfile value
  */
 int
-db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_bfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24922,7 +25212,7 @@ db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
       strncat (path_buf, db_get_string (src_value), MIN (src_size, PATH_MAX - path_buf_len));
       path_buf[path_buf_len + MIN (src_size, PATH_MAX - path_buf_len)] = '\0';
 
-      error_status = lob_from_file (path_buf, src_value, result_value, DB_TYPE_BLOB);
+      error_status = lobfile_from_file (path_buf, src_value, result_value, DB_TYPE_BFILE);
     }
   else
     {
@@ -24934,13 +25224,13 @@ db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_blob_length - get the length of blob value
+ * db_bfile_length - get the length of bfile value
  *   return: NO_ERROR or error code
- *   src_value(in): blob value
+ *   src_value(in): bfile value
  *   result_value(out): bigint value
  */
 int
-db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_bfile_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24954,9 +25244,9 @@ db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
       return NO_ERROR;
     }
 
-  if (src_type == DB_TYPE_BLOB)
+  if (src_type == DB_TYPE_BFILE)
     {
-      error_status = lob_length (src_value, result_value);
+      error_status = lobfile_length (src_value, result_value);
     }
   else
     {
@@ -24968,13 +25258,13 @@ db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_char_to_clob - convert char string value to clob value
+ * db_char_to_cfile - convert char string value to cfile value
  *   return: NO_ERROR or error code
  *   src_value(in): char string value
- *   result_value(out): clob value
+ *   result_value(out): cfile value
  */
 int
-db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_char_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -24991,9 +25281,9 @@ db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
       return NO_ERROR;
     }
 
-  if (QSTR_IS_ANY_CHAR (src_type))
+  if (QSTR_IS_ANY_CHAR (src_type) || src_type == DB_TYPE_CLOB)
     {
-      error_status = db_create_fbo (result_value, DB_TYPE_CLOB);
+      error_status = db_create_fbo (result_value, DB_TYPE_CFILE);
       if (error_status == NO_ERROR)
 	{
 	  elo = db_get_elo (result_value);
@@ -25015,14 +25305,14 @@ db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
 }
 
 /*
- * db_clob_to_char - convert clob value to char string value
+ * db_cfile_to_char - convert cfile value to char string value
  *   return: NO_ERROR or error code
- *   src_value(in): clob value
+ *   src_value(in): cfile value
  *   codeset_value(in): the codeset of output string
  *   result_value(out): char string value
  */
 int
-db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value)
+db_cfile_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value)
 {
   int error_status = NO_ERROR;
   DB_TYPE src_type;
@@ -25053,9 +25343,9 @@ db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_
       return NO_ERROR;
     }
 
-  if (src_type == DB_TYPE_CLOB)
+  if (src_type == DB_TYPE_CFILE)
     {
-      error_status = lob_to_bit_char (src_value, result_value, DB_TYPE_CLOB, max_length);
+      error_status = lobfile_to_bit_char (src_value, result_value, DB_TYPE_CFILE, max_length);
 
       if (result_value != NULL && DB_VALUE_DOMAIN_TYPE (result_value) == DB_TYPE_VARCHAR)
 	{
@@ -25072,13 +25362,13 @@ db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_
 }
 
 /*
- * db_clob_from_file - construct clob value from the file (char string literal)
+ * db_cfile_from_file - construct cfile value from the file (char string literal)
  *   return: NO_ERROR or error code
  *   src_value(in): char string literal (file path)
- *   result_value(out): clob value
+ *   result_value(out): cfile value
  */
 int
-db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+db_cfile_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
 {
   DB_TYPE src_type;
   int error_status = NO_ERROR;
@@ -25119,7 +25409,7 @@ db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
       strncat (path_buf, db_get_string (src_value), MIN (src_size, PATH_MAX - path_buf_len));
       path_buf[path_buf_len + MIN (src_size, PATH_MAX - path_buf_len)] = '\0';
 
-      error_status = lob_from_file (path_buf, src_value, result_value, DB_TYPE_CLOB);
+      error_status = lobfile_from_file (path_buf, src_value, result_value, DB_TYPE_CFILE);
     }
   else
     {
@@ -25128,6 +25418,1111 @@ db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
     }
 
   return error_status;
+}
+
+/*
+ * db_cfile_length - get the length of cfile value
+ *   return: NO_ERROR or error code
+ *   src_value(in): cfile value
+ *   result_value(out): bigint value
+ */
+int
+db_cfile_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_TYPE src_type;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  if (src_type == DB_TYPE_CFILE)
+    {
+      error_status = lobfile_length (src_value, result_value);
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+    }
+
+  return error_status;
+}
+
+/*
+ * db_bit_to_blob - convert bit string value to blob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): bit string value
+ *   result_value(out): blob value
+ */
+int
+db_bit_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_BIT bit_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (!QSTR_IS_BIT (src_type))
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+  bit_data = db_get_bit (src_value, &length);
+
+  if ((length >= 0) && (bit_data != NULL))
+    {
+      /* db_get_bit returns the length in BITS; convert to bytes for allocation / memcpy.
+       * Allocate 1 byte when length is 0 (empty string) so buf can hold an empty value. */
+      int byte_len = QSTR_NUM_BYTES (length);
+      buf = db_private_alloc (NULL, byte_len ? byte_len : 1);
+      if (buf == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error;
+	}
+
+      memcpy (buf, bit_data, byte_len);
+    }
+
+  error_status = db_make_blob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, length);
+  if (error_status != NO_ERROR)
+    {
+      goto error;
+    }
+
+  result_value->need_clear = true;
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+
+/*
+ * db_char_to_blob - convert char string value to blob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string value
+ *   result_value(out): blob value
+ */
+int
+db_char_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_CHAR char_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (QSTR_IS_ANY_CHAR (src_type))
+    {
+      // TODO: This part should be revised when the TOAST structure is introduced in the future.
+      char_data = db_get_string (src_value);
+      length = db_get_string_size (src_value);
+
+      if ((length >= 0) && (char_data != NULL))
+	{
+	  /* Allocate 1 byte when length is 0 (empty string case) so that buf can hold an empty string (''). */
+	  buf = db_private_alloc (NULL, length ? length : 1);
+	  if (buf == NULL)
+	    {
+	      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto error;
+	    }
+
+	  memcpy (buf, char_data, length);
+	}
+
+      /* db_make_blob's last argument is a BIT length (int); guard the * 8 against int overflow. */
+      if (length > INT_MAX / 8)
+	{
+	  error_status = ER_QSTR_BAD_LENGTH;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 1, length);
+	  goto error;
+	}
+      error_status = db_make_blob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_CHAR) buf, length * 8);
+      if (error_status != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      result_value->need_clear = true;
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+/* csql and CAS read a stream marker's content themselves; a stored procedure's query feeds the procedure instead */
+static bool
+internal_lob_scalar_stream_client_reads (void)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  int client_type;
+
+  if (session_is_pl_session_running (thread_p))
+    {
+      return false;
+    }
+#if defined (SERVER_MODE)
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return false;
+    }
+  client_type = thread_p->conn_entry->client_type;
+#else /* defined (SERVER_MODE) */
+  client_type = db_get_client_type ();
+#endif /* defined (SERVER_MODE) */
+
+  return BOOT_CSQL_CLIENT_TYPE (client_type) || BOOT_BROKER_CLIENT_TYPE (client_type);
+}
+
+static int
+internal_lob_make_scalar_stream_marker (const INTERNAL_LOB_LOCATOR & locator, char lob_type, DB_VALUE * result_value)
+{
+  char locator_buf[128];
+  char stack_buf[160];
+  int locator_len;
+  int marker_len;
+
+  assert (result_value != NULL);
+  assert (lob_type == 'B' || lob_type == 'C');
+
+  locator_len = internal_lob_format_locator (locator, locator_buf, sizeof (locator_buf));
+  if (locator_len <= 0 || locator_len >= (int) sizeof (locator_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  marker_len = snprintf (stack_buf, sizeof (stack_buf), INTERNAL_LOB_SCALAR_STREAM_PREFIX "%c:%s", lob_type,
+			 locator_buf);
+  if (marker_len <= 0 || marker_len >= (int) sizeof (stack_buf))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  return db_make_internal_lob_marker_value (result_value, lob_type == 'C' ? DB_TYPE_VARCHAR : DB_TYPE_VARBIT,
+					    stack_buf, marker_len, DB_VALUE_INTERNAL_LOB_MARKER_STREAM);
+}
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+
+/* an uploaded, streamed or file-sourced value has no content here: only a LOB column can take it */
+static int
+internal_lob_reject_transport_value (const DB_VALUE * value)
+{
+  if (!internal_lob_marker_is_unresolved_transport (db_value_get_internal_lob_marker (value)))
+    {
+      return NO_ERROR;
+    }
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_SESSION_ERROR, 1,
+	  "a LOB value streamed for a column cannot be used in an expression");
+  return ER_STREAM_SESSION_ERROR;
+}
+
+/*
+ * internal_lob_value_locator () - Is this a stored Internal LOB?  Its locator text and logical length (bits for a
+ *   BLOB, bytes for a CLOB), read with the grammar of internal_lob_db_value_is_locator () in every mode
+ */
+static bool
+internal_lob_value_locator (const DB_VALUE * value, const char **locator, int *locator_len, DB_BIGINT * length)
+{
+  INTERNAL_LOB_MARKER_LOCATOR_FIELDS fields;
+  const char *data = NULL;
+  int size = 0;
+  int consumed = 0;
+
+  if (!db_get_internal_lob_marker_text (value, DB_VALUE_INTERNAL_LOB_MARKER_LOCATOR, NULL, &data, &size)
+      || !internal_lob_marker_parse_locator_fields (data, size, &fields, &consumed) || consumed != size)
+    {
+      return false;
+    }
+
+  if (locator != NULL)
+    {
+      *locator = data;
+    }
+  if (locator_len != NULL)
+    {
+      *locator_len = size;
+    }
+  *length = fields.length;
+  return true;
+}
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+static int
+internal_lob_materialize_if_locator (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * materialized_value,
+				     bool * is_locator)
+{
+  INTERNAL_LOB_LOCATOR locator;
+
+  assert (src_value != NULL && materialized_value != NULL && is_locator != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  *is_locator = false;
+  db_make_null (materialized_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+
+  *is_locator = true;
+  return internal_lob_read_db_value (thread_get_thread_entry_info (), locator, lob_type, materialized_value, NULL);
+}
+
+/* Bytes copied per step into an external file: the copy never holds more of the value than this. */
+#define INTERNAL_LOB_EXTERNAL_COPY_CHUNK (1024 * 1024)
+
+/*
+ * internal_lob_copy_to_external () - BLOB_TO_BFILE / CLOB_TO_CFILE of a stored Internal LOB: copy its chain into a
+ *   new external file a chunk at a time, so the copy is bounded neither by a DB_VALUE length nor by server memory.
+ *   is_locator(out): false when src_value is not a stored Internal LOB; the caller converts it itself
+ */
+static int
+internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_TYPE file_type,
+			       DB_VALUE * result_value, bool * is_locator)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  INTERNAL_LOB_LOCATOR locator;
+  INTERNAL_LOB_READER reader;
+  char *chunk = NULL;
+  DB_BIGINT offset = 0;
+  int error;
+
+  *is_locator = false;
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_db_value_is_locator (src_value, &locator))
+    {
+      return NO_ERROR;
+    }
+  *is_locator = true;
+
+  error = internal_lob_read_open (thread_p, locator, reader);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  error = db_create_fbo (result_value, file_type);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  chunk = (char *) db_private_alloc (thread_p, INTERNAL_LOB_EXTERNAL_COPY_CHUNK);
+  if (chunk == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) INTERNAL_LOB_EXTERNAL_COPY_CHUNK);
+    }
+  while (error == NO_ERROR && offset < reader.total_bytes)
+    {
+      DB_BIGINT written = 0;
+      int nread = 0;
+
+      error = internal_lob_read_pull (thread_p, reader, oos_buffer (chunk, INTERNAL_LOB_EXTERNAL_COPY_CHUNK), nread);
+      if (error == NO_ERROR && nread <= 0)
+	{
+	  error = ER_GENERIC_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = db_elo_write (db_get_elo (result_value), (off_t) offset, chunk, (size_t) nread, &written);
+	  if (error == NO_ERROR && written != nread)
+	    {
+	      error = ER_ES_GENERAL;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, "LOB", "short write to the external file");
+	    }
+	  offset += nread;
+	}
+    }
+  if (chunk != NULL)
+    {
+      db_private_free_and_init (thread_p, chunk);
+    }
+  if (error != NO_ERROR)
+    {
+      (void) db_elo_delete (db_get_elo (result_value));
+      pr_clear_value (result_value);
+    }
+  return error;
+}
+#else /* CS_MODE */
+/*
+ * internal_lob_download () - Read a stored Internal LOB from the server a piece at a time: into buf when it is not
+ *   NULL, else through one piece-sized buffer into the external file elo
+ */
+static int
+internal_lob_download (const char *locator, int locator_len, DB_BIGINT total_bytes, char *buf, DB_ELO * elo)
+{
+  char *piece = NULL;
+  DB_BIGINT offset = 0;
+  INT64 handle = 0;
+  int error = NO_ERROR;
+
+  if (buf == NULL && total_bytes > 0)
+    {
+      piece = (char *) db_private_alloc (NULL, STREAM_READ_MAX_CHUNK);
+      if (piece == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) STREAM_READ_MAX_CHUNK);
+	}
+    }
+  while (error == NO_ERROR && offset < total_bytes)
+    {
+      char *dest = (buf != NULL) ? buf + offset : piece;
+      int want = (int) ((total_bytes - offset < STREAM_READ_MAX_CHUNK) ? total_bytes - offset : STREAM_READ_MAX_CHUNK);
+      int nread = 0;
+      int reply_flags = 0;
+      DB_BIGINT written = 0;
+
+      /* the open brings the first piece; the server releases the handle at eof */
+      if (offset == 0)
+	{
+	  error = internal_lob_read_from_open (locator, locator_len, 0, want, STREAM_FLAG_RELEASE_AT_EOF, &handle, dest,
+					       &nread, &reply_flags);
+	}
+      else
+	{
+	  error = stream_from_read (handle, dest, want, STREAM_FLAG_RELEASE_AT_EOF, &nread, &reply_flags);
+	}
+      if (reply_flags & STREAM_FLAG_RELEASED)
+	{
+	  handle = 0;
+	}
+      if (error == NO_ERROR
+	  && (nread <= 0 || nread > want || ((reply_flags & STREAM_FLAG_EOF) && offset + nread < total_bytes)))
+	{
+	  /* shorter than its locator says */
+	  error = ER_GENERIC_ERROR;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      if (error == NO_ERROR && buf == NULL)
+	{
+	  error = db_elo_write (elo, (off_t) offset, piece, (size_t) nread, &written);
+	  if (error == NO_ERROR && written != nread)
+	    {
+	      error = ER_ES_GENERAL;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, "LOB", "short write to the external file");
+	    }
+	}
+      offset += nread;
+    }
+  /* still open unless the server released it at eof */
+  if (handle != 0)
+    {
+      (void) stream_from_release (handle);
+    }
+  if (piece != NULL)
+    {
+      db_private_free_and_init (NULL, piece);
+    }
+  return error;
+}
+
+/* The CS client holds a stored Internal LOB as its locator: read the content from the server. */
+static int
+internal_lob_materialize_if_locator (const DB_VALUE * src_value, DB_TYPE lob_type, DB_VALUE * materialized_value,
+				     bool * is_locator)
+{
+  const char *locator = NULL;
+  int locator_len = 0;
+  DB_BIGINT length = 0;
+  DB_BIGINT bytes = 0;
+  char *buf = NULL;
+  int error;
+
+  assert (src_value != NULL && materialized_value != NULL && is_locator != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  *is_locator = false;
+  db_make_null (materialized_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_value_locator (src_value, &locator, &locator_len, &length))
+    {
+      return NO_ERROR;
+    }
+  *is_locator = true;
+
+  /* a DB_VALUE keeps the length in an int, as in internal_lob_read_db_value () */
+  if (length > INT_MAX
+      || !internal_lob_marker_split_length (lob_type == DB_TYPE_BLOB ? 'B' : 'C', length, &bytes, NULL))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  buf = (char *) db_private_alloc (NULL, (size_t) (bytes > 0 ? bytes : 1));
+  if (buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (bytes > 0 ? bytes : 1));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  error = internal_lob_download (locator, locator_len, bytes, buf, NULL);
+  if (error == NO_ERROR)
+    {
+      error = (lob_type == DB_TYPE_CLOB) ? db_make_clob (materialized_value, DB_MAX_LOB_PRECISION, buf, (int) bytes)
+	: db_make_blob (materialized_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, (int) length);
+    }
+  if (error != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, buf);
+      return error;
+    }
+
+  materialized_value->need_clear = true;
+  return NO_ERROR;
+}
+
+/* BLOB_TO_BFILE / CLOB_TO_CFILE of a stored Internal LOB on a CS client: copy it a piece at a time from the server. */
+static int
+internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_TYPE file_type,
+			       DB_VALUE * result_value, bool * is_locator)
+{
+  const char *locator = NULL;
+  int locator_len = 0;
+  DB_BIGINT length = 0;
+  DB_BIGINT bytes = 0;
+  int error;
+
+  *is_locator = false;
+  if (DB_VALUE_DOMAIN_TYPE (src_value) != lob_type)
+    {
+      return NO_ERROR;
+    }
+  if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+    {
+      return ER_STREAM_SESSION_ERROR;
+    }
+  if (!internal_lob_value_locator (src_value, &locator, &locator_len, &length))
+    {
+      return NO_ERROR;
+    }
+  *is_locator = true;
+
+  if (!internal_lob_marker_split_length (lob_type == DB_TYPE_BLOB ? 'B' : 'C', length, &bytes, NULL))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  error = db_create_fbo (result_value, file_type);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  error = internal_lob_download (locator, locator_len, bytes, NULL, db_get_elo (result_value));
+  if (error != NO_ERROR)
+    {
+      (void) db_elo_delete (db_get_elo (result_value));
+      pr_clear_value (result_value);
+    }
+  return error;
+}
+#endif /* CS_MODE */
+
+#if defined (SERVER_MODE) || defined (SA_MODE)
+/*
+ * db_internal_lob_to_scalar_stream - CLOB_TO_CHAR ()/BLOB_TO_BIT () whose result goes straight to a client that
+ *   reads the content itself: a stream marker instead of the materialized value
+ *   return: NO_ERROR or error code
+ *   codeset_value(in): CLOB_TO_CHAR's codeset; NULL for a BLOB
+ *   is_streamed(out): false when nothing was made; the caller converts the value itself
+ */
+int
+db_internal_lob_to_scalar_stream (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value,
+				  bool * is_streamed)
+{
+  INTERNAL_LOB_LOCATOR locator;
+  DB_TYPE src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  int error;
+
+  *is_streamed = false;
+  if ((src_type != DB_TYPE_CLOB && src_type != DB_TYPE_BLOB) || !internal_lob_db_value_is_locator (src_value, &locator)
+      || !internal_lob_scalar_stream_client_reads ())
+    {
+      return NO_ERROR;
+    }
+
+  error = internal_lob_make_scalar_stream_marker (locator, src_type == DB_TYPE_CLOB ? 'C' : 'B', result_value);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (src_type == DB_TYPE_CLOB && codeset_value != NULL)
+    {
+      db_string_put_cs_and_collation (result_value, db_get_int (codeset_value),
+				      LANG_GET_BINARY_COLLATION (db_get_int (codeset_value)));
+    }
+
+  *is_streamed = true;
+  return NO_ERROR;
+}
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+
+/*
+ * db_blob_to_bit - convert blob value to bit string value
+ *   return: NO_ERROR or error code
+ *   src_value(in): blob value
+ *   length_value(in): the length to convert
+ *   result_value(out): bit string value
+ */
+int
+db_blob_to_bit (const DB_VALUE * src_value, const DB_VALUE * length_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_BIT blob_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  DB_TYPE length_type = DB_TYPE_NULL;
+  int length = 0;
+  int max_length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (length_value == NULL || DB_VALUE_TYPE (length_value) == DB_TYPE_NULL)
+    {
+      length_type = DB_TYPE_INTEGER;
+      max_length = -1;
+    }
+  else
+    {
+      length_type = DB_VALUE_DOMAIN_TYPE (length_value);
+      max_length = db_get_int (length_value);
+    }
+
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (src_type != DB_TYPE_BLOB || length_type != DB_TYPE_INTEGER)
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+  {
+    DB_VALUE materialized;
+    DB_BIGINT bit_length = 0;
+    bool is_locator = false;
+
+    /* The optional length argument only sets the result precision; the whole payload is still materialized, so the
+     * size gate applies with or without it. */
+    if (internal_lob_value_locator (src_value, NULL, NULL, &bit_length))
+      {
+	/* blob_to_bit () returns VARBIT; only a top-level output streams (db_internal_lob_to_scalar_stream) */
+	if (bit_length > DB_MAX_VARBIT_PRECISION)
+	  {
+	    return lobfile_set_too_large_error (bit_length);
+	  }
+      }
+
+    error_status = internal_lob_materialize_if_locator (src_value, DB_TYPE_BLOB, &materialized, &is_locator);
+    if (error_status != NO_ERROR)
+      {
+	return error_status;
+      }
+    if (is_locator)
+      {
+	error_status = db_blob_to_bit (&materialized, length_value, result_value);
+	pr_clear_value (&materialized);
+	return error_status;
+      }
+  }
+
+  // TODO: This part should be revised when the TOAST structure is introduced in the future.
+  blob_data = db_get_bit (src_value, &length);
+
+  if ((length >= 0) && (blob_data != NULL))
+    {
+      /* db_get_bit returns the length in BITS; convert to bytes for allocation / memcpy. */
+      int byte_len = QSTR_NUM_BYTES (length);
+      buf = db_private_alloc (NULL, byte_len ? byte_len : 1);
+      if (buf == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error;
+	}
+
+      memcpy (buf, blob_data, byte_len);
+    }
+
+  error_status = db_make_varbit (result_value, max_length, (DB_CONST_C_BIT) buf, length);
+  if (error_status != NO_ERROR)
+    {
+      goto error;
+    }
+
+  result_value->need_clear = true;
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+/*
+ * db_blob_from_file - construct blob value from the file (char string literal)
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string literal (file path)
+ *   result_value(out): blob value
+ */
+int
+db_blob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+  DB_VALUE bfile_value;
+  DB_ELO *temp_elo = NULL;
+  char path_buf[PATH_MAX + 1];
+  INT64 file_size = 0LL;
+  // TODO: This part should be revised when the TOAST structure is introduced in the future.
+  db_make_null (&bfile_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  error_status = lobfile_get_path_and_size (src_value, path_buf, sizeof (path_buf), &file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+  if (!lobfile_fits_materialized_lob (DB_TYPE_BLOB, file_size))
+    {
+      return lobfile_set_too_large_error (file_size * 8);
+    }
+
+  error_status = db_bfile_from_file (src_value, &bfile_value);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = db_bfile_to_bit (&bfile_value, NULL, result_value);
+
+  /* The temporary BFILE was created on the ES backing store solely to
+   * read the file bytes; remove it before returning to avoid orphaning
+   * the ES file on every BLOB_FROM_FILE invocation.
+   * Pass force_delete = false so that, on transaction-managed stores
+   * (ES_POSIX / ES_OWFS), elo_delete () also drops the LOB_TRANSIENT_CREATED
+   * locator entry that elo_create () registered; force_delete = true would
+   * unlink the file but leave that locator table entry dangling.
+   * elo_delete () does not free the DB_ELO's locator buffer, so
+   * pr_clear_value () is still required (disjoint resources, no double-free). */
+  temp_elo = db_get_elo (&bfile_value);
+  if (temp_elo != NULL)
+    {
+      (void) elo_delete (temp_elo, false);
+    }
+  pr_clear_value (&bfile_value);
+
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  result_value->domain.general_info.type = DB_TYPE_BLOB;
+
+  return error_status;
+}
+
+int
+db_blob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_path_to_file_source (src_value, DB_TYPE_BLOB, result_value);
+}
+
+/*
+ * db_blob_length - get the length of blob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): blob value
+ *   result_value(out): bigint value
+ */
+int
+db_blob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_TYPE src_type;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  if (src_type == DB_TYPE_BLOB)
+    {
+      DB_BIGINT bit_length = 0;
+
+      if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+	{
+	  return ER_STREAM_SESSION_ERROR;
+	}
+      if (internal_lob_value_locator (src_value, NULL, NULL, &bit_length))
+	{
+	  /* The locator carries the BLOB's bit length; BLOB_LENGTH is documented in bytes. */
+	  db_make_bigint (result_value, (bit_length + 7) / 8);
+	  return NO_ERROR;
+	}
+
+      // TODO: This part should be revised when the TOAST structure is introduced in the future.
+      /* db_get_string_length () reports BLOB content in bits (INTL_CODESET_RAW_BITS);
+       * BLOB_LENGTH is documented in bytes. */
+      db_make_bigint (result_value, ((DB_BIGINT) db_get_string_length (src_value) + 7) / 8);
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+    }
+
+  return error_status;
+}
+
+/*
+ * db_char_to_clob - convert char string value to clob value
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string value
+ *   result_value(out): clob value
+ */
+int
+db_char_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  DB_CONST_C_CHAR char_data = NULL;
+  void *buf = NULL;
+  DB_TYPE src_type = DB_TYPE_NULL;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (!QSTR_IS_ANY_CHAR (src_type))
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+  char_data = db_get_string (src_value);
+  length = db_get_string_size (src_value);
+
+  if ((length >= 0) && (char_data != NULL))
+    {
+      /* Allocate 1 byte when length is 0 (empty string case) so that buf can hold an empty string (''). */
+      buf = db_private_alloc (NULL, length ? length : 1);
+      if (buf == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  goto error;
+	}
+
+      memcpy (buf, char_data, length);
+    }
+
+  error_status = db_make_clob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_CHAR) buf, length);
+  if (error_status != NO_ERROR)
+    {
+      goto error;
+    }
+
+  result_value->need_clear = true;
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+/*
+ * db_clob_to_char - convert clob value to char string value
+ *   return: NO_ERROR or error code
+ *   src_value(in): clob value
+ *   codeset_value(in): the codeset of output string
+ *   result_value(out): char string value
+ */
+int
+db_clob_to_char (const DB_VALUE * src_value, const DB_VALUE * codeset_value, DB_VALUE * result_value)
+{
+  DB_TYPE src_type = DB_TYPE_NULL;
+  DB_CONST_C_CHAR clob_data = NULL;
+  void *buf = NULL;
+  int codeset = LANG_SYS_CODESET;
+  int length = 0;
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  if (codeset_value != NULL)
+    {
+      assert (DB_VALUE_DOMAIN_TYPE (codeset_value) == DB_TYPE_INTEGER);
+
+      codeset = db_get_int (codeset_value);
+      if (codeset != INTL_CODESET_UTF8 && codeset != INTL_CODESET_ISO88591 && codeset != INTL_CODESET_KSC5601_EUC)
+	{
+	  error_status = ER_OBJ_INVALID_ARGUMENTS;
+	  goto error;
+	}
+    }
+
+  src_type = DB_VALUE_DOMAIN_TYPE (src_value);
+  if (src_type == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      goto success;
+    }
+
+  if (src_type == DB_TYPE_CLOB)
+    {
+      {
+	DB_VALUE materialized;
+	DB_BIGINT locator_length = 0;
+	bool is_locator = false;
+
+	/* clob_to_char () returns VARCHAR; only a top-level output streams (db_internal_lob_to_scalar_stream) */
+	if (internal_lob_value_locator (src_value, NULL, NULL, &locator_length)
+	    && locator_length > DB_MAX_VARCHAR_PRECISION)
+	  {
+	    return lobfile_set_too_large_error (locator_length);
+	  }
+
+	error_status = internal_lob_materialize_if_locator (src_value, DB_TYPE_CLOB, &materialized, &is_locator);
+	if (error_status != NO_ERROR)
+	  {
+	    return error_status;
+	  }
+	if (is_locator)
+	  {
+	    error_status = db_clob_to_char (&materialized, codeset_value, result_value);
+	    pr_clear_value (&materialized);
+	    return error_status;
+	  }
+      }
+
+      clob_data = db_get_string (src_value);
+      length = db_get_string_size (src_value);
+
+
+      if ((length >= 0) && (clob_data != NULL))
+	{
+	  /* Allocate 1 byte when length is 0 (empty string case) so that buf can hold an empty string (''). */
+	  buf = db_private_alloc (NULL, length ? length : 1);
+	  if (buf == NULL)
+	    {
+	      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto error;
+	    }
+
+	  memcpy (buf, clob_data, length);
+	}
+
+      error_status =
+	db_make_varchar (result_value, DB_MAX_VARCHAR_PRECISION, (DB_CONST_C_CHAR) buf, length, codeset,
+			 LANG_GET_BINARY_COLLATION (codeset));
+      if (error_status != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      result_value->need_clear = true;
+    }
+  else
+    {
+      error_status = ER_QSTR_INVALID_DATA_TYPE;
+      goto error;
+    }
+
+success:
+  return error_status;
+
+error:
+  if (buf != NULL)
+    {
+      db_private_free_and_init (NULL, buf);
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+
+  return error_status;
+}
+
+/*
+ * db_clob_from_lob - construct clob value from the lob (char string literal)
+ *   return: NO_ERROR or error code
+ *   src_value(in): char string literal (lob path)
+ *   result_value(out): clob value
+ */
+int
+db_clob_from_file (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+  DB_VALUE cfile_value;
+  DB_ELO *temp_elo = NULL;
+  char path_buf[PATH_MAX + 1];
+  INT64 file_size = 0LL;
+  // TODO: This part should be revised when the TOAST structure is introduced in the future.
+  db_make_null (&cfile_value);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  error_status = lobfile_get_path_and_size (src_value, path_buf, sizeof (path_buf), &file_size);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+  if (!lobfile_fits_materialized_lob (DB_TYPE_CLOB, file_size))
+    {
+      return lobfile_set_too_large_error (file_size);
+    }
+
+  error_status = db_cfile_from_file (src_value, &cfile_value);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  error_status = db_cfile_to_char (&cfile_value, NULL, result_value);
+
+  /* The temporary CFILE was created on the ES backing store solely to
+   * read the file bytes; remove it before returning to avoid orphaning
+   * the ES file on every CLOB_FROM_FILE invocation.
+   * Pass force_delete = false so that, on transaction-managed stores
+   * (ES_POSIX / ES_OWFS), elo_delete () also drops the LOB_TRANSIENT_CREATED
+   * locator entry that elo_create () registered; force_delete = true would
+   * unlink the file but leave that locator table entry dangling.
+   * elo_delete () does not free the DB_ELO's locator buffer, so
+   * pr_clear_value () is still required (disjoint resources, no double-free). */
+  temp_elo = db_get_elo (&cfile_value);
+  if (temp_elo != NULL)
+    {
+      (void) elo_delete (temp_elo, false);
+    }
+  pr_clear_value (&cfile_value);
+
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+
+  result_value->domain.general_info.type = DB_TYPE_CLOB;
+
+  return error_status;
+}
+
+int
+db_clob_from_file_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_path_to_file_source (src_value, DB_TYPE_CLOB, result_value);
 }
 
 /*
@@ -25153,7 +26548,21 @@ db_clob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 
   if (src_type == DB_TYPE_CLOB)
     {
-      error_status = lob_length (src_value, result_value);
+      DB_BIGINT locator_length = 0;
+
+      if (internal_lob_reject_transport_value (src_value) != NO_ERROR)
+	{
+	  return ER_STREAM_SESSION_ERROR;
+	}
+      if (internal_lob_value_locator (src_value, NULL, NULL, &locator_length))
+	{
+	  db_make_bigint (result_value, locator_length);
+	  return NO_ERROR;
+	}
+
+      /* Report bytes, matching the locator branch above and the external LOB behaviour (db_elo_size ()).
+       * db_get_string_length () counts characters, which disagrees under a multi-byte codeset. */
+      db_make_bigint (result_value, db_get_string_size (src_value));
     }
   else
     {
@@ -25163,6 +26572,248 @@ db_clob_length (const DB_VALUE * src_value, DB_VALUE * result_value)
 
   return error_status;
 }
+
+/*
+ * lobfile_to_lob () - read the full external LOB (BFILE / CFILE) content and
+ *   build an internal LOB (BLOB / CLOB) value.
+ *   return: NO_ERROR or error code
+ *   src_value(in): external LOB (BFILE / CFILE) value
+ *   result_value(out): internal LOB (BLOB / CLOB) value
+ *   lob_type(in): DB_TYPE_BLOB or DB_TYPE_CLOB
+ *
+ *   Unlike lobfile_to_bit_char (), which caps the read at DB_MAX_STRING_LENGTH
+ *   for STRING / BIT conversion (and, for BFILE, divides that bit cap by 8),
+ *   this reads the whole external file up to DB_MAX_LOB_LENGTH and raises an
+ *   explicit error when the source exceeds that limit. This avoids the silent
+ *   truncation that a string-capped path would introduce on large LOBs, and
+ *   builds the result through db_make_blob () / db_make_clob () so the value
+ *   carries proper LOB precision / metadata instead of a retagged
+ *   VARBIT / VARCHAR shape.
+ */
+static int
+lobfile_to_lob (const DB_VALUE * src_value, DB_VALUE * result_value, DB_TYPE lob_type)
+{
+  int error_status = NO_ERROR;
+  DB_ELO *elo;
+  char *buf = NULL;
+  INT64 size = 0LL;
+  INT64 data_length = 0LL;
+
+  assert (src_value != NULL && result_value != NULL);
+  assert (lob_type == DB_TYPE_BLOB || lob_type == DB_TYPE_CLOB);
+
+  elo = db_get_elo (src_value);
+  if (elo == NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  size = db_elo_size (elo);
+  if (size < 0)
+    {
+      if (er_errid () == ER_ES_GENERAL)
+	{
+	  /* by the spec, some lobfile handling functions treat a read error as a NULL value */
+	  db_make_null (result_value);
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_BAD_LENGTH, 1, size);
+      return ER_QSTR_BAD_LENGTH;
+    }
+
+  /* A BLOB carries its length in bits, a CLOB in bytes/chars; both are capped
+   * at DB_MAX_LOB_PRECISION in that unit. Reject input that would exceed the
+   * cap with an explicit error instead of silently truncating it. */
+  data_length = (lob_type == DB_TYPE_BLOB) ? (size * 8) : size;
+  if (data_length > DB_MAX_LOB_PRECISION)
+    {
+      /* data_length may exceed INT_MAX for very large inputs; clamp the
+       * reported value so the %d message stays meaningful instead of wrapping
+       * to a negative number. The comparison above is done in INT64, so the
+       * truncation decision itself is unaffected. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2,
+	      (int) ((data_length > INT_MAX) ? INT_MAX : data_length), (int) DB_MAX_LOB_PRECISION);
+      return ER_QPROC_STRING_SIZE_TOO_BIG;
+    }
+
+  /* Allocate 1 byte for the empty-file case so buf stays non-NULL. */
+  buf = (char *) db_private_alloc (NULL, size ? (size_t) size : 1);
+  if (buf == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (size > 0)
+    {
+      DB_BIGINT read_bytes = 0;
+
+      error_status = db_elo_read (elo, 0, buf, (size_t) size, &read_bytes);
+      if (error_status == ER_ES_GENERAL)
+	{
+	  /* by the spec, some lobfile handling functions treat a read error as a NULL value */
+	  db_make_null (result_value);
+	  db_private_free_and_init (NULL, buf);
+	  er_clear ();
+	  return NO_ERROR;
+	}
+      else if (error_status < 0)
+	{
+	  db_private_free_and_init (NULL, buf);
+	  return error_status;
+	}
+      else if (read_bytes != size)
+	{
+	  /* A short read (fewer bytes than db_elo_size () reported) means the
+	   * external file changed underneath us or the backing store is
+	   * inconsistent. Fail instead of materializing the uninitialized tail
+	   * of buf into the LOB. */
+	  db_private_free_and_init (NULL, buf);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "LOB",
+		  "unexpected end of file while reading external storage");
+	  return ER_ES_GENERAL;
+	}
+    }
+
+  if (lob_type == DB_TYPE_BLOB)
+    {
+      /* data_length is the bit length, matching db_blob_to_bit () readback. */
+      error_status = db_make_blob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_BIT) buf, (int) data_length);
+    }
+  else
+    {
+      error_status = db_make_clob (result_value, DB_MAX_LOB_PRECISION, (DB_CONST_C_CHAR) buf, (int) data_length);
+    }
+
+  if (error_status != NO_ERROR)
+    {
+      db_private_free_and_init (NULL, buf);
+      return error_status;
+    }
+
+  result_value->need_clear = true;
+  return NO_ERROR;
+}
+
+/*
+ * db_bfile_to_blob - convert external BFILE value to internal BLOB value
+ *   return: NO_ERROR or error code
+ *   src_value(in): bfile value
+ *   result_value(out): blob value
+ *
+ *   Reads the full BFILE-backed external storage and stores it inline as a
+ *   BLOB via db_make_blob (). Reading the whole file (capped at
+ *   DB_MAX_LOB_LENGTH, error beyond) avoids the silent truncation that the
+ *   string-capped db_bfile_to_bit () path would impose on large BFILEs.
+ */
+int
+db_bfile_to_blob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  assert (src_value != NULL && result_value != NULL);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  return lobfile_to_lob (src_value, result_value, DB_TYPE_BLOB);
+}
+
+int
+db_bfile_to_blob_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_to_pending_lob (src_value, DB_TYPE_BLOB, result_value);
+}
+
+/*
+ * db_blob_to_bfile - convert internal BLOB value to external BFILE value
+ *   return: NO_ERROR or error code
+ *   src_value(in): blob value
+ *   result_value(out): bfile value
+ *
+ *   A stored BLOB is copied chunk by chunk into a new external file; an in-memory one goes to db_bit_to_bfile ().
+ */
+int
+db_blob_to_bfile (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  {
+    bool is_locator = false;
+
+    error_status = internal_lob_copy_to_external (src_value, DB_TYPE_BLOB, DB_TYPE_BFILE, result_value, &is_locator);
+    if (error_status != NO_ERROR || is_locator)
+      {
+	return error_status;
+      }
+  }
+
+  return db_bit_to_bfile (src_value, result_value);
+}
+
+/*
+ * db_cfile_to_clob - convert external CFILE value to internal CLOB value
+ *   return: NO_ERROR or error code
+ *   src_value(in): cfile value
+ *   result_value(out): clob value
+ *
+ *   Reads the full CFILE-backed external storage and stores it inline as a
+ *   CLOB via db_make_clob (). Reading the whole file (capped at
+ *   DB_MAX_LOB_PRECISION, error beyond) avoids the silent truncation that the
+ *   string-capped db_cfile_to_char () path would impose on large CFILEs.
+ */
+int
+db_cfile_to_clob (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  assert (src_value != NULL && result_value != NULL);
+
+  if (DB_VALUE_DOMAIN_TYPE (src_value) == DB_TYPE_NULL)
+    {
+      db_make_null (result_value);
+      return NO_ERROR;
+    }
+
+  return lobfile_to_lob (src_value, result_value, DB_TYPE_CLOB);
+}
+
+int
+db_cfile_to_clob_pending (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  return lobfile_to_pending_lob (src_value, DB_TYPE_CLOB, result_value);
+}
+
+/*
+ * db_clob_to_cfile - convert internal CLOB value to external CFILE value
+ *   return: NO_ERROR or error code
+ *   src_value(in): clob value
+ *   result_value(out): cfile value
+ *
+ *   A stored CLOB is copied chunk by chunk into a new external file; an in-memory one goes to db_char_to_cfile ().
+ */
+int
+db_clob_to_cfile (const DB_VALUE * src_value, DB_VALUE * result_value)
+{
+  int error_status = NO_ERROR;
+
+  assert (src_value != NULL && result_value != NULL);
+
+  {
+    bool is_locator = false;
+
+    error_status = internal_lob_copy_to_external (src_value, DB_TYPE_CLOB, DB_TYPE_CFILE, result_value, &is_locator);
+    if (error_status != NO_ERROR || is_locator)
+      {
+	return error_status;
+      }
+  }
+
+  return db_char_to_cfile (src_value, result_value);
+}
+
 
 /*
  * db_get_datetime_from_dbvalue () - splits a generic DB_VALUE to

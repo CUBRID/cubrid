@@ -239,6 +239,8 @@ const int REGU_VARIABLE_LIMIT_SUM = 0x10000;	/* the T_ADD of the offset + count 
 						 * gives the BIGINT maximum, or minimum when negative (fetch_limit_sum_ovf ()) */
 const int REGU_VARIABLE_OUTPUT_SUBQUERY = 0x20000;	/* a subquery that is itself an item of an output list: the aptr
 							 * list holds such items in the reverse order of the list */
+const int REGU_VARIABLE_INTERNAL_LOB_STREAM = 0x40000;	/* top-level output: CLOB_TO_CHAR/BLOB_TO_BIT may hand the
+							 * client a stream marker; set per execution */
 
 /* CBRD-27583: REGU_VARIABLE.conv_mode - the converter (a DOMAIN_CONVERT_MODE, the ENUM name converter or the CHAR
  * prefix converter) and what a failed conversion gives */

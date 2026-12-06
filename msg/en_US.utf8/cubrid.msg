@@ -1574,7 +1574,12 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Last Error
+1433 The unload file's LOB charset (%1$s) differs from this database (%2$s); load aborted.
+1434 LOB locator is not authorized for the current user or session.
+1435 The LOB sidecar file is missing, or a reference in the load file is not in it.
+1436 The LOB value this locator refers to no longer exists; fetch the row again.
+
+1437 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1721,7 +1726,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 116 invalid use of chr\n  CHR ( number [using charset] )\n
 117 invalid use of charset\n  CHARSET ( expression )\n
 118 invalid use of collation\n  COLLATION ( expression )\n
-119 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+119 invalid use of cfile_to_char\n  CFILE_TO_CHAR ( expression [using charset] )\n
 120 invalid use of index_prefix\n  INDEX_PREFIX ( expression, expression, expression )\n
 121 Incorrect usage of UNION and ORDER BY
 122 Expecting ON. Outer Joins require join condition.
@@ -1743,6 +1748,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
+142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2101,6 +2107,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 %1$s is specified more than once for a sensitivity label.
 351 GRADE is required for a sensitivity label.
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
+353 CLOB literal exceeds 1 GiB. Values over 1 GiB can be loaded with CLOB_FROM_FILE or CFILE_TO_CLOB (up to 4 GiB).
+354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
 
 
 
