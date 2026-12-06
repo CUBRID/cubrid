@@ -53,11 +53,9 @@ sm_define_view_class_spec (void)
 	  "CASE WHEN [c].[is_system_class] = 1 THEN 'YES' ELSE 'NO' END AS [is_system_class], "
           "%s"
 	  "CASE [c].[tde_algorithm] WHEN 0 THEN 'NONE' WHEN 1 THEN 'AES' WHEN 2 THEN 'ARIA' END AS [tde_algorithm], "
-	  "CASE [c].[statistics_strategy] "
-            "WHEN 0 THEN 'SAMPLING' "
-            "WHEN 1 THEN 'FULLSCAN' "
-            "ELSE NULL "
-            "END AS [statistics_strategy], "
+	  /* one read per row; NVL, as ELT gives a NULL index the value of the row before */
+	  "CAST (ELT (NVL (class_stats_strategy_by_oid ([c].[class_of]) + 1, 0), 'SAMPLING', 'FULLSCAN') "
+	    "AS VARCHAR (8)) AS [statistics_strategy], "
 	  "CASE "
 	    "WHEN [c].[sub_classes] IS NULL THEN 'NO' "
 	    /* CT_PARTITION_NAME */
@@ -69,7 +67,7 @@ sm_define_view_class_spec (void)
 	  "[c].[comment] AS [comment], "
           "[c].[created_time] AS [created_time], "
           "[c].[updated_time] AS [updated_time], "
-          "[c].[checked_time] AS [checked_time] "
+          "class_last_analyzed_by_oid ([c].[class_of]) AS [checked_time] "
 	"FROM "
 	  /* CT_CLASS_NAME */
 	  "[%s] AS [c], "
