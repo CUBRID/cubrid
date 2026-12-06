@@ -9292,7 +9292,9 @@ static int
 retain_former_ids (SM_TEMPLATE * flat)
 {
   SM_ATTRIBUTE *new_att, *found, *super_new, *super_old;
+  SM_ATTRIBUTE *current_atts;
   SM_CLASS *sclass;
+  bool is_shared;
 
   /* Does this class have a previous representation ? */
   if (flat->current != NULL)
@@ -9378,8 +9380,13 @@ retain_former_ids (SM_TEMPLATE * flat)
 	      /* is it inherited ? */
 	      if (new_att->class_mop != NULL && new_att->class_mop != flat->op)
 		{
+		  /* the template lists shared attributes with the instance ones, a class keeps them apart; a partition
+		   * takes its parent's ids in build_storage_order, and its own could collide with them */
+		  is_shared = (!is_partition && new_att->header.name_space == ID_SHARED_ATTRIBUTE);
+		  current_atts = is_shared ? flat->current->shared : flat->current->attributes;
+
 		  /* look for a matching attribute in the existing representation */
-		  found = find_matching_att (flat->current->attributes, new_att, 0);
+		  found = find_matching_att (current_atts, new_att, 0);
 		  if (found != NULL)
 		    {
 		      /* re-use this attribute */
@@ -9410,13 +9417,14 @@ retain_former_ids (SM_TEMPLATE * flat)
 				   * search the supers original attribute list
 				   * based on the id of the new one
 				   */
-				  super_old = find_matching_att (sclass->attributes, super_new, 1);
+				  super_old =
+				    find_matching_att (is_shared ? sclass->shared : sclass->attributes, super_new, 1);
 				  if (super_old != NULL)
 				    {
 				      if (SM_COMPARE_NAMES (super_old->header.name, new_att->header.name) != 0)
 					{
 					  /* search our old list with the old name */
-					  found = find_matching_att (flat->current->attributes, super_old, 0);
+					  found = find_matching_att (current_atts, super_old, 0);
 					  if (found != NULL)
 					    {
 					      /* found the renamed attribute, reuse id */
@@ -9930,7 +9938,7 @@ assign_attribute_id (SM_CLASS * class_, SM_ATTRIBUTE * attribute, int class_attr
 	    }
 	}
 
-      if (attribute->id)
+      if (attribute->id == -1)
 	{
 	  /* couldn't find an existing one, generate a new one */
 	  attribute->id = class_->att_ids++;
@@ -10172,6 +10180,11 @@ build_storage_order (SM_CLASS * class_, SM_TEMPLATE * flat)
 		{
 		  found = a;
 		  found->id = supatt->id;
+		  /* after DROP COLUMN, the parent's ids can be above this class's own counter */
+		  if (class_->att_ids <= found->id)
+		    {
+		      class_->att_ids = found->id + 1;
+		    }
 
 		  if (prev == NULL)
 		    {
