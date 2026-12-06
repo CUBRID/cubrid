@@ -732,6 +732,29 @@ pt_has_modified_fk_reduced_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * pt_has_modified_split_delete_class () - check whether a class of the DELETEs split off a DELETE has changed
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *
+ *   del_stmt_list(in/out): the split-off DELETEs (del_stmt_list of the DELETE they were split from)
+ *
+ * Note: The split moves these classes out of the specs of the DELETE, so pt_has_modified_class () does not see them.
+ */
+DB_CLASS_MODIFICATION_STATUS
+pt_has_modified_split_delete_class (PT_NODE * del_stmt_list)
+{
+  PT_NODE *del_stmt;
+  DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
+
+  for (del_stmt = del_stmt_list; del_stmt != NULL && status == DB_CLASS_NOT_MODIFIED; del_stmt = del_stmt->next)
+    {
+      /* a rollback decaches every class even when no schema has changed, so compare the CHN instead */
+      status = pt_check_modified_classes (del_stmt->info.delete_.spec->info.spec.flat_entity_list, true);
+    }
+
+  return status;
+}
+
+/*
  * pt_check_modified_classes () - check whether any class of a list has changed since its CHN was recorded
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *

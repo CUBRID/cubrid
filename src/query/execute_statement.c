@@ -7198,6 +7198,7 @@ do_check_for_empty_classes_in_delete (PARSER_CONTEXT * parser, PT_NODE * stateme
   HFID *hfid = NULL;
   bool has_rows = false;
   LC_PREFETCH_FLAGS *flags = NULL;
+  DB_CLASS_MODIFICATION_STATUS cls_status;
 
   /* count the number of new DELETE statements */
   while (node != NULL)
@@ -7265,6 +7266,21 @@ do_check_for_empty_classes_in_delete (PARSER_CONTEXT * parser, PT_NODE * stateme
   /* lock splitted classes with X_LOCK */
   if (locator_lockhint_classes
       (num_classes, (const char **) classes_names, locks, need_subclasses, flags, 1, NULL_LOCK) != LC_CLASSNAME_EXIST)
+    {
+      assert (er_errid () != NO_ERROR);
+      error = er_errid ();
+      goto cleanup;
+    }
+
+  /* with the classes locked, no schema change can come in before the split-off DELETEs run */
+  cls_status = pt_has_modified_split_delete_class (statement->info.delete_.del_stmt_list);
+  if (cls_status == DB_CLASS_MODIFIED)
+    {
+      error = ER_QPROC_INVALID_XASLNODE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto cleanup;
+    }
+  else if (cls_status == DB_CLASS_ERROR)
     {
       assert (er_errid () != NO_ERROR);
       error = er_errid ();
