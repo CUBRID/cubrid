@@ -606,8 +606,12 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
       ws->checks++;
     }
 
-  if (!histogram_bind_fingerprint (parser, statement, &fp, NULL, &ws->memo))
+  if (!histogram_bind_fingerprint (parser, statement, &fp, NULL, &ws->memo, &err))
     {
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
       /* no predicate of the statement is backed by a histogram: the plan cannot depend on the
        * values, and that cannot change while the plan lives */
       ws->state = BIND_VARIANT_STATE_DONE;
@@ -753,9 +757,13 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
 	BIND_FINGERPRINT named;
 
 	buf[0] = '\0';
-	if (histogram_bind_fingerprint (parser, statement, &named, names, &ws->memo))
+	if (histogram_bind_fingerprint (parser, statement, &named, names, &ws->memo, &err))
 	  {
 	    histogram_bind_describe (buf, sizeof (buf), &named, names, (i >= 0) ? &ws->records[i].fp : NULL);
+	  }
+	else if (err != NO_ERROR)
+	  {
+	    return err;
 	  }
 	if (reply.result == BIND_VARIANT_SAME_PLAN && reply.variant != k)
 	  {

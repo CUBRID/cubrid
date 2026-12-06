@@ -200,11 +200,12 @@ typedef struct bind_watch_state BIND_WATCH_STATE;
 bool histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement);
 
 /* the fingerprint of the statement under the values currently bound in parser.
- * return     : false when nothing in the statement can be priced by a histogram
+ * return     : false when nothing in the statement can be priced by a histogram, or on an abort
  * names (out): "alias.column op" label of each predicate, for the log (may be NULL)
- * memo (in/out): the statement's last pricing per predicate, updated (may be NULL) */
+ * memo (in/out): the statement's last pricing per predicate, updated (may be NULL)
+ * error (out): the abort a histogram read was the victim of, else NO_ERROR */
 bool histogram_bind_fingerprint (PARSER_CONTEXT *parser, PT_NODE *statement, BIND_FINGERPRINT *fp,
-				 char (*names)[BIND_WATCH_NAME_LEN], BIND_TERM_MEMO *memo);
+				 char (*names)[BIND_WATCH_NAME_LEN], BIND_TERM_MEMO *memo, int *error);
 
 /* "label then->now, ..." for the log: every predicate of now against ref */
 void histogram_bind_describe (char *buf, size_t size, const BIND_FINGERPRINT *now,

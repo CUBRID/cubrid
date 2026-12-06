@@ -4154,7 +4154,7 @@ sm_get_class_with_statistics (MOP classop)
 	    }
 	  HIST_STATS *histogram = NULL;
 	  int err = stats_get_histogram (classop, &histogram);
-	  if (err == ER_LK_UNILATERALLY_ABORTED)
+	  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (err))
 	    {
 	      /* the abort decached the workspace, class_ included */
 	      return NULL;

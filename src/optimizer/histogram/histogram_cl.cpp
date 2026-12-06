@@ -586,6 +586,8 @@ histogram_collect_clear (HISTOGRAM_COLLECT *hc)
  * name-node annotation makes the statement unnecessary). Client-side single-threaded. */
 static CUB_THREAD_LOCAL_PSR PARSER_CONTEXT *bind_fp_active_parser = NULL;
 static CUB_THREAD_LOCAL_PSR PT_NODE *bind_fp_active_statement = NULL;
+/* the abort a histogram read of the walk was the victim of (it decached the workspace) */
+static CUB_THREAD_LOCAL_PSR int bind_fp_abort_error = NO_ERROR;
 
 struct spec_class_name_ctx
 {
@@ -675,7 +677,7 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
   const char *class_name = histogram_spec_class_name (parser, statement, name);
   const char *attr_name = name->info.name.original;
 
-  if (class_name == NULL || attr_name == NULL)
+  if (class_name == NULL || attr_name == NULL || bind_fp_abort_error != NO_ERROR)
     {
       return NULL;
     }
@@ -695,15 +697,23 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
     }
   if (class_->histogram == NULL)
     {
-      if (stats_get_histogram (classop, &class_->histogram) != NO_ERROR)
+      HIST_STATS *histogram = NULL;
+      int err = stats_get_histogram (classop, &histogram);
+      if (ER_IS_ABORTED_DUE_TO_DEADLOCK (err))
+	{
+	  /* the abort decached the workspace, class_ included */
+	  bind_fp_abort_error = err;
+	  return NULL;
+	}
+      if (err != NO_ERROR)
 	{
 	  /* same contract as sm_get_class_with_statistics (): the histogram is optional and a
 	   * transient fetch failure must not fail the statement */
-	  stats_free_histogram_and_init (class_->histogram);
-	  class_->histogram = NULL;
+	  stats_free_histogram_and_init (histogram);
 	  er_clear ();
 	  return NULL;
 	}
+      class_->histogram = histogram;
     }
   if (class_->histogram == NULL || class_->histogram->attr_ids == NULL)
     {
@@ -3680,6 +3690,7 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
 
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
+  bind_fp_abort_error = NO_ERROR;
 
   (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
 
@@ -3691,14 +3702,17 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
 
 bool
 histogram_bind_fingerprint (PARSER_CONTEXT *parser, PT_NODE *statement, BIND_FINGERPRINT *fp,
-			    char (*names)[BIND_WATCH_NAME_LEN], BIND_TERM_MEMO *memo)
+			    char (*names)[BIND_WATCH_NAME_LEN], BIND_TERM_MEMO *memo, int *error)
 {
   bind_term_ctx cur;
   int i;
+  bool priced;
 
-  assert (fp != NULL);
+  assert (fp != NULL && error != NULL);
   fp->terms = 0;
-  if (!bind_term_vector (parser, statement, &cur, names != NULL, memo))
+  priced = bind_term_vector (parser, statement, &cur, names != NULL, memo);
+  *error = bind_fp_abort_error;
+  if (!priced || *error != NO_ERROR)
     {
       return false;
     }
