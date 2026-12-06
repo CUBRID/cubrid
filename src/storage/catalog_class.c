@@ -146,6 +146,9 @@ static int catcls_insert_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OI
 static int catcls_delete_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p);
 static int catcls_update_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OR_VALUE * old_value, bool * uflag,
 				 UPDATE_INPLACE_STYLE force_in_place);
+static int catcls_match_subset_by_attr_id (THREAD_ENTRY * thread_p, OR_VALUE * subset_p, int n_subset,
+					   DB_SET * old_oid_set_p, int n_old_subset, OID * class_oid_p,
+					   HEAP_SCANCACHE * scan_p, int *old_idx, int *old_keys);
 static int catcls_insert_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid, OID * root_oid,
 				   OID * class_oid, HFID * hfid, HEAP_SCANCACHE * scan);
 static int catcls_delete_instance (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, HFID * hfid,
@@ -5068,6 +5071,86 @@ exit:
 }
 
 /*
+ * catcls_match_subset_by_attr_id () - match the old and the new _db_attribute rows by attr_id
+ *   return: NO_ERROR, or error code
+ *   thread_p(in): thread entry
+ *   subset_p(in): the new rows
+ *   n_subset(in): the number of the new rows
+ *   old_oid_set_p(in): the OIDs of the old rows
+ *   n_old_subset(in): the number of the old rows
+ *   class_oid_p(in): the class of the rows
+ *   scan_p(in): scan cache of the class
+ *   old_idx(out): for each new row, the index of its matching old row, or -1
+ *   old_keys(out): for each old row, -1 when matched
+ */
+static int
+catcls_match_subset_by_attr_id (THREAD_ENTRY * thread_p, OR_VALUE * subset_p, int n_subset, DB_SET * old_oid_set_p,
+				int n_old_subset, OID * class_oid_p, HEAP_SCANCACHE * scan_p, int *old_idx,
+				int *old_keys)
+{
+  ATTR_ID att_id = ct_Attribute.cc_atts[CT_ATTRIBUTE_ATTR_ID_INDEX].ca_id;
+  HEAP_CACHE_ATTRINFO attr_info;
+  RECDES record = RECDES_INITIALIZER;
+  DB_VALUE oid_val;
+  OID *oid_p;
+  int attr_id;
+  int i, k;
+  int error = NO_ERROR;
+
+  if (n_old_subset > 0)
+    {
+      error = heap_attrinfo_start (thread_p, class_oid_p, 1, &att_id, &attr_info);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      for (k = 0; k < n_old_subset; k++)
+	{
+	  error = set_get_element (old_oid_set_p, k, &oid_val);
+	  if (error != NO_ERROR)
+	    {
+	      break;
+	    }
+	  oid_p = db_get_oid (&oid_val);
+	  if (heap_get_visible_version (thread_p, oid_p, class_oid_p, &record, scan_p, COPY, NULL_CHN,
+					HEAP_RECDES_CONSUME_RAW_BYTES) != S_SUCCESS)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      break;
+	    }
+	  error = heap_attrinfo_read_dbvalues (thread_p, oid_p, &record, &attr_info);
+	  if (error != NO_ERROR)
+	    {
+	      break;
+	    }
+	  old_keys[k] = db_get_int (heap_attrinfo_access (att_id, &attr_info));
+	}
+      heap_attrinfo_end (thread_p, &attr_info);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  for (i = 0; i < n_subset; i++)
+    {
+      attr_id = db_get_int (&subset_p[i].sub.value[CT_ATTRIBUTE_ATTR_ID_INDEX].value);
+      old_idx[i] = -1;
+      for (k = 0; k < n_old_subset; k++)
+	{
+	  if (old_keys[k] == attr_id)
+	    {
+	      old_idx[i] = k;
+	      old_keys[k] = -1;
+	      break;
+	    }
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * catcls_update_subset () - Update catalog class subset
  *   return:
  *   thread_p(in): thred entry
@@ -5183,13 +5266,29 @@ catcls_update_subset (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OR_VALUE * ol
 	}
     }
 
-  for (i = 0; i < n_subset; i++)
+  /* Rows are overwritten in list order (the i-th old row takes the i-th new value), so a DDL that drops or inserts
+   * a component before the last one leaves a row OID holding another component. That is harmless only while nothing
+   * outside the catalog tree keeps such an OID, which holds for every class but _db_attribute; its rows are matched
+   * by attr_id. If another class's rows come to be referenced by OID, consider moving every class to key matching. */
+  if (OID_EQ (class_oid_p, &ct_Attribute.cc_classoid))
     {
-      old_idx[i] = (i < n_old_subset) ? i : -1;
+      error = catcls_match_subset_by_attr_id (thread_p, subset_p, n_subset, old_oid_set_p, n_old_subset, class_oid_p,
+					      &scan, old_idx, old_keys);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
     }
-  for (k = 0; k < n_old_subset; k++)
+  else
     {
-      old_keys[k] = (k < n_subset) ? -1 : k;
+      for (i = 0; i < n_subset; i++)
+	{
+	  old_idx[i] = (i < n_old_subset) ? i : -1;
+	}
+      for (k = 0; k < n_old_subset; k++)
+	{
+	  old_keys[k] = (k < n_subset) ? -1 : k;
+	}
     }
 
   for (i = 0; i < n_subset; i++)
