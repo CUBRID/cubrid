@@ -688,6 +688,12 @@ struct pstat_global
 
   UINT64 *global_stats;
 
+  /* Server worker threads count global statistics without a lock prefix in a value array of their own thread entry,
+   * indexed by the entry index. A slot is allocated on the first use and kept until perfmon_finalize; the readers add
+   * all slots to global_stats. Zero slots (before the thread entries exist, or in SA_MODE) count in global_stats. */
+  int n_thread_stats;
+  UINT64 **thread_stats;
+
   int n_trans;
   UINT64 **tran_stats;
 
@@ -846,6 +852,10 @@ extern int perfmon_calc_diff_stats (UINT64 * stats_diff, UINT64 * new_stats, UIN
 extern int perfmon_calc_diff_stats_for_trace (UINT64 * stats_diff, UINT64 * new_stats, UINT64 * old_stats);
 extern int perfmon_initialize (int num_trans);
 extern void perfmon_finalize (void);
+extern int perfmon_initialize_thread_stats (void);
+#if defined (SERVER_MODE)
+extern UINT64 *perfmon_alloc_thread_stats (int index);
+#endif /* SERVER_MODE */
 extern int perfmon_get_number_of_statistic_values (void);
 extern UINT64 *perfmon_allocate_values (void);
 extern char *perfmon_allocate_packed_values_buffer (void);
@@ -1010,6 +1020,97 @@ perfmon_inc_stat_to_global (PERF_STAT_ID psid)
   perfmon_add_stat_to_global (psid, 1);
 }
 
+#if defined (SERVER_MODE)
+/*
+ * perfmon_get_thread_stats () - Get the global statistics slot of the thread entry.
+ *
+ * return	 : The slot, or NULL to count in pstat_Global.global_stats.
+ * thread_p (in) : Thread entry; only the thread that owns the entry writes its slot.
+ */
+STATIC_INLINE UINT64 *
+perfmon_get_thread_stats (THREAD_ENTRY * thread_p)
+{
+  int n_slots = __atomic_load_n (&pstat_Global.n_thread_stats, __ATOMIC_ACQUIRE);
+  UINT64 *slot;
+
+  if (n_slots == 0)
+    {
+      return NULL;
+    }
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  if (thread_p->index < 0 || thread_p->index >= n_slots)
+    {
+      return NULL;
+    }
+
+  slot = __atomic_load_n (&pstat_Global.thread_stats[thread_p->index], __ATOMIC_RELAXED);
+  if (slot == NULL)
+    {
+      slot = perfmon_alloc_thread_stats (thread_p->index);
+    }
+  return slot;
+}
+#endif /* SERVER_MODE */
+
+/*
+ * perfmon_add_to_global () - Add amount to a global statistic value, in the slot of the thread entry if it has one.
+ *
+ * return	 : Void.
+ * slot (in)	 : Slot of the thread entry or NULL.
+ * offset (in)	 : Offset to statistics value.
+ * amount (in)	 : Amount to add.
+ */
+STATIC_INLINE void
+perfmon_add_to_global (UINT64 * slot, int offset, UINT64 amount)
+{
+  if (slot != NULL)
+    {
+      /* the owner is the only writer; the relaxed load and store only keep the readers' loads defined */
+      __atomic_store_n (&slot[offset], __atomic_load_n (&slot[offset], __ATOMIC_RELAXED) + amount, __ATOMIC_RELAXED);
+    }
+  else
+    {
+      ATOMIC_INC_64 (&(pstat_Global.global_stats[offset]), amount);
+    }
+}
+
+/*
+ * perfmon_max_to_global () - Raise a global maximum value, in the slot of the thread entry if it has one.
+ *
+ * return	 : Void.
+ * slot (in)	 : Slot of the thread entry or NULL.
+ * offset (in)	 : Offset to the maximum value.
+ * value (in)	 : New candidate maximum.
+ */
+STATIC_INLINE void
+perfmon_max_to_global (UINT64 * slot, int offset, UINT64 value)
+{
+  UINT64 max_value;
+
+  if (slot != NULL)
+    {
+      if (__atomic_load_n (&slot[offset], __ATOMIC_RELAXED) < value)
+	{
+	  __atomic_store_n (&slot[offset], value, __ATOMIC_RELAXED);
+	}
+      return;
+    }
+
+  do
+    {
+      max_value = ATOMIC_LOAD_64 (&pstat_Global.global_stats[offset]);
+      if (max_value >= value)
+	{
+	  /* No need to change max value. */
+	  break;
+	}
+    }
+  while (!ATOMIC_CAS_64 (&pstat_Global.global_stats[offset], max_value, value));
+}
+
 /*
  * perfmon_add_at_offset () - Add amount to statistic in global/local at offset.
  *
@@ -1024,12 +1125,16 @@ perfmon_add_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 amount)
 #if defined (SERVER_MODE) || defined (SA_MODE)
   int tran_index;
 #endif /* SERVER_MODE || SA_MODE */
+  UINT64 *slot = NULL;
 
   assert (offset >= 0 && offset < pstat_Global.n_stat_values);
   assert (pstat_Global.initialized);
 
   /* Update global statistic. */
-  ATOMIC_INC_64 (&(pstat_Global.global_stats[offset]), amount);
+#if defined (SERVER_MODE)
+  slot = perfmon_get_thread_stats (thread_p);
+#endif /* SERVER_MODE */
+  perfmon_add_to_global (slot, offset, amount);
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
@@ -1169,8 +1274,8 @@ perfmon_set_at_offset (THREAD_ENTRY * thread_p, int offset, int statval, bool al
   assert (offset >= 0 && offset < pstat_Global.n_stat_values);
   assert (pstat_Global.initialized);
 
-  /* Update global statistic. */
-  ATOMIC_TAS_64 (&(pstat_Global.global_stats[offset]), statval);
+  /* Update global statistic. A set value does not need the lock prefix of an exchange. */
+  __atomic_store_n (&(pstat_Global.global_stats[offset]), (UINT64) statval, __ATOMIC_RELAXED);
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
@@ -1219,8 +1324,8 @@ perfmon_set_at_offset_to_global (int offset, int statval)
   assert (offset >= 0 && offset < pstat_Global.n_stat_values);
   assert (pstat_Global.initialized);
 
-  /* Update global statistic. */
-  ATOMIC_TAS_64 (&(pstat_Global.global_stats[offset]), statval);
+  /* Update global statistic. A set value does not need the lock prefix of an exchange. */
+  __atomic_store_n (&(pstat_Global.global_stats[offset]), (UINT64) statval, __ATOMIC_RELAXED);
 }
 
 /*
@@ -1255,10 +1360,10 @@ perfmon_time_stat (THREAD_ENTRY * thread_p, PERF_STAT_ID psid, UINT64 timediff)
 STATIC_INLINE void
 perfmon_time_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 timediff)
 {
-  /* Update global statistics */
+  UINT64 *slot = NULL;
+#if defined (SERVER_MODE) || defined (SA_MODE)
   UINT64 *statvalp = NULL;
   UINT64 max_time;
-#if defined (SERVER_MODE) || defined (SA_MODE)
   int tran_index;
 #endif /* SERVER_MODE || SA_MODE */
 
@@ -1266,19 +1371,12 @@ perfmon_time_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 timediff)
   assert (pstat_Global.initialized);
 
   /* Update global statistics. */
-  statvalp = pstat_Global.global_stats + offset;
-  ATOMIC_INC_64 (PSTAT_COUNTER_TIMER_COUNT_VALUE (statvalp), 1ULL);
-  ATOMIC_INC_64 (PSTAT_COUNTER_TIMER_TOTAL_TIME_VALUE (statvalp), timediff);
-  do
-    {
-      max_time = ATOMIC_LOAD_64 (PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (statvalp));
-      if (max_time >= timediff)
-	{
-	  /* No need to change max_time. */
-	  break;
-	}
-    }
-  while (!ATOMIC_CAS_64 (PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (statvalp), max_time, timediff));
+#if defined (SERVER_MODE)
+  slot = perfmon_get_thread_stats (thread_p);
+#endif /* SERVER_MODE */
+  perfmon_add_to_global (slot, offset, 1ULL);
+  perfmon_add_to_global (slot, offset + 1, timediff);
+  perfmon_max_to_global (slot, offset + 2, timediff);
   /* Average is not computed here. */
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -1348,11 +1446,11 @@ perfmon_time_bulk_stat (THREAD_ENTRY * thread_p, PERF_STAT_ID psid, UINT64 timed
 STATIC_INLINE void
 perfmon_time_bulk_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 timediff, UINT64 count)
 {
-  /* Update global statistics */
-  UINT64 *statvalp = NULL;
-  UINT64 max_time;
+  UINT64 *slot = NULL;
   UINT64 time_per_unit;
 #if defined (SERVER_MODE) || defined (SA_MODE)
+  UINT64 *statvalp = NULL;
+  UINT64 max_time;
   int tran_index;
 #endif /* SERVER_MODE || SA_MODE */
 
@@ -1366,19 +1464,12 @@ perfmon_time_bulk_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 timedif
   time_per_unit = timediff / count;
 
   /* Update global statistics. */
-  statvalp = pstat_Global.global_stats + offset;
-  ATOMIC_INC_64 (PSTAT_COUNTER_TIMER_COUNT_VALUE (statvalp), count);
-  ATOMIC_INC_64 (PSTAT_COUNTER_TIMER_TOTAL_TIME_VALUE (statvalp), timediff);
-  do
-    {
-      max_time = ATOMIC_LOAD_64 (PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (statvalp));
-      if (max_time >= time_per_unit)
-	{
-	  /* No need to change max_time. */
-	  break;
-	}
-    }
-  while (!ATOMIC_CAS_64 (PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (statvalp), max_time, time_per_unit));
+#if defined (SERVER_MODE)
+  slot = perfmon_get_thread_stats (thread_p);
+#endif /* SERVER_MODE */
+  perfmon_add_to_global (slot, offset, count);
+  perfmon_add_to_global (slot, offset + 1, timediff);
+  perfmon_max_to_global (slot, offset + 2, time_per_unit);
   /* Average is not computed here. */
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
