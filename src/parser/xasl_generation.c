@@ -209,6 +209,7 @@ static int mmddyyyyhhmissms (const DB_DATETIME * datetime, char *buf, int buflen
 static char *host_var_name (unsigned int custom_print);
 #endif
 static bool pt_check_current_value_by_oid (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_check_class_stats_by_oid_arg (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_table_compatible_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_info, int *continue_walk);
 static int pt_table_compatible (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * spec);
 static TABLE_INFO *pt_table_info_alloc (void);
@@ -11507,6 +11508,47 @@ pt_check_current_value_by_oid (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_check_class_stats_by_oid_arg () - Checks that the argument of class_last_analyzed_by_oid and
+ *	  class_stats_strategy_by_oid is _db_class.class_of, as pt_check_current_value_by_oid () checks its own
+ *	  The functions are internal: only the db_class and information_schema.tables view specs call them. The
+ *	  server fixes the page of the OID, and a class_of value is in the root heap, whose pages are not freed.
+ *   return: true if the argument is class_of of a _db_class scan; otherwise, false with an error set
+ *   parser(in):
+ *   node(in): the node to check
+ */
+static bool
+pt_check_class_stats_by_oid_arg (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *arg = node->info.expr.arg1;
+  SYMBOL_INFO *symbols;
+  TABLE_INFO *table_info = NULL;
+  PT_NODE *entity = NULL;
+
+  /* the spec of the argument may be in an enclosing scope, as in a correlated subquery */
+  if (arg->node_type == PT_NAME && !PT_IS_OID_NAME (arg)
+      && pt_str_compare (arg->info.name.original, "class_of", CASE_INSENSITIVE) == 0)
+    {
+      for (symbols = parser->symbols; symbols != NULL && table_info == NULL; symbols = symbols->stack)
+	{
+	  table_info = pt_find_table_info (arg->info.name.spec_id, symbols->table_info);
+	}
+    }
+  if (table_info != NULL && table_info->class_spec != NULL)
+    {
+      entity = table_info->class_spec->info.spec.flat_entity_list;
+    }
+
+  if (entity == NULL || entity->next != NULL || entity->info.name.db_object != sm_find_class (CT_CLASS_NAME))
+    {
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_ALLOWED_HERE,
+		  pt_show_binopcode (node->info.expr.op));
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * pt_to_regu_variable () - converts a parse expression tree to regu_variables
  *   return:
  *   parser(in):
@@ -12174,7 +12216,9 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		       || node->info.expr.op == PT_ESTIMATED_AVG_ROW_LENGTH
 		       || node->info.expr.op == PT_ESTIMATED_DATA_LENGTH
 		       || node->info.expr.op == PT_ESTIMATED_DATA_FREE
-		       || node->info.expr.op == PT_SENSITIVITY_LABEL_GRADE_LEVEL)
+		       || node->info.expr.op == PT_SENSITIVITY_LABEL_GRADE_LEVEL
+		       || node->info.expr.op == PT_CLASS_LAST_ANALYZED_BY_OID
+		       || node->info.expr.op == PT_CLASS_STATS_STRATEGY_BY_OID)
 		{
 		  r1 = NULL;
 		  r2 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
@@ -13466,6 +13510,20 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
 		    }
 		  /* else: no scan context (e.g., INSERT VALUES), flag not needed */
+		  break;
+
+		case PT_CLASS_LAST_ANALYZED_BY_OID:
+		case PT_CLASS_STATS_STRATEGY_BY_OID:
+		  if (!pt_check_class_stats_by_oid_arg (parser, node))
+		    {
+		      break;
+		    }
+		  regu = pt_make_regu_arith (r1, r2, NULL, node->info.expr.op == PT_CLASS_LAST_ANALYZED_BY_OID
+					     ? T_CLASS_LAST_ANALYZED_BY_OID : T_CLASS_STATS_STRATEGY_BY_OID, domain);
+		  if (parser->parent_proc_xasl != NULL)
+		    {
+		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
+		    }
 		  break;
 
 		case PT_EXEC_STATS:
