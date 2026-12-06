@@ -890,6 +890,7 @@ namespace cubload
     if (!m_session.get_args ().syntax_check)
       {
 	bool is_record_valid = true;
+	bool is_rejected_after_prepare = false;
 	heap_pending_record record;
 
 	if (m_error_handler.current_line_has_error ())
@@ -907,6 +908,7 @@ namespace cubload
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_PARTITIONED_CLASS_NOT_SUPPORTED, 0);
 	    m_error_handler.on_failure ();
 	    is_record_valid = false;
+	    is_rejected_after_prepare = true;
 	  }
 	else if (m_pcontext_loaded)
 	  {
@@ -918,6 +920,7 @@ namespace cubload
 	      {
 		m_error_handler.on_failure ();
 		is_record_valid = false;
+		is_rejected_after_prepare = true;
 	      }
 	  }
 
@@ -931,6 +934,14 @@ namespace cubload
 	if (!is_record_valid)
 	  {
 	    m_error_handler.set_error_on_current_line (false);
+	    // prepare_record () adopted the row's LOB slots; hand them back so the batch deletes the chains.
+	    if (is_rejected_after_prepare
+		&& m_session.internal_lob_release_record_slots (*m_thread_ref, &record.get_recdes ()) != NO_ERROR)
+	      {
+		m_error_handler.on_failure ();
+		clear_db_values ();
+		return;
+	      }
 	  }
 	else
 	  {
