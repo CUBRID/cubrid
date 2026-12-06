@@ -4152,15 +4152,22 @@ sm_get_class_with_statistics (MOP classop)
 	    {
 	      return NULL;
 	    }
-	  int err = stats_get_histogram (classop, &class_->histogram);
+	  HIST_STATS *histogram = NULL;
+	  int err = stats_get_histogram (classop, &histogram);
+	  if (err == ER_LK_UNILATERALLY_ABORTED)
+	    {
+	      /* the abort decached the workspace, class_ included */
+	      return NULL;
+	    }
 	  if (err != NO_ERROR)
 	    {
 	      /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE
 	       * rewriting _db_histogram) must not fail the query -- proceed without it */
-	      stats_free_histogram_and_init (class_->histogram);
-	      class_->histogram = NULL;
+	      stats_free_histogram_and_init (histogram);
+	      histogram = NULL;
 	      er_clear ();
 	    }
+	  class_->histogram = histogram;
 	}
     }
 
