@@ -6880,6 +6880,8 @@ scan_index_nl_batch_keep_first (SCAN_ID * scan_id)
     {
       return false;
     }
+  /* the pass skips S_BEFORE of scan_next_index_scan (): it keeps the heap page as one started there does */
+  isidp->scan_cache.cache_last_fix_page = (isidp->keep_heap_page && !scan_id->mvcc_select_lock_needed);
   scan_id->position = S_ON;
   isidp->curr_oidno = -1;
 
