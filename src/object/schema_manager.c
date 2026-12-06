@@ -9910,7 +9910,7 @@ assign_attribute_id (SM_CLASS * class_, SM_ATTRIBUTE * attribute, int class_attr
 	    }
 	}
 
-      if (attribute->id)
+      if (attribute->id == -1)
 	{
 	  /* couldn't find an existing one, generate a new one */
 	  attribute->id = class_->att_ids++;
@@ -10152,6 +10152,11 @@ build_storage_order (SM_CLASS * class_, SM_TEMPLATE * flat)
 		{
 		  found = a;
 		  found->id = supatt->id;
+		  /* after DROP COLUMN, the parent's ids can be above this class's own counter */
+		  if (class_->att_ids <= found->id)
+		    {
+		      class_->att_ids = found->id + 1;
+		    }
 
 		  if (prev == NULL)
 		    {
