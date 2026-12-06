@@ -1574,7 +1574,9 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Last Error
+1433 The out-of-row value with head OOS OID %1$d|%2$d|%3$d of the change logged at %4$lld|%5$d cannot be read from the log or the OOS file for CDC or flashback.
+
+1434 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

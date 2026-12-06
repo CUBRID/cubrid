@@ -376,8 +376,14 @@ namespace cubthread
 	OID oid;
 	LOG_LSA identity_stamp;
 	bool reused = false;
+	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
       std::vector<oos_published_ref> oos_oids;
+
+      /* OOS value chains of the row version the current UPDATE or DELETE replaces, and the row they belong to.
+       * The supplemental log of that DML copies their values (LOG_SUPPLEMENT_OOS_COPY). */
+      std::vector<oos_published_ref> supp_oos_old_refs;
+      OID supp_oos_old_owner = OID_INITIALIZER;
 
 
       bool m_is_private_lru_enabled;
