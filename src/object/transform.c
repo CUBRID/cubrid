@@ -439,91 +439,104 @@ CT_CLASS ct_Class = {
   CT_CLASS_NAME,
   OID_INITIALIZER,
   (sizeof (ct_class_atts) / sizeof (ct_class_atts[0])),
-  ct_class_atts
+  ct_class_atts,
+  -1
 };
 
 CT_CLASS ct_Attribute = {
   CT_ATTRIBUTE_NAME,
   OID_INITIALIZER,
   (sizeof (ct_attribute_atts) / sizeof (ct_attribute_atts[0])),
-  ct_attribute_atts
+  ct_attribute_atts,
+  CT_ATTRIBUTE_ATTR_ID_INDEX
 };
 
 CT_CLASS ct_Attrid = {
   NULL,
   OID_INITIALIZER,
   (sizeof (ct_attrid_atts) / sizeof (ct_attrid_atts[0])),
-  ct_attrid_atts
+  ct_attrid_atts,
+  -1
 };
 
 CT_CLASS ct_Domain = {
   CT_DOMAIN_NAME,
   OID_INITIALIZER,
   (sizeof (ct_domain_atts) / sizeof (ct_domain_atts[0])),
-  ct_domain_atts
+  ct_domain_atts,
+  -1
 };
 
 CT_CLASS ct_Method = {
   CT_METHOD_NAME,
   OID_INITIALIZER,
   (sizeof (ct_method_atts) / sizeof (ct_method_atts[0])),
-  ct_method_atts
+  ct_method_atts,
+  -1
 };
 
 CT_CLASS ct_Methsig = {
   CT_METHSIG_NAME,
   OID_INITIALIZER,
   (sizeof (ct_methsig_atts) / sizeof (ct_methsig_atts[0])),
-  ct_methsig_atts
+  ct_methsig_atts,
+  -1
 };
 
 CT_CLASS ct_Metharg = {
   CT_METHARG_NAME,
   OID_INITIALIZER,
   (sizeof (ct_metharg_atts) / sizeof (ct_metharg_atts[0])),
-  ct_metharg_atts
+  ct_metharg_atts,
+  -1
 };
 
 CT_CLASS ct_Methfile = {
   CT_METHFILE_NAME,
   OID_INITIALIZER,
   (sizeof (ct_methfile_atts) / sizeof (ct_methfile_atts[0])),
-  ct_methfile_atts
+  ct_methfile_atts,
+  -1
 };
 
 CT_CLASS ct_Queryspec = {
   CT_QUERYSPEC_NAME,
   OID_INITIALIZER,
   (sizeof (ct_queryspec_atts) / sizeof (ct_queryspec_atts[0])),
-  ct_queryspec_atts
+  ct_queryspec_atts,
+  -1
 };
 
 CT_CLASS ct_Partition = {
   CT_PARTITION_NAME,
   OID_INITIALIZER,
   (sizeof (ct_partition_atts) / sizeof (ct_partition_atts[0])),
-  ct_partition_atts
+  ct_partition_atts,
+  -1
 };
 
 CT_CLASS ct_Resolution = {
   NULL,
   OID_INITIALIZER,
   (sizeof (ct_resolution_atts) / sizeof (ct_resolution_atts[0])),
-  ct_resolution_atts
+  ct_resolution_atts,
+  -1
 };
 
 CT_CLASS ct_Index = {
   CT_INDEX_NAME,
   OID_INITIALIZER,
   (sizeof (ct_index_atts) / sizeof (ct_index_atts[0])),
-  ct_index_atts
+  ct_index_atts,
+  -1
 };
 
 CT_CLASS ct_Indexkey = {
   CT_INDEXKEY_NAME,
   OID_INITIALIZER,
   (sizeof (ct_indexkey_atts) / sizeof (ct_indexkey_atts[0])),
-  ct_indexkey_atts
+  ct_indexkey_atts,
+  -1
 };
 
 

@@ -36,15 +36,16 @@ static int find_component (const PT_MISC_TYPE kind, const char *name, const AU_F
 static int find_attribute (const char *class_name, const char *att_name, MOP *class_mop, SM_CLASS **class_,
 			   SM_ATTRIBUTE **att);
 static bool is_label_allowed (SM_CLASS *class_);
-static int find_label (MOP class_mop, const int attr_id, DB_OBJECT **label);
+static int find_attribute_row (SM_CLASS *class_, SM_ATTRIBUTE *att, DB_OBJECT **attr_row);
+static int find_label (SM_CLASS *class_, SM_ATTRIBUTE *att, DB_OBJECT **attr_row, DB_OBJECT **label);
 static int put_components (DB_OTMPL *obj_tmpl, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJECT *source);
 static int put_labeled_by (DB_OTMPL *obj_tmpl);
-static int create_label (MOP class_mop, const int attr_id, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJECT *source);
+static int create_label (DB_OBJECT *attr_row, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJECT *source);
 static int replace_label (DB_OBJECT *label, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJECT *source);
 static int drop_label (DB_OBJECT *label);
 static bool has_attribute_id (SM_ATTRIBUTE *att_list, const int attr_id);
-static int find_label_by_name (const char *class_name, const char *att_name, MOP *class_mop, SM_CLASS **class_,
-			       SM_ATTRIBUTE **att, DB_OBJECT **label);
+static int find_label_by_name (const char *class_name, const char *att_name, SM_CLASS **class_, SM_ATTRIBUTE **att,
+			       DB_OBJECT **attr_row, DB_OBJECT **label);
 
 /*
  * get_component_class_name () - the catalog class that holds the grades, the info_types or the sources
@@ -614,25 +615,86 @@ is_label_allowed (SM_CLASS *class_)
 }
 
 /*
- * find_label () - find the label of an attribute to create, replace or drop it
+ * find_attribute_row () - find the _db_attribute row of an attribute
  *   return: error code
- *   class_mop(in): the class
- *   attr_id(in): the attribute id
- *   label(out): the label, or NULL when the attribute has none
- *
- * Note: the lookup X-locks the label and ignores the snapshot: it waits for an uncommitted create or drop.
+ *   class_(in): the class structure
+ *   att(in): the attribute
+ *   attr_row(out): the row
  */
 static int
-find_label (MOP class_mop, const int attr_id, DB_OBJECT **label)
+find_attribute_row (SM_CLASS *class_, SM_ATTRIBUTE *att, DB_OBJECT **attr_row)
 {
-  DB_OBJECT *label_class;
-  DB_VALUE value[2];
-  DB_VALUE *value_ptrs[2] = { &value[0], &value[1] };
-  const char *search_attrs[2] = { "class_of", "attr_id" };
+  const char *class_keys[2] = { "class_name", "owner" };
+  const char *attr_keys[3] = { "class_of", "attr_name", "attr_type" };
+  DB_VALUE class_values[2], attr_values[3];
+  DB_VALUE *class_value_ptrs[2] = { &class_values[0], &class_values[1] };
+  DB_VALUE *attr_value_ptrs[3] = { &attr_values[0], &attr_values[1], &attr_values[2] };
+  DB_OBJECT *class_catalog, *attr_catalog, *class_row;
   int error = NO_ERROR;
   int save;
 
+  *attr_row = NULL;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  class_catalog = db_find_class (CT_CLASS_NAME);
+  attr_catalog = db_find_class (CT_ATTRIBUTE_NAME);
+  if (class_catalog == NULL || attr_catalog == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto end;
+    }
+
+  db_make_string (&class_values[0], sm_remove_qualifier_name (sm_ch_name ((MOBJ) class_)));
+  db_make_object (&class_values[1], class_->owner);
+  class_row = db_find_multi_unique_catalog (class_catalog, 2, (char **) class_keys, class_value_ptrs);
+  if (class_row == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto end;
+    }
+
+  db_make_object (&attr_values[0], class_row);
+  db_make_string (&attr_values[1], att->header.name);
+  /* attr_type 0: INSTANCE ATTRIBUTE */
+  db_make_int (&attr_values[2], 0);
+  *attr_row = db_find_multi_unique_catalog (attr_catalog, 3, (char **) attr_keys, attr_value_ptrs);
+  if (*attr_row == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+end:
+  AU_RESTORE (save);
+
+  return error;
+}
+
+/*
+ * find_label () - find the label of an attribute to create, replace or drop it
+ *   return: error code
+ *   class_(in): the class structure
+ *   att(in): the attribute
+ *   attr_row(out): the _db_attribute row of the attribute
+ *   label(out): the label, or NULL when the attribute has none
+ *
+ * Note: the lookup locks the label and ignores the snapshot: it waits for an uncommitted create or drop.
+ */
+static int
+find_label (SM_CLASS *class_, SM_ATTRIBUTE *att, DB_OBJECT **attr_row, DB_OBJECT **label)
+{
+  DB_OBJECT *label_class;
+  DB_VALUE value;
+  int error;
+  int save;
+
   *label = NULL;
+
+  error = find_attribute_row (class_, att, attr_row);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   AU_SAVE_AND_DISABLE (save);
 
@@ -643,14 +705,18 @@ find_label (MOP class_mop, const int attr_id, DB_OBJECT **label)
       goto end;
     }
 
-  db_make_object (&value[0], class_mop);
-  db_make_int (&value[1], attr_id);
+  db_make_object (&value, *attr_row);
 
-  *label = db_find_multi_unique_for_update (label_class, 2, (char **) search_attrs, value_ptrs);
+  *label = obj_find_unique (label_class, "attr_of", &value, AU_FETCH_UPDATE);
   if (*label == NULL)
     {
-      /* no error is left when the attribute has no label */
-      error = er_errid ();
+      ASSERT_ERROR_AND_SET (error);
+      if (error == ER_OBJ_OBJECT_NOT_FOUND)
+	{
+	  /* no error is left when the attribute has no label */
+	  er_clear ();
+	  error = NO_ERROR;
+	}
     }
 
 end:
@@ -722,14 +788,13 @@ put_labeled_by (DB_OTMPL *obj_tmpl)
 /*
  * create_label () - create the label of an attribute
  *   return: error code
- *   class_mop(in): the class
- *   attr_id(in): the attribute id
+ *   attr_row(in): the _db_attribute row of the attribute
  *   grade(in): the grade
  *   info_type(in): the info_type, or NULL
  *   source(in): the source, or NULL
  */
 static int
-create_label (MOP class_mop, const int attr_id, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJECT *source)
+create_label (DB_OBJECT *attr_row, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJECT *source)
 {
   DB_OBJECT *label_class;
   DB_OBJECT *label;
@@ -754,15 +819,8 @@ create_label (MOP class_mop, const int attr_id, DB_OBJECT *grade, DB_OBJECT *inf
       goto end;
     }
 
-  db_make_object (&value, class_mop);
-  error = dbt_put_internal (obj_tmpl, "class_of", &value);
-  if (error != NO_ERROR)
-    {
-      goto end;
-    }
-
-  db_make_int (&value, attr_id);
-  error = dbt_put_internal (obj_tmpl, "attr_id", &value);
+  db_make_object (&value, attr_row);
+  error = dbt_put_internal (obj_tmpl, "attr_of", &value);
   if (error != NO_ERROR)
     {
       goto end;
@@ -908,6 +966,7 @@ int
 sensitivity_label_drop_all (MOP class_mop, SM_CLASS *class_, DB_NAMELIST **dropped)
 {
   SM_ATTRIBUTE *att;
+  DB_OBJECT *attr_row;
   DB_OBJECT *label;
   int error;
 
@@ -919,7 +978,7 @@ sensitivity_label_drop_all (MOP class_mop, SM_CLASS *class_, DB_NAMELIST **dropp
 
   for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
-      error = find_label (class_mop, att->id, &label);
+      error = find_label (class_, att, &attr_row, &label);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -984,6 +1043,7 @@ int
 sensitivity_label_drop_of_removed_attributes (MOP class_mop, SM_CLASS *class_, SM_TEMPLATE *flat)
 {
   SM_ATTRIBUTE *att;
+  DB_OBJECT *attr_row;
   DB_OBJECT *label;
   int error;
 
@@ -1000,7 +1060,7 @@ sensitivity_label_drop_of_removed_attributes (MOP class_mop, SM_CLASS *class_, S
 	  continue;
 	}
 
-      error = find_label (class_mop, att->id, &label);
+      error = find_label (class_, att, &attr_row, &label);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -1047,9 +1107,9 @@ sensitivity_label_drop_of_dropped_class (SM_CLASS *class_)
   /* bind the class name, not the class object: with the plan cache off, a class object fails to coerce to the domain
    * of its host variable */
   db_make_string (&value, sm_ch_name ((MOBJ) class_));
-  error = db_execute_internal_query ("DELETE FROM [" CT_SENSITIVITY_LABEL_NAME "] WHERE [class_of] IN "
-				     "(SELECT [class_of] FROM [" CT_CLASS_NAME "] WHERE [unique_name] = ?)",
-				     &value, 1, NULL);
+  error = db_execute_internal_query ("DELETE FROM [" CT_SENSITIVITY_LABEL_NAME "] WHERE [attr_of] IN "
+				     "(SELECT [a] FROM [" CT_CLASS_NAME "] [c], [" CT_ATTRIBUTE_NAME "] [a] "
+				     "WHERE [c].[unique_name] = ? AND [a].[class_of] = [c])", &value, 1, NULL);
 
   AU_RESTORE (save);
 
@@ -1061,24 +1121,25 @@ sensitivity_label_drop_of_dropped_class (SM_CLASS *class_)
  *   return: error code
  *   class_name(in): the class name
  *   att_name(in): the attribute name
- *   class_mop(out): the class
  *   class_(out): the class structure
  *   att(out): the attribute
+ *   attr_row(out): the _db_attribute row of the attribute
  *   label(out): the label, or NULL when the attribute has none
  */
 static int
-find_label_by_name (const char *class_name, const char *att_name, MOP *class_mop, SM_CLASS **class_,
-		    SM_ATTRIBUTE **att, DB_OBJECT **label)
+find_label_by_name (const char *class_name, const char *att_name, SM_CLASS **class_, SM_ATTRIBUTE **att,
+		    DB_OBJECT **attr_row, DB_OBJECT **label)
 {
+  MOP class_mop;
   int error;
 
-  error = find_attribute (class_name, att_name, class_mop, class_, att);
+  error = find_attribute (class_name, att_name, &class_mop, class_, att);
   if (error != NO_ERROR)
     {
       return error;
     }
 
-  return find_label (*class_mop, (*att)->id, label);
+  return find_label (*class_, *att, attr_row, label);
 }
 
 /*
@@ -1095,13 +1156,13 @@ int
 sensitivity_label_create_on_attribute (const char *class_name, const char *att_name, DB_OBJECT *grade,
 				       DB_OBJECT *info_type, DB_OBJECT *source, const bool or_replace)
 {
+  DB_OBJECT *attr_row;
   DB_OBJECT *label;
-  MOP class_mop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *att;
   int error;
 
-  error = find_label_by_name (class_name, att_name, &class_mop, &class_, &att, &label);
+  error = find_label_by_name (class_name, att_name, &class_, &att, &attr_row, &label);
   if (error != NO_ERROR)
     {
       return error;
@@ -1115,7 +1176,7 @@ sensitivity_label_create_on_attribute (const char *class_name, const char *att_n
 	  return error;
 	}
 
-      return create_label (class_mop, att->id, grade, info_type, source);
+      return create_label (attr_row, grade, info_type, source);
     }
 
   if (or_replace)
@@ -1136,13 +1197,13 @@ sensitivity_label_create_on_attribute (const char *class_name, const char *att_n
 int
 sensitivity_label_drop_on_attribute (const char *class_name, const char *att_name)
 {
+  DB_OBJECT *attr_row;
   DB_OBJECT *label;
-  MOP class_mop;
   SM_CLASS *class_;
   SM_ATTRIBUTE *att;
   int error;
 
-  error = find_label_by_name (class_name, att_name, &class_mop, &class_, &att, &label);
+  error = find_label_by_name (class_name, att_name, &class_, &att, &attr_row, &label);
   if (error != NO_ERROR)
     {
       return error;
