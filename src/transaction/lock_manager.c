@@ -328,6 +328,16 @@ struct lk_WFG_edge
   INT64 edge_wait_stime;
   LK_ENTRY *holder;
   LK_ENTRY *waiter;
+  LK_RES_KEY res_key;		/* the resource holder and waiter are on */
+};
+
+/* a lock of a deadlock cycle, for the event log */
+typedef struct lk_deadlock_log_entry LK_DEADLOCK_LOG_ENTRY;
+struct lk_deadlock_log_entry
+{
+  LK_ENTRY *entry;		/* followed only once found on the resource again: the owner may release it */
+  int tran_index;
+  LK_RES_KEY res_key;
 };
 
 typedef struct lk_deadlock_victim LK_DEADLOCK_VICTIM;
@@ -344,7 +354,7 @@ struct lk_deadlock_victim
   /* for event log */
   bool log_trunc;
   int log_num_entries;		/* # of entries */
-  LK_ENTRY **log_entries;	/* entries that cause deadlock */
+  LK_DEADLOCK_LOG_ENTRY *log_entries;	/* entries that cause deadlock */
 };
 
 /* a cycle cut at a transaction whose wake is deferred, and the wake to send it */
@@ -775,7 +785,8 @@ static LK_ENTRY *lock_find_class_entry (int tran_index, const OID * class_oid, L
 
 static void lock_event_log_tran_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index);
 static void lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, bool log_trunc,
-					   int log_num_entries, LK_ENTRY ** log_entries);
+					   int log_num_entries, LK_DEADLOCK_LOG_ENTRY * log_entries);
+static bool lock_res_has_entry (const LK_RES * res_ptr, const LK_ENTRY * entry, int tran_index);
 static void lock_event_log_blocked_lock (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * entry);
 static void lock_event_log_blocking_locks (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * wait_entry);
 static void lock_event_log_lock_info (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * entry,
@@ -5950,6 +5961,7 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
   lk_Gl.TWFG_edge[alloc_idx].edge_wait_stime = edge_wait_stime;
   lk_Gl.TWFG_edge[alloc_idx].holder = holder;
   lk_Gl.TWFG_edge[alloc_idx].waiter = waiter;
+  lk_Gl.TWFG_edge[alloc_idx].res_key = holder->res_head->key;
 
   /* connect the WFG edge into WFG */
   lk_Gl.TWFG_edge[alloc_idx].next = lk_Gl.TWFG_node[from_tran_index].first_edge;
@@ -6063,8 +6075,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   int client_pid;
   int next_node;
   int log_max_entries, log_num_entries;
-  LK_ENTRY **log_entries;
-  LK_ENTRY *holder, *waiter;
+  LK_DEADLOCK_LOG_ENTRY *log_entries;
+  LK_WFG_EDGE *edge;
   int victim_tran_index;
   int tran_log_count, victim_tran_log_count;
 
@@ -6357,19 +6369,22 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	}
 
       log_num_entries = 0;
-      log_entries = (LK_ENTRY **) malloc (sizeof (LK_ENTRY *) * log_max_entries);
+      log_entries = (LK_DEADLOCK_LOG_ENTRY *) malloc (sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
 
       if (log_entries != NULL)
 	{
 	  for (v = s;;)
 	    {
-	      holder = TWFG_edge[TWFG_node[v].current].holder;
-	      waiter = TWFG_edge[TWFG_node[v].current].waiter;
+	      edge = &TWFG_edge[TWFG_node[v].current];
 
-	      assert (holder != NULL && waiter != NULL);
+	      assert (edge->holder != NULL && edge->waiter != NULL);
 
-	      log_entries[log_num_entries++] = holder;
-	      log_entries[log_num_entries++] = waiter;
+	      log_entries[log_num_entries].entry = edge->holder;
+	      log_entries[log_num_entries].tran_index = edge->to_tran_index;
+	      log_entries[log_num_entries++].res_key = edge->res_key;
+	      log_entries[log_num_entries].entry = edge->waiter;
+	      log_entries[log_num_entries].tran_index = v;
+	      log_entries[log_num_entries++].res_key = edge->res_key;
 
 	      if (v == t || log_num_entries >= log_max_entries)
 		break;
@@ -12267,6 +12282,33 @@ lock_event_log_tran_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_inde
 }
 
 /*
+ * lock_res_has_entry - whether entry is on res_ptr as tran_index's lock, with res_ptr->res_mutex held
+ *
+ * Note: entry is only compared: it may have been released, or reused by another transaction.
+ */
+static bool
+lock_res_has_entry (const LK_RES * res_ptr, const LK_ENTRY * entry, int tran_index)
+{
+  const LK_ENTRY *e;
+
+  for (e = res_ptr->holder; e != NULL; e = e->next)
+    {
+      if (e == entry)
+	{
+	  return e->tran_index == tran_index;
+	}
+    }
+  for (e = res_ptr->waiter; e != NULL; e = e->next)
+    {
+      if (e == entry)
+	{
+	  return e->tran_index == tran_index;
+	}
+    }
+  return false;
+}
+
+/*
  * lock_event_log_deadlock_locks - dump locks that caused deadlocks to event log file
  *   return: void
  *   thread_p(in): thread
@@ -12274,21 +12316,22 @@ lock_event_log_tran_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_inde
  *   tran_index(in): transaction index selected as victim
  *   log_trunc(in): is the entries truncated
  *   log_num_entries(in): number of the entries
- *   log_entries(in): entries
+ *   log_entries(in): entries, holder and waiter alternately
  *
  *   note: for deadlock
  */
 static void
 lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, bool log_trunc,
-			       int log_num_entries, LK_ENTRY ** log_entries)
+			       int log_num_entries, LK_DEADLOCK_LOG_ENTRY * log_entries)
 {
   const char *prog, *user, *host;
   int pid;
   int max_num_locks;
-  int rv, i, indent = 2;
-  LK_TRAN_LOCK *tran_lock;
+  int i, indent = 2;
+  LK_RES *res_ptr;
   const char *lock_name;
   LK_ENTRY *entry;
+  LK_DEADLOCK_LOG_ENTRY *waiter;
   LK_WAIT_TARGET target;
   bool has_target;
 
@@ -12298,28 +12341,40 @@ lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_
 
   for (i = 0; i < log_num_entries; i++)
     {
-      entry = log_entries[i];
-
-      /* holder and waiter are printed alternately; both lines show the row the waiter's wait is about. Read before
-       * the holder's hold_mutex: the waiter's is another one. */
-      has_target = lock_get_wait_target (log_entries[i | 1], &target);
-      if (has_target && !(i % 2))
-	{
-	  target.mode = NULL_LOCK;
-	}
+      entry = log_entries[i].entry;
+      waiter = &log_entries[i | 1];
 
       fprintf (log_fp, i % 2 ? "\nwait:\n" : "hold:\n");
 
-      tran_lock = &lk_Gl.tran_lock_table[entry->tran_index];
-      rv = pthread_mutex_lock (&tran_lock->hold_mutex);
-
-      logtb_find_client_name_host_pid (entry->tran_index, &prog, &user, &host, &pid);
+      logtb_find_client_name_host_pid (log_entries[i].tran_index, &prog, &user, &host, &pid);
       fprintf (log_fp, "%*cclient: %s@%s|%s(%d)", indent, ' ', user, host, prog, pid);
-      if (entry->tran_index == tran_index)
+      if (log_entries[i].tran_index == tran_index)
 	{
 	  fprintf (log_fp, " (Deadlock Victim)");
 	}
       fprintf (log_fp, "\n");
+
+      /* the owner may have released the entry since the graph was built: follow it only while the resource mutex keeps
+       * it on the resource */
+      res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, log_entries[i].res_key);
+      if (res_ptr != NULL && !lock_res_has_entry (res_ptr, entry, log_entries[i].tran_index))
+	{
+	  pthread_mutex_unlock (&res_ptr->res_mutex);
+	  res_ptr = NULL;
+	}
+      if (res_ptr == NULL)
+	{
+	  fprintf (log_fp, "%*clock: released\n%s", indent, ' ', i % 2 ? "\n" : "");
+	  continue;
+	}
+
+      /* holder and waiter are printed alternately; both lines show the row the waiter's wait is about */
+      has_target = (lock_res_has_entry (res_ptr, waiter->entry, waiter->tran_index)
+		    && lock_get_wait_target (waiter->entry, &target));
+      if (has_target && !(i % 2))
+	{
+	  target.mode = NULL_LOCK;
+	}
 
       lock_name =
 	(i % 2) ? lock_to_lockmode_string (entry->blocked_mode) : lock_to_lockmode_string (entry->granted_mode);
@@ -12337,7 +12392,7 @@ lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_
 
       CLEAR_EMULATE_THREAD (thread_p);
 
-      pthread_mutex_unlock (&tran_lock->hold_mutex);
+      pthread_mutex_unlock (&res_ptr->res_mutex);
 
       fprintf (log_fp, i % 2 ? "\n" : "");
     }
