@@ -399,6 +399,11 @@ struct log_tran_btid_unique_stats
 
   LOG_UNIQUE_STATS tran_stats;	/* statistics accumulated during entire transaction */
   LOG_UNIQUE_STATS global_stats;	/* statistics loaded from index */
+
+  /* set at commit between logtb_tran_apply_all_global_unique_stats and logtb_tran_log_applied_global_unique_stats:
+   * the global entry whose mutex this transaction holds and the statistics it stored there */
+  struct global_unique_stats *applied_global_stats;
+  LOG_UNIQUE_STATS applied_stats;
 };
 
 enum count_optim_state
@@ -1277,6 +1282,8 @@ extern int logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDE
 extern int logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const char *data, int length);
 extern void logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BTID * btid);
 extern void logtb_rv_2pc_clear_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern int logtb_tran_apply_all_global_unique_stats (THREAD_ENTRY * thread_p, bool * old_check_interrupt);
+extern void logtb_tran_log_applied_global_unique_stats (THREAD_ENTRY * thread_p, bool old_check_interrupt);
 
 extern void log_set_ha_promotion_time (THREAD_ENTRY * thread_p, INT64 ha_promotion_time);
 extern void log_set_db_restore_time (THREAD_ENTRY * thread_p, INT64 db_restore_time);

@@ -141,6 +141,14 @@ static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_create_btid_unique_stats (THREAD_E
 static int logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static bool logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid);
+static int logtb_tran_apply_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static int logtb_tran_log_applied_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+#if !defined (NDEBUG)
+static int logtb_tran_check_not_applied_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+#endif /* !NDEBUG */
+static void logtb_log_global_unique_stats (THREAD_ENTRY * thread_p, GLOBAL_UNIQUE_STATS * stats, const BTID * btid,
+					   long long oid_delta, long long null_delta, long long key_delta,
+					   const LOG_UNIQUE_STATS * new_stats);
 static int logtb_tran_load_global_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_reset_cos_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_create_unique_stats_from_repr (THREAD_ENTRY * thread_p, OID * class_oid);
@@ -3615,6 +3623,13 @@ logtb_tran_clear_update_stats (LOG_TRAN_UPDATE_STATS * log_upd_stats)
     }
 
   /* clear unique statistics structure */
+#if !defined (NDEBUG)
+  if (log_upd_stats->unique_stats_hash != NULL)
+    {
+      /* every entry applied at commit must have been logged and released before the transaction ends */
+      (void) mht_map_no_key (NULL, log_upd_stats->unique_stats_hash, logtb_tran_check_not_applied_hash_func, NULL);
+    }
+#endif /* !NDEBUG */
   log_upd_stats->stats_current_chunk = log_upd_stats->stats_first_chunk;
   log_upd_stats->stats_count = 0;
   if (log_upd_stats->unique_stats_hash != NULL)
@@ -3711,6 +3726,7 @@ logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
 
   BTID_COPY (&unique_stats->btid, btid);
   unique_stats->deleted = false;
+  unique_stats->applied_global_stats = NULL;
 
   /* init transaction local statistics */
   unique_stats->tran_stats.num_keys = 0;
@@ -4057,7 +4073,10 @@ logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid)
  * return	    : error code or NO_ERROR
  * thread_p(in)	    :
  *
- * Note: this function must be called at the end of transaction (commit)
+ * Note: called at the commit of a transaction without an MVCCID (logtb_complete_mvcc). A commit with an MVCCID
+ *	 uses logtb_tran_apply_all_global_unique_stats and logtb_tran_log_applied_global_unique_stats instead. This
+ *	 one runs outside the MVCC table mutex, so it keeps one global entry locked at a time and must not be changed
+ *	 to lock several at once: two such commits could lock them in different orders.
  */
 int
 logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
@@ -4106,7 +4125,8 @@ struct log_2pc_unique_stats_pack
  * args(in/out)	    : cursor (LOG_2PC_UNIQUE_STATS_PACK), moved past the packed entry
  *
  * Note: An index the transaction deleted, or whose counts did not change, is left out: the commit applies nothing
- *	 for it (logtb_tran_update_delta_hash_func, logtb_update_global_unique_stats_by_delta).
+ *	 for it (logtb_tran_apply_delta_hash_func for a commit with an MVCCID, otherwise
+ *	 logtb_tran_update_delta_hash_func and logtb_update_global_unique_stats_by_delta).
  */
 static int
 logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
@@ -4292,6 +4312,61 @@ logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, con
 }
 
 /*
+ * logtb_tran_apply_delta_hash_func () - add the transaction's statistics of one index to the global statistics and
+ *					 keep the global entry locked until the change is logged
+ *
+ * return	    : error code or NO_ERROR
+ * thread_p(in)	    :
+ * data(in)	    : unique statistics
+ * args(in/out)	    : first error met (int *); the other indexes are still applied
+ */
+static int
+logtb_tran_apply_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  const LOG_UNIQUE_STATS *delta = &unique_stats->tran_stats;
+  int *first_error = (int *) args;
+  GLOBAL_UNIQUE_STATS *stats = NULL;
+
+  assert (unique_stats->applied_global_stats == NULL);
+
+  if (unique_stats->deleted || (delta->num_oids == 0 && delta->num_nulls == 0 && delta->num_keys == 0))
+    {
+      return NO_ERROR;
+    }
+
+  if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+    {
+      /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
+       * in doubt. Its root page is no longer an index, so there is nothing to update. */
+      er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
+		    unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
+      return NO_ERROR;
+    }
+
+  stats = logtb_get_global_unique_stats_entry (thread_p, &unique_stats->btid, true);
+  if (stats == NULL)
+    {
+      if (*first_error == NO_ERROR)
+	{
+	  *first_error = ER_FAILED;
+	}
+      /* go on with the other indexes: a failure on one must not drop the counts of the rest */
+      return NO_ERROR;
+    }
+
+  stats->unique_stats.num_oids += delta->num_oids;
+  stats->unique_stats.num_nulls += delta->num_nulls;
+  stats->unique_stats.num_keys += delta->num_keys;
+
+  /* stats->mutex stays locked: the log record must be appended before any other change of this entry */
+  unique_stats->applied_stats = stats->unique_stats;
+  unique_stats->applied_global_stats = stats;
+
+  return NO_ERROR;
+}
+
+/*
  * logtb_rv_2pc_clear_unique_stats () - drop the unique statistics restored for an in-doubt transaction
  *
  * return	    : nothing
@@ -4329,6 +4404,116 @@ logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes
       unique_stats->tran_stats.num_oids = 0;
       unique_stats->tran_stats.num_keys = 0;
     }
+}
+
+/*
+ * logtb_tran_log_applied_delta_hash_func () - log the change that logtb_tran_apply_delta_hash_func made to one global
+ *					       entry and unlock the entry
+ *
+ * return	    : NO_ERROR
+ * thread_p(in)	    :
+ * data(in)	    : unique statistics
+ * args(in)	    : not used
+ */
+static int
+logtb_tran_log_applied_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  GLOBAL_UNIQUE_STATS *stats = unique_stats->applied_global_stats;
+
+  if (stats == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  logtb_log_global_unique_stats (thread_p, stats, &unique_stats->btid, unique_stats->tran_stats.num_oids,
+				 unique_stats->tran_stats.num_nulls, unique_stats->tran_stats.num_keys,
+				 &unique_stats->applied_stats);
+
+  if (prm_get_bool_value (PRM_ID_LOG_UNIQUE_STATS))
+    {
+      _er_log_debug (ARG_FILE_LINE,
+		     "Update stats for index (%d, %d|%d) by nulls=%lld, oids=%lld, keys=%lld to nulls=%lld, oids=%lld, "
+		     "keys=%lld. LSA=%lld|%d.\n", unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid,
+		     unique_stats->btid.vfid.fileid, unique_stats->tran_stats.num_nulls,
+		     unique_stats->tran_stats.num_oids, unique_stats->tran_stats.num_keys,
+		     unique_stats->applied_stats.num_nulls, unique_stats->applied_stats.num_oids,
+		     unique_stats->applied_stats.num_keys, (long long int) stats->last_log_lsa.pageid,
+		     (int) stats->last_log_lsa.offset);
+    }
+
+  unique_stats->applied_global_stats = NULL;
+  pthread_mutex_unlock (&stats->mutex);
+
+  return NO_ERROR;
+}
+
+#if !defined (NDEBUG)
+static int
+logtb_tran_check_not_applied_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+{
+  assert (((LOG_TRAN_BTID_UNIQUE_STATS *) data)->applied_global_stats == NULL);
+  return NO_ERROR;
+}
+#endif /* !NDEBUG */
+
+/*
+ * logtb_tran_apply_all_global_unique_stats () - add the transaction's statistics to the global statistics of every
+ *						 index in its unique statistics hash, without logging
+ *
+ * return		   : error code or NO_ERROR
+ * thread_p(in)		   :
+ * old_check_interrupt(out) : interrupt check state to restore in logtb_tran_log_applied_global_unique_stats
+ *
+ * Note: called at commit while the MVCC table publishes the commit, so the new statistics become readable no earlier
+ *	 than before. Each changed global entry stays locked; logtb_tran_log_applied_global_unique_stats must follow in
+ *	 the same thread, even when this function fails, to log and unlock the entries it changed. Keeping several
+ *	 entries locked at once is safe only because the MVCC table mutex lets one commit at a time do it.
+ */
+int
+logtb_tran_apply_all_global_unique_stats (THREAD_ENTRY * thread_p, bool * old_check_interrupt)
+{
+  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  int error_code = NO_ERROR;
+  int first_error = NO_ERROR;
+
+  /* The transaction may have been interrupted before the user issued commit, but the commit must complete. */
+  *old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+
+  if (tdes == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  error_code =
+    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_apply_delta_hash_func, &first_error);
+
+  return (error_code != NO_ERROR) ? error_code : first_error;
+}
+
+/*
+ * logtb_tran_log_applied_global_unique_stats () - log the global statistics changed by
+ *						   logtb_tran_apply_all_global_unique_stats and unlock their entries
+ *
+ * return		  : void
+ * thread_p(in)		  :
+ * old_check_interrupt(in) : interrupt check state returned by logtb_tran_apply_all_global_unique_stats
+ *
+ * Note: each entry stays locked from the change to its log record, so the records of one index are in the log in the
+ *	 order of the changes, as recovery redoes their absolute values in log order.
+ */
+void
+logtb_tran_log_applied_global_unique_stats (THREAD_ENTRY * thread_p, bool old_check_interrupt)
+{
+  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+
+  if (tdes != NULL)
+    {
+      (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_log_applied_delta_hash_func,
+			     NULL);
+    }
+
+  (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
 }
 
 /*
@@ -5858,6 +6043,80 @@ logtb_rv_update_global_unique_stats_by_abs (THREAD_ENTRY * thread_p, BTID * btid
 }
 
 /*
+ * logtb_log_global_unique_stats () - log a change of the global statistics of a unique index
+ *   return: void
+ *   thread_p  (in) :
+ *   stats (in) : the global entry, locked by the caller
+ *   btid (in) : the btree id of the entry
+ *   oid_delta (in), null_delta (in), key_delta (in) : the change, logged for undo
+ *   new_stats (in) : the statistics after the change, logged for redo
+ */
+static void
+logtb_log_global_unique_stats (THREAD_ENTRY * thread_p, GLOBAL_UNIQUE_STATS * stats, const BTID * btid,
+			       long long oid_delta, long long null_delta, long long key_delta,
+			       const LOG_UNIQUE_STATS * new_stats)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  long long num_oids = new_stats->num_oids;
+  long long num_nulls = new_stats->num_nulls;
+  long long num_keys = new_stats->num_keys;
+  RECDES undo_rec, redo_rec;
+  char undo_rec_buf[(3 * OR_BIGINT_SIZE) + OR_BTID_ALIGNED_SIZE + BTREE_MAX_ALIGN], *datap = NULL;
+  char redo_rec_buf[(3 * OR_BIGINT_SIZE) + OR_BTID_ALIGNED_SIZE + BTREE_MAX_ALIGN];
+
+  /* although we don't change the btree header, we still need to log here the new values of statistics so that they
+   * can be recovered at recover stage. For undo purposes we log the increments. */
+  undo_rec.data = NULL;
+  undo_rec.area_size = 3 * OR_BIGINT_SIZE + OR_BTID_ALIGNED_SIZE;
+  undo_rec.data = PTR_ALIGN (undo_rec_buf, BTREE_MAX_ALIGN);
+
+  undo_rec.length = 0;
+  datap = (char *) undo_rec.data;
+  OR_PUT_BTID (datap, btid);
+  datap += OR_BTID_ALIGNED_SIZE;
+  OR_PUT_BIGINT (datap, &null_delta);
+  datap += OR_BIGINT_SIZE;
+  OR_PUT_BIGINT (datap, &oid_delta);
+  datap += OR_BIGINT_SIZE;
+  OR_PUT_BIGINT (datap, &key_delta);
+  datap += OR_BIGINT_SIZE;
+  undo_rec.length = CAST_BUFLEN (datap - undo_rec.data);
+
+  redo_rec.data = NULL;
+  redo_rec.area_size = 3 * OR_BIGINT_SIZE + OR_BTID_ALIGNED_SIZE;
+  redo_rec.data = PTR_ALIGN (redo_rec_buf, BTREE_MAX_ALIGN);
+
+  redo_rec.length = 0;
+  datap = (char *) redo_rec.data;
+  OR_PUT_BTID (datap, btid);
+  datap += OR_BTID_ALIGNED_SIZE;
+  OR_PUT_BIGINT (datap, &num_nulls);
+  datap += OR_BIGINT_SIZE;
+  OR_PUT_BIGINT (datap, &num_oids);
+  datap += OR_BIGINT_SIZE;
+  OR_PUT_BIGINT (datap, &num_keys);
+  datap += OR_BIGINT_SIZE;
+  redo_rec.length = CAST_BUFLEN (datap - redo_rec.data);
+
+  if (tdes->state == TRAN_UNACTIVE_2PC_PREPARE || tdes->state == TRAN_UNACTIVE_2PC_COMMIT_DECISION)
+    {
+      /* A 2PC transaction gets here only to commit after the commit decision, so this is never undone. For a
+       * prepared transaction (participant), restart recovery leaves the indexes logged here out of the restored
+       * statistics (log_recovery_2pc_restore_unique_stats), so a commit resumed after a crash does not apply
+       * them twice. A coordinator's statistics are not restored at all; its resumed commit applies nothing, as
+       * before. */
+      log_append_redo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER, redo_rec.length,
+			     redo_rec.data);
+    }
+  else
+    {
+      log_append_undoredo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER, undo_rec.length,
+				 redo_rec.length, undo_rec.data, redo_rec.data);
+    }
+  LSA_COPY (&stats->last_log_lsa, &tdes->tail_lsa);
+}
+
+/*
  * logtb_update_global_unique_stats_by_delta () - updates the global unique
  *						  statistics associated with the
  *						  given btid by delta values
@@ -5875,7 +6134,6 @@ logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid,
 {
   int error_code = NO_ERROR;
   GLOBAL_UNIQUE_STATS *stats = NULL;
-  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
   long long num_oids, num_nulls, num_keys;
 
   if (oid_delta == 0 && key_delta == 0 && null_delta == 0)
@@ -5895,60 +6153,12 @@ logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid,
 
   if (log)
     {
-      RECDES undo_rec, redo_rec;
-      char undo_rec_buf[(3 * OR_BIGINT_SIZE) + OR_BTID_ALIGNED_SIZE + BTREE_MAX_ALIGN], *datap = NULL;
-      char redo_rec_buf[(3 * OR_BIGINT_SIZE) + OR_BTID_ALIGNED_SIZE + BTREE_MAX_ALIGN];
+      LOG_UNIQUE_STATS new_stats;
 
-      /* although we don't change the btree header, we still need to log here the new values of statistics so that they
-       * can be recovered at recover stage. For undo purposes we log the increments. */
-      undo_rec.data = NULL;
-      undo_rec.area_size = 3 * OR_BIGINT_SIZE + OR_BTID_ALIGNED_SIZE;
-      undo_rec.data = PTR_ALIGN (undo_rec_buf, BTREE_MAX_ALIGN);
-
-      undo_rec.length = 0;
-      datap = (char *) undo_rec.data;
-      OR_PUT_BTID (datap, btid);
-      datap += OR_BTID_ALIGNED_SIZE;
-      OR_PUT_BIGINT (datap, &null_delta);
-      datap += OR_BIGINT_SIZE;
-      OR_PUT_BIGINT (datap, &oid_delta);
-      datap += OR_BIGINT_SIZE;
-      OR_PUT_BIGINT (datap, &key_delta);
-      datap += OR_BIGINT_SIZE;
-      undo_rec.length = CAST_BUFLEN (datap - undo_rec.data);
-
-      redo_rec.data = NULL;
-      redo_rec.area_size = 3 * OR_BIGINT_SIZE + OR_BTID_ALIGNED_SIZE;
-      redo_rec.data = PTR_ALIGN (redo_rec_buf, BTREE_MAX_ALIGN);
-
-      redo_rec.length = 0;
-      datap = (char *) redo_rec.data;
-      OR_PUT_BTID (datap, btid);
-      datap += OR_BTID_ALIGNED_SIZE;
-      OR_PUT_BIGINT (datap, &num_nulls);
-      datap += OR_BIGINT_SIZE;
-      OR_PUT_BIGINT (datap, &num_oids);
-      datap += OR_BIGINT_SIZE;
-      OR_PUT_BIGINT (datap, &num_keys);
-      datap += OR_BIGINT_SIZE;
-      redo_rec.length = CAST_BUFLEN (datap - redo_rec.data);
-
-      if (tdes->state == TRAN_UNACTIVE_2PC_PREPARE || tdes->state == TRAN_UNACTIVE_2PC_COMMIT_DECISION)
-	{
-	  /* A 2PC transaction gets here only to commit after the commit decision, so this is never undone. For a
-	   * prepared transaction (participant), restart recovery leaves the indexes logged here out of the restored
-	   * statistics (log_recovery_2pc_restore_unique_stats), so a commit resumed after a crash does not apply
-	   * them twice. A coordinator's statistics are not restored at all; its resumed commit applies nothing, as
-	   * before. */
-	  log_append_redo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER, redo_rec.length,
-				 redo_rec.data);
-	}
-      else
-	{
-	  log_append_undoredo_data2 (thread_p, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, NULL, NULL, HEADER,
-				     undo_rec.length, redo_rec.length, undo_rec.data, redo_rec.data);
-	}
-      LSA_COPY (&stats->last_log_lsa, &tdes->tail_lsa);
+      new_stats.num_oids = num_oids;
+      new_stats.num_nulls = num_nulls;
+      new_stats.num_keys = num_keys;
+      logtb_log_global_unique_stats (thread_p, stats, btid, oid_delta, null_delta, key_delta, &new_stats);
     }
   else if (!LSA_ISNULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa))
     {
