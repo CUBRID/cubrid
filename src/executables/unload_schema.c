@@ -59,6 +59,7 @@
 #include "dbtype.h"
 #include "tde.h"
 #include "sp_catalog.hpp"
+#include "system_parameter.h"
 
 #define CLASS_NAME_MAX 80
 
@@ -1820,6 +1821,18 @@ emit_schema (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TY
 	  if (class_ != NULL)
 	    {
 	      output_ctx (", COLLATE %s", lang_get_collation_name (class_->collation_id));
+	    }
+
+	  if (prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+	    {
+	      if (sm_is_replication_class (cl->op))
+		{
+		  output_ctx (", REPLICATION=ON");
+		}
+	      else
+		{
+		  output_ctx (", REPLICATION=OFF");
+		}
 	    }
 
 	  if (class_ != NULL)
