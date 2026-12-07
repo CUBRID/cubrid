@@ -12201,7 +12201,7 @@ pt_compact_default_tree_to_stream (PARSER_CONTEXT * parser, PT_NODE * expr, char
 
 /* A stored tree keeps these codes as numbers, so a code inserted before the last one would make an existing tree
  * read as another operator. Add a new code at the end, and move the check here to it. */
-static_assert (PT_SENSITIVITY_LABEL_GRADE_LEVEL == 685,
+static_assert (PT_CLASS_STATS_STRATEGY_BY_OID == 687,
 	       "PT_OP_TYPE order changed: add a new code right before PT_LAST_OPCODE");
 static_assert (PT_PERCENTILE_DISC == 976, "FUNC_CODE order changed: add a new code right before PT_LAST_FUNC_CODE");
 static_assert (PT_PLCSQL_BLOCK == 3144, "PT_MISC_TYPE order changed: add a new value at the end");
