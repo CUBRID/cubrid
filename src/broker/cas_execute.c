@@ -10379,13 +10379,19 @@ sch_imported_keys (T_NET_BUF * net_buf, char *fktable_name, void **result)
 	  goto exit_on_error;
 	}
 
+      /* Judge by the return value, not by the global error state. db_get_constraints () leaves
+       * ER_OBJ_NO_COMPONENTS as a warning for a class with no constraint, and a warning left by
+       * an earlier request on this connection must not be reported as the error of this one. */
       pktable_cons = db_get_constraints (pktable_obj);
-
-      error = db_error_code ();
-      if (error != NO_ERROR)
+      if (pktable_cons == NULL)
 	{
-	  error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
-	  goto exit_on_error;
+	  error = db_error_code ();
+	  if (error != NO_ERROR && error != ER_OBJ_NO_COMPONENTS)
+	    {
+	      error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
+	      goto exit_on_error;
+	    }
+	  error = NO_ERROR;
 	}
 
       pk = db_constraint_find_primary_key (pktable_cons);
