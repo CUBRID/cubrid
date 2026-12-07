@@ -424,7 +424,6 @@ static int cas_num_client_prms = 0;
 static int ux_prm_lock_timeout_to_msec (int lock_timeout);
 static void ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout);
 static void ux_apply_tran_setting (int isolation_level, int lock_timeout);
-static void ux_reset_tran_setting_from_prm (void);
 static void ux_init_client_prms (void);
 static void ux_get_changed_client_prms (char *buf, int size, bool revert);
 static bool ux_restore_client_prms (const char *prms);
@@ -443,27 +442,9 @@ ux_check_connection (void)
       if (db_ping_server (0, NULL) < 0)
 	{
 	  cas_log_write_and_end (0, true, "SERVER DOWN");
-	  if (as_info->cur_statement_pooling)
-	    {
-	      return -1;
-	    }
-	  else
-	    {
-	      char dbname[MAX_HA_DBINFO_LENGTH];
-	      char dbuser[SRV_CON_DBUSER_SIZE];
-	      char dbpasswd[SRV_CON_DBPASSWD_SIZE];
-
-	      strncpy_bufsize (dbname, database_name);
-	      strncpy_bufsize (dbuser, database_user);
-	      strncpy_bufsize (dbpasswd, database_passwd);
-
-	      ux_database_shutdown (true);
-	      if (ux_database_connect (dbname, dbuser, dbpasswd, NULL) == 0)
-		{
-		  /* a new session, with the parameters of the conf */
-		  ux_reset_tran_setting_from_prm ();
-		}
-	    }
+	  /* whatever the statement pooling, the driver connects again with its session id, so that the client
+	   * keeps its session and its login user, and learns the id of a new session */
+	  return -1;
 	}
       return 0;
     }
@@ -737,19 +718,6 @@ ux_apply_tran_setting (int isolation_level, int lock_timeout)
     {
       ux_set_lock_timeout (lock_timeout);
     }
-}
-
-/*
- * ux_reset_tran_setting_from_prm () - set the isolation level and the lock timeout of the transaction to the
- *				       session parameters
- */
-static void
-ux_reset_tran_setting_from_prm (void)
-{
-  int isolation_level, lock_timeout;
-
-  ux_get_prm_tran_setting (&isolation_level, &lock_timeout);
-  ux_apply_tran_setting (isolation_level, lock_timeout);
 }
 
 /*
