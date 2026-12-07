@@ -545,7 +545,8 @@ struct log_tdes
     std::vector < LOG_WSET_ENTRY > wset_entries;	/* writeset keys collected this transaction */
   bool wset_fallback;		/* transaction-wide commit-order fallback; collected keys are discarded and
 				 * collection stops. Key limits, statement replication, NaN or unavailable key index
-				 * information set this flag; technical collection failures return an error to DML. */
+				 * information set this flag, and so does a key that cannot be collected for want of memory
+				 * or a key image (locator_wset_fall_back_on_key_error). */
   WSET_FALLBACK_REASON wset_fallback_reason;	/* first fallback cause, counted at commit; statistics only */
   LOG_LSA wset_dependency_lsa;	/* dependency carried by LOG_DUMMY_WSET_LABEL before COMMIT or independent SYSOP_END */
 

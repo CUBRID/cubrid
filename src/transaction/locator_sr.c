@@ -10465,7 +10465,8 @@ locator_wset_resolve_ref_partition (THREAD_ENTRY * thread_p, DB_VALUE * key, OID
  *       primary-key domain. A NULL foreign key has no parent reference and is skipped, and so is a key that no
  *       partition of a partitioned parent can hold: no parent row can own it, and the foreign key check fails
  *       the statement.
- *       Every technical failure is returned to the DML path; a key must not be silently omitted.
+ *       Every failure is returned to locator_collect_wset_key, which decides whether the DML fails or the
+ *       transaction is replicated in commit order; a key is never silently omitted.
  */
 static int
 locator_wset_collect_fk_ref (THREAD_ENTRY * thread_p, LOG_TDES * tdes, OR_INDEX * index, DB_VALUE * key,
@@ -10559,11 +10560,11 @@ locator_should_collect_wset (THREAD_ENTRY * thread_p, bool need_replication)
 }
 
 /*
- * locator_collect_wset_key () - collect one row image's WRITE or foreign-key REF key
+ * locator_collect_wset_key_internal () - collect one row image's WRITE or foreign-key REF key
  *
  * return: NO_ERROR, or an error code on failure
  *
- *   need_replication(in): whether this DML needs replication (false for schema objects)
+ *   tdes(in/out): transaction descriptor collecting the keys
  *   attrinfo(in): attribute info identifying the class and its indexes
  *   btid_index(in): index position in attrinfo's class representation
  *   inst_oid(in): row identifier
@@ -10575,22 +10576,16 @@ locator_should_collect_wset (THREAD_ENTRY * thread_p, bool need_replication)
  *
  * Note: Foreign keys retain their parent-domain conversion and partition resolution in
  *       locator_wset_collect_fk_ref. WRITE keys are hashed with their existing domain, or borrow key_domain
- *       only for this call. Errors are returned to the caller's DML cleanup path.
+ *       only for this call. Errors are returned to locator_collect_wset_key.
  */
 static int
-locator_collect_wset_key (THREAD_ENTRY * thread_p, bool need_replication, HEAP_CACHE_ATTRINFO * attrinfo,
-			  int btid_index, OID * inst_oid, DB_VALUE * key, TP_DOMAIN * key_domain, const char *operation,
-			  const char *image)
+locator_collect_wset_key_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, HEAP_CACHE_ATTRINFO * attrinfo,
+				   int btid_index, OID * inst_oid, DB_VALUE * key, TP_DOMAIN * key_domain,
+				   const char *operation, const char *image)
 {
   OR_INDEX *index;
-  LOG_TDES *tdes;
   bool lend_domain;
   int error_code;
-
-  if (!locator_should_collect_wset (thread_p, need_replication))
-    {
-      return NO_ERROR;
-    }
 
   assert (attrinfo != NULL);
   assert (attrinfo->last_classrepr != NULL);
@@ -10602,9 +10597,6 @@ locator_collect_wset_key (THREAD_ENTRY * thread_p, bool need_replication, HEAP_C
     {
       return NO_ERROR;
     }
-
-  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  assert (tdes != NULL);
 
   assert (key != NULL);
   if (index->type == BTREE_FOREIGN_KEY)
@@ -10639,6 +10631,75 @@ locator_collect_wset_key (THREAD_ENTRY * thread_p, bool need_replication, HEAP_C
     }
 
   return error_code;
+}
+
+/*
+ * locator_wset_fall_back_on_key_error () - replicate the transaction in commit order when a writeset key could not
+ *                                          be collected for want of memory or a key image
+ *
+ * return: NO_ERROR when the transaction falls back, otherwise error_code
+ *
+ *   tdes(in/out): the transaction collecting the key
+ *   error_code(in): the collection's result
+ *   operation(in), image(in): the DML and row image, for the log
+ *
+ * Note: The writeset only orders replication, so a key that is missing because memory ran out or its image could
+ *       not be built (ER_HA_WRITESET_KEY_BUILD_FAILED) does not fail the DML: the transaction drops its keys and is
+ *       replicated in commit order, as for a NaN key or the per-transaction key limit. Any other error (an
+ *       interrupt, a page that cannot be read, a lock or a timeout) also fails the statement on its own, so it is
+ *       returned.
+ */
+static int
+locator_wset_fall_back_on_key_error (LOG_TDES * tdes, int error_code, const char *operation, const char *image)
+{
+  if (error_code != ER_OUT_OF_VIRTUAL_MEMORY && error_code != ER_HA_WRITESET_KEY_BUILD_FAILED)
+    {
+      return error_code;
+    }
+
+  er_log_debug (ARG_FILE_LINE, "writeset key of %s (%s) not collected, error %d: commit order\n", operation, image,
+		error_code);
+  er_clear ();
+  wset_switch_to_commit_order (tdes, WSET_FALLBACK_KEY_UNAVAILABLE);
+
+  return NO_ERROR;
+}
+
+/*
+ * locator_collect_wset_key () - collect one row image's WRITE or foreign-key REF key
+ *
+ * return: NO_ERROR, or an error code on failure
+ *
+ *   need_replication(in): whether this DML needs replication (false for schema objects)
+ *   (other arguments as in locator_collect_wset_key_internal)
+ *
+ * Note: A key that cannot be collected for want of memory or a key image sends the transaction to commit order
+ *       instead of failing the DML (locator_wset_fall_back_on_key_error).
+ */
+static int
+locator_collect_wset_key (THREAD_ENTRY * thread_p, bool need_replication, HEAP_CACHE_ATTRINFO * attrinfo,
+			  int btid_index, OID * inst_oid, DB_VALUE * key, TP_DOMAIN * key_domain, const char *operation,
+			  const char *image)
+{
+  LOG_TDES *tdes;
+  int error_code;
+
+  if (!locator_should_collect_wset (thread_p, need_replication))
+    {
+      return NO_ERROR;
+    }
+
+  tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  assert (tdes != NULL);
+
+  error_code = locator_collect_wset_key_internal (thread_p, tdes, attrinfo, btid_index, inst_oid, key, key_domain,
+						  operation, image);
+  if (error_code == NO_ERROR)
+    {
+      return NO_ERROR;
+    }
+
+  return locator_wset_fall_back_on_key_error (tdes, error_code, operation, image);
 }
 
 /*
@@ -10765,7 +10826,13 @@ locator_collect_wset_update_keys (THREAD_ENTRY * thread_p, bool need_replication
       && BTID_IS_EQUAL (&old_attrinfo->last_classrepr->indexes[btid_index].btid,
 			&new_attrinfo->last_classrepr->indexes[btid_index].btid))
     {
-      return wset_repeat_keys (tdes, key_begin);
+      error_code = wset_repeat_keys (tdes, key_begin);
+      if (error_code == NO_ERROR)
+	{
+	  return NO_ERROR;
+	}
+
+      return locator_wset_fall_back_on_key_error (tdes, error_code, "UPDATE", "NEW");
     }
 
   return locator_collect_wset_key (thread_p, need_replication, new_attrinfo, btid_index, inst_oid, new_key,
