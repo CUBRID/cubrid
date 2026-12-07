@@ -206,6 +206,8 @@ static PT_NODE *pt_coerce_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * exp
 					  PT_NODE * arg3, EXPRESSION_SIGNATURE sig);
 static PT_NODE *pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * arg1, PT_NODE * arg2,
 						PT_NODE * arg3, EXPRESSION_SIGNATURE sig);
+static bool pt_list_takes_eq_rule (PT_OP_TYPE op, const PT_NODE * arg1);
+static PT_NODE *pt_in_list_eq_rule_elements (const PT_NODE * expr, const PT_NODE * arg1, PT_NODE * arg2);
 static bool pt_is_range_comp_op (const PT_OP_TYPE op);
 static bool pt_is_range_expression (const PT_OP_TYPE op);
 static bool pt_are_unmatchable_types (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM op_type);
@@ -5299,6 +5301,96 @@ pt_is_collection_of_type (const PT_NODE * node, const PT_TYPE_ENUM collection_ty
 }
 
 /*
+ * pt_list_takes_eq_rule () - whether the values of a [NOT] IN, = ANY or = ALL list or subquery are typed as
+ *			      left = value is
+ *  return	: true for those operators with a scalar left side
+ *  op(in)	: the operator
+ *  arg1(in)	: left side
+ */
+static bool
+pt_list_takes_eq_rule (PT_OP_TYPE op, const PT_NODE * arg1)
+{
+  switch (op)
+    {
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+    case PT_EQ_SOME:
+    case PT_EQ_ALL:
+      break;
+    default:
+      return false;
+    }
+
+  if (PT_IS_COLLECTION_TYPE (arg1->type_enum))
+    {
+      return false;
+    }
+
+  switch (arg1->type_enum)
+    {
+    case PT_TYPE_ENUMERATION:
+    case PT_TYPE_OBJECT:
+    case PT_TYPE_NA:
+    case PT_TYPE_NULL:
+    case PT_TYPE_MAYBE:
+    case PT_TYPE_NONE:
+      return false;
+    default:
+      return true;
+    }
+}
+
+/*
+ * pt_in_list_eq_rule_elements () - the elements of a list that are typed as left = element is
+ *  return	: the elements when the operator takes the rule (pt_list_takes_eq_rule ()) and the list holds only
+ *		  host variables and, with a column on the left side, constants that = compares with it, else NULL
+ *  expr(in)	: the [NOT] IN, = ANY or = ALL expression
+ *  arg1(in)	: left side
+ *  arg2(in)	: the list, a value or a constructor with a host variable
+ */
+static PT_NODE *
+pt_in_list_eq_rule_elements (const PT_NODE * expr, const PT_NODE * arg1, PT_NODE * arg2)
+{
+  PT_NODE *elems;
+
+  if (!pt_list_takes_eq_rule (expr->info.expr.op, arg1))
+    {
+      return NULL;
+    }
+
+  if (arg2->node_type == PT_VALUE)
+    {
+      elems = arg2->info.value.data_value.set;
+    }
+  else if (PT_IS_FUNCTION (arg2))
+    {
+      elems = arg2->info.function.arg_list;
+    }
+  else
+    {
+      return NULL;
+    }
+
+  for (const PT_NODE * elem = elems; elem != NULL; elem = elem->next)
+    {
+      if (elem->node_type != PT_VALUE && elem->node_type != PT_HOST_VAR)
+	{
+	  return NULL;
+	}
+      /* = types a constant to a column only, and not to a type it does not compare with (pt_coerce_expr_arguments ()) */
+      if (elem->node_type == PT_VALUE
+	  && (!PT_IS_NAME_NODE (arg1)
+	      || (elem->type_enum != PT_TYPE_NULL
+		  && pt_common_type (arg1->type_enum, elem->type_enum) == PT_TYPE_NONE)))
+	{
+	  return NULL;
+	}
+    }
+
+  return elems;
+}
+
+/*
  * pt_coerce_range_expr_arguments - apply signature sig to the arguments of the
  *				 logical expression expr
  *  return	: the (possibly modified) expr or NULL on error
@@ -5376,6 +5468,22 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  return NULL;
 	}
       arg2_type = arg2_list->type_enum;
+      if (pt_list_takes_eq_rule (op, arg1) && PT_IS_NAME_NODE (arg1)
+	  && (arg2_type == PT_TYPE_MAYBE || arg2_type == PT_TYPE_NULL
+	      || pt_common_type (arg1_type, arg2_type) != PT_TYPE_NONE))
+	{
+	  /* a row compares with the left side as left = value does (pt_coerce_expr_arguments ()): the column takes the
+	   * left side's type unless the two compare as they are, and the left side keeps its type */
+	  /* a NUMERIC keeps the left side's precision: the default one would not hold its values */
+	  PT_NODE *cast_dt = arg1_type == PT_TYPE_NUMERIC ? arg1->data_type : NULL;
+
+	  if (arg2_type != PT_TYPE_MAYBE && arg2_type != PT_TYPE_NULL && !PT_ARE_COMPARABLE (arg2_type, arg1_type)
+	      && pt_wrap_select_list_with_cast_op (parser, arg2, arg1_type, 0, 0, cast_dt, false) != NO_ERROR)
+	    {
+	      return NULL;
+	    }
+	  return expr;
+	}
       if (pt_is_enumeration_special_comparison (arg1, op, arg2))
 	{
 	  /* In case of 'ENUM IN [query]' we need to convert all elements of right argument to the ENUM type in order
@@ -5444,6 +5552,54 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  pt_type_bind_by_comparison (parser, elem, arg2, expr);
 	}
 
+      PT_NODE *eq_rule_elems = pt_in_list_eq_rule_elements (expr, arg1, arg2);
+
+      if (eq_rule_elems != NULL)
+	{
+	  /* an element compares with the left side as left = element does (pt_coerce_expr_arguments ()): it takes the
+	   * left side's type unless the two compare as they are, and the left side keeps its type (below) */
+	  for (PT_NODE * elem = eq_rule_elems; elem != NULL; elem = elem->next)
+	    {
+	      if (elem->node_type == PT_HOST_VAR)
+		{
+		  PT_NODE *hv = elem;
+
+		  /* as = does, a host variable compared with a number is left to its value */
+		  if (hv->type_enum == PT_TYPE_MAYBE && hv->expected_domain == NULL && !PT_IS_NUMERIC_TYPE (arg1_type)
+		      && pt_coerce_expression_argument (parser, expr, &hv, arg1_type, NULL) != NO_ERROR)
+		    {
+		      return NULL;
+		    }
+		  assert (hv == elem);
+		}
+	      else if (elem->type_enum != PT_TYPE_NULL && !PT_ARE_COMPARABLE (elem->type_enum, arg1_type)
+		       && pt_coerce_value_explicit (parser, elem, elem, arg1_type, NULL) != NO_ERROR)
+		{
+		  return NULL;
+		}
+	    }
+
+	  /* the set's types are its constants' types; a host variable is left out, as when the list was typed */
+	  parser_free_tree (parser, arg2->data_type);
+	  arg2->data_type = NULL;
+	  if (arg2->node_type == PT_VALUE)
+	    {
+	      /* the set value made from the elements before is made again from them */
+	      arg2->info.value.db_value_is_initialized = false;
+	    }
+	  for (PT_NODE * elem = eq_rule_elems; elem != NULL; elem = elem->next)
+	    {
+	      if (elem->node_type != PT_HOST_VAR)
+		{
+		  PT_NODE *next = elem->next;
+
+		  elem->next = NULL;
+		  pt_add_type_to_set (parser, elem, &arg2->data_type);
+		  elem->next = next;
+		}
+	    }
+	}
+
       if (pt_is_enumeration_special_comparison (arg1, op, arg2))
 	{
 	  /* In case of 'ENUM IN (...)' we need to convert all elements of right argument to the ENUM type in order to
@@ -5465,6 +5621,10 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 		    }
 		}
 	    }
+	}
+      if (eq_rule_elems != NULL)
+	{
+	  arg1_eq_type = arg1_type;
 	}
       if (common_type == PT_TYPE_OBJECT || PT_IS_COLLECTION_TYPE (common_type))
 	{
