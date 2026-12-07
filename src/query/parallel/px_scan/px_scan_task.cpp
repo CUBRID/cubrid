@@ -156,7 +156,7 @@ namespace parallel_scan
 						list_node->list_regu_list_pred, spec->where_pred,
 						list_node->list_regu_list_rest, list_node->list_regu_list_build,
 						list_node->list_regu_list_probe,
-						list_node->hash_list_scan_yn, false);
+						list_node->hash_list_scan_yn);
 		if (err_code != NO_ERROR)
 		  {
 		    return err_code;
@@ -194,9 +194,11 @@ namespace parallel_scan
 		    return err_code;
 		  }
 		/* the heap step of a bitmap heap scan keeps its page while the block takes a row only where the main thread
-		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row) */
-		m_scan_id->s.isid.bitmap_keep_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
-						      && m_orig_xasl->spec_list->s_id.s.isid.bitmap_keep_page);
+		 * found the block may (qexec_open_scan (): the innermost scan, no subquery run for each row). A lookup
+		 * under the leaf keeps none: the walker would read its next leaf with the page held */
+		m_scan_id->s.isid.keep_heap_page = (m_orig_xasl != nullptr && m_orig_xasl->spec_list != nullptr
+						    && m_orig_xasl->spec_list->s_id.s.isid.keep_heap_page
+						    && ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN));
 		m_slot_iterator.set_filter_keeps_page (!qexec_block_waits_per_row (m_xasl));
 		/* the leaf walker drains every key's OIDs through the scan's OID buffer, covering or not */
 		err_code = scan_index_alloc_oid_buffer (&m_scan_id->s.isid);
@@ -773,6 +775,9 @@ namespace parallel_scan
 		  {
 		    hsidp->batch_rowmode = false;
 		    rc = expr_chunk_push (&thread_ref, &eval_node, hsidp->batch_plan, hsidp->batch);
+		    /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+		    assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+			    || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, m_slot_iterator.vpid ()));
 		    if (rc == NO_ERROR)
 		      {
 			if (m_xasl->rtf_list != nullptr)

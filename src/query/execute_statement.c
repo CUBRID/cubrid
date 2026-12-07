@@ -497,7 +497,7 @@ truncate_need_repl_log (PT_NODE * statement)
 	  return false;
 	}
 
-      cons = classobj_find_cons_primary_key (class_->constraints);
+      cons = classobj_find_cons_replication_key (class_->constraints);
       if (cons != NULL)
 	{
 	  return true;
@@ -1043,7 +1043,7 @@ do_create_serial_internal (MOP * serial_object, const char *serial_name, DB_VALU
     }
 
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -1170,13 +1170,6 @@ do_update_auto_increment_serial_on_rename (MOP serial_obj, const char *class_nam
   db_make_string (&value, att_name);
   error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_ATTR_NAME, &value);
   pr_clear_value (&value);
-  if (error != NO_ERROR)
-    {
-      goto update_auto_increment_error;
-    }
-
-  /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
   if (error != NO_ERROR)
     {
       goto update_auto_increment_error;
@@ -1463,13 +1456,6 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
 
   db_make_int (&started, 0);
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_STARTED, &started);
-  if (error_code != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
-  /* updated_time */
-  error_code = db_update_otmpl_timestamp (obj_tmpl);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -3365,7 +3351,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -3515,6 +3501,161 @@ static CUB_THREAD_LOCAL int do_Unique_check_deferred = 0;
  * Therefore, a separate global variable is set to distinguish whether the query is related to a trigger */
 CUB_THREAD_LOCAL bool cdc_Trigger_involved = false;
 
+static bool
+is_replication_class (const char *classname)
+{
+  DB_OBJECT *class_obj;
+
+  if (classname == NULL)
+    {
+      return false;
+    }
+
+  class_obj = db_find_class (classname);
+  if (class_obj == NULL)
+    {
+      assert (false);
+      return false;
+    }
+
+  return sm_is_replication_class (class_obj);
+}
+
+/* Safely extract the class name from a PT_SPEC; returns NULL when the spec has no entity name
+ * (e.g. a derived table). is_replication_class (NULL) is false, so callers stay null-safe. */
+static const char *
+get_spec_classname (PT_NODE * spec)
+{
+  if (spec == NULL || spec->info.spec.entity_name == NULL)
+    {
+      return NULL;
+    }
+
+  return spec->info.spec.entity_name->info.name.original;
+}
+
+/* parser_walk_tree callback: set *found when a spec in the (derived) subtree
+ * resolves to a replication class. Used for updatable vclass targets that
+ * mq_rewrite_vclass_spec_as_derived pushed into a derived table (the outer
+ * spec's entity_name/flat_entity_list are cleared, so the real base classes
+ * live only inside the derived subtree). */
+static PT_NODE *
+pt_spec_repl_class_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+  PT_NODE *cls;
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  if (node != NULL && node->node_type == PT_SPEC)
+    {
+      for (cls = node->info.spec.flat_entity_list; cls != NULL; cls = cls->next)
+	{
+	  if (cls->info.name.db_object != NULL && sm_is_replication_class (cls->info.name.db_object))
+	    {
+	      *found = true;
+	      *continue_walk = PT_STOP_WALK;
+	      return node;
+	    }
+	}
+    }
+
+  return node;
+}
+
+/* A modify target may be named directly (entity_name / flat_entity_list) or,
+ * when an updatable vclass is rewritten into a derived table, have its real
+ * base classes only inside the derived subtree. Inspect both so SBR is not
+ * skipped for a derived vclass INSERT/UPDATE/DELETE target. */
+static bool
+spec_has_replication_class (PARSER_CONTEXT * parser, PT_NODE * spec)
+{
+  PT_NODE *cls;
+  bool found = false;
+
+  if (spec == NULL)
+    {
+      return false;
+    }
+
+  /* named / non-derived target: entity_name + resolved flat_entity_list */
+  if (is_replication_class (get_spec_classname (spec)))
+    {
+      return true;
+    }
+  for (cls = spec->info.spec.flat_entity_list; cls != NULL; cls = cls->next)
+    {
+      if (cls->info.name.db_object != NULL && sm_is_replication_class (cls->info.name.db_object))
+	{
+	  return true;
+	}
+    }
+
+  /* derived vclass target: the real base classes are inside the derived subtree */
+  if (spec->info.spec.derived_table != NULL)
+    {
+      parser_walk_tree (parser, spec->info.spec.derived_table, pt_spec_repl_class_walk, &found, NULL, NULL);
+    }
+
+  return found;
+}
+
+bool
+is_data_repl_log_enabled (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *spec;
+
+  if (statement == NULL)
+    {
+      return false;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return true;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      /* INSERT has a single target spec. The INSERT...SELECT source tables are not modify targets and
+       * are intentionally not inspected here. */
+      return spec_has_replication_class (parser, statement->info.insert.spec);
+
+    case PT_UPDATE:
+      /* Only the specs actually updated decide replication, not join-only specs. In a multi-table UPDATE
+       * the modified tables are the ones flagged PT_SPEC_FLAG_UPDATE (the first FROM spec is not
+       * necessarily a target). Generate SBR when any updated target is a replication class. */
+      for (spec = statement->info.update.spec; spec != NULL; spec = spec->next)
+	{
+	  if ((spec->info.spec.flag & PT_SPEC_FLAG_UPDATE) && spec_has_replication_class (parser, spec))
+	    {
+	      return true;
+	    }
+	}
+      return false;
+
+    case PT_DELETE:
+      /* Only the specs actually deleted decide replication, not join-only specs. The deleted tables are
+       * the ones flagged PT_SPEC_FLAG_DELETE. Generate SBR when any deleted target is a replication class. */
+      for (spec = statement->info.delete_.spec; spec != NULL; spec = spec->next)
+	{
+	  if ((spec->info.spec.flag & PT_SPEC_FLAG_DELETE) && spec_has_replication_class (parser, spec))
+	    {
+	      return true;
+	    }
+	}
+      return false;
+
+    default:
+      return true;
+    }
+}
+
 /*
  * do_statement() -
  *   return: Error code
@@ -3580,7 +3721,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
        * error. */
 
       /* disable data replication log for schema replication log types in HA mode */
-      if (!HA_DISABLED () && is_stmt_based_repl_type (statement))
+      if (!HA_DISABLED () && is_stmt_based_repl_type (statement) && is_data_repl_log_enabled (parser, statement))
 	{
 	  need_stmt_replication = true;
 
@@ -4169,6 +4310,8 @@ do_check_result_cache_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void
 	case PT_LOCAL_TRANSACTION_ID:
 	case PT_ROW_COUNT:
 	case PT_LAST_INSERT_ID:
+	case PT_CLASS_LAST_ANALYZED_BY_OID:
+	case PT_CLASS_STATS_STRATEGY_BY_OID:
 	case PT_TRACE_STATS:
 	case PT_INCR:
 	case PT_DECR:
@@ -4444,7 +4587,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* for the subset of nodes which represent top level statements, process them; for any other node, return an error */
 
   /* disable data replication log for schema replication log types in HA mode */
-  if (!HA_DISABLED () && is_stmt_based_repl_type (statement))
+  if (!HA_DISABLED () && is_stmt_based_repl_type (statement) && is_data_repl_log_enabled (parser, statement))
     {
       need_stmt_based_repl = true;
 
@@ -8344,7 +8487,7 @@ do_alter_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
 		    }
 		}
 
-	      error = tr_update_trigger_timestamp (t->op);
+	      error = db_put_obj_timestamps (t->op, false);
 	      if (error != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
@@ -10658,6 +10801,9 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       COMPILE_CONTEXT *contextp;
       XASL_STREAM stream;
+      /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
+       * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
+      XASL_NODE_HEADER xasl_header = { 0, 0 };
 
       contextp = &parser->context;
 
@@ -10833,8 +10979,6 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  contextp->recompile_xasl = statement->flag.recompile;
 	  if (statement->flag.recompile == 0)
 	    {
-	      XASL_NODE_HEADER xasl_header = { 0, 0 };
-
 	      stream.xasl_header = &xasl_header;
 	      err = prepare_query (contextp, &stream);
 
@@ -12067,6 +12211,9 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
     {
       COMPILE_CONTEXT *contextp;
       XASL_STREAM stream;
+      /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
+       * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
+      XASL_NODE_HEADER xasl_header = { 0, 0 };
 
       contextp = &parser->context;
 
@@ -12208,8 +12355,6 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  contextp->recompile_xasl = statement->flag.recompile;
 	  if (statement->flag.recompile == 0)
 	    {
-	      XASL_NODE_HEADER xasl_header = { 0, 0 };
-
 	      stream.xasl_header = &xasl_header;
 	      err = prepare_query (contextp, &stream);
 	      if (err != NO_ERROR)
@@ -20604,7 +20749,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -20739,8 +20884,11 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
   DB_OBJECT *instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
+  DB_VALUE created_time;
   int error = NO_ERROR;
   int save = 0;
+
+  db_make_null (&created_time);
 
   AU_SAVE_AND_DISABLE (save);
 
@@ -20763,6 +20911,13 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
 
       /* or_replace == TRUE */
+      error = db_get (instance_obj, "created_time", &created_time);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto end;
+	}
+
       error = do_drop_synonym_internal (synonym_name, FALSE, FALSE, class_obj, instance_obj);
       if (error != NO_ERROR)
 	{
@@ -20907,7 +21062,11 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
     }
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, DB_IS_NULL (&created_time));
+  if (error == NO_ERROR && !DB_IS_NULL (&created_time))
+    {
+      error = dbt_put_internal (obj_tmpl, "created_time", &created_time);
+    }
   if (error != NO_ERROR)
     {
       goto end;
@@ -21235,7 +21394,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -23479,7 +23638,7 @@ do_create_server_internal (MOP * server_object, DB_VALUE * port_no, DB_VALUE * p
     }
 
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -23796,9 +23955,7 @@ do_rename_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (error == NO_ERROR)
     {
-      AU_SAVE_AND_DISABLE (save);
-      error = db_update_obj_timestamp (server_object);
-      AU_RESTORE (save);
+      error = db_put_obj_timestamps (server_object, false);
     }
 
   return error;
@@ -24054,7 +24211,7 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  error = db_update_obj_timestamp (server_object);
+  error = db_put_obj_timestamps (server_object, false);
   if (error != NO_ERROR)
     {
       goto end;

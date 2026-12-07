@@ -121,7 +121,7 @@ namespace parallel_scan
 		scan_open_list_scan (thread_p, &specp->s_id, specp->s_id.grouped, specp->single_fetch, specp->s_dbval,xptr->val_list,
 				     vd,open_list_id, specp->s.list_node.list_regu_list_pred,specp->where_pred,
 				     specp->s.list_node.list_regu_list_rest,specp->s.list_node.list_regu_list_build, specp->s.list_node.list_regu_list_probe,
-				     specp->s.list_node.hash_list_scan_yn,true);
+				     specp->s.list_node.hash_list_scan_yn);
 	if (err_code != NO_ERROR)
 	  {
 	    return err_code;
@@ -130,12 +130,13 @@ namespace parallel_scan
     else if (specp->type == TARGET_CLASS)
       {
 	bool inner_cached_scan = false;
-	/* The innermost heap scan of the chain keeps its page unless a node of the chain starts another
+	/* The innermost scan of the chain keeps its page unless a node of the chain starts another
 	 * statement or waits for each row: the main thread's question, of the clone's nodes. A subquery
 	 * the leader ran before the scan is only read here: its value or list was given to the clone above.
-	 * An index lookup keeps no page, as in qexec_execute_mainblock_internal (): it would read the next
-	 * key's leaf with the heap page of its last row held, and a parallel index scan fixes a leaf, then
-	 * the row's heap page. With a writer waiting for each page the two orders never end */
+	 * An index lookup is not opened fixed, which would keep the heap page of its last row while it reads
+	 * the next key's leaf, and a parallel index scan fixes a leaf, then the row's heap page: with a writer
+	 * waiting for each page the two orders never end. It keeps the heap page only while it reads one OID
+	 * set, as in qexec_execute_mainblock_internal () (scan_next_index_scan ()) */
 	bool chain_waits = false;
 	for (xasl_node *cn = clone_root; cn != nullptr && !chain_waits; cn = cn->scan_ptr)
 	  {
@@ -218,6 +219,8 @@ namespace parallel_scan
 	      {
 		return err_code;
 	      }
+	    specp->s_id.s.isid.keep_heap_page = (xptr->scan_ptr == NULL && !chain_waits
+						 && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN));
 	  }
 	  break;
 	  case ACCESS_METHOD_SEQUENTIAL_RECORD_INFO:

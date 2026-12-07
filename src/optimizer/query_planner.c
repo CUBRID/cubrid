@@ -216,6 +216,13 @@ enum
  * its value at the first execution (qo_plan_priced_limit_guess ()), so a larger LIMIT is costed by its actual value. */
 #define GUESSED_BIND_LIMIT_CARD 200
 
+/* a subquery over several tables is left nested when building and joining the derived table it would be unnested into
+ * costs more than this many times the subquery run for each outer row (CBRD-27929).  Calibrated on the release build
+ * with inner tables of 200,000 rows: the join gets faster between 10 and 100 outer rows without an index on the
+ * correlated column and between 20,000 and 50,000 with it, where the costs cross with 1.0 at about 78 and 12,000 outer
+ * rows.  Below 0.78 the former is left nested at 100 outer rows, where the join is 5.4 times faster */
+#define SEMI_ANTI_SUBQUERY_COST_RATIO 1.0
+
 #define RBO_CHECK_COST 50
 #define RBO_CHECK_RATIO 1.2
 
@@ -317,6 +324,10 @@ static void qo_follow_walk (QO_PLAN *, void (*)(QO_PLAN *, void *), void *, void
 
 static void qo_plan_compute_cost (QO_PLAN *);
 static void qo_plan_compute_subquery_cost (PT_NODE *, double *, double *);
+static double qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_cardinality,
+						 int projected_size);
+static bool qo_get_query_cost (PARSER_CONTEXT * parser, PT_NODE * select_node, double *cost, double *cardinality,
+			       int *projected_size);
 static bool qo_term_is_evaluated_before (QO_TERM * term1, QO_TERM * term2);
 static double qo_plan_subquery_eval_rows (QO_PLAN * plan, int subq_idx);
 static void qo_sscan_cost (QO_PLAN *);
@@ -341,6 +352,8 @@ static void qo_worst_cost (QO_PLAN *);
 static void qo_zero_cost (QO_PLAN *);
 
 static bool qo_node_is_multi_class (QO_NODE * node);
+static bool qo_nl_inner_scans_per_class (QO_PLAN * inner);
+static bool qo_nl_inner_reruns_outer (QO_PLAN * inner);
 static QO_PLAN *qo_outer_join_wrap_inner_scan (QO_PLAN * inner);
 static double qo_seg_ndv (QO_SEGMENT * seg);
 static bool qo_seg_has_unique_index (QO_SEGMENT * seg);
@@ -1916,6 +1929,222 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
 }
 
 /*
+ * qo_plan_compute_derived_join_cost () - the cost of joining the rows of a derived table, once it is built, to the
+ *	outer rows: its rows written to a list file, and a nested-loop or a hash join reading them, the cheaper
+ *   return: the cost
+ *   outer_cardinality(in): the rows joined to the derived table
+ *   derived_cardinality(in): the rows of the derived table
+ *   projected_size(in): the size of a row of the derived table
+ *
+ * Note: costed as qo_sort_cost () writes a list file, qo_nljoin_cost () scans it for each outer row and
+ *   qo_hjoin_cost () builds on it, without the partitions of a hash join larger than memory.  Keep it in sync with
+ *   them.
+ */
+static double
+qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_cardinality, int projected_size)
+{
+  double derived_pages, list_cost, nljoin_cost, hjoin_cost;
+
+  derived_pages = derived_cardinality * (double) projected_size / (double) IO_PAGESIZE;
+  if (derived_pages < 1.0)
+    {
+      derived_pages = 1.0;
+    }
+
+  list_cost = TEMP_SETUP_COST + derived_cardinality * (double) QO_CPU_WEIGHT + derived_pages * QO_COST_SEQ_PAGE;
+
+  /* the list file scanned for each outer row */
+  nljoin_cost = outer_cardinality * derived_cardinality * (double) QO_CPU_WEIGHT;
+  nljoin_cost += (outer_cardinality + SSCAN_DEFAULT_CARD) * derived_pages * QO_COST_SEQ_PAGE;
+
+  /* the list file scanned once to build the hash table */
+  hjoin_cost = derived_cardinality * (double) QO_CPU_WEIGHT + derived_pages * QO_COST_SEQ_PAGE;
+  hjoin_cost += derived_cardinality * QO_CPU_WEIGHT * HJ_BUILD_CPU_OVERHEAD_FACTOR;
+  hjoin_cost += outer_cardinality * QO_CPU_WEIGHT * HJ_PROBE_CPU_OVERHEAD_FACTOR;
+  hjoin_cost += HJ_MEM_ALLOC_CONSTANT + derived_pages * QO_COST_SEQ_PAGE;
+
+  return list_cost + MIN (nljoin_cost, hjoin_cost);
+}
+
+/*
+ * qo_get_query_cost () - plan a select for its cost only, without its XASL
+ *   return: false if the select has no plan
+ *   parser(in):
+ *   select_node(in): of PT_SELECT type
+ *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its summary; may be NULL
+ *   cardinality(out): the rows the plan expects, as preserve_info () keeps them; may be NULL
+ *   projected_size(out): the size of a result row; may be NULL
+ */
+static bool
+qo_get_query_cost (PARSER_CONTEXT * parser, PT_NODE * select_node, double *cost, double *cardinality,
+		   int *projected_size)
+{
+  QO_PLAN *plan;
+  const unsigned save_system_generated_stmt = select_node->flag.is_system_generated_stmt;
+
+  /* qo_env_new () dumps no plan of a system generated statement */
+  select_node->flag.is_system_generated_stmt = 1;
+  plan = qo_optimize_query (parser, select_node);
+  if (plan == NULL && !pt_has_error (parser) && select_node->info.query.q.select.hint != PT_HINT_NONE)
+    {
+      /* retry ignoring only the join method hints that cannot be applied to their joins (CBRD-28089) */
+      PT_SELECT_INFO_SET_FLAG (select_node, PT_SELECT_INFO_LENIENT_JOIN_HINT);
+      plan = qo_optimize_query (parser, select_node);
+      PT_SELECT_INFO_CLEAR_FLAG (select_node, PT_SELECT_INFO_LENIENT_JOIN_HINT);
+    }
+  select_node->flag.is_system_generated_stmt = save_system_generated_stmt;
+  if (plan == NULL)
+    {
+      return false;
+    }
+
+  if (cost != NULL)
+    {
+      *cost = plan->fixed_cpu_cost + plan->fixed_io_cost + plan->variable_cpu_cost + plan->variable_io_cost;
+    }
+  if (cardinality != NULL)
+    {
+      *cardinality = (plan->info)->group_rows;
+    }
+  if (projected_size != NULL)
+    {
+      *projected_size = (plan->info)->projected_size;
+    }
+  qo_plan_discard (plan);
+
+  return true;
+}
+
+/*
+ * qo_plan_spec_rows () - the rows of a spec, under the conditions of the WHERE that read it alone
+ *   return: the rows; -1.0 if not known
+ *   parser(in):
+ *   spec(in): a spec of the FROM
+ *   from(in): the FROM the spec is in
+ *   where(in): the conditions of the WHERE
+ *
+ * Note: the rows of its classes, as qo_add_node () counts them, are not known without their statistics (time stamp
+ *   0).  Under the conditions they are the rows a plan of the spec alone expects; a condition reading another spec of
+ *   the FROM is left out, and so is one with a subquery, and the ON of a join, parked in the WHERE with its location
+ *   (qo_move_on_of_explicit_join_to_where ()).
+ */
+double
+qo_plan_spec_rows (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * from, PT_NODE * where)
+{
+  PT_NODE *flat, *cnf, *save_next, *other, *query, *conds = NULL;
+  SM_CLASS *smclass;
+  double rows = 0.0, filtered_rows;
+  UINTPTR ref;
+  bool has_subquery;
+
+  if (spec->info.spec.flat_entity_list == NULL || PT_SPEC_IS_DERIVED (spec) || PT_SPEC_IS_CTE (spec))
+    {
+      return -1.0;
+    }
+
+  for (flat = spec->info.spec.flat_entity_list; flat != NULL; flat = flat->next)
+    {
+      smclass = (flat->info.name.db_object != NULL) ? sm_get_class_with_statistics (flat->info.name.db_object) : NULL;
+      if (smclass == NULL || STATS_CLASS_TIME_STAMP (smclass->stats) == 0)
+	{
+	  return -1.0;
+	}
+      rows += (double) smclass->stats->heap_num_objects;
+    }
+
+  for (cnf = where; cnf != NULL; cnf = cnf->next)
+    {
+      if ((cnf->node_type == PT_EXPR && cnf->info.expr.location != 0)
+	  || (cnf->node_type == PT_VALUE && cnf->info.value.location != 0))
+	{
+	  continue;
+	}
+
+      save_next = cnf->next;
+      cnf->next = NULL;
+      for (other = from; other != NULL; other = other->next)
+	{
+	  if (other == spec)
+	    {
+	      continue;
+	    }
+	  ref = other->info.spec.id;
+	  (void) parser_walk_tree (parser, cnf, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+	  if (ref == 0)
+	    {
+	      break;
+	    }
+	}
+      has_subquery = false;
+      (void) parser_walk_tree (parser, cnf, pt_check_subquery_pre, NULL, pt_check_subquery_post, &has_subquery);
+      cnf->next = save_next;
+      if (other == NULL && !has_subquery)
+	{
+	  conds = parser_append_node (parser_copy_tree (parser, cnf), conds);
+	}
+    }
+  if (conds == NULL)
+    {
+      return rows;
+    }
+
+  query = parser_new_node (parser, PT_SELECT);
+  if (query == NULL)
+    {
+      parser_free_tree (parser, conds);
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      return -1.0;
+    }
+  query->info.query.q.select.list = pt_make_integer_value (parser, 1);
+  query->info.query.q.select.from = parser_copy_tree (parser, spec);
+  query->info.query.q.select.where = conds;
+  if (query->info.query.q.select.list == NULL || query->info.query.q.select.from == NULL)
+    {
+      parser_free_tree (parser, query);
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      return -1.0;
+    }
+
+  if (qo_get_query_cost (parser, query, NULL, &filtered_rows, NULL) && filtered_rows < rows)
+    {
+      rows = filtered_rows;
+    }
+  parser_free_tree (parser, query);
+
+  return rows;
+}
+
+/*
+ * qo_prefer_correlated_subquery () - whether to run a correlated subquery over several tables for each outer row
+ *	rather than build once the uncorrelated derived table it would be unnested into and join it to the outer
+ *	rows: so when the former costs far less (CBRD-27929)
+ *   return: true if so; false also when either has no plan
+ *   parser(in):
+ *   outer_cardinality(in): the outer rows the subquery is run for
+ *   subquery(in): the subquery as it is run for each outer row
+ *   derived_table(in): the derived table the subquery would be unnested into
+ *
+ * Note: the subquery is costed as qo_plan_compute_cost () costs a correlated subquery, its evaluations times its
+ *   cost, the derived table by its plan and qo_plan_compute_derived_join_cost ().
+ */
+bool
+qo_prefer_correlated_subquery (PARSER_CONTEXT * parser, double outer_cardinality, PT_NODE * subquery,
+			       PT_NODE * derived_table)
+{
+  double subq_cost, join_cost, derived_cardinality;
+  int projected_size;
+
+  if (!qo_get_query_cost (parser, derived_table, &join_cost, &derived_cardinality, &projected_size)
+      || !qo_get_query_cost (parser, subquery, &subq_cost, NULL, NULL))
+    {
+      return false;
+    }
+  join_cost += qo_plan_compute_derived_join_cost (outer_cardinality, derived_cardinality, projected_size);
+
+  return outer_cardinality * subq_cost * SEMI_ANTI_SUBQUERY_COST_RATIO < join_cost;
+}
+
+/*
  * qo_walk_plan_tree () - applies a callback to every plan in a plan tree
  *                        and stops on errors
  *   return:  the error of the first callback function that returns something
@@ -2441,7 +2670,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		{
 		  /*
 		   * orderby_skip was accepted because the outermost index scan returns rows in ORDER BY order,
-		   * but a hash join or a merge join that re-sorts its outer (see qo_join_new) loses that order.
+		   * but a hash join, a merge join that re-sorts its outer or an NL join whose inner is read class by
+		   * class (see qo_join_new) loses that order.
 		   * Append a SORT_ORDERBY plan so that the subplans can keep the order by skip.
 		   */
 		  plan = qo_sort_new (plan, QO_UNORDERED, SORT_ORDERBY);
@@ -5323,8 +5553,9 @@ qo_plan_compute_mjoin_sort_list (QO_PLAN * root, PT_NODE * order_by)
 	  break;
 
 	case QO_PLANTYPE_JOIN:
-	  plan = (plan->plan_un.join.join_method == QO_JOINMETHOD_NL_JOIN
-		  || plan->plan_un.join.join_method == QO_JOINMETHOD_IDX_JOIN) ? plan->plan_un.join.outer : NULL;
+	  plan = ((plan->plan_un.join.join_method == QO_JOINMETHOD_NL_JOIN
+		   || plan->plan_un.join.join_method == QO_JOINMETHOD_IDX_JOIN)
+		  && !qo_nl_inner_reruns_outer (plan->plan_un.join.inner)) ? plan->plan_un.join.outer : NULL;
 	  break;
 
 	default:
@@ -5456,7 +5687,7 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
    * the inner is probed per outer row and does not change the output order,
    * and order-by-skip likewise follows only the outer.
    * (A right outer join is normalized to a left one, so the outer is still the order-driving side.)
-   * The hash/merge branches below override this to true for their own output. */
+   * The hash/merge branches below and an NL inner read class by class override this to true. */
   plan->need_final_sort = outer->need_final_sort;
 
   switch (join_method)
@@ -5501,6 +5732,11 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 	    {
 	      inner = qo_outer_join_wrap_inner_scan (inner);
 	    }
+	}
+
+      if (inner != NULL && qo_nl_inner_reruns_outer (inner))
+	{
+	  plan->need_final_sort = true;
 	}
 
       break;
@@ -6210,7 +6446,7 @@ qo_nl_inner_partitions_walk_per_row (QO_NODE * node)
  *
  * Note: an Object fetch inner is driven by the scan at the bottom of its path.
  */
-bool
+static bool
 qo_nl_inner_scans_per_class (QO_PLAN * inner)
 {
   while (inner->plan_type == QO_PLANTYPE_FOLLOW)
@@ -6220,6 +6456,19 @@ qo_nl_inner_scans_per_class (QO_PLAN * inner)
 
   return (inner->plan_type == QO_PLANTYPE_SCAN && QO_NODE_IS_CLASS_HIERARCHY (inner->plan_un.scan.node)
 	  && !qo_nl_inner_partitions_walk_per_row (inner->plan_un.scan.node));
+}
+
+/*
+ * qo_nl_inner_reruns_outer () - whether an NL join runs its outer scan again for each class of its inner
+ *   return: bool
+ *   inner(in): the inner plan of the NL join
+ *
+ * Note: the outer order is then lost. A SEMI/ANTI inner is walked per outer row instead.
+ */
+static bool
+qo_nl_inner_reruns_outer (QO_PLAN * inner)
+{
+  return qo_nl_inner_scans_per_class (inner) && qo_plan_semi_anti_join_type (inner) == PT_JOIN_NONE;
 }
 
 /*
@@ -18954,7 +19203,7 @@ qo_index_covers_analytic_sort_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void
  *   node(in): the node scanned by the index
  *   ni_entryp(in): pointer to QO_NODE_INDEX_ENTRY (node index entry)
  *   any(in): true to ask whether the index key order covers the sort list of at least one analytic function, in a
- *	      join and on a class hierarchy too: XASL generation may then skip a sort on the key order of the scan
+ *	      join too: XASL generation may then skip a sort on the key order of the scan
  *
  * Note: XASL generation evaluates analytic functions in sort groups and may merge the sort lists of compatible
  *   functions into one (pt_metadomains_compatible () compares PARTITION BY keys as sets), so a function that the
@@ -18979,13 +19228,12 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
    * hierarchical query in between. A partitioned class or a class hierarchy is scanned one class at a time, which
    * does not keep the index order across the classes. */
   if (tree->info.query.q.select.group_by != NULL || tree->info.query.q.select.connect_by != NULL
-      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree))
+      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree) || QO_NODE_IS_CLASS_HIERARCHY (node))
     {
       return false;
     }
 
-  if (!any && (env->nnodes != 1 || QO_NODE_IS_CLASS_HIERARCHY (node) || qo_is_prefix_index (index_entryp)
-	       || !qo_index_holds_all_rows (env, ni_entryp)))
+  if (!any && (env->nnodes != 1 || qo_is_prefix_index (index_entryp) || !qo_index_holds_all_rows (env, ni_entryp)))
     {
       return false;
     }
@@ -20638,7 +20886,8 @@ qo_top_plan_print_json (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  trace_json_object_set_new (json, "skip order by", trace_json_true ());
 	}
@@ -20987,7 +21236,8 @@ qo_top_plan_print_text (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  fprintf (fp, "%*cskip order by: true\n", indent, ' ');
 	}
