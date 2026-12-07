@@ -114,6 +114,10 @@ struct locator_list_keep_mops
 
 static volatile sig_atomic_t lc_Is_siginterrupt = false;
 
+/* Objects the server did not store because their flush error was on the ignore list
+ * (ws_set_ignore_error_list_for_mflush ()). The server returns them with a NULL OID. */
+static INT64 lc_Num_flush_ignored_objects = 0;
+
 #if defined(CUBRID_DEBUG)
 static void locator_dump_mflush (FILE * out_fp, LOCATOR_MFLUSH_CACHE * mflush);
 #endif /* CUBRID_DEBUG */
@@ -4038,6 +4042,20 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
 }
 
 /*
+ * locator_get_num_flush_ignored_objects () - Get the number of objects that were not stored because their flush
+ *                                            error was on the ignore list
+ *
+ * return: the count accumulated since the client started
+ *
+ * Note: The count only grows. A caller that wants the count over a period reads it at the start and subtracts.
+ */
+INT64
+locator_get_num_flush_ignored_objects (void)
+{
+  return lc_Num_flush_ignored_objects;
+}
+
+/*
  * locator_mflush_force () - Force the mflush area
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -4127,6 +4145,19 @@ locator_mflush_force (LOCATOR_MFLUSH_CACHE * mflush)
 	  mflush->mop_uoids = NULL;
 
 	  return error_code;
+	}
+
+      if (error_code == NO_ERROR && ws_Error_ignore_count > 0)
+	{
+	  /* xlocator_force () sets the OID of an object to NULL when it filters out the error of that object */
+	  for (i = 0; i < mflush->mobjs->num_objs; i++)
+	    {
+	      obj = LC_FIND_ONEOBJ_PTR_IN_COPYAREA (mflush->mobjs, i);
+	      if (OID_ISNULL (&obj->oid))
+		{
+		  lc_Num_flush_ignored_objects++;
+		}
+	    }
 	}
 
       /*

@@ -429,6 +429,7 @@ struct ldr_context
 
   int64_t inst_count;		/* Instance count for this class */
   int64_t inst_total;		/* Total instance count */
+  INT64 flush_ignored_base;	/* locator_get_num_flush_ignored_objects () when the class started */
   int inst_num;			/* Instance id of current instance */
 
   int flush_total;		/* Total number of flushes performed */
@@ -527,6 +528,15 @@ static int64_t Total_objects = 0;
 static int64_t Last_committed_line = 0;
 static int Total_fails = 0;
 static int64_t Total_objects_loaded = 0;	/* The number of objects inserted if an interrupted occurred. */
+static int64_t Last_committed_objects = 0;	/* The number of objects stored by the last periodic commit */
+
+/*
+ * Flush_ignored_base
+ *    locator_get_num_flush_ignored_objects () when the load started. Total_objects counts an object when it is
+ *    created in the workspace, so the objects the server did not store because their error was ignored
+ *    (--error-control-file) since then are subtracted from it.
+ */
+static INT64 Flush_ignored_base = 0;
 
 /*
  * ldr_post_commit_handler
@@ -761,6 +771,7 @@ static int ldr_collection_elem (LDR_CONTEXT *context, const char *str, size_t le
 static int ldr_collection_db_collection (LDR_CONTEXT *context, const char *str, size_t len, LDR_ATTDESC *attdesc);
 static int ldr_reset_context (LDR_CONTEXT *context);
 static void ldr_flush (LDR_CONTEXT *context);
+static int64_t ldr_stored_objects (void);
 static int check_commit (LDR_CONTEXT *context);
 static void ldr_restore_pin_and_drop_obj (LDR_CONTEXT *context, bool drop_obj);
 static void ldr_clear_ctor_values (LDR_CONTEXT *context);
@@ -1922,6 +1933,7 @@ ldr_clear_context (LDR_CONTEXT *context)
 
   context->inst_count = 0;
   context->inst_total = 0;
+  context->flush_ignored_base = locator_get_num_flush_ignored_objects ();
   context->inst_num = -1;
 
   // not sure the param helps, however I don't like to change the existing behavior.
@@ -4927,6 +4939,19 @@ ldr_flush (LDR_CONTEXT *context)
 }
 
 /*
+ * ldr_stored_objects - the number of objects created so far less those the server did not store because their
+ *                      flush error was ignored
+ *    return: object count
+ * Note:
+ *    An ignored object is known only after it is flushed, so the count is exact only for objects flushed so far.
+ */
+static int64_t
+ldr_stored_objects (void)
+{
+  return Total_objects - (locator_get_num_flush_ignored_objects () - Flush_ignored_base);
+}
+
+/*
  * check_commit - check interrupt and commit w.r.t. commit period
  *    return: NO_ERROR if successful, error code otherwise
  *    context(in): context
@@ -4952,14 +4977,7 @@ check_commit (LDR_CONTEXT *context)
 	  CHECK_ERR (err, db_abort_transaction ());
 	  display_error_line (-1);
 	  fprintf (stderr, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_ABORT));
-	  if (context->args->periodic_commit && Total_objects >= context->args->periodic_commit)
-	    {
-	      committed_instances = Total_objects - (context->args->periodic_commit - context->commit_counter);
-	    }
-	  else
-	    {
-	      committed_instances = 0;
-	    }
+	  committed_instances = Last_committed_objects;
 	}
       else
 	{
@@ -4968,7 +4986,8 @@ check_commit (LDR_CONTEXT *context)
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
 	      CHECK_ERR (err, db_commit_transaction ());
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
-	      committed_instances = Total_objects + 1;
+	      /* The current object is committed but not yet counted */
+	      committed_instances = ldr_stored_objects () + 1;
 	      display_error_line (-1);
 	      fprintf (stderr,
 		       "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_INTERRUPTED_COMMIT));
@@ -5004,11 +5023,13 @@ check_commit (LDR_CONTEXT *context)
 	      CHECK_ERR (err, db_commit_transaction ());
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
+	      /* The current object is committed but not yet counted. Count after the commit flushed the objects. */
+	      Last_committed_objects = ldr_stored_objects () + 1;
 
 	      /* Invoke post commit callback function */
 	      if (ldr_post_commit_handler != NULL)
 		{
-		  (*ldr_post_commit_handler) ((Total_objects + 1));
+		  (*ldr_post_commit_handler) (Last_committed_objects);
 		}
 
 	      /* After a commit we need to ensure that our attributes and attribute descriptors are updated. The commit
@@ -5093,6 +5114,8 @@ ldr_finish_context (LDR_CONTEXT *context)
 	    {
 	      ldr_flush (context);
 	      CHECK_ERR (err, er_errid ());
+	      /* All objects of the class are flushed now: leave out those the server did not store */
+	      context->inst_total -= locator_get_num_flush_ignored_objects () - context->flush_ignored_base;
 	    }
 	  if (context->args->verbose)
 	    {
@@ -6577,6 +6600,8 @@ ldr_init_loader (LDR_CONTEXT *context)
 
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_base = locator_get_num_flush_ignored_objects ();
   ldr_clear_context (context);
   ldr_act_init_context (context, NULL, 0);
   ldr_Current_context = context;
@@ -6691,6 +6716,8 @@ ldr_start ()
   /* make sure we reset this to get accurate statistics */
   Total_objects = 0;
   Total_fails = 0;
+  Last_committed_objects = 0;
+  Flush_ignored_base = locator_get_num_flush_ignored_objects ();
   return NO_ERROR;
 }
 
@@ -7018,7 +7045,7 @@ ldr_stats (int *errors, int64_t *objects, int *defaults, int64_t *lastcommit, in
 
   if (objects != NULL)
     {
-      *objects = Total_objects;
+      *objects = ldr_stored_objects ();
     }
 
   if (defaults != NULL)
