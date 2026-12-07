@@ -119,6 +119,14 @@ class EXPORT_IMPORT authenticate_context
     MOP information_schema_user;
 
     /*
+     * cub_select_catalog_user
+     *
+     * This is the system user whose members see every row of the catalog views (db_* and INFORMATION_SCHEMA).
+     * The catalog classes (_db_*) stay unreadable to them. This user cannot login.
+     */
+    MOP cub_select_catalog_user;
+
+    /*
     * Au_user
     *
     * This points to the MOP of the user object of the currently
@@ -180,11 +188,13 @@ class EXPORT_IMPORT authenticate_context
     int is_loginable_user (MOP user);
 
     void disable_passwords (void); // au_disable_passwords ()
+    void enable_passwords (void);
 
     // checks
     int check_user (void);
     bool has_user_name (void);
     bool is_system_user (MOP user);
+    bool is_nologin_system_user (MOP user);
 
     // execution rights
     int push_user (MOP user);
@@ -205,11 +215,22 @@ class EXPORT_IMPORT authenticate_context
 
     void reset (void);
 
-    int create_public_user (MOP root_cls);
-    int create_information_schema_user (MOP root_cls, MOP user_cls, MOP auth_cls);
+    struct system_user
+    {
+      const char *name;
+      MOP authenticate_context::*user;
+      bool is_loginable;
+      int (authenticate_context::*init) (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls);
+    };
 
-    bool load_system_users (void);
-    int set_system_users_as_created (void);
+    static const system_user system_users[];
+
+    int create_system_users (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls);
+    int init_dba_user (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls);
+    int init_public_user (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls);
+    int init_information_schema_user (MOP root_cls, MOP user_cls, MOP pass_cls, MOP auth_cls);
+
+    int find_system_users (void);
 };
 
 extern bool use_console_password;
