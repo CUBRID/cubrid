@@ -132,6 +132,9 @@ struct lk_entry
   int transient_scope;		/* depth of the statement scope that counted them, 0 when none did */
   bool shared_requested;	/* a request on this entry asked for S: the holder read the object and decided */
   LOCK escalated_from;		/* class mode before this statement's escalation, to lower back to; else NULL_LOCK */
+  OID key_oid;			/* a class or root class entry: the class, also while the entry has no resource */
+  bool is_fastpath;		/* a weak class lock kept only in its transaction's hold list: res_head is NULL */
+  bool holds_close_count;	/* the entry holds one count of its class in lk_Fp_close_count */
 #else				/* not SERVER_MODE */
   int dummy;
 #endif				/* not SERVER_MODE */
