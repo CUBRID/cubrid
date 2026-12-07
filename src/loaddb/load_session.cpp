@@ -204,7 +204,8 @@ namespace cubload
 	    m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
 	  }
 
-	// notify session that batch is done; the clientids stay until the transaction index is freed
+	// notify session that batch is done; the clientids stay in the slot after the index is freed, and the next
+	// assignment of this index overwrites them
 	notify_done_and_tran_end (tran_index);
       }
 
