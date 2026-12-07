@@ -5330,8 +5330,7 @@ pt_is_collection_of_type (const PT_NODE * node, const PT_TYPE_ENUM collection_ty
 }
 
 /*
- * pt_list_takes_eq_rule () - whether the values of a [NOT] IN, = ANY or = ALL list or subquery are typed as
- *			      left = value is
+ * pt_list_takes_eq_rule () - whether the values of a [NOT] IN, = ANY or = ALL list are typed as left = value is
  *  return	: true for those operators with a scalar left side
  *  op(in)	: the operator
  *  arg1(in)	: left side
@@ -5497,22 +5496,6 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  return NULL;
 	}
       arg2_type = arg2_list->type_enum;
-      if (pt_list_takes_eq_rule (op, arg1) && PT_IS_NAME_NODE (arg1)
-	  && (arg2_type == PT_TYPE_MAYBE || arg2_type == PT_TYPE_NULL
-	      || pt_common_type (arg1_type, arg2_type) != PT_TYPE_NONE))
-	{
-	  /* a row compares with the left side as left = value does (pt_coerce_expr_arguments ()): the column takes the
-	   * left side's type unless the two compare as they are, and the left side keeps its type */
-	  /* a NUMERIC keeps the left side's precision: the default one would not hold its values */
-	  PT_NODE *cast_dt = arg1_type == PT_TYPE_NUMERIC ? arg1->data_type : NULL;
-
-	  if (arg2_type != PT_TYPE_MAYBE && arg2_type != PT_TYPE_NULL && !PT_ARE_COMPARABLE (arg2_type, arg1_type)
-	      && pt_wrap_select_list_with_cast_op (parser, arg2, arg1_type, 0, 0, cast_dt, false) != NO_ERROR)
-	    {
-	      return NULL;
-	    }
-	  return expr;
-	}
       if (pt_is_enumeration_special_comparison (arg1, op, arg2))
 	{
 	  /* In case of 'ENUM IN [query]' we need to convert all elements of right argument to the ENUM type in order

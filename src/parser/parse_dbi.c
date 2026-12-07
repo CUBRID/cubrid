@@ -219,7 +219,8 @@ pt_add_type_to_set (PARSER_CONTEXT * parser, const PT_NODE * typs, PT_NODE ** se
 	{
 	  expected_typ = pt_db_to_type_enum (typs->expected_domain->type->id);
 
-	  assert (typs->type_enum == PT_TYPE_MAYBE && PT_IS_CHAR_STRING_TYPE (expected_typ));
+	  /* an IN list element takes the left side's type, any but a number (pt_coerce_range_expr_arguments ()) */
+	  assert (typs->type_enum == PT_TYPE_MAYBE && !PT_IS_NUMERIC_TYPE (expected_typ));
 
 	  expected_typs = parser_new_node (parser, PT_DATA_TYPE);
 	  expected_typs->type_enum = expected_typ;
