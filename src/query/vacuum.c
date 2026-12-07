@@ -6164,14 +6164,17 @@ vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p)
 MVCCID
 vacuum_get_blocking_mvccid (LOG_PAGEID kept_log_pageid)
 {
-  std::lock_guard<std::mutex> lock { vacuum_Data.blocked_mutex };
+  MVCCID blocking_mvccid = MVCCID_NULL;
 
-  if (vacuum_Data.blocked_blockid == VACUUM_NULL_LOG_BLOCKID
-      || VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.blocked_blockid) != kept_log_pageid)
+  vacuum_Data.blocked_mutex.lock ();
+  if (vacuum_Data.blocked_blockid != VACUUM_NULL_LOG_BLOCKID
+      && VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.blocked_blockid) == kept_log_pageid)
     {
-      return MVCCID_NULL;
+      blocking_mvccid = vacuum_Data.blocked_oldest_visible_mvccid;
     }
-  return vacuum_Data.blocked_oldest_visible_mvccid;
+  vacuum_Data.blocked_mutex.unlock ();
+
+  return blocking_mvccid;
 }
 
 /*
