@@ -304,6 +304,13 @@ phase2:
 	{
 	  continue;
 	}
+      if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1
+	  && !(((SM_CLASS *) object)->flags & SM_CLASSFLAG_REUSE_OID))
+	{
+	  /* pass 1 did not set the references to deleted objects to NULL, so only the addresses of a class that no
+	   * reference can point to (REUSE_OID) are reclaimed */
+	  continue;
+	}
       (void) heap_reclaim_addresses (hfid);
 
     }
