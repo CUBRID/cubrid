@@ -198,7 +198,8 @@ hm_srv_handle_free_all (bool free_holdable)
 
       if (srv_handle->is_holdable && !free_holdable)
 	{
-	  new_max_handle_id = i;
+	  /* max_handle_id is an id, one more than the index */
+	  new_max_handle_id = i + 1;
 	  continue;
 	}
 
@@ -253,9 +254,8 @@ hm_srv_handle_unset_prepare_flag_all (void)
  *       statement must not be applied to whatever transaction is open now.  Call this after the
  *       per-handle cleanup, which still needs the flag to tell the two apart.
  *
- *       Walk the whole table rather than max_handle_id: hm_srv_handle_free_all () lowers that bound to
- *       the index of the last surviving handle, which would leave the handle itself unvisited.
- *       hm_find_srv_handle () bounds ids by max_srv_handle, so the table is what keeps them reachable.
+ *       Walk the whole table rather than max_handle_id: hm_find_srv_handle () bounds ids by
+ *       max_srv_handle, so the table is what keeps them reachable.
  */
 void
 hm_srv_handle_end_transaction_all (void)
