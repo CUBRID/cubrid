@@ -317,7 +317,10 @@
   \
   /* password proof for a client login or user switch, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  \
+  /* distributed (2PC) transaction information for tranlist --global, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN)
 
 enum net_server_request
 {
