@@ -393,6 +393,8 @@ namespace cubstorage
       static std::uint8_t code_of_room (std::uint16_t room);
       // the free space a map code promises: the upper bound of its tier, at most a non-header page's capacity
       static std::uint16_t optimistic_freespace (std::uint8_t code);
+      // the least free space a page of a map code has: the lower bound of its tier
+      static std::uint16_t pessimistic_freespace (std::uint8_t code);
 
       bestspace_map *get_map ();
 

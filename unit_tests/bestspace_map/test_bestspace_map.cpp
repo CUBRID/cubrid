@@ -1401,6 +1401,138 @@ TEST_CASE ("set_resident_code writes a slot's code for a resident, clean page on
   REQUIRE (small.claim (1, out, 4) == 0);
 }
 
+namespace
+{
+  // refuse every page below the sector that arg points to
+  bool
+  refuse_below_sector (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  {
+    return pageid < page_of (* (static_cast<const std::int32_t *> (arg)), 0);
+  }
+}
+
+TEST_CASE ("a claim passes over the pages its filter refuses and leaves them claimable", "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  std::int32_t first_kept = 3;
+  cubstorage::bestspace_claim_filter filter = { refuse_below_sector, &first_kept, 0 };
+
+  // tier 3 pages in sectors 0 to 2 come first in the map; the only page after them is an empty one in sector 3
+  for (std::int32_t s = 0; s < 3; s++)
+    {
+      for (std::int32_t p = 0; p < 4; p++)
+	{
+	  REQUIRE (map.feedback (0, page_of (s, p), 3));
+	}
+    }
+  REQUIRE (map.feedback (0, page_of (3, 0), 8));
+  REQUIRE_FALSE (map.is_inline ());
+
+  // the filtered claim goes past the refused pages to the page after them
+  REQUIRE (map.claim (3, out, 4, &filter) == 1);
+  REQUIRE (out[0].pageid == page_of (3, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+  map.release (0, page_of (3, 0), 8, true);
+
+  // the refused pages keep their code and stay claimable: a claim without the filter hands them out first
+  REQUIRE (map.claim (3, out, 4) == 4);
+  for (std::size_t i = 0; i < 4; i++)
+    {
+      REQUIRE (out[i].pageid == page_of (0, static_cast<std::int32_t> (i)));
+      REQUIRE (out[i].code == 3);
+      map.release (0, out[i].pageid, 3, true);
+    }
+  REQUIRE (drain (map, 3).size () == 13);
+
+  // the same in an inline map
+  bestspace_map small;
+  first_kept = 1;
+  REQUIRE (small.feedback (0, page_of (0, 5), 4));
+  REQUIRE (small.feedback (0, page_of (1, 2), 4));
+  REQUIRE (small.is_inline ());
+  REQUIRE (small.claim (3, out, 4, &filter) == 1);
+  REQUIRE (out[0].pageid == page_of (1, 2));
+  REQUIRE (small.claim (3, out, 4) == 1);
+  REQUIRE (out[0].pageid == page_of (0, 5));
+}
+
+TEST_CASE ("a filtered claim starts at its floor until a page below it may be claimable", "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  std::int32_t first_kept = 3;
+  cubstorage::bestspace_claim_filter filter = { refuse_below_sector, &first_kept, 0 };
+  std::vector<bestspace_map_page> held;
+  std::uint64_t refused;
+
+  auto take = [&held, &out] (std::size_t n)
+  {
+    held.insert (held.end (), out, out + n);
+  };
+  auto release_held = [&held, &map] ()
+  {
+    for (const bestspace_map_page &p : held)
+      {
+	map.release (p.volid, p.pageid, p.code, true);
+      }
+    held.clear ();
+  };
+
+  // sectors 0 to 2: four tier 3 pages each, refused while first_kept is 3; sectors 3 and 4: four empty pages each
+  for (std::int32_t s = 0; s < 5; s++)
+    {
+      for (std::int32_t p = 0; p < 4; p++)
+	{
+	  REQUIRE (map.feedback (0, page_of (s, p), s < 3 ? 3 : 8));
+	}
+    }
+
+  // the first claim refuses the twelve pages, and the next one starts past them
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (3, 0));
+  take (4);
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (4, 0));
+  take (4);
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+
+  // nothing is left from the floor, and nothing below it can be taken while the epoch stays: no walk from the start
+  REQUIRE (map.claim (3, out, 4, &filter) == 0);
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+
+  // the filter takes the refused pages now (their saved space was released, which writes nothing to the map, and the
+  // epoch moved): the claim finds nothing from the floor and looks below it
+  first_kept = 0;
+  filter.epoch++;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (0, 0));
+  take (4);
+  release_held ();
+
+  // a claim of another min_code does not use the floor
+  first_kept = 3;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (3, 0));
+  take (4);
+  refused = counter_of (map, bestspace_map::CNT_CLAIM_REFUSED);
+  REQUIRE (map.claim (2, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (4, 0));
+  take (4);
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == refused + 12);
+
+  // a page that becomes claimable below the floor moves it down: the claim starts in sector 1 and refuses nothing
+  REQUIRE (map.feedback (0, page_of (1, 30), 8));
+  first_kept = 1;
+  refused = counter_of (map, bestspace_map::CNT_CLAIM_REFUSED);
+  REQUIRE (map.claim (2, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (1, 0));
+  take (4);
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == refused);
+  release_held ();
+}
+
 #if !defined (NDEBUG)
 namespace
 {

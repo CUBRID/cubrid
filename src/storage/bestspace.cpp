@@ -1163,6 +1163,26 @@ namespace cubstorage
       }
   }
 
+  // The claim filter of allocate (): refuse a page whose space saved for the undo of active transactions may leave too
+  // little room for the request (arg: needed_size) even at its tier's lower bound. The map's code counts saved space as
+  // free, since it is free once those transactions end, but the check of a claimed page counts it as used, the
+  // claimer's own too. Such a page fails the check and goes back with the same code, so the next refills would claim
+  // it again and never reach the pages with room after it: a relocating update saves the space it frees in each home
+  // page. A refused page keeps its code and is claimed once its saved space is released (the filter's epoch counts the
+  // releases, see bestspace_map::claim ())
+  static bool
+  refuse_saved_page (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  {
+    int needed_size = * (static_cast<const std::uint16_t *> (arg));
+    VPID vpid;
+    int saved;
+
+    vpid.volid = volid;
+    vpid.pageid = pageid;
+    saved = spage_get_saved_space (thread_get_thread_entry_info (), &vpid);
+    return saved > 0 && static_cast<int> (bestspace::pessimistic_freespace (code)) - saved < needed_size;
+  }
+
   bestspace::status
   bestspace::shard::allocate (OID *class_oid, HFID *hfid, std::uint16_t needed_size, std::uint16_t consume_size,
 			      PGBUF_WATCHER &page_watcher)
@@ -1180,6 +1200,8 @@ namespace cubstorage
     std::array<claim_state, ALLOC_BATCH_SIZE> state;
     std::array<bestspace_entry, ALLOC_BATCH_SIZE> candidates;
     bestspace_map_page picked[ALLOC_BATCH_SIZE];
+    // read before the claim: a page it refuses can become acceptable only after this count moves
+    bestspace_claim_filter saved_filter = { refuse_saved_page, &needed_size, spage_get_saved_space_releases () };
     bestspace_entry entry;
     bestspace_map *map = m_parent.m_map;
     std::size_t num_claimed, num_candidates, num_dirty, fit_index, i, j;
@@ -1211,7 +1233,7 @@ namespace cubstorage
     num_claimed = 0;
     if (min_code < bestspace_map::CODE_MAX_TIER)
       {
-	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE);
+	num_claimed = map->claim (min_code + 1, picked, ALLOC_BATCH_SIZE, &saved_filter);
       }
     if (num_claimed == 0 && min_code != bestspace_map::CODE_NONE)
       {
@@ -1779,6 +1801,19 @@ namespace cubstorage
     int freespace = room + SSIZEOF (SPAGE_SLOT) + HEAP_MAX_ALIGN - 1;
 
     return code_of (static_cast<std::uint16_t> (MIN (freespace, DB_PAGESIZE)));
+  }
+
+  std::uint16_t
+  bestspace::pessimistic_freespace (std::uint8_t code)
+  {
+    // the lower bound of each tier (size_to_tier ())
+    static constexpr std::int16_t lower[] = { 0, 8, 16, 25, 35, 46, 58, 71, 85 };
+
+    if (code == bestspace_map::CODE_NONE || code > bestspace_map::CODE_MAX_TIER)
+      {
+	return 0;
+      }
+    return static_cast<std::uint16_t> (lower[code] * DB_PAGESIZE / 100);
   }
 
   std::uint16_t

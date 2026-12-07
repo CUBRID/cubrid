@@ -138,6 +138,8 @@ namespace cubstorage
 	m_tier_cursor[i].store (0);
 	m_tier_feedback[i].store (0);
       }
+    m_claim_floor.store (0);
+    m_claim_floor_epoch.store (0);
   }
 
   bestspace_map::~bestspace_map ()
@@ -858,6 +860,22 @@ namespace cubstorage
     std::size_t t = code - 1, g = n / FANOUT;
     set_bit (group_at (g)->h.bits[t], 1ULL << (n % FANOUT));
     set_above (3, g, 1U << t);
+    lower_claim_floor (n, code);
+  }
+
+  // a claimable page of sector n: a filtered claim () must not start above it
+  void
+  bestspace_map::lower_claim_floor (std::size_t n, std::uint8_t code)
+  {
+    std::uint64_t floor = m_claim_floor.load (std::memory_order_relaxed);
+
+    while ((floor >> 8) > n && code >= (floor & 0xFF))
+      {
+	if (m_claim_floor.compare_exchange_weak (floor, (static_cast<std::uint64_t> (n) << 8) | (floor & 0xFF)))
+	  {
+	    break;
+	  }
+      }
   }
 
   // Set the hint bits of 'tiers' (bit t: tier t + 1) above node 'index' at 'depth' (1 middir, 2 leafdir, 3 group),
@@ -1184,9 +1202,13 @@ namespace cubstorage
   }
 
   std::size_t
-  bestspace_map::claim (std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count)
+  bestspace_map::claim (std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count,
+			const bestspace_claim_filter *filter)
   {
     std::size_t found = 0, budget = CLAIM_VISIT_LIMIT, n, s;
+    claim_walk walk = { filter, 0, NO_SECTOR, NO_SECTOR, false };
+    std::uint64_t floor, floor_epoch, next;
+    std::size_t end;
 
     if (min_code < 1)
       {
@@ -1203,12 +1225,51 @@ namespace cubstorage
       {
 	for (s = 0; s < n && s < INLINE_SECTORS && found < max_count; s++)
 	  {
-	    (void) claim_sector (&m_inline[s], m_inline_keys[s], min_code, out, max_count, found);
+	    (void) claim_sector (&m_inline[s], m_inline_keys[s], min_code, out, max_count, found, walk);
 	  }
+      }
+    else if (filter == nullptr)
+      {
+	claim_node<rootdir, middir> (*root, 0, min_code, out, max_count, found, budget, walk);
       }
     else
       {
-	claim_node<rootdir, middir> (*root, 0, min_code, out, max_count, found, budget);
+	// a filter refuses the same pages at every claim until its epoch moves: start past them
+	floor = m_claim_floor.load ();
+	floor_epoch = m_claim_floor_epoch.load ();
+	if ((floor & 0xFF) == min_code)
+	  {
+	    walk.start = static_cast<std::size_t> (floor >> 8);
+	  }
+	claim_node<rootdir, middir> (*root, 0, min_code, out, max_count, found, budget, walk);
+	if (found == 0 && walk.start > 0 && floor_epoch != filter->epoch)
+	  {
+	    // nothing from the floor, and a page refused below it may be accepted now
+	    walk.start = 0;
+	    walk.last_visited = NO_SECTOR;
+	    walk.refused_before = false;
+	    budget = CLAIM_VISIT_LIMIT;
+	    claim_node<rootdir, middir> (*root, 0, min_code, out, max_count, found, budget, walk);
+	  }
+	next = 0;
+	if (found > 0)
+	  {
+	    if (walk.start > 0 || walk.refused_before)
+	      {
+		next = (static_cast<std::uint64_t> (walk.first_found) << 8) | min_code;
+	      }
+	  }
+	else if (walk.start > 0 || walk.refused_before)
+	  {
+	    // nothing up to where the walk stopped: the next claim goes on from there
+	    end = (budget == 0 && walk.last_visited != NO_SECTOR) ? walk.last_visited + 1 : n;
+	    next = (static_cast<std::uint64_t> (std::max (end, walk.start)) << 8) | min_code;
+	  }
+	// a publish () that moved the floor down meanwhile wins
+	if (m_claim_floor.compare_exchange_strong (floor, next))
+	  {
+	    m_claim_floor_epoch.store (filter->epoch);
+	  }
       }
     count (CNT_CLAIMED, found);
     return found;
@@ -1299,7 +1360,7 @@ namespace cubstorage
   // claim pages of one sector; true if every page of the sector was looked at
   bool
   bestspace_map::claim_sector (record *rec, std::uint64_t key, std::uint8_t min_code, bestspace_map_page *out,
-			       std::size_t max_count, std::size_t &found)
+			       std::size_t max_count, std::size_t &found, claim_walk &walk)
   {
     std::size_t off;
 
@@ -1309,6 +1370,18 @@ namespace cubstorage
 	std::uint64_t bit = 1ULL << off;
 	if (c < min_code || c > CODE_MAX_TIER || (rec->resident.load () & bit) != 0)
 	  {
+	    continue;
+	  }
+	// a refused page stays as it is: not resident, so the sector keeps the hint bits of its tier
+	if (walk.filter != nullptr
+	    && walk.filter->refuse (key_volid (key), key_first_pageid (key) + static_cast<std::int32_t> (off), c,
+				    walk.filter->arg))
+	  {
+	    count (CNT_CLAIM_REFUSED);
+	    if (walk.first_found == NO_SECTOR)
+	      {
+		walk.refused_before = true;
+	      }
 	    continue;
 	  }
 	if ((rec->resident.fetch_or (bit) & bit) != 0)
@@ -1327,7 +1400,7 @@ namespace cubstorage
   template <typename Node, typename Child>
   void
   bestspace_map::claim_node (Node &nd, std::size_t base, std::uint8_t min_code, bestspace_map_page *out,
-			     std::size_t max_count, std::size_t &found, std::size_t &budget)
+			     std::size_t max_count, std::size_t &found, std::size_t &budget, claim_walk &walk)
   {
     // depth of this node as set_above () counts it: 0 rootdir, 1 middir, 2 leafdir
     constexpr std::size_t depth = std::is_same<Node, rootdir>::value ? 0 : (std::is_same<Node, middir>::value ? 1 : 2);
@@ -1342,7 +1415,7 @@ namespace cubstorage
 	  {
 	    continue;
 	  }
-	descend (*ch, base * FANOUT + i, min_code, out, max_count, found, budget);
+	descend (*ch, base * FANOUT + i, min_code, out, max_count, found, budget, walk);
 	if (found < max_count)
 	  {
 	    std::uint32_t put_back = prune (nd.h, ch->h, i, min_code);
@@ -1356,26 +1429,31 @@ namespace cubstorage
 
   void
   bestspace_map::descend (middir &m, std::size_t base, std::uint8_t min_code, bestspace_map_page *out,
-			  std::size_t max_count, std::size_t &found, std::size_t &budget)
+			  std::size_t max_count, std::size_t &found, std::size_t &budget, claim_walk &walk)
   {
-    claim_node<middir, leafdir> (m, base, min_code, out, max_count, found, budget);
+    claim_node<middir, leafdir> (m, base, min_code, out, max_count, found, budget, walk);
   }
 
   void
   bestspace_map::descend (leafdir &l, std::size_t base, std::uint8_t min_code, bestspace_map_page *out,
-			  std::size_t max_count, std::size_t &found, std::size_t &budget)
+			  std::size_t max_count, std::size_t &found, std::size_t &budget, claim_walk &walk)
   {
-    claim_node<leafdir, group> (l, base, min_code, out, max_count, found, budget);
+    claim_node<leafdir, group> (l, base, min_code, out, max_count, found, budget, walk);
   }
 
   // g: group number. A sector yielding nothing costs one budget unit, so stale bits are cleaned over several claims.
   void
   bestspace_map::descend (group &grp, std::size_t g, std::uint8_t min_code, bestspace_map_page *out,
-			  std::size_t max_count, std::size_t &found, std::size_t &budget)
+			  std::size_t max_count, std::size_t &found, std::size_t &budget, claim_walk &walk)
   {
     std::size_t n_total = m_num_sectors.load (std::memory_order_acquire);
     std::uint64_t mask = mask_of (grp.h, min_code);
 
+    if ((g + 1) * FANOUT <= walk.start)
+      {
+	// below the claim floor: no budget spent, the hint bits stay
+	return;
+      }
     while (mask != 0 && found < max_count && budget > 0)
       {
 	std::size_t si = lowest_bit (mask);
@@ -1385,13 +1463,22 @@ namespace cubstorage
 	  {
 	    break;
 	  }
+	if (n < walk.start)
+	  {
+	    continue;
+	  }
+	walk.last_visited = n;
 	record *rec = sector_at (n);
 	std::uint64_t version = rec->version.load ();
 	std::size_t before = found;
-	bool whole = claim_sector (rec, key_at (n), min_code, out, max_count, found);
+	bool whole = claim_sector (rec, key_at (n), min_code, out, max_count, found, walk);
 	if (found == before)
 	  {
 	    budget--;
+	  }
+	else if (walk.first_found == NO_SECTOR)
+	  {
+	    walk.first_found = n;
 	  }
 	if (!whole)
 	  {

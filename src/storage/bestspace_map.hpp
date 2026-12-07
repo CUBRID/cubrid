@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 
 namespace cubstorage
@@ -52,6 +53,16 @@ namespace cubstorage
     short volid;
     std::int32_t pageid;
     std::uint8_t code;
+  };
+
+  // a claim () passes over a page that refuse () returns true for: the page keeps its code and its hint bits, so a
+  // later claim may take it (the caller's arg is passed through). epoch: a count, read before the claim, that moves
+  // whenever a refused page may have become acceptable without a write to the map
+  struct bestspace_claim_filter
+  {
+    bool (*refuse) (short volid, std::int32_t pageid, std::uint8_t code, void *arg);
+    void *arg;
+    std::uint64_t epoch;
   };
 
   class bestspace_map
@@ -84,6 +95,7 @@ namespace cubstorage
 	CNT_DEFERRED,
 	CNT_DISK_VERIFY,	// claimed pages a refill checked with a fix that may read the disk (one per refill)
 	CNT_VICTIM_MEASURED,	// evicted pages measured in the buffer and written back with release_latched ()
+	CNT_CLAIM_REFUSED,	// pages a claim passed over because its filter refused them (bestspace_claim_filter)
 	CNT_LAST
       };
       // names for SHOW HEAP CAPACITY, in enum order (checked below the class)
@@ -99,7 +111,8 @@ namespace cubstorage
 	"node_fallback",
 	"deferred",
 	"disk_verify",
-	"victim_measured"
+	"victim_measured",
+	"claim_refused"
       };
 
       bestspace_map ();
@@ -137,8 +150,10 @@ namespace cubstorage
       void reserve ();
 
       // ---- search
-      // up to max_count non-resident pages with min_code <= code <= CODE_MAX_TIER; they become resident
-      std::size_t claim (std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count);
+      // up to max_count non-resident pages with min_code <= code <= CODE_MAX_TIER that the filter (if any) does not
+      // refuse; they become resident. A filtered claim may start at the claim floor (m_claim_floor)
+      std::size_t claim (std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count,
+			 const bestspace_claim_filter *filter = nullptr);
       // up to max_count non-resident pages whose code is this tier, in page order from where the previous call for the
       // tier stopped (right after the last page it handed out or looked at), wrapping, looking at no more than
       // CLAIM_VISIT_LIMIT sectors of pages; they become resident. Such a page may be too small for the request; it
@@ -275,6 +290,14 @@ namespace cubstorage
       std::atomic<std::size_t> m_reserved_for;	// the sector number the reserve was filled for
       // claim_tier () of a tier starts at [tier]: sector number * PAGES_PER_SECTOR + offset
       std::atomic<std::size_t> m_tier_cursor[NUM_TIERS + 1];
+      // where a filtered claim () of a min_code may start: sector number << 8 | min_code, or 0 for the first sector.
+      // The sectors below it held, when a filtered claim set it, no page it could take: refused, resident, or without
+      // the tier. A page that becomes claimable there moves it down (publish ()), except a refused one, which the
+      // filter may accept later without a write to the map: a filtered claim that finds nothing from the floor looks
+      // from the first sector again if the filter's epoch has moved since the floor was set (m_claim_floor_epoch).
+      // Only a hint: a value written by a racing claim costs neither a page nor a hand-out twice
+      std::atomic<std::uint64_t> m_claim_floor;
+      std::atomic<std::uint64_t> m_claim_floor_epoch;
       std::atomic<std::uint64_t> m_tier_feedback[NUM_TIERS + 1];	// tier_feedback_count ()
 
       static std::uint64_t radix_key (std::uint64_t key);
@@ -312,18 +335,30 @@ namespace cubstorage
       void count_unverified_change (std::uint8_t old_code, std::uint8_t new_code);
       void publish (record *rec, std::size_t n, std::size_t off, bool mark_dirty);
       void set_above (std::size_t depth, std::size_t index, std::uint32_t tiers);
+      // one walk of claim () over the sectors
+      struct claim_walk
+      {
+	const bestspace_claim_filter *filter;
+	std::size_t start;		// the sectors below it are passed over
+	std::size_t first_found;	// the sector of the first page handed out (NO_SECTOR: none yet)
+	std::size_t last_visited;	// the last sector looked at (NO_SECTOR: none yet)
+	bool refused_before;		// a page was refused before the first page handed out
+      };
+      static constexpr std::size_t NO_SECTOR = std::numeric_limits<std::size_t>::max ();
+
+      void lower_claim_floor (std::size_t n, std::uint8_t code);
       bool claim_sector (record *rec, std::uint64_t key, std::uint8_t min_code, bestspace_map_page *out,
-			 std::size_t max_count, std::size_t &found);
+			 std::size_t max_count, std::size_t &found, claim_walk &walk);
 
       template <typename Node, typename Child>
       void claim_node (Node &nd, std::size_t base, std::uint8_t min_code, bestspace_map_page *out,
-		       std::size_t max_count, std::size_t &found, std::size_t &budget);
+		       std::size_t max_count, std::size_t &found, std::size_t &budget, claim_walk &walk);
       void descend (middir &m, std::size_t base, std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count,
-		    std::size_t &found, std::size_t &budget);
+		    std::size_t &found, std::size_t &budget, claim_walk &walk);
       void descend (leafdir &l, std::size_t base, std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count,
-		    std::size_t &found, std::size_t &budget);
+		    std::size_t &found, std::size_t &budget, claim_walk &walk);
       void descend (group &grp, std::size_t g, std::uint8_t min_code, bestspace_map_page *out, std::size_t max_count,
-		    std::size_t &found, std::size_t &budget);
+		    std::size_t &found, std::size_t &budget, claim_walk &walk);
   };
   static_assert (sizeof (bestspace_map::COUNTER_NAMES) / sizeof (bestspace_map::COUNTER_NAMES[0])
 		 == bestspace_map::CNT_LAST, "COUNTER_NAMES needs one name per counter, in enum order");
