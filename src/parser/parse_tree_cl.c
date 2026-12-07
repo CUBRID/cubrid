@@ -17892,13 +17892,15 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      /* only a long string value is left out of a key print. The text of a value folded from an
-	       * expression (pt_fold_const_expr ()) is that expression, whatever its result: judging it by its
-	       * length made the length of the printed expression decide whether the statement is prepared
-	       * (CBRD-28637), so a statement took the cached or the per-execution path by how its folded
-	       * CASE printed. The text of a string literal holds its bytes, so this is the same test for it. */
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A string literal holds its bytes as its
+	       * text, so it is judged as before; a short text is printed whatever the string it stands for. */
 	      r1 = p->info.value.data_value.str;
-	      if (parser->flag.dont_prt_long_string && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
@@ -17974,13 +17976,15 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      /* only a long string value is left out of a key print. The text of a value folded from an
-	       * expression (pt_fold_const_expr ()) is that expression, whatever its result: judging it by its
-	       * length made the length of the printed expression decide whether the statement is prepared
-	       * (CBRD-28637), so a statement took the cached or the per-execution path by how its folded
-	       * CASE printed. The text of a string literal holds its bytes, so this is the same test for it. */
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A string literal holds its bytes as its
+	       * text, so it is judged as before; a short text is printed whatever the string it stands for. */
 	      r1 = p->info.value.data_value.str;
-	      if (parser->flag.dont_prt_long_string && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
