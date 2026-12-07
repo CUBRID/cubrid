@@ -10421,7 +10421,15 @@ statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE 
 static void
 init_compile_context (PARSER_CONTEXT * parser)
 {
+  /* the plan text buffer is parser memory, freed only with the parser: hand it to this compilation instead of
+   * leaving it behind, or every recompilation with the same parser (a BIND_SENSITIVE replan, a plan variant)
+   * would add one */
+  char *sql_plan_buf = parser->context.sql_plan_buf;
+  int sql_plan_alloc_size = parser->context.sql_plan_alloc_size;
+
   memset (&parser->context, 0x00, sizeof (COMPILE_CONTEXT));
+  parser->context.sql_plan_buf = sql_plan_buf;
+  parser->context.sql_plan_alloc_size = sql_plan_alloc_size;
   parser->context.is_xasl_pinned_reference = (bool) parser->flag.is_xasl_pinned_reference;
   parser->context.recompile_xasl_pinned = (bool) parser->flag.recompile_xasl_pinned;
 }

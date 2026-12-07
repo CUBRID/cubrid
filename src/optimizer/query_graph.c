@@ -268,7 +268,7 @@ static void qo_free_index (QO_ENV * env, QO_INDEX *);
 static QO_INDEX *qo_alloc_index (QO_ENV * env, int);
 static void qo_free_node_index_info (QO_ENV * env, QO_NODE_INDEX * node_indexp);
 static void qo_free_attr_info (QO_ENV * env, QO_ATTR_INFO * info);
-static DB_VALUE *qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src);
+static DB_VALUE *qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * prev);
 static QO_ATTR_INFO *qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg);
 static QO_ATTR_INFO *qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_str);
 static void qo_free_class_info (QO_ENV * env, QO_CLASS_INFO *);
@@ -6200,6 +6200,7 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
  *   return: the copy, or NULL when there is nothing usable to copy
  *   parser(in):
  *   src(in): DB_VALUE owned by the workspace class cache (smclass->histogram)
+ *   prev(in): the copy the name carried before this optimization, or NULL
  *
  * Note: PT_NAME.histogram used to alias the cache-owned blob directly, but the cache frees the
  *	 blob on any statistics refresh or class decache (sm_get_class_with_statistics () when
@@ -6211,9 +6212,16 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
  *	 block had been reused.  Copy the blob into the parser arena, whose lifetime covers the
  *	 whole optimization, so the annotation owns what it points to.  The buffer is arena
  *	 memory, so the copy carries no need_clear and is freed with the parser.
+ *
+ *	 Arena memory is freed only with the parser, and a replan (BIND_SENSITIVE, a plan variant)
+ *	 optimizes the kept tree again with the same parser: a fresh copy each time would pile up
+ *	 one copy per column per replan until the statement is closed.  So when the name already
+ *	 carries a copy of the very same blob (an earlier optimization's, or the bind fingerprint's,
+ *	 both arena copies), keep it.  Keeping the pointer also keeps the bind-term memo valid, which
+ *	 takes the pointer for the histogram's identity; a changed blob still gets a new copy.
  */
 static DB_VALUE *
-qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
+qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * prev)
 {
   DB_VALUE *copy;
   const char *src_buf;
@@ -6239,6 +6247,19 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src)
       return NULL;
     }
   size = (bit_len + 7) / 8;
+
+  if (prev != NULL && !DB_IS_NULL (prev) && DB_VALUE_DOMAIN_TYPE (prev) == src_type
+      && DB_VALUE_PRECISION (prev) == DB_VALUE_PRECISION (src))
+    {
+      const char *prev_buf;
+      int prev_bit_len = 0;
+
+      prev_buf = db_get_bit (prev, &prev_bit_len);
+      if (prev_buf != NULL && prev_bit_len == bit_len && memcmp (prev_buf, src_buf, size) == 0)
+	{
+	  return prev;
+	}
+    }
 
   copy = (DB_VALUE *) parser_alloc (parser, (int) sizeof (DB_VALUE));
   buf = (char *) parser_alloc (parser, size);
@@ -6286,7 +6307,11 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   SM_CLASS_CONSTRAINT *consp;
   CLASS_STATS *stats;
   HIST_STATS *hist_stats;
+  DB_VALUE *prev_histogram;
   bool is_reserved_name = false;
+
+  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
+  prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   if ((QO_SEG_PT_NODE (seg))->info.name.meta_class == PT_RESERVED)
     {
@@ -6411,7 +6436,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 		  /* own a copy: the cache-owned blob can be freed before the term analysis
 		   * consumes this annotation (see qo_copy_histogram_value ()) */
 		  QO_SEG_PT_NODE (seg)->info.name.histogram =
-		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h]);
+		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], prev_histogram);
 		  QO_SEG_PT_NODE (seg)->info.name.null_frequency = hist_stats->null_frequency[h];
 		  break;
 		}

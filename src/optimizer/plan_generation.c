@@ -3633,7 +3633,13 @@ preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
     {
       parser = QO_ENV_PARSER (env);
       select = QO_ENV_PT_TREE (env);
-      summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
+      /* parser memory is freed only with the parser: a recompilation of the kept tree (a BIND_SENSITIVE replan, a
+       * plan variant) overwrites the summary the previous one left instead of adding one */
+      summary = select->info.query.q.select.qo_summary;
+      if (summary == NULL)
+	{
+	  summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
+	}
       if (summary)
 	{
 	  summary->fixed_cpu_cost = plan->fixed_cpu_cost;
