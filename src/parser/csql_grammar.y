@@ -14255,6 +14255,7 @@ param_
 	: ':' identifier
 		{{
 			$2->info.name.meta_class = PT_PARAMETER;
+			this_parser->flag.has_interpreter_parameter = 1;
 			$$ = $2;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
