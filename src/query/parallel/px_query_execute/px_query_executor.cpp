@@ -104,14 +104,10 @@ namespace parallel_query_execute
 		|| code == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD))
 	  {
 	    /* a CTE or late child executor raised a px-internal error without the root's run_jobs () clearing
-	     * the tran/pl_session interrupt */
-	    bool continue_checking = true;
-	    bool is_interrupt = true;
-	    while (continue_checking && is_interrupt)
-	      {
-		is_interrupt = logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking,
-			       m_root_thread_p->tran_index);
-	      }
+	     * the tran/pl_session interrupt. One call clears it, as in step 6 of run_jobs (): past the query
+	     * timeout a loop until logtb_is_interrupted_tran () answers false does not end (CBRD-28503). */
+	    bool continue_checking = false;
+	    (void) logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking, m_root_thread_p->tran_index);
 	    session_clear_pl_session_interrupt (m_root_thread_p);
 	  }
 	m_job_execution_queue->push_last();
@@ -234,13 +230,13 @@ namespace parallel_query_execute
 	  {
 	    if (m_is_root_executor)
 	      {
-		bool continue_checking = true;
-		bool is_interrupt = true;
-		while (continue_checking && is_interrupt)
-		  {
-		    /* this function set interrupt when session got pl_session, so we need to clear interrupt before set error */
-		    is_interrupt = logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
-		  }
+		/* this function set interrupt when session got pl_session, so we need to clear interrupt before set error.
+		 * One call clears it, as task_manager::clear_interrupt () does: past the query timeout
+		 * logtb_is_interrupted_tran () answers true whatever the flag, and leaves continue_checking as it was,
+		 * which another transaction's raised interrupt keeps true, so a loop until it answers false did not end
+		 * (CBRD-28503). */
+		bool continue_checking = false;
+		(void) logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
 		if (m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
 		    || m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
