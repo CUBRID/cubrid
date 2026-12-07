@@ -20766,6 +20766,8 @@ pt_semantic_type_term_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANT
     {
       result = parser_walk_tree (parser, *tree, pt_fold_constants_outside_query_pre, &spec_list,
 				 pt_fold_constants_outside_query_post, sc_info_ptr);
+      /* the specs pt_fold_constants_pre () copied (see pt_semantic_type_in_place ()) */
+      parser_free_tree_with_specs (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;
@@ -20849,6 +20851,9 @@ pt_semantic_type_in_place (PARSER_CONTEXT * parser, PT_NODE ** tree, SEMANTIC_CH
       PT_NODE *spec_list = NULL;
       /* do constant folding */
       result = parser_walk_tree (parser, *tree, pt_fold_constants_pre, &spec_list, pt_fold_constants_post, sc_info_ptr);
+      /* CBRD-27976: the walk copied the entity specs it met, for the NOT NULL check of a LIKE pattern. A copy keeps the
+       * id of its spec, so no name holds the address of the copy as its id, and the copy goes back whole */
+      parser_free_tree_with_specs (parser, spec_list);
       if (result == NULL)
 	{
 	  return ER_FAILED;

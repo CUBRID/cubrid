@@ -172,6 +172,7 @@ static PT_NODE *copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_no
 static PT_NODE *copy_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * new_node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *free_node_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_walk_private (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg);
 
 static const char *pt_show_event_type (PT_EVENT_TYPE p);
@@ -1823,6 +1824,33 @@ void
 parser_free_tree (PARSER_CONTEXT * parser, PT_NODE * tree)
 {
   (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_in_tree_post, NULL);
+}
+
+/*
+ * free_node_or_spec_in_tree_post () - frees a node, a PT_SPEC too, for a recursive walk
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ */
+static PT_NODE *
+free_node_or_spec_in_tree_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  parser_free_node_or_spec (parser, node);
+  return NULL;
+}
+
+/*
+ * parser_free_tree_with_specs () - parser_free_tree () that returns the PT_SPEC nodes of the tree to the pool too
+ *   return:
+ *   parser(in):
+ *   tree(in): a tree whose specs no name outside it refers to (see parser_free_node_or_spec ())
+ */
+void
+parser_free_tree_with_specs (PARSER_CONTEXT * parser, PT_NODE * tree)
+{
+  (void) parser_walk_tree (parser, tree, free_node_in_tree_pre, NULL, free_node_or_spec_in_tree_post, NULL);
 }
 
 /*
