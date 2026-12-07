@@ -63,7 +63,8 @@ When a PR changes system metadata:
    release's minor line). A patch release adds no versioned script: its number keeps
    the chain ending at its minor line.
 2. Set `SYSTEM_METADATA_VERSION` to the new release's number, in the same commit — the
-   build fails while the two disagree.
+   build fails while the two disagree. The `VERSION` file must already hold that release:
+   the build also fails while `SYSTEM_METADATA_VERSION` is above it.
 3. Rebuild.
 4. Verify: a version-`N` database is refused at boot, `cubrid upgradedb` takes it
    to the new version, and its metadata converges with a freshly created database.
