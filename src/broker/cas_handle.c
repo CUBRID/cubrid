@@ -50,13 +50,14 @@ static int max_srv_handle = 0;
 static int max_handle_id = 0;
 static int current_handle_count = 0;
 static int current_handle_id = -1;	/* it is used for javasp */
+static int last_srv_handle_id = 0;	/* the id given last; the search for a free slot starts after it */
 static bool is_cgw_mode = false;
 static cgw_free_stmt_func_t cgw_free_stmt_func = NULL;
 
 int
 hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
 {
-  int i;
+  int i, n;
   int new_max_srv_handle;
   int new_handle_id = 0;
   T_SRV_HANDLE **new_srv_handle_table = NULL;
@@ -68,8 +69,11 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     }
 
 
-  for (i = 0; i < max_srv_handle; i++)
+  /* next-fit: an id just freed is not given again at once. A client may still hold it (with STATEMENT_POOLING=OFF,
+   * a rollback frees every handle), and would then run the statement another prepare got under the same id */
+  for (n = 0; n < max_srv_handle; n++)
     {
+      i = (last_srv_handle_id + n) % max_srv_handle;
       if (srv_handle_table[i] == NULL)
 	{
 	  *new_handle = srv_handle_table[i];
@@ -127,6 +131,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
     {
       max_handle_id = new_handle_id;
     }
+  last_srv_handle_id = new_handle_id;
 
   current_handle_count++;
 
