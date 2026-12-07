@@ -773,6 +773,9 @@ namespace parallel_scan
 		  {
 		    hsidp->batch_rowmode = false;
 		    rc = expr_chunk_push (&thread_ref, &eval_node, hsidp->batch_plan, hsidp->batch);
+		    /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+		    assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+			    || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, m_slot_iterator.vpid ()));
 		    if (rc == NO_ERROR)
 		      {
 			if (m_xasl->rtf_list != nullptr)
