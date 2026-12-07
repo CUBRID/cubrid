@@ -282,11 +282,29 @@ namespace cubpl
   }
 
   int
+  execution_stack::check_call_deadline ()
+  {
+    session *sess = get_session ();
+    if (sess == nullptr || !sess->is_call_deadline_passed ())
+      {
+	return NO_ERROR;
+      }
+
+    sess->set_interrupt (ER_INTERRUPTED);
+    return interrupt_handler ();
+  }
+
+  int
   execution_stack::interrupt_handler ()
   {
     bool dummy_continue;
     bool interrupted = logtb_is_interrupted (m_thread_p, true, &dummy_continue);
     session *sess = get_session ();
+
+    if (sess != nullptr && sess->is_call_deadline_passed ())
+      {
+	sess->set_interrupt (ER_INTERRUPTED);
+      }
 
     /* The tran flag is one-shot and px workers consume it (logtb_is_interrupted_tran with clear),
      * so an SP blocked on the PL server could miss a cancel delivered while parallel jobs were

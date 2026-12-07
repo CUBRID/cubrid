@@ -3181,6 +3181,16 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
 			now - tdes->query_timeout, tdes->query_timeout, now);
 	  interrupt = true;
+
+	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	    {
+	      cubpl::session * session = cubpl::get_session ();
+	      if (session && session->is_sp_running ())
+		{
+		  session->set_interrupt (ER_INTERRUPTED);
+		}
+	    }
 	}
     }
   return interrupt;

@@ -12399,16 +12399,46 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   /* 1) unpack arguments */
   cubpl::pl_signature sig;
   std::vector < DB_VALUE > args;
-  unpacker.unpack_all (sig, args);
+  int query_timeout = 0;
+  unpacker.unpack_all (sig, args, query_timeout);
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
 
   /* 2) invoke */
   cubpl::executor executor (sig);
+
+  /* The client query timeout bounds the whole CALL. A nested CALL keeps the deadline of the outermost one, and it is
+   * restored before the stack is destroyed, because an expired deadline left on an idle session would interrupt the
+   * next CALL. */
+  cubpl::session *session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
+  INT64 outer_deadline = 0;
+  bool is_interrupted = false;
+  if (session != nullptr)
+    {
+      outer_deadline = session->get_call_deadline ();
+      if (outer_deadline == 0 && query_timeout != 0)
+	{
+	  session->set_call_deadline (log_get_clock_msec () + MAX (query_timeout, 0));
+	}
+    }
+
   error_code = executor.fetch_args_peek (ref_args);
   if (error_code == NO_ERROR)
     {
       error_code = executor.execute (ret_value);
+    }
+
+  if (session != nullptr)
+    {
+      /* a CALL that failed by the interrupt reports it as itself, not as an error of the procedure */
+      is_interrupted = error_code != NO_ERROR
+		       && (session->is_call_deadline_passed () || session->get_interrupt_id () == ER_INTERRUPTED);
+      if (is_interrupted)
+	{
+	  error_code = ER_INTERRUPTED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	}
+      session->set_call_deadline (outer_deadline);
     }
 
   packing_packer packer;
@@ -12431,7 +12461,8 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
 
       if (error_code !=
-	  ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	  ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	  && !is_interrupted)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	}
