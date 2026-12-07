@@ -2732,8 +2732,8 @@ fast_path:
 /*
  * pgbuf_simple_fix () - Fix a temporary file page without a latch, only if it is already in the buffer
  *   return: page pointer, or NULL if the page is not in the buffer, its BCB is about to be victimized, or the BCB
- *           mutex trylock fails with an error other than EBUSY (ER_CSS_PTHREAD_MUTEX_TRYLOCK is set); on EBUSY it
- *           waits for the BCB mutex
+ *           mutex trylock fails with an error other than EBUSY (the error is logged, but the thread error is kept as
+ *           it was); on EBUSY it waits for the BCB mutex
  *   vpid(in): Complete Page identifier
  *
  * Note:
@@ -9187,7 +9187,7 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 
   assert (fetch_mode != OLD_PAGE_IF_IN_BUFFER);
 
-  /* The page is not found in the hash chain the caller is holding hash_anchor->hash_mutex (unless already_locked).
+  /* The page is not found in the hash chain the caller is holding hash_anchor->hash_mutex.
    * The caller has already handled a failed BCB mutex trylock of the search (trylock_failed of
    * pgbuf_search_hash_chain ()); do not look at er_errid () here, it may hold an error left by an earlier call. */
 
