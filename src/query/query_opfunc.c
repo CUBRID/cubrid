@@ -85,7 +85,7 @@ struct qdata_class_stats
   int strategy;
 };
 
-/* what an execution read, by class (VAL_DESCR); a struct, because a C header cannot name a std::unordered_map */
+/* what an execution read, by class (VAL_DESCR); a struct, so query_executor.h declares it without <unordered_map> */
 // *INDENT-OFF*
 struct qdata_class_stats_memo
 {
@@ -8104,9 +8104,13 @@ qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid
     {
       if (vd->class_stats_memo == NULL)
 	{
+	  /* the server's new returns NULL rather than throw (memory_wrapper.hpp) */
 	  vd->class_stats_memo = new qdata_class_stats_memo ();
 	}
-      vd->class_stats_memo->by_class.emplace (*class_oid, *stats_p);
+      if (vd->class_stats_memo != NULL)
+	{
+	  vd->class_stats_memo->by_class.emplace (*class_oid, *stats_p);
+	}
     }
   catch (const std::bad_alloc &)
     {
