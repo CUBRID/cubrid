@@ -65,6 +65,7 @@
 #include "network_interface_cl.h"
 #include "parser.h"
 #include "trigger_manager.h"
+#include "sensitivity_label.hpp"
 #include "oid.h"
 #include "storage_common.h"
 #include "transform.h"
@@ -3333,6 +3334,26 @@ sm_check_reuse_oid_class (MOP op)
 }
 
 /*
+ * sm_is_replication_class() - tests the replication class flag of a class object.
+ * return: true if replication is enabled, false otherwise
+ * op(in): class object
+ */
+bool
+sm_is_replication_class (MOP op)
+{
+  SM_CLASS *class_;
+
+  if (op != NULL && au_fetch_class_force (op, &class_, AU_FETCH_READ) == NO_ERROR)
+    {
+      return !(class_->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF);
+    }
+
+  assert (false);
+
+  return false;
+}
+
+/*
  * sm_is_partitioned_class () - test if this class is partitioned
  * return : < 0 if error, > 0 for partitioned classes, 0 otherwise
  * op (in) : class object
@@ -4444,7 +4465,9 @@ sm_update_all_catalog_statistics (bool with_fullscan)
     CT_PARTITION_NAME, CT_SERIAL_NAME, CT_HA_APPLY_INFO_NAME,
     CT_COLLATION_NAME, CT_USER_NAME, CT_TRIGGER_NAME,
     CT_AUTHORIZATION_NAME, CT_CHARSET_NAME, CT_DUAL_NAME,
-    CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME, NULL
+    CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME,
+    CT_SENSITIVITY_LABEL_NAME, CT_SENSITIVITY_LABEL_GRADE_NAME, CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+    CT_SENSITIVITY_LABEL_SOURCE_NAME, NULL
   };
 
   for (i = 0; classes[i] != NULL && error == NO_ERROR; i++)
@@ -12413,6 +12436,13 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
       assign_method_id (class_, m, 1);
     }
 
+  /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
+  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
   /* if the representation changed but there have been no objects created with the previous representation, don't
    * create a new one, otherwise, flush all resident instances */
   newrep = 0;
@@ -13927,6 +13957,12 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 
   /* now delete _db_auth tuples refers to the table */
   error = au_delete_auth_of_dropping_database_object (DB_OBJECT_CLASS, table_name);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  error = sensitivity_label_drop_of_dropped_class (class_);
   if (error != NO_ERROR)
     {
       goto end;

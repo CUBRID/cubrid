@@ -73,6 +73,8 @@ extern int qdata_set_valptr_list_unbound (THREAD_ENTRY * thread_p, valptr_list_n
 extern void qdata_free_valptr_list_prog (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list);
 extern void *qdata_valptr_prog_settle (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list_p,
 				       val_descr * val_desc_p);
+extern void *qdata_valptr_prog_ensure_row (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list_p,
+					   val_descr * val_desc_p, int *error_p);
 extern void qdata_release_valptr_list_prog (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list_p, bool is_final,
 					    bool free_it);
 extern void qdata_agg_operand_prog_compile (THREAD_ENTRY * thread_p, cubxasl::aggregate_list_node * agg_list_p,
@@ -146,6 +148,10 @@ extern int qdata_get_cardinality (THREAD_ENTRY * thread_p, DB_VALUE * db_class_n
 				  DB_VALUE * db_key_position, DB_VALUE * result_p);
 extern int qdata_get_estimated_heap_stat (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name, DB_VALUE * result_p,
 					  OPERATOR_TYPE op);
+extern int qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p,
+					 OPERATOR_TYPE op);
+extern int qdata_get_sensitivity_label_grade_level (THREAD_ENTRY * thread_p, DB_VALUE * grade_name,
+						    DB_VALUE * result_p);
 extern int qdata_tuple_to_values_array (THREAD_ENTRY * thread_p, qfile_tuple_descriptor * tuple, DB_VALUE ** values);
 extern int qdata_apply_interpolation_function_coercion (DB_VALUE * f_value, tp_domain ** result_dom, DB_VALUE * result,
 							FUNC_CODE function);
