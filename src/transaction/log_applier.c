@@ -285,6 +285,7 @@ struct la_apply
   int num_items;
   bool is_long_trans;
   bool need_oos_rebuild;	/* rebuild next OOS insert from chunk logs after dummy OOS repl log */
+  bool skip_oos_row;		/* an OOS item of the row was skipped: skip the rest of the row up to its heap record */
   LOG_LSA start_lsa;
   LOG_LSA last_lsa;
   LA_ITEM *head;
@@ -614,6 +615,8 @@ static int la_update_query_execute (const char *sql, bool au_disable);
 static int la_update_query_execute_with_values (const char *sql, int arg_count, DB_VALUE * vals, bool au_disable);
 static int la_apply_statement_log (LA_ITEM * item);
 static bool la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj);
+static void la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item);
+static bool la_skip_rest_of_oos_row (LA_APPLY * apply, LA_ITEM * item);
 static int la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_rows, LOG_PAGEID final_pageid);
 static int la_apply_commit_list (LOG_LSA * lsa, LOG_PAGEID final_pageid);
 static void la_free_repl_items_by_tranid (int tranid);
@@ -3062,6 +3065,7 @@ la_init_repl_lists (bool need_realloc)
       la_Info.repl_lists[i]->num_items = 0;
       la_Info.repl_lists[i]->is_long_trans = false;
       la_Info.repl_lists[i]->need_oos_rebuild = false;
+      la_Info.repl_lists[i]->skip_oos_row = false;
       LSA_SET_NULL (&la_Info.repl_lists[i]->start_lsa);
       LSA_SET_NULL (&la_Info.repl_lists[i]->last_lsa);
       la_Info.repl_lists[i]->head = NULL;
@@ -3715,6 +3719,7 @@ la_free_all_repl_items (LA_APPLY * apply)
   apply->num_items = 0;
   apply->is_long_trans = false;
   apply->need_oos_rebuild = false;
+  apply->skip_oos_row = false;
   apply->head = NULL;
   apply->tail = NULL;
 
@@ -6523,8 +6528,11 @@ la_apply_dummy_oos_log (LA_APPLY * apply, LA_ITEM * item)
 {
   if (apply->need_oos_rebuild)
     {
-      la_log_apply_error ("apply_dummy_oos", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, ER_FAILED);
-      return ER_FAILED;
+      /* Set the error, as la_apply_repl_log () decides by it whether to apply the item again. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "a multi-chunk mark of an OOS insert follows another one");
+      la_log_apply_error ("apply_dummy_oos", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, ER_HA_GENERIC_ERROR);
+      return ER_HA_GENERIC_ERROR;
     }
 
   apply->need_oos_rebuild = true;
@@ -6663,18 +6671,13 @@ la_apply_oos_insert_log (LA_APPLY * apply, LA_ITEM * item)
   error = la_repl_add_object (class_obj, item, recdes);
 
 end:
-  if (rebuild_oos)
-    {
-      apply->need_oos_rebuild = false;
-    }
-
   if (error != NO_ERROR)
     {
+      /* the OOS row state stays for the item applied again; la_skip_oos_row_item () drops it if it is skipped */
       if (recdes != NULL)
 	{
 	  la_return_recdes_to_pool (recdes);
 	}
-      la_Info.pending_oos_flush = false;
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
   else
@@ -6683,6 +6686,7 @@ end:
 	{
 	  la_note_oos_item (false);
 	}
+      apply->need_oos_rebuild = false;
       la_Info.insert_counter++;
       la_Info.num_unflushed++;
       la_Info.pending_oos_flush = true;
@@ -6721,9 +6725,11 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item)
 
   if (apply->need_oos_rebuild)
     {
-      /* a multi-chunk boundary announces an OOS insert, not a reused chain */
-      apply->need_oos_rebuild = false;
-      error = ER_FAILED;
+      /* a multi-chunk boundary announces an OOS insert, not a reused chain. Set the error, as
+       * la_apply_repl_log () decides by it whether to apply the item again. */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+	      "an OOS reuse item follows the multi-chunk mark of an OOS insert");
+      error = ER_HA_GENERIC_ERROR;
       goto end;
     }
 
@@ -6740,7 +6746,7 @@ la_apply_oos_reuse_log (LA_APPLY * apply, LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
-      la_Info.pending_oos_flush = false;
+      /* the OOS row state stays for the item applied again; la_skip_oos_row_item () drops it if it is skipped */
       la_log_apply_error ("apply_oos_reuse", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, error);
     }
   else
@@ -6859,11 +6865,12 @@ la_apply_insert_log (LA_ITEM * item)
 end:
   if (error != NO_ERROR)
     {
+      /* the OOS items of the row stay waiting for the item applied again; la_skip_oos_row_item () frees them if it
+       * is skipped */
       if (recdes != NULL)
 	{
 	  la_return_recdes_to_pool (recdes);
 	}
-      la_Info.pending_oos_flush = false;
       la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, error);
     }
   else
@@ -7209,6 +7216,220 @@ la_apply_statement_log (LA_ITEM * item)
 }
 
 /*
+ * la_skip_oos_row_item() - drop the OOS row state that an item leaves when it is skipped after a failure
+ *   return: none
+ *   apply(in/out): apply list state
+ *   item(in): the item that failed and is not applied again
+ *
+ * Note: an item that fails leaves the OOS row state as it was, so that la_apply_repl_log () can apply it again
+ *       (la_retry_on_error ()). Once the item is skipped instead, the OOS items of its row that wait for the heap
+ *       record are freed, or the next flush would send them without a heap record, or with the heap record of
+ *       another row. A skipped OOS item would leave the heap record without its OOS value, so the rest of the row
+ *       is skipped as well (la_skip_rest_of_oos_row ()).
+ *       The recdes of the freed OOS items stay assigned until the flush releases the pool; no repl object points
+ *       to them.
+ */
+static void
+la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
+{
+  int num_freed, num_inserts;
+
+  if (item->log_type != LOG_REPLICATION_DATA)
+    {
+      return;
+    }
+
+  switch (item->item_type)
+    {
+    case RVREPL_DUMMY_OOS_RECORD:
+    case RVREPL_OOS_INSERT:
+    case RVREPL_OOS_REUSE:
+      apply->skip_oos_row = true;
+      break;
+
+    case RVREPL_DATA_INSERT:
+    case RVREPL_DATA_UPDATE_START:
+    case RVREPL_DATA_UPDATE_END:
+    case RVREPL_DATA_UPDATE:
+    case RVREPL_DATA_DELETE:
+      /* the item ends its row */
+      break;
+
+    default:
+      return;
+    }
+
+  apply->need_oos_rebuild = false;
+  num_freed = __gv_loc_repl.ws_free_trailing_oos_repl_objs (&num_inserts);
+  la_Info.num_unflushed -= num_freed;
+  la_Info.insert_counter -= num_inserts;
+  la_Info.pending_oos_flush = false;
+}
+
+/*
+ * la_skip_rest_of_oos_row() - skip an item of a row whose OOS item was skipped (la_skip_oos_row_item ())
+ *   return: true if the item is skipped, false if it is to be applied
+ *   apply(in/out): apply list state
+ *   item(in): the next item to apply
+ *
+ * Note: the other OOS items of the row are skipped, up to the heap record, which ends the row; the heap record
+ *       counts as a failure.
+ */
+static bool
+la_skip_rest_of_oos_row (LA_APPLY * apply, LA_ITEM * item)
+{
+  if (!apply->skip_oos_row)
+    {
+      return false;
+    }
+
+  if (item->log_type == LOG_REPLICATION_DATA)
+    {
+      switch (item->item_type)
+	{
+	case RVREPL_DUMMY_OOS_RECORD:
+	case RVREPL_OOS_INSERT:
+	case RVREPL_OOS_REUSE:
+	  return true;
+
+	case RVREPL_DATA_INSERT:
+	case RVREPL_DATA_UPDATE_START:
+	case RVREPL_DATA_UPDATE_END:
+	case RVREPL_DATA_UPDATE:
+	  er_stack_push ();
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		  "the row is not applied, as one of its OOS values was not applied");
+	  er_stack_pop ();
+	  if (item->item_type == RVREPL_DATA_INSERT)
+	    {
+	      la_log_apply_error ("apply_insert", ER_HA_LA_FAILED_TO_APPLY_INSERT, item, ER_HA_GENERIC_ERROR);
+	    }
+	  else
+	    {
+	      la_log_apply_error ("apply_update", ER_HA_LA_FAILED_TO_APPLY_UPDATE, item, ER_HA_GENERIC_ERROR);
+	    }
+	  apply->skip_oos_row = false;
+	  return true;
+
+	default:
+	  break;
+	}
+    }
+
+  /* the row ended without a heap record */
+  apply->skip_oos_row = false;
+  return false;
+}
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+/* the apply list of the bridges below: its OOS row state carries over from one item to the next */
+static LA_APPLY bridge_la_apply;
+
+/*
+ * bridge_la_set_apply() - set the OOS row state of the apply list of the bridges
+ */
+void
+bridge_la_set_apply (bool need_oos_rebuild, bool skip_oos_row)
+{
+  memset (&bridge_la_apply, 0, sizeof (bridge_la_apply));
+  bridge_la_apply.need_oos_rebuild = need_oos_rebuild;
+  bridge_la_apply.skip_oos_row = skip_oos_row;
+}
+
+void
+bridge_la_get_apply (bool * need_oos_rebuild, bool * skip_oos_row)
+{
+  *need_oos_rebuild = bridge_la_apply.need_oos_rebuild;
+  *skip_oos_row = bridge_la_apply.skip_oos_row;
+}
+
+static void
+bridge_la_make_item (LA_ITEM * item, int item_type)
+{
+  memset (item, 0, sizeof (*item));
+  item->log_type = LOG_REPLICATION_DATA;
+  item->item_type = item_type;
+  item->class_name = (char *) "t";
+  db_make_int (&item->key, 1);
+}
+
+/*
+ * bridge_la_fail_repl_item() - apply one item of a row with OOS values, which fails, and skip it or not
+ *   return: the error of the item
+ *   item_type(in): RVREPL_OOS_INSERT, RVREPL_OOS_REUSE, RVREPL_DUMMY_OOS_RECORD, RVREPL_DATA_INSERT or
+ *		    RVREPL_DATA_DELETE
+ *   skip(in): skip the item as la_apply_repl_log () does, instead of leaving it to be applied again
+ *
+ * Note: without a database connection db_find_class () fails, and so does the item.
+ */
+int
+bridge_la_fail_repl_item (int item_type, bool skip)
+{
+  LA_APPLY *apply = &bridge_la_apply;
+  LA_ITEM item;
+  int error = ER_FAILED;
+
+  bridge_la_make_item (&item, item_type);
+
+  switch (item_type)
+    {
+    case RVREPL_OOS_INSERT:
+      error = la_apply_oos_insert_log (apply, &item);
+      break;
+    case RVREPL_OOS_REUSE:
+      error = la_apply_oos_reuse_log (apply, &item);
+      break;
+    case RVREPL_DUMMY_OOS_RECORD:
+      error = la_apply_dummy_oos_log (apply, &item);
+      break;
+    case RVREPL_DATA_INSERT:
+      error = la_apply_insert_log (&item);
+      break;
+    case RVREPL_DATA_DELETE:
+      error = la_apply_delete_log (&item);
+      break;
+    default:
+      assert (false);
+    }
+
+  if (error != NO_ERROR && skip)
+    {
+      la_skip_oos_row_item (apply, &item);
+    }
+
+  return error;
+}
+
+/*
+ * bridge_la_skip_rest_of_oos_row() - whether la_apply_repl_log () skips the next item of the row
+ */
+bool
+bridge_la_skip_rest_of_oos_row (int item_type)
+{
+  LA_ITEM item;
+
+  bridge_la_make_item (&item, item_type);
+  return la_skip_rest_of_oos_row (&bridge_la_apply, &item);
+}
+
+void
+bridge_la_set_unflushed (int num_unflushed, bool pending_oos_flush, unsigned long insert_counter)
+{
+  la_Info.num_unflushed = num_unflushed;
+  la_Info.pending_oos_flush = pending_oos_flush;
+  la_Info.insert_counter = insert_counter;
+}
+
+void
+bridge_la_get_unflushed (int *num_unflushed, bool * pending_oos_flush, unsigned long *insert_counter)
+{
+  *num_unflushed = la_Info.num_unflushed;
+  *pending_oos_flush = la_Info.pending_oos_flush;
+  *insert_counter = la_Info.insert_counter;
+}
+#endif
+
+/*
  * la_apply_repl_log() - apply the log to the target slave
  *   return: NO_ERROR or error code
  *   tranid: the target transaction id
@@ -7285,7 +7506,8 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 	  la_release_all_page_buffers (final_pageid);
 	}
 
-      if (LSA_GT (&item->lsa, &la_Info.last_committed_rep_lsa) && la_need_filter_out (item) == false)
+      if (LSA_GT (&item->lsa, &la_Info.last_committed_rep_lsa) && la_need_filter_out (item) == false
+	  && la_skip_rest_of_oos_row (apply, item) == false)
 	{
 	  if (item->log_type == LOG_REPLICATION_DATA)
 	    {
@@ -7384,6 +7606,8 @@ la_apply_repl_log (int tranid, int rectype, LOG_LSA * commit_lsa, int *total_row
 		  LA_SLEEP (10, 0);
 		  continue;
 		}
+
+	      la_skip_oos_row_item (apply, item);
 	    }
 	}
 

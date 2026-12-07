@@ -5536,6 +5536,60 @@ ws_repl::ws_clear_all_repl_objs (void)
 }
 
 /*
+ * ws_free_trailing_oos_repl_objs() - free the OOS objects at the end of the list
+ *    return: the number of objects freed
+ *    num_inserts(out): how many of them are LC_FLUSH_INSERT_OOS
+ *
+ * Note: they wait for the heap row that follows them (LC_IS_FLUSH_OOS_ITEM). The log applier frees them when it
+ *       skips that heap row, which will not come.
+ */
+int
+ws_repl::ws_free_trailing_oos_repl_objs (int *num_inserts)
+{
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL;
+  int num_freed = 0;
+
+  *num_inserts = 0;
+
+  for (obj = m_Repl_objs.head; obj != NULL; obj = obj->next)
+    {
+      if (!LC_IS_FLUSH_OOS_ITEM (obj->operation))
+	{
+	  last_kept = obj;
+	}
+    }
+
+  obj = (last_kept == NULL) ? m_Repl_objs.head : last_kept->next;
+  while (obj != NULL)
+    {
+      next_obj = obj->next;
+      if (obj->operation == LC_FLUSH_INSERT_OOS)
+	{
+	  (*num_inserts)++;
+	}
+      ws_free_repl_obj (obj);
+      num_freed++;
+
+      obj = next_obj;
+    }
+
+  if (last_kept == NULL)
+    {
+      m_Repl_objs.head = NULL;
+    }
+  else
+    {
+      last_kept->next = NULL;
+    }
+  m_Repl_objs.tail = last_kept;
+  m_Repl_objs.num_items -= num_freed;
+
+  assert (m_Repl_objs.num_items >= 0);
+
+  return num_freed;
+}
+
+/*
  * ws_add_to_repl_obj_list() - create a repl object and add it
  *  class_oid(in):
  *  key(in):
