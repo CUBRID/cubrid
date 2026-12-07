@@ -9727,7 +9727,7 @@ locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, R
   int last_repr_id = -1;
   int old_chn = -1;
   SCAN_CODE scan;
-  SCAN_OPERATION_TYPE scan_op_type;
+  SCAN_OPERATION_TYPE scan_op_type = S_SELECT;
 
   if (obj->operation == LC_FLUSH_REUSE_OOS)
     {
