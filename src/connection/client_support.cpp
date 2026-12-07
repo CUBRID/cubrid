@@ -560,6 +560,26 @@ client_support::css_queue_receive_data_buffer (unsigned int eid, char *buffer, i
 }
 
 /*
+ * css_remove_receive_data_buffer() - remove the data buffer queued for a reply that the client no longer waits for
+ *   return:
+ *   eid: enquiry id
+ *
+ * Note: Otherwise the reply, or the reply to a later request that reuses the request id, is written into this
+ *       buffer, which may no longer exist.
+ */
+void
+client_support::css_remove_receive_data_buffer (unsigned int eid)
+{
+  CSS_MAP_ENTRY *entry;
+
+  entry = m_conn_less.css_return_entry_from_eid (eid);
+  if (entry != NULL)
+    {
+      css_queue_find_and_remove_header_entry_ptr (entry->conn, CSS_RID_FROM_EID (eid));
+    }
+}
+
+/*
  * css_send_error_to_server() - send an error buffer to the server
  *   return:
  *   host(in): name of the server machine
