@@ -1397,6 +1397,40 @@ css_shutdown_conn_by_tran_index_and_client_id (int tran_index, int client_id, in
 }
 
 /*
+ * css_get_tran_index_by_client_id() - transaction index of the open connection of the given client
+ *   return: transaction index, NULL_TRAN_INDEX if the client has no open connection or it has no transaction index
+ *   client_id(in): client id
+ */
+int
+css_get_tran_index_by_client_id (int client_id)
+{
+  CSS_CONN_ENTRY *conn = NULL;
+  int tran_index = NULL_TRAN_INDEX;
+  int r;
+
+  if (css_Active_conn_anchor != NULL)
+    {
+      START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+      for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+	{
+	  if (conn->client_id == client_id)
+	    {
+	      if (conn->status == CONN_OPEN)
+		{
+		  tran_index = conn->get_tran_index ();
+		}
+	      break;
+	    }
+	}
+
+      END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+    }
+
+  return tran_index;
+}
+
+/*
  * css_get_request_id() - return the next valid request id
  *   return: request id
  *   conn(in): connection entry

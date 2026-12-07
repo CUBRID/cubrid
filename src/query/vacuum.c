@@ -375,7 +375,9 @@ struct vacuum_data
 
     /* The block the master could not pass at its last iteration because an open transaction may still see its
      * MVCCIDs, and the oldest visible MVCCID it compared with. VACUUM_NULL_LOG_BLOCKID when it was not stopped so.
-     * The archive purger reads them without a lock: a stale value only makes it name no transaction this time. */
+     * The master writes the two and the archive purger reads the two under blocked_mutex, so the purger never pairs
+     * the block of one iteration with the MVCCID of another. */
+    std::mutex blocked_mutex;
     VACUUM_LOG_BLOCKID blocked_blockid;
     MVCCID blocked_oldest_visible_mvccid;
 
@@ -3374,6 +3376,7 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
             {
               // an open transaction stops vacuum here; the archive purger reports it. see vacuum_get_blocking_mvccid.
               is_blocked_by_oldest_visible = true;
+              std::lock_guard<std::mutex> lock { vacuum_Data.blocked_mutex };
               vacuum_Data.blocked_oldest_visible_mvccid = m_oldest_visible_mvccid;
               vacuum_Data.blocked_blockid = m_cursor.get_current_entry ().get_blockid ();
             }
@@ -3394,7 +3397,9 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
     }
   if (!is_blocked_by_oldest_visible)
     {
+      std::lock_guard<std::mutex> lock { vacuum_Data.blocked_mutex };
       vacuum_Data.blocked_blockid = VACUUM_NULL_LOG_BLOCKID;
+      vacuum_Data.blocked_oldest_visible_mvccid = MVCCID_NULL;
     }
   m_cursor.unload ();
 #if !defined (NDEBUG)
@@ -6143,22 +6148,26 @@ vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p)
 }
 
 /*
- * vacuum_get_blocking_mvccid () - Is the first log page vacuum keeps (vacuum_min_log_pageid_to_keep) kept because of an
- *                                 open transaction, and not because vacuum is merely behind?
+ * vacuum_get_blocking_mvccid () - Is the first log page vacuum keeps kept because of an open transaction, and not
+ *                                 because vacuum is merely behind?
  *
  * return    : MVCCID_NULL if not. Otherwise the oldest visible MVCCID that stops vacuum: a transaction whose snapshot
  *             or own MVCCID is not newer than it is what vacuum waits for.
+ * kept_log_pageid (in) : the page the caller got from vacuum_min_log_pageid_to_keep and counts the kept log from
  *
  * NOTE: true only when every block before the one the master could not pass has been vacuumed, so the log kept for
  *       vacuum starts exactly at the block an open transaction holds back.
+ *       The block is compared with the page the caller already has, and the MVCCID is the one the master compared at
+ *       that block: if vacuum has gone on since the caller read the page, the block is another one and no MVCCID is
+ *       returned.
  */
 MVCCID
-vacuum_get_blocking_mvccid (void)
+vacuum_get_blocking_mvccid (LOG_PAGEID kept_log_pageid)
 {
-  VACUUM_LOG_BLOCKID blocked_blockid = vacuum_Data.blocked_blockid;
+  std::lock_guard<std::mutex> lock { vacuum_Data.blocked_mutex };
 
-  if (blocked_blockid == VACUUM_NULL_LOG_BLOCKID
-      || VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (blocked_blockid) != vacuum_Data.keep_from_log_pageid)
+  if (vacuum_Data.blocked_blockid == VACUUM_NULL_LOG_BLOCKID
+      || VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.blocked_blockid) != kept_log_pageid)
     {
       return MVCCID_NULL;
     }

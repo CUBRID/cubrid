@@ -5155,8 +5155,9 @@ logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID
 	  tran_mvccid = own_mvccid;
 	}
 
-      /* A snapshot taken while an older transaction was active starts at the MVCCID of that one. If both are still
-       * here, the owner of the MVCCID is the one to name: the other would hold nothing back without it. */
+      /* A snapshot taken while an older transaction was active starts at the MVCCID of that one, and keeps it until
+       * its own transaction ends. If both are still here, the owner of the MVCCID is named first; once it is gone,
+       * the other is the one found here, from the next archive on. */
       if (tran_mvccid != MVCCID_NULL
 	  && (*mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (tran_mvccid, *mvccid)
 	      || (tran_mvccid == *mvccid && own_mvccid == tran_mvccid)))
@@ -5227,30 +5228,47 @@ logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_ind
  *   trid(in): the transaction that was found at the index
  *   names(in): its client, from logtb_get_client_of_tran_holding_archives
  *
- * NOTE: nothing is done if another transaction has taken the index. The connection is shut down only if it is the
- *       one of the client that was seen, so a client that has come to the index meanwhile is left alone. What is not
- *       excluded is the same client ending the transaction at this very moment: its connection is closed all the same.
+ * NOTE: nothing is done if another transaction has taken the index. The transaction is checked and interrupted under
+ *       the transaction table lock, which a client that leaves the index and the next one that takes it need in
+ *       write mode: the interrupt never reaches a newcomer. The connection is shut down only if it is the one of the
+ *       client that was seen. What is not excluded is the same client ending the transaction at this very moment:
+ *       its connection is closed all the same.
+ *       A transaction of a loaddb worker runs on the connection of the loaddb session and has none at its own index.
+ *       The interrupt is what ends it, and the session is left connected.
  */
 bool
 logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
 				   const LOG_TRAN_CLIENT_NAMES * names)
 {
   LOG_TDES *tdes;
+  int client_tran_index;
 
   if (!names->can_abort || names->client_id == -1)
     {
       return false;
     }
 
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+
   tdes = LOG_FIND_TDES (tran_index);
   if (tdes == NULL || tdes->trid != trid || tdes->client_id != names->client_id)
     {
+      TR_TABLE_CS_EXIT (thread_p);
       return false;
     }
-
   logtb_set_tran_index_interrupt (thread_p, tran_index, true);
-  return css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, LOGTB_RETRY_SLAM_MAX_TIMES)
-    == NO_ERROR;
+
+  TR_TABLE_CS_EXIT (thread_p);
+
+  if (css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, LOGTB_RETRY_SLAM_MAX_TIMES)
+      == NO_ERROR)
+    {
+      return true;
+    }
+
+  /* no connection of the client is at the index: it is told to abort if it works for a client that is at another */
+  client_tran_index = css_get_tran_index_by_client_id (names->client_id);
+  return client_tran_index != NULL_TRAN_INDEX && client_tran_index != tran_index;
 }
 #endif /* SERVER_MODE */
 

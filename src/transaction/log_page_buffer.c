@@ -6409,7 +6409,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
   /* Find, also before locking LOG_CS, the transactions that may be what holds the archives back: the one vacuum
    * waits for, if the log it keeps starts where an open transaction stops it, and the one with the oldest log to
    * roll back. How many archives each really keeps is known below. */
-  vacuum_blocking_mvccid = vacuum_get_blocking_mvccid ();
+  vacuum_blocking_mvccid = vacuum_get_blocking_mvccid (vacuum_first_pageid);
   if (vacuum_blocking_mvccid != MVCCID_NULL)
     {
       snapshot_tran_index = logtb_find_tran_of_oldest_mvccid (thread_p, &snapshot_trid, &snapshot_mvccid);
