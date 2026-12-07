@@ -2930,7 +2930,7 @@ struct log_2pc_branch_snapshot
   int loose_end;
   int restored;
   int process_id;
-  int format_id;		/* XID format id; -1 if the branch has no XID */
+  int format_id;		/* XID format id; valid only if gtrid_text is not empty */
   INT64 prepare_time;
   char gtrid_text[LOG_2PC_XID_TEXT_SIZE];
   char bqual_text[LOG_2PC_XID_TEXT_SIZE];
@@ -2980,7 +2980,8 @@ log_2pc_xid_part_text (const char *part, int length, char *text, int text_size)
  *                      branch: formatID, gtrid_length and bqual_length as longs, then the gtrid and bqual bytes.
  *
  *   info(in), length(in): the global transaction information
- *   branch(out): format_id, gtrid_text and bqual_text; format_id is -1 if the information is not an XID
+ *   branch(out): format_id, gtrid_text and bqual_text; gtrid_text stays empty if the information is not an XID
+ *                (a 0-byte part of an XID is "0x", so an XID never leaves it empty)
  */
 static void
 log_2pc_format_xid (const char *info, int length, LOG_2PC_BRANCH_SNAPSHOT * branch)

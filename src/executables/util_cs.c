@@ -1686,7 +1686,8 @@ dump_global_tran (const GLOBAL_TRAN_INFO * info)
 	      snprintf (elapsed_buf, sizeof (elapsed_buf), "-");
 	    }
 
-	  if (branch->format_id >= 0)
+	  /* any format id of an XID is shown, negative ones too; the gtrid text is empty only without an XID */
+	  if (branch->gtrid != NULL && branch->gtrid[0] != '\0')
 	    {
 	      snprintf (format_buf, sizeof (format_buf), "%d", branch->format_id);
 	    }
@@ -2042,7 +2043,8 @@ tranlist (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  if (tranlist_Sort_column > 10 || tranlist_Sort_column < 0 || (is_summary && tranlist_Sort_column > 5))
+  /* the sort key is for the transaction table only; --global does not use it */
+  if (!is_global && (tranlist_Sort_column > 10 || tranlist_Sort_column < 0 || (is_summary && tranlist_Sort_column > 5)))
     {
       PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST,
 					     TRANLIST_MSG_INVALID_SORT_KEY), tranlist_Sort_column);

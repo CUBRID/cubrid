@@ -103,7 +103,7 @@ struct global_tran_branch
   bool loose_end;		/* no client is attached */
   bool restored;		/* restored in doubt by a restart */
   int process_id;
-  int format_id;		/* XID format id; -1 if the branch has no XID */
+  int format_id;		/* XID format id; meaningful only if gtrid is not empty */
   INT64 prepare_time;		/* msec; when it prepared, or was restored, in this server run; 0 if unknown */
   char *gtrid;			/* XID gtrid */
   char *bqual;			/* XID bqual */
