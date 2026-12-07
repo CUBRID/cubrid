@@ -791,3 +791,74 @@ hb_node_state_string (HB_NODE_STATE_TYPE nstate)
       return "invalid";
     }
 }
+
+/*
+ * hb_monotonic_msecs - the time of CLOCK_MONOTONIC in msecs
+ *   return: msecs
+ *
+ * Note: an HA verdict is timed by it. The wall clock can step, and a step forward would make a node look silent.
+ */
+INT64
+hb_monotonic_msecs (void)
+{
+  struct timespec ts;
+
+  if (clock_gettime (CLOCK_MONOTONIC, &ts) != 0)
+    {
+      return 0;
+    }
+
+  return (INT64) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/*
+ * hb_wait_reason_string - why a node is not declared lost
+ *   return: string
+ *
+ *   wait_reason(in): HB_WAIT_REASON
+ */
+const char *
+hb_wait_reason_string (int wait_reason)
+{
+  switch (wait_reason)
+    {
+    case HB_WAIT_NONE:
+      return "none";
+    case HB_WAIT_NOT_MASTER:
+      return "not_master";
+    case HB_WAIT_NOT_ELAPSED:
+      return "heard_recently";
+    case HB_WAIT_NEVER_HEARD:
+      return "source_never_heard";
+    case HB_WAIT_RESIGNED:
+      return "resigned";
+    case HB_WAIT_OTHER_NODE_HEARD:
+      return "other_node_heard";
+    case HB_WAIT_HYSTERESIS:
+      return "others_silent_shortly";
+    default:
+      return "invalid";
+    }
+}
+
+/*
+ * hb_departure_string - how the last master left
+ *   return: string
+ *
+ *   departure(in): HB_DEPARTURE
+ */
+const char *
+hb_departure_string (int departure)
+{
+  switch (departure)
+    {
+    case HB_DEPARTURE_NONE:
+      return "none";
+    case HB_DEPARTURE_RESIGNED:
+      return "resigned";
+    case HB_DEPARTURE_SILENT:
+      return "silent";
+    default:
+      return "invalid";
+    }
+}
