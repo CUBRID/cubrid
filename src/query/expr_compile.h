@@ -460,6 +460,7 @@ extern bool expr_scan_pred_kid_has_side_effect (const void *compiled, int kid);
  * procedure call)?  A page batch declines such a term: its chunk's rows point into the page it holds, and a scan
  * the query opens may let the page go and fix it again under them (pgbuf_ordered_fix ()) */
 extern bool expr_scan_pred_kid_runs_query (const void *compiled, int kid);
+extern bool expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid);
 /* the filter's prologues for this execution (the per-row entry does the same before its first row) */
 extern int expr_scan_pred_prepare (void *compiled, cubthread::entry * thread_p, val_descr * vd);
 /* CBRD-28249: compute step (an index) of the filter's program, a step the row loop computes once per execution, for

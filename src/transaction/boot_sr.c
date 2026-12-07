@@ -2676,7 +2676,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  error_code = catcls_compile_catalog_classes (thread_p);
 	  if (error_code != NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+	      if (error_code != ER_SYSMETA_UPGRADE_REQUIRED)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+		}
 	      goto error;
 	    }
 	}

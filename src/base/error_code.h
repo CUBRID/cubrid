@@ -1842,9 +1842,15 @@
 
 #define ER_HEAP_BESTSPACE_MAP_MISMATCH              -1427
 
-#define ER_LOG_2PC_TOO_MANY_PREPARED                -1428
+#define ER_HA_REPLICATION_KEY_REQUIRED                      -1428
+#define ER_HA_REPLICATION_OPTION_CHANGE_NOT_ALLOWED         -1429
+#define ER_HA_FK_CONSTRAINT_VIOLATION                       -1430
+#define ER_HA_REPLICATION_CONSTRAINT_VIOLATION              -1431
+#define ER_HA_REPLICATION_CONSTRAINT_VIOLATION_IN_SUBCLASS  -1432
 
-#define ER_LAST_ERROR                               -1429
+#define ER_LOG_2PC_TOO_MANY_PREPARED                -1433
+
+#define ER_LAST_ERROR                               -1434
 
 /*
  * CAUTION!

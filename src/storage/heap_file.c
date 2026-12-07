@@ -177,10 +177,6 @@ static int rv;
 #define HEAP_SCAN_ORDERED_HFID(scan) \
   (((scan) != NULL) ? (&(scan)->node.hfid) : (PGBUF_ORDERED_NULL_HFID))
 
-/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041). */
-#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
-  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
-
 typedef enum
 {
   HEAP_FINDSPACE_FOUND,
@@ -8991,6 +8987,19 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
 }
 #endif /* !NDEBUG */
 
+/* heap_page_collect_visible (): a cached scan's rows point into the page's copy, so the page itself is let go once a
+ * row was collected -- a row this snapshot sees keeps vacuum from deallocating the page, and scan_batch_next_page ()
+ * fixes it again to find its successor, as heap_next () does after a row it returned.  A walk that collected nothing
+ * keeps it held, for the row path or the next page to start from. */
+static void
+heap_page_collect_let_go (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, bool from_copy, int n_rows)
+{
+  if (from_copy && n_rows > 0 && scan_cache->page_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
+    }
+}
+
 /*
  * heap_page_collect_visible () - the next records heap_next_1page () would return for one page, a chunk at a time
  *   return: S_SUCCESS (the chunk ends -- cap rows, or the record after its last row is one the page does not
@@ -8999,7 +9008,10 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
  *           path takes the page from it), or S_ERROR
  *   vpid(in): the page
  *   class_oid(in): the class scanned (the scan cache's)
- *   scan_cache(in/out): the scan cache; its watcher holds the page on return
+ *   scan_cache(in/out): the scan cache; its watcher holds the page on return, but for a cached scan
+ *                       (HEAP_SCAN_IS_LOCAL_CACHE_READ) once a call for the page collected a row: the rows point
+ *                       into the page's copy (local_cache_handle), which the page's later calls read without the
+ *                       page, whatever they return, and the page is let go
  *   slot(in/out): the walk's position: 0 before the first call for the page; on S_SUCCESS the slot
  *                 the next call resumes after (the last row collected, or the slot before the record that
  *                 ended the chunk)
@@ -9023,11 +9035,13 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
  * elsewhere), too new for the snapshot with a previous version in the log, or visible but of a
  * representation the caller does not decode (one it has not learned yet) -- and such a record ends
  * the walk: the rows before it make the chunk, and the next call, with nothing collected, answers
- * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it, with the
- * page held.  The rows therefore come in the heap's order -- what a SUM's overflow point, a ROWNUM
- * or a GROUP_CONCAT depends on -- and no record is fetched again by its OID after the page was let
- * go: a relocated or overflow record that turns out deleted is skipped by the row path on the page
- * it holds, never looked up on a page vacuum may be removing (heap_remove_page_on_vacuum ()).
+ * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it -- with the
+ * page held, unless the scan is a cached one that collected rows from the page before: its row path
+ * walks on in the same copy and fixes the page again to read such a record (heap_next_1page ()), as
+ * it does after a row it returned.  The rows therefore come in the heap's order -- what a SUM's
+ * overflow point, a ROWNUM or a GROUP_CONCAT depends on -- and such a record is read from the page
+ * under its latch, never from the chunk's bytes: one that turns out deleted is skipped there, and the
+ * page, holding a row this snapshot sees, is not one vacuum may be removing (heap_remove_page_on_vacuum ()).
  * A scan cache without a snapshot (an MVCC-disabled class) never gets here -- the batch refuses
  * those scans (scan_batch_open_internal ()) -- so the snapshot == NULL branch below is defensive.
  *
@@ -9056,35 +9070,57 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
   int word_want = (n_repids > 0) ? repids[0] : 0;
   bool page_precedes_snapshot = false;
   bool root_page;
+  /* A cached scan reads its pages through a copy so that it holds no latch while its rows are out, the way
+   * heap_next_1page () reads them: the chunk's rows, their layouts and the pointed column vectors point into the
+   * copy, which stays as it is until the scan copies its next page, and the page is let go once a row was collected
+   * (heap_page_collect_let_go ()).  So a consumer of the page batch (an aggregate, a projection, a hash GROUP BY)
+   * and the filter it evaluates may start another statement on this thread under the chunk -- a subquery's scan, a
+   * catalog read -- without holding the page (CBRD-28429). */
+  const bool from_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (scan_cache);
 
   *n_rows = 0;
-  /* A cached scan (HEAP_SCAN_IS_LOCAL_CACHE_READ) reads a copy of the page so that it holds no latch while its rows
-   * are out; the callers that pass such a scan -- the filter iterator (scan_batch_open_filter ()) and the rows node
-   * (scan_batch_open_rows (), scan_batch_rows_consume ()) -- keep that promise themselves: they copy the records of
-   * the rows they keep and let the page go before they go out. */
   if (scan_cache->page_watcher.pgptr != NULL && !VPID_EQ (vpid, pgbuf_get_vpid_ptr (scan_cache->page_watcher.pgptr)))
     {
       pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
     }
-  if (scan_cache->page_watcher.pgptr == NULL)
+  /* a page's later chunks read the copy its first chunk took: nothing copies another page into this scan cache
+   * while a chunk of the page is out (its rows, layouts and pointed vectors are in it) */
+  assert (!from_copy || *slot == 0 || VPID_EQ (vpid, &scan_cache->local_cache_vpid));
+  if (from_copy && *slot > 0 && VPID_EQ (vpid, &scan_cache->local_cache_vpid))
     {
-      scan_cache->page_watcher.pgptr =
-	heap_scan_pb_latch_and_fetch (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_READ, scan_cache,
-				      &scan_cache->page_watcher);
+      /* the page's next chunk: the copy its first chunk took, whether the page is still held or not */
+      pgptr = pgbuf_copy_buffer_get_page_ptr (scan_cache->local_cache_handle);
+    }
+  else
+    {
       if (scan_cache->page_watcher.pgptr == NULL)
 	{
-	  if (er_errid () == ER_PB_BAD_PAGEID)
+	  scan_cache->page_watcher.pgptr =
+	    heap_scan_pb_latch_and_fetch (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_READ, scan_cache,
+					  &scan_cache->page_watcher);
+	  if (scan_cache->page_watcher.pgptr == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, vpid->volid, vpid->pageid, 0);
+	      if (er_errid () == ER_PB_BAD_PAGEID)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, vpid->volid, vpid->pageid, 0);
+		}
+	      return S_ERROR;
 	    }
-	  return S_ERROR;
 	}
-    }
-  pgptr = scan_cache->page_watcher.pgptr;
-  if (*slot == 0)
-    {
-      /* the page's first chunk, whoever fixed the page (the scan's caller, usually) */
-      heap_page_prefetch (pgptr);
+      pgptr = scan_cache->page_watcher.pgptr;
+      if (from_copy)
+	{
+	  /* a page's walk starts on a fresh copy (a copy the row path took before may be older), as
+	   * heap_next_1page () copies the page it moves to */
+	  pgbuf_copy_page_for_scan (pgptr, scan_cache->local_cache_handle);
+	  scan_cache->local_cache_vpid = *vpid;
+	  pgptr = pgbuf_copy_buffer_get_page_ptr (scan_cache->local_cache_handle);
+	}
+      else if (*slot == 0)
+	{
+	  /* the page's first chunk, whoever fixed the page (the scan's caller, usually) */
+	  heap_page_prefetch (pgptr);
+	}
     }
   /* slot 0 holds the page's chain, or HEAP_HDR_STATS on the heap header page (as heap_page_is_bestspace () reads it) */
   if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &chain_recdes, PEEK) != S_SUCCESS)
@@ -9126,6 +9162,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
       if (scan == S_END)
 	{
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return S_END;
 	}
       if (scan != S_SUCCESS)
@@ -9232,6 +9269,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
 	   * and with none the row path takes the page from here */
 	  *slot = oid.slotid - 1;
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return (n > 0) ? S_SUCCESS : S_DOESNT_FIT;
 	}
       rows[n].oid = oid;
@@ -9243,6 +9281,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
 	{
 	  *slot = oid.slotid;
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return S_SUCCESS;
 	}
     }
@@ -13733,6 +13772,55 @@ heap_get_class_tde_algorithm (THREAD_ENTRY * thread_p, const OID * class_oid, TD
   heap_scancache_end (thread_p, &scan_cache);
 
   return error;
+}
+
+/*
+ * heap_get_class_repl_on () - Check whether a class has replication turned on.
+ *   return: error code
+ *   thread_p (in):
+ *   class_oid (in):
+ *   repl_on (out): true if the class has replication on, false otherwise
+ *
+ * Note: the class-record fetch may fail with a real error (e.g. ER_INTERRUPTED);
+ *       return it to the caller rather than asserting.
+ */
+int
+heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * repl_on)
+{
+  HEAP_SCANCACHE scan_cache;
+  RECDES recdes;
+  int error_code = NO_ERROR;
+
+  assert (class_oid != NULL);
+  assert (repl_on != NULL);
+
+  *repl_on = false;
+
+  if (OID_ISNULL (class_oid))
+    {
+      return NO_ERROR;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      *repl_on = true;
+      return NO_ERROR;
+    }
+
+  (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
+
+  if (heap_get_class_record (thread_p, class_oid, &recdes, &scan_cache, PEEK) != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      heap_scancache_end (thread_p, &scan_cache);
+      return error_code;
+    }
+
+  *repl_on = or_class_is_replication_on (&recdes);
+
+  heap_scancache_end (thread_p, &scan_cache);
+
+  return NO_ERROR;
 }
 
 /*
