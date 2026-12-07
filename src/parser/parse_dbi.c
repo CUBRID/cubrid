@@ -2990,6 +2990,12 @@ pt_bind_helper (PARSER_CONTEXT * parser, PT_NODE * node, DB_VALUE * val, int *da
     {
       if (node)
 	{
+	  /* CBRD-27976: a node typed before has one, as a host variable of a statement copied and bound for one
+	   * execution, or a call whose result is bound at each execution */
+	  if (node->data_type != NULL)
+	    {
+	      parser_free_tree (parser, node->data_type);
+	    }
 	  node->data_type = dt;
 	  *data_type_added = 1;
 	}
