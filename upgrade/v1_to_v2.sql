@@ -101,5 +101,5 @@ CREATE TABLE _db_ha_applied_tx_marker (
   commit_pageid BIGINT NOT NULL,
   commit_offset INTEGER NOT NULL,
   applied_lsas VARCHAR(4096),
-  UNIQUE (stream_id, commit_pageid, commit_offset)
+  PRIMARY KEY (stream_id, commit_pageid, commit_offset)
 ) DONT_REUSE_OID;

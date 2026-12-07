@@ -1532,10 +1532,9 @@ namespace cubschema
     },
 // constraints
     {
-      {DB_CONSTRAINT_UNIQUE, "", {"stream_id", "commit_pageid", "commit_offset", nullptr}},
-      {DB_CONSTRAINT_NOT_NULL, "", {"stream_id", nullptr}},
-      {DB_CONSTRAINT_NOT_NULL, "", {"commit_pageid", nullptr}},
-      {DB_CONSTRAINT_NOT_NULL, "", {"commit_offset", nullptr}},
+      /* a PRIMARY KEY: the applier writes a marker through the replication path, which takes only a PRIMARY KEY as
+       * the replication key unless ha_enable_replication_option is set */
+      {DB_CONSTRAINT_PRIMARY_KEY, "", {"stream_id", "commit_pageid", "commit_offset", nullptr}},
     },
 // authorization
     make_authorization (Au_dba_user),

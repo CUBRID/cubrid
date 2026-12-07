@@ -4606,7 +4606,7 @@ la_add_applied_tx_marker (LA_APPLY_WORKER_CONTEXT * context, const LOG_LSA * key
     }
 
   /* the server applies a row only with the digest of the replication key it would look the row up by: the marker
-   * table's key is its NOT NULL UNIQUE (stream_id, commit_pageid, commit_offset) */
+   * table's key is its PRIMARY KEY (stream_id, commit_pageid, commit_offset) */
   error = repl_key_from_class (class_mop, &rk_descriptor, &rk_descriptor_length);
   if (error != NO_ERROR)
     {
@@ -4702,7 +4702,7 @@ end:
  *
  * Note: a single worker writes one range marker keyed by the last task that applied a row. A task it skipped as
  *       already applied may come after that one, but its LSA may be the key of a list marker an earlier run with
- *       several workers left, and a range marker with the same key would violate the unique key. With several
+ *       several workers left, and a range marker with the same key would violate the primary key. With several
  *       workers, the ranges the worker remembered are sorted and written up to LA_MARKER_MAX_LSAS_PER_ROW LSAs to
  *       a row as list markers, each row keyed by the last LSA of its last range. A commit is listed by the one
  *       worker that applied it, a range never holds a task that applied nothing or was skipped, and no run lists a
