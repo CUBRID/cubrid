@@ -7744,10 +7744,11 @@ do_reorganize_partition_pre (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTIT
 	  else if (names_count >= allocated - 1)
 	    {
 	      /* need to reallocate */
-	      char **new_buf = (char **) realloc (names, 10 * sizeof (char *));
+	      char **new_buf = (char **) realloc (names, (allocated + 10) * sizeof (char *));
 	      if (new_buf == NULL)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 10 * sizeof (char *));
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  (allocated + 10) * sizeof (char *));
 		  error = ER_FAILED;
 		  goto error_return;
 		}

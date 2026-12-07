@@ -607,7 +607,6 @@ namespace cubschema
       {"class_meth_count", "integer"},
       {"collation_id", "integer"},
       {"tde_algorithm", "integer"},
-      {"statistics_strategy", "integer"},
       {"flags", "integer"},
       {"sub_classes", format_sequence (CT_CLASS_NAME)},
       {"super_classes", format_sequence (CT_CLASS_NAME)},
@@ -622,8 +621,7 @@ namespace cubschema
       {"comment", format_varchar (2048)},
       {"partition", format_sequence (CT_PARTITION_NAME)},
       {"created_time", "datetime"},
-      {"updated_time", "datetime"},
-      {"checked_time", "datetime"}
+      {"updated_time", "datetime"}
     },
 // constraints
     {

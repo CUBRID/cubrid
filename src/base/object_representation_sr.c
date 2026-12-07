@@ -531,6 +531,7 @@ orc_class_info_from_record (RECDES * record)
   class_info_p->ci_tot_pages = 0;
   class_info_p->ci_tot_objects = 0;
   class_info_p->ci_time_stamp = 0;
+  class_info_p->ci_stats_strategy = CLS_STATS_UNKNOWN;
 
   or_class_rep_dir (record, &(class_info_p->ci_rep_dir));
 

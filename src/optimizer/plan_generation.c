@@ -5387,6 +5387,12 @@ qo_check_plan_index_for_multi_range_opt (PT_NODE * orderby_nodes, PT_NODE * orde
       /* there are order by columns left */
       return NO_ERROR;
     }
+  if (*reverse && (QO_ENV_PT_TREE (env)->info.query.q.select.hint & PT_HINT_NO_IDX_DESC))
+    {
+      /* the index would have to be read in descending order, but NO_DESC_IDX forbids it and XASL generation clears
+       * use_desc_index of every index scan */
+      return NO_ERROR;
+    }
   /* all segments in index matched columns in order by list */
   *is_valid = true;
 

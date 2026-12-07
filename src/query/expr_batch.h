@@ -96,9 +96,10 @@ struct expr_batch
   unsigned char *repr_ix;	/* per row: the index of its record's representation among the plan's */
   INT64 rtf_rows[HJOIN_RTF_MAX_PER_SCAN];	/* per RTF entry in this chunk: rows probed and dropped */
   INT64 rtf_dropped[HJOIN_RTF_MAX_PER_SCAN];
-  const struct pgbuf_watcher *page_watcher;	/* the scan cache's watcher that holds the rows' page, or NULL: a chunk
-						 * whose page it let go and fixed again (page_was_unfixed) is handed
-						 * back by expr_batch_run () */
+  const struct pgbuf_watcher *page_watcher;	/* the scan cache's watcher that holds the rows' page, or NULL (no
+						 * watcher, or the rows point into a copy of the page): a chunk whose
+						 * page it let go and fixed again (page_was_unfixed) is handed back
+						 * by expr_batch_run () */
 };
 
 /* A hash GROUP BY over the scan (a BUILDLIST with GROUP BY, expr_batch_gby in query_executor.c): its aggregates
@@ -163,6 +164,9 @@ struct expr_batch_inputs
    * (qdata_valptr_prog_settle ()): the plan computes its columns as vectors where it can (expr_batch_proj_row ()) */
   const struct valptr_list_node *proj;
   bool is_peeking;		/* records are peeked, not copied into one buffer */
+  bool page_is_copy;		/* the rows point into a copy of the page the scan took (a cached scan,
+				 * heap_page_collect_visible ()), not into the page: no latch is held while the chunk is
+				 * evaluated */
   /* Multi-stage Blocked Bloom runtime filters pushed onto this driving scan (query_hash_join.h), or NULL.
    * Eligible entries are marked in_batch=true and evaluated as the AND chain's trailing terms. */
   struct hjoin_rtf_list *rtf_list;

@@ -422,6 +422,8 @@ regu_opcode_may_wait (OPERATOR_TYPE opcode)
     case T_ESTIMATED_AVG_ROW_LENGTH:
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+    case T_CLASS_STATS_STRATEGY_BY_OID:
     case T_SENSITIVITY_LABEL_GRADE_LEVEL:
       return true;
     default:
@@ -466,6 +468,8 @@ fetch_opcode_caches (OPERATOR_TYPE opcode)
     case T_QPRIOR:
     case T_CONNECT_BY_ROOT:
     case T_SYS_CONNECT_BY_PATH:
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+    case T_CLASS_STATS_STRATEGY_BY_OID:
       return false;
     default:
       return true;
