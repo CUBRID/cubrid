@@ -42,17 +42,19 @@ namespace parallel_scan
 {
   int
   input_handler_index::init_on_main (THREAD_ENTRY *thread_p, INDX_INFO *indx_info, SCAN_ID *scan_id, val_descr *vd,
-				     int parallelism)
+				     int parallelism, bool block_nests)
   {
     int err = m_ranges.init_on_main (thread_p, indx_info, scan_id, vd);
     if (err != NO_ERROR)
       {
 	return err;
       }
-    m_leaf.init (&m_ranges);
     m_ovf.init (parallelism);
     m_parallelism = MAX (parallelism, 1);
-    return bitmap_init_on_main (thread_p, scan_id, parallelism);
+    err = bitmap_init_on_main (thread_p, scan_id, parallelism);
+    m_leaf_released = block_nests && !m_bm.on ();
+    m_leaf.init (&m_ranges, m_leaf_released);
+    return err;
   }
 
   input_handler_index::~input_handler_index ()

@@ -689,7 +689,10 @@ struct log_global
 {
   TRANTABLE trantable;		/* Transaction table */
   LOG_APPEND_INFO append;	/* The log append info */
-  LOG_PRIOR_LSA_INFO prior_info;
+  /* own cache line: every log record writes prior_info, and every logtb_* lookup reads trantable.all_tdes */
+  // *INDENT-OFF*
+  alignas (64) LOG_PRIOR_LSA_INFO prior_info;
+  // *INDENT-ON*
   LOG_HEADER hdr;		/* The log header */
   LOG_ARCHIVES archive;		/* Current archive information */
   LOG_PAGEID run_nxchkpt_atpageid;
@@ -1115,6 +1118,7 @@ extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);
 #endif
 extern bool logtb_am_i_dba_client (THREAD_ENTRY * thread_p);
+extern bool logtb_am_i_dba_group_client (THREAD_ENTRY * thread_p);
 extern int logtb_assign_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE state,
 				    const BOOT_CLIENT_CREDENTIAL * client_credential, TRAN_STATE * current_state,
 				    int wait_msecs, TRAN_ISOLATION isolation);

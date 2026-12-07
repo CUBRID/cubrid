@@ -53,6 +53,7 @@ set(SA_MODE_TESTS
   test_oos_reference_errors
   test_byte_span_writer
   test_oos_tde_gate
+  test_oos_boundaries
   test_oos_workspace
 )
 
@@ -142,6 +143,22 @@ add_test(NAME test_oos_trigger_threshold_system
     bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" system
 )
 set_tests_properties(test_oos_trigger_threshold_system PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+add_test(NAME test_oos_trigger_threshold_replace
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" replace
+)
+set_tests_properties(test_oos_trigger_threshold_replace PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+
+add_test(NAME test_oos_trigger_threshold_copy
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_oos_trigger_threshold.sh" copy
+)
+set_tests_properties(test_oos_trigger_threshold_copy PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
 
 # =============================================================================
 # CTest fixtures: databases owned by a single binary
@@ -324,6 +341,8 @@ set_tests_properties(test_oos_concurrent_insert_driver PROPERTIES TIMEOUT 30)
 # Register SA_MODE tests
 # =============================================================================
 add_test(NAME test_oos COMMAND test_oos)
+add_test(NAME test_oos_boundaries COMMAND test_oos_boundaries)
+set_tests_properties(test_oos_boundaries PROPERTIES FIXTURES_REQUIRED OOS_DB RESOURCE_LOCK OOS_SHARED_UNITTESTDB TIMEOUT 60)
 add_test(NAME test_oos_delete COMMAND test_oos_delete)
 # the OOS reclaimer and reclaim intents (ADR-0008, CBRD-27781): redo-only, tail first, link stamps, fail-stop.
 add_test(NAME test_oos_reclaim COMMAND test_oos_reclaim)

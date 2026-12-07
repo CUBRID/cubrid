@@ -141,6 +141,10 @@ static const char *prohibited_classes[] = {
   CT_SYNONYM_NAME,
   CT_HISTOGRAM_NAME,
   CT_GLOBAL_TRAN_NAME,
+  CT_SENSITIVITY_LABEL_NAME,
+  CT_SENSITIVITY_LABEL_GRADE_NAME,
+  CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+  CT_SENSITIVITY_LABEL_SOURCE_NAME,
   /* catalog vclasses */
   CTV_CLASS_NAME,
   CTV_SUPER_CLASS_NAME,
@@ -166,6 +170,10 @@ static const char *prohibited_classes[] = {
   CTV_CHARSET_NAME,
   CTV_SERVER_NAME,
   CTV_SYNONYM_NAME,
+  CTV_SENSITIVITY_LABEL_NAME,
+  CTV_SENSITIVITY_LABEL_GRADE_NAME,
+  CTV_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+  CTV_SENSITIVITY_LABEL_SOURCE_NAME,
   /* information_schema views */
   INFO_SCHEMA_COLUMN_PRIVILEGES_NAME,
   INFO_SCHEMA_COLUMNS_NAME,
@@ -178,6 +186,7 @@ static const char *prohibited_classes[] = {
   INFO_SCHEMA_ROUTINE_PRIVILEGES_NAME,
   INFO_SCHEMA_ROUTINES_NAME,
   INFO_SCHEMA_SCHEMATA_NAME,
+  INFO_SCHEMA_SENSITIVITY_LABELS_NAME,
   INFO_SCHEMA_SEQUENCES_NAME,
   INFO_SCHEMA_STATISTICS_NAME,
   INFO_SCHEMA_SYNONYMS_NAME,
@@ -888,6 +897,8 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
       error = au_fetch_class (class_table->mops[i], NULL, AU_FETCH_READ, AU_SELECT);
       if (error != NO_ERROR)
 	{
+	  /* skip the class the user may not select, and clear its error so that it does not remain */
+	  er_clear ();
 	  continue;
 	}
 
