@@ -161,6 +161,26 @@ extern int log_Tran_index;	/* Index onto transaction table for current thread of
 #endif
 #endif
 
+/*
+ * perfmon_tran_slot () - the row of pstat_Global.tran_stats and is_watching that holds the statistics of a transaction
+ *
+ * return	   : row index
+ * tran_index (in) : transaction index
+ *
+ * SA_MODE has one client and, except createdb, makes rows 0 (system) and 1 (the client) only (perfmon_initialize (1)).
+ * The client does not always get transaction index 1: an in-doubt 2PC transaction kept after restart holds an index of
+ * its own. So SA_MODE keeps index 0 (LOG_SYSTEM_TRAN_INDEX) in row 0 and every other index in row 1.
+ */
+STATIC_INLINE int
+perfmon_tran_slot (int tran_index)
+{
+#if defined (SA_MODE)
+  return (tran_index > 0) ? 1 : tran_index;
+#else
+  return tran_index;
+#endif
+}
+
 typedef enum
 {
   PERF_MODULE_SYSTEM = 0,
@@ -1033,7 +1053,7 @@ perfmon_add_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 amount)
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   if ((tran_index >= 0 && tran_index < pstat_Global.n_trans)
       && (pstat_Global.is_watching[tran_index] || (thread_p != NULL && thread_p->on_trace)))
     {
@@ -1080,7 +1100,7 @@ perfmon_add_at_offset_to_local (THREAD_ENTRY * thread_p, int offset, UINT64 amou
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0 && tran_index < pstat_Global.n_trans);
   /* a thread on trace counts locally without a watch (SET TRACE ON does not start one) */
   if (pstat_Global.is_watching[tran_index] || (thread_p != NULL && thread_p->on_trace))
@@ -1174,7 +1194,7 @@ perfmon_set_at_offset (THREAD_ENTRY * thread_p, int offset, int statval, bool al
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0 && tran_index < pstat_Global.n_trans);
   if (always_collect || pstat_Global.is_watching[tran_index])
     {
@@ -1283,7 +1303,7 @@ perfmon_time_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 timediff)
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0 && tran_index < pstat_Global.n_trans);
   if (pstat_Global.is_watching[tran_index])
     {
@@ -1383,7 +1403,7 @@ perfmon_time_bulk_at_offset (THREAD_ENTRY * thread_p, int offset, UINT64 timedif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Update local statistic */
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0 && tran_index < pstat_Global.n_trans);
   if (pstat_Global.is_watching[tran_index])
     {
@@ -1439,7 +1459,7 @@ perfmon_get_from_statistic (THREAD_ENTRY * thread_p, const int statistic_id)
   UINT64 *stats;
   int tran_index;
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0);
 
   if (tran_index >= pstat_Global.n_trans)
