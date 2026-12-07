@@ -2125,7 +2125,8 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
     }
   else
     {
-      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 2, vol_label_p, db_full_name_p);
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANNOT_CREATE_VOL, 3, vol_label_p, db_full_name_p,
+			   er_get_msglog_filename ());
     }
 
   free_and_init (malloc_io_page_p);
