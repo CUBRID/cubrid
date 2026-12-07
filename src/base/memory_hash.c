@@ -736,7 +736,7 @@ mht_valhash (const void *key, const unsigned int ht_size)
 	  break;
 	case DB_TYPE_BLOB:
 	  // TODO: Uses VARCHAR/VARBIT code, update when storage structure is improved.
-	  hash = mht_1str_pseudo_key (db_get_bit (val, &t_n), -1);
+	  hash = mht_1str_pseudo_key (db_get_bit (val, &t_n), db_get_string_size (val));
 	  break;
 
 	case DB_TYPE_CLOB:
