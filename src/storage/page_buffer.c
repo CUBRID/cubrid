@@ -4364,6 +4364,8 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   int cfg_check_cnt;
   int total_flushed_count;
   int error = NO_ERROR;
+  int first_error = NO_ERROR;
+  int num_flush_errors = 0;
   float lru_miss_rate;
   float lru_dynamic_flush_adj = 1.0f;
   int lru_victim_req_cnt, fix_req_cnt;
@@ -4577,18 +4579,27 @@ repeat:
 	    {
 	      PGBUF_BCB_UNLOCK (bufptr);
 	    }
-	  flushed_pages = 1;
+	  flushed_pages = (error == NO_ERROR) ? 1 : 0;
 	}
+      /* neighbor flush reports the pages it wrote even when one of them failed */
+      total_flushed_count += flushed_pages;
       if (error != NO_ERROR)
 	{
-	  /* if this shows up in statistics or log, consider it a red flag */
+	  /* if this shows up in statistics or log, consider it a red flag.
+	   * do not abandon the remaining candidates: a page whose write failed stays dirty and becomes a candidate
+	   * again, so a page that keeps failing would stop every round at the same place and free no victim. */
+	  if (first_error == NO_ERROR)
+	    {
+	      first_error = error;
+	    }
+	  num_flush_errors++;
 	  if (logging)
 	    {
-	      _er_log_debug (ARG_FILE_LINE, "pgbuf_flush_victim_candidates: error during flush");
+	      _er_log_debug (ARG_FILE_LINE, "pgbuf_flush_victim_candidates: error %d during flush of page %d|%d", error,
+			     VPID_AS_ARGS (&victim_cand_list[i].vpid));
 	    }
-	  goto end;
+	  continue;
 	}
-      total_flushed_count += flushed_pages;
     }
 
   num_skipped_flush = num_skipped_need_wal + num_skipped_fixed_or_hot + num_skipped_already_flushed;
@@ -4645,15 +4656,16 @@ end:
 		     "\tcheck_count_lru = %d\n"
 		     "\tnum_skipped_need_wal = %d\n"
 		     "\tnum_skipped_fixed_or_hot = %d\n"
-		     "\tnum_skipped_already_flushed = %d\n",
+		     "\tnum_skipped_already_flushed = %d\n"
+		     "\tnum_flush_errors = %d\n",
 		     total_flushed_count, victim_count, check_count_lru, num_skipped_need_wal, num_skipped_fixed_or_hot,
-		     num_skipped_already_flushed);
+		     num_skipped_already_flushed, num_flush_errors);
     }
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_FLUSH_VICTIM_FINISHED, 1, total_flushed_count);
 
   perfmon_add_stat (thread_p, PSTAT_PB_NUM_FLUSHED, total_flushed_count);
 
-  return error;
+  return first_error;
 }
 
 /*
