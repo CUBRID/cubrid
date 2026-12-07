@@ -540,7 +540,7 @@ typedef enum
  * - property_name: SM_CONSTRAINT_TYPE (ex. "*U", "*I", ...)
  * - constraint: { name, info }
  *   - name: constraint name
- *   - info: { BTID, [att_name|id, asc_desc]..., optional_info?, status, index_type, options, comment }
+ *   - info: { BTID, [att_name|id, asc_desc]..., optional_info?, status, index_type, options, comment, created_time, updated_time }
  *     - BTID: volid|pageid|fileid
  *     - [att_name|id, asc_desc] can repeat for multiple attributes
  *     - optional_info appears only when applicable:
@@ -569,6 +569,8 @@ struct sm_class_constraint
   SM_INDEX_STATUS index_status;
   SM_INDEX_TYPE index_type;
   int options;			/* reserved */
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 };
 
 
@@ -795,6 +797,9 @@ struct sm_class
   unsigned int virtual_cache_snapshot_version;
 
   int tde_algorithm;
+
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 
   unsigned methods_loaded:1;	/* set when dynamic linking was performed */
   unsigned post_load_cleanup:1;	/* set if post load cleanup has occurred */
