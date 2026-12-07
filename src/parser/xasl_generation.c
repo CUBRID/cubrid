@@ -9634,6 +9634,12 @@ pt_stored_procedure_to_regu (PARSER_CONTEXT * parser, PT_NODE * node)
   sp = regu->value.sp_ptr;
   if (sp)
     {
+      /* CBRD-27976: what the signature allocates goes when the XASL does */
+      if (sp->sig == NULL || pt_add_packing_signature (sp->sig) != NO_ERROR)
+	{
+	  return NULL;
+	}
+
       error = jsp_make_pl_signature (parser, node, NULL, *(sp->sig));
       if (error != NO_ERROR)
 	{

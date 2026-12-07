@@ -61,6 +61,7 @@
 #include "dbtype.h"
 #include "parser_allocator.hpp"
 #include "execute_schema.h"
+#include "pl_signature.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -104,6 +105,18 @@ static const int PACKING_MMGR_BLOCK_SIZE = 10;
 static int packing_heap_num_slot = 0;
 static HL_HEAPID *packing_heap = NULL;
 static int packing_level = 0;
+
+/* a signature an XASL holds in the packing buffer (pt_add_packing_signature ()) */
+typedef struct pt_packing_signature PT_PACKING_SIGNATURE;
+struct pt_packing_signature
+{
+  PT_PACKING_SIGNATURE *next;
+  PL_SIGNATURE_TYPE *sig;
+  int level;			/* the packing level it was allocated at */
+};
+
+/* the newest first: a level ends after the levels it entered */
+static PT_PACKING_SIGNATURE *packing_signatures = NULL;
 
 static void pt_free_packing_buf (int slot);
 
@@ -4689,11 +4702,49 @@ pt_alloc_packing_buf (int size)
 static void
 pt_free_packing_buf (int slot)
 {
+  /* the signatures the level of the slot (slot + 1) and the levels it entered allocated */
+  while (packing_signatures != NULL && packing_signatures->level > slot)
+    {
+      PL_SIGNATURE_TYPE *sig = packing_signatures->sig;
+
+      packing_signatures = packing_signatures->next;
+      sig->~pl_signature ();
+    }
+
   if (packing_heap && slot >= 0 && packing_heap[slot])
     {
       db_destroy_ostk_heap (packing_heap[slot]);
       packing_heap[slot] = 0;
     }
+}
+
+/* pt_add_packing_signature() - destroy a signature when the packing level it was allocated at ends
+ *   return: NO_ERROR, or ER_FAILED if no space is left for packing
+ *   sig(in): a signature in the packing buffer, such as that of a stored procedure call of an XASL
+ *
+ * Note: an XASL goes with its packing buffer, and the destructors of what it holds are not called. The strings and
+ *	 arrays a signature owns are outside the buffer (db_private_alloc ()), so each XASL that calls a stored procedure
+ *	 left them behind (CBRD-27976).
+ */
+int
+pt_add_packing_signature (PL_SIGNATURE_TYPE * sig)
+{
+  PT_PACKING_SIGNATURE *entry;
+
+  assert (packing_level > 0);
+
+  entry = (PT_PACKING_SIGNATURE *) pt_alloc_packing_buf (sizeof (PT_PACKING_SIGNATURE));
+  if (entry == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  entry->sig = sig;
+  entry->level = packing_level;
+  entry->next = packing_signatures;
+  packing_signatures = entry;
+
+  return NO_ERROR;
 }
 
 /* pt_exit_packing_buf() - mark the end of another level of packing
