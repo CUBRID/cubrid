@@ -1240,7 +1240,8 @@ TEST_F (OosVacuumHeapSeamServer, EagerIntentDoesNotWaitForAHeaderHeldByAPageAllo
   /* This thread holds a heap data page, as the callers of heap_oos_delete_unreferenced do. */
   VPID data_vpid = VPID_INITIALIZER;
   PGBUF_WATCHER last_watcher;
-  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &data_vpid, &last_watcher), NO_ERROR);
+  /* no bestspace: the test allocates the page for itself, not for a bestspace shard, so no shard slot takes it */
+  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &data_vpid, &last_watcher, nullptr), NO_ERROR);
   pgbuf_ordered_unfix (thread_p, &last_watcher);
   PAGE_PTR data_page = pgbuf_fix (thread_p, &data_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
   ASSERT_NE (data_page, nullptr);

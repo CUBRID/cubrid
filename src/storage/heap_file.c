@@ -22425,6 +22425,63 @@ end:
 }
 
 /*
+ * heap_bsmap_write_estimates () - checkpoint step c for one loaded bestspace: write its record estimates to the heap
+ *				    header if they changed since the header last had them
+ *
+ * Note: a bestspace starts its estimates from the header when it is loaded and keeps them in memory after that, where
+ *	 heap_estimate () reads them. The next load starts from the header again, so the header must have them before
+ *	 the server stops. As in heap_get_num_objects (), the write is not logged: the estimates are a hint, and after a
+ *	 crash the load starts from the last header on disk. Nothing here fails the checkpoint: a quiesced file or a
+ *	 busy file header leaves the write to the next checkpoint.
+ */
+static void
+heap_bsmap_write_estimates (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_registry::work work;
+  // *INDENT-ON*
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  PGBUF_WATCHER hdr_watcher;
+  HEAP_HDR_STATS *hdr;
+  std::uint64_t recs_num, recs_sumlen;
+  bool header_busy;
+
+  if (cubstorage::bestspaces.is_dropped (*pin) || !pin->entry->get_unwritten_estimates (recs_num, recs_sumlen))
+    {
+      return;
+    }
+  if (!cubstorage::bestspaces.begin_work (*pin, work))
+    {
+      return;
+    }
+
+  er_stack_push ();
+  if (heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, false, &header_busy) == NO_ERROR
+      && hdr_watcher.pgptr != NULL)
+    {
+      hdr = heap_bsmap_get_header (thread_p, hdr_watcher.pgptr);
+      /* again under the latch, which heap_get_num_objects () holds when it sets the exact counts */
+      if (hdr != NULL && pin->entry->get_unwritten_estimates (recs_num, recs_sumlen))
+	{
+	  hdr->num_recs = recs_num;
+	  hdr->recs_sumlen = recs_sumlen;
+	  addr.vfid = &pin->hfid.vfid;
+	  addr.pgptr = hdr_watcher.pgptr;
+	  addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
+	  log_skip_logging (thread_p, &addr);
+	  pgbuf_set_dirty (thread_p, hdr_watcher.pgptr, DONT_FREE);
+	  pin->entry->set_written_estimates (recs_num, recs_sumlen);
+	}
+    }
+  if (hdr_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+    }
+  er_stack_pop ();
+  cubstorage::bestspaces.end_work (work);
+}
+
+/*
  * heap_bsmap_pending_any () - the pending table holds an entry or a lost mark (true also when that cannot be told)
  */
 static bool
@@ -22451,7 +22508,8 @@ heap_bsmap_pending_any (void)
 }
 
 /*
- * heap_bestspace_checkpoint () - write the bestspace maps: a. the pending table, b. the loaded maps
+ * heap_bestspace_checkpoint () - write the bestspace maps: a. the pending table, b. the loaded maps; and c. the record
+ *				   estimates of the loaded bestspaces to their heap headers
  *   return: error code: the checkpoint fails, so the previous one stays valid
  *   busy(out): set when the error is only that a heap's upkeep is paused or its file header cannot be read
  *
@@ -22519,6 +22577,11 @@ heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
   for (i = 0; i < num_pins && error == NO_ERROR; i++)
     {
       error = heap_bsmap_write_loaded (thread_p, &pins[i], busy);
+    }
+  /* c: a hint, so even after an error in b */
+  for (i = 0; i < num_pins; i++)
+    {
+      heap_bsmap_write_estimates (thread_p, &pins[i]);
     }
   cubstorage::bestspaces.unpin_all (pins, num_pins);
 

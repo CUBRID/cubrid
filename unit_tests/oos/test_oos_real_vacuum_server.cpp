@@ -1045,7 +1045,8 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
 
   VPID last_vpid = VPID_INITIALIZER;
   PGBUF_WATCHER last_watcher;
-  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &last_vpid, &last_watcher), NO_ERROR);
+  /* no bestspace: the test allocates the page for itself, not for a bestspace shard, so no shard slot takes it */
+  ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &last_vpid, &last_watcher, nullptr), NO_ERROR);
   HEAP_OPERATION_CONTEXT insert_ctx;
   heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
   ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &last_watcher), NO_ERROR);
@@ -1093,7 +1094,7 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
 	  /* Only now is the allocator safe to run: with the last page held by vacuum it would block. */
 	  VPID next_vpid = VPID_INITIALIZER;
 	  PGBUF_WATCHER next_watcher;
-	  allocation_finished = heap_alloc_new_pages (thread_p, &hfid, 1, &next_vpid, &next_watcher) == NO_ERROR;
+	  allocation_finished = heap_alloc_new_pages (thread_p, &hfid, 1, &next_vpid, &next_watcher, nullptr) == NO_ERROR;
 	  if (allocation_finished)
 	    {
 	      pgbuf_ordered_unfix (thread_p, &next_watcher);
@@ -1428,7 +1429,8 @@ class OosRealVacuumHeaderHeld : public OosRealVacuum
 
       VPID home_vpid = VPID_INITIALIZER;
       PGBUF_WATCHER home_watcher;
-      ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &home_vpid, &home_watcher), NO_ERROR);
+      /* no bestspace: the test allocates the page for itself, so no shard slot takes it */
+      ASSERT_EQ (heap_alloc_new_pages (thread_p, &hfid, 1, &home_vpid, &home_watcher, nullptr), NO_ERROR);
       HEAP_OPERATION_CONTEXT insert_ctx;
       heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
       ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &home_watcher), NO_ERROR);
