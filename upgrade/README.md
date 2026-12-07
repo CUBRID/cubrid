@@ -38,7 +38,8 @@ Two kinds of script live here:
   (`v12000` for 12001); `SYSTEM_METADATA_VERSION` must not exceed the `VERSION` file's
   release number. The build fails otherwise.
 - `upgradedb_process_versioned_scripts ()` still reads `v<N>_to_v<N+1>`: change it to
-  this naming before adding the first versioned script.
+  this naming before changing `SYSTEM_METADATA_VERSION` (a `static_assert` in `util_sa.c`
+  holds it at 11500 until then).
 - **Internal** `cbrd<NNNNN>.sql` — ticket number only, no free-form topic. If one
   ticket needs several, suffix them `cbrd<NNNNN>_<seq>.sql`. Apply order comes from
   the script-list file, not the filename.
