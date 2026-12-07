@@ -69,6 +69,8 @@
 #define DEFAULT_JDBC_CACHE_LIFE_TIME    1000
 #define DEFAULT_PROXY_MAX_PREPARED_STMT_COUNT 10000
 #define DEFAULT_CAS_MAX_PREPARED_STMT_COUNT 2000
+#define DEFAULT_MAX_CACHED_STMT_COUNT "64"
+#define MAX_CACHED_STMT_COUNT_LIMIT 1024
 #define DEFAULT_MONITOR_HANG_INTERVAL   60
 #define DEFAULT_HANG_TIMEOUT            60
 #define DEFAULT_RECONNECT_TIME          "600s"
@@ -242,6 +244,7 @@ const char *broker_keywords[] = {
   "MAX_QUERY_TIMEOUT",
   "SESSION_TIMEOUT",
   "STATEMENT_POOLING",
+  "MAX_CACHED_STMT_COUNT",
   "JDBC_CACHE",
   "JDBC_CACHE_HINT_ONLY",
   "JDBC_CACHE_LIFE_TIME",
@@ -981,6 +984,16 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 	  goto conf_error;
 	}
 
+      /* 0 turns the cache off, so a value that does not parse is an error, not the 0 of ini_getint () */
+      INI_GETSTR_CHK (s, ini, sec_name, "MAX_CACHED_STMT_COUNT", DEFAULT_MAX_CACHED_STMT_COUNT, &lineno);
+      if (parse_int (&br_info[num_brs].max_cached_stmt_count, s, 10) != 0
+	  || br_info[num_brs].max_cached_stmt_count < 0
+	  || br_info[num_brs].max_cached_stmt_count > MAX_CACHED_STMT_COUNT_LIMIT)
+	{
+	  errcode = PARAM_BAD_VALUE;
+	  goto conf_error;
+	}
+
       INI_GETSTR_CHK (s, ini, sec_name, "JDBC_CACHE", "OFF", &lineno);
       br_info[num_brs].jdbc_cache = conf_get_value_table_on_off (s);
       if (br_info[num_brs].jdbc_cache < 0)
@@ -1708,6 +1721,7 @@ broker_config_dump (FILE * fp, const T_BROKER_INFO * br_info, int num_broker, in
 	{
 	  fprintf (fp, "STATEMENT_POOLING\t=%s\n", tmp_str);
 	}
+      fprintf (fp, "MAX_CACHED_STMT_COUNT\t=%d\n", br_info[i].max_cached_stmt_count);
       tmp_str = get_conf_string (br_info[i].cci_pconnect, tbl_on_off);
       if (tmp_str)
 	{
