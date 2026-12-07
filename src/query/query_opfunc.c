@@ -66,6 +66,7 @@
 
 #include <chrono>
 #include <regex>
+#include <unordered_map>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -8047,10 +8048,84 @@ exit:
   return error;
 }
 
+/* the two CLS_INFO fields of a class that an execution read; a time of 0 is a class with no value */
+struct qdata_class_stats_value
+{
+  unsigned int time_stamp;
+  int strategy;
+};
+
+// *INDENT-OFF*
+struct qdata_class_stats
+{
+  std::unordered_map<OID, qdata_class_stats_value> by_class;
+};
+// *INDENT-ON*
+
+/*
+ * qdata_read_class_stats () - the statistics time and strategy of a class, as the first read in the execution gave
+ *			       them: a join asks for each output row, and a read takes two lock requests
+ */
+static int
+qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid, qdata_class_stats_value * value_p)
+{
+  CLS_INFO *cls_info_p = NULL;
+  int error;
+
+  if (vd != NULL && vd->class_stats != NULL)
+    {
+      // *INDENT-OFF*
+      const auto found = vd->class_stats->by_class.find (*class_oid);
+      // *INDENT-ON*
+      if (found != vd->class_stats->by_class.end ())
+	{
+	  *value_p = found->second;
+	  return NO_ERROR;
+	}
+    }
+
+  error = catalog_get_class_info_nowait (thread_p, class_oid, &cls_info_p);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  value_p->time_stamp = cls_info_p != NULL ? cls_info_p->ci_time_stamp : 0;
+  value_p->strategy = cls_info_p != NULL ? cls_info_p->ci_stats_strategy : CLS_STATS_UNKNOWN;
+  catalog_free_class_info_and_init (cls_info_p);
+
+  if (vd == NULL)
+    {
+      return NO_ERROR;
+    }
+  // *INDENT-OFF*
+  try
+    {
+      if (vd->class_stats == NULL)
+	{
+	  vd->class_stats = new qdata_class_stats ();
+	}
+      vd->class_stats->by_class.emplace (*class_oid, *value_p);
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* the next row of the class reads CLS_INFO again */
+    }
+  // *INDENT-ON*
+  return NO_ERROR;
+}
+
+void
+qdata_free_class_stats (VAL_DESCR * vd)
+{
+  delete vd->class_stats;
+  vd->class_stats = NULL;
+}
+
 /*
  * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
  *   return: NO_ERROR, or error code
  *   thread_p(in)    : thread context
+ *   vd(in)          : the execution, which reads the class once (qdata_read_class_stats ())
  *   class_value(in) : the class object
  *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
  *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
@@ -8058,10 +8133,11 @@ exit:
  *   op(in)          : which of the two to return
  */
 int
-qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
+qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, VAL_DESCR * vd, DB_VALUE * class_value, DB_VALUE * result_p,
+			      OPERATOR_TYPE op)
 {
   OID class_oid;
-  CLS_INFO *cls_info_p = NULL;
+  qdata_class_stats_value stats;
   DB_VALUE timestamp_val;
   int error;
 
@@ -8077,27 +8153,22 @@ qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, D
       return NO_ERROR;
     }
 
-  error = catalog_get_class_info_nowait (thread_p, &class_oid, &cls_info_p);
-  if (cls_info_p == NULL)
+  error = qdata_read_class_stats (thread_p, vd, &class_oid, &stats);
+  if (error != NO_ERROR || stats.time_stamp == 0)
     {
       return error;
     }
 
-  if (cls_info_p->ci_time_stamp != 0)
+  if (op == T_CLASS_LAST_ANALYZED_BY_OID)
     {
-      if (op == T_CLASS_LAST_ANALYZED_BY_OID)
-	{
-	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
-	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
-	}
-      else if (cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
-	{
-	  assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
-	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
-	}
+      db_make_timestamp (&timestamp_val, stats.time_stamp);
+      error = db_timestamp_to_datetime (&timestamp_val, result_p);
     }
-
-  catalog_free_class_info_and_init (cls_info_p);
+  else if (stats.strategy != CLS_STATS_UNKNOWN)
+    {
+      assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
+      db_make_int (result_p, stats.strategy == CLS_STATS_FULLSCAN ? 1 : 0);
+    }
   return error;
 }
 

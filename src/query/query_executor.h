@@ -54,6 +54,7 @@ struct valptr_list_node;
 struct xasl_node;
 struct xasl_state;
 struct access_spec_node;
+struct qdata_class_stats;
 using XASL_STATE = xasl_state;
 
 #define QEXEC_NULL_COMMAND_ID   -1	/* Invalid command identifier */
@@ -85,6 +86,7 @@ struct val_descr
   long lrand;
   double drand;
   XASL_STATE *xasl_state;	/* XASL_STATE pointer */
+  qdata_class_stats *class_stats;	/* class statistics this execution read (qdata_get_class_stats_by_oid ()) */
 };				/* Value Descriptor */
 
 // XASL_STATE
