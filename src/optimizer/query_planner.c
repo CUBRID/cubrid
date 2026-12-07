@@ -16712,10 +16712,14 @@ qo_cast_keeps_value (PT_NODE * cast, PT_NODE * arg)
       return false;
     }
 
-  /* the same collation: a column's is fixed, a constant's follows the column it is compared with */
+  /* the same collation: a column's (coercible, L1, so its level alone does not tell) or an expression's is its own,
+   * and a cast to another one compares its values differently; a constant's, unless COLLATE gives it one, follows the
+   * column it is compared with */
   if (!pt_get_collation_info (arg, &arg_coll) || !pt_get_collation_info (cast, &cast_coll)
       || arg_coll.codeset != cast_coll.codeset
-      || (arg_coll.coerc_level == PT_COLLATION_NOT_COERC && arg_coll.coll_id != cast_coll.coll_id))
+      || (arg_coll.coll_id != cast_coll.coll_id
+	  && (arg_coll.coerc_level == PT_COLLATION_NOT_COERC
+	      || (arg->node_type != PT_VALUE && arg->node_type != PT_HOST_VAR))))
     {
       return false;
     }
