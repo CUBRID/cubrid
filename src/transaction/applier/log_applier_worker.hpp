@@ -56,8 +56,9 @@
  *     parked tasks that wait for its units: when the transaction holds a task at or before that position, before
  *     the first task past it, or on an empty queue. Committing after that task instead would keep the parked tasks
  *     waiting for it
- *   - its queue is empty after the coordinator has read all of the copied log (la_task_queue_set_caught_up), so a
- *     slave that has caught up shows each transaction without waiting for the interval
+ *   - its queue is empty after the coordinator has read all of the copied log and the log has not grown for
+ *     LA_CAUGHT_UP_SETTLE_MSECS (la_task_queue_set_caught_up), so a slave that has caught up shows the last
+ *     transactions without waiting for the interval, while a log that keeps growing is committed at the interval
  * The interval bounds how late the changes show on the slave and how long their locks are held, as in the serial
  * applier; a commit costs a log flush, so on a device with slow syncs committing more often slows the apply.
  *

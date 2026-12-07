@@ -129,6 +129,9 @@
 #define LA_STAT_STORE_INTERVAL_MSECS            1000	/* store the apply statistics at most this often */
 #define LA_MARKER_DELETE_INTERVAL_MSECS         1000	/* delete applied-tx markers at most this often */
 #define LA_MIN_TIME_COMMIT_INTERVAL_MSECS       100	/* lower bound of the adaptive apply info save interval */
+/* how long the copied log must stay at the position the coordinator has read before the workers are told it caught
+ * up (la_coordinator_wait_caught_up) */
+#define LA_CAUGHT_UP_SETTLE_MSECS               10
 
 #define LA_MAX_REPL_ITEMS                       1000
 /* for adaptive commit interval */
@@ -11518,14 +11521,42 @@ la_log_commit (bool update_commit_time)
  *   after it commits, so nothing woke the wait while it held them. While tasks are still queued nothing is asked: a
  *   worker honours a request after the task it is applying, so a worker that applies a chain would commit every few
  *   tasks.
+ *
+ *   The workers are told only once the log has stayed at the read position for LA_CAUGHT_UP_SETTLE_MSECS. While the
+ *   master keeps writing, the coordinator, which only hands transactions out, reaches the end of the copied log after
+ *   nearly every one of them, and each worker emptied its queue and committed that often: with more than one worker
+ *   the slave committed a few times as often as the serial applier, which applies what came meanwhile in one
+ *   transaction, and a master in sync mode waited for the log flushes. The workers then commit at their interval
+ *   until the log stops growing.
  */
 static void
 la_coordinator_wait_caught_up (void)
 {
-  la_task_queue_set_caught_up (true);
+  static LOG_LSA wait_lsa = LSA_INITIALIZER;
+  static UINT64 wait_since_ns = 0;
+  UINT64 now_ns = la_monotonic_now_ns ();
+  UINT64 settle_ns = (UINT64) LA_CAUGHT_UP_SETTLE_MSECS * 1000000ULL;
+  int wait_msec = 100;
+
+  if (wait_since_ns == 0 || !LSA_EQ (&wait_lsa, &la_Info.final_lsa))
+    {
+      /* the log grew since the last wait: start counting again */
+      LSA_COPY (&wait_lsa, &la_Info.final_lsa);
+      wait_since_ns = now_ns;
+    }
+
+  if (now_ns - wait_since_ns >= settle_ns)
+    {
+      la_task_queue_set_caught_up (true);
+    }
+  else
+    {
+      /* come back when the log would have stayed long enough */
+      wait_msec = (int) ((settle_ns - (now_ns - wait_since_ns) + 999999ULL) / 1000000ULL);
+    }
 
   /* a finished task wakes the wait at once, and parked tasks behind it are released */
-  (void) la_result_queue_wait_for_result (100);
+  (void) la_result_queue_wait_for_result (wait_msec);
 }
 
 /*
