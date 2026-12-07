@@ -206,6 +206,8 @@ static PT_NODE *pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node
 
 static void pt_resolve_natural_join_internal (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs);
 
+static bool pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name);
+
 static bool pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs,
 					    const char *attr_name);
 
@@ -6027,6 +6029,12 @@ pt_get_resolution (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind_arg, PT_NOD
 	      parser_free_tree (parser, in_node->data_type);
 	      in_node->data_type = NULL;
 	    }
+	  /* the attribute search keeps a default value already set, e.g. for DEFAULT (c) */
+	  if (in_node->info.name.default_value != NULL)
+	    {
+	      parser_free_tree (parser, in_node->info.name.default_value);
+	      in_node->info.name.default_value = NULL;
+	    }
 
 	  if (!pt_find_name_in_spec (parser, savespec, in_node))
 	    {
@@ -9108,6 +9116,28 @@ exit_on_create_node_error:
 }
 
 /*
+ * pt_natural_join_attrs_have_name () - Check whether attrs has an attribute named attr_name
+ *   return:
+ *   attrs(in): the list made by get_natural_join_attrs_from_pt_spec ()
+ *   attr_name(in):
+ */
+static bool
+pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name)
+{
+  NATURAL_JOIN_ATTR_INFO *cur;
+
+  for (cur = attrs; cur != NULL; cur = cur->next)
+    {
+      if (cur->name != NULL && intl_identifier_casecmp (cur->name, attr_name) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * pt_natural_join_is_common_attr () - Check whether attr_name is a column that
  *     pt_resolve_natural_join_internal () pairs in the join condition of
  *     join_lhs NATURAL JOIN join_rhs, i.e. a column of both specs.
@@ -9122,7 +9152,6 @@ pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_
 {
   NATURAL_JOIN_ATTR_INFO *lhs_attrs = NULL;
   NATURAL_JOIN_ATTR_INFO *rhs_attrs = NULL;
-  NATURAL_JOIN_ATTR_INFO *cur;
   bool in_lhs = false, in_rhs = false;
 
   if (join_lhs == NULL || join_rhs == NULL || attr_name == NULL || !join_rhs->info.spec.natural)
@@ -9131,18 +9160,12 @@ pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_
     }
 
   lhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_lhs);
-  for (cur = lhs_attrs; cur != NULL && !in_lhs; cur = cur->next)
-    {
-      in_lhs = (cur->name != NULL && intl_identifier_casecmp (cur->name, attr_name) == 0);
-    }
+  in_lhs = pt_natural_join_attrs_have_name (lhs_attrs, attr_name);
 
   if (in_lhs)
     {
       rhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_rhs);
-      for (cur = rhs_attrs; cur != NULL && !in_rhs; cur = cur->next)
-	{
-	  in_rhs = (cur->name != NULL && intl_identifier_casecmp (cur->name, attr_name) == 0);
-	}
+      in_rhs = pt_natural_join_attrs_have_name (rhs_attrs, attr_name);
     }
 
   if (lhs_attrs != NULL)
@@ -9248,6 +9271,11 @@ pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_
   PT_NODE *col, *next, *rhs_col, *rhs_prev, *rep, *keep;
   const char *rep_name;
   bool merged;
+  NATURAL_JOIN_ATTR_INFO *lhs_attrs, *rhs_attrs;
+
+  /* the columns that pt_resolve_natural_join_internal () pairs: made once, not for each column */
+  lhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_lhs);
+  rhs_attrs = get_natural_join_attrs_from_pt_spec (parser, join_rhs);
 
   for (col = lhs_columns; col != NULL; col = next)
     {
@@ -9256,7 +9284,8 @@ pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_
       merged = false;
 
       if (col->node_type == PT_NAME && col->info.name.original != NULL
-	  && pt_natural_join_is_common_attr (parser, join_lhs, join_rhs, col->info.name.original))
+	  && pt_natural_join_attrs_have_name (lhs_attrs, col->info.name.original)
+	  && pt_natural_join_attrs_have_name (rhs_attrs, col->info.name.original))
 	{
 	  /* the column of join_lhs is represented in lhs_columns by the column of this spec */
 	  rep = pt_natural_join_merged_column_spec (parser, from, join_lhs, col->info.name.original, join_lhs);
@@ -9315,6 +9344,15 @@ pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_
 
   common = parser_append_node (lhs_rest, common);
   common = parser_append_node (rhs_rest, common);
+
+  if (lhs_attrs != NULL)
+    {
+      free_natural_join_attrs (lhs_attrs);
+    }
+  if (rhs_attrs != NULL)
+    {
+      free_natural_join_attrs (rhs_attrs);
+    }
 
   return common;
 }
