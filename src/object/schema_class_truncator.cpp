@@ -644,7 +644,8 @@ namespace cubschema
 
 	error = sm_add_constraint (m_mop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				   saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				   saved->func_index_info, saved->comment, saved->index_status);
+				   saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				   &saved->updated_time);
 	if (error != NO_ERROR)
 	  {
 	    return error;
@@ -661,7 +662,8 @@ namespace cubschema
 
 	error = sm_add_constraint (m_mop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				   saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				   saved->func_index_info, saved->comment, saved->index_status);
+				   saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				   &saved->updated_time);
 	if (error != NO_ERROR)
 	  {
 	    return error;
@@ -684,9 +686,10 @@ namespace cubschema
 	    continue;
 	  }
 
-	error = dbt_add_foreign_key (ctmpl, saved->name, (const char **) saved->att_names, saved->ref_cls_name,
-				     (const char **) saved->ref_attrs, saved->fk_delete_action,
-				     saved->fk_update_action, saved->comment);
+	/* the foreign key keeps its times: TRUNCATE does not name it */
+	error = smt_add_foreign_key (ctmpl, saved->name, (const char **) saved->att_names, saved->ref_cls_name,
+				     (const char **) saved->ref_attrs, saved->fk_delete_action, saved->fk_update_action,
+				     saved->comment, &saved->created_time, &saved->updated_time);
 
 	if (error != NO_ERROR)
 	  {

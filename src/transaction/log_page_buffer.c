@@ -68,6 +68,7 @@
 #include "lock_manager.h"
 #include "log_system_tran.hpp"
 #include "boot_sr.h"
+#include "heap_file.h"
 #if !defined(SERVER_MODE)
 #include "boot_cl.h"
 #else /* !SERVER_MODE */
@@ -78,6 +79,7 @@
 #include "page_buffer.h"
 #include "double_write_buffer.hpp"
 #include "file_io.h"
+#include "file_io_backup.h"
 #include "disk_manager.h"
 #include "error_manager.h"
 #include "xserver_interface.h"
@@ -362,9 +364,9 @@ static bool logpb_check_if_exists (const char *fname, char *first_vol);
 #if defined(SERVER_MODE)
 static void logpb_set_backup_info_in_header (LOG_HEADER * log_hdr, FILEIO_BACKUP_LEVEL backup_level,
 					     INT64 bkup_attime, const LOG_LSA * chkpt_lsa);
+#endif /* SERVER_MODE */
 static int logpb_backup_needed_archive_logs (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session,
 					     int first_arv_num, int last_arv_num);
-#endif /* SERVER_MODE */
 static bool logpb_remote_ask_user_before_delete_volumes (THREAD_ENTRY * thread_p, const char *volpath);
 static int logpb_initialize_flush_info (void);
 static void logpb_finalize_flush_info (void);
@@ -7409,6 +7411,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   void *ptr;
   int flushed_page_cnt = 0, vdes;
   bool detailed_logging = prm_get_bool_value (PRM_ID_LOG_CHKPT_DETAILED);
+  bool bestspace_busy = false;
   // *INDENT-OFF*
   log_system_tdes::map_func mapper;
   // *INDENT-ON*
@@ -7498,6 +7501,13 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   detailed_er_log ("logpb_checkpoint: call fileio_synchronize_all()\n");
   if (fileio_synchronize_all (thread_p) != NO_ERROR)
+    {
+      goto error_cannot_chkpt;
+    }
+
+  /* after the flush: flushed pages were fed back before their unlatch, and these records land past newchkpt_lsa */
+  detailed_er_log ("logpb_checkpoint: call heap_bestspace_checkpoint()\n");
+  if (heap_bestspace_checkpoint (thread_p, &bestspace_busy) != NO_ERROR)
     {
       goto error_cannot_chkpt;
     }
@@ -7894,8 +7904,17 @@ error_cannot_chkpt:
       LOG_CS_ENTER (thread_p);
     }
 
-  /* to immediately execute the next checkpoint. */
-  log_Gl.run_nxchkpt_atpageid = log_Gl.hdr.append_lsa.load ().pageid;
+  if (bestspace_busy)
+    {
+      /* a heap's bestspace upkeep is paused (a TDE apply, a file destroy) or its file header cannot be read: a retry
+       * would fail the same way meanwhile, so the next checkpoint comes at the usual interval or log size */
+      log_Gl.run_nxchkpt_atpageid = (log_Gl.hdr.append_lsa.load ().pageid + log_Gl.chkpt_every_npages);
+    }
+  else
+    {
+      /* to immediately execute the next checkpoint. */
+      log_Gl.run_nxchkpt_atpageid = log_Gl.hdr.append_lsa.load ().pageid;
+    }
 
   LOG_CS_EXIT (thread_p);
 
@@ -8254,9 +8273,12 @@ logpb_set_backup_info_in_header (LOG_HEADER * log_hdr, FILEIO_BACKUP_LEVEL backu
  *   num_threads(in): number of threads
  *   zip_method(in): compression method
  *   zip_level(in): compression level
- *   skip_activelog(in):
- *   sleep_msecs(in):
+ *   skip_activelog(in): must be 0; the active log is always backed up
+ *   sleep_msecs(in): sleep time per 1MB of data volume read, server only (0: use io_backup_sleep_msecs)
+ *   separate_keys(in): copy the TDE keys file to a separate file instead of into the backup volume
  *
+ * The body runs in the steps marked "Step n" below. The log header records the backup only in step 10, after
+ * the last call that can fail. Every error after step 1 jumps to the error label at the end.
  */
 int
 logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_path, FILEIO_BACKUP_LEVEL backup_level,
@@ -8288,10 +8310,10 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   char bkpath_without_units[PATH_MAX] = { 0, };
   const char *db_nopath_name_p;
   int keys_vdes = NULL_VOLDES;
-#if defined(SERVER_MODE)
   int first_arv_needed = -1;	/* for self contained, consistent */
   int last_arv_needed = -1;	/* last archive of the frozen set */
 
+#if defined(SERVER_MODE)
   int rv;
   time_t wait_checkpoint_begin_time;
   bool print_backupdb_waiting_reason = false;
@@ -8310,6 +8332,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   size_t read_thread_count = 0;
   int specified_thread_count = num_threads;
 
+  /* Step 1 (server only): allow one backup at a time. Step 12 and the error label clear the flag. */
 #if defined (SERVER_MODE)
   // check whether there is ongoing backup.
   LOG_CS_ENTER (thread_p);
@@ -8325,6 +8348,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   LOG_CS_EXIT (thread_p);
 #endif /* SERVER_MODE */
 
+  /* Step 2: prepare: mount the TDE keys file, open the backup session and start the read workers (server only). */
   memset (&session, 0, sizeof (FILEIO_BACKUP_SESSION));
 
   /*
@@ -8370,6 +8394,11 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
 loop:
 #endif /* SERVER_MODE */
 
+  /*
+   * Step 3: (server only) wait until no checkpoint and no no-logging index build is running, leaving LOG_CS while it
+   * sleeps, and block checkpoints. Then, in both modes, read the checkpoint LSA and the log end where the page copy
+   * starts, and leave LOG_CS.
+   */
   // actually, it is not really necessary for SA but just for code consistency.
   LOG_CS_ENTER (thread_p);
 
@@ -8457,6 +8486,7 @@ loop:
 
   LOG_CS_EXIT (thread_p);
 
+  /* Step 4: check the level. An incremental backup starts at the LSA of the lower level backup. */
   switch (backup_level)
     {
 
@@ -8501,6 +8531,9 @@ loop:
     }
 
   /*
+   * Step 5: read the backup information file. If the previous backup of this level is in the same location, delete
+   * the backup volumes of this level and higher, after asking the user.
+   *
    * Check for existing backup volumes in this location, and warn
    * the user that they will be destroyed.
    */
@@ -8602,6 +8635,7 @@ loop:
   LSA_COPY (&all_bkup_info[2].lsa, &log_Gl.hdr.bkup_level2_lsa);
   all_bkup_info[2].at_time = log_Gl.hdr.bkinfo[2].bkup_attime;
 
+  /* Step 6: print the verbose header. */
   if (session.verbose_fp)
     {
       if (backup_level != FILEIO_BACKUP_FULL_LEVEL)
@@ -8684,7 +8718,12 @@ loop:
       fprintf (session.verbose_fp, "-----------------------------------------------------------------------------\n");
     }
 
-  /* Begin backing up in earnest */
+  /*
+   * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
+   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
+   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
+   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
+   */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
   LSA_COPY (&session.bkup.bkuphdr->start_log_end_lsa, &bkup_start_log_end_lsa);
@@ -8736,15 +8775,16 @@ loop:
 	case LOG_DBLOG_INFO_VOLID:
 	case LOG_DBLOG_BKUPINFO_VOLID:
 	  /*
-	   * These information volumes are backed-up at the very end.
+	   * The log information volume is copied in step 8. The backup
+	   * information file is not copied; step 8 and step 10 rewrite it.
 	   */
 	  volid++;
 	  continue;
 	case LOG_DBLOG_ACTIVE_VOLID:
 	  /*
-	   * Archiving log active must be done after all data volumes
-	   * have been backed up (in order to insure we get all of the
-	   * log records needed to restore consistency).
+	   * The active log is copied after this loop (step 8), when all data volumes
+	   * have been backed up, so that it holds all of the log records needed to
+	   * restore consistency. Go on to the first data volume.
 	   */
 	  volid = LOG_DBFIRST_VOLID;
 	  continue;
@@ -8782,6 +8822,12 @@ loop:
     }
   while (volid != NULL_VOLID);
 
+  /*
+   * Step 8: under LOG_CS, flush the log, choose the archives this backup needs and pin them (the pin is server only),
+   * copy the log information volume, write the backup information file, copy the active log, then stamp end_time and
+   * wait for the next second. Every error inside exits LOG_CS before it jumps to the error label.
+   */
+
   /* at here, diable multi-thread usage for fast Log copy */
   session.read_thread_info.num_threads = 1;
 
@@ -8808,45 +8854,85 @@ loop:
     {
       first_arv_needed = log_Gl.hdr.nxarv_num;
     }
+#endif /* SERVER_MODE */
 
-  vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
-  vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n", vacuum_first_pageid);
-
-  if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
+  if (prm_get_bool_value (PRM_ID_DISABLE_VACUUM))
     {
-      int min_arv_required_for_vacuum = logpb_get_archive_number (thread_p, vacuum_first_pageid);
+      /* Vacuum data is not loaded and archives are not removed while vacuum is disabled, so the log that vacuum still
+       * has to process, once enabled again, can be in any archive that is left. Keep them all. Stand-alone mode
+       * does not vacuum everything at boot either in this case, so its backup needs them too. */
+      int oldest_arv_num = log_Gl.hdr.last_deleted_arv_num + 1;
+      char oldest_arv_name[PATH_MAX];
 
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First archive number used for vacuum is %d\n",
-		     min_arv_required_for_vacuum);
-
-      if (min_arv_required_for_vacuum >= 0)
+      /* The header does not promise that every archive after the last deleted one is on disk. A database restored
+       * from a backup lacks the older archives that the backup left out, as nothing needed them. Start at the
+       * oldest archive that is there. */
+      for (; oldest_arv_num < log_Gl.hdr.nxarv_num; oldest_arv_num++)
 	{
-	  if (first_arv_needed >= 0)
+	  fileio_make_log_archive_name (oldest_arv_name, log_Archive_path, log_Prefix, oldest_arv_num);
+	  if (fileio_is_volume_exist (oldest_arv_name))
 	    {
-	      first_arv_needed = MIN (first_arv_needed, min_arv_required_for_vacuum);
+	      break;
+	    }
+	}
+      if (oldest_arv_num > log_Gl.hdr.last_deleted_arv_num + 1)
+	{
+	  _er_log_debug (ARG_FILE_LINE, "Backup skips log archives %d to %d, which do not exist",
+			 log_Gl.hdr.last_deleted_arv_num + 1, oldest_arv_num - 1);
+	}
+
+      if (first_arv_needed < 0 || first_arv_needed > oldest_arv_num)
+	{
+	  first_arv_needed = oldest_arv_num;
+	}
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "Vacuum is disabled. First archive needed for backup is %d\n",
+		     first_arv_needed);
+    }
+#if defined(SERVER_MODE)
+  else
+    {
+      vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n", vacuum_first_pageid);
+
+      if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
+	{
+	  int min_arv_required_for_vacuum = logpb_get_archive_number (thread_p, vacuum_first_pageid);
+
+	  vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First archive number used for vacuum is %d\n",
+			 min_arv_required_for_vacuum);
+
+	  if (min_arv_required_for_vacuum >= 0)
+	    {
+	      if (first_arv_needed >= 0)
+		{
+		  first_arv_needed = MIN (first_arv_needed, min_arv_required_for_vacuum);
+		}
+	      else
+		{
+		  first_arv_needed = min_arv_required_for_vacuum;
+		}
 	    }
 	  else
 	    {
-	      first_arv_needed = min_arv_required_for_vacuum;
+	      /* Page should be in archive. */
+	      assert (false);
 	    }
-	}
-      else
-	{
-	  /* Page should be in archive. */
-	  assert (false);
-	}
 
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First archive needed for backup is %d\n", first_arv_needed);
+	  vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First archive needed for backup is %d\n", first_arv_needed);
+	}
     }
+#endif /* SERVER_MODE */
 
-  if (first_arv_needed < log_Gl.hdr.nxarv_num)
+  if (first_arv_needed >= 0 && first_arv_needed < log_Gl.hdr.nxarv_num)
     {
       /* Freeze the archive set and pin it against removal. It is transferred after the critical section is
-       * released; an archive never changes once nxarv_num has passed it, so the pin is all it needs. */
+       * released; an archive never changes once nxarv_num has passed it, so the pin is all it needs. Stand-alone mode
+       * removes no archive while it backs up and needs no pin. */
       last_arv_needed = log_Gl.hdr.nxarv_num - 1;
+#if defined(SERVER_MODE)
       log_Gl.backup_first_arv_num_needed = first_arv_needed;
+#endif /* SERVER_MODE */
     }
-#endif
 
   if (fileio_is_volume_exist (log_Name_info) == true)
     {
@@ -8908,7 +8994,7 @@ loop:
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_BACKUP_CS_EXIT, 1, log_Name_active);
 
-#if defined(SERVER_MODE)
+  /* Step 9: out of LOG_CS, copy the archives chosen in step 8. */
   if (first_arv_needed >= 0 && first_arv_needed <= last_arv_needed)
     {
       /* Once per backup: the only trace of a phase that ER_LOG_BACKUP_CS_ENTER and _EXIT no longer bracket. */
@@ -8924,8 +9010,11 @@ loop:
 
       _er_log_debug (ARG_FILE_LINE, "Backup of log archives %d to %d finished", first_arv_needed, last_arv_needed);
     }
-#endif
 
+  /*
+   * Step 10: finish the backup volumes, stop the read workers (server only), write the final backup information file,
+   * then record the backup in the log header. Recording it is the success point.
+   */
   if (fileio_finish_backup (thread_p, &session) == NULL)
     {
       error_code = ER_FAILED;
@@ -8942,9 +9031,9 @@ loop:
       goto error;
     }
 
-  /* Past the last point that can destroy the backup: every error path above calls fileio_abort_backup (), which
-   * removes all backup volumes of this level. Recording only here makes the outcome atomic with nothing to undo -
-   * a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
+  /* Past the last point that can destroy the backup: every error path above (after step 1) leaves through the error
+   * label before the log header records this backup. Recording only here makes the outcome atomic with nothing to
+   * undo - a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
    * point.
    *
    * The active log image was copied before this, so it carries the previous backup's record. Taking an
@@ -8954,6 +9043,7 @@ loop:
   logpb_flush_header (thread_p);
   LOG_CS_EXIT (thread_p);
 
+  /* Step 11: remove the archives that are no longer needed (-r), and print the verbose footer. */
   if (delete_unneeded_logarchives != false)
     {
       catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_DATABASE_BACKUP_WAS_TAKEN);
@@ -8987,6 +9077,11 @@ loop:
       fprintf (session.verbose_fp, "[ Database(%s) %s Backup end ]\n", boot_db_name (), str_tmp);
     }
 
+  /*
+   * Step 12: clean up. With false, fileio_abort_backup () ends the session without removing the backup volumes.
+   * Then (server only) let checkpoints run again and clear the backup flags. The error label below does the same, also
+   * stops the read workers, and removes the backup volumes this backup has written when bkup_in_progress is set.
+   */
   fileio_abort_backup (thread_p, &session, false);
 
 #if defined(SERVER_MODE)
@@ -10762,8 +10857,16 @@ logpb_copy_volume (THREAD_ENTRY * thread_p, VOLID from_volid, const char *to_vol
    * checkpoint lsa
    */
 
-  (void) disk_set_creation (thread_p, LOG_DBCOPY_VOLID, to_volname, db_creation, to_volchkpt_lsa, false,
-			    DISK_DONT_FLUSH);
+  error_code = disk_set_creation (thread_p, LOG_DBCOPY_VOLID, to_volname, db_creation, to_volchkpt_lsa, false,
+				  DISK_DONT_FLUSH);
+  if (error_code != NO_ERROR)
+    {
+      /* e.g. the new name does not fit in the volume header; the copy is not registered yet, so remove it here */
+      (void) pgbuf_invalidate_all (thread_p, LOG_DBCOPY_VOLID);
+      fileio_dismount (thread_p, to_vdes);
+      fileio_unformat (thread_p, to_volname);
+      return error_code;
+    }
 
   logpb_flush_pages_direct (thread_p);
   (void) pgbuf_flush_all_unfixed_and_set_lsa_as_null (thread_p, LOG_DBCOPY_VOLID);
@@ -12157,7 +12260,6 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
     }
 }
 
-#if defined(SERVER_MODE)
 /*
  * logpb_backup_needed_archive_logs - Backup active log archives
  *
@@ -12194,14 +12296,15 @@ logpb_backup_needed_archive_logs (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION
 
       /* Archive i is in the backup now. The pin must move as we go: holding the whole range while streaming to a
        * slow destination stops removal long enough to fill the log volume, which takes the server down. */
+#if defined(SERVER_MODE)
       LOG_CS_ENTER (thread_p);
       log_Gl.backup_first_arv_num_needed = (i == last_arv_num) ? -1 : i + 1;
       LOG_CS_EXIT (thread_p);
+#endif /* SERVER_MODE */
     }
 
   return error_code;
 }
-#endif /* SERVER_MODE */
 
 /*
  * logpb_remote_ask_user_before_delete_volumes - Remote prompt before arv deletion

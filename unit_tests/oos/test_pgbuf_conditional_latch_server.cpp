@@ -251,9 +251,17 @@ TEST_F (PgbufConditionalLatch, RefusedWriteRequestDoesNotBlockReaders)
 }
 
 /* Two threads hold a page for READ and one of them asks to promote its latch to WRITE with a conditional request,
- * which is refused while the other reader holds the page. A READ request of a third thread must still be granted. */
+ * which is refused while the other reader holds the page. A READ request of a third thread must still be granted.
+ *
+ * The request is a WRITE fix on a page the requester already holds READ-latched. Only pgbuf_promote_read_latch ()
+ * promotes, so this fix is a caller error that debug builds catch with an assertion (CBRD-27370), and the case runs
+ * in release builds only, where the fix still goes through the promotion branch. */
 TEST_F (PgbufConditionalLatch, RefusedPromotionDoesNotBlockReaders)
 {
+#if !defined (NDEBUG)
+  GTEST_SKIP () << "a WRITE fix over the thread's own READ latch is a caller error asserted in debug builds";
+#endif
+
   VPID vpid;
   PAGE_PTR page = alloc_new_page (m_vfid, vpid);
   ASSERT_NE (page, nullptr);
