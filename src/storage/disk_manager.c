@@ -868,7 +868,7 @@ disk_unformat (THREAD_ENTRY * thread_p, const char *vol_fullname)
 
 /*
  * disk_set_creation () - Change database creation information of the given volume
- *   return: NO_ERROR
+ *   return: NO_ERROR, or an error such as ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   volid(in): Volume identifier
  *   new_vol_fullname(in): New volume label/name
  *   new_dbcreation(in): New database creation time
@@ -1007,7 +1007,7 @@ error:
 
 /*
  * disk_set_link () - Link the given permanent volume with the previous permanent volume
- *   return: NO_ERROR
+ *   return: NO_ERROR, or an error such as ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   volid(in): Volume identifier
  *   next_volid (in): next volume identifier
  *   next_volext_fullname(in): next volume label/name
@@ -5547,7 +5547,7 @@ disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int t
 
 /*
  * disk_vhdr_set_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   vol_fullname(in):
  */
@@ -5600,7 +5600,7 @@ disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname)
 
 /*
  * disk_vhdr_set_next_vol_fullname () -
- *   return: NO_ERROR
+ *   return: NO_ERROR or ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
  *   vhdr(in):
  *   next_vol_fullname(in):
  */
