@@ -6484,7 +6484,8 @@ delvoldb (UTIL_FUNCTION_ARG * arg)
 	      break;
 	    }
 
-	  fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_INVALID_VOLUME_ID),
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_INVALID_VOLUME_ID),
 		   reply);
 	}
     }
@@ -6495,8 +6496,7 @@ delvoldb (UTIL_FUNCTION_ARG * arg)
       fprintf (stdout, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_VERIFY), volid);
       fflush (stdout);
 
-      if (!delvoldb_read_reply (reply, sizeof (reply)) || strcasecmp (reply, "n") == 0
-	  || strcasecmp (reply, "no") == 0)
+      if (!delvoldb_read_reply (reply, sizeof (reply)) || strcasecmp (reply, "n") == 0 || strcasecmp (reply, "no") == 0)
 	{
 	  fprintf (stdout, "\n");
 	  fputs (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_DELVOLDB, DELVOLDB_MSG_CANCELED), stdout);
