@@ -50,6 +50,10 @@ class multi_index_unique_stats;
 class record_descriptor;
 /* *INDENT-OFF* */
 class heap_pending_record;
+namespace cubstorage
+{
+  class bestspace;
+}
 /* *INDENT-ON* */
 
 #define HFID_EQ(hfid_ptr1, hfid_ptr2) \
@@ -817,6 +821,26 @@ extern void heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid,
 extern bool heap_bestspace_classify_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, OID * class_oid,
 					  std::uint8_t * code);
 
+/* what the rollback hook keeps from one undone heap record to the next, within one rollback: the heaps of the classes
+ * it saw last, and their bestspaces once absorbed. See heap_bestspace_rollback_feedback () */
+#define HEAP_BSMAP_ROLLBACK_CLASSES 4
+typedef struct heap_bsmap_rollback_cache HEAP_BSMAP_ROLLBACK_CACHE;
+struct heap_bsmap_rollback_cache
+{
+  std::uint64_t hfid_generation;	/* the HFID cache's invalidation clock the entries were looked up under */
+  std::uint64_t registry_generation;	/* the bestspace registry's destroy count the entries were looked up under */
+  int used;
+  int next;			/* the entry to replace once all are used */
+  OID class_oid[HEAP_BSMAP_ROLLBACK_CLASSES];
+  HFID hfid[HEAP_BSMAP_ROLLBACK_CLASSES];
+  /* *INDENT-OFF* */
+  cubstorage::bestspace *bestspace[HEAP_BSMAP_ROLLBACK_CLASSES];	/* absorbed, or NULL: not looked up yet */
+  /* *INDENT-ON* */
+};
+extern void heap_bestspace_rollback_init (HEAP_BSMAP_ROLLBACK_CACHE * cache);
+extern void heap_bestspace_rollback_feedback (THREAD_ENTRY * thread_p, HEAP_BSMAP_ROLLBACK_CACHE * cache,
+					      PAGE_PTR pgptr);
+
 typedef struct heap_bsmap_audit HEAP_BSMAP_AUDIT;
 struct heap_bsmap_audit
 {
@@ -877,12 +901,6 @@ extern bool heap_is_page_header (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern int heap_alloc_new_page (THREAD_ENTRY * thread_p, HFID * hfid, OID class_oid, PGBUF_WATCHER * home_hint_p,
 				VPID * new_page_vpid);
 
-// *INDENT-OFF*
-namespace cubstorage
-{
-  class bestspace;
-}
-// *INDENT-ON*
 extern int heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * new_page_vpids,
 				 PGBUF_WATCHER * new_pg_watcher, cubstorage::bestspace * bestspace);
 

@@ -2017,6 +2017,12 @@ namespace cubstorage
     return m_creates.load ();
   }
 
+  std::uint64_t
+  bestspace_registry::destroy_count () const
+  {
+    return m_generation.load ();
+  }
+
   // the heap is dropped or reused: wait for its work in progress; a pinned bestspace is only marked dropped
   void
   bestspace_registry::destroy (const VFID *vfid)
