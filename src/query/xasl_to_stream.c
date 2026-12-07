@@ -76,6 +76,7 @@ static int xts_Ptr_max[MAX_PTR_BLOCKS] = { 0 };
 
 /* error code specific to this file */
 static int xts_Xasl_errcode = NO_ERROR;
+static bool xts_Has_sp_call = false;
 
 /* CBRD-27583: a filter index predicate, a function index or a partition expression stream is being packed - it
  * carries no comparison decision (its unpack decides, stx_decide_stream_compare) */
@@ -158,7 +159,7 @@ static char *xts_process_fetch_proc (char *ptr, const FETCH_PROC_NODE * obj_set_
 static char *xts_process_buildlist_proc (char *ptr, const BUILDLIST_PROC_NODE * build_list_proc);
 static char *xts_process_buildvalue_proc (char *ptr, const BUILDVALUE_PROC_NODE * build_value_proc);
 static char *xts_process_mergelist_proc (char *ptr, const MERGELIST_PROC_NODE * merge_list_info);
-static char *xts_process_hashjoin_proc (char *ptr, const HASHJOIN_PROC_NODE * node_p);
+static char *xts_process_hashbuild_proc (char *ptr, const HASHBUILD_PROC_NODE * node_p);
 static char *xts_process_ls_merge_info (char *ptr, const QFILE_LIST_MERGE_INFO * qfile_list_merge_info);
 static char *xts_save_upddel_class_info (char *ptr, const UPDDEL_CLASS_INFO * upd_cls);
 static char *xts_save_update_assignment (char *ptr, const UPDATE_ASSIGNMENT * assign);
@@ -186,7 +187,7 @@ static bool xts_term_compares_values (const COMP_EVAL_TERM * term);
 static int xts_decide_element_compare (const ALSM_EVAL_TERM * term, DOMAIN_COMPARE * decided,
 				       DOMAIN_COMPARE_KEY * item);
 static TP_DOMAIN *xts_join_key_domain (const XASL_NODE * xasl, int pos, const XASL_NODE * other_xasl, int other_pos);
-static char *xts_pack_hash_join_keys (char *ptr, const HASHJOIN_PROC_NODE * node);
+static char *xts_pack_hash_probe_keys (char *ptr, const HASH_PROBE_SPEC_TYPE * spec);
 static char *xts_pack_coercion_plan (char *ptr, const DOMAIN_COERCION_PLAN * plan);
 static char *xts_pack_accumulator_plan (char *ptr, const DOMAIN_ACCUMULATOR_PLAN * plan);
 static void xts_plan_aggregate (const AGGREGATE_TYPE * aggregate, DOMAIN_ACCUMULATOR_PLAN * plan);
@@ -203,6 +204,7 @@ static char *xts_process_set_spec_type (char *ptr, const SET_SPEC_TYPE * set_spe
 static char *xts_process_json_table_column_behavior (char *ptr, const json_table_column_behavior * behavior);
 static char *xts_process_method_spec_type (char *ptr, const METHOD_SPEC_TYPE * method_spec);
 static char *xts_process_dblink_spec_type (char *ptr, const DBLINK_SPEC_TYPE * dblink_spec);
+static char *xts_process_hash_probe_spec_type (char *ptr, const HASH_PROBE_SPEC_TYPE * hash_probe_spec);
 static char *xts_process_rlist_spec_type (char *ptr, const LIST_SPEC_TYPE * list_spec);
 static char *xts_process_list_id (char *ptr, const QFILE_LIST_ID * list_id);
 static char *xts_process_val_list (char *ptr, const VAL_LIST * val_list);
@@ -222,6 +224,7 @@ static char *xts_process_sort_list (char *ptr, const SORT_LIST * sort_list);
 static char *xts_process_connectby_proc (char *ptr, const CONNECTBY_PROC_NODE * connectby_proc);
 static char *xts_process_regu_value_list (char *ptr, const REGU_VALUE_LIST * regu_value_list);
 static char *xts_process_sq_cache (char *ptr, const SQ_CACHE * sq_cache);
+static char *xts_process_memoize_key (char *ptr, const SQ_KEY * key);
 
 static int xts_sizeof (const json_table_column & ptr);
 static int xts_sizeof (const json_table_node & ptr);
@@ -235,7 +238,7 @@ static int xts_sizeof_fetch_proc (const FETCH_PROC_NODE * ptr);
 static int xts_sizeof_buildlist_proc (const BUILDLIST_PROC_NODE * ptr);
 static int xts_sizeof_buildvalue_proc (const BUILDVALUE_PROC_NODE * ptr);
 static int xts_sizeof_mergelist_proc (const MERGELIST_PROC_NODE * ptr);
-static int xts_sizeof_hashjoin_proc (const HASHJOIN_PROC_NODE * ptr);
+static int xts_sizeof_hashbuild_proc (const HASHBUILD_PROC_NODE * ptr);
 static int xts_sizeof_ls_merge_info (const QFILE_LIST_MERGE_INFO * ptr);
 static int xts_sizeof_upddel_class_info (const UPDDEL_CLASS_INFO * upd_cls);
 static int xts_sizeof_update_assignment (const UPDATE_ASSIGNMENT * assign);
@@ -258,7 +261,7 @@ static int xts_sizeof_access_spec_type (const ACCESS_SPEC_TYPE * ptr);
 static int xts_sizeof_indx_info (const INDX_INFO * ptr);
 static int xts_sizeof_decided_compare (const DOMAIN_COMPARE * compare);
 static int xts_sizeof_compare (const TP_DOMAIN * lhs, const TP_DOMAIN * rhs);
-static int xts_sizeof_hash_join_keys (const HASHJOIN_PROC_NODE * node);
+static int xts_sizeof_hash_probe_keys (const HASH_PROBE_SPEC_TYPE * spec);
 static int xts_sizeof_coercion_plan (const DOMAIN_COERCION_PLAN * plan);
 static int xts_sizeof_accumulator_plan (const DOMAIN_ACCUMULATOR_PLAN * plan);
 static int xts_sizeof_analytic_offsets (const BUILDLIST_PROC_NODE * node);
@@ -271,6 +274,7 @@ static int xts_sizeof_showstmt_spec_type (const SHOWSTMT_SPEC_TYPE * ptr);
 static int xts_sizeof_set_spec_type (const SET_SPEC_TYPE * ptr);
 static int xts_sizeof_method_spec_type (const METHOD_SPEC_TYPE * ptr);
 static int xts_sizeof_dblink_spec_type (const DBLINK_SPEC_TYPE * ptr);
+static int xts_sizeof_hash_probe_spec_type (const HASH_PROBE_SPEC_TYPE * ptr);
 static int xts_sizeof_json_table_column_behavior (const json_table_column_behavior * behavior);
 static int xts_sizeof_list_id (const QFILE_LIST_ID * ptr);
 static int xts_sizeof_val_list (const VAL_LIST * ptr);
@@ -334,7 +338,12 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
     + sizeof (int)		/* xasl->n_oid_list */
     + sizeof (OID) * xasl_tree->n_oid_list	/* xasl->class_oid_list */
     + sizeof (int) * xasl_tree->n_oid_list	/* xasl->class_locks */
-    + sizeof (int) * xasl_tree->n_oid_list;	/* xasl->tcard_list */
+    + sizeof (int) * xasl_tree->n_oid_list	/* xasl->tcard_list */
+    + sizeof (int)		/* xasl->stmt_flags */
+    + sizeof (int)		/* xasl->n_write_oid_list */
+    + sizeof (OID) * xasl_tree->n_write_oid_list	/* xasl->write_class_oid_list */
+    + sizeof (int)		/* xasl->n_read_oid_list */
+    + sizeof (OID) * xasl_tree->n_read_oid_list;	/* xasl->read_class_oid_list */
 
   offset = sizeof (int)		/* [size of header data] */
     + header_size		/* [header data] */
@@ -346,6 +355,7 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
   xts_reserve_location_in_stream (offset);
 
   xts_id_serial = 0;
+  xts_Has_sp_call = false;
 
 #if !defined(NDEBUG)
   /* suppress valgrind UMW error */
@@ -381,6 +391,17 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
   for (i = 0; i < xasl_tree->n_oid_list; i++)
     {
       p = or_pack_int (p, xasl_tree->tcard_list[i]);
+    }
+  p = or_pack_int (p, xasl_tree->stmt_flags | (xts_Has_sp_call ? XASL_STMT_HAS_SP_CALL : 0));
+  p = or_pack_int (p, xasl_tree->n_write_oid_list);
+  for (i = 0; i < xasl_tree->n_write_oid_list; i++)
+    {
+      p = or_pack_oid (p, &xasl_tree->write_class_oid_list[i]);
+    }
+  p = or_pack_int (p, xasl_tree->n_read_oid_list);
+  for (i = 0; i < xasl_tree->n_read_oid_list; i++)
+    {
+      p = or_pack_oid (p, &xasl_tree->read_class_oid_list[i]);
     }
 
   /* set body size of new XASL format */
@@ -1684,13 +1705,15 @@ xts_save_db_value (const DB_VALUE * value)
   size = xts_sizeof_db_value (value);
   if (size == ER_FAILED)
     {
-      return ER_FAILED;
+      offset = ER_FAILED;
+      goto end;
     }
 
   offset = xts_reserve_location_in_stream (size);
   if (offset == ER_FAILED || xts_mark_ptr_visited (value, offset) == ER_FAILED)
     {
-      return ER_FAILED;
+      offset = ER_FAILED;
+      goto end;
     }
 
   if (size <= (int) OR_ALIGNED_BUF_SIZE (a_buf))
@@ -1703,7 +1726,8 @@ xts_save_db_value (const DB_VALUE * value)
       if (buf_p == NULL)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
-	  return ER_FAILED;
+	  offset = ER_FAILED;
+	  goto end;
 	}
 
       is_buf_alloced = true;
@@ -1724,6 +1748,7 @@ end:
     {
       free_and_init (buf_p);
     }
+  pr_clear_compressed_string ((DB_VALUE *) value);
 
   return offset;
 }
@@ -2932,6 +2957,37 @@ xts_save_key_val_array (const KEY_VAL_RANGE * key_val_array, int nelements)
   return offset;
 }
 
+/* CBRD-27993: -1 for no key, else the slot count, the slots and their domains */
+static char *
+xts_process_memoize_key (char *ptr, const SQ_KEY * key)
+{
+  int offset;
+
+  if (key == NULL)
+    {
+      return or_pack_int (ptr, -1);
+    }
+
+  ptr = or_pack_int (ptr, key->n_elements);
+  if (key->n_elements == 0)
+    {
+      return ptr;
+    }
+
+  offset = xts_save_db_value_array (key->dbv_array, key->n_elements);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+  for (int i = 0; i < key->n_elements; i++)
+    {
+      ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, key->domains[i], 0, 0);
+    }
+
+  return ptr;
+}
+
 static char *
 xts_process_sq_cache (char *ptr, const SQ_CACHE * sq_cache)
 {
@@ -3092,6 +3148,15 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
   /* owning predicate-operand regu of an uncorrelated scalar subquery (NULL -> offset 0);
    * source-pointer dedup re-aliases it to the predicate regu on unpack. */
   offset = xts_save_regu_variable (xasl->precomp_owner_regu);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  /* enclosing query block sharing precomputed aptr subqueries (NULL -> offset 0);
+   * visited-ptr dedup returns the parent's stream offset without recursion. */
+  offset = xts_save_xasl_node (xasl->precomp_parent);
   if (offset == ER_FAILED)
     {
       return NULL;
@@ -3343,8 +3408,8 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
       ptr = xts_process_mergelist_proc (ptr, &xasl->proc.mergelist);
       break;
 
-    case HASHJOIN_PROC:
-      ptr = xts_process_hashjoin_proc (ptr, &xasl->proc.hashjoin);
+    case HASHBUILD_PROC:
+      ptr = xts_process_hashbuild_proc (ptr, &xasl->proc.hashbuild);
       break;
 
     case CONNECTBY_PROC:
@@ -3424,6 +3489,12 @@ xts_process_xasl_node (char *ptr, const XASL_NODE * xasl)
   ptr = or_pack_int (ptr, offset);
 
   ptr = xts_process_sq_cache (ptr, xasl->sq_cache);
+  if (ptr == NULL)
+    {
+      return NULL;
+    }
+
+  ptr = xts_process_memoize_key (ptr, xasl->memoize_key);
   if (ptr == NULL)
     {
       return NULL;
@@ -3635,6 +3706,7 @@ xts_process_buildlist_proc (char *ptr, const BUILDLIST_PROC_NODE * build_list_pr
   ptr = or_pack_int (ptr, build_list_proc->g_hash_eligible);
 
   ptr = or_pack_int (ptr, build_list_proc->g_first_tuple);
+  ptr = or_pack_int (ptr, build_list_proc->g_order_free);
   ptr = or_pack_int (ptr, build_list_proc->g_hkey_size);
 
   offset = xts_save_regu_variable_list (build_list_proc->g_hk_scan_regu_list);
@@ -3853,56 +3925,20 @@ xts_process_mergelist_proc (char *ptr, const MERGELIST_PROC_NODE * merge_list_in
 }
 
 /*
- * xts_process_hashjoin_proc () -
+ * xts_process_hashbuild_proc () -
  *   return: The buffer pointer after the packed XASL node.
  *   ptr(in): The buffer pointer where the XASL node should be packed.
  *   node_p(in): The pointer to the XASL node that should be packed.
  */
 static char *
-xts_process_hashjoin_proc (char *ptr, const HASHJOIN_PROC_NODE * node_p)
+xts_process_hashbuild_proc (char *ptr, const HASHBUILD_PROC_NODE * node_p)
 {
-  int offset;
-
-  /* outer */
-  offset = xts_save_xasl_node (node_p->outer.xasl);
-  if (offset == ER_FAILED)
-    {
-      return NULL;
-    }
-  ptr = or_pack_int (ptr, offset);
-
-  offset = xts_save_regu_variable_list (node_p->outer.regu_list_pred);
-  if (offset == ER_FAILED)
-    {
-      return NULL;
-    }
-  ptr = or_pack_int (ptr, offset);
-
-  /* inner */
-  offset = xts_save_xasl_node (node_p->inner.xasl);
-  if (offset == ER_FAILED)
-    {
-      return NULL;
-    }
-  ptr = or_pack_int (ptr, offset);
-
-  offset = xts_save_regu_variable_list (node_p->inner.regu_list_pred);
-  if (offset == ER_FAILED)
-    {
-      return NULL;
-    }
-  ptr = or_pack_int (ptr, offset);
-
-  /* merge_info */
-  ptr = xts_process_ls_merge_info (ptr, &node_p->merge_info);
-  if (ptr == NULL)
-    {
-      return NULL;
-    }
-
-  ptr = or_pack_int (ptr, node_p->has_ineligible ? 1 : 0);
-
-  return xts_pack_hash_join_keys (ptr, node_p);
+  ptr = or_pack_int (ptr, node_p->key_cnt);
+  ptr = or_pack_int (ptr, (int) node_p->join_type);
+  ptr = or_pack_int (ptr, node_p->has_during_join_pred ? 1 : 0);
+  ptr = or_pack_int (ptr, node_p->swapped ? 1 : 0);
+  ptr = or_pack_int64 (ptr, (INT64) node_p->mem_limit);
+  return ptr;
 }
 
 static char *
@@ -5117,6 +5153,10 @@ xts_process_access_spec_type (char *ptr, const ACCESS_SPEC_TYPE * access_spec)
       ptr = xts_process_dblink_spec_type (ptr, &ACCESS_SPEC_DBLINK_SPEC (access_spec));
       break;
 
+    case TARGET_HASH_PROBE:
+      ptr = xts_process_hash_probe_spec_type (ptr, &ACCESS_SPEC_HASH_PROBE_SPEC (access_spec));
+      break;
+
     default:
       xts_Xasl_errcode = ER_QPROC_INVALID_XASLNODE;
       return NULL;
@@ -5169,6 +5209,10 @@ xts_process_indx_info (char *ptr, const INDX_INFO * indx_info)
   ptr = or_pack_int (ptr, indx_info->orderby_skip);
 
   ptr = or_pack_int (ptr, indx_info->groupby_skip);
+
+  ptr = or_pack_int (ptr, indx_info->analytic_sort_cols);
+
+  ptr = or_pack_int (ptr, indx_info->analytic_desc_cols);
 
   ptr = or_pack_int (ptr, indx_info->use_iss);
 
@@ -5273,7 +5317,6 @@ xts_process_key_info (char *ptr, const KEY_INFO * key_info)
 
   ptr = or_pack_int (ptr, key_info->is_constant);
   ptr = or_pack_int (ptr, key_info->key_limit_reset);
-  ptr = or_pack_int (ptr, key_info->is_user_given_keylimit);
 
   offset = xts_save_regu_variable (key_info->key_limit_l);
   if (offset == ER_FAILED)
@@ -5751,6 +5794,38 @@ xts_process_dblink_spec_type (char *ptr, const DBLINK_SPEC_TYPE * dblink_spec)
 }
 
 static char *
+xts_process_hash_probe_spec_type (char *ptr, const HASH_PROBE_SPEC_TYPE * spec)
+{
+  int offset;
+
+  offset = xts_save_xasl_node (spec->build_xasl);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, (int) spec->join_type);
+  ptr = or_pack_int (ptr, spec->swapped ? 1 : 0);
+  ptr = or_pack_int (ptr, spec->key_cnt);
+
+  offset = xts_save_regu_variable_list (spec->probe_key_list);
+  if (offset == ER_FAILED)
+    {
+      return NULL;
+    }
+  ptr = or_pack_int (ptr, offset);
+
+  ptr = or_pack_int (ptr, spec->build_val_cnt);
+  for (int i = 0; i < spec->build_val_cnt; i++)
+    {
+      ptr = or_pack_int (ptr, spec->build_val_pos[i]);
+    }
+
+  return xts_pack_hash_probe_keys (ptr, spec);
+}
+
+static char *
 xts_process_list_id (char *ptr, const QFILE_LIST_ID * list_id)
 {
   /* is from client to server */
@@ -5798,8 +5873,13 @@ xts_process_regu_variable (char *ptr, const REGU_VARIABLE * regu_var)
 {
   int offset;
 
-  /* we prepend the domain before we pack the regu_variable */
-  ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, regu_var->domain, 0, 0);
+  /* the type, then the domain: a regu value list is a container of values, not a value, and carries none */
+  ptr = or_pack_int (ptr, regu_var->type);
+  assert ((regu_var->type == TYPE_REGU_VAR_LIST) == (regu_var->domain == NULL));
+  if (regu_var->type != TYPE_REGU_VAR_LIST)
+    {
+      ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, regu_var->domain, 0, 0);
+    }
 
   /* CBRD-27583: a value its consumer wants in another domain carries the domain it is read in and the mode */
   ptr = or_pack_int (ptr, xts_regu_converts (regu_var));
@@ -5808,8 +5888,6 @@ xts_process_regu_variable (char *ptr, const REGU_VARIABLE * regu_var)
       ptr = OR_PACK_DOMAIN_OBJECT_TO_OID (ptr, regu_var->original_domain, 0, 0);
       ptr = or_pack_int (ptr, regu_var->conv_mode);
     }
-
-  ptr = or_pack_int (ptr, regu_var->type);
 
   assert (!REGU_VARIABLE_IS_FLAGED (regu_var, REGU_VARIABLE_FETCH_ALL_CONST));
   assert (!REGU_VARIABLE_IS_FLAGED (regu_var, REGU_VARIABLE_FETCH_NOT_CONST));
@@ -5889,6 +5967,7 @@ xts_pack_regu_variable_value (char *ptr, const REGU_VARIABLE * regu_var)
       break;
 
     case TYPE_SP:
+      xts_Has_sp_call = true;
       offset = xts_save_sp_type (regu_var->value.sp_ptr);
       if (offset == ER_FAILED)
 	{
@@ -5981,6 +6060,7 @@ static char *
 xts_process_db_value (char *ptr, const DB_VALUE * value)
 {
   ptr = or_pack_db_value (ptr, (DB_VALUE *) value);
+  pr_clear_compressed_string ((DB_VALUE *) value);
 
   return ptr;
 }
@@ -6564,6 +6644,7 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
   size += xts_sizeof_orderbynum_bounds (xasl->ordbynum_pred);
 
   size += PTR_SIZE;		/* precomp_owner_regu offset */
+  size += PTR_SIZE;		/* precomp_parent offset */
 
   size += OR_INT_SIZE;		/* number of access specs in spec_list */
   for (access_spec = xasl->spec_list; access_spec; access_spec = access_spec->next)
@@ -6626,8 +6707,8 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
       size += tmp_size;
       break;
 
-    case HASHJOIN_PROC:
-      tmp_size = xts_sizeof_hashjoin_proc (&xasl->proc.hashjoin);
+    case HASHBUILD_PROC:
+      tmp_size = xts_sizeof_hashbuild_proc (&xasl->proc.hashbuild);
       if (tmp_size == ER_FAILED)
 	{
 	  return ER_FAILED;
@@ -6718,10 +6799,16 @@ xts_sizeof_xasl_node (const XASL_NODE * xasl)
 	   + PTR_SIZE		/* next */
 	   + OR_INT_SIZE	/* sq_cache_n_elements */
 	   + PTR_SIZE		/* sq_cache */
+	   + OR_INT_SIZE	/* memoize key n_elements */
+	   + PTR_SIZE		/* memoize key slots */
 	   + OR_INT_SIZE);	/* parallelism */
   for (int i = 0; xasl->sq_cache != NULL && i < xasl->sq_cache->sq_key_struct->n_elements; i++)
     {
       size += or_packed_domain_size (xasl->sq_cache->sq_key_struct->domains[i], 0);	/* sq_cache key domains */
+    }
+  for (int i = 0; xasl->memoize_key != NULL && i < xasl->memoize_key->n_elements; i++)
+    {
+      size += or_packed_domain_size (xasl->memoize_key->domains[i], 0);	/* memoize key domains */
     }
 
   return size;
@@ -6834,6 +6921,7 @@ xts_sizeof_buildlist_proc (const BUILDLIST_PROC_NODE * build_list)
 	   + OR_INT_SIZE	/* g_with_rollup */
 	   + OR_INT_SIZE	/* g_hash_eligible */
 	   + OR_INT_SIZE	/* g_first_tuple */
+	   + OR_INT_SIZE	/* g_order_free */
 	   + OR_INT_SIZE	/* g_hkey_size */
 	   + OR_INT_SIZE	/* g_func_count */
 	   + PTR_SIZE		/* g_agg_list */
@@ -6945,36 +7033,32 @@ xts_sizeof_mergelist_proc (const MERGELIST_PROC_NODE * merge_list_info)
 }
 
 /*
- * xts_sizeof_hashjoin_proc () -
+ * xts_sizeof_hashbuild_proc () -
  *   return: The size required for the XASL node to be packed.
  *   node_p(in): The pointer to the XASL node that should be packed.
  */
 static int
-xts_sizeof_hashjoin_proc (const HASHJOIN_PROC_NODE * node_p)
+xts_sizeof_hashbuild_proc (const HASHBUILD_PROC_NODE * node_p)
 {
-  ACCESS_SPEC_TYPE *spec = NULL;
+  (void) node_p;
+  return 4 * OR_INT_SIZE + OR_BIGINT_ALIGNED_SIZE;
+}
+
+static int
+xts_sizeof_hash_probe_spec_type (const HASH_PROBE_SPEC_TYPE * spec)
+{
   int size = 0;
   int tmp_size = 0;
 
-  /* outer */
-  size += (PTR_SIZE		/* Offset of outer.xasl. */
-	   + PTR_SIZE);		/* Offset of outer.regu_list_pred */
+  size += PTR_SIZE;		/* build_xasl */
+  size += OR_INT_SIZE;		/* join_type */
+  size += OR_INT_SIZE;		/* swapped */
+  size += OR_INT_SIZE;		/* key_cnt */
+  size += PTR_SIZE;		/* probe_key_list */
+  size += OR_INT_SIZE;		/* build_val_cnt */
+  size += spec->build_val_cnt * OR_INT_SIZE;	/* build_val_pos */
 
-  /* inner */
-  size += (PTR_SIZE		/* Offset of inner.xasl */
-	   + PTR_SIZE);		/* Offset of inner.regu_list_pred */
-
-  /* merge_info */
-  tmp_size = xts_sizeof_ls_merge_info (&node_p->merge_info);
-  if (tmp_size == ER_FAILED)
-    {
-      return ER_FAILED;
-    }
-  size += tmp_size;
-
-  size += OR_INT_SIZE;		/* has_ineligible */
-
-  tmp_size = xts_sizeof_hash_join_keys (node_p);
+  tmp_size = xts_sizeof_hash_probe_keys (spec);
   if (tmp_size == ER_FAILED)
     {
       return ER_FAILED;
@@ -7544,6 +7628,15 @@ xts_sizeof_access_spec_type (const ACCESS_SPEC_TYPE * access_spec)
       size += tmp_size;
       break;
 
+    case TARGET_HASH_PROBE:
+      tmp_size = xts_sizeof_hash_probe_spec_type (&ACCESS_SPEC_HASH_PROBE_SPEC (access_spec));
+      if (tmp_size == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      size += tmp_size;
+      break;
+
     case TARGET_JSON_TABLE:
       tmp_size = xts_sizeof (ACCESS_SPEC_JSON_TABLE_SPEC (access_spec));
       if (tmp_size == ER_FAILED)
@@ -7598,6 +7691,8 @@ xts_sizeof_indx_info (const INDX_INFO * indx_info)
 	   + OR_INT_SIZE	/* use_desc_index */
 	   + OR_INT_SIZE	/* orderby_skip */
 	   + OR_INT_SIZE	/* groupby_skip */
+	   + OR_INT_SIZE	/* analytic_sort_cols */
+	   + OR_INT_SIZE	/* analytic_desc_cols */
 	   + OR_INT_SIZE	/* use_iss boolean (int) */
 	   + OR_INT_SIZE	/* ils_prefix_len (int) */
 	   + OR_INT_SIZE	/* func_idx_col_id (int) */
@@ -7773,48 +7868,66 @@ xts_join_key_domain (const XASL_NODE * xasl, int pos, const XASL_NODE * other_xa
  *   execution; 1 decided), then per pair the two column domains, the sides' conversion kinds and whether a common
  *   domain holds the pair, that domain, and the comparison of the two values
  */
-static char *
-xts_pack_hash_join_keys (char *ptr, const HASHJOIN_PROC_NODE * node)
+static bool
+xts_resolve_hash_probe_key_pair (const HASH_PROBE_SPEC_TYPE * spec, int key_idx, REGU_VARIABLE_LIST probe_node,
+				 TP_DOMAIN ** probe_own_out, TP_DOMAIN ** build_own_out, TP_DOMAIN ** probe_dec_out,
+				 TP_DOMAIN ** build_dec_out)
 {
-  const QFILE_LIST_MERGE_INFO *info = &node->merge_info;
-  bool fixed = info->ls_column_cnt > 0;
-  for (int i = 0; i < info->ls_column_cnt && fixed; i++)
+  const TP_DOMAIN *probe_own = (probe_node != NULL) ? probe_node->value.domain : NULL;
+  const TP_DOMAIN *build_own =
+    (spec->build_xasl != NULL) ? domain_output_column (spec->build_xasl->outptr_list, key_idx) : NULL;
+
+  if (probe_own == NULL || build_own == NULL || domain_is_variable (probe_own) || domain_is_variable (build_own))
     {
-      fixed =
-	xts_join_key_domain (node->outer.xasl, info->ls_outer_column[i], node->inner.xasl,
-			     info->ls_inner_column[i]) != NULL
-	&& xts_join_key_domain (node->inner.xasl, info->ls_inner_column[i], node->outer.xasl,
-				info->ls_outer_column[i]) != NULL;
+      return false;
+    }
+
+  const TP_DOMAIN *probe_dec = probe_own;
+  const TP_DOMAIN *build_dec = build_own;
+  if (TP_DOMAIN_TYPE (probe_own) == DB_TYPE_NULL && TP_DOMAIN_TYPE (build_own) != DB_TYPE_NULL)
+    {
+      probe_dec = build_own;
+    }
+  else if (TP_DOMAIN_TYPE (build_own) == DB_TYPE_NULL && TP_DOMAIN_TYPE (probe_own) != DB_TYPE_NULL)
+    {
+      build_dec = probe_own;
+    }
+
+  *probe_own_out = (TP_DOMAIN *) domain_key_value_domain (probe_own);
+  *build_own_out = (TP_DOMAIN *) domain_key_value_domain (build_own);
+  *probe_dec_out = (TP_DOMAIN *) domain_key_value_domain (probe_dec);
+  *build_dec_out = (TP_DOMAIN *) domain_key_value_domain (build_dec);
+  return true;
+}
+
+static char *
+xts_pack_hash_probe_keys (char *ptr, const HASH_PROBE_SPEC_TYPE * spec)
+{
+  bool fixed = (spec->key_cnt > 0 && spec->build_xasl != NULL);
+  REGU_VARIABLE_LIST pnode = spec->probe_key_list;
+  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = (pnode != NULL) ? pnode->next : NULL)
+    {
+      TP_DOMAIN *po, *bo, *pd, *bd;
+      fixed = xts_resolve_hash_probe_key_pair (spec, i, pnode, &po, &bo, &pd, &bd);
     }
   ptr = or_pack_int (ptr, fixed ? 1 : 0);
-  bool coerce = false;
-  for (int i = 0; i < info->ls_column_cnt && fixed; i++)
+  pnode = spec->probe_key_list;
+  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = pnode->next)
     {
-      /* the server reads an OBJECT column's domain as OID (OR_PACK_DOMAIN_OBJECT_TO_OID) */
-      TP_DOMAIN *outer =
-	(TP_DOMAIN *)
-	domain_key_value_domain (xts_join_key_domain (node->outer.xasl, info->ls_outer_column[i], node->inner.xasl,
-						      info->ls_inner_column[i]));
-      TP_DOMAIN *inner =
-	(TP_DOMAIN *)
-	domain_key_value_domain (xts_join_key_domain (node->inner.xasl, info->ls_inner_column[i], node->outer.xasl,
-						      info->ls_outer_column[i]));
-      TP_DOMAIN *outer_own =
-	(TP_DOMAIN *) domain_key_value_domain (domain_list_column_of (node->outer.xasl, info->ls_outer_column[i]));
-      TP_DOMAIN *inner_own =
-	(TP_DOMAIN *) domain_key_value_domain (domain_list_column_of (node->inner.xasl, info->ls_inner_column[i]));
-      const TP_DOMAIN *common;
+      TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
+      const TP_DOMAIN *common = NULL;
+      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
-      if (domain_decide_hash_join_key (outer, inner, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+
+      (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return NULL;
 	}
-      /* the lists open with the columns' own domains, a NULL-typed one included (decided as the other side's above:
-       * its values match no row, hjoin_fetch_key skips a NULL key) */
-      ptr = or_pack_domain (ptr, outer_own, 0, 0);
-      ptr = or_pack_domain (ptr, inner_own, 0, 0);
+      ptr = or_pack_domain (ptr, probe_own, 0, 0);
+      ptr = or_pack_domain (ptr, build_own, 0, 0);
       ptr = or_pack_int (ptr, conv_kind[0] | (conv_kind[1] << 8) | ((common != NULL ? 1 : 0) << 16));
       if (common != NULL)
 	{
@@ -7826,46 +7939,34 @@ xts_pack_hash_join_keys (char *ptr, const HASHJOIN_PROC_NODE * node)
 }
 
 static int
-xts_sizeof_hash_join_keys (const HASHJOIN_PROC_NODE * node)
+xts_sizeof_hash_probe_keys (const HASH_PROBE_SPEC_TYPE * spec)
 {
-  const QFILE_LIST_MERGE_INFO *info = &node->merge_info;
-  bool fixed = info->ls_column_cnt > 0;
-  for (int i = 0; i < info->ls_column_cnt && fixed; i++)
+  bool fixed = (spec->key_cnt > 0 && spec->build_xasl != NULL);
+  REGU_VARIABLE_LIST pnode = spec->probe_key_list;
+  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = (pnode != NULL) ? pnode->next : NULL)
     {
-      fixed =
-	xts_join_key_domain (node->outer.xasl, info->ls_outer_column[i], node->inner.xasl,
-			     info->ls_inner_column[i]) != NULL
-	&& xts_join_key_domain (node->inner.xasl, info->ls_inner_column[i], node->outer.xasl,
-				info->ls_outer_column[i]) != NULL;
+      TP_DOMAIN *po, *bo, *pd, *bd;
+      fixed = xts_resolve_hash_probe_key_pair (spec, i, pnode, &po, &bo, &pd, &bd);
     }
   int size = OR_INT_SIZE;
-  bool coerce = false;
-  for (int i = 0; i < info->ls_column_cnt && fixed; i++)
+  pnode = spec->probe_key_list;
+  for (int i = 0; i < spec->key_cnt && fixed; i++, pnode = pnode->next)
     {
-      /* the server reads an OBJECT column's domain as OID (OR_PACK_DOMAIN_OBJECT_TO_OID) */
-      TP_DOMAIN *outer =
-	(TP_DOMAIN *)
-	domain_key_value_domain (xts_join_key_domain (node->outer.xasl, info->ls_outer_column[i], node->inner.xasl,
-						      info->ls_inner_column[i]));
-      TP_DOMAIN *inner =
-	(TP_DOMAIN *)
-	domain_key_value_domain (xts_join_key_domain (node->inner.xasl, info->ls_inner_column[i], node->outer.xasl,
-						      info->ls_outer_column[i]));
-      TP_DOMAIN *outer_own =
-	(TP_DOMAIN *) domain_key_value_domain (domain_list_column_of (node->outer.xasl, info->ls_outer_column[i]));
-      TP_DOMAIN *inner_own =
-	(TP_DOMAIN *) domain_key_value_domain (domain_list_column_of (node->inner.xasl, info->ls_inner_column[i]));
-      const TP_DOMAIN *common;
+      TP_DOMAIN *probe_own = NULL, *build_own = NULL, *probe_dec = NULL, *build_dec = NULL;
+      const TP_DOMAIN *common = NULL;
+      bool coerce = false;
       int conv_kind[2];
       DOMAIN_COMPARE compare;
-      if (domain_decide_hash_join_key (outer, inner, &coerce, &common, conv_kind, &compare) != NO_ERROR)
+
+      (void) xts_resolve_hash_probe_key_pair (spec, i, pnode, &probe_own, &build_own, &probe_dec, &build_dec);
+      if (domain_decide_hash_join_key (probe_dec, build_dec, &coerce, &common, conv_kind, &compare) != NO_ERROR)
 	{
 	  xts_Xasl_errcode = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return ER_FAILED;
 	}
-      size += or_packed_domain_size (outer_own, 0) + or_packed_domain_size (inner_own, 0) + OR_INT_SIZE
-	+ (common !=
-	   NULL ? or_packed_domain_size ((TP_DOMAIN *) common, 0) : 0) + xts_sizeof_decided_compare (&compare);
+      size += or_packed_domain_size (probe_own, 0) + or_packed_domain_size (build_own, 0) + OR_INT_SIZE
+	+ (common != NULL ? or_packed_domain_size ((TP_DOMAIN *) common, 0) : 0)
+	+ xts_sizeof_decided_compare (&compare);
     }
   return size;
 }
@@ -7969,9 +8070,8 @@ static void
 xts_plan_aggregate (const AGGREGATE_TYPE * aggregate, DOMAIN_ACCUMULATOR_PLAN * plan)
 {
   const TP_DOMAIN *argument = xts_argument_domain (aggregate->operands != NULL ? &aggregate->operands->value : NULL);
-  domain_plan_aggregate_accumulator (aggregate->function, aggregate->opr_dbtype,
-				     domain_key_value_domain (aggregate->domain), domain_key_value_domain (argument),
-				     plan);
+  domain_plan_aggregate_accumulator (aggregate->function, domain_key_value_domain (aggregate->domain),
+				     domain_key_value_domain (argument), plan);
 }
 
 /* an analytic function's accumulator plan (domain_plan_analytic_accumulator), from its domain and its argument's */
@@ -8232,7 +8332,6 @@ xts_sizeof_key_info (const KEY_INFO * key_info)
 	   + PTR_SIZE		/* key_vals */
 	   + OR_INT_SIZE	/* is_constant */
 	   + OR_INT_SIZE	/* key_limit_reset */
-	   + OR_INT_SIZE	/* is_user_given_keylimit */
 	   + PTR_SIZE		/* key_limit_l */
 	   + PTR_SIZE);		/* key_limit_u */
 
@@ -8511,10 +8610,9 @@ xts_sizeof_regu_variable (const REGU_VARIABLE * regu_var)
       return 0;
     }
 
-  /* we prepend the domain before we pack the regu_variable */
-  size += (or_packed_domain_size (regu_var->domain, 0)	/* domain */
+  size += (OR_INT_SIZE		/* type */
+	   + (regu_var->type != TYPE_REGU_VAR_LIST ? or_packed_domain_size (regu_var->domain, 0) : 0)	/* domain */
 	   + OR_INT_SIZE	/* converts */
-	   + OR_INT_SIZE	/* type */
 	   + OR_INT_SIZE	/* flags */
 	   + PTR_SIZE		/* vfetch_to */
 	   + PTR_SIZE);		/* REGU_VARIABLE_XASL */

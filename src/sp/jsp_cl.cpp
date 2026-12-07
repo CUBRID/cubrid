@@ -68,6 +68,7 @@
 #include "string_buffer.hpp"
 #include "db_value_printer.hpp"
 #include "execute_statement.h"
+#include "sp_context_rules.hpp"
 
 #define PT_NODE_SP_NAME(node) \
   (((node)->info.sp.name == NULL) ? "" : \
@@ -134,11 +135,18 @@ static int jsp_check_overflow_args (PARSER_CONTEXT *parser, PT_NODE *node, int n
 static int jsp_check_out_param_in_query (PARSER_CONTEXT *parser, PT_NODE *node, int arg_mode);
 static int jsp_check_param_type_supported  (DB_TYPE type, int mode);
 
-static int drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type);
-static int drop_stored_procedure_code (const char *name);
+static int jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement,
+    bool is_system_generated);
+static int drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_system_generated);
+static int replace_stored_procedure (SP_INFO &sp_info);
+static int check_stored_procedure_modifiable (const char *name, SP_TYPE_ENUM expected_type, MOP *sp_mop_p,
+    MOP *owner_p, bool allow_system_generated, bool is_replace);
+static int drop_stored_procedure_args (MOP sp_mop);
+static int drop_stored_procedure_code (MOP sp_mop);
 
 static int jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, std::string &out);
 static int check_execute_authorization (const MOP sp_obj, const DB_AUTH au_type);
+static const char *jsp_pl_call_name (PARSER_CONTEXT *parser, PT_NODE *node);
 
 extern bool ssl_client;
 
@@ -325,6 +333,138 @@ jsp_check_out_param_in_query (PARSER_CONTEXT *parser, PT_NODE *node, int arg_mod
 	}
     }
 
+  return error;
+}
+
+/*
+ * jsp_check_out_args_of_call - check the arguments for the OUT and IN OUT parameters of a CALL statement
+ *   return: error code
+ *   parser(in): parser context
+ *   node(in): a PT_METHOD_CALL node of a CALL statement that calls a stored procedure or function
+ *
+ * Note: An argument for an OUT or IN OUT parameter must be a bind variable, a ? or a csql :name.
+ *       A ? is rejected too when a USING clause binds it, since USING binds IN values only.
+ *       That is PL/CSQL EXECUTE IMMEDIATE and a SQL EXECUTE.
+ *       This runs in the semantic check so that CREATE TRIGGER and PREPARE fail early,
+ *       and before hostvar_late_binding turns a ? into a value.
+ *       A SQL EXECUTE is checked at each EXECUTE, not at its PREPARE.
+ *       A statement already prepared or a trigger action already compiled is not checked again
+ *       when the procedure is redefined.
+ */
+
+int
+jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
+{
+  assert (node != NULL && node->node_type == PT_METHOD_CALL);
+
+  PT_NODE *method_name_node = node->info.method_call.method_name;
+  const char *name;
+  if (PT_NAME_RESOLVED (method_name_node))
+    {
+      int custom_print_saved = parser->custom_print;
+      parser->custom_print |= PT_SUPPRESS_QUOTES;
+      parser->custom_print &= ~PT_PRINT_QUOTES;
+      name = parser_print_tree (parser, method_name_node);
+      parser->custom_print = custom_print_saved;
+    }
+  else
+    {
+      name = PT_NAME_ORIGINAL (method_name_node);
+    }
+
+  MOP mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
+  if (mop_p == NULL)
+    {
+      /* A missing procedure or EXECUTE privilege is reported when the statement runs. */
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  int save;
+  AU_SAVE_AND_DISABLE (save);
+
+  /* If the catalog cannot be read, the check is skipped and the statement fails when it runs. */
+  int error = NO_ERROR;
+  bool unreadable = false;
+  DB_VALUE args_val;
+  db_make_null (&args_val);
+  if (db_get (mop_p, SP_ATTR_ARGS, &args_val) != NO_ERROR)
+    {
+      unreadable = true;
+    }
+  else if (!DB_IS_NULL (&args_val))
+    {
+      DB_SET *param_set = db_get_set (&args_val);
+      int num_params = set_size (param_set);
+
+      /* Too many arguments are reported as a count error when the statement runs. */
+      PT_NODE *arg = node->info.method_call.arg_list;
+      if (pt_length_of_list (arg) > num_params)
+	{
+	  arg = NULL;
+	}
+
+      for (int i = 0; i < num_params && arg != NULL; i++, arg = arg->next)
+	{
+	  DB_VALUE param_val, mode_val;
+	  if (set_get_element (param_set, i, &param_val) != NO_ERROR)
+	    {
+	      unreadable = true;
+	      break;
+	    }
+
+	  MOP param_mop = db_get_object (&param_val);
+	  bool read_ok = (param_mop != NULL && db_get (param_mop, SP_ARG_ATTR_MODE, &mode_val) == NO_ERROR);
+	  db_value_clear (&param_val);
+	  if (!read_ok)
+	    {
+	      unreadable = true;
+	      break;
+	    }
+
+	  int mode = db_get_int (&mode_val);
+	  if (mode == SP_MODE_IN)
+	    {
+	      continue;
+	    }
+
+	  bool in_only_bind = false;
+	  if (PT_IS_HOSTVAR (arg) && parser->flag.is_in_only_bind)
+	    {
+	      in_only_bind = true;
+	    }
+	  else if (PT_IS_HOSTVAR (arg) || PT_IS_PARAMETER (arg))
+	    {
+	      continue;
+	    }
+
+	  /* Show the unique name from the catalog, as jsp_check_out_param_in_query does. */
+	  char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1] = { '\0' };
+	  const char *shown_name = jsp_get_unique_name (mop_p, unique_name, DB_MAX_IDENTIFIER_LENGTH);
+	  if (shown_name == NULL)
+	    {
+	      er_clear ();
+	      shown_name = name;
+	    }
+
+	  int msg_no = MSGCAT_SEMANTIC_SP_OUT_ARG_NOT_BIND_VARIABLE;
+	  if (in_only_bind)
+	    {
+	      msg_no = MSGCAT_SEMANTIC_SP_IN_BIND_TO_OUT_PARAM;
+	    }
+	  PT_ERRORmf3 (parser, arg, MSGCAT_SET_PARSER_SEMANTIC, msg_no, i + 1, shown_name,
+		       (mode == SP_MODE_OUT) ? "OUT" : "IN OUT");
+	  error = ER_PT_SEMANTIC;
+	  break;
+	}
+    }
+  db_value_clear (&args_val);
+  if (unreadable)
+    {
+      er_clear ();
+    }
+
+  AU_RESTORE (save);
   return error;
 }
 
@@ -548,6 +688,167 @@ jsp_is_sp_parallel_eligible (const char *name)
 #endif
 }
 
+/*
+ * jsp_is_sp_deterministic - whether the stored function a call node names is declared DETERMINISTIC
+ *   return: true only with the DETERMINISTIC declaration; a lookup failure is false and raises no error
+ *   node(in): PT_METHOD_CALL of a stored procedure or function
+ *
+ * Note: the result reuse check (memoize, correlated subquery cache) reads it from the parse tree, in CS and SA
+ *       alike (CBRD-27993).
+ */
+bool
+jsp_is_sp_deterministic (PARSER_CONTEXT *parser, PT_NODE *node)
+{
+  DB_OBJECT *mop_p;
+  DB_VALUE directive_val;
+  int save;
+  bool deterministic = false;
+  const char *name = jsp_pl_call_name (parser, node);
+
+  if (name == NULL)
+    {
+      return false;
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+  er_stack_push ();
+
+  mop_p = jsp_find_stored_procedure (name, DB_AUTH_NONE);
+  if (mop_p != NULL && db_get (mop_p, SP_ATTR_DIRECTIVE, &directive_val) == NO_ERROR)
+    {
+      deterministic = (db_get_int (&directive_val) & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_DETERMINISTIC) != 0;
+    }
+
+  er_stack_pop ();
+  AU_RESTORE (save);
+
+  return deterministic;
+}
+
+bool
+jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type, std::vector<sp_arg_info> &params)
+{
+  DB_OBJECT *mop_p, *arg_mop_p;
+  DB_VALUE value, args, elem;
+  DB_SET *param_set;
+  int save, num_args = 0, i;
+  bool readable = false;
+  const char *name = jsp_pl_call_name (parser, node);
+
+  params.clear ();
+  return_type = DB_TYPE_NULL;
+  if (name == NULL)
+    {
+      return false;
+    }
+
+  db_make_null (&args);
+  db_make_null (&elem);
+
+  AU_SAVE_AND_DISABLE (save);
+  er_stack_push ();
+
+  mop_p = jsp_find_stored_procedure (name, DB_AUTH_EXECUTE);
+  if (mop_p == NULL || db_get (mop_p, SP_ATTR_RETURN_TYPE, &value) != NO_ERROR)
+    {
+      goto end;
+    }
+  return_type = (DB_TYPE) db_get_int (&value);
+  pr_clear_value (&value);
+
+  if (db_get (mop_p, SP_ATTR_ARG_COUNT, &value) != NO_ERROR)
+    {
+      goto end;
+    }
+  num_args = db_get_int (&value);
+  pr_clear_value (&value);
+
+  if (num_args > 0)
+    {
+      if (db_get (mop_p, SP_ATTR_ARGS, &args) != NO_ERROR)
+	{
+	  goto end;
+	}
+      param_set = db_get_set (&args);
+      for (i = 0; i < num_args; i++)
+	{
+	  sp_arg_info param;
+
+	  if (set_get_element (param_set, i, &elem) != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  arg_mop_p = db_get_object (&elem);
+	  if (arg_mop_p == NULL || db_get (arg_mop_p, SP_ARG_ATTR_MODE, &value) != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  param.mode = (SP_MODE_ENUM) db_get_int (&value);
+	  pr_clear_value (&value);
+
+	  if (db_get (arg_mop_p, SP_ARG_ATTR_DATA_TYPE, &value) != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  param.data_type = (DB_TYPE) db_get_int (&value);
+	  pr_clear_value (&value);
+
+	  if (db_get (arg_mop_p, SP_ARG_ATTR_ARG_NAME, &value) != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  if (!DB_IS_NULL (&value))
+	    {
+	      param.arg_name = db_get_string (&value);
+	    }
+	  pr_clear_value (&value);
+
+	  params.push_back (param);
+	  pr_clear_value (&elem);
+	}
+    }
+  readable = true;
+
+end:
+  pr_clear_value (&elem);
+  pr_clear_value (&args);
+  er_stack_pop ();
+  AU_RESTORE (save);
+
+  if (!readable)
+    {
+      params.clear ();
+      return_type = DB_TYPE_NULL;
+    }
+  return readable;
+}
+
+/* the catalog name of the routine a PT_METHOD_CALL calls */
+static const char *
+jsp_pl_call_name (PARSER_CONTEXT *parser, PT_NODE *node)
+{
+  PT_NODE *method_name_node = node->info.method_call.method_name;
+  const char *name;
+
+  if (method_name_node == NULL)
+    {
+      return NULL;
+    }
+  if (PT_NAME_RESOLVED (method_name_node))
+    {
+      int custom_print_saved = parser->custom_print;
+      parser->custom_print |= PT_SUPPRESS_QUOTES;
+      parser->custom_print &= ~PT_PRINT_QUOTES;
+      name = parser_print_tree (parser, method_name_node);
+      parser->custom_print = custom_print_saved;
+    }
+  else
+    {
+      name = PT_NAME_ORIGINAL (method_name_node);
+    }
+  return name;
+}
+
 MOP
 jsp_get_owner (MOP mop_p)
 {
@@ -706,6 +1007,34 @@ jsp_map_sp_type_to_pt_misc (SP_TYPE_ENUM sp_type)
     }
 }
 
+/*
+ * jsp_free_arguments () - free the argument values jsp_evaluate_arguments () made
+ *   arg_list(in): the argument list of the CALL
+ *   args(in/out): the argument values, emptied
+ */
+static void
+jsp_free_arguments (PT_NODE *arg_list, std::vector <std::reference_wrapper <DB_VALUE>> &args)
+{
+  PT_NODE *vc = arg_list;
+
+  for (int i = 0; i < (int) args.size () && vc != NULL; i++, vc = vc->next)
+    {
+      DB_VALUE &arg = args[i];
+
+      if (PT_IS_CONST (vc))
+	{
+	  /* the value belongs to the parse tree or the host variables, so free only the buffer packing it attached */
+	  pr_clear_compressed_string (&arg);
+	}
+      else
+	{
+	  db_value_clear (&arg);
+	  free (&arg);
+	}
+    }
+  args.clear ();
+}
+
 static int
 jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 			std::vector <std::reference_wrapper <DB_VALUE>> &args)
@@ -741,8 +1070,8 @@ jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 	  pt_evaluate_tree_having_serial (parser, vc, db_value, 1);
 	  if (pt_has_error (parser))
 	    {
-	      /* to maintain the list to free all the allocated */
 	      db_value_clear (db_value);
+	      free (db_value);
 	      goto exit_on_error;
 	    }
 	}
@@ -755,11 +1084,7 @@ jsp_evaluate_arguments (PARSER_CONTEXT *parser, PT_NODE *statement,
 
 exit_on_error:
 
-  for (DB_VALUE &val : args)
-    {
-      db_value_clear (&val);
-    }
-  args.clear ();
+  jsp_free_arguments (statement->info.method_call.arg_list, args);
 
   return ER_FAILED;
 }
@@ -813,6 +1138,8 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   if (error == NO_ERROR && locator_get_sig_interrupt () == 0)
     {
       std::vector <DB_VALUE> out_args;
+      sp_depth_guard sql_guard (sp_In_sql_depth, statement->info.method_call.call_or_expr == PT_IS_MTHD_EXPR);
+
       error = pl_call (sig, args, out_args, ret_value);
       if (error == NO_ERROR)
 	{
@@ -833,17 +1160,7 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	}
     }
 
-  PT_NODE *vc = statement->info.method_call.arg_list;
-  for (int i = 0; i < (int) args.size () && vc; i++)
-    {
-      if (!PT_IS_CONST (vc))
-	{
-	  DB_VALUE &arg = args[i];
-	  db_value_clear (&arg);
-	  free (&arg);
-	}
-      vc = vc->next;
-    }
+  jsp_free_arguments (statement->info.method_call.arg_list, args);
 
   if (error == NO_ERROR)
     {
@@ -907,7 +1224,7 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	  return er_errid ();
 	}
 
-      err = drop_stored_procedure (name, jsp_map_pt_misc_to_sp_type (type));
+      err = drop_stored_procedure (name, jsp_map_pt_misc_to_sp_type (type), false);
       if (err != NO_ERROR)
 	{
 	  break;
@@ -1024,6 +1341,94 @@ jsp_default_value_string (PARSER_CONTEXT *parser, PT_NODE *node, bool &is_null, 
 int
 jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
+  return jsp_create_stored_procedure_internal (parser, statement, false);
+}
+
+/*
+ * jsp_create_system_generated_procedure
+ *   return: if failed return error code else NO_ERROR
+ *   create_sql(in): a CREATE PROCEDURE statement
+ *
+ * Note: The procedure is marked as system generated, so users cannot see, alter or drop it.
+ */
+
+int
+jsp_create_system_generated_procedure (const char *create_sql)
+{
+  PARSER_CONTEXT *parser;
+  PT_NODE **statements;
+  PT_NODE *statement;
+  int err = NO_ERROR;
+
+  assert (create_sql != NULL);
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  statements = parser_parse_string_with_escapes (parser, create_sql, false);
+  if (statements == NULL || pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SYNTAX);
+      err = er_errid ();
+      goto end;
+    }
+
+  statement = statements[0];
+  if (statement == NULL || statement->node_type != PT_CREATE_STORED_PROCEDURE
+      || PT_NODE_SP_TYPE (statement) != PT_SP_PROCEDURE || statements[1] != NULL)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      err = ER_GENERIC_ERROR;
+      goto end;
+    }
+
+  /* store the user specified name in info.name.original, as statements from users get it */
+  parser_walk_tree (parser, statement, NULL, NULL, pt_set_user_specified_name, NULL);
+
+  statement = pt_compile (parser, statement);
+  if (statement == NULL || pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      err = er_errid ();
+      goto end;
+    }
+
+  err = jsp_create_stored_procedure_internal (parser, statement, true);
+
+end:
+  parser_free_parser (parser);
+
+  return err;
+}
+
+/*
+ * jsp_drop_system_generated_procedure
+ *   return: if failed return error code else NO_ERROR
+ *   name(in): name of a procedure that jsp_create_system_generated_procedure created
+ */
+
+int
+jsp_drop_system_generated_procedure (const char *name)
+{
+  return drop_stored_procedure (name, SP_TYPE_PROCEDURE, true);
+}
+
+/*
+ * jsp_create_stored_procedure_internal
+ *   return: if failed return error code else NO_ERROR
+ *   parser(in/out): parser environment
+ *   statement(in): a statement node
+ *   is_system_generated(in): mark the procedure as one the engine created
+ */
+
+static int
+jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement, bool is_system_generated)
+{
   const char *decl = NULL, *comment = NULL;
   char owner_name[DB_MAX_USER_LENGTH];
   owner_name[0] = '\0';
@@ -1048,6 +1453,8 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BLOCK_DDL_STMT, 0);
       return ER_BLOCK_DDL_STMT;
     }
+
+  sp_info.is_system_generated = is_system_generated;
 
   // check PL/CSQL's AUTHID with CURRENT_USER
   sp_info.directive = jsp_map_pt_to_sp_authid (PT_NODE_SP_AUTHID (statement));
@@ -1101,6 +1508,7 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
     {
       SP_ARG_INFO arg_info (sp_info.unique_name);
 
+      arg_info.is_system_generated = sp_info.is_system_generated;
       arg_info.index_of = param_count++;
       arg_info.arg_name = PT_NODE_SP_ARG_NAME (p);
       arg_info.data_type = pt_type_enum_to_db (p->type_enum);
@@ -1179,6 +1587,12 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	{
 	  decl = compile_response.java_signature.c_str ();
 	}
+      else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* kept, so the statement fails as aborted and the client ends the transaction too */
+	  err = ER_LK_UNILATERALLY_ABORTED;
+	  goto error_exit;
+	}
       else
 	{
 	  err = ER_SP_COMPILE_ERROR;
@@ -1207,7 +1621,6 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
     {
       goto error_exit;
     }
-  sp_info.created_time = *db_get_datetime (&current_datetime);
   sp_info.updated_time = *db_get_datetime (&current_datetime);
 
   /* check already exists */
@@ -1215,7 +1628,6 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
     {
       if (statement->info.sp.or_replace)
 	{
-	  /* drop existing stored procedure */
 	  err = tran_system_savepoint (SAVEPOINT_CREATE_STORED_PROC);
 	  if (err != NO_ERROR)
 	    {
@@ -1223,11 +1635,7 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	    }
 	  has_savepoint = true;
 
-	  err = drop_stored_procedure (sp_info.unique_name.data (), sp_info.sp_type);
-	  if (err != NO_ERROR)
-	    {
-	      goto error_exit;
-	    }
+	  err = replace_stored_procedure (sp_info);
 	}
       else
 	{
@@ -1235,8 +1643,12 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	  goto error_exit;
 	}
     }
+  else
+    {
+      sp_info.created_time = *db_get_datetime (&current_datetime);
+      err = sp_add_stored_procedure (sp_info);
+    }
 
-  err = sp_add_stored_procedure (sp_info);
   if (err != NO_ERROR)
     {
       goto error_exit;
@@ -1273,6 +1685,7 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       code_info.otype = compile_response.compiled_type;
       code_info.ocode = compile_response.compiled_code;
       code_info.owner = sp_info.owner;
+      code_info.is_system_generated = sp_info.is_system_generated ? 1 : 0;
 
       err = sp_add_stored_procedure_code (code_info);
       if (err != NO_ERROR)
@@ -1312,7 +1725,7 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   PT_MISC_TYPE type;
   SP_TYPE_ENUM real_type;
   MOP sp_mop = NULL, new_owner_mop = NULL, owner_mop = NULL;
-  DB_VALUE user_val, sp_type_val, sp_lang_val, target_cls_val;
+  DB_VALUE user_val, sp_type_val, sp_lang_val, target_cls_val, generated_val;
 
   assert (statement != NULL);
 
@@ -1357,6 +1770,19 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   if (sp_mop == NULL)
     {
       assert (er_errid () != NO_ERROR);
+      err = er_errid ();
+      goto error;
+    }
+
+  err = db_get (sp_mop, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+
+  if (1 == db_get_int (&generated_val))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_ALTER_NOT_ALLOWED_SYSTEM_GENERATED, 0);
       err = er_errid ();
       goto error;
     }
@@ -1430,6 +1856,12 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 	      goto error;
 	    }
 	  target_cls = db_get_string (&target_cls_val);
+	  if (target_cls == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	      err = er_errid ();
+	      goto error;
+	    }
 
 	  owner_str = sm_qualifier_name (name_str, downcase_owner_name, DB_MAX_USER_LENGTH);
 
@@ -1574,131 +2006,38 @@ jsp_check_stored_procedure_name (const char *str)
  *   return: Error code
  *   name(in): jsp name
  *   expected_type(in):
+ *   allow_system_generated(in): drop it even if the engine created it
  *
  * Note:
  */
 
 static int
-drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type)
+drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_system_generated)
 {
-  MOP sp_mop, arg_mop, owner, save_user;
-  DB_VALUE sp_type_val, arg_cnt_val, args_val, owner_val, generated_val, target_cls_val, lang_val, temp;
-  SP_TYPE_ENUM real_type;
-  std::string class_name;
-  const char *target_cls;
-  DB_SET *arg_set_p;
-  int save, i, arg_cnt, lang;
+  MOP sp_mop, owner, save_user;
+  int save;
   int err;
   char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   unique_name[0] = '\0';
 
   AU_SAVE_AND_DISABLE (save);
 
-  db_make_null (&args_val);
-  db_make_null (&owner_val);
-
-  sp_mop = jsp_find_stored_procedure (name, DB_AUTH_SELECT);
-  if (sp_mop == NULL)
-    {
-      assert (er_errid () != NO_ERROR);
-      err = er_errid ();
-      goto error;
-    }
-
-  err = db_get (sp_mop, SP_ATTR_OWNER, &owner_val);
-  if (err != NO_ERROR)
-    {
-      goto error;
-    }
-  owner = db_get_object (&owner_val);
-
-  if (!ws_is_same_object (owner, Au_user) && !au_is_dba_group_member (Au_user))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DDL_NOT_ALLOWED_PRIVILEGES, 1, "drop");
-      err = er_errid ();
-      goto error;
-    }
-
-  err = db_get (sp_mop, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val);
+  err = check_stored_procedure_modifiable (name, expected_type, &sp_mop, &owner, allow_system_generated, false);
   if (err != NO_ERROR)
     {
       goto error;
     }
 
-  if (1 == db_get_int (&generated_val))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DROP_NOT_ALLOWED_SYSTEM_GENERATED, 0);
-      err = er_errid ();
-      goto error;
-    }
-
-  err = db_get (sp_mop, SP_ATTR_SP_TYPE, &sp_type_val);
+  err = drop_stored_procedure_code (sp_mop);
   if (err != NO_ERROR)
     {
       goto error;
     }
 
-  real_type = (SP_TYPE_ENUM) db_get_int (&sp_type_val);
-  if (real_type != expected_type)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_INVALID_TYPE, 2, name,
-	      real_type == SP_TYPE_FUNCTION ? "FUNCTION" : "PROCEDURE");
-
-      err = er_errid ();
-      goto error;
-    }
-
-  // delete _db_stored_procedure_code
-
-  err = db_get (sp_mop, SP_ATTR_LANG, &lang_val);
+  err = drop_stored_procedure_args (sp_mop);
   if (err != NO_ERROR)
     {
       goto error;
-    }
-
-  lang = db_get_int (&lang_val);
-  if (lang == SP_LANG_PLCSQL)
-    {
-      err = db_get (sp_mop, SP_ATTR_TARGET_CLASS, &target_cls_val);
-      if (err != NO_ERROR)
-	{
-	  goto error;
-	}
-
-      target_cls = db_get_string (&target_cls_val);
-      err = drop_stored_procedure_code (target_cls);
-      if (err != NO_ERROR)
-	{
-	  goto error;
-	}
-    }
-
-  err = db_get (sp_mop, SP_ATTR_ARG_COUNT, &arg_cnt_val);
-  if (err != NO_ERROR)
-    {
-      goto error;
-    }
-
-  arg_cnt = db_get_int (&arg_cnt_val);
-
-  err = db_get (sp_mop, SP_ATTR_ARGS, &args_val);
-  if (err != NO_ERROR)
-    {
-      goto error;
-    }
-
-  arg_set_p = db_get_set (&args_val);
-
-  for (i = 0; i < arg_cnt; i++)
-    {
-      set_get_element (arg_set_p, i, &temp);
-      arg_mop = db_get_object (&temp);
-      err = obj_delete (arg_mop);
-      pr_clear_value (&temp);
-      if (err != NO_ERROR)
-	{
-	  goto error;
-	}
     }
 
   /* before deleting an object, all permissions are revoked. */
@@ -1731,25 +2070,66 @@ drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type)
 error:
   AU_RESTORE (save);
 
-  pr_clear_value (&args_val);
-  pr_clear_value (&owner_val);
-
   return err;
 }
 
 /*
- * drop_stored_procedure_code -
+ * replace_stored_procedure - replace an existing stored procedure with sp_info
  *   return: Error code
- *   name(in): jsp name
+ *   sp_info(in): the new definition of the stored procedure
  *
- * Note:
+ * Note: The _db_stored_procedure row is overwritten in place instead of being dropped and created again.
+ *       The privileges granted on the stored procedure refer to the OID of the row, so they are kept.
  */
 
 static int
-drop_stored_procedure_code (const char *name)
+replace_stored_procedure (SP_INFO &sp_info)
 {
-  MOP code_mop, owner;
-  DB_VALUE owner_val, generated_val;
+  MOP sp_mop;
+  int err;
+
+  err = check_stored_procedure_modifiable (sp_info.unique_name.data (), sp_info.sp_type, &sp_mop, NULL, false, true);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  err = drop_stored_procedure_code (sp_mop);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  err = drop_stored_procedure_args (sp_mop);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  return sp_replace_stored_procedure (sp_mop, sp_info);
+}
+
+/*
+ * check_stored_procedure_modifiable - check that the current user can drop or replace the stored procedure
+ *   return: Error code
+ *   name(in): jsp name
+ *   expected_type(in):
+ *   sp_mop_p(out): the stored procedure
+ *   owner_p(out): the owner of the stored procedure (can be NULL)
+ *   allow_system_generated(in): accept it even if the engine created it
+ *   is_replace(in): true for CREATE OR REPLACE, false for DROP; it selects the error message
+ *
+ * Note: It checks the existence, the owner or DBA privilege, the system generated flag and the type.
+ *       ALTER does not use it.
+ */
+
+static int
+check_stored_procedure_modifiable (const char *name, SP_TYPE_ENUM expected_type, MOP *sp_mop_p, MOP *owner_p,
+				   bool allow_system_generated, bool is_replace)
+{
+  MOP sp_mop, owner;
+  DB_VALUE sp_type_val, owner_val, generated_val;
+  SP_TYPE_ENUM real_type;
   int save;
   int err;
 
@@ -1757,15 +2137,15 @@ drop_stored_procedure_code (const char *name)
 
   db_make_null (&owner_val);
 
-  code_mop = jsp_find_stored_procedure_code (name);
-  if (code_mop == NULL)
+  sp_mop = jsp_find_stored_procedure (name, DB_AUTH_SELECT);
+  if (sp_mop == NULL)
     {
       assert (er_errid () != NO_ERROR);
       err = er_errid ();
       goto error;
     }
 
-  err = db_get (code_mop, SP_ATTR_OWNER, &owner_val);
+  err = db_get (sp_mop, SP_ATTR_OWNER, &owner_val);
   if (err != NO_ERROR)
     {
       goto error;
@@ -1774,31 +2154,189 @@ drop_stored_procedure_code (const char *name)
 
   if (!ws_is_same_object (owner, Au_user) && !au_is_dba_group_member (Au_user))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DDL_NOT_ALLOWED_PRIVILEGES, 1, "drop");
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DDL_NOT_ALLOWED_PRIVILEGES, 1, is_replace ? "replace" : "drop");
       err = er_errid ();
       goto error;
     }
 
-  err = db_get (code_mop, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val);
+  err = db_get (sp_mop, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val);
   if (err != NO_ERROR)
     {
       goto error;
     }
 
-  if (!DB_IS_NULL (&generated_val) && 1 == db_get_int (&generated_val))
+  if (!allow_system_generated && 1 == db_get_int (&generated_val))
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_DROP_NOT_ALLOWED_SYSTEM_GENERATED, 0);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE,
+	      is_replace ? ER_SP_REPLACE_NOT_ALLOWED_SYSTEM_GENERATED : ER_SP_DROP_NOT_ALLOWED_SYSTEM_GENERATED, 0);
       err = er_errid ();
       goto error;
     }
 
-  // TODO: If a unreloadable SP is deleted, mark a flag in PL server to block calling the deleted SP
-  err = obj_delete (code_mop);
+  err = db_get (sp_mop, SP_ATTR_SP_TYPE, &sp_type_val);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+
+  real_type = (SP_TYPE_ENUM) db_get_int (&sp_type_val);
+  if (real_type != expected_type)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_INVALID_TYPE, 2, name,
+	      real_type == SP_TYPE_FUNCTION ? "FUNCTION" : "PROCEDURE");
+
+      err = er_errid ();
+      goto error;
+    }
+
+  *sp_mop_p = sp_mop;
+  if (owner_p != NULL)
+    {
+      *owner_p = owner;
+    }
 
 error:
   AU_RESTORE (save);
 
   pr_clear_value (&owner_val);
+
+  return err;
+}
+
+/*
+ * drop_stored_procedure_args - delete the argument rows of a stored procedure
+ *   return: Error code
+ *   sp_mop(in): the stored procedure
+ *
+ * Note:
+ */
+
+static int
+drop_stored_procedure_args (MOP sp_mop)
+{
+  MOP arg_mop;
+  DB_VALUE arg_cnt_val, args_val, temp;
+  DB_SET *arg_set_p;
+  int save, i, arg_cnt;
+  int err;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  db_make_null (&args_val);
+
+  err = db_get (sp_mop, SP_ATTR_ARG_COUNT, &arg_cnt_val);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+
+  arg_cnt = db_get_int (&arg_cnt_val);
+
+  err = db_get (sp_mop, SP_ATTR_ARGS, &args_val);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+
+  arg_set_p = db_get_set (&args_val);
+
+  for (i = 0; i < arg_cnt; i++)
+    {
+      set_get_element (arg_set_p, i, &temp);
+      arg_mop = db_get_object (&temp);
+      err = obj_delete (arg_mop);
+      pr_clear_value (&temp);
+      if (err != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+
+error:
+  AU_RESTORE (save);
+
+  pr_clear_value (&args_val);
+
+  return err;
+}
+
+/*
+ * drop_stored_procedure_code - delete the code row of a stored procedure
+ *   return: Error code
+ *   sp_mop(in): the stored procedure
+ *
+ * Note: Only a PL/CSQL stored procedure has a code row.
+ *       The caller checks the stored procedure with check_stored_procedure_modifiable ().
+ */
+
+static int
+drop_stored_procedure_code (MOP sp_mop)
+{
+  MOP code_mop;
+  DB_VALUE lang_val, target_cls_val;
+  const char *target_cls;
+  int save, lang;
+  int err;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  db_make_null (&target_cls_val);
+
+  err = db_get (sp_mop, SP_ATTR_LANG, &lang_val);
+  if (err != NO_ERROR)
+    {
+      goto error;
+    }
+
+  lang = db_get_int (&lang_val);
+  if (lang == SP_LANG_PLCSQL)
+    {
+      err = db_get (sp_mop, SP_ATTR_TARGET_CLASS, &target_cls_val);
+      if (err != NO_ERROR)
+	{
+	  goto error;
+	}
+
+      target_cls = db_get_string (&target_cls_val);
+      if (target_cls == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  err = er_errid ();
+	  goto error;
+	}
+
+      code_mop = jsp_find_stored_procedure_code (target_cls);
+      if (code_mop == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  err = er_errid ();
+	  goto error;
+	}
+
+#if !defined (NDEBUG)
+      {
+	DB_VALUE sp_owner_val, code_owner_val;
+
+	db_make_null (&sp_owner_val);
+	db_make_null (&code_owner_val);
+	if (db_get (sp_mop, SP_ATTR_OWNER, &sp_owner_val) == NO_ERROR
+	    && db_get (code_mop, SP_ATTR_OWNER, &code_owner_val) == NO_ERROR)
+	  {
+	    assert (ws_is_same_object (db_get_object (&sp_owner_val), db_get_object (&code_owner_val)));
+	  }
+	pr_clear_value (&sp_owner_val);
+	pr_clear_value (&code_owner_val);
+      }
+#endif
+
+      // TODO: If a unreloadable SP is deleted, mark a flag in PL server to block calling the deleted SP
+      err = obj_delete (code_mop);
+    }
+
+error:
+  AU_RESTORE (save);
+
+  pr_clear_value (&target_cls_val);
 
   return err;
 }
@@ -1869,6 +2407,12 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
       if (err == NO_ERROR && compile_response.err_code == NO_ERROR)
 	{
 	  decl = compile_response.java_signature.c_str ();
+	}
+      else if (err == ER_LK_UNILATERALLY_ABORTED || er_errid () == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* as in jsp_create_stored_procedure_internal () */
+	  err = ER_LK_UNILATERALLY_ABORTED;
+	  goto error;
 	}
       else
 	{
@@ -2104,21 +2648,7 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
   sp_entry entry (NUM_SP_ATTR);
 
   {
-    PT_NODE *method_name_node = node->info.method_call.method_name;
-
-    const char *name;
-    if (PT_NAME_RESOLVED (method_name_node))
-      {
-	int custom_print_saved = parser->custom_print;
-	parser->custom_print |= PT_SUPPRESS_QUOTES;
-	parser->custom_print &= ~PT_PRINT_QUOTES;
-	name = parser_print_tree (parser, method_name_node);
-	parser->custom_print = custom_print_saved;
-      }
-    else
-      {
-	name = PT_NAME_ORIGINAL (method_name_node);
-      }
+    const char *name = jsp_pl_call_name (parser, node);
 
     sig.name = db_private_strdup (NULL, name);
     if (PT_IS_METHOD (node))
@@ -2152,8 +2682,6 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 
 	/* semantic check */
 	int directive = db_get_int (&entry.vals[INDEX_SP_ATTR_DIRECTIVE]);
-	const char *auth_name = (! (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_RIGHTS_CALLER) ? jsp_get_owner_name (
-					 name, user_name_buffer, DB_MAX_USER_LENGTH) : au_get_current_user_name ());
 
 	int result_type = db_get_int (&entry.vals[INDEX_SP_ATTR_RETURN_TYPE]);
 	error = jsp_check_return_type_supported ((DB_TYPE) result_type);
@@ -2172,16 +2700,6 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 	  }
 
 #if defined (CS_MODE)
-	sig.auth = db_private_strdup (NULL, auth_name);
-	if (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_DETERMINISTIC)
-	  {
-	    sig.is_deterministic = true;
-	  }
-	else
-	  {
-	    sig.is_deterministic = false;
-	  }
-
 	if (directive & SP_DIRECTIVE_ENUM::SP_DIRECTIVE_PARALLEL_ENABLE)
 	  {
 	    sig.is_parallel_enabled = true;
@@ -2280,6 +2798,8 @@ jsp_make_pl_args (PARSER_CONTEXT *parser, PT_NODE *node, int num_params, DB_SET 
 
 	for (int i = 0; i < NUM_SP_ARG_ATTR; i++)
 	  {
+	    /* the previous parameter left its attribute here */
+	    pr_clear_value (&entry.vals[i]);
 	    error = obj_get (arg_mop_p, sp_args_get_entry_name (i).data (), &entry.vals[i]);
 	    if (error != NO_ERROR)
 	      {

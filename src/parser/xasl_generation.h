@@ -82,6 +82,15 @@ typedef enum
   UNBOX_AS_TABLE
 } UNBOX;
 
+typedef struct pt_func_index_cover PT_FUNC_INDEX_COVER;
+struct pt_func_index_cover
+{
+  PT_FUNC_INDEX_COVER *next;
+  const char *expr_str;
+  UINTPTR spec_id;
+  PT_NODE *result_attr;		/* pseudo attribute holding the function result read from the index key */
+};
+
 typedef struct symbol_info SYMBOL_INFO;
 struct symbol_info
 {
@@ -94,7 +103,12 @@ struct symbol_info
   UNBOX listfile_unbox;
   int listfile_attr_offset;
   PT_NODE *query_node;		/* the query node that is being translated */
+  int correlation_level;	/* the closest enclosing scope a name of this query was found in, 0 if none */
+  bool passed;			/* the walk is in the next list of query_node, whose queries this scope does not enclose */
   DB_VALUE **reserved_values;	/* db_values array used for reserved attributes */
+  PT_FUNC_INDEX_COVER *func_idx_cover_list;	/* function index expressions to route to their result attribute */
+  PT_FUNC_INDEX_COVER *func_idx_routed_list;	/* covered scans of the query whose output is routed */
+  bool heap_scan_filter;	/* translating the data filter of a heap scan (pt_to_pred_expr_factor_dnf ()) */
 };
 
 typedef struct aggregate_info AGGREGATE_INFO;
@@ -164,8 +178,12 @@ extern void pt_set_list_position_domains (REGU_VARIABLE_LIST positions, VAL_LIST
 					  const XASL_NODE * producer, const OUTPTR_LIST * output);
 extern void pt_set_sort_list_domains (SORT_LIST * keys, const XASL_NODE * producer, const OUTPTR_LIST * output);
 extern PRED_EXPR *pt_to_pred_expr (PARSER_CONTEXT * parser, PT_NODE * node);
+extern SQ_KEY *pt_make_memoize_key (PARSER_CONTEXT * parser, PT_NODE ** names, int n_names);
 extern PRED_EXPR *pt_to_pred_expr_with_arg (PARSER_CONTEXT * parser, PT_NODE * node_list, int *argp);
 extern XASL_NODE *parser_generate_xasl (PARSER_CONTEXT * p, PT_NODE * node);
+extern void pt_share_collect_groups (PARSER_CONTEXT * parser, PT_NODE * statement, PT_SHARE_COLLECT_MODE mode,
+				     PT_SHARE_COLLECTION * collection);
+extern void pt_share_release_groups (PT_SHARE_COLLECTION * collection);
 extern REGU_VARIABLE *pt_make_regu_arith (const REGU_VARIABLE * arg1, const REGU_VARIABLE * arg2,
 					  const REGU_VARIABLE * arg3, const OPERATOR_TYPE op, const TP_DOMAIN * domain);
 extern REGU_VARIABLE *pt_make_key_limit_arith (const REGU_VARIABLE * arg1, const REGU_VARIABLE * arg2,
@@ -179,6 +197,7 @@ extern PT_NODE *pt_to_upd_del_query (PARSER_CONTEXT * parser, PT_NODE * select_n
 				     PT_NODE * using_index, PT_NODE * order_by, PT_NODE * orderby_for,
 				     int server_op, SCAN_OPERATION_TYPE scan_op_type);
 extern XASL_NODE *pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * node);
+extern int pt_add_write_class_oids (XASL_NODE * xasl, const OID * class_oids, int count);
 extern PRED_EXPR_WITH_CONTEXT *pt_to_pred_with_context (PARSER_CONTEXT * parser, PT_NODE * filter_pred, PT_NODE * spec);
 extern XASL_NODE *pt_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 extern XASL_NODE *pt_to_delete_xasl (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -192,17 +211,20 @@ extern VAL_LIST *pt_to_val_list (PARSER_CONTEXT * parser, UINTPTR id);
 extern VAL_LIST *pt_make_val_list (PARSER_CONTEXT * parser, PT_NODE * attribute_list);
 extern SORT_LIST *pt_to_orderby (PARSER_CONTEXT * parser, PT_NODE * order_list, PT_NODE * root);
 extern XASL_NODE *pt_skeleton_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * namelist);
+extern XASL_NODE *pt_skeleton_hashbuild_proc (PARSER_CONTEXT * parser, PT_NODE * out_list, int key_cnt,
+					      JOIN_TYPE join_type, bool has_during_join_pred, bool swapped);
 extern XASL_NODE *ptqo_to_scan_proc (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xasl, PT_NODE * spec,
 				     PT_NODE * where_key_part, PT_NODE * where_part, QO_XASL_INDEX_INFO * info,
 				     PT_NODE * where_hash_part);
 extern XASL_NODE *ptqo_to_list_scan_proc (PARSER_CONTEXT * parser, XASL_NODE * xasl, PROC_TYPE type,
 					  XASL_NODE * listfile, PT_NODE * namelist, PT_NODE * pred, int *poslist);
-extern XASL_NODE *ptqo_to_pass_through_wrapper (PARSER_CONTEXT * parser, XASL_NODE * xasl,
-						XASL_NODE * listfile, PT_NODE * namelist);
+extern XASL_NODE *ptqo_to_hash_probe_proc (PARSER_CONTEXT * parser, XASL_NODE * build_xasl, JOIN_TYPE join_type,
+					   bool swapped, PT_NODE * probe_key_pt_list, PT_NODE * build_namelist,
+					   const int *build_val_pos, int build_val_cnt, PT_NODE * during_join_pred,
+					   PT_NODE * after_join_pred, PT_NODE * if_pred);
 extern SORT_LIST *ptqo_single_orderby (PARSER_CONTEXT * parser);
 extern XASL_NODE *ptqo_to_merge_list_proc (PARSER_CONTEXT * parser, XASL_NODE * left, XASL_NODE * right,
 					   JOIN_TYPE join_type);
-extern XASL_NODE *pt_to_hashjoin_proc (PARSER_CONTEXT * parser, XASL_NODE * outer_xasl, XASL_NODE * inner_xasl);
 extern void pt_set_dptr (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl, UINTPTR id);
 extern PT_NODE *pt_flush_classes (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 

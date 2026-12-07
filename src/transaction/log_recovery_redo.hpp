@@ -19,6 +19,8 @@
 #ifndef _LOC_RECOVERY_REDO_HPP_
 #define _LOC_RECOVERY_REDO_HPP_
 
+#include "disk_manager.h"
+#include "heap_file.h"
 #include "log_compress.h"
 #include "log_lsa.hpp"
 #include "log_reader.hpp"
@@ -604,6 +606,26 @@ void log_rv_redo_record_sync (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_
     {
       /* nothing else needs to be done, see explanation in function */
       assert (rcv.pgptr == nullptr);
+      if ((log_data.rcvindex == RVHF_CHAIN && !LOG_ISRESTARTED ()) || log_data.rcvindex == RVDK_UNRESERVE_SECTORS)
+	{
+	  // the page (deallocated, or newer than this record) may not show this change, but recovery must still learn it
+	  // from the record image: a heap chain change for the bestspace map, or the sectors that were freed
+	  rcv.length = log_rv_get_log_rec_redo_length<T> (record_info.m_logrec);
+	  rcv.offset = log_rv_get_log_rec_offset<T> (record_info.m_logrec);
+	  if (log_rv_get_log_rec_redo_data<T> (thread_p, redo_context, record_info, rcv) != NO_ERROR)
+	    {
+	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_get_log_rec_redo_data");
+	      return;
+	    }
+	  if (log_data.rcvindex == RVHF_CHAIN)
+	    {
+	      heap_bestspace_rv_record_chain (thread_p, &rcv_vpid, rcv.data, rcv.length, &record_info.m_start_lsa);
+	    }
+	  else
+	    {
+	      disk_rv_note_unreserved_sectors (&rcv_vpid, rcv.offset, rcv.data, &record_info.m_start_lsa);
+	    }
+	}
       return;
     }
   // at this point, pgptr can be null or not
@@ -630,6 +652,11 @@ void log_rv_redo_record_sync (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_get_log_rec_redo_data");
       // rcv pgptr will be automatically unfixed
       return;
+    }
+
+  if (log_data.rcvindex == RVDK_UNRESERVE_SECTORS)
+    {
+      disk_rv_note_unreserved_sectors (&rcv_vpid, rcv.offset, rcv.data, &record_info.m_start_lsa);
     }
 
   rvfun::fun_t redofunc = log_rv_get_fun<T> (record_info.m_logrec, log_data.rcvindex);
@@ -663,6 +690,16 @@ void log_rv_redo_record_sync (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_
   if (rcv.pgptr != nullptr)
     {
       pgbuf_set_lsa (thread_p, rcv.pgptr, &record_info.m_start_lsa);
+      if (heap_bestspace_is_heap_rcvindex (log_data.rcvindex) && !LOG_ISRESTARTED ())
+	{
+	  // after the page LSA is set: the recovery table orders the owners of a sector by it
+	  heap_bestspace_rv_record (thread_p, rcv.pgptr);
+	  if (log_data.rcvindex == RVHF_CHAIN)
+	    {
+	      // as for a skipped record above
+	      heap_bestspace_rv_record_chain (thread_p, &rcv_vpid, rcv.data, rcv.length, &record_info.m_start_lsa);
+	    }
+	}
       // rcv pgptr will be automatically unfixed at the end of the parent scope
     }
 }

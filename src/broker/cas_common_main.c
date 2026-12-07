@@ -89,7 +89,7 @@ cas_main_loop (CAS_MAIN_OPS * ops)
   char cas_info[CAS_INFO_SIZE] = { CAS_INFO_STATUS_INACTIVE,
     CAS_INFO_RESERVED_DEFAULT,
     CAS_INFO_RESERVED_DEFAULT,
-    CAS_INFO_RESERVED_DEFAULT
+    CAS_INFO_ADDITIONAL_FLAG_DEFAULT
   };
   FN_RETURN fn_ret = FN_KEEP_CONN;
   char client_ip_str[16];
@@ -216,8 +216,11 @@ cas_main_loop (CAS_MAIN_OPS * ops)
 	    err_code = cas_init_ssl (client_sock_fd);
 	    if (err_code < 0)
 	      {
-		net_write_error (client_sock_fd, req_info.client_version, req_info.driver_info, cas_info, cas_info_size,
-				 CAS_ERROR_INDICATOR, CAS_ER_COMMUNICATION, NULL);
+		/* Closed without a CAS error: the driver has sent its ClientHello and reads only TLS from here, so a
+		 * plaintext error packet could not be read ("wrong version number"). The cause is in the CAS log.
+		 * cas_finish_session () closes the socket and frees any SSL state; finish_cas does not, and leaving it
+		 * open leaked the socket while the driver waited for a reply. */
+		cas_finish_session (client_sock_fd, ssl_client);
 		goto finish_cas;
 	      }
 	  }
@@ -598,6 +601,22 @@ cas_register_signal_handlers (void)
 }
 #endif /* !WINDOWS */
 
+#if !defined(WINDOWS)
+/* the size, in KB, past which the CAS restarts (restart_is_needed ()) */
+static int
+cas_max_process_size (void)
+{
+#if defined(AIX)
+  /* In linux, getsize() returns VSM(55M). but in AIX, getsize() returns vritual meory size for data(900K). so, the
+   * size of cub_cas process exceeds 'psize_at_start * 2' very easily. the linux's rule to restart cub_cas is not suit
+   * for AIX. In AIX, we use 20M as max_process_size. */
+  return (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : 20 * ONE_K;
+#else
+  return (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : (psize_at_start * 10);
+#endif
+}
+#endif /* !WINDOWS */
+
 void
 cas_final (void)
 {
@@ -668,14 +687,7 @@ cas_free (bool from_shutdown_signal)
 	}
     }
 #else /* WINDOWS */
-#if defined(AIX)
-  /* In linux, getsize() returns VSM(55M). but in AIX, getsize() returns vritual meory size for data(900K). so, the
-   * size of cub_cas process exceeds 'psize_at_start * 2' very easily. the linux's rule to restart cub_cas is not suit
-   * for AIX. In AIX, we use 20M as max_process_size. */
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : 20 * ONE_K;
-#else
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : (psize_at_start * 10);
-#endif
+  max_process_size = cas_max_process_size ();
   if (as_info->psize > max_process_size)
     {
 
@@ -886,14 +898,7 @@ restart_is_needed (void)
 #else /* WINDOWS */
   int max_process_size;
 
-#if defined(AIX)
-  /* In linux, getsize() returns VSM(55M). but in AIX, getsize() returns vritual meory size for data(900K). so, the
-   * size of cub_cas process exceeds 'psize_at_start * 2' very easily. the linux's rule to restart cub_cas is not suit
-   * for AIX. In AIX, we use 20M as max_process_size. */
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : 20 * ONE_K;
-#else
-  max_process_size = (shm_appl->appl_server_max_size > 0) ? shm_appl->appl_server_max_size : (psize_at_start * 10);
-#endif
+  max_process_size = cas_max_process_size ();
 
   if (as_info->psize > max_process_size)
     {
@@ -903,6 +908,17 @@ restart_is_needed (void)
     {
       return 0;
     }
+#endif /* !WINDOWS */
+}
+
+/* whether the CAS has grown past 80% of the size that restarts it, measured now: as_info->psize lags a second */
+int
+restart_is_near (void)
+{
+#if defined(WINDOWS)
+  return 0;
+#else /* WINDOWS */
+  return getsize (getpid ()) > cas_max_process_size () / 5 * 4;
 #endif /* !WINDOWS */
 }
 

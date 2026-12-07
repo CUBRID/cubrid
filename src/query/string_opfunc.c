@@ -1288,6 +1288,297 @@ db_string_concatenate (const DB_VALUE * string1, const DB_VALUE * string2, DB_VA
 }
 
 /*
+ * qstr_reserve () - CBRD-27926: makes a string's buffer hold at least needed bytes, growing it to the next power of
+ *   two but not past limit unless needed is larger
+ *   return: NO_ERROR or error code
+ *   value(in/out): a medium string or bit string, not NULL
+ *   capacity(in/out): bytes value's buffer holds; 0 = unknown
+ *   needed(in): bytes the buffer has to hold, its terminator included
+ *   limit(in): bytes the buffer stops doubling at
+ */
+static int
+qstr_reserve (DB_VALUE * value, int *capacity, int needed, size_t limit)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
+  const int precision = DB_VALUE_PRECISION (value);
+  const int size_unit = value->data.ch.medium.size;	/* bits for a bit string */
+  const int length = value->data.ch.medium.length;
+  const int codeset = db_get_string_codeset (value);
+  const int collation = db_get_string_collation (value);
+  const int size = db_get_string_size (value);
+  size_t new_capacity;
+  char *buf;
+
+  if (needed <= *capacity)
+    {
+      return NO_ERROR;
+    }
+
+  assert (value->data.ch.info.style == MEDIUM_STRING);
+
+  for (new_capacity = 64; new_capacity < (size_t) needed; new_capacity <<= 1)
+    {
+      ;
+    }
+  if (new_capacity > limit)
+    {
+      new_capacity = MAX ((size_t) needed, limit);
+    }
+
+  buf = (char *) db_private_alloc (NULL, new_capacity);
+  if (buf == NULL)
+    {
+      assert (er_errid () != NO_ERROR);
+      return er_errid ();
+    }
+  if (size > 0)
+    {
+      memcpy (buf, db_get_string (value), size);
+    }
+
+  (void) pr_clear_value (value);
+  qstr_make_typed_string (type, value, precision, buf, size_unit, codeset, collation);
+  value->data.ch.medium.length = length;
+  /* oracle_style_empty_string makes an empty string NULL; the accumulator is not */
+  value->domain.general_info.is_null = 0;
+  value->need_clear = true;
+  *capacity = (int) new_capacity;
+
+  return NO_ERROR;
+}
+
+/*
+ * db_string_append () - CBRD-27926: appends string2 to string1 in string1's own buffer, leaving string1 what
+ *   db_string_concatenate (string1, string2, string1) leaves it; the buffer grows only when string2 does not fit
+ *   return: NO_ERROR or error code
+ *   string1(in/out): a VARCHAR or VARBIT (GROUP_CONCAT's accumulator), not NULL
+ *   string2(in): a string or bit string, not NULL
+ *   capacity(in/out): bytes string1's buffer holds; 0 = unknown
+ *   max_size(in): the buffer stops doubling at max_size + 1 bytes (group_concat_max_len)
+ */
+int
+db_string_append (DB_VALUE * string1, const DB_VALUE * string2, int *capacity, int max_size)
+{
+  const DB_TYPE type1 = DB_VALUE_DOMAIN_TYPE (string1);
+  const DB_TYPE type2 = DB_VALUE_DOMAIN_TYPE (string2);
+  const size_t limit = (size_t) max_size + 1;
+  const int max_string_size = (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
+  int precision1 = DB_VALUE_PRECISION (string1);
+  int precision2 = DB_VALUE_PRECISION (string2);
+  int error_status = NO_ERROR;
+  int size;
+
+  assert (!DB_IS_NULL (string1));
+
+  if (DB_IS_NULL (string2))
+    {
+      /* oracle_style_empty_string makes an empty string NULL, which db_string_concatenate adds as nothing */
+      return NO_ERROR;
+    }
+
+  if (type1 != DB_TYPE_VARCHAR && type1 != DB_TYPE_VARBIT)
+    {
+      /* a CHAR or BIT accumulator (the group's empty start value) becomes the VARCHAR or VARBIT that
+       * db_string_concatenate makes, once; its exact-size buffer regrows at the next append */
+      DB_VALUE result;
+      DB_DATA_STATUS data_status;
+
+      db_make_null (&result);
+      error_status = db_string_concatenate (string1, string2, &result, &data_status);
+      if (error_status != NO_ERROR || data_status != DATA_STATUS_OK)
+	{
+	  pr_clear_value (&result);
+	  return (error_status != NO_ERROR) ? error_status : ER_FAILED;
+	}
+      pr_clear_value (string1);
+      *string1 = result;
+      *capacity = 0;
+      return NO_ERROR;
+    }
+
+  if (!QSTR_IS_ANY_CHAR_OR_BIT (type2))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INVALID_DATA_TYPE, 0);
+      return ER_QSTR_INVALID_DATA_TYPE;
+    }
+  if (qstr_get_category (string1) != qstr_get_category (string2))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INCOMPATIBLE_CODE_SETS, 0);
+      return ER_QSTR_INCOMPATIBLE_CODE_SETS;
+    }
+
+  if (type1 == DB_TYPE_VARBIT)
+    {
+      /* qstr_bit_concatenate: the bits of string1, then those of string2; DB_MAX_BIT_LENGTH lies past
+       * string_max_size_bytes */
+      const int length1 = db_get_string_length (string1);
+      const int length2 = db_get_string_length (string2);
+
+      size = QSTR_NUM_BYTES (length1 + length2);
+      if (size > max_string_size)
+	{
+	  goto size_error;
+	}
+      assert (length1 + length2 <= DB_MAX_BIT_LENGTH);
+
+      error_status = qstr_reserve (string1, capacity, size + 1, limit);
+      if (error_status != NO_ERROR)
+	{
+	  return error_status;
+	}
+      bit_ncat ((unsigned char *) db_get_string (string1), length1, DB_GET_UCHAR (string2), length2);
+      string1->data.ch.medium.size = length1 + length2;
+      string1->data.ch.medium.length = -1;
+      /* db_string_concatenate's db_make_varbit turns a floating precision into the maximum */
+      string1->domain.char_info.length =
+	(precision1 == TP_FLOATING_PRECISION_VALUE || precision2 == TP_FLOATING_PRECISION_VALUE)
+	? DB_MAX_VARBIT_PRECISION : MIN (DB_MAX_BIT_LENGTH, precision1 + precision2);
+      return NO_ERROR;
+    }
+  else
+    {
+      DB_VALUE temp;
+      int common_coll;
+      INTL_CODESET codeset = db_get_string_codeset (string1);
+      int length1, size1, length2, logical2, size2, result_length;
+      bool pad2;
+      char *buf;
+
+      LANG_RT_COMMON_COLL (db_get_string_collation (string1), db_get_string_collation (string2), common_coll);
+      if (common_coll == -1)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QSTR_INCOMPATIBLE_COLLATIONS, 0);
+	  return ER_QSTR_INCOMPATIBLE_COLLATIONS;
+	}
+
+      db_make_null (&temp);
+      if (db_get_string_codeset (string1) != db_get_string_codeset (string2))
+	{
+	  DB_DATA_STATUS data_status;
+	  const DB_VALUE *coerced;
+
+	  codeset = lang_get_collation (common_coll)->codeset;
+	  coerced = (db_get_string_codeset (string1) != codeset) ? string1 : string2;
+
+	  db_value_domain_init (&temp, DB_VALUE_DOMAIN_TYPE (coerced), (int) QSTR_VALUE_PRECISION (coerced), 0);
+	  db_string_put_cs_and_collation (&temp, codeset, common_coll);
+	  error_status = db_char_string_coerce (coerced, &temp, &data_status);
+	  if (error_status != NO_ERROR)
+	    {
+	      pr_clear_value (&temp);
+	      return error_status;
+	    }
+	  assert (data_status == DATA_STATUS_OK);
+
+	  if (coerced == string1)
+	    {
+	      /* string1 itself changes codeset: it becomes the coerced copy, which the append below regrows */
+	      pr_clear_value (string1);
+	      *string1 = temp;
+	      db_make_null (&temp);
+	      *capacity = 0;
+	      precision1 = DB_VALUE_PRECISION (string1);
+	    }
+	  else
+	    {
+	      string2 = &temp;
+	      precision2 = DB_VALUE_PRECISION (string2);
+	    }
+	}
+
+      /* qstr_concatenate, string1 being of variable length: its characters, then string2's; a padded string2's
+       * pad characters land past the size, except when string2 has no bytes at all */
+      length1 = db_get_string_length (string1);
+      size1 = db_get_string_size (string1);
+      length2 = db_get_string_length (string2);
+      size2 = db_get_string_size (string2);
+      logical2 =
+	QSTR_IS_PADDED_LENGTH (DB_VALUE_DOMAIN_TYPE (string2)) ? (int) QSTR_VALUE_PRECISION (string2) : length2;
+      pad2 = (size2 == 0 && logical2 > 0);
+      if (pad2)
+	{
+	  size2 = logical2;
+	}
+      result_length = length1 + logical2;
+
+      size = size1 + size2;
+      if (size > max_string_size)
+	{
+	  pr_clear_value (&temp);
+	  goto size_error;
+	}
+      if (result_length > DB_MAX_VARCHAR_PRECISION)
+	{
+	  /* shortcut: qstr_concatenate truncates past DB_MAX_VARCHAR_PRECISION characters, which only padded string2s
+	   * of no bytes reach under string_max_size_bytes; fail as a truncation does, port the truncation if one does */
+	  assert (false);
+	  pr_clear_value (&temp);
+	  return ER_FAILED;
+	}
+
+      /* a pad character takes up to two bytes */
+      error_status = qstr_reserve (string1, capacity, size1 + (pad2 ? 2 * logical2 : size2) + 1, limit);
+      if (error_status != NO_ERROR)
+	{
+	  pr_clear_value (&temp);
+	  return error_status;
+	}
+      buf = (char *) db_get_string (string1);
+      if (pad2)
+	{
+	  (void) qstr_pad_string ((unsigned char *) buf + size1, logical2, codeset);
+	}
+      else if (size2 > 0)
+	{
+	  memcpy (buf + size1, db_get_string (string2), size2);
+	}
+      buf[size] = 0;
+      pr_clear_value (&temp);
+
+      string1->data.ch.medium.size = size;
+      string1->data.ch.medium.length = result_length;
+      /* db_string_concatenate's db_make_varchar turns a floating precision into the maximum */
+      string1->domain.char_info.length =
+	(precision1 == TP_FLOATING_PRECISION_VALUE || precision2 == TP_FLOATING_PRECISION_VALUE)
+	? DB_MAX_VARCHAR_PRECISION : MIN (DB_MAX_VARCHAR_PRECISION, precision1 + precision2);
+      db_string_put_cs_and_collation (string1, codeset, common_coll);
+      return NO_ERROR;
+    }
+
+size_error:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) size, max_string_size);
+  return ER_QPROC_STRING_SIZE_TOO_BIG;
+}
+
+/*
+ * db_string_append_zero_bytes () - CBRD-27926: extends a string by zero bytes in its own buffer; GROUP_CONCAT keeps
+ *   the bytes of a multibyte character it truncated at group_concat_max_len this way (qdata_concatenate_dbval)
+ *   return: NO_ERROR or error code
+ *   string(in/out): a VARCHAR, not NULL
+ *   bytes(in): zero bytes to add
+ *   capacity(in/out), max_size(in): as db_string_append
+ */
+int
+db_string_append_zero_bytes (DB_VALUE * string, int bytes, int *capacity, int max_size)
+{
+  const int size = db_get_string_size (string);
+  int error_status;
+
+  assert (DB_VALUE_DOMAIN_TYPE (string) == DB_TYPE_VARCHAR && bytes > 0);
+
+  error_status = qstr_reserve (string, capacity, size + bytes + 1, (size_t) max_size + 1);
+  if (error_status != NO_ERROR)
+    {
+      return error_status;
+    }
+  memset ((char *) db_get_string (string) + size, 0, bytes + 1);
+  string->data.ch.medium.size = size + bytes;
+  string->data.ch.medium.length = -1;
+
+  return NO_ERROR;
+}
+
+/*
  * db_string_chr () - take character of db_value
  *   return: NO_ERROR, or ER_code
  *   res(OUT)   : resultant db_value node
@@ -4894,8 +5185,8 @@ db_string_regexp_count (DB_VALUE * result, DB_VALUE * args[], int const num_args
 	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
       }
 
-    /* check pattern string */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_size (src))
+    /* check pattern string and position (position counts characters, not bytes) */
+    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
       {
 	goto exit;
       }
@@ -5110,8 +5401,8 @@ db_string_regexp_instr (DB_VALUE * result, DB_VALUE * args[], int const num_args
 	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
       }
 
-    /* check pattern string */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_size (src))
+    /* check pattern string and position (position counts characters, not bytes) */
+    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
       {
 	goto exit;
       }
@@ -5493,8 +5784,8 @@ db_string_regexp_replace (DB_VALUE * result, DB_VALUE * args[], int const num_ar
 	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
       }
 
-    /* check pattern string */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_size (src))
+    /* check pattern string and position (position counts characters, not bytes) */
+    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
       {
 	goto exit_copy;
       }
@@ -5732,8 +6023,8 @@ db_string_regexp_substr (DB_VALUE * result, DB_VALUE * args[], int const num_arg
 	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
       }
 
-    /* check pattern string */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_size (src))
+    /* check pattern string and position (position counts characters, not bytes) */
+    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
       {
 	goto exit;
       }
@@ -9087,8 +9378,8 @@ qstr_append (unsigned char *s1, int s1_length, int s1_precision, DB_TYPE s1_type
  */
 
 static int
-qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size_, int s1_precision, DB_TYPE s1_type,
-		  const unsigned char *s2, int s2_length, int s2_size_, int s2_precision, DB_TYPE s2_type,
+qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size, int s1_precision, DB_TYPE s1_type,
+		  const unsigned char *s2, int s2_length, int s2_size, int s2_precision, DB_TYPE s2_type,
 		  INTL_CODESET codeset, unsigned char **result, int *result_length, int *result_size,
 		  DB_DATA_STATUS * data_status)
 {
@@ -9096,14 +9387,11 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size_, int s1_p
   int pad1_length, pad2_length;
   int length_left, cat_length, cat_size;
   int s1_logical_length, s2_logical_length;
-  int s1_size, s2_size;
+  int missing_pad_size;
   unsigned char *cat_ptr;
   int error_status = NO_ERROR;
 
   *data_status = DATA_STATUS_OK;
-
-  s1_size = s1_size_;
-  s2_size = s2_size_;
 
   /*
    *  Categorize the source string into fixed and variable
@@ -9133,17 +9421,15 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size_, int s1_p
       s2_logical_length = s2_length;
     }
 
+  /* the result gets the pad characters a fixed-length string lacks, so reserve their bytes */
+  missing_pad_size = (s1_logical_length - s1_length + s2_logical_length - s2_length) * intl_pad_size (codeset);
+
   /*
    *  If both source strings are fixed-length, the concatenated
    *  result will be fixed-length.
    */
   if (QSTR_IS_PADDED_LENGTH (s1_type) && QSTR_IS_PADDED_LENGTH (s2_type))
     {
-      /*
-       * The only time we enter inside this if statement is 
-       * when we are using the iso88591 codeset and a data type like char(100). 
-       * This is because the size is not fixed in all other cases.
-       */
       /*
        *  The result will be a chararacter string of length =
        *  string1_precision + string2_precision.  If the result
@@ -9158,16 +9444,7 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size_, int s1_p
 	  *data_status = DATA_STATUS_TRUNCATED;
 	}
 
-      if (s1_size == 0)
-	{
-	  s1_size = s1_logical_length;
-	}
-      if (s2_size == 0)
-	{
-	  s2_size = s2_logical_length;
-	}
-
-      *result_size = s1_size + s2_size;
+      *result_size = s1_size + s2_size + missing_pad_size;
 
       if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
 	{
@@ -9227,16 +9504,7 @@ qstr_concatenate (const unsigned char *s1, int s1_length, int s1_size_, int s1_p
        */
       *result_length = MIN ((s1_logical_length + s2_logical_length), QSTR_MAX_PRECISION (s1_type));
 
-      if (s1_size == 0)
-	{
-	  s1_size = s1_logical_length;
-	}
-      if (s2_size == 0)
-	{
-	  s2_size = s2_logical_length;
-	}
-
-      *result_size = s1_size + s2_size;
+      *result_size = s1_size + s2_size + missing_pad_size;
 
       if (*result_size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
 	{
@@ -16399,6 +16667,14 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
     }
   else				/* format_str != NULL */
     {
+      /* A NULL format value (a column, a host variable or a NULL literal folded by the parser) holds no string,
+       * so the result is NULL as for a NULL source, as in TO_CHAR and TO_DATE. */
+      if (DB_IS_NULL (format_str))
+	{
+	  db_make_null (result_num);
+	  goto exit;
+	}
+
       /* Format string type checking */
       if (is_char_string (format_str))
 	{
@@ -16607,7 +16883,7 @@ db_to_number (const DB_VALUE * src_str, const DB_VALUE * format_str, const DB_VA
 
   if (result_num->domain.numeric_info.precision == DB_DEFAULT_NUMERIC_PRECISION)
     {
-      result_num->data.num.header.precision = precision;
+      result_num->data.num.header.precision = numeric_get_precision_digits (db_locate_numeric (result_num));
       result_num->data.num.header.scale = scale;
     }
   else
@@ -25485,10 +25761,9 @@ error_exit:
  *       on what this function computes.
  *
  * Note: If last_safe_logical_pos is negative the lower bound of the index
- *       scan is negative infinity (equivalent to the empty string or the
- *       string ' ' for the CHAR/VARCHAR default collation) and the upper
- *       bound is positive infinity (currently approximated by a string of
- *       one character code 255).
+ *       scan is the empty string, which no string is smaller than, and the
+ *       upper bound is positive infinity (currently approximated by a string
+ *       of one character code 255).
  */
 int
 db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_VALUE * bound, const bool has_escape_char,
@@ -25536,9 +25811,20 @@ db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_VALUE * boun
     {
       if (compute_lower_bound)
 	{
-	  error_code =
-	    db_value_domain_min (bound, DB_TYPE_VARCHAR, DB_VALUE_PRECISION (pattern), DB_VALUE_SCALE (pattern),
-				 codeset, collation_id, NULL);
+	  if (prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING))
+	    {
+	      /* '' is NULL here (db_make_db_char ()) and no row holds it: the domain minimum, as a NULL bound would
+	       * make the range empty */
+	      error_code =
+		db_value_domain_min (bound, DB_TYPE_VARCHAR, DB_VALUE_PRECISION (pattern), DB_VALUE_SCALE (pattern),
+				     codeset, collation_id, NULL);
+	    }
+	  else
+	    {
+	      /* the empty string, not the domain minimum (a space): a VARCHAR comparison does not ignore trailing
+	       * spaces, so '' is smaller than ' ' and a pattern that matches '' ('', '%') would lose the rows of '' */
+	      error_code = db_make_varchar (bound, DB_VALUE_PRECISION (pattern), "", 0, codeset, collation_id);
+	    }
 	  if (error_code != NO_ERROR)
 	    {
 	      goto error_exit;
@@ -25613,6 +25899,33 @@ db_get_like_optimization_bounds (const DB_VALUE * const pattern, DB_VALUE * boun
 	    {
 	      char *next_alpha_char_p = result + result_size;
 	      int next_len = 0;
+	      int char_size = 0;
+	      INTL_UTF8_VALIDITY validity = INTL_UTF8_VALID;
+
+	      /* a byte that is not a character of the codeset has no next character: the next one of an invalid UTF-8
+	       * byte wraps to U+0000 (intl_utf8_to_cp () returns 0xffffffff), and the bound below the pattern made
+	       * LIKE find no row.  No upper bound then, as for a pattern with no fixed prefix */
+	      intl_char_size ((unsigned char *) crt_char_p, 1, codeset, &char_size);
+	      if (codeset == INTL_CODESET_UTF8)
+		{
+		  validity = intl_check_utf8 ((unsigned char *) crt_char_p, char_size, NULL);
+		}
+	      else if (codeset == INTL_CODESET_KSC5601_EUC)
+		{
+		  validity = intl_check_euckr ((unsigned char *) crt_char_p, char_size, NULL);
+		}
+	      if (validity != INTL_UTF8_VALID)
+		{
+		  db_private_free_and_init (NULL, result);
+		  error_code =
+		    db_value_domain_max (bound, DB_TYPE_VARCHAR, DB_VALUE_PRECISION (pattern), DB_VALUE_SCALE (pattern),
+					 codeset, collation_id, NULL);
+		  if (error_code != NO_ERROR)
+		    {
+		      goto error_exit;
+		    }
+		  goto fast_exit;
+		}
 
 	      result_size +=
 		QSTR_NEXT_ALPHA_CHAR (collation_id, (unsigned char *) crt_char_p,
@@ -26470,11 +26783,10 @@ coerce_pos:
   else if (TP_IS_NUMERIC_TYPE (param_type))
     {
       DB_VALUE param_db_bigint;
-      TP_DOMAIN *domain, *param_domain;
+      TP_DOMAIN *domain;
       UINT64 param_bigint;
 
       /* try to convert to bigint */
-      param_domain = tp_domain_resolve_default (param_type);
       domain = tp_domain_resolve_default (DB_TYPE_BIGINT);
       /* don't mind error code here, we need to know if param is out of range */
       (void) tp_value_auto_cast_with_converter (param, &param_db_bigint, domain, param_conv_type, param_conv);
@@ -27932,9 +28244,9 @@ db_string_index_prefix (const DB_VALUE * string1, const DB_VALUE * string2, cons
   int cmp_res;
 
   assert (string1 != (DB_VALUE *) NULL);
-  assert (string2 != (DB_VALUE *) NULL);
-  assert (index_type != (DB_VALUE *) NULL);
 
+  /* the evaluation does not fetch the other operands of a NULL string1 (fetch_peek_arith ()): they come as NULL
+   * pointers, which DB_IS_NULL () takes as NULL */
   if (DB_IS_NULL (string1) || DB_IS_NULL (string2) || DB_IS_NULL (index_type))
     {
       if (QSTR_IS_BIT (DB_VALUE_DOMAIN_TYPE (string1)))

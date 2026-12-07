@@ -24,6 +24,7 @@
 #include "px_sp_eligibility.hpp"
 #include "xasl_aggregate.hpp"
 #include "xasl_analytic.hpp"
+#include "xasl_iteration.hpp"
 #include "xasl_predicate.hpp"
 #include <set>
 
@@ -93,6 +94,8 @@ namespace parallel_query_execute
     for (XASL_NODE *aptr_head_xasl: m_aptr_head_set)
       {
 	std::vector<std::set<XASL_NODE *>> aptr_set_vector;
+	/* a CTE runs before any job of its block (qexec_execute_mainblock_internal ()): reading it is no conflict */
+	std::vector<bool> aptr_is_cte;
 #if WITH_PARALLEL_DETAIL_INFO
 	_er_log_debug (ARG_FILE_LINE, "parallel_detail_info : check_xasl_recursive : aptr head : %p", aptr_head_xasl);
 #endif
@@ -103,6 +106,7 @@ namespace parallel_query_execute
 		auto child_set = get_child_xasl_set_recursive (aptr);
 		child_set.insert (aptr);
 		aptr_set_vector.push_back (child_set);
+		aptr_is_cte.push_back (aptr->type == CTE_PROC);
 	      }
 	  }
 	if (aptr_set_vector.size() > 1)
@@ -112,7 +116,7 @@ namespace parallel_query_execute
 		auto src_set = aptr_set_vector[i];
 		for (j=0; j<aptr_set_vector.size(); j++)
 		  {
-		    if (i==j)
+		    if (i==j || aptr_is_cte[j])
 		      {
 			continue;
 		      }
@@ -185,6 +189,13 @@ namespace parallel_query_execute
 	if (regu_var->value.arithptr->opcode == T_NEXT_VALUE)
 	  {
 	    m_has_next_value = true;
+	  }
+	/* the two lock the catalog directory as the transaction, so a sibling job sees that lock as its own; keeping
+	 * only their block out is not enough, since a block run inline overlaps the px jobs */
+	if (regu_var->value.arithptr->opcode == T_CLASS_LAST_ANALYZED_BY_OID
+	    || regu_var->value.arithptr->opcode == T_CLASS_STATS_STRATEGY_BY_OID)
+	  {
+	    m_is_parallel_executable = false;
 	  }
 	check_regu_var (regu_var->value.arithptr->leftptr);
 	check_regu_var (regu_var->value.arithptr->rightptr);
@@ -480,6 +491,11 @@ namespace parallel_query_execute
 	    m_is_parallel_executable = false;
 	  }
 	break;
+      case TARGET_HASH_PROBE:
+      {
+	check_regu_var_list (access_spec_type->s.hash_probe_node.probe_key_list);
+      }
+      break;
       case TARGET_CLASS_ATTR:
       case TARGET_DBLINK:
       case TARGET_REGUVAL_LIST:
@@ -505,6 +521,7 @@ namespace parallel_query_execute
 	break;
       }
   }
+
   void xasl_checker::add_xasl_recursive (XASL_NODE *xasl)
   {
     if (!xasl)
@@ -524,7 +541,7 @@ namespace parallel_query_execute
 	return;
       }
 
-    if (xasl->type == HASHJOIN_PROC || xasl->type == MERGELIST_PROC)
+    if (xasl->type == MERGELIST_PROC || xasl->type == HASHBUILD_PROC)
       {
 	for (XASL_NODE *aptr = xasl->aptr_list; aptr != nullptr; aptr = aptr->next)
 	  {
@@ -545,8 +562,14 @@ namespace parallel_query_execute
 	add_xasl_recursive (aptr);
 	m_xasl_map.insert (std::make_pair (xasl, aptr));
 	m_aptr_head_set.insert (xasl);
-	m_aptr_set.insert (aptr);
-	if (aptr->type == HASHJOIN_PROC || aptr->type == MERGELIST_PROC)
+	/* CTE_PROC runs before jobs; HASHBUILD_PROC runs inline on the main thread because
+	 * parallel_query_execute::execute_job_internal preserves only xasl->list_id and destroys build_state in
+	 * qexec_clear_xasl_for_parallel_aptr (). */
+	if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
+	  {
+	    m_aptr_set.insert (aptr);
+	  }
+	if (aptr->type == MERGELIST_PROC || aptr->type == HASHBUILD_PROC)
 	  {
 	    for (XASL_NODE *aptr2 = aptr->aptr_list; aptr2 != nullptr; aptr2 = aptr2->next)
 	      {
@@ -582,12 +605,45 @@ namespace parallel_query_execute
 	  {
 	    m_list_scan_map.insert (std::make_pair (xasl, scan_ptr->spec_list->s.list_node.xasl_node));
 	  }
+	/* a subquery a joined scan evaluates per row reads that row: no node inside it gets an executor, whose
+	 * jobs would clear the row's values with their predicates (make_parallel_query_executor_recursively ()
+	 * walks these lists too). The lists it scans are this block's reads for check_xasl_recursive (). */
+	std::function<bool (XASL_NODE *)> per_row_iter = [this, xasl] (XASL_NODE *sub) -> bool
+	{
+	  XASL_SET_FLAG (sub, XASL_NO_PARALLEL_SUBQUERY);
+	  for (ACCESS_SPEC_TYPE *spec = sub->spec_list; spec != nullptr; spec = spec->next)
+	    {
+	      if (spec->type == TARGET_LIST)
+		{
+		  m_list_scan_map.insert (std::make_pair (xasl, spec->s.list_node.xasl_node));
+		}
+	    }
+	  if (sub->merge_spec && sub->merge_spec->type == TARGET_LIST)
+	    {
+	      m_list_scan_map.insert (std::make_pair (xasl, sub->merge_spec->s.list_node.xasl_node));
+	    }
+	  return true;
+	};
+	for (XASL_NODE *dptr = scan_ptr->dptr_list; dptr != nullptr; dptr = dptr->next)
+	  {
+	    cubxasl::iterate_xasl_tree (dptr, per_row_iter, true);
+	  }
+	for (XASL_NODE *fptr = scan_ptr->fptr_list; fptr != nullptr; fptr = fptr->next)
+	  {
+	    cubxasl::iterate_xasl_tree (fptr, per_row_iter, true);
+	  }
 	for (XASL_NODE *aptr = scan_ptr->aptr_list; aptr != nullptr; aptr = aptr->next)
 	  {
+	    /* a joined scan's aptr (an inner temp list, an uncorrelated subquery of the inner scan) runs as a job as
+	     * well: check its subtree as an aptr of the block's head */
+	    add_xasl_recursive (aptr);
 	    m_xasl_map.insert (std::make_pair (xasl, aptr));
 	    m_aptr_head_set.insert (xasl);
-	    m_aptr_set.insert (aptr);
-	    if (aptr->type == HASHJOIN_PROC || aptr->type == MERGELIST_PROC)
+	    if (aptr->type != CTE_PROC && aptr->type != HASHBUILD_PROC)
+	      {
+		m_aptr_set.insert (aptr);
+	      }
+	    if (aptr->type == MERGELIST_PROC || aptr->type == HASHBUILD_PROC)
 	      {
 		for (XASL_NODE *aptr2 = aptr->aptr_list; aptr2 != nullptr; aptr2 = aptr2->next)
 		  {

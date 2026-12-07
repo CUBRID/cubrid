@@ -73,6 +73,7 @@
 #include "object_domain.h"
 #include "object_primitive.h"
 #include "object_representation.h"
+#include "sensitivity_label.hpp"
 #include "trigger_manager.h"
 #include "release_string.h"
 #include "object_accessor.h"
@@ -95,6 +96,7 @@
 #include "dbtype.h"
 #include "crypt_opfunc.h"
 #include "method_callback.hpp"
+#include "sp_context_rules.hpp"
 #include "network.h"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
@@ -105,8 +107,13 @@
 #define DB_SERIAL_MIN "-99999999999999999999999999999999999999"
 
 #define UNIQUE_SAVEPOINT_ALTER_TRIGGER "aLTERtRIGGER"
+#define UNIQUE_SAVEPOINT_SENSITIVITY_LABEL "sENSITIVITYlABEL"
+#define UNIQUE_SAVEPOINT_CREATE_BLOCK_TRIGGER "cREATEbLOCKtRIGGER"
 
-#define CUSTOM_PRINT_4_SHA_COMPUTE (PT_CONVERT_RANGE | PT_PRINT_QUOTES | PT_PRINT_USER | PT_PRINT_HOST_VAR_COUNT | PT_PRINT_DBLINK_INFO)
+/* the XASL cache key text; the parameters a compilation reads (PRM_FOR_QRY_STRING) are in it for DML too, as for
+ * SELECT, so that a plan compiled under another value is not reused (CBRD-28029) */
+#define CUSTOM_PRINT_4_SHA_COMPUTE (PT_CONVERT_RANGE | PT_PRINT_QUOTES | PT_PRINT_USER | PT_PRINT_HOST_VAR_COUNT \
+				    | PT_PRINT_DBLINK_INFO | PT_PRINT_DIFFERENT_SYSTEM_PARAMETERS)
 /*
  * Function Group:
  * Do create/alter/drop serial statement
@@ -138,6 +145,8 @@
 
 static void do_set_trace_to_query_flag (QUERY_FLAG * query_flag);
 static void do_send_plan_trace_to_session (PARSER_CONTEXT * parser);
+static void do_clear_odku_constants (ODKU_INFO * odku);
+static int do_set_lock_timeout_hint (PT_HINT_ENUM hint, PT_NODE * hint_arg);
 static int do_vacuum (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_checks (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** class_,
 			     PT_NODE ** update, PT_NODE * values);
@@ -150,8 +159,15 @@ static int do_create_synonym_internal (const char *synonym_name, DB_OBJECT * syn
 static int do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym, const int if_exists,
 				     DB_OBJECT * synonym_class_obj, DB_OBJECT * synonym_obj);
 static int do_rename_synonym_internal (const char *old_synonym_name, const char *new_synonym_name);
+static int do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
+static int do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info);
+static int append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names,
+				   PT_NODE ** dropped_columns);
+static int drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns);
+static int do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
+static int do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info);
 static PT_NODE *do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk);
-#define MAX_SERIAL_INVARIANT	8
+#define MAX_SERIAL_INVARIANT	10
 typedef struct serial_invariant SERIAL_INVARIANT;
 
 /* an invariant which serial must hold */
@@ -213,7 +229,9 @@ static int do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, P
 			       const char **savepoint_name, int *row_count_ptr);
 static void init_compile_context (PARSER_CONTEXT * parser);
 
-static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd);
+static int do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd,
+			       const PT_NODE * write_stmt);
+static const PT_NODE *do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades);
 
 static int get_dblink_password_encrypt (const char *passwd, DB_VALUE * encrypt_val);
 static int get_dblink_password_decrypt (const char *passwd_cipher, DB_VALUE * decrypt_val);
@@ -388,7 +406,6 @@ auto_increment_cache_fits_range (DB_VALUE * inc_val, DB_VALUE * min_val, DB_VALU
     {
       goto end;
     }
-  FLOAT_TO_FIXED_NUMERIC (&range_val);
 
   /* ABS (cached_num * inc_val) <= range_val */
   db_make_int (&cached_num_int_val, cached_num);
@@ -412,7 +429,6 @@ auto_increment_cache_fits_range (DB_VALUE * inc_val, DB_VALUE * min_val, DB_VALU
     {
       goto end;
     }
-  FLOAT_TO_FIXED_NUMERIC (&tmp_val);
 
   error = db_abs_dbval (&abs_cached_range_val, &tmp_val);
   if (error != NO_ERROR)
@@ -480,7 +496,7 @@ truncate_need_repl_log (PT_NODE * statement)
 	  return false;
 	}
 
-      cons = classobj_find_cons_primary_key (class_->constraints);
+      cons = classobj_find_cons_replication_key (class_->constraints);
       if (cons != NULL)
 	{
 	  return true;
@@ -1101,6 +1117,10 @@ do_update_auto_increment_serial_on_rename (MOP serial_obj, const char *class_nam
    */
   assert (WS_ISDIRTY (serial_object) == false);
 
+  /* before the row takes its new name: a write-back replicates at once, ahead of this DDL, keyed by the name this
+   * transaction sees, and the standby has only the committed one */
+  (void) serial_decache (ws_oid (serial_object));
+
   ws_decache (serial_object);
   /* no need to get last version for serial - actually, the purpose is AU_FETCH_WRITE, so fetch type is not relevant;
    * the last version will be locked and it will be considered visibile only if delid is not set */
@@ -1258,7 +1278,7 @@ do_reset_auto_increment_serial (MOP serial_obj)
    * on rollback be undone with it. */
   (void) serial_decache (ws_oid (serial_object));
 
-  error_code = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &start_value);
+  error_code = db_get (serial_object, SERIAL_ATTR_START_VAL, &start_value);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -1338,7 +1358,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
    * 1. obtain NUMERIC value from node_new_val
    * 2. obtain max value of the serial.
    * 3. if the new value is greater than max, throw an error
-   * 4. reset the serial: started = 0, cur = min = new cur;
+   * 4. reset the serial: started = 0, cur = min = start = new cur;
    */
 
 
@@ -1412,7 +1432,7 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   /*
-   * RESET serial: min = new_val; cur = new_val; started = 0 */
+   * RESET serial: min = new_val; start = new_val; cur = new_val; started = 0 */
 
   obj_tmpl = dbt_edit_object (serial_object);
   if (obj_tmpl == NULL)
@@ -1423,6 +1443,12 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
     }
 
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &new_val);
+  if (error_code != NO_ERROR)
+    {
+      goto error_exit;
+    }
+
+  error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &new_val);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -1812,10 +1838,10 @@ do_create_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
    * 1. user input
    * 2. start_val
    * 3. 1
-   * 4. -e36
+   * 4. negative_e38 (DB_SERIAL_MIN)
    * min_val_msgid is the proper message id. it's for error message generation
    * when min_val violates some invariants.
-   * if min_val is 1 or -e36, min_val_msgid is set to 0 (default value) because
+   * if min_val is 1 or negative_e38, min_val_msgid is set to 0 (default value) because
    *  constants can't be the reason which violate invariants.
    * if min_val is from user input, min_val_msgid is set to
    * MSGCAT_SEMANTIC_SERIAL_MIN_VAL_INVALID.
@@ -2066,7 +2092,6 @@ do_create_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  goto end;
 	}
-      FLOAT_TO_FIXED_NUMERIC (&tmp_val);
 
       error = db_abs_dbval (&abs_cached_range_val, &tmp_val);
       if (error != NO_ERROR)
@@ -2443,7 +2468,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   int error = NO_ERROR;
   PT_NODE *dtyp;
   char *att_name = NULL, serial_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0', };
-  DB_VALUE e38, current_val, max_val, value;
+  DB_VALUE e38, current_val, start_val, max_val, value;
   int i, compare_result, save;
   char *p, num[DB_MAX_FIXED_NUMERIC_PRECISION + 1];
   char att_downcase_name[SM_MAX_IDENTIFIER_LENGTH];
@@ -2452,6 +2477,7 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
   db_make_null (&e38);
   db_make_null (&value);
   db_make_null (&current_val);
+  db_make_null (&start_val);
   db_make_null (&max_val);
   OID_SET_NULL (&serial_obj_id);
 
@@ -2520,6 +2546,12 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
       goto end;
     }
 
+  error = db_get (serial_mop, SERIAL_ATTR_START_VAL, &start_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
   /* max value - depends on att's domain */
   db_value_domain_init (&max_val, DB_TYPE_NUMERIC, DB_MAX_FIXED_NUMERIC_PRECISION, 0);
 
@@ -2560,6 +2592,15 @@ do_update_maxvalue_of_auto_increment_serial (PARSER_CONTEXT * parser, MOP * seri
 
   /* check (current_val <= max_val) */
   compare_result = tp_value_compare (&current_val, &max_val, 1, 0);
+  if (compare_result != DB_LT && compare_result != DB_EQ)
+    {
+      error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      goto end;
+    }
+
+  /* check (start_val <= max_val): TRUNCATE restarts at start_val */
+  compare_result = tp_value_compare (&start_val, &max_val, 1, 0);
   if (compare_result != DB_LT && compare_result != DB_EQ)
     {
       error = ER_AUTO_INCREMENT_STARTVAL_MUST_LT_MAXVAL;
@@ -2610,6 +2651,7 @@ end:
   pr_clear_value (&e38);
   pr_clear_value (&value);
   pr_clear_value (&current_val);
+  pr_clear_value (&start_val);
   pr_clear_value (&max_val);
 
   if (obj_tmpl != NULL)
@@ -2645,7 +2687,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   DB_VALUE zero, e38, negative_e38;
   DB_DATA_STATUS data_stat;
-  DB_VALUE old_inc_val, old_max_val, old_min_val, old_cached_num;
+  DB_VALUE old_inc_val, old_max_val, old_min_val, old_start_val, old_cached_num;
   DB_VALUE current_val, start_val, cached_num_val;
   DB_VALUE new_inc_val, new_max_val, new_min_val;
   DB_VALUE cmp_result;
@@ -2680,6 +2722,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   db_make_null (&old_inc_val);
   db_make_null (&old_max_val);
   db_make_null (&old_min_val);
+  db_make_null (&old_start_val);
   db_make_null (&new_inc_val);
   db_make_null (&new_max_val);
   db_make_null (&new_min_val);
@@ -2778,6 +2821,12 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   error = db_get (serial_object, SERIAL_ATTR_MIN_VAL, &old_min_val);
+  if (error < 0)
+    {
+      goto end;
+    }
+
+  error = db_get (serial_object, SERIAL_ATTR_START_VAL, &old_start_val);
   if (error < 0)
     {
       goto end;
@@ -3067,6 +3116,18 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 			       (cur_val_change) ? MSGCAT_SEMANTIC_SERIAL_START_VAL_INVALID : 0,
 			       ER_INVALID_SERIAL_VALUE);
 
+  /* without START WITH, start_val above is current_val; the stored start_val must fit a new bound too */
+  if (!cur_val_change && min_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_min_val, old_start_val, PT_LE,
+				   MSGCAT_SEMANTIC_SERIAL_MIN_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+  if (!cur_val_change && max_val_change)
+    {
+      initialize_serial_invariant (&invariants[ninvars++], new_max_val, old_start_val, PT_GE,
+				   MSGCAT_SEMANTIC_SERIAL_MAX_VAL_INVALID, 0, ER_INVALID_SERIAL_VALUE);
+    }
+
   /* invariant for inc_val != zero */
   initialize_serial_invariant (&invariants[ninvars++], new_inc_val, zero, PT_NE, MSGCAT_SEMANTIC_SERIAL_INC_VAL_ZERO, 0,
 			       ER_INVALID_SERIAL_VALUE);
@@ -3113,7 +3174,6 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  goto end;
 	}
-      FLOAT_TO_FIXED_NUMERIC (&tmp_val);
 
       error = db_abs_dbval (&abs_cached_range_val, &tmp_val);
       if (error != NO_ERROR)
@@ -3167,6 +3227,11 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
       if (cur_val_change)
 	{
 	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_CURRENT_VAL, &start_val);
+	  if (error < 0)
+	    {
+	      goto end;
+	    }
+	  error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_START_VAL, &start_val);
 	  if (error < 0)
 	    {
 	      goto end;
@@ -3404,6 +3469,9 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
       goto end;
     }
 
+  /* before the delete takes the row's X lock, so the unissued tail goes back; the decache after it drops an entry
+   * made meanwhile */
+  (void) serial_decache (&serial_obj_id);
   error = db_drop (serial_object);
   if (error < 0)
     {
@@ -3438,10 +3506,168 @@ end:
 /* statement execution state; per connection (thread-local for multiple connections) */
 CUB_THREAD_LOCAL bool do_Trigger_involved;
 
+/* nesting depth of client UPDATEs that keep rows changing a unique key in the workspace until the statement end */
+static CUB_THREAD_LOCAL int do_Unique_check_deferred = 0;
+
 /* do_Trigger_involved does not accurately distinguish
  * whether the corresponding query is a trigger syntax.
  * Therefore, a separate global variable is set to distinguish whether the query is related to a trigger */
 CUB_THREAD_LOCAL bool cdc_Trigger_involved = false;
+
+static bool
+is_replication_class (const char *classname)
+{
+  DB_OBJECT *class_obj;
+
+  if (classname == NULL)
+    {
+      return false;
+    }
+
+  class_obj = db_find_class (classname);
+  if (class_obj == NULL)
+    {
+      assert (false);
+      return false;
+    }
+
+  return sm_is_replication_class (class_obj);
+}
+
+/* Safely extract the class name from a PT_SPEC; returns NULL when the spec has no entity name
+ * (e.g. a derived table). is_replication_class (NULL) is false, so callers stay null-safe. */
+static const char *
+get_spec_classname (PT_NODE * spec)
+{
+  if (spec == NULL || spec->info.spec.entity_name == NULL)
+    {
+      return NULL;
+    }
+
+  return spec->info.spec.entity_name->info.name.original;
+}
+
+/* parser_walk_tree callback: set *found when a spec in the (derived) subtree
+ * resolves to a replication class. Used for updatable vclass targets that
+ * mq_rewrite_vclass_spec_as_derived pushed into a derived table (the outer
+ * spec's entity_name/flat_entity_list are cleared, so the real base classes
+ * live only inside the derived subtree). */
+static PT_NODE *
+pt_spec_repl_class_walk (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+  PT_NODE *cls;
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  if (node != NULL && node->node_type == PT_SPEC)
+    {
+      for (cls = node->info.spec.flat_entity_list; cls != NULL; cls = cls->next)
+	{
+	  if (cls->info.name.db_object != NULL && sm_is_replication_class (cls->info.name.db_object))
+	    {
+	      *found = true;
+	      *continue_walk = PT_STOP_WALK;
+	      return node;
+	    }
+	}
+    }
+
+  return node;
+}
+
+/* A modify target may be named directly (entity_name / flat_entity_list) or,
+ * when an updatable vclass is rewritten into a derived table, have its real
+ * base classes only inside the derived subtree. Inspect both so SBR is not
+ * skipped for a derived vclass INSERT/UPDATE/DELETE target. */
+static bool
+spec_has_replication_class (PARSER_CONTEXT * parser, PT_NODE * spec)
+{
+  PT_NODE *cls;
+  bool found = false;
+
+  if (spec == NULL)
+    {
+      return false;
+    }
+
+  /* named / non-derived target: entity_name + resolved flat_entity_list */
+  if (is_replication_class (get_spec_classname (spec)))
+    {
+      return true;
+    }
+  for (cls = spec->info.spec.flat_entity_list; cls != NULL; cls = cls->next)
+    {
+      if (cls->info.name.db_object != NULL && sm_is_replication_class (cls->info.name.db_object))
+	{
+	  return true;
+	}
+    }
+
+  /* derived vclass target: the real base classes are inside the derived subtree */
+  if (spec->info.spec.derived_table != NULL)
+    {
+      parser_walk_tree (parser, spec->info.spec.derived_table, pt_spec_repl_class_walk, &found, NULL, NULL);
+    }
+
+  return found;
+}
+
+bool
+is_data_repl_log_enabled (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *spec;
+
+  if (statement == NULL)
+    {
+      return false;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      return true;
+    }
+
+  switch (statement->node_type)
+    {
+    case PT_INSERT:
+      /* INSERT has a single target spec. The INSERT...SELECT source tables are not modify targets and
+       * are intentionally not inspected here. */
+      return spec_has_replication_class (parser, statement->info.insert.spec);
+
+    case PT_UPDATE:
+      /* Only the specs actually updated decide replication, not join-only specs. In a multi-table UPDATE
+       * the modified tables are the ones flagged PT_SPEC_FLAG_UPDATE (the first FROM spec is not
+       * necessarily a target). Generate SBR when any updated target is a replication class. */
+      for (spec = statement->info.update.spec; spec != NULL; spec = spec->next)
+	{
+	  if ((spec->info.spec.flag & PT_SPEC_FLAG_UPDATE) && spec_has_replication_class (parser, spec))
+	    {
+	      return true;
+	    }
+	}
+      return false;
+
+    case PT_DELETE:
+      /* Only the specs actually deleted decide replication, not join-only specs. The deleted tables are
+       * the ones flagged PT_SPEC_FLAG_DELETE. Generate SBR when any deleted target is a replication class. */
+      for (spec = statement->info.delete_.spec; spec != NULL; spec = spec->next)
+	{
+	  if ((spec->info.spec.flag & PT_SPEC_FLAG_DELETE) && spec_has_replication_class (parser, spec))
+	    {
+	      return true;
+	    }
+	}
+      return false;
+
+    default:
+      return true;
+    }
+}
 
 /*
  * do_statement() -
@@ -3462,6 +3688,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   RESERVED_CLASS_INFO_LIST reserved_cls_info = { NULL, 0 };
   OID *reserved_oid = NULL;
   unsigned save_compile_uncached = parser->flag.compile_uncached;
+  sp_frame_guard dblink_dml_frame (statement != NULL && statement->flag.has_sp_call
+				   && PT_IS_DBLINK_DML_QUERY (statement), parser, statement);
+  UINT64 outer_rand_execution;
 
   /* what compiles here is not cached: a trigger action at every firing, a statement that cannot be prepared */
   parser->flag.compile_uncached = 1;
@@ -3471,6 +3700,9 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* If it is an internally created statement, set its host variable info again to search host variables at parent
    * parser */
   SET_HOST_VARIABLES_IF_INTERNAL_STATEMENT (parser);
+
+  /* a fixed-seed random call evaluated on the client starts its sequence again, as a server execution does */
+  outer_rand_execution = pt_start_rand_execution (parser);
 
   if (statement)
     {
@@ -3502,7 +3734,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
        * error. */
 
       /* disable data replication log for schema replication log types in HA mode */
-      if (!HA_DISABLED () && is_stmt_based_repl_type (statement))
+      if (!HA_DISABLED () && is_stmt_based_repl_type (statement) && is_data_repl_log_enabled (parser, statement))
 	{
 	  need_stmt_replication = true;
 
@@ -3597,6 +3829,10 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_CREATE_SYNONYM:
 	case PT_DROP_SYNONYM:
 	case PT_RENAME_SYNONYM:
+
+	case PT_CREATE_SENSITIVITY_LABEL:
+	case PT_ALTER_SENSITIVITY_LABEL:
+	case PT_DROP_SENSITIVITY_LABEL:
 
 	  /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
 	  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
@@ -3723,7 +3959,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	case PT_DIFFERENCE:
 	case PT_INTERSECTION:
 	case PT_SELECT:
-	  error = do_select (parser, statement);
+	  error = do_select (parser, statement, NULL);
 	  break;
 
 	case PT_TRUNCATE:
@@ -3884,6 +4120,18 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  error = do_rename_synonym (parser, statement);
 	  break;
 
+	case PT_CREATE_SENSITIVITY_LABEL:
+	  error = do_create_sensitivity_label (parser, statement);
+	  break;
+
+	case PT_ALTER_SENSITIVITY_LABEL:
+	  error = do_alter_sensitivity_label (parser, statement);
+	  break;
+
+	case PT_DROP_SENSITIVITY_LABEL:
+	  error = do_drop_sensitivity_label (parser, statement);
+	  break;
+
 	default:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PT_UNKNOWN_STATEMENT, 1, statement->node_type);
 	  break;
@@ -3924,6 +4172,7 @@ do_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 end:
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
+  pt_end_rand_execution (parser, outer_rand_execution);
   /* There may be parse tree fragments that were collected during the execution of the statement that should be freed
    * now. */
   pt_free_orphans (parser);
@@ -4027,6 +4276,98 @@ stop_walk:
   return stmt;
 }
 
+/*
+ * do_check_result_cache_unsafe_expr () - find an expression whose value changes from one execution to another
+ *   return: node
+ *   arg (out): bool, set false when one is found
+ *
+ * Note: the list is the one of the parser (parser_cannot_cache in csql_grammar.y). A stored function makes the
+ *       statement cannot_prepare, which does not use the result cache either.
+ */
+static PT_NODE *
+do_check_result_cache_unsafe_expr (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *safe = (bool *) arg;
+
+  if (node->node_type == PT_METHOD_CALL)
+    {
+      *safe = false;
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_SYS_TIME:
+	case PT_CURRENT_TIME:
+	case PT_SYS_DATE:
+	case PT_CURRENT_DATE:
+	case PT_SYS_DATETIME:
+	case PT_CURRENT_DATETIME:
+	case PT_SYS_TIMESTAMP:
+	case PT_CURRENT_TIMESTAMP:
+	case PT_UTC_TIME:
+	case PT_UTC_DATE:
+	case PT_UNIX_TIMESTAMP:
+	case PT_TZ_OFFSET:
+	case PT_UTC_TIMESTAMP:
+	case PT_UUID:
+	case PT_SYS_GUID:
+	case PT_RAND:
+	case PT_RANDOM:
+	case PT_DRAND:
+	case PT_DRANDOM:
+	case PT_CURRENT_VALUE:
+	case PT_NEXT_VALUE:
+	case PT_CURRENT_VALUE_BY_OID:
+	case PT_CURRENT_USER:
+	case PT_LOCAL_TRANSACTION_ID:
+	case PT_ROW_COUNT:
+	case PT_LAST_INSERT_ID:
+	case PT_CLASS_LAST_ANALYZED_BY_OID:
+	case PT_CLASS_STATS_STRATEGY_BY_OID:
+	case PT_TRACE_STATS:
+	case PT_INCR:
+	case PT_DECR:
+	case PT_BLOB_FROM_FILE:
+	case PT_CLOB_FROM_FILE:
+	  *safe = false;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  if (!*safe)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * do_is_result_cache_safe () - whether the result of a query may be reused by a later execution
+ *   return: false when the query, its subqueries, derived tables, CTEs or the views merged into it call an expression
+ *           whose value changes from one execution to another
+ *   query (in): a query; its next list is not visited
+ *
+ * Note: the tree is the one about to be executed, after view translation and rewrites: a function that a view calls
+ *       but that a merge drops from the tree does not prevent the reuse.
+ */
+static bool
+do_is_result_cache_safe (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  bool safe = true;
+  PT_NODE *next;
+
+  next = query->next;
+  query->next = NULL;
+  (void) parser_walk_tree (parser, query, do_check_result_cache_unsafe_expr, &safe, NULL, NULL);
+  query->next = next;
+
+  return safe;
+}
+
 static PT_NODE *
 do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int *continue_walk)
 {
@@ -4073,6 +4414,14 @@ do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int
 
 	  if (stmt->info.query.flag.do_not_cache)
 	    {
+	      return stmt;
+	    }
+
+	  /* the parser marks the query calling such a function only, not the one including it */
+	  if (!do_is_result_cache_safe (parser, stmt))
+	    {
+	      stmt->info.query.flag.do_cache = 0;
+	      stmt->info.query.flag.do_not_cache = 1;
 	      return stmt;
 	    }
 	}
@@ -4209,6 +4558,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   RESERVED_CLASS_INFO_LIST reserved_cls_info = { NULL, 0 };
   OID *reserved_oid = NULL;
+  sp_frame_guard dblink_dml_frame (statement->flag.has_sp_call && PT_IS_DBLINK_DML_QUERY (statement), parser,
+				   statement);
+  UINT64 outer_rand_execution;
 
   assert (parser->query_id == NULL_QUERY_ID);
   /* save old read fetch instance version */
@@ -4217,6 +4569,9 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* If it is an internally created statement, set its host variable info again to search host variables at parent
    * parser */
   SET_HOST_VARIABLES_IF_INTERNAL_STATEMENT (parser);
+
+  /* a fixed-seed random call evaluated on the client starts its sequence again, as a server execution does */
+  outer_rand_execution = pt_start_rand_execution (parser);
 
   /* skip ddl execution in case of parameter or opt. level */
   if (pt_is_ddl_statement (statement) != 0)
@@ -4245,7 +4600,7 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* for the subset of nodes which represent top level statements, process them; for any other node, return an error */
 
   /* disable data replication log for schema replication log types in HA mode */
-  if (!HA_DISABLED () && is_stmt_based_repl_type (statement))
+  if (!HA_DISABLED () && is_stmt_based_repl_type (statement) && is_data_repl_log_enabled (parser, statement))
     {
       need_stmt_based_repl = true;
 
@@ -4341,6 +4696,10 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_CREATE_SYNONYM:
     case PT_DROP_SYNONYM:
     case PT_RENAME_SYNONYM:
+
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
       /* Need to get dirty version when fetch the instance. That's because we are in an update command. */
       db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
       break;
@@ -4570,6 +4929,15 @@ do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
     case PT_RENAME_SYNONYM:
       err = do_rename_synonym (parser, statement);
       break;
+    case PT_CREATE_SENSITIVITY_LABEL:
+      err = do_create_sensitivity_label (parser, statement);
+      break;
+    case PT_ALTER_SENSITIVITY_LABEL:
+      err = do_alter_sensitivity_label (parser, statement);
+      break;
+    case PT_DROP_SENSITIVITY_LABEL:
+      err = do_drop_sensitivity_label (parser, statement);
+      break;
 
     default:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PT_UNKNOWN_STATEMENT, 1, statement->node_type);
@@ -4613,6 +4981,7 @@ end:
 
   /* restore old read fetch instance version */
   db_set_read_fetch_instance_version (read_fetch_instance_version);
+  pt_end_rand_execution (parser, outer_rand_execution);
 
   /* There may be parse tree fragments that were collected during the execution of the statement that should be freed
    * now. */
@@ -6206,6 +6575,13 @@ get_savepoint_name_from_db_value (DB_VALUE * val)
   ((statement)->node_type == PT_TRIGGER_ACTION \
    && (statement)->info.trigger_action.action_type == PT_PRINT)
 
+#define IS_PLCSQL_BLOCK_ACTION_STATEMENT(statement) \
+  ((statement)->node_type == PT_TRIGGER_ACTION \
+   && (statement)->info.trigger_action.action_type == PT_PLCSQL_BLOCK)
+
+/* name prefix of the internal procedures made from PL/CSQL block actions */
+#define TRIGGER_BLOCK_SP_PREFIX "__trsp_"
+
 #define PT_NODE_TR_NAME(node) \
  ((node)->info.create_trigger.trigger_name->info.name.original)
 #define PT_NODE_TR_STATUS(node) \
@@ -6251,6 +6627,24 @@ static int check_merge_trigger (PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, P
 static char **find_update_columns (int *count_ptr, PT_NODE * statement);
 static void get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source,
 			       PT_NODE * statement);
+static char *append_block_text (PARSER_CONTEXT * parser, char *text, const char *tail);
+static char *append_block_name (PARSER_CONTEXT * parser, char *text, const char *name);
+static const char *skip_block_comment (const char *text);
+static const char *skip_block_string (const char *text);
+static const char *skip_block_delimited_id (const char *text);
+static const char *skip_block_blanks_and_comments (const char *text);
+static const char *find_block_name (const char *block, const char *from, const char *name, const char **after);
+static int scan_block_fields (const char *block, const char *name, const TR_BLOCK_COLUMN * columns, int n_columns,
+			      bool * reads, bool * reads_field, bool * assigned);
+static bool block_declares_record (const char *block, const char *name);
+static char *make_block_procedure_sql (PARSER_CONTEXT * parser, const char *quoted_name, const char *block,
+				       const char **names, int n_names, TR_BLOCK_COLUMN * columns, int n_columns,
+				       const bool * reads);
+static char *make_block_call_arguments (PARSER_CONTEXT * parser, const char **names, int n_names,
+					TR_BLOCK_COLUMN * columns, int n_columns, const bool * reads);
+static int create_trigger_block_procedure (PARSER_CONTEXT * parser, const char *trigger_name, const char *block,
+					   DB_TRIGGER_EVENT event, DB_TRIGGER_TIME action_time, DB_OBJECT * class_,
+					   char *sp_name, int sp_name_size, const char **call_source);
 
 /*
  * merge_mop_list_extension() -
@@ -7257,6 +7651,799 @@ get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char
 }
 
 /*
+ * append_block_text() - Appends to a text made for a PL/CSQL block action.
+ *   return: the text, or NULL on an allocation failure
+ *   parser(in): Parse context the text is allocated in
+ *   text(in): text so far, or NULL once an append has failed
+ *   tail(in): text to append
+ *
+ * Note:
+ *    pt_append_string starts a new text from the tail when it is given NULL.
+ *    A text that failed once would then go on from its middle.
+ *    NULL stays NULL here, so a text is whole or missing.
+ */
+static char *
+append_block_text (PARSER_CONTEXT * parser, char *text, const char *tail)
+{
+  return text == NULL ? NULL : pt_append_string (parser, text, tail);
+}
+
+/*
+ * append_block_name() - Appends an identifier in brackets to a text made for a PL/CSQL block
+ *                       action.
+ *   return: the text, or NULL on an allocation failure
+ *   parser(in): Parse context the text is allocated in
+ *   text(in): text so far, or NULL once an append has failed
+ *   name(in): identifier to append
+ *
+ * Note:
+ *    The name of a column may be a reserved word, so it is delimited.
+ */
+static char *
+append_block_name (PARSER_CONTEXT * parser, char *text, const char *name)
+{
+  text = append_block_text (parser, text, "[");
+  text = append_block_text (parser, text, name);
+
+  return append_block_text (parser, text, "]");
+}
+
+/* a character of a PL/CSQL identifier. It is a letter, a digit, an underscore or a multibyte one */
+#define IS_BLOCK_ID_CHAR(c) (char_isalnum (c) || (c) == '_' || ((unsigned char) (c)) >= 0x80)
+/* the opening delimiter of a delimited PL/CSQL identifier, and the closing one that goes with it */
+#define IS_BLOCK_ID_DELIMITER(c) ((c) == '[' || (c) == '"' || (c) == '`')
+#define IS_BLOCK_ID_DELIMITER_CLOSE(c) ((c) == '[' ? ']' : (c))
+
+/*
+ * skip_block_comment() - Skips a comment of PL/CSQL at the start of a text.
+ *   return: the end of the comment, or the text itself when it does not start with a comment
+ *   text(in): PL/CSQL text
+ */
+static const char *
+skip_block_comment (const char *text)
+{
+  const char *end;
+
+  if ((text[0] == '-' && text[1] == '-') || (text[0] == '/' && text[1] == '/'))
+    {
+      end = strpbrk (text, "\r\n");
+      return (end != NULL) ? end : text + strlen (text);
+    }
+
+  if (text[0] == '/' && text[1] == '*')
+    {
+      end = strstr (text + 2, "*/");
+      return (end != NULL) ? end + 2 : text + strlen (text);
+    }
+
+  return text;
+}
+
+/*
+ * skip_block_string() - Skips a string literal of PL/CSQL at the start of a text.
+ *   return: the end of the string, or the text itself when it does not start with a string
+ *   text(in): PL/CSQL text
+ *
+ * Note:
+ *    Two quotes in a row are a quote inside the string.
+ */
+static const char *
+skip_block_string (const char *text)
+{
+  if (*text != '\'')
+    {
+      return text;
+    }
+
+  for (text++; *text != '\0'; text++)
+    {
+      if (*text == '\'')
+	{
+	  if (text[1] != '\'')
+	    {
+	      return text + 1;
+	    }
+	  text++;
+	}
+    }
+
+  return text;
+}
+
+/*
+ * skip_block_delimited_id() - Finds the end of a delimited identifier of PL/CSQL.
+ *   return: the closing delimiter, or NULL when the identifier is not closed
+ *   text(in): PL/CSQL text that starts with the opening delimiter of [x], "x" or `x`
+ *
+ * Note:
+ *    Two closing delimiters in a row are a delimiter inside "x" and `x`.
+ *    The closing delimiter itself is returned, not the text after it, as the scan steps past it.
+ */
+static const char *
+skip_block_delimited_id (const char *text)
+{
+  char close = IS_BLOCK_ID_DELIMITER_CLOSE (*text);
+
+  for (text++; *text != '\0'; text++)
+    {
+      if (*text == close)
+	{
+	  if (close == ']' || text[1] != close)
+	    {
+	      return text;
+	    }
+	  text++;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * skip_block_blanks_and_comments() - Skips the blanks and the comments of PL/CSQL at the start
+ *                                    of a text.
+ *   return: the first token of the text, or its end
+ *   text(in): PL/CSQL text
+ */
+static const char *
+skip_block_blanks_and_comments (const char *text)
+{
+  const char *next;
+
+  while (true)
+    {
+      while (char_isspace (*text))
+	{
+	  text++;
+	}
+
+      next = skip_block_comment (text);
+      if (next == text)
+	{
+	  return text;
+	}
+      text = next;
+    }
+}
+
+/*
+ * find_block_name() - Finds the next place a PL/CSQL block has a name as a token of its own.
+ *   return: the start of the name, or NULL when the rest of the block does not have it
+ *   block(in): PL/CSQL block text
+ *   from(in): place in the block the scan starts from
+ *   name(in): name to find
+ *   after(out): the text after the name
+ *
+ * Note:
+ *    The scan is lexical.
+ *    Comments and string literals are skipped as the lexer of PL/CSQL takes them.
+ *    The name may be delimited, as [x], "x" or `x`.
+ *    A delimited identifier is one token, so a comment mark inside it starts no comment.
+ *    A name after a dot is part of a longer name, such as a table with an owner.
+ */
+static const char *
+find_block_name (const char *block, const char *from, const char *name, const char **after)
+{
+  const char *p, *next;
+  size_t name_len = strlen (name);
+
+  for (p = from; *p != '\0'; p++)
+    {
+      next = skip_block_comment (p);
+      if (next == p)
+	{
+	  next = skip_block_string (p);
+	}
+      if (next != p)
+	{
+	  if (*next == '\0')
+	    {
+	      break;
+	    }
+	  /* the loop steps to the character after the comment or the string */
+	  p = next - 1;
+	  continue;
+	}
+
+      if (IS_BLOCK_ID_DELIMITER (*p))
+	{
+	  /* [name], "name" or `name`. A delimited identifier that is not the name is passed */
+	  next = skip_block_delimited_id (p);
+	  if (next == NULL)
+	    {
+	      break;
+	    }
+	  if ((size_t) (next - p - 1) == name_len && strncasecmp (p + 1, name, name_len) == 0
+	      && (p == block || (!IS_BLOCK_ID_CHAR (p[-1]) && p[-1] != '.')))
+	    {
+	      *after = next + 1;
+	      return p;
+	    }
+	  p = next;
+	}
+      else if (strncasecmp (p, name, name_len) == 0 && !IS_BLOCK_ID_CHAR (p[name_len])
+	       && (p == block || (!IS_BLOCK_ID_CHAR (p[-1]) && p[-1] != '.')))
+	{
+	  *after = p + name_len;
+	  return p;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * scan_block_fields() - Finds the columns a PL/CSQL block reads through a correlation name,
+ *                       as name.column, in one pass over the block.
+ *   return: number of the columns the block reads
+ *   block(in): PL/CSQL block text
+ *   name(in): correlation name
+ *   columns(in): columns of the class, with their names in lower case as the class keeps them
+ *   n_columns(in): number of the columns
+ *   reads(out): for each column, whether the block reads it
+ *   reads_field(out): whether the block has a name.field at all, a column or not
+ *   assigned(out): whether the block assigns a value to a name.field, as name.field := ...
+ *
+ * Note:
+ *    The scan is lexical, as find_block_name does it.
+ *    PL/CSQL reads a field of a record only as name.field.
+ *    The field may be delimited as the name may.
+ */
+static int
+scan_block_fields (const char *block, const char *name, const TR_BLOCK_COLUMN * columns, int n_columns, bool * reads,
+		   bool * reads_field, bool * assigned)
+{
+  const char *p, *after, *token, *next, *end;
+  size_t token_len;
+  int n_reads = 0;
+  int i;
+
+  *reads_field = false;
+  *assigned = false;
+  for (i = 0; i < n_columns; i++)
+    {
+      reads[i] = false;
+    }
+
+  for (p = block; (p = find_block_name (block, p, name, &after)) != NULL; p = after)
+    {
+      next = skip_block_blanks_and_comments (after);
+      if (*next != '.')
+	{
+	  continue;
+	}
+      token = skip_block_blanks_and_comments (next + 1);
+
+      if (IS_BLOCK_ID_DELIMITER (*token))
+	{
+	  next = skip_block_delimited_id (token);
+	  if (next == NULL)
+	    {
+	      break;
+	    }
+	  token++;
+	  token_len = next - token;
+	  end = next + 1;
+	}
+      else
+	{
+	  for (token_len = 0; IS_BLOCK_ID_CHAR (token[token_len]); token_len++)
+	    ;
+	  end = token + token_len;
+	}
+      if (token_len == 0)
+	{
+	  continue;
+	}
+
+      *reads_field = true;
+
+      end = skip_block_blanks_and_comments (end);
+      if (end[0] == ':' && end[1] == '=')
+	{
+	  *assigned = true;
+	}
+
+      for (i = 0; i < n_columns; i++)
+	{
+	  if (intl_identifier_casecmp_w_size (lang_id (), (unsigned char *) token, (unsigned char *) columns[i].name,
+					      (int) token_len, (int) strlen (columns[i].name)) == 0)
+	    {
+	      if (!reads[i])
+		{
+		  reads[i] = true;
+		  n_reads++;
+		}
+	      break;
+	    }
+	}
+    }
+
+  return n_reads;
+}
+
+/*
+ * block_declares_record() - Tells whether a PL/CSQL block declares a record of its own with
+ *                           the name of a correlation name, as name cursor%ROWTYPE or FOR name IN.
+ *   return: true when the block declares the record
+ *   block(in): PL/CSQL block text
+ *   name(in): correlation name
+ *
+ * Note:
+ *    The scan is lexical, as find_block_name does it.
+ *    The record hides the correlation name.
+ *    So name.field := ... in the block may change the record.
+ *    The scope of the record is not followed.
+ *    A record of an inner block lets an outer block assign as well.
+ *    Only blanks are passed between FOR and the name.
+ */
+static bool
+block_declares_record (const char *block, const char *name)
+{
+  const char *p, *token, *next;
+  int n_type_names;
+
+  for (p = block; (p = find_block_name (block, p, name, &token)) != NULL; p = token)
+    {
+      next = skip_block_blanks_and_comments (token);
+
+      /* FOR name IN ... LOOP */
+      if (strncasecmp (next, "IN", 2) == 0 && !IS_BLOCK_ID_CHAR (next[2]))
+	{
+	  const char *prev = p;
+
+	  while (prev > block && char_isspace (prev[-1]))
+	    {
+	      prev--;
+	    }
+	  if (prev - block >= 3 && strncasecmp (prev - 3, "FOR", 3) == 0
+	      && (prev - block == 3 || !IS_BLOCK_ID_CHAR (prev[-4])))
+	    {
+	      return true;
+	    }
+	}
+
+      /* the names of the type follow, as cursor or [owner].[table] */
+      for (n_type_names = 0;; n_type_names++)
+	{
+	  if (IS_BLOCK_ID_DELIMITER (*next))
+	    {
+	      next = skip_block_delimited_id (next);
+	      if (next == NULL)
+		{
+		  return false;
+		}
+	      next++;
+	    }
+	  else if (IS_BLOCK_ID_CHAR (*next))
+	    {
+	      while (IS_BLOCK_ID_CHAR (*next))
+		{
+		  next++;
+		}
+	    }
+	  else
+	    {
+	      break;
+	    }
+
+	  next = skip_block_blanks_and_comments (next);
+	  if (*next == '.')
+	    {
+	      next = skip_block_blanks_and_comments (next + 1);
+	    }
+	}
+
+      if (n_type_names > 0 && *next == '%')
+	{
+	  next = skip_block_blanks_and_comments (next + 1);
+	  if (strncasecmp (next, "ROWTYPE", 7) == 0 && !IS_BLOCK_ID_CHAR (next[7]))
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
+ * make_block_procedure_sql() - Makes the statement that creates the internal procedure of
+ *                              a PL/CSQL block action.
+ *   return: the statement, or NULL on an allocation failure
+ *   parser(in): Parse context the statement is allocated in
+ *   quoted_name(in): name of the procedure with its owner, quoted
+ *   block(in): PL/CSQL block text
+ *   names(in): correlation names the block reads
+ *   n_names(in): number of the names, 0 when the block reads none
+ *   columns(in): columns of the class the names can carry
+ *   n_columns(in): number of the columns
+ *   reads(in): for each name and column, whether the block reads it, name by name
+ *
+ * Note:
+ *    The procedure takes the shape of its stored code, which the owner change compiles again.
+ *    So both compilations report an error at the same line.
+ *    The declarations, BEGIN and the assignments are on the second line.
+ *    So the block starts at the third.
+ *    A correlation name is a record declared from a cursor that selects a NULL of each column type.
+ *    So the procedure reads no table and needs no privilege on the class.
+ *    The names made here carry the prefix of the procedure.
+ *    So a column the block names in its SQL is not taken for one of them.
+ */
+static char *
+make_block_procedure_sql (PARSER_CONTEXT * parser, const char *quoted_name, const char *block, const char **names,
+			  int n_names, TR_BLOCK_COLUMN * columns, int n_columns, const bool * reads)
+{
+  char *sql;
+  bool first;
+  int i, j;
+
+  sql = pt_append_string (parser, NULL, "CREATE PROCEDURE ");
+  sql = append_block_text (parser, sql, quoted_name);
+  sql = append_block_text (parser, sql, " (");
+
+  /* [__trsp_obj__c1] integer, [__trsp_obj__c2] character varying, [__trsp_new__c1] integer, ... */
+  first = true;
+  for (i = 0; i < n_names; i++)
+    {
+      for (j = 0; j < n_columns; j++)
+	{
+	  if (!reads[i * n_columns + j])
+	    {
+	      continue;
+	    }
+	  sql = append_block_text (parser, sql, first ? "[" : ", [");
+	  first = false;
+	  sql = append_block_text (parser, sql, TRIGGER_BLOCK_SP_PREFIX);
+	  sql = append_block_text (parser, sql, names[i]);
+	  sql = append_block_text (parser, sql, "__");
+	  sql = append_block_text (parser, sql, columns[j].name);
+	  sql = append_block_text (parser, sql, "] ");
+	  sql = append_block_text (parser, sql, columns[j].type_name);
+	}
+    }
+  sql = append_block_text (parser, sql, ") AS\n");
+
+  if (n_names == 0)
+    {
+      sql = append_block_text (parser, sql, "BEGIN\n");
+      sql = append_block_text (parser, sql, block);
+
+      return append_block_text (parser, sql, ";\nEND");
+    }
+
+  /* CURSOR [__trsp_c_obj] IS SELECT CAST(NULL AS integer) AS [c1], CAST(NULL AS date) AS [c2]; */
+  for (i = 0; i < n_names; i++)
+    {
+      sql = append_block_text (parser, sql, "CURSOR [" TRIGGER_BLOCK_SP_PREFIX "c_");
+      sql = append_block_text (parser, sql, names[i]);
+      sql = append_block_text (parser, sql, "] IS SELECT ");
+      first = true;
+      for (j = 0; j < n_columns; j++)
+	{
+	  if (!reads[i * n_columns + j])
+	    {
+	      continue;
+	    }
+	  sql = append_block_text (parser, sql, first ? "CAST(NULL AS " : ", CAST(NULL AS ");
+	  first = false;
+	  sql = append_block_text (parser, sql, columns[j].field_type);
+	  sql = append_block_text (parser, sql, ") AS ");
+	  sql = append_block_name (parser, sql, columns[j].name);
+	}
+      if (first)
+	{
+	  /* a cursor has to select a column. The class has none that PL/CSQL can take */
+	  sql = append_block_text (parser, sql, "CAST(NULL AS integer) AS [" TRIGGER_BLOCK_SP_PREFIX "none]");
+	}
+      sql = append_block_text (parser, sql, "; ");
+    }
+
+  /* obj [__trsp_c_obj]%ROWTYPE; new [__trsp_c_new]%ROWTYPE; */
+  for (i = 0; i < n_names; i++)
+    {
+      sql = append_block_text (parser, sql, names[i]);
+      sql = append_block_text (parser, sql, " [" TRIGGER_BLOCK_SP_PREFIX "c_");
+      sql = append_block_text (parser, sql, names[i]);
+      sql = append_block_text (parser, sql, "]%ROWTYPE; ");
+    }
+  sql = append_block_text (parser, sql, "BEGIN ");
+
+  /* obj.[c1] := [__trsp_obj__c1]; obj.[c2] := [__trsp_obj__c2]; new.[c1] := ... */
+  for (i = 0; i < n_names; i++)
+    {
+      for (j = 0; j < n_columns; j++)
+	{
+	  if (!reads[i * n_columns + j])
+	    {
+	      continue;
+	    }
+	  sql = append_block_text (parser, sql, names[i]);
+	  sql = append_block_text (parser, sql, ".");
+	  sql = append_block_name (parser, sql, columns[j].name);
+	  sql = append_block_text (parser, sql, " := [" TRIGGER_BLOCK_SP_PREFIX);
+	  sql = append_block_text (parser, sql, names[i]);
+	  sql = append_block_text (parser, sql, "__");
+	  sql = append_block_text (parser, sql, columns[j].name);
+	  sql = append_block_text (parser, sql, "]; ");
+	}
+    }
+  sql = append_block_text (parser, sql, "\n");
+
+  sql = append_block_text (parser, sql, block);
+
+  return append_block_text (parser, sql, ";\nEND");
+}
+
+/*
+ * make_block_call_arguments() - Makes the arguments of the call of the internal procedure of
+ *                               a PL/CSQL block action.
+ *   return: the arguments without the parentheses, or NULL on an allocation failure
+ *   parser(in): Parse context the text is allocated in
+ *   names(in): correlation names the block reads
+ *   n_names(in): number of the names, 0 when the block reads none
+ *   columns(in): columns of the class the names can carry
+ *   n_columns(in): number of the columns
+ *   reads(in): for each name and column, whether the block reads it, name by name
+ *
+ * Note:
+ *    The arguments are the columns of the instances, written as the parser prints them, [obj].[c1].
+ *    They are listed by name and then by column, as make_block_procedure_sql lists the parameters.
+ */
+static char *
+make_block_call_arguments (PARSER_CONTEXT * parser, const char **names, int n_names, TR_BLOCK_COLUMN * columns,
+			   int n_columns, const bool * reads)
+{
+  char *arguments;
+  bool first = true;
+  int i, j;
+
+  arguments = pt_append_string (parser, NULL, "");
+  for (i = 0; i < n_names; i++)
+    {
+      for (j = 0; j < n_columns; j++)
+	{
+	  if (!reads[i * n_columns + j])
+	    {
+	      continue;
+	    }
+	  arguments = append_block_text (parser, arguments, first ? "" : ", ");
+	  first = false;
+	  arguments = append_block_name (parser, arguments, names[i]);
+	  arguments = append_block_text (parser, arguments, ".");
+	  arguments = append_block_name (parser, arguments, columns[j].name);
+	}
+    }
+
+  return arguments;
+}
+
+/*
+ * create_trigger_block_procedure() - Makes the internal procedure that runs a PL/CSQL block action of a trigger.
+ *   return: Error code
+ *   parser(in): Parse context of the create trigger statement
+ *   trigger_name(in): name of the trigger being created
+ *   block(in): PL/CSQL block text
+ *   event(in): trigger event
+ *   action_time(in): action time
+ *   class_(in): class the trigger is defined on, or NULL
+ *   sp_name(out): unique name of the procedure
+ *   sp_name_size(in): size of sp_name
+ *   call_source(out): action source that calls the procedure
+ *
+ * Note:
+ *    The procedure belongs to the trigger owner and its name has a random part,
+ *    so it does not depend on the trigger name. The call names the owner because
+ *    it is compiled when the trigger is created, possibly by another user.
+ *    The block is a statement of the procedure body, as the user wrote it.
+ *
+ *    A correlation name the block reads, obj, new or old, is a record declared before the block.
+ *    The call passes the columns the block reads as the parameters of the procedure.
+ *    The record is a copy, so a block that assigns a value to its field is refused.
+ */
+static int
+create_trigger_block_procedure (PARSER_CONTEXT * parser, const char *trigger_name, const char *block,
+				DB_TRIGGER_EVENT event, DB_TRIGGER_TIME action_time, DB_OBJECT * class_,
+				char *sp_name, int sp_name_size, const char **call_source)
+{
+  char owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+  char downcase_owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+  char *user_name;
+  MOP owner;
+  DB_VALUE uuid;
+  char quoted_name[DB_MAX_USER_LENGTH + DB_MAX_IDENTIFIER_LENGTH + 8] = { '\0' };
+  const char *candidates[2] = { NULL, NULL };
+  const char *names[2] = { NULL, NULL };
+  int n_names = 0;
+  TR_BLOCK_COLUMN *columns = NULL;
+  int n_columns = 0;
+  bool *reads = NULL;
+  bool *row;
+  int n_reads;
+  bool reads_field, assigned, declares_record;
+  char *create_sql;
+  char *arguments;
+  char *call_buf = NULL;
+  char *call;
+  char *compile_msg;
+  int i;
+  int error = NO_ERROR;
+
+  *call_source = NULL;
+
+  /* the owner is decided as tr_create_trigger does */
+  if (sm_qualifier_name (trigger_name, owner_name, DB_MAX_USER_LENGTH) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  owner = owner_name[0] == '\0' ? Au_user : db_find_user (owner_name);
+  if (owner == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  if (!ws_is_same_object (owner, Au_user) && !au_is_dba_group_member (Au_user))
+    {
+      ERROR_SET_ERROR (error, ER_TR_CREATE_NOT_ALLOWED);
+      return error;
+    }
+
+  user_name = au_get_user_name (owner);
+  if (user_name == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  sm_downcase_name (user_name, downcase_owner_name, DB_MAX_USER_LENGTH);
+  db_ws_free_and_init (user_name);
+
+  error = db_uuidv4 (&uuid);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  snprintf (sp_name, sp_name_size, "%s.%s%s", downcase_owner_name, TRIGGER_BLOCK_SP_PREFIX, db_get_string (&uuid));
+  pr_clear_value (&uuid);
+
+  /* the random part is in upper case hex, and names are kept in lower case */
+  for (i = strlen (downcase_owner_name); sp_name[i] != '\0'; i++)
+    {
+      sp_name[i] = (char) tolower ((unsigned char) sp_name[i]);
+    }
+
+  /* the owner name may need quoting, for example a reserved word */
+  snprintf (quoted_name, sizeof (quoted_name), "[%s].[%s]", downcase_owner_name,
+	    sp_name + strlen (downcase_owner_name) + 1);
+
+  /* the correlation names the action can refer to, and the columns they carry */
+  if (class_ != NULL)
+    {
+      tr_get_reference_names (event, action_time, &candidates[0], &candidates[1]);
+    }
+  if (candidates[0] != NULL || candidates[1] != NULL)
+    {
+      /* the class is fetched again there. do_create_trigger fetched it to check the partition */
+      error = tr_get_block_action_columns (class_, &columns, &n_columns);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+  if (n_columns > 0)
+    {
+      reads = (bool *) malloc (sizeof (bool) * 2 * n_columns);
+      if (reads == NULL)
+	{
+	  free_and_init (columns);
+	  ERROR_SET_ERROR_1ARG (error, ER_OUT_OF_VIRTUAL_MEMORY, sizeof (bool) * 2 * n_columns);
+	  return error;
+	}
+    }
+
+  /*
+   * A name the block does not read is dropped. The call passes the columns the block reads.
+   * A name the block reads with no such column is still declared, with the first column.
+   * It is not when the block declares a record with the name, as the field may be of that record.
+   * When the class has no column, it is declared with a field of no column.
+   * The compiler then reports the field, as it does for a column of a type it cannot take.
+   * The row of a name that is dropped is written again for the next name.
+   */
+  for (i = 0; i < 2; i++)
+    {
+      if (candidates[i] == NULL)
+	{
+	  continue;
+	}
+
+      row = (n_columns > 0) ? reads + n_names * n_columns : NULL;
+      n_reads = scan_block_fields (block, candidates[i], columns, n_columns, row, &reads_field, &assigned);
+
+      declares_record = block_declares_record (block, candidates[i]);
+      if (assigned && !declares_record)
+	{
+	  /* the record is a copy of the row, so the value would be lost with no error */
+	  free_and_init (columns);
+	  free_and_init (reads);
+	  error = ER_TR_ACTION_COMPILE;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, trigger_name,
+		  "A value cannot be assigned to a correlation name. Correlation names are read only.");
+	  return error;
+	}
+
+      if (n_reads == 0 && reads_field && !declares_record)
+	{
+	  if (n_columns > 0)
+	    {
+	      row[0] = true;
+	    }
+	  n_reads = 1;
+	}
+      if (n_reads > 0)
+	{
+	  names[n_names++] = candidates[i];
+	}
+    }
+
+  /* both texts are made before the procedure, so nothing in this function fails after it is made */
+  create_sql = make_block_procedure_sql (parser, quoted_name, block, names, n_names, columns, n_columns, reads);
+  arguments = make_block_call_arguments (parser, names, n_names, columns, n_columns, reads);
+  free_and_init (columns);
+  free_and_init (reads);
+  if (create_sql == NULL || arguments == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = tr_make_block_procedure_call (sp_name, arguments, &call_buf);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  call = pt_append_string (parser, NULL, call_buf);
+  free_and_init (call_buf);
+  if (call == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  error = jsp_create_system_generated_procedure (create_sql);
+  if (error == ER_SP_COMPILE_ERROR)
+    {
+      /* report it as a compile error of the action, as for an action that is a statement */
+      compile_msg = pt_append_string (parser, NULL, er_msg ());
+      if (compile_msg == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+      error = ER_TR_ACTION_COMPILE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, trigger_name, compile_msg);
+      return error;
+    }
+  else if (error == ER_SP_TOO_MANY_ARG_COUNT)
+    {
+      /* each column read is a parameter. The error names the procedure, so the message is new */
+      error = ER_TR_ACTION_COMPILE;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, trigger_name,
+	      "Too many columns are read through the correlation names.");
+      return error;
+    }
+  else if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  *call_source = call;
+
+  return NO_ERROR;
+}
+
+/*
  * do_create_trigger() -
  *   return: Error code
  *   parser(in): Parse context
@@ -7278,8 +8465,11 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_TRIGGER_ACTION cond_type, action_type;
   DB_TRIGGER_TIME cond_time, action_time;
   const char *cond_source, *action_source;
+  const char *block_source = NULL;
+  char block_sp_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   DB_OBJECT *trigger;
   SM_CLASS *smclass = NULL;
+  bool has_savepoint = false;
   int error = NO_ERROR;
   CHECK_MODIFICATION_ERROR ();
 
@@ -7351,16 +8541,43 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   action = PT_NODE_ACTION (statement);
   action_time = PT_NODE_ACTION_TIME (statement);
-  get_activity_info (parser, &action_type, &action_source, action);
+  if (action != NULL && IS_PLCSQL_BLOCK_ACTION_STATEMENT (action))
+    {
+      /* the trigger calls an internal procedure made from the block */
+      assert (action->info.trigger_action.plcsql_block != NULL);
+      block_source = (const char *) action->info.trigger_action.plcsql_block->info.value.data_value.str->bytes;
+
+      /* the procedure and the trigger are made together or not at all */
+      error = tran_system_savepoint (UNIQUE_SAVEPOINT_CREATE_BLOCK_TRIGGER);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      has_savepoint = true;
+
+      error =
+	create_trigger_block_procedure (parser, name, block_source, event,
+					tr_decide_action_time (cond_time, action_time), class_, block_sp_name,
+					sizeof (block_sp_name), &action_source);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
+      action_type = TR_ACT_EXPRESSION;
+    }
+  else
+    {
+      get_activity_info (parser, &action_type, &action_source, action);
+    }
 
   trigger =
     tr_create_trigger (name, status, priority, event, class_, attribute, cond_time, cond_source, action_time,
-		       action_type, action_source, comment);
+		       action_type, action_source, comment, block_source != NULL ? block_sp_name : NULL, block_source);
 
   if (trigger == NULL)
     {
-      assert (er_errid () != NO_ERROR);
-      return er_errid ();
+      ASSERT_ERROR_AND_SET (error);
+      goto end;
     }
 
   /* Save the new trigger object in the parse tree. Actually, we probably should also allow INTO variable sub-clause to
@@ -7379,6 +8596,12 @@ do_create_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
   db_make_object (value, trigger);
   statement->etc = (void *) value;
 #endif
+
+end:
+  if (has_savepoint && error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_CREATE_BLOCK_TRIGGER);
+    }
 
   return error;
 }
@@ -7904,6 +9127,7 @@ static int init_update_data (PARSER_CONTEXT * parser, PT_NODE * statement, CLIEN
 static int do_set_pruning_type (PARSER_CONTEXT * parser, PT_NODE * spec, CLIENT_UPDATE_CLASS_INFO * cls);
 static int update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_NODE * statement,
 				      bool savepoint_started);
+static bool update_changes_unique_key (const CLIENT_UPDATE_CLASS_INFO * cls_info, int cls_count);
 static int update_class_attributes (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int update_at_server (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * statement, PT_NODE ** non_null_attrs,
 			     int has_uniques);
@@ -7913,6 +9137,7 @@ static bool update_check_having_meta_attr (PARSER_CONTEXT * parser, PT_NODE * as
 static int update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_started);
 static XASL_NODE *statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 static int do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
+static int do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_null_attrs, int *has_uniques,
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
@@ -7988,7 +9213,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
 	  AU_SAVE_AND_ENABLE (au_save);
 
 	  assert (parser->query_id == NULL_QUERY_ID);
-	  if (do_select_for_ins_upd (parser, statement) < NO_ERROR)
+	  if (do_select_for_ins_upd (parser, statement, NULL) < NO_ERROR)
 	    {
 	      /* query failed, an error has already been set */
 	      statement = NULL;
@@ -8281,6 +9506,8 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       return ER_GENERIC_ERROR;
     }
 
+  sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
+
   /* fetch classes that will be updated */
   node = statement->info.update.spec;
   while (node)
@@ -8318,6 +9545,7 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
       DB_VALUE *dbvals = NULL;
       PT_ASSIGNMENTS_HELPER ea;
       PT_NODE *rhs = NULL, *lhs = NULL;
+      bool was_dirty = WS_ISDIRTY (oid);
 
       /* Before we start evaluating assignments, we need to first lock the object. Assignments may depend on current
        * object values which cannot be modified by others. */
@@ -8326,6 +9554,11 @@ update_object_by_oid (PARSER_CONTEXT * parser, PT_NODE * statement, UPDATE_TYPE 
 	{
 	  PT_INTERNAL_ERROR (parser, "update_object_by_oid failed to lock object.");
 	  return error;
+	}
+      /* the lock marks the row dirty before it changes: a flush during the assignments need not write it */
+      if (!was_dirty && !oid->is_vid)
+	{
+	  ws_clean (oid);
 	}
 
       /* load structures for update */
@@ -8778,6 +10011,46 @@ error_return:
 }
 
 /*
+ * update_changes_unique_key () - whether the assignments change an attribute that a unique index keys on
+ *   return: true if so
+ *   cls_info(in): classes updated on the client, each with its assignments
+ *   cls_count(in): number of classes
+ *
+ * Note: a spec may name classes that are not subclasses of one another (a class list, a union of views, multiple
+ *       inheritance), so every class is asked. A class that cannot be read counts as changing a unique key.
+ */
+static bool
+update_changes_unique_key (const CLIENT_UPDATE_CLASS_INFO * cls_info, int cls_count)
+{
+  const CLIENT_UPDATE_INFO *assign;
+  const PT_NODE *entity;
+  SM_CLASS *smclass;
+  SM_ATTRIBUTE *att;
+  int idx;
+
+  for (idx = 0; idx < cls_count; idx++)
+    {
+      for (assign = cls_info[idx].first_assign; assign != NULL; assign = assign->next)
+	{
+	  for (entity = cls_info[idx].spec->info.spec.flat_entity_list; entity != NULL; entity = entity->next)
+	    {
+	      if (au_fetch_class_force (entity->info.name.db_object, &smclass, AU_FETCH_READ) != NO_ERROR)
+		{
+		  return true;
+		}
+	      att = classobj_find_attribute (smclass, assign->upd_col_name->info.name.original, 0);
+	      if (att != NULL && classobj_has_unique_constraint (att->constraints))
+		{
+		  return true;
+		}
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
  * update_objs_for_list_file - Updates oid attributes for every oid
  *				in a list file
  *   return: Number of affected objects if success, otherwise an error code
@@ -8799,6 +10072,7 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
   CLIENT_UPDATE_CLASS_INFO *cls_info = NULL;
   int turn_off_unique_check;
   int turn_off_server_serializable_conflict_check;
+  bool keeps_unique_rows = false;
   CURSOR_ID cursor_id;
   DB_VALUE *dbvals = NULL;
   const char *savepoint_name = NULL;
@@ -8807,6 +10081,8 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
   bool has_unique, has_trigger;
   bool has_delete, should_delete = false;
   bool client_check_serializable_conflict = false;
+
+  sp_frame_guard frame_guard (statement != NULL && statement->flag.has_sp_call, parser, statement);
 
   if (list_id == NULL || statement == NULL)
     {
@@ -8862,6 +10138,12 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
        * performed on the client */
       turn_off_unique_check = 1;
       turn_off_server_serializable_conflict_check = 1;
+      /* a row that changes no unique key can reach the server before the statement ends */
+      if (update_changes_unique_key (cls_info, upd_cls_cnt))
+	{
+	  keeps_unique_rows = true;
+	  do_Unique_check_deferred++;
+	}
     }
 
   /* open cursor */
@@ -8976,6 +10258,11 @@ update_objs_for_list_file (PARSER_CONTEXT * parser, QFILE_LIST_ID * list_id, PT_
     }
 
 done:
+  if (keeps_unique_rows)
+    {
+      do_Unique_check_deferred--;
+    }
+
   /* free classes information array */
   if (cls_info)
     {
@@ -9033,6 +10320,7 @@ update_class_attributes (PARSER_CONTEXT * parser, PT_NODE * statement)
   CLIENT_UPDATE_INFO *assigns = NULL, *assign = NULL;
   CLIENT_UPDATE_CLASS_INFO *cls_info = NULL, *cls = NULL;
   DB_VALUE *dbvals = NULL;
+  sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
 
   assignments =
     statement->node_type == PT_MERGE ? statement->info.merge.update.assignment : statement->info.update.assignment;
@@ -9076,6 +10364,11 @@ update_class_attributes (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  cls = &cls_info[idx];
 
 	  otemplate = dbt_edit_object (cls->spec->info.spec.flat_entity_list->info.name.db_object);
+	  if (otemplate == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      break;
+	    }
 	  for (assign = cls->first_assign; assign != NULL && error == NO_ERROR; assign = assign->next)
 	    {
 	      error = dbt_put_internal (otemplate, assign->upd_col_name->info.name.original, assign->db_val);
@@ -9536,9 +10829,7 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
       QFILE_LIST_ID *oid_list = NULL;
       int no_vals = 0;
       int no_consts = 0;
-      int wait_msecs = -2;
       int old_wait_msecs = -2;
-      float hint_waitsecs;
 
       /* do update on client */
       lhs = statement->info.update.assignment->info.expr.arg1;
@@ -9549,29 +10840,10 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
       if (lhs->info.name.meta_class != PT_META_ATTR)
 	{
 	  QUERY_ID query_id_self;
-	  PT_NODE *hint_arg;
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
 
-	  hint_arg = statement->info.update.waitsecs_hint;
-	  if (statement->info.update.hint & PT_HINT_LK_TIMEOUT && PT_IS_HINT_NODE (hint_arg))
-	    {
-	      hint_waitsecs = (float) atof (hint_arg->info.name.original);
-	      if (hint_waitsecs > 0)
-		{
-		  wait_msecs = (int) (hint_waitsecs * 1000);
-		}
-	      else
-		{
-		  wait_msecs = (int) hint_waitsecs;
-		}
-	      if (wait_msecs >= -1)
-		{
-		  old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-		  (void) tran_reset_wait_times (wait_msecs);
-		}
-	    }
 	  if (error == NO_ERROR)
 	    {
 	      error =
@@ -9581,6 +10853,10 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 		{
 		  goto exit_on_error;
 		}
+
+	      old_wait_msecs =
+		do_set_lock_timeout_hint (statement->info.update.hint, statement->info.update.waitsecs_hint);
+
 	      /* get the oid's and new values */
 	      oid_list =
 		get_select_list_to_update (parser, statement->info.update.spec, select_names, select_values,
@@ -9592,6 +10868,13 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 	      /* restore tree structure */
 	      pt_restore_assignment_links (statement->info.update.assignment, links, -1);
 	    }
+
+	  if (oid_list)
+	    {
+	      /* update each oid */
+	      error = update_objs_for_list_file (parser, oid_list, statement, savepoint_started);
+	    }
+	  /* the hint covers the update step too: a view of several queries locks the rows of its later queries there */
 	  if (old_wait_msecs >= -1)
 	    {
 	      (void) tran_reset_wait_times (old_wait_msecs);
@@ -9604,9 +10887,6 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 	      error = ER_GENERIC_ERROR;
 	      goto exit_on_error;
 	    }
-
-	  /* update each oid */
-	  error = update_objs_for_list_file (parser, oid_list, statement, savepoint_started);
 
 	  cursor_free_self_list_id (oid_list);
 	  pt_end_query (parser, query_id_self);
@@ -10045,6 +11325,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		   * record it so the first execution replans under the real values (same
 		   * driver-neutral recording as do_prepare_select ()) */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (xasl_header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (err == NO_ERROR && stream.xasl_id != NULL && (xasl_header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -10069,6 +11350,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  /* freshly compiled with unbound host-variable markers */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -10267,9 +11549,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj;
   QFILE_LIST_ID *list_id;
   int au_save;
-  int wait_msecs = -2, old_wait_msecs = -2;
-  float hint_waitsecs;
-  PT_NODE *hint_arg;
+  int old_wait_msecs = -2;
   QUERY_ID query_id_self = parser->query_id;
   bool savepoint_started = false;
 
@@ -10313,6 +11593,12 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  statement->etc = NULL;
 	  err = NO_ERROR;
 	  continue;		/* continue to next UPDATE statement */
+	}
+
+      /* a client-side UPDATE locks its target rows in the SELECT below, so the LOCK_TIMEOUT hint must cover it */
+      if (!statement->info.update.server_update)
+	{
+	  old_wait_msecs = do_set_lock_timeout_hint (statement->info.update.hint, statement->info.update.waitsecs_hint);
 	}
 
       /*
@@ -10404,24 +11690,6 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (!statement->info.update.server_update)
 	{
-	  hint_arg = statement->info.update.waitsecs_hint;
-	  if (statement->info.update.hint & PT_HINT_LK_TIMEOUT && PT_IS_HINT_NODE (hint_arg))
-	    {
-	      hint_waitsecs = (float) atof (hint_arg->info.name.original);
-	      if (hint_waitsecs > 0)
-		{
-		  wait_msecs = (int) (hint_waitsecs * 1000);
-		}
-	      else
-		{
-		  wait_msecs = (int) hint_waitsecs;
-		}
-	      if (wait_msecs >= -1)
-		{
-		  old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-		  (void) tran_reset_wait_times (wait_msecs);
-		}
-	    }
 	  AU_SAVE_AND_DISABLE (au_save);	/* this prevents authorization checking during execution */
 	  if (statement->info.update.do_class_attrs)
 	    {
@@ -10438,6 +11706,7 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  if (old_wait_msecs >= -1)
 	    {
 	      (void) tran_reset_wait_times (old_wait_msecs);
+	      old_wait_msecs = -2;
 	    }
 	}
 
@@ -10514,6 +11783,12 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  /* a break above skips the restore after the update step */
+  if (old_wait_msecs >= -1)
+    {
+      (void) tran_reset_wait_times (old_wait_msecs);
+    }
+
   /* If error and a savepoint was created, rollback to savepoint. No need to rollback if the TM aborted the
    * transaction. */
   if (err < NO_ERROR && savepoint_name && err != ER_LK_UNILATERALLY_ABORTED)
@@ -10585,7 +11860,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
 	  AU_SAVE_AND_ENABLE (au_save);
 
 	  assert (parser->query_id == NULL_QUERY_ID);
-	  if (do_select (parser, statement) < NO_ERROR)
+	  if (do_select (parser, statement, NULL) < NO_ERROR)
 	    {
 	      /* query failed, an error has already been set */
 	      statement = NULL;
@@ -10715,6 +11990,8 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
       return NO_ERROR;
     }
 
+  sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
+
   assert (parser->query_id != NULL_QUERY_ID);
   assert (parser->query_id == list_id->query_id);
 
@@ -10777,6 +12054,7 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
     }
 
   cursor_id.query_id = parser->query_id;
+
   cursor_status = cursor_next_tuple (&cursor_id);
 
   while ((error >= NO_ERROR) && cursor_status == DB_CURSOR_SUCCESS)
@@ -10795,7 +12073,7 @@ delete_list_by_oids (PARSER_CONTEXT * parser, PT_NODE * statement, QFILE_LIST_ID
 	  error = db_is_deleted (mop);
 	  if (error < 0)
 	    {
-	      return error;
+	      goto cleanup;
 	    }
 	  if (error > 0)
 	    {
@@ -11056,9 +12334,8 @@ delete_real_class (PARSER_CONTEXT * parser, PT_NODE * statement)
   int trigger_involved = 0;
   MOBJ class_;
   DB_OBJECT *class_obj;
-  int wait_msecs = -2, old_wait_msecs = -2;
-  float hint_waitsecs;
-  PT_NODE *hint_arg = NULL, *spec = NULL;
+  int old_wait_msecs = -2;
+  PT_NODE *spec = NULL;
   bool has_virt_object = false;
 
   /* delete a "real" class in this database */
@@ -11107,24 +12384,7 @@ delete_real_class (PARSER_CONTEXT * parser, PT_NODE * statement)
       query_id_self = parser->query_id;
       parser->query_id = NULL_QUERY_ID;
 
-      hint_arg = statement->info.delete_.waitsecs_hint;
-      if (statement->info.delete_.hint & PT_HINT_LK_TIMEOUT && PT_IS_HINT_NODE (hint_arg))
-	{
-	  hint_waitsecs = (float) atof (hint_arg->info.name.original);
-	  if (hint_waitsecs > 0)
-	    {
-	      wait_msecs = (int) (hint_waitsecs * 1000);
-	    }
-	  else
-	    {
-	      wait_msecs = (int) hint_waitsecs;
-	    }
-	  if (wait_msecs >= -1)
-	    {
-	      old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-	      (void) tran_reset_wait_times (wait_msecs);
-	    }
-	}
+      old_wait_msecs = do_set_lock_timeout_hint (statement->info.delete_.hint, statement->info.delete_.waitsecs_hint);
       if (error >= NO_ERROR)
 	{
 	  /* get the oid's and new values */
@@ -11439,6 +12699,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		   * record it so the first execution replans under the real values (same
 		   * driver-neutral recording as do_prepare_select ()) */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (xasl_header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (err == NO_ERROR && stream.xasl_id != NULL && (xasl_header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -11462,6 +12723,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 		{
 		  /* freshly compiled with unbound host-variable markers */
 		  statement->flag.hv_pred_plan_unpeeked = 1;
+		  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 		}
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 		{
@@ -11615,9 +12877,7 @@ do_execute_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj;
   QFILE_LIST_ID *list_id;
   int au_save;
-  int wait_msecs = -2, old_wait_msecs = -2;
-  float hint_waitsecs;
-  PT_NODE *hint_arg;
+  int old_wait_msecs = -2;
   int query_flag;
   QUERY_ID query_id_self = parser->query_id;
   bool savepoint_started = false;
@@ -11722,6 +12982,13 @@ do_execute_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  break;
 	}
 
+      /* a client-side DELETE locks its target rows in the SELECT below, so the LOCK_TIMEOUT hint must cover it */
+      if (!statement->info.delete_.server_delete)
+	{
+	  old_wait_msecs =
+	    do_set_lock_timeout_hint (statement->info.delete_.hint, statement->info.delete_.waitsecs_hint);
+	}
+
       AU_SAVE_AND_ENABLE (au_save);	/* this insures authorization checking for method */
 
       assert (parser->query_id == NULL_QUERY_ID);
@@ -11740,33 +13007,17 @@ do_execute_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  else
 	    {
-	      hint_arg = statement->info.delete_.waitsecs_hint;
-	      if (statement->info.delete_.hint & PT_HINT_LK_TIMEOUT && PT_IS_HINT_NODE (hint_arg))
-		{
-		  hint_waitsecs = (float) atof (hint_arg->info.name.original);
-		  if (hint_waitsecs > 0)
-		    {
-		      wait_msecs = (int) (hint_waitsecs * 1000);
-		    }
-		  else
-		    {
-		      wait_msecs = (int) hint_waitsecs;
-		    }
-		  if (wait_msecs >= -1)
-		    {
-		      old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-		      (void) tran_reset_wait_times (wait_msecs);
-		    }
-		}
 	      AU_SAVE_AND_DISABLE (au_save);	/* this prevents authorization checking during execution */
 	      /* delete each oid */
 	      err = delete_list_by_oids (parser, statement, list_id, savepoint_started);
 	      AU_RESTORE (au_save);
-	      if (old_wait_msecs >= -1)
-		{
-		  (void) tran_reset_wait_times (old_wait_msecs);
-		}
 	    }
+	}
+
+      if (old_wait_msecs >= -1)
+	{
+	  (void) tran_reset_wait_times (old_wait_msecs);
+	  old_wait_msecs = -2;
 	}
 
       /* free returned QFILE_LIST_ID */
@@ -11942,6 +13193,7 @@ static int check_for_cons (PARSER_CONTEXT * parser, int *has_unique, PT_NODE ** 
 			   const PT_NODE * attr_list, DB_OBJECT * class_obj);
 static int is_server_insert_allowed (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * result, bool constants);
 static int insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * values_list,
 				    PT_NODE * class_, const char **savepoint_name);
 static int is_attr_not_in_insert_list (const PARSER_CONTEXT * parser, PT_NODE * name_list, const char *name);
@@ -11957,6 +13209,7 @@ static int do_replace_into (PARSER_CONTEXT * parser, DB_OTMPL * tmpl, PT_NODE * 
 static int is_replace_or_odku_allowed (DB_OBJECT * obj, int *allowed);
 static PT_NODE *pt_append_odku_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_check_insert_server_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *do_find_insert_id_reader (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *do_set_insert_server_not_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg,
 						  int *continue_walk);
 /*
@@ -11998,6 +13251,44 @@ insert_object_attr (const PARSER_CONTEXT * parser, DB_OTMPL * otemplate, DB_VALU
 
       att = db_get_attribute (otemplate->classobj, name->info.name.original);
       error = dbt_dput_internal (otemplate, attr_desc, value);
+    }
+
+  return error;
+}
+
+/*
+ * evaluate_given_defaults () - evaluate the DEFAULTs of a view that an INSERT ... SELECT on the view gives to its last
+ *				attributes: the constants once before the rows, the others for each row as the server
+ *				does
+ *
+ * return	  : Error code.
+ * value (in)	  : the DEFAULTs (default_values of the insert).
+ * result (in/out) : one for each of them.
+ * constants (in) : the constants, or the others.
+ */
+static int
+evaluate_given_defaults (PARSER_CONTEXT * parser, PT_NODE * value, DB_VALUE * result, bool constants)
+{
+  PT_NODE *value_next;
+  int error = NO_ERROR;
+
+  for (; error == NO_ERROR && value != NULL; value = value->next, result++)
+    {
+      if ((value->node_type == PT_VALUE) != constants)
+	{
+	  continue;
+	}
+
+      pr_clear_value (result);
+      value_next = value->next;
+      value->next = NULL;
+      pt_evaluate_tree (parser, value, result, 1);
+      value->next = value_next;
+      if (pt_has_error (parser))
+	{
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  ASSERT_ERROR_AND_SET (error);
+	}
     }
 
   return error;
@@ -12124,6 +13415,8 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 		}
 	    }
+
+	  do_clear_odku_constants (contextp->xasl->proc.insert.odku);
 	}
       else
 	{
@@ -12225,6 +13518,8 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  PT_ERRORm (parser, statement, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 	}
+
+      do_clear_odku_constants (xasl->proc.insert.odku);
     }
   else
     {
@@ -12551,8 +13846,22 @@ is_server_insert_allowed (PARSER_CONTEXT * parser, PT_NODE * statement)
       goto end;
     }
 
+  if (do_Trigger_involved)
+    {
+      /* the client reads LAST_INSERT_ID () before the action runs, when the session still hands out the id of an
+       * earlier statement; the server reads it inside the trigger, when the session does not */
+      bool reads_insert_id = false;
+
+      (void) parser_walk_tree (parser, statement, do_find_insert_id_reader, &reads_insert_id, NULL, NULL);
+      if (reads_insert_id)
+	{
+	  goto end;
+	}
+    }
+
   /* Even if unique indexes are defined on the class, the operation could be performed on server. */
-  if (!trigger_involved && !do_Trigger_involved)
+  /* an action of a client UPDATE that keeps rows changing a unique key cannot flush them: stay on the client */
+  if (!trigger_involved && !(do_Trigger_involved && do_Unique_check_deferred > 0))
     {
       statement->info.insert.server_allowed = SERVER_INSERT_IS_ALLOWED;
     }
@@ -12602,6 +13911,22 @@ do_check_insert_server_allowed (PARSER_CONTEXT * parser, PT_NODE * node, void *a
       *server_allowed = 0;
       *continue_walk = PT_STOP_WALK;
     }
+  return node;
+}
+
+/*
+ * do_find_insert_id_reader () - parser_walk_tree function: sets *arg when the tree reads LAST_INSERT_ID (), directly
+ *				 or possibly through a stored procedure or function
+ */
+static PT_NODE *
+do_find_insert_id_reader (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_SP (node) || (node->node_type == PT_EXPR && node->info.expr.op == PT_LAST_INSERT_ID))
+    {
+      *(bool *) arg = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
   return node;
 }
 
@@ -12869,6 +14194,7 @@ do_create_odku_stmt (PARSER_CONTEXT * parser, PT_NODE * insert)
     }
   update->info.update.assignment = insert->info.insert.odku_assignments;
   update->info.update.spec = insert->info.insert.spec;
+  update->flag.has_sp_call = insert->flag.has_sp_call;
 
   if (insert->info.insert.where != NULL)
     {
@@ -13259,9 +14585,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
   PT_NODE *update = NULL;
   DB_ATTDESC **attr_descs = NULL;
   int i, degree, row_count = 0;
-  int wait_msecs = -2, old_wait_msecs = -2;
-  float hint_waitsecs;
-  PT_NODE *hint_arg;
+  int old_wait_msecs = -2;
   int pruning_type = DB_NOT_PARTITIONED_CLASS;
   PT_NODE *value_clauses = statement->info.insert.value_clauses;
   PT_NODE *value_list = NULL;
@@ -13346,6 +14670,9 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
   else if (value_clauses->info.node_list.list_type == PT_IS_SUBQUERY
 	   && (vc = value_clauses->info.node_list.list) != NULL)
     {
+      /* the rows are inserted one by one on the client, so the LOCK_TIMEOUT hint must cover them as for VALUES */
+      old_wait_msecs = do_set_lock_timeout_hint (statement->info.insert.hint, statement->info.insert.waitsecs_hint);
+
       /* execute sub-query & insert its results into target class */
       row_count = insert_subquery_results (parser, statement, value_clauses, class_, savepoint_name);
       error = (row_count < 0) ? row_count : NO_ERROR;
@@ -13397,6 +14724,8 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	    }
 	}
 
+      sp_frame_guard frame_guard (statement->flag.has_sp_call, parser, statement);
+
       error = do_evaluate_insert_values (parser, statement);
       if (error != NO_ERROR)
 	{
@@ -13443,25 +14772,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 		}
 	    }
 
-	  hint_arg = statement->info.insert.waitsecs_hint;
-	  if (statement->info.insert.hint & PT_HINT_LK_TIMEOUT && PT_IS_HINT_NODE (hint_arg))
-	    {
-	      hint_waitsecs = (float) atof (hint_arg->info.name.original);
-	      if (hint_waitsecs > 0)
-		{
-		  wait_msecs = (int) (hint_waitsecs * 1000);
-		}
-	      else
-		{
-		  wait_msecs = (int) hint_waitsecs;
-		}
-	      if (wait_msecs >= -1)
-		{
-		  old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-
-		  (void) tran_reset_wait_times (wait_msecs);
-		}
-	    }
+	  old_wait_msecs = do_set_lock_timeout_hint (statement->info.insert.hint, statement->info.insert.waitsecs_hint);
 	  i = 0;
 	  while (attr && vc)
 	    {
@@ -13653,6 +14964,7 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
 	  if (old_wait_msecs >= -1)
 	    {
 	      (void) tran_reset_wait_times (old_wait_msecs);
+	      old_wait_msecs = -2;
 	    }
 	}
     }
@@ -13730,6 +15042,12 @@ do_insert_template (PARSER_CONTEXT * parser, DB_OTMPL ** otemplate, PT_NODE * st
     }
 
 cleanup:
+  /* the only restore of INSERT ... SELECT, and of a VALUES row that ended in an error */
+  if (old_wait_msecs >= -1)
+    {
+      (void) tran_reset_wait_times (old_wait_msecs);
+    }
+
   /* free attribute descriptors */
   if (attr_descs)
     {
@@ -13833,6 +15151,8 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
   DB_SEQ *seq = NULL;
   DB_VALUE db_value;
   DB_VALUE *value = NULL;
+  PT_NODE *given = NULL;
+  int num_given = 0;
 
   assert (parser != NULL);
 
@@ -13864,6 +15184,8 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	  return error;
 	}
     }
+
+  sp_frame_guard frame_guard (statement->node_type == PT_INSERT && statement->flag.has_sp_call, parser, statement);
 
   switch (qry->node_type)
     {
@@ -13908,7 +15230,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	  /* execute the subquery */
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  error = do_select (parser, qry);
+	  error = do_select (parser, qry, statement);
 	  if (error < NO_ERROR || qry->etc == NULL)
 	    {
 	      parser->query_id = query_id_self;
@@ -13916,36 +15238,53 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	    }
 	}
 
+      if (statement->node_type == PT_INSERT)
+	{
+	  /* the DEFAULTs of a view the insert gives to its last attributes take the slots after the columns of the
+	   * source, and are put as the columns are */
+	  given = statement->info.insert.default_values;
+	  num_given = pt_length_of_list (given);
+	}
+
       /* insert subquery results into target class */
       if (cursor_open (&cursor_id, (QFILE_LIST_ID *) qry->etc, false, false))
 	{
 	  cursor_id.query_id = parser->query_id;
 
-	  vals = (DB_VALUE *) malloc (degree * sizeof (DB_VALUE));
+	  vals = (DB_VALUE *) malloc ((degree + num_given) * sizeof (DB_VALUE));
 	  if (vals == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, degree * sizeof (DB_VALUE));
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (degree + num_given) * sizeof (DB_VALUE));
 	      cnt = ER_OUT_OF_VIRTUAL_MEMORY;
 	      goto cleanup;
 	    }
 
-	  for (i = 0; i < degree; i++)
+	  for (i = 0; i < degree + num_given; i++)
 	    {
 	      db_make_null (&vals[i]);
+	    }
+
+	  error = evaluate_given_defaults (parser, given, vals + degree, true);
+	  if (error != NO_ERROR)
+	    {
+	      cursor_close (&cursor_id);
+	      cnt = error;
+	      goto cleanup;
 	    }
 
 	  /* allocate attribute descriptor array */
 	  if (degree)
 	    {
-	      attr_descs = (DB_ATTDESC **) malloc ((degree) * sizeof (DB_ATTDESC *));
+	      attr_descs = (DB_ATTDESC **) malloc ((degree + num_given) * sizeof (DB_ATTDESC *));
 	      if (attr_descs == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			  degree * sizeof (DB_ATTDESC *));
+			  (degree + num_given) * sizeof (DB_ATTDESC *));
 		  cnt = ER_OUT_OF_VIRTUAL_MEMORY;
 		  goto cleanup;
 		}
-	      for (i = 0; i < degree; i++)
+	      for (i = 0; i < degree + num_given; i++)
 		{
 		  attr_descs[i] = NULL;
 		}
@@ -13966,10 +15305,21 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 	      /* for each tuple in subquery result do */
 	      while (cursor_next_tuple (&cursor_id) == DB_CURSOR_SUCCESS)
 		{
+		  /* the template of the previous tuple has copied its values and is freed */
+		  pr_clear_value_array (vals, degree);
+
 		  /* get current tuple of subquery result */
 		  if (cursor_get_tuple_value_list (&cursor_id, degree, vals) != NO_ERROR)
 		    {
 		      break;
+		    }
+
+		  error = evaluate_given_defaults (parser, given, vals + degree, false);
+		  if (error != NO_ERROR)
+		    {
+		      cursor_close (&cursor_id);
+		      cnt = error;
+		      goto cleanup;
 		    }
 
 		  /* create an instance of the target class using templates */
@@ -13984,10 +15334,18 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		      obt_set_force_flush (otemplate);
 		    }
 		  /* update new instance with current tuple of subquery result */
-		  for (attr = attrs, val = vals, k = 0; attr != NULL && k < degree; attr = attr->next, val++, k++)
+		  for (attr = attrs, val = vals, k = 0; attr != NULL && k < degree + num_given;
+		       attr = attr->next, val++, k++)
 		    {
+		      if (attr->node_type != PT_NAME)
+			{
+			  /* the view translation has made the attributes names of the real class */
+			  assert (false);
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
+			  error = ER_OBJ_INVALID_ARGUMENTS;
+			}
 		      /* if this is the first tuple, get the attr descriptor */
-		      if (attr_descs != NULL)
+		      else if (attr_descs != NULL)
 			{
 			  if (attr_descs[k] == NULL)
 			    {
@@ -14030,6 +15388,7 @@ insert_subquery_results (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE *
 		  error = do_evaluate_row_default_expr_for_otemplate (parser, otemplate);
 		  if (error != NO_ERROR)
 		    {
+		      cursor_close (&cursor_id);
 		      dbt_abort_object (otemplate);
 		      otemplate = NULL;
 		      cnt = error;
@@ -14188,7 +15547,7 @@ cleanup:
     }
   if (vals != NULL)
     {
-      for (val = vals, k = 0; k < degree; val++, k++)
+      for (val = vals, k = 0; k < degree + num_given; val++, k++)
 	{
 	  db_value_clear (val);
 	}
@@ -14197,7 +15556,7 @@ cleanup:
 
   if (attr_descs != NULL)
     {
-      for (i = 0; i < degree; i++)
+      for (i = 0; i < degree + num_given; i++)
 	{
 	  if (attr_descs[i] != NULL)
 	    {
@@ -15082,14 +16441,15 @@ do_call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   return: Error code
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
+ *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 
 int
-do_select (PARSER_CONTEXT * parser, PT_NODE * statement)
+do_select (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt)
 {
-  return do_select_internal (parser, statement, false);
+  return do_select_internal (parser, statement, false, write_stmt);
 }
 
 /*
@@ -15097,13 +16457,43 @@ do_select (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   return: Error code
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
+ *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 int
-do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement)
+do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement, const PT_NODE * write_stmt)
 {
-  return do_select_internal (parser, statement, true);
+  return do_select_internal (parser, statement, true, write_stmt);
+}
+
+/*
+ * do_get_select_write_spec () - the class an INSERT or MERGE writes with the results of its SELECT
+ *   return: the spec of the class, or NULL
+ *   write_stmt(in): the INSERT or MERGE, or NULL
+ *   write_cascades(out): whether the write updates or deletes rows
+ */
+static const PT_NODE *
+do_get_select_write_spec (const PT_NODE * write_stmt, bool * write_cascades)
+{
+  *write_cascades = false;
+
+  if (write_stmt == NULL)
+    {
+      return NULL;
+    }
+
+  *write_cascades = sp_stmt_may_cascade (write_stmt);
+  switch (write_stmt->node_type)
+    {
+    case PT_INSERT:
+      return write_stmt->info.insert.spec;
+    case PT_MERGE:
+      return write_stmt->info.merge.into;
+    default:
+      assert (false);
+      return NULL;
+    }
 }
 
 /*
@@ -15112,12 +16502,15 @@ do_select_for_ins_upd (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   parser(in/out): Parser context
  *   statement(in/out): A statement to do
  *   for_inst_upd: check insert/update statement
+ *   write_stmt(in): the INSERT or MERGE that writes the results, or NULL
  *
  * Note: Side effects can exist at returned result through application extern
  */
 static int
-do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd)
+do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, const PT_NODE * write_stmt)
 {
+  bool write_cascades = false;
+  const PT_NODE *write_spec = do_get_select_write_spec (write_stmt, &write_cascades);
   int error;
   XASL_NODE *xasl = NULL;
   QFILE_LIST_ID *list_id = NULL;
@@ -15174,6 +16567,24 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 
   if (xasl && !pt_has_error (parser))
     {
+      if (write_spec != NULL)
+	{
+	  for (PT_NODE * name = write_spec->info.spec.flat_entity_list; name != NULL; name = name->next)
+	    {
+	      OID *class_oid = (name->info.name.db_object != NULL) ? ws_identifier (name->info.name.db_object) : NULL;
+
+	      if (class_oid != NULL && pt_add_write_class_oids (xasl, class_oid, 1) != NO_ERROR)
+		{
+		  ASSERT_ERROR_AND_SET (error);
+		  break;
+		}
+	    }
+	  if (write_cascades)
+	    {
+	      xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
+	    }
+	}
+
       if (for_ins_upd)
 	{
 	  if (xasl->outptr_list)
@@ -15267,8 +16678,14 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 	{
 	  pt_report_to_ersys (parser, PT_SEMANTIC);
 	  pt_reset_error (parser);
-
 	  error = er_errid ();
+	}
+      /* the error is in the error manager now, reported here or by a callee that reset the messages (the error_exit of
+       * the hash join generation): has_internal_error left set would make the caller report the parser again, with
+       * no message left, as "Internal error- reporting semantic error." */
+      if (parser->error_msgs == NULL)
+	{
+	  parser->flag.has_internal_error = 0;
 	}
 
       assert (er_errid () != NO_ERROR);
@@ -15360,6 +16777,62 @@ do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp,
 }
 
 /*
+ * do_append_share_key () - CBRD-27351: write the share groups of a query after its hash text, as the bind-value
+ *   variant key is: a query sharing a view result and one that does not may print alike, the views expanded and
+ *   their constants turned into host variables, and must not use each other's plan. Each group is written as
+ *   "view:members", a member by its position among the specs of the query
+ * return : error code
+ */
+static int
+do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement)
+{
+  PT_SHARE_COLLECTION collection;
+  char buf[32];
+  char *text;
+
+  if (!PT_IS_QUERY (statement) || !statement->info.query.flag.has_share_groups || contextp->sql_hash_text == NULL)
+    {
+      /* no share group: the hash text is as without sharing */
+      return NO_ERROR;
+    }
+
+  pt_share_collect_groups (parser, statement, PT_SHARE_COLLECT_POSITIONS, &collection);
+  if (collection.groups == NULL && !collection.failed)
+    {
+      /* no member is left */
+      return NO_ERROR;
+    }
+
+  /* append to a copy: the hash text is the statement's alias_print */
+  text = collection.failed ? NULL : pt_append_string (parser, NULL, contextp->sql_hash_text);
+  text = (text != NULL) ? pt_append_string (parser, text, " [share") : NULL;
+  for (PT_SHARE_GROUP * group = collection.groups; group != NULL && text != NULL; group = group->next_collected)
+    {
+      const char *name = sm_get_ch_name (group->view);
+
+      text = pt_append_string (parser, text, " ");
+      text = (text != NULL) ? pt_append_string (parser, text, (name != NULL) ? name : "?") : NULL;
+      text = (text != NULL) ? pt_append_string (parser, text, ":") : NULL;
+      for (int i = 0; i < group->n_collected && text != NULL; i++)
+	{
+	  snprintf (buf, sizeof (buf), "%s%d", (i > 0) ? "," : "", group->member_positions[i]);
+	  text = pt_append_string (parser, text, buf);
+	}
+    }
+  text = (text != NULL) ? pt_append_string (parser, text, "]") : NULL;
+  pt_share_release_groups (&collection);
+  if (text == NULL)
+    {
+      int err;
+
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+  contextp->sql_hash_text = text;
+  return NO_ERROR;
+}
+
+/*
  * do_prepare_select() - Prepare the SELECT statement including optimization and
  *                       plan generation, and creating XASL as the result
  *   return: Error code
@@ -15391,6 +16864,15 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   contextp->sql_user_text = statement->sql_user_text;
   contextp->sql_user_text_len = statement->sql_user_text_len;
 
+  /* the parser marks the query calling such a function only, not a query including it or reading a view calling it */
+  if (statement->info.query.flag.do_cache && pt_is_allowed_result_cache ()
+      && !do_is_result_cache_safe (parser, statement))
+    {
+      statement->info.query.flag.reexecute = 1;
+      statement->info.query.flag.do_cache = 0;
+      statement->info.query.flag.do_not_cache = 1;
+    }
+
   /* click counter check */
   if (statement->flag.is_click_counter)
     {
@@ -15416,11 +16898,15 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->flag.long_string_skipped = 0;
   parser->flag.print_type_ambiguity = 0;
 
-  PT_NODE_PRINT_TO_ALIAS (parser, statement,
-			  (CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_DIFFERENT_SYSTEM_PARAMETERS | PT_PRINT_LOWER));
+  PT_NODE_PRINT_TO_ALIAS (parser, statement, (CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER));
 
   contextp->sql_hash_text = (char *) statement->alias_print;
   err = do_append_bind_variant_key (parser, contextp, statement);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  err = do_append_share_key (parser, contextp, statement);
   if (err != NO_ERROR)
     {
       return err;
@@ -15489,6 +16975,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	       * consumer of this header flag (do_get_prepared_statement_info ()) is never reached by
 	       * CCI/JDBC prepared statements, which arrive through this driver-neutral path. */
 	      statement->flag.hv_pred_plan_unpeeked = 1;
+	      statement->flag.limit_guess_unpeeked = (stream.xasl_header->xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	    }
 	  if (stream.xasl_header->xasl_flag & BIND_WATCH_CANDIDATE)
 	    {
@@ -15518,6 +17005,7 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  /* freshly compiled with unbound host-variable markers (see the cache-hit branch above) */
 	  statement->flag.hv_pred_plan_unpeeked = 1;
+	  statement->flag.limit_guess_unpeeked = (contextp->xasl->header.xasl_flag & LIMIT_GUESS_UNPEEKED) != 0;
 	}
       if (contextp->xasl && (contextp->xasl->header.xasl_flag & BIND_WATCH_CANDIDATE))
 	{
@@ -15545,8 +17033,14 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    {
 	      pt_report_to_ersys (parser, PT_SEMANTIC);
 	      pt_reset_error (parser);
-
 	      err = er_errid ();
+	    }
+	  /* the error is in the error manager now, reported here or by a callee that reset the messages (the error_exit
+	   * of the hash join generation): has_internal_error left set would make the caller report the parser again,
+	   * with no message left, as "Internal error- reporting semantic error." */
+	  if (parser->error_msgs == NULL)
+	    {
+	      parser->flag.has_internal_error = 0;
 	    }
 
 	  assert (er_errid () != NO_ERROR);
@@ -17313,6 +18807,25 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       repl_stmt.statement_type = CUBRID_STMT_RENAME_SYNONYM;
       break;
 
+    case PT_ALTER_SENSITIVITY_LABEL:
+      repl_stmt.statement_type = CUBRID_STMT_ALTER_SENSITIVITY_LABEL;
+      break;
+
+    case PT_CREATE_SENSITIVITY_LABEL:
+      repl_stmt.statement_type = CUBRID_STMT_CREATE_SENSITIVITY_LABEL;
+      break;
+
+    case PT_DROP_SENSITIVITY_LABEL:
+      /* No replication log will be written when a DROP ... IN TABLE or IN SCHEMA dropped no label */
+      if ((statement->info.sensitivity_label.kind == PT_SENSITIVITY_LABEL_TABLE
+	   || statement->info.sensitivity_label.kind == PT_SENSITIVITY_LABEL_SCHEMA)
+	  && statement->info.sensitivity_label.dropped_columns == NULL)
+	{
+	  return NO_ERROR;
+	}
+      repl_stmt.statement_type = CUBRID_STMT_DROP_SENSITIVITY_LABEL;
+      break;
+
     case PT_CREATE_USER:
       repl_stmt.statement_type = CUBRID_STMT_CREATE_USER;
       break;
@@ -17487,6 +19000,13 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       repl_stmt.stmt_text = sbr_text;
     }
 
+  /* after both branches: host_var_count counts every statement of the parser, so this DROP may have taken either */
+  if (statement->node_type == PT_DROP_SENSITIVITY_LABEL && statement->info.sensitivity_label.dropped_columns != NULL)
+    {
+      PARSER_VARCHAR *label_str = pt_print_bytes (parser, statement);
+      repl_stmt.stmt_text = (char *) pt_get_varchar_bytes (label_str);
+    }
+
   repl_stmt.db_user = db_get_user_name ();
 
   if (pt_is_ddl_statement (statement) != 0)
@@ -17541,6 +19061,25 @@ end:
  */
 
 /*
+ * do_flush_before_trigger () - flush the rows that the statement firing a trigger left in the workspace
+ *   return: error of the flush
+ *
+ * Note: a statement in the trigger condition or action that runs on the server sees only flushed rows. An error of
+ *       this flush belongs to the firing statement, so the caller returns it as it is, not as an error of the trigger.
+ */
+int
+do_flush_before_trigger (void)
+{
+  /* a client UPDATE that changes a unique key keeps its rows back to check them together at its end */
+  if (do_Unique_check_deferred > 0 || !ws_need_flush ())
+    {
+      return NO_ERROR;
+    }
+
+  return locator_all_flush ();
+}
+
+/*
  * do_scope() - scopes a statement
  *   return: Error code if scope fails
  *   parser(in/out): Parser context
@@ -17587,7 +19126,15 @@ do_scope (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      error = do_statement (parser, stmt->info.trigger_action.expression);
 	    }
 #else
-	  error = do_statement (parser, stmt->info.trigger_action.expression);
+	  {
+	    const bool in_trigger = (sp_In_trigger_depth > 0);
+	    sp_frame_guard frame_guard (statement->flag.has_sp_call
+					|| stmt->info.trigger_action.expression->flag.has_sp_call, parser,
+					statement, in_trigger);
+	    sp_trigger_call_guard call_guard (in_trigger && PT_IS_SP (stmt->info.trigger_action.expression));
+
+	    error = do_statement (parser, stmt->info.trigger_action.expression);
+	  }
 #endif
 	  /* Do not reset do_Trigger_involved here. This is intention. */
 	  break;
@@ -18031,18 +19578,17 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *const_names = NULL, *const_values = NULL;
   PT_NODE *flat, *values_list = NULL;
   PT_NODE **links = NULL;
-  PT_NODE *hint_arg;
   QUERY_ID ins_query_id = NULL_QUERY_ID;
   QUERY_ID upd_query_id = NULL_QUERY_ID;
   QUERY_ID query_id_self = parser->query_id;
   int no_vals, no_consts;
-  int wait_msecs = -2, old_wait_msecs = -2;
-  float hint_waitsecs;
+  int old_wait_msecs = -2;
   int result = 0;
   int au_save = 0;
   int outer_au_save = 0;
   bool insert_only = false;
   PT_NODE *copy_assigns, *save_assigns;
+  sp_frame_guard merge_frame (statement->flag.has_sp_call, parser, statement);
 
   CHECK_MODIFICATION_ERROR ();
 
@@ -18161,6 +19707,9 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
+  /* the LOCK_TIMEOUT hint covers every query below, including the SELECT that locks the target rows to update */
+  old_wait_msecs = do_set_lock_timeout_hint (statement->info.merge.hint, statement->info.merge.waitsecs_hint);
+
   /* check insert part */
   if (statement->info.merge.insert.value_clauses)
     {
@@ -18214,7 +19763,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  err = do_select_for_ins_upd (parser, ins_select_stmt);
+	  err = do_select_for_ins_upd (parser, ins_select_stmt, statement);
 	  ins_query_id = parser->query_id;
 	  parser->query_id = query_id_self;
 
@@ -18270,7 +19819,7 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  err = do_select_for_ins_upd (parser, upd_select_stmt);
+	  err = do_select_for_ins_upd (parser, upd_select_stmt, NULL);
 	  upd_query_id = parser->query_id;
 	  parser->query_id = query_id_self;
 
@@ -18285,25 +19834,6 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  list_id = (QFILE_LIST_ID *) upd_select_stmt->etc;
 	  parser_free_tree (parser, upd_select_stmt);
 	  upd_select_stmt = NULL;
-	}
-    }
-
-  hint_arg = statement->info.merge.waitsecs_hint;
-  if ((statement->info.merge.hint & PT_HINT_LK_TIMEOUT) && PT_IS_HINT_NODE (hint_arg))
-    {
-      hint_waitsecs = (float) atof (hint_arg->info.name.original);
-      if (hint_waitsecs > 0)
-	{
-	  wait_msecs = (int) (hint_waitsecs * 1000);
-	}
-      else
-	{
-	  wait_msecs = (int) hint_waitsecs;
-	}
-      if (wait_msecs >= -1)
-	{
-	  old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-	  (void) tran_reset_wait_times (wait_msecs);
 	}
     }
 
@@ -18372,11 +19902,6 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       /* pt_end_query() already called by insert_subquery_results() */
     }
 
-  if (old_wait_msecs >= -1)
-    {
-      (void) tran_reset_wait_times (old_wait_msecs);
-    }
-
   if (err >= NO_ERROR)
     {
       err = db_is_vclass (class_obj);
@@ -18387,6 +19912,11 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 exit:
+  if (old_wait_msecs >= -1)
+    {
+      (void) tran_reset_wait_times (old_wait_msecs);
+    }
+
   if (upd_select_stmt != NULL)
     {
       parser_free_tree (parser, upd_select_stmt);
@@ -18895,9 +20425,8 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_OBJECT *class_obj;
   QFILE_LIST_ID *list_id = NULL;
   int au_save;
-  int wait_msecs = -2, old_wait_msecs = -2;
-  float hint_waitsecs;
-  PT_NODE *ins_select_stmt = NULL, *hint_arg;
+  int old_wait_msecs = -2;
+  PT_NODE *ins_select_stmt = NULL;
   QUERY_ID ins_query_id = NULL_QUERY_ID;
   QUERY_ID query_id_self = parser->query_id;
   bool insert_only = (statement->info.merge.flags & PT_MERGE_INFO_INSERT_ONLY);
@@ -19043,6 +20572,9 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       /* client side execution */
 
+      /* the LOCK_TIMEOUT hint covers every query below, including the SELECT that locks the target rows to update */
+      old_wait_msecs = do_set_lock_timeout_hint (statement->info.merge.hint, statement->info.merge.waitsecs_hint);
+
       if (statement->info.merge.update.assignment && !insert_only && !statement->info.merge.update.do_class_attrs)
 	{
 	  int query_flag = DEFAULT_EXEC_MODE;
@@ -19108,7 +20640,7 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  query_id_self = parser->query_id;
 	  parser->query_id = NULL_QUERY_ID;
-	  err = do_select (parser, ins_select_stmt);
+	  err = do_select (parser, ins_select_stmt, statement);
 	  ins_query_id = parser->query_id;
 	  parser->query_id = query_id_self;
 
@@ -19126,25 +20658,6 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  err = ER_GENERIC_ERROR;
 		}
 	      goto exit;
-	    }
-	}
-
-      hint_arg = statement->info.merge.waitsecs_hint;
-      if ((statement->info.merge.hint & PT_HINT_LK_TIMEOUT) && PT_IS_HINT_NODE (hint_arg))
-	{
-	  hint_waitsecs = (float) atof (hint_arg->info.name.original);
-	  if (hint_waitsecs > 0)
-	    {
-	      wait_msecs = (int) (hint_waitsecs * 1000);
-	    }
-	  else
-	    {
-	      wait_msecs = (int) hint_waitsecs;
-	    }
-	  if (wait_msecs >= -1)
-	    {
-	      old_wait_msecs = TM_TRAN_WAIT_MSECS ();
-	      (void) tran_reset_wait_times (wait_msecs);
 	    }
 	}
 
@@ -19235,11 +20748,6 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  ins_select_stmt = NULL;
 	}
 
-      if (old_wait_msecs >= -1)
-	{
-	  (void) tran_reset_wait_times (old_wait_msecs);
-	}
-
       if (err >= NO_ERROR)
 	{
 	  err = db_is_vclass (class_obj);
@@ -19251,6 +20759,11 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
 exit:
+  if (old_wait_msecs >= -1)
+    {
+      (void) tran_reset_wait_times (old_wait_msecs);
+    }
+
   if (ins_select_stmt != NULL)
     {
       if (ins_select_stmt->etc != NULL)
@@ -20231,6 +21744,457 @@ end:
     }
 
   AU_RESTORE (save);
+
+  return error;
+}
+
+/*
+ * do_create_sensitivity_label () - CREATE SENSITIVITY LABEL GRADE/INFO_TYPE/SOURCE and ON COLUMN
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in): the statement
+ */
+int
+do_create_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &statement->info.sensitivity_label;
+  int level = 0;
+  int error;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  error = au_check_system_object_authorization (DB_OBJECT_SENSITIVITY_LABEL, DB_AUTH_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a failed flush leaves the row dirty in the workspace */
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  switch (info->kind)
+    {
+    case PT_SENSITIVITY_LABEL_GRADE:
+      assert (info->level != NULL);
+      level = info->level->info.value.data_value.i;
+      [[fallthrough]];
+    case PT_SENSITIVITY_LABEL_INFO_TYPE:
+    case PT_SENSITIVITY_LABEL_SOURCE:
+      error = sensitivity_label_create_component (info->kind, (const char *) PT_VALUE_GET_BYTES (info->name), level,
+						  (const char *) PT_VALUE_GET_BYTES (info->comment));
+      break;
+
+    case PT_SENSITIVITY_LABEL_COLUMN:
+      error = do_create_sensitivity_label_on_column (info);
+      break;
+
+    default:
+      assert (false);
+      error = ER_FAILED;
+      break;
+    }
+
+  if (error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+    }
+
+  return error;
+}
+
+/*
+ * do_alter_sensitivity_label () - ALTER SENSITIVITY LABEL GRADE/INFO_TYPE/SOURCE, RENAME AS included
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in): the statement
+ */
+int
+do_alter_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &statement->info.sensitivity_label;
+  int level = 0;
+  int error;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  error = au_check_system_object_authorization (DB_OBJECT_SENSITIVITY_LABEL, DB_AUTH_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a failed flush leaves the row dirty in the workspace */
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (info->level != NULL)
+    {
+      assert (info->kind == PT_SENSITIVITY_LABEL_GRADE);
+
+      level = info->level->info.value.data_value.i;
+    }
+
+  error = sensitivity_label_alter_component (info->kind, (const char *) PT_VALUE_GET_BYTES (info->name),
+					     (const char *) PT_VALUE_GET_BYTES (info->new_name), level,
+					     (const char *) PT_VALUE_GET_BYTES (info->comment));
+
+  if (error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+    }
+
+  return error;
+}
+
+/*
+ * do_drop_sensitivity_label () - DROP SENSITIVITY LABEL GRADE/INFO_TYPE/SOURCE, ON COLUMN and ON ALL COLUMNS
+ *   return: error code
+ *   parser(in): parser context
+ *   statement(in/out): the statement. With HA, a DROP ... IN TABLE or IN SCHEMA leaves the attributes whose
+ *                      label it dropped in dropped_columns: those are replicated, because a replica would look
+ *                      the classes up again in its own commit order and drop a label created there in between
+ */
+int
+do_drop_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &statement->info.sensitivity_label;
+  int error;
+
+  CHECK_MODIFICATION_ERROR ();
+
+  error = au_check_system_object_authorization (DB_OBJECT_SENSITIVITY_LABEL, DB_AUTH_ALTER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* a failed flush leaves the row dirty in the workspace */
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  switch (info->kind)
+    {
+    case PT_SENSITIVITY_LABEL_GRADE:
+    case PT_SENSITIVITY_LABEL_INFO_TYPE:
+    case PT_SENSITIVITY_LABEL_SOURCE:
+      error = sensitivity_label_drop_component (info->kind, (const char *) PT_VALUE_GET_BYTES (info->name));
+      break;
+
+    case PT_SENSITIVITY_LABEL_COLUMN:
+      error = do_drop_sensitivity_label_on_column (info);
+      break;
+
+    case PT_SENSITIVITY_LABEL_TABLE:
+      error = do_drop_sensitivity_label_in_table (parser, info);
+      break;
+
+    case PT_SENSITIVITY_LABEL_SCHEMA:
+      error = do_drop_sensitivity_label_in_schema (parser, info);
+      break;
+
+    default:
+      assert (false);
+      error = ER_FAILED;
+      break;
+    }
+
+  if (error != NO_ERROR && error != ER_LK_UNILATERALLY_ABORTED)
+    {
+      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_SENSITIVITY_LABEL);
+    }
+
+  return error;
+}
+
+/*
+ * do_create_sensitivity_label_on_column () - CREATE [OR REPLACE] SENSITIVITY LABEL ON COLUMN
+ *   return: error code
+ *   info(in): the statement
+ */
+static int
+do_create_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info)
+{
+  DB_OBJECT *grade;
+  DB_OBJECT *info_type;
+  DB_OBJECT *source;
+  PT_NODE *column;
+  int error;
+
+  assert (info->grade != NULL);
+
+  error = sensitivity_label_find_components ((const char *) PT_VALUE_GET_BYTES (info->grade),
+					     (const char *) PT_VALUE_GET_BYTES (info->info_type),
+					     (const char *) PT_VALUE_GET_BYTES (info->source), &grade, &info_type,
+					     &source);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  for (column = info->target_list; column != NULL; column = column->next)
+    {
+      assert (column->node_type == PT_DOT_);
+
+      error = sensitivity_label_create_on_attribute (PT_NAME_ORIGINAL (column->info.dot.arg1),
+						     PT_NAME_ORIGINAL (column->info.dot.arg2), grade, info_type, source,
+						     info->or_replace);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_drop_sensitivity_label_on_column () - DROP SENSITIVITY LABEL ON COLUMN
+ *   return: error code
+ *   info(in): the statement
+ */
+static int
+do_drop_sensitivity_label_on_column (const PT_SENSITIVITY_LABEL_INFO * info)
+{
+  PT_NODE *column;
+  int error;
+
+  for (column = info->target_list; column != NULL; column = column->next)
+    {
+      assert (column->node_type == PT_DOT_);
+
+      error = sensitivity_label_drop_on_attribute (PT_NAME_ORIGINAL (column->info.dot.arg1),
+						   PT_NAME_ORIGINAL (column->info.dot.arg2));
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * append_dropped_columns () - add the PT_DOT_ (table.column) of attributes of a class to dropped_columns
+ *   return: error code
+ *   parser(in): where the nodes are allocated
+ *   class_(in): the class structure
+ *   att_names(in): the names of the attributes
+ *   dropped_columns(in/out): the list
+ */
+static int
+append_dropped_columns (PARSER_CONTEXT * parser, SM_CLASS * class_, DB_NAMELIST * att_names, PT_NODE ** dropped_columns)
+{
+  DB_NAMELIST *att_name;
+  PT_NODE *column;
+  int error;
+
+  for (att_name = att_names; att_name != NULL; att_name = att_name->next)
+    {
+      column = parser_new_node (parser, PT_DOT_);
+      if (column == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      column->info.dot.arg1 = pt_name (parser, sm_ch_name ((MOBJ) class_));
+      column->info.dot.arg2 = pt_name (parser, att_name->name);
+      if (column->info.dot.arg1 == NULL || column->info.dot.arg2 == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      /* the replicated statement does not depend on the order */
+      column->next = *dropped_columns;
+      *dropped_columns = column;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * drop_labels_in_class () - drop the label of every attribute of a class for a DROP ... IN TABLE or IN SCHEMA
+ *   return: error code
+ *   parser(in): where the nodes of dropped_columns are allocated
+ *   class_mop(in): the class
+ *   class_(in): the class structure
+ *   dropped_columns(in/out): with HA, the PT_DOT_ (table.column) of each attribute whose label is dropped is added
+ */
+static int
+drop_labels_in_class (PARSER_CONTEXT * parser, MOP class_mop, SM_CLASS * class_, PT_NODE ** dropped_columns)
+{
+  DB_NAMELIST *dropped = NULL;
+  int error;
+
+  error = sensitivity_label_drop_all (class_mop, class_, HA_DISABLED ()? NULL : &dropped);
+  if (error == NO_ERROR)
+    {
+      error = append_dropped_columns (parser, class_, dropped, dropped_columns);
+    }
+
+  nlist_free (dropped);
+
+  return error;
+}
+
+/*
+ * do_drop_sensitivity_label_in_table () - DROP SENSITIVITY LABEL ON ALL COLUMNS IN TABLE
+ *   return: error code
+ *   parser(in): parser context
+ *   info(in/out): the statement
+ */
+static int
+do_drop_sensitivity_label_in_table (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info)
+{
+  PT_NODE *table;
+  MOP class_mop;
+  SM_CLASS *class_;
+  int error;
+
+  /* a prepared statement is executed again on this tree: discard what its last execution left */
+  parser_free_tree (parser, info->dropped_columns);
+  info->dropped_columns = NULL;
+
+  for (table = info->target_list; table != NULL; table = table->next)
+    {
+      assert (table->node_type == PT_NAME);
+
+      error = sensitivity_label_find_class (PT_NAME_ORIGINAL (table), &class_mop, &class_);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * do_drop_sensitivity_label_in_schema () - DROP SENSITIVITY LABEL ON ALL COLUMNS IN SCHEMA
+ *   return: error code
+ *   parser(in): parser context
+ *   info(in/out): the statement
+ *
+ * Note: once fetched, each class stays SCH-S locked to the end of the transaction, so it keeps its owner until then.
+ */
+static int
+do_drop_sensitivity_label_in_schema (PARSER_CONTEXT * parser, PT_SENSITIVITY_LABEL_INFO * info)
+{
+  PT_NODE *schema;
+  PT_NODE *listed;
+  DB_QUERY_RESULT *result = NULL;
+  DB_VALUE value;
+  MOP owner;
+  MOP class_mop;
+  SM_CLASS *class_;
+  char owner_name[DB_MAX_USER_LENGTH];
+  int cursor;
+  int error = NO_ERROR;
+  int save;
+
+  /* a prepared statement is executed again on this tree: discard what its last execution left */
+  parser_free_tree (parser, info->dropped_columns);
+  info->dropped_columns = NULL;
+
+  for (schema = info->target_list; schema != NULL; schema = schema->next)
+    {
+      assert (schema->node_type == PT_NAME);
+
+      owner = au_find_user (PT_NAME_ORIGINAL (schema));
+      if (owner == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  return error;
+	}
+
+      AU_SAVE_AND_DISABLE (save);
+      db_make_object (&value, owner);
+      error = db_execute_internal_query ("SELECT [class_of] FROM [" CT_CLASS_NAME "] WHERE [owner] = ?", &value, 1,
+					 &result);
+      AU_RESTORE (save);
+      if (error < NO_ERROR)
+	{
+	  goto end;
+	}
+      error = NO_ERROR;
+
+      for (cursor = db_query_first_tuple (result); cursor == DB_CURSOR_SUCCESS; cursor = db_query_next_tuple (result))
+	{
+	  error = db_query_get_tuple_value (result, 0, &value);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  class_mop = db_get_object (&value);
+
+	  /* a DDL statement the fetch waits for may have dropped the class or changed its owner since the query
+	   * read it */
+	  error = au_fetch_class_force (class_mop, &class_, AU_FETCH_READ);
+	  if (error == ER_HEAP_UNKNOWN_OBJECT)
+	    {
+	      er_clear ();
+	      error = NO_ERROR;
+	      continue;
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+
+	  /* the waited-for OWNER TO may have moved the class to another listed schema, whose query may already have
+	   * run; it renames the class too, so the qualifier of the class name is its owner */
+	  sm_qualifier_name (sm_ch_name ((MOBJ) class_), owner_name, DB_MAX_USER_LENGTH);
+	  for (listed = info->target_list; listed != NULL; listed = listed->next)
+	    {
+	      if (intl_identifier_casecmp (owner_name, PT_NAME_ORIGINAL (listed)) == 0)
+		{
+		  break;
+		}
+	    }
+	  if (listed == NULL)
+	    {
+	      continue;
+	    }
+
+	  error = drop_labels_in_class (parser, class_mop, class_, &info->dropped_columns);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	}
+
+      if (cursor != DB_CURSOR_END)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto end;
+	}
+
+      db_query_end (result);
+      result = NULL;
+    }
+
+end:
+  if (result != NULL)
+    {
+      db_query_end (result);
+    }
 
   return error;
 }
@@ -21565,6 +23529,43 @@ end:
 }
 
 /*
+ * do_set_lock_timeout_hint() - make the LOCK_TIMEOUT hint of a DML the lock wait time of the transaction
+ *   return: the wait time to restore, or -2 if the statement has no valid hint
+ *   hint(in): hint flags of the statement
+ *   hint_arg(in): argument of the LOCK_TIMEOUT hint, in seconds
+ */
+static int
+do_set_lock_timeout_hint (PT_HINT_ENUM hint, PT_NODE * hint_arg)
+{
+  float hint_waitsecs;
+  int wait_msecs;
+  int old_wait_msecs;
+
+  if (!(hint & PT_HINT_LK_TIMEOUT) || !PT_IS_HINT_NODE (hint_arg))
+    {
+      return -2;
+    }
+
+  hint_waitsecs = (float) atof (hint_arg->info.name.original);
+  if (hint_waitsecs > 0)
+    {
+      wait_msecs = (int) (hint_waitsecs * 1000);
+    }
+  else
+    {
+      wait_msecs = (int) hint_waitsecs;
+    }
+  if (wait_msecs < -1)
+    {
+      return -2;
+    }
+
+  old_wait_msecs = TM_TRAN_WAIT_MSECS ();
+  (void) tran_reset_wait_times (wait_msecs);
+  return old_wait_msecs;
+}
+
+/*
  * do_set_trace_to_query_flag() -
  *   return: void
  *   query_flag(in):
@@ -21592,6 +23593,30 @@ do_set_trace_to_query_flag (QUERY_FLAG * query_flag)
       && DETAILED_DUMP (prm_get_integer_value (PRM_ID_OPTIMIZATION_LEVEL)))
     {
       *query_flag |= XASL_TRACE_PLAN_DETAIL;
+    }
+}
+
+/*
+ * do_clear_odku_constants () - clear the constants of the ON DUPLICATE KEY UPDATE assignments of an insert XASL
+ *   return: none
+ *   odku(in): the ON DUPLICATE KEY UPDATE info of the insert XASL, or NULL
+ */
+static void
+do_clear_odku_constants (ODKU_INFO * odku)
+{
+  int i;
+
+  if (odku == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < odku->num_assigns; i++)
+    {
+      if (odku->assignments[i].constant)
+	{
+	  pr_clear_value (odku->assignments[i].constant);
+	}
     }
 }
 

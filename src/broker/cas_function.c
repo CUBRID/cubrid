@@ -60,6 +60,9 @@
 #include "db_session.h"
 #include "object_primitive.h"
 
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
+
 /* ========================================================================
  * Forward Function Declarations
  * ======================================================================== */
@@ -212,6 +215,19 @@ fn_get_last_insert_id (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 }
 
 
+/* a handle the client closed; a JDBC driver sends them with its next PREPARE */
+static void
+close_srv_handle (int srv_h_id)
+{
+  T_SRV_HANDLE *srv_handle = hm_find_srv_handle (srv_h_id);
+
+  if (srv_handle != NULL)
+    {
+      ux_stmt_cache_keep (srv_handle);
+    }
+  hm_srv_handle_free (srv_h_id);
+}
+
 FN_RETURN
 fn_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
@@ -257,7 +273,7 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	      int deferred_close_handle;
 	      net_arg_get_int (&deferred_close_handle, argv[i]);
 	      cas_log_write (0, true, "close_req_handle srv_h_id %d", deferred_close_handle);
-	      hm_srv_handle_free (deferred_close_handle);
+	      close_srv_handle (deferred_close_handle);
 	    }
 	}
     }
@@ -1071,10 +1087,19 @@ fn_set_db_parameter (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
       net_arg_get_int (&isol_level, argv[1]);
 
+      if (ux_is_resent_tran_setting (CCI_PARAM_ISOLATION_LEVEL, isol_level))
+	{
+	  cas_log_write (0, true, "set_db_parameter isolation_level %d ignored, resent by the driver", isol_level);
+	  net_buf_cp_int (net_buf, 0, NULL);	/* res code */
+	  return FN_KEEP_CONN;
+	}
+
       cas_log_write (0, true, "set_db_parameter isolation_level %d", isol_level);
 
       if (ux_set_isolation_level (isol_level, net_buf) < 0)
 	return FN_KEEP_CONN;
+
+      ux_keep_tran_setting (CCI_PARAM_ISOLATION_LEVEL, isol_level);
 
       net_buf_cp_int (net_buf, 0, NULL);	/* res code */
     }
@@ -1097,7 +1122,15 @@ fn_set_db_parameter (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	  return FN_KEEP_CONN;
 	}
 
+      if (ux_is_resent_tran_setting (CCI_PARAM_LOCK_TIMEOUT, lock_timeout))
+	{
+	  cas_log_write (0, true, "set_db_parameter lock_timeout %d ignored, resent by the driver", lock_timeout);
+	  net_buf_cp_int (net_buf, 0, NULL);
+	  return FN_KEEP_CONN;
+	}
+
       ux_set_lock_timeout (lock_timeout);
+      ux_keep_tran_setting (CCI_PARAM_LOCK_TIMEOUT, lock_timeout);
 
       if (lock_timeout == 0)
 	{
@@ -1196,12 +1229,12 @@ fn_close_req_handle (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
   srv_handle = hm_find_srv_handle (srv_h_id);
   if (auto_commit_mode == TRUE)
     {
-      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+      ux_stream_result_set_commit (req_info);
     }
 
   cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "close_req_handle srv_h_id %d", srv_h_id);
 
-  hm_srv_handle_free (srv_h_id);
+  close_srv_handle (srv_h_id);
 
   net_buf_cp_int (net_buf, 0, NULL);	/* res code */
 
@@ -1282,9 +1315,9 @@ FN_RETURN
 fn_schema_info (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   int schema_type;
-  char *arg1, *arg2;
+  char *arg1, *arg2, *arg3 = NULL;
   char flag;
-  int arg1_size, arg2_size;
+  int arg1_size, arg2_size, arg3_size;
   int shard_id;
   int srv_h_id;
 
@@ -1308,10 +1341,24 @@ fn_schema_info (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
       shard_id = 0;
     }
 
-  cas_log_write (query_seq_num_next_value (), true, "schema_info %s %s %s %d", get_schema_type_str (schema_type),
-		 (arg1 ? arg1 : "NULL"), (arg2 ? arg2 : "NULL"), flag);
+  if (schema_type == CCI_SCH_PROCEDURE_COLUMNS || schema_type == CCI_SCH_FUNCTION_COLUMNS)
+    {
+      if (argc > 5)
+	{
+	  net_arg_get_str (&arg3, &arg3_size, argv[5]);
+	}
 
-  srv_h_id = ux_schema_info (schema_type, arg1, arg2, flag, net_buf, req_info, query_seq_num_current_value ());
+      cas_log_write (query_seq_num_next_value (), true, "schema_info %s %s %s %s %d",
+		     get_schema_type_str (schema_type), (arg1 ? arg1 : "NULL"), (arg2 ? arg2 : "NULL"),
+		     (arg3 ? arg3 : "NULL"), flag);
+    }
+  else
+    {
+      cas_log_write (query_seq_num_next_value (), true, "schema_info %s %s %s %d", get_schema_type_str (schema_type),
+		     (arg1 ? arg1 : "NULL"), (arg2 ? arg2 : "NULL"), flag);
+    }
+
+  srv_h_id = ux_schema_info (schema_type, arg1, arg2, arg3, flag, net_buf, req_info, query_seq_num_current_value ());
 
   cas_log_write (query_seq_num_current_value (), false, "schema_info srv_h_id %d", srv_h_id);
 
@@ -1376,7 +1423,7 @@ fn_get_db_version (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T
 
   if (auto_commit_mode == TRUE)
     {
-      req_info->need_auto_commit = TRAN_AUTOCOMMIT;
+      ux_stream_result_set_commit (req_info);
     }
 
   return FN_KEEP_CONN;
@@ -1661,7 +1708,7 @@ fn_collection (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
 
   if (value_index > 0)
     {
-      err_code = make_bind_value (1, 2, argv + value_index, &ele_val, net_buf, db_type);
+      err_code = make_bind_value (1, 2, argv + value_index, &ele_val, net_buf, db_type, false);
       if (err_code < 0)
 	{
 	  if (err_info.err_number == CAS_ER_SRV_HANDLE || err_info.err_number == CAS_ER_NUM_BIND)
@@ -1984,20 +2031,24 @@ FN_RETURN
 fn_cursor_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   int srv_h_id;
+  int i;
   T_SRV_HANDLE *srv_handle;
 
-  net_arg_get_int (&srv_h_id, argv[0]);
-
-  srv_handle = hm_find_srv_handle (srv_h_id);
-  if (srv_handle == NULL || srv_handle->num_q_result < 1)
+  for (i = 0; i < argc; i++)
     {
-      /* has already been closed */
-      return FN_KEEP_CONN;
+      net_arg_get_int (&srv_h_id, argv[i]);
+
+      srv_handle = hm_find_srv_handle (srv_h_id);
+      if (srv_handle == NULL || srv_handle->num_q_result < 1)
+	{
+	  /* has already been closed */
+	  continue;
+	}
+
+      cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "cursor_close srv_h_id %d", srv_h_id);
+
+      ux_cursor_close (srv_handle);
     }
-
-  cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "cursor_close srv_h_id %d", srv_h_id);
-
-  ux_cursor_close (srv_handle);
 
   return FN_KEEP_CONN;
 }
@@ -2467,4 +2518,238 @@ set_query_timeout (T_SRV_HANDLE * srv_handle, int query_timeout)
 			 query_timeout);
 	}
     }
+}
+
+/* an argument of any length: a byte string, which net_arg_get_str () bounds by its own size */
+#define STREAM_ARG_ANY_SIZE (-1)
+
+/*
+ * stream_args_fit () - Has each argument of a stream request the size its reader takes?
+ *   widths(in): one per argument, NET_SIZE_* or STREAM_ARG_ANY_SIZE
+ *
+ * net_arg_get_int () and the other fixed-width readers copy their width whatever size the driver sent, so a shorter
+ * argument at the end of the request would be read past.
+ */
+static bool
+stream_args_fit (int argc, void **argv, const int *widths)
+{
+  int i, size;
+
+  for (i = 0; i < argc; i++)
+    {
+      NET_ARG_GET_SIZE (size, argv[i]);
+      if (widths[i] != STREAM_ARG_ANY_SIZE && size != widths[i])
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+static FN_RETURN
+stream_refuse_args (T_NET_BUF * net_buf)
+{
+  ux_stream_refused_before_server ();
+  ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+  NET_BUF_ERR_SET (net_buf);
+  return FN_KEEP_CONN;
+}
+
+/* a flags byte with a bit not listed for its request is refused, so that a bit a later release adds is never ignored */
+static bool
+stream_flags_refused (char flags, char known, T_NET_BUF * net_buf)
+{
+  if ((flags & ~known) == 0)
+    {
+      return false;
+    }
+
+  (void) stream_refuse_args (net_buf);
+  return true;
+}
+
+/* SEND_DATA: data [, flags]. With CAS_STREAM_FLAG_FINAL the chunk ends the stream and the reply is END's. */
+FN_RETURN
+fn_stream_send_data (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  char *data = NULL;
+  int data_len = 0;
+  char flags = 0;
+  static const int widths[] = { STREAM_ARG_ANY_SIZE, NET_SIZE_BYTE };
+
+  if (argc < 1 || argc > 2 || !stream_args_fit (argc, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_str (&data, &data_len, argv[0]);
+  if (argc > 1)
+    {
+      net_arg_get_char (flags, argv[1]);
+    }
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_FINAL, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  if (flags & CAS_STREAM_FLAG_FINAL)
+    {
+      ux_stream_end (data, data_len, net_buf, req_info);
+    }
+  else
+    {
+      ux_stream_send_data (data, data_len, net_buf, req_info);
+    }
+
+  return FN_KEEP_CONN;
+}
+
+FN_RETURN
+fn_stream_end (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  if (argc != 0)
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  ux_stream_end (NULL, 0, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* INIT: kind, config, flags, data. With CAS_STREAM_FLAG_FINAL the data is the whole value, and the reply is END's. */
+FN_RETURN
+fn_stream_init (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int stream_kind = 0;
+  char *config = NULL;
+  int config_len = 0;
+  char flags = 0;
+  char *data = NULL;
+  int data_len = 0;
+  static const int widths[] = { NET_SIZE_INT, STREAM_ARG_ANY_SIZE, NET_SIZE_BYTE, STREAM_ARG_ANY_SIZE };
+
+  if (argc != 4 || !stream_args_fit (argc, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_int (&stream_kind, argv[0]);
+  net_arg_get_str (&config, &config_len, argv[1]);
+  net_arg_get_char (flags, argv[2]);
+  net_arg_get_str (&data, &data_len, argv[3]);
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_FINAL | CAS_STREAM_FLAG_AUTO_COMMIT, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  ux_stream_init (stream_kind, config, config_len, (flags & CAS_STREAM_FLAG_FINAL) != 0,
+		  (flags & CAS_STREAM_FLAG_AUTO_COMMIT) != 0, data, data_len, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+FN_RETURN
+fn_stream_abort (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  if (argc != 0)
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  ux_stream_abort (net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* READ_OPEN: kind, config, first_max, flags. The first piece comes back with the handle; first_max 0 opens only. */
+FN_RETURN
+fn_stream_read_open (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  int stream_kind = 0;
+  char *config = NULL;
+  int config_len = 0;
+  int first_max = 0;
+  char flags = 0;
+  static const int widths[] = { NET_SIZE_INT, STREAM_ARG_ANY_SIZE, NET_SIZE_INT, NET_SIZE_BYTE };
+
+  if (argc != 4 || !stream_args_fit (argc, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_int (&stream_kind, argv[0]);
+  net_arg_get_str (&config, &config_len, argv[1]);
+  net_arg_get_int (&first_max, argv[2]);
+  net_arg_get_char (flags, argv[3]);
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_RELEASE_AT_EOF | CAS_STREAM_FLAG_AUTO_COMMIT, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  ux_stream_read_open (stream_kind, config, config_len, first_max, flags, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* READ: handle, max, flags */
+FN_RETURN
+fn_stream_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  DB_BIGINT handle = 0;
+  int max = 0;
+  char flags = 0;
+  static const int widths[] = { NET_SIZE_BIGINT, NET_SIZE_INT, NET_SIZE_BYTE };
+
+  if (argc != 3 || !stream_args_fit (argc, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_bigint (&handle, argv[0]);
+  net_arg_get_int (&max, argv[1]);
+  net_arg_get_char (flags, argv[2]);
+  if (stream_flags_refused (flags, CAS_STREAM_FLAG_RELEASE_AT_EOF | CAS_STREAM_FLAG_AUTO_COMMIT, net_buf))
+    {
+      return FN_KEEP_CONN;
+    }
+
+  ux_stream_read ((INT64) handle, max, flags, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* RELEASE: handle, auto_commit */
+FN_RETURN
+fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  DB_BIGINT handle = 0;
+  char auto_commit_mode = FALSE;
+  static const int widths[] = { NET_SIZE_BIGINT, NET_SIZE_BYTE };
+
+  if (argc != 2 || !stream_args_fit (argc, argv, widths))
+    {
+      return stream_refuse_args (net_buf);
+    }
+
+  net_arg_get_bigint (&handle, argv[0]);
+  net_arg_get_char (auto_commit_mode, argv[1]);
+
+  ux_stream_release ((INT64) handle, auto_commit_mode == TRUE, net_buf, req_info);
+
+  return FN_KEEP_CONN;
+}
+
+/* runs in place of a request an open stream does not admit (ux_stream_admits_request); the stream is left as it was */
+FN_RETURN
+fn_stream_refused (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1,
+	  "a stream session is open on this connection; end or abort it first");
+  errors_in_transaction++;
+  ERROR_INFO_SET (ER_STREAM_INVALID_USE, DBMS_ERROR_INDICATOR);
+  NET_BUF_ERR_SET (net_buf);
+
+  return FN_KEEP_CONN;
 }

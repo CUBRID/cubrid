@@ -51,6 +51,7 @@
 #include "dbtype.h"
 #include "printer.hpp"
 #include "string_opfunc.h"
+#include "system_parameter.h"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -92,6 +93,10 @@ static const char *Constraint_properties[] = {
   ((int)(sizeof(Constraint_types)/sizeof(Constraint_types[0])))
 #define NUM_CONSTRAINT_PROPERTIES       \
   ((int)(sizeof(Constraint_properties)/sizeof(Constraint_properties[0])))
+#define IS_HA_REPLICATION_KEY_CONSTRAINT(c) \
+  ((c)->type == SM_CONSTRAINT_PRIMARY_KEY || \
+    (SM_IS_CONSTRAINT_UNIQUE_FAMILY((c)->type) && \
+     sm_has_non_null_attribute((c)->attributes)))
 
 static CUB_THREAD_LOCAL AREA *Template_area = NULL;
 
@@ -144,6 +149,8 @@ static int classobj_representation_size (SM_REPRESENTATION * rep);
 static int classobj_query_spec_size (SM_QUERY_SPEC * query_spec);
 static void classobj_insert_ordered_attribute (SM_ATTRIBUTE ** attlist, SM_ATTRIBUTE * att);
 static SM_REPRESENTATION *classobj_capture_representation (SM_CLASS * class_);
+static void classobj_repoint_constraint_attributes (SM_CLASS * class_, SM_ATTRIBUTE * atts, SM_ATTRIBUTE * shared_atts,
+						    SM_ATTRIBUTE * class_atts);
 static void classobj_sort_attlist (SM_ATTRIBUTE ** source);
 static void classobj_sort_methlist (SM_METHOD ** source);
 static int classobj_copy_attribute_like (DB_CTMPL * ctemplate, SM_ATTRIBUTE * attribute,
@@ -532,6 +539,54 @@ classobj_map_constraint_to_property (SM_CONSTRAINT_TYPE constraint)
     }
 
   return property_type;
+}
+
+/*
+ * classobj_copy_pk_unique_constraints() - Copy PK or NOT NULL UNIQUE constraints
+ *    from the source attribute to the destination attribute.
+ *    Previously, only the unique BTID was copied; now each constraint object is
+ *    recreated using classobj_make_constraint() to preserve type information.
+ *
+ *    This is required because later logic performs constraint-type comparisons,
+ *    but the destination (ctemplate) does not yet contain that information.
+ *
+ *    TODO: Consider copying the constraint cache or regenerating it on the
+ *    destination attribute in the future.
+ *          Also, since only the constraint type is required when comparing
+ *          PK and NOT NULL UNIQUE constraints, it may be worth exploring
+ *          an approach that copies only the type information.
+ *
+ * return: NO_ERROR on success, error code on failure
+ *   src(in): source attribute
+ *   dest(in/out): destination attribute
+ */
+static int
+classobj_copy_pk_and_uk_notnull_constraints (const SM_ATTRIBUTE * src, SM_ATTRIBUTE * dest)
+{
+  SM_CONSTRAINT *src_cons, *dest_new;
+  for (src_cons = src->constraints; src_cons != NULL; src_cons = (SM_CONSTRAINT *) src_cons->next)
+    {
+      if (SM_IS_CONSTRAINT_UNIQUE_FAMILY (src_cons->type) && (src->flags & SM_ATTFLAG_NON_NULL) != 0)
+	{
+	  dest_new =
+	    classobj_make_constraint (src_cons->name, src_cons->type, &src_cons->index, src_cons->has_function);
+	  if (dest_new == NULL)
+	    {
+	      return er_errid ();
+	    }
+
+	  if (dest->constraints == NULL)
+	    {
+	      dest->constraints = dest_new;
+	    }
+	  else
+	    {
+	      dest_new->next = dest->constraints;
+	      dest->constraints = dest_new;
+	    }
+	}
+    }
+  return NO_ERROR;
 }
 
 /*
@@ -2215,6 +2270,28 @@ classobj_has_class_unique_constraint (SM_CLASS_CONSTRAINT * constraints)
 }
 
 /*
+ * classobj_has_class_repl_key_constraint ()
+ *   return: true if a replication key constraint is contained in the constraint list,
+ *           otherwise false.
+ *   constraints(in): constraint list
+ */
+bool
+classobj_has_class_repl_key_constraint (SM_CLASS_CONSTRAINT * constraints)
+{
+  SM_CLASS_CONSTRAINT *c;
+
+  for (c = constraints; c != NULL; c = c->next)
+    {
+      if (IS_HA_REPLICATION_KEY_CONSTRAINT (c))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * classobj_has_unique_constraint ()
  *   return: true if an unique constraint is contained in the constraint list,
  *           otherwise false.
@@ -2277,6 +2354,7 @@ classobj_make_constraint (const char *name, SM_CONSTRAINT_TYPE type, BTID * id, 
 
   if (constraint == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SM_CONSTRAINT));
       return NULL;
     }
 
@@ -2289,6 +2367,7 @@ classobj_make_constraint (const char *name, SM_CONSTRAINT_TYPE type, BTID * id, 
   if (name && !constraint->name)
     {
       classobj_free_constraint (constraint);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (name) + 1);
       return NULL;
     }
 
@@ -3546,6 +3625,7 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
 		{
 		  /* take "cvalue == null" case into account */
 		  new_->comment = db_get_string (&cvalue);
+		  pr_clear_compressed_string (&cvalue);
 		}
 	      else
 		{
@@ -3887,6 +3967,42 @@ classobj_find_cons_primary_key (SM_CLASS_CONSTRAINT * cons_list)
     }
 
   return cons;
+}
+
+/*
+ * classobj_find_cons_replication_key() - find the replication key (RK) of a class
+ *   return: the RK constraint, or NULL if the class has none
+ *   cons_list(in): constraint list of the class
+ *
+ * Note: a PRIMARY KEY is preferred, then a UNIQUE, then a REVERSE UNIQUE that has a NOT NULL key column; an index
+ *       still being built online is skipped. The server picks the first candidate of its representation in the same
+ *       way (or_is_replication_candidate_key), and both lists keep the same order, so the client and the server
+ *       choose the same RK.
+ *       When replication options are disabled, both sides consider only PRIMARY KEY.
+ */
+SM_CLASS_CONSTRAINT *
+classobj_find_cons_replication_key (SM_CLASS_CONSTRAINT * cons_list)
+{
+  SM_CONSTRAINT_TYPE types[] = {
+    SM_CONSTRAINT_PRIMARY_KEY,
+    SM_CONSTRAINT_UNIQUE,
+    SM_CONSTRAINT_REVERSE_UNIQUE
+  };
+  size_t type_count = prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION) ? sizeof (types) / sizeof (types[0]) : 1;
+
+  for (size_t i = 0; i < type_count; i++)
+    {
+      for (SM_CLASS_CONSTRAINT * cons = cons_list; cons != NULL; cons = cons->next)
+	{
+	  if (cons->type == types[i]
+	      && cons->index_status != SM_ONLINE_INDEX_BUILDING_IN_PROGRESS && IS_HA_REPLICATION_KEY_CONSTRAINT (cons))
+	    {
+	      return cons;
+	    }
+	}
+    }
+
+  return NULL;
 }
 
 /*
@@ -4577,12 +4693,11 @@ classobj_init_attribute (SM_ATTRIBUTE * src, SM_ATTRIBUTE * dest, int copy)
 
       if (src->constraints != NULL)
 	{
-	  /*
-	   *  We used to just copy the unique BTID from the source to the
-	   *  destination.  We might want to copy the src cache to dest, or
-	   *  maybe regenerate the cache for dest since the information is
-	   *  already in its property list.  - JB
-	   */
+	  error = classobj_copy_pk_and_uk_notnull_constraints (src, dest);
+	  if (error != NO_ERROR)
+	    {
+	      goto memory_error;
+	    }
 	}
 
       /* make a copy of the default value */
@@ -4630,8 +4745,11 @@ classobj_init_attribute (SM_ATTRIBUTE * src, SM_ATTRIBUTE * dest, int copy)
 memory_error:
   /* Could try to free the partially allocated things.  If we get here then we're out of virtual memory, a few leaks
    * aren't going to matter much. */
-  assert (er_errid () != NO_ERROR);
-  return er_errid ();
+  if (error == NO_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+  return error;
 }
 
 
@@ -4650,6 +4768,7 @@ classobj_copy_attribute (SM_ATTRIBUTE * src, const char *alias)
   att = (SM_ATTRIBUTE *) db_ws_alloc (sizeof (SM_ATTRIBUTE));
   if (att == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SM_ATTRIBUTE));
       return NULL;
     }
   att->header.next = NULL;
@@ -4667,6 +4786,7 @@ classobj_copy_attribute (SM_ATTRIBUTE * src, const char *alias)
       att->header.name = ws_copy_string (alias);
       if (att->header.name == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (alias) + 1);
 	  db_ws_free (att);
 	  return NULL;
 	}
@@ -4679,7 +4799,7 @@ classobj_copy_attribute (SM_ATTRIBUTE * src, const char *alias)
  * classobj_copy_attlist() - Copies an attribute list.  This does NOT return a
  *    threaded array. The filter_class is optional and will cause only those
  *    attributes whose origin is the given class to be copied to the result list
- *   return: NO_ERROR on success, non-zero for ERROR
+ *   return: NO_ERROR on success, error code on failure
  *   attlist(in): attribute list
  *   filter_class(in): optional filter class
  *   ordered(in):
@@ -4690,6 +4810,7 @@ int
 classobj_copy_attlist (SM_ATTRIBUTE * attlist, MOP filter_class, int ordered, SM_ATTRIBUTE ** copy_ptr)
 {
   SM_ATTRIBUTE *att, *new_, *first, *last, *next;
+  int error = NO_ERROR;
 
   first = last = NULL;
 
@@ -4728,8 +4849,8 @@ classobj_copy_attlist (SM_ATTRIBUTE * attlist, MOP filter_class, int ordered, SM
 memory_error:
   /* Could try to free the previously copied attribute list. We're out of virtual memory at this point.  A few leaks
    * aren't going to matter. */
-  assert (er_errid () != NO_ERROR);
-  return er_errid ();
+  ASSERT_ERROR_AND_SET (error);
+  return error;
 }
 
 /*
@@ -6461,7 +6582,17 @@ classobj_copy_attribute_like (DB_CTMPL * ctemplate, SM_ATTRIBUTE * attribute, co
 	}
     }
 
-  if (attribute->flags & SM_ATTFLAG_INVISIBLE_COLUMN)
+#if !defined (NDEBUG)
+  if (attribute->flags & SM_ATTFLAG_OOS_STORAGE_MASK)
+    {
+      assert (attribute->header.name_space != ID_CLASS_ATTRIBUTE);
+      assert (attribute->header.name_space != ID_SHARED_ATTRIBUTE);
+      assert ((attribute->flags & SM_ATTFLAG_OOS_STORAGE_MASK
+	       & ((attribute->flags & SM_ATTFLAG_OOS_STORAGE_MASK) - 1)) == 0);
+    }
+#endif
+
+  if (attribute->flags & (SM_ATTFLAG_INVISIBLE_COLUMN | SM_ATTFLAG_OOS_STORAGE_MASK))
     {
       SM_ATTRIBUTE *att;
       error =
@@ -6469,7 +6600,7 @@ classobj_copy_attribute_like (DB_CTMPL * ctemplate, SM_ATTRIBUTE * attribute, co
 			    attribute->header.name_space == ID_CLASS_ATTRIBUTE ? 1 : 0, &att);
       if (error == NO_ERROR)
 	{
-	  att->flags |= SM_ATTFLAG_INVISIBLE_COLUMN;
+	  att->flags |= (attribute->flags & (SM_ATTFLAG_INVISIBLE_COLUMN | SM_ATTFLAG_OOS_STORAGE_MASK));
 	}
     }
 
@@ -7203,6 +7334,97 @@ classobj_sort_methlist (SM_METHOD ** source)
 }
 
 /*
+ * classobj_repoint_constraint_attributes() - Point the attributes of the cached constraints
+ *    to the attributes that replace them. Each one is matched by its id within the same kind
+ *    of attribute list, or by its name when an inherited shared or class attribute got a new id.
+ *   return: none
+ *   class_(in/out): class structure whose attribute lists are about to be replaced
+ *   atts(in): new instance attributes
+ *   shared_atts(in): new shared attributes
+ *   class_atts(in): new class attributes
+ */
+static void
+classobj_repoint_constraint_attributes (SM_CLASS * class_, SM_ATTRIBUTE * atts, SM_ATTRIBUTE * shared_atts,
+					SM_ATTRIBUTE * class_atts)
+{
+  SM_CLASS_CONSTRAINT *con;
+  SM_ATTRIBUTE *old_list, *new_list, *att;
+  int i;
+
+  for (con = class_->constraints; con != NULL; con = con->next)
+    {
+      for (i = 0; con->attributes != NULL && con->attributes[i] != NULL; i++)
+	{
+	  new_list = NULL;
+	  for (old_list = class_->attributes; old_list != NULL; old_list = (SM_ATTRIBUTE *) old_list->header.next)
+	    {
+	      if (old_list == con->attributes[i])
+		{
+		  new_list = atts;
+		  break;
+		}
+	    }
+	  if (old_list == NULL)
+	    {
+	      for (old_list = class_->shared; old_list != NULL; old_list = (SM_ATTRIBUTE *) old_list->header.next)
+		{
+		  if (old_list == con->attributes[i])
+		    {
+		      new_list = shared_atts;
+		      break;
+		    }
+		}
+	    }
+	  if (old_list == NULL)
+	    {
+	      for (old_list = class_->class_attributes; old_list != NULL;
+		   old_list = (SM_ATTRIBUTE *) old_list->header.next)
+		{
+		  if (old_list == con->attributes[i])
+		    {
+		      new_list = class_atts;
+		      break;
+		    }
+		}
+	    }
+	  if (old_list == NULL)
+	    {
+	      /* not an attribute of this class */
+	      continue;
+	    }
+
+	  for (att = new_list; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	    {
+	      if (att->id == con->attributes[i]->id)
+		{
+		  break;
+		}
+	    }
+
+	  if (att == NULL && new_list != atts)
+	    {
+	      /* An inherited shared or class attribute may get a new id on every reinstall.
+	       * Match it the way assign_attribute_id () looks for the old one. */
+	      for (att = new_list; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+		{
+		  if (SM_COMPARE_NAMES (att->header.name, con->attributes[i]->header.name) == 0
+		      && att->class_mop == con->attributes[i]->class_mop && att->type == con->attributes[i]->type)
+		    {
+		      break;
+		    }
+		}
+	    }
+
+	  assert (att != NULL);
+	  if (att != NULL)
+	    {
+	      con->attributes[i] = att;
+	    }
+	}
+    }
+}
+
+/*
  * classobj_install_template() - This is called after a template has been flattened
  *    and validated to install the new definitions in the class.  If the newrep
  *    argument is non zero, a representation will be saved from the current
@@ -7380,6 +7602,13 @@ classobj_install_template (SM_CLASS * class_, SM_TEMPLATE * flat, int saverep)
   class_->fixed_count = fixed_count;
   class_->variable_count = variable_count;
   class_->fixed_size = fixed_size;
+
+  /* The constraints are kept while allocate_disk_structures () holds them.
+   * Point them to the new attributes before the old ones are freed. */
+  if (class_->dont_decache_constraints_or_flush)
+    {
+      classobj_repoint_constraint_attributes (class_, atts, shared_atts, class_atts);
+    }
 
   /* install attribute/method lists */
   classobj_free_threaded_array ((DB_LIST *) class_->attributes, (LFREEER) classobj_clear_attribute);

@@ -122,11 +122,13 @@ fetch_arith_compare (THREAD_ENTRY * thread_p, const ARITH_TYPE * arithptr, int k
  */
 static int
 fetch_least_or_greatest (THREAD_ENTRY * thread_p, ARITH_TYPE * arithptr, val_descr * vd, DB_VALUE * peek_left,
-			 DB_VALUE * peek_right, bool least)
+			 DB_VALUE * peek_right, bool least, int *picked)
 {
   bool can_compare = true;
   const DB_VALUE_COMPARE_RESULT cmp_result =
     fetch_arith_compare (thread_p, arithptr, 0, vd, peek_left, peek_right, &can_compare);
+  /* the operand db_least_or_greatest_by copies: the left on a tie, the right for a NULL result */
+  *picked = cmp_result == DB_EQ ? 0 : cmp_result == DB_GT ? (least ? 1 : 0) : cmp_result == DB_LT ? (least ? 0 : 1) : 1;
   return db_least_or_greatest_by (peek_left, peek_right, cmp_result, can_compare, arithptr->value, least);
 }
 
@@ -365,6 +367,68 @@ error_exit:
   return error_status;
 }
 
+/*
+ * fetch_int_as_bigint () - an integer value widened to BIGINT
+ *   return: true for SHORT, INTEGER and BIGINT, false for any other type
+ *   value(in):
+ *   result(out):
+ */
+static bool
+fetch_int_as_bigint (const DB_VALUE * value, DB_BIGINT * result)
+{
+  switch (DB_VALUE_TYPE (value))
+    {
+    case DB_TYPE_SHORT:
+      *result = db_get_short (value);
+      return true;
+    case DB_TYPE_INTEGER:
+      *result = db_get_int (value);
+      return true;
+    case DB_TYPE_BIGINT:
+      *result = db_get_bigint (value);
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * fetch_limit_sum_ovf () - the BIGINT maximum, or minimum for a negative sum, for the offset + count of a LIMIT
+ *                          rewrite whose integers overflow
+ *   return: true when the sum overflows and holds the bound, false to leave the sum to its operator
+ *   a(in/out): the T_ADD flagged REGU_VARIABLE_LIMIT_SUM
+ *
+ * Note: Checked before the operator adds, so that the overflow raises no error. Only integers are checked: the sum of
+ *       integers is BIGINT, NUMERIC does not overflow and DOUBLE only beyond any number of rows.
+ */
+static bool
+fetch_limit_sum_ovf (FETCH_ARITH_ARGS * a)
+{
+  DB_BIGINT left, right, sum;
+
+  if (a->peek_left == NULL || a->peek_right == NULL || DB_IS_NULL (a->peek_left) || DB_IS_NULL (a->peek_right)
+      || !fetch_int_as_bigint (a->peek_left, &left) || !fetch_int_as_bigint (a->peek_right, &right))
+    {
+      return false;
+    }
+
+  if (!__builtin_add_overflow (left, right, &sum))
+    {
+      return false;
+    }
+
+  if (a->domain != NULL && TP_DOMAIN_TYPE (a->domain) != DB_TYPE_BIGINT
+      && TP_DOMAIN_TYPE (a->domain) != DB_TYPE_VARIABLE)
+    {
+      return false;
+    }
+
+  /* operands of one sign only overflow, so the left one's sign is the sum's */
+  pr_clear_value (a->arithptr->value);
+  db_make_bigint (a->arithptr->value, (left < 0) ? DB_BIGINT_MIN : DB_BIGINT_MAX);
+  return true;
+}
+
 /* ---- the operators: the arms of the former compute switch, one function per arm group ---- */
 
 /* T_ADD */
@@ -378,6 +442,11 @@ fetch_op_add (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   TP_DOMAIN *domain = a->domain;
 
   bool check_empty_string;
+
+  if (REGU_VARIABLE_IS_FLAGED (a->regu_var, REGU_VARIABLE_LIMIT_SUM) && fetch_limit_sum_ovf (a))
+    {
+      return NO_ERROR;
+    }
 
   check_empty_string = (prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING) ? true : false);
 
@@ -3140,6 +3209,25 @@ fetch_op_current_value (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 }
 
 
+/* T_CURRENT_VALUE_BY_OID */
+static int
+fetch_op_current_value_by_oid (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_left = a->peek_left;
+
+  if (DB_IS_NULL (peek_left))
+    {
+      PRIM_SET_NULL (arithptr->value);
+    }
+  else if (xserial_get_current_value_by_oid (thread_p, arithptr->value, db_get_oid (peek_left)) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+
 /* T_NEXT_VALUE */
 static int
 fetch_op_next_value (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
@@ -4134,16 +4222,16 @@ fetch_op_least (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   TP_DOMAIN_STATUS dom_status;
 
   int error;
+  int picked;
 
-  error = fetch_least_or_greatest (thread_p, arithptr, vd, peek_left, peek_right, true);
+  error = fetch_least_or_greatest (thread_p, arithptr, vd, peek_left, peek_right, true, &picked);
   if (error != NO_ERROR)
     {
       return ER_FAILED;
     }
 
-  /* the operand picked: the left's converter for a value of the left's type */
-  dom_status = fetch_cast_operand (arithptr, DB_VALUE_DOMAIN_TYPE (arithptr->value) == arithptr->conv_type[0] ? 0 : 1,
-				   arithptr->value, arithptr->value, domain, false);
+  /* the picked operand's converter */
+  dom_status = fetch_cast_operand (arithptr, picked, arithptr->value, arithptr->value, domain, false);
   if (dom_status != DOMAIN_COMPATIBLE)
     {
       (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, arithptr->value, domain);
@@ -4166,16 +4254,16 @@ fetch_op_greatest (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   TP_DOMAIN_STATUS dom_status;
 
   int error;
+  int picked;
 
-  error = fetch_least_or_greatest (thread_p, arithptr, vd, peek_left, peek_right, false);
+  error = fetch_least_or_greatest (thread_p, arithptr, vd, peek_left, peek_right, false, &picked);
   if (error != NO_ERROR)
     {
       return ER_FAILED;
     }
 
-  /* the operand picked: the left's converter for a value of the left's type */
-  dom_status = fetch_cast_operand (arithptr, DB_VALUE_DOMAIN_TYPE (arithptr->value) == arithptr->conv_type[0] ? 0 : 1,
-				   arithptr->value, arithptr->value, domain, false);
+  /* the picked operand's converter */
+  dom_status = fetch_cast_operand (arithptr, picked, arithptr->value, arithptr->value, domain, false);
   if (dom_status != DOMAIN_COMPATIBLE)
     {
       (void) tp_domain_status_er_set (dom_status, ARG_FILE_LINE, arithptr->value, domain);
@@ -4307,6 +4395,16 @@ fetch_op_define_variable (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 }
 
 
+/* a seeded random call's third operand: 1 when its seed may change from row to row, so that every evaluation
+ * reseeds; 0 when the call keeps one generator (the XASL generator decides, pt_make_regu_rand ()) */
+static bool
+fetch_rand_reseeds (const FETCH_ARITH_ARGS * a)
+{
+  assert (a->arithptr->thirdptr != NULL);
+
+  return a->peek_third != NULL && !DB_IS_NULL (a->peek_third) && db_get_int (a->peek_third) != 0;
+}
+
 /* T_RAND, T_RANDOM */
 static int
 fetch_op_rand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
@@ -4337,14 +4435,9 @@ fetch_op_rand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
     }
   else
     {
-      /* There are two types of seed: 1) given by user (rightptr's type is TYPE_DBVAL) e.g, select rand(1) from
-       * table; 2) fetched from tuple (rightptr's type is TYPE_CONSTANT) e.g, select rand(i) from table; Regarding
-       * the former case, rand(1) will generate a sequence of pseudo-random values up to the number of rows.
-       * However, on the latter case, rand(i) generates values depending on the column i's value. If, for example,
-       * there are three tuples which include column i of 1 in a table, results of the above statements are as
-       * follows.  rand(1) rand(i) ============= ============= 89400484 89400484 976015093 89400484 1792756325
-       * 89400484 */
-      if (arithptr->rightptr->type == TYPE_CONSTANT || arithptr->rightptr->type == TYPE_ATTR_ID)
+      /* a seed fixed for the statement, e.g. rand (1), keeps one generator for this node and the rows take its
+       * sequence; a seed that may change from row to row, e.g. rand (i), reseeds on every evaluation */
+      if (fetch_rand_reseeds (a))
 	{
 	  struct drand48_data buf;
 	  long int r;
@@ -4403,7 +4496,7 @@ fetch_op_drand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
     }
   else
     {
-      if (arithptr->rightptr->type == TYPE_CONSTANT || arithptr->rightptr->type == TYPE_ATTR_ID)
+      if (fetch_rand_reseeds (a))
 	{
 	  struct drand48_data buf;
 	  double r;
@@ -4888,6 +4981,36 @@ fetch_op_estimated_table_rows (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 }
 
 
+/* T_SENSITIVITY_LABEL_GRADE_LEVEL */
+static int
+fetch_op_sensitivity_label_grade_level (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_right = a->peek_right;
+
+  if (qdata_get_sensitivity_label_grade_level (thread_p, peek_right, arithptr->value) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+
+/* T_CLASS_LAST_ANALYZED_BY_OID, T_CLASS_STATS_STRATEGY_BY_OID */
+static int
+fetch_op_class_stats_by_oid (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
+{
+  ARITH_TYPE *arithptr = a->arithptr;
+  DB_VALUE *peek_right = a->peek_right;
+
+  if (qdata_get_class_stats_by_oid (thread_p, peek_right, arithptr->value, arithptr->opcode) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+
 /* T_COLLECTION_TO_STRING */
 static int
 fetch_op_collection_to_string (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
@@ -5176,6 +5299,8 @@ fetch_arith_op (OPERATOR_TYPE opcode)
       return fetch_op_to_number;
     case T_CURRENT_VALUE:
       return fetch_op_current_value;
+    case T_CURRENT_VALUE_BY_OID:
+      return fetch_op_current_value_by_oid;
     case T_NEXT_VALUE:
       return fetch_op_next_value;
     case T_CAST:
@@ -5298,6 +5423,11 @@ fetch_arith_op (OPERATOR_TYPE opcode)
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
       return fetch_op_estimated_table_rows;
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+    case T_CLASS_STATS_STRATEGY_BY_OID:
+      return fetch_op_class_stats_by_oid;
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
+      return fetch_op_sensitivity_label_grade_level;
     case T_COLLECTION_TO_STRING:
       return fetch_op_collection_to_string;
     default:

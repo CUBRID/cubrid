@@ -296,11 +296,9 @@ static CT_ATTR ct_class_atts[] = {
   {"owner", NULL_ATTRID, DB_TYPE_OBJECT},
   {"collation_id", NULL_ATTRID, DB_TYPE_INTEGER},
   {"tde_algorithm", NULL_ATTRID, DB_TYPE_INTEGER},
-  {"statistics_strategy", NULL_ATTRID, DB_TYPE_INTEGER},
   {"flags", NULL_ATTRID, DB_TYPE_INTEGER},
   {"created_time", NULL_ATTRID, DB_TYPE_DATETIME},
   {"updated_time", NULL_ATTRID, DB_TYPE_DATETIME},
-  {"checked_time", NULL_ATTRID, DB_TYPE_DATETIME},
   {"unique_name", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"class_name", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"sub_classes", NULL_ATTRID, DB_TYPE_SEQUENCE},
@@ -329,7 +327,8 @@ static CT_ATTR ct_attribute_atts[] = {
   {"default_value", NULL_ATTRID, DB_TYPE_VARCHAR},
   {"domains", NULL_ATTRID, DB_TYPE_SEQUENCE},
   {"flags", NULL_ATTRID, DB_TYPE_INTEGER},
-  {"comment", NULL_ATTRID, DB_TYPE_VARCHAR}
+  {"comment", NULL_ATTRID, DB_TYPE_VARCHAR},
+  {"attr_id", NULL_ATTRID, DB_TYPE_INTEGER}
 };
 
 static CT_ATTR ct_attrid_atts[] = {
@@ -716,7 +715,7 @@ set_auto_increment_serial_name (char *serial_name, const char *class_name, const
 	  return pos;
 	}
 
-      // make <user_name>.<serail_name>  
+      // make <user_name>.<serail_name>
       pos = (dot - class_name) + 1;
       memcpy (serial_name, class_name, pos);	// <user_name>.
       buf_ptr = serial_name + pos;

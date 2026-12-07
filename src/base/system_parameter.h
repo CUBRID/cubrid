@@ -521,6 +521,7 @@ enum param_id
   PRM_ID_PARALLEL_INDEX_BUILD_PAGE_THRESHOLD,
   PRM_ID_PARALLEL_MERGE_JOIN,
   PRM_ID_INDEX_SORT_METHOD,
+  PRM_ID_INDEX_BUILD_MERGE_FANIN,
 
   PRM_ID_TCP_KEEPALIVE_IDLE,
   PRM_ID_TCP_KEEPALIVE_INTERVAL,
@@ -580,8 +581,23 @@ enum param_id
   PRM_ID_HASH_JOIN_RUNTIME_FILTER,
   PRM_ID_ROW_SNAPSHOT_MAX_ROWS,
 
+  PRM_ID_NUMERIC_EMPTY_STRING_AS_NULL,
+  PRM_ID_ALLOW_LOGIN_METHOD_ON_BROKER,
+
+  PRM_ID_MVCC_REEVALUATE_AT_FORCE,
+
+  PRM_ID_INDEX_BUILD_PARALLEL_LEAF,
+
+  PRM_ID_ENABLE_ACCOUNT_POLICY,
+  PRM_ID_OOS_TRIGGER_THRESHOLD,
+
+  PRM_ID_HA_ENABLE_REPLICATION_OPTION,
+
+  /* eager receive: the transaction thread waits on its socket for the next request */
+  PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_ROW_SNAPSHOT_MAX_ROWS
+  PRM_LAST_ID = PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS
 };
 typedef enum param_id PARAM_ID;
 
@@ -804,6 +820,10 @@ extern "C"
   extern int sysprm_load_and_init (const char *db_name, const char *conf_file, const int load_flags);
   extern int sysprm_load_and_init_client (const char *db_name, const char *conf_file);
   extern int sysprm_reload_and_init (const char *db_name, const char *conf_file);
+#if defined (SERVER_MODE)
+  extern int sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_size, char *replica_list,
+					size_t replica_size);
+#endif				/* SERVER_MODE */
   extern void sysprm_final (void);
   extern void sysprm_dump_parameters (FILE * fp, char pmarker, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
 				      unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style);
@@ -862,6 +882,8 @@ extern "C"
   extern int sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int length);
   extern int sysprm_set_error (SYSPRM_ERR rc, const char *data);
   extern int sysprm_get_session_parameters_count (void);
+  /* in the client library only (CS_MODE); for a broker */
+  extern int sysprm_get_cached_session_param_int (PARAM_ID prm_id, int default_value);
 
 #if defined (WINDOWS)
   /* FIXME!!! Segmentation fault when using inline function on Window. Temporarily, disable inline functions on Window. */

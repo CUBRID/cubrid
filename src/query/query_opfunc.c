@@ -60,6 +60,7 @@
 #include "xasl_analytic.hpp"
 #include "xserver_interface.h"
 #include "intl_support.h"
+#include "schema_system_catalog_constants.h"
 
 #include "dbtype.h"
 
@@ -556,6 +557,13 @@ qdata_valptr_prog_settle (THREAD_ENTRY * thread_p, valptr_list_node * valptr_lis
       qdata_valptr_prog_compile (thread_p, valptr_list_p, val_desc_p);
     }
   return (valptr_list_p->eval_prog_state == 1) ? valptr_list_p->eval_prog : NULL;
+}
+
+void *
+qdata_valptr_prog_ensure_row (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list_p, val_descr * val_desc_p,
+			      int *error_p)
+{
+  return (void *) qdata_valptr_prog_ensure (thread_p, valptr_list_p, val_desc_p, false, error_p);
 }
 
 /*
@@ -2171,24 +2179,15 @@ qdata_coerce_result_to_domain (DB_VALUE * result_p, TP_DOMAIN * domain_p, DB_TYP
       db_make_null (result_p);
       return NO_ERROR;
     }
-  TP_DOMAIN_STATUS dom_status;
-  if (DB_VALUE_DOMAIN_TYPE (result_p) == planned && !domain_is_variable (domain_p))
+  /* CBRD-27583: the value has the planned type and the domain fixes its type and collation (checked also for
+   * compat_mode=mysql's integer operators, CHAR / VARCHAR and BIT / VARBIT results) */
+  assert (DB_VALUE_DOMAIN_TYPE (result_p) == planned && !domain_is_variable (domain_p));
+  /* the plan's converter, which the cast takes in place of its lookup */
+  if (conv == NULL)
     {
-      /* the plan's converter, which the cast takes in place of its lookup */
-      if (conv == NULL)
-	{
-	  return NO_ERROR;
-	}
-      dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
+      return NO_ERROR;
     }
-  else
-    {
-      /* CBRD-27583: not reached - a value of another type than planned, or a domain that leaves the value's type or
-       * collation to it (checked also for compat_mode=mysql's integer operators, CHAR / VARCHAR and BIT / VARBIT
-       * results); a release build coerces it by its own type */
-      assert (false);
-      dom_status = tp_value_coerce (result_p, result_p, domain_p);
-    }
+  const TP_DOMAIN_STATUS dom_status = tp_value_coerce_with_converter (result_p, result_p, domain_p, planned, conv);
   if (dom_status != DOMAIN_COMPATIBLE)
     {
       const int error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, result_p, domain_p);
@@ -2693,11 +2692,42 @@ qdata_sum_acc_flatten_for_spill (SUM_ACC * acc, DB_VALUE * result)
 }
 
 /*
+ * qdata_append_chars_to_dbval () - CBRD-27926: appends dbval2 to GROUP_CONCAT's accumulator dbval1 in its own buffer
+ *   return: NO_ERROR, or ER_FAILED as qdata_add_chars_to_dbval
+ *   spare_bytes(in): bytes of the multibyte character dbval2 was truncated in, which dbval1 keeps as zeros so that
+ *		      GROUP_CONCAT adds no shorter character after it; the accumulator keeps its codeset and collation
+ *   capacity_p(in/out), max_allowed_size(in): as qdata_concatenate_dbval
+ */
+static int
+qdata_append_chars_to_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, int spare_bytes, int *capacity_p,
+			     int max_allowed_size)
+{
+  const int codeset = db_get_string_codeset (dbval1_p);
+  const int collation = db_get_string_collation (dbval1_p);
+
+  if (db_string_append (dbval1_p, dbval2_p, capacity_p, max_allowed_size) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (spare_bytes > 0)
+    {
+      if (db_string_append_zero_bytes (dbval1_p, spare_bytes, capacity_p, max_allowed_size) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      db_string_put_cs_and_collation (dbval1_p, codeset, collation);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * qdata_concatenate_dbval () -
  *   return: NO_ERROR, or ER_code
- *   dbval1(in)		  : First db_value node
+ *   dbval1(in/out)	  : GROUP_CONCAT's accumulator, which dbval2 is appended to in its own buffer
  *   dbval2(in)		  : Second db_value node
- *   result_p(out)	  : Resultant db_value node
+ *   capacity_p(in/out)	  : bytes dbval1's buffer holds; 0 = unknown (CBRD-27926, db_string_append)
  *   domain_p(in)	  : DB domain of result
  *   max_allowed_size(in) : max allowed size for result
  *   warning_context(in)  : used only to display truncation warning context
@@ -2705,6 +2735,7 @@ qdata_sum_acc_flatten_for_spill (SUM_ACC * acc, DB_VALUE * result)
  *			    a GROUP_CONCAT's argument); NULL none
  *
  * Note: Concatenates a db_values to string db value.
+ *	 The buffer grows to the next power of two only when the value does not fit (CBRD-27926).
  *	 Value to be added is truncated in case the allowed size would be
  *	 exceeded . Truncation is done without modifying the value (a new
  *	 temporary value is used).
@@ -2713,7 +2744,7 @@ qdata_sum_acc_flatten_for_spill (SUM_ACC * acc, DB_VALUE * result)
  *	 logged).
  */
 int
-qdata_concatenate_dbval (THREAD_ENTRY * thread_p, DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_p,
+qdata_concatenate_dbval (THREAD_ENTRY * thread_p, DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, int *capacity_p,
 			 tp_domain * domain_p, const int max_allowed_size, const char *warning_context,
 			 DB_TYPE planned, TP_VALUE_CONVERTER conv)
 {
@@ -2723,7 +2754,6 @@ qdata_concatenate_dbval (THREAD_ENTRY * thread_p, DB_VALUE * dbval1_p, DB_VALUE 
   int res_size = 0, val_size = 0;
   bool warning_size_exceeded = false;
   int spare_bytes = 0;
-  bool save_need_clear;
 
   if ((domain_p != NULL && TP_DOMAIN_TYPE (domain_p) == DB_TYPE_NULL) || DB_IS_NULL (dbval1_p) || DB_IS_NULL (dbval2_p))
     {
@@ -2769,24 +2799,11 @@ qdata_concatenate_dbval (THREAD_ENTRY * thread_p, DB_VALUE * dbval1_p, DB_VALUE 
 	      break;
 	    }
 
-	  error = qdata_add_chars_to_dbval (dbval1_p, &db_temp, result_p);
-
-	  if (spare_bytes > 0)
-	    {
-	      /* The adjusted 'db_temp' string was truncated to the last full multibyte character. Increase the
-	       * 'result' with 'spare_bytes' remained from the last truncated multibyte character. This prevents
-	       * GROUP_CONCAT to add other single-byte chars (or char with fewer bytes than 'spare_bytes' to current
-	       * aggregate. */
-	      save_need_clear = result_p->need_clear;
-	      qstr_make_typed_string (DB_VALUE_DOMAIN_TYPE (result_p), result_p, DB_VALUE_PRECISION (result_p),
-				      db_get_string (result_p), db_get_string_size (result_p) + spare_bytes,
-				      db_get_string_codeset (dbval1_p), db_get_string_collation (dbval1_p));
-	      result_p->need_clear = save_need_clear;
-	    }
+	  error = qdata_append_chars_to_dbval (dbval1_p, &db_temp, spare_bytes, capacity_p, max_allowed_size);
 	}
       else
 	{
-	  error = qdata_add_chars_to_dbval (dbval1_p, dbval2_p, result_p);
+	  error = qdata_append_chars_to_dbval (dbval1_p, dbval2_p, 0, capacity_p, max_allowed_size);
 	}
       break;
     case DB_TYPE_SHORT:
@@ -2830,20 +2847,11 @@ qdata_concatenate_dbval (THREAD_ENTRY * thread_p, DB_VALUE * dbval1_p, DB_VALUE 
 		    break;
 		  }
 
-		error = qdata_add_chars_to_dbval (dbval1_p, &db_temp, result_p);
-
-		if (spare_bytes > 0)
-		  {
-		    save_need_clear = result_p->need_clear;
-		    qstr_make_typed_string (DB_VALUE_DOMAIN_TYPE (result_p), result_p, DB_VALUE_PRECISION (result_p),
-					    db_get_string (result_p), db_get_string_size (result_p) + spare_bytes,
-					    db_get_string_codeset (dbval1_p), db_get_string_collation (dbval1_p));
-		    result_p->need_clear = save_need_clear;
-		  }
+		error = qdata_append_chars_to_dbval (dbval1_p, &db_temp, spare_bytes, capacity_p, max_allowed_size);
 	      }
 	    else
 	      {
-		error = qdata_add_chars_to_dbval (dbval1_p, &arg_val, result_p);
+		error = qdata_append_chars_to_dbval (dbval1_p, &arg_val, 0, capacity_p, max_allowed_size);
 	      }
 	  }
 	else
@@ -5068,9 +5076,9 @@ qdata_unary_minus_dbval (DB_VALUE * result_p, DB_VALUE * dbval_p)
 
     case DB_TYPE_NUMERIC:
       {
+	int precision = 0, scale = 0, digits = 0;
 	bool is_float_numeric = false;
-	int precision = 0, scale = 0;
-	db_get_numeric_precision_and_scale (dbval_p, &precision, &scale, &is_float_numeric);
+	db_get_numeric_precision_and_scale (dbval_p, &precision, &scale, &digits, &is_float_numeric);
 
 	bool is_value_negative = !dbval_p->domain.numeric_info.is_value_negative;
 	if (is_value_negative && numeric_db_value_is_zero (dbval_p))
@@ -5080,7 +5088,7 @@ qdata_unary_minus_dbval (DB_VALUE * result_p, DB_VALUE * dbval_p)
 	  }
 
 	db_make_numeric (result_p, db_get_numeric (dbval_p), precision, scale, DB_NUMERIC_BUF_SIZE, is_value_negative,
-			 is_float_numeric);
+			 digits, is_float_numeric);
       }
       break;
 
@@ -5147,10 +5155,6 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
 {
   DB_TYPE type1, type2;
   int error = NO_ERROR;
-  DB_VALUE cast_value1;
-  DB_VALUE cast_value2;
-  TP_DOMAIN *cast_dom1 = NULL;
-  TP_DOMAIN *cast_dom2 = NULL;
   TP_DOMAIN_STATUS dom_status;
 
   if (domain_p != NULL && TP_DOMAIN_TYPE (domain_p) == DB_TYPE_NULL)
@@ -5161,51 +5165,10 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
   type1 = dbval1_p ? DB_VALUE_DOMAIN_TYPE (dbval1_p) : DB_TYPE_NULL;
   type2 = dbval2_p ? DB_VALUE_DOMAIN_TYPE (dbval2_p) : DB_TYPE_NULL;
 
-  /* string STRCAT date: cast date to string, concat as strings */
-  /* string STRCAT number: cast number to string, concat as strings */
-  if (TP_IS_CHAR_TYPE (type1) && (TP_IS_DATE_OR_TIME_TYPE (type2) || TP_IS_NUMERIC_TYPE (type2)))
-    {
-      cast_dom2 = tp_domain_resolve_value (dbval1_p, NULL);
-    }
-  else if ((TP_IS_DATE_OR_TIME_TYPE (type1) || TP_IS_NUMERIC_TYPE (type1)) && TP_IS_CHAR_TYPE (type2))
-    {
-      cast_dom1 = tp_domain_resolve_value (dbval2_p, NULL);
-    }
-  /* CBRD-27583: XASL generation casts a concatenation's date or number operand to a string, so no row reaches
-   * the cast of a value by its type here */
-  assert (cast_dom1 == NULL && cast_dom2 == NULL);
-
-  db_make_null (&cast_value1);
-  db_make_null (&cast_value2);
-
-  if (cast_dom1 != NULL)
-    {
-      dom_status = tp_value_auto_cast (dbval1_p, &cast_value1, cast_dom1);
-      if (dom_status != DOMAIN_COMPATIBLE)
-	{
-	  error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, dbval1_p, cast_dom1);
-	  pr_clear_value (&cast_value1);
-	  pr_clear_value (&cast_value2);
-	  return error;
-	}
-      dbval1_p = &cast_value1;
-    }
-
-  if (cast_dom2 != NULL)
-    {
-      dom_status = tp_value_auto_cast (dbval2_p, &cast_value2, cast_dom2);
-      if (dom_status != DOMAIN_COMPATIBLE)
-	{
-	  error = tp_domain_status_er_set (dom_status, ARG_FILE_LINE, dbval2_p, cast_dom2);
-	  pr_clear_value (&cast_value1);
-	  pr_clear_value (&cast_value2);
-	  return error;
-	}
-      dbval2_p = &cast_value2;
-    }
-
-  type1 = dbval1_p ? DB_VALUE_DOMAIN_TYPE (dbval1_p) : DB_TYPE_NULL;
-  type2 = dbval2_p ? DB_VALUE_DOMAIN_TYPE (dbval2_p) : DB_TYPE_NULL;
+  /* CBRD-27583: XASL generation casts a concatenation's date or number operand to a string, so no row concatenates
+   * a string with a date or a number */
+  assert (!(TP_IS_CHAR_TYPE (type1) && (TP_IS_DATE_OR_TIME_TYPE (type2) || TP_IS_NUMERIC_TYPE (type2))));
+  assert (!((TP_IS_DATE_OR_TIME_TYPE (type1) || TP_IS_NUMERIC_TYPE (type1)) && TP_IS_CHAR_TYPE (type2)));
 
   if (DB_IS_NULL (dbval1_p) || DB_IS_NULL (dbval2_p))
     {
@@ -5225,13 +5188,15 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
 	  /* CBRD-27583: the other operand is the value: one of another type than planned takes the node's domain by the
 	   * converter its operand's type found at unpack, as the row coerced it before */
 	  const int i = DB_IS_NULL (dbval1_p) ? 1 : 0;
-	  const DB_TYPE type = i == 0 ? type1 : type2;
-	  if (arith != NULL && domain_p == arith->domain && type != planned && type == arith->conv_type[i])
+	  if (arith != NULL && domain_p == arith->domain && arith->conv[i] != NULL && arith->conv_type[i] != planned)
 	    {
-	      dom_status = tp_value_auto_cast_with_converter (i == 0 ? dbval1_p : dbval2_p, result_p, domain_p, type,
-							      arith->conv[i]);
-	      return dom_status == DOMAIN_COMPATIBLE ? NO_ERROR
-		: tp_domain_status_er_set (dom_status, ARG_FILE_LINE, i == 0 ? dbval1_p : dbval2_p, domain_p);
+	      assert ((i == 0 ? type1 : type2) == arith->conv_type[i]);
+	      dom_status =
+		tp_value_auto_cast_with_converter (i == 0 ? dbval1_p : dbval2_p, result_p, domain_p,
+						   arith->conv_type[i], arith->conv[i]);
+	      return dom_status == DOMAIN_COMPATIBLE ? NO_ERROR : tp_domain_status_er_set (dom_status, ARG_FILE_LINE,
+											   i == 0 ? dbval1_p : dbval2_p,
+											   domain_p);
 	    }
 	}
       else
@@ -5250,17 +5215,21 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
     case DB_TYPE_NUMERIC:
     case DB_TYPE_MONETARY:
       {
-	/* a number first operand adds, as the typed additions did: a number or a date or time second operand, no
-	 * value for any other */
-	DB_TYPE left_target, right_target;
-	DOMAIN_ARITH arith;
-
-	(void) domain_arith_rule (T_ADD, type1, type2, &left_target, &right_target, &arith);
-	if (arith.kind == DOMAIN_ARITH_NUMBER)
+	/* a number first operand adds, as the typed additions do: only an addition whose value its consumer reads as
+	 * a string (oracle_style_empty_string) comes here, by what its node decided (a concatenation's operands are
+	 * strings); a number or a date or time second operand, no value for any other */
+	if (arith == NULL || !arith_decides_arith (arith))
 	  {
-	    error = qdata_number_operator (T_ADD, arith.type, dbval1_p, dbval2_p, result_p);
+	    assert (false);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
+	    return ER_QPROC_INVALID_DATATYPE;
 	  }
-	else if (arith.kind == DOMAIN_ARITH_DATE)
+	const DOMAIN_ARITH *decided = arith_decided_arith (arith);
+	if (decided->kind == DOMAIN_ARITH_NUMBER)
+	  {
+	    error = qdata_number_operator (T_ADD, decided->type, dbval1_p, dbval2_p, result_p);
+	  }
+	else if (decided->kind == DOMAIN_ARITH_DATE)
 	  {
 	    error = qdata_add_datetime_value (dbval1_p, dbval2_p, result_p, domain_p);
 	  }
@@ -5332,15 +5301,6 @@ qdata_strcat_dbval (DB_VALUE * dbval1_p, DB_VALUE * dbval2_p, DB_VALUE * result_
   if (error != NO_ERROR)
     {
       return error;
-    }
-
-  if (cast_dom1)
-    {
-      pr_clear_value (&cast_value1);
-    }
-  if (cast_dom2)
-    {
-      pr_clear_value (&cast_value2);
     }
 
   return qdata_coerce_result_to_domain (result_p, domain_p, planned, result_conv);
@@ -5829,6 +5789,8 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
       return qdata_evaluate_generic_function (thread_p, funcp, val_desc_p, obj_oid_p, tplrec);
 
     case F_CLASS_OF:
+      /* reads the object's heap page, as the operators of regu_opcode_may_wait () read what the row does not hold */
+      assert (!pgbuf_holds_heap_or_btree_page (thread_p));
       return qdata_get_class_of_function (thread_p, funcp, val_desc_p, obj_oid_p, tplrec);
 
     case F_INSERT_SUBSTRING:
@@ -6190,11 +6152,8 @@ qdata_evaluate_connect_by_root (THREAD_ENTRY * thread_p, void *xasl_p, regu_vari
 
   if (i < xptr->val_list->val_cnt)
     {
-      /* exception to deciding before the rows: an argument whose domain leaves its values' type to the data reads the
-       * list's column as the list holds it */
       assert (!domain_is_variable (regu_p->domain));
-      TP_DOMAIN *column_domain = domain_is_variable (regu_p->domain) ? s_id.list_id.type_list.domp[i] : regu_p->domain;
-      if (qexec_get_tuple_column_value (&tuple_rec, i, result_val_p, column_domain) != NO_ERROR)
+      if (qexec_get_tuple_column_value (&tuple_rec, i, result_val_p, regu_p->domain) != NO_ERROR)
 	{
 	  qfile_close_scan (thread_p, &s_id);
 	  return false;
@@ -6523,9 +6482,8 @@ qdata_evaluate_sys_connect_by_path (THREAD_ENTRY * thread_p, void *xasl_p, regu_
 	  /* get the required column, as CONNECT_BY_ROOT reads its argument */
 	  if (i < xptr->val_list->val_cnt)
 	    {
-	      TP_DOMAIN *column_domain =
-		domain_is_variable (regu_p->domain) ? s_id.list_id.type_list.domp[i] : regu_p->domain;
-	      if (qexec_get_tuple_column_value (&tuple_rec, i, arg_dbval_p, column_domain) != NO_ERROR)
+	      assert (!domain_is_variable (regu_p->domain));
+	      if (qexec_get_tuple_column_value (&tuple_rec, i, arg_dbval_p, regu_p->domain) != NO_ERROR)
 		{
 		  goto error;
 		}
@@ -7556,7 +7514,8 @@ qdata_benchmark (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_DESCR 
 	  ASSERT_ERROR ();
 	  return error;
 	}
-      pr_clear_value (target_value);
+      /* the peeked value is not ours to clear: a constant of the plan, the value of a column the row still needs,
+       * or the result of an operation, which clears it when evaluated again */
     }
 
   bench_clock::time_point end_timept = bench_clock::now ();
@@ -7809,8 +7768,11 @@ qdata_get_estimated_heap_stat (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name
   RECDES recdes;
   HEAP_SCANCACHE scan_cache;
   bool scan_cache_opened = false;
+  OR_PARTITION *parts = NULL;
+  int parts_count = 0, i;
   int npages, avg_length;
   INT64 nobjs;
+  DB_BIGINT total_npages, total_nobjs, total_length;
   int error = NO_ERROR;
   int str_len;
 
@@ -7877,20 +7839,44 @@ qdata_get_estimated_heap_stat (THREAD_ENTRY * thread_p, DB_VALUE * db_table_name
       goto exit;
     }
 
+  total_npages = npages;
+  total_nobjs = nobjs;
+  total_length = nobjs * avg_length;
+
+  /* parts[0] is the table itself */
+  error = heap_get_class_partitions (thread_p, &class_oid, &parts, &parts_count);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  for (i = 1; i < parts_count; i++)
+    {
+      if (heap_estimate (thread_p, &parts[i].class_hfid, &npages, &nobjs, &avg_length) < 0)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto exit;
+	}
+
+      total_npages += npages;
+      total_nobjs += nobjs;
+      total_length += nobjs * avg_length;
+    }
+
   switch (op)
     {
     case T_ESTIMATED_TABLE_ROWS:
-      db_make_bigint (result_p, (DB_BIGINT) nobjs);
+      db_make_bigint (result_p, total_nobjs);
       break;
     case T_ESTIMATED_AVG_ROW_LENGTH:
-      db_make_bigint (result_p, (DB_BIGINT) avg_length);
+      db_make_bigint (result_p, total_nobjs > 0 ? total_length / total_nobjs : 0);
       break;
     case T_ESTIMATED_DATA_LENGTH:
-      db_make_bigint (result_p, (DB_BIGINT) npages * DB_PAGESIZE);
+      db_make_bigint (result_p, total_npages * DB_PAGESIZE);
       break;
     case T_ESTIMATED_DATA_FREE:
       {
-	DB_BIGINT data_free = (DB_BIGINT) npages * DB_PAGESIZE - (DB_BIGINT) nobjs * avg_length;
+	DB_BIGINT data_free = total_npages * DB_PAGESIZE - total_length;
 	db_make_bigint (result_p, data_free > 0 ? data_free : 0);
       }
       break;
@@ -7904,6 +7890,214 @@ exit:
     {
       (void) heap_scancache_end (thread_p, &scan_cache);
     }
+  if (parts != NULL)
+    {
+      heap_clear_partition_info (thread_p, parts, parts_count);
+    }
+  return error;
+}
+
+/*
+ * qdata_get_sensitivity_label_grade_level () - gets the level of a sensitivity label grade using its name
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)   : thread context
+ *   grade_name(in) : string DB_VALUE holding the name of the grade
+ *   result_p(out)  : the level (integer), or NULL DB_VALUE when no grade has the name
+ *
+ * Note: A grade name is stored lowered as an identifier is, so the name is lowered the same way before it is
+ *	 compared. The grades are those the snapshot of the transaction sees.
+ */
+int
+qdata_get_sensitivity_label_grade_level (THREAD_ENTRY * thread_p, DB_VALUE * grade_name, DB_VALUE * result_p)
+{
+  const char *string;
+  char name[DB_MAX_IDENTIFIER_LENGTH];
+  char lower_name[DB_MAX_IDENTIFIER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER];
+  OID class_oid, inst_oid;
+  HFID hfid;
+  ATTR_ID attr_ids[2];
+  RECDES recdes = RECDES_INITIALIZER;
+  HEAP_SCANCACHE scan_cache;
+  HEAP_CACHE_ATTRINFO attr_info;
+  bool scan_cache_started = false;
+  bool attr_info_started = false;
+  MVCC_SNAPSHOT *mvcc_snapshot;
+  DB_VALUE lower_value, *value;
+  SCAN_CODE scan;
+  int size;
+  int error = NO_ERROR;
+
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (grade_name))
+    {
+      return NO_ERROR;
+    }
+
+  /* intl_identifier_lower takes a NUL-terminated string that is valid in the charset of the database; no grade has
+   * a name that is not one */
+  string = db_get_string (grade_name);
+  size = db_get_string_size (grade_name);
+  if (size <= 0 || size >= DB_MAX_IDENTIFIER_LENGTH || memchr (string, '\0', size) != NULL
+      || (lang_charset () == INTL_CODESET_UTF8
+	  && intl_check_utf8 ((const unsigned char *) string, size, NULL) != INTL_UTF8_VALID))
+    {
+      return NO_ERROR;
+    }
+
+  memcpy (name, string, size);
+  name[size] = '\0';
+  intl_identifier_lower (name, lower_name);
+
+  if (xlocator_find_class_oid (thread_p, CT_SENSITIVITY_LABEL_GRADE_NAME, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_UNKNOWN_CLASSNAME, 1, CT_SENSITIVITY_LABEL_GRADE_NAME);
+      return ER_LC_UNKNOWN_CLASSNAME;
+    }
+
+  (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
+  scan_cache_started = true;
+
+  if (heap_get_class_record (thread_p, &class_oid, &recdes, &scan_cache, PEEK) != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto exit;
+    }
+
+  or_class_hfid (&recdes, &hfid);
+
+  error = or_get_attrid (&recdes, "name", &attr_ids[0]);
+  if (error == NO_ERROR)
+    {
+      error = or_get_attrid (&recdes, "grade_level", &attr_ids[1]);
+    }
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto exit;
+    }
+  assert (attr_ids[0] != NULL_ATTRID && attr_ids[1] != NULL_ATTRID);
+
+  scan_cache_started = false;
+  error = heap_scancache_end (thread_p, &scan_cache);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  error = heap_attrinfo_start (thread_p, &class_oid, DIM (attr_ids), attr_ids, &attr_info);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+  attr_info_started = true;
+
+  mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  assert (mvcc_snapshot != NULL);
+
+  error = heap_scancache_start (thread_p, &scan_cache, &hfid, &class_oid, true, mvcc_snapshot);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+  scan_cache_started = true;
+
+  OID_SET_NULL (&inst_oid);
+  while (true)
+    {
+      recdes.data = NULL;
+      scan = heap_next (thread_p, &hfid, &class_oid, &inst_oid, &recdes, &scan_cache, PEEK,
+			HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+      if (scan != S_SUCCESS)
+	{
+	  break;
+	}
+
+      error = heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      /* compared as the unique index on the names compares them */
+      value = heap_attrinfo_access (attr_ids[0], &attr_info);
+      db_make_varchar (&lower_value, DB_DEFAULT_PRECISION, lower_name, (int) strlen (lower_name),
+		       db_get_string_codeset (value), db_get_string_collation (value));
+      if (tp_value_compare (value, &lower_value, 0, 0) == DB_EQ)
+	{
+	  db_make_int (result_p, db_get_int (heap_attrinfo_access (attr_ids[1], &attr_info)));
+	  goto exit;
+	}
+    }
+
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+exit:
+  if (scan_cache_started)
+    {
+      (void) heap_scancache_end (thread_p, &scan_cache);
+    }
+  if (attr_info_started)
+    {
+      heap_attrinfo_end (thread_p, &attr_info);
+    }
+  return error;
+}
+
+/*
+ * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)    : thread context
+ *   class_value(in) : the class object
+ *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
+ *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
+ *                     class was never analyzed. A class analyzed before the strategy was recorded has the time only.
+ *   op(in)          : which of the two to return
+ */
+int
+qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, DB_VALUE * class_value, DB_VALUE * result_p, OPERATOR_TYPE op)
+{
+  OID class_oid;
+  CLS_INFO *cls_info_p = NULL;
+  DB_VALUE timestamp_val;
+  int error;
+
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (class_value) || DB_VALUE_DOMAIN_TYPE (class_value) != DB_TYPE_OID)
+    {
+      return NO_ERROR;
+    }
+  class_oid = *db_get_oid (class_value);
+  if (OID_ISNULL (&class_oid) || OID_ISTEMP (&class_oid))
+    {
+      return NO_ERROR;
+    }
+
+  error = catalog_get_class_info_nowait (thread_p, &class_oid, &cls_info_p);
+  if (cls_info_p == NULL)
+    {
+      return error;
+    }
+
+  if (cls_info_p->ci_time_stamp != 0)
+    {
+      if (op == T_CLASS_LAST_ANALYZED_BY_OID)
+	{
+	  db_make_timestamp (&timestamp_val, cls_info_p->ci_time_stamp);
+	  error = db_timestamp_to_datetime (&timestamp_val, result_p);
+	}
+      else if (cls_info_p->ci_stats_strategy != CLS_STATS_UNKNOWN)
+	{
+	  assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
+	  db_make_int (result_p, cls_info_p->ci_stats_strategy == CLS_STATS_FULLSCAN ? 1 : 0);
+	}
+    }
+
+  catalog_free_class_info_and_init (cls_info_p);
   return error;
 }
 
