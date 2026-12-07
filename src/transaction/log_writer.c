@@ -76,6 +76,14 @@ static int prev_ha_server_state = HA_SERVER_STATE_NA;
  * is still only formatted as an empty file and removes it (logwr_read_log_header). */
 static bool logwr_active_hdr_on_disk = false;
 
+/* A batch that the server sends again from an earlier page, or the first batch that sets up the background archive
+ * file, makes the headers on disk record more valid pages than the files will hold once the batch is written. These
+ * are set when such a batch is received (logwr_set_hdr_and_flush_info) and cleared when logwr_write_log_pages has
+ * written the headers to the disk: the background archive file header before any page is written, and the active log
+ * header after the pages, whatever the mode is. */
+static bool logwr_bgarv_hdr_sync_pending = false;
+static bool logwr_active_hdr_sync_pending = false;
+
 /* The background archive file (lgar_t) catches up with the active log when this many completed pages are behind. */
 #define LOGWR_BGARV_CATCH_UP_NPAGES 64
 static bool logwr_need_shutdown = false;
@@ -635,6 +643,8 @@ logwr_finalize (void)
       logwr_Gl.append_vdes = NULL_VOLDES;
     }
   logwr_active_hdr_on_disk = false;
+  logwr_bgarv_hdr_sync_pending = false;
+  logwr_active_hdr_sync_pending = false;
   logwr_Gl.last_recv_pageid = NULL_PAGEID;
   logwr_Gl.mode = LOGWR_MODE_ASYNC;
   logwr_Gl.action = LOGWR_ACTION_NONE;
@@ -690,6 +700,10 @@ logwr_set_hdr_and_flush_info (void)
   if (num_toflush > 0)
     {
       bool bgarv_moved_back = false;
+      /* The first page that the previous batches did not hold yet: the eof page is sent again while it fills, and in
+       * a delayed write append_lsa is the last received page (see the end of this function). */
+      const LOG_PAGEID prev_next_pageid = (logwr_Gl.hdr.ha_file_status == LOG_HA_FILESTAT_SYNCHRONIZED)
+	? logwr_Gl.hdr.eof_lsa.load ().pageid : logwr_Gl.hdr.append_lsa.load ().pageid + 1;
 
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
       memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
@@ -723,14 +737,16 @@ logwr_set_hdr_and_flush_info (void)
 	}
 
       /* A header on disk that records more pages than the file validly holds would let a restart keep the old
-       * contents, so it has to reach the disk before the active log takes the new contents. */
-      if (bgarv_moved_back && logwr_Gl.bg_archive_info.vdes != NULL_VOLDES)
+       * contents. Only mark it here; logwr_write_log_pages writes the headers, so that a failure does not leave the
+       * header in memory updated halfway. */
+      if (bgarv_moved_back)
 	{
-	  int error = logwr_flush_bgarv_header_page (true);
-	  if (error != NO_ERROR)
-	    {
-	      return error;
-	    }
+	  logwr_bgarv_hdr_sync_pending = true;
+	  logwr_active_hdr_sync_pending = true;
+	}
+      if (logwr_Gl.toflush[0]->hdr.logical_pageid < prev_next_pageid)
+	{
+	  logwr_active_hdr_sync_pending = true;
 	}
 
       /* Check if it need archiving */
@@ -1174,7 +1190,7 @@ logwr_flush_bgarv_header_page (bool do_sync)
  *       to be written and synchronized with every received batch; it is caught up here once
  *       LOGWR_BGARV_CATCH_UP_NPAGES completed pages are behind. current_page_id is advanced only after the copied
  *       pages are synchronized, and the header that records it is not synchronized by itself: a header on disk that
- *       lags behind only makes a restart or an archive switch copy the pages again.
+ *       lags behind only makes a restart copy the pages again (an archive switch uses current_page_id in memory).
  */
 static int
 logwr_bgarv_catch_up (void)
@@ -1465,8 +1481,17 @@ logwr_archive_active_log (void)
       if (fileio_write_pages (NULL, vdes, (char *) log_pgptr, ar_phy_pageid, num_pages, LOG_PAGESIZE,
 			      FILEIO_WRITE_DEFAULT_WRITE) == NULL)
 	{
+	  if (er_errid () == ER_IO_WRITE_OUT_OF_SPACE)
+	    {
+	      error_code = ER_LOG_WRITE_OUT_OF_SPACE;
+	      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE_OUT_OF_SPACE, 4, pageid, ar_phy_pageid,
+		      (vdes == bg_arv_info->vdes) ? logwr_Gl.bg_archive_name : archive_name,
+		      logwr_Gl.hdr.db_logpagesize);
+	      goto error;
+	    }
 	  error_code = ER_LOG_WRITE;
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, pageid, ar_phy_pageid, archive_name);
+	  er_set_with_oserror (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, pageid, ar_phy_pageid,
+			       (vdes == bg_arv_info->vdes) ? logwr_Gl.bg_archive_name : archive_name);
 	  goto error;
 	}
     }
@@ -1619,6 +1644,21 @@ logwr_write_log_pages (void)
       logwr_active_hdr_on_disk = false;
     }
 
+  /* The background archive file header has to reach the disk before the archive or the active log takes the new
+   * contents of the pages that it records as already copied. */
+  if (logwr_bgarv_hdr_sync_pending)
+    {
+      if (logwr_Gl.bg_archive_info.vdes != NULL_VOLDES)
+	{
+	  error = logwr_flush_bgarv_header_page (true);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+      logwr_bgarv_hdr_sync_pending = false;
+    }
+
   /*
    * LWT sets the archiving flag at the time when it sends new active page
    * after archiving finished, so that logwr_archive_active_log() should
@@ -1640,8 +1680,12 @@ logwr_write_log_pages (void)
     }
 
   /* In the sync mode the server takes the next request as the reply that the pages are on the disk, so the header
-   * that tells how far they are valid has to be on the disk too. Otherwise it reaches the disk with the next flush. */
-  logwr_flush_header_page (logwr_Gl.mode == LOGWR_MODE_SYNC);
+   * that tells how far they are valid has to be on the disk too. The semisync mode is kept as durable as the sync mode.
+   * In the async mode the header reaches the disk with the next flush, which is safe while it records no more than
+   * the pages on the disk; a batch sent again from an earlier page makes the header on disk record more, so it is
+   * written in every mode. */
+  logwr_flush_header_page (logwr_Gl.mode != LOGWR_MODE_ASYNC || logwr_active_hdr_sync_pending);
+  logwr_active_hdr_sync_pending = false;
 
   /* The pages to flush are already cleared, so nothing is left to write again when this fails. */
   error = logwr_bgarv_catch_up ();
