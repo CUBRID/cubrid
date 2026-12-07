@@ -25021,6 +25021,8 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
     {
       return NULL;
     }
+  /* the statement runs on the remote; keep the local transaction's lock timeout */
+  xasl->proc.insert.wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
 
   PT_NODE *server_spec = spec->info.spec.remote_server_name;
   PT_DBLINK_INFO *pdblink = &(server_spec->info.dblink_table);
@@ -25441,6 +25443,8 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   insert = &xasl->proc.insert;
+  /* the local SELECT runs under the transaction's lock timeout, as in a local INSERT ... SELECT */
+  insert->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
 
   /* remote sink: connection info resolved by pt_resolve_server_names */
   entity_name = into_spec->info.spec.entity_name;
@@ -25757,6 +25761,7 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   del = &xasl->proc.delete_;
+  del->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
   del->classes = NULL;
   del->num_classes = 0;
 
@@ -25970,6 +25975,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   upd = &xasl->proc.update;
+  upd->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
   upd->classes = NULL;
   upd->num_classes = 0;
 
