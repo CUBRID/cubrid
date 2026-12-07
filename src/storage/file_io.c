@@ -3062,11 +3062,7 @@ fileio_dismount_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p
 static bool
 fileio_dismount_temporary_volume (THREAD_ENTRY * thread_p, FILEIO_VOLUME_INFO * vol_info_p, APPLY_ARG * ignore_arg)
 {
-#if !defined (CS_MODE)
   return fileio_dismount_volume_internal (thread_p, vol_info_p, false);
-#else
-  return fileio_dismount_volume_internal (thread_p, vol_info_p, true);
-#endif
 }
 
 static bool
@@ -3786,8 +3782,7 @@ fileio_write_or_add_to_dwb (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * i
 	}
       else
 	{
-	  is_temp_purpose = (fileio_traverse_temporary_volume (thread_p, fileio_is_volume_descriptor_equal, &arg)
-			     != NULL);
+	  is_temp_purpose = fileio_is_temporary_volume_descriptor (thread_p, vol_fd);
 	}
     }
   else

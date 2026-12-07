@@ -1153,7 +1153,7 @@ error:
 
 /*
  * disk_sync_if_temporary_purpose () - Synchronize the volume if it is a permanent volume with temporary purposes
- *   return: NO_ERROR or ER_FAILED
+ *   return: error code
  *   volid(in): Volume identifier
  *
  * Note: Once restart recovery is finished, a permanent volume with temporary purposes is not synchronized by
@@ -1165,6 +1165,7 @@ int
 disk_sync_if_temporary_purpose (THREAD_ENTRY * thread_p, VOLID volid)
 {
   int vdes;
+  int error_code = NO_ERROR;
 
   if (volid < LOG_DBFIRST_VOLID || !pgbuf_is_temporary_purpose_volume (volid))
     {
@@ -1174,8 +1175,8 @@ disk_sync_if_temporary_purpose (THREAD_ENTRY * thread_p, VOLID volid)
   vdes = fileio_get_volume_descriptor (volid);
   if (fileio_synchronize (thread_p, vdes, fileio_get_volume_label (volid, PEEK), true) != vdes)
     {
-      ASSERT_ERROR ();
-      return ER_FAILED;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
     }
 
   return NO_ERROR;
