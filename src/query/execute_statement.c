@@ -11113,6 +11113,9 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       COMPILE_CONTEXT *contextp;
       XASL_STREAM stream;
+      /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
+       * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
+      XASL_NODE_HEADER xasl_header = { 0, 0 };
 
       contextp = &parser->context;
 
@@ -11288,8 +11291,6 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  contextp->recompile_xasl = statement->flag.recompile;
 	  if (statement->flag.recompile == 0)
 	    {
-	      XASL_NODE_HEADER xasl_header = { 0, 0 };
-
 	      stream.xasl_header = &xasl_header;
 	      err = prepare_query (contextp, &stream);
 
@@ -12522,6 +12523,9 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
     {
       COMPILE_CONTEXT *contextp;
       XASL_STREAM stream;
+      /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
+       * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
+      XASL_NODE_HEADER xasl_header = { 0, 0 };
 
       contextp = &parser->context;
 
@@ -12663,8 +12667,6 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  contextp->recompile_xasl = statement->flag.recompile;
 	  if (statement->flag.recompile == 0)
 	    {
-	      XASL_NODE_HEADER xasl_header = { 0, 0 };
-
 	      stream.xasl_header = &xasl_header;
 	      err = prepare_query (contextp, &stream);
 	      if (err != NO_ERROR)
