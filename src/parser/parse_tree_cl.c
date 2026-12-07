@@ -433,6 +433,7 @@ static PARSER_VARCHAR *pt_print_set_xaction (PARSER_CONTEXT * parser, PT_NODE * 
 static PARSER_VARCHAR *pt_print_showstmt (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_sort_spec (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list);
 static PT_NODE *pt_pad_attr_list_for_static_sql (PARSER_CONTEXT * parser, PT_NODE * attr_list, PT_NODE * select_list);
 static PARSER_VARCHAR *pt_print_sp_parameter (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -1037,6 +1038,20 @@ copy_node_in_tree_pre (PARSER_CONTEXT * parser, PT_NODE * old_node, void *arg, i
   if (new_node->node_type == PT_EXPR)
     {
       new_node->info.expr.rand_execution = 0;
+    }
+
+  /* a false where value keeps the query it was folded from, which the parser of the value owns
+   * (pt_register_false_query ()): the copy, which may be in another parser that outlives it, takes its own */
+  if (new_node->node_type == PT_VALUE && new_node->info.value.is_false_where
+      && new_node->info.value.false_query != NULL)
+    {
+      new_node->info.value.false_query =
+	pt_register_false_query (parser, parser_copy_tree (parser, old_node->info.value.false_query));
+      if (new_node->info.value.false_query == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "allocate new node");
+	  return NULL;
+	}
     }
 
   /* clone XASL_ID; aliasing old_node's would double-free in parser_free_node_resources () */
@@ -1952,8 +1967,9 @@ binarygetin (PARSER_CONTEXT * p)
 int
 pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-#define INITIAL_EXTENT 512
-#define DELTA          512
+  /* most parses push one statement, so the stack starts small and doubles as it fills; an outgrown stack stays in
+   * the parser's memory until parser_free_parser */
+#define INITIAL_EXTENT 16
 
   int new_siz, old_siz;
   PT_NODE **new_stk;
@@ -1968,7 +1984,7 @@ pt_push (PARSER_CONTEXT * parser, PT_NODE * node)
     {
       /* expand the node_stack */
       old_siz = parser->stack_size;
-      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz + DELTA;
+      new_siz = (old_siz <= 0) ? INITIAL_EXTENT : old_siz * 2;
       new_stk = (PT_NODE **) parser_alloc (parser, new_siz * sizeof (PT_NODE *));
       if (!new_stk)
 	{
@@ -4516,6 +4532,10 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "estimated_data_length";
     case PT_ESTIMATED_DATA_FREE:
       return "estimated_data_free";
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      return "class_last_analyzed_by_oid";
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      return "class_stats_strategy_by_oid";
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return "sensitivity_label_grade_level";
     case PT_EVALUATE_VARIABLE:
@@ -6281,6 +6301,16 @@ pt_print_alter_one_clause (PARSER_CONTEXT * parser, PT_NODE * p)
       r1 = pt_print_bytes (parser, p->info.alter.alter_clause.comment.tbl_comment);
       q = pt_append_nulstring (parser, q, " comment = ");
       q = pt_append_varchar (parser, q, r1);
+      break;
+    case PT_CHANGE_REPLICATION:
+      {
+	const PT_NODE *replication_node = p->info.alter.alter_clause.replication.tbl_replication;
+	assert (replication_node != NULL);
+	assert (replication_node->node_type == PT_VALUE);
+	assert (replication_node->type_enum == PT_TYPE_INTEGER);
+	q = pt_append_nulstring (parser, q, " replication = ");
+	q = pt_append_nulstring (parser, q, replication_node->info.value.data_value.i ? "on" : "off");
+      }
       break;
     case PT_CHANGE_COLLATION:
       if (p->info.alter.alter_clause.collation.charset != -1)
@@ -8445,6 +8475,9 @@ pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_TABLE_OPTION_ENCRYPT:
       q = pt_append_nulstring (parser, q, "encrypt = ");
       break;
+    case PT_TABLE_OPTION_REPLICATION:
+      q = pt_append_nulstring (parser, q, "replication = ");
+      break;
     default:
       break;
     }
@@ -8471,6 +8504,12 @@ pt_print_table_option (PARSER_CONTEXT * parser, PT_NODE * p)
 	    {
 	      r1 = pt_append_bytes (parser, r1, tde_algo_name, strlen (tde_algo_name));
 	    }
+	}
+      else if (p->info.table_option.option == PT_TABLE_OPTION_REPLICATION)
+	{
+	  assert (p->info.table_option.val->node_type == PT_VALUE);
+	  assert (p->info.table_option.val->type_enum == PT_TYPE_INTEGER);
+	  r1 = pt_append_nulstring (parser, r1, p->info.table_option.val->info.value.data_value.i ? "on" : "off");
 	}
       else
 	{
@@ -10048,6 +10087,39 @@ pt_init_spec (PT_NODE * p)
 }
 
 /*
+ * pt_print_false_query () - print the query that a derived table or a CTE definition folded to a false where value
+ *			     returns no row of
+ *   return:
+ *   parser(in):
+ *   value(in): the false where value (PT_IS_FALSE_WHERE_VALUE)
+ *   attr_list(in): the columns of the derived table or the CTE
+ *
+ * Note: constant folding (pt_to_false_subquery ()) replaces a derived table or a CTE definition that returns no row by
+ *	 a NULL value, which the grammar does not take in their place. They are printed as a query instead, so that a
+ *	 stored view definition reads back: the query folded, which keeps the types of the columns, or else (a set
+ *	 operation folded by pt_fold_union ()) an empty query of NULL columns
+ */
+static PARSER_VARCHAR *
+pt_print_false_query (PARSER_CONTEXT * parser, PT_NODE * value, const PT_NODE * attr_list)
+{
+  PARSER_VARCHAR *q = NULL;
+
+  if (value->info.value.is_false_where && value->info.value.false_query != NULL)
+    {
+      return pt_print_bytes (parser, value->info.value.false_query);
+    }
+
+  q = pt_append_nulstring (parser, q, "select null");
+  for (attr_list = (attr_list != NULL) ? attr_list->next : NULL; attr_list != NULL; attr_list = attr_list->next)
+    {
+      q = pt_append_nulstring (parser, q, ", null");
+    }
+  q = pt_append_nulstring (parser, q, " from db_root where 0 <> 0");
+
+  return q;
+}
+
+/*
  * pt_print_spec () -
  *   return:
  *   parser(in):
@@ -10200,7 +10272,14 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, "table");
 	}
-      r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+      if (p->info.spec.derived_table_type == PT_IS_SUBQUERY && PT_IS_FALSE_WHERE_VALUE (p->info.spec.derived_table))
+	{
+	  r1 = pt_print_false_query (parser, p->info.spec.derived_table, p->info.spec.as_attr_list);
+	}
+      else
+	{
+	  r1 = pt_print_bytes_l (parser, p->info.spec.derived_table);
+	}
 
       if (r1 != NULL)
 	{
@@ -12796,6 +12875,20 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, ")");
       break;
 
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_last_analyzed_by_oid(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_stats_strategy_by_oid(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
     case PT_TO_ENUMERATION_VALUE:
       /* only print argument */
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
@@ -13962,6 +14055,16 @@ pt_print_host_var (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_varchar (parser, q, r);
 	}
       t->or_next = or_next;
+    }
+
+  /* A derived table such as (SELECT ? AS id) names its column by this alias. The print_db_value branch
+   * above returns before this, without the alias. Its text goes to plan output and to a cache key hash,
+   * and is not parsed again. */
+  if ((parser->custom_print & PT_PRINT_ALIAS) && p->alias_print != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " as [");
+      q = pt_append_nulstring (parser, q, p->alias_print);
+      q = pt_append_nulstring (parser, q, "]");
     }
 
   return q;
@@ -15699,6 +15802,10 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	  if (p->info.query.q.select.hint & PT_HINT_NO_UNNEST)
 	    {
 	      q = pt_append_nulstring (parser, q, "NO_UNNEST ");
+	    }
+	  if (p->info.query.q.select.hint & PT_HINT_NO_PUSH_GROUP_BY)
+	    {
+	      q = pt_append_nulstring (parser, q, "NO_PUSH_GROUP_BY ");
 	    }
 
 	  if (p->info.query.q.select.hint & PT_HINT_NO_SUBQUERY_CACHE)
@@ -18460,6 +18567,7 @@ pt_print_merge (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *q = 0, *r1;
   PT_NODE_LIST_INFO *list_info = NULL;
+  unsigned int save_custom;
 
   q = pt_append_nulstring (parser, q, "merge ");
 
@@ -18531,7 +18639,17 @@ pt_print_merge (PARSER_CONTEXT * parser, PT_NODE * p)
   q = pt_append_varchar (parser, q, r1);
 
   q = pt_append_nulstring (parser, q, " using ");
+  /* The text may be parsed again, by a remote server or as a trigger action. There a derived table names
+   * its columns by these aliases, so the aliases are printed. pt_print_select () does the same for a
+   * derived table in FROM. The clause can be NULL, as in a MERGE refused by the semantic check and printed
+   * for its error message, e.g. a MERGE into a derived table. */
+  save_custom = parser->custom_print;
+  if (p->info.merge.using_clause != NULL && PT_SPEC_IS_DERIVED (p->info.merge.using_clause))
+    {
+      parser->custom_print |= PT_PRINT_ALIAS;
+    }
   r1 = pt_print_bytes_spec_list (parser, p->info.merge.using_clause);
+  parser->custom_print = save_custom;
   q = pt_append_varchar (parser, q, r1);
 
   if (p->info.merge.search_cond)
@@ -18894,7 +19012,14 @@ pt_print_cte (PARSER_CONTEXT * parser, PT_NODE * p)
   /* cte definition */
   q = pt_append_nulstring (parser, q, "(");
 
-  r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+  if (PT_IS_FALSE_WHERE_VALUE (p->info.cte.non_recursive_part))
+    {
+      r1 = pt_print_false_query (parser, p->info.cte.non_recursive_part, as_attr_list);
+    }
+  else
+    {
+      r1 = pt_print_bytes_l (parser, p->info.cte.non_recursive_part);
+    }
   q = pt_append_varchar (parser, q, r1);
 
   if (p->info.cte.recursive_part)

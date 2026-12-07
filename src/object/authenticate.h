@@ -108,6 +108,7 @@ class print_output;
 // FIXME: To migrate legacy
 // AU_DISABLE_PASSWORDS () is called in serveral places without calling au_init ()
 #define AU_DISABLE_PASSWORDS()          au_ctx ()->disable_passwords ()
+#define AU_ENABLE_PASSWORDS()           au_ctx ()->enable_passwords ()
 
 /* Au_disable: true skips authorization checks, false performs them.
    Pair every AU_SAVE_AND_* with AU_RESTORE on each exit path or the state leaks. */
@@ -170,6 +171,7 @@ extern int au_force_write_new_auth (void);
 
 // get authenticate info of the given class mop
 extern int au_get_class_privilege (DB_OBJECT * mop, unsigned int *auth);
+extern unsigned int au_authorization_cache_version (void);
 
 /*
  * USER OPERATIONS (authenticate_access_user.cpp)
