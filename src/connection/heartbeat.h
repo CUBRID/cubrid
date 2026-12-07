@@ -127,7 +127,8 @@ enum HB_PROMOTION_END
   HB_PROMOTION_END_FAILBACK = 2,
   HB_PROMOTION_END_DEACT = 3,
   HB_PROMOTION_END_STANDBY = 4,	/* the server reported standby */
-  HB_PROMOTION_END_RESOURCE = 5	/* the resource of this node was no longer master */
+  HB_PROMOTION_END_RESOURCE = 5,	/* the resource of this node was no longer master */
+  HB_PROMOTION_END_PROMOTED_AGAIN = 6	/* this node became master again before the promotion ended */
 };
 
 /* why a node is not declared lost */
@@ -143,12 +144,18 @@ enum HB_WAIT_REASON
 };
 
 #define HB_VERDICT_VERSION                      (1)
+#define HB_VERDICT_HOST_NAME_SIZE               (256)	/* on the wire */
+/* the body of SERVER_HA_VERDICT: see hb_pack_ha_verdict () */
+#define HB_VERDICT_FIXED_SIZE                   (3 * 8 + 3 * 4 + HB_VERDICT_HOST_NAME_SIZE + 2 * 4 \
+                                                 + HB_VERDICT_MAX_ENDED * (8 + 3 * 4) + 4)
+#define HB_VERDICT_NODE_SIZE                    (HB_VERDICT_HOST_NAME_SIZE + 3 * 4)
+#define HB_VERDICT_MAX_BODY_SIZE                (HB_VERDICT_FIXED_SIZE + HB_VERDICT_MAX_NODES * HB_VERDICT_NODE_SIZE)
 #define HB_VERDICT_MAX_NODES                    (16)
 #define HB_VERDICT_MAX_ENDED                    (4)
 
 /* flags of a verdict */
 #define HB_VERDICT_VALID_PROMOTION              (0x1)	/* this node is master by the promotion of the epoch */
-#define HB_VERDICT_OLD_MASTER_HEARD_AS_MASTER   (0x2)	/* the old master was heard as master after the promotion */
+#define HB_VERDICT_OTHER_MASTER_HEARD           (0x2)	/* another node was heard as master after the promotion */
 
 /* flags of a node in a verdict */
 #define HB_VERDICT_NODE_GONE                    (0x1)	/* not heard for the gone time since this node became master */
@@ -159,7 +166,7 @@ enum HB_WAIT_REASON
 typedef struct hb_epoch HB_EPOCH;
 struct hb_epoch
 {
-  INT64 start;			/* when the cub_master started, in msecs of the wall clock */
+  INT64 start;			/* when this cub_master first promoted this node, in msecs of the wall clock */
   int seq;			/* the promotion number in the cub_master */
 };
 
@@ -168,7 +175,7 @@ struct hb_ha_verdict_ended
 {
   HB_EPOCH epoch;
   int reason;			/* HB_PROMOTION_END */
-  int flags;			/* HB_VERDICT_OLD_MASTER_HEARD_AS_MASTER */
+  int flags;			/* HB_VERDICT_OTHER_MASTER_HEARD */
 };
 
 typedef struct hb_ha_verdict_node HB_HA_VERDICT_NODE;
@@ -254,6 +261,12 @@ extern void hb_process_term (void);
 #endif
 extern const char *hb_node_state_string (HB_NODE_STATE_TYPE nstate);
 extern INT64 hb_monotonic_msecs (void);
+extern int hb_pack_ha_verdict (const HB_HA_VERDICT * verdict, char *buffer, int buffer_size);
+extern int hb_unpack_ha_verdict (const char *buffer, int size, HB_HA_VERDICT * verdict);
+#if defined (CS_MODE)
+extern bool hb_get_ha_verdict (HB_HA_VERDICT * verdict);
+extern const HB_HA_VERDICT_NODE *hb_find_ha_verdict_node (const HB_HA_VERDICT * verdict, const char *host_name);
+#endif
 extern const char *hb_wait_reason_string (int wait_reason);
 extern const char *hb_departure_string (int departure);
 
