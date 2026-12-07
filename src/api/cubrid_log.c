@@ -139,6 +139,22 @@ int g_log_infos_size = 0;
 CUBRID_LOG_ITEM *g_log_items = NULL;
 int g_log_items_count = 0;
 
+/* extra time to wait for the server's answer to an extraction request beyond the server's own wait */
+#define CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC 1000
+
+/* how long to wait for the answer to NET_SERVER_CDC_GET_LOGINFO_METADATA: the server sleeps at least one second and
+ * then up to g_extraction_timeout seconds before it answers ER_CDC_EXTRACTION_TIMEOUT */
+static int
+cubrid_log_extraction_reply_wait_msec (void)
+{
+  if (g_extraction_timeout < 0)
+    {
+      return -1;		/* no limit */
+    }
+
+  return (g_extraction_timeout > 1 ? g_extraction_timeout : 1) * 1000 + CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC;
+}
+
 const char *
 data_item_type_to_string (int data_item_type)
 {
@@ -1568,9 +1584,12 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
 				 request_size, reply_size);
     }
 
-  /* extraction timeout will be modified when it is defined */
-  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size, g_extraction_timeout * 1000) !=
-      NO_ERRORS)
+  /* The server holds this request until a log item is ready, and answers ER_CDC_EXTRACTION_TIMEOUT only after it has
+   * waited g_extraction_timeout seconds itself (cdc_make_loginfo). Its wait starts after ours, so a deadline of the
+   * same length expires before that answer arrives and an idle extraction would be reported as a lost connection.
+   * Wait longer than the server does. */
+  if (__gv_cvar.css_receive_data (g_conn_entry, rid, &recv_data, &recv_data_size,
+				  cubrid_log_extraction_reply_wait_msec ()) != NO_ERRORS)
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				 "receive data from the request(NET_SERVER_CDC_GET_LOGINFO_METADATA) failed. (timeout : %d sec)\n",
