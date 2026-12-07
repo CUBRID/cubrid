@@ -2832,7 +2832,13 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         if (!isTriggerBlock()) {
             throw new SemanticError(
                     Misc.getLineColumnOf(ctx),
-                    ":" + name + " is not a correlation name. Only a trigger block has them");
+                    ":"
+                            + name
+                            + " is not a correlation name. Only a trigger block has them."
+                            + " A record is written without the colon, such as "
+                            + name
+                            + "."
+                            + field);
         }
 
         ExprId record;
@@ -3171,10 +3177,10 @@ public class ParseTreeConverter extends PlcParserBaseVisitor<AstNode> {
         if (hostExpr.startsWith(":")) {
             hostExpr = hostExpr.substring(1);
             String[] cs = hostExpr.split("\\.");
-            if (cs.length == 2 && isTriggerBlock()) {
+            // The server keeps the colon only on :NAME.FIELD. It is read as a correlation field.
+            if (cs.length == 2) {
                 return visitCorrelationField(cs[0], cs[1], ctx);
             }
-            // :R.F of a record of a procedure is taken for R.F, as before
         }
         String[] split = hostExpr.split("\\.");
         if (split.length == 1) {
