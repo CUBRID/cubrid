@@ -754,10 +754,12 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 
   if (IS_APPL_SERVER_TYPE_CAS (shm_br->br_info[br_index].appl_server))
     {
-      ut_kill_as_process (shm_appl->as_info[as_index].pid, shm_br->br_info[br_index].name, as_index,
-			  shm_appl->shard_flag);
+      /* A CAS that exits on SIGTERM writes pid 0 and UTS_STATUS_RESTART, and the broker may start a new CAS for it
+       * before the kill returns. Leave the socket and pid files to the broker, and once the CAS can no longer
+       * write here, have the broker restart whatever CAS the entry holds. */
+      ut_kill_process (shm_appl->as_info[as_index].pid);
 
-      shm_appl->as_info[as_index].uts_status = UTS_STATUS_BUSY;
+      shm_appl->as_info[as_index].uts_status = UTS_STATUS_RESTART;
       uw_shm_detach (shm_appl);
       uw_shm_detach (shm_br);
       return 0;
