@@ -220,6 +220,7 @@ set(CONNECTION_SOURCES
   ${CONNECTION_DIR}/connection_pool.cpp
   ${CONNECTION_DIR}/connection_worker.cpp
   ${CONNECTION_DIR}/coordinator.cpp
+  ${CONNECTION_DIR}/placement.cpp
   ${CONNECTION_DIR}/receiver.cpp
   ${CONNECTION_DIR}/transmitter.cpp
   ${CONNECTION_DIR}/buffer.cpp
@@ -232,6 +233,7 @@ set(CONNECTION_HEADERS
   ${CONNECTION_DIR}/connection_pool.hpp
   ${CONNECTION_DIR}/connection_worker.hpp
   ${CONNECTION_DIR}/coordinator.hpp
+  ${CONNECTION_DIR}/placement.hpp
   ${CONNECTION_DIR}/connection_statistics.hpp
   ${CONNECTION_DIR}/receiver.hpp
   ${CONNECTION_DIR}/transmitter.hpp
@@ -333,6 +335,7 @@ set(OBJECT_SOURCES
   ${OBJECT_DIR}/object_domain_convert.cpp
   ${OBJECT_DIR}/object_primitive.c
   ${OBJECT_DIR}/object_representation.c
+  ${BASE_DIR}/replication_key.c
   ${OBJECT_DIR}/set_object.c
   ${OBJECT_DIR}/schema_information_schema.cpp
   ${OBJECT_DIR}/schema_system_catalog.cpp
@@ -362,18 +365,6 @@ set(SP_HEADERS
   ${SP_DIR}/pl_execution_stack_context.hpp
   ${SP_DIR}/pl_signature.hpp
   ${SP_DIR}/pl_struct_compile.cpp
-)
-
-set(PARALLEL_HASH_JOIN_SOURCES
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_spawn_manager.cpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_task_manager.cpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join.cpp
-)
-
-set(PARALLEL_HASH_JOIN_HEADERS
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_spawn_manager.hpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join_task_manager.hpp
-  ${PARALLEL_HASH_JOIN_DIR}/px_hash_join.hpp
 )
 
 set(PARALLEL_MERGE_JOIN_SOURCES
@@ -542,6 +533,7 @@ set(TRANSACTION_HEADERS
 
 set(STORAGE_SOURCES
   ${STORAGE_DIR}/bestspace.cpp
+  ${STORAGE_DIR}/bestspace_map.cpp
   ${STORAGE_DIR}/btree.c
   ${STORAGE_DIR}/btree_load.c
   ${STORAGE_DIR}/btree_lock.cpp
@@ -582,6 +574,7 @@ set(STORAGE_SOURCES
   )
 set(STORAGE_HEADERS
   ${STORAGE_DIR}/bestspace.hpp
+  ${STORAGE_DIR}/bestspace_map.hpp
   ${STORAGE_DIR}/btree_lock.hpp
   ${STORAGE_DIR}/btree_unique.hpp
   ${STORAGE_DIR}/double_write_buffer.hpp
@@ -599,7 +592,6 @@ set(XASL_SOURCES
   ${XASL_DIR}/access_json_table.cpp
   ${XASL_DIR}/xasl_analytic.cpp
   ${XASL_DIR}/xasl_predicate.cpp
-  ${XASL_DIR}/xasl_spawner.cpp
   ${XASL_DIR}/xasl_stream.cpp
   ${XASL_DIR}/xasl_unpack_info.cpp
   ${XASL_DIR}/xasl_iteration.cpp
@@ -612,7 +604,6 @@ set(XASL_HEADERS
   ${XASL_DIR}/xasl_analytic.hpp
   ${XASL_DIR}/xasl_unpack_info.hpp
   ${XASL_DIR}/xasl_predicate.hpp
-  ${XASL_DIR}/xasl_spawner.hpp
   ${XASL_DIR}/xasl_stream.hpp
   ${XASL_DIR}/xasl_iteration.hpp
   )
@@ -715,7 +706,6 @@ set (CUBRID_LIB_SOURCES
   ${THREAD_SOURCES}
   ${TRANSACTION_SOURCES}
   ${XASL_SOURCES}
-  ${PARALLEL_HASH_JOIN_SOURCES}
   ${PARALLEL_MERGE_JOIN_SOURCES}
   ${PARALLEL_SCAN_SOURCES}
   ${PARALLEL_QUERY_SOURCES}
@@ -742,7 +732,6 @@ set (CUBRID_LIB_HEADERS
   ${TRANSACTION_HEADERS}
   ${XASL_HEADERS}
   ${LOADDB_HEADERS}
-  ${PARALLEL_HASH_JOIN_HEADERS}
   ${PARALLEL_MERGE_JOIN_HEADERS}
   ${PARALLEL_SCAN_HEADERS}
   ${PARALLEL_QUERY_HEADERS}

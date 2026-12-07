@@ -4,8 +4,23 @@
 `information_schema`, …) up to the running binary's version, in place. The target
 version is `SYSTEM_METADATA_VERSION` (`src/object/system_metadata_version.h`).
 
-Scripts carry catalog **class** changes only. The catalog vclasses (`db_*`,
-`information_schema.*`) are rebuilt from the running binary once the scripts have run.
+Scripts carry catalog **class** changes (DDL), and owner or privilege changes of an existing
+catalog vclass. The catalog vclasses (`db_*`, `information_schema.*`) are rebuilt from
+the running binary once the scripts have run; an existing vclass keeps its owner and
+privileges.
+
+upgradedb boots the database before its scripts run, so the catalog is still the old
+version's while it boots, logs in and truncates the catalog classes. On that path the
+server reads only columns the first upgradable version (sysmeta version 1) already has.
+A boot step that reads a column added later is skipped at the boot of upgradedb
+(`skip_to_check_ct_classes_for_rebuild`) and run again from
+`upgradedb_rebuild_catalog ()` after the scripts, so a missing column fails the upgrade
+instead of the first use. The serial cache is not built until the scripts have run, so a
+script must not create or read a serial value (AUTO_INCREMENT in CTAS or INSERT,
+`NEXT_VALUE`/`CURRENT_VALUE`, a query that reads `current_val` of `db_serial`). Before
+adding a script that needs one, make `serial_initialize_cache_pool ()` build the hash map
+at the boot of upgradedb, and make the serial paths return an error instead of asserting
+while the `_db_serial` layout is not loaded.
 
 Two kinds of script live here:
 
@@ -30,7 +45,7 @@ When a PR changes system metadata:
 
 1. Make the metadata change as usual.
 2. Add `internal/cbrd<NNNNN>.sql` that applies the same change to an existing
-   database. Skip if the change was only to a vclass definition.
+   database. Skip if the change was only to a vclass's query, not its owner or privileges.
 3. On a debug build, list it in a script-list file and run
    `cubrid upgradedb --apply-script-list <list> <db>`.
 4. Check the upgraded metadata matches a freshly created database.
