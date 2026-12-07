@@ -1393,6 +1393,8 @@ build_graph_for_entity (QO_ENV * env, PT_NODE * entity, QO_BUILD_STATUS status)
 
       /* create oid segment for the entity */
       seg = qo_insert_segment (node, NULL, attr, env, NULL);
+      /* CBRD-27976: no tree holds the name; it would stay in the parser after every planning */
+      QO_SEG_OWN_PT_NODE (seg) = true;
       QO_SEG_SET_VALUED (seg) = false;	/* oid segments aren't set valued */
       QO_SEG_CLASS_ATTR (seg) = false;	/* oid segments aren't class attrs */
       QO_SEG_SHARED_ATTR (seg) = false;	/* oid segments aren't shared attrs */
@@ -11266,6 +11268,7 @@ qo_seg_clear (QO_ENV * env, int idx)
   QO_SEG_IDX (seg) = idx;
   QO_SEG_FUNC_INDEX (seg) = false;
   QO_SEG_IS_NOT_NULL (seg) = false;
+  QO_SEG_OWN_PT_NODE (seg) = false;
   bitset_init (&(QO_SEG_INDEX_TERMS (seg)), env);
 }
 
@@ -11287,6 +11290,12 @@ qo_seg_free (QO_SEGMENT * seg)
 	      free_and_init (QO_SEG_NAME (seg));
 	    }
 	}
+    }
+  if (QO_SEG_OWN_PT_NODE (seg) && QO_SEG_PT_NODE (seg) != NULL)
+    {
+      parser_free_node (QO_ENV_PARSER (QO_SEG_ENV (seg)), QO_SEG_PT_NODE (seg));
+      QO_SEG_PT_NODE (seg) = NULL;
+      QO_SEG_OWN_PT_NODE (seg) = false;
     }
   bitset_delset (&(QO_SEG_INDEX_TERMS (seg)));
 }
