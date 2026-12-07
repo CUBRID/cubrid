@@ -291,6 +291,10 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_upgrade_instances_domain;
 
+  req_p = &net_Requests[NET_SERVER_LC_RELOCATE_LOBS];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = slocator_relocate_lobs;
+
   req_p = &net_Requests[NET_SERVER_LC_REPL_FORCE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
   req_p->processing_function = slocator_repl_force;

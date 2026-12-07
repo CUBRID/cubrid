@@ -15494,6 +15494,26 @@ heap_lob_path_is_under (const char *path, const char *dir)
   return rel != NULL && strncmp (rel, dir, len) == 0 && rel[len] == PATH_SEPARATOR;
 }
 
+/* Whether the file of PATH (a POSIX LOB path) does not exist. Any other failure of stat () is left to the copy,
+ * which reports it. */
+static bool
+heap_lob_file_is_missing (const char *path)
+{
+  const char *rel = heap_lob_path_relative (path);
+  char abs_path[PATH_MAX];
+  struct stat st;
+
+  if (rel != NULL && !IS_ABS_PATH (rel))
+    {
+      if (snprintf (abs_path, sizeof (abs_path), "%s%c%s", es_base_dir, PATH_SEPARATOR, rel) >= (int) sizeof (abs_path))
+	{
+	  return false;
+	}
+      path = abs_path;
+    }
+  return stat (path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR);
+}
+
 /* Whether PATH is under a top-level "ces*" directory of the LOB base path, which boot and shutdown
  * remove (fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD)). Files a client creates are there. */
 static bool
@@ -25727,6 +25747,104 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 
 exit:
   pr_clear_value (&orig_value);
+  return error;
+}
+
+/*
+ * heap_object_relocate_lobs () - Put the LOBs of a row that are outside the column directories of its class there
+ *   return: error code
+ *   upd_scancache(in): scan cache of the class heap, started for modification
+ *   attr_info(in/out): attribute information of the row, read by the caller
+ *   oid(in): the row
+ *   relocated(out): whether the row was rewritten
+ *
+ * Note: CBRD-27892. PROMOTE PARTITION makes the rows of a partition the rows of a class of their own, but their
+ *       LOBs stay in the column directories of the partitioned class (where an INSERT, an UPDATE and a client
+ *       flush put them, heap_lob_owner_class ()), which DROP TABLE of the partitioned class removes. Each such
+ *       LOB is copied into the column directory of the class (heap_lob_copy_to_column_dir ()), and the row is
+ *       updated (the class has SCH_M_LOCK); a rollback removes the copy. The update is an MVCC update, not an
+ *       update in place with the old MVCC ID: that clears the previous version of the record, so a snapshot older
+ *       than the last update of the row would see neither version. The old file is left in the
+ *       directory it is in, which removes it with the partitioned class: a delete in this transaction would
+ *       survive a rollback to the statement savepoint and remove the file the row points to again.
+ */
+int
+heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CACHE_ATTRINFO * attr_info,
+			   OID * oid, bool * relocated)
+{
+  HEAP_ATTRVALUE *value;
+  ATTR_ID *atts_id = NULL;
+  char column_dir[PATH_MAX];
+  int i, n_atts_id = 0, force_count = 0;
+  int error = NO_ERROR;
+
+  *relocated = false;
+
+  for (i = 0, value = attr_info->values; i < attr_info->num_values; i++, value++)
+    {
+      DB_TYPE type = DB_VALUE_DOMAIN_TYPE (&value->dbvalue);
+      DB_ELO *elo;
+
+      if ((type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || DB_IS_NULL (&value->dbvalue))
+	{
+	  continue;
+	}
+      elo = db_get_elo (&value->dbvalue);
+      if (elo == NULL || elo->locator == NULL || es_get_type (elo->locator) != ES_POSIX)
+	{
+	  continue;
+	}
+      heap_lob_column_dir (&upd_scancache->node.hfid, value->attrid, column_dir, sizeof (column_dir));
+      if (heap_lob_path_is_under (ES_POSIX_PATH_POS (elo->locator), column_dir))
+	{
+	  continue;
+	}
+      if (heap_lob_file_is_missing (ES_POSIX_PATH_POS (elo->locator)))
+	{
+	  /* a missing file (removed by hand, or not on an HA slave that replays this statement) cannot be copied;
+	   * the row is left pointing to it, as PROMOTE did before, instead of failing the statement. A notification
+	   * is logged with the default error_log_level and does not stay as the error of this thread. */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_FILE_NOT_FOUND, 1, elo->locator);
+	  continue;
+	}
+
+      if (atts_id == NULL)
+	{
+	  atts_id = (ATTR_ID *) db_private_alloc (thread_p, attr_info->num_values * sizeof (ATTR_ID));
+	  if (atts_id == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      return error;
+	    }
+	}
+      /* copy it here and mark it HEAP_WRITTEN_LOB_ATTRVALUE, as heap_relocate_workspace_lobs () does: a value
+       * marked HEAP_WRITTEN_ATTRVALUE makes the update delete the old value (heap_attrinfo_set_uninitialized ()),
+       * and then the copy finds the source deleted and keeps its path (elo_copy_with_prefix ()). */
+      error = heap_lob_copy_to_column_dir (thread_p, &attr_info->class_oid, value->attrid, &value->dbvalue);
+      if (error != NO_ERROR)
+	{
+	  db_private_free_and_init (thread_p, atts_id);
+	  return error;
+	}
+      value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
+      atts_id[n_atts_id++] = value->attrid;
+    }
+
+  if (n_atts_id == 0)
+    {
+      return NO_ERROR;
+    }
+
+  error =
+    locator_attribute_info_force (thread_p, &upd_scancache->node.hfid, oid, attr_info, atts_id, n_atts_id,
+				  LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, upd_scancache, &force_count, false,
+				  REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL,
+				  UPDATE_INPLACE_NONE, NULL, LOCATOR_LOCK_AT_SELECT);
+  db_private_free_and_init (thread_p, atts_id);
+  if (error == NO_ERROR)
+    {
+      *relocated = true;
+    }
   return error;
 }
 

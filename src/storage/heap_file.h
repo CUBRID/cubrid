@@ -736,6 +736,8 @@ extern int heap_get_btid_from_index_name (THREAD_ENTRY * thread_p, const OID * p
 
 extern int heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache,
 				       HEAP_CACHE_ATTRINFO * attr_info, OID * oid, const ATTR_ID att_id);
+extern int heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache,
+				      HEAP_CACHE_ATTRINFO * attr_info, OID * oid, bool * relocated);
 
 extern int heap_header_capacity_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VALUE ** arg_values, int arg_cnt,
 					    void **ptr);

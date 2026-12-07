@@ -10541,6 +10541,35 @@ slocator_upgrade_instances_domain (THREAD_ENTRY *thread_p, unsigned int rid, cha
 }
 
 /*
+ * slocator_relocate_lobs - see xlocator_relocate_lobs ()
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ */
+void
+slocator_relocate_lobs (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  OID class_oid;
+  int error;
+
+  (void) or_unpack_oid (request, &class_oid);
+
+  error = xlocator_relocate_lobs (thread_p, &class_oid);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
  * ssession_find_or_create_session -
  *
  * return: void

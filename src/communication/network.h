@@ -317,7 +317,8 @@
   \
   /* password proof for a client login or user switch, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LC_RELOCATE_LOBS)
 
 enum net_server_request
 {
