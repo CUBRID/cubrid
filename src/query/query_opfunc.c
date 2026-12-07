@@ -78,6 +78,21 @@
 /* value pointer staging for the private-buffer tuple writers: stack for the usual column counts */
 #define QDATA_TUPLE_VALS_STACK 64
 
+/* the two CLS_INFO fields of a class; a time of 0 is a class with no value */
+struct qdata_class_stats
+{
+  unsigned int time_stamp;
+  int strategy;
+};
+
+/* what an execution read, by class (VAL_DESCR); a struct, because a C header cannot name a std::unordered_map */
+// *INDENT-OFF*
+struct qdata_class_stats_memo
+{
+  std::unordered_map<OID, qdata_class_stats> by_class;
+};
+// *INDENT-ON*
+
 static bool qdata_is_zero_value_date (DB_VALUE * dbval_p);
 
 static int qdata_copy_values_to_tuple (THREAD_ENTRY * thread_p, DB_VALUE ** vals, int n,
@@ -226,6 +241,8 @@ static int qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FU
 													   DB_VALUE *
 													   const *,
 													   int const));
+static int qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid,
+				   qdata_class_stats * stats_p);
 
 static bool
 qdata_is_zero_value_date (DB_VALUE * dbval_p)
@@ -8048,38 +8065,27 @@ exit:
   return error;
 }
 
-/* the two CLS_INFO fields of a class that an execution read; a time of 0 is a class with no value */
-struct qdata_class_stats_value
-{
-  unsigned int time_stamp;
-  int strategy;
-};
-
-// *INDENT-OFF*
-struct qdata_class_stats
-{
-  std::unordered_map<OID, qdata_class_stats_value> by_class;
-};
-// *INDENT-ON*
-
 /*
  * qdata_read_class_stats () - the statistics time and strategy of a class, as the first read in the execution gave
- *			       them: a join asks for each output row, and a read takes two lock requests
+ *			       them, also for a class with no value: a join asks for each output row, and a read takes
+ *			       two lock requests
  */
 static int
-qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid, qdata_class_stats_value * value_p)
+qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid, qdata_class_stats * stats_p)
 {
   CLS_INFO *cls_info_p = NULL;
   int error;
 
-  if (vd != NULL && vd->class_stats != NULL)
+  /* the two operators take only class_of of a _db_class scan (pt_check_class_stats_by_oid_arg ()), so a query
+   * evaluates them, never an index, a partition or a filter expression */
+  assert (vd != NULL);
+
+  if (vd->class_stats_memo != NULL)
     {
-      // *INDENT-OFF*
-      const auto found = vd->class_stats->by_class.find (*class_oid);
-      // *INDENT-ON*
-      if (found != vd->class_stats->by_class.end ())
+      const auto found = vd->class_stats_memo->by_class.find (*class_oid);
+      if (found != vd->class_stats_memo->by_class.end ())
 	{
-	  *value_p = found->second;
+	  *stats_p = found->second;
 	  return NO_ERROR;
 	}
     }
@@ -8089,22 +8095,18 @@ qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid
     {
       return error;
     }
-  value_p->time_stamp = cls_info_p != NULL ? cls_info_p->ci_time_stamp : 0;
-  value_p->strategy = cls_info_p != NULL ? cls_info_p->ci_stats_strategy : CLS_STATS_UNKNOWN;
+  stats_p->time_stamp = cls_info_p != NULL ? cls_info_p->ci_time_stamp : 0;
+  stats_p->strategy = cls_info_p != NULL ? cls_info_p->ci_stats_strategy : CLS_STATS_UNKNOWN;
   catalog_free_class_info_and_init (cls_info_p);
 
-  if (vd == NULL)
-    {
-      return NO_ERROR;
-    }
   // *INDENT-OFF*
   try
     {
-      if (vd->class_stats == NULL)
+      if (vd->class_stats_memo == NULL)
 	{
-	  vd->class_stats = new qdata_class_stats ();
+	  vd->class_stats_memo = new qdata_class_stats_memo ();
 	}
-      vd->class_stats->by_class.emplace (*class_oid, *value_p);
+      vd->class_stats_memo->by_class.emplace (*class_oid, *stats_p);
     }
   catch (const std::bad_alloc &)
     {
@@ -8115,17 +8117,17 @@ qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid
 }
 
 void
-qdata_free_class_stats (VAL_DESCR * vd)
+qdata_free_class_stats_memo (VAL_DESCR * vd)
 {
-  delete vd->class_stats;
-  vd->class_stats = NULL;
+  delete vd->class_stats_memo;
+  vd->class_stats_memo = NULL;
 }
 
 /*
  * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
  *   return: NO_ERROR, or error code
  *   thread_p(in)    : thread context
- *   vd(in)          : the execution, which reads the class once (qdata_read_class_stats ())
+ *   vd(in/out)      : the execution; it keeps what it read, by class (qdata_read_class_stats ())
  *   class_value(in) : the class object
  *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
  *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
@@ -8137,7 +8139,7 @@ qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, VAL_DESCR * vd, DB_VALUE 
 			      OPERATOR_TYPE op)
 {
   OID class_oid;
-  qdata_class_stats_value stats;
+  qdata_class_stats stats;
   DB_VALUE timestamp_val;
   int error;
 
