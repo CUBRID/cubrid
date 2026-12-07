@@ -144,6 +144,11 @@ typedef enum
   HEAP_SCAN_READ_LOCAL_CACHE = 1
 } HEAP_SCAN_READ_MODE;
 
+/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041).  A scan opened as a cached one
+ * whose local page buffer could not be allocated reads in COPY mode instead (heap_scancache_start_internal ()). */
+#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
+  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
+
 // *INDENT-OFF*
 typedef struct heap_scancache HEAP_SCANCACHE;
 struct heap_scancache
@@ -552,6 +557,7 @@ extern int heap_get_num_data_pages (THREAD_ENTRY * thread_p, const HFID * hfid, 
  * heap_estimate () below still returns *npages (or -1 on error) -- do not test the two the same way. */
 extern int heap_get_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs,
 				 int *avg_length);
+extern int heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * repl_on);
 
 extern int heap_estimate (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs, int *avg_length);
 extern int heap_estimate_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid);
