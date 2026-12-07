@@ -3868,7 +3868,8 @@ hb_resource_job_change_mode (HB_JOB_ARG * arg)
 	    }
 
 	  /* Count the change-mode rounds since the last reply. hb_resource_receive_changemode () resets the count, and
-	   * hb_resource_send_changemode () terminates the server when the count reaches the limits. */
+	   * hb_resource_send_changemode () terminates the server when the count reaches the limits. Stop at the kill
+	   * limit so that the count cannot wrap around to 0; the send keeps sending SIGKILL from that limit on. */
 	  if (proc->changemode_gap < HB_MAX_CHANGEMODE_DIFF_TO_KILL)
 	    {
 	      proc->changemode_gap++;
