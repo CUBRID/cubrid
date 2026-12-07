@@ -177,17 +177,13 @@ static int catcls_filter_attflag (int or_flags);
 
 static void catcls_set_or_value_timestamps (OR_VALUE * value_p);
 static void catcls_update_or_value_updated_time (OR_VALUE * value_p);
-static void catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p);
-static void catcls_update_or_value_class_stats_fields (OR_VALUE * value_p, unsigned int ci_time_stamp,
-						       bool with_fullscan);
+static void catcls_copy_or_value_times (OR_VALUE * value_p, OR_VALUE * old_value_p);
 static int catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p);
 
 static int _gv_ct_Class_created_time_idx = -1;
 static int _gv_ct_Class_updated_time_idx = -1;
 static int _gv_ct_Index_created_time_idx = -1;
 static int _gv_ct_Index_updated_time_idx = -1;
-static int _gv_ct_Class_checked_time_idx = -1;
-static int _gv_ct_Class_statistics_strategy_idx = -1;
 
 /*
  * catcls_allocate_entry () -
@@ -4097,7 +4093,7 @@ catcls_set_or_value_timestamps (OR_VALUE * value_p)
 }
 
 static void
-catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_value_p)
+catcls_copy_or_value_times (OR_VALUE * value_p, OR_VALUE * old_value_p)
 {
   int created_time_idx, updated_time_idx;
   DB_DATETIME *created_time_dt = NULL;
@@ -4107,14 +4103,6 @@ catcls_copy_or_value_times_and_statistics (OR_VALUE * value_p, OR_VALUE * old_va
 
   if (OID_EQ (&value_p->id.classoid, &ct_Class.cc_classoid))
     {
-      if (!db_value_is_null (&old_value[_gv_ct_Class_checked_time_idx].value) &&
-	  !db_value_is_null (&old_value[_gv_ct_Class_statistics_strategy_idx].value))
-	{
-	  db_make_datetime (&new_value[_gv_ct_Class_checked_time_idx].value,
-			    db_get_datetime (&old_value[_gv_ct_Class_checked_time_idx].value));
-	  db_make_int (&new_value[_gv_ct_Class_statistics_strategy_idx].value,
-		       db_get_int (&old_value[_gv_ct_Class_statistics_strategy_idx].value));
-	}
       created_time_idx = _gv_ct_Class_created_time_idx;
       updated_time_idx = _gv_ct_Class_updated_time_idx;
     }
@@ -4138,17 +4126,6 @@ catcls_update_or_value_updated_time (OR_VALUE * value_p)
   int updated_time_idx = OID_EQ (&value_p->id.classoid, &ct_Class.cc_classoid) ?
     _gv_ct_Class_updated_time_idx : _gv_ct_Index_updated_time_idx;
   db_sys_datetime (&value_p->sub.value[updated_time_idx].value);
-}
-
-static void
-catcls_update_or_value_class_stats_fields (OR_VALUE * value_p, unsigned int ci_time_stamp, bool with_fullscan)
-{
-  DB_VALUE timestamp_val;
-
-  db_make_timestamp (&timestamp_val, ci_time_stamp);
-
-  db_timestamp_to_datetime (&timestamp_val, &value_p->sub.value[_gv_ct_Class_checked_time_idx].value);
-  db_make_int (&value_p->sub.value[_gv_ct_Class_statistics_strategy_idx].value, with_fullscan);
 }
 
 /*
@@ -4199,7 +4176,7 @@ catcls_update_instance (THREAD_ENTRY * thread_p, OR_VALUE * value_p, OID * oid_p
 
   if (OID_EQ (class_oid_p, &ct_Class.cc_classoid) || OID_EQ (class_oid_p, &ct_Index.cc_classoid))
     {
-      catcls_copy_or_value_times_and_statistics (value_p, old_value_p);
+      catcls_copy_or_value_times (value_p, old_value_p);
     }
 
   /* update old_value */
@@ -4461,119 +4438,6 @@ error:
   return ER_FAILED;
 }
 
-int
-catcls_update_class_stats (THREAD_ENTRY * thread_p, const char *class_name, unsigned int ci_time_stamp,
-			   bool with_fullscan)
-{
-  int error = NO_ERROR;
-  OID oid;
-  OID *catalog_class_oid_p = NULL;
-  CLS_INFO *cls_info_p = NULL;
-  HFID *hfid_p = NULL;
-  HEAP_SCANCACHE scan;
-  bool is_scan_inited = false;
-  int old_chn;
-  OR_VALUE *value_p = NULL;
-  /* Read into old_record and write from record, as catcls_update_instance () does: old_record.data belongs to the
-   * scan cache, record.data is this function's malloc. Reusing one RECDES for both let the error label free a
-   * scan-cache-owned buffer when the read succeeded but the parse below did not. */
-  RECDES record = RECDES_INITIALIZER, old_record = RECDES_INITIALIZER;
-  HEAP_OPERATION_CONTEXT update_context;
-
-  error = catcls_find_oid_by_class_name (thread_p, class_name, &oid);
-  if (error != NO_ERROR)
-    {
-      goto error;
-    }
-
-  catalog_class_oid_p = &ct_Class.cc_classoid;
-  cls_info_p = catalog_get_class_info (thread_p, catalog_class_oid_p, NULL);
-  if (cls_info_p == NULL)
-    {
-      goto error;
-    }
-
-  hfid_p = &cls_info_p->ci_hfid;
-  if (heap_scancache_start_modify (thread_p, &scan, hfid_p, catalog_class_oid_p, SINGLE_ROW_UPDATE, NULL) != NO_ERROR)
-    {
-      goto error;
-    }
-
-  is_scan_inited = true;
-
-  if (heap_get_visible_version (thread_p, &oid, catalog_class_oid_p, &old_record, &scan, COPY, NULL_CHN,
-				HEAP_RECDES_CONSUME_RAW_BYTES) != S_SUCCESS)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      goto error;
-    }
-
-  old_chn = or_chn (&old_record);
-  value_p = catcls_get_or_value_from_record (thread_p, &old_record, catalog_class_oid_p);
-  if (value_p == NULL)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      goto error;
-    }
-
-  catcls_update_or_value_class_stats_fields (value_p, ci_time_stamp, with_fullscan);
-
-  record.length = catcls_guess_record_length (value_p);
-  record.area_size = record.length;
-  record.type = REC_HOME;
-  record.data = (char *) malloc (record.length);
-
-  if (record.data == NULL)
-    {
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) record.length);
-      goto error;
-    }
-
-  error = catcls_put_or_value_into_record (thread_p, value_p, old_chn + 1, &record, catalog_class_oid_p);
-  if (error != NO_ERROR)
-    {
-      goto error;
-    }
-
-  if (locator_update_index (thread_p, &record, &record, NULL, 0, &oid, catalog_class_oid_p, SINGLE_ROW_UPDATE,
-			    &scan, NULL) != NO_ERROR)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      goto error;
-    }
-
-  heap_create_update_context (&update_context, hfid_p, &oid, catalog_class_oid_p, &record, &scan, UPDATE_INPLACE_NONE);
-  if (heap_update_logical (thread_p, &update_context) != NO_ERROR)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      goto error;
-    }
-
-error:
-  if (record.data)
-    {
-      free_and_init (record.data);
-    }
-
-  if (value_p)
-    {
-      catcls_free_or_value (value_p);
-    }
-
-  if (is_scan_inited)
-    {
-      heap_scancache_end_modify (thread_p, &scan);
-    }
-
-  if (cls_info_p)
-    {
-      catalog_free_class_info_and_init (cls_info_p);
-    }
-
-  return error;
-}
-
 /*
  * catcls_update_catalog_classes () -
  *   return:
@@ -4694,20 +4558,10 @@ catcls_cache_fixed_attr_indexes (THREAD_ENTRY * thread_p)
 	{
 	  _gv_ct_Class_updated_time_idx = i;
 	}
-      else if (ct_Class_fixed_p[i].id == ct_Class.cc_atts[CT_CLASS_CHECKED_TIME_INDEX].ca_id)
-	{
-	  _gv_ct_Class_checked_time_idx = i;
-	}
-      else if (ct_Class_fixed_p[i].id == ct_Class.cc_atts[CT_CLASS_STATISTICS_STRATEGY_INDEX].ca_id)
-	{
-	  _gv_ct_Class_statistics_strategy_idx = i;
-	}
     }
 
   assert (_gv_ct_Class_created_time_idx != -1);
   assert (_gv_ct_Class_updated_time_idx != -1);
-  assert (_gv_ct_Class_checked_time_idx != -1);
-  assert (_gv_ct_Class_statistics_strategy_idx != -1);
 
   error = catalog_get_last_representation_id (thread_p, ct_Index_oid_p, &ct_Index_repr_id);
   if (error != NO_ERROR)
@@ -4759,6 +4613,8 @@ catcls_compile_catalog_classes (THREAD_ENTRY * thread_p)
   int n_atts;
   int c, a;
   HEAP_SCANCACHE scan;
+  REPR_ID repr_id;
+  DISK_REPR *repr_p;
   int error = NO_ERROR;
   bool is_scan_inited = false;
 
@@ -4827,6 +4683,31 @@ catcls_compile_catalog_classes (THREAD_ENTRY * thread_p)
       if (heap_scancache_end (thread_p, &scan) != NO_ERROR)
 	{
 	  error = ER_FAILED;
+	  goto error;
+	}
+
+      /* a database whose catalog class still has a column this build dropped: a row write would read past atts */
+      error = catalog_get_last_representation_id (thread_p, class_oid_p, &repr_id);
+      if (error != NO_ERROR)
+	{
+	  goto error;
+	}
+      repr_p = catalog_get_representation (thread_p, class_oid_p, repr_id, NULL);
+      if (repr_p == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  goto error;
+	}
+      if (repr_p->n_fixed + repr_p->n_variable != n_atts)
+	{
+	  er_log_debug (ARG_FILE_LINE, "catalog class %s has %d attributes on disk and %d in this build\n",
+			class_name_p, repr_p->n_fixed + repr_p->n_variable, n_atts);
+	  error = ER_SYSMETA_UPGRADE_REQUIRED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+      catalog_free_representation_and_init (repr_p);
+      if (error != NO_ERROR)
+	{
 	  goto error;
 	}
     }
