@@ -279,6 +279,7 @@ static int pt_resolve_dblink_check_owner_name (PARSER_CONTEXT * parser, PT_NODE 
 static void pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt);
 static PT_NODE *pt_dblink_remove_invisible_attrs (PARSER_CONTEXT * parser, PT_NODE * attr_list);
 static bool pt_dblink_spec_star_passes_invisible (const PT_NODE * spec);
+static const char *pt_next_printed_literal (const char **str, int *length);
 typedef struct
 {
   int norder;
@@ -9168,6 +9169,99 @@ pt_str_compare (const char *p, const char *q, CASE_SENSITIVENESS case_flag)
     }
 }
 
+/*
+ * pt_next_printed_literal () - find the next string literal in a printed expression
+ *   return: first byte of the literal after its opening quote, or NULL when there is none
+ *   str(in/out): position to search from; moved past the literal
+ *   length(out): length of the literal without its quotes
+ */
+static const char *
+pt_next_printed_literal (const char **str, int *length)
+{
+  const char *p = *str;
+  const char *start;
+
+  for (; *p != '\0'; p++)
+    {
+      if (*p == '[')
+	{
+	  const char *close = strchr (p + 1, ']');
+	  if (close == NULL)
+	    {
+	      break;
+	    }
+	  p = close;
+	}
+      else if (*p == '\'')
+	{
+	  start = ++p;
+	  for (; *p != '\0'; p++)
+	    {
+	      if (*p == '\'')
+		{
+		  if (p[1] != '\'')
+		    {
+		      break;
+		    }
+		  p++;
+		}
+	    }
+	  *length = (int) (p - start);
+	  *str = (*p == '\0') ? p : p + 1;
+	  return start;
+	}
+    }
+
+  *str = p + strlen (p);
+  return NULL;
+}
+
+/*
+ * pt_str_compare_print () - compare two printed expressions, ignoring case except inside string literals
+ *   return: 0 if they are the same expression, 1 if not
+ *   p(in): A printed expression
+ *   q(in): A printed expression
+ */
+int
+pt_str_compare_print (const char *p, const char *q)
+{
+  const char *p_literal, *q_literal;
+  int p_length, q_length;
+
+  if (!p && !q)
+    {
+      return 0;
+    }
+  if (!p || !q)
+    {
+      return 1;
+    }
+
+  if (intl_identifier_casecmp (p, q) != 0)
+    {
+      return 1;
+    }
+
+  if (strchr (p, '\'') == NULL)
+    {
+      return 0;
+    }
+
+  /* relies on pt_append_quoted_string () doubling quotes and pt_append_name () bracketing names */
+  do
+    {
+      p_literal = pt_next_printed_literal (&p, &p_length);
+      q_literal = pt_next_printed_literal (&q, &q_length);
+      if (p_literal == NULL || q_literal == NULL)
+	{
+	  return (p_literal == q_literal) ? 0 : 1;
+	}
+    }
+  while (p_length == q_length && memcmp (p_literal, q_literal, p_length) == 0);
+
+  return 1;
+}
+
 int
 pt_user_specified_name_compare (const char *p, const char *q)
 {
@@ -11845,7 +11939,7 @@ pt_mark_function_index_expression (PARSER_CONTEXT * parser, PT_NODE * expr, PT_B
 			      expr_str = parser_print_function_index_expr (parser, expr);
 			    }
 
-			  if (!intl_identifier_casecmp (expr_str, constraints->func_index_info->expr_str))
+			  if (pt_str_compare_print (expr_str, constraints->func_index_info->expr_str) == 0)
 			    {
 			      PT_EXPR_INFO_SET_FLAG (expr, PT_EXPR_INFO_FUNCTION_INDEX);
 			      return;

@@ -10953,7 +10953,7 @@ pt_check_single_valued_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 	      for (group = info->group_by; group; group = group->next)
 		{
 		  expr = group->info.sort_spec.expr;
-		  if (expr->node_type == PT_EXPR && pt_str_compare (node_str, expr->alias_print, CASE_INSENSITIVE) == 0)
+		  if (expr->node_type == PT_EXPR && pt_str_compare_print (node_str, expr->alias_print) == 0)
 		    {
 		      /* find matched expression */
 		      *continue_walk = PT_LIST_WALK;
@@ -15795,7 +15795,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 		    }
 		  else
 		    {
-		      if (pt_str_compare (r_str, parser_print_tree (parser, col), CASE_INSENSITIVE) == 0)
+		      if (pt_str_compare_print (r_str, parser_print_tree (parser, col)) == 0)
 			{
 			  break;	/* match */
 			}
@@ -16201,7 +16201,7 @@ pt_check_path_eq (PARSER_CONTEXT * parser, const PT_NODE * p, const PT_NODE * q)
 
 	parser->custom_print = save_custom;	/* restore */
 
-	if (pt_str_compare (p_str, q_str, CASE_INSENSITIVE))
+	if (pt_str_compare_print (p_str, q_str))
 	  {
 	    return 1;
 	  }
@@ -17297,7 +17297,7 @@ pt_check_group_concat_order_by (PARSER_CONTEXT * parser, PT_NODE * func)
 		    }
 		  else
 		    {
-		      if (pt_str_compare (r_str, parser_print_tree (parser, arg), CASE_INSENSITIVE) == 0)
+		      if (pt_str_compare_print (r_str, parser_print_tree (parser, arg)) == 0)
 			{
 			  break;	/* match */
 			}
@@ -17651,7 +17651,7 @@ pt_compare_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * expr1, PT_NODE * e
       char *str_expr = parser_print_tree (parser, expr1);
       char *str_spec_expr = parser_print_tree (parser, expr2);
 
-      if (pt_str_compare (str_expr, str_spec_expr, CASE_INSENSITIVE) == 0)
+      if (pt_str_compare_print (str_expr, str_spec_expr) == 0)
 	{
 	  /* match */
 	  return true;
@@ -19652,7 +19652,7 @@ pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_
 	  if (key->node_type == col->node_type)
 	    {
 	      if (key_str == NULL ? pt_check_path_eq (parser, key, col) == 0
-		  : pt_str_compare (key_str, parser_print_tree (parser, col), CASE_INSENSITIVE) == 0)
+		  : pt_str_compare_print (key_str, parser_print_tree (parser, col)) == 0)
 		{
 		  break;
 		}

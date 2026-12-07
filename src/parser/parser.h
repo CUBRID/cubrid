@@ -437,6 +437,7 @@ extern "C"
   extern PT_NODE *pt_bind_param_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern int pt_statement_have_methods (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern int pt_str_compare (const char *p, const char *q, CASE_SENSITIVENESS case_flag);
+  extern int pt_str_compare_print (const char *p, const char *q);
   extern int pt_user_specified_name_compare (const char *p, const char *q);
 
   extern SORT_NULLS pt_to_null_ordering (PT_NODE * sort_spec);
