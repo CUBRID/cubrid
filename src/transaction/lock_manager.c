@@ -746,6 +746,7 @@ static void lock_internal_perform_unlock_object (THREAD_ENTRY * thread_p, LK_ENT
 						 bool move_to_non2pl);
 static void lock_unlock_all_hold_list (THREAD_ENTRY * thread_p, int tran_index, LK_ENTRY ** list, int count,
 				       const char *name);
+static void lock_unlock_all_non2pl_list (THREAD_ENTRY * thread_p, int tran_index, LK_TRAN_LOCK * tran_lock);
 static void lock_report_corrupt_hold_list (THREAD_ENTRY * thread_p, int tran_index, const char *name, int count,
 					   const char *corrupt, const LK_ENTRY * entry_ptr,
 					   const LK_ENTRY_BEFORE * before, const char *key_note)
@@ -9713,6 +9714,39 @@ lock_unlock_all_hold_list (THREAD_ENTRY * thread_p, int tran_index, LK_ENTRY ** 
 	}
     }
 }
+
+/*
+ * lock_unlock_all_non2pl_list () - Remove the non-2PL entries of a transaction at its end
+ *   return: void
+ *
+ * A grant of another transaction marks an entry INCON and counts it until the entry leaves its resource, so the count
+ * is cleared once the last entry has left, not entry by entry.
+ */
+static void
+lock_unlock_all_non2pl_list (THREAD_ENTRY * thread_p, int tran_index, LK_TRAN_LOCK * tran_lock)
+{
+  LK_ENTRY *entry_ptr;
+
+  if (tran_lock->non2pl_list == NULL)
+    {
+      /* an empty list has no INCON entry, and no grant can count one */
+      return;
+    }
+
+  do
+    {
+      entry_ptr = tran_lock->non2pl_list;
+      tran_lock->non2pl_list = entry_ptr->tran_next;
+
+      assert (tran_index == entry_ptr->tran_index);
+      lock_remove_non2pl (thread_p, entry_ptr, tran_index);
+    }
+  while (tran_lock->non2pl_list != NULL);
+
+  pthread_mutex_lock (&tran_lock->non2pl_mutex);
+  tran_lock->num_incons_non2pl = 0;
+  pthread_mutex_unlock (&tran_lock->non2pl_mutex);
+}
 #endif /* SERVER_MODE */
 
 /*
@@ -9735,7 +9769,6 @@ lock_unlock_all (THREAD_ENTRY * thread_p)
 #else /* !SERVER_MODE */
   int tran_index;
   LK_TRAN_LOCK *tran_lock;
-  LK_ENTRY *entry_ptr;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_lock = &lk_Gl.tran_lock_table[tran_index];
@@ -9751,24 +9784,7 @@ lock_unlock_all (THREAD_ENTRY * thread_p)
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->inst_hold_list, tran_lock->inst_hold_count, "instance");
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->class_hold_list, tran_lock->class_hold_count, "class");
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->root_class_hold, 1, "root class");
-
-  /* remove non2pl locks */
-  while (tran_lock->non2pl_list != NULL)
-    {
-      /* remove the non2pl entry from transaction non2pl list */
-      entry_ptr = tran_lock->non2pl_list;
-      tran_lock->non2pl_list = entry_ptr->tran_next;
-
-      assert (tran_index == entry_ptr->tran_index);
-
-      /* remove the non2pl entry from resource non2pl list and free it */
-      lock_remove_non2pl (thread_p, entry_ptr, tran_index);
-    }
-
-  /* a grant of another transaction marks an entry INCON and counts it until the entry leaves its resource */
-  pthread_mutex_lock (&tran_lock->non2pl_mutex);
-  tran_lock->num_incons_non2pl = 0;
-  pthread_mutex_unlock (&tran_lock->non2pl_mutex);
+  lock_unlock_all_non2pl_list (thread_p, tran_index, tran_lock);
 
   lock_clear_deadlock_victim (tran_index);
 
