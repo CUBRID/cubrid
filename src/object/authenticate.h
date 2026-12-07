@@ -171,6 +171,7 @@ extern int au_force_write_new_auth (void);
 
 // get authenticate info of the given class mop
 extern int au_get_class_privilege (DB_OBJECT * mop, unsigned int *auth);
+extern unsigned int au_authorization_cache_version (void);
 
 /*
  * USER OPERATIONS (authenticate_access_user.cpp)

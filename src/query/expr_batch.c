@@ -2343,13 +2343,24 @@ eb_build_filter (EB_BUILD * b)
 	       * a random number would run twice on the rows the batch had already evaluated it on */
 	      return eb_decline (b, "a filter term with a side effect runs per row only");
 	    }
-	  if (expr_scan_pred_kid_runs_query (b->in->scan_pred_compiled, i))
+	  if (!b->in->page_is_copy && expr_scan_pred_kid_runs_query (b->in->scan_pred_compiled, i))
 	    {
 	      /* the chunk's rows point into the page the batch holds while the compiled filter evaluates this term
 	       * on them; a term that runs another query (a linked subquery, a list, a procedure) may open a scan on
 	       * this thread whose ordered fix lets the page go and fixes it again (page_was_unfixed), and an update
-	       * in between changes the bytes the rows point at */
+	       * in between changes the bytes the rows point at.  A cached scan's rows point into its copy of the page,
+	       * which no fix changes, and no latch is held while the term runs (heap_page_collect_visible ()) */
 	      return eb_decline (b, "a filter term runs another query while the page is held");
+	    }
+	  if (b->in->page_is_copy && expr_scan_pred_kid_runs_linked_query (b->in->scan_pred_compiled, i))
+	    {
+	      /* the batch evaluates this term on the rest of the chunk, past the row where the row path stops (LIMIT,
+	       * ROWNUM, EXISTS): a linked query that fails on such a row is left failed (XASL_FAILURE) when the chunk
+	       * goes back to the row path (eb_fallback ()), which does not run it again, so the query fails although
+	       * the row path never reaches that row; INDEX_CARDINALITY locks the class it reads to the end of the
+	       * transaction and waits behind a schema change, for such a row too.  An operator that reads storage
+	       * without a lock (the estimates) is evaluated again by the row path, so a copy takes it */
+	      return eb_decline (b, "a filter term runs a subquery or takes a lock on rows the row path may not reach");
 	    }
 	  /* evaluated per surviving row by the compiled filter itself */
 	  plan->n_row_kids++;
@@ -4666,11 +4677,12 @@ eb_load_leaf_constants (EXPR_BATCH_PLAN * plan, THREAD_ENTRY * thread_p, struct 
 	    }
 	  continue;
 	}
-      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583); an outer column slot
-       * whose runtime value differs falls back cleanly to the row path */
+      /* the constant is of the leaf's type: a host variable's is its domain's (CBRD-27583), and a precomputed
+       * subquery's value was of it when the plan was built (expr_scan_pred_node_raw_info ()); a value of another
+       * type -- a precomputed subquery's on a later open, an outer column slot's at run time -- goes to the row
+       * path, which compares it as it is */
       if (DB_VALUE_DOMAIN_TYPE (k) != leaf->k_type)
 	{
-	  assert (plan->lsrc[i].is_outer_const);
 	  return eb_fallback (plan, "a filter constant of another type");
 	}
       /* the types eb_add_raw_leaf () admits a scalar leaf for; eb_etype_of () is wider (the aggregates) */
