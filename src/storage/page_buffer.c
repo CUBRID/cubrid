@@ -6229,13 +6229,20 @@ pgbuf_is_temporary_volume (VOLID volid)
  * pgbuf_is_temporary_purpose_volume () - Find if the given permanent volume has been declared for temporary storage
  *					   purposes, by the same rule the page buffer uses to bypass the double write
  *					   buffer for its pages
- *   return: true/false (always false until the database is restarted)
+ *   return: true/false (always false until the database is restarted, and for a volume identifier that is not valid)
  *   volid(in): Volume identifier
+ *
+ * Note: Unlike pgbuf_is_temporary_volume, a volume identifier that is not valid is not an error, because the callers
+ *	 that traverse the mounted volumes may see a volume that a failed volume addition is removing.
  */
 bool
 pgbuf_is_temporary_purpose_volume (VOLID volid)
 {
-  return pgbuf_is_temporary_volume (volid);
+  if (!LOG_ISRESTARTED ())
+    {
+      return false;
+    }
+  return disk_is_temporary_purpose_volume (volid);
 }
 
 /*

@@ -1153,6 +1153,23 @@ error:
 }
 
 /*
+ * disk_is_temporary_purpose_volume () - Find if the permanent volume has temporary purposes
+ *   return: true/false (false if the volume identifier is not valid, e.g. the volume of a failed volume addition that
+ *	     was removed while the caller was traversing the mounted volumes)
+ *   volid(in): Volume identifier
+ */
+bool
+disk_is_temporary_purpose_volume (VOLID volid)
+{
+  if (disk_Cache == NULL || volid < LOG_DBFIRST_VOLID || !disk_is_valid_volid (volid))
+    {
+      return false;
+    }
+
+  return disk_get_volpurpose (volid) == DB_TEMPORARY_DATA_PURPOSE;
+}
+
+/*
  * disk_sync_if_temporary_purpose () - Synchronize the volume if it is a permanent volume with temporary purposes
  *   return: error code
  *   volid(in): Volume identifier
