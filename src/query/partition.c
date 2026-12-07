@@ -2239,11 +2239,13 @@ partition_is_reguvar_const (const PRUNING_CONTEXT * pinfo, const REGU_VARIABLE *
 
 /*
  * partition_is_volatile_opcode () - test if an operator takes a new value at each evaluation whatever its operands
- * return : true for a random number or a generated identifier
+ * return : true for a random number, a generated identifier, an assignment to a variable or a serial's next value
  * opcode (in) : operator
  *
- * Note: fetch_opcode_caches () also counts serials, variables and statistics, which keep their value for the scan
- *	 when the statement does not change them, so pruning keeps taking them for constants as before (CBRD-28561).
+ * Note: fetch_opcode_caches () also counts serials, variables and statistics. A variable read (@v), a serial's current
+ *	 value and a statistic keep their value for the scan when the statement does not change them, so pruning keeps
+ *	 taking them for constants as before. An assignment (@v := @v + 1) and a serial's next value are set by the
+ *	 statement itself at each evaluation, like a random number (CBRD-28561).
  */
 static bool
 partition_is_volatile_opcode (OPERATOR_TYPE opcode)
@@ -2256,6 +2258,8 @@ partition_is_volatile_opcode (OPERATOR_TYPE opcode)
     case T_DRANDOM:
     case T_SYS_GUID:
     case T_UUID:
+    case T_DEFINE_VARIABLE:
+    case T_NEXT_VALUE:
       return true;
     default:
       return false;
