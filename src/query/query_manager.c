@@ -2520,6 +2520,11 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
     {
       if (!is_abort && !QFILE_IS_LIST_CACHE_DISABLED && !qfile_has_no_cache_entries ())
 	{
+	  /* the invalidation frees an entry that this transaction alone uses, so end the recorded uses first */
+	  for (query_p = tran_entry_p->query_entry_list_p; query_p != NULL; query_p = query_p->next)
+	    {
+	      qmgr_end_use_of_sub_list_cache_entries (thread_p, tran_entry_p, query_p);
+	    }
 	  qmgr_clear_relative_cache_entries (thread_p, tran_entry_p);
 	}
       qmgr_free_oid_block (thread_p, tran_entry_p->modified_classes_p);
