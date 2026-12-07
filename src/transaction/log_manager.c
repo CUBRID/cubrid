@@ -17116,14 +17116,15 @@ cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_
 }
 
 int
-cdc_set_extraction_lsa (LOG_LSA * lsa)
+cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
 {
   LOG_LSA kept_from = LSA_INITIALIZER;
 
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
    * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
-   * keep it until they are known. */
-  if (LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
+   * keep it until they are known. Only a client resuming from a position it stored comes back to that history; a
+   * position found by time has none before it to protect, so it moves the kept archive like any new start. */
+  if (resumes && LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
       && cdc_first_lsa_of_archive (thread_get_thread_entry_info (), LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr),
 				   &kept_from) == NO_ERROR && LSA_LT (&kept_from, lsa))
     {
