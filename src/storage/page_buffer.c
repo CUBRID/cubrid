@@ -9072,9 +9072,50 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	}
       else
 	{
-	  /* should not timeout! */
-	  assert (r != ER_CSS_PTHREAD_COND_TIMEDOUT);
+	  /* the wait can time out when no victim is assigned within the latch timeout. on timeout, the entry lock was
+	   * already released, and the thread is normally still in a waiter queue with THREAD_ALLOC_BCB_SUSPENDED
+	   * status. lock it again before checking or changing the status. on other errors, the entry lock is still
+	   * held. */
+	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT)
+	    {
+	      thread_lock_entry (thread_p);
+	    }
 
+	  if (thread_p->resume_status == THREAD_ALLOC_BCB_RESUMED)
+	    {
+	      /* a victim was assigned at the same time as the wait ended. use it like a normal wakeup. the entry lock
+	       * must be released first, because the assigner locks the bcb before the entry. */
+	      thread_unlock_entry (thread_p);
+	      if (r != ER_CSS_PTHREAD_COND_TIMEDOUT)
+		{
+		  /* the wait function set an error on this path */
+		  er_clear ();
+		}
+
+	      bufptr = pgbuf_get_direct_victim (thread_p);
+	      if (bufptr == NULL)
+		{
+		  /* bcb was fixed again */
+		  high_priority = true;
+		  goto retry;
+		}
+	      goto end;
+	    }
+
+	  /* no victim was assigned. an interrupt or shutdown wakeup may have changed the status after the timeout. */
+	  assert (thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED
+		  || thread_p->resume_status == THREAD_RESUME_DUE_TO_INTERRUPT
+		  || thread_p->resume_status == THREAD_RESUME_DUE_TO_SHUTDOWN);
+	  if (pgbuf_Pool.direct_victims.bcb_victims[thread_p->index] != NULL)
+	    {
+	      /* not expected, since victims are assigned only to suspended threads with resumed status. unassign. */
+	      assert (false);
+	      pgbuf_bcb_update_flags (thread_p, pgbuf_Pool.direct_victims.bcb_victims[thread_p->index], 0,
+				      PGBUF_BCB_VICTIM_DIRECT_FLAG | PGBUF_BCB_INVALIDATE_DIRECT_VICTIM_FLAG);
+	      pgbuf_Pool.direct_victims.bcb_victims[thread_p->index] = NULL;
+	    }
+
+	  /* leave the suspended status under the entry lock, so assigners skip the queue entry left behind. */
 	  thread_p->resume_status = THREAD_ALLOC_BCB_RESUMED;
 	  thread_unlock_entry (thread_p);
 
