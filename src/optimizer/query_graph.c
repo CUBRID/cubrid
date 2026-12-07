@@ -8999,7 +8999,6 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
        * query of such aggregates loses nothing with that row; NVL (c, 'z') or another node's column reads a value
        * from it (CBRD-28564) */
       agg_check.spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
-      agg_check.plain = true;
       (void) parser_walk_tree (env->parser, tree->info.query.q.select.list, qo_ils_agg_arg_pre, &agg_check, NULL, NULL);
       if (agg_check.plain)
 	{
@@ -9068,9 +9067,12 @@ qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 	  QO_NODE *join_nodep = QO_ENV_NODE (env, QO_TERM_LOCATION (termp));
 
 	  /* the ON condition of a join counts only where the join drops the rows it does not match: an inner join's,
-	   * and a semi join's (an IN subquery). An outer join's does not filter its preserved rows and an anti join's
-	   * keeps the rows it does not match, as qo_classify_antijoin_terms () reads the join of a term */
-	  if (QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_INNER && QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_SEMI)
+	   * a semi join's (an IN subquery), and a LEFT OUTER JOIN's on the side it pads with NULL, the node the term is
+	   * located at, whose rows show only where the condition holds. An outer join's does not filter its preserved
+	   * rows and an anti join's keeps the rows it does not match, as qo_classify_antijoin_terms () reads the join
+	   * of a term */
+	  if (QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_INNER && QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_SEMI
+	      && !(QO_NODE_PT_JOIN_TYPE (join_nodep) == PT_JOIN_LEFT_OUTER && join_nodep == nodep))
 	    {
 	      continue;
 	    }
