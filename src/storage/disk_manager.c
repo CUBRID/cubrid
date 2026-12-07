@@ -1138,7 +1138,8 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   addr.pgptr = NULL;
 
-  /* the link must be on disk before the checkpoint passes its log record */
+  /* the link must be on disk before the system operation commits; while the server runs, a checkpoint waits for this
+   * on the extension lock (see logpb_checkpoint) so that it does not pass the log record of the link first */
   return disk_sync_if_temporary_purpose (thread_p, volid);
 
 error:
