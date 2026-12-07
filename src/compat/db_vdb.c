@@ -81,7 +81,10 @@ enum
 static struct timeb base_server_timeb = { 0, 0, 0, 0 };
 static struct timeb base_client_timeb = { 0, 0, 0, 0 };
 
+static CUB_THREAD_LOCAL unsigned int compile_env_version = 0;	/* db_compile_environment_version () */
+
 static int get_dimension_of (PT_NODE ** array);
+static bool db_may_change_compile_environment (int stmt_type);
 static DB_SESSION *db_open_local (void);
 static DB_SESSION *initialize_session (DB_SESSION * session);
 static DB_SESSION *db_open_buffer_copy_local (const char *text, size_t len);
@@ -1077,6 +1080,8 @@ db_open_local (void)
   session->kept_session_id = DB_EMPTY_SESSION;
   session->signature_plans = NULL;
   session->bind_domains_from = NULL;
+  session->stmt_cache_record = NULL;
+  session->stmt_cache_taken = false;
 
   return session;
 }
@@ -1180,6 +1185,100 @@ db_open_buffer (const char *buffer)
   session = db_open_buffer_local (buffer);
 
   return session;
+}
+
+/*
+ * db_open_buffer_copy() - db_open_buffer() of a copy of the text its parser owns, for a compilation that outlives
+ *    the buffer (one the statement cache keeps)
+ * return:new DB_SESSION
+ * buffer(in) : contains query text to be compiled
+ */
+DB_SESSION *
+db_open_buffer_copy (const char *buffer)
+{
+  CHECK_1ARG_NULL (buffer);
+  CHECK_CONNECT_NULL ();
+
+  return db_open_buffer_copy_local (buffer, strlen (buffer));
+}
+
+/*
+ * db_may_change_compile_environment () - whether a statement may change how later ones compile when it runs (SET,
+ *   PREPARE, DDL, ...). A statement that a stored function runs is judged here on its own, not with its caller.
+ */
+static bool
+db_may_change_compile_environment (int stmt_type)
+{
+  switch (stmt_type)
+    {
+    case CUBRID_STMT_SELECT:
+    case CUBRID_STMT_SELECT_UPDATE:
+    case CUBRID_STMT_INSERT:
+    case CUBRID_STMT_UPDATE:
+    case CUBRID_STMT_DELETE:
+    case CUBRID_STMT_MERGE:
+    case CUBRID_STMT_CALL:
+    case CUBRID_STMT_COMMIT_WORK:
+    case CUBRID_STMT_ROLLBACK_WORK:
+    case CUBRID_STMT_SAVEPOINT:
+      /* read a setting, or assign a session variable or :x, which no kept compilation takes in */
+    case CUBRID_STMT_GET_ISO_LVL:
+    case CUBRID_STMT_GET_TIMEOUT:
+    case CUBRID_STMT_GET_OPT_LVL:
+    case CUBRID_STMT_GET_TRIGGER:
+    case CUBRID_STMT_GET_STATS:
+    case CUBRID_STMT_EVALUATE:
+    case CUBRID_STMT_DO:
+    case CUBRID_STMT_SET_SESSION_VARIABLES:
+    case CUBRID_STMT_DROP_SESSION_VARIABLES:
+      return false;
+    default:
+      return true;
+    }
+}
+
+/*
+ * db_compile_environment_version () - changes when this thread runs a statement that may change how later ones compile
+ *   (db_may_change_compile_environment ()): a compilation kept from before (the statement cache) is no longer valid
+ */
+unsigned int
+db_compile_environment_version (void)
+{
+  return compile_env_version;
+}
+
+/* the values bound to the user's host variables and the copies of them that derived positions hold, as before the
+ * first bind; the auto-parameterized constants are the statement's own */
+static void
+db_clear_parser_bind_values (PARSER_CONTEXT * parser)
+{
+  if (parser->host_variables == NULL)
+    {
+      return;
+    }
+  for (int i = 0; i < parser->host_var_count + parser->auto_param_count; i++)
+    {
+      if (i < parser->host_var_count || pt_is_derived_host_var (parser, i))
+	{
+	  pr_clear_value (&parser->host_variables[i]);
+	}
+    }
+  parser->flag.set_host_var = 0;
+}
+
+/*
+ * db_clear_bind_values () - free the values of the last execution of a compilation and of its other bind type
+ *   signatures, which a compilation kept for later (the statement cache) would hold, however large, until it is
+ *   used again; the next execution binds its own (db_push_values ())
+ */
+void
+db_clear_bind_values (DB_SESSION * session)
+{
+  db_clear_parser_bind_values (session->parser);
+  for (DB_SESSION * plan = session->signature_plans; plan != NULL; plan = plan->next)
+    {
+      db_clear_parser_bind_values (plan->parser);
+    }
 }
 
 
@@ -1680,6 +1779,7 @@ db_compile_statement_local (DB_SESSION * session)
   statement->flag.use_plan_cache = 0;
   parser->flag.needs_bound_hostvar = 0;
   parser->flag.regu_has_sp_call = 0;
+  parser->flag.expanded_vclass = 0;
   statement->flag.use_query_cache = 0;
 
   statement->flag.is_system_generated_stmt = parser->flag.is_system_generated_stmt;
@@ -3442,6 +3542,11 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   pt_reset_error (parser);
 
   stmt_type = db_get_statement_type (session, stmt_ndx + 1);
+  /* before it runs: one that fails after it changed some settings counts too */
+  if (db_may_change_compile_environment (stmt_type))
+    {
+      compile_env_version++;
+    }
   if (sp_stmt_category_of (statement, (PT_NODE_TYPE) stmt_type) == SP_STMT_TCL)
     {
       err = sp_check_statement_allowed (SP_STMT_TCL, stmt_type);
@@ -3666,8 +3771,11 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
       /* now, execute the statement by calling do_execute_statement() */
       err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+      /* a session the statement cache handed out runs as a new compilation would: its XASL may have left the cache
+       * since its last execution */
       if (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
-	    || err == ER_QPROC_RESULT_CACHE_INVALID) && session->stage[stmt_ndx] == StatementPreparedStage)
+	    || err == ER_QPROC_RESULT_CACHE_INVALID)
+	   && (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
 	  || (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED && session->stage[stmt_ndx] == StatementExecutedStage))
 	{
 	  /* The cache entry was deleted before 'execute' */
@@ -3809,6 +3917,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 
   /* so now, the statement is executed */
   session->stage[stmt_ndx] = StatementExecutedStage;
+  session->stmt_cache_taken = false;
 
   /* execution succeeded, maybe. process result of the query */
   if (result && !(err < 0))
@@ -6177,6 +6286,7 @@ db_close_session_local (DB_SESSION * session)
   pt_free_orphans (session->parser);
   parser_free_parser (session->parser);
 
+  free_and_init (session->stmt_cache_record);
   free_and_init (session);
 }
 
