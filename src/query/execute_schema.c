@@ -16207,6 +16207,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
       /* free previous function index info */
       sm_free_function_index_info (fi_info);
       free_and_init (fi_info);
+      constr->func_index_info = NULL;
     }
   else
     {
@@ -16231,6 +16232,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (TP_DOMAIN));
+	  sm_free_function_index_info (fi_info_ws);
 	  db_ws_free (fi_info_ws);
 	  goto error;
 	}
@@ -16246,6 +16248,7 @@ do_recreate_func_index_constr (PARSER_CONTEXT * parser, SM_CONSTRAINT_INFO * con
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_FUNCTION_INFO));
+	  sm_free_function_index_info (fi_info_ws);
 	  db_ws_free (fi_info_ws);
 	  goto error;
 	}
