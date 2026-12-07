@@ -2050,8 +2050,8 @@ qo_cast_compare_const (PARSER_CONTEXT * parser, PT_NODE * attr, PT_NODE * val)
       return NULL;
     }
 
-  /* folded, the value would print in fewer digits than it has, and a statement that differs only in the literal
-   * would share the cached plan */
+  /* folded alone, the value would print in fewer digits than it has and statements that differ only in the literal
+   * would share the cached plan; qo_let_const_cast_terms_fold () lets a comparison of constants fold whole */
   PT_EXPR_INFO_CLEAR_FLAG (cast, PT_EXPR_INFO_CAST_SHOULD_FOLD);
   cast->flag.auto_param_cast_arg = 1;
 
@@ -2102,7 +2102,7 @@ qo_check_const_cast_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
       break;
     case PT_EXPR:
       if (PT_IS_NUMBERING_AFTER_EXECUTION (node->info.expr.op) || PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op)
-	  || PT_IS_SERIAL (node->info.expr.op) || PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node))
+	  || PT_IS_EXPR_NODE_WITH_NON_PUSHABLE (node))
 	{
 	  info->not_const = true;
 	}
@@ -2132,26 +2132,59 @@ qo_check_const_cast_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 }
 
 /*
- * qo_set_cast_should_fold_pre () - let the casts of substituted literals fold
- *   return: node
- *   parser(in):
- *   node(in):
- *   arg(in):
- *   continue_walk(in/out):
+ * qo_let_cast_fold () - let node fold if it is a cast of a substituted literal
+ *   return: void
+ *   node(in/out): operand of a comparison, or NULL
  */
-static PT_NODE *
-qo_set_cast_should_fold_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+static void
+qo_let_cast_fold (PT_NODE * node)
 {
-  if (qo_is_foldable_compare_cast (node))
+  if (node != NULL && qo_is_foldable_compare_cast (node))
     {
       PT_EXPR_INFO_SET_FLAG (node, PT_EXPR_INFO_CAST_SHOULD_FOLD);
     }
-
-  return node;
 }
 
 /*
- * qo_let_const_cast_pred_fold () - let a predicate of constants alone fold the casts of substituted literals in it
+ * qo_let_operand_casts_fold () - let the casts of substituted literals fold that an operand of a comparison compares
+ *   return: void
+ *   operand(in/out): operand of a comparison, or NULL
+ */
+static void
+qo_let_operand_casts_fold (PT_NODE * operand)
+{
+  PT_NODE *node;
+
+  if (operand == NULL)
+    {
+      return;
+    }
+
+  if (operand->node_type == PT_EXPR && pt_is_between_range_op (operand->info.expr.op))
+    {
+      for (node = operand; node != NULL; node = node->or_next)
+	{
+	  qo_let_cast_fold (node->info.expr.arg1);
+	  qo_let_cast_fold (node->info.expr.arg2);
+	}
+    }
+  else if (operand->node_type == PT_FUNCTION
+	   && (operand->info.function.function_type == F_SET || operand->info.function.function_type == F_MULTISET
+	       || operand->info.function.function_type == F_SEQUENCE))
+    {
+      for (node = operand->info.function.arg_list; node != NULL; node = node->next)
+	{
+	  qo_let_cast_fold (node);
+	}
+    }
+  else
+    {
+      qo_let_cast_fold (operand);
+    }
+}
+
+/*
+ * qo_let_const_cast_pred_fold () - let a comparison of constants alone fold the substituted casts it compares
  *   return: void
  *   parser(in):
  *   pred(in/out): a term or a disjunct of a CNF list, or an operand of a factor pt_cnf_where () kept whole
@@ -2162,7 +2195,7 @@ qo_let_const_cast_pred_fold (PARSER_CONTEXT * parser, PT_NODE * pred)
   QO_CONST_CAST_INFO info = { false, false };
   PT_NODE *next, *or_next;
 
-  if (pred == NULL || pred->node_type != PT_EXPR)
+  if (pred->node_type != PT_EXPR)
     {
       return;
     }
@@ -2180,9 +2213,12 @@ qo_let_const_cast_pred_fold (PARSER_CONTEXT * parser, PT_NODE * pred)
   pred->or_next = NULL;
 
   (void) parser_walk_tree (parser, pred, qo_check_const_cast_pre, &info, NULL, NULL);
-  if (info.has_cast && !info.not_const)
+  /* a cast under arithmetic or a function would compute in the type of the column at compile time and could overflow
+   * where no row is read */
+  if (info.has_cast && !info.not_const && (pt_is_comp_op (pred->info.expr.op) || pred->info.expr.op == PT_NOT_BETWEEN))
     {
-      (void) parser_walk_tree (parser, pred, qo_set_cast_should_fold_pre, NULL, NULL, NULL);
+      qo_let_operand_casts_fold (pred->info.expr.arg1);
+      qo_let_operand_casts_fold (pred->info.expr.arg2);
     }
 
   pred->next = next;
@@ -2249,11 +2285,13 @@ qo_is_same_type_equality (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * att
 {
   PT_NODE *arg1, *arg2, *name, *other;
 
-  if (attr->node_type != PT_NAME || term->node_type != PT_EXPR || term->or_next != NULL
-      || term->info.expr.op != PT_EQ || (arg1 = term->info.expr.arg1) == NULL || (arg2 = term->info.expr.arg2) == NULL)
+  if (term->node_type != PT_EXPR || term->or_next != NULL || term->info.expr.op != PT_EQ)
     {
       return false;
     }
+
+  arg1 = term->info.expr.arg1;
+  arg2 = term->info.expr.arg2;
 
   if (pt_name_equal (parser, arg1, attr))
     {
