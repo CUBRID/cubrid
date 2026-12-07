@@ -1250,23 +1250,24 @@ logwr_bgarv_catch_up (void)
 /*
  * logwr_flush_header_page -
  *
- * return:
+ * return: false if writing or synchronizing the header failed (the error is set), true otherwise
  *   do_sync(in): synchronize the active log after writing the header. The header of an active log that has never
  *                been synchronized is synchronized regardless.
  * Note: A header written without do_sync reaches the disk with the next synchronization of the active log (the
  *       next flush of append pages, or the dismount at finalization). Until then the header on disk lags behind,
  *       which is safe: a restart requests the pages after the older append_lsa again.
  */
-void
+bool
 logwr_flush_header_page (bool do_sync)
 {
   LOG_PAGEID logical_pageid;
   LOG_PHY_PAGEID phy_pageid;
   int nbytes;
+  bool flushed = true;
 
   if (logwr_Gl.loghdr_pgptr == NULL)
     {
-      return;
+      return true;
     }
 
   logwr_Gl.hdr.is_shutdown = true;
@@ -1291,6 +1292,7 @@ logwr_flush_header_page (bool do_sync)
 		    FILEIO_WRITE_NO_COMPENSATE_WRITE) == NULL
       || (do_sync && fileio_synchronize (NULL, logwr_Gl.append_vdes, logwr_Gl.active_name, false) == NULL_VOLDES))
     {
+      flushed = false;
 
       if (er_errid () == ER_IO_WRITE_OUT_OF_SPACE)
 	{
@@ -1326,6 +1328,8 @@ logwr_flush_header_page (bool do_sync)
   logwr_er_log ("logwr_flush_header_page, ha_server_state=%s, ha_file_status=%s\n",
 		css_ha_server_state_string ((HA_SERVER_STATE) logwr_Gl.hdr.ha_server_state),
 		logwr_log_ha_filestat_to_string ((LOG_HA_FILESTAT) logwr_Gl.hdr.ha_file_status));
+
+  return flushed;
 }
 
 /*
@@ -1683,9 +1687,11 @@ logwr_write_log_pages (void)
    * that tells how far they are valid has to be on the disk too. The semisync mode is kept as durable as the sync mode.
    * In the async mode the header reaches the disk with the next flush, which is safe while it records no more than
    * the pages on the disk; a batch sent again from an earlier page makes the header on disk record more, so it is
-   * written in every mode. */
-  logwr_flush_header_page (logwr_Gl.mode != LOGWR_MODE_ASYNC || logwr_active_hdr_sync_pending);
-  logwr_active_hdr_sync_pending = false;
+   * written in every mode, and again with the next batch if it fails. */
+  if (logwr_flush_header_page (logwr_Gl.mode != LOGWR_MODE_ASYNC || logwr_active_hdr_sync_pending))
+    {
+      logwr_active_hdr_sync_pending = false;
+    }
 
   /* The pages to flush are already cleared, so nothing is left to write again when this fails. */
   error = logwr_bgarv_catch_up ();

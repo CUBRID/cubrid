@@ -121,7 +121,7 @@ struct logwr_global
 	 && (logwr_Gl.hdr.eof_lsa.load ().pageid < (append_pageid)))
 
 extern LOGWR_GLOBAL logwr_Gl;
-extern void logwr_flush_header_page (bool do_sync);
+extern bool logwr_flush_header_page (bool do_sync);
 extern int logwr_write_log_pages (void);
 extern int logwr_set_hdr_and_flush_info (void);
 #if !defined(WINDOWS)
