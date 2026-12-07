@@ -9761,13 +9761,14 @@ lock_unlock_all (THREAD_ENTRY * thread_p)
 
       assert (tran_index == entry_ptr->tran_index);
 
-      if (entry_ptr->granted_mode == INCON_NON_TWO_PHASE_LOCK)
-	{
-	  tran_lock->num_incons_non2pl -= 1;
-	}
       /* remove the non2pl entry from resource non2pl list and free it */
       lock_remove_non2pl (thread_p, entry_ptr, tran_index);
     }
+
+  /* a grant of another transaction marks an entry INCON and counts it until the entry leaves its resource */
+  pthread_mutex_lock (&tran_lock->non2pl_mutex);
+  tran_lock->num_incons_non2pl = 0;
+  pthread_mutex_unlock (&tran_lock->non2pl_mutex);
 
   lock_clear_deadlock_victim (tran_index);
 
