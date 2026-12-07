@@ -101,6 +101,30 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+#if defined (SERVER_MODE)
+/*
+ * A string or an integer list that prm_set_string_value () or prm_set_integer_list_value () replaced in the server:
+ * by SET SYSTEM PARAMETERS, or by a later load at boot. Other threads read these values without a lock: they load
+ * the pointer and then read the memory it points to (sysprm_find_fi_code_in_integer_list (),
+ * sysprm_find_err_in_integer_list (), the callers of prm_get_string_value ()). The replaced value is therefore kept
+ * until sysprm_final (), so a pointer that a reader has loaded stays readable. The paths that reset a value at boot
+ * (prm_set_default_internal (), prm_tune_parameters ()) still free it at once: no other thread runs then.
+ */
+typedef struct sysprm_replaced_value SYSPRM_REPLACED_VALUE;
+struct sysprm_replaced_value
+{
+  SYSPRM_REPLACED_VALUE *next;
+  void *value;
+};
+
+static SYSPRM_REPLACED_VALUE *sysprm_Replaced_values = NULL;
+/* The setters hold it from reading the old value to keeping it, so that two changes of one parameter at the same
+ * time do not both keep the same old value. */
+/* *INDENT-OFF* */
+static std::mutex sysprm_Replaced_values_mutex;
+/* *INDENT-ON* */
+#endif /* SERVER_MODE */
+
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
@@ -6325,6 +6349,8 @@ static char *sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM
 static bool prm_set_default_internal (SYSPRM_PARAM * prm);
 static int sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag, bool duplicate);
 static const int *sysprm_find_shared_system_parameter (SYSPRM_PARAM * prm);
+static void sysprm_release_replaced_value (void *value);
+static void sysprm_free_replaced_values (void);
 
 #if defined (SERVER_MODE) || (defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER))
 static SYSPRM_ERR sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VALUE value);
@@ -10666,6 +10692,8 @@ sysprm_final (void)
       prm->dynamic_flag = 0;
     }
 
+  sysprm_free_replaced_values ();
+
   prm_file_has_been_loaded.clear ();
 }
 
@@ -11516,9 +11544,15 @@ prm_set_string_value (PARAM_ID prm_id, char *value)
   }
 #endif
 
+#if defined (SERVER_MODE)
+  /* from reading the old value to keeping it: two changes at the same time must not take the same old value */
+  std::lock_guard < std::mutex > lock (sysprm_Replaced_values_mutex);
+#endif /* SERVER_MODE */
+  char *old_value = NULL;
+
   if (PRM_IS_ALLOCATED (GET_PRM (prm_id)))
     {
-      free_and_init (PRM_GET_STRING (GET_PRM (prm_id)->value));
+      old_value = PRM_GET_STRING (GET_PRM (prm_id)->value);
       PRM_CLEAR_BIT (PRM_ALLOCATED, (GET_PRM (prm_id)->dynamic_flag));
     }
   PRM_GET_STRING (GET_PRM (prm_id)->value) = value;
@@ -11526,6 +11560,7 @@ prm_set_string_value (PARAM_ID prm_id, char *value)
     {
       PRM_SET_BIT (PRM_ALLOCATED, (GET_PRM (prm_id)->dynamic_flag));
     }
+  sysprm_release_replaced_value (old_value);	/* in the server, the caller holds sysprm_Replaced_values_mutex */
 
   sysprm_update_flag_different (GET_PRM (prm_id));
 }
@@ -11556,9 +11591,15 @@ prm_set_integer_list_value (PARAM_ID prm_id, int *value)
   }
 #endif
 
+#if defined (SERVER_MODE)
+  /* from reading the old value to keeping it: two changes at the same time must not take the same old value */
+  std::lock_guard < std::mutex > lock (sysprm_Replaced_values_mutex);
+#endif /* SERVER_MODE */
+  int *old_value = NULL;
+
   if (PRM_IS_ALLOCATED (GET_PRM (prm_id)))
     {
-      free_and_init (PRM_GET_INTEGER_LIST (GET_PRM (prm_id)->value));
+      old_value = PRM_GET_INTEGER_LIST (GET_PRM (prm_id)->value);
       PRM_CLEAR_BIT (PRM_ALLOCATED, (GET_PRM (prm_id)->dynamic_flag));
     }
   PRM_GET_INTEGER_LIST (GET_PRM (prm_id)->value) = value;
@@ -11566,8 +11607,65 @@ prm_set_integer_list_value (PARAM_ID prm_id, int *value)
     {
       PRM_SET_BIT (PRM_ALLOCATED, (GET_PRM (prm_id)->dynamic_flag));
     }
+  sysprm_release_replaced_value (old_value);	/* in the server, the caller holds sysprm_Replaced_values_mutex */
 
   sysprm_update_flag_different (GET_PRM (prm_id));
+}
+
+/*
+ * sysprm_release_replaced_value () - release the value that a parameter held before it was changed
+ *
+ * return     : void
+ * value (in) : the replaced string or integer list; NULL does nothing
+ *
+ * NOTE: in the server, another thread may have loaded the pointer just before the change and still read it, so
+ *	 the value is kept until sysprm_final (). The caller holds sysprm_Replaced_values_mutex from reading the
+ *	 value out of the parameter to this call.
+ */
+static void
+sysprm_release_replaced_value (void *value)
+{
+  if (value == NULL)
+    {
+      return;
+    }
+
+#if defined (SERVER_MODE)
+  SYSPRM_REPLACED_VALUE *node = (SYSPRM_REPLACED_VALUE *) malloc (sizeof (SYSPRM_REPLACED_VALUE));
+  if (node == NULL)
+    {
+      /* do not free it: a reader may still use it */
+      return;
+    }
+
+  node->value = value;
+  node->next = sysprm_Replaced_values;
+  sysprm_Replaced_values = node;
+#else /* SERVER_MODE */
+  free_and_init (value);
+#endif /* !SERVER_MODE */
+}
+
+/*
+ * sysprm_free_replaced_values () - free the values kept by sysprm_release_replaced_value ()
+ *
+ * return : void
+ */
+static void
+sysprm_free_replaced_values (void)
+{
+#if defined (SERVER_MODE)
+  SYSPRM_REPLACED_VALUE *node;
+  std::lock_guard < std::mutex > lock (sysprm_Replaced_values_mutex);
+
+  while (sysprm_Replaced_values != NULL)
+    {
+      node = sysprm_Replaced_values;
+      sysprm_Replaced_values = node->next;
+      free_and_init (node->value);
+      free_and_init (node);
+    }
+#endif /* SERVER_MODE */
 }
 
 /*
