@@ -314,7 +314,7 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 	    }
 
 	  gcard = set_cardinality (direct_groups);
-	  for (g = 0; g < gcard && !error; g++)
+	  for (g = 0; g < gcard; g++)
 	    {
 	      if (set_get_element (direct_groups, g, &gvalue) != NO_ERROR)
 		{
@@ -326,8 +326,8 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 		  continue;
 		}
 
-	      error = obj_get (db_get_object (&gvalue), "name", &value);
-	      if (error != NO_ERROR)
+	      /* skip a group whose name cannot be read, as the other failures here do */
+	      if (obj_get (db_get_object (&gvalue), "name", &value) != NO_ERROR)
 		{
 		  continue;
 		}
@@ -337,6 +337,7 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 	      if (gname != NULL)
 		{
 		  output_ctx ("ALTER USER [%s] ADD MEMBERS [%s];\n", gname, uname);
+		  ws_free_string_and_init (gname);
 		}
 	    }
 
@@ -344,11 +345,6 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 	  if (uname != NULL)
 	    {
 	      ws_free_string_and_init (uname);
-	    }
-
-	  if (gname != NULL)
-	    {
-	      ws_free_string_and_init (gname);
 	    }
 	}
       while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS);
