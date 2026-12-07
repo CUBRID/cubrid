@@ -42,6 +42,10 @@ extern int bridge_la_fail_repl_item (int item_type, bool skip);
 extern bool bridge_la_skip_rest_of_oos_row (int item_type);
 extern void bridge_la_set_unflushed (int num_unflushed, bool pending_oos_flush, unsigned long insert_counter);
 extern void bridge_la_get_unflushed (int *num_unflushed, bool *pending_oos_flush, unsigned long *insert_counter);
+extern int bridge_la_init_recdes_pool (int page_size, int num_recdes);
+extern void bridge_la_clear_recdes_pool ();
+extern RECDES *bridge_la_assign_recdes_from_pool ();
+extern void bridge_la_get_recdes_pool (int *num_assigned, int *num_extras);
 
 namespace
 {
@@ -86,18 +90,19 @@ namespace
       void TearDown () override
       {
 	__gv_loc_repl.ws_clear_all_repl_objs ();
+	bridge_la_clear_recdes_pool ();
 	bridge_la_set_apply (false, false);
 	bridge_la_set_unflushed (0, false, 0);
       }
 
       /* an unflushed repl object, as la_repl_add_object () adds it */
-      void add_repl_obj (int operation)
+      void add_repl_obj (int operation, RECDES *recdes = NULL)
       {
 	OID class_oid = { 1, 1, 0 };
 	char pkey[] = "pkey";
 	char metadata[] = "";
 
-	ASSERT_EQ (__gv_loc_repl.ws_add_to_repl_obj_list (&class_oid, pkey, sizeof (pkey), metadata, 0, NULL, operation,
+	ASSERT_EQ (__gv_loc_repl.ws_add_to_repl_obj_list (&class_oid, pkey, sizeof (pkey), metadata, 0, recdes, operation,
 		   false, NULL, 0, false), NO_ERROR);
       }
 
@@ -281,6 +286,96 @@ TEST_F (oos_repl_retry, SkippedRowEndsAtItsUpdatedHeapRecordOrWithoutOne)
   bridge_la_set_apply (false, true);
   EXPECT_FALSE (bridge_la_skip_rest_of_oos_row (RVREPL_DATA_DELETE));
   EXPECT_FALSE (get_apply ().skip_oos_row);
+}
+
+/* a long transaction keeps one row unflushed and skips many rows with OOS values: the recdes of their OOS items go
+ * back to the pool, or they would stay assigned up to the flush at the end of the transaction */
+TEST_F (oos_repl_retry, SkippedRowsGiveTheRecdesOfTheirOosItemsBack)
+{
+  const int num_recdes = 200;	/* LA_MAX_UNFLUSHED_REPL_ITEMS */
+  int num_assigned, num_extras;
+
+  ASSERT_EQ (bridge_la_init_recdes_pool (16 * 1024, num_recdes), NO_ERROR);
+  add_repl_obj (LC_FLUSH_INSERT, bridge_la_assign_recdes_from_pool ());	/* a row that stays unflushed */
+
+  for (int row = 0; row < num_recdes + 100; row++)
+    {
+      /* the heap record is skipped */
+      add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());
+      add_repl_obj (LC_FLUSH_REUSE_OOS);
+      bridge_la_set_unflushed (3, true, 2);
+      ASSERT_NE (bridge_la_fail_repl_item (RVREPL_DATA_INSERT, true), NO_ERROR);
+
+      /* an OOS item is skipped after another one of its row */
+      add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());
+      bridge_la_set_unflushed (2, true, 2);
+      bridge_la_set_apply (false, false);
+      ASSERT_NE (bridge_la_fail_repl_item (RVREPL_OOS_INSERT, true), NO_ERROR);
+    }
+
+  unflushed u = get_unflushed ();
+  EXPECT_EQ (u.num_unflushed, 1);
+  EXPECT_EQ (u.insert_counter, 1UL);
+  bridge_la_get_recdes_pool (&num_assigned, &num_extras);
+  EXPECT_EQ (num_assigned, 1);
+  EXPECT_EQ (num_extras, 0);
+  EXPECT_EQ (take_repl_ops (), (std::vector<int> { LC_FLUSH_INSERT }));
+}
+
+/* the OOS items of a skipped row give their recdes back the last one first: the extras, then the slots of the pool */
+TEST_F (oos_repl_retry, SkippedRowGivesItsRecdesBackTheLastOneFirst)
+{
+  int num_assigned, num_extras;
+
+  ASSERT_EQ (bridge_la_init_recdes_pool (16 * 1024, 4), NO_ERROR);
+  add_repl_obj (LC_FLUSH_INSERT, bridge_la_assign_recdes_from_pool ());	/* a row that stays unflushed */
+  RECDES *first_oos = bridge_la_assign_recdes_from_pool ();
+  add_repl_obj (LC_FLUSH_INSERT_OOS, first_oos);
+  add_repl_obj (LC_FLUSH_REUSE_OOS);
+  add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());
+  add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());	/* the last slot of the pool */
+  add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());	/* extras */
+  add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());
+  bridge_la_get_recdes_pool (&num_assigned, &num_extras);
+  ASSERT_EQ (num_assigned, 4);
+  ASSERT_EQ (num_extras, 2);
+  bridge_la_set_unflushed (7, true, 6);
+
+  EXPECT_NE (bridge_la_fail_repl_item (RVREPL_DATA_INSERT, true), NO_ERROR);
+
+  bridge_la_get_recdes_pool (&num_assigned, &num_extras);
+  EXPECT_EQ (num_assigned, 1);
+  EXPECT_EQ (num_extras, 0);
+  unflushed u = get_unflushed ();
+  EXPECT_EQ (u.num_unflushed, 1);
+  EXPECT_EQ (u.insert_counter, 1UL);
+
+  /* the next item takes the slot right after the one of the unflushed row */
+  EXPECT_EQ (bridge_la_assign_recdes_from_pool (), first_oos);
+}
+
+/* the rows kept unflushed keep their recdes, extras included */
+TEST_F (oos_repl_retry, SkippedRowGivesBackOnlyItsOwnRecdes)
+{
+  int num_assigned, num_extras;
+
+  ASSERT_EQ (bridge_la_init_recdes_pool (16 * 1024, 2), NO_ERROR);
+  add_repl_obj (LC_FLUSH_INSERT, bridge_la_assign_recdes_from_pool ());
+  add_repl_obj (LC_FLUSH_INSERT, bridge_la_assign_recdes_from_pool ());
+  add_repl_obj (LC_FLUSH_INSERT, bridge_la_assign_recdes_from_pool ());	/* an extra */
+  add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());
+  add_repl_obj (LC_FLUSH_INSERT_OOS, bridge_la_assign_recdes_from_pool ());
+  bridge_la_set_unflushed (5, true, 5);
+
+  EXPECT_NE (bridge_la_fail_repl_item (RVREPL_DATA_INSERT, true), NO_ERROR);
+
+  bridge_la_get_recdes_pool (&num_assigned, &num_extras);
+  EXPECT_EQ (num_assigned, 2);
+  EXPECT_EQ (num_extras, 1);
+  unflushed u = get_unflushed ();
+  EXPECT_EQ (u.num_unflushed, 3);
+  EXPECT_EQ (u.insert_counter, 3UL);
+  EXPECT_EQ (take_repl_ops (), (std::vector<int> { LC_FLUSH_INSERT, LC_FLUSH_INSERT, LC_FLUSH_INSERT }));
 }
 
 int

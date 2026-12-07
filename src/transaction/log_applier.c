@@ -2514,7 +2514,8 @@ la_assign_recdes_from_pool (void)
  * la_assign_extra_recdes() - get a recdes from outside the pool
  *   return: a recdes having area with size of db page size, or NULL
  *
- * Note: the recdes is freed by la_release_recdes_pool () after the flush.
+ * Note: the recdes is freed by la_release_recdes_pool () after the flush, or by la_return_recdes_to_pool () when no
+ *       repl object takes it (a failed item, an OOS item of a skipped row).
  */
 static RECDES *
 la_assign_extra_recdes (void)
@@ -2557,7 +2558,8 @@ la_free_extra_recdes (LA_RECDES_EXTRA * extra)
 
 /*
  * la_return_recdes_to_pool() - give back the recdes that la_assign_recdes_from_pool () assigned last
- *   recdes(in): the recdes of an item that failed; no repl object points to it
+ *   recdes(in): the recdes of an item that failed, or of an OOS item of a skipped row (la_skip_oos_row_item ());
+ *		 no repl object points to it
  *
  * Note: an item applied again after a failure (la_retry_on_error ()) then takes the same recdes of the pool,
  * or a new one from outside the pool in place of the freed one.
@@ -7226,13 +7228,14 @@ la_apply_statement_log (LA_ITEM * item)
  *       record are freed, or the next flush would send them without a heap record, or with the heap record of
  *       another row. A skipped OOS item would leave the heap record without its OOS value, so the rest of the row
  *       is skipped as well (la_skip_rest_of_oos_row ()).
- *       The recdes of the freed OOS items stay assigned until the flush releases the pool; no repl object points
- *       to them.
+ *       The recdes of the freed OOS items go back to the pool, or a long transaction that keeps a row unflushed
+ *       and skips many rows would hold them up to its end: no flush comes before LA_MAX_UNFLUSHED_REPL_ITEMS items
+ *       wait. They are the recdes assigned last, so they go back the last one first.
  */
 static void
 la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
 {
-  int num_freed, num_inserts;
+  WS_REPL_OBJ *obj, *next_obj;
 
   if (item->log_type != LOG_REPLICATION_DATA)
     {
@@ -7260,9 +7263,20 @@ la_skip_oos_row_item (LA_APPLY * apply, LA_ITEM * item)
     }
 
   apply->need_oos_rebuild = false;
-  num_freed = __gv_loc_repl.ws_free_trailing_oos_repl_objs (&num_inserts);
-  la_Info.num_unflushed -= num_freed;
-  la_Info.insert_counter -= num_inserts;
+  for (obj = __gv_loc_repl.ws_detach_trailing_oos_repl_objs (); obj != NULL; obj = next_obj)
+    {
+      next_obj = obj->next;
+      if (obj->recdes != NULL)
+	{
+	  la_return_recdes_to_pool (obj->recdes);
+	}
+      if (obj->operation == LC_FLUSH_INSERT_OOS)
+	{
+	  la_Info.insert_counter--;
+	}
+      la_Info.num_unflushed--;
+      __gv_loc_repl.ws_free_repl_obj (obj);
+    }
   la_Info.pending_oos_flush = false;
 }
 
@@ -7426,6 +7440,38 @@ bridge_la_get_unflushed (int *num_unflushed, bool * pending_oos_flush, unsigned 
   *num_unflushed = la_Info.num_unflushed;
   *pending_oos_flush = la_Info.pending_oos_flush;
   *insert_counter = la_Info.insert_counter;
+}
+
+int
+bridge_la_init_recdes_pool (int page_size, int num_recdes)
+{
+  return la_init_recdes_pool (page_size, num_recdes);
+}
+
+void
+bridge_la_clear_recdes_pool (void)
+{
+  la_clear_recdes_pool ();
+}
+
+/* the recdes of an item applied: la_apply_*_log () takes it from the pool */
+RECDES *
+bridge_la_assign_recdes_from_pool (void)
+{
+  return la_assign_recdes_from_pool ();
+}
+
+void
+bridge_la_get_recdes_pool (int *num_assigned, int *num_extras)
+{
+  LA_RECDES_EXTRA *extra;
+
+  *num_assigned = la_recdes_pool.num_assigned;
+  *num_extras = 0;
+  for (extra = la_recdes_pool.extras; extra != NULL; extra = extra->next)
+    {
+      (*num_extras)++;
+    }
 }
 #endif
 
