@@ -11899,7 +11899,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   bool is_scancache_started = false;
   bool is_attrinfo_started = false;
   bool is_bt_checkscan_started = false;
-  bool is_heap_counted = true;	/* Step 1 counted every object of the heap */
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heap that the index must hold */
   bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
@@ -11974,7 +11974,14 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  if (locator_eval_filter_predicate (thread_p, &index->btid, index->filter_predicate, class_oid, &p_inst_oid, 1,
 					     &recordp, &ev_res) != NO_ERROR)
 	    {
-	      isallvalid = DISK_ERROR;
+	      /* Whether the index must hold the object is unknown, so num_heap_oids is not exact and the object is not
+	       * checked. */
+	      is_heap_counted = false;
+	      if (isallvalid != DISK_INVALID)
+		{
+		  isallvalid = DISK_ERROR;
+		}
+	      continue;
 	    }
 	  else if (ev_res != V_TRUE)
 	    {
@@ -12226,8 +12233,8 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 
   if (!is_heap_counted || !is_btree_counted)
     {
-      /* A scan stopped early (an interrupt or an error), so the counts cannot be compared and the index is not
-       * reported consistent. */
+      /* A scan stopped early (an interrupt or an error), or the filter predicate of an object could not be
+       * evaluated, so the counts cannot be compared and the index is not reported consistent. */
       if (isallvalid != DISK_INVALID)
 	{
 	  isallvalid = DISK_ERROR;
