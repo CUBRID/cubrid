@@ -1516,22 +1516,32 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
 
 /*
  * disk_rv_undoredo_set_creation_time () - Recover the modification of change creation stuff
- *   return: NO_ERROR
+ *   return: NO_ERROR or the error of setting the volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
+ *
+ * Note: The header is not changed when the volume name does not fit in the header page. The error stops the
+ *       recovery instead of leaving a header that has the new creation information without the new name.
  */
 int
 disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_CHANGE_CREATION *change;
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   change = (DISK_RECV_CHANGE_CREATION *) rcv->data;
 
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
   memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
   memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
-  ret = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
@@ -1557,21 +1567,31 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
 
 /*
  * disk_rv_undoredo_link () - Recover the link of a volume extension
- *   return: NO_ERROR
+ *   return: NO_ERROR or the error of setting the next volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
+ *
+ * Note: The header is not changed when the next volume name does not fit in the header page. The error stops the
+ *       recovery instead of leaving a header that has the next volume id without the next volume name.
  */
 int
 disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_LINK_PERM_VOLUME *link;
-  int ret = NO_ERROR;
+  int error_code = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   link = (DISK_RECV_LINK_PERM_VOLUME *) rcv->data;
 
+  /* set the name first; it fails without changing the header when the name does not fit */
+  error_code = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
   vhdr->next_volid = link->next_volid;
-  ret = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
