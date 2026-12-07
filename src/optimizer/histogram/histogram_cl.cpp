@@ -794,6 +794,14 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
 {
   const DB_TYPE type = static_cast<DB_TYPE> (db_val->domain.general_info.type);
 
+  if (DB_IS_NULL (db_val))
+    {
+      /* a NULL has no key. A host variable a compilation has no value of is a NULL that carries the type of
+       * the value to come (db_bind_value_types ()): its payload read as a value probed the histogram with 0,
+       * and "col = ?" was estimated by the frequency of 0. The caller takes its estimate without a value. */
+      return false;
+    }
+
   switch (type)
     {
     case DB_TYPE_INTEGER:
