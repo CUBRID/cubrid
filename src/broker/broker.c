@@ -1946,7 +1946,8 @@ cas_monitor_worker (T_APPL_SERVER_INFO * as_info_p, int br_index, int as_index, 
 	  CloseHandle (phandle);
 	}
 #else
-      if (kill (as_info_p->pid, 0) < 0)
+      /* a CAS writes pid 0 when it exits, and kill (0, 0) would check the broker's process group instead */
+      if (as_info_p->pid <= 0 || kill (as_info_p->pid, 0) < 0)
 	{
 	  restart_appl_server (as_info_p, br_index, as_index);
 	  as_info_p->uts_status = UTS_STATUS_IDLE;
