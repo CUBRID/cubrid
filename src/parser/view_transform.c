@@ -5989,7 +5989,8 @@ mq_is_attr_read_by_statement (PARSER_CONTEXT * parser, PT_NODE * mainquery, PT_N
  *       holding one must not be referenced by such an ON clause, whether the view is joined by it directly or
  *       through earlier inner joins. The parser rejects a subquery in a join condition, and the executor relies on
  *       it: the data filter cannot evaluate such a term, so the inner scan of a nested loop outer join would decide
- *       its NULL padding without it (CBRD-27657).
+ *       its NULL padding without it (CBRD-27657). Nor in the ON clause of an anti join: a nested loop anti join does
+ *       not match the inner rows with such a term, it filters the outer rows left without a match by it (CBRD-28327).
  *       The WHERE clause of a view on the null-padded side is moved into the view's ON clause by the merge, so it
  *       must not hold a subquery at all: a correlated one for the reason above, and an IN or EXISTS one because the
  *       outer join optimization rejects it there.
@@ -6081,12 +6082,12 @@ mq_check_outer_join_select_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NOD
       return true;
     }
 
-  /* a correlated subquery of the select list must not move into the ON clause of an outer join */
+  /* a correlated subquery of the select list must not move into the ON clause of an outer join or an anti join */
   for (on_spec = statement_spec; on_spec != NULL; on_spec = on_spec->next)
     {
       if (on_spec->info.spec.on_cond == NULL
 	  || (on_spec->info.spec.join_type != PT_JOIN_LEFT_OUTER && on_spec->info.spec.join_type != PT_JOIN_RIGHT_OUTER
-	      && on_spec->info.spec.join_type != PT_JOIN_FULL_OUTER))
+	      && on_spec->info.spec.join_type != PT_JOIN_FULL_OUTER && on_spec->info.spec.join_type != PT_JOIN_ANTI))
 	{
 	  continue;
 	}
