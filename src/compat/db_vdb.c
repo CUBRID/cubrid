@@ -3788,7 +3788,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
       if ((parser->host_var_count > 0 || parser->auto_param_count > 0) && !signature_compiled)
 	{
 	  /* In this case, pt_bind_values_to_hostvars() will change PT_HOST_VAR node. Must duplicate the statement and
-	   * execute with the new one and free the copied one before returning */
+	   * execute with the new one and free the copied one before returning. CBRD-27976: its specs go back with it
+	   * (parser_free_tree_with_specs ()); the ids mq_reset_ids_in_statement () gives them are held only in it. */
 	  statement = parser_copy_tree_list (parser, statement);
 	  statement = mq_reset_ids_in_statement (parser, statement);
 
@@ -3820,7 +3821,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		}
 	      if (statement != session->statements[stmt_ndx])
 		{
-		  parser_free_tree (parser, statement);
+		  parser_free_tree_with_specs (parser, statement);
 		}
 	      assert (er_errid () != NO_ERROR);
 	      return er_errid ();
@@ -3837,7 +3838,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		{
 		  if (statement != session->statements[stmt_ndx])
 		    {
-		      parser_free_tree (parser, statement);
+		      parser_free_tree_with_specs (parser, statement);
 		    }
 		  return err;
 		}
@@ -4021,7 +4022,7 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
   /* free if the statement was duplicated for host variable binding */
   if (statement != session->statements[stmt_ndx])
     {
-      parser_free_tree (parser, statement);
+      parser_free_tree_with_specs (parser, statement);
     }
 
   return err;
