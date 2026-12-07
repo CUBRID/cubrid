@@ -98,8 +98,8 @@ struct alignas (64) la_task_queue_worker_request
   std::atomic<UINT64> wake_seq;
 };
 static la_task_queue_worker_request la_Task_queue_worker_request[LA_TASK_QUEUE_MAX_WORKERS];
-/* set while the coordinator has read all of the copied log and waits for it to grow; a worker that runs out of tasks
- * then commits at once (la_task_queue_set_caught_up) */
+/* set while the coordinator has read all of the copied log and the log has not grown for LA_CAUGHT_UP_SETTLE_MSECS
+ * (la_coordinator_wait_caught_up); a worker that runs out of tasks then commits at once (la_task_queue_set_caught_up) */
 alignas (64) static std::atomic<bool> la_Task_queue_caught_up (false);
 
 /*
@@ -397,7 +397,9 @@ la_task_queue_request_commit_workers (UINT64 worker_mask, std::int64_t request_p
  * Note: The serial applier committed as soon as it reached the end of the log. A worker keeps its last tasks in an
  *       open transaction to the end of the commit interval, and the coordinator, waiting for results that come only
  *       after a commit, asked for one up to its wait later; the slave showed the last changes that much later. Set,
- *       a worker that has applied everything queued commits right away. While tasks are queued nothing changes: a
+ *       a worker that has applied everything queued commits right away. The coordinator sets it only after the copied
+ *       log has not grown for LA_CAUGHT_UP_SETTLE_MSECS, so a master that keeps writing does not make the workers
+ *       commit every transaction. While tasks are queued nothing changes: a
  *       request would end the transaction after the task being applied, and a chain worker would commit every few
  *       tasks. Setting it wakes the workers holding an open transaction on an empty queue.
  */
