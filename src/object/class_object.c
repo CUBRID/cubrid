@@ -45,6 +45,7 @@
 #include "schema_manager.h"
 #include "histogram_cl.hpp"
 #include "dbi.h"
+#include "db.h"
 #if defined(WINDOWS)
 #include "misc_string.h"
 #endif
@@ -1266,6 +1267,14 @@ classobj_put_index (DB_SEQ ** properties, SM_CLASS_CONSTRAINT * con, const BTID 
   db_make_string (&value, con->comment);
   classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
 
+  /* created_time */
+  db_make_datetime (&value, &con->created_time);
+  classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
+
+  /* updated_time */
+  db_make_datetime (&value, &con->updated_time);
+  classobj_put_value_and_iterate (constraint, constraint_seq_index, value);
+
   /* Append the constraint to the unique property sequence */
   db_make_sequence (&value, constraint);
   constraint = NULL;
@@ -1426,7 +1435,6 @@ int
 classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_info)
 {
   DB_VALUE prop_val, pk_val, fk_container_val, fk_val;
-  DB_VALUE status, index_type, options, comment;
   DB_SEQ *pk_property, *pk_seq, *fk_container, *fk_seq;
   int size;
   int fk_container_pos;
@@ -1437,10 +1445,6 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
   PRIM_SET_NULL (&pk_val);
   PRIM_SET_NULL (&fk_container_val);
   PRIM_SET_NULL (&fk_val);
-  PRIM_SET_NULL (&status);
-  PRIM_SET_NULL (&index_type);
-  PRIM_SET_NULL (&options);
-  PRIM_SET_NULL (&comment);
 
   if (classobj_get_prop (*properties, SM_PROPERTY_PRIMARY_KEY, &prop_val) <= 0)
     {
@@ -1509,58 +1513,8 @@ classobj_put_foreign_key_ref (DB_SEQ ** properties, SM_FOREIGN_KEY_INFO * fk_inf
     }
   else
     {
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_STATUS_INDEX), &status);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_INDEX_TYPE_INDEX), &index_type);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_OPTIONS_INDEX), &options);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_COMMENT_INDEX), &comment);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err =
-	set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_OPTIONAL_INFO_INDEX),
-			 &fk_container_val);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_STATUS_INDEX), &status);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err =
-	set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_INDEX_TYPE_INDEX), &index_type);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_OPTIONS_INDEX), &options);
-      if (err != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      err = set_put_element (pk_seq, get_class_constraint_index (size + 1, SM_CONSTRAINT_COMMENT_INDEX), &comment);
+      err = set_insert_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_STATUS_INDEX),
+				&fk_container_val);
       if (err != NO_ERROR)
 	{
 	  goto end;
@@ -1585,10 +1539,6 @@ end:
   pr_clear_value (&pk_val);
   pr_clear_value (&fk_container_val);
   pr_clear_value (&fk_val);
-  pr_clear_value (&status);
-  pr_clear_value (&index_type);
-  pr_clear_value (&options);
-  pr_clear_value (&comment);
 
   return err;
 }
@@ -1643,7 +1593,8 @@ classobj_rename_foreign_key_ref (DB_SEQ ** properties, const BTID * btid, const 
   pk_seq = db_get_set (&pk_val);
   size = set_size (pk_seq);
 
-  err = set_get_element (pk_seq, size - 4, &fk_container_val);
+  err =
+    set_get_element (pk_seq, get_class_constraint_index (size, SM_CONSTRAINT_OPTIONAL_INFO_INDEX), &fk_container_val);
   if (err != NO_ERROR)
     {
       goto end;
@@ -2030,7 +1981,7 @@ end:
 int
 classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * cons, const char *comment)
 {
-  DB_VALUE prop_val, cnstr_val, curr_comment, new_comment;
+  DB_VALUE prop_val, cnstr_val, curr_comment, new_comment, updated_time;
   DB_SEQ *prop_seq, *idx_seq;
   const char *property_type;
   int found = 0;
@@ -2043,6 +1994,7 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
   db_make_null (&cnstr_val);
   db_make_null (&curr_comment);
   db_make_null (&new_comment);
+  db_make_null (&updated_time);
 
   property_type = classobj_map_constraint_to_property (cons->type);
 
@@ -2083,6 +2035,20 @@ classobj_change_constraint_comment (DB_SEQ * properties, SM_CLASS_CONSTRAINT * c
       goto end;
     }
 
+  error = db_get_statement_datetime (&updated_time);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  if (set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_UPDATED_TIME_INDEX), &updated_time)
+      != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
+      error = ER_SM_INVALID_PROPERTY;
+      goto end;
+    }
+
   db_make_sequence (&cnstr_val, idx_seq);
   found = classobj_put_prop (prop_seq, cons->name, &cnstr_val);
   if (found == 0)
@@ -2106,6 +2072,7 @@ end:
   pr_clear_value (&cnstr_val);
   pr_clear_value (&curr_comment);
   pr_clear_value (&new_comment);
+  pr_clear_value (&updated_time);
 
   return error;
 }
@@ -2720,6 +2687,8 @@ classobj_make_class_constraint (const char *name, SM_CONSTRAINT_TYPE type)
   new_->comment = NULL;
   new_->extra_status = SM_FLAG_NORMALLY_INITIALIZED;
   new_->index_status = SM_NO_INDEX;
+  new_->created_time = DATETIME_NULL_VALUE;
+  new_->updated_time = DATETIME_NULL_VALUE;
 
   return new_;
 }
@@ -3228,7 +3197,7 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   SM_CLASS_CONSTRAINT *constraints, *last, *new_;
   DB_SET *props, *info, *fk;
   DB_VALUE pvalue, uvalue, bvalue, avalue, fvalue, statusval;
-  DB_VALUE index_type, options, cvalue;
+  DB_VALUE index_type, options, cvalue, created_time, updated_time;
   int i, j, k, e, len, info_len, att_cnt;
   int *asc_desc;
   int num_constraint_types = NUM_CONSTRAINT_TYPES;
@@ -3248,6 +3217,8 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
   db_make_null (&index_type);
   db_make_null (&options);
   db_make_null (&cvalue);
+  db_make_null (&created_time);
+  db_make_null (&updated_time);
 
   constraints = last = NULL;
 
@@ -3632,6 +3603,22 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
 		  goto structure_error;
 		}
 
+	      if (set_get_element
+		  (info, get_class_constraint_index (info_len, SM_CONSTRAINT_CREATED_TIME_INDEX),
+		   &created_time) != NO_ERROR)
+		{
+		  goto structure_error;
+		}
+	      new_->created_time = *db_get_datetime (&created_time);
+
+	      if (set_get_element
+		  (info, get_class_constraint_index (info_len, SM_CONSTRAINT_UPDATED_TIME_INDEX),
+		   &updated_time) != NO_ERROR)
+		{
+		  goto structure_error;
+		}
+	      new_->updated_time = *db_get_datetime (&updated_time);
+
 	      /* clear each unique info sequence value */
 	      pr_clear_value (&uvalue);
 	    }
@@ -3669,6 +3656,8 @@ other_error:
   pr_clear_value (&statusval);
   pr_clear_value (&index_type);
   pr_clear_value (&options);
+  pr_clear_value (&created_time);
+  pr_clear_value (&updated_time);
 
   classobj_free_class_constraints (constraints);
 
@@ -6908,6 +6897,9 @@ classobj_make_class (const char *name)
 
   class_->tde_algorithm = (int) TDE_ALGORITHM_NONE;
 
+  class_->created_time = DATETIME_NULL_VALUE;
+  class_->updated_time = DATETIME_NULL_VALUE;
+
   if (name != NULL)
     {
       class_->header.ch_name = ws_copy_string (name);
@@ -8921,6 +8913,20 @@ classobj_change_constraint_status (DB_SEQ * properties, SM_CLASS_CONSTRAINT * co
 
   if (db_make_int (&new_status, index_status) != NO_ERROR ||
       set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_STATUS_INDEX), &new_status) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
+      error = ER_SM_INVALID_PROPERTY;
+      goto end;
+    }
+
+  error = db_get_statement_datetime (&updated_time);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  if (set_put_element (idx_seq, get_class_constraint_index (len, SM_CONSTRAINT_UPDATED_TIME_INDEX), &updated_time)
+      != NO_ERROR)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_PROPERTY, 0);
       error = ER_SM_INVALID_PROPERTY;
