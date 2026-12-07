@@ -17752,6 +17752,66 @@ pt_remove_corr_dblink_term (PT_NODE * where_list)
 }
 
 /*
+ * pt_is_dblink_spec_column () - whether expr is a column of the DBLink spec
+ *   return: true if the leaf name of expr is bound to dblink_spec_id
+ *   expr(in): one side of a pushed correlated equality
+ *   dblink_spec_id(in): id of the DBLink spec
+ */
+static bool
+pt_is_dblink_spec_column (PT_NODE * expr, UINTPTR dblink_spec_id)
+{
+  while (expr != NULL && expr->node_type == PT_DOT_)
+    {
+      expr = expr->info.dot.arg2;
+    }
+
+  return expr != NULL && expr->node_type == PT_NAME && expr->info.name.spec_id == dblink_spec_id;
+}
+
+/*
+ * pt_find_dblink_corr_outer () - find the outer side of the correlated equality pushed into conn_sql
+ *   return: the outer expression, or NULL if no pushed term of this spec is in where_list
+ *   where_list(in): the access predicate list of the DBLink spec
+ *   dblink_spec_id(in): id of the DBLink spec
+ *
+ * Note: The pushed term stays in the tree with PT_EXPR_INFO_DBLINK_PUSHED.
+ *   So its outer side follows a copy and an id reset of the statement.
+ *   Call this before pt_remove_corr_dblink_term (), which unlinks the flagged terms.
+ *   Only one key is pushed (corr_key_count == 1), so the first matching term is returned.
+ */
+static PT_NODE *
+pt_find_dblink_corr_outer (PT_NODE * where_list, UINTPTR dblink_spec_id)
+{
+  PT_NODE *curr, *actual, *arg1, *arg2;
+
+  for (curr = where_list; curr != NULL; curr = curr->next)
+    {
+      actual = curr;
+      CAST_POINTER_TO_NODE (actual);
+
+      if (actual == NULL || actual->node_type != PT_EXPR || !PT_EXPR_INFO_IS_FLAGED (actual, PT_EXPR_INFO_DBLINK_PUSHED)
+	  || actual->info.expr.op != PT_EQ)
+	{
+	  continue;
+	}
+
+      arg1 = actual->info.expr.arg1;
+      arg2 = actual->info.expr.arg2;
+
+      if (pt_is_dblink_spec_column (arg1, dblink_spec_id) && !pt_is_dblink_spec_column (arg2, dblink_spec_id))
+	{
+	  return arg2;
+	}
+      if (pt_is_dblink_spec_column (arg2, dblink_spec_id) && !pt_is_dblink_spec_column (arg1, dblink_spec_id))
+	{
+	  return arg1;
+	}
+    }
+
+  return NULL;
+}
+
+/*
  * pt_to_subquery_table_spec_list () - Convert a QUERY PT_NODE
  * 	an ACCESS_SPEC_LIST list for its list file
  *   return:
@@ -18016,7 +18076,8 @@ pt_host_vars_index (PARSER_CONTEXT * parser, PT_NODE * term_list, void *arg, int
 
 /*
  * pt_fill_dblink_corr_for_spec () - copy correlated outer bind regs into TARGET_DBLINK spec.
- *   corr_regu must come from pt_to_regu_variable (parser, pdblink->corr_key_outer_copy[0], ...).
+ *   corr_regu must come from pt_to_regu_variable () on the outer side of the pushed term
+ *   (pt_find_dblink_corr_outer ()).
  */
 static bool
 pt_fill_dblink_corr_for_spec (PT_DBLINK_INFO * pdblink, ACCESS_SPEC_TYPE * access, REGU_VARIABLE * corr_regu)
@@ -18051,10 +18112,26 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
   int count = 0;
   REGU_VARIABLE *corr_regu = NULL;
 
+  /* The keys are set before the push, and the push can stop early (e.g. a NO_PUSH_PRED hint, CONNECT BY).
+   * Then conn_sql has no "col = ?" and no term is flagged, so the key is not used. */
+  bool corr_pushed = (pdblink->corr_key_count > 0 && pdblink->corr_sql_built);
+
   /* Outer-column regu for per-row bind (same val_list slots as access_pred) */
-  if (pdblink->corr_key_count > 0 && pdblink->corr_key_outer_copy[0] != NULL)
+  if (corr_pushed)
     {
-      corr_regu = pt_to_regu_variable (parser, pdblink->corr_key_outer_copy[0], UNBOX_AS_VALUE);
+      /* Read the outer side from the pushed term in the tree, not from a copy kept aside.
+       * A copy kept aside keeps the spec ids of the first compile.
+       * The non-cached execute path resets them in a copy of the statement. */
+      assert (pdblink->corr_key_count == 1);
+      PT_NODE *corr_outer = pt_find_dblink_corr_outer (where_p, spec->info.spec.id);
+      if (corr_outer == NULL)
+	{
+	  assert (false);
+	  PT_INTERNAL_ERROR (parser, "dblink correlated key");
+	  return NULL;
+	}
+
+      corr_regu = pt_to_regu_variable (parser, corr_outer, UNBOX_AS_VALUE);
       if (corr_regu == NULL || pt_has_error (parser))
 	{
 	  /* pdblink->rewritten already carries "WHERE col = ?" and cannot be rolled back.
@@ -18064,11 +18141,11 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
 	}
     }
 
-  /* When corr push-down is active (corr_key_count > 0), strip the pushed-down cross-spec
+  /* When corr push-down is active (corr_pushed), strip the pushed-down cross-spec
    * equality from the local access_pred — the remote side already filters via "WHERE col = ?".
    * pt_remove_corr_dblink_term mutates the list in place — use effective_where_p exclusively from here on;
    * do NOT re-walk where_p after this point. */
-  PT_NODE *effective_where_p = (pdblink->corr_key_count > 0) ? pt_remove_corr_dblink_term (where_p) : where_p;
+  PT_NODE *effective_where_p = corr_pushed ? pt_remove_corr_dblink_term (where_p) : where_p;
 
   PRED_EXPR *where = pt_to_pred_expr (parser, effective_where_p);
 
