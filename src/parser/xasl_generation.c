@@ -23624,8 +23624,10 @@ pt_class_has_index_on_column (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE *
 
       for (i = 0; cons->attributes[i] != NULL; i++)
 	{
-	  /* attributes[] of a function index skip the function key and list its arguments after the key columns */
-	  if (cons->func_index_info != NULL && i >= cons->func_index_info->col_id)
+	  /* attributes[] of a function index list its key columns without the function key, attr_index_start of them,
+	   * and then the arguments of the function; col_id is where the function key is among the keys, so a column
+	   * after it is still a key (index (ABS (a), v): col_id 0, attributes v, a) */
+	  if (cons->func_index_info != NULL && i >= cons->func_index_info->attr_index_start)
 	    {
 	      break;
 	    }
