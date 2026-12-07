@@ -5594,9 +5594,10 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 	  /* the set's types are its constants' types; a host variable is left out, as when the list was typed */
 	  parser_free_tree (parser, arg2->data_type);
 	  arg2->data_type = NULL;
-	  if (arg2->node_type == PT_VALUE)
+	  if (arg2->node_type == PT_VALUE && arg2->info.value.db_value_is_initialized)
 	    {
-	      /* the set value made from the elements before is made again from them */
+	      /* the set value made from the elements before is made again from them; it owns its set */
+	      pr_clear_value (&arg2->info.value.db_value);
 	      arg2->info.value.db_value_is_initialized = false;
 	    }
 	  for (PT_NODE * elem = eq_rule_elems; elem != NULL; elem = elem->next)
