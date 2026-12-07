@@ -16262,7 +16262,7 @@ pgbuf_rv_init_new_page_undo (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
  * page (in)     : page to deallocate
  * contents (in) : PGBUF_DEALLOC_CLEAR_CONTENTS when the deallocation is final, PGBUF_DEALLOC_KEEP_CONTENTS when the
  *                 page may come back to life with its contents (see pgbuf_clear_page_contents),
- *                 PGBUF_DEALLOC_SAVE_CONTENTS when the same system operation reuses the page at once: the new contents
+ *                 PGBUF_DEALLOC_SAVE_CONTENTS when the same system operation may reuse the page: the new contents
  *                 replace the old ones before the deallocation can be undone, so the old ones are logged with it
  */
 void

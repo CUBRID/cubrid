@@ -6585,7 +6585,9 @@ file_perm_dealloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vp
 	      return error_code;
 	    }
 
-	  pgbuf_dealloc_page (thread_p, page_dealloc, PGBUF_DEALLOC_KEEP_CONTENTS);
+	  /* the rest of this system operation may write a new table page over this page. if the system operation is
+	   * rolled back, the page must come back with the sectors it held, so its contents are saved. */
+	  pgbuf_dealloc_page (thread_p, page_dealloc, PGBUF_DEALLOC_SAVE_CONTENTS);
 	  perfmon_inc_stat (thread_p, PSTAT_FILE_NUM_PAGE_DEALLOCS);
 	}
 
@@ -6677,6 +6679,22 @@ file_perm_dealloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vp
 		    VPID_AS_ARGS (&vpid_ftab_new),
 		    FILE_PARTSECT_AS_ARGS (&partsect_new), FILE_EXTDATA_AS_ARGS (extdata_part_ftab));
 
+	  /* the new partial table page is written over the merged table page deallocated above: a test stops the
+	   * deallocation here */
+#if !defined (NDEBUG)
+	  if (VPID_EQ (&vpid_ftab_new, &vpid_merged) && FI_INSERTED (FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD))
+	    {
+	      int hold_seconds = 120;
+
+	      /* the test kills the server in the hold, and the restart must find this system operation in the log */
+	      logpb_force_flush_pages (thread_p);
+	      er_log_debug (ARG_FILE_LINE, "file_perm_dealloc: hold the deallocation that reused the merged table "
+			    "page %d|%d as a partial table page\n", VPID_AS_ARGS (&vpid_ftab_new));
+	      (void) FI_TEST_ARG (thread_p, FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD, &hold_seconds,
+				  FI_INIT_STATE);
+	    }
+#endif /* !NDEBUG */
+
 	  pgbuf_unfix_and_init (thread_p, page_ftab);
 	}
     }
@@ -6705,9 +6723,10 @@ file_perm_dealloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, const VPID * vp
     }
 
   /* the deallocation of a user page is final (see file_dealloc); a table page comes back to life if the system
-   * operation is rolled back */
+   * operation is rolled back. the rest of the system operation may write a new table page over the table page, so
+   * its contents are saved. */
   pgbuf_dealloc_page (thread_p, page_dealloc,
-		      alloc_type == FILE_ALLOC_USER_PAGE ? PGBUF_DEALLOC_CLEAR_CONTENTS : PGBUF_DEALLOC_KEEP_CONTENTS);
+		      alloc_type == FILE_ALLOC_USER_PAGE ? PGBUF_DEALLOC_CLEAR_CONTENTS : PGBUF_DEALLOC_SAVE_CONTENTS);
   perfmon_inc_stat (thread_p, PSTAT_FILE_NUM_PAGE_DEALLOCS);
 
   /* done */
