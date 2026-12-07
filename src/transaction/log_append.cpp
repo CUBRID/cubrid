@@ -1506,8 +1506,8 @@ prior_lsa_next_record_internal (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LO
     {
       /* for correct checkpoint, this state change must be done under the protection of prior_lsa_mutex. otherwise a
        * checkpoint taken after the record got its LSA could save the transaction as active, and restart would take it
-       * as a loser instead of restoring it as prepared: its undo stops at this record (an assert in debug builds), so
-       * the abort keeps the changes of the branch. */
+       * as a loser instead of restoring it as prepared, and roll back a branch that the coordinator may yet decide to
+       * commit. */
       tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
     }
   else if (node->log_header.type == LOG_SYSOP_END)

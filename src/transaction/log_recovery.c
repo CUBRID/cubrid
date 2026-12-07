@@ -5174,6 +5174,12 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		  /* Break switch to go to previous record */
 		  break;
 
+		case LOG_2PC_PREPARE:
+		  /* A prepared branch whose rollback was interrupted before its first compensating record: a
+		   * checkpoint saves an aborting transaction with its tail as the undo point, and that tail is this
+		   * record. Skip it as log_rollback does and undo the records before it. */
+		  break;
+
 		case LOG_COMPENSATE:
 		  /* Only for REDO .. Go to next undo record Need to read the compensating record to set the next undo
 		   * address. */
@@ -5254,7 +5260,6 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		case LOG_ABORT:
 		case LOG_START_CHKPT:
 		case LOG_END_CHKPT:
-		case LOG_2PC_PREPARE:
 		case LOG_2PC_START:
 		case LOG_2PC_ABORT_DECISION:
 		case LOG_2PC_COMMIT_DECISION:
