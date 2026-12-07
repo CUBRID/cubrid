@@ -2183,7 +2183,7 @@ get_page:
   /* append pages until a network page is full */
   while ((*page_size_p + DB_PAGESIZE) <= IO_MAX_PAGE_SIZE)
     {
-      page_p = qmgr_get_old_page (thread_p, &vpid, tfile_vfid_p);
+      page_p = qmgr_get_old_page_read_only (thread_p, &vpid, tfile_vfid_p);
       if (page_p == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);
@@ -3808,7 +3808,7 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	      vpid.volid = NULL_VOLID;
 	      vpid.pageid = m_membuf_index++;
 
-	      PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, sinfo->membuf_tfile);
+	      PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, sinfo->membuf_tfile);
 	      if (page == NULL)
 		{
 		  assert_release_error (er_errid () != NO_ERROR);
@@ -3863,7 +3863,7 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	   * these are disk pages read by VPID, and qmgr_get_old_page/qmgr_free_old_page tolerate a NULL tfile. */
 	  QMGR_TEMP_FILE *tfile = (QMGR_TEMP_FILE *) tfiles[m_sector_index];
 
-	  PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, tfile);
+	  PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, tfile);
 	  if (page == NULL)
 	    {
 	      assert_release_error (er_errid () != NO_ERROR);
@@ -5364,7 +5364,7 @@ qfile_assemble_overflow_tuple (THREAD_ENTRY * thread_p, PAGE_PTR first_page_p, Q
 	}
 
       /* next overflow page */
-      overflow_page_p = qmgr_get_old_page (thread_p, &overflow_vpid, tfile_vfid_p);
+      overflow_page_p = qmgr_get_old_page_read_only (thread_p, &overflow_vpid, tfile_vfid_p);
       if (overflow_page_p == NULL)
 	{
 	  assert_release_error (er_errid () != NO_ERROR);
@@ -5828,7 +5828,7 @@ qfile_open_list_scan (QFILE_LIST_ID * list_id_p, QFILE_LIST_SCAN_ID * scan_id_p)
   scan_id_p->status = S_OPENED;
   scan_id_p->position = S_BEFORE;
   scan_id_p->keep_page_on_finish = 0;
-  scan_id_p->is_read_only = false;
+  scan_id_p->is_read_only = true;
   scan_id_p->curr_vpid.pageid = NULL_PAGEID;
   scan_id_p->curr_vpid.volid = NULL_VOLID;
   QFILE_CLEAR_LIST_ID (&scan_id_p->list_id);
