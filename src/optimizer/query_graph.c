@@ -255,6 +255,8 @@ static int qo_collect_implied_join_pairs (QO_ENV * env, int *root_arr, int *segs
 static void qo_discover_edges (QO_ENV *);
 static void qo_add_null_supplier_dep_set (QO_ENV *);
 static void qo_get_on_cond_null_suppliers (QO_ENV * env, QO_NODE * node, BITSET * suppliers);
+static bool qo_refs_path_node (QO_ENV * env, BITSET * refs);
+static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
@@ -1947,6 +1949,7 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 {
   QO_TERM *term;
   QO_NODE *node;
+  int idx;
 
   QO_ASSERT (env, conjunct->next == NULL);
 
@@ -2031,7 +2034,13 @@ qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env)
 	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node));
 	      break;
 	    case PT_JOIN_RIGHT_OUTER:
-	      bitset_add (&(QO_TERM_NODES (term)), QO_NODE_IDX (node) - 1);
+	      /* emptying an anti join inner keeps every outer row instead of none, so skip to the node before it */
+	      idx = QO_NODE_IDX (node) - 1;
+	      while (QO_NODE_PT_JOIN_TYPE (QO_ENV_NODE (env, idx)) == PT_JOIN_ANTI)
+		{
+		  idx--;
+		}
+	      bitset_add (&(QO_TERM_NODES (term)), idx);
 	      break;
 	    case PT_JOIN_FULL_OUTER:	/* not used */
 	      /* I don't know what is to be done for full outer. */
@@ -4311,6 +4320,9 @@ get_opcode_rank (PT_OP_TYPE opcode)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
     case PT_TO_BASE64:
     case PT_FROM_BASE64:
     case PT_SYS_GUID:
@@ -4503,7 +4515,10 @@ qo_expr_op_may_wait (PT_OP_TYPE op)
     case PT_ESTIMATED_TABLE_ROWS:
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return true;
     default:
       return false;
@@ -5617,61 +5632,17 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 static void
 add_using_index (QO_ENV * env, PT_NODE * using_index)
 {
-  int i, j, n;
+  int i, n;
   QO_NODE *nodep;
   QO_USING_INDEX *uip;
-  PT_NODE *indexp, *indexp_nokl;
-  bool is_none, is_ignored;
-  PT_NODE **idx_ignore_list = NULL;
-  int idx_ignore_list_capacity = 0;
-  int idx_ignore_list_size = 0;
+  PT_NODE *indexp;
+  bool is_none;
 
   if (!using_index)
     {
       /* no USING INDEX clause in the query; all QO_NODE_USING_INDEX(node) will contain NULL */
-      goto cleanup;
+      return;
     }
-
-  /* allocate memory for index ignore list; by default, the capacity of the list is the number of index hints in the
-   * USING INDEX clause
-   */
-  idx_ignore_list_capacity = 0;
-  for (indexp = using_index; indexp; indexp = indexp->next)
-    {
-      idx_ignore_list_capacity++;
-    }
-
-  idx_ignore_list = (PT_NODE **) malloc (idx_ignore_list_capacity * sizeof (PT_NODE *));
-  if (idx_ignore_list == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      idx_ignore_list_capacity * sizeof (PT_NODE *));
-      goto cleanup;
-    }
-
-  /* if an index occurs more than once and at least one occurrence has a keylimit, we should ignore the occurrences
-   * without keylimit; we now build an ignore list containing indexes which should not be attached to the QO_NODE
-   */
-  idx_ignore_list_size = 0;
-  for (indexp_nokl = using_index; indexp_nokl; indexp_nokl = indexp_nokl->next)
-    {
-      if (indexp_nokl->info.name.original && indexp_nokl->info.name.resolved && !indexp_nokl->info.name.indx_key_limit)
-	{
-	  /* it's a normal index without a keylimit; search for same index with keylimit */
-	  for (indexp = using_index; indexp; indexp = indexp->next)
-	    {
-	      if (indexp->info.name.original && indexp->info.name.resolved && indexp->info.name.indx_key_limit
-		  && indexp->etc == indexp_nokl->etc
-		  && !intl_identifier_casecmp (indexp->info.name.original, indexp_nokl->info.name.original)
-		  && !intl_identifier_casecmp (indexp->info.name.resolved, indexp_nokl->info.name.resolved))
-		{
-		  /* same index found, with keylimit; add to ignore list */
-		  idx_ignore_list[idx_ignore_list_size++] = indexp_nokl;
-		  break;
-		}
-	    }			/* for (indexp ...) */
-	}
-    }				/* for (indexp_nokl ...) */
 
   /* for each node */
   for (i = 0; i < env->nnodes; i++)
@@ -5697,21 +5668,6 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	      n = 0;		/* USING INDEX class_name.NONE,... case */
 	      is_none = true;
 	      break;
-	    }
-
-	  /* check if index is in ignore list (pointer comparison) */
-	  is_ignored = false;
-	  for (j = 0; j < idx_ignore_list_size; j++)
-	    {
-	      if (indexp == idx_ignore_list[j])
-		{
-		  is_ignored = true;
-		  break;
-		}
-	    }
-	  if (is_ignored)
-	    {
-	      continue;
 	    }
 
 	  /* check index type and count it accordingly */
@@ -5747,7 +5703,7 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
       if (uip == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, SIZEOF_USING_INDEX (n ? n : 1));
-	  goto cleanup;
+	  return;
 	}
 
       QO_UI_N (uip) = n;
@@ -5768,21 +5724,6 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	      break;		/* USING INDEX NONE case */
 	    }
 
-	  /* check if index is in ignore list (pointer comparison) */
-	  is_ignored = false;
-	  for (j = 0; j < idx_ignore_list_size; j++)
-	    {
-	      if (indexp == idx_ignore_list[j])
-		{
-		  is_ignored = true;
-		  break;
-		}
-	    }
-	  if (is_ignored)
-	    {
-	      continue;
-	    }
-
 	  /* attach index if necessary */
 	  if (indexp->info.name.original == NULL && indexp->info.name.resolved[0] == '*')
 	    {
@@ -5793,17 +5734,9 @@ add_using_index (QO_ENV * env, PT_NODE * using_index)
 	  if (indexp->info.name.original && !intl_identifier_casecmp (QO_NODE_NAME (nodep), indexp->info.name.resolved))
 	    {
 	      QO_UI_INDEX (uip, n) = indexp->info.name.original;
-	      QO_UI_KEYLIMIT (uip, n) = indexp->info.name.indx_key_limit;
 	      QO_UI_FORCE (uip, n++) = (int) (UINT64) (indexp->etc);
 	    }
 	}
-    }
-
-cleanup:
-  /* free memory of index ignore list */
-  if (idx_ignore_list != NULL)
-    {
-      free (idx_ignore_list);
     }
 }
 
@@ -5853,7 +5786,6 @@ qo_alloc_index (QO_ENV * env, int n)
       entryp->groupby_skip = false;
       entryp->use_descending = false;
       entryp->statistics_attribute_name = NULL;
-      entryp->key_limit = NULL;
       entryp->constraints = NULL;
       entryp->ils_prefix_len = 0;
       entryp->rangelist_term_idx = -1;
@@ -7496,6 +7428,7 @@ qo_discover_edges (QO_ENV * env)
  * qo_get_null_suppliers_of_nodes () - Collect every preceding outer join on_node that
  *   can null-pad a node in REFS: a LEFT OUTER on_node that is itself in REFS,
  *   or a RIGHT/FULL OUTER on_node whose own outer_dep_set holds a node in REFS.
+ *   The RIGHT/FULL OUTER check also reads a path node in REFS as the head node of its path.
  *   env(in):
  *   node(in): on_node whose ON clause reads REFS; NULL for a WHERE term (no location bound)
  *   refs(in): nodes read by NODE's ON clause or by one of its terms
@@ -7513,6 +7446,16 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
   int k;
   QO_NODE *k_node;
   bool null_supplies;
+  BITSET path_refs;
+  BITSET *right_refs = refs;
+
+  bitset_init (&path_refs, env);
+  if (qo_refs_path_node (env, refs))
+    {
+      bitset_assign (&path_refs, refs);
+      qo_add_path_head_nodes (env, &path_refs);
+      right_refs = &path_refs;
+    }
 
   for (k = 1; k < env->nnodes; k++)
     {
@@ -7530,7 +7473,7 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
       else if (QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_RIGHT_OUTER
 	       || QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_FULL_OUTER)
 	{
-	  null_supplies = bitset_intersects (refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
+	  null_supplies = bitset_intersects (right_refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
 	}
 
       if (null_supplies)
@@ -7538,6 +7481,67 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
 	  bitset_add (suppliers, k);
 	}
     }
+
+  bitset_delset (&path_refs);
+}
+
+/*
+ * qo_refs_path_node () - Check whether REFS holds a path node.
+ *   return: true if a node in REFS is a path entity
+ *   env(in):
+ *   refs(in):
+ */
+static bool
+qo_refs_path_node (QO_ENV * env, BITSET * refs)
+{
+  BITSET_ITERATOR iter;
+  int n;
+
+  for (n = bitset_iterate (refs, &iter); n != -1; n = bitset_next_member (&iter))
+    {
+      if (QO_NODE_LOCATION (QO_ENV_NODE (env, n)) < 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_add_path_head_nodes () - Add to NODES the head node of every path term whose tail is in NODES,
+ *   repeated until nested paths reach their first head.
+ *   return: void
+ *   env(in):
+ *   nodes(in/out):
+ */
+static void
+qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes)
+{
+  QO_TERM *term;
+  int i, head_idx;
+  bool changed;
+
+  do
+    {
+      changed = false;
+      for (i = 0; i < env->nterms; i++)
+	{
+	  term = QO_ENV_TERM (env, i);
+	  if (QO_TERM_CLASS (term) != QO_TC_PATH || !BITSET_MEMBER (*nodes, QO_NODE_IDX (QO_TERM_TAIL (term))))
+	    {
+	      continue;
+	    }
+
+	  head_idx = QO_NODE_IDX (QO_TERM_HEAD (term));
+	  if (!BITSET_MEMBER (*nodes, head_idx))
+	    {
+	      bitset_add (nodes, head_idx);
+	      changed = true;
+	    }
+	}
+    }
+  while (changed);
 }
 
 /*
@@ -7746,6 +7750,16 @@ qo_classify_outerjoin_terms (QO_ENV * env)
 		  || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_FULL_OUTER)
 		{
 		  QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		}
+	      else if (qo_refs_path_node (env, &(QO_TERM_NODES (term))))
+		{
+		  /* nothing depends on a path node, so the dependency closure below cannot see its null-padded head */
+		  BITSET_CLEAR (suppliers);
+		  qo_get_null_suppliers_of_nodes (env, NULL, &(QO_TERM_NODES (term)), &suppliers);
+		  if (!bitset_is_empty (&suppliers))
+		    {
+		      QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		    }
 		}
 	    }
 	}
@@ -9495,9 +9509,6 @@ qo_find_node_indexes (QO_ENV * env, QO_NODE * nodep)
 	      index_entryp->col_num = col_num;
 	      index_entryp->key_type = NULL;
 	      index_entryp->constraints = consp;
-
-	      /* set key limits */
-	      index_entryp->key_limit = (j == -1) ? NULL : QO_UI_KEYLIMIT (uip, j);
 
 	      /* assign seg_idx[] and seg_terms[] */
 	      for (j = 0; j < index_entryp->nsegs; j++)

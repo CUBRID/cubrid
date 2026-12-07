@@ -96,8 +96,8 @@ struct locator_referenced_key
   int pk_i;			/* the primary key among the indexes, -1 when none is referenced */
 };
 
-extern bool locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid);
-extern bool locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern bool locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid,
+					   const OR_CLASSREP * classrep);
 extern bool locator_statement_ends_row_locks (THREAD_ENTRY * thread_p, STMT_ROW_CHANGE change);
 extern bool locator_can_release_row_lock_at_statement_end (THREAD_ENTRY * thread_p, const OID * class_oid,
 							   STMT_ROW_CHANGE change);
@@ -231,7 +231,6 @@ extern int locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID
 				       HEAP_SCANCACHE * scan_cache, int *force_count, int pruning_type,
 				       PRUNING_CONTEXT * pcontext, FUNC_PRED_UNPACK_INFO * func_preds,
 				       UPDATE_INPLACE_STYLE force_in_place, bool dont_check_fk);
-extern bool has_errors_filtered_for_insert (std::vector<int> error_filter_array);
 // *INDENT-ON*
 
 
