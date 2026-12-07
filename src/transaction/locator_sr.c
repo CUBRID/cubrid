@@ -35,6 +35,8 @@
 #include <cstring>		// for std::memcpy
 
 #include "locator_sr.h"
+#include "replication_key.h"
+#include "replication.h"
 
 #include "boot_sr.h"
 #include "btree_load.h"
@@ -65,6 +67,7 @@
 #endif /* ENABLE_SYSTEMTAP */
 #include "record_descriptor.hpp"
 #include "serial.h"
+#include "fault_injection.h"
 #include "slotted_page.h"
 #include "xasl_cache.h"
 #include "xasl_predicate.hpp"
@@ -136,6 +139,7 @@ struct locator_kept_children
   int mem_limit;		/* held in memory up to this many, then in a list file; 0 for the list file at once */
   bool no_child;		/* phase 1 found no entry of a restrict check's key that could be a child */
   bool fails_on_child;		/* a restrict check no action precedes: any committed child fails the statement */
+  LOCK child_mode;		/* the lock asked for on a child, for wait diagnostics: X to act on it, S to check it */
   BTREE_FK_SEEN *inserts;	/* the entries phase 1 found being inserted, sorted by OID */
   int n_inserts;
   int inserts_cap;
@@ -195,10 +199,13 @@ static LC_LOCKSET *locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID *
 static bool locator_notify_decache (const OID * class_oid, const OID * oid, void *notify_area);
 static int locator_guess_sub_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT ** lockhint_subclasses);
 static int locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, RECDES * old_recdes,
-				       RECDES * recdes, DB_VALUE * key_value, HEAP_SCANCACHE * force_scancache);
-static int locator_repl_get_key_value (DB_VALUE * key_value, LC_COPYAREA * force_area, LC_COPYAREA_ONEOBJ * obj);
-static int locator_repl_get_prior_value (DB_VALUE * prior_value, LC_COPYAREA * force_area, LC_COPYAREA_ONEOBJ * obj,
-					 int key_length);
+				       RECDES * recdes, DB_VALUE * key_value, HEAP_SCANCACHE * force_scancache,
+				       BTID * rkey_btid);
+static int locator_repl_get_payload (LC_COPYAREA * area, LC_COPYAREA_ONEOBJ * obj, const char **key, int *key_length,
+				     const char **metadata, int *metadata_length, RECDES * recdes);
+static int locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
+				   const char *metadata, int metadata_length, BTID * btid);
+static int locator_repl_get_prior_value (DB_VALUE * prior_value, RECDES * recdes);
 static void locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, LC_COPYAREA_ONEOBJ * obj,
 						DB_VALUE * key_value, int err_code, const char *err_msg);
 
@@ -253,7 +260,8 @@ static MVCC_SATISFIES_SNAPSHOT_RESULT locator_satisfies_child_of_locked_parent (
 										MVCC_REC_HEADER * rec_header,
 										MVCC_SNAPSHOT * snapshot);
 static MVCCID locator_header_writer (THREAD_ENTRY * thread_p, MVCC_REC_HEADER * header);
-static int locator_wait_out_child_writer (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, MVCCID inserter);
+static int locator_wait_out_child_writer (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, LOCK mode,
+					  MVCCID inserter);
 static MVCC_SATISFIES_SNAPSHOT_RESULT locator_satisfies_child_being_written (THREAD_ENTRY * thread_p,
 									     MVCC_REC_HEADER * rec_header,
 									     MVCC_SNAPSHOT * snapshot);
@@ -314,12 +322,6 @@ static LC_FIND_CLASSNAME xlocator_reserve_class_name (THREAD_ENTRY * thread_p, c
 
 static int locator_filter_errid (THREAD_ENTRY * thread_p, int num_ignore_error_count, int *ignore_error_list);
 static int locator_area_op_to_pruning_type (LC_COPYAREA_OPERATION op);
-#if 0				// defined (ENABLE_UNUSED_FUNCTION_2)
-static int locator_prefetch_index_page (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * classrec, RECDES * recdes,
-					int btid_index, HEAP_CACHE_ATTRINFO * attr_info);
-static int locator_prefetch_index_page_internal (THREAD_ENTRY * thread_p, BTID * btid, OID * class_oid,
-						 RECDES * classrec, RECDES * recdes);
-#endif
 
 static void locator_incr_num_transient_classnames (int tran_index);
 static void locator_decr_num_transient_classnames (int tran_index);
@@ -337,7 +339,7 @@ static bool locator_has_isolation_conflict (THREAD_ENTRY * thread_p, HEAP_GET_CO
 static int locator_last_version_is_ours (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * context, bool * ours);
 static SCAN_CODE locator_lock_and_get_object_internal (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * context,
 						       LOCK lock_mode, bool transient, bool owner_bypass_ok,
-						       bool * lock_acquired_p);
+						       bool * lock_acquired_p, MVCC_REC_HEADER * mvcc_header_p);
 static SCAN_CODE locator_get_last_version_locked_at_select (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid,
 							    RECDES * recdes, HEAP_SCANCACHE * scan_cache,
 							    HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy);
@@ -2536,7 +2538,8 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
   int error_code = NO_ERROR;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
   MVCC_SNAPSHOT mvcc_snapshot_dirty;
-  MVCC_SNAPSHOT mvcc_snapshot_committed;
+  MVCC_SNAPSHOT mvcc_snapshot_catalog;
+  bool catalog_read_holds_vacuum = false;
   SCAN_OPERATION_TYPE operation_type;
   OID *p_oid = oid;
   bool object_locked = false;
@@ -2578,9 +2581,8 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
       break;
 
     case LC_FETCH_CATALOG_VERSION:
-      /* latest committed version, without materializing the transaction snapshot (CBRD-27369) */
-      mvcc_snapshot_committed.snapshot_fnc = mvcc_satisfies_committed;
-      mvcc_snapshot = &mvcc_snapshot_committed;
+      mvcc_snapshot = logtb_get_catalog_read_snapshot (thread_p, &mvcc_snapshot_catalog, &catalog_read_holds_vacuum);
+      assert (mvcc_snapshot != NULL);
       break;
 
     case LC_FETCH_CURRENT_VERSION:
@@ -2621,6 +2623,10 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 	    {
 	      /* error was not previously set; set error in order to have it returned to client */
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error_code, 3, oid->volid, oid->pageid, oid->slotid);
+	    }
+	  if (catalog_read_holds_vacuum)
+	    {
+	      logtb_release_catalog_read_snapshot (thread_p, &mvcc_snapshot_catalog);
 	    }
 	  return error_code;
 	}
@@ -2810,6 +2816,10 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
     }
 
 error:
+  if (catalog_read_holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &mvcc_snapshot_catalog);
+    }
   if (lock != NULL_LOCK)
     {
       if (error_code != NO_ERROR)
@@ -4368,6 +4378,15 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 	  if (ret == BTREE_KEY_NOTFOUND)
 	    {
 	      char *val_print = NULL;
+	      TP_DOMAIN *key_type = NULL;
+
+	      /* the search gave a multi-column key the domain of the parent index, whose NUMERIC precision and
+	       * scale can differ, so print it in the domain of its own index */
+	      if (DB_VALUE_TYPE (key_dbvalue) == DB_TYPE_MIDXKEY
+		  && xbtree_get_key_type (thread_p, btid, &key_type) == NO_ERROR)
+		{
+		  key_dbvalue->data.midxkey.domain = key_type;
+		}
 
 	      val_print = pr_valstring (key_dbvalue);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, index->fk->fkname,
@@ -4533,6 +4552,7 @@ locator_header_writer (THREAD_ENTRY * thread_p, MVCC_REC_HEADER * header)
  *
  * return: NO_ERROR or error code
  *
+ *   mode(in): the lock the statement asks for on the child, for the diagnostics of the wait
  *   inserter(in): the active inserter phase 1 found writing the child, or MVCCID_NULL
  *
  * Note: a writer is found by its stamp, not by a row lock: an inserter takes none, and an updater gives its own
@@ -4544,11 +4564,11 @@ locator_header_writer (THREAD_ENTRY * thread_p, MVCC_REC_HEADER * header)
  *	 (locator_try_lock_gathered_child ()).
  */
 static int
-locator_wait_out_child_writer (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, MVCCID inserter)
+locator_wait_out_child_writer (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, LOCK mode, MVCCID inserter)
 {
   HEAP_GET_CONTEXT context;
   MVCC_REC_HEADER header;
-  LK_STAMP_SEEN writer;
+  LK_STAMP_SEEN writer = { MVCCID_NULL, 0, {*oid, *class_oid, mode} };
   SCAN_CODE scan;
   int error_code;
 
@@ -4702,7 +4722,7 @@ locator_lock_gathered_child (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid
   recdes->data = NULL;
   /* kept to commit; a child row we stamped ourselves is touched again without its lock */
   scan_code = locator_lock_and_get_object (thread_p, oid, class_oid, recdes, scan_cache, X_LOCK, COPY, NULL_CHN,
-					   LOG_ERROR_IF_DELETED, false, true, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+					   LOG_ERROR_IF_DELETED, false, true, HEAP_RECDES_DONT_CONSUME_RAW_BYTES, NULL);
   return locator_gathered_child_read_result (scan_code, oid, gone);
 }
 
@@ -4786,6 +4806,9 @@ locator_read_taken_child (THREAD_ENTRY * thread_p, OID * oid, OID * class_oid, R
       else
 	{
 	  conflict->writer.owner = locator_header_writer (thread_p, &header);
+	  COPY_OID (&conflict->writer.target.oid, oid);
+	  COPY_OID (&conflict->writer.target.class_oid, class_oid);
+	  conflict->writer.target.mode = X_LOCK;	/* phase 3 takes the child's X */
 	  if (conflict->writer.owner == MVCCID_NULL)
 	    {
 	      (void) locator_has_isolation_conflict (thread_p, &context, &header, &scan);
@@ -5065,6 +5088,7 @@ locator_kept_init (LOCATOR_KEPT_CHILDREN * kept)
   kept->mem_limit = 0;
   kept->no_child = false;
   kept->fails_on_child = false;
+  kept->child_mode = NULL_LOCK;
   kept->inserts = NULL;
   kept->n_inserts = 0;
   kept->inserts_cap = 0;
@@ -5578,6 +5602,7 @@ locator_collect_children_of_key (THREAD_ENTRY * thread_p, OR_INDEX * index, DB_V
       rs.n_saved = NULL;
       if (action == SM_FOREIGN_KEY_CASCADE || action == SM_FOREIGN_KEY_SET_NULL)
 	{
+	  collected[fk_i].child_mode = X_LOCK;
 	  rs.snapshot.snapshot_fnc = locator_satisfies_child_of_locked_parent;
 	  error_code = locator_scan_fk_key (thread_p, fkref, key, &rs, true, &oid_list, &collected[fk_i]);
 	  action_seen = true;
@@ -5588,6 +5613,7 @@ locator_collect_children_of_key (THREAD_ENTRY * thread_p, OR_INDEX * index, DB_V
 	  /* the log applier skips the restrict check */
 	  continue;
 	}
+      collected[fk_i].child_mode = S_LOCK;
       /* with no action before this check nothing can turn into a child of the key, so the scan also tells whether a
        * committed child fails the statement or there is nothing for the check to find */
       rs.snapshot.snapshot_fnc = action_seen ? locator_satisfies_child_being_written : locator_satisfies_restrict_entry;
@@ -5705,7 +5731,9 @@ locator_wait_out_collected_writers (THREAD_ENTRY * thread_p, OR_INDEX * index, L
 	      MVCCID inserter = locator_gathered_inserter (&collected[fk_i], &oids[i]);
 	      bool committed = false;
 
-	      error_code = locator_wait_out_child_writer (thread_p, &oids[i], &fkref->self_oid, inserter);
+	      error_code =
+		locator_wait_out_child_writer (thread_p, &oids[i], &fkref->self_oid, collected[fk_i].child_mode,
+					       inserter);
 	      if (error_code == NO_ERROR && fails_fk_p != NULL && collected[fk_i].fails_on_child)
 		{
 		  error_code = locator_is_committed_child (thread_p, &oids[i], &fkref->self_oid, inserter, &committed);
@@ -5817,6 +5845,30 @@ locator_key_changes (THREAD_ENTRY * thread_p, LOCATOR_REFERENCED_KEY * rk, OID *
 				       &new_value->dbvalue, 0, 1) != DB_EQ);
     }
   return error_code;
+}
+
+/*
+ * locator_assigns_unique_key () - does an UPDATE assign an attribute of a unique index of the class?
+ *
+ * return: NO_ERROR or error code
+ *   assigns(out): an assigned attribute is a key attribute of a unique index
+ */
+int
+locator_assigns_unique_key (THREAD_ENTRY * thread_p, OID * class_oid, ATTR_ID * att_id, int n_att_id, bool * assigns)
+{
+  HEAP_CACHE_ATTRINFO attr_info;
+  HEAP_IDX_ELEMENTS_INFO idx_info;
+  int num_found;
+
+  *assigns = false;
+  num_found = heap_attrinfo_start_with_index (thread_p, class_oid, NULL, &attr_info, &idx_info);
+  if (num_found <= 0)
+    {
+      return num_found;
+    }
+  *assigns = heap_attrinfo_check_unique_index (thread_p, &attr_info, att_id, n_att_id);
+  heap_attrinfo_end (thread_p, &attr_info);
+  return NO_ERROR;
 }
 
 /*
@@ -8070,38 +8122,48 @@ error:
  *   return: true when at least one index is in OR_ONLINE_INDEX_BUILDING_IN_PROGRESS
  *   thread_p(in): thread entry
  *   class_oid(in): the class
+ *   classrep(in): its latest representation if the caller holds one, else NULL
  *
  * Note: an online build's index entry state carries no MVCCID and names no owner, so the row lock is what keeps
  *	 two writers apart there; such a class keeps it to commit.  One answer holds for the whole statement: the
  *	 status changes only under SCH_M, and a DML statement holds IX on the class to commit.  When the class
- *	 representation cannot be read, the answer is to keep the lock.
+ *	 representation cannot be read, the answer is to keep the lock.  A caller holding the representation
+ *	 spares asking for it again.
  */
-bool
-locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid)
+static bool
+locator_class_has_online_index (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  OR_CLASSREP *classrep = NULL;
+  OR_CLASSREP *own_classrep = NULL;
+  const OR_CLASSREP *rep = classrep;
   int idx_in_cache = -1;
   bool found = false;
   int i;
 
   assert (class_oid != NULL && !OID_ISNULL (class_oid));
 
-  classrep = heap_classrepr_get (thread_p, (OID *) class_oid, NULL, NULL_REPRID, &idx_in_cache);
-  if (classrep == NULL)
+  if (rep == NULL)
     {
-      return true;
+      own_classrep = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &idx_in_cache);
+      if (own_classrep == NULL)
+	{
+	  return true;
+	}
+      rep = own_classrep;
     }
 
-  for (i = 0; i < classrep->n_indexes; i++)
+  for (i = 0; i < rep->n_indexes; i++)
     {
-      if (classrep->indexes[i].index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
+      if (rep->indexes[i].index_status == OR_ONLINE_INDEX_BUILDING_IN_PROGRESS)
 	{
 	  found = true;
 	  break;
 	}
     }
 
-  heap_classrepr_free_and_init (classrep, &idx_in_cache);
+  if (own_classrep != NULL)
+    {
+      heap_classrepr_free_and_init (own_classrep, &idx_in_cache);
+    }
 
   return found;
 }
@@ -8161,6 +8223,7 @@ locator_class_keeps_oids (THREAD_ENTRY * thread_p, const OID * class_oid)
  *   return: true when a row lock of the class cannot end with its statement
  *   thread_p(in): thread entry
  *   class_oid(in): the class
+ *   classrep(in): its latest representation if the caller holds one, else NULL
  *
  * Note: four kinds of class keep them.  One MVCC does not apply to leaves no stamp for a later writer to wait on.
  *	 One with an index being built online: see locator_class_has_online_index ().  The other two have rows the
@@ -8170,9 +8233,9 @@ locator_class_keeps_oids (THREAD_ENTRY * thread_p, const OID * class_oid)
  *	 class can be updated through a view or an updatable result set, and both run on the client.
  */
 bool
-locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid)
+locator_class_keeps_row_locks (THREAD_ENTRY * thread_p, const OID * class_oid, const OR_CLASSREP * classrep)
 {
-  return (mvcc_is_mvcc_disabled_class (class_oid) || locator_class_has_online_index (thread_p, class_oid)
+  return (mvcc_is_mvcc_disabled_class (class_oid) || locator_class_has_online_index (thread_p, class_oid, classrep)
 	  || locator_class_has_triggers (thread_p, class_oid) || locator_class_keeps_oids (thread_p, class_oid));
 }
 
@@ -8211,7 +8274,7 @@ bool
 locator_can_release_row_lock_at_statement_end (THREAD_ENTRY * thread_p, const OID * class_oid, STMT_ROW_CHANGE change)
 {
   return (locator_statement_ends_row_locks (thread_p, change)
-	  && (change != STMT_ROW_CHANGE_UNCOMMITTED || !locator_class_keeps_row_locks (thread_p, class_oid)));
+	  && (change != STMT_ROW_CHANGE_UNCOMMITTED || !locator_class_keeps_row_locks (thread_p, class_oid, NULL)));
 }
 
 /*
@@ -8959,12 +9022,11 @@ locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, L
  */
 static int
 locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, RECDES * old_recdes, RECDES * recdes,
-			    DB_VALUE * key_value, HEAP_SCANCACHE * force_scancache)
+			    DB_VALUE * key_value, HEAP_SCANCACHE * force_scancache, BTID * rkey_btid)
 {
   int error_code = NO_ERROR;
   int last_repr_id = -1;
   int old_chn = -1;
-  BTID btid;
   SCAN_CODE scan;
   SCAN_OPERATION_TYPE scan_op_type;
 
@@ -9002,13 +9064,7 @@ locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, R
 
   if (LC_IS_FLUSH_INSERT (obj->operation) == false)
     {
-      error_code = btree_get_pkey_btid (thread_p, &obj->class_oid, &btid);
-      if (error_code != NO_ERROR)
-	{
-	  return error_code;
-	}
-
-      if (xbtree_find_unique (thread_p, &btid, scan_op_type, key_value, &obj->class_oid, &obj->oid, true) !=
+      if (xbtree_find_unique (thread_p, rkey_btid, scan_op_type, key_value, &obj->class_oid, &obj->oid, true) !=
 	  BTREE_KEY_FOUND)
 	{
 	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_OBJECT_NOT_FOUND, 0);
@@ -9055,51 +9111,190 @@ locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEOBJ * obj, R
 }
 
 /*
- * locator_repl_get_key_value () - read pkey value from copy_area
- *
- * return: length of unpacked key value
- *
- *   key_value(out): primary key value
- *   force_area(in):
- *   obj(in): object that describes memory location of key_value
- *
+ * locator_repl_get_payload() - extract the key, RK descriptor, and row image
+ *   return: NO_ERROR or ER_HA_GENERIC_ERROR
+ *   area, obj(in): copy area and object location
+ *   key, metadata(out): pointers into area; do not free
+ *   key_length, metadata_length(out): packed field lengths in bytes
+ *   recdes(out): row image after the RK descriptor
  */
 static int
-locator_repl_get_key_value (DB_VALUE * key_value, LC_COPYAREA * force_area, LC_COPYAREA_ONEOBJ * obj)
+locator_repl_get_payload (LC_COPYAREA * area, LC_COPYAREA_ONEOBJ * obj, const char **key, int *key_length,
+			  const char **metadata, int *metadata_length, RECDES * recdes)
 {
-  char *ptr, *start_ptr;
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
+  char *limit = (char *) LC_FIND_ONEOBJ_PTR_IN_COPYAREA (many, many->num_objs - 1);
+  ptrdiff_t available = limit - area->mem;
 
-  start_ptr = ptr = force_area->mem + obj->offset;
-  ptr = or_unpack_mem_value (ptr, key_value);
+  if (obj->offset < 0 || obj->length < (int) (2 * OR_INT_SIZE)
+      || obj->offset % MAX_ALIGNMENT != 0 || obj->offset > available || obj->length > available - obj->offset)
+    {
+      goto invalid;
+    }
+  {
+    const char *start = area->mem + obj->offset;
+    const char *end = start + obj->length;
+    *key_length = OR_GET_INT (start);
+    *metadata_length = OR_GET_INT (start + OR_INT_SIZE);
+    *key = PTR_ALIGN (start + 2 * OR_INT_SIZE, MAX_ALIGNMENT);
 
-  return (int) (ptr - start_ptr);
+    if (*key_length <= 0 || *metadata_length <= 0 || *key > end || *key_length > end - *key)
+      {
+	goto invalid;
+      }
+
+    *metadata = PTR_ALIGN (*key + *key_length, INT_ALIGNMENT);
+    if (*metadata > end || *metadata_length > end - *metadata || *metadata_length != REPL_KEY_DIGEST_SIZE)
+      {
+	goto invalid;
+      }
+
+    recdes->type = REC_HOME;
+    recdes->data = (char *) *metadata + *metadata_length;
+    recdes->length = recdes->area_size = CAST_BUFLEN (end - recdes->data);
+
+    if (obj->operation == LC_FLUSH_DELETE && recdes->length != 0)
+      {
+	goto invalid;
+      }
+
+    return NO_ERROR;
+  }
+invalid:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Invalid RK metadata replication payload.");
+  return ER_HA_GENERIC_ERROR;
 }
 
 /*
- * locator_repl_get_prior_value () - read the value a _db_serial write-back replaced, packed after the key
+ * locator_repl_check_key() - compare the master's RK with the local RK before row lookup
+ *   return: NO_ERROR or an error code
+ *   thread_p(in): thread entry
+ *   class_oid(in): replicated class
+ *   metadata, metadata_length(in): RK digest from the master
+ *   btid(out): selected local RK index for row lookup
+ * Note: The caller holds the force-scancache schema lock.
+ */
+static int
+locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
+			const char *metadata, int metadata_length, BTID * btid)
+{
+  /* locator_repl_get_payload () accepts only a digest of REPL_KEY_DIGEST_SIZE bytes */
+  assert (metadata != NULL && metadata_length == REPL_KEY_DIGEST_SIZE);
+
+  int cache_index = -1;
+  OR_CLASSREP *representation = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &cache_index);
+  if (representation == NULL)
+    {
+      int error;
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  char local_digest[REPL_KEY_DIGEST_SIZE];
+  int error = NO_ERROR;
+  BTID_SET_NULL (btid);
+
+  for (int i = 0; i < representation->n_indexes; i++)
+    {
+      OR_INDEX *index = &representation->indexes[i];
+      if (or_is_replication_candidate_key (index))
+	{
+	  error = repl_get_key_digest (index, local_digest);
+	  if (error != NO_ERROR)
+	    {
+	      goto end;
+	    }
+	  BTID_COPY (btid, &index->btid);
+	  break;
+	}
+    }
+
+  /* an empty btid means the slave has no RK */
+  if (BTID_IS_NULL (btid) || memcmp (metadata, local_digest, REPL_KEY_DIGEST_SIZE) != 0)
+    {
+      /* the message names the key value and the two digests; the master's descriptor is not in the log, and
+       * either side's detail is read from its own catalog */
+      char master_digest_text[64], local_digest_text[64], message[1024];
+      char *class_name = NULL;
+      char *key_text = NULL;
+
+      repl_key_describe_digest (metadata, metadata_length, master_digest_text, sizeof (master_digest_text));
+      if (BTID_IS_NULL (btid))
+	{
+	  snprintf (local_digest_text, sizeof (local_digest_text), "no RK");
+	}
+      else
+	{
+	  repl_key_describe_digest (local_digest, REPL_KEY_DIGEST_SIZE, local_digest_text, sizeof (local_digest_text));
+	}
+
+      error = heap_get_class_name (thread_p, class_oid, &class_name);
+      if (error == NO_ERROR)
+	{
+	  key_text = pr_valstring (key_value);
+	  snprintf (message, sizeof (message),
+		    "Replication key mismatch for class '%s': key (%s), master (%s), slave (%s)",
+		    class_name ? class_name : "(unknown)", key_text ? key_text : "(unknown)", master_digest_text,
+		    local_digest_text);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, message);
+	  error = ER_HA_GENERIC_ERROR;
+	}
+
+      if (key_text != NULL)
+	{
+	  db_private_free (thread_p, key_text);
+	}
+      if (class_name != NULL)
+	{
+	  free_and_init (class_name);
+	}
+    }
+
+end:
+  heap_classrepr_free_and_init (representation, &cache_index);
+  return error;
+}
+
+/*
+ * locator_repl_get_prior_value () - read the value a _db_serial write-back replaced, packed after the RK digest
  *
- * return: length of unpacked value, or -1 if it cannot be read
+ * return: NO_ERROR, or ER_HA_GENERIC_ERROR if it cannot be read
  *
  *   prior_value(out): the cur_val the write-back replaced on the other node
- *   force_area(in):
- *   obj(in): object whose flag says the value is there
- *   key_length(in): length of the key value before it
+ *   recdes(in/out): in, the bytes after the RK digest, starting with the value; out, the row image after it
  *
  */
 static int
-locator_repl_get_prior_value (DB_VALUE * prior_value, LC_COPYAREA * force_area, LC_COPYAREA_ONEOBJ * obj,
-			      int key_length)
+locator_repl_get_prior_value (DB_VALUE * prior_value, RECDES * recdes)
 {
-  char *ptr, *start_ptr;
+  char *end = recdes->data + recdes->length;
+  char *ptr = PTR_ALIGN (recdes->data, MAX_ALIGNMENT);
 
-  start_ptr = ptr = force_area->mem + obj->offset + key_length;
-  ptr = or_unpack_mem_value (ptr, prior_value);
-  if (ptr == NULL)
+  if (ptr > end)
     {
-      return -1;
+      goto invalid;
     }
 
-  return (int) (ptr - start_ptr);
+  ptr = or_unpack_mem_value (ptr, prior_value);
+  if (ptr == NULL || ptr > end)
+    {
+      goto invalid;
+    }
+
+  ptr = PTR_ALIGN (ptr, INT_ALIGNMENT);
+  if (ptr > end)
+    {
+      goto invalid;
+    }
+
+  recdes->data = ptr;
+  recdes->length = recdes->area_size = CAST_BUFLEN (end - ptr);
+
+  return NO_ERROR;
+
+invalid:
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Invalid serial prior value in data log.");
+  return ER_HA_GENERIC_ERROR;
 }
 
 /*
@@ -9129,9 +9324,11 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   int pruning_type = 0;
   int num_continue_on_error = 0;
   DB_VALUE key_value;
+  const char *key_bytes = NULL, *metadata = NULL;
+  int key_length = 0, metadata_length = 0;
+  BTID rkey_btid;
   DB_VALUE prior_value;
-  bool has_prior_value;
-  int packed_key_value_len;
+  bool has_prior_value = false;
   HFID prev_hfid = HFID_INITIALIZER;
   int has_index;
   bool row_topop_active = false;
@@ -9162,26 +9359,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 
-      packed_key_value_len = locator_repl_get_key_value (&key_value, force_area, obj);
       has_prior_value = LC_ONEOBJ_HAS_PRIOR_VALUE (obj);
-      if (has_prior_value)
-	{
-	  int packed_prior_value_len = locator_repl_get_prior_value (&prior_value, force_area, obj,
-								     packed_key_value_len);
-	  if (packed_prior_value_len < 0)
-	    {
-	      /* fail this object only, as a failed force does below */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      locator_repl_add_error_to_copyarea (reply_area, &reply_recdes, obj, &key_value, er_errid (), er_msg ());
-	      num_continue_on_error++;
-	      pr_clear_value (&key_value);
-	      pr_clear_value (&prior_value);
-	      continue;
-	    }
-	  packed_key_value_len += packed_prior_value_len;
-	}
-
-      LC_REPL_RECDES_FOR_ONEOBJ (force_area, obj, packed_key_value_len, &recdes);
 
       error_code = heap_get_class_hfid (thread_p, &obj->class_oid, &obj->hfid, NULL);
       if (error_code != NO_ERROR)
@@ -9226,8 +9404,40 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	  goto exit_on_error;
 	}
 
-      error_code = locator_repl_prepare_force (thread_p, obj, &old_recdes, &recdes, &key_value, force_scancache);
+      error_code = locator_repl_get_payload (force_area, obj, &key_bytes, &key_length, &metadata,
+					     &metadata_length, &recdes);
       if (error_code == NO_ERROR)
+	{
+	  if (or_unpack_mem_value ((char *) key_bytes, &key_value) == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		      "Invalid replication key value in data log.");
+	      error_code = ER_HA_GENERIC_ERROR;
+	    }
+	}
+      if (error_code == NO_ERROR && has_prior_value)
+	{
+	  /* a _db_serial write-back carries the value it replaced between the RK digest and the row image */
+	  error_code = locator_repl_get_prior_value (&prior_value, &recdes);
+	}
+      if (error_code == NO_ERROR)
+	{
+	  error_code = locator_repl_check_key (thread_p, &obj->class_oid, &key_value, metadata, metadata_length,
+					       &rkey_btid);
+	}
+      if (error_code == NO_ERROR)
+	{
+	  error_code = locator_repl_prepare_force (thread_p, obj, &old_recdes, &recdes, &key_value,
+						   force_scancache, &rkey_btid);
+	}
+      if (error_code == ER_OBJ_OBJECT_NOT_FOUND && has_prior_value && oid_is_serial (&obj->class_oid))
+	{
+	  /* not this node's to take; the object counts as applied */
+	  er_clear ();
+	  serial_repl_skip_missing_row (thread_p, &key_value, &prior_value);
+	  error_code = NO_ERROR;
+	}
+      else if (error_code == NO_ERROR)
 	{
 	  has_index = LC_ONEOBJ_GET_INDEX_FLAG (obj);
 
@@ -9271,17 +9481,52 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	    case LC_FLUSH_UPDATE:
 	    case LC_FLUSH_UPDATE_PRUNE:
 	    case LC_FLUSH_UPDATE_PRUNE_VERIFY:
-	      if (serial_repl_image_is_stale (thread_p, &obj->class_oid, &obj->oid, &recdes,
-					      has_prior_value ? &prior_value : NULL))
-		{
-		  break;	/* not this node's to take; the object counts as applied */
-		}
-	      pruning_type = locator_area_op_to_pruning_type (obj->operation);
-	      error_code =
-		locator_update_force (thread_p, &obj->hfid, &obj->class_oid, &obj->oid, NULL, &recdes, has_index,
-				      NULL, 0, SINGLE_ROW_UPDATE, force_scancache, &force_count, false,
-				      REPL_INFO_TYPE_RBR_NORMAL, pruning_type, NULL, NULL, UPDATE_INPLACE_NONE,
-				      LOCATOR_LOCK_AT_FORCE, false);
+	      {
+		RECDES *image_p = &recdes;
+		RECDES rebuilt_recdes;
+		record_descriptor rebuilt;
+		SERIAL_REPL_APPLY apply;
+		bool is_serial = oid_is_serial (&obj->class_oid);
+
+		if (is_serial)
+		  {
+		    if (!serial_repl_prepare (thread_p, &obj->oid, &key_value, &recdes,
+					      has_prior_value ? &prior_value : NULL, LC_ONEOBJ_IS_SERIAL_ISSUE (obj),
+					      &rebuilt, &apply))
+		      {
+			break;	/* not this node's to take; the object counts as applied */
+		      }
+		    if (apply.rebuilt)
+		      {
+			rebuilt_recdes = rebuilt.get_recdes ();
+			rebuilt_recdes.type = recdes.type;
+			image_p = &rebuilt_recdes;
+		      }
+#if !defined (NDEBUG)
+		    if (FI_INSERTED (FI_TEST_SERIAL_REPL_APPLY_HOLD))
+		      {
+			/* between the checks out of the page latch and the write */
+			int hold_seconds = 20;
+
+			(void) FI_TEST_ARG (thread_p, FI_TEST_SERIAL_REPL_APPLY_HOLD, &hold_seconds, 0);
+		      }
+#endif /* !NDEBUG */
+		    thread_p->serial_repl_apply = &apply;
+		  }
+
+		pruning_type = locator_area_op_to_pruning_type (obj->operation);
+		error_code =
+		  locator_update_force (thread_p, &obj->hfid, &obj->class_oid, &obj->oid, NULL, image_p, has_index,
+					NULL, 0, SINGLE_ROW_UPDATE, force_scancache, &force_count, false,
+					REPL_INFO_TYPE_RBR_NORMAL, pruning_type, NULL, NULL, UPDATE_INPLACE_NONE,
+					LOCATOR_LOCK_AT_FORCE, false);
+
+		if (is_serial)
+		  {
+		    thread_p->serial_repl_apply = NULL;
+		    serial_repl_finish (thread_p, &obj->oid, &apply);
+		  }
+	      }
 
 	      if (error_code == NO_ERROR)
 		{
@@ -9508,6 +9753,16 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
 	case LC_FLUSH_UPDATE:
 	case LC_FLUSH_UPDATE_PRUNE:
 	case LC_FLUSH_UPDATE_PRUNE_VERIFY:
+#if !defined (NDEBUG)
+	  if (FI_INSERTED (FI_TEST_SERIAL_APPLIER_DDL_WRITE_HOLD) && LOG_CHECK_LOG_APPLIER (thread_p)
+	      && oid_is_serial (&obj->class_oid))
+	    {
+	      /* a DDL the log applier runs again: its client read the row, which is not written yet */
+	      int hold_seconds = 20;
+
+	      (void) FI_TEST_ARG (thread_p, FI_TEST_SERIAL_APPLIER_DDL_WRITE_HOLD, &hold_seconds, 0);
+	    }
+#endif /* !NDEBUG */
 	  pruning_type = locator_area_op_to_pruning_type (obj->operation);
 	  error_code =
 	    locator_update_force (thread_p, &obj->hfid, &obj->class_oid, &obj->oid, NULL, &recdes,
@@ -9848,7 +10103,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	  /* not locked at select: lock per the statement's policy; locator_update_force () will not lock again */
 	  scan = locator_lock_and_get_object (thread_p, oid, &class_oid, &copy_recdes, scan_cache, X_LOCK, COPY,
 					      NULL_CHN, LOG_ERROR_IF_DELETED, LOCATOR_LOCK_IS_TRANSIENT (lock_policy),
-					      true, HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+					      true, HEAP_RECDES_DONT_CONSUME_RAW_BYTES, NULL);
 	  if (saved_mvcc_snapshot != NULL)
 	    {
 	      scan_cache->mvcc_snapshot = saved_mvcc_snapshot;
@@ -10118,6 +10373,7 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
   MVCCID mvccid;
   MVCC_REC_HEADER *p_mvcc_rec_header = NULL;
   bool classname_was_alloced = false;
+  bool replicated = false;
 
 /* temporary disable standalone optimization (non-mvcc insert/delete style).
  * Must be activated when dynamic heap is introduced */
@@ -10371,32 +10627,45 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
        * Generates the replication log info. for data insert/delete
        * for the update cases, refer to locator_update_force()
        */
-      if (need_replication && index->type == BTREE_PRIMARY_KEY && error_code == NO_ERROR
+      /*TODO: We need to review a method to record replication logs only when the replication key (RK) has already been determined, instead of checking all RK candidates and handling the replicated flag. 
+         Also, a comprehensive refactoring of replication-related operations and variables, including need_replication, is required(EPIC CBRD-26096). */
+      if (error_code == NO_ERROR && need_replication && !replicated
+	  && or_is_replication_candidate_key (index)
 	  && !LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
 	{
-	  if (is_insert && heap_recdes_contains_oos (recdes))
+	  bool repl_on = false;
+
+	  error_code = heap_get_class_repl_on (thread_p, class_oid, &repl_on);
+	  if (error_code == NO_ERROR && repl_on)
 	    {
-	      // insert oos replication log
-	      for (int i = 0; i < (int) thread_p->oos_oids.size (); i++)
+	      /* OOS replication records describe an inserted post-image. A delete only needs its primary key;
+	       * partition moves have already consumed the OOS insert LSAs while inserting the destination row. */
+	      if (is_insert && heap_recdes_contains_oos (recdes))
 		{
-		  LOG_RCVINDEX oos_repl_rcvindex = locator_oos_repl_rcvindex (thread_p->oos_oids[i]);
-		  error_code = repl_log_insert (thread_p,
-						class_oid,
-						&thread_p->oos_oids[i].oid,
-						LOG_REPLICATION_DATA,
-						oos_repl_rcvindex, key_dbvalue, REPL_INFO_TYPE_RBR_NORMAL);
-		  if (error_code != NO_ERROR)
+		  /* insert oos replication log */
+		  for (int i = 0; i < (int) thread_p->oos_oids.size (); i++)
 		    {
-		      assert (er_errid () != NO_ERROR);
-		      goto error;
+		      LOG_RCVINDEX oos_repl_rcvindex = locator_oos_repl_rcvindex (thread_p->oos_oids[i]);
+		      error_code = repl_log_insert (thread_p,
+						    class_oid,
+						    &thread_p->oos_oids[i].oid,
+						    LOG_REPLICATION_DATA,
+						    oos_repl_rcvindex, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL);
+		      if (error_code != NO_ERROR)
+			{
+			  assert (er_errid () != NO_ERROR);
+			  goto error;
+			}
 		    }
 		}
-	    }
 
-	  error_code =
-	    repl_log_insert (thread_p, class_oid, inst_oid, datayn ? LOG_REPLICATION_DATA : LOG_REPLICATION_STATEMENT,
-			     is_insert ? RVREPL_DATA_INSERT : RVREPL_DATA_DELETE, key_dbvalue,
-			     REPL_INFO_TYPE_RBR_NORMAL);
+	      error_code =
+		repl_log_insert (thread_p, class_oid, inst_oid,
+				 datayn ? LOG_REPLICATION_DATA : LOG_REPLICATION_STATEMENT,
+				 is_insert ? RVREPL_DATA_INSERT : RVREPL_DATA_DELETE, key_dbvalue,
+				 index, REPL_INFO_TYPE_RBR_NORMAL);
+	      replicated = true;
+	    }
 	}
       if (error_code != NO_ERROR)
 	{
@@ -10620,7 +10889,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   HEAP_CACHE_ATTRINFO *old_attrinfo = NULL;
   int new_num_found, old_num_found;
   BTID new_btid, old_btid;
-  int pk_btid_index = -1;
+  int rk_btid_index = -1;
   DB_VALUE *new_key = NULL, *old_key = NULL;
   DB_VALUE *repl_old_key = NULL;
   DB_VALUE new_dbvalue, old_dbvalue;
@@ -10770,11 +11039,26 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
   for (i = 0; i < num_btids; i++)
     {
       index = &(new_attrinfo->last_classrepr->indexes[i]);
-      if (pk_btid_index == -1 && repl_info != NULL && repl_info->need_replication == true
-	  && !LOG_CHECK_LOG_APPLIER (thread_p) && index->type == BTREE_PRIMARY_KEY
+      /* TODO: The replication condition is checked here inside the loop, but the actual
+       *       replication log is generated after the loop. This split is worth cleaning up
+       *       in a future refactoring. */
+      if (rk_btid_index == -1 && repl_info != NULL && repl_info->need_replication == true
+	  && !LOG_CHECK_LOG_APPLIER (thread_p) && or_is_replication_candidate_key (index)
 	  && log_does_allow_replication () == true)
 	{
-	  pk_btid_index = i;
+	  bool repl_on = false;
+
+	  /* A class-record fetch failure here can carry a real error such as ER_INTERRUPTED
+	   * (e.g. the transaction was killed); propagate it instead of dropping it. */
+	  error_code = heap_get_class_repl_on (thread_p, class_oid, &repl_on);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
+	    }
+	  if (repl_on)
+	    {
+	      rk_btid_index = i;
+	    }
 	}
 
       /* check for specified update attributes */
@@ -11081,7 +11365,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
               std::swap (preserved_oos_insert_lsa_queue, tdes->oos_insert_lsa_queue);
 /* *INDENT-ON* */
 
-	      if (pk_btid_index == i)
+	      if (rk_btid_index == i)
 		{
 		  /*
 		   * save lsa before it is overwritten by FK action. repl_update_lsa already holds this row's
@@ -11103,7 +11387,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
               std::swap (preserved_oos_insert_lsa_queue, tdes->oos_insert_lsa_queue);
 /* *INDENT-ON* */
 
-	      if (pk_btid_index == i)
+	      if (rk_btid_index == i)
 		{
 		  /* restore repl_insert_lsa and repl_update_lsa */
 		  assert (error_code != NO_ERROR || LSA_ISNULL (&tdes->repl_insert_lsa));
@@ -11118,7 +11402,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	    }
 	}
 
-      if (pk_btid_index == i && repl_old_key == NULL)
+      if (rk_btid_index == i && repl_old_key == NULL)
 	{
 	  repl_old_key = pr_make_ext_value ();
 	  pr_clone_value (old_key, repl_old_key);
@@ -11136,7 +11420,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	}
     }
 
-  if (pk_btid_index != -1)
+  if (rk_btid_index != -1)
     {
       assert (repl_info != NULL);
 
@@ -11146,7 +11430,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	{
 	  key_domain = NULL;
 	  repl_old_key =
-	    heap_attrvalue_get_key (thread_p, pk_btid_index, old_attrinfo, old_recdes, &old_btid, &old_dbvalue,
+	    heap_attrvalue_get_key (thread_p, rk_btid_index, old_attrinfo, old_recdes, &old_btid, &old_dbvalue,
 				    aligned_oldbuf, NULL, &key_domain);
 	  if (repl_old_key == NULL)
 	    {
@@ -11184,7 +11468,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	    {
 	      db_make_null (&new_dbvalue);
 	      new_key =
-		heap_attrvalue_get_key (thread_p, pk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
+		heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
 					aligned_newbuf, NULL, NULL);
 	      if (new_key == NULL)
 		{
@@ -11198,7 +11482,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	      LOG_RCVINDEX oos_repl_rcvindex = locator_oos_repl_rcvindex (thread_p->oos_oids[i]);
 	      error_code =
 		repl_log_insert (thread_p, class_oid, &thread_p->oos_oids[i].oid, LOG_REPLICATION_DATA,
-				 oos_repl_rcvindex, new_key, REPL_INFO_TYPE_RBR_NORMAL);
+				 oos_repl_rcvindex, new_key,
+				 &new_attrinfo->last_classrepr->indexes[rk_btid_index], REPL_INFO_TYPE_RBR_NORMAL);
 	      if (error_code != NO_ERROR)
 		{
 		  assert (er_errid () != NO_ERROR);
@@ -11215,6 +11500,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 
       error_code =
 	repl_log_insert (thread_p, class_oid, oid, LOG_REPLICATION_DATA, RVREPL_DATA_UPDATE, repl_old_key,
+			 &new_attrinfo->last_classrepr->indexes[rk_btid_index],
 			 (REPL_INFO_TYPE) repl_info->repl_info_type);
 
       if (free_old_key)
@@ -11787,6 +12073,8 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   bool is_scancache_started = false;
   bool is_attrinfo_started = false;
   bool is_bt_checkscan_started = false;
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heap that the index must hold */
+  bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
   if (mvcc_snapshot == NULL)
@@ -11860,7 +12148,14 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  if (locator_eval_filter_predicate (thread_p, &index->btid, index->filter_predicate, class_oid, &p_inst_oid, 1,
 					     &recordp, &ev_res) != NO_ERROR)
 	    {
-	      isallvalid = DISK_ERROR;
+	      /* Whether the index must hold the object is unknown, so num_heap_oids is not exact and the object is not
+	       * checked. */
+	      is_heap_counted = false;
+	      if (isallvalid != DISK_INVALID)
+		{
+		  isallvalid = DISK_ERROR;
+		}
+	      continue;
 	    }
 	  else if (ev_res != V_TRUE)
 	    {
@@ -11902,7 +12197,16 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 		  goto error;
 		}
 
-	      if (isvalid == DISK_INVALID)
+	      if (isvalid == DISK_ERROR)
+		{
+		  /* The pair could not be checked. Go on with the other objects, but do not report the index
+		   * consistent. */
+		  if (isallvalid != DISK_INVALID)
+		    {
+		      isallvalid = DISK_ERROR;
+		    }
+		}
+	      else if (isvalid == DISK_INVALID)
 		{
 		  if (repair)
 		    {
@@ -11956,9 +12260,20 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	}
     }
 
-  if (scan != S_END && isallvalid != DISK_INVALID)
+  if (scan != S_END)
     {
-      isallvalid = DISK_ERROR;
+      if (er_errid () == ER_INTERRUPTED)
+	{
+	  /* in case of user interrupt */
+	  goto error;
+	}
+
+      /* The heap scan stopped early, so num_heap_oids is not the number of objects of the heap. */
+      is_heap_counted = false;
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
     }
 
   /* close the index check-scan */
@@ -12021,17 +12336,20 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       if (btree_range_scan (thread_p, &bt_scan, btree_range_scan_select_visible_oids) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_cnt = bt_scan.n_oids_read_last_iteration;
       if (oid_cnt < 0)
 	{
 	  assert (false);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_area = isid.oid_list->oidp;
@@ -12087,7 +12405,16 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
       isallvalid = DISK_INVALID;
     }
 
-  if (num_heap_oids != num_btree_oids)
+  if (!is_heap_counted || !is_btree_counted)
+    {
+      /* A scan stopped early (an interrupt or an error), or the filter predicate of an object could not be
+       * evaluated, so the counts cannot be compared and the index is not reported consistent. */
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
+    }
+  else if (num_heap_oids != num_btree_oids)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12212,6 +12539,8 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
   long long btree_oid_cnt, btree_null_cnt, btree_key_cnt;
 #endif /* SERVER_MODE */
   bool bt_checkscan_inited = false;
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heaps */
+  bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
   if (mvcc_snapshot == NULL)
@@ -12353,7 +12682,16 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 		      goto error;
 		    }
 
-		  if (isvalid == DISK_INVALID)
+		  if (isvalid == DISK_ERROR)
+		    {
+		      /* The pair could not be checked. Go on with the other objects, but do not report the index
+		       * consistent. */
+		      if (isallvalid != DISK_INVALID)
+			{
+			  isallvalid = DISK_ERROR;
+			}
+		    }
+		  else if (isvalid == DISK_INVALID)
 		    {
 		      if (repair)
 			{
@@ -12405,9 +12743,20 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	    }
 	}
 
-      if (scan != S_END && isallvalid != DISK_INVALID)
+      if (scan != S_END)
 	{
-	  isallvalid = DISK_ERROR;
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      /* in case of user interrupt */
+	      goto error;
+	    }
+
+	  /* The heap scan stopped early, so num_heap_oids is not the number of objects of the heaps. */
+	  is_heap_counted = false;
+	  if (isallvalid != DISK_INVALID)
+	    {
+	      isallvalid = DISK_ERROR;
+	    }
 	}
 
       /* close the index check-scan */
@@ -12462,11 +12811,13 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	  NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       if (btree_range_scan (thread_p, &bt_scan, btree_range_scan_select_visible_oids) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_cnt = bt_scan.n_oids_read_last_iteration;
@@ -12477,6 +12828,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       if (oid_cnt == -1)
 	{
 	  assert (false);
+	  is_btree_counted = false;
 	  break;
 	}
 
@@ -12593,8 +12945,16 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
 #endif
 
-  /* Do the numbers add up? */
-  if (num_heap_oids != num_btree_oids + num_nulls)
+  /* Do the numbers add up? A scan that stopped early (an interrupt or an error) has no number to compare, and the
+   * index is not reported consistent then. */
+  if (!is_heap_counted || !is_btree_counted)
+    {
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
+    }
+  else if (num_heap_oids != num_btree_oids + num_nulls)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12619,7 +12979,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
 
 #if defined(SA_MODE)
-  if (num_heap_oids != btree_oid_cnt)
+  if (is_heap_counted && num_heap_oids != btree_oid_cnt)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12643,7 +13003,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       isallvalid = DISK_INVALID;
     }
 
-  if (num_nulls != btree_null_cnt)
+  if (is_heap_counted && num_nulls != btree_null_cnt)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -14856,109 +15216,6 @@ locator_area_op_to_pruning_type (LC_COPYAREA_OPERATION op)
   return 0;
 }
 
-#if 0				// defined (ENABLE_UNUSED_FUNCTION_2)
-static int
-locator_prefetch_index_page (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * classrec, RECDES * recdes,
-			     int btid_index, HEAP_CACHE_ATTRINFO * attr_info)
-{
-  int error = NO_ERROR;
-  BTID *btid = NULL;
-
-  btid = heap_indexinfo_get_btid (btid_index, attr_info);
-  if (btid == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  error = locator_prefetch_index_page_internal (thread_p, btid, class_oid, classrec, recdes);
-  return error;
-}
-
-static int
-locator_prefetch_index_page_internal (THREAD_ENTRY * thread_p, BTID * btid, OID * class_oid, RECDES * classrec,
-				      RECDES * recdes)
-{
-  int error = NO_ERROR;
-  BTREE_CHECKSCAN bt_checkscan, *bt_checkscan_p = NULL;
-  HEAP_CACHE_ATTRINFO attr_info;
-  HEAP_CACHE_ATTRINFO *attr_info_p = NULL;
-  HFID hfid;
-  int index_id = -1;
-  char buf[DBVAL_BUFSIZE + MAX_ALIGNMENT], *aligned_buf;
-  DB_VALUE dbvalue;
-  DB_VALUE *key = NULL;
-  KEY_VAL_RANGE key_val_range;
-  INDX_SCAN_ID isid;
-  BTID tmp_btid = *btid;
-
-  aligned_buf = PTR_ALIGN (buf, MAX_ALIGNMENT);
-
-  or_class_hfid (classrec, &hfid);
-  if (HFID_IS_NULL (&hfid))
-    {
-      return NO_ERROR;
-    }
-
-  index_id = heap_attrinfo_start_with_btid (thread_p, class_oid, &tmp_btid, &attr_info);
-  if (index_id < 0)
-    {
-      goto free_and_return;
-    }
-  attr_info_p = &attr_info;
-
-  if (btree_keyoid_checkscan_start (thread_p, &tmp_btid, &bt_checkscan) != NO_ERROR)
-    {
-      error = ER_FAILED;
-      goto free_and_return;
-    }
-  bt_checkscan_p = &bt_checkscan;
-
-  BTREE_INIT_SCAN (&bt_checkscan_p->btree_scan);
-  scan_init_index_scan (&isid, &bt_checkscan_p->oid_list, NULL);
-
-  if (heap_attrinfo_read_dbvalues_without_oid (thread_p, recdes, attr_info_p) != NO_ERROR)
-    {
-      error = ER_FAILED;
-      goto free_and_return;
-    }
-
-  key = heap_attrvalue_get_key (thread_p, index_id, attr_info_p, recdes, &tmp_btid, &dbvalue, aligned_buf, NULL, NULL);
-  if (key == NULL)
-    {
-      error = ER_FAILED;
-      goto free_and_return;
-    }
-
-  pr_share_value (key, &key_val_range.key1);
-  pr_share_value (key, &key_val_range.key2);
-  key_val_range.range = GE_LE;
-  key_val_range.num_index_term = 0;
-
-  btree_keyval_search (thread_p, &tmp_btid, S_SELECT, &bt_checkscan_p->btree_scan, &key_val_range, class_oid, NULL,
-		       &isid, false);
-
-  btree_scan_clear_key (&bt_checkscan.btree_scan);
-
-free_and_return:
-  if (key == &dbvalue)
-    {
-      pr_clear_value (key);
-    }
-
-  if (bt_checkscan_p)
-    {
-      btree_keyoid_checkscan_end (thread_p, bt_checkscan_p);
-    }
-
-  if (attr_info_p)
-    {
-      heap_attrinfo_end (thread_p, attr_info_p);
-    }
-
-  return error;
-}
-#endif
-
 /*
  * locator_incr_num_transient_classnames - increase number
  *
@@ -15430,6 +15687,7 @@ xlocator_redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, 
  * recdes_header (out) : MVCC header of the version read.
  * lock_acquired (in/out) : whether we hold the row's lock; cleared when it was handed to the owner and lost
  * transient (in)      : whether that lock request was counted transient
+ * lock_mode (in)      : the lock the caller asked for on the row, for the lock wait diagnostics
  *
  * Note: settled means no delete is left undecided. A deleter holds no row lock and may still roll back,
  *	 so it is waited out and the version read again; our row lock bounds that to one owner, which stamps the row
@@ -15437,7 +15695,7 @@ xlocator_redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, 
  */
 static SCAN_CODE
 locator_get_settled_last_version (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * context, bool is_mvcc_class,
-				  MVCC_REC_HEADER * recdes_header, bool * lock_acquired, bool transient)
+				  MVCC_REC_HEADER * recdes_header, bool * lock_acquired, bool transient, LOCK lock_mode)
 {
   SCAN_CODE scan = S_SUCCESS;
 #if defined (SERVER_MODE)
@@ -15484,7 +15742,9 @@ locator_get_settled_last_version (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * co
       if (owner_mvccid != MVCCID_NULL)
 	{
 	  /* read while the page the stamp was seen on is still fixed: see lock_get_tran_wake_generation () */
-	  LK_STAMP_SEEN seen = { owner_mvccid, lock_get_tran_wake_generation () };
+	  LK_STAMP_SEEN seen =
+	    { owner_mvccid, lock_get_tran_wake_generation (), {*context->oid_p, *context->class_oid_p, lock_mode}
+	  };
 	  LK_HELD_ROW held = { context->oid_p, context->class_oid_p, transient, false };
 
 	  if (context->scan_cache != NULL && context->scan_cache->cache_last_fix_page
@@ -15755,17 +16015,19 @@ locator_object_is_ours (THREAD_ENTRY * thread_p, const OID * oid, const OID * cl
  * owner_bypass_ok (in) : Whether a row this transaction stamped may be touched again without the row lock; not
  *			  for a client fetch, which caches the lock it asked for.
  * lock_acquired_p (out) : Whether this call took the lock and still holds it; may be NULL.
+ * mvcc_header_p (out) : The settled last version's MVCC header on success; may be NULL.
  *
  * NOTE: Caller must handle the cleanup of context
  */
 static SCAN_CODE
 locator_lock_and_get_object_internal (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * context, LOCK lock_mode,
-				      bool transient, bool owner_bypass_ok, bool * lock_acquired_p)
+				      bool transient, bool owner_bypass_ok, bool * lock_acquired_p,
+				      MVCC_REC_HEADER * mvcc_header_p)
 {
   SCAN_CODE scan = S_SUCCESS;
   bool lock_acquired = false;
   int granted;
-  MVCC_REC_HEADER recdes_header;
+  MVCC_REC_HEADER recdes_header = MVCC_REC_HEADER_INITIALIZER;
   bool is_mvcc_class;
   int (*lock_fn) (THREAD_ENTRY *, const OID *, const OID *, LOCK, int) =
     (transient ? lock_object_transient : lock_object);
@@ -15812,7 +16074,8 @@ locator_lock_and_get_object_internal (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT 
 
   assert (OID_IS_ROOTOID (context->class_oid_p) || lock_mode == S_LOCK || lock_mode == X_LOCK);
 
-  scan = locator_get_settled_last_version (thread_p, context, is_mvcc_class, &recdes_header, &lock_acquired, transient);
+  scan = locator_get_settled_last_version (thread_p, context, is_mvcc_class, &recdes_header, &lock_acquired, transient,
+					   lock_mode);
   if (scan != S_SUCCESS && scan != S_SUCCESS_CHN_UPTODATE)
     {
       goto error;
@@ -15826,6 +16089,10 @@ locator_lock_and_get_object_internal (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT 
   if (lock_acquired_p != NULL)
     {
       *lock_acquired_p = lock_acquired;
+    }
+  if (mvcc_header_p != NULL)
+    {
+      *mvcc_header_p = recdes_header;
     }
   return scan;
 
@@ -15907,7 +16174,8 @@ locator_get_last_version_locked_at_select (THREAD_ENTRY * thread_p, OID * oid, O
     }
 
   is_mvcc_class = !mvcc_is_mvcc_disabled_class (class_oid);
-  scan = locator_get_settled_last_version (thread_p, &context, is_mvcc_class, &recdes_header, &lock_offered, false);
+  scan = locator_get_settled_last_version (thread_p, &context, is_mvcc_class, &recdes_header, &lock_offered, false,
+					   X_LOCK);
   found_version = (scan == S_SUCCESS || scan == S_SUCCESS_CHN_UPTODATE);
   if (found_version && is_mvcc_class)
     {
@@ -15964,9 +16232,10 @@ locator_lock_and_get_object_with_evaluation (THREAD_ENTRY * thread_p, OID * oid,
 
   if (recdes == NULL && mvcc_reev_data != NULL)
     {
-      /* peek if only for reevaluation */
+      /* only for reevaluation: a copy when there is a cache to copy into, so that the page is let go before the
+       * conditions and assignments are evaluated again */
       recdes = &recdes_local;
-      ispeeking = PEEK;
+      ispeeking = (scan_cache != NULL) ? COPY : PEEK;
       old_chn = NULL_CHN;
     }
 
@@ -16006,7 +16275,8 @@ locator_lock_and_get_object_with_evaluation (THREAD_ENTRY * thread_p, OID * oid,
     }
 
   scan =
-    locator_lock_and_get_object_internal (thread_p, &context, lock_mode, transient, owner_bypass_ok, &lock_acquired);
+    locator_lock_and_get_object_internal (thread_p, &context, lock_mode, transient, owner_bypass_ok, &lock_acquired,
+					  NULL);
 
   /* perform reevaluation */
   if (mvcc_reev_data != NULL && (scan == S_SUCCESS || scan == S_SUCCESS_CHN_UPTODATE))
@@ -16037,6 +16307,13 @@ locator_lock_and_get_object_with_evaluation (THREAD_ENTRY * thread_p, OID * oid,
 	       * which was already evaluated. */
 	      goto exit;
 	    }
+	}
+      if (ispeeking == COPY && scan == S_SUCCESS)
+	{
+	  /* The last version is another transaction's and the row was copied: the reevaluation may run a subquery or
+	   * a stored procedure (a condition, the right side of an assignment), which starts with no heap page held
+	   * (CBRD-28426). A fixed scan's cache keeps its page; its block evaluates nothing that waits. */
+	  heap_clean_get_context (thread_p, &context);
 	}
       ev_res = locator_mvcc_reev_cond_and_assignment (thread_p, scan_cache, mvcc_reev_data, &mvcc_header, oid, recdes);
       if (ev_res != V_TRUE)
@@ -16188,7 +16465,7 @@ locator_get_object (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, R
   else
     {
       /* Locking */
-      scan_code = locator_lock_and_get_object_internal (thread_p, &context, lock_mode, false, false, NULL);
+      scan_code = locator_lock_and_get_object_internal (thread_p, &context, lock_mode, false, false, NULL, NULL);
     }
 
   heap_clean_get_context (thread_p, &context);
@@ -16214,12 +16491,13 @@ locator_get_object (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, R
  *                            - LOG_WARNING_IF_DELETED: set only warning
  * transient (in)      : whether this request is one the statement gives back when it ends
  * recdes_consumption_policy (in) : Whether the caller consumes the returned raw RECDES bytes.
+ * mvcc_header (out)   : the settled last version's MVCC header on success; may be NULL
  */
 SCAN_CODE
 locator_lock_and_get_object (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid, RECDES * recdes,
 			     HEAP_SCANCACHE * scan_cache, LOCK lock, int ispeeking, int old_chn,
 			     NON_EXISTENT_HANDLING non_ex_handling_type, bool transient, bool owner_bypass_ok,
-			     HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy)
+			     HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy, MVCC_REC_HEADER * mvcc_header)
 {
   HEAP_GET_CONTEXT context;
   SCAN_CODE scan_code;
@@ -16235,7 +16513,8 @@ locator_lock_and_get_object (THREAD_ENTRY * thread_p, const OID * oid, OID * cla
 
   heap_init_get_context (thread_p, &context, oid, class_oid, recdes, scan_cache, ispeeking, old_chn,
 			 recdes_consumption_policy);
-  scan_code = locator_lock_and_get_object_internal (thread_p, &context, lock, transient, owner_bypass_ok, NULL);
+  scan_code =
+    locator_lock_and_get_object_internal (thread_p, &context, lock, transient, owner_bypass_ok, NULL, mvcc_header);
   heap_clean_get_context (thread_p, &context);
   return scan_code;
 }
@@ -16550,10 +16829,12 @@ locator_mvcc_reeval_scan_filters (THREAD_ENTRY * thread_p, const OID * oid, HEAP
 	    }
 	  scan_cache_inited = true;
 	  local_scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+	  /* the row is copied: its page is let go at once, not kept in the cache while the filters below are evaluated */
+	  local_scan_cache.cache_last_fix_page = false;
 
 	  /* record is consumed only through the attribute layer for MVCC reevaluation (CBRD-26847) */
 	  scan_code =
-	    heap_get_visible_version (thread_p, oid_inst, NULL, recdesp, &local_scan_cache, PEEK, NULL_CHN,
+	    heap_get_visible_version (thread_p, oid_inst, NULL, recdesp, &local_scan_cache, COPY, NULL_CHN,
 				      HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 	  if (scan_code != S_SUCCESS)
 	    {
@@ -16893,17 +17174,6 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   return error_code;
 }
 
-bool
-has_errors_filtered_for_insert (std::vector<int> error_filter_array)
-{
-  if (std::find (error_filter_array.begin(), error_filter_array.end(), ER_BTREE_UNIQUE_FAILED)
-                 != error_filter_array.end ())
-  {
-    return true;
-  }
-
-  return false;
-}
 // *INDENT-ON*
 
 void

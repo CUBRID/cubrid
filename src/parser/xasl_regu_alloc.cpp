@@ -87,7 +87,7 @@ regu_xasl_proc_init (xasl_node &node, PROC_TYPE type)
     case MERGELIST_PROC:
       break;
 
-    case HASHJOIN_PROC:
+    case HASHBUILD_PROC:
       break;
 
     case SCAN_PROC:
@@ -205,6 +205,15 @@ regu_spec_target_init (access_spec_node &spec, TARGET_TYPE type)
       break;
     case TARGET_DBLINK:
       break;
+    case TARGET_HASH_PROBE:
+      spec.s.hash_probe_node.build_xasl = NULL;
+      spec.s.hash_probe_node.join_type = NO_JOIN;
+      spec.s.hash_probe_node.swapped = false;
+      spec.s.hash_probe_node.key_cnt = 0;
+      spec.s.hash_probe_node.probe_key_list = NULL;
+      spec.s.hash_probe_node.build_val_cnt = 0;
+      spec.s.hash_probe_node.build_val_pos = NULL;
+      break;
     default:
       // do nothing
       break;
@@ -222,11 +231,12 @@ regu_init (indx_info &ii)
   ii.key_info.key_ranges = NULL;
   ii.key_info.is_constant = false;
   ii.key_info.key_limit_reset = false;
-  ii.key_info.is_user_given_keylimit = false;
   ii.key_info.key_limit_l = NULL;
   ii.key_info.key_limit_u = NULL;
   ii.orderby_desc = 0;
   ii.groupby_desc = 0;
+  ii.analytic_sort_cols = 0;
+  ii.analytic_desc_cols = 0;
   ii.use_desc_index = 0;
   ii.orderby_skip = 0;
   ii.groupby_skip = 0;

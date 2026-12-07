@@ -132,9 +132,10 @@ struct expr_pred
   DB_VALUE **arg3p;		/* LIKE escape, when present */
   REL_OP rel_op;
   DB_TYPE fast_type;		/* direct-compare type, or DB_TYPE_UNKNOWN -> the term's decided comparison */
-  /* comp leaves: the comparison the unpack decided for the term (COMP_EVAL_TERM.compare), which a leaf that is not a
-   * direct compare makes as eval_value_rel_cmp () does; NULL for a term left to its values and for a pinned literal
-   * (both sides are then of the left side's type) */
+  /* comp leaves: the comparison the unpack decided for the term (COMP_EVAL_TERM.compare), set on the server by
+   * expr_pred_bind (); a leaf that is not a direct compare makes it as eval_value_rel_cmp () does, a pinned literal
+   * compares in its target domain, and a pinned host variable is converted by its conv[1] into target[1] once per
+   * execution (expr_pred_pin_hostvar ()); NULL for a term left to its values */
   const DOMAIN_COMPARE *compare;
 
   /* scan-filter leaves (EXPR_PRED_COMP_FETCH): the operands are fetched per row through
@@ -159,6 +160,14 @@ struct expr_pred
    * (expr_scan_pred_build ()); the row compares same-typed values directly */
   bool rhs_pinned;
   DB_VALUE pinned_rhs;
+  /* a host variable right side (an auto-parameterized literal) pinned the same way: its value comes with each
+   * execution, so the build only marks it, and the execution's bound value is converted into pinned_rhs once per
+   * execution (expr_pred_pin_hostvar ()); pin_stamp is the query id of the execution whose value it holds */
+  bool rhs_pin_hostvar;
+  bool pin_stamp_valid;
+  unsigned long long pin_stamp;
+  /* the tree's root only: whether a leaf pins a host variable -- 0 not yet known, 1 no, 2 yes */
+  signed char pin_hostvar_any;
   EXPR_PROG *prog;		/* the tree's root only: the operand program it owns */
 
   /* the tree's root only: the compiled arithmetic nodes whose values a consumer of the
@@ -1491,6 +1500,27 @@ expr_k_fetch (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
   return NO_ERROR;
 }
 
+/* Copy a value into a step's own slot, failing when the copy fails.  pr_clone_value () drops the error of the type's
+ * setval (the allocation of a string's copy) and answers NO_ERROR with the slot left NULL -- a value the step would
+ * publish, and a step that computes once per execution would keep, where the interpreter, which reads the node's
+ * value in place, copies nothing and cannot fail. */
+static int
+expr_slot_clone (const DB_VALUE * src, DB_VALUE * slot)
+{
+  const PR_TYPE *type = (src != NULL && !DB_IS_NULL (src)) ? pr_type_from_id (DB_VALUE_DOMAIN_TYPE (src)) : NULL;
+
+  if (type == NULL)
+    {
+      return pr_clone_value (src, slot);	/* a NULL keeps its domain: nothing to allocate */
+    }
+  if (type->setval (slot, src, true) != NO_ERROR)
+    {
+      pr_clear_value (slot);
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
 /* A COLLATE-flagged arithmetic node (REGU_VARIABLE_APPLY_COLLATION): the interpreted path does not cast the value but
  * re-labels its codeset and collation with the node's domain (fetch_peek_dbval_slow ()'s epilogue).  The step clones
  * the node's value into its own slot before the relabel: the producing step's slot may serve another reader through
@@ -1501,7 +1531,7 @@ expr_k_relabel (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
   const TP_DOMAIN *collate = regu_produced_domain (step->regu);
 
   pr_clear_value (step->out);
-  if (pr_clone_value (*step->arg1p, step->out) != NO_ERROR)
+  if (expr_slot_clone (*step->arg1p, step->out) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -1541,7 +1571,15 @@ expr_k_nested_prog (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
  * the interpreter runs around the same body (fetch_arith_node_resolve): the node's domains, its slot cleared.  The
  * result is the node's own slot (arithptr->value), published by pointer like a leaf fetch -- the body
  * writes there and the interpreter's consumers read there, so nothing is copied.  T_INCR/T_DECR publish their left
- * operand itself (FETCH_ARITH_RAW_LEFT), outside the epilogue, as the interpreter does. */
+ * operand itself (FETCH_ARITH_RAW_LEFT), outside the epilogue, as the interpreter does.
+ *
+ * A step that owns a slot (expr_compile_generic ()) computes once per execution, as the interpreter keeps such a node
+ * (FETCH_ALL_CONST): on the first row of an execution that reaches it, it copies the value into the slot its cell was
+ * wired to, and on the later rows it returns at once -- clearing the mark of a '?' check, which skips the same operands
+ * on every row of the execution.  It copies because the node's slot is the interpreter's: an interpreted evaluation of
+ * the same node rewrites it, and a clear of the XASL node empties it (qexec_clear_arith_list () -- at the end of the
+ * execution, and at the start of every run of a BUILD_SCHEMA_PROC's iterations), while a step that returns at once
+ * reads nothing again.  The slot is the program's and keeps the value until expr_prog_reset (). */
 static int
 expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
 {
@@ -1550,6 +1588,10 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
   int rc;
 
   step->skip = 0;
+  if (step->out != NULL && step->once_exec != 0 && step->once_exec == ctx->prog->n_executions)
+    {
+      return NO_ERROR;
+    }
   a.regu_var = step->regu;
   a.arithptr = step->regu->value.arithptr;
   a.vd = ctx->vd;
@@ -1577,11 +1619,14 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
     {
       return rc;
     }
+  /* as fetch_peek_arith (), which this step replaces */
+  assert (!regu_opcode_may_wait (a.arithptr->opcode) || !pgbuf_holds_heap_or_btree_page (ctx->thread_p));
   expr_frames_add (ctx, step->level);
   rc = ((FETCH_ARITH_OP) step->fn) (ctx->thread_p, &a);
   expr_frames_add (ctx, -step->level);
   if (rc == FETCH_ARITH_RAW_LEFT)
     {
+      assert (step->out == NULL);	/* T_INCR, T_DECR: never once per execution (fetch_opcode_caches ()) */
       *step->out_cell = a.peek_left;
       return NO_ERROR;
     }
@@ -1592,6 +1637,16 @@ expr_k_generic (EXPR_STEP * step, EXPR_EVAL_CTX * ctx)
 
   /* an operator such as ABS returns its fixed operand without conversion */
   numeric_db_value_to_float_domain (a.arithptr->value, a.domain);
+  if (step->out != NULL)
+    {
+      pr_clear_value (step->out);
+      if (expr_slot_clone (a.arithptr->value, step->out) != NO_ERROR)
+	{
+	  return ER_FAILED;	/* the copy failed: nothing is kept for the execution */
+	}
+      step->once_exec = ctx->prog->n_executions;
+      return NO_ERROR;
+    }
   *step->out_cell = a.arithptr->value;
   return NO_ERROR;
 }
@@ -2956,6 +3011,27 @@ expr_scan_pred_build_chain (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int dep
   return pred;
 }
 
+/* The comparisons whose host variable a leaf pins (expr_scan_pred_build ()): the left side of type to, a host
+ * variable of type from that the term converts into it.  The conversion runs at execution, where the leaf can no
+ * longer fall back to the interpreter, so only one that cannot fail: a narrower number into DOUBLE, BIGINT or INTEGER,
+ * the types a leaf compares directly. */
+static bool
+expr_pin_hostvar_safe (DB_TYPE to, DB_TYPE from)
+{
+  switch (to)
+    {
+    case DB_TYPE_DOUBLE:
+      return (from == DB_TYPE_SHORT || from == DB_TYPE_INTEGER || from == DB_TYPE_BIGINT || from == DB_TYPE_FLOAT
+	      || from == DB_TYPE_NUMERIC || from == DB_TYPE_MONETARY);
+    case DB_TYPE_BIGINT:
+      return (from == DB_TYPE_SHORT || from == DB_TYPE_INTEGER);
+    case DB_TYPE_INTEGER:
+      return (from == DB_TYPE_SHORT);
+    default:
+      return false;
+    }
+}
+
 static EXPR_PRED *
 expr_scan_pred_build (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int depth, int depth_limit, bool shareable)
 {
@@ -2998,7 +3074,7 @@ expr_scan_pred_build (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int depth, in
 	const COMP_EVAL_TERM *et;
 	DB_TYPE t1, t2, fast_type;
 	DB_VALUE pinned;
-	bool pin_rhs = false, exact;
+	bool pin_rhs = false, pin_hostvar = false, exact;
 
 	if (pr->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
 	  {
@@ -3029,21 +3105,31 @@ expr_scan_pred_build (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int depth, in
 	t1 = expr_scan_operand_type (bctx, et->lhs);
 	t2 = expr_scan_operand_type (bctx, et->rhs);
 	db_make_null (&pinned);
-	if (t1 != t2 && t1 != DB_TYPE_UNKNOWN && t2 != DB_TYPE_UNKNOWN && et->rhs->type == TYPE_DBVAL
-	    && !DB_IS_NULL (&et->rhs->value.dbval))
+	if (t1 != t2 && t1 != DB_TYPE_UNKNOWN && t2 != DB_TYPE_UNKNOWN
+	    && ((et->rhs->type == TYPE_DBVAL && !DB_IS_NULL (&et->rhs->value.dbval))
+		|| (et->rhs->type == TYPE_POS_VALUE && expr_pin_hostvar_safe (t1, t2))))
 	  {
 	    /* a literal right operand the term's comparison converts into the left side's type (CBRD-27583, the
 	     * compiler's decision) - a number into the more general number ("n * m > 1"), a string into the
 	     * date/time it is compared with ("dt >= '2024-01-01'") - is converted once, by that comparison's converter,
-	     * into the leaf's own value; the leaf then compares same-typed sides. */
+	     * into the leaf's own value; the leaf then compares same-typed sides.  A literal the statement's
+	     * auto-parameterization made a host variable ("d < 24" on a DOUBLE d) is pinned the same way, but its
+	     * value comes with each execution: the build only marks it, and the server converts the bound value with
+	     * the same converter once per execution (expr_pred_pin_hostvar ()), where the interpreter converts it on
+	     * every row (CBRD-28165). */
 	    DOMAIN_COMPARE decided;
 	    const DOMAIN_COMPARE *compare = expr_term_compare (&bctx->env, et, &decided);
 	    const bool pins = compare != NULL && compare->conv[0] == NULL && compare->conv[1] != NULL
 	      && TP_DOMAIN_TYPE (compare->target[1]) == t1
 	      && ((TP_IS_NUMERIC_TYPE (t1) && TP_IS_NUMERIC_TYPE (t2))
 		  || (TP_IS_DATE_OR_TIME_TYPE (t1) && TP_IS_CHAR_TYPE (t2)));
-	    if (pins && tp_value_convert (compare->conv[1], compare->target[1], &et->rhs->value.dbval, &pinned)
-		== DOMAIN_COMPATIBLE && DB_VALUE_DOMAIN_TYPE (&pinned) == t1)
+	    if (pins && et->rhs->type == TYPE_POS_VALUE)
+	      {
+		pin_rhs = pin_hostvar = true;
+		t2 = t1;
+	      }
+	    else if (pins && tp_value_convert (compare->conv[1], compare->target[1], &et->rhs->value.dbval, &pinned)
+		     == DOMAIN_COMPATIBLE && DB_VALUE_DOMAIN_TYPE (&pinned) == t1)
 	      {
 		pin_rhs = true;
 		t2 = t1;
@@ -3078,9 +3164,11 @@ expr_scan_pred_build (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int depth, in
 	pred->fetch_src = pr;
 	if (pin_rhs)
 	  {
-	    /* the right holder points at the coerced literal for good (expr_pred_bind ()); the row never fetches it */
+	    /* the right holder points at the coerced literal for good (expr_pred_bind ()); the row never fetches it
+	     * -- for a pinned host variable that value is the execution's (NULL here, filled on the leaf's first use) */
 	    pred->rhs_pinned = true;
 	    pred->pinned_rhs = pinned;
+	    pred->rhs_pin_hostvar = pin_hostvar;
 	  }
 	pred->rel_op = et->rel_op;
 	pred->fast_type = fast_type;
@@ -3232,7 +3320,9 @@ expr_scan_pred_compile_at_generation (const PRED_EXPR * pr)
  * every shareable arithmetic node whose step owns a result slot -- that slot's address is
  * what the node's cell holds on every row (materialized once), so a consumer can wire a
  * cell of its own to it.  Pointer-select nodes (NVL, a CASE without a cast) publish a
- * different address per row and are left out. */
+ * different address per row and are left out, and so is the slot of a generic step: it holds
+ * the value of the execution (expr_compile_generic ()), which a consumer computes once on its
+ * own, and a shared value the page batch does not carry would keep the scan off the batch. */
 static void
 expr_scan_pred_share_build (EXPR_BUILD_CTX * bctx, EXPR_PRED * root)
 {
@@ -3263,7 +3353,8 @@ expr_scan_pred_share_build (EXPR_BUILD_CTX * bctx, EXPR_PRED * root)
       /* the build-time steps still carry their encoded out cell and owned-slot marker */
       for (j = 0; j < bctx->n_steps; j++)
 	{
-	  if ((intptr_t) bctx->steps[j].out_cell == cell && bctx->steps[j].out != NULL)
+	  if ((intptr_t) bctx->steps[j].out_cell == cell && bctx->steps[j].out != NULL
+	      && bctx->steps[j].kernel_id != EXPR_KID_generic)
 	    {
 	      owns_slot = true;
 	      break;
@@ -3280,6 +3371,140 @@ expr_scan_pred_share_build (EXPR_BUILD_CTX * bctx, EXPR_PRED * root)
 }
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
+/* The execution's value of a host variable a leaf pinned (expr_scan_pred_build ()): the bound value converted by the
+ * term's decided converter into the left side's type, as eval_value_rel_cmp () converts it on every row -- here once per
+ * execution, on the leaf's first use (expr_scan_side_value ()) or before a page batch loads its constants
+ * (expr_scan_pred_prepare ()).  Another execution has another query id and may bind another value.  A NULL bound value
+ * stays NULL, which the leaf answers UNKNOWN as it does a NULL side; without a query id the value is converted on every
+ * use. */
+static int
+expr_pred_pin_hostvar (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr * vd)
+{
+  const unsigned long long stamp =
+    (vd != NULL && vd->xasl_state != NULL) ? (unsigned long long) vd->xasl_state->query_id : 0;
+  DB_VALUE *bound = NULL;
+
+  if (pred->pin_stamp_valid && pred->pin_stamp == stamp)
+    {
+      return NO_ERROR;
+    }
+  pr_clear_value (&pred->pinned_rhs);
+  db_make_null (&pred->pinned_rhs);
+  if (fetch_peek_dbval (thread_p, pred->fetch_rhs, vd, NULL, NULL, NULL, &bound) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+  if (bound != NULL && !DB_IS_NULL (bound))
+    {
+      const DOMAIN_COMPARE *compare = pred->compare;
+      TP_DOMAIN_STATUS status;
+
+      if (compare == NULL || compare->conv[1] == NULL)
+	{
+	  /* the build pins a host variable only when the term's decided comparison converts the right side
+	   * (expr_scan_pred_build ()), and the leaf takes the comparison of the term the server unpacked
+	   * (expr_pred_bind ()); if the two disagree, the bound value has no converter: fail the scan instead of reading
+	   * through NULL */
+	  assert (false);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	  return ER_FAILED;
+	}
+      status = tp_value_convert (compare->conv[1], compare->target[1], bound, &pred->pinned_rhs);
+      if (status != DOMAIN_COMPATIBLE || DB_VALUE_DOMAIN_TYPE (&pred->pinned_rhs) != pred->fast_type)
+	{
+	  /* expr_pin_hostvar_safe () admits only the conversions that cannot fail */
+	  assert (false);
+	  pr_clear_value (&pred->pinned_rhs);
+	  db_make_null (&pred->pinned_rhs);
+	  (void) tp_domain_status_er_set ((status == DOMAIN_COMPATIBLE) ? DOMAIN_INCOMPATIBLE : status, ARG_FILE_LINE,
+					  bound, compare->target[1]);
+	  return ER_FAILED;
+	}
+    }
+  pred->pin_stamp = stamp;
+  pred->pin_stamp_valid = (stamp != 0);
+  return NO_ERROR;
+}
+
+/* whether a leaf of the tree pins a host variable */
+static bool
+expr_pred_has_pin_hostvar (const EXPR_PRED * pred)
+{
+  int i;
+
+  if (pred == NULL)
+    {
+      return false;
+    }
+  if (pred->rhs_pin_hostvar || expr_pred_has_pin_hostvar (pred->lhs) || expr_pred_has_pin_hostvar (pred->rhs))
+    {
+      return true;
+    }
+  for (i = 0; pred->kids != NULL && i < pred->n_kids; i++)
+    {
+      if (expr_pred_has_pin_hostvar (pred->kids[i]))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/* the execution's value of every host variable the tree pins (expr_pred_pin_hostvar ()) */
+static int
+expr_pred_pin_hostvars (EXPR_PRED * pred, cubthread::entry * thread_p, val_descr * vd)
+{
+  int i, error;
+
+  if (pred == NULL)
+    {
+      return NO_ERROR;
+    }
+  if (pred->rhs_pin_hostvar)
+    {
+      error = expr_pred_pin_hostvar (pred, thread_p, vd);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+  error = expr_pred_pin_hostvars (pred->lhs, thread_p, vd);
+  if (error == NO_ERROR)
+    {
+      error = expr_pred_pin_hostvars (pred->rhs, thread_p, vd);
+    }
+  for (i = 0; error == NO_ERROR && pred->kids != NULL && i < pred->n_kids; i++)
+    {
+      error = expr_pred_pin_hostvars (pred->kids[i], thread_p, vd);
+    }
+  return error;
+}
+
+/* forget the executions the tree's pinned host variables hold values of, as expr_prog_reset () forgets its prologues --
+ * the value too, so that nothing reads the last execution's before the next one converts its own */
+static void
+expr_pred_pin_reset (EXPR_PRED * pred)
+{
+  int i;
+
+  if (pred == NULL)
+    {
+      return;
+    }
+  if (pred->rhs_pin_hostvar)
+    {
+      pred->pin_stamp_valid = false;
+      pr_clear_value (&pred->pinned_rhs);
+      db_make_null (&pred->pinned_rhs);
+    }
+  expr_pred_pin_reset (pred->lhs);
+  expr_pred_pin_reset (pred->rhs);
+  for (i = 0; pred->kids != NULL && i < pred->n_kids; i++)
+    {
+      expr_pred_pin_reset (pred->kids[i]);
+    }
+}
+
 /* mirror of the eval_pred () walk over the compiled tree; fetch errors are V_ERROR and
  * a NULL side is V_UNKNOWN before the right side is even fetched, exactly as
  * eval_pred_comp0 () orders them */
@@ -3291,7 +3516,8 @@ expr_scan_side_value (EXPR_PRED * pred, bool is_rhs, EXPR_EVAL_CTX * ctx)
 {
   if (is_rhs && pred->rhs_pinned)
     {
-      return NO_ERROR;		/* the coerced literal sits in the leaf */
+      /* the coerced literal sits in the leaf; a pinned host variable is converted on its first use in the execution */
+      return pred->rhs_pin_hostvar ? expr_pred_pin_hostvar (pred, ctx->thread_p, ctx->vd) : NO_ERROR;
     }
   if (is_rhs ? pred->rhs_compiled : pred->lhs_compiled)
     {
@@ -3447,6 +3673,10 @@ expr_scan_pred_reset (void *compiled)
       if (root->prog != NULL)
 	{
 	  expr_prog_reset (root->prog);
+	}
+      if (root->pin_hostvar_any != 1)
+	{
+	  expr_pred_pin_reset (root);
 	}
     }
 }
@@ -3651,14 +3881,53 @@ expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * v
 typedef enum
 {
   EXPR_RUNS_SIDE_EFFECT,
-  EXPR_RUNS_QUERY
-} EXPR_RUNS_WHAT;
+  EXPR_RUNS_QUERY,
+  EXPR_RUNS_LINKED_QUERY
+} EXPR_RUNS_KIND;
 
-static bool expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what);
-static bool expr_pred_runs (const PRED_EXPR * pr, EXPR_RUNS_WHAT what);
+/* the question, and for EXPR_RUNS_QUERY the block whose scans evaluate the row (NULL: no block is known) */
+typedef struct expr_runs_what EXPR_RUNS_WHAT;
+struct expr_runs_what
+{
+  EXPR_RUNS_KIND kind;
+  const XASL_NODE *block;
+};
+
+static bool expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what);
+static bool expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what);
+
+/* Does the block run the subquery before its scans open (qexec_execute_mainblock_internal ())? By what the subquery
+ * is: an uncorrelated subquery of a node of the block's join or of its CONNECT BY node, which the compiler marked to
+ * run through its regu variable (precomp_owner_regu). A row of the block only reads its value or list. For another
+ * block that reads the same subquery (a derived table of this one, an input of its hash join) the answer stays no:
+ * that block cannot tell which block runs it */
+static bool
+expr_block_runs_before_scans (const XASL_NODE * block, const XASL_NODE * subquery)
+{
+  const XASL_NODE *head, *node, *aptr;
+
+  if (block == NULL || subquery->precomp_owner_regu == NULL)
+    {
+      return false;
+    }
+  for (head = block; head != NULL; head = (head == block ? block->connect_by_ptr : NULL))
+    {
+      for (node = head; node != NULL; node = node->scan_ptr)
+	{
+	  for (aptr = node->aptr_list; aptr != NULL; aptr = aptr->next)
+	    {
+	      if (aptr == subquery)
+		{
+		  return true;
+		}
+	    }
+	}
+    }
+  return false;
+}
 
 static bool
-expr_regu_list_runs (const REGU_VARIABLE_LIST list, EXPR_RUNS_WHAT what)
+expr_regu_list_runs (const REGU_VARIABLE_LIST list, const EXPR_RUNS_WHAT * what)
 {
   REGU_VARIABLE_LIST op;
 
@@ -3677,17 +3946,16 @@ expr_regu_list_runs (const REGU_VARIABLE_LIST list, EXPR_RUNS_WHAT what)
 static bool
 expr_arith_reads_storage (OPERATOR_TYPE opcode)
 {
-  switch (opcode)
-    {
-    case T_INDEX_CARDINALITY:
-    case T_ESTIMATED_TABLE_ROWS:
-    case T_ESTIMATED_AVG_ROW_LENGTH:
-    case T_ESTIMATED_DATA_LENGTH:
-    case T_ESTIMATED_DATA_FREE:
-      return true;
-    default:
-      return false;
-    }
+  return regu_opcode_may_wait (opcode);
+}
+
+/* an operator that takes a lock while a row is evaluated: INDEX_CARDINALITY locks the class it reads with SCH_S_LOCK
+ * until the transaction ends and waits for it (catalog_get_cardinality_by_name ()); the estimates read the statistics
+ * without a lock */
+static bool
+expr_arith_takes_lock (OPERATOR_TYPE opcode)
+{
+  return opcode == T_INDEX_CARDINALITY;
 }
 
 /* Does a row's evaluation of regu run, anywhere under its arithmetic, function and procedure-argument nodes:
@@ -3701,15 +3969,25 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
  * Such a node may open a scan whose ordered fix lets go of the page the batch holds and fixes it again, while the
  * chunk's rows still point into it.  So may the operators that read the catalog or an index while the row is
  * evaluated (expr_arith_reads_storage ()): develop turns the block's fixed scan off for them (XASL_NO_FIXED_SCAN),
- * which a filter iterator, holding its page on its own, would not see. */
+ * which a filter iterator, holding its page on its own, would not see.
+ * With the block whose scans evaluate the row, a linked subquery the block runs before those scans open is only
+ * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result.
+ * EXPR_RUNS_LINKED_QUERY -- the nodes of EXPR_RUNS_QUERY but the operators that read storage without a lock (and
+ * CLASS_OF): a linked XASL, a list, a stored procedure call, and an operator that takes a lock
+ * (expr_arith_takes_lock ()).  A batch over a copy of the page holds no page, but it evaluates the term on rows past
+ * the row where the row path stops (LIMIT, ROWNUM, EXISTS); such a query fails on a row the row path never reaches and
+ * is left failed (XASL_FAILURE), and such a lock is held to the end of the transaction, or waited for behind a schema
+ * change, for a row the row path never reaches; an operator that reads storage without a lock is evaluated again by
+ * the row path. */
 static bool
-expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
+expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 {
   if (regu == NULL)
     {
       return false;
     }
-  if (what == EXPR_RUNS_QUERY && regu->xasl != NULL)
+  if (regu->xasl != NULL && what->kind != EXPR_RUNS_SIDE_EFFECT
+      && !expr_block_runs_before_scans (what->block, regu->xasl))
     {
       return true;
     }
@@ -3718,7 +3996,8 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
     case TYPE_SP:
       return true;
     case TYPE_LIST_ID:
-      return what == EXPR_RUNS_QUERY;
+      /* with a subquery: its list, which the block ran before its scans opened */
+      return what->kind != EXPR_RUNS_SIDE_EFFECT && regu->xasl == NULL;
     case TYPE_INARITH:
     case TYPE_OUTARITH:
       {
@@ -3728,15 +4007,18 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
 	  {
 	    return false;
 	  }
-	return (what == EXPR_RUNS_SIDE_EFFECT && expr_arith_side_effect (arith->opcode))
-	  || (what == EXPR_RUNS_QUERY && expr_arith_reads_storage (arith->opcode))
+	return (what->kind == EXPR_RUNS_SIDE_EFFECT && expr_arith_side_effect (arith->opcode))
+	  || (what->kind == EXPR_RUNS_QUERY && expr_arith_reads_storage (arith->opcode))
+	  || (what->kind == EXPR_RUNS_LINKED_QUERY && expr_arith_takes_lock (arith->opcode))
 	  || expr_regu_runs (arith->leftptr, what) || expr_regu_runs (arith->rightptr, what)
 	  || expr_regu_runs (arith->thirdptr, what)
 	  /* T_CASE, T_DECODE, T_IF, T_PREDICATE evaluate arith->pred through eval_pred () (fetch_op_case ()) */
 	  || expr_pred_runs (arith->pred, what);
       }
     case TYPE_FUNC:
-      return regu->value.funcp != NULL && expr_regu_list_runs (regu->value.funcp->operand, what);
+      return regu->value.funcp != NULL
+	&& ((what->kind == EXPR_RUNS_QUERY && regu->value.funcp->ftype == F_CLASS_OF)
+	    || expr_regu_list_runs (regu->value.funcp->operand, what));
     case TYPE_REGUVAL_LIST:
       {
 	const REGU_VALUE_ITEM *item;
@@ -3764,7 +4046,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, EXPR_RUNS_WHAT what)
 
 /* the same question of a term eval_pred () evaluates verbatim: every operand of every term under it */
 static bool
-expr_pred_runs (const PRED_EXPR * pr, EXPR_RUNS_WHAT what)
+expr_pred_runs (const PRED_EXPR * pr, const EXPR_RUNS_WHAT * what)
 {
   if (pr == NULL)
     {
@@ -3806,7 +4088,7 @@ expr_pred_runs (const PRED_EXPR * pr, EXPR_RUNS_WHAT what)
 /* the same question of a node of the compiled filter: a fetched leaf's two operands (fetch_lhs/fetch_rhs are the
  * term's operands whether a side is compiled or fetched), an interpreted term's source, a connective's operands */
 static bool
-expr_scan_pred_node_runs (const EXPR_PRED * pred, EXPR_RUNS_WHAT what)
+expr_scan_pred_node_runs (const EXPR_PRED * pred, const EXPR_RUNS_WHAT * what)
 {
   int i;
 
@@ -3844,13 +4126,143 @@ expr_scan_pred_node_runs (const EXPR_PRED * pred, EXPR_RUNS_WHAT what)
     }
 }
 
+/* the same question of what a block evaluates for each joined row, with the last scan of its join on that row:
+ * inst_num (), its output list and its aggregates' operands, and what group by skip evaluates between two rows. For
+ * a CONNECT BY node: START WITH and its output list, which the block it reads evaluates for each of its rows */
+static bool
+expr_xasl_node_output_runs (const XASL_NODE * xasl, const EXPR_RUNS_WHAT * what)
+{
+  const AGGREGATE_TYPE *agg = NULL;
+
+  if (expr_pred_runs (xasl->instnum_pred, what)
+      || (xasl->outptr_list != NULL && expr_regu_list_runs (xasl->outptr_list->valptrp, what)))
+    {
+      return true;
+    }
+  if (xasl->type == CONNECTBY_PROC && expr_pred_runs (xasl->proc.connect_by.start_with_pred, what))
+    {
+      return true;
+    }
+  if (xasl->type == BUILDLIST_PROC)
+    {
+      agg = xasl->proc.buildlist.g_agg_list;
+      if (expr_regu_list_runs (xasl->proc.buildlist.g_hk_scan_regu_list, what)
+	  || expr_regu_list_runs (xasl->proc.buildlist.g_scan_regu_list, what)
+	  || expr_regu_list_runs (xasl->proc.buildlist.a_scan_regu_list, what))
+	{
+	  return true;
+	}
+      /* group by skip ends a group between two rows of the scan: what it evaluates then, a scan joined to the block
+       * still holding its page */
+      if (xasl->spec_list != NULL && xasl->spec_list->indexptr != NULL && xasl->spec_list->indexptr->groupby_skip
+	  && (expr_pred_runs (xasl->proc.buildlist.g_having_pred, what)
+	      || expr_pred_runs (xasl->proc.buildlist.g_grbynum_pred, what)
+	      || (xasl->proc.buildlist.g_outptr_list != NULL
+		  && expr_regu_list_runs (xasl->proc.buildlist.g_outptr_list->valptrp, what))))
+	{
+	  return true;
+	}
+    }
+  else if (xasl->type == BUILDVALUE_PROC)
+    {
+      agg = xasl->proc.buildvalue.agg_list;
+    }
+  for (; agg != NULL; agg = agg->next)
+    {
+      if (expr_regu_list_runs (agg->operands, what)
+	  || ((agg->function == PT_PERCENTILE_CONT || agg->function == PT_PERCENTILE_DISC)
+	      && expr_regu_runs (agg->info.percentile.percentile_reguvar, what)))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/* the same question of everything an XASL node evaluates for a row while its scan may hold a page: the filters and
+ * key values of its specs, its join and block predicates, and what it puts out (expr_xasl_node_output_runs ()). The
+ * subqueries the node owns (aptr, dptr), its fetches and the scans joined to it are not expressions: the caller
+ * reads those lists */
+static bool
+expr_xasl_node_runs (const XASL_NODE * xasl, const EXPR_RUNS_WHAT * what)
+{
+  const ACCESS_SPEC_TYPE *spec;
+  int i, pass;
+
+  if (expr_pred_runs (xasl->during_join_pred, what) || expr_pred_runs (xasl->after_join_pred, what)
+      || expr_pred_runs (xasl->if_pred, what))
+    {
+      return true;
+    }
+  for (pass = 0; pass < 2; pass++)
+    {
+      for (spec = (pass == 0) ? xasl->spec_list : xasl->merge_spec; spec != NULL; spec = spec->next)
+	{
+	  if (expr_pred_runs (spec->where_key, what) || expr_pred_runs (spec->where_pred, what)
+	      || expr_pred_runs (spec->where_range, what))
+	    {
+	      return true;
+	    }
+	  /* what the scan's open evaluates for a row of the node before it: a set, JSON document, or hash probe key */
+	  if ((spec->type == TARGET_SET && expr_regu_runs (spec->s.set_node.set_ptr, what))
+	      || (spec->type == TARGET_JSON_TABLE && expr_regu_runs (spec->s.json_table_node.m_json_reguvar, what))
+	      || (spec->type == TARGET_HASH_PROBE
+		  && expr_regu_list_runs (spec->s.hash_probe_node.probe_key_list, what)))
+	    {
+	      return true;
+	    }
+	  if (spec->indexptr == NULL)
+	    {
+	      continue;
+	    }
+	  if (expr_regu_runs (spec->indexptr->key_info.key_limit_l, what)
+	      || expr_regu_runs (spec->indexptr->key_info.key_limit_u, what))
+	    {
+	      return true;
+	    }
+	  for (i = 0; i < spec->indexptr->key_info.key_cnt; i++)
+	    {
+	      if (expr_regu_runs (spec->indexptr->key_info.key_ranges[i].key1, what)
+		  || expr_regu_runs (spec->indexptr->key_info.key_ranges[i].key2, what))
+		{
+		  return true;
+		}
+	    }
+	}
+    }
+  return expr_xasl_node_output_runs (xasl, what);
+}
+
+/* a row of the node, a node of block's join, may start another statement or wait for what the node does not hold:
+ * its scan keeps no page between rows (xasl_node.runs_query_per_row, set when the block is unpacked). A subquery
+ * the block runs before its scans open is not one a row starts */
+bool
+expr_xasl_node_runs_query (const XASL_NODE * xasl, const XASL_NODE * block)
+{
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, block };
+
+  return expr_xasl_node_runs (xasl, &what);
+}
+
+/* the same of what the block puts out for each joined row only: a scan after the block's own keeps its page through
+ * that, but not through the filters, subqueries and fetches of the nodes before it */
+bool
+expr_xasl_node_output_runs_query (const XASL_NODE * xasl, const XASL_NODE * block)
+{
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, block };
+
+  return expr_xasl_node_output_runs (xasl, &what);
+}
+
 bool
 expr_scan_pred_kid_has_side_effect (const void *compiled, int kid)
 {
   const EXPR_PRED *root = (const EXPR_PRED *) compiled;
   const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
 
-  return pred != NULL && expr_scan_pred_node_runs (pred, EXPR_RUNS_SIDE_EFFECT);
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_SIDE_EFFECT, NULL };
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, &what);
 }
 
 bool
@@ -3859,7 +4271,115 @@ expr_scan_pred_kid_runs_query (const void *compiled, int kid)
   const EXPR_PRED *root = (const EXPR_PRED *) compiled;
   const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
 
-  return pred != NULL && expr_scan_pred_node_runs (pred, EXPR_RUNS_QUERY);
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_QUERY, NULL };
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, &what);
+}
+
+bool
+expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid)
+{
+  const EXPR_PRED *root = (const EXPR_PRED *) compiled;
+  const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
+
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_LINKED_QUERY, NULL };
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, &what);
+}
+
+/* CBRD-28249: the side of a comparison whose steps are one generic step the row loop computes once per execution
+ * (the bound "col LIKE ?" adds -- expr_compile_generic ()), its operands fixed for the execution: that step's index,
+ * or -1.  The step is the side cell's producer, and the side's row steps are that step alone. */
+static int
+expr_scan_side_once_step (const EXPR_PRED * root, const EXPR_PRED * pred, bool is_rhs)
+{
+  const EXPR_PROG *prog = (root != NULL) ? root->prog : NULL;
+  DB_VALUE **cell = is_rhs ? pred->arg2p : pred->arg1p;
+  const int start = is_rhs ? pred->rhs_start : pred->lhs_start, n = is_rhs ? pred->rhs_n : pred->lhs_n;
+  int j, producer = -1;
+
+  if (prog == NULL || cell == NULL || !(is_rhs ? pred->rhs_compiled : pred->lhs_compiled))
+    {
+      return -1;
+    }
+  for (j = 0; j < prog->n_steps; j++)
+    {
+      if (prog->steps[j].out_cell == cell && prog->steps[j].alias_of < 0)
+	{
+	  producer = j;
+	  break;
+	}
+    }
+  if (producer < prog->n_prologue + prog->n_exec_prologue || prog->steps[producer].kernel_id != EXPR_KID_generic
+      || prog->steps[producer].out == NULL)
+    {
+      return -1;
+    }
+  for (j = start; j < start + n; j++)
+    {
+      if (j != producer)
+	{
+	  return -1;
+	}
+    }
+  return producer;
+}
+
+/* CBRD-28249: a string column of the scan compared with a value a generic step computes once per execution, the
+ * comparison generic (the decided comparison of two strings -- expr_pred_generic_cmp ()): a string leaf whose
+ * constant is that step's slot.  The batch computes the step before the rows and checks that the value reads as the
+ * column does, its codeset and its collation (eb_load_leaf_constants ()). */
+static bool
+expr_scan_pred_string_once_info (const EXPR_PRED * root, const EXPR_PRED * pred, EXPR_RAW_LEAF_INFO * out)
+{
+  const REGU_VARIABLE *col;
+  bool col_is_lhs;
+  int step;
+
+  switch (pred->rel_op)
+    {
+    case R_EQ:
+    case R_NE:
+    case R_LT:
+    case R_LE:
+    case R_GT:
+    case R_GE:
+      break;
+    default:
+      return false;
+    }
+  if (pred->fetch_lhs->type == TYPE_ATTR_ID && !pred->lhs_compiled)
+    {
+      col = pred->fetch_lhs;
+      col_is_lhs = true;
+    }
+  else if (pred->fetch_rhs->type == TYPE_ATTR_ID && !pred->rhs_compiled && !pred->rhs_pinned)
+    {
+      col = pred->fetch_rhs;
+      col_is_lhs = false;
+    }
+  else
+    {
+      return false;
+    }
+  if (col->domain == NULL
+      || (TP_DOMAIN_TYPE (col->domain) != DB_TYPE_VARCHAR && TP_DOMAIN_TYPE (col->domain) != DB_TYPE_CHAR))
+    {
+      return false;
+    }
+  step = expr_scan_side_once_step (root, pred, col_is_lhs);
+  if (step < 0)
+    {
+      return false;
+    }
+  memset (out, 0, sizeof (*out));
+  out->col_regu = col;
+  out->col_is_lhs = col_is_lhs;
+  out->fast_type = TP_DOMAIN_TYPE (col->domain);
+  out->rel_op = pred->rel_op;
+  out->k_cell = col_is_lhs ? pred->arg2p : pred->arg1p;
+  out->k_cell_step = step + 1;
+  return true;
 }
 
 /* a node of the compiled filter as a raw leaf */
@@ -3888,7 +4408,12 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
       if (c->type != TYPE_ATTR_ID || c->domain == NULL || TP_DOMAIN_TYPE (c->domain) != DB_TYPE_NUMERIC)
 	{
 	  /* another type compared generically (a CHAR column inside an OR the optimizer made of an IN list): the
-	   * original term, read as an interpreted filter's term */
+	   * original term, read as an interpreted filter's term -- unless the constant is a value the row loop computes
+	   * once per execution (CBRD-28249) */
+	  if (expr_scan_pred_string_once_info (root, pred, out))
+	    {
+	      return true;
+	    }
 	  memset (out, 0, sizeof (*out));
 	  return pred->fetch_src != NULL && expr_pred_term_raw_info ((const PRED_EXPR *) pred->fetch_src, vd, out);
 	}
@@ -3971,6 +4496,25 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
     {
       out->k_value = expr_raw_pos_value (k, vd);
       return out->k_value != NULL;
+    }
+  if (k->type == TYPE_CONSTANT && k->xasl != NULL && k->xasl->precomp_owner_regu != NULL
+      && k->xasl->status == XASL_SUCCESS && k->value.dbvalptr != NULL)
+    {
+      /* CBRD-28429: an uncorrelated scalar subquery, run once before the scan opened
+       * (qexec_execute_mainblock_internal () precomputes the aptr_list subqueries that own precomp_owner_regu): one
+       * value for the scan, which the row path reads as it is (fetch_peek_dbval () does not run the subquery again).
+       * The page reads it through the pointer, as a host variable's.  Checked here as a literal is; a later open's
+       * value (a block run again) is checked when it is loaded (eb_load_leaf_constants ()) */
+      out->k_value = k->value.dbvalptr;
+      return !DB_IS_NULL (out->k_value) && DB_VALUE_DOMAIN_TYPE (out->k_value) == out->fast_type;
+    }
+  if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
+      && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL
+      && TP_DOMAIN_TYPE (k->domain) == out->fast_type)
+    {
+      out->k_value = k->value.dbvalptr;
+      out->k_is_outer_const = true;
+      return true;
     }
   return false;
 }
@@ -4056,6 +4600,7 @@ expr_pred_term_numeric_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RA
     {
       return false;
     }
+  bool is_outer_const = false;
   if (k->type == TYPE_DBVAL)
     {
       kv = &k->value.dbval;
@@ -4064,10 +4609,19 @@ expr_pred_term_numeric_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RA
     {
       kv = expr_raw_pos_value (k, vd);
     }
-  /* a NULL host variable makes the comparison UNKNOWN for every row of the execution (k_null,
-   * eb_load_leaf_constants ()): the leaf is its domain's (CBRD-27583) */
-  if (kv == NULL || (DB_IS_NULL (kv) && (k->type != TYPE_POS_VALUE || k->domain == NULL))
-      || (DB_IS_NULL (kv) ? !expr_numeric_cmp_type_ok (TP_DOMAIN_TYPE (k->domain)) : !expr_numeric_cmp_const_ok (kv)))
+  else if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
+	   && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL)
+    {
+      kv = k->value.dbvalptr;
+      is_outer_const = true;
+    }
+  /* a NULL host variable or correlated outer value makes the comparison UNKNOWN for every row of the pass
+   * (k_null, eb_load_leaf_constants ()): the leaf is its domain's (CBRD-27583) */
+  if (kv == NULL || (DB_IS_NULL (kv) && ((k->type != TYPE_POS_VALUE && !is_outer_const) || k->domain == NULL))
+      || (is_outer_const
+	  ? !expr_numeric_cmp_type_ok (TP_DOMAIN_TYPE (k->domain))
+	  : (DB_IS_NULL (kv) ? !expr_numeric_cmp_type_ok (TP_DOMAIN_TYPE (k->domain)) :
+	     !expr_numeric_cmp_const_ok (kv))))
     {
       return false;
     }
@@ -4076,6 +4630,7 @@ expr_pred_term_numeric_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RA
   out->fast_type = DB_TYPE_NUMERIC;
   out->rel_op = et->rel_op;
   out->k_value = kv;
+  out->k_is_outer_const = is_outer_const;
   return true;
 }
 
@@ -4181,16 +4736,16 @@ expr_pred_term_in_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW_LEA
   return true;
 }
 
-/* A term on a VARCHAR or CHAR column of the scan against a string constant: "col = 'x'", "col <> 'x'", "col [NOT] LIKE
- * 'pattern'" without an ESCAPE (a page batch compares the record's bytes with the collation's own function, and
- * matches a pattern with qstr_like_match () under the column's collation, '%' and '_' as the row path takes them;
- * without an ESCAPE a backslash is a literal) */
+/* A term on a VARCHAR or CHAR column of the scan against a string constant: "col = 'x'", "col <> 'x'", "col < 'x'"
+ * and the other orders (CBRD-28249), "col [NOT] LIKE 'pattern'" without an ESCAPE (a page batch compares the record's
+ * bytes with the collation's own function, and matches a pattern with qstr_like_match () under the column's
+ * collation, '%' and '_' as the row path takes them; without an ESCAPE a backslash is a literal) */
 static bool
 expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW_LEAF_INFO * out)
 {
   const REGU_VARIABLE *col, *k;
   const DB_VALUE *kv = NULL;
-  bool negate = false, like = false;
+  bool negate = false, like = false, col_is_lhs = true;
   int rel_op = R_EQ;
 
   if (pr != NULL && pr->type == T_NOT_TERM)
@@ -4218,7 +4773,19 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
     {
       const COMP_EVAL_TERM *et = &pr->pe.m_eval_term.et.et_comp;
 
-      if ((et->rel_op != R_EQ && et->rel_op != R_NE) || et->lhs == NULL || et->rhs == NULL)
+      switch (et->rel_op)
+	{
+	case R_EQ:
+	case R_NE:
+	case R_LT:
+	case R_LE:
+	case R_GT:
+	case R_GE:
+	  break;
+	default:
+	  return false;
+	}
+      if (et->lhs == NULL || et->rhs == NULL)
 	{
 	  return false;
 	}
@@ -4231,6 +4798,7 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
 	{
 	  col = et->rhs;
 	  k = et->lhs;
+	  col_is_lhs = false;
 	}
       else
 	{
@@ -4247,6 +4815,7 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
     {
       return false;
     }
+  bool is_outer_const = false;
   if (k->type == TYPE_DBVAL)
     {
       kv = &k->value.dbval;
@@ -4255,18 +4824,26 @@ expr_pred_term_string_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW
     {
       kv = expr_raw_pos_value (k, vd);
     }
-  /* the constant's type is its compiled one: a host variable's domain (CBRD-27583).  A NULL host variable makes the
-   * comparison UNKNOWN for every row of the execution (k_null, eb_load_leaf_constants ()), so it is a leaf too */
-  if (kv == NULL || (DB_IS_NULL (kv) && (k->type != TYPE_POS_VALUE || k->domain == NULL))
-      || !expr_string_const_type_ok (DB_IS_NULL (kv) ? TP_DOMAIN_TYPE (k->domain) : DB_VALUE_DOMAIN_TYPE (kv)))
+  else if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
+	   && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL)
+    {
+      kv = k->value.dbvalptr;
+      is_outer_const = true;
+    }
+  /* the constant's type is its compiled one: a host variable's or outer column's domain (CBRD-27583).  A NULL value
+   * makes the comparison UNKNOWN for every row of the pass (k_null, eb_load_leaf_constants ()), so it is a leaf too */
+  if (kv == NULL || (DB_IS_NULL (kv) && ((k->type != TYPE_POS_VALUE && !is_outer_const) || k->domain == NULL))
+      || !expr_string_const_type_ok ((is_outer_const || DB_IS_NULL (kv)) ? TP_DOMAIN_TYPE (k->domain)
+				     : DB_VALUE_DOMAIN_TYPE (kv)))
     {
       return false;
     }
   out->col_regu = col;
-  out->col_is_lhs = true;
+  out->col_is_lhs = col_is_lhs;	/* rel_op as written: the batch turns it for a column on the right */
   out->fast_type = TP_DOMAIN_TYPE (col->domain);
   out->rel_op = rel_op;
   out->k_value = kv;
+  out->k_is_outer_const = is_outer_const;
   out->like = like;
   out->negate = negate;
   return true;
@@ -4343,8 +4920,8 @@ int
 expr_pred_or_raw_leaves (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * out, int cap, int *n_disj,
 			 int disj_cap)
 {
-  const PRED_EXPR *disj[16];
-  const PRED_EXPR *terms[32];
+  const PRED_EXPR *disj[PRED_OR_RAW_MAX_DISJUNCTS];
+  const PRED_EXPR *terms[PRED_OR_RAW_MAX_LEAVES];
   int nd, d, i, nt, n = 0;
 
   if (or_src == NULL || ((const PRED_EXPR *) or_src)->type != T_PRED
@@ -4403,7 +4980,26 @@ expr_scan_pred_prepare (void *compiled, cubthread::entry * thread_p, val_descr *
   EXPR_PRED *root = (EXPR_PRED *) compiled;
   EXPR_EVAL_CTX ctx;
 
-  if (root == NULL || root->prog == NULL)
+  if (root == NULL)
+    {
+      return NO_ERROR;
+    }
+  /* a page batch loads the pinned host variables' values as its constants right after this (expr_batch.c,
+   * eb_load_leaf_constants ()): convert them for this execution first */
+  if (root->pin_hostvar_any == 0)
+    {
+      root->pin_hostvar_any = expr_pred_has_pin_hostvar (root) ? 2 : 1;
+    }
+  if (root->pin_hostvar_any == 2)
+    {
+      const int error = expr_pred_pin_hostvars (root, thread_p, vd);
+
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+  if (root->prog == NULL)
     {
       return NO_ERROR;
     }
@@ -4444,6 +5040,47 @@ expr_scan_pred_eval_kid (void *compiled, int kid, cubthread::entry * thread_p, v
 	}
     }
   return expr_scan_pred_eval_node (pred, &ctx);
+}
+
+/* CBRD-28249: the page batch computes, before the rows, a step the row loop computes once per execution (a generic
+ * step that owns a slot -- expr_compile_generic ()), so that a filter term comparing a column with its value is a
+ * leaf the batch runs.  The step runs as the row loop would run it, under the same recursion check, and marks the
+ * execution it computed for (EXPR_STEP.once_exec), so the row loop then returns at once.  Its error is not this
+ * call's to raise: the interpreter computes the node on the first row that evaluates the term, which may be a later
+ * row or none (an earlier term FALSE on every row, an empty table), so the error is discarded with the error stack
+ * and the caller hands the scan to the row loop, which computes the step again and raises it where the interpreter
+ * does.  The step's operands hold one value for the execution and the filter's prologues have run
+ * (expr_scan_pred_prepare ()). */
+int
+expr_scan_pred_compute_step (void *compiled, int step, cubthread::entry * thread_p, val_descr * vd)
+{
+  EXPR_PRED *root = (EXPR_PRED *) compiled;
+  EXPR_PROG *prog = (root != NULL) ? root->prog : NULL;
+  EXPR_EVAL_CTX ctx;
+  int rc;
+
+  if (prog == NULL || step < 0 || step >= prog->n_steps || prog->steps[step].kernel_id != EXPR_KID_generic
+      || prog->steps[step].out == NULL)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+  ctx.thread_p = thread_p;
+  ctx.vd = vd;
+  ctx.obj_oid = NULL;
+  ctx.tpl = NULL;
+  ctx.prog = prog;
+  ctx.checked = false;
+  er_stack_push ();
+  expr_ctx_arm_depth (&ctx, prog);
+  /* the execution first (a new one rebinds the operands), then whether this execution computed the step */
+  rc = expr_prog_prepare (prog, &ctx);
+  if (rc == NO_ERROR && prog->steps[step].once_exec != prog->n_executions)
+    {
+      rc = expr_run_range (prog, step, step + 1, &ctx);
+    }
+  er_stack_pop ();
+  return (rc == NO_ERROR && prog->steps[step].once_exec == prog->n_executions) ? NO_ERROR : ER_FAILED;
 }
 
 #endif /* SERVER_MODE || SA_MODE */
@@ -4991,10 +5628,6 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_DATE:
     case T_TIME:
     case T_ISNULL:
-    case T_RAND:
-    case T_DRAND:
-    case T_RANDOM:
-    case T_DRANDOM:
     case T_TYPEOF:
     case T_EXEC_STATS:
     case T_INET_ATON:
@@ -5009,8 +5642,18 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_ESTIMATED_AVG_ROW_LENGTH:
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+    case T_CLASS_STATS_STRATEGY_BY_OID:
+    case T_SENSITIVITY_LABEL_GRADE_LEVEL:
     case T_COLLECTION_TO_STRING:
       return "R";
+
+      /* the seed, then for a seeded call whether every evaluation reseeds */
+    case T_RAND:
+    case T_DRAND:
+    case T_RANDOM:
+    case T_DRANDOM:
+      return "Rt";
 
       /* the right operand; a fetch error of a CAST-wrapped operand is a date conversion error */
     case T_YEAR:
@@ -5078,6 +5721,7 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_BIT_TO_BLOB:
     case T_CHAR_TO_CLOB:
     case T_LOB_LENGTH:
+    case T_CURRENT_VALUE_BY_OID:
       return "L";
 
       /* the right operand */
@@ -5092,10 +5736,108 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     }
 }
 
+/* expr_generic_operand_fixed () for one cell; memo[c] keeps the answer of a cell already decided (-1: not yet), so a
+ * chain that reads one CSE-shared cell through both operands of every level is walked once per cell, not once per
+ * path (2 ^ depth).  An operand cell is always created before the cell of the step that reads it, so the recursion
+ * ends. */
+static bool
+expr_cell_once_value (const EXPR_BUILD_CTX * bctx, int c, signed char *memo)
+{
+  const EXPR_STEP *step = NULL;
+  bool once = false;
+  int j;
+
+  if (c < 0 || expr_cells_fixed_class (bctx, c, -1) != EXPR_CELL_ROW)
+    {
+      return true;
+    }
+  if (memo[c] >= 0)
+    {
+      return memo[c] != 0;
+    }
+  for (j = 0; j < bctx->n_steps; j++)
+    {
+      /* the check of a lazy NVL publishes the non-NULL left operand into the cell of the NVL step, which it is
+       * inserted before: the NVL step owns the cell, and its value is the check's too */
+      if ((intptr_t) bctx->steps[j].out_cell == c && bctx->steps[j].alias_of < 0
+	  && bctx->steps[j].kernel_id != EXPR_KID_jump_notnull_nvl)
+	{
+	  step = &bctx->steps[j];
+	  break;
+	}
+    }
+  if (step != NULL && step->kernel_id == EXPR_KID_generic)
+    {
+      once = (step->out != NULL);
+    }
+  else if (step != NULL)
+    {
+      switch (step->kernel_id)
+	{
+	  /* a kernel whose value is a function of its two argument cells and of what the compiler fixed in the step
+	   * (domain, converter, node): the same arguments give the same value on every row */
+	case EXPR_KID_add_int:
+	case EXPR_KID_sub_int:
+	case EXPR_KID_mul_int:
+	case EXPR_KID_div_int:
+	case EXPR_KID_add_bigint:
+	case EXPR_KID_sub_bigint:
+	case EXPR_KID_mul_bigint:
+	case EXPR_KID_div_bigint:
+	case EXPR_KID_add_double:
+	case EXPR_KID_sub_double:
+	case EXPR_KID_mul_double:
+	case EXPR_KID_add_numeric_float:
+	case EXPR_KID_sub_numeric_float:
+	case EXPR_KID_mul_numeric:
+	case EXPR_KID_div_numeric_float:
+	case EXPR_KID_coerce_numeric:
+	case EXPR_KID_nvl:
+	case EXPR_KID_cast:
+	case EXPR_KID_cast_strict:
+	case EXPR_KID_extract_date:
+	case EXPR_KID_extract_time:
+	case EXPR_KID_extract_datetime:
+	case EXPR_KID_extract_timestamp_date:
+	case EXPR_KID_extract_timestamp_time:
+	case EXPR_KID_nullif:
+	case EXPR_KID_relabel:
+	  once = (step->arg1p == NULL || expr_cell_once_value (bctx, (int) (intptr_t) step->arg1p - 1, memo))
+	    && (step->arg2p == NULL || expr_cell_once_value (bctx, (int) (intptr_t) step->arg2p - 1, memo));
+	  break;
+	default:
+	  /* reads the row (a leaf, a fetch, the interpreter), branches (CASE, a jump that publishes) or runs a
+	   * program of its own: a value per row */
+	  once = false;
+	  break;
+	}
+    }
+  memo[c] = once ? 1 : 0;
+  return once;
+}
+
+/* Whether an operand cell of a generic step holds one value for the whole execution: no cell, a literal, a host
+ * variable or a value computed from those alone (expr_cells_fixed_class ()), the slot of a generic step that
+ * computes once per execution itself (the CONCAT under the bounds of "col LIKE CONCAT (?, '%')"), or the value of a
+ * kernel that only converts or combines such cells (CBRD-28250: the CAST the parser wraps a function argument in,
+ * "col LIKE CONCAT (NULLIF (?, ''), '%')" reaching the CONCAT as CAST (NULLIF (...) AS CHAR)).  The kernel still runs
+ * on every row -- it keeps its place and its slot, which the filter may share -- but computes the same value from the
+ * same arguments, so the generic step over it may keep its value for the execution as the interpreter keeps the node
+ * (FETCH_ALL_CONST).  The producer is the step that owns the cell, not a check that names it (alias_of) or
+ * publishes into it ahead of it (the check of a lazy NVL). */
+static bool
+expr_generic_operand_fixed (const EXPR_BUILD_CTX * bctx, int c)
+{
+  signed char memo[EXPR_MAX_STEPS];
+
+  memset (memo, -1, sizeof (memo));
+  return expr_cell_once_value (bctx, c, memo);
+}
+
 /* An arithmetic node the kernel table does not cover: its operands compiled in the interpreter's fetch order, then
  * one generic step running the opcode's body (expr_k_generic).  -1 when an operand declines or the program is full:
  * the node stays interpreted.  No CSE and no hoisting: a body may be non-deterministic (RAND, SYS_*) or have a side
- * effect (INCR, DEFINE_VARIABLE).
+ * effect (INCR, DEFINE_VARIABLE).  It may compute once per execution where the interpreter does (see the end).
  *
  * A '?' rule always gets its check step, fallible right side or not (unlike the arithmetic kernels' lazy region):
  * the body sees the operands the interpreter fetched and no other -- INCR/DECR read the right operand only, and a
@@ -5109,7 +5851,7 @@ expr_compile_generic (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, TP_DOMAIN * e
   EXPR_STEP *step;
   int cell, err_code = NO_ERROR, lazy_mask = 0, lazy_start = -1, guard = 0, saved_guard = 0, cse_mark = 0, node_mark =
     0;
-  bool width_bucket = false;
+  bool width_bucket = false, tried = false;
   const char *p;
 
   if (spec == NULL)
@@ -5195,6 +5937,7 @@ expr_compile_generic (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, TP_DOMAIN * e
 	  try_step->regu = operand;
 	  try_step->aux = err_code;
 	  try_step->jump_to = bctx->n_steps;	/* the boundary after the operand's steps */
+	  tried = true;
 	}
       if (lazy_start >= 0)
 	{
@@ -5219,6 +5962,22 @@ expr_compile_generic (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, TP_DOMAIN * e
   step->fn = NULL;		/* the opcode's body, bound with the program from step->regu */
   step->aux = width_bucket ? EXPR_GENERIC_WIDTH_BUCKET : 0;
   /* a row step: expr_step_hoist () is not called, so its cell keeps the per-row class */
+  /* Once per execution where the interpreter keeps the node for the rest of the execution (fetch_peek_arith ()'s
+   * FETCH_ALL_CONST): the operator caches (fetch_opcode_caches (), no predicate), the step's cells are every operand
+   * the node has, and each holds one value for the execution -- the range bounds that "col LIKE ?" adds are computed
+   * for the first row the filter evaluates them on, not for every row.  The step keeps its place, so it runs, and
+   * fails, on the first row the interpreter would have computed the node on, under the same guard and recursion
+   * check; a '?' check over a left operand of the execution skips the same operands on every row of it.  A body that
+   * fetches its own operands (COALESCE, NVL, the CASE family, WIDTH_BUCKET's bounds) or a try step around an operand
+   * keeps the step per row.  The step owns the slot it keeps the value in. */
+  if (!tried && !width_bucket && arith->pred == NULL && fetch_opcode_caches (arith->opcode)
+      && (arith->leftptr == NULL || cells[0] >= 0) && (arith->rightptr == NULL || cells[1] >= 0)
+      && (arith->thirdptr == NULL || cells[2] >= 0) && expr_generic_operand_fixed (bctx, cells[0])
+      && expr_generic_operand_fixed (bctx, cells[1]) && expr_generic_operand_fixed (bctx, cells[2]))
+    {
+      step->out = (DB_VALUE *) 1;	/* owned slot; materialized later */
+      bctx->n_slots++;
+    }
   if (lazy_mask != 0)
     {
       /* a NULL left operand skips the right (and third) operand's steps: the check marks them unfetched on the
@@ -5276,6 +6035,7 @@ expr_arith_side_effect (OPERATOR_TYPE opcode)
     {
     case T_NEXT_VALUE:
     case T_CURRENT_VALUE:
+    case T_CURRENT_VALUE_BY_OID:
     case T_INCR:
     case T_DECR:
     case T_RAND:
@@ -5327,6 +6087,11 @@ expr_compile_node_arith (EXPR_BUILD_CTX * bctx, REGU_VARIABLE * regu, bool * com
     {
       /* CBRD-27583: a node that raises its rule's error (operand types the operator rejects) has no kernel; the
        * interpreter raises it */
+      return -1;
+    }
+  if (REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_LIMIT_SUM))
+    {
+      /* the offset + count of a LIMIT rewrite gives the maximum on an overflow, which only the interpreter does */
       return -1;
     }
   if (expr_arith_side_effect (regu->value.arithptr->opcode))
@@ -7763,7 +8528,8 @@ expr_prog_dump (FILE * fp, const EXPR_PROG * prog, int indent)
       fprintf (fp, " -> c%d", (int) (step->out_cell - prog->cells));
       if (step->out != NULL)
 	{
-	  fprintf (fp, " (slot)");
+	  /* a generic step owns a slot only to compute once per execution (expr_compile_generic ()) */
+	  fprintf (fp, (step->kernel_id == EXPR_KID_generic) ? " (slot, once per execution)" : " (slot)");
 	}
       if (step->domain != NULL)
 	{
@@ -8293,8 +9059,9 @@ expr_image_put_pred (EXPR_IMAGE_WRITER * w, const EXPR_PRED * pred, const EXPR_P
   expr_image_put_int (w, pred->lhs_n);
   expr_image_put_int (w, pred->rhs_start);
   expr_image_put_int (w, pred->rhs_n);
-  expr_image_put_int (w, pred->rhs_pinned ? 1 : 0);
-  if (pred->rhs_pinned)
+  /* 1: a pinned literal and its coerced value; 2: a pinned host variable, whose value the execution brings */
+  expr_image_put_int (w, !pred->rhs_pinned ? 0 : pred->rhs_pin_hostvar ? 2 : 1);
+  if (pred->rhs_pinned && !pred->rhs_pin_hostvar)
     {
       expr_image_put_value (w, CONST_CAST (DB_VALUE *, &pred->pinned_rhs));
     }
@@ -8623,15 +9390,33 @@ expr_image_get_pred (EXPR_IMAGE_READER * r, int n_cells, int n_steps, int depth)
     {
       r->failed = true;
     }
-  if (expr_image_get_range (r, 0, 1) == 1 && !r->failed)
+  switch (expr_image_get_range (r, 0, 2))
     {
-      r->ptr = or_unpack_value (PTR_ALIGN (r->ptr, MAX_ALIGNMENT), &pred->pinned_rhs);
-      r->ptr = PTR_ALIGN (r->ptr, INT_ALIGNMENT);
+    case 1:
+      if (!r->failed)
+	{
+	  r->ptr = or_unpack_value (PTR_ALIGN (r->ptr, MAX_ALIGNMENT), &pred->pinned_rhs);
+	  r->ptr = PTR_ALIGN (r->ptr, INT_ALIGNMENT);
+	  pred->rhs_pinned = true;
+	  if (r->ptr > r->end)
+	    {
+	      r->failed = true;
+	    }
+	}
+      break;
+    case 2:
+      /* a pinned host variable: no value until an execution binds one (expr_pred_pin_hostvar ()) */
+      db_make_null (&pred->pinned_rhs);
       pred->rhs_pinned = true;
-      if (r->ptr > r->end)
+      pred->rhs_pin_hostvar = true;
+      if (pred->kind != EXPR_PRED_COMP_FETCH || pred->fetch_rhs == NULL || pred->fetch_rhs->type != TYPE_POS_VALUE
+	  || pred->rhs_compiled)
 	{
 	  r->failed = true;
 	}
+      break;
+    default:
+      break;
     }
   if (expr_image_get_range (r, 0, 1) == 1)
     {
@@ -8766,8 +9551,8 @@ expr_image_get_prog (EXPR_IMAGE_READER * r)
     {
       if (prog->steps[i].alias_of >= 0 && prog->steps[i].out != NULL)
 	{
-	  /* a step that writes another step's slot owns none (a lazy check may alias a generic step, which owns
-	   * none either: its value is the node's own) */
+	  /* a step that writes another step's slot owns none (a lazy check aliases a generic step, which owns a slot
+	   * only when it computes once per execution -- expr_compile_generic ()) */
 	  r->failed = true;
 	}
     }
@@ -8984,7 +9769,8 @@ expr_image_same_pred (const EXPR_PRED * x, const EXPR_PROG * pa, const EXPR_PRED
       || x->compare != y->compare || x->fetch_lhs != y->fetch_lhs || x->fetch_rhs != y->fetch_rhs
       || x->fetch_src != y->fetch_src || x->lhs_compiled != y->lhs_compiled || x->rhs_compiled != y->rhs_compiled
       || x->lhs_n != y->lhs_n || x->rhs_n != y->rhs_n || x->lhs_start != y->lhs_start || x->rhs_start != y->rhs_start
-      || x->rhs_pinned != y->rhs_pinned || x->n_kids != y->n_kids || (x->kids == NULL) != (y->kids == NULL))
+      || x->rhs_pinned != y->rhs_pinned || x->rhs_pin_hostvar != y->rhs_pin_hostvar || x->n_kids != y->n_kids
+      || (x->kids == NULL) != (y->kids == NULL))
     {
       return false;
     }
@@ -9005,7 +9791,8 @@ expr_image_same_pred (const EXPR_PRED * x, const EXPR_PROG * pa, const EXPR_PRED
     {
       return false;
     }
-  if (x->rhs_pinned
+  /* a pinned host variable has no value before an execution binds one */
+  if (x->rhs_pinned && !x->rhs_pin_hostvar
       && (DB_VALUE_DOMAIN_TYPE (&x->pinned_rhs) != DB_VALUE_DOMAIN_TYPE (&y->pinned_rhs)
 	  || tp_value_compare (CONST_CAST (DB_VALUE *, &x->pinned_rhs), CONST_CAST (DB_VALUE *, &y->pinned_rhs), 1,
 			       1) != DB_EQ))

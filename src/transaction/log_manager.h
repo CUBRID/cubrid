@@ -64,6 +64,9 @@ extern bool log_is_in_crash_recovery_and_not_yet_completes_redo (void);
 extern LOG_LSA *log_get_restart_lsa (void);
 extern LOG_LSA *log_get_crash_point_lsa (void);
 extern LOG_LSA log_get_append_lsa (void);
+extern void log_get_prior_lsa (LOG_LSA * lsa_out);
+extern bool logpb_no_logging_index_build_begin (void);
+extern void logpb_no_logging_index_build_end (void);
 extern LOG_LSA log_get_eof_lsa (void);
 extern bool log_is_logged_since_restart (const LOG_LSA * lsa_ptr);
 extern int log_get_db_start_parameters (INT64 * db_creation, LOG_LSA * chkpt_lsa);
@@ -72,6 +75,7 @@ extern int log_create (THREAD_ENTRY * thread_p, const char *db_fullname, const c
 		       const char *prefix_logname, DKNPAGES npages);
 extern void log_initialize (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 			    const char *prefix_logname, int ismedia_crash, bo_restart_arg * r_args);
+extern void log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int log_update_compatibility_and_release (THREAD_ENTRY * thread_p, float compatibility, char release[]);
 #endif

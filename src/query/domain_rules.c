@@ -2273,7 +2273,22 @@ static bool
 domain_key_converts_losslessly (DB_TYPE source, const TP_DOMAIN * column)
 {
   const DB_TYPE target = TP_DOMAIN_TYPE (column);
-  const int integer_digits = target == DB_TYPE_NUMERIC ? column->precision - column->scale : 0;
+  int integer_digits = 0;
+
+  if (target == DB_TYPE_NUMERIC)
+    {
+      if (column->precision == DB_DEFAULT_NUMERIC_PRECISION)
+	{
+	  /* a float NUMERIC holds every integer */
+	  integer_digits = DB_DEFAULT_NUMERIC_PRECISION;
+	}
+      else if (column->scale >= 0)
+	{
+	  /* a negative scale rounds the units of an integer, so it holds none exactly */
+	  integer_digits = column->precision - column->scale;
+	}
+    }
+
   switch (source)
     {
     case DB_TYPE_SHORT:
@@ -3300,25 +3315,16 @@ domain_list_column_source (const XASL_NODE * xasl, int *pos, XASL_NODE * branch[
       branch[0] = xasl->proc.cte.non_recursive_part;
       branch[1] = xasl->proc.cte.recursive_part;
       return NULL;
+    case HASHBUILD_PROC:
+      return domain_output_regu (xasl->outptr_list, *pos);
     case MERGELIST_PROC:
-    case HASHJOIN_PROC:
       {
-	if (xasl->type == HASHJOIN_PROC && xasl->outptr_list != NULL && xasl->proc.hashjoin.merge_info.ls_pos_cnt == 0)
-	  {
-	    /* a hash join that evaluates its wrapper's out list writes each column from outptr_list; one that keeps its
-	     * own columns as well is read by a scan only when it writes them (hjoin_change_to_merge_type_list ()) */
-	    return domain_output_regu (xasl->outptr_list, *pos);
-	  }
-
-	/* a join's list holds each output column from its outer or its inner list, as the join writes its type list
-	 * (qexec_merge_list) */
-	const bool merge = xasl->type == MERGELIST_PROC;
-	const QFILE_LIST_MERGE_INFO *info = merge ? &xasl->proc.mergelist.ls_merge : &xasl->proc.hashjoin.merge_info;
+	/* a merge join's list holds each output column from its outer or its inner list */
+	const QFILE_LIST_MERGE_INFO *info = &xasl->proc.mergelist.ls_merge;
 	if (*pos >= 0 && *pos < info->ls_pos_cnt)
 	  {
 	    branch[0] = info->ls_outer_inner_list[*pos] == QFILE_OUTER_LIST
-	      ? (merge ? xasl->proc.mergelist.outer_xasl : xasl->proc.hashjoin.outer.xasl)
-	      : (merge ? xasl->proc.mergelist.inner_xasl : xasl->proc.hashjoin.inner.xasl);
+	      ? xasl->proc.mergelist.outer_xasl : xasl->proc.mergelist.inner_xasl;
 	    *pos = info->ls_pos_list[*pos];
 	  }
 	return NULL;
