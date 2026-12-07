@@ -858,6 +858,11 @@ struct pgbuf_buffer_pool
 
   PGBUF_DISCARD_REDO_BOUND discard_redo_bound;
   PGBUF_RV_UNRESERVED_SECTORS rv_unreserved_sectors;
+
+  /* true between pgbuf_initialize_mutexes and pgbuf_finalize_mutexes, which init and destroy the single
+   * (non-array) mutexes of the pool. pgbuf_finalize may run on a partially initialized pool and may run twice,
+   * so it destroys those mutexes only while this is true. Add a new single mutex only to these two functions. */
+  bool is_mutex_initialized;
 };
 
 /* victim candidate list */
@@ -1128,6 +1133,8 @@ static int pgbuf_initialize_lock_table (void);
 static int pgbuf_initialize_lru_list (void);
 static int pgbuf_initialize_aout_list (void);
 static int pgbuf_initialize_invalid_list (void);
+static void pgbuf_initialize_mutexes (void);
+static void pgbuf_finalize_mutexes (void);
 static int pgbuf_initialize_page_quota_parameters (void);
 static int pgbuf_initialize_page_quota (void);
 static int pgbuf_initialize_page_monitor (void);
@@ -1170,8 +1177,7 @@ static int pgbuf_unlock_page (THREAD_ENTRY * thread_p, PGBUF_BUFFER_HASH * hash_
 			      int need_hash_mutex);
 static PGBUF_BCB *pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid);
 static PGBUF_BCB *pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
-					   PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again,
-					   bool already_locked);
+					   PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again);
 static int pgbuf_victimize_bcb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr);
 static int pgbuf_bcb_safe_flush_internal (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, bool synchronous, bool * locked);
 static int pgbuf_invalidate_bcb (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr);
@@ -1671,7 +1677,7 @@ pgbuf_initialize (void)
   memset (&pgbuf_Pool.show_status_snapshot, 0, sizeof (PGBUF_STATUS_SNAPSHOT));
 
 #if defined (SERVER_MODE)
-  memset (&pgbuf_Pool.direct_victims, 0, sizeof (PGBUF_VICTIM_CANDIDATE_LIST));
+  memset (&pgbuf_Pool.direct_victims, 0, sizeof (pgbuf_Pool.direct_victims));
 #endif
 
   /* Initialize monitor - C++ members need special handling */
@@ -1688,9 +1694,6 @@ pgbuf_initialize (void)
   pgbuf_Pool.thrd_holder_info = NULL;
   pgbuf_Pool.thrd_reserved_holder = NULL;
 
-#if defined(SERVER_MODE)
-  pgbuf_Pool.free_holder_set_mutex = PTHREAD_MUTEX_INITIALIZER;
-#endif
   pgbuf_Pool.free_holder_set = NULL;
   pgbuf_Pool.free_index = 0;
 
@@ -1706,9 +1709,9 @@ pgbuf_initialize (void)
   pgbuf_Pool.big_private_lrus_with_victims = NULL;
   pgbuf_Pool.shared_lrus_with_victims = NULL;
 
-#if defined (SERVER_MODE)
-  pgbuf_Pool.show_status_mutex = PTHREAD_MUTEX_INITIALIZER;
-#endif
+  /* after the memsets above, which clear the lists holding invalid_mutex and Aout_mutex, and before the first
+   * goto error, so that every error path of this function finds these mutexes initialized exactly once */
+  pgbuf_initialize_mutexes ();
 
   pgbuf_Pool.num_buffers = prm_get_integer_value (PRM_ID_PB_NBUFFERS);
   if (pgbuf_Pool.num_buffers < PGBUF_MINIMUM_BUFFERS)
@@ -1891,11 +1894,6 @@ pgbuf_initialize (void)
       goto error;
     }
 
-#if defined(SERVER_MODE)
-  pthread_mutex_init (&pgbuf_Pool.show_status_mutex, NULL);
-#endif
-
-  pthread_mutex_init (&pgbuf_Pool.discard_redo_bound.mutex, NULL);
   {
     int iv_idx;
 
@@ -1908,7 +1906,6 @@ pgbuf_initialize (void)
       }
   }
 
-  pthread_mutex_init (&pgbuf_Pool.rv_unreserved_sectors.mutex, NULL);
   pgbuf_Pool.rv_unreserved_sectors.sectors = NULL;
   pgbuf_Pool.rv_unreserved_sectors.count = 0;
   pgbuf_Pool.rv_unreserved_sectors.capacity = 0;
@@ -1927,6 +1924,9 @@ error:
  *
  * Note: Function invalidates any resident page, destroys the hash table used
  *       for lookup of pages in the page buffer pool.
+ *       It must be safe on a partially initialized pool and when called twice in a row: a failed pgbuf_initialize
+ *       calls it, and its caller calls it again (logtb_undefine_trantable). Free only what is still set and clear
+ *       it, as the code below does.
  */
 void
 pgbuf_finalize (void)
@@ -1984,9 +1984,6 @@ pgbuf_finalize (void)
       free_and_init (pgbuf_Pool.buf_LRU_list);
     }
 
-  /* final task for invalid BCB list */
-  pthread_mutex_destroy (&pgbuf_Pool.buf_invalid_list.invalid_mutex);
-
   /* final task for thrd_holder_info */
   if (pgbuf_Pool.thrd_holder_info != NULL)
     {
@@ -1999,7 +1996,6 @@ pgbuf_finalize (void)
     }
 
   /* final task for free holder set */
-  pthread_mutex_destroy (&pgbuf_Pool.free_holder_set_mutex);
   while (pgbuf_Pool.free_holder_set != NULL)
     {
       holder_set = pgbuf_Pool.free_holder_set;
@@ -2027,8 +2023,6 @@ pgbuf_finalize (void)
 
       pgbuf_Pool.buf_AOUT_list.num_hashes = 0;
     }
-
-  pthread_mutex_destroy (&pgbuf_Pool.buf_AOUT_list.Aout_mutex);
 
   pgbuf_Pool.buf_AOUT_list.aout_buf_ht = NULL;
   pgbuf_Pool.buf_AOUT_list.Aout_bottom = NULL;
@@ -2104,19 +2098,14 @@ pgbuf_finalize (void)
       pgbuf_Pool.shared_lrus_with_victims = NULL;
     }
 
-#if defined(SERVER_MODE)
-  pthread_mutex_destroy (&pgbuf_Pool.show_status_mutex);
-#endif
-
-  pthread_mutex_destroy (&pgbuf_Pool.discard_redo_bound.mutex);
-
   if (pgbuf_Pool.rv_unreserved_sectors.sectors != NULL)
     {
       free_and_init (pgbuf_Pool.rv_unreserved_sectors.sectors);
     }
   pgbuf_Pool.rv_unreserved_sectors.count = 0;
   pgbuf_Pool.rv_unreserved_sectors.capacity = 0;
-  pthread_mutex_destroy (&pgbuf_Pool.rv_unreserved_sectors.mutex);
+
+  pgbuf_finalize_mutexes ();
 
   thread_clear_all_holder_anchor ();
 }
@@ -2421,7 +2410,7 @@ try_again:
     }
   else
     {
-      bufptr = pgbuf_claim_bcb_for_fix (thread_p, vpid, fetch_mode, hash_anchor, &perf, &retry, false);
+      bufptr = pgbuf_claim_bcb_for_fix (thread_p, vpid, fetch_mode, hash_anchor, &perf, &retry);
       if (bufptr == NULL)
 	{
 	  if (retry)
@@ -2718,104 +2707,56 @@ fast_path:
 }
 
 /*
- * pgbuf_simple_fix () - Copy a portion of a page to the given area
- *   return: area or NULL
+ * pgbuf_simple_fix () - Fix a temporary file page without a latch, only if it is already in the buffer
+ *   return: page pointer, or NULL if the page is not in the buffer, its BCB is about to be victimized, or the BCB
+ *           mutex trylock fails with an error other than EBUSY (ER_CSS_PTHREAD_MUTEX_TRYLOCK is set); on EBUSY it
+ *           waits for the BCB mutex
  *   vpid(in): Complete Page identifier
  *
  * Note:
  *       Fetch accounting and fix-time measurement are intentionally omitted for performance.
- *       On a buffer miss, pgbuf_claim_bcb_for_fix() still increments ioreads without a matching fetch.
- *       Workloads that use this path heavily, such as large ORDER BY queries whose sort keys are a subset of the
- *       selected columns, can report Data_page_buffer_hit_ratio below the actual hit ratio, even 0.00.
- *       TODO: Review how to resolve this fetch/ioread accounting asymmetry.
+ *       This function never reads a page into the buffer. On a miss it releases the hash mutex and returns NULL,
+ *       so it neither creates nor removes the page lock (the hash anchor waiting record) of pgbuf_lock_page ().
  *
  *       WARNING:
- *       This is only for reading temporary file.
+ *       This is only for temporary file pages.
  *       if bcb is on buffer, only fcnt++. it is latchless and LRU mutexless.
  *       Even if it is a temporary file, it can be a problem if there is a write operation.
  *       Cannot be mixed with general FIX(LATCH).
  */
 PAGE_PTR
-pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid, bool need_fix)
+pgbuf_simple_fix (THREAD_ENTRY * thread_p, const VPID * vpid)
 {
   PGBUF_BUFFER_HASH *hash_anchor;
   PGBUF_BCB *bufptr;
   PAGE_PTR pgptr;
-  bool retry;
-  int th_lru_idx;
 
   assert (pgbuf_is_temporary_volume (vpid->volid));
 
-retry:
   /* Is this a resident page ? */
   hash_anchor = &(pgbuf_Pool.buf_hash_table[PGBUF_HASH_VALUE (vpid)]);
   bufptr = pgbuf_search_hash_chain (thread_p, hash_anchor, vpid);
 
   if (bufptr == NULL)
     {
-      if (!need_fix || er_errid () == ER_CSS_PTHREAD_MUTEX_TRYLOCK)
-	{
-	  pthread_mutex_unlock (&hash_anchor->hash_mutex);
-	  return NULL;
-	}
-
-      if (pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
-	{
-	  /* retry */
-	  goto retry;
-	}
-      bufptr = pgbuf_claim_bcb_for_fix (thread_p, vpid, OLD_PAGE, hash_anchor, NULL, &retry, true);
-      if (bufptr == NULL)
-	{
-	  (void) pgbuf_unlock_page (thread_p, hash_anchor, vpid, true);
-	  return NULL;
-	}
-      pgbuf_insert_into_hash_chain (thread_p, hash_anchor, bufptr);
-      (void) pgbuf_unlock_page (thread_p, hash_anchor, vpid, false);
-
-      add_fcnt (&bufptr->atomic_latch, 1);
-      CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
-
-      /* add lru list. */
-      if (PGBUF_THREAD_HAS_PRIVATE_LRU (thread_p))
-	{
-	  th_lru_idx = PGBUF_LRU_INDEX_FROM_PRIVATE (PGBUF_PRIVATE_LRU_FROM_THREAD (thread_p));
-	  pgbuf_lru_add_new_bcb_to_top (thread_p, bufptr, th_lru_idx);
-	}
-      else
-	{
-	  pgbuf_lru_add_new_bcb_to_middle (thread_p, bufptr, pgbuf_get_shared_lru_index_for_add ());
-	}
-      PGBUF_BCB_UNLOCK (bufptr);
+      /* the caller is holding only hash_anchor->hash_mutex. */
+      pthread_mutex_unlock (&hash_anchor->hash_mutex);
+      return NULL;
     }
-  else
+
+  if (pgbuf_bcb_is_direct_victim (bufptr))
     {
-      if (need_fix)
-	{
-	  /* we need to notify the thread that is waiting for this bcb to victimize that it cannot use it. */
-	  if (pgbuf_bcb_is_direct_victim (bufptr))
-	    {
-	      pgbuf_bcb_update_flags (thread_p, bufptr, PGBUF_BCB_INVALIDATE_DIRECT_VICTIM_FLAG,
-				      PGBUF_BCB_VICTIM_DIRECT_FLAG);
-	    }
-	}
-      else
-	{
-	  if (pgbuf_bcb_is_direct_victim (bufptr))
-	    {
-	      /* This BCB will be soon victimized and removed from the hash table. so it is considered not found. */
-	      PGBUF_BCB_UNLOCK (bufptr);
-	      return NULL;
-	    }
-	}
-
-      /* the caller is holding only bufptr->mutex. */
-      CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
-
-      add_fcnt (&bufptr->atomic_latch, 1);
-      /* release mutex */
+      /* This BCB will be soon victimized and removed from the hash table. so it is considered not found. */
       PGBUF_BCB_UNLOCK (bufptr);
+      return NULL;
     }
+
+  /* the caller is holding only bufptr->mutex. */
+  CAST_BFPTR_TO_PGPTR (pgptr, bufptr);
+
+  add_fcnt (&bufptr->atomic_latch, 1);
+  /* release mutex */
+  PGBUF_BCB_UNLOCK (bufptr);
 
   return pgptr;
 }
@@ -2825,7 +2766,7 @@ retry:
  *
  * Note:
  *       WARNING:
- *       This is only for reading temporary file.
+ *       This is only for temporary file pages.
  *       only fcnt--. it is latchless and LRU mutexless.
  *       Even if it is a temporary file, it can be a problem if there is a write operation.
  */
@@ -3656,8 +3597,8 @@ retry:
   if (pgbuf_bcb_is_flushing (bufptr))
     {
       /* flush in progress: its write must finish before the sector is unreserved. wait for the flusher (the
-       * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). */
-      set_waiter_exists (&bufptr->atomic_latch, true);
+       * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). a flush waiter does not
+       * set waiter_exists; the flag is only for latch waiters (see pgbuf_block_bcb). */
       if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false) != NO_ERROR)
 	{
 	  /* interrupted. not propagated: the destroy cannot be cancelled, so wait again. clear the error so that it does
@@ -6501,8 +6442,6 @@ pgbuf_initialize_aout_list (void)
   list->bufarray = NULL;
   list->aout_buf_ht = NULL;
 
-  pthread_mutex_init (&list->Aout_mutex, NULL);
-
   if (aout_ratio <= 0)
     {
       /* not using Aout list */
@@ -6577,10 +6516,59 @@ error_return:
       free_and_init (list->aout_buf_ht);
     }
 
-  pthread_mutex_destroy (&list->Aout_mutex);
-
   return ER_FAILED;
 #undef PGBUF_LIMIT_AOUT_BUFFERS
+}
+
+/*
+ * pgbuf_initialize_mutexes () - Initialize the mutexes of the buffer pool that are not part of an allocated array
+ *   return: void
+ *
+ * Note: The mutexes of the hash table, BCB and LRU arrays are initialized right after each array is allocated and
+ *       are destroyed only for an allocated array, so they are not here.
+ */
+static void
+pgbuf_initialize_mutexes (void)
+{
+  assert (!pgbuf_Pool.is_mutex_initialized);
+
+#if defined(SERVER_MODE)
+  pthread_mutex_init (&pgbuf_Pool.buf_invalid_list.invalid_mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.buf_AOUT_list.Aout_mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.free_holder_set_mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.show_status_mutex, NULL);
+#endif /* SERVER_MODE */
+  pthread_mutex_init (&pgbuf_Pool.discard_redo_bound.mutex, NULL);
+  pthread_mutex_init (&pgbuf_Pool.rv_unreserved_sectors.mutex, NULL);
+
+  pgbuf_Pool.is_mutex_initialized = true;
+}
+
+/*
+ * pgbuf_finalize_mutexes () - Destroy the mutexes initialized by pgbuf_initialize_mutexes
+ *   return: void
+ *
+ * Note: Does nothing if they are not initialized: pgbuf_finalize also runs when pgbuf_initialize was never called,
+ *       and runs again when the caller of a failed pgbuf_initialize finalizes the buffer pool.
+ */
+static void
+pgbuf_finalize_mutexes (void)
+{
+  if (!pgbuf_Pool.is_mutex_initialized)
+    {
+      return;
+    }
+
+#if defined(SERVER_MODE)
+  pthread_mutex_destroy (&pgbuf_Pool.buf_invalid_list.invalid_mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.buf_AOUT_list.Aout_mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.free_holder_set_mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.show_status_mutex);
+#endif /* SERVER_MODE */
+  pthread_mutex_destroy (&pgbuf_Pool.discard_redo_bound.mutex);
+  pthread_mutex_destroy (&pgbuf_Pool.rv_unreserved_sectors.mutex);
+
+  pgbuf_Pool.is_mutex_initialized = false;
 }
 
 /*
@@ -6591,7 +6579,6 @@ static int
 pgbuf_initialize_invalid_list (void)
 {
   /* initialize the invalid BCB list */
-  pthread_mutex_init (&pgbuf_Pool.buf_invalid_list.invalid_mutex, NULL);
   pgbuf_Pool.buf_invalid_list.invalid_top = PGBUF_FIND_BCB_PTR (0);
   pgbuf_Pool.buf_invalid_list.invalid_cnt = pgbuf_Pool.num_buffers;
 
@@ -6669,7 +6656,6 @@ pgbuf_initialize_thrd_holder (void)
     }
 
   /* phase 3: initialize free BCB holder list shared by all threads */
-  pthread_mutex_init (&pgbuf_Pool.free_holder_set_mutex, NULL);
   pgbuf_Pool.free_holder_set = NULL;
   pgbuf_Pool.free_index = -1;	/* -1 means that there is no free holder entry */
 
@@ -9147,7 +9133,7 @@ end:
  */
 static PGBUF_BCB *
 pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
-			 PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again, bool already_locked)
+			 PGBUF_BUFFER_HASH * hash_anchor, PGBUF_FIX_PERF * perf, bool * try_again)
 {
   PGBUF_BCB *bufptr = NULL;
   PAGE_PTR pgptr = NULL;
@@ -9172,7 +9158,7 @@ pgbuf_claim_bcb_for_fix (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_
 
   /* In this case, the caller is holding only hash_anchor->hash_mutex. The hash_anchor->hash_mutex is to be
    * released in pgbuf_lock_page (). */
-  if (!already_locked && pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
+  if (pgbuf_lock_page (thread_p, hash_anchor, vpid) != PGBUF_LOCK_HOLDER)
     {
       if (perf)
 	{
@@ -14988,14 +14974,20 @@ pgbuf_initialize_page_quota (void)
       goto exit;
     }
 
-  quota->private_lru_session_cnt =
-    (int *) malloc (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0]));
-  if (quota->private_lru_session_cnt == NULL)
+  /* no array without private lists (SA_MODE, or pb_num_private_chains = 0): every user checks the private count
+   * first, and malloc (0) may return NULL */
+  quota->private_lru_session_cnt = NULL;
+  if (PGBUF_PRIVATE_LRU_COUNT > 0)
     {
-      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY,
-	      1, (PGBUF_TOTAL_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0])));
-      goto exit;
+      quota->private_lru_session_cnt =
+	(int *) malloc (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0]));
+      if (quota->private_lru_session_cnt == NULL)
+	{
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY,
+		  1, (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0])));
+	  goto exit;
+	}
     }
 
   /* initialize the quota data for each LRU */

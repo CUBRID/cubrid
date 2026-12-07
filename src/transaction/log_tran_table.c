@@ -793,12 +793,14 @@ logtb_am_i_dba_client (THREAD_ENTRY * thread_p)
  * logtb_am_i_dba_group_client () - is the caller DBA, or a member of the DBA
  *   group, according to the catalog?
  *
- * Replaces the flag kill_or_interrupt took from the client.
+ * Used where the server cannot trust what the client says of itself: kill_or_interrupt and the change of system
+ * parameters.
  */
-static bool
+bool
 logtb_am_i_dba_group_client (THREAD_ENTRY * thread_p)
 {
   char password[AU_MAX_PASSWORD_BUF + 4];
+  const char *db_user;
   bool is_dba_group = false, found;
 
   if (logtb_am_i_dba_client (thread_p))
@@ -806,8 +808,13 @@ logtb_am_i_dba_group_client (THREAD_ENTRY * thread_p)
       return true;
     }
 
-  found = cdc_get_user_info (thread_p, logtb_find_current_client_name (thread_p), password, sizeof (password),
-			     &is_dba_group);
+  db_user = logtb_find_current_client_name (thread_p);
+  if (db_user == NULL)
+    {
+      return false;
+    }
+
+  found = cdc_get_user_info (thread_p, db_user, password, sizeof (password), &is_dba_group);
   memset (password, 0, sizeof (password));	/* only the group answer is needed */
 
   return found && is_dba_group;
