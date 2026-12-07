@@ -17194,7 +17194,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		  isidp->caches_inited = false;
 		}
 	      spec->s_id.s.isid.scancache_inited = false;
-	      keep_page = spec->s_id.s.isid.bitmap_keep_page;
+	      keep_page = spec->s_id.s.isid.keep_heap_page;
 
 	      spec->indexptr->btid = btid;
 
@@ -17224,7 +17224,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		}
 	      spec->s_id.s.isid.bitmap_planned = (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
 						  && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
-	      spec->s_id.s.isid.bitmap_keep_page = keep_page;
+	      spec->s_id.s.isid.keep_heap_page = keep_page;
 	      spec->s_id.s.isid.ahead_single = (xasl != NULL && (XASL_IS_FLAGED (xasl, XASL_NEED_SINGLE_TUPLE_SCAN)
 								 || xasl->instnum_pred != NULL));
 
@@ -27011,8 +27011,9 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    {
 	      /* Index found: only the innermost scan may keep its page while the block takes its rows. What it keeps
 	       * goes by how it reads: a sequential heap scan its heap page, a covered index scan its B-tree leaf
-	       * (qexec_covered_visit_scan ()), a bitmap heap scan the heap page of its heap step; an index scan that
-	       * looks its rows up in key order keeps neither */
+	       * (qexec_covered_visit_scan ()), a bitmap heap scan the heap page of its heap step, an index scan that
+	       * looks its rows up in key order the heap page of its last row until it reads a leaf again
+	       * (scan_next_index_scan ()) */
 	      for (xptr = xasl; xptr->scan_ptr != NULL; xptr = xptr->scan_ptr)
 		{
 		  ;
@@ -27023,9 +27024,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  if (specp->type != TARGET_CLASS
 		      || (specp->access != ACCESS_METHOD_SEQUENTIAL
-			  && (specp->access != ACCESS_METHOD_INDEX || specp->indexptr == NULL
-			      || (specp->indexptr->coverage == 0
-				  && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)))))
+			  && (specp->access != ACCESS_METHOD_INDEX || specp->indexptr == NULL)))
 		    {
 		      fixed_scan_xasl = NULL;
 		    }
@@ -27189,7 +27188,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			}
 		      if (xptr == fixed_scan_xasl && specp->s_id.type == S_INDX_SCAN)
 			{
-			  specp->s_id.s.isid.bitmap_keep_page = true;
+			  specp->s_id.s.isid.keep_heap_page = true;
 			}
 		      if (xasl->nl_sq_batch != NULL && level == 0 && spec_level == 0)
 			{
