@@ -868,7 +868,7 @@ disk_unformat (THREAD_ENTRY * thread_p, const char *vol_fullname)
 
 /*
  * disk_set_creation () - Change database creation information of the given volume
- *   return: NO_ERROR, or an error such as ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   new_vol_fullname(in): New volume label/name
  *   new_dbcreation(in): New database creation time
@@ -1007,7 +1007,7 @@ error:
 
 /*
  * disk_set_link () - Link the given permanent volume with the previous permanent volume
- *   return: NO_ERROR, or an error such as ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG (the header is not changed)
+ *   return: NO_ERROR or an error. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG is found before the header is changed.
  *   volid(in): Volume identifier
  *   next_volid (in): next volume identifier
  *   next_volext_fullname(in): next volume label/name
@@ -1520,7 +1520,8 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
  *   rcv(in): Recovery structure
  *
  * Note: The header is not changed when the volume name does not fit in the header page. The error stops the
- *       recovery instead of leaving a header that has the new creation information without the new name.
+ *       restart recovery instead of leaving a header that has the new creation information without the new name.
+ *       A rollback in normal processing only logs ER_LOG_MAYNEED_MEDIA_RECOVERY and goes on (log_rollback_record).
  */
 int
 disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -1571,7 +1572,8 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
  *   rcv(in): Recovery structure
  *
  * Note: The header is not changed when the next volume name does not fit in the header page. The error stops the
- *       recovery instead of leaving a header that has the next volume id without the next volume name.
+ *       restart recovery instead of leaving a header that has the next volume id without the next volume name.
+ *       A rollback in normal processing only logs ER_LOG_MAYNEED_MEDIA_RECOVERY and goes on (log_rollback_record).
  */
 int
 disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
