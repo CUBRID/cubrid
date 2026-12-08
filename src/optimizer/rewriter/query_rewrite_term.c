@@ -2746,6 +2746,28 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  copy_arg2 = true;	/* mark as copy */
 	}
 
+      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL
+	  && qo_bind_copy_user_position (parser, arg2) >= 0)
+	{
+	  /* CBRD-28563: the copies share their user position with the reduced term, so the context they land in (a
+	   * SUBSTR position is INTEGER) would type that position and convert the bind for the equality too: n = ? with
+	   * 0.9 read 1. They neither type nor preset the position, and their own context's domain gives them a derived
+	   * position (pt_assign_host_var_position); the node that does stays in the reduced term, or, for a derived
+	   * table's constant column, whose term is dropped for its copy, inside the derived table */
+	  if (!copy_arg2)
+	    {
+	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
+		{
+		  PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  *wherep = save_where_next;
+		  continue;	/* give up */
+		}
+	      arg2 = temp;
+	      copy_arg2 = true;
+	    }
+	  arg2->info.host_var.bind_copy = true;
+	}
+
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
       temp = pt_get_end_path_node (arg1);
 
