@@ -2767,13 +2767,14 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	    }
 	  arg2->info.host_var.bind_copy = true;
 
-	  if (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later)
+	  if (parser->flag.is_generating_merge_xasl
+	      || (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later))
 	    {
-	      /* CBRD-28603: a later translation (the SELECT that XASL generation builds for MERGE, whose ON is
-	       * reduced into its UPDATE WHERE only here) makes no derived position, so the copy would hand its
-	       * context the value as the user bound it: substr (c, ?, 1) with NUMERIC 1 or '1' failed where the
-	       * column it stands for is INTEGER. The copy reads the value as the column's type, converted by the
-	       * server, whatever type each execution binds */
+	      /* CBRD-28603: the SELECT that XASL generation builds for MERGE reduces the ON equality into the UPDATE
+	       * WHERE only here, in a translation whose derived positions the execution does not fill, as a later
+	       * translation makes none. The copy would hand its context the value as the user bound it:
+	       * substr (c, ?, 1) with NUMERIC 1 or '1' failed where the column it stands for is INTEGER. The copy
+	       * reads the value as the column's type, converted by the server, whatever type each execution binds */
 	      temp =
 		pt_wrap_with_cast_op (parser, arg2, arg1->type_enum, TP_FLOATING_PRECISION_VALUE, 0, arg1->data_type);
 	      if (temp == NULL)
