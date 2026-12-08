@@ -6999,6 +6999,18 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 
       assert (part_count <= MAX_PARTITIONS);
 
+      /* a DELETE or UPDATE that names a partition locks only the partition, out of reach of the SIX above */
+      for (i = 1; i < pcontext.count; i++)
+	{
+	  lock_ret =
+	    lock_object (thread_p, &pcontext.partitions[i].class_oid, oid_Root_class_oid, SIX_LOCK, LK_UNCOND_LOCK);
+	  if (lock_ret != LK_GRANTED)
+	    {
+	      ASSERT_ERROR_AND_SET (ret);
+	      goto end;
+	    }
+	}
+
       partitions = (BTREE_SCAN_PART *) malloc (part_count * sizeof (BTREE_SCAN_PART));
       if (partitions == NULL)
 	{
@@ -7121,7 +7133,6 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 
 	  if (BTID_IS_NULL (&partitions[pos].btid))
 	    {
-	      /* No need to lock individual partitions here, since the partitioned table is already locked */
 	      ret = partition_prune_unique_btid (&pcontext, &fk_key, &pk_clsoid, &pk_dummy_hfid, &pk_btid);
 	      if (ret != NO_ERROR)
 		{
