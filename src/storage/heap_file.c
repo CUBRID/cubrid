@@ -15681,8 +15681,13 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
   int i, error;
 
   *relocated = false;
-  /* most flushed rows have no LOB column; tell from the cached representation, before an attribute
-   * information is built for the row */
+  /* only a LOB this transaction created is relocated: without any LOB locator entry there is none, and most
+   * flushes are in such transactions; this costs no lookup of the class representation */
+  if (!xtx_has_lob_locator (thread_p))
+    {
+      return NO_ERROR;
+    }
+  /* tell from the cached representation, before an attribute information is built for the row */
   int cache_index = -1;
   OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
   if (repr == nullptr)
