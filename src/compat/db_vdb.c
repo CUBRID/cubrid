@@ -3788,7 +3788,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	      parser->query_id = NULL_QUERY_ID;	/* reset to re-try */
 
 	      /* retry the statement by calling do_prepare/execute_statement() */
-	      if (do_prepare_statement (parser, statement) == NO_ERROR)
+	      int prepare_err = do_prepare_statement (parser, statement);
+	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))
 		    {
@@ -3796,6 +3797,13 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 		      db_bind_variant_remember (statement);
 		    }
 		  err = db_do_statement_with_savepoint (parser, statement, do_execute_statement);
+		}
+	      else if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
+		{
+		  /* the transaction was aborted during the retry: report the abort, not the error that asked for the
+		   * retry, which CAS answers by having the driver prepare and execute again in the next transaction
+		   * (CBRD-28653). Any other failure keeps that error, as before */
+		  err = prepare_err;
 		}
 	    }
 	  else if (cls_status == DB_CLASS_MODIFIED)
