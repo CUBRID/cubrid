@@ -4347,7 +4347,8 @@ pgbuf_get_victim_candidates_from_lru (THREAD_ENTRY * thread_p, int check_count, 
 /*
  * pgbuf_flush_victim_candidates () - collect & flush victim candidates
  *
- * return                : error code
+ * return                : NO_ERROR, or the first error of the round (the candidates after a failed one are
+ *                         still flushed)
  * thread_p (in)         : thread entry
  * flush_ratio (in)      : desired flush ratio
  * perf_tracker (in/out) : time tracker for performance statistics
@@ -4365,7 +4366,7 @@ pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio, PERF_
   int total_flushed_count;
   int error = NO_ERROR;
   int first_error = NO_ERROR;
-  int num_flush_errors = 0;
+  int num_failed_candidates = 0;
   float lru_miss_rate;
   float lru_dynamic_flush_adj = 1.0f;
   int lru_victim_req_cnt, fix_req_cnt;
@@ -4592,13 +4593,13 @@ repeat:
 	    {
 	      first_error = error;
 	    }
-	  num_flush_errors++;
+	  num_failed_candidates++;
 	  if (logging)
 	    {
-	      _er_log_debug (ARG_FILE_LINE, "pgbuf_flush_victim_candidates: error %d during flush of page %d|%d", error,
-			     VPID_AS_ARGS (&victim_cand_list[i].vpid));
+	      _er_log_debug (ARG_FILE_LINE,
+			     "pgbuf_flush_victim_candidates: error %d during flush of candidate %d|%d or its neighbors",
+			     error, VPID_AS_ARGS (&victim_cand_list[i].vpid));
 	    }
-	  continue;
 	}
     }
 
@@ -4657,9 +4658,9 @@ end:
 		     "\tnum_skipped_need_wal = %d\n"
 		     "\tnum_skipped_fixed_or_hot = %d\n"
 		     "\tnum_skipped_already_flushed = %d\n"
-		     "\tnum_flush_errors = %d\n",
+		     "\tnum_failed_candidates = %d\n",
 		     total_flushed_count, victim_count, check_count_lru, num_skipped_need_wal, num_skipped_fixed_or_hot,
-		     num_skipped_already_flushed, num_flush_errors);
+		     num_skipped_already_flushed, num_failed_candidates);
     }
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_FLUSH_VICTIM_FINISHED, 1, total_flushed_count);
 
