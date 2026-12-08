@@ -3400,13 +3400,11 @@ qfile_sort_nk_kind_of (const SUBKEY_INFO * key)
 }
 
 /*
- * qfile_sort_nk_init () - decide the normalized key of a sort: the leading keys that have an encoding, when one of
- *   them is costly to compare (NUMERIC or a string)
+ * qfile_sort_nk_init () - decide the normalized key of a sort: the leading keys that have an encoding
  */
 static void
 qfile_sort_nk_init (SORTKEY_INFO * key_info_p, QFILE_TUPLE_VALUE_TYPE_LIST * types)
 {
-  bool costly = false;
   int i;
 
   key_info_p->nk_nkeys = 0;
@@ -3447,13 +3445,9 @@ qfile_sort_nk_init (SORTKEY_INFO * key_info_p, QFILE_TUPLE_VALUE_TYPE_LIST * typ
 	{
 	  break;
 	}
-      if (key->nk_kind == QFILE_SORT_NK_NUMERIC || key->nk_kind == QFILE_SORT_NK_STRING)
-	{
-	  costly = true;
-	}
     }
 
-  key_info_p->nk_nkeys = costly ? i : 0;
+  key_info_p->nk_nkeys = i;
 }
 
 /*

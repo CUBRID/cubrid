@@ -3148,10 +3148,16 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
 	  *declined = true;
 	  return NULL;
 	}
-      /* keys told apart past their first 8 bytes: built once that far (a little farther, as more records share more),
-       * within the size of the sort buffer */
-      acap = MIN (need + SORT_NK_ARENA_SLACK, SORT_NK_SPAN_MAX);
-      if (need > SORT_NK_PFX_SIZE && (INT64) n * (acap + 1) <= (INT64) sort_param->tot_buffers * DB_PAGESIZE)
+      /* keys that a run of this size tells apart past their first 8 bytes: built once that far, within the size of the
+       * sort buffer */
+      for (acap = need + SORT_NK_ARENA_SLACK, k = n / SORT_NK_SURVEY; k >= 16; k /= 16)
+	{
+	  /* a run of more records than the sample has closer neighbours, which share more bytes: about one more byte
+	   * for every 16 times as many (keys of text) */
+	  acap++;
+	}
+      acap = MIN (acap, SORT_NK_SPAN_MAX);
+      if (acap > SORT_NK_PFX_SIZE && (INT64) n * (acap + 1) <= (INT64) sort_param->tot_buffers * DB_PAGESIZE)
 	{
 	  ctx.arena = (unsigned char *) db_private_alloc (thread_p, (size_t) n * (acap + 1));
 	  if (ctx.arena == NULL)
