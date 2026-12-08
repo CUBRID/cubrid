@@ -98,7 +98,7 @@ namespace
 
   //--------------------------------------------------------------------------------
   /*
-   * exact_precision () - the fewest digits that read back to the same value
+   * exact_precision () - the fewest digits from FLT_DIG or DBL_DIG that read back to the same value
    *   return: the precision for "%.*e" if exponent, or for "%.*g"
    *
    * Note: The parser reads a literal with an exponent by strtod (), and a float column casts the double. A literal

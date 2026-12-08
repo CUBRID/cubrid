@@ -10598,8 +10598,9 @@ do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
  *       of the rows. This logs it here instead, as CREATE TABLE text made from the class: the user's text has
  *       AS SELECT, and a consumer that runs it would insert the rows that it also gets as INSERT items.
  *       The indexes of the statement do not exist yet and are logged one by one after they are created,
- *       by do_supplemental_create_select_index (). If the statement fails after this, do_create_entity () logs
- *       DROP TABLE by do_supplemental_create_select_rollback ().
+ *       by do_supplemental_create_select_index (). If do_create_entity () fails after this and rolls back to its
+ *       savepoint, it logs DROP TABLE by do_supplemental_create_select_rollback (); a failure after
+ *       do_create_entity (), such as of the statement replication of HA, does not.
  *       If the text cannot be made or logged, or an index of the statement has no name, cdc_ddl_logged stays 0 and
  *       the end of the statement logs the user's text. The error of this does not change the error of the statement.
  */
@@ -10623,9 +10624,9 @@ do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
     {
       if (create_index->info.index.index_name == NULL)
 	{
-	  /* attr_constraint_def of the grammar gives an index of CREATE TABLE its CONSTRAINT name and rejects one with
-	   * neither name; this is only a guard, as the server would name it and the CREATE INDEX text could not carry
-	   * the name */
+	  /* the grammar does not make an index of CREATE TABLE without a name: attr_index_def requires it, and
+	   * attr_constraint_def gives UNIQUE its CONSTRAINT name and rejects one with neither; this is only a guard, as
+	   * the server would name it and the CREATE INDEX text could not carry the name */
 	  return;
 	}
     }
