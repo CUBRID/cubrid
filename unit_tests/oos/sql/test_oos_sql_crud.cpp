@@ -924,7 +924,8 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
       }
   }
 
-  // Test both 1-OOS scalar read and multi-OOS grouped read, ending on a corrupted OOS stub.
+  // Test both 1-OOS scalar read and multi-OOS grouped read with post-buffer-prepare OOS read failures
+  // (on both buffer growth and buffer reuse) followed by valid reads on the same attr cache.
   for (int ncols :
        {
 	       2, 4
@@ -938,15 +939,59 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
 	heap_attrinfo_end (thread, &attrs);
       });
 
-      RECDES r0 = by_id[0].recdes ();
-      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r0, &attrs), NO_ERROR);
-      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 1);
+      // Seed a small 4000B buffer first so the 12000B failing row triggers buffer growth.
+      RECDES r_small = by_id[1].recdes ();
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_small, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 2);
       int bits = 0;
       ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
-      EXPECT_EQ (bits, 16000 * 8);
+      EXPECT_EQ (bits, 4000 * 8);
 
-      RECDES r1 = by_id[1].recdes ();
-      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r1, &attrs), NO_ERROR);
+      // Corrupt only the identity_stamp inside vb1's 24-byte stub so decode_stub() and
+      // heap_attrvalue_ensure_oos_buf() succeed, and the actual OOS read fails afterwards.
+      row_image bad = by_id[2];
+      RECDES r_bad = bad.recdes ();
+      const int loc = attrs.values[1].last_attrepr->location;
+      const int header = OR_HEADER_SIZE (r_bad.data);
+      int start_entry = 0;
+      int end_entry = 0;
+      ASSERT_EQ (heap_recdes_get_var_offset_entry (&r_bad, loc, &start_entry), NO_ERROR);
+      ASSERT_EQ (heap_recdes_get_var_offset_entry (&r_bad, loc + 1, &end_entry), NO_ERROR);
+      ASSERT_TRUE (OR_IS_OOS (start_entry));
+      const int start_off = OR_GET_VAR_OFFSET (start_entry);
+      const int end_off = OR_GET_VAR_OFFSET (end_entry);
+      ASSERT_EQ (end_off - start_off, OR_OOS_INLINE_SIZE);
+      ASSERT_LE (header + end_off, r_bad.length);
+      r_bad.data[header + start_off + OR_OID_SIZE + OR_BIGINT_SIZE] ^= 0x01;
+
+      er_clear ();
+      EXPECT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_bad, &attrs), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (attrs.values[1].state, HEAP_UNINIT_ATTRVALUE);
+      er_clear ();
+
+      // Reuse the same attr cache to read the valid 16000B row immediately after the error.
+      RECDES r_large = by_id[0].recdes ();
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_large, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 1);
+      ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
+      EXPECT_EQ (bits, 16000 * 8);
+      if (ncols == 4)
+	{
+	  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[2], &attrs), &bits), nullptr);
+	  EXPECT_EQ (bits, 16000 * 8);
+	  EXPECT_FALSE (DB_IS_NULL (heap_attrinfo_access (ids[3], &attrs)));
+	}
+
+      // Now oos_buf_cap >= 16000B: re-read r_bad (12000B <= oos_buf_cap) to exercise post-prepare failure on reuse.
+      er_clear ();
+      EXPECT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_bad, &attrs), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+      EXPECT_EQ (attrs.values[1].state, HEAP_UNINIT_ATTRVALUE);
+      er_clear ();
+
+      // Reuse the same attr cache again to verify normal decoding of row 2 recovers cleanly.
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r_small, &attrs), NO_ERROR);
       EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 2);
       ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
       EXPECT_EQ (bits, 4000 * 8);
@@ -956,26 +1001,103 @@ TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
 	  EXPECT_EQ (bits, 3);
 	  EXPECT_TRUE (DB_IS_NULL (heap_attrinfo_access (ids[3], &attrs)));
 	}
+    }
+}
 
-      // Corrupt vb1's OOS stub payload inside a local copy so the OOS read fails cleanly after buffer reuse.
-      row_image bad = by_id[2];
-      RECDES r2 = bad.recdes ();
-      const int loc = attrs.values[1].last_attrepr->location;
-      const int header = OR_HEADER_SIZE (r2.data);
-      int start_entry = 0;
-      int end_entry = 0;
-      ASSERT_EQ (heap_recdes_get_var_offset_entry (&r2, loc, &start_entry), NO_ERROR);
-      ASSERT_EQ (heap_recdes_get_var_offset_entry (&r2, loc + 1, &end_entry), NO_ERROR);
-      ASSERT_TRUE (OR_IS_OOS (start_entry));
-      const int start_off = OR_GET_VAR_OFFSET (start_entry);
-      const int end_off = OR_GET_VAR_OFFSET (end_entry);
-      ASSERT_GT (end_off, start_off);
-      ASSERT_LE (header + end_off, r2.length);
-      memset (r2.data + header + start_off, 0x7F, static_cast<size_t> (end_off - start_off));
+TEST_F (OosSqlCrud, TruncatedAndOverflowVarbitSetsError)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_crud (id INT, vb BIT VARYING)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_crud VALUES (1, REPEAT(X'AA', 300))"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
 
-      EXPECT_NE (heap_attrinfo_read_dbvalues_without_oid (thread, &r2, &attrs), NO_ERROR);
+  OID class_oid;
+  std::vector<row_image> captured;
+  ASSERT_NO_FATAL_FAILURE (capture_row_images ("t_oos_crud", class_oid, captured));
+  ASSERT_EQ (captured.size (), 1u);
+
+  auto *thread = thread_get_thread_entry_info ();
+  DB_OBJECT *cls = db_find_class ("t_oos_crud");
+  ASSERT_NE (cls, nullptr);
+  const char *names[] = { "id", "vb" };
+  ATTR_ID ids[2];
+  for (int i = 0; i < 2; ++i)
+    {
+      ids[i] = db_attribute_id (db_get_attribute (cls, names[i]));
+    }
+
+  HEAP_CACHE_ATTRINFO attrs;
+  ASSERT_EQ (heap_attrinfo_start (thread, &class_oid, 2, ids, &attrs), NO_ERROR);
+  scope_exit end_attrs ([&] ()
+  {
+    heap_attrinfo_end (thread, &attrs);
+  });
+
+  RECDES valid = captured[0].recdes ();
+  ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &valid, &attrs), NO_ERROR);
+  int bits = 0;
+  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
+  EXPECT_EQ (bits, 300 * 8);
+
+  const int loc = attrs.values[1].last_attrepr->location;
+  const int header = OR_HEADER_SIZE (valid.data);
+  int start_entry = 0;
+  int end_entry = 0;
+  ASSERT_EQ (heap_recdes_get_var_offset_entry (&valid, loc, &start_entry), NO_ERROR);
+  ASSERT_EQ (heap_recdes_get_var_offset_entry (&valid, loc + 1, &end_entry), NO_ERROR);
+  ASSERT_FALSE (OR_IS_OOS (start_entry));
+  const int start_off = OR_GET_VAR_OFFSET (start_entry);
+  const int end_off = OR_GET_VAR_OFFSET (end_entry);
+  ASSERT_GT (end_off - start_off, 1 + OR_INT_SIZE);
+  ASSERT_EQ (static_cast<unsigned char> (valid.data[header + start_off]), 0xFF);
+
+  // End-to-end record decode hits heap_attr_readval_varbit() with size == -1 for inline values,
+  // rejecting negative and overflowing (> DB_MAX_VARBIT_PRECISION) bit_len with ER_TF_BUFFER_UNDERFLOW.
+  for (int bad_bit_len :
+       {
+	       -1, 0x7FFFFFFF
+	       })
+    {
+      SCOPED_TRACE (bad_bit_len);
+      row_image copy = captured[0];
+      RECDES rec = copy.recdes ();
+      OR_PUT_INT (rec.data + header + start_off + 1, bad_bit_len);
+      er_clear ();
+      EXPECT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &rec, &attrs), ER_TF_BUFFER_UNDERFLOW);
+      EXPECT_EQ (er_errid (), ER_TF_BUFFER_UNDERFLOW);
       er_clear ();
     }
+
+  // OOS / sized reads pass an explicit payload byte length (size >= 0) to rd_readval; verify
+  // truncated 0xFF length headers and bit_len exceeding payload bytes also set ER_TF_BUFFER_UNDERFLOW.
+  ASSERT_NE (attrs.values[1].rd_readval, nullptr);
+  ASSERT_NE (attrs.values[1].read_attrepr, nullptr);
+  {
+    const char truncated_header[3] = { static_cast<char> (0xFF), 0, 0 };
+    DB_VALUE out;
+    db_make_null (&out);
+    er_clear ();
+    EXPECT_EQ (attrs.values[1].rd_readval (&out, truncated_header, 3, attrs.values[1].read_attrepr),
+	       ER_TF_BUFFER_UNDERFLOW);
+    EXPECT_EQ (er_errid (), ER_TF_BUFFER_UNDERFLOW);
+    er_clear ();
+  }
+  {
+    char short_payload[16] = {};
+    short_payload[0] = static_cast<char> (0xFF);
+    OR_PUT_INT (short_payload + 1, 8000);
+    DB_VALUE out;
+    db_make_null (&out);
+    er_clear ();
+    EXPECT_EQ (attrs.values[1].rd_readval (&out, short_payload, static_cast<int> (sizeof (short_payload)),
+					   attrs.values[1].read_attrepr),
+	       ER_TF_BUFFER_UNDERFLOW);
+    EXPECT_EQ (er_errid (), ER_TF_BUFFER_UNDERFLOW);
+    er_clear ();
+  }
+
+  ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &valid, &attrs), NO_ERROR);
+  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
+  EXPECT_EQ (bits, 300 * 8);
 }
 
 int
