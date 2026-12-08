@@ -992,7 +992,7 @@ static int heap_attrvalue_point_variable (RECDES * recdes, const HEAP_REC_LAYOUT
                                           bool *is_oos, bool *internal_lob_locator);
 static void heap_attrvalue_clear_if_needed (HEAP_ATTRVALUE * value, const OR_ATTRIBUTE * expected_attrepr);
 static int heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attrepr, RECDES * raw,
-						bool copy_raw, bool internal_lob_locator, const OID * class_oid);
+						bool internal_lob_locator, const OID * class_oid);
 static int heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINFO * attr_info,
                                 const HEAP_REC_LAYOUT *layout, const heap_pending_record *pending = nullptr,
                                 int prefetched_oos_len = 0);
@@ -13337,11 +13337,12 @@ heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, 
       return NO_ERROR;
     }
 
+  const int double_cap = 1024 * 1024;
   int new_cap = needed_size;
-  if (value->oos_buf_cap > 0)
+  if (value->oos_buf_cap > 0 && needed_size < double_cap)
     {
-      const int max_half = INT_MAX / 2;
-      const int doubled = (value->oos_buf_cap <= max_half) ? (value->oos_buf_cap * 2) : INT_MAX;
+      const int half_cap = double_cap / 2;
+      const int doubled = (value->oos_buf_cap <= half_cap) ? (value->oos_buf_cap * 2) : double_cap;
       if (doubled > new_cap)
 	{
 	  new_cap = doubled;
@@ -13349,6 +13350,11 @@ heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, 
     }
 
   char *new_buf = (char *) db_private_alloc (thread_p, (size_t) new_cap);
+  if (new_buf == NULL && new_cap > needed_size)
+    {
+      new_cap = needed_size;
+      new_buf = (char *) db_private_alloc (thread_p, (size_t) new_cap);
+    }
   if (new_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) new_cap);
@@ -13377,7 +13383,7 @@ heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, 
 /* *INDENT-OFF* */
 STATIC_INLINE __attribute__ ((ALWAYS_INLINE)) int
 heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attrepr, RECDES * raw,
-				     bool copy_raw, bool internal_lob_locator, const OID * class_oid)
+				     bool internal_lob_locator, const OID * class_oid)
 /* *INDENT-ON* */
 {
   const PR_TYPE *pr_type;
@@ -13400,7 +13406,7 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	}
       value->state = HEAP_READ_ATTRVALUE;
     }
-  else if (value->rd_attrepr == attrepr && value->rd_readval != NULL && !copy_raw)
+  else if (value->rd_attrepr == attrepr && value->rd_readval != NULL)
     {
       /* type-fixed kernel resolved with the decoding plan: same stores as the generic
        * handler, none of its per-row scaffolding */
@@ -13454,8 +13460,8 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
       pr_type = (value->rd_attrepr == attrepr) ? value->rd_type : pr_type_from_id (attrepr->type);
       if (pr_type)
 	{
-	  /* Transient OOS data requires COPY because PEEK would dangle after cleanup. */
-	  rv = pr_type->data_readval (&buf, &value->dbvalue, attrepr->domain, raw->length, copy_raw, NULL, 0);
+	  /* Inline values borrow recdes->data and OOS values borrow value->oos_buf (copy = false). */
+	  rv = pr_type->data_readval (&buf, &value->dbvalue, attrepr->domain, raw->length, false, NULL, 0);
 	}
       value->state = HEAP_READ_ATTRVALUE;
       if (rv != NO_ERROR)
@@ -13602,11 +13608,6 @@ heap_attr_readval_varbit (DB_VALUE * out, const char *disk, int size, const OR_A
       return db_value_domain_init (out, DB_TYPE_VARBIT, precision, 0);
     }
 
-  if (size >= 0 && unlikely (size < 1))
-    {
-      return ER_FAILED;
-    }
-
   int bit_len;
   const char *payload;
   const unsigned char b0 = (unsigned char) disk[0];
@@ -13619,15 +13620,18 @@ heap_attr_readval_varbit (DB_VALUE * out, const char *disk, int size, const OR_A
     {
       if (size >= 0 && unlikely (size < 1 + OR_INT_SIZE))
 	{
-	  return ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_BUFFER_UNDERFLOW, 0);
+	  return ER_TF_BUFFER_UNDERFLOW;
 	}
       bit_len = OR_GET_INT (disk + 1);
       payload = disk + 1 + OR_INT_SIZE;
     }
 
-  if (unlikely (bit_len < 0) || (size >= 0 && unlikely ((int) (payload - disk) + BITS_TO_BYTES (bit_len) > size)))
+  if (unlikely (bit_len < 0 || bit_len > DB_MAX_VARBIT_PRECISION)
+      || (size >= 0 && unlikely ((int) (payload - disk) + BITS_TO_BYTES (bit_len) > size)))
     {
-      return ER_FAILED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_BUFFER_UNDERFLOW, 0);
+      return ER_TF_BUFFER_UNDERFLOW;
     }
 
   out->domain.general_info.type = DB_TYPE_VARBIT;
@@ -13786,7 +13790,7 @@ heap_attrvalue_read_oos (RECDES * recdes, HEAP_ATTRVALUE * value, OR_ATTRIBUTE *
     }
 
   RECDES raw = { oos_len, value->oos_buf_cap, REC_UNKNOWN, value->oos_buf };
-  return heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, false, false, NULL);
+  return heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, false, NULL);
 }
 
 /*
@@ -13810,7 +13814,6 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
   HEAP_REC_LAYOUT own_layout;
   OR_ATTRIBUTE *attrepr;
 
-  bool copy_raw = false;
   bool internal_lob_locator = false;
   int error;
 
@@ -13870,7 +13873,6 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
 	  raw.data = value->oos_buf;
 	  /* value->oos_buf is owned by attr_info and lives until the next OOS read on this slot
 	   * or heap_attrinfo_end (), matching inline PEEK semantics without a second copy. */
-	  copy_raw = false;
 	}
       else
 	{
@@ -13888,8 +13890,7 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
 	}
     }
 
-  return heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, copy_raw, internal_lob_locator,
-					      &attr_info->class_oid);
+  return heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, internal_lob_locator, &attr_info->class_oid);
 }
 
 /* *INDENT-OFF* */
@@ -15396,8 +15397,9 @@ heap_attrinfo_check_not_null_after_coercion (const HEAP_ATTRVALUE * value)
  *   attr_info(in/out): The attribute information structure which describe the
  *                      desired attributes
  *
- * Note: Set DB_VALUE of desired attribute identifier.
- */
+ * Note: Set DB_VALUE of desired attribute identifier. When attr_val borrows a string/bit buffer
+ * from a record, scan cache, or source HEAP_ATTRVALUE::oos_buf, the caller must keep that source
+ * intact until the new record is built. */
 int
 heap_attrinfo_set (const OID * inst_oid, ATTR_ID attrid, DB_VALUE * attr_val, HEAP_CACHE_ATTRINFO * attr_info)
 {
@@ -15547,8 +15549,8 @@ heap_attrinfo_can_share_string (const DB_VALUE * value, const TP_DOMAIN * domain
  *   cast would only copy
  *   return: NO_ERROR, or the conversion's error
  *   attr_val(in): the value; a string the attribute shares is borrowed, not copied: its buffer must stay as it is
- *		   until the record is built (locator_attribute_info_force), so a value read through the scan cache that
- *		   the force rereads the old record with is copied first
+ *		   until the record is built (locator_attribute_info_force), so a value read through the scan cache
+ *		   (including HEAP_ATTRVALUE::oos_buf) that the force rereads the old record with is copied first
  *   domain(in): the attribute's domain the XASL streams, of the catalog's type (a client builds a collection's,
  *		 MONETARY's or an object's domain that tp_domain_match does not find the catalog's)
  *   value_type(in), conv(in): the plan's - the type the value comes in and its converter into domain's type, which a
@@ -15583,7 +15585,7 @@ heap_attrinfo_set_converted (const OID * inst_oid, ATTR_ID attrid, DB_VALUE * at
     {
       /* the plan's value of the attribute's own type that the cast would only copy: a fixed-size type (no precision,
        * codeset or zone) is cloned; a string's buffer is shared, so the value's holder keeps it until the record is
-       * written - a list tuple, a record or a plan constant does, for the row */
+       * written - a list tuple, a record, a plan constant, or a scan cache's HEAP_ATTRVALUE::oos_buf does, for the row */
       ret = pr_type->setval (&value->dbvalue, attr_val, false);
     }
   else

@@ -88,7 +88,10 @@ struct heap_attrvalue
   bool rd_owns_memory;		/* the decoded value can hold a pointer that must be released */
   bool lazy_always_eager;	/* lazy mode: read this attribute now instead of deferring (column of the
 				 * first-evaluated predicate term, touched on nearly every row) */
-  char *oos_buf;		/* reusable buffer for resolved OOS raw bytes, owned by attr_info */
+  char *oos_buf;		/* reusable buffer for resolved OOS raw bytes, owned by attr_info; decoded OOS
+				 * DB_VALUEs (strings, bit strings, and collection disk_set pointers) borrow this
+				 * buffer until the next OOS read into this slot or heap_attrinfo_end (), matching
+				 * inline recdes->data PEEK lifetime */
   int oos_buf_cap;		/* allocated byte capacity of oos_buf */
 };
 
@@ -124,7 +127,8 @@ extern DB_VALUE *heap_attrvalue_peek_lazy (HEAP_ATTRVALUE * slot, HEAP_CACHE_ATT
 STATIC_INLINE bool
 heap_attrvalue_can_skip_clear (const HEAP_ATTRVALUE * value, const OR_ATTRIBUTE * expected_attrepr)
 {
-  if (value->state != HEAP_READ_ATTRVALUE || expected_attrepr == NULL || value->rd_attrepr != expected_attrepr)
+  if (value->state != HEAP_READ_ATTRVALUE || expected_attrepr == NULL || value->rd_attrepr != expected_attrepr
+      || (DB_TYPE) value->dbvalue.domain.general_info.type != expected_attrepr->type)
     {
       return false;
     }
