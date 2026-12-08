@@ -3881,7 +3881,8 @@ expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * v
 typedef enum
 {
   EXPR_RUNS_SIDE_EFFECT,
-  EXPR_RUNS_QUERY
+  EXPR_RUNS_QUERY,
+  EXPR_RUNS_LINKED_QUERY
 } EXPR_RUNS_KIND;
 
 /* the question, and for EXPR_RUNS_QUERY the block whose scans evaluate the row (NULL: no block is known) */
@@ -3948,6 +3949,15 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
   return regu_opcode_may_wait (opcode);
 }
 
+/* an operator that takes a lock while a row is evaluated: INDEX_CARDINALITY locks the class it reads with SCH_S_LOCK
+ * until the transaction ends and waits for it (catalog_get_cardinality_by_name ()); the estimates read the statistics
+ * without a lock */
+static bool
+expr_arith_takes_lock (OPERATOR_TYPE opcode)
+{
+  return opcode == T_INDEX_CARDINALITY;
+}
+
 /* Does a row's evaluation of regu run, anywhere under its arithmetic, function and procedure-argument nodes:
  * EXPR_RUNS_SIDE_EFFECT -- a node with a side effect: a stored procedure call (TYPE_SP), or an operator
  * expr_arith_side_effect () names (a serial, INCR/DECR, a random number, a session variable).
@@ -3961,7 +3971,14 @@ expr_arith_reads_storage (OPERATOR_TYPE opcode)
  * evaluated (expr_arith_reads_storage ()): develop turns the block's fixed scan off for them (XASL_NO_FIXED_SCAN),
  * which a filter iterator, holding its page on its own, would not see.
  * With the block whose scans evaluate the row, a linked subquery the block runs before those scans open is only
- * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result. */
+ * read (expr_block_runs_before_scans ()): by a worker of a parallel scan too, which is given the leader's result.
+ * EXPR_RUNS_LINKED_QUERY -- the nodes of EXPR_RUNS_QUERY but the operators that read storage without a lock (and
+ * CLASS_OF): a linked XASL, a list, a stored procedure call, and an operator that takes a lock
+ * (expr_arith_takes_lock ()).  A batch over a copy of the page holds no page, but it evaluates the term on rows past
+ * the row where the row path stops (LIMIT, ROWNUM, EXISTS); such a query fails on a row the row path never reaches and
+ * is left failed (XASL_FAILURE), and such a lock is held to the end of the transaction, or waited for behind a schema
+ * change, for a row the row path never reaches; an operator that reads storage without a lock is evaluated again by
+ * the row path. */
 static bool
 expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 {
@@ -3969,7 +3986,8 @@ expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
     {
       return false;
     }
-  if (regu->xasl != NULL && what->kind == EXPR_RUNS_QUERY && !expr_block_runs_before_scans (what->block, regu->xasl))
+  if (regu->xasl != NULL && what->kind != EXPR_RUNS_SIDE_EFFECT
+      && !expr_block_runs_before_scans (what->block, regu->xasl))
     {
       return true;
     }
@@ -3979,7 +3997,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
       return true;
     case TYPE_LIST_ID:
       /* with a subquery: its list, which the block ran before its scans opened */
-      return what->kind == EXPR_RUNS_QUERY && regu->xasl == NULL;
+      return what->kind != EXPR_RUNS_SIDE_EFFECT && regu->xasl == NULL;
     case TYPE_INARITH:
     case TYPE_OUTARITH:
       {
@@ -3990,7 +4008,8 @@ expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
 	    return false;
 	  }
 	return (what->kind == EXPR_RUNS_SIDE_EFFECT && expr_arith_side_effect (arith->opcode))
-	  || (what->kind != EXPR_RUNS_SIDE_EFFECT && expr_arith_reads_storage (arith->opcode))
+	  || (what->kind == EXPR_RUNS_QUERY && expr_arith_reads_storage (arith->opcode))
+	  || (what->kind == EXPR_RUNS_LINKED_QUERY && expr_arith_takes_lock (arith->opcode))
 	  || expr_regu_runs (arith->leftptr, what) || expr_regu_runs (arith->rightptr, what)
 	  || expr_regu_runs (arith->thirdptr, what)
 	  /* T_CASE, T_DECODE, T_IF, T_PREDICATE evaluate arith->pred through eval_pred () (fetch_op_case ()) */
@@ -3998,7 +4017,7 @@ expr_regu_runs (const REGU_VARIABLE * regu, const EXPR_RUNS_WHAT * what)
       }
     case TYPE_FUNC:
       return regu->value.funcp != NULL
-	&& ((what->kind != EXPR_RUNS_SIDE_EFFECT && regu->value.funcp->ftype == F_CLASS_OF)
+	&& ((what->kind == EXPR_RUNS_QUERY && regu->value.funcp->ftype == F_CLASS_OF)
 	    || expr_regu_list_runs (regu->value.funcp->operand, what));
     case TYPE_REGUVAL_LIST:
       {
@@ -4257,6 +4276,17 @@ expr_scan_pred_kid_runs_query (const void *compiled, int kid)
   return pred != NULL && expr_scan_pred_node_runs (pred, &what);
 }
 
+bool
+expr_scan_pred_kid_runs_linked_query (const void *compiled, int kid)
+{
+  const EXPR_PRED *root = (const EXPR_PRED *) compiled;
+  const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
+
+  const EXPR_RUNS_WHAT what = { EXPR_RUNS_LINKED_QUERY, NULL };
+
+  return pred != NULL && expr_scan_pred_node_runs (pred, &what);
+}
+
 /* CBRD-28249: the side of a comparison whose steps are one generic step the row loop computes once per execution
  * (the bound "col LIKE ?" adds -- expr_compile_generic ()), its operands fixed for the execution: that step's index,
  * or -1.  The step is the side cell's producer, and the side's row steps are that step alone. */
@@ -4466,6 +4496,17 @@ expr_scan_pred_node_raw_info (const EXPR_PRED * root, const EXPR_PRED * pred, co
     {
       out->k_value = expr_raw_pos_value (k, vd);
       return out->k_value != NULL;
+    }
+  if (k->type == TYPE_CONSTANT && k->xasl != NULL && k->xasl->precomp_owner_regu != NULL
+      && k->xasl->status == XASL_SUCCESS && k->value.dbvalptr != NULL)
+    {
+      /* CBRD-28429: an uncorrelated scalar subquery, run once before the scan opened
+       * (qexec_execute_mainblock_internal () precomputes the aptr_list subqueries that own precomp_owner_regu): one
+       * value for the scan, which the row path reads as it is (fetch_peek_dbval () does not run the subquery again).
+       * The page reads it through the pointer, as a host variable's.  Checked here as a literal is; a later open's
+       * value (a block run again) is checked when it is loaded (eb_load_leaf_constants ()) */
+      out->k_value = k->value.dbvalptr;
+      return !DB_IS_NULL (out->k_value) && DB_VALUE_DOMAIN_TYPE (out->k_value) == out->fast_type;
     }
   if (k->type == TYPE_CONSTANT && k->xasl == NULL && k->value.dbvalptr != NULL && k->conv == NULL
       && !REGU_VARIABLE_IS_FLAGED (k, REGU_VARIABLE_APPLY_COLLATION) && k->domain != NULL
@@ -5601,6 +5642,8 @@ expr_generic_operand_spec (OPERATOR_TYPE op, const TP_DOMAIN * exec_domain)
     case T_ESTIMATED_AVG_ROW_LENGTH:
     case T_ESTIMATED_DATA_LENGTH:
     case T_ESTIMATED_DATA_FREE:
+    case T_CLASS_LAST_ANALYZED_BY_OID:
+    case T_CLASS_STATS_STRATEGY_BY_OID:
     case T_SENSITIVITY_LABEL_GRADE_LEVEL:
     case T_COLLECTION_TO_STRING:
       return "R";

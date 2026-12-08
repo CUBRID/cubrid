@@ -3082,7 +3082,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move prev orderby_for to orderby_for */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  statement->info.query.orderby_for = parser_append_node (prev_orderby_for, statement->info.query.orderby_for);
 	}
 
@@ -3107,7 +3107,7 @@ mq_update_order_by (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * quer
       /* move orderby_for of subquery to where of mainquery */
       if (query_spec->info.query.orderby_for)
 	{
-	  prev_orderby_for = parser_copy_tree (parser, query_spec->info.query.orderby_for);
+	  prev_orderby_for = parser_copy_tree_list (parser, query_spec->info.query.orderby_for);
 	  prev_orderby_for = pt_lambda_with_arg (parser, prev_orderby_for, ord_num, ins_num, false, 2, false);
 	  statement->info.query.q.select.where =
 	    parser_append_node (prev_orderby_for, statement->info.query.q.select.where);
@@ -4191,6 +4191,7 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 	      else
 		{
 		  had_some_virtual_classes = 1;
+		  parser->flag.expanded_vclass = 1;
 
 		  if (pt_has_error (parser))
 		    {
@@ -6034,7 +6035,8 @@ mq_is_attr_read_by_statement (PARSER_CONTEXT * parser, PT_NODE * mainquery, PT_N
  *       holding one must not be referenced by such an ON clause, whether the view is joined by it directly or
  *       through earlier inner joins. The parser rejects a subquery in a join condition, and the executor relies on
  *       it: the data filter cannot evaluate such a term, so the inner scan of a nested loop outer join would decide
- *       its NULL padding without it (CBRD-27657).
+ *       its NULL padding without it (CBRD-27657). Nor in the ON clause of an anti join: a nested loop anti join does
+ *       not match the inner rows with such a term, it filters the outer rows left without a match by it (CBRD-28327).
  *       The WHERE clause of a view on the null-padded side is moved into the view's ON clause by the merge, so it
  *       must not hold a subquery at all: a correlated one for the reason above, and an IN or EXISTS one because the
  *       outer join optimization rejects it there.
@@ -6126,12 +6128,12 @@ mq_check_outer_join_select_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NOD
       return true;
     }
 
-  /* a correlated subquery of the select list must not move into the ON clause of an outer join */
+  /* a correlated subquery of the select list must not move into the ON clause of an outer join or an anti join */
   for (on_spec = statement_spec; on_spec != NULL; on_spec = on_spec->next)
     {
       if (on_spec->info.spec.on_cond == NULL
 	  || (on_spec->info.spec.join_type != PT_JOIN_LEFT_OUTER && on_spec->info.spec.join_type != PT_JOIN_RIGHT_OUTER
-	      && on_spec->info.spec.join_type != PT_JOIN_FULL_OUTER))
+	      && on_spec->info.spec.join_type != PT_JOIN_FULL_OUTER && on_spec->info.spec.join_type != PT_JOIN_ANTI))
 	{
 	  continue;
 	}
@@ -6989,6 +6991,25 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
       if (is_outer_joined && pt_has_nullable_term (parser, term))
 	{
 	  continue;
+	}
+
+      /* The operator list misses a term TRUE on the NULL-padded row by its structure, as (x.b IS NOT NULL) IS FALSE.
+       * Pushed, it empties the derived table, and the outer join then pads with NULL the rows the term would have
+       * taken out: the term must be proved not TRUE on that row, as qo_rewrite_outerjoin () proves it before it turns
+       * an outer join into an inner one (CBRD-28643) */
+      if (is_outer_joined)
+	{
+	  bool rejects_null;
+
+	  save_next = term->next;
+	  term->next = NULL;
+	  rejects_null = qo_expr_rejects_null (parser, term, spec->info.spec.id, NULL);
+	  term->next = save_next;
+
+	  if (!rejects_null)
+	    {
+	      continue;
+	    }
 	}
 
       /* The term of an outer joined spec is evaluated both in the derived table and in the main query
@@ -9908,6 +9929,10 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	{
 	  return NULL;
 	}
+
+      /* the view's query stays a query as when the view was made: folded into a value here, a set operation over an
+       * empty CTE left the view no query (CBRD-28385) */
+      pt_mark_view_query_stay_queries (parser, query_spec);
 
       /* apply semantic checks */
       query_spec = pt_compile (parser, query_spec);

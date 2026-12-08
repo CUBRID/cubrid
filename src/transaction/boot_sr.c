@@ -117,7 +117,8 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces"
+/* ends in '_' so that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
+#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
@@ -2675,7 +2676,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  error_code = catcls_compile_catalog_classes (thread_p);
 	  if (error_code != NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+	      if (error_code != ER_SYSMETA_UPGRADE_REQUIRED)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+		}
 	      goto error;
 	    }
 	}

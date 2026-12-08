@@ -3715,6 +3715,7 @@ alter_stmt
 			if (node)
 			  {
 			    pt_gather_constraints (this_parser, node);
+			    pt_split_alter_add_index (this_parser, node);
 			  }
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -3745,34 +3746,8 @@ alter_stmt
 			      }
 			    else
 			      {
-				if (node->info.alter.code == PT_ADD_ATTR_MTHD)
-				  {
-				    PT_NODE *p = node->info.alter.create_index;
-				    if (p)
-				      {
-					node->info.alter.code = PT_ADD_INDEX_CLAUSE;
-				      }
-				    /* add the table spec to each ALTER TABLE ADD INDEX
-				     * clause in the ALTER statement */
-				    while (p)
-				      {
-					PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
-
-					if (ocs)
-					  {
-					    ocs->info.spec.entity_name = parser_copy_tree(this_parser, $5);
-					    ocs->info.spec.only_all = PT_ONLY;
-					    ocs->info.spec.meta_class = PT_CLASS;
-
-					    p->info.index.indexed_class = ocs;
-					    p = p->next;
-					  }
-					else
-					  {
-					    break;
-					  }
-				      }
-				  }
+				/* skip the index clause that may be linked after node */
+				node = pt_split_alter_add_index (this_parser, node);
 			      }
 			  }
 			parser_free_tree (this_parser, $5);
@@ -14257,6 +14232,7 @@ param_
 	: ':' identifier
 		{{
 			$2->info.name.meta_class = PT_PARAMETER;
+			this_parser->flag.has_interpreter_parameter = 1;
 			$$ = $2;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
@@ -24789,6 +24765,8 @@ parser_keyword_func (const char *name, PT_NODE * args)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_COLLECTION_TO_STRING:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       {
