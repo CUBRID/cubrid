@@ -277,7 +277,8 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
 	{
 	  error = sm_add_constraint (class_mop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
