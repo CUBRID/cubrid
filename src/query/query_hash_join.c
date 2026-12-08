@@ -1207,8 +1207,9 @@ hjoin_lookup_create (INT64 est_tuples)
 int
 hjoin_lookup_insert (HJOIN_HT * ht, UINT32 hash32, QFILE_TUPLE tpl)
 {
-  return hjoin_ht_insert_tuple_copy (ht, hash32, hjoin_mix64 (hash32), tpl, (UINT32) QFILE_GET_TUPLE_LENGTH (tpl), true,
-				     false);
+  /* no rehash: hjoin_lookup_create () sized the buckets for every tuple of the list */
+  return hjoin_ht_insert_tuple_copy (ht, hash32, hjoin_mix64 (hash32), tpl, (UINT32) QFILE_GET_TUPLE_LENGTH (tpl),
+				     false, false);
 }
 
 /*
