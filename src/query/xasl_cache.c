@@ -2960,7 +2960,7 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
 	  memory_deleted += xcache_entry_get_entrysize (xcache_entry) + xcache_entry_get_clonesize (xcache_entry);
 	  cleanup_count++;
 	}
-      /* init iterator */
+      /* the first loop may stop early with the iterator transaction open */
       iter.restart ();
 
       /* Check if there are enough candidates to cleanup. */
