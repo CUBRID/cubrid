@@ -1747,7 +1747,11 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
       scaled = histogram_upper_scale<std::uint64_t> (reader, &max_pos, &span_per_row);
       break;
     default:
-      /* strings have no scale to count values on */
+      /* strings are left as they are. The scale the histogram interpolates a string on (string_pos (): its first
+       * bytes as a fraction) follows the byte order, while the largest key of the index follows the collation, so
+       * the two can disagree on what lies above the histogram; and stretched above the largest value that scale
+       * jumps where a prefix changes ('2026-12-31' to '2027-01-01', one more digit), which the bucket interpolation
+       * bounds to its bucket and this estimate would not. */
       return false;
     }
   if (!scaled)
