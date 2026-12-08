@@ -2782,6 +2782,11 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
     case PT_WEEKF:
       num = 0;
 
+      /* the parser writes the default_week_format of the session as the mode WEEK (d) leaves out, and a NULL mode
+       * gives NULL, so the value depends on the arguments alone */
+      sig.prop.volatility = PT_VOLATILITY_IMMUTABLE;
+      sig.prop.allow_default = PT_DEFAULT_ALLOWED;
+
       /* two overloads */
 
       /* arg1 */
