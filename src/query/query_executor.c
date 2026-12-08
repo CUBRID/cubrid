@@ -4233,6 +4233,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->vd.lrand = xasl_state_p->vd.lrand;
   new_xasl_state->vd.sys_datetime = xasl_state_p->vd.sys_datetime;
   new_xasl_state->vd.sys_epochtime = xasl_state_p->vd.sys_epochtime;
+  /* a copy runs on its own thread, which reads the class statistics again */
+  new_xasl_state->vd.class_stats_memo = NULL;
   DB_VALUE *values = NULL;
   if (new_xasl_state->vd.dbval_cnt > 0)
     {
@@ -4252,7 +4254,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   return new_xasl_state;
 }
 
-/* Frees a qexec_deep_copy_xasl_state copy: its bind values and the state itself, on the heap that made them. */
+/* Frees a qexec_deep_copy_xasl_state copy: its bind values, the class statistics it read, and the state itself, on the
+ * heap that made them. */
 extern void
 qexec_free_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state)
 {
@@ -4270,6 +4273,7 @@ qexec_free_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state)
     {
       db_private_free (thread_p, values);
     }
+  qdata_free_class_stats_memo (&xasl_state->vd);
   db_private_free (thread_p, xasl_state);
 }
 
@@ -27898,8 +27902,10 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 #endif /* ENABLE_SYSTEMTAP */
 
   heap_classrepr_pin_begin ();
+  xasl_state.vd.class_stats_memo = NULL;
   // *INDENT-OFF*
   scope_exit classrepr_unpin {[] { heap_classrepr_pin_end (); }};
+  scope_exit class_stats_memo_free {[&xasl_state] { qdata_free_class_stats_memo (&xasl_state.vd); }};
   // *INDENT-ON*
 
 #if defined(CUBRID_DEBUG)
@@ -34169,7 +34175,7 @@ query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * x
 	    {
 	      if (att_id == spec->s_id.s.isid.bt_attr_ids[i])
 		{
-		  sort_index_pos = i;
+		  sort_index_pos = btree_key_pos_of_attr (i, spec->s_id.s.isid.indx_info->func_idx_col_id);
 		  break;
 		}
 	    }
