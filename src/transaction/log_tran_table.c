@@ -80,6 +80,7 @@
 #include "xasl_cache.h"
 #include "session.h"
 #include "pl_session.hpp"
+#include "heap_file.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -574,6 +575,8 @@ logtb_initialize_system_tdes (THREAD_ENTRY * thread_p)
   tdes->last_query_deadline = 0;
   tdes->tran_abort_reason = TRAN_NORMAL;
   tdes->block_global_oldest_active_until_commit = false;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   return NO_ERROR;
 }
@@ -1585,6 +1588,8 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   /* the execution token is not cleared: the request that ends the transaction still runs it */
   tdes->isloose_end = false;
   tdes->state = TRAN_ACTIVE;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
   LSA_SET_NULL (&tdes->head_lsa);
   LSA_SET_NULL (&tdes->tail_lsa);
   LSA_SET_NULL (&tdes->undo_nxlsa);
@@ -1605,6 +1610,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       log_2pc_free_coord_info (tdes);
     }
   tdes->m_multiupd_stats.clear ();
+  heap_file_order_cache_free (&tdes->file_order_cache);
   if (tdes->interrupt == (int) true)
     {
       tdes->interrupt = false;
@@ -1712,6 +1718,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->trid = NULL_TRANID;
   tdes->isloose_end = false;
   tdes->coord = NULL;
+  tdes->file_order_cache = NULL;
   tdes->client_id = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
   tdes->gtrinfo.info_length = 0;
@@ -1791,6 +1798,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
 
   tdes->block_global_oldest_active_until_commit = false;
   tdes->is_user_active = false;
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tdes->has_supplemental_log = false;
 
@@ -4479,9 +4488,9 @@ logtb_invalidate_snapshot_data (THREAD_ENTRY * thread_p)
       return NO_ERROR;
     }
 
-  if (tdes->mvccinfo.snapshot.valid)
+  if (tdes->mvccinfo.snapshot.valid && !tdes->mvccinfo.snapshot.pinned)
     {
-      /* Invalidate snapshot */
+      /* Invalidate snapshot, unless it is shared with other transactions (see xlogtb_export_mvcc_snapshot ()) */
       tdes->mvccinfo.snapshot.valid = false;
       logtb_tran_reset_count_optim_state (thread_p);
     }
@@ -4507,6 +4516,121 @@ xlogtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p)
       ASSERT_ERROR_AND_SET (error_code);
     }
   return error_code;
+}
+
+/*
+ * xlogtb_export_mvcc_snapshot () - hand the snapshot of the transaction to the other connections of its client
+ *
+ * return	    : error code
+ * thread_p (in)    : thread entry
+ * tran_index (out) : the transaction, for xlogtb_import_mvcc_snapshot ()
+ * trid (out)	    : its id, so that a later transaction on the same index is not taken for it
+ *
+ * Note: the snapshot is built if it has not been, and pinned: it is kept until the transaction ends, so that all the
+ *	 connections read one point in time (unloaddb --fetcher-count). The transaction holds vacuum back meanwhile.
+ */
+int
+xlogtb_export_mvcc_snapshot (THREAD_ENTRY * thread_p, int *tran_index, int *trid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  MVCC_SNAPSHOT *snapshot = logtb_get_mvcc_snapshot (thread_p);
+  int error_code = NO_ERROR;
+
+  if (snapshot == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  snapshot->pinned = true;
+  *tran_index = tdes->tran_index;
+  *trid = tdes->trid;
+
+  return NO_ERROR;
+}
+
+/*
+ * logtb_is_snapshot_exporter () - is src the transaction which exported the snapshot tdes may take over?
+ *
+ * return : true if src is active with the snapshot pinned, has the given id, and belongs to the client process of tdes
+ */
+static bool
+logtb_is_snapshot_exporter (const LOG_TDES * tdes, const LOG_TDES * src, int src_trid)
+{
+  return (src != NULL
+	  && src != tdes
+	  && src->trid == src_trid
+	  && LOG_ISTRAN_ACTIVE (src)
+	  && src->mvccinfo.snapshot.valid
+	  && src->mvccinfo.snapshot.pinned
+	  && src->client.process_id == tdes->client.process_id
+	  && src->client.host_name == tdes->client.host_name && src->client.db_user == tdes->client.db_user);
+}
+
+/*
+ * xlogtb_import_mvcc_snapshot () - take over the snapshot another transaction of the client exported
+ *
+ * return	      : error code
+ * thread_p (in)      : thread entry
+ * src_tran_index (in): the transaction, from xlogtb_export_mvcc_snapshot ()
+ * src_trid (in)      : its id
+ *
+ * Note: only a transaction of the same client process and user takes the snapshot over, while the exporting one is
+ *	 active. The snapshot is pinned here too, and this transaction holds vacuum back as far as the exporting one
+ *	 does, so the versions the snapshot sees stay even if the exporting one ends first. The exporting one does not
+ *	 end in the middle (logtb_complete_mvcc ()), nor does vacuum compute its threshold (share_lowest_visible ()).
+ */
+int
+xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int src_trid)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  LOG_TDES *src;
+  MVCC_SNAPSHOT *snapshot;
+  unsigned int build_serial;
+  bool done = false;
+
+  if (tdes == NULL || !tdes->is_active_worker_transaction () || src_tran_index <= LOG_SYSTEM_TRAN_INDEX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MVCC_CANT_GET_SNAPSHOT, 0);
+      return ER_MVCC_CANT_GET_SNAPSHOT;
+    }
+
+  snapshot = &tdes->mvccinfo.snapshot;
+
+  /* the table lock keeps src from being freed; the share lock keeps it from ending (logtb_complete_mvcc () unpins the
+   * snapshot under it before it resets anything) and vacuum from computing its threshold meanwhile */
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+  log_Gl.mvcc_table.lock_snapshot_share ();
+  src = LOG_FIND_TDES (src_tran_index);
+  if (logtb_is_snapshot_exporter (tdes, src, src_trid))
+    {
+      build_serial = snapshot->build_serial;
+      src->mvccinfo.snapshot.copy_to (*snapshot);
+      /* a new build for what this transaction has read under its own snapshot, see heap_file_order_cache_get () */
+      snapshot->build_serial = build_serial + 1;
+      snapshot->pinned = true;
+      tdes->mvccinfo.recent_snapshot_lowest_active_mvccid = snapshot->lowest_active_mvccid;
+
+      done = log_Gl.mvcc_table.share_lowest_visible (tdes->tran_index, src_tran_index);
+      if (done)
+	{
+	  /* one job with src from now on, for the locks too (lock_holder_is_snapshot_exporter ()) */
+	  tdes->snapshot_exporter_tran_index = src_tran_index;
+	  tdes->snapshot_exporter_trid = src_trid;
+	}
+    }
+  log_Gl.mvcc_table.unlock_snapshot_share ();
+  TR_TABLE_CS_EXIT (thread_p);
+
+  if (!done)
+    {
+      snapshot->valid = false;
+      snapshot->pinned = false;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_MVCC_CANT_GET_SNAPSHOT, 0);
+      return ER_MVCC_CANT_GET_SNAPSHOT;
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -4960,6 +5084,19 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   curr_mvcc_info = &tdes->mvccinfo;
   mvccid = curr_mvcc_info->id;
+
+  if (curr_mvcc_info->snapshot.pinned)
+    {
+      /* no other transaction takes the snapshot over from now on, and none is in the middle of it. The transaction
+       * looks active until the caller changes its state, so unpinning the snapshot, before the transaction holds
+       * vacuum back no more and resets the snapshot, is what tells xlogtb_import_mvcc_snapshot () that it ends. */
+      mvcc_table->lock_snapshot_share ();
+      curr_mvcc_info->snapshot.pinned = false;
+      mvcc_table->unlock_snapshot_share ();
+    }
+  /* the locks of the transaction go with it; its next transaction does not share the exporter's */
+  tdes->snapshot_exporter_tran_index = NULL_TRAN_INDEX;
+  tdes->snapshot_exporter_trid = NULL_TRANID;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
 
@@ -7241,6 +7378,8 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, log_upd_stats);
   REPLACE_COPY_2_DEST (dest, has_deadlock_priority);
   REPLACE_COPY_2_DEST (dest, block_global_oldest_active_until_commit);
+  REPLACE_COPY_2_DEST (dest, snapshot_exporter_tran_index);
+  REPLACE_COPY_2_DEST (dest, snapshot_exporter_trid);
   REPLACE_COPY_2_DEST (dest, is_user_active);
   REPLACE_COPY_2_DEST (dest, rcv);
 
