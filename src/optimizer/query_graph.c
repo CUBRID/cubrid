@@ -255,6 +255,8 @@ static int qo_collect_implied_join_pairs (QO_ENV * env, int *root_arr, int *segs
 static void qo_discover_edges (QO_ENV *);
 static void qo_add_null_supplier_dep_set (QO_ENV *);
 static void qo_get_on_cond_null_suppliers (QO_ENV * env, QO_NODE * node, BITSET * suppliers);
+static bool qo_refs_path_node (QO_ENV * env, BITSET * refs);
+static void qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes);
 static void qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BITSET * suppliers);
 static void qo_classify_outerjoin_terms (QO_ENV *);
 static void qo_classify_antijoin_terms (QO_ENV *);
@@ -274,6 +276,17 @@ static QO_CLASS_INFO *qo_get_class_info (QO_ENV * env, QO_NODE * node);
 static QO_SEGMENT *qo_eqclass_wrt (QO_EQCLASS *, BITSET *);
 static void qo_env_dump (QO_ENV *, FILE *);
 static int qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static bool qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static PT_NODE *qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+
+/* CBRD-28564: the node a loose index scan reads for a single tuple query, and whether every aggregate seen so far
+ * reads a plain column of it (qo_ils_agg_arg_pre ()) */
+typedef struct qo_ils_agg_check QO_ILS_AGG_CHECK;
+struct qo_ils_agg_check
+{
+  UINTPTR spec_id;
+  bool plain;
+};
 static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
@@ -4318,6 +4331,8 @@ get_opcode_rank (PT_OP_TYPE opcode)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
     case PT_TO_BASE64:
     case PT_FROM_BASE64:
@@ -4511,6 +4526,8 @@ qo_expr_op_may_wait (PT_OP_TYPE op)
     case PT_ESTIMATED_TABLE_ROWS:
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_ESTIMATED_DATA_FREE:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return true;
@@ -6341,6 +6358,12 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   cum_statsp->pkeys = NULL;
   attr_infop->ndv = 0;
 
+  /* unknown until a class's statistics record the column: a class without attribute statistics, or without this
+   * attribute in them, leaves the loop below before its own reset, and the zero that parser_init_node () leaves would
+   * read as "no NULL" (CBRD-28310) */
+  QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+  QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
+
   /* set the statistics from the class information(QO_CLASS_INFO_ENTRY) */
   for (i = 0; i < n; class_info_entryp++, i++)
     {
@@ -6393,7 +6416,10 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
        * NOT the attr_stats order searched above (attr_stats loses id order on schema updates such
        * as column drops), so match the slot by attribute id instead of reusing that index. */
       QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
-      QO_SEG_PT_NODE (seg)->info.name.null_frequency = 0.0;
+      /* -1 until the column's slot is found: unknown, so the planner falls back to its default selectivity. 0 would
+       * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
+       * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
+      QO_SEG_PT_NODE (seg)->info.name.null_frequency = -1.0;
       if (hist_stats != NULL && hist_stats->attr_ids != NULL)
 	{
 	  int h;
@@ -7422,6 +7448,7 @@ qo_discover_edges (QO_ENV * env)
  * qo_get_null_suppliers_of_nodes () - Collect every preceding outer join on_node that
  *   can null-pad a node in REFS: a LEFT OUTER on_node that is itself in REFS,
  *   or a RIGHT/FULL OUTER on_node whose own outer_dep_set holds a node in REFS.
+ *   The RIGHT/FULL OUTER check also reads a path node in REFS as the head node of its path.
  *   env(in):
  *   node(in): on_node whose ON clause reads REFS; NULL for a WHERE term (no location bound)
  *   refs(in): nodes read by NODE's ON clause or by one of its terms
@@ -7439,6 +7466,16 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
   int k;
   QO_NODE *k_node;
   bool null_supplies;
+  BITSET path_refs;
+  BITSET *right_refs = refs;
+
+  bitset_init (&path_refs, env);
+  if (qo_refs_path_node (env, refs))
+    {
+      bitset_assign (&path_refs, refs);
+      qo_add_path_head_nodes (env, &path_refs);
+      right_refs = &path_refs;
+    }
 
   for (k = 1; k < env->nnodes; k++)
     {
@@ -7456,7 +7493,7 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
       else if (QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_RIGHT_OUTER
 	       || QO_NODE_PT_JOIN_TYPE (k_node) == PT_JOIN_FULL_OUTER)
 	{
-	  null_supplies = bitset_intersects (refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
+	  null_supplies = bitset_intersects (right_refs, &(QO_NODE_OUTER_DEP_SET (k_node)));
 	}
 
       if (null_supplies)
@@ -7464,6 +7501,67 @@ qo_get_null_suppliers_of_nodes (QO_ENV * env, QO_NODE * node, BITSET * refs, BIT
 	  bitset_add (suppliers, k);
 	}
     }
+
+  bitset_delset (&path_refs);
+}
+
+/*
+ * qo_refs_path_node () - Check whether REFS holds a path node.
+ *   return: true if a node in REFS is a path entity
+ *   env(in):
+ *   refs(in):
+ */
+static bool
+qo_refs_path_node (QO_ENV * env, BITSET * refs)
+{
+  BITSET_ITERATOR iter;
+  int n;
+
+  for (n = bitset_iterate (refs, &iter); n != -1; n = bitset_next_member (&iter))
+    {
+      if (QO_NODE_LOCATION (QO_ENV_NODE (env, n)) < 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_add_path_head_nodes () - Add to NODES the head node of every path term whose tail is in NODES,
+ *   repeated until nested paths reach their first head.
+ *   return: void
+ *   env(in):
+ *   nodes(in/out):
+ */
+static void
+qo_add_path_head_nodes (QO_ENV * env, BITSET * nodes)
+{
+  QO_TERM *term;
+  int i, head_idx;
+  bool changed;
+
+  do
+    {
+      changed = false;
+      for (i = 0; i < env->nterms; i++)
+	{
+	  term = QO_ENV_TERM (env, i);
+	  if (QO_TERM_CLASS (term) != QO_TC_PATH || !BITSET_MEMBER (*nodes, QO_NODE_IDX (QO_TERM_TAIL (term))))
+	    {
+	      continue;
+	    }
+
+	  head_idx = QO_NODE_IDX (QO_TERM_HEAD (term));
+	  if (!BITSET_MEMBER (*nodes, head_idx))
+	    {
+	      bitset_add (nodes, head_idx);
+	      changed = true;
+	    }
+	}
+    }
+  while (changed);
 }
 
 /*
@@ -7672,6 +7770,16 @@ qo_classify_outerjoin_terms (QO_ENV * env)
 		  || QO_NODE_PT_JOIN_TYPE (node) == PT_JOIN_FULL_OUTER)
 		{
 		  QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		}
+	      else if (qo_refs_path_node (env, &(QO_TERM_NODES (term))))
+		{
+		  /* nothing depends on a path node, so the dependency closure below cannot see its null-padded head */
+		  BITSET_CLEAR (suppliers);
+		  qo_get_null_suppliers_of_nodes (env, NULL, &(QO_TERM_NODES (term)), &suppliers);
+		  if (!bitset_is_empty (&suppliers))
+		    {
+		      QO_TERM_CLASS (term) = QO_TC_AFTER_JOIN;
+		    }
 		}
 	    }
 	}
@@ -8907,12 +9015,16 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
 {
   PT_NODE *tree;
   int prefix_len = 0, i;
+  bool single_tuple;
+  QO_ILS_AGG_CHECK agg_check;
 
   /* check for nulls */
   if (env == NULL || nodep == NULL || index_entry == NULL)
     {
       return 0;
     }
+
+  agg_check.plain = true;
 
   /* loose scan has no point on single column index */
   if (!QO_ENTRY_MULTI_COL (index_entry))
@@ -8973,20 +9085,170 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;
     }
 
-  if (!pt_is_single_tuple (env->parser, env->pt_tree))
+  single_tuple = pt_is_single_tuple (env->parser, env->pt_tree);
+  if (single_tuple)
+    {
+      /* an aggregate skips the NULL a plain column of the node is in a row whose key is all NULL, so a single tuple
+       * query of such aggregates loses nothing with that row; NVL (c, 'z') or another node's column reads a value
+       * from it (CBRD-28564) */
+      agg_check.spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
+      (void) parser_walk_tree (env->parser, tree->info.query.q.select.list, qo_ils_agg_arg_pre, &agg_check, NULL, NULL);
+      if (agg_check.plain)
+	{
+	  (void) parser_walk_tree (env->parser, tree->info.query.q.select.having, qo_ils_agg_arg_pre, &agg_check,
+				   NULL, NULL);
+	}
+    }
+
+  if (!single_tuple || !agg_check.plain)
     {
       /* if not a single tuple query, then we either have a GROUP BY clause or we don't have any kind of aggregation;
-       * in these cases, pure NULL keys qualify iff no terms are used
+       * a row whose key is all NULL is not in the index, so the loose scan would lose its group, its DISTINCT row or
+       * the value an aggregate reads from it.  Such a row qualifies when no term is used, and CBRD-28564: also when
+       * the terms used do not reject it, as a NOT EXISTS whose subquery reads the key or an IS NULL does not; the ON
+       * condition of a join is not counted
        */
-      if (bitset_cardinality (&index_entry->terms) <= 0)
+      if (bitset_cardinality (&index_entry->terms) <= 0 || !qo_all_null_key_rejected (env, nodep, index_entry))
 	{
-	  /* no terms specified, so NULL keys can't be skipped; disable ILS */
+	  /* NULL keys can't be skipped; disable ILS */
 	  return 0;
 	}
     }
 
   /* all done */
   return prefix_len;
+}
+
+/*
+ * qo_all_null_key_rejected () - CBRD-28564: can no row whose key is all NULL satisfy the terms of the query? The
+ *   index holds no such key, so a scan of the index alone (a loose index scan) would leave that row out.
+ *   returns: true if such a row cannot qualify
+ *   env(in): environment
+ *   nodep(in): graph node
+ *   index_entry(in): index structure that covers every column of the node the query reads
+ */
+static bool
+qo_all_null_key_rejected (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
+{
+  BITSET_ITERATOR iter;
+  QO_TERM *termp;
+  QO_SEGMENT *segp;
+  PT_NODE *expr, *name;
+  UINTPTR spec_id;
+  bool func_index;
+  int t, i;
+
+  /* a key column NOT NULL by schema, or a term that rejects a NULL of a key column, as the sort skip asks */
+  if (qo_index_holds_all_rows (env, index_entry))
+    {
+      return true;
+    }
+
+  spec_id = QO_NODE_ENTITY_SPEC (nodep)->info.spec.id;
+  func_index = (index_entry->constraints->func_index_info != NULL);
+
+  for (t = bitset_iterate (&index_entry->terms, &iter); t != -1; t = bitset_next_member (&iter))
+    {
+      termp = QO_ENV_TERM (env, t);
+      expr = QO_TERM_PT_EXPR (termp);
+      if (expr == NULL || QO_IS_PATH_TERM (termp) || QO_IS_FAKE_TERM (termp))
+	{
+	  continue;
+	}
+      if (QO_ON_COND_TERM (termp))
+	{
+	  QO_NODE *join_nodep = QO_ENV_NODE (env, QO_TERM_LOCATION (termp));
+
+	  /* the ON condition of a join counts only where the join drops the rows it does not match: an inner join's,
+	   * a semi join's (an IN subquery), and a LEFT OUTER JOIN's on the side it pads with NULL, the node the term is
+	   * located at, whose rows show only where the condition holds. An outer join's does not filter its preserved
+	   * rows and an anti join's keeps the rows it does not match, as qo_classify_antijoin_terms () reads the join
+	   * of a term */
+	  if (QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_INNER && QO_NODE_PT_JOIN_TYPE (join_nodep) != PT_JOIN_SEMI
+	      && !(QO_NODE_PT_JOIN_TYPE (join_nodep) == PT_JOIN_LEFT_OUTER && join_nodep == nodep))
+	    {
+	      continue;
+	    }
+	}
+
+      if (!func_index)
+	{
+	  /* the index covers the columns of the node the term reads, so taking all of them as NULL takes the key as
+	   * all NULL: also an OR over two key columns rejects the row, which the check by column above gives up on */
+	  if (qo_expr_rejects_null (env->parser, expr, spec_id, NULL))
+	    {
+	      return true;
+	    }
+	  continue;
+	}
+
+      /* an indexed expression can be NULL while its argument is not: take only a key column as NULL */
+      for (i = 0; i < index_entry->nsegs; i++)
+	{
+	  if (index_entry->seg_idxs[i] == -1)
+	    {
+	      continue;
+	    }
+	  segp = QO_ENV_SEG (env, index_entry->seg_idxs[i]);
+	  if (QO_SEG_FUNC_INDEX (segp))
+	    {
+	      /* a key range or key filter term on the indexed expression (=, <, BETWEEN, IN, RANGE) is not TRUE on a
+	       * NULL key value */
+	      if ((BITSET_MEMBER (index_entry->seg_equal_terms[i], t)
+		   || BITSET_MEMBER (index_entry->seg_other_terms[i], t)) && !qo_check_nullable_op (expr))
+		{
+		  return true;
+		}
+	      continue;
+	    }
+	  name = QO_SEG_PT_NODE (segp);
+	  if (name != NULL && name->node_type == PT_NAME && qo_expr_rejects_null (env->parser, expr, spec_id, name))
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_ils_agg_arg_pre () - CBRD-28564: is the argument of every aggregate a plain column of the node a loose index
+ *   scan reads? Such a column is NULL in a row whose key is all NULL, which the aggregate skips; NVL (c, 'z'), an
+ *   expression or another node's column is not. A subquery is not entered
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): QO_ILS_AGG_CHECK
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_ils_agg_arg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_ILS_AGG_CHECK *check = (QO_ILS_AGG_CHECK *) arg;
+  PT_NODE *agg_arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      /* an aggregate in a subquery is the subquery's, evaluated over its own rows: a query with no GROUP BY does not
+       * own one even when it reads only the columns of this query (pt_find_aggregate_names ()) */
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_FUNCTION && pt_is_aggregate_function (parser, node))
+    {
+      agg_arg = node->info.function.arg_list;
+      if (agg_arg != NULL
+	  && (agg_arg->node_type != PT_NAME || agg_arg->next != NULL || agg_arg->info.name.spec_id != check->spec_id))
+	{
+	  check->plain = false;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+      *continue_walk = PT_LIST_WALK;
+    }
+  return node;
 }
 
 /*
