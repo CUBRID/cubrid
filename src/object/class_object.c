@@ -3548,6 +3548,7 @@ classobj_make_class_constraints (DB_SET * class_props, SM_ATTRIBUTE * attributes
 		{
 		  /* take "cvalue == null" case into account */
 		  new_->comment = db_get_string (&cvalue);
+		  pr_clear_compressed_string (&cvalue);
 		}
 	      else
 		{
@@ -6463,7 +6464,17 @@ classobj_copy_attribute_like (DB_CTMPL * ctemplate, SM_ATTRIBUTE * attribute, co
 	}
     }
 
-  if (attribute->flags & SM_ATTFLAG_INVISIBLE_COLUMN)
+#if !defined (NDEBUG)
+  if (attribute->flags & SM_ATTFLAG_OOS_STORAGE_MASK)
+    {
+      assert (attribute->header.name_space != ID_CLASS_ATTRIBUTE);
+      assert (attribute->header.name_space != ID_SHARED_ATTRIBUTE);
+      assert ((attribute->flags & SM_ATTFLAG_OOS_STORAGE_MASK
+	       & ((attribute->flags & SM_ATTFLAG_OOS_STORAGE_MASK) - 1)) == 0);
+    }
+#endif
+
+  if (attribute->flags & (SM_ATTFLAG_INVISIBLE_COLUMN | SM_ATTFLAG_OOS_STORAGE_MASK))
     {
       SM_ATTRIBUTE *att;
       error =
@@ -6471,7 +6482,7 @@ classobj_copy_attribute_like (DB_CTMPL * ctemplate, SM_ATTRIBUTE * attribute, co
 			    attribute->header.name_space == ID_CLASS_ATTRIBUTE ? 1 : 0, &att);
       if (error == NO_ERROR)
 	{
-	  att->flags |= SM_ATTFLAG_INVISIBLE_COLUMN;
+	  att->flags |= (attribute->flags & (SM_ATTFLAG_INVISIBLE_COLUMN | SM_ATTFLAG_OOS_STORAGE_MASK));
 	}
     }
 

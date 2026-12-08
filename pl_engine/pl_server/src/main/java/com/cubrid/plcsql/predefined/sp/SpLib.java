@@ -36,6 +36,7 @@ import com.cubrid.jsp.classloader.CatalogClassLoaderRelay;
 import com.cubrid.jsp.code.ClassAccess;
 import com.cubrid.jsp.context.Context;
 import com.cubrid.jsp.context.ContextManager;
+import com.cubrid.jsp.jdbc.CUBRIDServerSideConnection;
 import com.cubrid.jsp.jdbc.CUBRIDServerSideStatement;
 import com.cubrid.jsp.value.DateTimeParser;
 import com.cubrid.jsp.value.NumericValue;
@@ -686,6 +687,14 @@ public class SpLib {
 
     public static Object throwInvalidCursor(String msg) {
         throw new INVALID_CURSOR(msg);
+    }
+
+    // EXECUTE IMMEDIATE binds the USING values as IN only.
+    // conn is always the server-side default connection of the generated code.
+    // Stored procedures call this method by name, so keep its signature.
+    public static PreparedStatement prepareDynamicSql(Connection conn, String sql)
+            throws SQLException {
+        return ((CUBRIDServerSideConnection) conn).prepareStatementInOnlyBind(sql);
     }
 
     // ---------------------------------------------------------------------------------------

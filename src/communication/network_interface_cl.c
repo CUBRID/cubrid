@@ -81,9 +81,13 @@
 #include "thread_manager.hpp"
 #include "pl_compile_handler.hpp"
 #include "pl_executor.hpp"
+#include "session.h"
+#include "stream_handle.hpp"
+#include "sp_context_rules.hpp"
 #endif // SA_MODE
 
 #include "xasl.h"
+#include "xasl_stream.hpp"
 #include "lob_locator.hpp"
 #include "crypt_opfunc.h"
 #include "method_error.hpp"
@@ -4627,6 +4631,11 @@ csession_find_or_create_session (SESSION_ID * session_id, int *row_count, char *
       if (error != NO_ERROR)
 	{
 	  free_and_init (request);
+	  if (area != NULL)
+	    {
+	      /* the reply may still carry data; it is not read on an error */
+	      free_and_init (area);
+	    }
 	  return error;
 	}
 
@@ -5580,6 +5589,12 @@ cleanup:
   if (data_request != NULL)
     {
       free_and_init (data_request);
+    }
+
+  /* measuring the size above attached a compressed buffer to each long string */
+  for (i = 0; i < count; i++)
+    {
+      pr_clear_compressed_string (&variables[i]);
     }
 
   return err;
@@ -6545,6 +6560,20 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
 	  error = er_errid ();
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
 				     lmops->num, class_start_msec, run_start_msec, error);
+	  if (WS_IS_DELETED (class_mop))
+	    {
+	      /* another transaction dropped the class after the list was taken and before its turn: it has no
+	       * statistics left to update, so it is skipped as a NO HISTOGRAM class is, instead of failing the run
+	       * with the error of the lookup of its name (CBRD-28234). Any other failure stops the run as before. A
+	       * class of the skip list counts as excluded, or the warning below would call it not a top-level class. */
+	      er_clear ();
+	      error = NO_ERROR;
+	      if (excluded)
+		{
+		  n_excluded++;
+		}
+	      continue;
+	    }
 	  AU_RESTORE (save);
 	  locator_free_list_mops (lmops);
 	  return error;
@@ -7542,6 +7571,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
   char *request = NULL, *reply = NULL, *ptr = NULL, *reply_buffer = NULL;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_XASL_ID_SIZE) a_reply;
   int get_xasl_header = stream->xasl_header != NULL;
+  int get_stmt_info = stream->stmt_info != NULL;
 
   INIT_XASL_NODE_HEADER (stream->xasl_header);
 
@@ -7558,6 +7588,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
 
   request_size += OR_INT_SIZE;	/* size */
   request_size += OR_INT_SIZE;	/* get_xasl_header */
+  request_size += OR_INT_SIZE;	/* get_stmt_info */
   request_size += OR_INT_SIZE;	/* whether to pin xasl cache entry */
   request_size += OR_INT_SIZE;	/* whether to recompile the pinned xasl cache entry */
   request_size += OR_INT_SIZE;	/* context->recompile_xasl */
@@ -7581,6 +7612,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
   ptr = or_pack_int (ptr, stream->buffer_size);
   /* Pack get_xasl_header. */
   ptr = or_pack_int (ptr, get_xasl_header);
+  ptr = or_pack_int (ptr, get_stmt_info);
   /* Pack context. */
   ptr = or_pack_int (ptr, (int) context->is_xasl_pinned_reference);
   ptr = or_pack_int (ptr, (int) context->recompile_xasl_pinned);
@@ -7608,6 +7640,10 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
 	      if (get_xasl_header)
 		{
 		  OR_UNPACK_XASL_NODE_HEADER (ptr, stream->xasl_header);
+		}
+	      if (get_stmt_info)
+		{
+		  ptr = xasl_stmt_info_unpack (ptr, *stream->stmt_info);
 		}
 	      if (ptr < reply_buffer + reply_buffer_size)
 		{
@@ -7651,6 +7687,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
    */
   server_stream.xasl_id = stream->xasl_id;
   server_stream.xasl_header = stream->xasl_header;
+  server_stream.stmt_info = stream->stmt_info;
   server_stream.buffer_size = stream->buffer_size;
   if (stream->buffer_size > 0)
     {
@@ -7977,6 +8014,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 #else /* CS_MODE */
   QFILE_LIST_ID *list_id = NULL;
   bool error;
+  bool save_query_request;
 
   THREAD_ENTRY *thread_p = enter_server ();
 
@@ -7985,9 +8023,12 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   if (!error)
     {
       /* call the server routine of query execute */
+      save_query_request = sp_Sa_query_request;
+      sp_Sa_query_request = true;
       list_id =
 	xqmgr_execute_query (thread_p, xasl_id, query_idp, dbval_cnt, server_db_values, &flag, clt_cache_time,
 			     srv_cache_time, query_timeout, NULL);
+      sp_Sa_query_request = save_query_request;
     }
   qmgr_free_server_db_values (thread_p, dbval_cnt, server_db_values);
 
@@ -8101,14 +8142,17 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
   bool error;
 
   THREAD_ENTRY *thread_p = enter_server ();
+  bool save_query_request = sp_Sa_query_request;
 
   /* CBRD-27583: an object as its OID, as qmgr_execute_query sends it */
   DB_VALUE *server_db_values = qmgr_server_db_values (thread_p, dbval_cnt, dbval_ptr, &error);
   if (!error)
     {
+      sp_Sa_query_request = true;
       regu_result =
 	xqmgr_prepare_and_execute_query (thread_p, xasl_stream, xasl_stream_size, query_idp, dbval_cnt,
 					 server_db_values, &flag, query_timeout);
+      sp_Sa_query_request = save_query_request;
     }
   qmgr_free_server_db_values (thread_p, dbval_cnt, server_db_values);
 
@@ -8388,6 +8432,69 @@ qmgr_drop_query_plans_by_sha1 (const char *sha1)
   exit_server (*thread_p);
 
   return status;
+#endif /* !CS_MODE */
+}
+
+/*
+ * qmgr_get_xasl_stmt_info - Send a NET_SERVER_QM_QUERY_GET_STMT_INFO request to the server
+ *
+ * return: NO_ERROR or error code
+ *
+ *   xasl_id(in): the XASL
+ *   stmt_info(out): its stmt_flags and the classes it writes
+ *   found(out): whether the XASL cache still has the XASL
+ *
+ * NOTE: This function is a counter part to sqmgr_get_xasl_stmt_info().
+ */
+int
+qmgr_get_xasl_stmt_info (const XASL_ID * xasl_id, XASL_STMT_INFO * stmt_info, bool * found)
+{
+#if defined(CS_MODE)
+  int error = NO_ERROR, req_error, reply_buffer_size = 0, found_int = 0;
+  OR_ALIGNED_BUF (OR_XASL_ID_SIZE) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *request, *reply, *ptr, *reply_buffer = NULL;
+
+  *found = false;
+  request = OR_ALIGNED_BUF_START (a_request);
+  reply = OR_ALIGNED_BUF_START (a_reply);
+
+  ptr = request;
+  OR_PACK_XASL_ID (ptr, xasl_id);
+
+  req_error =
+    net_client_request2 (NET_SERVER_QM_QUERY_GET_STMT_INFO, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &reply_buffer, &reply_buffer_size);
+  if (req_error)
+    {
+      return req_error;
+    }
+
+  ptr = or_unpack_int (reply, &reply_buffer_size);
+  ptr = or_unpack_int (ptr, &error);
+  ptr = or_unpack_int (ptr, &found_int);
+  if (error == NO_ERROR && found_int && reply_buffer != NULL)
+    {
+      (void) xasl_stmt_info_unpack (reply_buffer, *stmt_info);
+      *found = true;
+    }
+
+  if (reply_buffer != NULL)
+    {
+      free_and_init (reply_buffer);
+    }
+
+  return error;
+#else /* CS_MODE */
+  int error;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xqmgr_get_xasl_stmt_info (thread_p, xasl_id, stmt_info, found);
+
+  exit_server (*thread_p);
+
+  return error;
 #endif /* !CS_MODE */
 }
 
@@ -10913,15 +11020,16 @@ log_get_mvcc_snapshot (void)
  * return : NO_ERROR if all OK, error status otherwise
  * class_oid(in) : class whose instances must be upgraded
  * attribute_id(in) : id attribute which must be upgraded
+ * check_only(in) : only check that every instance fits the latest representation
  *
  * Note: Used on ALTER CHANGE (with type change syntax) context
  */
 int
-locator_upgrade_instances_domain (OID * class_oid, int attribute_id)
+locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_only)
 {
 #if defined(CS_MODE)
   int success = ER_FAILED, req_error;
-  OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE) a_request;
+  OR_ALIGNED_BUF (OR_OID_SIZE + OR_INT_SIZE * 2) a_request;
   char *request, *reply, *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
 
@@ -10936,6 +11044,7 @@ locator_upgrade_instances_domain (OID * class_oid, int attribute_id)
   ptr = request;
   ptr = or_pack_oid (ptr, class_oid);
   ptr = or_pack_int (ptr, attribute_id);
+  ptr = or_pack_int (ptr, check_only ? 1 : 0);
 
   req_error =
     net_client_request (NET_SERVER_LC_UPGRADE_INSTANCES_DOMAIN, request,
@@ -10951,7 +11060,7 @@ locator_upgrade_instances_domain (OID * class_oid, int attribute_id)
 
   THREAD_ENTRY *thread_p = enter_server ();
 
-  error = xlocator_upgrade_instances_domain (thread_p, class_oid, attribute_id);
+  error = xlocator_upgrade_instances_domain (thread_p, class_oid, attribute_id, check_only);
 
   exit_server (*thread_p);
   return error;
@@ -11825,9 +11934,12 @@ error:
   packing_packer packer;
   cubmem::extensible_block eb;
   THREAD_ENTRY *thread_p = enter_server ();
+  bool save_query_request = sp_Sa_query_request;
 
+  sp_Sa_query_request = false;
   {
     DB_VALUE ret_value;
+    db_make_null (&ret_value);
     cubpl::executor executor ((cubpl::pl_signature &) sig);
     req_error = executor.fetch_args_peek (args);
     if (req_error == NO_ERROR)
@@ -11864,6 +11976,7 @@ error:
 
     db_value_clear (&ret_value);
   }
+  sp_Sa_query_request = save_query_request;
 
   exit_server (*thread_p);
 
@@ -13154,8 +13267,33 @@ stream_from_read_open (int stream_kind, const char *config, int config_len, int 
 
   return rc;
 #else /* CS_MODE */
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "stream session");
-  return ER_NOT_IN_STANDALONE;
+  THREAD_ENTRY *thread_p;
+  int rc;
+
+  *handle = 0;
+  *nread = 0;
+  *reply_flags = 0;
+
+  rc = stream_kind_client_authorize (stream_kind, config, config_len);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  if ((flags & ~STREAM_FLAG_RELEASE_AT_EOF) != 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1, "unknown stream request flags");
+      return ER_STREAM_INVALID_USE;
+    }
+
+  /* SA runs the core here, as sstream_read_open () does, on the table session_end_tran_streams () purges */
+  thread_p = enter_server ();
+  (void) xlogtb_get_mvcc_snapshot (thread_p);
+  rc = stream_download_open (thread_p, *session_sa_stream_handles (), stream_kind, config, config_len,
+			     LOG_FIND_THREAD_TRAN_INDEX (thread_p), logtb_find_current_tranid (thread_p),
+			     session_stream_client_id (thread_p), first_max, flags, buf, nread, reply_flags, handle);
+  exit_server (*thread_p);
+
+  return rc;
 #endif /* !CS_MODE */
 }
 
@@ -13212,8 +13350,24 @@ stream_from_read (INT64 handle, char *buf, int max, int flags, int *nread, int *
 
   return rc;
 #else /* CS_MODE */
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "stream session");
-  return ER_NOT_IN_STANDALONE;
+  THREAD_ENTRY *thread_p;
+  int rc;
+
+  *nread = 0;
+  *reply_flags = 0;
+
+  if ((flags & ~STREAM_FLAG_RELEASE_AT_EOF) != 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1, "unknown stream request flags");
+      return ER_STREAM_INVALID_USE;
+    }
+
+  thread_p = enter_server ();
+  rc = stream_download_read (thread_p, *session_sa_stream_handles (), handle, LOG_FIND_THREAD_TRAN_INDEX (thread_p),
+			     logtb_find_current_tranid (thread_p), max, flags, buf, nread, reply_flags);
+  exit_server (*thread_p);
+
+  return rc;
 #endif /* !CS_MODE */
 }
 
@@ -13245,7 +13399,12 @@ stream_from_release (INT64 handle)
 
   return stream_request_error (req_error, rc);
 #else /* CS_MODE */
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NOT_IN_STANDALONE, 1, "stream session");
-  return ER_NOT_IN_STANDALONE;
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  /* as sstream_release (): a handle that does not resolve is released already */
+  session_sa_stream_handles ()->release (thread_p, handle, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  exit_server (*thread_p);
+
+  return NO_ERROR;
 #endif /* !CS_MODE */
 }

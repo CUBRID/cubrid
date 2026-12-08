@@ -146,6 +146,7 @@ struct btree_node_split_info
 typedef char *PAGE_PTR;		/* Pointer to a page */
 
 /* TODO - PAGE_TYPE is used for debugging */
+/* Page types are stored in every page header: append new types, never insert. PERF_PAGE_TYPE mirrors them. */
 typedef enum
 {
   PAGE_UNKNOWN = 0,		/* used for initialized page */
@@ -162,7 +163,8 @@ typedef enum
   PAGE_LOG,			/* NONE - log page (unused) */
   PAGE_DROPPED_FILES,		/* Dropped files page.  */
   PAGE_VACUUM_DATA,		/* Vacuum data. */
-  PAGE_LAST = PAGE_VACUUM_DATA
+  PAGE_OOS,			/* oos page */
+  PAGE_LAST = PAGE_OOS
 } PAGE_TYPE;
 
 /* Index scan OID buffer size as set by system parameter. */
@@ -644,6 +646,7 @@ typedef enum
 /* storage common functions                                             */
 /************************************************************************/
 extern int db_set_page_size (INT16 io_page_size, INT16 log_page_size);
+extern PGLENGTH db_user_page_size_for_io_page_size (PGLENGTH io_page_size);
 extern INT16 db_network_page_size (void);
 extern void db_print_data (DB_TYPE type, DB_DATA * data, FILE * fd);
 
@@ -870,6 +873,7 @@ typedef enum
   T_CURRENT_TIME,
   T_CONV_TZ,
   T_COLLECTION_TO_STRING,
+  T_CURRENT_VALUE_BY_OID,
 } OPERATOR_TYPE;		/* arithmetic operator types */
 
 /************************************************************************/
@@ -964,6 +968,8 @@ typedef enum
   SHOWSTMT_ALL_HEAP_HEADER,
   SHOWSTMT_HEAP_CAPACITY,
   SHOWSTMT_ALL_HEAP_CAPACITY,
+  SHOWSTMT_HEAP_OOS,
+  SHOWSTMT_ALL_HEAP_OOS,
   SHOWSTMT_INDEX_HEADER,
   SHOWSTMT_INDEX_CAPACITY,
   SHOWSTMT_ALL_INDEXES_HEADER,
@@ -1105,8 +1111,14 @@ typedef enum
   SM_ATTFLAG_AUTO_INCREMENT = 256,	/* auto increment attribute 0x0100 */
   SM_ATTFLAG_FOREIGN_KEY = 512,	/* attribute has a primary key 0x200 */
   SM_ATTFLAG_PARTITION_KEY = 1024,	/* attribute is the partitioning key for the class 0x400 */
-  SM_ATTFLAG_INVISIBLE_COLUMN = 2048	/* attribute is invisible 0x800 */
+  SM_ATTFLAG_INVISIBLE_COLUMN = 2048,	/* attribute is invisible 0x800 */
+  SM_ATTFLAG_OOS_PREFER_INLINE = 4096,	/* attribute prefers inline storage: lower OOS demotion priority 0x1000 */
+  SM_ATTFLAG_OOS_FORCE_OUTLINE = 8192,	/* attribute bypasses the record gate for profitable OOS values 0x2000 */
+  SM_ATTFLAG_OOS_FORCE_INLINE = 16384
 } SM_ATTRIBUTE_FLAG;
+
+#define SM_ATTFLAG_OOS_STORAGE_MASK \
+  (SM_ATTFLAG_OOS_PREFER_INLINE | SM_ATTFLAG_OOS_FORCE_OUTLINE | SM_ATTFLAG_OOS_FORCE_INLINE)
 
 /* delete or update action type for foreign key */
 typedef enum
@@ -1237,6 +1249,12 @@ struct dbdef_vol_ext_info
 
 #define SERVER_SESSION_KEY_SIZE			8
 #define SESSION_SECRET_SIZE			8
+
+/* session variable the broker (CAS) keeps the state it restores for a client that reconnects to the session in.
+ * It is not counted against the limit of session variables a user may define. The brackets keep it out of reach of
+ * SQL: the parser refuses an identifier with '[' or ']' (pt_check_identifier ()), so a user can neither set, read nor
+ * drop it, and no variable of an application can take its name. The CAS reads and writes it through the API. */
+#define SESSION_CAS_RESTORE_VARIABLE		"[cas_session_restore]"
 
 typedef enum
 {

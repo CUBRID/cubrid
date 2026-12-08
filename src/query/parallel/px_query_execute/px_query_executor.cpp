@@ -43,54 +43,83 @@ namespace parallel_query_execute
     :m_root_thread_p (root_thread_p),
      m_worker_manager_p (worker_manager_p),
      m_job_execution_queue (new queue (estimated_jobs)),
+     m_wake_event_p (new wake_event ()),
      m_is_task_running_p (new bool (false)),
+     m_interrupt_p (new interrupt ()),
+     m_error_messages_p (new err_messages_with_lock ()),
      m_parallelism (parallelism),
      m_xasl_state (qexec_deep_copy_xasl_state (root_thread_p, xasl_state)),
      m_join_context (),
-     m_interrupt (),
-     m_error_messages(),
      m_trace_context(),
      m_is_root_executor (true),
      m_job (),
      m_has_job (false),
-     m_on_trace (on_trace)
+     m_on_trace (on_trace),
+     m_ran_after_workers (false),
+     m_cleared_px_error_interrupt (false)
   {
     assert (m_xasl_state != nullptr);
     m_stats = {{0, 0}, 0, 0, 0};
+    m_join_context.set_wake_event (m_wake_event_p);
   }
 
   query_executor::query_executor (query_executor *parent_executor_p)
     :m_root_thread_p (parent_executor_p->m_root_thread_p),
      m_worker_manager_p (parent_executor_p->m_worker_manager_p),
      m_job_execution_queue (parent_executor_p->m_job_execution_queue),
+     m_wake_event_p (parent_executor_p->m_wake_event_p),
      m_is_task_running_p (parent_executor_p->m_is_task_running_p),
+     m_interrupt_p (parent_executor_p->m_interrupt_p),
+     m_error_messages_p (parent_executor_p->m_error_messages_p),
      m_parallelism (parent_executor_p->m_parallelism),
      m_xasl_state (parent_executor_p->m_xasl_state),
      m_join_context (),
-     m_interrupt (),
-     m_error_messages(),
      m_trace_context(),
      m_is_root_executor (false),
      m_job (),
      m_has_job (false),
-     m_on_trace (parent_executor_p->m_on_trace)
+     m_on_trace (parent_executor_p->m_on_trace),
+     m_ran_after_workers (false),
+     m_cleared_px_error_interrupt (false)
   {
     assert (m_xasl_state != nullptr);
     m_stats = {{0, 0}, 0, 0, 0};
+    m_join_context.set_wake_event (m_wake_event_p);
   }
   query_executor::~query_executor()
   {
     if (m_is_root_executor)
       {
-	m_interrupt.set_code (interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD);
-	m_job_execution_queue->push_last();
-	delete m_job_execution_queue;
-	delete m_is_task_running_p;
+	interrupt::interrupt_code code = m_interrupt_p->get_code ();
+	m_interrupt_p->set_code (interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD);
+	/* the workers end before the queue and the wake event they wait on go away */
+	m_wake_event_p->stop_workers();
 	if (m_worker_manager_p != nullptr)
 	  {
 	    m_worker_manager_p->release_workers ();
 	    m_worker_manager_p = nullptr;
 	  }
+	if (!m_cleared_px_error_interrupt
+	    && (code == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
+		|| code == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD))
+	  {
+	    /* a CTE or late child executor raised a px-internal error without the root's run_jobs () clearing
+	     * the tran/pl_session interrupt */
+	    bool continue_checking = true;
+	    bool is_interrupt = true;
+	    while (continue_checking && is_interrupt)
+	      {
+		is_interrupt = logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking,
+			       m_root_thread_p->tran_index);
+	      }
+	    session_clear_pl_session_interrupt (m_root_thread_p);
+	  }
+	m_job_execution_queue->push_last();
+	delete m_job_execution_queue;
+	delete m_wake_event_p;
+	delete m_is_task_running_p;
+	delete m_interrupt_p;
+	delete m_error_messages_p;
 	if (m_root_thread_p->m_uses_px_stats)
 	  {
 	    /* an error ended the query before run_jobs () drained the root's array; drain it here so later
@@ -112,15 +141,19 @@ namespace parallel_query_execute
 	m_has_job = true;
 	return true;
       }
-    m_job_execution_queue->push (job (xasl, m_xasl_state, &m_join_context, &m_trace_context),
-				 m_interrupt);
-    m_join_context.add_running_jobs();
+    /* push_slow () refuses a job once the interrupt is set: count only what the queue took, or run_jobs ()
+     * would wait for a job nobody runs */
+    if (m_job_execution_queue->push (job (xasl, m_xasl_state, &m_join_context, &m_trace_context),
+				     *m_interrupt_p))
+      {
+	m_join_context.add_running_jobs();
+	m_wake_event_p->wake_all();
+      }
     return true;
   }
   int query_executor::run_jobs (THREAD_ENTRY *thread_p)
   {
     job j;
-    bool is_pop_success = true;
     int err_code = NO_ERROR;
     TSC_TICKS start_tick, end_tick;
     TSCTIMEVAL tv_diff;
@@ -129,10 +162,13 @@ namespace parallel_query_execute
 	tsc_getticks (&start_tick);
       }
 
+    m_ran_after_workers = m_wake_event_p->is_workers_stopped();
+
     /* 2. if no task is running, create a new task */
     if (!*m_is_task_running_p)
       {
-	task *new_task = new task (m_root_thread_p, m_job_execution_queue, &m_error_messages, &m_interrupt, m_worker_manager_p);
+	task *new_task = new task (m_root_thread_p, m_job_execution_queue, m_wake_event_p, m_error_messages_p,
+				   m_interrupt_p, m_worker_manager_p);
 	*m_is_task_running_p = true;
 	m_worker_manager_p->push_task (new_task);
       }
@@ -140,49 +176,50 @@ namespace parallel_query_execute
     if (m_has_job)
       {
 	j = m_job;
-	err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, &m_error_messages, &m_interrupt,
-					 j.m_join_context, j.m_trace_context);
-	/* 4. execute the job if queue is not empty */
-	while (is_pop_success)
-	  {
-	    if (m_join_context.get_running_jobs() == 0)
-	      {
-		break;
-	      }
-	    is_pop_success = m_job_execution_queue->try_pop (j);
-	    if (is_pop_success)
-	      {
-		err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, &m_error_messages, &m_interrupt,
-						 j.m_join_context, j.m_trace_context);
-		if (err_code != NO_ERROR)
-		  {
-		    ;
-		  }
-	      }
-	    if (m_join_context.get_running_jobs() == 0)
-	      {
-		break;
-	      }
-	    else
-	      {
-		is_pop_success = true;
-	      }
-	  }
+	/* clear before executing so a repeated invocation of a child executor does not push its first job to the
+	 * queue and run this stale job concurrently on the calling thread */
+	m_has_job = false;
+	m_job = job ();
+	err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
+					 m_interrupt_p, j.m_join_context, j.m_trace_context);
       }
 
-    /* 5. join the jobs */
-    m_join_context.join_jobs();
+    /* 4. until every job of this executor ended, run any queued job of the statement; when the queue is
+     *    empty, sleep on the statement's wake event. The epoch is read before the last look at the count
+     *    and the queue, so a push or a job end after that look wakes this thread. */
+    while (m_join_context.get_running_jobs() > 0)
+      {
+	if (m_job_execution_queue->try_pop (j))
+	  {
+	    err_code = execute_job_internal (thread_p, m_root_thread_p, j.m_xasl, j.m_xasl_state, m_error_messages_p,
+					     m_interrupt_p, j.m_join_context, j.m_trace_context);
+	    continue;
+	  }
+	std::uint64_t seen_epoch = m_wake_event_p->get_epoch();
+	if (m_join_context.get_running_jobs() == 0)
+	  {
+	    break;
+	  }
+	if (!m_job_execution_queue->is_empty())
+	  {
+	    continue;
+	  }
+	m_wake_event_p->wait (seen_epoch);
+      }
+
+    /* 5. the root's jobs ended: the workers stop. The queue stays open: an executor that runs after this one
+     *    (a WHERE subquery evaluated during the scan) pushes its jobs and runs them itself. */
     if (m_is_root_executor)
       {
-	m_job_execution_queue->push_last();
+	m_wake_event_p->stop_workers();
 	m_worker_manager_p->release_workers ();
 	m_worker_manager_p = nullptr;
       }
 
     /* 6. check interrupt */
-    if (m_interrupt.get_code() != interrupt::interrupt_code::NO_INTERRUPT)
+    if (m_interrupt_p->get_code() != interrupt::interrupt_code::NO_INTERRUPT)
       {
-	switch (m_interrupt.get_code())
+	switch (m_interrupt_p->get_code())
 	  {
 	  case interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD:
 	  case interrupt::interrupt_code::USER_INTERRUPTED_FROM_WORKER_THREAD:
@@ -198,8 +235,8 @@ namespace parallel_query_execute
 		    /* this function set interrupt when session got pl_session, so we need to clear interrupt before set error */
 		    is_interrupt = logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
 		  }
-		if (m_interrupt.get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
-		    || m_interrupt.get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
+		if (m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
+		    || m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
 		    /* The tran-index interrupt raised above for error propagation also interrupted the
 		     * pl session (TT_WORKER hook in logtb_set_tran_index_interrupt). Left set, it poisons
@@ -207,23 +244,31 @@ namespace parallel_query_execute
 		     * blocked) even after the failed query is gone. Clear it for px-internal errors only;
 		     * a user cancel (USER_INTERRUPTED_*) must keep interrupting a surrounding SP chain. */
 		    session_clear_pl_session_interrupt (thread_p);
+		    m_cleared_px_error_interrupt = true;
 		  }
 	      }
-	    std::lock_guard<std::mutex> lock (m_error_messages.m_mutex);
+	    std::lock_guard<std::mutex> lock (m_error_messages_p->m_mutex);
 	    bool found_error = false;
-	    for (auto *msg : m_error_messages.m_error_messages)
+	    cuberr::er_message *fallback_msg = nullptr;
+	    for (auto *msg : m_error_messages_p->m_error_messages)
 	      {
-		if (msg->err_id != NO_ERROR && msg->err_id != ER_INTERRUPTED)
+		if (msg->err_id != NO_ERROR)
 		  {
-		    cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*msg);
-		    found_error = true;
-		    break;
+		    if (msg->err_id != ER_INTERRUPTED)
+		      {
+			cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*msg);
+			found_error = true;
+			break;
+		      }
+		    if (fallback_msg == nullptr)
+		      {
+			fallback_msg = msg;
+		      }
 		  }
 	      }
-	    if (!found_error)
+	    if (!found_error && fallback_msg != nullptr)
 	      {
-		cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*m_error_messages.m_error_messages.at (
-			    0));
+		cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*fallback_msg);
 	      }
 	    err_code = ER_FAILED;
 	  }
@@ -321,8 +366,8 @@ extern "C" {
 	    {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
-		  /* SP/method-containing subqueries run inline, not as px jobs */
-		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY))
+		  /* SP/method-containing subqueries and CTEs run inline, not as px jobs */
+		  if (!XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC)
 		    {
 		      estimated_jobs_local++;
 		    }
@@ -349,7 +394,7 @@ extern "C" {
 	      for (xasl_node *aptr = xptr->aptr_list; aptr != NULL; aptr = aptr->next)
 		{
 		  if (!XASL_IS_FLAGED (aptr, XASL_LINK_TO_REGU_VARIABLE)
-		      && !XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY))
+		      && !XASL_IS_FLAGED (aptr, XASL_NO_PARALLEL_SUBQUERY) && aptr->type != CTE_PROC)
 		    {
 		      aptr_cnts++;
 		      if (aptr_cnts > 1)

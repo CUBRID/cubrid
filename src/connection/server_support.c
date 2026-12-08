@@ -564,6 +564,8 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
       /* 3. Call server_request() function */
       status = css_Server_request_handler (&thread_ref, eid, request, size, buffer);
 
+      lock_deferred_wake_on_request_end (&thread_ref);
+
       /* 4. reset thread transaction id(may be NULL_TRAN_INDEX) */
       css_set_thread_info (&thread_ref, -1, 0, local_tran_index, -1);
     }
@@ -634,7 +636,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   cubconn::master::connector connector;
   cubconn::connection::pool connections;
   std::size_t max_request_concurrency, max_request_worker;
-  std::size_t max_connection_workers, min_connection_workers;
+  std::size_t max_connection_workers;
   std::size_t max_connections;
   std::string name;
   int status = NO_ERROR;
@@ -649,7 +651,6 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
 
   max_connection_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
-  min_connection_workers = prm_get_integer_value (PRM_ID_CSS_MIN_CONNECTION_WORKER);
 
   max_connections = css_get_max_connections ();
 
@@ -679,7 +680,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     }
 
   /* initialize epoll worker pool */
-  if (!connections.initialize (max_connections, max_connection_workers, min_connection_workers))
+  if (!connections.initialize (max_connections, max_connection_workers))
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
@@ -1162,12 +1163,17 @@ css_receive_data_from_client_with_timeout (CSS_CONN_ENTRY * conn, unsigned int e
 					   int timeout)
 {
   int rc = 0;
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  bool yielded;
 
   assert (conn != NULL);
 
   *size = 0;
 
+  /* a callback's reply waits for the requests the client sends meanwhile, which need the execution token */
+  yielded = logtb_exec_yield (thread_p);
   rc = css_receive_data (conn, CSS_RID_FROM_EID (eid), buffer, size, timeout);
+  logtb_exec_resume (thread_p, yielded);
   if (rc == NO_ERRORS || rc == RECORD_TRUNCATED)
     {
       css_test_for_client_errors (conn, eid);
@@ -2094,8 +2100,10 @@ css_set_thread_info (THREAD_ENTRY * thread_p, int client_id, int rid, int tran_i
   thread_p->wait_for_latch_promote = false;
   thread_p->lockwait = NULL;
   thread_p->lockwait_state = -1;
+  lock_reset_request_state (thread_p);
   thread_p->query_entry = NULL;
   thread_p->tran_next_wait = NULL;
+  thread_p->oos_oids.clear ();
 
   thread_p->end_resource_tracks ();
   thread_clear_recursion_depth (thread_p);
@@ -2460,23 +2468,16 @@ css_get_thread_runtime_stats (UINT64 *total_slots, UINT64 *target_slots, UINT64 
 }
 
 //
-// css_get_task_stats () - get task statistics for server request handlers
-//
-// stats_out (out) : output statistics
-//
-void
-css_get_task_stats (UINT64 *stats_out)
-{
-//  css_Server_request_worker_pool->get_task_stats (stats_out);
-}
-
-//
-// css_get_num_request_workers () - get max number of workers executing server requests
+// css_get_num_request_workers () - get number of workers executing server requests
 //
 size_t
 css_get_num_request_workers (void)
 {
-  return css_Server_request_worker_pool->get_max_worker ();
+  UINT64 total_slots, target_slots, busy_slots, total_workers, target_workers, busy_workers;
+
+  css_get_thread_runtime_stats (&total_slots, &target_slots, &busy_slots, &total_workers, &target_workers,
+				&busy_workers);
+  return busy_workers;
 }
 
 //
@@ -2579,11 +2580,45 @@ css_are_all_request_handlers_suspended (void)
       return false;
     }
 
-  // the hard worker cap is a resource ceiling, not a deadlock detection threshold. waiting for the elastic pool to
-  // consume all remaining headroom could create thousands of blocked threads before the fallback victimizer runs.
-  // if every running handler is suspended and undispatched work remains, another worker alone has not proven that it
-  // can make progress. let the lock manager's delayed fallback break the stall independently of elastic headroom.
-  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks ();
+  // suspended handlers stall the server only if the pool can start no worker for the queued work. until then it adds
+  // workers, so max_request_worker, not this check, bounds how many threads may wait.
+  return checked_threads_count > 0 && css_Server_request_worker_pool->has_queued_tasks_at_worker_limit ();
+}
+
+//
+// css_get_request_core () - get the request worker core that runs the requests of the thread's connection, or -1
+//
+int
+css_get_request_core (const THREAD_ENTRY &thread_ref)
+{
+  // the core css_push_server_task () pushes the connection's requests to
+  const CSS_CONN_ENTRY *conn = thread_ref.conn_entry;
+  return conn != NULL ? conn->idx % (int) css_Server_request_worker_pool->get_core_count () : -1;
+}
+
+//
+// css_get_queued_transaction_request_core () - get the request worker core where a request of a connection inside a
+//                                              transaction waits to start, or -1
+//
+int
+css_get_queued_transaction_request_core (void)
+{
+  CSS_CONN_ENTRY *conn;
+  int core = -1;
+  int r;
+
+  START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+  for (conn = css_Active_conn_anchor; conn != NULL; conn = conn->next)
+    {
+      if (conn->in_transaction && conn->has_pending_request ())
+	{
+	  core = conn->idx % (int) css_Server_request_worker_pool->get_core_count ();
+	  break;
+	}
+    }
+  END_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+  return core;
 }
 
 //

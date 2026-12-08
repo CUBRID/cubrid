@@ -78,6 +78,9 @@ extern int jsp_find_standalone_routine (const char *name, const char *op_name, M
 extern MOP jsp_find_package (const char *name);
 extern bool jsp_is_sp_parallel_eligible (const char *name);
 extern bool jsp_is_sp_deterministic (PARSER_CONTEXT * parser, PT_NODE * node);
+struct sp_arg_info;
+extern bool jsp_get_call_params (PARSER_CONTEXT * parser, PT_NODE * node, DB_TYPE & return_type,
+				 std::vector < sp_arg_info > &params);
 extern MOP jsp_find_stored_procedure_code (const char *name);
 extern int jsp_find_sp_of_another_owner (const char *name, MOP * return_mop);
 
