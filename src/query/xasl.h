@@ -1495,6 +1495,11 @@ struct xasl_node
 #if defined (CS_MODE) || defined (SA_MODE)
   int projected_size;		/* # of bytes per result tuple */
   double cardinality;		/* estimated cardinality of result */
+  /* the cost of the plan the XASL was made from, which an outer query reads when it runs this one as its subquery
+   * (qo_plan_compute_subquery_cost ()); has_plan_cost is false for an XASL made without a plan */
+  bool has_plan_cost;
+  double plan_cpu_cost;		/* fixed and variable CPU cost */
+  double plan_io_cost;		/* fixed and variable I/O cost */
 #endif
 
 #if defined (SERVER_MODE) || defined (SA_MODE)

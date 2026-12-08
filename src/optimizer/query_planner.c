@@ -1708,8 +1708,8 @@ qo_plan_compute_cost (QO_PLAN * plan)
    *
    * QO_PLAN_FIXED_COST(subplan) + QO_PLAN_ACCESS_COST(subplan)
    *
-   * The cost info for the subplan has (probably) been squirreled away in a QO_SUMMARY structure reachable from the
-   * original select node.
+   * The cost info for the subplan has (probably) been kept in the XASL of the subquery, reachable from the original
+   * select node (preserve_info ()).
    *
    * A pinned subquery is not evaluated for every scanned row: a term containing a subquery is never put on the
    * access predicate of the scan but on the if-predicate, which is evaluated only for the rows that survived the
@@ -1868,7 +1868,7 @@ qo_plan_subquery_eval_rows (QO_PLAN * plan, int subq_idx)
 static void
 qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double *subq_io_cost)
 {
-  QO_SUMMARY *summary;
+  XASL_NODE *xasl;
   double arg1_cpu_cost, arg1_io_cost, arg2_cpu_cost, arg2_io_cost;
 
   *subq_cpu_cost = *subq_io_cost = 0.0;	/* init */
@@ -1886,11 +1886,11 @@ qo_plan_compute_subquery_cost (PT_NODE * subquery, double *subq_cpu_cost, double
   switch (subquery->node_type)
     {
     case PT_SELECT:
-      summary = (QO_SUMMARY *) subquery->info.query.q.select.qo_summary;
-      if (summary)
+      xasl = (XASL_NODE *) subquery->info.query.xasl;
+      if (xasl != NULL && xasl->has_plan_cost)
 	{
-	  *subq_cpu_cost += summary->fixed_cpu_cost + summary->variable_cpu_cost;
-	  *subq_io_cost += summary->fixed_io_cost + summary->variable_io_cost;
+	  *subq_cpu_cost += xasl->plan_cpu_cost;
+	  *subq_io_cost += xasl->plan_io_cost;
 	}
       else
 	{
@@ -1969,7 +1969,7 @@ qo_plan_compute_derived_join_cost (double outer_cardinality, double derived_card
  *   return: false if the select has no plan
  *   parser(in):
  *   select_node(in): of PT_SELECT type
- *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its summary; may be NULL
+ *   cost(out): the cost of the plan, as qo_plan_compute_subquery_cost () counts it from its XASL; may be NULL
  *   cardinality(out): the rows the plan expects, as preserve_info () keeps them; may be NULL
  *   projected_size(out): the size of a result row; may be NULL
  */
@@ -8498,8 +8498,8 @@ qo_nljoin_cost (QO_PLAN * planp)
      *
      * QO_PLAN_FIXED_COST(subplan) + QO_PLAN_ACCESS_COST(subplan)
      *
-     * The cost info for the subplan has (probably) been squirreled away in a QO_SUMMARY structure reachable from the
-     * original select node.
+     * The cost info for the subplan has (probably) been kept in the XASL of the subquery, reachable from the original
+     * select node (preserve_info ()).
      */
 
     /* When computing the cost for a WORST_PLAN, we'll get in here without a backing info node; just work around it. */

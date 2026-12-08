@@ -3625,29 +3625,14 @@ gen_inner (QO_ENV * env, QO_PLAN * plan, BITSET * predset, BITSET * subqueries, 
 static XASL_NODE *
 preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 {
-  QO_SUMMARY *summary;
-  PARSER_CONTEXT *parser;
-  PT_NODE *select;
-
   if (xasl != NULL)
     {
-      parser = QO_ENV_PARSER (env);
-      select = QO_ENV_PT_TREE (env);
-      summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
-      if (summary)
-	{
-	  summary->fixed_cpu_cost = plan->fixed_cpu_cost;
-	  summary->fixed_io_cost = plan->fixed_io_cost;
-	  summary->variable_cpu_cost = plan->variable_cpu_cost;
-	  summary->variable_io_cost = plan->variable_io_cost;
-	  summary->cardinality = (plan->info)->group_rows;
-	  summary->xasl = xasl;
-	  select->info.query.q.select.qo_summary = summary;
-	}
-      else
-	{
-	  xasl = NULL;
-	}
+      /* CBRD-27976: keep the cost of the plan, which an outer query reads when it runs this one as its subquery,
+       * with the XASL, which each compile frees. In parser memory it stayed until the parser went, once for each
+       * compile */
+      xasl->has_plan_cost = true;
+      xasl->plan_cpu_cost = plan->fixed_cpu_cost + plan->variable_cpu_cost;
+      xasl->plan_io_cost = plan->fixed_io_cost + plan->variable_io_cost;
 
       /* save info for derived table size estimation */
       if (plan != NULL && xasl != NULL)

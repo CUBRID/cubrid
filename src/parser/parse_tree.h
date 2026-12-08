@@ -3080,7 +3080,6 @@ struct pt_select_info
   PT_NODE *fk_reduced_classes;	/* PT_NAME (list), classes of the PK tables removed by the FK join elimination */
   PT_NODE *waitsecs_hint;	/* lock timeout in seconds */
   PT_NODE *jdbc_life_time;	/* jdbc cache life time */
-  struct qo_summary *qo_summary;
   PT_NODE *check_where;		/* with check option predicate */
   PT_NODE *for_update;		/* FOR UPDATE clause tables list */
   QFILE_LIST_ID *push_list;	/* list file descriptor pushed to server */
