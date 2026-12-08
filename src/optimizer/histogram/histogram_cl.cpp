@@ -1691,6 +1691,71 @@ histogram_upper_scale (const hist::HistogramReader &reader, long double *max_pos
   return true;
 }
 
+/* the bytes of a string after its first `prefix` bytes as a position (string_pos ()), in long double: with the
+ * shared prefix cut away, the next eight bytes or so are told apart */
+static long double
+histogram_string_pos (std::string_view s, std::size_t prefix)
+{
+  const long double base = 257.0L;
+  long double acc = 0.0L, factor = 1.0L;
+  const std::size_t from = (prefix < s.size ()) ? prefix : s.size ();
+  const std::size_t to = (s.size () - from < 16) ? s.size () : from + 16;
+
+  for (std::size_t i = from; i < to; ++i)
+    {
+      factor /= base;
+      acc += static_cast<long double> (static_cast<unsigned char> (s[i]) + 1) * factor;
+    }
+  return acc;
+}
+
+/* the number of leading bytes three strings share */
+static std::size_t
+histogram_common_prefix (std::string_view a, std::string_view b, std::string_view c)
+{
+  std::size_t n = 0;
+
+  while (n < a.size () && n < b.size () && n < c.size () && a[n] == b[n] && b[n] == c[n])
+    {
+      n++;
+    }
+  return n;
+}
+
+/* the string counterpart of histogram_upper_scale (): the endpoint of the first bucket, the largest value the
+ * histogram saw, and the rows above that endpoint */
+static bool
+histogram_upper_strings (const hist::HistogramReader &reader, std::string_view *low, std::string_view *high,
+			 double *rows_above_low)
+{
+  const int nb = static_cast<int> (reader.bucket_count ());
+  const int nmcv = static_cast<int> (reader.mcv_count ());
+  const double total_rows = static_cast<double> (reader.total_rows ());
+
+  if (nb < 2 || total_rows <= 0.0)
+    {
+      return false;
+    }
+  *low = reader.bucket_hi<std::string_view> (0);
+  *high = reader.bucket_hi<std::string_view> (nb - 1);
+  *rows_above_low = static_cast<double> (reader.bucket_cumulative (nb - 1));
+  *rows_above_low -= static_cast<double> (reader.bucket_cumulative (0));
+  for (int i = 0; i < nmcv; i++)
+    {
+      const std::string_view v = reader.mcv_hi<std::string_view> (i);
+
+      if (v > *high)
+	{
+	  *high = v;
+	}
+      if (v > *low)
+	{
+	  *rows_above_low += reader.mcv_freq (i) * total_rows;
+	}
+    }
+  return *high > *low && *rows_above_low >= 1.0;
+}
+
 /*
  * histogram_get_stale_upper_selectivity () - the part of a range above the histogram's largest value,
  *   when rows were added there after the statistics were gathered
@@ -1727,7 +1792,7 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
   DB_VALUE live_max;
   long double max_pos = 0.0, span_per_row = 0.0, lo_pos = 0.0, hi_pos = 0.0, live_max_pos = 0.0, from, to;
   double total_rows, now_rows = 0.0, non_null, old_rows, now_non_null, added_rows, rows_above, tail_rows;
-  bool has_lo, scaled, placed;
+  bool has_lo, scaled = false, placed;
 
   assert (selectivity != NULL);
 
@@ -1735,56 +1800,126 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
     {
       return false;
     }
-  switch (histogram_key_kind_for_type (reader.value_type ()))
+  if (histogram_key_kind_for_type (reader.value_type ()) == hist::histogram_key_kind::str)
     {
-    case hist::histogram_key_kind::i64:
-      scaled = histogram_upper_scale<std::int64_t> (reader, &max_pos, &span_per_row);
-      break;
-    case hist::histogram_key_kind::dbl:
-      scaled = histogram_upper_scale<double> (reader, &max_pos, &span_per_row);
-      break;
-    case hist::histogram_key_kind::u64:
-      scaled = histogram_upper_scale<std::uint64_t> (reader, &max_pos, &span_per_row);
-      break;
-    default:
-      /* strings are left as they are. The scale the histogram interpolates a string on (string_pos (): its first
-       * bytes as a fraction) follows the byte order, while the largest key of the index follows the collation, so
-       * the two can disagree on what lies above the histogram; and stretched above the largest value that scale
-       * jumps where a prefix changes ('2026-12-31' to '2027-01-01', one more digit), which the bucket interpolation
-       * bounds to its bucket and this estimate would not. */
-      return false;
-    }
-  if (!scaled)
-    {
-      return false;
-    }
+      /* a string column: its values are placed by their bytes after the prefix they share (histogram_string_pos ()) */
+      hist::histogram_key lo_key, hi_key, live_key;
+      std::string_view low_str, high_str, lo_str, hi_str, live_str;
+      double rows_above_low = 0.0;
+      int codeset = 0, collation = 0;
+      std::size_t prefix;
 
-  has_lo = histogram_key_position (reader, lo, &lo_pos);
-  if (lo != NULL && !has_lo)
-    {
-      return false;
-    }
-  if (!hi_unbounded)
-    {
-      if (!histogram_key_position (reader, hi, &hi_pos))
+      /* The largest key of the index follows the collation and the positions follow the bytes: only under a
+       * binary collation are the two the same order. */
+      histogram_lhs_string_domain (lhs, LANG_SYS_CODESET, LANG_SYS_COLLATION, &codeset, &collation);
+      if (!LANG_IS_COERCIBLE_COLL (collation) || !histogram_upper_strings (reader, &low_str, &high_str, &rows_above_low))
 	{
 	  return false;
 	}
-      if (hi_pos <= max_pos)
+      has_lo = (lo != NULL && !DB_IS_NULL (lo));
+      if (has_lo)
 	{
-	  /* the range ends inside the histogram: nothing to add, and no reason to ask the server */
+	  if (!histogram_extract_key (lo, reader.value_type (), lo_key) || lo_key.kind != hist::histogram_key_kind::str)
+	    {
+	      return false;
+	    }
+	  lo_str = lo_key.str;
+	}
+      if (!hi_unbounded)
+	{
+	  if (hi == NULL || DB_IS_NULL (hi) || !histogram_extract_key (hi, reader.value_type (), hi_key)
+	      || hi_key.kind != hist::histogram_key_kind::str)
+	    {
+	      return false;
+	    }
+	  hi_str = hi_key.str;
+	  if (hi_str <= high_str)
+	    {
+	      /* the range ends inside the histogram: nothing to add, and no reason to ask the server */
+	      return false;
+	    }
+	}
+
+      db_make_null (&live_max);
+      if (!live_extent (arg, &now_rows, &live_max))
+	{
+	  db_value_clear (&live_max);
 	  return false;
 	}
-    }
-
-  db_make_null (&live_max);
-  if (!live_extent (arg, &now_rows, &live_max))
-    {
+      placed = (histogram_extract_key (&live_max, reader.value_type (), live_key)
+		&& live_key.kind == hist::histogram_key_kind::str);
       db_value_clear (&live_max);
-      return false;
+      live_str = live_key.str;
+      if (!placed || live_str <= high_str)
+	{
+	  return false;
+	}
+
+      /* Values between two strings that share a prefix share it too, so the bounds, once cut to the part above the
+       * histogram, are placed after the prefix of its first endpoint, its largest value and the largest value now:
+       * the bytes that tell them apart are then within the precision of the position (a key like 'ORD-000123'
+       * differs from its neighbours only past the eighth byte). */
+      prefix = histogram_common_prefix (low_str, high_str, live_str);
+      max_pos = histogram_string_pos (high_str, prefix);
+      live_max_pos = histogram_string_pos (live_str, prefix);
+      span_per_row = (max_pos - histogram_string_pos (low_str, prefix)) / rows_above_low;
+      if (span_per_row <= 0.0L || live_max_pos <= max_pos)
+	{
+	  return false;
+	}
+      lo_pos = (has_lo
+		&& lo_str > high_str) ? histogram_string_pos ((lo_str < live_str) ? lo_str : live_str, prefix) : max_pos;
+      has_lo = true;
+      hi_pos = (hi_unbounded || hi_str > live_str) ? live_max_pos : histogram_string_pos (hi_str, prefix);
     }
-  placed = histogram_key_position (reader, &live_max, &live_max_pos);
-  db_value_clear (&live_max);
+  else
+    {
+      switch (histogram_key_kind_for_type (reader.value_type ()))
+	{
+	case hist::histogram_key_kind::i64:
+	  scaled = histogram_upper_scale<std::int64_t> (reader, &max_pos, &span_per_row);
+	  break;
+	case hist::histogram_key_kind::dbl:
+	  scaled = histogram_upper_scale<double> (reader, &max_pos, &span_per_row);
+	  break;
+	case hist::histogram_key_kind::u64:
+	  scaled = histogram_upper_scale<std::uint64_t> (reader, &max_pos, &span_per_row);
+	  break;
+	default:
+	  return false;
+	}
+      if (!scaled)
+	{
+	  return false;
+	}
+
+      has_lo = histogram_key_position (reader, lo, &lo_pos);
+      if (lo != NULL && !has_lo)
+	{
+	  return false;
+	}
+      if (!hi_unbounded)
+	{
+	  if (!histogram_key_position (reader, hi, &hi_pos))
+	    {
+	      return false;
+	    }
+	  if (hi_pos <= max_pos)
+	    {
+	      /* the range ends inside the histogram: nothing to add, and no reason to ask the server */
+	      return false;
+	    }
+	}
+
+      db_make_null (&live_max);
+      if (!live_extent (arg, &now_rows, &live_max))
+	{
+	  db_value_clear (&live_max);
+	  return false;
+	}
+      placed = histogram_key_position (reader, &live_max, &live_max_pos);
+      db_value_clear (&live_max);
+    }
 
   total_rows = static_cast<double> (reader.total_rows ());
   non_null = 1.0 - reader.null_frequency ();
