@@ -3554,10 +3554,16 @@ qfile_sort_nk_scale_numeric (const qfile_sort_nk_pow10 & p10, UINT64 * c, int nd
     }
 }
 
+/* nbytes of v, big-endian; none is written past cap */
 #define QFILE_SORT_NK_PUT_BE(dest, pos, cap, v, nbytes) \
   do \
     { \
       int _b; \
+      if ((pos) >= (cap)) \
+	{ \
+	  (pos) += (nbytes); \
+	  break; \
+	} \
       for (_b = (nbytes) - 1; _b >= 0; _b--) \
 	{ \
 	  QFILE_SORT_NK_PUT ((dest), (pos), (cap), ((v) >> (_b * 8)) & 0xFF); \
@@ -3581,6 +3587,14 @@ qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int c
   int scale = (h[1] & NUMERIC_HEADER_SCALE_SIGN_BIT_MASK) ? -(int) h[2] : (int) h[2];
   int start, nd, e, i;
 
+  QFILE_SORT_NK_PUT (dest, pos, cap, neg ? 0x00 : 0x01);
+  start = pos;
+  if (pos >= cap)
+    {
+      /* none of the rest is wanted: e, then c */
+      return pos + 2 + 1 + 8 + 8;
+    }
+
   if (!numeric_repr_read_disk (buf, h + NUMERIC_HEADER_SIZE, h[0] & 0x7F))
     {
       assert (false);
@@ -3589,9 +3603,6 @@ qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int c
   c[0] = buf[0];
   c[1] = qfile_sort_nk_get_be64 (buf + 1);
   c[2] = qfile_sort_nk_get_be64 (buf + 9);
-
-  QFILE_SORT_NK_PUT (dest, pos, cap, neg ? 0x00 : 0x01);
-  start = pos;
 
   if (c[0] == 0 && c[1] == 0 && c[2] == 0)
     {
@@ -4066,16 +4077,18 @@ qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char
 bool
 qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2)
 {
-  const char *t1, *t2;
-  int len, hdr;
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list = &key_info_p->key_tl;
+  const char *t1, *t2, *bm, *b1, *b2;
+  int len, data, off = 0, w, h, i;
+  bool has_null;
 
   if (!key_info_p->use_original)
     {
       return false;
     }
 
-  /* P_sort_key: the key mini tuples; the length word (with the null flag) and the bytes past the header, which hold
-   * the null bitmap and the key values (bytes that only pad may differ: then false) */
+  /* P_sort_key: the key mini tuples; the length word (with the null flag), the null bitmap and the bytes of each key
+   * value, column by column: the padding between them is left as the sort buffer held it (qfile_tuple_fill ()) */
   t1 = PTR_ALIGN (&(((const SORT_REC *) rec1)->s.original.body[0]), MAX_ALIGNMENT);
   t2 = PTR_ALIGN (&(((const SORT_REC *) rec2)->s.original.body[0]), MAX_ALIGNMENT);
   if (OR_GET_INT (t1 + QFILE_TUPLE_LENGTH_OFFSET) != OR_GET_INT (t2 + QFILE_TUPLE_LENGTH_OFFSET))
@@ -4083,8 +4096,47 @@ qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, con
       return false;
     }
   len = QFILE_GET_TUPLE_LENGTH (t1);
-  hdr = key_info_p->key_tl.hdr_size;
-  return memcmp (t1 + hdr, t2 + hdr, len - hdr) == 0;
+  has_null = QFILE_GET_TUPLE_HAS_NULL (t1);
+  bm = t1 + type_list->hdr_size;
+  if (has_null && memcmp (bm, t2 + type_list->hdr_size, type_list->bitmap_size) != 0)
+    {
+      return false;
+    }
+  data = type_list->data_offset[has_null ? 1 : 0];
+  b1 = t1 + data;
+  b2 = t2 + data;
+  for (i = 0; i < type_list->type_cnt; i++)
+    {
+      const QFILE_COL_LAYOUT *c = &type_list->column_layout_array[i];
+
+      if (has_null && !QFILE_BITMAP_IS_BOUND (bm, i))
+	{
+	  /* NULL: no bytes */
+	  continue;
+	}
+      if (c->kind == QFILE_COL_FIXED)
+	{
+	  off = DB_ALIGN (off, c->alignby);
+	  w = c->size;
+	}
+      else if (c->value_format == QFILE_VALUE_DIRECT)
+	{
+	  /* the length header of the other value is compared with the bytes */
+	  w = qfile_var_hdr_decode (b1 + off, &h);
+	  w += h;
+	}
+      else
+	{
+	  /* a layout not walked here: the rest as bytes */
+	  return memcmp (b1 + off, b2 + off, len - data - off) == 0;
+	}
+      if (memcmp (b1 + off, b2 + off, w) != 0)
+	{
+	  return false;
+	}
+      off += w;
+    }
+  return true;
 }
 
 /*
@@ -4265,12 +4317,6 @@ qfile_build_sort_rec (SORTKEY_INFO * key_info_p, QFILE_TUPLE_RECORD * tuple_slot
 	      sort_record_p->s.original.pageid = vpid->pageid;
 	      sort_record_p->s.original.volid = vpid->volid;
 	      sort_record_p->s.original.offset = tuple_offset;
-	    }
-	  if (key_info_p->nk_nkeys > 0)
-	    {
-	      /* qfile_tuple_fill () leaves the padding as it was (zeroed in debug builds only): zero it, so that
-	       * qfile_sort_rec_same_keys () finds records of equal keys by their bytes */
-	      memset (data, 0, size);
 	    }
 	  if (qfile_tuple_fill (&key_info_p->key_tl, src, nkeys, data, size, has_null) != NO_ERROR)
 	    {
