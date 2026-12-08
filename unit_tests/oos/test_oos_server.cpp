@@ -2144,6 +2144,13 @@ TEST (OosServerTest, FindVfidWithCreateDoesNotBlockOnReadLatchedHeaderWhenOosExi
   ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
   ASSERT_FALSE (VFID_ISNULL (&oos_vfid));
 
+  struct lookup_result
+  {
+    std::atomic<bool> done { false };
+    bool ok = false;
+    VFID found = VFID_INITIALIZER;
+  } result;
+
   /* Hold a READ latch on the heap header page on this thread while a worker calls heap_oos_find_vfid(..., true).
    * If docreate=true took a WRITE latch unconditionally, the worker would block until timeout/deadlock. */
   auto *pool = thread_create_worker_pool<cubthread::stats_t::on> (1, 1, "oos-find-vfid-reader",
@@ -2164,13 +2171,6 @@ TEST (OosServerTest, FindVfidWithCreateDoesNotBlockOnReadLatchedHeaderWhenOosExi
 	pgbuf_unfix_and_init (thread_p, hdr_page);
       }
   });
-
-  struct lookup_result
-  {
-    std::atomic<bool> done { false };
-    bool ok = false;
-    VFID found = VFID_INITIALIZER;
-  } result;
 
   auto *task = new cubthread::entry_callable_task ([hfid, &result] (cubthread::entry &e)
   {

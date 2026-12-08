@@ -106,7 +106,8 @@ struct oos_hdr_freespace_update
 static int
 oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_ref &ref,
 		  std::vector<VPID> *emptied_vpids, oos_delete_outcome *outcome_out,
-		  std::vector<oos_hdr_freespace_update> *pending_hdr_updates = NULL);
+		  std::vector<oos_hdr_freespace_update> *pending_hdr_updates = NULL,
+		  const OOS_RECORD_HEADER *known_head_header = NULL);
 
 STATIC_INLINE __attribute__ ((ALWAYS_INLINE))
 int oos_get_max_chunk_size_within_page ();
@@ -1206,6 +1207,13 @@ oos_stats_flush_header_updates (THREAD_ENTRY *thread_p, const VFID *vfid,
       return;
     }
 
+  /* Push an error level so a busy-header er_clear () or hint lookup failure cannot wipe a caller's error. */
+  er_stack_push ();
+  scope_exit pop_error ([] () noexcept
+  {
+    er_stack_pop ();
+  });
+
   VPID hdr_vpid;
   if (file_get_sticky_first_page (thread_p, vfid, &hdr_vpid) != NO_ERROR)
     {
@@ -1239,7 +1247,7 @@ oos_stats_flush_header_updates (THREAD_ENTRY *thread_p, const VFID *vfid,
 
 static void
 oos_stats_record_delete (THREAD_ENTRY *thread_p, PAGE_PTR pgptr, const VFID *vfid,
-			 std::vector<oos_hdr_freespace_update> *pending_hdr_updates)
+			 std::vector<oos_hdr_freespace_update> &pending_hdr_updates)
 {
   int freespace = spage_get_free_space_without_saving (thread_p, pgptr);
   VPID page_vpid;
@@ -1247,75 +1255,48 @@ oos_stats_record_delete (THREAD_ENTRY *thread_p, PAGE_PTR pgptr, const VFID *vfi
 
   if (freespace > 0)
     {
-      /* Space was freed — update global cache */
+      /* Space was freed — update global cache without disturbing any returning caller error. */
+      er_stack_push ();
       (void) oos_stats_add_bestspace (thread_p, vfid, &page_vpid, freespace);
+      er_stack_pop ();
     }
 
   if (freespace > OOS_DROP_FREE_SPACE)
     {
-      if (pending_hdr_updates != NULL)
+      for (oos_hdr_freespace_update &u : pending_hdr_updates)
 	{
-	  for (oos_hdr_freespace_update &u : *pending_hdr_updates)
+	  if (VPID_EQ (&u.vpid, &page_vpid))
 	    {
-	      if (VPID_EQ (&u.vpid, &page_vpid))
+	      u.freespace = freespace;
+	      return;
+	    }
+	}
+      if (pending_hdr_updates.size () < OOS_MAX_BATCHED_HDR_UPDATES)
+	{
+	  try
+	    {
+	      pending_hdr_updates.push_back ({ page_vpid, freespace });
+	    }
+	  catch (std::bad_alloc &)
+	    {
+	      /* Header best[] is a non-logged hint; never fail a reclaim over it. */
+	    }
+	}
+      else
+	{
+	  std::size_t min_idx = 0;
+	  for (std::size_t i = 1; i < pending_hdr_updates.size (); ++i)
+	    {
+	      if (pending_hdr_updates[i].freespace < pending_hdr_updates[min_idx].freespace)
 		{
-		  u.freespace = freespace;
-		  return;
+		  min_idx = i;
 		}
 	    }
-	  if (pending_hdr_updates->size () < OOS_MAX_BATCHED_HDR_UPDATES)
+	  if (pending_hdr_updates[min_idx].freespace < freespace)
 	    {
-	      try
-		{
-		  pending_hdr_updates->push_back ({ page_vpid, freespace });
-		}
-	      catch (std::bad_alloc &)
-		{
-		  /* Header best[] is a non-logged hint; never fail a reclaim over it. */
-		}
+	      pending_hdr_updates[min_idx] = { page_vpid, freespace };
 	    }
-	  else
-	    {
-	      std::size_t min_idx = 0;
-	      for (std::size_t i = 1; i < pending_hdr_updates->size (); ++i)
-		{
-		  if ((*pending_hdr_updates)[i].freespace < (*pending_hdr_updates)[min_idx].freespace)
-		    {
-		      min_idx = i;
-		    }
-		}
-	      if ((*pending_hdr_updates)[min_idx].freespace < freespace)
-		{
-		  (*pending_hdr_updates)[min_idx] = { page_vpid, freespace };
-		}
-	    }
-	  return;
 	}
-
-      /* Try to update header page best[] — conditional latch (zero wait) */
-      VPID hdr_vpid;
-      if (file_get_sticky_first_page (thread_p, vfid, &hdr_vpid) != NO_ERROR)
-	{
-	  return;
-	}
-
-      PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE,
-				     PGBUF_LATCH_WRITE, PGBUF_CONDITIONAL_LATCH);
-      if (hdr_page == NULL)
-	{
-	  /* Header is busy — defer update */
-	  er_clear ();
-	  return;
-	}
-
-      OOS_HDR_STATS *oos_hdr = oos_get_header_stats_ptr (thread_p, hdr_page);
-      if (oos_hdr != NULL)
-	{
-	  oos_stats_update_internal (thread_p, oos_hdr, &page_vpid, freespace);
-	  oos_hdr_page_set_dirty_unlogged (thread_p, hdr_page);
-	}
-
-      pgbuf_unfix_and_init (thread_p, hdr_page);
     }
 }
 
@@ -3873,7 +3854,7 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
  */
 static int
 oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std::vector<oos_chain_ref> &chain_out,
-			  oos_chunk_probe &head_probe_out)
+			  oos_chunk_probe &head_probe_out, const OOS_RECORD_HEADER *known_head_header = NULL)
 {
   chain_out.clear ();
 
@@ -3882,6 +3863,29 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
    * from looping forever. */
   std::size_t max_chunks = 1;
   int expected_index = 0;
+
+  if (known_head_header != NULL)
+    {
+      assert (known_head_header->chunk_index == 0);
+      head_probe_out = OOS_CHUNK_PRESENT;
+      max_chunks = (std::size_t) MAX (known_head_header->total_data_length, 0) / (std::size_t) (DB_PAGESIZE / 2) + 2;
+      try
+	{
+	  chain_out.push_back (ref);
+	}
+      catch (std::bad_alloc &)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (oos_chain_ref));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      if (OID_ISNULL (&known_head_header->next_chunk_oid))
+	{
+	  return NO_ERROR;
+	}
+      expected.head_oid = known_head_header->next_chunk_oid;
+      expected.identity_stamp = known_head_header->next_chunk_stamp;
+      expected_index = 1;
+    }
 
   while (true)
     {
@@ -3945,6 +3949,68 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
     }
 }
 
+static int
+oos_consume_test_reclaim_failure (THREAD_ENTRY *thread_p)
+{
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_acquire) == 0)
+    {
+      oos_Test_fail_reclaim_after_chunk_deletes.store (-1, std::memory_order_relaxed);
+      const int injected = oos_Test_fail_reclaim_error.load (std::memory_order_relaxed);
+      if (injected == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* The error pgbuf_timed_sleep leaves when a page latch wait times out. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, 0, "", "", 0);
+	}
+      else
+	{
+	  /* Messages without arguments only: er_set reads one argument per format specification. */
+	  assert (injected == ER_GENERIC_ERROR || injected == ER_CSS_PTHREAD_COND_TIMEDOUT);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected, 0);
+	}
+      return injected;
+    }
+  if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_relaxed) > 0)
+    {
+      oos_Test_fail_reclaim_after_chunk_deletes.fetch_sub (1, std::memory_order_relaxed);
+    }
+#else
+  (void) thread_p;
+#endif
+  return NO_ERROR;
+}
+
+static void
+oos_reclaim_finish_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &vpid, PAGE_PTR page_ptr,
+			 std::vector<VPID> *&emptied_vpids,
+			 std::vector<oos_hdr_freespace_update> &pending_hdr_updates)
+{
+  /* Update bestspace cache and record deferred header update — page now has more free space after delete */
+  oos_stats_record_delete (thread_p, page_ptr, &oos_vfid, pending_hdr_updates);
+
+  /* Report the page only when this delete emptied it: no reclaim can deallocate anything else,
+   * and a page empties at most once per delete, so this also keeps the list free of
+   * duplicates. */
+  oos_reclaim_add_if_emptied (oos_vfid, vpid, page_ptr);
+  if (emptied_vpids != NULL && spage_number_of_records (page_ptr) == 0)
+    {
+      try
+	{
+	  emptied_vpids->push_back (vpid);
+	}
+      catch (std::bad_alloc &)
+	{
+	  /* The candidate list is only the fast path; the file's emptied-page set already holds
+	   * the pages. Never fail a reclaim over it. */
+	  oos_warn ("dropping empty-page reclaim hints for file %d|%d: out of memory growing "
+		    "the candidate list; the next growth reclaims the pages",
+		    VFID_AS_ARGS (&oos_vfid));
+	  emptied_vpids->clear ();
+	  emptied_vpids = NULL;
+	}
+    }
+}
+
 /*
  * oos_delete_chain () - the OOS reclaimer: delete every chunk of a verified chain, tail first and the
  *   head last, with redo-only records (internal)
@@ -3980,71 +4046,10 @@ oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std:
  *       malformed and is rejected with ER_HEAP_OOS_CORRUPTED_RECORD before anything is modified.
  */
 static int
-oos_consume_test_reclaim_failure (THREAD_ENTRY *thread_p)
-{
-#if defined(CUBRID_UNIT_TEST_ENABLED)
-  if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_acquire) == 0)
-    {
-      oos_Test_fail_reclaim_after_chunk_deletes.store (-1, std::memory_order_relaxed);
-      const int injected = oos_Test_fail_reclaim_error.load (std::memory_order_relaxed);
-      if (injected == ER_LK_UNILATERALLY_ABORTED)
-	{
-	  /* The error pgbuf_timed_sleep leaves when a page latch wait times out. */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, 0, "", "", 0);
-	}
-      else
-	{
-	  /* Messages without arguments only: er_set reads one argument per format specification. */
-	  assert (injected == ER_GENERIC_ERROR || injected == ER_CSS_PTHREAD_COND_TIMEDOUT);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, injected, 0);
-	}
-      return injected;
-    }
-  if (oos_Test_fail_reclaim_after_chunk_deletes.load (std::memory_order_relaxed) > 0)
-    {
-      oos_Test_fail_reclaim_after_chunk_deletes.fetch_sub (1, std::memory_order_relaxed);
-    }
-#else
-  (void) thread_p;
-#endif
-  return NO_ERROR;
-}
-
-static void
-oos_reclaim_finish_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &vpid, PAGE_PTR page_ptr,
-			 std::vector<VPID> *&emptied_vpids,
-			 std::vector<oos_hdr_freespace_update> *pending_hdr_updates)
-{
-  /* Update bestspace cache and record deferred header update — page now has more free space after delete */
-  oos_stats_record_delete (thread_p, page_ptr, &oos_vfid, pending_hdr_updates);
-
-  /* Report the page only when this delete emptied it: no reclaim can deallocate anything else,
-   * and a page empties at most once per delete, so this also keeps the list free of
-   * duplicates. */
-  oos_reclaim_add_if_emptied (oos_vfid, vpid, page_ptr);
-  if (emptied_vpids != NULL && spage_number_of_records (page_ptr) == 0)
-    {
-      try
-	{
-	  emptied_vpids->push_back (vpid);
-	}
-      catch (std::bad_alloc &)
-	{
-	  /* The candidate list is only the fast path; the file's emptied-page set already holds
-	   * the pages. Never fail a reclaim over it. */
-	  oos_warn ("dropping empty-page reclaim hints for file %d|%d: out of memory growing "
-		    "the candidate list; the next growth reclaims the pages",
-		    VFID_AS_ARGS (&oos_vfid));
-	  emptied_vpids->clear ();
-	  emptied_vpids = NULL;
-	}
-    }
-}
-
-static int
 oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_ref &ref,
 		  std::vector<VPID> *emptied_vpids, oos_delete_outcome *outcome_out,
-		  std::vector<oos_hdr_freespace_update> *pending_hdr_updates)
+		  std::vector<oos_hdr_freespace_update> *pending_hdr_updates,
+		  const OOS_RECORD_HEADER *known_head_header)
 {
   *outcome_out = OOS_DELETE_OUTCOME_UNKNOWN;
 
@@ -4059,11 +4064,9 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
     }
 
   std::vector<oos_hdr_freespace_update> local_hdr_updates;
+  std::vector<oos_hdr_freespace_update> &hdr_updates = pending_hdr_updates != NULL
+      ? *pending_hdr_updates : local_hdr_updates;
   const bool owns_hdr_updates = (pending_hdr_updates == NULL);
-  if (owns_hdr_updates)
-    {
-      pending_hdr_updates = &local_hdr_updates;
-    }
   scope_exit hdr_flusher ([&] ()
   {
     if (owns_hdr_updates)
@@ -4072,12 +4075,15 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       }
   });
 
-  if (!FI_INSERTED (FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT))
+  OOS_RECORD_HEADER probed_head_header;
+  const OOS_RECORD_HEADER *head_hdr_for_walk = known_head_header;
+
+  if (head_hdr_for_walk == NULL && !FI_INSERTED (FI_TEST_OOS_RECLAIM_HEAD_FIX_TIMEOUT))
     {
       PAGE_PTR head_page = NULL;
-      OOS_RECORD_HEADER head_header;
       oos_chunk_probe head_probe = OOS_CHUNK_PAGE_GONE;
-      int error = oos_fix_expected_chunk (thread_p, ref, PGBUF_LATCH_WRITE, head_page, head_header, head_probe);
+      int error = oos_fix_expected_chunk (thread_p, ref, PGBUF_LATCH_WRITE, head_page, probed_head_header,
+					  head_probe);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -4091,16 +4097,16 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 	  return NO_ERROR;
 	}
 
-      if (head_header.chunk_index != 0)
+      if (probed_head_header.chunk_index != 0)
 	{
 	  pgbuf_unfix_and_init_after_check (thread_p, head_page);
 	  oos_error ("OOS reclaim rejected: chunk at oid={vol=%d,page=%d,slot=%d} has chunk_index=%d, expected 0",
-		     OID_AS_ARGS (&ref.head_oid), head_header.chunk_index);
+		     OID_AS_ARGS (&ref.head_oid), probed_head_header.chunk_index);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
 	  return ER_HEAP_OOS_CORRUPTED_RECORD;
 	}
 
-      if (OID_ISNULL (&head_header.next_chunk_oid))
+      if (OID_ISNULL (&probed_head_header.next_chunk_oid))
 	{
 	  scope_exit head_unfixer ([&] ()
 	  {
@@ -4125,7 +4131,7 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 	  pgbuf_set_dirty (thread_p, head_page, DONT_FREE);
 
 	  const VPID head_vpid = { ref.head_oid.pageid, ref.head_oid.volid };
-	  oos_reclaim_finish_page (thread_p, oos_vfid, head_vpid, head_page, emptied_vpids, pending_hdr_updates);
+	  oos_reclaim_finish_page (thread_p, oos_vfid, head_vpid, head_page, emptied_vpids, hdr_updates);
 
 	  oos_debug ("deleted single-chunk chain at oid={vol=%d,page=%d,slot=%d}", OID_AS_ARGS (&ref.head_oid));
 	  *outcome_out = OOS_DELETE_RECLAIMED;
@@ -4133,11 +4139,12 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 	}
 
       pgbuf_unfix_and_init (thread_p, head_page);
+      head_hdr_for_walk = &probed_head_header;
     }
 
   std::vector<oos_chain_ref> chain;
   oos_chunk_probe head_probe = OOS_CHUNK_PAGE_GONE;
-  int error = oos_collect_chain_prefix (thread_p, ref, chain, head_probe);
+  int error = oos_collect_chain_prefix (thread_p, ref, chain, head_probe, head_hdr_for_walk);
   if (error != NO_ERROR)
     {
       return error;
@@ -4162,7 +4169,7 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       {
 	if (page_modified)
 	  {
-	    oos_reclaim_finish_page (thread_p, oos_vfid, page_vpid, page_ptr, emptied_vpids, pending_hdr_updates);
+	    oos_reclaim_finish_page (thread_p, oos_vfid, page_vpid, page_ptr, emptied_vpids, hdr_updates);
 	    page_modified = false;
 	  }
 	pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
@@ -4198,7 +4205,7 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 	      if (page_modified)
 		{
 		  oos_reclaim_finish_page (thread_p, oos_vfid, page_vpid, page_ptr, emptied_vpids,
-					   pending_hdr_updates);
+					   hdr_updates);
 		  page_modified = false;
 		}
 	      pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
@@ -4243,7 +4250,7 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 				   && ! (i - 1 == 0 && head_fi_active));
       if (!next_same_page)
 	{
-	  oos_reclaim_finish_page (thread_p, oos_vfid, page_vpid, page_ptr, emptied_vpids, pending_hdr_updates);
+	  oos_reclaim_finish_page (thread_p, oos_vfid, page_vpid, page_ptr, emptied_vpids, hdr_updates);
 	  page_modified = false;
 	  pgbuf_unfix_and_init_after_check (thread_p, page_ptr);
 	  VPID_SET_NULL (&page_vpid);
@@ -4800,7 +4807,7 @@ class oos_reclaim_batch_context
 	  if (m_held_modified)
 	    {
 	      oos_reclaim_finish_page (m_thread_p, m_oos_vfid, m_held_vpid, m_held_page, m_emptied_vpids,
-				       &m_pending_hdr_updates);
+				       m_pending_hdr_updates);
 	      m_held_modified = false;
 	    }
 	  pgbuf_unfix_and_init_after_check (m_thread_p, m_held_page);
@@ -4854,7 +4861,7 @@ class oos_reclaim_batch_context
 	    {
 	      release_held_page ();
 	      return oos_delete_chain (m_thread_p, m_oos_vfid, ref, m_emptied_vpids, &outcome_out,
-				       &m_pending_hdr_updates);
+				       &m_pending_hdr_updates, &header);
 	    }
 	}
       else
@@ -4883,7 +4890,7 @@ class oos_reclaim_batch_context
 	    {
 	      pgbuf_unfix_and_init (m_thread_p, page_ptr);
 	      return oos_delete_chain (m_thread_p, m_oos_vfid, ref, m_emptied_vpids, &outcome_out,
-				       &m_pending_hdr_updates);
+				       &m_pending_hdr_updates, &header);
 	    }
 	  m_held_page = page_ptr;
 	  m_held_vpid = ref_vpid;

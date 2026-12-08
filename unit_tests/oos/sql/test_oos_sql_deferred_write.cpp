@@ -2475,31 +2475,58 @@ TEST_F (OosSqlDeferredWrite, SpilloverMixedOwnershipAndWideColumns)
 
 TEST_F (OosSqlDeferredWrite, UpdateOverEightColumnsDemotesAndReusesStubs)
 {
+  scope_exit drop_wide ([&] () noexcept
+  {
+    (void) exec_sql ("DROP TABLE IF EXISTS t_wide16");
+    (void) db_commit_transaction ();
+  });
   ASSERT_GE (exec_sql ("CREATE TABLE t_wide16 ("
 		       "id INT PRIMARY KEY, "
 		       "c1 VARCHAR(64), c2 VARCHAR(64), c3 VARCHAR(64), c4 VARCHAR(64), c5 VARCHAR(64), "
 		       "c6 VARCHAR(64), c7 VARCHAR(64), c8 VARCHAR(64), c9 VARCHAR(64), c10 VARCHAR(64), "
-		       "big1 VARCHAR(8000), big2 VARCHAR(8000), "
+		       "big1 BIT VARYING, big2 BIT VARYING, "
 		       "c11 INT, c12 INT, c13 INT)"), 0);
   ASSERT_GE (exec_sql ("INSERT INTO t_wide16 VALUES ("
 		       "1, 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', "
-		       "REPEAT('B', 6000), REPEAT('C', 6000), 11, 12, 13)"), 0);
+		       "CAST(REPEAT('B1', 6000) AS BIT VARYING), CAST(REPEAT('C2', 6000) AS BIT VARYING), "
+		       "11, 12, 13)"), 0);
   ASSERT_GE (exec_sql ("INSERT INTO t_wide16 VALUES ("
 		       "2, 'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'b9', 'b10', "
-		       "REPEAT('D', 6000), REPEAT('E', 6000), 21, 22, 23)"), 0);
+		       "CAST(REPEAT('D3', 6000) AS BIT VARYING), CAST(REPEAT('E4', 6000) AS BIT VARYING), "
+		       "21, 22, 23)"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
 
-  /* Update small columns only on row 1 (reusing both OOS stubs), and big2 on row 2. */
+  DB_QUERY_RESULT *oos_res = nullptr;
+  int has_oos = -1;
+  int oos_recs = -1;
+  ASSERT_EQ (show_heap_oos_query ("SHOW HEAP OOS OF t_wide16", &oos_res), NO_ERROR);
+  ASSERT_EQ (get_int_column (oos_res, COL_HAS_OOS_FILE, &has_oos), NO_ERROR);
+  ASSERT_EQ (get_int_column (oos_res, COL_OOS_NUM_RECS, &oos_recs), NO_ERROR);
+  db_query_end (oos_res);
+  EXPECT_EQ (has_oos, 1);
+  EXPECT_EQ (oos_recs, 4);
+
+  /* Update small columns only on row 1 (reusing both OOS stubs -> OOS record count stays 4). */
   ASSERT_GE (exec_sql ("UPDATE t_wide16 SET c1 = 'u1', c11 = 111 WHERE id = 1"), 0);
-  ASSERT_GE (exec_sql ("UPDATE t_wide16 SET big2 = REPEAT('F', 6500), c12 = 222 WHERE id = 2"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  oos_res = nullptr;
+  ASSERT_EQ (show_heap_oos_query ("SHOW HEAP OOS OF t_wide16", &oos_res), NO_ERROR);
+  ASSERT_EQ (get_int_column (oos_res, COL_OOS_NUM_RECS, &oos_recs), NO_ERROR);
+  db_query_end (oos_res);
+  EXPECT_EQ (oos_recs, 4);
+
+  ASSERT_GE (exec_sql ("UPDATE t_wide16 SET big2 = CAST(REPEAT('F5', 6500) AS BIT VARYING), "
+		       "c12 = 222 WHERE id = 2"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
 
   int matches = 0;
   ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_wide16 WHERE id = 1 AND c1 = 'u1' AND c11 = 111 "
-			       "AND big1 = REPEAT('B', 6000) AND big2 = REPEAT('C', 6000)", &matches), NO_ERROR);
+			       "AND big1 = CAST(REPEAT('B1', 6000) AS BIT VARYING) "
+			       "AND big2 = CAST(REPEAT('C2', 6000) AS BIT VARYING)", &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
   ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_wide16 WHERE id = 2 AND c12 = 222 "
-			       "AND big1 = REPEAT('D', 6000) AND big2 = REPEAT('F', 6500)", &matches), NO_ERROR);
+			       "AND big1 = CAST(REPEAT('D3', 6000) AS BIT VARYING) "
+			       "AND big2 = CAST(REPEAT('F5', 6500) AS BIT VARYING)", &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
 }
 
@@ -2509,6 +2536,11 @@ TEST_F (OosSqlDeferredWrite, UpdateScancacheOosPrepGateCachesAndResets)
   ownerless_copyarea plain_input;
   ASSERT_NO_FATAL_FAILURE (plain_input.set_up ());
 
+  scope_exit drop_forced ([&] () noexcept
+  {
+    (void) exec_sql ("DROP TABLE IF EXISTS t_oos_forced");
+    (void) db_commit_transaction ();
+  });
   ASSERT_GE (exec_sql ("CREATE TABLE t_oos_forced (id INT, payload BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
   DB_OBJECT *forced_cls = db_find_class ("t_oos_forced");
@@ -2558,11 +2590,24 @@ TEST_F (OosSqlDeferredWrite, UpdateScancacheOosPrepGateCachesAndResets)
   EXPECT_TRUE (OID_EQ (&scan_cache.oos_prep_class_oid, &plain_input.class_oid));
   EXPECT_FALSE (scan_cache.oos_prep_has_force_outline);
 
-  /* Second call on same class hits the scancache without resetting. */
-  needs_prep = true;
+  /* Second call on same class hits the scancache without recomputing from catalog: mutating the cached
+   * gate fields changes the returned answer and leaves the mutated cache values untouched. */
+  scan_cache.oos_prep_has_force_outline = true;
+  needs_prep = false;
   ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
 	     &needs_prep, &scan_cache), NO_ERROR);
-  EXPECT_FALSE (needs_prep);
+  EXPECT_TRUE (needs_prep);
+  EXPECT_TRUE (scan_cache.oos_prep_has_force_outline);
+
+  scan_cache.oos_prep_has_force_outline = false;
+  const REPR_ID saved_repr = scan_cache.oos_prep_repr_id;
+  scan_cache.oos_prep_repr_id = saved_repr + 1;
+  needs_prep = false;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_TRUE (needs_prep);
+  EXPECT_EQ (scan_cache.oos_prep_repr_id, saved_repr + 1);
+  scan_cache.oos_prep_repr_id = saved_repr;
 
   /* Switching to a FORCE_OUTLINE class replaces the cached gate and returns true. */
   needs_prep = false;

@@ -134,6 +134,8 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
       return NO_ERROR;
     }
 
+  /* Changing oos_storage does not allocate a new repr_id; correctness relies on scan_cache lifetime
+   * (single request under schema locks) and reset_oos_prep () on root-class updates/deletes. */
   if (scan_cache != nullptr && OID_EQ (&scan_cache->oos_prep_class_oid, class_oid))
     {
       *needs_preparation = (or_rep_id (record) != scan_cache->oos_prep_repr_id)

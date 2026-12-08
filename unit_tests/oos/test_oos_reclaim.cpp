@@ -133,6 +133,24 @@ namespace
     pgbuf_set_dirty (thread_p, page_ptr, FREE);
   }
 
+  /* Rewrites a chunk's link fields in place, unlogged: forges a chain whose chunks share one page. */
+  void
+  forge_link (const OID &oid, int chunk_index, const OID &next_oid, const LOG_LSA &next_stamp)
+  {
+    VPID vpid = {oid.pageid, oid.volid};
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+    ASSERT_NE (page_ptr, nullptr);
+    RECDES rec;
+    ASSERT_EQ (spage_get_record (thread_p, page_ptr, oid.slotid, &rec, PEEK), S_SUCCESS);
+    OOS_RECORD_HEADER header;
+    std::memcpy (&header, rec.data, OOS_RECORD_HEADER_SIZE);
+    header.chunk_index = chunk_index;
+    header.next_chunk_oid = next_oid;
+    header.next_chunk_stamp = next_stamp;
+    std::memcpy (rec.data, &header, OOS_RECORD_HEADER_SIZE);
+    pgbuf_set_dirty (thread_p, page_ptr, FREE);
+  }
+
   int g_fail_stops = 0;
   int g_fail_stop_error = NO_ERROR;
 
@@ -516,6 +534,65 @@ TEST_F (OosReclaimTest, BatchIntentFailStopsAtExactChunkAndRerunFinishes)
     {
       EXPECT_FALSE (chunk_is_present (singles[i][0])) << "single-chunk " << i;
     }
+}
+
+TEST_F (OosReclaimTest, ForgedSamePageChainsAreReclaimedTailFirstAndTheRerunFinishes)
+{
+  std::vector<std::vector<oos_chain_ref>> s (4);
+  for (int i = 0; i < 4; ++i)
+    {
+      insert_chain (oos_vfid, 1, s[i]);
+      ASSERT_EQ (s[i][0].head_oid.pageid, s[0][0].head_oid.pageid);
+    }
+  /* chain X = s0 -> s1, chain Y = s2 -> s3, all on one page */
+  forge_link (s[1][0].head_oid, 1, oid_Null_oid, NULL_LSA);
+  forge_link (s[0][0].head_oid, 0, s[1][0].head_oid, s[1][0].identity_stamp);
+  forge_link (s[3][0].head_oid, 1, oid_Null_oid, NULL_LSA);
+  forge_link (s[2][0].head_oid, 0, s[3][0].head_oid, s[3][0].identity_stamp);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  std::vector<VPID> emptied;
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[0][0], &emptied, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  EXPECT_FALSE (chunk_is_present (s[0][0]));
+  EXPECT_FALSE (chunk_is_present (s[1][0]));
+  EXPECT_TRUE (chunk_is_present (s[2][0])) << "chain X's reclaim touched chain Y";
+  EXPECT_TRUE (chunk_is_present (s[3][0]));
+  EXPECT_TRUE (emptied.empty ());
+
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  EXPECT_EQ (oos_delete (thread_p, oos_vfid, s[2][0], NULL, NULL), ER_GENERIC_ERROR);
+  er_clear ();
+  EXPECT_TRUE (chunk_is_present (s[2][0]));
+  EXPECT_FALSE (chunk_is_present (s[3][0]));
+
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[2][0], &emptied, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
+  ASSERT_EQ (emptied.size (), 1u);
+  EXPECT_EQ (emptied[0].pageid, s[2][0].head_oid.pageid);
+}
+
+TEST_F (OosReclaimTest, BatchStaleStampOnTheHeldPageDeletesNothingTheStampDoesNotName)
+{
+  std::vector<std::vector<oos_chain_ref>> s (3);
+  for (int i = 0; i < 3; ++i)
+    {
+      insert_chain (oos_vfid, 1, s[i]);
+      ASSERT_EQ (s[i][0].head_oid.pageid, s[0][0].head_oid.pageid);
+    }
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+  oos_chain_ref stale_of_s1 = s[1][0];
+  stale_of_s1.identity_stamp.offset++;
+  const OID owner = OID_INITIALIZER;
+  log_sysop_start (thread_p);
+  ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test",
+  { s[0][0], stale_of_s1, s[2][0] }), NO_ERROR);
+  log_sysop_commit (thread_p);
+  EXPECT_FALSE (chunk_is_present (s[0][0]));
+  EXPECT_TRUE (chunk_is_present (s[1][0])) << "a stale stamp on the held page deleted another chunk";
+  EXPECT_FALSE (chunk_is_present (s[2][0]));
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[1][0], NULL, NULL), NO_ERROR);
 }
 
 int

@@ -3111,10 +3111,6 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
 	{
 	  att->is_fixed = 0;
 	  att->location = i - n_fixed;
-	  if (att->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE)
-	    {
-	      rep->has_oos_force_outline = 1;
-	    }
 	}
     }
 
