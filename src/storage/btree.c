@@ -8711,10 +8711,18 @@ exit_on_error:
  * key (out)	      : the key, NULL when the index holds no visible non-NULL key; the caller clears it
  * find_min_key (in)  : nonzero for the smallest key, zero for the largest
  */
+static int btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
+					       int max_keys);
+
 int
 xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
 {
-  return btree_find_min_or_max_key (thread_p, btid, key, find_min_key);
+  /* the optimizer asks while it compiles, for an estimate it can do without: read past at most this many keys
+   * this transaction cannot see -- a few leaf pages -- instead of the whole run a long insert of another
+   * transaction leaves at the end of the index (MIN () and MAX () read on, for an answer) */
+  const int max_keys = 1000;
+
+  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, max_keys);
 }
 
 /*
@@ -22643,14 +22651,16 @@ error:
 }
 
 /*
- * btree_find_min_or_max_key () -
+ * btree_find_min_or_max_key_internal () - the smallest or largest visible non-NULL key (its first column)
  *   return: NO_ERROR
  *   btid(in):
- *   key(in):
+ *   key(out): the key, NULL when there is none -- or none among the first max_keys keys
  *   find_min_key(in):
+ *   max_keys(in): the most keys to read from the end before giving up; 0 = no limit
  */
-int
-btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+static int
+btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
+				    int max_keys)
 {
   VPID root_vpid;
   PAGE_PTR root_page_ptr = NULL;
@@ -22661,6 +22671,7 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
   BTREE_SCAN btree_scan, *BTS;
   int ret = NO_ERROR;
   MVCC_SNAPSHOT *mvcc_snapshot;
+  int keys_read = 0;
 
   if (key == NULL)
     {
@@ -22777,6 +22788,13 @@ btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
 	    }
 	}
 
+      if (max_keys > 0 && ++keys_read >= max_keys)
+	{
+	  /* the end of the index is a run of keys this transaction cannot see: give up, the key stays NULL */
+	  is_visible = false;
+	  break;
+	}
+
       ret = btree_find_next_index_record (thread_p, BTS);
       if (ret != NO_ERROR)
 	{
@@ -22820,6 +22838,16 @@ exit_on_error:
   ret = (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
 
   goto end;
+}
+
+/*
+ * btree_find_min_or_max_key () - the smallest or largest visible non-NULL key, read until one is found (MIN () and
+ *				   MAX () through an index)
+ */
+int
+btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
+{
+  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, 0);
 }
 
 /*

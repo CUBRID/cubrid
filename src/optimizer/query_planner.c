@@ -18188,11 +18188,11 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 		   * statistics were gathered may lie there (histogram_get_stale_upper_selectivity ()) */
 		  QO_CURRENT_ROWS_ARG cr = { env, lhs };
 		  bool hi_unbounded = (op_type == PT_BETWEEN_GE_INF || op_type == PT_BETWEEN_GT_INF);
-		  double stale_sel;
+		  double stale_sel = selectivity;
 
+		  /* the estimate it returns holds the range's part among the old values as well: it replaces this one */
 		  if (histogram_get_stale_upper_selectivity (lhs, arg1_db_value, hi_unbounded ? NULL : arg2_db_value,
-							     hi_unbounded, qo_column_live_extent, &cr, &stale_sel)
-		      && stale_sel > selectivity)
+							     hi_unbounded, qo_column_live_extent, &cr, &stale_sel))
 		    {
 		      selectivity = stale_sel;
 		    }
