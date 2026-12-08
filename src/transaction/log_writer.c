@@ -1509,7 +1509,8 @@ logwr_archive_active_log (void)
       goto error;
     }
 
-  fileio_dismount (NULL, vdes);
+  /* Synchronized above with its error checked. */
+  fileio_dismount_without_fsync (NULL, vdes);
   vdes = NULL_VOLDES;
 
   if (prm_get_bool_value (PRM_ID_LOG_BACKGROUND_ARCHIVING) && bg_arv_info->vdes != NULL_VOLDES)
