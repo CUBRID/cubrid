@@ -9035,6 +9035,7 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	    }
 	}
 
+    wait_again:
       /* make sure at least flush will feed us with bcb's. */
       // before migration of the page_flush_daemon it was a try_wakeup, check if still needed
       pgbuf_wakeup_page_flush_daemon (thread_p);
@@ -9100,6 +9101,15 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 		  goto retry;
 		}
 	      goto end;
+	    }
+
+	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT && thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED
+	      && logtb_is_current_active (thread_p) == false)
+	    {
+	      /* rollback, postpone operation, etc. must not fail by the timeout. like latch waits (pgbuf_timed_sleep),
+	       * wait again. the thread is still in the waiter queue and the entry lock is held as for the first wait. */
+	      pgbuf_make_latch_timeout (&to, pgbuf_latch_timeout_msecs);
+	      goto wait_again;
 	    }
 
 	  /* no victim was assigned. an interrupt or shutdown wakeup may have changed the status after the timeout. */
