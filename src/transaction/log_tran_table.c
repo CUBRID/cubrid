@@ -140,7 +140,8 @@ static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_create_btid_unique_stats (THREAD_E
 									const BTID * btid);
 static int logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static bool logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid);
-static int logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static int logtb_tran_collect_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_sort_unique_stats_by_btid (LOG_TRAN_BTID_UNIQUE_STATS * list);
 static int logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static int logtb_tran_apply_locked_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static int logtb_tran_log_locked_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
@@ -3729,6 +3730,7 @@ logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
   BTID_COPY (&unique_stats->btid, btid);
   unique_stats->deleted = false;
   unique_stats->locked_global_stats = NULL;
+  unique_stats->lock_next = NULL;
 
   /* init transaction local statistics */
   unique_stats->tran_stats.num_keys = 0;
@@ -4040,7 +4042,7 @@ struct log_2pc_unique_stats_pack
  * args(in/out)	    : cursor (LOG_2PC_UNIQUE_STATS_PACK), moved past the packed entry
  *
  * Note: An index the transaction deleted, or whose counts did not change, is left out: the commit applies nothing
- *	 for it (logtb_tran_find_next_unique_stats_func).
+ *	 for it (logtb_tran_collect_unique_stats_func).
  */
 static int
 logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
@@ -4225,31 +4227,23 @@ logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, con
   return NO_ERROR;
 }
 
-/* cursor of logtb_tran_find_next_unique_stats_func */
-typedef struct log_tran_unique_stats_cursor LOG_TRAN_UNIQUE_STATS_CURSOR;
-struct log_tran_unique_stats_cursor
-{
-  const BTID *after;		/* the index to find must follow this one; NULL to find the first */
-  LOG_TRAN_BTID_UNIQUE_STATS *next;	/* the first such index found so far */
-};
-
 /*
- * logtb_tran_find_next_unique_stats_func () - find, in BTID order, the next index whose statistics the commit adds to
- *					       the global statistics
+ * logtb_tran_collect_unique_stats_func () - put an index whose statistics the commit adds to the global statistics
+ *					     on the list to lock
  *
  * return	    : NO_ERROR
  * thread_p(in)	    :
  * data(in)	    : unique statistics of an index (LOG_TRAN_BTID_UNIQUE_STATS)
- * args(in/out)	    : cursor (LOG_TRAN_UNIQUE_STATS_CURSOR)
+ * args(in/out)	    : head of the list (LOG_TRAN_BTID_UNIQUE_STATS **)
  *
  * Note: An index the transaction deleted, or whose counts did not change, is skipped: the commit applies nothing
  *	 for it.
  */
 static int
-logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
+logtb_tran_collect_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
-  LOG_TRAN_UNIQUE_STATS_CURSOR *cursor = (LOG_TRAN_UNIQUE_STATS_CURSOR *) args;
+  LOG_TRAN_BTID_UNIQUE_STATS **list = (LOG_TRAN_BTID_UNIQUE_STATS **) args;
   const LOG_UNIQUE_STATS *delta = &unique_stats->tran_stats;
 
   if (unique_stats->deleted || (delta->num_oids == 0 && delta->num_nulls == 0 && delta->num_keys == 0))
@@ -4257,17 +4251,61 @@ logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, voi
       return NO_ERROR;
     }
 
-  if (cursor->after != NULL && btree_compare_btids (&unique_stats->btid, (void *) cursor->after) <= 0)
-    {
-      return NO_ERROR;
-    }
-
-  if (cursor->next == NULL || btree_compare_btids (&unique_stats->btid, &cursor->next->btid) < 0)
-    {
-      cursor->next = unique_stats;
-    }
+  unique_stats->lock_next = *list;
+  *list = unique_stats;
 
   return NO_ERROR;
+}
+
+/*
+ * logtb_tran_sort_unique_stats_by_btid () - sort a list of indexes in BTID order (merge sort, no allocation)
+ *
+ * return	    : head of the sorted list
+ * list(in)	    : list linked by lock_next
+ */
+static LOG_TRAN_BTID_UNIQUE_STATS *
+logtb_tran_sort_unique_stats_by_btid (LOG_TRAN_BTID_UNIQUE_STATS * list)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *slow, *fast, *second, *merged, **tail;
+
+  if (list == NULL || list->lock_next == NULL)
+    {
+      return list;
+    }
+
+  /* split in halves */
+  slow = list;
+  fast = list->lock_next;
+  while (fast != NULL && fast->lock_next != NULL)
+    {
+      slow = slow->lock_next;
+      fast = fast->lock_next->lock_next;
+    }
+  second = slow->lock_next;
+  slow->lock_next = NULL;
+
+  list = logtb_tran_sort_unique_stats_by_btid (list);
+  second = logtb_tran_sort_unique_stats_by_btid (second);
+
+  merged = NULL;
+  tail = &merged;
+  while (list != NULL && second != NULL)
+    {
+      if (btree_compare_btids (&list->btid, &second->btid) <= 0)
+	{
+	  *tail = list;
+	  list = list->lock_next;
+	}
+      else
+	{
+	  *tail = second;
+	  second = second->lock_next;
+	}
+      tail = &(*tail)->lock_next;
+    }
+  *tail = (list != NULL) ? list : second;
+
+  return merged;
 }
 
 /*
@@ -4282,30 +4320,23 @@ logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, voi
  *	 record is appended does not keep the mutex meanwhile. The entries are locked in BTID order, because two
  *	 commits may hold several each. An index whose entry cannot be locked is left out; the other indexes are still
  *	 locked. logtb_tran_log_locked_global_unique_stats must follow, also when this fails, to unlock them.
- *	 Each step looks for the next index in the whole hash: a transaction changes few unique indexes.
+ *	 The indexes are collected in one pass over the hash and sorted without allocation, so a commit over many
+ *	 indexes (e.g. many partitions) does not keep the first entries locked for a scan per index.
  */
 static int
 logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
-  LOG_TRAN_UNIQUE_STATS_CURSOR cursor;
+  LOG_TRAN_BTID_UNIQUE_STATS *list = NULL;
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = NULL;
   GLOBAL_UNIQUE_STATS *stats = NULL;
   int error_code = NO_ERROR;
 
-  cursor.after = NULL;
-  while (true)
-    {
-      cursor.next = NULL;
-      (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_find_next_unique_stats_func,
-			     &cursor);
-      unique_stats = cursor.next;
-      if (unique_stats == NULL)
-	{
-	  break;
-	}
-      cursor.after = &unique_stats->btid;
+  (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_collect_unique_stats_func, &list);
+  list = logtb_tran_sort_unique_stats_by_btid (list);
 
+  for (unique_stats = list; unique_stats != NULL; unique_stats = unique_stats->lock_next)
+    {
       assert (unique_stats->locked_global_stats == NULL);
 
       /* an index whose statistics are cached is still there (see logtb_unique_stats_index_exists) */
@@ -4505,8 +4536,7 @@ logtb_tran_check_not_locked_hash_func (THREAD_ENTRY * thread_p, void *data, void
 static void
 logtb_tran_log_locked_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
-  (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_log_locked_delta_hash_func,
-			 NULL);
+  (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_log_locked_delta_hash_func, NULL);
 }
 
 /*
@@ -6146,11 +6176,13 @@ logtb_log_global_unique_stats (THREAD_ENTRY * thread_p, GLOBAL_UNIQUE_STATS * st
  *   oid_delta (in) : the delta of oids that will be added
  *   null_delta (in) : the delta of nulls that will be added
  *   key_delta (in) : the delta of keys that will be added
- *   log (in) : true if we need to log the changes
+ *
+ * Note: it does not log the change. Recovery and index removal use it; a commit logs its changes through
+ *	 logtb_tran_log_locked_global_unique_stats.
  */
 int
 logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid, long long oid_delta,
-					   long long null_delta, long long key_delta, bool log)
+					   long long null_delta, long long key_delta)
 {
   int error_code = NO_ERROR;
   GLOBAL_UNIQUE_STATS *stats = NULL;
@@ -6171,16 +6203,7 @@ logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid,
   num_nulls = stats->unique_stats.num_nulls + null_delta;
   num_keys = stats->unique_stats.num_keys + key_delta;
 
-  if (log)
-    {
-      LOG_UNIQUE_STATS new_stats;
-
-      new_stats.num_oids = num_oids;
-      new_stats.num_nulls = num_nulls;
-      new_stats.num_keys = num_keys;
-      logtb_log_global_unique_stats (thread_p, stats, btid, oid_delta, null_delta, key_delta, &new_stats);
-    }
-  else if (!LSA_ISNULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa))
+  if (!LSA_ISNULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa))
     {
       /* Here we assume that we are at recovery stage */
       LSA_COPY (&stats->last_log_lsa, &log_Gl.unique_stats_table.curr_rcv_rec_lsa);

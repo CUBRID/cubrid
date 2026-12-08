@@ -404,6 +404,7 @@ struct log_tran_btid_unique_stats
    * entry whose mutex this transaction holds and the statistics it stored there */
   struct global_unique_stats *locked_global_stats;
   LOG_UNIQUE_STATS applied_stats;
+  struct log_tran_btid_unique_stats *lock_next;	/* next index in BTID order to lock at commit */
 };
 
 enum count_optim_state
@@ -1274,7 +1275,7 @@ extern int logtb_get_global_unique_stats (THREAD_ENTRY * thread_p, BTID * btid, 
 extern int logtb_rv_update_global_unique_stats_by_abs (THREAD_ENTRY * thread_p, BTID * btid, long long num_oids,
 						       long long num_nulls, long long num_keys);
 extern int logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, BTID * btid, long long oid_delta,
-						      long long null_delta, long long key_delta, bool log);
+						      long long null_delta, long long key_delta);
 extern int logtb_delete_global_unique_stats (THREAD_ENTRY * thread_p, BTID * btid);
 extern int logtb_reflect_global_unique_stats_to_btree (THREAD_ENTRY * thread_p);
 extern int logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes);

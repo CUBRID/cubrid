@@ -11334,8 +11334,7 @@ logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, void *data, vo
   /* We can update the statistics. */
   error_code =
     logtb_update_global_unique_stats_by_delta (thread_p, &unique_stats->btid, unique_stats->tran_stats.num_oids,
-					       unique_stats->tran_stats.num_nulls, unique_stats->tran_stats.num_keys,
-					       false);
+					       unique_stats->tran_stats.num_nulls, unique_stats->tran_stats.num_keys);
 
   return error_code;
 }
