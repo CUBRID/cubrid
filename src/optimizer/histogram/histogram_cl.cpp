@@ -758,6 +758,7 @@ struct bind_refresh_ctx
   std::vector<bind_refresh_spec> specs;
   std::vector<std::pair<DB_OBJECT *, bool>> checked;	/* class, and whether its check succeeded */
   bool failed;			/* a scratch allocation failed: refresh nothing */
+  bool aborted;			/* a check ended the transaction (a deadlock victim, the server down): price nothing */
 };
 
 /* counts the checks of this client that asked the server: a class cache may have changed at each. A statement
@@ -840,6 +841,13 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
   bind_refresh_generation++;
   if (!ok)
     {
+      if (ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()) || ER_IS_SERVER_DOWN_ERROR (er_errid ()))
+	{
+	  /* the request ended the transaction, and the abort emptied the workspace: the statement must fail with
+	   * this error, not go on in the next transaction (CBRD-28653). Keep the error and price nothing */
+	  ctx->aborted = true;
+	  return false;
+	}
       /* the statistics are optional here as they are to the optimizer: price with what the copies hold */
       er_clear ();
     }
@@ -939,6 +947,11 @@ bind_refresh_class_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *
 	      || !bind_refresh_check_class (ctx, c->info.name.db_object))
 	    {
 	      spec.refreshed = false;
+	    }
+	  if (ctx->aborted)
+	    {
+	      *continue_walk = PT_STOP_WALK;
+	      return node;
 	    }
 	}
       ctx->specs.push_back (spec);
@@ -1073,13 +1086,14 @@ static void
 bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
 {
   ctx.failed = false;
+  ctx.aborted = false;
   (void) parser_walk_tree (parser, statement, bind_refresh_priced_walk, &ctx, NULL, NULL);
   if (ctx.failed || ctx.priced.empty ())
     {
       return;
     }
   (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
-  if (ctx.failed || ctx.specs.empty ())
+  if (ctx.failed || ctx.aborted || ctx.specs.empty ())
     {
       return;
     }
@@ -4080,6 +4094,11 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   bind_refresh_ctx refresh;
 
   bind_refresh_histograms (parser, statement, refresh, memo);
+  if (refresh.aborted)
+    {
+      /* the error of the abort is left set for the caller's statement to fail with */
+      return false;
+    }
 
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
