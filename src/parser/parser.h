@@ -378,6 +378,7 @@ extern "C"
   extern int pt_check_unique_names (PARSER_CONTEXT * parser, const PT_NODE * p);
 
   extern PT_NODE *pt_gather_constraints (PARSER_CONTEXT * parser, PT_NODE * tree);
+  extern PT_NODE *pt_split_alter_add_index (PARSER_CONTEXT * parser, PT_NODE * alter);
   extern int pt_check_set_count_set (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2);
   extern int pt_get_expression_count (PT_NODE * node);
 
