@@ -240,6 +240,7 @@ extern void db_drop_all_statements (DB_SESSION * session);
 #if !defined (SERVER_MODE)
 extern PARSER_CONTEXT *db_get_parser (DB_SESSION * session);
 extern int db_ensure_server_info (PARSER_CONTEXT * parser, int server_info_bits);
+extern int db_get_statement_datetime (DB_VALUE * result_datetime);
 #endif /* !defined (SERVER_MODE) */
 extern DB_NODE *db_get_statement (DB_SESSION * session, int id);
 extern DB_SESSION *db_make_session_for_one_statement_execution (FILE * file);
@@ -272,6 +273,8 @@ extern int db_drop_attribute_internal (DB_OBJECT * classobj, const char *name);
 extern DB_SESSION *db_open_buffer_local (const char *buffer);
 extern void db_prepared_tree_free_all (void);
 extern int db_compile_statement_local (DB_SESSION * session);
+extern unsigned int db_compile_environment_version (void);
+extern void db_clear_bind_values (DB_SESSION * session);
 extern int db_execute_statement_local (DB_SESSION * session, int stmt, DB_QUERY_RESULT ** result);
 extern int db_open_buffer_and_compile_first_statement (const char *CSQL_query, DB_QUERY_ERROR * query_error,
 						       int include_oid, DB_SESSION ** session, int *stmt_no);
@@ -291,8 +294,7 @@ extern int db_col_optimize (DB_COLLECTION * col);
 extern int db_get_connect_status (void);
 extern void db_set_connect_status (int status);
 #endif
-extern int db_set_otmpl_timestamps (DB_OTMPL * otmpl);
-extern int db_update_otmpl_timestamp (DB_OTMPL * otmpl);
-extern int db_update_obj_timestamp (DB_OBJECT * obj);
+extern int db_put_otmpl_timestamps (DB_OTMPL * otmpl, bool is_new);
+extern int db_put_obj_timestamps (DB_OBJECT * obj, bool is_new);
 
 #endif /* _DB_H_ */

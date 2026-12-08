@@ -4532,6 +4532,10 @@ pt_show_binopcode (PT_OP_TYPE n)
       return "estimated_data_length";
     case PT_ESTIMATED_DATA_FREE:
       return "estimated_data_free";
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      return "class_last_analyzed_by_oid";
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      return "class_stats_strategy_by_oid";
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       return "sensitivity_label_grade_level";
     case PT_EVALUATE_VARIABLE:
@@ -4937,6 +4941,81 @@ pt_gather_constraints (PARSER_CONTEXT * parser, PT_NODE * node)
 
 error:
   return NULL;
+}
+
+/*
+ * pt_split_alter_add_index () - move the indexes of an ALTER ... ADD clause to a PT_ADD_INDEX_CLAUSE
+ *   return: the last clause of the result: alter itself, or the index clause linked after it
+ *   parser(in): parser context
+ *   alter(in/out): PT_ALTER clause that pt_gather_constraints () has processed
+ *
+ * Note: PT_ADD_ATTR_MTHD does not create indexes and PT_ADD_INDEX_CLAUSE adds only indexes, so an ADD clause whose
+ *       definition list contains an index is turned into PT_ADD_INDEX_CLAUSE when it has nothing else, and is split
+ *       otherwise. The new index clause is linked right after alter, so it is checked and executed after the columns
+ *       and constraints of the same clause are added.
+ */
+PT_NODE *
+pt_split_alter_add_index (PARSER_CONTEXT * parser, PT_NODE * alter)
+{
+  PT_NODE *index_clause = NULL;
+  PT_NODE *index = NULL;
+  PT_NODE *spec = NULL;
+
+  assert (alter != NULL && alter->node_type == PT_ALTER);
+
+  if (alter->info.alter.code != PT_ADD_ATTR_MTHD || alter->info.alter.create_index == NULL)
+    {
+      return alter;
+    }
+
+  if (alter->info.alter.alter_clause.attr_mthd.attr_def_list == NULL
+      && alter->info.alter.alter_clause.attr_mthd.mthd_def_list == NULL
+      && alter->info.alter.alter_clause.attr_mthd.mthd_file_list == NULL
+      && alter->info.alter.constraint_list == NULL && alter->info.alter.super.resolution_list == NULL)
+    {
+      alter->info.alter.code = PT_ADD_INDEX_CLAUSE;
+      index_clause = alter;
+    }
+  else
+    {
+      index_clause = parser_new_node (parser, PT_ALTER);
+      if (index_clause == NULL)
+	{
+	  PT_ERRORm (parser, alter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  return alter;
+	}
+
+      index_clause->line_number = alter->line_number;
+      index_clause->column_number = alter->column_number;
+      index_clause->buffer_pos = alter->buffer_pos;
+      index_clause->info.alter.code = PT_ADD_INDEX_CLAUSE;
+      index_clause->info.alter.entity_type = alter->info.alter.entity_type;
+      index_clause->info.alter.entity_name = parser_copy_tree (parser, alter->info.alter.entity_name);
+      index_clause->info.alter.create_index = alter->info.alter.create_index;
+      alter->info.alter.create_index = NULL;
+
+      index_clause->next = alter->next;
+      alter->next = index_clause;
+    }
+
+  /* each index of ALTER TABLE ... ADD INDEX is defined on the altered table */
+  for (index = index_clause->info.alter.create_index; index != NULL; index = index->next)
+    {
+      spec = parser_new_node (parser, PT_SPEC);
+      if (spec == NULL)
+	{
+	  PT_ERRORm (parser, alter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  break;
+	}
+
+      spec->info.spec.entity_name = parser_copy_tree (parser, alter->info.alter.entity_name);
+      spec->info.spec.only_all = PT_ONLY;
+      spec->info.spec.meta_class = PT_CLASS;
+
+      index->info.index.indexed_class = spec;
+    }
+
+  return index_clause;
 }
 
 /*
@@ -12867,6 +12946,20 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_nulstring (parser, q, " sensitivity_label_grade_level(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_last_analyzed_by_oid(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      break;
+
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_nulstring (parser, q, " class_stats_strategy_by_oid(");
       q = pt_append_varchar (parser, q, r1);
       q = pt_append_nulstring (parser, q, ")");
       break;

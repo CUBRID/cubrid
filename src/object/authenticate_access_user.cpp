@@ -42,6 +42,8 @@
  */
 
 static MOP au_make_user (const char *name);
+static char *au_make_upper_case_name (const char *name);
+static MOP au_find_user_with_purpose (const char *upper_case_name, bool for_update);
 static int au_add_direct_groups (DB_SET *new_groups, DB_VALUE *value);
 static int au_compute_groups (MOP member, const char *name);
 static int au_add_member_internal (MOP group, MOP member, int new_user);
@@ -69,10 +71,7 @@ au_find_user (const char *user_name)
   int error = NO_ERROR;
   DB_VALUE user_val;
   const char *qp1 = "select [%s] from [%s] where [name] = '%s' using index none";
-  MOP user_class;
   char *upper_case_name;
-  size_t upper_case_name_size;
-  DB_VALUE user_name_string;
   AU_USER_CACHE *user_cache = nullptr;
 
   if (user_name == NULL)
@@ -99,14 +98,11 @@ au_find_user (const char *user_name)
 
   user = NULL;
 
-  upper_case_name_size = intl_identifier_upper_string_size (user_name);
-  upper_case_name = (char *) malloc (upper_case_name_size + 1);
+  upper_case_name = au_make_upper_case_name (user_name);
   if (upper_case_name == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, upper_case_name_size);
       return NULL;
     }
-  intl_identifier_upper (user_name, upper_case_name);
 
   user_cache = Au_cache.find_user_cache_by_name (upper_case_name);
   if (user_cache)
@@ -127,12 +123,7 @@ au_find_user (const char *user_name)
    * if the query processing resources are all used up at the moment.
    * This is primarily of importance during logging in.
    */
-  user_class = db_find_class (CT_USER_NAME);
-  if (user_class)
-    {
-      db_make_string (&user_name_string, upper_case_name);
-      user = obj_find_unique (user_class, "name", &user_name_string, AU_FETCH_READ);
-    }
+  user = au_find_user_with_purpose (upper_case_name, false);
   error = er_errid ();
 
   if (error != NO_ERROR)
@@ -201,6 +192,98 @@ exit:
 }
 
 /*
+ * au_make_upper_case_name - Make a copy of a name in upper case.
+ *
+ *   return: the copy, which the caller frees, or NULL with an error set
+ *   name(in): name
+ */
+static char *
+au_make_upper_case_name (const char *name)
+{
+  size_t upper_case_name_size;
+  char *upper_case_name;
+
+  upper_case_name_size = intl_identifier_upper_string_size (name);
+  upper_case_name = (char *) malloc (upper_case_name_size + 1);
+  if (upper_case_name == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, upper_case_name_size);
+      return NULL;
+    }
+  intl_identifier_upper (name, upper_case_name);
+
+  return upper_case_name;
+}
+
+/*
+ * au_find_user_with_purpose - Find a user object by name.
+ *
+ *   return: user object, or NULL with an error set
+ *   upper_case_name(in): name in upper case
+ *   for_update(in): true for an X_Lock, false for an S_Lock
+ */
+static MOP
+au_find_user_with_purpose (const char *upper_case_name, bool for_update)
+{
+  MOP user_class;
+  DB_VALUE user_name_string;
+
+  user_class = db_find_class (AU_USER_CLASS_NAME);
+  if (user_class == NULL)
+    {
+      return NULL;
+    }
+
+  db_make_string (&user_name_string, upper_case_name);
+  return obj_find_unique (user_class, "name", &user_name_string, for_update ? AU_FETCH_WRITE : AU_FETCH_READ);
+}
+
+/*
+ * au_find_user_to_update - Find a user object by name for updating.
+ *
+ *   return: error code
+ *   user_name(in): name
+ *   user(out): user object
+ *
+ * Note:  the user found is X_Locked right after the lookup, not when the
+ *        statement changes it later
+ */
+int
+au_find_user_to_update (const char *user_name, MOP *user)
+{
+  int error = NO_ERROR;
+  char *upper_case_name;
+  int save;
+
+  *user = NULL;
+
+  upper_case_name = au_make_upper_case_name (user_name);
+  if (upper_case_name == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+
+  AU_SAVE_AND_DISABLE (save);
+  *user = au_find_user_with_purpose (upper_case_name, true);
+  AU_RESTORE (save);
+  if ((*user) == NULL)
+    {
+      error = er_errid ();
+      assert (error != NO_ERROR);
+      if (error == ER_OBJ_OBJECT_NOT_FOUND)
+	{
+	  error = ER_AU_INVALID_USER;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, user_name);
+	}
+    }
+
+  free_and_init (upper_case_name);
+
+  return error;
+}
+
+/*
  * au_find_user_to_drop - Find a user object by name for dropping.
  *
  *   return: error code
@@ -215,10 +298,7 @@ au_find_user_to_drop (const char *user_name, MOP *user)
 {
   int error = NO_ERROR;
   bool existed;
-  MOP user_class;
   char *upper_case_name = NULL;
-  size_t upper_case_name_size;
-  DB_VALUE user_name_string;
 
   *user = NULL;
 
@@ -230,36 +310,16 @@ au_find_user_to_drop (const char *user_name, MOP *user)
       goto exit;
     }
 
-  upper_case_name_size = intl_identifier_upper_string_size (user_name);
-  upper_case_name = (char *) malloc (upper_case_name_size + 1);
+  upper_case_name = au_make_upper_case_name (user_name);
   if (upper_case_name == NULL)
     {
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, upper_case_name_size);
-      goto exit;
-    }
-  intl_identifier_upper (user_name, upper_case_name);
-
-  /* find the user object */
-  user_class = db_find_class (AU_USER_CLASS_NAME);
-  if (user_class == NULL)
-    {
-      error = er_errid ();
-      assert (error != NO_ERROR);
+      ASSERT_ERROR_AND_SET (error);
       goto exit;
     }
 
-  db_make_string (&user_name_string, upper_case_name);
-  *user = obj_find_unique (user_class, "name", &user_name_string, AU_FETCH_WRITE);
-  if ((*user) == NULL)
+  error = au_find_user_to_update (user_name, user);
+  if (error != NO_ERROR)
     {
-      error = er_errid ();
-      assert (error != NO_ERROR);
-      if (error == ER_OBJ_OBJECT_NOT_FOUND)
-	{
-	  error = ER_AU_INVALID_USER;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, user_name);
-	}
       goto exit;
     }
 
@@ -372,14 +432,10 @@ au_make_user (const char *name)
 	}
       else
 	{
-	  int name_size;
-
 	  user = obj_create (uclass);
-	  name_size = intl_identifier_upper_string_size (name);
-	  lname = (char *) malloc (name_size + 1);
+	  lname = au_make_upper_case_name (name);
 	  if (lname)
 	    {
-	      intl_identifier_upper (name, lname);
 	      db_make_string (&value, lname);
 	      error = obj_set (user, "name", &value);
 	      free_and_init (lname);
@@ -444,7 +500,7 @@ au_make_user (const char *name)
 		  db_make_null (&value);
 		  obj_set (user, "comment", &value);
 
-		  au_set_new_timestamps (user);
+		  db_put_obj_timestamps (user, true);
 		}
 	    }
 	  else
@@ -1051,11 +1107,6 @@ au_add_member_internal (MOP group, MOP member, int new_user)
 	}
     }
 
-  if (error == NO_ERROR)
-    {
-      error = au_update_timestamps (member);
-    }
-
   AU_RESTORE (save);
   return (error);
 }
@@ -1153,11 +1204,6 @@ au_drop_member (MOP group, MOP member)
 	  set_free (groups);
 	}
       set_free (member_groups);
-    }
-
-  if (error == NO_ERROR)
-    {
-      error = au_update_timestamps (member);
     }
 
   AU_RESTORE (save);
@@ -1407,7 +1453,6 @@ au_drop_user (MOP user)
 		    {
 		      db_make_set (&value, new_groups);
 		      obj_set (auser, "groups", &value);
-		      error = au_update_timestamps (auser);
 		    }
 
 		  if (new_groups)
