@@ -5330,7 +5330,7 @@ pt_is_collection_of_type (const PT_NODE * node, const PT_TYPE_ENUM collection_ty
 }
 
 /*
- * pt_list_takes_eq_rule () - whether the values of a [NOT] IN, = ANY or = ALL list are typed as left = value is
+ * pt_list_takes_eq_rule () - whether the values of a [NOT] IN, = or <> SOME or ALL list are typed as left = value is
  *  return	: true for those operators with a scalar left side
  *  op(in)	: the operator
  *  arg1(in)	: left side
@@ -5344,6 +5344,8 @@ pt_list_takes_eq_rule (PT_OP_TYPE op, const PT_NODE * arg1)
     case PT_IS_NOT_IN:
     case PT_EQ_SOME:
     case PT_EQ_ALL:
+    case PT_NE_SOME:
+    case PT_NE_ALL:
       break;
     default:
       return false;
@@ -5372,7 +5374,7 @@ pt_list_takes_eq_rule (PT_OP_TYPE op, const PT_NODE * arg1)
  * pt_in_list_eq_rule_elements () - the elements of a list that are typed as left = element is
  *  return	: the elements when the operator takes the rule (pt_list_takes_eq_rule ()) and the list holds only
  *		  host variables and, with a column on the left side, constants that = compares with it, else NULL
- *  expr(in)	: the [NOT] IN, = ANY or = ALL expression
+ *  expr(in)	: the [NOT] IN, = or <> SOME or ALL expression
  *  arg1(in)	: left side
  *  arg2(in)	: the list, a value or a constructor with a host variable
  */
