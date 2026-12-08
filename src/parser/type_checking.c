@@ -6674,6 +6674,41 @@ pt_is_symmetric_type (const PT_TYPE_ENUM type_enum)
 }
 
 /*
+ * pt_is_string_argument () - CBRD-28629: whether every signature of the operator that has the argument (0 for the
+ *   first) takes a string there: type checking casts there an operand it could not type into a string
+ */
+bool
+pt_is_string_argument (const PT_OP_TYPE op, const int arg_index)
+{
+  EXPRESSION_DEFINITION def;
+  if (arg_index < 0 || arg_index > 2 || !pt_get_expression_definition (op, &def))
+    {
+      return false;
+    }
+  bool has_argument = false;
+  for (int i = 0; i < def.overloads_count; i++)
+    {
+      const EXPRESSION_SIGNATURE *sig = &def.overloads[i];
+      const PT_ARG_TYPE *arg = arg_index == 0 ? &sig->arg1_type : arg_index == 1 ? &sig->arg2_type : &sig->arg3_type;
+      if (arg->type == pt_arg_type::NORMAL && arg->val.type == PT_TYPE_NONE)
+	{
+	  /* a signature without the argument (the one-argument LTRIM, FROM_UNIXTIME without a format) */
+	  continue;
+	}
+      const bool takes_string = arg->type == pt_arg_type::NORMAL ? PT_IS_CHAR_STRING_TYPE (arg->val.type)
+	: arg->type == pt_arg_type::GENERIC && (arg->val.generic_type == PT_GENERIC_TYPE_STRING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_STRING_VARYING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_CHAR);
+      if (!takes_string)
+	{
+	  return false;
+	}
+      has_argument = true;
+    }
+  return has_argument;
+}
+
+/*
  * pt_is_symmetric_op () -
  *   return:
  *   op(in):
@@ -8724,8 +8759,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       /* a PT_CTE node is actually a union between two queries */
     case PT_CTE:
 
-      /* check if union can be folded */
-      do_fold = pt_check_union_is_foldable (parser, node);
+      /* check if union can be folded. A typing pass that must not fold (donot_fold) leaves it, as it leaves a SELECT
+       * with a false WHERE above: the name binding of a derived table types its query that way to take the columns
+       * of the derived table from its select list, which a set operation folded into a value no longer has, so a
+       * column of a derived table whose operands are all empty was "not defined" (CBRD-28644) */
+      do_fold = sc_info->donot_fold ? STATEMENT_SET_FOLD_NOTHING : pt_check_union_is_foldable (parser, node);
       if (do_fold != STATEMENT_SET_FOLD_NOTHING)
 	{
 	  node = pt_fold_union (parser, node, do_fold);
