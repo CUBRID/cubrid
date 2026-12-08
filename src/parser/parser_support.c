@@ -3883,9 +3883,10 @@ pt_set_correlation_level (PARSER_CONTEXT * parser, PT_NODE * subquery, int level
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
+      /* an operand is a scope of its own, one level deeper than the set operation (as name resolution counts it) */
       subquery->info.query.correlation_level = level;
-      pt_set_correlation_level (parser, subquery->info.query.q.union_.arg1, level);
-      pt_set_correlation_level (parser, subquery->info.query.q.union_.arg2, level);
+      pt_set_correlation_level (parser, subquery->info.query.q.union_.arg1, level + 1);
+      pt_set_correlation_level (parser, subquery->info.query.q.union_.arg2, level + 1);
       break;
 
     default:

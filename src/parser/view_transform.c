@@ -308,6 +308,8 @@ static PUSHABLE_TYPE mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE *
 static PUSHABLE_TYPE mq_is_removable_select_list (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * mainquery);
 static void pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_NODE * term_list,
 			       FIND_ID_TYPE type);
+static void pt_copypush_terms_helper (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_NODE * term_list,
+				      FIND_ID_TYPE type, int corr_increment);
 static int mq_copypush_sargable_terms_dblink (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
 					      PT_NODE * new_query, FIND_ID_INFO * infop);
 static int mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec,
@@ -5000,8 +5002,19 @@ pt_find_only_name_id (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* simply give up when we find query in predicate refer QA fixed/fderiv3.sql:line165 */
-      infop->out.others_found = true;
+      /* a subquery is pushed as a value of an enclosing query: it must read a column of an enclosing query but none
+       * of this query (correlation level > 1), and give the same result when it runs again in each query it is
+       * pushed into (pt_is_result_reuse_safe ()).  An uncorrelated one is not pushed, since it would keep the
+       * references of a view from sharing one result (CBRD-27351). */
+      *continue_walk = PT_LIST_WALK;
+      if (node->info.query.correlation_level <= 1 || !pt_is_result_reuse_safe (parser, node))
+	{
+	  infop->out.others_found = true;
+	}
+      else
+	{
+	  infop->out.correlated_found = true;
+	}
       break;
 
     case PT_METHOD_CALL:
@@ -5217,6 +5230,24 @@ pt_remove_cast_wrap_for_dblink (PARSER_CONTEXT * parser, PT_NODE * old_node, voi
 static void
 pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_NODE * term_list, FIND_ID_TYPE type)
 {
+  /* the derived table is one scope deeper than the query of the terms */
+  pt_copypush_terms_helper (parser, spec, query, term_list, type, 1);
+}
+
+/*
+ * pt_copypush_terms_helper () - pt_copypush_terms () for a query corr_increment scopes deeper than the terms
+ *   return:
+ *   parser(in):
+ *   spec(in):
+ *   query(in):
+ *   term_list(in):
+ *   type(in):
+ *   corr_increment(in): the number of scopes the terms move down, each operand of a set operation being one more
+ */
+static void
+pt_copypush_terms_helper (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_NODE * term_list,
+			  FIND_ID_TYPE type, int corr_increment)
+{
   PT_NODE *push_term_list;
   PARSER_VARCHAR *rewritten = NULL;
   PARSER_VARCHAR *pushed_pred, *query_str, *col_list;
@@ -5240,6 +5271,9 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
 	  push_term_list =
 	    mq_lambda (parser, push_term_list, spec->info.spec.as_attr_list, query->info.query.q.select.list);
 	}
+
+      /* a subquery of the terms reads the enclosing queries from corr_increment scopes deeper */
+      push_term_list = mq_bump_correlation_level (parser, push_term_list, corr_increment, 1);
 
       /* copy and put it in query's search condition */
       if (pt_has_aggregate (parser, query))
@@ -5334,8 +5368,10 @@ pt_copypush_terms (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query, PT_
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      (void) pt_copypush_terms (parser, spec, query->info.query.q.union_.arg1, term_list, type);
-      (void) pt_copypush_terms (parser, spec, query->info.query.q.union_.arg2, term_list, type);
+      (void) pt_copypush_terms_helper (parser, spec, query->info.query.q.union_.arg1, term_list, type,
+				       corr_increment + 1);
+      (void) pt_copypush_terms_helper (parser, spec, query->info.query.q.union_.arg2, term_list, type,
+				       corr_increment + 1);
       break;
 
     default:
@@ -6836,9 +6872,10 @@ mq_clear_or_derived_marks (PT_NODE * term)
  * 3. term check
  *  - on_cond term
  *  - nullable-term of outer join spec
- *  - query in predicate(term)
+ *  - query in predicate(term) that is uncorrelated, reads a column of the main query, or may give
+ *    a different result in each run
  *  - method in predicate(term)
- *  - correlated column with aggregation in predicate(term)
+ *  - correlated column or query with aggregation in predicate(term)
  *  - OID column
  *
  * 4. select_list of subquery which is matched to term check
@@ -6988,8 +7025,9 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 
       if (push_correlated_cnt)
 	{
-	  /* set correlation level */
-	  if (subquery->info.query.correlation_level == 0)
+	  /* set correlation level: a pushed term may read a query closer than the one the derived table read */
+	  if (subquery->info.query.correlation_level == 0
+	      || subquery->info.query.correlation_level > statement->info.query.correlation_level + 1)
 	    {
 	      pt_set_correlation_level (parser, subquery, statement->info.query.correlation_level + 1);
 	    }
