@@ -3028,7 +3028,7 @@ disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid, c
     }
 
   for (stab_pageid = volheader->stab_first_page;
-       stab_pageid < volheader->stab_first_page + volheader->stab_npages && unit_idx < n_units;
+       stab_pageid - volheader->stab_first_page < volheader->stab_npages && unit_idx < n_units;
        stab_pageid++)
     {
       VPID vpid_stab;
@@ -3158,7 +3158,7 @@ STATIC_INLINE void
 disk_stab_cache_store_unit (VOLID volid, PAGEID stab_pageid, int unit_offset, DISK_STAB_UNIT value)
 {
   DISK_STAB_SNAPSHOT *snap;
-  int unit_index;
+  INT64 unit_index;
 
   if (disk_Cache == NULL || volid < 0 || volid > LOG_MAX_DBVOLID)
     {
@@ -3178,8 +3178,8 @@ disk_stab_cache_store_unit (VOLID volid, PAGEID stab_pageid, int unit_offset, DI
       return;
     }
 
-  unit_index = (stab_pageid - (DISK_VOLHEADER_PAGE + 1)) * DISK_STAB_PAGE_UNITS_COUNT + unit_offset;
-  if (unit_index < 0 || unit_index >= snap->n_units)
+  unit_index = (INT64) (stab_pageid - (DISK_VOLHEADER_PAGE + 1)) * (INT64) DISK_STAB_PAGE_UNITS_COUNT + unit_offset;
+  if (unit_index < 0 || unit_index >= (INT64) snap->n_units)
     {
       assert (false);
       disk_stab_cache_invalidate_vol (volid);

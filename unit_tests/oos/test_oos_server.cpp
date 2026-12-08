@@ -2219,7 +2219,7 @@ TEST (OosServerTest, ConcurrentSectorReserveUnreserveAndOosReadsStayConsistent)
     reader_reads[1].load (std::memory_order_acquire),
   };
 
-  for (int iter = 0; iter < 15; iter++)
+  for (int iter = 0; iter < 60; iter++)
     {
       VFID churn_vfid = VFID_INITIALIZER;
       ASSERT_EQ (oos_create_file (thread_p, churn_vfid), NO_ERROR);
@@ -2238,6 +2238,14 @@ TEST (OosServerTest, ConcurrentSectorReserveUnreserveAndOosReadsStayConsistent)
       ASSERT_EQ (oos_remove_file (thread_p, churn_vfid), NO_ERROR);
       ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
       EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oid.volid, oid.pageid), DISK_INVALID);
+
+      if (iter >= 14
+	  && (reader_errors.load (std::memory_order_acquire) != 0
+	      || (reader_reads[0].load (std::memory_order_acquire) > reads_before[0]
+		  && reader_reads[1].load (std::memory_order_acquire) > reads_before[1])))
+	{
+	  break;
+	}
     }
 
   const int reads_after[2] =
