@@ -649,6 +649,20 @@ enum log_recvphase
 };
 typedef enum log_recvphase LOG_RECVPHASE;
 
+#if defined (SERVER_MODE)
+/* who a transaction is, copied out of its descriptor: the descriptor is given to another client once this one leaves */
+typedef struct log_tran_client_names LOG_TRAN_CLIENT_NAMES;
+struct log_tran_client_names
+{
+  char db_user[LOG_USERNAME_MAX];
+  char host_name[CUB_MAXHOSTNAMELEN];
+  char program_name[PATH_MAX];
+  int process_id;
+  int client_id;		/* of its connection */
+  bool can_abort;		/* an active transaction of an ordinary client */
+};
+#endif /* SERVER_MODE */
+
 /* stores global statistics for a unique btree */
 typedef struct global_unique_stats GLOBAL_UNIQUE_STATS;
 struct global_unique_stats
@@ -1199,17 +1213,6 @@ extern void logtb_rv_read_only_map_undo_tdes (THREAD_ENTRY * thread_p,
 					      const std::function < void (const log_tdes &) > map_func);
 extern void logtb_find_smallest_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa);
 #if defined (SERVER_MODE)
-/* who a transaction is, copied out of its descriptor: the descriptor is given to another client once this one leaves */
-typedef struct log_tran_client_names LOG_TRAN_CLIENT_NAMES;
-struct log_tran_client_names
-{
-  char db_user[LOG_USERNAME_MAX];
-  char host_name[CUB_MAXHOSTNAMELEN];
-  char program_name[PATH_MAX];
-  int process_id;
-  int client_id;		/* of its connection */
-  bool can_abort;		/* an active transaction of an ordinary client */
-};
 extern int logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA * head_lsa);
 extern int logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID * mvccid);
 extern bool logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
