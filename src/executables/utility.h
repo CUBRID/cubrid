@@ -1096,6 +1096,7 @@ typedef struct _ha_config
 #define CREATE_LOG_PATH_L                       "log-path"
 #define CREATE_LOBFILE_PATH_S                       'B'
 #define CREATE_LOBFILE_PATH_L                       "lobfile-base-path"
+#define CREATE_LOB_PATH_L                           "lob-base-path"	/* the old name of CREATE_LOBFILE_PATH_L */
 #define CREATE_SERVER_NAME_S                    10105
 #define CREATE_SERVER_NAME_L                    "server-name"
 #define CREATE_REPLACE_S                        'r'
@@ -1152,6 +1153,8 @@ typedef struct _ha_config
 #define COPY_LOBFILE_PATH_L				"lobfile-base-path"
 #define COPY_COPY_LOBFILE_PATH_S			10308
 #define COPY_COPY_LOBFILE_PATH_L			"copy-lobfile-path"
+#define COPY_LOB_PATH_L					"lob-base-path"	/* the old names of the two above */
+#define COPY_COPY_LOB_PATH_L				"copy-lob-path"
 
 /* deletedb option list */
 #define DELETE_OUTPUT_FILE_S                    'o'
