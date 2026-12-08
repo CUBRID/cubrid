@@ -209,6 +209,7 @@ static int mmddyyyyhhmissms (const DB_DATETIME * datetime, char *buf, int buflen
 static char *host_var_name (unsigned int custom_print);
 #endif
 static bool pt_check_current_value_by_oid (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_check_class_stats_by_oid_arg (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_table_compatible_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_info, int *continue_walk);
 static int pt_table_compatible (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * spec);
 static TABLE_INFO *pt_table_info_alloc (void);
@@ -8216,6 +8217,104 @@ pt_operand_retyped (const REGU_VARIABLE * const *operand, int n_operands, const 
   return false;
 }
 
+/* CBRD-28629: NVL, IFNULL, COALESCE and NVL2 return an operand converted into the node's domain
+ * (pt_decide_branch_casts) */
+static bool
+pt_is_branch_cast_op (int opcode)
+{
+  return opcode == T_NVL || opcode == T_IFNULL || opcode == T_COALESCE || opcode == T_NVL2;
+}
+
+/*
+ * pt_pair_operand_args () - CBRD-28629: the argument of each operand of an operator node and its position, paired in
+ *   order as pt_operand_retyped () pairs them; false for other shapes
+ */
+static bool
+pt_pair_operand_args (REGU_VARIABLE * const *operand, int n_operands, const PT_NODE * node, const PT_NODE ** paired,
+		      int *position)
+{
+  const PT_NODE *arg[3] = { node->info.expr.arg1, node->info.expr.arg2, node->info.expr.arg3 };
+  int next = 0;
+  for (int i = 0; i < n_operands; i++)
+    {
+      paired[i] = NULL;
+      if (operand[i] == NULL)
+	{
+	  continue;
+	}
+      while (next < 3 && arg[next] == NULL)
+	{
+	  next++;
+	}
+      if (next == 3)
+	{
+	  return false;
+	}
+      paired[i] = arg[next];
+      position[i] = next++;
+    }
+  while (next < 3 && arg[next] == NULL)
+    {
+      next++;
+    }
+  return next == 3;
+}
+
+/*
+ * pt_retyped_string_domain () - CBRD-28629: the string type checking gave an operand whose value the bind type
+ *   signature made a number or a date (MAX or FIRST_VALUE over t.s + ?, a derived table column over it), in the
+ *   collation type checking gave it; NULL for any other operand
+ */
+static TP_DOMAIN *
+pt_retyped_string_domain (const REGU_VARIABLE * operand, const PT_NODE * arg)
+{
+  /* an analytic function's final select list reads the function through a pointer */
+  while (arg != NULL && arg->node_type == PT_NODE_POINTER)
+    {
+      arg = arg->info.pointer.node;
+    }
+  if (arg == NULL || !PT_IS_CHAR_STRING_TYPE (arg->type_enum) || pt_is_enforced_collation_cast (arg)
+      || !pt_regu_domain_is_fixed (operand) || operand->original_domain != NULL || operand->vfetch_to != NULL)
+    {
+      return NULL;
+    }
+  const DB_TYPE type = TP_DOMAIN_TYPE (operand->domain);
+  if (type == DB_TYPE_NULL || type == DB_TYPE_VARIABLE || TP_IS_CHAR_TYPE (type))
+    {
+      return NULL;
+    }
+  const int collation = arg->data_type != NULL ? arg->data_type->info.data_type.collation_id : LANG_SYS_COLLATION;
+  TP_DOMAIN *string = tp_domain_resolve (DB_TYPE_VARCHAR, NULL, TP_FLOATING_PRECISION_VALUE, 0, NULL, collation);
+  return string != NULL && tp_value_find_converter (type, string, DOMAIN_CONVERT_ASSIGN) != NULL ? string : NULL;
+}
+
+/*
+ * pt_read_retyped_strings () - CBRD-28629: an operand pt_retyped_string_domain () names converts on its fetch into that
+ *   string at an argument every signature of the operator takes as a string, as an operand type checking could not
+ *   type is cast there (LENGTH, CONCAT, LPAD over MAX of t.s + ?); the other arguments read its value as it is, and
+ *   an operand a node returns is converted once, by the node (pt_decide_node_domain)
+ */
+static void
+pt_read_retyped_strings (REGU_VARIABLE * regu, const PT_NODE * node)
+{
+  ARITH_TYPE *arith = regu->value.arithptr;
+  REGU_VARIABLE *operand[3] = { arith->leftptr, arith->rightptr, arith->thirdptr };
+  const PT_NODE *paired[3];
+  int position[3];
+  if (pt_is_branch_cast_op (arith->opcode) || !pt_pair_operand_args (operand, 3, node, paired, position))
+    {
+      return;
+    }
+  for (int i = 0; i < 3; i++)
+    {
+      TP_DOMAIN *string = operand[i] != NULL ? pt_retyped_string_domain (operand[i], paired[i]) : NULL;
+      if (string != NULL && pt_is_string_argument (node->info.expr.op, position[i]))
+	{
+	  pt_set_operand_conversion (operand[i], string, DOMAIN_CONVERT_ASSIGN);
+	}
+    }
+}
+
 /* CBRD-27583: the name a session variable read or assignment carries in its first argument */
 static const char *
 pt_session_variable_name (PARSER_CONTEXT * parser, PT_NODE * expr)
@@ -8706,6 +8805,12 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
       return;
     }
   const DOMAIN_CTX context = domain_late_bind_context (arith->opcode);
+  /* CBRD-28629: an operand pt_retyped_string_domain () names takes part in the domain of a node that returns it as the
+   * string type checking typed it, the type the client reads the node in */
+  const PT_NODE *paired[3] = { NULL, NULL, NULL };
+  int position[3];
+  const bool by_declared_string = pt_is_branch_cast_op (arith->opcode)
+    && pt_pair_operand_args (operand, n_value_operands, node, paired, position);
   DOMAIN_OPERAND operands[3];
   int n = 0;
   for (int i = 0; i < n_value_operands; i++)
@@ -8718,7 +8823,8 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
 	{
 	  return;
 	}
-      const TP_DOMAIN *domain = operand[i]->domain;
+      const TP_DOMAIN *declared = by_declared_string ? pt_retyped_string_domain (operand[i], paired[i]) : NULL;
+      const TP_DOMAIN *domain = declared != NULL ? declared : operand[i]->domain;
       const DB_TYPE type = TP_DOMAIN_TYPE (domain);
       operands[n] = DOMAIN_OPERAND
       {
@@ -8909,13 +9015,17 @@ pt_check_cast_wrap_domain (PARSER_CONTEXT * parser, const REGU_VARIABLE * regu, 
 /*
  * pt_function_reader_domain () - CBRD-27583: the domain a reader of an aggregate's or an analytic function's
  *   value takes: the decided one where type checking left the result type to the argument's value, the parse tree's
- *   string type in the decided collation where it left only the collation (GROUP_CONCAT over a bind), the parse
- *   tree's otherwise - an AVG over an INTEGER bind decides INTEGER and yields a DOUBLE
+ *   string type in the decided collation where it left only the collation (GROUP_CONCAT over a bind), the decided
+ *   one where it left the collation of a string type the argument's value made another type (FIRST_VALUE over
+ *   t.s + ? : a DOUBLE for a number, a DATE for a date, NULL for a BIT, whose row raises), the parse tree's
+ *   otherwise - an AVG over an INTEGER bind decides INTEGER and yields a DOUBLE
  */
 static TP_DOMAIN *
 pt_function_reader_domain (TP_DOMAIN * parse_tree, TP_DOMAIN * decided)
 {
-  if (decided == NULL || TP_DOMAIN_TYPE (parse_tree) == DB_TYPE_VARIABLE)
+  if (decided == NULL || TP_DOMAIN_TYPE (parse_tree) == DB_TYPE_VARIABLE
+      || (TP_DOMAIN_COLLATION_FLAG (parse_tree) != TP_DOMAIN_COLL_NORMAL
+	  && !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (decided))))
     {
       return decided != NULL ? decided : parse_tree;
     }
@@ -8923,13 +9033,26 @@ pt_function_reader_domain (TP_DOMAIN * parse_tree, TP_DOMAIN * decided)
   return collated != NULL ? collated : parse_tree;
 }
 
-/* CBRD-27583: a MIN / MAX over an operand its regu retyped, whose values the function keeps as they are */
+/*
+ * CBRD-27583: a MIN / MAX over an operand its regu retyped, whose values the function keeps as they are;
+ * CBRD-28629: FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG and LEAD copy their operand's values too, over a string type
+ * checking gave it that the bind type signature made a number or a date (t.s + ?)
+ */
 static bool
 pt_extreme_operand_retyped (FUNC_CODE function, const TP_DOMAIN * compiled, const REGU_VARIABLE * operand)
 {
-  return (function == PT_MIN || function == PT_MAX) && operand->domain != NULL
-    && TP_DOMAIN_TYPE (operand->domain) != DB_TYPE_NULL
-    && TP_DOMAIN_TYPE (operand->domain) != TP_DOMAIN_TYPE (compiled);
+  if (operand->domain == NULL || TP_DOMAIN_TYPE (operand->domain) == DB_TYPE_NULL
+      || TP_DOMAIN_TYPE (operand->domain) == TP_DOMAIN_TYPE (compiled))
+    {
+      return false;
+    }
+  if (function == PT_MIN || function == PT_MAX)
+    {
+      return true;
+    }
+  return (function == PT_FIRST_VALUE || function == PT_LAST_VALUE || function == PT_NTH_VALUE || function == PT_LAG
+	  || function == PT_LEAD) && TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (compiled))
+    && !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (operand->domain)) && TP_DOMAIN_TYPE (operand->domain) != DB_TYPE_VARIABLE;
 }
 
 /*
@@ -11506,6 +11629,47 @@ pt_check_current_value_by_oid (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_check_class_stats_by_oid_arg () - Checks that the argument of class_last_analyzed_by_oid and
+ *	  class_stats_strategy_by_oid is _db_class.class_of, as pt_check_current_value_by_oid () checks its own
+ *	  The functions are internal: only the db_class and information_schema.tables view specs call them. The
+ *	  server fixes the page of the OID, and a class_of value is in the root heap, whose pages are not freed.
+ *   return: true if the argument is class_of of a _db_class scan; otherwise, false with an error set
+ *   parser(in):
+ *   node(in): the node to check
+ */
+static bool
+pt_check_class_stats_by_oid_arg (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *arg = node->info.expr.arg1;
+  SYMBOL_INFO *symbols;
+  TABLE_INFO *table_info = NULL;
+  PT_NODE *entity = NULL;
+
+  /* the spec of the argument may be in an enclosing scope, as in a correlated subquery */
+  if (arg->node_type == PT_NAME && !PT_IS_OID_NAME (arg)
+      && pt_str_compare (arg->info.name.original, "class_of", CASE_INSENSITIVE) == 0)
+    {
+      for (symbols = parser->symbols; symbols != NULL && table_info == NULL; symbols = symbols->stack)
+	{
+	  table_info = pt_find_table_info (arg->info.name.spec_id, symbols->table_info);
+	}
+    }
+  if (table_info != NULL && table_info->class_spec != NULL)
+    {
+      entity = table_info->class_spec->info.spec.flat_entity_list;
+    }
+
+  if (entity == NULL || entity->next != NULL || entity->info.name.db_object != sm_find_class (CT_CLASS_NAME))
+    {
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_ALLOWED_HERE,
+		  pt_show_binopcode (node->info.expr.op));
+      return false;
+    }
+
+  return true;
+}
+
+/*
  * pt_to_regu_variable () - converts a parse expression tree to regu_variables
  *   return:
  *   parser(in):
@@ -12173,7 +12337,9 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		       || node->info.expr.op == PT_ESTIMATED_AVG_ROW_LENGTH
 		       || node->info.expr.op == PT_ESTIMATED_DATA_LENGTH
 		       || node->info.expr.op == PT_ESTIMATED_DATA_FREE
-		       || node->info.expr.op == PT_SENSITIVITY_LABEL_GRADE_LEVEL)
+		       || node->info.expr.op == PT_SENSITIVITY_LABEL_GRADE_LEVEL
+		       || node->info.expr.op == PT_CLASS_LAST_ANALYZED_BY_OID
+		       || node->info.expr.op == PT_CLASS_STATS_STRATEGY_BY_OID)
 		{
 		  r1 = NULL;
 		  r2 = pt_to_regu_variable (parser, node->info.expr.arg1, unbox);
@@ -13467,6 +13633,20 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		  /* else: no scan context (e.g., INSERT VALUES), flag not needed */
 		  break;
 
+		case PT_CLASS_LAST_ANALYZED_BY_OID:
+		case PT_CLASS_STATS_STRATEGY_BY_OID:
+		  if (!pt_check_class_stats_by_oid_arg (parser, node))
+		    {
+		      break;
+		    }
+		  regu = pt_make_regu_arith (r1, r2, NULL, node->info.expr.op == PT_CLASS_LAST_ANALYZED_BY_OID
+					     ? T_CLASS_LAST_ANALYZED_BY_OID : T_CLASS_STATS_STRATEGY_BY_OID, domain);
+		  if (parser->parent_proc_xasl != NULL)
+		    {
+		      XASL_SET_FLAG (parser->parent_proc_xasl, XASL_NO_FIXED_SCAN);
+		    }
+		  break;
+
 		case PT_EXEC_STATS:
 		  regu = pt_make_regu_arith (r1, r2, r3, T_EXEC_STATS, domain);
 		  break;
@@ -13555,6 +13735,7 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		}
 	      if (regu != NULL && regu->type == TYPE_INARITH)
 		{
+		  pt_read_retyped_strings (regu, node);
 		  pt_decide_node_domain (regu, node);
 		  pt_check_nvl_null_domain (parser, regu, node);
 		  pt_check_cast_wrap_domain (parser, regu, node);
@@ -23850,7 +24031,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	}
 
       if (select_node->info.query.order_by && xasl && xasl->spec_list && xasl->spec_list->indexptr
-	  && xasl->spec_list->indexptr->orderby_skip)
+	  && xasl->spec_list->indexptr->orderby_skip && plan && qo_plan_skip_orderby (plan))
 	{
 	  if (DETAILED_DUMP (level))
 	    {
@@ -23889,7 +24070,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	{
 	  qo_plan_lite_print (plan, fp, 0);
 	  if (select_node->info.query.order_by && xasl && xasl->spec_list && xasl->spec_list->indexptr
-	      && xasl->spec_list->indexptr->orderby_skip)
+	      && xasl->spec_list->indexptr->orderby_skip && qo_plan_skip_orderby (plan))
 	    {
 	      fprintf (fp, "\n skip ORDER BY\n");
 	    }
@@ -24963,6 +25144,8 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
     {
       return NULL;
     }
+  /* the statement runs on the remote; keep the local transaction's lock timeout */
+  xasl->proc.insert.wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
 
   PT_NODE *server_spec = spec->info.spec.remote_server_name;
   PT_DBLINK_INFO *pdblink = &(server_spec->info.dblink_table);
@@ -25383,6 +25566,8 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   insert = &xasl->proc.insert;
+  /* the local SELECT runs under the transaction's lock timeout, as in a local INSERT ... SELECT */
+  insert->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
 
   /* remote sink: connection info resolved by pt_resolve_server_names */
   entity_name = into_spec->info.spec.entity_name;
@@ -25699,6 +25884,7 @@ pt_to_delete_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   del = &xasl->proc.delete_;
+  del->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
   del->classes = NULL;
   del->num_classes = 0;
 
@@ -25914,6 +26100,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   upd = &xasl->proc.update;
+  upd->wait_msecs = XASL_WAIT_MSECS_NOCHANGE;
   upd->classes = NULL;
   upd->num_classes = 0;
 
@@ -37360,6 +37547,9 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
   QO_ENV *env = NULL;
   QO_INDEX_ENTRY *index_entry;
   QO_SEGMENT *seg;
+  QO_PLAN *inner;
+  QO_NODE *inner_node;
+  BITSET_ITERATOR iter;
   PT_NODE *attr, *node;
   int i, seg_idx, covered_count = 0;
   bool is_desc, is_desc_index;
@@ -37396,11 +37586,19 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
       return pt_count_analytic_covered_sort_list (parser, qo_plan->plan_un.sort.subplan, eval, info);
 
     case QO_PLANTYPE_JOIN:
-      /* an inner that scans a class hierarchy class by class reads each class over the whole outer scan
-       * (qexec_next_scan_block_iterations ()) */
-      if (!QO_IS_NL_JOIN (qo_plan) || qo_nl_inner_scans_per_class (qo_plan->plan_un.join.inner))
+      if (!QO_IS_NL_JOIN (qo_plan))
 	{
 	  return 0;
+	}
+      /* an inner scanned one class at a time runs the outer scan again for each class */
+      inner = qo_plan->plan_un.join.inner;
+      for (i = bitset_iterate (&(inner->info->nodes), &iter); i != -1; i = bitset_next_member (&iter))
+	{
+	  inner_node = QO_ENV_NODE (inner->info->env, i);
+	  if (QO_NODE_IS_CLASS_HIERARCHY (inner_node) && !qo_nl_inner_partitions_walk_per_row (inner_node))
+	    {
+	      return 0;
+	    }
 	}
       return pt_count_analytic_covered_sort_list (parser, qo_plan->plan_un.join.outer, eval, info);
 

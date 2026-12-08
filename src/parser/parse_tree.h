@@ -1659,6 +1659,8 @@ typedef enum
   PT_CONV_TZ,
   PT_COLLECTION_TO_STRING,
   PT_SENSITIVITY_LABEL_GRADE_LEVEL,
+  PT_CLASS_LAST_ANALYZED_BY_OID,
+  PT_CLASS_STATS_STRATEGY_BY_OID,
 
   /* This is the last entry. Please add a new one before it. */
   PT_LAST_OPCODE
@@ -2679,6 +2681,12 @@ struct pt_host_var_info
   TP_DOMAIN *pads_to;		/* CBRD-27583: of a bind copy an equality with a CHAR column made
 				 * (qo_reduce_equality_terms), the column's CHAR(n) it reads the value padded into; it
 				 * neither types nor presets its user position (type checking runs again on the copy) */
+  bool bind_copy;		/* CBRD-28563: a copy of a user position an equality reduction put where the column was
+				 * (qo_reduce_equality_terms); like pads_to it neither types nor presets its user position.
+				 * In the first translation, or one with host_var_derive_later, a context that types it
+				 * moves it to a derived position of that domain (pt_assign_host_var_position); a later
+				 * translation, which makes no derived position, leaves it at its user position for its
+				 * consumer to convert */
 };
 
 /* Info for lists of PT_NODE */
@@ -2951,6 +2959,8 @@ struct pt_name_info
 #define PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL 131072	/* name in group by/having/order by of a static SQL, not resolved
 							 * by name binding. it is resolved as an alias or converted to
 							 * a host variable after the alias resolution */
+#define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
+						 * the remote table's columns. no name in the statement binds to it */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -3173,13 +3183,14 @@ struct pt_query_info
 				 * do_replan_statement_with_bind_peek ()) restore the level to 0
 				 * first, so the subquery keeps its XASL_ZERO_CORR_LEVEL
 				 * (uncorrelated, parallel-executable) marking. */
-    unsigned stays_query:1;	/* a query that is not folded into a value: a set operation of a statement
-				 * typed again with its bound values (db_execute_and_keep_statement_local ())
-				 * or an operand of a set operation (pt_mark_union_leaf_nodes (),
-				 * pt_eval_type_pre ()). An empty SELECT stays a query
-				 * (pt_eval_type ()), and a set operation whose operands are all empty
-				 * folds into an empty operand (pt_check_union_is_foldable ()), so a set
-				 * operation above still reads the domains of its columns (pt_fold_union ()) */
+    unsigned stays_query:1;	/* a query that is not folded into a value: a set operation or SELECT of the
+				 * statement itself, as compiled or typed again with its bound values
+				 * (pt_mark_set_operations_stay_queries ()), or an operand of a set operation
+				 * (pt_mark_union_leaf_nodes (), pt_eval_type_pre ()). An empty SELECT stays a
+				 * query (pt_eval_type ()), and a set operation whose operands are all empty
+				 * folds into an empty operand (pt_check_union_is_foldable ()), so the statement
+				 * still has a query to execute and a set operation above still reads the
+				 * domains of its columns (pt_fold_union ()) */
     unsigned folded_distinct:1;	/* a SELECT DISTINCT from a derived table of the operand a set operation
 				 * without ALL folded to (pt_fold_union_as_derived ()): where only the set of
 				 * its rows counts, the operand takes its place (pt_fold_union_unwrap ()) */
@@ -4328,6 +4339,7 @@ struct parser_context
   VIEW_CACHE_INFO *view_cache;	/* parsing cache using in view transformation */
   struct symbol_info *symbols;	/* a place to keep information used in generating query processing (xasl) procedures. */
   char **lcks_classes;
+  int *lcks_need_subclasses;	/* [num_lcks_classes] 1 for a class named with ALL, whose subclasses were locked too */
 
   size_t input_buffer_length;
   size_t input_buffer_position;
@@ -4433,12 +4445,16 @@ struct parser_context
 					 * its nodes need */
     unsigned has_session_variable:1;	/* CBRD-27583: the grammar made a session variable node in this parser, the
 					 * only place one is made: pt_has_session_variable walks a tree only then */
+    unsigned has_interpreter_parameter:1;	/* the grammar made an interpreter parameter (:name) node in this parser,
+						 * or name resolution bound a name to a label's value (:name, or a bare
+						 * name): a compilation takes in the value as a constant */
     unsigned has_str_to_date_or_elt:1;	/* CBRD-27583: the grammar made a STR_TO_DATE or ELT node in this parser, the
 					 * only place one is made: only then can type checking mark a STR_TO_DATE
 					 * format or ELT index position, and pt_set_host_var_format_classes computes
 					 * the values' format classes and ELT indexes */
     unsigned needs_bound_hostvar:1;	/* set to 1 when the compile failed because a host variable has no value yet
 					 * (UPDATE OBJECT ?, m () ON ?, TABLE (?)); see db_statement_needs_bound_values () */
+    unsigned expanded_vclass:1;	/* the current compilation expanded a view (mq_translate) */
     unsigned view_has_sp_call:1;	/* the current mq_translate () expanded a view that calls a stored procedure,
 					 * and mq_translate () sets has_sp_call and cannot_prepare on the statement at
 					 * its end; while a view cache is built, has_sp_call on the view's root */

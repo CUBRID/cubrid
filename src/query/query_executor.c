@@ -17199,7 +17199,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		  isidp->caches_inited = false;
 		}
 	      spec->s_id.s.isid.scancache_inited = false;
-	      keep_page = spec->s_id.s.isid.bitmap_keep_page;
+	      keep_page = spec->s_id.s.isid.keep_heap_page;
 
 	      spec->indexptr->btid = btid;
 
@@ -17229,7 +17229,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		}
 	      spec->s_id.s.isid.bitmap_planned = (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
 						  && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
-	      spec->s_id.s.isid.bitmap_keep_page = keep_page;
+	      spec->s_id.s.isid.keep_heap_page = keep_page;
 	      spec->s_id.s.isid.ahead_single = (xasl != NULL && (XASL_IS_FLAGED (xasl, XASL_NEED_SINGLE_TUPLE_SCAN)
 								 || xasl->instnum_pred != NULL));
 
@@ -17422,16 +17422,20 @@ qexec_batch_eligible (const XASL_NODE * xasl)
  *
  * A partitioned class is asked block by block too, each partition's scan getting its own filter plan
  * (qexec_batch_eligible ()).  A block the compiler marked XASL_NO_FIXED_SCAN -- an operator in it reads the catalog
- * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial --
- * keeps its filter on the row path: the iterator holds its page while a chunk's terms and constant steps run, which
- * develop does not allow such a block.
+ * or an index while a row is evaluated (INDEX_CARDINALITY, ESTIMATED_*, SENSITIVITY_LABEL_GRADE_LEVEL), or a serial
+ * -- must not hold its page while a chunk's terms and constant steps run, so its filter runs a chunk at a time only
+ * when the scan reads a copy of its pages (HEAP_SCAN_IS_LOCAL_CACHE_READ: the chunk is collected from the copy and the
+ * page let go, heap_page_collect_visible ()); a term that draws a serial is declined by the plan itself (a side
+ * effect).
  */
 bool
 qexec_batch_filter_eligible (const XASL_NODE * xasl)
 {
   const ACCESS_SPEC_TYPE *spec = xasl->spec_list;
 
-  return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec && !XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
+  return (spec != NULL && spec->next == NULL && xasl->curr_spec == spec
+	  && (!XASL_IS_FLAGED (xasl, XASL_NO_FIXED_SCAN)
+	      || (spec->s_id.type == S_HEAP_SCAN && HEAP_SCAN_IS_LOCAL_CACHE_READ (&spec->s_id.s.hsid.scan_cache)))
 	  && spec->type == TARGET_CLASS
 	  && spec->access == ACCESS_METHOD_SEQUENTIAL && spec->s_id.type == S_HEAP_SCAN
 	  && !spec->s_id.mvcc_select_lock_needed
@@ -18548,6 +18552,9 @@ qexec_batch_scan_chain (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
 	  if (hsidp->batch->n_rows > 0)
 	    {
 	      rc = expr_chunk_push (thread_p, chain, hsidp->batch_plan, hsidp->batch);
+	      /* a cached scan's chunk read the page's copy until its end: nothing copied another page under it */
+	      assert (!HEAP_SCAN_IS_LOCAL_CACHE_READ (&hsidp->scan_cache)
+		      || VPID_EQ (&hsidp->scan_cache.local_cache_vpid, &hsidp->batch_vpid));
 	      if (rc == NO_ERROR)
 		{
 		  s_id->scan_stats.read_rows += hsidp->batch->n_rows;
@@ -27366,8 +27373,9 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    {
 	      /* Index found: only the innermost scan may keep its page while the block takes its rows. What it keeps
 	       * goes by how it reads: a sequential heap scan its heap page, a covered index scan its B-tree leaf
-	       * (qexec_covered_visit_scan ()), a bitmap heap scan the heap page of its heap step; an index scan that
-	       * looks its rows up in key order keeps neither */
+	       * (qexec_covered_visit_scan ()), a bitmap heap scan the heap page of its heap step, an index scan that
+	       * looks its rows up in key order the heap page of its last row until it reads a leaf again
+	       * (scan_next_index_scan ()) */
 	      for (xptr = xasl; xptr->scan_ptr != NULL; xptr = xptr->scan_ptr)
 		{
 		  ;
@@ -27378,9 +27386,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  if (specp->type != TARGET_CLASS
 		      || (specp->access != ACCESS_METHOD_SEQUENTIAL
-			  && (specp->access != ACCESS_METHOD_INDEX || specp->indexptr == NULL
-			      || (specp->indexptr->coverage == 0
-				  && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)))))
+			  && (specp->access != ACCESS_METHOD_INDEX || specp->indexptr == NULL)))
 		    {
 		      fixed_scan_xasl = NULL;
 		    }
@@ -27544,7 +27550,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			}
 		      if (xptr == fixed_scan_xasl && specp->s_id.type == S_INDX_SCAN)
 			{
-			  specp->s_id.s.isid.bitmap_keep_page = true;
+			  specp->s_id.s.isid.keep_heap_page = true;
 			}
 		      if (xasl->nl_sq_batch != NULL && level == 0 && spec_level == 0)
 			{
@@ -33743,7 +33749,7 @@ qexec_block_waits_per_row (const XASL_NODE * xasl)
 }
 
 /* true when regu evaluates from its operands alone: no subquery, stored procedure, serial, sleep or lock
- * (index_cardinality () locks its class) */
+ * (index_cardinality () locks its class, class_*_by_oid () lock its catalog directory) */
 static bool
 qexec_gby_skip_regu_is_local (REGU_VARIABLE * regu)
 {

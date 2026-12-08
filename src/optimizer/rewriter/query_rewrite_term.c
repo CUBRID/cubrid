@@ -423,7 +423,8 @@ qo_replace_spec_name_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 bool
 qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE * query_where)
 {
-  PT_NODE *where;
+  PT_NODE *where, *term, *prev, *next;
+  short location;
   bool result = false;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
 
@@ -433,6 +434,45 @@ qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE *
     }
 
   where = parser_copy_tree_list (parser, query_where);
+
+  /* ON terms are in the WHERE clause at this point; a false ON term of an outer or anti join removes no row */
+  for (prev = NULL, term = where; term != NULL; term = next)
+    {
+      next = term->next;
+      location = 0;
+      if (term->node_type == PT_EXPR)
+	{
+	  location = term->info.expr.location;
+	}
+      else if (term->node_type == PT_VALUE)
+	{
+	  location = term->info.value.location;
+	}
+
+      if (location > 0)
+	{
+	  if (prev != NULL)
+	    {
+	      prev->next = next;
+	    }
+	  else
+	    {
+	      where = next;
+	    }
+	  term->next = NULL;
+	  parser_free_tree (parser, term);
+	}
+      else
+	{
+	  prev = term;
+	}
+    }
+
+  if (where == NULL)
+    {
+      return result;
+    }
+
   where = parser_walk_tree (parser, where, qo_replace_spec_name_null, path_spec, NULL, NULL);
 
   sc_info.top_node = where;
@@ -2704,6 +2744,28 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg2 = temp;
 
 	  copy_arg2 = true;	/* mark as copy */
+	}
+
+      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL
+	  && qo_bind_copy_user_position (parser, arg2) >= 0)
+	{
+	  /* CBRD-28563: the copies share their user position with the reduced term, so the context they land in (a
+	   * SUBSTR position is INTEGER) would type that position and convert the bind for the equality too: n = ? with
+	   * 0.9 read 1. They neither type nor preset the position, and their own context's domain gives them a derived
+	   * position (pt_assign_host_var_position); the node that does stays in the reduced term, or, for a derived
+	   * table's constant column, whose term is dropped for its copy, inside the derived table */
+	  if (!copy_arg2)
+	    {
+	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
+		{
+		  PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  *wherep = save_where_next;
+		  continue;	/* give up */
+		}
+	      arg2 = temp;
+	      copy_arg2 = true;
+	    }
+	  arg2->info.host_var.bind_copy = true;
 	}
 
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
