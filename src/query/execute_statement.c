@@ -1042,7 +1042,7 @@ do_create_serial_internal (MOP * serial_object, const char *serial_name, DB_VALU
     }
 
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -1169,13 +1169,6 @@ do_update_auto_increment_serial_on_rename (MOP serial_obj, const char *class_nam
   db_make_string (&value, att_name);
   error = dbt_put_internal (obj_tmpl, SERIAL_ATTR_ATTR_NAME, &value);
   pr_clear_value (&value);
-  if (error != NO_ERROR)
-    {
-      goto update_auto_increment_error;
-    }
-
-  /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
   if (error != NO_ERROR)
     {
       goto update_auto_increment_error;
@@ -1462,13 +1455,6 @@ do_change_auto_increment_serial (PARSER_CONTEXT * const parser, MOP serial_obj, 
 
   db_make_int (&started, 0);
   error_code = dbt_put_internal (obj_tmpl, SERIAL_ATTR_STARTED, &started);
-  if (error_code != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
-  /* updated_time */
-  error_code = db_update_otmpl_timestamp (obj_tmpl);
   if (error_code != NO_ERROR)
     {
       goto error_exit;
@@ -3364,7 +3350,7 @@ do_alter_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -8808,7 +8794,7 @@ do_alter_trigger (PARSER_CONTEXT * parser, PT_NODE * statement)
 		    }
 		}
 
-	      error = tr_update_trigger_timestamp (t->op);
+	      error = db_put_obj_timestamps (t->op, false);
 	      if (error != NO_ERROR)
 		{
 		  ASSERT_ERROR ();
@@ -11122,6 +11108,9 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       COMPILE_CONTEXT *contextp;
       XASL_STREAM stream;
+      /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
+       * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
+      XASL_NODE_HEADER xasl_header = { 0, 0 };
 
       contextp = &parser->context;
 
@@ -11297,8 +11286,6 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  contextp->recompile_xasl = statement->flag.recompile;
 	  if (statement->flag.recompile == 0)
 	    {
-	      XASL_NODE_HEADER xasl_header = { 0, 0 };
-
 	      stream.xasl_header = &xasl_header;
 	      err = prepare_query (contextp, &stream);
 
@@ -12531,6 +12518,9 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
     {
       COMPILE_CONTEXT *contextp;
       XASL_STREAM stream;
+      /* lives as long as stream: after an XASL cache miss, the second prepare_query () below sends the new plan
+       * through the same stream, and qmgr_prepare_query () writes this header again (CBRD-27875) */
+      XASL_NODE_HEADER xasl_header = { 0, 0 };
 
       contextp = &parser->context;
 
@@ -12672,8 +12662,6 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  contextp->recompile_xasl = statement->flag.recompile;
 	  if (statement->flag.recompile == 0)
 	    {
-	      XASL_NODE_HEADER xasl_header = { 0, 0 };
-
 	      stream.xasl_header = &xasl_header;
 	      err = prepare_query (contextp, &stream);
 	      if (err != NO_ERROR)
@@ -21066,7 +21054,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -21201,8 +21189,11 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
   DB_OBJECT *instance_obj = NULL;
   DB_OTMPL *obj_tmpl = NULL;
   DB_VALUE value;
+  DB_VALUE created_time;
   int error = NO_ERROR;
   int save = 0;
+
+  db_make_null (&created_time);
 
   AU_SAVE_AND_DISABLE (save);
 
@@ -21225,6 +21216,13 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
 
       /* or_replace == TRUE */
+      error = db_get (instance_obj, "created_time", &created_time);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto end;
+	}
+
       error = do_drop_synonym_internal (synonym_name, FALSE, FALSE, class_obj, instance_obj);
       if (error != NO_ERROR)
 	{
@@ -21369,7 +21367,11 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
 	}
     }
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, DB_IS_NULL (&created_time));
+  if (error == NO_ERROR && !DB_IS_NULL (&created_time))
+    {
+      error = dbt_put_internal (obj_tmpl, "created_time", &created_time);
+    }
   if (error != NO_ERROR)
     {
       goto end;
@@ -21697,7 +21699,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
     }
 
   /* updated_time */
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -23941,7 +23943,7 @@ do_create_server_internal (MOP * server_object, DB_VALUE * port_no, DB_VALUE * p
     }
 
   /* created_time && updated_time */
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -24258,9 +24260,7 @@ do_rename_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   if (error == NO_ERROR)
     {
-      AU_SAVE_AND_DISABLE (save);
-      error = db_update_obj_timestamp (server_object);
-      AU_RESTORE (save);
+      error = db_put_obj_timestamps (server_object, false);
     }
 
   return error;
@@ -24516,7 +24516,7 @@ do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  error = db_update_obj_timestamp (server_object);
+  error = db_put_obj_timestamps (server_object, false);
   if (error != NO_ERROR)
     {
       goto end;

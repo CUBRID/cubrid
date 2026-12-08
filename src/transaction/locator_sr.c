@@ -8993,6 +8993,11 @@ locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, L
 
   ptr = recdes->data;
   ptr = or_pack_mem_value (ptr, key_value, NULL);
+  if (ptr == NULL)
+    {
+      /* failed to pack the key value. skip the current error */
+      return;
+    }
   ptr = or_pack_int (ptr, err_code);
   ptr = or_pack_string (ptr, err_msg);
 
@@ -9353,7 +9358,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   obj = LC_PRIOR_ONEOBJ_PTR_IN_COPYAREA (obj);
 
   HFID_SET_NULL (&prev_hfid);
-  db_value_put_null (&key_value);
+  db_make_null (&key_value);
   db_make_null (&prior_value);
 
   LC_RECDES_IN_COPYAREA (*reply_area, &reply_recdes);
@@ -9361,6 +9366,9 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   for (i = 0; i < mobjs->num_objs; i++)
     {
       er_clear ();
+
+      /* An error reply packs key_value even when the key was not unpacked; never leave a stale or untyped one. */
+      db_make_null (&key_value);
 
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 
@@ -12080,6 +12088,8 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   bool is_scancache_started = false;
   bool is_attrinfo_started = false;
   bool is_bt_checkscan_started = false;
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heap that the index must hold */
+  bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
   if (mvcc_snapshot == NULL)
@@ -12153,7 +12163,14 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  if (locator_eval_filter_predicate (thread_p, &index->btid, index->filter_predicate, class_oid, &p_inst_oid, 1,
 					     &recordp, &ev_res) != NO_ERROR)
 	    {
-	      isallvalid = DISK_ERROR;
+	      /* Whether the index must hold the object is unknown, so num_heap_oids is not exact and the object is not
+	       * checked. */
+	      is_heap_counted = false;
+	      if (isallvalid != DISK_INVALID)
+		{
+		  isallvalid = DISK_ERROR;
+		}
+	      continue;
 	    }
 	  else if (ev_res != V_TRUE)
 	    {
@@ -12258,9 +12275,20 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	}
     }
 
-  if (scan != S_END && isallvalid != DISK_INVALID)
+  if (scan != S_END)
     {
-      isallvalid = DISK_ERROR;
+      if (er_errid () == ER_INTERRUPTED)
+	{
+	  /* in case of user interrupt */
+	  goto error;
+	}
+
+      /* The heap scan stopped early, so num_heap_oids is not the number of objects of the heap. */
+      is_heap_counted = false;
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
     }
 
   /* close the index check-scan */
@@ -12323,17 +12351,20 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	  != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       if (btree_range_scan (thread_p, &bt_scan, btree_range_scan_select_visible_oids) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_cnt = bt_scan.n_oids_read_last_iteration;
       if (oid_cnt < 0)
 	{
 	  assert (false);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_area = isid.oid_list->oidp;
@@ -12389,7 +12420,16 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
       isallvalid = DISK_INVALID;
     }
 
-  if (num_heap_oids != num_btree_oids)
+  if (!is_heap_counted || !is_btree_counted)
+    {
+      /* A scan stopped early (an interrupt or an error), or the filter predicate of an object could not be
+       * evaluated, so the counts cannot be compared and the index is not reported consistent. */
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
+    }
+  else if (num_heap_oids != num_btree_oids)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12514,6 +12554,8 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
   long long btree_oid_cnt, btree_null_cnt, btree_key_cnt;
 #endif /* SERVER_MODE */
   bool bt_checkscan_inited = false;
+  bool is_heap_counted = true;	/* Step 1 counted every object of the heaps */
+  bool is_btree_counted = true;	/* Step 2 counted every object of the index */
 
   mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
   if (mvcc_snapshot == NULL)
@@ -12716,9 +12758,20 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	    }
 	}
 
-      if (scan != S_END && isallvalid != DISK_INVALID)
+      if (scan != S_END)
 	{
-	  isallvalid = DISK_ERROR;
+	  if (er_errid () == ER_INTERRUPTED)
+	    {
+	      /* in case of user interrupt */
+	      goto error;
+	    }
+
+	  /* The heap scan stopped early, so num_heap_oids is not the number of objects of the heaps. */
+	  is_heap_counted = false;
+	  if (isallvalid != DISK_INVALID)
+	    {
+	      isallvalid = DISK_ERROR;
+	    }
 	}
 
       /* close the index check-scan */
@@ -12773,11 +12826,13 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 	  NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       if (btree_range_scan (thread_p, &bt_scan, btree_range_scan_select_visible_oids) != NO_ERROR)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  is_btree_counted = false;
 	  break;
 	}
       oid_cnt = bt_scan.n_oids_read_last_iteration;
@@ -12788,6 +12843,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       if (oid_cnt == -1)
 	{
 	  assert (false);
+	  is_btree_counted = false;
 	  break;
 	}
 
@@ -12904,8 +12960,16 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
 #endif
 
-  /* Do the numbers add up? */
-  if (num_heap_oids != num_btree_oids + num_nulls)
+  /* Do the numbers add up? A scan that stopped early (an interrupt or an error) has no number to compare, and the
+   * index is not reported consistent then. */
+  if (!is_heap_counted || !is_btree_counted)
+    {
+      if (isallvalid != DISK_INVALID)
+	{
+	  isallvalid = DISK_ERROR;
+	}
+    }
+  else if (num_heap_oids != num_btree_oids + num_nulls)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12930,7 +12994,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
 
 #if defined(SA_MODE)
-  if (num_heap_oids != btree_oid_cnt)
+  if (is_heap_counted && num_heap_oids != btree_oid_cnt)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -12954,7 +13018,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
       isallvalid = DISK_INVALID;
     }
 
-  if (num_nulls != btree_null_cnt)
+  if (is_heap_counted && num_nulls != btree_null_cnt)
     {
       if (!OID_ISNULL (class_oid))
 	{
@@ -14488,8 +14552,8 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
   int error_code;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
-  /* The parent learns of this foreign key only after this check, so keep its writers out until commit, as
-   * btree_load_check_fk () does when it builds the index. */
+  /* The parent learns of this foreign key only after this check, so keep its writers out until commit. This SIX does
+   * not cover the partitions of a partitioned parent: btree_check_foreign_key () locks the parent rows instead. */
   if (lock_object (thread_p, pk_cls_oid, oid_Root_class_oid, SIX_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
     {
       ASSERT_ERROR_AND_SET (error_code);

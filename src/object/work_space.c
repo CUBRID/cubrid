@@ -134,9 +134,11 @@ struct ws_deferred_free
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
 };
 
-static bool ws_Defer_free = false;
-static WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
-static WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+/* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
+ * sub-client thread aborts and frees only the objects of its own workspace. */
+static CUB_THREAD_LOCAL bool ws_Defer_free = false;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
 
 /*
  * Null_object
@@ -2522,8 +2524,9 @@ ws_final (bool is_sub)
     }
 
   /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
-   * db_shutdown () does nothing, so this runs at the next restart (boot_client_common ()); a client that
-   * exits without restarting leaves them to the process exit. */
+   * db_shutdown () of the main client does nothing, so this runs at the next restart (boot_client_common ()); a
+   * client that exits without restarting leaves them to the process exit. A sub-client still reaches here through
+   * db_shutdown_sub () after the server goes down. */
   ws_free_deferred_objects ();
 
   if (prm_get_bool_value (PRM_ID_WS_MEMORY_REPORT))

@@ -1182,7 +1182,7 @@ trigger_to_object (TR_TRIGGER * trigger)
 	}
     }
 
-  if (db_set_otmpl_timestamps (obt_p) != NO_ERROR)
+  if (db_put_otmpl_timestamps (obt_p, true) != NO_ERROR)
     {
       goto error;
     }
@@ -7009,7 +7009,7 @@ tr_rename_trigger (DB_OBJECT * trigger_object, const char *name, bool call_from_
     }
   pr_clear_value (&value);
 
-  error = tr_update_trigger_timestamp (trigger_object);
+  error = db_put_obj_timestamps (trigger_object, false);
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -7812,7 +7812,7 @@ tr_set_trigger_timestamps (TR_TRIGGER * trigger)
 {
   DB_VALUE current_datetime;
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -7821,17 +7821,4 @@ tr_set_trigger_timestamps (TR_TRIGGER * trigger)
   trigger->updated_time = *db_get_datetime (&current_datetime);
 
   return NO_ERROR;
-}
-
-int
-tr_update_trigger_timestamp (DB_OBJECT * obj)
-{
-  int save;
-  int error = NO_ERROR;
-
-  AU_SAVE_AND_DISABLE (save);
-  error = db_update_obj_timestamp (obj);
-  AU_RESTORE (save);
-
-  return error;
 }
