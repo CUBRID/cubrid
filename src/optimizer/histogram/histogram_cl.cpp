@@ -1682,12 +1682,14 @@ mcv_join_parts (const hist::HistogramReader &r1, const hist::HistogramReader &r2
  * collation) -- a two-pointer merge over byte order would miss them.
  *
  * Every pair used to be compared, which costs n1 * n2 comparisons per join term: 90,000 with the
- * default 300 buckets, and the term is priced again on every compile. Instead side 2 is sorted once
- * under the same runtime comparator and each side-1 value binary-searches its run of equal values,
- * about (n1 + n2) * log2 (n2) comparisons. The comparator is the one the executor's join uses (a
- * total order -- the B-tree order of the collation), so a value finds exactly the side-2 values it
- * used to match. The sort is stable, so a run keeps side 2's original order and the products are
- * summed in the same order as the pairwise loop did: the estimate does not change by a bit.
+ * default 300 buckets, and the term is priced again on every compile. Instead the shorter list is
+ * sorted once under the same runtime comparator and each value of the longer one binary-searches its
+ * run of equal values, about (n1 + n2) * log2 (the shorter) comparisons. When one list is so short
+ * that this would cost more than comparing every pair (one MCV against 300), every pair is compared
+ * as before. The comparator is the one the executor's join uses (a total order -- the B-tree order of
+ * the collation), so a value finds exactly the values it used to match. The matched pairs are summed
+ * in the order the pairwise loop met them (side 1's order, then side 2's): the estimate does not
+ * change by a bit, whichever way the pairs were found.
  *
  * return: false when the scratch arrays cannot be allocated -- the caller then has no estimate and falls
  *         back to its default, as for a column without a histogram (no exception leaves the planner)
@@ -1731,55 +1733,102 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
     return string_values_compare_under_collation_unshielded (a, b, codeset1, common_coll_id, &failed);
   };
 
-  std::vector<int> order2;
-  std::vector<bool> matched2;
+  /* the shorter list is the one sorted; the longer one probes it */
+  const bool sort2 = (n2 <= n1);
+  const int n_short = sort2 ? n2 : n1;
+  const int n_long = sort2 ? n1 : n2;
+  auto short_value = [&] (int k)
+  {
+    return sort2 ? r2.mcv_hi<std::string_view> (k) : r1.mcv_hi<std::string_view> (k);
+  };
+  auto long_value = [&] (int k)
+  {
+    return sort2 ? r1.mcv_hi<std::string_view> (k) : r2.mcv_hi<std::string_view> (k);
+  };
 
-  try
+  /* comparisons of each way: every pair, or a sort of the shorter list and, per value of the longer one,
+   * a binary search plus the test that ends its run */
+  int log2_short = 0;
+  for (int k = n_short; k > 1; k >>= 1)
     {
-      order2.resize (static_cast<std::size_t> (n2));
-      matched2.resize (static_cast<std::size_t> (n2), false);
+      log2_short++;
     }
-  catch (const std::bad_alloc &)
-    {
-      return false;
-    }
+  const long pairwise_cost = static_cast<long> (n1) * n2;
+  const long sorted_cost = static_cast<long> (n_short) * log2_short + static_cast<long> (n_long) * (log2_short + 2);
 
-  for (int j = 0; j < n2; j++)
-    {
-      order2[static_cast<std::size_t> (j)] = j;
-    }
+  std::vector<std::pair<int, int>> pairs;	/* (side 1, side 2) positions of equal values */
+  std::vector<int> order;
+  std::vector<bool> matched1, matched2;
 
   /* one shield around the whole sweep: a push and a pop per comparison cost more than the
    * comparison itself (see string_values_equal_under_collation_unshielded) */
   er_stack_push ();
 
-  std::stable_sort (order2.begin (), order2.end (), [&] (int a, int b)
-  {
-    return compare (r2.mcv_hi<std::string_view> (a), r2.mcv_hi<std::string_view> (b)) < 0;
-  });
-
-  for (int i = 0; i < n1 && !failed; i++)
+  try
     {
-      const std::string_view v1 = r1.mcv_hi<std::string_view> (i);
-      bool matched_i = false;
+      matched1.resize (static_cast<std::size_t> (n1), false);
+      matched2.resize (static_cast<std::size_t> (n2), false);
 
-      auto it = std::lower_bound (order2.begin (), order2.end (), v1, [&] (int j, std::string_view v)
-      {
-	return compare (r2.mcv_hi<std::string_view> (j), v) < 0;
-      });
-
-      for (; it != order2.end () && compare (r2.mcv_hi<std::string_view> (*it), v1) == 0; ++it)
+      if (pairwise_cost <= sorted_cost)
 	{
-	  matchprodfreq += r1.mcv_freq (i) * r2.mcv_freq (*it);
-	  matched_i = true;
-	  matched2[static_cast<std::size_t> (*it)] = true;
-	}
+	  for (int i = 0; i < n1 && !failed; i++)
+	    {
+	      const std::string_view v1 = r1.mcv_hi<std::string_view> (i);
 
-      if (matched_i)
-	{
-	  matchfreq1 += r1.mcv_freq (i);
-	  nmatches1++;
+	      for (int j = 0; j < n2 && !failed; j++)
+		{
+		  if (compare (v1, r2.mcv_hi<std::string_view> (j)) == 0)
+		    {
+		      pairs.emplace_back (i, j);
+		    }
+		}
+	    }
 	}
+      else
+	{
+	  order.resize (static_cast<std::size_t> (n_short));
+	  for (int k = 0; k < n_short; k++)
+	    {
+	      order[static_cast<std::size_t> (k)] = k;
+	    }
+	  std::stable_sort (order.begin (), order.end (), [&] (int a, int b)
+	  {
+	    return compare (short_value (a), short_value (b)) < 0;
+	  });
+
+	  for (int l = 0; l < n_long && !failed; l++)
+	    {
+	      const std::string_view v = long_value (l);
+
+	      auto it = std::lower_bound (order.begin (), order.end (), v, [&] (int k, std::string_view value)
+	      {
+		return compare (short_value (k), value) < 0;
+	      });
+
+	      for (; it != order.end () && compare (short_value (*it), v) == 0; ++it)
+		{
+		  if (sort2)
+		    {
+		      pairs.emplace_back (l, *it);
+		    }
+		  else
+		    {
+		      pairs.emplace_back (*it, l);
+		    }
+		}
+	    }
+
+	  if (!sort2)
+	    {
+	      /* found by side 2's order: back to the order the pairwise loop sums in */
+	      std::sort (pairs.begin (), pairs.end ());
+	    }
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_stack_pop ();
+      return false;
     }
 
   er_stack_pop ();
@@ -1789,12 +1838,23 @@ mcv_join_parts_str (const hist::HistogramReader &r1, const hist::HistogramReader
       /* both operands are built with one codeset and one collation, so the comparator does not
        * fail; if it ever does, the order above is not to be trusted -- count no MCV match, as for
        * incompatible collations, rather than a partial one */
-      matchprodfreq = 0.0;
-      matchfreq1 = 0.0;
-      nmatches1 = 0;
       return true;
     }
 
+  for (const std::pair<int, int> &pair : pairs)
+    {
+      matchprodfreq += r1.mcv_freq (pair.first) * r2.mcv_freq (pair.second);
+      matched1[static_cast<std::size_t> (pair.first)] = true;
+      matched2[static_cast<std::size_t> (pair.second)] = true;
+    }
+  for (int i = 0; i < n1; i++)
+    {
+      if (matched1[static_cast<std::size_t> (i)])
+	{
+	  matchfreq1 += r1.mcv_freq (i);
+	  nmatches1++;
+	}
+    }
   for (int j = 0; j < n2; j++)
     {
       if (matched2[static_cast<std::size_t> (j)])
