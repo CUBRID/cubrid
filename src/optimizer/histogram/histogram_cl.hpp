@@ -231,6 +231,11 @@ UINT64 histogram_bind_value_hash (PARSER_CONTEXT *parser);
  * values and the time when not. */
 bool histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash);
 
+/* did the last histogram_bind_fingerprint () or histogram_bind_watch_check () of this thread stop because a
+ * statistics check ended the transaction (a deadlock victim, the server down)? Its false then is not "nothing
+ * here is priced": the error is left set and the statement must fail with it. */
+bool histogram_bind_check_aborted (void);
+
 /* store all collected per-column histograms into the catalog; returns the first error, if any. */
 int store_collected_histograms (MOP classop, HISTOGRAM_COLLECT *hc, bool with_fullscan);
 /* free everything owned by a HISTOGRAM_COLLECT and reset it. */

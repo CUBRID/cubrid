@@ -761,6 +761,10 @@ struct bind_refresh_ctx
   bool aborted;			/* a check ended the transaction (a deadlock victim, the server down): price nothing */
 };
 
+/* whether the last fingerprint of this thread stopped on a check that ended the transaction
+ * (histogram_bind_check_aborted ()) */
+static CUB_THREAD_LOCAL_PSR bool bind_refresh_last_aborted = false;
+
 /* counts the checks of this client that asked the server: a class cache may have changed at each. A statement
  * remembers the count its histogram copies were last compared at (BIND_TERM_MEMO), so the copies are compared
  * with the class cache once after a check, by whichever statement made it, and not at every fingerprint */
@@ -4094,9 +4098,11 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   bind_refresh_ctx refresh;
 
   bind_refresh_histograms (parser, statement, refresh, memo);
+  bind_refresh_last_aborted = refresh.aborted;
   if (refresh.aborted)
     {
-      /* the error of the abort is left set for the caller's statement to fail with */
+      /* the error of the abort is left set for the caller's statement to fail with
+       * (histogram_bind_check_aborted ()) */
       return false;
     }
 
@@ -4208,6 +4214,12 @@ histogram_bind_value_hash (PARSER_CONTEXT *parser)
  * stand for that long and no longer: a client that keeps binding one value would otherwise never look at the
  * statistics again. With the interval 0 every execution checks.
  */
+bool
+histogram_bind_check_aborted (void)
+{
+  return bind_refresh_last_aborted;
+}
+
 bool
 histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash)
 {
