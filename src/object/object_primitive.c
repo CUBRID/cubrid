@@ -15484,11 +15484,11 @@ mr_cmpval_json_number (const DB_VALUE * value1, const DB_VALUE * value2)
     }
 
   /* the integral part of -2^63 <= number < 2^63 converts to a BIGINT exactly; any other number is past every BIGINT */
-  if (number >= 9223372036854775808.0)
+  if (number >= OR_BIGINT_BOUND_D)
     {
       sign = -1;
     }
-  else if (number < -9223372036854775808.0)
+  else if (number < -OR_BIGINT_BOUND_D)
     {
       sign = 1;
     }

@@ -4955,7 +4955,7 @@ tp_json_scalar_to_number (const DB_VALUE * scalar, DB_VALUE * number)
     }
 
   /* -2^63 <= real < 2^63 converts to a BIGINT exactly */
-  if (real == trunc (real) && real >= -9223372036854775808.0 && real < 9223372036854775808.0)
+  if (real == trunc (real) && !OR_CHECK_BIGINT_OVERFLOW_FROM_FP (real))
     {
       db_make_bigint (number, (DB_BIGINT) real);
     }
