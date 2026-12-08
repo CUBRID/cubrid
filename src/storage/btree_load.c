@@ -7747,9 +7747,23 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   // Otherwise, we might be doomed to failure to abort the transaction.
   // We are going to do best to avoid lock promotion errors such as timeout and deadlocked.
 
+#if !defined (NDEBUG)
+  /* lets a test have another transaction write to the class before the promotion: hold until one holds it for
+   * writing, at most a minute */
+  for (int hold_msecs = 0; hold_msecs < 60 * 1000 && FI_INSERTED (FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD)
+       && !lock_class_has_other_writer (thread_p, &class_oids[0]); hold_msecs += 10)
+    {
+      thread_sleep (10);
+    }
+#endif /* !NDEBUG */
+
   // never give up
   old_wait_msec = xlogtb_reset_wait_msecs (thread_p, LK_INFINITE_WAIT);
   old_check_intr = logtb_set_check_interrupt (thread_p, false);
+
+  /* Chosen as a deadlock victim, the transaction would roll back the index under IX_LOCK, while the transactions that
+   * write to the index are still running. A deadlock with the promotion has to end at one of the others. */
+  lock_set_never_victim (LOG_FIND_THREAD_TRAN_INDEX (thread_p), true);
 
   /* The retry loop below consumes and clears its own errors (interrupted waits,
    * shutdown-forced timeouts). Preserve the error that belongs to `ret` (set by
@@ -7797,6 +7811,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   er_stack_pop ();
 
   // reset back
+  lock_set_never_victim (LOG_FIND_THREAD_TRAN_INDEX (thread_p), false);
   (void) xlogtb_reset_wait_msecs (thread_p, old_wait_msec);
   (void) logtb_set_check_interrupt (thread_p, old_check_intr);
 
