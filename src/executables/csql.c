@@ -2345,19 +2345,19 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
       /* Start the execution of stms */
       stmt_msg[0] = '\0';
 
-      if (csql_Is_time_on)
-	{
-	  tsc_getticks (&start_tick);
-	}
-      logddl_set_start_time (NULL);
-
-      /* echo each statement right before its result */
+      /* echo each statement right before its result, before the time of the statement starts */
       if (csql_Is_echo_on && echo_text != NULL && !csql_echo_statement (session, num_stmts) && num_stmts == 0
 	  && db_statement_count (session) == 0)
 	{
 	  /* a buffer without a statement, e.g. only a comment: echo it as it is */
 	  fprintf (csql_Output_fp, "%s\n", echo_text);
 	}
+
+      if (csql_Is_time_on)
+	{
+	  tsc_getticks (&start_tick);
+	}
+      logddl_set_start_time (NULL);
 
       stmt_id = db_compile_statement (session);
 
