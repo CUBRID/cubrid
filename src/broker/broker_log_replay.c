@@ -642,7 +642,7 @@ get_cci_type (char *p)
 	{
 	  type = CCI_U_TYPE_NULL;
 	}
-      else if (memcmp (p, "BLOB", 5) == 0)
+      else if (memcmp (p, "BLOB", 5) == 0 || memcmp (p, "BLOB_UPLOAD", 12) == 0)
 	{
 	  /* the SQL log does not keep a LOB value, so it is replayed as NULL */
 	  type = CCI_U_TYPE_NULL;
@@ -658,7 +658,7 @@ get_cci_type (char *p)
 	{
 	  type = CCI_U_TYPE_NULL;
 	}
-      else if (memcmp (p, "CLOB", 5) == 0)
+      else if (memcmp (p, "CLOB", 5) == 0 || memcmp (p, "CLOB_UPLOAD", 12) == 0)
 	{
 	  /* as BLOB above */
 	  type = CCI_U_TYPE_NULL;
