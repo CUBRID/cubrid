@@ -379,7 +379,8 @@ namespace cubmethod
 	    m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
 	  }
 
-	/* DDL audit */
+	/* DDL audit: prepare set the error code of the prepare, so record the error code of the execute */
+	logddl_set_err_code (m_error_ctx.get_error ());
 	logddl_write_end ();
       }
 
