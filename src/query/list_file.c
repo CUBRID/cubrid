@@ -7021,7 +7021,6 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
    * The other case is that the query could be marked not to look up
    * the cache but update the cache with its result.
    * Then, try to delete the previous one and insert new one.
-   * If fail to delete, leave the cache without touch.
    */
 
   ht = qfile_List_cache.list_hts[list_ht_no];
@@ -7035,13 +7034,6 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, int list_ht_no, const DB
 	}
 
 #if defined(SERVER_MODE)
-      /* check in-use by other transaction */
-      if (lent->last_ta_idx > 0)
-	{
-	  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
-	  return lent;
-	}
-
       /* the entry that is in the cache is same with mine; do not duplicate the cache entry */
       /* record my transaction id into the entry and adjust timestamp and reference counter */
       if (lent->last_ta_idx < (size_t) MAX_NTRANS)
