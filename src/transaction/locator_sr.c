@@ -6763,8 +6763,10 @@ error3:
 /* *INDENT-OFF* */
 /* Complete the row after destination selection, before heap/index writes.
  * Copy-area and explicit workspace inputs use the same received owner, preserving
- * LOB effects and the current header. The enclosing caller keeps the owner and
- * borrowed view alive; memory cleanup does not roll back the database writes. */
+ * LOB effects and the current header. A workspace record first gets its LOBs put
+ * into the column directories (heap_relocate_workspace_lobs ()). The enclosing caller
+ * keeps the owner and borrowed view alive; memory cleanup does not roll back the
+ * database writes. */
 static int
 locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES **record,
                             bool from_copyarea, bool from_workspace, heap_pending_record *pending,
@@ -15123,8 +15125,9 @@ error_exit:
  *  Note: CBRD-27892. Used by PROMOTE PARTITION once the promoted class is not a partition anymore (see
  *	  heap_object_relocate_lobs ()). Proper lock (SCH_M_LOCK) is assumed when this function is reached, so the
  *	  dirty snapshot sees every row that exists now, including rows committed after the snapshot of this
- *	  transaction was taken. The rows are DDL work: they are not replicated (the statement is) and no
- *	  supplemental log is appended for them.
+ *	  transaction was taken. No supplemental log is appended for the rows (DDL work). A class with a primary
+ *	  key replicates the row updates: the log applier does not relocate (do_promote_partition_list ()) and
+ *	  takes the new locators, and the LOB files are not replicated anyway.
  */
 int
 xlocator_relocate_lobs (THREAD_ENTRY * thread_p, OID * class_oid)
