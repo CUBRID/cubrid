@@ -17062,6 +17062,7 @@ pt_get_mvcc_reev_range_data (PARSER_CONTEXT * parser, TABLE_INFO * table_info, P
 
   parser_free_tree (parser, where_range_part);
   parser_free_tree (parser, range_attrs);
+  parser_free_tree (parser, range_rest_attrs);
   free_and_init (range_offsets);
   free_and_init (range_rest_offsets);
 

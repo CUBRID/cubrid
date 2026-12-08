@@ -17340,6 +17340,15 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
 
   /* move blocks context added into parser's own list to avoid leaking them. */
   parser->string_blocks = context.string_blocks;
+  /* and keep what context made for later compilations with parser: the histogram copies, and a plan text buffer the
+   * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
+   * buffer */
+  parser->histogram_copies = context.histogram_copies;
+  if (parser->context.sql_plan_text == NULL)
+    {
+      parser->context.sql_plan_buf = context.context.sql_plan_buf;
+      parser->context.sql_plan_alloc_size = context.context.sql_plan_alloc_size;
+    }
 
   /* restore the flag */
   stmt->info.query.is_subquery = save_flag;

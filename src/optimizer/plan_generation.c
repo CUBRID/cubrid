@@ -3634,9 +3634,10 @@ preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
       parser = QO_ENV_PARSER (env);
       select = QO_ENV_PT_TREE (env);
       /* parser memory is freed only with the parser: a recompilation of the kept tree (a BIND_SENSITIVE replan, a
-       * plan variant) overwrites the summary the previous one left instead of adding one */
+       * plan variant) overwrites the summary the previous one left for this node instead of adding one. A copy of the
+       * node (parser_copy_tree () is shallow) shares the pointer: it gets its own, so the two never write one summary */
       summary = select->info.query.q.select.qo_summary;
-      if (summary == NULL)
+      if (summary == NULL || summary->owner != select)
 	{
 	  summary = (QO_SUMMARY *) parser_alloc (parser, sizeof (QO_SUMMARY));
 	}
@@ -3648,6 +3649,7 @@ preserve_info (QO_ENV * env, QO_PLAN * plan, XASL_NODE * xasl)
 	  summary->variable_io_cost = plan->variable_io_cost;
 	  summary->cardinality = (plan->info)->group_rows;
 	  summary->xasl = xasl;
+	  summary->owner = select;
 	  select->info.query.q.select.qo_summary = summary;
 	}
       else
