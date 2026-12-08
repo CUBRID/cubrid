@@ -2976,6 +2976,20 @@ log_2pc_xid_part_text (const char *part, int length, char *text, int text_size)
 }
 
 /*
+ * log_2pc_is_branch_tdes - Is the transaction a branch of a global transaction in 2PC?
+ *
+ *   tdes(in): transaction descriptor
+ *
+ * NOTE: a local commit also passes TRAN_UNACTIVE_WILL_COMMIT (and TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE), which
+ *       LOG_ISTRAN_2PC () counts as 2PC; a branch always has a gtrid (prepare refuses a transaction without one).
+ */
+static bool
+log_2pc_is_branch_tdes (const log_tdes * tdes)
+{
+  return tdes->gtrid != LOG_2PC_NULL_GTRID && LOG_ISTRAN_2PC (tdes);
+}
+
+/*
  * log_2pc_format_xid - Read the XID that the broker (CAS) stores as the global transaction information of an XA
  *                      branch: formatID, gtrid_length and bqual_length as longs, then the gtrid and bqual bytes.
  *
@@ -3073,7 +3087,7 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
 	{
 	  max_coords += tdes->coord->num_particps;
 	}
-      else if (LOG_ISTRAN_2PC (tdes))
+      else if (log_2pc_is_branch_tdes (tdes))
 	{
 	  max_branches++;
 	}
@@ -3141,7 +3155,7 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
 	  continue;
 	}
 
-      if (!LOG_ISTRAN_2PC (tdes) || num_branches >= max_branches)
+      if (!log_2pc_is_branch_tdes (tdes) || num_branches >= max_branches)
 	{
 	  continue;
 	}
