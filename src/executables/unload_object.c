@@ -2737,6 +2737,12 @@ process_class (extract_context & ctxt, int cl_no, int nthreads, int data_format)
       wake_up_write_blk_queue ();
       pthread_join (writer_tid, &retval);
 
+      if (error_occurred)
+	{
+	  /* the writer stopped at the failure, and the extractors may have queued blocks after that */
+	  discard_write_blk_queue ();
+	}
+
       g_multi_thread_mode = false;
 
       pthread_cond_destroy (&unld_cls_info.cond);

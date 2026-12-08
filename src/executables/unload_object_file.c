@@ -430,6 +430,26 @@ wake_up_write_blk_queue ()
 }
 
 /*
+ * discard_write_blk_queue - give back the blocks a failed unload left in the write block queue
+ *
+ * Note: call it after the extractor threads and the writer thread are joined, as nothing else may use the queue then.
+ */
+void
+discard_write_blk_queue ()
+{
+  TEXT_BUFFER_BLK *head, *tp;
+
+  while ((head = c_write_blk_queue.dequeue ()) != NULL)
+    {
+      for (tp = head; tp != NULL; tp = head)
+	{
+	  head = tp->next;
+	  c_text_buf_mgr.release_text_buffer (tp);
+	}
+    }
+}
+
+/*
  * flushing_write_blk_queue - write what the queue holds to the object file
  *    return: 1 if something was written, 0 if the queue was empty, -1 on a write error
  */

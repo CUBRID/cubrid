@@ -120,6 +120,7 @@ extern bool init_queue_n_list_for_object_file (int q_size, int blk_size);
 extern int flushing_write_blk_queue ();
 extern void wait_write_blk_queue (const volatile bool * stop);
 extern void wake_up_write_blk_queue ();
+extern void discard_write_blk_queue ();
 extern int write_object_file_bytes (const char *buf, int len);
 
 extern int desc_value_special_fprint (TEXT_OUTPUT * tout, DB_VALUE * value);
