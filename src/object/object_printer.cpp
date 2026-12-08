@@ -1059,7 +1059,7 @@ void object_printer::describe_class (struct db_object *class_op)
 
   char **line_ptr;
 
-  /* class name */
+  /* class name; do_supplemental_create_select_table_text () expects this head */
   m_buf ("CREATE TABLE %s", class_descr.name);
 
   /* under or as subclass of */

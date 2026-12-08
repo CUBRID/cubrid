@@ -10571,7 +10571,9 @@ do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
   string_buffer head;
   head ("%s[%s]", create_table, sm_remove_qualifier_name (db_get_class_name (class_obj)));
 
-  /* describe_class () leaves out a part of a column, such as NOT NULL, when it fails in the middle of it */
+  /* describe_class () leaves out a part of a column, such as NOT NULL, when it fails in the middle of it.
+   * The head is the form of object_printer::describe_class () and class_description::init (); if it changes,
+   * do_supplemental_statement () logs the user's text at the end of the statement again, after the rows */
   if (er_errid () != NO_ERROR || class_text.len () == 0
       || strncmp (class_text.get_buffer (), head.get_buffer (), head.len ()) != 0)
     {
@@ -10621,8 +10623,9 @@ do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
     {
       if (create_index->info.index.index_name == NULL)
 	{
-	  /* the grammar requires the name of an index of CREATE TABLE; this is only a guard, as the server would name
-	   * it and the CREATE INDEX text could not carry the name */
+	  /* attr_constraint_def of the grammar gives an index of CREATE TABLE its CONSTRAINT name and rejects one with
+	   * neither name; this is only a guard, as the server would name it and the CREATE INDEX text could not carry
+	   * the name */
 	  return;
 	}
     }
