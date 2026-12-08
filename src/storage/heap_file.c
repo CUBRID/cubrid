@@ -15164,12 +15164,12 @@ heap_oos_find_vfid (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * oos_vfid,
   return heap_oos_find_vfid_internal (thread_p, hfid, oos_vfid, docreate, PGBUF_UNCONDITIONAL_LATCH);
 }
 
-/* Name of the column directory "<hfid><attrid>" of the attribute ATTRID of the class whose heap is HFID, relative to
- * the LOB base path, as locator_lob_make_dir_path () names it for DROP and TRUNCATE. */
-static void
+/* Name of the column directory of the attribute ATTRID of the class whose heap is HFID, relative to the LOB base
+ * path, as locator_lob_make_dir_path () names it for DROP and TRUNCATE (es_make_lob_dir_name ()). */
+static int
 heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
 {
-  snprintf (dir, size, "%d%d%d%d", HFID_AS_ARGS (hfid), attrid);
+  return es_make_lob_dir_name (dir, size, HFID_AS_ARGS (hfid), attrid);
 }
 
 /*
@@ -15179,7 +15179,7 @@ heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
  *   attrid(in): LOB attribute
  *   dbvalue(in/out): LOB value; points to the copy on success
  *
- * Note: The column directory is "<hfid><attrid>" under the LOB base path, which DROP and TRUNCATE remove.
+ * Note: The column directory (heap_lob_column_dir ()) is under the LOB base path, which DROP and TRUNCATE remove.
  *       The copy is named after the class. elo_copy_with_prefix () moves a transient or deleted source
  *       instead of copying it.
  */
@@ -15209,7 +15209,12 @@ heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATT
       return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
     }
 
-  heap_lob_column_dir (&hfid, attrid, lob_path_prefix, sizeof (lob_path_prefix));
+  rv = heap_lob_column_dir (&hfid, attrid, lob_path_prefix, sizeof (lob_path_prefix));
+  if (rv != NO_ERROR)
+    {
+      free_and_init (new_meta_data);
+      return rv;
+    }
   save_meta_data = elo_p->meta_data;
   elo_p->meta_data = new_meta_data;
   rv = db_elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo);
@@ -15551,7 +15556,7 @@ heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES
 }
 
 /* PATH (a POSIX LOB path) relative to the LOB base path, or NULL if it is outside the base path. A locator
- * CUBRID makes is relative ("ces_NNN/name", "<hfid><attrid>/ces_NNN/name"; es_posix.c); an absolute one under
+ * CUBRID makes is relative ("ces_NNN/name", "<h>_<v>_<f>_<a>/ces_NNN/name"; es_posix.c); an absolute one under
  * the base path (two-depth layout, user data) is reduced to the same form. */
 static const char *
 heap_lob_path_relative (const char *path)
@@ -15664,7 +15669,7 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
   return error;
 }
 
-/* CBRD-27892: a LOB a stored row points to must be in a column directory "<hfid><attrid>", which DROP and
+/* CBRD-27892: a LOB a stored row points to must be in a column directory "<h>_<v>_<f>_<a>", which DROP and
  * TRUNCATE remove; a top-level "ces*" directory is removed at boot and shutdown. The server write path puts an
  * assigned LOB in a column directory while it builds the row (heap_attrinfo_dbvalue_to_recdes ()); a client
  * workspace flush (the object template path of triggers, views, ...) sends a LOB still where the client created
@@ -15741,7 +15746,11 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
             }
           hfid_read = true;
         }
-      heap_lob_column_dir (&hfid, value->attrid, column_dir, sizeof (column_dir));
+      error = heap_lob_column_dir (&hfid, value->attrid, column_dir, sizeof (column_dir));
+      if (error != NO_ERROR)
+        {
+          break;
+        }
       if (heap_lob_path_is_under (ES_POSIX_PATH_POS (elo->locator), column_dir))
         {
           continue;
@@ -25897,7 +25906,15 @@ heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancac
 	   * TABLE removes it */
 	  continue;
 	}
-      heap_lob_column_dir (&upd_scancache->node.hfid, value->attrid, column_dir, sizeof (column_dir));
+      error = heap_lob_column_dir (&upd_scancache->node.hfid, value->attrid, column_dir, sizeof (column_dir));
+      if (error != NO_ERROR)
+	{
+	  if (atts_id != NULL)
+	    {
+	      db_private_free_and_init (thread_p, atts_id);
+	    }
+	  return error;
+	}
       if (heap_lob_path_is_under (ES_POSIX_PATH_POS (elo->locator), column_dir))
 	{
 	  continue;
