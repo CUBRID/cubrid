@@ -155,7 +155,7 @@ test_initialize_coordinator (TEST_COORDINATOR_CONTEXT *context, const LOG_LSA *r
 static int
 test_pop_any (LA_TASK *task, int *worker)
 {
-  bool taken;
+  bool taken = false;
   int error;
 
   while (true)
@@ -195,7 +195,7 @@ test_complete_tasks (int count, int failed_tranid, std::atomic<int> &worker_erro
   for (int i = 0; i < count; i++)
     {
       LA_TASK task;
-      int worker;
+      int worker = -1;
       int error = test_pop_any (&task, &worker);
       if (error != NO_ERROR)
 	{
@@ -221,7 +221,7 @@ static bool
 test_queue_empty (int worker)
 {
   LA_TASK task;
-  bool taken;
+  bool taken = false;
 
   REQUIRE (test_task_try_pop (&task, &taken, worker, 0) == NO_ERROR);
   return !taken;
@@ -694,7 +694,7 @@ TEST_CASE ("a taskless boundary releases dependents only after the preceding gap
   LA_TASK second = test_task (2, test_lsa (25), test_null_lsa ());
   LA_TASK dependent = test_task (3, test_lsa (40), empty_boundary);
   LA_TASK queued;
-  int worker;
+  int worker = -1;
   LOG_LSA frontier;
 
   test_initialize_coordinator (&context, &restart_lsa);
