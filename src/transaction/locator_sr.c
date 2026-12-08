@@ -12200,8 +12200,12 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
               /* Child record preparation and replication own separate publication state. Swap the whole queue
                * so its consumed-head position remains paired with the suspended parent's OOS references. */
               decltype (thread_p->oos_oids) preserved_oos_oids;
+              decltype (thread_p->oos_attrids) preserved_oos_attrids;
+              decltype (thread_p->oos_is_internal_lob) preserved_oos_is_internal_lob;
               LOG_LSA_QUEUE preserved_oos_insert_lsa_queue;
               preserved_oos_oids.swap (thread_p->oos_oids);
+              preserved_oos_attrids.swap (thread_p->oos_attrids);
+              preserved_oos_is_internal_lob.swap (thread_p->oos_is_internal_lob);
               std::swap (preserved_oos_insert_lsa_queue, tdes->oos_insert_lsa_queue);
 /* *INDENT-ON* */
 
@@ -12224,6 +12228,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
               /* Restore the outer owner before either success or error cleanup. Child containers are released
                * with these locals after the swap; they must never become the parent's replication input. */
               preserved_oos_oids.swap (thread_p->oos_oids);
+              preserved_oos_attrids.swap (thread_p->oos_attrids);
+              preserved_oos_is_internal_lob.swap (thread_p->oos_is_internal_lob);
               std::swap (preserved_oos_insert_lsa_queue, tdes->oos_insert_lsa_queue);
 /* *INDENT-ON* */
 
