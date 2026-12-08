@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "disk_manager.h"
 #include "error_manager.h"
 #include "file_manager.h"
 #include "heap_oos.hpp"
@@ -43,6 +44,8 @@
 #include "oos_file.hpp"
 #include "oos_log.hpp"
 #include "page_buffer.h"
+#include "perf_monitor.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "storage_common.h"
 #include "xserver_interface.h"
@@ -1755,6 +1758,176 @@ TEST_F (OosReadDuringReclaimTest, GroupedReadFailsWhenALaterRequestMeetsADeleted
   std::string alone;
   ASSERT_EQ (read_grouped (intact, intact_payload.size () + 1, alone), NO_ERROR);
   EXPECT_STREQ (alone.c_str (), intact_payload.c_str ());
+}
+
+// ===========================================================================
+// CBRD-28187: In-memory sector-allocation cache safety and page-fix elimination
+// ===========================================================================
+
+TEST_F (OosIdentityStampTest, StaleReadOfDestroyedFileAfterFlushFailsCleanlyWithZeroSectorFetches)
+{
+  VFID temp_vfid = VFID_INITIALIZER;
+  ASSERT_EQ (oos_create_file (thread_p, temp_vfid), NO_ERROR);
+
+  const int max_chunk_size = bridge_oos_get_max_chunk_size_within_page ();
+  const std::string payload = test_oos_utils::make_repeated_pattern_string (max_chunk_size + 400);
+  OID head_oid = OID_INITIALIZER;
+  LOG_LSA head_stamp = NULL_LSA;
+  ASSERT_EQ (insert_with_stamp (temp_vfid, payload, head_oid, head_stamp), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  /* Flush dirty pages so the old PAGE_OOS image survives on disk after file_destroy discards buffered pages. */
+  ASSERT_EQ (pgbuf_flush_all (thread_p, temp_vfid.volid), NO_ERROR);
+
+  ASSERT_EQ (oos_remove_file (thread_p, temp_vfid), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (head_oid.volid));
+
+  const bool old_trace = thread_is_on_trace (thread_p);
+  thread_trace_on (thread_p);
+  scope_exit restore_trace ([&] ()
+  {
+    if (!old_trace)
+      {
+	thread_trace_off (thread_p);
+      }
+  });
+
+  const UINT64 fetches_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, head_oid.volid, head_oid.pageid), DISK_INVALID);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES), fetches_before)
+      << "cached sector-reservation check must not fix any volume or bitmap page";
+
+  oos_chain_ref stale;
+  stale.head_oid = head_oid;
+  stale.identity_stamp = head_stamp;
+  const std::size_t length = payload.size () + 1;
+  const std::string untouched (length, '?');
+
+  std::string out;
+  er_clear ();
+  EXPECT_EQ (read_scalar (stale, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (out, untouched);
+  er_clear ();
+
+  EXPECT_EQ (read_grouped (stale, length, out), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (er_errid (), ER_HEAP_OOS_CORRUPTED_RECORD);
+  EXPECT_EQ (out, untouched);
+  er_clear ();
+}
+
+TEST_F (OosIdentityStampTest, OosReadCostsZeroExtraSectorCheckPageFetches)
+{
+  const int max_chunk_size = bridge_oos_get_max_chunk_size_within_page ();
+  const std::string one_chunk_a = "one-chunk value A";
+  const std::string one_chunk_b = "one-chunk value B";
+  const std::string two_chunk = test_oos_utils::make_repeated_pattern_string (max_chunk_size + 500);
+
+  OID oid_a = OID_INITIALIZER;
+  OID oid_b = OID_INITIALIZER;
+  OID oid_two = OID_INITIALIZER;
+  LOG_LSA stamp_a = NULL_LSA;
+  LOG_LSA stamp_b = NULL_LSA;
+  LOG_LSA stamp_two = NULL_LSA;
+
+  ASSERT_EQ (insert_with_stamp (oos_vfid, one_chunk_a, oid_a, stamp_a), NO_ERROR);
+  ASSERT_EQ (insert_with_stamp (oos_vfid, one_chunk_b, oid_b, stamp_b), NO_ERROR);
+  ASSERT_EQ (oid_a.pageid, oid_b.pageid);
+  ASSERT_EQ (insert_with_stamp (oos_vfid, two_chunk, oid_two, stamp_two), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  oos_chain_ref ref_a = { oid_a, stamp_a };
+  oos_chain_ref ref_b = { oid_b, stamp_b };
+  oos_chain_ref ref_two = { oid_two, stamp_two };
+
+  std::string out;
+  ASSERT_EQ (read_scalar (ref_a, one_chunk_a.size () + 1, out), NO_ERROR);
+  ASSERT_EQ (read_scalar (ref_b, one_chunk_b.size () + 1, out), NO_ERROR);
+  ASSERT_EQ (read_scalar (ref_two, two_chunk.size () + 1, out), NO_ERROR);
+
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (oid_a.volid));
+
+  const bool old_trace = thread_is_on_trace (thread_p);
+  thread_trace_on (thread_p);
+  scope_exit restore_trace ([&] ()
+  {
+    if (!old_trace)
+      {
+	thread_trace_off (thread_p);
+      }
+  });
+
+  /* 1-chunk oos_read: only 1 head page fix, 0 volume-header/sector-table fixes. */
+  UINT64 oos_before = thread_p->oos_read_stats.fetches;
+  UINT64 pb_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  ASSERT_EQ (read_scalar (ref_a, one_chunk_a.size () + 1, out), NO_ERROR);
+  EXPECT_EQ (thread_p->oos_read_stats.fetches - oos_before, 1ULL);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - pb_before, 1ULL);
+
+  /* 2-chunk oos_read: 1 head page fix + 1 continuation page fix, 0 sector-check fixes. */
+  oos_before = thread_p->oos_read_stats.fetches;
+  pb_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  ASSERT_EQ (read_scalar (ref_two, two_chunk.size () + 1, out), NO_ERROR);
+  EXPECT_EQ (thread_p->oos_read_stats.fetches - oos_before, 2ULL);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - pb_before, 2ULL);
+
+  /* Grouped oos_read_many over 2 values sharing one head page: 1 head page fix total. */
+  std::string out_a (one_chunk_a.size () + 1, '?');
+  std::string out_b (one_chunk_b.size () + 1, '?');
+  oos_read_request requests[] =
+  {
+    { ref_a, oos_buffer (out_a.data (), out_a.size ()) },
+    { ref_b, oos_buffer (out_b.data (), out_b.size ()) },
+  };
+  oos_before = thread_p->oos_read_stats.fetches;
+  pb_before = perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES);
+  ASSERT_EQ (oos_read_many (thread_p, cubbase::span<oos_read_request> (requests, 2)), NO_ERROR);
+  EXPECT_EQ (thread_p->oos_read_stats.fetches - oos_before, 1ULL);
+  EXPECT_EQ (perfmon_get_from_statistic (thread_p, PSTAT_PB_NUM_FETCHES) - pb_before, 1ULL);
+}
+
+TEST_F (OosIdentityStampTest, SectorCacheMatchesDiskAcrossReserveUndoDestroyAndCheck)
+{
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (oos_vfid.volid));
+
+  /* System pages match uncached result. */
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, DISK_VOLHEADER_PAGE),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, oos_vfid.volid, DISK_VOLHEADER_PAGE));
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, 1),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, oos_vfid.volid, 1));
+
+  /* Active OOS page matches uncached result. */
+  OID live_oid = OID_INITIALIZER;
+  LOG_LSA live_stamp = NULL_LSA;
+  ASSERT_EQ (insert_with_stamp (oos_vfid, "active page", live_oid, live_stamp), NO_ERROR);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, live_oid.volid, live_oid.pageid), DISK_VALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, live_oid.volid, live_oid.pageid),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, live_oid.volid, live_oid.pageid));
+
+  /* Aborted sector reservation (undo via disk_rv_unreserve_sectors) keeps cache and disk identical. */
+  VSID reserved_vsid = { NULL_VOLID, NULL_SECTID };
+  log_sysop_start (thread_p);
+  ASSERT_EQ (disk_reserve_sectors (thread_p, DB_PERMANENT_DATA_PURPOSE, oos_vfid.volid, 1, &reserved_vsid), NO_ERROR);
+  const PAGEID reserved_pageid = SECTOR_FIRST_PAGEID (reserved_vsid.sectid);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid), DISK_VALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, reserved_vsid.volid, reserved_pageid));
+  log_sysop_abort (thread_p);
+
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid), DISK_INVALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid),
+	     bridge_disk_is_page_sector_reserved_uncached (thread_p, reserved_vsid.volid, reserved_pageid));
+
+  /* Out-of-bounds pageid, NULL_PAGEID, and unmounted volid. */
+  const DKNSECTS total_sects = disk_get_total_numsectors (thread_p, oos_vfid.volid);
+  ASSERT_GT (total_sects, 0);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, DISK_SECTS_NPAGES (total_sects)), DISK_INVALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oos_vfid.volid, NULL_PAGEID), DISK_INVALID);
+  EXPECT_EQ (disk_is_page_sector_reserved (thread_p, 99, 10), DISK_INVALID);
+
+  EXPECT_EQ (disk_check (thread_p, false), DISK_VALID);
 }
 
 int

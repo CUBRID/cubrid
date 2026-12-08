@@ -2919,7 +2919,8 @@ oos_insert_within_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffer
  * interrupt) are propagated with their error set.
  * The deallocation-tolerant fix first proves the page's sector is still reserved, which is what
  * keeps the debug page-validation level from failing the fetch of a page whose sector was released;
- * that probe costs two extra fixes of cached volume pages per call, on the read path too. */
+ * after restart recovery disk_manager satisfies that check from an in-memory sector-allocation
+ * bitmap cache with zero extra page fixes. */
 static int
 oos_fix_page_if_oos (THREAD_ENTRY *thread_p, const OID &oid, PGBUF_LATCH_MODE latch_mode, PAGE_PTR &page_out)
 {
@@ -3276,8 +3277,8 @@ oos_read (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_buffer dest)
  * scalar read fails: at the page fix when the page is deallocated or retyped, and in
  * the chunk checks (identity first) before any payload byte of that chunk is copied
  * otherwise. The head page fix goes through oos_fix_page_if_oos, so each distinct head
- * page costs the deallocation-tolerant fix's sector probe once per group, not once per
- * request; every continuation chunk costs one probe, as in the scalar read. */
+ * page costs one deallocation-tolerant page fix per group, not once per request; every
+ * continuation chunk costs one fix, as in the scalar read. */
 int
 oos_read_many (THREAD_ENTRY *thread_p, cubbase::span<oos_read_request> requests)
 {

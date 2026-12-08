@@ -26,12 +26,14 @@
 #include "object_representation.h"
 #include "dbtype.h"
 #include "connection_defs.h"
+#include "disk_manager.h"
 #include "heap_oos.hpp"
 #include "locator_sr.h"
 #include "log_comm.h"
 #include "lock_manager.h"
 #include "scope_exit.hpp"
 #include "server_support.h"
+#include "thread_entry_task.hpp"
 #include "xserver_interface.h"
 #include "test_oos_server_common.hpp"
 
@@ -40,7 +42,9 @@
 #include <unistd.h>
 #endif
 
+#include <atomic>
 #include <cstring>
+#include <future>
 #include <vector>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -2116,6 +2120,88 @@ TEST (OosServerTest, OosInlineLengthMatchesAcrossPages)
       recdes_free_data_area (&rec_in);
       recdes_free_data_area (&rec_out);
     }
+}
+
+TEST (OosServerTest, ConcurrentSectorReserveUnreserveAndOosReadsStayConsistent)
+{
+  ASSERT_TRUE (bridge_disk_stab_cache_is_ready (0));
+
+  VFID live_vfid = VFID_INITIALIZER;
+  ASSERT_EQ (oos_create_file (thread_p, live_vfid), NO_ERROR);
+  const std::string live_payload = make_filled_payload (4096, 'L');
+  RECDES live_rec {};
+  ASSERT_EQ (test_oos_utils::from_string_into_recdes (live_payload, live_rec), NO_ERROR);
+  OID live_oid = OID_INITIALIZER;
+  ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, live_vfid, live_rec, live_oid), NO_ERROR);
+  recdes_free_data_area (&live_rec);
+  oos_chain_ref live_ref {};
+  ASSERT_EQ (test_oos_utils::oos_current_chain_ref (thread_p, live_oid, live_ref), NO_ERROR);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  worker_pool_type<> *pool = thread_create_worker_pool (2, 2, "oos_sect_readers", thread_get_entry_manager ());
+  ASSERT_NE (pool, nullptr);
+
+  std::atomic<bool> stop { false };
+  std::atomic<int> reader_errors { 0 };
+  std::promise<void> done[2];
+  std::future<void> futures[2] = { done[0].get_future (), done[1].get_future () };
+
+  for (int w = 0; w < 2; w++)
+    {
+      auto reader_fn = [ &, w] (cubthread::entry &ctx)
+      {
+	const int saved_tran = ctx.tran_index;
+	ctx.tran_index = LOG_SYSTEM_TRAN_INDEX;
+	scope_exit cleanup ([&] ()
+	{
+	  er_clear ();
+	  ctx.tran_index = saved_tran;
+	  done[w].set_value ();
+	});
+
+	std::string buf (live_payload.size () + 1, '?');
+	while (!stop.load (std::memory_order_acquire))
+	  {
+	    if (disk_is_page_sector_reserved (&ctx, live_oid.volid, live_oid.pageid) != DISK_VALID)
+	      {
+		reader_errors.fetch_add (1, std::memory_order_relaxed);
+		break;
+	      }
+	    if (oos_read (&ctx, live_ref, oos_buffer (buf.data (), buf.size ())) != NO_ERROR)
+	      {
+		reader_errors.fetch_add (1, std::memory_order_relaxed);
+		break;
+	      }
+	    (void) disk_is_page_sector_reserved (&ctx, live_oid.volid, live_oid.pageid + 128);
+	  }
+      };
+      thread_get_manager ()->push_task (pool, new cubthread::entry_callable_task (std::move (reader_fn)));
+    }
+
+  for (int iter = 0; iter < 15; iter++)
+    {
+      VFID churn_vfid = VFID_INITIALIZER;
+      ASSERT_EQ (oos_create_file (thread_p, churn_vfid), NO_ERROR);
+      RECDES rec {};
+      ASSERT_EQ (test_oos_utils::from_string_into_recdes (make_filled_payload (2048, 'C'), rec), NO_ERROR);
+      OID oid = OID_INITIALIZER;
+      ASSERT_EQ (test_oos_utils::oos_insert_from_recdes (thread_p, churn_vfid, rec, oid), NO_ERROR);
+      recdes_free_data_area (&rec);
+      ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+      EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oid.volid, oid.pageid), DISK_VALID);
+
+      ASSERT_EQ (oos_remove_file (thread_p, churn_vfid), NO_ERROR);
+      ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+      EXPECT_EQ (disk_is_page_sector_reserved (thread_p, oid.volid, oid.pageid), DISK_INVALID);
+    }
+
+  stop.store (true, std::memory_order_release);
+  futures[0].wait ();
+  futures[1].wait ();
+  thread_get_manager ()->destroy_worker_pool (pool);
+
+  EXPECT_EQ (reader_errors.load (std::memory_order_relaxed), 0);
+  EXPECT_EQ (disk_check (thread_p, false), DISK_VALID);
 }
 
 int
