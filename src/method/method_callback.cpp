@@ -138,6 +138,24 @@ pt_find_table_access (PARSER_CONTEXT *parser, PT_NODE *tree, void *arg, int *con
 
 namespace cubmethod
 {
+  static const stmt_cache_ops *lent_stmt_cache = nullptr;
+
+  void
+  set_stmt_cache_ops (const stmt_cache_ops *ops)
+  {
+    lent_stmt_cache = ops;
+  }
+
+  /* not a PREPARE whose flags change its session or its reply, nor a CALL, whose session does not own its text; the
+   * other flags are part of the key */
+  static bool
+  stmt_cache_serves (int flag)
+  {
+    return lent_stmt_cache != nullptr
+	   && (flag & (PREPARE_INCLUDE_OID | PREPARE_UPDATABLE | PREPARE_QUERY_INFO | PREPARE_XASL_CACHE_PINNED
+		       | PREPARE_CALL)) == 0;
+  }
+
   callback_handler::callback_handler (int max_query_handler)
   {
     m_query_handlers.resize (max_query_handler, nullptr);
@@ -288,21 +306,37 @@ namespace cubmethod
       }
     else if (handler == nullptr)
       {
-	/* not found in statement handler cache */
-	handler = new_query_handler ();
-	if (handler == nullptr)
+	/* not found in statement handler cache: the statement cache may keep a compilation of an earlier transaction */
+	int error = NO_ERROR;
+	DB_SESSION *kept = stmt_cache_serves (flag) ? lent_stmt_cache->take (sql.c_str (), flag, &error) : NULL;
+
+	handler = (error == NO_ERROR) ? new_query_handler () : nullptr;
+	if (error != NO_ERROR)
+	  {
+	    m_error_ctx.set_error (error, db_error_string (1), __FILE__, __LINE__);
+	  }
+	else if (handler == nullptr)
 	  {
 	    // TODO: proper error code
 	    m_error_ctx.set_error (METHOD_CALLBACK_ER_NO_MORE_MEMORY, NULL, __FILE__, __LINE__);
+	    if (kept != NULL)
+	      {
+		db_close_session (kept);
+	      }
 	  }
 	else
 	  {
-	    int error = handler->prepare (sql, flag);
+	    error = handler->prepare (sql, flag, kept);
 	    if (error == NO_ERROR)
 	      {
 		// add to statement handler cache
 		m_sql_handler_map.emplace (sql, handler->get_id ());
 		handler->set_tran_id (tid);
+		if (kept == NULL && stmt_cache_serves (flag))
+		  {
+		    /* recorded now, in the transaction the compilation checked its privileges in */
+		    lent_stmt_cache->record (sql.c_str (), flag, handler->get_db_session ());
+		  }
 	      }
 	    else
 	      {
@@ -1243,6 +1277,19 @@ exit:
     return handler;
   }
 
+  /* the store closes a session recorded before it was last emptied, as when the CAS frees the handles after it
+   * emptied the store for a client or a connection that ends */
+  void
+  callback_handler::keep_compilation (query_handler *handler)
+  {
+    DB_SESSION *session = (lent_stmt_cache != nullptr && handler != nullptr) ? handler->release_compilation () : NULL;
+
+    if (session != NULL)
+      {
+	lent_stmt_cache->keep (handler->get_sql_stmt ().c_str (), handler->get_prepare_flag (), session);
+      }
+  }
+
   query_handler *
   callback_handler::get_query_handler_by_id (const int id)
   {
@@ -1296,6 +1343,10 @@ exit:
   {
     for (int i = 0; i < (int) m_query_handlers.size(); i++)
       {
+	if (is_free)
+	  {
+	    keep_compilation (m_query_handlers[i]);
+	  }
 	free_query_handle (i, is_free);
       }
   }
