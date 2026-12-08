@@ -683,6 +683,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <boolean> opt_analytic_from_last
 %type <boolean> opt_analytic_ignore_nulls
 %type <number> opt_encrypt_algorithm
+%type <number> opt_replication_option
 %type <number> opt_access_modifier
 %type <number> opt_authid
 %type <number> opt_deterministic
@@ -1027,6 +1028,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %type <node> charset_spec
 %type <node> class_comment_spec
 %type <node> class_encrypt_spec
+%type <node> class_replication_spec
 %type <node> opt_vclass_comment_spec
 %type <node> comment_value
 %type <node> opt_comment_spec
@@ -1731,6 +1733,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %token <cptr> RESPECT
 %token <cptr> RETAIN
 %token <cptr> REUSE_OID
+%token <cptr> REPLICATION
 %token <cptr> REVERSE
 %token <cptr> RLIKE
 %token <cptr> DISK_SIZE
@@ -3712,6 +3715,7 @@ alter_stmt
 			if (node)
 			  {
 			    pt_gather_constraints (this_parser, node);
+			    pt_split_alter_add_index (this_parser, node);
 			  }
 			$$ = node;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
@@ -3742,34 +3746,8 @@ alter_stmt
 			      }
 			    else
 			      {
-				if (node->info.alter.code == PT_ADD_ATTR_MTHD)
-				  {
-				    PT_NODE *p = node->info.alter.create_index;
-				    if (p)
-				      {
-					node->info.alter.code = PT_ADD_INDEX_CLAUSE;
-				      }
-				    /* add the table spec to each ALTER TABLE ADD INDEX
-				     * clause in the ALTER statement */
-				    while (p)
-				      {
-					PT_NODE *ocs = parser_new_node(this_parser, PT_SPEC);
-
-					if (ocs)
-					  {
-					    ocs->info.spec.entity_name = parser_copy_tree(this_parser, $5);
-					    ocs->info.spec.only_all = PT_ONLY;
-					    ocs->info.spec.meta_class = PT_CLASS;
-
-					    p->info.index.indexed_class = ocs;
-					    p = p->next;
-					  }
-					else
-					  {
-					    break;
-					  }
-				      }
-				  }
+				/* skip the index clause that may be linked after node */
+				node = pt_split_alter_add_index (this_parser, node);
 			      }
 			  }
 			parser_free_tree (this_parser, $5);
@@ -6201,6 +6179,16 @@ alter_clause_for_alter_list
 			  {
 				alter_node->info.alter.code = PT_CHANGE_TABLE_COMMENT;
 				alter_node->info.alter.alter_clause.comment.tbl_comment = $1;
+			  }
+		}}
+	| class_replication_spec
+		{{
+			PT_NODE *alter_node = parser_get_alter_node();
+
+			if (alter_node != NULL && alter_node->info.alter.code != PT_CHANGE_REPLICATION)
+			  {
+				alter_node->info.alter.code = PT_CHANGE_REPLICATION;
+				alter_node->info.alter.alter_clause.replication.tbl_replication = $1;
 			  }
 		}}
 	;
@@ -9481,7 +9469,15 @@ table_option
 	
                         $$ = pt_table_option (this_parser, PT_TABLE_OPTION_ENCRYPT, $1);
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+
 		  }}
+        | class_replication_spec
+                {{
+
+                        $$ = pt_table_option (this_parser, PT_TABLE_OPTION_REPLICATION, $1);
+			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
+
+                }}
 	| charset_spec
 		{{
 			$$ = pt_table_option (this_parser, PT_TABLE_OPTION_CHARSET, $1);
@@ -14234,6 +14230,7 @@ param_
 	: ':' identifier
 		{{
 			$2->info.name.meta_class = PT_PARAMETER;
+			this_parser->flag.has_interpreter_parameter = 1;
 			$$ = $2;
 			PARSER_SAVE_ERR_CONTEXT ($$, @$.buffer_pos)
 		}}
@@ -20220,6 +20217,24 @@ class_encrypt_spec
 		}}
 	;
 
+class_replication_spec
+  : REPLICATION opt_equalsign opt_replication_option
+		{{
+			PT_NODE *node = NULL;
+
+      node = parser_new_node (this_parser, PT_VALUE);
+
+			if (node)
+			  {
+			    node->type_enum = PT_TYPE_INTEGER;
+          node->info.value.data_value.i = $3;
+			    PT_NODE_PRINT_VALUE_TO_TEXT (this_parser, node);
+			  }
+
+			$$ = node;
+		}}
+	;
+
 class_comment_spec
 	: COMMENT opt_equalsign char_string_literal
 		{{
@@ -20297,6 +20312,18 @@ opt_encrypt_algorithm
   | ARIA
     {
       $$ = 2; }   /* TDE_ALGORITHM_ARIA */
+  ;
+
+opt_replication_option
+  : /* empty */
+    {
+      $$ = 1; }   /* default: REPLICATION = ON */
+  | ON_
+    {
+      $$ = 1; }   /* REPLICATION = ON */
+  | OFF_
+    {
+      $$ = 0; }   /* REPLICATION = OFF */
   ;
 
 opt_index_with_clause_no_online
@@ -21185,6 +21212,7 @@ identifier
 	| REMOVE                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| REORGANIZE             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| REPEATABLE             {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
+	| REPLICATION            {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| RESPECT                {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| RETAIN                 {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
 	| REUSE_OID              {{ SET_CPTR_2_PTNAME($$, $1, @1, @$.buffer_pos);  }}
@@ -24557,6 +24585,7 @@ PT_HINT parser_hint_table[] = {
   INIT_PT_HINT("NO_PUSH_PRED", PT_HINT_NO_PUSH_PRED),
   INIT_PT_HINT("NO_MERGE", PT_HINT_NO_MERGE),
   INIT_PT_HINT("NO_UNNEST", PT_HINT_NO_UNNEST),
+  INIT_PT_HINT("NO_PUSH_GROUP_BY", PT_HINT_NO_PUSH_GROUP_BY),
   INIT_PT_HINT("NO_SUBQUERY_CACHE", PT_HINT_NO_SUBQUERY_CACHE),
   INIT_PT_HINT("NO_PARALLEL_SCAN", PT_HINT_NO_PARALLEL_SCAN),
   INIT_PT_HINT("NO_PARALLEL_SUBQUERY", PT_HINT_NO_PARALLEL_SUBQUERY),
@@ -24734,6 +24763,8 @@ parser_keyword_func (const char *name, PT_NODE * args)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_COLLECTION_TO_STRING:
     case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       {

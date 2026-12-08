@@ -186,7 +186,7 @@ sensitivity_label_create_component (const PT_MISC_TYPE kind, const char *name, c
 	}
     }
 
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -332,7 +332,7 @@ sensitivity_label_alter_component (const PT_MISC_TYPE kind, const char *name, co
 	}
     }
 
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -780,7 +780,7 @@ create_label (MOP class_mop, const int attr_id, DB_OBJECT *grade, DB_OBJECT *inf
       goto end;
     }
 
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -843,7 +843,7 @@ replace_label (DB_OBJECT *label, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJE
       goto end;
     }
 
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;

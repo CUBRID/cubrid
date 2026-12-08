@@ -56,6 +56,7 @@ set(COMPAT_SOURCES
   ${COMPAT_DIR}/db_old.c
   ${COMPAT_DIR}/db_query.c
   ${COMPAT_DIR}/db_set.c
+  ${COMPAT_DIR}/db_stmt_cache.cpp
   ${COMPAT_DIR}/db_temp.c
   ${COMPAT_DIR}/db_value_printer.cpp
   ${COMPAT_DIR}/db_vdb.c
@@ -361,6 +362,7 @@ set(OBJECT_SOURCES
   ${OBJECT_DIR}/object_printer.cpp
   ${OBJECT_DIR}/object_print_util.cpp
   ${OBJECT_DIR}/object_representation.c
+  ${BASE_DIR}/replication_key.c
   ${OBJECT_DIR}/object_template.c
   ${OBJECT_DIR}/quick_fit.c
   ${OBJECT_DIR}/schema_class_truncator.cpp

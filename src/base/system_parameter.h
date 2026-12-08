@@ -591,8 +591,13 @@ enum param_id
   PRM_ID_ENABLE_ACCOUNT_POLICY,
   PRM_ID_OOS_TRIGGER_THRESHOLD,
 
+  PRM_ID_HA_ENABLE_REPLICATION_OPTION,
+
+  /* eager receive: the transaction thread waits on its socket for the next request */
+  PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_OOS_TRIGGER_THRESHOLD
+  PRM_LAST_ID = PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS
 };
 typedef enum param_id PARAM_ID;
 
@@ -833,6 +838,9 @@ extern "C"
   extern void sysprm_free_session_parameters (SESSION_PARAM ** session_parameters);
 
 #if !defined (CS_MODE)
+#if defined (SERVER_MODE)
+  extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
+#endif
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
   extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
