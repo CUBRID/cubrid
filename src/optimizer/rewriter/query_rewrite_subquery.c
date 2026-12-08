@@ -877,6 +877,12 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
 
       /* from here on only an allocation can fail: the tree is reshaped in place */
+      if (info.is_in_form)
+	{
+	  /* the subquery computed its select list item only on the rows its WHERE kept: the synthesized equality that
+	   * computes it is evaluated after those conjuncts, as the terms over a merged view are */
+	  pt_set_pred_order (parser, info.on_cond->next, 1);
+	}
       subq = info.subq;
       if (info.is_derived)
 	{
