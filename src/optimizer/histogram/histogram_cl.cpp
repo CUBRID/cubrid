@@ -934,25 +934,29 @@ bind_refresh_spec_histogram (PT_NODE *classes, const char *attr_name, DB_VALUE *
   for (PT_NODE *c = classes; c != NULL; c = c->next)
     {
       DB_OBJECT *classop = c->info.name.db_object;
+      MOBJ obj = NULL;
       SM_CLASS *class_ = NULL;
+      SM_ATTRIBUTE *att = NULL;
       int attr_id, j;
 
-      /* the class walk fetched the class in this transaction: this reads the workspace */
-      if (au_fetch_class (classop, &class_, AU_FETCH_READ, AU_SELECT) != NO_ERROR || class_ == NULL)
+      /* read the class as the workspace holds it, without fetching it: a fetch locks the class, which is a
+       * request in every transaction, and this runs at every fingerprint. The class walk has brought the
+       * class cache up to date when its check was due; between two checks the cache is taken as it is */
+      if (ws_find (classop, &obj) != WS_FIND_MOP_NOTDELETED || obj == NULL)
 	{
-	  er_clear ();
 	  return false;
 	}
+      class_ = (SM_CLASS *) obj;
       if (class_->stats == NULL || class_->stats->attr_stats == NULL)
 	{
 	  continue;
 	}
-      attr_id = sm_att_id (classop, attr_name);
-      if (attr_id < 0)
+      att = classobj_find_attribute (class_, attr_name, 0);
+      if (att == NULL)
 	{
-	  er_clear ();
 	  continue;
 	}
+      attr_id = att->id;
       for (j = 0; j < class_->stats->n_attrs; j++)
 	{
 	  if (class_->stats->attr_stats[j].id == attr_id)
