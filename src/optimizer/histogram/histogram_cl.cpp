@@ -4143,6 +4143,31 @@ histogram_bind_value_hash (PARSER_CONTEXT *parser)
 }
 
 /*
+ * histogram_bind_same_values () - can the check be skipped because the execution binds the values of the last one?
+ *
+ * The same values are priced the same only while the histograms are the same, and those are checked against
+ * the server at most once every plan_cache_bind_stats_check_interval seconds. So the values of the last check
+ * stand for that long and no longer: a client that keeps binding one value would otherwise never look at the
+ * statistics again. With the interval 0 every execution checks.
+ */
+bool
+histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash)
+{
+  const int interval = prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL);
+  const INT64 now_ms = (INT64) std::chrono::duration_cast<std::chrono::milliseconds>
+		       (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+
+  if (value_hash != 0 && value_hash == ws->value_hash && interval > 0
+      && now_ms - ws->value_hash_ms < (INT64) interval * 1000)
+    {
+      return true;
+    }
+  ws->value_hash = value_hash;
+  ws->value_hash_ms = now_ms;
+  return false;
+}
+
+/*
  * histogram_bind_watch_check () - price the statement's predicates under the current bind
  *   values and compare each with the rows it was expected to scan when the plan was chosen:
  *   a replan when any one moved by the band or more, either way. Predicates expected to scan

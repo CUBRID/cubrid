@@ -296,12 +296,11 @@ db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_hash = histogram_bind_value_hash (parser);
-  if (value_hash != 0 && value_hash == ws->value_hash)
+  if (histogram_bind_same_values (ws, value_hash))
     {
-      /* the same values as the last check: no estimate can have moved */
+      /* the same values as the last check, which is recent: no estimate can have moved */
       return BIND_WATCH_KEEP;
     }
-  ws->value_hash = value_hash;
   hinted = db_is_bind_sensitive (statement);
 
   replan = histogram_bind_watch_check (parser, statement, ws, hinted ? BIND_WATCH_HINT_BAND : BIND_WATCH_BAND, &usable);
@@ -591,11 +590,10 @@ db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_hash = histogram_bind_value_hash (parser);
-  if (ws->cur_variant >= 0 && value_hash != 0 && value_hash == ws->value_hash)
+  if (histogram_bind_same_values (ws, value_hash) && ws->cur_variant >= 0)
     {
       return NO_ERROR;
     }
-  ws->value_hash = value_hash;
   if (ws->state == BIND_VARIANT_STATE_WATCH)
     {
       ws->checks++;
