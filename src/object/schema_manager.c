@@ -4155,10 +4155,15 @@ sm_get_class_with_statistics (MOP classop)
 	  int err = stats_get_histogram (classop, &class_->histogram);
 	  if (err != NO_ERROR)
 	    {
+	      if (ER_IS_ABORTED_DUE_TO_DEADLOCK (err) || ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+		{
+		  /* the transaction was aborted and the abort freed class_: keep the error, the statement must fail
+		   * (CBRD-28653) */
+		  return NULL;
+		}
 	      /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE
-	       * rewriting _db_histogram) must not fail the query -- proceed without it */
-	      stats_free_histogram_and_init (class_->histogram);
-	      class_->histogram = NULL;
+	       * rewriting _db_histogram) must not fail the query -- proceed without it.
+	       * stats_get_histogram () left class_->histogram NULL */
 	      er_clear ();
 	    }
 	}
@@ -13631,6 +13636,8 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
   SM_CLASS_CONSTRAINT *pk;
   char *fk_name = NULL;
   const char *table_name;
+  char *dropped_class_name = NULL;
+  bool drop_labels = false;
   MOP save_user, owner;
   DB_OBJECT *histogram_obj = NULL;
   int au_save;
@@ -13711,6 +13718,18 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
     {
       goto end;
     }
+
+  /* the internal queries below (revoking privileges, deleting the labels) can end the transaction as a deadlock
+   * victim, and the abort frees class_ and the name in it: keep what is read after them (CBRD-28653) */
+  dropped_class_name = strdup (table_name);
+  if (dropped_class_name == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (table_name) + 1);
+      goto end;
+    }
+  table_name = dropped_class_name;
+  drop_labels = sensitivity_label_is_allowed_on_class (class_);
 
   error = lockhint_subclasses (NULL, class_);
   if (error != NO_ERROR)
@@ -13962,10 +13981,13 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
       goto end;
     }
 
-  error = sensitivity_label_drop_of_dropped_class (class_);
-  if (error != NO_ERROR)
+  if (drop_labels)
     {
-      goto end;
+      error = sensitivity_label_drop_of_dropped_class (table_name);
+      if (error != NO_ERROR)
+	{
+	  goto end;
+	}
     }
 
   /* This to be maintained as long as the class is cached in the workspace, dirty or not. When the deleted class is
@@ -13997,6 +14019,10 @@ end:
   if (oldsubs != NULL)
     {
       ml_free (oldsubs);
+    }
+  if (dropped_class_name != NULL)
+    {
+      free_and_init (dropped_class_name);
     }
 
   if (error != NO_ERROR && error != ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED && error != ER_LK_UNILATERALLY_ABORTED)

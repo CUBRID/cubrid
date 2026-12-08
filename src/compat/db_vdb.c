@@ -132,6 +132,7 @@ static BIND_WATCH_STATE **db_stmt_bind_watch_ptr (PT_NODE * statement);
 static BIND_WATCH_STATE *db_stmt_bind_watch_state (PARSER_CONTEXT * parser, PT_NODE * statement);
 static bool db_bind_watch_is_open (PT_NODE * statement);
 static BIND_WATCH_VERDICT db_bind_watch_verdict (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_compile_statement_local_internal (DB_SESSION * session);
 static bool db_bind_variant_mode (PT_NODE * statement);
 static int db_bind_variant_step (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION * kept,
@@ -1716,6 +1717,33 @@ db_has_untyped_host_var (const PARSER_CONTEXT * parser)
  */
 int
 db_compile_statement_local (DB_SESSION * session)
+{
+  unsigned int abort_count = tran_get_client_abort_count ();
+  int statement_id;
+  int error;
+
+  statement_id = db_compile_statement_local_internal (session);
+  if (statement_id > 0)
+    {
+      /* a compile step that takes a failure as optional (the optimizer reading a histogram) may have hidden that
+       * the transaction was aborted during the compile (CBRD-28653) */
+      error = tran_check_client_abort_since (abort_count);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
+  return statement_id;
+}
+
+/*
+ * db_compile_statement_local_internal() -
+ * return:
+ * session(in) :
+ */
+static int
+db_compile_statement_local_internal (DB_SESSION * session)
 {
   PARSER_CONTEXT *parser;
   int stmt_ndx;
@@ -3674,6 +3702,8 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
        * this, CCI/JDBC prepared statements -- which never build a PT_EXECUTE_PREPARE node and so never
        * reach the header-flag consumer in do_get_prepared_statement_info () -- would never price a
        * `?` predicate with real values. */
+      unsigned int abort_count = tran_get_client_abort_count ();
+
       if (db_bind_variant_mode (statement) && parser->flag.set_host_var && parser->host_var_count > 0
 	  && statement->xasl_id != NULL)
 	{
@@ -3712,6 +3742,16 @@ db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUER
 	  /* the plan has now been priced under real values (or nothing in it can be priced, which
 	   * cannot change while it lives), so the unpeeked contract is satisfied either way */
 	  statement->flag.hv_pred_plan_unpeeked = 0;
+	}
+
+      /* pricing the values reads histograms and takes a failure to read one as no histogram: it may have hidden
+       * that the transaction was aborted, and the statement must not go on in the next one (CBRD-28653) */
+      err = tran_check_client_abort_since (abort_count);
+      if (err != NO_ERROR)
+	{
+	  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+	  assert (result == NULL || *result == NULL);
+	  return err;
 	}
 
       /* now, execute the statement by calling do_execute_statement() */

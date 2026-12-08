@@ -695,13 +695,16 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
     }
   if (class_->histogram == NULL)
     {
-      if (stats_get_histogram (classop, &class_->histogram) != NO_ERROR)
+      int err = stats_get_histogram (classop, &class_->histogram);
+      if (err != NO_ERROR)
 	{
 	  /* same contract as sm_get_class_with_statistics (): the histogram is optional and a
-	   * transient fetch failure must not fail the statement */
-	  stats_free_histogram_and_init (class_->histogram);
-	  class_->histogram = NULL;
-	  er_clear ();
+	   * transient fetch failure must not fail the statement, but an aborted transaction must, and the abort
+	   * freed class_ (CBRD-28653). stats_get_histogram () left class_->histogram NULL */
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (err) && !ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()))
+	    {
+	      er_clear ();
+	    }
 	  return NULL;
 	}
     }
@@ -2691,9 +2694,10 @@ db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **
 }
 
 int
-stats_get_histogram (MOP classop, HIST_STATS **histogram)
+stats_get_histogram (MOP classop, HIST_STATS **histogram_out)
 {
   int error = NO_ERROR;
+  HIST_STATS *hist = NULL;
   DB_OBJECT *histogram_obj = NULL;
   SM_ATTRIBUTE *att;
   SM_CLASS *class_ = NULL;
@@ -2707,59 +2711,60 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
     }
 
   attr_count = class_->att_count;
-  *histogram = (HIST_STATS *) db_ws_alloc (sizeof (HIST_STATS));
-  if (*histogram == NULL)
+  hist = (HIST_STATS *) db_ws_alloc (sizeof (HIST_STATS));
+  if (hist == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset (*histogram, 0, sizeof (HIST_STATS));
+  memset (hist, 0, sizeof (HIST_STATS));
 
-  (*histogram)->n_attrs = attr_count;
-  (*histogram)->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
+  hist->n_attrs = attr_count;
+  hist->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
   if (attr_count == 0)
     {
-      (*histogram)->histogram = NULL;
-      (*histogram)->null_frequency = NULL;
+      hist->histogram = NULL;
+      hist->null_frequency = NULL;
+      *histogram_out = hist;
       return NO_ERROR;
     }
 
-  (*histogram)->histogram = (DB_VALUE **) db_ws_alloc (sizeof (DB_VALUE *) * attr_count);
-  if ((*histogram)->histogram == NULL)
+  hist->histogram = (DB_VALUE **) db_ws_alloc (sizeof (DB_VALUE *) * attr_count);
+  if (hist->histogram == NULL)
     {
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist);
+      hist = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset ((*histogram)->histogram, 0, sizeof (DB_VALUE *) * attr_count);
+  memset (hist->histogram, 0, sizeof (DB_VALUE *) * attr_count);
 
-  (*histogram)->null_frequency = (double *) db_ws_alloc (sizeof (double) * attr_count);
-  if ((*histogram)->null_frequency == NULL)
+  hist->null_frequency = (double *) db_ws_alloc (sizeof (double) * attr_count);
+  if (hist->null_frequency == NULL)
     {
-      db_ws_free ((*histogram)->histogram);
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist->histogram);
+      db_ws_free (hist);
+      hist = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  memset ((*histogram)->null_frequency, 0, sizeof (double) * attr_count);
+  memset (hist->null_frequency, 0, sizeof (double) * attr_count);
 
-  (*histogram)->attr_ids = (int *) db_ws_alloc (sizeof (int) * attr_count);
-  if ((*histogram)->attr_ids == NULL)
+  hist->attr_ids = (int *) db_ws_alloc (sizeof (int) * attr_count);
+  if (hist->attr_ids == NULL)
     {
-      db_ws_free ((*histogram)->null_frequency);
-      db_ws_free ((*histogram)->histogram);
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist->null_frequency);
+      db_ws_free (hist->histogram);
+      db_ws_free (hist);
+      hist = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   for (int k = 0; k < attr_count; k++)
     {
-      (*histogram)->attr_ids[k] = -1;
+      hist->attr_ids[k] = -1;
     }
 
 
   int i = 0;
 
-  if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL
+  if (hist == NULL || hist->histogram == NULL || hist->null_frequency == NULL
       || class_->attributes == NULL)
     {
       goto error_end;
@@ -2772,20 +2777,20 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
       DB_VALUE *histogram_value = NULL;
       DB_VALUE null_frequency_value;
       error = db_get_histogram_for_optimizer (classop, attname, &histogram_obj);
-
-      if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL)
-	{
-	  goto error_end;
-	}
-
-      (*histogram)->histogram[i] = NULL;
-      (*histogram)->null_frequency[i] = -1.0; // -1.0 means not set
-      (*histogram)->attr_ids[i] = att->id;
-
       if (error != NO_ERROR)
 	{
+	  /* do not read att: an aborted transaction has freed the class structure (CBRD-28653) */
 	  goto error_end;
 	}
+
+      if (hist == NULL || hist->histogram == NULL || hist->null_frequency == NULL)
+	{
+	  goto error_end;
+	}
+
+      hist->histogram[i] = NULL;
+      hist->null_frequency[i] = -1.0; // -1.0 means not set
+      hist->attr_ids[i] = att->id;
 
       if (histogram_obj == NULL)
 	{
@@ -2821,49 +2826,50 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
 	  goto error_end;
 	}
 
-      (*histogram)->histogram[i] = histogram_value; /* should clear histogram_value */
+      hist->histogram[i] = histogram_value; /* should clear histogram_value */
       if (db_value_is_null (&null_frequency_value))
 	{
-	  (*histogram)->null_frequency[i] = 0.0;
+	  hist->null_frequency[i] = 0.0;
 	}
       else
 	{
-	  (*histogram)->null_frequency[i] = db_get_double (&null_frequency_value);
+	  hist->null_frequency[i] = db_get_double (&null_frequency_value);
 	}
       i++;
     }
+  *histogram_out = hist;
   return NO_ERROR;
 
 error_end:
   /* Free all allocated memory */
-  if (*histogram != NULL)
+  if (hist != NULL)
     {
-      if ((*histogram)->histogram != NULL)
+      if (hist->histogram != NULL)
 	{
 	  for (int j = 0; j < i; j++)
 	    {
-	      if ((*histogram)->histogram[j] != NULL)
+	      if (hist->histogram[j] != NULL)
 		{
-		  db_value_clear ((*histogram)->histogram[j]);
-		  db_ws_free ((*histogram)->histogram[j]);
-		  (*histogram)->histogram[j] = NULL;
+		  db_value_clear (hist->histogram[j]);
+		  db_ws_free (hist->histogram[j]);
+		  hist->histogram[j] = NULL;
 		}
 	    }
-	  db_ws_free ((*histogram)->histogram);
-	  (*histogram)->histogram = NULL;
+	  db_ws_free (hist->histogram);
+	  hist->histogram = NULL;
 	}
-      if ((*histogram)->attr_ids != NULL)
+      if (hist->attr_ids != NULL)
 	{
-	  db_ws_free ((*histogram)->attr_ids);
-	  (*histogram)->attr_ids = NULL;
+	  db_ws_free (hist->attr_ids);
+	  hist->attr_ids = NULL;
 	}
-      if ((*histogram)->null_frequency != NULL)
+      if (hist->null_frequency != NULL)
 	{
-	  db_ws_free ((*histogram)->null_frequency);
-	  (*histogram)->null_frequency = NULL;
+	  db_ws_free (hist->null_frequency);
+	  hist->null_frequency = NULL;
 	}
-      db_ws_free (*histogram);
-      *histogram = NULL;
+      db_ws_free (hist);
+      hist = NULL;
     }
   return error;
 }
