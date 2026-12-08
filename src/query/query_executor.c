@@ -34187,7 +34187,7 @@ query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * x
 	    {
 	      if (att_id == spec->s_id.s.isid.bt_attr_ids[i])
 		{
-		  sort_index_pos = i;
+		  sort_index_pos = btree_key_pos_of_attr (i, spec->s_id.s.isid.indx_info->func_idx_col_id);
 		  break;
 		}
 	    }
