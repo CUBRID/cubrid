@@ -142,6 +142,8 @@ struct qmgr_query_entry
 };
 
 extern QMGR_QUERY_ENTRY *qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
+extern void qmgr_clear_list_cache_entry_refs (THREAD_ENTRY * thread_p, int tran_index,
+					      const QFILE_LIST_CACHE_ENTRY * lent);
 extern int qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int trans_cnt);
 extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);

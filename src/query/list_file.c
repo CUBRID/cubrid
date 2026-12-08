@@ -7194,6 +7194,7 @@ qfile_end_use_of_list_cache_entry (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_ENT
 #if defined(SERVER_MODE)
   int tran_index;
   int *p, *r;
+  bool was_user = false;
 #if defined(WINDOWS)
   unsigned int num_elements;
 #else
@@ -7230,6 +7231,7 @@ qfile_end_use_of_list_cache_entry (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_ENT
       lent->last_ta_idx = num_elements;
       if (p)
 	{
+	  was_user = true;
 	  *p = 0;
 	  /* do compaction */
 	  if (p + 1 < r)
@@ -7245,6 +7247,13 @@ qfile_end_use_of_list_cache_entry (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE_ENT
   if (lent->last_ta_idx == 0)
     {
       lent->uncommitted_marker = false;
+    }
+
+  /* the users are counted by transaction, so once this transaction leaves them the entry can be freed while its
+   * other query entries still point at it */
+  if (was_user)
+    {
+      qmgr_clear_list_cache_entry_refs (thread_p, tran_index, lent);
     }
 
 #if !defined (NDEBUG)

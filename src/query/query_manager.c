@@ -602,6 +602,41 @@ qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index
 }
 
 /*
+ * qmgr_clear_list_cache_entry_refs () - Clear the references of the query entries of a transaction to a list cache
+ *                                       entry that no longer counts the transaction as its user
+ *   return:
+ *   tran_index(in) : the transaction
+ *   lent(in)       : the list cache entry
+ *
+ * Note: The list cache entry counts its users by transaction, not by query entry. Once the transaction leaves its
+ *       users, by an invalidation or by the end of one of its queries, the entry can be freed, and another query
+ *       entry still pointing at it would end its use again on the free entry (CBRD-28701).
+ */
+void
+qmgr_clear_list_cache_entry_refs (THREAD_ENTRY * thread_p, int tran_index, const QFILE_LIST_CACHE_ENTRY * lent)
+{
+  QMGR_TRAN_ENTRY *tran_entry_p;
+  QMGR_QUERY_ENTRY *query_p;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  for (query_p = tran_entry_p->query_entry_list_p; query_p != NULL; query_p = query_p->next)
+    {
+      if (query_p->list_ent == lent)
+	{
+	  query_p->list_ent = NULL;
+	}
+    }
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+}
+
+/*
  * qmgr_delete_query_entry () -
  *   return:
  *   query_id(in)       : query identifier
