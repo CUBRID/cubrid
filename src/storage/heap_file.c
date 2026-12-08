@@ -15691,7 +15691,7 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
     }
   for (i = 0; i < repr->n_attributes && !has_lob; i++)
     {
-      has_lob = repr->attributes[i].type == DB_TYPE_BLOB || repr->attributes[i].type == DB_TYPE_CLOB;
+      has_lob = TP_IS_LOB_TYPE (repr->attributes[i].type);
     }
   heap_classrepr_free_and_init (repr, &cache_index);
   if (!has_lob)
@@ -15709,7 +15709,7 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
     {
       HEAP_ATTRVALUE *value = &attr_info.values[i];
       DB_TYPE type = value->last_attrepr->type;
-      if ((type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || db_value_is_null (&value->dbvalue))
+      if (!TP_IS_LOB_TYPE (type) || db_value_is_null (&value->dbvalue))
         {
           continue;
         }
@@ -25873,13 +25873,19 @@ heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancac
       DB_TYPE type = DB_VALUE_DOMAIN_TYPE (&value->dbvalue);
       DB_ELO *elo;
 
-      if ((type != DB_TYPE_BLOB && type != DB_TYPE_CLOB) || DB_IS_NULL (&value->dbvalue))
+      if (!TP_IS_LOB_TYPE (type) || DB_IS_NULL (&value->dbvalue))
 	{
 	  continue;
 	}
       elo = db_get_elo (&value->dbvalue);
       if (elo == NULL || elo->locator == NULL || es_get_type (elo->locator) != ES_POSIX)
 	{
+	  continue;
+	}
+      if (heap_lob_path_relative (ES_POSIX_PATH_POS (elo->locator)) == NULL)
+	{
+	  /* a file outside the LOB base path (loaddb of an absolute path) is in no column directory, so no DROP
+	   * TABLE removes it */
 	  continue;
 	}
       heap_lob_column_dir (&upd_scancache->node.hfid, value->attrid, column_dir, sizeof (column_dir));

@@ -15169,7 +15169,7 @@ xlocator_relocate_lobs (THREAD_ENTRY * thread_p, OID * class_oid)
   for (i = 0; i < attr_info.num_values; i++)
     {
       DB_TYPE type = TP_DOMAIN_TYPE (attr_info.values[i].last_attrepr->domain);
-      if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
+      if (TP_IS_LOB_TYPE (type))
 	{
 	  has_lob = true;
 	  break;

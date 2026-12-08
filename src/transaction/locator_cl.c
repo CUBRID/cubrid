@@ -4496,7 +4496,7 @@ locator_class_has_lob_attribute (MOBJ class_obj)
 
   for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
     {
-      if (att->type->id == DB_TYPE_BLOB || att->type->id == DB_TYPE_CLOB)
+      if (TP_IS_LOB_TYPE (att->type->id))
 	{
 	  return true;
 	}
