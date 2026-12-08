@@ -1249,7 +1249,6 @@ static int btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STAT
 static int btree_get_stats_prefix_skip_scan_level (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, int level,
 						   bool * exhausted, int *count);
 static UINT64 btree_get_stats_hash_bytes (UINT64 hash, const void *bytes, size_t size);
-static UINT64 btree_get_stats_hash_finalize (UINT64 hash);
 static UINT64 btree_get_stats_value_hash (const DB_VALUE * value);
 static UINT64 btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value);
 static UINT64 btree_get_stats_prefix_value_hash (const DB_VALUE * value);
@@ -7183,7 +7182,7 @@ btree_get_stats_midxkey (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, DB_MIDX
 		  goto exit_on_error;
 		}
 	      val_hash = DB_IS_NULL (&elem) ? ~0ULL : btree_get_stats_prefix_value_hash (&elem);
-	      hash = btree_get_stats_hash_finalize (hash + val_hash);
+	      hash = mht_mixhash64 (hash + val_hash);
 	      env->prefix_sample[(size_t) k * BTREE_STATS_DUJ1_SAMPLE + slot] = hash;
 	      if (elem.need_clear == true)
 		{
@@ -7702,31 +7701,8 @@ btree_get_stats_hash_bytes (UINT64 hash, const void *bytes, size_t size)
 
   for (i = 0; i < size; i++)
     {
-      hash = (hash ^ p[i]) * 1099511628211ULL;
+      hash = (hash ^ p[i]) * MHT_FNV_PRIME_64;
     }
-
-  return hash;
-}
-
-/*
- * btree_get_stats_hash_finalize () - spread every input bit over the whole 64-bit hash (fmix64 of MurmurHash3)
- *   return: 64-bit hash
- *   hash(in): hash to finalize
- *
- * Note: (CBRD-28213) FNV-1a ends with a multiplication by its prime, so two values that differ only in the low
- * bytes keep hashes whose difference is linear in those bytes. The prefix hash used to add the element hash to
- * the previous level multiplied by the same prime, and the two linear terms cancelled: the pairs of small
- * integers (a, b) collided by the tens of thousands, and the Duj1 estimate of pkeys[1] fell more than ten times.
- * The element hash and every level of the prefix hash are finalized so that no linear relation survives.
- */
-static UINT64
-btree_get_stats_hash_finalize (UINT64 hash)
-{
-  hash ^= hash >> 33;
-  hash *= 0xff51afd7ed558ccdULL;
-  hash ^= hash >> 33;
-  hash *= 0xc4ceb9fe1a85ec53ULL;
-  hash ^= hash >> 33;
 
   return hash;
 }
@@ -7809,17 +7785,22 @@ btree_get_stats_hash_string (UINT64 hash, const DB_VALUE * value)
  * Method:
  *   - btree_get_stats_value_hash () mixes the whole value into 64 bits; only a type it does not list falls back to
  *     mht_valhash64 (). Strings follow the comparison of their collation (btree_get_stats_hash_string ()).
- *   - The result is finalized (CBRD-28213).
+ *   - The result is finalized by mht_mixhash64 () (CBRD-28213).
  *
  * Reason:
  *   - (CBRD-27701) The Duj1 estimate counts distinct hashes, so the hash must be equal for equal values and distinct
  *     for distinct ones.
  *   - mht_valhash () is made for hash table buckets (32 bits, where a collision costs only a comparison).
+ *   - (CBRD-28213) FNV-1a ends with a multiplication by its prime, so two values that differ only in the low bytes
+ *     keep hashes whose difference is linear in those bytes. The prefix hash used to add the element hash to the
+ *     previous level multiplied by the same prime, and the two linear terms cancelled: the pairs of small integers
+ *     (a, b) collided by the tens of thousands, and the Duj1 estimate of pkeys[1] fell more than ten times. The element
+ *     hash and every level of the prefix hash are finalized so that no linear relation survives.
  */
 static UINT64
 btree_get_stats_prefix_value_hash (const DB_VALUE * value)
 {
-  return btree_get_stats_hash_finalize (btree_get_stats_value_hash (value));
+  return mht_mixhash64 (btree_get_stats_value_hash (value));
 }
 
 /*
@@ -7830,7 +7811,7 @@ btree_get_stats_prefix_value_hash (const DB_VALUE * value)
 static UINT64
 btree_get_stats_value_hash (const DB_VALUE * value)
 {
-  UINT64 hash = 14695981039346656037ULL;
+  UINT64 hash = MHT_FNV_OFFSET_64;
 
   switch (DB_VALUE_TYPE (value))
     {
