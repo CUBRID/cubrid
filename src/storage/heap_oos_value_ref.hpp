@@ -24,12 +24,13 @@
 #define _HEAP_OOS_VALUE_REF_HPP_
 
 #include "oos_file.hpp"
+#include "span.hpp"
 
 #include <cstddef>
-#include <vector>
 
 class heap_pending_record;
 struct heap_cache_attrinfo;
+struct heap_rec_layout;
 
 /* Decoded reference, not the packed record format. Both alternatives copy into
  * caller-owned storage; callers never borrow a pending payload or a page. */
@@ -43,6 +44,20 @@ class heap_oos_value_ref
     std::size_t length () const
     {
       return m_length;
+    }
+    bool is_disk () const
+    {
+      return m_kind == kind::disk;
+    }
+    const oos_chain_ref &disk_ref () const
+    {
+      return m_value.disk;
+    }
+    void set_disk (const OID &head_oid, std::size_t length, const LOG_LSA &stamp)
+    {
+      m_kind = kind::disk;
+      m_length = length;
+      m_value.disk = { head_oid, stamp };
     }
     int read_into (THREAD_ENTRY *thread_p, oos_buffer destination) const;
 
@@ -60,7 +75,8 @@ class heap_oos_value_ref
       value () : disk {} {}
     } m_value;
     friend int heap_oos_read_grouped_payloads (THREAD_ENTRY *, RECDES *, heap_cache_attrinfo *,
-	std::vector<RECDES> &, bool *, const heap_pending_record *);
+	const heap_rec_layout *, cubbase::span<int>, bool *, const heap_pending_record *);
+    friend struct heap_oos_grouped_decoder;
     friend int heap_oos_finalize_record (THREAD_ENTRY *, const OID *, RECDES *, heap_pending_record *);
 };
 
