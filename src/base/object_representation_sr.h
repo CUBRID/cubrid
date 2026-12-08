@@ -244,6 +244,7 @@ struct or_classrep
 
   unsigned needs_indexes:1;	/* flag indicating if indexes were not loaded */
   unsigned has_partition_info:1;	/* flag indicating if class has partition info */
+  unsigned has_oos_force_outline:1;	/* flag indicating if any variable attribute uses FORCE_OUTLINE */
 };
 
 typedef struct or_class OR_CLASS;

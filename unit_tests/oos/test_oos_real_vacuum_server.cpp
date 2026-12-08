@@ -1209,6 +1209,9 @@ insert_id_vacuumed (const OID &oid)
 // until the vacuum worker queues on it, then checks that the last page is free and that the real
 // allocator finishes.
 // ============================================================================
+static int slot_record_type (const OID &oid);
+static bool row_removed (int record_type);
+
 TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
 {
   RECDES oos_rec {};
@@ -1228,13 +1231,29 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
   HEAP_OPERATION_CONTEXT insert_ctx;
   heap_create_insert_context (&insert_ctx, &hfid, &class_oid, &heap_rec, &scan_cache);
   ASSERT_EQ (heap_insert_logical (thread_p, &insert_ctx, &last_watcher), NO_ERROR);
-  const OID heap_oid = insert_ctx.res_oid;
+  OID heap_oid = insert_ctx.res_oid;
   ASSERT_EQ (heap_oid.pageid, last_vpid.pageid);
   ASSERT_EQ (heap_oid.volid, last_vpid.volid);
-  VACUUM_LOG_BLOCKID insert_block = current_log_blockid ();
+
+  /* Keep a second live row on last_vpid so deleting heap_oid does not deallocate the page. */
+  PGBUF_WATCHER anchor_watcher;
+  PGBUF_INIT_WATCHER (&anchor_watcher, PGBUF_ORDERED_HEAP_NORMAL, &hfid);
+  ASSERT_EQ (pgbuf_ordered_fix (thread_p, &last_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &anchor_watcher), NO_ERROR);
+  RECDES anchor_rec {};
+  ASSERT_EQ (build_plain_heap_recdes (64, anchor_rec), NO_ERROR);
+  test_oos_utils::auto_freed_recdes_ptr defer_anchor (&anchor_rec, recdes_free_data_area);
+  HEAP_OPERATION_CONTEXT anchor_ctx;
+  heap_create_insert_context (&anchor_ctx, &hfid, &class_oid, &anchor_rec, &scan_cache);
+  ASSERT_EQ (heap_insert_logical (thread_p, &anchor_ctx, &anchor_watcher), NO_ERROR);
+  ASSERT_EQ (anchor_ctx.res_oid.pageid, last_vpid.pageid);
   commit_current_tran ();
 
-  /* Take the header before the insert's log block closes, so vacuum cannot reach the row first. */
+  /* Delete the OOS row so vacuum reaches VACUUM_RECORD_REMOVE and needs the OOS VFID from the heap header. */
+  ASSERT_EQ (heap_delete_mvcc (hfid, class_oid, scan_cache, heap_oid), NO_ERROR);
+  VACUUM_LOG_BLOCKID delete_block = current_log_blockid ();
+  commit_current_tran ();
+
+  /* Take the header before the delete's log block closes, so vacuum cannot reach the row first. */
   VPID header_vpid;
   header_vpid.volid = hfid.vfid.volid;
   header_vpid.pageid = hfid.hpgid;
@@ -1242,11 +1261,11 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
   PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, &hfid);
   ASSERT_EQ (pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher), NO_ERROR);
 
-  /* Ending a transaction requires that it hold no pages, so close the insert's log block with OOS
+  /* Ending a transaction requires that it hold no pages, so close the delete's log block with OOS
    * inserts, which are not MVCC operations, and with the log flush a commit would do. Vacuum skips
    * blocks near the end of the flushed log. */
   bool log_advanced = true;
-  for (int guard = 0; log_advanced && current_log_blockid () <= insert_block + 1; guard++)
+  for (int guard = 0; log_advanced && current_log_blockid () <= delete_block + 1; guard++)
     {
       OID filler_oid = OID_INITIALIZER;
       log_advanced = guard < 20000
@@ -1283,16 +1302,17 @@ TEST_F (OosRealVacuum, VacuumWaitsForHeapHeaderWithoutHoldingLastPage)
   pgbuf_ordered_unfix (thread_p, &header_watcher);
   commit_current_tran ();
 
-  ASSERT_TRUE (log_advanced) << "OOS filler failed to close the insert's log block";
+  ASSERT_TRUE (log_advanced) << "OOS filler failed to close the delete's log block";
   ASSERT_TRUE (vacuum_waits_for_header) << "vacuum never queued on the heap header";
   EXPECT_TRUE (last_page_free)
       << "vacuum held the last heap page while it waited for the heap header; an allocator holding the header "
       "would wait for that page until the latch timeout";
   EXPECT_TRUE (!last_page_free || allocation_finished) << "heap_alloc_new_pages failed while vacuum waited";
 
-  EXPECT_TRUE (wait_for_vacuum ([&heap_oid] { return insert_id_vacuumed (heap_oid); }, 60))
-      << "vacuum did not finish the row after the header was released";
-  EXPECT_FALSE (oos_unreadable (oos_oid)) << "vacuum of a live row lost its OOS value";
+  EXPECT_TRUE (wait_for_vacuum ([&heap_oid] { return row_removed (slot_record_type (heap_oid)); }, 60))
+      << "vacuum did not remove the deleted row after the header was released";
+  EXPECT_TRUE (wait_for_vacuum ([this, &oos_oid] { return oos_unreadable (oos_oid); }, 60))
+      << "vacuum did not reclaim the deleted row's OOS value after the header was released";
 }
 
 /* Record type in the row's slot. REC_UNKNOWN means the slot is gone, and -1 means the page cannot be fixed. */
@@ -2442,6 +2462,30 @@ TEST_F (OosRealVacuumReclaimFault, PageLatchTimeoutDefersTheBlockAndTheRerunFini
   EXPECT_TRUE (reclaimed) << "the rerun did not finish the dropped chain";
   expect_value (new_oos_oid, 2 * bridge_oos_get_max_chunk_size_within_page () + 101,
 		"the new version's chain must survive");
+}
+
+TEST_F (OosRealVacuumHeaderHeld, LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader)
+{
+  OID oos_oid = OID_INITIALIZER;
+  OID heap_oid = OID_INITIALIZER;
+  insert_row_on_new_page (false, heap_oid, oos_oid);
+  ASSERT_FALSE (HasFatalFailure ());
+  ASSERT_NE (heap_oid.pageid, hfid.hpgid);
+  const VACUUM_LOG_BLOCKID insert_block = current_log_blockid ();
+
+  const int deferrals_before = deferrals ();
+  PGBUF_WATCHER header_watcher;
+  ASSERT_TRUE (hold_header_and_close_blocks (header_watcher, insert_block));
+
+  /* Live OOS row only needs VACUUM_RECORD_DELETE_INSID_PREV_VER; vacuum must not look up OOS VFID
+   * on the held heap header or defer the block. */
+  const bool vacuumed = wait_for_vacuum ([&heap_oid] { return insert_id_vacuumed (heap_oid); }, 60);
+  const int deferrals_while_held = deferrals () - deferrals_before;
+  release_header (header_watcher);
+
+  EXPECT_TRUE (vacuumed) << "live OOS row insert-id vacuum was blocked by the held heap header";
+  EXPECT_EQ (deferrals_while_held, 0) << "vacuum tried to look up the OOS file for INSID_PREV_VER";
+  EXPECT_FALSE (oos_unreadable (oos_oid));
 }
 
 TEST_F (OosRealVacuumReclaimFault, OtherReclaimFailureStillStopsTheServer)

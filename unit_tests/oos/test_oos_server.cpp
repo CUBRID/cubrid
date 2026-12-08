@@ -32,6 +32,8 @@
 #include "lock_manager.h"
 #include "scope_exit.hpp"
 #include "server_support.h"
+#include "thread_entry_task.hpp"
+#include "thread_manager.hpp"
 #include "xserver_interface.h"
 #include "test_oos_server_common.hpp"
 
@@ -40,7 +42,10 @@
 #include <unistd.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -2116,6 +2121,73 @@ TEST (OosServerTest, OosInlineLengthMatchesAcrossPages)
       recdes_free_data_area (&rec_in);
       recdes_free_data_area (&rec_out);
     }
+}
+
+TEST (OosServerTest, FindVfidWithCreateDoesNotBlockOnReadLatchedHeaderWhenOosExists)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+
+  HFID hfid;
+  HFID_SET_NULL (&hfid);
+  ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, false), NO_ERROR);
+  scope_exit destroy_heap ([&] () noexcept
+  {
+    if (!HFID_IS_NULL (&hfid))
+      {
+	(void) xheap_destroy (thread_p, &hfid, &class_oid);
+	(void) xtran_server_commit (thread_p, false);
+      }
+  });
+
+  VFID oos_vfid = VFID_INITIALIZER;
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
+  ASSERT_FALSE (VFID_ISNULL (&oos_vfid));
+
+  /* Hold a READ latch on the heap header page on this thread while a worker calls heap_oos_find_vfid(..., true).
+   * If docreate=true took a WRITE latch unconditionally, the worker would block until timeout/deadlock. */
+  auto *pool = thread_create_worker_pool<cubthread::stats_t::on> (1, 1, "oos-find-vfid-reader",
+	       thread_get_entry_manager (), true);
+  ASSERT_NE (pool, nullptr);
+  scope_exit destroy_pool ([&] () noexcept
+  {
+    thread_get_manager ()->destroy_worker_pool (pool);
+  });
+
+  VPID hdr_vpid = { hfid.hpgid, hfid.vfid.volid };
+  PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (hdr_page, nullptr);
+  scope_exit unfix_hdr ([&] () noexcept
+  {
+    if (hdr_page != nullptr)
+      {
+	pgbuf_unfix_and_init (thread_p, hdr_page);
+      }
+  });
+
+  struct lookup_result
+  {
+    std::atomic<bool> done { false };
+    bool ok = false;
+    VFID found = VFID_INITIALIZER;
+  } result;
+
+  auto *task = new cubthread::entry_callable_task ([hfid, &result] (cubthread::entry &e)
+  {
+    result.ok = heap_oos_find_vfid (&e, &hfid, &result.found, true);
+    result.done.store (true, std::memory_order_release);
+  });
+  thread_get_manager ()->push_task (pool, task);
+
+  for (int i = 0; i < 500 && !result.done.load (std::memory_order_acquire); ++i)
+    {
+      std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+
+  EXPECT_TRUE (result.done.load (std::memory_order_acquire))
+      << "heap_oos_find_vfid(docreate=true) blocked behind a READ latch even though OOS file exists";
+  EXPECT_TRUE (result.ok);
+  EXPECT_TRUE (VFID_EQ (&result.found, &oos_vfid));
 }
 
 int

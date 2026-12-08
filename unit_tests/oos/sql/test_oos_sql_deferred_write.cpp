@@ -40,6 +40,7 @@
 #include "xserver_interface.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
+#include "scope_exit.hpp"
 #include "thread_entry.hpp"
 #include "transform_cl.h"
 
@@ -2471,6 +2472,111 @@ TEST_F (OosSqlDeferredWrite, SpilloverMixedOwnershipAndWideColumns)
   EXPECT_EQ (matches, 1);
   ASSERT_EQ (db_abort_transaction (), NO_ERROR);
 }
+
+TEST_F (OosSqlDeferredWrite, UpdateOverEightColumnsDemotesAndReusesStubs)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_wide16 ("
+		       "id INT PRIMARY KEY, "
+		       "c1 VARCHAR(64), c2 VARCHAR(64), c3 VARCHAR(64), c4 VARCHAR(64), c5 VARCHAR(64), "
+		       "c6 VARCHAR(64), c7 VARCHAR(64), c8 VARCHAR(64), c9 VARCHAR(64), c10 VARCHAR(64), "
+		       "big1 VARCHAR(8000), big2 VARCHAR(8000), "
+		       "c11 INT, c12 INT, c13 INT)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_wide16 VALUES ("
+		       "1, 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', "
+		       "REPEAT('B', 6000), REPEAT('C', 6000), 11, 12, 13)"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_wide16 VALUES ("
+		       "2, 'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'b9', 'b10', "
+		       "REPEAT('D', 6000), REPEAT('E', 6000), 21, 22, 23)"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  /* Update small columns only on row 1 (reusing both OOS stubs), and big2 on row 2. */
+  ASSERT_GE (exec_sql ("UPDATE t_wide16 SET c1 = 'u1', c11 = 111 WHERE id = 1"), 0);
+  ASSERT_GE (exec_sql ("UPDATE t_wide16 SET big2 = REPEAT('F', 6500), c12 = 222 WHERE id = 2"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  int matches = 0;
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_wide16 WHERE id = 1 AND c1 = 'u1' AND c11 = 111 "
+			       "AND big1 = REPEAT('B', 6000) AND big2 = REPEAT('C', 6000)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_wide16 WHERE id = 2 AND c12 = 222 "
+			       "AND big1 = REPEAT('D', 6000) AND big2 = REPEAT('F', 6500)", &matches), NO_ERROR);
+  EXPECT_EQ (matches, 1);
+}
+
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+TEST_F (OosSqlDeferredWrite, UpdateScancacheOosPrepGateCachesAndResets)
+{
+  ownerless_copyarea plain_input;
+  ASSERT_NO_FATAL_FAILURE (plain_input.set_up ());
+
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_forced (id INT, payload BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  DB_OBJECT *forced_cls = db_find_class ("t_oos_forced");
+  ASSERT_NE (forced_cls, nullptr);
+  OID forced_oid = *db_identifier (forced_cls);
+  HFID forced_hfid;
+  ASSERT_EQ (heap_get_class_hfid (plain_input.thread_p, &forced_oid, &forced_hfid, nullptr), NO_ERROR);
+
+  DB_OBJECT *forced_row = db_create (forced_cls);
+  ASSERT_NE (forced_row, nullptr);
+  DB_VALUE value;
+  db_make_int (&value, 1);
+  ASSERT_EQ (db_put (forced_row, "id", &value), NO_ERROR);
+  const std::string payload (64, '\xCD');
+  db_make_varbit (&value, DB_MAX_VARBIT_PRECISION, payload.data (), payload.size () * 8);
+  ASSERT_EQ (db_put (forced_row, "payload", &value), NO_ERROR);
+  MOBJ forced_cls_obj = static_cast<MOBJ> (forced_cls->object);
+  MOBJ forced_row_obj = static_cast<MOBJ> (forced_row->object);
+  const int cap = tf_object_size (forced_cls_obj, forced_row_obj) + OR_MVCC_MAX_HEADER_SIZE;
+  LC_COPYAREA *forced_area = locator_allocate_copy_area_by_length (cap + sizeof (LC_COPYAREA_MANYOBJS));
+  ASSERT_NE (forced_area, nullptr);
+  scope_exit free_forced_area ([&] () noexcept
+  {
+    locator_free_copy_area (forced_area);
+  });
+  RECDES forced_record = RECDES_INITIALIZER;
+  forced_record.data = forced_area->mem;
+  forced_record.area_size = cap;
+  forced_record.type = REC_HOME;
+  bool has_index = true;
+  ASSERT_EQ (tf_mem_to_disk (forced_cls, forced_cls_obj, forced_row_obj, &forced_record, &has_index), TF_SUCCESS);
+  ASSERT_EQ (db_abort_transaction (), NO_ERROR);
+
+  HEAP_SCANCACHE scan_cache;
+  ASSERT_EQ (heap_scancache_start_modify (plain_input.thread_p, &scan_cache, &plain_input.hfid,
+					  &plain_input.class_oid, SINGLE_ROW_UPDATE, nullptr), NO_ERROR);
+  scope_exit end_scan ([&] () noexcept
+  {
+    (void) heap_scancache_end (plain_input.thread_p, &scan_cache);
+  });
+  EXPECT_TRUE (OID_ISNULL (&scan_cache.oos_prep_class_oid));
+
+  bool needs_prep = true;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_FALSE (needs_prep);
+  EXPECT_TRUE (OID_EQ (&scan_cache.oos_prep_class_oid, &plain_input.class_oid));
+  EXPECT_FALSE (scan_cache.oos_prep_has_force_outline);
+
+  /* Second call on same class hits the scancache without resetting. */
+  needs_prep = true;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &plain_input.class_oid, &plain_input.record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_FALSE (needs_prep);
+
+  /* Switching to a FORCE_OUTLINE class replaces the cached gate and returns true. */
+  needs_prep = false;
+  ASSERT_EQ (heap_oos_needs_record_preparation (plain_input.thread_p, &forced_oid, &forced_record,
+	     &needs_prep, &scan_cache), NO_ERROR);
+  EXPECT_TRUE (needs_prep);
+  EXPECT_TRUE (OID_EQ (&scan_cache.oos_prep_class_oid, &forced_oid));
+  EXPECT_TRUE (scan_cache.oos_prep_has_force_outline);
+
+  scan_cache.reset_oos_prep ();
+  EXPECT_TRUE (OID_ISNULL (&scan_cache.oos_prep_class_oid));
+  EXPECT_FALSE (scan_cache.oos_prep_has_force_outline);
+}
+#endif
 
 int
 main (int argc, char **argv)

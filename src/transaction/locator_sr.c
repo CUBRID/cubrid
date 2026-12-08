@@ -6868,13 +6868,14 @@ error3:
 static int
 locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES **record,
                             bool from_copyarea, bool from_workspace, heap_pending_record *pending,
-                            heap_pending_record *received, RECDES *converted)
+                            heap_pending_record *received, RECDES *converted,
+                            HEAP_SCANCACHE *scan_cache = nullptr)
 {
   if ((from_copyarea || from_workspace) && catcls_Enable && !OID_IS_ROOTOID (class_oid)
       && !oid_is_system_class (class_oid) && (*record)->length > 0)
     {
       bool needs_preparation;
-      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
+      int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation, scan_cache);
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -7050,7 +7051,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       received.emplace (thread_p);
     }
   error_code = locator_finalize_oos_record (thread_p, &real_class_oid, &recdes, from_copyarea, from_workspace,
-					    pending, received ? &*received : nullptr, &converted);
+					    pending, received ? &*received : nullptr, &converted, local_scan_cache);
   /* *INDENT-ON* */
   if (error_code != NO_ERROR)
     {
@@ -7783,6 +7784,10 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       if (!OID_IS_ROOTOID (oid))
 	{
 	  fpcache_remove_by_class (thread_p, oid);
+	  if (scan_cache != NULL)
+	    {
+	      scan_cache->reset_oos_prep ();
+	    }
 	}
     }
   else
@@ -8087,7 +8092,8 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
           received.emplace (thread_p);
         }
       error_code = locator_finalize_oos_record (thread_p, class_oid, &recdes, from_copyarea, from_workspace,
-                                               pending, received ? &*received : nullptr, &converted);
+                                               pending, received ? &*received : nullptr, &converted,
+                                               local_scan_cache);
       /* *INDENT-ON* */
       if (error_code != NO_ERROR)
 	{
@@ -8619,6 +8625,10 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
       if (!OID_IS_ROOTOID (oid))
 	{
 	  fpcache_remove_by_class (thread_p, oid);
+	  if (scan_cache != NULL)
+	    {
+	      scan_cache->reset_oos_prep ();
+	    }
 	}
     }
   else

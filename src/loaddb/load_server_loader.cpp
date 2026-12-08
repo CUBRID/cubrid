@@ -951,7 +951,7 @@ namespace cubload
 	    // Bound the queue by both compact records and out-of-row payloads.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
-	    if (m_retained_bytes + m_recdes_collected.capacity () * sizeof (heap_pending_record) >= retained_limit)
+	    if (m_retained_bytes + m_recdes_collected.size () * sizeof (heap_pending_record) >= retained_limit)
 	      {
 		flush_records ();
 	      }

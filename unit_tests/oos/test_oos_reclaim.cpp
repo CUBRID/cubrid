@@ -440,6 +440,84 @@ TEST_F (OosReclaimTest, MalformedChainIsLeftAndReportedWhileTheOtherChainsAreRec
   ASSERT_EQ (oos_delete (thread_p, oos_vfid, bad[0], NULL, NULL), NO_ERROR);
 }
 
+TEST_F (OosReclaimTest, BatchIntentReclaimsSamePageSingleChunkAndMixedChains)
+{
+  std::vector<std::vector<oos_chain_ref>> singles (4);
+  for (int i = 0; i < 4; ++i)
+    {
+      insert_chain (oos_vfid, 1, singles[i]);
+    }
+  /* All 4 small single-chunk values should share one OOS page. */
+  const PAGEID shared_pageid = singles[0][0].head_oid.pageid;
+  for (int i = 1; i < 4; ++i)
+    {
+      ASSERT_EQ (singles[i][0].head_oid.pageid, shared_pageid);
+    }
+
+  std::vector<oos_chain_ref> multi;
+  insert_chain (oos_vfid, 2, multi);
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  oos_chain_ref stale = singles[0][0];
+  stale.identity_stamp.offset++;
+
+  const OID owner = OID_INITIALIZER;
+  log_sysop_start (thread_p);
+  ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test",
+  { singles[0][0], singles[1][0], stale, multi[0], singles[2][0], singles[3][0] }), NO_ERROR);
+  log_sysop_commit (thread_p);
+
+  for (int i = 0; i < 4; ++i)
+    {
+      EXPECT_FALSE (chunk_is_present (singles[i][0])) << "single-chunk " << i;
+    }
+  EXPECT_FALSE (chunk_is_present (multi[0]));
+  EXPECT_FALSE (chunk_is_present (multi[1]));
+
+  /* Bestspace cache and header best[] should allow inserting a new large chunk onto the freed page. */
+  std::vector<oos_chain_ref> reused_page_chain;
+  insert_chain (oos_vfid, 1, reused_page_chain);
+  EXPECT_EQ (reused_page_chain[0].head_oid.pageid, shared_pageid);
+}
+
+TEST_F (OosReclaimTest, BatchIntentFailStopsAtExactChunkAndRerunFinishes)
+{
+  std::vector<std::vector<oos_chain_ref>> singles (4);
+  for (int i = 0; i < 4; ++i)
+    {
+      insert_chain (oos_vfid, 1, singles[i]);
+    }
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  const OID owner = OID_INITIALIZER;
+  oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
+  oos_test_fail_reclaim_after_chunk_deletes (2);
+
+  log_sysop_start (thread_p);
+  ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test",
+  { singles[0][0], singles[1][0], singles[2][0], singles[3][0] }), NO_ERROR);
+  log_sysop_commit (thread_p);
+
+  EXPECT_EQ (g_fail_stops, 1);
+  EXPECT_EQ (g_fail_stop_error, ER_GENERIC_ERROR);
+  er_clear ();
+  EXPECT_FALSE (chunk_is_present (singles[0][0]));
+  EXPECT_FALSE (chunk_is_present (singles[1][0]));
+  EXPECT_TRUE (chunk_is_present (singles[2][0]));
+  EXPECT_TRUE (chunk_is_present (singles[3][0]));
+
+  oos_test_set_reclaim_fail_stop_hook (NULL);
+  log_sysop_start (thread_p);
+  ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test",
+  { singles[0][0], singles[1][0], singles[2][0], singles[3][0] }), NO_ERROR);
+  log_sysop_commit (thread_p);
+
+  for (int i = 0; i < 4; ++i)
+    {
+      EXPECT_FALSE (chunk_is_present (singles[i][0])) << "single-chunk " << i;
+    }
+}
+
 int
 main (int argc, char **argv)
 {
