@@ -255,7 +255,10 @@ namespace cubmethod
 
     if (error == NO_ERROR)
       {
-	m_user = au_get_current_user_name ();
+	/* CBRD-27976: the name is a copy for the caller to free; m_user keeps its own */
+	const char *user_name = au_get_current_user_name ();
+	m_user = (user_name != NULL) ? user_name : "";
+	db_string_free ((char *) user_name);
 	m_prepare_info.handle_id = get_id ();
 	m_prepare_info.stmt_type = m_query_result.stmt_type;
 	m_prepare_info.num_markers = get_num_markers ();
