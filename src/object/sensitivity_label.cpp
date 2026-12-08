@@ -985,7 +985,6 @@ drop_label (DB_OBJECT *label)
 /*
  * sensitivity_label_drop_all () - drop the label of every attribute of a class
  *   return: error code
- *   class_mop(in): the class
  *   class_(in): the class structure
  *   dropped(in/out): the names of the attributes whose label is dropped are appended, to be freed with
  *                    nlist_free () even on error; NULL when the caller does not want them
@@ -993,7 +992,7 @@ drop_label (DB_OBJECT *label)
  * Note: each attribute is looked up by its key: a scan by the snapshot would miss a label committed after it.
  */
 int
-sensitivity_label_drop_all (MOP class_mop, SM_CLASS *class_, DB_NAMELIST **dropped)
+sensitivity_label_drop_all (SM_CLASS *class_, DB_NAMELIST **dropped)
 {
   SM_ATTRIBUTE *att;
   DB_OBJECT *class_row;
@@ -1070,14 +1069,13 @@ has_attribute_id (SM_ATTRIBUTE *att_list, const int attr_id)
 /*
  * sensitivity_label_drop_of_removed_attributes () - drop the label of each attribute a schema change removes
  *   return: error code
- *   class_mop(in): the class
  *   class_(in): the class structure before the change
  *   flat(in): the flattened template of the change
  *
  * Note: a subclass loses the label of an inherited attribute this way too.
  */
 int
-sensitivity_label_drop_of_removed_attributes (MOP class_mop, SM_CLASS *class_, SM_TEMPLATE *flat)
+sensitivity_label_drop_of_removed_attributes (SM_CLASS *class_, SM_TEMPLATE *flat)
 {
   SM_ATTRIBUTE *att;
   DB_OBJECT *class_row = NULL;
