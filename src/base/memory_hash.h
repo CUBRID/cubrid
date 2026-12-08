@@ -32,6 +32,7 @@
 #include "porting_inline.hpp"
 #include "thread_compat.hpp"
 
+#include <math.h>
 #include <stdio.h>
 
 #define ROTL32(x,r) \
@@ -109,6 +110,7 @@ STATIC_INLINE UINT64 mht_mixhash64 (UINT64 hash) __attribute__ ((ALWAYS_INLINE))
 STATIC_INLINE UINT64 mht_inthash64 (int64_t value) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE UINT64 mht_combinehash64 (UINT64 hash, UINT64 value_hash) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE unsigned int mht_foldhash64_to_32 (UINT64 hash) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE double mht_normalize_double (double d) __attribute__ ((ALWAYS_INLINE));
 extern int mht_compare_identifiers_equal (const void *key1, const void *key2);
 extern int mht_compare_strings_are_equal (const void *key1, const void *key2);
 extern int mht_compare_ints_are_equal (const void *key1, const void *key2);
@@ -272,6 +274,20 @@ STATIC_INLINE unsigned int
 mht_foldhash64_to_32 (UINT64 hash)
 {
   return (unsigned int) (hash ^ (hash >> 32));
+}
+
+/*
+ * mht_normalize_double - give the one value of the floating-point values that compare equal to d
+ *   return: d, with -0.0 turned into 0.0 and every NaN into NAN
+ *   d(in): a FLOAT, DOUBLE or MONETARY value
+ *
+ * Reason:
+ *   A hash reads the bits, and -0.0 and 0.0, or two NaNs of different bits, compare equal (MR_CMP_FLOATING ()).
+ */
+STATIC_INLINE double
+mht_normalize_double (double d)
+{
+  return (isnan (d)) ? NAN : d + 0.0;
 }
 
 #endif /* _MEMORY_HASH_H_ */

@@ -7849,7 +7849,7 @@ btree_get_stats_value_hash (const DB_VALUE * value)
       {
 	float f = db_get_float (value);
 
-	f = (isnan (f)) ? NAN : f + 0.0f;
+	f = (float) mht_normalize_double (f);
 	return btree_get_stats_hash_bytes (hash, &f, sizeof (f));
       }
 
@@ -7857,7 +7857,7 @@ btree_get_stats_value_hash (const DB_VALUE * value)
       {
 	double d = db_get_double (value);
 
-	d = (isnan (d)) ? NAN : d + 0.0;
+	d = mht_normalize_double (d);
 	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
       }
 
@@ -7865,7 +7865,7 @@ btree_get_stats_value_hash (const DB_VALUE * value)
       {
 	double d = db_get_monetary (value)->amount;
 
-	d = (isnan (d)) ? NAN : d + 0.0;
+	d = mht_normalize_double (d);
 	return btree_get_stats_hash_bytes (hash, &d, sizeof (d));
       }
 

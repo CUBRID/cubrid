@@ -579,12 +579,12 @@ mht_ptrhash (const void *key, const unsigned int ht_size)
  *   - Every NaN hashes alike: a NaN equals every other NaN, whatever its sign and fraction bits (MR_CMP_FLOATING ()).
  *
  * Method:
- *   Before the bits are read, adding 0.0 turns -0.0 into 0.0 and every NaN is replaced by NAN.
+ *   The bits are read after mht_normalize_double ().
  */
 STATIC_INLINE UINT64
 mht_hash_double (double d)
 {
-  double normalized = (isnan (d)) ? NAN : d + 0.0;
+  double normalized = mht_normalize_double (d);
   UINT64 bits;
 
 #if !defined (NDEBUG)
