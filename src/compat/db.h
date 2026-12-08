@@ -41,21 +41,20 @@
 #include "log_comm.h"
 #include "dbtype_def.h"
 #include "db_admin.h"
+#include "db_multi_threads_connections.h"
 
 /* GLOBAL STATE */
 #define DB_CONNECTION_STATUS_NOT_CONNECTED      0
 #define DB_CONNECTION_STATUS_CONNECTED          1
 #define DB_CONNECTION_STATUS_RESET              -1
-extern int db_Connect_status;
-
-extern SESSION_ID db_Session_id;
-extern bool db_Keep_session;
-
-extern int db_Row_count;
+#if !defined(SERVER_MODE)
+extern CUB_THREAD_LOCAL int db_Connect_status;
+extern CUB_THREAD_LOCAL SESSION_ID db_Session_id;
+#endif
 
 #if !defined(_DB_DISABLE_MODIFICATIONS_)
 #define _DB_DISABLE_MODIFICATIONS_
-extern int db_Disable_modifications;
+extern CUB_THREAD_LOCAL int db_Disable_modifications;
 #endif /* _DB_DISABLE_MODIFICATIONS_ */
 
 #if !defined(SERVER_MODE)
@@ -68,6 +67,10 @@ extern char db_Program_name[];
    various validations before executing. */
 
 /* CHECK CONNECT */
+#if defined(SERVER_MODE)
+#define CHECK_CONNECT_VOID()	/* nothing to do */
+#define CHECK_CONNECT_AND_RETURN_EXPR(return_expr_)	/* nothing to do */
+#else
 #define CHECK_CONNECT_VOID()                                            \
   do {                                                                  \
     if (db_Connect_status != DB_CONNECTION_STATUS_CONNECTED)            \
@@ -85,6 +88,7 @@ extern char db_Program_name[];
       return (return_expr_);                                            \
     }                                                                   \
   } while (0)
+#endif
 
 #define CHECK_CONNECT_ERROR()     \
   CHECK_CONNECT_AND_RETURN_EXPR((DB_TYPE) ER_OBJ_NO_CONNECT)
@@ -236,6 +240,7 @@ extern void db_drop_all_statements (DB_SESSION * session);
 #if !defined (SERVER_MODE)
 extern PARSER_CONTEXT *db_get_parser (DB_SESSION * session);
 extern int db_ensure_server_info (PARSER_CONTEXT * parser, int server_info_bits);
+extern int db_get_statement_datetime (DB_VALUE * result_datetime);
 #endif /* !defined (SERVER_MODE) */
 extern DB_NODE *db_get_statement (DB_SESSION * session, int id);
 extern DB_SESSION *db_make_session_for_one_statement_execution (FILE * file);
@@ -266,13 +271,17 @@ extern int db_add_attribute_internal (MOP class_, const char *name, const char *
 extern int db_rename_internal (DB_OBJECT * classobj, const char *name, int class_namespace, const char *newname);
 extern int db_drop_attribute_internal (DB_OBJECT * classobj, const char *name);
 extern DB_SESSION *db_open_buffer_local (const char *buffer);
+extern void db_prepared_tree_free_all (void);
 extern int db_compile_statement_local (DB_SESSION * session);
+extern unsigned int db_compile_environment_version (void);
+extern void db_clear_bind_values (DB_SESSION * session);
 extern int db_execute_statement_local (DB_SESSION * session, int stmt, DB_QUERY_RESULT ** result);
 extern int db_open_buffer_and_compile_first_statement (const char *CSQL_query, DB_QUERY_ERROR * query_error,
 						       int include_oid, DB_SESSION ** session, int *stmt_no);
 extern int db_compile_and_execute_local (const char *CSQL_query, void *result, DB_QUERY_ERROR * query_error);
 extern int db_compile_and_execute_queries_internal (const char *CSQL_query, void *result, DB_QUERY_ERROR * query_error,
 						    int include_oid, int execute, bool is_new_statement);
+extern int db_execute_internal_query (const char *sql, DB_VALUE * values, int count, DB_QUERY_RESULT ** result);
 extern int db_set_system_generated_statement (DB_SESSION * session);
 extern void db_close_session_local (DB_SESSION * session);
 extern int db_savepoint_transaction_internal (const char *savepoint_name);
@@ -285,8 +294,7 @@ extern int db_col_optimize (DB_COLLECTION * col);
 extern int db_get_connect_status (void);
 extern void db_set_connect_status (int status);
 #endif
-extern int db_set_otmpl_timestamps (DB_OTMPL * otmpl);
-extern int db_update_otmpl_timestamp (DB_OTMPL * otmpl);
-extern int db_update_obj_timestamp (DB_OBJECT * obj);
+extern int db_put_otmpl_timestamps (DB_OTMPL * otmpl, bool is_new);
+extern int db_put_obj_timestamps (DB_OBJECT * obj, bool is_new);
 
 #endif /* _DB_H_ */

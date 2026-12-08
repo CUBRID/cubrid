@@ -67,6 +67,7 @@
 #include "memory_wrapper.hpp"
 
 #define LOGWR_THREAD_SUSPEND_TIMEOUT 	10
+#define LOGWR_MISSED_FLUSH_RETRY_MSEC	10
 
 #define LOGWR_COPY_LOG_BUFFER_NPAGES      LOGPB_BUFFER_NPAGES_LOWER
 
@@ -266,7 +267,7 @@ logwr_fetch_header_page (LOG_PAGE * log_pgptr, int vol_fd, HEADER_FETCH_MODE mod
     {
       if (log_pgptr->hdr.logical_pageid != pageid)
 	{
-	  if (mode == CHECK_FORMATTED_PAGE && fileio_is_formatted_page (NULL, (char *) log_pgptr))
+	  if (mode == CHECK_FORMATTED_PAGE && fileio_is_formatted_page (NULL, (char *) log_pgptr, LOG_PAGESIZE))
 	    {
 	      /* set error outside this function */
 	      return ER_DISK_INCONSISTENT_VOL_HEADER;
@@ -318,13 +319,31 @@ logwr_read_log_header (void)
 	  if (error == ER_DISK_INCONSISTENT_VOL_HEADER)
 	    {
 	      /* the page appears to be just formatted (previous instance of log writter was stopped before appending
-	       * expected data; in this case just notify and delete the volume:
-	       * the behavior will be the same as `if (!fileio_is_volume_exist (logwr_Gl.active_name)) branch` */
+	       * expected data; in this case just notify and delete the volume. Once it is deleted, the behavior is
+	       * the same as `if (!fileio_is_volume_exist (logwr_Gl.active_name)) branch`: a new active log is
+	       * formatted with the size in the header received from the server. */
 	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_DISK_INCONSISTENT_VOL_HEADER, 1,
 		      logwr_Gl.active_name);
 
-	      fileio_dismount_without_fsync (NULL, LOG_DBLOG_ACTIVE_VOLID);
-	      fileio_unformat (NULL, logwr_Gl.active_name);
+	      if (remove (logwr_Gl.active_name) != 0 && errno != ENOENT)
+		{
+		  /* Could not remove it. Keep the descriptor: the pages still go to this file, which applylogdb reads
+		   * at the same path. */
+		  char error_str[PATH_MAX + 128];
+		  int remove_errno = errno;
+
+		  snprintf (error_str, sizeof (error_str), "Unable to remove the active log %s whose header page is "
+			    "only formatted. Keep writing to it", logwr_Gl.active_name);
+		  errno = remove_errno;
+		  er_set_with_oserror (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, error_str);
+		}
+	      else
+		{
+		  /* Close the descriptor mounted above and forget it, so that a new active log is created when the
+		   * first pages arrive. If it stayed in append_vdes, the pages would go to the removed file. */
+		  fileio_dismount_without_fsync (NULL, logwr_Gl.append_vdes);
+		  logwr_Gl.append_vdes = NULL_VOLDES;
+		}
 	      er_clear ();
 	      return NO_ERROR;
 	    }
@@ -334,7 +353,7 @@ logwr_read_log_header (void)
 	      return error;
 	    }
 
-	  memcpy (&logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
+	  memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
 
 	  assert (log_pgptr->hdr.logical_pageid == LOGPB_HEADER_PAGE_ID);
 	  assert (log_pgptr->hdr.offset == NULL_OFFSET);
@@ -662,7 +681,7 @@ logwr_set_hdr_and_flush_info (void)
   if (num_toflush > 0)
     {
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
-      memcpy (&logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
+      memcpy ((void *) &logwr_Gl.hdr, log_pgptr->area, sizeof (LOG_HEADER));
       logwr_Gl.loghdr_pgptr = log_pgptr;
 
       /* Initialize archive info if it is not set */
@@ -692,7 +711,7 @@ logwr_set_hdr_and_flush_info (void)
 	  logwr_Gl.last_arv_lpageid = logwr_Gl.hdr.nxarv_pageid - 1;
 	}
 
-      if (last_pgptr != NULL && last_pgptr->hdr.logical_pageid < logwr_Gl.hdr.eof_lsa.pageid)
+      if (last_pgptr != NULL && last_pgptr->hdr.logical_pageid < logwr_Gl.hdr.eof_lsa.load ().pageid)
 	{
 	  /* There are left several pages to get from the server */
 	  logwr_Gl.last_recv_pageid = last_pgptr->hdr.logical_pageid;
@@ -700,7 +719,7 @@ logwr_set_hdr_and_flush_info (void)
 	}
       else
 	{
-	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.pageid;
+	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.load ().pageid;
 
 	  if (logwr_Gl.action & LOGWR_ACTION_DELAYED_WRITE)
 	    {
@@ -714,7 +733,7 @@ logwr_set_hdr_and_flush_info (void)
       /* If it gets only the header page, compares both of the headers. There is no update for the header information */
       LOG_HEADER hdr;
       log_pgptr = (LOG_PAGE *) logwr_Gl.logpg_area;
-      memcpy (&hdr, log_pgptr->area, sizeof (LOG_HEADER));
+      memcpy ((void *) &hdr, log_pgptr->area, sizeof (LOG_HEADER));
 
       if (hdr.ha_server_state != HA_SERVER_STATE_ACTIVE && hdr.ha_server_state != HA_SERVER_STATE_TO_BE_ACTIVE
 	  && hdr.ha_server_state != HA_SERVER_STATE_TO_BE_STANDBY
@@ -743,7 +762,7 @@ logwr_set_hdr_and_flush_info (void)
       else
 	{
 	  /* To get the last page again, decrease last pageid */
-	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.pageid - 1;
+	  logwr_Gl.last_recv_pageid = logwr_Gl.hdr.eof_lsa.load ().pageid - 1;
 	}
     }
   if (logwr_Gl.hdr.ha_file_status != LOG_HA_FILESTAT_SYNCHRONIZED)
@@ -1529,7 +1548,7 @@ logwr_write_log_pages (void)
       const LOG_PAGEID append_pageid = logwr_Gl.hdr.append_lsa.load ().pageid;
 
       if (logwr_Gl.force_flush == false && !LOGWR_AT_SERVER_ARCHIVING (append_pageid)
-	  && (logwr_Gl.hdr.eof_lsa.pageid <= logwr_Gl.toflush[0]->hdr.logical_pageid) && (diff_msec < 1000))
+	  && (logwr_Gl.hdr.eof_lsa.load ().pageid <= logwr_Gl.toflush[0]->hdr.logical_pageid) && (diff_msec < 1000))
 	{
 	  return NO_ERROR;
 	}
@@ -1625,7 +1644,7 @@ logwr_copy_log_header_check (const char *db_name, bool verbose, LOG_LSA * master
     {
 
       loghdr_pgptr = (LOG_PAGE *) logpg_area;
-      memcpy (&hdr, loghdr_pgptr->area, sizeof (LOG_HEADER));
+      memcpy ((void *) &hdr, loghdr_pgptr->area, sizeof (LOG_HEADER));
 
       *master_eof_lsa = hdr.eof_lsa;
 
@@ -2101,7 +2120,8 @@ logwr_set_tde_algorithm (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr, const TD
 
 #if defined(SERVER_MODE)
 static int logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p, LOG_PAGEID fpageid,
-					int mode, bool copy_from_first_phy_page);
+					int mode, LOGWR_MODE orig_mode, bool copy_from_first_phy_page,
+					bool * log_cs_owned, bool * missed_flush_busy);
 static bool logwr_unregister_writer_entry (LOGWR_ENTRY * wr_entry, int status);
 static int logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used_size, int *status,
 				 LOGWR_ENTRY * entry, bool copy_from_file);
@@ -2120,18 +2140,26 @@ static void logwr_update_last_sent_eof_lsa (LOGWR_ENTRY * entry);
  *   id(in):
  *   fpageid(in):
  *   mode(in):
+ *   orig_mode(in): the strongest mode the client has requested
+ *   log_cs_owned(out): true if LOG_CS was entered here for a DELAY entry
+ *   missed_flush_busy(out): true if a flush was missed but LOG_CS was busy, so the entry is set to WAIT
  *
- * Note:
+ * Note: an ASYNC LWT that missed a flush while sending is set to DELAY instead of WAIT if LOG_CS is free.
  */
 static int
 logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p, LOG_PAGEID fpageid, int mode,
-			     bool copy_from_first_phy_page)
+			     LOGWR_MODE orig_mode, bool copy_from_first_phy_page, bool * log_cs_owned,
+			     bool * missed_flush_busy)
 {
   LOGWR_ENTRY *entry;
   int rv;
+  bool continue_checking = true;
+  LOG_LSA eof_lsa;
   LOGWR_INFO *writer_info = log_Gl.writer_info;
 
   *wr_entry_p = NULL;
+  *log_cs_owned = false;
+  *missed_flush_busy = false;
   rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
 
   entry = writer_info->writer_list;
@@ -2175,8 +2203,35 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
       entry->copy_from_first_phy_page = copy_from_first_phy_page;
       if (entry->status != LOGWR_STATUS_DELAY)
 	{
-	  entry->status = LOGWR_STATUS_WAIT;
-	  entry->start_copy_time = 0;
+	  /* hdr.eof_lsa moves only in a flush, so if it is past what this LWT has sent, a flush ran while this LWT
+	   * was sending and did not wake it up: read that log now instead of waiting for the next flush, which may
+	   * not come soon. Registering after the flush has moved hdr.eof_lsa but before it wakes up the LWTs is
+	   * also fine: the flush does not wait for a DELAY entry, and the DELAY waits on LOG_CS until the caller of
+	   * the flush releases it, then sends at least the log of that flush.
+	   * Only for an ASYNC client: a DELAY of a non-ASYNC client holds LOG_CS until the reply.
+	   * Not after an interrupt: entry->eof_lsa then caps what is sent, so the LWT would DELAY forever.
+	   * Not when interrupted (tdes->interrupt): only the WAIT path checks it. A shutdown stops the LWT only
+	   * while it waits, which sets entry->eof_lsa (covered above).
+	   * Only if LOG_CS is free now: a holder such as logpb_backup () flushes and keeps LOG_CS for seconds, so a
+	   * DELAY would wait for all of it, while a WAIT is woken by that flush. Trying without waiting is safe under
+	   * these mutexes. If it fails, the LWT waits as WAIT but only for a short time and then tries again: the
+	   * holder is often a flush that has already woken the LWTs, and the next flush may not come soon. */
+	  eof_lsa = log_Gl.hdr.eof_lsa.load ();
+	  if (orig_mode == LOGWR_MODE_ASYNC && LSA_ISNULL (&entry->eof_lsa) && !LSA_ISNULL (&entry->last_sent_eof_lsa)
+	      && LSA_LT (&entry->last_sent_eof_lsa, &eof_lsa)
+	      && !logtb_is_interrupted (thread_p, false, &continue_checking)
+	      && !(*missed_flush_busy = (csect_enter (thread_p, CSECT_LOG, NOT_WAIT) != NO_ERROR)))
+	    {
+	      logwr_er_log ("logwr_register_writer_entry, missed flush: last_sent_eof_lsa(%lld|%d) < "
+			    "eof_lsa(%lld|%d)\n", LSA_AS_ARGS (&entry->last_sent_eof_lsa), LSA_AS_ARGS (&eof_lsa));
+	      entry->status = LOGWR_STATUS_DELAY;
+	      *log_cs_owned = true;
+	    }
+	  else
+	    {
+	      entry->status = LOGWR_STATUS_WAIT;
+	      entry->start_copy_time = 0;
+	    }
 	}
     }
 
@@ -2297,7 +2352,7 @@ logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used
 
   if (LSA_ISNULL (&entry->eof_lsa))
     {
-      LSA_COPY (&eof_lsa, &log_Gl.hdr.eof_lsa);
+      eof_lsa = log_Gl.hdr.eof_lsa;
     }
   else
     {
@@ -2419,7 +2474,7 @@ logwr_pack_log_pages (THREAD_ENTRY * thread_p, char *logpg_area, int *logpg_used
       hdr_ptr->nxarv_pageid = nxarv_pageid;
       hdr_ptr->nxarv_num = nxarv_num;
     }
-  LSA_COPY (&hdr_ptr->eof_lsa, &eof_lsa);
+  hdr_ptr->eof_lsa.store (eof_lsa);
 
   p += LOG_PAGESIZE;
 
@@ -2535,7 +2590,7 @@ logwr_set_eof_lsa (THREAD_ENTRY * thread_p, LOGWR_ENTRY * entry)
   if (LSA_ISNULL (&entry->eof_lsa))
     {
       LOG_CS_ENTER (thread_p);
-      LSA_COPY (&entry->eof_lsa, &log_Gl.hdr.eof_lsa);
+      entry->eof_lsa = log_Gl.hdr.eof_lsa;
       LOG_CS_EXIT (thread_p);
     }
 
@@ -2589,6 +2644,8 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
   int rv;
   int error_code;
   bool check_cs_own = false;
+  bool log_cs_owned = false;
+  bool missed_flush_busy = false;
   bool is_interrupted = false;
   bool copy_from_file = false;
   bool need_cs_exit_after_send = true;
@@ -2629,7 +2686,8 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 
       /* Register the writer at the list and wait until LFT start to work */
       rv = pthread_mutex_lock (&writer_info->flush_start_mutex);
-      error_code = logwr_register_writer_entry (&entry, thread_p, first_pageid, mode, copy_from_first_phy_page);
+      error_code = logwr_register_writer_entry (&entry, thread_p, first_pageid, mode, orig_mode,
+						copy_from_first_phy_page, &log_cs_owned, &missed_flush_busy);
       if (error_code != NO_ERROR)
 	{
 	  pthread_mutex_unlock (&writer_info->flush_start_mutex);
@@ -2641,7 +2699,19 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	{
 	  bool continue_checking = true;
 
-	  if (mode == LOGWR_MODE_ASYNC)
+	  if (missed_flush_busy)
+	    {
+	      /* try the DELAY again soon (see logwr_register_writer_entry) */
+	      timeout = LOGWR_MISSED_FLUSH_RETRY_MSEC;
+	      clock_gettime (CLOCK_REALTIME, &to);
+	      to.tv_nsec += LOGWR_MISSED_FLUSH_RETRY_MSEC * 1000000L;
+	      if (to.tv_nsec >= 1000000000L)
+		{
+		  to.tv_sec++;
+		  to.tv_nsec -= 1000000000L;
+		}
+	    }
+	  else if (mode == LOGWR_MODE_ASYNC)
 	    {
 	      timeout = LOGWR_THREAD_SUSPEND_TIMEOUT;
 	      to.tv_sec = time (NULL) + timeout;
@@ -2660,8 +2730,10 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	    {
 	      pthread_mutex_unlock (&writer_info->flush_start_mutex);
 
+	      /* After the retry wait, DONE makes the next registration check for a missed flush again,
+	       * while DELAY would wait on LOG_CS whoever holds it. */
 	      rv = pthread_mutex_lock (&writer_info->flush_end_mutex);
-	      if (logwr_unregister_writer_entry (entry, LOGWR_STATUS_DELAY))
+	      if (logwr_unregister_writer_entry (entry, missed_flush_busy ? LOGWR_STATUS_DONE : LOGWR_STATUS_DELAY))
 		{
 		  pthread_cond_signal (&writer_info->flush_end_cond);
 		}
@@ -2713,7 +2785,10 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 	{
 	  assert (entry->status == LOGWR_STATUS_DELAY);
 	  pthread_mutex_unlock (&writer_info->flush_start_mutex);
-	  LOG_CS_ENTER (thread_p);
+	  if (!log_cs_owned)
+	    {
+	      LOG_CS_ENTER (thread_p);
+	    }
 	  check_cs_own = true;
 	}
 
@@ -3116,12 +3191,14 @@ logwr_dump_log_header (FILE * out, const LOG_HEADER * hdr, int indent)
   fprintf (out, "%*s\"has_logging_been_skipped\": %s,\n", indent + 2, "",
 	   hdr->has_logging_been_skipped ? "true" : "false");
   fprintf (out, "%*s\"vacuum_last_blockid\": %lld,\n", indent + 2, "", (long long) hdr->vacuum_last_blockid);
-  fprintf (out, "%*s\"perm_status_obsolete\": %d,\n", indent + 2, "", hdr->perm_status_obsolete);
+  fprintf (out, "%*s\"is_restore_incomplete\": %s,\n", indent + 2, "", hdr->is_restore_incomplete ? "true" : "false");
   logwr_dump_json_string_field (out, indent + 2, "ha_server_state", ha_server_state, true);
   logwr_dump_json_string_field (out, indent + 2, "ha_file_status", ha_file_status, true);
 
+  const LOG_LSA eof_lsa = hdr->eof_lsa;
+
   fprintf (out, "%*s\"eof_lsa\": ", indent + 2, "");
-  logwr_dump_log_lsa (out, &hdr->eof_lsa, indent + 4);
+  logwr_dump_log_lsa (out, &eof_lsa, indent + 4);
   fprintf (out, ",\n\n");
 
   fprintf (out, "%*s\"smallest_lsa_at_last_chkpt\": ", indent + 2, "");
@@ -3259,8 +3336,8 @@ logwr_dump_logwr_gl_topfields (FILE * out, int indent)
     }
 
   copy_gap_pages =
-    (logwr_Gl.hdr.eof_lsa.pageid != NULL_PAGEID && logwr_Gl.last_recv_pageid != NULL_PAGEID)
-    ? (long long) (logwr_Gl.hdr.eof_lsa.pageid - logwr_Gl.last_recv_pageid) : -1;
+    (logwr_Gl.hdr.eof_lsa.load ().pageid != NULL_PAGEID && logwr_Gl.last_recv_pageid != NULL_PAGEID)
+    ? (long long) (logwr_Gl.hdr.eof_lsa.load ().pageid - logwr_Gl.last_recv_pageid) : -1;
   archive_gap_pages =
     (logwr_Gl.hdr.nxarv_pageid != NULL_PAGEID && logwr_Gl.last_arv_fpageid != NULL_PAGEID)
     ? (long long) (logwr_Gl.hdr.nxarv_pageid - logwr_Gl.last_arv_fpageid) : -1;

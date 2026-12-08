@@ -32,6 +32,9 @@
 #include <ctype.h>
 #include <assert.h>
 #include <signal.h>
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+#include <mutex>
+#endif
 
 #include "authenticate.h"
 #include "client_support.h"
@@ -68,7 +71,9 @@
 
 #include "dbtype.h"
 #include "method_callback.hpp"
+#include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
+#include "transaction_cl.h"
 
 #if !defined(WINDOWS)
 void (*prev_sigfpe_handler) (int) = SIG_DFL;
@@ -76,6 +81,8 @@ void (*prev_sigfpe_handler) (int) = SIG_DFL;
 #else
 #include "wintcp.h"
 #endif /* !WINDOWS */
+
+#define UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD "aDDuSERwITHpASSWORD"
 
 /* host status for marking abnormal host status */
 typedef struct db_host_status DB_HOST_STATUS;
@@ -123,6 +130,148 @@ static void install_static_methods (void);
 static int fetch_set_internal (DB_SET * set, DB_FETCH_MODE purpose, int quit_on_error);
 #if !defined(WINDOWS)
 void sigfpe_handler (int sig);
+#endif
+
+/*  db_Keep_session is set to true only when the mode is CAS; 
+ * otherwise, there is no code that resets it to false except for the initialization */
+static bool db_Keep_session = false;
+CUB_THREAD_LOCAL SESSION_ID db_Session_id = DB_EMPTY_SESSION;
+static CUB_THREAD_LOCAL char db_Session_secret[SESSION_SECRET_SIZE];
+static CUB_THREAD_LOCAL int db_Row_count = DB_ROW_COUNT_NOT_SET;
+
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+static BOOT_CLIENT_CREDENTIAL gv_client_credential;
+
+/* the password forms the main client logged in with; a sub-client proves the same password (see db_restart_sub ()) */
+typedef struct db_client_password DB_CLIENT_PASSWORD;
+struct db_client_password
+{
+  char des_oldstyle[AU_MAX_PASSWORD_BUF + 4];
+  char sha1[AU_MAX_PASSWORD_BUF + 4];
+  char sha2_512[AU_MAX_PASSWORD_BUF + 4];
+};
+static DB_CLIENT_PASSWORD gv_client_password;
+
+// *INDENT-OFF* 
+static  std::atomic <bool> g_ready_to_sub = false; // flag indicating successful connection in db_restart()
+// *INDENT-ON*
+/* thread of the main client which succeeded in db_restart (); valid while g_ready_to_sub is true */
+static pthread_t gv_main_client_thread;
+
+/*
+ * db_is_main_client_thread () - whether the calling thread holds the main client
+ *   return: true if the calling thread succeeded in db_restart () and has not called db_shutdown () yet
+ *
+ * Note: It is true even after the server failure, while BOOT_IS_CLIENT_RESTARTED () is false.
+ */
+static bool
+db_is_main_client_thread (void)
+{
+  return (g_ready_to_sub.load (std::memory_order_acquire) && pthread_self () == gv_main_client_thread);
+}
+
+/*
+ * g_sub_client_mutex protects the changes of g_ready_to_sub, g_num_sub_clients, gv_client_credential and
+ * gv_client_password, so that
+ * the main client is not restarted or shut down while a sub-client is starting or alive.
+ */
+/* *INDENT-OFF* */
+static std::mutex g_sub_client_mutex;
+/* *INDENT-ON* */
+static int g_num_sub_clients = 0;	/* number of sub-clients registered by db_register_sub_client () */
+static CUB_THREAD_LOCAL bool db_Is_sub_client_registered = false;
+
+/*
+ * db_register_sub_client () - register the calling thread as a sub-client
+ *   return: NO_ERROR, or ER_MAIN_CLIENT_NOT_READY if the main client is not ready
+ *   client_credential(out): copy of the credential of the main client
+ *   password(out): copy of the password forms of the main client
+ */
+static int
+db_register_sub_client (BOOT_CLIENT_CREDENTIAL * client_credential, DB_CLIENT_PASSWORD * password)
+{
+  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
+
+  assert (db_Is_sub_client_registered == false);
+
+  if (g_ready_to_sub.load (std::memory_order_acquire) == false)
+    {
+      /*
+       * The error is not set: the main client may be finalizing or initializing the error manager in db_restart ()
+       * or db_shutdown () (see db_shutdown_sub ()).
+       */
+      return ER_MAIN_CLIENT_NOT_READY;
+    }
+
+  *client_credential = gv_client_credential;
+  *password = gv_client_password;
+  g_num_sub_clients++;
+  db_Is_sub_client_registered = true;
+
+  return NO_ERROR;
+}
+
+/*
+ * db_unregister_sub_client () - unregister the calling thread, if it is registered as a sub-client
+ *   return: none
+ */
+static void
+db_unregister_sub_client (void)
+{
+  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
+
+  if (db_Is_sub_client_registered)
+    {
+      assert (g_num_sub_clients > 0);
+      g_num_sub_clients--;
+      db_Is_sub_client_registered = false;
+    }
+}
+
+/*
+ * db_close_sub_client_registration () - block the start of new sub-clients
+ *   return: number of sub-clients registered by db_restart_sub () and not shut down yet
+ *
+ * Note: It is called when the main client is shut down at exit (see boot_shutdown_client_at_exit ()).
+ *       As in db_shutdown (), the check and the block are done under g_sub_client_mutex, so that no sub-client
+ *       can be registered between them and the finalization of the client modules.
+ */
+int
+db_close_sub_client_registration (void)
+{
+  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
+
+  /* no more sub-clients can be started from now on */
+  (void) g_ready_to_sub.store (false, std::memory_order_release);
+  memset (&gv_client_password, 0, sizeof (gv_client_password));
+  return g_num_sub_clients;
+}
+
+/*
+ * db_check_no_sub_client_and_block () - check that no sub-client is alive, and block the start of new sub-clients
+ *   return: NO_ERROR, or ER_SUB_CLIENTS_ALIVE if a sub-client is alive (nothing is blocked then)
+ *   api_name(in): the API of the main client, for the error message
+ *
+ * Note: It is called before the main client finalizes the client modules shared with the sub-clients.
+ *       The check and the block are done under g_sub_client_mutex, so that no sub-client can be registered
+ *       between them and the finalization.
+ */
+static int
+db_check_no_sub_client_and_block (const char *api_name)
+{
+  std::lock_guard < std::mutex > lock (g_sub_client_mutex);
+
+  if (g_num_sub_clients > 0)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SUB_CLIENTS_ALIVE, 2, api_name, g_num_sub_clients);
+      return ER_SUB_CLIENTS_ALIVE;
+    }
+
+  /* no more sub-clients can be started from now on */
+  (void) g_ready_to_sub.store (false, std::memory_order_release);
+  memset (&gv_client_password, 0, sizeof (gv_client_password));
+  return NO_ERROR;
+}
 #endif
 
 /*
@@ -922,6 +1071,20 @@ db_restart (const char *program, int print_version, const char *volume)
   int error = NO_ERROR;
   BOOT_CLIENT_CREDENTIAL client_credential;
 
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  /*
+   * Restarting the main client finalizes and initializes the client modules shared with the sub-clients, so no
+   * sub-client can be alive or started until this restart succeeds. It is still true if the main client is restarted
+   * without db_shutdown () (e.g., after a server failure). If the restart fails, the start of sub-clients is left
+   * blocked: there is no main client to share.
+   */
+  error = db_check_no_sub_client_and_block ("db_restart");
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+#endif
+
   if (program == NULL || volume == NULL)
     {
       error = ER_OBJ_INVALID_ARGUMENTS;
@@ -944,6 +1107,11 @@ db_restart (const char *program, int print_version, const char *volume)
       client_credential.connect_order = db_Connect_order;
       client_credential.client_ip_addr = db_Client_ip_addr;
 
+      /* a restart without db_shutdown () (e.g., after a server failure) initializes the workspace the kept trees
+       * of SQL-level prepared statements point into again; they would be released only when the new session id
+       * is set, after that */
+      db_prepared_tree_free_all ();
+
       error = boot_restart_client (&client_credential);
       if (error != NO_ERROR)
 	{
@@ -954,6 +1122,7 @@ db_restart (const char *program, int print_version, const char *volume)
 	  db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
 	  strncpy (db_Database_name, volume, DB_MAX_IDENTIFIER_LENGTH);
 	  install_static_methods ();
+	  sp_reset_context ();
 #if !defined(WINDOWS)
 #if defined(SA_MODE) && (defined(LINUX) || defined(x86_SOLARIS))
 	  prev_sigfpe_handler = os_set_signal_handler (SIGFPE, sigfpe_handler);
@@ -961,11 +1130,135 @@ db_restart (const char *program, int print_version, const char *volume)
 	  prev_sigfpe_handler = os_set_signal_handler (SIGFPE, sigfpe_handler);
 #endif /* SA_MODE && (LINUX||X86_SOLARIS) */
 #endif /* !WINDOWS */
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+	  {
+	    std::lock_guard < std::mutex > lock (g_sub_client_mutex);
+
+	    gv_client_credential = client_credential;
+	    strcpy (gv_client_password.des_oldstyle, Au_user_password_des_oldstyle);
+	    strcpy (gv_client_password.sha1, Au_user_password_sha1);
+	    strcpy (gv_client_password.sha2_512, Au_user_password_sha2_512);
+	    gv_main_client_thread = pthread_self ();
+	    (void) g_ready_to_sub.store (true, std::memory_order_release);
+	  }
+#endif
 	}
     }
 
   return (error);
 }
+
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+/*
+ * db_restart_sub() - restart a sub-client
+ * return : error code
+ * sub_index(in) : the index of the sub-client
+ *
+ * Note: The sub-client is bound to the calling thread. db_shutdown_sub () must be called
+ *       by the same thread before the thread exits, whether this function succeeded or not.
+ *       Otherwise, the transaction and the locks of the sub-client remain in the server until
+ *       the process exits, and the error context of the thread is leaked.
+ *       db_shutdown () and db_restart () of the main client fail while a sub-client is alive,
+ *       because they finalize the client modules shared with the sub-clients.
+ *       If it fails, the resources of the sub-client are released by itself, except the error
+ *       context, which is kept so that the caller can get the error. db_shutdown_sub () then
+ *       releases only the error context.
+ */
+int
+db_restart_sub (int sub_index)
+{
+  int error = NO_ERROR;
+  BOOT_CLIENT_CREDENTIAL client_credential;
+  DB_CLIENT_PASSWORD password;
+  char program_name[512];
+
+  if (db_is_main_client_thread ())
+    {
+      /* the main client thread cannot be restarted as a sub-client */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SUB_CLIENT_ON_MAIN_THREAD, 1, "db_restart_sub");
+      assert (false);
+      return ER_SUB_CLIENT_ON_MAIN_THREAD;
+    }
+
+  /*
+   * A sub-client does not create its own workspace heap (ws_init (true)) and the lea heap of the main client is
+   * not thread-safe. Let the threads other than the heap owner use malloc/free instead (see db_ws_alloc ()).
+   * It must be set before any workspace allocation in this thread.
+   */
+  db_set_use_utility_thread (true);
+
+  if (boot_is_sub_client ())
+    {
+      /*
+       * This thread still holds a sub-client (e.g., left by a server failure). Shut it down before the login below,
+       * otherwise au_final () during the cleanup resets the auth context and enables the password check again.
+       */
+      (void) db_shutdown_sub ();
+    }
+
+  /*
+   * The error context of this thread. It is created after the shutdown above, which destroys the previous one.
+   * It is kept after a failure, so that the caller can get the error, and released by db_shutdown_sub ().
+   */
+  er_init_sub_client_context ();
+
+  /* register as a sub-client, so that the main client is not restarted or shut down while this one is alive */
+  error = db_register_sub_client (&client_credential, &password);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error =
+    snprintf (program_name, sizeof (program_name), "%s(%d)", client_credential.get_program_name (), sub_index + 1);
+  if (error < 0 || error >= (int) sizeof (program_name))
+    {
+      error = ER_FAILED;
+      goto error;
+    }
+
+  client_credential.program_name = program_name;
+
+  /* 
+   * Before reaching this point, db_restart() was already executed.
+   * Here, the connection is made using an already logged-in user account.
+   * Since this is an authorized user who has already gone through the login process, password verification is not strictly necessary.
+   */
+  AU_DISABLE_PASSWORDS ();
+  error = au_login (client_credential.get_db_user (), "", false);
+  if (error != NO_ERROR)
+    {
+      goto error;
+    }
+
+  /* the server still asks this connection to prove the password: prove the one the main client logged in with */
+  strcpy (Au_user_password_des_oldstyle, password.des_oldstyle);
+  strcpy (Au_user_password_sha1, password.sha1);
+  strcpy (Au_user_password_sha2_512, password.sha2_512);
+  memset (&password, 0, sizeof (password));
+
+  db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
+
+  error = boot_restart_client_sub (&client_credential);
+  if (error != NO_ERROR)
+    {
+      /* the boot level resources of this thread are already released by boot_restart_client_sub () */
+      goto error;
+    }
+
+  return NO_ERROR;
+
+error:
+  /* release the resources of this thread */
+  memset (&password, 0, sizeof (password));
+  db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
+  db_Disable_modifications = 0;
+  au_ctx_destructor ();
+  db_unregister_sub_client ();
+
+  return error;
+}
+#endif
 
 /*
  * db_restart_ex() - extended db_restart()
@@ -1015,7 +1308,19 @@ db_shutdown (void)
 {
   int error = NO_ERROR;
 
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  /* shutting down the main client finalizes the client modules shared with the sub-clients */
+  error = db_check_no_sub_client_and_block ("db_shutdown");
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+#endif
+
   (void) db_end_session ();
+  /* CBRD-27583: release the kept compilations of SQL-level prepared statements; they are keyed by the server session
+   * id, which db_end_session does not clear */
+  db_prepared_tree_free_all ();
 
   error = boot_shutdown_client (true);
   db_Database_name[0] = '\0';
@@ -1025,6 +1330,7 @@ db_shutdown (void)
   (void) os_set_signal_handler (SIGFPE, prev_sigfpe_handler);
 #endif
   db_Disable_modifications = 0;
+  sp_reset_context ();
 
   db_free_execution_plan ();
 
@@ -1034,8 +1340,71 @@ db_shutdown (void)
 void
 db_shutdown_without_request_to_server (void)
 {
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+  /* finalizing the client modules shared with the alive sub-clients is skipped, as at exit */
+  if (db_check_no_sub_client_and_block ("db_shutdown_without_request_to_server") != NO_ERROR)
+    {
+      return;
+    }
+#endif
+
+  /* no db_end_session () here, so the session id does not change and would not release them */
+  db_prepared_tree_free_all ();
   boot_client_all_finalize (OPTIONAL_FINALIZATION);
 }
+
+#if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
+/*
+ * db_shutdown_sub() - shutdown the sub-client of the calling thread
+ * return : error code
+ *
+ * Note: It must be called by the thread which called db_restart_sub (), before the thread exits.
+ *       It must not be called by the main client thread; db_shutdown () must be used for the main client.
+ *       Calling it on a thread without any client (e.g., after db_restart_sub () failed) is harmless.
+ */
+int
+db_shutdown_sub ()
+{
+  if (db_is_main_client_thread ())
+    {
+      /* the main client must not be shut down as a sub-client */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SUB_CLIENT_ON_MAIN_THREAD, 1, "db_shutdown_sub");
+      assert (false);
+      return ER_SUB_CLIENT_ON_MAIN_THREAD;
+    }
+
+  if (db_Is_sub_client_registered == false)
+    {
+      /*
+       * No sub-client on this thread (e.g., db_restart_sub () failed and released it by itself). Release only the
+       * error context, and do not touch the client modules: the main client may be finalizing or initializing them
+       * in db_restart () or db_shutdown (), which is allowed only while no sub-client is registered.
+       */
+      er_final_sub_client_context ();
+      return NO_ERROR;
+    }
+
+  (void) db_end_session ();
+  /* the kept trees of this sub-client's thread: db_end_session () changes the session id, which releases them, only
+   * when it succeeds and the session is not kept */
+  db_prepared_tree_free_all ();
+  db_Disable_modifications = 0;
+
+  (void) boot_shutdown_client_sub ();
+  db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
+
+  /* the execution plan of this connection (thread-local); the query results are ended in boot_shutdown_client_sub () */
+  db_free_execution_plan ();
+
+  au_ctx_destructor ();
+  db_unregister_sub_client ();
+
+  /* the error context of this thread (see er_init_sub_client_context () in db_restart_sub ()) */
+  er_final_sub_client_context ();
+  return NO_ERROR;
+}
+#endif
+
 
 int
 db_ping_server (int client_val, int *server_val)
@@ -1059,6 +1428,7 @@ int
 db_disable_modification (void)
 {
   /* CHECK_CONNECT_ERROR (); */
+  assert (db_Disable_modifications >= 0);
   db_Disable_modifications++;
   return NO_ERROR;
 }
@@ -1074,6 +1444,7 @@ db_enable_modification (void)
 {
   /* CHECK_CONNECT_ERROR (); */
   db_Disable_modifications--;
+  assert (db_Disable_modifications >= 0);
   return NO_ERROR;
 }
 
@@ -1083,7 +1454,7 @@ db_enable_modification (void)
  *
  * NOTE: This function ends the session identified by 'db_Session_id'
  */
-static int is_doing_end_session = -1;
+static CUB_THREAD_LOCAL int is_doing_end_session = -1;
 int
 db_end_session (void)
 {
@@ -1111,6 +1482,7 @@ db_end_session (void)
     }
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  sp_reset_context ();
 
   is_doing_end_session = -1;
 
@@ -1175,6 +1547,12 @@ db_commit_transaction (void)
   CHECK_CONNECT_ERROR ();
   /* CHECK_MODIFICATION_ERROR (); */
 
+  retval = sp_check_statement_allowed (SP_STMT_TCL, PT_COMMIT_WORK);
+  if (retval != NO_ERROR)
+    {
+      return retval;
+    }
+
   /* API does not support RETAIN LOCK */
   retval = tran_commit (false);
 
@@ -1199,6 +1577,12 @@ db_abort_transaction (void)
 
   CHECK_CONNECT_ERROR ();
   /* CHECK_MODIFICATION_ERROR (); */
+
+  error = sp_check_statement_allowed (SP_STMT_TCL, PT_ROLLBACK_WORK);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   error = tran_abort ();
 
@@ -1284,6 +1668,12 @@ db_savepoint_transaction (const char *savepoint_name)
   int retval;
 
   CHECK_CONNECT_ERROR ();
+
+  retval = sp_check_statement_allowed (SP_STMT_TCL, PT_SAVEPOINT);
+  if (retval != NO_ERROR)
+    {
+      return retval;
+    }
 
   retval = db_savepoint_transaction_internal (savepoint_name);
 
@@ -1725,6 +2115,8 @@ db_find_user_to_drop (const char *name, DB_OBJECT ** user)
  * name(in)   : user name
  * exists(out): pointer to flag, set if user already exists
  *
+ * Note: it creates a user without a password, so it is refused while enable_account_policy is on;
+ *       use db_add_user_with_password () then.
  */
 DB_OBJECT *
 db_add_user (const char *name, int *exists)
@@ -1735,9 +2127,74 @@ db_add_user (const char *name, int *exists)
   CHECK_1ARG_NULL (name);
   CHECK_MODIFICATION_NULL ();
 
+  if (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+    {
+      (void) au_check_password_policy (name, NULL);
+      return NULL;
+    }
+
   retval = au_add_user (name, exists);
 
   return (retval);
+}
+
+/*
+ * db_add_user_with_password() - This will add a new user with its password.
+ *       Only the DBA can add users. If the user already exists, its object
+ *       pointer will be returned, the exists flag will be set to non-zero
+ *       and its password is not changed. The exists pointer can be NULL if
+ *       the caller isn't interested in this value.
+ *
+ * return     : new user object, or NULL with the error set
+ * name(in)   : user name
+ * password(in): plain text password; NULL or "" gives no password, which
+ *               enable_account_policy refuses
+ * exists(out): pointer to flag, set if user already exists
+ *
+ * Note: a password that is refused leaves no user behind.
+ */
+DB_OBJECT *
+db_add_user_with_password (const char *name, const char *password, int *exists)
+{
+  DB_OBJECT *user;
+  int user_exists = 0;
+  int error;
+
+  CHECK_CONNECT_NULL ();
+  CHECK_1ARG_NULL (name);
+  CHECK_MODIFICATION_NULL ();
+
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD);
+  if (error != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  user = au_add_user (name, &user_exists);
+  if (exists != NULL)
+    {
+      *exists = user_exists;
+    }
+  if (user == NULL || user_exists)
+    {
+      return user;
+    }
+
+  /* with the policy off, no password is set as CREATE USER does without a PASSWORD clause */
+  if (password != NULL || prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+    {
+      error = au_set_password_encrypt (user, password);
+      if (error != NO_ERROR)
+	{
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+	    {
+	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD);
+	    }
+	  return NULL;
+	}
+    }
+
+  return user;
 }
 
 /*
@@ -2870,12 +3327,23 @@ db_chn (DB_OBJECT * obj, DB_FETCH_MODE purpose)
   return chn;
 }
 
+/* generation of the parameters: incremented each time db_set_system_parameters () succeeds, also when it sets a
+ * parameter back to its default, and never decremented. Not the number of changed parameters; see
+ * db_get_system_parameters_generation (). */
+static unsigned int db_Sysprm_generation = 0;
+
 /*
  * db_set_system_parameters () - set new values to system parameters
  *
  * return    : error code
  * data (in) : string with new parameter values defined as:
  *	       "param1=new_val1; param2=new_val2; ..."
+ *
+ * Note: With multiple connections (MULTI_CONN_TO_A_SERVER), a change of a session parameter by a sub-client is
+ *	 kept in the session parameter values of that sub-client on the client (sysprm_Sub_client_session_params),
+ *	 like its session on server. The other parameters changeable on-line (not for session) are process-wide on
+ *	 the client (prm_Def), so a sub-client must not change them: the change is visible to all the connections,
+ *	 and a string value may be freed while another thread reads it.
  */
 int
 db_set_system_parameters (const char *data)
@@ -2954,11 +3422,30 @@ db_set_system_parameters (const char *data)
 
   /* convert SYSPRM_ERR to error code */
   error = sysprm_set_error (rc, data);
+  if (error == NO_ERROR)
+    {
+      db_Sysprm_generation++;
+    }
 
 cleanup:
   /* clean up */
   sysprm_free_assign_values (&assignments);
   return error;
+}
+
+/*
+ * db_get_system_parameters_generation () - the generation of the parameters set through db_set_system_parameters ()
+ *
+ * return : the generation; it wraps around, so compare it for equality only
+ *
+ * Note: lets a broker tell cheaply whether the parameters may have changed while it served a request: a different
+ *	 generation means it has to compare the values again. Setting a parameter back to its default also moves the
+ *	 generation, so that the comparison finds the parameter no longer changed.
+ */
+unsigned int
+db_get_system_parameters_generation (void)
+{
+  return db_Sysprm_generation;
 }
 
 /*
@@ -3097,6 +3584,18 @@ db_get_server_session_key (void)
   return boot_get_server_session_key ();
 }
 
+void
+db_set_session_secret (const char *secret)
+{
+  memcpy (db_Session_secret, secret, SESSION_SECRET_SIZE);
+}
+
+char *
+db_get_session_secret (void)
+{
+  return db_Session_secret;
+}
+
 /*
  * db_get_session_id () - get current session id
  * return : session id
@@ -3115,6 +3614,11 @@ db_get_session_id (void)
 void
 db_set_session_id (const SESSION_ID session_id)
 {
+  if (session_id != db_Session_id)
+    {
+      /* CBRD-27583: the kept compilations of prepared statements belong to the previous server session's names */
+      db_prepared_tree_free_all ();
+    }
   db_Session_id = session_id;
 }
 
@@ -3154,11 +3658,15 @@ db_find_or_create_session (const char *db_user, const char *program_name)
   SESSION_ID sess_id = db_get_session_id ();
   int row_count = DB_ROW_COUNT_NOT_SET;
   char *server_session_key;
+  char *session_secret;
   const char *host_name = boot_get_host_name ();
 
   server_session_key = db_get_server_session_key ();
-  /* server_session_key is in/out parameter, it is replaced new key */
-  err = csession_find_or_create_session (&sess_id, &row_count, server_session_key, db_user, host_name, program_name);
+  session_secret = db_get_session_secret ();
+  /* server_session_key and session_secret are in/out parameters, they are replaced with new ones */
+  err =
+    csession_find_or_create_session (&sess_id, &row_count, server_session_key, session_secret, db_user, host_name,
+				     program_name);
   if (err != NO_ERROR)
     {
       db_set_session_id (DB_EMPTY_SESSION);

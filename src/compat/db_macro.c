@@ -79,21 +79,26 @@ struct valcnv_buffer
   unsigned char *bytes;
 };
 
-SESSION_ID db_Session_id = DB_EMPTY_SESSION;
-bool db_Keep_session = false;
 
-int db_Row_count = DB_ROW_COUNT_NOT_SET;
+static const int valcnv_Max_set_elements = 10;
 
-static thread_local int valcnv_Max_set_elements = 10;
-static thread_local bool valcnv_Quote_strings = false;
-
-#if defined(SERVER_MODE)
-int db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
-#else
-int db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
+#if !defined(SERVER_MODE)
+CUB_THREAD_LOCAL int db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
 #endif
-int db_Disable_modifications = 0;
 
+/* db_Disable_modifications?
+ * 1) Purpose: This is used to indicate whether the system is in READ_ONLY_MODE.
+ *           Initialized to 0; toggled to 1 if the READ_ONLY_MODE parameter is enabled or the client type is identified as a read-only boot type.
+ * 2) CS/SA Modes: In CS or SA modes, it is used within the method_invoke_builtin_internal() function. 
+ *           By leveraging db_disable_modification() and db_enable_modification(), 
+ *          it ensures that DML operations are prohibited during the execution of the task.
+ * 3) SERVER_MODE: In Server Mode, the value can be toggled using logtb_disable_update() and logtb_enable_update() 
+ *          at the moment of an HA (High Availability) failover.
+ *           While general operations are checked via tdes->disable_modifications on a per-thread (transactional) basis, 
+ *          some entry-point APIs directly reference db_Disable_modifications.
+ *           This may cause certain APIs to fail during an HA transition; however, this is considered a minor issue.
+ */
+CUB_THREAD_LOCAL int db_Disable_modifications = 0;	// for read only mode, 
 
 static int coerce_char_to_dbvalue (DB_VALUE * value, char *buf, const int buflen);
 
@@ -104,10 +109,13 @@ static VALCNV_BUFFER *valcnv_append_string (VALCNV_BUFFER * old_string, const ch
 static VALCNV_BUFFER *valcnv_convert_float_to_string (VALCNV_BUFFER * buf, const float value);
 static VALCNV_BUFFER *valcnv_convert_double_to_string (VALCNV_BUFFER * buf, const double value);
 static VALCNV_BUFFER *valcnv_convert_bit_to_string (VALCNV_BUFFER * buf, const DB_VALUE * value);
-static VALCNV_BUFFER *valcnv_convert_set_to_string (VALCNV_BUFFER * buf, DB_SET * set);
+static VALCNV_BUFFER *valcnv_convert_set_to_string (VALCNV_BUFFER * buf, DB_SET * set,
+						    bool is_collection_value_to_string);
 static VALCNV_BUFFER *valcnv_convert_money_to_string (const double value);
-static VALCNV_BUFFER *valcnv_convert_data_to_string (VALCNV_BUFFER * buf, const DB_VALUE * value);
-static VALCNV_BUFFER *valcnv_convert_db_value_to_string (VALCNV_BUFFER * buf, const DB_VALUE * value);
+static VALCNV_BUFFER *valcnv_convert_data_to_string (VALCNV_BUFFER * buf, const DB_VALUE * value,
+						     bool is_collection_value_to_string);
+static VALCNV_BUFFER *valcnv_convert_db_value_to_string (VALCNV_BUFFER * buf, const DB_VALUE * value,
+							 bool is_collection_value_to_string);
 
 /*
  *  db_value_put_null()
@@ -488,12 +496,15 @@ db_value_domain_min (DB_VALUE * value, const DB_TYPE type,
 	     * this function only needs to consider the maximum integer magnitude case
 	     * by setting the scale to its minimum value.
 	     */
-	    value->domain.numeric_info.scale = DB_MIN_NUMERIC_SCALE;
-	    FIXED_TO_FLOAT_NUMERIC (value);
+	    value->data.num.header.precision = DB_MAX_NUMERIC_PRECISION;
+	    value->data.num.header.scale = DB_MIN_NUMERIC_SCALE;
+	    value->domain.numeric_info.scale = DB_DEFAULT_NUMERIC_SCALE;
 	  }
 	else
 	  {
 	    memset (str + 1, '9', value->domain.numeric_info.precision);
+	    value->data.num.header.precision = value->domain.numeric_info.precision;
+	    value->data.num.header.scale = value->domain.numeric_info.scale;
 	  }
 	numeric_coerce_dec_str_to_num (str, value->data.num.d.buf, NULL);
 	value->domain.numeric_info.is_value_negative = true;
@@ -674,12 +685,15 @@ db_value_domain_max (DB_VALUE * value, const DB_TYPE type,
 	     * this function only needs to consider the maximum integer magnitude case
 	     * by setting the scale to its minimum value.
 	     */
-	    value->domain.numeric_info.scale = DB_MIN_NUMERIC_SCALE;
-	    FIXED_TO_FLOAT_NUMERIC (value);
+	    value->data.num.header.precision = DB_MAX_NUMERIC_PRECISION;
+	    value->data.num.header.scale = DB_MIN_NUMERIC_SCALE;
+	    value->domain.numeric_info.scale = DB_DEFAULT_NUMERIC_SCALE;
 	  }
 	else
 	  {
 	    memset (str, '9', value->domain.numeric_info.precision);
+	    value->data.num.header.precision = value->domain.numeric_info.precision;
+	    value->data.num.header.scale = value->domain.numeric_info.scale;
 	  }
 	numeric_coerce_dec_str_to_num (str, value->data.num.d.buf, NULL);
 	value->domain.numeric_info.is_value_negative = false;
@@ -933,6 +947,16 @@ db_value_domain_zero (DB_VALUE * value, const DB_TYPE type, const int precision,
       break;
     case DB_TYPE_NUMERIC:
       numeric_coerce_dec_str_to_num ("0", value->data.num.d.buf, NULL);
+      if (value->domain.numeric_info.precision == DB_DEFAULT_NUMERIC_PRECISION)
+	{
+	  value->data.num.header.precision = 1;
+	  value->data.num.header.scale = 0;
+	}
+      else
+	{
+	  value->data.num.header.precision = 1;
+	  value->data.num.header.scale = value->domain.numeric_info.scale;
+	}
       value->domain.numeric_info.is_value_negative = false;
       value->domain.general_info.is_null = 0;
       break;
@@ -1825,7 +1849,7 @@ coerce_char_to_dbvalue (DB_VALUE * value, char *buf, const int buflen)
 
 	bool is_float_numeric = false;
 	int precision = 0, scale = 0;
-	db_get_numeric_precision_and_scale (value, &precision, &scale, &is_float_numeric);
+	db_get_numeric_precision_and_scale (value, &precision, &scale, NULL, &is_float_numeric);
 
 	error = numeric_coerce_string_to_num (buf, buflen, LANG_SYS_CODESET, &tmp_value);
 	if (error != NO_ERROR)
@@ -1835,21 +1859,30 @@ coerce_char_to_dbvalue (DB_VALUE * value, char *buf, const int buflen)
 	    break;
 	  }
 
+	if (DB_IS_NULL (&tmp_value))
+	  {
+	    /* '' or a whitespace-only string with numeric_empty_string_as_null */
+	    db_value_put_null (value);
+	    break;
+	  }
+
 	if (is_float_numeric)
 	  {
 	    db_make_numeric (value, db_locate_numeric (&tmp_value), DB_VALUE_NUMERIC_HEADER_PRECISION (&tmp_value),
 			     DB_VALUE_NUMERIC_HEADER_SCALE (&tmp_value), DB_NUMERIC_BUF_SIZE,
-			     DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (&tmp_value), true);
+			     DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (&tmp_value),
+			     DB_VALUE_NUMERIC_HEADER_PRECISION (&tmp_value), true);
 	  }
 	else
 	  {
 	    unsigned char new_num[DB_NUMERIC_BUF_SIZE];
 	    bool tmp_value_is_negative = DB_VALUE_NUMERIC_IS_VALUE_NEGATIVE (&tmp_value);
+	    int new_digits = 0;
 
 	    if (numeric_coerce_num_to_num
 		(&tmp_value, DB_VALUE_NUMERIC_HEADER_PRECISION (&tmp_value),
 		 DB_VALUE_NUMERIC_HEADER_SCALE (&tmp_value), precision, scale, new_num,
-		 &tmp_value_is_negative) != NO_ERROR)
+		 &tmp_value_is_negative, &new_digits) != NO_ERROR)
 	      {
 		status = C_TO_VALUE_CONVERSION_ERROR;
 	      }
@@ -1857,7 +1890,8 @@ coerce_char_to_dbvalue (DB_VALUE * value, char *buf, const int buflen)
 	      {
 		/* Yes, I know that the precision and scale are already set, but this is neater than just assigning the
 		 * value. */
-		db_make_numeric (value, new_num, precision, scale, DB_NUMERIC_BUF_SIZE, tmp_value_is_negative, false);
+		db_make_numeric (value, new_num, precision, scale, DB_NUMERIC_BUF_SIZE, tmp_value_is_negative,
+				 new_digits, false);
 	      }
 	  }
 	db_value_clear (&tmp_value);
@@ -2287,7 +2321,7 @@ valcnv_convert_bit_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_p
  *
  */
 static VALCNV_BUFFER *
-valcnv_convert_set_to_string (VALCNV_BUFFER * buffer_p, DB_SET * set_p)
+valcnv_convert_set_to_string (VALCNV_BUFFER * buffer_p, DB_SET * set_p, bool is_collection_value_to_string)
 {
   DB_VALUE value;
   int err, size, max_n, i;
@@ -2304,7 +2338,7 @@ valcnv_convert_set_to_string (VALCNV_BUFFER * buffer_p, DB_SET * set_p)
     }
 
   size = set_size (set_p);
-  if (valcnv_Max_set_elements == 0)
+  if (is_collection_value_to_string)
     {
       max_n = size;
     }
@@ -2321,7 +2355,7 @@ valcnv_convert_set_to_string (VALCNV_BUFFER * buffer_p, DB_SET * set_p)
 	  return NULL;
 	}
 
-      buffer_p = valcnv_convert_db_value_to_string (buffer_p, &value);
+      buffer_p = valcnv_convert_db_value_to_string (buffer_p, &value, is_collection_value_to_string);
       pr_clear_value (&value);
       if (i < size - 1)
 	{
@@ -2387,7 +2421,7 @@ valcnv_convert_money_to_string (const double value)
  *
  */
 static VALCNV_BUFFER *
-valcnv_convert_data_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_p)
+valcnv_convert_data_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_p, bool is_collection_value_to_string)
 {
   OID *oid_p;
   DB_SET *set_p;
@@ -2539,7 +2573,7 @@ valcnv_convert_data_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_
 	    }
 	  else
 	    {
-	      return valcnv_convert_set_to_string (buffer_p, set_p);
+	      return valcnv_convert_set_to_string (buffer_p, set_p, is_collection_value_to_string);
 	    }
 
 	  break;
@@ -2695,13 +2729,13 @@ valcnv_convert_data_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_
 	      /* ENUM special error value */
 	      db_value_domain_default (&dbval, DB_TYPE_VARCHAR,
 				       DB_DEFAULT_PRECISION, 0, LANG_SYS_CODESET, LANG_SYS_COLLATION, NULL);
-	      buffer_p = valcnv_convert_data_to_string (buffer_p, &dbval);
+	      buffer_p = valcnv_convert_data_to_string (buffer_p, &dbval, is_collection_value_to_string);
 	    }
 	  else if (db_get_enum_string_size (value_p) > 0)
 	    {
 	      db_make_string (&dbval, db_get_enum_string (value_p));
 
-	      buffer_p = valcnv_convert_data_to_string (buffer_p, &dbval);
+	      buffer_p = valcnv_convert_data_to_string (buffer_p, &dbval, is_collection_value_to_string);
 	    }
 	  break;
 
@@ -2722,7 +2756,8 @@ valcnv_convert_data_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_
  *
  */
 static VALCNV_BUFFER *
-valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_p)
+valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_p,
+				   bool is_collection_value_to_string)
 {
   if (DB_IS_NULL (value_p))
     {
@@ -2740,7 +2775,7 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 	      return NULL;
 	    }
 
-	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p);
+	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p, is_collection_value_to_string);
 	  if (buffer_p == NULL)
 	    {
 	      return NULL;
@@ -2765,7 +2800,7 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 	      return NULL;
 	    }
 
-	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p);
+	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p, is_collection_value_to_string);
 	  if (buffer_p == NULL)
 	    {
 	      return NULL;
@@ -2781,7 +2816,7 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 	      return NULL;
 	    }
 
-	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p);
+	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p, is_collection_value_to_string);
 	  if (buffer_p == NULL)
 	    {
 	      return NULL;
@@ -2792,7 +2827,7 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 
 	case DB_TYPE_CHAR:
 	case DB_TYPE_VARCHAR:
-	  if (valcnv_Quote_strings)
+	  if (is_collection_value_to_string)
 	    {
 	      buffer_p = valcnv_append_string (buffer_p, "'");
 	      if (buffer_p == NULL)
@@ -2800,7 +2835,7 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 		  return NULL;
 		}
 
-	      buffer_p = valcnv_convert_data_to_string (buffer_p, value_p);
+	      buffer_p = valcnv_convert_data_to_string (buffer_p, value_p, is_collection_value_to_string);
 	      if (buffer_p == NULL)
 		{
 		  return NULL;
@@ -2810,12 +2845,12 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 	    }
 	  else
 	    {
-	      buffer_p = valcnv_convert_data_to_string (buffer_p, value_p);
+	      buffer_p = valcnv_convert_data_to_string (buffer_p, value_p, is_collection_value_to_string);
 	    }
 	  break;
 
 	default:
-	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p);
+	  buffer_p = valcnv_convert_data_to_string (buffer_p, value_p, is_collection_value_to_string);
 	  break;
 	}
     }
@@ -2832,7 +2867,7 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
  *
  */
 int
-valcnv_convert_value_to_string (DB_VALUE * value_p)
+valcnv_convert_value_to_string (DB_VALUE * value_p, bool is_collection_value_to_string)
 {
   VALCNV_BUFFER buffer = { 0, NULL };
   VALCNV_BUFFER *buf_p;
@@ -2841,7 +2876,7 @@ valcnv_convert_value_to_string (DB_VALUE * value_p)
   if (!DB_IS_NULL (value_p))
     {
       buf_p = &buffer;
-      buf_p = valcnv_convert_db_value_to_string (buf_p, value_p);
+      buf_p = valcnv_convert_db_value_to_string (buf_p, value_p, is_collection_value_to_string);
       if (buf_p == NULL)
 	{
 	  return ER_FAILED;
@@ -2863,19 +2898,11 @@ valcnv_convert_value_to_string (DB_VALUE * value_p)
 int
 valcnv_convert_collection_value_to_string_all_elements (DB_VALUE * value_p)
 {
-  int save_max = valcnv_Max_set_elements;
-  bool save_quote = valcnv_Quote_strings;
   int error = NO_ERROR;
 
   assert (db_value_type_is_collection (value_p));
 
-  valcnv_Max_set_elements = 0;
-  valcnv_Quote_strings = true;
-
-  error = valcnv_convert_value_to_string (value_p);
-
-  valcnv_Max_set_elements = save_max;
-  valcnv_Quote_strings = save_quote;
+  error = valcnv_convert_value_to_string (value_p, true);
 
   return error;
 }

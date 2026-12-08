@@ -30,7 +30,17 @@
 #include "px_scan_index_key_range_list.hpp"
 #include "px_scan_index_leaf_page_dispatcher.hpp"
 #include "px_scan_index_overflow_chain_pool.hpp"
+#include "file_manager.h"
+#include "list_file.h"
+#include "query_list.h"
+#include "query_manager.h"
 #include "scan_manager.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <vector>
 
 namespace parallel_scan
 {
@@ -44,21 +54,39 @@ namespace parallel_scan
 	  m_err_messages_p (err_messages_p),
 	  m_ranges (),
 	  m_leaf (),
-	  m_ovf ()
+	  m_ovf (),
+	  m_parallelism (1),
+	  m_leaf_released (false)
       {
       }
-      int init_on_main (THREAD_ENTRY *thread_p, INDX_INFO *indx_info, SCAN_ID *scan_id, val_descr *vd, int parallelism);
+      ~input_handler_index ();
+      /* block_nests: the block starts another scan or statement for a row of this scan */
+      int init_on_main (THREAD_ENTRY *thread_p, INDX_INFO *indx_info, SCAN_ID *scan_id, val_descr *vd, int parallelism,
+			bool block_nests);
 
-      /* get_next_page_with_fix: worker_scan_id MUST be per-task; out_slot_hint = descent leaf-slot; out_range_idx = -1 sentinel on chain-walk. */
-      SCAN_CODE get_next_page_with_fix (THREAD_ENTRY *thread_p, SCAN_ID *worker_scan_id, PAGE_PTR &out_page,
-					INT16 *out_slot_hint = nullptr, int *out_range_idx = nullptr)
+      /* a worker lets its leaf go once it has read it, before a row of it goes to the block. The index step of a
+       * bitmap heap scan hands the block no row, so its workers keep their leaves */
+      bool leaf_released () const
       {
-	return m_leaf.get_next_page_with_fix (thread_p, worker_scan_id, out_page, out_slot_hint, out_range_idx);
+	return m_leaf_released;
       }
 
-      void signal_chain_ended (int last_local_idx)
+      /* get_next_page_with_fix: worker_scan_id MUST be per-task; held_leaf = caller's current leaf (see leaf_page_dispatcher);
+       * out_slot_hint = descent leaf-slot; out_range_idx = -1 sentinel on chain-walk. */
+      SCAN_CODE get_next_page_with_fix (THREAD_ENTRY *thread_p, SCAN_ID *worker_scan_id, PAGE_PTR &held_leaf,
+					PAGE_PTR &out_page, INT16 *out_slot_hint = nullptr, int *out_range_idx = nullptr)
       {
-	m_leaf.signal_chain_ended (last_local_idx);
+	return m_leaf.get_next_page_with_fix (thread_p, worker_scan_id, held_leaf, out_page, out_slot_hint, out_range_idx);
+      }
+
+      void release_leaf (THREAD_ENTRY *thread_p, PAGE_PTR &held_leaf)
+      {
+	m_leaf.release_leaf (thread_p, held_leaf);
+      }
+
+      void signal_chain_ended (THREAD_ENTRY *thread_p, int last_local_idx, PAGE_PTR &held_leaf)
+      {
+	m_leaf.signal_chain_ended (thread_p, last_local_idx, held_leaf);
       }
 
       int initialize (THREAD_ENTRY *thread_p, HFID *hfid, SCAN_ID *scan_id);
@@ -70,6 +98,11 @@ namespace parallel_scan
       {
 	return m_ranges.get_btid_int ();
       }
+      int get_parallelism () const
+      {
+	return m_parallelism;
+      }
+
       INDX_INFO *get_indx_info ()
       {
 	return m_ranges.get_indx_info ();
@@ -89,9 +122,18 @@ namespace parallel_scan
 
       /* --- Shared overflow API (v3 / key-publish): delegate to m_ovf. --- */
       int try_publish_overflow (THREAD_ENTRY *thread_p, VPID first_ovf_vpid,
-				const DB_VALUE *key, int range_idx)
+				const DB_VALUE *key, int range_idx,
+				const parallel_index_scan::overflow_chain_cursor *by_key = nullptr)
       {
-	return m_ovf.try_publish (thread_p, first_ovf_vpid, key, range_idx);
+	return m_ovf.try_publish (thread_p, first_ovf_vpid, key, range_idx, by_key);
+      }
+      SCAN_CODE begin_overflow_claim (int slot_idx, parallel_index_scan::overflow_chain_cursor &out_cursor)
+      {
+	return m_ovf.begin_claim (slot_idx, out_cursor);
+      }
+      void end_overflow_claim (int slot_idx, const parallel_index_scan::overflow_chain_cursor &cursor, bool walked)
+      {
+	m_ovf.end_claim (slot_idx, cursor, walked);
       }
       SCAN_CODE claim_next_overflow_page (THREAD_ENTRY *thread_p, int slot_idx, PAGE_PTR &out_page,
 					  int &out_range_idx)
@@ -125,6 +167,26 @@ namespace parallel_scan
 	m_ovf.signal_no_more_leaves ();
       }
 
+      /* --- bitmap heap scan (scan_bitmap_marks): the workers record what the index finds, wait for each other, then read
+       * the heap. --- */
+      /* before init_on_main: the query the temp files belong to */
+      void set_bitmap_query_id (QUERY_ID query_id)
+      {
+	m_bm_query_id = query_id;
+      }
+      bool bitmap_on () const
+      {
+	return m_bm.on ();
+      }
+      scan_bitmap_marks &bitmap ()
+      {
+	return m_bm;
+      }
+      /* a worker's index step is over (its last leaf and its last overflow page are processed) */
+      void bitmap_leave_index_step ();
+      /* wait until every worker's index step is over; false: the query was interrupted meanwhile */
+      bool bitmap_wait_index_step ();
+
     private:
       interrupt *m_interrupt_p;
       err_messages_with_lock *m_err_messages_p;
@@ -135,6 +197,16 @@ namespace parallel_scan
       parallel_index_scan::leaf_page_dispatcher m_leaf;
       /* (A) shared overflow pool: per-slot active-chains vector + helpers/wait. */
       parallel_index_scan::overflow_chain_pool m_ovf;
+      int m_parallelism;                              /* workers of the scan. */
+      bool m_leaf_released;                           /* leaf_released (). */
+
+      int bitmap_init_on_main (THREAD_ENTRY *thread_p, SCAN_ID *scan_id, int parallelism);
+
+      scan_bitmap_marks m_bm;
+      QUERY_ID m_bm_query_id = NULL_QUERY_ID;
+      std::mutex m_bm_mutex;
+      std::condition_variable m_bm_cv;
+      int m_bm_index_pending = 0;	/* workers whose index step is not over; under m_bm_mutex */
   };
 }
 

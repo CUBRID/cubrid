@@ -28,6 +28,7 @@
 #include "method_schema_info.hpp"
 #include "object_primitive.h"
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
+#include "sp_context_rules.hpp"
 
 /* from jsp_cl.c */
 extern void jsp_set_prepare_call ();
@@ -35,6 +36,33 @@ extern void jsp_unset_prepare_call ();
 
 namespace cubmethod
 {
+  /*
+   * is_same_column_list () - whether two prepares of a statement give the same result columns
+   *   return: true when they are the same
+   *   a(in): the columns of one prepare
+   *   b(in): the columns of the other
+   */
+  static bool
+  is_same_column_list (const std::vector<column_info> &a, const std::vector<column_info> &b)
+  {
+    if (a.size () != b.size ())
+      {
+	return false;
+      }
+
+    for (size_t i = 0; i < a.size (); i++)
+      {
+	if (a[i].db_type != b[i].db_type || a[i].set_type != b[i].set_type || a[i].scale != b[i].scale
+	    || a[i].prec != b[i].prec || a[i].charset != b[i].charset || a[i].col_name != b[i].col_name
+	    || a[i].attr_name != b[i].attr_name || a[i].class_name != b[i].class_name)
+	  {
+	    return false;
+	  }
+      }
+
+    return true;
+  }
+
   query_handler::query_handler (error_context &ctx, int id)
     : m_id (id)
     , m_tid (NULL_TRANID)
@@ -44,6 +72,7 @@ namespace cubmethod
     , m_stmt_type (CUBRID_STMT_NONE)
     , m_prepare_flag (0x00)
     , m_session (nullptr)
+    , m_sp_stmt_category (SP_STMT_OTHER)
     , m_is_prepared (false)
     , m_use_plan_cache (false)
     , m_num_markers (-1)
@@ -97,6 +126,12 @@ namespace cubmethod
     return m_user;
   }
 
+  bool
+  query_handler::is_in_only_bind () const
+  {
+    return (m_prepare_flag & PREPARE_IN_ONLY_BIND) != 0;
+  }
+
   std::string
   query_handler::get_sql_stmt () const
   {
@@ -107,6 +142,15 @@ namespace cubmethod
   query_handler::get_statement_type () const
   {
     return m_stmt_type;
+  }
+
+  bool
+  query_handler::is_execute_prepare () const
+  {
+    const PT_NODE *statement = (m_is_prepared && m_session != NULL) ? db_get_statement (m_session,
+			       m_query_result.stmt_id - 1) : NULL;
+
+    return statement != NULL && statement->node_type == PT_EXECUTE_PREPARE;
   }
 
   uint64_t
@@ -231,11 +275,37 @@ namespace cubmethod
   int
   query_handler::prepare_retry ()
   {
-    if (is_prepared ())
+    if (m_sql_stmt.empty ())
       {
-	return prepare (m_sql_stmt, m_prepare_flag);
+	return ER_FAILED;
       }
-    return ER_FAILED;
+
+    std::vector<column_info> column_infos = m_prepare_info.column_infos;
+    int error = prepare_in_new_session (m_prepare_flag);
+
+    if (error != NO_ERROR)
+      {
+	m_prepare_info.column_infos = column_infos;
+      }
+    else if (has_stmt_result_set (m_query_result.stmt_type)
+	     && !is_same_column_list (column_infos, m_prepare_info.column_infos))
+      {
+	close_and_free_session ();
+	m_is_prepared = false;
+	m_prepare_info.column_infos = column_infos;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	error = ER_QPROC_INVALID_XASLNODE;
+      }
+
+    return error;
+  }
+
+  int
+  query_handler::prepare_in_new_session (int flag)
+  {
+    close_and_free_session ();
+    m_prepare_info.column_infos.clear ();
+    return prepare (m_sql_stmt, flag);
   }
 
   int
@@ -588,6 +658,12 @@ namespace cubmethod
     int num_bind = get_num_markers ();
     assert (num_bind == (int) bind_values.size ());
 
+    if (sp_check_statement_allowed (m_sp_stmt_category, CUBRID_STMT_CALL) != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return ER_FAILED;
+      }
+
     prepare_call_info &call_info = m_prepare_call_info;
     // set host variables
     if (num_bind > 0)
@@ -729,11 +805,17 @@ namespace cubmethod
 	stmt_id = m_query_result.stmt_id;
       }
 
+    if (sp_check_statement_allowed (m_sp_stmt_category, m_stmt_type) != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return ER_FAILED;
+      }
+
     DB_QUERY_RESULT *result = NULL;
     int n = db_execute_and_keep_statement (m_session, stmt_id, &result);
     if (n < 0)
       {
-	return ER_FAILED;
+	return n;
       }
     else if (result != NULL)
       {
@@ -798,6 +880,11 @@ namespace cubmethod
 	g_open_buffer_control_flags |= PARSER_FOR_PLCSQL_STATIC_SQL;
       }
 
+    if (flag & PREPARE_IN_ONLY_BIND)
+      {
+	g_open_buffer_control_flags |= PARSER_FOR_IN_ONLY_BIND;
+      }
+
     db_init_lexer_lineno();
     m_session = db_open_buffer (m_sql_stmt.c_str());
     g_open_buffer_control_flags = 0;
@@ -827,14 +914,16 @@ namespace cubmethod
       }
 
     m_stmt_type = CUBRID_STMT_NONE;
+    m_sp_stmt_category = SP_STMT_OTHER;
     int stmt_id = db_compile_statement (m_session);
     if (stmt_id < 0)
       {
-	m_stmt_type = get_stmt_type (m_sql_stmt);
-	if (stmt_id == ER_PT_SEMANTIC && m_stmt_type != CUBRID_STMT_SELECT && m_stmt_type != CUBRID_MAX_STMT_TYPE)
+	/* the caller reads this for DDL audit even on failure; prepare () closes the session afterwards */
+	if (m_session->statements && m_session->statements[0])
 	  {
-	    close_and_free_session ();
+	    m_stmt_type = m_session->statements[0]->node_type;
 	  }
+
 	m_error_ctx.set_error (stmt_id, db_error_string (1), __FILE__, __LINE__);
 	m_is_prepared = false;
 	return ER_FAILED;
@@ -843,6 +932,8 @@ namespace cubmethod
       {
 	m_stmt_type = db_get_statement_type (m_session, stmt_id);
 	m_is_prepared = true;
+	m_sp_stmt_category = sp_stmt_category_of (db_get_statement (m_session, stmt_id - 1),
+			     (PT_NODE_TYPE) m_stmt_type);
       }
 
     db_get_cacheinfo (m_session, stmt_id, &m_use_plan_cache, NULL);
@@ -868,6 +959,10 @@ namespace cubmethod
 	m_error_ctx.set_error (METHOD_CALLBACK_ER_INVALID_CALL_STMT, NULL, __FILE__, __LINE__);
 	return ER_FAILED;
       }
+
+    /* skip leading whitespace/comments before classifying the statement */
+    std::size_t pos = skip_leading_whitespace_and_comment (sql_stmt_copy, 0);
+    sql_stmt_copy = sql_stmt_copy.substr (pos);
 
     str_trim (sql_stmt_copy);
     int stmt_type = get_stmt_type (sql_stmt_copy);
@@ -901,6 +996,8 @@ namespace cubmethod
       }
 
     m_is_prepared = true;
+    m_sp_stmt_category = sp_stmt_category_of (db_get_statement (m_session, stmt_id - 1),
+			 (PT_NODE_TYPE) db_get_statement_type (m_session, stmt_id));
 
     db_get_cacheinfo (m_session, stmt_id, &m_use_plan_cache, NULL);
 
@@ -941,7 +1038,7 @@ namespace cubmethod
     if (stmt_type == CUBRID_STMT_SELECT)
       {
 	// TODO: updatable
-	if (m_prepare_flag)
+	if (m_prepare_flag & PREPARE_INCLUDE_OID)
 	  {
 	    if (db_query_produce_updatable_result (m_session, stmt_id) <= 0)
 	      {

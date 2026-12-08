@@ -38,6 +38,7 @@
 #include "storage_common.h"
 #include "string_opfunc.h"
 #include "subquery_cache.h"
+#include "xasl_predicate.hpp"
 #include "pl_signature.hpp"
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -116,6 +117,13 @@ struct xasl_node_header
     } \
   while (0)
 
+/* stmt_flags of an XASL, about the SQL statement it was generated for */
+#define XASL_STMT_HAS_SP_CALL		0x01	/* a stored procedure is called while it runs */
+#define XASL_STMT_WRITE_CASCADES	0x02	/* it updates or deletes rows, so a foreign key action can follow */
+#define XASL_STMT_FOR_UPDATE		0x04	/* a SELECT ... FOR UPDATE, which locks the rows for write */
+
+struct xasl_stmt_info;
+
 /************************************************************************/
 /* Enumerations                                                         */
 /************************************************************************/
@@ -145,6 +153,7 @@ typedef struct showstmt_spec_node SHOWSTMT_SPEC_TYPE;
 typedef struct set_spec_node SET_SPEC_TYPE;
 typedef struct method_spec_node METHOD_SPEC_TYPE;
 typedef struct dblink_spec_node DBLINK_SPEC_TYPE;
+typedef struct hash_probe_spec_node HASH_PROBE_SPEC_TYPE;
 typedef struct reguval_list_spec_node REGUVAL_LIST_SPEC_TYPE;
 typedef union hybrid_node HYBRID_NODE;
 
@@ -179,6 +188,9 @@ using AGGREGATE_HASH_CONTEXT = cubquery::aggregate_hash_context;
 // *INDENT-ON*
 
 typedef struct partition_spec_node PARTITION_SPEC_TYPE;
+typedef struct gby_skip_state GBY_SKIP_STATE;
+typedef struct upd_deferred_rows UPD_DEFERRED_ROWS;
+struct pruning_context;
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 /************************************************************************/
@@ -195,7 +207,7 @@ typedef enum
   BUILDVALUE_PROC,
   SCAN_PROC,
   MERGELIST_PROC,
-  HASHJOIN_PROC,
+  HASHBUILD_PROC,
   UPDATE_PROC,
   DELETE_PROC,
   INSERT_PROC,
@@ -219,8 +231,6 @@ struct val_list_node
 {
   QPROC_DB_VALUE_LIST valp;	/* first value node */
   int val_cnt;			/* value count */
-  int domain_scope;		/* server, load-derived, not serialized: the scope of the correlated values its block
-				 * reads converted once, which a scan filling this list starts anew; 0 none */
 };
 
 /* To handle selected update list, click counter related */
@@ -264,6 +274,11 @@ struct update_assignment
   DB_VALUE *constant;		/* constant to be assigned to an attribute or NULL */
   REGU_VARIABLE *regu_var;	/* regu variable for rhs in assignment */
   bool clear_value_at_clone_decache;	/* true, if need to clear constant db_value at clone decache */
+  TP_DOMAIN *domain;		/* CBRD-27583: the attribute's domain, which the value converts into */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  DB_TYPE value_type;		/* CBRD-27583: the type the value comes in, chosen at unpack */
+  TP_VALUE_CONVERTER conv;	/* CBRD-27583: value_type into domain (ASSIGN), chosen at unpack */
+#endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
 /*on duplicate key update info structure */
@@ -340,13 +355,20 @@ struct buildlist_proc_node
   int g_grbynum_flag;		/* stop or continue grouping? */
   bool g_with_rollup;		/* WITH ROLLUP clause for GROUP BY */
   int g_hash_eligible;		/* eligible for hash aggregate evaluation */
-  int g_output_first_tuple;	/* output first tuple of each group */
+  int g_first_tuple;		/* XASL_G_FIRST_TUPLE_*: where a hash GROUP BY keeps each group's first row */
+  int g_order_free;		/* XASL_G_ORDER_*: whether the order of the groups may reach the result */
   int g_hkey_size;		/* group by key size */
   int g_func_count;		/* aggregate function count */
 #if defined (SERVER_MODE) || defined (SA_MODE)
   EHID *upddel_oid_locator_ehids;	/* array of temporary extensible hash for UPDATE/DELETE generated SELECT
 					 * statement */
   AGGREGATE_HASH_CONTEXT *agg_hash_context;	/* hash aggregate context, not serialized */
+  GBY_SKIP_STATE *gby_skip_state;	/* GROUP BY skip aggregated during the scan, one execution's; not serialized */
+  UPD_DEFERRED_ROWS *upd_deferred_rows;	/* rows of the UPDATE's select whose assignments failed on a version
+					 * older than the last; one execution's, not serialized */
+  const TP_DOMAIN **g_hk_compares;	/* per hash key column, the domain whose cmpval and collation compare its values
+					 * (domain_compare_in_domain), decided at unpack; NULL: each execution's key domains;
+					 * not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
@@ -358,6 +380,11 @@ struct buildvalue_proc_node
   AGGREGATE_TYPE *agg_list;	/* aggregate function list */
   ARITH_TYPE *outarith_list;	/* outside arithmetic list */
   int is_always_false;		/* always-false agg-query? */
+  /* XASL_OUTPUT_READS_SCAN: the scan columns of the last row the filters kept, copied as the row is aggregated
+   * (qexec_keep_last_row ()) for the output list, which reads them after the scans are closed; not serialized */
+  DB_VALUE *last_row;
+  int last_row_cnt;
+  bool last_row_kept;
 };
 
 typedef struct mergelist_proc_node MERGELIST_PROC_NODE;
@@ -371,21 +398,41 @@ struct mergelist_proc_node
   VAL_LIST *inner_val_list;	/* output-value list for inner */
 
   QFILE_LIST_MERGE_INFO ls_merge;	/* list file merge info */
-  /* load-derived, not serialized: [ls_merge.ls_column_cnt] each merge column pair's comparison, as the
-   * load or resolve_domains resolved it */
-  const struct DOMAIN_COMPARE_PLAN **merge_compares;
+  /* CBRD-27583: [ls_merge.ls_column_cnt] each merge column pair's comparison, decided at unpack; not serialized */
+  const struct DOMAIN_COMPARE *merge_compares;
 };
 
-typedef struct hashjoin_proc_node
+typedef struct hashbuild_proc_node HASHBUILD_PROC_NODE;
+struct hashbuild_proc_node
 {
-  HASHJOIN_INPUT outer;
-  HASHJOIN_INPUT inner;
-  QFILE_LIST_MERGE_INFO merge_info;
+  int key_cnt;			/* leading outptr_list columns [0 .. key_cnt - 1] are join keys */
+  JOIN_TYPE join_type;		/* JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI */
+  bool has_during_join_pred;	/* true if probe stage has during_join_pred */
+  bool swapped;			/* true if plan_generation swapped outer and inner */
+  UINT64 mem_limit;		/* max_hash_list_scan_size captured at plan/XASL generation */
 #if defined (SERVER_MODE) || defined (SA_MODE)
-  HASHJOIN_DOMAIN_INFO domain_info;
-  HASHJOIN_STATS_GROUP stats_group;
+  struct hjoin_build_state *build_state;	/* runtime HT[0] + spill lists + Blocked Bloom RTF (owned) */
+  struct hjoin_key_domain *key_domains;	/* [key_cnt] borrowed from probe_spec (not owned) */
+  bool want_rtf;		/* true when probe keys can push a runtime filter to driving scan */
+  HASHBUILD_STATS stats;	/* trace counters */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
-} HASHJOIN_PROC_NODE;
+};
+
+/* common DBLink remote push-sink fields, shared by any DML proc that pushes rows to a remote
+ * table via a per-row CCI bind (INSERT SELECT, DELETE + local subquery, UPDATE + local subquery) */
+typedef struct remote_dml_sink REMOTE_DML_SINK;
+struct remote_dml_sink
+{
+  bool is_remote;		/* true if this proc pushes to a remote table via DBLink */
+  char *url;			/* DBLink connection URL */
+  char *user;			/* DBLink connection user */
+  char *pwd;			/* DBLink connection password */
+  char *table_name;		/* remote target table name */
+  char *remote_key_col;		/* remote WHERE column the per-row value is compared to, NULL when the proc sends
+				 * no WHERE (INSERT SELECT, and the UPDATE shape that updates every remote row) */
+  char *remote_op;		/* comparison operator pushed to the remote WHERE, NULL together with remote_key_col */
+  char *remote_using_index;	/* the statement's USING INDEX clause, sent as written, NULL when there is none */
+};
 
 typedef struct update_proc_node UPDATE_PROC_NODE;
 struct update_proc_node
@@ -403,18 +450,12 @@ struct update_proc_node
   int num_reev_classes;		/* no of classes involved in mvcc condition and assignment reevaluation */
   int *mvcc_reev_classes;	/* array of indexes into the SELECT list that references pairs of OID - CLASS OID used
 				 * in conditions and assignment reevaluation */
-};
-
-/* common DBLink remote push-sink fields, shared by any DML proc that pushes rows to a remote
- * table via a per-row CCI bind (INSERT SELECT, DELETE + local subquery, and UPDATE to follow) */
-typedef struct remote_dml_sink REMOTE_DML_SINK;
-struct remote_dml_sink
-{
-  bool is_remote;		/* true if this proc pushes to a remote table via DBLink */
-  char *url;			/* DBLink connection URL */
-  char *user;			/* DBLink connection user */
-  char *pwd;			/* DBLink connection password */
-  char *table_name;		/* remote target table name */
+  /* remote UPDATE + local subquery sink fields (UPDATE remote SET col = (SELECT FROM local)). A local
+   * subquery becomes a bind placeholder; what pt_dblink_dml_is_remote_only_expr accepts is deparsed into
+   * the SET text instead, its value not being computable on this side. */
+  REMOTE_DML_SINK sink;
+  char *remote_set_text;	/* SET clause with a placeholder per bound value: "c1 = ?, c2 = c2 + 1" */
+  int remote_num_set_binds;	/* placeholders in remote_set_text; that many aptrs supply values, in chain order */
 };
 
 typedef struct insert_proc_node INSERT_PROC_NODE;
@@ -441,8 +482,20 @@ struct insert_proc_node
   char **remote_attr_names;	/* remote target column names (array) */
   int remote_num_attrs;		/* length of remote_attr_names */
   char **remote_odku_cols;	/* remote columns the ON DUPLICATE KEY UPDATE clause assigns (array) */
-  char **remote_odku_exprs;	/* their new values, printed as remote SQL (array, parallel to cols) */
+  char **remote_odku_exprs;	/* their new values, printed as remote SQL, or NULL for a value bound per row
+				 * from the source row (array, parallel to cols) */
   int remote_num_odku;		/* length of remote_odku_cols and remote_odku_exprs */
+  int remote_odku_val_start;	/* position in the source row of the first value bound for a NULL remote_odku_exprs */
+  int remote_num_odku_bound;	/* number of NULL remote_odku_exprs, as the plan counted them */
+  TP_DOMAIN **att_domains;	/* CBRD-27583: the domain of each attribute, in att_id order */
+  int *default_types;		/* CBRD-27583: the DB_TYPE each of the first num_default_expr attributes' default
+				 * is made in before its cast into the attribute's domain (pt_default_value_type) */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  DB_TYPE *value_types;		/* CBRD-27583: the type each value comes in - per row of values and
+				 * attribute, a single row for a SELECT - chosen at unpack */
+  TP_VALUE_CONVERTER *convs;	/* CBRD-27583: each value_types entry into its attribute's domain */
+  TP_VALUE_CONVERTER *default_convs;	/* CBRD-27583: each default_types entry into its attribute's domain */
+#endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
 typedef struct delete_proc_node DELETE_PROC_NODE;
@@ -458,8 +511,6 @@ struct delete_proc_node
 				 * in conditions */
   /* remote DELETE + local subquery sink fields (DELETE FROM remote WHERE col op (SELECT FROM local)) */
   REMOTE_DML_SINK sink;
-  char *remote_key_col;		/* remote target column on the WHERE left-hand side (e.g. rc1) */
-  char *remote_op;		/* comparison operator pushed to the remote WHERE: "=", "<>", "<", ">", "<=", ">=" */
 };
 
 typedef struct connectby_proc_node CONNECTBY_PROC_NODE;
@@ -517,6 +568,18 @@ struct cte_proc_node
  * Macros for buildlist block
  */
 
+/* BUILDLIST_PROC_NODE.g_first_tuple; KEEP and OUTPUT keep the values of the former g_output_first_tuple */
+#define XASL_G_FIRST_TUPLE_KEEP     0	/* in its hash entry: the output reads more of the row than the keys */
+#define XASL_G_FIRST_TUPLE_OUTPUT   1	/* in the list as it is: WITH ROLLUP sorts every group's first row */
+#define XASL_G_FIRST_TUPLE_NONE     2	/* nowhere: the first row is aggregated like the others */
+
+/* buildlist_proc_node::g_order_free (CBRD-28181): the order of the groups does not reach the result, as long as nothing
+ * reads it before the result is made (a row or group number, a limit, analytics: qexec_gby_order_reaches_result ()) */
+#define XASL_G_ORDER_FREE_SET       0x1	/* the query of a set predicate (IN, EXISTS, ...) */
+#define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
+#define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
+					 * stored routine, ...): the order reaches the result anyway */
+
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
 #define XASL_G_GRBYNUM_FLAG_SCAN_STOP       0x04
@@ -540,7 +603,8 @@ struct cte_proc_node
 #define XASL_NO_FIXED_SCAN	       (0x1 << 14)	/* disable fixed scan for this proc */
 #define XASL_NEED_SINGLE_TUPLE_SCAN    (0x1 << 15)	/* for exists operation */
 #define XASL_INCLUDES_TDE_CLASS	       (0x1 << 16)	/* is any tde class related */
-/* (0x1 << 17) was XASL_SAMPLING_SCAN, removed with the query-based statistics sampling path */
+#define XASL_NL_PER_ROW_PARTITIONS	(0x1 << 17)	/* a partitioned NL inner the optimizer drives per outer row: its partition
+							 * is opened on a memo miss (qexec_open_row_partition ()) */
 #define XASL_USES_SQ_CACHE	       (0x1 << 18)	/* subquery uses result cache */
 #define XASL_NO_PARALLEL_SUBQUERY       (0x1 << 19)	/* disable parallel subquery */
 #define XASL_ANALYTIC_USES_LIMIT_OPT (0x1 << 20)	/* analytic uses limit optimization */
@@ -551,7 +615,12 @@ struct cte_proc_node
 #define XASL_NL_ANTIJOIN		(0x1 << 25)	/* this scan proc is the inner of a NL anti join (zero-match) */
 #define XASL_LIST_BACKWARD		(0x1 << 26)	/* this proc's list file is scanned backward by its MERGELIST_PROC parent or cloned as-is into a top-most UNION_PROC's result */
 #define XASL_NO_MEMOIZE		(0x1 << 27)	/* the optimizer found that memoizing this NL inner would not pay off */
-#define XASL_NL_FOLLOWING_JOIN		(0x1 << 28)	/* this scan proc comes after a NL semi/anti inner in the scan chain */
+#define XASL_NL_FOLLOWING_JOIN		(0x1 << 28)	/* this scan proc is a partitioned NL inner, or comes after one or after a
+							 * NL semi/anti inner in the scan chain: driven per outer row */
+#define XASL_HASH_PROBE_EXCHANGE_ELIGIBLE (0x1 << 29)	/* scan chain has TARGET_HASH_PROBE and passes px_scan worker-safety rules
+							 * for adaptive serial-to-parallel probe exchange promotion */
+#define XASL_OUTPUT_READS_SCAN		(0x1 << 30)	/* a BUILDVALUE whose output reads a column of its scans (pt_buildvalue_output_reads_scan ()) */
+#define XASL_NO_ROW_BATCH		(0x1u << 31)	/* the block evaluates an expression whose value changes from row to row (pt_is_result_reuse_safe ()): its scans hold no rows to join later */
 
 #define XASL_IS_FLAGED(x, f)        (((x)->flag & (int) (f)) != 0)
 #define XASL_IS_NL_SEMI_OR_ANTI(x)  (((x)->flag & (int) (XASL_NL_SEMIJOIN | XASL_NL_ANTIJOIN)) != 0)
@@ -579,6 +648,9 @@ struct cte_proc_node
 	      /* clear correlated subquery list files */ \
 	      if (IS_XASL_INITIAL_STATUS((_x)->status)) \
 		{ \
+		  /* a nested statement starts with no heap or B-tree page held: it may wait for a page, a lock or \
+		   * another thread (CBRD-28426) */ \
+		  assert (!pgbuf_holds_heap_or_btree_page (thread_p)); \
 		  /* execute xasl query */ \
 		  if (_x->sub_xasl_id) \
 		    { \
@@ -629,6 +701,82 @@ struct cte_proc_node
 #define QPROC_IS_CONTINUOUS_INTERPOLATION_FUNC(func_p) \
   (((func_p)->function == PT_MEDIAN) \
    || ((func_p)->function == PT_PERCENTILE_CONT))
+
+/*
+ * CBRD-27583: the terms an ORDERBY_NUM predicate's upper bound comes from (qexec_get_orderbynum_upper_bound):
+ * the comparisons of its AND tree's leaves of ORDERBY_NUM () (a constant) with a value, a host variable or an
+ * expression, on either side. xasl_orderbynum_upper_bound gives the bound and the relation with the bound on the
+ * right, NULL for another term or relation than < and <=. The compiler decides the operand coercion of bound - 1 of
+ * each < (xasl_for_each_orderbynum_less_than, in that order), which the stream carries after the predicate with their
+ * count. The compiler, unpack and the execution pick the terms with these two functions alone, which is why they pick
+ * the same terms (unpack checks the count).
+ */
+inline REGU_VARIABLE *
+xasl_orderbynum_upper_bound (const PRED_EXPR * pred, REL_OP * op)
+{
+  if (pred->type != T_EVAL_TERM || pred->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
+    {
+      return NULL;
+    }
+  const COMP_EVAL_TERM *term = &pred->pe.m_eval_term.et.et_comp;
+  REGU_VARIABLE *bound = term->rhs;
+  *op = term->rel_op;
+  if (term->lhs->type != TYPE_CONSTANT)
+    {
+      /* the bound on the left: the reversed comparison */
+      if (term->rhs->type != TYPE_CONSTANT)
+	{
+	  return NULL;
+	}
+      bound = term->lhs;
+      *op = *op == R_GT ? R_LT : *op == R_GE ? R_LE : *op == R_LT ? R_GT : *op == R_LE ? R_GE : R_NONE;
+    }
+  if (bound->type != TYPE_POS_VALUE && bound->type != TYPE_DBVAL && bound->type != TYPE_INARITH)
+    {
+      return NULL;
+    }
+  return *op == R_LT || *op == R_LE ? bound : NULL;
+}
+
+/* *INDENT-OFF* */
+template <typename PRED, typename VISIT>
+inline void
+xasl_for_each_orderbynum_upper_bound (PRED * pred, VISIT && visit)
+{
+  if (pred == NULL)
+    {
+      return;
+    }
+  if (pred->type == T_PRED && pred->pe.m_pred.bool_op == B_AND)
+    {
+      xasl_for_each_orderbynum_upper_bound (pred->pe.m_pred.lhs, visit);
+      xasl_for_each_orderbynum_upper_bound (pred->pe.m_pred.rhs, visit);
+      return;
+    }
+  REL_OP op;
+  const REGU_VARIABLE *bound = xasl_orderbynum_upper_bound (pred, &op);
+  if (bound != NULL)
+    {
+      visit (&pred->pe.m_eval_term.et.et_comp, bound, op);
+    }
+}
+
+template <typename PRED, typename VISIT>
+inline void
+xasl_for_each_orderbynum_less_than (PRED * pred, VISIT && visit)
+{
+  /* *INDENT-OFF* */
+  xasl_for_each_orderbynum_upper_bound (pred, [&visit] (auto * term, const REGU_VARIABLE * bound, REL_OP op)
+    {
+      if (op == R_LT)
+	{
+	  visit (term, bound);
+	}
+    });
+  /* *INDENT-ON* */
+}
+
+/* *INDENT-ON* */
 
  /* pseudocolumns offsets in tuple (from end) */
 #define	PCOL_ISCYCLE_TUPLE_OFFSET	1
@@ -708,6 +856,8 @@ struct xasl_stream
 
   char *buffer;
   int buffer_size;
+
+  struct xasl_stmt_info *stmt_info;	/* requested by prepare when not NULL (xasl_stream.hpp) */
 };
 
 #define XASL_STREAM_HEADER_PTR(stream) \
@@ -778,7 +928,8 @@ typedef enum
   TARGET_METHOD,
   TARGET_REGUVAL_LIST,
   TARGET_SHOWSTMT,
-  TARGET_DBLINK
+  TARGET_DBLINK,
+  TARGET_HASH_PROBE
 } TARGET_TYPE;
 
 typedef enum
@@ -814,10 +965,38 @@ typedef enum
   ACCESS_SPEC_FLAG_NUM_PARALLEL_THREADS = 0x1 << 2,	/* used with parallel heap scan. */
   ACCESS_SPEC_FLAG_MERGEABLE_LIST = 0x1 << 3,	/* used with parallel heap scan. */
   ACCESS_SPEC_FLAG_BUILDVALUE_OPT = 0x1 << 4,	/* used with parallel heap scan buildvalue aggregate optimization. */
-  ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN = 0x1 << 5	/* used with min/max aggregate. */
+  ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN = 0x1 << 5,	/* used with min/max aggregate. */
+  ACCESS_SPEC_FLAG_PRUNE_PER_ROW = 0x1 << 6,	/* a partitioned NL inner walked per outer row prunes its partitions
+						 * by the outer row's join values (CBRD-27866) */
+  ACCESS_SPEC_FLAG_FOR_UPDATE_UNLESS_REEVALUATED = 0x1 << 7,	/* a DML target left to the force-phase reevaluation.
+								 * Locked at select, as FOR UPDATE, where it does not
+								 * run: see qexec_spec_is_for_update (). */
+  ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
+						 * of the rows the index found (CBRD-28032) */
+  ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9	/* reads the result of its share group's producer (CBRD-27351) */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)
+
+/* The table of one worker of a bitmap heap scan and its buckets take the memory of an index scan's key buffer; an
+ * entry (a page number and its slot bits) is found by a 16-bit place. The scan sizes its tables with these
+ * (scan_bitmap_marks::init ()), and the optimizer prices the records of a scan whose pages do not fit them
+ * (qo_plan_decide_bitmap_heap_scan ()). */
+#define BITMAP_HEAP_ENTRY_SIZE		88
+#define BITMAP_HEAP_MAX_BUCKETS		65536
+#define BITMAP_HEAP_TABLE_BUCKETS(buckets, memory) \
+  do \
+    { \
+      (buckets) = 256; \
+      while ((size_t) (buckets) < 2 * ((size_t) (memory) / 96) && (buckets) < BITMAP_HEAP_MAX_BUCKETS) \
+	{ \
+	  (buckets) *= 2; \
+	} \
+    } \
+  while (0)
+#define BITMAP_HEAP_TABLE_ENTRIES(memory, buckets) \
+  MAX (MIN ((int) (((size_t) (memory) - MIN ((size_t) (memory), (size_t) (buckets) * sizeof (unsigned short))) \
+		   / BITMAP_HEAP_ENTRY_SIZE), (int) (buckets) / 2), DISK_SECTOR_NPAGES)
 #define ACCESS_SPEC_SET_FLAG(spec, f)		(ACCESS_SPEC_FLAGS(spec) |= (int) (f))
 #define ACCESS_SPEC_UNSET_FLAG(spec, f)		(ACCESS_SPEC_FLAGS(spec) &= (int) ~(f))
 
@@ -895,6 +1074,22 @@ struct dblink_spec_node
   char *conn_sql;		/* SQL command text for remote database */
 };
 
+struct hash_probe_spec_node
+{
+  XASL_NODE *build_xasl;	/* corresponding HASHBUILD_PROC on this probe SCAN_PROC's aptr_list */
+  JOIN_TYPE join_type;		/* JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI */
+  bool swapped;			/* true if plan_generation swapped outer and inner */
+  int key_cnt;			/* number of equi-join keys (> 0) */
+  REGU_VARIABLE_LIST probe_key_list;	/* key_cnt probe key expressions over upstream val_lists */
+  int build_val_cnt;		/* number of columns in probe SCAN_PROC's val_list */
+  int *build_val_pos;		/* [build_val_cnt] build tuple column index for each val_list cell */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  struct hjoin_key_domain *key_domains;	/* [key_cnt] resolved at unpack (stx_alloc_struct) */
+  struct hjoin_probe_state *probe_state;	/* runtime probe cursor + probe_spill[P] (owned) */
+  HASHPROBE_STATS stats;	/* trace counters */
+#endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
+};
+
 struct reguval_list_spec_node
 {
   VALPTR_LIST *valptr_list;	/* point to xasl.outptr_list */
@@ -908,6 +1103,7 @@ union hybrid_node
   SET_SPEC_TYPE set_node;	/* set specification */
   METHOD_SPEC_TYPE method_node;	/* method specification */
   DBLINK_SPEC_TYPE dblink_node;	/* dblink specification */
+  HASH_PROBE_SPEC_TYPE hash_probe_node;	/* streaming hash join probe specification */
   REGUVAL_LIST_SPEC_TYPE reguval_list_node;	/* reguval_list specification */
   json_table_spec_node json_table_node;	/* json_table specification */
 };				/* class/list access specification */
@@ -997,6 +1193,9 @@ union hybrid_node
 #define ACCESS_SPEC_DBLINK_LIST_ID(ptr) \
 	(ACCESS_SPEC_DBLINK_XASL_NODE(ptr)->list_id)
 
+#define ACCESS_SPEC_HASH_PROBE_SPEC(ptr) \
+	((ptr)->s.hash_probe_node)
+
 #define ACCESS_SPEC_FLAGS(ptr) \
 	((ptr)->flags)
 
@@ -1025,14 +1224,36 @@ struct groupby_stat
   int rows;
   INT64 read_rows;
   AGGREGATE_HASH_STATE groupby_hash;
+  int groupby_hash_merge_parts;	/* partitions of the hash merge of the leftovers (qexec_gby_hash_merge ()), or 0 */
+  int groupby_hash_merge_levels;	/* 2 when a partition of the merge was split once more, else 1 */
+  int groupby_hash_merge_sorted;	/* the partitions of the merge left to the sort as they were */
+  INT64 groupby_hash_groups;	/* the groups the hash merge estimated (its distinct-key sketch), or 0 */
+  int groupby_hash_merge_workers;	/* the workers that merged the partitions (qexec_gby_px_merge ()), or 0: printed
+					 * with the partition count; parallel_num counts the same workers then */
+  const char *groupby_hash_merge_why;	/* why no worker merged them, when they were to */
+  struct timeval groupby_hash_merge_finish_time;	/* the leader's finish of the groups the workers merged (HAVING,
+							 * the output list: qexec_gby_px_finish ()), after their rounds */
+  INT64 groupby_hash_merge_finish_groups;	/* those groups */
+  /* the page batch's hash GROUP BY node of the serial scan (qexec_batch_gby_consume ()), shown with the plan
+   * details: the rows it took, of which it handed some to the row path's table call (the rest it accumulated from
+   * its cache of groups), the groups the cache took in, its flushes and clears, and its own time -- the row path's
+   * calls are in groupby_time */
+  INT64 batch_rows;
+  INT64 batch_rows_rowpath;
+  INT64 batch_groups_cached;
+  INT64 batch_flushes;
+  INT64 batch_clears;
+  struct timeval batch_time;
   bool run_groupby;
   bool groupby_sort;
-  int parallel_num;
-  UINT64 px_min_groupby_time;
+  int parallel_num;		/* the workers of the stage that ran in parallel: the sort of the leftovers
+				 * (sort_end_parallelism ()) or their hash merge (qexec_gby_px_merge ()); below, the range
+				 * over those workers */
+  UINT64 px_min_groupby_time;	/* ms: the sort's run, or the merge's two rounds */
   UINT64 px_max_groupby_time;
-  UINT64 px_min_groupby_pages;
+  UINT64 px_min_groupby_pages;	/* sort data pages, or the temporary list pages a merge worker wrote */
   UINT64 px_max_groupby_pages;
-  UINT64 px_min_groupby_ioreads;
+  UINT64 px_min_groupby_ioreads;	/* sort I/O pages, or the pages a merge worker read from disk */
   UINT64 px_max_groupby_ioreads;
 };
 
@@ -1095,7 +1316,17 @@ struct partition_spec_node
   HFID hfid;			/* class hfid */
   BTID btid;			/* index id */
   PARTITION_SPEC_TYPE *next;	/* next partition */
+  int pos;			/* position among the class's partitions (pruningset_to_spec_list ()) */
+  bool row_pruned;		/* left out for the current outer row (partition_prune_spec_for_row ()) */
+  bool btid_int_cached;		/* btid_int is read from the partition's root page (scan_switch_index_partition ()) */
+  bool scan_locked;		/* an index scan switched to this partition holds its IS_LOCK */
+  BTID_INT btid_int;		/* the B+tree header of btid, for an index scan switched to this partition */
   SCAN_STATS scan_stats;
+  const char *batch_why_not;	/* the page batch's last reason on this partition's heap scan (trace) */
+  /* this partition's page bitmap between its scan's opens of one execution, as the access spec's page_list_keep */
+  FILE_FTAB_COLLECTOR page_list_keep;
+  unsigned int page_list_keep_snapshot;
+  int page_list_keep_npages;
 };
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
@@ -1117,8 +1348,17 @@ struct access_spec_node
   int num_parallel_threads;	/* number of parallel threads for this spec */
 #if defined (SERVER_MODE) || defined (SA_MODE)
   SCAN_ID s_id;			/* scan identifier */
+  SCAN_BATCH_KEEP *batch_keep;	/* the page batch's plan between the scan's opens (scan_manager.h), or NULL */
+  /* the heap's page bitmap between the scan's opens of one execution (scan_heap_scan_page_list ()): a scan opened
+   * again under the same snapshot (a correlated subquery, once per outer row) reads it instead of the file table */
+  FILE_FTAB_COLLECTOR page_list_keep;	/* partsect_ftab is NULL when nothing is kept */
+  HFID page_list_keep_hfid;	/* the heap it lists (a partition's bitmap is kept in its partition_spec_node) */
+  unsigned int page_list_keep_snapshot;	/* the snapshot build it follows (MVCC_SNAPSHOT.build_serial) */
+  int page_list_keep_npages;	/* its pages: the parallel decision's count */
   PARTITION_SPEC_TYPE *parts;	/* partitions of the current spec */
   PARTITION_SPEC_TYPE *curent;	/* current partition */
+  struct pruning_context *row_pruning;	/* pruning by the outer row's join values, loaded on its first row, or NULL */
+  bool row_rewind_pending;	/* rewound for a new outer row, its partition not opened yet (qexec_open_row_partition ()) */
   bool grouped_scan;		/* grouped or regular scan? it is never true!!! */
   bool fixed_scan;		/* scan pages are kept fixed? */
   bool cached_scan;		/* runtime-only cached-scan activation; not serialized */
@@ -1136,11 +1376,8 @@ namespace memoize
   class storage;
 }
 // *INDENT-ON*
-struct domain_plan;
-
 struct xasl_node
 {
-  struct domain_plan *domain_plan;	/* tree-wide unpack-arena plan, not serialized */
   XASL_NODE_HEADER header;	/* XASL header */
   XASL_NODE *next;		/* next XASL block */
   PROC_TYPE type;		/* XASL type */
@@ -1151,6 +1388,10 @@ struct xasl_node
   PRED_EXPR *ordbynum_pred;	/* orderby_num() predicate */
   DB_VALUE *ordbynum_val;	/* orderby_num() value result */
   REGU_VARIABLE *orderby_limit;	/* the limit to use in top K sorting. Computed from [ordby_num < X] clauses */
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  TP_VALUE_CONVERTER orderby_limit_conv;	/* CBRD-27583: orderby_limit's converter into BIGINT, found at
+						 * unpack from its domain; not serialized */
+#endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
   int ordbynum_flag;		/* stop or continue ordering? */
 
   VAL_LIST *single_tuple;	/* single tuple result */
@@ -1160,6 +1401,9 @@ struct xasl_node
   /* predicate-operand regu owning this uncorrelated scalar subquery (NULL otherwise);
    * gates the precompute/inject/checker-relax path. */
   REGU_VARIABLE *precomp_owner_regu;
+  /* enclosing query block whose aptr_list holds precomputed subqueries shared with this split subplan
+   * (e.g. HASHBUILD_PROC, MERGELIST_PROC input, derived table), set at compile time and serialized. */
+  struct xasl_node *precomp_parent;
 
   QUERY_OPTIONS option;		/* UNIQUE option */
   OUTPTR_LIST *outptr_list;	/* output pointer list */
@@ -1179,9 +1423,8 @@ struct xasl_node
   DB_VALUE *save_instnum_val;	/* inst_num() value kept after being substi- tuted for ordbynum_val; */
   REGU_VARIABLE *limit_offset;	/* offset of limit clause */
   REGU_VARIABLE *limit_row_count;	/* the record count from limit clause */
-  /* load-derived, not serialized: the row count's comparison with 0, as the load or resolve_domains resolved
-   * it */
-  const struct DOMAIN_COMPARE_PLAN *limit_compare;
+  /* CBRD-27583: the row count's comparison with an INT 0, decided at unpack; not serialized */
+  const struct DOMAIN_COMPARE *limit_compare;
   XASL_NODE *fptr_list;		/* after OBJFETCH_PROC list */
   XASL_NODE *scan_ptr;		/* SCAN_PROC pointer */
 
@@ -1219,7 +1462,7 @@ struct xasl_node
     BUILDLIST_PROC_NODE buildlist;	/* BUILDLIST_PROC */
     BUILDVALUE_PROC_NODE buildvalue;	/* BUILDVALUE_PROC */
     MERGELIST_PROC_NODE mergelist;	/* MERGELIST_PROC */
-    HASHJOIN_PROC_NODE hashjoin;	/* HASHJOIN_PROC */
+    HASHBUILD_PROC_NODE hashbuild;	/* HASHBUILD_PROC */
     UPDATE_PROC_NODE update;	/* UPDATE_PROC */
     INSERT_PROC_NODE insert;	/* INSERT_PROC */
     DELETE_PROC_NODE delete_;	/* DELETE_PROC */
@@ -1234,11 +1477,19 @@ struct xasl_node
   OID *class_oid_list;		/* list of class/serial OIDs referenced in the XASL */
   int *class_locks;		/* list of locks for class_oid_list. */
   int *tcard_list;		/* list of #pages of the class OIDs */
+  int stmt_flags;		/* XASL_STMT_* */
+  int n_write_oid_list;		/* size of write_class_oid_list */
+  OID *write_class_oid_list;	/* classes the statement writes that class_locks does not mark IX */
+  int n_read_oid_list;		/* size of read_class_oid_list */
+  OID *read_class_oid_list;	/* classes the statement reads that class_oid_list misses */
   const char *query_alias;
   int dbval_cnt;		/* number of host variables in this XASL */
   bool iscan_oid_order;
 
   SQ_CACHE *sq_cache;
+  /* an NL inner's memoize key: the slots of the outer scans' columns its terms read, chosen at XASL generation;
+   * NULL: not memoized, n_elements 0: reads no outer value (CBRD-27993) */
+  SQ_KEY *memoize_key;
   int parallelism;		/* parallelism of the query */
 
 #if defined (CS_MODE) || defined (SA_MODE)
@@ -1260,6 +1511,9 @@ struct xasl_node
   int query_in_progress;	/* flag which tells if the query is currently executing.  Used by
 				 * qmgr_clear_trans_wakeup() to determine how much of the xasl tree to clean up. */
   int next_scan_on;		/* next scan is initiated ? */
+  int nl_state;			/* a scan of a batched nested-loop join: its entry goes to the row path without
+				 * looking at its batch, and the outer rows left to go that way (QEXEC_NL_ROW_PATH_*,
+				 * run time) */
   int next_scan_block_on;	/* next scan block is initiated ? */
   int max_iterations;		/* Number of maximum iterations (used during run-time for recursive CTE) */
   // *INDENT-OFF*
@@ -1267,6 +1521,15 @@ struct xasl_node
   int executed_parallelism;	/* parallelism of the query */
   memoize::storage *memoize_storage;
   // *INDENT-ON*
+  struct qexec_nl_batch *nl_batch;	/* outer rows a batched nested-loop join holds for this inner scan (run time) */
+  struct qexec_sq_batch *nl_sq_batch;	/* a correlated subquery: the rows its join step holds for it (run time, not
+					 * owned) */
+  struct hjoin_rtf_list *rtf_list;	/* multi-stage Blocked Bloom runtime filters pushed onto this driving scan */
+  struct hjoin_px_exchange *px_exchange;	/* runtime serial-to-parallel probe exchange state (when active) */
+  bool runs_query_per_row;	/* a row of this node may start another statement or wait for what the node does not
+				 * hold (expr_xasl_node_runs_query ()): its scan keeps no page between rows. A subquery
+				 * its block runs before the scans open is not counted. Decided when the block is
+				 * unpacked; not serialized */
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 

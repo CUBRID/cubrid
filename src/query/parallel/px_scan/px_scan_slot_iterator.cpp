@@ -91,6 +91,17 @@ namespace parallel_scan
     return NO_ERROR;
   }
 
+  void slot_iterator::resume_after (PGSLOTID slot)
+  {
+    OID_SET_NULL (&m_cur_oid);
+    if (slot > 0)
+      {
+	m_cur_oid.volid = m_vpid.volid;
+	m_cur_oid.pageid = m_vpid.pageid;
+	m_cur_oid.slotid = slot;
+      }
+  }
+
   SCAN_CODE slot_iterator::next_qualified_slot_with_peek (THREAD_ENTRY *thread_p)
   {
     OID retry_oid;
@@ -105,7 +116,7 @@ restart_scan_oid:
 	m_recdes = RECDES_INITIALIZER;
 	slot_code = heap_next_1page (thread_p, &m_hfid, &m_vpid, &m_class_oid,
 				     &m_cur_oid, &m_recdes,
-				     m_scan_cache, m_is_peeking);
+				     m_scan_cache, is_peeking);
 	if (slot_code != S_SUCCESS)
 	  {
 	    return slot_code == S_END ? S_END : S_ERROR;
@@ -141,7 +152,11 @@ restart_scan_oid:
 	  }
 	if (m_rest_regu_list)
 	  {
-	    heap_attrinfo_read_dbvalues (thread_p, &m_cur_oid, &m_recdes, m_rest_attr_cache);
+	    if (heap_attrinfo_read_dbvalues (thread_p, &m_cur_oid, &m_recdes, m_rest_attr_cache) != NO_ERROR)
+	      {
+		ASSERT_ERROR ();
+		return S_ERROR;
+	      }
 	    if (is_peeking == PEEK && m_scan_cache->page_watcher.pgptr != NULL
 		&& PGBUF_IS_PAGE_CHANGED (m_scan_cache->page_watcher.pgptr, &m_ref_lsa))
 	      {

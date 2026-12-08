@@ -142,6 +142,13 @@ pthread_mutex_t css_Master_er_log_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t css_Master_er_log_enable_lock = PTHREAD_MUTEX_INITIALIZER;
 bool css_Master_er_log_enabled = true;
 
+// TODO: Unless multi-threading is involved, variables may be declared separately for independent operation
+#if 0
+class client_support __gv_client_support_local;
+#undef __gv_cvar
+#define __gv_cvar (__gv_client_support_local)
+#endif
+
 /*
  * css_master_error() - print error message to syslog or console
  *   return: none
@@ -1272,7 +1279,9 @@ css_check_master_socket_input (int *count, fd_set * fd_var)
 		      if (auto_Restart_server)
 			{
 			  /* *INDENT-OFF* */
-			  master_Server_monitor->produce_job (server_monitor::job_type::REVIVE_SERVER, -1, "", "", temp->name);
+			  /* with the pid of the exited server, to ignore a duplicate request for the same exit */
+			  master_Server_monitor->produce_job (server_monitor::job_type::REVIVE_SERVER,
+							      temp->pid > 0 ? temp->pid : -1, "", "", temp->name);
 			  /* *INDENT-ON* */
 			}
 #endif

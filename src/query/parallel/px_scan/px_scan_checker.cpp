@@ -49,6 +49,10 @@ namespace parallel_scan
   /* the checked part calls an SP not declared PARALLEL_ENABLE or a method: a px worker cannot
    * run it, since its callbacks to the client are never answered (CBRD-27596) */
   const possible_flags CANNOT_RUN_IN_WORKER = 0x1 << 3;
+  /* survives a subquery boundary: a subquery that reads or writes the session state keeps the
+   * scan serial as the same access in the block itself does */
+  const possible_flags SESSION_STATE_ACCESS = 0x1 << 4;
+  const possible_flags SUBQUERY_BLOCKERS = CANNOT_RUN_IN_WORKER | SESSION_STATE_ACCESS;
 
   static bool
   is_buildvalue_opt_supported_function (FUNC_CODE function)
@@ -90,9 +94,9 @@ namespace parallel_scan
   /* cycle guard for the process_* recursion. */
   thread_local std::unordered_set<XASL_NODE *> xasl_processing_set;
 
-  /* sibling_check results, one map per is_outptr_list. A nested subquery is reached through its regu
-   * and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
-  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[2];
+  /* sibling_check results, one map per (is_outptr_list, leader_builds). A nested subquery is reached through
+   * its regu and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
+  thread_local std::unordered_map<XASL_NODE *, possible_flags> xasl_sibling_check_cache[4];
 
   static void set_flag (possible_flags &flags, possible_flags flag)
   {
@@ -150,7 +154,7 @@ namespace parallel_scan
   template <bool is_outptr_list>
   possible_flags check (XASL_NODE *arg);
   template <bool is_outptr_list>
-  possible_flags sibling_check (XASL_NODE *sibling);
+  possible_flags sibling_check (XASL_NODE *sibling, bool leader_builds = false);
   template <bool is_outptr_list>
   possible_flags sibling_check (ACCESS_SPEC_TYPE *arg);
 
@@ -158,6 +162,77 @@ namespace parallel_scan
 
   void process_xasl_node_recursive (XASL_NODE *arg);
   void process_xasl_node_recursive_force_cannot_parallel (XASL_NODE *arg, bool serialize_nested_parallel = false);
+
+  /* the aggregates qdata_aggregate_accumulator_to_accumulator () combines */
+  static bool
+  is_combinable_function (FUNC_CODE function)
+  {
+    switch (function)
+      {
+      case PT_COUNT_STAR:
+      case PT_COUNT:
+      case PT_MIN:
+      case PT_MAX:
+      case PT_SUM:
+      case PT_AVG:
+      case PT_AGG_BIT_AND:
+      case PT_AGG_BIT_OR:
+      case PT_AGG_BIT_XOR:
+      case PT_JSON_ARRAYAGG:
+      case PT_JSON_OBJECTAGG:
+      case PT_STDDEV:
+      case PT_STDDEV_POP:
+      case PT_STDDEV_SAMP:
+      case PT_VARIANCE:
+      case PT_VAR_POP:
+      case PT_VAR_SAMP:
+	return true;
+      default:
+	return false;
+      }
+  }
+
+  /* a GROUP BY skip runs in parallel (CBRD-27664) when its workers' partial aggregates combine in the leader's key
+   * order merge: every aggregate combines, its inputs are computable in a worker, and no group count stops the scan
+   * (groupby_num, which runs serially and stops early). The scan direction does not matter: a worker's run ends when
+   * its key goes back, and the merge compares keys in the GROUP BY order. */
+  static bool
+  is_groupby_skip_parallel (XASL_NODE *arg)
+  {
+    if (arg->type != BUILDLIST_PROC || arg->spec_list == nullptr || arg->spec_list->indexptr == nullptr
+	|| !arg->spec_list->indexptr->groupby_skip)
+      {
+	return false;
+      }
+    const BUILDLIST_PROC_NODE &buildlist = arg->proc.buildlist;
+    if (buildlist.groupby_list == nullptr || buildlist.g_grbynum_pred != nullptr)
+      {
+	return false;
+      }
+    possible_flags flags = check<false> (buildlist.g_scan_regu_list);
+    for (AGGREGATE_TYPE *agg = buildlist.g_agg_list; agg != nullptr; agg = agg->next)
+      {
+	if (agg->option == Q_DISTINCT || !is_combinable_function (agg->function))
+	  {
+	    return false;
+	  }
+	flags |= check<false> (agg);
+      }
+    return !is_flag_set (flags, CANNOT_PARALLEL_SCAN) && !is_flag_set (flags, CANNOT_RUN_IN_WORKER);
+  }
+
+  /* the list keeps the scan order as its result order: the planner dropped ORDER BY, or the executor skips its sort
+   * because after_iscan_list covers it. GROUP BY and DISTINCT sort anyway. */
+  static bool
+  is_scan_order_result (XASL_NODE *arg)
+  {
+    if (arg->type != BUILDLIST_PROC || arg->after_iscan_list == nullptr || arg->proc.buildlist.groupby_list != nullptr
+	|| arg->option == Q_DISTINCT)
+      {
+	return false;
+      }
+    return arg->orderby_list == nullptr || qfile_is_sort_list_covered (arg->after_iscan_list, arg->orderby_list);
+  }
 
   template <bool is_outptr_list>
   possible_flags check (REGU_VARIABLE *arg)
@@ -171,6 +246,7 @@ namespace parallel_scan
     if (arg->xasl)
       {
 	temp = sibling_check<is_outptr_list> (arg->xasl);
+	result |= temp & SESSION_STATE_ACCESS;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -215,7 +291,8 @@ namespace parallel_scan
 	result |= check<is_outptr_list> (arg->value.sp_ptr->args);
 	if (!px_sp_is_parallel_eligible (arg->value.sp_ptr->sig))
 	  {
-	    /* SP not executable in child threads. */
+	    /* SP not executable in child threads. It serializes the scan only outside the
+	     * output list; qo_check_serial_select_list_expr () (query_planner.c) mirrors that. */
 	    set_flag (result, CANNOT_RUN_IN_WORKER);
 	    set_flag (result, is_outptr_list ? CANNOT_LIST_MERGE : CANNOT_PARALLEL_SCAN);
 	  }
@@ -225,12 +302,17 @@ namespace parallel_scan
 	 * trust model puts that on the declarer. */
 	break;
       case TYPE_FUNC:
+	if (arg->value.funcp->ftype == F_CLASS_OF)
+	  {
+	    /* reads the object's heap page */
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
 	temp = check<is_outptr_list> (arg->value.funcp->operand);
 	result |= temp;
 	break;
       case TYPE_REGU_VAR_LIST:
 	temp = check<is_outptr_list> (arg->value.regu_var_list);
-	result |= temp & CANNOT_RUN_IN_WORKER;
+	result |= temp & SUBQUERY_BLOCKERS;
 	if (is_flag_set (temp, CANNOT_PARALLEL_SCAN))
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -309,10 +391,15 @@ namespace parallel_scan
     result |= check<is_outptr_list> (arg->rightptr);
     result |= check<is_outptr_list> (arg->thirdptr);
     result |= check<is_outptr_list> (arg->pred);
+    /* also listed in qo_check_serial_block_expr () (query_planner.c) */
     if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE
-	|| arg->opcode == T_CURRENT_VALUE || arg->opcode == T_NEXT_VALUE)
+	|| regu_opcode_may_wait (arg->opcode))
       {
 	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
+    if (arg->opcode == T_TRACE_STATS || arg->opcode == T_EVALUATE_VARIABLE || arg->opcode == T_DEFINE_VARIABLE)
+      {
+	set_flag (result, SESSION_STATE_ACCESS);
       }
     return result;
   }
@@ -359,7 +446,14 @@ namespace parallel_scan
       {
 	return 0;
       }
-    return check<is_outptr_list> (arg->lhs) | check<is_outptr_list> (arg->rhs);
+    possible_flags result = check<is_outptr_list> (arg->lhs) | check<is_outptr_list> (arg->rhs);
+    if (arg->rel_op != R_EXISTS && ((arg->lhs != nullptr && arg->lhs->type == TYPE_LIST_ID)
+				    || (arg->rhs != nullptr && arg->rhs->type == TYPE_LIST_ID)))
+      {
+	/* eval_set_list_cmp () sorts the subquery's list in place: not the list the leader shares with its workers */
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
+    return result;
   }
 
   template <bool is_outptr_list>
@@ -429,16 +523,19 @@ namespace parallel_scan
 		    set_flag (result, CANNOT_PARALLEL_SCAN);
 		  }
 
-		/* keylimit: global cap incompatible with per-worker page split. */
-		if (arg->indexptr->key_info.is_user_given_keylimit)
+		/* the workers walk the leaf pages without the key limit, so any key limit keeps the scan serial. This
+		 * includes the one made from a ROWNUM predicate or LIMIT, which drops that predicate. */
+		if (arg->indexptr->key_info.key_limit_l != NULL || arg->indexptr->key_info.key_limit_u != NULL)
 		  {
 		    set_flag (result, CANNOT_PARALLEL_SCAN);
 		  }
 
-		/* orderby/groupby skip (ascending or descending) needs globally ordered traversal.
-		 * orderby_desc/groupby_desc only tell the first sort column is DESC and are used only with skip
-		 * (see scan_get_index_oidset ()), so they alone do not prevent a parallel scan. */
-		if (arg->indexptr->orderby_skip || arg->indexptr->groupby_skip)
+		/* orderby skip needs globally ordered traversal; a groupby skip, ascending or descending, merges
+		 * its workers' partial aggregates in key order, which its XASL check decides
+		 * (is_groupby_skip_parallel ()). orderby_desc/groupby_desc only tell the first sort column is DESC
+		 * and are used only with skip (see scan_get_index_oidset ()), so they alone do not prevent a
+		 * parallel scan. */
+		if (arg->indexptr->orderby_skip)
 		  {
 		    set_flag (result, CANNOT_PARALLEL_SCAN);
 		  }
@@ -485,6 +582,18 @@ namespace parallel_scan
     return result;
   }
 
+  /* the inner scans task::initialize () can open in a worker */
+  static bool
+  worker_opens (const ACCESS_SPEC_TYPE *spec)
+  {
+    if (spec->type == TARGET_LIST || spec->type == TARGET_HASH_PROBE)
+      {
+	return true;
+      }
+    return spec->type == TARGET_CLASS
+	   && (spec->access == ACCESS_METHOD_SEQUENTIAL || spec->access == ACCESS_METHOD_INDEX);
+  }
+
   template <bool is_outptr_list>
   possible_flags sibling_check (ACCESS_SPEC_TYPE *arg)
   {
@@ -508,11 +617,15 @@ namespace parallel_scan
 	set_flag (result, CANNOT_PARALLEL_SCAN);
 	return result;
       }
-    if (arg->type != TARGET_CLASS && arg->type != TARGET_LIST)
+    /* a worker that builds the list or the value itself opens this inner scan (task::initialize ()), and it
+     * opens a heap, a B-tree or a list only; any other inner -- JSON_TABLE, a set, a method -- stays with
+     * the leader, or the worker fails the query on it (CBRD-27674) */
+    if (!worker_opens (arg))
       {
 	set_flag (result, CANNOT_LIST_MERGE);
+	set_flag (result, CANNOT_BUILDVALUE_OPT);
       }
-    else
+    if (arg->type == TARGET_CLASS || arg->type == TARGET_LIST)
       {
 	result |= check<false> (arg->s.cls_node.cls_regu_list_pred);
 	result |= check<false> (arg->s.cls_node.cls_regu_list_rest);
@@ -520,7 +633,7 @@ namespace parallel_scan
       }
 
     /* the key filter and key ranges are evaluated by the thread that runs this scan too, for an NL
-     * inner at every outer row. Only an SP or method there counts, so a plan without one stays. */
+     * inner at every outer row. Only an SP, a method or a session state access there counts. */
     possible_flags temp = check<false> (arg->where_key) | check<false> (arg->where_range);
     if (arg->type == TARGET_CLASS && arg->indexptr != NULL)
       {
@@ -543,23 +656,33 @@ namespace parallel_scan
       {
 	temp |= check<false> (arg->s.json_table_node.m_json_reguvar) | check<false> (arg->where_pred);
       }
+    else if (arg->type == TARGET_HASH_PROBE)
+      {
+	if (ACCESS_SPEC_IS_FLAGED (arg, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
+	temp |= check<false> (arg->s.hash_probe_node.probe_key_list);
+      }
     if (is_flag_set (temp, CANNOT_RUN_IN_WORKER))
       {
 	set_flag (result, CANNOT_RUN_IN_WORKER);
 	set_flag (result, CANNOT_PARALLEL_SCAN);
       }
+    result |= temp & SESSION_STATE_ACCESS;
     return result;
   }
 
   template <bool is_outptr_list>
-  possible_flags sibling_check (XASL_NODE *sibling)
+  possible_flags sibling_check (XASL_NODE *sibling, bool leader_builds)
   {
     if (!sibling)
       {
 	return 0;
       }
 
-    std::unordered_map<XASL_NODE *, possible_flags> &cache = xasl_sibling_check_cache[is_outptr_list ? 1 : 0];
+    const int cache_idx = (is_outptr_list ? 1 : 0) | (leader_builds ? 2 : 0);
+    std::unordered_map<XASL_NODE *, possible_flags> &cache = xasl_sibling_check_cache[cache_idx];
     auto it = cache.find (sibling);
     if (it != cache.end ())
       {
@@ -579,8 +702,19 @@ namespace parallel_scan
 
     for (XASL_NODE *xaslp = sibling->aptr_list; xaslp; xaslp = xaslp->next)
       {
+	if (xaslp->type == HASHBUILD_PROC)
+	  {
+	    /* the thread that runs this block runs its hash build first: the leader, before the workers start,
+	     * for a join stage of the block whose scan goes parallel; a worker for a subquery it evaluates, so an
+	     * SP, a method or a session state access in the build side counts there. */
+	    if (!leader_builds)
+	      {
+		result |= sibling_check<false> (xaslp) & SUBQUERY_BLOCKERS;
+	      }
+	    continue;
+	  }
 	result |= check<is_outptr_list> (xaslp);
-	result |= sibling_check<false> (xaslp) & CANNOT_RUN_IN_WORKER;
+	result |= sibling_check<false> (xaslp) & SUBQUERY_BLOCKERS;
       }
 
     if (sibling->bptr_list || sibling->fptr_list)
@@ -595,7 +729,7 @@ namespace parallel_scan
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
-	result |= temp & CANNOT_RUN_IN_WORKER;
+	result |= temp & SUBQUERY_BLOCKERS;
       }
 
     if (sibling->connect_by_ptr)
@@ -610,7 +744,7 @@ namespace parallel_scan
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
-	result |= temp & CANNOT_RUN_IN_WORKER;
+	result |= temp & SUBQUERY_BLOCKERS;
       }
 
     if (sibling->if_pred)
@@ -620,7 +754,7 @@ namespace parallel_scan
 	  {
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
-	result |= temp & CANNOT_RUN_IN_WORKER;
+	result |= temp & SUBQUERY_BLOCKERS;
       }
 
     if ((sibling->instnum_pred || sibling->instnum_val) && !is_renumberable_instnum (sibling)
@@ -636,8 +770,8 @@ namespace parallel_scan
 
     /* the thread that runs this block evaluates the rest of it as well: its select list, aggregates,
      * GROUP BY / analytic lists, later join tables, merged method scans, hierarchical query and nested
-     * blocks. Of these only an SP or method counts, so a subquery without one keeps its plan (CBRD-27596). */
-    temp = sibling_check<false> (sibling->scan_ptr);
+     * blocks. Of these only an SP, a method or a session state access counts. */
+    temp = sibling_check<false> (sibling->scan_ptr, leader_builds);
     for (ACCESS_SPEC_TYPE *specp = sibling->merge_spec; specp; specp = specp->next)
       {
 	temp |= sibling_check<false> (specp);
@@ -713,7 +847,11 @@ namespace parallel_scan
       default:
 	break;
       }
-    result |= temp & CANNOT_RUN_IN_WORKER;
+    result |= temp & SUBQUERY_BLOCKERS;
+    if (is_flag_set (result, SESSION_STATE_ACCESS))
+      {
+	set_flag (result, CANNOT_PARALLEL_SCAN);
+      }
 
     cache[sibling] = result;
     return result;
@@ -797,11 +935,7 @@ namespace parallel_scan
 	    flags |= check<false> (aggp);
 	  }
 	break;
-      case HASHJOIN_PROC:
-	flags |= check<false> (arg->proc.hashjoin.outer.regu_list_pred);
-	flags |= check<false> (arg->proc.hashjoin.inner.regu_list_pred);
-	safe = safe && dptr_subtree_worker_safe_impl (arg->proc.hashjoin.outer.xasl, false, cache)
-	       && dptr_subtree_worker_safe_impl (arg->proc.hashjoin.inner.xasl, false, cache);
+      case HASHBUILD_PROC:
 	break;
       case UNION_PROC:
       case DIFFERENCE_PROC:
@@ -861,6 +995,11 @@ namespace parallel_scan
     switch (arg->type)
       {
       case BUILDLIST_PROC:
+	if (arg->spec_list != nullptr && arg->spec_list->indexptr != nullptr && arg->spec_list->indexptr->groupby_skip
+	    && !is_groupby_skip_parallel (arg))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
 	break;
       case BUILDVALUE_PROC:
 	/* agg-less buildvalue too: MERGEABLE_LIST would misread proc.buildlist in result_handler init. */
@@ -895,11 +1034,19 @@ namespace parallel_scan
       case MERGE_PROC:
 	set_flag (result, CANNOT_PARALLEL_SCAN);
 	break;
-      case HASHJOIN_PROC:
       case UNION_PROC:
       case DIFFERENCE_PROC:
       case INTERSECTION_PROC:
       case INSERT_PROC:
+	break;
+      case HASHBUILD_PROC:
+	buildvalue_opt = false;
+	if (arg->parallelism == 0 || arg->parallelism == 1 || arg->spec_list == nullptr
+	    || arg->spec_list->next != nullptr || arg->spec_list->pruning_type != DB_NOT_PARTITIONED_CLASS
+	    || ACCESS_SPEC_IS_FLAGED (arg->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN))
+	  {
+	    set_flag (result, CANNOT_PARALLEL_SCAN);
+	  }
 	break;
       case MERGELIST_PROC:
 	set_flag (result, CANNOT_PARALLEL_SCAN);
@@ -971,7 +1118,7 @@ namespace parallel_scan
       {
 	for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
 	  {
-	    result |= sibling_check<is_outptr_list> (xaslp);
+	    result |= sibling_check<is_outptr_list> (xaslp, true);
 	  }
       }
 
@@ -1052,7 +1199,7 @@ namespace parallel_scan
       case CTE_PROC:
 	if (arg->proc.cte.recursive_part)
 	  {
-	    /* nested sort/hash join serial too: qexec_execute_cte copies each iteration's result without dependents */
+	    /* the nested sorts and hash joins run serially too (parallelism 1), not only the scans */
 	    process_xasl_node_recursive_force_cannot_parallel (arg->proc.cte.recursive_part, true);
 	    set_flag (result, CANNOT_PARALLEL_SCAN);
 	  }
@@ -1084,11 +1231,12 @@ namespace parallel_scan
 	break;
       case BUILDLIST_PROC:
       case BUILDVALUE_PROC:
-      case HASHJOIN_PROC:
       case UNION_PROC:
       case DIFFERENCE_PROC:
       case INTERSECTION_PROC:
       case INSERT_PROC:
+	break;
+      case HASHBUILD_PROC:
 	break;
       case OBJFETCH_PROC:
       case UPDATE_PROC:
@@ -1107,7 +1255,8 @@ namespace parallel_scan
       {
 	/* regu-linked subqueries force-blocked from parallelism (CBRD-26722) except uncorrelated
 	 * scalar ones (precomp_owner_regu set), which recurse so inner scans parallelize. */
-	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE) && xaslp->precomp_owner_regu == NULL)
+	if (XASL_IS_FLAGED (xaslp, XASL_LINK_TO_REGU_VARIABLE)
+	    && (xaslp->precomp_owner_regu == NULL || !xaslp->is_single_tuple))
 	  {
 	    process_xasl_node_recursive_force_cannot_parallel (xaslp);
 	  }
@@ -1130,6 +1279,18 @@ namespace parallel_scan
       }
     for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
       {
+	/* Uncorrelated HASHBUILD_PROC aptr nodes on any probe stage finish before the driving scan starts, so
+	 * evaluate all of them for parallel 2-wave build before force_cannot_parallel recurses down scan_ptr. */
+	for (XASL_NODE *ap = xaslp->aptr_list; ap != nullptr; ap = ap->next)
+	  {
+	    if (ap->type == HASHBUILD_PROC)
+	      {
+		process_xasl_node_recursive (ap);
+	      }
+	  }
+      }
+    for (XASL_NODE *xaslp = arg->scan_ptr; xaslp; xaslp = xaslp->scan_ptr)
+      {
 	process_xasl_node_recursive_force_cannot_parallel (xaslp);
       }
     for (XASL_NODE *xaslp = arg->connect_by_ptr; xaslp; xaslp = xaslp->next)
@@ -1148,7 +1309,10 @@ namespace parallel_scan
      * top-N idiom, so keep list specs serial. Renumbering (instnum_pred == NULL) is unaffected. */
     const bool block_list_spec = (arg->instnum_pred != nullptr);
 
-    const bool block_all_specs = XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST);
+    /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
+     * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
+    const bool block_all_specs = (XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST) && !is_groupby_skip_parallel (arg))
+				 || is_scan_order_result (arg);
 
     if (is_flag_set (result, CANNOT_PARALLEL_SCAN) || block_all_specs)
       {
@@ -1206,6 +1370,44 @@ namespace parallel_scan
 		  }
 	      }
 	  }
+	/* Mark chain eligible for adaptive serial-to-parallel probe exchange promotion (CBRD-28345) when the block
+	 * contains a TARGET_HASH_PROBE stage and passes the same worker-safety & order rules as px_scan. */
+	if ((arg->type == BUILDLIST_PROC || arg->type == BUILDVALUE_PROC || arg->type == HASHBUILD_PROC)
+	    && arg->spec_list != nullptr
+	    && arg->spec_list->next == nullptr && arg->merge_spec == nullptr
+	    && (arg->parallelism < 0 || arg->parallelism >= 2)
+	    && !XASL_IS_FLAGED (arg, XASL_HAS_CONNECT_BY) && !XASL_IS_FLAGED (arg, XASL_NEED_SINGLE_TUPLE_SCAN)
+	    && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_SKIP_SORT) && !XASL_IS_FLAGED (arg, XASL_ANALYTIC_USES_LIMIT_OPT)
+	    && !is_groupby_skip_parallel (arg)
+	    /* a hash build: only where the workers of its own scan may fill it; its spilled stages are joined by
+	     * workers, it has no exchange */
+	    && (arg->type == HASHBUILD_PROC
+		? (!is_flag_set (result, CANNOT_PARALLEL_SCAN) && !is_flag_set (result, CANNOT_LIST_MERGE))
+		: (!is_flag_set (result, CANNOT_BUILDVALUE_OPT) || !is_flag_set (result, CANNOT_LIST_MERGE))))
+	  {
+	    bool has_probe = false;
+	    bool has_dptr = (arg->dptr_list != nullptr);
+	    bool has_upstream_semi_anti = false;
+	    for (XASL_NODE *sx = arg->scan_ptr; sx != nullptr; sx = sx->scan_ptr)
+	      {
+		if (sx->dptr_list != nullptr)
+		  {
+		    has_dptr = true;
+		  }
+		if (sx->spec_list != nullptr && sx->spec_list->type == TARGET_HASH_PROBE)
+		  {
+		    has_probe = true;
+		  }
+		else if (!has_probe && XASL_IS_NL_SEMI_OR_ANTI (sx))
+		  {
+		    has_upstream_semi_anti = true;
+		  }
+	      }
+	    if (has_probe && !has_dptr && !has_upstream_semi_anti)
+	      {
+		XASL_SET_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
+	      }
+	  }
       }
 
   }
@@ -1223,6 +1425,8 @@ namespace parallel_scan
       }
     xasl_processing_set.insert (arg);
 
+    XASL_CLEAR_FLAG (arg, XASL_HASH_PROBE_EXCHANGE_ELIGIBLE);
+
     if (serialize_nested_parallel)
       {
 	arg->parallelism = 1;
@@ -1230,7 +1434,10 @@ namespace parallel_scan
 
     for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
       {
-	ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	if (specp->type != TARGET_HASH_PROBE || serialize_nested_parallel)
+	  {
+	    ACCESS_SPEC_SET_FLAG (specp, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+	  }
       }
 
     for (XASL_NODE *xaslp = arg->aptr_list; xaslp; xaslp = xaslp->next)
@@ -1297,20 +1504,29 @@ namespace parallel_scan
   }
 }
 
+/* The optimizer costs scans and nested-loop blocks as parallel only where this check lets them run in
+ * parallel, and it cannot call this check (it runs on the XASL, after the plan is chosen): the
+ * conditions that serialize a whole block -- the XASL types, the regu and operator kinds rejected in
+ * check () -- are repeated on the parse tree in qo_query_serial_level () (query_planner.c). Change
+ * both together. */
 extern int
 scan_check_parallel_scan_possible (XASL_NODE *xasl)
 {
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
-  parallel_scan::xasl_sibling_check_cache[0].clear ();
-  parallel_scan::xasl_sibling_check_cache[1].clear ();
+  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
+    {
+      cache.clear ();
+    }
 
   parallel_scan::process_xasl_node_recursive (xasl);
 
   parallel_scan::xasl_check_cache.clear ();
   parallel_scan::xasl_processing_set.clear ();
-  parallel_scan::xasl_sibling_check_cache[0].clear ();
-  parallel_scan::xasl_sibling_check_cache[1].clear ();
+  for (auto &cache : parallel_scan::xasl_sibling_check_cache)
+    {
+      cache.clear ();
+    }
 
   return NO_ERROR;
 }

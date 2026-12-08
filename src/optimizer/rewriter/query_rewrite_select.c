@@ -25,11 +25,19 @@
 
 #include <assert.h>
 #include "query_rewrite.h"
+#include "authenticate.h"
+#include "query_planner.h"
+#include "xasl_generation.h"
+#include "numeric_opfunc.h"
+#include "histogram_cl.hpp"
 
 
 static PT_NODE *qo_reset_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_get_name_cnt_by_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_get_name_cnt_keep_unique (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *qo_check_keeps_distinct (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_TYPE_ENUM qo_get_host_var_bound_type (PARSER_CONTEXT * parser, const PT_NODE * host_var);
+static bool qo_eq_keeps_distinct (PARSER_CONTEXT * parser, PT_NODE * col_side, const PT_NODE * other_side);
 static PT_NODE *qo_collect_name_with_eq_const (PARSER_CONTEXT * parser, PT_NODE * on_cond, PT_NODE * spec);
 static PT_NODE *qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query);
 static void qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query);
@@ -44,11 +52,23 @@ static bool qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, 
 						       QO_REDUCE_REFERENCE_INFO * reduce_reference_info);
 static void qo_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
 						 QO_REDUCE_REFERENCE_INFO * reduce_reference_info);
+static PT_NODE *qo_get_right_outer_join_after (PT_NODE * spec);
+static PT_NODE *qo_get_spec_at_location (PT_NODE * query, int location);
+static bool qo_is_filter_location (PT_NODE * query, int location);
+static bool qo_is_in_point_list (PT_NODE * point_list, PT_NODE * node);
+static bool qo_has_term_at (PT_NODE * where, PT_NODE * skip_point_list, PT_NODE * skip_point_list2, int location);
+static bool qo_is_reducible_in_join_chain (PT_NODE * query, QO_REDUCE_REFERENCE_INFO * reduce_reference_info,
+					   PT_NODE * prev_pk_spec);
 static bool qo_groupby_has_key (PT_NODE * group_by, UINTPTR spec_id, SM_CLASS_CONSTRAINT * cons);
 static void qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query);
+static PT_NODE *qo_check_unmatchable_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static const char *qo_print_without_paren (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool qo_is_constant_order_expr (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * col);
 static int qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *qo_rewrite_oid_equality (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * pred, int *seqno);
 static bool qo_is_semi_join_on_after (PT_NODE * spec, int location);
+static PT_NODE *qo_get_right_join_on_after (PT_NODE * spec, int location);
+static bool qo_rewrite_null_suppliers_before (PT_NODE * spec, PT_NODE * on_spec);
 static PT_NODE *qo_rewrite_outerjoin (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *qo_get_next_oid_pred (PT_NODE * pred);
 
@@ -161,7 +181,7 @@ qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *using_index = NULL, *hint_node, *prev_node, *next_node;
 
-  bool is_sorted, is_idx_reversed, is_idx_match_nokl, is_hint_masked;
+  bool is_sorted, is_idx_reversed, is_idx_match, is_hint_masked;
 
   PT_NODE *hint_none, *root_node;
   PT_NODE dummy_hint_local, *dummy_hint;
@@ -275,7 +295,7 @@ qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement)
       hint_node = using_index;
     }
 
-  /* remove duplicate index hints and sort them; keep the same order for the hints of the same type with keylimit */
+  /* remove duplicate index hints and sort them */
   /* order: class_none, ignored, forced, used */
   is_sorted = false;
   while (!is_sorted)
@@ -286,7 +306,7 @@ qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement)
       while ((next_node = hint_node->next) != NULL)
 	{
 	  is_idx_reversed = false;
-	  is_idx_match_nokl = false;
+	  is_idx_match = false;
 	  if (PT_IDX_HINT_ORDER (hint_node) > PT_IDX_HINT_ORDER (next_node))
 	    {
 	      is_idx_reversed = true;
@@ -326,7 +346,7 @@ qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement)
 			intl_identifier_casecmp (hint_node->info.name.original, next_node->info.name.original);
 		      if (res_cmp_idx_names == 0)
 			{
-			  is_idx_match_nokl = true;
+			  is_idx_match = true;
 			}
 		      else
 			{
@@ -338,38 +358,13 @@ qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement)
 		      /* hints are of the same type, name.original is either NULL or not NULL for both hints */
 		      assert (hint_node->info.name.original == NULL && next_node->info.name.original == NULL);
 		      /* both hints are "same-table.none"; identical */
-		      is_idx_match_nokl = true;
+		      is_idx_match = true;
 		    }
 		}
 	      else
 		{
 		  is_idx_reversed = (res_cmp_tbl_names > 0);
 		}
-
-	      if (is_idx_match_nokl)
-		{
-		  /* The same index is used in both hints; examine the keylimit clauses; if search_node does not have
-		   * keylimit, the IF below will skip, and search_node will be deleted */
-		  if (next_node->info.name.indx_key_limit != NULL)
-		    {
-		      /* search_node has keylimit */
-		      if (hint_node->info.name.indx_key_limit != NULL)
-			{
-			  /* hint_node has keylimit; no action is performed; we want to preserve the order of index
-			   * hints for the same index, with keylimit */
-			  is_idx_reversed = false;
-			  is_idx_match_nokl = false;
-			}
-		      else
-			{
-			  /* special case; need to delete hint_node and keep search_node, because this one has
-			   * keylimit; */
-			  assert (!is_idx_reversed);
-			  is_idx_reversed = true;
-			  /* reverse the two nodes so the code below can be reused for this situation */
-			}
-		    }		/* endif (search_node) */
-		}		/* endif (is_idx_match_nokl) */
 	    }
 
 	  if (is_idx_reversed)
@@ -384,7 +379,7 @@ qo_rewrite_index_hints (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      next_node = hint_node->next;
 	    }
 
-	  if (is_idx_match_nokl)
+	  if (is_idx_match)
 	    {
 	      /* remove search_node */
 	      hint_node->next = next_node->next;
@@ -1474,6 +1469,196 @@ qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
 }
 
 /*
+ * qo_check_unmatchable_pre () - find a node that keeps an expression from being matched by its printed text
+ *   return: node
+ *   parser(in): parser context
+ *   node(in): node to check
+ *   arg(out): bool, set to true when such a node is found
+ *   continue_walk(in/out): walk control
+ */
+static PT_NODE *
+qo_check_unmatchable_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY (node) || node->node_type == PT_METHOD_CALL)
+    {
+      *found = true;
+    }
+  /* a money value prints rounded to two decimals, so different amounts can print the same */
+  else if (node->node_type == PT_VALUE && node->type_enum == PT_TYPE_MONETARY)
+    {
+      *found = true;
+    }
+  else if (node->node_type == PT_EXPR)
+    {
+      switch (node->info.expr.op)
+	{
+	case PT_RAND:
+	case PT_RANDOM:
+	case PT_DRAND:
+	case PT_DRANDOM:
+	case PT_SYS_GUID:
+	case PT_UUID:
+	case PT_CURRENT_VALUE:
+	case PT_CURRENT_VALUE_BY_OID:
+	case PT_NEXT_VALUE:
+	case PT_INST_NUM:
+	case PT_ROWNUM:
+	case PT_ORDERBY_NUM:
+	case PT_LEVEL:
+	case PT_PRIOR:
+	case PT_CONNECT_BY_ROOT:
+	case PT_SYS_CONNECT_BY_PATH:
+	case PT_CONNECT_BY_ISLEAF:
+	case PT_CONNECT_BY_ISCYCLE:
+	case PT_DEFINE_VARIABLE:
+	case PT_EVALUATE_VARIABLE:
+	  *found = true;
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_print_without_paren () - print a node ignoring the parentheses of its top-level expression
+ *   return: printed string
+ *   parser(in): parser context
+ *   node(in): node to print
+ *
+ * Note: view/derived translation copies a select list expression with paren_type set, which only
+ *   affects printing, so it must not make otherwise equal expressions differ.
+ */
+static const char *
+qo_print_without_paren (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  const char *str;
+  int paren_type;
+
+  if (node->node_type != PT_EXPR)
+    {
+      return parser_print_tree (parser, node);
+    }
+
+  paren_type = node->info.expr.paren_type;
+  node->info.expr.paren_type = 0;
+  str = parser_print_tree (parser, node);
+  node->info.expr.paren_type = paren_type;
+
+  return str;
+}
+
+/*
+ * qo_is_constant_order_expr () - is the ORDER BY expression fixed to a constant by a WHERE term?
+ *   return: true if a top-level WHERE conjunct 'col = const' (or 'col range (const =)') exists
+ *   parser(in): parser context
+ *   where(in): WHERE clause of the query
+ *   col(in): select list node an ORDER BY item refers to
+ *
+ * Note: a plain column is handled by qo_reduce_equality_terms () through PT_NAME_INFO_CONSTANT;
+ *   'expr = const' is left in place there to keep function index usage, so it is matched here.
+ */
+static bool
+qo_is_constant_order_expr (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * col)
+{
+  PT_NODE *term, *arg1, *arg2, *other, *val, *col_next;
+  const char *col_str, *other_str;
+  bool unmatchable = false;
+
+  if (where == NULL || (col->node_type != PT_EXPR && col->node_type != PT_FUNCTION))
+    {
+      return false;
+    }
+
+  col_next = col->next;
+  col->next = NULL;
+  (void) parser_walk_tree (parser, col, qo_check_unmatchable_pre, &unmatchable, NULL, NULL);
+  col->next = col_next;
+  if (unmatchable)
+    {
+      return false;
+    }
+
+  col_str = qo_print_without_paren (parser, col);
+  if (col_str == NULL)
+    {
+      return false;
+    }
+
+  for (term = where; term != NULL; term = term->next)
+    {
+      /* a term with location > 0 is an outer join ON condition and does not filter the rows */
+      if (term->node_type != PT_EXPR || term->or_next != NULL || term->info.expr.location != 0
+	  || PT_EXPR_INFO_IS_FLAGED (term, PT_EXPR_INFO_ANTI_JOIN_ON))
+	{
+	  continue;
+	}
+
+      arg1 = term->info.expr.arg1;
+      arg2 = term->info.expr.arg2;
+      if (arg1 == NULL || arg2 == NULL)
+	{
+	  continue;
+	}
+
+      if (term->info.expr.op == PT_EQ)
+	{
+	  if (qo_is_reduceable_const (arg2))
+	    {
+	      other = arg1;
+	      val = arg2;
+	    }
+	  else if (qo_is_reduceable_const (arg1))
+	    {
+	      other = arg2;
+	      val = arg1;
+	    }
+	  else
+	    {
+	      continue;
+	    }
+	}
+      else if (term->info.expr.op == PT_RANGE)
+	{
+	  if (arg2->node_type != PT_EXPR || arg2->or_next != NULL || arg2->info.expr.op != PT_BETWEEN_EQ_NA
+	      || !qo_is_reduceable_const (arg2->info.expr.arg1))
+	    {
+	      continue;
+	    }
+	  other = arg1;
+	  val = arg2->info.expr.arg1;
+	}
+      else
+	{
+	  continue;
+	}
+
+      if (!qo_is_exact_compare_const (parser, other, val))
+	{
+	  continue;
+	}
+
+      /* case sensitive and without stripping CAST: a collation cast on the WHERE side must not match */
+      other_str = qo_print_without_paren (parser, other);
+      if (other_str != NULL && strcmp (col_str, other_str) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * qo_reduce_order_by () -
  *   return: NO_ERROR, if successful, otherwise returns error number
  *   parser(in): parser global context info for reentrancy
@@ -1493,6 +1678,8 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   int const_order_count, order_move_count;
   bool need_merge_check;
   bool has_orderbynum_with_groupby;
+  bool is_const_col;
+  bool with_rollup;
 
   /* do not reduce order by siblings */
   if (node->node_type != PT_SELECT || node->info.query.q.select.connect_by)
@@ -1505,11 +1692,21 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   need_merge_check = false;
   has_orderbynum_with_groupby = false;
 
-  /* check for merge order by to group by( without DISTINCT and HAVING clause) */
+  with_rollup = node->info.query.q.select.group_by != NULL && node->info.query.q.select.group_by->flag.with_rollup;
+
+  /* check for merge order by to group by( without DISTINCT, HAVING clause and ROLLUP) */
 
   if (node->info.query.all_distinct == PT_DISTINCT)
     {
       ;				/* give up */
+    }
+  else if (with_rollup)
+    {
+      /* give up: groupby_num () numbers the rows in the GROUP BY output order, a subtotal after its groups and the
+       * total last, and its bound is applied before the ORDER BY sorts the rows. Moving the orderby_num () bound of a
+       * LIMIT to groupby_num () would keep rows that are not the first rows of the ORDER BY, so the subtotal rows are
+       * dropped or shuffled. The semantic check rejects GROUPBY_NUM () with ROLLUP, but not the one this rewrite makes. */
+      ;
     }
   else
     {
@@ -1544,8 +1741,7 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	      goto exit_on_error;
 	    }
 
-	  if (node->info.query.orderby_for == NULL && !node->info.query.q.select.connect_by
-	      && !node->info.query.q.select.group_by->flag.with_rollup)
+	  if (node->info.query.orderby_for == NULL && !node->info.query.q.select.connect_by)
 	    {
 	      /* clear unnecessary node info */
 	      parser_free_tree (parser, node->info.query.order_by);
@@ -1588,27 +1784,41 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
 
       col = pt_get_end_path_node (col);
+      if (with_rollup)
+	{
+	  /* a super-aggregate row of ROLLUP outputs NULL for the grouped expression, so it is not constant */
+	  is_const_col = false;
+	}
+      else if (col->node_type == PT_NAME)
+	{
+	  is_const_col = PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_CONSTANT);
+	}
+      else
+	{
+	  is_const_col = qo_is_constant_order_expr (parser, node->info.query.q.select.where, col);
+	}
+
+      if (is_const_col)
+	{
+	  /* remove constant order node */
+	  if (order_prev == NULL)
+	    {			/* the first */
+	      node->info.query.order_by = order->next;	/* re-link */
+	    }
+	  else
+	    {
+	      order_prev->next = order->next;	/* re-link */
+	    }
+	  order->next = NULL;	/* cut-off */
+	  parser_free_tree (parser, order);
+
+	  const_order_count++;	/* increase const entry remove count */
+
+	  continue;		/* go ahead */
+	}
+
       if (col->node_type == PT_NAME)
 	{
-	  if (PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_CONSTANT))
-	    {
-	      /* remove constant order node */
-	      if (order_prev == NULL)
-		{		/* the first */
-		  node->info.query.order_by = order->next;	/* re-link */
-		}
-	      else
-		{
-		  order_prev->next = order->next;	/* re-link */
-		}
-	      order->next = NULL;	/* cut-off */
-	      parser_free_tree (parser, order);
-
-	      const_order_count++;	/* increase const entry remove count */
-
-	      continue;		/* go ahead */
-	    }
-
 	  /* for non-constant order, change order position to the same left-most col's position */
 	  col2 = node->info.query.q.select.list;
 	  for (j = 1; j < i; j++)
@@ -1965,6 +2175,111 @@ qo_get_name_cnt_by_spec_no_on (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 }
 
 /*
+ * qo_check_keeps_distinct () - checks if each expression keeps distinct values distinct
+ *   return: PT_NODE *
+ *   parser(in): parser environment
+ *   node(in):
+ *   arg(in/out): bool, set to false when an expression can merge distinct values
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+qo_check_keeps_distinct (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *keeps_distinct = (bool *) arg;
+
+  if (node->node_type == PT_EXPR && !pt_expr_keeps_distinct_values (node))
+    {
+      *keeps_distinct = false;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * qo_get_host_var_bound_type () - gets the type a host variable is compared as
+ *   return: PT_TYPE_NONE if unknown
+ *   parser(in): parser environment
+ *   host_var(in):
+ */
+static PT_TYPE_ENUM
+qo_get_host_var_bound_type (PARSER_CONTEXT * parser, const PT_NODE * host_var)
+{
+  int index = host_var->info.host_var.index;
+
+  /* the value is converted to the expected domain before it is sent */
+  if (host_var->expected_domain != NULL)
+    {
+      return pt_db_to_type_enum (TP_DOMAIN_TYPE (host_var->expected_domain));
+    }
+
+  /* a value-typed position is compiled for the type of its value, and a value of another type gets another plan.
+   * without a value no plan is made */
+  if (host_var->info.host_var.var_type == PT_HOST_IN && parser->host_variables != NULL && index >= 0
+      && index < parser->host_var_count && !DB_IS_NULL (&parser->host_variables[index]))
+    {
+      return pt_db_to_type_enum (DB_VALUE_DOMAIN_TYPE (&parser->host_variables[index]));
+    }
+
+  return PT_TYPE_NONE;
+}
+
+/*
+ * qo_eq_keeps_distinct () - checks if the equality keeps distinct values of the column side distinct
+ *   return: bool
+ *   parser(in): parser environment
+ *   col_side(in): operand with the column of the outer joined spec
+ *   other_side(in): the other operand
+ *
+ * Note: a comparison coerces both operands to a common type without an explicit cast,
+ *       e.g. BIGINT = DOUBLE compares as DOUBLE and merges BIGINT values above 2^53.
+ */
+static bool
+qo_eq_keeps_distinct (PARSER_CONTEXT * parser, PT_NODE * col_side, const PT_NODE * other_side)
+{
+  PT_TYPE_ENUM col_type = col_side->type_enum;
+  PT_TYPE_ENUM other_type = other_side->type_enum;
+  bool keeps_distinct = true;
+
+  /* expressions between the column and the comparison */
+  parser_walk_tree (parser, col_side, qo_check_keeps_distinct, &keeps_distinct, NULL, NULL);
+  if (!keeps_distinct)
+    {
+      return false;
+    }
+
+  if (PT_IS_NULL_NODE (other_side))
+    {
+      return true;
+    }
+
+  if (other_side->node_type == PT_HOST_VAR && other_type == PT_TYPE_MAYBE)
+    {
+      other_type = qo_get_host_var_bound_type (parser, other_side);
+      if (PT_IS_CHAR_STRING_TYPE (col_type) && PT_IS_CHAR_STRING_TYPE (other_type))
+	{
+	  /* a string value takes the collation of the column */
+	  return true;
+	}
+      if ((PT_IS_DISCRETE_NUMBER_TYPE (col_type) || col_type == PT_TYPE_NUMERIC)
+	  && (PT_IS_DISCRETE_NUMBER_TYPE (other_type) || other_type == PT_TYPE_NUMERIC))
+	{
+	  return true;
+	}
+      return (col_type == other_type
+	      || ((col_type == PT_TYPE_SMALLINT || col_type == PT_TYPE_INTEGER) && other_type == PT_TYPE_DOUBLE));
+    }
+
+  /* exact numbers compare exactly whatever the precision and scale */
+  if ((PT_IS_DISCRETE_NUMBER_TYPE (col_type) || col_type == PT_TYPE_NUMERIC)
+      && (PT_IS_DISCRETE_NUMBER_TYPE (other_type) || other_type == PT_TYPE_NUMERIC))
+    {
+      return true;
+    }
+
+  return pt_keeps_distinct_values (col_side, other_side, false);
+}
+
+/*
  * qo_collect_name_with_eq_const () - collect name node with equal OP and constant value
  *   return: node_list
  *   parser(in):
@@ -2023,7 +2338,7 @@ qo_collect_name_with_eq_const (PARSER_CONTEXT * parser, PT_NODE * on_cond, PT_NO
       if (info1.my_spec_cnt == 1 && info1.other_spec_cnt == 0)
 	{
 	  /* const */
-	  if (info2.my_spec_cnt == 0)
+	  if (info2.my_spec_cnt == 0 && qo_eq_keeps_distinct (parser, arg1, arg2))
 	    {
 	      point_list = parser_append_node (pt_point (parser, info1.my_spec_node), point_list);
 	    }
@@ -2032,7 +2347,7 @@ qo_collect_name_with_eq_const (PARSER_CONTEXT * parser, PT_NODE * on_cond, PT_NO
       else if (info2.my_spec_cnt == 1 && info2.other_spec_cnt == 0)
 	{
 	  /* const */
-	  if (info1.my_spec_cnt == 0)
+	  if (info1.my_spec_cnt == 0 && qo_eq_keeps_distinct (parser, arg2, arg1))
 	    {
 	      point_list = parser_append_node (pt_point (parser, info2.my_spec_node), point_list);
 	    }
@@ -2215,6 +2530,12 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
       return query;
     }
 
+  /* only a class spec has unique constraints; TABLE (set) and JSON_TABLE specs have no class */
+  if (!PT_SPEC_IS_ENTITY (spec))
+    {
+      return query;
+    }
+
   /* check no_eliminate_join sql hint */
   if (query->info.query.q.select.hint & PT_HINT_NO_ELIMINATE_JOIN)
     {
@@ -2366,7 +2687,8 @@ end:
  *       that references the primary key. There must be no references to the table to be removed
  *       other than join predicates. This is because the relationship between a primary key and a foreign key
  *       replaces a data filter of a join. If a table with a primary key is removed, a predicate for IS NOT NULL
- *       may be added, as it cannot filter on NULL.
+ *       may be added, as it cannot filter on NULL. The table is kept when the removal would change what a term
+ *       of its join chain filters (see qo_is_reducible_in_join_chain ()).
  *
  *    e.g. drop if exists child, parent;
  *         create table parent (c1 int primary key, c2 int);
@@ -2384,6 +2706,7 @@ static void
 qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query)
 {
   QO_REDUCE_REFERENCE_INFO reduce_reference_info;
+  RESET_LOCATION_INFO locate_info;
   PT_NODE *curr_pk_spec = NULL, *prev_pk_spec = NULL, *next_pk_spec = NULL;
   PT_NODE *curr_fk_spec = NULL;
   bool has_reduce = false;
@@ -2445,7 +2768,8 @@ qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query)
 
 	      reduce_reference_info.fk_spec = curr_fk_spec;
 
-	      if (qo_check_fks_ref_pk_in_child_spec (parser, query, &reduce_reference_info))
+	      if (qo_check_fks_ref_pk_in_child_spec (parser, query, &reduce_reference_info)
+		  && qo_is_reducible_in_join_chain (query, &reduce_reference_info, prev_pk_spec))
 		{
 		  break;
 		}
@@ -2484,6 +2808,17 @@ qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query)
 	  assert (reduce_reference_info.parent_pred_point_list == NULL);
 	  assert (reduce_reference_info.append_not_null_pred_list == NULL);
 
+	  /* no ON follows for the rest of the ON: it goes to WHERE now, as the next spec may be removed later */
+	  if (PT_SPEC_JOIN_TYPE (curr_pk_spec) != PT_JOIN_NONE && next_pk_spec != NULL
+	      && (PT_SPEC_JOIN_TYPE (next_pk_spec) == PT_JOIN_NONE
+		  || PT_SPEC_JOIN_TYPE (next_pk_spec) == PT_JOIN_CROSS))
+	    {
+	      locate_info.start = curr_pk_spec->info.spec.location;
+	      locate_info.end = 0;
+	      (void) parser_walk_tree (parser, query->info.query.q.select.where, qo_modify_location, &locate_info, NULL,
+				       NULL);
+	    }
+
 	  if (prev_pk_spec != NULL)
 	    {
 	      prev_pk_spec->next = next_pk_spec;
@@ -2499,6 +2834,11 @@ qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query)
 	  /* reset location */
 	  qo_reset_spec_location (parser, next_pk_spec, query);
 
+	  /* the plan must still be invalidated by a change to the removed class */
+	  query->info.query.q.select.fk_reduced_classes =
+	    parser_append_node (curr_pk_spec->info.spec.flat_entity_list,
+				query->info.query.q.select.fk_reduced_classes);
+	  curr_pk_spec->info.spec.flat_entity_list = NULL;
 	  parser_free_node (parser, curr_pk_spec);
 	  curr_pk_spec = next_pk_spec;
 
@@ -2597,6 +2937,7 @@ qo_is_exclude_spec (PT_NODE * exclude_spec_point_list, PT_NODE * spec)
  *         4. No primary key.
  *         5. No foreign key referencing the primary key.
  *         6. Non-join predicates exist.
+ *         7. The primary key index is shared in a class hierarchy.
  */
 static bool
 qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
@@ -2604,6 +2945,7 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
 {
   PT_NODE *curr_pk_spec = NULL;
   MOP curr_pk_mop = NULL;
+  SM_CLASS *curr_pk_class = NULL;
   SM_CLASS_CONSTRAINT *curr_pk_cons = NULL;
   PT_NODE *join_pred_point_list = NULL;
   PT_NODE *parent_pred_point_list = NULL;
@@ -2664,7 +3006,12 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
       goto exit_on_fail_with_exclude;
     }
 
-  for (curr_pk_cons = sm_class_constraints (curr_pk_mop); curr_pk_cons != NULL; curr_pk_cons = curr_pk_cons->next)
+  if (au_fetch_class (curr_pk_mop, &curr_pk_class, AU_FETCH_READ, AU_SELECT) != NO_ERROR)
+    {
+      goto exit_on_fail_with_exclude;
+    }
+
+  for (curr_pk_cons = curr_pk_class->constraints; curr_pk_cons != NULL; curr_pk_cons = curr_pk_cons->next)
     {
       if (curr_pk_cons->type == SM_CONSTRAINT_PRIMARY_KEY)
 	{
@@ -2676,6 +3023,13 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
   if (curr_pk_cons == NULL || curr_pk_cons->fk_info == NULL)
     {
       /* No primary key or no foreign key referencing the primary key. */
+      goto exit_on_fail_with_exclude;
+    }
+
+  /* the foreign key check accepts a key of any class sharing the index, but the scan reads this class only */
+  if (curr_pk_cons->attributes[0]->class_mop != curr_pk_mop
+      || (curr_pk_class->users != NULL && curr_pk_class->partition == NULL))
+    {
       goto exit_on_fail_with_exclude;
     }
 
@@ -2992,6 +3346,12 @@ qo_check_fks_ref_pk_in_child_spec (PARSER_CONTEXT * parser, PT_NODE * query,
 	}
       else
 	{
+	  if (reduce_reference_info->append_not_null_pred_list != NULL)
+	    {
+	      parser_free_tree (parser, reduce_reference_info->append_not_null_pred_list);
+	      reduce_reference_info->append_not_null_pred_list = NULL;
+	    }
+
 	  if (er_has_error ())
 	    {
 	      goto exit_on_fail;
@@ -3238,7 +3598,8 @@ exit_on_fail:
  *   query(in): query to check
  *   reduce_reference_info(in/out): Information needed to check
  *
- * Note: Checks if there is a predicate on the child equal to the non-join predicate of the parent.
+ * Note: Checks if there is a predicate on the child equal to the non-join predicate of the parent, either where it
+ *       filters rows or in the same ON as the predicate of the parent.
  */
 static bool
 qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
@@ -3382,15 +3743,18 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
 
 	  child_pred_attr_str = child_pred_attr->info.name.original;
 
-	  if (intl_identifier_casecmp (fk_cons_attr->header.name, child_pred_attr_str) == 0)
+	  if (intl_identifier_casecmp (fk_cons_attr->header.name, child_pred_attr_str) == 0
+	      && (curr_child_pred->info.expr.location == curr_parent_pred->info.expr.location
+		  || qo_is_filter_location (query, curr_child_pred->info.expr.location)))
 	    {
 	      unsigned int save_custom;
 
 	      save_custom = parser->custom_print;	/* save */
 	      parser->custom_print |= PT_CONVERT_RANGE;
 
-	      parent_pred_const_str = parser_print_tree (parser, parent_pred_const);
-	      child_pred_const_str = parser_print_tree (parser, child_pred_const);
+	      /* the child term made from the parent term by qo_reduce_equality_terms () may get parentheses */
+	      parent_pred_const_str = qo_print_without_paren (parser, parent_pred_const);
+	      child_pred_const_str = qo_print_without_paren (parser, child_pred_const);
 
 	      parser->custom_print = save_custom;	/* restore */
 
@@ -3401,7 +3765,7 @@ qo_check_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * qu
 	    }
 	}
 
-      if (child_pred_point_list == NULL)
+      if (curr_child_pred_point == NULL)
 	{
 	  /* not found */
 	  goto exit_on_fail_with_cleanup;
@@ -3610,8 +3974,10 @@ qo_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
     {
       for (curr_pred = query->info.query.q.select.where; curr_pred != NULL; curr_pred = curr_pred->next)
 	{
+	  /* one in an ON does not filter the rows an outer join NULL-fills or keeps, nor does one in an OR */
 	  if (PT_NODE_IS_EXPR (curr_pred) && PT_EXPR_OP (curr_pred) == PT_IS_NOT_NULL
-	      && PT_NODE_IS_NAME (PT_EXPR_ARG1 (curr_pred)))
+	      && PT_NODE_IS_NAME (PT_EXPR_ARG1 (curr_pred)) && curr_pred->info.expr.location == 0
+	      && curr_pred->or_next == NULL)
 	    {
 	      curr_pred_arg = PT_EXPR_ARG1 (curr_pred);
 	      curr_append_pred_arg = PT_EXPR_ARG1 (curr_append_pred);
@@ -3658,9 +4024,282 @@ qo_reduce_predicate_for_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
 }
 
 /*
- * qo_is_semi_join_on_after () - is the location that of the ON of a SEMI JOIN after the spec? That ON drops
- *      the outer rows it rejects as a WHERE term does, while an ANTI JOIN keeps them.  A SEMI JOIN on a unique
- *      key is still one here: qo_rewrite_unique_semi_inner () turns it INNER only after qo_rewrite_outerjoin ()
+ * qo_get_right_outer_join_after () - get the first RIGHT OUTER JOIN behind the spec in its join chain
+ *   return: the RIGHT OUTER JOIN spec, or NULL
+ *   spec(in): spec to check
+ *
+ * Note: the chain ends at a comma or a CROSS JOIN, as in mq_is_outer_join_spec ()
+ */
+static PT_NODE *
+qo_get_right_outer_join_after (PT_NODE * spec)
+{
+  PT_NODE *ns;
+
+  for (ns = spec->next; ns && ns->info.spec.join_type != PT_JOIN_NONE && ns->info.spec.join_type != PT_JOIN_CROSS;
+       ns = ns->next)
+    {
+      if (ns->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	{
+	  return ns;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * qo_get_spec_at_location () - get the spec whose ON has the location
+ *   return: the spec, or NULL
+ *   query(in): query to check
+ *   location(in): location of a term
+ */
+static PT_NODE *
+qo_get_spec_at_location (PT_NODE * query, int location)
+{
+  PT_NODE *spec;
+
+  for (spec = query->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      if (spec->info.spec.location == location)
+	{
+	  return spec;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * qo_is_filter_location () - does a term at the location drop the rows it is false for, as one in WHERE does?
+ *   return: bool
+ *   query(in): query to check
+ *   location(in): location of the term
+ *
+ * Note: true for WHERE and the ON of an INNER or SEMI JOIN, unless a RIGHT OUTER JOIN NULL-fills the tables later.
+ */
+static bool
+qo_is_filter_location (PT_NODE * query, int location)
+{
+  PT_NODE *spec;
+
+  spec = qo_get_spec_at_location (query, location);
+  if (spec == NULL)
+    {
+      return false;
+    }
+
+  switch (spec->info.spec.join_type)
+    {
+    case PT_JOIN_NONE:
+    case PT_JOIN_INNER:
+    case PT_JOIN_NATURAL:
+    case PT_JOIN_SEMI:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_is_in_point_list () - is the node pointed to by one in the list?
+ *   return: bool
+ *   point_list(in): pointers to nodes
+ *   node(in): node to find
+ */
+static bool
+qo_is_in_point_list (PT_NODE * point_list, PT_NODE * node)
+{
+  PT_NODE *point, *pointed;
+
+  for (point = point_list; point != NULL; point = point->next)
+    {
+      pointed = point;
+      CAST_POINTER_TO_NODE (pointed);
+
+      if (pointed == node)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_has_term_at () - is there a WHERE term with the location other than the ones to skip?
+ *   return: bool
+ *   where(in): WHERE terms
+ *   skip_point_list(in): pointers to the terms to skip
+ *   skip_point_list2(in): pointers to more terms to skip
+ *   location(in): location the terms are compared with
+ */
+static bool
+qo_has_term_at (PT_NODE * where, PT_NODE * skip_point_list, PT_NODE * skip_point_list2, int location)
+{
+  PT_NODE *term;
+  int term_location;
+
+  for (term = where; term != NULL; term = term->next)
+    {
+      switch (term->node_type)
+	{
+	case PT_EXPR:
+	  term_location = term->info.expr.location;
+	  break;
+	case PT_VALUE:
+	  term_location = term->info.value.location;
+	  break;
+	case PT_NAME:
+	  term_location = term->info.name.location;
+	  break;
+	default:
+	  continue;
+	}
+
+      if (term_location == location && !qo_is_in_point_list (skip_point_list, term)
+	  && !qo_is_in_point_list (skip_point_list2, term))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_is_reducible_in_join_chain () - can the primary key table be removed without changing what the terms of its join
+ *      chain do?
+ *   return: bool
+ *   query(in): query to check
+ *   reduce_reference_info(in): the tables and the terms checked for the removal
+ *   prev_pk_spec(in): the spec in front of the primary key table in FROM, or NULL if it is the first one
+ *
+ * Note: the join terms and the rest of the ON of the primary key table must stay filters; a RIGHT OUTER JOIN after
+ *   either table also must not get a term moved past it or lose one that rejected the rows it NULL-fills.
+ */
+static bool
+qo_is_reducible_in_join_chain (PT_NODE * query, QO_REDUCE_REFERENCE_INFO * reduce_reference_info,
+			       PT_NODE * prev_pk_spec)
+{
+  PT_NODE *pk_spec, *pk_right_spec, *fk_right_spec, *next_spec, *on_spec;
+  PT_NODE *join_pred_point_list, *parent_pred_point_list, *join_pred_point, *join_pred;
+  PT_NODE *where;
+  bool has_not_null_pred, has_right;
+  int location;
+
+  pk_spec = reduce_reference_info->pk_spec;
+  join_pred_point_list = reduce_reference_info->join_pred_point_list;
+  parent_pred_point_list = reduce_reference_info->parent_pred_point_list;
+  has_not_null_pred = (reduce_reference_info->append_not_null_pred_list != NULL);
+  where = query->info.query.q.select.where;
+
+  pk_right_spec = qo_get_right_outer_join_after (pk_spec);
+  fk_right_spec = qo_get_right_outer_join_after (reduce_reference_info->fk_spec);
+  has_right = (pk_right_spec != NULL || fk_right_spec != NULL);
+
+  /* the child term matched for a parent term filters nothing on the rows the RIGHT OUTER JOIN NULL-fills */
+  if (has_right && parent_pred_point_list != NULL)
+    {
+      return false;
+    }
+
+  /* the IS NOT NULL put in place of the join goes to WHERE */
+  if (pk_right_spec != NULL && has_not_null_pred)
+    {
+      return false;
+    }
+
+  for (join_pred_point = join_pred_point_list; join_pred_point != NULL; join_pred_point = join_pred_point->next)
+    {
+      join_pred = join_pred_point;
+      CAST_POINTER_TO_NODE (join_pred);
+
+      location = join_pred->info.expr.location;
+
+      if (!has_right)
+	{
+	  /* the ON of an outer or ANTI JOIN matches rows rather than dropping them */
+	  if (!qo_is_filter_location (query, location))
+	    {
+	      return false;
+	    }
+
+	  continue;
+	}
+
+      /* a join term after the RIGHT OUTER JOIN rejected the rows it NULL-fills */
+      if (pk_right_spec != NULL && location > pk_right_spec->info.spec.location)
+	{
+	  return false;
+	}
+
+      if (fk_right_spec != NULL && location > fk_right_spec->info.spec.location && !has_not_null_pred)
+	{
+	  return false;
+	}
+
+      on_spec = qo_get_spec_at_location (query, location);
+      if (on_spec == NULL
+	  || (on_spec->info.spec.join_type != PT_JOIN_INNER && on_spec->info.spec.join_type != PT_JOIN_NATURAL
+	      && on_spec->info.spec.join_type != PT_JOIN_RIGHT_OUTER))
+	{
+	  return false;
+	}
+    }
+
+  next_spec = pk_spec->next;
+
+  if (PT_SPEC_JOIN_TYPE (pk_spec) == PT_JOIN_NONE)
+    {
+      /* the next spec takes the place of the primary key table: it joins the chain in front or its ON becomes WHERE */
+      if (has_right
+	  && (prev_pk_spec != NULL
+	      || (next_spec->info.spec.join_type != PT_JOIN_INNER && next_spec->info.spec.join_type != PT_JOIN_NATURAL)
+	      || qo_has_term_at (where, join_pred_point_list, parent_pred_point_list, next_spec->info.spec.location)))
+	{
+	  return false;
+	}
+    }
+  else if (qo_has_term_at (where, join_pred_point_list, parent_pred_point_list, pk_spec->info.spec.location))
+    {
+      /* the rest of the ON of the primary key table moves to the ON of the next spec */
+      if (next_spec == NULL)
+	{
+	  return false;
+	}
+
+      switch (next_spec->info.spec.join_type)
+	{
+	case PT_JOIN_INNER:
+	case PT_JOIN_NATURAL:
+	case PT_JOIN_RIGHT_OUTER:
+	  break;
+
+	case PT_JOIN_NONE:
+	case PT_JOIN_CROSS:
+	case PT_JOIN_SEMI:
+	  /* a SEMI JOIN ON drops rows, and before a comma or a CROSS JOIN the caller moves the rest to WHERE */
+	  if (has_right)
+	    {
+	      return false;
+	    }
+	  break;
+
+	default:
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * qo_is_semi_join_on_after () - is the location that of the ON of a SEMI JOIN after the spec, with no RIGHT OUTER
+ *      JOIN connected behind that SEMI JOIN? That ON drops the outer rows it rejects as a WHERE term does, while an
+ *      ANTI JOIN keeps them.  A RIGHT OUTER JOIN behind the SEMI JOIN NULL-fills the spec after that ON ran: the
+ *      rewrite would turn it INNER and move the ON terms to WHERE, dropping the rows it preserves (CBRD-27783).  A
+ *      SEMI JOIN on a unique key is still one here: qo_rewrite_unique_semi_inner () turns it INNER only after
+ *      qo_rewrite_outerjoin ()
  *   return: bool
  *   spec(in): the outer joined spec
  *   location(in): location of a WHERE term
@@ -3674,11 +4313,89 @@ qo_is_semi_join_on_after (PT_NODE * spec, int location)
     {
       if (ns->info.spec.location == location)
 	{
-	  return ns->info.spec.join_type == PT_JOIN_SEMI;
+	  break;
 	}
     }
 
-  return false;
+  if (ns == NULL || ns->info.spec.join_type != PT_JOIN_SEMI)
+    {
+      return false;
+    }
+
+  /* traverse the specs connected behind the semi join */
+  for (ns = ns->next; ns && ns->info.spec.join_type != PT_JOIN_NONE; ns = ns->next)
+    {
+      if (ns->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	{
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * qo_get_right_join_on_after () - get the RIGHT OUTER JOIN behind the spec in its join chain whose ON has the location
+ *   return: the RIGHT OUTER JOIN spec, or NULL
+ *   spec(in): the outer joined spec
+ *   location(in): location of a WHERE term
+ *
+ * Note: the chain ends at a comma or a CROSS JOIN, as in mq_is_outer_join_spec ()
+ */
+static PT_NODE *
+qo_get_right_join_on_after (PT_NODE * spec, int location)
+{
+  PT_NODE *ns;
+
+  if (location <= 0)
+    {
+      return NULL;
+    }
+
+  for (ns = spec->next; ns && ns->info.spec.join_type != PT_JOIN_NONE && ns->info.spec.join_type != PT_JOIN_CROSS;
+       ns = ns->next)
+    {
+      if (ns->info.spec.location == location)
+	{
+	  return (ns->info.spec.join_type == PT_JOIN_RIGHT_OUTER) ? ns : NULL;
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * qo_rewrite_null_suppliers_before () - rewrite the outer joins that NULL-fill the spec before the RIGHT OUTER JOIN to
+ *      inner joins
+ *   return: whether a join was rewritten
+ *   spec(in): the outer joined spec
+ *   on_spec(in): the RIGHT OUTER JOIN behind the spec whose ON rejects the NULL of the spec
+ *
+ * Note: the rows the spec NULL-fills before on_spec never pass its ON, and on_spec itself stays outer.  The ON terms
+ *      of the rewritten joins keep their location: as WHERE terms they would drop the rows on_spec preserves
+ */
+static bool
+qo_rewrite_null_suppliers_before (PT_NODE * spec, PT_NODE * on_spec)
+{
+  PT_NODE *ns;
+  bool rewritten = false;
+
+  if (spec->info.spec.join_type == PT_JOIN_LEFT_OUTER)
+    {
+      spec->info.spec.join_type = PT_JOIN_INNER;
+      rewritten = true;
+    }
+
+  for (ns = spec->next; ns != on_spec; ns = ns->next)
+    {
+      if (ns->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	{
+	  ns->info.spec.join_type = PT_JOIN_INNER;
+	  rewritten = true;
+	}
+    }
+
+  return rewritten;
 }
 
 /*
@@ -3694,7 +4411,7 @@ qo_is_semi_join_on_after (PT_NODE * spec, int location)
 static PT_NODE *
 qo_rewrite_outerjoin (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  PT_NODE *spec, *expr, *ns, *save_next;
+  PT_NODE *spec, *expr, *ns, *save_next, *on_spec;
   SPEC_ID_INFO info, info_spec;
   RESET_LOCATION_INFO locate_info;
   bool rewrite_again, is_outer_joined;
@@ -3729,8 +4446,11 @@ qo_rewrite_outerjoin (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 	      /* search where list */
 	      for (expr = node->info.query.q.select.where; expr; expr = expr->next)
 		{
+		  on_spec =
+		    (expr->node_type == PT_EXPR) ? qo_get_right_join_on_after (spec, expr->info.expr.location) : NULL;
 		  if (expr->node_type == PT_EXPR
-		      && (expr->info.expr.location == 0 || qo_is_semi_join_on_after (spec, expr->info.expr.location))
+		      && (expr->info.expr.location == 0 || on_spec != NULL
+			  || qo_is_semi_join_on_after (spec, expr->info.expr.location))
 		      && expr->info.expr.op != PT_IS_NULL && expr->or_next == NULL && expr->info.expr.op != PT_AND
 		      && expr->info.expr.op != PT_OR)
 		    {
@@ -3744,9 +4464,22 @@ qo_rewrite_outerjoin (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 		      expr->next = save_next;
 
 		      /* have found a term which makes outer join to inner */
-		      /* there are predicate referenced by spec and all preds are not nullable */
-		      if (info_spec.appears && !info.nullable)
+		      /* there are predicate referenced by spec and all preds are not nullable; the operator list
+		       * misses a term TRUE on the padded row by its structure, as 5 NOT BETWEEN i.a AND 1 or
+		       * (i.a IS NOT NULL) IS FALSE, so the term must also be proved not TRUE on it */
+		      if (info_spec.appears && !info.nullable
+			  && qo_expr_rejects_null (parser, expr, spec->info.spec.id, NULL))
 			{
+			  if (on_spec != NULL)
+			    {
+			      if (qo_rewrite_null_suppliers_before (spec, on_spec))
+				{
+				  rewrite_again = true;
+				  break;
+				}
+			      continue;
+			    }
+
 			  rewrite_again = true;
 			  if (spec->info.spec.join_type == PT_JOIN_LEFT_OUTER)
 			    {
@@ -4251,77 +4984,205 @@ qo_hq_index_serves_child_lookup (PARSER_CONTEXT * parser, PT_NODE * pred, PT_NOD
 }
 
 /*
- * qo_hq_strip_prior () - the operand of a PRIOR expression, or the node itself
+ * qo_hq_cast_walker () - detects a cast that can fail on a value it cannot
+ *   convert: any cast written in the query, or a cast the compiler wrapped
+ *   from a string to another type (its other wrapped casts only widen)
  */
 static PT_NODE *
-qo_hq_strip_prior (PT_NODE * node)
+qo_hq_cast_walker (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_PRIOR) || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_QPRIOR))
+  bool *found = (bool *) arg;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
-      return node->info.expr.arg1;
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CAST)
+	   && (!PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_WRAP)
+	       || (node->info.expr.arg1 != NULL && PT_IS_CHAR_STRING_TYPE (node->info.expr.arg1->type_enum)
+		   && !PT_IS_CHAR_STRING_TYPE (node->type_enum))))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
     }
 
   return node;
 }
 
 /*
- * qo_hq_is_hashed_apart () - checks whether the hash list scan can hash values
- *   that one PT_EQ conjunct finds equal into different buckets, or fail on them
- * Note: the build values are coerced to the domain of the probe side, so sides
- *       of different types can raise a coercion error (INT into SMALLINT) or
- *       lose precision (DOUBLE into BIGINT). Same-type keys are hashed as is,
- *       JSON by its text and NUMERIC by its unscaled digits, so only NUMERIC
- *       columns of one scale hash alike.
+ * qo_hq_fixed_numeric_key () - the precision and scale of a fixed NUMERIC key
+ *   side
+ *   return: false for a float NUMERIC or a side without a data type
+ *   arg(in): a NUMERIC key side
+ *   precision(out), scale(out): its precision and scale
  */
 static bool
-qo_hq_is_hashed_apart (PT_NODE * term)
+qo_hq_fixed_numeric_key (PT_NODE * arg, int *precision, int *scale)
+{
+  /* PRIOR is typed float NUMERIC, but its values keep the form of its operand */
+  if ((PT_IS_EXPR_NODE_WITH_OPERATOR (arg, PT_PRIOR) || PT_IS_EXPR_NODE_WITH_OPERATOR (arg, PT_QPRIOR))
+      && arg->info.expr.arg1 != NULL)
+    {
+      arg = arg->info.expr.arg1;
+    }
+  if (arg->data_type == NULL)
+    {
+      return false;
+    }
+  *precision = arg->data_type->info.data_type.precision;
+  *scale = arg->data_type->info.data_type.dec_precision;
+
+  return *precision > 0 && *precision <= DB_MAX_FIXED_NUMERIC_PRECISION;
+}
+
+/*
+ * qo_hq_is_inexact_numeric_pair () - checks whether the hash list scan hashes
+ *   a pair whose common type is NUMERIC through a DOUBLE that can round equal
+ *   values of the two sides apart, or does not hash it at all
+ *   return: true for such a pair
+ *   prior(in): the side of a PT_EQ conjunct with PRIOR
+ *   build(in): the other side
+ * Note: the PRIOR key is typed float NUMERIC, so a pair with a NUMERIC PRIOR
+ *       side hashes as DOUBLE; equal values of one fixed scale convert alike.
+ *       A NUMERIC converts its coefficient with one rounding and then divides
+ *       it by 10^scale, which rounds again unless the coefficient is below
+ *       2^53 (15 digits); a negative scale or a float NUMERIC rounds as well.
+ *       An integer PRIOR side and a fixed NUMERIC column hash in their common
+ *       NUMERIC, or not at all beyond 38 digits.
+ */
+static bool
+qo_hq_is_inexact_numeric_pair (PT_NODE * prior, PT_NODE * build)
+{
+  PT_NODE *arg[2] = { prior, build };
+  bool fixed[2] = { false, false };
+  int precision[2] = { 0, 0 };
+  int scale[2] = { 0, 0 };
+  int i;
+
+  if (prior->type_enum != PT_TYPE_NUMERIC && build->type_enum != PT_TYPE_NUMERIC)
+    {
+      return false;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      switch (arg[i]->type_enum)
+	{
+	case PT_TYPE_NUMERIC:
+	  fixed[i] = qo_hq_fixed_numeric_key (arg[i], &precision[i], &scale[i]);
+	  break;
+	case PT_TYPE_SMALLINT:
+	  precision[i] = DB_SMALLINT_PRECISION;
+	  break;
+	case PT_TYPE_INTEGER:
+	  precision[i] = DB_INTEGER_PRECISION;
+	  break;
+	case PT_TYPE_BIGINT:
+	  precision[i] = DB_BIGINT_PRECISION;
+	  break;
+	case PT_TYPE_MAYBE:
+	  break;
+	default:
+	  /* the common type is not NUMERIC */
+	  return false;
+	}
+    }
+
+  if (precision[0] > 0 && prior->type_enum != PT_TYPE_NUMERIC && fixed[1] && PT_IS_NAME_NODE (build))
+    {
+      return MAX (precision[0], precision[1] - scale[1]) + MAX (scale[1], 0) > DB_MAX_FIXED_NUMERIC_PRECISION;
+    }
+
+  if (fixed[0] && fixed[1] && scale[0] == scale[1])
+    {
+      return false;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (arg[i]->type_enum == PT_TYPE_NUMERIC && (!fixed[i] || scale[i] < 0 || (scale[i] > 0 && precision[i] > 15)))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_hq_is_unsafe_hash_key () - checks whether one PT_EQ conjunct, as a key of
+ *   the hash list scan, can give a result other than the single-table plan
+ * Note: a JSON key is hashed by its text, so JSON values that compare equal
+ *       ('1.0' and '"1"' against '1') can hash apart. The build key is
+ *       evaluated on every row, even one no parent reaches, so a cast there
+ *       can fail where the single-table plan never evaluates it. A NUMERIC
+ *       PRIOR key is hashed as DOUBLE (see qo_hq_is_inexact_numeric_pair).
+ */
+static bool
+qo_hq_is_unsafe_hash_key (PARSER_CONTEXT * parser, PT_NODE * term)
 {
   PT_NODE *arg1 = term->info.expr.arg1;
   PT_NODE *arg2 = term->info.expr.arg2;
+  QO_HQ_ARG_CLASS c1 = { false, false };
+  QO_HQ_ARG_CLASS c2 = { false, false };
+  bool found = false;
 
   if (arg1 == NULL || arg2 == NULL)
     {
       return false;
     }
 
-  if (arg1->type_enum != arg2->type_enum || arg1->type_enum == PT_TYPE_JSON)
+  if (arg1->type_enum == PT_TYPE_JSON || arg2->type_enum == PT_TYPE_JSON)
     {
       return true;
     }
 
-  if (arg1->type_enum != PT_TYPE_NUMERIC)
+  (void) parser_walk_tree (parser, arg1, qo_hq_classify_arg_walker, &c1, NULL, NULL);
+  (void) parser_walk_tree (parser, arg2, qo_hq_classify_arg_walker, &c2, NULL, NULL);
+  if (c1.has_prior == c2.has_prior)
     {
-      return false;
+      if (c1.has_prior || c1.has_name == c2.has_name)
+	{
+	  return false;
+	}
+
+      /* a column side paired with a constant is a build key too */
+      (void) parser_walk_tree (parser, c1.has_name ? arg1 : arg2, qo_hq_cast_walker, &found, NULL, NULL);
+
+      return found;
     }
 
-  arg1 = qo_hq_strip_prior (arg1);
-  arg2 = qo_hq_strip_prior (arg2);
+  /* TODO: a NUMERIC PRIOR key hashes as DOUBLE; drop the DOUBLE cases once it hashes exactly */
+  if (c1.has_prior ? qo_hq_is_inexact_numeric_pair (arg1, arg2) : qo_hq_is_inexact_numeric_pair (arg2, arg1))
+    {
+      return true;
+    }
 
-  return (arg1 == NULL || arg2 == NULL || !PT_IS_NAME_NODE (arg1) || !PT_IS_NAME_NODE (arg2)
-	  || arg1->data_type == NULL || arg2->data_type == NULL
-	  || arg1->data_type->info.data_type.dec_precision != arg2->data_type->info.data_type.dec_precision);
+  (void) parser_walk_tree (parser, c1.has_prior ? arg2 : arg1, qo_hq_cast_walker, &found, NULL, NULL);
+
+  return found;
 }
 
 /*
- * qo_hq_has_hashed_apart_eq_term () - checks the CONNECT BY predicate for an
- *   equality conjunct whose equal values the hash list scan can hash apart
+ * qo_hq_has_unsafe_hash_key () - checks the CONNECT BY predicate for an
+ *   equality conjunct that is unsafe as a hash key (see qo_hq_is_unsafe_hash_key)
  */
 static bool
-qo_hq_has_hashed_apart_eq_term (PT_NODE * pred)
+qo_hq_has_unsafe_hash_key (PARSER_CONTEXT * parser, PT_NODE * pred)
 {
   for (; pred != NULL; pred = pred->next)
     {
       if (PT_IS_EXPR_NODE_WITH_OPERATOR (pred, PT_AND))
 	{
-	  if (qo_hq_has_hashed_apart_eq_term (pred->info.expr.arg1)
-	      || qo_hq_has_hashed_apart_eq_term (pred->info.expr.arg2))
+	  if (qo_hq_has_unsafe_hash_key (parser, pred->info.expr.arg1)
+	      || qo_hq_has_unsafe_hash_key (parser, pred->info.expr.arg2))
 	    {
 	      return true;
 	    }
 	  continue;
 	}
 
-      if (PT_IS_EXPR_NODE_WITH_OPERATOR (pred, PT_EQ) && qo_hq_is_hashed_apart (pred))
+      if (PT_IS_EXPR_NODE_WITH_OPERATOR (pred, PT_EQ) && qo_hq_is_unsafe_hash_key (parser, pred))
 	{
 	  return true;
 	}
@@ -4344,9 +5205,10 @@ qo_hq_has_hashed_apart_eq_term (PT_NODE * pred)
  *       a parent by a key range: (pid) or (grp, pid) for PRIOR id = pid AND
  *       grp = 7 or grp IN (7, 8). An expression over the column
  *       (PRIOR id = pid + 0) cannot use any index. It is also kept when an
- *       equality conjunct would be hashed apart (see qo_hq_is_hashed_apart):
- *       sides of different types, a JSON side or NUMERIC sides of different
- *       scales.
+ *       equality conjunct is unsafe as a hash key (see
+ *       qo_hq_is_unsafe_hash_key): a JSON side, a build side with a cast
+ *       that can fail, or a NUMERIC pair whose DOUBLE hash can round equal
+ *       values apart.
  */
 static bool
 qo_hq_prefer_hash_over_single_table (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * spec)
@@ -4369,8 +5231,8 @@ qo_hq_prefer_hash_over_single_table (PARSER_CONTEXT * parser, PT_NODE * node, PT
       return false;
     }
 
-  /* every equality conjunct becomes a hash key, so one key hashed apart loses children */
-  if (qo_hq_has_hashed_apart_eq_term (connect_by))
+  /* every equality conjunct becomes a hash key */
+  if (qo_hq_has_unsafe_hash_key (parser, connect_by))
     {
       return false;
     }
@@ -4565,4 +5427,2614 @@ qo_rewrite_nonnull_count_select_list (PARSER_CONTEXT * parser, PT_NODE * select)
 	}
     }
   parser_walk_tree (parser, select_list, qo_rewrite_nonnull_count, (void *) from, NULL, NULL);
+}
+
+/*
+ * Group-by placement (CBRD-28183)
+ *
+ * A SELECT that joins tables and aggregates may group a part of the tables before the join, in a derived table that
+ * groups them on the columns the rest of the query reads from them: the join then meets one row per group instead
+ * of one per row, and the block re-aggregates the partial results (W. P. Yan and P.-A. Larson, "Eager Aggregation
+ * and Lazy Aggregation", VLDB 1995):
+ *
+ *   select c_custkey, count (o_orderkey)
+ *   from customer left outer join orders on c_custkey = o_custkey and o_comment not like '%special%requests%'
+ *   group by c_custkey
+ *     ->
+ *   select c_custkey, nvl (sum (nvl (gbp.c, 0)), 0)
+ *   from customer left outer join (select o_custkey, count (o_orderkey) c from orders
+ *                                  where o_comment not like '%special%requests%' group by o_custkey) gbp
+ *        on c_custkey = gbp.o_custkey
+ *   group by c_custkey
+ *
+ * Whether it pays depends on how many rows the grouping folds and on what the join would have read without it (a
+ * selective condition on the other tables keeps an index join that reads only the rows of C it meets cheaper).  The
+ * rewrite runs on every compile, before the plan cache is looked up (the cache key is the rewritten statement), so
+ * it may not plan the block: it rewrites only when the statistics tell it surely pays (qo_gbp_is_sure_gain ()),
+ *
+ *   - the other tables meet at least QO_GBP_MIN_REACHED of the groups, by the selectivity of their own conditions
+ *     (an equality or IN list from the number of distinct values of its column, the planner's guess otherwise), and
+ *   - a block that keeps its GROUP BY, and so groups twice, folds at least QO_GBP_MIN_GROUP_SIZE rows into a group of
+ *     the derived table: C's rows over the product of the numbers of distinct values of its grouping columns.  A
+ *     block that drops its GROUP BY only moves its grouping down onto a key of no more groups.
+ *
+ * C starts from the tables of the aggregate arguments and grows along the tables they look up by a key; the first C
+ * that lets the block drop its GROUP BY is taken, else the first that folds enough.
+ *
+ * The tables grouped early (C below) hold every aggregate argument and are joined to the others by equalities of
+ * one column on each side only, compared in the same domain and collation, so that the rows of a group meet the
+ * same rows of the other tables.  The grouping key is every column of C the block reads outside the aggregates.
+ * C is either tables joined in the WHERE, or the one table on the null-supplying side of an outer join; the latter
+ * needs the aggregate arguments to be NULL whenever their columns are, which the compensation below relies on:
+ *
+ *   SUM (x), MIN (x), MAX (x)   -> same function of the partial value
+ *   COUNT (x)                   -> NVL (SUM (NVL (partial COUNT (x), 0)), 0)
+ *   COUNT (*)                   -> NVL (SUM (NVL (partial COUNT (*), 1)), 0)   (an unmatched row counts once)
+ *   AVG (x)                     -> SUM (partial SUM (x)) / SUM (partial COUNT (x)) in DOUBLE
+ *
+ * each cast back to the type of the aggregate it replaces.  When every table left in the block is fixed by the
+ * GROUP BY columns through its keys and the join equalities, a group meets one row and the block drops its GROUP BY.
+ *
+ * The NO_PUSH_GROUP_BY hint keeps a block as it is.
+ */
+
+#define QO_GBP_MAX_SPECS 16	/* tables a block may join for the rewrite to look at it */
+#define QO_GBP_MIN_GROUP_SIZE 8.0	/* rows a group of the derived table must fold, estimated, when the block keeps its
+					 * GROUP BY (PostgreSQL's min_eager_agg_group_size) */
+#define QO_GBP_MIN_REACHED 0.5	/* fraction of the groups the other tables must meet, estimated */
+
+/* hints that name no table and also apply to the derived table's SELECT */
+#define QO_GBP_DERIVED_HINTS \
+  (PT_HINT_NO_PARALLEL_SCAN | PT_HINT_NO_PARALLEL_HASH_JOIN | PT_HINT_NO_PARALLEL_SUBQUERY | PT_HINT_NO_HASH_AGGREGATE \
+   | PT_HINT_NO_HASH_LIST_SCAN | PT_HINT_NO_SORT_LIMIT | PT_HINT_NO_MULTI_RANGE_OPT | PT_HINT_NO_COVERING_IDX \
+   | PT_HINT_NO_INDEX_SS | PT_HINT_NO_INDEX_LS | PT_HINT_PARALLEL)
+
+/* hints a block may hold and still be rewritten; one naming tables (ORDERED, LEADING, USE_NL ...) keeps it as it
+ * is, since C's tables leave it */
+#define QO_GBP_ALLOWED_HINTS (QO_GBP_DERIVED_HINTS | PT_HINT_RECOMPILE | PT_HINT_QUERY_CACHE)
+
+typedef unsigned int QO_GBP_MASK;
+
+typedef struct qo_gbp_env QO_GBP_ENV;
+struct qo_gbp_env
+{
+  PT_NODE *query;
+  int nspecs;
+  PT_NODE *specs[QO_GBP_MAX_SPECS];
+  QO_GBP_MASK at_mask;		/* tables the aggregate arguments read */
+  QO_GBP_MASK inner_mask;	/* tables joined in the WHERE that C may take */
+  QO_GBP_MASK nullable_mask;	/* null-supplying tables of an outer join that C may take alone */
+  QO_GBP_MASK adj[QO_GBP_MAX_SPECS];	/* tables joined to each by an equality in the WHERE */
+  QO_GBP_MASK edge[QO_GBP_MAX_SPECS];	/* tables joined to each by an equality in the WHERE or an ON */
+  bool args_null_strict;	/* every aggregate argument is NULL when one of its columns is */
+  bool has_groupby_num;		/* groupby_num () counts the groups of the block */
+};
+
+typedef struct qo_gbp_walk QO_GBP_WALK;
+struct qo_gbp_walk
+{
+  QO_GBP_ENV *env;
+  QO_GBP_MASK mask;		/* tables the walked tree reads */
+  int naggs;			/* aggregates met */
+  bool has_name_outside_agg;	/* a column read outside an aggregate */
+  bool bad;			/* the tree cannot be moved or re-evaluated */
+};
+
+typedef struct qo_gbp_build QO_GBP_BUILD;
+struct qo_gbp_build
+{
+  QO_GBP_ENV *env;
+  QO_GBP_MASK cmask;
+  PT_NODE *dquery;		/* the derived table's SELECT */
+  PT_NODE *dspec;		/* its spec in the block */
+  PT_NODE *needed;		/* the columns of C the block reads, a list of PT_NAME */
+  PT_NODE *attrs;		/* the derived table columns that hold them, in the same order */
+  int ncols;
+  int seq;
+  bool remove_group_by;
+  bool nullable;		/* C is the null-supplying table of an outer join */
+  bool failed;
+};
+
+static int qo_gbp_spec_index (QO_GBP_ENV * env, UINTPTR spec_id);
+static PT_NODE *qo_gbp_check_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool qo_gbp_is_null_strict (PT_NODE * node);
+static bool qo_gbp_exact_digits (PARSER_CONTEXT * parser, PT_NODE * node, int *prec, int *scale);
+static bool qo_gbp_cannot_fail (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool qo_gbp_is_image_equal (PT_NODE * node);
+static bool qo_gbp_is_same_domain (PT_NODE * a, PT_NODE * b);
+static bool qo_gbp_name_is_grouped (QO_GBP_ENV * env, PT_NODE * name);
+static PT_NODE *qo_gbp_check_output_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *qo_gbp_has_name_or_agg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static bool qo_gbp_limit_reads_groups_in_key_order (PARSER_CONTEXT * parser, PT_NODE * query);
+static bool qo_gbp_check_term (PARSER_CONTEXT * parser, QO_GBP_ENV * env, PT_NODE * term, QO_GBP_MASK * maskp);
+static QO_GBP_MASK qo_gbp_term_mask (PARSER_CONTEXT * parser, QO_GBP_ENV * env, PT_NODE * term);
+static bool qo_gbp_analyze (PARSER_CONTEXT * parser, PT_NODE * query, QO_GBP_ENV * env);
+static bool qo_gbp_is_connected (QO_GBP_ENV * env, QO_GBP_MASK cmask);
+static bool qo_gbp_is_candidate (QO_GBP_ENV * env, QO_GBP_MASK cmask);
+static PT_NODE *qo_gbp_collect_needed_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *qo_gbp_needed_columns (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask);
+static bool qo_gbp_needed_is_image_equal (PT_NODE * needed);
+static bool qo_gbp_needed_has_key (QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed);
+static bool qo_gbp_can_remove_group_by (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed);
+static PT_NODE *qo_gbp_add_column (PARSER_CONTEXT * parser, QO_GBP_BUILD * build, PT_NODE * expr, bool group);
+static PT_NODE *qo_gbp_make_agg (PARSER_CONTEXT * parser, FUNC_CODE function, PT_NODE * arg);
+static PT_NODE *qo_gbp_cast_to (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * like);
+static PT_NODE *qo_gbp_widen_sum_arg (PARSER_CONTEXT * parser, PT_NODE * arg);
+static PT_NODE *qo_gbp_replace_agg_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *qo_gbp_replace_name_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *qo_gbp_relocate_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *qo_gbp_transform (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool remove_group_by);
+static bool qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, int t);
+static CLASS_STATS *qo_gbp_class_stats (PT_NODE * spec);
+static double qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name);
+static double qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term);
+static double qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k);
+static bool qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k);
+static DB_VALUE *qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name);
+static double qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK closer, int k);
+static bool qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed,
+				 bool remove_group_by);
+static bool qo_gbp_try (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool * remove_group_by);
+
+#define QO_GBP_BIT(i) ((QO_GBP_MASK) 1 << (i))
+
+/*
+ * qo_gbp_popcount () - the number of tables in a mask
+ */
+static int
+qo_gbp_popcount (QO_GBP_MASK mask)
+{
+  int n = 0;
+
+  while (mask)
+    {
+      mask &= mask - 1;
+      n++;
+    }
+  return n;
+}
+
+/*
+ * qo_gbp_spec_index () - the position of a spec of the block in its FROM, -1 for another spec
+ */
+static int
+qo_gbp_spec_index (QO_GBP_ENV * env, UINTPTR spec_id)
+{
+  int i;
+
+  for (i = 0; i < env->nspecs; i++)
+    {
+      if (env->specs[i]->info.spec.id == spec_id)
+	{
+	  return i;
+	}
+    }
+  return -1;
+}
+
+/*
+ * qo_gbp_check_expr_pre () - collect the tables an expression reads, and refuse what it cannot evaluate twice or
+ *			      somewhere else: a subquery, a method, a path, a column of another block, and the
+ *			      functions whose value depends on the row order or changes per call
+ */
+static PT_NODE *
+qo_gbp_check_expr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GBP_WALK *walk = (QO_GBP_WALK *) arg;
+  int idx;
+
+  if (walk->bad)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_METHOD_CALL:
+    case PT_DOT_:
+      walk->bad = true;
+      break;
+
+    case PT_FUNCTION:
+      if (node->info.function.analytic.is_analytic || node->info.function.function_type == PT_GROUPBY_NUM)
+	{
+	  walk->bad = true;
+	}
+      break;
+
+    case PT_NAME:
+      if (node->info.name.meta_class != PT_NORMAL)
+	{
+	  walk->bad = true;
+	  break;
+	}
+      idx = qo_gbp_spec_index (walk->env, node->info.name.spec_id);
+      if (idx < 0)
+	{
+	  walk->bad = true;
+	  break;
+	}
+      walk->mask |= QO_GBP_BIT (idx);
+      break;
+
+    case PT_EXPR:
+      switch (node->info.expr.op)
+	{
+	case PT_RAND:
+	case PT_RANDOM:
+	case PT_DRAND:
+	case PT_DRANDOM:
+	case PT_SYS_GUID:
+	case PT_UUID:
+	case PT_CURRENT_VALUE:
+	case PT_NEXT_VALUE:
+	case PT_INST_NUM:
+	case PT_ROWNUM:
+	case PT_ORDERBY_NUM:
+	case PT_LEVEL:
+	case PT_PRIOR:
+	case PT_CONNECT_BY_ROOT:
+	case PT_SYS_CONNECT_BY_PATH:
+	case PT_CONNECT_BY_ISLEAF:
+	case PT_CONNECT_BY_ISCYCLE:
+	case PT_DEFINE_VARIABLE:
+	case PT_EVALUATE_VARIABLE:
+	case PT_SLEEP:
+	  /* an argument copied into two partial aggregates (AVG) runs twice per row */
+	  walk->bad = true;
+	  break;
+	default:
+	  break;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (walk->bad)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_gbp_is_null_strict () - whether an aggregate argument is NULL whenever one of its columns is NULL: a column, or
+ *			      numeric arithmetic over at least one such operand (a NULL-extended row of an outer join
+ *			      must leave the aggregate as an unmatched row of the derived table does)
+ */
+static bool
+qo_gbp_is_null_strict (PT_NODE * node)
+{
+  if (node == NULL)
+    {
+      return false;
+    }
+
+  if (node->node_type == PT_NAME)
+    {
+      return true;
+    }
+
+  if (node->node_type != PT_EXPR || !PT_IS_NUMERIC_TYPE (node->type_enum))
+    {
+      return false;
+    }
+
+  switch (node->info.expr.op)
+    {
+    case PT_UNARY_MINUS:
+      return qo_gbp_is_null_strict (node->info.expr.arg1);
+    case PT_PLUS:
+    case PT_MINUS:
+    case PT_TIMES:
+    case PT_DIVIDE:
+      return qo_gbp_is_null_strict (node->info.expr.arg1) || qo_gbp_is_null_strict (node->info.expr.arg2);
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_gbp_exact_digits () - whether an aggregate argument evaluates without error on every row, and the digits and
+ *			    scale its exact value needs (0 digits for a value that is not a number).  The derived
+ *			    table evaluates the argument on the rows of C the join or the conditions of the other tables
+ *			    drop, which the block never evaluated it on: a column, a constant, and NUMERIC addition,
+ *			    subtraction and multiplication whose exact value fits a NUMERIC qualify; a division, a cast
+ *			    that may not fit, a function, or integer arithmetic that may overflow its type does not
+ */
+static bool
+qo_gbp_exact_digits (PARSER_CONTEXT * parser, PT_NODE * node, int *prec, int *scale)
+{
+  char str[NUMERIC_MAX_STRING_SIZE];
+  DB_VALUE *value;
+  const char *digit;
+  int p1, s1, p2, s2;
+
+  *prec = 0;
+  *scale = 0;
+
+  if (node->node_type == PT_NAME || node->node_type == PT_VALUE)
+    {
+      switch (node->type_enum)
+	{
+	case PT_TYPE_SMALLINT:
+	  *prec = DB_SMALLINT_PRECISION;
+	  return true;
+	case PT_TYPE_INTEGER:
+	  *prec = DB_INTEGER_PRECISION;
+	  return true;
+	case PT_TYPE_BIGINT:
+	  *prec = DB_BIGINT_PRECISION;
+	  return true;
+	case PT_TYPE_NUMERIC:
+	  if (node->node_type == PT_NAME)
+	    {
+	      if (node->data_type != NULL)
+		{
+		  *prec = node->data_type->info.data_type.precision;
+		  *scale = node->data_type->info.data_type.dec_precision;
+		}
+	      return *prec > 0;
+	    }
+	  /* a constant takes the digits of its value: one converted to NUMERIC carries the widest precision */
+	  value = pt_value_to_db (parser, node);
+	  if (value == NULL || DB_IS_NULL (value) || DB_VALUE_TYPE (value) != DB_TYPE_NUMERIC)
+	    {
+	      return false;
+	    }
+	  numeric_coerce_num_to_dec_str (value, str);
+	  *scale = DB_VALUE_SCALE (value);
+	  digit = (str[0] == '-') ? str + 1 : str;
+	  *prec = (int) strlen (digit);
+	  while (*prec > *scale && *digit == '0')
+	    {
+	      digit++;
+	      (*prec)--;
+	    }
+	  *prec = MAX (*prec, 1);
+	  return true;
+	default:
+	  /* read as it is (MIN, MAX, COUNT) */
+	  return true;
+	}
+    }
+
+  if (node->node_type != PT_EXPR || node->type_enum != PT_TYPE_NUMERIC)
+    {
+      return false;
+    }
+
+  switch (node->info.expr.op)
+    {
+    case PT_UNARY_MINUS:
+      return qo_gbp_exact_digits (parser, node->info.expr.arg1, prec, scale) && *prec > 0;
+
+    case PT_PLUS:
+    case PT_MINUS:
+    case PT_TIMES:
+      if (!qo_gbp_exact_digits (parser, node->info.expr.arg1, &p1, &s1) || p1 == 0
+	  || !qo_gbp_exact_digits (parser, node->info.expr.arg2, &p2, &s2) || p2 == 0)
+	{
+	  return false;
+	}
+      if (node->info.expr.op == PT_TIMES)
+	{
+	  *prec = p1 + p2;
+	  *scale = s1 + s2;
+	}
+      else
+	{
+	  *scale = MAX (s1, s2);
+	  *prec = MAX (p1 - s1, p2 - s2) + 1 + *scale;
+	}
+      return *prec <= DB_MAX_NUMERIC_PRECISION;
+
+    case PT_CAST:
+      /* a number cast to a NUMERIC with as many integer digits, and one more when rounding off its fraction may carry
+       * into them (999.99 to NUMERIC (4, 1) is 1000.0) */
+      if (!qo_gbp_exact_digits (parser, node->info.expr.arg1, &p1, &s1) || p1 == 0 || node->data_type == NULL)
+	{
+	  return false;
+	}
+      *prec = node->data_type->info.data_type.precision;
+      *scale = node->data_type->info.data_type.dec_precision;
+      return *prec > 0 && p1 - s1 + (s1 > *scale ? 1 : 0) <= *prec - *scale;
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_gbp_cannot_fail () - whether an aggregate argument evaluates without error on every row (qo_gbp_exact_digits ())
+ */
+static bool
+qo_gbp_cannot_fail (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  int prec, scale;
+
+  return qo_gbp_exact_digits (parser, node, &prec, &scale);
+}
+
+/*
+ * qo_gbp_is_image_equal () - whether two values of a column that compare equal are the same value, so that it does
+ *			      not matter which row of a group gives the group its value: no string collation that
+ *			      folds case, accents or trailing spaces, no time zone (PostgreSQL asks the same of an
+ *			      eager aggregation key, btequalimage)
+ */
+static bool
+qo_gbp_is_image_equal (PT_NODE * node)
+{
+  int coll;
+
+  switch (node->type_enum)
+    {
+    case PT_TYPE_SMALLINT:
+    case PT_TYPE_INTEGER:
+    case PT_TYPE_BIGINT:
+    case PT_TYPE_DATE:
+    case PT_TYPE_TIME:
+    case PT_TYPE_TIMESTAMP:
+    case PT_TYPE_DATETIME:
+      return true;
+
+    case PT_TYPE_NUMERIC:
+      /* a NUMERIC declared without a precision keeps the scale of each value (1.5 and 1.50) */
+      return node->data_type != NULL && node->data_type->info.data_type.precision > 0
+	&& node->data_type->info.data_type.precision <= DB_MAX_FIXED_NUMERIC_PRECISION;
+
+    case PT_TYPE_FLOAT:
+    case PT_TYPE_DOUBLE:
+    case PT_TYPE_MONETARY:
+      /* -0.0 equals 0.0, and a MONETARY compares its amount only, not its currency */
+      return false;
+
+    default:
+      break;
+    }
+
+  if (!PT_HAS_COLLATION (node->type_enum) || node->data_type == NULL
+      || prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
+    {
+      return false;
+    }
+
+  coll = node->data_type->info.data_type.collation_id;
+  return coll == LANG_COLL_ISO_BINARY || coll == LANG_COLL_UTF8_BINARY || coll == LANG_COLL_EUCKR_BINARY
+    || coll == LANG_COLL_BINARY;
+}
+
+/*
+ * qo_gbp_is_same_domain () - whether the two sides of a join equality compare as GROUP BY compares either of them:
+ *			      the same type and, for strings, the same collation, so no cast comes between them
+ */
+static bool
+qo_gbp_is_same_domain (PT_NODE * a, PT_NODE * b)
+{
+  if (a->type_enum != b->type_enum || !qo_gbp_is_image_equal (a) || !qo_gbp_is_image_equal (b))
+    {
+      return false;
+    }
+
+  if (PT_HAS_COLLATION (a->type_enum))
+    {
+      return a->data_type->info.data_type.collation_id == b->data_type->info.data_type.collation_id;
+    }
+
+  return true;
+}
+
+/*
+ * qo_gbp_name_is_grouped () - whether a column the block reads outside an aggregate keeps one value per group: it is
+ *			       a GROUP BY column, or a key of its table is (see qo_remove_useless_groupby_columns ())
+ */
+static bool
+qo_gbp_name_is_grouped (QO_GBP_ENV * env, PT_NODE * name)
+{
+  PT_NODE *group_by = env->query->info.query.q.select.group_by, *group, *col, *spec;
+  DB_OBJECT *classop = NULL;
+  SM_CLASS_CONSTRAINT *cons;
+  int idx;
+
+  for (group = group_by; group != NULL; group = group->next)
+    {
+      col = group->info.sort_spec.expr;
+      if (col->node_type == PT_NAME && col->info.name.spec_id == name->info.name.spec_id
+	  && intl_identifier_casecmp (col->info.name.original, name->info.name.original) == 0)
+	{
+	  return true;
+	}
+    }
+
+  idx = qo_gbp_spec_index (env, name->info.name.spec_id);
+  if (idx < 0 || group_by == NULL)
+    {
+      return false;
+    }
+
+  spec = env->specs[idx];
+  PT_SPEC_GET_DB_OBJECT (spec, classop);
+  if (classop == NULL)
+    {
+      return false;
+    }
+
+  for (cons = sm_class_constraints (classop); cons != NULL; cons = cons->next)
+    {
+      if (qo_is_row_identifying_key (cons) && qo_groupby_has_key (group_by, spec->info.spec.id, cons))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_gbp_check_output_pre () - check an item of the select list, the HAVING or the ORDER BY: the aggregates are
+ *				re-aggregated, and the columns outside them must keep one value per group
+ */
+static PT_NODE *
+qo_gbp_check_output_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GBP_WALK *walk = (QO_GBP_WALK *) arg;
+  QO_GBP_WALK arg_walk;
+  PT_NODE *agg_arg;
+  FUNC_CODE function;
+
+  /* PT_LIST_WALK set on an aggregate before is still in force when the walk reaches the next conjunct or operand */
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (walk->bad)
+    {
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  if (node->node_type == PT_FUNCTION && node->info.function.function_type == PT_GROUPBY_NUM)
+    {
+      /* LIMIT over the groups counts the groups of the block, which keeps its GROUP BY for it */
+      walk->env->has_groupby_num = true;
+      return node;
+    }
+
+  if (pt_is_aggregate_function (parser, node))
+    {
+      /* the aggregate is replaced as a whole: its argument is not read outside it */
+      *continue_walk = PT_LIST_WALK;
+      walk->naggs++;
+
+      function = node->info.function.function_type;
+      /* COUNT (*) leaves all_or_distinct unset (csql_grammar.y) */
+      if ((function != PT_COUNT_STAR && node->info.function.all_or_distinct != PT_ALL)
+	  || node->info.function.order_by != NULL
+	  || (function != PT_SUM && function != PT_COUNT && function != PT_COUNT_STAR && function != PT_AVG
+	      && function != PT_MIN && function != PT_MAX))
+	{
+	  walk->bad = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+
+      if (function == PT_COUNT_STAR)
+	{
+	  return node;
+	}
+
+      agg_arg = node->info.function.arg_list;
+      if (agg_arg == NULL || agg_arg->next != NULL)
+	{
+	  walk->bad = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+
+      arg_walk.env = walk->env;
+      arg_walk.mask = 0;
+      arg_walk.naggs = 0;
+      arg_walk.has_name_outside_agg = false;
+      arg_walk.bad = false;
+      (void) parser_walk_tree (parser, agg_arg, qo_gbp_check_expr_pre, &arg_walk, NULL, NULL);
+
+      /* an argument over several tables (SUM (a.x * b.y)) has no table to be grouped with; an argument that may raise
+       * an error is evaluated by the derived table on rows the block drops (qo_gbp_exact_digits ()) */
+      if (arg_walk.bad || qo_gbp_popcount (arg_walk.mask) > 1 || !qo_gbp_cannot_fail (parser, agg_arg))
+	{
+	  walk->bad = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+
+      /* AVG adds in DOUBLE over a NUMERIC or a floating argument: partial sums of another order would round
+       * differently; over integers the sum is exact */
+      if (function == PT_AVG && agg_arg->type_enum != PT_TYPE_SMALLINT && agg_arg->type_enum != PT_TYPE_INTEGER
+	  && agg_arg->type_enum != PT_TYPE_BIGINT)
+	{
+	  walk->bad = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+
+      /* SUM over FLOAT adds in DOUBLE and casts the total: a partial sum cast to FLOAT would round, or overflow
+       * where the total does not; a partial sum of DOUBLE over rows the block drops may overflow.  A partial sum of
+       * integers is taken in a wider type (qo_gbp_widen_sum_arg ()).  A partial sum of NUMERIC is rounded to the
+       * digits of a NUMERIC only past them, where the block's sum also rounds as its rows come and a hash GROUP BY
+       * rounds the partial sum it spills (qdata_sum_acc_flatten_for_spill ()) */
+      if (function == PT_SUM && agg_arg->type_enum != PT_TYPE_SMALLINT && agg_arg->type_enum != PT_TYPE_INTEGER
+	  && agg_arg->type_enum != PT_TYPE_BIGINT && agg_arg->type_enum != PT_TYPE_NUMERIC)
+	{
+	  walk->bad = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+
+      /* MIN and MAX of values that compare equal return the first one met: partial results met in another order
+       * would return another */
+      if ((function == PT_MIN || function == PT_MAX) && !qo_gbp_is_image_equal (agg_arg))
+	{
+	  walk->bad = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+
+      walk->env->at_mask |= arg_walk.mask;
+      if (!qo_gbp_is_null_strict (agg_arg))
+	{
+	  walk->env->args_null_strict = false;
+	}
+      return node;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_NAME:
+      walk->has_name_outside_agg = true;
+      if (node->info.name.meta_class != PT_NORMAL || !qo_gbp_name_is_grouped (walk->env, node))
+	{
+	  walk->bad = true;
+	}
+      break;
+
+    default:
+      {
+	/* the same refusals as the expressions moved, for what is left around the aggregates */
+	QO_GBP_WALK tmp = *walk;
+	int cw = PT_CONTINUE_WALK;
+
+	(void) qo_gbp_check_expr_pre (parser, node, &tmp, &cw);
+	if (tmp.bad && node->node_type != PT_NAME)
+	  {
+	    walk->bad = true;
+	  }
+      }
+      break;
+    }
+
+  if (walk->bad)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_gbp_has_name_or_agg_pre () - find a column or an aggregate in a tree
+ */
+static PT_NODE *
+qo_gbp_has_name_or_agg_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+
+  if (node->node_type == PT_NAME || pt_is_aggregate_function (parser, node) || PT_IS_QUERY_NODE_TYPE (node->node_type)
+      || node->node_type == PT_METHOD_CALL || node->node_type == PT_DOT_)
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_gbp_limit_reads_groups_in_key_order () - whether the block limits its groups so that it may stop after the
+ *					      first ones in the order of the grouping key (GROUP BY skip over an
+ *					      index), or limits them by more than their count: a LIMIT over groups
+ *					      not ordered first by an aggregate, a groupby_num (), or an ORDERBY_NUM
+ *					      () condition that reads a column or an aggregate
+ */
+static bool
+qo_gbp_limit_reads_groups_in_key_order (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *order, *item;
+  bool found = false;
+  int i;
+
+  if (query->info.query.orderby_for == NULL && query->info.query.limit == NULL)
+    {
+      return false;
+    }
+
+  (void) parser_walk_tree (parser, query->info.query.orderby_for, qo_gbp_has_name_or_agg_pre, &found, NULL, NULL);
+  if (found)
+    {
+      return true;
+    }
+
+  /* the groups are read whole when the first sort key is an aggregate (TPC-H Q10: ORDER BY revenue DESC LIMIT 20) */
+  order = query->info.query.order_by;
+  if (order == NULL || order->node_type != PT_SORT_SPEC || order->info.sort_spec.pos_descr.pos_no <= 0)
+    {
+      return true;
+    }
+  for (item = query->info.query.q.select.list, i = 1; item != NULL && i < order->info.sort_spec.pos_descr.pos_no;
+       item = item->next, i++)
+    {
+      ;
+    }
+  if (item == NULL)
+    {
+      return true;
+    }
+
+  return !pt_has_aggregate (parser, item);
+}
+
+/*
+ * qo_gbp_check_term () - check a conjunct of the WHERE or of an ON: AND only, and a join of two tables is an equality
+ *			  of their columns in the same domain
+ *   return: false if the block cannot be rewritten
+ *   maskp(out): the tables the term reads
+ */
+static bool
+qo_gbp_check_term (PARSER_CONTEXT * parser, QO_GBP_ENV * env, PT_NODE * term, QO_GBP_MASK * maskp)
+{
+  QO_GBP_WALK walk;
+  PT_NODE *arg1, *arg2;
+
+  if (term->or_next != NULL || (term->node_type == PT_EXPR && term->info.expr.op == PT_OR))
+    {
+      return false;
+    }
+
+  walk.env = env;
+  walk.mask = 0;
+  walk.naggs = 0;
+  walk.has_name_outside_agg = false;
+  walk.bad = false;
+  (void) parser_walk_tree (parser, term, qo_gbp_check_expr_pre, &walk, NULL, NULL);
+  if (walk.bad)
+    {
+      return false;
+    }
+
+  *maskp = walk.mask;
+
+  if (qo_gbp_popcount (walk.mask) <= 1)
+    {
+      return true;
+    }
+
+  if (qo_gbp_popcount (walk.mask) > 2 || term->node_type != PT_EXPR || term->info.expr.op != PT_EQ)
+    {
+      return false;
+    }
+
+  arg1 = term->info.expr.arg1;
+  arg2 = term->info.expr.arg2;
+  if (arg1 == NULL || arg2 == NULL || arg1->node_type != PT_NAME || arg2->node_type != PT_NAME
+      || !qo_gbp_is_same_domain (arg1, arg2))
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * qo_gbp_term_mask () - the tables a checked term reads
+ */
+static QO_GBP_MASK
+qo_gbp_term_mask (PARSER_CONTEXT * parser, QO_GBP_ENV * env, PT_NODE * term)
+{
+  QO_GBP_WALK walk;
+  PT_NODE *next = term->next;
+
+  walk.env = env;
+  walk.mask = 0;
+  walk.naggs = 0;
+  walk.has_name_outside_agg = false;
+  walk.bad = false;
+  term->next = NULL;
+  (void) parser_walk_tree (parser, term, qo_gbp_check_expr_pre, &walk, NULL, NULL);
+  term->next = next;
+
+  return walk.mask;
+}
+
+/*
+ * qo_gbp_analyze () - check that a block may take the rewrite and find which tables its derived table may group
+ *   return: false if the block is left as it is
+ */
+static bool
+qo_gbp_analyze (PARSER_CONTEXT * parser, PT_NODE * query, QO_GBP_ENV * env)
+{
+  PT_NODE *spec, *term, *next, *item;
+  QO_GBP_WALK walk;
+  QO_GBP_MASK mask, where_ref_mask = 0, on_ref_mask = 0, a, b;
+  int i, j, k;
+  bool has_join_edge;
+
+  memset (env, 0, sizeof (QO_GBP_ENV));
+  env->query = query;
+  env->args_null_strict = true;
+
+  if (query->node_type != PT_SELECT || query->info.query.q.select.flavor != PT_USER_SELECT)
+    {
+      return false;
+    }
+
+  if ((query->info.query.q.select.hint & ~QO_GBP_ALLOWED_HINTS) != 0 || query->info.query.correlation_level != 0
+      || query->info.query.q.select.connect_by != NULL || query->info.query.q.select.start_with != NULL
+      || query->info.query.q.select.after_cb_filter != NULL || query->info.query.upd_del_class_cnt > 0
+      || query->info.query.scan_op_type != S_SELECT || query->info.query.oids_included != 0
+      || query->info.query.flag.is_insert_select || query->info.query.flag.single_tuple
+      || query->info.query.is_subquery == PT_IS_CTE_REC_SUBQUERY || query->flag.is_system_generated_stmt
+      || query->info.query.q.select.using_index != NULL)
+    {
+      return false;
+    }
+
+  if (!PT_SELECT_INFO_IS_FLAGED (query, PT_SELECT_INFO_HAS_AGG) || pt_has_analytic (parser, query)
+      || (query->info.query.q.select.group_by != NULL && query->info.query.q.select.group_by->flag.with_rollup))
+    {
+      return false;
+    }
+
+  /* FROM: tables only, joined in the WHERE or by LEFT / RIGHT OUTER JOIN */
+  for (spec = query->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      if (env->nspecs >= QO_GBP_MAX_SPECS || spec->node_type != PT_SPEC || spec->info.spec.derived_table != NULL
+	  || PT_SPEC_IS_CTE (spec) || spec->info.spec.entity_name == NULL || spec->info.spec.only_all == PT_ALL
+	  || spec->info.spec.path_entities != NULL || spec->info.spec.meta_class == PT_META_CLASS
+	  || spec->info.spec.flat_entity_list == NULL || spec->info.spec.flat_entity_list->next != NULL)
+	{
+	  return false;
+	}
+
+      switch (spec->info.spec.join_type)
+	{
+	case PT_JOIN_NONE:
+	case PT_JOIN_CROSS:
+	case PT_JOIN_LEFT_OUTER:
+	case PT_JOIN_RIGHT_OUTER:
+	  break;
+	case PT_JOIN_INNER:
+	  if (spec->info.spec.on_cond != NULL)
+	    {
+	      return false;
+	    }
+	  break;
+	default:
+	  return false;
+	}
+
+      env->specs[env->nspecs++] = spec;
+    }
+
+  if (env->nspecs < 2)
+    {
+      return false;
+    }
+
+  /* select list, HAVING, ORDER BY: one aggregate per item and nothing that is not grouped beside it */
+  for (item = query->info.query.q.select.list; item != NULL; item = item->next)
+    {
+      next = item->next;
+      item->next = NULL;
+      walk.env = env;
+      walk.mask = 0;
+      walk.naggs = 0;
+      walk.has_name_outside_agg = false;
+      walk.bad = false;
+      (void) parser_walk_tree (parser, item, qo_gbp_check_output_pre, &walk, NULL, NULL);
+      item->next = next;
+      if (walk.bad || walk.naggs > 1 || (walk.naggs == 1 && walk.has_name_outside_agg))
+	{
+	  return false;
+	}
+    }
+
+  walk.env = env;
+  walk.mask = 0;
+  walk.naggs = 0;
+  walk.has_name_outside_agg = false;
+  walk.bad = false;
+  (void) parser_walk_tree (parser, query->info.query.q.select.having, qo_gbp_check_output_pre, &walk, NULL, NULL);
+  (void) parser_walk_tree (parser, query->info.query.order_by, qo_gbp_check_output_pre, &walk, NULL, NULL);
+  if (walk.bad)
+    {
+      return false;
+    }
+
+  /* a block that may stop after its first groups reads only the rows of C they hold, where the derived table groups
+   * all of C first */
+  if (env->has_groupby_num || qo_gbp_limit_reads_groups_in_key_order (parser, query))
+    {
+      return false;
+    }
+
+  for (item = query->info.query.q.select.group_by; item != NULL; item = item->next)
+    {
+      /* the group takes its value from one of its rows, met in another order once the plan changes */
+      if (item->info.sort_spec.expr == NULL || item->info.sort_spec.expr->node_type != PT_NAME
+	  || qo_gbp_spec_index (env, item->info.sort_spec.expr->info.name.spec_id) < 0
+	  || !qo_gbp_is_image_equal (item->info.sort_spec.expr))
+	{
+	  return false;
+	}
+    }
+
+  if (env->at_mask == 0)
+    {
+      /* only COUNT (*): grouping a table without aggregate argument would need its count multiplied into the others */
+      return false;
+    }
+
+  /* WHERE */
+  for (term = query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      next = term->next;
+      term->next = NULL;
+      if (!qo_gbp_check_term (parser, env, term, &mask))
+	{
+	  term->next = next;
+	  return false;
+	}
+      term->next = next;
+
+      where_ref_mask |= mask;
+      if (qo_gbp_popcount (mask) == 2)
+	{
+	  i = qo_gbp_spec_index (env, term->info.expr.arg1->info.name.spec_id);
+	  j = qo_gbp_spec_index (env, term->info.expr.arg2->info.name.spec_id);
+	  env->adj[i] |= QO_GBP_BIT (j);
+	  env->adj[j] |= QO_GBP_BIT (i);
+	  env->edge[i] |= QO_GBP_BIT (j);
+	  env->edge[j] |= QO_GBP_BIT (i);
+	}
+    }
+
+  /* the tables joined in the WHERE, and the null-supplying tables, that C may take */
+  for (k = 0; k < env->nspecs; k++)
+    {
+      spec = env->specs[k];
+
+      if (spec->info.spec.join_type != PT_JOIN_LEFT_OUTER && spec->info.spec.join_type != PT_JOIN_RIGHT_OUTER)
+	{
+	  if (spec->info.spec.on_cond == NULL)
+	    {
+	      env->inner_mask |= QO_GBP_BIT (k);
+	    }
+	  continue;
+	}
+
+      if (spec->info.spec.join_type == PT_JOIN_RIGHT_OUTER && k != 1)
+	{
+	  /* every table before it is null-supplying: only a single one is handled */
+	  return false;
+	}
+
+      /* a LEFT OUTER JOIN supplies NULL for its own table, a RIGHT OUTER JOIN for the table before it */
+      a = (spec->info.spec.join_type == PT_JOIN_LEFT_OUTER) ? QO_GBP_BIT (k) : QO_GBP_BIT (0);
+      has_join_edge = false;
+
+      for (term = spec->info.spec.on_cond; term != NULL; term = term->next)
+	{
+	  next = term->next;
+	  term->next = NULL;
+	  if (!qo_gbp_check_term (parser, env, term, &mask))
+	    {
+	      term->next = next;
+	      return false;
+	    }
+	  term->next = next;
+
+	  b = mask & ~a;
+	  on_ref_mask |= b;
+	  if ((mask & a) && b)
+	    {
+	      /* an equality between the null-supplying table and one table of the other side */
+	      i = qo_gbp_spec_index (env, term->info.expr.arg1->info.name.spec_id);
+	      j = qo_gbp_spec_index (env, term->info.expr.arg2->info.name.spec_id);
+	      env->edge[i] |= QO_GBP_BIT (j);
+	      env->edge[j] |= QO_GBP_BIT (i);
+	      has_join_edge = true;
+	    }
+	}
+
+      /* a WHERE term over it reads it after the join, NULL-extended */
+      if (has_join_edge && !(where_ref_mask & a))
+	{
+	  env->nullable_mask |= a;
+	}
+      if (spec->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	{
+	  env->inner_mask &= ~QO_GBP_BIT (0);
+	}
+    }
+
+  /* a table an ON names besides its own null-supplying table must stay where the ON is */
+  env->inner_mask &= ~on_ref_mask;
+  env->nullable_mask &= ~on_ref_mask;
+
+  return true;
+}
+
+/*
+ * qo_gbp_is_connected () - whether the tables of C are joined to each other by equalities in the WHERE
+ */
+static bool
+qo_gbp_is_connected (QO_GBP_ENV * env, QO_GBP_MASK cmask)
+{
+  QO_GBP_MASK reached, prev;
+  int i;
+
+  for (i = 0; i < env->nspecs && !(cmask & QO_GBP_BIT (i)); i++)
+    {
+      ;
+    }
+  if (i == env->nspecs)
+    {
+      return false;
+    }
+
+  reached = QO_GBP_BIT (i);
+  do
+    {
+      prev = reached;
+      for (i = 0; i < env->nspecs; i++)
+	{
+	  if (reached & QO_GBP_BIT (i))
+	    {
+	      reached |= env->adj[i] & cmask;
+	    }
+	}
+    }
+  while (reached != prev);
+
+  return reached == cmask;
+}
+
+/*
+ * qo_gbp_is_candidate () - whether a set of tables may be grouped before the join
+ */
+static bool
+qo_gbp_is_candidate (QO_GBP_ENV * env, QO_GBP_MASK cmask)
+{
+  QO_GBP_MASK all = (QO_GBP_MASK) ((1ULL << env->nspecs) - 1), other = 0;
+  int i;
+
+  if ((cmask & env->at_mask) != env->at_mask || cmask == all || cmask == 0)
+    {
+      return false;
+    }
+
+  if (qo_gbp_popcount (cmask) == 1 && (cmask & env->nullable_mask))
+    {
+      if (!env->args_null_strict)
+	{
+	  return false;
+	}
+    }
+  else if ((cmask & env->inner_mask) != cmask || !qo_gbp_is_connected (env, cmask))
+    {
+      return false;
+    }
+
+  /* joined to the rest by an equality, which gives the derived table its grouping key */
+  for (i = 0; i < env->nspecs; i++)
+    {
+      if (cmask & QO_GBP_BIT (i))
+	{
+	  other |= env->edge[i] & ~cmask;
+	}
+    }
+
+  return other != 0;
+}
+
+/*
+ * qo_gbp_collect_needed_pre () - collect the columns of C read outside the aggregates
+ */
+static PT_NODE *
+qo_gbp_collect_needed_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GBP_BUILD *build = (QO_GBP_BUILD *) arg;
+  PT_NODE *col;
+  int idx;
+
+  /* PT_LIST_WALK set on an aggregate before is still in force when the walk reaches the next conjunct or operand */
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (pt_is_aggregate_function (parser, node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  if (node->node_type != PT_NAME)
+    {
+      return node;
+    }
+
+  idx = qo_gbp_spec_index (build->env, node->info.name.spec_id);
+  if (idx < 0 || !(build->cmask & QO_GBP_BIT (idx)))
+    {
+      return node;
+    }
+
+  for (col = build->needed; col != NULL; col = col->next)
+    {
+      if (col->info.name.spec_id == node->info.name.spec_id
+	  && intl_identifier_casecmp (col->info.name.original, node->info.name.original) == 0)
+	{
+	  return node;
+	}
+    }
+
+  col = parser_copy_tree (parser, node);
+  if (col == NULL)
+    {
+      build->failed = true;
+      return node;
+    }
+  build->needed = parser_append_node (col, build->needed);
+
+  return node;
+}
+
+/*
+ * qo_gbp_needed_columns () - the columns of C the block reads outside the aggregates and outside the terms that move
+ *			      into the derived table: they become its grouping key
+ */
+static PT_NODE *
+qo_gbp_needed_columns (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask)
+{
+  QO_GBP_BUILD build;
+  PT_NODE *query = env->query, *term, *next;
+  int k;
+
+  memset (&build, 0, sizeof (build));
+  build.env = env;
+  build.cmask = cmask;
+
+#define QO_GBP_COLLECT(tree) \
+  (void) parser_walk_tree (parser, (tree), qo_gbp_collect_needed_pre, &build, NULL, NULL)
+
+  /* the group by first, so that the derived table groups in the order the block does */
+  QO_GBP_COLLECT (query->info.query.q.select.group_by);
+  QO_GBP_COLLECT (query->info.query.q.select.list);
+  QO_GBP_COLLECT (query->info.query.q.select.having);
+  QO_GBP_COLLECT (query->info.query.order_by);
+
+  for (term = query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if ((qo_gbp_term_mask (parser, env, term) & ~cmask) != 0)
+	{
+	  next = term->next;
+	  term->next = NULL;
+	  QO_GBP_COLLECT (term);
+	  term->next = next;
+	}
+    }
+
+  for (k = 0; k < env->nspecs; k++)
+    {
+      for (term = env->specs[k]->info.spec.on_cond; term != NULL; term = term->next)
+	{
+	  if ((qo_gbp_term_mask (parser, env, term) & ~cmask) != 0)
+	    {
+	      next = term->next;
+	      term->next = NULL;
+	      QO_GBP_COLLECT (term);
+	      term->next = next;
+	    }
+	}
+    }
+
+#undef QO_GBP_COLLECT
+
+  if (build.failed)
+    {
+      parser_free_tree (parser, build.needed);
+      return NULL;
+    }
+
+  return build.needed;
+}
+
+/*
+ * qo_gbp_needed_is_image_equal () - whether every grouping column of the derived table is (qo_gbp_is_image_equal ())
+ */
+static bool
+qo_gbp_needed_is_image_equal (PT_NODE * needed)
+{
+  PT_NODE *col;
+
+  for (col = needed; col != NULL; col = col->next)
+    {
+      if (!qo_gbp_is_image_equal (col))
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * qo_gbp_needed_has_key () - whether every table of C is grouped on one of its keys: a row of their join is then a
+ *			      group of its own, and the grouping folds nothing
+ */
+static bool
+qo_gbp_needed_has_key (QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed)
+{
+  PT_NODE *spec, *col;
+  DB_OBJECT *classop;
+  SM_CLASS_CONSTRAINT *cons;
+  int i, k;
+
+  for (k = 0; k < env->nspecs; k++)
+    {
+      if (!(cmask & QO_GBP_BIT (k)))
+	{
+	  continue;
+	}
+
+      spec = env->specs[k];
+      classop = NULL;
+      PT_SPEC_GET_DB_OBJECT (spec, classop);
+      if (classop == NULL)
+	{
+	  return false;
+	}
+
+      for (cons = sm_class_constraints (classop); cons != NULL; cons = cons->next)
+	{
+	  if (!qo_is_row_identifying_key (cons))
+	    {
+	      continue;
+	    }
+
+	  for (i = 0; cons->attributes[i] != NULL; i++)
+	    {
+	      for (col = needed; col != NULL; col = col->next)
+		{
+		  if (col->info.name.spec_id == spec->info.spec.id
+		      && intl_identifier_casecmp (col->info.name.original, cons->attributes[i]->header.name) == 0)
+		    {
+		      break;
+		    }
+		}
+	      if (col == NULL)
+		{
+		  break;
+		}
+	    }
+
+	  if (cons->attributes[i] == NULL)
+	    {
+	      break;
+	    }
+	}
+
+      if (cons == NULL)
+	{
+	  /* this table has a row of its own in more than one group's join rows */
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/*
+ * qo_gbp_can_remove_group_by () - whether the block, once C is grouped, meets one row per group: every table left is
+ *				   fixed by the GROUP BY columns, through a key of it whose columns are fixed, or
+ *				   for the derived table through its grouping key, a column being fixed by an
+ *				   equality with a fixed one or by a key of its table (C's tables included: their rows
+ *				   vary inside a group, but a column fixed by their key does not)
+ */
+static bool
+qo_gbp_can_remove_group_by (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed)
+{
+  PT_NODE *query = env->query, *group, *term, *col, *fixed = NULL, *a1, *a2, *spec;
+  QO_GBP_MASK determined = 0, all = (QO_GBP_MASK) ((1ULL << env->nspecs) - 1);
+  DB_OBJECT *classop;
+  SM_CLASS_CONSTRAINT *cons;
+  bool changed, ok, dquery_fixed = false;
+  int i, k, idx1;
+
+#define QO_GBP_IS_FIXED(col_) \
+  (((idx1 = qo_gbp_spec_index (env, (col_)->info.name.spec_id)) >= 0 && (determined & QO_GBP_BIT (idx1))) \
+   || pt_find_name (parser, (col_), fixed) != NULL)
+
+  if (query->info.query.q.select.group_by == NULL || query->info.query.q.select.having != NULL
+      || query->info.query.order_by == NULL || env->has_groupby_num)
+    {
+      /* without ORDER BY the GROUP BY gives the output its order */
+      return false;
+    }
+
+  for (k = 0; k < env->nspecs; k++)
+    {
+      if (env->specs[k]->info.spec.join_type == PT_JOIN_LEFT_OUTER
+	  || env->specs[k]->info.spec.join_type == PT_JOIN_RIGHT_OUTER)
+	{
+	  return false;
+	}
+    }
+
+  for (group = query->info.query.q.select.group_by; group != NULL; group = group->next)
+    {
+      fixed = parser_append_node (parser_copy_tree (parser, group->info.sort_spec.expr), fixed);
+    }
+
+  do
+    {
+      changed = false;
+
+      /* the tables fixed through a key, C through its grouping key */
+      for (k = 0; k < env->nspecs; k++)
+	{
+	  if (determined & QO_GBP_BIT (k))
+	    {
+	      continue;
+	    }
+
+	  spec = env->specs[k];
+	  classop = NULL;
+	  PT_SPEC_GET_DB_OBJECT (spec, classop);
+	  if (classop == NULL)
+	    {
+	      continue;
+	    }
+
+	  for (cons = sm_class_constraints (classop); cons != NULL; cons = cons->next)
+	    {
+	      if (!qo_is_row_identifying_key (cons))
+		{
+		  continue;
+		}
+
+	      for (i = 0; cons->attributes[i] != NULL; i++)
+		{
+		  for (col = fixed; col != NULL; col = col->next)
+		    {
+		      if (col->info.name.spec_id == spec->info.spec.id
+			  && intl_identifier_casecmp (col->info.name.original, cons->attributes[i]->header.name) == 0)
+			{
+			  break;
+			}
+		    }
+		  if (col == NULL)
+		    {
+		      break;
+		    }
+		}
+
+	      if (cons->attributes[i] == NULL)
+		{
+		  determined |= QO_GBP_BIT (k);
+		  changed = true;
+		  break;
+		}
+	    }
+	}
+
+      /* the derived table meets one row per group once its grouping key is fixed */
+      if (!dquery_fixed)
+	{
+	  ok = true;
+	  for (col = needed; col != NULL && ok; col = col->next)
+	    {
+	      ok = QO_GBP_IS_FIXED (col);
+	    }
+	  if (ok)
+	    {
+	      dquery_fixed = true;
+	      changed = true;
+	    }
+	}
+
+      /* a column equal to a fixed one is fixed */
+      for (term = query->info.query.q.select.where; term != NULL; term = term->next)
+	{
+	  if (term->node_type != PT_EXPR || term->info.expr.op != PT_EQ)
+	    {
+	      continue;
+	    }
+	  a1 = term->info.expr.arg1;
+	  a2 = term->info.expr.arg2;
+	  /* a column fixes another only if they compare as the same values (FLOAT = INTEGER does not) */
+	  if (a1->node_type != PT_NAME || a2->node_type != PT_NAME || !qo_gbp_is_same_domain (a1, a2))
+	    {
+	      continue;
+	    }
+	  if (QO_GBP_IS_FIXED (a1) && !QO_GBP_IS_FIXED (a2))
+	    {
+	      fixed = parser_append_node (parser_copy_tree (parser, a2), fixed);
+	      changed = true;
+	    }
+	  else if (QO_GBP_IS_FIXED (a2) && !QO_GBP_IS_FIXED (a1))
+	    {
+	      fixed = parser_append_node (parser_copy_tree (parser, a1), fixed);
+	      changed = true;
+	    }
+	}
+    }
+  while (changed && !(dquery_fixed && (determined & ~cmask) == (all & ~cmask)));
+
+#undef QO_GBP_IS_FIXED
+
+  parser_free_tree (parser, fixed);
+
+  /* the tables of C may vary inside a group of the derived table: what is fixed is its grouping key */
+  return dquery_fixed && (determined & ~cmask) == (all & ~cmask);
+}
+
+/*
+ * qo_gbp_add_column () - add a column to the derived table's select list, and its GROUP BY for a grouping column
+ *   return: a name of the block for the new column
+ */
+static PT_NODE *
+qo_gbp_add_column (PARSER_CONTEXT * parser, QO_GBP_BUILD * build, PT_NODE * expr, bool group)
+{
+  PT_NODE *attr, *sort, *range = build->dspec->info.spec.range_var;
+
+  if (expr == NULL)
+    {
+      build->failed = true;
+      return NULL;
+    }
+
+  build->ncols++;
+  build->dquery->info.query.q.select.list = parser_append_node (expr, build->dquery->info.query.q.select.list);
+
+  attr = pt_name (parser, mq_generate_name (parser, "gbp_a", &build->seq));
+  if (attr == NULL)
+    {
+      build->failed = true;
+      return NULL;
+    }
+  attr->info.name.meta_class = PT_NORMAL;
+  attr->info.name.resolved = range->info.name.original;
+  attr->info.name.spec_id = build->dspec->info.spec.id;
+  attr->type_enum = expr->type_enum;
+  attr->data_type = parser_copy_tree (parser, expr->data_type);
+  PT_NAME_INFO_SET_FLAG (attr, PT_NAME_GENERATED_DERIVED_SPEC);
+  build->dspec->info.spec.as_attr_list = parser_append_node (attr, build->dspec->info.spec.as_attr_list);
+
+  if (group)
+    {
+      sort = parser_new_node (parser, PT_SORT_SPEC);
+      if (sort == NULL)
+	{
+	  build->failed = true;
+	  return NULL;
+	}
+      sort->info.sort_spec.expr = parser_copy_tree (parser, expr);
+      sort->info.sort_spec.asc_or_desc = PT_ASC;
+      sort->info.sort_spec.pos_descr.pos_no = build->ncols;
+      sort->info.sort_spec.pos_descr.dom = pt_xasl_node_to_domain (parser, expr);
+      build->dquery->info.query.q.select.group_by =
+	parser_append_node (sort, build->dquery->info.query.q.select.group_by);
+    }
+
+  return parser_copy_tree (parser, attr);
+}
+
+/*
+ * qo_gbp_make_agg () - a new aggregate function over an argument, typed
+ */
+static PT_NODE *
+qo_gbp_make_agg (PARSER_CONTEXT * parser, FUNC_CODE function, PT_NODE * arg)
+{
+  PT_NODE *agg;
+
+  agg = parser_new_node (parser, PT_FUNCTION);
+  if (agg == NULL)
+    {
+      return NULL;
+    }
+  agg->info.function.function_type = function;
+  agg->info.function.all_or_distinct = PT_ALL;
+  agg->info.function.arg_list = arg;
+
+  return pt_semantic_type (parser, agg, NULL);
+}
+
+/*
+ * qo_gbp_cast_to () - cast an expression to the type of the aggregate it replaces, when it differs
+ */
+static PT_NODE *
+qo_gbp_cast_to (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE * like)
+{
+  int prec = 0, scale = 0;
+
+  if (expr == NULL)
+    {
+      return NULL;
+    }
+
+  expr = pt_semantic_type (parser, expr, NULL);
+  if (expr == NULL || pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  if (expr->type_enum == like->type_enum
+      && (expr->data_type == NULL ? like->data_type == NULL
+	  : (like->data_type != NULL
+	     && expr->data_type->info.data_type.precision == like->data_type->info.data_type.precision
+	     && expr->data_type->info.data_type.dec_precision == like->data_type->info.data_type.dec_precision)))
+    {
+      return expr;
+    }
+
+  if (like->data_type != NULL)
+    {
+      prec = like->data_type->info.data_type.precision;
+      scale = like->data_type->info.data_type.dec_precision;
+    }
+
+  expr = pt_wrap_with_cast_op (parser, expr, like->type_enum, prec, scale, like->data_type);
+  if (expr == NULL)
+    {
+      return NULL;
+    }
+
+  return pt_semantic_type (parser, expr, NULL);
+}
+
+/*
+ * qo_gbp_widen_sum_arg () - the argument of a partial sum, cast to a type its sum over any rows fits when it is an
+ *			     integer: the derived table also adds the rows the block drops, so a partial sum may pass
+ *			     the range where the block's does not
+ */
+static PT_NODE *
+qo_gbp_widen_sum_arg (PARSER_CONTEXT * parser, PT_NODE * arg)
+{
+  switch (arg->type_enum)
+    {
+    case PT_TYPE_SMALLINT:
+    case PT_TYPE_INTEGER:
+      return pt_wrap_with_cast_op (parser, arg, PT_TYPE_BIGINT, 0, 0, NULL);
+    case PT_TYPE_BIGINT:
+      return pt_wrap_with_cast_op (parser, arg, PT_TYPE_NUMERIC, DB_MAX_NUMERIC_PRECISION, 0, NULL);
+    default:
+      return arg;
+    }
+}
+
+/*
+ * qo_gbp_replace_agg_post () - replace an aggregate of the block by the re-aggregation of the partial one(s) the
+ *				derived table computes
+ */
+static PT_NODE *
+qo_gbp_replace_agg_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GBP_BUILD *build = (QO_GBP_BUILD *) arg;
+  PT_NODE *agg_arg, *s, *c, *expr = NULL, *next;
+  FUNC_CODE function;
+  bool flat = build->remove_group_by;
+
+  if (build->failed || !pt_is_aggregate_function (parser, node) || node->info.function.function_type == PT_GROUPBY_NUM)
+    {
+      return node;
+    }
+
+  function = node->info.function.function_type;
+  agg_arg = node->info.function.arg_list;
+
+  switch (function)
+    {
+    case PT_SUM:
+    case PT_MIN:
+    case PT_MAX:
+      s = parser_copy_tree (parser, agg_arg);
+      if (s != NULL && function == PT_SUM)
+	{
+	  s = qo_gbp_widen_sum_arg (parser, s);
+	}
+      s = qo_gbp_add_column (parser, build, qo_gbp_make_agg (parser, function, s), false);
+      expr = flat ? s : qo_gbp_make_agg (parser, function, s);
+      break;
+
+    case PT_COUNT:
+    case PT_COUNT_STAR:
+      c = qo_gbp_add_column (parser, build,
+			     qo_gbp_make_agg (parser, function,
+					      function == PT_COUNT ? parser_copy_tree (parser, agg_arg) : NULL), false);
+      /* a row of the block without a partner in the derived table counts 0 for COUNT (x) and 1 for COUNT (*), as
+       * its NULL-extended row did */
+      expr = parser_make_expression (parser, PT_NVL, c, pt_make_integer_value (parser, function == PT_COUNT ? 0 : 1),
+				     NULL);
+      if (!flat)
+	{
+	  expr = parser_make_expression (parser, PT_NVL, qo_gbp_make_agg (parser, PT_SUM, expr),
+					 pt_make_integer_value (parser, 0), NULL);
+	}
+      break;
+
+    case PT_AVG:
+      s = parser_copy_tree (parser, agg_arg);
+      if (s != NULL)
+	{
+	  s = qo_gbp_widen_sum_arg (parser, s);
+	}
+      s = qo_gbp_add_column (parser, build, qo_gbp_make_agg (parser, PT_SUM, s), false);
+      c = qo_gbp_add_column (parser, build, qo_gbp_make_agg (parser, PT_COUNT, parser_copy_tree (parser, agg_arg)),
+			     false);
+      if (!flat)
+	{
+	  s = qo_gbp_make_agg (parser, PT_SUM, s);
+	  c = qo_gbp_make_agg (parser, PT_SUM, c);
+	}
+      /* AVG divides the sum by the count in DOUBLE */
+      s = pt_wrap_with_cast_op (parser, s, PT_TYPE_DOUBLE, 0, 0, NULL);
+      c = pt_wrap_with_cast_op (parser, parser_make_expression (parser, PT_NULLIF, c,
+								pt_make_integer_value (parser, 0), NULL),
+				PT_TYPE_DOUBLE, 0, 0, NULL);
+      expr = parser_make_expression (parser, PT_DIVIDE, s, c, NULL);
+      break;
+
+    default:
+      build->failed = true;
+      return node;
+    }
+
+  expr = qo_gbp_cast_to (parser, expr, node);
+  if (expr == NULL || build->failed)
+    {
+      build->failed = true;
+      return node;
+    }
+
+  next = node->next;
+  node->next = NULL;
+  expr->next = next;
+  expr->line_number = node->line_number;
+  expr->column_number = node->column_number;
+  if (node->alias_print != NULL)
+    {
+      expr->alias_print = node->alias_print;
+    }
+  expr->flag.is_hidden_column = node->flag.is_hidden_column;
+  parser_free_tree (parser, node);
+
+  return expr;
+}
+
+/*
+ * qo_gbp_replace_name_pre () - replace a column of C by the derived table column that holds it
+ */
+static PT_NODE *
+qo_gbp_replace_name_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GBP_BUILD *build = (QO_GBP_BUILD *) arg;
+  PT_NODE *col, *attr, *new_name;
+
+  if (build->failed || node->node_type != PT_NAME || node->info.name.spec_id == build->dspec->info.spec.id)
+    {
+      return node;
+    }
+
+  for (col = build->needed, attr = build->attrs; col != NULL && attr != NULL; col = col->next, attr = attr->next)
+    {
+      if (col->info.name.spec_id == node->info.name.spec_id
+	  && intl_identifier_casecmp (col->info.name.original, node->info.name.original) == 0)
+	{
+	  break;
+	}
+    }
+
+  if (col == NULL)
+    {
+      return node;
+    }
+
+  new_name = parser_copy_tree (parser, attr);
+  if (new_name == NULL)
+    {
+      build->failed = true;
+      return node;
+    }
+  new_name->next = node->next;
+  new_name->line_number = node->line_number;
+  new_name->column_number = node->column_number;
+  new_name->alias_print = node->alias_print;
+  new_name->flag.is_hidden_column = node->flag.is_hidden_column;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return new_name;
+}
+
+/*
+ * qo_gbp_relocate_pre () - move the terms of the ON of a spec to the new place of the spec
+ */
+static PT_NODE *
+qo_gbp_relocate_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  short *loc = (short *) arg;	/* loc[0]: the old place, loc[1]: the new one */
+
+  /* PT_LIST_WALK set on a subquery before is still in force when the walk reaches the next node */
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->node_type == PT_EXPR && node->info.expr.location == loc[0])
+    {
+      node->info.expr.location = loc[1];
+    }
+  else if (node->node_type == PT_NAME && node->info.name.location == loc[0])
+    {
+      node->info.name.location = loc[1];
+    }
+  else if (node->node_type == PT_VALUE && node->info.value.location == loc[0])
+    {
+      node->info.value.location = loc[1];
+    }
+  else if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * qo_gbp_transform () - group the tables of C in a derived table and re-aggregate the block over it
+ *   return: the derived table's SELECT, NULL if the block could not be rewritten (only on memory; the block may be
+ *	     partly rewritten then, and the caller reports the error)
+ *   env(in): the block, analyzed
+ *   cmask(in): the tables to group
+ *   remove_group_by(in): the block meets one row per group and drops its GROUP BY
+ */
+static PT_NODE *
+qo_gbp_transform (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool remove_group_by)
+{
+  QO_GBP_BUILD build;
+  PT_NODE *query = env->query, *dquery, *dspec, *spec, *prev, *next, *term, **termp, *col, *attr;
+  PT_NODE *first_c = NULL, *nullable_spec = NULL, *moved = NULL, *on_spec = NULL;
+  QO_GBP_MASK mask;
+  int k, idx = 0, seq = 0;
+  short loc[2];
+
+  memset (&build, 0, sizeof (build));
+  build.env = env;
+  build.cmask = cmask;
+  build.remove_group_by = remove_group_by;
+  build.nullable = (cmask & env->nullable_mask) != 0;
+
+  build.needed = qo_gbp_needed_columns (parser, env, cmask);
+  if (build.needed == NULL)
+    {
+      return NULL;
+    }
+
+  dquery = parser_new_node (parser, PT_SELECT);
+  dspec = parser_new_node (parser, PT_SPEC);
+  if (dquery == NULL || dspec == NULL)
+    {
+      return NULL;
+    }
+  build.dquery = dquery;
+  build.dspec = dspec;
+
+  dquery->info.query.q.select.flavor = PT_USER_SELECT;
+  dquery->info.query.is_subquery = PT_IS_SUBQUERY;
+  dquery->info.query.all_distinct = PT_ALL;
+  dquery->info.query.correlation_level = 0;
+  dquery->flag.cannot_prepare = query->flag.cannot_prepare;
+  dquery->info.query.q.select.hint = query->info.query.q.select.hint & QO_GBP_DERIVED_HINTS;
+  dquery->info.query.q.select.num_parallel_threads = query->info.query.q.select.num_parallel_threads;
+  PT_SELECT_INFO_SET_FLAG (dquery, PT_SELECT_INFO_HAS_AGG);
+  if (!remove_group_by)
+    {
+      /* the block groups the derived table again, so the order of its groups cannot reach the result: a hash GROUP BY
+       * may hand them over in any order (CBRD-28181, XASL_G_ORDER_FREE_SET; pt_gby_output_reads_order () still keeps
+       * it for an output read in that order).  A block that drops its GROUP BY meets them in that order */
+      PT_SELECT_INFO_SET_FLAG (dquery, PT_SELECT_INFO_GBY_ORDER_FREE);
+    }
+
+  dspec->info.spec.id = (UINTPTR) dspec;
+  dspec->info.spec.derived_table = dquery;
+  dspec->info.spec.derived_table_type = PT_IS_SUBQUERY;
+  dspec->info.spec.range_var = pt_name (parser, mq_generate_name (parser, "gbp", &seq));
+  if (dspec->info.spec.range_var == NULL)
+    {
+      return NULL;
+    }
+  dspec->info.spec.range_var->info.name.spec_id = dspec->info.spec.id;
+
+  /* the grouping columns lead the derived table's select list */
+  for (col = build.needed; col != NULL; col = col->next)
+    {
+      attr = qo_gbp_add_column (parser, &build, parser_copy_tree (parser, col), true);
+      if (build.failed)
+	{
+	  return NULL;
+	}
+      build.attrs = parser_append_node (attr, build.attrs);
+    }
+
+  /* the aggregates: partial ones in the derived table, re-aggregated in the block */
+  query->info.query.q.select.list =
+    parser_walk_tree (parser, query->info.query.q.select.list, NULL, NULL, qo_gbp_replace_agg_post, &build);
+  query->info.query.q.select.having =
+    parser_walk_tree (parser, query->info.query.q.select.having, NULL, NULL, qo_gbp_replace_agg_post, &build);
+  query->info.query.order_by =
+    parser_walk_tree (parser, query->info.query.order_by, NULL, NULL, qo_gbp_replace_agg_post, &build);
+  if (build.failed)
+    {
+      return NULL;
+    }
+
+  /* the WHERE terms over C alone move into the derived table */
+  for (termp = &query->info.query.q.select.where; *termp != NULL;)
+    {
+      term = *termp;
+      mask = qo_gbp_term_mask (parser, env, term);
+      if (mask != 0 && (mask & ~cmask) == 0)
+	{
+	  *termp = term->next;
+	  term->next = NULL;
+	  moved = parser_append_node (term, moved);
+	}
+      else
+	{
+	  termp = &term->next;
+	}
+    }
+
+  /* so do the terms of an ON over the null-supplying table alone */
+  if (build.nullable)
+    {
+      for (k = 0; k < env->nspecs; k++)
+	{
+	  if (cmask & QO_GBP_BIT (k))
+	    {
+	      nullable_spec = env->specs[k];
+	    }
+	}
+      on_spec = (nullable_spec->info.spec.join_type == PT_JOIN_LEFT_OUTER) ? nullable_spec : env->specs[1];
+      for (termp = &on_spec->info.spec.on_cond; *termp != NULL;)
+	{
+	  term = *termp;
+	  mask = qo_gbp_term_mask (parser, env, term);
+	  if (mask != 0 && (mask & ~cmask) == 0)
+	    {
+	      *termp = term->next;
+	      term->next = NULL;
+	      moved = parser_append_node (term, moved);
+	    }
+	  else
+	    {
+	      termp = &term->next;
+	    }
+	}
+    }
+
+  for (term = moved; term != NULL; term = term->next)
+    {
+      if (term->node_type == PT_EXPR)
+	{
+	  term->info.expr.location = 0;
+	}
+      else if (term->node_type == PT_VALUE)
+	{
+	  term->info.value.location = 0;
+	}
+    }
+  dquery->info.query.q.select.where = moved;
+
+  /* the tables of C move into the derived table, which takes the place of the first of them */
+  prev = NULL;
+  for (spec = query->info.query.q.select.from, k = 0; spec != NULL; spec = next, k++)
+    {
+      next = spec->next;
+      if (!(cmask & QO_GBP_BIT (k)))
+	{
+	  prev = spec;
+	  continue;
+	}
+
+      if (first_c == NULL)
+	{
+	  first_c = spec;
+	  dspec->info.spec.location = spec->info.spec.location;
+	  if (spec == nullable_spec && spec->info.spec.join_type == PT_JOIN_LEFT_OUTER)
+	    {
+	      dspec->info.spec.join_type = PT_JOIN_LEFT_OUTER;
+	      dspec->info.spec.on_cond = spec->info.spec.on_cond;
+	      spec->info.spec.on_cond = NULL;
+	    }
+	  dspec->next = next;
+	  if (prev == NULL)
+	    {
+	      query->info.query.q.select.from = dspec;
+	    }
+	  else
+	    {
+	      prev->next = dspec;
+	    }
+	  prev = dspec;
+	}
+      else
+	{
+	  prev->next = next;
+	}
+
+      spec->next = NULL;
+      spec->info.spec.join_type = PT_JOIN_NONE;
+      spec->info.spec.location = idx++;
+      dquery->info.query.q.select.from = parser_append_node (spec, dquery->info.query.q.select.from);
+    }
+
+  /* number the block's FROM again: the tables of C left gaps, and the terms of an ON must keep the place of their spec
+   * (an outer join after C, l, o, c LEFT OUTER JOIN n).  A spec only moves to a lower place, so no term is moved twice */
+  for (spec = query->info.query.q.select.from, loc[1] = 0; spec != NULL; spec = spec->next, loc[1]++)
+    {
+      loc[0] = spec->info.spec.location;
+      if (loc[0] == loc[1])
+	{
+	  continue;
+	}
+      spec->info.spec.location = loc[1];
+      if (spec->info.spec.entity_name != NULL && spec->info.spec.entity_name->node_type == PT_NAME)
+	{
+	  spec->info.spec.entity_name->info.name.location = loc[1];
+	}
+      spec->info.spec.on_cond =
+	parser_walk_tree (parser, spec->info.spec.on_cond, qo_gbp_relocate_pre, loc, NULL, NULL);
+      query->info.query.q.select.where =
+	parser_walk_tree (parser, query->info.query.q.select.where, qo_gbp_relocate_pre, loc, NULL, NULL);
+    }
+
+  /* the columns of C left in the block read the derived table */
+#define QO_GBP_REPLACE(tree) \
+  (tree) = parser_walk_tree (parser, (tree), qo_gbp_replace_name_pre, &build, NULL, NULL)
+
+  QO_GBP_REPLACE (query->info.query.q.select.list);
+  QO_GBP_REPLACE (query->info.query.q.select.group_by);
+  QO_GBP_REPLACE (query->info.query.q.select.having);
+  QO_GBP_REPLACE (query->info.query.order_by);
+  QO_GBP_REPLACE (query->info.query.q.select.where);
+  for (spec = query->info.query.q.select.from; spec != NULL; spec = spec->next)
+    {
+      QO_GBP_REPLACE (spec->info.spec.on_cond);
+    }
+
+#undef QO_GBP_REPLACE
+
+  if (build.failed)
+    {
+      return NULL;
+    }
+
+  /* the derived table groups on a key of its tables as the block would (it also keeps the group estimate from
+   * multiplying the distinct counts of columns the key fixes) */
+  qo_remove_useless_groupby_columns (parser, dquery);
+
+  if (remove_group_by)
+    {
+      parser_free_tree (parser, query->info.query.q.select.group_by);
+      query->info.query.q.select.group_by = NULL;
+      PT_SELECT_INFO_CLEAR_FLAG (query, PT_SELECT_INFO_HAS_AGG);
+    }
+
+  query = mq_regenerate_if_ambiguous (parser, dspec, query, query->info.query.q.select.from);
+  (void) query;
+
+  parser_free_tree (parser, build.needed);
+  parser_free_tree (parser, build.attrs);
+
+  return dquery;
+}
+
+/*
+ * qo_gbp_is_lookup () - whether C joins table t on a key of t of one column: t meets one row per row of C at most
+ */
+static bool
+qo_gbp_is_lookup (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, int t)
+{
+  PT_NODE *term, *col;
+  DB_OBJECT *classop = NULL;
+  SM_CLASS_CONSTRAINT *cons;
+  QO_GBP_MASK m;
+
+  PT_SPEC_GET_DB_OBJECT (env->specs[t], classop);
+  if (classop == NULL)
+    {
+      return false;
+    }
+
+  for (term = env->query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      m = qo_gbp_term_mask (parser, env, term);
+      if (qo_gbp_popcount (m) != 2 || !(m & QO_GBP_BIT (t)) || !(m & cmask))
+	{
+	  continue;
+	}
+
+      /* an equality of two columns (qo_gbp_check_term ()) */
+      col = (term->info.expr.arg1->info.name.spec_id == env->specs[t]->info.spec.id)
+	? term->info.expr.arg1 : term->info.expr.arg2;
+
+      for (cons = sm_class_constraints (classop); cons != NULL; cons = cons->next)
+	{
+	  if (qo_is_row_identifying_key (cons) && cons->attributes[0] != NULL && cons->attributes[1] == NULL
+	      && intl_identifier_casecmp (col->info.name.original, cons->attributes[0]->header.name) == 0)
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
+ * qo_gbp_class_stats () - the statistics of the class a spec reads, NULL when it has none
+ */
+static CLASS_STATS *
+qo_gbp_class_stats (PT_NODE * spec)
+{
+  DB_OBJECT *classop = NULL;
+  SM_CLASS *smclass;
+
+  PT_SPEC_GET_DB_OBJECT (spec, classop);
+  if (classop == NULL)
+    {
+      return NULL;
+    }
+
+  smclass = sm_get_class_with_statistics (classop);
+  if (smclass == NULL || smclass->stats == NULL || smclass->stats->heap_num_objects <= 0
+      || smclass->stats->attr_stats == NULL)
+    {
+      return NULL;
+    }
+
+  return smclass->stats;
+}
+
+/*
+ * qo_gbp_column_ndv () - the number of distinct values of a column of the block, 0 when unknown
+ */
+static double
+qo_gbp_column_ndv (QO_GBP_ENV * env, PT_NODE * name)
+{
+  DB_OBJECT *classop = NULL;
+  CLASS_STATS *stats;
+  int k, j, attr_id;
+
+  k = qo_gbp_spec_index (env, name->info.name.spec_id);
+  if (k < 0 || (stats = qo_gbp_class_stats (env->specs[k])) == NULL)
+    {
+      return 0.0;
+    }
+
+  PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
+  attr_id = sm_att_id (classop, name->info.name.original);
+  for (j = 0; j < stats->n_attrs; j++)
+    {
+      if (stats->attr_stats[j].id == attr_id)
+	{
+	  return (double) stats->attr_stats[j].ndv;
+	}
+    }
+
+  return 0.0;
+}
+
+/*
+ * qo_gbp_term_selectivity () - the fraction of the rows of its table a condition on one table keeps, estimated from
+ *				the number of distinct values of its column for an equality or an IN list, and as
+ *				the planner guesses otherwise (a range or LIKE is guessed to keep few rows, which only
+ *				makes the rewrite rarer)
+ */
+static double
+qo_gbp_term_selectivity (QO_GBP_ENV * env, PT_NODE * term)
+{
+  PT_NODE *col = NULL, *other = NULL, *elem;
+  double ndv = 0.0, sel;
+  int n;
+
+  if (term->node_type != PT_EXPR)
+    {
+      return DEFAULT_SELECTIVITY;
+    }
+
+  if (term->info.expr.arg1 != NULL && term->info.expr.arg1->node_type == PT_NAME)
+    {
+      col = term->info.expr.arg1;
+      other = term->info.expr.arg2;
+    }
+  else if (term->info.expr.arg2 != NULL && term->info.expr.arg2->node_type == PT_NAME)
+    {
+      col = term->info.expr.arg2;
+      other = term->info.expr.arg1;
+    }
+  if (col != NULL && (other == NULL || other->node_type != PT_NAME))
+    {
+      ndv = qo_gbp_column_ndv (env, col);
+    }
+
+  switch (term->info.expr.op)
+    {
+    case PT_EQ:
+    case PT_NULLSAFE_EQ:
+      return (ndv >= 1.0) ? 1.0 / ndv : DEFAULT_EQUAL_SELECTIVITY;
+
+    case PT_NE:
+      return (ndv >= 1.0) ? 1.0 - 1.0 / ndv : 1.0 - DEFAULT_EQUAL_SELECTIVITY;
+
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+      n = 0;
+      if (PT_IS_SET_TYPE (other) && (other->node_type == PT_VALUE || other->node_type == PT_FUNCTION))
+	{
+	  elem = (other->node_type == PT_VALUE) ? other->info.value.data_value.set : other->info.function.arg_list;
+	  for (; elem != NULL; elem = elem->next)
+	    {
+	      n++;
+	    }
+	}
+      sel = (ndv >= 1.0 && n > 0) ? MIN (1.0, n / ndv) : DEFAULT_IN_SELECTIVITY;
+      return (term->info.expr.op == PT_IS_IN) ? sel : 1.0 - sel;
+
+    case PT_RANGE:
+      /* an IN list of constants on a column comes as a range of points (qo_convert_to_range ()) */
+      sel = 0.0;
+      for (elem = term->info.expr.arg2; elem != NULL; elem = elem->or_next)
+	{
+	  if (elem->node_type == PT_EXPR && elem->info.expr.op == PT_BETWEEN_EQ_NA)
+	    {
+	      sel += (ndv >= 1.0) ? 1.0 / ndv : DEFAULT_EQUAL_SELECTIVITY;
+	    }
+	  else
+	    {
+	      sel += DEFAULT_BETWEEN_SELECTIVITY;
+	    }
+	}
+      return MIN (1.0, sel);
+
+    case PT_LIKE:
+      return DEFAULT_SELECTIVITY;
+
+    case PT_NOT_LIKE:
+      return 1.0 - DEFAULT_SELECTIVITY;
+
+    case PT_IS_NULL:
+      return DEFAULT_NULL_SELECTIVITY;
+
+    case PT_IS_NOT_NULL:
+      return 1.0 - DEFAULT_NULL_SELECTIVITY;
+
+    case PT_LT:
+    case PT_LE:
+    case PT_GT:
+    case PT_GE:
+      return DEFAULT_COMP_SELECTIVITY;
+
+    case PT_BETWEEN:
+      return DEFAULT_BETWEEN_SELECTIVITY;
+
+    default:
+      return DEFAULT_SELECTIVITY;
+    }
+}
+
+/*
+ * qo_gbp_table_selectivity () - the fraction of the rows of a table its own conditions keep
+ */
+static double
+qo_gbp_table_selectivity (PARSER_CONTEXT * parser, QO_GBP_ENV * env, int k)
+{
+  PT_NODE *term;
+  double sel = 1.0;
+  int j;
+
+  for (term = env->query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      if (qo_gbp_term_mask (parser, env, term) == QO_GBP_BIT (k))
+	{
+	  sel *= qo_gbp_term_selectivity (env, term);
+	}
+    }
+
+  /* an ON condition on its own table only filters the null-supplying table it belongs to */
+  for (j = 0; j < env->nspecs; j++)
+    {
+      for (term = env->specs[j]->info.spec.on_cond; term != NULL; term = term->next)
+	{
+	  if (qo_gbp_term_mask (parser, env, term) == QO_GBP_BIT (k))
+	    {
+	      sel *= qo_gbp_term_selectivity (env, term);
+	    }
+	}
+    }
+
+  return sel;
+}
+
+/*
+ * qo_gbp_is_null_supplying () - whether a table of the block is the null-supplying table of an outer join: a LEFT
+ *				 OUTER JOIN supplies NULL for its own table, a RIGHT OUTER JOIN for the table before it
+ */
+static bool
+qo_gbp_is_null_supplying (QO_GBP_ENV * env, int k)
+{
+  return env->specs[k]->info.spec.join_type == PT_JOIN_LEFT_OUTER
+    || (k == 0 && env->nspecs > 1 && env->specs[1]->info.spec.join_type == PT_JOIN_RIGHT_OUTER);
+}
+
+/*
+ * qo_gbp_column_histogram () - the histogram of a column of the block, NULL when its class has none; the optimizer
+ *				reads it into the name later (qo_get_attr_info ()), so it is taken from the class here
+ */
+static DB_VALUE *
+qo_gbp_column_histogram (QO_GBP_ENV * env, PT_NODE * name)
+{
+  DB_OBJECT *classop = NULL;
+  SM_CLASS *smclass;
+  int k, h, attr_id;
+
+  k = qo_gbp_spec_index (env, name->info.name.spec_id);
+  if (k < 0)
+    {
+      return NULL;
+    }
+  PT_SPEC_GET_DB_OBJECT (env->specs[k], classop);
+  if (classop == NULL || qo_gbp_class_stats (env->specs[k]) == NULL)
+    {
+      return NULL;
+    }
+
+  smclass = sm_get_class_with_statistics (classop);
+  if (smclass == NULL)
+    {
+      return NULL;
+    }
+  if (smclass->histogram == NULL && stats_get_histogram (classop, &smclass->histogram) != NO_ERROR)
+    {
+      /* the histogram is optional, as for sm_get_class_with_statistics () */
+      stats_free_histogram_and_init (smclass->histogram);
+      smclass->histogram = NULL;
+      er_clear ();
+      return NULL;
+    }
+  if (smclass->histogram == NULL || smclass->histogram->attr_ids == NULL)
+    {
+      return NULL;
+    }
+
+  attr_id = sm_att_id (classop, name->info.name.original);
+  for (h = 0; h < smclass->histogram->n_attrs; h++)
+    {
+      if (smclass->histogram->attr_ids[h] == attr_id)
+	{
+	  return smclass->histogram->histogram[h];
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * qo_gbp_join_coverage () - the fraction of the rows of the closer tables a table outside C may meet, estimated for
+ *			     each equality that joins it to a table one step closer to C: from the histograms of the
+ *			     two columns as the optimizer prices the join (histogram_get_join_selectivity ()), the
+ *			     rows of the table times the selectivity being the partners a closer row finds, and else
+ *			     from their numbers of distinct values (a table of 10 ids meets at most 10 of the 100000
+ *			     groups of C on its join column, and so does it through a table that joins the two); 0
+ *			     when either side has no statistics
+ *   closer(in): the tables one step closer to C than k along the equalities, C itself for a table joined to C
+ *   k(in): a table outside C that keeps its rows only where it meets the closer tables
+ */
+static double
+qo_gbp_join_coverage (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK closer, int k)
+{
+  PT_NODE *term, *a, *b, *ha, *hb;
+  CLASS_STATS *stats;
+  double coverage = 1.0, ndv_k, ndv_c, sel = 0.0;
+  bool has_sel = false;
+  int i, j, ia, ib;
+
+  for (j = -1; j < env->nspecs; j++)
+    {
+      term = (j < 0) ? env->query->info.query.q.select.where : env->specs[j]->info.spec.on_cond;
+      for (; term != NULL; term = term->next)
+	{
+	  if (term->node_type != PT_EXPR || term->info.expr.op != PT_EQ || term->or_next != NULL)
+	    {
+	      continue;
+	    }
+	  a = term->info.expr.arg1;
+	  b = term->info.expr.arg2;
+	  if (a == NULL || b == NULL || a->node_type != PT_NAME || b->node_type != PT_NAME)
+	    {
+	      continue;
+	    }
+	  ia = qo_gbp_spec_index (env, a->info.name.spec_id);
+	  ib = qo_gbp_spec_index (env, b->info.name.spec_id);
+	  if (ib == k)
+	    {
+	      /* a on a closer table, b on k */
+	      i = ia;
+	      ia = ib;
+	      ib = i;
+	      a = term->info.expr.arg2;
+	      b = term->info.expr.arg1;
+	    }
+	  if (ia != k || ib < 0 || !(closer & QO_GBP_BIT (ib)))
+	    {
+	      continue;
+	    }
+	  ndv_k = qo_gbp_column_ndv (env, a);
+	  ndv_c = qo_gbp_column_ndv (env, b);
+	  stats = qo_gbp_class_stats (env->specs[k]);
+	  if (ndv_k < 1.0 || ndv_c < 1.0 || stats == NULL)
+	    {
+	      /* a table without statistics may be a small one: unknown is taken as no gain, as for C */
+	      return 0.0;
+	    }
+
+	  /* the histograms tell how far the two value sets overlap, the numbers of distinct values only how many
+	   * values the sides have */
+	  has_sel = false;
+	  ha = parser_copy_tree (parser, a);
+	  hb = parser_copy_tree (parser, b);
+	  if (ha != NULL && hb != NULL)
+	    {
+	      ha->info.name.histogram = qo_gbp_column_histogram (env, a);
+	      hb->info.name.histogram = qo_gbp_column_histogram (env, b);
+	      if (ha->info.name.histogram != NULL && hb->info.name.histogram != NULL)
+		{
+		  histogram_get_join_selectivity (ha, hb, &sel, &has_sel);
+		}
+	      ha->info.name.histogram = NULL;
+	      hb->info.name.histogram = NULL;
+	    }
+	  parser_free_tree (parser, ha);
+	  parser_free_tree (parser, hb);
+
+	  if (has_sel)
+	    {
+	      coverage = MIN (coverage, sel * (double) stats->heap_num_objects);
+	    }
+	  else if (ndv_k < ndv_c)
+	    {
+	      coverage = MIN (coverage, ndv_k / ndv_c);
+	    }
+	}
+    }
+
+  return coverage;
+}
+
+/*
+ * qo_gbp_is_sure_gain () - whether grouping C first surely pays, judged on the statistics alone: the rewrite runs on
+ *			    every compile, plan cache hit or not, so it may not plan the block (see the block
+ *			    comment above)
+ *   needed(in): the grouping key of the derived table (qo_gbp_needed_columns ())
+ *   remove_group_by(in): the block drops its GROUP BY once C is grouped
+ */
+static bool
+qo_gbp_is_sure_gain (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, PT_NODE * needed,
+		     bool remove_group_by)
+{
+  CLASS_STATS *stats;
+  PT_NODE *col;
+  QO_GBP_MASK closer[QO_GBP_MAX_SPECS], seen = cmask, frontier = cmask, next;
+  double reached = 1.0, rows = 0.0, sel = 1.0, groups = 1.0, ndv;
+  int k;
+
+  /* the tables of each step away from C along the equalities: a table one step farther meets C through them */
+  memset (closer, 0, sizeof (closer));
+  while (frontier != 0)
+    {
+      next = 0;
+      for (k = 0; k < env->nspecs; k++)
+	{
+	  if (!(seen & QO_GBP_BIT (k)) && (env->edge[k] & frontier))
+	    {
+	      closer[k] = frontier;
+	      next |= QO_GBP_BIT (k);
+	    }
+	}
+      seen |= next;
+      frontier = next;
+    }
+
+  for (k = 0; k < env->nspecs; k++)
+    {
+      if (cmask & QO_GBP_BIT (k))
+	{
+	  stats = qo_gbp_class_stats (env->specs[k]);
+	  if (stats == NULL)
+	    {
+	      return false;
+	    }
+	  rows = MAX (rows, (double) stats->heap_num_objects);
+	  sel *= qo_gbp_table_selectivity (parser, env, k);
+	}
+      else
+	{
+	  reached *= qo_gbp_table_selectivity (parser, env, k);
+	  /* a null-supplying table keeps every row of C; any other meets at most the values its join columns have of
+	   * the tables one step closer to C, which a table joined only through another one restricts as well */
+	  if (!qo_gbp_is_null_supplying (env, k))
+	    {
+	      reached *= qo_gbp_join_coverage (parser, env, closer[k], k);
+	    }
+	}
+    }
+
+  /* the other tables must meet most groups: a selective condition on them, or a join column with fewer values than
+   * C's, keeps the join that reads only the rows of C it meets, through an index, cheaper than grouping all of C */
+  if (reached < QO_GBP_MIN_REACHED)
+    {
+      return false;
+    }
+
+  if (remove_group_by)
+    {
+      /* the grouping only moves down, onto a key that has no more groups than the block's, before the join */
+      return true;
+    }
+
+  /* the block groups twice: the derived table must fold many rows into a group.  C's rows are those of its largest
+   * table, which the others join on their keys, kept by C's conditions; its groups are at most the product of the
+   * numbers of distinct values of the grouping columns */
+  rows *= sel;
+  for (col = needed; col != NULL; col = col->next)
+    {
+      ndv = qo_gbp_column_ndv (env, col);
+      if (ndv < 1.0)
+	{
+	  return false;
+	}
+      groups *= ndv;
+    }
+  groups = MIN (groups, rows);
+
+  return groups >= 1.0 && rows >= QO_GBP_MIN_GROUP_SIZE * groups;
+}
+
+/*
+ * qo_gbp_try () - whether a set C may be grouped first and surely pays, and whether the block then drops its GROUP BY
+ */
+static bool
+qo_gbp_try (PARSER_CONTEXT * parser, QO_GBP_ENV * env, QO_GBP_MASK cmask, bool * remove_group_by)
+{
+  PT_NODE *needed;
+  bool ok;
+
+  if (!qo_gbp_is_candidate (env, cmask))
+    {
+      return false;
+    }
+
+  needed = qo_gbp_needed_columns (parser, env, cmask);
+  if (needed == NULL)
+    {
+      return false;
+    }
+
+  /* a grouping key that may merge different values, or a C whose every table is grouped on one of its keys (no row
+   * folds), is never taken */
+  *remove_group_by = qo_gbp_can_remove_group_by (parser, env, cmask, needed);
+  ok = qo_gbp_needed_is_image_equal (needed) && !qo_gbp_needed_has_key (env, cmask, needed)
+    && qo_gbp_is_sure_gain (parser, env, cmask, needed, *remove_group_by);
+  parser_free_tree (parser, needed);
+
+  return ok;
+}
+
+/*
+ * qo_rewrite_group_by_placement () - group a part of the tables of a joining, aggregating SELECT before the join when
+ *				      the statistics tell it surely pays (see the block comment above)
+ *   return: void
+ *   parser(in):
+ *   query(in/out): a SELECT whose rewrites are done (qo_rewrite_queries_post ())
+ */
+void
+qo_rewrite_group_by_placement (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  QO_GBP_ENV env;
+  QO_GBP_MASK cmask, best_mask = 0;
+  bool remove_group_by = false, best_remove = false;
+  int level, t;
+
+  if (query == NULL || query->node_type != PT_SELECT
+      || (query->info.query.q.select.hint & PT_HINT_NO_PUSH_GROUP_BY) || pt_has_error (parser))
+    {
+      return;
+    }
+
+  qo_get_optimization_param (&level, QO_PARAM_LEVEL);
+  if (!OPTIMIZATION_ENABLED (level))
+    {
+      return;
+    }
+
+  if (!qo_gbp_analyze (parser, query, &env))
+    {
+      return;
+    }
+
+  /* C starts from the tables of the aggregate arguments and grows along the tables they look up by a key, which keep
+   * its rows and give it a grouping key of fewer values (TPC-H Q10: lineitem, then orders, grouped on o_custkey).  The
+   * first C that lets the block drop its GROUP BY is taken, else the first that folds enough. */
+  cmask = env.at_mask;
+  while (true)
+    {
+      if (qo_gbp_try (parser, &env, cmask, &remove_group_by))
+	{
+	  if (remove_group_by)
+	    {
+	      best_mask = cmask;
+	      best_remove = true;
+	      break;
+	    }
+	  if (best_mask == 0)
+	    {
+	      best_mask = cmask;
+	    }
+	}
+
+      if ((cmask & env.nullable_mask) != 0)
+	{
+	  /* the null-supplying table is grouped alone */
+	  break;
+	}
+
+      for (t = 0; t < env.nspecs; t++)
+	{
+	  if ((env.inner_mask & ~cmask & QO_GBP_BIT (t)) && qo_gbp_is_lookup (parser, &env, cmask, t))
+	    {
+	      break;
+	    }
+	}
+      if (t == env.nspecs)
+	{
+	  break;
+	}
+      cmask |= QO_GBP_BIT (t);
+    }
+
+  if (best_mask == 0)
+    {
+      return;
+    }
+
+  if (qo_gbp_transform (parser, &env, best_mask, best_remove) == NULL)
+    {
+      /* only on memory */
+      if (!pt_has_error (parser))
+	{
+	  PT_INTERNAL_ERROR (parser, "group by placement");
+	}
+    }
 }

@@ -217,6 +217,8 @@ static KEYWORD_RECORD keywords[] = {
   {FLOAT_, "REAL", 0},
   {For, "FOR", 0},
   {FORCE, "FORCE", 1},
+  {FORCE_INLINE, "FORCE_INLINE", 1},
+  {FORCE_OUTLINE, "FORCE_OUTLINE", 1},
   {FOREIGN, "FOREIGN", 0},
   {FOUND, "FOUND", 0},
   {FROM, "FROM", 0},
@@ -231,6 +233,7 @@ static KEYWORD_RECORD keywords[] = {
   {GLOBAL, "GLOBAL", 0},
   {GO, "GO", 0},
   {GOTO, "GOTO", 0},
+  {GRADE, "GRADE", 1},
   {GRANT, "GRANT", 0},
   {GRANTS, "GRANTS", 1},
   {GROUP_, "GROUP", 0},
@@ -263,6 +266,7 @@ static KEYWORD_RECORD keywords[] = {
   {INFINITE_, "INFINITE", 1},
   {INF_LE_, "INF_LE", 1},
   {INF_LT_, "INF_LT", 1},
+  {INFO_TYPE, "INFO_TYPE", 1},
   {INHERIT, "INHERIT", 0},
   {INITIALLY, "INITIALLY", 0},
   {INNER, "INNER", 0},
@@ -314,9 +318,9 @@ static KEYWORD_RECORD keywords[] = {
   {JSON_UNQUOTE, "JSON_UNQUOTE", 1},
   {JSON_VALID, "JSON_VALID", 1},
   {KEY, "KEY", 0},
-  {KEYLIMIT, "KEYLIMIT", 1},
   {KEYS, "KEYS", 1},
   {KILL, "KILL", 1},
+  {LABEL, "LABEL", 1},
   {LAG, "LAG", 1},
   {LANGUAGE, "LANGUAGE", 0},
   {LAST, "LAST", 0},
@@ -391,6 +395,7 @@ static KEYWORD_RECORD keywords[] = {
   {ON_, "ON", 0},
   {ONLINE, "ONLINE", 1},
   {ONLY, "ONLY", 0},
+  {OOS, "OOS", 1},
   {OPEN, "OPEN", 1},
   {OPTIMIZATION, "OPTIMIZATION", 0},
   {OPTION, "OPTION", 0},
@@ -420,6 +425,8 @@ static KEYWORD_RECORD keywords[] = {
   {PORT, "PORT", 1},
   {POSITION, "POSITION", 0},
   {PRECISION, "PRECISION", 0},
+  {PREFER_INLINE, "PREFER_INLINE", 1},
+  {PREFER_OUTLINE, "PREFER_OUTLINE", 1},
   {PREPARE, "PREPARE", 0},
   {PRESERVE, "PRESERVE", 0},
   {PRIMARY, "PRIMARY", 0},
@@ -456,6 +463,7 @@ static KEYWORD_RECORD keywords[] = {
   {REORGANIZE, "REORGANIZE", 1},
   {REPEATABLE, "REPEATABLE", 1},
   {REPLACE, "REPLACE", 0},
+  {REPLICATION, "REPLICATION", 1},
   {RESIGNAL, "RESIGNAL", 0},
   {RESPECT, "RESPECT", 1},
   {RESTRICT, "RESTRICT", 0},
@@ -488,6 +496,7 @@ static KEYWORD_RECORD keywords[] = {
   {SELECT, "SELECT", 0},
   {SEMI, "SEMI", 0},
   {SENSITIVE, "SENSITIVE", 0},
+  {SENSITIVITY, "SENSITIVITY", 1},
   {SEPARATOR, "SEPARATOR", 1},
   {SEQUENCE, "SEQUENCE", 0},
   {SEQUENCE_OF, "SEQUENCE_OF", 0},
@@ -512,6 +521,7 @@ static KEYWORD_RECORD keywords[] = {
   {SmallInt, "SMALLINT", 0},
   {SmallInt, "TINYINT", 0},
   {SOME, "SOME", 0},
+  {SOURCE, "SOURCE", 1},
   {SQLCODE, "SQLCODE", 0},
   {SQLERROR, "SQLERROR", 0},
   {SQLEXCEPTION, "SQLEXCEPTION", 0},
@@ -526,6 +536,7 @@ static KEYWORD_RECORD keywords[] = {
   {STDDEV, "STDDEV", 1},
   {STDDEV_POP, "STDDEV_POP", 1},
   {STDDEV_SAMP, "STDDEV_SAMP", 1},
+  {STORAGE, "STORAGE", 1},
   {String, "STRING", 0},
   {STR_TO_DATE, "STR_TO_DATE", 1},
   {SUBCLASS, "SUBCLASS", 0},
@@ -648,6 +659,8 @@ static FUNCTION_MAP functions[] = {
   {0, "char_to_blob", PT_CHAR_TO_BLOB},
   {0, "char_to_clob", PT_CHAR_TO_CLOB},
   {0, "character_length", PT_CHAR_LENGTH},
+  {0, "class_last_analyzed_by_oid", PT_CLASS_LAST_ANALYZED_BY_OID},
+  {0, "class_stats_strategy_by_oid", PT_CLASS_STATS_STRATEGY_BY_OID},
   {0, "clob_from_file", PT_CLOB_FROM_FILE},
   {0, "clob_length", PT_CLOB_LENGTH},
   {0, "concat", PT_CONCAT},
@@ -727,7 +740,9 @@ static FUNCTION_MAP functions[] = {
   {0, "rpad", PT_RPAD},
   {0, "rtrim", PT_RTRIM},
   {0, "sec_to_time", PT_SECTOTIME},
+  {0, "sensitivity_label_grade_level", PT_SENSITIVITY_LABEL_GRADE_LEVEL},
   {0, "serial_current_value", PT_CURRENT_VALUE},
+  {0, "serial_current_value_by_oid", PT_CURRENT_VALUE_BY_OID},
   {0, "serial_next_value", PT_NEXT_VALUE},
   {0, "sign", PT_SIGN},
   {0, "sin", PT_SIN},
@@ -966,12 +981,12 @@ verify_test (bool is_keywords, KEYWORDS_TABLE_SRCH_INFO & info)
 static KEYWORD_RECORD *
 pt_find_keyword (const char *text)
 {
-  static bool keyword_sorted = false;
   static KEYWORDS_TABLE_SRCH_INFO kinfo;
-  int i, len, cmp;
   KEYWORD_RECORD dummy;
 
-  if (keyword_sorted == false)
+  /* sort the keyword table only once (thread-safe initialization of a function-local static variable) */
+  /* *INDENT-OFF* */
+  static bool is_initialized = [] ()
     {
       kinfo.min_len = MAX_KEYWORD_SIZE;
       kinfo.max_len = 0;
@@ -981,12 +996,24 @@ pt_find_keyword (const char *text)
 
       init_keyword_tables (keywords, kinfo, keyword_hash_comparator < KEYWORD_RECORD >);
 
-      keyword_sorted = true;
+      return true;
+    } ();
+  /* *INDENT-ON* */
+  /* Notice:
+   * This ensures the variable is not optimized away, even though it does not change the functional logic of the code
+   * Please do not delete the following line.
+   */
+  (void) is_initialized;
 
 #ifndef NDEBUG
+  /* verify the table once after the initialization; set the flag first, since verify_test () calls this function */
+  static bool keyword_sorted_verified = false;
+  if (keyword_sorted_verified == false)
+    {
+      keyword_sorted_verified = true;
       verify_test (true, kinfo);
-#endif
     }
+#endif
 
   return (KEYWORD_RECORD *) find_keyword_tables (keywords, dummy, kinfo, keyword_hash_comparator < KEYWORD_RECORD >,
 						 text);
@@ -1093,12 +1120,12 @@ pt_get_keyword_rec (int *rec_count)
 FUNCTION_MAP *
 pt_find_function_name (const char *text)
 {
-  static bool function_keyword_sorted = false;
   static KEYWORDS_TABLE_SRCH_INFO finfo;
-  int i, len, cmp;
   FUNCTION_MAP dummy;
 
-  if (function_keyword_sorted == false)
+  /* sort the function table only once (thread-safe initialization of a function-local static variable) */
+  /* *INDENT-OFF* */
+  static bool is_initialized = [] ()
     {
       finfo.min_len = MAX_KEYWORD_SIZE;
       finfo.max_len = 0;
@@ -1108,12 +1135,25 @@ pt_find_function_name (const char *text)
 
       init_keyword_tables (functions, finfo, keyword_hash_comparator < FUNCTION_MAP >);
 
-      function_keyword_sorted = true;
+      return true;
+    } ();
+  /* *INDENT-ON* */
+
+  /* Notice:
+   * This ensures the variable is not optimized away, even though it does not change the functional logic of the code
+   * Please do not delete the following line.
+   */
+  (void) is_initialized;
 
 #ifndef NDEBUG
+  /* verify the table once after the initialization; set the flag first, since verify_test () calls this function */
+  static bool function_keyword_sorted_verified = false;
+  if (function_keyword_sorted_verified == false)
+    {
+      function_keyword_sorted_verified = true;
       verify_test (false, finfo);
-#endif
     }
+#endif
 
   char temp[DB_MAX_IDENTIFIER_LENGTH];
 

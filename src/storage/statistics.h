@@ -34,6 +34,12 @@
 #define STATS_WITH_FULLSCAN  true
 #define STATS_WITH_SAMPLING  false
 
+/* progress of UPDATE STATISTICS ON ALL CLASSES reported to the server event log */
+#define STATS_PROGRESS_STATISTICS 0	/* phase: class statistics */
+#define STATS_PROGRESS_HISTOGRAM  1	/* phase: histograms */
+#define STATS_PROGRESS_STARTED    0	/* state */
+#define STATS_PROGRESS_FINISHED   1	/* state */
+
 #define STATS_SAMPLING_THRESHOLD 5000	/* sampling trial count */
 #define STATS_SAMPLING_LEAFS_MAX 5000	/* sampling leaf pages */
 
@@ -118,7 +124,10 @@ struct hist_stats
 				 * kept in attribute order after schema updates */
   DB_VALUE **histogram;		/* column histogram , null if not exists */
   double *null_frequency;	/* column null frequency , 0 if not exists */
+  unsigned int class_stats_time_stamp;	/* STATS_CLASS_TIME_STAMP () of the class statistics it was read with */
 };
+
+#define STATS_CLASS_TIME_STAMP(stats) ((stats) != NULL ? (stats)->time_stamp : 0)
 
 /* Statistical Information about the attribute NDV */
 typedef struct attr_ndv ATTR_NDV;
