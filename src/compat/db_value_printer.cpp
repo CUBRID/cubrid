@@ -32,6 +32,9 @@
 #include "string_buffer.hpp"
 #include "string_opfunc.h"
 #include "tz_support.h"
+
+#include <cmath>
+#include <cstdlib>
 #if !defined(SERVER_MODE)
 #include "virtual_object.h"
 #endif
@@ -92,12 +95,46 @@ namespace
       }
     buf (tbuf);
   }
+
+  //--------------------------------------------------------------------------------
+  /*
+   * exact_precision () - the fewest digits that read back to the same value
+   *   return: the precision for "%.*e" if exponent, or for "%.*g"
+   *
+   * Note: The parser reads a literal with an exponent by strtod (), and a float column casts the double. A literal
+   *       with a decimal point and no exponent is a NUMERIC, whose cast to a double can differ in the last bit,
+   *       so FLOAT and DOUBLE are printed by "%.*e". 17 significant digits always read back to the same double.
+   */
+  int exact_precision (double value, bool is_float, bool exponent)
+  {
+    char tbuf[40];
+    const int offset = exponent ? 1 : 0;	/* %e counts the digits after the point */
+    int digits = is_float ? FLT_DIG : DBL_DIG;
+
+    for (; digits < 17; digits++)
+      {
+	snprintf (tbuf, sizeof (tbuf), exponent ? "%.*e" : "%.*g", digits - offset, value);
+	double read_back = strtod (tbuf, NULL);
+	if (is_float ? (float) read_back == (float) value : read_back == value)
+	  {
+	    break;
+	  }
+      }
+    return digits - offset;
+  }
 }//namespace
 
 //--------------------------------------------------------------------------------
 void db_value_printer::describe_money (const db_monetary *value)
 {
   assert (value != NULL);
+
+  if (m_exact_numbers && std::isfinite (value->amount))
+    {
+      m_buf ("%s%.*g", intl_get_money_esc_ISO_symbol (value->type), exact_precision (value->amount, false, false),
+	     value->amount);
+      return;
+    }
 
   m_buf ("%s%.2f", intl_get_money_esc_ISO_symbol (value->type), value->amount);
   if (strstr (m_buf.get_buffer (), "Inf"))
@@ -425,11 +462,25 @@ void db_value_printer::describe_data (const db_value *value)
       break;
 
     case DB_TYPE_FLOAT:
-      m_buf ("%f", (double) db_get_float (value));
+      if (m_exact_numbers)
+	{
+	  m_buf ("%.*e", exact_precision (db_get_float (value), true, true), (double) db_get_float (value));
+	}
+      else
+	{
+	  m_buf ("%f", (double) db_get_float (value));
+	}
       break;
 
     case DB_TYPE_DOUBLE:
-      m_buf ("%e", (double) db_get_double (value));
+      if (m_exact_numbers)
+	{
+	  m_buf ("%.*e", exact_precision (db_get_double (value), false, true), db_get_double (value));
+	}
+      else
+	{
+	  m_buf ("%e", (double) db_get_double (value));
+	}
       break;
 
     case DB_TYPE_NUMERIC:

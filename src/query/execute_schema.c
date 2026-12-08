@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <assert.h>
+#include <new>
 
 #include "authenticate.h"
 #include "error_manager.h"
@@ -10564,7 +10565,7 @@ do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
     }
 
   string_buffer class_text;
-  object_printer printer (class_text);
+  object_printer printer (class_text, true);
   printer.describe_class (class_obj);
 
   string_buffer head;
@@ -10627,7 +10628,15 @@ do_supplemental_create_select_table (PT_NODE * node, DB_OBJECT * class_obj)
     }
 
   er_stack_push ();
-  error = do_supplemental_create_select_table_text (class_obj);
+  try
+  {
+    error = do_supplemental_create_select_table_text (class_obj);
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* string_buffer allocates by new; the end of the statement logs the user's text instead */
+    error = ER_OUT_OF_VIRTUAL_MEMORY;
+  }
   if (error == NO_ERROR)
     {
       node->info.create_entity.cdc_ddl_logged = 1;
@@ -10712,16 +10721,24 @@ do_supplemental_create_select_rollback (PT_NODE * node, DB_OBJECT * class_obj)
 
   er_stack_push ();
 
-  string_buffer qualified_name;
-  error = do_supplemental_create_select_name (class_obj, qualified_name);
-  if (error == NO_ERROR)
-    {
-      string_buffer drop_text;
-      drop_text ("DROP TABLE %s", qualified_name.get_buffer ());
+  try
+  {
+    string_buffer qualified_name;
+    error = do_supplemental_create_select_name (class_obj, qualified_name);
+    if (error == NO_ERROR)
+      {
+	string_buffer drop_text;
+	drop_text ("DROP TABLE %s", qualified_name.get_buffer ());
 
-      error =
-	log_supplement_statement (CDC_DROP, CDC_TABLE, ws_oid (class_obj), ws_oid (class_obj), drop_text.get_buffer ());
-    }
+	error = log_supplement_statement (CDC_DROP, CDC_TABLE, ws_oid (class_obj), ws_oid (class_obj),
+					  drop_text.get_buffer ());
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* string_buffer allocates by new; the error of the statement is kept below */
+    error = ER_OUT_OF_VIRTUAL_MEMORY;
+  }
 
   if (error != NO_ERROR)
     {
