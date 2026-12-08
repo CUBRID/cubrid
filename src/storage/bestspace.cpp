@@ -1853,6 +1853,14 @@ namespace cubstorage
   }
 
   void
+  bestspace::forget_written_estimates ()
+  {
+    // no estimates are both of these
+    m_written_recs_num.store (std::numeric_limits<std::uint64_t>::max ());
+    m_written_recs_sumlen.store (std::numeric_limits<std::uint64_t>::max ());
+  }
+
+  void
   bestspace::get_stats (std::uint32_t &request, std::uint32_t &advanced_shard, std::uint32_t &fetch_L3,
 			std::uint32_t &fetch_L2, std::uint32_t &fetch_L1, std::uint32_t &found, std::uint32_t &allocated)
   {

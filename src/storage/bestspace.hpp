@@ -446,6 +446,8 @@ namespace cubstorage
       // the load, then those of set_written_estimates ())
       bool get_unwritten_estimates (std::uint64_t &recs_num, std::uint64_t &recs_sumlen);
       void set_written_estimates (std::uint64_t recs_num, std::uint64_t recs_sumlen);
+      // no values count as written: the next get_unwritten_estimates () reports a change
+      void forget_written_estimates ();
       void get_stats (std::uint32_t &request, std::uint32_t &advanced_shard, std::uint32_t &fetch_L3, std::uint32_t &fetch_L2,
 		      std::uint32_t &fetch_L1, std::uint32_t &found, std::uint32_t &allocated);
 

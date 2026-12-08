@@ -6665,6 +6665,9 @@ xheap_reclaim_addresses (THREAD_ENTRY * thread_p, const HFID * hfid)
   if (bestspace)
     {
       bestspace->set_estimates (heap_hdr.num_pages, heap_hdr.num_recs, heap_hdr.recs_sumlen);
+      /* the header gets them below in a logged change, which a rollback takes back without touching the estimates:
+       * so the next checkpoint writes the estimates, whatever the header then has */
+      bestspace->forget_written_estimates ();
     }
 
   /* log the desired changes.. and then change the header We need to log the header changes in order to always benefit
@@ -10378,6 +10381,8 @@ heap_get_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, I
     }
   // update in-memory
   bestspace->set_estimates (heap_hdr->num_pages, heap_hdr->num_recs, heap_hdr->recs_sumlen);
+  /* and the header has them now: set under its latch, as heap_bsmap_write_estimates () checks them under it */
+  bestspace->set_written_estimates (heap_hdr->num_recs, heap_hdr->recs_sumlen);
 
   *npages = heap_hdr->num_pages;
   *nobjs = heap_hdr->num_recs;
@@ -22525,7 +22530,7 @@ heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
   cubstorage::bestspace_registry::pinned *pins = NULL;
   // *INDENT-ON*
   std::size_t num_pins = 0, i;
-  int error, tran_index;
+  int error, pin_error, tran_index;
   bool check_interrupt;
 
   *busy = false;
@@ -22569,16 +22574,19 @@ heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
   /* a: first, so that what it merges into loaded maps is written by b in this checkpoint */
   error = heap_bsmap_apply_pending (thread_p, busy);
 
-  /* b: pinned, so that a drop meanwhile cannot free a bestspace being written (the registry mutex is not held) */
+  /* pinned, so that a drop meanwhile cannot free a bestspace being written (the registry mutex is not held); even
+   * after an error in a, for c */
+  pin_error = cubstorage::bestspaces.pin_all (pins, num_pins);
   if (error == NO_ERROR)
     {
-      error = cubstorage::bestspaces.pin_all (pins, num_pins);
+      error = pin_error;
     }
+  /* b */
   for (i = 0; i < num_pins && error == NO_ERROR; i++)
     {
       error = heap_bsmap_write_loaded (thread_p, &pins[i], busy);
     }
-  /* c: a hint, so even after an error in b */
+  /* c: a hint, so even after an error in a or b */
   for (i = 0; i < num_pins; i++)
     {
       heap_bsmap_write_estimates (thread_p, &pins[i]);
