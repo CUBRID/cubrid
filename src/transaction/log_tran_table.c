@@ -4287,6 +4287,7 @@ logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, voi
 static int
 logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
+  LF_TRAN_ENTRY *t_entry = thread_get_tran_entry (thread_p, THREAD_TS_GLOBAL_UNIQUE_STATS);
   LOG_TRAN_UNIQUE_STATS_CURSOR cursor;
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = NULL;
   GLOBAL_UNIQUE_STATS *stats = NULL;
@@ -4307,16 +4308,26 @@ logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 
       assert (unique_stats->locked_global_stats == NULL);
 
-      if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+      /* an index whose statistics are cached is still there (see logtb_unique_stats_index_exists) */
+      stats = NULL;
+      if (lf_hash_find (t_entry, &log_Gl.unique_stats_table.unique_stats_hash, &unique_stats->btid,
+			(void **) &stats) != NO_ERROR)
 	{
-	  /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
-	   * in doubt. Its root page is no longer an index, so there is nothing to update. */
-	  er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
-			unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
-	  continue;
+	  stats = NULL;
 	}
-
-      stats = logtb_get_global_unique_stats_entry (thread_p, &unique_stats->btid, true);
+      if (stats == NULL)
+	{
+	  if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+	    {
+	      /* The index is gone, e.g. restart rolled back the online build that created it while this transaction
+	       * was in doubt. Its root page is no longer an index, so there is nothing to update. */
+	      er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
+			    unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid,
+			    unique_stats->btid.vfid.fileid);
+	      continue;
+	    }
+	  stats = logtb_get_global_unique_stats_entry (thread_p, &unique_stats->btid, true);
+	}
       if (stats == NULL)
 	{
 	  if (error_code == NO_ERROR)
@@ -5910,6 +5921,8 @@ logtb_finalize_global_unique_stats_table (THREAD_ENTRY * thread_p)
  *
  *    NOTE: !!! DO NOT CALL THIS FUNCTION IF YOU HAVE A LATCH ON THE BTREE
  *          HEADER. THIS CAN CAUSE A DEADLOCK BETWEEN THE LATCH AND THE MUTEX !!!
+ *          A commit holds the entries of other indexes when it gets here (logtb_tran_lock_global_unique_stats), so
+ *          no page latch of any index may be held while waiting for an entry mutex.
  */
 static GLOBAL_UNIQUE_STATS *
 logtb_get_global_unique_stats_entry (THREAD_ENTRY * thread_p, BTID * btid, bool load_at_creation)
