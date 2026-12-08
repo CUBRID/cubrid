@@ -144,6 +144,14 @@ struct logwr_info;
 #define LOG_ISTRAN_ACTIVE(tdes) \
   ((tdes)->state == TRAN_ACTIVE && LOG_ISRESTARTED ())
 
+/* Whether the undo and redo records of a transaction outside a system operation are logged. Besides an active
+ * transaction, a 2PC transaction that commits after its prepare or commit decision logs them: checkpoints save those
+ * states, and after a restart the coordinator sends its decision again to finish the commit, so what the commit logs
+ * must not be dropped. Postpone records keep the LOG_ISTRAN_ACTIVE rule. */
+#define LOG_ISTRAN_LOGGABLE(tdes) \
+  (((tdes)->state == TRAN_ACTIVE || (tdes)->state == TRAN_UNACTIVE_2PC_PREPARE \
+    || (tdes)->state == TRAN_UNACTIVE_2PC_COMMIT_DECISION) && LOG_ISRESTARTED ())
+
 #define LOG_ISTRAN_COMMITTED(tdes) \
   ((tdes)->state == TRAN_UNACTIVE_COMMITTED \
    || (tdes)->state == TRAN_UNACTIVE_WILL_COMMIT \
@@ -1265,6 +1273,10 @@ extern int logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, B
 extern int logtb_delete_global_unique_stats (THREAD_ENTRY * thread_p, BTID * btid);
 extern int logtb_reflect_global_unique_stats_to_btree (THREAD_ENTRY * thread_p);
 extern int logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p);
+extern int logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern int logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const char *data, int length);
+extern void logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BTID * btid);
+extern void logtb_rv_2pc_clear_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 
 extern void log_set_ha_promotion_time (THREAD_ENTRY * thread_p, INT64 ha_promotion_time);
 extern void log_set_db_restore_time (THREAD_ENTRY * thread_p, INT64 db_restore_time);
@@ -1281,7 +1293,10 @@ extern void logpb_dump_log_page_area (THREAD_ENTRY * thread_p, LOG_PAGE * log_pg
 extern void logpb_page_get_first_null_block_lsa (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr,
 						 LOG_LSA * first_null_block_lsa);
 
-extern void logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index);
+/* wait_seconds of logtb_slam_transaction (): how long to wait for the slammed connection to be closed */
+#define LOGTB_SLAM_NO_WAIT 0
+#define LOGTB_SLAM_WAIT_SECONDS 10
+extern void logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index, int wait_seconds);
 extern int xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill_user, char *kill_host,
 				   int kill_pid);
 extern int xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_id, bool interrupt_only);
