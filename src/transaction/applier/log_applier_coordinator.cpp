@@ -88,6 +88,8 @@ static_assert (LA_MAX_WORKER_COUNT <= 64, "la_Coordinator_pending_room_workers k
 
 /* tasks pushed to the worker queues so far */
 static UINT64 la_Coordinator_queued_count = 0;
+/* when the coordinator last pushed a task to a worker queue (la_monotonic_now_ns), 0 before the first */
+static UINT64 la_Coordinator_last_queued_ns = 0;
 /* Gate completion version and la_Coordinator_queued_count when the coordinator last asked the workers to commit.
  * Until a unit completes or a task is queued after a request, the request still reaches every open transaction a
  * parked task may wait for, so asking again would only make the workers commit again after their next task. */
@@ -203,6 +205,7 @@ la_coordinator_initialize (const LA_COORDINATOR_CONFIG *config)
   la_Coordinator_next_worker = 0;
   la_Coordinator_pending_scan_valid = false;
   la_Coordinator_queued_count = 0;
+  la_Coordinator_last_queued_ns = 0;
   la_Coordinator_requested_completion = UINT64_MAX;
   la_Coordinator_requested_queued = UINT64_MAX;
   la_Coordinator_targeted_completion = UINT64_MAX;
@@ -697,6 +700,7 @@ la_coordinator_enqueue_task (LA_TASK *task_in, LA_SCHED_STATUS sched_status, int
   la_task_queue_set_caught_up (false);
 
   la_Coordinator_queued_count++;
+  la_Coordinator_last_queued_ns = task.queue_enter_ns;
 
   return la_task_queue_push (&task, worker);
 }
@@ -1473,4 +1477,15 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
   la_coordinator_trace_schedule (task, LA_SCHED_PARKED, UINT64_MAX);
 
   return error;
+}
+
+/*
+ * la_coordinator_last_queued_ns - when the coordinator last pushed a task to a worker queue
+ *
+ * return: la_monotonic_now_ns of the last push, 0 before the first
+ */
+UINT64
+la_coordinator_last_queued_ns (void)
+{
+  return la_Coordinator_last_queued_ns;
 }

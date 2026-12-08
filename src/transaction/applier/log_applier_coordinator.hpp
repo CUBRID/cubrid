@@ -79,4 +79,7 @@ extern int la_coordinator_drain (void);
 /* Return true after pending, in-flight and commit-order state are empty. */
 extern bool la_coordinator_drain_complete (void);
 
+/* Return when a task was last pushed to a worker queue (la_monotonic_now_ns), 0 before the first. */
+extern UINT64 la_coordinator_last_queued_ns (void);
+
 #endif /* _LOG_APPLIER_COORDINATOR_HPP_ */

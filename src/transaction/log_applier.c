@@ -129,8 +129,8 @@
 #define LA_STAT_STORE_INTERVAL_MSECS            1000	/* store the apply statistics at most this often */
 #define LA_MARKER_DELETE_INTERVAL_MSECS         1000	/* delete applied-tx markers at most this often */
 #define LA_MIN_TIME_COMMIT_INTERVAL_MSECS       100	/* lower bound of the adaptive apply info save interval */
-/* how long the read position and the end of the copied log must stay put before the workers are told the coordinator
- * caught up (la_coordinator_wait_caught_up) */
+/* how long after the last task handed out the workers are told the coordinator caught up
+ * (la_coordinator_wait_caught_up) */
 #define LA_CAUGHT_UP_SETTLE_MSECS               10
 
 #define LA_MAX_REPL_ITEMS                       1000
@@ -865,7 +865,7 @@ static bool la_record_end_is_stale (void);
 static int la_change_state (void);
 static int la_log_commit (bool update_commit_time);
 static int la_log_commit_in_background (bool update_commit_time);
-static void la_coordinator_wait_caught_up (LOG_LSA copied_eof_lsa);
+static void la_coordinator_wait_caught_up (void);
 static void la_log_commit_prepare (bool update_commit_time);
 static unsigned long la_get_mem_size (void);
 static int la_check_mem_size (void);
@@ -11514,7 +11514,6 @@ la_log_commit (bool update_commit_time)
 /*
  * la_coordinator_wait_caught_up() - wait a moment for the copied log to grow, the coordinator having read all of it
  *   return: none
- *   copied_eof_lsa(in): eof_lsa of the copied log header, as copied under cache_pb->mutex
  *
  * Note:
  *   The workers commit what they hold as soon as their queues are empty (la_task_queue_set_caught_up). Otherwise a
@@ -11524,40 +11523,32 @@ la_log_commit (bool update_commit_time)
  *   worker honours a request after the task it is applying, so a worker that applies a chain would commit every few
  *   tasks.
  *
- *   The workers are told only once neither the read position nor the end of the copied log (copied_eof_lsa) has
- *   moved for LA_CAUGHT_UP_SETTLE_MSECS. The read position alone stays put while the coordinator waits for the rest
- *   of a record that spans pages still being copied. While the master keeps writing, the coordinator,
- *   which only hands transactions out, reaches the end of the copied log after nearly every one of them, and each
- *   worker emptied its queue and committed that often: with more than one worker the slave committed a few times as
- *   often as the serial applier, which applies what came meanwhile in one transaction, and a master in sync mode
- *   waited for the log flushes. The workers then commit at their interval until the log stops growing.
+ *   The workers are told only once no task has been handed out for LA_CAUGHT_UP_SETTLE_MSECS
+ *   (la_coordinator_last_queued_ns). While the master keeps writing, the coordinator, which only hands transactions
+ *   out, reaches the end of the copied log after nearly every one of them, and each worker emptied its queue and
+ *   committed that often: with more than one worker the slave committed a few times as often as the serial applier,
+ *   which applies what came meanwhile in one transaction, and a master in sync mode waited for the log flushes. The
+ *   workers then commit at their interval while transactions keep coming. The growth of the log is not watched: the
+ *   master keeps writing records that give no task (vacuum and the like) after its last transaction, and waiting for
+ *   them to stop kept the last transactions on the slave to the end of the commit interval.
  */
 static void
-la_coordinator_wait_caught_up (LOG_LSA copied_eof_lsa)
+la_coordinator_wait_caught_up (void)
 {
-  static LOG_LSA wait_lsa = LSA_INITIALIZER;
-  static LOG_LSA wait_eof_lsa = LSA_INITIALIZER;
-  static UINT64 wait_since_ns = 0;
   UINT64 now_ns = la_monotonic_now_ns ();
+  UINT64 last_queued_ns = la_coordinator_last_queued_ns ();
   UINT64 settle_ns = (UINT64) LA_CAUGHT_UP_SETTLE_MSECS * 1000000ULL;
+  UINT64 idle_ns = (now_ns > last_queued_ns) ? now_ns - last_queued_ns : 0;
   int wait_msec = 100;
 
-  if (wait_since_ns == 0 || !LSA_EQ (&wait_lsa, &la_Info.final_lsa) || !LSA_EQ (&wait_eof_lsa, &copied_eof_lsa))
-    {
-      /* the coordinator read on, or the copied log grew, since the last wait: start counting again */
-      LSA_COPY (&wait_lsa, &la_Info.final_lsa);
-      LSA_COPY (&wait_eof_lsa, &copied_eof_lsa);
-      wait_since_ns = now_ns;
-    }
-
-  if (now_ns - wait_since_ns >= settle_ns)
+  if (last_queued_ns == 0 || idle_ns >= settle_ns)
     {
       la_task_queue_set_caught_up (true);
     }
   else
     {
-      /* come back when the log would have stayed long enough */
-      wait_msec = (int) ((settle_ns - (now_ns - wait_since_ns) + 999999ULL) / 1000000ULL);
+      /* come back when no task would have been handed out for long enough */
+      wait_msec = (int) ((settle_ns - idle_ns + 999999ULL) / 1000000ULL);
     }
 
   /* a finished task wakes the wait at once, and parked tasks behind it are released */
@@ -13686,7 +13677,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	  if (final_log_hdr.eof_lsa.load ().pageid < la_Info.final_lsa.pageid)
 	    {
 	      /* no new page yet; wait as the caught-up branch at the end of this loop does */
-	      la_coordinator_wait_caught_up (final_log_hdr.eof_lsa.load ());
+	      la_coordinator_wait_caught_up ();
 	      continue;
 	    }
 
@@ -13724,7 +13715,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 				"requested pageid (%lld) is greater than append_las.pageid (%lld) in log header",
 				(long long int) la_Info.final_lsa.pageid,
 				(long long int) final_log_hdr.append_lsa.load ().pageid);
-		  la_coordinator_wait_caught_up (final_log_hdr.eof_lsa.load ());
+		  la_coordinator_wait_caught_up ();
 		  continue;
 		}
 
@@ -13812,7 +13803,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 				(long long int) final_log_hdr.append_lsa.load ().pageid);
 #endif
 		  /* wait a moment and retry it; a finished task may release parked work meanwhile */
-		  la_coordinator_wait_caught_up (final_log_hdr.eof_lsa.load ());
+		  la_coordinator_wait_caught_up ();
 		  continue;
 		}
 	      else
@@ -14057,7 +14048,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    {
 	      /* caught up with the log: wait for a worker result instead of sleeping, so a finished task wakes the
 	       * loop at once and parked tasks behind it are released */
-	      la_coordinator_wait_caught_up (final_log_hdr.eof_lsa.load ());
+	      la_coordinator_wait_caught_up ();
 	      continue;
 	    }
 	}			/* while (!LSA_ISNULL (&la_Info.final_lsa) && la_applier_need_shutdown == false) */
