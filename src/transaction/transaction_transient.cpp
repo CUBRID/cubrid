@@ -210,6 +210,18 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
   return NO_ERROR;
 }
 
+/*
+ * xtx_has_lob_locator () - tell whether the transaction of THREAD_P holds any LOB locator entry, that is, whether it
+ *			    created or deleted a LOB (CBRD-27892: a row flush skips the LOB relocation without one)
+ */
+bool
+xtx_has_lob_locator (cubthread::entry *thread_p)
+{
+  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+
+  return tdes != NULL && !RB_EMPTY (&tdes->lob_locator_root);
+}
+
 LOB_LOCATOR_STATE
 xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *real_locator)
 {

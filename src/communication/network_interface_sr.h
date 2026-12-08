@@ -215,6 +215,7 @@ extern void sboot_compact_start (THREAD_ENTRY * thread_p, unsigned int rid, char
 extern void sboot_compact_stop (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 
 extern void slocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void slocator_relocate_lobs (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void ssession_find_or_create_session (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void ssession_end_session (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void ssession_set_row_count (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);

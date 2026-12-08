@@ -6763,8 +6763,10 @@ error3:
 /* *INDENT-OFF* */
 /* Complete the row after destination selection, before heap/index writes.
  * Copy-area and explicit workspace inputs use the same received owner, preserving
- * LOB effects and the current header. The enclosing caller keeps the owner and
- * borrowed view alive; memory cleanup does not roll back the database writes. */
+ * LOB effects and the current header. A workspace record first gets its LOBs put
+ * into the column directories (heap_relocate_workspace_lobs ()). The enclosing caller
+ * keeps the owner and borrowed view alive; memory cleanup does not roll back the
+ * database writes. */
 static int
 locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES **record,
                             bool from_copyarea, bool from_workspace, heap_pending_record *pending,
@@ -6773,19 +6775,36 @@ locator_finalize_oos_record (THREAD_ENTRY *thread_p, const OID *class_oid, RECDE
   if ((from_copyarea || from_workspace) && catcls_Enable && !OID_IS_ROOTOID (class_oid)
       && !oid_is_system_class (class_oid) && (*record)->length > 0)
     {
-      bool needs_preparation;
+      bool needs_preparation = false;
+      bool relocated = false;
+      /* validates the header of a received record before anything decodes it */
       int error = heap_oos_needs_record_preparation (thread_p, class_oid, *record, &needs_preparation);
       if (error != NO_ERROR)
 	{
 	  return error;
 	}
-      if (needs_preparation)
+      /* A client flush can carry a LOB outside the column directory of the class (CBRD-27892). The log
+       * applier does not handle LOBs (obt_apply_assignments ()), so their paths are not on this host. */
+      if (from_workspace && !LOG_CHECK_LOG_APPLIER (thread_p))
+	{
+	  assert (received != nullptr);
+	  error = heap_relocate_workspace_lobs (thread_p, class_oid, *record, received, &relocated);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+      /* a relocation rebuilt the record into RECEIVED, as a preparation does */
+      if (needs_preparation && !relocated)
 	{
 	  error = heap_prepare_oos_record (thread_p, class_oid, *record, received);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
+	}
+      if (needs_preparation || relocated)
+	{
 	  *converted = received->get_recdes ();
 	  *record = converted;
 	  pending = received;
@@ -15085,6 +15104,174 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 
 error_exit:
 
+  if (fetch_area)
+    {
+      locator_free_copy_area (fetch_area);
+      fetch_area = NULL;
+    }
+  if (attrinfo_inited)
+    {
+      heap_attrinfo_end (thread_p, &attr_info);
+    }
+  if (scancache_inited)
+    {
+      heap_scancache_end_modify (thread_p, &upd_scancache);
+    }
+
+  return error;
+}
+
+/*
+ * xlocator_relocate_lobs () - put the LOBs of every row of a class that are outside the column directories of the
+ *			       class there
+ *
+ * return: NO_ERROR if all OK, ER_ status otherwise
+ *
+ *   thread_p(in): thread context
+ *   class_oid(in): class whose rows are rewritten
+ *
+ *  Note: CBRD-27892. Used by PROMOTE PARTITION once the promoted class is not a partition anymore (see
+ *	  heap_object_relocate_lobs ()). Proper lock (SCH_M_LOCK) is assumed when this function is reached, so the
+ *	  dirty snapshot sees every row that exists now, including rows committed after the snapshot of this
+ *	  transaction was taken. No supplemental log is appended for the rows (DDL work), and the row updates
+ *	  are not replicated: the statement is (do_statement () suppresses replication while it runs). The log
+ *	  applier does not relocate (do_promote_partition_list ()), so the rows on a slave keep the locators they
+ *	  had, as before; the LOB files are not replicated anyway.
+ */
+int
+xlocator_relocate_lobs (THREAD_ENTRY * thread_p, OID * class_oid)
+{
+  LOCK class_lock = SCH_M_LOCK;
+  LOCK oid_lock = X_LOCK;
+  LC_COPYAREA *fetch_area = NULL;
+  LC_COPYAREA_MANYOBJS *mobjs = NULL;
+  LC_COPYAREA_ONEOBJ *obj = NULL;
+  RECDES recdes;
+  HEAP_CACHE_ATTRINFO attr_info;
+  HEAP_SCANCACHE upd_scancache;
+  int error = NO_ERROR;
+  HFID hfid;
+  int nobjects = 0, nfetched = -1, i = 0;
+  OID last_oid;
+  bool scancache_inited = false;
+  bool attrinfo_inited = false;
+  bool has_lob = false;
+  bool relocated;
+  bool save_no_supplemental_log = thread_p->no_supplemental_log;
+  MVCC_SNAPSHOT dirty_snapshot;
+
+  HFID_SET_NULL (&hfid);
+  OID_SET_NULL (&last_oid);
+  dirty_snapshot.snapshot_fnc = mvcc_satisfies_dirty;
+
+  if (class_oid == NULL || OID_ISNULL (class_oid))
+    {
+      error = ER_UNEXPECTED;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Unexpected argument of class OID.");
+      return error;
+    }
+
+  error = heap_attrinfo_start (thread_p, class_oid, -1, NULL, &attr_info);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+  attrinfo_inited = true;
+
+  for (i = 0; i < attr_info.num_values; i++)
+    {
+      DB_TYPE type = TP_DOMAIN_TYPE (attr_info.values[i].last_attrepr->domain);
+      if (TP_IS_LOB_TYPE (type))
+	{
+	  has_lob = true;
+	  break;
+	}
+    }
+  if (!has_lob)
+    {
+      goto exit;
+    }
+
+  error = heap_get_class_hfid (thread_p, class_oid, &hfid, NULL);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  error = heap_scancache_start_modify (thread_p, &upd_scancache, &hfid, class_oid, SINGLE_ROW_UPDATE, NULL);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+  scancache_inited = true;
+
+  thread_p->no_supplemental_log = true;
+
+  while (nobjects != nfetched)
+    {
+      int nfailed_instances = 0;
+
+      error =
+	xlocator_lock_and_fetch_all (thread_p, &hfid, &oid_lock, NULL, class_oid, &class_lock, &nobjects, &nfetched,
+				     &nfailed_instances, &last_oid, &fetch_area, &dirty_snapshot);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      if (nfailed_instances != 0)
+	{
+	  error = ER_UNEXPECTED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Some instance is not locked.");
+	  goto exit;
+	}
+
+      if (fetch_area == NULL)
+	{
+	  error = ER_UNEXPECTED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Fetch area should not be NULL.");
+	  goto exit;
+	}
+      mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (fetch_area);
+      obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (mobjs);
+
+      for (i = 0; i < mobjs->num_objs; i++)
+	{
+	  if (obj->operation == LC_FETCH_DECACHE_LOCK)
+	    {
+	      /* Skip decache lock objects, they have been added by lock_notify_isolation_incons function. */
+	      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+	      continue;
+	    }
+	  LC_RECDES_TO_GET_ONEOBJ (fetch_area, obj, &recdes);
+
+	  error = heap_attrinfo_clear_dbvalues (&attr_info);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
+	  error = heap_attrinfo_read_dbvalues (thread_p, &obj->oid, &recdes, &attr_info);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
+	  error = heap_object_relocate_lobs (thread_p, &upd_scancache, &attr_info, &obj->oid, &relocated);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
+	  COPY_OID (&last_oid, &obj->oid);
+	  obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+	}
+      locator_free_copy_area (fetch_area);
+      fetch_area = NULL;
+    }
+
+exit:
+  thread_p->no_supplemental_log = save_no_supplemental_log;
   if (fetch_area)
     {
       locator_free_copy_area (fetch_area);

@@ -8111,6 +8111,8 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
   DB_OBJLIST *obj = NULL;
   int promoted_count = 0, partitions_count = 0;
   OID *partitions = NULL;
+  SM_ATTRIBUTE *att = NULL;
+  bool has_lob = false;
 
   /* sanity check */
   assert (parser != NULL && alter != NULL && pinfo != NULL);
@@ -8194,10 +8196,39 @@ do_promote_partition_list (PARSER_CONTEXT * parser, PT_NODE * alter, SM_PARTITIO
 	  goto exit;
 	}
 
+      has_lob = false;
+      for (att = smsubclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  if (TP_IS_LOB_TYPE (TP_DOMAIN_TYPE (att->domain)))
+	    {
+	      has_lob = true;
+	      break;
+	    }
+	}
+
       error = do_promote_partition (smsubclass);
       if (error != NO_ERROR)
 	{
 	  goto exit;
+	}
+
+      if (has_lob && db_get_client_type () != DB_CLIENT_TYPE_LOG_APPLIER)
+	{
+	  /* CBRD-27892: the LOBs of the rows are in the column directories of the partitioned class, which DROP TABLE
+	   * of the partitioned class removes; put them in the column directories of the promoted class. The server
+	   * must see the promoted class first, and the cached instances would keep the old locators, so they are
+	   * flushed and decached. REMOVE PARTITIONING, COALESCE and REORGANIZE do not come here: they insert the rows
+	   * of the promoted classes back into the partitioned class and drop the promoted classes. The log applier
+	   * does not handle LOBs (locator_class_has_lob_attribute ()). */
+	  error = sm_flush_and_decache_objects (subclass, true);
+	  if (error == NO_ERROR)
+	    {
+	      error = locator_relocate_lobs (ws_oid (subclass));
+	    }
+	  if (error != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 	}
 
       error = sm_update_class_timestamp (subclass);

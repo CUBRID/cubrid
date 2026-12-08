@@ -70,6 +70,7 @@
 #include "elo.h"
 #include "db_elo.h"
 #include "es_posix.h"
+#include "lob_locator.hpp"
 #include "string_opfunc.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -984,6 +985,9 @@ static SCAN_CODE heap_attrinfo_transform_header_to_disk (THREAD_ENTRY * thread_p
 							 bool is_update, bool has_oos);
 
 // *INDENT-OFF*
+static int heap_lob_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid, OID * owner);
+static int heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid,
+					DB_VALUE * dbvalue);
 static SCAN_CODE heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info, OR_BUF * buf,
 							  std::vector<heap_oos_column_plan> * oos_plan,
 							  std::set<int> * incremented_attrids, int offset_size, int header_size,
@@ -15160,6 +15164,74 @@ heap_oos_find_vfid (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * oos_vfid,
   return heap_oos_find_vfid_internal (thread_p, hfid, oos_vfid, docreate, PGBUF_UNCONDITIONAL_LATCH);
 }
 
+/* Name of the column directory of the attribute ATTRID of the class whose heap is HFID, relative to the LOB base
+ * path, as locator_lob_make_dir_path () names it for DROP and TRUNCATE (es_make_lob_dir_name ()). */
+static int
+heap_lob_column_dir (const HFID * hfid, ATTR_ID attrid, char *dir, size_t size)
+{
+  return es_make_lob_dir_name (dir, size, HFID_AS_ARGS (hfid), attrid);
+}
+
+/*
+ * heap_lob_copy_to_column_dir () - Copy the LOB in DBVALUE into the column directory of an attribute
+ *   return: error code
+ *   class_oid(in): class whose column directory keeps the LOB
+ *   attrid(in): LOB attribute
+ *   dbvalue(in/out): LOB value; points to the copy on success
+ *
+ * Note: The column directory (heap_lob_column_dir ()) is under the LOB base path, which DROP and TRUNCATE remove.
+ *       The copy is named after the class. elo_copy_with_prefix () moves a transient or deleted source
+ *       instead of copying it.
+ */
+static int
+heap_lob_copy_to_column_dir (THREAD_ENTRY * thread_p, const OID * class_oid, ATTR_ID attrid, DB_VALUE * dbvalue)
+{
+  DB_ELO dest_elo, *elo_p;
+  DB_TYPE type = db_value_type (dbvalue);
+  char *save_meta_data, *new_meta_data = NULL;
+  char lob_path_prefix[PATH_MAX];
+  HFID hfid;
+  int rv;
+
+  assert (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB);
+  elo_p = db_get_elo (dbvalue);
+  assert (elo_p != NULL);
+
+  if (heap_get_class_name (thread_p, class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
+    {
+      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+    }
+
+  /* an instance of the class is being transformed, so its heap must exist. */
+  if (heap_get_class_hfid (thread_p, class_oid, &hfid, NULL) != NO_ERROR)
+    {
+      free_and_init (new_meta_data);
+      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+    }
+
+  rv = heap_lob_column_dir (&hfid, attrid, lob_path_prefix, sizeof (lob_path_prefix));
+  if (rv != NO_ERROR)
+    {
+      free_and_init (new_meta_data);
+      return rv;
+    }
+  save_meta_data = elo_p->meta_data;
+  elo_p->meta_data = new_meta_data;
+  rv = db_elo_copy_with_prefix (elo_p, lob_path_prefix, &dest_elo);
+  free_and_init (elo_p->meta_data);
+  elo_p->meta_data = save_meta_data;
+
+  if (rv < 0)
+    {
+      return rv;
+    }
+
+  pr_clear_value (dbvalue);
+  db_make_elo (dbvalue, type, &dest_elo);
+  dbvalue->need_clear = true;
+  return NO_ERROR;
+}
+
 /*
  * heap_oos_find_vfid_nowait () - heap_oos_find_vfid (docreate == false) that never waits for the header latch
  *   return         : true on success; false when the header latch is busy or on error (er may not be set)
@@ -15181,8 +15253,7 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 {
   DB_VALUE *dbvalue;
   const PR_TYPE *pr_type;
-  DB_ELO dest_elo, *elo_p;
-  char *save_meta_data, *new_meta_data;
+  DB_ELO *elo_p;
   int length;
   int rv;
   OR_BUF buf;
@@ -15210,42 +15281,23 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 	  return S_SUCCESS;
 	}
 
-      if (heap_get_class_name (thread_p, &class_oid, &new_meta_data) != NO_ERROR || new_meta_data == NULL)
+      /* see heap_attrinfo_transform_variable_to_disk (): a partition row keeps its LOBs with the partitioned class */
+      OID lob_owner_oid;
+      rv = heap_lob_owner_class (thread_p, &class_oid, &lob_owner_oid);
+      if (rv == NO_ERROR)
 	{
-	  return S_ERROR;
+	  rv = heap_lob_copy_to_column_dir (thread_p, &lob_owner_oid, value->attrid, dbvalue);
 	}
-      {
-	HFID hfid;
-	char lob_path_prefix[PATH_MAX];
-
-	/* an instance of the class is being transformed, so its heap must exist. */
-	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR
-	    || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
-	  {
-	    free_and_init (new_meta_data);
-	    return S_ERROR;
-	  }
-	save_meta_data = elo_p->meta_data;
-	elo_p->meta_data = new_meta_data;
-	rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
-      }
-
-      free_and_init (elo_p->meta_data);
-      elo_p->meta_data = save_meta_data;
 
       /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
        * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
        * elo again. Otherwize it will generate 2 copies. */
       value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
 
-      if (rv < 0)
+      if (rv != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
-
-      pr_clear_value (dbvalue);
-      db_make_elo (dbvalue, pr_type->id, &dest_elo);
-      dbvalue->need_clear = true;
     }
 
   length = pr_type->get_disk_size_of_value (dbvalue);
@@ -15458,13 +15510,36 @@ heap_attrinfo_prepare_record (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRINFO *attr_
   return status;
 }
 
+/* Rebuild SOURCE from the values read into ATTR_INFO, without LOB copy, keeping the source MVCC header. */
+static int
+heap_prepare_record_keep_header (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRINFO *attr_info, RECDES *source,
+                                 heap_pending_record *pending)
+{
+  record_descriptor *record = &pending->record ();
+  if (heap_attrinfo_prepare_record (thread_p, attr_info, nullptr, pending, false) != S_SUCCESS)
+    {
+      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+    }
+  MVCC_REC_HEADER header;
+  int error = or_mvcc_get_header (source, &header);
+  if (error == NO_ERROR)
+    {
+      RECDES target = record->get_recdes ();
+      header.repid = attr_info->last_classrepr->id;
+      header.mvcc_flag = (header.mvcc_flag & ~OR_RECORD_FLAG_HAS_OOS)
+                         | (heap_recdes_contains_oos (&target) ? OR_RECORD_FLAG_HAS_OOS : 0);
+      error = or_mvcc_set_header (&target, &header);
+      record->set_record_length (target.length);
+    }
+  return error;
+}
+
 /* Adapt a received/redistributed record once. No LOB copy or assignment effects;
  * preserve the source MVCC header when rebuilding its compact representation. */
 int
 heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES *source,
                          heap_pending_record *pending)
 {
-  record_descriptor *record = &pending->record ();
   HEAP_CACHE_ATTRINFO attr_info;
   int error = heap_attrinfo_start (thread_p, source_class, -1, nullptr, &attr_info);
   if (error != NO_ERROR)
@@ -15472,25 +15547,255 @@ heap_prepare_oos_record (THREAD_ENTRY *thread_p, const OID *source_class, RECDES
       return error;
     }
   error = heap_attrinfo_read_dbvalues (thread_p, &oid_Null_oid, source, &attr_info);
-  if (error == NO_ERROR
-      && heap_attrinfo_prepare_record (thread_p, &attr_info, nullptr, pending, false) != S_SUCCESS)
-    {
-      error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
-    }
   if (error == NO_ERROR)
     {
-      MVCC_REC_HEADER header;
-      error = or_mvcc_get_header (source, &header);
-      if (error == NO_ERROR)
+      error = heap_prepare_record_keep_header (thread_p, &attr_info, source, pending);
+    }
+  heap_attrinfo_end (thread_p, &attr_info);
+  return error;
+}
+
+/* PATH (a POSIX LOB path) relative to the LOB base path, or NULL if it is outside the base path. A locator
+ * CUBRID makes is relative ("ces_NNN/name", "<h>_<v>_<f>_<a>/ces_NNN/name"; es_posix.c); an absolute one under
+ * the base path (two-depth layout, user data) is reduced to the same form. */
+static const char *
+heap_lob_path_relative (const char *path)
+{
+  size_t len;
+
+  if (!IS_ABS_PATH (path))
+    {
+      return path;
+    }
+  len = strlen (es_base_dir);
+  /* es_posix.c joins the base path and the rest with a separator, even when the base path ends with one */
+  if (len > 0 && strncmp (path, es_base_dir, len) == 0
+      && (path[len] == PATH_SEPARATOR || es_base_dir[len - 1] == PATH_SEPARATOR))
+    {
+      path += len;
+      while (*path == PATH_SEPARATOR)
         {
-          RECDES target = record->get_recdes ();
-          header.repid = attr_info.last_classrepr->id;
-          header.mvcc_flag = (header.mvcc_flag & ~OR_RECORD_FLAG_HAS_OOS)
-                             | (heap_recdes_contains_oos (&target) ? OR_RECORD_FLAG_HAS_OOS : 0);
-          error = or_mvcc_set_header (&target, &header);
-          record->set_record_length (target.length);
+          path++;
+        }
+      return path;
+    }
+  return NULL;
+}
+
+/* Whether PATH (a POSIX LOB path) is under the directory DIR (relative to the LOB base path). */
+static bool
+heap_lob_path_is_under (const char *path, const char *dir)
+{
+  const char *rel = heap_lob_path_relative (path);
+  size_t len = strlen (dir);
+  return rel != NULL && strncmp (rel, dir, len) == 0 && rel[len] == PATH_SEPARATOR;
+}
+
+/* Whether the file of PATH (a POSIX LOB path) does not exist. Any other failure of stat () is left to the copy,
+ * which reports it. */
+static bool
+heap_lob_file_is_missing (const char *path)
+{
+  const char *rel = heap_lob_path_relative (path);
+  char abs_path[PATH_MAX];
+  struct stat st;
+
+  if (rel != NULL && !IS_ABS_PATH (rel))
+    {
+      if (snprintf (abs_path, sizeof (abs_path), "%s%c%s", es_base_dir, PATH_SEPARATOR, rel) >= (int) sizeof (abs_path))
+        {
+          return false;
+        }
+      path = abs_path;
+    }
+  return stat (path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR);
+}
+
+/* Whether PATH is under a top-level "ces*" directory of the LOB base path, which boot and shutdown
+ * remove (fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD)). Files a client creates are there. */
+static bool
+heap_lob_path_is_temporary (const char *path)
+{
+  const char *rel = heap_lob_path_relative (path);
+  return rel != NULL && strncmp (rel, BOOT_LOB_TEMP_DIR_KEYWORD, strlen (BOOT_LOB_TEMP_DIR_KEYWORD)) == 0;
+}
+
+/* The class whose column directories keep the LOBs of a row of CLASS_OID: the root of a partitioned class when
+ * CLASS_OID is one of its partitions, as a server INSERT names them (qexec_execute_insert () transforms the row
+ * with the root), so that a row moved to another partition keeps its LOBs when its old partition is dropped,
+ * coalesced or reorganized; otherwise CLASS_OID itself. A server UPDATE transforms with the partition and
+ * uses this too (heap_attrinfo_dbvalue_to_recdes ()). */
+static int
+heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
+{
+  OR_PARTITION part;
+  REPR_ID repr_id;
+  OID *supers = NULL;
+  int has_partition_info = 0, super_count = 0;
+  int error;
+
+  COPY_OID (owner, class_oid);
+  part.values = NULL;
+  error = heap_class_get_partition_info (thread_p, class_oid, &part, NULL, &repr_id, &has_partition_info);
+  if (part.values != NULL)
+    {
+      db_seq_free (part.values);
+      part.values = NULL;
+    }
+  if (error != NO_ERROR || !has_partition_info)
+    {
+      return error;
+    }
+
+  /* a partition has one superclass, the partitioned class; the partitioned class has none */
+  error = heap_get_class_supers (thread_p, class_oid, &supers, &super_count);
+  if (error == NO_ERROR && super_count == 1)
+    {
+      has_partition_info = 0;
+      error = heap_class_get_partition_info (thread_p, &supers[0], &part, NULL, &repr_id, &has_partition_info);
+      if (part.values != NULL)
+        {
+          db_seq_free (part.values);
+        }
+      if (error == NO_ERROR && has_partition_info)
+        {
+          COPY_OID (owner, &supers[0]);
         }
     }
+  if (supers != NULL)
+    {
+      free_and_init (supers);
+    }
+  return error;
+}
+
+/* CBRD-27892: a LOB a stored row points to must be in a column directory "<h>_<v>_<f>_<a>", which DROP and
+ * TRUNCATE remove; a top-level "ces*" directory is removed at boot and shutdown. The server write path puts an
+ * assigned LOB in a column directory while it builds the row (heap_attrinfo_dbvalue_to_recdes ()); a client
+ * workspace flush (the object template path of triggers, views, ...) sends a LOB still where the client created
+ * it. Here, once the class of the row is known, put every LOB this transaction created outside the column
+ * directory of heap_lob_owner_class () there. A LOB the transaction did not create is left as it is: the row
+ * already stored it, or it is user data. A transient source, or a top-level source the locator entry still
+ * names, is referenced by nothing else (the client copied it for this row), so it is moved; any other source
+ * is copied. RELOCATED tells whether PENDING holds the rebuilt record. */
+int
+heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECDES *source,
+                              heap_pending_record *pending, bool *relocated)
+{
+  HEAP_CACHE_ATTRINFO attr_info;
+  OID owner_oid;
+  HFID hfid;
+  char column_dir[PATH_MAX];
+  bool has_lob = false, hfid_read = false;
+  int i, error;
+
+  *relocated = false;
+  /* only a LOB this transaction created is relocated: without any LOB locator entry there is none, and most
+   * flushes are in such transactions; this costs no lookup of the class representation */
+  if (!xtx_has_lob_locator (thread_p))
+    {
+      return NO_ERROR;
+    }
+  /* tell from the cached representation, before an attribute information is built for the row */
+  int cache_index = -1;
+  OR_CLASSREP *repr = heap_classrepr_get (thread_p, class_oid, nullptr, NULL_REPRID, &cache_index);
+  if (repr == nullptr)
+    {
+      return er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
+    }
+  for (i = 0; i < repr->n_attributes && !has_lob; i++)
+    {
+      has_lob = TP_IS_LOB_TYPE (repr->attributes[i].type);
+    }
+  heap_classrepr_free_and_init (repr, &cache_index);
+  if (!has_lob)
+    {
+      return NO_ERROR;
+    }
+
+  error = heap_attrinfo_start (thread_p, class_oid, -1, nullptr, &attr_info);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  error = heap_attrinfo_read_dbvalues (thread_p, &oid_Null_oid, source, &attr_info);
+  for (i = 0; error == NO_ERROR && i < attr_info.num_values; i++)
+    {
+      HEAP_ATTRVALUE *value = &attr_info.values[i];
+      DB_TYPE type = value->last_attrepr->type;
+      if (!TP_IS_LOB_TYPE (type) || db_value_is_null (&value->dbvalue))
+        {
+          continue;
+        }
+      DB_ELO *elo = db_get_elo (&value->dbvalue);
+      /* only POSIX is supported (elo_copy_with_prefix ()) */
+      if (elo == NULL || elo->locator == NULL || es_get_type (elo->locator) != ES_POSIX)
+        {
+          continue;
+        }
+      /* before the class record is read for the column directory: most LOBs of a row are not this transaction's */
+      ES_URI real_locator;
+      LOB_LOCATOR_STATE state = lob_locator_find (elo->locator, real_locator);
+      if (state != LOB_TRANSIENT_CREATED && state != LOB_PERMANENT_CREATED)
+        {
+          continue;
+        }
+      if (!hfid_read)
+        {
+          error = heap_lob_owner_class (thread_p, class_oid, &owner_oid);
+          if (error == NO_ERROR)
+            {
+              error = heap_get_class_hfid (thread_p, &owner_oid, &hfid, NULL);
+            }
+          if (error != NO_ERROR)
+            {
+              break;
+            }
+          hfid_read = true;
+        }
+      error = heap_lob_column_dir (&hfid, value->attrid, column_dir, sizeof (column_dir));
+      if (error != NO_ERROR)
+        {
+          break;
+        }
+      if (heap_lob_path_is_under (ES_POSIX_PATH_POS (elo->locator), column_dir))
+        {
+          continue;
+        }
+
+      /* elo_copy_with_prefix () moves a deleted source. Only when the entry still names the source itself:
+       * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
+      bool move_source = false;
+      if (state == LOB_PERMANENT_CREATED && heap_lob_path_is_temporary (ES_POSIX_PATH_POS (elo->locator))
+          && strcmp (real_locator, elo->locator) == 0)
+        {
+          error = lob_locator_change_state (elo->locator, NULL, LOB_PERMANENT_DELETED);
+          if (error != NO_ERROR)
+            {
+              break;
+            }
+          move_source = true;
+        }
+
+      error = heap_lob_copy_to_column_dir (thread_p, &owner_oid, value->attrid, &value->dbvalue);
+      if (error != NO_ERROR)
+        {
+          /* the source was not moved; keep it, or commit deletes the file the client object still names */
+          if (move_source)
+            {
+              (void) lob_locator_change_state (elo->locator, NULL, LOB_PERMANENT_CREATED);
+            }
+          break;
+        }
+      value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
+      *relocated = true;
+    }
+
+  if (error == NO_ERROR && *relocated)
+    {
+      error = heap_prepare_record_keep_header (thread_p, &attr_info, source, pending);
+    }
+
   heap_attrinfo_end (thread_p, &attr_info);
   return error;
 }
@@ -15770,10 +16075,10 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   HEAP_ATTRVALUE *value;
   DB_VALUE *dbvalue;
   const PR_TYPE *pr_type;
-  DB_ELO dest_elo, *elo_p;
-  char *save_meta_data, *new_meta_data;
+  DB_ELO *elo_p;
   int length;
   int rv;
+  OID lob_owner_oid;
 
   using namespace oos_log;
 
@@ -15869,45 +16174,24 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	      return S_SUCCESS;
 	    }
 
-	  if (heap_get_class_name (thread_p, &(attr_info->class_oid), &new_meta_data) != NO_ERROR
-	      || new_meta_data == NULL)
+	  /* a partition row keeps its LOBs in the column directory of the partitioned class, as an INSERT and a
+	   * client flush do, so that an UPDATE that moves the row to another partition does not leave the LOB
+	   * in the directory of the old partition, which DROP PARTITION removes. */
+	  rv = heap_lob_owner_class (thread_p, &attr_info->class_oid, &lob_owner_oid);
+	  if (rv == NO_ERROR)
 	    {
-	      return S_ERROR;
+	      rv = heap_lob_copy_to_column_dir (thread_p, &lob_owner_oid, value->attrid, dbvalue);
 	    }
-
-	  {
-	    HFID hfid;
-	    char lob_path_prefix[PATH_MAX];
-
-	    /* an instance of the class is being transformed, so its heap must exist. */
-	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR
-		|| es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
-	      {
-		free_and_init (new_meta_data);
-		return S_ERROR;
-	      }
-
-	    save_meta_data = elo_p->meta_data;
-	    elo_p->meta_data = new_meta_data;
-	    rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
-	  }
-
-	  free_and_init (elo_p->meta_data);
-	  elo_p->meta_data = save_meta_data;
 
 	  /* The purpose of HEAP_WRITTEN_LOB_ATTRVALUE is to avoid reenter this branch. In the first pass,
 	   * this branch is entered and elo is copied. When BUFFER_OVERFLOW happens, we need avoid to copy
 	   * elo again. Otherwize it will generate 2 copies. */
 	  value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
 
-	  if (rv < 0)
+	  if (rv != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
-
-	  pr_clear_value (dbvalue);
-	  db_make_elo (dbvalue, pr_type->id, &dest_elo);
-	  dbvalue->need_clear = true;
 	}
 
       /*
@@ -25570,6 +25854,118 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 
 exit:
   pr_clear_value (&orig_value);
+  return error;
+}
+
+/*
+ * heap_object_relocate_lobs () - Put the LOBs of a row that are outside the column directories of its class there
+ *   return: error code
+ *   upd_scancache(in): scan cache of the class heap, started for modification
+ *   attr_info(in/out): attribute information of the row, read by the caller
+ *   oid(in): the row
+ *   relocated(out): whether the row was rewritten
+ *
+ * Note: CBRD-27892. PROMOTE PARTITION makes the rows of a partition the rows of a class of their own, but their
+ *       LOBs stay in the column directories of the partitioned class (where an INSERT, an UPDATE and a client
+ *       flush put them, heap_lob_owner_class ()), which DROP TABLE of the partitioned class removes. Each such
+ *       LOB is copied into the column directory of the class (heap_lob_copy_to_column_dir ()), and the row is
+ *       updated (the class has SCH_M_LOCK); a rollback removes the copy. The update is an MVCC update, not an
+ *       update in place with the old MVCC ID: that clears the previous version of the record, so a snapshot older
+ *       than the last update of the row would see neither version. The old file is left in the
+ *       directory it is in, which removes it with the partitioned class: a delete in this transaction would
+ *       survive a rollback to the statement savepoint and remove the file the row points to again.
+ */
+int
+heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CACHE_ATTRINFO * attr_info,
+			   OID * oid, bool * relocated)
+{
+  HEAP_ATTRVALUE *value;
+  ATTR_ID *atts_id = NULL;
+  char column_dir[PATH_MAX];
+  int i, n_atts_id = 0, force_count = 0;
+  int error = NO_ERROR;
+
+  *relocated = false;
+
+  for (i = 0, value = attr_info->values; i < attr_info->num_values; i++, value++)
+    {
+      DB_TYPE type = DB_VALUE_DOMAIN_TYPE (&value->dbvalue);
+      DB_ELO *elo;
+
+      if (!TP_IS_LOB_TYPE (type) || DB_IS_NULL (&value->dbvalue))
+	{
+	  continue;
+	}
+      elo = db_get_elo (&value->dbvalue);
+      if (elo == NULL || elo->locator == NULL || es_get_type (elo->locator) != ES_POSIX)
+	{
+	  continue;
+	}
+      if (heap_lob_path_relative (ES_POSIX_PATH_POS (elo->locator)) == NULL)
+	{
+	  /* a file outside the LOB base path (loaddb of an absolute path) is in no column directory, so no DROP
+	   * TABLE removes it */
+	  continue;
+	}
+      error = heap_lob_column_dir (&upd_scancache->node.hfid, value->attrid, column_dir, sizeof (column_dir));
+      if (error != NO_ERROR)
+	{
+	  if (atts_id != NULL)
+	    {
+	      db_private_free_and_init (thread_p, atts_id);
+	    }
+	  return error;
+	}
+      if (heap_lob_path_is_under (ES_POSIX_PATH_POS (elo->locator), column_dir))
+	{
+	  continue;
+	}
+      if (heap_lob_file_is_missing (ES_POSIX_PATH_POS (elo->locator)))
+	{
+	  /* a missing file (removed by hand, for one) cannot be copied; the row is left pointing to it, as PROMOTE did
+	   * before, instead of failing the statement. A notification is logged with the default error_log_level and
+	   * does not stay as the error of this thread. */
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_FILE_NOT_FOUND, 1, elo->locator);
+	  continue;
+	}
+
+      if (atts_id == NULL)
+	{
+	  atts_id = (ATTR_ID *) db_private_alloc (thread_p, attr_info->num_values * sizeof (ATTR_ID));
+	  if (atts_id == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      return error;
+	    }
+	}
+      /* copy it here and mark it HEAP_WRITTEN_LOB_ATTRVALUE, as heap_relocate_workspace_lobs () does: a value
+       * marked HEAP_WRITTEN_ATTRVALUE makes the update delete the old value (heap_attrinfo_set_uninitialized ()),
+       * and then the copy finds the source deleted and keeps its path (elo_copy_with_prefix ()). */
+      error = heap_lob_copy_to_column_dir (thread_p, &attr_info->class_oid, value->attrid, &value->dbvalue);
+      if (error != NO_ERROR)
+	{
+	  db_private_free_and_init (thread_p, atts_id);
+	  return error;
+	}
+      value->state = HEAP_WRITTEN_LOB_ATTRVALUE;
+      atts_id[n_atts_id++] = value->attrid;
+    }
+
+  if (n_atts_id == 0)
+    {
+      return NO_ERROR;
+    }
+
+  error =
+    locator_attribute_info_force (thread_p, &upd_scancache->node.hfid, oid, attr_info, atts_id, n_atts_id,
+				  LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, upd_scancache, &force_count, false,
+				  REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL,
+				  UPDATE_INPLACE_NONE, NULL, LOCATOR_LOCK_AT_SELECT);
+  db_private_free_and_init (thread_p, atts_id);
+  if (error == NO_ERROR)
+    {
+      *relocated = true;
+    }
   return error;
 }
 
