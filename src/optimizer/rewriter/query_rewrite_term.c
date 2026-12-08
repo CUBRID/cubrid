@@ -2766,6 +2766,25 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	      copy_arg2 = true;
 	    }
 	  arg2->info.host_var.bind_copy = true;
+
+	  if (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later)
+	    {
+	      /* CBRD-28603: a later translation (the SELECT that XASL generation builds for MERGE, whose ON is
+	       * reduced into its UPDATE WHERE only here) makes no derived position, so the copy would hand its
+	       * context the value as the user bound it: substr (c, ?, 1) with NUMERIC 1 or '1' failed where the
+	       * column it stands for is INTEGER. The copy reads the value as the column's type, converted by the
+	       * server, whatever type each execution binds */
+	      temp =
+		pt_wrap_with_cast_op (parser, arg2, arg1->type_enum, TP_FLOATING_PRECISION_VALUE, 0, arg1->data_type);
+	      if (temp == NULL)
+		{
+		  PT_ERRORm (parser, arg2, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+		  parser_free_tree (parser, arg2);
+		  *wherep = save_where_next;
+		  continue;	/* give up */
+		}
+	      arg2 = temp;
+	    }
 	}
 
       /* replace 'arg1' in '*wherep' with 'arg2' with location checking */
