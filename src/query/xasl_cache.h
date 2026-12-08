@@ -137,6 +137,9 @@ struct xasl_cache_ent
   /* bind-value plan variants of this query (bind_variant.h); NULL until a client asks. Guarded by
    * cache_clones_mutex: a mutex of its own would grow every cache entry, variants or not. */
   struct xcache_bind_dir *bind_dir;
+  /* a recompiled base entry that has not yet taken its predecessor's bind_dir over: a client
+   * must not start a directory of its own on it meanwhile */
+  bool bind_dir_pending;
 
   bool initialized;
 
