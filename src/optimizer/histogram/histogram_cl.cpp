@@ -1839,6 +1839,7 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
   hist::HistogramReader reader;
   DB_VALUE live_max;
   long double max_pos = 0.0, span_per_row = 0.0, lo_pos = 0.0, hi_pos = 0.0, live_max_pos = 0.0, from, to;
+  long double tail_pos;
   double total_rows, now_rows = 0.0, non_null, old_rows, now_non_null, added_rows, rows_above, tail_rows;
   bool has_lo, scaled = false, placed;
 
@@ -1982,11 +1983,16 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
   now_non_null = now_rows * non_null;
   added_rows = now_non_null - old_rows;
   rows_above = static_cast<double> ((live_max_pos - max_pos) / span_per_row);
+  tail_pos = max_pos;
   if (rows_above > added_rows)
     {
+      /* more values lie above than the added rows fill at the measured density: the values jumped (a new
+       * year in a date written as digits, a sequence restarted higher). The added rows are taken to end at
+       * the largest value now, at that density, and the values below them to hold none. */
       rows_above = added_rows;
+      tail_pos = live_max_pos - static_cast<long double> (added_rows) * span_per_row;
     }
-  from = (has_lo && lo_pos > max_pos) ? lo_pos : max_pos;
+  from = (has_lo && lo_pos > tail_pos) ? lo_pos : tail_pos;
   to = (hi_unbounded || hi_pos > live_max_pos) ? live_max_pos : hi_pos;
   if (to <= from || rows_above <= 0.0)
     {
@@ -1996,7 +2002,7 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
   /* the range's rows now: the histogram's fraction of the values it saw, over the old rows and the added
    * rows that went among them, and its overlap with the rows above. Keeping only the larger of the two
    * dropped one of them when the range starts inside the histogram and reaches above it. */
-  tail_rows = rows_above * static_cast<double> ((to - from) / (live_max_pos - max_pos));
+  tail_rows = rows_above * static_cast<double> ((to - from) / (live_max_pos - tail_pos));
   *selectivity = clamp01 ((*selectivity * (old_rows + added_rows - rows_above) + tail_rows) / now_non_null);
   return true;
 }
