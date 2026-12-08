@@ -1723,15 +1723,14 @@ db_compile_statement_local (DB_SESSION * session)
   int error;
 
   statement_id = db_compile_statement_local_internal (session);
-  if (statement_id > 0)
+
+  /* a compile step that takes a failure as optional (the optimizer reading a histogram) may have hidden that the
+   * transaction was aborted during the compile, by going on or by failing with another error (the optimizer
+   * asserts on the class it could not read) (CBRD-28653) */
+  error = tran_check_client_abort_since (abort_count);
+  if (error != NO_ERROR)
     {
-      /* a compile step that takes a failure as optional (the optimizer reading a histogram) may have hidden that
-       * the transaction was aborted during the compile (CBRD-28653) */
-      error = tran_check_client_abort_since (abort_count);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
+      return error;
     }
 
   return statement_id;

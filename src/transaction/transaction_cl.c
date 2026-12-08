@@ -80,6 +80,8 @@ static CUB_THREAD_LOCAL int tm_Tran_latest_query_status;
 static CUB_THREAD_LOCAL bool tm_Tran_has_schema_change = false;
 /* how many times the client learned that the server had aborted its transaction (tran_abort_only_client ()) */
 static CUB_THREAD_LOCAL unsigned int tm_Tran_client_abort_count = 0;
+/* whether the last of them was because the server went down */
+static CUB_THREAD_LOCAL bool tm_Tran_client_abort_server_down = false;
 static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
 
 /* Timeout(milli seconds) for queries.
@@ -645,6 +647,7 @@ int
 tran_abort_only_client (bool is_server_down)
 {
   tm_Tran_client_abort_count++;
+  tm_Tran_client_abort_server_down = is_server_down;
   tran_count_schema_undo ();
   tm_Tran_has_schema_change = false;
 
@@ -721,12 +724,17 @@ tran_check_client_abort_since (unsigned int count)
     }
 
   error = er_errid ();
-  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (error) || ER_IS_SERVER_DOWN_ERROR (error))
     {
       return error;
     }
 
-  /* the error of the abort was cleared or replaced */
+  /* the error of the abort was cleared or replaced: set it again, for the cause of the abort */
+  if (tm_Tran_client_abort_server_down)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED, 0);
+      return ER_TM_SERVER_DOWN_UNILATERALLY_ABORTED;
+    }
   return tran_set_unilaterally_aborted_error ();
 }
 
