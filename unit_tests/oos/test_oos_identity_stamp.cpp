@@ -1909,16 +1909,29 @@ TEST_F (OosIdentityStampTest, SectorCacheMatchesDiskAcrossReserveUndoDestroyAndC
   /* Aborted sector reservation (undo via disk_rv_unreserve_sectors) keeps cache and disk identical. */
   VSID reserved_vsid = { NULL_VOLID, NULL_SECTID };
   log_sysop_start (thread_p);
+  bool sysop_open = true;
+  scope_exit abort_sysop ([&] ()
+  {
+    if (sysop_open)
+      {
+	log_sysop_abort (thread_p);
+      }
+  });
   ASSERT_EQ (disk_reserve_sectors (thread_p, DB_PERMANENT_DATA_PURPOSE, oos_vfid.volid, 1, &reserved_vsid), NO_ERROR);
   const PAGEID reserved_pageid = SECTOR_FIRST_PAGEID (reserved_vsid.sectid);
   EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid), DISK_VALID);
   EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid),
 	     bridge_disk_is_page_sector_reserved_uncached (thread_p, reserved_vsid.volid, reserved_pageid));
   log_sysop_abort (thread_p);
+  sysop_open = false;
 
   EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid), DISK_INVALID);
   EXPECT_EQ (disk_is_page_sector_reserved (thread_p, reserved_vsid.volid, reserved_pageid),
 	     bridge_disk_is_page_sector_reserved_uncached (thread_p, reserved_vsid.volid, reserved_pageid));
+
+  /* Reloading snapshots across mounted volumes succeeds and preserves cache readiness. */
+  EXPECT_EQ (disk_stab_cache_load_all_volumes (thread_p), NO_ERROR);
+  EXPECT_TRUE (bridge_disk_stab_cache_is_ready (oos_vfid.volid));
 
   /* Out-of-bounds pageid, NULL_PAGEID, and unmounted volid. */
   const DKNSECTS total_sects = disk_get_total_numsectors (thread_p, oos_vfid.volid);
