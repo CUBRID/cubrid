@@ -5487,31 +5487,7 @@ eb_rtf_hash_one_key (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, con
   switch (rk->mode)
     {
     case EB_RTF_KEY_INT16:
-      {
-	int64_t iv = 0;
-	double unused = 0.0;
-	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
-	if (got <= 0)
-	  {
-	    return got;
-	  }
-	*tmp_out = mht_inthash64 (iv);
-	return 1;
-      }
-
     case EB_RTF_KEY_INT32:
-      {
-	int64_t iv = 0;
-	double unused = 0.0;
-	int got = eb_leaf_side (plan, batch, rk->vec, rk->col, r, &iv, &unused);
-	if (got <= 0)
-	  {
-	    return got;
-	  }
-	*tmp_out = mht_inthash64 (iv);
-	return 1;
-      }
-
     case EB_RTF_KEY_INT64:
       {
 	int64_t iv = 0;
