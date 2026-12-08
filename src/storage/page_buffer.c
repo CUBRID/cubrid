@@ -4587,8 +4587,9 @@ repeat:
       if (error != NO_ERROR)
 	{
 	  /* if this shows up in statistics or log, consider it a red flag.
-	   * do not abandon the remaining candidates: a page whose write failed stays dirty and becomes a candidate
-	   * again, so a page that keeps failing would stop every round at the same place and free no victim. */
+	   * do not abandon the remaining candidates: a page whose write to the volume failed is marked dirty again and
+	   * becomes a candidate again, so a page that keeps failing would stop every round at the same place and free
+	   * no victim. */
 	  if (first_error == NO_ERROR)
 	    {
 	      first_error = error;
