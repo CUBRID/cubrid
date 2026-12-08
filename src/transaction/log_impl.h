@@ -1132,6 +1132,7 @@ extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);
 #endif
 extern bool logtb_am_i_dba_client (THREAD_ENTRY * thread_p);
+extern bool logtb_am_i_dba_group_client (THREAD_ENTRY * thread_p);
 extern int logtb_assign_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE state,
 				    const BOOT_CLIENT_CREDENTIAL * client_credential, TRAN_STATE * current_state,
 				    int wait_msecs, TRAN_ISOLATION isolation);
