@@ -25921,9 +25921,9 @@ heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancac
 	}
       if (heap_lob_file_is_missing (ES_POSIX_PATH_POS (elo->locator)))
 	{
-	  /* a missing file (removed by hand, or not on an HA slave that replays this statement) cannot be copied;
-	   * the row is left pointing to it, as PROMOTE did before, instead of failing the statement. A notification
-	   * is logged with the default error_log_level and does not stay as the error of this thread. */
+	  /* a missing file (removed by hand, for one) cannot be copied; the row is left pointing to it, as PROMOTE did
+	   * before, instead of failing the statement. A notification is logged with the default error_log_level and
+	   * does not stay as the error of this thread. */
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_ES_FILE_NOT_FOUND, 1, elo->locator);
 	  continue;
 	}

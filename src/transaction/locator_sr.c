@@ -15133,9 +15133,10 @@ error_exit:
  *  Note: CBRD-27892. Used by PROMOTE PARTITION once the promoted class is not a partition anymore (see
  *	  heap_object_relocate_lobs ()). Proper lock (SCH_M_LOCK) is assumed when this function is reached, so the
  *	  dirty snapshot sees every row that exists now, including rows committed after the snapshot of this
- *	  transaction was taken. No supplemental log is appended for the rows (DDL work). A class with a primary
- *	  key replicates the row updates: the log applier does not relocate (do_promote_partition_list ()) and
- *	  takes the new locators, and the LOB files are not replicated anyway.
+ *	  transaction was taken. No supplemental log is appended for the rows (DDL work), and the row updates
+ *	  are not replicated: the statement is (do_statement () suppresses replication while it runs). The log
+ *	  applier does not relocate (do_promote_partition_list ()), so the rows on a slave keep the locators they
+ *	  had, as before; the LOB files are not replicated anyway.
  */
 int
 xlocator_relocate_lobs (THREAD_ENTRY * thread_p, OID * class_oid)
