@@ -1651,7 +1651,8 @@ histogram_key_position (const hist::HistogramReader &reader, const DB_VALUE *val
 
 /* the largest value the histogram saw and the values one row spans above its first bucket, on the
  * key scale. The first bucket's lower bound is not stored, so the span is measured from its endpoint
- * over the rows above it. */
+ * over the rows above it. A column of few values -- one day per value -- has them all as most common
+ * values and no bucket, or one: the span is then measured from the smallest of those values. */
 template <typename T>
 static bool
 histogram_upper_scale (const hist::HistogramReader &reader, long double *max_pos, long double *span_per_row)
@@ -1661,14 +1662,42 @@ histogram_upper_scale (const hist::HistogramReader &reader, long double *max_pos
   const double total_rows = static_cast<double> (reader.total_rows ());
   long double low, high, rows_above_low;
 
-  if (nb < 2 || total_rows <= 0.0)
+  if (total_rows <= 0.0)
     {
       return false;
     }
-  low = static_cast<long double> (reader.bucket_hi<T> (0));
-  high = static_cast<long double> (reader.bucket_hi<T> (nb - 1));
-  rows_above_low = static_cast<long double> (reader.bucket_cumulative (nb - 1));
-  rows_above_low -= static_cast<long double> (reader.bucket_cumulative (0));
+  if (nb >= 2)
+    {
+      low = static_cast<long double> (reader.bucket_hi<T> (0));
+      high = static_cast<long double> (reader.bucket_hi<T> (nb - 1));
+      rows_above_low = static_cast<long double> (reader.bucket_cumulative (nb - 1));
+      rows_above_low -= static_cast<long double> (reader.bucket_cumulative (0));
+    }
+  else if (nmcv >= 2)
+    {
+      low = static_cast<long double> (reader.mcv_hi<T> (0));
+      for (int i = 1; i < nmcv; i++)
+	{
+	  const long double v = static_cast<long double> (reader.mcv_hi<T> (i));
+
+	  if (v < low)
+	    {
+	      low = v;
+	    }
+	}
+      high = low;
+      rows_above_low = 0.0L;
+      if (nb == 1 && static_cast<long double> (reader.bucket_hi<T> (0)) > low)
+	{
+	  /* the one bucket: its rows are counted as above the smallest common value */
+	  high = static_cast<long double> (reader.bucket_hi<T> (0));
+	  rows_above_low = static_cast<long double> (reader.bucket_cumulative (0));
+	}
+    }
+  else
+    {
+      return false;
+    }
   for (int i = 0; i < nmcv; i++)
     {
       const long double v = static_cast<long double> (reader.mcv_hi<T> (i));
@@ -1780,14 +1809,42 @@ histogram_upper_strings (const hist::HistogramReader &reader, std::string_view *
   const int nmcv = static_cast<int> (reader.mcv_count ());
   const double total_rows = static_cast<double> (reader.total_rows ());
 
-  if (nb < 2 || total_rows <= 0.0)
+  if (total_rows <= 0.0)
     {
       return false;
     }
-  *low = reader.bucket_hi<std::string_view> (0);
-  *high = reader.bucket_hi<std::string_view> (nb - 1);
-  *rows_above_low = static_cast<double> (reader.bucket_cumulative (nb - 1));
-  *rows_above_low -= static_cast<double> (reader.bucket_cumulative (0));
+  if (nb >= 2)
+    {
+      *low = reader.bucket_hi<std::string_view> (0);
+      *high = reader.bucket_hi<std::string_view> (nb - 1);
+      *rows_above_low = static_cast<double> (reader.bucket_cumulative (nb - 1));
+      *rows_above_low -= static_cast<double> (reader.bucket_cumulative (0));
+    }
+  else if (nmcv >= 2)
+    {
+      /* few values, all of them most common values: measured from the smallest of them (histogram_upper_scale ()) */
+      *low = reader.mcv_hi<std::string_view> (0);
+      for (int i = 1; i < nmcv; i++)
+	{
+	  const std::string_view v = reader.mcv_hi<std::string_view> (i);
+
+	  if (v < *low)
+	    {
+	      *low = v;
+	    }
+	}
+      *high = *low;
+      *rows_above_low = 0.0;
+      if (nb == 1 && reader.bucket_hi<std::string_view> (0) > *low)
+	{
+	  *high = reader.bucket_hi<std::string_view> (0);
+	  *rows_above_low = static_cast<double> (reader.bucket_cumulative (0));
+	}
+    }
+  else
+    {
+      return false;
+    }
   for (int i = 0; i < nmcv; i++)
     {
       const std::string_view v = reader.mcv_hi<std::string_view> (i);
@@ -1983,18 +2040,41 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
   now_non_null = now_rows * non_null;
   added_rows = now_non_null - old_rows;
   rows_above = static_cast<double> ((live_max_pos - max_pos) / span_per_row);
-  tail_pos = max_pos;
-  if (rows_above > added_rows)
+  if (rows_above <= 0.0)
     {
-      /* more values lie above than the added rows fill at the measured density: the values jumped (a new
-       * year in a date written as digits, a sequence restarted higher). The added rows are taken to end at
-       * the largest value now, at that density, and the values below them to hold none. */
-      rows_above = added_rows;
-      tail_pos = live_max_pos - static_cast<long double> (added_rows) * span_per_row;
+      return false;
     }
-  from = (has_lo && lo_pos > tail_pos) ? lo_pos : tail_pos;
   to = (hi_unbounded || hi_pos > live_max_pos) ? live_max_pos : hi_pos;
-  if (to <= from || rows_above <= 0.0)
+  if (rows_above <= added_rows)
+    {
+      /* the values above the histogram hold rows at the measured density up to the largest value now */
+      from = (has_lo && lo_pos > max_pos) ? lo_pos : max_pos;
+      tail_rows = (to > from) ? rows_above * static_cast<double> ((to - from) / (live_max_pos - max_pos)) : 0.0;
+    }
+  else
+    {
+      /* more values lie above than the added rows fill at the measured density, so some of them hold no row.
+       * Either the values jumped and went on from there (a new year in a date written as digits, a sequence
+       * restarted higher): the added rows end at the largest value now. Or the largest value is one row far
+       * away (9999-12-31 for a date not known yet): the added rows start at the histogram's largest value.
+       * The largest key alone does not tell which, and pricing a range of the added rows at one row is the
+       * costly mistake, so the range takes the larger of its two overlaps. */
+      const long double width = static_cast<long double> (added_rows) * span_per_row;
+      long double part;
+
+      rows_above = added_rows;
+      tail_pos = live_max_pos - width;
+      from = (has_lo && lo_pos > tail_pos) ? lo_pos : tail_pos;
+      tail_rows = (to > from) ? added_rows * static_cast<double> ((to - from) / width) : 0.0;
+
+      from = (has_lo && lo_pos > max_pos) ? lo_pos : max_pos;
+      part = ((to < max_pos + width) ? to : max_pos + width) - from;
+      if (part > 0.0L && added_rows * static_cast<double> (part / width) > tail_rows)
+	{
+	  tail_rows = added_rows * static_cast<double> (part / width);
+	}
+    }
+  if (tail_rows <= 0.0)
     {
       return false;
     }
@@ -2002,7 +2082,6 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
   /* the range's rows now: the histogram's fraction of the values it saw, over the old rows and the added
    * rows that went among them, and its overlap with the rows above. Keeping only the larger of the two
    * dropped one of them when the range starts inside the histogram and reaches above it. */
-  tail_rows = rows_above * static_cast<double> ((to - from) / (live_max_pos - tail_pos));
   *selectivity = clamp01 ((*selectivity * (old_rows + added_rows - rows_above) + tail_rows) / now_non_null);
   return true;
 }
