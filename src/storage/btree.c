@@ -8712,7 +8712,7 @@ exit_on_error:
  * find_min_key (in)  : nonzero for the smallest key, zero for the largest
  */
 static int btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
-					       int max_keys);
+					       int max_keys, MVCC_SNAPSHOT * snapshot);
 
 int
 xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
@@ -8721,8 +8721,29 @@ xbtree_get_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key,
    * this transaction cannot see -- a few leaf pages -- instead of the whole run a long insert of another
    * transaction leaves at the end of the index (MIN () and MAX () read on, for an answer) */
   const int max_keys = 1000;
+  MVCC_SNAPSHOT local_snapshot, *snapshot;
+  bool holds_vacuum = false;
+  int error;
 
-  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, max_keys);
+  db_make_null (key);
+
+  /* A read while a statement compiles must not build the snapshot of the transaction: under REPEATABLE READ that
+   * fixed the transaction's point in time at PREPARE (logtb_get_catalog_read_snapshot (), CBRD-28168). Read under a
+   * snapshot of this request only. */
+  snapshot = logtb_get_catalog_read_snapshot (thread_p, &local_snapshot, &holds_vacuum);
+  if (snapshot == NULL)
+    {
+      /* the key is optional: the caller keeps the histogram's estimate */
+      er_clear ();
+      return NO_ERROR;
+    }
+
+  error = btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, max_keys, snapshot);
+  if (holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &local_snapshot);
+    }
+  return error;
 }
 
 /*
@@ -22657,10 +22678,11 @@ error:
  *   key(out): the key, NULL when there is none -- or none among the first max_keys keys
  *   find_min_key(in):
  *   max_keys(in): the most keys to read from the end before giving up; 0 = no limit
+ *   snapshot(in): the snapshot to read under; NULL = the snapshot of the transaction
  */
 static int
 btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key,
-				    int max_keys)
+				    int max_keys, MVCC_SNAPSHOT * snapshot)
 {
   VPID root_vpid;
   PAGE_PTR root_page_ptr = NULL;
@@ -22744,12 +22766,19 @@ btree_find_min_or_max_key_internal (THREAD_ENTRY * thread_p, BTID * btid, DB_VAL
       goto exit_on_error;
     }
 
-  if ((mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p)) == NULL)
+  if (snapshot != NULL)
     {
-      goto exit_on_error;
+      mvcc_snapshot = snapshot;
     }
+  else
+    {
+      if ((mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p)) == NULL)
+	{
+	  goto exit_on_error;
+	}
 
-  mvcc_snapshot->snapshot_fnc = mvcc_satisfies_snapshot;
+      mvcc_snapshot->snapshot_fnc = mvcc_satisfies_snapshot;
+    }
 
   while (!BTREE_END_OF_SCAN (BTS))
     {
@@ -22847,7 +22876,7 @@ exit_on_error:
 int
 btree_find_min_or_max_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, int find_min_key)
 {
-  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, 0);
+  return btree_find_min_or_max_key_internal (thread_p, btid, key, find_min_key, 0, NULL);
 }
 
 /*
