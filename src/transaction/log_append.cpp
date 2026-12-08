@@ -806,7 +806,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 	      if ((rcvindex == RVHF_UPDATE || rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
 		  && log_diff_can_align_recdes_body (ulength, undo_data, rlength, redo_data))
 		{
-		  /* the update changed the length of the record header: XOR body to body */
+		  /* the update changed the length of the record header, and body to body leaves fewer bytes */
 		  (void) log_diff_recdes_body (ulength, undo_data, rlength, redo_data);
 		  is_diff_body_aligned = true;
 		}

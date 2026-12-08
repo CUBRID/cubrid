@@ -235,6 +235,36 @@ log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
 }
 
 /*
+ * log_diff_count_words - count the 8 byte words in which two byte ranges differ
+ *   return: number of words that differ; the bytes after the last whole word count as one word
+ *   p(in): first range
+ *   q(in): second range
+ *   length(in): length of both ranges
+ *
+ * Note: It tells how much of an XOR of the two ranges would not be zero. It runs for every update that changes the
+ *       length of the record header, so it compares a word at a time and does not count the bytes.
+ */
+static LOG_ZIP_SIZE_T
+log_diff_count_words (const unsigned char *p, const unsigned char *q, LOG_ZIP_SIZE_T length)
+{
+  LOG_ZIP_SIZE_T i, count = 0;
+  UINT64 x, y;
+
+  for (i = 0; i + (LOG_ZIP_SIZE_T) sizeof (UINT64) <= length; i += (LOG_ZIP_SIZE_T) sizeof (UINT64))
+    {
+      memcpy (&x, p + i, sizeof (UINT64));
+      memcpy (&y, q + i, sizeof (UINT64));
+      count += (x != y);
+    }
+  if (i < length && memcmp (p + i, q + i, length - i) != 0)
+    {
+      count++;
+    }
+
+  return count;
+}
+
+/*
  * log_diff_can_align_recdes_body - tell whether the diff of two record images must be made body to body
  *   return: true if log_diff_recdes_body must be used, false if log_diff must be used
  *   undo_length(in): length of undo data
@@ -244,12 +274,22 @@ log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
  *
  * Note: Both must be images of a home record, and their headers must differ in length. With headers of the same
  *       length log_diff already XORs body to body.
+ *       Headers of different lengths do not always mean that body to body is the better way. When the update also
+ *       changes the length of a variable column by the opposite amount (the header grows by 16 bytes and the column
+ *       shrinks by 16 bytes), the columns after it stay where they were and log_diff makes them zero. So what each
+ *       way would leave is counted, in words of 8 bytes, and body to body is taken only if it leaves less. With the
+ *       same count log_diff is taken, the redo data is then what it was before body to body existed.
+ *       The redo bytes that a way does not XOR (the record type and the header for body to body, and for both the
+ *       bytes after the end of the undo data) are counted as left, whatever they hold.
  */
 bool
 log_diff_can_align_recdes_body (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length,
 				const void *redo_data)
 {
-  LOG_ZIP_SIZE_T undo_offset, redo_offset;
+  LOG_ZIP_SIZE_T size, undo_offset, redo_offset;
+  LOG_ZIP_SIZE_T left_first_byte, left_body;
+  const unsigned char *undo_p, *redo_p;
+  const LOG_ZIP_SIZE_T word_size = (LOG_ZIP_SIZE_T) sizeof (UINT64);
 
   assert (undo_length > 0 && undo_data != NULL);
   assert (redo_length > 0 && redo_data != NULL);
@@ -257,7 +297,24 @@ log_diff_can_align_recdes_body (LOG_ZIP_SIZE_T undo_length, const void *undo_dat
   undo_offset = log_recdes_image_body_offset (undo_length, undo_data);
   redo_offset = log_recdes_image_body_offset (redo_length, redo_data);
 
-  return undo_offset > 0 && redo_offset > 0 && undo_offset != redo_offset;
+  if (undo_offset <= 0 || redo_offset <= 0 || undo_offset == redo_offset)
+    {
+      return false;
+    }
+
+  undo_p = (const unsigned char *) undo_data;
+  redo_p = (const unsigned char *) redo_data;
+
+  /* log_diff: XOR from the first byte */
+  size = MIN (undo_length, redo_length);
+  left_first_byte = log_diff_count_words (undo_p, redo_p, size) + (redo_length - size + word_size - 1) / word_size;
+
+  /* log_diff_recdes_body: the record type and the header stay as they are, the body is XORed with the undo body */
+  size = MIN (undo_length - undo_offset, redo_length - redo_offset);
+  left_body = (log_diff_count_words (undo_p + undo_offset, redo_p + redo_offset, size)
+	       + (redo_length - size + word_size - 1) / word_size);
+
+  return left_body < left_first_byte;
 }
 
 /*
