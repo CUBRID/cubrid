@@ -41000,6 +41000,13 @@ qexec_get_row_number_lower_bound (THREAD_ENTRY * thread_p, PRED_EXPR * pred, con
       return NO_ERROR;
     }
 
+  /* a FLOAT bound compares with a row number rounded to FLOAT, which keeps a row that the integer bound skips once the
+   * bound is beyond 2^24 */
+  if (DB_VALUE_DOMAIN_TYPE (val) == DB_TYPE_FLOAT && fabsf (db_get_float (val)) > (float) (1 << 24))
+    {
+      return NO_ERROR;
+    }
+
   if (tp_value_to_row_bound (val, op == R_GE, DB_TYPE_NULL, NULL, lower_bound) != DOMAIN_COMPATIBLE)
     {
       /* NaN */
