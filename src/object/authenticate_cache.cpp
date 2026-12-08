@@ -782,7 +782,8 @@ authenticate_cache::reset_authorization_caches (void)
 {
   invalidate_entries ();
   kept_epoch = 0;
-  check_pending = false;
+  /* the first use learns the epoch of its transaction, as after a reset in check_kept () */
+  check_pending = true;
   reset_version++;
 }
 
