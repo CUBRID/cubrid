@@ -5500,7 +5500,7 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 {
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, false);
 
-  /* tx_lob_locator_clear and logtb_complete_mvcc operations must be done before entering unactive state because
+  /* tx_lob_locator_clear and the unique statistics update must be done before entering unactive state because
    * they do some logging. We must NOT log (or do other regular changes to the database) after the transaction enters
    * the unactive state because of the following scenario: 1. enter TRAN_UNACTIVE_WILL_COMMIT state 2. a checkpoint
    * occurs and finishes. All active transactions are saved in log including their state. Our transaction will be saved
@@ -5510,10 +5510,12 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
    * made by the transaction we will not reflect the changes. They will be definitely lost. */
   tx_lob_locator_clear (thread_p, tdes, true, NULL);
 
-  /* clear mvccid before releasing the locks. This operation must be done before do_postpone because it stores unique
-   * statistics for all B-trees and if an error occurs those operations and all operations of current transaction must
-   * be rolled back. */
-  logtb_complete_mvcc (thread_p, tdes, true);
+  /* This operation must be done before do_postpone because it stores unique statistics for all B-trees and if an
+   * error occurs those operations and all operations of current transaction must be rolled back. */
+  if (logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
+    {
+      assert (false);
+    }
 
   tdes->state = TRAN_UNACTIVE_WILL_COMMIT;
   /* undo_nxlsa is no longer required here and must be reset, in case checkpoint takes a snapshot of this transaction
@@ -5530,9 +5532,11 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
        * Transaction updated data.
        */
 
-      log_tran_do_postpone (thread_p, tdes);
+      /* Others see the commit only after the log record restart recovery commits it from: LOG_COMMIT_WITH_POSTPONE
+       * when there are postpone actions, or else LOG_COMMIT or the 2PC decision. */
+      bool has_postpone = !LSA_ISNULL (&tdes->posp_nxlsa);
 
-      log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
+      log_tran_do_postpone (thread_p, tdes);
 
       if (is_local_tran)
 	{
@@ -5552,6 +5556,12 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	    {
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
 	    }
+
+	  if (!has_postpone)
+	    {
+	      logtb_complete_mvcc (thread_p, tdes, true);
+	    }
+	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
 	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
 	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
@@ -5576,6 +5586,12 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	}
       else
 	{
+	  if (!has_postpone)
+	    {
+	      logtb_complete_mvcc (thread_p, tdes, true);
+	    }
+	  log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
+
 	  /* Postpone appending replication and commit log and releasing locks to log_complete_for_2pc.
 	   * The commit decision is already in the log: log_2pc_append_decision appended it, or restart recovery read it
 	   * from the log (and then there is no saved space). A log that reuses the space after this point has a larger
@@ -5602,6 +5618,10 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	  spage_free_saved_spaces (thread_p, tdes->first_save_entry);
 	  tdes->first_save_entry = NULL;
 	}
+
+      logtb_complete_mvcc (thread_p, tdes, true);
+      /* no LOG_COMMIT follows to clear the lowest visible MVCCID that complete_mvcc () kept */
+      log_Gl.mvcc_table.reset_transaction_lowest_active (tdes->tran_index);
 
       if (retain_lock != true)
 	{
@@ -8538,7 +8558,7 @@ log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * sta
 }
 
 /*
- * log_tran_do_postpone () - do postpone for transaction.
+ * log_tran_do_postpone () - declare the transaction committed with postpone, publish its commit, and do postpone.
  *
  * return        : void
  * thread_p (in) : thread entry
@@ -8556,6 +8576,8 @@ log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   assert (tdes->topops.last < 0);
 
   log_append_commit_postpone (thread_p, tdes, &tdes->posp_nxlsa);
+  /* restart recovery commits the transaction from the record above */
+  logtb_complete_mvcc (thread_p, tdes, true);
 
   if (tdes->m_log_postpone_cache.do_postpone (*thread_p, tdes->posp_nxlsa))
     {

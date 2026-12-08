@@ -489,12 +489,6 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
   size_t next_index;
   mvcc_trans_status &next_status = next_trans_status_start (next_version, next_index);
 
-  // todo - until we activate count optimization (if ever), should we move this outside mutex?
-  if (committed && logtb_tran_update_all_global_unique_stats (thread_get_thread_entry_info ()) != NO_ERROR)
-    {
-      assert (false);
-    }
-
   // update current trans status
   m_current_trans_status.m_active_mvccs.set_inactive_mvccid (mvccid);
   m_current_trans_status.m_last_completed_mvccid = mvccid;
@@ -505,14 +499,8 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 
   if (committed)
     {
-      /* be sure that transaction modifications can't be vacuumed up to LOG_COMMIT. Otherwise, the following
-       * scenario will corrupt the database:
-       * - transaction set its lowest_active_mvccid to MVCCID_NULL
-       * - VACUUM clean up transaction modifications
-       * - the system crash before LOG_COMMIT of current transaction
-       *
-       * It will be set to NULL after LOG_COMMIT
-       */
+      /* keep vacuum off the transaction modifications until LOG_COMMIT: the postpone actions still run on them.
+       * It will be set to NULL after LOG_COMMIT */
       MVCCID tran_lowest_active = oldest_active_get (m_transaction_lowest_visible_mvccids[tran_index], tran_index,
 				  oldest_active_event::COMPLETE_MVCC);
       if (tran_lowest_active == MVCCID_NULL || MVCC_ID_PRECEDES (tran_lowest_active, mvccid))
