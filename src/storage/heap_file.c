@@ -15733,6 +15733,13 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
         {
           continue;
         }
+      /* before the class record is read for the column directory: most LOBs of a row are not this transaction's */
+      ES_URI real_locator;
+      LOB_LOCATOR_STATE state = lob_locator_find (elo->locator, real_locator);
+      if (state != LOB_TRANSIENT_CREATED && state != LOB_PERMANENT_CREATED)
+        {
+          continue;
+        }
       if (!hfid_read)
         {
           error = heap_lob_owner_class (thread_p, class_oid, &owner_oid);
@@ -15756,12 +15763,6 @@ heap_relocate_workspace_lobs (THREAD_ENTRY *thread_p, const OID *class_oid, RECD
           continue;
         }
 
-      ES_URI real_locator;
-      LOB_LOCATOR_STATE state = lob_locator_find (elo->locator, real_locator);
-      if (state != LOB_TRANSIENT_CREATED && state != LOB_PERMANENT_CREATED)
-        {
-          continue;
-        }
       /* elo_copy_with_prefix () moves a deleted source. Only when the entry still names the source itself:
        * a pinned object flushed again keeps a moved locator whose entry names the column directory copy. */
       bool move_source = false;
