@@ -3308,6 +3308,16 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
 
   if (check_shutdown ())
     {
+      /* a checkpoint still running at shutdown waits for the vacuum data pages this thread keeps fixed, and shutdown
+       * waits for that checkpoint before it stops this thread: answer their flush requests until then */
+      if (vacuum_Data.first_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.first_page);
+	}
+      if (vacuum_Data.last_page != NULL)
+	{
+	  pgbuf_flush_if_requested (&thread_ref, (PAGE_PTR) vacuum_Data.last_page);
+	}
       // stop on shutdown
       return;
     }
