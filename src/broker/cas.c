@@ -289,6 +289,7 @@ cas_init_specific (void)
 #if !defined(CAS_FOR_CGW)
   qr_init (shm_appl);
 #endif
+  ux_stmt_cache_lend_to_routines ();
   return 0;
 }
 
@@ -296,7 +297,7 @@ static int
 cas_main (void)
 {
   CAS_MAIN_OPS ops = {
-    .init_specific = cas_init_specific,	/* attach query replace rule segment */
+    .init_specific = cas_init_specific,	/* attach query replace rule segment, lend the statement cache */
     .pre_db_connect = NULL,	/* No pre-connect processing for cas.c */
     .db_connect = cas_db_connect,
     .post_db_connect = cas_post_db_connect,
@@ -1282,6 +1283,11 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   set_hang_check_time ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   set_hang_check_time ();
+  if (err_info.err_number == CAS_ER_STMT_POOLING)
+    {
+      /* a compilation went stale: the ones the statement cache keeps may have too */
+      hm_stmt_cache_clear ();
+    }
 
   if (cas_shard_flag == OFF && ux_is_database_connected ())
     {

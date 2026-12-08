@@ -328,6 +328,16 @@ struct lk_WFG_edge
   INT64 edge_wait_stime;
   LK_ENTRY *holder;
   LK_ENTRY *waiter;
+  LK_RES_KEY res_key;		/* the resource holder and waiter are on */
+};
+
+/* a lock of a deadlock cycle, for the event log */
+typedef struct lk_deadlock_log_entry LK_DEADLOCK_LOG_ENTRY;
+struct lk_deadlock_log_entry
+{
+  LK_ENTRY *entry;		/* followed only once found on the resource again: the owner may release it */
+  int tran_index;
+  LK_RES_KEY res_key;
 };
 
 typedef struct lk_deadlock_victim LK_DEADLOCK_VICTIM;
@@ -344,7 +354,7 @@ struct lk_deadlock_victim
   /* for event log */
   bool log_trunc;
   int log_num_entries;		/* # of entries */
-  LK_ENTRY **log_entries;	/* entries that cause deadlock */
+  LK_DEADLOCK_LOG_ENTRY *log_entries;	/* entries that cause deadlock */
 };
 
 /* a cycle cut at a transaction whose wake is deferred, and the wake to send it */
@@ -746,6 +756,7 @@ static void lock_internal_perform_unlock_object (THREAD_ENTRY * thread_p, LK_ENT
 						 bool move_to_non2pl);
 static void lock_unlock_all_hold_list (THREAD_ENTRY * thread_p, int tran_index, LK_ENTRY ** list, int count,
 				       const char *name);
+static void lock_unlock_all_non2pl_list (THREAD_ENTRY * thread_p, int tran_index, LK_TRAN_LOCK * tran_lock);
 static void lock_report_corrupt_hold_list (THREAD_ENTRY * thread_p, int tran_index, const char *name, int count,
 					   const char *corrupt, const LK_ENTRY * entry_ptr,
 					   const LK_ENTRY_BEFORE * before, const char *key_note)
@@ -775,7 +786,8 @@ static LK_ENTRY *lock_find_class_entry (int tran_index, const OID * class_oid, L
 
 static void lock_event_log_tran_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index);
 static void lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, bool log_trunc,
-					   int log_num_entries, LK_ENTRY ** log_entries);
+					   int log_num_entries, LK_DEADLOCK_LOG_ENTRY * log_entries);
+static bool lock_res_has_entry (const LK_RES * res_ptr, const LK_ENTRY * entry, int tran_index);
 static void lock_event_log_blocked_lock (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * entry);
 static void lock_event_log_blocking_locks (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * wait_entry);
 static void lock_event_log_lock_info (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * entry,
@@ -5950,6 +5962,7 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
   lk_Gl.TWFG_edge[alloc_idx].edge_wait_stime = edge_wait_stime;
   lk_Gl.TWFG_edge[alloc_idx].holder = holder;
   lk_Gl.TWFG_edge[alloc_idx].waiter = waiter;
+  lk_Gl.TWFG_edge[alloc_idx].res_key = holder->res_head->key;
 
   /* connect the WFG edge into WFG */
   lk_Gl.TWFG_edge[alloc_idx].next = lk_Gl.TWFG_node[from_tran_index].first_edge;
@@ -6063,8 +6076,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   int client_pid;
   int next_node;
   int log_max_entries, log_num_entries;
-  LK_ENTRY **log_entries;
-  LK_ENTRY *holder, *waiter;
+  LK_DEADLOCK_LOG_ENTRY *log_entries;
+  LK_WFG_EDGE *edge;
   int victim_tran_index;
   int tran_log_count, victim_tran_log_count;
 
@@ -6357,19 +6370,22 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	}
 
       log_num_entries = 0;
-      log_entries = (LK_ENTRY **) malloc (sizeof (LK_ENTRY *) * log_max_entries);
+      log_entries = (LK_DEADLOCK_LOG_ENTRY *) malloc (sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
 
       if (log_entries != NULL)
 	{
 	  for (v = s;;)
 	    {
-	      holder = TWFG_edge[TWFG_node[v].current].holder;
-	      waiter = TWFG_edge[TWFG_node[v].current].waiter;
+	      edge = &TWFG_edge[TWFG_node[v].current];
 
-	      assert (holder != NULL && waiter != NULL);
+	      assert (edge->holder != NULL && edge->waiter != NULL);
 
-	      log_entries[log_num_entries++] = holder;
-	      log_entries[log_num_entries++] = waiter;
+	      log_entries[log_num_entries].entry = edge->holder;
+	      log_entries[log_num_entries].tran_index = edge->to_tran_index;
+	      log_entries[log_num_entries++].res_key = edge->res_key;
+	      log_entries[log_num_entries].entry = edge->waiter;
+	      log_entries[log_num_entries].tran_index = v;
+	      log_entries[log_num_entries++].res_key = edge->res_key;
 
 	      if (v == t || log_num_entries >= log_max_entries)
 		break;
@@ -9713,6 +9729,39 @@ lock_unlock_all_hold_list (THREAD_ENTRY * thread_p, int tran_index, LK_ENTRY ** 
 	}
     }
 }
+
+/*
+ * lock_unlock_all_non2pl_list () - Remove the non-2PL entries of a transaction at its end
+ *   return: void
+ *
+ * A grant of another transaction marks an entry INCON and counts it until the entry leaves its resource, so the count
+ * is cleared once the last entry has left, not entry by entry.
+ */
+static void
+lock_unlock_all_non2pl_list (THREAD_ENTRY * thread_p, int tran_index, LK_TRAN_LOCK * tran_lock)
+{
+  LK_ENTRY *entry_ptr;
+
+  if (tran_lock->non2pl_list == NULL)
+    {
+      /* an empty list has no INCON entry, and no grant can count one */
+      return;
+    }
+
+  do
+    {
+      entry_ptr = tran_lock->non2pl_list;
+      tran_lock->non2pl_list = entry_ptr->tran_next;
+
+      assert (tran_index == entry_ptr->tran_index);
+      lock_remove_non2pl (thread_p, entry_ptr, tran_index);
+    }
+  while (tran_lock->non2pl_list != NULL);
+
+  pthread_mutex_lock (&tran_lock->non2pl_mutex);
+  tran_lock->num_incons_non2pl = 0;
+  pthread_mutex_unlock (&tran_lock->non2pl_mutex);
+}
 #endif /* SERVER_MODE */
 
 /*
@@ -9735,7 +9784,6 @@ lock_unlock_all (THREAD_ENTRY * thread_p)
 #else /* !SERVER_MODE */
   int tran_index;
   LK_TRAN_LOCK *tran_lock;
-  LK_ENTRY *entry_ptr;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_lock = &lk_Gl.tran_lock_table[tran_index];
@@ -9751,23 +9799,7 @@ lock_unlock_all (THREAD_ENTRY * thread_p)
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->inst_hold_list, tran_lock->inst_hold_count, "instance");
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->class_hold_list, tran_lock->class_hold_count, "class");
   lock_unlock_all_hold_list (thread_p, tran_index, &tran_lock->root_class_hold, 1, "root class");
-
-  /* remove non2pl locks */
-  while (tran_lock->non2pl_list != NULL)
-    {
-      /* remove the non2pl entry from transaction non2pl list */
-      entry_ptr = tran_lock->non2pl_list;
-      tran_lock->non2pl_list = entry_ptr->tran_next;
-
-      assert (tran_index == entry_ptr->tran_index);
-
-      if (entry_ptr->granted_mode == INCON_NON_TWO_PHASE_LOCK)
-	{
-	  tran_lock->num_incons_non2pl -= 1;
-	}
-      /* remove the non2pl entry from resource non2pl list and free it */
-      lock_remove_non2pl (thread_p, entry_ptr, tran_index);
-    }
+  lock_unlock_all_non2pl_list (thread_p, tran_index, tran_lock);
 
   lock_clear_deadlock_victim (tran_index);
 
@@ -10123,6 +10155,38 @@ lock_class_has_other_writer (THREAD_ENTRY * thread_p, const OID * class_oid)
   for (holder = res_ptr->holder; holder != NULL && !found; holder = holder->next)
     {
       found = (holder->tran_index != tran_index && holder->granted_mode >= IX_LOCK);
+    }
+  pthread_mutex_unlock (&res_ptr->res_mutex);
+  return found;
+#endif /* !SERVER_MODE */
+}
+
+/*
+ * lock_class_has_conflicting_holder () - does another transaction hold the class in a mode that conflicts with lock?
+ *
+ * Note: only granted modes count, not the mode a waiter or a converting holder waits for.
+ */
+bool
+lock_class_has_conflicting_holder (THREAD_ENTRY * thread_p, const OID * class_oid, LOCK lock)
+{
+#if !defined (SERVER_MODE)
+  return false;
+#else /* !SERVER_MODE */
+  LK_RES_KEY search_key = lock_create_search_key (class_oid, oid_Root_class_oid);
+  LK_RES *res_ptr;
+  LK_ENTRY *holder;
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool found = false;
+
+  res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, search_key);
+  if (res_ptr == NULL)
+    {
+      return false;
+    }
+  /* find() leaves the resource mutex locked. */
+  for (holder = res_ptr->holder; holder != NULL && !found; holder = holder->next)
+    {
+      found = (holder->tran_index != tran_index && lock_compat (lock, holder->granted_mode) == LOCK_COMPAT_NO);
     }
   pthread_mutex_unlock (&res_ptr->res_mutex);
   return found;
@@ -12235,6 +12299,33 @@ lock_event_log_tran_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_inde
 }
 
 /*
+ * lock_res_has_entry - whether entry is on res_ptr as tran_index's lock, with res_ptr->res_mutex held
+ *
+ * Note: entry is only compared: it may have been released, or reused by another transaction.
+ */
+static bool
+lock_res_has_entry (const LK_RES * res_ptr, const LK_ENTRY * entry, int tran_index)
+{
+  const LK_ENTRY *e;
+
+  for (e = res_ptr->holder; e != NULL; e = e->next)
+    {
+      if (e == entry)
+	{
+	  return e->tran_index == tran_index;
+	}
+    }
+  for (e = res_ptr->waiter; e != NULL; e = e->next)
+    {
+      if (e == entry)
+	{
+	  return e->tran_index == tran_index;
+	}
+    }
+  return false;
+}
+
+/*
  * lock_event_log_deadlock_locks - dump locks that caused deadlocks to event log file
  *   return: void
  *   thread_p(in): thread
@@ -12242,21 +12333,22 @@ lock_event_log_tran_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_inde
  *   tran_index(in): transaction index selected as victim
  *   log_trunc(in): is the entries truncated
  *   log_num_entries(in): number of the entries
- *   log_entries(in): entries
+ *   log_entries(in): entries, holder and waiter alternately
  *
  *   note: for deadlock
  */
 static void
 lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_index, bool log_trunc,
-			       int log_num_entries, LK_ENTRY ** log_entries)
+			       int log_num_entries, LK_DEADLOCK_LOG_ENTRY * log_entries)
 {
   const char *prog, *user, *host;
   int pid;
   int max_num_locks;
-  int rv, i, indent = 2;
-  LK_TRAN_LOCK *tran_lock;
+  int i, indent = 2;
+  LK_RES *res_ptr;
   const char *lock_name;
   LK_ENTRY *entry;
+  LK_DEADLOCK_LOG_ENTRY *waiter;
   LK_WAIT_TARGET target;
   bool has_target;
 
@@ -12266,28 +12358,40 @@ lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_
 
   for (i = 0; i < log_num_entries; i++)
     {
-      entry = log_entries[i];
-
-      /* holder and waiter are printed alternately; both lines show the row the waiter's wait is about. Read before
-       * the holder's hold_mutex: the waiter's is another one. */
-      has_target = lock_get_wait_target (log_entries[i | 1], &target);
-      if (has_target && !(i % 2))
-	{
-	  target.mode = NULL_LOCK;
-	}
+      entry = log_entries[i].entry;
+      waiter = &log_entries[i | 1];
 
       fprintf (log_fp, i % 2 ? "\nwait:\n" : "hold:\n");
 
-      tran_lock = &lk_Gl.tran_lock_table[entry->tran_index];
-      rv = pthread_mutex_lock (&tran_lock->hold_mutex);
-
-      logtb_find_client_name_host_pid (entry->tran_index, &prog, &user, &host, &pid);
+      logtb_find_client_name_host_pid (log_entries[i].tran_index, &prog, &user, &host, &pid);
       fprintf (log_fp, "%*cclient: %s@%s|%s(%d)", indent, ' ', user, host, prog, pid);
-      if (entry->tran_index == tran_index)
+      if (log_entries[i].tran_index == tran_index)
 	{
 	  fprintf (log_fp, " (Deadlock Victim)");
 	}
       fprintf (log_fp, "\n");
+
+      /* the owner may have released the entry since the graph was built: follow it only while the resource mutex keeps
+       * it on the resource */
+      res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, log_entries[i].res_key);
+      if (res_ptr != NULL && !lock_res_has_entry (res_ptr, entry, log_entries[i].tran_index))
+	{
+	  pthread_mutex_unlock (&res_ptr->res_mutex);
+	  res_ptr = NULL;
+	}
+      if (res_ptr == NULL)
+	{
+	  fprintf (log_fp, "%*clock: released\n%s", indent, ' ', i % 2 ? "\n" : "");
+	  continue;
+	}
+
+      /* holder and waiter are printed alternately; both lines show the row the waiter's wait is about */
+      has_target = (lock_res_has_entry (res_ptr, waiter->entry, waiter->tran_index)
+		    && lock_get_wait_target (waiter->entry, &target));
+      if (has_target && !(i % 2))
+	{
+	  target.mode = NULL_LOCK;
+	}
 
       lock_name =
 	(i % 2) ? lock_to_lockmode_string (entry->blocked_mode) : lock_to_lockmode_string (entry->granted_mode);
@@ -12305,7 +12409,7 @@ lock_event_log_deadlock_locks (THREAD_ENTRY * thread_p, FILE * log_fp, int tran_
 
       CLEAR_EMULATE_THREAD (thread_p);
 
-      pthread_mutex_unlock (&tran_lock->hold_mutex);
+      pthread_mutex_unlock (&res_ptr->res_mutex);
 
       fprintf (log_fp, i % 2 ? "\n" : "");
     }
