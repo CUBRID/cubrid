@@ -15323,7 +15323,23 @@ heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_A
 					   oos_small_vector<RECDES, 8> * payloads,
 					   oos_small_vector<oos_insert_request, 8> * requests)
 {
+  std::size_t selected_count = 0;
   int i;
+
+  for (i = 0; i < attr_info->num_values; i++)
+    {
+      const heap_oos_column_plan & plan = (*oos_plan)[i];
+      if (plan.selected && !plan.reused)
+	{
+	  selected_count++;
+	}
+    }
+
+  if (selected_count > 0)
+    {
+      payloads->reserve (payloads->size () + selected_count);
+      requests->reserve (requests->size () + selected_count);
+    }
 
   for (i = 0; i < attr_info->num_values; i++)
     {
@@ -15344,7 +15360,15 @@ heap_attrinfo_prepare_oos_insert_requests (THREAD_ENTRY * thread_p, HEAP_CACHE_A
       oos_insert_request request = { oos_buffer (payload.data, (size_t) payload.length), &plan.oid,
 	&plan.identity_stamp
       };
-      payloads->push_back (payload);
+      try
+	{
+	  payloads->push_back (payload);
+	}
+      catch (...)
+	{
+	  free_and_init (payload.data);
+	  throw;
+	}
       requests->push_back (request);
     }
 

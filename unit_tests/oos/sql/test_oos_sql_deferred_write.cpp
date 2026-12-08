@@ -2207,7 +2207,8 @@ TEST_F (OosSqlDeferredWrite, RollbackPreservesMultiChunkValuesAndLiveOwnership)
 
 TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
 {
-  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_yes (id INT, txt VARCHAR(10000))"), 0);
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_show_yes (id INT, txt VARCHAR(10000), "
+		       "big BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   ASSERT_FALSE (thread_p->m_pending_record_scratch.in_use);
 
@@ -2216,6 +2217,7 @@ TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
   OID class_oid = *db_identifier (cls);
   ATTR_ID id_attr = db_attribute_id (db_get_attribute (cls, "id"));
   ATTR_ID txt_attr = db_attribute_id (db_get_attribute (cls, "txt"));
+  ATTR_ID big_attr = db_attribute_id (db_get_attribute (cls, "big"));
 
   const char *first_buf = nullptr;
   {
@@ -2234,6 +2236,7 @@ TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
     first_buf = first.get_recdes ().data;
     EXPECT_EQ (first_buf, thread_p->m_pending_record_scratch.record_buf);
     RECDES rec = first.get_recdes ();
+    EXPECT_FALSE (heap_recdes_contains_oos (&rec));
     EXPECT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &rec, &first), NO_ERROR);
     heap_attrinfo_end (thread_p, &attrs);
   }
@@ -2245,10 +2248,9 @@ TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
     DB_VALUE val;
     db_make_int (&val, 2);
     ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &attrs), NO_ERROR);
-    std::string big (6000, 'x');
-    db_make_varchar (&val, 10000, big.data (), static_cast<int> (big.size ()), LANG_SYS_CODESET,
-		     LANG_SYS_COLLATION);
-    ASSERT_EQ (heap_attrinfo_set (nullptr, txt_attr, &val, &attrs), NO_ERROR);
+    const std::string big (6000, '\x5A');
+    db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, big.data (), static_cast<int> (big.size () * 8));
+    ASSERT_EQ (heap_attrinfo_set (nullptr, big_attr, &val, &attrs), NO_ERROR);
 
     heap_pending_record second (thread_p);
     EXPECT_TRUE (second.has_scratch ());
@@ -2262,6 +2264,7 @@ TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
     EXPECT_TRUE (thread_p->m_pending_record_scratch.in_use);
 
     RECDES rec = moved.get_recdes ();
+    ASSERT_TRUE (heap_recdes_contains_oos (&rec));
     EXPECT_EQ (heap_oos_finalize_record (thread_p, &class_oid, &rec, &moved), NO_ERROR);
     heap_attrinfo_end (thread_p, &attrs);
   }
@@ -2269,20 +2272,28 @@ TEST_F (OosSqlDeferredWrite, ScratchReuseAndCleanupAcrossOutcomes)
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
   {
+    struct vfid_fault_guard
+    {
+      ~vfid_fault_guard ()
+      {
+	heap_oos_test_disarm_fail_before_vfid_lookup ();
+      }
+    } fault_guard;
+
     HEAP_CACHE_ATTRINFO attrs;
     ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &attrs), NO_ERROR);
     DB_VALUE val;
     db_make_int (&val, 3);
     ASSERT_EQ (heap_attrinfo_set (nullptr, id_attr, &val, &attrs), NO_ERROR);
-    std::string big (6000, 'y');
-    db_make_varchar (&val, 10000, big.data (), static_cast<int> (big.size ()), LANG_SYS_CODESET,
-		     LANG_SYS_COLLATION);
-    ASSERT_EQ (heap_attrinfo_set (nullptr, txt_attr, &val, &attrs), NO_ERROR);
+    const std::string big (6000, '\x5B');
+    db_make_varbit (&val, DB_MAX_VARBIT_PRECISION, big.data (), static_cast<int> (big.size () * 8));
+    ASSERT_EQ (heap_attrinfo_set (nullptr, big_attr, &val, &attrs), NO_ERROR);
 
     heap_pending_record failed (thread_p);
     EXPECT_TRUE (failed.has_scratch ());
     ASSERT_EQ (heap_attrinfo_prepare_record (thread_p, &attrs, nullptr, &failed), S_SUCCESS);
     RECDES rec = failed.get_recdes ();
+    ASSERT_TRUE (heap_recdes_contains_oos (&rec));
     heap_oos_test_fail_before_vfid_lookup_once ();
     EXPECT_NE (heap_oos_finalize_record (thread_p, &class_oid, &rec, &failed), NO_ERROR);
     er_clear ();
@@ -2367,13 +2378,14 @@ TEST_F (OosSqlDeferredWrite, NestedPendingRecordsStayIndependent)
 TEST_F (OosSqlDeferredWrite, ForeignKeyCascadeWithOosCleansScratch)
 {
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
-  ASSERT_GE (exec_sql ("CREATE TABLE t_fk_parent (id INT PRIMARY KEY, big VARCHAR(10000))"), 0);
-  ASSERT_GE (exec_sql ("CREATE TABLE t_fk_child (id INT PRIMARY KEY, pid INT, big VARCHAR(10000), "
+  ASSERT_GE (exec_sql ("CREATE TABLE t_fk_parent (id INT PRIMARY KEY, big BIT VARYING STORAGE FORCE_OUTLINE)"), 0);
+  ASSERT_GE (exec_sql ("CREATE TABLE t_fk_child (id INT PRIMARY KEY, pid INT, "
+		       "big BIT VARYING STORAGE FORCE_OUTLINE, "
 		       "FOREIGN KEY (pid) REFERENCES t_fk_parent(id) ON DELETE SET NULL)"), 0);
-  ASSERT_GE (exec_sql ("INSERT INTO t_fk_parent VALUES (1, 'p1_' || REPEAT('a', 6000)), "
-		       "(2, 'p2_' || REPEAT('b', 6000))"), 0);
-  ASSERT_GE (exec_sql ("INSERT INTO t_fk_child VALUES (10, 1, 'c1_' || REPEAT('c', 6000)), "
-		       "(20, 2, 'c2_' || REPEAT('d', 6000))"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_fk_parent VALUES (1, CAST(REPEAT('AA', 3000) AS BIT VARYING)), "
+		       "(2, CAST(REPEAT('BB', 3000) AS BIT VARYING))"), 0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_fk_child VALUES (10, 1, CAST(REPEAT('CC', 3000) AS BIT VARYING)), "
+		       "(20, 2, CAST(REPEAT('DD', 3000) AS BIT VARYING))"), 0);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
   EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
 
@@ -2382,17 +2394,17 @@ TEST_F (OosSqlDeferredWrite, ForeignKeyCascadeWithOosCleansScratch)
 
   int matches = 0;
   ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_fk_child WHERE id = 10 AND pid IS NULL "
-			       "AND big = 'c1_' || REPEAT('c', 6000)", &matches), NO_ERROR);
+			       "AND big = CAST(REPEAT('CC', 3000) AS BIT VARYING)", &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
   ASSERT_EQ (db_commit_transaction (), NO_ERROR);
 
-  ASSERT_GE (exec_sql ("UPDATE t_fk_parent SET big = big || 'z' WHERE id = 2"), 0);
+  ASSERT_GE (exec_sql ("UPDATE t_fk_parent SET big = CAST(REPEAT('EE', 3000) AS BIT VARYING) WHERE id = 2"), 0);
   EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
   ASSERT_EQ (db_abort_transaction (), NO_ERROR);
   EXPECT_FALSE (thread_p->m_pending_record_scratch.in_use);
 
-  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_fk_parent WHERE id = 2 AND big = 'p2_' || REPEAT('b', 6000)",
-			       &matches), NO_ERROR);
+  ASSERT_EQ (fetch_single_int ("SELECT COUNT(*) FROM t_fk_parent WHERE id = 2 "
+			       "AND big = CAST(REPEAT('BB', 3000) AS BIT VARYING)", &matches), NO_ERROR);
   EXPECT_EQ (matches, 1);
 
   ASSERT_GE (exec_sql ("DROP TABLE t_fk_child"), 0);
