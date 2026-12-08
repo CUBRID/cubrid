@@ -15594,9 +15594,9 @@ heap_lob_file_is_missing (const char *path)
   if (rel != NULL && !IS_ABS_PATH (rel))
     {
       if (snprintf (abs_path, sizeof (abs_path), "%s%c%s", es_base_dir, PATH_SEPARATOR, rel) >= (int) sizeof (abs_path))
-	{
-	  return false;
-	}
+        {
+          return false;
+        }
       path = abs_path;
     }
   return stat (path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR);
@@ -15645,13 +15645,13 @@ heap_lob_owner_class (THREAD_ENTRY *thread_p, const OID *class_oid, OID *owner)
       has_partition_info = 0;
       error = heap_class_get_partition_info (thread_p, &supers[0], &part, NULL, &repr_id, &has_partition_info);
       if (part.values != NULL)
-	{
-	  db_seq_free (part.values);
-	}
+        {
+          db_seq_free (part.values);
+        }
       if (error == NO_ERROR && has_partition_info)
-	{
-	  COPY_OID (owner, &supers[0]);
-	}
+        {
+          COPY_OID (owner, &supers[0]);
+        }
     }
   if (supers != NULL)
     {
