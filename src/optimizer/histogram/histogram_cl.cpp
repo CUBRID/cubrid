@@ -1691,20 +1691,68 @@ histogram_upper_scale (const hist::HistogramReader &reader, long double *max_pos
   return true;
 }
 
-/* the bytes of a string after its first `prefix` bytes as a position (string_pos ()), in long double: with the
- * shared prefix cut away, the next eight bytes or so are told apart */
-static long double
-histogram_string_pos (std::string_view s, std::size_t prefix)
+/* how the bytes after the shared prefix are read as digits of a position: where the three reference strings all hold
+ * a decimal digit the byte counts in base 10 (an order number, a date written in digits, are then placed as the
+ * numbers they are), where they hold one same byte it is a separator and is skipped, and anywhere else the byte
+ * counts in base 257 as string_pos () reads it */
+struct histogram_string_scale
 {
-  const long double base = 257.0L;
-  long double acc = 0.0L, factor = 1.0L;
-  const std::size_t from = (prefix < s.size ()) ? prefix : s.size ();
-  const std::size_t to = (s.size () - from < 16) ? s.size () : from + 16;
+  static const std::size_t MAX_BYTES = 16;	/* the bytes string_pos () reads */
+  std::size_t prefix;
+  int radix[MAX_BYTES];		/* 10, 1 (skipped) or 257 */
+};
 
-  for (std::size_t i = from; i < to; ++i)
+static void
+histogram_string_scale_init (histogram_string_scale &scale, std::size_t prefix, std::string_view a, std::string_view b,
+			     std::string_view c)
+{
+  scale.prefix = prefix;
+  for (std::size_t i = 0; i < histogram_string_scale::MAX_BYTES; i++)
     {
-      factor /= base;
-      acc += static_cast<long double> (static_cast<unsigned char> (s[i]) + 1) * factor;
+      const std::size_t at = prefix + i;
+
+      scale.radix[i] = 257;
+      if (at < a.size () && at < b.size () && at < c.size ())
+	{
+	  const unsigned char x = a[at], y = b[at], z = c[at];
+
+	  if (x >= '0' && x <= '9' && y >= '0' && y <= '9' && z >= '0' && z <= '9')
+	    {
+	      scale.radix[i] = 10;
+	    }
+	  else if (x == y && y == z)
+	    {
+	      scale.radix[i] = 1;
+	    }
+	}
+    }
+}
+
+/* the bytes of a string after the shared prefix as a position on the scale, in long double */
+static long double
+histogram_string_pos (const histogram_string_scale &scale, std::string_view s)
+{
+  long double acc = 0.0L, factor = 1.0L;
+
+  for (std::size_t i = 0; i < histogram_string_scale::MAX_BYTES && scale.prefix + i < s.size (); i++)
+    {
+      const unsigned char ch = s[scale.prefix + i];
+      long double digit;
+
+      if (scale.radix[i] == 1)
+	{
+	  continue;
+	}
+      if (scale.radix[i] == 10)
+	{
+	  digit = (ch < '0') ? 0.0L : (ch > '9') ? 9.0L : static_cast<long double> (ch - '0');
+	}
+      else
+	{
+	  digit = static_cast<long double> (ch) + 1.0L;
+	}
+      factor /= static_cast<long double> (scale.radix[i]);
+      acc += digit * factor;
     }
   return acc;
 }
@@ -1802,12 +1850,12 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
     }
   if (histogram_key_kind_for_type (reader.value_type ()) == hist::histogram_key_kind::str)
     {
-      /* a string column: its values are placed by their bytes after the prefix they share (histogram_string_pos ()) */
+      /* a string column: its values are placed by their bytes after the prefix they share (histogram_string_scale) */
       hist::histogram_key lo_key, hi_key, live_key;
       std::string_view low_str, high_str, lo_str, hi_str, live_str;
       double rows_above_low = 0.0;
       int codeset = 0, collation = 0;
-      std::size_t prefix;
+      histogram_string_scale scale;
 
       /* The largest key of the index follows the collation and the positions follow the bytes: only under a
        * binary collation are the two the same order. */
@@ -1859,18 +1907,19 @@ histogram_get_stale_upper_selectivity (PT_NODE *lhs, DB_VALUE *lo, DB_VALUE *hi,
        * histogram, are placed after the prefix of its first endpoint, its largest value and the largest value now:
        * the bytes that tell them apart are then within the precision of the position (a key like 'ORD-000123'
        * differs from its neighbours only past the eighth byte). */
-      prefix = histogram_common_prefix (low_str, high_str, live_str);
-      max_pos = histogram_string_pos (high_str, prefix);
-      live_max_pos = histogram_string_pos (live_str, prefix);
-      span_per_row = (max_pos - histogram_string_pos (low_str, prefix)) / rows_above_low;
+      histogram_string_scale_init (scale, histogram_common_prefix (low_str, high_str, live_str), low_str, high_str,
+				   live_str);
+      max_pos = histogram_string_pos (scale, high_str);
+      live_max_pos = histogram_string_pos (scale, live_str);
+      span_per_row = (max_pos - histogram_string_pos (scale, low_str)) / rows_above_low;
       if (span_per_row <= 0.0L || live_max_pos <= max_pos)
 	{
 	  return false;
 	}
       lo_pos = (has_lo
-		&& lo_str > high_str) ? histogram_string_pos ((lo_str < live_str) ? lo_str : live_str, prefix) : max_pos;
+		&& lo_str > high_str) ? histogram_string_pos (scale, (lo_str < live_str) ? lo_str : live_str) : max_pos;
       has_lo = true;
-      hi_pos = (hi_unbounded || hi_str > live_str) ? live_max_pos : histogram_string_pos (hi_str, prefix);
+      hi_pos = (hi_unbounded || hi_str > live_str) ? live_max_pos : histogram_string_pos (scale, hi_str);
     }
   else
     {
