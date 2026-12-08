@@ -248,6 +248,7 @@ namespace cubpl
 	    serializator.pack_c_string (ext.sp.target_method_name, strlen (ext.sp.target_method_name));
 	  }
 	serializator.pack_oid (ext.sp.code_oid);
+	serializator.pack_bool (ext.sp.is_pkg_code);
       }
   }
 
@@ -351,6 +352,7 @@ namespace cubpl
 	  }
 
 	deserializator.unpack_oid (ext.sp.code_oid);
+	deserializator.unpack_bool (ext.sp.is_pkg_code);
       }
   }
 
@@ -403,6 +405,7 @@ namespace cubpl
 	  }
 
 	size += serializator.get_packed_oid_size (size); // code_oid
+	size += serializator.get_packed_bool_size (size); // is_pkg_code
       }
 
     return size;

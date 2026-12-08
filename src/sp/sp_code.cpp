@@ -73,7 +73,8 @@ sp_get_attr_idx (const std::string &attr_name)
 }
 
 int
-sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OID *sp_oidp, DB_VALUE *result)
+sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OID *sp_oidp, bool is_pkg_code,
+		  DB_VALUE *result)
 {
   int ret = NO_ERROR;
   HEAP_SCANCACHE scan_cache;
@@ -82,23 +83,14 @@ sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OI
   HEAP_CACHE_ATTRINFO attr_info, *attr_info_p = NULL;
   ATTR_ID attrid;
   DB_VALUE *cur_val;
-  OID *sp_class_oid = oid_Sp_code_class_oid;
-  OID code_class_oid;
-  bool is_pkg_code = false;
+  // a package member has no code row of its own: sp_oidp is then the code row of its package
+  OID *code_class_oid = is_pkg_code ? oid_Pkg_code_class_oid : oid_Sp_code_class_oid;
   int idx = -1;
 
-  // a package member has no code row of its own: sp_oidp is then the code row of its package
-  if (heap_get_class_oid (thread_p, sp_oidp, &code_class_oid) == S_SUCCESS
-      && OID_EQ (&code_class_oid, oid_Pkg_code_class_oid))
-    {
-      sp_class_oid = oid_Pkg_code_class_oid;
-      is_pkg_code = true;
-    }
-
-  heap_scancache_quick_start_with_class_oid (thread_p, &scan_cache, sp_class_oid);
+  heap_scancache_quick_start_with_class_oid (thread_p, &scan_cache, code_class_oid);
   /* get record into record desc; the requested attribute is read through the attribute layer (CBRD-26847) */
   scan =
-	  heap_get_visible_version (thread_p, sp_oidp, sp_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
+	  heap_get_visible_version (thread_p, sp_oidp, code_class_oid, &recdesc, &scan_cache, PEEK, NULL_CHN,
 				    HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
   if (scan != S_SUCCESS)
     {
@@ -138,7 +130,7 @@ sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OI
 
   assert (attrid != -1);
 
-  ret = heap_attrinfo_start (thread_p, sp_class_oid, 1, &attrid, &attr_info);
+  ret = heap_attrinfo_start (thread_p, code_class_oid, 1, &attrid, &attr_info);
   if (ret != NO_ERROR)
     {
       goto exit_on_error;
