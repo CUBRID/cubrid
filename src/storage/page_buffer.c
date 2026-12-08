@@ -9121,7 +9121,9 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 
 	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_TIMEDOUT, 0);
+	      /* report it as the latch timeout of the page to fix: callers already treat that as a refused page fix
+	       * (PGBUF_IS_LATCH_REFUSED_ERROR), not as an unexpected error. */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PAGE_LATCH_TIMEDOUT, 2, src_vpid->volid, src_vpid->pageid);
 	    }
 	}
     }

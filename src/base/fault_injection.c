@@ -30,6 +30,7 @@
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 #include "porting.h"
 #include "system_parameter.h"
+#include "storage_common.h"
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
@@ -588,16 +589,16 @@ fi_handler_page_latch_timeout (THREAD_ENTRY * thread_p, void *arg, const char *c
 /*
  * fi_handler_buffer_wait_timeout - fail as a wait for a free page buffer that timed out
  *
- * return: ER_CSS_PTHREAD_COND_TIMEDOUT
+ * return: ER_PAGE_LATCH_TIMEDOUT
  *
- * Note: Leaves the error that pgbuf_allocate_bcb leaves when no buffer is freed within the page latch timeout,
- *       without its debug assert.
+ * Note: Leaves the error that pgbuf_allocate_bcb leaves when no buffer is freed within the page latch timeout. The
+ *       caller passes no page, so the error names none.
  */
 static int
 fi_handler_buffer_wait_timeout (THREAD_ENTRY * thread_p, void *arg, const char *caller_file, const int caller_line)
 {
-  er_set (ER_ERROR_SEVERITY, caller_file, caller_line, ER_CSS_PTHREAD_COND_TIMEDOUT, 0);
+  er_set (ER_ERROR_SEVERITY, caller_file, caller_line, ER_PAGE_LATCH_TIMEDOUT, 2, NULL_VOLID, NULL_PAGEID);
 
-  return ER_CSS_PTHREAD_COND_TIMEDOUT;
+  return ER_PAGE_LATCH_TIMEDOUT;
 }
 #endif

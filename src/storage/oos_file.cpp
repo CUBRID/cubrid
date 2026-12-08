@@ -4174,9 +4174,10 @@ oos_reclaim_error_is_transient (int error)
 {
   switch (error)
     {
-    case ER_CSS_PTHREAD_COND_TIMEDOUT:	/* no page buffer freed within the page latch timeout (pgbuf_allocate_bcb) */
+    case ER_CSS_PTHREAD_COND_TIMEDOUT:	/* a condition wait timed out */
     case ER_PB_ALL_BUFFERS_DIRTY:	/* no page buffer found, and no other error set */
-    case ER_PAGE_LATCH_TIMEDOUT:	/* page latch wait timed out (pgbuf_timed_sleep) */
+    case ER_PAGE_LATCH_TIMEDOUT:	/* page latch wait (pgbuf_timed_sleep) or free page buffer wait
+					 * (pgbuf_allocate_bcb) timed out */
     case ER_LK_PAGE_TIMEOUT:
     case ER_LK_UNILATERALLY_ABORTED:
     case ER_OUT_OF_VIRTUAL_MEMORY:
