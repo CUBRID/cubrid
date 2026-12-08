@@ -2690,6 +2690,68 @@ db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **
   return NO_ERROR;
 }
 
+/*
+ * stats_count_histograms_of_class () - count the columns of a class that have a _db_histogram entry, with one lookup
+ *   return: error code
+ *   classop(in):
+ *   class_(in): the class structure of classop
+ *   attr_count(in): the number of columns to look up, from the head of class_->attributes
+ *   n_found(out): the number of columns that have an entry
+ *
+ * Note: a class whose statistics were never updated has no entry, and looking each column up with a request of
+ *   its own (db_get_histogram_for_optimizer ()) sends the server 1,000 requests for 1,000 columns to learn that
+ *   (CBRD-28113). When the count is not 0, the caller looks the columns up one by one as before.
+ */
+static int
+stats_count_histograms_of_class (MOP classop, SM_CLASS *class_, int attr_count, int *n_found)
+{
+  int error = NO_ERROR;
+  int au_save;
+  DB_OBJECT *histogram_class;
+  const char *search_attrs[2] = { "class_of", "key_attr" };
+  std::vector<DB_VALUE> values;
+  std::vector<const DB_VALUE *> value_ptrs;
+  std::vector<const char *> names;
+
+  *n_found = 0;
+
+  histogram_class = sm_find_class (CT_HISTOGRAM_NAME);
+  if (histogram_class == NULL)
+    {
+      error = ER_BO_MISSING_OR_INVALID_CATALOG;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+      return error;
+    }
+
+  for (SM_ATTRIBUTE *att = class_->attributes; att != NULL && (int) names.size () < attr_count;
+       att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      names.push_back (att->header.name);
+    }
+  if (names.empty ())
+    {
+      return NO_ERROR;
+    }
+
+  values.resize (names.size () * 2);
+  value_ptrs.resize (names.size () * 2);
+  for (size_t k = 0; k < names.size (); k++)
+    {
+      db_make_object (&values[2 * k], classop);
+      db_make_string (&values[2 * k + 1], names[k]);
+      value_ptrs[2 * k] = &values[2 * k];
+      value_ptrs[2 * k + 1] = &values[2 * k + 1];
+    }
+
+  /* internal catalog read; bypass user authorization as db_get_histogram () does (CBRD-26667) */
+  AU_SAVE_AND_DISABLE (au_save);
+  error = obj_count_multi_attr_catalog_keys (histogram_class, 2, search_attrs, value_ptrs.data (), (int) names.size (),
+	  n_found);
+  AU_RESTORE (au_save);
+
+  return error;
+}
+
 int
 stats_get_histogram (MOP classop, HIST_STATS **histogram)
 {
@@ -2758,10 +2820,18 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
     }
 
 
+  int n_entries = 0;
+
   int i = 0;
 
   if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL
       || class_->attributes == NULL)
+    {
+      goto error_end;
+    }
+
+  error = stats_count_histograms_of_class (classop, class_, attr_count, &n_entries);
+  if (error != NO_ERROR)
     {
       goto error_end;
     }
@@ -2772,7 +2842,9 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
       const char *attname = (char *) att->header.name;
       DB_VALUE *histogram_value = NULL;
       DB_VALUE null_frequency_value;
-      error = db_get_histogram_for_optimizer (classop, attname, &histogram_obj);
+      /* no column of the class has an entry: nothing to look up */
+      histogram_obj = NULL;
+      error = (n_entries > 0) ? db_get_histogram_for_optimizer (classop, attname, &histogram_obj) : NO_ERROR;
 
       if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL)
 	{
