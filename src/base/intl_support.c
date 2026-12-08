@@ -1832,25 +1832,16 @@ intl_reverse_string (const unsigned char *src, unsigned char *dst, int length_in
 	end = src + size_in_bytes;
 	for (; s < end && char_count < length_in_chars; char_count++)
 	  {
-	    if (!IS_8BIT (*s))	/* ASCII character */
+	    char_size = intl_char_length_euc (*s);
+
+	    i = char_size;
+	    while (i > 0)
 	      {
-		*d-- = *s++;
+		i--;
+		*(d - i) = *s;
+		s++;
 	      }
-	    else if (*s == SS3)	/* Code Set 3 character */
-	      {
-		*(d - 2) = *s;
-		*(d - 1) = *(s + 1);
-		*d = *(s + 2);
-		s += 3;
-		d -= 3;
-	      }
-	    else		/* 2 byte character (CS1 or CS2) */
-	      {
-		*(d - 1) = *s;
-		*d = *(s + 1);
-		s += 2;
-		d -= 2;
-	      }
+	    d -= char_size;
 	  }
       }
       break;
