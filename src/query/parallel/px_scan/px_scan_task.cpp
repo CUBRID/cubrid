@@ -599,12 +599,15 @@ namespace parallel_scan
     if (m_uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_query_entry->xasl_id, &m_xasl_cache_entry, &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID: a recompile of the query while it runs leaves the
+	 * XASL_ID to another plan, whose node of the same id this worker would scan (CBRD-28655) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_xasl_id);
 	if (m_xasl == nullptr)
 	  {

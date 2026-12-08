@@ -326,6 +326,7 @@ static LF_ENTRY_DESCRIPTOR xcache_Entry_descriptor = {
   (xent)->related_objects[oidx].tcard
 
 static bool xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
+static int xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone);
 static bool xcache_entry_set_request_recompile_flag (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry,
 						     bool set_flag);
 static void xcache_clone_decache (THREAD_ENTRY * thread_p, XASL_CLONE * xclone, XASL_CACHE_ENTRY * xcache_entry);
@@ -1188,10 +1189,8 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 				 XASL_CLONE * xclone)
 {
   int error_code = NO_ERROR;
-  HL_HEAPID save_heapid = 0;
   int oid_index;
   int lock_result;
-  bool use_xasl_clone = false;
   xasl_cache_rt_check_result recompile_due_to_threshold = XASL_CACHE_RECOMPILE_NOT_NEEDED;
   XASL_ID prev_xid;
 
@@ -1309,58 +1308,9 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 
   assert ((*xcache_entry) != NULL);
 
-  if (xcache_uses_clones ())
-    {
-      use_xasl_clone = true;
-      /* Try to fetch a cached clone. */
-      if ((*xcache_entry)->cache_clones == NULL)
-	{
-	  assert_release (false);
-	  /* Fall through. */
-	}
-      else
-	{
-	  (void) pthread_mutex_lock (&(*xcache_entry)->cache_clones_mutex);
-	  assert ((*xcache_entry)->n_cache_clones <= xcache_Max_clones);
-	  if ((*xcache_entry)->n_cache_clones > 0)
-	    {
-	      /* A clone is available. */
-	      *xclone = (*xcache_entry)->cache_clones[--(*xcache_entry)->n_cache_clones];
-	      ATOMIC_INC_32 (&xcache_Memory_usage_clone, -xcache_entry_get_one_clonesize (*xcache_entry));
-	      (void) pthread_mutex_unlock (&(*xcache_entry)->cache_clones_mutex);
-
-	      assert (xclone->xasl != NULL && xclone->xasl_buf != NULL);
-
-	      xcache_log ("found cached clone: \n"
-			  XCACHE_LOG_ENTRY_TEXT ("entry")
-			  XCACHE_LOG_XASL_ID_TEXT ("lookup xasl_id")
-			  XCACHE_LOG_CLONE
-			  XCACHE_LOG_TRAN_TEXT,
-			  XCACHE_LOG_ENTRY_ARGS (*xcache_entry),
-			  XCACHE_LOG_XASL_ID_ARGS (xid),
-			  XCACHE_LOG_CLONE_ARGS (xclone), XCACHE_LOG_TRAN_ARGS (thread_p));
-	      return NO_ERROR;
-	    }
-	  (void) pthread_mutex_unlock (&(*xcache_entry)->cache_clones_mutex);
-	}
-      /* Clone not found. */
-      /* When clones are activated, we use global heap to generate the XASL's; this way, other threads can use the
-       * clone. */
-      save_heapid = db_change_private_heap (thread_p, 0);
-    }
-  error_code =
-    stx_map_stream_to_xasl (thread_p, &xclone->xasl, use_xasl_clone, (*xcache_entry)->stream.buffer,
-			    (*xcache_entry)->stream.buffer_size, &xclone->xasl_buf);
-
-  if (save_heapid != 0)
-    {
-      /* Restore heap id. */
-      (void) db_change_private_heap (thread_p, save_heapid);
-    }
+  error_code = xcache_get_clone (thread_p, *xcache_entry, xclone);
   if (error_code != NO_ERROR)
     {
-      ASSERT_ERROR ();
-      assert (xclone->xasl == NULL && xclone->xasl_buf == NULL);
       xcache_unfix (thread_p, *xcache_entry);
       *xcache_entry = NULL;
 
@@ -1370,15 +1320,6 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 
       goto error;
     }
-  assert (xclone->xasl != NULL && xclone->xasl_buf != NULL);
-
-  xcache_log ("loaded xasl clone: \n"
-	      XCACHE_LOG_ENTRY_TEXT ("entry")
-	      XCACHE_LOG_XASL_ID_TEXT ("lookup xasl_id")
-	      XCACHE_LOG_CLONE
-	      XCACHE_LOG_TRAN_TEXT,
-	      XCACHE_LOG_ENTRY_ARGS (*xcache_entry),
-	      XCACHE_LOG_XASL_ID_ARGS (xid), XCACHE_LOG_CLONE_ARGS (xclone), XCACHE_LOG_TRAN_ARGS (thread_p));
 
   return NO_ERROR;
 
@@ -1390,6 +1331,133 @@ error:
     }
 
   return error_code;
+}
+
+/*
+ * xcache_get_clone () - Get a clone of a fixed XASL cache entry: a cached one, or one unpacked from its stream.
+ *
+ * return	     : Error code; the entry stays fixed either way.
+ * thread_p (in)     : Thread entry.
+ * xcache_entry (in) : XASL cache entry the caller has fixed.
+ * xclone (out)	     : XASL_CLONE.
+ */
+static int
+xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone)
+{
+  int error_code = NO_ERROR;
+  HL_HEAPID save_heapid = 0;
+  bool use_xasl_clone = false;
+
+  if (xcache_uses_clones ())
+    {
+      use_xasl_clone = true;
+      /* Try to fetch a cached clone. */
+      if (xcache_entry->cache_clones == NULL)
+	{
+	  assert_release (false);
+	  /* Fall through. */
+	}
+      else
+	{
+	  (void) pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+	  assert (xcache_entry->n_cache_clones <= xcache_Max_clones);
+	  if (xcache_entry->n_cache_clones > 0)
+	    {
+	      /* A clone is available. */
+	      *xclone = xcache_entry->cache_clones[--xcache_entry->n_cache_clones];
+	      ATOMIC_INC_32 (&xcache_Memory_usage_clone, -xcache_entry_get_one_clonesize (xcache_entry));
+	      (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+
+	      assert (xclone->xasl != NULL && xclone->xasl_buf != NULL);
+
+	      xcache_log ("found cached clone: \n"
+			  XCACHE_LOG_ENTRY_TEXT ("entry")
+			  XCACHE_LOG_CLONE
+			  XCACHE_LOG_TRAN_TEXT,
+			  XCACHE_LOG_ENTRY_ARGS (xcache_entry),
+			  XCACHE_LOG_CLONE_ARGS (xclone), XCACHE_LOG_TRAN_ARGS (thread_p));
+	      return NO_ERROR;
+	    }
+	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+	}
+      /* Clone not found. */
+      /* When clones are activated, we use global heap to generate the XASL's; this way, other threads can use the
+       * clone. */
+      save_heapid = db_change_private_heap (thread_p, 0);
+    }
+  error_code =
+    stx_map_stream_to_xasl (thread_p, &xclone->xasl, use_xasl_clone, xcache_entry->stream.buffer,
+			    xcache_entry->stream.buffer_size, &xclone->xasl_buf);
+
+  if (save_heapid != 0)
+    {
+      /* Restore heap id. */
+      (void) db_change_private_heap (thread_p, save_heapid);
+    }
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      assert (xclone->xasl == NULL && xclone->xasl_buf == NULL);
+      return error_code;
+    }
+  assert (xclone->xasl != NULL && xclone->xasl_buf != NULL);
+
+  xcache_log ("loaded xasl clone: \n"
+	      XCACHE_LOG_ENTRY_TEXT ("entry")
+	      XCACHE_LOG_CLONE
+	      XCACHE_LOG_TRAN_TEXT,
+	      XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_CLONE_ARGS (xclone), XCACHE_LOG_TRAN_ARGS (thread_p));
+
+  return NO_ERROR;
+}
+
+/*
+ * xcache_clone_fixed_entry () - Fix again the XASL cache entry a query is executing and get a clone of it, for a
+ *				 parallel worker of that query.
+ *
+ * return	     : Error code; on error the entry is not fixed again.
+ * thread_p (in)     : Thread entry of the worker.
+ * xcache_entry (in) : The query's XASL cache entry (QMGR_QUERY_ENTRY.xasl_ent), which its main thread keeps fixed
+ *		       until the query ends, after its workers.
+ * xclone (out)	     : XASL_CLONE.
+ *
+ * Note: a worker must take the plan its main thread executes. A lookup by XASL_ID can find another plan: when the
+ *	 query is recompiled while it runs, the new entry inherits the XASL_ID's time_stored and the executing entry
+ *	 is marked as recompiled and skipped by the lookup (CBRD-28655). The fix here skips the lookup's checks: the
+ *	 main thread's fix keeps the entry alive whatever its flags, and the main thread already holds the locks.
+ */
+int
+xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone)
+{
+  INT32 cache_flag;
+  int error_code = NO_ERROR;
+
+  assert (xclone != NULL && xclone->xasl == NULL && xclone->xasl_buf == NULL);
+
+  if (xcache_entry == NULL)
+    {
+      /* a query run from a cached XASL has its entry */
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+
+  do
+    {
+      cache_flag = xcache_entry->xasl_id.cache_flag;
+      /* the main thread's fix */
+      assert ((cache_flag & XCACHE_ENTRY_FIX_COUNT_MASK) != 0);
+    }
+  while (!XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, cache_flag, cache_flag + 1));
+
+  error_code = xcache_get_clone (thread_p, xcache_entry, xclone);
+  if (error_code != NO_ERROR)
+    {
+      xcache_unfix (thread_p, xcache_entry);
+      return error_code;
+    }
+
+  return NO_ERROR;
 }
 
 /*

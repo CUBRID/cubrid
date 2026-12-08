@@ -7788,13 +7788,14 @@ private:
     if (m_ctx->uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_ctx->query_entry->xasl_id, &m_xasl_cache_entry,
-						    &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID (CBRD-28655, as task::clone_xasl ()) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_ctx->query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_ctx->query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_ctx->root_xasl->header.id);
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
       }
@@ -10869,13 +10870,14 @@ private:
     if (m_exch->uses_xasl_clone)
       {
 	pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	err_code = xcache_find_xasl_id_for_execute (&thread_ref, &m_exch->query_entry->xasl_id, &m_xasl_cache_entry,
-						    &m_xasl_clone);
+	/* the entry the main thread executes, not a lookup by XASL_ID (CBRD-28655, as task::clone_xasl ()) */
+	err_code = xcache_clone_fixed_entry (&thread_ref, m_exch->query_entry->xasl_ent, &m_xasl_clone);
 	if (err_code != NO_ERROR)
 	  {
 	    pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 	    return err_code;
 	  }
+	m_xasl_cache_entry = m_exch->query_entry->xasl_ent;
 	m_xasl = xasl_find_by_id (m_xasl_clone.xasl, m_exch->root_xasl->header.id);
 	pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
       }
