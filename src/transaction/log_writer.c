@@ -1210,8 +1210,9 @@ logwr_bgarv_catch_up (void)
       return ER_HA_GENERIC_ERROR;
     }
 
-  /* The background archive file on disk may still hold the start page id it was created with, which the first batch
-   * replaced only in memory, or the one of an older archive. Fill it again from the first page of the archive. */
+  /* After a restart, the header of the background archive file on disk may hold the start page id of an older
+   * archive, or the one it was created with if the process died before the first batch made its header durable.
+   * Fill it again from the first page of the archive. */
   if (logwr_Gl.last_arv_fpageid != NULL_PAGEID && bg_arv_info->start_page_id != logwr_Gl.last_arv_fpageid)
     {
       bg_arv_info->start_page_id = logwr_Gl.last_arv_fpageid;
