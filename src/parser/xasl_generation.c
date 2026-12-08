@@ -26194,8 +26194,9 @@ pt_trigger_oid_to_typed_null (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
     }
   val->type_enum = node->type_enum;
   val->data_type = parser_copy_tree (parser, node->data_type);
-  val->info.value.db_value_is_initialized = false;
+  /* The NULL is the value. pt_value_to_db () must not rebuild it from the unset literal fields. */
   db_make_null (&val->info.value.db_value);
+  val->info.value.db_value_is_initialized = true;
   val->line_number = node->line_number;
   val->column_number = node->column_number;
   val->next = node->next;
@@ -29082,8 +29083,15 @@ pt_check_dblink_trigger_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   else if (node->node_type == PT_NAME && node->info.name.meta_class == PT_TRIGGER_OID)
     {
       pt_evaluate_tree (parser, node, &tmp, 1);
-      node = pt_dbval_to_value (parser, &tmp);
+      values = pt_dbval_to_value (parser, &tmp);
       db_value_clear (&tmp);
+      if (values != NULL)
+	{
+	  /* The name can be an item of a list, such as the select list of the source.
+	   * Keep the rest of the list. */
+	  values->next = node->next;
+	  node = values;
+	}
     }
 
   return node;
