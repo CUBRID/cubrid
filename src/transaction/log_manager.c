@@ -12066,7 +12066,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
   LOG_RECTYPE log_type;
 
   int is_zipped_redo = false;
-  bool is_diff_body_aligned = false;
+  bool is_diff_split = false;
   int is_unzipped_redo = false;
   LOG_ZIP *redo_zip_ptr = NULL;
 
@@ -12477,7 +12477,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		if (ZIP_CHECK (redo_length))
 		  {
-		    is_diff_body_aligned = DIFF_BODY_ALIGNED_CHECK (redo_length);
+		    is_diff_split = DIFF_SPLIT_CHECK (redo_length);
 		    redo_length = (int) GET_ZIP_LEN (redo_length);
 		    is_zipped_redo = true;
 		  }
@@ -12532,13 +12532,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    if (is_diff_body_aligned)
+		    redo_length = log_diff_restore_redo (undo_length, undo_data, redo_length, redo_data, is_diff_split);
+		    if (redo_length < 0)
 		      {
-			(void) log_diff_recdes_body (undo_length, undo_data, redo_length, redo_data);
-		      }
-		    else
-		      {
-			(void) log_diff (undo_length, undo_data, redo_length, redo_data);
+			cdc_log ("cdc_get_recdes : corrupted redo data of a diff log record on recovery index:%d",
+				 rcvindex);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+			error_code = ER_GENERIC_ERROR;
+			goto error;
 		      }
 		  }
 
@@ -12706,7 +12707,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		if (ZIP_CHECK (redo_length))
 		  {
-		    is_diff_body_aligned = DIFF_BODY_ALIGNED_CHECK (redo_length);
+		    is_diff_split = DIFF_SPLIT_CHECK (redo_length);
 		    redo_length = (int) GET_ZIP_LEN (redo_length);
 		    is_zipped_redo = true;
 		  }
@@ -12769,13 +12770,14 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		if (is_diff)
 		  {
 		    undo_length = tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type);
-		    if (is_diff_body_aligned)
+		    redo_length = log_diff_restore_redo (undo_length, undo_data, redo_length, redo_data, is_diff_split);
+		    if (redo_length < 0)
 		      {
-			(void) log_diff_recdes_body (undo_length, undo_data, redo_length, redo_data);
-		      }
-		    else
-		      {
-			(void) log_diff (undo_length, undo_data, redo_length, redo_data);
+			cdc_log ("cdc_get_recdes : corrupted redo data of a diff log record on recovery index:%d",
+				 rcvindex);
+			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+			error_code = ER_GENERIC_ERROR;
+			goto error;
 		      }
 		  }
 

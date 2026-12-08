@@ -702,7 +702,10 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
   bool has_undo = false;
   bool has_redo = false;
   bool is_undo_zip = false, is_redo_zip = false, is_diff = false;
-  bool is_diff_body_aligned = false;
+  bool is_diff_split = false;
+  LOG_ZIP_SIZE_T redo_diff_length;
+  LOG_ZIP_SIZE_T suffix_length, middle_length;
+  INT32 split_lengths[2];
   bool can_zip = false;
 
   assert (node->log_header.type != LOG_DIFF_UNDOREDO_DATA && node->log_header.type != LOG_MVCC_DIFF_UNDOREDO_DATA);
@@ -759,7 +762,8 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 	  total_length += rlength;
 	}
 
-      if (log_append_realloc_data_ptr (thread_p, total_length))
+      /* room for the lengths that log_diff_recdes_split puts after the redo data */
+      if (log_append_realloc_data_ptr (thread_p, total_length + LOG_DIFF_SPLIT_LENGTHS_SIZE))
 	{
 	  data_ptr = log_append_get_data_ptr (thread_p);
 	}
@@ -803,12 +807,25 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 
 	  if (ulength >= log_Zip_min_size_to_compress && rlength >= log_Zip_min_size_to_compress)
 	    {
+	      redo_diff_length = rlength;
 	      if ((rcvindex == RVHF_UPDATE || rcvindex == RVHF_UPDATE_NOTIFY_VACUUM)
-		  && log_diff_can_align_recdes_body (ulength, undo_data, rlength, redo_data))
+		  && log_diff_recdes_split_lengths (ulength, undo_data, rlength, redo_data, &suffix_length,
+						    &middle_length))
 		{
-		  /* the update changed the length of the record header, and body to body leaves fewer bytes */
-		  (void) log_diff_recdes_body (ulength, undo_data, rlength, redo_data);
-		  is_diff_body_aligned = true;
+		  /* the record moved inside: XOR each part with the undo bytes it was at */
+		  if (log_diff_recdes_split (ulength, undo_data, rlength, redo_data, suffix_length, middle_length))
+		    {
+		      split_lengths[0] = (INT32) suffix_length;
+		      split_lengths[1] = (INT32) middle_length;
+		      memcpy (redo_data + rlength, split_lengths, LOG_DIFF_SPLIT_LENGTHS_SIZE);
+		      redo_diff_length += LOG_DIFF_SPLIT_LENGTHS_SIZE;
+		      is_diff_split = true;
+		    }
+		  else
+		    {
+		      assert (false);
+		      (void) log_diff (ulength, undo_data, rlength, redo_data);
+		    }
 		}
 	      else
 		{
@@ -816,7 +833,7 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
 		}
 
 	      is_undo_zip = log_zip (zip_undo, ulength, undo_data);
-	      is_redo_zip = log_zip (zip_redo, rlength, redo_data);
+	      is_redo_zip = log_zip (zip_redo, redo_diff_length, redo_data);
 
 	      if (is_redo_zip)
 		{
@@ -1059,9 +1076,9 @@ prior_lsa_gen_undoredo_record_from_crumbs (THREAD_ENTRY *thread_p, LOG_PRIOR_NOD
     {
       assert (has_redo && (data_header_rlength_p != NULL));
 
-      if (is_diff && is_diff_body_aligned)
+      if (is_diff && is_diff_split)
 	{
-	  *data_header_rlength_p = MAKE_DIFF_BODY_ALIGNED_ZIP_LEN (zip_redo->data_length);
+	  *data_header_rlength_p = MAKE_DIFF_SPLIT_ZIP_LEN (zip_redo->data_length);
 	}
       else
 	{
