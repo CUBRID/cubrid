@@ -213,9 +213,10 @@ typedef enum
 
   RVHF_BESTSPACE_MAP_INIT = 146,
   RVHF_BESTSPACE_MAP_LINK = 147,
+  RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
 
-  RVDK_DELETE_VOLUME = 148,
-  RVDK_UNLINK_VOLUME = 149,	/* undo only: bring the restored link of the previous volume to disk */
+  RVDK_DELETE_VOLUME = 149,
+  RVDK_UNLINK_VOLUME = 150,	/* undo only: bring the restored link of the previous volume to disk */
 
   RV_LAST_LOGID = RVDK_UNLINK_VOLUME,
 

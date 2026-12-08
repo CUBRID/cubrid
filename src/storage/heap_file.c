@@ -69,6 +69,7 @@
 #include "server_interface.h"
 #include "elo.h"
 #include "db_elo.h"
+#include "es_posix.h"
 #include "string_opfunc.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -15218,12 +15219,12 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 	char lob_path_prefix[PATH_MAX];
 
 	/* an instance of the class is being transformed, so its heap must exist. */
-	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR)
+	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR
+	    || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
 	  {
 	    free_and_init (new_meta_data);
 	    return S_ERROR;
 	  }
-	snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
 	save_meta_data = elo_p->meta_data;
 	elo_p->meta_data = new_meta_data;
 	rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
@@ -15440,6 +15441,10 @@ heap_attrinfo_prepare_record (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRINFO *attr_
     {
       status = heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, record,
                     copy_lobs ? LOB_FLAG_INCLUDE_LOB : LOB_FLAG_EXCLUDE_LOB, pending, reuse_oos_stubs);
+    }
+  catch (const cubmem::bad_block_alloc &e)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e.requested ());
     }
   catch (const std::bad_alloc &)
     {
@@ -15875,13 +15880,13 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	    char lob_path_prefix[PATH_MAX];
 
 	    /* an instance of the class is being transformed, so its heap must exist. */
-	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR)
+	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR
+		|| es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
 	      {
 		free_and_init (new_meta_data);
 		return S_ERROR;
 	      }
 
-	    snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
 	    save_meta_data = elo_p->meta_data;
 	    elo_p->meta_data = new_meta_data;
 	    rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
