@@ -108,6 +108,224 @@ namespace parallel_index_scan
     return NO_ERROR;
   }
 
+  void
+  overflow_drain_fsm::leave_chain (THREAD_ENTRY *thread_p)
+  {
+    leaf_slot_walker *walker = m_owner;
+
+    walker->m_input_handler->exit_overflow_help (thread_p, m_chain_pool_idx);
+    if (walker->m_slot_key_valid && walker->m_slot_clear_key)
+      {
+	pr_clear_value (&walker->m_slot_key);
+      }
+    walker->m_slot_key_valid = false;
+    walker->m_slot_clear_key = false;
+    m_was_producer = false;
+    m_in_helper_mode = false;
+    m_chain_pool_idx = -1;
+    m_drain_state = drain_state::IDLE;
+  }
+
+  SCAN_CODE
+  overflow_drain_fsm::begin_key_chain (THREAD_ENTRY *thread_p, const VPID &leaf_vpid, const LOG_LSA &leaf_lsa,
+				       INT16 slot)
+  {
+    leaf_slot_walker *walker = m_owner;
+    overflow_chain_cursor cursor;
+    VPID no_vpid = VPID_INITIALIZER;
+
+    assert (walker->m_slot_key_valid && walker->m_page == nullptr);
+    cursor.leaf_vpid = leaf_vpid;
+    cursor.leaf_lsa = leaf_lsa;
+    cursor.leaf_slot = slot;
+    cursor.leaf_read = false;
+    OID_SET_NULL (&cursor.after);
+
+    m_leaf_oid_idx = 0;
+    m_leaf_oid_end = 0;
+    VPID_SET_NULL (&m_pending_ovf_vpid);
+    m_chain_pool_idx = walker->m_input_handler->try_publish_overflow (thread_p, no_vpid, &walker->m_slot_key,
+		       walker->m_current_range_idx, &cursor);
+    assert (m_chain_pool_idx >= 0);
+    if (m_chain_pool_idx < 0)
+      {
+	/* try_publish_overflow set the error */
+	if (walker->m_slot_clear_key)
+	  {
+	    pr_clear_value (&walker->m_slot_key);
+	  }
+	walker->m_slot_key_valid = false;
+	walker->m_slot_clear_key = false;
+	m_drain_state = drain_state::IDLE;
+	return S_ERROR;
+      }
+    m_was_producer = true;
+    m_in_helper_mode = true;	/* the producer is one of the chain's helpers */
+    m_drain_state = drain_state::OVERFLOW_SHARED;
+    return S_SUCCESS;
+  }
+
+  int
+  overflow_drain_fsm::read_key_chain (THREAD_ENTRY *thread_p, overflow_chain_cursor &cursor, bool *walked)
+  {
+    leaf_slot_walker *walker = m_owner;
+    BTID_INT *btid_int = walker->m_btid_int;
+    BTREE_ISCAN_OID_LIST *oids = walker->m_scan_id->s.isid.oid_list;
+    PAGE_PTR leaf = NULL;
+    PAGE_PTR page = NULL;
+    PAGE_PTR prev_page = NULL;
+    INT16 slot = NULL_SLOTID;
+    bool leaf_unchanged = false;
+    bool found = false;
+    bool stop = false;
+    bool clear_key = false;
+    int offset = 0;
+    int resume_offset = 0;
+    int error_code = NO_ERROR;
+    RECDES rec;
+    LEAF_REC leaf_rec;
+    VPID ovf_vpid;
+    ovf_collect_helper helper;
+
+    *walked = true;
+    assert (walker->ahead_empty ());
+    oids->oid_cnt = 0;
+    m_leaf_oid_idx = 0;
+    m_leaf_oid_end = 0;
+    helper.oids = oids;
+    helper.snapshot = walker->m_scan_id->s.isid.scan_cache.mvcc_snapshot;
+
+    /* as a serial scan resumes on the key it stopped at (btree_range_scan_resume ()) */
+    error_code = btree_locate_key_from_saved_leaf (thread_p, btid_int, &walker->m_slot_key, &cursor.leaf_lsa,
+		 &cursor.leaf_vpid, &leaf, &slot, &leaf_unchanged, &found);
+    if (error_code != NO_ERROR)
+      {
+	ASSERT_ERROR ();
+	return error_code;
+      }
+    if (leaf_unchanged)
+      {
+	slot = cursor.leaf_slot;
+      }
+    else if (!found)
+      {
+	/* the key is gone: every object of it was vacuumed, so none was visible */
+	pgbuf_unfix (thread_p, leaf);
+	return NO_ERROR;
+      }
+    cursor.leaf_lsa = *pgbuf_get_lsa (leaf);
+    cursor.leaf_slot = slot;
+
+    rec.data = NULL;
+    rec.area_size = -1;
+    if (spage_get_record (thread_p, leaf, slot, &rec, PEEK) != S_SUCCESS)
+      {
+	assert_release (false);
+	pgbuf_unfix (thread_p, leaf);
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	return ER_GENERIC_ERROR;
+      }
+    error_code = btree_read_record (thread_p, btid_int, leaf, &rec, NULL, &leaf_rec, BTREE_LEAF_NODE, &clear_key,
+				    &offset, PEEK_KEY_VALUE, NULL);
+    if (error_code == NO_ERROR && !cursor.leaf_read)
+      {
+	/* the record's objects go with the first objects of the chain, under one latch on the leaf: an object the
+	 * chain gives to the record afterwards is one this cursor has passed */
+	error_code = btree_record_process_objects (thread_p, btid_int, BTREE_LEAF_NODE, &rec, offset, &stop,
+		     ovf_collect_oid_callback, &helper);
+	cursor.leaf_read = true;
+      }
+    if (error_code != NO_ERROR)
+      {
+	ASSERT_ERROR ();
+	pgbuf_unfix (thread_p, leaf);
+	return error_code;
+      }
+
+    /* the chain of a unique index is not ordered: it is read whole, for the one object the snapshot sees. Another
+     * index's chain is in OID order: read on after the last object handed out, as the serial scan
+     * (btree_range_scan_select_visible_oids ()), with the leaf held until the page to go on from is fixed */
+    const bool is_unique = BTREE_IS_UNIQUE (btid_int->unique_pk);
+    ovf_vpid = leaf_rec.ovfl;
+    if (!is_unique && !OID_ISNULL (&cursor.after))
+      {
+	error_code = btree_ovf_locate_after_oid (thread_p, btid_int, &leaf_rec.ovfl, &cursor.after, &ovf_vpid,
+		     &resume_offset);
+	if (error_code != NO_ERROR)
+	  {
+	    ASSERT_ERROR ();
+	    pgbuf_unfix (thread_p, leaf);
+	    return error_code;
+	  }
+      }
+    while (!VPID_ISNULL (&ovf_vpid))
+      {
+	page = pgbuf_fix (thread_p, &ovf_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+	if (page == NULL)
+	  {
+	    ASSERT_ERROR_AND_SET (error_code);
+	    break;
+	  }
+	if (prev_page != NULL)
+	  {
+	    pgbuf_unfix_and_init (thread_p, prev_page);
+	  }
+	prev_page = page;
+
+	RECDES ovf_rec;
+	if (spage_get_record (thread_p, page, 1, &ovf_rec, PEEK) != S_SUCCESS)
+	  {
+	    assert_release (false);
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	    error_code = ER_GENERIC_ERROR;
+	    break;
+	  }
+	if (resume_offset > 0)
+	  {
+	    /* the objects up to the cursor were handed out by an earlier claim */
+	    assert (resume_offset < ovf_rec.length);
+	    ovf_rec.data += resume_offset;
+	    ovf_rec.length -= resume_offset;
+	    resume_offset = 0;
+	  }
+	const int before = oids->oid_cnt;
+	error_code = btree_record_process_objects (thread_p, btid_int, BTREE_OVERFLOW_NODE, &ovf_rec, 0, &stop,
+		     ovf_collect_oid_callback, &helper);
+	if (error_code == NO_ERROR)
+	  {
+	    error_code = btree_get_next_overflow_vpid (thread_p, page, &ovf_vpid);
+	  }
+	if (error_code != NO_ERROR)
+	  {
+	    ASSERT_ERROR ();
+	    break;
+	  }
+	if (!is_unique && oids->oid_cnt > before)
+	  {
+	    /* the next claim goes on after the last object this snapshot took: of the versions of one OID, which
+	     * follow each other, it takes one */
+	    cursor.after = oids->oidp[oids->oid_cnt - 1];
+	    *walked = VPID_ISNULL (&ovf_vpid);
+	    break;
+	  }
+      }
+    if (prev_page != NULL)
+      {
+	pgbuf_unfix (thread_p, prev_page);
+      }
+    pgbuf_unfix (thread_p, leaf);
+    if (error_code != NO_ERROR)
+      {
+	return error_code;
+      }
+
+    m_leaf_oid_end = oids->oid_cnt;
+    walker->restart_read_ahead ();
+    walker->m_scan_id->scan_stats.key_qualified_rows += oids->oid_cnt;
+    walker->m_scan_id->scan_stats.read_rows += oids->oid_cnt;
+    return NO_ERROR;
+  }
+
   SCAN_CODE
   overflow_drain_fsm::drain_next_oid (THREAD_ENTRY *thread_p)
   {
@@ -189,6 +407,27 @@ namespace parallel_index_scan
 
 	  case drain_state::OVERFLOW_SHARED:
 	  {
+	    if (handler->leaf_released ())
+	      {
+		overflow_chain_cursor cursor;
+		bool walked = true;
+		int rerr = NO_ERROR;
+
+		if (handler->begin_overflow_claim (m_chain_pool_idx, cursor) == S_SUCCESS)
+		  {
+		    rerr = read_key_chain (thread_p, cursor, &walked);
+		    handler->end_overflow_claim (m_chain_pool_idx, cursor, walked || rerr != NO_ERROR);
+		    if (rerr == NO_ERROR)
+		      {
+			/* drain what the claim read; the claim after the chain's last finds it walked */
+			continue;
+		      }
+		  }
+		assert (m_leaf_oid_idx == m_leaf_oid_end || rerr != NO_ERROR);
+		leave_chain (thread_p);
+		return rerr != NO_ERROR ? S_ERROR : S_END;
+	      }
+
 	    PAGE_PTR ovf_page = nullptr;
 	    int range_idx = -1;
 	    SCAN_CODE cs = handler->claim_next_overflow_page (thread_p, m_chain_pool_idx, ovf_page, range_idx);
@@ -295,6 +534,14 @@ namespace parallel_index_scan
     m_chain_pool_idx = pool_idx;
     m_drain_state = drain_state::OVERFLOW_SHARED;
     m_in_helper_mode = true;
+
+    if (page == nullptr)
+      {
+	/* a chain published by its key: the drain claims (read_key_chain) */
+	m_leaf_oid_idx = 0;
+	m_leaf_oid_end = 0;
+	return NO_ERROR;
+      }
 
     int rerr = process_one_overflow_page (thread_p, page);
     handler->release_overflow_page (thread_p, page);

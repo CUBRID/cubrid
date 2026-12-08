@@ -181,6 +181,7 @@ extern "C"
   extern int *pt_host_var_format_classes (PARSER_CONTEXT * parser);
   extern int pt_set_host_var_format_classes (PARSER_CONTEXT * parser, int count, const DB_VALUE * values);
   extern bool pt_has_session_variable (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern bool pt_is_result_reuse_safe (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern int pt_type_session_variables (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_host_var_is_context_typed (const TP_DOMAIN * expected);
   extern bool pt_host_var_is_leave_typed (const TP_DOMAIN * expected);
@@ -377,6 +378,7 @@ extern "C"
   extern int pt_check_unique_names (PARSER_CONTEXT * parser, const PT_NODE * p);
 
   extern PT_NODE *pt_gather_constraints (PARSER_CONTEXT * parser, PT_NODE * tree);
+  extern PT_NODE *pt_split_alter_add_index (PARSER_CONTEXT * parser, PT_NODE * alter);
   extern int pt_check_set_count_set (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2);
   extern int pt_get_expression_count (PT_NODE * node);
 
@@ -624,6 +626,7 @@ extern "C"
   extern void pt_register_orphan (PARSER_CONTEXT * parser, const PT_NODE * orphan);
   extern void pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan);
   extern void pt_free_orphans (PARSER_CONTEXT * parser);
+  extern PT_NODE *pt_register_false_query (PARSER_CONTEXT * parser, PT_NODE * query);
 
   extern void pt_free_escape_char (PARSER_CONTEXT * const parser, PT_NODE * const like, PT_NODE * const pattern,
 				   PT_NODE * const escape);

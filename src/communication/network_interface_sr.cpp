@@ -6675,7 +6675,7 @@ null_list:
 	}
       else
 	{
-	  page_ptr = qmgr_get_old_page (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
+	  page_ptr = qmgr_get_old_page_read_only (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
 
 	  if (page_ptr != NULL)
 	    {
@@ -7196,7 +7196,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
       else
 	{
-	  page_ptr = qmgr_get_old_page (thread_p, &q_result->first_vpid, q_result->tfile_vfid);
+	  page_ptr = qmgr_get_old_page_read_only (thread_p, &q_result->first_vpid, q_result->tfile_vfid);
 	}
 
       if (page_ptr)
@@ -9386,12 +9386,29 @@ sprm_server_change_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   SYSPRM_ASSIGN_VALUE *assignments = NULL;
+  SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+  bool need_dba = false;
 
-  (void) sysprm_unpack_assign_values (request, &assignments);
+  /* the client checked the changes, but the server must not trust the request: check again before any change */
+  if (sysprm_unpack_assign_values (request, &assignments) == NULL)
+    {
+      rc = PRM_ERR_BAD_VALUE;
+    }
+  else
+    {
+      rc = sysprm_check_server_assignments (assignments, &need_dba);
+      if (rc == PRM_ERR_NO_ERROR && need_dba && !logtb_am_i_dba_group_client (thread_p))
+	{
+	  rc = PRM_ERR_NOT_FOR_CLIENT;
+	}
+    }
 
-  xsysprm_change_server_parameters (assignments);
+  if (rc == PRM_ERR_NO_ERROR)
+    {
+      xsysprm_change_server_parameters (assignments);
+    }
 
-  (void) or_pack_int (reply, PRM_ERR_NO_ERROR);
+  (void) or_pack_int (reply, rc);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
   sysprm_free_assign_values (&assignments);
@@ -9468,7 +9485,11 @@ sprm_server_obtain_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   int reply_data_size;
   SYSPRM_ASSIGN_VALUE *prm_values = NULL;
 
-  (void) sysprm_unpack_assign_values (request, &prm_values);
+  if (sysprm_unpack_assign_values (request, &prm_values) == NULL)
+    {
+      /* reply the error with an empty list */
+      rc = PRM_ERR_BAD_VALUE;
+    }
   xsysprm_obtain_server_parameters (prm_values);
   reply_data_size = sysprm_packed_assign_values_length (prm_values, 0);
   reply_data = (char *) malloc (reply_data_size);
@@ -10664,7 +10685,7 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  || (current_user != NULL && intl_identifier_casecmp (current_user, db_user_upper) == 0))
 	{
 	  /* no switch, but spend a proof made for it so none is left on the connection */
-	  (void) css_consume_auth_proof (thread_p->conn_entry, db_user_upper);
+	  (void) css_consume_auth_proof (thread_p->conn_entry, db_user_upper, NULL);
 	}
       /* same rule as slogin_user () */
       else if (auth_may_switch_user (thread_p, db_user_upper))
@@ -12969,7 +12990,7 @@ auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name)
   bool is_dba_group = false;
   bool found;
 
-  if (css_consume_auth_proof (thread_p->conn_entry, user_name))
+  if (css_consume_auth_proof (thread_p->conn_entry, user_name, NULL))
     {
       return true;
     }
@@ -13087,7 +13108,7 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
   int error = ER_AU_INVALID_PASSWORD;
 
   /* a new attempt spends whatever this connection proved before */
-  css_set_auth_proof (thread_p->conn_entry, NULL);
+  css_set_auth_proof (thread_p->conn_entry, NULL, false);
 
   /* request: user | nonce | issued_at | tag | answer */
   ptr = (request != NULL) ? cdc_flashback_unpack_bounded_string (request, request, reqlen, &user_name) : NULL;
@@ -13125,7 +13146,7 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
   else
     {
       error = NO_ERROR;
-      css_set_auth_proof (thread_p->conn_entry, user_name);
+      css_set_auth_proof (thread_p->conn_entry, user_name, is_dba);
     }
   memset (stored, 0, sizeof (stored));
 

@@ -197,6 +197,8 @@ static int boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_C
 				    const char *db_comments, DKNPAGES db_npages, const char *file_addmore_vols,
 				    const char *log_path, const char *log_prefix, DKNPAGES log_npages,
 				    int client_lock_wait, TRAN_ISOLATION client_isolation);
+static int boot_load_new_db_parameters (const BOOT_CLIENT_CREDENTIAL * client_credential, PGLENGTH db_pagesize,
+					PGLENGTH log_pagesize);
 static int boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log_path,
 				    const char *log_prefix, bool dirty_rem, bool force_delete);
 static char *boot_volume_info_log_path (char *log_path);
@@ -209,6 +211,7 @@ static void boot_check_db_at_num_shutdowns (bool force_nshutdowns);
 
 #if defined(SERVER_MODE)
 static void boot_shutdown_server_at_exit (void);
+static int boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_credential);
 #endif /* SERVER_MODE */
 
 static INTL_CODESET boot_get_db_charset_from_header (THREAD_ENTRY * thread_p, const char *log_path,
@@ -1599,6 +1602,14 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   sysprm_load_and_init (boot_Db_full_name, NULL, SYSPRM_LOAD_ALL);
 #endif /* SERVER_MODE */
 
+  /* boot_create_all_volumes checks the threshold too, but only after a database being replaced has been removed.
+   * Check it here against the page size of the new database, which is set later. */
+  error_code = heap_oos_check_trigger_threshold_for_page_size (db_desired_pagesize);
+  if (error_code != NO_ERROR)
+    {
+      goto exit_on_error;
+    }
+
   /* If the server is already restarted, shutdown the server */
   if (BO_IS_SERVER_RESTARTED ())
     {
@@ -1702,7 +1713,22 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	  /* Compose the original full name of the database */
 	  snprintf (original_namebuf, sizeof (original_namebuf), "%s%c%s", db->pathname, PATH_SEPARATOR, db->name);
 
+	  /* Stop on a parameter value the new database cannot use before the old database is removed */
+	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+
 	  error_code = boot_remove_all_volumes (thread_p, original_namebuf, db->logpath, log_prefix, false, true);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+
+	  /* boot_remove_all_volumes sets the page sizes of the old database and reloads the system parameters without
+	   * the [@db_name] section. Load them again as checked above. */
+	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
 	  if (error_code != NO_ERROR)
 	    {
 	      goto exit_on_error;
@@ -2649,7 +2675,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  error_code = catcls_compile_catalog_classes (thread_p);
 	  if (error_code != NO_ERROR)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+	      if (error_code != ER_SYSMETA_UPGRADE_REQUIRED)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_MISSING_OR_INVALID_CATALOG, 0);
+		}
 	      goto error;
 	    }
 	}
@@ -3225,6 +3254,86 @@ xboot_get_server_session_key (void)
   return boot_Server_session_key;
 }
 
+#if defined(SERVER_MODE)
+/*
+ * boot_check_client_admission () - may this connection register as the user it declares?
+ *   return: NO_ERROR, or the error the registration is refused with
+ *   client_credential(in): the client's credential, its user already upper-cased
+ *
+ * Note: the client type is the client's own word. A client type that is not
+ *   defined is refused. Any client goes in with the declared user's password
+ *   proven, except a log replicator; an admin client that writes on a standby
+ *   also needs the user to be DBA or in the DBA group. Without that, only an
+ *   admin or log replicator client goes in, and only from this host or from an
+ *   HA node.
+ */
+static int
+boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_credential)
+{
+  CSS_CONN_ENTRY *conn = thread_p->conn_entry;
+  int client_type = client_credential->client_type;
+  bool proven, proven_dba_group;
+  bool writes_on_standby = BOOT_ADMIN_CLIENT_TYPE (client_type) && BOOT_WRITE_ON_STANDY_CLIENT_TYPE (client_type);
+
+  if (!BOOT_IS_DEFINED_CLIENT_TYPE (client_type))
+    {
+      /* a value no client sends: refused as a wrong password is, so as to tell nothing more */
+      er_log_debug (ARG_FILE_LINE, "boot_check_client_admission: undefined client type %d\n", client_type);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+      return ER_AU_INVALID_PASSWORD;
+    }
+
+  proven = css_consume_auth_proof (conn, client_credential->get_db_user (), &proven_dba_group);
+
+  /* any client type but admin and log replicator: the proof alone decides */
+  if (!BOOT_PROOF_EXEMPT_CLIENT_TYPE (client_type))
+    {
+      if (proven)
+	{
+	  return NO_ERROR;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+      return ER_AU_INVALID_PASSWORD;
+    }
+
+  /* an admin client with the proof goes in from anywhere */
+  if (BOOT_ADMIN_CLIENT_TYPE (client_type) && proven && (!writes_on_standby || proven_dba_group))
+    {
+      return NO_ERROR;
+    }
+
+  /* from this host or an HA node, an admin or log replicator client goes in without the proof */
+  if (conn != NULL && (css_peer_is_this_host (conn->fd) || css_is_ha_node_address (conn->fd)))
+    {
+      return NO_ERROR;
+    }
+
+  if (BOOT_LOG_REPLICATOR_TYPE (client_type))
+    {
+      /* a log replicator is let in only from this host or an HA node; a password does not stand in for that */
+      unsigned char ip[4];
+      char ip_str[16] = "unknown";
+
+      if (conn != NULL && css_get_peer_ipv4 (conn->fd, ip) == NO_ERROR)
+	{
+	  snprintf (ip_str, sizeof (ip_str), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INACCESSIBLE_IP, 1, ip_str);
+      return ER_INACCESSIBLE_IP;
+    }
+
+  if (proven)
+    {
+      /* the password is right, but lifting the standby's read-only state is for the DBA group alone */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "write on standby");
+      return ER_AU_DBA_ONLY;
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
+  return ER_AU_INVALID_PASSWORD;
+}
+#endif /* SERVER_MODE */
+
 /*
  * xboot_register_client () - register a client
  *
@@ -3335,11 +3444,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
 
 #if defined (SERVER_MODE)
   /* the declared user is trusted only once this connection proved its
-   * password, so check it before a transaction index is given out */
-  if (BOOT_PASSWORD_PROOF_CLIENT_TYPE (client_credential->client_type)
-      && !css_consume_auth_proof (thread_p->conn_entry, client_credential->get_db_user ()))
+   * password, or comes from where it may go without, so check it before a
+   * transaction index is given out */
+  if (boot_check_client_admission (thread_p, client_credential) != NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
       *tran_state = TRAN_UNACTIVE_UNKNOWN;
       client_credential->db_user = db_user_save;
       return NULL_TRAN_INDEX;
@@ -5295,6 +5403,30 @@ error:
   er_stack_pop ();
 
   return NULL_TRAN_INDEX;
+}
+
+/*
+ * boot_load_new_db_parameters () - Load the system parameters of a database being created, at its page sizes
+ *   return: NO_ERROR or ER_BO_CANT_LOAD_SYSPRM
+ *   client_credential(in): credential of the client creating the database
+ *   db_pagesize(in): IO page size of the new database
+ *   log_pagesize(in): log page size of the new database
+ *
+ * Note: Size parameters are converted to pages, and checked, at the page sizes set when they are loaded.
+ */
+static int
+boot_load_new_db_parameters (const BOOT_CLIENT_CREDENTIAL * client_credential, PGLENGTH db_pagesize,
+			     PGLENGTH log_pagesize)
+{
+  (void) db_set_page_size (db_pagesize, log_pagesize);
+
+  if (sysprm_load_and_init (client_credential->get_db_name (), NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_CANT_LOAD_SYSPRM, 0);
+      return ER_BO_CANT_LOAD_SYSPRM;
+    }
+
+  return NO_ERROR;
 }
 
 /*
