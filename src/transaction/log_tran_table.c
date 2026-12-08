@@ -139,12 +139,14 @@ static LOG_TRAN_CLASS_COS *logtb_tran_create_class_cos (THREAD_ENTRY * thread_p,
 static LOG_TRAN_BTID_UNIQUE_STATS *logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 									const BTID * btid);
 static int logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
-static int logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
 static bool logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid);
-static int logtb_tran_apply_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
-static int logtb_tran_log_applied_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static int logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static int logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+static int logtb_tran_apply_locked_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static int logtb_tran_log_locked_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static void logtb_tran_log_locked_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 #if !defined (NDEBUG)
-static int logtb_tran_check_not_applied_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
+static int logtb_tran_check_not_locked_hash_func (THREAD_ENTRY * thread_p, void *data, void *args);
 #endif /* !NDEBUG */
 static void logtb_log_global_unique_stats (THREAD_ENTRY * thread_p, GLOBAL_UNIQUE_STATS * stats, const BTID * btid,
 					   long long oid_delta, long long null_delta, long long key_delta,
@@ -3626,8 +3628,8 @@ logtb_tran_clear_update_stats (LOG_TRAN_UPDATE_STATS * log_upd_stats)
 #if !defined (NDEBUG)
   if (log_upd_stats->unique_stats_hash != NULL)
     {
-      /* every entry applied at commit must have been logged and released before the transaction ends */
-      (void) mht_map_no_key (NULL, log_upd_stats->unique_stats_hash, logtb_tran_check_not_applied_hash_func, NULL);
+      /* every entry locked at commit must have been logged and unlocked before the transaction ends */
+      (void) mht_map_no_key (NULL, log_upd_stats->unique_stats_hash, logtb_tran_check_not_locked_hash_func, NULL);
     }
 #endif /* !NDEBUG */
   log_upd_stats->stats_current_chunk = log_upd_stats->stats_first_chunk;
@@ -3726,7 +3728,7 @@ logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
 
   BTID_COPY (&unique_stats->btid, btid);
   unique_stats->deleted = false;
-  unique_stats->applied_global_stats = NULL;
+  unique_stats->locked_global_stats = NULL;
 
   /* init transaction local statistics */
   unique_stats->tran_stats.num_keys = 0;
@@ -3991,53 +3993,6 @@ logtb_tran_update_unique_stats (THREAD_ENTRY * thread_p, const multi_index_uniqu
 // *INDENT-ON*
 
 /*
- * logtb_tran_update_delta_hash_func () - updates statistics associated with
- *					  the given btid by local statistics
- *
- * return	    : error code or NO_ERROR
- * thread_p(in)	    :
- * data(in)	    : unique statistics
- * args(in)	    : not used
- *
- * Note: This is a function that is called for each element during the hash
- *	 iteration.
- */
-static int
-logtb_tran_update_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
-{
-  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
-  int *first_error = (int *) args;
-  int error_code = NO_ERROR;
-
-  if (unique_stats->deleted)
-    {
-      /* ignore if deleted */
-      return NO_ERROR;
-    }
-
-  if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
-    {
-      /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
-       * in doubt. Its root page is no longer an index, so there is nothing to update. */
-      er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
-		    unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
-      return NO_ERROR;
-    }
-
-  error_code =
-    logtb_update_global_unique_stats_by_delta (thread_p, &unique_stats->btid, unique_stats->tran_stats.num_oids,
-					       unique_stats->tran_stats.num_nulls, unique_stats->tran_stats.num_keys,
-					       true);
-  if (error_code != NO_ERROR && *first_error == NO_ERROR)
-    {
-      *first_error = error_code;
-    }
-
-  /* go on with the other indexes: a failure on one must not drop the counts of the rest */
-  return NO_ERROR;
-}
-
-/*
  * logtb_unique_stats_index_exists () - is the index still there to take the unique statistics of a commit?
  *
  * return	    : false only when the root page of the index is no longer reserved
@@ -4064,46 +4019,6 @@ logtb_unique_stats_index_exists (THREAD_ENTRY * thread_p, BTID * btid)
   return disk_is_page_sector_reserved (thread_p, btid->vfid.volid, btid->root_pageid) != DISK_INVALID;
 }
 
-/*
- * logtb_tran_update_all_global_unique_stats () - update global statistics
- *						  by local statistics for all
- *						  indexes found in transaction's
- *						  unique statistics hash
- *
- * return	    : error code or NO_ERROR
- * thread_p(in)	    :
- *
- * Note: called at the commit of a transaction without an MVCCID (logtb_complete_mvcc). A commit with an MVCCID
- *	 uses logtb_tran_apply_all_global_unique_stats and logtb_tran_log_applied_global_unique_stats instead. This
- *	 one runs outside the MVCC table mutex, so it keeps one global entry locked at a time and must not be changed
- *	 to lock several at once: two such commits could lock them in different orders.
- */
-int
-logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p)
-{
-  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  int error_code = NO_ERROR;
-  int first_error = NO_ERROR;
-  bool old_check_interrupt;
-
-  if (tdes == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  /* We have to disable interrupt while reflecting unique stats. Please notice that the transaction is still in
-   * TRAN_ACTIVE state and it may be previously interrupted but user eventually issues commit. The transaction should
-   * successfully complete commit in spite of interrupt. */
-  old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
-
-  error_code =
-    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_update_delta_hash_func, &first_error);
-
-  (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
-
-  return (error_code != NO_ERROR) ? error_code : first_error;
-}
-
 /* RVBT_2PC_UNIQUE_STATS data: the number of indexes, then for each index its BTID, whether it was deleted and the
  * transaction's null, oid and key counts. */
 #define LOG_2PC_UNIQUE_STATS_ENTRY_SIZE (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE + 3 * OR_BIGINT_SIZE)
@@ -4125,8 +4040,7 @@ struct log_2pc_unique_stats_pack
  * args(in/out)	    : cursor (LOG_2PC_UNIQUE_STATS_PACK), moved past the packed entry
  *
  * Note: An index the transaction deleted, or whose counts did not change, is left out: the commit applies nothing
- *	 for it (logtb_tran_apply_delta_hash_func for a commit with an MVCCID, otherwise
- *	 logtb_tran_update_delta_hash_func and logtb_update_global_unique_stats_by_delta).
+ *	 for it (logtb_tran_find_next_unique_stats_func).
  */
 static int
 logtb_tran_pack_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
@@ -4311,59 +4225,168 @@ logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, con
   return NO_ERROR;
 }
 
+/* cursor of logtb_tran_find_next_unique_stats_func */
+typedef struct log_tran_unique_stats_cursor LOG_TRAN_UNIQUE_STATS_CURSOR;
+struct log_tran_unique_stats_cursor
+{
+  const BTID *after;		/* the index to find must follow this one; NULL to find the first */
+  LOG_TRAN_BTID_UNIQUE_STATS *next;	/* the first such index found so far */
+};
+
 /*
- * logtb_tran_apply_delta_hash_func () - add the transaction's statistics of one index to the global statistics and
- *					 keep the global entry locked until the change is logged
+ * logtb_tran_find_next_unique_stats_func () - find, in BTID order, the next index whose statistics the commit adds to
+ *					       the global statistics
  *
- * return	    : error code or NO_ERROR
+ * return	    : NO_ERROR
  * thread_p(in)	    :
- * data(in)	    : unique statistics
- * args(in/out)	    : first error met (int *); the other indexes are still applied
+ * data(in)	    : unique statistics of an index (LOG_TRAN_BTID_UNIQUE_STATS)
+ * args(in/out)	    : cursor (LOG_TRAN_UNIQUE_STATS_CURSOR)
+ *
+ * Note: An index the transaction deleted, or whose counts did not change, is skipped: the commit applies nothing
+ *	 for it.
  */
 static int
-logtb_tran_apply_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+logtb_tran_find_next_unique_stats_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  LOG_TRAN_UNIQUE_STATS_CURSOR *cursor = (LOG_TRAN_UNIQUE_STATS_CURSOR *) args;
   const LOG_UNIQUE_STATS *delta = &unique_stats->tran_stats;
-  int *first_error = (int *) args;
-  GLOBAL_UNIQUE_STATS *stats = NULL;
-
-  assert (unique_stats->applied_global_stats == NULL);
 
   if (unique_stats->deleted || (delta->num_oids == 0 && delta->num_nulls == 0 && delta->num_keys == 0))
     {
       return NO_ERROR;
     }
 
-  if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+  if (cursor->after != NULL && btree_compare_btids (&unique_stats->btid, (void *) cursor->after) <= 0)
     {
-      /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
-       * in doubt. Its root page is no longer an index, so there is nothing to update. */
-      er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
-		    unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
       return NO_ERROR;
     }
 
-  stats = logtb_get_global_unique_stats_entry (thread_p, &unique_stats->btid, true);
+  if (cursor->next == NULL || btree_compare_btids (&unique_stats->btid, &cursor->next->btid) < 0)
+    {
+      cursor->next = unique_stats;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * logtb_tran_lock_global_unique_stats () - lock the global statistics entry of every index whose statistics the
+ *					    commit changes
+ *
+ * return	    : error code or NO_ERROR
+ * thread_p(in)	    :
+ * tdes(in/out)	    : committing transaction
+ *
+ * Note: called before the MVCC table mutex, so a commit that waits for an entry another commit holds until its log
+ *	 record is appended does not keep the mutex meanwhile. The entries are locked in BTID order, because two
+ *	 commits may hold several each. An index whose entry cannot be locked is left out; the other indexes are still
+ *	 locked. logtb_tran_log_locked_global_unique_stats must follow, also when this fails, to unlock them.
+ *	 Each step looks for the next index in the whole hash: a transaction changes few unique indexes.
+ */
+static int
+logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  LOG_TRAN_UNIQUE_STATS_CURSOR cursor;
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = NULL;
+  GLOBAL_UNIQUE_STATS *stats = NULL;
+  int error_code = NO_ERROR;
+
+  cursor.after = NULL;
+  while (true)
+    {
+      cursor.next = NULL;
+      (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_find_next_unique_stats_func,
+			     &cursor);
+      unique_stats = cursor.next;
+      if (unique_stats == NULL)
+	{
+	  break;
+	}
+      cursor.after = &unique_stats->btid;
+
+      assert (unique_stats->locked_global_stats == NULL);
+
+      if (!logtb_unique_stats_index_exists (thread_p, &unique_stats->btid))
+	{
+	  /* The index is gone, e.g. restart rolled back the online build that created it while this transaction was
+	   * in doubt. Its root page is no longer an index, so there is nothing to update. */
+	  er_log_debug (ARG_FILE_LINE, "Skip unique stats of dropped index (%d, %d|%d) at commit.\n",
+			unique_stats->btid.root_pageid, unique_stats->btid.vfid.volid, unique_stats->btid.vfid.fileid);
+	  continue;
+	}
+
+      stats = logtb_get_global_unique_stats_entry (thread_p, &unique_stats->btid, true);
+      if (stats == NULL)
+	{
+	  if (error_code == NO_ERROR)
+	    {
+	      error_code = ER_FAILED;
+	    }
+	  /* go on with the other indexes: a failure on one must not drop the counts of the rest */
+	  continue;
+	}
+
+      /* stats->mutex stays locked until the change is logged */
+      unique_stats->locked_global_stats = stats;
+    }
+
+  return error_code;
+}
+
+/*
+ * logtb_tran_apply_locked_delta_hash_func () - add the transaction's statistics of one index to its locked global
+ *						entry
+ *
+ * return	    : NO_ERROR
+ * thread_p(in)	    :
+ * data(in)	    : unique statistics of an index (LOG_TRAN_BTID_UNIQUE_STATS)
+ * args(in)	    : not used
+ */
+static int
+logtb_tran_apply_locked_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+{
+  LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
+  const LOG_UNIQUE_STATS *delta = &unique_stats->tran_stats;
+  GLOBAL_UNIQUE_STATS *stats = unique_stats->locked_global_stats;
+
   if (stats == NULL)
     {
-      if (*first_error == NO_ERROR)
-	{
-	  *first_error = ER_FAILED;
-	}
-      /* go on with the other indexes: a failure on one must not drop the counts of the rest */
       return NO_ERROR;
     }
 
   stats->unique_stats.num_oids += delta->num_oids;
   stats->unique_stats.num_nulls += delta->num_nulls;
   stats->unique_stats.num_keys += delta->num_keys;
-
-  /* stats->mutex stays locked: the log record must be appended before any other change of this entry */
   unique_stats->applied_stats = stats->unique_stats;
-  unique_stats->applied_global_stats = stats;
 
   return NO_ERROR;
+}
+
+/*
+ * logtb_tran_apply_locked_global_unique_stats () - add the statistics of a committing transaction to the global
+ *						    entries locked by logtb_tran_lock_global_unique_stats
+ *
+ * return	    : void
+ * thread_p(in)	    :
+ * tran_index(in)   : committing transaction
+ *
+ * Note: a commit with an MVCCID calls it inside the MVCC table mutex, before the commit is published, so no snapshot
+ *	 sees the commit without its statistics. It waits for no lock: every entry is already locked.
+ */
+void
+logtb_tran_apply_locked_global_unique_stats (THREAD_ENTRY * thread_p, int tran_index)
+{
+  LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
+
+  if (tdes == NULL)
+    {
+      assert (false);
+      return;
+    }
+
+  (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_apply_locked_delta_hash_func,
+			 NULL);
 }
 
 /*
@@ -4407,19 +4430,18 @@ logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes
 }
 
 /*
- * logtb_tran_log_applied_delta_hash_func () - log the change that logtb_tran_apply_delta_hash_func made to one global
- *					       entry and unlock the entry
+ * logtb_tran_log_locked_delta_hash_func () - log the change of one locked global entry and unlock the entry
  *
  * return	    : NO_ERROR
  * thread_p(in)	    :
- * data(in)	    : unique statistics
+ * data(in)	    : unique statistics of an index (LOG_TRAN_BTID_UNIQUE_STATS)
  * args(in)	    : not used
  */
 static int
-logtb_tran_log_applied_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+logtb_tran_log_locked_delta_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
   LOG_TRAN_BTID_UNIQUE_STATS *unique_stats = (LOG_TRAN_BTID_UNIQUE_STATS *) data;
-  GLOBAL_UNIQUE_STATS *stats = unique_stats->applied_global_stats;
+  GLOBAL_UNIQUE_STATS *stats = unique_stats->locked_global_stats;
 
   if (stats == NULL)
     {
@@ -4442,7 +4464,7 @@ logtb_tran_log_applied_delta_hash_func (THREAD_ENTRY * thread_p, void *data, voi
 		     (int) stats->last_log_lsa.offset);
     }
 
-  unique_stats->applied_global_stats = NULL;
+  unique_stats->locked_global_stats = NULL;
   pthread_mutex_unlock (&stats->mutex);
 
   return NO_ERROR;
@@ -4450,70 +4472,30 @@ logtb_tran_log_applied_delta_hash_func (THREAD_ENTRY * thread_p, void *data, voi
 
 #if !defined (NDEBUG)
 static int
-logtb_tran_check_not_applied_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
+logtb_tran_check_not_locked_hash_func (THREAD_ENTRY * thread_p, void *data, void *args)
 {
-  assert (((LOG_TRAN_BTID_UNIQUE_STATS *) data)->applied_global_stats == NULL);
+  assert (((LOG_TRAN_BTID_UNIQUE_STATS *) data)->locked_global_stats == NULL);
   return NO_ERROR;
 }
 #endif /* !NDEBUG */
 
 /*
- * logtb_tran_apply_all_global_unique_stats () - add the transaction's statistics to the global statistics of every
- *						 index in its unique statistics hash, without logging
+ * logtb_tran_log_locked_global_unique_stats () - log the changes of the global entries locked by
+ *						  logtb_tran_lock_global_unique_stats and unlock them
  *
- * return		   : error code or NO_ERROR
- * thread_p(in)		   :
- * old_check_interrupt(out) : interrupt check state to restore in logtb_tran_log_applied_global_unique_stats
+ * return	    : void
+ * thread_p(in)	    :
+ * tdes(in/out)	    : committing transaction
  *
- * Note: called at commit while the MVCC table publishes the commit, so the new statistics become readable no earlier
- *	 than before. Each changed global entry stays locked; logtb_tran_log_applied_global_unique_stats must follow in
- *	 the same thread, even when this function fails, to log and unlock the entries it changed. Keeping several
- *	 entries locked at once is safe only because the MVCC table mutex lets one commit at a time do it.
+ * Note: called after the MVCC table mutex is released. Each entry stays locked from its change to its log record, so
+ *	 the records of one index are in the log in the order of the changes, as recovery redoes their absolute values
+ *	 in log order. Nothing here waits for a lock, so the entries locked at once cannot deadlock with another commit.
  */
-int
-logtb_tran_apply_all_global_unique_stats (THREAD_ENTRY * thread_p, bool * old_check_interrupt)
+static void
+logtb_tran_log_locked_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
-  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  int error_code = NO_ERROR;
-  int first_error = NO_ERROR;
-
-  /* The transaction may have been interrupted before the user issued commit, but the commit must complete. */
-  *old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
-
-  if (tdes == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  error_code =
-    mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_apply_delta_hash_func, &first_error);
-
-  return (error_code != NO_ERROR) ? error_code : first_error;
-}
-
-/*
- * logtb_tran_log_applied_global_unique_stats () - log the global statistics changed by
- *						   logtb_tran_apply_all_global_unique_stats and unlock their entries
- *
- * return		  : void
- * thread_p(in)		  :
- * old_check_interrupt(in) : interrupt check state returned by logtb_tran_apply_all_global_unique_stats
- *
- * Note: each entry stays locked from the change to its log record, so the records of one index are in the log in the
- *	 order of the changes, as recovery redoes their absolute values in log order.
- */
-void
-logtb_tran_log_applied_global_unique_stats (THREAD_ENTRY * thread_p, bool old_check_interrupt)
-{
-  LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-
-  if (tdes != NULL)
-    {
-      (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_log_applied_delta_hash_func,
-			     NULL);
-    }
-
-  (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
+  (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_log_locked_delta_hash_func,
+			 NULL);
 }
 
 /*
@@ -5130,6 +5112,8 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
   MVCC_SNAPSHOT *p_mvcc_snapshot = NULL;
   MVCCID mvccid;
   int tran_index;
+  LOG_TDES *stats_tdes = NULL;
+  bool old_check_interrupt = false;
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   UINT64 tran_complete_time;
@@ -5147,6 +5131,20 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
   mvccid = curr_mvcc_info->id;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  stats_tdes = LOG_FIND_TDES (tran_index);
+
+  if (committed)
+    {
+      /* The transaction may have been interrupted before the user issued commit, but the commit must complete. */
+      old_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+
+      /* the global unique statistics entries are locked before the MVCC table mutex, changed inside it (or here
+       * without an MVCCID) and logged and unlocked after it */
+      if (stats_tdes == NULL || logtb_tran_lock_global_unique_stats (thread_p, stats_tdes) != NO_ERROR)
+	{
+	  assert (false);
+	}
+    }
 
   if (MVCCID_IS_VALID (mvccid))
     {
@@ -5154,13 +5152,22 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
     }
   else
     {
-      if (committed && logtb_tran_update_all_global_unique_stats (thread_p) != NO_ERROR)
+      if (committed)
 	{
-	  assert (false);
+	  logtb_tran_apply_locked_global_unique_stats (thread_p, tran_index);
 	}
 
       /* atomic set transaction lowest active MVCCID */
       log_Gl.mvcc_table.reset_transaction_lowest_active (tran_index);
+    }
+
+  if (committed)
+    {
+      if (stats_tdes != NULL)
+	{
+	  logtb_tran_log_locked_global_unique_stats (thread_p, stats_tdes);
+	}
+      (void) logtb_set_check_interrupt (thread_p, old_check_interrupt);
     }
 
   curr_mvcc_info->recent_snapshot_lowest_active_mvccid = MVCCID_NULL;

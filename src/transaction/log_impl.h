@@ -400,9 +400,9 @@ struct log_tran_btid_unique_stats
   LOG_UNIQUE_STATS tran_stats;	/* statistics accumulated during entire transaction */
   LOG_UNIQUE_STATS global_stats;	/* statistics loaded from index */
 
-  /* set at commit between logtb_tran_apply_all_global_unique_stats and logtb_tran_log_applied_global_unique_stats:
-   * the global entry whose mutex this transaction holds and the statistics it stored there */
-  struct global_unique_stats *applied_global_stats;
+  /* set at commit from logtb_tran_lock_global_unique_stats to logtb_tran_log_locked_global_unique_stats: the global
+   * entry whose mutex this transaction holds and the statistics it stored there */
+  struct global_unique_stats *locked_global_stats;
   LOG_UNIQUE_STATS applied_stats;
 };
 
@@ -1277,13 +1277,11 @@ extern int logtb_update_global_unique_stats_by_delta (THREAD_ENTRY * thread_p, B
 						      long long null_delta, long long key_delta, bool log);
 extern int logtb_delete_global_unique_stats (THREAD_ENTRY * thread_p, BTID * btid);
 extern int logtb_reflect_global_unique_stats_to_btree (THREAD_ENTRY * thread_p);
-extern int logtb_tran_update_all_global_unique_stats (THREAD_ENTRY * thread_p);
 extern int logtb_tran_log_unique_stats_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 extern int logtb_rv_2pc_restore_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const char *data, int length);
 extern void logtb_rv_2pc_skip_applied_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BTID * btid);
 extern void logtb_rv_2pc_clear_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
-extern int logtb_tran_apply_all_global_unique_stats (THREAD_ENTRY * thread_p, bool * old_check_interrupt);
-extern void logtb_tran_log_applied_global_unique_stats (THREAD_ENTRY * thread_p, bool old_check_interrupt);
+extern void logtb_tran_apply_locked_global_unique_stats (THREAD_ENTRY * thread_p, int tran_index);
 
 extern void log_set_ha_promotion_time (THREAD_ENTRY * thread_p, INT64 ha_promotion_time);
 extern void log_set_db_restore_time (THREAD_ENTRY * thread_p, INT64 db_restore_time);

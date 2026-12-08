@@ -490,12 +490,10 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
   mvcc_trans_status &next_status = next_trans_status_start (next_version, next_index);
 
   // the global unique statistics change inside the mutex, before the commit is published, so no snapshot sees the
-  // commit without its statistics; their log records are appended after the mutex is released
-  cubthread::entry *thread_p = thread_get_thread_entry_info ();
-  bool old_check_interrupt = false;
-  if (committed && logtb_tran_apply_all_global_unique_stats (thread_p, &old_check_interrupt) != NO_ERROR)
+  // commit without its statistics; logtb_complete_mvcc locked their entries before and logs them after
+  if (committed)
     {
-      assert (false);
+      logtb_tran_apply_locked_global_unique_stats (thread_get_thread_entry_info (), tran_index);
     }
 
   // update current trans status
@@ -553,13 +551,6 @@ mvcctable::complete_mvcc (int tran_index, MVCCID mvccid, bool committed)
 	  // advance
 	  advance_oldest_active (new_lowest_active);
 	}
-    }
-
-  if (committed)
-    {
-      // logs and unlocks the global statistics entries changed above, also when applying them failed; done last so
-      // the lowest active above reads next_status as soon after the unlock as before
-      logtb_tran_log_applied_global_unique_stats (thread_p, old_check_interrupt);
     }
 }
 
