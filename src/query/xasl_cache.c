@@ -325,8 +325,8 @@ static LF_ENTRY_DESCRIPTOR xcache_Entry_descriptor = {
   lock_to_lockmode_string ((xent)->related_objects[oidx].lock),				                  \
   (xent)->related_objects[oidx].tcard
 
-static bool xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
 static int xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL_CLONE * xclone);
+static bool xcache_entry_mark_deleted (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
 static bool xcache_entry_set_request_recompile_flag (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry,
 						     bool set_flag);
 static void xcache_clone_decache (THREAD_ENTRY * thread_p, XASL_CLONE * xclone, XASL_CACHE_ENTRY * xcache_entry);
@@ -1449,6 +1449,8 @@ xcache_clone_fixed_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_ent
       assert ((cache_flag & XCACHE_ENTRY_FIX_COUNT_MASK) != 0);
     }
   while (!XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, cache_flag, cache_flag + 1));
+  /* counted as the lookup's fix is: the worker's xcache_unfix () counts its unfix */
+  XCACHE_STAT_INC (thread_p, fix);
 
   error_code = xcache_get_clone (thread_p, xcache_entry, xclone);
   if (error_code != NO_ERROR)
