@@ -20,15 +20,17 @@
 /*
  * system_metadata_version.h - System metadata version constant.
  *
- * Increment on release when system metadata (system catalog, information_schema,
- * etc.) changes. Stored in LOG_HEADER (UINT16); boot mismatch requires
- * 'cubrid upgradedb'. Version 0 marks databases created before 11.5.0;
- * they must be recreated.
+ * The number of the release that last changed system metadata (system catalog,
+ * information_schema, etc.): major * 1000 + minor * 100 + patch, so 11.5.0 is 11500.
+ * The number is unique only while minor <= 9 and patch <= 99 (11.10.0 would equal 12.0.0),
+ * and fits UINT16 only up to 65.5.35.
+ * Stored in LOG_HEADER (UINT16); boot mismatch requires 'cubrid upgradedb'.
+ * Version 0 marks databases created before 11.5.0; they must be recreated.
  */
 
 #ifndef _SYSTEM_METADATA_VERSION_H_
 #define _SYSTEM_METADATA_VERSION_H_
 
-#define SYSTEM_METADATA_VERSION 1
+#define SYSTEM_METADATA_VERSION 11500
 
 #endif /* _SYSTEM_METADATA_VERSION_H_ */
