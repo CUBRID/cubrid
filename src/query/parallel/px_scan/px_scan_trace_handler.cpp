@@ -25,6 +25,7 @@
 #include "scan_manager.h"
 #include "perf_monitor.h"
 #include "query_dump.h"
+#include "query_hash_lookup.hpp"
 #include "system_parameter.h"
 #include "tsc_timer.h"
 #include "xasl_iteration.hpp"
@@ -738,6 +739,28 @@ namespace parallel_scan
      * re-merge the node at scan_ptr depth k once per ancestor, inflating readkeys/filteredkeys/
      * rows/fetch/ioread by a factor of (k-1). */
     xasl_merge_stats (xasl_tree->scan_ptr, m_main_xasl_tree);
+  }
+
+  /*
+   * merge_lookup_stats () - merge the hash lookup stats of a clone's subquery that merge_xasl_tree () does not reach
+   *   leader_subquery(in/out): the leader's node of the subquery
+   *   clone_subquery(in): the clone's subquery
+   *
+   * Reason:
+   *   A hash join input's term reads a subquery of the enclosing block, which lies outside the main xasl tree, so
+   *   xasl_merge_stats () finds no node to merge it into.
+   */
+  void trace_storage_for_sibling_xasl::merge_lookup_stats (xasl_node *leader_subquery, const xasl_node *clone_subquery)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex);
+
+    if (xasl_find_by_id (m_main_xasl_tree, clone_subquery->header.id) != nullptr)
+      {
+	/* merge_xasl_tree () merged it */
+	return;
+      }
+
+    hash_lookup_merge_stats (leader_subquery, clone_subquery);
   }
 
 }

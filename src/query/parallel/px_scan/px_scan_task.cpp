@@ -453,6 +453,7 @@ namespace parallel_scan
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
 	  {
 	    m_trace_handler->m_trace_storage_for_sibling_xasl.merge_xasl_tree (m_xasl);
+	    merge_lookup_stats ();
 	  }
 	/* this clone's compiled programs are still alive here (qexec_clear_xasl () below frees them) */
 	m_trace_handler->add_expr_compile_dump (m_xasl, m_scan_id);
@@ -1613,6 +1614,32 @@ namespace parallel_scan
 	(void) hash_lookup_for_each_subquery (clone_node, [this, &thread_ref] (xasl_node *clone_subquery)
 	{
 	  hash_lookup_unbind_clone (&thread_ref, clone_subquery, find_leader_subquery (clone_subquery));
+	  return NO_ERROR;
+	});
+      }
+  }
+
+  /*
+   * merge_lookup_stats () - merge the hash lookup stats of the clone's subqueries into the leader's nodes
+   *
+   * Reason:
+   *   The subqueries of a hash join input's terms belong to the enclosing block, which merge_xasl_tree () does not
+   *   reach (trace_storage_for_sibling_xasl::merge_lookup_stats ()).
+   */
+  template <RESULT_TYPE result_type, SCAN_TYPE ST>
+  void task<result_type, ST>::merge_lookup_stats ()
+  {
+    assert (m_xasl != nullptr);
+
+    for (xasl_node *clone_node = m_xasl; clone_node != nullptr; clone_node = clone_node->scan_ptr)
+      {
+	(void) hash_lookup_for_each_subquery (clone_node, [this] (xasl_node *clone_subquery)
+	{
+	  xasl_node *leader_subquery = find_leader_subquery (clone_subquery);
+	  if (leader_subquery != nullptr)
+	    {
+	      m_trace_handler->m_trace_storage_for_sibling_xasl.merge_lookup_stats (leader_subquery, clone_subquery);
+	    }
 	  return NO_ERROR;
 	});
       }

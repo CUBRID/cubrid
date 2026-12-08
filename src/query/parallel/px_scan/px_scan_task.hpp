@@ -169,6 +169,7 @@ namespace parallel_scan
       /* the clone's list subqueries of IN or NOT IN terms: the leader's hashes, lent and given back */
       int bind_lookup_lists (cubthread::entry &thread_ref);
       void unbind_lookup_lists (cubthread::entry &thread_ref);
+      void merge_lookup_stats ();
       xasl_node *find_leader_subquery (const xasl_node *clone_subquery) const;
   };
 }
