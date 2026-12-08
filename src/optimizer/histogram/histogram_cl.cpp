@@ -2716,6 +2716,7 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
 
   (*histogram)->n_attrs = attr_count;
   (*histogram)->class_stats_time_stamp = STATS_CLASS_TIME_STAMP (class_->stats);
+  (*histogram)->from_catalog = true;
   if (attr_count == 0)
     {
       (*histogram)->histogram = NULL;
