@@ -24,6 +24,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
 #include <random>
 #include <set>
 #include <thread>
@@ -1403,11 +1406,11 @@ TEST_CASE ("set_resident_code writes a slot's code for a resident, clean page on
 
 namespace
 {
-  // refuse every page below the sector that arg points to
-  bool
-  refuse_below_sector (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  // no room in a page below the sector that arg points to
+  int
+  room_below_sector (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
   {
-    return pageid < page_of (* (static_cast<const std::int32_t *> (arg)), 0);
+    return pageid < page_of (* (static_cast<const std::int32_t *> (arg)), 0) ? 0 : std::numeric_limits<int>::max ();
   }
 }
 
@@ -1416,7 +1419,7 @@ TEST_CASE ("a claim passes over the pages its filter refuses and leaves them cla
   bestspace_map map;
   bestspace_map_page out[4];
   std::int32_t first_kept = 3;
-  cubstorage::bestspace_claim_filter filter = { refuse_below_sector, &first_kept, 0 };
+  cubstorage::bestspace_claim_filter filter = { room_below_sector, &first_kept, 0, 100 };
 
   // tier 3 pages in sectors 0 to 2 come first in the map; the only page after them is an empty one in sector 3
   for (std::int32_t s = 0; s < 3; s++)
@@ -1462,7 +1465,7 @@ TEST_CASE ("a filtered claim starts at its floor until a page below it may be cl
   bestspace_map map;
   bestspace_map_page out[4];
   std::int32_t first_kept = 3;
-  cubstorage::bestspace_claim_filter filter = { refuse_below_sector, &first_kept, 0 };
+  cubstorage::bestspace_claim_filter filter = { room_below_sector, &first_kept, 0, 100 };
   std::vector<bestspace_map_page> held;
   std::uint64_t refused;
 
@@ -1531,6 +1534,228 @@ TEST_CASE ("a filtered claim starts at its floor until a page below it may be cl
   take (4);
   REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == refused);
   release_held ();
+}
+
+namespace
+{
+  // the pages without room; the hook, if set, runs at every page the filter is asked about (a walk is under way)
+  struct refused_pages
+  {
+    std::set<std::int32_t> pages;
+    std::function<void (std::int32_t)> hook;
+  };
+
+  int
+  room_unless_listed (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  {
+    refused_pages *refused = static_cast<refused_pages *> (arg);
+
+    if (refused->hook)
+      {
+	refused->hook (pageid);
+      }
+    return refused->pages.count (pageid) != 0 ? 0 : std::numeric_limits<int>::max ();
+  }
+
+  // like the filter of a bestspace refill: the room a page has left by the space saved on it, no limit if not listed
+  int
+  room_of_listed (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  {
+    const std::map<std::int32_t, int> *rooms = static_cast<const std::map<std::int32_t, int> *> (arg);
+    auto it = rooms->find (pageid);
+
+    return it != rooms->end () ? it->second : std::numeric_limits<int>::max ();
+  }
+}
+
+TEST_CASE ("a claim from the floor keeps the floor's epoch, so pages refused below it come back when it moves",
+	   "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  refused_pages refused;
+  cubstorage::bestspace_claim_filter filter = { room_unless_listed, &refused, 0, 100 };
+
+  // sectors 0 to 2: four tier 3 pages each, refused; sectors 3 to 5: four empty pages each
+  for (std::int32_t s = 0; s < 6; s++)
+    {
+      for (std::int32_t p = 0; p < 4; p++)
+	{
+	  REQUIRE (map.feedback (0, page_of (s, p), s < 3 ? 3 : 8));
+	  if (s < 3)
+	    {
+	      refused.pages.insert (page_of (s, p));
+	    }
+	}
+    }
+  REQUIRE_FALSE (map.is_inline ());
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (3, 0));
+
+  // the space saved on the twelve pages is released: the filter accepts them now, and its epoch moves. The next claims
+  // start at the floor and take the pages above it
+  refused.pages.clear ();
+  filter.epoch++;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (4, 0));
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (5, 0));
+
+  // none is left above the floor, and no walk from the first sector has seen the new epoch: the claim looks below
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (0, 0));
+}
+
+TEST_CASE ("a claim starts at the floor only if its request is larger than the room of the pages refused below",
+	   "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  std::map<std::int32_t, int> rooms;
+  cubstorage::bestspace_claim_filter filter = { room_of_listed, &rooms, 0, 0 };
+
+  // sectors 0 to 2: four tier 3 pages each, with 2000 bytes of room left by the space saved on them; sectors 3 and 4:
+  // four empty pages each
+  for (std::int32_t s = 0; s < 5; s++)
+    {
+      for (std::int32_t p = 0; p < 4; p++)
+	{
+	  REQUIRE (map.feedback (0, page_of (s, p), s < 3 ? 3 : 8));
+	  if (s < 3)
+	    {
+	      rooms[page_of (s, p)] = 2000;
+	    }
+	}
+    }
+  REQUIRE_FALSE (map.is_inline ());
+
+  // a request for 2400 bytes refuses the twelve pages and sets the floor past them
+  filter.size = 2400;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (3, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+
+  // 2100 bytes do not fit them either: the claim starts at the floor
+  filter.size = 2100;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (4, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+
+  // 1700 bytes fit them, and the epoch did not move: the claim looks from the first sector
+  filter.size = 1700;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (0, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+}
+
+TEST_CASE ("requests of several sizes share a floor set past pages with no room", "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  std::map<std::int32_t, int> rooms;
+  cubstorage::bestspace_claim_filter filter = { room_of_listed, &rooms, 0, 2400 };
+
+  // sectors 0 to 2: four tier 3 pages each, all of whose free space is saved (the home pages of a relocating update);
+  // sectors 3 and 4: four empty pages each
+  for (std::int32_t s = 0; s < 5; s++)
+    {
+      for (std::int32_t p = 0; p < 4; p++)
+	{
+	  REQUIRE (map.feedback (0, page_of (s, p), s < 3 ? 3 : 8));
+	  if (s < 3)
+	    {
+	      rooms[page_of (s, p)] = -100;
+	    }
+	}
+    }
+  REQUIRE_FALSE (map.is_inline ());
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (3, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+
+  // a smaller request starts at the same floor
+  filter.size = 1700;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (4, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 12);
+}
+
+TEST_CASE ("a page refused after the first page a claim takes does not change who starts at the floor",
+	   "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  std::map<std::int32_t, int> rooms;
+  cubstorage::bestspace_claim_filter filter = { room_of_listed, &rooms, 0, 2400 };
+
+  // sector 0: four tier 3 pages with no room; sector 1: two empty pages; sector 2: four tier 3 pages with 2000 bytes of
+  // room; sector 3: two empty pages
+  for (std::int32_t s = 0; s < 4; s++)
+    {
+      for (std::int32_t p = 0; p < (s % 2 == 0 ? 4 : 2); p++)
+	{
+	  REQUIRE (map.feedback (0, page_of (s, p), s % 2 == 0 ? 3 : 8));
+	  if (s % 2 == 0)
+	    {
+	      rooms[page_of (s, p)] = s == 0 ? 0 : 2000;
+	    }
+	}
+    }
+  REQUIRE_FALSE (map.is_inline ());
+
+  // 2400 bytes: the claim takes the empty pages and refuses the others; the floor goes to sector 1
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (1, 0));
+  REQUIRE (out[2].pageid == page_of (3, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 8);
+
+  // 1700 bytes fit the pages of sector 2, which are above the floor, but not those of sector 0: start at the floor
+  filter.size = 1700;
+  REQUIRE (map.claim (3, out, 4, &filter) == 4);
+  REQUIRE (out[0].pageid == page_of (2, 0));
+  REQUIRE (counter_of (map, bestspace_map::CNT_CLAIM_REFUSED) == 8);
+}
+
+TEST_CASE ("a page that becomes claimable during a claim's walk is not left below the floor", "[bestspace_map]")
+{
+  bestspace_map map;
+  bestspace_map_page out[4];
+  refused_pages refused;
+  cubstorage::bestspace_claim_filter filter = { room_unless_listed, &refused, 0, 100 };
+  const std::int32_t x = page_of (1, 0);
+  bool released = false;
+
+  // sector 0: four refused tier 3 pages; sector 1: page x of tier 3; sector 2: a refused tier 3 page
+  for (std::int32_t p = 0; p < 4; p++)
+    {
+      REQUIRE (map.feedback (0, page_of (0, p), 3));
+      refused.pages.insert (page_of (0, p));
+    }
+  REQUIRE (map.feedback (0, x, 3));
+  REQUIRE (map.feedback (0, page_of (2, 0), 3));
+  refused.pages.insert (page_of (2, 0));
+  REQUIRE_FALSE (map.is_inline ());
+
+  // another shard takes x, and the floor goes to its sector
+  REQUIRE (map.claim (3, out, 4, &filter) == 1);
+  REQUIRE (out[0].pageid == x);
+
+  // the next claim starts at the floor and passes x, which is held; while it looks at sector 2, the other shard gives
+  // x back. The claim finds nothing, and it must not move the floor past x
+  refused.hook = [&map, &released, x] (std::int32_t pageid)
+  {
+    if (!released && pageid == page_of (2, 0))
+      {
+	released = true;
+	map.release (0, x, 3, false);
+      }
+  };
+  REQUIRE (map.claim (3, out, 4, &filter) == 0);
+  REQUIRE (released);
+  refused.hook = nullptr;
+
+  REQUIRE (map.claim (3, out, 4, &filter) == 1);
+  REQUIRE (out[0].pageid == x);
 }
 
 #if !defined (NDEBUG)

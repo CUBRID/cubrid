@@ -93,6 +93,44 @@ namespace cubstorage
     {
       return (w & (w >> 1) & (w >> 2) & (w >> 3) & 0x1111111111111111ULL) != 0;
     }
+
+    // the claim floor word (bestspace_map::m_claim_floor):
+    //   sector (bits 32-63) | size (16-31) | sequence (5-15) | FLOOR_WALKING (4) | min_code (0-3)
+    // A claim adds one to the sequence when it marks the word, so a value the word had before is not mistaken for no
+    // change
+    constexpr std::uint64_t FLOOR_CODE_MASK = 0xFULL;
+    constexpr std::uint64_t FLOOR_WALKING = 1ULL << 4;
+    constexpr std::uint64_t FLOOR_SEQ_ONE = 1ULL << 5;
+    constexpr std::uint64_t FLOOR_SEQ_MASK = 0x7FFULL << 5;
+    constexpr std::size_t FLOOR_MAX_SECTOR = 0xFFFFFFFFULL;
+
+    inline std::size_t
+    floor_sector (std::uint64_t w)
+    {
+      return static_cast<std::size_t> (w >> 32);
+    }
+
+    inline std::uint16_t
+    floor_size (std::uint64_t w)
+    {
+      return static_cast<std::uint16_t> (w >> 16);
+    }
+
+    inline std::uint8_t
+    floor_code (std::uint64_t w)
+    {
+      return static_cast<std::uint8_t> (w & FLOOR_CODE_MASK);
+    }
+
+    // not marked; the sequence is taken from seq_of. A sector past the bits gives a lower floor, and a size past them a
+    // floor fewer claims start at: both only cost a longer walk
+    inline std::uint64_t
+    make_floor (std::size_t sector, int size, std::uint64_t seq_of, std::uint8_t code)
+    {
+      return (static_cast<std::uint64_t> (std::min (sector, FLOOR_MAX_SECTOR)) << 32)
+	     | (static_cast<std::uint64_t> (std::min (std::max (size, 0), 0xFFFF)) << 16) | (seq_of & FLOOR_SEQ_MASK)
+	     | (code & FLOOR_CODE_MASK);
+    }
   }
 
   //////////////////////////////////////////////////////////////////////////
@@ -860,22 +898,32 @@ namespace cubstorage
     std::size_t t = code - 1, g = n / FANOUT;
     set_bit (group_at (g)->h.bits[t], 1ULL << (n % FANOUT));
     set_above (3, g, 1U << t);
-    lower_claim_floor (n, code);
+    note_claimable_page (n, code);
   }
 
-  // a claimable page of sector n: a filtered claim () must not start above it
+  // A page of sector n is claimable now with this code. A filtered claim () of a min_code up to the code must not start
+  // above it, and a claim under way must not move the floor over it: its walk may have passed the page before. Called
+  // after the page's version and hint bits are written; a claim marks the floor word before its walk. So either the
+  // walk sees the page, or this call sees the mark (or the floor the claim set) and clears it (or lowers the floor)
   void
-  bestspace_map::lower_claim_floor (std::size_t n, std::uint8_t code)
+  bestspace_map::note_claimable_page (std::size_t n, std::uint8_t code)
   {
-    std::uint64_t floor = m_claim_floor.load (std::memory_order_relaxed);
+    std::uint64_t floor = m_claim_floor.load ();
+    std::uint64_t next;
 
-    while ((floor >> 8) > n && code >= (floor & 0xFF))
+    do
       {
-	if (m_claim_floor.compare_exchange_weak (floor, (static_cast<std::uint64_t> (n) << 8) | (floor & 0xFF)))
+	next = floor & ~FLOOR_WALKING;
+	if (floor_sector (floor) > n && code >= floor_code (floor))
 	  {
-	    break;
+	    next = make_floor (n, floor_size (floor), floor, floor_code (floor));
+	  }
+	if (next == floor)
+	  {
+	    return;
 	  }
       }
+    while (!m_claim_floor.compare_exchange_weak (floor, next));
   }
 
   // Set the hint bits of 'tiers' (bit t: tier t + 1) above node 'index' at 'depth' (1 middir, 2 leafdir, 3 group),
@@ -1206,9 +1254,10 @@ namespace cubstorage
 			const bestspace_claim_filter *filter)
   {
     std::size_t found = 0, budget = CLAIM_VISIT_LIMIT, n, s;
-    claim_walk walk = { filter, 0, NO_SECTOR, NO_SECTOR, false };
-    std::uint64_t floor, floor_epoch, next;
-    std::size_t end;
+    claim_walk walk = { filter, 0, NO_SECTOR, NO_SECTOR, false, std::numeric_limits<int>::min () };
+    std::uint64_t floor, marked, floor_epoch, next;
+    std::size_t end, next_sector;
+    int next_size;
 
     if (min_code < 1)
       {
@@ -1234,12 +1283,19 @@ namespace cubstorage
       }
     else
       {
-	// a filter refuses the same pages at every claim until its epoch moves: start past them
+	// a filter refuses the same pages at every claim until its epoch moves: start past them. Mark the floor word
+	// first, so a page that becomes claimable during the walk is not left below the floor this claim sets
 	floor = m_claim_floor.load ();
-	floor_epoch = m_claim_floor_epoch.load ();
-	if ((floor & 0xFF) == min_code)
+	do
 	  {
-	    walk.start = static_cast<std::size_t> (floor >> 8);
+	    marked = (floor & ~FLOOR_SEQ_MASK) | ((floor + FLOOR_SEQ_ONE) & FLOOR_SEQ_MASK) | FLOOR_WALKING;
+	  }
+	while (!m_claim_floor.compare_exchange_weak (floor, marked));
+	floor_epoch = m_claim_floor_epoch.load ();
+	// a smaller request may fit a page refused below the floor
+	if (floor_code (marked) == min_code && filter->size >= floor_size (marked))
+	  {
+	    walk.start = floor_sector (marked);
 	  }
 	claim_node<rootdir, middir> (*root, 0, min_code, out, max_count, found, budget, walk);
 	if (found == 0 && walk.start > 0 && floor_epoch != filter->epoch)
@@ -1248,25 +1304,39 @@ namespace cubstorage
 	    walk.start = 0;
 	    walk.last_visited = NO_SECTOR;
 	    walk.refused_before = false;
+	    walk.refused_room = std::numeric_limits<int>::min ();
 	    budget = CLAIM_VISIT_LIMIT;
 	    claim_node<rootdir, middir> (*root, 0, min_code, out, max_count, found, budget, walk);
 	  }
-	next = 0;
+	next_sector = 0;
 	if (found > 0)
 	  {
 	    if (walk.start > 0 || walk.refused_before)
 	      {
-		next = (static_cast<std::uint64_t> (walk.first_found) << 8) | min_code;
+		next_sector = walk.first_found;
 	      }
 	  }
 	else if (walk.start > 0 || walk.refused_before)
 	  {
 	    // nothing up to where the walk stopped: the next claim goes on from there
 	    end = (budget == 0 && walk.last_visited != NO_SECTOR) ? walk.last_visited + 1 : n;
-	    next = (static_cast<std::uint64_t> (std::max (end, walk.start)) << 8) | min_code;
+	    next_sector = std::max (end, walk.start);
 	  }
-	// a publish () that moved the floor down meanwhile wins
-	if (m_claim_floor.compare_exchange_strong (floor, next))
+	// a request needs more room than any page refused below the new floor to start there
+	next_size = 0;
+	if (walk.refused_room != std::numeric_limits<int>::min ())
+	  {
+	    next_size = std::max (walk.refused_room + 1, 0);
+	  }
+	if (walk.start > 0)
+	  {
+	    next_size = std::max (next_size, static_cast<int> (floor_size (marked)));
+	  }
+	next = make_floor (next_sector, next_size, marked, min_code);
+	// The floor stays as it is if the word changed since the mark: a page became claimable (note_claimable_page ()),
+	// or another claim marked it. The epoch goes with the floor only from a walk that started at the first sector: a
+	// walk from the floor did not look at the pages refused below it, which the new epoch may accept
+	if (m_claim_floor.compare_exchange_strong (marked, next) && walk.start == 0)
 	  {
 	    m_claim_floor_epoch.store (filter->epoch);
 	  }
@@ -1363,6 +1433,7 @@ namespace cubstorage
 			       std::size_t max_count, std::size_t &found, claim_walk &walk)
   {
     std::size_t off;
+    int room;
 
     for (off = 0; off < PAGES_PER_SECTOR && found < max_count; off++)
       {
@@ -1373,16 +1444,20 @@ namespace cubstorage
 	    continue;
 	  }
 	// a refused page stays as it is: not resident, so the sector keeps the hint bits of its tier
-	if (walk.filter != nullptr
-	    && walk.filter->refuse (key_volid (key), key_first_pageid (key) + static_cast<std::int32_t> (off), c,
-				    walk.filter->arg))
+	if (walk.filter != nullptr)
 	  {
-	    count (CNT_CLAIM_REFUSED);
-	    if (walk.first_found == NO_SECTOR)
+	    room = walk.filter->room (key_volid (key), key_first_pageid (key) + static_cast<std::int32_t> (off), c,
+				      walk.filter->arg);
+	    if (room < walk.filter->size)
 	      {
-		walk.refused_before = true;
+		count (CNT_CLAIM_REFUSED);
+		if (walk.first_found == NO_SECTOR)
+		  {
+		    walk.refused_before = true;
+		    walk.refused_room = std::max (walk.refused_room, room);
+		  }
+		continue;
 	      }
-	    continue;
 	  }
 	if ((rec->resident.fetch_or (bit) & bit) != 0)
 	  {

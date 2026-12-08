@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <chrono>
+#include <limits>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1163,24 +1164,27 @@ namespace cubstorage
       }
   }
 
-  // The claim filter of allocate (): refuse a page whose space saved for the undo of active transactions may leave too
-  // little room for the request (arg: needed_size) even at its tier's lower bound. The map's code counts saved space as
-  // free, since it is free once those transactions end, but the check of a claimed page counts it as used, the
-  // claimer's own too. Such a page fails the check and goes back with the same code, so the next refills would claim
-  // it again and never reach the pages with room after it: a relocating update saves the space it frees in each home
-  // page. A refused page keeps its code and is claimed once its saved space is released (the filter's epoch counts the
-  // releases, see bestspace_map::claim ())
-  static bool
-  refuse_saved_page (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
+  // The claim filter of allocate (): the room a page has for certain, the free space at its tier's lower bound less the
+  // space saved on it for the undo of active transactions; no limit when nothing is saved. The map's code counts saved
+  // space as free, since it is free once those transactions end, but the check of a claimed page counts it as used, the
+  // claimer's own too. A page with less room than the request fails the check and goes back with the same code, so the
+  // next refills would claim it again and never reach the pages with room after it: a relocating update saves the
+  // space it frees in each home page. The claim passes over such a page; it keeps its code and is claimed once its
+  // saved space is released (the filter's epoch counts the releases, see bestspace_map::claim ())
+  static int
+  saved_page_room (short volid, std::int32_t pageid, std::uint8_t code, void *arg)
   {
-    int needed_size = * (static_cast<const std::uint16_t *> (arg));
     VPID vpid;
     int saved;
 
     vpid.volid = volid;
     vpid.pageid = pageid;
     saved = spage_get_saved_space (thread_get_thread_entry_info (), &vpid);
-    return saved > 0 && static_cast<int> (bestspace::pessimistic_freespace (code)) - saved < needed_size;
+    if (saved <= 0)
+      {
+	return std::numeric_limits<int>::max ();
+      }
+    return static_cast<int> (bestspace::pessimistic_freespace (code)) - saved;
   }
 
   bestspace::status
@@ -1201,7 +1205,7 @@ namespace cubstorage
     std::array<bestspace_entry, ALLOC_BATCH_SIZE> candidates;
     bestspace_map_page picked[ALLOC_BATCH_SIZE];
     // read before the claim: a page it refuses can become acceptable only after this count moves
-    bestspace_claim_filter saved_filter = { refuse_saved_page, &needed_size, spage_get_saved_space_releases () };
+    bestspace_claim_filter saved_filter = { saved_page_room, nullptr, spage_get_saved_space_releases (), needed_size };
     bestspace_entry entry;
     bestspace_map *map = m_parent.m_map;
     std::size_t num_claimed, num_candidates, num_dirty, fit_index, i, j;
