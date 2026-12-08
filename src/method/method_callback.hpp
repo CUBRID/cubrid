@@ -51,7 +51,8 @@ namespace cubmethod
    *    This class serves as an entry point to perform CAS functions requested by Server-side JDBC.
    *
    *    * callback_dispatch() is the main public function that performs each function according to the code in the header of the request.
-   *    * free_query_handle_all () frees all used resources at the end of each Stored procedure call.
+   *    * free_query_handle_all () frees the query handlers at the end of a transaction or a session, and hands the
+   *      compilations a lent statement cache may keep to it.
    *
    */
 
@@ -116,6 +117,7 @@ namespace cubmethod
 
       /* ported from cas_handle */
       query_handler *new_query_handler ();
+      void keep_compilation (query_handler *handler);
 
       std::multimap <std::string, int> m_sql_handler_map;
       std::unordered_map <uint64_t, int> m_qid_handler_map;
@@ -135,6 +137,19 @@ namespace cubmethod
   //////////////////////////////////////////////////////////////////////////
 
   EXPORT_IMPORT callback_handler *get_callback_handler (void);
+
+  /* the statement cache a client lends to the SQL its stored routines prepare (stmt_cache::store) */
+  struct stmt_cache_ops
+  {
+    /* NULL when none is kept; *error, one the PREPARE reports */
+    DB_SESSION * (*take) (const char *sql, int flag, int *error);
+    void (*record) (const char *sql, int flag, DB_SESSION *session);
+    /* owns the session from here on */
+    void (*keep) (const char *sql, int flag, DB_SESSION *session);
+  };
+
+  /* once, before any routine runs; a client that sets none keeps the compilations within a transaction only */
+  EXPORT_IMPORT void set_stmt_cache_ops (const stmt_cache_ops *ops);
 
 } // namespace cubmethod
 
