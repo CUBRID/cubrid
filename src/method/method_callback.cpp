@@ -45,6 +45,80 @@
 
 using namespace cubpl;
 
+/*
+ * make_static_sql_text () - apply the text edits of a PL/CSQL static SQL to its original text
+ *   return: true if the edited text can be used as the rewritten query
+ *   parser(in): parser that compiled the static SQL
+ *   sql(in): original text
+ *   text(out): edited text
+ *
+ * Note: the edits are collected right after name resolution (see pt_collect_static_sql_edits ()).
+ *       The edited text is compiled once more as a normal statement to make sure that it can be re-parsed at runtime
+ *       with the same host variables. Otherwise the caller falls back to printing the compiled tree.
+ */
+static bool
+make_static_sql_text (PARSER_CONTEXT *parser, const std::string &sql, std::string &text)
+{
+  int pos = 0;
+  bool ok = false;
+
+  text.clear ();
+
+  if (parser->static_sql_edit_status != 1 || parser->original_buffer == NULL
+      || sql.compare (parser->original_buffer) != 0)
+    {
+      return false;
+    }
+
+  for (int i = 0; i < parser->static_sql_edit_count; i++)
+    {
+      const PT_STATIC_SQL_EDIT &edit = parser->static_sql_edits[i];
+
+      text.append (sql, pos, edit.start - pos);
+      text.append (edit.text);
+      pos = edit.end;
+    }
+  text.append (sql, pos, std::string::npos);
+
+  /* an error of verifying the edited text is not an error of the static SQL: keep the error set before */
+  er_stack_push ();
+
+  DB_SESSION *session = db_open_buffer (text.c_str ());
+  if (session != NULL)
+    {
+      /* the INTO clause must have been removed: a wrong one removed (e.g. INTO in a string literal) would leave it */
+      bool has_into = false;
+      /* the statements are NULL if the edited text can not be parsed */
+      PT_NODE *statement = (db_statement_count (session) == 1) ? db_get_statement (session, 0) : NULL;
+      PT_NODE *query = statement;
+
+      while (query != NULL && PT_IS_QUERY (query))
+	{
+	  if (query->info.query.into_list != NULL)
+	    {
+	      has_into = true;
+	      break;
+	    }
+	  query = (query->node_type == PT_SELECT) ? NULL : query->info.query.q.union_.arg1;
+	}
+
+      /* compile without preparing: the runtime prepares the text, and an XASL cache entry made here would let it skip
+       * the planning (e.g. the query plan of SHOW TRACE would not be the one of this statement) */
+      session->parser->flag.is_verifying_static_sql_text = 1;
+
+      /* the host variables need no check here: the text has "?:N" for every index of the PL/CSQL variables, and the
+       * caller checks that the compiled statement keeps all of them */
+      if (statement != NULL && !has_into && db_compile_statement (session) >= 0)
+	{
+	  ok = true;
+	}
+      db_close_session (session);
+    }
+  er_stack_pop ();
+
+  return ok;
+}
+
 static PT_NODE *
 pt_find_table_access (PARSER_CONTEXT *parser, PT_NODE *tree, void *arg, int *continue_walk)
 {
@@ -192,14 +266,27 @@ namespace cubmethod
     TRANID tid;
     unpacker.unpack_all (sql, flag, tid);
 
+    bool in_only_bind = (flag & PREPARE_IN_ONLY_BIND) != 0;
+
     /* find in m_sql_handler_map */
     query_handler *handler = get_query_handler_by_sql (sql, [&] (query_handler *h)
     {
+      /* Reuse only a handler compiled with the same IN-only mark, in either direction.
+       * The check of OUT arguments depends on the mark. */
       return h->get_is_occupied() == false && (h->get_tran_id () == NULL_TRANID || h->get_tran_id() == tid)
-	     && h->get_user_name ().compare (au_get_current_user_name ()) == 0;
+	     && h->get_user_name ().compare (au_get_current_user_name ()) == 0
+	     && h->is_in_only_bind () == in_only_bind;
     });
 
-    if (handler == nullptr)
+    if (handler != nullptr && handler->is_execute_prepare () && handler->prepare_in_new_session (flag) != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	logddl_set_callback_stmt (handler->get_statement_type (), (char *) sql.c_str (), sql.size (),
+				  m_error_ctx.get_error (), NULL);
+	free_query_handle (handler->get_id (), true);
+	handler = nullptr;
+      }
+    else if (handler == nullptr)
       {
 	/* not found in statement handler cache */
 	handler = new_query_handler ();
@@ -259,7 +346,24 @@ namespace cubmethod
       }
     else
       {
-	int error = handler->execute (request);
+	bool retried = !handler->is_prepared ();
+	int error = retried ? handler->prepare_retry () : NO_ERROR;
+	if (error == NO_ERROR)
+	  {
+	    error = handler->execute (request);
+	  }
+
+	/* XASL cache is not found */
+	if (error == ER_QPROC_INVALID_XASLNODE && !retried)
+	  {
+	    m_error_ctx.clear ();
+	    error = handler->prepare_retry ();
+	    if (error == NO_ERROR)
+	      {
+		error = handler->execute (request);
+	      }
+	  }
+
 	if (error == NO_ERROR)
 	  {
 	    /* register query_id for out resultset */
@@ -272,18 +376,7 @@ namespace cubmethod
 	  }
 	else
 	  {
-	    /* XASL cache is not found */
-	    if (error == ER_QPROC_INVALID_XASLNODE)
-	      {
-		m_error_ctx.clear ();
-		handler->prepare_retry ();
-		error = handler->execute (request);
-	      }
-
-	    if (error != NO_ERROR)
-	      {
-		m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
-	      }
+	    m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
 	  }
 
 	/* DDL audit */
@@ -566,12 +659,30 @@ namespace cubmethod
 	    PARSER_CONTEXT *parser = db_get_parser (db_session);
 	    PT_NODE *stmt = db_get_statement (db_session, 0);
 
-	    parser->custom_print |= PT_CONVERT_RANGE;
-	    /* select-list aliases (e.g. "AS col1") must survive into rewritten_query: this text is
-	     * embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime by Query.open(),
-	     * so a client reading column labels off that cursor needs them to still be there */
-	    parser->custom_print |= PT_PRINT_ALIAS;
-	    semantics.rewritten_query = parser_print_tree (parser, stmt);
+	    /* the rewritten query is embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime.
+	     * keep the original text with the text edits if possible; printing the compiled tree is the fallback */
+	    std::string edited_text;
+	    /* a text with a host variable for each PL/CSQL variable, as the statement was before view translation */
+	    bool use_text_edits = make_static_sql_text (parser, s, edited_text);
+
+	    if (use_text_edits)
+	      {
+		semantics.rewritten_query = edited_text;
+	      }
+	    else if (parser->static_sql_untranslated_text != NULL)
+	      {
+		/* the compiled tree can not be printed (see pt_keep_static_sql_tree ()) */
+		semantics.rewritten_query = parser->static_sql_untranslated_text;
+		use_text_edits = true;
+	      }
+	    else
+	      {
+		parser->custom_print |= PT_CONVERT_RANGE;
+		/* select-list aliases (e.g. "AS col1") must survive into rewritten_query: a client reading
+		 * column labels off the cursor needs them to still be there */
+		parser->custom_print |= PT_PRINT_ALIAS;
+		semantics.rewritten_query = parser_print_tree (parser, stmt);
+	      }
 
 	    has_table_access = false;
 	    (void) parser_walk_tree (parser, stmt, pt_find_table_access, &has_table_access, NULL, NULL);
@@ -610,21 +721,24 @@ namespace cubmethod
 		 * Instead, we count the actual number of markers as follows.
 		*/
 		int markers_cnt = 0;
+		int max_index = -1;
 		DB_MARKER *marker_save = marker;
 		do
 		  {
 		    markers_cnt++;
+		    max_index = MAX (max_index, marker->info.host_var.index);
 		    marker = db_marker_next (marker);
 		  }
 		while (marker);
 		marker = marker_save;
 
-		semantics.hvs.resize (markers_cnt);
+		/* the text keeps the index of a PL/CSQL variable that a rewrite removed from the compiled statement */
+		semantics.hvs.resize (use_text_edits ? MAX (markers_cnt, max_index + 1) : markers_cnt);
 
 		do
 		  {
 		    int idx = marker->info.host_var.index;
-		    if (idx >= markers_cnt)
+		    if (idx >= (int) semantics.hvs.size ())
 		      {
 			error = ER_FAILED;
 			semantics.sql_type = error;
@@ -680,6 +794,42 @@ namespace cubmethod
 		    marker = db_marker_next (marker);
 		  }
 		while (marker);
+	      }
+
+	    if (error == NO_ERROR && use_text_edits)
+	      {
+		/* the host variables in the text are "?:N" with the indexes of the PL/CSQL variables, and each of them
+		 * needs its value. a PL/CSQL variable removed from the compiled statement (e.g. with an ORDER BY of
+		 * an IN subquery, or with an unused column of a merged derived table) has no marker: it is bound by its
+		 * label, and the statement compiled again at runtime removes it again */
+		const PT_STATIC_SQL_HOST_VAR *pl_vars = parser->static_sql_host_vars;
+		bool all_bound = true;
+
+		for (int k = 0; all_bound && k < parser->host_var_count; k++)
+		  {
+		    all_bound = ((size_t) k < semantics.hvs.size () && semantics.hvs[k].mode != 0)
+				|| (pl_vars != NULL && pl_vars[k].label != NULL);
+		  }
+
+		if (all_bound)
+		  {
+		    /* auto-parameterized values (the indexes after them) are not in the text, where they are literals */
+		    semantics.hvs.resize (parser->host_var_count);
+
+		    for (int k = 0; k < parser->host_var_count; k++)
+		      {
+			if (semantics.hvs[k].mode == 0)
+			  {
+			    semantics.hvs[k].mode = 1;
+			    semantics.hvs[k].name.assign (pl_vars[k].label);
+			  }
+		      }
+		  }
+		else
+		  {
+		    parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
+		    semantics.rewritten_query = parser_print_tree (parser, stmt);
+		  }
 	      }
 	  }
 	else
@@ -1121,7 +1271,15 @@ exit:
 	if (is_free)
 	  {
 	    // clear <SQL string -> handler ID>
-	    m_sql_handler_map.erase (m_query_handlers[id]->get_sql_stmt());
+	    auto range = m_sql_handler_map.equal_range (m_query_handlers[id]->get_sql_stmt ());
+	    for (auto it = range.first; it != range.second; it++)
+	      {
+		if (it->second == id)
+		  {
+		    m_sql_handler_map.erase (it);
+		    break;
+		  }
+	      }
 
 	    m_deferred_query_free_handler.push_back (m_query_handlers[id]);
 	    m_query_handlers[id] = nullptr;
@@ -1215,22 +1373,38 @@ exit:
   //////////////////////////////////////////////////////////////////////////
   // Global method callback handler interface
   //////////////////////////////////////////////////////////////////////////
-  static callback_handler handler (100);
+  /*
+   * per-thread handler for multiple connections: the query handlers belong to the workspace of each thread.
+   * It is allocated on first use and released by method_callback_final (). A thread_local object is not used,
+   * because its destructor runs before the atexit handlers in exit () (e.g., boot_shutdown_client_at_exit ()).
+   */
+  static CUB_THREAD_LOCAL callback_handler *handler = nullptr;
 
   callback_handler *
   get_callback_handler (void)
   {
-    return &handler;
+    if (handler == nullptr)
+      {
+	handler = new callback_handler (100);
+      }
+    return handler;
+  }
+
+  static void
+  destroy_callback_handler (void)
+  {
+    if (handler != nullptr)
+      {
+	handler->clear_all_query_handlers ();
+	delete handler;
+	handler = nullptr;
+      }
   }
 }
 
-/* called from boot_client_all_finalize() before ws_final() */
+/* called from boot_client_all_finalize() and boot_finalize_client_sub () before ws_final() */
 void
 method_callback_final (void)
 {
-  cubmethod::callback_handler *h = cubmethod::get_callback_handler ();
-  if (h != NULL)
-    {
-      h->clear_all_query_handlers ();
-    }
+  cubmethod::destroy_callback_handler ();
 }

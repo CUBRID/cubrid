@@ -38,6 +38,8 @@
 #include <type_traits>
 #include <vector>
 
+struct hjoin_px_build_worker;
+
 namespace parallel_scan
 {
   class list_id_header;
@@ -69,6 +71,16 @@ namespace parallel_scan
       bool write (THREAD_ENTRY *thread_p, write_dest_type *src);
       void write_finalize (THREAD_ENTRY *thread_p);
       void set_trace_handler (trace_handler *trace_handler_p);
+      /* a page batch's hash GROUP BY node (qexec_batch_gby_consume ()): the list a dump of this worker's table
+       * goes to, and this worker's copy of the table's state brought in line after the node changed it */
+      QFILE_LIST_ID *gby_list ();
+      void gby_sync ();
+      struct hjoin_px_build_worker *hashbuild_worker ();
+      void set_orig_vd (VAL_DESCR *orig_vd);
+      void set_worker_manager (void *worker_manager_p);
+      /* the workers add rows to a hash build that already holds the rows of its first scan */
+      void set_hashbuild_append ();
+      void set_instnum_seed (INT64 already_emitted);
 
     private:
       void get_valid_read_spec ();
@@ -97,10 +109,20 @@ namespace parallel_scan
       std::vector<QFILE_LIST_ID *> hgby_results;
       bool g_hash_eligible;
       AGGREGATE_HASH_STATE hgby_state = HS_NONE;	/* furthest hash state of the workers that hashed rows */
+      /* GROUP BY skip (CBRD-27664): workers aggregate by key record and hand their runs of partial aggregates to the
+       * leader, which merges them in key order; no row reaches the worker lists */
+      bool gby_skip = false;
+      std::vector<QFILE_LIST_ID *> gby_runs;
+      INT64 gby_rows = 0;
       trace_handler *trace_handler_p;
+      VAL_DESCR *orig_vd = nullptr;	/* leader's: flushes the leader's top-N heap at the merge */
       parallel_scan::instnum_mode instnum_mode = parallel_scan::instnum_mode::NONE;
       std::vector<int> rownum_col_indices;	/* RENUMBER: ROWNUM positions in the valptr list */
       parallel_scan::atomic_instnum instnum_draw;	/* ATOMIC_DRAW */
+      bool is_hashbuild = false;	/* HASHBUILD_PROC parallel 2-wave radix build */
+      bool hashbuild_append = false;	/* is_hashbuild, and the build already holds rows */
+      void *worker_manager_p = nullptr;
+      std::vector<struct hjoin_px_build_worker *> build_workers;
   };
 
   class xasl_snapshot_variables
@@ -138,6 +160,7 @@ namespace parallel_scan
       bool write_initialized;
       /* once this worker has seen the atomic-draw quota exhausted, stop touching the shared counter. */
       bool instnum_quota_done = false;
+      struct hjoin_px_build_worker *build_worker = nullptr;
   };
 
   class xasl_snapshot_tls

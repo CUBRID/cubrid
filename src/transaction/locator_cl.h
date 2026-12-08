@@ -97,7 +97,9 @@ extern int locator_flush_for_multi_update (MOP class_mop);
 extern int locator_all_flush (void);
 extern MOP locator_add_class (MOBJ classobj, const char *classname);
 extern MOP locator_add_instance (MOBJ instance, MOP class_mop);
+#if defined(SA_MODE)
 extern MOP locator_add_root (OID * root_oid, MOBJ class_root);
+#endif
 extern int locator_remove_class (MOP class_mop);
 extern void locator_remove_instance (MOP mop);
 extern MOBJ locator_update_instance (MOP mop);
@@ -107,6 +109,7 @@ extern MOBJ locator_prepare_rename_class (MOP class_mop, const char *old_classna
 extern OID *locator_assign_permanent_oid (MOP mop);
 extern MOP locator_find_class (const char *classname);
 extern MOP locator_find_class_with_purpose (const char *classname, bool for_update);
+extern bool locator_is_locked_class (const char *classname);
 
 #if defined (ENABLE_UNUSED_FUNCTION)
 extern LC_FIND_CLASSNAME locator_find_query_class (const char *classname, DB_FETCH_MODE purpose, MOP * class_mop);

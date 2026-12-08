@@ -319,7 +319,7 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
       /* convert to CNF and tag taggable terms */
       if (*wherep)
 	{
-	  *wherep = pt_cnf (parser, *wherep);
+	  *wherep = pt_cnf_where (parser, *wherep);
 	}
       if (*havingp)
 	{
@@ -523,6 +523,8 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
       PROCESS_IF_EXISTS (parser, merge_del_wherep, qo_auto_parameterize);
       PROCESS_IF_EXISTS (parser, orderby_for_p, qo_auto_parameterize);
 
+      /* the constant values of the select list are pulled up when the query is rewritten again */
+      qo_auto_parameterize_constant_select_list (parser, node);
     }
   else
     {
@@ -560,12 +562,6 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
   if (PT_IS_QUERY_NODE_TYPE (node->node_type) || node->node_type == PT_UPDATE || node->node_type == PT_DELETE)
     {
       qo_auto_parameterize_limit_clause (parser, node);
-
-      /* auto parameterize for keylimit clause */
-      if (node->node_type == PT_SELECT || node->node_type == PT_UPDATE || node->node_type == PT_DELETE)
-	{
-	  qo_auto_parameterize_keylimit_clause (parser, node);
-	}
     }
 
   if (node->node_type == PT_SELECT)
@@ -729,6 +725,12 @@ qo_rewrite_queries_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
 		}
 	    }
 	}
+    }
+
+  /* every other rewrite of the block is done, and its ON is back on its spec: group-by placement reads it as it is */
+  if (tree->node_type == PT_SELECT)
+    {
+      qo_rewrite_group_by_placement (parser, tree);
     }
 
   return tree;

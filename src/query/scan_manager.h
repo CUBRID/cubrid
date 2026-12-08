@@ -46,7 +46,14 @@
 #include "access_json_table.hpp"
 #include "scan_json_table.hpp"
 #include "storage_common.h"	/* for PAGEID */
+#include "thread_entry.hpp"	/* for OOS_READ_STATS */
 #include "query_hash_scan.h"
+#include "file_manager.h"	/* FILE_PARTIAL_SECTOR */
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <vector>
 
 // forward definitions
 struct indx_info;
@@ -58,12 +65,9 @@ struct regu_variable_list_node;
 struct val_descr;
 typedef struct val_descr VAL_DESCR;
 struct valptr_list_node;
-struct domain_plan_index;
-struct RESOLVED_INDEX_KEYS;
-struct scan_key_state;
 
+struct DOMAIN_KEY_RANGES;
 // *INDENT-OFF*
-enum DOMAIN_SEARCH_KEYS : unsigned char;
 namespace cubxasl
 {
   struct pred_expr;
@@ -96,7 +100,8 @@ typedef enum
   S_HEAP_PAGE_SCAN,		/* scans heap pages and queries for page information */
   S_INDX_KEY_INFO_SCAN,		/* scans b-tree and queries for key info */
   S_INDX_NODE_INFO_SCAN,	/* scans b-tree nodes for info */
-  S_DBLINK_SCAN			/* scans dblink */
+  S_DBLINK_SCAN,		/* scans dblink */
+  S_HASH_PROBE_SCAN		/* streaming hash join probe stage */
 } SCAN_TYPE;
 
 typedef struct dblink_scan_id DBLINK_SCAN_ID;
@@ -104,6 +109,47 @@ struct dblink_scan_id
 {
   DBLINK_SCAN_INFO scan_info;	/* information for dblink */
   SCAN_PRED scan_pred;		/* scan predicates(filters) */
+};
+
+/* The page batch's objects between two opens of one scan (expr_batch.h).  A correlated subquery opens its scan once
+ * per outer row, and the plan -- built from the clone's compiled filter, its operand program and its attribute
+ * caches, which a non-final clear leaves settled -- would be built as many times.  scan_end_scan () parks the plan,
+ * the chunk and the scan's buffers here, on the scan's access spec, with their per-scan state cleared;
+ * scan_batch_open_internal () takes them back when the next open is built from the same inputs (the identity
+ * below: another class -- the next partition --, another filter form or consumer frees them and builds anew) and
+ * rebinds what is the execution's (the runtime filter); qexec_clear_xasl () frees them at the end of the execution
+ * with the spec's other values (scan_batch_keep_free ()).  Allocated, filled and freed on the thread that executes
+ * the clone, whose private heap holds the plan's arrays: a clone is run by one thread per execution, that thread's
+ * final clear releases it, and a parallel worker clears its own clone in its finalize. */
+struct access_spec_node;
+typedef struct scan_batch_keep SCAN_BATCH_KEEP;
+struct scan_batch_keep
+{
+  struct expr_batch_plan *plan;
+  struct expr_batch *batch;
+  char *copy;			/* the kept rows' copies (hsid.batch_copy) */
+  size_t copy_cap;
+  /* what the plan was built from */
+  OID class_oid;		/* the class scanned: another partition of the spec rebuilds */
+  const void *scan_prog;	/* the filter's compiled form (PRED_EXPR.scan_prog), or NULL */
+  const PRED_EXPR *pred_expr;
+  const void *agg_list;
+  const void *proj;
+  const void *proj_prog;
+  const void *gby_prog;		/* a hash GROUP BY's mapping: its program and counts (the map itself is made per open) */
+  int gby_n_aggs;
+  int gby_n_keys;
+  bool has_gby;
+  bool has_hbuild;
+  int hbuild_key_cnt;
+  bool for_consumer;		/* opened by a consumer (scan_batch_open ()), not by a filter iterator */
+  bool page_is_copy;		/* built for a scan that reads a copy of its pages (EXPR_BATCH_INPUTS.page_is_copy) */
+  HEAP_CACHE_ATTRINFO *pred_attr_cache;
+  HEAP_CACHE_ATTRINFO *rest_attr_cache;
+  const val_descr *vd;		/* the execution's: the constants the leaves resolved through it live as long as it */
+  bool has_rtf;			/* the plan was built with runtime filter term(s) */
+  const char *declined_why;	/* no plan: the build declined these inputs, and why -- the next open from the same
+				 * inputs goes to the row path without building again */
 };
 
 typedef struct heap_scan_id HEAP_SCAN_ID;
@@ -123,6 +169,44 @@ struct heap_scan_id
   bool scanrange_inited;
   DB_VALUE **cache_recordinfo;	/* cache for record information */
   regu_variable_list_node *recordinfo_regu_list;	/* regulator variable list for record info */
+
+  /* Page batch (expr_batch.h): the scan's rows are taken a page at a time and the consumer
+   * evaluates them as arrays; the scan holds the page while a batch is out.  Opened by the
+   * consumer that can take a batch (scan_batch_open ()), released with the scan. */
+  struct expr_batch_plan *batch_plan;
+  struct expr_batch *batch;
+  int batch_state;		/* 0 untried, 1 active, 2 declined (the row path) */
+  VPID batch_vpid;		/* the page the batch holds.  Who lets it go: with cache_last_fix_page the scan cache
+				 * (heap_scancache_end ()); without it the batch (scan_batch_release_page (), from
+				 * scan_end_scan () and the rewind) -- never both */
+  bool batch_started;		/* serial walk: the first page was fixed */
+  bool batch_rowmode;		/* scan_next_scan () walks the held page row by row (a page the batch handed back) */
+  const char *batch_why_not;	/* trace: why the batch declined */
+  /* the filter iterator (scan_batch_open_filter ()): scan_next_scan () itself runs the filter a chunk at a time and
+   * hands out the rows it kept one by one */
+  bool batch_iter;
+  bool batch_page_more;		/* the held page has rows past the chunk */
+  bool batch_off_page;		/* the walk stopped, nothing collected, at a record whose visible version is not on
+				 * the page (scan_batch_collect_chunk ()) */
+  int batch_pos;		/* the next kept row of the chunk to hand out */
+  int batch_slot;		/* the page walk's position (scan_batch_collect_chunk ()) */
+  int batch_last_slot;		/* the slot of the row handed out last */
+  char *batch_copy;		/* the kept rows' records, copied before the page is let go */
+  size_t batch_copy_cap;
+  struct access_spec_node *batch_spec;	/* the spec the batch was opened on: scan_end_scan () parks the plan in its
+					 * keep (SCAN_BATCH_KEEP); NULL frees it */
+  struct xasl_node *batch_rtf_xasl;	/* XASL node owning rtf_list for batch filter iterator accounting, or NULL */
+
+  /* sector-based heap scan (CBRD-28043): the scan reads the page bitmap its open took (after the statement's
+   * snapshot) in file order instead of following the page links; a rewind walks the same bitmap again, unless the
+   * snapshot was rebuilt since (page_list_build): the rest of the open then follows the links */
+  bool sector_order;
+  const FILE_FTAB_COLLECTOR *page_list;	/* the page bitmap, the access spec's (page_list_keep); NULL when the scan
+					 * follows the links */
+  int page_list_sect;		/* the walk's sector in page_list */
+  size_t page_list_pgoffset;	/* the walk's next page offset in that sector */
+  VPID page_list_vpid;		/* the row path's page; NULL to take the next listed page */
+  unsigned int page_list_build;	/* the snapshot build the bitmap followed (MVCC_SNAPSHOT.build_serial) */
 };				/* Regular Heap File Scan Identifier */
 
 namespace parallel_scan
@@ -148,6 +232,33 @@ struct parallel_heap_scan_id
   bool scanrange_inited;
   DB_VALUE **cache_recordinfo;	/* cache for record information */
   regu_variable_list_node *recordinfo_regu_list;	/* regulator variable list for record info */
+  /* the page batch fields of heap_scan_id, in the same place: the two layouts alias each other
+   * (a scan goes between S_HEAP_SCAN and S_PARALLEL_HEAP_SCAN) */
+  struct expr_batch_plan *batch_plan;
+  struct expr_batch *batch;
+  int batch_state;
+  VPID batch_vpid;
+  bool batch_started;
+  bool batch_rowmode;
+  const char *batch_why_not;
+  bool batch_iter;
+  bool batch_page_more;
+  bool batch_off_page;
+  int batch_pos;
+  int batch_slot;
+  int batch_last_slot;
+  char *batch_copy;
+  size_t batch_copy_cap;
+  struct access_spec_node *batch_spec;
+  struct xasl_node *batch_rtf_xasl;
+  /* the sector-based heap scan fields of heap_scan_id, in the same place (a scan goes between the two layouts:
+   * the parallel fields below must survive a serial open, e.g. the trace storage across partitions) */
+  bool sector_order;
+  const FILE_FTAB_COLLECTOR *page_list;
+  int page_list_sect;
+  size_t page_list_pgoffset;
+  VPID page_list_vpid;
+  unsigned int page_list_build;
   // *INDENT-OFF*
   #if !WINDOWS
   parallel_scan::RESULT_TYPE result_type;
@@ -170,6 +281,18 @@ struct parallel_list_scan_id
 };				/* List PARALLEL Scan Identifier */
 
 typedef struct parallel_index_scan_id PARALLEL_INDEX_SCAN_ID;
+
+/* OIDs ahead of an index scan's lookup whose heap pages the OS is told about: the first window holds
+ * SCAN_INDEX_READ_AHEAD_INITIAL OIDs and every next one twice the one before, up to the scan's ahead_limit, so a
+ * scan that stops after a few rows told the OS about few pages; the next window is told when half of the current
+ * one was looked up. The pages a query was told about and has not read yet queue on the device every session's
+ * reads and log writes use, so a query keeps at most SCAN_INDEX_READ_AHEAD_DISTANCE OIDs ahead: a serial scan's
+ * ahead_limit, which the workers of a parallel index scan share (each its first window at least) */
+#define SCAN_INDEX_READ_AHEAD_DISTANCE 64
+#define SCAN_INDEX_READ_AHEAD_INITIAL 8
+#define SCAN_INDEX_READ_AHEAD_NEXT(isidp) \
+  (((isidp)->ahead_distance == 0) ? SCAN_INDEX_READ_AHEAD_INITIAL \
+   : MIN ((isidp)->ahead_distance * 2, (isidp)->ahead_limit))
 /* INDX_SCAN_ID superset (mirrors PARALLEL_HEAP_SCAN_ID pattern); paired static_asserts pin layout */
 
 typedef struct heap_page_scan_id HEAP_PAGE_SCAN_ID;
@@ -244,6 +367,22 @@ struct index_skip_scan
   key_range *skipped_range;	/* range used for iterating the distinct values on the first index column */
 };
 
+/* GROUP BY skip aggregated during the scan (CBRD-27664): the executor's state as the index scan sees it */
+typedef struct indx_gby_skip INDX_GBY_SKIP;
+struct indx_gby_skip
+{
+  /* S1 (covered): the B-tree hands each selected object to visit () instead of the covering list. key_start is true
+   * for the first object of a key record; stop (out) ends the scan. */
+  int (*visit) (THREAD_ENTRY * thread_p, void *arg, bool key_start, bool * stop);
+  void *visit_arg;
+  /* K: batch positions where a key record starts, ascending; the B-tree fills them, scan_next consumes them */
+  int *key_starts;
+  int key_start_cnt;
+  int key_start_cap;
+  int key_start_next;		/* the first mark the delivered rows have not reached */
+  bool key_start;		/* set when a delivered row passed a mark; the executor clears it */
+};
+
 /* typedef struct indx_scan_id INDX_SCAN_ID; - already defined in btree.h */
 struct indx_scan_id
 {
@@ -291,15 +430,31 @@ struct indx_scan_id
   bool check_not_vacuumed;	/* if true then during index scan, the entries will be checked if they should've been
 				 * vacuumed. Used in checkdb. */
   DISK_ISVALID not_vacuumed_res;	/* The result of not vacuumed checking operation */
-  const domain_plan_index *key_plan;	/* the key plan the load derived, INDX_INFO.key_plan */
-  const RESOLVED_INDEX_KEYS *resolved_keys;	/* this execution's resolutions for it; NULL: the plan's alone */
-  scan_key_state *key_state;	/* the scan's key plan storage (mixed key domain caches, the search keys the B-tree
-				 * reads); NULL when the plan needs none */
+  int ahead_next;		/* first OID of the buffer whose heap page the OS was not told about; INT_MAX: none */
+  int ahead_distance;		/* OIDs of the last whole read-ahead window; 0: none yet */
+  int ahead_limit;		/* OIDs a read-ahead window holds at most */
+  bool ahead_single;		/* the scan's XASL may stop at its first row (EXISTS, an inst_num () condition): the
+				 * windows start after the first lookup */
+  bool min_max_only_desc_pass;	/* a pass of a min/max only scan that reads the MIN/MAX aggregates' column descending:
+				 * it takes MAX from its first row, so it reads the key ranges from the last */
+  bool min_max_one_key;		/* a pass of a min/max only scan over a covering index reads one key: set by the
+				 * executor only when no condition outside the index can reject the scan's rows */
+  int nl_slice_cnt;		/* OIDs of the next outer row, read from the index when a batched nested-loop join
+				 * collected the row; -1: none, the scan reads the index */
+  OID *nl_slice;		/* ... and where they are */
+  int nl_slice_ahead;		/* ... and how many of the first of them the join told the OS about */
+  bool nl_keep_index;		/* the index stays where the collect of a held outer row stopped, in a key with more
+				 * OIDs than one buffer, while the rows held ahead of it are joined from their OIDs */
   /* Parallel index scan pending state. Set in scan_open_parallel_index_scan when the spec is
    * parallel-eligible; consumed by scan_start_scan to attempt the promotion after
    * qexec_evaluate_aggregates_optimize has had a chance to set need_count_only. NULL means
    * the spec is not eligible for parallel index scan. Owned by the scan_id. */
   void *parallel_pending;
+  INDX_GBY_SKIP *gby_skip;	/* GROUP BY skip aggregated during the scan; NULL otherwise. Owned by the executor */
+  bool bitmap_planned;		/* the plan reads the heap through a bitmap of the rows the index finds (the access
+				 * spec's flag, set by the executor after the open) */
+  bool keep_heap_page;		/* the block lets this scan keep its heap page between two rows (the innermost scan) */
+  void *bitmap;			/* a serial bitmap heap scan's state, from its first row to its end; NULL otherwise */
 };
 
 struct parallel_index_scan_id
@@ -348,10 +503,21 @@ struct parallel_index_scan_id
   bool check_not_vacuumed;	/* if true then during index scan, the entries will be checked if they should've been
 				 * vacuumed. Used in checkdb. */
   DISK_ISVALID not_vacuumed_res;	/* The result of not vacuumed checking operation */
-  const domain_plan_index *key_plan;	/* mirror of INDX_SCAN_ID::key_plan */
-  const RESOLVED_INDEX_KEYS *resolved_keys;	/* mirror of INDX_SCAN_ID::resolved_keys */
-  scan_key_state *key_state;	/* mirror of INDX_SCAN_ID::key_state */
+  int ahead_next;		/* mirror of INDX_SCAN_ID::ahead_next */
+  int ahead_distance;		/* mirror of INDX_SCAN_ID::ahead_distance */
+  int ahead_limit;		/* mirror of INDX_SCAN_ID::ahead_limit */
+  bool ahead_single;		/* mirror of INDX_SCAN_ID::ahead_single */
+  bool min_max_only_desc_pass;	/* mirror of INDX_SCAN_ID::min_max_only_desc_pass */
+  bool min_max_one_key;		/* mirror of INDX_SCAN_ID::min_max_one_key */
+  int nl_slice_cnt;		/* mirror of INDX_SCAN_ID::nl_slice_cnt */
+  OID *nl_slice;		/* mirror of INDX_SCAN_ID::nl_slice */
+  int nl_slice_ahead;		/* mirror of INDX_SCAN_ID::nl_slice_ahead */
+  bool nl_keep_index;		/* mirror of INDX_SCAN_ID::nl_keep_index */
   void *parallel_pending;	/* mirror of INDX_SCAN_ID::parallel_pending */
+  INDX_GBY_SKIP *gby_skip;	/* mirror of INDX_SCAN_ID::gby_skip */
+  bool bitmap_planned;		/* mirror of INDX_SCAN_ID::bitmap_planned */
+  bool keep_heap_page;		/* mirror of INDX_SCAN_ID::keep_heap_page */
+  void *bitmap;			/* mirror of INDX_SCAN_ID::bitmap */
   /* parallel-only fields (must follow all isid fields) */
   // *INDENT-OFF*
   #if !WINDOWS
@@ -363,6 +529,20 @@ struct parallel_index_scan_id
 };				/* Index PARALLEL Scan Identifier */
 
 // *INDENT-OFF*
+/* pin phsid/hsid layout: a serial open (scan_open_heap_scan) writes the heap_scan_id fields and must not reach
+ * the parallel fields that outlive it */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert (offsetof (HEAP_SCAN_ID, batch_spec) == offsetof (PARALLEL_HEAP_SCAN_ID, batch_spec), "phsid mirror: batch_spec");
+static_assert (offsetof (HEAP_SCAN_ID, page_list) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list), "phsid mirror: page_list");
+static_assert (offsetof (HEAP_SCAN_ID, page_list_vpid) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list_vpid), "phsid mirror: page_list_vpid");
+static_assert (offsetof (HEAP_SCAN_ID, page_list_build) == offsetof (PARALLEL_HEAP_SCAN_ID, page_list_build), "phsid mirror: page_list_build");
+static_assert (sizeof (HEAP_SCAN_ID) <= sizeof (PARALLEL_HEAP_SCAN_ID), "phsid mirror: heap_scan_id fits");
+#if !WINDOWS
+static_assert (offsetof (HEAP_SCAN_ID, page_list_build) + sizeof (unsigned int) <= offsetof (PARALLEL_HEAP_SCAN_ID, result_type), "phsid mirror: heap_scan_id ends before the parallel fields");
+#endif
+#pragma GCC diagnostic pop
+
 /* pin pisid/isid layout — drift fails build; offsetof on non-standard-layout is well-defined on GCC */
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -377,10 +557,8 @@ static_assert (offsetof (INDX_SCAN_ID, indx_cov)         == offsetof (PARALLEL_I
 static_assert (offsetof (INDX_SCAN_ID, multi_range_opt)  == offsetof (PARALLEL_INDEX_SCAN_ID, multi_range_opt),  "pisid mirror: multi_range_opt");
 static_assert (offsetof (INDX_SCAN_ID, iss)              == offsetof (PARALLEL_INDEX_SCAN_ID, iss),              "pisid mirror: iss");
 static_assert (offsetof (INDX_SCAN_ID, iscan_oid_order)  == offsetof (PARALLEL_INDEX_SCAN_ID, iscan_oid_order),  "pisid mirror: iscan_oid_order");
-static_assert (offsetof (INDX_SCAN_ID, key_plan)         == offsetof (PARALLEL_INDEX_SCAN_ID, key_plan),         "pisid mirror: key_plan");
-static_assert (offsetof (INDX_SCAN_ID, resolved_keys)    == offsetof (PARALLEL_INDEX_SCAN_ID, resolved_keys),    "pisid mirror: resolved_keys");
-static_assert (offsetof (INDX_SCAN_ID, key_state)        == offsetof (PARALLEL_INDEX_SCAN_ID, key_state),        "pisid mirror: key_state");
 static_assert (offsetof (INDX_SCAN_ID, parallel_pending) == offsetof (PARALLEL_INDEX_SCAN_ID, parallel_pending), "pisid mirror: parallel_pending");
+static_assert (offsetof (INDX_SCAN_ID, gby_skip)         == offsetof (PARALLEL_INDEX_SCAN_ID, gby_skip),         "pisid mirror: gby_skip");
 #if !WINDOWS
 static_assert (offsetof (PARALLEL_INDEX_SCAN_ID, result_type) >= sizeof (INDX_SCAN_ID),
 	       "pisid parallel-only fields must follow all isid fields");
@@ -410,7 +588,6 @@ struct llist_scan_id
   regu_variable_list_node *rest_regu_list;	/* regulator variable list */
   QFILE_TUPLE_RECORD *tplrecp;	/* tuple record pointer; output param */
   HASH_LIST_SCAN hlsid;		/* for hash scan */
-  bool is_read_only;		/* flag; when set, does not latch write */
 };
 
 typedef struct showstmt_scan_id SHOWSTMT_SCAN_ID;
@@ -466,10 +643,14 @@ struct scan_stats
   struct timeval elapsed_scan;
   UINT64 num_fetches;
   UINT64 num_ioreads;
+  OOS_READ_STATS oos_reads;	/* the part of elapsed_scan, num_fetches and num_ioreads spent reading OOS values */
 
   /* for heap & list scan */
   UINT64 read_rows;		/* # of rows read */
   UINT64 qualified_rows;	/* # of rows qualified by data filter */
+  UINT64 batch_pages;		/* heap scan: pages the page batch evaluated ... */
+  UINT64 batch_pages_rowpath;	/* ... and pages it handed back to the row path ... */
+  UINT64 batch_pages_offpage;	/* ... of which at a record whose visible version is not on the page */
 
   /* for btree scan */
   UINT64 read_keys;		/* # of keys read */
@@ -478,6 +659,12 @@ struct scan_stats
   UINT64 data_qualified_rows;	/* # of rows qualified by data filter */
   struct timeval elapsed_lookup;
   bool covered_index;
+  int bitmap_heap;		/* 1: the heap was read through a bitmap of the rows the index found */
+  struct timeval bitmap_heap_time;	/* ... the heap step of that scan: the time of the worker that took longest */
+  UINT64 bitmap_heap_fetches;
+  UINT64 bitmap_heap_ioreads;
+  UINT64 bitmap_heap_pages;	/* recorded pages it read */
+  UINT64 read_ahead_pages;	/* heap pages named to the OS ahead of their lookups, by the scan or the batched join */
   bool multi_range_opt;
   bool index_skip_scan;
   bool loose_index_scan;
@@ -497,6 +684,10 @@ struct scan_id_struct
   SCAN_POSITION position;	/* Scan Position */
   SCAN_DIRECTION direction;	/* Forward/Backward Direction */
   bool mvcc_select_lock_needed;	/* true if lock at scanning needed in mvcc */
+  bool upddel_target_scan;	/* the row locks are the statement's: a DELETE/UPDATE target or a click counter's scan,
+				 * not SELECT ... FOR UPDATE.  Kept across a partition switch. */
+  bool lock_ends_with_statement;	/* they end with the statement, for the class this scan is on now */
+  bool click_counter_scan;	/* a click counter's scan, which changes no row.  Kept across a partition switch. */
   SCAN_OPERATION_TYPE scan_op_type;	/* SELECT, DELETE, UPDATE */
 
   int fixed;			/* if true, pages containing scan items in a group keep fixed */
@@ -545,7 +736,8 @@ struct scan_id_struct
 
 extern int scan_open_heap_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				/* fields of SCAN_ID */
-				bool mvcc_select_lock_needed, SCAN_OPERATION_TYPE scan_op_type, int fixed, int grouped,
+				bool mvcc_select_lock_needed, bool upddel_target_scan,
+				bool click_counter_scan, SCAN_OPERATION_TYPE scan_op_type, int fixed, int grouped,
 				QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval, val_list_node * val_list,
 				val_descr * vd,
 				/* fields of HEAP_SCAN_ID */
@@ -571,7 +763,8 @@ extern int scan_open_class_attr_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id
 				      ATTR_ID * attrids_rest, HEAP_CACHE_ATTRINFO * cache_rest);
 extern int scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				 /* fields of SCAN_ID */
-				 bool mvcc_select_lock_needed, SCAN_OPERATION_TYPE scan_op_type, int fixed, int grouped,
+				 bool mvcc_select_lock_needed, bool upddel_target_scan,
+				 bool click_counter_scan, SCAN_OPERATION_TYPE scan_op_type, int fixed, int grouped,
 				 QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval, val_list_node * val_list,
 				 val_descr * vd,
 				 /* fields of INDX_SCAN_ID */
@@ -586,6 +779,8 @@ extern int scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				 HEAP_CACHE_ATTRINFO * cache_rest, int num_attrs_range, ATTR_ID * attrids_range,
 				 HEAP_CACHE_ATTRINFO * cache_range, bool iscan_oid_order, QUERY_ID query_id,
 				 bool min_max_optimzied_scan);
+extern int scan_switch_index_partition (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID * cls_oid, HFID * hfid,
+					BTID_INT * btid_int, bool * btid_int_cached, bool lock_held, bool * started);
 extern int scan_open_index_key_info_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 					  /* fields of SCAN_ID */
 					  val_list_node * val_list, val_descr * vd,
@@ -603,10 +798,7 @@ extern int scan_regu_key_to_index_key (THREAD_ENTRY * thread_p, KEY_RANGE * key_
 				       INDX_SCAN_ID * iscan_id, TP_DOMAIN * btree_domainp, VAL_DESCR * vd,
 				       int key_range_idx);
 extern int scan_dedup_or_merge_key_ranges (RANGE_TYPE range_type, KEY_VAL_RANGE * key_vals, int key_cnt,
-					   DOMAIN_SEARCH_KEYS search_keys);
-extern DOMAIN_SEARCH_KEYS scan_index_search_keys (const INDX_SCAN_ID * isidp);
-extern BTREE_SEARCH_COMPARE scan_index_search_compare (const INDX_SCAN_ID * isidp);
-extern void scan_close_index_key_plan (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp);
+					   const DOMAIN_KEY_RANGES * ranges);
 
 extern int scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				/* fields of SCAN_ID */
@@ -615,7 +807,7 @@ extern int scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				/* fields of LLIST_SCAN_ID */
 				QFILE_LIST_ID * list_id, regu_variable_list_node * regu_list_pred, PRED_EXPR * pr,
 				regu_variable_list_node * regu_list_rest, regu_variable_list_node * regu_list_build,
-				regu_variable_list_node * regu_list_probe, int hash_list_scan_yn, bool is_read_only);
+				regu_variable_list_node * regu_list_probe, int hash_list_scan_yn);
 extern int scan_open_showstmt_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 				    /* fields of SCAN_ID */
 				    int grouped, QPROC_SINGLE_FETCH single_fetch, DB_VALUE * join_dbval,
@@ -654,7 +846,82 @@ extern SCAN_CODE scan_next_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_free_hash_list_scan (THREAD_ENTRY * thread_p, HASH_LIST_SCAN * hlsid_p);
 extern void scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
+extern int scan_heap_scan_page_list (THREAD_ENTRY * thread_p, struct access_spec_node *spec, const OID * cls_oid,
+				     const HFID * hfid, bool grouped, const FILE_FTAB_COLLECTOR ** page_list,
+				     int *num_data_pages);
+extern void scan_heap_scan_set_page_list (SCAN_ID * scan_id, const struct access_spec_node *spec,
+					  const FILE_FTAB_COLLECTOR * page_list);
+extern void scan_heap_scan_page_list_free (THREAD_ENTRY * thread_p, struct access_spec_node *spec);
+/* page batch over a sequential heap scan (expr_batch.h): the consumer opens it with what it
+ * aggregates, steps to a page with scan_batch_next_page () (serial; a parallel worker's walker
+ * fixes its own), takes the page's rows a chunk at a time with scan_batch_collect_chunk () --
+ * a record the page alone does not answer for ends the chunk, and the row path takes the page
+ * from it -- and hands a chunk and the rest of its page back to the row path with
+ * scan_batch_page_rowmode () (serial) when the batch declines it */
+struct access_spec_node;
+struct xasl_node;
+namespace cubxasl
+{
+  struct aggregate_list_node;
+}
+struct valptr_list_node;
+/* a heap scan whose rows go on row by row (a join, a subquery, ...): its filter (and any pushed hash-join RTFs on
+ * xasl->rtf_list) run a chunk at a time inside scan_next_scan (); true when it does */
+extern bool scan_batch_open_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
+				    struct xasl_node *xasl, val_descr * vd);
+/* the same for a parallel worker's scan, whose rows go through the rows node (scan_batch_rows_consume ()) */
+extern bool scan_batch_open_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
+				  struct xasl_node *xasl, val_descr * vd);
+extern bool scan_batch_retry_as_filter (SCAN_ID * scan_id);
+/* the heap scan's data filter compiled now, as its first row would compile it: before the block's programs are
+ * settled for a page batch, which share the filter's values */
+extern void scan_batch_settle_filter (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
+/* the consumer's block: any hash join runtime filters on it (xasl->rtf_list) become trailing filter terms; proj is
+ * a projecting block's output list (its program settled), whose columns the plan computes as vectors.  The spec
+ * keeps the plan between the scan's opens (SCAN_BATCH_KEEP) */
+struct expr_batch_hbuild_map;
+extern int scan_batch_open (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, struct access_spec_node *spec,
+			    struct xasl_node *xasl, cubxasl::aggregate_list_node * agg_list, val_descr * vd,
+			    const struct expr_batch_gby_map *gby, const struct valptr_list_node *proj,
+			    const struct expr_batch_hbuild_map *hbuild);
+/* the spec's kept plan and what the scan still holds of the batch, for good: the end of the execution
+ * (qexec_clear_xasl ()), on the thread that executed the clone */
+extern void scan_batch_keep_free (THREAD_ENTRY * thread_p, struct access_spec_node *spec);
+extern SCAN_CODE scan_batch_next_page (THREAD_ENTRY * thread_p, SCAN_ID * scan_id);
+extern SCAN_CODE scan_batch_collect_chunk (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, const VPID * vpid,
+					   PGSLOTID * slot);
+extern void scan_batch_page_rowmode (SCAN_ID * scan_id, bool on, PGSLOTID after_slot);
+/* a page the walk is done with: taken by the batch, or handed to the row path (the trace's counts and the plan's) */
+extern void scan_batch_note_page (SCAN_ID * scan_id, bool rowpath);
+/* the projection node: each row the chunk kept gets the row path's tail -- its predicate and
+ * rest columns fetched into the value list -- and is handed to emit (the serial block's
+ * qexec_end_one_iteration (), a parallel worker's result handler) */
+typedef struct scan_batch_project SCAN_BATCH_PROJECT;
+struct scan_batch_project
+{
+  SCAN_ID *scan_id;
+  int (*emit) (THREAD_ENTRY * thread_p, void *arg);
+  void *emit_arg;
+  struct valptr_list_node *outptr;	/* the list emit projects, when the plan computes its columns as vectors */
+};
+struct expr_chunk_node;
+extern int scan_batch_project_consume (THREAD_ENTRY * thread_p, struct expr_chunk_node *node,
+				       struct expr_batch_plan *plan, struct expr_batch *batch);
+/* the rows node of a chunk chain: the kept rows' records copied out of the page, then each row's values read and
+ * the row emitted -- for a consumer whose per-row work may let the page go (a join's inner scans) */
+extern int scan_batch_rows_consume (THREAD_ENTRY * thread_p, struct expr_chunk_node *node,
+				    struct expr_batch_plan *plan, struct expr_batch *batch);
+/* one row of a chunk through the projection's tail: its columns into the value list, then emit */
+extern int scan_batch_project_row (THREAD_ENTRY * thread_p, SCAN_BATCH_PROJECT * st, struct heap_page_row *row);
 extern SCAN_CODE scan_next_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
+extern bool scan_index_nl_batch_ok (const SCAN_ID * scan_id);
+extern bool scan_index_nl_batch_keep_first (SCAN_ID * scan_id);
+extern bool scan_index_nl_batch_keep (SCAN_ID * scan_id);
+extern bool scan_index_nl_batch_rewind (SCAN_ID * scan_id, bool last);
+extern void scan_index_nl_batch_unkeep (SCAN_ID * scan_id);
+extern SCAN_CODE scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, OID ** oids, int *alloc,
+					      int used, int cap, int *n_oids, bool * complete);
+extern int scan_index_nl_batch_read_ahead (THREAD_ENTRY * thread_p, const OID * oids, int count, int *looked_up);
 extern SCAN_CODE scan_prev_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_save_scan_pos (SCAN_ID * s_id, SCAN_POS * scan_pos);
 extern SCAN_CODE scan_jump_scan_pos (THREAD_ENTRY * thread_p, SCAN_ID * s_id, SCAN_POS * scan_pos);
@@ -668,9 +935,261 @@ extern void showstmt_scan_init (void);
 extern SCAN_CODE showstmt_next_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern int showstmt_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern int showstmt_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
+extern void scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, const OOS_READ_STATS * now);
+extern int scan_index_read_ahead (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool more);
+// *INDENT-OFF*
+/* bitmap heap scan: see scan_bitmap_marks */
+constexpr int SCAN_BITMAP_WORDS = 10;       /* slot bits of a page entry: 640 */
+constexpr int SCAN_BITMAP_BATCH = 4096;     /* records gathered before they are written */
+constexpr std::uint32_t SCAN_BITMAP_MAX_PARTITIONS = 256;
+constexpr int SCAN_BITMAP_CHUNK = DISK_SECTOR_NPAGES;	/* pages of a loaded part a worker takes at a time */
+
+struct scan_bitmap_record
+{
+  std::uint32_t page;     /* place of the sector in the sector list * 64 + page of the sector */
+  std::uint8_t word;      /* which of the entry's words */
+  std::uint8_t unused[3];
+  std::uint64_t bits;
+};
+struct scan_bitmap_entry
+{
+  std::uint32_t page;
+  std::uint32_t unused;
+  std::uint64_t w[SCAN_BITMAP_WORDS];
+};
+struct scan_bitmap_table
+{
+  scan_bitmap_entry *e;
+  std::uint16_t *b;       /* 0: empty, else the entry's place + 1 */
+  int n;
+  int cap;
+  int nb;                 /* buckets, a power of two */
+  int shift;
+  scan_bitmap_table () : e (nullptr), b (nullptr), n (0), cap (0), nb (0), shift (0) {}
+  ~scan_bitmap_table ();
+  int init (int entries, int buckets);
+  void clear ();
+  /* the page's entry, created when absent; nullptr when the table is full */
+  inline scan_bitmap_entry *get (std::uint32_t page)
+  {
+    std::uint32_t i = (std::uint32_t) ((page * 0x9E3779B97F4A7C15ull) >> shift);
+
+    for (;; i = (i + 1) & (nb - 1))
+      {
+	const std::uint16_t x = b[i];
+
+	if (x == 0)
+	  {
+	    if (n >= cap)
+	      {
+		return nullptr;
+	      }
+	    scan_bitmap_entry *p = &e[n];
+
+	    p->page = page;
+	    for (int k = 0; k < SCAN_BITMAP_WORDS; k++)
+	      {
+		p->w[k] = 0;
+	      }
+	    b[i] = (std::uint16_t) (++n);
+	    return p;
+	  }
+	if (e[x - 1].page == page)
+	  {
+	    return &e[x - 1];
+	  }
+      }
+  }
+};
+/* records of one chain in a temp file: pages linked from first to tail */
+struct scan_bitmap_chain
+{
+  VPID first;
+  VPID tail;
+  int tail_n;             /* records on the tail page */
+  std::uint32_t n;        /* records of the chain, saturating: no fewer than the pages it marks */
+};
+/* a temp file of record chains and the batch not yet written to it */
+struct scan_bitmap_writer
+{
+  std::vector<scan_bitmap_chain> chain;
+  std::vector<scan_bitmap_record> batch;
+  std::vector<std::uint32_t> where;	/* the chain of each record of the batch */
+  std::vector<std::uint32_t> start;       /* by chain: where its records of the batch go */
+  std::vector<std::uint16_t> order;       /* the batch grouped by chain */
+  struct qmgr_temp_file *tfile;
+  scan_bitmap_writer () : tfile (nullptr) {}
+};
+struct scan_bitmap_worker
+{
+  scan_bitmap_table tbl;       /* index step */
+  bool switched;          /* tbl was full once: it holds the first partition's first part only */
+  scan_bitmap_writer rec;      /* index step: a chain a partition */
+  std::vector<std::uint32_t> tbl_start;	/* by partition: where its entries of tbl begin in tbl_order */
+  std::vector<std::uint16_t> tbl_order;	/* tbl\'s entries grouped by partition, once the index step is over */
+  QFILE_LIST_ID *over;    /* OIDs whose slot is beyond the width */
+  bool over_closed;		/* the index step ended and closed it: this worker does not touch it again */
+  bool scans_over;		/* heap step: this worker reads the merged list */
+  scan_bitmap_table heap_tbl;  /* heap step: the partition, or the part of it, being read */
+  scan_bitmap_writer sub;      /* heap step: the parts of a partition wider than a table */
+  std::vector<std::uint32_t> order;       /* heap step: heap_tbl's entries by page */
+  std::mutex share_mutex;	/* heap step: heap_tbl and order while other workers take pages of them, and: */
+  size_t share_next;		/* the place in order of the next page nobody took */
+  size_t share_n;		/* the pages on offer; 0 while the table is loaded again */
+  scan_bitmap_worker () : switched (false), over (nullptr), over_closed (false), scans_over (false), share_next (0),
+    share_n (0) {}
+};
+
+
+/* The marks of a bitmap heap scan: the index step records the rows it finds by heap page, the heap step reads the
+ * recorded pages in file order, each once. One object a scan; a parallel index scan's workers share it, a serial
+ * index scan is its one worker.
+ *
+ * A worker of the index step keeps a hash table of page entries of its own: an entry holds the slot bits of one
+ * page. The heap is divided into partitions, runs of whole sectors small enough for one table. Until its table is
+ * full a worker keeps every page in it; from then on the table holds the first partition's first part only and
+ * every other mark leaves as a 16-byte record, written batch by batch to that partition's chain of pages in the
+ * worker's temp file. A slot beyond an entry's width goes to the worker's list file instead.
+ *
+ * A worker of the heap step takes a run of partitions whose marked pages fit one table (a key range that marks few
+ * pages leaves a page or two a partition, too few for a window of pages to tell the OS ahead), ORs every worker's
+ * entries and records of them into its own table and puts the table's pages on offer, a chunk at a time, in page
+ * order: it takes them itself, and a worker that finds no partition left takes them too. So the rows of a key range that lie together in the heap, in
+ * one partition, are still looked up by every worker. A heap too large for 256 partitions gets partitions wider
+ * than a table: the worker divides such a partition once more into its own temp file.
+ *
+ * Written by the thread that calls init () before the workers start, except a worker's own scan_bitmap_worker (read by
+ * every worker once all index steps are over), the counters, and the merged list (the worker that took it). */
+class scan_bitmap_marks
+{
+  public:
+    ~scan_bitmap_marks ();
+    /* a scan that reads no heap row per OID, or that returns its rows in key order, has nothing to read in file
+     * order, whatever the plan chose */
+    static bool scan_qualifies (const INDX_SCAN_ID *isidp);
+    /* the heap's sectors as they are now, the partitions, a table a worker. The statement's snapshot must be taken:
+     * a page the heap gets afterwards holds no row the snapshot sees. */
+    int init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nworkers, QUERY_ID query_id);
+    bool on () const
+    {
+      return m_bm_on;
+    }
+    /* a worker's own tables, temp files and list for both steps */
+    scan_bitmap_worker *claim_worker ()
+    {
+      return &m_bm_workers[m_bm_claim.fetch_add (1, std::memory_order_relaxed) % m_bm_nworkers];
+    }
+    /* index step: record one OID. sector_hint: the caller's last sector, kept by the caller. */
+    int mark (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, const OID *oid, int *sector_hint);
+    /* ... the worker's index step is over: its last batch is written */
+    int end_marks (THREAD_ENTRY *thread_p, scan_bitmap_worker *w);
+    /* heap step: the next partitions nobody took, [*part, *end): as many as one table holds the marked pages of,
+     * one at least; false: none with a mark is left */
+    bool take_partitions (std::uint32_t *part, std::uint32_t *end);
+    /* heap step of several workers: one starts taking partitions, and has taken its last */
+    void enter_partitions ()
+    {
+      m_bm_loaders.fetch_add (1, std::memory_order_relaxed);
+    }
+    void leave_partitions ()
+    {
+      m_bm_loaders.fetch_sub (1, std::memory_order_release);
+    }
+    /* ... a worker may still put pages on offer */
+    bool loaders_left () const
+    {
+      return m_bm_loaders.load (std::memory_order_acquire) > 0;
+    }
+    int workers () const
+    {
+      return m_bm_nworkers;
+    }
+    scan_bitmap_worker *worker_at (int i)
+    {
+      return &m_bm_workers[i];
+    }
+    /* ... the next chunk of the pages `from` has on offer, copied: the table may be loaded again once this returns.
+     * ahead: the pages to tell the OS, those of the chunk after it (and its own when it is the first).
+     * return: entries copied, 0 when nothing is on offer */
+    int take_chunk (scan_bitmap_worker *from, scan_bitmap_entry *chunk, VPID *ahead, int *n_ahead);
+    std::uint32_t parts_of_partition () const
+    {
+      return m_bm_nsub;
+    }
+    /* ... part `sub` of the partitions [part, end) into w->heap_tbl, its entries by page in w->order. Part 0 comes
+     * first and reads every worker's entries and records of the partitions; the other parts of a partition wider
+     * than a table (taken alone) go to w->sub on the way and are read from there. */
+    int load (THREAD_ENTRY *thread_p, scan_bitmap_worker *w, std::uint32_t part, std::uint32_t end,
+	      std::uint32_t sub);
+    void page_vpid (std::uint32_t page, VPID *vpid) const
+    {
+      const FILE_PARTIAL_SECTOR &sector = m_bm_sectors[page >> 6];
+
+      vpid->volid = sector.vsid.volid;
+      vpid->pageid = SECTOR_FIRST_PAGEID (sector.vsid.sectid) + (page & 63);
+    }
+    /* heap step: the workers' lists as one, sorted and without duplicates, for the one worker that gets true */
+    bool take_over (THREAD_ENTRY *thread_p, scan_bitmap_worker *taker, int *error_code);
+    /* ... its next OID: S_SUCCESS, S_END or S_ERROR */
+    SCAN_CODE next_over (THREAD_ENTRY *thread_p, OID *oid);
+    /* a worker ends, on any path: the pages its list or its scan of the merged list still holds are let go */
+    void close_worker (THREAD_ENTRY *thread_p, scan_bitmap_worker *w);
+
+  private:
+    /* the part (of all partitions' parts, counted through) a page belongs to */
+    inline std::uint32_t unit_of (std::uint32_t page) const
+    {
+      return (std::uint32_t) (((std::uint64_t) (page >> 6) * m_bm_nparts * m_bm_nsub) / m_bm_sectors.size ());
+    }
+    inline int add (THREAD_ENTRY *thread_p, scan_bitmap_writer &wr, std::uint32_t chain, std::uint32_t page, int word,
+		    std::uint64_t bits)
+    {
+      if (!wr.batch.empty () && wr.batch.back ().page == page && wr.batch.back ().word == word)
+	{
+	  wr.batch.back ().bits |= bits;
+	  return NO_ERROR;
+	}
+      wr.batch.push_back (scan_bitmap_record { page, (std::uint8_t) word, { 0, 0, 0 }, bits });
+      wr.where.push_back (chain);
+      return (int) wr.batch.size () >= SCAN_BITMAP_BATCH ? write (thread_p, wr) : NO_ERROR;
+    }
+    /* m_bm_part_pages, once every worker's index step is over */
+    void count_marks ();
+    /* the batch goes to the temp pages of its chains */
+    int write (THREAD_ENTRY *thread_p, scan_bitmap_writer &wr);
+    template <typename F>
+    int read_chain (THREAD_ENTRY *thread_p, const scan_bitmap_writer &wr, std::uint32_t chain, F &&each);
+
+    bool m_bm_on = false;
+    QUERY_ID m_bm_query_id = NULL_QUERY_ID;
+    std::vector<FILE_PARTIAL_SECTOR> m_bm_sectors;	/* the heap's sectors when the scan started, by volume and sector */
+    std::uint32_t m_bm_nparts = 1;	/* partitions */
+    std::uint32_t m_bm_nsub = 1;	/* parts of a partition; 1: a partition fits a table */
+    std::uint32_t m_bm_first_unit_sectors = 0;	/* sectors of the first partition's first part */
+    scan_bitmap_worker *m_bm_workers = nullptr;
+    int m_bm_nworkers = 0;
+    std::atomic<int> m_bm_claim { 0 };
+    std::atomic<std::uint32_t> m_bm_next_part { 0 };
+    std::atomic<int> m_bm_loaders { 0 };	/* workers that may still load a partition */
+    std::once_flag m_bm_counted;
+    std::vector<std::uint32_t> m_bm_part_pages;	/* by partition: no more marked pages than this; a table's entries
+						 * when it has records or is wider than a table */
+    std::atomic<bool> m_bm_over_taken { false };
+    QFILE_LIST_ID *m_bm_over_list = nullptr;	/* one of the workers' lists, holding them all */
+    QFILE_LIST_SCAN_ID m_bm_over_scan;
+    QFILE_TUPLE_RECORD m_bm_over_tuple = QFILE_TUPLE_RECORD_INITIALIZER;
+    int m_bm_cap = 0;		/* entries of a table */
+    int m_bm_buckets = 0;
+};
+// *INDENT-ON*
+
 #if defined(SERVER_MODE)
 extern void scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * stats);
 extern void scan_print_stats_text (FILE * fp, SCAN_ID * scan_id);
+extern int scan_index_alloc_oid_buffer (INDX_SCAN_ID * isidp);
+extern void scan_print_bitmap_heap_stats_text (FILE * fp, SCAN_ID * scan_id);
 #endif /* SERVER_MODE */
+extern int scan_fix_bitmap_heap_page (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, const VPID * vpid,
+				      bool * is_fixed);
 
 #endif /* _SCAN_MANAGER_H_ */

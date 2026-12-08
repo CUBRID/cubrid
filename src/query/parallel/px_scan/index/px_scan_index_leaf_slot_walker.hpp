@@ -29,6 +29,10 @@
 #include "scan_manager.h"
 #include "storage_common.h"
 
+#include <vector>
+
+struct scan_bitmap_worker;
+
 namespace parallel_scan
 {
   class input_handler_index;
@@ -65,9 +69,19 @@ namespace parallel_index_scan
       /* Reset page/key cursor; unfix m_page if still held. */
       void cleanup_on_reset (THREAD_ENTRY *thread_p);
 
-      bool has_page () const
+      /* unfixes m_page through the dispatcher, which must know when the frontier leaf goes away. */
+      void release_leaf (THREAD_ENTRY *thread_p);
+
+      /* a leaf is being walked: held, or read and let go with keys of it still to hand out */
+      bool in_leaf () const
       {
-	return m_page != nullptr;
+	return m_page != nullptr || m_unit_open;
+      }
+
+      /* the leaf this worker holds until its next leaf is fixed; get_next_page_with_fix may release it. */
+      PAGE_PTR &held_leaf ()
+      {
+	return m_page;
       }
 
       /* Sole resetter of m_current_range_idx — called by slot_iterator only on fetch's descent branch (range_idx >= 0). */
@@ -83,8 +97,117 @@ namespace parallel_index_scan
       /* Process a single OID (covering / non-covering paths). Used by FSM during drain. */
       SCAN_CODE process_oid (THREAD_ENTRY *thread_p, OID *oid);
 
+      /* bitmap heap scan, index step: while set, process_oid records the OID with the worker's marks instead of
+       * reading the heap */
+      void set_bitmap_worker (scan_bitmap_worker *worker)
+      {
+	m_bm_worker = worker;
+      }
+
+      /* bitmap heap scan, heap step: fix a recorded page before its rows are read; false: the page is gone */
+      int fix_bitmap_page (THREAD_ENTRY *thread_p, const VPID *vpid, bool *is_fixed);
+      /* ... a row recorded on that page: its heap lookup on the page held, without one more fix of it per row */
+      SCAN_CODE process_bitmap_row (THREAD_ENTRY *thread_p, OID *oid);
+      /* ... and let the page go: a scan that does not keep its last page fixed ends with none */
+      void release_bitmap_page (THREAD_ENTRY *thread_p);
+      bool keeps_bitmap_page () const
+      {
+	return m_scan_id->s.isid.keep_heap_page;
+      }
+      /* ... a scan that keeps no page still keeps it over its own filter when no expression of its node starts a
+       * statement or waits: the page goes when a row leaves the scan, not with each row the filter drops */
+      void set_filter_keeps_page (bool keeps)
+      {
+	m_filter_keeps_page = keeps;
+      }
+
+      /* a key record starts (a new slot, or a helper session on another key's overflow chain): a group by skip scan
+       * compares its group key only here (CBRD-27664), and the covered key is decoded again */
+      void begin_key_record ()
+      {
+	INDX_GBY_SKIP *gby = m_scan_id->s.isid.gby_skip;
+
+	m_key_values_ready = false;
+	if (gby != nullptr)
+	  {
+	    gby->key_start = true;
+	  }
+      }
+
+      /* before the lookup of the OID the drain just took: the heap pages of the OIDs that follow it in lookup order
+       * go to the OS, a window ahead (the rest of this key, then the keys evaluated ahead on this leaf) */
+      void read_ahead (THREAD_ENTRY *thread_p);
+
+      /* the OIDs that follow start a new sequence (an overflow page, a new leaf) */
+      void restart_read_ahead ()
+      {
+	m_scan_id->s.isid.ahead_next = 0;
+      }
+
+      /* drops the keys evaluated ahead: their values are cleared, their slots are read again if the walk goes on */
+      void clear_ahead ();
+
+      /* no key evaluated ahead is waiting for its lookups */
+      bool ahead_empty () const
+      {
+	return m_ahead_head == m_ahead.size ();
+      }
+
     private:
+      /* a key next_key returned: its value (COPY) and its overflow chain; its leaf OIDs are in the drain's buffer */
+      struct key_read
+      {
+	DB_VALUE key;
+	bool clear_key = false;
+	VPID ovfl = VPID_INITIALIZER;
+      };
+
+      /* a key evaluated ahead of the lookups: it qualified, nothing of it is reported yet */
+      struct ahead_key
+      {
+	int end;                                      /* its OIDs end here in the scan's OID buffer */
+	int next_slot;                                /* the slot after this key */
+	int read_keys;                                /* keys read since the key before it, itself included */
+	DB_VALUE key;                                 /* read_leaf, covering scan: the key's value (COPY) */
+	bool clear_key;
+      };
+
+      /* read_leaf: a key with an overflow chain; its objects are read with the chain, after the leaf's other keys */
+      struct chain_key
+      {
+	DB_VALUE key;
+	bool clear_key;
+	INT16 slot;                                   /* where it was on the leaf */
+	int range_idx;                                /* its range */
+      };
+
+      enum class slot_result
+      {
+	QUALIFIED,
+	LEAF_END,                                     /* no key left on m_page */
+	END,                                          /* past this worker's range */
+	ERROR
+      };
+
       int check_key_in_range (DB_VALUE *key, bool *in_range, bool *past_upper, int *matched_range_idx);
+
+      /* reads the keys of m_page from *slot on (range, key filter) until one qualifies, with its visible OIDs; *slot
+       * moves past it and *read_keys counts the keys read. Ahead: an error is cleared and the range's end is not
+       * signaled; *slot, *read_keys and the range stay at that key, which the lookups read again when they reach it */
+      slot_result next_key (THREAD_ENTRY *thread_p, int *slot, bool ahead, key_read *out, int *read_keys);
+      slot_result stop_at_error (THREAD_ENTRY *thread_p, bool ahead);
+      bool evaluate_ahead (THREAD_ENTRY *thread_p);
+
+      /* a scan whose workers let their leaf go (input_handler_index::leaf_released ()): reads every key left on m_page
+       * (range, key filter, visible OIDs) into the keys to hand out and lets the leaf go; false: an error */
+      bool read_leaf (THREAD_ENTRY *thread_p);
+      /* ... and scan_next_slot of such a scan: the next row of the keys read_leaf queued, then of the chains */
+      SCAN_CODE scan_next_released (THREAD_ENTRY *thread_p);
+
+      /* the heap row of a non-covering lookup, as the snapshot sees it, through finish_heap_row */
+      SCAN_CODE lookup_heap_row (THREAD_ENTRY *thread_p, OID *oid);
+      /* data filter and the rest of the columns of a heap row the snapshot sees; S_END: filtered out */
+      SCAN_CODE finish_heap_row (THREAD_ENTRY *thread_p, OID *oid, RECDES *heap_recdes);
 
       /* btree_key_process_objects callback (leaf-side gather). */
       static int collect_oid_callback (THREAD_ENTRY *thread_p, BTID_INT *btid_int, RECDES *record,
@@ -107,6 +230,26 @@ namespace parallel_index_scan
       DB_VALUE m_slot_key;                           /* retained across OID drain. */
       bool m_slot_key_valid;
       bool m_slot_clear_key;                          /* needs pr_clear_value. */
+      bool m_key_values_ready;                        /* the scan values hold this key record's covered key. */
+
+      /* keys of m_page evaluated ahead, in lookup order: [m_ahead_head, size); emptied (capacity kept) once drained. */
+      std::vector<ahead_key> m_ahead;
+      size_t m_ahead_head;
+      key_read m_ahead_last;                          /* the last key's value when it has an overflow chain. */
+      int m_ahead_slot;                               /* the slot after the last key of m_ahead, or where it stopped. */
+      bool m_ahead_end;                               /* evaluate_ahead found no more key to queue on m_page. */
+      int m_ahead_skipped_keys;                       /* read_keys of the slots skipped before that stop. */
+      bool m_ahead_interrupted;                       /* evaluate_ahead took the query's interrupt. */
+      /* read_leaf: the leaf's keys are in m_ahead (all of them, [m_ahead_head, size) to hand out) and m_chains */
+      std::vector<chain_key> m_chains;
+      size_t m_chain_head;
+      bool m_unit_open;                               /* the leaf was read and let go; keys of it are left. */
+      VPID m_unit_vpid;                               /* that leaf ... */
+      LOG_LSA m_unit_lsa;                             /* ... as it was read. */
+      int m_unit_next_oid;                            /* the next key's OIDs start here in the OID buffer. */
+      scan_bitmap_worker *m_bm_worker;      /* bitmap heap scan, index step: OIDs are recorded here. */
+      bool m_filter_keeps_page;                       /* set_filter_keeps_page (). */
+      int m_bm_sector_hint;                           /* sector of the last mark. */
   };
 }
 

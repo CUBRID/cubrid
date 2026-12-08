@@ -105,7 +105,10 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 
 	heap_scancache_quick_start (&scan_cache);
 	scan_cache.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
-	scan_code = heap_get_visible_version (thread_p, ref_oid, &ref_class_oid, NULL, &scan_cache, PEEK, NULL_CHN);
+	/* existence/class probe: recdes is NULL, so no record body is consumed (CBRD-26847) */
+	scan_code =
+	  heap_get_visible_version (thread_p, ref_oid, &ref_class_oid, NULL, &scan_cache, PEEK, NULL_CHN,
+				    HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
 	heap_scancache_end (thread_p, &scan_cache);
 
 	if (scan_code == S_ERROR)
@@ -115,6 +118,9 @@ process_value (THREAD_ENTRY * thread_p, DB_VALUE * value)
 	  }
 	else if (scan_code != S_SUCCESS)
 	  {
+	    /* The referenced object does not exist. Clear the error that the read sets for a deleted object. */
+	    er_clear ();
+
 	    OID_SET_NULL (ref_oid);
 	    return_value = 1;
 	    break;
@@ -186,7 +192,7 @@ process_set (THREAD_ENTRY * thread_p, DB_SET * set)
  * process_object - process an object
  *    return: 1 - object has changed
  *	      0 - object has not changed
- *	     -1 - object failed
+ *	     -1 or an error code - object failed
  *    upd_scancache(in):
  *    attr_info(in):
  *    oid(in): the oid of the object to process
@@ -211,7 +217,8 @@ process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CA
 
   /* get object with X_LOCK */
   scan_code = locator_lock_and_get_object (thread_p, oid, &upd_scancache->node.class_oid, &copy_recdes, upd_scancache,
-					   X_LOCK, COPY, NULL_CHN, LOG_WARNING_IF_DELETED);
+					   X_LOCK, COPY, NULL_CHN, LOG_WARNING_IF_DELETED, false, false,
+					   HEAP_RECDES_DONT_CONSUME_RAW_BYTES, NULL);
   if (scan_code != S_SUCCESS)
     {
       if (er_errid () == ER_HEAP_UNKNOWN_OBJECT)
@@ -259,7 +266,7 @@ process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CA
 	locator_attribute_info_force (thread_p, &upd_scancache->node.hfid, oid, attr_info, atts_id, updated_n_attrs_id,
 				      LC_FLUSH_UPDATE, SINGLE_ROW_UPDATE, upd_scancache, &force_count, false,
 				      REPL_INFO_TYPE_RBR_NORMAL, DB_NOT_PARTITIONED_CLASS, NULL, NULL, NULL,
-				      UPDATE_INPLACE_NONE, &copy_recdes, false);
+				      UPDATE_INPLACE_NONE, &copy_recdes, LOCATOR_LOCK_AT_SELECT);
       if (error_code != NO_ERROR)
 	{
 	  if (error_code == ER_MVCC_NOT_SATISFIED_REEVALUATION)
@@ -445,9 +452,11 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 			    {
 			      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
 
-			      if (object_processed == -1)
+			      if (object_processed < 0)
 				{
+				  /* the object is not updated; clear the error, or the next objects fail on it */
 				  (*failed_objects)++;
+				  er_clear ();
 				}
 			    }
 			  else
@@ -512,7 +521,10 @@ end:
   *    modified_objects(out): count modified objects for each class
   *    big_objects(out): count big objects for each class
   *    initial_last_repr_id(in, out): the list of initial last class
-  * representation
+  * representation; COMPACTDB_REPR_KEEP for a class that an earlier call left with an object it did not convert
+  *
+  * Note: a class may take several calls, and each call counts its objects from zero. The old representations are
+  *   dropped only when no call of the class failed an object or skipped a big object, which still needs them.
   */
 int
 boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int space_to_process,
@@ -620,7 +632,9 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 	  break;
 	}
 
-      if (delete_old_repr && OID_ISNULL (last_processed_oid) && failed_objects[i] == 0
+      /* initial_last_repr_id[i] is COMPACTDB_REPR_KEEP, never a representation id, after an earlier call of the class
+       * failed or skipped an object */
+      if (delete_old_repr && OID_ISNULL (last_processed_oid) && failed_objects[i] == 0 && big_objects[i] == 0
 	  && heap_get_class_repr_id (thread_p, class_oids + i) == initial_last_repr_id[i])
 	{
 	  lock_ret =
@@ -647,6 +661,13 @@ boot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int s
 
 	      break;
 	    }
+	}
+
+      if (!OID_ISNULL (last_processed_oid) && (failed_objects[i] > 0 || big_objects[i] > 0))
+	{
+	  /* the class goes on in the next call, which counts from zero: an object that this call did not convert still
+	   * needs the old representations */
+	  initial_last_repr_id[i] = COMPACTDB_REPR_KEEP;
 	}
 
       if (space_to_process == 0)

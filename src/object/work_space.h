@@ -33,6 +33,7 @@
 #include "quick_fit.h"
 #include "locator.h"
 #include "dbtype_def.h"
+#include "db_multi_threads_connections.h"
 
 #if defined (SERVER_MODE)
 // cppcheck-suppress preprocessorErrorDirective
@@ -84,11 +85,14 @@ struct ws_repl_obj
   OID class_oid;
   char *packed_pkey_value;
   int packed_pkey_value_length;
+  char *rk_metadata;		/* points inside packed_pkey_value */
+  int rk_metadata_length;
   bool has_index;
   int operation;
   RECDES *recdes;
   char *packed_prior_value;	/* _db_serial write-back: the value it replaced, or NULL */
   int packed_prior_value_length;
+  bool serial_issue;		/* a _db_serial write that issued values */
 };
 
 typedef struct ws_repl_list WS_REPL_LIST;
@@ -458,12 +462,8 @@ struct ws_mop_table_entry
 /*
  * WORKSPACE GLOBALS
  */
-extern WS_MOP_TABLE_ENTRY *ws_Mop_table;
-extern unsigned int ws_Mop_table_size;
-extern DB_OBJLIST *ws_Resident_classes;
-extern MOP ws_Commit_mops;
-extern WS_STATISTICS ws_Stats;
-extern int ws_Num_dirty_mop;
+extern CUB_THREAD_LOCAL DB_OBJLIST *ws_Resident_classes;
+extern CUB_THREAD_LOCAL MOP ws_Commit_mops;
 extern int ws_Error_ignore_list[-ER_LAST_ERROR];
 extern int ws_Error_ignore_count;
 
@@ -474,8 +474,8 @@ extern int ws_Error_ignore_count;
 extern void ws_abort_transaction (void);
 
 /* startup, shutdown, reset functions */
-extern int ws_init (void);
-extern void ws_final (void);
+extern int ws_init (bool is_sub);
+extern void ws_final (bool is_sub);
 extern void ws_clear (void);
 extern int ws_area_init (void);
 extern void ws_area_final (void);
@@ -558,6 +558,7 @@ extern void ws_reset_authorization_cache (void);
 extern void ws_clear_hints (MOP obj, bool leave_pinned);
 extern void ws_clear_all_hints (bool retain_lock);
 extern void ws_abort_mops (bool only_unpinned);
+extern void ws_set_defer_free (bool defer);
 extern void ws_decache_allxlockmops_but_norealclasses (void);
 
 /* Debugging functions */
@@ -695,8 +696,9 @@ public:
    ~ws_repl ();
 
   int ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int packed_pkey_value_length,
-			       RECDES * recdes, int operation, bool has_index, char *packed_prior_value,
-			       int packed_prior_value_length);
+			       const char *rk_metadata, int rk_metadata_length, RECDES * recdes, int operation,
+			       bool has_index, char *packed_prior_value, int packed_prior_value_length,
+			       bool serial_issue);
   void ws_init_repl_objs (void);
   void ws_clear_all_repl_objs (void);
   void ws_free_repl_obj (WS_REPL_OBJ * obj);

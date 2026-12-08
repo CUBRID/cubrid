@@ -44,6 +44,7 @@ namespace cubschema
       INFO_SCHEMA_ROUTINE_PRIVILEGES_NAME,
       INFO_SCHEMA_ROUTINES_NAME,
       INFO_SCHEMA_SCHEMATA_NAME,
+      INFO_SCHEMA_SENSITIVITY_LABELS_NAME,
       INFO_SCHEMA_SEQUENCES_NAME,
       INFO_SCHEMA_STATISTICS_NAME,
       INFO_SCHEMA_SYNONYMS_NAME,
@@ -56,7 +57,7 @@ namespace cubschema
     return names;
   }
 
-  static const cubbase::identifier_store sm_info_schema_view_names (get_information_schema_view_names (), false);
+  static const cubbase::identifier_store sm_info_schema_view_names (get_information_schema_view_names ());
 }
 
 bool sm_is_information_schema_views (const std::string_view name)

@@ -36,11 +36,14 @@ namespace parallel_scan
     public:
       input_handler_heap (interrupt *interrupt_p, err_messages_with_lock *err_messages_p)
 	: m_splited_ftab_set_idx (0),
+	  m_granule_idx (0),
+	  m_use_granules (false),
 	  m_interrupt_p (interrupt_p),
 	  m_err_messages_p (err_messages_p)
       {
       }
-      int init_on_main (THREAD_ENTRY *thread_p, HFID m_hfid, int parallelism);
+      int init_on_main (THREAD_ENTRY *thread_p, HFID m_hfid, int parallelism, const FILE_FTAB_COLLECTOR *page_list,
+			bool use_page_granules = false);
       SCAN_CODE get_next_vpid_with_fix (THREAD_ENTRY *thread_p, VPID *vpid);
       int initialize (THREAD_ENTRY *thread_p, HFID *hfid, SCAN_ID *scan_id);
       int finalize (THREAD_ENTRY *thread_p);
@@ -48,13 +51,15 @@ namespace parallel_scan
     private:
       thread_local static VPID m_tl_vpid;
       thread_local static HEAP_SCANCACHE *m_tl_scan_cache;
-      thread_local static PGBUF_WATCHER m_tl_old_page_watcher;
       thread_local static ftab_set *m_tl_ftab_set;
       thread_local static size_t m_tl_pgoffset;
       thread_local static FILE_PARTIAL_SECTOR m_tl_ftab;
       ftab_set m_ftab_set;
       std::vector<ftab_set> m_splited_ftab_set;
       std::atomic_int m_splited_ftab_set_idx;
+      std::vector<FILE_PARTIAL_SECTOR> m_granules;
+      std::atomic<size_t> m_granule_idx;
+      bool m_use_granules;
       HFID m_hfid;
       interrupt *m_interrupt_p;
       err_messages_with_lock *m_err_messages_p;

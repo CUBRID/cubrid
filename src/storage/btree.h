@@ -114,22 +114,7 @@ struct leaf_rec
   short key_len;
 };
 
-// *INDENT-OFF*
-enum DOMAIN_SEARCH_KEYS : unsigned char;
-// *INDENT-ON*
-
-/* How an index scan's B-tree compares its search key values with the index keys: the scan's choice from its key
- * plan, made before any row (scan_index_search_compare). */
-enum BTREE_SEARCH_COMPARE
-{
-  BTREE_SEARCH_COMPARE_RESOLVED = 0,	/* btree_compare_key_with's type and collation checks, then the key plan's
-					 * comparison of a value that does not compare as it is (by value outside a
-					 * query plan) */
-  BTREE_SEARCH_COMPARE_DIRECT,	/* a single-column key whose values all have the index column's type and collation:
-				 * the column's cmpval */
-  BTREE_SEARCH_COMPARE_MIDXKEY_PLAIN	/* a multi-column key whose values all have their columns' types and
-					 * collations: the midxkey comparison without the plan's element comparison */
-};
+struct DOMAIN_KEY_BOUND;
 
 /* BTID_INT structure from btree_load.h */
 typedef struct btid_int BTID_INT;
@@ -146,10 +131,6 @@ struct btid_int
   VFID ovfid;
   char *copy_buf;		/* index key copy_buf pointer info; derived from INDX_SCAN_ID.copy_buf */
   int copy_buf_len;		/* index key copy_buf length info; derived from INDX_SCAN_ID.copy_buf_len */
-  BTREE_SEARCH_COMPARE search_compare;	/* how the comparisons of an index scan's search key values compare; derived
-					 * with search_keys; RESOLVED outside an index scan */
-  DOMAIN_SEARCH_KEYS search_keys;	/* what the comparisons of an index scan's search key values read; derived
-					 * from INDX_SCAN_ID's key plan; DOMAIN_SEARCH_KEYS_NONE outside an index scan */
   int rev_level;
   OID topclass_oid;		/* class oid for which index is created */
 };
@@ -162,6 +143,10 @@ struct btree_keyrange
   DB_VALUE *lower_key;
   DB_VALUE *upper_key;
   int num_index_term;
+  /* CBRD-27583: how lower_key and upper_key compare with the index keys (KEY_VAL_RANGE.key1_bound / key2_bound);
+   * NULL for a key of the index's own domain */
+  const DOMAIN_KEY_BOUND *lower_bound;
+  const DOMAIN_KEY_BOUND *upper_bound;
 };
 
 /* Forward definition. */
@@ -231,7 +216,7 @@ struct btree_scan
   VPID O_vpid;			/* vpid of overflow page */
   /* CBRD-27401: resuming by OID is exact only while two facts hold -- (a) a non-unique key's overflow chain is
    * globally OID-ordered, and (b) a snapshot sees at most one version of an OID. Breaking either makes the resume
-   * point silently skip or repeat rows. See btree_ovf_scan_locate_resume () for (a) and the anchor comment in
+   * point silently skip or repeat rows. See btree_ovf_locate_after_oid () for (a) and the anchor comment in
    * btree_range_scan_select_visible_oids () for (b). */
   OID O_last_oid;		/* CBRD-27401: OID of the last object of the current key's overflow chain that was
 				 * visible to this scan's snapshot, when the key is partially processed and the chain
@@ -285,6 +270,16 @@ struct btree_scan
 
   bool key_range_max_value_equal;
 
+  /* CBRD-28141: the next upper_key_keys_decided keys of the current leaf, in scan order, are before the upper key, so
+   * btree_apply_key_range_and_filter does not compare them with it. upper_key_keys_to_check counts the keys still
+   * compared one by one after the range starts or resumes; at 0 the current leaf is decided at its next key, and
+   * below 0 the current leaf is already decided. The leaf (upper_key_page_vpid at upper_key_page_lsa) is kept for
+   * debug checks only. */
+  int upper_key_keys_decided;
+  int upper_key_keys_to_check;
+  VPID upper_key_page_vpid;
+  LOG_LSA upper_key_page_lsa;
+
   /*
    * cur_leaf_lsa
    */
@@ -324,6 +319,26 @@ struct btree_scan
   void *bts_other;
 };
 
+/* CBRD-28141: keys compared one by one after a range starts or resumes; past them each leaf is decided at once against
+ * the upper key before its keys are compared */
+#define BTREE_UPPER_KEY_PAGE_CHECK_AFTER_KEYS 2
+
+/* the leaf is left: its decision against the upper key is dropped, and the next leaf is decided at its first key unless
+ * the first keys of the range are still compared one by one */
+#define BTREE_UPPER_KEY_PAGE_CLEAR(bts)   do {                                         \
+              (bts)->upper_key_keys_decided = 0;                                       \
+              if ((bts)->upper_key_keys_to_check < 0)                                  \
+                {                                                                      \
+                  (bts)->upper_key_keys_to_check = 0;                                  \
+                }                                                                      \
+       } while(0)
+
+/* no leaf is decided against the upper key, and the first keys of the range are compared one by one */
+#define BTREE_UPPER_KEY_PAGE_RESET(bts)   do {                                         \
+              (bts)->upper_key_keys_decided = 0;                                       \
+              (bts)->upper_key_keys_to_check = BTREE_UPPER_KEY_PAGE_CHECK_AFTER_KEYS;  \
+       } while(0)
+
 #define BTREE_INIT_SCAN(bts)				\
   do {							\
     (bts)->P_vpid.pageid = NULL_PAGEID;			\
@@ -351,6 +366,9 @@ struct btree_scan
     (bts)->qualified_keys = 0;				\
     (bts)->key_range_max_value_equal = false;		\
     LSA_SET_NULL (&(bts)->cur_leaf_lsa);		\
+    BTREE_UPPER_KEY_PAGE_RESET (bts);			\
+    VPID_SET_NULL (&(bts)->upper_key_page_vpid);	\
+    LSA_SET_NULL (&(bts)->upper_key_page_lsa);		\
     (bts)->lock_mode = NULL_LOCK;			\
     (bts)->key_record.data = NULL;			\
     (bts)->offset = 0;					\
@@ -391,10 +409,15 @@ struct btree_scan
     (bts)->common_prefix_size = COMMON_PREFIX_UNKNOWN;  \
     btree_clear_key_value (&(bts)->clear_common_prefix_key, &(bts)->common_prefix_key); \
     COMMON_PREFIX_PAGE_DEBUG_INFO_RESET((bts));         \
+    BTREE_UPPER_KEY_PAGE_RESET (bts);			\
+    VPID_SET_NULL (&(bts)->upper_key_page_vpid);	\
+    LSA_SET_NULL (&(bts)->upper_key_page_lsa);		\
     pr_clear_value (&(bts)->cur_key);			\
     db_make_null (&(bts)->cur_key);			\
     (bts)->clear_cur_key = false;			\
     (bts)->is_scan_started = false;			\
+    /* a scan stopped inside a key's overflow OIDs and rewound reads its next key from the leaf record */ \
+    (bts)->is_key_partially_processed = false;		\
   } while (0)
 
 #define BTREE_END_OF_SCAN(bts) \
@@ -430,8 +453,7 @@ typedef struct btree_checkscan BTREE_CHECKSCAN;
 struct btree_checkscan
 {
   BTID btid;			/* B+tree index identifier */
-  BTREE_SCAN btree_scan;	/* B+tree search scan structure */
-  BTREE_ISCAN_OID_LIST oid_list;	/* Data area to store OIDs */
+  BTID_INT btid_int;		/* B+tree info. btid_int.sys_btid points to btid, so the structure must not move. */
 };				/* B+tree <key-oid> check scan structure */
 
 struct btree_ovfl_oid_capacity
@@ -457,8 +479,8 @@ struct btree_capacity
   int nleaf_pg_cnt;		/* NonLeaf page count */
   int tot_pg_cnt;		/* Total page count */
   int height;			/* Height of the tree */
-  float sum_rec_len;		/* Sum of all record lengths */
-  float sum_key_len;		/* Sum of all distinct key lengths */
+  int64_t sum_rec_len;		/* Sum of all record lengths; integral, so summed exactly */
+  int64_t sum_key_len;		/* Sum of all distinct key lengths; integral, so summed exactly */
   int avg_key_len;		/* Average key length */
   int avg_rec_len;		/* Average page record length */
   float tot_free_space;		/* Total free space in index */
@@ -598,7 +620,9 @@ enum btree_op_purpose
   BTREE_OP_ONLINE_INDEX_TRAN_INSERT_DF,	/* Insert done by a transaction with DELETE_FLAG set. */
   BTREE_OP_ONLINE_INDEX_UNDO_TRAN_INSERT,	/* Undo an insert */
   BTREE_OP_ONLINE_INDEX_TRAN_DELETE,	/* Delete done by a transaction. */
-  BTREE_OP_ONLINE_INDEX_UNDO_TRAN_DELETE	/* Undo a delete. */
+  BTREE_OP_ONLINE_INDEX_UNDO_TRAN_DELETE,	/* Undo a delete. */
+
+  BTREE_OP_CHECK_KEY_OID	/* Read-only: find an object visible to the transaction's snapshot (checkdb). */
 };
 typedef enum btree_op_purpose BTREE_OP_PURPOSE;
 
@@ -769,8 +793,16 @@ struct btree_key
  */
 typedef int BTREE_RANGE_SCAN_PROCESS_KEY_FUNC (THREAD_ENTRY * thread_p, BTREE_SCAN * bts);
 
+/* an entry a parent key's check saw being written; inserter is MVCCID_NULL unless it saw an insert in progress */
+typedef struct btree_fk_seen BTREE_FK_SEEN;
+struct btree_fk_seen
+{
+  OID oid;			/* first, so that oid_compare () orders an array of them */
+  MVCCID inserter;
+};
+
 extern int btree_find_foreign_key (THREAD_ENTRY * thread_p, BTID * btid, DB_VALUE * key, OID * class_oid,
-				   OID * found_oid);
+				   OID * found_oid, const BTREE_FK_SEEN * seen, int n_seen);
 
 extern void btree_scan_clear_key (BTREE_SCAN * btree_scan);
 extern void bts_reset_scan (THREAD_ENTRY * thread_p, BTREE_SCAN * bts);
@@ -781,7 +813,6 @@ extern int btree_get_unique_statistics (THREAD_ENTRY * thread_p, BTID * btid, lo
 extern int btree_get_unique_statistics_for_count (THREAD_ENTRY * thread_p, BTID * btid, long long *oid_cnt,
 						  long long *null_cnt, long long *key_cnt);
 extern int btree_get_stats (THREAD_ENTRY * thread_p, BTREE_STATS * stat_info_p, bool with_fullscan);
-extern int btree_get_pkey_btid (THREAD_ENTRY * thread_p, OID * cls_oid, BTID * pkey_btid);
 extern DISK_ISVALID btree_check_by_class_oid (THREAD_ENTRY * thread_p, OID * cls_oid, BTID * idx_btid);
 extern DISK_ISVALID btree_check_all (THREAD_ENTRY * thread_p);
 extern int btree_keyoid_checkscan_start (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CHECKSCAN * btscan);
@@ -959,10 +990,17 @@ extern unsigned int btree_hash_btid (void *btid, int hash_size);
 extern int btree_create_file (THREAD_ENTRY * thread_p, const OID * class_oid, int attrid, BTID * btid);
 extern int btree_initialize_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
 
-extern int btree_locate_key (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE * key, VPID * pg_vpid,
+extern int btree_locate_key (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE * key,
+			     const DOMAIN_KEY_BOUND * bound, DB_VALUE_COMPARE_RESULT equal_as, VPID * pg_vpid,
 			     INT16 * slot_id, PAGE_PTR * leaf_page_out, bool * found_p);
+extern int btree_locate_key_from_saved_leaf (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_VALUE * key,
+					     const LOG_LSA * leaf_lsa, VPID * leaf_vpid, PAGE_PTR * leaf_page,
+					     INT16 * slot_id, bool * leaf_unchanged, bool * found);
+extern int btree_ovf_locate_after_oid (THREAD_ENTRY * thread_p, BTID_INT * btid_int, const VPID * first_ovf_vpid,
+				       const OID * anchor, VPID * resume_vpid, int *resume_offset);
 /* exposed for parallel index scan key-comparison descent */
 extern int btree_search_nonleaf_page (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, DB_VALUE * key,
+				      const DOMAIN_KEY_BOUND * bound, DB_VALUE_COMPARE_RESULT equal_as,
 				      INT16 * slot_id, VPID * child_vpid, page_key_boundary * page_bounds);
 extern int btree_get_num_visible_from_leaf_and_ovf (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * leaf_record,
 						    int offset_after_key, LEAF_REC * leaf_info, int *max_visible_oids,
@@ -985,8 +1023,11 @@ extern int btree_read_record (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR
 			      BTREE_SCAN * bts);
 extern DB_VALUE_COMPARE_RESULT btree_compare_key (DB_VALUE * key1, DB_VALUE * key2, TP_DOMAIN * key_domain,
 						  int do_coercion, int total_order, int *start_colp);
-extern DB_VALUE_COMPARE_RESULT btree_compare_search_key (const BTID_INT * btid, DB_VALUE * key1, DB_VALUE * key2,
+extern DB_VALUE_COMPARE_RESULT btree_compare_search_key (const BTID_INT * btid, DB_VALUE * bound_key,
+							 const DOMAIN_KEY_BOUND * bound, DB_VALUE * key,
 							 int *start_colp);
+extern DB_VALUE_COMPARE_RESULT btree_compare_key_to_bound (const BTID_INT * btid, DB_VALUE * key, DB_VALUE * bound_key,
+							   const DOMAIN_KEY_BOUND * bound, int *start_colp);
 extern PERF_PAGE_TYPE btree_get_perf_btree_page_type (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
 
 extern void btree_dump_key (FILE * fp, const DB_VALUE * key);

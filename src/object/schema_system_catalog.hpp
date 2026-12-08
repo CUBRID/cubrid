@@ -24,29 +24,37 @@
 #ifndef _SCHEMA_SYSTEM_CATALOG_HPP_
 #define _SCHEMA_SYSTEM_CATALOG_HPP_
 
+#include <string>
 #include <string_view>
+#include <vector>
 
-#include "porting.h"
+struct sm_vclass_name_conflict
+{
+  std::string kind;
+  std::string owner;
+  std::string name;
+};
 
-extern EXPORT_IMPORT void catcls_init (void);
-extern EXPORT_IMPORT int catcls_install (void);
-extern EXPORT_IMPORT int catcls_rebuild_vclasses (void);
+int catcls_install (void);
+int sm_check_vclass_names (const char *query, const char *name_prefix,
+			   std::vector<sm_vclass_name_conflict> &conflicts);
+int catcls_check_vclass_names (std::vector<sm_vclass_name_conflict> &conflicts);
+int catcls_rebuild_vclasses (void);
 
-extern EXPORT_IMPORT bool sm_check_system_class_by_name (const std::string_view class_name);
+bool sm_check_system_class_by_name (const std::string_view class_name);
 
-extern EXPORT_IMPORT bool sm_is_system_class (const std::string_view name);
-extern EXPORT_IMPORT bool sm_is_system_vclass (const std::string_view name);
+bool sm_is_system_class (const std::string_view name);
+bool sm_is_system_vclass (const std::string_view name);
 
 #if defined (CS_MODE) || defined (SA_MODE)
 struct db_object;
 
-extern EXPORT_IMPORT int catcls_add_data_type (struct db_object *class_mop);
-extern EXPORT_IMPORT int catcls_add_charsets (struct db_object *class_mop);
-extern EXPORT_IMPORT int catcls_add_collations (struct db_object *class_mop);
+int catcls_add_collations (struct db_object *class_mop);
 #endif
 
 #if defined (SA_MODE)
-extern EXPORT_IMPORT int sm_mark_system_classes (void);
+int sm_mark_system_classes (void);
+int sm_drop_stale_system_vclasses (void);
 #endif
 
 #endif /* _SCHEMA_SYSTEM_CATALOG_HPP_ */

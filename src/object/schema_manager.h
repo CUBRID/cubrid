@@ -81,14 +81,16 @@ struct sm_constraint_info
   DB_CONSTRAINT_TYPE constraint_type;
   const char *comment;
   SM_INDEX_STATUS index_status;	// Used to save index_status in case of rebuild or moving the constraint
+  DB_DATETIME created_time;
+  DB_DATETIME updated_time;
 };
 
-extern ROOT_CLASS sm_Root_class;
+extern CUB_THREAD_LOCAL ROOT_CLASS sm_Root_class;
 
 extern const char TEXT_CONSTRAINT_PREFIX[];
 
-extern MOP sm_Root_class_mop;
-extern HFID *sm_Root_class_hfid;
+extern CUB_THREAD_LOCAL MOP sm_Root_class_mop;
+extern CUB_THREAD_LOCAL HFID *sm_Root_class_hfid;
 extern const char *sm_Root_class_name;
 
 extern int sm_finish_class (SM_TEMPLATE * template_, MOP * classmop);
@@ -111,7 +113,8 @@ extern char *sm_produce_constraint_name_tmpl (SM_TEMPLATE * tmpl, DB_CONSTRAINT_
 extern int sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 			      const char **att_names, const int *asc_desc, const int *attrs_prefix_length,
 			      int class_attributes, SM_PREDICATE_INFO * predicate_info, SM_FUNCTION_INFO * fi_info,
-			      const char *comment, SM_INDEX_STATUS index_status);
+			      const char *comment, SM_INDEX_STATUS index_status,
+			      const DB_DATETIME * created_time = NULL, const DB_DATETIME * updated_time = NULL);
 extern int sm_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool with_fullscan);
 extern int sm_drop_histogram (MOP classop, const char *attr_name);
 extern int sm_drop_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
@@ -130,6 +133,7 @@ extern int sm_mark_system_class (MOP classop, int on_or_off);
 extern int sm_is_system_class (MOP op);
 extern bool sm_is_reuse_oid_class (MOP op);
 extern int sm_check_reuse_oid_class (MOP op);
+extern bool sm_is_replication_class (MOP op);
 extern int sm_is_partitioned_class (MOP op);
 extern int sm_partitioned_class_type (DB_OBJECT * classop, int *partition_type, char *keyattr, MOP ** partitions);
 extern int sm_set_class_flag (MOP classop, SM_CLASS_FLAG flag, int onoff);
@@ -298,8 +302,10 @@ extern void sm_fee_resident_classes_virtual_query_cache (void);
 extern void sm_final (void);
 extern void sm_transaction_boundary (void);
 
+#if defined(SA_MODE)
 extern void sm_create_root (OID * rootclass_oid, HFID * rootclass_hfid);
-extern void sm_init (OID * rootclass_oid, HFID * rootclass_hfid);
+#endif
+extern void sm_init (OID * rootclass_oid, HFID * rootclass_hfid, bool is_sub);
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
 extern int sm_has_text_domain (DB_ATTRIBUTE * attributes, int check_all);
 #endif /* ENABLE_UNUSED_FUNCTION */
@@ -341,5 +347,7 @@ extern bool sm_is_index_visible (SM_CLASS_CONSTRAINT * constraint_list, BTID bti
 SM_DOMAIN *sm_domain_alloc ();
 void sm_domain_free (SM_DOMAIN * ptr);
 SM_DOMAIN *sm_domain_copy (SM_DOMAIN * ptr);
+
+extern int sm_update_class_timestamp (MOP classop);
 
 #endif /* _SCHEMA_MANAGER_H_ */

@@ -41,7 +41,10 @@
 #include "numeric_opfunc.h"	// SUM_ACC word accumulator
 #include "object_domain.h"
 #include "query_executor.h"
+#include "binaryheap.h"
 #include "px_scan_trace_handler.hpp"
+#include "px_worker_manager.hpp"
+#include "query_hash_join.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -57,12 +60,12 @@ namespace parallel_scan
   thread_local QFILE_TUPLE_RECORD result_handler<RESULT_TYPE::BUILDVALUE_OPT>::tl_tpl_buf;
   thread_local OR_BUF result_handler<RESULT_TYPE::BUILDVALUE_OPT>::tl_or_buf;
 
-  /* A function that sees a value has its accumulator domain from the setup before the first row
-   * (qexec_setup_parallel_aggregates); a worker neither resolves one nor falls back to its values:
-   * no domain here fails the unresolved-domain check (execution). */
-  /* A worker's list opens with the plan's domains (qdata_get_valptr_type_list): no column waits for a first tuple to
-   * type it - PX keeps session variable reads off (px_scan_checker) and resolve_domains resolves every other column.
-   * A variable column here fails the unresolved-domain check (execution). */
+  /* A function that sees a value has its accumulator domain from the worker's unpack of the compiler's plan
+   * (domain_plan_aggregate_accumulator); a worker neither resolves one nor falls back to its values: no domain here
+   * fails the unresolved-domain check. */
+  /* A worker's list opens with its columns' compiled domains (qdata_get_valptr_type_list): no column waits for a first
+   * tuple to type it - PX keeps session variable reads off (px_scan_checker) and XASL generation types every other
+   * column. A variable column here fails the unresolved-domain check (execution). */
   /* Whether a column of a worker's list has no domain; the first such column sets the unresolved-domain error
    * (ER_QPROC_DOMAIN_UNRESOLVED), which the caller moves to the leader. */
   static bool list_columns_unresolved (const qfile_tuple_value_type_list &type_list)
@@ -72,7 +75,7 @@ namespace parallel_scan
 	const TP_DOMAIN *domain = type_list.domp[i];
 	if (domain == NULL || domain_is_variable (domain))
 	  {
-	    (void) domain_unresolved_error ("", i, domain != NULL ? TP_DOMAIN_TYPE (domain) : DB_TYPE_NULL);
+	    (void) domain_unresolved_error (i, domain != NULL ? TP_DOMAIN_TYPE (domain) : DB_TYPE_NULL);
 	    return true;
 	  }
       }
@@ -91,10 +94,27 @@ namespace parallel_scan
       {
 	m_.orig_xasl = orig_xasl_tree_for_domain_resolve;
 	m_.active_results = parallelism;
-	m_.g_hash_eligible = (bool) orig_xasl_tree_for_domain_resolve->proc.buildlist.g_hash_eligible;
+	m_.is_hashbuild = (orig_xasl_tree_for_domain_resolve != nullptr
+			   && orig_xasl_tree_for_domain_resolve->type == HASHBUILD_PROC);
+	if (m_.is_hashbuild)
+	  {
+	    m_.g_hash_eligible = false;
+	    m_.gby_skip = false;
+	    m_.instnum_mode = parallel_scan::instnum_mode::NONE;
+	  }
+	else
+	  {
+	    m_.g_hash_eligible = (bool) orig_xasl_tree_for_domain_resolve->proc.buildlist.g_hash_eligible;
+	    m_.gby_skip = (orig_xasl_tree_for_domain_resolve->type == BUILDLIST_PROC
+			   && orig_xasl_tree_for_domain_resolve->spec_list != nullptr
+			   && orig_xasl_tree_for_domain_resolve->spec_list->indexptr != nullptr
+			   && orig_xasl_tree_for_domain_resolve->spec_list->indexptr->groupby_skip);
+	    /* the leader turned the hash off for a group by skip (qexec_execute_mainblock_internal ()) */
+	    assert (!m_.gby_skip || !m_.g_hash_eligible);
 
-	m_.instnum_mode = parallel_scan::detect_instnum_mode (orig_xasl_tree_for_domain_resolve,
-			  m_.rownum_col_indices, m_.instnum_draw);
+	    m_.instnum_mode = parallel_scan::detect_instnum_mode (orig_xasl_tree_for_domain_resolve,
+			      m_.rownum_col_indices, m_.instnum_draw);
+	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
@@ -138,6 +158,43 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_orig_vd (VAL_DESCR *orig_vd)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.orig_vd = orig_vd;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_worker_manager (void *worker_manager_p)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.worker_manager_p = worker_manager_p;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_hashbuild_append ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	assert (m_.is_hashbuild);
+	m_.hashbuild_append = true;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_instnum_seed (INT64 already_emitted)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.instnum_draw.seed (already_emitted);
+      }
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::read_initialize (THREAD_ENTRY *thread_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
@@ -177,6 +234,18 @@ namespace parallel_scan
 	      }
 	  }
 	m_.hgby_results.clear();
+	/* runs the leader did not adopt (a worker failed) */
+	for (QFILE_LIST_ID *list_id : m_.gby_runs)
+	  {
+	    qfile_destroy_list (thread_p, list_id);
+	    QFILE_FREE_AND_INIT_LIST_ID (list_id);
+	  }
+	m_.gby_runs.clear();
+	if (!m_.build_workers.empty ())
+	  {
+	    hjoin_px_build_workers_destroy (thread_p, m_.build_workers.data (), (int) m_.build_workers.size ());
+	    m_.build_workers.clear ();
+	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
@@ -224,13 +293,34 @@ namespace parallel_scan
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
 	tl.write_initialized = false;
+	tl.build_worker = nullptr;
 	tl.vd = vd;
+	if (m_.is_hashbuild)
+	  {
+	    tl.xasl = curr_xasl;
+	    struct hjoin_px_build_worker *w =
+		    hjoin_px_build_worker_create (thread_p, m_.orig_xasl, curr_xasl, m_query_id, m_.hashbuild_append,
+						  m_parallelism);
+	    if (w == nullptr)
+	      {
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return;
+	      }
+	    {
+	      std::lock_guard<std::mutex> lock (m_.writer_results_mutex);
+	      m_.build_workers.push_back (w);
+	    }
+	    tl.build_worker = w;
+	    tl.write_initialized = true;
+	    return;
+	  }
 	{
 	  std::lock_guard<std::mutex> lock (m_.writer_results_mutex);
 	  qfile_tuple_value_type_list type_list;
 	  int err_code = NO_ERROR;
 	  QFILE_LIST_ID *list_id;
-	  err_code = qdata_get_valptr_type_list (thread_p, outptr_list, &type_list, vd);
+	  err_code = qdata_get_valptr_type_list (thread_p, outptr_list, &type_list);
 	  if (err_code == NO_ERROR && list_columns_unresolved (type_list))
 	    {
 	      err_code = ER_QPROC_DOMAIN_UNRESOLVED;
@@ -246,7 +336,7 @@ namespace parallel_scan
 	      return;
 	    }
 	  list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id,
-				     QFILE_FLAG_ALL | QFILE_NOT_USE_MEMBUF | XASL_LIST_BACKWARD_FLAG (curr_xasl), NULL);
+				     QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF | XASL_LIST_BACKWARD_FLAG (curr_xasl), NULL);
 	  if (!list_id)
 	    {
 	      m_err_messages_p->move_top_error_message_to_this();
@@ -295,8 +385,7 @@ namespace parallel_scan
 	tl.agg_hash_state = HS_NONE;
 	if (m_.g_hash_eligible)
 	  {
-	    /* the worker aggregates into its own clone; its accumulator domains are its own state, which the setup
-	     * below makes anew (see the BUILDVALUE write_initialize) */
+	    /* the worker aggregates into its own clone, whose accumulator domains its unpack planned */
 	    if (qexec_alloc_agg_hash_context_buildlist_xasl (thread_p, curr_xasl, vd->xasl_state, true) != NO_ERROR)
 	      {
 		m_err_messages_p->move_top_error_message_to_this();
@@ -304,16 +393,18 @@ namespace parallel_scan
 		return;
 	      }
 	    tl.agg_hash_state = HS_ACCEPT_ALL;
-	    /* the clone's aggregates are set up from the plan resolutions it copied from the leader, before its first
-	     * row */
-	    if (qexec_setup_parallel_aggregates (curr_xasl, vd) != NO_ERROR)
+	    qdata_link_shared_accumulators (curr_xasl->proc.buildlist.g_agg_list, vd);
+	  }
+	if (m_.gby_skip)
+	  {
+	    /* the clone's accumulator domains were planned at its unpack, as the hash setup above */
+	    qdata_link_shared_accumulators (curr_xasl->proc.buildlist.g_agg_list, vd);
+	    if (qexec_gby_skip_open_worker (thread_p, curr_xasl, vd->xasl_state) != NO_ERROR)
 	      {
 		m_err_messages_p->move_top_error_message_to_this();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return;
 	      }
-	    /* the worker's partial list is written at its finalize: it takes its domains as the leader's does */
-	    qexec_setup_hash_aggregate_lists (vd, &curr_xasl->proc.buildlist);
 	  }
 	/* setup failure leaves curr_xasl->topn_items NULL; worker falls back to plain BUILDLIST and final ORDER BY+LIMIT runs on main's concat list_id via qexec_orderby_distinct_by_sorting. */
 	tl.is_topn = false;
@@ -339,9 +430,14 @@ namespace parallel_scan
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
 	int index;
+	tl.list_id_header_p = nullptr;
 	tl.tpl_buf.tpl = (char *)db_private_alloc (thread_p, DB_PAGESIZE);
 	if (tl.tpl_buf.tpl == nullptr)
 	  {
+	    if (er_errid () == NO_ERROR)
+	      {
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_PAGESIZE);
+	      }
 	    m_err_messages_p->move_top_error_message_to_this();
 	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	    return;
@@ -357,10 +453,69 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  QFILE_LIST_ID *result_handler<result_type>::gby_list ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	return tl.writer_result_p;
+      }
+    return nullptr;
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::gby_sync ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	if (tl.xasl != nullptr && tl.xasl->proc.buildlist.agg_hash_context != nullptr)
+	  {
+	    tl.agg_hash_state = tl.xasl->proc.buildlist.agg_hash_context->state;
+	  }
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  struct hjoin_px_build_worker *result_handler<result_type>::hashbuild_worker ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	return m_.is_hashbuild ? tl.build_worker : nullptr;
+      }
+    return nullptr;
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::write_finalize (THREAD_ENTRY *thread_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
+	if (m_.is_hashbuild)
+	  {
+	    bool has_error = (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT);
+	    if (tl.build_worker != nullptr)
+	      {
+		int ferr = hjoin_px_build_worker_finish (thread_p, tl.build_worker, has_error);
+		tl.build_worker = nullptr;
+		if (ferr != NO_ERROR)
+		  {
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		  }
+	      }
+	    tl.vd = nullptr;
+	    tl.xasl = nullptr;
+	    if (tl.write_initialized)
+	      {
+		tl.write_initialized = false;
+		std::lock_guard<std::mutex> lock (m_result_mutex);
+		m_.active_results--;
+		if (m_.active_results == 0)
+		  {
+		    m_result_cv.notify_all ();
+		  }
+	      }
+	    return;
+	  }
 	if (!tl.write_initialized)
 	  {
 	    /* write_initialize () stopped at an error and set the interrupt, so the reader no longer waits
@@ -381,6 +536,24 @@ namespace parallel_scan
 	      }
 	    tl.vd = nullptr;
 	    return;
+	  }
+
+	QFILE_LIST_ID **gby_runs = nullptr;
+	int gby_run_cnt = 0;
+	INT64 gby_rows = 0;
+	bool gby_append = false;
+	if (m_.gby_skip)
+	  {
+	    /* the last group goes to the worker's last run; the runs are handed over below */
+	    if (qexec_gby_skip_end_worker (thread_p, tl.xasl, &gby_runs, &gby_run_cnt, &gby_rows) != NO_ERROR)
+	      {
+		m_err_messages_p->move_top_error_message_to_this();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	      }
+	    else
+	      {
+		gby_append = true;
+	      }
 	  }
 
 	AGGREGATE_HASH_CONTEXT *context = tl.xasl->proc.buildlist.agg_hash_context;
@@ -431,13 +604,26 @@ namespace parallel_scan
 
 	  if (hash_aggregate_append)
 	    {
+	      AGGREGATE_HASH_CONTEXT *leader = m_.orig_xasl->proc.buildlist.agg_hash_context;
+
 	      m_.hgby_results.push_back (context->part_list_id);
 	      context->part_list_id = NULL;
+	      /* the keys this worker's table saw, for the leader's merge of the leftovers */
+	      if (leader != NULL)
+		{
+		  qdata_key_sketch_merge (leader->key_sketch, context->key_sketch);
+		  leader->key_sketch_partial |= (context->key_sketch_partial || context->state == HS_REJECT_ALL);
+		}
 	      /* a worker that read no rows neither kept nor gave up hashing */
 	      if (context->tuple_count > 0 && context->state > m_.hgby_state)
 		{
 		  m_.hgby_state = context->state;
 		}
+	    }
+	  if (gby_append)
+	    {
+	      m_.gby_runs.insert (m_.gby_runs.end (), gby_runs, gby_runs + gby_run_cnt);
+	      m_.gby_rows += gby_rows;
 	    }
 
 	  m_.active_results--;
@@ -455,7 +641,11 @@ namespace parallel_scan
 	    db_private_free_and_init (thread_p, tl.tpl_buf.tpl);
 	    tl.tpl_buf.size = 0;
 	  }
-	assert (tl.list_id_header_p != nullptr);
+	if (tl.list_id_header_p == nullptr)
+	  {
+	    /* write_initialize () failed before claiming a list_id_header slot */
+	    return;
+	  }
 	if (tl.list_id_header_p->m_list_id_p != nullptr)
 	  {
 	    qfile_close_list (thread_p, tl.list_id_header_p->m_list_id_p);
@@ -494,6 +684,12 @@ namespace parallel_scan
 	VPID next_vpid;
 	do
 	  {
+	    parallel_query::interrupt::interrupt_code code = m_interrupt_p->get_code ();
+	    if (code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+		&& code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
+	      {
+		break;
+	      }
 	    found = false;
 	    ended_count = 0;
 	    for (int i = 0; i < m_parallelism; i++)
@@ -579,25 +775,38 @@ namespace parallel_scan
       {
 	assert (list_id != nullptr);
 	assert (list_id->last_pgptr == nullptr);
-	if (list_id->tuple_cnt > 0)
+	if (error == NO_ERROR && list_id->tuple_cnt > 0)
 	  {
 	    if (tmp_merged_list == nullptr)
 	      {
 		tmp_merged_list = list_id;
+		continue;
 	      }
-	    else if (qfile_connect_list (thread_p, tmp_merged_list, list_id) != NO_ERROR)
+	    if (qfile_connect_list (thread_p, tmp_merged_list, list_id) == NO_ERROR)
 	      {
-		error = ER_FAILED;
+		continue;
 	      }
+	    /* a page fix fails once another job interrupted the transaction (CBRD-28416). No list is connected after a
+	     * failure, as px_merge_join does: a later connect would succeed over the error left set
+	     * (ASSERT_NO_ERROR_OR_INTERRUPTED () of qfile_connect_list ()) */
+	    error = ER_FAILED;
 	  }
-	else
-	  {
-	    qfile_destroy_list (thread_p, list_id);
-	    QFILE_FREE_AND_INIT_LIST_ID (list_id);
-	  }
-	list_id = nullptr;
+	/* an empty list, the one not chained and every one after it: lists is cleared below, so nothing else would
+	 * destroy them -- their count would stay on the main thread */
+	qfile_destroy_list (thread_p, list_id);
+	QFILE_FREE_AND_INIT_LIST_ID (list_id);
       }
     lists.clear();
+    if (error != NO_ERROR)
+      {
+	/* dest is left as it was: the merged list and the lists chained to it have no other owner */
+	if (tmp_merged_list != nullptr)
+	  {
+	    qfile_destroy_list (thread_p, tmp_merged_list);
+	    QFILE_FREE_AND_INIT_LIST_ID (tmp_merged_list);
+	  }
+	return error;
+      }
     if (tmp_merged_list != nullptr)
       {
 	if (dest->tuple_cnt > 0)
@@ -608,7 +817,10 @@ namespace parallel_scan
 	      }
 	    if (qfile_connect_list (thread_p, dest, tmp_merged_list) != NO_ERROR)
 	      {
+		/* not chained to dest: the merged list and the lists chained to it have no other owner */
 		error = ER_FAILED;
+		qfile_destroy_list (thread_p, tmp_merged_list);
+		QFILE_FREE_AND_INIT_LIST_ID (tmp_merged_list);
 	      }
 	  }
 	else
@@ -682,6 +894,44 @@ namespace parallel_scan
 	    }
 	}
 
+	if (m_.is_hashbuild)
+	  {
+	    auto *wm = static_cast<parallel_query::worker_manager *> (m_.worker_manager_p);
+	    /* Wait for all Wave B1 tasks to exit retire() so every reserved worker slot is available for Wave B2. */
+	    if (wm != nullptr)
+	      {
+		wm->wait_workers ();
+	      }
+	    int ferr = m_.hashbuild_append
+		       ? hjoin_px_build_leader_append (thread_p, m_.orig_xasl,
+			   m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+			   (int) m_.build_workers.size ())
+		       : hjoin_px_build_leader_finalize (thread_p, m_.orig_xasl,
+			   m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+			   (int) m_.build_workers.size (), m_.worker_manager_p);
+	    hjoin_px_build_workers_destroy (thread_p, m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+					    (int) m_.build_workers.size ());
+	    m_.build_workers.clear ();
+	    if (ferr != NO_ERROR)
+	      {
+		return S_ERROR;
+	      }
+	    return S_END;
+	  }
+
+	/* A partition read serially before this one left its rows in the leader's top-N heap, not in dest:
+	 * flush them into dest so they join the worker lists; the final ORDER BY then sorts the whole list. */
+	if (m_.orig_xasl->topn_items != nullptr && m_.orig_xasl->topn_items->heap->element_count > 0)
+	  {
+	    if (qexec_topn_tuples_to_list_id (thread_p, m_.orig_xasl, m_.orig_vd->xasl_state, false, NULL) != NO_ERROR)
+	      {
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return S_ERROR;
+	      }
+	    assert (m_.orig_xasl->topn_items == nullptr);
+	  }
+
 	/* Restamp by merged position. RENUMBER left the columns unnumbered; ATOMIC_DRAW put the number
 	 * each worker drew there, which is not where the row lands once the worker lists are chained -
 	 * serial guarantees the k-th returned row carries k, so the merge has to restore that. */
@@ -739,7 +989,21 @@ namespace parallel_scan
 	      }
 	  }
 
-	/* main heap empty under parallel concat; falls through to qexec_orderby_distinct_by_sorting on worker concat list_id at qexec_orderby_distinct:4049 (orderby_topnsort intentionally not set). */
+	if (m_.gby_skip)
+	  {
+	    /* the leader merges the runs when its scan ends (qexec_gby_skip_end ()) */
+	    if (qexec_gby_skip_adopt_runs (thread_p, m_.orig_xasl, m_.gby_runs.data (), (int) m_.gby_runs.size (),
+					   m_.gby_rows) != NO_ERROR)
+	      {
+		m_err_messages_p->move_top_error_message_to_this();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return S_ERROR;
+	      }
+	    m_.gby_runs.clear ();
+	    m_.gby_rows = 0;
+	  }
+
+	/* the leader's heap was flushed into dest above (or never got a row); falls through to qexec_orderby_distinct_by_sorting on the merged list_id at qexec_orderby_distinct (orderby_topnsort intentionally not set). */
 	qexec_clear_topn_items (thread_p, m_.orig_xasl);
 
 	return S_END;
@@ -769,6 +1033,12 @@ namespace parallel_scan
 		get_valid_read_spec ();
 		if (m_.current_read_spec == nullptr)
 		  {
+		    parallel_query::interrupt::interrupt_code code = m_interrupt_p->get_code ();
+		    if (code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
+			&& code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED)
+		      {
+			return S_ERROR;
+		      }
 		    return S_END;
 		  }
 	      }
@@ -885,7 +1155,30 @@ namespace parallel_scan
 	int err_code = NO_ERROR;
 	QPROC_TPLDESCR_STATUS status;
 
+	if (m_.is_hashbuild)
+	  {
+	    if (hjoin_px_build_worker_insert (thread_p, tl.build_worker, tl.xasl, tl.vd) != NO_ERROR)
+	      {
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return false;
+	      }
+	    return true;
+	  }
+
 	OUTPTR_LIST *input = (OUTPTR_LIST *)src;
+
+	if (m_.gby_skip)
+	  {
+	    /* aggregated by key record now: the row's output is neither evaluated nor written */
+	    if (qexec_gby_skip_worker_row (thread_p, tl.xasl, tl.vd->xasl_state) != NO_ERROR)
+	      {
+		m_err_messages_p->move_top_error_message_to_this();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return false;
+	      }
+	    return true;
+	  }
 
 	if (m_.instnum_mode == parallel_scan::instnum_mode::ATOMIC_DRAW)
 	  {
@@ -915,7 +1208,7 @@ namespace parallel_scan
 
 	prefetch (tl.writer_result_p, PREFETCH_WRITE, PREFETCH_CACHE_L1);
 
-	/* Each worker sizes against its own destination list, which opened with the plan's domains. */
+	/* Each worker sizes against its own destination list, which opened with its columns' compiled domains. */
 	status = qdata_generate_tuple_desc_for_valptr_list (thread_p, input, tl.vd, tl.writer_result_p);
 	if (unlikely (status == QPROC_TPLDESCR_FAILURE))
 	  {
@@ -1216,6 +1509,8 @@ namespace parallel_scan
 	    /* Non-order GROUP_CONCAT: re-home value only. value2 holds the separator
 	     * (metadata set on the main thread at init) and must NOT be re-homed --
 	     * cloning it leaks the separator buffer (mr_setval_char) on the txn heap. */
+	    /* the clone is sized to the string, and the freed buffer's address may come back */
+	    orig_agg_p->info.group_concat.capacity = 0;
 	    if (rehome_agg_value (thread_p, orig_agg_p->accumulator.value, dir) != NO_ERROR)
 	      {
 		return S_ERROR;
@@ -1390,7 +1685,23 @@ namespace parallel_scan
 	return S_ERROR;
       }
 
-    return rehome_agg_list (thread_p, agg_rehome_dir::RESTORE);
+    if (rehome_agg_list (thread_p, agg_rehome_dir::RESTORE) == S_ERROR)
+      {
+	return S_ERROR;
+      }
+
+    /* read_initialize () and the worker merge leave the lists closed, but a partitioned scan may scan its next
+     * partition serially on this thread and append to them. */
+    for (AGGREGATE_TYPE *orig_agg_p = m_orig_agg_list; orig_agg_p != NULL; orig_agg_p = orig_agg_p->next)
+      {
+	if (orig_agg_p->list_id != nullptr && orig_agg_p->list_id->tuple_cnt > 0
+	    && qfile_reopen_list_as_append_mode (thread_p, orig_agg_p->list_id) != NO_ERROR)
+	  {
+	    return S_ERROR;
+	  }
+      }
+
+    return S_END;
   }
 
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::read_finalize (THREAD_ENTRY *thread_p)
@@ -1414,7 +1725,7 @@ namespace parallel_scan
 	  {
 	    if (agg_node->option == Q_DISTINCT)
 	      {
-		int ls_flag = QFILE_FLAG_DISTINCT | QFILE_NOT_USE_MEMBUF;
+		int ls_flag = QFILE_FLAG_DISTINCT | QFILE_FLAG_NO_MEMBUF;
 		QFILE_TUPLE_VALUE_TYPE_LIST type_list;
 		type_list.type_cnt = 1;
 		type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
@@ -1439,7 +1750,7 @@ namespace parallel_scan
 	if constexpr (F == PT_MEDIAN || F == PT_PERCENTILE_CONT || F == PT_PERCENTILE_DISC)
 	  {
 	    /* GROUP_CONCAT(ORDER BY), MEDIAN, PERCENTILE_CONT/DISC: open list_id for value accumulation */
-	    int ls_flag = QFILE_FLAG_ALL | QFILE_NOT_USE_MEMBUF;
+	    int ls_flag = QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF;
 	    QFILE_TUPLE_VALUE_TYPE_LIST type_list;
 	    type_list.type_cnt = 1;
 	    type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
@@ -1466,7 +1777,7 @@ namespace parallel_scan
 	    if (agg_node->sort_list != NULL)
 	      {
 		/* GROUP_CONCAT(ORDER BY): open list_id for value accumulation */
-		int ls_flag = QFILE_FLAG_ALL | QFILE_NOT_USE_MEMBUF;
+		int ls_flag = QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF;
 		QFILE_TUPLE_VALUE_TYPE_LIST type_list;
 		type_list.type_cnt = 1;
 		type_list.domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *));
@@ -1476,8 +1787,7 @@ namespace parallel_scan
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		    return false;
 		  }
-		type_list.domp[0] = qexec_get_node_domain (tl_vd, agg_node->operands->value.domain,
-				    agg_node->operands->value.plan_item);
+		type_list.domp[0] = agg_node->operands->value.domain;
 		agg_node->list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id, ls_flag, agg_node->list_id);
 		db_private_free_and_init (thread_p, type_list.domp);
 		if (agg_node->list_id == nullptr)
@@ -1522,15 +1832,8 @@ namespace parallel_scan
     /* on allocation failure size 0 makes the first user grow the buffer through
      * db_private_realloc (), whose failure path already returns false */
     tl_tpl_buf.size = (tl_tpl_buf.tpl != nullptr) ? DB_PAGESIZE : 0;
-    /* set up from the plan resolutions the clone copied from the leader before its lists open (initialize_node). The
-     * accumulator domains are the worker's own state, set up anew: a clone from the pool the leaders use keeps none of
-     * the execution that used it last (CBRD-27484). */
-    if (qexec_setup_parallel_aggregates (tl_xasl_p, vd) != NO_ERROR)
-      {
-	m_err_messages_p->move_top_error_message_to_this ();
-	m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	return;
-      }
+    /* the clone's accumulator domains are its unpack's, which no execution changes (CBRD-27484) */
+    qdata_link_shared_accumulators (tl_xasl_p->proc.buildvalue.agg_list, vd);
     for (AGGREGATE_TYPE *agg_node = tl_xasl_p->proc.buildvalue.agg_list; agg_node != NULL; agg_node = agg_node->next)
       {
 	bool ok;
@@ -1623,17 +1926,16 @@ namespace parallel_scan
       DB_VALUE *db_value_p)
   {
     AGGREGATE_ACCUMULATOR *acc = &agg_node->accumulator;
-    AGGREGATE_ACCUMULATOR_DOMAIN *acc_dom = qexec_accumulator_domain (tl_vd, agg_node->plan_item);
+    AGGREGATE_ACCUMULATOR_DOMAIN *acc_dom = &agg_node->accumulator_domain;
 
-    /* the setup gives every function that sees a value its accumulator domain before the first row
-     * (qexec_setup_parallel_aggregates); a function without one sees only NULLs. MEDIAN, PERCENTILE_CONT/DISC and
-     * a GROUP_CONCAT with ORDER BY add their values to a list instead */
+    /* every function that sees a value has its accumulator domain from the unpack; a function without one sees only
+     * NULLs. MEDIAN, PERCENTILE_CONT/DISC and a GROUP_CONCAT with ORDER BY add their values to a list instead */
     if constexpr (F != PT_MEDIAN && F != PT_PERCENTILE_CONT && F != PT_PERCENTILE_DISC)
       {
 	if ((F != PT_GROUP_CONCAT || agg_node->sort_list == NULL)
 	    && (acc_dom->value_dom == NULL || acc_dom->value_dom == &tp_Null_domain))
 	  {
-	    (void) domain_unresolved_error ("", -1,
+	    (void) domain_unresolved_error (-1,
 					    agg_node->domain != NULL ? TP_DOMAIN_TYPE (agg_node->domain) : DB_TYPE_NULL);
 	    return false;
 	  }
@@ -1649,21 +1951,10 @@ namespace parallel_scan
 	if (acc->curr_cnt < 1
 	    || acc_dom->value_dom->type->cmpval (acc->value, db_value_p, 1, 1, NULL, coll_id) > 0)
 	  {
-	    DB_TYPE type = DB_VALUE_DOMAIN_TYPE (db_value_p);
 	    pr_clear_value (acc->value);
-	    if (TP_DOMAIN_TYPE (acc_dom->value_dom) != type)
+	    if (qdata_copy_to_accumulator (acc_dom, db_value_p, acc->value, false) != NO_ERROR)
 	      {
-		if (db_value_coerce (db_value_p, acc->value, acc_dom->value_dom) != NO_ERROR)
-		  {
-		    return false;
-		  }
-	      }
-	    else
-	      {
-		if (pr_clone_value (db_value_p, acc->value) != NO_ERROR)
-		  {
-		    return false;
-		  }
+		return false;
 	      }
 	  }
 	acc->curr_cnt++;
@@ -1674,21 +1965,10 @@ namespace parallel_scan
 	if (acc->curr_cnt < 1
 	    || acc_dom->value_dom->type->cmpval (acc->value, db_value_p, 1, 1, NULL, coll_id) < 0)
 	  {
-	    DB_TYPE type = DB_VALUE_DOMAIN_TYPE (db_value_p);
 	    pr_clear_value (acc->value);
-	    if (TP_DOMAIN_TYPE (acc_dom->value_dom) != type)
+	    if (qdata_copy_to_accumulator (acc_dom, db_value_p, acc->value, false) != NO_ERROR)
 	      {
-		if (db_value_coerce (db_value_p, acc->value, acc_dom->value_dom) != NO_ERROR)
-		  {
-		    return false;
-		  }
-	      }
-	    else
-	      {
-		if (pr_clone_value (db_value_p, acc->value) != NO_ERROR)
-		  {
-		    return false;
-		  }
+		return false;
 	      }
 	  }
 	acc->curr_cnt++;
@@ -1700,7 +1980,7 @@ namespace parallel_scan
 	 * qdata_aggregate_accumulator_to_accumulator (). acc->value retains the
 	 * first value so its domain information is preserved.
 	 */
-	if (SUM_ACC_IS_AGG_SUPPORTED_TYPE (DB_VALUE_DOMAIN_TYPE (db_value_p)))
+	if (acc_dom->accumulator_takes)
 	  {
 	    if (acc->curr_cnt < 1)
 	      {
@@ -1733,37 +2013,19 @@ namespace parallel_scan
 
 	if (acc->curr_cnt < 1)
 	  {
-	    DB_TYPE type = DB_VALUE_DOMAIN_TYPE (db_value_p);
 	    pr_clear_value (acc->value);
-	    if (TP_DOMAIN_TYPE (acc_dom->value_dom) != type)
+	    if (qdata_copy_to_accumulator (acc_dom, db_value_p, acc->value, false) != NO_ERROR)
 	      {
-		if (db_value_coerce (db_value_p, acc->value, acc_dom->value_dom) != NO_ERROR)
-		  {
-		    return false;
-		  }
-	      }
-	    else
-	      {
-		if (pr_clone_value (db_value_p, acc->value) != NO_ERROR)
-		  {
-		    return false;
-		  }
+		return false;
 	      }
 	  }
 	else
 	  {
-	    /* after the operand coercion the setup resolved for a value; a value a scope fixes is converted once
-	     * per scope, in the worker's own state. The setup fixed whether it is one, and the caller passes
-	     * no NULL. */
+	    /* after the operand coercion the unpack planned for a value; the caller passes no NULL */
 	    const DOMAIN_OPERAND_COERCION *operand_coercion = &acc_dom->operand_coercion;
-	    const DB_VALUE *const temporaries[2] =
-	    {
-	      NULL, acc_dom->temporary >= 0 ? qexec_execution_temporary (thread_p, tl_vd, acc_dom->temporary,
-		  operand_coercion->conv[1], operand_coercion->operand_domain[1], db_value_p) : NULL
-	    };
 	    if (qdata_coerce_arith_operands (T_ADD, operand_coercion->conv, operand_coercion->operand_domain,
 					     &operand_coercion->arith, acc->value, db_value_p, acc->value,
-					     acc_dom->value_dom, temporaries) != NO_ERROR)
+					     acc_dom->value_dom, operand_coercion->result) != NO_ERROR)
 	      {
 		return false;
 	      }
@@ -1777,14 +2039,23 @@ namespace parallel_scan
 	db_make_null (&coerced);
 	db_make_null (&squared);
 
-	if (tp_value_coerce (db_value_p, &coerced, acc_dom->value_dom) != DOMAIN_COMPATIBLE)
+	/* into DOUBLE with the converter the node planned for its argument's type, none for a DOUBLE */
+	const TP_VALUE_CONVERTER into_double = acc_dom->operand_coercion.conv[1];
+	if (into_double == NULL)
+	  {
+	    if (pr_clone_value (db_value_p, &coerced) != NO_ERROR)
+	      {
+		return false;
+	      }
+	  }
+	else if (tp_value_convert (into_double, acc_dom->value_dom, db_value_p, &coerced) != DOMAIN_COMPATIBLE)
 	  {
 	    pr_clear_value (&coerced);
 	    return false;
 	  }
 
 	/* two DOUBLEs by construction (domain_arith_double) */
-	if (qdata_arith_dbval (T_MUL, &domain_arith_double, &coerced, &coerced, &squared, acc_dom->value2_dom)
+	if (qdata_arith_dbval (T_MUL, &domain_arith_double, &coerced, &coerced, &squared, acc_dom->value2_dom, NULL)
 	    != NO_ERROR)
 	  {
 	    pr_clear_value (&coerced);
@@ -1800,7 +2071,7 @@ namespace parallel_scan
 	  }
 	else
 	  {
-	    if (qdata_arith_dbval (T_ADD, &domain_arith_double, acc->value, &coerced, acc->value, acc_dom->value_dom)
+	    if (qdata_arith_dbval (T_ADD, &domain_arith_double, acc->value, &coerced, acc->value, acc_dom->value_dom, NULL)
 		!= NO_ERROR)
 	      {
 		pr_clear_value (&coerced);
@@ -1808,7 +2079,7 @@ namespace parallel_scan
 		return false;
 	      }
 	    if (qdata_arith_dbval (T_ADD, &domain_arith_double, acc->value2, &squared, acc->value2,
-				   acc_dom->value2_dom) != NO_ERROR)
+				   acc_dom->value2_dom, NULL) != NO_ERROR)
 	      {
 		pr_clear_value (&coerced);
 		pr_clear_value (&squared);
@@ -1963,7 +2234,9 @@ namespace parallel_scan
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return false;
 	      }
-	    if (DB_VALUE_TYPE (pct_val_p) != DB_TYPE_DOUBLE)
+	    /* XASL generation casts the ratio to DOUBLE: a NULL is the value without its type */
+	    assert (DB_IS_NULL (pct_val_p) || DB_VALUE_TYPE (pct_val_p) == DB_TYPE_DOUBLE);
+	    if (DB_IS_NULL (pct_val_p))
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
 		m_err_messages_p->move_top_error_message_to_this ();
@@ -2028,11 +2301,9 @@ namespace parallel_scan
 	if (agg_list->operand_prog_state == 1)
 	  {
 	    operand_prog = (EXPR_PROG *) agg_list->operand_prog;
-	    if (!expr_prog_signature_ok (operand_prog, tl_vd, EXPR_PROG_EXEC_STAMP (tl_vd))
-		|| !expr_prog_share_current (operand_prog, agg_list->operand_prog_share_spec))
+	    if (!expr_prog_share_current (operand_prog, agg_list->operand_prog_share_spec))
 	      {
-		/* different bind types than the program was specialized for, or the scan filter
-		 * whose slots it reads was recompiled: recompile */
+		/* the scan filter whose slots it reads was recompiled: recompile */
 		expr_prog_free (operand_prog);
 		free_and_init (agg_list->operand_prog_idx);
 		agg_list->operand_prog = NULL;
@@ -2144,8 +2415,10 @@ namespace parallel_scan
 	    continue;
 	  }
 
+	/* interpolation funcs must cast the value to the function domain first, so accumulate_node handles them */
 	if (agg_node->option == Q_DISTINCT
-	    && agg_node->function != PT_MIN && agg_node->function != PT_MAX)
+	    && agg_node->function != PT_MIN && agg_node->function != PT_MAX
+	    && !QPROC_IS_INTERPOLATION_FUNC (agg_node))
 	  {
 	    /* DISTINCT inserts only the first operand (the aggregated value) into the
 	     * distinct list file. Additional operands (e.g. the GROUP_CONCAT separator)
@@ -2284,7 +2557,10 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    free_and_init (list_id_p);
+		    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		     * the clear of cur_agg_p->list_id below only drops the descriptor */
+		    qfile_destroy_list (thread_p, list_id_p);
+		    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 		  }
 		qfile_clear_list_id (cur_agg_p->list_id);
 		return;
@@ -2349,7 +2625,10 @@ namespace parallel_scan
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		free_and_init (list_id_p);
+		/* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		 * the clear of cur_agg_p->list_id below only drops the descriptor */
+		qfile_destroy_list (thread_p, list_id_p);
+		QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 	      }
 	    qfile_clear_list_id (cur_agg_p->list_id);
 	  }
@@ -2418,7 +2697,10 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this ();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    free_and_init (list_id_p);
+		    /* the copy is counted in m_qlist_count and holds the worker's temp file, which nothing else destroys:
+		     * the clear of cur_agg_p->list_id below only drops the descriptor */
+		    qfile_destroy_list (thread_p, list_id_p);
+		    QFILE_FREE_AND_INIT_LIST_ID (list_id_p);
 		  }
 		qfile_clear_list_id (cur_agg_p->list_id);
 	      }
@@ -2461,6 +2743,7 @@ namespace parallel_scan
 	      }
 	    else
 	      {
+		orig_agg_p->info.group_concat.capacity = 0;
 		if (pr_clone_value (cur_agg_p->accumulator.value, orig_agg_p->accumulator.value) != NO_ERROR)
 		  {
 		    db_change_private_heap (thread_p, prev_heap_id);
@@ -2498,11 +2781,9 @@ namespace parallel_scan
     else
       {
 	HL_HEAPID prev_heap_id = db_change_private_heap (thread_p, 0);
-	/* the worker's state holds the leader's aggregate's domains under the same execution domain index: the worker
-	 * set its clone up from the resolutions it copied from the leader, as the leader did before its scan */
 	int err = qdata_aggregate_accumulator_to_accumulator (thread_p, &orig_agg_p->accumulator,
-		  qexec_accumulator_domain (tl_vd, orig_agg_p->plan_item), orig_agg_p->function,
-		  qexec_get_node_domain (tl_vd, orig_agg_p->domain, orig_agg_p->plan_item), &cur_agg_p->accumulator);
+		  &orig_agg_p->accumulator_domain, orig_agg_p->function, orig_agg_p->domain,
+		  &cur_agg_p->accumulator);
 	db_change_private_heap (thread_p, prev_heap_id);
 	if (err != NO_ERROR)
 	  {
@@ -2557,12 +2838,6 @@ namespace parallel_scan
 		}
 	      break;
 	    }
-
-	  /* the leader set its aggregates up before its scan from the resolutions its workers copied from it
-	   * (qexec_setup_aggregate_domains, qexec_setup_parallel_aggregates), so a worker has no domain to hand back */
-	  assert (! (qexec_node_operand_type (tl_vd, orig_agg_p->opr_dbtype, orig_agg_p->plan_item) == DB_TYPE_VARIABLE
-		     && qexec_node_operand_type (tl_vd, cur_agg_p->opr_dbtype, cur_agg_p->plan_item)
-		     != DB_TYPE_VARIABLE));
 
 	  switch (orig_agg_p->function)
 	    {
