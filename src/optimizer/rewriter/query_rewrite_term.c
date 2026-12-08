@@ -2768,7 +2768,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	  arg2->info.host_var.bind_copy = true;
 	}
 
-      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL
+      if (arg2->node_type == PT_HOST_VAR && arg2->info.host_var.pads_to == NULL && col == NULL
+	  && arg1->type_enum != PT_TYPE_MAYBE && arg1->type_enum != PT_TYPE_NONE
 	  && (parser->flag.is_generating_merge_xasl
 	      || (parser->host_var_derived_from != NULL && !parser->flag.host_var_derive_later)))
 	{
@@ -2777,7 +2778,8 @@ qo_reduce_equality_terms (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE ** wh
 	   * makes none. The copy would hand its context the value of its position - as the user bound it, or as the
 	   * comparison's rule cast converted it: substr (c, ?, 1) with NUMERIC 1 or '1' failed where the column it
 	   * stands for is INTEGER. The copy reads the value as the column's type, converted by the server, whatever
-	   * type each execution binds */
+	   * type each execution binds. A derived table's constant column (select ? k) is the bind itself and has no
+	   * type of its own to read it as: its copies stay as they are */
 	  if (!copy_arg2)
 	    {
 	      if ((temp = parser_copy_tree (parser, arg2)) == NULL)
