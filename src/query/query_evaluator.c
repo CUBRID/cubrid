@@ -1040,7 +1040,7 @@ static DB_LOGICAL
 eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID * list_id, REL_OP rel_operator,
 		       const DOMAIN_COMPARE * compare, const val_descr * vd, XASL_NODE * subquery)
 {
-  HASH_LOOKUP *lookup;
+  HASH_LOOKUP_CURSOR cursor;
   bool has_null_key;
   DB_VALUE *list_val;
   SCAN_CODE qp_scan;
@@ -1063,7 +1063,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
 
   /* Step 2: the hash; the first lookup of an execution of the subquery makes it, and a PX scan made it before its
    * workers started (eval_hash_lookup_prepare ()) */
-  if (hash_lookup_get (thread_p, subquery, list_id, compare, &lookup) != NO_ERROR)
+  if (hash_lookup_get (thread_p, subquery, list_id, compare, &cursor) != NO_ERROR)
     {
       return V_ERROR;
     }
@@ -1075,7 +1075,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
     }
 
   /* no hash table, or an item with no hash key */
-  if (lookup == NULL || !hash_lookup_start (lookup, compare, item, &has_null_key))
+  if (cursor.table == NULL || !hash_lookup_start (&cursor, compare, item, &has_null_key))
     {
       return eval_some_list_eval (thread_p, item, list_id, rel_operator, compare, vd);
     }
@@ -1083,7 +1083,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
   /* Step 3: the list values of the item's hash key; with no equal one the result is UNKNOWN for a list that holds a
    * NULL, as eval_some_list_eval () finds it, and FALSE otherwise: the hash table leaves the NULLs out */
   res = has_null_key ? V_UNKNOWN : V_FALSE;
-  while ((qp_scan = hash_lookup_next (thread_p, lookup, &list_val)) == S_SUCCESS)
+  while ((qp_scan = hash_lookup_next (thread_p, &cursor, &list_val)) == S_SUCCESS)
     {
       read_keys++;
 
@@ -1100,7 +1100,7 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
     }
 
   /* Step 4: on every way out of the loop: the last value's decompressed string is freed */
-  hash_lookup_end (thread_p, lookup);
+  hash_lookup_end (thread_p, &cursor);
 
   /* Step 5: the trace; the lookup's hash key found list values when it gave any */
   if (on_trace)
@@ -1190,7 +1190,7 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
   const ALSM_EVAL_TERM *et_alsm;
   QFILE_LIST_ID *list_id;
   EVAL_ELEMENTS elements;
-  HASH_LOOKUP *lookup;
+  HASH_LOOKUP_CURSOR cursor;
 
   if (subquery == NULL)
     {
@@ -1229,7 +1229,7 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
 
   /* Step 3: build the hash */
   eval_resolved_elements (et_alsm, &elements);
-  return hash_lookup_get (thread_p, subquery, list_id, elements.all, &lookup);
+  return hash_lookup_get (thread_p, subquery, list_id, elements.all, &cursor);
 }
 
 /*

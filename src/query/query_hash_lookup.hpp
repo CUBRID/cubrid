@@ -29,6 +29,8 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "dbtype_def.h"
+#include "query_hash_join.h"
+#include "query_list.h"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 #include "tsc_timer.h"
@@ -36,9 +38,22 @@
 
 struct DOMAIN_COMPARE;
 struct qfile_list_id;
+struct hash_lookup_table;
 
-typedef struct hash_lookup HASH_LOOKUP;
+typedef struct hash_lookup_cursor HASH_LOOKUP_CURSOR;
 typedef struct hash_lookup_stat HASH_LOOKUP_STATS;
+
+/* one lookup's walk of the table (hash_lookup_get () to hash_lookup_end ()), on the stack of the thread that looks up:
+ * the table it reads is shared by the subquery's node and the PX scan workers' clones of it */
+struct hash_lookup_cursor
+{
+  const struct hash_lookup_table *table;	/* NULL: no hash table, the caller reads the list */
+  const QFILE_TUPLE_VALUE_TYPE_LIST *type_list;	/* the list's, which the table's tuples have */
+  unsigned int hash_key;	/* the item's hash key (hash_lookup_start ()) */
+  HJOIN_HT_ITER iter;		/* the table's tuples of that hash key */
+  QFILE_TUPLE_RECORD tuple_record;	/* the tuple the last hash_lookup_next () found */
+  DB_VALUE value;		/* that tuple's list value */
+};
 
 /* the trace of a list subquery's hash (query_hash_lookup.cpp), cleared for each execution as ORDERBY_STATS is */
 struct hash_lookup_stat
@@ -59,8 +74,8 @@ struct hash_lookup_stat
  * concern: a term's subquery and the node that evaluates the term (stx_alloc_hash_lookup_info ()) */
 struct hash_lookup_info
 {
-  struct hash_lookup *lookup;	/* the subquery's hash, made by the first lookup of an execution
-				 * (query_hash_lookup.cpp) */
+  struct hash_lookup_table *table;	/* the subquery's hash, made by the first lookup of an execution
+					 * (query_hash_lookup.cpp); NULL: none yet */
   ALSM_EVAL_TERM *term;		/* the ALL/SOME term that reads the subquery's list, set as the term is unpacked: a PX
 				 * scan builds the hash of a subquery whose list can get one before its workers start
 				 * (eval_hash_lookup_prepare ()) */
@@ -83,13 +98,13 @@ extern bool hash_lookup_comparable (const DOMAIN_COMPARE *compare);
 
 /* each lookup: the hash, built by the first lookup of an execution */
 extern int hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, qfile_list_id *list_id,
-			    const DOMAIN_COMPARE *compare, HASH_LOOKUP **lookup);
+			    const DOMAIN_COMPARE *compare, HASH_LOOKUP_CURSOR *cursor);
 
 /* the list values of one item, through the hash */
-extern bool hash_lookup_start (HASH_LOOKUP *lookup, const DOMAIN_COMPARE *compare, const DB_VALUE *item,
+extern bool hash_lookup_start (HASH_LOOKUP_CURSOR *cursor, const DOMAIN_COMPARE *compare, const DB_VALUE *item,
 			       bool *has_null_key);
-extern SCAN_CODE hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup, DB_VALUE **value);
-extern void hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP *lookup);
+extern SCAN_CODE hash_lookup_next (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor, DB_VALUE **value);
+extern void hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor);
 
 /* a PX scan: the term whose hash the leader builds before its workers start, and a worker's clone of the subquery:
  * the leader's table, lent and given back */
