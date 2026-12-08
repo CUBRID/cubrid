@@ -2950,6 +2950,8 @@ struct pt_name_info
 #define PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL 131072	/* name in group by/having/order by of a static SQL, not resolved
 							 * by name binding. it is resolved as an alias or converted to
 							 * a host variable after the alias resolution */
+#define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
+						 * the remote table's columns. no name in the statement binds to it */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
