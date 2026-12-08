@@ -21796,7 +21796,7 @@ qexec_remove_duplicates_for_replace (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * s
 				     PRUNING_CONTEXT * pcontext, int *removed_count)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  heap_pending_record pending (thread_p);
   /* *INDENT-ON* */
   RECDES new_recdes;
   int i = 0;
@@ -22027,7 +22027,7 @@ qexec_oid_of_duplicate_key_update (THREAD_ENTRY * thread_p, HEAP_SCANCACHE ** pr
 				   RECDES * unique_recdes_p, int op_type)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  heap_pending_record pending (thread_p);
   /* *INDENT-ON* */
   RECDES recdes;
   int i = 0;

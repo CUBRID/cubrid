@@ -357,7 +357,10 @@ namespace cubmem
 
   extensible_block::~extensible_block ()
   {
-    m_allocator->m_dealloc_f (m_block);
+    if (m_block.ptr != NULL)
+      {
+	m_allocator->m_dealloc_f (m_block);
+      }
   }
 
   void
@@ -386,7 +389,14 @@ namespace cubmem
   void
   extensible_block::freemem ()
   {
-    m_allocator->m_dealloc_f (m_block);
+    if (m_block.ptr != NULL)
+      {
+	m_allocator->m_dealloc_f (m_block);
+      }
+    else
+      {
+	m_block.dim = 0;
+      }
   }
 
   char *
