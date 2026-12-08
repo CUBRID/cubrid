@@ -508,6 +508,8 @@ namespace parallel_scan
 	    if (m_handlers_initialized)
 	      {
 		m_pre_execution_info->record_pre_execution_info (xptr->header.id, xptr);
+		/* qexec_clear_xasl () frees the dptr lists first; a scan stopped by an error holds a page of one */
+		scan_end_scan (&thread_ref, &xptr->curr_spec->s_id);
 	      }
 
 	  }
