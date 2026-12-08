@@ -3640,15 +3640,8 @@ pt_split_hash_attrs (PARSER_CONTEXT * parser, TABLE_INFO * table_info, PT_NODE *
 	      save_next = node->next;
 	      node->next = NULL;
 
-	      /* besides '=', the hash join terms include a RANGE of one equality range (expr_is_mergable ()),
-	       * whose right part is the bound of the range */
 	      arg1 = node->info.expr.arg1;
-	      arg2 = node->info.expr.arg2;
-	      if (node->info.expr.op == PT_RANGE)
-		{
-		  assert (arg2 != NULL && arg2->or_next == NULL && arg2->info.expr.op == PT_BETWEEN_EQ_NA);
-		  arg2 = arg2->info.expr.arg1;
-		}
+	      arg2 = pt_eq_right_part (node);
 	      assert (arg1 != NULL && arg2 != NULL);
 
 	      UINTPTR spec_id[2], spec_id2[2];
@@ -14709,7 +14702,6 @@ pt_to_single_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bo
 		  int *multi_col_pos)
 {
   PT_NODE *lhs, *rhs, *tmp, *midx_key;
-  PT_OP_TYPE op_type;
   REGU_VARIABLE *regu_var;
   int i, pos;
 
@@ -14724,21 +14716,10 @@ pt_to_single_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bo
       /* If nterms > 1, then it should be multi-column index and all term_exprs[0 .. nterms - 1] are equality
        * expression. (Even though nterms == 1, it can be multi-column index.) */
 
-      /* op type, LHS side and RHS side of this term expression */
-      op_type = term_exprs[i]->info.expr.op;
+      /* LHS side and RHS side of this term expression; incidentally we may have a term with only one range left out
+       * by pt_to_index_info(), which semantically is the same as PT_EQ */
       lhs = term_exprs[i]->info.expr.arg1;
-      rhs = term_exprs[i]->info.expr.arg2;
-
-      /* incidentally we may have a term with only one range left out by pt_to_index_info(), which semantically is the
-       * same as PT_EQ */
-      if (op_type == PT_RANGE)
-	{
-	  assert (PT_IS_EXPR_NODE_WITH_OPERATOR (rhs, PT_BETWEEN_EQ_NA));
-	  assert (rhs->or_next == NULL);
-
-	  /* has only one range */
-	  rhs = rhs->info.expr.arg1;
-	}
+      rhs = pt_eq_right_part (term_exprs[i]);
 
       regu_var = pt_to_regu_variable (parser, rhs, UNBOX_AS_VALUE);
       if (regu_var == NULL)

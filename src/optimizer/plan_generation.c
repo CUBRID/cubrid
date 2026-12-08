@@ -2609,20 +2609,12 @@ gen_outer (QO_ENV * env, QO_PLAN * plan, BITSET * subqueries, XASL_NODE * inner_
 		    if (bitset_intersects (&temp_segs, &((outer->info)->projected_segs)))
 		      {
 			left = pt_left_part (pt_expr);
-			rght = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && rght != NULL)
-			  {
-			    rght = rght->info.expr.arg1;
-			  }
+			rght = pt_eq_right_part (pt_expr);
 		      }
 		    else
 		      {
 			rght = pt_left_part (pt_expr);
-			left = pt_right_part (pt_expr);
-			if (pt_expr->info.expr.op == PT_RANGE && left != NULL)
-			  {
-			    left = left->info.expr.arg1;
-			  }
+			left = pt_eq_right_part (pt_expr);
 		      }
 
 		    if (!pt_is_name_node (left))
@@ -3223,15 +3215,8 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
 	      goto error_exit;
 	    }
 
-	  /* besides '=', the mergeable terms include a RANGE of one equality range (expr_is_mergable ()),
-	   * whose right part is the bound of the range */
 	  lhs = pt_left_part (term_expr);
-	  rhs = pt_right_part (term_expr);
-	  if (term_expr->info.expr.op == PT_RANGE)
-	    {
-	      assert (rhs != NULL && rhs->or_next == NULL && rhs->info.expr.op == PT_BETWEEN_EQ_NA);
-	      rhs = rhs->info.expr.arg1;
-	    }
+	  rhs = pt_eq_right_part (term_expr);
 	  BITSET_CLEAR (temp_segs);
 	  qo_expr_segs (env, lhs, &temp_segs);
 

@@ -5346,11 +5346,7 @@ qo_mjoin_input_sorted (QO_PLAN * input, QO_EQCLASS * order, BITSET * join_terms,
 	}
       else
 	{
-	  side = pt_right_part (expr);
-	  if (expr->info.expr.op == PT_RANGE && side != NULL)
-	    {
-	      side = side->info.expr.arg1;
-	    }
+	  side = pt_eq_right_part (expr);
 	}
 
       if (side == NULL || !pt_is_name_node (side))
@@ -5472,11 +5468,7 @@ qo_mjoin_terms_are_names (QO_ENV * env, BITSET * join_terms)
 	  return false;
 	}
 
-      rhs = pt_right_part (expr);
-      if (expr->info.expr.op == PT_RANGE && rhs != NULL)
-	{
-	  rhs = rhs->info.expr.arg1;
-	}
+      rhs = pt_eq_right_part (expr);
 
       if (!pt_is_name_node (pt_left_part (expr)) || rhs == NULL || !pt_is_name_node (rhs))
 	{
@@ -13037,15 +13029,8 @@ qo_can_hash_terms (QO_ENV * env, BITSET * terms)
 	  return false;
 	}
 
-      /* besides '=', the mergeable terms include a RANGE of one equality range (expr_is_mergable ()),
-       * whose right part is the bound of the range */
       PT_NODE *left_part = expr->info.expr.arg1;
-      PT_NODE *right_part = expr->info.expr.arg2;
-      if (expr->info.expr.op == PT_RANGE)
-	{
-	  assert (right_part->or_next == NULL && right_part->info.expr.op == PT_BETWEEN_EQ_NA);
-	  right_part = right_part->info.expr.arg1;
-	}
+      PT_NODE *right_part = pt_eq_right_part (expr);
 
       /* an OBJECT's values are OIDs on the server */
       const TP_DOMAIN *domain[2] = {

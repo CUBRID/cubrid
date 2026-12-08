@@ -2447,6 +2447,26 @@ pt_right_part (const PT_NODE * node)
 }
 
 /*
+ * pt_eq_right_part () - returns the right part of an equality term: arg2 of '=', or the bound of a RANGE of one
+ *			 equality range, which the optimizer takes as '=' (qo_is_equi_join_term (), expr_is_mergable ())
+ *   return:
+ *   node(in):
+ */
+PT_NODE *
+pt_eq_right_part (const PT_NODE * node)
+{
+  PT_NODE *right = pt_right_part (node);
+
+  if (right != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_RANGE)
+    {
+      assert (right->or_next == NULL && PT_IS_EXPR_NODE_WITH_OPERATOR (right, PT_BETWEEN_EQ_NA));
+      right = right->info.expr.arg1;
+    }
+
+  return right;
+}
+
+/*
  * pt_get_end_path_node () -
  *   return: the original name node at the end of a path expression
  *   node(in):
