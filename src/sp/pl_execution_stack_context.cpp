@@ -282,15 +282,14 @@ namespace cubpl
   }
 
   int
-  execution_stack::check_call_deadline ()
+  execution_stack::check_interrupt ()
   {
     session *sess = get_session ();
-    if (sess == nullptr || !sess->is_call_deadline_passed ())
+    if (sess == nullptr || (!sess->is_call_deadline_passed () && !sess->is_interrupted ()))
       {
 	return NO_ERROR;
       }
 
-    sess->set_interrupt (ER_INTERRUPTED);
     return interrupt_handler ();
   }
 

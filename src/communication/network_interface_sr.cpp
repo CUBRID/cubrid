@@ -12407,9 +12407,8 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   /* 2) invoke */
   cubpl::executor executor (sig);
 
-  /* The client query timeout bounds the whole CALL. A nested CALL keeps the deadline of the outermost one, and it is
-   * restored before the stack is destroyed, because an expired deadline left on an idle session would interrupt the
-   * next CALL. */
+  /* The client query timeout bounds the whole CALL. A nested CALL keeps the deadline of the outermost one and gives the
+   * previous value back when it ends. */
   cubpl::session *session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
   INT64 outer_deadline = 0;
   bool is_interrupted = false;
