@@ -764,6 +764,220 @@ TEST_F (OosSqlCrud, NullFixedValueReplacesBoundValueInReusedSlot)
     }
 }
 
+TEST_F (OosSqlCrud, GroupedReadLargeOosAndAttributeCounts)
+{
+  for (int n :
+       {
+	       17, 33
+       })
+    {
+      SCOPED_TRACE (n);
+      std::string create = "CREATE TABLE t_oos_crud (id INT";
+      std::string values = "1";
+      std::string null_values = "2";
+      std::string predicate;
+      std::string lengths;
+      for (int i = 0; i < n; ++i)
+	{
+	  const std::string column = "c" + std::to_string (i);
+	  const char ch = static_cast<char> ('a' + (i % 26));
+	  const std::string literal = "'" + std::string (80, ch) + "'";
+	  create += ", " + column + " VARCHAR(80) STORAGE FORCE_OUTLINE";
+	  values += ", " + literal;
+	  null_values += ", " + std::string (i % 3 == 0 ? "NULL" : literal);
+	  predicate += (i ? " AND " : "") + column + " = " + literal;
+	  lengths += (i ? " + COALESCE(LENGTH(" : "COALESCE(LENGTH(") + column + "), 0)";
+	}
+      ASSERT_GE (exec_sql ((create + ")").c_str ()), 0);
+      ASSERT_GE (exec_sql (("INSERT INTO t_oos_crud VALUES (" + values + "), (" + null_values + ")").c_str ()), 0);
+      ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+      int count = 0;
+      ASSERT_EQ (fetch_single_int (("SELECT COUNT(*) FROM t_oos_crud WHERE " + predicate).c_str (), &count), NO_ERROR);
+      EXPECT_EQ (count, 1);
+
+      bridge_oos_debug_counters_reset ();
+      int total_length = 0;
+      ASSERT_EQ (fetch_single_int (("SELECT SUM(" + lengths + ") FROM t_oos_crud").c_str (), &total_length), NO_ERROR);
+      const int null_cols = (n + 2) / 3;
+      EXPECT_EQ (total_length, 80 * (2 * n - null_cols));
+      const oos_debug_counters counters = bridge_oos_debug_counters_get ();
+      EXPECT_EQ (counters.read_many_calls, 2ULL);
+
+      ASSERT_GE (exec_sql ("DROP TABLE t_oos_crud"), 0);
+      ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+    }
+}
+
+TEST_F (OosSqlCrud, OosBufferReuseAcrossRowTransitionsAndTypes)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_crud ("
+		       "id INT, "
+		       "vb1 BIT VARYING, "
+		       "vb2 BIT VARYING, "
+		       "vc VARCHAR(32000), "
+		       "ch CHAR(32) STORAGE FORCE_OUTLINE, "
+		       "seq SEQUENCE(VARCHAR), "
+		       "js JSON STORAGE FORCE_OUTLINE"
+		       ")"),
+	     0);
+
+  // Scan traverses: multi-chunk OOS -> empty -> inline/unaligned bit -> NULL -> large grow -> small shrink -> compressed.
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_crud VALUES "
+		       "(1, REPEAT(X'AB', 20000), REPEAT(X'CD', 5000), REPEAT('xy', 4000), 'alpha', "
+		       "{'one', 'two'}, '{\"k\": 1, \"arr\": [1,2,3]}'), "
+		       "(2, X'', B'10101', '', 'beta', {'three'}, '{\"k\": 2}'), "
+		       "(3, REPEAT(X'12', 120), REPEAT(X'34', 10), 'short_inline', NULL, {'zero'}, NULL), "
+		       "(4, NULL, NULL, NULL, 'gamma', NULL, '{\"k\": 4}'), "
+		       "(5, REPEAT(X'EF', 26000), REPEAT(X'56', 18000), REPEAT('ABCD', 6000), 'delta', "
+		       "{'a', 'b', 'c'}, '{\"k\": 5, \"nested\": {\"x\": true}}'), "
+		       "(6, REPEAT(X'78', 4200), B'1', REPEAT('Z', 300), 'epsilon', {'last'}, '{\"k\": 6}')"),
+	     0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  const char *checks[] =
+  {
+    "SELECT SUM(COALESCE(BIT_LENGTH(vb1), -1)) FROM t_oos_crud",
+    "SELECT SUM(COALESCE(BIT_LENGTH(vb1), 0) + COALESCE(BIT_LENGTH(vb2), 0) + COALESCE(CHAR_LENGTH(vc), 0)) "
+    "FROM t_oos_crud",
+    "SELECT COUNT(*) FROM t_oos_crud WHERE "
+    "(id = 1 AND vb1 = CAST(REPEAT(X'AB', 20000) AS BIT VARYING) "
+    "AND vb2 = CAST(REPEAT(X'CD', 5000) AS BIT VARYING) "
+    "AND vc = REPEAT('xy', 4000) AND TRIM(ch) = 'alpha' AND seq = {'one', 'two'} "
+    "AND JSON_PRETTY(js) = JSON_PRETTY('{\"k\": 1, \"arr\": [1,2,3]}')) "
+    "OR (id = 2 AND vb1 = X'' AND vb2 = B'10101' AND vc = '' AND TRIM(ch) = 'beta' "
+    "AND seq = {'three'} AND JSON_PRETTY(js) = JSON_PRETTY('{\"k\": 2}')) "
+    "OR (id = 3 AND vb1 = CAST(REPEAT(X'12', 120) AS BIT VARYING) "
+    "AND vb2 = CAST(REPEAT(X'34', 10) AS BIT VARYING) AND vc = 'short_inline' "
+    "AND ch IS NULL AND seq = {'zero'} AND js IS NULL) "
+    "OR (id = 4 AND vb1 IS NULL AND vb2 IS NULL AND vc IS NULL AND TRIM(ch) = 'gamma' "
+    "AND seq IS NULL AND JSON_PRETTY(js) = JSON_PRETTY('{\"k\": 4}')) "
+    "OR (id = 5 AND vb1 = CAST(REPEAT(X'EF', 26000) AS BIT VARYING) "
+    "AND vb2 = CAST(REPEAT(X'56', 18000) AS BIT VARYING) "
+    "AND vc = REPEAT('ABCD', 6000) AND TRIM(ch) = 'delta' AND seq = {'a', 'b', 'c'} "
+    "AND JSON_PRETTY(js) = JSON_PRETTY('{\"k\": 5, \"nested\": {\"x\": true}}')) "
+    "OR (id = 6 AND vb1 = CAST(REPEAT(X'78', 4200) AS BIT VARYING) "
+    "AND vb2 = B'1' AND vc = REPEAT('Z', 300) "
+    "AND TRIM(ch) = 'epsilon' AND seq = {'last'} AND JSON_PRETTY(js) = JSON_PRETTY('{\"k\": 6}'))"
+  };
+  const int expected[] =
+  {
+    (20000 + 120 + 26000 + 4200) * 8 + 0 - 1,
+    (20000 + 5000 + 120 + 10 + 26000 + 18000 + 4200) * 8 + 5 + 1 + 8000 + 12 + 24000 + 300,
+    6
+  };
+
+  for (int pass = 0; pass < 3; ++pass)
+    {
+      for (size_t i = 0; i < sizeof (checks) / sizeof (checks[0]); ++i)
+	{
+	  int actual = 0;
+	  ASSERT_EQ (fetch_single_int (checks[i], &actual), NO_ERROR) << "pass " << pass << " check " << i;
+	  EXPECT_EQ (actual, expected[i]) << "pass " << pass << " check " << i;
+	}
+    }
+}
+
+TEST_F (OosSqlCrud, ReusedOosBufferCleansUpAfterError)
+{
+  ASSERT_GE (exec_sql ("CREATE TABLE t_oos_crud (id INT, vb1 BIT VARYING STORAGE FORCE_OUTLINE, "
+		       "vb2 BIT VARYING, vc VARCHAR(32000))"),
+	     0);
+  ASSERT_GE (exec_sql ("INSERT INTO t_oos_crud VALUES "
+		       "(1, REPEAT(X'AA', 16000), REPEAT(X'BB', 16000), REPEAT('M', 16000)), "
+		       "(2, REPEAT(X'CC', 4000), B'101', NULL), "
+		       "(3, REPEAT(X'DD', 12000), REPEAT(X'EE', 12000), REPEAT('N', 12000))"),
+	     0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+
+  OID class_oid;
+  std::vector<row_image> captured;
+  ASSERT_NO_FATAL_FAILURE (capture_row_images ("t_oos_crud", class_oid, captured));
+  ASSERT_EQ (captured.size (), 3u);
+
+  auto *thread = thread_get_thread_entry_info ();
+  DB_OBJECT *cls = db_find_class ("t_oos_crud");
+  ASSERT_NE (cls, nullptr);
+  const char *names[] = { "id", "vb1", "vb2", "vc" };
+  ATTR_ID ids[4];
+  for (int i = 0; i < 4; ++i)
+    {
+      ids[i] = db_attribute_id (db_get_attribute (cls, names[i]));
+    }
+
+  std::vector<row_image> by_id (3);
+  {
+    HEAP_CACHE_ATTRINFO id_attrs;
+    ASSERT_EQ (heap_attrinfo_start (thread, &class_oid, 1, ids, &id_attrs), NO_ERROR);
+    scope_exit end_id_attrs ([&] ()
+    {
+      heap_attrinfo_end (thread, &id_attrs);
+    });
+    for (row_image &img : captured)
+      {
+	RECDES rec = img.recdes ();
+	ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &rec, &id_attrs), NO_ERROR);
+	const int id = db_get_int (heap_attrinfo_access (ids[0], &id_attrs));
+	ASSERT_GE (id, 1);
+	ASSERT_LE (id, 3);
+	by_id[static_cast<size_t> (id - 1)] = img;
+      }
+  }
+
+  // Test both 1-OOS scalar read and multi-OOS grouped read, ending on a corrupted OOS stub.
+  for (int ncols :
+       {
+	       2, 4
+       })
+    {
+      SCOPED_TRACE (ncols);
+      HEAP_CACHE_ATTRINFO attrs;
+      ASSERT_EQ (heap_attrinfo_start (thread, &class_oid, ncols, ids, &attrs), NO_ERROR);
+      scope_exit end_attrs ([&] ()
+      {
+	heap_attrinfo_end (thread, &attrs);
+      });
+
+      RECDES r0 = by_id[0].recdes ();
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r0, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 1);
+      int bits = 0;
+      ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
+      EXPECT_EQ (bits, 16000 * 8);
+
+      RECDES r1 = by_id[1].recdes ();
+      ASSERT_EQ (heap_attrinfo_read_dbvalues_without_oid (thread, &r1, &attrs), NO_ERROR);
+      EXPECT_EQ (db_get_int (heap_attrinfo_access (ids[0], &attrs)), 2);
+      ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[1], &attrs), &bits), nullptr);
+      EXPECT_EQ (bits, 4000 * 8);
+      if (ncols == 4)
+	{
+	  ASSERT_NE (db_get_bit (heap_attrinfo_access (ids[2], &attrs), &bits), nullptr);
+	  EXPECT_EQ (bits, 3);
+	  EXPECT_TRUE (DB_IS_NULL (heap_attrinfo_access (ids[3], &attrs)));
+	}
+
+      // Corrupt vb1's OOS stub payload inside a local copy so the OOS read fails cleanly after buffer reuse.
+      row_image bad = by_id[2];
+      RECDES r2 = bad.recdes ();
+      const int loc = attrs.values[1].last_attrepr->location;
+      const int header = OR_HEADER_SIZE (r2.data);
+      int start_entry = 0;
+      int end_entry = 0;
+      ASSERT_EQ (heap_recdes_get_var_offset_entry (&r2, loc, &start_entry), NO_ERROR);
+      ASSERT_EQ (heap_recdes_get_var_offset_entry (&r2, loc + 1, &end_entry), NO_ERROR);
+      ASSERT_TRUE (OR_IS_OOS (start_entry));
+      const int start_off = OR_GET_VAR_OFFSET (start_entry);
+      const int end_off = OR_GET_VAR_OFFSET (end_entry);
+      ASSERT_GT (end_off, start_off);
+      ASSERT_LE (header + end_off, r2.length);
+      memset (r2.data + header + start_off, 0x7F, static_cast<size_t> (end_off - start_off));
+
+      EXPECT_NE (heap_attrinfo_read_dbvalues_without_oid (thread, &r2, &attrs), NO_ERROR);
+      er_clear ();
+    }
+}
+
 int
 main (int argc, char **argv)
 {

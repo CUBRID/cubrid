@@ -909,14 +909,22 @@ static int heap_attrvalue_read_oos (RECDES * recdes, HEAP_ATTRVALUE * value, OR_
 static int heap_attrvalue_point_variable (RECDES * recdes, const HEAP_REC_LAYOUT * layout,
                                           HEAP_CACHE_ATTRINFO * attr_info, OR_ATTRIBUTE * attrepr, RECDES * raw,
                                           bool *is_oos);
+static void heap_attrvalue_clear_if_needed (HEAP_ATTRVALUE * value, const OR_ATTRIBUTE * expected_attrepr);
 static int heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attrepr, RECDES * raw,
 						bool copy_raw);
 static int heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINFO * attr_info,
                                 const HEAP_REC_LAYOUT *layout, const heap_pending_record *pending = nullptr,
-                                const RECDES *prefetched_oos = nullptr);
+                                int prefetched_oos_len = 0);
 static int heap_attrinfo_read_dbvalues_loop (RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_info,
                                              const HEAP_REC_LAYOUT *layout, const heap_pending_record *pending,
-                                             cubbase::span<const RECDES> payloads = {});
+                                             cubbase::span<const int> oos_lengths = {});
+static int heap_attrinfo_read_dbvalues_oos_grouped (THREAD_ENTRY * thread_p, RECDES * recdes,
+						  HEAP_CACHE_ATTRINFO * attr_info, const HEAP_REC_LAYOUT * layout,
+						  const heap_pending_record * pending) __attribute__ ((noinline));
+static int heap_attrinfo_read_dbvalues_oos_grouped_large (THREAD_ENTRY * thread_p, RECDES * recdes,
+							HEAP_CACHE_ATTRINFO * attr_info,
+							const HEAP_REC_LAYOUT * layout,
+							const heap_pending_record * pending) __attribute__ ((noinline));
 static int heap_attrinfo_read_dbvalues_with_oos_prefetch (THREAD_ENTRY * thread_p, RECDES * recdes,
 							  HEAP_CACHE_ATTRINFO * attr_info,
                                 const heap_pending_record *pending = nullptr, int header_size = -1);
@@ -11992,6 +12000,8 @@ heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, int request
       value->read_attrepr = NULL;
       value->lazy_always_eager = false;
       value->rd_attrepr = NULL;	/* decoding plan resolved on the first record */
+      value->oos_buf = NULL;
+      value->oos_buf_cap = 0;
     }
 
   /*
@@ -12378,6 +12388,14 @@ heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info)
 
   if (attr_info->values)
     {
+      for (int i = 0; i < attr_info->num_values; i++)
+	{
+	  if (attr_info->values[i].oos_buf != NULL)
+	    {
+	      db_private_free_and_init (thread_p, attr_info->values[i].oos_buf);
+	      attr_info->values[i].oos_buf_cap = 0;
+	    }
+	}
       db_private_free_and_init (thread_p, attr_info->values);
     }
   OID_SET_NULL (&attr_info->class_oid);
@@ -12690,7 +12708,7 @@ heap_recdes_read_var_offsets (const RECDES * recdes, const char *var_table, int 
     }
   const int table_bytes = recdes->length - (int) (var_table - recdes->data);
   if (recdes->length < OR_MVCC_MIN_HEADER_SIZE || table_bytes < 0 || location < 0
-      || location > table_bytes / offset_size - (next_entry_out != NULL ? 2 : 1))
+      || location > (table_bytes >> (offset_size >> 1)) - (next_entry_out != NULL ? 2 : 1))
     {
       return ER_FAILED;
     }
@@ -12947,6 +12965,76 @@ heap_attrvalue_point_variable (RECDES * recdes, const HEAP_REC_LAYOUT * layout, 
 }
 
 /*
+ * heap_attrvalue_clear_if_needed () - Clear an attribute slot's DB_VALUE only if it may own heap memory.
+ *
+ *   A slot whose previous content was decoded under expected_attrepr for a type whose value
+ *   is inline in DB_VALUE (!rd_owns_memory), or for a bit/character type whose buffers were
+ *   not separately allocated (!need_clear, plus !compressed_need_clear for CHAR/VARCHAR), holds
+ *   no owned pointer to release; the immediately following decode or domain_init overwrites it.
+ */
+/* *INDENT-OFF* */
+STATIC_INLINE __attribute__ ((ALWAYS_INLINE)) void
+heap_attrvalue_clear_if_needed (HEAP_ATTRVALUE * value, const OR_ATTRIBUTE * expected_attrepr)
+/* *INDENT-ON* */
+{
+  if (value->state == HEAP_UNINIT_ATTRVALUE || heap_attrvalue_can_skip_clear (value, expected_attrepr))
+    {
+      return;
+    }
+
+  (void) pr_clear_value (&value->dbvalue);
+}
+
+/*
+ * heap_attrvalue_ensure_oos_buf () - Ensure value->oos_buf can hold at least needed_size bytes.
+ *
+ *   Clears any prior DB_VALUE first so that reallocating or overwriting oos_buf cannot leave
+ *   a dangling pointer in value->dbvalue even if a later OOS read fails.
+ */
+int
+heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, int needed_size)
+{
+  assert (value != NULL && needed_size > 0);
+
+  if (value->state != HEAP_UNINIT_ATTRVALUE)
+    {
+      heap_attrvalue_clear_if_needed (value, value->read_attrepr);
+      value->state = HEAP_UNINIT_ATTRVALUE;
+    }
+
+  if (needed_size <= value->oos_buf_cap)
+    {
+      return NO_ERROR;
+    }
+
+  int new_cap = needed_size;
+  if (value->oos_buf_cap > 0)
+    {
+      const int max_half = INT_MAX / 2;
+      const int doubled = (value->oos_buf_cap <= max_half) ? (value->oos_buf_cap * 2) : INT_MAX;
+      if (doubled > new_cap)
+	{
+	  new_cap = doubled;
+	}
+    }
+
+  char *new_buf = (char *) db_private_alloc (thread_p, (size_t) new_cap);
+  if (new_buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) new_cap);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if (value->oos_buf != NULL)
+    {
+      db_private_free_and_init (thread_p, value->oos_buf);
+    }
+  value->oos_buf = new_buf;
+  value->oos_buf_cap = new_cap;
+  return NO_ERROR;
+}
+
+/*
  * heap_attrvalue_transform_to_dbvalue () -
  *
  *   return: NO_ERROR
@@ -12967,15 +13055,8 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 
   rv = NO_ERROR;
 
-  /* Clear/decache if old exists.  A slot whose previous content was produced by this same
-   * decode path, for a type that keeps its whole value inside the DB_VALUE, holds nothing
-   * to release -- the value-producing read below overwrites it entirely.  Any other state
-   * (a writer's value, a type that can carry a pointer) still goes through the clear. */
-  if (value->state != HEAP_UNINIT_ATTRVALUE
-      && !(value->state == HEAP_READ_ATTRVALUE && value->rd_attrepr == attrepr && !value->rd_owns_memory))
-    {
-      (void) pr_clear_value (&value->dbvalue);
-    }
+  /* Clear/decache if old value may hold owned memory. */
+  heap_attrvalue_clear_if_needed (value, attrepr);
 
   /* make the dbvalue according to the disk data value */
   if (raw->data == NULL)
@@ -12988,7 +13069,7 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	}
       value->state = HEAP_READ_ATTRVALUE;
     }
-  else if (value->rd_attrepr == attrepr && value->rd_readval != NULL)
+  else if (value->rd_attrepr == attrepr && value->rd_readval != NULL && !copy_raw)
     {
       /* type-fixed kernel resolved with the decoding plan: same stores as the generic
        * handler, none of its per-row scaffolding */
@@ -13145,6 +13226,67 @@ heap_attr_readval_date (DB_VALUE * out, const char *disk, int size, const OR_ATT
   return NO_ERROR;
 }
 
+static int
+heap_attr_readval_varbit (DB_VALUE * out, const char *disk, int size, const OR_ATTRIBUTE * attrepr)
+{
+  int precision = attrepr->domain->precision;
+  if (precision == DB_DEFAULT_PRECISION || precision == 0)
+    {
+      precision = DB_MAX_VARBIT_PRECISION;
+    }
+
+  if (unlikely (size == 0))
+    {
+      return db_value_domain_init (out, DB_TYPE_VARBIT, precision, 0);
+    }
+
+  if (size >= 0 && unlikely (size < 1))
+    {
+      return ER_FAILED;
+    }
+
+  int bit_len;
+  const char *payload;
+  const unsigned char b0 = (unsigned char) disk[0];
+  if (b0 < 0xFF)
+    {
+      bit_len = (int) b0;
+      payload = disk + 1;
+    }
+  else
+    {
+      if (size >= 0 && unlikely (size < 1 + OR_INT_SIZE))
+	{
+	  return ER_FAILED;
+	}
+      bit_len = OR_GET_INT (disk + 1);
+      payload = disk + 1 + OR_INT_SIZE;
+    }
+
+  if (unlikely (bit_len < 0) || (size >= 0 && unlikely ((int) (payload - disk) + BITS_TO_BYTES (bit_len) > size)))
+    {
+      return ER_FAILED;
+    }
+
+  out->domain.general_info.type = DB_TYPE_VARBIT;
+  out->domain.char_info.length = precision;
+  out->domain.char_info.collation_id = 0;
+  out->domain.general_info.is_null =
+    (unlikely (bit_len == 0) && prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING)) ? 1 : 0;
+  out->need_clear = false;
+  out->data.ch.info.style = MEDIUM_STRING;
+  out->data.ch.info.is_max_string = false;
+  out->data.ch.info.compressed_need_clear = false;
+  out->data.ch.info.codeset = INTL_CODESET_RAW_BITS;
+  out->data.ch.medium.codeset = INTL_CODESET_RAW_BITS;
+  out->data.ch.medium.size = bit_len;
+  out->data.ch.medium.length = -1;
+  out->data.ch.medium.buf = payload;
+  out->data.ch.medium.compressed_buf = NULL;
+  out->data.ch.medium.compressed_size = DB_NOT_YET_COMPRESSED;
+  return NO_ERROR;
+}
+
 /*
  * heap_attrvalue_resolve_plan () - resolve the per-record constants of an attribute
  *   value(in/out): the attribute value slot
@@ -13196,6 +13338,12 @@ heap_attrvalue_resolve_plan (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attrepr)
 	  break;
 	}
     }
+  else if (attrepr->is_fixed == 0 && attrepr->domain != NULL && attrepr->type == DB_TYPE_VARBIT
+	   && (attrepr->domain->precision == DB_DEFAULT_PRECISION
+	       || (attrepr->domain->precision >= 0 && attrepr->domain->precision <= DB_MAX_VARBIT_PRECISION)))
+    {
+      value->rd_readval = heap_attr_readval_varbit;
+    }
 
   /* Types whose whole value lives inside the DB_VALUE never hand it a pointer to release.
    * Character data is decoded without copying (data_readval is called with copy = false),
@@ -13230,42 +13378,50 @@ heap_attrvalue_resolve_plan (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attrepr)
 }
 
 /*
- * heap_attrvalue_read_oos () - Resolve one OOS attribute and convert it to a DB_VALUE.
+ * heap_attrvalue_read_oos () - Resolve one OOS attribute into value->oos_buf and convert it to a DB_VALUE.
  *   return: NO_ERROR, or the Resolve or conversion error
  *   recdes(in): Instance record descriptor holding the OOS reference
  *   value(in/out): Disk value attribute information
  *   attrepr(in): The attribute structure
  *   pending(in): Pending record that retains the OOS values, or NULL
- *
- * Note: Out of line so the one-page scratch stays off the frames of the record loops that
- *   inline heap_attrvalue_read ().
  */
 static int
 heap_attrvalue_read_oos (RECDES * recdes, HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attrepr,
 			 const heap_pending_record * pending)
 {
-  RECDES raw = { -1, -1, REC_UNKNOWN, NULL };
-  bool oos_owned_buffer = false;
-  /* OOS Resolve uses scratch up to one I/O page and allocates larger values. */
-  char oos_scratch_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
-  char *oos_scratch = PTR_ALIGN (oos_scratch_buf, MAX_ALIGNMENT);
+  heap_oos_value_ref oos_ref;
+  int oos_len = 0;
   int error;
+  THREAD_ENTRY *thread_p;
 
-  error = heap_attrvalue_read_oos_inline (recdes, attrepr->location, &raw, oos_scratch, IO_MAX_PAGE_SIZE,
-					  &oos_owned_buffer, pending);
+  /* *INDENT-OFF* */
+  error = heap_oos_value_ref::decode (*recdes, attrepr->location, oos_ref, pending);
+  /* *INDENT-ON* */
   if (error != NO_ERROR)
     {
       return error;
     }
 
-  error = heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, oos_owned_buffer);
-  /* TODO: revisit when dbvalue supports zero-copy to OOS and a PEEK mode lands. */
-  if (oos_owned_buffer && raw.data != oos_scratch)
+  oos_len = (int) oos_ref.length ();
+  thread_p = thread_get_thread_entry_info ();
+
+  error = heap_attrvalue_ensure_oos_buf (thread_p, value, oos_len);
+  if (error != NO_ERROR)
     {
-      recdes_free_data_area (&raw);
+      return error;
     }
 
-  return error;
+  /* *INDENT-OFF* */
+  error = oos_ref.read_into (thread_p, oos_buffer (value->oos_buf, (std::size_t) oos_len));
+  /* *INDENT-ON* */
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+
+  RECDES raw = { oos_len, value->oos_buf_cap, REC_UNKNOWN, value->oos_buf };
+  return heap_attrvalue_transform_to_dbvalue (value, attrepr, &raw, false);
 }
 
 /*
@@ -13276,12 +13432,12 @@ heap_attrvalue_read_oos (RECDES * recdes, HEAP_ATTRVALUE * value, OR_ATTRIBUTE *
  *   attr_info(in/out): The attribute information structure
  *   layout(in): Layout derived from recdes, or NULL to derive it here
  *   pending(in): Pending record that retains the OOS values, or NULL
- *   prefetched_oos(in): OOS payload already resolved by a grouped read, or NULL
+ *   prefetched_oos_len(in): byte length of OOS payload already resolved into value->oos_buf, or 0
  */
 /* *INDENT-OFF* */
 STATIC_INLINE __attribute__ ((ALWAYS_INLINE)) int
 heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINFO * attr_info,
-		     const HEAP_REC_LAYOUT * layout, const heap_pending_record * pending, const RECDES * prefetched_oos)
+		     const HEAP_REC_LAYOUT * layout, const heap_pending_record * pending, int prefetched_oos_len)
 /* *INDENT-ON* */
 
 {
@@ -13304,7 +13460,7 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
   if (recdes == NULL || recdes->data == NULL || value->read_attrepr == NULL || value->attr_type == HEAP_SHARED_ATTR
       || value->attr_type == HEAP_CLASS_ATTR)
     {
-      assert (prefetched_oos == NULL);
+      assert (prefetched_oos_len == 0);
       /* Either the attribute is a shared or class attr, or the attribute */
       /* does not exist in this disk representation, or we do not have    */
       /* the disk object (recdes), get default value if any...            */
@@ -13336,14 +13492,18 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
 	}
       if (attrepr->is_fixed != 0)
 	{
-	  assert (prefetched_oos == NULL);
+	  assert (prefetched_oos_len == 0);
 	  heap_attrvalue_point_fixed (layout, attrepr, &raw, value->rd_disk_size);
 	}
-      else if (prefetched_oos != NULL)
+      else if (prefetched_oos_len > 0)
 	{
-	  assert (prefetched_oos->data != NULL);
-	  raw = *prefetched_oos;
-	  copy_raw = true;
+	  assert (value->oos_buf != NULL);
+	  raw.length = prefetched_oos_len;
+	  raw.area_size = value->oos_buf_cap;
+	  raw.data = value->oos_buf;
+	  /* value->oos_buf is owned by attr_info and lives until the next OOS read on this slot
+	   * or heap_attrinfo_end (), matching inline PEEK semantics without a second copy. */
+	  copy_raw = false;
 	}
       else
 	{
@@ -13367,21 +13527,17 @@ heap_attrvalue_read (RECDES * recdes, HEAP_ATTRVALUE * value, HEAP_CACHE_ATTRINF
 STATIC_INLINE __attribute__ ((ALWAYS_INLINE)) int
 heap_attrinfo_read_dbvalues_loop (RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_info,
 				 const HEAP_REC_LAYOUT * layout, const heap_pending_record * pending,
-				 cubbase::span<const RECDES> payloads)
+				 cubbase::span<const int> oos_lengths)
 /* *INDENT-ON* */
 
 {
   int i, ret;
 
-  assert (payloads.empty () || payloads.size () == (size_t) attr_info->num_values);
+  assert (oos_lengths.empty () || oos_lengths.size () == (size_t) attr_info->num_values);
   for (i = 0; i < attr_info->num_values; i++)
     {
-      const RECDES *prefetched_oos = NULL;
-      if (!payloads.empty () && payloads[i].data != NULL)
-	{
-	  prefetched_oos = &payloads[i];
-	}
-      ret = heap_attrvalue_read (recdes, &attr_info->values[i], attr_info, layout, pending, prefetched_oos);
+      const int prefetched_oos_len = oos_lengths.empty ()? 0 : oos_lengths[i];
+      ret = heap_attrvalue_read (recdes, &attr_info->values[i], attr_info, layout, pending, prefetched_oos_len);
       if (ret != NO_ERROR)
 	{
 	  return ret;
@@ -13391,13 +13547,76 @@ heap_attrinfo_read_dbvalues_loop (RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_in
   return NO_ERROR;
 }
 
+/* *INDENT-OFF* */
+static int
+heap_attrinfo_read_dbvalues_oos_grouped_large (THREAD_ENTRY * thread_p, RECDES * recdes,
+					       HEAP_CACHE_ATTRINFO * attr_info, const HEAP_REC_LAYOUT * layout,
+					       const heap_pending_record * pending)
+{
+  std::vector<int> large_oos_lens;
+  try
+    {
+      large_oos_lens.resize ((size_t) attr_info->num_values, 0);
+    }
+  catch (std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) attr_info->num_values * sizeof (int));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  cubbase::span<int> oos_lengths (large_oos_lens.data (), large_oos_lens.size ());
+  bool grouped_applied = false;
+  int ret = heap_oos_read_grouped_payloads (thread_p, recdes, attr_info, layout, oos_lengths,
+					    &grouped_applied, pending);
+  if (ret == NO_ERROR)
+    {
+      cubbase::span<const int> loop_lengths;
+      if (grouped_applied)
+	{
+	  loop_lengths = cubbase::span<const int> (oos_lengths.data (), oos_lengths.size ());
+	}
+      ret = heap_attrinfo_read_dbvalues_loop (recdes, attr_info, layout, pending, loop_lengths);
+    }
+  return ret;
+}
+
+static int
+heap_attrinfo_read_dbvalues_oos_grouped (THREAD_ENTRY * thread_p, RECDES * recdes,
+					 HEAP_CACHE_ATTRINFO * attr_info, const HEAP_REC_LAYOUT * layout,
+					 const heap_pending_record * pending)
+{
+  constexpr int SMALL_OOS_LENS_CAP = 32;
+  if (unlikely (attr_info->num_values > SMALL_OOS_LENS_CAP))
+    {
+      return heap_attrinfo_read_dbvalues_oos_grouped_large (thread_p, recdes, attr_info, layout, pending);
+    }
+
+  int small_oos_lens[SMALL_OOS_LENS_CAP];
+  cubbase::span<int> oos_lengths (small_oos_lens, (size_t) attr_info->num_values);
+  bool grouped_applied = false;
+  int ret = heap_oos_read_grouped_payloads (thread_p, recdes, attr_info, layout, oos_lengths,
+					    &grouped_applied, pending);
+  if (ret == NO_ERROR)
+    {
+      cubbase::span<const int> loop_lengths;
+      if (grouped_applied)
+	{
+	  loop_lengths = cubbase::span<const int> (oos_lengths.data (), oos_lengths.size ());
+	}
+      ret = heap_attrinfo_read_dbvalues_loop (recdes, attr_info, layout, pending, loop_lengths);
+    }
+  return ret;
+}
+/* *INDENT-ON* */
+
 /*
  * heap_attrinfo_read_dbvalues_with_oos_prefetch () - Shared read loop used by the public DB_VALUE read
  *   entry points after representation recache.
  *
  *   OOS payload prefetch is delegated to heap_oos.cpp. Dispatch is explicit by requested OOS
- *   cardinality: 0 or 1 keeps the per-attribute loop and its stack-scratch fast path; >= 2 uses
- *   grouped Resolve.
+ *   cardinality: 0 or 1 keeps the per-attribute loop; >= 2 uses grouped Resolve directly into
+ *   each attribute slot's reusable oos_buf.
  */
 /* *INDENT-OFF* */
 STATIC_INLINE __attribute__ ((ALWAYS_INLINE)) int
@@ -13414,31 +13633,12 @@ heap_attrinfo_read_dbvalues_with_oos_prefetch (THREAD_ENTRY * thread_p, RECDES *
       layoutp = &layout;
     }
 
-  if (recdes == NULL || recdes->data == NULL || !heap_recdes_contains_oos (recdes))
+  if (recdes == NULL || recdes->data == NULL || attr_info->num_values < 2 || !heap_recdes_contains_oos (recdes))
     {
       return heap_attrinfo_read_dbvalues_loop (recdes, attr_info, layoutp, pending);
     }
 
-/* *INDENT-OFF* */
-  std::vector <RECDES> oos_payloads;	/* grouped-prefetched OOS payloads; not a cardinality signal */
-/* *INDENT-ON* */
-  bool grouped_applied = false;
-  int ret;
-
-  ret = heap_oos_read_grouped_payloads (thread_p, recdes, attr_info, oos_payloads, &grouped_applied, pending);
-  if (ret == NO_ERROR)
-    {
-/* *INDENT-OFF* */
-      cubbase::span<const RECDES> payloads;
-      if (grouped_applied)
-	{
-	  payloads = cubbase::span<const RECDES> (oos_payloads.data (), oos_payloads.size ());
-	}
-      ret = heap_attrinfo_read_dbvalues_loop (recdes, attr_info, layoutp, pending, payloads);
-/* *INDENT-ON* */
-    }
-  heap_oos_free_grouped_payloads (oos_payloads);
-  return ret;
+  return heap_attrinfo_read_dbvalues_oos_grouped (thread_p, recdes, attr_info, layoutp, pending);
 }
 
 /*
@@ -17018,6 +17218,8 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
 	  value->read_attrepr = NULL;
 	  value->lazy_always_eager = false;
 	  value->rd_attrepr = NULL;	/* decoding plan resolved on the first record, as in heap_attrinfo_start () */
+	  value->oos_buf = NULL;
+	  value->oos_buf_cap = 0;
 	}
 
       /*

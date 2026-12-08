@@ -88,6 +88,8 @@ struct heap_attrvalue
   bool rd_owns_memory;		/* the decoded value can hold a pointer that must be released */
   bool lazy_always_eager;	/* lazy mode: read this attribute now instead of deferring (column of the
 				 * first-evaluated predicate term, touched on nearly every row) */
+  char *oos_buf;		/* reusable buffer for resolved OOS raw bytes, owned by attr_info */
+  int oos_buf_cap;		/* allocated byte capacity of oos_buf */
 };
 
 typedef struct heap_cache_attrinfo HEAP_CACHE_ATTRINFO;
@@ -116,6 +118,32 @@ struct heap_cache_attrinfo
 };
 
 extern DB_VALUE *heap_attrvalue_peek_lazy (HEAP_ATTRVALUE * slot, HEAP_CACHE_ATTRINFO * attr_info);
+
+/* True iff value holds a decoded value under expected_attrepr with no separately allocated
+ * heap memory to release, so pr_clear_value() can be skipped before overwriting value->dbvalue. */
+STATIC_INLINE bool
+heap_attrvalue_can_skip_clear (const HEAP_ATTRVALUE * value, const OR_ATTRIBUTE * expected_attrepr)
+{
+  if (value->state != HEAP_READ_ATTRVALUE || expected_attrepr == NULL || value->rd_attrepr != expected_attrepr)
+    {
+      return false;
+    }
+  if (!value->rd_owns_memory)
+    {
+      return true;
+    }
+  if (!value->dbvalue.need_clear)
+    {
+      const DB_TYPE type = expected_attrepr->type;
+      if (type == DB_TYPE_VARBIT || type == DB_TYPE_BIT
+	  || ((type == DB_TYPE_VARCHAR || type == DB_TYPE_CHAR)
+	      && value->dbvalue.data.ch.info.compressed_need_clear == 0))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
 
 /* heap_rec_layout_init_repr_hdr () - the record layout from the representation constants and the header size
  *   layout(out): the layout
