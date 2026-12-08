@@ -140,6 +140,8 @@ struct bind_term_memo
   PT_NODE *name[BIND_WATCH_MAX_TERMS];	/* the column node total_rows was read for */
   DB_VALUE *histogram[BIND_WATCH_MAX_TERMS];	/* ... and the histogram it carried */
   double total_rows[BIND_WATCH_MAX_TERMS];
+  UINT64 refresh_generation;	/* the statistics checks of this client the statement's histogram copies are up to
+				 * date with (bind_refresh_histograms ()); 0 = none yet */
 };
 typedef struct bind_term_memo BIND_TERM_MEMO;
 

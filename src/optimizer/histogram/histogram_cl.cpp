@@ -760,6 +760,11 @@ struct bind_refresh_ctx
   bool failed;			/* a scratch allocation failed: refresh nothing */
 };
 
+/* counts the checks of this client that asked the server: a class cache may have changed at each. A statement
+ * remembers the count its histogram copies were last compared at (BIND_TERM_MEMO), so the copies are compared
+ * with the class cache once after a check, by whichever statement made it, and not at every fingerprint */
+static UINT64 bind_refresh_generation = 1;
+
 /* when this client last checked the statistics of a class against the server, for
  * plan_cache_bind_stats_check_interval. A client process runs one session at a time (the class cache
  * and the workspace are not shared between threads either), so this needs no lock. */
@@ -832,6 +837,7 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
     }
 
   ok = (sm_get_class_with_statistics (classop) != NULL);
+  bind_refresh_generation++;
   if (!ok)
     {
       /* the statistics are optional here as they are to the optimizer: price with what the copies hold */
@@ -1064,7 +1070,7 @@ bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *c
  * reach the fingerprint within that time (0 checks at every fingerprint).
  */
 static void
-bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx)
+bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
 {
   ctx.failed = false;
   (void) parser_walk_tree (parser, statement, bind_refresh_priced_walk, &ctx, NULL, NULL);
@@ -1077,7 +1083,17 @@ bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refres
     {
       return;
     }
+  if (memo != NULL && memo->refresh_generation == bind_refresh_generation)
+    {
+      /* no check has asked the server since this statement compared its copies: the class cache is the one
+       * they were compared with. The walk and its byte comparisons are for the execution after a check */
+      return;
+    }
   (void) parser_walk_tree (parser, statement, bind_refresh_name_walk, &ctx, NULL, NULL);
+  if (memo != NULL)
+    {
+      memo->refresh_generation = bind_refresh_generation;
+    }
 }
 
 /* the checked specs of the statement being fingerprinted, for the probes of a column the compile did
@@ -4063,7 +4079,7 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
 
   bind_refresh_ctx refresh;
 
-  bind_refresh_histograms (parser, statement, refresh);
+  bind_refresh_histograms (parser, statement, refresh, memo);
 
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
