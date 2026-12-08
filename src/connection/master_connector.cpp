@@ -554,6 +554,9 @@ namespace cubconn::master
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector->prepare_handshake: m_events->add_descriptor failed: %s",
 		     strerror (errno));
+	/* epoll_ctl failed. report it with the os error, as connect () does for make_nonblocking () */
+	er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1,
+			     m_server_name.c_str ());
 	return false;
       }
     m_master_state = master_state::WAIT_RESPONSE;
