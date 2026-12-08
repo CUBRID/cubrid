@@ -37,6 +37,7 @@ namespace cubload
 
   bool worker_manager_try_task (cubthread::entry_task *task);
   void worker_manager_stop_all ();
+  bool worker_manager_interrupt_session_of_tran (int tran_index);
 
   void worker_manager_register_session (session &load_session);
   void worker_manager_unregister_session (session &load_session);

@@ -596,11 +596,11 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
-  /* size of the log archives one transaction may keep beyond log_max_archives before the server aborts it */
-  PRM_ID_LOG_MAX_ARCHIVE_SIZE_HELD_BY_TRAN,
+  /* size the log archives may take on disk before the server aborts the transaction that keeps them */
+  PRM_ID_LOG_ARCHIVE_MAX_TOTAL_SIZE,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_LOG_MAX_ARCHIVE_SIZE_HELD_BY_TRAN
+  PRM_LAST_ID = PRM_ID_LOG_ARCHIVE_MAX_TOTAL_SIZE
 };
 typedef enum param_id PARAM_ID;
 

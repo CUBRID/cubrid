@@ -68,6 +68,7 @@
 #include "dbtype.h"
 #include "authenticate_password.hpp"
 #if defined (SERVER_MODE)
+#include "load_worker_manager.hpp"
 #include "server_support.h"
 #endif // SERVER_MODE
 #include "string_buffer.hpp"
@@ -5084,6 +5085,7 @@ logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA
   int i;
   int tran_index = NULL_TRAN_INDEX;
   LOG_TDES *tdes;		/* Transaction descriptor */
+  LOG_LSA tran_head_lsa;
 
   *trid = NULL_TRANID;
   LSA_SET_NULL (head_lsa);
@@ -5097,12 +5099,18 @@ logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA
 	  continue;
 	}
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->trid != NULL_TRANID && !LSA_ISNULL (&tdes->head_lsa)
-	  && (LSA_ISNULL (head_lsa) || LSA_LT (&tdes->head_lsa, head_lsa)))
+      if (tdes == NULL || tdes->trid == NULL_TRANID)
+	{
+	  continue;
+	}
+
+      /* read once: the transaction may end meanwhile, and its end clears head_lsa */
+      LSA_COPY (&tran_head_lsa, &tdes->head_lsa);
+      if (!LSA_ISNULL (&tran_head_lsa) && (LSA_ISNULL (head_lsa) || LSA_LT (&tran_head_lsa, head_lsa)))
 	{
 	  tran_index = i;
 	  *trid = tdes->trid;
-	  LSA_COPY (head_lsa, &tdes->head_lsa);
+	  LSA_COPY (head_lsa, &tran_head_lsa);
 	}
     }
 
@@ -5181,11 +5189,13 @@ logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID
  *   tran_index(in):
  *   trid(in): the transaction that was found at the index
  *   names(out): its client. names->can_abort tells whether the server may abort it: only an active transaction of
- *               an ordinary client. A prepared (2PC) transaction waits for its coordinator, and the replication
- *               clients are not to be disconnected by a log retention limit.
+ *               an ordinary client (BOOT_NORMAL_CLIENT_TYPE, loaddb included). A prepared (2PC) transaction waits
+ *               for its coordinator; the replication clients and the administration utilities (unloaddb, checkdb,
+ *               ...) are not to be disconnected by a log retention limit.
  *
- * NOTE: the names are copied under the transaction table lock. A client that leaves, and the next one that registers
- *       at the index, change them under it.
+ * NOTE: the names are copied under the transaction table lock. It keeps a client that leaves, and the next one that
+ *       registers at the index, from changing them meanwhile. It does not keep the client from changing its own
+ *       user name (login_user ()), as for SHOW TRANSACTION: the copied name may then be cut or mixed.
  */
 bool
 logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
@@ -5209,7 +5219,7 @@ logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_ind
       strncpy_bufsize (names->program_name, tdes->client.get_program_name ());
       names->process_id = tdes->client.process_id;
       names->client_id = tdes->client_id;
-      names->can_abort = (tdes->state == TRAN_ACTIVE && !BOOT_LOG_REPLICATOR_TYPE (tdes->client.client_type));
+      names->can_abort = (tdes->state == TRAN_ACTIVE && BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type));
       found = true;
     }
 
@@ -5228,20 +5238,22 @@ logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_ind
  *   trid(in): the transaction that was found at the index
  *   names(in): its client, from logtb_get_client_of_tran_holding_archives
  *
- * NOTE: nothing is done if another transaction has taken the index. The transaction is checked and interrupted under
- *       the transaction table lock, which a client that leaves the index and the next one that takes it need in
- *       write mode: the interrupt never reaches a newcomer. The connection is shut down only if it is the one of the
- *       client that was seen. What is not excluded is the same client ending the transaction at this very moment:
- *       its connection is closed all the same.
+ * NOTE: nothing is done if another transaction has taken the index, or if the transaction is not active any longer
+ *       (a 2PC prepare may have come meanwhile). The transaction is checked and interrupted under the transaction
+ *       table lock, which a client that leaves the index and the next one that takes it need in write mode: the
+ *       interrupt never reaches a newcomer. The connection is shut down only if it is the one of the client that was
+ *       seen, and without waiting for it to close: nothing here needs it closed, and the wait would keep new
+ *       connections out. What is not excluded is the same client ending the transaction at this very moment: its
+ *       connection is closed all the same.
  *       A transaction of a loaddb worker runs on the connection of the loaddb session and has none at its own index.
- *       The interrupt is what ends it, and the session is left connected.
+ *       The worker may be waiting for the batch before it to commit, which no interrupt ends: the whole load session
+ *       is interrupted, as loaddb does when a batch fails, and the session is left connected.
  */
 bool
 logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
 				   const LOG_TRAN_CLIENT_NAMES * names)
 {
   LOG_TDES *tdes;
-  int client_tran_index;
 
   if (!names->can_abort || names->client_id == -1)
     {
@@ -5251,7 +5263,7 @@ logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRAN
   TR_TABLE_CS_ENTER_READ_MODE (thread_p);
 
   tdes = LOG_FIND_TDES (tran_index);
-  if (tdes == NULL || tdes->trid != trid || tdes->client_id != names->client_id)
+  if (tdes == NULL || tdes->trid != trid || tdes->client_id != names->client_id || tdes->state != TRAN_ACTIVE)
     {
       TR_TABLE_CS_EXIT (thread_p);
       return false;
@@ -5260,15 +5272,13 @@ logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRAN
 
   TR_TABLE_CS_EXIT (thread_p);
 
-  if (css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, LOGTB_RETRY_SLAM_MAX_TIMES)
-      == NO_ERROR)
+  if (css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, 0) == NO_ERROR)
     {
       return true;
     }
 
-  /* no connection of the client is at the index: it is told to abort if it works for a client that is at another */
-  client_tran_index = css_get_tran_index_by_client_id (names->client_id);
-  return client_tran_index != NULL_TRAN_INDEX && client_tran_index != tran_index;
+  /* no connection of the client is at the index: the transaction is told to abort if it is a loaddb worker */
+  return cubload::worker_manager_interrupt_session_of_tran (tran_index);
 }
 #endif /* SERVER_MODE */
 

@@ -1577,9 +1577,11 @@ $ 1426의 앞 두 문장은 MSGCAT_SET_LOG 31과 같습니다. 함께 바꾸십�
 
 1434 보관 로그를 삭제할 수 없습니다: 트랜잭션(인덱스 %1$d, %2$s@%3$s|%4$d, 프로그램 %5$s)이 커밋되지 않았고, 롤백하려면 그 로그가 필요합니다. 이 트랜잭션 때문에 log_max_archives를 넘는 보관 로그 %6$d개(%7$lld 바이트)가 남아 있습니다.
 
-1435 트랜잭션(인덱스 %1$d, %2$s@%3$s|%4$d, 프로그램 %5$s)을 중단합니다: 이 트랜잭션 때문에 삭제하지 못하는 보관 로그가 %6$d개(%7$lld 바이트)로, log_max_archive_size_held_by_transaction(%8$lld 바이트)을 넘었습니다.
+1435 트랜잭션(인덱스 %1$d, %2$s@%3$s|%4$d, 프로그램 %5$s)의 중단을 요청했습니다: 이 트랜잭션 때문에 log_max_archives를 넘어 삭제하지 못하는 보관 로그가 %6$d개(%7$lld 바이트)이고, 보관 로그 전체 크기 %8$lld 바이트가 log_archive_max_total_size(%9$lld 바이트)를 넘었습니다.
 
-1436 마지막 에러
+1436 보관 로그 전체 크기 %1$lld 바이트가 log_archive_max_total_size(%2$lld 바이트)를 넘었습니다. 이 보관 로그를 남기는 것은 트랜잭션이 아니라 log_max_archives, 또는 HA, CDC, flashback, 백업, vacuum입니다.
+
+1437 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):

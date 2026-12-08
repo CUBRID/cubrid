@@ -110,6 +110,7 @@ namespace cubload
       void fail (bool has_lock = false);
       bool is_failed ();
       void interrupt ();
+      bool interrupt_if_tran (int tran_index);
 
       void fetch_status (load_status &status, bool has_lock = false);
 

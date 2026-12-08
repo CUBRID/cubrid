@@ -1578,9 +1578,11 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1434 Log archives cannot be removed: transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s) has not committed, and they are needed to roll it back. It keeps %6$d archive(s) (%7$lld bytes) beyond log_max_archives.
 
-1435 Transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s) is aborted: it keeps %6$d log archive(s) (%7$lld bytes) beyond log_max_archives from being removed, more than log_max_archive_size_held_by_transaction (%8$lld bytes).
+1435 Abort of transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s) is requested: it keeps %6$d log archive(s) (%7$lld bytes) beyond log_max_archives from being removed, and the log archives take %8$lld bytes, more than log_archive_max_total_size (%9$lld bytes).
 
-1436 Last Error
+1436 Log archives take %1$lld bytes, more than log_archive_max_total_size (%2$lld bytes). No transaction is what keeps them: they are kept by log_max_archives, or for HA, CDC, flashback, a backup or vacuum.
+
+1437 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

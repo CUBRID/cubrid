@@ -449,6 +449,29 @@ namespace cubload
     notify_waiting_threads ();
   }
 
+  /*
+   * interrupt_if_tran () - interrupt the session if one of its workers runs the transaction at tran_index
+   *   return: true if the session was interrupted
+   */
+  bool
+  session::interrupt_if_tran (int tran_index)
+  {
+    cubthread::entry *thread_p = &cubthread::get_entry ();
+    std::unique_lock<std::mutex> ulock (m_mutex);
+    if (m_tran_indexes.find (tran_index) == m_tran_indexes.end ())
+      {
+	return false;
+      }
+    for (auto &it : m_tran_indexes)
+      {
+	(void) logtb_set_tran_index_interrupt (thread_p, it, true);
+      }
+    fail (true);
+    ulock.unlock ();
+    notify_waiting_threads ();
+    return true;
+  }
+
   void
   session::stats_update_rows_committed (int64_t rows_committed)
   {
