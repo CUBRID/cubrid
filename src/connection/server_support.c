@@ -2931,6 +2931,6 @@ css_start_all_threads (void)
                 "\tstarting transaction workers: %s\n"
                 "\telapsed time: %lld microseconds",
                 start_workers ? "true" : "false",
-                std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
+                (long long) std::chrono::duration_cast<std::chrono::microseconds> (end_time - start_time).count ());
 }
 // *INDENT-ON*

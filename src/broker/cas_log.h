@@ -57,17 +57,22 @@ extern void cas_log_flush_from_signal (void);
 extern int cas_access_log (struct timeval *start_time, int as_index, int client_ip_addr, char *dbname, char *dbuser,
 			   ACCESS_LOG_TYPE log_type);
 extern void cas_log_end (int mode, int run_time_sec, int run_time_msec);
-extern void cas_log_write_nonl (unsigned int seq_num, bool unit_start, const char *fmt, ...);
-extern void cas_log_write_nonl_noflush (unsigned int seq_num, bool unit_start, const char *fmt, ...);
-extern void cas_log_write (unsigned int seq_num, bool unit_start, const char *fmt, ...);
-extern void cas_log_write_and_end (unsigned int seq_num, bool unit_start, const char *fmt, ...);
-extern void cas_log_write2_nonl_noflush (const char *fmt, ...);
-extern void cas_log_write2 (const char *fmt, ...);
+extern void cas_log_write_nonl (unsigned int seq_num, bool unit_start, const char *fmt, ...)
+  __attribute__ ((format (printf, 3, 4)));
+extern void cas_log_write_nonl_noflush (unsigned int seq_num, bool unit_start, const char *fmt, ...)
+  __attribute__ ((format (printf, 3, 4)));
+extern void cas_log_write (unsigned int seq_num, bool unit_start, const char *fmt, ...)
+  __attribute__ ((format (printf, 3, 4)));
+extern void cas_log_write_and_end (unsigned int seq_num, bool unit_start, const char *fmt, ...)
+  __attribute__ ((format (printf, 3, 4)));
+extern void cas_log_write2_nonl_noflush (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
+extern void cas_log_write2 (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 extern void cas_log_write_value_string (char *value, int size);
 extern void cas_log_write_query_string (char *query, int size, HIDE_PWD_INFO_PTR hide_pwd_info_ptr);
 extern void cas_log_write_client_ip (const unsigned char *ip_addr);
 extern void cas_log_write_query_string_nonl (char *query, int size, HIDE_PWD_INFO_PTR hide_pwd_info_ptr);
-extern void cas_log_open_and_write (char *br_name, unsigned int seq_num, bool unit_start, const char *fmt, ...);
+extern void cas_log_open_and_write (char *br_name, unsigned int seq_num, bool unit_start, const char *fmt, ...)
+  __attribute__ ((format (printf, 4, 5)));
 extern CAS_LOG_FD_STATUS cas_log_get_fd_status (void);
 extern void cas_log_compile_begin_write_query_string (char *query, int size, HIDE_PWD_INFO_PTR hide_pwd_info_ptr);
 extern void cas_log_compile_end_write_query_string (char *query, int size, HIDE_PWD_INFO_PTR hide_pwd_info_ptr);
@@ -81,10 +86,12 @@ extern void cas_slow_log_open (char *br_name);
 extern void cas_slow_log_reset (char *br_name);
 extern void cas_slow_log_close (void);
 extern void cas_slow_log_end (void);
-extern void cas_slow_log_write (struct timeval *log_time, unsigned int seq_num, bool unit_start, const char *fmt, ...);
-extern void cas_slow_log_write_and_end (struct timeval *log_time, unsigned int seq_num, const char *fmt, ...);
+extern void cas_slow_log_write (struct timeval *log_time, unsigned int seq_num, bool unit_start, const char *fmt, ...)
+  __attribute__ ((format (printf, 4, 5)));
+extern void cas_slow_log_write_and_end (struct timeval *log_time, unsigned int seq_num, const char *fmt, ...)
+  __attribute__ ((format (printf, 3, 4)));
 
-extern void cas_slow_log_write2 (const char *fmt, ...);
+extern void cas_slow_log_write2 (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 extern void cas_slow_log_write_value_string (char *value, int size);
 extern void cas_slow_log_write_query_string (char *query, int size, HIDE_PWD_INFO_PTR hide_pwd_info_ptr);
 #endif /* _CAS_LOG_H_ */

@@ -230,7 +230,7 @@ S_WAITING_INFO wi_write_file;
 
 #if defined(MULTI_PROCESSING_UNLOADDB_WITH_FORK)
 static char *p_unloadlog_filename = NULL;
-static void unload_log_write (char *log_file_name, const char *fmt, ...);
+static void unload_log_write (char *log_file_name, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
 #else
 static FILE *unloadlog_file = NULL;
 #endif

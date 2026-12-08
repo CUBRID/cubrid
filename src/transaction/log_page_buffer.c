@@ -956,7 +956,7 @@ logpb_locate_page (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, PAGE_FETCH_MODE f
     {
       assert (fetch_mode == OLD_PAGE);
       assert (log_bufptr->pageid == pageid);
-      logpb_log ("logpb_locate_page using log buffer entry for pageid = %lld", pageid);
+      logpb_log ("logpb_locate_page using log buffer entry for pageid = %lld", (long long int) pageid);
     }
 
   perfmon_inc_stat (thread_p, PSTAT_LOG_NUM_FETCHES);
@@ -2121,7 +2121,7 @@ logpb_read_page_from_file (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_CS_AC
 	  if (thread_p != NULL && thread_p->type == TT_VACUUM_MASTER)
 	    {
 	      vacuum_er_log_error (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_ARCHIVES,
-				   "Failed to fetch page %lld from archives.", pageid);
+				   "Failed to fetch page %lld from archives.", (long long int) pageid);
 	    }
 #endif /* SERVER_MODE */
 	  goto error;
@@ -2160,7 +2160,7 @@ logpb_read_page_from_file (THREAD_ENTRY * thread_p, LOG_PAGEID pageid, LOG_CS_AC
 		      if (thread_p != NULL && thread_p->type == TT_VACUUM_MASTER)
 			{
 			  vacuum_er_log_error (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_ARCHIVES,
-					       "Failed to fetch page %lld from archives.", pageid);
+					       "Failed to fetch page %lld from archives.", (long long int) pageid);
 			}
 #endif /* SERVER_MODE */
 		      goto error;
@@ -2836,9 +2836,9 @@ logpb_next_append_page (THREAD_ENTRY * thread_p, LOG_SETDIRTY current_setdirty)
 
 #if defined(CUBRID_DEBUG)
   er_log_debug (ARG_FILE_LINE,
-		"log_next_append_page: new page id(%lld) total_append_page_count(%ld)"
-		" num_toflush(%d) use_append_page_sec(%f) need_flush(%d) commit_count(%ld)"
-		" total_commit_count(%ld)\n", (int) log_Stat.last_append_pageid, log_Stat.total_append_page_count,
+		"log_next_append_page: new page id(%lld) total_append_page_count(%lu)"
+		" num_toflush(%d) use_append_page_sec(%f) need_flush(%d) commit_count(%lu)"
+		" total_commit_count(%lu)\n", (long long) log_Stat.last_append_pageid, log_Stat.total_append_page_count,
 		flush_info->num_toflush, log_Stat.use_append_page_sec, need_flush,
 		log_Stat.last_commit_count_while_using_a_page, log_Stat.total_commit_count_while_using_a_page);
 #endif /* CUBRID_DEBUG */
@@ -3074,10 +3074,10 @@ logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * node)
   log_Gl.append.appending_page_tde_encrypted = prior_is_tde_encrypted (node);
 
   logpb_log ("logpb_append_next_record: append a record\n"
-	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %d, TDE-encryption = %d\n",
-	     log_Gl.hdr.append_lsa.load ().offset,
-	     sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength + node->rlength,
-	     log_Gl.append.appending_page_tde_encrypted);
+	     "log_Gl.hdr.append_lsa.offset = %d, total record size = %llu, TDE-encryption = %d\n",
+	     (int) log_Gl.hdr.append_lsa.load ().offset,
+	     (unsigned long long) (sizeof (LOG_RECORD_HEADER) + node->data_header_length + node->ulength
+				   + node->rlength), log_Gl.append.appending_page_tde_encrypted);
 
 
   log_Pb.append_lsa = log_Gl.hdr.append_lsa.load ();
@@ -3461,9 +3461,9 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   if (log_Gl.append.get_nxio_lsa ().pageid != logpb_get_page_id (flush_info->toflush[0]))
     {
       er_log_debug (ARG_FILE_LINE,
-		    "logpb_flush_all_append_pages: SYSTEM ERROR\n  NXIO_PAGE %d does not seem the same as next free"
-		    " append page %d to flush\n", log_Gl.append.get_nxio_lsa ().pageid,
-		    logpb_get_page_id (flush_info->toflush[0]));
+		    "logpb_flush_all_append_pages: SYSTEM ERROR\n  NXIO_PAGE %lld does not seem the same as next free"
+		    " append page %lld to flush\n", (long long) log_Gl.append.get_nxio_lsa ().pageid,
+		    (long long) logpb_get_page_id (flush_info->toflush[0]));
       goto error;
     }
 #endif /* CUBRID_DEBUG */
@@ -3685,7 +3685,8 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
 	      /* found dirty */
 	      break;
 	    }
-	  logpb_log ("logpb_flush_all_append_pages: skip flushing not dirty page %lld.\n", bufptr->pageid);
+	  logpb_log ("logpb_flush_all_append_pages: skip flushing not dirty page %lld.\n",
+		     (long long int) bufptr->pageid);
 	}
       if (i == flush_info->num_toflush)
 	{
@@ -3968,12 +3969,12 @@ logpb_flush_all_append_pages (THREAD_ENTRY * thread_p)
   log_Stat.total_commit_count_in_flush_pages += log_Stat.last_commit_count_in_flush_pages;
 
   er_log_debug (ARG_FILE_LINE,
-		"logpb_flush_all_append_pages: flush page(%ld / %d / %ld) avg flush count(%f), avg flush sec(%f)"
+		"logpb_flush_all_append_pages: flush page(%lu / %d / %d) avg flush count(%f), avg flush sec(%f)"
 		"commit count(%ld) avg commit count(%f)\n", log_Stat.last_flush_count_by_trans, dirty_page_count,
 		curr_flush_count,
 		(double) log_Stat.total_flush_count_by_trans / log_Stat.flushall_append_pages_call_count,
 		log_Stat.total_flush_sec_by_trans / log_Stat.flushall_append_pages_call_count, commit_count,
-		log_Stat.total_commit_count_in_flush_pages / log_Stat.flushall_append_pages_call_count);
+		(double) log_Stat.total_commit_count_in_flush_pages / log_Stat.flushall_append_pages_call_count);
 #endif /* CUBRID_DEBUG */
 
   pthread_mutex_unlock (&flush_info->flush_mutex);
@@ -6065,7 +6066,7 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 	}
     }
 
-  log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", arvhdr->fpageid);
+  log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", (long long int) arvhdr->fpageid);
 
   error_code = logpb_set_page_checksum (thread_p, malloc_arv_hdr_pgptr);
   if (error_code != NO_ERROR)
@@ -6263,8 +6264,8 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 	}
     }
 
-  log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n", arvhdr->fpageid,
-		      arvhdr->npages);
+  log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n",
+		      (long long int) arvhdr->fpageid, arvhdr->npages);
 
   free_and_init (malloc_arv_hdr_pgptr);
 
@@ -6402,7 +6403,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  last_arv_num_to_delete = MIN (last_arv_num_to_delete, log_Gl.hdr.last_arv_num_for_syscrashes);
 	}
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld", vacuum_first_pageid);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld",
+		     (long long int) vacuum_first_pageid);
       if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
 	{
 	  min_arv_required_for_vacuum = logpb_get_archive_number (thread_p, vacuum_first_pageid);
@@ -6423,7 +6425,7 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  cdc_first_pageid = cdc_min_log_pageid_to_keep ();
 
-	  _er_log_debug (ARG_FILE_LINE, "First log pageid in cdc data is %lld", cdc_first_pageid);
+	  _er_log_debug (ARG_FILE_LINE, "First log pageid in cdc data is %lld", (long long int) cdc_first_pageid);
 	  if (cdc_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (cdc_first_pageid))
 	    {
 	      min_arv_required_for_cdc = logpb_get_cdc_arv_num_for_pageid (thread_p, cdc_first_pageid);
@@ -6468,7 +6470,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	    {
 	      flashback_first_pageid = flashback_min_log_pageid_to_keep ();
 
-	      _er_log_debug (ARG_FILE_LINE, "First log pageid for flashback is %lld", flashback_first_pageid);
+	      _er_log_debug (ARG_FILE_LINE, "First log pageid for flashback is %lld",
+			     (long long int) flashback_first_pageid);
 
 	      if (flashback_first_pageid != NULL_LOG_PAGEID && logpb_is_page_in_archive (flashback_first_pageid))
 		{
@@ -6533,8 +6536,8 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	{
 	  /* this is too problematic not to log in server error log too! */
 	  _er_log_debug (ARG_FILE_LINE, "Purge archives starting with %d and up until %d; "
-			 "vacuum_first_pageid = %d, last_arv_num_for_syscrashes = %d",
-			 first_arv_num_to_delete, last_arv_num_to_delete, vacuum_first_pageid,
+			 "vacuum_first_pageid = %lld, last_arv_num_for_syscrashes = %d",
+			 first_arv_num_to_delete, last_arv_num_to_delete, (long long int) vacuum_first_pageid,
 			 log_Gl.hdr.last_arv_num_for_syscrashes);
 	}
 
@@ -6703,8 +6706,10 @@ logpb_remove_archive_logs (THREAD_ENTRY * thread_p, const char *info_reason)
 	      last_deleted_arv_num = MIN (last_deleted_arv_num, min_arv_required_for_flashback);
 
 	      _er_log_debug (ARG_FILE_LINE,
-			     "FLASHBACK : first log pageid is %d, first archive log number is %d, last_deleted_arv_num is %d",
-			     flashback_first_pageid, min_arv_required_for_flashback, last_deleted_arv_num);
+			     "FLASHBACK : first log pageid is %lld, first archive log number is %d, "
+			     "last_deleted_arv_num is %d",
+			     (long long int) flashback_first_pageid, min_arv_required_for_flashback,
+			     last_deleted_arv_num);
 	    }
 	}
     }
@@ -8892,7 +8897,8 @@ loop:
   else
     {
       vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
-      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n", vacuum_first_pageid);
+      vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "First log pageid in vacuum data is %lld\n",
+		     (long long int) vacuum_first_pageid);
 
       if (vacuum_first_pageid != NULL_PAGEID && logpb_is_page_in_archive (vacuum_first_pageid))
 	{
@@ -12609,12 +12615,13 @@ error:
       bg_arv_info->last_sync_pageid = NULL_PAGEID;
 
       er_log_debug (ARG_FILE_LINE,
-		    "background archiving error, hdr->start_page_id = %d, hdr->current_page_id = %d, error:%d\n",
-		    bg_arv_info->start_page_id, bg_arv_info->current_page_id, error_code);
+		    "background archiving error, hdr->start_page_id = %lld, hdr->current_page_id = %lld, error:%d\n",
+		    (long long int) bg_arv_info->start_page_id, (long long int) bg_arv_info->current_page_id,
+		    error_code);
     }
 
-  log_archive_er_log ("logpb_background_archiving end, hdr->start_page_id = %d, hdr->current_page_id = %d\n",
-		      bg_arv_info->start_page_id, bg_arv_info->current_page_id);
+  log_archive_er_log ("logpb_background_archiving end, hdr->start_page_id = %lld, hdr->current_page_id = %lld\n",
+		      (long long int) bg_arv_info->start_page_id, (long long int) bg_arv_info->current_page_id);
 
   return error_code;
 }

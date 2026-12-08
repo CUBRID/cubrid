@@ -5776,7 +5776,7 @@ la_get_recdes (LOG_LSA * lsa, LOG_PAGE * pgptr, RECDES * recdes, unsigned int *r
     }
   else
     {
-      er_log_debug (ARG_FILE_LINE, "cannot get log record from LSA(%d|%d)", lsa->pageid, lsa->offset);
+      er_log_debug (ARG_FILE_LINE, "cannot get log record from LSA(%lld|%d)", LSA_AS_ARGS (lsa));
       if (error != NO_ERROR)
 	{
 	  return error;
@@ -8116,8 +8116,8 @@ la_log_commit (bool update_commit_time)
     {
       la_Info.fail_counter++;
 
-      er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%d|%d)",
-		    la_Info.committed_lsa.pageid, la_Info.committed_lsa.offset);
+      er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%lld|%d)",
+		    LSA_AS_ARGS (&la_Info.committed_lsa));
       if (ER_IS_SERVER_DOWN_ERROR (res))
 	{
 	  error = ER_NET_CANT_CONNECT_SERVER;

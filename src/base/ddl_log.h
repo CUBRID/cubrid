@@ -80,14 +80,14 @@ extern void logddl_set_load_filename (const char *load_filename);
 extern void logddl_set_file_line (int file_line);
 extern void logddl_set_err_code (int err_number);
 extern void logddl_set_start_time (struct timeval *time_val);
-extern void logddl_set_msg (const char *fmt, ...);
+extern void logddl_set_msg (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 extern void logddl_set_execute_type (char type);
 extern void logddl_set_commit_count (int count);
 extern void logddl_write ();
 extern void logddl_write_end ();
 extern void logddl_set_commit_mode (bool mode);
-extern void logddl_write_tran_str (const char *fmt, ...);
-extern void logddl_write_end_for_csql_fileinput (const char *fmt, ...);
+extern void logddl_write_tran_str (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
+extern void logddl_write_end_for_csql_fileinput (const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 
 extern void logddl_check_and_set_query_text (PT_NODE * statement, int stmt_type, PARSER_CONTEXT * parser);
 extern void logddl_set_callback_stmt (int stmt_type, char *sql, int len, int err_code,
