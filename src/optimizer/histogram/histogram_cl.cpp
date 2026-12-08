@@ -767,8 +767,19 @@ struct bind_refresh_stamp
 {
   OID class_oid;
   std::chrono::steady_clock::time_point at;
+  bool has_stats;		/* the check left statistics on the workspace copy of the class */
 };
 static std::vector<bind_refresh_stamp> bind_refresh_stamps;
+
+/* does the workspace copy of the class hold statistics? Read without fetching the class, so it costs no
+ * request */
+static bool
+bind_refresh_class_has_stats (DB_OBJECT *classop)
+{
+  MOBJ obj = NULL;
+
+  return (ws_find (classop, &obj) == WS_FIND_MOP_NOTDELETED && obj != NULL && ((SM_CLASS *) obj)->stats != NULL);
+}
 
 /* check one class against the server once per refresh: sm_get_class_with_statistics () compares the
  * statistics time stamp and refetches the statistics and the histogram when they moved -- the same check
@@ -776,7 +787,7 @@ static std::vector<bind_refresh_stamp> bind_refresh_stamps;
 static bool
 bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
 {
-  bool ok;
+  bool ok, has_stats;
   const int interval = prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL);
   const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now ();
   const OID *class_oid = ws_oid (classop);
@@ -804,9 +815,19 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
 	{
 	  /* checked a moment ago: statistics gathered since then reach the fingerprint at the next check,
 	   * at most interval seconds later. The class cache is taken as it is -- a compile in between may
-	   * have brought it up to date already */
-	  ctx->checked.push_back (std::make_pair (classop, true));
-	  return true;
+	   * have brought it up to date already.
+	   * That holds only while the workspace copy of the class still has the statistics the check left.
+	   * The stamps outlive the copy: the class is read again without statistics after a decache or when
+	   * the client connects again, and a plan taken from the plan cache compiles nothing that would
+	   * fetch them. Reading such a copy as "no histogram" would drop the histogram the column has, so
+	   * check it now whatever the stamp says. Only a class whose last check left no statistics either
+	   * waits for the interval, and is left unchecked (its columns keep what they have) */
+	  has_stats = bind_refresh_class_has_stats (classop);
+	  if (has_stats || !stamp->has_stats)
+	    {
+	      ctx->checked.push_back (std::make_pair (classop, has_stats));
+	      return has_stats;
+	    }
 	}
     }
 
@@ -819,13 +840,15 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
   if (interval > 0 && class_oid != NULL && !OID_ISNULL (class_oid))
     {
       /* a class without statistics is stamped too, so it is not asked for again at every execution */
+      has_stats = bind_refresh_class_has_stats (classop);
       if (stamp != NULL)
 	{
 	  stamp->at = now;
+	  stamp->has_stats = has_stats;
 	}
       else
 	{
-	  bind_refresh_stamps.push_back (bind_refresh_stamp { *class_oid, now });
+	  bind_refresh_stamps.push_back (bind_refresh_stamp { *class_oid, now, has_stats });
 	}
     }
   ctx->checked.push_back (std::make_pair (classop, ok));
