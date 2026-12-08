@@ -2724,7 +2724,12 @@ partition_prune_for_function (PRUNING_CONTEXT * pinfo, const REGU_VARIABLE * lef
   db_make_null (&new_collection_val);
 
   /* no value: the term does not prune, as a join term whose outer value is not set yet (CBRD-27866) */
-  if (partition_get_value_from_regu_var (pinfo, right, &val, &is_value) == NO_ERROR && is_value)
+  if (partition_get_value_from_regu_var (pinfo, right, &val, &is_value) != NO_ERROR)
+    {
+      /* the value failed to evaluate (a CAST that overflows): the statement fails as when the key is a column */
+      pinfo->error_code = ER_FAILED;
+    }
+  else if (is_value)
     {
       if (pinfo->partition_type == DB_PARTITION_RANGE)
 	{
@@ -3967,16 +3972,15 @@ partition_prune_spec (THREAD_ENTRY * thread_p, val_descr * vd, access_spec_node 
       pruningset_init (&pruned_pred, PARTITIONS_COUNT (&pinfo));
 
       status = partition_match_pred_expr (&pinfo, pinfo.spec->where_pred, &pruned_pred);
-      if (status == MATCH_NOT_FOUND)
+      /* an error set while pruning ends the statement whatever the match: one side of an AND can fail (a bound
+       * that does not convert) while the other side matches */
+      if (pinfo.error_code != NO_ERROR)
 	{
-	  if (pinfo.error_code != NO_ERROR)
-	    {
-	      ASSERT_ERROR ();
-	      error = pinfo.error_code;
-	      goto error_exit;
-	    }
+	  ASSERT_ERROR ();
+	  error = pinfo.error_code;
+	  goto error_exit;
 	}
-      else
+      if (status != MATCH_NOT_FOUND)
 	{
 	  pruningset_intersect (&pruned, &pruned_pred);
 	}
@@ -3987,16 +3991,15 @@ partition_prune_spec (THREAD_ENTRY * thread_p, val_descr * vd, access_spec_node 
       pruningset_init (&pruned_key, PARTITIONS_COUNT (&pinfo));
 
       status = partition_match_pred_expr (&pinfo, pinfo.spec->where_key, &pruned_key);
-      if (status == MATCH_NOT_FOUND)
+      /* an error set while pruning ends the statement whatever the match: one side of an AND can fail (a bound
+       * that does not convert) while the other side matches */
+      if (pinfo.error_code != NO_ERROR)
 	{
-	  if (pinfo.error_code != NO_ERROR)
-	    {
-	      ASSERT_ERROR ();
-	      error = pinfo.error_code;
-	      goto error_exit;
-	    }
+	  ASSERT_ERROR ();
+	  error = pinfo.error_code;
+	  goto error_exit;
 	}
-      else
+      if (status != MATCH_NOT_FOUND)
 	{
 	  pruningset_intersect (&pruned, &pruned_key);
 	}
@@ -4006,16 +4009,15 @@ partition_prune_spec (THREAD_ENTRY * thread_p, val_descr * vd, access_spec_node 
     {
       pruningset_init (&pruned_range, PARTITIONS_COUNT (&pinfo));
       status = partition_match_pred_expr (&pinfo, pinfo.spec->where_range, &pruned_range);
-      if (status == MATCH_NOT_FOUND)
+      /* an error set while pruning ends the statement whatever the match: one side of an AND can fail (a bound
+       * that does not convert) while the other side matches */
+      if (pinfo.error_code != NO_ERROR)
 	{
-	  if (pinfo.error_code != NO_ERROR)
-	    {
-	      ASSERT_ERROR ();
-	      error = pinfo.error_code;
-	      goto error_exit;
-	    }
+	  ASSERT_ERROR ();
+	  error = pinfo.error_code;
+	  goto error_exit;
 	}
-      else
+      if (status != MATCH_NOT_FOUND)
 	{
 	  pruningset_intersect (&pruned, &pruned_range);
 	}
