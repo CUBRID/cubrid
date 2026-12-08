@@ -17896,8 +17896,10 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
 	       * expression, and judging it by its length alone made the length of the printed expression
 	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
-	       * per-execution path by how its folded CASE printed. A string literal holds its bytes as its
-	       * text, so it is judged as before; a short text is printed whatever the string it stands for. */
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
 	      r1 = p->info.value.data_value.str;
 	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
 		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
@@ -17980,8 +17982,10 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
 	       * expression, and judging it by its length alone made the length of the printed expression
 	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
-	       * per-execution path by how its folded CASE printed. A string literal holds its bytes as its
-	       * text, so it is judged as before; a short text is printed whatever the string it stands for. */
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
 	      r1 = p->info.value.data_value.str;
 	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
 		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
