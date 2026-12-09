@@ -16282,19 +16282,12 @@ struct pt_trigger_text_info
   bool resolved;		/* the names are resolved, and the owner of a table is that of the class found */
   PT_NODE *remote_name;		/* the name of a table of a remote server, which has no owner here */
   struct pt_trigger_text_remote *remote_names;	/* where the text names a table of a remote server */
-  struct pt_trigger_text_cte *cte_names;	/* the common table expressions, whose names have no owner */
 };
 
 struct pt_trigger_text_remote
 {
   int buffer_pos;		/* end of the name in the parse buffer */
   struct pt_trigger_text_remote *next;
-};
-
-struct pt_trigger_text_cte
-{
-  const char *name;
-  struct pt_trigger_text_cte *next;
 };
 
 /*
@@ -16619,56 +16612,6 @@ pt_trigger_text_qualify_remote_synonym (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT
 }
 
 static PT_NODE *
-pt_trigger_text_cte_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  PT_TRIGGER_TEXT_INFO *info = (PT_TRIGGER_TEXT_INFO *) arg;
-
-  if (node->node_type == PT_CTE && node->info.cte.name != NULL && node->info.cte.name->node_type == PT_NAME)
-    {
-      struct pt_trigger_text_cte *cte =
-	(struct pt_trigger_text_cte *) parser_alloc (parser, sizeof (struct pt_trigger_text_cte));
-
-      if (cte == NULL)
-	{
-	  info->list.failed = true;
-	  *continue_walk = PT_STOP_WALK;
-	}
-      else
-	{
-	  cte->name = node->info.cte.name->info.name.original;
-	  cte->next = info->cte_names;
-	  info->cte_names = cte;
-	}
-    }
-
-  return node;
-}
-
-/*
- * pt_trigger_text_is_cte_name () - check if <owner>.<name> is the name of a common table expression,
- *                                  given the owner as a table is
- */
-static bool
-pt_trigger_text_is_cte_name (const PT_TRIGGER_TEXT_INFO * info, const char *full_name)
-{
-  const char *name = pt_get_name_with_qualifier_removed (full_name);
-  const struct pt_trigger_text_cte *cte;
-
-  for (cte = info->cte_names; cte != NULL; cte = cte->next)
-    {
-      const char *cte_name = cte->name;
-
-      if (cte_name != NULL && name != NULL
-	  && intl_identifier_casecmp (pt_get_name_with_qualifier_removed (cte_name), name) == 0)
-	{
-	  return true;
-	}
-    }
-
-  return false;
-}
-
-static PT_NODE *
 pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_TRIGGER_TEXT_INFO *info = (PT_TRIGGER_TEXT_INFO *) arg;
@@ -16721,11 +16664,15 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       if (!info->resolved && node != info->remote_name && !pt_trigger_text_is_remote_name (info, node->buffer_pos)
 	  && node->info.name.original != NULL
 	  && (PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_USER_SPECIFIED)
-	      || node->info.name.meta_class == PT_META_CLASS)
-	  && !pt_trigger_text_is_cte_name (info, node->info.name.original))
+	      || node->info.name.meta_class == PT_META_CLASS))
 	{
 	  pt_trigger_text_qualify_name (parser, info, node->buffer_pos, node->info.name.original);
 	}
+      break;
+
+    case PT_CTE:
+      /* the compiler of the text does not find a common table expression, and reads its name as a table */
+      info->list.failed = true;
       break;
 
     case PT_FUNCTION:
@@ -16782,8 +16729,8 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   resolved(in): the names are resolved
  *
  * Note: the text is not kept when it is lexed differently by the parameters of the session that compiles it later
- *       (see pt_static_sql_depends_on_parameters ()), when it has a string literal read in a charset or a collation
- *       other than those of the system, or when a name is not found in the text.
+ *       (see pt_static_sql_depends_on_parameters ()), when it has a common table expression or a string literal
+ *       read in a charset or a collation other than those of the system, or when a name is not found in the text.
  */
 char *
 pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer, int buffer_base, int start,
@@ -16859,7 +16806,6 @@ pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char 
 	}
     }
 
-  (void) parser_walk_tree (parser, tree, pt_trigger_text_cte_names_pre, &info, NULL, NULL);
   if (!resolved)
     {
       /* a name the rewrite for DBLink copied is found in the text once, as the remote table it names */
