@@ -999,9 +999,12 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   char size_str_3[64];
   char size_str_4[64];
 
+  /* in SPACEDB_FILE_TYPE order */
   const char *file_type_strings[] = {
-    "INDEX", "HEAP", "SYSTEM", "TEMP", "-"
+    "INDEX", "HEAP", "OOS", "SYSTEM", "TEMP", "-"
   };
+  static_assert (sizeof (file_type_strings) / sizeof (file_type_strings[0]) == SPACEDB_FILE_COUNT,
+		 "file_type_strings must name every SPACEDB_FILE_TYPE");
   const char *dba_password = NULL;
 
   /* todo: there is a lot of work to do here */
@@ -1569,6 +1572,194 @@ dump_trantb (TRANS_INFO * info, TRANDUMP_LEVEL dump_level, bool full_sqltext)
 }
 
 /*
+ * global_tran_format_time() - format a msec wall clock time as local "YYYY-MM-DD HH:MM:SS", or "-" for 0
+ */
+static const char *
+global_tran_format_time (INT64 msec, char *buf, size_t size)
+{
+  time_t sec;
+  struct tm tm_val;
+
+  if (msec <= 0)
+    {
+      snprintf (buf, size, "-");
+      return buf;
+    }
+
+  sec = (time_t) (msec / 1000);
+  if (localtime_r (&sec, &tm_val) == NULL || strftime (buf, size, "%Y-%m-%d %H:%M:%S", &tm_val) == 0)
+    {
+      snprintf (buf, size, "-");
+    }
+
+  return buf;
+}
+
+/*
+ * global_tran_text() - a text column, "-" when it is empty, so that every row has every column
+ */
+static const char *
+global_tran_text (const char *text)
+{
+  return (text != NULL && text[0] != '\0') ? text : "-";
+}
+
+/*
+ * global_tran_branch_state() - what a branch in 2PC waits for
+ */
+static const char *
+global_tran_branch_state (TRAN_STATE state)
+{
+  switch (state)
+    {
+    case TRAN_UNACTIVE_2PC_PREPARE:
+      return "prepared";
+    case TRAN_UNACTIVE_2PC_COLLECTING_PARTICIPANT_VOTES:
+      return "preparing";
+    case TRAN_UNACTIVE_2PC_COMMIT_DECISION:
+    case TRAN_UNACTIVE_WILL_COMMIT:
+    case TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE:
+    case TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS:
+      return "committing";
+    case TRAN_UNACTIVE_2PC_ABORT_DECISION:
+    case TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS:
+      return "aborting";
+    default:
+      return "active";
+    }
+}
+
+/*
+ * dump_global_tran() - Display the distributed (2PC) transactions of the server (tranlist --global)
+ *   return: none
+ *   info(in) :
+ *
+ * Note: three tables, each shown only when it has a row:
+ *         - branches in 2PC on this database as a participant (XA branches, DBLink participants)
+ *         - participants of the transactions this database coordinates, while they run their 2PC
+ *         - the decisions this database, as a DBLink coordinator, has not delivered yet
+ *       GTRID and BQUAL of a branch are those of its XID; for DBLink they are the GTRID and BQUAL of the
+ *       coordinator's tables, so a branch can be matched with the coordinator transaction it belongs to.
+ */
+static void
+dump_global_tran (const GLOBAL_TRAN_INFO * info)
+{
+  int i;
+  char time_buf[32], time_buf2[32], elapsed_buf[32], format_buf[16];
+
+  if (info->num_branches == 0 && info->num_coords == 0 && info->num_pending == 0)
+    {
+      fprintf (stdout, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_NONE));
+      return;
+    }
+
+  if (info->num_branches > 0)
+    {
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_TITLE));
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_HEADER));
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE));
+      for (i = 0; i < info->num_branches; i++)
+	{
+	  const GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
+	  const char *conn;
+
+	  if (!branch->loose_end)
+	    {
+	      conn = "attached";
+	    }
+	  else if (branch->restored)
+	    {
+	      conn = "restored";
+	    }
+	  else
+	    {
+	      conn = "loose_end";
+	    }
+
+	  if (branch->prepare_time > 0 && info->server_time >= branch->prepare_time)
+	    {
+	      snprintf (elapsed_buf, sizeof (elapsed_buf), "%lld",
+			(long long) ((info->server_time - branch->prepare_time) / 1000));
+	    }
+	  else
+	    {
+	      snprintf (elapsed_buf, sizeof (elapsed_buf), "-");
+	    }
+
+	  /* any format id of an XID is shown, negative ones too; the gtrid text is empty only without an XID */
+	  if (branch->gtrid != NULL && branch->gtrid[0] != '\0')
+	    {
+	      snprintf (format_buf, sizeof (format_buf), "%d", branch->format_id);
+	    }
+	  else
+	    {
+	      snprintf (format_buf, sizeof (format_buf), "-");
+	    }
+
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_ENTRY),
+		   branch->tran_index, tran_get_tranlist_state_name (branch->state),
+		   global_tran_branch_state (branch->state), conn, format_buf, global_tran_text (branch->gtrid),
+		   global_tran_text (branch->bqual),
+		   global_tran_format_time (branch->prepare_time, time_buf, sizeof (time_buf)), elapsed_buf,
+		   global_tran_text (branch->db_user), global_tran_text (branch->host_name),
+		   global_tran_text (branch->program_name));
+	}
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE));
+    }
+
+  if (info->num_coords > 0)
+    {
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_TITLE));
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_HEADER));
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE));
+      for (i = 0; i < info->num_coords; i++)
+	{
+	  const GLOBAL_TRAN_COORD *coord = &info->coords[i];
+
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_ENTRY),
+		   coord->tran_index, tran_get_tranlist_state_name (coord->state), coord->gtrid, coord->bqual,
+		   global_tran_text (coord->user_name), global_tran_text (coord->conn_url));
+	}
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE));
+    }
+
+  if (info->num_pending > 0)
+    {
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_TITLE));
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_HEADER));
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE));
+      for (i = 0; i < info->num_pending; i++)
+	{
+	  const GLOBAL_TRAN_PENDING *pending = &info->pending[i];
+
+	  fprintf (stdout,
+		   msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_ENTRY),
+		   pending->gtrid, pending->bqual, (pending->decision == 'C') ? "commit" : "abort",
+		   pending->in_flight ? "sending" : "queued",
+		   global_tran_format_time (pending->queued_time, time_buf, sizeof (time_buf)), pending->fail_count,
+		   global_tran_format_time (pending->last_try_time, time_buf2, sizeof (time_buf2)),
+		   global_tran_text (pending->user_name), global_tran_text (pending->conn_url),
+		   global_tran_text (pending->last_error_msg));
+	}
+      fprintf (stdout, "%s",
+	       msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE));
+    }
+}
+
+/*
  * kill_transactions() - kill transaction(s)
  *   return: number of killed transactions
  *   info(in/out)
@@ -1814,8 +2005,9 @@ tranlist (UTIL_FUNCTION_ARG * arg)
 #endif
   char *passbuf = NULL;
   TRANS_INFO *info = NULL;
+  GLOBAL_TRAN_INFO *global_info = NULL;
   int error;
-  bool is_summary, include_query_info, full_sqltext = false;
+  bool is_summary, include_query_info, full_sqltext = false, is_global;
   TRANDUMP_LEVEL dump_level = TRANDUMP_FULL_INFO;
   const char *dba_password = NULL;
 
@@ -1839,6 +2031,7 @@ tranlist (UTIL_FUNCTION_ARG * arg)
   tranlist_Sort_desc = utility_get_option_bool_value (arg_map, TRANLIST_REVERSE_S);
   full_sqltext = utility_get_option_bool_value (arg_map, TRANLIST_FULL_SQL_S);
   dba_password = utility_get_option_string_value (arg_map, TRANLIST_DBA_PASSWORD_S, 0);
+  is_global = utility_get_option_bool_value (arg_map, TRANLIST_GLOBAL_S);
 
 #if defined(NEED_PRIVILEGE_PASSWORD)
   if (username == NULL)
@@ -1853,7 +2046,8 @@ tranlist (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  if (tranlist_Sort_column > 10 || tranlist_Sort_column < 0 || (is_summary && tranlist_Sort_column > 5))
+  /* the sort key is for the transaction table only; --global does not use it */
+  if (!is_global && (tranlist_Sort_column > 10 || tranlist_Sort_column < 0 || (is_summary && tranlist_Sort_column > 5)))
     {
       PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST,
 					     TRANLIST_MSG_INVALID_SORT_KEY), tranlist_Sort_column);
@@ -1923,6 +2117,24 @@ tranlist (UTIL_FUNCTION_ARG * arg)
    * since verification is required at this level, and we cannot freeze the
    * state of the server ()transaction table).
    */
+  if (is_global)
+    {
+      /* only the distributed transactions; the other options are for the transaction table */
+      global_info = logtb_get_global_tran_info ();
+      if (global_info == NULL)
+	{
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  db_shutdown ();
+	  goto error_exit;
+	}
+
+      dump_global_tran (global_info);
+      logtb_free_global_tran_info (global_info);
+
+      (void) db_shutdown ();
+      return EXIT_SUCCESS;
+    }
+
   include_query_info = !is_summary;
 
   info = logtb_get_trans_info (include_query_info);

@@ -19710,6 +19710,13 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 
 	  [[fallthrough]];
 	default:
+	  if (op == PT_EQ && expr->info.expr.qualifier == PT_EQ_TORDER)
+	    {
+	      /* the DECODE equality compares a NULL as a value: a NULL first operand equals only the NULLs of the
+	       * second, which a NULL standing for that operand would make it equal to on every row (CBRD-28613), as
+	       * the first operand's check above keeps */
+	      goto end;
+	    }
 	  db_make_null (&dummy);
 	  arg2 = &dummy;
 	  type2 = PT_TYPE_NULL;
@@ -20069,7 +20076,15 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	      goto end;
 	    }
 	  result = pt_dbval_to_value (parser, &dbval_res);
-	  if (result)
+	  if (result && (op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+	    {
+	      /* an arm that continues the one before it prints as a fragment of that arm (" when ... else ..."), which
+	       * the value takes the place of: keep its text as a whole CASE or DECODE (CBRD-28562) */
+	      expr->info.expr.continued_case = 0;
+	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
+	      expr->info.expr.continued_case = 1;
+	    }
+	  else if (result)
 	    {
 	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
 	    }
@@ -20218,9 +20233,19 @@ end:
 	{
 	  if (alias_print == NULL || (PT_IS_VALUE_NODE (result) && !result->info.value.text))
 	    {
-	      /* print expr to alias_print */
+	      /* print expr to alias_print: an arm that continues the one before it prints whole, as for
+	       * expr_before_const_folding above, since the value prints as this text (CBRD-28562) */
 	      expr->alias_print = NULL;
-	      PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+	      if ((op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+		{
+		  expr->info.expr.continued_case = 0;
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		  expr->info.expr.continued_case = 1;
+		}
+	      else
+		{
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		}
 	    }
 	  if (alias_print == NULL)
 	    {
