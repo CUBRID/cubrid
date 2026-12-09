@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <cmath>
 #include <chrono>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -2723,18 +2724,29 @@ stats_count_histograms_of_class (MOP classop, SM_CLASS *class_, int attr_count, 
       return error;
     }
 
-  for (SM_ATTRIBUTE *att = class_->attributes; att != NULL && (int) names.size () < attr_count;
-       att = (SM_ATTRIBUTE *) att->header.next)
+  /* the vectors throw when memory runs out; the callers of this file take an error code */
+  try
     {
-      names.push_back (att->header.name);
-    }
-  if (names.empty ())
-    {
-      return NO_ERROR;
-    }
+      for (SM_ATTRIBUTE *att = class_->attributes; att != NULL && (int) names.size () < attr_count;
+	   att = (SM_ATTRIBUTE *) att->header.next)
+	{
+	  names.push_back (att->header.name);
+	}
+      if (names.empty ())
+	{
+	  return NO_ERROR;
+	}
 
-  values.resize (names.size () * 2);
-  value_ptrs.resize (names.size () * 2);
+      values.resize (names.size () * 2);
+      value_ptrs.resize (names.size () * 2);
+    }
+  catch (const std::bad_alloc &)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1,
+	      (size_t) attr_count * (sizeof (const char *) + 2 * (sizeof (DB_VALUE) + sizeof (const DB_VALUE *))));
+      return error;
+    }
   for (size_t k = 0; k < names.size (); k++)
     {
       db_make_object (&values[2 * k], classop);
