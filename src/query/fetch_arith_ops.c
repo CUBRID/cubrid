@@ -3281,9 +3281,7 @@ fetch_op_cast (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	   * row. The result of an arithmetic node is a peeked value, valid until the node is evaluated again,
 	   * and the operand's string lives as long (the row's attribute value, a constant, or the result of
 	   * the node below); who keeps a value longer copies it (fetch_copy_dbval ()). */
-	  *arithptr->value = *peek_right;
-	  arithptr->value->need_clear = false;
-	  arithptr->value->data.ch.info.compressed_need_clear = false;
+	  pr_share_value (peek_right, arithptr->value);
 	}
       else
 	{
@@ -3347,9 +3345,7 @@ fetch_op_cast_nofail (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 	   * row. The result of an arithmetic node is a peeked value, valid until the node is evaluated again,
 	   * and the operand's string lives as long (the row's attribute value, a constant, or the result of
 	   * the node below); who keeps a value longer copies it (fetch_copy_dbval ()). */
-	  *arithptr->value = *peek_right;
-	  arithptr->value->need_clear = false;
-	  arithptr->value->data.ch.info.compressed_need_clear = false;
+	  pr_share_value (peek_right, arithptr->value);
 	}
       else
 	{
