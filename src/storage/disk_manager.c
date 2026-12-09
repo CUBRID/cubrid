@@ -1519,9 +1519,9 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
  *   return: NO_ERROR or the error of setting the volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
  *
- * Note: The header is not changed when the volume name does not fit in the header page. The error stops the
- *       restart recovery instead of leaving a header that has the new creation information without the new name.
- *       A rollback in normal processing only logs ER_LOG_MAYNEED_MEDIA_RECOVERY and goes on (log_rollback_record).
+ * Note: This is the redo function. The header is not changed when the volume name does not fit in the header page.
+ *       The error stops the restart recovery instead of leaving a header that has the new creation information
+ *       without the new name. The undo function is disk_rv_undo_set_creation_time.
  */
 int
 disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -1550,6 +1550,34 @@ disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 }
 
 /*
+ * disk_rv_undo_set_creation_time () - Undo the modification of change creation stuff
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   rcv(in): Recovery structure
+ *
+ * Note: The old volume name may not fit any more, because the next volume name can be changed without logging
+ *       after this change (renamedb calls disk_set_link without logging). The header is then left as it is and the
+ *       error is only logged, as an error of undo stops the restart recovery at the same log record on every
+ *       restart and asserts in debug builds (log_rollback_record).
+ */
+int
+disk_rv_undo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  int error_code;
+
+  error_code = disk_rv_undoredo_set_creation_time (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
+}
+
+/*
  * disk_rv_dump_set_creation_time () - Dump either redo or undo change creation information
  *   return: void
  *   length_ignore(in): Length of Recovery Data
@@ -1571,9 +1599,9 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
  *   return: NO_ERROR or the error of setting the next volume name (e.g. ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
  *   rcv(in): Recovery structure
  *
- * Note: The header is not changed when the next volume name does not fit in the header page. The error stops the
- *       restart recovery instead of leaving a header that has the next volume id without the next volume name.
- *       A rollback in normal processing only logs ER_LOG_MAYNEED_MEDIA_RECOVERY and goes on (log_rollback_record).
+ * Note: This is the redo function. The header is not changed when the next volume name does not fit in the header
+ *       page. The error stops the restart recovery instead of leaving a header that has the next volume id without
+ *       the next volume name. The undo function is disk_rv_undo_link.
  */
 int
 disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -1597,6 +1625,32 @@ disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
+}
+
+/*
+ * disk_rv_undo_link () - Undo the link of a volume extension
+ *   return: NO_ERROR or an error other than ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG
+ *   rcv(in): Recovery structure
+ *
+ * Note: The header is left as it is and the error is only logged when the old next volume name does not fit,
+ *       as in disk_rv_undo_set_creation_time.
+ */
+int
+disk_rv_undo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  int error_code;
+
+  error_code = disk_rv_undoredo_link (thread_p, rcv);
+  if (error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG)
+    {
+      /* the error is in the error log; the header is not changed, but the caller sets the LSA of this undo on the
+       * page, so the page must be dirty */
+      er_clear ();
+      pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+      return NO_ERROR;
+    }
+
+  return error_code;
 }
 
 /*
