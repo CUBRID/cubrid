@@ -5428,7 +5428,13 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 
   data_len = ptr - start_ptr;
 
+  /* The serial value change this record describes is redo-only (serial_update_serial_object) and is never rolled
+   * back, not even by ROLLBACK TO SAVEPOINT or a failed statement (except when the same canceled range also created
+   * the serial; the record is then kept although the serial is gone). Put the record in a committed system operation so
+   * that CDC and flashback, which skip the records inside an aborted range the same way log_rollback does, keep it. */
+  log_sysop_start (thread_p);
   log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_DDL, data_len, (void *) supplemental_data);
+  log_sysop_commit (thread_p);
 
   free_and_init (supplemental_data);
 
