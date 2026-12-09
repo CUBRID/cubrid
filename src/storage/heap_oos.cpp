@@ -37,6 +37,7 @@
 #include "object_representation.h"
 #include "oos_file.hpp"
 #include "oos_log.hpp"
+#include "oos_small_vector.hpp"
 #include "oos_util.hpp"
 #include "porting.h"
 #include "storage_common.h"
@@ -50,6 +51,7 @@
 #include <cassert>
 #include <cstring>
 #include <climits>
+#include <cstdint>
 #include <new>
 #include <vector>
 
@@ -165,16 +167,32 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
  *	 chain.
  */
 static void
-heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, const std::vector<bool> &reused)
+heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, cubbase::span<const uint8_t> reused)
 {
-  std::vector<cubthread::entry::oos_published_ref> inserted;
+  if (thread_p->oos_oids.empty ())
+    {
+      thread_p->oos_oids.reserve (reused.size ());
+      for (uint8_t is_reused : reused)
+	{
+	  assert (is_reused != 0);
+	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
+	}
+      return;
+    }
+
+  oos_small_vector<cubthread::entry::oos_published_ref, 8> inserted;
   std::size_t next = 0;
 
-  inserted.swap (thread_p->oos_oids);
-  thread_p->oos_oids.reserve (inserted.size () + reused.size ());
-  for (bool is_reused : reused)
+  inserted.reserve (thread_p->oos_oids.size ());
+  for (const auto &entry : thread_p->oos_oids)
     {
-      if (is_reused)
+      inserted.push_back (entry);
+    }
+  thread_p->oos_oids.clear ();
+  thread_p->oos_oids.reserve (inserted.size () + reused.size ());
+  for (uint8_t is_reused : reused)
+    {
+      if (is_reused != 0)
 	{
 	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
 	  continue;
@@ -232,15 +250,12 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
     oos_buffer payload;
     oos_chain_ref result;
   };
-  std::vector<pending_value> values;
-  std::vector<oos_insert_request> requests;
-  std::vector<bool> reused;
+  oos_small_vector<pending_value, 8> values;
+  oos_small_vector<oos_insert_request, 8> requests;
+  oos_small_vector<uint8_t, 8> reused;
   int error = NO_ERROR;
   try
     {
-      values.reserve (repr->n_variable);
-      requests.reserve (repr->n_variable);
-      reused.reserve (repr->n_variable);
       for (int i = 0; i < repr->n_attributes; ++i)
 	{
 	  OR_ATTRIBUTE &attr = repr->attributes[i];
@@ -275,15 +290,16 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 		  error = ER_GENERIC_ERROR;
 		  break;
 		}
-	      reused.push_back (true);
+	      reused.push_back (1);
 	      continue;
 	    }
-	  reused.push_back (false);
+	  reused.push_back (0);
 	  values.push_back ({ stub, oos_buffer (const_cast<char *> (ref.m_value.memory), ref.length ()), {} });
 	}
       if (error == NO_ERROR)
 	{
 	  /* Collect every value before borrowing result addresses for the batch. */
+	  requests.reserve (values.size ());
 	  for (auto &value : values)
 	    {
 	      requests.push_back ({ value.payload, &value.result.head_oid, &value.result.identity_stamp });
@@ -306,7 +322,7 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 	    }
 	  if (values.size () != reused.size ())
 	    {
-	      heap_oos_publish_reused_in_order (thread_p, reused);
+	      heap_oos_publish_reused_in_order (thread_p, reused.cspan ());
 	    }
 	  pending->record ().set_record_length (record->length);
 	}
@@ -341,6 +357,10 @@ struct HEAP_OOS_EXPAND_STATE
   int dst_vot_bytes;
   int fixed_bitmap_bytes;
   std::vector<int> vot_entries;
+  /* Indexed by variable attribute; set only for OOS-marked entries. oos_lengths come from the inline stubs and size
+   * the expanded record before any chunk is read; oos_payloads are filled only once the record is known to fit. */
+  std::vector<oos_chain_ref> oos_refs;
+  std::vector<std::size_t> oos_lengths;
   std::vector<std::vector<char>> oos_payloads;
 };
 
@@ -352,7 +372,7 @@ static std::atomic<int> heap_Oos_test_last_skipped_cleanup_count { 0 };
 #endif
 
 static int heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
-    const RECDES *new_recdes, const char *op_ctx, OOS_REF_VECTOR &dropped_out);
+    const RECDES *new_recdes, const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out);
 static void heap_oos_write_record (const struct HEAP_OOS_EXPAND_STATE *state, char *dst);
 
 /*
@@ -415,15 +435,16 @@ heap_oos_parse_vot (HEAP_OOS_EXPAND_STATE *state)
 }
 
 /*
- * heap_oos_read_values () - Read the OOS value for every OOS-tagged variable index.
- *   return: NO_ERROR or error code
- *   thread_p(in): thread entry
- *   state(in/out): oos_payloads must be resized to n_var (empty vectors)
+ * heap_oos_parse_stubs () - Parse the inline stub of every OOS-marked variable attribute, keeping its chain
+ *   reference and its full value length. Reads no OOS chunk.
+ *   return: NO_ERROR or ER_HEAP_OOS_BAD_INLINE_HEADER
+ *   state(in/out): fills oos_refs and oos_lengths (both resized to n_var)
  */
 static int
-heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
+heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 {
-  std::vector<oos_read_request> requests;
+  state->oos_refs.resize (state->n_var);
+  state->oos_lengths.assign (state->n_var, 0);
 
   for (int i = 0; i < state->n_var; ++i)
     {
@@ -432,20 +453,44 @@ heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      oos_chain_ref oos_ref;
       DB_BIGINT oos_len;
 
       /* Reuse the single inline-stub parser (same [OID | full_length | identity stamp] layout, the same
        * field-boundary and corruption checks the lazy Resolve path uses). It has already er_set on error. */
       const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
-      if (heap_oos_parse_inline_ref (&rec, i, &oos_ref, &oos_len) != NO_ERROR)
+      if (heap_oos_parse_inline_ref (&rec, i, &state->oos_refs[i], &oos_len) != NO_ERROR)
 	{
 	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
 	}
 
-      state->oos_payloads[i].resize ((std::size_t) oos_len);
-      oos_read_request request = { oos_ref,
-				   oos_buffer (state->oos_payloads[i].data (), (std::size_t) oos_len)
+      state->oos_lengths[i] = (std::size_t) oos_len;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_read_values () - Read the OOS value of every OOS-marked variable attribute through one oos_read_many.
+ *   return: NO_ERROR or error code
+ *   thread_p(in): thread entry
+ *   state(in/out): oos_refs and oos_lengths filled by heap_oos_parse_stubs; fills oos_payloads
+ */
+static int
+heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
+{
+  std::vector<oos_read_request> requests;
+
+  state->oos_payloads.resize (state->n_var);
+  for (int i = 0; i < state->n_var; ++i)
+    {
+      if (!OR_IS_OOS (state->vot_entries[i]))
+	{
+	  continue;
+	}
+
+      state->oos_payloads[i].resize (state->oos_lengths[i]);
+      oos_read_request request = { state->oos_refs[i],
+				   oos_buffer (state->oos_payloads[i].data (), state->oos_lengths[i])
 				 };
       requests.push_back (request);
     }
@@ -498,7 +543,7 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
       if (OR_IS_OOS (state->vot_entries[i]))
 	{
 	  assert_release (src_val_len == OR_OOS_INLINE_SIZE);
-	  new_values_bytes += (int64_t) state->oos_payloads[i].size ();
+	  new_values_bytes += (int64_t) state->oos_lengths[i];
 	}
       else
 	{
@@ -520,6 +565,32 @@ heap_oos_compute_layout (HEAP_OOS_EXPAND_STATE *state)
 }
 
 /*
+ * heap_oos_expansion_doesnt_fit () - Tell whether an expansion of new_length bytes must answer S_DOESNT_FIT: it
+ *   outgrows the caller's COPY area (a PEEK always needs a new area), and no scan cache area may take its place,
+ *   because there is no scan cache or because the caller positioned recdes_p->data itself (keep_recdes_buffer).
+ *   The caller then grows its area to the negated length and retries.
+ *
+ *   heap_record_replace_oos_oids () asks this before any chunk is read, so a retry reads the chain only once.
+ *
+ *   return: true when the expansion does not fit
+ *   context(in): heap get context
+ *   new_length(in): expanded record length
+ */
+static bool
+heap_oos_expansion_doesnt_fit (const HEAP_GET_CONTEXT *context, int new_length)
+{
+  if (context->ispeeking != PEEK && context->recdes_p->area_size >= new_length)
+    {
+      return false;
+    }
+  if (context->scan_cache == NULL)
+    {
+      return true;
+    }
+  return context->ispeeking != PEEK && context->keep_recdes_buffer;
+}
+
+/*
  * heap_oos_build_record () - Assemble the expanded output record from the computed layout.
  *   return: SCAN_CODE
  *   thread_p(in): thread entry
@@ -532,20 +603,12 @@ heap_oos_build_record (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context, const 
   RECDES *rec = context->recdes_p;
   const int dst_offset_size = BIG_VAR_OFFSET_SIZE;
 
-  const bool need_copy_realloc = (rec->area_size < state->new_length);
-  const bool need_realloc = (context->ispeeking == PEEK) || need_copy_realloc;
+  /* heap_record_replace_oos_oids () has already answered S_DOESNT_FIT when no area may take the record. */
+  assert (!heap_oos_expansion_doesnt_fit (context, state->new_length));
+
+  const bool need_realloc = (context->ispeeking == PEEK) || (rec->area_size < state->new_length);
   if (need_realloc)
     {
-      if (context->scan_cache == NULL)
-	{
-	  rec->length = - (state->new_length);
-	  return S_DOESNT_FIT;
-	}
-      if (context->ispeeking != PEEK && need_copy_realloc && context->keep_recdes_buffer)
-	{
-	  rec->length = - (state->new_length);
-	  return S_DOESNT_FIT;
-	}
       context->scan_cache->assign_recdes_to_area (*rec, (size_t) state->new_length);
       if (rec->data == NULL || rec->area_size < state->new_length)
 	{
@@ -586,7 +649,7 @@ heap_oos_write_record (const HEAP_OOS_EXPAND_STATE *state, char *dst)
     {
       OR_PUT_INT (dst_vot + i * dst_offset_size, dst_first_value_rel + cumulative);
       const int val_len = (OR_IS_OOS (state->vot_entries[i])
-			   ? (int) state->oos_payloads[i].size ()
+			   ? (int) state->oos_lengths[i]
 			   : (OR_GET_VAR_OFFSET (state->vot_entries[i + 1]) - OR_GET_VAR_OFFSET (state->vot_entries[i])));
       cumulative += val_len;
     }
@@ -650,6 +713,12 @@ heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetc
 	  return ER_FAILED;
 	}
 
+      /* the layout and the writer take each value's length from oos_lengths, filled from the stubs */
+      if (heap_oos_parse_stubs (&state) != NO_ERROR)
+	{
+	  return ER_HEAP_OOS_BAD_INLINE_HEADER;
+	}
+
       state.oos_payloads.resize (state.n_var);
       for (int i = 0; i < state.n_var; ++i)
 	{
@@ -658,19 +727,12 @@ heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetc
 	      continue;
 	    }
 
-	  oos_chain_ref oos_ref;
-	  DB_BIGINT oos_len;
-	  if (heap_oos_parse_inline_ref (src, i, &oos_ref, &oos_len) != NO_ERROR)
-	    {
-	      return ER_HEAP_OOS_BAD_INLINE_HEADER;
-	    }
-
-	  int error_code = fetch (oos_ref, oos_len, state.oos_payloads[i]);
+	  int error_code = fetch (state.oos_refs[i], (DB_BIGINT) state.oos_lengths[i], state.oos_payloads[i]);
 	  if (error_code != NO_ERROR)
 	    {
 	      return error_code;
 	    }
-	  if ((DB_BIGINT) state.oos_payloads[i].size () != oos_len)
+	  if (state.oos_payloads[i].size () != state.oos_lengths[i])
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_OOS_CORRUPTED_RECORD, 0);
 	      return ER_HEAP_OOS_CORRUPTED_RECORD;
@@ -754,14 +816,25 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
 	  return S_ERROR;
 	}
 
-      state.oos_payloads.resize (state.n_var);
-
-      if (heap_oos_read_values (thread_p, &state) != NO_ERROR)
+      /* The inline stubs carry each value's full length, so size the expanded record before reading any chunk. */
+      if (heap_oos_parse_stubs (&state) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
 
       if (heap_oos_compute_layout (&state) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
+
+      /* A caller that gets S_DOESNT_FIT grows its area and retries; reading the chunks now would read them twice. */
+      if (heap_oos_expansion_doesnt_fit (context, state.new_length))
+	{
+	  rec->length = - (state.new_length);
+	  return S_DOESNT_FIT;
+	}
+
+      if (heap_oos_read_values (thread_p, &state) != NO_ERROR)
 	{
 	  return S_ERROR;
 	}
@@ -1054,10 +1127,10 @@ heap_oos_test_disarm_fail_before_vfid_lookup ()
  */
 static int
 heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes, const RECDES *new_recdes,
-			       const char *op_ctx, OOS_REF_VECTOR &dropped_out)
+			       const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out)
 {
-  OOS_REF_VECTOR old_oos_refs;
-  OOS_REF_VECTOR new_oos_refs;
+  OOS_REF_SMALL_VECTOR old_oos_refs;
+  OOS_REF_SMALL_VECTOR new_oos_refs;
   int error_code;
 
   dropped_out.clear ();
@@ -1094,7 +1167,7 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
     {
       for (const oos_chain_ref &old_ref : old_oos_refs)
 	{
-	  if (!oos_refs_contain_head_oid (new_oos_refs, &old_ref.head_oid))
+	  if (!oos_refs_contain_head_oid (new_oos_refs.cspan (), &old_ref.head_oid))
 	    {
 	      dropped_out.push_back (old_ref);
 	    }
@@ -1155,7 +1228,7 @@ int
 heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context,
 			      const RECDES *old_recdes, const RECDES *new_recdes, const char *op_ctx)
 {
-  OOS_REF_VECTOR dropped_refs;
+  OOS_REF_SMALL_VECTOR dropped_refs;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, op_ctx, dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
@@ -1163,7 +1236,7 @@ heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *co
     }
   /* The caller holds heap data pages; the commit resolves the OOS file (CBRD-28012). */
   return oos_log_heap_reclaim_intent (thread_p, context->hfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx,
-				      dropped_refs);
+				      dropped_refs.cspan ());
 }
 
 /*
@@ -1180,14 +1253,14 @@ int
 heap_oos_log_update_drop (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
 			  const RECDES *new_recdes)
 {
-  OOS_REF_VECTOR dropped_refs;
+  OOS_REF_SMALL_VECTOR dropped_refs;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, "mvcc update", dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
       return error_code;
     }
   /* The caller holds heap data pages; the OOS file is resolved by vacuum, not here. */
-  return oos_log_update_drop_intent (thread_p, context->hfid, dropped_refs);
+  return oos_log_update_drop_intent (thread_p, context->hfid, dropped_refs.cspan ());
 }
 
 /*
