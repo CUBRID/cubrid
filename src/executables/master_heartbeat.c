@@ -788,8 +788,10 @@ hb_cluster_job_heartbeat (HB_JOB_ARG * arg)
     {
       /* the calc score job runs only every ha_calc_score_interval_in_msecs. check here as well whether a node has left
        * more than ha_max_heartbeat_gap requests unanswered, before sending the next one that cannot be answered yet,
-       * so that the loss is decided in time. skip it before the first calc score job has run. */
-      if (hb_Cluster->is_score_calculated == true)
+       * so that the loss is decided in time, at most one ha_heartbeat_interval_in_msecs after the
+       * (ha_max_heartbeat_gap + 1)th unanswered request. skip it before the first calc score job has run, and on a
+       * replica, which never takes over. */
+      if (hb_Cluster->is_score_calculated == true && hb_Cluster->state != HB_NSTATE_REPLICA)
 	{
 	  has_lost_node = hb_cluster_has_lost_node ();
 	}
