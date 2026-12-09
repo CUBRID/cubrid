@@ -72,7 +72,8 @@ static void ldr_compat_call_target (DB_SESSION * session);
 static FILE *ldr_check_file (std::string & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
-static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args);
+static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
+				     int *skipped_trigger_cnt);
 static int ldr_compare_attribute_with_meta (char *table_name, char *meta, DB_ATTRIBUTE * attribute);
 static int ldr_compare_storage_order (FILE * schema_file);
 static void get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args);
@@ -842,7 +843,8 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       /* The flag is only a request; the server ignores it unless the client is a loaddb type.
        * In SA mode the option is ignored and the ordinary logging build is used. */
       btree_set_no_logging_index (args.no_logging_index);
-      if (ldr_exec_query_from_file (args.index_file.c_str (), index_file, &index_file_start_line, &args) != NO_ERROR)
+      if (ldr_exec_query_from_file (args.index_file.c_str (), index_file, &index_file_start_line, &args, NULL)
+	  != NO_ERROR)
 	{
 	  print_log_msg (1, "\nError occurred during index loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during index loading." "Aborting current transaction...\n";
@@ -872,11 +874,13 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 
   if (trigger_file != NULL)
     {
+      int skipped_trigger_cnt = 0;
+
       print_log_msg (1, "\nStart trigger loading.\n");
       logddl_set_loaddb_file_type (LOADDB_FILE_TYPE_TRIGGER);
       logddl_set_load_filename (args.trigger_file.c_str ());
-      if (ldr_exec_query_from_file (args.trigger_file.c_str (), trigger_file, &trigger_file_start_line, &args) !=
-	  NO_ERROR)
+      if (ldr_exec_query_from_file (args.trigger_file.c_str (), trigger_file, &trigger_file_start_line, &args,
+				    &skipped_trigger_cnt) != NO_ERROR)
 	{
 	  print_log_msg (1, "\nError occurred during trigger loading." "\nAborting current transaction...");
 	  msg_format = "Error occurred during trigger loading." "Aborting current transaction...\n";
@@ -894,6 +898,13 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
       AU_RESTORE (au_save);
 
       print_log_msg (1, "Trigger loading from %s finished.\n", args.trigger_file.c_str ());
+      if (skipped_trigger_cnt > 0)
+	{
+	  /* the other triggers are kept; the exit status tells that some are missing */
+	  print_log_msg (1, "%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+	  util_log_write_errstr ("%d trigger(s) could not be created and were skipped.\n", skipped_trigger_cnt);
+	  status = 3;
+	}
       db_commit_transaction ();
 
       fclose_and_init (trigger_file);
@@ -1046,9 +1057,11 @@ ldr_exec_query_interrupt_handler (void)
  *    file(in): FILE *
  *    start_line(in): start line
  *    commit_period(in): commit period
+ *    skipped_trigger_cnt(out): when not NULL, a CREATE TRIGGER that fails is counted here and skipped
  */
 static int
-ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args)
+ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
+			  int *skipped_trigger_cnt)
 {
   DB_SESSION *session = NULL;
   DB_QUERY_RESULT *res = NULL;
@@ -1201,6 +1214,15 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	    }
 
 	  ldr_print_error_msg (line, base_line, file_name);
+	  if (skipped_trigger_cnt != NULL && stmt_type == CUBRID_STMT_CREATE_TRIGGER
+	      && error != ER_LK_UNILATERALLY_ABORTED && error != ER_INTERRUPTED
+	      && db_Connect_status == DB_CONNECTION_STATUS_CONNECTED)
+	    {
+	      /* a trigger that is not created leaves nothing behind: go on with the next one */
+	      (*skipped_trigger_cnt)++;
+	      error = NO_ERROR;
+	      continue;
+	    }
 	  db_close_session (session);
 	  logddl_set_file_line (line + base_line);
 	  break;
@@ -1802,7 +1824,7 @@ ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args ar
       AU_SAVE_AND_DISABLE (au_save);
     }
 
-  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args) != NO_ERROR)
+  if (ldr_exec_query_from_file (args.schema_file.c_str (), schema_fp, &schema_file_start_line, &args, NULL) != NO_ERROR)
     {
       print_log_msg (1, "\nError occurred during schema loading." "\nAborting current transaction...");
       msg_format = "Error occurred during schema loading." "Aborting current transaction...\n";
