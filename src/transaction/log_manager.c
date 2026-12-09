@@ -17044,7 +17044,16 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
 
       fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, begin);
 
-      if (fileio_is_volume_exist (arv_name) == true)
+      if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == begin)
+	{
+	  /* Mounting it again would hand back the descriptor log_Gl.archive owns, and dismounting that would leave
+	   * log_Gl.archive.vdes closed under the next archive read. */
+	  first_lsa.pageid = log_Gl.archive.hdr.fpageid;
+	  first_lsa.offset = 0;
+
+	  LOG_ARCHIVE_CS_EXIT (thread_p);
+	}
+      else if (fileio_is_volume_exist (arv_name) == true)
 	{
 	  vdes = fileio_mount (thread_p, log_Db_fullname, arv_name, LOG_DBLOG_ARCHIVE_VOLID, false, false);
 	  if (vdes != NULL_VOLDES)
