@@ -214,6 +214,8 @@ extern int oos_create_file (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
 extern int oos_create_file (THREAD_ENTRY *thread_p, VFID &oos_vfid);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 extern int oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
+/* Forgets the bestspace hints of an OOS file that file_destroy destroys. */
+extern void oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid);
 /* Batch empty-page reclaim for an explicit candidate list (vacuum's fast path). Candidates are
  * sorted and deduped in place. Idempotent and zero-wait per page: busy, already-deallocated,
  * re-filled and sticky-first-page candidates are skipped. Stops at the first error (notably
