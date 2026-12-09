@@ -31,6 +31,10 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "config.h"
+
+#include <assert.h>
+#include <string.h>
+
 #include "file_manager.h"
 #include "heap_attrinfo.h"
 #include "mem_block.hpp"
@@ -140,6 +144,11 @@ typedef enum
   HEAP_SCAN_READ_LOCAL_CACHE = 1
 } HEAP_SCAN_READ_MODE;
 
+/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041).  A scan opened as a cached one
+ * whose local page buffer could not be allocated reads in COPY mode instead (heap_scancache_start_internal ()). */
+#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
+  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
+
 // *INDENT-OFF*
 typedef struct heap_scancache HEAP_SCANCACHE;
 struct heap_scancache
@@ -158,6 +167,8 @@ struct heap_scancache
     FILE_TYPE file_type;		/* The file type of the heap file being scanned. Can be FILE_HEAP or
 				         * FILE_HEAP_REUSE_SLOTS */
     MVCC_SNAPSHOT *mvcc_snapshot;	/* mvcc snapshot */
+    bool last_version_unseen;	/* set by a get that checks the snapshot: the version it returned is not the last
+				 * one, another transaction updated or deleted it after the snapshot */
     HEAP_SCANCACHE_NODE_LIST *partition_list;	/* list holding the heap file information for partition nodes involved
 						 * in the scan */
     PGBUF_COPY_BUFFER_HANDLE local_cache_handle;	/* local page cache for a cached scan; NULL unless cached scan */
@@ -378,6 +389,37 @@ typedef enum
   HEAP_PAGE_VACUUM_UNKNOWN	/* Heap page requires an unknown number of vacuum actions. */
 } HEAP_PAGE_VACUUM_STATUS;
 
+/*
+ * Forwarding record: the home slot record of a REC_RELOCATION or REC_BIGONE row. It holds, at offset 0, the OID of the
+ * REC_NEWHOME record or of the first overflow page. Every reader in the heap, vacuum and recovery code goes through
+ * heap_fwd_record_get_oid () and every buffer that copies one is a HEAP_FWD_RECORD_AREA, so the layout and the size are
+ * defined here only. The page dumper spage_dump_record () prints the slot bytes on its own; it depends only on the
+ * forward OID staying at offset 0.
+ */
+#define HEAP_FWD_RECORD_SIZE OR_OID_SIZE
+
+typedef union heap_fwd_record_area HEAP_FWD_RECORD_AREA;
+union heap_fwd_record_area
+{
+  OID forward_oid;		/* keeps the area aligned for an OID */
+  char data[HEAP_FWD_RECORD_SIZE];
+};
+
+/*
+ * heap_fwd_record_get_oid () - read the forward OID out of a forwarding record
+ *   fwd_recdes (in): the home slot record of a REC_RELOCATION or REC_BIGONE row (PEEK or COPY)
+ *   forward_oid (out): OID of the REC_NEWHOME record or of the first overflow page
+ */
+static inline void
+heap_fwd_record_get_oid (const RECDES * fwd_recdes, OID * forward_oid)
+{
+  assert (fwd_recdes != NULL && fwd_recdes->data != NULL && forward_oid != NULL);
+  assert (fwd_recdes->type == REC_RELOCATION || fwd_recdes->type == REC_BIGONE);
+  assert (fwd_recdes->length == HEAP_FWD_RECORD_SIZE);
+
+  memcpy (forward_oid, fwd_recdes->data, sizeof (OID));
+}
+
 /* Use CONSUME_RAW_BYTES only when the caller needs materialized logical RECDES bytes outside the OOS-aware
  * attribute layer; otherwise preserve the stored RECDES (CBRD-26847). */
 typedef enum
@@ -428,7 +470,6 @@ extern int heap_classrepr_dump_anyfixed (void);
 extern int heap_manager_initialize (void);
 extern int heap_classrepr_restart_cache (void);
 extern int heap_manager_finalize (void);
-extern int heap_update_all_bestspaces (THREAD_ENTRY * thread_p);
 extern int heap_assign_address (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * oid,
 				int expected_length);
 extern const OID *heap_ovf_delete (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * ovf_oid, VFID * ovf_vfid_p);
@@ -483,6 +524,71 @@ extern SCAN_CODE heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * 
 extern bool heap_page_is_not_in_heap (THREAD_ENTRY * thread_p, PAGE_PTR page_heap);
 extern bool heap_page_belongs_to_class (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, const OID * class_oid);
 
+/* a heap's data sectors in file order, taken after a snapshot and kept for the calls that walk the heap with it
+ * (heap_file_order_cache_get ()); unloaddb keeps one in its transaction descriptor between fetch calls */
+/* the read-ahead of a file-order walk: the pages of the next sectors of the walk are hinted to the OS while it reads
+ * the current one; the distance in sectors is tuned while the walk goes (heap_file_order_scan_tune ()) */
+typedef struct heap_file_order_read_ahead HEAP_FILE_ORDER_READ_AHEAD;
+struct heap_file_order_read_ahead
+{
+  int max;			/* the upper bound of the distance; 0 turns the hints off */
+  int distance;			/* the sectors of the walk hinted ahead of the one being read */
+  int next_idx;			/* the first sector not hinted yet */
+  int cur_idx;			/* the sector the counters below are for; -1 before the first */
+  int cur_pages;		/* the pages fixed in that sector */
+  int cur_stalled;		/* ... of them, the ones that waited for the device */
+  INT64 cur_stall_us;		/* ... and how long they waited */
+  double avg_stall_us;		/* the wait per sector, smoothed; negative before the first sector */
+  int probing;			/* after a raise: the sectors hinted at the old distance still to be read */
+  int window_left;		/* after those: the sectors left in the window that judges the raise */
+  INT64 window_stall_us;	/* the wait in that window */
+  double stall_before;		/* avg_stall_us at the raise */
+  int prev_distance;		/* the distance before the raise */
+  int ceiling;			/* while ceiling_hold is positive, the distance is not raised over ceiling */
+  int ceiling_hold;
+  int quiet;			/* the sectors in a row whose hints found every page in the buffer */
+};
+
+typedef struct heap_file_order_cache HEAP_FILE_ORDER_CACHE;
+struct heap_file_order_cache
+{
+  TRANID trid;			/* the transaction the sectors were taken for */
+  unsigned int build_serial;	/* the build of that transaction's snapshot they were taken after */
+  OID class_oid;
+  HFID hfid;
+  int nsects;
+  FILE_PARTIAL_SECTOR *sectors;	/* sorted by VSID; malloc'ed, so any thread may let them go */
+  HEAP_FILE_ORDER_READ_AHEAD ra;	/* kept over the fetch requests of the walk */
+};
+
+extern int heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cache_p, TRANID trid,
+				      unsigned int build_serial, const OID * class_oid, const HFID * hfid);
+extern void heap_file_order_cache_free (HEAP_FILE_ORDER_CACHE ** cache_p);
+
+/* a heap walked in file order: page by page from the sector bitmaps of a HEAP_FILE_ORDER_CACHE instead of following
+ * the page links (heap_file_order_scan_start ()) */
+typedef struct heap_file_order_scan HEAP_FILE_ORDER_SCAN;
+struct heap_file_order_scan
+{
+  HFID hfid;
+  const FILE_PARTIAL_SECTOR *sectors;	/* the heap's data sectors, sorted by VSID; borrowed */
+  int nsects;
+  int nparts;			/* the sectors are split by sector id modulo nparts; 1 reads every sector */
+  int part;			/* the part read: the sectors whose id modulo nparts is part */
+  int sect_idx;			/* the sector being read */
+  size_t pgoffset;		/* the page offset in that sector to look from */
+  VPID vpid;			/* the page being read; null between pages */
+  VPID resume_vpid;		/* the page of the row to resume after, until the scan fixes it again */
+  OID last_oid;			/* the last row returned from vpid; null at the page's start */
+  HEAP_FILE_ORDER_READ_AHEAD *ra;	/* the cache's read-ahead */
+};
+
+extern void heap_file_order_scan_start (const HFID * hfid, HEAP_FILE_ORDER_CACHE * cache, int nparts, int part,
+					const OID * resume_oid, int read_ahead_max, HEAP_FILE_ORDER_SCAN * scan);
+extern SCAN_CODE heap_file_order_scan_next (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan, OID * class_oid,
+					    OID * oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
+					    HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy);
+
 extern SCAN_CODE heap_prev_record_info (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid, OID * next_oid,
 					RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
 					DB_VALUE ** cache_recordinfo);
@@ -516,6 +622,7 @@ extern int heap_get_num_data_pages (THREAD_ENTRY * thread_p, const HFID * hfid, 
  * heap_estimate () below still returns *npages (or -1 on error) -- do not test the two the same way. */
 extern int heap_get_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs,
 				 int *avg_length);
+extern int heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * repl_on);
 
 extern int heap_estimate (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs, int *avg_length);
 extern int heap_estimate_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid);
@@ -553,6 +660,8 @@ extern int heap_attrinfo_set_converted (const OID * inst_oid, ATTR_ID attrid, DB
 					TP_VALUE_CONVERTER conv);
 extern SCAN_CODE heap_attrinfo_transform_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
 						  RECDES * old_recdes, record_descriptor * new_recdes);
+extern SCAN_CODE heap_attrinfo_transform_to_disk_keep_form (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
+							    RECDES * old_recdes, record_descriptor * new_recdes);
 extern SCAN_CODE heap_attrinfo_transform_to_disk_except_lob (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
 							     RECDES * old_recdes, record_descriptor * new_recdes);
 
@@ -604,8 +713,8 @@ extern int heap_get_referenced_by (THREAD_ENTRY * thread_p, OID * class_oid, con
 
 extern int heap_prefetch (THREAD_ENTRY * thread_p, OID * class_oid, const OID * oid, LC_COPYAREA_DESC * prefetch);
 extern DISK_ISVALID heap_check_all_pages (THREAD_ENTRY * thread_p, HFID * hfid);
-extern DISK_ISVALID heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid);
-extern DISK_ISVALID heap_check_all_heaps (THREAD_ENTRY * thread_p);
+extern DISK_ISVALID heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid, bool repair);
+extern DISK_ISVALID heap_check_all_heaps (THREAD_ENTRY * thread_p, bool repair);
 
 extern int heap_chnguess_get (THREAD_ENTRY * thread_p, const OID * oid, int tran_index);
 extern int heap_chnguess_put (THREAD_ENTRY * thread_p, const OID * oid, int tran_index, int chn);
@@ -642,6 +751,8 @@ extern int heap_dump_capacity (THREAD_ENTRY * thread_p, FILE * fp, const HFID * 
 extern OR_CLASSREP *heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes,
 					REPR_ID reprid, int *idx_incache);
 extern int heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache);
+extern void heap_classrepr_pin_begin (void);
+extern void heap_classrepr_pin_end (void);
 extern REPR_ID heap_get_class_repr_id (THREAD_ENTRY * thread_p, OID * class_oid);
 extern int heap_classrepr_find_index_id (OR_CLASSREP * classrepr, const BTID * btid);
 #if defined (ENABLE_UNUSED_FUNCTION)
@@ -653,6 +764,10 @@ extern int heap_attrinfo_set_uninitialized_global (THREAD_ENTRY * thread_p, OID 
 extern int heap_rv_redo_newpage (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int heap_rv_redo_newpage_reuse_oid (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int heap_rv_undoredo_pagehdr (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int heap_rv_undoredo_stats (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int heap_rv_bsmap_init (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int heap_rv_bsmap_entries (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
+extern int heap_rv_bsmap_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int heap_rv_undo_mark_page_in_heap (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int heap_rv_redo_mark_page_in_heap (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void heap_rv_dump_statistics (FILE * fp, int ignore_length, void *data);
@@ -763,8 +878,36 @@ extern int heap_rv_nop (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int heap_rv_update_chain_after_mvcc_op (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern INT16 heap_rv_remove_flags_from_offset (INT16 offset);
 
-extern void heap_add_bestpage (THREAD_ENTRY * thread_p, HFID * hfid, PAGE_PTR pgptr, std::uint16_t prev_freespace =
-			       0, PGBUF_WATCHER * header_watcher = NULL);
+extern void heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr);
+extern bool heap_bestspace_classify_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, OID * class_oid,
+					  std::uint8_t * code);
+
+typedef struct heap_bsmap_audit HEAP_BSMAP_AUDIT;
+struct heap_bsmap_audit
+{
+  int pages;			/* data pages walked (the header page included) */
+  int under;			/* the map's tier is lower than the page's: hidden space */
+  int missing;			/* the map does not know the page */
+  int unverified;		/* the map holds UNVERIFIED for the page */
+  int repaired;			/* fed back with repair */
+  int orphans;			/* orphan map pages in the chain: flagged BESTSPACE, not in the header's list */
+  int refused;			/* damaged orphans heap_bsmap_free_orphan () would not take; not in orphans */
+  int freed;			/* orphan map pages freed with repair */
+};
+extern int heap_bestspace_audit (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, HEAP_BSMAP_AUDIT * audit);
+extern bool heap_bestspace_is_heap_rcvindex (LOG_RCVINDEX rcvindex);
+extern void heap_bestspace_rv_record (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern void heap_bestspace_rv_record_chain (THREAD_ENTRY * thread_p, const VPID * vpid, const char *data, int length,
+					    const LOG_LSA * lsa);
+extern void heap_bestspace_rv_start (void);
+extern void heap_bestspace_rv_finish (THREAD_ENTRY * thread_p);
+extern void heap_bestspace_drop (const VFID * vfid);
+extern void heap_bestspace_quiesce (const VFID * vfid, bool retire);
+extern void heap_bestspace_end_quiesce (const VFID * vfid);
+extern int heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy);
+extern int heap_bsmap_free_orphan (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, bool * busy);
+extern void heap_bestspace_daemon_init (void);
+extern void heap_bestspace_daemon_destroy (void);
 
 extern int heap_rv_mvcc_redo_redistribute (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int heap_vacuum_all_objects (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, MVCCID threshold_mvccid);
@@ -798,11 +941,21 @@ extern bool heap_is_page_header (THREAD_ENTRY * thread_p, PAGE_PTR page);
 
 extern int heap_alloc_new_page (THREAD_ENTRY * thread_p, HFID * hfid, OID class_oid, PGBUF_WATCHER * home_hint_p,
 				VPID * new_page_vpid);
+
+// *INDENT-OFF*
+namespace cubstorage
+{
+  class bestspace;
+}
+// *INDENT-ON*
 extern int heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * new_page_vpids,
-				 PGBUF_WATCHER * new_pg_watcher);
+				 PGBUF_WATCHER * new_pg_watcher, cubstorage::bestspace * bestspace);
 
 extern int heap_nonheader_page_capacity ();
-extern int heap_oos_inline_target_size (void);
+extern int heap_oos_auto_inline_target_size (void);
+extern int heap_oos_check_trigger_threshold (void);
+extern int heap_oos_check_trigger_threshold_for_page_size (PGLENGTH io_page_size);
+extern int heap_oos_inline_target_size (const OID * class_oid);
 
 extern int heap_rv_postpone_append_pages_to_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv);
 extern int heap_rv_postpone_mark_pages_in_heap (THREAD_ENTRY * thread_p, LOG_RCV * recv);

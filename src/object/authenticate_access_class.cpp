@@ -34,6 +34,7 @@
 #include "transaction_cl.h"
 #include "virtual_object.h"
 #include "schema_system_catalog.hpp" /* sm_is_system_class () */
+#include "sp_context_rules.hpp"
 
 #define UNIQUE_SAVEPOINT_CHANGE_OWNER_WITH_RENAME "cHANGEoWNERwITHrENAME"
 #define IS_CATALOG_CLASS(name) sm_is_system_class (std::string_view (name))
@@ -276,7 +277,8 @@ au_change_class_owner_including_partitions (MOP class_mop, MOP owner_mop)
 	{
 	  error = sm_add_constraint (class_mop, saved->constraint_type, saved->name, (const char **) saved->att_names,
 				     saved->asc_desc, saved->prefix_length, false, saved->filter_predicate,
-				     saved->func_index_info, saved->comment, saved->index_status);
+				     saved->func_index_info, saved->comment, saved->index_status, &saved->created_time,
+				     &saved->updated_time);
 	  if (error != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -380,6 +382,15 @@ fetch_class (MOP op, MOP *return_mop, SM_CLASS **return_class, AU_FETCHMODE fetc
   if (op == NULL)
     {
       return ER_FAILED;
+    }
+
+  if ((fetchmode == AU_FETCH_WRITE || fetchmode == AU_FETCH_UPDATE) && sp_In_sql_depth > 0)
+    {
+      error = sp_check_object_write (op);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
     }
 
   classmop = NULL;
@@ -793,6 +804,15 @@ fetch_instance (MOP op, MOBJ *obj_ptr, AU_FETCHMODE fetchmode, LC_FETCH_VERSION_
       return error;
     }
 
+  if ((fetchmode == AU_FETCH_WRITE || fetchmode == AU_FETCH_UPDATE) && sp_In_sql_depth > 0)
+    {
+      error = sp_check_object_write (op);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+
   /* DO NOT PUT ANY RETURNS FROM HERE UNTIL THE AU_RESTORE */
   AU_SAVE_AND_DISABLE (save);
 
@@ -973,6 +993,16 @@ is_protected_class (MOP classmop, SM_CLASS *sm_class, DB_AUTH auth)
       illegal = auth & (AU_ALTER);
     }
   return illegal;
+}
+
+/*
+ * au_authorization_cache_version () - changes whenever the authorization caches are reset (at the end of every
+ *   transaction): a privilege checked under an older version may since have been revoked by another client
+ */
+unsigned int
+au_authorization_cache_version (void)
+{
+  return Au_cache.get_reset_version ();
 }
 
 /*

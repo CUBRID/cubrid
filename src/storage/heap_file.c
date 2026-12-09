@@ -69,6 +69,7 @@
 #include "server_interface.h"
 #include "elo.h"
 #include "db_elo.h"
+#include "es_posix.h"
 #include "string_opfunc.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -80,6 +81,10 @@
 #endif /* ENABLE_SYSTEMTAP */
 #include "dbtype.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#if defined (SERVER_MODE)
+#include "thread_daemon.hpp"
+#include "thread_looper.hpp"
+#endif /* SERVER_MODE */
 #include "db_value_printer.hpp"
 #include "log_append.hpp"
 #include "string_buffer.hpp"
@@ -91,6 +96,7 @@
 #include "px_parallel.hpp"
 #include "ftab_set.hpp"
 #include "bit.h"		/* bit64_is_set */
+#include "fault_injection.h"
 
 #include <algorithm>
 #if defined(CUBRID_UNIT_TEST_ENABLED)
@@ -172,10 +178,6 @@ static int rv;
 #define HEAP_SCAN_ORDERED_HFID(scan) \
   (((scan) != NULL) ? (&(scan)->node.hfid) : (PGBUF_ORDERED_NULL_HFID))
 
-/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041). */
-#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
-  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
-
 typedef enum
 {
   HEAP_FINDSPACE_FOUND,
@@ -212,27 +214,28 @@ struct heap_hdr_stats
   VFID oos_vfid;		/* OOS file identifier (if any) */
   int unfill_space;		/* Stop inserting when page has run below this. leave it for updates */
 
-  int num_pages;		/* Estimation of number of user heap pages. Consult file manager if accurate number is needed */
+  int num_pages;		/* Estimation of number of data pages (the heap header page included, map pages not) */
   uint64_t num_recs;		/* Estimation of number of objects in heap */
   uint64_t recs_sumlen;		/* Estimation total length of records */
-
-  struct
-  {
-    std::size_t num_candidates;
-    // *INDENT-OFF*
-    cubstorage::bestspace_entry candidates[cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE];
-    // *INDENT-ON*
-
-    std::size_t num_shards;
-
-    std::size_t num_pages;
-    VPID pages[cubstorage::bestspace::MAX_SHARD_PAGE_COUNT];
-  } bestspace;
 
   int reserve0;			/* Nothing reserved for future */
   int reserve1;			/* Nothing reserved for future */
   int reserve2;			/* Nothing reserved for future */
+
+  /* the bestspace map. RVHF_STATS logs only the members above (HEAP_HDR_STATS_LOGGED_SIZE), so its undo cannot bring
+   * back an older map; these change only through RVHF_BESTSPACE_MAP_* redo records. */
+  INT16 bsmap_version;		/* HEAP_BSMAP_VERSION */
+  INT16 bsmap_flags;		/* HEAP_BSMAP_FLAG_PAGES: the map is in map pages and bsmap_inline is unused */
+  INT32 bsmap_num_pages;	/* map pages linked from bsmap_first_vpid */
+  VPID bsmap_first_vpid;
+  // *INDENT-OFF*
+  cubstorage::bestspace_map_entry bsmap_inline[cubstorage::bestspace_map::INLINE_SECTORS];
+  // *INDENT-ON*
 };
+
+#define HEAP_HDR_STATS_LOGGED_SIZE (offsetof (HEAP_HDR_STATS, bsmap_version))
+#define HEAP_BSMAP_VERSION 1
+#define HEAP_BSMAP_FLAG_PAGES 0x1
 
 /* Define heap page flags. */
 #define HEAP_PAGE_FLAG_BESTSPACE		  0x00000001
@@ -255,8 +258,6 @@ struct heap_hdr_stats
 
 #define HEAP_PAGE_CLEAR_NOT_IN_HEAP(chain) \
   ((chain)->flags &= ~HEAP_PAGE_FLAG_NOT_IN_HEAP)
-
-#define HEAP_BESTSPACE_ENTRIES_SLOTID (HEAP_HEADER_AND_CHAIN_SLOTID + 1)
 
 #define HEAP_PAGE_SET_VACUUM_STATUS(chain, status) \
   do \
@@ -293,6 +294,94 @@ struct heap_chain
   MVCCID max_mvccid;		/* Max MVCCID of any MVCC operations in page. */
   INT32 flags;			/* Flags for heap page. High 2 bits are used for vacuum state. */
 };
+
+static_assert (sizeof (HEAP_HDR_STATS) != sizeof (HEAP_CHAIN), "header and chain records are told apart by length");
+static_assert (HEAP_HDR_STATS_LOGGED_SIZE % 4 == 0, "RVHF_STATS image must stay aligned");
+/* old log records hold RVHF_STATS images of this length, so it is pinned */
+static_assert (HEAP_HDR_STATS_LOGGED_SIZE == 76, "RVHF_STATS logs 76 bytes of the heap header (on-disk log format)");
+/* the heap header record on disk, with the inline map entries */
+static_assert (sizeof (HEAP_HDR_STATS) == 176, "the heap header record is 176 bytes (on-disk format)");
+
+/*
+ * Bestspace map pages: heap chain pages flagged BESTSPACE. Slot HEAP_BESTSPACE_ENTRIES_SLOTID holds
+ * HEAP_BSMAP_PAGE_HDR and heap_bsmap_entries_per_page () entries, always at full length; count says how many are in
+ * use. Entry i of map page k is sector k * heap_bsmap_entries_per_page () + i of the map. Slot 1 cannot collide with
+ * a heap record: heap_page_is_bestspace () keeps inserts and scans away from flagged pages.
+ */
+#define HEAP_BESTSPACE_ENTRIES_SLOTID 1
+#define HEAP_BSMAP_MAGIC 0x50414D42	/* "BMAP" */
+
+typedef struct heap_bsmap_page_hdr HEAP_BSMAP_PAGE_HDR;
+struct heap_bsmap_page_hdr
+{
+  INT32 magic;
+  INT16 version;
+  INT16 next_volid;		/* next map page */
+  INT32 next_pageid;
+  INT32 count;			/* entries in use, from the first */
+  VFID owner_vfid;		/* the heap file of the page: checked before every write */
+};
+
+/* RVHF_BESTSPACE_MAP_ENTRIES item: index is the entry index on a map page, the inline slot on the header page */
+typedef struct heap_bsmap_log_item HEAP_BSMAP_LOG_ITEM;
+struct heap_bsmap_log_item
+{
+  INT32 index;
+  INT32 pad;
+  // *INDENT-OFF*
+  cubstorage::bestspace_map_entry entry;
+  // *INDENT-ON*
+};
+
+/* heap_bsmap_page_in_file () results */
+typedef enum
+{
+  HEAP_BSMAP_IN_FILE,
+  HEAP_BSMAP_NOT_IN_FILE,
+  HEAP_BSMAP_IN_FILE_BUSY	/* cannot be told now: the file header is latched by someone else, or a read failed */
+} HEAP_BSMAP_IN_FILE_STATE;
+
+/* what a latched page is for heap_bsmap_free_orphan () */
+typedef enum
+{
+  HEAP_BSMAP_NOT_ORPHAN,	/* not a map page of the heap (or one with a record that is not right) */
+  HEAP_BSMAP_ORPHAN_RECORD,	/* a map page with the heap's record: magic, version, owner VFID */
+  HEAP_BSMAP_ORPHAN_NO_RECORD	/* flagged BESTSPACE with no record at all: the caller checks that the file has it */
+} HEAP_BSMAP_ORPHAN_KIND;
+
+/* RVHF_BESTSPACE_MAP_LINK */
+#define HEAP_BSMAP_LINK_HEADER 0	/* on the heap header: bsmap_num_pages, bsmap_flags, bsmap_first_vpid */
+typedef struct heap_bsmap_link HEAP_BSMAP_LINK;
+struct heap_bsmap_link
+{
+  INT32 target;			/* HEAP_BSMAP_LINK_HEADER */
+  INT32 num_pages;
+  INT16 flags;
+  INT16 pad;
+  VPID vpid;			/* the first map page (unchanged if NULL) */
+};
+
+static int
+heap_bsmap_entries_per_page (void)
+{
+  static int per_page = 0;
+
+  if (per_page == 0)
+    {
+      int bytes = spage_max_record_size () - DB_ALIGN (sizeof (HEAP_CHAIN), HEAP_MAX_ALIGN) - SPAGE_SLOT_SIZE;
+      per_page = (bytes - (int) sizeof (HEAP_BSMAP_PAGE_HDR)) / (int) sizeof (cubstorage::bestspace_map_entry);
+      /* a persist-dirty group spans at most 2 pages */
+      assert (per_page >= (int) cubstorage::bestspace_map::FANOUT);
+    }
+  return per_page;
+}
+
+static int
+heap_bsmap_page_record_length (void)
+{
+  return (int) sizeof (HEAP_BSMAP_PAGE_HDR) + heap_bsmap_entries_per_page ()
+    * (int) sizeof (cubstorage::bestspace_map_entry);
+}
 
 #define HEAP_CHK_ADD_UNFOUND_RELOCOIDS 100
 
@@ -525,6 +614,35 @@ static int heap_Maxslotted_reclength;
 static int heap_Slotted_overhead = 4;	/* sizeof (SPAGE_SLOT) */
 
 static HEAP_CLASSREPR_CACHE *heap_Classrepr = NULL;
+
+/*
+ * Latest class representations a query execution on this thread keeps fixed, to hand them out again without the
+ * cache mutexes every statement on a hot class would queue on.  None changes under the execution: DDL takes SCH_M,
+ * which waits for the lock the execution holds on each class it reads or writes, and a statement runs no DDL of its
+ * own (sp_check_statement_allowed (), CBRD-27579).  The parent of a foreign key is read before its lock, for its
+ * partitioning only, which DDL cannot change while the key refers to it (do_alter_partitioning_pre ()).
+ */
+#define HEAP_CLASSREPR_PIN_MAX 4	/* classes one execution keeps; requests for more go through the cache */
+
+typedef struct heap_classrepr_pin HEAP_CLASSREPR_PIN;
+struct heap_classrepr_pin
+{
+  OID class_oid;
+  OR_CLASSREP *repr;
+  int idx_incache;		/* cache index of the fix the pin keeps */
+  int lent;			/* handed out and not taken back yet */
+};
+
+typedef struct heap_classrepr_pins HEAP_CLASSREPR_PINS;
+struct heap_classrepr_pins
+{
+  int depth;			/* query executions running on this thread, nested */
+  int count;			/* slots of pin[] in use */
+  HEAP_CLASSREPR_PIN pin[HEAP_CLASSREPR_PIN_MAX];
+};
+
+static thread_local HEAP_CLASSREPR_PINS heap_Classrepr_pins;
+
 static HEAP_CHNGUESS heap_Guesschn_area = { NULL, NULL, NULL, false, 0,
   0, 0, 0
 };
@@ -624,6 +742,9 @@ static PAGE_PTR heap_scan_pb_latch_and_fetch_debug (THREAD_ENTRY * thread_p, con
 #endif /* !NDEBUG */
 
 static int heap_classrepr_initialize_cache (void);
+static int heap_max_slotted_reclength_for_page_size (PGLENGTH db_page_size);
+static int heap_nonheader_page_capacity_for_page_size (PGLENGTH db_page_size);
+static int heap_oos_auto_inline_target_size_for_page_size (PGLENGTH db_page_size);
 static int heap_classrepr_finalize_cache (void);
 static int heap_classrepr_decache_guessed_last (const OID * class_oid);
 #ifdef SERVER_MODE
@@ -642,6 +763,12 @@ static int heap_classrepr_entry_remove_from_LRU (HEAP_CLASSREPR_ENTRY * cache_en
 static HEAP_CLASSREPR_ENTRY *heap_classrepr_entry_alloc (void);
 static int heap_classrepr_entry_free (HEAP_CLASSREPR_ENTRY * cache_entry);
 
+static OR_CLASSREP *heap_classrepr_get_from_cache (THREAD_ENTRY * thread_p, const OID * class_oid,
+						   RECDES * class_recdes, REPR_ID reprid, int *idx_incache);
+static OR_CLASSREP *heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_incache);
+static bool heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache);
+static int heap_classrepr_loan_index (int idx_incache);
+static int heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache);
 static OR_CLASSREP *heap_classrepr_get_from_record (THREAD_ENTRY * thread_p, REPR_ID * last_reprid,
 						    const OID * class_oid, RECDES * class_recdes, REPR_ID reprid);
 
@@ -655,29 +782,29 @@ static int heap_vpid_alloc (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR
 #endif /* ENABLE_UNUSED_FUNCTION */
 static VPID *heap_vpid_remove (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_HDR_STATS * heap_hdr, VPID * rm_vpid);
 
-static void heap_bestspace_clear_candidates (cubstorage::bestspace_entry * candidates, std::size_t * num_candidates,
-					     std::size_t max_candidates);
-static void heap_bestspace_add_candidate (cubstorage::bestspace_entry * candidates, std::size_t * num_candidates,
-					  std::size_t max_candidates, cubstorage::bestspace_entry * candidate);
-static int heap_bestspace_fix_page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid,
-				    PGBUF_WATCHER * page_watcher);
-
-static int heap_create_bestspace (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_HDR_STATS * heap_hdr,
-				  cubstorage::bestspace_entry * first_entry);
-static int heap_update_bestspace_chain (THREAD_ENTRY * thread_p, const OID * class_oid, const HFID * hfid,
-					const VPID * pages, int num_pages);
-static int heap_update_bestspace_entries (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * pages,
-					  int num_pages, const cubstorage::bestspace_entry * entries, int num_entries);
-static int heap_load_bestspace (THREAD_ENTRY * thread_p, HFID * hfid, const HEAP_HDR_STATS * header,
-				cubstorage::bestspace_entry * entries, cubstorage::bestspace_entry * candidates);
-
 // *INDENT-OFF*
-static int heap_update_bestspace (THREAD_ENTRY * thread_p, const HFID * hfid, cubstorage::bestspace *bestspace);
-static int heap_update_bestspace_registry_entry (const HFID * hfid, cubstorage::bestspace *bestspace, void *args);
 static cubstorage::bestspace *heap_build_bestspace (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid,
 						    PGBUF_WATCHER * header_watcher);
 static cubstorage::bestspace *heap_find_bestspace (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid,
 						   PGBUF_WATCHER * header_watcher);
+static HEAP_HDR_STATS *heap_bsmap_get_header (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+static int heap_bsmap_load_pages (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+				  cubstorage::bestspace_map * map, VPID ** pages, std::size_t * num_pages,
+				  VPID * unread);
+static void heap_bsmap_add_missing_sectors (THREAD_ENTRY * thread_p, const HFID * hfid,
+					    cubstorage::bestspace_map * map);
+static void heap_bsmap_feed_latched (THREAD_ENTRY * thread_p, cubstorage::bestspace_map * map, PAGE_PTR pgptr);
+static void heap_bsmap_drop_removed_page (const HFID * hfid, const VPID * vpid);
+static void heap_bsmap_absorb_pending (THREAD_ENTRY * thread_p, const HFID * hfid, cubstorage::bestspace * bestspace);
+static void heap_bsmap_finalize_tables (void);
+static int heap_bsmap_free_orphan_internal (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid,
+					    cubstorage::bestspace * bestspace, int *reads, bool * busy);
+static bool heap_bsmap_in_layout (cubstorage::bestspace * bestspace, const VPID * vpid);
+static bool heap_bsmap_is_listed (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+				  const VPID * vpid, cubstorage::bestspace * bestspace, int *reads);
+static HEAP_BSMAP_IN_FILE_STATE heap_bsmap_page_in_file (THREAD_ENTRY * thread_p, const HFID * hfid,
+							 const VPID * vpid, int *reads);
+static HEAP_BSMAP_ORPHAN_KIND heap_bsmap_orphan_kind (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const HFID * hfid);
 // *INDENT-ON*
 
 STATIC_INLINE int heap_find_bestpage (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, std::uint16_t size,
@@ -722,6 +849,7 @@ static SCAN_CODE heap_get_if_diff_chn (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, 
 static int heap_estimate_avg_length (THREAD_ENTRY * thread_p, const HFID * hfid, int &avg_reclen);
 static int heap_get_capacity (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAPACITY_INFO * capacity);
 static int heap_get_capacity_serial (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAPACITY_INFO * capacity);
+static int heap_capacity_bsmap_columns (THREAD_ENTRY * thread_p, const HFID * hfid, DB_VALUE ** out_values);
 /* the argument structs are defined next to the implementations below */
 struct heap_capacity_accum;
 static int heap_capacity_accumulate_one_page (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr,
@@ -745,7 +873,8 @@ static int heap_attrinfo_start_refoids (THREAD_ENTRY * thread_p, OID * class_oid
 static int heap_attrinfo_get_record_header_size (HEAP_CACHE_ATTRINFO * attr_info, int payload_size, bool is_mvcc_class,
 						 size_t * offset_size_ptr);
 /* How one column is written: inline (not selected), as the stub of a new chain, or as the reused stub of the old
- * version. A reused stub is copied byte for byte, so the new version names the same chain (CBRD-27230). */
+ * version. A reused stub is copied byte for byte, so the new version names the same chain (CBRD-27230). A record
+ * transformed with keep_form reuses every stub of the record it replaces the same way (CBRD-28073). */
 struct heap_oos_column_plan
 {
   bool selected = false;
@@ -763,7 +892,7 @@ static int heap_attrinfo_set_uninitialized (THREAD_ENTRY * thread_p, OID * inst_
 static int heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mvcc_class,
 						size_t * offset_size_ptr,
 						std::vector<heap_oos_column_plan> * oos_plan,
-						bool * has_oos, size_t * inline_size_after_oos_ptr);
+						bool * has_oos, size_t * inline_size_after_oos_ptr, const RECDES * keep_form = nullptr);
 /* *INDENT-ON* */
 
 static void heap_attrvalue_point_fixed (const HEAP_REC_LAYOUT * layout, OR_ATTRIBUTE * attrepr,
@@ -797,13 +926,16 @@ static OR_ATTRIBUTE *heap_midxkey_locate_record_attr (RECDES * recdes, OR_ATTRIB
 						      HEAP_CACHE_ATTRINFO * attr_info);
 static int heap_midxkey_get_oos_extra_size (RECDES * recdes, OR_ATTRIBUTE * att,
                                 const heap_pending_record *pending = nullptr);
+static int heap_midxkey_attr_extra_size (RECDES * recdes, OR_ATTRIBUTE * att, HEAP_CACHE_ATTRINFO * attr_info,
+					 const heap_pending_record * pending);
 
-static DB_MIDXKEY *heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, OR_INDEX * index,
+static DB_MIDXKEY *heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size, OR_INDEX * index,
 					 HEAP_CACHE_ATTRINFO * attrinfo, DB_VALUE * func_res, TP_DOMAIN * func_domain,
                                          TP_DOMAIN **key_domain, const heap_pending_record *pending = nullptr);
 static DB_MIDXKEY *heap_midxkey_key_generate (THREAD_ENTRY * thread_p, RECDES * recdes, DB_MIDXKEY * midxkey,
-					      int *att_ids, HEAP_CACHE_ATTRINFO * attrinfo, DB_VALUE * func_res,
-					      int func_col_id, int func_attr_index_start, TP_DOMAIN * midxkey_domain);
+					      int buf_size, int *att_ids, HEAP_CACHE_ATTRINFO * attrinfo,
+					      DB_VALUE * func_res, int func_col_id, int func_attr_index_start,
+					      TP_DOMAIN * midxkey_domain);
 
 static int heap_dump_hdr (FILE * fp, HEAP_HDR_STATS * heap_hdr);
 
@@ -862,7 +994,8 @@ static SCAN_CODE heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_
 static SCAN_CODE heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
 							   RECDES * old_recdes, record_descriptor * new_recdes,
 							   int lob_create_flag, heap_pending_record * pending =
-							   nullptr, bool reuse_oos_stubs = false);
+							   nullptr, bool reuse_oos_stubs = false,
+							   bool keep_form = false);
 /* *INDENT-ON* */
 
 static int heap_update_statistics (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_HDR_STATS * heap_hdr,
@@ -880,6 +1013,10 @@ static SCAN_CODE heap_next_internal (THREAD_ENTRY * thread_p, const HFID * hfid,
 				     RECDES * recdes, HEAP_SCANCACHE * scan_cache, bool ispeeking,
 				     HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy, bool reversed_direction,
 				     DB_VALUE ** cache_recordinfo);
+static SCAN_CODE heap_next_1page_internal (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid,
+					   OID * class_oid, OID * next_oid, RECDES * recdes,
+					   HEAP_SCANCACHE * scan_cache, int ispeeking,
+					   HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy);
 static SCAN_CODE heap_scan_get_visible_version_impl (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid,
 						     RECDES * recdes, RECDES * peeked_recdes,
 						     HEAP_SCANCACHE * scan_cache, int ispeeking, int old_chn,
@@ -957,8 +1094,10 @@ static void heap_log_delete_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, 
 /* heap update related functions */
 static int heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op);
 static int heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op);
-static int heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op);
-static int heap_update_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, short slot_id, RECDES * recdes_p);
+static int heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op,
+			     const RECDES * serial_undo);
+static int heap_update_physical (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR page_p, short slot_id,
+				 RECDES * recdes_p);
 static void heap_log_update_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, VFID * vfid_p, OID * oid_p,
 				      RECDES * old_recdes_p, RECDES * new_recdes_p, LOG_RCVINDEX rcvindex);
 
@@ -1709,10 +1848,12 @@ heap_classrepr_restart_cache (void)
  * heap_classrepr_free () - Free a class representation
  *   return: NO_ERROR
  *   classrep(in): The class representation structure
- *   idx_incache(in): An index if the desired class representation is part of
- *                    the cache, otherwise -1 (no part of cache)
+ *   idx_incache(in/out): The index heap_classrepr_get () returned, otherwise -1
+ *                    (no part of cache); -1 on return
  *
- * Note: Free a class representation. If the class representation was
+ * Note: Free a class representation. A representation the running query
+ * execution lent goes back to its pin (see heap_classrepr_take_back ()).
+ * Otherwise, if the class representation was
  * part of the class representation cache, the fix count is
  * decremented and the class representation will continue be
  * cached. The representation entry will be subject for
@@ -1725,9 +1866,37 @@ heap_classrepr_restart_cache (void)
 int
 heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache)
 {
+  if (heap_classrepr_take_back (classrep, *idx_incache))
+    {
+      *idx_incache = -1;
+      return NO_ERROR;
+    }
+
+  return heap_classrepr_free_to_cache (classrep, idx_incache);
+}
+
+/*
+ * heap_classrepr_free_to_cache () - heap_classrepr_free () through the cache
+ *   return: NO_ERROR
+ *   classrep(in): The class representation structure
+ *   idx_incache(in/out): its cache index, a loan index (heap_classrepr_loan_index ()), or -1 when it is not
+ *			  cached; -1 on return
+ */
+static int
+heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache)
+{
   HEAP_CLASSREPR_ENTRY *cache_entry;
   int rv;
   int ret = NO_ERROR;
+
+  if (*idx_incache >= HEAP_CLASSREPR_MAXCACHE)
+    {
+      /* a loan that no pin took back: its execution ended and gave it a fix of its own (heap_classrepr_pin_end ()), or
+       * it is freed on another thread than the one that took it, which drops a fix the pin still holds. A loan that
+       * outlives its execution and is freed on another thread also fails here */
+      assert (*idx_incache / HEAP_CLASSREPR_MAXCACHE - 1 == thread_get_current_entry_index ());
+      *idx_incache %= HEAP_CLASSREPR_MAXCACHE;
+    }
 
   if (*idx_incache < 0)
     {
@@ -2123,14 +2292,184 @@ end:
  *   class_oid(in): The class identifier
  *   class_recdes(in): The class recdes (when know) or NULL
  *   reprid(in): Representation of the class or NULL_REPRID for last one
- *   idx_incache(in): An index if the desired class representation is part
- *                    of the cache
+ *   idx_incache(out): An index to pass back to heap_classrepr_free () if the
+ *                    desired class representation is part of the cache
  *
- * Note: Obtain the desired class representation for the given class.
+ * Note: Inside a query execution the latest representation asked for without the class record may be lent from the
+ *	 execution's pin (heap_classrepr_pin_begin ()) instead of fixed for the caller.  Free it on the thread that
+ *	 got it: a free on another thread drops a fix the pin still holds, and the cache may give the entry to another
+ *	 class while the execution uses it.  The loan's index names that thread, and a debug build stops on such a
+ *	 free (heap_classrepr_free_to_cache ()).
  */
 OR_CLASSREP *
 heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
 		    int *idx_incache)
+{
+  /* a caller with the class record in hand goes through the cache, which builds a missing representation from it */
+  if (heap_Classrepr_pins.depth > 0 && class_recdes == NULL && reprid == NULL_REPRID)
+    {
+      return heap_classrepr_lend (thread_p, class_oid, idx_incache);
+    }
+  return heap_classrepr_get_from_cache (thread_p, class_oid, class_recdes, reprid, idx_incache);
+}
+
+/*
+ * heap_classrepr_pin_begin () - Start keeping the latest representations a query execution asks for
+ *
+ * Note: executions nest; the outermost one's heap_classrepr_pin_end () releases the fixes.
+ */
+void
+heap_classrepr_pin_begin (void)
+{
+  assert (heap_Classrepr_pins.depth > 0 || heap_Classrepr_pins.count == 0);
+  heap_Classrepr_pins.depth++;
+}
+
+/*
+ * heap_classrepr_pin_end () - Release the fixes the query execution kept
+ *
+ * Note: a representation still lent out keeps the pin's fix as one of its borrowers', and is freed after the
+ *	 execution through the cache.
+ */
+void
+heap_classrepr_pin_end (void)
+{
+  HEAP_CLASSREPR_PINS *pins = &heap_Classrepr_pins;
+  HEAP_CLASSREPR_PIN *pin;
+  HEAP_CLASSREPR_ENTRY *cache_entry;
+  int i;
+
+  assert (pins->depth > 0);
+  if (--pins->depth > 0)
+    {
+      return;
+    }
+
+  for (i = 0; i < pins->count; i++)
+    {
+      pin = &pins->pin[i];
+      cache_entry = &heap_Classrepr->area[pin->idx_incache];
+#if !defined (NDEBUG)
+      /* fails when a free beyond this thread's loans dropped the pin's fix and no other holder keeps the entry: it may
+       * have been released, reset or given to another class while the execution used it. A loan freed on another
+       * thread stops in heap_classrepr_free_to_cache () */
+      pthread_mutex_lock (&cache_entry->mutex);
+      assert (cache_entry->fcnt >= 1 && OID_EQ (&cache_entry->class_oid, &pin->class_oid)
+	      && cache_entry->repr != NULL && cache_entry->last_reprid > NULL_REPRID
+	      && cache_entry->repr[cache_entry->last_reprid] == pin->repr);
+      pthread_mutex_unlock (&cache_entry->mutex);
+#endif
+      if (pin->lent == 0)
+	{
+	  (void) heap_classrepr_free_to_cache (pin->repr, &pin->idx_incache);
+	  continue;
+	}
+
+      pthread_mutex_lock (&cache_entry->mutex);
+      cache_entry->fcnt += pin->lent - 1;
+      pthread_mutex_unlock (&cache_entry->mutex);
+    }
+  pins->count = 0;
+}
+
+/*
+ * heap_classrepr_lend () - The latest representation of a class for the running query execution
+ *   return: classrepr
+ *   class_oid(in): the class
+ *   idx_incache(out): the loan index of a lent representation (heap_classrepr_loan_index ()), the cache index of a
+ *		       fix, or -1 when it is not cached
+ *
+ * Note: the first request of a class fixes it through the cache, and when a slot is free and the representation is
+ *	 cached the pin keeps that fix and lends it; later requests borrow it from the pin.
+ */
+static OR_CLASSREP *
+heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_incache)
+{
+  HEAP_CLASSREPR_PINS *pins = &heap_Classrepr_pins;
+  HEAP_CLASSREPR_PIN *pin;
+  OR_CLASSREP *repr;
+  int i;
+
+  for (i = 0; i < pins->count; i++)
+    {
+      pin = &pins->pin[i];
+      if (OID_EQ (&pin->class_oid, class_oid))
+	{
+	  pin->lent++;
+	  *idx_incache = heap_classrepr_loan_index (pin->idx_incache);
+	  return pin->repr;
+	}
+    }
+
+  repr = heap_classrepr_get_from_cache (thread_p, class_oid, NULL, NULL_REPRID, idx_incache);
+  if (repr != NULL && *idx_incache >= 0 && pins->count < HEAP_CLASSREPR_PIN_MAX)
+    {
+      pin = &pins->pin[pins->count++];
+      COPY_OID (&pin->class_oid, class_oid);
+      pin->repr = repr;
+      pin->idx_incache = *idx_incache;
+      pin->lent = 1;
+      *idx_incache = heap_classrepr_loan_index (pin->idx_incache);
+    }
+
+  return repr;
+}
+
+/*
+ * heap_classrepr_take_back () - Take back a representation the running query execution lent
+ *   return: true when the pin took it back, false when the free goes through the cache
+ *   classrep(in): the representation being freed
+ *   idx_incache(in): its loan index or cache index
+ *
+ * Note: only a loan of this thread is taken back; a fix of the same representation goes through the cache.
+ */
+static bool
+heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache)
+{
+  HEAP_CLASSREPR_PINS *pins = &heap_Classrepr_pins;
+  int i;
+
+  if (idx_incache < HEAP_CLASSREPR_MAXCACHE)
+    {
+      return false;
+    }
+
+  for (i = 0; i < pins->count; i++)
+    {
+      if (pins->pin[i].repr == classrep && heap_classrepr_loan_index (pins->pin[i].idx_incache) == idx_incache
+	  && pins->pin[i].lent > 0)
+	{
+	  pins->pin[i].lent--;
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * heap_classrepr_loan_index () - The index a loan carries: its cache index and the thread that took it
+ *   return: idx_incache + HEAP_CLASSREPR_MAXCACHE * (index of the current thread + 1)
+ *   idx_incache(in): the cache index of the pin's fix
+ *
+ * Note: the cache has HEAP_CLASSREPR_MAXCACHE entries (heap_classrepr_initialize_cache ()) and never grows
+ *	 (heap_classrepr_entry_alloc ()), so a cache index stays below HEAP_CLASSREPR_MAXCACHE and a loan index at or
+ *	 above it.
+ */
+static int
+heap_classrepr_loan_index (int idx_incache)
+{
+  return idx_incache + HEAP_CLASSREPR_MAXCACHE * (thread_get_current_entry_index () + 1);
+}
+
+/*
+ * heap_classrepr_get_from_cache () - heap_classrepr_get () through the cache
+ *   return: classrepr
+ *   idx_incache(out): its cache index, or -1 when it is not cached
+ */
+static OR_CLASSREP *
+heap_classrepr_get_from_cache (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			       int *idx_incache)
 {
   HEAP_CLASSREPR_ENTRY *cache_entry;
   HEAP_CLASSREPR_HASH *hash_anchor;
@@ -2897,7 +3236,8 @@ heap_page_is_bestspace (THREAD_ENTRY * thread_p, PAGE_PTR page_heap)
 
 /*
  * heap_page_is_not_in_heap () - Check whether a normal heap page is not linked to its heap: not yet (a new page), or
- *				  no longer (vacuum unlinked it and deallocates it when its system operation commits).
+ *				  no longer (vacuum or compactdb unlinked it, and its file deallocates it when the
+ *				  system operation of vacuum or the transaction of compactdb commits).
  *
  * return	  : true if page must not be exposed through bestspace
  * page_heap (in) : Heap page
@@ -3015,22 +3355,493 @@ heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid, const FILE_
 }
 
 /*
+ * heap_file_order_read_ahead_init () - the read-ahead of a new file-order cache: off until a walk gives its upper
+ *					 bound (heap_file_order_scan_start ())
+ */
+static void
+heap_file_order_read_ahead_init (HEAP_FILE_ORDER_READ_AHEAD * ra)
+{
+  memset (ra, 0, sizeof (*ra));
+  ra->distance = 1;
+  ra->cur_idx = -1;
+  ra->avg_stall_us = -1;
+}
+
+/*
+ * heap_file_order_cache_get () - a heap's data sectors in file order for a walk under a snapshot: the cached ones
+ *				   when they were taken for the same transaction, snapshot build and class, taken
+ *				   again otherwise
+ *   return: error code
+ *   cache_p(in/out): the cache; NULL or another key's is replaced (freed on failure)
+ *   trid(in), build_serial(in): the transaction and the build of its snapshot, taken before this call
+ *   class_oid(in), hfid(in): the class and its heap
+ *
+ * Note: the snapshot comes first, so a page allocated after the sectors holds only rows the snapshot does not see,
+ *	 and a page vacuum deallocates after them held none it sees (heap_page_list_fix_next () skips it).  A rebuilt
+ *	 snapshot (READ COMMITTED, after a statement) may see rows on pages allocated since, so the sectors are taken
+ *	 again; a new transaction has another trid.  Kept across calls, the sectors cost one walk of the file table per
+ *	 heap instead of one per call, which grew with the square of the heap.
+ */
+int
+heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cache_p, TRANID trid,
+			   unsigned int build_serial, const OID * class_oid, const HFID * hfid)
+{
+  HEAP_FILE_ORDER_CACHE *cache = *cache_p;
+  FILE_FTAB_COLLECTOR collector = FILE_FTAB_COLLECTOR_INITIALIZER;
+  int error_code;
+
+  if (cache != NULL && cache->trid == trid && cache->build_serial == build_serial
+      && OID_EQ (&cache->class_oid, class_oid) && HFID_EQ (&cache->hfid, hfid))
+    {
+      return NO_ERROR;
+    }
+
+  heap_file_order_cache_free (cache_p);
+
+  error_code = file_get_all_data_sectors (thread_p, &hfid->vfid, &collector);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  cache = (HEAP_FILE_ORDER_CACHE *) malloc (sizeof (HEAP_FILE_ORDER_CACHE));
+  if (cache == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HEAP_FILE_ORDER_CACHE));
+      db_private_free_and_init (thread_p, collector.partsect_ftab);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  cache->trid = trid;
+  cache->build_serial = build_serial;
+  COPY_OID (&cache->class_oid, class_oid);
+  HFID_COPY (&cache->hfid, hfid);
+  cache->nsects = collector.nsects;
+  cache->sectors = NULL;
+  heap_file_order_read_ahead_init (&cache->ra);
+
+  if (collector.nsects > 0)
+    {
+      /* the private heap belongs to this thread, and the next call may come on another */
+      cache->sectors = (FILE_PARTIAL_SECTOR *) malloc (collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+      if (cache->sectors == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+	  db_private_free_and_init (thread_p, collector.partsect_ftab);
+	  free_and_init (cache);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      memcpy (cache->sectors, collector.partsect_ftab, collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+
+      /* file order; VSID is the first member of FILE_PARTIAL_SECTOR */
+      qsort (cache->sectors, cache->nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+    }
+  if (collector.partsect_ftab != NULL)
+    {
+      db_private_free_and_init (thread_p, collector.partsect_ftab);
+    }
+
+  *cache_p = cache;
+  return NO_ERROR;
+}
+
+/*
+ * heap_file_order_cache_free () - let a file-order cache go
+ *   cache_p(in/out): the cache, NULL after
+ */
+void
+heap_file_order_cache_free (HEAP_FILE_ORDER_CACHE ** cache_p)
+{
+  HEAP_FILE_ORDER_CACHE *cache = *cache_p;
+
+  if (cache == NULL)
+    {
+      return;
+    }
+  if (cache->sectors != NULL)
+    {
+      free_and_init (cache->sectors);
+    }
+  free_and_init (cache);
+  *cache_p = NULL;
+}
+
+/*
+ * heap_file_order_scan_start () - place a walk over a heap in file order before the row after resume_oid
+ *   hfid(in): the heap
+ *   cache(in): the heap's sectors in file order (heap_file_order_cache_get ()), borrowed by the walk
+ *   nparts(in), part(in): read only the sectors whose id modulo nparts is part; nparts 1 reads every sector
+ *   resume_oid(in): the last row a previous walk of the same heap returned; NULL or a null OID starts at the first
+ *		     sector
+ *   read_ahead_max(in): the upper bound of the read-ahead distance in sectors; 0 gives no hints
+ *   scan(out): the walk
+ *
+ * Note: the position comes from the OID alone (the sector by binary search, the page offset by arithmetic), so no
+ *	 data page is read to find it.  The rows after resume_oid come in the same order as a walk that did not stop:
+ *	 the listed pages keep their order, and the row's page keeps a row the snapshot sees, so vacuum leaves it in
+ *	 place.  When the row's sector is not listed, the walk goes on from the next sector in file order.
+ *	 The order is the file's, not the page links': a heap loaded by several transactions at once links its pages
+ *	 far apart in the file, and following the links there defeats the read-ahead of the volume reads.
+ */
+void
+heap_file_order_scan_start (const HFID * hfid, HEAP_FILE_ORDER_CACHE * cache, int nparts, int part,
+			    const OID * resume_oid, int read_ahead_max, HEAP_FILE_ORDER_SCAN * scan)
+{
+  VSID target;
+  int lo, hi;
+
+  assert (nparts >= 1 && part >= 0 && part < nparts);
+
+  HFID_COPY (&scan->hfid, hfid);
+  scan->sectors = cache->sectors;
+  scan->nsects = cache->nsects;
+  scan->nparts = MAX (nparts, 1);
+  scan->part = part;
+  scan->sect_idx = 0;
+  scan->pgoffset = 0;
+  VPID_SET_NULL (&scan->vpid);
+  VPID_SET_NULL (&scan->resume_vpid);
+  OID_SET_NULL (&scan->last_oid);
+  scan->ra = &cache->ra;
+  scan->ra->max = MAX (read_ahead_max, 0);
+  scan->ra->distance = MAX (MIN (scan->ra->distance, scan->ra->max), 1);
+
+  if (resume_oid == NULL || OID_ISNULL (resume_oid))
+    {
+      return;
+    }
+
+  /* the first listed sector not before the row's sector */
+  target.volid = resume_oid->volid;
+  target.sectid = SECTOR_FROM_PAGEID (resume_oid->pageid);
+  lo = 0;
+  hi = scan->nsects;
+  while (lo < hi)
+    {
+      int mid = lo + (hi - lo) / 2;
+
+      if (disk_compare_vsids (&scan->sectors[mid].vsid, &target) < 0)
+	{
+	  lo = mid + 1;
+	}
+      else
+	{
+	  hi = mid;
+	}
+    }
+
+  scan->sect_idx = lo;
+  if (lo < scan->nsects && VSID_EQ (&scan->sectors[lo].vsid, &target))
+    {
+      /* the row's page again, from the slot after the row */
+      scan->pgoffset = (size_t) (resume_oid->pageid - SECTOR_FIRST_PAGEID (target.sectid));
+      scan->resume_vpid.volid = resume_oid->volid;
+      scan->resume_vpid.pageid = resume_oid->pageid;
+      scan->last_oid = *resume_oid;
+    }
+}
+
+/* a page fix longer than this waited for the device: a page in the buffer or in the OS page cache takes a few
+ * microseconds, a read from the device a hundred or more */
+#define HEAP_FILE_ORDER_RA_STALL_US (50)
+/* the sectors read at a raised distance that judge the raise */
+#define HEAP_FILE_ORDER_RA_WINDOW (16)
+/* the sectors a raise that did not help keeps the distance from going higher */
+#define HEAP_FILE_ORDER_RA_HOLD (256)
+/* the sectors in a row whose hints find every page in the buffer before the distance goes down by one */
+#define HEAP_FILE_ORDER_RA_QUIET (8)
+
+/*
+ * heap_file_order_scan_hint () - hint the pages of the next sectors of the walk up to the read-ahead distance, so
+ *				   that the device reads them while the walk reads the current sector
+ *   scan(in/out): the walk
+ *
+ * Note: a sector is hinted once over all the fetch requests of the walk.  pgbuf_read_ahead () leaves out the pages
+ *	 in the buffer; when that leaves nothing several sectors in a row, the walk does not need the hints, and the
+ *	 distance goes down.
+ */
+static void
+heap_file_order_scan_hint (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan)
+{
+  HEAP_FILE_ORDER_READ_AHEAD *ra = scan->ra;
+  int k, seen, hinted = 0, told = 0;
+
+  for (k = scan->sect_idx + 1, seen = 0; k < scan->nsects && seen < ra->distance; k++)
+    {
+      const FILE_PARTIAL_SECTOR *sector = &scan->sectors[k];
+      VPID vpids[DISK_SECTOR_NPAGES];
+      int n = 0;
+      int off;
+
+      if (scan->nparts > 1 && (sector->vsid.sectid % scan->nparts) != scan->part)
+	{
+	  continue;
+	}
+      seen++;
+      if (k < ra->next_idx)
+	{
+	  /* hinted before */
+	  continue;
+	}
+      for (off = 0; off < DISK_SECTOR_NPAGES; off++)
+	{
+	  if (bit64_is_set (sector->page_bitmap, off))
+	    {
+	      vpids[n].volid = sector->vsid.volid;
+	      vpids[n].pageid = SECTOR_FIRST_PAGEID (sector->vsid.sectid) + off;
+	      n++;
+	    }
+	}
+      if (n > 0)
+	{
+	  hinted += pgbuf_read_ahead (thread_p, vpids, n);
+	  told++;
+	}
+    }
+  ra->next_idx = MAX (ra->next_idx, k);
+
+  if (told == 0)
+    {
+      return;
+    }
+  if (hinted > 0)
+    {
+      ra->quiet = 0;
+    }
+  else if (++ra->quiet >= HEAP_FILE_ORDER_RA_QUIET && ra->distance > 1)
+    {
+      ra->distance--;
+      ra->quiet = 0;
+    }
+}
+
+/*
+ * heap_file_order_scan_tune () - judge the sector just read and tune the read-ahead distance
+ *   ra(in/out): the read-ahead
+ *
+ * Note: a sector in which more than one page in twenty waited for the device doubles the distance.  The raise is
+ *	 judged on the HEAP_FILE_ORDER_RA_WINDOW sectors read after the ones hinted at the old distance:
+ *	 - the wait grew by more than a fifth: back to the old distance;
+ *	 - the wait went down by less than a fifth: the device is the limit, so the distance stays and is not raised
+ *	   for a while, as a longer one only holds more pages in the caches;
+ *	 - otherwise the distance may be raised again.
+ *	 The window is long enough that the reads of other work on the device do not decide alone.
+ */
+static void
+heap_file_order_scan_tune (HEAP_FILE_ORDER_READ_AHEAD * ra)
+{
+  bool stalled = (ra->cur_stalled * 20 > ra->cur_pages);
+  int limit;
+
+  if (ra->avg_stall_us < 0)
+    {
+      ra->avg_stall_us = (double) ra->cur_stall_us;
+    }
+  else
+    {
+      ra->avg_stall_us = (15 * ra->avg_stall_us + (double) ra->cur_stall_us) / 16;
+    }
+
+  if (ra->ceiling_hold > 0 && --ra->ceiling_hold == 0)
+    {
+      ra->ceiling = 0;
+    }
+
+  if (ra->probing > 0)
+    {
+      ra->probing--;
+      return;
+    }
+  if (ra->window_left > 0)
+    {
+      ra->window_stall_us += ra->cur_stall_us;
+      if (--ra->window_left == 0)
+	{
+	  double after = (double) ra->window_stall_us / HEAP_FILE_ORDER_RA_WINDOW;
+
+	  if (after > 1.2 * ra->stall_before)
+	    {
+	      ra->ceiling = ra->prev_distance;
+	      ra->ceiling_hold = HEAP_FILE_ORDER_RA_HOLD;
+	      ra->distance = ra->prev_distance;
+	    }
+	  else if (after > 0.8 * ra->stall_before)
+	    {
+	      ra->ceiling = ra->distance;
+	      ra->ceiling_hold = HEAP_FILE_ORDER_RA_HOLD;
+	    }
+	}
+      return;
+    }
+
+  limit = (ra->ceiling > 0) ? MIN (ra->ceiling, ra->max) : ra->max;
+  if (stalled && ra->distance < limit)
+    {
+      ra->prev_distance = ra->distance;
+      ra->stall_before = ra->avg_stall_us;
+      ra->distance = MIN (ra->distance * 2, limit);
+      ra->probing = ra->distance;
+      ra->window_left = HEAP_FILE_ORDER_RA_WINDOW;
+      ra->window_stall_us = 0;
+    }
+}
+
+/*
+ * heap_file_order_scan_read_ahead () - count a page the walk fixed, and at a new sector tune the distance and hint
+ *   scan(in/out): the walk, at the page fixed
+ *   fix_us(in): how long the fix took
+ */
+static void
+heap_file_order_scan_read_ahead (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan, INT64 fix_us)
+{
+  HEAP_FILE_ORDER_READ_AHEAD *ra = scan->ra;
+
+  if (ra->cur_idx != scan->sect_idx)
+    {
+      if (ra->cur_idx >= 0)
+	{
+	  heap_file_order_scan_tune (ra);
+	}
+      ra->cur_idx = scan->sect_idx;
+      ra->cur_pages = 0;
+      ra->cur_stalled = 0;
+      ra->cur_stall_us = 0;
+      heap_file_order_scan_hint (thread_p, scan);
+    }
+  ra->cur_pages++;
+  if (fix_us > HEAP_FILE_ORDER_RA_STALL_US)
+    {
+      ra->cur_stalled++;
+      ra->cur_stall_us += fix_us;
+    }
+}
+
+static INT64
+heap_file_order_now_us (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (INT64) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/*
+ * heap_file_order_scan_next () - the next visible row of a file-order walk
+ *   return: S_SUCCESS, S_END past the last sector, S_DOESNT_FIT (recdes->length is the row's negated length; the
+ *	     walk returns the same row again on the next call), S_ERROR
+ *   scan(in/out): the walk
+ *   class_oid(in): the heap's class
+ *   oid(out): the row returned
+ *   recdes(in/out), scan_cache(in), ispeeking(in), recdes_consumption_policy(in): as for heap_next ()
+ */
+SCAN_CODE
+heap_file_order_scan_next (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan, OID * class_oid, OID * oid,
+			   RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
+			   HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy)
+{
+  SCAN_CODE code;
+
+  for (;;)
+    {
+      if (VPID_ISNULL (&scan->vpid))
+	{
+	  VPID vpid = VPID_INITIALIZER;
+	  INT64 fix_start = 0;
+
+	  /* the next listed page of this part */
+	  code = S_END;
+	  while (scan->sect_idx < scan->nsects)
+	    {
+	      const FILE_PARTIAL_SECTOR *sector = &scan->sectors[scan->sect_idx];
+
+	      if (scan->nparts > 1 && (sector->vsid.sectid % scan->nparts) != scan->part)
+		{
+		  scan->sect_idx++;
+		  scan->pgoffset = 0;
+		  continue;
+		}
+
+	      if (scan->ra->max > 0)
+		{
+		  fix_start = heap_file_order_now_us ();
+		}
+	      code = heap_page_list_fix_next (thread_p, &scan->hfid, sector, &scan->pgoffset,
+					      &scan_cache->page_watcher, &vpid);
+	      if (code != S_END)
+		{
+		  break;
+		}
+	      scan->sect_idx++;
+	      scan->pgoffset = 0;
+	    }
+
+	  if (code == S_ERROR)
+	    {
+	      return S_ERROR;
+	    }
+	  if (code == S_END)
+	    {
+	      if (scan_cache->page_watcher.pgptr != NULL)
+		{
+		  pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
+		}
+	      return S_END;
+	    }
+
+	  if (scan->ra->max > 0)
+	    {
+	      heap_file_order_scan_read_ahead (thread_p, scan, heap_file_order_now_us () - fix_start);
+	    }
+
+	  /* resuming: go on after the last row only on its own page; when that page is gone the next one starts at
+	   * its first slot */
+	  if (VPID_ISNULL (&scan->resume_vpid) || !VPID_EQ (&vpid, &scan->resume_vpid))
+	    {
+	      OID_SET_NULL (&scan->last_oid);
+	    }
+	  VPID_SET_NULL (&scan->resume_vpid);
+	  scan->vpid = vpid;
+	}
+
+      /* heap_next_1page_internal () uses the page held in the scan cache's watcher and moves last_oid only on S_SUCCESS */
+      code = heap_next_1page_internal (thread_p, &scan->hfid, &scan->vpid, class_oid, &scan->last_oid, recdes,
+				       scan_cache, ispeeking, recdes_consumption_policy);
+      if (code == S_END)
+	{
+	  /* the page is done */
+	  VPID_SET_NULL (&scan->vpid);
+	  OID_SET_NULL (&scan->last_oid);
+	  continue;
+	}
+      if (code == S_SUCCESS)
+	{
+	  *oid = scan->last_oid;
+	}
+      return code;
+    }
+}
+
+/*
  * heap_page_belongs_to_class () - Check, under the page latch, whether a heap page reached by a VPID remembered
  *				   outside the page still belongs to the heap of a class.
  *
- * return	  : true if the page is a heap page of class_oid that is linked to its heap
+ * return	  : true if the page is a heap page of class_oid that is linked to its heap and holds rows
  * page_heap (in) : Page fixed by the remembered VPID
  * class_oid (in) : Class of the rows to insert
  *
- * Note: A remembered VPID may name a page that was deallocated, reused by another file or class, or unlinked from its
- *	 heap since. Every path that fixes a heap page by such a VPID to insert into it must check the page here.
+ * Note: A remembered VPID may name a page that was deallocated, reused by another file or class, unlinked from its
+ *	 heap, or reused by the heap as a bestspace map page since. Every path that fixes a heap page by such a VPID to
+ *	 insert into it must check the page here.
  */
 bool
 heap_page_belongs_to_class (THREAD_ENTRY * thread_p, PAGE_PTR page_heap, const OID * class_oid)
 {
   OID page_class_oid;
 
-  if (pgbuf_get_page_ptype (thread_p, page_heap) != PAGE_HEAP || heap_page_is_not_in_heap (thread_p, page_heap))
+  /* a new map page looks empty, but it is in the heap chain of the class */
+  if (pgbuf_get_page_ptype (thread_p, page_heap) != PAGE_HEAP || heap_page_is_not_in_heap (thread_p, page_heap)
+      || heap_page_is_bestspace (thread_p, page_heap))
     {
       return false;
     }
@@ -3227,7 +4038,7 @@ heap_vpid_alloc (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR hdr_pgptr,
 
   /* we really have nothing to lose from logging stats here and also it is good to have a certain last VPID. */
   addr.pgptr = hdr_pgptr;
-  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, sizeof (HEAP_HDR_STATS), sizeof (HEAP_HDR_STATS),
+  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
 			    &heap_hdr_prev, heap_hdr);
   log_sysop_commit (thread_p);
 
@@ -3279,9 +4090,12 @@ heap_vpid_remove (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_HDR_STATS * h
   int i;
   PGBUF_WATCHER rm_pg_watcher;
   PGBUF_WATCHER prev_pg_watcher;
+  RECDES copy_recdes;		/* Copy of the chain of the page to be removed (the undo image of its flag) */
+  HEAP_CHAIN rm_chain_copy;
 
   PGBUF_INIT_WATCHER (&rm_pg_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
   PGBUF_INIT_WATCHER (&prev_pg_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  addr.pgptr = NULL;
 
   /*
    * Make sure that this is not the header page since the header page cannot
@@ -3476,6 +4290,33 @@ heap_vpid_remove (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_HDR_STATS * h
       pgbuf_ordered_set_dirty_and_free (thread_p, &prev_pg_watcher);
     }
 
+  /* mark the page not in heap with its own log record, as heap_remove_page_on_vacuum () does: recovery learns the
+   * removal from it even after the file reused the page (heap_bestspace_rv_record_chain ()) */
+  copy_recdes.area_size = sizeof (chain);
+  copy_recdes.data = (char *) &rm_chain_copy;
+  if (spage_get_record (thread_p, rm_pg_watcher.pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &copy_recdes, COPY) != S_SUCCESS)
+    {
+      assert_release (false);
+      goto error;
+    }
+  memcpy (&chain, copy_recdes.data, sizeof (chain));
+  HEAP_PAGE_SET_NOT_IN_HEAP (&chain);
+  recdes.area_size = recdes.length = sizeof (chain);
+  recdes.type = REC_HOME;
+  recdes.data = (char *) &chain;
+  if (spage_update (thread_p, rm_pg_watcher.pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes) != SP_SUCCESS)
+    {
+      assert_release (false);
+      goto error;
+    }
+  log_append_undoredo_data2 (thread_p, RVHF_CHAIN, &hfid->vfid, rm_pg_watcher.pgptr, HEAP_HEADER_AND_CHAIN_SLOTID,
+			     sizeof (chain), sizeof (chain), copy_recdes.data, recdes.data);
+  pgbuf_set_dirty (thread_p, rm_pg_watcher.pgptr, DONT_FREE);
+
+  /* the page is not data any more; drop it from the shard slots first */
+  heap_bsmap_drop_removed_page (hfid, rm_vpid);
+  heap_bestspace_feedback (thread_p, hfid, rm_pg_watcher.pgptr);
+
   /* Free the page to be deallocated and deallocate the page */
   pgbuf_ordered_unfix (thread_p, &rm_pg_watcher);
 
@@ -3492,7 +4333,8 @@ error:
     {
       pgbuf_ordered_unfix (thread_p, &rm_pg_watcher);
     }
-  if (addr.pgptr != NULL)
+  /* the watcher, not addr.pgptr: addr can still point to a page the watcher has already unfixed */
+  if (prev_pg_watcher.pgptr != NULL)
     {
       pgbuf_ordered_unfix (thread_p, &prev_pg_watcher);
     }
@@ -3692,7 +4534,8 @@ heap_remove_page_on_vacuum (THREAD_ENTRY * thread_p, PAGE_PTR * page_ptr, HFID *
       goto error;
     }
   log_append_undoredo_data2 (thread_p, RVHF_STATS, &hfid->vfid, header_watcher.pgptr, HEAP_HEADER_AND_CHAIN_SLOTID,
-			     sizeof (heap_hdr), sizeof (heap_hdr), copy_recdes.data, update_recdes.data);
+			     HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE, copy_recdes.data,
+			     update_recdes.data);
   pgbuf_set_dirty (thread_p, header_watcher.pgptr, DONT_FREE);
 
   /* Update links in previous and next page. */
@@ -3786,6 +4629,10 @@ heap_remove_page_on_vacuum (THREAD_ENTRY * thread_p, PAGE_PTR * page_ptr, HFID *
 			     sizeof (chain), sizeof (chain), copy_recdes.data, update_recdes.data);
   pgbuf_set_dirty (thread_p, crt_watcher.pgptr, DONT_FREE);
 
+  /* the page is not data any more; drop it from the shard slots first (on abort, the rollback hook measures it) */
+  heap_bsmap_drop_removed_page (hfid, &page_vpid);
+  heap_bestspace_feedback (thread_p, hfid, crt_watcher.pgptr);
+
   /* Unfix current page. */
   pgbuf_ordered_unfix_and_init (thread_p, *page_ptr, &crt_watcher);
   /* Deallocate current page. */
@@ -3821,6 +4668,18 @@ error:
     {
       log_sysop_abort (thread_p);
     }
+  if (*page_ptr != NULL && *page_ptr != crt_watcher.pgptr)
+    {
+      /* jumped to here while fixing pages; NULL if the page could not be fixed again */
+      assert (crt_watcher.page_was_unfixed);
+      *page_ptr = crt_watcher.pgptr;
+    }
+  if (*page_ptr != NULL)
+    {
+      /* the page stays in the heap: report it before the header latch goes, as a checkpoint writes the map under
+       * that latch */
+      heap_bestspace_feedback (thread_p, hfid, *page_ptr);
+    }
   if (next_watcher.pgptr != NULL)
     {
       pgbuf_ordered_unfix (thread_p, &next_watcher);
@@ -3835,12 +4694,6 @@ error:
     }
   if (*page_ptr != NULL)
     {
-      if (*page_ptr != crt_watcher.pgptr)
-	{
-	  /* jumped to here while fixing pages */
-	  assert (crt_watcher.page_was_unfixed);
-	  *page_ptr = crt_watcher.pgptr;
-	}
       assert (crt_watcher.pgptr == *page_ptr);
       if (crt_watcher.pgptr != NULL)
 	{
@@ -3950,6 +4803,19 @@ heap_vpid_prev (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr, VPID
 }
 
 /*
+ * heap_max_slotted_reclength_for_page_size () - Find the largest record a heap page of the given size holds
+ *   return: the largest record length that is not stored in overflow
+ *   db_page_size(in): database (user) page size
+ */
+static int
+heap_max_slotted_reclength_for_page_size (PGLENGTH db_page_size)
+{
+  return DB_ALIGN_BELOW (spage_max_record_size_for_page_size (db_page_size)
+			 - DB_ALIGN (sizeof (HEAP_CHAIN), HEAP_MAX_ALIGN) - 8 * SPAGE_SLOT_SIZE /* margin */ ,
+			 HEAP_MAX_ALIGN);
+}
+
+/*
  * heap_manager_initialize () -
  *   return: NO_ERROR
  *
@@ -3962,9 +4828,7 @@ heap_manager_initialize (void)
 {
   int ret;
 
-  heap_Maxslotted_reclength =
-    DB_ALIGN_BELOW (spage_max_record_size () - DB_ALIGN (sizeof (HEAP_CHAIN), HEAP_MAX_ALIGN) -
-		    8 * SPAGE_SLOT_SIZE /* margin */ , HEAP_MAX_ALIGN);
+  heap_Maxslotted_reclength = heap_max_slotted_reclength_for_page_size (DB_PAGESIZE);
   heap_Slotted_overhead = SPAGE_SLOT_SIZE;
 
   /* Initialize the class representation cache */
@@ -4021,707 +4885,22 @@ heap_manager_finalize (void)
       return ret;
     }
 
+  heap_bsmap_finalize_tables ();
   heap_finalize_hfid_table ();
 
   return ret;
 }
 
 /*
- * heap_bestspace_clear_candidates () - Clear persistent bestspace candidates.
- *   return:
- *   heap_hdr(in/out): Heap header
- */
-static void
-heap_bestspace_clear_candidates (cubstorage::bestspace_entry * candidates, std::size_t * num_candidates,
-				 std::size_t max_candidates)
-{
-  std::size_t i;
-
-  assert (candidates);
-
-  if (num_candidates)
-    {
-      *num_candidates = 0;
-    }
-  for (i = 0; i < max_candidates; i++)
-    {
-      candidates[i].set_null ();
-    }
-}
-
-/*
- * heap_bestspace_add_candidate () - Add one persistent bestspace candidate in descending freespace order.
- *   return:
- *   heap_hdr(in/out): Heap header
- *   candidate(in): Candidate to add
- */
-static void
-heap_bestspace_add_candidate (cubstorage::bestspace_entry * candidates, std::size_t * num_candidates,
-			      std::size_t max_candidates, cubstorage::bestspace_entry * candidate)
-{
-  std::size_t pos;
-
-  assert (candidates && candidate);
-  assert (*num_candidates <= max_candidates);
-
-  if (*num_candidates == max_candidates && candidate->freespace <= candidates[max_candidates - 1].freespace)
-    {
-      return;
-    }
-
-  pos = MIN (*num_candidates, max_candidates - 1);
-  while (pos > 0 && candidates[pos - 1].freespace < candidate->freespace)
-    {
-      if (pos < max_candidates)
-	{
-	  candidates[pos] = candidates[pos - 1];
-	}
-      pos--;
-    }
-
-  candidates[pos] = *candidate;
-  if (*num_candidates < max_candidates)
-    {
-      (*num_candidates)++;
-    }
-}
-
-/*
- * heap_bestspace_fix_page () - Ordered-fix a persistent bestspace metadata page.
- *   return: NO_ERROR if successful, error code otherwise
- *   hfid(in):
- *   vpid(in):
- *   page_watcher(out):
- */
-static int
-heap_bestspace_fix_page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, PGBUF_WATCHER * page_watcher)
-{
-  int error;
-
-  assert (thread_p);
-  assert (hfid);
-  assert (vpid);
-  assert (page_watcher);
-
-  PGBUF_INIT_WATCHER (page_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
-  error = pgbuf_ordered_fix (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_WRITE, page_watcher);
-  if (error != NO_ERROR)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      return error;
-    }
-
-  if (!heap_page_is_bestspace (thread_p, page_watcher->pgptr))
-    {
-      pgbuf_ordered_unfix (thread_p, page_watcher);
-
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      return ER_GENERIC_ERROR;
-    }
-
-  return NO_ERROR;
-}
-
-/*
- * heap_create_bestspace () - Create a bestspace for heap file
- *   return:
- *   hfid(in/out):
- *   class_oid(in):
- */
-static int
-heap_create_bestspace (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_HDR_STATS * heap_hdr,
-		       cubstorage::bestspace_entry * first_entry)
-{
-  char pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
-  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
-  cubstorage::bestspace_entry * entries;
-  PAGE_PTR page_ptr = NULL;
-  HEAP_CHAIN page_chain;
-  VPID header_vpid;
-  VPID null_vpid;
-  const VPID *prev_vpid;
-  const VPID *next_vpid;
-  PGBUF_WATCHER chain_page_watcher;
-  PGBUF_WATCHER page_watcher;
-  std::size_t max_entries, max_pages;
-  int max_shards, min_shards;
-  int remaining_entries;
-  int entries_per_page;
-  int page_capacity;
-  int entries_count;
-  int sp_success, error;
-  RECDES recdes;
-  INT16 slotid;
-  int i, j;
-
-  assert (thread_p != NULL);
-  assert (hfid != NULL);
-  assert (heap_hdr != NULL);
-
-  /* candidates */
-  heap_bestspace_clear_candidates (heap_hdr->bestspace.candidates, &heap_hdr->bestspace.num_candidates,
-				   cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE);
-
-  /* shards */
-  heap_hdr->bestspace.num_shards = prm_get_integer_value (PRM_ID_BESTSPACE_SHARD_COUNT);
-
-  /* calculate the needed pages */
-  error = sysprm_get_range (PRM_ID_BESTSPACE_SHARD_COUNT, &min_shards, &max_shards);
-  if (error != NO_ERROR)
-    {
-      assert (false);
-      return ER_FAILED;
-    }
-  max_entries = max_shards * cubstorage::bestspace::ENTRIES_PER_SHARD;
-
-  page_capacity = spage_max_record_size () - DB_ALIGN (sizeof (HEAP_CHAIN), HEAP_MAX_ALIGN) - SPAGE_SLOT_SIZE;
-  entries_per_page = page_capacity / sizeof (cubstorage::bestspace_entry);
-  if (entries_per_page <= 0)
-    {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNABLE_TO_CREATE_HEAP, 1,
-	      fileio_get_volume_label (hfid->vfid.volid, PEEK));
-      return ER_HEAP_UNABLE_TO_CREATE_HEAP;
-    }
-
-  /* bestspace pages */
-  max_pages = cubstorage::bestspace::MAX_SHARD_PAGE_COUNT;
-  heap_hdr->bestspace.num_pages = (max_entries + entries_per_page - 1) / entries_per_page;
-  if (heap_hdr->bestspace.num_pages > max_pages)
-    {
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNABLE_TO_CREATE_HEAP, 1,
-	      fileio_get_volume_label (hfid->vfid.volid, PEEK));
-      return ER_HEAP_UNABLE_TO_CREATE_HEAP;
-    }
-  for (i = 0; i < (int) max_pages; i++)
-    {
-      VPID_SET_NULL (&heap_hdr->bestspace.pages[i]);
-    }
-  page_chain.class_oid = heap_hdr->class_oid;
-  VPID_SET_NULL (&page_chain.prev_vpid);
-  VPID_SET_NULL (&page_chain.next_vpid);
-  page_chain.max_mvccid = MVCCID_NULL;
-  page_chain.flags = 0;
-  HEAP_PAGE_SET_VACUUM_STATUS (&page_chain, HEAP_PAGE_VACUUM_NONE);
-  HEAP_PAGE_SET_BESTSPACE (&page_chain);
-  error =
-    file_alloc_multiple (thread_p, &hfid->vfid, heap_vpid_init_new, &page_chain, heap_hdr->bestspace.num_pages,
-			 heap_hdr->bestspace.pages);
-  if (error != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error;
-    }
-
-  header_vpid.volid = hfid->vfid.volid;
-  header_vpid.pageid = hfid->hpgid;
-  VPID_SET_NULL (&null_vpid);
-
-  for (i = 0; i < (int) heap_hdr->bestspace.num_pages; i++)
-    {
-      prev_vpid = (i == 0) ? &header_vpid : &heap_hdr->bestspace.pages[i - 1];
-      next_vpid = (i == (int) heap_hdr->bestspace.num_pages - 1) ? &null_vpid : &heap_hdr->bestspace.pages[i + 1];
-
-      error =
-	heap_add_chain_links (thread_p, hfid, &heap_hdr->bestspace.pages[i], next_vpid, prev_vpid,
-			      &chain_page_watcher, false, false);
-      if (error != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  return error;
-	}
-    }
-
-  assert (heap_hdr->bestspace.num_pages > 0);
-  heap_hdr->next_vpid = heap_hdr->bestspace.pages[0];
-  heap_hdr->last_vpid = heap_hdr->bestspace.pages[heap_hdr->bestspace.num_pages - 1];
-
-  /* insert entries */
-  entries = (cubstorage::bestspace_entry *) PTR_ALIGN (pgbuf, MAX_ALIGNMENT);
-  remaining_entries = max_entries;
-  for (i = 0; i < (int) heap_hdr->bestspace.num_pages; i++)
-    {
-      entries_count = MIN (remaining_entries, entries_per_page);
-      assert (entries_count > 0);
-      for (j = 0; j < entries_count; j++)
-	{
-	  entries[j].set_null ();
-	}
-
-      /* first entry is the heap header page when the bestspace being created */
-      if (i == 0)
-	{
-	  entries[0] = *first_entry;
-	}
-
-      error = heap_bestspace_fix_page (thread_p, hfid, &heap_hdr->bestspace.pages[i], &page_watcher);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-      page_ptr = page_watcher.pgptr;
-
-      recdes.area_size = entries_count * sizeof (cubstorage::bestspace_entry);
-      recdes.length = recdes.area_size;
-      recdes.type = REC_HOME;
-      recdes.data = (char *) entries;
-
-      /* insert into slotted page */
-      sp_success = spage_insert (thread_p, page_ptr, &recdes, &slotid);
-      if (sp_success != SP_SUCCESS || slotid != HEAP_BESTSPACE_ENTRIES_SLOTID)
-	{
-	  if (sp_success == SP_SUCCESS)
-	    {
-	      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      error = ER_GENERIC_ERROR;
-	    }
-	  else if (sp_success != SP_ERROR)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNABLE_TO_CREATE_HEAP, 1,
-		      fileio_get_volume_label (hfid->vfid.volid, PEEK));
-	      error = ER_HEAP_UNABLE_TO_CREATE_HEAP;
-	    }
-	  else
-	    {
-	      ASSERT_ERROR_AND_SET (error);
-	    }
-	  pgbuf_ordered_unfix (thread_p, &page_watcher);
-	  page_ptr = NULL;
-	  return error;
-	}
-
-      /* undo deallocates newly created bestspace pages with the heap file. */
-      /* RVHF_INSERT can be seemed this data is target of HA, so uses RVHF_INSERT_NEWHOME to avoid this */
-      addr.vfid = &hfid->vfid;
-      addr.pgptr = page_ptr;
-      addr.offset = slotid;
-      log_append_redo_recdes (thread_p, RVHF_INSERT_NEWHOME, &addr, &recdes);
-      pgbuf_set_dirty (thread_p, page_ptr, DONT_FREE);
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-      page_ptr = NULL;
-
-      remaining_entries -= entries_count;
-    }
-  assert (remaining_entries == 0);
-
-  return NO_ERROR;
-}
-
-/*
- * heap_update_bestspace_chain () - Update chain records of persistent bestspace pages.
- *   return: NO_ERROR if successful, error code otherwise
- */
-static int
-heap_update_bestspace_chain (THREAD_ENTRY * thread_p, const OID * class_oid, const HFID * hfid, const VPID * pages,
-			     int num_pages)
-{
-  PGBUF_WATCHER page_watcher;
-  PAGE_PTR page_ptr = NULL;
-  HEAP_CHAIN chain;
-  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
-  RECDES recdes;
-  int error_code = NO_ERROR;
-  int i;
-
-  assert (thread_p);
-  assert (class_oid && hfid);
-  assert (pages && num_pages > 0);
-
-  addr.vfid = &hfid->vfid;
-
-  for (i = 0; i < num_pages; i++)
-    {
-      if (VPID_ISNULL (&pages[i]))
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto error_exit;
-	}
-
-      error_code = heap_bestspace_fix_page (thread_p, hfid, &pages[i], &page_watcher);
-      if (error_code != NO_ERROR)
-	{
-	  goto error_exit;
-	}
-      page_ptr = page_watcher.pgptr;
-
-      if (heap_copy_chain (thread_p, page_ptr, &chain) != NO_ERROR)
-	{
-	  error_code = ER_FAILED;
-	  goto error_exit;
-	}
-
-      COPY_OID (&chain.class_oid, class_oid);
-      chain.max_mvccid = MVCCID_NULL;
-      chain.flags = 0;
-      HEAP_PAGE_SET_VACUUM_STATUS (&chain, HEAP_PAGE_VACUUM_NONE);
-      HEAP_PAGE_SET_BESTSPACE (&chain);
-
-      recdes.area_size = recdes.length = sizeof (chain);
-      recdes.type = REC_HOME;
-      recdes.data = (char *) &chain;
-
-      addr.pgptr = page_ptr;
-      addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
-      log_append_redo_data (thread_p, RVHF_CHAIN, &addr, sizeof (chain), &chain);
-      if (spage_update (thread_p, page_ptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes) != SP_SUCCESS)
-	{
-	  error_code = ER_FAILED;
-	  goto error_exit;
-	}
-
-      pgbuf_set_dirty (thread_p, page_ptr, DONT_FREE);
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-      page_ptr = NULL;
-    }
-
-  return NO_ERROR;
-
-error_exit:
-  if (page_ptr != NULL)
-    {
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-      page_ptr = NULL;
-    }
-
-  return error_code;
-}
-
-/*
- * heap_update_bestspace_entries () - update persistent bestspace entries.
- *   return:
- */
-static int
-heap_update_bestspace_entries (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * pages, int num_pages,
-			       const cubstorage::bestspace_entry * update_entries, int num_update_entries)
-{
-  char pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
-  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
-  cubstorage::bestspace_entry * entries = NULL;
-  PGBUF_WATCHER page_watcher;
-  PAGE_PTR page_ptr = NULL;
-  RECDES recdes;
-  int num_entries_in_page, num_entries_to_copy;
-  int remaining_entries;
-  int entry_index = 0;
-  int error_code = NO_ERROR;
-  int i, j;
-
-  assert (update_entries && num_update_entries > 0);
-
-  addr.vfid = &hfid->vfid;
-
-  remaining_entries = num_update_entries;
-  for (i = 0; i < (int) num_pages; i++)
-    {
-      if (VPID_ISNULL (&pages[i]))
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto error_exit;
-	}
-
-      error_code = heap_bestspace_fix_page (thread_p, hfid, &pages[i], &page_watcher);
-      if (error_code != NO_ERROR)
-	{
-	  goto error_exit;
-	}
-      page_ptr = page_watcher.pgptr;
-
-      if (spage_get_record (thread_p, page_ptr, HEAP_BESTSPACE_ENTRIES_SLOTID, &recdes, PEEK) != S_SUCCESS)
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto error_exit;
-	}
-
-      if (recdes.length <= 0 || recdes.length % sizeof (cubstorage::bestspace_entry) != 0)
-	{
-	  /* Something was wrong. */
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto error_exit;
-	}
-
-      entries = (cubstorage::bestspace_entry *) PTR_ALIGN (pgbuf, MAX_ALIGNMENT);
-      num_entries_in_page = recdes.length / sizeof (cubstorage::bestspace_entry);
-      num_entries_to_copy = MIN (remaining_entries, num_entries_in_page);
-      if (num_entries_to_copy > 0)
-	{
-	  memcpy (entries, update_entries + entry_index, num_entries_to_copy * sizeof (cubstorage::bestspace_entry));
-	  remaining_entries -= num_entries_to_copy;
-	  entry_index += num_entries_to_copy;
-	}
-      for (j = num_entries_to_copy; j < num_entries_in_page; j++)
-	{
-	  entries[j].set_null ();
-	}
-
-      recdes.area_size = num_entries_in_page * sizeof (cubstorage::bestspace_entry);
-      recdes.length = recdes.area_size;
-      recdes.type = REC_HOME;
-      recdes.data = (char *) entries;
-
-      addr.pgptr = page_ptr;
-      addr.offset = HEAP_BESTSPACE_ENTRIES_SLOTID;
-      log_append_redo_recdes (thread_p, RVHF_UPDATE_BESTSPACE_ENTRIES, &addr, &recdes);
-      if (spage_update (thread_p, page_ptr, HEAP_BESTSPACE_ENTRIES_SLOTID, &recdes) != SP_SUCCESS)
-	{
-	  error_code = ER_FAILED;
-	  goto error_exit;
-	}
-
-      pgbuf_set_dirty (thread_p, page_ptr, DONT_FREE);
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-      page_ptr = NULL;
-    }
-  assert (remaining_entries == 0);
-
-  return NO_ERROR;
-
-error_exit:
-  if (page_ptr != NULL)
-    {
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-      page_ptr = NULL;
-    }
-
-  return error_code;
-}
-
-/*
- * heap_update_bestspace () - synchronize in-memory bestspace entries and estimates with disk.
- *   return:
- */
-// *INDENT-OFF*
-static int
-heap_update_bestspace (THREAD_ENTRY * thread_p, const HFID * hfid, cubstorage::bestspace *bestspace)
-// *INDENT-ON*
-{
-  // *INDENT-OFF*
-  cubstorage::bestspace_entry *entries = NULL;
-  cubstorage::bestspace_entry candidates[cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE];
-  // *INDENT-ON*
-  PGBUF_WATCHER header_watcher;
-  HEAP_HDR_STATS *heap_hdr;
-  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
-  VPID vpids[cubstorage::bestspace::MAX_SHARD_PAGE_COUNT];
-  int num_vpids;
-  VPID header_vpid;
-  std::size_t num_entries;
-  std::size_t num_candidates;
-  std::size_t num_shards;
-  std::uint64_t num_recs, recs_sumlen;
-  int num_pages;
-  int error = NO_ERROR;
-
-  assert (thread_p);
-  assert (hfid);
-  assert (bestspace);
-
-  num_shards = bestspace->get_num_shards ();
-  num_entries = num_shards * cubstorage::bestspace::ENTRIES_PER_SHARD;
-  entries = (cubstorage::bestspace_entry *) malloc (num_entries * sizeof (cubstorage::bestspace_entry));
-  if (!entries)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      num_entries * sizeof (cubstorage::bestspace_entry));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  header_vpid.volid = hfid->vfid.volid;
-  header_vpid.pageid = hfid->hpgid;
-  PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, hfid);
-
-  error = pgbuf_ordered_fix (thread_p, &header_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &header_watcher);
-  if (error != NO_ERROR)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      goto error_exit;
-    }
-
-  /* serialize the snapshot with other heap header writers. */
-  bestspace->to_entries (entries, candidates, num_candidates);
-  bestspace->get_estimates (num_pages, num_recs, recs_sumlen);
-
-  heap_hdr = heap_get_header_stats_ptr (thread_p, header_watcher.pgptr);
-  if (!heap_hdr)
-    {
-      error = ER_FAILED;
-      goto error_exit;
-    }
-
-  if (heap_hdr->bestspace.num_pages == 0 || heap_hdr->bestspace.num_pages > cubstorage::bestspace::MAX_SHARD_PAGE_COUNT)
-    {
-      assert_release (false);
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      error = ER_GENERIC_ERROR;
-      goto error_exit;
-    }
-
-  num_vpids = heap_hdr->bestspace.num_pages;
-  std::memcpy (vpids, heap_hdr->bestspace.pages, num_vpids * sizeof (VPID));
-
-  /* keep the header fixed while updating shard pages to serialize with compact and heap reuse. */
-  error = heap_update_bestspace_entries (thread_p, hfid, vpids, num_vpids, entries, num_entries);
-  if (error != NO_ERROR)
-    {
-      goto error_exit;
-    }
-
-  assert (!header_watcher.page_was_unfixed);
-
-  heap_hdr = heap_get_header_stats_ptr (thread_p, header_watcher.pgptr);
-  if (!heap_hdr)
-    {
-      error = ER_FAILED;
-      goto error_exit;
-    }
-
-  /* page allocation updates the header before publishing its in-memory delta. do not regress that update. */
-  heap_hdr->num_pages = MAX (heap_hdr->num_pages, num_pages);
-  heap_hdr->num_recs = num_recs;
-  heap_hdr->recs_sumlen = recs_sumlen;
-
-  /* candidates */
-  heap_bestspace_clear_candidates (heap_hdr->bestspace.candidates, &heap_hdr->bestspace.num_candidates,
-				   cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE);
-  if (num_candidates > 0)
-    {
-      std::memcpy (heap_hdr->bestspace.candidates, candidates, num_candidates * sizeof (cubstorage::bestspace_entry));
-      heap_hdr->bestspace.num_candidates = num_candidates;
-    }
-  /* shards */
-  heap_hdr->bestspace.num_shards = num_shards;
-
-  addr.vfid = &hfid->vfid;
-  addr.pgptr = header_watcher.pgptr;
-  addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
-  log_append_redo_data (thread_p, RVHF_STATS, &addr, sizeof (*heap_hdr), heap_hdr);
-  pgbuf_ordered_set_dirty_and_free (thread_p, &header_watcher);
-
-  free_and_init (entries);
-  return NO_ERROR;
-
-error_exit:
-  free_and_init (entries);
-  if (header_watcher.pgptr != NULL)
-    {
-      pgbuf_ordered_unfix (thread_p, &header_watcher);
-    }
-  return error;
-}
-
-static int
-heap_update_bestspace_registry_entry (const HFID * hfid, cubstorage::bestspace * bestspace, void *args)
-{
-  THREAD_ENTRY *thread_p;
-
-  assert (hfid != NULL);
-  assert (bestspace != NULL);
-  assert (args != NULL);
-
-  thread_p = (THREAD_ENTRY *) args;
-  return heap_update_bestspace (thread_p, hfid, bestspace);
-}
-
-int
-heap_update_all_bestspaces (THREAD_ENTRY * thread_p)
-{
-  assert (thread_p != NULL);
-
-  return cubstorage::bestspaces.for_each (heap_update_bestspace_registry_entry, thread_p);
-}
-
-/*
- * heap_load_bestspace () - Load a bestspace from heap file
- *   return:
- */
-static int
-heap_load_bestspace (THREAD_ENTRY * thread_p, HFID * hfid, const HEAP_HDR_STATS * header,
-		     cubstorage::bestspace_entry * entries, cubstorage::bestspace_entry * candidates)
-{
-  PGBUF_WATCHER page_watcher;
-  bool page_watcher_fixed = false;
-  int num_entries_in_page, num_entries_to_copy;
-  int remaining_entries;
-  int error_code = NO_ERROR;
-  int num_entries;
-  RECDES recdes;
-  int i;
-
-  assert (thread_p);
-  assert (hfid);
-  assert (header);
-  assert (entries);
-  assert (candidates || !header->bestspace.num_candidates);
-
-  /* copy the bestpages in shards from the heap shard pages */
-  remaining_entries = header->bestspace.num_shards * cubstorage::bestspace::ENTRIES_PER_SHARD;
-  num_entries = 0;
-  for (i = 0; remaining_entries > 0 && i < (int) header->bestspace.num_pages; i++)
-    {
-      if (VPID_ISNULL (&header->bestspace.pages[i]))
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto exit;
-	}
-
-      error_code = heap_bestspace_fix_page (thread_p, hfid, &header->bestspace.pages[i], &page_watcher);
-      if (error_code != NO_ERROR)
-	{
-	  goto exit;
-	}
-      page_watcher_fixed = true;
-
-      if (spage_get_record (thread_p, page_watcher.pgptr, HEAP_BESTSPACE_ENTRIES_SLOTID, &recdes, PEEK) != S_SUCCESS)
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto exit;
-	}
-
-      if (recdes.length <= 0 || recdes.length % sizeof (cubstorage::bestspace_entry) != 0)
-	{
-	  /* Something was wrong. */
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  error_code = ER_GENERIC_ERROR;
-	  goto exit;
-	}
-
-      num_entries_in_page = recdes.length / sizeof (cubstorage::bestspace_entry);
-      num_entries_to_copy = MIN (num_entries_in_page, remaining_entries);
-      assert (num_entries_to_copy > 0);
-      memcpy (entries + num_entries, recdes.data, num_entries_to_copy * sizeof (cubstorage::bestspace_entry));
-
-      remaining_entries -= num_entries_to_copy;
-      num_entries += num_entries_to_copy;
-
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-      page_watcher_fixed = false;
-    }
-  assert (remaining_entries == 0);
-
-  /* copy the last persistent candidate checkpoint into the in-memory bestspace. */
-  if (header->bestspace.num_candidates > 0)
-    {
-      memcpy (candidates, header->bestspace.candidates,
-	      header->bestspace.num_candidates * sizeof (cubstorage::bestspace_entry));
-    }
-
-exit:
-  if (page_watcher_fixed)
-    {
-      pgbuf_ordered_unfix (thread_p, &page_watcher);
-    }
-  return error_code;
-}
-
-/*
- * heap_build_bestspace () - Load and rebuild a bestspace from heap file
- *   return:
+ * heap_build_bestspace () - load the bestspace of a heap from its header and map pages, and publish it
+ *   return: the bestspace, or NULL with an error set
+ *   class_oid(in): the class of the heap (the root class for the root heap)
+ *   hfid(in): the heap
+ *   header_watcher(in): the heap header, write latched by the caller
+ *
+ * Note: the map is read under the header write latch, which every change of the map layout on disk holds, and before
+ *	 the bestspace is published: no feedback reaches a half loaded map. An unreadable page ends the load; out of
+ *	 memory fails the build, and the next access loads again.
  */
 // *INDENT-OFF*
 static cubstorage::bestspace *
@@ -4730,102 +4909,97 @@ heap_build_bestspace (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, PGB
 {
   // *INDENT-OFF*
   cubstorage::bestspace *bestspace;
-  cubstorage::bestspace_entry *entries = NULL, *candidates = NULL;
+  cubstorage::bestspace_map *map;
   // *INDENT-ON*
-  std::size_t num_entries, num_candidates, num_shards;
   HEAP_HDR_STATS *header;
-  RECDES recdes;
-  int error;
+  VPID *pages = NULL, unread;
+  std::size_t num_pages = 0, num_shards, i;
+  int error = NO_ERROR;
+  bool map_inline, check_interrupt;
 
   assert (thread_p);
   assert (class_oid && hfid);
   assert (header_watcher);
 
-  /* get the header */
-  if (spage_get_record (thread_p, header_watcher->pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS)
+  /* the map area is read from the header record: check it is one, of the full length */
+  header = heap_bsmap_get_header (thread_p, header_watcher->pgptr);
+  if (header == NULL)
     {
-      return NULL;
-    }
-  assert (recdes.length == sizeof (HEAP_HDR_STATS));
-  header = ((HEAP_HDR_STATS *) recdes.data);
-
-  /* get the max number of the entries */
-  num_entries = header->bestspace.num_shards * cubstorage::bestspace::ENTRIES_PER_SHARD;
-  num_candidates = header->bestspace.num_candidates;
-
-  entries = (cubstorage::bestspace_entry *) malloc (num_entries * sizeof (cubstorage::bestspace_entry));
-  if (!entries)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      num_entries * sizeof (cubstorage::bestspace_entry));
-      return NULL;
-    }
-  if (num_candidates > 0)
-    {
-      candidates = (cubstorage::bestspace_entry *) malloc (num_candidates * sizeof (cubstorage::bestspace_entry));
-      if (!candidates)
-	{
-	  free_and_init (entries);
-
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  num_candidates * sizeof (cubstorage::bestspace_entry));
-	  return NULL;
-	}
-    }
-
-  /* there is no in-memory bestspace */
-  error = heap_load_bestspace (thread_p, hfid, header, entries, candidates);
-  if (error != NO_ERROR)
-    {
-      free_and_init (entries);
-      if (candidates)
-	{
-	  free_and_init (candidates);
-	}
-      return NULL;
-    }
-
-  if (OID_IS_ROOTOID (class_oid))
-    {
-      num_shards = 1;
-    }
-  else
-    {
-      num_shards = prm_get_integer_value (PRM_ID_BESTSPACE_SHARD_COUNT);
-    }
-
-  cubstorage::bestspaces.create (hfid, num_shards, entries,
-				 MIN (num_entries, num_shards * cubstorage::bestspace::ENTRIES_PER_SHARD), candidates,
-				 num_candidates, header->num_pages, header->num_recs, header->recs_sumlen,
-				 (std::uint16_t) header->unfill_space);
-
-  bestspace = cubstorage::bestspaces.find (hfid);
-  if (!bestspace)
-    {
-      /* impossible */
       assert_release (false);
-
-      free_and_init (entries);
-      if (candidates)
-	{
-	  free_and_init (candidates);
-	}
-
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return NULL;
     }
-
-  /* if the old shards is bigger than current option */
-  if (num_entries > num_shards * cubstorage::bestspace::ENTRIES_PER_SHARD)
+  map = cubstorage::bestspace_map::create ();
+  if (map == NULL)
     {
-      bestspace->push_candidates (&entries[num_shards * 64], num_entries - num_shards * 64);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cubstorage::bestspace_map));
+      return NULL;
     }
 
-  free_and_init (entries);
-  if (candidates)
+  /* the load must not consume a statement cancel; an unreadable page just ends it, so its error is dropped */
+  check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  er_stack_push ();
+  map_inline = (header->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0;
+  VPID_SET_NULL (&unread);
+  if (map_inline)
     {
-      free_and_init (candidates);
+      /* the inline entries are used from the first; a key of 0 is an empty one */
+      for (i = 0; i < cubstorage::bestspace_map::INLINE_SECTORS && header->bsmap_inline[i].key != 0; i++)
+	{
+	  if (!map->load_sector (header->bsmap_inline[i]))
+	    {
+	      break;
+	    }
+	}
     }
+  else
+    {
+      error = heap_bsmap_load_pages (thread_p, hfid, header_watcher, map, &pages, &num_pages, &unread);
+    }
+  if (error == NO_ERROR)
+    {
+      /* the sectors of the file that the map on disk does not have, added while the map is not published */
+      heap_bsmap_add_missing_sectors (thread_p, hfid, map);
+      er_stack_pop ();
+    }
+  else
+    {
+      /* out of memory, or the caller lost a page it held: it gets the error */
+      er_stack_pop_and_keep_error ();
+    }
+  (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+  if (error != NO_ERROR)
+    {
+      cubstorage::bestspace_map::destroy (map);
+      if (pages != NULL)
+	{
+	  free_and_init (pages);
+	}
+      return NULL;
+    }
+
+  num_shards = OID_IS_ROOTOID (class_oid) ? 1 : (std::size_t) prm_get_integer_value (PRM_ID_BESTSPACE_SHARD_COUNT);
+  bestspace = cubstorage::bestspaces.create (hfid, num_shards, header->num_pages, header->num_recs,
+					     header->recs_sumlen, (std::uint16_t) header->unfill_space, map, map_inline,
+					     pages, num_pages);
+  if (bestspace == NULL)
+    {
+      /* the registry freed the map and the pages */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cubstorage::bestspace));
+      return NULL;
+    }
+  if (!VPID_ISNULL (&unread))
+    {
+      /* the load ended early: the next map page add drops the unread pages from the list, and the daemon frees them */
+      bestspace->set_orphan_suspect (unread);
+    }
+
+  /* published: claims use the map now; feedback goes to the pending table until the merge below */
+  heap_bsmap_absorb_pending (thread_p, hfid, bestspace);
+
+  /* the header page holds rows too: measure it while its latch is held. This comes after the merge, which may hold an
+   * older code of it; with the latch held here, no newer code of the page can be pending */
+  heap_bsmap_feed_latched (thread_p, bestspace->get_map (), header_watcher->pgptr);
   return bestspace;
 }
 
@@ -4932,67 +5106,859 @@ heap_find_bestpage (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, std::
       return error != NO_ERROR ? error : ER_FAILED;
     }
 
-  /* update may unfix the fixed page (best page) so sync in-memory bestspace with disk first */
-  if (bestspace->updatable ())
-    {
-      error = heap_update_bestspace (thread_p, hfid, bestspace);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-    }
-
   /* find */
   return bestspace->find (*thread_p, class_oid, hfid, size, is_newrec, *page_watcher);
 }
 
 /*
- * heap_add_bestpage () - Add the best page in candidates
- *   return:
+ * heap_bestspace_classify_page () - the bestspace map code of a latched page
+ *   return: false if the page is not a heap page
+ *   class_oid(out): the class in the page's chain or header record (root class for a NULL class)
+ *   code(out): NOT_DATA for a map page or a page not in its heap; the free space tier otherwise (header page too)
+ */
+bool
+heap_bestspace_classify_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, OID * class_oid, std::uint8_t * code)
+{
+  int freespace;
+  int error;
+
+  if (pgbuf_get_page_ptype (thread_p, pgptr) != PAGE_HEAP)
+    {
+      return false;
+    }
+
+  /* rollback and abort paths call this with their own error set: whatever the read sets is dropped, not cleared */
+  er_stack_push ();
+  error = heap_get_class_oid_from_page (thread_p, pgptr, class_oid);
+  er_stack_pop ();
+  if (error != NO_ERROR)
+    {
+      return false;
+    }
+  if (heap_page_is_bestspace (thread_p, pgptr) || heap_page_is_not_in_heap (thread_p, pgptr))
+    {
+      *code = cubstorage::bestspace_map::CODE_NOT_DATA;
+      return true;
+    }
+  freespace = spage_get_free_space_without_saving (thread_p, pgptr);
+  *code = cubstorage::bestspace::code_of ((std::uint16_t) MIN (MAX (freespace, 0), DB_PAGESIZE));
+  return true;
+}
+
+/*
+ * heap_bestspace_hfid_of_class () - the heap of a class read from a heap page (slot 0)
+ *   return: NO_ERROR, or ER_FAILED when the class has no heap or the page's file cannot be told from its class
+ *
+ * Note: the root OID is refused. The root class, database parameter and TDE key heaps all keep a NULL class OID in
+ *       their pages, which reads as the root class; a parameter or key heap page fed to the root heap's map would let
+ *       a class object insert go into a file the root heap does not own. Callers skip such a page (space only).
+ */
+static int
+heap_bestspace_hfid_of_class (THREAD_ENTRY * thread_p, const OID * class_oid, HFID * hfid)
+{
+  bool found = false;
+  int error;
+
+  if (OID_IS_ROOTOID (class_oid))
+    {
+      return ER_FAILED;
+    }
+
+  /* the caller's error (rollback and abort paths have one set) survives: whatever the lookup sets is dropped */
+  er_stack_push ();
+  error = heap_get_class_info (thread_p, class_oid, hfid, NULL, &found);
+  er_stack_pop ();
+  if (error != NO_ERROR || !found || HFID_IS_NULL (hfid))
+    {
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+/* the pending table group of a heap file; never 0 */
+// *INDENT-OFF*
+static std::uint64_t
+// *INDENT-ON*
+heap_bsmap_group_key (const VFID * vfid)
+{
+  return ((std::uint64_t) ((std::uint16_t) vfid->volid + 1) << 32) | (std::uint32_t) vfid->fileid;
+}
+
+/* the recovery table owner of a class; never 0 (no class lives in page 0 of a volume) */
+// *INDENT-OFF*
+static std::uint64_t
+// *INDENT-ON*
+heap_bsmap_oid_key (const OID * oid)
+{
+  return ((std::uint64_t) (std::uint16_t) oid->volid << 48) | ((std::uint64_t) (std::uint32_t) oid->pageid << 16)
+    | (std::uint16_t) oid->slotid;
+}
+
+/* the class of a recovery table owner (heap_bsmap_oid_key ()) */
+static void
+heap_bsmap_oid_unkey (std::uint64_t key, OID * oid)
+{
+  oid->volid = (short) (key >> 48);
+  oid->pageid = (INT32) ((key >> 16) & 0xFFFFFFFFULL);
+  oid->slotid = (short) (key & 0xFFFF);
+}
+
+/* a log address as a number in log order (the recovery table compares owners by it) */
+// *INDENT-OFF*
+static std::uint64_t
+// *INDENT-ON*
+heap_bsmap_lsa_key (const LOG_LSA * lsa)
+{
+  assert (!LSA_ISNULL (lsa));
+  return ((std::uint64_t) lsa->pageid << 16) | (std::uint16_t) lsa->offset;
+}
+
+/* a create count no lookup reads: heap_bsmap_still_unloaded () then looks the bestspace up */
+#define HEAP_BSMAP_NO_CREATE_COUNT UINT64_MAX
+
+typedef struct heap_bsmap_loaded_check HEAP_BSMAP_LOADED_CHECK;
+struct heap_bsmap_loaded_check
+{
+  /* bestspaces.create_count () read before the writer's lookup missed, or HEAP_BSMAP_NO_CREATE_COUNT */
+  std::uint64_t creates;
+  const HFID *hfid;
+  // *INDENT-OFF*
+  cubstorage::bestspace *found;	/* the bestspace, when the check fails */
+  // *INDENT-ON*
+};
+
+/* heaps this thread found unloaded, with the create count read before the miss: spares vacuum workers a registry walk
+ * per page. An entry holds while create_count () is unchanged: every publish, a reused HFID's too, goes through
+ * create (), which bumps the count in the same registry mutex hold as the insert. A skipped lookup only routes
+ * feedback to the pending table, where heap_bsmap_still_unloaded () decides under the stripe lock. */
+#define HEAP_BSMAP_UNLOADED_CACHE 8
+typedef struct heap_bsmap_unloaded_cache HEAP_BSMAP_UNLOADED_CACHE_T;
+struct heap_bsmap_unloaded_cache
+{
+  std::uint64_t creates[HEAP_BSMAP_UNLOADED_CACHE];
+  HFID hfid[HEAP_BSMAP_UNLOADED_CACHE];
+  int used;
+  int next;
+};
+static thread_local HEAP_BSMAP_UNLOADED_CACHE_T heap_bsmap_unloaded_cache;
+
+/*
+ * heap_bsmap_still_unloaded () - the record_if () check of the pending table, run under the stripe lock of the heap's
+ *				   group: true while the heap's map is not published, or published but not absorbed
+ *
+ * Note: no feedback is lost, applied twice or overwritten by an older code of the same page. The loader publishes the
+ *   bestspace, then under this stripe lock merges the group and sets it absorbed; the page latch orders the feedbacks
+ *   of one page. A feedback checked before that section is merged once; one checked after it, or that skips the check
+ *   (acquire load of absorbed), goes to the map after the merge. NO_MEMORY marks the group lost under the same lock.
+ *   check.found is used after the lock is released: a bestspace is destroyed only by the drop or reuse of its heap
+ *   file, when no other thread can change a page of the heap.
+ */
+static bool
+heap_bsmap_still_unloaded (void *arg)
+{
+  HEAP_BSMAP_LOADED_CHECK *check = (HEAP_BSMAP_LOADED_CHECK *) arg;
+
+  if (cubstorage::bestspaces.create_count () == check->creates)
+    {
+      /* the lookup missed after this count was read. An absorb follows create ()'s count bump and runs under this
+       * stripe lock, so one that finished before the lock was ours shows as a changed count */
+      check->found = NULL;
+      return true;
+    }
+  check->found = cubstorage::bestspaces.find ((HFID *) check->hfid);
+  return check->found == NULL || !check->found->is_absorbed ();
+}
+
+/* the heap was found unloaded with this create count (see heap_bsmap_unloaded_cache) */
+static bool
+heap_bsmap_known_unloaded (const HFID * hfid, std::uint64_t creates)
+{
+  HEAP_BSMAP_UNLOADED_CACHE_T *c = &heap_bsmap_unloaded_cache;
+  int i;
+
+  for (i = 0; i < c->used; i++)
+    {
+      if (HFID_EQ (&c->hfid[i], hfid))
+	{
+	  return c->creates[i] == creates;
+	}
+    }
+  return false;
+}
+
+static void
+heap_bsmap_remember_unloaded (const HFID * hfid, std::uint64_t creates)
+{
+  HEAP_BSMAP_UNLOADED_CACHE_T *c = &heap_bsmap_unloaded_cache;
+  int i;
+
+  for (i = 0; i < c->used; i++)
+    {
+      if (HFID_EQ (&c->hfid[i], hfid))
+	{
+	  c->creates[i] = creates;
+	  return;
+	}
+    }
+  if (c->used < HEAP_BSMAP_UNLOADED_CACHE)
+    {
+      i = c->used++;
+    }
+  else
+    {
+      i = c->next;
+      c->next = (c->next + 1) % HEAP_BSMAP_UNLOADED_CACHE;
+    }
+  c->hfid[i] = *hfid;
+  c->creates[i] = creates;
+}
+
+/*
+ * heap_bestspace_rv_record () - restart recovery: remember the final free space tier of a latched heap page
+ *   pgptr(in): a page that redo changed or skipped, that undo compensated, or that a runtime path changed
+ *
+ * Note: a sector follows the owner (class) with the largest page LSA, which gives every page its final tier. The LSA
+ *   is read from the page after the change, so a skipped record records the disk state with that state's LSA. A
+ *   page's states arrive in LSA order (parallel redo gives a page to one worker; undo, postpones and aborts follow
+ *   redo in one thread). A sector changes owner only when its file is destroyed or reused (heap_reuse () stamps every
+ *   page), so the old owner's states all have smaller LSAs. One owner can cover several files (the root class heaps,
+ *   TRUNCATE): heap_bsmap_rv_hand_over () filters by file. Out of memory marks the class lost.
  */
 void
-heap_add_bestpage (THREAD_ENTRY * thread_p, HFID * hfid, PAGE_PTR pgptr, std::uint16_t prev_freespace,
-		   PGBUF_WATCHER * header_watcher)
+heap_bestspace_rv_record (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
+{
+  OID class_oid;
+  std::uint64_t owner;
+  std::uint8_t code;
+  VPID *vpid;
+  bool recorded;
+#if !defined (NDEBUG)
+  OID unkeyed;
+#endif
+
+  assert (!LOG_ISRESTARTED ());
+
+  if (!heap_bestspace_classify_page (thread_p, pgptr, &class_oid, &code))
+    {
+      return;			/* not a heap page (any more) */
+    }
+  vpid = pgbuf_get_vpid_ptr (pgptr);
+  owner = heap_bsmap_oid_key (&class_oid);
+#if !defined (NDEBUG)
+  heap_bsmap_oid_unkey (owner, &unkeyed);
+  assert (OID_EQ (&unkeyed, &class_oid));
+#endif
+  recorded = cubstorage::bestspace_recovery.record (0, cubstorage::bestspace_map::make_key (vpid->volid, vpid->pageid),
+						    (std::uint32_t) vpid->pageid
+						    % cubstorage::bestspace_map::PAGES_PER_SECTOR, code, owner,
+						    heap_bsmap_lsa_key (pgbuf_get_lsa (pgptr)));
+  if (!recorded)
+    {
+      cubstorage::bestspace_recovery.mark_lost (0, owner);
+    }
+}
+
+/*
+ * heap_bestspace_rv_record_chain () - restart recovery: record NOT_DATA for a page that an RVHF_CHAIN record marks not
+ *				       in its heap, from the record's own image, whatever the page holds now
+ *   vpid(in): the page of the record
+ *   data(in): the redo image of the record (for a compensation record, the image the undo restores)
+ *   length(in): its length
+ *   lsa(in): the LSA of the record
+ *
+ * Note: if the page reached the disk after the record (deallocated, or reused as a file table page), redo skips the
+ *	 record and heap_bestspace_rv_record () never sees the removal. Recording the image's state at the record's LSA
+ *	 is safe: any later state of the page, of another class or of this one, has a larger LSA. Out of memory marks
+ *	 the class lost.
+ */
+void
+heap_bestspace_rv_record_chain (THREAD_ENTRY * thread_p, const VPID * vpid, const char *data, int length,
+				const LOG_LSA * lsa)
+{
+  HEAP_CHAIN chain;
+  std::uint64_t owner, key;
+  std::uint32_t offset;
+
+  assert (!LOG_ISRESTARTED ());
+
+  if (data == NULL || length != (int) sizeof (HEAP_CHAIN) || VPID_ISNULL (vpid))
+    {
+      return;
+    }
+  /* the image is in a log buffer: no alignment */
+  memcpy (&chain, data, sizeof (chain));
+  if (!HEAP_PAGE_IS_NOT_IN_HEAP (&chain))
+    {
+      return;
+    }
+  if (OID_ISNULL (&chain.class_oid))
+    {
+      /* as heap_get_class_oid_from_page () reads it */
+      COPY_OID (&chain.class_oid, oid_Root_class_oid);
+    }
+  owner = heap_bsmap_oid_key (&chain.class_oid);
+  key = cubstorage::bestspace_map::make_key (vpid->volid, vpid->pageid);
+  offset = (std::uint32_t) vpid->pageid % cubstorage::bestspace_map::PAGES_PER_SECTOR;
+  if (!cubstorage::bestspace_recovery.record (0, key, offset, cubstorage::bestspace_map::CODE_NOT_DATA, owner,
+					      heap_bsmap_lsa_key (lsa)))
+    {
+      cubstorage::bestspace_recovery.mark_lost (0, owner);
+    }
+}
+
+/*
+ * heap_bestspace_rv_start () - start of restart recovery: the recovery table is empty (an SA mode process can restart
+ *				 more than once; the previous heap_bestspace_rv_finish () emptied it)
+ */
+void
+heap_bestspace_rv_start (void)
+{
+  assert (cubstorage::bestspace_recovery.size () == 0 && !cubstorage::bestspace_recovery.lost_all ());
+  cubstorage::bestspace_recovery.clear ();
+}
+
+/* recovery table entries by owner, then by sector */
+static int
+heap_bsmap_rv_entry_cmp (const void *a, const void *b)
+{
+  // *INDENT-OFF*
+  const cubstorage::bestspace_sector_table::entry *x = *(cubstorage::bestspace_sector_table::entry * const *) a;
+  const cubstorage::bestspace_sector_table::entry *y = *(cubstorage::bestspace_sector_table::entry * const *) b;
+  // *INDENT-ON*
+
+  if (x->owner != y->owner)
+    {
+      return x->owner < y->owner ? -1 : 1;
+    }
+  return x->key < y->key ? -1 : (x->key > y->key ? 1 : 0);
+}
+
+/* the sector key (bestspace_map::make_key ()) of a file sector */
+// *INDENT-OFF*
+static std::uint64_t
+// *INDENT-ON*
+heap_bsmap_vsid_key (const VSID * vsid)
+{
+  return cubstorage::bestspace_map::make_key (vsid->volid, SECTOR_FIRST_PAGEID (vsid->sectid));
+}
+
+/* file sectors by sector key */
+static int
+heap_bsmap_file_sector_cmp (const void *a, const void *b)
+{
+  std::uint64_t x = heap_bsmap_vsid_key (&((const FILE_PARTIAL_SECTOR *) a)->vsid);
+  std::uint64_t y = heap_bsmap_vsid_key (&((const FILE_PARTIAL_SECTOR *) b)->vsid);
+
+  return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* write one line of text to the server error log, keeping the caller's error */
+static void
+heap_bsmap_log_text (int severity, const char *text)
+{
+  er_stack_push ();
+  er_set (severity, ARG_FILE_LINE, ER_EMERGENCY_ERROR, 1, text);
+  er_stack_pop ();
+}
+
+/*
+ * heap_bsmap_rv_hand_over () - restart recovery: move the recovery table entries of one heap to its pending group,
+ *				 the sectors of the heap's file only
+ *   hfid(in): the heap the entries' class resolved to
+ *   items(in): the entries of that class, ordered by sector
+ *   n(in): their number
+ *   kept(out): entries moved to the pending group (an entry that could not be recorded marks the group lost instead)
+ *
+ * Note: the file's sectors decide, not the class: a class can cover several files (TRUNCATE, the root class heaps),
+ *	 and a sector of another file in the map could take an insert into a file the heap does not own. Within a sector
+ *	 of the file, a page the file has not allocated gets NOT_DATA: its recorded state can be that of a destroyed
+ *	 file of the same class (TRUNCATE) whose sector this file reserved since, and a destroyed file leaves its page
+ *	 images on disk, so a code would let an insert into a page outside the file. A heap whose header page or sectors
+ *	 cannot be confirmed gets its group marked lost, so its map is verified whole.
+ */
+static void
+heap_bsmap_rv_hand_over (THREAD_ENTRY * thread_p, const HFID * hfid,
+			 cubstorage::bestspace_sector_table::entry ** items, std::size_t n, std::size_t * kept)
+{
+  FILE_FTAB_COLLECTOR sectors = FILE_FTAB_COLLECTOR_INITIALIZER;
+  FILE_HEAP_HEADER_STATE state;
+  VPID hdr_vpid;
+  std::uint64_t group = heap_bsmap_group_key (&hfid->vfid);
+  std::uint64_t not_allocated;
+  // *INDENT-OFF*
+  cubstorage::bestspace_map_entry image;
+  // *INDENT-ON*
+  std::size_t k, off;
+  int s = 0, error;
+  bool recorded;
+
+  *kept = 0;
+  error = file_probe_heap_header (thread_p, &hfid->vfid, PGBUF_UNCONDITIONAL_LATCH, &state, &hdr_vpid);
+  if (error != NO_ERROR || state == FILE_HEAP_HEADER_UNKNOWN
+      || (state == FILE_HEAP_HEADER_FOUND && (hdr_vpid.volid != hfid->vfid.volid || hdr_vpid.pageid != hfid->hpgid)))
+    {
+      er_log_debug (ARG_FILE_LINE, "heap_bsmap_rv_hand_over: heap %d|%d (header %d) cannot be checked, its group is "
+		    "marked lost", VFID_AS_ARGS (&hfid->vfid), hfid->hpgid);
+      cubstorage::bestspace_pending.mark_lost (group, 0);
+      return;
+    }
+  if (state == FILE_HEAP_HEADER_GONE)
+    {
+      return;
+    }
+  if (file_get_all_data_sectors (thread_p, &hfid->vfid, &sectors) != NO_ERROR)
+    {
+      cubstorage::bestspace_pending.mark_lost (group, 0);
+      return;
+    }
+  qsort (sectors.partsect_ftab, sectors.nsects, sizeof (*sectors.partsect_ftab), heap_bsmap_file_sector_cmp);
+
+  for (k = 0; k < n; k++)
+    {
+      while (s < sectors.nsects && heap_bsmap_vsid_key (&sectors.partsect_ftab[s].vsid) < items[k]->key)
+	{
+	  s++;
+	}
+      if (s == sectors.nsects || heap_bsmap_vsid_key (&sectors.partsect_ftab[s].vsid) != items[k]->key)
+	{
+	  continue;		/* not a sector of this file */
+	}
+      image.key = items[k]->key;
+      memcpy (image.codes, items[k]->codes, sizeof (image.codes));
+      not_allocated = items[k]->mask & ~sectors.partsect_ftab[s].page_bitmap;
+      while (not_allocated != 0)
+	{
+	  off = (std::size_t) bit64_count_trailing_zeros (not_allocated);
+	  not_allocated &= not_allocated - 1;
+	  cubstorage::bestspace_map::entry_set_code (image, off, cubstorage::bestspace_map::CODE_NOT_DATA);
+	}
+      recorded = cubstorage::bestspace_pending.record_sector (group, items[k]->key, image.codes, items[k]->mask);
+      if (!recorded)
+	{
+	  cubstorage::bestspace_pending.mark_lost (group, 0);
+	}
+      else
+	{
+	  (*kept)++;
+	}
+    }
+  db_private_free_and_init (thread_p, sectors.partsect_ftab);
+}
+
+/* what the resolution of a recovery table owner found */
+typedef enum
+{
+  HEAP_BSMAP_RV_HEAP_FOUND,
+  HEAP_BSMAP_RV_HEAP_GONE,	/* the class, or its heap, no longer exists */
+  HEAP_BSMAP_RV_HEAP_ERROR	/* the lookup failed: the heap is not known */
+} HEAP_BSMAP_RV_HEAP;
+
+/*
+ * heap_bsmap_rv_heap_of () - restart recovery: the heap of a recovery table owner (a class)
+ *   return: FOUND (hfid is set), GONE (dropped, or created by a transaction recovery rolled back) or ERROR
+ *
+ * Note: the root class owner resolves to the root class heap; heap_bsmap_rv_hand_over () drops the sectors of the
+ *	 parameter and key heaps. A class that is gone is detected through its slot in the root class heap first, which
+ *	 logs no error.
+ */
+static HEAP_BSMAP_RV_HEAP
+heap_bsmap_rv_heap_of (THREAD_ENTRY * thread_p, std::uint64_t owner, HFID * hfid)
+{
+  OID class_oid;
+  bool exists, found = false;
+  int error;
+
+  HFID_SET_NULL (hfid);
+  heap_bsmap_oid_unkey (owner, &class_oid);
+  if (OID_IS_ROOTOID (&class_oid))
+    {
+      if (boot_find_root_heap (hfid) != NO_ERROR || HFID_IS_NULL (hfid))
+	{
+	  return HEAP_BSMAP_RV_HEAP_ERROR;
+	}
+      return HEAP_BSMAP_RV_HEAP_FOUND;
+    }
+
+  er_stack_push ();
+  exists = heap_does_exist (thread_p, oid_Root_class_oid, &class_oid);
+  error = er_errid ();
+  er_stack_pop ();
+  if (!exists)
+    {
+      /* no slot, or no such page: the class is gone. Anything else is an error */
+      if (error == NO_ERROR || error == ER_HEAP_UNKNOWN_OBJECT)
+	{
+	  return HEAP_BSMAP_RV_HEAP_GONE;
+	}
+      return HEAP_BSMAP_RV_HEAP_ERROR;
+    }
+
+  er_stack_push ();
+  error = heap_get_class_info (thread_p, &class_oid, hfid, NULL, &found);
+  er_stack_pop ();
+  if (error != NO_ERROR)
+    {
+      return HEAP_BSMAP_RV_HEAP_ERROR;
+    }
+  if (!found || HFID_IS_NULL (hfid))
+    {
+      return HEAP_BSMAP_RV_HEAP_GONE;
+    }
+  return HEAP_BSMAP_RV_HEAP_FOUND;
+}
+
+/* restart recovery: log that a class's heap lookup failed and its feedback is dropped */
+static void
+heap_bsmap_rv_log_unknown (std::uint64_t owner, std::size_t sectors)
+{
+  char text[256];
+  OID class_oid;
+
+  heap_bsmap_oid_unkey (owner, &class_oid);
+  snprintf (text, sizeof (text), "restart recovery could not look up the heap of class %d|%d|%d: the bestspace "
+	    "feedback of %zu sectors is dropped, its map may hide free space until checkdb repairs it",
+	    OID_AS_ARGS (&class_oid), sectors);
+  heap_bsmap_log_text (ER_NOTIFICATION_SEVERITY, text);
+}
+
+/*
+ * heap_bestspace_rv_finish () - end of restart recovery, before its checkpoint: hand the recovery table entries to
+ *				  the pending groups of their heaps
+ *
+ * Note: undo is over and nothing else runs yet, so the catalog is consistent and the lookups need no lock.
+ *	 heap_bestspace_checkpoint () fails while groups are pending, so the redo point stays put until the first
+ *	 checkpoint after the restart writes them; a crash before that rebuilds the same entries. Media recovery does
+ *	 not replay its range again, so a restoredb killed before that checkpoint loses the groups (space only).
+ */
+void
+heap_bestspace_rv_finish (THREAD_ENTRY * thread_p)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_sector_table::entry *list, *e, **sorted = NULL;
+  // *INDENT-ON*
+  std::size_t n = 0, i, j, kept, total_kept = 0, heaps = 0, dropped_classes = 0, unknown_classes = 0;
+  std::uint64_t group, owner;
+  OID class_oid;
+  HFID hfid;
+  HEAP_BSMAP_RV_HEAP found;
+
+  er_stack_push ();
+
+  list = cubstorage::bestspace_recovery.take_all ();
+  for (e = list; e != NULL; e = e->next)
+    {
+      n++;
+    }
+  if (n > 0)
+    {
+      sorted = (cubstorage::bestspace_sector_table::entry **) malloc (n * sizeof (*sorted));
+    }
+  if (n > 0 && sorted == NULL)
+    {
+      /* nothing can be resolved: the heap of every class in the table is verified whole */
+      for (e = list; e != NULL; e = e->next)
+	{
+	  cubstorage::bestspace_recovery.mark_lost (0, e->owner);
+	}
+    }
+  else
+    {
+      for (e = list, i = 0; e != NULL; e = e->next)
+	{
+	  sorted[i++] = e;
+	}
+      if (n > 1)
+	{
+	  qsort (sorted, n, sizeof (*sorted), heap_bsmap_rv_entry_cmp);
+	}
+      for (i = 0; i < n; i = j)
+	{
+	  for (j = i; j < n && sorted[j]->owner == sorted[i]->owner; j++)
+	    {
+	      ;
+	    }
+	  heap_bsmap_oid_unkey (sorted[i]->owner, &class_oid);
+	  found = heap_bsmap_rv_heap_of (thread_p, sorted[i]->owner, &hfid);
+	  if (found == HEAP_BSMAP_RV_HEAP_GONE)
+	    {
+	      /* the class was dropped: its sectors went with its file */
+	      dropped_classes++;
+	      er_log_debug (ARG_FILE_LINE, "heap_bestspace_rv_finish: class %d|%d|%d not found, %zu sectors dropped",
+			    OID_AS_ARGS (&class_oid), j - i);
+	      continue;
+	    }
+	  if (found == HEAP_BSMAP_RV_HEAP_ERROR)
+	    {
+	      unknown_classes++;
+	      heap_bsmap_rv_log_unknown (sorted[i]->owner, j - i);
+	      continue;
+	    }
+	  heap_bsmap_rv_hand_over (thread_p, &hfid, sorted + i, j - i, &kept);
+	  heaps++;
+	  total_kept += kept;
+	  er_log_debug (ARG_FILE_LINE, "heap_bestspace_rv_finish: class %d|%d|%d heap %d|%d (header %d): %zu of %zu "
+			"sectors pending", OID_AS_ARGS (&class_oid), VFID_AS_ARGS (&hfid.vfid), hfid.hpgid, kept,
+			j - i);
+	}
+      if (sorted != NULL)
+	{
+	  free_and_init (sorted);
+	}
+    }
+  cubstorage::bestspace_sector_table::free_list (list);
+
+  /* classes whose events could not all be kept: their heaps are verified whole */
+  while (cubstorage::bestspace_recovery.take_lost (group, owner))
+    {
+      found = heap_bsmap_rv_heap_of (thread_p, owner, &hfid);
+      if (found == HEAP_BSMAP_RV_HEAP_FOUND)
+	{
+	  cubstorage::bestspace_pending.mark_lost (heap_bsmap_group_key (&hfid.vfid), 0);
+	}
+      else if (found == HEAP_BSMAP_RV_HEAP_ERROR)
+	{
+	  heap_bsmap_rv_log_unknown (owner, 0);
+	}
+    }
+  if (cubstorage::bestspace_recovery.lost_all ())
+    {
+      /* more lost classes than the table remembers: some maps may hide free space until checkdb repairs them */
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HEAP_BESTSPACE_MAP_MISMATCH, 8, 0, 0, 0, 0, 0, 0, 0,
+	      " (restart recovery lost some bestspace feedback)");
+    }
+  er_log_debug (ARG_FILE_LINE, "heap_bestspace_rv_finish: %zu entries, %zu heaps, %zu sectors pending, "
+		"%zu classes gone, %zu not known", n, heaps, total_kept, dropped_classes, unknown_classes);
+
+  cubstorage::bestspace_recovery.clear ();
+  er_stack_pop ();
+}
+
+/*
+ * heap_bestspace_page_in_heap () - whether a page the caller holds is one of the pages of a heap file
+ *   return: true if the file says so; false if it does not, or if it cannot tell (an error, or its header is busy)
+ *
+ * Note: the file header is latched conditionally, once. A destroy latches the header, then waits for the pages of the
+ *	 file, and the caller holds one of them latched, so a busy header is neither waited for nor probed again after a
+ *	 sleep: others may be waiting for the caller's page. A busy header (an allocation, a deallocation or a destroy
+ *	 holds it) leaves the map with the page's older code, which the page's next feedback or measurement replaces.
+ */
+static bool
+heap_bestspace_page_in_heap (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid)
+{
+  FILE_HEAP_PAGE_STATE state = FILE_HEAP_PAGE_BUSY;
+
+  /* the caller's error (rollback and abort paths have one set) survives: whatever the probe sets is dropped. An error
+   * leaves the state busy */
+  er_stack_push ();
+  (void) file_probe_heap_page (thread_p, &hfid->vfid, vpid, &state);
+  er_stack_pop ();
+  return state == FILE_HEAP_PAGE_OWNED;
+}
+
+/*
+ * heap_bestspace_feedback () - record the free space of a heap page the caller has changed, before it releases the
+ *				 page latch (the checkpoint relies on this order)
+ *   hfid(in): the page's heap, or NULL (rollback): the heap of the page's class, if its map or its file has the page
+ *
+ * Note: never loads a bestspace: until the map is absorbed, feedback goes to the pending table (see
+ *       heap_bsmap_still_unloaded ()). During restart recovery it goes to the recovery table, with no lookup.
+ */
+void
+heap_bestspace_feedback (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr)
 {
   // *INDENT-OFF*
   cubstorage::bestspace *bestspace;
-  cubstorage::bestspace_entry candidate;
   // *INDENT-ON*
-  int freespace;
+  HEAP_BSMAP_LOADED_CHECK check;
+  HFID found_hfid;
+  OID class_oid;
+  std::uint64_t group, key, creates;
+  std::size_t offset;
+  std::uint8_t code;
   VPID *vpid;
+  // *INDENT-OFF*
+  cubstorage::bestspace_sector_table::record_result result;
+  // *INDENT-ON*
+  bool rejected;
 
-  freespace = spage_get_free_space_without_saving (thread_p, pgptr);
-  if (freespace == 0)
+  if (!LOG_ISRESTARTED ())
     {
+      /* restart recovery: postpones and system operation aborts get here through runtime code */
+      heap_bestspace_rv_record (thread_p, pgptr);
       return;
     }
 
-  /* physical removal paths pass zero to force a candidate update. MVCC header-only cleanup is ignored unless it */
-  /* promotes the page to a higher free-space tier. */
-  if (prev_freespace != 0
-      && cubstorage::bestspace::size_to_tier (freespace) <= cubstorage::bestspace::size_to_tier (prev_freespace))
+  if (!heap_bestspace_classify_page (thread_p, pgptr, &class_oid, &code))
     {
       return;
     }
-
-  if (heap_page_is_not_in_heap (thread_p, pgptr))
-    {
-      return;
-    }
-
-  bestspace = heap_find_bestspace (thread_p, NULL, hfid, header_watcher);
-  if (!bestspace)
-    {
-      return;
-    }
-
   vpid = pgbuf_get_vpid_ptr (pgptr);
-  assert_release (vpid != NULL);
 
-  candidate.freespace = freespace;
-  candidate.volid = vpid->volid;
-  candidate.pageid = vpid->pageid;
-  bestspace->push_candidates (&candidate, 1);
+  if (hfid == NULL)
+    {
+      /* the rollback hook. The class gives its current heap, which may not own the page (TRUNCATE switches heaps
+       * before the old one is destroyed): a sector the map has is that heap's, another needs the file to say so */
+      if (heap_bestspace_hfid_of_class (thread_p, &class_oid, &found_hfid) != NO_ERROR)
+	{
+	  return;
+	}
+      creates = cubstorage::bestspaces.create_count ();
+      bestspace = cubstorage::bestspaces.find (&found_hfid);
+      if (bestspace != NULL && bestspace->is_absorbed ())
+	{
+	  (void) bestspace->get_map ()->feedback_if_known (vpid->volid, vpid->pageid, code);
+	  return;
+	}
+
+      /* the map is not loaded (or not absorbed yet): the change rolled back recorded the page in the pending table.
+       * Rewrite it there if the entry is still there */
+      check.hfid = &found_hfid;
+      check.found = NULL;
+      check.creates = (bestspace == NULL) ? creates : HEAP_BSMAP_NO_CREATE_COUNT;
+      group = heap_bsmap_group_key (&found_hfid.vfid);
+      key = cubstorage::bestspace_map::make_key (vpid->volid, vpid->pageid);
+      offset = (std::uint32_t) vpid->pageid % cubstorage::bestspace_map::PAGES_PER_SECTOR;
+      if (cubstorage::bestspace_pending.update_if_present (group, key, offset, code, heap_bsmap_still_unloaded,
+							   &check, rejected))
+	{
+	  return;
+	}
+      if (rejected)
+	{
+	  /* the loader has absorbed the group meanwhile */
+	  (void) check.found->get_map ()->feedback_if_known (vpid->volid, vpid->pageid, code);
+	  return;
+	}
+
+      /* a checkpoint has taken the entry since (or is writing it): record the page as any feedback does, for the next
+       * checkpoint, once the file says the page is that heap's */
+      if (!heap_bestspace_page_in_heap (thread_p, &found_hfid, vpid))
+	{
+	  return;
+	}
+      hfid = &found_hfid;
+    }
+
+  /* read before the lookup: on a miss, heap_bsmap_still_unloaded () compares it instead of walking the registry */
+  creates = cubstorage::bestspaces.create_count ();
+  if (heap_bsmap_known_unloaded (hfid, creates))
+    {
+      bestspace = NULL;
+    }
+  else
+    {
+      bestspace = cubstorage::bestspaces.find ((HFID *) hfid);
+      if (bestspace == NULL)
+	{
+	  heap_bsmap_remember_unloaded (hfid, creates);
+	}
+    }
+  if (bestspace != NULL && bestspace->is_absorbed ())
+    {
+      (void) bestspace->get_map ()->feedback (vpid->volid, vpid->pageid, code);
+      return;
+    }
+
+  /* not loaded (or not absorbed yet): the pending table, unless the loader absorbs before the stripe lock is ours */
+  check.hfid = hfid;
+  check.found = NULL;
+  /* found but not absorbed: the check must look at the bestspace itself */
+  check.creates = (bestspace == NULL) ? creates : HEAP_BSMAP_NO_CREATE_COUNT;
+  group = heap_bsmap_group_key (&hfid->vfid);
+  key = cubstorage::bestspace_map::make_key (vpid->volid, vpid->pageid);
+  offset = (std::uint32_t) vpid->pageid % cubstorage::bestspace_map::PAGES_PER_SECTOR;
+  result = cubstorage::bestspace_pending.record_if (group, key, offset, code, heap_bsmap_still_unloaded, &check);
+  switch (result)
+    {
+    case cubstorage::bestspace_sector_table::RECORDED:
+      break;
+    case cubstorage::bestspace_sector_table::REJECTED:
+      /* the loader has absorbed the group meanwhile */
+      (void) check.found->get_map ()->feedback (vpid->volid, vpid->pageid, code);
+      break;
+    case cubstorage::bestspace_sector_table::NO_MEMORY:
+      /* record_if () marked the group lost: the heap's pages become unverified */
+      break;
+    }
+}
+
+/*
+ * heap_bsmap_drop_removed_page () - a page leaves its heap: empty the shard slots that hold it
+ *   hfid(in): the heap
+ *   vpid(in): the page, write latched by the caller
+ *
+ * Note: a stale slot would keep the page resident with its old free space; once the page is reallocated, the second
+ *	 holder's release would overwrite the fed-back code (lost space). The slots are scanned at every removal, as a
+ *	 residual race may have cleared the resident bit; a dropped slot held that bit, so no claim took the page. A
+ *	 claim that installs the page only after this drop leaves two holders too, but only within one allocate () call
+ *	 (space only). No pin is needed: see heap_bsmap_still_unloaded ().
+ */
+static void
+heap_bsmap_drop_removed_page (const HFID * hfid, const VPID * vpid)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace;
+  // *INDENT-ON*
+  std::uint64_t creates = cubstorage::bestspaces.create_count ();
+
+  if (heap_bsmap_known_unloaded (hfid, creates))
+    {
+      /* no map, no shards */
+      return;
+    }
+  bestspace = cubstorage::bestspaces.find ((HFID *) hfid);
+  if (bestspace == NULL)
+    {
+      heap_bsmap_remember_unloaded (hfid, creates);
+      return;
+    }
+  if (bestspace->drop_from_slots (*vpid))
+    {
+      bestspace->get_map ()->forget (vpid->volid, vpid->pageid);
+    }
+}
+
+/*
+ * heap_bestspace_is_heap_rcvindex () - whether a recovery index changes a heap data page (space or membership)
+ *   return: true for the heap records (overflow file records excluded)
+ *
+ * Note: the list is wide on purpose: a missing index is a map error. The page-less postpones (RVHF_MARK_PAGES_IN_HEAP,
+ *       RVHF_APPEND_PAGES_TO_HEAP) are covered by the page records they log and by heap_bestspace_feedback ().
+ */
+bool
+heap_bestspace_is_heap_rcvindex (LOG_RCVINDEX rcvindex)
+{
+  switch (rcvindex)
+    {
+    case RVHF_CREATE_HEADER:
+    case RVHF_NEWPAGE:
+    case RVHF_STATS:
+    case RVHF_CHAIN:
+    case RVHF_INSERT:
+    case RVHF_DELETE:
+    case RVHF_UPDATE:
+    case RVHF_REUSE_PAGE:
+    case RVHF_REUSE_PAGE_REUSE_OID:
+    case RVHF_MARK_REUSABLE_SLOT:
+    case RVHF_MVCC_INSERT:
+    case RVHF_MVCC_DELETE_REC_HOME:
+    case RVHF_MVCC_DELETE_REC_NEWHOME:
+    case RVHF_MVCC_DELETE_MODIFY_HOME:
+    case RVHF_MVCC_NO_MODIFY_HOME:
+    case RVHF_UPDATE_NOTIFY_VACUUM:
+    case RVHF_INSERT_NEWHOME:
+    case RVHF_MVCC_REDISTRIBUTE:
+    case RVHF_MARK_DELETED:
+    case RVHF_UPDATE_PAGE_IN_HEAP_FLAG:
+    case RVHF_BESTSPACE_MAP_ENTRIES:	/* map pages are NOT_DATA; the header page is measured as data */
+    case RVHF_BESTSPACE_MAP_INIT:
+    case RVHF_BESTSPACE_MAP_LINK:
+    case RVVAC_HEAP_RECORD_VACUUM:
+    case RVVAC_HEAP_PAGE_VACUUM:
+      return true;
+    default:
+      return false;
+    }
 }
 
 /*
@@ -5026,16 +5992,13 @@ heap_create_internal (THREAD_ENTRY * thread_p, HFID * hfid, const OID * class_oi
   LOG_DATA_ADDR addr_hdr;	/* Address of logging data */
   INT16 slotid;
   int sp_success;
-  int i;
   FILE_DESCRIPTORS des;
   const FILE_TYPE file_type = reuse_oid ? FILE_HEAP_REUSE_SLOTS : FILE_HEAP;
   PAGE_TYPE ptype = PAGE_HEAP;
   OID null_oid = OID_INITIALIZER;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
-  cubstorage::bestspace_entry header_page;
   PGBUF_WATCHER header_page_watcher;
   bool header_page_watcher_attached = false;
-  int header_freespace;
 
   int error_code = NO_ERROR;
 
@@ -5067,6 +6030,9 @@ heap_create_internal (THREAD_ENTRY * thread_p, HFID * hfid, const OID * class_oi
       if (!HFID_IS_NULL (hfid))
 	{
 	  cubstorage::bestspaces.destroy (hfid);
+	  /* before heap_reuse (): the pages it empties are fed back to the pending table for the new class's first
+	   * load, and they correct what the header's map area still has from the old heap */
+	  heap_bestspace_drop (&hfid->vfid);
 
 	  /* reuse heap file */
 	  if (heap_reuse (thread_p, hfid, class_oid, reuse_oid) == NULL)
@@ -5095,6 +6061,8 @@ heap_create_internal (THREAD_ENTRY * thread_p, HFID * hfid, const OID * class_oi
       ASSERT_ERROR ();
       goto error;
     }
+  /* the file id may be a destroyed file's: whatever the pending table still holds for it is not this heap's */
+  heap_bestspace_drop (&hfid->vfid);
 
   error_code = file_alloc_sticky_first_page (thread_p, &hfid->vfid, file_init_page_type, &ptype, &vpid,
 					     &addr_hdr.pgptr);
@@ -5154,20 +6122,12 @@ heap_create_internal (THREAD_ENTRY * thread_p, HFID * hfid, const OID * class_oi
   heap_hdr.num_recs = 0;
   heap_hdr.recs_sumlen = 0;
 
-  /* bestspace */
-  header_freespace =
-    spage_max_space_for_new_record (thread_p, addr_hdr.pgptr)
-    - (int) DB_ALIGN (sizeof (HEAP_HDR_STATS), HEAP_MAX_ALIGN) - heap_Slotted_overhead;
-  header_page.freespace = (std::uint16_t) MAX (header_freespace, 0);
-  header_page.volid = hfid->vfid.volid;
-  header_page.pageid = hfid->hpgid;
+  /* the bestspace map area: inline and empty */
+  heap_hdr.bsmap_version = HEAP_BSMAP_VERSION;
+  heap_hdr.bsmap_flags = 0;	/* inline: no map page until a third sector */
+  heap_hdr.bsmap_num_pages = 0;
+  VPID_SET_NULL (&heap_hdr.bsmap_first_vpid);
 
-  error_code = heap_create_bestspace (thread_p, hfid, &heap_hdr, &header_page);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      goto error;
-    }
   addr_hdr.pgptr = header_page_watcher.pgptr;
   assert (addr_hdr.pgptr != NULL);
 
@@ -5210,7 +6170,11 @@ end:
   /* apply TDE to created heap file if needed */
   if (heap_get_class_tde_algorithm (thread_p, class_oid, &tde_algo) == NO_ERROR)
     {
+      /* a reused heap may have pending feedback (heap_reuse ()), which the checkpoint's writer applies under its
+       * header latch: kept away while every page is latched under the file header (heap_bestspace_quiesce ()) */
+      heap_bestspace_quiesce (&hfid->vfid, false);
       error_code = file_apply_tde_algorithm (thread_p, &hfid->vfid, tde_algo);
+      heap_bestspace_end_quiesce (&hfid->vfid);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -5365,29 +6329,21 @@ error_exit:
 static const HFID *
 heap_reuse (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, const bool reuse_oid)
 {
-  cubstorage::bestspace_entry first_entry;
-  cubstorage::bestspace_entry candidate_entry;
   VPID vpid;			/* Volume and page identifiers */
   PAGE_PTR hdr_pgptr = NULL;	/* Page pointer to header page */
   PAGE_PTR pgptr = NULL;	/* Page pointer */
   LOG_DATA_ADDR addr;		/* Address of logging data */
   HEAP_HDR_STATS *heap_hdr = NULL;	/* Header of heap structure */
   HEAP_CHAIN *chain;		/* Chain to next and prev page */
-  PGBUF_WATCHER hdr_watcher;
-  bool hdr_watcher_attached = false;
-  HFID hfid_for_watcher;
   RECDES recdes;
   VPID last_vpid;
-  int freespace;
   int is_header_page;
   int npages;
 
   assert (class_oid != NULL);
   assert (!OID_ISNULL (class_oid));
-  hfid_for_watcher = *hfid;
 
   VPID_SET_NULL (&last_vpid);
-  first_entry.set_null ();
   addr.vfid = &hfid->vfid;
 
   /*
@@ -5441,19 +6397,26 @@ heap_reuse (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, c
 
       if (!is_header_page && heap_page_is_bestspace (thread_p, pgptr))
 	{
-	  if (heap_hdr == NULL)
+	  /* a map page stays in the chain: it belongs to the reused heap now, so it takes the new class OID */
+	  HEAP_CHAIN chain_prev;
+
+	  chain = heap_get_chain_ptr (thread_p, pgptr);
+	  if (chain == NULL)
 	    {
-	      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	      goto error;
 	    }
-
+	  chain_prev = *chain;
+	  COPY_OID (&chain->class_oid, class_oid);
+	  addr.pgptr = pgptr;
+	  addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
+	  log_append_undoredo_data (thread_p, RVHF_CHAIN, &addr, sizeof (HEAP_CHAIN), sizeof (HEAP_CHAIN), &chain_prev,
+				    chain);
 	  last_vpid = vpid;
-
 	  if (heap_vpid_next (thread_p, hfid, pgptr, &vpid) != NO_ERROR)
 	    {
 	      goto error;
 	    }
-	  pgbuf_unfix_and_init (thread_p, pgptr);
+	  pgbuf_set_dirty (thread_p, pgptr, FREE);
 	  pgptr = NULL;
 	  continue;
 	}
@@ -5493,19 +6456,11 @@ heap_reuse (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, c
 	  goto error;
 	}
 
-      freespace = spage_max_space_for_new_record (thread_p, pgptr);
-
       /* save new class oid in the page. it dirties the page. */
       if (is_header_page)
 	{
 	  heap_hdr = (HEAP_HDR_STATS *) recdes.data;
 	  COPY_OID (&(heap_hdr->class_oid), class_oid);
-
-	  heap_bestspace_clear_candidates (heap_hdr->bestspace.candidates, &heap_hdr->bestspace.num_candidates,
-					   cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE);
-	  first_entry.freespace = freespace;
-	  first_entry.volid = vpid.volid;
-	  first_entry.pageid = vpid.pageid;
 	}
       else
 	{
@@ -5514,12 +6469,6 @@ heap_reuse (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, c
 	  chain->max_mvccid = MVCCID_NULL;
 	  chain->flags = 0;
 	  HEAP_PAGE_SET_VACUUM_STATUS (chain, HEAP_PAGE_VACUUM_NONE);
-
-	  candidate_entry.freespace = freespace;
-	  candidate_entry.volid = vpid.volid;
-	  candidate_entry.pageid = vpid.pageid;
-	  heap_bestspace_add_candidate (heap_hdr->bestspace.candidates, &heap_hdr->bestspace.num_candidates,
-					cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE, &candidate_entry);
 	}
 
       npages++;
@@ -5532,6 +6481,9 @@ heap_reuse (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, c
 	{
 	  goto error;
 	}
+
+      /* the page is empty again: tell the bestspace map its free space before the latch is released */
+      heap_bestspace_feedback (thread_p, hfid, pgptr);
 
       pgbuf_set_dirty (thread_p, pgptr, FREE);
       pgptr = NULL;
@@ -5550,39 +6502,10 @@ heap_reuse (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid, c
   heap_hdr->num_recs = 0;
   heap_hdr->recs_sumlen = 0;
 
-  heap_hdr->bestspace.num_shards = prm_get_integer_value (PRM_ID_BESTSPACE_SHARD_COUNT);
-
-  assert (heap_hdr->bestspace.num_pages > 0);
-  pgbuf_attach_watcher (thread_p, hdr_pgptr, PGBUF_LATCH_WRITE, &hfid_for_watcher, &hdr_watcher);
-  hdr_watcher_attached = true;
-
-  if (heap_update_bestspace_chain
-      (thread_p, &heap_hdr->class_oid, hfid, heap_hdr->bestspace.pages, heap_hdr->bestspace.num_pages) != NO_ERROR)
-    {
-      goto error;
-    }
-  if (heap_update_bestspace_entries
-      (thread_p, hfid, heap_hdr->bestspace.pages, heap_hdr->bestspace.num_pages, &first_entry, 1) != NO_ERROR)
-    {
-      goto error;
-    }
-
-  if (hdr_watcher.page_was_unfixed)
-    {
-      hdr_pgptr = hdr_watcher.pgptr;
-      heap_hdr = heap_get_header_stats_ptr (thread_p, hdr_pgptr);
-      if (heap_hdr == NULL)
-	{
-	  goto error;
-	}
-    }
-
-  addr.pgptr = hdr_watcher.pgptr;
+  addr.pgptr = hdr_pgptr;
   addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
-  log_append_redo_data (thread_p, RVHF_STATS, &addr, sizeof (*heap_hdr), heap_hdr);
-  pgbuf_set_dirty (thread_p, hdr_watcher.pgptr, DONT_FREE);
-  pgbuf_ordered_unfix (thread_p, &hdr_watcher);
-  hdr_watcher_attached = false;
+  log_append_redo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, heap_hdr);
+  pgbuf_set_dirty (thread_p, hdr_pgptr, FREE);
   hdr_pgptr = NULL;
 
   return hfid;
@@ -5592,15 +6515,7 @@ error:
     {
       pgbuf_unfix_and_init (thread_p, pgptr);
     }
-  if (hdr_watcher_attached)
-    {
-      if (hdr_watcher.pgptr != NULL)
-	{
-	  pgbuf_ordered_unfix (thread_p, &hdr_watcher);
-	}
-      hdr_pgptr = NULL;
-    }
-  else if (hdr_pgptr != NULL)
+  if (hdr_pgptr != NULL)
     {
       pgbuf_unfix_and_init (thread_p, hdr_pgptr);
     }
@@ -5922,6 +6837,7 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
   PAGE_PTR pgptr = NULL;	/* Page pointer */
   INT16 type;
   OID forward_oid;
+  HEAP_FWD_RECORD_AREA forward_area;
   RECDES forward_recdes;
   int ret = NO_ERROR;
 
@@ -5968,14 +6884,15 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
        * the object.
        */
 
-      forward_recdes.data = (char *) &forward_oid;
-      forward_recdes.area_size = OR_OID_SIZE;
+      forward_recdes.data = forward_area.data;
+      forward_recdes.area_size = sizeof (forward_area.data);
 
       if (spage_get_record (thread_p, pgptr, oid->slotid, &forward_recdes, COPY) != S_SUCCESS)
 	{
 	  /* Unable to get relocation record of the object */
 	  goto end;
 	}
+      heap_fwd_record_get_oid (&forward_recdes, &forward_oid);
       pgbuf_unfix_and_init (thread_p, pgptr);
 
       /* Fetch the new home page */
@@ -6006,14 +6923,15 @@ heap_flush (THREAD_ENTRY * thread_p, const OID * oid)
        * The object stored in the heap page is a relocation_overflow record,
        * get the overflow address of the object
        */
-      forward_recdes.data = (char *) &forward_oid;
-      forward_recdes.area_size = OR_OID_SIZE;
+      forward_recdes.data = forward_area.data;
+      forward_recdes.area_size = sizeof (forward_area.data);
 
       if (spage_get_record (thread_p, pgptr, oid->slotid, &forward_recdes, COPY) != S_SUCCESS)
 	{
 	  /* Unable to peek overflow address of multipage object */
 	  goto end;
 	}
+      heap_fwd_record_get_oid (&forward_recdes, &forward_oid);
       pgbuf_unfix_and_init (thread_p, pgptr);
       ret = heap_ovf_flush (thread_p, &forward_oid);
       break;
@@ -6072,8 +6990,6 @@ xheap_reclaim_addresses (THREAD_ENTRY * thread_p, const HFID * hfid)
 {
   // *INDENT-OFF*
   cubstorage::bestspace *bestspace;
-  cubstorage::bestspace_entry *entries = NULL;
-  cubstorage::bestspace_entry candidate;
   // *INDENT-ON*
   PGBUF_WATCHER hdr_page_watcher;
   PGBUF_WATCHER curr_page_watcher;
@@ -6084,11 +7000,7 @@ xheap_reclaim_addresses (THREAD_ENTRY * thread_p, const HFID * hfid)
   VPID vpid;
   VPID prv_vpid;
   int ret = NO_ERROR;
-  int freespace;
   int npages, nrecords, rec_length;
-  std::size_t max_candidates, max_bestpages;
-  std::size_t num_entries;
-  std::size_t i;
 
   PGBUF_INIT_WATCHER (&hdr_page_watcher, PGBUF_ORDERED_HEAP_HDR, hfid);
   PGBUF_INIT_WATCHER (&curr_page_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
@@ -6128,33 +7040,6 @@ xheap_reclaim_addresses (THREAD_ENTRY * thread_p, const HFID * hfid)
   heap_hdr.num_pages = 0;
   heap_hdr.num_recs = 0;
   heap_hdr.recs_sumlen = 0;
-
-  if (OID_ISNULL (&heap_hdr.class_oid) || OID_IS_ROOTOID (&heap_hdr.class_oid))
-    {
-      heap_hdr.bestspace.num_shards = 1;
-    }
-  else
-    {
-      heap_hdr.bestspace.num_shards = prm_get_integer_value (PRM_ID_BESTSPACE_SHARD_COUNT);
-    }
-
-  /*
-   * Initialize bestspace
-   */
-  max_candidates = cubstorage::bestspace::MAX_CANDIDATES_QUEUE_SIZE;
-  max_bestpages = cubstorage::bestspace::ENTRIES_PER_SHARD * heap_hdr.bestspace.num_shards;
-
-  heap_bestspace_clear_candidates (heap_hdr.bestspace.candidates, &heap_hdr.bestspace.num_candidates, max_candidates);
-
-  num_entries = 0;
-  entries =
-    (cubstorage::bestspace_entry *) malloc ((max_candidates + max_bestpages) * sizeof (cubstorage::bestspace_entry));
-  if (!entries)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (max_candidates + max_bestpages) * sizeof (cubstorage::bestspace_entry));
-      goto exit_on_error;
-    }
 
   while (!(VPID_ISNULL (&prv_vpid)))
     {
@@ -6241,52 +7126,25 @@ xheap_reclaim_addresses (THREAD_ENTRY * thread_p, const HFID * hfid)
 	  heap_hdr.num_recs += nrecords;
 	  heap_hdr.recs_sumlen += rec_length;
 
-	  freespace = spage_get_free_space_without_saving (thread_p, curr_page_watcher.pgptr);
-
-	  candidate.freespace = freespace;
-	  candidate.volid = vpid.volid;
-	  candidate.pageid = vpid.pageid;
-	  heap_bestspace_add_candidate (entries, &num_entries, max_candidates + max_bestpages, &candidate);
+	  /* the page keeps its free space after the reclaim: tell the bestspace map while the page is latched */
+	  heap_bestspace_feedback (thread_p, hfid, curr_page_watcher.pgptr);
 
 	  pgbuf_ordered_unfix (thread_p, &curr_page_watcher);
 	}
     }
 
-  /* update shards */
-  ret = heap_update_bestspace_entries (thread_p, hfid, heap_hdr.bestspace.pages, heap_hdr.bestspace.num_pages,
-				       entries, MIN (num_entries, max_bestpages));
-  if (ret != NO_ERROR)
-    {
-      goto exit_on_error;
-    }
-
-  /* keep the rebuilt candidates as the latest persistent checkpoint. */
-  if (num_entries > max_bestpages)
-    {
-      heap_hdr.bestspace.num_candidates = num_entries - max_bestpages;
-      for (i = 0; i < heap_hdr.bestspace.num_candidates; i++)
-	{
-	  heap_hdr.bestspace.candidates[i] = entries[i + max_bestpages];
-	}
-    }
-
-  /* update in-memory bestspace if it is resident */
+  /* update the estimates of the resident bestspace (heap_vpid_remove () already took the pages out of it) */
   bestspace = heap_find_bestspace (thread_p, NULL, (HFID *) hfid, NULL);
   if (bestspace)
     {
-      bestspace->reset (entries, MIN (num_entries, max_bestpages));
       bestspace->set_estimates (heap_hdr.num_pages, heap_hdr.num_recs, heap_hdr.recs_sumlen);
-      if (num_entries > max_bestpages)
-	{
-	  bestspace->push_candidates (&entries[max_bestpages], num_entries - max_bestpages);
-	}
     }
 
   /* log the desired changes.. and then change the header We need to log the header changes in order to always benefit
    * from the updated statistics and in order to avoid referencing deleted pages in the statistics. */
   addr.pgptr = hdr_page_watcher.pgptr;
   addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
-  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, sizeof (HEAP_HDR_STATS), sizeof (HEAP_HDR_STATS),
+  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
 			    &initial_heap_hdr, hdr_recdes.data);
 
   /* now update the statistics */
@@ -6295,17 +7153,11 @@ xheap_reclaim_addresses (THREAD_ENTRY * thread_p, const HFID * hfid)
       goto exit_on_error;
     }
 
-  free_and_init (entries);
   pgbuf_ordered_set_dirty_and_free (thread_p, &hdr_page_watcher);
 
   return ret;
 
 exit_on_error:
-
-  if (entries)
-    {
-      free_and_init (entries);
-    }
 
   if (hdr_page_watcher.pgptr != NULL)
     {
@@ -6401,9 +7253,9 @@ heap_ovf_find_vfid (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * ovf_vfid,
 	    }
 
 	  /* Log undo, then redo */
-	  log_append_undo_data (thread_p, RVHF_STATS, &addr_hdr, sizeof (*heap_hdr), heap_hdr);
+	  log_append_undo_data (thread_p, RVHF_STATS, &addr_hdr, HEAP_HDR_STATS_LOGGED_SIZE, heap_hdr);
 	  VFID_COPY (&heap_hdr->ovf_vfid, ovf_vfid);
-	  log_append_redo_data (thread_p, RVHF_STATS, &addr_hdr, sizeof (*heap_hdr), heap_hdr);
+	  log_append_redo_data (thread_p, RVHF_STATS, &addr_hdr, HEAP_HDR_STATS_LOGGED_SIZE, heap_hdr);
 	  pgbuf_set_dirty (thread_p, addr_hdr.pgptr, DONT_FREE);
 
 	  log_sysop_commit (thread_p);
@@ -6729,21 +7581,7 @@ heap_scancache_start_internal (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_ca
 	   * during the scan of the heap. This can happen in transaction isolation
 	   * levels that release the locks of the class when the class is read.
 	   */
-#if defined(SERVER_MODE)
-	  THREAD_ENTRY *main_thread_p = NULL;
-	  if (thread_p->m_px_orig_thread_entry != NULL)
-	    {
-	      main_thread_p = thread_get_main_thread (thread_p);
-	      pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	    }
-#endif
 	  granted = lock_scan (thread_p, class_oid, LK_UNCOND_LOCK, IS_LOCK);
-#if defined(SERVER_MODE)
-	  if (main_thread_p != NULL)
-	    {
-	      pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
-	    }
-#endif
 	  if (granted != LK_GRANTED)
 	    {
 	      goto exit_on_error;
@@ -6799,6 +7637,7 @@ heap_scancache_start_internal (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_ca
   scan_cache->m_index_stats = NULL;
   scan_cache->debug_initpattern = HEAP_DEBUG_SCANCACHE_INITPATTERN;
   scan_cache->mvcc_snapshot = mvcc_snapshot;
+  scan_cache->last_version_unseen = false;
   scan_cache->partition_list = NULL;
   scan_cache->local_cache_handle = NULL;
   VPID_SET_NULL (&scan_cache->local_cache_vpid);
@@ -7126,6 +7965,7 @@ heap_scancache_quick_start_internal (HEAP_SCANCACHE * scan_cache, const HFID * h
   scan_cache->file_type = FILE_UNKNOWN_TYPE;
   scan_cache->debug_initpattern = HEAP_DEBUG_SCANCACHE_INITPATTERN;
   scan_cache->mvcc_snapshot = NULL;
+  scan_cache->last_version_unseen = false;
   scan_cache->partition_list = NULL;
   scan_cache->local_cache_handle = NULL;
   VPID_SET_NULL (&scan_cache->local_cache_vpid);
@@ -7276,21 +8116,7 @@ heap_scancache_switch_class (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
   if (!lock_held)
     {
       int granted;
-#if defined(SERVER_MODE)
-      THREAD_ENTRY *main_thread_p = NULL;
-      if (thread_p->m_px_orig_thread_entry != NULL)
-	{
-	  main_thread_p = thread_get_main_thread (thread_p);
-	  pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
-	}
-#endif
       granted = lock_scan (thread_p, class_oid, LK_UNCOND_LOCK, IS_LOCK);
-#if defined(SERVER_MODE)
-      if (main_thread_p != NULL)
-	{
-	  pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
-	}
-#endif
       if (granted != LK_GRANTED)
 	{
 	  ASSERT_ERROR ();
@@ -7568,7 +8394,7 @@ try_again:
 	  goto error;
 	}
       /* Output forward_oid. */
-      COPY_OID (&context->forward_oid, (OID *) peek_recdes.data);
+      heap_fwd_record_get_oid (&peek_recdes, &context->forward_oid);
 
       /* Try to latch forward_page. */
       PGBUF_WATCHER_COPY_GROUP (&context->fwd_page_watcher, &context->home_page_watcher);
@@ -7609,7 +8435,7 @@ try_again:
 	  goto error;
 	}
       /* Output forward_oid. */
-      COPY_OID (&context->forward_oid, (OID *) peek_recdes.data);
+      heap_fwd_record_get_oid (&peek_recdes, &context->forward_oid);
 
       /* Fix overflow page. Since overflow pages should be always accessed with their home pages latched, unconditional
        * latch should work; However, we need to use the same ordered_fix approach. */
@@ -8320,11 +9146,26 @@ heap_next_internal (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid,
  *
  * Note: Find the next record in the current page. If next_oid is NULL,
  *       find the first record in the page. The record is either peeked
- *       or copied according to ispeeking parameter.
+ *       or copied according to ispeeking parameter.  The record keeps its OOS references: its values are read
+ *       through the attribute layer (heap_next_1page_internal () for a caller that consumes the raw bytes).
  */
 SCAN_CODE
 heap_next_1page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, OID * class_oid, OID * next_oid,
 		 RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking)
+{
+  return heap_next_1page_internal (thread_p, hfid, vpid, class_oid, next_oid, recdes, scan_cache, ispeeking,
+				   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+}
+
+/*
+ * heap_next_1page_internal () - heap_next_1page () with the consumption policy of the record returned
+ *   recdes_consumption_policy(in): HEAP_RECDES_CONSUME_RAW_BYTES expands the record's OOS values, for a caller
+ *				    that hands the raw bytes on (unloaddb's fetch, heap_file_order_scan_next ())
+ */
+static SCAN_CODE
+heap_next_1page_internal (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, OID * class_oid,
+			  OID * next_oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
+			  HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy)
 {
   VPID *vpidptr_incache;
   INT16 type = REC_UNKNOWN;
@@ -8490,7 +9331,7 @@ heap_next_1page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, 
 
 	scan =
 	  heap_scan_get_visible_version (thread_p, &oid, class_oid, recdes, &forward_recdes, scan_cache, ispeeking,
-					 NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES, is_cached_scan);
+					 NULL_CHN, recdes_consumption_policy, is_cached_scan);
 	scan_cache->cache_last_fix_page = cache_last_fix_page_save;
       }
 
@@ -8634,6 +9475,19 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
 }
 #endif /* !NDEBUG */
 
+/* heap_page_collect_visible (): a cached scan's rows point into the page's copy, so the page itself is let go once a
+ * row was collected -- a row this snapshot sees keeps vacuum from deallocating the page, and scan_batch_next_page ()
+ * fixes it again to find its successor, as heap_next () does after a row it returned.  A walk that collected nothing
+ * keeps it held, for the row path or the next page to start from. */
+static void
+heap_page_collect_let_go (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, bool from_copy, int n_rows)
+{
+  if (from_copy && n_rows > 0 && scan_cache->page_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
+    }
+}
+
 /*
  * heap_page_collect_visible () - the next records heap_next_1page () would return for one page, a chunk at a time
  *   return: S_SUCCESS (the chunk ends -- cap rows, or the record after its last row is one the page does not
@@ -8642,7 +9496,10 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
  *           path takes the page from it), or S_ERROR
  *   vpid(in): the page
  *   class_oid(in): the class scanned (the scan cache's)
- *   scan_cache(in/out): the scan cache; its watcher holds the page on return
+ *   scan_cache(in/out): the scan cache; its watcher holds the page on return, but for a cached scan
+ *                       (HEAP_SCAN_IS_LOCAL_CACHE_READ) once a call for the page collected a row: the rows point
+ *                       into the page's copy (local_cache_handle), which the page's later calls read without the
+ *                       page, whatever they return, and the page is let go
  *   slot(in/out): the walk's position: 0 before the first call for the page; on S_SUCCESS the slot
  *                 the next call resumes after (the last row collected, or the slot before the record that
  *                 ended the chunk)
@@ -8666,11 +9523,13 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
  * elsewhere), too new for the snapshot with a previous version in the log, or visible but of a
  * representation the caller does not decode (one it has not learned yet) -- and such a record ends
  * the walk: the rows before it make the chunk, and the next call, with nothing collected, answers
- * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it, with the
- * page held.  The rows therefore come in the heap's order -- what a SUM's overflow point, a ROWNUM
- * or a GROUP_CONCAT depends on -- and no record is fetched again by its OID after the page was let
- * go: a relocated or overflow record that turns out deleted is skipped by the row path on the page
- * it holds, never looked up on a page vacuum may be removing (heap_remove_page_on_vacuum ()).
+ * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it -- with the
+ * page held, unless the scan is a cached one that collected rows from the page before: its row path
+ * walks on in the same copy and fixes the page again to read such a record (heap_next_1page ()), as
+ * it does after a row it returned.  The rows therefore come in the heap's order -- what a SUM's
+ * overflow point, a ROWNUM or a GROUP_CONCAT depends on -- and such a record is read from the page
+ * under its latch, never from the chunk's bytes: one that turns out deleted is skipped there, and the
+ * page, holding a row this snapshot sees, is not one vacuum may be removing (heap_remove_page_on_vacuum ()).
  * A scan cache without a snapshot (an MVCC-disabled class) never gets here -- the batch refuses
  * those scans (scan_batch_open_internal ()) -- so the snapshot == NULL branch below is defensive.
  *
@@ -8693,41 +9552,63 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
   OID oid;
   SCAN_CODE scan;
   int n = 0;
-  const int delid_bit = OR_MVCC_FLAG_VALID_DELID << OR_MVCC_FLAG_SHIFT_BITS;
+  const int delid_bit = OR_MVCC_FLAG_VALID_DELID << OR_RECORD_FLAG_SHIFT_BITS;
   const int repid_bits = (n_repids > 0) ? OR_MVCC_REPID_MASK : 0;
-  int word_mask = ((OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_DELID) << OR_MVCC_FLAG_SHIFT_BITS) | repid_bits;
+  int word_mask = ((OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_DELID) << OR_RECORD_FLAG_SHIFT_BITS) | repid_bits;
   int word_want = (n_repids > 0) ? repids[0] : 0;
   bool page_precedes_snapshot = false;
   bool root_page;
+  /* A cached scan reads its pages through a copy so that it holds no latch while its rows are out, the way
+   * heap_next_1page () reads them: the chunk's rows, their layouts and the pointed column vectors point into the
+   * copy, which stays as it is until the scan copies its next page, and the page is let go once a row was collected
+   * (heap_page_collect_let_go ()).  So a consumer of the page batch (an aggregate, a projection, a hash GROUP BY)
+   * and the filter it evaluates may start another statement on this thread under the chunk -- a subquery's scan, a
+   * catalog read -- without holding the page (CBRD-28429). */
+  const bool from_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (scan_cache);
 
   *n_rows = 0;
-  /* A cached scan (HEAP_SCAN_IS_LOCAL_CACHE_READ) reads a copy of the page so that it holds no latch while its rows
-   * are out; the callers that pass such a scan -- the filter iterator (scan_batch_open_filter ()) and the rows node
-   * (scan_batch_open_rows (), scan_batch_rows_consume ()) -- keep that promise themselves: they copy the records of
-   * the rows they keep and let the page go before they go out. */
   if (scan_cache->page_watcher.pgptr != NULL && !VPID_EQ (vpid, pgbuf_get_vpid_ptr (scan_cache->page_watcher.pgptr)))
     {
       pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
     }
-  if (scan_cache->page_watcher.pgptr == NULL)
+  /* a page's later chunks read the copy its first chunk took: nothing copies another page into this scan cache
+   * while a chunk of the page is out (its rows, layouts and pointed vectors are in it) */
+  assert (!from_copy || *slot == 0 || VPID_EQ (vpid, &scan_cache->local_cache_vpid));
+  if (from_copy && *slot > 0 && VPID_EQ (vpid, &scan_cache->local_cache_vpid))
     {
-      scan_cache->page_watcher.pgptr =
-	heap_scan_pb_latch_and_fetch (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_READ, scan_cache,
-				      &scan_cache->page_watcher);
+      /* the page's next chunk: the copy its first chunk took, whether the page is still held or not */
+      pgptr = pgbuf_copy_buffer_get_page_ptr (scan_cache->local_cache_handle);
+    }
+  else
+    {
       if (scan_cache->page_watcher.pgptr == NULL)
 	{
-	  if (er_errid () == ER_PB_BAD_PAGEID)
+	  scan_cache->page_watcher.pgptr =
+	    heap_scan_pb_latch_and_fetch (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_READ, scan_cache,
+					  &scan_cache->page_watcher);
+	  if (scan_cache->page_watcher.pgptr == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, vpid->volid, vpid->pageid, 0);
+	      if (er_errid () == ER_PB_BAD_PAGEID)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, vpid->volid, vpid->pageid, 0);
+		}
+	      return S_ERROR;
 	    }
-	  return S_ERROR;
 	}
-    }
-  pgptr = scan_cache->page_watcher.pgptr;
-  if (*slot == 0)
-    {
-      /* the page's first chunk, whoever fixed the page (the scan's caller, usually) */
-      heap_page_prefetch (pgptr);
+      pgptr = scan_cache->page_watcher.pgptr;
+      if (from_copy)
+	{
+	  /* a page's walk starts on a fresh copy (a copy the row path took before may be older), as
+	   * heap_next_1page () copies the page it moves to */
+	  pgbuf_copy_page_for_scan (pgptr, scan_cache->local_cache_handle);
+	  scan_cache->local_cache_vpid = *vpid;
+	  pgptr = pgbuf_copy_buffer_get_page_ptr (scan_cache->local_cache_handle);
+	}
+      else if (*slot == 0)
+	{
+	  /* the page's first chunk, whoever fixed the page (the scan's caller, usually) */
+	  heap_page_prefetch (pgptr);
+	}
     }
   /* slot 0 holds the page's chain, or HEAP_HDR_STATS on the heap header page (as heap_page_is_bestspace () reads it) */
   if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &chain_recdes, PEEK) != S_SUCCESS)
@@ -8769,6 +9650,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
       if (scan == S_END)
 	{
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return S_END;
 	}
       if (scan != S_SUCCESS)
@@ -8875,17 +9757,19 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
 	   * and with none the row path takes the page from here */
 	  *slot = oid.slotid - 1;
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return (n > 0) ? S_SUCCESS : S_DOESNT_FIT;
 	}
       rows[n].oid = oid;
       rows[n].recdes = rec;
       /* OR_HEADER_SIZE (rec.data): a row is a REC_HOME record */
-      rows[n].hdr_size = mvcc_header_size_lookup[(word >> OR_MVCC_FLAG_SHIFT_BITS) & OR_MVCC_FLAG_MASK];
+      rows[n].hdr_size = mvcc_header_size_lookup[(word >> OR_RECORD_FLAG_SHIFT_BITS) & OR_RECORD_MVCC_FLAG_MASK];
       n++;
       if (n == cap)
 	{
 	  *slot = oid.slotid;
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return S_SUCCESS;
 	}
     }
@@ -9811,7 +10695,7 @@ heap_update_statistics (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_HDR_STA
 	  num_recs += nrecords;
 	  recs_sumlen += reclength;
 
-	  heap_add_bestpage (thread_p, (HFID *) hfid, pg_watcher.pgptr, 0, header_watcher);
+	  heap_bestspace_feedback (thread_p, hfid, pg_watcher.pgptr);
 	}
 
       pgbuf_replace_watcher (thread_p, &pg_watcher, &old_pg_watcher);
@@ -9898,11 +10782,10 @@ heap_get_num_data_pages (THREAD_ENTRY * thread_p, const HFID * hfid, int *num_pa
       return er_errid ();
     }
 
-  num_bestspace_pages = heap_hdr->bestspace.num_pages;
+  num_bestspace_pages = (std::size_t) heap_hdr->bsmap_num_pages;
   pgbuf_ordered_unfix (thread_p, &header_watcher);
 
-  if (num_file_pages < 0 || num_bestspace_pages > cubstorage::bestspace::MAX_SHARD_PAGE_COUNT
-      || num_bestspace_pages > (std::size_t) num_file_pages)
+  if (num_file_pages < 0 || num_bestspace_pages > (std::size_t) num_file_pages)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_GENERIC_ERROR;
@@ -10148,7 +11031,7 @@ heap_capacity_accumulate_one_page (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr, H
   RECDES recdes;		/* Header record descriptor */
   INT16 slotid = -1;		/* Slot of one object */
   INT16 type;
-  OID *ovf_oid;
+  OID ovf_oid;
   int page_freespace;
   int ovf_len;
   int ovf_num_pages;
@@ -10196,11 +11079,11 @@ heap_capacity_accumulate_one_page (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr, H
 		  accum->num_recs_inovf += 1;
 		  accum->sum_overhead += spage_get_record_length (thread_p, page_ptr, slotid);
 
-		  ovf_oid = (OID *) recdes.data;
+		  heap_fwd_record_get_oid (&recdes, &ovf_oid);
 		  /* the overflow of a live REC_BIGONE cannot go away under our latch on the home page, so a
 		   * failure here is an I/O error or corruption, not a race: report it rather than
 		   * under-count quietly */
-		  error_code = heap_ovf_get_capacity (thread_p, ovf_oid, &ovf_len, &ovf_num_pages, &ovf_overhead,
+		  error_code = heap_ovf_get_capacity (thread_p, &ovf_oid, &ovf_len, &ovf_num_pages, &ovf_overhead,
 						      &ovf_free_space);
 		  if (error_code != NO_ERROR)
 		    {
@@ -10381,8 +11264,8 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
 	    }
 
 	  /* not linked to the heap, so the serial chain walk cannot reach it: allocated but not published yet
-	   * (bulk load links its pages on commit postpone), or unlinked by vacuum and not deallocated yet. This is
-	   * the predicate bestspace uses. */
+	   * (bulk load links its pages on commit postpone), or unlinked by vacuum or compactdb and not deallocated
+	   * yet. This is the predicate bestspace uses. */
 	  if (heap_page_is_not_in_heap (&thread_ref, page))
 	    {
 	      pgbuf_unfix_and_init (&thread_ref, page);
@@ -12139,6 +13022,26 @@ heap_attrvalue_transform_to_dbvalue (HEAP_ATTRVALUE * value, OR_ATTRIBUTE * attr
 	}
     }
 
+  /* an ALTER that changes a fixed NUMERIC by its schema only (to float, or to more precision with the same
+   * scale) keeps the rows, so a row of an older representation takes the current domain and keeps the digits and
+   * scale it was read with. Any other change rewrites the rows, which cast the value as it was read */
+  if (attrepr != value->last_attrepr && attrepr->type == DB_TYPE_NUMERIC && value->last_attrepr != NULL
+      && value->last_attrepr->type == DB_TYPE_NUMERIC && !DB_IS_NULL (&value->dbvalue)
+      && value->dbvalue.domain.numeric_info.precision != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      const TP_DOMAIN *last_domain = value->last_attrepr->domain;
+
+      if (last_domain->precision == DB_DEFAULT_NUMERIC_PRECISION)
+	{
+	  FIXED_TO_FLOAT_NUMERIC (&value->dbvalue);
+	}
+      else if (last_domain->scale == value->dbvalue.domain.numeric_info.scale
+	       && last_domain->precision > value->dbvalue.domain.numeric_info.precision)
+	{
+	  value->dbvalue.domain.numeric_info.precision = last_domain->precision;
+	}
+    }
+
   return NO_ERROR;
 }
 
@@ -12704,6 +13607,31 @@ heap_midxkey_get_oos_extra_size (RECDES * recdes, OR_ATTRIBUTE * att, const heap
     }
   return (int) ref.length ();
   /* *INDENT-ON* */
+}
+
+/*
+ * heap_midxkey_attr_extra_size () - Bytes a key attribute can add to the midxkey beyond recdes->length.
+ *
+ *   return: the default value size if the record does not hold the attribute, else the OOS value size or 0
+ *   recdes(in): record descriptor
+ *   att(in): attribute of the current (last) representation
+ *   attr_info(in): attribute cache already recached to the record's representation
+ *   pending(in): pending OOS values of the record, or NULL
+ */
+static int
+heap_midxkey_attr_extra_size (RECDES * recdes, OR_ATTRIBUTE * att, HEAP_CACHE_ATTRINFO * attr_info,
+			      const heap_pending_record * pending)
+{
+  OR_ATTRIBUTE *record_att = heap_midxkey_locate_record_attr (recdes, att, attr_info);
+
+  if (record_att == NULL)
+    {
+      /* heap_midxkey_get_value () writes the default value, which recdes does not hold. */
+      return att->default_value.val_length;
+    }
+
+  /* Returns 0 on error or if the attribute is not OOS. */
+  return heap_midxkey_get_oos_extra_size (recdes, record_att, pending);
 }
 
 /*
@@ -13332,6 +14260,55 @@ heap_get_class_tde_algorithm (THREAD_ENTRY * thread_p, const OID * class_oid, TD
   heap_scancache_end (thread_p, &scan_cache);
 
   return error;
+}
+
+/*
+ * heap_get_class_repl_on () - Check whether a class has replication turned on.
+ *   return: error code
+ *   thread_p (in):
+ *   class_oid (in):
+ *   repl_on (out): true if the class has replication on, false otherwise
+ *
+ * Note: the class-record fetch may fail with a real error (e.g. ER_INTERRUPTED);
+ *       return it to the caller rather than asserting.
+ */
+int
+heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * repl_on)
+{
+  HEAP_SCANCACHE scan_cache;
+  RECDES recdes;
+  int error_code = NO_ERROR;
+
+  assert (class_oid != NULL);
+  assert (repl_on != NULL);
+
+  *repl_on = false;
+
+  if (OID_ISNULL (class_oid))
+    {
+      return NO_ERROR;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      *repl_on = true;
+      return NO_ERROR;
+    }
+
+  (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
+
+  if (heap_get_class_record (thread_p, class_oid, &recdes, &scan_cache, PEEK) != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      heap_scancache_end (thread_p, &scan_cache);
+      return error_code;
+    }
+
+  *repl_on = or_class_is_replication_on (&recdes);
+
+  heap_scancache_end (thread_p, &scan_cache);
+
+  return NO_ERROR;
 }
 
 /*
@@ -14221,15 +15198,25 @@ heap_attrinfo_get_record_header_size (HEAP_CACHE_ATTRINFO * attr_info, int paylo
 #define HEAP_OOS_MIN_RECS_PER_PAGE 4
 
 /*
- * heap_oos_inline_target_size () - Return the maximum inline record target used by OOS demotion
+ * heap_oos_auto_inline_target_size () - Return the automatic target: four aligned records and their slots must fit
+ *                                       in the usable heap page capacity
  *
- * Compute the PostgreSQL-style physical target: four aligned records and their slots must fit in the usable heap page
- * capacity. Heap unfill space is a page-selection policy and must not affect the OOS trigger or demotion target.
+ * The target does not depend on heap unfill space.
  */
 int
-heap_oos_inline_target_size (void)
+heap_oos_auto_inline_target_size (void)
 {
-  const int page_capacity = heap_nonheader_page_capacity ();
+  return heap_oos_auto_inline_target_size_for_page_size (DB_PAGESIZE);
+}
+
+/*
+ * heap_oos_auto_inline_target_size_for_page_size () - Return the automatic target for a heap page of the given size
+ *   db_page_size(in): database (user) page size
+ */
+static int
+heap_oos_auto_inline_target_size_for_page_size (PGLENGTH db_page_size)
+{
+  const int page_capacity = heap_nonheader_page_capacity_for_page_size (db_page_size);
   int target_size;
   int packed_size;
   int next_packed_size;
@@ -14246,6 +15233,129 @@ heap_oos_inline_target_size (void)
 }
 
 /*
+ * heap_oos_check_trigger_threshold () - Reject an oos_trigger_threshold outside the range for this page size
+ *   return: NO_ERROR or ER_PRM_BAD_VALUE
+ *
+ * An explicit threshold may only raise the automatic target, up to the largest record a heap page holds.
+ * Call it once the database page size is known.
+ */
+int
+heap_oos_check_trigger_threshold (void)
+{
+  return heap_oos_check_trigger_threshold_for_page_size (IO_PAGESIZE);
+}
+
+/*
+ * heap_oos_check_trigger_threshold_for_page_size () - Reject an oos_trigger_threshold outside the range for a
+ *                                                     database of the given IO page size
+ *   return: NO_ERROR or ER_PRM_BAD_VALUE
+ *   io_page_size(in): IO page size of the database, as given to db_set_page_size
+ *
+ * It does not depend on the page size of the system, so createdb can check the page size of the new database before
+ * it removes the database it replaces.
+ */
+int
+heap_oos_check_trigger_threshold_for_page_size (PGLENGTH io_page_size)
+{
+  const PGLENGTH db_page_size = db_user_page_size_for_io_page_size (io_page_size);
+  const UINT64 oos_trigger_threshold = prm_get_bigint_value (PRM_ID_OOS_TRIGGER_THRESHOLD);
+  if (oos_trigger_threshold != 0
+      && (oos_trigger_threshold < (UINT64) heap_oos_auto_inline_target_size_for_page_size (db_page_size)
+	  || oos_trigger_threshold > (UINT64) heap_max_slotted_reclength_for_page_size (db_page_size)))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, prm_get_name (PRM_ID_OOS_TRIGGER_THRESHOLD));
+      return ER_PRM_BAD_VALUE;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * heap_oos_inline_target_size () - Return the maximum inline record target used by OOS demotion
+ *   class_oid(in): class of the record being laid out
+ *
+ * A nonzero oos_trigger_threshold is the byte target for user classes. System classes always use the automatic
+ * target: some of their rows, such as _db_serial rows, are rewritten in place and must not grow back after their
+ * values moved to OOS under a lower target.
+ */
+int
+heap_oos_inline_target_size (const OID * class_oid)
+{
+  const UINT64 oos_trigger_threshold = prm_get_bigint_value (PRM_ID_OOS_TRIGGER_THRESHOLD);
+  if (oos_trigger_threshold != 0 && !oid_is_system_class (class_oid))
+    {
+      return (int) oos_trigger_threshold;
+    }
+
+  return heap_oos_auto_inline_target_size ();
+}
+
+/*
+ * heap_attrinfo_keep_column_form () - Keep the storage form one variable column has in the record being replaced
+ *   return: NO_ERROR, or an error when the column is in OOS there and attr_info changed it
+ *   attr_info(in): read from old_recdes, with the representation old_recdes has
+ *   index(in): the column
+ *   old_recdes(in):
+ *   oos_plan(in/out): a column in OOS in old_recdes is selected and reuses its stub byte for byte
+ *
+ * Note: An inline column stays inline. An unchanged OOS column keeps its chain, so nothing is inserted.
+ *	 old_recdes must be the stored record, read without replacing its OOS stubs by their values
+ *	 (HEAP_RECDES_DONT_CONSUME_RAW_BYTES); an expanded record has no OOS column, so every column would be inlined.
+ */
+/* *INDENT-OFF* */
+static int
+heap_attrinfo_keep_column_form (HEAP_CACHE_ATTRINFO * attr_info, int index, const RECDES * old_recdes,
+				std::vector<heap_oos_column_plan> * oos_plan)
+/* *INDENT-ON* */
+{
+  HEAP_ATTRVALUE *value = &attr_info->values[index];
+  int entry, next_entry;
+  oos_chain_ref ref;
+
+  /* every column of such a record is inline, whatever representation it has */
+  if (!heap_recdes_contains_oos (old_recdes))
+    {
+      return NO_ERROR;
+    }
+  if (or_rep_id ((RECDES *) old_recdes) != attr_info->last_classrepr->id
+      || heap_recdes_get_var_offset_pair (old_recdes, value->last_attrepr->location, &entry, &next_entry) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
+    {
+      return NO_ERROR;
+    }
+  if (value->state != HEAP_READ_ATTRVALUE)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  if (oos_plan->empty ())
+    {
+      oos_plan->resize (attr_info->num_values);
+    }
+  heap_oos_column_plan & plan = (*oos_plan)[index];
+  char *stub = NULL;
+  /* validates the stub (marked OOS, exactly one stub wide, inside the record) and the chain reference in it */
+  int error = heap_oos_parse_inline_ref (old_recdes, value->last_attrepr->location, &ref, &plan.length);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (heap_recdes_get_oos_inline_stub (old_recdes, value->last_attrepr->location, &stub) != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  plan.selected = true;
+  plan.reused = true;
+  memcpy (plan.reused_stub, stub, OR_OOS_INLINE_SIZE);
+  return NO_ERROR;
+}
+
+/*
  * heap_attrinfo_determine_disk_layout () - Determine the disk layout needed to transform the object
  *                        represented by attr_info
  *   return: NO_ERROR, or error code
@@ -14255,6 +15365,7 @@ heap_oos_inline_target_size (void)
  *   oos_plan(out): selected columns are demoted to OOS
  *   has_oos(out): true if any column is demoted to OOS
  *   inline_size_after_oos_ptr(out): inline heap record size after OOS demotion
+ *   keep_form(in): NULL, or the record being replaced, whose storage form every column keeps
  *
  * Note: Choose the OOS layout and compute the inline heap record size. This size is not the logical
  * record size before OOS demotion.
@@ -14263,7 +15374,7 @@ heap_oos_inline_target_size (void)
 static int
 heap_attrinfo_determine_disk_layout (HEAP_CACHE_ATTRINFO * attr_info, bool is_mvcc_class, size_t * offset_size_ptr,
 					     std::vector<heap_oos_column_plan> * oos_plan, bool * has_oos,
-					     size_t * inline_size_after_oos_ptr)
+					     size_t * inline_size_after_oos_ptr, const RECDES * keep_form)
 try
 /* *INDENT-ON* */
 {
@@ -14305,8 +15416,25 @@ try
       else
 	{
 	  column_size[i] = pr_data_writeval_disk_size (&value->dbvalue);
-	  if (value->last_attrepr->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE
-	      && !db_value_is_null (&value->dbvalue) && column_size[i] > OR_OOS_INLINE_SIZE)
+	  if (keep_form != NULL)
+	    {
+	      int error = heap_attrinfo_keep_column_form (attr_info, i, keep_form, oos_plan);
+	      if (error != NO_ERROR)
+		{
+		  return error;
+		}
+	      if (!oos_plan->empty () && (*oos_plan)[i].reused)
+		{
+		  payload_size += OR_OOS_INLINE_SIZE;
+		  *has_oos = true;
+		}
+	      else
+		{
+		  payload_size += column_size[i];
+		}
+	    }
+	  else if (value->last_attrepr->oos_storage == OR_ATTRIBUTE_OOS_STORAGE_FORCE_OUTLINE
+		   && !db_value_is_null (&value->dbvalue) && column_size[i] > OR_OOS_INLINE_SIZE)
 	    {
 	      if (oos_plan->empty ())
 		{
@@ -14327,10 +15455,10 @@ try
   header_size = heap_attrinfo_get_record_header_size (attr_info, payload_size, is_mvcc_class, offset_size_ptr);
 
   /* TODO: change the statistics */
-  /* Push the largest remaining variable column to OOS one by one until at least four resulting heap records can
-   * fit on a page (PG TOAST style), instead of pushing every eligible column. */
-  const int oos_inline_target_size = heap_oos_inline_target_size ();
-  if (header_size + payload_size + mvcc_extra > oos_inline_target_size)
+  /* Push the largest remaining variable column to OOS one by one until the record fits the OOS inline target,
+   * instead of pushing every eligible column. */
+  const int oos_inline_target_size = heap_oos_inline_target_size (&attr_info->class_oid);
+  if (keep_form == NULL && header_size + payload_size + mvcc_extra > oos_inline_target_size)
     {
       /* *INDENT-OFF* */
       std::vector<heap_oos_demote_candidate> oos_candidates;
@@ -14467,10 +15595,10 @@ heap_oos_find_vfid_internal (THREAD_ENTRY * thread_p, const HFID * hfid, VFID * 
 	      goto exit_on_error;
 	    }
 
-	  /* Log undo, then redo */
-	  log_append_undo_data (thread_p, RVHF_STATS, &addr_hdr, sizeof (*heap_hdr), heap_hdr);
+	  /* Log undo, then redo: the statistics part only, as every RVHF_STATS record */
+	  log_append_undo_data (thread_p, RVHF_STATS, &addr_hdr, HEAP_HDR_STATS_LOGGED_SIZE, heap_hdr);
 	  VFID_COPY (&heap_hdr->oos_vfid, oos_vfid);
-	  log_append_redo_data (thread_p, RVHF_STATS, &addr_hdr, sizeof (*heap_hdr), heap_hdr);
+	  log_append_redo_data (thread_p, RVHF_STATS, &addr_hdr, HEAP_HDR_STATS_LOGGED_SIZE, heap_hdr);
 	  pgbuf_set_dirty (thread_p, addr_hdr.pgptr, DONT_FREE);
 
 	  log_sysop_commit (thread_p);
@@ -14578,12 +15706,12 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 	char lob_path_prefix[PATH_MAX];
 
 	/* an instance of the class is being transformed, so its heap must exist. */
-	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR)
+	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR
+	    || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
 	  {
 	    free_and_init (new_meta_data);
 	    return S_ERROR;
 	  }
-	snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
 	save_meta_data = elo_p->meta_data;
 	elo_p->meta_data = new_meta_data;
 	rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
@@ -14801,6 +15929,10 @@ heap_attrinfo_prepare_record (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRINFO *attr_
       status = heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, record,
                     copy_lobs ? LOB_FLAG_INCLUDE_LOB : LOB_FLAG_EXCLUDE_LOB, pending, reuse_oos_stubs);
     }
+  catch (const cubmem::bad_block_alloc &e)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e.requested ());
+    }
   catch (const std::bad_alloc &)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (heap_oos_column_plan));
@@ -14888,6 +16020,32 @@ heap_attrinfo_transform_to_disk_except_lob (THREAD_ENTRY * thread_p, HEAP_CACHE_
 					    RECDES * old_recdes, record_descriptor * new_recdes)
 {
   return heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, new_recdes, LOB_FLAG_EXCLUDE_LOB);
+}
+
+/*
+ * heap_attrinfo_transform_to_disk_keep_form () - Transform to disk like heap_attrinfo_transform_to_disk, but every
+ *                           variable column keeps the storage form it has in old_recdes
+ *   return: SCAN_CODE
+ *   attr_info(in/out): read from old_recdes
+ *   old_recdes(in): the record the new one replaces, as stored (its OOS stubs not replaced by values); required
+ *   new_recdes(out):
+ *
+ * Note: Nothing is written to OOS. For a writer that logs the new record redo-only, which must not write anything a
+ *       rollback undoes.
+ */
+SCAN_CODE
+heap_attrinfo_transform_to_disk_keep_form (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
+					   RECDES * old_recdes, record_descriptor * new_recdes)
+{
+  /* without the record there is no form to keep, and the layout would demote columns that nothing then inserts */
+  if (old_recdes == NULL || old_recdes->data == NULL)
+    {
+      assert (false);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return S_ERROR;
+    }
+  return heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, new_recdes, LOB_FLAG_INCLUDE_LOB,
+						   nullptr, /* reuse_oos_stubs */ false, /* keep_form */ true);
 }
 
 /*
@@ -15209,13 +16367,13 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	    char lob_path_prefix[PATH_MAX];
 
 	    /* an instance of the class is being transformed, so its heap must exist. */
-	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR)
+	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR
+		|| es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
 	      {
 		free_and_init (new_meta_data);
 		return S_ERROR;
 	      }
 
-	    snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
 	    save_meta_data = elo_p->meta_data;
 	    elo_p->meta_data = new_meta_data;
 	    rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
@@ -15376,7 +16534,7 @@ heap_attrinfo_transform_columns_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
 static SCAN_CODE
 heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info,
 					  RECDES * old_recdes, record_descriptor * new_recdes, int lob_create_flag,
-					  heap_pending_record * pending, bool reuse_oos_stubs)
+					  heap_pending_record * pending, bool reuse_oos_stubs, bool keep_form)
 {
   OR_BUF buf;
   size_t inline_size_after_oos, mvcc_extra;
@@ -15419,7 +16577,7 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 
   /* determine the layout and the size */
   if (heap_attrinfo_determine_disk_layout (attr_info, is_mvcc_class, &offset_size, &oos_plan, &has_oos,
-					   &inline_size_after_oos) != NO_ERROR)
+					   &inline_size_after_oos, keep_form ? old_recdes : nullptr) != NO_ERROR)
     {
       return S_ERROR;
     }
@@ -15481,7 +16639,7 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
                 }
             }
         }
-      else
+      else if (!keep_form)
         {
           status = heap_attrinfo_insert_to_oos (thread_p, attr_info, lob_create_flag, &oos_plan);
         }
@@ -16013,13 +17171,14 @@ heap_attrvalue_get_index (int value_index, ATTR_ID * attrid, int *n_btids, BTID 
  *   return:
  *   recdes(in):
  *   midxkey(in/out):
+ *   buf_size(in): size of midxkey->buf
  *   index(in):
  *   attrinfo(in):
  *   func_domain(in):
  *   key_domain(out):
  */
 static DB_MIDXKEY *
-heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, OR_INDEX * index,
+heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size, OR_INDEX * index,
 		      HEAP_CACHE_ATTRINFO * attrinfo, DB_VALUE * func_res, TP_DOMAIN * func_domain,
 		      TP_DOMAIN ** key_domain, const heap_pending_record * pending)
 {
@@ -16043,7 +17202,8 @@ heap_midxkey_key_get (RECDES * recdes, DB_MIDXKEY * midxkey, OR_INDEX * index,
 
   assert (PTR_ALIGN (midxkey->buf, INT_ALIGNMENT) == midxkey->buf);
 
-  or_init (&buf, midxkey->buf, -1);
+  /* buf_size bounds the writes in debug builds */
+  or_init (&buf, midxkey->buf, buf_size);
 
   nullmap_ptr = midxkey->buf;
   or_multi_clear_header (nullmap_ptr, num_atts);
@@ -16206,6 +17366,7 @@ error:
  *   return:
  *   recdes(in):
  *   midxkey(in):
+ *   buf_size(in): size of midxkey->buf
  *   att_ids(in):
  *   attrinfo(in):
  *   func_res(out):
@@ -16214,7 +17375,7 @@ error:
  *   midxkey_domain(in):
  */
 static DB_MIDXKEY *
-heap_midxkey_key_generate (THREAD_ENTRY * thread_p, RECDES * recdes, DB_MIDXKEY * midxkey,
+heap_midxkey_key_generate (THREAD_ENTRY * thread_p, RECDES * recdes, DB_MIDXKEY * midxkey, int buf_size,
 			   int *att_ids, HEAP_CACHE_ATTRINFO * attrinfo, DB_VALUE * func_res,
 			   int func_col_id, int func_attr_index_start, TP_DOMAIN * midxkey_domain)
 {
@@ -16252,7 +17413,8 @@ heap_midxkey_key_generate (THREAD_ENTRY * thread_p, RECDES * recdes, DB_MIDXKEY 
 
   assert (PTR_ALIGN (midxkey->buf, INT_ALIGNMENT) == midxkey->buf);
 
-  or_init (&buf, midxkey->buf, -1);
+  /* buf_size bounds the writes in debug builds */
+  or_init (&buf, midxkey->buf, buf_size);
 
   nullmap_ptr = midxkey->buf;
   or_multi_clear_header (nullmap_ptr, num_vals);
@@ -16419,7 +17581,7 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 
       assert (recdes != NULL && recdes->data != NULL);
 
-      /* Ensure attr_info is recached to the record's representation before OOS scan */
+      /* Ensure attr_info is recached to the record's representation before the size estimate */
       if (unlikely ((attr_info->read_classrepr == NULL || attr_info->read_classrepr->id != or_rep_id (recdes))))
 	{
 	  if (heap_attrinfo_recache (thread_p, or_rep_id (recdes), attr_info) != NO_ERROR)
@@ -16428,18 +17590,16 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	    }
 	}
 
-      /* If any indexed attribute is OOS, recdes->length underestimates the actual midxkey size.
-       * Pre-scan to add the actual OOS data size so heap allocation is used instead of the stack buffer. */
-      for (int oos_i = 0; oos_i < n_atts; oos_i++)
+      /* recdes->length covers neither the key header, OOS values, nor default values of attributes added after
+       * the record was written. */
+      midxkey_size += or_multi_header_size (func_index_info ? fi_attr_index_start + 1 : attr_info->num_values);
+      for (int i = 0; i < n_atts; i++)
 	{
-
-	  OR_ATTRIBUTE *oos_att = heap_locate_attribute (att_ids[oos_i], attr_info);
-	  if (oos_att != NULL)
+	  OR_ATTRIBUTE *key_att = heap_locate_last_attrepr (att_ids[i], attr_info);
+	  if (key_att != NULL)
 	    {
-	      /* Returns 0 on error or if attribute is not OOS; safe to accumulate. */
-	      midxkey_size += heap_midxkey_get_oos_extra_size (recdes, oos_att);
+	      midxkey_size += heap_midxkey_attr_extra_size (recdes, key_att, attr_info, NULL);
 	    }
-	  /* else: attribute not found in this representation — skip (uses default value, not OOS) */
 	}
 
       /* Allocate storage for the buf of midxkey */
@@ -16456,8 +17616,8 @@ heap_attrinfo_generate_key (THREAD_ENTRY * thread_p, int n_atts, int *att_ids, i
 	  midxkey.buf = buf;
 	}
 
-      if (heap_midxkey_key_generate (thread_p, recdes, &midxkey, att_ids, attr_info, fi_res, fi_col_id,
-				     fi_attr_index_start, midxkey_domain) == NULL)
+      if (heap_midxkey_key_generate (thread_p, recdes, &midxkey, MAX (midxkey_size, DBVAL_BUFSIZE), att_ids,
+				     attr_info, fi_res, fi_col_id, fi_attr_index_start, midxkey_domain) == NULL)
 	{
 	  /* CBRD-26769: clean up everything this function owns before the error return, since
 	   * db_make_midxkey (the ownership-transfer point) is never reached on this path:
@@ -16617,18 +17777,13 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
 
       assert (recdes != NULL && recdes->data != NULL);
 
-      /* If any indexed attribute is OOS, recdes->length underestimates the actual midxkey size.
-       * Pre-scan to add the actual OOS data size so heap allocation is used instead of the stack buffer. */
-      for (int oos_i = 0; oos_i < n_atts; oos_i++)
+      /* recdes->length covers neither the key header, OOS values, nor default values of attributes added after
+       * the record was written. */
+      midxkey_size +=
+	or_multi_header_size (index->func_index_info ? index->func_index_info->attr_index_start + 1 : n_atts);
+      for (int i = 0; i < n_atts; i++)
 	{
-	  /* index->atts locate the attribute in the current representation; the record can be older. */
-	  OR_ATTRIBUTE *oos_att = heap_midxkey_locate_record_attr (recdes, index->atts[oos_i], idx_attrinfo);
-	  if (oos_att != NULL)
-	    {
-	      /* Returns 0 on error or if attribute is not OOS; safe to accumulate. */
-	      midxkey_size += heap_midxkey_get_oos_extra_size (recdes, oos_att, pending);
-	    }
-	  /* else: attribute added after this record was written; its default value is not OOS */
+	  midxkey_size += heap_midxkey_attr_extra_size (recdes, index->atts[i], idx_attrinfo, pending);
 	}
 
       /* Allocate storage for the buf of midxkey */
@@ -16647,7 +17802,8 @@ heap_attrvalue_get_key (THREAD_ENTRY * thread_p, int btid_index, HEAP_CACHE_ATTR
 
       midxkey.min_max_val.position = -1;
 
-      if (heap_midxkey_key_get (recdes, &midxkey, index, idx_attrinfo, fi_res, fi_domain, key_domain, pending) == NULL)
+      if (heap_midxkey_key_get (recdes, &midxkey, MAX (midxkey_size, DBVAL_BUFSIZE), index, idx_attrinfo, fi_res,
+				fi_domain, key_domain, pending) == NULL)
 	{
 	  /* CBRD-26769: clean up everything this function owns before the error return, since
 	   * db_make_midxkey (the ownership-transfer point) is never reached on this path:
@@ -17639,8 +18795,288 @@ heap_check_all_pages (THREAD_ENTRY * thread_p, HFID * hfid)
   return valid_pg;
 }
 
-DISK_ISVALID
-heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid)
+#define HEAP_BSMAP_AUDIT_MAX_ORPHANS 1024	/* unlisted map pages an audit collects in one heap's chain */
+#define HEAP_BSMAP_AUDIT_FREE_TRIES 10	/* tries to free a busy orphan (a scanner, a busy latch), 10 ms apart */
+
+/* a map page of the chain that the layout in memory does not have (heap_bestspace_audit ()) */
+typedef struct heap_bsmap_audit_page HEAP_BSMAP_AUDIT_PAGE;
+struct heap_bsmap_audit_page
+{
+  VPID vpid;
+  HEAP_BSMAP_ORPHAN_KIND kind;	/* HEAP_BSMAP_NOT_ORPHAN: heap_bsmap_free_orphan () would refuse it */
+};
+
+/*
+ * heap_bestspace_audit () - compare the bestspace map of a heap with every data page of its chain
+ *   return: error code
+ *   hfid(in): the heap
+ *   repair(in): feed back every page found under, missing or unverified, and free the orphan map pages
+ *   audit(out): what was found
+ *
+ * Note: resident pages are skipped (their shard holds the value). Concurrent DML can make a page differ for a moment,
+ *	 so the caller reports a notice, never a check failure. Orphans are flagged map pages in the chain but not in
+ *	 the header's list (an add that failed). After the walk they are checked against that list under the header
+ *	 latch: a load that ended early holds only the first pages, and an add in progress has listed its page by now.
+ *	 heap_bsmap_free_orphan () checks each again under the header write latch. The caller's class lock keeps a drop
+ *	 away.
+ */
+int
+heap_bestspace_audit (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, HEAP_BSMAP_AUDIT * audit)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace;
+  cubstorage::bestspace_map *map;
+  cubstorage::bestspace_registry::pinned pin;
+  cubstorage::bestspace_registry::work work;
+  // *INDENT-ON*
+  PGBUF_WATCHER watcher, old_watcher, header_watcher;
+  HEAP_HDR_STATS *header;
+  HEAP_BSMAP_AUDIT_PAGE *orphans = NULL;
+  OID class_oid, page_class_oid;
+  VPID vpid, prev_vpid, link;
+  std::uint8_t code, map_code;
+  int num_orphans = 0, i, n, tries, reads = 0;
+  bool resident, check_interrupt, continue_check, quiesced, freed, busy, check_back = false, interrupted = false;
+  int error = NO_ERROR;
+
+  memset (audit, 0, sizeof (*audit));
+  vpid.volid = hfid->vfid.volid;
+  vpid.pageid = hfid->hpgid;
+  VPID_SET_NULL (&prev_vpid);
+
+  /* the class, to load the map */
+  PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, hfid);
+  error = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, &header_watcher);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+  header = heap_get_header_stats_ptr (thread_p, header_watcher.pgptr);
+  if (header == NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &header_watcher);
+      return ER_FAILED;
+    }
+  class_oid = header->class_oid;
+  pgbuf_ordered_unfix (thread_p, &header_watcher);
+
+  bestspace = heap_find_bestspace (thread_p, &class_oid, hfid, NULL);
+  if (bestspace == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  map = bestspace->get_map ();
+
+  PGBUF_INIT_WATCHER (&watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  PGBUF_INIT_WATCHER (&old_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  while (!VPID_ISNULL (&vpid))
+    {
+      watcher.pgptr = heap_scan_pb_latch_and_fetch (thread_p, &vpid, OLD_PAGE_PREVENT_DEALLOC, PGBUF_LATCH_READ, NULL,
+						    &watcher);
+      if (old_watcher.pgptr != NULL)
+	{
+	  pgbuf_ordered_unfix (thread_p, &old_watcher);
+	}
+      if (watcher.pgptr == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  break;
+	}
+
+      if (check_back)
+	{
+	  /* the page after a collected one must link back to it (heap_bsmap_free_orphan () checks both links) */
+	  if (heap_vpid_prev (thread_p, hfid, watcher.pgptr, &link) != NO_ERROR || !VPID_EQ (&link, &prev_vpid))
+	    {
+	      orphans[num_orphans - 1].kind = HEAP_BSMAP_NOT_ORPHAN;
+	    }
+	  check_back = false;
+	}
+
+      if (!heap_bestspace_classify_page (thread_p, watcher.pgptr, &page_class_oid, &code))
+	{
+	  /* not a heap page */
+	}
+      else if (code == cubstorage::bestspace_map::CODE_NOT_DATA)
+	{
+	  /* a map page (or a page compactdb removed from the heap): an orphan if the layout does not have it */
+	  if (heap_page_is_bestspace (thread_p, watcher.pgptr) && !heap_bsmap_in_layout (bestspace, &vpid)
+	      && num_orphans < HEAP_BSMAP_AUDIT_MAX_ORPHANS)
+	    {
+	      if (orphans == NULL)
+		{
+		  orphans =
+		    (HEAP_BSMAP_AUDIT_PAGE *) malloc (HEAP_BSMAP_AUDIT_MAX_ORPHANS * sizeof (HEAP_BSMAP_AUDIT_PAGE));
+		  if (orphans == NULL)
+		    {
+		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			      (size_t) (HEAP_BSMAP_AUDIT_MAX_ORPHANS * sizeof (HEAP_BSMAP_AUDIT_PAGE)));
+		      error = ER_OUT_OF_VIRTUAL_MEMORY;
+		      pgbuf_ordered_unfix (thread_p, &watcher);
+		      break;
+		    }
+		}
+	      orphans[num_orphans].vpid = vpid;
+	      orphans[num_orphans].kind = heap_bsmap_orphan_kind (thread_p, watcher.pgptr, hfid);
+	      if (orphans[num_orphans].kind != HEAP_BSMAP_NOT_ORPHAN
+		  && (heap_vpid_prev (thread_p, hfid, watcher.pgptr, &link) != NO_ERROR
+		      || !VPID_EQ (&link, &prev_vpid)))
+		{
+		  orphans[num_orphans].kind = HEAP_BSMAP_NOT_ORPHAN;
+		}
+	      num_orphans++;
+	      check_back = true;
+	    }
+	}
+      else
+	{
+	  audit->pages++;
+	  map_code = 0xFF;
+	  if (!map->peek (vpid.volid, vpid.pageid, map_code, resident))
+	    {
+	      map_code = 0xFF;
+	      audit->missing++;
+	    }
+	  else if (resident)
+	    {
+	      code = map_code;	/* the shard holds it: nothing to compare */
+	    }
+	  else if (map_code == cubstorage::bestspace_map::CODE_UNVERIFIED)
+	    {
+	      audit->unverified++;
+	    }
+	  else if (map_code < code || map_code == cubstorage::bestspace_map::CODE_NOT_DATA)
+	    {
+	      audit->under++;	/* a data page the map calls removed is hidden too */
+	    }
+	  else
+	    {
+	      code = map_code;	/* equal, or higher (harmless: a claim measures the page) */
+	    }
+	  if (repair && code != map_code)
+	    {
+	      /* measured again under the latch held, as DML and vacuum report a page */
+	      heap_bestspace_feedback (thread_p, hfid, watcher.pgptr);
+	      audit->repaired++;
+	    }
+	}
+
+      prev_vpid = vpid;
+      error = heap_vpid_next (thread_p, hfid, watcher.pgptr, &vpid);
+      if (error != NO_ERROR)
+	{
+	  pgbuf_ordered_unfix (thread_p, &watcher);
+	  break;
+	}
+      pgbuf_replace_watcher (thread_p, &watcher, &old_watcher);
+    }
+  if (old_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &old_watcher);
+    }
+  assert (watcher.pgptr == NULL);
+
+  if (error == NO_ERROR && num_orphans > 0)
+    {
+      /* a fix failure here only leaves the orphans uncounted, not an audit error; a cancel is checked between frees */
+      check_interrupt = logtb_set_check_interrupt (thread_p, false);
+      er_stack_push ();
+
+      /* the pages the header's list has are not orphans */
+      vpid.volid = hfid->vfid.volid;
+      vpid.pageid = hfid->hpgid;
+      PGBUF_INIT_WATCHER (&header_watcher, PGBUF_ORDERED_HEAP_HDR, hfid);
+      if (pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, &header_watcher) == NO_ERROR)
+	{
+	  for (i = 0, n = 0; i < num_orphans; i++)
+	    {
+	      if (!heap_bsmap_is_listed (thread_p, hfid, &header_watcher, &orphans[i].vpid, bestspace, &reads))
+		{
+		  orphans[n++] = orphans[i];
+		}
+	    }
+	  pgbuf_ordered_unfix (thread_p, &header_watcher);
+
+	  /* a page with no record must be the file's (BUSY: the free tells) */
+	  for (i = 0, num_orphans = 0; i < n; i++)
+	    {
+	      if (orphans[i].kind == HEAP_BSMAP_ORPHAN_NO_RECORD
+		  && heap_bsmap_page_in_file (thread_p, hfid, &orphans[i].vpid, &reads) == HEAP_BSMAP_NOT_IN_FILE)
+		{
+		  orphans[i].kind = HEAP_BSMAP_NOT_ORPHAN;
+		}
+	      if (orphans[i].kind == HEAP_BSMAP_NOT_ORPHAN)
+		{
+		  audit->refused++;
+		}
+	      else
+		{
+		  orphans[num_orphans++] = orphans[i];
+		}
+	    }
+	  audit->orphans = num_orphans;
+	}
+
+      /* as heap_bsmap_daemon_free () does, but a busy page is tried again a few times now, not the next round */
+      if (repair && audit->orphans > 0 && cubstorage::bestspaces.pin (hfid, pin))
+	{
+	  for (i = 0, quiesced = false; i < audit->orphans && !quiesced && !interrupted; i++)
+	    {
+	      for (tries = 0; tries < HEAP_BSMAP_AUDIT_FREE_TRIES; tries++)
+		{
+		  if (check_interrupt && logtb_is_interrupted (thread_p, true, &continue_check))
+		    {
+		      interrupted = true;
+		      break;
+		    }
+		  if (tries > 0)
+		    {
+		      thread_sleep (10);
+		    }
+		  if (!cubstorage::bestspaces.begin_work (pin, work))
+		    {
+		      /* quiesced: the whole file is about to be latched */
+		      quiesced = true;
+		      break;
+		    }
+		  freed = heap_bsmap_free_orphan (thread_p, hfid, &orphans[i].vpid, &busy) == NO_ERROR;
+		  cubstorage::bestspaces.end_work (work);
+		  if (freed)
+		    {
+		      audit->freed++;
+		    }
+		  if (freed || !busy)
+		    {
+		      break;
+		    }
+		}
+	    }
+	  cubstorage::bestspaces.unpin (pin);
+	}
+
+      er_stack_pop ();
+      (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+      if (interrupted)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  error = ER_INTERRUPTED;
+	}
+    }
+  if (orphans != NULL)
+    {
+      free_and_init (orphans);
+    }
+  return error;
+}
+
+/*
+ * heap_check_heap_file_internal () - heap_check_heap_file (), and whether repair changed the map
+ *   changed(out): repair fed a page back or freed an orphan map page
+ */
+static DISK_ISVALID
+heap_check_heap_file_internal (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, bool * changed)
 {
   FILE_TYPE file_type;
   VPID vpid;
@@ -17649,6 +19085,7 @@ heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid)
   FILE_DESCRIPTORS fdes;
 #endif /* !NDEBUG */
 
+  *changed = false;
   if (file_get_type (thread_p, &hfid->vfid, &file_type) != NO_ERROR)
     {
       return DISK_ERROR;
@@ -17678,6 +19115,57 @@ heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid)
 	{
 	  ASSERT_ERROR ();
 	}
+      else
+	{
+	  /* the bestspace map against the pages: a difference is only a notice (see heap_bestspace_audit ()) */
+	  HEAP_BSMAP_AUDIT audit;
+	  int audit_error;
+
+	  audit_error = heap_bestspace_audit (thread_p, hfid, repair, &audit);
+	  *changed = audit.repaired > 0 || audit.freed > 0;
+	  if (audit_error == ER_INTERRUPTED)
+	    {
+	      return DISK_ERROR;
+	    }
+	  if (audit_error != NO_ERROR)
+	    {
+	      /* the audit could not run; the pages themselves checked out */
+	      char text[160];
+
+	      snprintf (text, sizeof (text), "the bestspace map of heap %d|%d (header %d) was not checked: error %d",
+			hfid->vfid.volid, hfid->vfid.fileid, hfid->hpgid, audit_error);
+	      er_clear ();
+	      heap_bsmap_log_text (ER_NOTIFICATION_SEVERITY, text);
+	    }
+	  else if (audit.under + audit.missing + audit.unverified + audit.orphans + audit.refused > 0)
+	    {
+	      /* the orphans, the map pages repair cannot free, and what repair did go after the counts (%8$s) */
+	      char tail[256];
+	      int len = 0;
+
+	      tail[0] = '\0';
+	      if (audit.orphans > 0)
+		{
+		  len = snprintf (tail, sizeof (tail), ", %d orphan map pages", audit.orphans);
+		}
+	      if (audit.refused > 0)
+		{
+		  len += snprintf (tail + len, sizeof (tail) - len, ", %d unlisted map pages that cannot be freed",
+				   audit.refused);
+		}
+	      if (repair)
+		{
+		  (void) snprintf (tail + len, sizeof (tail) - len,
+				   " (repaired: %d pages fed back, %d orphan map pages freed)", audit.repaired,
+				   audit.freed);
+		}
+	      /* the notification goes to the error log; the stack keeps it from becoming the result of the check */
+	      er_stack_push ();
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HEAP_BESTSPACE_MAP_MISMATCH, 8, hfid->vfid.volid,
+		      hfid->vfid.fileid, hfid->hpgid, audit.under, audit.pages, audit.missing, audit.unverified, tail);
+	      er_stack_pop ();
+	    }
+	}
       return rv;
     }
   else
@@ -17688,14 +19176,42 @@ heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid)
 }
 
 /*
+ * heap_bsmap_repair_checkpoint () - a repair changed the map: ask for a checkpoint now, without waiting for it.
+ *				      The repaired codes change no page, so only a checkpoint (or the SA mode
+ *				      shutdown) writes them.
+ */
+static void
+heap_bsmap_repair_checkpoint (void)
+{
+#if defined (SERVER_MODE)
+  log_wakeup_checkpoint_daemon ();
+#endif /* SERVER_MODE */
+}
+
+DISK_ISVALID
+heap_check_heap_file (THREAD_ENTRY * thread_p, HFID * hfid, bool repair)
+{
+  DISK_ISVALID rv;
+  bool changed;
+
+  rv = heap_check_heap_file_internal (thread_p, hfid, repair, &changed);
+  if (changed)
+    {
+      heap_bsmap_repair_checkpoint ();
+    }
+  return rv;
+}
+
+/*
  * heap_check_all_heaps () - Validate all pages of all known heap files
  *   return: DISK_INVALID, DISK_VALID, DISK_ERROR
+ *   repair(in): repair the bestspace maps (heap_bestspace_audit ())
  *
  * Note: Verify that all pages of all heap files are valid. That is,
  * that they are valid from the point of view of the file manager.
  */
 DISK_ISVALID
-heap_check_all_heaps (THREAD_ENTRY * thread_p)
+heap_check_all_heaps (THREAD_ENTRY * thread_p, bool repair)
 {
   int error_code = NO_ERROR;
   HFID hfid;
@@ -17703,6 +19219,7 @@ heap_check_all_heaps (THREAD_ENTRY * thread_p)
   DISK_ISVALID valid = DISK_VALID;
   VFID vfid = VFID_INITIALIZER;
   OID class_oid = OID_INITIALIZER;
+  bool changed, any_changed = false;
 
   while (true)
     {
@@ -17720,7 +19237,8 @@ heap_check_all_heaps (THREAD_ENTRY * thread_p)
 	}
 
       hfid.vfid = vfid;
-      valid = heap_check_heap_file (thread_p, &hfid);
+      valid = heap_check_heap_file_internal (thread_p, &hfid, repair, &changed);
+      any_changed = any_changed || changed;
       if (valid == DISK_ERROR)
 	{
 	  goto exit_on_error;
@@ -17732,12 +19250,20 @@ heap_check_all_heaps (THREAD_ENTRY * thread_p)
     }
   assert (OID_ISNULL (&class_oid));
 
+  if (any_changed)
+    {
+      heap_bsmap_repair_checkpoint ();
+    }
   return allvalid;
 
 exit_on_error:
   if (!OID_ISNULL (&class_oid))
     {
       lock_unlock_object (thread_p, &class_oid, oid_Root_class_oid, SCH_S_LOCK, true);
+    }
+  if (any_changed)
+    {
+      heap_bsmap_repair_checkpoint ();
     }
 
   return ((allvalid == DISK_VALID) ? DISK_ERROR : allvalid);
@@ -18271,6 +19797,7 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
   INT16 type = REC_UNKNOWN;
   RECDES recdes;
   OID oid, class_oid;
+  OID reloc_oid;
   OID *peek_oid;
   void *ptr;
   bool found;
@@ -18315,7 +19842,8 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 	   * not that big, check them. Otherwise, wait until the end for the
 	   * check since searching the list may be expensive
 	   */
-	  peek_oid = (OID *) recdes.data;
+	  heap_fwd_record_get_oid (&recdes, &reloc_oid);
+	  peek_oid = &reloc_oid;
 	  found = false;
 	  if (chk->num_unfound_reloc < HEAP_CHKRELOC_UNFOUND_SHORT)
 	    {
@@ -18373,12 +19901,12 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 	      PAGE_PTR overflow_page;
 	      DISK_ISVALID tmp_valid;
 	      VPID overflow_vpid;
-	      OID *overflow_oid;
+	      OID overflow_oid;
 
 	      /* get overflow page id */
-	      overflow_oid = (OID *) recdes.data;
-	      overflow_vpid.volid = overflow_oid->volid;
-	      overflow_vpid.pageid = overflow_oid->pageid;
+	      heap_fwd_record_get_oid (&recdes, &overflow_oid);
+	      overflow_vpid.volid = overflow_oid.volid;
+	      overflow_vpid.pageid = overflow_oid.pageid;
 	      if (VPID_ISNULL (&overflow_vpid))
 		{
 		  chk->not_vacuumed_res = DISK_ERROR;
@@ -19096,13 +20624,9 @@ heap_rv_redo_newpage (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 }
 
 /*
- * heap_rv_undoredo_pagehdr () - Recover the header of a heap page
- *                    (either statistics/chain)
+ * heap_rv_undoredo_pagehdr () - Recover the chain record of a heap page (RVHF_CHAIN)
  *   return: int
  *   rcv(in): Recovery structure
- *
- * Note: Recover the update of the header or a heap page. The header
- * can be the heap header or a chain header.
  */
 int
 heap_rv_undoredo_pagehdr (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
@@ -19134,6 +20658,3406 @@ heap_rv_undoredo_pagehdr (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
+}
+
+/*
+ * heap_rv_undoredo_stats () - Recover the statistics part of the heap header (RVHF_STATS)
+ *   return: int
+ *   rcv(in): Recovery structure
+ *
+ * Note: only the part before the map area is logged. The map area changes only by RVHF_BESTSPACE_MAP_* redo records,
+ *       so an undo must not bring back an older map root or inline entries.
+ */
+int
+heap_rv_undoredo_stats (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  RECDES recdes;
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, rcv->pgptr, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  if (spage_get_record (thread_p, rcv->pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS
+      || recdes.length != (int) sizeof (HEAP_HDR_STATS) || rcv->length != (int) HEAP_HDR_STATS_LOGGED_SIZE)
+    {
+      assert_release (false);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  memcpy (recdes.data, rcv->data, HEAP_HDR_STATS_LOGGED_SIZE);
+  pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_fatal () - a bestspace map redo found a page that is not what the log record was written for
+ */
+static int
+heap_bsmap_fatal (void)
+{
+  assert_release (false);
+  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+  return ER_GENERIC_ERROR;
+}
+
+/*
+ * heap_bsmap_get_map_page_hdr () - point at the entries record header of a well-formed map page
+ *   return: the header, or NULL (no error set): fatal for a redo, a runtime writer gives up
+ */
+static HEAP_BSMAP_PAGE_HDR *
+heap_bsmap_get_map_page_hdr (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
+{
+  HEAP_BSMAP_PAGE_HDR *phdr;
+  RECDES recdes;
+
+  if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS
+      || recdes.length != (int) sizeof (HEAP_CHAIN) || !HEAP_PAGE_IS_BESTSPACE ((HEAP_CHAIN *) recdes.data))
+    {
+      return NULL;
+    }
+  if (spage_number_of_slots (pgptr) <= HEAP_BESTSPACE_ENTRIES_SLOTID
+      || spage_get_record (thread_p, pgptr, HEAP_BESTSPACE_ENTRIES_SLOTID, &recdes, PEEK) != S_SUCCESS
+      || recdes.length != heap_bsmap_page_record_length ())
+    {
+      return NULL;
+    }
+  phdr = (HEAP_BSMAP_PAGE_HDR *) recdes.data;
+  if (phdr->magic != HEAP_BSMAP_MAGIC || VFID_ISNULL (&phdr->owner_vfid) || phdr->count < 0
+      || phdr->count > heap_bsmap_entries_per_page ())
+    {
+      return NULL;
+    }
+  return phdr;
+}
+
+/*
+ * heap_bsmap_get_header () - point at the header of a heap header page
+ *   return: the header, or NULL (no error set) when the page is not a heap header page
+ */
+static HEAP_HDR_STATS *
+heap_bsmap_get_header (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
+{
+  RECDES recdes;
+
+  if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS
+      || recdes.length != (int) sizeof (HEAP_HDR_STATS))
+    {
+      return NULL;
+    }
+  return (HEAP_HDR_STATS *) recdes.data;
+}
+
+/*
+ * heap_bsmap_peek_map_page () - check the identity of a map page and point at its entries record (phdr)
+ *   return: NO_ERROR, or ER_GENERIC_ERROR (fatal) when the page is not a map page
+ *
+ * Note: recovery skips a record by page LSA only, so the page must be the map page the record was written for.
+ */
+static int
+heap_bsmap_peek_map_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, HEAP_BSMAP_PAGE_HDR ** phdr)
+{
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, pgptr, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  *phdr = heap_bsmap_get_map_page_hdr (thread_p, pgptr);
+  if (*phdr == NULL)
+    {
+      return heap_bsmap_fatal ();
+    }
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_peek_header () - check that a page is a heap header page and return its header
+ */
+static int
+heap_bsmap_peek_header (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, HEAP_HDR_STATS ** hdr)
+{
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, pgptr, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  *hdr = heap_bsmap_get_header (thread_p, pgptr);
+  if (*hdr == NULL)
+    {
+      return heap_bsmap_fatal ();
+    }
+  return NO_ERROR;
+}
+
+/*
+ * heap_rv_bsmap_init_apply () - put a whole entries record (HEAP_BSMAP_PAGE_HDR and the entries) into a map page
+ *   return: NO_ERROR or ER_GENERIC_ERROR (fatal)
+ *
+ * Note: shared by the redo and heap_bsmap_add_page (), which checks the page first: only a redo reaches the fatal
+ *	 paths.
+ */
+static int
+heap_rv_bsmap_init_apply (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const char *data, int length)
+{
+  RECDES recdes;
+  RECDES chain_recdes;
+  const HEAP_BSMAP_PAGE_HDR *phdr = (const HEAP_BSMAP_PAGE_HDR *) data;
+  int sp;
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, pgptr, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  if (length != heap_bsmap_page_record_length () || phdr->magic != HEAP_BSMAP_MAGIC
+      || VFID_ISNULL (&phdr->owner_vfid) || phdr->count < 0 || phdr->count > heap_bsmap_entries_per_page ())
+    {
+      return heap_bsmap_fatal ();
+    }
+  if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &chain_recdes, PEEK) != S_SUCCESS
+      || chain_recdes.length != (int) sizeof (HEAP_CHAIN) || !HEAP_PAGE_IS_BESTSPACE ((HEAP_CHAIN *) chain_recdes.data))
+    {
+      return heap_bsmap_fatal ();
+    }
+
+  recdes.area_size = recdes.length = length;
+  recdes.type = REC_HOME;
+  recdes.data = (char *) data;
+  if (spage_number_of_slots (pgptr) > HEAP_BESTSPACE_ENTRIES_SLOTID)
+    {
+      sp = spage_update (thread_p, pgptr, HEAP_BESTSPACE_ENTRIES_SLOTID, &recdes);
+    }
+  else
+    {
+      sp = spage_insert_at (thread_p, pgptr, HEAP_BESTSPACE_ENTRIES_SLOTID, &recdes);
+    }
+  if (sp != SP_SUCCESS)
+    {
+      return heap_bsmap_fatal ();
+    }
+
+  pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
+  return NO_ERROR;
+}
+
+/*
+ * heap_rv_bsmap_init () - redo of RVHF_BESTSPACE_MAP_INIT: the whole entries record of a map page
+ *   return: NO_ERROR or ER_GENERIC_ERROR (fatal)
+ *   rcv(in): Recovery structure
+ */
+int
+heap_rv_bsmap_init (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  return heap_rv_bsmap_init_apply (thread_p, rcv->pgptr, rcv->data, rcv->length);
+}
+
+/*
+ * heap_rv_bsmap_entries_apply () - put map entries into a map page, or inline entries into a heap header
+ *   return: NO_ERROR or ER_GENERIC_ERROR (fatal)
+ *   items(in): the entries and where they go (entry index of the map page, or inline slot)
+ *
+ * Note: shared by the redo and heap_bsmap_write_items (), whose callers check the page: only a redo reaches the fatal
+ *	 paths. Entries are only added at the end, so an index at or past the count raises it.
+ */
+static int
+heap_rv_bsmap_entries_apply (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const HEAP_BSMAP_LOG_ITEM * items, int count)
+{
+  RECDES recdes;
+  int i;
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, pgptr, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &recdes, PEEK) != S_SUCCESS)
+    {
+      return heap_bsmap_fatal ();
+    }
+  if (recdes.length == (int) sizeof (HEAP_HDR_STATS))
+    {
+      HEAP_HDR_STATS *hdr = (HEAP_HDR_STATS *) recdes.data;
+
+      for (i = 0; i < count; i++)
+	{
+	  if (items[i].index < 0 || items[i].index >= (int) cubstorage::bestspace_map::INLINE_SECTORS)
+	    {
+	      return heap_bsmap_fatal ();
+	    }
+	  hdr->bsmap_inline[items[i].index] = items[i].entry;
+	}
+    }
+  else
+    {
+      HEAP_BSMAP_PAGE_HDR *phdr;
+      // *INDENT-OFF*
+      cubstorage::bestspace_map_entry *entries;
+      // *INDENT-ON*
+
+      if (heap_bsmap_peek_map_page (thread_p, pgptr, &phdr) != NO_ERROR)
+	{
+	  return ER_GENERIC_ERROR;
+	}
+      entries = (cubstorage::bestspace_map_entry *) ((char *) phdr + sizeof (HEAP_BSMAP_PAGE_HDR));
+      for (i = 0; i < count; i++)
+	{
+	  if (items[i].index < 0 || items[i].index >= heap_bsmap_entries_per_page ())
+	    {
+	      return heap_bsmap_fatal ();
+	    }
+	  entries[items[i].index] = items[i].entry;
+	  if (items[i].index >= phdr->count)
+	    {
+	      phdr->count = items[i].index + 1;
+	    }
+	}
+    }
+
+  pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
+  return NO_ERROR;
+}
+
+/*
+ * heap_rv_bsmap_entries () - redo: map entries of a map page, or inline entries of a heap header
+ *   return: NO_ERROR or ER_GENERIC_ERROR (fatal)
+ *   rcv(in): Recovery structure; data is an array of HEAP_BSMAP_LOG_ITEM
+ */
+int
+heap_rv_bsmap_entries (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  if (rcv->length % (int) sizeof (HEAP_BSMAP_LOG_ITEM) != 0)
+    {
+      return heap_bsmap_fatal ();
+    }
+  return heap_rv_bsmap_entries_apply (thread_p, rcv->pgptr, (const HEAP_BSMAP_LOG_ITEM *) rcv->data,
+				      rcv->length / (int) sizeof (HEAP_BSMAP_LOG_ITEM));
+}
+
+/*
+ * heap_rv_bsmap_link_apply () - apply a map link to the heap header
+ *   return: NO_ERROR or ER_GENERIC_ERROR (fatal)
+ *
+ * Note: shared by the redo and heap_bsmap_add_page (), which checks the page first: only a redo reaches the fatal
+ *	 paths.
+ */
+static int
+heap_rv_bsmap_link_apply (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const HEAP_BSMAP_LINK * link)
+{
+  HEAP_HDR_STATS *hdr;
+
+  if (link->target != HEAP_BSMAP_LINK_HEADER)
+    {
+      return heap_bsmap_fatal ();
+    }
+  if (heap_bsmap_peek_header (thread_p, pgptr, &hdr) != NO_ERROR)
+    {
+      return ER_GENERIC_ERROR;
+    }
+  hdr->bsmap_num_pages = link->num_pages;
+  hdr->bsmap_flags = link->flags;
+  if (!VPID_ISNULL (&link->vpid))
+    {
+      hdr->bsmap_first_vpid = link->vpid;
+    }
+
+  pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
+  return NO_ERROR;
+}
+
+/*
+ * heap_rv_bsmap_link () - redo: link the map pages from the heap header
+ *   return: NO_ERROR or ER_GENERIC_ERROR (fatal)
+ *   rcv(in): Recovery structure; data is one HEAP_BSMAP_LINK
+ */
+int
+heap_rv_bsmap_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  if (rcv->length != (int) sizeof (HEAP_BSMAP_LINK))
+    {
+      return heap_bsmap_fatal ();
+    }
+  return heap_rv_bsmap_link_apply (thread_p, rcv->pgptr, (const HEAP_BSMAP_LINK *) rcv->data);
+}
+
+/*
+ * heap_bsmap_is_own_map_page () - is the latched page a map page of this heap?
+ *
+ * Note: a runtime writer checks this first, so a damaged page makes it give up instead of reaching a fatal path.
+ */
+static bool
+heap_bsmap_is_own_map_page (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const HFID * hfid)
+{
+  const HEAP_BSMAP_PAGE_HDR *phdr;
+
+  if (pgbuf_get_page_ptype (thread_p, pgptr) != PAGE_HEAP)
+    {
+      return false;
+    }
+  phdr = heap_bsmap_get_map_page_hdr (thread_p, pgptr);
+  return phdr != NULL && VFID_EQ (&phdr->owner_vfid, &hfid->vfid);
+}
+
+/*
+ * heap_bsmap_fix_own_map_page () - fix a map page of this heap
+ *   return: error code; ER_FAILED (no error set) when the page is not this heap's map page
+ */
+static int
+heap_bsmap_fix_own_map_page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, PGBUF_LATCH_MODE latch,
+			     PGBUF_WATCHER * watcher)
+{
+  int error;
+
+  PGBUF_INIT_WATCHER (watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  error = pgbuf_ordered_fix (thread_p, vpid, OLD_PAGE, latch, watcher);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  if (!heap_bsmap_is_own_map_page (thread_p, watcher->pgptr, hfid))
+    {
+      pgbuf_ordered_unfix (thread_p, watcher);
+      return ER_FAILED;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_append_to_chain () - link a freshly allocated page after the last page of the heap
+ *   hdr_watcher(in): the heap header, write latched
+ *
+ * Note: the caller has a system operation open. Logged like heap_alloc_new_pages (), but num_pages does not change: a
+ *	 map page is not a data page.
+ */
+static int
+heap_bsmap_append_to_chain (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher, const VPID * vpid)
+{
+  PGBUF_WATCHER page_watcher, last_watcher;
+  HEAP_HDR_STATS *hdr, hdr_prev;
+  HEAP_CHAIN *last_chain, last_chain_prev;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  VPID last_vpid, null_vpid;
+  bool is_header_last;
+  int error;
+
+  PGBUF_INIT_WATCHER (&page_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  PGBUF_INIT_WATCHER (&last_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+
+  hdr = heap_get_header_stats_ptr (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      return ER_FAILED;
+    }
+  assert (!VPID_ISNULL (&hdr->last_vpid));
+  last_vpid = hdr->last_vpid;
+  VPID_SET_NULL (&null_vpid);
+
+  error = heap_add_chain_links (thread_p, hfid, vpid, &null_vpid, &last_vpid, &page_watcher, false, false);
+  if (error != NO_ERROR)
+    {
+      /* it may fail with the new page still fixed */
+      if (page_watcher.pgptr != NULL)
+	{
+	  pgbuf_ordered_unfix (thread_p, &page_watcher);
+	}
+      return error;
+    }
+  /* the header ranks first in the ordered fixes, so they never release it: the map layout relies on its latch */
+  assert (!hdr_watcher->page_was_unfixed);
+
+  is_header_last = VPID_EQ (&last_vpid, pgbuf_get_vpid_ptr (hdr_watcher->pgptr));
+  if (!is_header_last)
+    {
+      error = pgbuf_ordered_fix (thread_p, &last_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &last_watcher);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      last_chain = heap_get_chain_ptr (thread_p, last_watcher.pgptr);
+      if (last_chain == NULL)
+	{
+	  pgbuf_ordered_unfix (thread_p, &last_watcher);
+	  return ER_FAILED;
+	}
+      assert (VPID_ISNULL (&last_chain->next_vpid));
+      last_chain_prev = *last_chain;
+      last_chain->next_vpid = *vpid;
+      addr.pgptr = last_watcher.pgptr;
+      addr.vfid = &hfid->vfid;
+      addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
+      log_append_undoredo_data (thread_p, RVHF_CHAIN, &addr, sizeof (HEAP_CHAIN), sizeof (HEAP_CHAIN), &last_chain_prev,
+				last_chain);
+      pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+      pgbuf_ordered_unfix (thread_p, &last_watcher);
+      assert (!hdr_watcher->page_was_unfixed);
+    }
+
+  hdr = heap_get_header_stats_ptr (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      return ER_FAILED;
+    }
+  hdr_prev = *hdr;
+  if (is_header_last)
+    {
+      hdr->next_vpid = *vpid;
+    }
+  hdr->last_vpid = *vpid;
+  addr.pgptr = hdr_watcher->pgptr;
+  addr.vfid = &hfid->vfid;
+  addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
+  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
+			    &hdr_prev, hdr);
+  pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_add_page () - add one map page at the end of the heap's map
+ *   return: error code (the caller drops it)
+ *   hdr_watcher(in): the heap header, write latched by the caller
+ *
+ * Note: the page is allocated flagged BESTSPACE in its own committed system operation and the records after it are
+ *	 redo-only, so an abort keeps it and no inserter takes it; a failure in between leaves an orphan for the
+ *	 maintenance daemon. Page k - 1 is rewritten full with its link to page k, so a linked map page is always full;
+ *	 after a load that ended early, the unread listed pages drop out of the list.
+ */
+static int
+heap_bsmap_add_page (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+		     cubstorage::bestspace * bestspace)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_map *map = bestspace->get_map ();
+  cubstorage::bestspace_map_entry *entries;
+  // *INDENT-ON*
+  const int per_page = heap_bsmap_entries_per_page ();
+  char buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  char *area = PTR_ALIGN (buf, MAX_ALIGNMENT);
+  HEAP_HDR_STATS *hdr;
+  HEAP_CHAIN chain;
+  HEAP_BSMAP_PAGE_HDR *phdr;
+  HEAP_BSMAP_LINK link;
+  PGBUF_WATCHER page_watcher, prev_watcher;
+  RECDES recdes;
+  VPID vpid, prev_vpid, relink_vpid;
+  INT16 slotid;
+  std::size_t num_sectors;
+  int k, i, first, error;
+  bool was_inline, is_inline, appended, relink;
+
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      return ER_FAILED;
+    }
+  /* the layout changes only under this latch: the same form, and at most the pages the header lists */
+  was_inline = bestspace->map_is_inline ();
+  k = (int) bestspace->map_num_pages ();
+  assert (was_inline == ((hdr->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0));
+  assert (k <= hdr->bsmap_num_pages);
+  /* a load that ended early: the first unlisted page (the header's first map page, or page k - 1's link, step 3) */
+  relink = k < hdr->bsmap_num_pages;
+  relink_vpid = hdr->bsmap_first_vpid;
+
+  if (k > 0)
+    {
+      if (!bestspace->map_page_at ((std::size_t) (k - 1), prev_vpid, is_inline))
+	{
+	  return ER_FAILED;
+	}
+      error = heap_bsmap_fix_own_map_page (thread_p, hfid, &prev_vpid, PGBUF_LATCH_READ, &prev_watcher);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      pgbuf_ordered_unfix (thread_p, &prev_watcher);
+      assert (!hdr_watcher->page_was_unfixed);
+    }
+
+  /* reserve now: a page linked on disk but missing from the layout would look like an orphan */
+  if (!bestspace->map_reserve_page_slot ())
+    {
+      return ER_FAILED;
+    }
+
+  /* 1. allocate and chain the page; once committed nothing of it is undone */
+  chain.class_oid = hdr->class_oid;
+  VPID_SET_NULL (&chain.prev_vpid);
+  VPID_SET_NULL (&chain.next_vpid);
+  chain.max_mvccid = MVCCID_NULL;
+  chain.flags = 0;
+  HEAP_PAGE_SET_VACUUM_STATUS (&chain, HEAP_PAGE_VACUUM_NONE);
+  HEAP_PAGE_SET_BESTSPACE (&chain);
+
+  log_sysop_start (thread_p);
+  error = file_alloc_multiple (thread_p, &hfid->vfid, heap_vpid_init_new, &chain, 1, &vpid);
+  if (error == NO_ERROR)
+    {
+      error = heap_bsmap_append_to_chain (thread_p, hfid, hdr_watcher, &vpid);
+    }
+  if (error != NO_ERROR)
+    {
+      log_sysop_abort (thread_p);
+      return error;
+    }
+  log_sysop_commit (thread_p);
+
+  /* a slot may still hold this recycled page (see heap_bsmap_drop_removed_page ()): drop it. A shard that reads the
+   * slot first rejects a map page anyway (L1_find ()) */
+  if (bestspace->drop_from_slots (vpid))
+    {
+      map->forget (vpid.volid, vpid.pageid);
+    }
+
+  /* 2. the entries record; a sector that changes later is persist-dirty, for the checkpoint */
+  memset (area, 0, heap_bsmap_page_record_length ());
+  phdr = (HEAP_BSMAP_PAGE_HDR *) area;
+  phdr->magic = HEAP_BSMAP_MAGIC;
+  phdr->version = HEAP_BSMAP_VERSION;
+  phdr->next_volid = NULL_VOLID;
+  phdr->next_pageid = NULL_PAGEID;
+  phdr->owner_vfid.volid = hfid->vfid.volid;
+  phdr->owner_vfid.fileid = hfid->vfid.fileid;
+  // *INDENT-OFF*
+  entries = (cubstorage::bestspace_map_entry *) (area + sizeof (HEAP_BSMAP_PAGE_HDR));
+  // *INDENT-ON*
+  first = k * per_page;
+  num_sectors = map->num_sectors ();
+  for (i = 0; i < per_page && (std::size_t) (first + i) < num_sectors; i++)
+    {
+      map->snapshot_sector ((std::size_t) (first + i), entries[i]);
+    }
+  phdr->count = i;
+
+  PGBUF_INIT_WATCHER (&page_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  error = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, &page_watcher);
+  if (error != NO_ERROR)
+    {
+      goto orphan;
+    }
+  assert (!hdr_watcher->page_was_unfixed);
+  recdes.area_size = recdes.length = heap_bsmap_page_record_length ();
+  recdes.type = REC_HOME;
+  recdes.data = area;
+  if (spage_insert (thread_p, page_watcher.pgptr, &recdes, &slotid) != SP_SUCCESS
+      || slotid != HEAP_BESTSPACE_ENTRIES_SLOTID)
+    {
+      /* a new page has room for the record by construction (heap_bsmap_entries_per_page) */
+      assert_release (false);
+      pgbuf_ordered_unfix (thread_p, &page_watcher);
+      error = ER_FAILED;
+      goto orphan;
+    }
+  log_append_redo_data2 (thread_p, RVHF_BESTSPACE_MAP_INIT, &hfid->vfid, page_watcher.pgptr,
+			 HEAP_BESTSPACE_ENTRIES_SLOTID, recdes.length, area);
+  pgbuf_set_dirty (thread_p, page_watcher.pgptr, DONT_FREE);
+  pgbuf_ordered_unfix (thread_p, &page_watcher);
+
+  /* 3. map page k - 1, full, and its link to this page, in one redo-only record (see the note above) */
+  if (k > 0)
+    {
+      error = heap_bsmap_fix_own_map_page (thread_p, hfid, &prev_vpid, PGBUF_LATCH_WRITE, &prev_watcher);
+      if (error != NO_ERROR)
+	{
+	  goto orphan;
+	}
+      assert (!hdr_watcher->page_was_unfixed);
+      phdr = heap_bsmap_get_map_page_hdr (thread_p, prev_watcher.pgptr);
+      if (phdr == NULL)
+	{
+	  /* heap_bsmap_fix_own_map_page () checked it */
+	  assert_release (false);
+	  pgbuf_ordered_unfix (thread_p, &prev_watcher);
+	  error = ER_FAILED;
+	  goto orphan;
+	}
+      relink_vpid.volid = phdr->next_volid;
+      relink_vpid.pageid = phdr->next_pageid;
+      memcpy (area, phdr, heap_bsmap_page_record_length ());
+      phdr = (HEAP_BSMAP_PAGE_HDR *) area;
+      // *INDENT-OFF*
+      entries = (cubstorage::bestspace_map_entry *) (area + sizeof (HEAP_BSMAP_PAGE_HDR));
+      // *INDENT-ON*
+      first = (k - 1) * per_page;
+      num_sectors = map->num_sectors ();
+      for (i = 0; i < per_page && (std::size_t) (first + i) < num_sectors; i++)
+	{
+	  map->snapshot_sector ((std::size_t) (first + i), entries[i]);
+	}
+      /* the caller adds a page only when the map has more sectors than the pages hold, and the map never shrinks */
+      assert_release (i == per_page);
+      if (i != per_page)
+	{
+	  pgbuf_ordered_unfix (thread_p, &prev_watcher);
+	  error = ER_FAILED;
+	  goto orphan;
+	}
+      phdr->count = i;
+      phdr->next_volid = vpid.volid;
+      phdr->next_pageid = vpid.pageid;
+      error = heap_rv_bsmap_init_apply (thread_p, prev_watcher.pgptr, area, heap_bsmap_page_record_length ());
+      if (error == NO_ERROR)
+	{
+	  log_append_redo_data2 (thread_p, RVHF_BESTSPACE_MAP_INIT, &hfid->vfid, prev_watcher.pgptr,
+				 HEAP_BESTSPACE_ENTRIES_SLOTID, heap_bsmap_page_record_length (), area);
+	}
+      pgbuf_ordered_unfix (thread_p, &prev_watcher);
+      if (error != NO_ERROR)
+	{
+	  goto orphan;
+	}
+    }
+
+  /* 4. the header link, redo-only */
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      error = ER_FAILED;
+      goto orphan;
+    }
+  memset (&link, 0, sizeof (link));
+  link.target = HEAP_BSMAP_LINK_HEADER;
+  link.num_pages = k + 1;
+  link.flags = hdr->bsmap_flags | HEAP_BSMAP_FLAG_PAGES;
+  if (k == 0)
+    {
+      link.vpid.volid = vpid.volid;
+      link.vpid.pageid = vpid.pageid;
+    }
+  else
+    {
+      VPID_SET_NULL (&link.vpid);
+    }
+  error = heap_rv_bsmap_link_apply (thread_p, hdr_watcher->pgptr, &link);
+  if (error != NO_ERROR)
+    {
+      goto orphan;
+    }
+  log_append_redo_data2 (thread_p, RVHF_BESTSPACE_MAP_LINK, &hfid->vfid, hdr_watcher->pgptr,
+			 HEAP_HEADER_AND_CHAIN_SLOTID, sizeof (link), &link);
+  if (relink && !VPID_ISNULL (&relink_vpid))
+    {
+      /* the listed pages the load did not read are orphans now; they link to each other */
+      bestspace->set_orphan_suspect (relink_vpid);
+    }
+
+  /* 5. the layout in memory; the slot was reserved above, so this cannot fail */
+  appended = bestspace->map_append_page (vpid);
+  assert (appended);
+  if (appended)
+    {
+      return NO_ERROR;
+    }
+  error = ER_FAILED;
+
+orphan:
+  /* an orphan: in the chain, flagged BESTSPACE, not listed; the maintenance daemon frees it */
+  bestspace->set_orphan_suspect (vpid);
+  return error;
+}
+
+/*
+ * heap_bsmap_ensure_capacity () - add map pages until every sector of the in-memory map has a place on disk
+ *   return: NO_ERROR, or the error of a page fix that cost the caller a page it held (the caller must give up)
+ *   hdr_watcher(in): the heap header, write latched by the caller
+ *
+ * Note: other failures are not reported: the sectors stay unpersisted until the next allocation, the maintenance
+ *	 daemon or a load's sector check.
+ */
+static int
+heap_bsmap_ensure_capacity (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+			    cubstorage::bestspace * bestspace)
+{
+  const std::size_t per_page = (std::size_t) heap_bsmap_entries_per_page ();
+  int held, error = NO_ERROR;
+  bool check_interrupt;
+
+  if (bestspace->get_map ()->num_sectors () <= bestspace->map_capacity_sectors (per_page))
+    {
+      return NO_ERROR;
+    }
+
+  /* keep a statement cancel pending, and the caller's error */
+  held = pgbuf_get_hold_count (thread_p);
+  check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  er_stack_push ();
+  while (bestspace->get_map ()->num_sectors () > bestspace->map_capacity_sectors (per_page))
+    {
+      error = heap_bsmap_add_page (thread_p, hfid, hdr_watcher, bestspace);
+      if (error != NO_ERROR)
+	{
+	  if (pgbuf_get_hold_count (thread_p) >= held)
+	    {
+	      error = NO_ERROR;
+	    }
+	  break;
+	}
+    }
+  if (error == NO_ERROR)
+    {
+      er_stack_pop ();
+    }
+  else
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+  return error;
+}
+
+/*
+ * heap_bsmap_load_pages () - read the map pages of a heap into its map
+ *   return: NO_ERROR; an error (out of memory, or a fix that cost the caller a page) makes the caller give up
+ *   hdr_watcher(in): the heap header, write latched by the caller
+ *   pages(out): the map pages read, in order (malloc'd; NULL when none): the layout of the bestspace
+ *   unread(out): the first listed page not read (null when the load read the whole list)
+ *
+ * Note: a bad or unreadable page ends the load, and the next map page added orphans the unread pages. Entry i of map
+ *	 page p is sector p * per_page + i, and a page that is not full is the last one.
+ */
+static int
+heap_bsmap_load_pages (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+		       cubstorage::bestspace_map * map, VPID ** pages, std::size_t * num_pages, VPID * unread)
+{
+  const int per_page = heap_bsmap_entries_per_page ();
+  const int max_pages = (int) ((cubstorage::bestspace_map::MAX_SECTORS + per_page - 1) / per_page);
+  // *INDENT-OFF*
+  const cubstorage::bestspace_map_entry *entries;
+  // *INDENT-ON*
+  const HEAP_HDR_STATS *hdr;
+  const HEAP_BSMAP_PAGE_HDR *phdr;
+  PGBUF_WATCHER watcher;
+  VPID vpid, next_vpid;
+  int listed, p, i, count, held, error = NO_ERROR;
+  bool loaded;
+
+  *pages = NULL;
+  *num_pages = 0;
+  VPID_SET_NULL (unread);
+
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL || hdr->bsmap_num_pages <= 0 || VPID_ISNULL (&hdr->bsmap_first_vpid))
+    {
+      return NO_ERROR;
+    }
+  listed = MIN (hdr->bsmap_num_pages, max_pages);
+  vpid = hdr->bsmap_first_vpid;
+  *pages = (VPID *) malloc (listed * sizeof (VPID));
+  if (*pages == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (listed * sizeof (VPID)));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  for (p = 0; p < listed && !VPID_ISNULL (&vpid); p++)
+    {
+      *unread = vpid;
+      held = pgbuf_get_hold_count (thread_p);
+      PGBUF_INIT_WATCHER (&watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+      /* with lock timeout 0 a busy page ends the load early; nearly unreachable, as a writer of a listed map page holds
+       * this header's latch or works on a loaded map */
+      error = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, &watcher);
+      if (error != NO_ERROR)
+	{
+	  /* deallocated or unreadable; an error only if the fix cost the caller a page */
+	  if (pgbuf_get_hold_count (thread_p) >= held)
+	    {
+	      error = NO_ERROR;
+	    }
+	  break;
+	}
+      assert (!hdr_watcher->page_was_unfixed);
+
+      phdr = NULL;
+      if (heap_bsmap_is_own_map_page (thread_p, watcher.pgptr, hfid))
+	{
+	  phdr = heap_bsmap_get_map_page_hdr (thread_p, watcher.pgptr);
+	}
+      if (phdr == NULL)
+	{
+	  pgbuf_ordered_unfix (thread_p, &watcher);
+	  break;
+	}
+      // *INDENT-OFF*
+      entries = (const cubstorage::bestspace_map_entry *) ((const char *) phdr + sizeof (HEAP_BSMAP_PAGE_HDR));
+      // *INDENT-ON*
+      count = phdr->count;
+      next_vpid.volid = phdr->next_volid;
+      next_vpid.pageid = phdr->next_pageid;
+      loaded = true;
+      for (i = 0; i < count && loaded; i++)
+	{
+	  /* entry i of page p must become sector p * per_page + i: false for a duplicate key or out of memory */
+	  loaded = map->num_sectors () == (std::size_t) (p * per_page + i) && map->load_sector (entries[i]);
+	}
+      pgbuf_ordered_unfix (thread_p, &watcher);
+      if (!loaded)
+	{
+	  /* out of memory: give up, the next access loads again. Otherwise a duplicate key: the load ends here */
+	  if (map->needs_retry () && map->num_sectors () < cubstorage::bestspace_map::MAX_SECTORS)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, map->failed_alloc_bytes ());
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  break;
+	}
+
+      (*pages)[(*num_pages)++] = vpid;
+      VPID_SET_NULL (unread);
+      if (p + 1 < listed)
+	{
+	  *unread = next_vpid;
+	}
+      if (count < per_page)
+	{
+	  break;
+	}
+      vpid = next_vpid;
+    }
+
+  if (*num_pages == 0)
+    {
+      free_and_init (*pages);
+    }
+  return error;
+}
+
+/*
+ * heap_bsmap_add_missing_sectors () - add the sectors of the heap's file that the map does not have: their allocated
+ *				       pages UNVERIFIED, the others NOT_DATA
+ *
+ * Note: a sector is missing when the map never persisted it or the load ended early. Every sector of the file is
+ *	 looked up, as a count would not see a missing sector while the map keeps one that the file has emptied. The
+ *	 caller holds the heap header write latch, which keeps out set_resident () and layout changes;
+ *	 add_missing_sector () copes with feedback meanwhile. The file header is latched only conditionally:
+ *	 file_destroy () holds it while it fixes every page. A busy file header, a read error or out of memory sets
+ *	 needs_retry, for the maintenance daemon.
+ */
+static void
+heap_bsmap_add_missing_sectors (THREAD_ENTRY * thread_p, const HFID * hfid, cubstorage::bestspace_map * map)
+{
+  FILE_FTAB_COLLECTOR sectors = FILE_FTAB_COLLECTOR_INITIALIZER;
+  FILE_HEAP_SECTORS_STATE state = FILE_HEAP_SECTORS_BUSY;
+  FILE_PARTIAL_SECTOR *sector;
+  VPID hdr_vpid;
+  int n_file_sectors = 0, i, error;
+  bool check_interrupt;
+
+  hdr_vpid.volid = hfid->vfid.volid;
+  hdr_vpid.pageid = hfid->hpgid;
+
+  /* the table page fixes must not consume a statement cancel, and what a failure sets is dropped */
+  check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  er_stack_push ();
+  error = file_probe_heap_sectors (thread_p, &hfid->vfid, &hdr_vpid, &state, &n_file_sectors, &sectors);
+  if (error != NO_ERROR || state == FILE_HEAP_SECTORS_BUSY)
+    {
+      map->mark_needs_retry ();
+    }
+  else if (state == FILE_HEAP_SECTORS_COLLECTED)
+    {
+      for (i = 0; i < sectors.nsects; i++)
+	{
+	  sector = &sectors.partsect_ftab[i];
+	  if (!map->add_missing_sector (sector->vsid.volid, SECTOR_FIRST_PAGEID (sector->vsid.sectid),
+					sector->page_bitmap))
+	    {
+	      /* out of memory: needs_retry is set */
+	      assert (map->needs_retry ());
+	      break;
+	    }
+	}
+    }
+  if (sectors.partsect_ftab != NULL)
+    {
+      db_private_free_and_init (thread_p, sectors.partsect_ftab);
+    }
+  er_stack_pop ();
+  (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+}
+
+/*
+ * heap_bsmap_feed_latched () - put the free space of a page the caller holds latched into the map it is loading
+ *
+ * Note: a page whose code is the one read is skipped, since feedback () marks the sector persist-dirty.
+ */
+static void
+heap_bsmap_feed_latched (THREAD_ENTRY * thread_p, cubstorage::bestspace_map * map, PAGE_PTR pgptr)
+{
+  OID class_oid;
+  VPID *vpid;
+  std::uint8_t code, read_code;
+  bool resident;
+
+  if (!heap_bestspace_classify_page (thread_p, pgptr, &class_oid, &code))
+    {
+      return;
+    }
+  vpid = pgbuf_get_vpid_ptr (pgptr);
+  if (map->peek (vpid->volid, vpid->pageid, read_code, resident) && read_code == code)
+    {
+      return;
+    }
+  (void) map->feedback (vpid->volid, vpid->pageid, code);
+}
+
+typedef struct heap_bsmap_absorb_arg HEAP_BSMAP_ABSORB_ARG;
+struct heap_bsmap_absorb_arg
+{
+  std::uint64_t group;
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace;
+  // *INDENT-ON*
+};
+
+/*
+ * heap_bsmap_merge_pending_locked () - merge a heap's pending group into its loaded map (a take_group () callback)
+ *
+ * Note: a lost mark makes every page unverified first; the recorded codes are newer than anything lost, so they stay.
+ */
+// *INDENT-OFF*
+static void
+heap_bsmap_merge_pending_locked (HEAP_BSMAP_ABSORB_ARG * absorb, cubstorage::bestspace_sector_table::entry * list)
+{
+  cubstorage::bestspace_map *map = absorb->bestspace->get_map ();
+  cubstorage::bestspace_sector_table::entry *e;
+
+  if (cubstorage::bestspace_pending.is_lost (absorb->group, 0))
+    {
+      map->mark_all_unverified ();
+      cubstorage::bestspace_pending.clear_lost (absorb->group, 0);
+    }
+  for (e = list; e != NULL; e = e->next)
+    {
+      cubstorage::bestspace_map_entry image = { e->key, { e->codes[0], e->codes[1], e->codes[2], e->codes[3] } };
+
+      /* a sector that cannot be added (out of memory) is left to the map's retry, which adds it unverified */
+      (void) map->merge_sector (image, e->mask);
+    }
+}
+// *INDENT-ON*
+
+/*
+ * heap_bsmap_absorb_locked () - take_group () callback of the loader, run under the stripe lock of the heap's group
+ */
+// *INDENT-OFF*
+static void
+heap_bsmap_absorb_locked (cubstorage::bestspace_sector_table::entry * list, void *arg)
+{
+  HEAP_BSMAP_ABSORB_ARG *absorb = (HEAP_BSMAP_ABSORB_ARG *) arg;
+
+  heap_bsmap_merge_pending_locked (absorb, list);
+  absorb->bestspace->set_absorbed ();
+}
+// *INDENT-ON*
+
+/*
+ * heap_bsmap_absorb_pending () - merge the pending feedback into the just published map, then let feedback reach it
+ *
+ * Note: done under the group's stripe lock, which a writer takes to record into the pending table (see
+ *	 heap_bsmap_still_unloaded ()). No registry mutex or page latch is taken: the loader may hold pages.
+ */
+static void
+heap_bsmap_absorb_pending (THREAD_ENTRY * thread_p, const HFID * hfid, cubstorage::bestspace * bestspace)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_sector_table::entry *list;
+  // *INDENT-ON*
+  HEAP_BSMAP_ABSORB_ARG absorb;
+
+  absorb.group = heap_bsmap_group_key (&hfid->vfid);
+  absorb.bestspace = bestspace;
+  list = cubstorage::bestspace_pending.take_group (absorb.group, heap_bsmap_absorb_locked, &absorb);
+  cubstorage::bestspace_sector_table::free_list (list);
+}
+
+/*
+ * heap_bestspace_drop () - forget what the pending table holds for a heap file: its feedback and its lost mark
+ *
+ * Note: called with every bestspaces.destroy (); on a reuse, heap_reuse () feeds the emptied pages back after.
+ */
+void
+heap_bestspace_drop (const VFID * vfid)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_sector_table::entry *list;
+  // *INDENT-ON*
+  std::uint64_t group = heap_bsmap_group_key (vfid);
+
+  list = cubstorage::bestspace_pending.take_group (group);
+  cubstorage::bestspace_sector_table::free_list (list);
+  cubstorage::bestspace_pending.clear_lost (group, 0);
+}
+
+/*
+ * heap_bestspace_quiesce () - keep the bestspace upkeep away from a heap file the caller is about to latch whole
+ *   retire(in): the file is about to be destroyed: its bestspaces refuse the upkeep for good, and its pending
+ *		 feedback is forgotten
+ *
+ * Note: the upkeep holds no class lock and waits for heap pages and the file header under the heap header latch, so
+ *	 it could deadlock with file_destroy () or file_apply_tde_algorithm (), which latch the file header and then
+ *	 every page. Returns once the upkeep in progress has ended; none starts until heap_bestspace_end_quiesce (). The
+ *	 caller must hold no page of the heap. The checkpoint fails meanwhile if it has something to write for the file.
+ */
+void
+heap_bestspace_quiesce (const VFID * vfid, bool retire)
+{
+  cubstorage::bestspaces.quiesce (vfid, retire);
+  if (retire)
+    {
+      heap_bestspace_drop (vfid);
+    }
+}
+
+/*
+ * heap_bestspace_end_quiesce () - the end of heap_bestspace_quiesce ()
+ */
+void
+heap_bestspace_end_quiesce (const VFID * vfid)
+{
+  cubstorage::bestspaces.end_quiesce (vfid);
+}
+
+/*
+ * heap_bsmap_finalize_tables () - forget every bestspace and the pending table (SA mode may restart a database)
+ */
+static void
+heap_bsmap_finalize_tables (void)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_registry::pinned *pins = NULL;
+  // *INDENT-ON*
+  std::size_t num_pins = 0, i;
+
+  er_stack_push ();
+  if (cubstorage::bestspaces.pin_all (pins, num_pins) == NO_ERROR)
+    {
+      for (i = 0; i < num_pins; i++)
+	{
+	  cubstorage::bestspaces.destroy (&pins[i].hfid);
+	  heap_bestspace_drop (&pins[i].hfid.vfid);
+	}
+      cubstorage::bestspaces.unpin_all (pins, num_pins);
+    }
+  /* else out of memory for the pin array: the bestspaces stay until the process exits (the registry's destructor) */
+  er_stack_pop ();
+  cubstorage::bestspace_pending.clear ();
+}
+
+/*
+ * Checkpoint and shutdown writes of the bestspace maps: a. the pending table, each group under its heap's header write
+ * latch (merged into the map if the heap is loaded by now, else written to disk); b. the persist-dirty sectors of
+ * every loaded map. Both write only where the load reads and never create a map page: what has no place stays
+ * persist-dirty or pending. The redo records are logged after the checkpoint's flush, inside the range its recovery
+ * redoes. The writer holds no class lock: its work is background work on the file (bestspace_registry::begin_work ()).
+ */
+
+// *INDENT-OFF*
+typedef cubstorage::bestspace_sector_table::entry HEAP_BSMAP_PENDING;
+// *INDENT-ON*
+
+/*
+ * heap_bsmap_fix_header () - write latch the header page of a heap the caller holds no lock on (it may be gone)
+ *   return: NO_ERROR, with watcher->pgptr NULL when the page is not a heap header any more; or an error
+ *
+ * Note: not an ordered fix, which asserts on a page that is not a heap page; and the sector is checked first, as a fix
+ *	 in an unreserved sector asserts. The caller holds no page.
+ */
+static int
+heap_bsmap_fix_header (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * watcher)
+{
+  VPID vpid;
+  PAGE_PTR pgptr = NULL;
+  int error;
+
+  PGBUF_INIT_WATCHER (watcher, PGBUF_ORDERED_HEAP_HDR, hfid);
+  vpid.volid = hfid->vfid.volid;
+  vpid.pageid = hfid->hpgid;
+  error = pgbuf_fix_if_not_deallocated (thread_p, &vpid, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH, &pgptr);
+  if (error != NO_ERROR || pgptr == NULL)
+    {
+      /* or deallocated: the heap was destroyed */
+      return error;
+    }
+  if (pgbuf_get_page_ptype (thread_p, pgptr) != PAGE_HEAP || heap_bsmap_get_header (thread_p, pgptr) == NULL)
+    {
+      pgbuf_unfix_and_init (thread_p, pgptr);
+      return NO_ERROR;
+    }
+  pgbuf_attach_watcher (thread_p, pgptr, PGBUF_LATCH_WRITE, (HFID *) hfid, watcher);
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_wait_file_header () - read the file header of a heap, waiting for its latch, with no page latched
+ *   return: FOUND when it names the heap's header page; GONE when the file is gone or names another page; UNKNOWN when
+ *	     the caller holds a page, the read fails, or the file is being created
+ *
+ * Note: for a caller that found the file header busy under the heap header latch, released that latch, and has begun
+ *	 work on the file (bestspace_registry::begin_work ()). The wait holds nothing that a holder of the file header
+ *	 waits for: a destroy or a TDE change latches the file header and then every page of the file, but it quiesces
+ *	 the file first, which waits for that work. So once the file header names the page, the file stays until the
+ *	 work ends, and the caller latches the heap header again.
+ */
+static FILE_HEAP_HEADER_STATE
+heap_bsmap_wait_file_header (THREAD_ENTRY * thread_p, const HFID * hfid)
+{
+  FILE_HEAP_HEADER_STATE state;
+  VPID vpid;
+
+  if (pgbuf_get_hold_count (thread_p) != 0)
+    {
+      /* a page held across the wait could be one that the holder of the file header waits for */
+      return FILE_HEAP_HEADER_UNKNOWN;
+    }
+  if (file_probe_heap_header (thread_p, &hfid->vfid, PGBUF_UNCONDITIONAL_LATCH, &state, &vpid) != NO_ERROR)
+    {
+      return FILE_HEAP_HEADER_UNKNOWN;
+    }
+  if (state == FILE_HEAP_HEADER_FOUND && (vpid.volid != hfid->vfid.volid || vpid.pageid != hfid->hpgid))
+    {
+      return FILE_HEAP_HEADER_GONE;
+    }
+  return state;
+}
+
+/*
+ * heap_bsmap_fix_pinned_header () - write latch the header page of a pinned heap if it still heads that heap's file
+ *   return: NO_ERROR, with watcher->pgptr NULL when it is not or cannot be told now (*busy); or an error
+ *   wait(in): when the file header is busy, wait for it with the header page released (heap_bsmap_wait_file_header ());
+ *	       the caller has begun work on the file
+ *   busy(out): the file header could not be read (without waiting, when wait is false), and the bestspace is not
+ *		dropped
+ *
+ * Note: a bestspace can outlive its file, and the page may be another heap's header by now. Once the file header, read
+ *	 without waiting under the heap header latch, names this page, the file cannot go away while the latch is held.
+ *	 The checkpoint waits for a busy file header instead of failing: a parallel load can hold it most of the time.
+ */
+static int
+heap_bsmap_fix_pinned_header (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin,
+			      PGBUF_WATCHER * watcher, bool wait, bool * busy)
+{
+  FILE_HEAP_HEADER_STATE state;
+  VPID check_vpid;
+  int error;
+
+  *busy = false;
+  error = heap_bsmap_fix_header (thread_p, &pin->hfid, watcher);
+  if (error != NO_ERROR || watcher->pgptr == NULL)
+    {
+      return error;
+    }
+  if (!cubstorage::bestspaces.is_dropped (*pin))
+    {
+      (void) file_probe_heap_header (thread_p, &pin->hfid.vfid, PGBUF_CONDITIONAL_LATCH, &state, &check_vpid);
+      if (state == FILE_HEAP_HEADER_FOUND && check_vpid.volid == pin->hfid.vfid.volid
+	  && check_vpid.pageid == pin->hfid.hpgid)
+	{
+	  /* published and absorbed under this latch */
+	  assert (pin->entry->is_absorbed ());
+	  return NO_ERROR;
+	}
+      if (state == FILE_HEAP_HEADER_UNKNOWN && wait)
+	{
+	  pgbuf_ordered_unfix (thread_p, watcher);
+	  state = heap_bsmap_wait_file_header (thread_p, &pin->hfid);
+	  if (state == FILE_HEAP_HEADER_FOUND)
+	    {
+	      /* the file stays while the work lasts; the bestspace was published and absorbed under an earlier latch */
+	      error = heap_bsmap_fix_header (thread_p, &pin->hfid, watcher);
+	      assert (error != NO_ERROR || watcher->pgptr == NULL || pin->entry->is_absorbed ());
+	      return error;
+	    }
+	  *busy = state == FILE_HEAP_HEADER_UNKNOWN && !cubstorage::bestspaces.is_dropped (*pin);
+	  return NO_ERROR;
+	}
+      /* UNKNOWN: busy, unless dropped meanwhile. Otherwise a bestspace left behind */
+      *busy = state == FILE_HEAP_HEADER_UNKNOWN && !cubstorage::bestspaces.is_dropped (*pin);
+    }
+  pgbuf_ordered_unfix (thread_p, watcher);
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_write_items () - write map entries into a map page or into the heap header's inline entries, and log them
+ *   return: NO_ERROR; on an error (a page that is not what the caller checked) nothing is written
+ *   pgptr(in): the page, write latched: the heap header, or a map page of the heap (checked by the caller)
+ *   items(in): the entries with their indexes (inline slots for the header, entry indexes for a map page), in order
+ */
+static int
+heap_bsmap_write_items (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR pgptr, const HEAP_BSMAP_LOG_ITEM * items,
+			int count, bool is_header)
+{
+  int error;
+
+  assert (count > 0);
+  error = heap_rv_bsmap_entries_apply (thread_p, pgptr, items, count);
+  if (error != NO_ERROR)
+    {
+      /* the caller checked the page the way the redo does */
+      assert_release (false);
+      return error;
+    }
+  log_append_redo_data2 (thread_p, RVHF_BESTSPACE_MAP_ENTRIES, &hfid->vfid, pgptr,
+			 is_header ? HEAP_HEADER_AND_CHAIN_SLOTID : HEAP_BESTSPACE_ENTRIES_SLOTID,
+			 count * (int) sizeof (HEAP_BSMAP_LOG_ITEM), items);
+  return NO_ERROR;
+}
+
+/* pending entries of one group, by sector key */
+static int
+heap_bsmap_pending_cmp (const void *a, const void *b)
+{
+  const HEAP_BSMAP_PENDING *x = *(HEAP_BSMAP_PENDING * const *) a;
+  const HEAP_BSMAP_PENDING *y = *(HEAP_BSMAP_PENDING * const *) b;
+
+  return x->key < y->key ? -1 : (x->key > y->key ? 1 : 0);
+}
+
+/* the recorded pages of a pending entry over a persisted image of the same sector */
+static void
+heap_bsmap_merge_image (cubstorage::bestspace_map_entry * image, const HEAP_BSMAP_PENDING * e)
+{
+  std::uint64_t mask = e->mask;
+  std::size_t off;
+
+  while (mask != 0)
+    {
+      off = (std::size_t) bit64_count_trailing_zeros (mask);
+      mask &= mask - 1;
+      cubstorage::bestspace_map::entry_set_code (*image, off,
+						 (std::uint8_t) ((e->codes[off / 16] >> ((off % 16) * 4)) & 0xF));
+    }
+}
+
+/* a sector new to the disk: the pages not recorded are unverified (the map adds an unknown sector so too) */
+static void
+heap_bsmap_new_image (cubstorage::bestspace_map_entry * image, const HEAP_BSMAP_PENDING * e)
+{
+  image->key = e->key;
+  image->codes[0] = image->codes[1] = image->codes[2] = image->codes[3] = ~0ULL;
+  heap_bsmap_merge_image (image, e);
+}
+
+/* lost feedback: every page that is not NOT_DATA has to be verified again */
+static void
+heap_bsmap_image_all_unverified (cubstorage::bestspace_map_entry * image)
+{
+  for (std::size_t off = 0; off < cubstorage::bestspace_map::PAGES_PER_SECTOR; off++)
+    {
+      if (cubstorage::bestspace_map::entry_code (*image, off) != cubstorage::bestspace_map::CODE_NOT_DATA)
+	{
+	  cubstorage::bestspace_map::entry_set_code (*image, off, cubstorage::bestspace_map::CODE_UNVERIFIED);
+	}
+    }
+}
+
+/*
+ * heap_bsmap_inline_used () - how many inline slots of a heap header the load reads: from the first, up to an empty
+ *			        one or a key it has read already (load_sector () refuses a duplicate)
+ */
+static int
+heap_bsmap_inline_used (const HEAP_HDR_STATS * hdr)
+{
+  int used = 0;
+
+  while (used < (int) cubstorage::bestspace_map::INLINE_SECTORS && hdr->bsmap_inline[used].key != 0
+	 && (used == 0 || hdr->bsmap_inline[used].key != hdr->bsmap_inline[0].key))
+    {
+      used++;
+    }
+  return used;
+}
+
+/* the keys of the map pages read so far (heap_bsmap_write_unloaded ()): open addressing, at most half full. 0 marks
+ * an empty slot: a map key is never 0 */
+typedef struct heap_bsmap_key_set HEAP_BSMAP_KEY_SET;
+struct heap_bsmap_key_set
+{
+  // *INDENT-OFF*
+  std::uint64_t *slots;
+  // *INDENT-ON*
+  std::size_t capacity;		/* 0, or a power of two */
+  std::size_t count;
+};
+
+/* the slot a key probes first: the keys of a heap are mostly consecutive sectors, so the bits are mixed first */
+// *INDENT-OFF*
+static std::size_t
+// *INDENT-ON*
+heap_bsmap_key_set_home (std::uint64_t key, std::size_t capacity)
+{
+  key ^= key >> 33;
+  key *= 0xff51afd7ed558ccdULL;
+  key ^= key >> 33;
+  return (std::size_t) key & (capacity - 1);
+}
+
+/* false if the key is in the set already; the set has room for it (heap_bsmap_key_set_reserve ()) */
+static bool
+heap_bsmap_key_set_add (HEAP_BSMAP_KEY_SET * set, std::uint64_t key)
+{
+  std::size_t i;
+
+  assert (key != 0 && (set->count + 1) * 2 <= set->capacity);
+  for (i = heap_bsmap_key_set_home (key, set->capacity); set->slots[i] != 0; i = (i + 1) & (set->capacity - 1))
+    {
+      if (set->slots[i] == key)
+	{
+	  return false;
+	}
+    }
+  set->slots[i] = key;
+  set->count++;
+  return true;
+}
+
+/* room for n more keys; the slots grow by doubling, so all the adds cost time linear in the keys */
+static int
+heap_bsmap_key_set_reserve (HEAP_BSMAP_KEY_SET * set, std::size_t n)
+{
+  HEAP_BSMAP_KEY_SET grown;
+  std::size_t i;
+
+  if ((set->count + n) * 2 <= set->capacity)
+    {
+      return NO_ERROR;
+    }
+  grown.capacity = MAX (set->capacity, (std::size_t) 64);
+  while (grown.capacity < (set->count + n) * 2)
+    {
+      grown.capacity *= 2;
+    }
+  // *INDENT-OFF*
+  grown.slots = (std::uint64_t *) calloc (grown.capacity, sizeof (std::uint64_t));
+  // *INDENT-ON*
+  if (grown.slots == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, grown.capacity * sizeof (std::uint64_t));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  grown.count = 0;
+  for (i = 0; i < set->capacity; i++)
+    {
+      if (set->slots[i] != 0)
+	{
+	  (void) heap_bsmap_key_set_add (&grown, set->slots[i]);
+	}
+    }
+  if (set->slots != NULL)
+    {
+      free_and_init (set->slots);
+    }
+  *set = grown;
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_page_duplicate () - where the load stops in a map page: an entry whose key is 0 or was read before
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *   seen(in/out): the keys of the pages before; this page's keys before the stop are added (the walk ends at a stop)
+ *   dup(out): the index of the first entry the load does not read, or count
+ */
+static int
+heap_bsmap_page_duplicate (const cubstorage::bestspace_map_entry * entries, int count, HEAP_BSMAP_KEY_SET * seen,
+			   int *dup)
+{
+  int i, error;
+
+  *dup = count;
+  error = heap_bsmap_key_set_reserve (seen, (std::size_t) count);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  for (i = 0; i < count; i++)
+    {
+      if (entries[i].key == 0 || !heap_bsmap_key_set_add (seen, entries[i].key))
+	{
+	  *dup = i;
+	  break;
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
+ * heap_bsmap_pending_restore () - put taken entries back into the pending table, for the next checkpoint
+ *   lost(in): the group was marked lost when it was taken: mark it again
+ *
+ * Note: a page recorded again since the take keeps the newer code; an entry with no memory marks the group lost.
+ */
+static void
+heap_bsmap_pending_restore (std::uint64_t group, HEAP_BSMAP_PENDING ** items, std::size_t n, bool lost)
+{
+  for (std::size_t k = 0; k < n; k++)
+    {
+      if (items[k] != NULL
+	  && !cubstorage::bestspace_pending.restore_sector (group, items[k]->key, items[k]->codes, items[k]->mask))
+	{
+	  cubstorage::bestspace_pending.mark_lost (group, 0);
+	}
+    }
+  if (lost)
+    {
+      cubstorage::bestspace_pending.mark_lost (group, 0);
+    }
+}
+
+/*
+ * heap_bsmap_write_unloaded () - write the pending entries of an unloaded heap into its header or its map pages
+ *   return: error code (the caller puts every entry back)
+ *   hdr_watcher(in): its header, write latched: no load runs, and the layout on disk does not change
+ *   items(in): the entries taken from the group (sorted by key here); on success the ones written are set to NULL
+ *   lost(in): the group was marked lost: every page becomes unverified, except what the entries record
+ */
+static int
+heap_bsmap_write_unloaded (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+			   HEAP_BSMAP_PENDING ** items, std::size_t n, bool lost)
+{
+  const int per_page = heap_bsmap_entries_per_page ();
+  const int max_pages = (int) ((cubstorage::bestspace_map::MAX_SECTORS + per_page - 1) / per_page);
+  HEAP_HDR_STATS *hdr;
+  HEAP_BSMAP_LOG_ITEM *log_items = NULL;
+  HEAP_BSMAP_KEY_SET seen = { NULL, 0, 0 };
+  bool *placed = NULL;
+  std::size_t k, num_placed = 0;
+  int error = NO_ERROR, nlog, i, s, p, listed;
+
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      /* the caller checked it */
+      assert_release (false);
+      return ER_FAILED;
+    }
+  if (n > 1)
+    {
+      qsort (items, n, sizeof (*items), heap_bsmap_pending_cmp);
+    }
+  placed = (bool *) calloc (MAX (n, (std::size_t) 1), sizeof (bool));
+  if (placed == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) (MAX (n, (std::size_t) 1) * sizeof (bool)));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  if ((hdr->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0)
+    {
+      HEAP_BSMAP_LOG_ITEM inline_items[cubstorage::bestspace_map::INLINE_SECTORS];
+      bool touched[cubstorage::bestspace_map::INLINE_SECTORS] = { false };
+      int used = heap_bsmap_inline_used (hdr);
+
+      for (s = 0; s < used; s++)
+	{
+	  inline_items[s].entry = hdr->bsmap_inline[s];
+	  if (lost)
+	    {
+	      heap_bsmap_image_all_unverified (&inline_items[s].entry);
+	      touched[s] = true;
+	    }
+	}
+      for (k = 0; k < n; k++)
+	{
+	  for (s = 0; s < used && inline_items[s].entry.key != items[k]->key; s++)
+	    {
+	      ;
+	    }
+	  if (s < used)
+	    {
+	      heap_bsmap_merge_image (&inline_items[s].entry, items[k]);
+	    }
+	  else if (used < (int) cubstorage::bestspace_map::INLINE_SECTORS)
+	    {
+	      heap_bsmap_new_image (&inline_items[used++].entry, items[k]);
+	    }
+	  else
+	    {
+	      continue;
+	    }
+	  touched[s] = true;
+	  placed[k] = true;
+	}
+      for (s = 0, nlog = 0; s < used; s++)
+	{
+	  if (touched[s])
+	    {
+	      inline_items[nlog].entry = inline_items[s].entry;
+	      inline_items[nlog].index = s;
+	      inline_items[nlog].pad = 0;
+	      nlog++;
+	    }
+	}
+      if (nlog > 0)
+	{
+	  error = heap_bsmap_write_items (thread_p, hfid, hdr_watcher->pgptr, inline_items, nlog, true);
+	}
+    }
+  else
+    {
+      PGBUF_WATCHER watcher;
+      VPID vpid, next_vpid;
+      HEAP_BSMAP_PAGE_HDR *phdr;
+      // *INDENT-OFF*
+      cubstorage::bestspace_map_entry *entries;
+      // *INDENT-ON*
+      int count, dup;
+      bool is_last;
+
+      log_items = (HEAP_BSMAP_LOG_ITEM *) malloc (per_page * sizeof (HEAP_BSMAP_LOG_ITEM));
+      if (log_items == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) (per_page * sizeof (HEAP_BSMAP_LOG_ITEM)));
+	  goto end;
+	}
+      listed = MIN (hdr->bsmap_num_pages, max_pages);
+      vpid = hdr->bsmap_first_vpid;
+      for (p = 0; p < listed && !VPID_ISNULL (&vpid); p++)
+	{
+	  PGBUF_INIT_WATCHER (&watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+	  error = pgbuf_ordered_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_WRITE, &watcher);
+	  if (error != NO_ERROR)
+	    {
+	      if (error == ER_PB_BAD_PAGEID)
+		{
+		  /* deallocated: the list ends here, as for the load */
+		  error = NO_ERROR;
+		}
+	      break;
+	    }
+	  assert (!hdr_watcher->page_was_unfixed);
+	  phdr = NULL;
+	  if (heap_bsmap_is_own_map_page (thread_p, watcher.pgptr, hfid))
+	    {
+	      phdr = heap_bsmap_get_map_page_hdr (thread_p, watcher.pgptr);
+	    }
+	  if (phdr == NULL)
+	    {
+	      /* not a map page of this heap: the list ends here, as for the load */
+	      pgbuf_ordered_unfix (thread_p, &watcher);
+	      break;
+	    }
+	  // *INDENT-OFF*
+	  entries = (cubstorage::bestspace_map_entry *) ((char *) phdr + sizeof (HEAP_BSMAP_PAGE_HDR));
+	  // *INDENT-ON*
+	  count = phdr->count;
+	  next_vpid.volid = phdr->next_volid;
+	  next_vpid.pageid = phdr->next_pageid;
+	  /* the load stops after a page that is not full, and at a key it has read already */
+	  is_last = count < per_page;
+	  error = heap_bsmap_page_duplicate (entries, count, &seen, &dup);
+	  if (error != NO_ERROR)
+	    {
+	      pgbuf_ordered_unfix (thread_p, &watcher);
+	      break;
+	    }
+	  if (dup < count)
+	    {
+	      count = dup;
+	      is_last = true;
+	    }
+
+	  for (i = 0, nlog = 0; i < count; i++)
+	    {
+	      HEAP_BSMAP_PENDING probe, *probe_p = &probe, **hit = NULL;
+	      bool touched = false;
+
+	      log_items[nlog].entry = entries[i];
+	      if (lost)
+		{
+		  heap_bsmap_image_all_unverified (&log_items[nlog].entry);
+		  touched = true;
+		}
+	      if (n > 0)
+		{
+		  probe.key = entries[i].key;
+		  hit = (HEAP_BSMAP_PENDING **) bsearch (&probe_p, items, n, sizeof (*items), heap_bsmap_pending_cmp);
+		}
+	      if (hit != NULL)
+		{
+		  heap_bsmap_merge_image (&log_items[nlog].entry, *hit);
+		  if (!placed[hit - items])
+		    {
+		      placed[hit - items] = true;
+		      num_placed++;
+		    }
+		  touched = true;
+		}
+	      if (touched)
+		{
+		  log_items[nlog].index = i;
+		  log_items[nlog].pad = 0;
+		  nlog++;
+		}
+	    }
+	  /* a sector that no page has (every page is read by now) goes at the end of the last page, if the header lists
+	   * no page after it and the load reads the page to its end */
+	  if (is_last && dup == phdr->count && p == hdr->bsmap_num_pages - 1)
+	    {
+	      for (k = 0; k < n && count < per_page; k++)
+		{
+		  if (!placed[k])
+		    {
+		      heap_bsmap_new_image (&log_items[nlog].entry, items[k]);
+		      log_items[nlog].index = count++;
+		      log_items[nlog].pad = 0;
+		      nlog++;
+		      placed[k] = true;
+		      num_placed++;
+		    }
+		}
+	    }
+	  if (nlog > 0)
+	    {
+	      error = heap_bsmap_write_items (thread_p, hfid, watcher.pgptr, log_items, nlog, false);
+	    }
+	  pgbuf_ordered_unfix (thread_p, &watcher);
+	  if (error != NO_ERROR || is_last || (!lost && num_placed == n))
+	    {
+	      /* or nothing is left to write: the header latch is held no longer than needed */
+	      break;
+	    }
+	  vpid = next_vpid;
+	}
+    }
+
+  if (error == NO_ERROR)
+    {
+      for (k = 0; k < n; k++)
+	{
+	  if (placed[k])
+	    {
+	      items[k] = NULL;
+	    }
+	}
+    }
+
+end:
+  if (log_items != NULL)
+    {
+      free_and_init (log_items);
+    }
+  if (seen.slots != NULL)
+    {
+      free_and_init (seen.slots);
+    }
+  free_and_init (placed);
+  return error;
+}
+
+typedef struct heap_bsmap_take_arg HEAP_BSMAP_TAKE_ARG;
+struct heap_bsmap_take_arg
+{
+  std::uint64_t group;
+  bool lost;
+};
+
+/* take_group () callback for a heap whose map is not loaded: the lost mark is taken with the entries */
+static void
+heap_bsmap_take_unloaded_locked (HEAP_BSMAP_PENDING * list, void *arg)
+{
+  HEAP_BSMAP_TAKE_ARG *take = (HEAP_BSMAP_TAKE_ARG *) arg;
+
+  take->lost = cubstorage::bestspace_pending.is_lost (take->group, 0);
+  if (take->lost)
+    {
+      cubstorage::bestspace_pending.clear_lost (take->group, 0);
+    }
+}
+
+/* take_group () callback for a heap that is loaded: merged into its map like the loader's absorb */
+static void
+heap_bsmap_take_loaded_locked (HEAP_BSMAP_PENDING * list, void *arg)
+{
+  heap_bsmap_merge_pending_locked ((HEAP_BSMAP_ABSORB_ARG *) arg, list);
+}
+
+/*
+ * heap_bsmap_apply_group () - checkpoint step a for one group of the pending table
+ *   return: error code: the checkpoint fails, and the group is back in the table
+ *   busy(out): set when the error is only that the heap's upkeep is paused or its file header cannot be read
+ *
+ * Note: the file header is read again under the header latch, without waiting (a destroy latches it, then waits for
+ *	 the pages); when it is busy, again waiting, with the header latch released (heap_bsmap_wait_file_header ()).
+ *	 Once it names this page the file cannot go away, and a heap's group is dropped before its file is destroyed, so
+ *	 what is taken from the group is this heap's.
+ */
+static int
+heap_bsmap_apply_group (THREAD_ENTRY * thread_p, std::uint64_t group, bool * busy)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_registry::pinned pin;
+  cubstorage::bestspace_registry::work work;
+  // *INDENT-ON*
+  HEAP_BSMAP_PENDING *list = NULL, *e, **items = NULL;
+  HEAP_BSMAP_ABSORB_ARG absorb;
+  HEAP_BSMAP_TAKE_ARG take;
+  FILE_HEAP_HEADER_STATE state;
+  PGBUF_WATCHER hdr_watcher;
+  VPID hdr_vpid, check_vpid;
+  VFID vfid;
+  HFID hfid;
+  std::size_t n = 0, k;
+  int error = NO_ERROR;
+  bool working = false;
+
+  vfid.volid = (VOLID) ((group >> 32) - 1);
+  vfid.fileid = (FILEID) (group & 0xFFFFFFFFULL);
+  PGBUF_INIT_WATCHER (&hdr_watcher, PGBUF_ORDERED_HEAP_HDR, PGBUF_ORDERED_NULL_HFID);
+
+  /* emptied since it was listed: usually a dropped file, whose file header the probe would wait for */
+  if (!cubstorage::bestspace_pending.has_group (group))
+    {
+      return NO_ERROR;
+    }
+
+  /* a skipped heap leaves nothing behind (a deallocated page sets a warning) */
+  er_stack_push ();
+  error = file_probe_heap_header (thread_p, &vfid, PGBUF_UNCONDITIONAL_LATCH, &state, &hdr_vpid);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  if (state == FILE_HEAP_HEADER_GONE)
+    {
+      /* destroyed: what was recorded for it goes with it (the drop does this, unless the file id was reused) */
+      heap_bestspace_drop (&vfid);
+      goto end;
+    }
+  if (state == FILE_HEAP_HEADER_UNKNOWN)
+    {
+      /* being created: nothing can be pending for it yet */
+      goto end;
+    }
+
+  hfid.vfid = vfid;
+  hfid.hpgid = hdr_vpid.pageid;
+  if (!cubstorage::bestspaces.begin_work (&vfid, work))
+    {
+      if (cubstorage::bestspace_pending.has_group (group))
+	{
+	  er_log_debug (ARG_FILE_LINE, "heap_bsmap_apply_group: file %d|%d is quiesced, its pending group stays",
+			VFID_AS_ARGS (&vfid));
+	  error = ER_FAILED;
+	  *busy = true;
+	}
+      goto end;
+    }
+  working = true;
+  error = heap_bsmap_fix_header (thread_p, &hfid, &hdr_watcher);
+  if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
+    {
+      goto end;
+    }
+  (void) file_probe_heap_header (thread_p, &vfid, PGBUF_CONDITIONAL_LATCH, &state, &check_vpid);
+  if (state == FILE_HEAP_HEADER_UNKNOWN)
+    {
+      /* busy: wait for it with the header latch released, as the work begun above allows */
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+      state = heap_bsmap_wait_file_header (thread_p, &hfid);
+      if (state == FILE_HEAP_HEADER_FOUND)
+	{
+	  check_vpid = hdr_vpid;
+	  error = heap_bsmap_fix_header (thread_p, &hfid, &hdr_watcher);
+	  if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
+	    {
+	      goto end;
+	    }
+	}
+    }
+  if (state == FILE_HEAP_HEADER_UNKNOWN)
+    {
+      /* the file header could not be read, or the file is being created: a group with anything fails the checkpoint */
+      if (cubstorage::bestspace_pending.has_group (group))
+	{
+	  er_log_debug (ARG_FILE_LINE, "heap_bsmap_apply_group: file %d|%d cannot be checked, its pending group stays",
+			VFID_AS_ARGS (&vfid));
+	  error = ER_FAILED;
+	  *busy = true;
+	}
+      goto end;
+    }
+  if (state != FILE_HEAP_HEADER_FOUND || !VPID_EQ (&check_vpid, &hdr_vpid))
+    {
+      /* destroyed meanwhile, and the page may be another file's: the next checkpoint drops the group */
+      goto end;
+    }
+
+  if (cubstorage::bestspaces.pin (&hfid, pin))
+    {
+      /* loaded since, so absorbed under this latch: merge under the stripe lock (a dropped one is the destroyer's) */
+      if (!cubstorage::bestspaces.is_dropped (pin))
+	{
+	  assert (pin.entry->is_absorbed ());
+	  absorb.group = group;
+	  absorb.bestspace = pin.entry;
+	  list = cubstorage::bestspace_pending.take_group (group, heap_bsmap_take_loaded_locked, &absorb);
+	}
+      cubstorage::bestspaces.unpin (pin);
+      goto end;
+    }
+
+  /* not loaded, and no load starts under this latch; what writers record from now on is for the next checkpoint */
+  take.group = group;
+  take.lost = false;
+  list = cubstorage::bestspace_pending.take_group (group, heap_bsmap_take_unloaded_locked, &take);
+  for (e = list; e != NULL; e = e->next)
+    {
+      n++;
+    }
+  if (n == 0 && !take.lost)
+    {
+      goto end;
+    }
+  if (n > 0)
+    {
+      items = (HEAP_BSMAP_PENDING **) malloc (n * sizeof (*items));
+      if (items == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, n * sizeof (*items));
+	}
+      else
+	{
+	  for (e = list, k = 0; e != NULL; e = e->next)
+	    {
+	      items[k++] = e;
+	    }
+	}
+    }
+  if (error == NO_ERROR)
+    {
+      error = heap_bsmap_write_unloaded (thread_p, &hfid, &hdr_watcher, items, n, take.lost);
+    }
+  if (error == NO_ERROR)
+    {
+      /* what has no place on disk yet */
+      heap_bsmap_pending_restore (group, items, n, false);
+    }
+  else if (items != NULL)
+    {
+      heap_bsmap_pending_restore (group, items, n, take.lost);
+    }
+  else
+    {
+      for (e = list; e != NULL; e = e->next)
+	{
+	  if (!cubstorage::bestspace_pending.restore_sector (group, e->key, e->codes, e->mask))
+	    {
+	      cubstorage::bestspace_pending.mark_lost (group, 0);
+	    }
+	}
+      if (take.lost)
+	{
+	  cubstorage::bestspace_pending.mark_lost (group, 0);
+	}
+    }
+
+end:
+  if (hdr_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+    }
+  if (working)
+    {
+      cubstorage::bestspaces.end_work (work);
+    }
+  if (items != NULL)
+    {
+      free_and_init (items);
+    }
+  cubstorage::bestspace_sector_table::free_list (list);
+  if (error == NO_ERROR)
+    {
+      er_stack_pop ();
+    }
+  else
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  return error;
+}
+
+/*
+ * heap_bsmap_apply_pending () - checkpoint step a: each group of the pending table, taken under its heap's header latch
+ *   return: error code (the checkpoint fails)
+ *   busy(out): see heap_bsmap_apply_group ()
+ */
+static int
+heap_bsmap_apply_pending (THREAD_ENTRY * thread_p, bool * busy)
+{
+  // *INDENT-OFF*
+  std::uint64_t *groups = NULL;
+  // *INDENT-ON*
+  std::size_t count = 0, i;
+  int error = NO_ERROR;
+
+  if (!cubstorage::bestspace_pending.list_groups (groups, count))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      cubstorage::bestspace_pending.size () * sizeof (std::uint64_t));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  for (i = 0; i < count && error == NO_ERROR; i++)
+    {
+      error = heap_bsmap_apply_group (thread_p, groups[i], busy);
+    }
+  if (groups != NULL)
+    {
+      free_and_init (groups);
+    }
+  return error;
+}
+
+/*
+ * heap_bsmap_write_loaded_page () - write the persist-dirty sectors of one map page of a loaded map
+ *   return: error code; *stop when the page is not the one the layout says (nothing more is written)
+ *   end(in): one past the last sector to look at (at most first + entries per page)
+ *   taken(in/out): persist-dirty bits taken, by group: the ones written are cleared
+ *
+ * Note: entries from the page's count on are written along with a dirty one after them, so the entries in use have no
+ *	 gap. The snapshots are taken under the page latch, so the later of two writers writes the newer codes.
+ */
+static int
+heap_bsmap_write_loaded_page (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+			      cubstorage::bestspace_map * map, const VPID * vpid, std::size_t first, std::size_t end,
+			      std::uint64_t * taken, HEAP_BSMAP_LOG_ITEM * items, bool * stop)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_map_entry *entries;
+  // *INDENT-ON*
+  HEAP_BSMAP_PAGE_HDR *phdr = NULL;
+  PGBUF_WATCHER watcher;
+  std::size_t n, i, top = 0;
+  int error, count, nlog = 0;
+  bool any = false;
+
+  for (n = first; n < end; n++)
+    {
+      if ((taken[n / cubstorage::bestspace_map::FANOUT] & (1ULL << (n % cubstorage::bestspace_map::FANOUT))) != 0)
+	{
+	  any = true;
+	  top = n - first;
+	}
+    }
+  if (!any)
+    {
+      return NO_ERROR;
+    }
+
+  PGBUF_INIT_WATCHER (&watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  error = pgbuf_ordered_fix (thread_p, vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_WRITE, &watcher);
+  if (error != NO_ERROR)
+    {
+      if (error == ER_PB_BAD_PAGEID)
+	{
+	  *stop = true;
+	  return NO_ERROR;
+	}
+      return error;
+    }
+  assert (!hdr_watcher->page_was_unfixed);
+  if (heap_bsmap_is_own_map_page (thread_p, watcher.pgptr, hfid))
+    {
+      phdr = heap_bsmap_get_map_page_hdr (thread_p, watcher.pgptr);
+    }
+  if (phdr == NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &watcher);
+      *stop = true;
+      return NO_ERROR;
+    }
+  // *INDENT-OFF*
+  entries = (cubstorage::bestspace_map_entry *) ((char *) phdr + sizeof (HEAP_BSMAP_PAGE_HDR));
+  // *INDENT-ON*
+  count = phdr->count;
+
+  for (i = 0; i <= top; i++)
+    {
+      n = first + i;
+      if ((int) i < count
+	  && (taken[n / cubstorage::bestspace_map::FANOUT] & (1ULL << (n % cubstorage::bestspace_map::FANOUT))) == 0)
+	{
+	  continue;
+	}
+      items[nlog].index = (INT32) i;
+      items[nlog].pad = 0;
+      map->snapshot_sector (n, items[nlog].entry);
+      if ((int) i < count && entries[i].key != items[nlog].entry.key)
+	{
+	  /* the page does not hold the map's sector at this number: it is not this map's page any more */
+	  pgbuf_ordered_unfix (thread_p, &watcher);
+	  *stop = true;
+	  return NO_ERROR;
+	}
+      nlog++;
+    }
+  error = heap_bsmap_write_items (thread_p, hfid, watcher.pgptr, items, nlog, false);
+  pgbuf_ordered_unfix (thread_p, &watcher);
+  if (error == NO_ERROR)
+    {
+      for (n = first; n <= first + top; n++)
+	{
+	  taken[n / cubstorage::bestspace_map::FANOUT] &= ~(1ULL << (n % cubstorage::bestspace_map::FANOUT));
+	}
+    }
+  return error;
+}
+
+/*
+ * heap_bsmap_write_loaded_inline () - write the persist-dirty sectors of a loaded map whose layout is inline
+ *   return: error code; *stop when an inline entry in use is not the map's sector (nothing is written)
+ *   limit(in): the sectors that have a place (at most INLINE_SECTORS)
+ */
+static int
+heap_bsmap_write_loaded_inline (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher,
+				cubstorage::bestspace_map * map, std::size_t limit, std::uint64_t * taken, bool * stop)
+{
+  HEAP_BSMAP_LOG_ITEM items[cubstorage::bestspace_map::INLINE_SECTORS];
+  HEAP_HDR_STATS *hdr;
+  std::uint64_t bits = taken[0] & ((1ULL << limit) - 1);
+  int s, top = -1, used, nlog = 0, error;
+
+  if (bits == 0)
+    {
+      return NO_ERROR;
+    }
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      /* the caller checked it */
+      assert_release (false);
+      return ER_FAILED;
+    }
+  used = heap_bsmap_inline_used (hdr);
+  for (s = 0; s < (int) limit; s++)
+    {
+      if ((bits & (1ULL << s)) != 0)
+	{
+	  top = s;
+	}
+    }
+  for (s = 0; s <= top; s++)
+    {
+      if (s < used && (bits & (1ULL << s)) == 0)
+	{
+	  continue;
+	}
+      items[nlog].index = s;
+      items[nlog].pad = 0;
+      map->snapshot_sector ((std::size_t) s, items[nlog].entry);
+      if (s < used && hdr->bsmap_inline[s].key != items[nlog].entry.key)
+	{
+	  *stop = true;
+	  return NO_ERROR;
+	}
+      nlog++;
+    }
+  error = heap_bsmap_write_items (thread_p, hfid, hdr_watcher->pgptr, items, nlog, true);
+  if (error == NO_ERROR)
+    {
+      taken[0] &= ~((2ULL << top) - 1);
+    }
+  return error;
+}
+
+/*
+ * heap_bsmap_write_loaded () - checkpoint step b for one loaded map: publish what its shard slots know, then write
+ *				 its persist-dirty sectors that have a place on disk under the heap's header write latch
+ *   return: error code (the checkpoint fails; the bits not written are set again)
+ *   busy(out): set when the error is only that the heap's upkeep is paused or its file header cannot be read
+ *
+ * Note: no change is lost: a change sets the persist-dirty bit after the code, and the bits are taken before the
+ *	 codes are read under the page latch, so a later change sets its bit again. The header latch keeps the layout
+ *	 fixed and orders this against a drop or reuse. A quiesced file fails the checkpoint.
+ */
+static int
+heap_bsmap_write_loaded (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin, bool * busy)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_map *map = pin->entry->get_map ();
+  cubstorage::bestspace_registry::work work;
+  // *INDENT-ON*
+  const std::size_t per_page = (std::size_t) heap_bsmap_entries_per_page ();
+  const std::size_t fanout = cubstorage::bestspace_map::FANOUT;
+  HEAP_BSMAP_LOG_ITEM *items = NULL;
+  HEAP_HDR_STATS *hdr;
+  PGBUF_WATCHER hdr_watcher;
+  // *INDENT-OFF*
+  std::uint64_t *taken = NULL;
+  // *INDENT-ON*
+  std::size_t limit, num_groups = 0, g, p, num_pages, first;
+  VPID vpid;
+  int error = NO_ERROR;
+  bool is_inline, stop = false, header_busy, quiesced;
+
+  /* the slots' codes first: the slots are not restored after a restart. Before the header latch, as allocation takes
+   * it after the shard mark the publish takes (bestspace::publish_slot_codes ()) */
+  if (!cubstorage::bestspaces.is_dropped (*pin))
+    {
+      (void) pin->entry->publish_slot_codes ();
+    }
+  if (!map->any_persist_dirty ())
+    {
+      return NO_ERROR;
+    }
+  if (!cubstorage::bestspaces.begin_work (*pin, work, &quiesced))
+    {
+      if (quiesced)
+	{
+	  er_log_debug (ARG_FILE_LINE, "heap_bsmap_write_loaded: file %d|%d is quiesced, its map stays dirty",
+			VFID_AS_ARGS (&pin->hfid.vfid));
+	  *busy = true;
+	  return ER_FAILED;
+	}
+      return NO_ERROR;
+    }
+
+  er_stack_push ();
+  error = heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, true, &header_busy);
+  if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
+    {
+      if (header_busy)
+	{
+	  er_log_debug (ARG_FILE_LINE, "heap_bsmap_write_loaded: file %d|%d cannot be checked, its map stays dirty",
+			VFID_AS_ARGS (&pin->hfid.vfid));
+	  error = ER_FAILED;
+	  *busy = true;
+	}
+      /* otherwise gone, or a bestspace left behind: nothing to write */
+      goto end;
+    }
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher.pgptr);
+
+  is_inline = pin->entry->map_is_inline ();
+  num_pages = pin->entry->map_num_pages ();
+  assert (is_inline == ((hdr->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0));
+  limit = MIN (map->num_sectors (), pin->entry->map_capacity_sectors (per_page));
+  if (limit == 0)
+    {
+      goto end;
+    }
+  num_groups = (limit + fanout - 1) / fanout;
+  taken = (std::uint64_t *) malloc (num_groups * sizeof (std::uint64_t));
+  items = (HEAP_BSMAP_LOG_ITEM *) malloc (per_page * sizeof (HEAP_BSMAP_LOG_ITEM));
+  if (taken == NULL || items == NULL)
+    {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, num_groups * sizeof (std::uint64_t));
+      num_groups = 0;
+      goto end;
+    }
+  for (g = 0; g < num_groups; g++)
+    {
+      taken[g] = map->take_persist_dirty (g);
+    }
+  if (limit % fanout != 0)
+    {
+      /* the sectors past the capacity on disk stay dirty until the allocation path adds their map page */
+      std::uint64_t beyond = taken[num_groups - 1] & ~((1ULL << (limit % fanout)) - 1);
+
+      if (beyond != 0)
+	{
+	  map->put_back_persist_dirty (num_groups - 1, beyond);
+	  taken[num_groups - 1] &= ~beyond;
+	}
+    }
+
+  if (is_inline)
+    {
+      error = heap_bsmap_write_loaded_inline (thread_p, &pin->hfid, &hdr_watcher, map, limit, taken, &stop);
+    }
+  else
+    {
+      for (p = 0; p < num_pages && error == NO_ERROR && !stop; p++)
+	{
+	  first = p * per_page;
+	  if (first >= limit)
+	    {
+	      break;
+	    }
+	  if (!pin->entry->map_page_at (p, vpid, is_inline))
+	    {
+	      assert (false);
+	      break;
+	    }
+	  error = heap_bsmap_write_loaded_page (thread_p, &pin->hfid, &hdr_watcher, map, &vpid, first,
+						MIN (first + per_page, limit), taken, items, &stop);
+	}
+    }
+
+end:
+  for (g = 0; g < num_groups; g++)
+    {
+      if (taken[g] != 0)
+	{
+	  map->put_back_persist_dirty (g, taken[g]);
+	}
+    }
+  if (hdr_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+    }
+  cubstorage::bestspaces.end_work (work);
+  if (taken != NULL)
+    {
+      free_and_init (taken);
+    }
+  if (items != NULL)
+    {
+      free_and_init (items);
+    }
+  if (error == NO_ERROR)
+    {
+      er_stack_pop ();
+    }
+  else
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  return error;
+}
+
+/*
+ * heap_bsmap_pending_any () - the pending table holds an entry or a lost mark (true also when that cannot be told)
+ */
+static bool
+heap_bsmap_pending_any (void)
+{
+  // *INDENT-OFF*
+  std::uint64_t *groups = NULL;
+  // *INDENT-ON*
+  std::size_t count = 0;
+
+  if (cubstorage::bestspace_pending.size () > 0 || cubstorage::bestspace_pending.lost_all ())
+    {
+      return true;
+    }
+  if (!cubstorage::bestspace_pending.list_groups (groups, count))
+    {
+      return true;
+    }
+  if (groups != NULL)
+    {
+      free_and_init (groups);
+    }
+  return count > 0;
+}
+
+/*
+ * heap_bestspace_checkpoint () - write the bestspace maps: a. the pending table, b. the loaded maps
+ *   return: error code: the checkpoint fails, so the previous one stays valid
+ *   busy(out): set when the error is only that a heap's upkeep is paused or its file header cannot be read
+ *
+ * Note: logpb_checkpoint () calls it after the page flush; the shutdown calls it too, as log_final () does not
+ *	 checkpoint a clean shutdown. An error leaves what was not written persist-dirty or pending.
+ *	 log_final () checkpoints a shutdown that leaves 2PC loose ends, after it has reset the recovery phase to
+ *	 analysis (no other checkpoint runs in that phase): that checkpoint writes nothing, like a clean shutdown.
+ */
+int
+heap_bestspace_checkpoint (THREAD_ENTRY * thread_p, bool * busy)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_registry::pinned *pins = NULL;
+  // *INDENT-ON*
+  std::size_t num_pins = 0, i;
+  int error, tran_index;
+  bool check_interrupt;
+
+  *busy = false;
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  if (!LOG_ISRESTARTED () && log_Gl.rcv_phase == LOG_RECOVERY_ANALYSIS_PHASE)
+    {
+      /* log_final () at a shutdown with 2PC loose ends: the shutdown wrote the maps before it, as for any shutdown,
+       * and the system transactions are gone, so nothing can be logged now. Nor may this fail: logpb_checkpoint ()
+       * would then release the log critical section that log_final () holds */
+      return NO_ERROR;
+    }
+  if (!LOG_ISRESTARTED ())
+    {
+      /* the end of restart recovery: a write now would not be logged (no transaction is active before LOG_RESTARTED)
+       * but would be flushed. So this checkpoint fails while anything is pending, which keeps the redo point; the
+       * first checkpoint after the restart (log_run_deferred_restart_checkpoint ()) writes the groups */
+      assert (cubstorage::bestspaces.empty ());
+      if (heap_bsmap_pending_any ())
+	{
+	  char text[160];
+
+	  /* says why this "Checkpoint started" has no "Checkpoint finished" */
+	  snprintf (text, sizeof (text),
+		    "checkpoint at the end of restart recovery deferred: the bestspace feedback of "
+		    "%zu sectors waits for the first checkpoint after the restart",
+		    cubstorage::bestspace_pending.size ());
+	  heap_bsmap_log_text (ER_NOTIFICATION_SEVERITY, text);
+	  return ER_FAILED;
+	}
+      return NO_ERROR;
+    }
+
+  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, LOG_SYSTEM_TRAN_INDEX);
+  check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  er_stack_push ();
+
+  /* a: first, so that what it merges into loaded maps is written by b in this checkpoint */
+  error = heap_bsmap_apply_pending (thread_p, busy);
+
+  /* b: pinned, so that a drop meanwhile cannot free a bestspace being written (the registry mutex is not held) */
+  if (error == NO_ERROR)
+    {
+      error = cubstorage::bestspaces.pin_all (pins, num_pins);
+    }
+  for (i = 0; i < num_pins && error == NO_ERROR; i++)
+    {
+      error = heap_bsmap_write_loaded (thread_p, &pins[i], busy);
+    }
+  cubstorage::bestspaces.unpin_all (pins, num_pins);
+
+  if (error == NO_ERROR)
+    {
+      er_stack_pop ();
+    }
+  else
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, tran_index);
+  return error;
+}
+
+/*
+ * Upkeep of the loaded bestspace maps: once a second the maintenance daemon (SERVER_MODE) visits every loaded map and
+ * 1. runs the sector check again (needs_retry); 2. measures UNVERIFIED pages; 3. adds map pages for sectors
+ * added outside the allocation path; 4. frees orphan map pages, from failure hints or by a walk of the chain.
+ * Steps 1, 3 and the start of 4 hold the heap header write latch. Steps 2 and 4 read a bounded number of pages a
+ * round: step 2 latches pages only conditionally, and the hint following and the walk of step 4 hold no page while
+ * they wait for one, but freeing an orphan holds the heap header write latch while it waits for the orphan and the
+ * pages linked to it, in VPID order. The daemon holds no class lock: its work is background work on the file
+ * (bestspace_registry::begin_work ()), which whole-file latchers wait for.
+ */
+
+/*
+ * heap_bsmap_in_layout () - is the page one of the map pages of the bestspace's layout in memory
+ */
+static bool
+heap_bsmap_in_layout (cubstorage::bestspace * bestspace, const VPID * vpid)
+{
+  VPID page;
+  std::size_t i, n = bestspace->map_num_pages ();
+  bool is_inline;
+
+  for (i = 0; i < n; i++)
+    {
+      if (bestspace->map_page_at (i, page, is_inline) && VPID_EQ (&page, vpid))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * heap_bsmap_is_listed () - is the page in the heap's list of map pages as its header has it
+ *   return: true if it is, or if the list cannot be read to the end (a listed page is unreadable or not right)
+ *   hdr_watcher(in): the heap header, latched (write latched to free the page; checkdb's audit reads)
+ *
+ * Note: the list and the layout change only under the header write latch. The layout is the list or its first pages,
+ *	 so a layout as long as the list, from the same first page, is the list and no page is read.
+ */
+static bool
+heap_bsmap_is_listed (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER * hdr_watcher, const VPID * vpid,
+		      cubstorage::bestspace * bestspace, int *reads)
+{
+  const HEAP_HDR_STATS *hdr;
+  const HEAP_BSMAP_PAGE_HDR *phdr;
+  PGBUF_WATCHER watcher;
+  VPID list_vpid, first_vpid;
+  int p, num_pages;
+  bool readable, is_inline;
+
+  hdr = heap_bsmap_get_header (thread_p, hdr_watcher->pgptr);
+  if (hdr == NULL)
+    {
+      return true;
+    }
+  if ((hdr->bsmap_flags & HEAP_BSMAP_FLAG_PAGES) == 0)
+    {
+      return false;
+    }
+  num_pages = hdr->bsmap_num_pages;
+  list_vpid = hdr->bsmap_first_vpid;
+  if (bestspace != NULL && num_pages > 0 && (std::size_t) num_pages == bestspace->map_num_pages ()
+      && bestspace->map_page_at (0, first_vpid, is_inline) && !is_inline && VPID_EQ (&first_vpid, &list_vpid))
+    {
+      return heap_bsmap_in_layout (bestspace, vpid);
+    }
+  for (p = 0; p < num_pages && !VPID_ISNULL (&list_vpid); p++)
+    {
+      if (VPID_EQ (&list_vpid, vpid))
+	{
+	  return true;
+	}
+      if (p == num_pages - 1)
+	{
+	  break;
+	}
+      PGBUF_INIT_WATCHER (&watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+      (*reads)++;
+      if (pgbuf_ordered_fix (thread_p, &list_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, &watcher) != NO_ERROR)
+	{
+	  return true;
+	}
+      assert (!hdr_watcher->page_was_unfixed);
+      readable = heap_bsmap_is_own_map_page (thread_p, watcher.pgptr, hfid);
+      if (readable)
+	{
+	  phdr = heap_bsmap_get_map_page_hdr (thread_p, watcher.pgptr);
+	  list_vpid.volid = phdr->next_volid;
+	  list_vpid.pageid = phdr->next_pageid;
+	}
+      pgbuf_ordered_unfix (thread_p, &watcher);
+      if (!readable)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * heap_bsmap_page_in_file () - is the page an allocated page of the heap's file
+ *
+ * Note: the file header is latched only conditionally, so the caller may hold pages of the heap. A file table page
+ *	 is not in its sector's bitmap.
+ */
+static HEAP_BSMAP_IN_FILE_STATE
+heap_bsmap_page_in_file (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, int *reads)
+{
+  FILE_FTAB_COLLECTOR sectors = FILE_FTAB_COLLECTOR_INITIALIZER;
+  FILE_HEAP_SECTORS_STATE state;
+  HEAP_BSMAP_IN_FILE_STATE result = HEAP_BSMAP_IN_FILE_BUSY;
+  VPID hdr_vpid;
+  int n_file_sectors = 0, i;
+
+  hdr_vpid.volid = hfid->vfid.volid;
+  hdr_vpid.pageid = hfid->hpgid;
+  if (file_probe_heap_sectors (thread_p, &hfid->vfid, &hdr_vpid, &state, &n_file_sectors, &sectors) == NO_ERROR)
+    {
+      if (state == FILE_HEAP_SECTORS_COLLECTED)
+	{
+	  result = HEAP_BSMAP_NOT_IN_FILE;
+	  for (i = 0; i < sectors.nsects; i++)
+	    {
+	      if (sectors.partsect_ftab[i].vsid.volid == vpid->volid
+		  && sectors.partsect_ftab[i].vsid.sectid == SECTOR_FROM_PAGEID (vpid->pageid)
+		  && (sectors.partsect_ftab[i].page_bitmap & (1ULL << (vpid->pageid % DISK_SECTOR_NPAGES))) != 0)
+		{
+		  result = HEAP_BSMAP_IN_FILE;
+		  break;
+		}
+	    }
+	}
+      else if (state == FILE_HEAP_SECTORS_GONE)
+	{
+	  result = HEAP_BSMAP_NOT_IN_FILE;
+	}
+    }
+  *reads += 1 + (int) (((std::size_t) n_file_sectors * sizeof (FILE_PARTIAL_SECTOR) + DB_PAGESIZE - 1) / DB_PAGESIZE);
+  if (sectors.partsect_ftab != NULL)
+    {
+      db_private_free_and_init (thread_p, sectors.partsect_ftab);
+    }
+  return result;
+}
+
+/*
+ * heap_bsmap_orphan_kind () - is a latched page a map page of the heap, by its record or as a page that never got one
+ *
+ * Note: a page with no record is one whose add stopped, or whose server crashed, before the record went in.
+ */
+static HEAP_BSMAP_ORPHAN_KIND
+heap_bsmap_orphan_kind (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, const HFID * hfid)
+{
+  if (pgbuf_get_page_ptype (thread_p, pgptr) != PAGE_HEAP || !heap_page_is_bestspace (thread_p, pgptr))
+    {
+      return HEAP_BSMAP_NOT_ORPHAN;
+    }
+  if (heap_bsmap_is_own_map_page (thread_p, pgptr, hfid))
+    {
+      return HEAP_BSMAP_ORPHAN_RECORD;
+    }
+  return spage_number_of_records (pgptr) == 1 ? HEAP_BSMAP_ORPHAN_NO_RECORD : HEAP_BSMAP_NOT_ORPHAN;
+}
+
+/*
+ * heap_bsmap_free_orphan () - free an orphan map page: flagged BESTSPACE, in the heap's chain, not in its map list
+ *   return: NO_ERROR if the page was freed; ER_FAILED (no error set) if it is no orphan of the heap, or *busy
+ *   busy(out): may be NULL; true when it may be freed later (a scanner or a waiter on the page, or a busy latch)
+ *
+ * Note: removes the page as heap_remove_page_on_vacuum () does: the header, then the previous page, the page and the
+ *	 next page, write latched in VPID order; one system operation relinks the chain and the header and
+ *	 deallocates the page.
+ *	 Everything is checked again under the header latch, which every change of the chain and of the map-page list
+ *	 holds. A flagged page without a record is an orphan only if the file still owns it (no add is in progress).
+ *	 Like vacuum, it gives up if a scanner is about to fix the page or someone waits for it; the previous page is
+ *	 latched before its link changes, so a scan that read the old link already holds or has marked the page.
+ *	 The caller holds no page latch and keeps whole-file latchers (drop, TDE apply) away with a class lock or, for
+ *	 the daemon, bestspace_registry::begin_work ().
+ */
+int
+heap_bsmap_free_orphan (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, bool * busy)
+{
+  int reads = 0;
+
+  return heap_bsmap_free_orphan_internal (thread_p, hfid, vpid, NULL, &reads, busy);
+}
+
+/*
+ * heap_bsmap_free_orphan_internal () - heap_bsmap_free_orphan (), with the heap's loaded bestspace and the pages read
+ *   bestspace(in): the heap's loaded bestspace (its layout tells listed pages without reading the list), or NULL
+ */
+static int
+heap_bsmap_free_orphan_internal (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid,
+				 cubstorage::bestspace * bestspace, int *reads, bool * busy)
+{
+  PGBUF_WATCHER hdr_watcher, prev_watcher, page_watcher, next_watcher, *order[3], *tmp_watcher;
+  const VPID *order_vpid[3], *tmp_vpid;
+  FILE_HEAP_HEADER_STATE state;
+  HEAP_HDR_STATS *hdr, hdr_prev;
+  HEAP_CHAIN *chain, chain_prev;
+  LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+  PAGE_PTR pgptr = NULL;
+  VPID hdr_vpid, check_vpid, prev_vpid, next_vpid, vpid2;
+  HEAP_BSMAP_ORPHAN_KIND kind = HEAP_BSMAP_NOT_ORPHAN;
+  HEAP_BSMAP_IN_FILE_STATE in_file;
+  int n, i, j, error = ER_FAILED;
+  bool check_interrupt, prev_is_header, own, sysop = false, was_busy = false;
+
+  if (busy != NULL)
+    {
+      *busy = false;
+    }
+  hdr_vpid.volid = hfid->vfid.volid;
+  hdr_vpid.pageid = hfid->hpgid;
+  if (VPID_ISNULL (vpid) || VPID_EQ (vpid, &hdr_vpid))
+    {
+      return ER_FAILED;
+    }
+
+  PGBUF_INIT_WATCHER (&prev_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  PGBUF_INIT_WATCHER (&page_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  PGBUF_INIT_WATCHER (&next_watcher, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  /* a page fix here must not consume a statement cancel, and what a failure sets is dropped */
+  check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  er_stack_push ();
+
+  /* the header, still the heap header of the file (heap_bsmap_fix_pinned_header () has why without waiting) */
+  (*reads)++;
+  if (heap_bsmap_fix_header (thread_p, hfid, &hdr_watcher) != NO_ERROR)
+    {
+      was_busy = true;
+      goto end;
+    }
+  if (hdr_watcher.pgptr == NULL)
+    {
+      goto end;
+    }
+  (void) file_probe_heap_header (thread_p, &hfid->vfid, PGBUF_CONDITIONAL_LATCH, &state, &check_vpid);
+  if (state != FILE_HEAP_HEADER_FOUND || !VPID_EQ (&check_vpid, &hdr_vpid))
+    {
+      was_busy = state == FILE_HEAP_HEADER_UNKNOWN;
+      goto end;
+    }
+  if (heap_bsmap_is_listed (thread_p, hfid, &hdr_watcher, vpid, bestspace, reads))
+    {
+      goto end;
+    }
+
+  /* a plain fix: the page may be another file's by now, and an ordered fix asserts on a non-heap page */
+  (*reads)++;
+  if (pgbuf_fix_if_not_deallocated (thread_p, vpid, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH, &pgptr) != NO_ERROR)
+    {
+      was_busy = true;
+      goto end;
+    }
+  if (pgptr == NULL)
+    {
+      goto end;
+    }
+  kind = heap_bsmap_orphan_kind (thread_p, pgptr, hfid);
+  own = (kind != HEAP_BSMAP_NOT_ORPHAN && heap_vpid_prev (thread_p, hfid, pgptr, &prev_vpid) == NO_ERROR
+	 && heap_vpid_next (thread_p, hfid, pgptr, &next_vpid) == NO_ERROR);
+  pgbuf_unfix_and_init (thread_p, pgptr);
+  if (!own || VPID_ISNULL (&prev_vpid))
+    {
+      goto end;
+    }
+  if (kind == HEAP_BSMAP_ORPHAN_NO_RECORD)
+    {
+      in_file = heap_bsmap_page_in_file (thread_p, hfid, vpid, reads);
+      if (in_file != HEAP_BSMAP_IN_FILE)
+	{
+	  was_busy = in_file == HEAP_BSMAP_IN_FILE_BUSY;
+	  goto end;
+	}
+    }
+
+  /* in VPID order; the chain cannot change meanwhile, as its changes hold the header latch */
+  prev_is_header = VPID_EQ (&prev_vpid, &hdr_vpid);
+  n = 0;
+  if (!prev_is_header)
+    {
+      order[n] = &prev_watcher;
+      order_vpid[n++] = &prev_vpid;
+    }
+  order[n] = &page_watcher;
+  order_vpid[n++] = vpid;
+  if (!VPID_ISNULL (&next_vpid))
+    {
+      order[n] = &next_watcher;
+      order_vpid[n++] = &next_vpid;
+    }
+  for (i = 1; i < n; i++)
+    {
+      for (j = i; j > 0 && (order_vpid[j]->volid < order_vpid[j - 1]->volid
+			    || (order_vpid[j]->volid == order_vpid[j - 1]->volid
+				&& order_vpid[j]->pageid < order_vpid[j - 1]->pageid)); j--)
+	{
+	  tmp_watcher = order[j];
+	  order[j] = order[j - 1];
+	  order[j - 1] = tmp_watcher;
+	  tmp_vpid = order_vpid[j];
+	  order_vpid[j] = order_vpid[j - 1];
+	  order_vpid[j - 1] = tmp_vpid;
+	}
+    }
+  for (i = 0; i < n; i++)
+    {
+      (*reads)++;
+      if (pgbuf_ordered_fix (thread_p, order_vpid[i], OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_WRITE, order[i])
+	  != NO_ERROR)
+	{
+	  was_busy = true;
+	  goto end;
+	}
+      /* each fix comes after the pages held, in the order kept: none of them was released */
+      assert (!hdr_watcher.page_was_unfixed);
+      for (j = 0; j < i; j++)
+	{
+	  assert (!order[j]->page_was_unfixed);
+	}
+    }
+
+  /* the same page as read above, linked both ways, with nobody about to read it */
+  if (heap_bsmap_orphan_kind (thread_p, page_watcher.pgptr, hfid) != kind
+      || heap_vpid_prev (thread_p, hfid, page_watcher.pgptr, &vpid2) != NO_ERROR || !VPID_EQ (&vpid2, &prev_vpid)
+      || heap_vpid_next (thread_p, hfid, page_watcher.pgptr, &vpid2) != NO_ERROR || !VPID_EQ (&vpid2, &next_vpid))
+    {
+      goto end;
+    }
+  hdr = heap_get_header_stats_ptr (thread_p, hdr_watcher.pgptr);
+  if (hdr == NULL)
+    {
+      goto end;
+    }
+  if (prev_is_header)
+    {
+      if (!VPID_EQ (&hdr->next_vpid, vpid))
+	{
+	  goto end;
+	}
+    }
+  else if (pgbuf_get_page_ptype (thread_p, prev_watcher.pgptr) != PAGE_HEAP
+	   || heap_vpid_next (thread_p, hfid, prev_watcher.pgptr, &vpid2) != NO_ERROR || !VPID_EQ (&vpid2, vpid))
+    {
+      goto end;
+    }
+  if (next_watcher.pgptr != NULL
+      && (pgbuf_get_page_ptype (thread_p, next_watcher.pgptr) != PAGE_HEAP
+	  || heap_vpid_prev (thread_p, hfid, next_watcher.pgptr, &vpid2) != NO_ERROR || !VPID_EQ (&vpid2, vpid)))
+    {
+      goto end;
+    }
+  if (pgbuf_has_prevent_dealloc (page_watcher.pgptr) || pgbuf_has_any_waiters (page_watcher.pgptr))
+    {
+      was_busy = true;
+      goto end;
+    }
+
+  log_sysop_start (thread_p);
+  sysop = true;
+
+  addr.vfid = &hfid->vfid;
+  addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
+  if (prev_is_header || VPID_EQ (&hdr->last_vpid, vpid))
+    {
+      hdr_prev = *hdr;
+      if (prev_is_header)
+	{
+	  hdr->next_vpid = next_vpid;
+	}
+      if (VPID_EQ (&hdr->last_vpid, vpid))
+	{
+	  hdr->last_vpid = prev_vpid;
+	}
+      addr.pgptr = hdr_watcher.pgptr;
+      log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
+				&hdr_prev, hdr);
+      pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+    }
+  if (prev_watcher.pgptr != NULL)
+    {
+      chain = heap_get_chain_ptr (thread_p, prev_watcher.pgptr);
+      if (chain == NULL)
+	{
+	  goto end;
+	}
+      chain_prev = *chain;
+      chain->next_vpid = next_vpid;
+      addr.pgptr = prev_watcher.pgptr;
+      log_append_undoredo_data (thread_p, RVHF_CHAIN, &addr, sizeof (HEAP_CHAIN), sizeof (HEAP_CHAIN), &chain_prev,
+				chain);
+      pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+    }
+  if (next_watcher.pgptr != NULL)
+    {
+      chain = heap_get_chain_ptr (thread_p, next_watcher.pgptr);
+      if (chain == NULL)
+	{
+	  goto end;
+	}
+      chain_prev = *chain;
+      chain->prev_vpid = prev_vpid;
+      addr.pgptr = next_watcher.pgptr;
+      log_append_undoredo_data (thread_p, RVHF_CHAIN, &addr, sizeof (HEAP_CHAIN), sizeof (HEAP_CHAIN), &chain_prev,
+				chain);
+      pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+    }
+
+  /* the page is not data (NOT_DATA); an abort of the system operation measures the pages again (log_rollback_record) */
+  heap_bestspace_feedback (thread_p, hfid, page_watcher.pgptr);
+  pgbuf_ordered_unfix (thread_p, &page_watcher);
+  if (file_dealloc (thread_p, &hfid->vfid, vpid, FILE_HEAP) != NO_ERROR)
+    {
+      was_busy = true;
+      goto end;
+    }
+  log_sysop_commit (thread_p);
+  sysop = false;
+  error = NO_ERROR;
+
+end:
+  if (sysop)
+    {
+      log_sysop_abort (thread_p);
+    }
+  if (next_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &next_watcher);
+    }
+  if (page_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &page_watcher);
+    }
+  if (prev_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &prev_watcher);
+    }
+  if (hdr_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+    }
+  er_stack_pop ();
+  (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+  if (busy != NULL)
+    {
+      *busy = was_busy;
+    }
+  return error;
+}
+
+#if defined (SERVER_MODE)
+#define HEAP_BSMAP_DAEMON_BUDGET 256	/* pages a round may read over all heaps */
+#define HEAP_BSMAP_VERIFY_BATCH 64	/* UNVERIFIED pages taken from a map at a time */
+#define HEAP_BSMAP_FOLLOW_PAGES 16	/* pages a heap's hinted orphans may read a round once the budget is used up */
+#define HEAP_BSMAP_FOLLOW_SPARE 64	/* ... and all heaps' together */
+
+/*
+ * heap_bsmap_verify_pages () - step 2: measure a batch of UNVERIFIED pages of a heap and feed them back
+ *   return: the pages taken from the map (0: none left that is not resident, or the batch waits for a later round)
+ *   class_oid(in): the heap's class (the root class for the root, database parameter and TDE key heaps)
+ *
+ * Note: feedback under the page latch is ordered with every change of the page. Without a latch a page may be
+ *	 allocated meanwhile, so one that is not the heap's goes only through forget_unverified (). Only a page that the
+ *	 file table has allocated is fixed: the map lists a whole sector when it learns of it, also the pages the file
+ *	 has not allocated yet, and the disk image of such a page may be one that a destroyed file left, which a bulk
+ *	 destroy does not mark deallocated. Fixed, that image would look like a heap page and stay in the buffer, where the
+ *	 page's allocation finds it. The sectors also keep out the pages of the other files of the root class heaps.
+ */
+// *INDENT-OFF*
+static std::size_t
+// *INDENT-ON*
+heap_bsmap_verify_pages (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin, const OID * class_oid,
+			 int budget, int *used)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace = pin->entry;
+  cubstorage::bestspace_map *map = bestspace->get_map ();
+  cubstorage::bestspace_map_page pages[HEAP_BSMAP_VERIFY_BATCH];
+  // *INDENT-ON*
+  FILE_FTAB_COLLECTOR sectors = FILE_FTAB_COLLECTOR_INITIALIZER;
+  FILE_HEAP_SECTORS_STATE state;
+  FILE_PARTIAL_SECTOR key;
+  DISK_ISVALID isvalid;
+  PAGE_PTR pgptr;
+  VPID vpid, hdr_vpid;
+  OID page_class;
+  std::size_t count, i, cursor, max_count = (std::size_t) MIN (budget, HEAP_BSMAP_VERIFY_BATCH);
+  std::uint8_t code;
+  FILE_PARTIAL_SECTOR *sector;
+  int n_file_sectors;
+  bool deallocated, ours;
+
+  cursor = bestspace->m_verify_cursor;
+  count = map->next_unverified (bestspace->m_verify_cursor, pages, max_count);
+  if (count == 0 && cursor > 0)
+    {
+      cursor = bestspace->m_verify_cursor = 0;
+      count = map->next_unverified (bestspace->m_verify_cursor, pages, max_count);
+    }
+  if (count == 0)
+    {
+      /* none that is not resident (a shard holds it: its release writes a code) */
+      bestspace->m_verify_cursor = 0;
+      return 0;
+    }
+
+  hdr_vpid.volid = pin->hfid.vfid.volid;
+  hdr_vpid.pageid = pin->hfid.hpgid;
+  n_file_sectors = 0;
+  if (file_probe_heap_sectors (thread_p, &pin->hfid.vfid, &hdr_vpid, &state, &n_file_sectors, &sectors) != NO_ERROR
+      || state != FILE_HEAP_SECTORS_COLLECTED)
+    {
+      /* busy, or not this heap's file: the batch waits for a later round */
+      bestspace->m_verify_cursor = cursor;
+      count = 0;
+      goto end;
+    }
+  /* the file header and the file table pages, as heap_bsmap_page_in_file () counts them */
+  *used += 1 + (int) (((std::size_t) n_file_sectors * sizeof (FILE_PARTIAL_SECTOR) + DB_PAGESIZE - 1) / DB_PAGESIZE);
+  qsort (sectors.partsect_ftab, sectors.nsects, sizeof (*sectors.partsect_ftab), heap_bsmap_file_sector_cmp);
+
+  for (i = 0; i < count; i++)
+    {
+      vpid.volid = pages[i].volid;
+      vpid.pageid = pages[i].pageid;
+      key.vsid.volid = vpid.volid;
+      key.vsid.sectid = SECTOR_FROM_PAGEID (vpid.pageid);
+      sector = (FILE_PARTIAL_SECTOR *) bsearch (&key, sectors.partsect_ftab, sectors.nsects,
+						sizeof (*sectors.partsect_ftab), heap_bsmap_file_sector_cmp);
+      if (sector == NULL || (sector->page_bitmap & (1ULL << (vpid.pageid % DISK_SECTOR_NPAGES))) == 0)
+	{
+	  /* a page the file has not allocated (or a page of another file of the root class heaps) */
+	  (void) map->forget_unverified (vpid.volid, vpid.pageid);
+	  continue;
+	}
+
+      /* the sector first, as pgbuf_fix_if_not_deallocated () does: a fix in a sector that is not reserved asserts */
+      (*used)++;
+      isvalid = disk_is_page_sector_reserved (thread_p, vpid.volid, vpid.pageid);
+      if (isvalid == DISK_INVALID)
+	{
+	  (void) map->forget_unverified (vpid.volid, vpid.pageid);
+	  continue;
+	}
+      else if (isvalid != DISK_VALID)
+	{
+	  continue;
+	}
+      /* a conditional latch that fails sets no error: only what this fix sets is looked at */
+      er_stack_push ();
+      pgptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_CONDITIONAL_LATCH);
+      deallocated = pgptr == NULL && er_errid () == ER_PB_BAD_PAGEID;
+      er_stack_pop ();
+      if (pgptr == NULL)
+	{
+	  if (deallocated)
+	    {
+	      (void) map->forget_unverified (vpid.volid, vpid.pageid);
+	    }
+	  /* otherwise latched by someone else, or unreadable now: a later round */
+	  continue;
+	}
+      ours = heap_bestspace_classify_page (thread_p, pgptr, &page_class, &code) && OID_EQ (&page_class, class_oid);
+      if (ours)
+	{
+	  (void) map->feedback (vpid.volid, vpid.pageid, code);
+	}
+      else
+	{
+	  /* not a heap page (a file table page), or a page of another heap */
+	  (void) map->forget_unverified (vpid.volid, vpid.pageid);
+	}
+      pgbuf_unfix_and_init (thread_p, pgptr);
+    }
+
+end:
+  if (sectors.partsect_ftab != NULL)
+    {
+      db_private_free_and_init (thread_p, sectors.partsect_ftab);
+    }
+  return count;
+}
+
+/* heap_bsmap_daemon_free () results */
+typedef enum
+{
+  HEAP_BSMAP_FREED,
+  HEAP_BSMAP_FREE_LATER,	/* suspected again for the next round */
+  HEAP_BSMAP_FREE_NOT_ORPHAN	/* not an orphan of the heap (or not now: a listed page), left alone */
+} HEAP_BSMAP_FREE_RESULT;
+
+/*
+ * heap_bsmap_daemon_free () - free an orphan map page for the daemon (between begin_work () and end_work ())
+ *
+ * Note: a listed page is left alone: the map page add that unlists it hints it again.
+ */
+static HEAP_BSMAP_FREE_RESULT
+heap_bsmap_daemon_free (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin, const VPID * vpid,
+			int *reads)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_registry::work work;
+  // *INDENT-ON*
+  bool freed, busy = false;
+
+  if (!cubstorage::bestspaces.begin_work (*pin, work))
+    {
+      /* dropped, retired or quiesced: the suspicion stays (the daemon leaves a heap it may not work on alone) */
+      pin->entry->set_orphan_suspect (*vpid);
+      return HEAP_BSMAP_FREE_LATER;
+    }
+  freed = heap_bsmap_free_orphan_internal (thread_p, &pin->hfid, vpid, pin->entry, reads, &busy) == NO_ERROR;
+  cubstorage::bestspaces.end_work (work);
+  if (freed)
+    {
+      return HEAP_BSMAP_FREED;
+    }
+  if (busy)
+    {
+      pin->entry->set_orphan_suspect (*vpid);
+      return HEAP_BSMAP_FREE_LATER;
+    }
+  return HEAP_BSMAP_FREE_NOT_ORPHAN;
+}
+
+/*
+ * heap_bsmap_follow_orphans () - step 4: free the hinted orphan map pages and the ones they link to
+ *
+ * Note: heap_bsmap_free_orphan () checks each page again; the links may be stale, so the pages followed are bounded.
+ */
+static int
+heap_bsmap_follow_orphans (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin, int budget)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace = pin->entry;
+  // *INDENT-ON*
+  const std::size_t per_page = (std::size_t) heap_bsmap_entries_per_page ();
+  const std::size_t max_followed = (cubstorage::bestspace_map::MAX_SECTORS + per_page - 1) / per_page;
+  const HEAP_BSMAP_PAGE_HDR *phdr;
+  HEAP_BSMAP_ORPHAN_KIND kind;
+  PAGE_PTR pgptr;
+  VPID vpid, next_vpid;
+  int used = 0;
+  bool candidate;
+
+  while (used < budget && bestspace->m_orphan_num_follow > 0)
+    {
+      vpid = bestspace->m_orphan_follow[--bestspace->m_orphan_num_follow];
+      if (++bestspace->m_orphan_followed > max_followed)
+	{
+	  /* stale links that loop: leave the rest */
+	  bestspace->m_orphan_num_follow = 0;
+	  break;
+	}
+      pgptr = NULL;
+      candidate = false;
+      VPID_SET_NULL (&next_vpid);
+      used++;
+      if (pgbuf_fix_if_not_deallocated (thread_p, &vpid, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH, &pgptr)
+	  == NO_ERROR && pgptr != NULL)
+	{
+	  kind = heap_bsmap_orphan_kind (thread_p, pgptr, &pin->hfid);
+	  if (kind == HEAP_BSMAP_ORPHAN_RECORD)
+	    {
+	      phdr = heap_bsmap_get_map_page_hdr (thread_p, pgptr);
+	      next_vpid.volid = phdr->next_volid;
+	      next_vpid.pageid = phdr->next_pageid;
+	    }
+	  candidate = kind != HEAP_BSMAP_NOT_ORPHAN && !heap_bsmap_in_layout (bestspace, &vpid);
+	  pgbuf_unfix_and_init (thread_p, pgptr);
+	}
+      if (!candidate)
+	{
+	  /* freed already, not a map page of the heap, or one of the layout */
+	  continue;
+	}
+      if (heap_bsmap_daemon_free (thread_p, pin, &vpid, &used) != HEAP_BSMAP_FREE_NOT_ORPHAN
+	  && !VPID_ISNULL (&next_vpid))
+	{
+	  /* there is room: the page just taken left its slot. A page still listed links to listed ones: not followed */
+	  bestspace->m_orphan_follow[bestspace->m_orphan_num_follow++] = next_vpid;
+	}
+    }
+  return used;
+}
+
+/*
+ * heap_bsmap_walk_orphans () - step 4 without hints: walk on along the heap's chain and free the orphan map pages
+ *
+ * Note: no page is held between two steps: the next page must still link back to the previous one, else the walk
+ *	 starts again in a later round.
+ */
+static int
+heap_bsmap_walk_orphans (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin, int budget)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace = pin->entry;
+  // *INDENT-ON*
+  PAGE_PTR pgptr;
+  VPID vpid, prev_vpid, next_vpid, null_vpid;
+  int used = 0;
+  bool linked, candidate;
+
+  while (used < budget && !VPID_ISNULL (&bestspace->m_orphan_walk_next))
+    {
+      vpid = bestspace->m_orphan_walk_next;
+      pgptr = NULL;
+      linked = candidate = false;
+      used++;
+      if (pgbuf_fix_if_not_deallocated (thread_p, &vpid, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH, &pgptr)
+	  == NO_ERROR && pgptr != NULL)
+	{
+	  linked = (pgbuf_get_page_ptype (thread_p, pgptr) == PAGE_HEAP
+		    && heap_vpid_prev (thread_p, &pin->hfid, pgptr, &prev_vpid) == NO_ERROR
+		    && VPID_EQ (&prev_vpid, &bestspace->m_orphan_walk_prev)
+		    && heap_vpid_next (thread_p, &pin->hfid, pgptr, &next_vpid) == NO_ERROR);
+	  candidate = linked && heap_page_is_bestspace (thread_p, pgptr) && !heap_bsmap_in_layout (bestspace, &vpid);
+	  pgbuf_unfix_and_init (thread_p, pgptr);
+	}
+      if (!linked)
+	{
+	  /* the chain changed under the walk: again from the start */
+	  VPID_SET_NULL (&bestspace->m_orphan_walk_next);
+	  VPID_SET_NULL (&null_vpid);
+	  bestspace->set_orphan_suspect (null_vpid);
+	  return used;
+	}
+      if (candidate)
+	{
+	  if (heap_bsmap_daemon_free (thread_p, pin, &vpid, &used) != HEAP_BSMAP_FREED)
+	    {
+	      bestspace->m_orphan_walk_prev = vpid;
+	    }
+	  /* freed: the next page links back to the walk's previous page now */
+	}
+      else
+	{
+	  bestspace->m_orphan_walk_prev = vpid;
+	}
+      bestspace->m_orphan_walk_next = next_vpid;
+    }
+  return used;
+}
+
+/*
+ * heap_bsmap_work_left () - the heap has upkeep to do (a look without a latch)
+ */
+static bool
+heap_bsmap_work_left (cubstorage::bestspace * bestspace, std::size_t per_page)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_map *map = bestspace->get_map ();
+  // *INDENT-ON*
+
+  return (map->needs_retry () || map->num_sectors () > bestspace->map_capacity_sectors (per_page)
+	  || bestspace->orphan_suspect () || !VPID_ISNULL (&bestspace->m_orphan_walk_next)
+	  || bestspace->m_orphan_num_follow > 0 || map->num_unverified () > 0);
+}
+
+/*
+ * heap_bsmap_maintain () - one round of upkeep for one loaded heap (steps 1-4 of the upkeep comment above)
+ *   return: the pages read
+ *   budget(in): what is left of the round's budget (steps 2 and the walk read pages only while it is positive)
+ *   spare(in/out): what is left of the round's allowance for hinted orphans past the budget
+ *
+ * Note: step 1 clears needs_retry before the check; an allocation holds the header latch too, so no sector is added
+ *	 in between. Hinted orphans are read first, as a shutdown loses the hints.
+ */
+static int
+heap_bsmap_maintain (THREAD_ENTRY * thread_p, cubstorage::bestspace_registry::pinned * pin, int budget, int *spare)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace *bestspace = pin->entry;
+  cubstorage::bestspace_map *map = bestspace->get_map ();
+  cubstorage::bestspace_registry::work work;
+  // *INDENT-ON*
+  const std::size_t per_page = (std::size_t) heap_bsmap_entries_per_page ();
+  const HEAP_HDR_STATS *hdr;
+  PGBUF_WATCHER hdr_watcher;
+  OID class_oid;
+  VPID hints[cubstorage::bestspace::ORPHAN_HINTS], null_vpid;
+  std::size_t num_hints, i;
+  int used = 0, error, allowance, n;
+  bool retry, grow, orphan, walking, walk, check_interrupt, busy;
+
+  retry = map->needs_retry ();
+  grow = map->num_sectors () > bestspace->map_capacity_sectors (per_page);
+  orphan = bestspace->orphan_suspect ();
+  walking = !VPID_ISNULL (&bestspace->m_orphan_walk_next);
+  if (!retry && !grow && !orphan && !(bestspace->m_orphan_num_follow > 0 && (budget > 0 || *spare > 0))
+      && !((walking || map->num_unverified () > 0) && budget > 0))
+    {
+      return 0;
+    }
+
+  if (thread_p->get_system_tdes () == NULL)
+    {
+      /* map pages and orphans need system operations, which the system transaction itself may not run */
+      thread_p->claim_system_worker ();
+    }
+  if (!cubstorage::bestspaces.begin_work (*pin, work))
+    {
+      return 0;
+    }
+  check_interrupt = logtb_set_check_interrupt (thread_p, false);
+  er_stack_push ();
+
+  error = heap_bsmap_fix_pinned_header (thread_p, pin, &hdr_watcher, false, &busy);
+  if (error != NO_ERROR || hdr_watcher.pgptr == NULL)
+    {
+      /* the heap is gone, or a bestspace left behind; or its file header is busy now: a later round */
+      cubstorage::bestspaces.end_work (work);
+      goto end;
+    }
+  if (heap_get_class_oid_from_page (thread_p, hdr_watcher.pgptr, &class_oid) != NO_ERROR)
+    {
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+      cubstorage::bestspaces.end_work (work);
+      goto end;
+    }
+
+  /* 1. the sector check again */
+  if (retry)
+    {
+      map->clear_needs_retry ();
+      heap_bsmap_add_missing_sectors (thread_p, &pin->hfid, map);
+    }
+
+  /* 3. map pages for the sectors past the capacity on disk (the check above may have added some) */
+  if (map->num_sectors () > bestspace->map_capacity_sectors (per_page))
+    {
+      /* only the header is held, and it ranks first: no page of the caller can be lost */
+      error = heap_bsmap_ensure_capacity (thread_p, &pin->hfid, &hdr_watcher, bestspace);
+      assert (error == NO_ERROR);
+    }
+
+  /* 4. the orphans suspected since the last round */
+  if (bestspace->take_orphan_suspect (hints, num_hints, walk))
+    {
+      bestspace->m_orphan_followed = 0;
+      for (i = 0; i < num_hints; i++)
+	{
+	  if (bestspace->m_orphan_num_follow < cubstorage::bestspace::ORPHAN_HINTS)
+	    {
+	      bestspace->m_orphan_follow[bestspace->m_orphan_num_follow++] = hints[i];
+	    }
+	  else
+	    {
+	      walk = true;
+	    }
+	}
+      hdr = heap_bsmap_get_header (thread_p, hdr_watcher.pgptr);
+      if (walk && hdr == NULL)
+	{
+	  VPID_SET_NULL (&null_vpid);
+	  bestspace->set_orphan_suspect (null_vpid);
+	}
+      else if (walk)
+	{
+	  /* from the start, also when a walk is under way: the orphan may be behind it */
+	  bestspace->m_orphan_walk_prev = *pgbuf_get_vpid_ptr (hdr_watcher.pgptr);
+	  bestspace->m_orphan_walk_next = hdr->next_vpid;
+	  walking = !VPID_ISNULL (&bestspace->m_orphan_walk_next);
+	}
+    }
+  pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+  cubstorage::bestspaces.end_work (work);
+
+  /* 4. the hinted orphans first; the round's spare lets a heap read a few past the budget */
+  if (bestspace->m_orphan_num_follow > 0)
+    {
+      allowance = MAX (budget - used, MIN (HEAP_BSMAP_FOLLOW_PAGES, *spare));
+      n = heap_bsmap_follow_orphans (thread_p, pin, allowance);
+      if (n > MAX (budget - used, 0))
+	{
+	  *spare = MAX (*spare - (n - MAX (budget - used, 0)), 0);
+	}
+      used += n;
+    }
+  /* 2. UNVERIFIED pages while the budget lasts; each batch reads a page per page it takes, so this ends */
+  while (map->num_unverified () > 0 && budget - used > 0)
+    {
+      if (heap_bsmap_verify_pages (thread_p, pin, &class_oid, budget - used, &used) == 0)
+	{
+	  break;
+	}
+    }
+  /* 4. the walk, which reads the whole chain, last */
+  if (walking && budget - used > 0)
+    {
+      used += heap_bsmap_walk_orphans (thread_p, pin, budget - used);
+    }
+
+end:
+  er_stack_pop ();
+  (void) logtb_set_check_interrupt (thread_p, check_interrupt);
+  return used;
+}
+
+// *INDENT-OFF*
+static cubthread::daemon *heap_Bestspace_daemon = NULL;
+
+/* retires the system worker the daemon claimed (heap_bsmap_maintain ()) */
+class heap_bestspace_daemon_context_manager : public cubthread::daemon_entry_manager
+{
+  private:
+    void on_daemon_retire (cubthread::entry &context) final
+    {
+      if (context.get_system_tdes () != NULL)
+	{
+	  context.retire_system_worker ();
+	}
+    }
+};
+static heap_bestspace_daemon_context_manager *heap_Bestspace_daemon_context_manager = NULL;
+
+/* one round: every loaded map, pinned (no registry mutex while pages are read). A round is skipped while no map has
+ * had new work (bestspace_map::work_epoch ()) since a pass that left none */
+class heap_bestspace_daemon_task : public cubthread::entry_task
+{
+  public:
+    heap_bestspace_daemon_task ()
+      : m_round (0)
+      , m_idle (false)
+      , m_idle_epoch (0)
+    {
+    }
+
+    void execute (cubthread::entry &thread_ref) override
+    {
+      cubstorage::bestspace_registry::pinned *pins = NULL;
+      const std::size_t per_page = (std::size_t) heap_bsmap_entries_per_page ();
+      std::size_t num_pins = 0, k, i;
+      std::uint64_t epoch;
+      int budget = HEAP_BSMAP_DAEMON_BUDGET, spare = HEAP_BSMAP_FOLLOW_SPARE;
+      bool left = true;
+
+      if (!BO_IS_SERVER_RESTARTED () || !LOG_ISRESTARTED ())
+	{
+	  return;
+	}
+      /* read before the maps are looked at: a change after this moves it, and the next round looks */
+      epoch = cubstorage::bestspace_map::work_epoch ();
+      if (m_idle && epoch == m_idle_epoch)
+	{
+	  return;
+	}
+      er_stack_push ();
+      if (cubstorage::bestspaces.pin_all (pins, num_pins) == NO_ERROR)
+	{
+	  /* another heap first every round: a heap with much to measure does not keep the others waiting */
+	  left = false;
+	  for (k = 0; k < num_pins; k++)
+	    {
+	      i = (m_round + k) % num_pins;
+	      budget -= heap_bsmap_maintain (&thread_ref, &pins[i], budget, &spare);
+	      /* a heap the daemon may not work on does not keep it looking: the end of a quiesce moves the epoch */
+	      left = left || (heap_bsmap_work_left (pins[i].entry, per_page)
+			      && cubstorage::bestspaces.may_work (pins[i]));
+	    }
+	  m_round++;
+	  cubstorage::bestspaces.unpin_all (pins, num_pins);
+	}
+      /* else out of memory for the pin array: a later round */
+      er_stack_pop ();
+      m_idle = !left;
+      m_idle_epoch = epoch;
+    }
+
+  private:
+    std::size_t m_round;
+    bool m_idle;			/* the last pass left no work */
+    std::uint64_t m_idle_epoch;	/* the epoch read before that pass */
+};
+// *INDENT-ON*
+
+REGISTER_DAEMON (heap_bestspace_daemon);
+#endif /* SERVER_MODE */
+
+/*
+ * heap_bestspace_daemon_init () - start the bestspace maintenance daemon (SERVER_MODE; nothing in SA_MODE)
+ *
+ * Note: called after restart recovery. In SA_MODE the leftovers wait for the server's daemon, orphans for checkdb.
+ */
+void
+heap_bestspace_daemon_init (void)
+{
+#if defined (SERVER_MODE)
+  cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (1000));
+  // *INDENT-OFF*
+  heap_bestspace_daemon_task *task;
+  // *INDENT-ON*
+
+  assert (heap_Bestspace_daemon == NULL);
+  heap_Bestspace_daemon_context_manager = new heap_bestspace_daemon_context_manager ();
+  task = new heap_bestspace_daemon_task ();
+  heap_Bestspace_daemon = cubthread::get_manager ()->create_daemon (looper, task, "heap-bestspace",
+								    heap_Bestspace_daemon_context_manager);
+  if (heap_Bestspace_daemon == NULL)
+    {
+      /* no thread entry left: the maps work without the daemon */
+      assert (false);
+      delete task;
+      delete heap_Bestspace_daemon_context_manager;
+      heap_Bestspace_daemon_context_manager = NULL;
+    }
+#endif /* SERVER_MODE */
+}
+
+/*
+ * heap_bestspace_daemon_destroy () - stop the bestspace maintenance daemon (SERVER_MODE; nothing in SA_MODE)
+ *
+ * Note: called before the shutdown writes the maps and before log_final () retires its system worker. It stops
+ *	 between rounds, so none of its system operations is left open.
+ */
+void
+heap_bestspace_daemon_destroy (void)
+{
+#if defined (SERVER_MODE)
+  if (heap_Bestspace_daemon != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon (heap_Bestspace_daemon);
+      heap_Bestspace_daemon = NULL;
+    }
+  if (heap_Bestspace_daemon_context_manager != NULL)
+    {
+      delete heap_Bestspace_daemon_context_manager;
+      heap_Bestspace_daemon_context_manager = NULL;
+    }
+#endif /* SERVER_MODE */
 }
 
 /*
@@ -19404,32 +24328,7 @@ heap_rv_undo_insert (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   (void) spage_delete_for_recovery (thread_p, rcv->pgptr, slotid);
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  if (LOG_ISRESTARTED ())
-    {
-      HFID hfid = HFID_INITIALIZER;
-      OID class_oid = OID_INITIALIZER;
-
-      if (heap_get_class_oid_from_page (thread_p, rcv->pgptr, &class_oid) != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      bool found = false;
-
-      if (heap_get_class_info (thread_p, &class_oid, &hfid, NULL, &found) != NO_ERROR || !found)
-	{
-	  /* best-effort: on a real error or a class with no heap, just skip re-adding the best page. */
-	  goto end;
-	}
-      assert (!HFID_IS_NULL (&hfid));
-#if defined(CUBRID_DEBUG)
-      assert (heap_hfid_isvalid (&hfid) == DISK_VALID);
-#endif
-
-      heap_add_bestpage (thread_p, &hfid, rcv->pgptr);
-    }
-
-end:
+  /* the bestspace map hears about the freed slot from the runtime rollback hook in log_rollback_record () */
 
   return NO_ERROR;
 }
@@ -19903,7 +24802,8 @@ heap_rv_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
   else
     {
-      if (heap_update_physical (thread_p, rcv->pgptr, slotid, &recdes) != NO_ERROR)
+      /* NULL: the rollback hook and the restart recovery hooks report the page (heap_bestspace_is_heap_rcvindex ()) */
+      if (heap_update_physical (thread_p, NULL, rcv->pgptr, slotid, &recdes) != NO_ERROR)
 	{
 	  assert_release (false);
 	  return ER_FAILED;
@@ -20901,8 +25801,8 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 
 	      if (dest_prec == DB_DEFAULT_NUMERIC_PRECISION)
 		{
-		  /* this handles both ATT_CHG_TYPE_NUMERIC_PREC_INCR and SM_ATTR_CHG_WITH_ROW_UPDATE cases.
-		   * For float numeric, precision must be calculated accurately from the actual value.
+		  /* a fixed to float ALTER keeps its rows and does not come here. A rewrite that ends in a float
+		   * NUMERIC takes the digits of the value as its precision
 		   */
 		  value->dbvalue.data.num.header.precision =
 		    numeric_get_precision_digits (value->dbvalue.data.num.d.buf);
@@ -20911,8 +25811,8 @@ heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scanca
 		}
 	      else if (src_scale == dest_scale && src_prec < dest_prec)
 		{
-		  /* optimize ATT_CHG_TYPE_NUMERIC_PREC_INCR case: when numeric precision increases
-		   * with same scale, only update domain metadata (no value cast needed).
+		  /* an ALTER that only raises the precision keeps its rows and does not come here. A rewrite that
+		   * does the same needs no cast, only the domain changes
 		   */
 		  can_skip_cast = true;
 		}
@@ -21775,6 +26675,132 @@ cleanup:
   return (error == NO_ERROR) ? S_SUCCESS : S_ERROR;
 }
 
+/* the bestspace map columns, the last ones of 'show (all) heap capacity' (show_meta.c) */
+#define HEAP_CAPACITY_BSMAP_COLUMNS 4
+/* the varchar widths of Bestspace_pages_by_code and Bestspace_counters in show_meta.c: change both together */
+#define HEAP_CAPACITY_BSMAP_CODES_WIDTH 256
+#define HEAP_CAPACITY_BSMAP_COUNTERS_WIDTH 512
+/* the digits of the largest count (UINT64_MAX) */
+#define HEAP_CAPACITY_BSMAP_COUNT_DIGITS 20
+
+// *INDENT-OFF*
+/* the longest Bestspace_counters: "name:n" for every counter, one space between */
+static constexpr std::size_t
+heap_capacity_bsmap_counters_max_length ()
+{
+  std::size_t length = 0;
+
+  for (const char *name : cubstorage::bestspace_map::COUNTER_NAMES)
+    {
+      length += (length > 0 ? 1 : 0);
+      for (const char *c = name; *c != '\0'; c++)
+	{
+	  length++;
+	}
+      length += 1 + HEAP_CAPACITY_BSMAP_COUNT_DIGITS;
+    }
+  return length;
+}
+
+static_assert (heap_capacity_bsmap_counters_max_length () <= HEAP_CAPACITY_BSMAP_COUNTERS_WIDTH,
+	       "Bestspace_counters (show_meta.c) is too narrow for every counter");
+/* "0:n" to "8:n", "E:n" and "F:n", one space between */
+static_assert ((cubstorage::bestspace_map::CODE_MAX_TIER + 3) * (2 + HEAP_CAPACITY_BSMAP_COUNT_DIGITS)
+	       + (cubstorage::bestspace_map::CODE_MAX_TIER + 2) <= HEAP_CAPACITY_BSMAP_CODES_WIDTH,
+	       "Bestspace_pages_by_code (show_meta.c) is too narrow");
+// *INDENT-ON*
+
+/*
+ * heap_capacity_bsmap_columns () - the bestspace map columns of 'show (all) heap capacity'
+ *   return: NO_ERROR, or ER_code
+ *   out_values(out): Bestspace_map_pages, Bestspace_map_bytes, Bestspace_pages_by_code and Bestspace_counters
+ *
+ * Note: SHOW never loads a map (NULL in the last three columns when it is not in memory) and holds no page latch with
+ *	 a map lock. The map is read with atomic loads, so the numbers are not one snapshot.
+ */
+static int
+heap_capacity_bsmap_columns (THREAD_ENTRY * thread_p, const HFID * hfid, DB_VALUE ** out_values)
+{
+  // *INDENT-OFF*
+  cubstorage::bestspace_registry::pinned pin;
+  cubstorage::bestspace_map *map;
+  std::uint64_t codes[16];
+  std::uint64_t counters[cubstorage::bestspace_map::CNT_LAST];
+  // *INDENT-ON*
+  std::size_t bytes = 0;
+  PGBUF_WATCHER hdr_watcher;
+  VPID hdr_vpid;
+  HEAP_HDR_STATS *heap_hdr;
+  char buf[HEAP_CAPACITY_BSMAP_COUNTERS_WIDTH + 1];
+  int map_pages;
+  int length;
+  int code, i;
+  int error;
+
+  /* Bestspace_map_pages */
+  PGBUF_INIT_WATCHER (&hdr_watcher, PGBUF_ORDERED_HEAP_HDR, hfid);
+  hdr_vpid.volid = hfid->vfid.volid;
+  hdr_vpid.pageid = hfid->hpgid;
+  error = pgbuf_ordered_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, &hdr_watcher);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error;
+    }
+  heap_hdr = heap_get_header_stats_ptr (thread_p, hdr_watcher.pgptr);
+  if (heap_hdr == NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+  map_pages = heap_hdr->bsmap_num_pages;
+  pgbuf_ordered_unfix (thread_p, &hdr_watcher);
+
+  db_make_int (out_values[0], map_pages);
+
+  if (!cubstorage::bestspaces.pin (hfid, pin))
+    {
+      db_make_null (out_values[1]);
+      db_make_null (out_values[2]);
+      db_make_null (out_values[3]);
+      return NO_ERROR;
+    }
+  map = pin.entry->get_map ();
+  map->get_usage (bytes, counters);
+  map->count_codes (codes);
+  cubstorage::bestspaces.unpin (pin);
+
+  /* Bestspace_map_bytes */
+  db_make_bigint (out_values[1], (DB_BIGINT) bytes);
+
+  /* Bestspace_pages_by_code: the tiers 0 to 8, NOT_DATA (E) and UNVERIFIED (F) */
+  length = 0;
+  for (code = 0; code < 16; code++)
+    {
+      if (code > cubstorage::bestspace_map::CODE_MAX_TIER && code < cubstorage::bestspace_map::CODE_NOT_DATA)
+	{
+	  continue;
+	}
+      length += snprintf (buf + length, sizeof (buf) - length, "%s%X:%" PRIu64, (length > 0 ? " " : ""), code,
+			  codes[code]);
+    }
+  error = db_make_string_copy (out_values[2], buf);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* Bestspace_counters */
+  length = 0;
+  for (i = 0; i < cubstorage::bestspace_map::CNT_LAST; i++)
+    {
+      length += snprintf (buf + length, sizeof (buf) - length, "%s%s:%" PRIu64, (i > 0 ? " " : ""),
+			  cubstorage::bestspace_map::COUNTER_NAMES[i], counters[i]);
+    }
+  return db_make_string_copy (out_values[3], buf);
+}
+
 /*
  * heap_capacity_next_scan () - next scan function for
  *                              'show (all) heap capacity'
@@ -21918,6 +26944,19 @@ heap_capacity_next_scan (THREAD_ENTRY * thread_p, int cursor, DB_VALUE ** out_va
   db_make_int (out_values[idx], repr->fixed_length);
   idx++;
 
+  /* a client that does not know the bestspace map columns (the last ones) does not ask for them; the count comes
+   * from the client's XASL, so it is checked, not only asserted */
+  if (out_cnt >= idx + HEAP_CAPACITY_BSMAP_COLUMNS)
+    {
+      error = heap_capacity_bsmap_columns (thread_p, hfid_p, &out_values[idx]);
+      idx += HEAP_CAPACITY_BSMAP_COLUMNS;
+      if (error != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+    }
+
+  /* every column asked for, with or without the bestspace map columns */
   assert (idx == out_cnt);
 
 cleanup:
@@ -22295,7 +27334,7 @@ heap_get_record_info (THREAD_ENTRY * thread_p, const OID oid, RECDES * recdes, R
 
     case REC_BIGONE:
       /* Get the address of the content of the multiple page object */
-      COPY_OID (&forward_oid, (OID *) forward_recdes.data);
+      heap_fwd_record_get_oid (&forward_recdes, &forward_oid);
       pgbuf_ordered_unfix (thread_p, page_watcher);
 
       /* Now get the content of the multiple page object. */
@@ -23419,7 +28458,7 @@ heap_fix_forward_page (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context
       assert (context->home_recdes.data != NULL);
 
       /* cast home record as forward oid if no hint is provided */
-      forward_oid = *((OID *) context->home_recdes.data);
+      heap_fwd_record_get_oid (&context->home_recdes, &forward_oid);
     }
   else
     {
@@ -23469,14 +28508,17 @@ heap_fix_forward_page (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context
 static void
 heap_build_forwarding_recdes (RECDES * recdes_p, INT16 rec_type, OID * forward_oid)
 {
+  /* the record is the OID itself; a larger forwarding record needs a HEAP_FWD_RECORD_AREA here */
+  static_assert (HEAP_FWD_RECORD_SIZE == sizeof (OID), "forwarding record must be exactly one OID");
+
   assert (recdes_p != NULL);
   assert (forward_oid != NULL);
 
   recdes_p->type = rec_type;
   recdes_p->data = (char *) forward_oid;
 
-  recdes_p->length = sizeof (OID);
-  recdes_p->area_size = sizeof (OID);
+  recdes_p->length = HEAP_FWD_RECORD_SIZE;
+  recdes_p->area_size = HEAP_FWD_RECORD_SIZE;
 }
 
 /*
@@ -23884,7 +28926,7 @@ static int
 heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context,
 				    PGBUF_WATCHER * home_hint_p)
 {
-  int slot_count, slot_id, lk_result;
+  int slot_count, slot_id, lk_result = LK_GRANTED;
   LOCK lock;
   int error_code = NO_ERROR;
 
@@ -23894,6 +28936,7 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
   assert (context->recdes_p != NULL);
   assert (context->recdes_p->type != REC_NEWHOME);
 
+retry:
   if (home_hint_p == NULL)
     {
       bool hint_valid = false;
@@ -23903,7 +28946,7 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
       /* Rows of a batch INSERT mostly go to the same page,
        * so the page of this scan's previous insert is tried before the bestspace search, in six steps:
        *   1. the hint applies: a scan cache is given, it holds a hint, and no error is pending
-       *   2. the bestspace is looked up, and its candidate queue has no room for the row
+       *   2. the bestspace is looked up, and the map holds no page that a refill claims first for the row
        *   3. the hint page is fixed without waiting
        *   4. the page is checked like a bestspace candidate
        *   5. hit: the row is counted and the free space is recorded; miss: the record is corrected, the hint dropped
@@ -23921,9 +28964,10 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
 	  /* step 2: lookup only (NULL class_oid): heap_find_bestpage builds a missing bestspace */
 	  bestspace = heap_find_bestspace (thread_p, NULL, &context->hfid, NULL);
 	  if (bestspace != NULL
-	      /* the search takes reclaimed space from the candidate queue first;
-	       * the hint would skip it and fill its own page,
-	       * so a delete-and-reinsert loop would allocate new pages where the search reuses the reclaimed ones */
+	      /* the hint is used only while the map holds no page outside the shard slots of a higher tier than the
+	       * row's (of the top tier, for a row of the top tier), the pages a refill claims first. Otherwise the row
+	       * goes to the search, which hands out the pages of its shard slots and refills them from the map when none
+	       * fits. has_candidate () reads the map's hint bits; a stale bit only sends the row to the search */
 	      && !bestspace->has_candidate ((std::uint16_t)
 					    bestspace->get_needed_size (context->recdes_p->length + SPAGE_SLOT_SIZE)))
 	    {
@@ -23963,7 +29007,7 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
 		      /* the search charges its handout to the recorded free space; the hint does the same,
 		       * but only when the page changes tier, since the L2/L3 bitmaps index by tier.
 		       *
-		       * The L1 pre-filter and the candidate queue compare the exact value,
+		       * The L1 pre-filter compares the exact value,
 		       * so an entry left high within its tier costs one wasted page fix,
 		       * and the searcher that fixed the page writes back the measured value */
 		      std::uint16_t freespace_after = (std::uint16_t) (freespace - consume_size);
@@ -24125,17 +29169,42 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
 	  /* successfully locked! */
 	  return NO_ERROR;
 	}
+      else if (lk_result == LK_NOTGRANTED_DUE_TIMEOUT && slot_id == slot_count
+	       && context->home_page_watcher_p != home_hint_p)
+	{
+	  /* No other transaction holds a new slot: a thread of ours in the lock manager sleeps for a lock
+	   * (lock_group::enter ()). Wait for it with the page unfixed, then look for a slot again; the slot may be
+	   * gone by then, so the lock taken to wait is not kept. */
+	  pgbuf_ordered_unfix (thread_p, context->home_page_watcher_p);
+	  if (lock_object (thread_p, &context->res_oid, &context->class_oid, lock, LK_UNCOND_LOCK) != LK_GRANTED)
+	    {
+	      ASSERT_ERROR_AND_SET (error_code);
+	      OID_SET_NULL (&context->res_oid);
+	      return error_code;
+	    }
+	  lock_unlock_object_donot_move_to_non2pl (thread_p, &context->res_oid, &context->class_oid, lock);
+	  goto retry;
+	}
+      else if (lk_result == LK_NOTGRANTED_DUE_TIMEOUT && slot_id == slot_count)
+	{
+	  /* the same on the caller's hint page, which it keeps fixed to fill and log as a whole: fail as timed out */
+	  lock_group_set_error_for_own_wait (thread_p, &context->res_oid, lock);
+	  break;
+	}
       else if (lk_result != LK_NOTGRANTED_DUE_TIMEOUT)
 	{
 #if !defined(NDEBUG)
 	  if (lk_result == LK_NOTGRANTED_DUE_ABORTED)
 	    {
 	      LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
-	      assert (tdes->tran_abort_reason == TRAN_ABORT_DUE_ROLLBACK_ON_ESCALATION);
+	      /* or the lock_group entrance found the transaction aborting */
+	      assert (tdes->tran_abort_reason == TRAN_ABORT_DUE_ROLLBACK_ON_ESCALATION
+		      || er_errid () == ER_LK_UNILATERALLY_ABORTED);
 	    }
 	  else
 	    {
-	      assert (false);	/* unknown locking error */
+	      /* only the lock_group entrance fails a conditional request so: the transaction is interrupted */
+	      assert (er_errid () == ER_INTERRUPTED);
 	    }
 #endif
 	  break;		/* go to error case */
@@ -24152,7 +29221,8 @@ heap_get_insert_location_with_lock (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONT
     {
       context->home_page_watcher_p = NULL;
     }
-  assert (false);
+  assert (lk_result == LK_NOTGRANTED_DUE_ABORTED || lk_result == LK_NOTGRANTED_DUE_ERROR
+	  || (lk_result == LK_NOTGRANTED_DUE_TIMEOUT && er_errid () == ER_LK_OBJECT_TIMEOUT_SIMPLE_MSG));
   return ER_FAILED;
 }
 
@@ -24562,7 +29632,7 @@ heap_delete_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
     }
 
   /* MVCC info is in overflow page, we only keep and OID in home */
-  overflow_oid = *((OID *) context->home_recdes.data);
+  heap_fwd_record_get_oid (&context->home_recdes, &overflow_oid);
 
   /* reset overflow watcher rank */
   PGBUF_WATCHER_RESET_RANK (context->overflow_page_watcher_p, PGBUF_ORDERED_HEAP_OVERFLOW);
@@ -24744,7 +29814,7 @@ heap_delete_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
     }
 
   /* get forward oid */
-  forward_oid = *((OID *) context->home_recdes.data);
+  heap_fwd_record_get_oid (&context->home_recdes, &forward_oid);
 
   /* fix forward page */
   if (heap_fix_forward_page (thread_p, context, &forward_oid) != NO_ERROR)
@@ -25024,8 +30094,8 @@ heap_delete_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
 	  HEAP_PERF_TRACK_LOGGING (thread_p, context);
 
 	  /* update home record */
-	  rc = heap_update_physical (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid,
-				     &new_home_recdes);
+	  rc = heap_update_physical (thread_p, &context->hfid, context->home_page_watcher_p->pgptr,
+				     context->oid.slotid, &new_home_recdes);
 	  if (rc != NO_ERROR)
 	    {
 	      return rc;
@@ -25077,7 +30147,7 @@ heap_delete_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
 
 	  /* physical update of forward record */
 	  rc =
-	    heap_update_physical (thread_p, context->forward_page_watcher_p->pgptr, forward_oid.slotid,
+	    heap_update_physical (thread_p, &context->hfid, context->forward_page_watcher_p->pgptr, forward_oid.slotid,
 				  &new_forward_recdes);
 	  if (rc != NO_ERROR)
 	    {
@@ -25515,7 +30585,7 @@ heap_delete_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 
       /* update home page and check operation result */
       error_code =
-	heap_update_physical (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid,
+	heap_update_physical (thread_p, &context->hfid, context->home_page_watcher_p->pgptr, context->oid.slotid,
 			      home_page_updated_recdes);
       if (error_code != NO_ERROR)
 	{
@@ -25590,8 +30660,8 @@ heap_delete_physical (THREAD_ENTRY * thread_p, HFID * hfid_p, PAGE_PTR page_p, O
       return ER_FAILED;
     }
 
-  /* insert into bestspace cadidates */
-  heap_add_bestpage (thread_p, hfid_p, page_p);
+  /* tell the bestspace map the freed space while the page is latched */
+  heap_bestspace_feedback (thread_p, hfid_p, page_p);
 
   /* mark page as dirty */
   pgbuf_set_dirty (thread_p, page_p, DONT_FREE);
@@ -25690,7 +30760,7 @@ heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
     }
 
   /* read OID of overflow record */
-  context->ovf_oid = *((OID *) context->home_recdes.data);
+  heap_fwd_record_get_oid (&context->home_recdes, &context->ovf_oid);
 
   /* fix header page */
   error_code = heap_fix_header_page (thread_p, context);
@@ -25833,8 +30903,8 @@ heap_update_bigone (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, b
       heap_build_forwarding_recdes (&new_home_recdes, REC_RELOCATION, &newhome_oid);
 
       /* update home */
-      error_code = heap_update_physical (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid,
-					 &new_home_recdes);
+      error_code = heap_update_physical (thread_p, &context->hfid, context->home_page_watcher_p->pgptr,
+					 context->oid.slotid, &new_home_recdes);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -25918,7 +30988,7 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
     }
 
   /* get forward oid */
-  forward_oid = *((OID *) context->home_recdes.data);
+  heap_fwd_record_get_oid (&context->home_recdes, &forward_oid);
 
   /* fix forward page */
   rc = heap_fix_forward_page (thread_p, context, &forward_oid);
@@ -26090,7 +31160,8 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
 	}
 
       /* update home record */
-      rc = heap_update_physical (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid, &new_home_recdes);
+      rc = heap_update_physical (thread_p, &context->hfid, context->home_page_watcher_p->pgptr, context->oid.slotid,
+				 &new_home_recdes);
       if (rc != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -26185,7 +31256,7 @@ heap_update_relocation (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * contex
       HEAP_PERF_TRACK_LOGGING (thread_p, context);
 
       /* physical update of forward record */
-      rc = heap_update_physical (thread_p, context->forward_page_watcher_p->pgptr, forward_oid.slotid,
+      rc = heap_update_physical (thread_p, &context->hfid, context->forward_page_watcher_p->pgptr, forward_oid.slotid,
 				 context->recdes_p);
       if (rc != NO_ERROR)
 	{
@@ -26229,9 +31300,11 @@ exit:
  *   thread_p(in): thread entry
  *   context(in): operation context
  *   is_mvcc_op(in): type of operation (MVCC/non-MVCC)
+ *   serial_undo(in): NULL, or the undo serial_row_write_undo () built for a _db_serial row
  */
 static int
-heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op)
+heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, bool is_mvcc_op,
+		  const RECDES * serial_undo)
 {
   int error_code = NO_ERROR;
   RECDES forwarding_recdes;
@@ -26393,8 +31466,20 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
     }
 
   /* log home update */
-  heap_log_update_physical (thread_p, context->home_page_watcher_p->pgptr, &context->hfid.vfid, &context->oid,
-			    &context->home_recdes, home_page_updated_recdes_p, undo_rcvindex);
+  if (serial_undo != NULL && home_page_updated_recdes_p == context->recdes_p)
+    {
+      LOG_DATA_ADDR address (&context->hfid.vfid, context->home_page_watcher_p->pgptr, context->oid.slotid);
+
+      /* undo first: a crash keeps the redo only along with the undo before it, and a rollback, walking back,
+       * skips the redo and applies the undo. The redo has the form issuing logs, so replication reads it as before. */
+      log_append_undo_data (thread_p, RVHF_SERIAL_DDL_UPDATE_UNDO, &address, serial_undo->length, serial_undo->data);
+      log_append_redo_recdes (thread_p, RVHF_UPDATE, &address, home_page_updated_recdes_p);
+    }
+  else
+    {
+      heap_log_update_physical (thread_p, context->home_page_watcher_p->pgptr, &context->hfid.vfid, &context->oid,
+				&context->home_recdes, home_page_updated_recdes_p, undo_rcvindex);
+    }
 
   /* undo lsa for SUPPLEMENT_UPDATE : REC_HOME to REC_RELOCATION/BIGONE
    * if redo lsa is NULL , then append redo lsa :update REC_HOME to REC_HOME case */
@@ -26414,7 +31499,7 @@ heap_update_home (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, boo
 
   /* physical update of home record */
   error_code =
-    heap_update_physical (thread_p, context->home_page_watcher_p->pgptr, context->oid.slotid,
+    heap_update_physical (thread_p, &context->hfid, context->home_page_watcher_p->pgptr, context->oid.slotid,
 			  home_page_updated_recdes_p);
   if (error_code != NO_ERROR)
     {
@@ -26473,16 +31558,21 @@ exit:
 /*
  * heap_update_physical () - physically update a record
  *   thread_p(in): thread entry
+ *   hfid(in): the page's heap, or NULL when the caller reports the page itself (recovery functions)
  *   page_p(in): page where record is stored
  *   slot_id(in): slot where record is stored within page
  *   recdes_p(in): record descriptor of updated record
  *   returns: error code or NO_ERROR
+ *
+ * Note: a rewrite that frees space is fed to the bestspace map under the page latch, as a deletion is: vacuum never
+ *	 reports a non-MVCC update. A rewrite that takes space is not fed; a claim's check corrects the over-report.
  */
 static int
-heap_update_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, short slot_id, RECDES * recdes_p)
+heap_update_physical (THREAD_ENTRY * thread_p, const HFID * hfid, PAGE_PTR page_p, short slot_id, RECDES * recdes_p)
 {
   int scancode;
   INT16 old_record_type;
+  int free_before, free_after;
 
   /* check input */
   assert (page_p != NULL);
@@ -26491,6 +31581,7 @@ heap_update_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, short slot_id, R
 
   /* retrieve current record type */
   old_record_type = spage_get_record_type (page_p, slot_id);
+  free_before = spage_get_free_space_without_saving (thread_p, page_p);
 
   /* update home page and check operation result */
   scancode = spage_update (thread_p, page_p, slot_id, recdes_p);
@@ -26519,6 +31610,20 @@ heap_update_physical (THREAD_ENTRY * thread_p, PAGE_PTR page_p, short slot_id, R
   if (old_record_type != recdes_p->type)
     {
       spage_update_record_type (thread_p, page_p, slot_id, recdes_p->type);
+    }
+
+  /* tell the bestspace map the new tier while the page is latched: freed space, and space a grown record took (an MVCC
+   * delete adds its MVCCID to every record it deletes). A tier left too high makes every claim of the page fail its
+   * check until the page is fed back, and a refill whose claims all fail allocates new pages */
+  if (hfid != NULL)
+    {
+      free_after = spage_get_free_space_without_saving (thread_p, page_p);
+      if (free_after > free_before
+	  || (cubstorage::bestspace::code_of ((std::uint16_t) MIN (MAX (free_after, 0), DB_PAGESIZE))
+	      < cubstorage::bestspace::code_of ((std::uint16_t) MIN (MAX (free_before, 0), DB_PAGESIZE))))
+	{
+	  heap_bestspace_feedback (thread_p, hfid, page_p);
+	}
     }
 
   /* mark as dirty */
@@ -27144,6 +32249,8 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
   SERIAL_ROW_WRITE serial_write;
   record_descriptor serial_merged;
   RECDES serial_merged_recdes;
+  record_descriptor serial_undo;
+  const RECDES *serial_undo_p = NULL;
   RECDES *client_recdes_p = context->recdes_p;
 
   /*
@@ -27304,6 +32411,15 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	  serial_merged_recdes.type = context->recdes_p->type;
 	  context->recdes_p = &serial_merged_recdes;
 	}
+      rc = serial_row_write_undo (thread_p, &serial_write, &context->home_recdes, &serial_undo);
+      if (rc != NO_ERROR)
+	{
+	  goto exit;
+	}
+      if (serial_write.undo)
+	{
+	  serial_undo_p = &serial_undo.get_recdes ();
+	}
     }
 
   HEAP_PERF_TRACK_PREPARE (thread_p, context);
@@ -27345,7 +32461,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
       context->is_logical_old = false;
       [[fallthrough]];
     case REC_HOME:
-      rc = heap_update_home (thread_p, context, is_mvcc_op);
+      rc = heap_update_home (thread_p, context, is_mvcc_op, serial_undo_p);
       break;
 
     default:
@@ -28806,6 +33922,18 @@ heap_get_visible_version_from_log (THREAD_ENTRY * thread_p, RECDES * recdes, LOG
 	  scan_code = S_ERROR;
 	  goto end;
 	}
+      if (FI_INSERTED (FI_TEST_HEAP_PREV_VERSION_WALK_HOLD) && LSA_EQ (&process_lsa, previous_version_lsa)
+	  && scan_cache->mvcc_snapshot != &LOG_FIND_CURRENT_TDES (thread_p)->mvccinfo.snapshot)
+	{
+	  /* holds every walk under a snapshot other than the transaction snapshot, catalog reads among them, so that
+	   * a test can commit the writer of the newer versions between two judgments of one walk */
+	  int hold_seconds = 2;
+
+	  heap_prev_version_walk_release_pages (thread_p, &walk);
+	  er_log_debug (ARG_FILE_LINE, "fault injection: hold a non-transaction snapshot read at version %lld|%d",
+			LSA_AS_ARGS (&process_lsa));
+	  (void) FI_TEST_ARG (thread_p, FI_TEST_HEAP_PREV_VERSION_WALK_HOLD, &hold_seconds, FI_INIT_STATE);
+	}
       snapshot_res = scan_cache->mvcc_snapshot->snapshot_fnc (thread_p, &mvcc_header, scan_cache->mvcc_snapshot);
       if (snapshot_res == SNAPSHOT_SATISFIED)
 	{
@@ -28889,6 +34017,16 @@ heap_get_visible_version (THREAD_ENTRY * thread_p, const OID * oid, OID * class_
   heap_clean_get_context (thread_p, &context);
 
   return scan;
+}
+
+/*
+ * heap_is_deleted_by_other () - Has another transaction deleted this version, active or committed after a snapshot
+ *				 that still sees it?
+ */
+static bool
+heap_is_deleted_by_other (THREAD_ENTRY * thread_p, const MVCC_REC_HEADER * mvcc_header)
+{
+  return MVCC_IS_HEADER_DELID_VALID (mvcc_header) && !MVCC_IS_REC_DELETED_BY_ME (thread_p, mvcc_header);
 }
 
 /*
@@ -28989,6 +34127,7 @@ heap_scan_get_visible_version_impl (THREAD_ENTRY * thread_p, const OID * oid, OI
 
       if (shortcut_visible)
 	{
+	  scan_cache->last_version_unseen = heap_is_deleted_by_other (thread_p, &mvcc_header);
 	  if (ispeeking == PEEK)
 	    {
 	      /* recdes may point directly into the still-latched page */
@@ -29140,6 +34279,8 @@ heap_get_visible_version_internal (THREAD_ENTRY * thread_p, HEAP_GET_CONTEXT * c
       MVCC_SATISFIES_SNAPSHOT_RESULT snapshot_res;
 
       snapshot_res = mvcc_snapshot->snapshot_fnc (thread_p, &mvcc_header, mvcc_snapshot);
+      context->scan_cache->last_version_unseen = (snapshot_res == TOO_NEW_FOR_SNAPSHOT
+						  || heap_is_deleted_by_other (thread_p, &mvcc_header));
       if (snapshot_res == TOO_NEW_FOR_SNAPSHOT)
 	{
 	  /* current version is not visible, check previous versions from log and skip record get from heap.
@@ -29233,7 +34374,7 @@ heap_update_set_prev_version (THREAD_ENTRY * thread_p, const OID * oid, PGBUF_WA
     }
   else if (recdes.type == REC_RELOCATION)
     {
-      forward_oid = *((OID *) recdes.data);
+      heap_fwd_record_get_oid (&recdes, &forward_oid);
       VPID_GET_FROM_OID (&fwd_vpid, &forward_oid);
 
       /* the forward page should be already fixed */
@@ -29257,7 +34398,7 @@ heap_update_set_prev_version (THREAD_ENTRY * thread_p, const OID * oid, PGBUF_WA
     }
   else if (recdes.type == REC_BIGONE)
     {
-      forward_oid = *((OID *) recdes.data);
+      heap_fwd_record_get_oid (&recdes, &forward_oid);
 
       VPID_GET_FROM_OID (&fwd_vpid, &forward_oid);
       PGBUF_INIT_WATCHER (&overflow_pg_watcher, PGBUF_ORDERED_HEAP_NORMAL, PGBUF_ORDERED_NULL_HFID);
@@ -29334,9 +34475,10 @@ heap_rv_set_prev_version_if_null (THREAD_ENTRY * thread_p, const OID * oid, INT1
   version = recdes;
   if (slot_type == REC_HOME && (recdes.type == REC_RELOCATION || recdes.type == REC_BIGONE))
     {
-      OID fwd_oid = *(OID *) recdes.data;
+      OID fwd_oid;
       VPID fwd_vpid;
 
+      heap_fwd_record_get_oid (&recdes, &fwd_oid);
       VPID_GET_FROM_OID (&fwd_vpid, &fwd_oid);
       fwd_page = pgbuf_fix (thread_p, &fwd_vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
       if (fwd_page == NULL)
@@ -29417,9 +34559,15 @@ heap_rv_restore_prev_version (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, co
 	{
 	  heap_rv_set_prev_version_if_null (thread_p, &oid, REC_HOME, mvccid, lsa);
 	}
-      else if (old_home->type == REC_RELOCATION && OID_EQ ((OID *) old_home->data, &state->deleted_oid))
+      else if (old_home->type == REC_RELOCATION)
 	{
-	  heap_rv_set_prev_version_if_null (thread_p, &oid, REC_HOME, mvccid, &state->deleted_lsa);
+	  OID forward_oid;
+
+	  heap_fwd_record_get_oid (old_home, &forward_oid);
+	  if (OID_EQ (&forward_oid, &state->deleted_oid))
+	    {
+	      heap_rv_set_prev_version_if_null (thread_p, &oid, REC_HOME, mvccid, &state->deleted_lsa);
+	    }
 	}
       /* an update of a big record sets the lsa before logging the new version */
       break;
@@ -29927,8 +35075,10 @@ heap_alloc_new_page (THREAD_ENTRY * thread_p, HFID * hfid, OID class_oid, PGBUF_
 }
 
 int
-heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * new_page_vpids, PGBUF_WATCHER * new_pg_watcher)
+heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * new_page_vpids,
+		      PGBUF_WATCHER * new_pg_watcher, cubstorage::bestspace * bestspace)
 {
+  cubstorage::bestspace_map *map = (bestspace != NULL) ? bestspace->get_map () : NULL;
   PGBUF_WATCHER heap_hdr_watcher, last_pg_watcher;
   PGBUF_WATCHER page_watcher;
   HEAP_CHAIN new_page_chain, last_chain_prev;
@@ -30059,21 +35209,59 @@ heap_alloc_new_pages (THREAD_ENTRY * thread_p, HFID * hfid, int npages, VPID * n
   addr.pgptr = heap_hdr_watcher.pgptr;
   addr.vfid = &hfid->vfid;
   addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
-  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, sizeof (HEAP_HDR_STATS), sizeof (HEAP_HDR_STATS),
+  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
 			    &heap_hdr_prev, heap_hdr);
   pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
 
   log_sysop_commit (thread_p);
   is_sysop_started = false;
 
+  /* the new pages go to the caller's shard: register them while the header latch still serializes allocations, so
+   * a new sector enters the map here, and its place on disk (a map page) is made under the same latch */
+  if (map != NULL)
+    {
+      std::uint8_t code = cubstorage::bestspace::code_of ((std::uint16_t) heap_nonheader_page_capacity ());
+      std::uint8_t old_code;
+      bool resident;
+
+      for (i = 0; i < npages; i++)
+	{
+	  /* a resident page is still held by a claim that installed it after its removal (see
+	   * heap_bsmap_drop_removed_page ()) and keeps its old free space: drop it, or two slots hold the page. A claim
+	   * that installs it only after this drop costs space only */
+	  if (map->peek (new_page_vpids[i].volid, new_page_vpids[i].pageid, old_code, resident) && resident)
+	    {
+	      bestspace->drop_from_slots (new_page_vpids[i]);
+	    }
+	  (void) map->set_resident (new_page_vpids[i].volid, new_page_vpids[i].pageid, code);
+	}
+      /* an error here means a map page add cost the caller a page it held (the caller has to give up) */
+      error_code = heap_bsmap_ensure_capacity (thread_p, hfid, &heap_hdr_watcher, bestspace);
+    }
+
   pgbuf_ordered_unfix (thread_p, &heap_hdr_watcher);
   heap_hdr_watcher.pgptr = NULL;
 
-  new_pg_watcher->pgptr =
-    heap_scan_pb_latch_and_fetch (thread_p, &new_page_vpids[0], OLD_PAGE, PGBUF_LATCH_WRITE, NULL, new_pg_watcher);
-  if (new_pg_watcher->pgptr == NULL)
+  if (error_code == NO_ERROR)
     {
-      ASSERT_ERROR_AND_SET (error_code);
+      new_pg_watcher->pgptr =
+	heap_scan_pb_latch_and_fetch (thread_p, &new_page_vpids[0], OLD_PAGE, PGBUF_LATCH_WRITE, NULL, new_pg_watcher);
+      if (new_pg_watcher->pgptr == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	}
+    }
+  if (error_code != NO_ERROR)
+    {
+      /* the pages never reach the caller's shard: hand them back, or they stay resident and are never claimed */
+      if (map != NULL)
+	{
+	  for (i = 0; i < npages; i++)
+	    {
+	      map->release (new_page_vpids[i].volid, new_page_vpids[i].pageid,
+			    cubstorage::bestspace::code_of ((std::uint16_t) heap_nonheader_page_capacity ()), false);
+	    }
+	}
       return error_code;
     }
 
@@ -30110,7 +35298,13 @@ error:
 int
 heap_nonheader_page_capacity ()
 {
-  return spage_max_record_size () - sizeof (HEAP_CHAIN);
+  return heap_nonheader_page_capacity_for_page_size (DB_PAGESIZE);
+}
+
+static int
+heap_nonheader_page_capacity_for_page_size (PGLENGTH db_page_size)
+{
+  return spage_max_record_size_for_page_size (db_page_size) - sizeof (HEAP_CHAIN);
 }
 
 // *INDENT-OFF*
@@ -30680,6 +35874,9 @@ heap_mark_page_in_heap (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID *
   log_append_undoredo_data (thread_p, RVHF_UPDATE_PAGE_IN_HEAP_FLAG, &addr, 0, 0, NULL, NULL);
   pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
 
+  /* the page is data of its heap from now on: tell the bestspace map its free space before the latch is released */
+  heap_bestspace_feedback (thread_p, hfid, page_watcher->pgptr);
+
 cleanup:
   pgbuf_ordered_unfix_and_init (thread_p, page_watcher->pgptr, page_watcher);
   return error_code;
@@ -30753,7 +35950,7 @@ heap_update_and_log_header (THREAD_ENTRY * thread_p, const HFID * hfid, const PG
   addr.vfid = &hfid->vfid;
   addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
 
-  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, sizeof (HEAP_HDR_STATS), sizeof (HEAP_HDR_STATS),
+  log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
 			    &heap_hdr_prev, heap_hdr);
 
   // Set the page as dirty.
@@ -30938,6 +36135,31 @@ catch (const std::bad_alloc &)
 /* *INDENT-ON* */
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
+/* Exercise the existing selected-column writer with caller-controlled buffer bounds. No chains are
+ * inserted here: the reference is a test input, just as it is an already-inserted plan in production. */
+/* *INDENT-OFF* */
+SCAN_CODE
+bridge_heap_oos_write_inline (OR_BUF *buf, char **ptr_varvals, int offset_size, int header_size,
+                             const oos_chain_ref &ref, DB_BIGINT length)
+{
+  OR_ATTRIBUTE attribute = {};
+  attribute.domain = tp_domain_resolve_default (DB_TYPE_VARCHAR);
+  attribute.location = 0;
+  HEAP_ATTRVALUE value = {};
+  value.last_attrepr = &attribute;
+  db_make_string (&value.dbvalue, "selected");
+  HEAP_CACHE_ATTRINFO attr_info = {};
+  attr_info.values = &value;
+  heap_oos_column_plan plan;
+  plan.selected = true;
+  plan.oid = ref.head_oid;
+  plan.length = length;
+  plan.identity_stamp = ref.identity_stamp;
+  return heap_attrinfo_transform_variable_to_disk (NULL, &attr_info, buf, ptr_varvals, &plan, 0,
+                                                  offset_size, header_size, 0);
+}
+/* *INDENT-ON* */
+
 /*
  * bridge_heap_attrvalue_read_oos_inline () - Unit-test seam exposing the static
  *   inline-OOS reader so unit_tests/oos can drive corrupt-header paths and

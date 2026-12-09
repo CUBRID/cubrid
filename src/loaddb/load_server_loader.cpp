@@ -402,8 +402,9 @@ namespace cubload
 	return;
       }
 
-    // Load workers borrow the session transaction's locks. Acquire destination
-    // BU locks here, before any worker routes a row to a child heap.
+    // Load workers borrow the session transaction's locks. For a partitioned class, acquire BU locks on its
+    // partitions here. A partition has no partitions of its own, so nothing is locked here when it is loaded.
+    // finish_line () rejects rows for a partitioned class (-1395), so no row is inserted into these partitions.
     if (attrinfo.last_classrepr->has_partition_info)
       {
 	OR_PARTITION *parts = nullptr;
@@ -628,7 +629,6 @@ namespace cubload
     , m_db_values ()
     , m_recdes_collected ()
     , m_retained_bytes (0)
-    , m_pruning_type (DB_NOT_PARTITIONED_CLASS)
     , m_scancache_started (false)
     , m_scancache ()
     , m_pcontext ()
@@ -767,6 +767,119 @@ namespace cubload
       }
   }
 
+  /*
+   * process_binary_line - load one row of a binary section
+   *    row(in): the row, as the scanner took it out of the object file
+   * Note:
+   *    The counterpart of process_line () for a row unloaddb --data-format wrote. The columns of
+   *    the row are taken in the order of the attributes, the way the constants of a text line are,
+   *    and the errors are reported the same way.
+   *
+   *    A row that does not follow the layout of a binary section stops where the layout was lost:
+   *    the columns behind that point cannot be told apart, so the row fails with that one error.
+   */
+  void
+  server_object_loader::process_binary_line (const string_type *row)
+  {
+    if (m_session.is_failed ())
+      {
+	return;
+      }
+
+    if (m_session.get_args ().syntax_check)
+      {
+	++m_rows;
+      }
+
+    std::size_t attr_index = 0;
+    std::size_t attr_size = m_class_entry->get_attributes_size ();
+    binary_row_reader reader (row->val, row->size,
+			      m_thread_ref->m_loaddb_driver->get_scanner ().get_format_version ());
+
+    if (reader.has_more () && attr_size == 0)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_NO_CLASS_OR_NO_ATTRIBUTE, 0);
+	m_error_handler.on_syntax_failure ();
+	return;
+      }
+
+    for (; reader.has_more (); attr_index++)
+      {
+	binary_column col;
+
+	if (attr_index == attr_size)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_VALUE_OVERFLOW, 1, attr_index);
+	    m_error_handler.on_syntax_failure ();
+	    return;
+	  }
+
+	int error_code = reader.next (col);
+	if (error_code == NO_ERROR)
+	  {
+	    const attribute &attr = m_class_entry->get_attribute (attr_index);
+
+	    error_code = process_binary_value (reader, col, attr);
+	    if (error_code == NO_ERROR)
+	      {
+		error_code = sink_heap (attr, get_attribute_db_value (attr_index));
+	      }
+	  }
+
+	if (error_code != NO_ERROR && !report_value_error ())
+	  {
+	    return;
+	  }
+
+	if (reader.is_corrupted ())
+	  {
+	    /* reported above, nothing behind it can be read */
+	    return;
+	  }
+      }
+
+    if (attr_index < attr_size)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MISSING_ATTRIBUTES, 2, attr_size, attr_index);
+	m_error_handler.on_syntax_failure ();
+	return;
+      }
+  }
+
+  /*
+   * process_binary_value - build the value of an attribute from a column of a binary section row
+   *    return: NO_ERROR or an error code
+   *    reader(in/out): the row, a collection reads its elements from it
+   *    col(in): the column
+   *    attr(in): attribute being set
+   * Note:
+   *    The counterpart of process_generic_constant () and process_collection_constant ().
+   */
+  int
+  server_object_loader::process_binary_value (binary_row_reader &reader, const binary_column &col,
+      const attribute &attr)
+  {
+    db_value &db_val = get_attribute_db_value (attr.get_index ());
+
+    int error_code = binary_to_db_value (reader, col, &attr, NULL, &db_val);
+    if (error_code == ER_OBJ_ATTRIBUTE_CANT_BE_NULL)
+      {
+	/* name the class as well, as process_generic_constant () does */
+	char class_attr[DB_MAX_IDENTIFIER_LENGTH * 2];
+
+	snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", m_class_entry->get_class_name (), attr.get_name ());
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, class_attr);
+      }
+    else if (error_code != NO_ERROR && er_errid () == NO_ERROR)
+      {
+	/* see process_generic_constant () */
+	assert (false);
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      }
+
+    return error_code;
+  }
+
   void
   server_object_loader::finish_line ()
   {
@@ -853,7 +966,9 @@ namespace cubload
   server_object_loader::flush_records ()
   {
     int force_count = 0;
-    int pruning_type = m_pruning_type;
+    // The destination is fixed: the heap of the class being loaded. A partition is loaded as an ordinary class, since
+    // finish_line () has already checked that each row belongs to it, and rows for a partitioned class are rejected.
+    int pruning_type = DB_NOT_PARTITIONED_CLASS;
     int op_type = MULTI_ROW_INSERT;
     bool insert_errors_filtered = false;
     OID dummy_oid;
@@ -886,32 +1001,27 @@ namespace cubload
 	return;
       }
 
-    insert_errors_filtered = has_errors_filtered_for_insert (m_session.get_args().m_ignored_errors);
+    // A filtered error must skip only the row that raised it. locator_multi_insert_force () inserts the batch in one
+    // system operation, so a filtered error raised there would discard every row of the batch. Any filtered error
+    // can be raised during an insert (a unique violation, a function index that fails on a value, ...), so insert one
+    // row at a time whenever an error is filtered.
+    insert_errors_filtered = !m_session.get_args ().m_ignored_errors.empty ();
 
     /* The locator_multi_insert_force() sometimes creates the data page-based log record instead of the record-based log record. In HA, it means that the replication log cannot have an accurate LSA for each insert by loaddb. */
-    if (insert_errors_filtered || !HA_DISABLED () || pruning_type != DB_NOT_PARTITIONED_CLASS)
+    if (insert_errors_filtered || !HA_DISABLED ())
       {
-	// In case of possible errors filtered for insert we disable the unique optimization
-	// A routed row uses a partition scan cache whose multi-row unique stats are discarded with the pruning
-	// context, so partitioned classes report unique stats per row instead.
-	const int row_op_type = pruning_type == DB_NOT_PARTITIONED_CLASS ? op_type : SINGLE_ROW_INSERT;
+	// Insert one row per system operation, so that a row failed with a filtered error is rolled back alone.
+	// With MULTI_ROW_INSERT, the unique stats of a rolled back row would stay in the scan cache and be applied when
+	// the scan cache ends. Use SINGLE_ROW_INSERT when errors are filtered, so that its unique stats roll back with it.
+	const int row_op_type = insert_errors_filtered ? SINGLE_ROW_INSERT : op_type;
 	for (size_t i = 0; i < m_recdes_collected.size (); i++)
 	  {
 	    log_sysop_start (m_thread_ref);
 	    RECDES local_record = m_recdes_collected[i].get_recdes ();
-	    OID destination = m_class_entry->get_class_oid ();
-	    HFID destination_heap = m_scancache.node.hfid;
-	    PRUNING_CONTEXT pruning;
-	    partition_init_pruning_context (&pruning);
-	    int error_code = locator_insert_force (m_thread_ref, &destination_heap, &destination,
-						   &dummy_oid, &local_record, true, row_op_type,
-						   &m_scancache,
-						   &force_count,
-						   pruning_type,
-						   pruning_type == DB_NOT_PARTITIONED_CLASS ? nullptr : &pruning,
-						   NULL, UPDATE_INPLACE_NONE, NULL, force_flags,
+	    int error_code = locator_insert_force (m_thread_ref, &m_scancache.node.hfid, &m_scancache.node.class_oid,
+						   &dummy_oid, &local_record, true, row_op_type, &m_scancache, &force_count,
+						   pruning_type, NULL, NULL, UPDATE_INPLACE_NONE, NULL, force_flags,
 						   false, &m_recdes_collected[i]);
-	    partition_clear_pruning_context (&pruning);
 	    if (error_code != NO_ERROR)
 	      {
 		ASSERT_ERROR ();
@@ -1349,18 +1459,6 @@ namespace cubload
       }
 
     m_attrinfo_started = true;
-    m_pruning_type = DB_NOT_PARTITIONED_CLASS;
-    if (m_attrinfo.last_classrepr->has_partition_info)
-      {
-	OID root_oid;
-	error_code = partition_find_root_class_oid (m_thread_ref, &class_oid, &root_oid);
-	if (error_code != NO_ERROR)
-	  {
-	    m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
-	    return;
-	  }
-	m_pruning_type = OID_EQ (&root_oid, &class_oid) ? DB_PARTITIONED_CLASS : DB_PARTITION_CLASS;
-      }
   }
 
   void

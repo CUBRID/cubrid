@@ -42,6 +42,7 @@
 #include "schema_manager.h"
 #include "schema_template.h"
 #include "object_accessor.h"
+#include "authenticate.h"
 #include "set_object.h"
 #include "virtual_object.h"
 #include "execute_schema.h"
@@ -1196,10 +1197,11 @@ db_find_multi_unique (MOP classmop, int size, char *attr_names[], DB_VALUE * val
 }
 
 /*
- * db_find_multi_unique_committed() - like db_find_multi_unique (DB_FETCH_READ), but reads the
- *    latest committed version of the found row WITHOUT taking a lock (mirrors
- *    db_get_histogram_committed ()). Used where the caller only needs to know whether a row
- *    exists and must not leave an S lock that a concurrent writer's X would have to wait on.
+ * db_find_multi_unique_catalog() - like db_find_multi_unique (DB_FETCH_READ), but reads the
+ *    found row WITHOUT taking a lock, under a catalog read snapshot (mirrors
+ *    db_get_histogram_for_optimizer (); _db_histogram only, see obj_find_multi_attr_catalog ()).
+ *    Used where the caller only needs to know whether a row exists and must not leave an S lock
+ *    that a concurrent writer's X would have to wait on.
  * returns: the object, or NULL when the key does not exist
  * classmop(in): class pointer
  * size(in): number of attributes
@@ -1208,13 +1210,13 @@ db_find_multi_unique (MOP classmop, int size, char *attr_names[], DB_VALUE * val
  *
  * Note (CBRD-27369): the writer's histogram existence check used DB_FETCH_READ, taking an S lock
  *   held to commit on each _db_histogram row; the store step then upgraded the same rows S -> X,
- *   so concurrent collectors deadlocked on the upgrade.  A committed lock-free read answers the
- *   existence question just as well: mvcc_satisfies_committed shows this transaction's own
+ *   so concurrent collectors deadlocked on the upgrade.  An unlocked read answers the
+ *   existence question just as well: a catalog read snapshot shows this transaction's own
  *   uncommitted inserts (so a re-check inside one transaction still finds them) while excluding
  *   another transaction's uncommitted ones -- and it leaves no lock for the store's X to fight.
  */
 DB_OBJECT *
-db_find_multi_unique_committed (DB_OBJECT * classmop, int size, char *attr_names[], DB_VALUE * values[])
+db_find_multi_unique_catalog (DB_OBJECT * classmop, int size, char *attr_names[], DB_VALUE * values[])
 {
   DB_OBJECT *retval = NULL;
 
@@ -1227,7 +1229,7 @@ db_find_multi_unique_committed (DB_OBJECT * classmop, int size, char *attr_names
       return NULL;
     }
 
-  retval = obj_find_multi_attr_committed (classmop, size, (const char **) attr_names, (const DB_VALUE **) values);
+  retval = obj_find_multi_attr_catalog (classmop, size, (const char **) attr_names, (const DB_VALUE **) values);
 
   /* clear the benign not-found warning, keep real errors -- as db_find_multi_unique () does */
   if (retval != NULL || er_errid () == ER_OBJ_OBJECT_NOT_FOUND)
@@ -2023,18 +2025,24 @@ db_find_procedure (const char *name)
   return retval;
 }
 
+/*
+ * db_put_otmpl_timestamps() - put updated_time, and created_time of a new object, into a template of a catalog object
+ * return : error code
+ * otmpl(in): object template
+ * is_new(in): whether the template makes a new object
+ */
 int
-db_set_otmpl_timestamps (DB_OTMPL * otmpl)
+db_put_otmpl_timestamps (DB_OTMPL * otmpl, bool is_new)
 {
   DB_VALUE current_datetime;
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
       return ER_FAILED;
     }
 
-  if (dbt_put_internal (otmpl, "created_time", &current_datetime) != NO_ERROR ||
-      dbt_put_internal (otmpl, "updated_time", &current_datetime) != NO_ERROR)
+  if ((is_new && dbt_put_internal (otmpl, "created_time", &current_datetime) != NO_ERROR)
+      || dbt_put_internal (otmpl, "updated_time", &current_datetime) != NO_ERROR)
     {
       return ER_FAILED;
     }
@@ -2042,38 +2050,31 @@ db_set_otmpl_timestamps (DB_OTMPL * otmpl)
   return NO_ERROR;
 }
 
+/*
+ * db_put_obj_timestamps() - set updated_time, and created_time of a new object, of a catalog object
+ * return : error code
+ * obj(in): catalog object
+ * is_new(in): whether the object is new
+ */
 int
-db_update_otmpl_timestamp (DB_OTMPL * otmpl)
+db_put_obj_timestamps (DB_OBJECT * obj, bool is_new)
 {
   DB_VALUE current_datetime;
+  int save;
+  int error = NO_ERROR;
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  if (db_get_statement_datetime (&current_datetime) != NO_ERROR)
     {
-      return ER_FAILED;
+      return er_errid ();
     }
 
-  if (dbt_put_internal (otmpl, "updated_time", &current_datetime) != NO_ERROR)
+  AU_SAVE_AND_DISABLE (save);
+  if ((is_new && obj_set (obj, "created_time", &current_datetime) != NO_ERROR)
+      || obj_set (obj, "updated_time", &current_datetime) != NO_ERROR)
     {
-      return ER_FAILED;
+      error = er_errid ();
     }
+  AU_RESTORE (save);
 
-  return NO_ERROR;
-}
-
-int
-db_update_obj_timestamp (DB_OBJECT * obj)
-{
-  DB_VALUE current_datetime;
-
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  if (db_put (obj, "updated_time", &current_datetime) != NO_ERROR)
-    {
-      return ER_FAILED;
-    }
-
-  return NO_ERROR;
+  return error;
 }

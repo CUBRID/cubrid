@@ -35,6 +35,7 @@
 #include "method_error.hpp"
 #include "method_query_result.hpp"
 #include "method_struct_query.hpp"
+#include "sp_context_rules.hpp"
 
 namespace cubmethod
 {
@@ -46,6 +47,7 @@ namespace cubmethod
     PREPARE_QUERY_INFO = 0x04,
     PREPARE_HOLDABLE = 0x08,
     PREPARE_XASL_CACHE_PINNED = 0x10,
+    PREPARE_IN_ONLY_BIND = 0x20, /* custom for method_callback, EXECUTE IMMEDIATE binds IN only */
     PREPARE_CALL = 0x40,
     PREPARE_STATIC_SQL = 0x80 /* custom for method_callback, used by PL/CSQL compiler */
   };
@@ -78,8 +80,10 @@ namespace cubmethod
       ~query_handler ();
 
       /* request */
-      int prepare (std::string sql, int flag);
+      /* kept: a compilation of sql from the statement cache, used instead of compiling it */
+      int prepare (std::string sql, int flag, DB_SESSION *kept = NULL);
       int prepare_retry ();
+      int prepare_in_new_session (int flag);
       int prepare_compile (const std::string &sql);
 
       int execute (const execute_request &request);
@@ -94,13 +98,19 @@ namespace cubmethod
       int get_id () const;
       std::string get_sql_stmt () const;
       int get_statement_type () const;
+      bool is_execute_prepare () const;
       std::string get_user_name () const;
+      bool is_in_only_bind () const;
+      int get_prepare_flag () const;
 
       uint64_t get_query_id () const;
 
       int get_num_markers ();
       bool get_is_occupied ();
       void set_is_occupied (bool flag);
+
+      /* the compilation for the statement cache to keep, which the handler gives up; NULL when it may not be kept */
+      DB_SESSION *release_compilation ();
 
       TRANID get_tran_id ();
       void set_tran_id (TRANID tid);
@@ -130,6 +140,7 @@ namespace cubmethod
     protected:
       /* prepare */
       int prepare_query ();
+      void prepare_compiled (int stmt_id);
       int prepare_call ();
 
       /* execute */
@@ -172,6 +183,7 @@ namespace cubmethod
       int m_stmt_type; /* statement type, CUBRID_STMT_TYPE or err_id */
       int m_prepare_flag;
       DB_SESSION *m_session;
+      sp_stmt_category m_sp_stmt_category; /* TCL, DDL, DML or other, for sp_check_statement_allowed () */
       bool m_is_prepared;
       bool m_use_plan_cache;
       int m_num_markers; /* # of input markers */

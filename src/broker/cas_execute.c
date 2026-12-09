@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -71,11 +72,14 @@
 #include "db_set_function.h"
 #include "dbi.h"
 #include "parse_tree.h"
+#include "db_stmt_cache.hpp"
 #include "dbtype.h"
 #include "memory_alloc.h"
 #include "object_primitive.h"
 #include "db_session.h"
 #include "method_callback.hpp"
+#include "jsp_cl.h"
+#include "sp_catalog.hpp"
 #include "cas_optimization.h"
 #include "cas_db_inc.h"
 #include "cas_common_vars.h"
@@ -312,6 +316,14 @@ static void report_abnormal_host_status (int err_code);
 static void ux_database_shutdown_for_reconnect (void);
 
 static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values);
+static bool stmt_cache_is_on (void);
+static bool stmt_cache_serves (int flag, int replace_rule_idx);
+static int stmt_cache_variant (char flag, char auto_commit_mode);
+static int stmt_cache_routine_variant (int flag);
+static bool stmt_cache_may_keep (DB_SESSION * session);
+static DB_SESSION *ux_routine_stmt_cache_take (const char *sql, int flag, int *error);
+static void ux_routine_stmt_cache_record (const char *sql, int flag, DB_SESSION * session);
+static void ux_routine_stmt_cache_keep (const char *sql, int flag, DB_SESSION * session);
 static unsigned char set_extended_cas_type (T_CCI_U_TYPE u_set_type, DB_TYPE db_type);
 static short encode_ext_type_to_short (T_BROKER_VERSION client_version, unsigned char cas_type);
 static int ux_get_generated_keys_server_insert (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf);
@@ -319,7 +331,7 @@ static int ux_get_generated_keys_client_insert (T_SRV_HANDLE * srv_handle, T_NET
 
 static bool do_commit_after_execute (const t_srv_handle & server_handle);
 static bool refuse_stream_opened_mid_request (void);
-static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version);
+static bool refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag);
 static void ux_stream_give_up_after_error (void);
 static void ux_stream_log_open (int stream_kind);
 static bool call_value_survives_commit (const T_SRV_HANDLE * srv_handle, char stmt_type);
@@ -362,6 +374,75 @@ static char database_user[SRV_CON_DBUSER_SIZE] = "";
 static char database_passwd[SRV_CON_DBPASSWD_SIZE] = "";
 static char cas_db_sys_param[128] = "";
 
+/*
+ * What a client changed that is not kept by the session itself, kept in the session variable
+ * SESSION_CAS_RESTORE_VARIABLE so that the CAS the client reconnects to (after a CAS restart) gives it back:
+ *   v1|api=<isolation>,<lock timeout msec>|tran=<isolation>,<lock timeout msec>|login=<user>|prm=<name=value;...>
+ * api   : the last values the driver set through SET_DB_PARAMETER, empty when not set. Only to tell a value
+ *	   the driver sends again after reconnecting from a new one.
+ * tran  : the transaction settings in effect, once they differ from what the client connected with (SET TRANSACTION,
+ *	   SET_DB_PARAMETER and SET SYSTEM PARAMETERS, whichever came last); empty until then. They are given back over
+ *	   the session parameters, which SET TRANSACTION and SET_DB_PARAMETER do not change.
+ * login : the user the client switched to with login (), when it is not the user it connected as
+ * prm   : the parameters for the client only (not session parameters) whose values differ from the conf,
+ *	   in the form db_set_system_parameters () takes; it is the last field since a value may contain '|'.
+ * The variable is written only when its value changes, and read only when a client reconnects to its session.
+ */
+#define CAS_RESTORE_VERSION		"v1"
+#define CAS_RESTORE_NOT_SET		INT_MIN
+#define CAS_RESTORE_BUF_SIZE		4096
+
+typedef struct cas_session_restore CAS_SESSION_RESTORE;
+struct cas_session_restore
+{
+  /* set through SET_DB_PARAMETER; the driver sends them again after reconnecting */
+  int api_isolation;
+  int api_lock_timeout;		/* msec */
+  /* the transaction settings in effect, once they differ from what the session parameters give */
+  int tran_isolation;
+  int tran_lock_timeout;	/* msec */
+  char login_user[SRV_CON_DBUSER_SIZE];
+  char prm[CAS_RESTORE_BUF_SIZE];
+  char stored[CAS_RESTORE_BUF_SIZE];	/* the value in the session, as last written or read */
+
+  /* from reconnecting to the session until the first request other than SET_DB_PARAMETER */
+  bool in_resend_window;
+  DB_OBJECT *user;		/* the user when it was last recorded */
+  unsigned int prm_generation;	/* db_get_system_parameters_generation () when prm was last recorded */
+  int base_isolation;		/* the transaction settings when the client connected */
+  int base_lock_timeout;
+  bool api_changed;		/* SET_DB_PARAMETER changed api, not written yet */
+};
+
+static CAS_SESSION_RESTORE cas_restore = {
+  CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, CAS_RESTORE_NOT_SET, "", "", "", false, NULL, 0,
+  0, 0, false
+};
+
+/* the parameters for the client only that a client can change, with the values of the conf ("name=value") */
+typedef struct cas_client_prm CAS_CLIENT_PRM;
+struct cas_client_prm
+{
+  PARAM_ID prm_id;
+  char *conf_value;
+};
+
+static CAS_CLIENT_PRM *cas_client_prms = NULL;
+static int cas_num_client_prms = 0;
+
+static int ux_prm_lock_timeout_to_msec (int lock_timeout);
+static void ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout);
+static void ux_apply_tran_setting (int isolation_level, int lock_timeout);
+static void ux_init_client_prms (void);
+static void ux_get_changed_client_prms (char *buf, int size, bool revert);
+static bool ux_restore_client_prms (const char *prms);
+static void ux_write_session_restore (void);
+static bool ux_read_session_restore (void);
+static bool ux_read_int_pair (const char **p, int *first, int *second);
+static void ux_format_int_pair (char *buf, int size, int first, int second);
+static void ux_clear_session_restore (void);
+static int ux_restore_login (void);
+
 int
 ux_check_connection (void)
 {
@@ -370,23 +451,9 @@ ux_check_connection (void)
       if (db_ping_server (0, NULL) < 0)
 	{
 	  cas_log_write_and_end (0, true, "SERVER DOWN");
-	  if (as_info->cur_statement_pooling)
-	    {
-	      return -1;
-	    }
-	  else
-	    {
-	      char dbname[MAX_HA_DBINFO_LENGTH];
-	      char dbuser[SRV_CON_DBUSER_SIZE];
-	      char dbpasswd[SRV_CON_DBPASSWD_SIZE];
-
-	      strncpy_bufsize (dbname, database_name);
-	      strncpy_bufsize (dbuser, database_user);
-	      strncpy_bufsize (dbpasswd, database_passwd);
-
-	      ux_database_shutdown (true);
-	      ux_database_connect (dbname, dbuser, dbpasswd, NULL);
-	    }
+	  /* whatever the statement pooling, the driver connects again with its session id, so that the client
+	   * keeps its session and its login user, and learns the id of a new session */
+	  return -1;
 	}
       return 0;
     }
@@ -514,6 +581,12 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
 
       ux_get_default_setting ();
+
+      if (cas_shard_flag == OFF)
+	{
+	  /* the conf has just been loaded again */
+	  ux_init_client_prms ();
+	}
     }
   else
     {
@@ -542,6 +615,11 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       strncpy (database_user, db_user, sizeof (database_user) - 1);
       strncpy (database_passwd, db_passwd, sizeof (database_passwd) - 1);
     }
+
+  /* The session parameters are now those of the session the client reconnected to, or those of the conf for a new
+   * session, but the transaction of the CAS may still have the settings of the previous client, or (db_restart_ex ()
+   * leaves an infinite lock timeout alone) of the conf. The caller sets them: ux_restore_session_state (), or
+   * ux_set_default_setting () for a shard CAS. */
   return 0;
 
 connect_error:
@@ -568,7 +646,10 @@ ux_is_database_connected (void)
 void
 ux_get_default_setting ()
 {
-  ux_get_tran_setting (&cas_default_lock_timeout, &cas_default_isolation_level);
+  /* The values of the conf, kept for new sessions. The transaction may already have the values of the session the
+   * first client of this CAS reconnected to, which must not become the defaults for the next clients. */
+  cas_default_isolation_level = sysprm_get_cached_session_param_int (PRM_ID_LOG_ISOLATION_LEVEL, 0);
+  cas_default_lock_timeout = ux_prm_lock_timeout_to_msec (sysprm_get_cached_session_param_int (PRM_ID_LK_TIMEOUT, -1));
 
   if (!IS_VALID_ISOLATION_LEVEL (cas_default_isolation_level))
     {
@@ -588,23 +669,16 @@ ux_get_default_setting ()
   return;
 }
 
+/*
+ * ux_set_default_setting () - reset the transaction and some parameters to the values of the first connection
+ *
+ * Note: only for a shard CAS, which serves its clients without their sessions. A CAS for a client takes the session
+ *	 of the client, whose parameters (and the transaction set from them) are already right.
+ */
 void
 ux_set_default_setting ()
 {
-  int cur_isolation_level;
-  int cur_lock_timeout;
-
-  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
-
-  if (cas_default_isolation_level != cur_isolation_level)
-    {
-      ux_set_isolation_level (cas_default_isolation_level, NULL);
-    }
-
-  if (cas_default_lock_timeout != cur_lock_timeout)
-    {
-      ux_set_lock_timeout (cas_default_lock_timeout);
-    }
+  ux_apply_tran_setting (cas_default_isolation_level, cas_default_lock_timeout);
 
   if (cas_db_sys_param[0])
     {
@@ -612,11 +686,680 @@ ux_set_default_setting ()
     }
 }
 
+/*
+ * ux_prm_lock_timeout_to_msec () - the lock timeout of the parameter (seconds) in msec, as the transaction has it
+ */
+static int
+ux_prm_lock_timeout_to_msec (int lock_timeout)
+{
+  return (lock_timeout > 0) ? lock_timeout * 1000 : lock_timeout;
+}
+
+/*
+ * ux_get_prm_tran_setting () - the isolation level and the lock timeout (msec) of the session parameters
+ */
+static void
+ux_get_prm_tran_setting (int *isolation_level, int *lock_timeout)
+{
+  *isolation_level = prm_get_integer_value (PRM_ID_LOG_ISOLATION_LEVEL);
+  *lock_timeout = ux_prm_lock_timeout_to_msec (prm_get_integer_value (PRM_ID_LK_TIMEOUT));
+}
+
+/*
+ * ux_apply_tran_setting () - set the isolation level and the lock timeout of the transaction, each only if it differs
+ *
+ * isolation_level (in) : ignored if not valid
+ * lock_timeout (in)	: msec
+ */
+static void
+ux_apply_tran_setting (int isolation_level, int lock_timeout)
+{
+  int cur_isolation_level, cur_lock_timeout;
+
+  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
+
+  if (IS_VALID_ISOLATION_LEVEL (isolation_level) && isolation_level != cur_isolation_level)
+    {
+      ux_set_isolation_level (isolation_level, NULL);
+    }
+
+  if (lock_timeout != cur_lock_timeout)
+    {
+      ux_set_lock_timeout (lock_timeout);
+    }
+}
+
+/*
+ * ux_init_client_prms () - take the values of the conf of the parameters for the client only that a client can change
+ *
+ * Note: session parameters are left out; the session keeps them for each client. So are the parameters for the
+ *	 server or for HA, which a client cannot change for itself only.
+ */
+static void
+ux_init_client_prms (void)
+{
+  char buf[LINE_MAX];
+  int i, count;
+  unsigned int flag;
+
+  for (i = 0; i < cas_num_client_prms; i++)
+    {
+      free_and_init (cas_client_prms[i].conf_value);
+    }
+  FREE_MEM (cas_client_prms);
+  cas_num_client_prms = 0;
+
+  cas_client_prms = (CAS_CLIENT_PRM *) MALLOC (sizeof (CAS_CLIENT_PRM) * (PRM_LAST_ID + 1));
+  if (cas_client_prms == NULL)
+    {
+      return;
+    }
+
+  for (i = 0, count = 0; i <= PRM_LAST_ID; i++)
+    {
+      flag = prm_Def[i].static_flag;
+      if (!(flag & PRM_FOR_CLIENT) || (flag & (PRM_FOR_SESSION | PRM_FOR_SERVER | PRM_FOR_HA | PRM_COMPOUND))
+	  || (flag & (PRM_DEPRECATED | PRM_OBSOLETED)) || !(flag & (PRM_USER_CHANGE | PRM_TEST_CHANGE)))
+	{
+	  continue;
+	}
+
+      strncpy_bufsize (buf, prm_get_name ((PARAM_ID) i));
+      if (db_get_system_parameters (buf, sizeof (buf)) != NO_ERROR)
+	{
+	  er_clear ();
+	  continue;
+	}
+
+      cas_client_prms[count].conf_value = strdup (buf);
+      if (cas_client_prms[count].conf_value == NULL)
+	{
+	  continue;
+	}
+      cas_client_prms[count].prm_id = (PARAM_ID) i;
+      count++;
+    }
+
+  cas_num_client_prms = count;
+}
+
+/*
+ * ux_get_changed_client_prms () - get the parameters for the client only whose values differ from the conf
+ *
+ * buf (out)   : "name=value;name=value", or NULL when revert
+ * size (in)   : size of buf
+ * revert (in) : set them back to the values of the conf
+ */
+static void
+ux_get_changed_client_prms (char *buf, int size, bool revert)
+{
+  char cur_value[LINE_MAX];
+  char *p = buf;
+  int i, len;
+
+  if (buf != NULL)
+    {
+      buf[0] = '\0';
+    }
+
+  for (i = 0; i < cas_num_client_prms; i++)
+    {
+      strncpy_bufsize (cur_value, prm_get_name (cas_client_prms[i].prm_id));
+      if (db_get_system_parameters (cur_value, sizeof (cur_value)) != NO_ERROR)
+	{
+	  er_clear ();
+	  continue;
+	}
+
+      if (strcmp (cur_value, cas_client_prms[i].conf_value) == 0)
+	{
+	  continue;
+	}
+
+      if (revert)
+	{
+	  if (db_set_system_parameters (cas_client_prms[i].conf_value) != NO_ERROR)
+	    {
+	      cas_log_write_and_end (0, false, "cannot reset %s, error:%d", cas_client_prms[i].conf_value, er_errid ());
+	      er_clear ();
+	    }
+	  continue;
+	}
+
+      len = (int) strlen (cur_value);
+      if ((p - buf) + len + 2 > size)
+	{
+	  /* too many to keep; the rest is lost when the CAS restarts */
+	  cas_log_write_and_end (0, false, "cannot keep %s in the session", cur_value);
+	  continue;
+	}
+      if (p != buf)
+	{
+	  *p++ = ';';
+	}
+      memcpy (p, cur_value, len + 1);
+      p += len;
+    }
+}
+
+/*
+ * ux_restore_client_prms () - set the parameters for the client only kept in the session, one by one
+ *
+ * return : false if one was refused
+ * prms (in) : "name=value;..." as ux_get_changed_client_prms () makes it
+ *
+ * Note: db_set_system_parameters () refuses the whole list for one it cannot set (a parameter for the test only once
+ *	 test_mode is off in the conf the broker was started with, or one another version of the broker does not know),
+ *	 so each is set on its own and only the refused one is lost. A string value is quoted and may hold ';'.
+ */
+static bool
+ux_restore_client_prms (const char *prms)
+{
+  char prm[CAS_RESTORE_BUF_SIZE];
+  const char *p = prms, *start;
+  bool in_quote = false, all_set = true;
+  int len;
+
+  while (*p != '\0')
+    {
+      start = p;
+      for (; *p != '\0' && (in_quote || *p != ';'); p++)
+	{
+	  if (*p == '"')
+	    {
+	      in_quote = !in_quote;
+	    }
+	}
+
+      len = (int) (p - start);
+      if (len > 0)
+	{
+	  /* prms is not longer than cas_restore.prm, so neither is one of them */
+	  memcpy (prm, start, len);
+	  prm[len] = '\0';
+	  if (db_set_system_parameters (prm) != NO_ERROR)
+	    {
+	      cas_log_write_and_end (0, false, "cannot restore %s, error:%d", prm, er_errid ());
+	      er_clear ();
+	      all_set = false;
+	    }
+	}
+
+      if (*p == ';')
+	{
+	  p++;
+	}
+    }
+
+  return all_set;
+}
+
+/*
+ * ux_write_session_restore () - write the state of the client to the session, if it has changed
+ */
+static void
+ux_write_session_restore (void)
+{
+  char value[CAS_RESTORE_BUF_SIZE];
+  char api[32], tran[32];
+  DB_VALUE vars[2];
+  int len;
+
+  if (cas_restore.stored[0] == '\0' && cas_restore.api_isolation == CAS_RESTORE_NOT_SET
+      && cas_restore.api_lock_timeout == CAS_RESTORE_NOT_SET && cas_restore.tran_isolation == CAS_RESTORE_NOT_SET
+      && cas_restore.tran_lock_timeout == CAS_RESTORE_NOT_SET && cas_restore.login_user[0] == '\0'
+      && cas_restore.prm[0] == '\0')
+    {
+      /* nothing to keep, and nothing kept to overwrite */
+      return;
+    }
+
+  ux_format_int_pair (api, sizeof (api), cas_restore.api_isolation, cas_restore.api_lock_timeout);
+  ux_format_int_pair (tran, sizeof (tran), cas_restore.tran_isolation, cas_restore.tran_lock_timeout);
+
+  len = snprintf (value, sizeof (value), "%s|api=%s|tran=%s|login=%s|prm=%s", CAS_RESTORE_VERSION, api, tran,
+		  cas_restore.login_user, cas_restore.prm);
+  if (len < 0 || len >= (int) sizeof (value))
+    {
+      cas_log_write_and_end (0, false, "cannot keep the state of the client in the session, too long");
+      return;
+    }
+
+  if (strcmp (value, cas_restore.stored) == 0)
+    {
+      return;
+    }
+
+  db_make_char (&vars[0], (int) strlen (SESSION_CAS_RESTORE_VARIABLE), SESSION_CAS_RESTORE_VARIABLE,
+		(int) strlen (SESSION_CAS_RESTORE_VARIABLE), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  db_make_string (&vars[1], value);
+
+  if (csession_set_session_variables (vars, 2) != NO_ERROR)
+    {
+      cas_log_write_and_end (0, false, "cannot keep the state of the client in the session, error:%d", er_errid ());
+      er_clear ();
+      return;
+    }
+
+  strncpy_bufsize (cas_restore.stored, value);
+}
+
+/*
+ * ux_read_session_restore () - read the state of the client from the session
+ *
+ * return : true if the session has it
+ */
+static bool
+ux_read_session_restore (void)
+{
+  DB_VALUE name, value;
+  const char *str, *p, *q;
+  bool found = false;
+
+  db_make_char (&name, (int) strlen (SESSION_CAS_RESTORE_VARIABLE), SESSION_CAS_RESTORE_VARIABLE,
+		(int) strlen (SESSION_CAS_RESTORE_VARIABLE), LANG_SYS_CODESET, LANG_SYS_COLLATION);
+  db_make_null (&value);
+
+  if (db_get_variable (&name, &value) != NO_ERROR)
+    {
+      /* not kept for this session */
+      er_clear ();
+      return false;
+    }
+
+  if (!DB_IS_STRING (&value) || DB_IS_NULL (&value) || (str = db_get_string (&value)) == NULL
+      || strncmp (str, CAS_RESTORE_VERSION "|api=", strlen (CAS_RESTORE_VERSION "|api=")) != 0)
+    {
+      /* written by another version, or by the user */
+      goto end;
+    }
+
+  strncpy_bufsize (cas_restore.stored, str);
+
+  p = str + strlen (CAS_RESTORE_VERSION "|api=");
+  if (!ux_read_int_pair (&p, &cas_restore.api_isolation, &cas_restore.api_lock_timeout))
+    {
+      goto end;
+    }
+
+  if (strncmp (p, "|tran=", strlen ("|tran=")) != 0)
+    {
+      goto end;
+    }
+  p += strlen ("|tran=");
+  if (!ux_read_int_pair (&p, &cas_restore.tran_isolation, &cas_restore.tran_lock_timeout))
+    {
+      goto end;
+    }
+
+  if (strncmp (p, "|login=", strlen ("|login=")) != 0)
+    {
+      goto end;
+    }
+  p += strlen ("|login=");
+  q = strstr (p, "|prm=");
+  if (q == NULL || q - p >= (int) sizeof (cas_restore.login_user))
+    {
+      goto end;
+    }
+  memcpy (cas_restore.login_user, p, q - p);
+  cas_restore.login_user[q - p] = '\0';
+
+  strncpy_bufsize (cas_restore.prm, q + strlen ("|prm="));
+  found = true;
+
+end:
+  if (!found)
+    {
+      ux_clear_session_restore ();
+    }
+  pr_clear_value (&value);
+  return found;
+}
+
+/*
+ * ux_read_int_pair () - read "<int>,<int>" of the state kept in the session; either may be empty (not set)
+ *
+ * return : false if malformed
+ * p (in/out) : where to read; moved past the pair
+ * first (out), second (out) : the values, or CAS_RESTORE_NOT_SET
+ */
+static bool
+ux_read_int_pair (const char **p, int *first, int *second)
+{
+  const char *q = *p;
+  char *end;
+
+  *first = *second = CAS_RESTORE_NOT_SET;
+
+  if (*q != ',')
+    {
+      *first = (int) strtol (q, &end, 10);
+      q = end;
+    }
+  if (*q++ != ',')
+    {
+      return false;
+    }
+  if (*q != '|')
+    {
+      *second = (int) strtol (q, &end, 10);
+      q = end;
+    }
+
+  *p = q;
+  return true;
+}
+
+/*
+ * ux_format_int_pair () - write "<int>,<int>" of the state kept in the session, leaving out a value not set
+ *
+ * buf (out)  : the pair
+ * size (in)  : size of buf
+ * first (in), second (in) : the values, or CAS_RESTORE_NOT_SET
+ */
+static void
+ux_format_int_pair (char *buf, int size, int first, int second)
+{
+  char first_str[16] = "", second_str[16] = "";
+
+  if (first != CAS_RESTORE_NOT_SET)
+    {
+      snprintf (first_str, sizeof (first_str), "%d", first);
+    }
+  if (second != CAS_RESTORE_NOT_SET)
+    {
+      snprintf (second_str, sizeof (second_str), "%d", second);
+    }
+  snprintf (buf, size, "%s,%s", first_str, second_str);
+}
+
+/*
+ * ux_clear_session_restore () - forget the state of the previous client
+ */
+static void
+ux_clear_session_restore (void)
+{
+  cas_restore.api_isolation = CAS_RESTORE_NOT_SET;
+  cas_restore.api_lock_timeout = CAS_RESTORE_NOT_SET;
+  cas_restore.tran_isolation = CAS_RESTORE_NOT_SET;
+  cas_restore.tran_lock_timeout = CAS_RESTORE_NOT_SET;
+  cas_restore.login_user[0] = '\0';
+  cas_restore.prm[0] = '\0';
+}
+
+/*
+ * ux_restore_login () - switch to the user the client had switched to with login () in its session
+ *
+ * return : 0, or the error to refuse the connection with (set in err_info)
+ *
+ * Note: the client must not go on as another user, so a user that cannot be given back refuses the connection: the
+ *	 login method is not allowed any more, the user the client connected as is not a DBA (login () took a password,
+ *	 which is not kept), or the user is gone.
+ */
+static int
+ux_restore_login (void)
+{
+  char *user_name;
+  int error;
+
+  if (!prm_get_bool_value (PRM_ID_ALLOW_LOGIN_METHOD_ON_BROKER))
+    {
+      error = ER_AU_LOGIN_METHOD_NOT_ALLOWED_ON_BROKER;
+    }
+  else
+    {
+      /* as the login method does */
+      error = au_login (cas_restore.login_user, NULL, false);
+      if (error == NO_ERROR)
+	{
+	  user_name = db_get_user_name ();
+	  tm_Tran_invalidate_snapshot = 1;
+	  error = clogin_user (user_name);
+	  db_string_free (user_name);
+	}
+    }
+
+  if (error == NO_ERROR)
+    {
+      return 0;
+    }
+
+  cas_log_write_and_end (0, false, "login %s not restored, error:%d", cas_restore.login_user, error);
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SES_LOGIN_NOT_RESTORED, 2, db_get_session_id (), cas_restore.login_user);
+  error = ERROR_INFO_SET_FORCE (ER_SES_LOGIN_NOT_RESTORED, DBMS_ERROR_INDICATOR);
+
+  /* The connection is refused, and the CAS goes back to wait without the cleanup of a client that connected: give up
+   * what the attempt holds (the locks of reading the users) and leave the database, so that the session is no longer
+   * attached to this CAS and expires in time if the client does not come back. The session stays for the client. */
+  (void) db_abort_transaction ();
+  er_clear ();
+  ux_database_shutdown_for_reconnect ();
+
+  return error;
+}
+
+/*
+ * ux_restore_session_state () - set up the state of a client that has just connected to this CAS
+ *
+ * return : 0, or the error to refuse the connection with (set in err_info)
+ * is_reused_session (in) : whether the client reconnected to its session
+ *
+ * Note: not for a shard CAS.
+ */
+int
+ux_restore_session_state (bool is_reused_session)
+{
+  int isolation_level, lock_timeout;
+  int error;
+  bool prm_refused = false;
+
+  /* What the previous client of this CAS changed out of its session. prm has all of it (recorded after each request),
+   * so most connections, whose previous client changed none, skip comparing every parameter. */
+  if (cas_restore.prm[0] != '\0')
+    {
+      ux_get_changed_client_prms (NULL, 0, true);
+    }
+
+  ux_clear_session_restore ();
+  cas_restore.stored[0] = '\0';
+  cas_restore.in_resend_window = false;
+  cas_restore.api_changed = false;
+
+  if (is_reused_session && ux_read_session_restore ())
+    {
+      cas_log_write_and_end (0, false, "restore %s", cas_restore.stored);
+
+      /* first, since it can refuse the connection */
+      if (cas_restore.login_user[0] != '\0' && strcasecmp (cas_restore.login_user, database_user) != 0)
+	{
+	  error = ux_restore_login ();
+	  if (error < 0)
+	    {
+	      return error;
+	    }
+	}
+
+      cas_restore.in_resend_window = true;
+
+      if (cas_restore.prm[0] != '\0' && !ux_restore_client_prms (cas_restore.prm))
+	{
+	  /* keep in the session what is in effect, not the parameters this CAS refused */
+	  ux_get_changed_client_prms (cas_restore.prm, sizeof (cas_restore.prm), false);
+	  prm_refused = true;
+	}
+    }
+
+  /* the session parameters, or over them what the client set for its transaction only (SET TRANSACTION,
+   * SET_DB_PARAMETER); set once, since setting the lock timeout is a request to the server */
+  ux_get_prm_tran_setting (&isolation_level, &lock_timeout);
+  if (cas_restore.tran_isolation != CAS_RESTORE_NOT_SET)
+    {
+      isolation_level = cas_restore.tran_isolation;
+    }
+  if (cas_restore.tran_lock_timeout != CAS_RESTORE_NOT_SET)
+    {
+      lock_timeout = cas_restore.tran_lock_timeout;
+    }
+  ux_apply_tran_setting (isolation_level, lock_timeout);
+
+  cas_default_ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
+  cas_default_no_backslash_escapes = prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES);
+
+  cas_restore.user = Au_user;
+  cas_restore.prm_generation = db_get_system_parameters_generation ();
+  ux_get_tran_setting (&cas_restore.base_lock_timeout, &cas_restore.base_isolation);
+
+  if (prm_refused)
+    {
+      ux_write_session_restore ();
+    }
+
+  return 0;
+}
+
+/*
+ * ux_end_resend_window () - the driver has sent a request other than SET_DB_PARAMETER after reconnecting
+ */
+void
+ux_end_resend_window (void)
+{
+  cas_restore.in_resend_window = false;
+}
+
+/*
+ * ux_record_session_restore () - keep in the session what the last request of the client changed
+ *
+ * Note: not for a shard CAS.
+ */
+void
+ux_record_session_restore (void)
+{
+  char prm[CAS_RESTORE_BUF_SIZE];
+  char *user_name;
+  int cur_isolation_level, cur_lock_timeout;
+  bool changed = cas_restore.api_changed;
+
+  cas_restore.api_changed = false;
+
+  if (Au_user != NULL && Au_user != cas_restore.user)
+    {
+      /* login () */
+      cas_restore.user = Au_user;
+      user_name = db_get_user_name ();
+      if (user_name != NULL && strcasecmp (user_name, database_user) != 0)
+	{
+	  strncpy_bufsize (cas_restore.login_user, user_name);
+	}
+      else
+	{
+	  cas_restore.login_user[0] = '\0';
+	}
+      db_string_free (user_name);
+      changed = true;
+    }
+
+  if (cas_restore.prm_generation != db_get_system_parameters_generation ())
+    {
+      cas_restore.prm_generation = db_get_system_parameters_generation ();
+      ux_get_changed_client_prms (prm, sizeof (prm), false);
+      if (strcmp (prm, cas_restore.prm) != 0)
+	{
+	  strncpy_bufsize (cas_restore.prm, prm);
+	  changed = true;
+	}
+    }
+
+  /* Kept once it differs from what the client connected with, and from then on: the session parameters may have
+   * changed since (SET SYSTEM PARAMETERS), so being back to the value at connecting does not make it unneeded. */
+  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
+  if (cur_isolation_level != cas_restore.tran_isolation
+      && (cas_restore.tran_isolation != CAS_RESTORE_NOT_SET || cur_isolation_level != cas_restore.base_isolation))
+    {
+      cas_restore.tran_isolation = cur_isolation_level;
+      changed = true;
+    }
+  if (cur_lock_timeout != cas_restore.tran_lock_timeout
+      && (cas_restore.tran_lock_timeout != CAS_RESTORE_NOT_SET || cur_lock_timeout != cas_restore.base_lock_timeout))
+    {
+      cas_restore.tran_lock_timeout = cur_lock_timeout;
+      changed = true;
+    }
+
+  if (changed)
+    {
+      ux_write_session_restore ();
+    }
+}
+
+/*
+ * ux_is_resent_tran_setting () - whether an isolation level or a lock timeout from SET_DB_PARAMETER is only the
+ *				  driver sending again, after reconnecting, the value it set before
+ *
+ * return : true if it must not be applied
+ * param_name (in) : CCI_PARAM_ISOLATION_LEVEL or CCI_PARAM_LOCK_TIMEOUT
+ * value (in)	   : the value to set (lock timeout in msec)
+ *
+ * Note: the drivers do not send a value equal to the one they set last, so a value equal to it right after
+ *	 reconnecting is a resend. If the session has another value, the client changed it later (SET TRANSACTION),
+ *	 and the resend must not undo that. The JDBC driver does not resend.
+ */
+bool
+ux_is_resent_tran_setting (int param_name, int value)
+{
+  int cur_isolation_level, cur_lock_timeout;
+
+  if (cas_shard_flag == ON || !cas_restore.in_resend_window || cas_client_type == CAS_CLIENT_JDBC)
+    {
+      return false;
+    }
+
+  ux_get_tran_setting (&cur_lock_timeout, &cur_isolation_level);
+
+  if (param_name == CCI_PARAM_ISOLATION_LEVEL)
+    {
+      return (cas_restore.api_isolation == value && cur_isolation_level != value);
+    }
+  else
+    {
+      return (cas_restore.api_lock_timeout == value && cur_lock_timeout != value);
+    }
+}
+
+/*
+ * ux_keep_tran_setting () - remember an isolation level or a lock timeout set through SET_DB_PARAMETER, to tell its
+ *			     resend after reconnecting; ux_record_session_restore () writes it with the transaction
+ *			     settings after the request
+ *
+ * param_name (in) : CCI_PARAM_ISOLATION_LEVEL or CCI_PARAM_LOCK_TIMEOUT
+ * value (in)	   : the value set (lock timeout in msec)
+ */
+void
+ux_keep_tran_setting (int param_name, int value)
+{
+  if (cas_shard_flag == ON)
+    {
+      return;
+    }
+
+  if (param_name == CCI_PARAM_ISOLATION_LEVEL)
+    {
+      cas_restore.api_isolation = value;
+    }
+  else
+    {
+      cas_restore.api_lock_timeout = value;
+    }
+  cas_restore.api_changed = true;
+}
+
 void
 ux_database_shutdown (bool request_server)
 {
   if (db_get_connect_status () != 0)	// only if connected to db
     {
+      /* a kept compilation lives in this connection's workspace */
+      hm_stmt_cache_clear ();
       if (request_server)
 	{
 	  db_shutdown ();
@@ -675,6 +1418,121 @@ ux_database_shutdown_for_reconnect (void)
 
   db_set_server_session_key (session_key);
   db_set_session_id (session_id);
+}
+
+/* a SHARD proxy shares the CAS's handles among its clients. A kept compilation runs in a later transaction, and when
+ * its XASL has left the cache only STATEMENT_POOLING brings it back (CAS_ER_STMT_POOLING, and the driver prepares it
+ * again). */
+static bool
+stmt_cache_is_on (void)
+{
+  return cas_shard_flag == OFF && as_info->cur_statement_pooling && shm_appl->max_cached_stmt_count > 0;
+}
+
+/* a PREPARE the statement cache serves: not a CALL (its session does not own its text), no flag that changes its
+ * compilation or its reply, no query replace. Decided here once: an execution clears XASL_CACHE_PINNED and a demote the
+ * replace. */
+static bool
+stmt_cache_serves (int flag, int replace_rule_idx)
+{
+  return stmt_cache_is_on () && replace_rule_idx < 0
+    && !(flag & (CCI_PREPARE_CALL | CCI_PREPARE_UPDATABLE | CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_QUERY_INFO
+		 | CCI_PREPARE_XASL_CACHE_PINNED));
+}
+
+/* the PREPARE flag and the auto commit mode change the compilation or its reply */
+static int
+stmt_cache_variant (char flag, char auto_commit_mode)
+{
+  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
+}
+
+/* the SQL a stored routine prepares, with the method callback's flags, under keys apart from the client's */
+static int
+stmt_cache_routine_variant (int flag)
+{
+  return 0x10000 | (flag & 0xff);
+}
+
+/* one new to the store grows the CAS toward a restart, and freeing those it holds would not shrink it */
+static bool
+stmt_cache_may_keep (DB_SESSION * session)
+{
+  return stmt_cache::was_kept (session) || !restart_is_near ();
+}
+
+/*
+ * ux_stmt_cache_keep () - keep the compilation of a statement the client closes for a later PREPARE of the same text,
+ *   unless its PREPARE reply left a result column untyped: a kept compilation describes it with the type of its last
+ *   execution
+ */
+void
+ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
+{
+  DB_SESSION *session = (DB_SESSION *) srv_handle->session;
+  T_QUERY_RESULT *q_result = srv_handle->q_result;
+  int i;
+
+  /* a schema info handle holds no DB_SESSION */
+  if (!stmt_cache_is_on () || srv_handle->schema_type >= 0 || session == NULL || !stmt_cache::has_record (session)
+      || srv_handle->is_prepared != TRUE || srv_handle->num_q_result != 1 || q_result == NULL)
+    {
+      return;
+    }
+  for (i = 0; i < q_result->num_untyped_column; i++)
+    {
+      if (q_result->untyped_column != NULL && q_result->untyped_column[i])
+	{
+	  return;
+	}
+    }
+  if (!stmt_cache_may_keep (session))
+    {
+      return;
+    }
+
+  hm_stmt_cache_keep (srv_handle->sql_stmt, stmt_cache_variant (srv_handle->prepare_flag, srv_handle->auto_commit_mode),
+		      session);
+  srv_handle->session = NULL;
+}
+
+/* the statement cache lent to the SQL the client's stored routines prepare: the client's store and conditions */
+static DB_SESSION *
+ux_routine_stmt_cache_take (const char *sql, int flag, int *error)
+{
+  *error = NO_ERROR;
+  return stmt_cache_is_on ()? (DB_SESSION *) hm_stmt_cache_take (sql, stmt_cache_routine_variant (flag), error) : NULL;
+}
+
+static void
+ux_routine_stmt_cache_record (const char *sql, int flag, DB_SESSION * session)
+{
+  if (stmt_cache_is_on ())
+    {
+      hm_stmt_cache_record (sql, stmt_cache_routine_variant (flag), session);
+    }
+}
+
+static void
+ux_routine_stmt_cache_keep (const char *sql, int flag, DB_SESSION * session)
+{
+  if (stmt_cache_is_on () && stmt_cache_may_keep (session))
+    {
+      hm_stmt_cache_keep (sql, stmt_cache_routine_variant (flag), session);
+    }
+  else
+    {
+      db_close_session (session);
+    }
+}
+
+void
+ux_stmt_cache_lend_to_routines (void)
+{
+  static const cubmethod::stmt_cache_ops ops =
+    { ux_routine_stmt_cache_take, ux_routine_stmt_cache_record, ux_routine_stmt_cache_keep };
+
+  cubmethod::set_stmt_cache_ops (&ops);
 }
 
 int
@@ -821,8 +1679,29 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       goto prepare_result_set;
     }
 
+  if (stmt_cache_serves (flag, replace_rule_idx))
+    {
+      int cache_error;
+
+      session =
+	(DB_SESSION *) hm_stmt_cache_take (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), &cache_error);
+      if (cache_error != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (cache_error, DBMS_ERROR_INDICATOR);
+	  goto prepare_error;
+	}
+      if (session != NULL)
+	{
+	  /* what the steps below set up, a kept session has: one statement (stmt_cache::store::make_record ()), and
+	   * neither OIDs nor a pinned XASL (stmt_cache_serves ()) */
+	  stmt_id = 1;
+	  goto prepare_compiled;
+	}
+    }
+
   db_init_lexer_lineno ();
-  session = db_open_buffer (sql_stmt);
+  /* the statement cache may keep this compilation after the handle frees sql_stmt */
+  session = db_open_buffer_copy (sql_stmt);
   if (!session)
     {
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
@@ -852,6 +1731,7 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
     }
 
   stmt_id = db_compile_statement (session);
+prepare_compiled:
   if (session->statements && session->statements[0])
     {
       int t_type = (stmt_id < 0) ? session->statements[0]->node_type : db_get_statement_type (session, stmt_id);
@@ -890,7 +1770,6 @@ ux_prepare (char *sql_stmt, int flag, char auto_commit_mode, T_NET_BUF * net_buf
       stmt_type = db_get_statement_type (session, stmt_id);
       srv_handle->is_prepared = TRUE;
     }
-
 prepare_result_set:
   srv_handle->num_markers = num_markers;
   srv_handle->prepare_flag = flag;
@@ -962,6 +1841,13 @@ prepare_result_set:
     }
 
   db_get_cacheinfo (session, stmt_id, &srv_handle->use_plan_cache, &srv_handle->use_query_cache);
+
+  if (session != NULL && srv_handle->is_prepared == TRUE && stmt_cache_serves (flag, replace_rule_idx)
+      && !stmt_cache::has_record (session))
+    {
+      /* recorded now, in the transaction the compilation checked its privileges in */
+      hm_stmt_cache_record (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), session);
+    }
 
   return srv_h_id;
 
@@ -1293,7 +2179,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
-  if (refuse_stream_client_cannot_carry (client_version))
+  if (refuse_stream_client_cannot_carry (client_version, flag))
     {
       err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
       db_query_end (result);
@@ -1699,7 +2585,7 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	}
 
       if ((db_statement_count (session) > 1 && refuse_stream_opened_mid_request ())
-	  || refuse_stream_client_cannot_carry (req_info->client_version))
+	  || refuse_stream_client_cannot_carry (req_info->client_version, flag))
 	{
 	  err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
 	  goto execute_all_error;
@@ -1829,8 +2715,6 @@ execute_all_error:
 }
 
 extern DB_VALUE *db_get_hostvars (DB_SESSION * session);
-extern void jsp_set_prepare_call ();
-extern void jsp_unset_prepare_call ();
 
 int
 ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row, int argc, void **argv,
@@ -3596,6 +4480,56 @@ ux_get_query_info (int srv_h_id, char info_type, T_NET_BUF * net_buf)
   return 0;
 }
 
+typedef struct t_call_param_slot T_CALL_PARAM_SLOT;
+struct t_call_param_slot
+{
+  char mode;
+  DB_TYPE type;
+  // *INDENT-OFF*
+  std::string name;
+  // *INDENT-ON*
+};
+
+static bool
+call_param_slots (T_SRV_HANDLE * srv_handle, int num_markers, std::vector < T_CALL_PARAM_SLOT > &slots)
+{
+  DB_SESSION *session = (DB_SESSION *) srv_handle->session;
+  std::vector < sp_arg_info > params;
+  PT_NODE *statement, *arg;
+  int is_first_out = (srv_handle->prepare_call_info != NULL) ? srv_handle->prepare_call_info->is_first_out : 0;
+  DB_TYPE return_type;
+  int pos, slot;
+
+  if (session == NULL || session->statements == NULL)
+    {
+      return false;
+    }
+  statement = session->statements[0];
+  if (!PT_IS_SP (statement) || !jsp_get_call_params (session->parser, statement, return_type, params))
+    {
+      return false;
+    }
+
+  // *INDENT-OFF*
+  slots.assign (num_markers, T_CALL_PARAM_SLOT { CCI_PARAM_MODE_IN, DB_TYPE_NULL, "" });
+  if (is_first_out && num_markers > 0)
+    {
+      slots[0] = T_CALL_PARAM_SLOT { CCI_PARAM_MODE_OUT, return_type, "" };
+    }
+  for (arg = statement->info.method_call.arg_list, pos = 0; arg != NULL; arg = arg->next, pos++)
+    {
+      slot = PT_IS_INPUT_HOSTVAR (arg) ? arg->info.host_var.index + is_first_out : -1;
+      if (slot < 0 || slot >= num_markers || pos >= (int) params.size ())
+	{
+	  continue;
+	}
+      slots[slot] = T_CALL_PARAM_SLOT { (char) params[pos].mode, params[pos].data_type, params[pos].arg_name };
+    }
+  // *INDENT-ON*
+
+  return true;
+}
+
 int
 ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
 {
@@ -3612,6 +4546,8 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
   short scale;
   int i;
   DB_DOMAIN *domain;
+  std::vector < T_CALL_PARAM_SLOT > call_slots;
+  bool is_call;
 
   srv_handle = hm_find_srv_handle (srv_h_id);
   if (srv_handle == NULL || srv_handle->schema_type >= CCI_SCH_FIRST)
@@ -3644,6 +4580,8 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
       param = db_get_input_markers (session, stmt_id);
     }
 
+  is_call = (srv_handle->prepare_flag & CCI_PREPARE_CALL) && call_param_slots (srv_handle, num_markers, call_slots);
+
   net_buf_cp_int (net_buf, num_markers, NULL);	/* result code */
 
   for (i = 0; i < num_markers; i++)
@@ -3671,7 +4609,17 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
 	  param = db_marker_next (param);
 	}
 
-      if (TP_IS_SET_TYPE (db_type))
+      if (is_call)
+	{
+	  domain = NULL;
+	  param_mode = call_slots[i].mode;
+	  db_type = call_slots[i].type;
+	  precision = 0;
+	  scale = 0;
+	  charset = 0;
+	}
+
+      if (TP_IS_SET_TYPE (db_type) && domain != NULL)
 	{
 	  char set_type;
 	  set_type = get_set_domain (domain, NULL, NULL, NULL, &charset);
@@ -3684,9 +4632,8 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
 	}
 
       net_buf_cp_byte (net_buf, param_mode);
-      net_buf_cp_cas_type_and_charset (net_buf, cas_type, charset);
-      net_buf_cp_short (net_buf, scale);
-      net_buf_cp_int (net_buf, precision, NULL);
+      net_buf_column_info_set (net_buf, cas_type, scale, precision, charset,
+			       is_call ? call_slots[i].name.c_str () : NULL);
     }
 
   return 0;
@@ -4214,38 +5161,57 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
       break;
     case CCI_U_TYPE_NUMERIC:
       {
-	char *value, *p;
-	int val_size;
+	char *value, *p, *input;
+	int val_size, input_len;
 	int precision, scale;
 	char tmp[BUFSIZ];
 
 	net_arg_get_str (&value, &val_size, net_value);
-	if (value != NULL)
+	if (val_size >= (int) sizeof (tmp))
 	  {
-	    strcpy (tmp, value);
-	  }
-	tmp[val_size] = '\0';
-	ut_trim (tmp);
-	precision = strlen (tmp);
-	p = strchr (tmp, '.');
-	if (p == NULL)
-	  {
-	    scale = 0;
+	    /* longer than any NUMERIC string, so it is parsed into a float NUMERIC without a copy into tmp */
+	    input = value;
+	    input_len = (int) strnlen (value, val_size);
+	    precision = DB_DEFAULT_NUMERIC_PRECISION;
+	    scale = DB_DEFAULT_NUMERIC_SCALE;
 	  }
 	else
 	  {
-	    scale = strlen (p + 1);
-	    precision--;
-	  }
-	if (tmp[0] == '-')
-	  {
-	    precision--;
+	    if (value != NULL)
+	      {
+		memcpy (tmp, value, val_size);
+	      }
+	    tmp[val_size] = '\0';
+	    ut_trim (tmp);
+	    precision = strlen (tmp);
+	    p = strchr (tmp, '.');
+	    if (p == NULL)
+	      {
+		scale = 0;
+	      }
+	    else
+	      {
+		scale = strlen (p + 1);
+		precision--;
+	      }
+	    if (tmp[0] == '-')
+	      {
+		precision--;
+	      }
+	    if (precision > DB_MAX_FIXED_NUMERIC_PRECISION)
+	      {
+		/* more digits than a fixed NUMERIC holds, so db_value_put parses it as a literal into a float NUMERIC */
+		precision = DB_DEFAULT_NUMERIC_PRECISION;
+		scale = DB_DEFAULT_NUMERIC_SCALE;
+	      }
+	    input = tmp;
+	    input_len = strlen (tmp);
 	  }
 
 	err_code = db_value_domain_init (&db_val, DB_TYPE_NUMERIC, precision, scale);
 	if (err_code == 0)
 	  {
-	    err_code = db_value_put (&db_val, DB_TYPE_C_CHAR, tmp, strlen (tmp));
+	    err_code = db_value_put (&db_val, DB_TYPE_C_CHAR, input, input_len);
 	  }
       }
       coercion_flag = FALSE;
@@ -5773,6 +6739,7 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
   char class_name_buf[DB_MAX_IDENTIFIER_LENGTH + 1];	/* unique_name = owner.class fits an identifier (DB_MAX_CLASS_LENGTH) */
   char attr_name_buf[DB_MAX_IDENTIFIER_LENGTH + 1];
   DB_OBJECT *class_obj;
+  SM_CLASS *class_;
   DB_ATTRIBUTE *db_attr;
   const char *attr_name;
   const char *class_name, *p;
@@ -5780,6 +6747,7 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
   T_BROKER_VERSION client_version = req_info->client_version;
   char *default_value_string = NULL;
   bool alloced_default_value_string = false;
+  bool is_cub_select_catalog_member;
 
   q_result = (T_QUERY_RESULT *) (srv_handle->cur_result);
   if (q_result == NULL)
@@ -5814,6 +6782,8 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
     {
       net_buf_cp_int (net_buf, 0, &num_tuple_msg_offset);
     }
+
+  is_cub_select_catalog_member = au_is_user_group_member (Au_cub_select_catalog_user, Au_user);
 
   memset ((char *) &tuple_obj, 0, sizeof (T_OBJECT));
   num_tuple = 0;
@@ -5854,18 +6824,26 @@ fetch_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, cha
 	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	}
       attr_name = attr_name_buf;
-      if (srv_handle->schema_type == CCI_SCH_CLASS_ATTRIBUTE)
+
+      /* CUB_SELECT_CATALOG members can see every class in the catalog views, so they skip the check */
+      if (is_cub_select_catalog_member)
 	{
-	  db_attr = db_get_class_attribute (class_obj, attr_name);
+	  err_code = au_fetch_class_force (class_obj, &class_, AU_FETCH_READ);
 	}
       else
 	{
-	  db_attr = db_get_attribute (class_obj, attr_name);
+	  err_code = au_fetch_class (class_obj, &class_, AU_FETCH_READ, AU_SELECT);
+	}
+      if (err_code != NO_ERROR)
+	{
+	  return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
 	}
 
+      db_attr = classobj_find_attribute (class_, attr_name, srv_handle->schema_type == CCI_SCH_CLASS_ATTRIBUTE);
       if (db_attr == NULL)
 	{
-	  return ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ATTRIBUTE, 1, attr_name);
+	  return ERROR_INFO_SET (ER_OBJ_INVALID_ATTRIBUTE, DBMS_ERROR_INDICATOR);
 	}
 
       memset (&attr_info, 0, sizeof (attr_info));
@@ -9436,13 +10414,19 @@ sch_imported_keys (T_NET_BUF * net_buf, char *fktable_name, void **result)
 	  goto exit_on_error;
 	}
 
+      /* Judge by the return value, not by the global error state. db_get_constraints () leaves
+       * ER_OBJ_NO_COMPONENTS as a warning for a class with no constraint, and a warning left by
+       * an earlier request on this connection must not be reported as the error of this one. */
       pktable_cons = db_get_constraints (pktable_obj);
-
-      error = db_error_code ();
-      if (error != NO_ERROR)
+      if (pktable_cons == NULL)
 	{
-	  error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
-	  goto exit_on_error;
+	  error = db_error_code ();
+	  if (error != NO_ERROR && error != ER_OBJ_NO_COMPONENTS)
+	    {
+	      error = ERROR_INFO_SET (error, DBMS_ERROR_INDICATOR);
+	      goto exit_on_error;
+	    }
+	  error = NO_ERROR;
 	}
 
       pk = db_constraint_find_primary_key (pktable_cons);
@@ -10426,9 +11410,16 @@ get_client_result_cache_lifetime (DB_SESSION * session, int stmt_id)
 {
   bool jdbc_cache_is_hint;
   int jdbc_cache_life_time = shm_appl->jdbc_cache_life_time;
+  int isolation_level;
 
-  if (shm_appl->jdbc_cache == 0 || db_get_statement_type (session, stmt_id) != CUBRID_STMT_SELECT
-      || cas_default_isolation_level == TRAN_REPEATABLE_READ || cas_default_isolation_level == TRAN_SERIALIZABLE)
+  if (shm_appl->jdbc_cache == 0 || db_get_statement_type (session, stmt_id) != CUBRID_STMT_SELECT)
+    {
+      return -1;
+    }
+
+  /* the isolation level of this client, not the default of the CAS */
+  ux_get_tran_setting (NULL, &isolation_level);
+  if (isolation_level == TRAN_REPEATABLE_READ || isolation_level == TRAN_SERIALIZABLE)
     {
       return -1;
     }
@@ -11378,24 +12369,27 @@ ux_stream_status_to_restore (void)
 }
 
 /*
- * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that cannot drive it
+ * refuse_stream_client_cannot_carry () - Give up a stream a statement opened for a client that does not drive it
  *
- * The bytes travel in requests 45-51: a driver older than PROTOCOL_V13 has none, and a SHARD proxy passes none to its
- * CAS. Left open, the stream would refuse every later statement of the connection (ux_stream_admits_request).
+ * The bytes travel in requests 45-51, and only an execute with CCI_EXEC_STREAM promises to send them: a driver older
+ * than PROTOCOL_V13 has no such requests, a SHARD proxy passes none to its CAS, and an execute without the flag may
+ * come from code that runs whatever SQL it is given and has no data to send. Left open, the stream would refuse every
+ * later statement of the connection (ux_stream_admits_request).
  */
 static bool
-refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version)
+refuse_stream_client_cannot_carry (T_BROKER_VERSION client_version, char flag)
 {
-  if (!stream_from_is_open ()
-      || (cas_shard_flag != ON && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13)))
+  bool can_request = DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V13);
+
+  if (!stream_from_is_open () || (cas_shard_flag != ON && can_request && (flag & CCI_EXEC_STREAM)))
     {
       return false;
     }
 
   (void) stream_from_abort ();
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_NOT_SUPPORTED, 1,
-	  cas_shard_flag == ON ? "a statement that opens a stream cannot run through a SHARD broker"
-	  : "a statement that opens a stream needs a PROTOCOL_V13 driver");
+	  cas_shard_flag == ON ? "a SHARD broker cannot carry a stream"
+	  : can_request ? "the execute did not request the stream" : "the driver is too old to request a stream");
   return true;
 }
 

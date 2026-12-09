@@ -60,11 +60,13 @@
 #include "xasl_analytic.hpp"
 #include "xserver_interface.h"
 #include "intl_support.h"
+#include "schema_system_catalog_constants.h"
 
 #include "dbtype.h"
 
 #include <chrono>
 #include <regex>
+#include <unordered_map>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -75,6 +77,21 @@
 
 /* value pointer staging for the private-buffer tuple writers: stack for the usual column counts */
 #define QDATA_TUPLE_VALS_STACK 64
+
+/* the two CLS_INFO fields of a class; a time of 0 is a class with no value */
+struct qdata_class_stats
+{
+  unsigned int time_stamp;
+  int strategy;
+};
+
+/* what an execution read, by class (VAL_DESCR); a struct, so query_executor.h declares it without <unordered_map> */
+// *INDENT-OFF*
+struct qdata_class_stats_memo
+{
+  std::unordered_map<OID, qdata_class_stats> by_class;
+};
+// *INDENT-ON*
 
 static bool qdata_is_zero_value_date (DB_VALUE * dbval_p);
 
@@ -224,6 +241,8 @@ static int qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FU
 													   DB_VALUE *
 													   const *,
 													   int const));
+static int qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid,
+				   qdata_class_stats * stats_p);
 
 static bool
 qdata_is_zero_value_date (DB_VALUE * dbval_p)
@@ -556,6 +575,13 @@ qdata_valptr_prog_settle (THREAD_ENTRY * thread_p, valptr_list_node * valptr_lis
       qdata_valptr_prog_compile (thread_p, valptr_list_p, val_desc_p);
     }
   return (valptr_list_p->eval_prog_state == 1) ? valptr_list_p->eval_prog : NULL;
+}
+
+void *
+qdata_valptr_prog_ensure_row (THREAD_ENTRY * thread_p, valptr_list_node * valptr_list_p, val_descr * val_desc_p,
+			      int *error_p)
+{
+  return (void *) qdata_valptr_prog_ensure (thread_p, valptr_list_p, val_desc_p, false, error_p);
 }
 
 /*
@@ -5068,9 +5094,9 @@ qdata_unary_minus_dbval (DB_VALUE * result_p, DB_VALUE * dbval_p)
 
     case DB_TYPE_NUMERIC:
       {
+	int precision = 0, scale = 0, digits = 0;
 	bool is_float_numeric = false;
-	int precision = 0, scale = 0;
-	db_get_numeric_precision_and_scale (dbval_p, &precision, &scale, &is_float_numeric);
+	db_get_numeric_precision_and_scale (dbval_p, &precision, &scale, &digits, &is_float_numeric);
 
 	bool is_value_negative = !dbval_p->domain.numeric_info.is_value_negative;
 	if (is_value_negative && numeric_db_value_is_zero (dbval_p))
@@ -5080,7 +5106,7 @@ qdata_unary_minus_dbval (DB_VALUE * result_p, DB_VALUE * dbval_p)
 	  }
 
 	db_make_numeric (result_p, db_get_numeric (dbval_p), precision, scale, DB_NUMERIC_BUF_SIZE, is_value_negative,
-			 is_float_numeric);
+			 digits, is_float_numeric);
       }
       break;
 
@@ -5781,6 +5807,8 @@ qdata_evaluate_function (THREAD_ENTRY * thread_p, regu_variable_node * function_
       return qdata_evaluate_generic_function (thread_p, funcp, val_desc_p, obj_oid_p, tplrec);
 
     case F_CLASS_OF:
+      /* reads the object's heap page, as the operators of regu_opcode_may_wait () read what the row does not hold */
+      assert (!pgbuf_holds_heap_or_btree_page (thread_p));
       return qdata_get_class_of_function (thread_p, funcp, val_desc_p, obj_oid_p, tplrec);
 
     case F_INSERT_SUBSTRING:
@@ -7504,7 +7532,8 @@ qdata_benchmark (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_DESCR 
 	  ASSERT_ERROR ();
 	  return error;
 	}
-      pr_clear_value (target_value);
+      /* the peeked value is not ours to clear: a constant of the plan, the value of a column the row still needs,
+       * or the result of an operation, which clears it when evaluated again */
     }
 
   bench_clock::time_point end_timept = bench_clock::now ();
@@ -7882,6 +7911,269 @@ exit:
   if (parts != NULL)
     {
       heap_clear_partition_info (thread_p, parts, parts_count);
+    }
+  return error;
+}
+
+/*
+ * qdata_get_sensitivity_label_grade_level () - gets the level of a sensitivity label grade using its name
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)   : thread context
+ *   grade_name(in) : string DB_VALUE holding the name of the grade
+ *   result_p(out)  : the level (integer), or NULL DB_VALUE when no grade has the name
+ *
+ * Note: A grade name is stored lowered as an identifier is, so the name is lowered the same way before it is
+ *	 compared. The grades are those the snapshot of the transaction sees.
+ */
+int
+qdata_get_sensitivity_label_grade_level (THREAD_ENTRY * thread_p, DB_VALUE * grade_name, DB_VALUE * result_p)
+{
+  const char *string;
+  char name[DB_MAX_IDENTIFIER_LENGTH];
+  char lower_name[DB_MAX_IDENTIFIER_LENGTH * INTL_IDENTIFIER_CASING_SIZE_MULTIPLIER];
+  OID class_oid, inst_oid;
+  HFID hfid;
+  ATTR_ID attr_ids[2];
+  RECDES recdes = RECDES_INITIALIZER;
+  HEAP_SCANCACHE scan_cache;
+  HEAP_CACHE_ATTRINFO attr_info;
+  bool scan_cache_started = false;
+  bool attr_info_started = false;
+  MVCC_SNAPSHOT *mvcc_snapshot;
+  DB_VALUE lower_value, *value;
+  SCAN_CODE scan;
+  int size;
+  int error = NO_ERROR;
+
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (grade_name))
+    {
+      return NO_ERROR;
+    }
+
+  /* intl_identifier_lower takes a NUL-terminated string that is valid in the charset of the database; no grade has
+   * a name that is not one */
+  string = db_get_string (grade_name);
+  size = db_get_string_size (grade_name);
+  if (size <= 0 || size >= DB_MAX_IDENTIFIER_LENGTH || memchr (string, '\0', size) != NULL
+      || (lang_charset () == INTL_CODESET_UTF8
+	  && intl_check_utf8 ((const unsigned char *) string, size, NULL) != INTL_UTF8_VALID))
+    {
+      return NO_ERROR;
+    }
+
+  memcpy (name, string, size);
+  name[size] = '\0';
+  intl_identifier_lower (name, lower_name);
+
+  if (xlocator_find_class_oid (thread_p, CT_SENSITIVITY_LABEL_GRADE_NAME, &class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_UNKNOWN_CLASSNAME, 1, CT_SENSITIVITY_LABEL_GRADE_NAME);
+      return ER_LC_UNKNOWN_CLASSNAME;
+    }
+
+  (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
+  scan_cache_started = true;
+
+  if (heap_get_class_record (thread_p, &class_oid, &recdes, &scan_cache, PEEK) != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error);
+      goto exit;
+    }
+
+  or_class_hfid (&recdes, &hfid);
+
+  error = or_get_attrid (&recdes, "name", &attr_ids[0]);
+  if (error == NO_ERROR)
+    {
+      error = or_get_attrid (&recdes, "grade_level", &attr_ids[1]);
+    }
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto exit;
+    }
+  assert (attr_ids[0] != NULL_ATTRID && attr_ids[1] != NULL_ATTRID);
+
+  scan_cache_started = false;
+  error = heap_scancache_end (thread_p, &scan_cache);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  error = heap_attrinfo_start (thread_p, &class_oid, DIM (attr_ids), attr_ids, &attr_info);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+  attr_info_started = true;
+
+  mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  assert (mvcc_snapshot != NULL);
+
+  error = heap_scancache_start (thread_p, &scan_cache, &hfid, &class_oid, true, mvcc_snapshot);
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+  scan_cache_started = true;
+
+  OID_SET_NULL (&inst_oid);
+  while (true)
+    {
+      recdes.data = NULL;
+      scan = heap_next (thread_p, &hfid, &class_oid, &inst_oid, &recdes, &scan_cache, PEEK,
+			HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+      if (scan != S_SUCCESS)
+	{
+	  break;
+	}
+
+      error = heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info);
+      if (error != NO_ERROR)
+	{
+	  goto exit;
+	}
+
+      /* compared as the unique index on the names compares them */
+      value = heap_attrinfo_access (attr_ids[0], &attr_info);
+      db_make_varchar (&lower_value, DB_DEFAULT_PRECISION, lower_name, (int) strlen (lower_name),
+		       db_get_string_codeset (value), db_get_string_collation (value));
+      if (tp_value_compare (value, &lower_value, 0, 0) == DB_EQ)
+	{
+	  db_make_int (result_p, db_get_int (heap_attrinfo_access (attr_ids[1], &attr_info)));
+	  goto exit;
+	}
+    }
+
+  if (scan == S_ERROR)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+exit:
+  if (scan_cache_started)
+    {
+      (void) heap_scancache_end (thread_p, &scan_cache);
+    }
+  if (attr_info_started)
+    {
+      heap_attrinfo_end (thread_p, &attr_info);
+    }
+  return error;
+}
+
+/*
+ * qdata_read_class_stats () - the statistics time and strategy of a class, as the first read in the execution gave
+ *			       them, also for a class with no value: a join asks for each output row, and a read takes
+ *			       two lock requests
+ */
+static int
+qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid, qdata_class_stats * stats_p)
+{
+  CLS_INFO *cls_info_p = NULL;
+  int error;
+
+  /* the two operators take only class_of of a _db_class scan (pt_check_class_stats_by_oid_arg ()), so a query
+   * evaluates them, never an index, a partition or a filter expression */
+  assert (vd != NULL);
+
+  if (vd->class_stats_memo != NULL)
+    {
+      const auto found = vd->class_stats_memo->by_class.find (*class_oid);
+      if (found != vd->class_stats_memo->by_class.end ())
+	{
+	  *stats_p = found->second;
+	  return NO_ERROR;
+	}
+    }
+
+  error = catalog_get_class_info_nowait (thread_p, class_oid, &cls_info_p);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  stats_p->time_stamp = cls_info_p != NULL ? cls_info_p->ci_time_stamp : 0;
+  stats_p->strategy = cls_info_p != NULL ? cls_info_p->ci_stats_strategy : CLS_STATS_UNKNOWN;
+  catalog_free_class_info_and_init (cls_info_p);
+
+  // *INDENT-OFF*
+  try
+    {
+      if (vd->class_stats_memo == NULL)
+	{
+	  /* the server's new returns NULL rather than throw (memory_wrapper.hpp) */
+	  vd->class_stats_memo = new qdata_class_stats_memo ();
+	}
+      if (vd->class_stats_memo != NULL)
+	{
+	  vd->class_stats_memo->by_class.emplace (*class_oid, *stats_p);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* the next row of the class reads CLS_INFO again */
+    }
+  // *INDENT-ON*
+  return NO_ERROR;
+}
+
+void
+qdata_free_class_stats_memo (VAL_DESCR * vd)
+{
+  delete vd->class_stats_memo;
+  vd->class_stats_memo = NULL;
+}
+
+/*
+ * qdata_get_class_stats_by_oid () - when and how the statistics of a class were last collected
+ *   return: NO_ERROR, or error code
+ *   thread_p(in)    : thread context
+ *   vd(in/out)      : the execution; it keeps what it read, by class (qdata_read_class_stats ())
+ *   class_value(in) : the class object
+ *   result_p(out)   : DATETIME for T_CLASS_LAST_ANALYZED_BY_OID, INTEGER for T_CLASS_STATS_STRATEGY_BY_OID
+ *                     (0 sampling, 1 full scan); NULL when catalog_get_class_info_nowait () has no value or the
+ *                     class was never analyzed. A class analyzed before the strategy was recorded has the time only.
+ *   op(in)          : which of the two to return
+ */
+int
+qdata_get_class_stats_by_oid (THREAD_ENTRY * thread_p, VAL_DESCR * vd, DB_VALUE * class_value, DB_VALUE * result_p,
+			      OPERATOR_TYPE op)
+{
+  OID class_oid;
+  qdata_class_stats stats;
+  DB_VALUE timestamp_val;
+  int error;
+
+  db_make_null (result_p);
+
+  if (DB_IS_NULL (class_value) || DB_VALUE_DOMAIN_TYPE (class_value) != DB_TYPE_OID)
+    {
+      return NO_ERROR;
+    }
+  class_oid = *db_get_oid (class_value);
+  if (OID_ISNULL (&class_oid) || OID_ISTEMP (&class_oid))
+    {
+      return NO_ERROR;
+    }
+
+  error = qdata_read_class_stats (thread_p, vd, &class_oid, &stats);
+  if (error != NO_ERROR || stats.time_stamp == 0)
+    {
+      return error;
+    }
+
+  if (op == T_CLASS_LAST_ANALYZED_BY_OID)
+    {
+      db_make_timestamp (&timestamp_val, stats.time_stamp);
+      error = db_timestamp_to_datetime (&timestamp_val, result_p);
+    }
+  else if (stats.strategy != CLS_STATS_UNKNOWN)
+    {
+      assert (op == T_CLASS_STATS_STRATEGY_BY_OID);
+      db_make_int (result_p, stats.strategy == CLS_STATS_FULLSCAN ? 1 : 0);
     }
   return error;
 }
