@@ -62,6 +62,13 @@ jobs:
       - run:
           name: Submodules
           command: |
+            # The checkout step rewrites https://github.com to SSH, which the image's OpenSSH
+            # cannot use with GitHub; drop the rewrites so the submodules clone over HTTPS.
+            for scope in --global --local; do
+              { git config $scope --name-only --get-regexp '^url\..*\.insteadof$' || true; } | while read -r key; do
+                git config $scope --unset-all "$key"
+              done
+            done
             git submodule sync
             git submodule update --init
       - run:
