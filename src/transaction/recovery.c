@@ -950,7 +950,13 @@ struct rvfun RV_fun[] = {
    NULL,
    heap_rv_bsmap_link,
    NULL,
-   log_rv_dump_hexa}
+   log_rv_dump_hexa},
+  {RVBT_2PC_UNIQUE_STATS,
+   "RVBT_2PC_UNIQUE_STATS",
+   NULL,
+   log_rv_outside_noop_redo,
+   NULL,
+   NULL}
 };
 
 /*
