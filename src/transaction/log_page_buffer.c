@@ -8297,9 +8297,12 @@ logpb_set_backup_info_in_header (LOG_HEADER * log_hdr, FILEIO_BACKUP_LEVEL backu
  *   num_threads(in): number of threads
  *   zip_method(in): compression method
  *   zip_level(in): compression level
- *   skip_activelog(in):
- *   sleep_msecs(in):
+ *   skip_activelog(in): must be 0; the active log is always backed up
+ *   sleep_msecs(in): sleep time per 1MB of data volume read, server only (0: use io_backup_sleep_msecs)
+ *   separate_keys(in): copy the TDE keys file to a separate file instead of into the backup volume
  *
+ * The body runs in the steps marked "Step n" below. The log header records the backup only in step 10, after
+ * the last call that can fail. Every error after step 1 jumps to the error label at the end.
  */
 int
 logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_path, FILEIO_BACKUP_LEVEL backup_level,
@@ -8353,6 +8356,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   size_t read_thread_count = 0;
   int specified_thread_count = num_threads;
 
+  /* Step 1 (server only): allow one backup at a time. Step 12 and the error label clear the flag. */
 #if defined (SERVER_MODE)
   // check whether there is ongoing backup.
   LOG_CS_ENTER (thread_p);
@@ -8368,6 +8372,7 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
   LOG_CS_EXIT (thread_p);
 #endif /* SERVER_MODE */
 
+  /* Step 2: prepare: mount the TDE keys file, open the backup session and start the read workers (server only). */
   memset (&session, 0, sizeof (FILEIO_BACKUP_SESSION));
 
   /*
@@ -8413,6 +8418,11 @@ logpb_backup (THREAD_ENTRY * thread_p, int num_perm_vols, const char *allbackup_
 loop:
 #endif /* SERVER_MODE */
 
+  /*
+   * Step 3: (server only) wait until no checkpoint and no no-logging index build is running, leaving LOG_CS while it
+   * sleeps, and block checkpoints. Then, in both modes, read the checkpoint LSA and the log end where the page copy
+   * starts, and leave LOG_CS.
+   */
   // actually, it is not really necessary for SA but just for code consistency.
   LOG_CS_ENTER (thread_p);
 
@@ -8500,6 +8510,7 @@ loop:
 
   LOG_CS_EXIT (thread_p);
 
+  /* Step 4: check the level. An incremental backup starts at the LSA of the lower level backup. */
   switch (backup_level)
     {
 
@@ -8544,6 +8555,9 @@ loop:
     }
 
   /*
+   * Step 5: read the backup information file. If the previous backup of this level is in the same location, delete
+   * the backup volumes of this level and higher, after asking the user.
+   *
    * Check for existing backup volumes in this location, and warn
    * the user that they will be destroyed.
    */
@@ -8645,6 +8659,7 @@ loop:
   LSA_COPY (&all_bkup_info[2].lsa, &log_Gl.hdr.bkup_level2_lsa);
   all_bkup_info[2].at_time = log_Gl.hdr.bkinfo[2].bkup_attime;
 
+  /* Step 6: print the verbose header. */
   if (session.verbose_fp)
     {
       if (backup_level != FILEIO_BACKUP_FULL_LEVEL)
@@ -8727,7 +8742,12 @@ loop:
       fprintf (session.verbose_fp, "-----------------------------------------------------------------------------\n");
     }
 
-  /* Begin backing up in earnest */
+  /*
+   * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
+   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
+   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
+   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
+   */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
   LSA_COPY (&session.bkup.bkuphdr->start_log_end_lsa, &bkup_start_log_end_lsa);
@@ -8779,15 +8799,16 @@ loop:
 	case LOG_DBLOG_INFO_VOLID:
 	case LOG_DBLOG_BKUPINFO_VOLID:
 	  /*
-	   * These information volumes are backed-up at the very end.
+	   * The log information volume is copied in step 8. The backup
+	   * information file is not copied; step 8 and step 10 rewrite it.
 	   */
 	  volid++;
 	  continue;
 	case LOG_DBLOG_ACTIVE_VOLID:
 	  /*
-	   * Archiving log active must be done after all data volumes
-	   * have been backed up (in order to insure we get all of the
-	   * log records needed to restore consistency).
+	   * The active log is copied after this loop (step 8), when all data volumes
+	   * have been backed up, so that it holds all of the log records needed to
+	   * restore consistency. Go on to the first data volume.
 	   */
 	  volid = LOG_DBFIRST_VOLID;
 	  continue;
@@ -8824,6 +8845,12 @@ loop:
       bkup_in_progress = true;
     }
   while (volid != NULL_VOLID);
+
+  /*
+   * Step 8: under LOG_CS, flush the log, choose the archives this backup needs and pin them (the pin is server only),
+   * copy the log information volume, write the backup information file, copy the active log, then stamp end_time and
+   * wait for the next second. Every error inside exits LOG_CS before it jumps to the error label.
+   */
 
   /* at here, diable multi-thread usage for fast Log copy */
   session.read_thread_info.num_threads = 1;
@@ -8991,6 +9018,7 @@ loop:
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_BACKUP_CS_EXIT, 1, log_Name_active);
 
+  /* Step 9: out of LOG_CS, copy the archives chosen in step 8. */
   if (first_arv_needed >= 0 && first_arv_needed <= last_arv_needed)
     {
       /* Once per backup: the only trace of a phase that ER_LOG_BACKUP_CS_ENTER and _EXIT no longer bracket. */
@@ -9007,6 +9035,10 @@ loop:
       _er_log_debug (ARG_FILE_LINE, "Backup of log archives %d to %d finished", first_arv_needed, last_arv_needed);
     }
 
+  /*
+   * Step 10: finish the backup volumes, stop the read workers (server only), write the final backup information file,
+   * then record the backup in the log header. Recording it is the success point.
+   */
   if (fileio_finish_backup (thread_p, &session) == NULL)
     {
       error_code = ER_FAILED;
@@ -9023,9 +9055,9 @@ loop:
       goto error;
     }
 
-  /* Past the last point that can destroy the backup: every error path above calls fileio_abort_backup (), which
-   * removes all backup volumes of this level. Recording only here makes the outcome atomic with nothing to undo -
-   * a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
+  /* Past the last point that can destroy the backup: every error path above (after step 1) leaves through the error
+   * label before the log header records this backup. Recording only here makes the outcome atomic with nothing to
+   * undo - a backup that fails or is killed leaves the previous record untouched. Archive deletion waits for the same
    * point.
    *
    * The active log image was copied before this, so it carries the previous backup's record. Taking an
@@ -9035,6 +9067,7 @@ loop:
   logpb_flush_header (thread_p);
   LOG_CS_EXIT (thread_p);
 
+  /* Step 11: remove the archives that are no longer needed (-r), and print the verbose footer. */
   if (delete_unneeded_logarchives != false)
     {
       catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_DATABASE_BACKUP_WAS_TAKEN);
@@ -9068,6 +9101,11 @@ loop:
       fprintf (session.verbose_fp, "[ Database(%s) %s Backup end ]\n", boot_db_name (), str_tmp);
     }
 
+  /*
+   * Step 12: clean up. With false, fileio_abort_backup () ends the session without removing the backup volumes.
+   * Then (server only) let checkpoints run again and clear the backup flags. The error label below does the same, also
+   * stops the read workers, and removes the backup volumes this backup has written when bkup_in_progress is set.
+   */
   fileio_abort_backup (thread_p, &session, false);
 
 #if defined(SERVER_MODE)

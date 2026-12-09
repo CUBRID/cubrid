@@ -575,7 +575,9 @@ unloaddb: 데이터베이스에서 스키마와 객체를 언로드\n\
       --latest-image          오브젝트 (객체)를 언로드할 때, 데이터 볼륨의 최신 이미지를 언로드합니다. 이 과정에서 로그 볼륨은 참조되지 않으며, MVCC는 무시됩니다.\n\
                               커밋되지않은 데이터와 제거되었지만 배큠되지 않은 데이터가 포함될 수 있습니다; 기본 값: 사용 안 함\n\
       --data-format=NUMBER    0: 텍스트, 1: 바이너리, 2: LZ4로 압축한 바이너리; 기본값: 0\n\
-  -t, --thread-count=COUNT    사용할 스레드 개수를 지정; 기본값: 1 최대값: 127\n\
+      --read-ahead-sectors=NUMBER 서버가 테이블을 읽으면서 미리 읽는 섹터(섹터당 64페이지) 수의 상한; 서버가 그 안에서 거리를 조정함; 0: 미리 읽지 않음; 기본값: 32 최대값: 32\n\
+      --fetcher-count=COUNT   -t 중에서 테이블의 행을 병렬로 가져오는 연결 수의 상한; -C와 함께 사용; 0: 상한 없음; 기본값: 0 최대값: 8\n\
+  -t, --thread-count=COUNT    행을 가져오고 변환하는 스레드 개수, 테이블 크기와 데이터 형식에 따라 나누어 씀; 기본값: 1 최대값: 127\n\
       --enhanced-estimates    언로드할 테이블의 정확한 레코드 건수 수집; 기본값 : 미적용\n\
   -v, --verbose               많은 상태 메시지를 출력; 기본값: 출력 안 함\n\
       --use-delimiter         식별자 처음과 끝에 '"' 사용; 기본값: 사용 안 함\n\
@@ -1405,3 +1407,12 @@ usage: %1$s upgradedb [옵션] database-name\n\
                                2 업그레이드 필요\n\
   -f, --force                  확인 프롬프트 없이 업그레이드를 적용합니다\n\
   -v, --verbose                업그레이드 스크립트를 적용 전에 출력합니다\n
+
+$set 62 MSGCAT_UTIL_SET_RKCHECK
+60 \
+rkcheck: HA 복제 키 제약 조건 준수 여부를 검사합니다.\n\
+사용법: %1$s rkcheck [OPTION] database-name\n\
+\n\
+valid option:\n\
+    -r, --rk-check           RK(Replication Key) 제약사항을 확인합니다.\n\
+    -f, --fk-check           FK(Foreign Key) 제약사항을 확인합니다.\n
