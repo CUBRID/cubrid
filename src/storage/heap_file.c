@@ -29164,11 +29164,15 @@ retry:
 	}
 
       /* MVCC class: the self-lock above covers the unique/FK check, so skip the per-row lock on every slot,
-       * appended or reused. Reused-slot skip is safe -- a slot is reusable only after the old deleter committed
-       * (its X-lock bars any surviving conflicting holder), and DML consumers re-validate the row's MVCCID
-       * after locking. Non-MVCC classes take no self-lock and still need the per-row X-lock below. */
+       * appended or reused. A reused OID can still be locked by a live transaction -- an insert rolled back to a
+       * savepoint frees its slot at once -- and a row put there would wait for that transaction: leave the slot.
+       * Non-MVCC classes take no self-lock and still need the per-row X-lock below. */
       if (!mvcc_is_mvcc_disabled_class (&context->class_oid))
 	{
+	  if (slot_id < slot_count && lock_has_other_tran_on_object (thread_p, &context->res_oid, &context->class_oid))
+	    {
+	      continue;
+	    }
 	  return NO_ERROR;
 	}
 
