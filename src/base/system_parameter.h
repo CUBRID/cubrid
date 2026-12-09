@@ -596,6 +596,9 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
+  /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
+  PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+
   PRM_ID_HA_WRITESET_MAX_KEYS,
 
   PRM_ID_HA_WRITESET_TRACE_LEVEL,
