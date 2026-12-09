@@ -1250,7 +1250,7 @@ disk_get_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 * next_volid, char *n
 
 /*
  * disk_rv_redo_dboutside_newvol () - Redo the initialization of a disk from the point of view of operating system
- *   return: NO_ERROR
+ *   return: error code (the volume cannot be named or created)
  *   rcv(in): Recovery structure
  */
 int
@@ -1387,12 +1387,16 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   /* remove the volume where media recovery created it (restoredb -u), never the file at the logged path */
   vol_label = log_recovery_relocate_volume_label ((const char *) rcv->data, relocated_label);
-  if (vol_label == NULL)
+  if (vol_label != NULL)
     {
-      ASSERT_ERROR_AND_SET (ret);
-      return ret;
+      ret = disk_unformat (thread_p, vol_label);
     }
-  ret = disk_unformat (thread_p, vol_label);
+  else
+    {
+      /* the redo of the volume creation fails on the same name, so there is no file to remove; the caller ignores
+       * the error, so finish the cleanup below */
+      ASSERT_ERROR_AND_SET (ret);
+    }
   /* we need to remove from volume info file too... the only way is to recreate it. */
   (void) logpb_recreate_volume_info (thread_p);
   log_append_dboutside_redo (thread_p, RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, 0, NULL);
@@ -1610,19 +1614,21 @@ disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   change = (DISK_RECV_CHANGE_CREATION *) rcv->data;
 
-  memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
-  memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
   vol_fullname = log_recovery_relocate_volume_label (change->vol_fullname, relocated_label);
   if (vol_fullname == NULL)
     {
       ASSERT_ERROR_AND_SET (ret);
       return ret;
     }
+
+  memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
+  memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
   ret = disk_vhdr_set_vol_fullname (vhdr, vol_fullname);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  return NO_ERROR;
+  /* a relocated name can be longer than the logged one and not fit in the header */
+  return ret;
 }
 
 /*
@@ -1670,7 +1676,8 @@ disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   ret = disk_vhdr_set_next_vol_fullname (vhdr, next_vol_fullname);
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  return NO_ERROR;
+  /* a relocated name can be longer than the logged one and not fit in the header */
+  return ret;
 }
 
 /*
