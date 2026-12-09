@@ -1026,7 +1026,8 @@ thread_suspend_with_other_mutex (cubthread::entry *thread_p, pthread_mutex_t *mu
  * thread_slot_wait_begin (), thread_slot_wait_end () - around a wait on another module's condition variable: the
  *   concurrency slot is left to the slot daemon as in a lock wait, and taken back after
  *
- * Note: the daemon takes slots only from TS_WAIT entries, under the entry lock, so m_slot is read under it too.
+ * Note: the daemon takes slots only from TS_WAIT entries and from entries in a remote wait, under the entry lock, so
+ *   m_slot is read under it too.
  */
 void
 thread_slot_wait_begin (cubthread::entry *thread_p, cubthread::entry::status &status, void *&holder)
