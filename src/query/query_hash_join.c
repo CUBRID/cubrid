@@ -8804,12 +8804,30 @@ private:
       }
   }
 
+  /* A worker that stopped early (its LIMIT quota is full, a row failed) left its inner scans where they stopped, and a
+   * fixed heap scan among them still holds its page. Let it go before the barrier: the leader waits there for every
+   * worker, and a sibling worker that queues for the page behind a writer waiting for it never arrives */
+  void release_chain_pages (cubthread::entry & thread_ref)
+  {
+    for (XASL_NODE * xptr = m_stage_xasl->scan_ptr; xptr != nullptr; xptr = xptr->scan_ptr)
+      {
+	ACCESS_SPEC_TYPE *specp = xptr->spec_list;
+	if (specp != nullptr && specp->type != TARGET_HASH_PROBE && xptr->curr_spec != nullptr
+	    && specp->s_id.type == S_HEAP_SCAN && specp->s_id.s.hsid.scan_cache.page_watcher.pgptr != NULL)
+	  {
+	    pgbuf_ordered_unfix (&thread_ref, &specp->s_id.s.hsid.scan_cache.page_watcher);
+	  }
+      }
+  }
+
   void wave_loop (cubthread::entry & thread_ref)
   {
     UINT64 my_gen = 0;
 
     for (;;)
       {
+	/* the leader waits here for every worker: a page held across the wait can wait for a writer that waits for it */
+	assert (!pgbuf_holds_heap_or_btree_page (&thread_ref));
 	{
 	  std::unique_lock<std::mutex> lk (m_ctx->wave_mu);
 	  m_ctx->wave_cv.wait (lk, [&] () { return m_ctx->wave_gen != my_gen || m_ctx->stage_done; });
@@ -8824,6 +8842,7 @@ private:
 	hjoin_trace_mark (&thread_ref, &mark);
 	run_one_wave (thread_ref);
 	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
+	release_chain_pages (thread_ref);
 
 	{
 	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
