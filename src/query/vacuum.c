@@ -2827,11 +2827,12 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
     }
   assert (!OID_ISNULL (&class_oid));
 
-  /* Get HFID for class OID. */
+  /* Get HFID for class OID. A timed-out page fix is expected: it leaves the block for a later run
+   * (vacuum_check_shutdown_interruption). */
   error_code = file_descriptor_get (thread_p, vfid, &file_descriptor);
   if (error_code != NO_ERROR)
     {
-      assert_release (false);
+      assert_release (error_code == ER_PAGE_LATCH_TIMEDOUT);
     }
   else
     {
@@ -2839,7 +2840,7 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
       error_code = file_get_type (thread_p, vfid, &ftype);
       if (error_code != NO_ERROR)
 	{
-	  assert_release (false);
+	  assert_release (error_code == ER_PAGE_LATCH_TIMEDOUT);
 	}
     }
   if (error_code != NO_ERROR)
@@ -2847,7 +2848,7 @@ vacuum_heap_get_hfid_and_file_type (THREAD_ENTRY * thread_p, VACUUM_HEAP_HELPER 
       vacuum_er_log_error (VACUUM_ER_LOG_HEAP,
 			   "Failed to obtain heap file identifier for class %d|%d|%d)", OID_AS_ARGS (&class_oid));
 
-      assert_release (false);
+      assert_release (error_code == ER_PAGE_LATCH_TIMEDOUT);
       return error_code;
     }
   if (HFID_IS_NULL (&helper->hfid) || (ftype != FILE_HEAP && ftype != FILE_HEAP_REUSE_SLOTS))
