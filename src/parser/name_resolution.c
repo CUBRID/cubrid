@@ -100,6 +100,8 @@ struct natural_join_attr_info
   char *name;
   PT_TYPE_ENUM type_enum;
   PT_MISC_TYPE meta_class;
+  DB_ATTRIBUTE *db_attr;	/* the column of a table, or NULL */
+  PT_NODE *column;		/* the column of a subquery or a CTE, or NULL */
   NATURAL_JOIN_ATTR_INFO *next;
 };
 
@@ -9512,6 +9514,8 @@ generate_natural_join_attrs_from_subquery (PT_NODE * subquery_attrs_list, NATURA
 	}
 
       attr_cur->type_enum = pt_cur->type_enum;
+      attr_cur->db_attr = NULL;
+      attr_cur->column = pt_cur;
 
       attr_cur->meta_class = PT_NORMAL;
       if (pt_cur->node_type == PT_NAME)
@@ -9569,6 +9573,8 @@ generate_natural_join_attrs_from_db_attrs (DB_ATTRIBUTE * db_attrs, NATURAL_JOIN
       attr_cur->name = (char *) db_attribute_name (db_attr_cur);
       attr_cur->type_enum = pt_db_to_type_enum (db_attribute_type (db_attr_cur));
       attr_cur->meta_class = (db_attribute_is_shared (db_attr_cur) ? PT_SHARED : PT_NORMAL);
+      attr_cur->db_attr = db_attr_cur;
+      attr_cur->column = NULL;
 
       if (attr_head == NULL)
 	{
@@ -9734,6 +9740,15 @@ pt_create_pt_name (PARSER_CONTEXT * parser, PT_NODE * spec, NATURAL_JOIN_ATTR_IN
   name->info.name.original = pt_append_string (parser, NULL, attr->name);
   name->type_enum = attr->type_enum;
   name->info.name.meta_class = attr->meta_class;
+  /* typed as name binding types a reference to the column: an untyped NUMERIC key takes the default precision */
+  if (attr->db_attr != NULL)
+    {
+      pt_get_attr_data_type (parser, attr->db_attr, name);
+    }
+  else if (attr->column != NULL && attr->column->data_type != NULL)
+    {
+      name->data_type = parser_copy_tree_list (parser, attr->column->data_type);
+    }
   if (spec->info.spec.range_var != NULL)
     {
       /* qualify the name with the range variable, as name binding does. the join condition is printed with it */
