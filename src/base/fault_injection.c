@@ -81,6 +81,8 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_LOG_2PC_PREPARE_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_LOG_ABORT_PREPARED_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL, fi_handler_random_fail, FI_INIT_STATE},
   {FI_TEST_BTREE_LOAD_NO_LOGGING_HOLD, fi_handler_hold, FI_INIT_STATE},
   /* DBLINK 2PC recovery test: deterministic exit at specific protocol step */
