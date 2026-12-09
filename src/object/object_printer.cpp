@@ -1243,6 +1243,31 @@ void object_printer::describe_class (struct db_object *class_op)
 	}
     }
 
+  /* comment */
+  auto describe_comment = [&] ()
+  {
+    if (class_descr.comment != NULL && class_descr.comment[0] != '\0')
+      {
+	DB_VALUE comment_value;
+	db_make_null (&comment_value);
+	db_make_string (&comment_value, class_descr.comment);
+
+	m_buf (" COMMENT=");
+
+	db_value_printer printer (m_buf, false, m_exact_text);
+
+	printer.describe_value (&comment_value);
+	pr_clear_value (&comment_value);
+      }
+  };
+
+  /* The grammar reads COMMENT among the table options before the partition clause, so the exact text puts it first.
+   * SHOW CREATE TABLE keeps its output. */
+  if (m_exact_text)
+    {
+      describe_comment ();
+    }
+
   /* partition */
   if (!class_descr.partition.empty ())
     {
@@ -1261,19 +1286,9 @@ void object_printer::describe_class (struct db_object *class_op)
 	}
     }
 
-  /* comment */
-  if (class_descr.comment != NULL && class_descr.comment[0] != '\0')
+  if (!m_exact_text)
     {
-      DB_VALUE comment_value;
-      db_make_null (&comment_value);
-      db_make_string (&comment_value, class_descr.comment);
-
-      m_buf (" COMMENT=");
-
-      db_value_printer printer (m_buf, false, m_exact_text);
-
-      printer.describe_value (&comment_value);
-      pr_clear_value (&comment_value);
+      describe_comment ();
     }
 }
 
@@ -1288,7 +1303,6 @@ void object_printer::describe_class (struct db_object *class_op)
 void object_printer::describe_partition_info (const sm_partition &partinfo)
 {
   DB_VALUE ele;
-  char col_name[DB_MAX_IDENTIFIER_LENGTH + 1];
 
   m_buf ("PARTITION BY ");
 
@@ -1315,9 +1329,9 @@ void object_printer::describe_partition_info (const sm_partition &partinfo)
       char *ptr2 = strstr (ptr + 7, " FROM ");
       if (ptr2)
 	{
-	  strncpy (col_name, ptr + 7, CAST_STRLEN (ptr2 - (ptr + 7)));
-	  col_name[CAST_STRLEN (ptr2 - (ptr + 7))] = 0;
-	  m_buf ("%s) ", col_name);
+	  /* the partition expression can be longer than an identifier */
+	  m_buf.add_bytes (ptr2 - (ptr + 7), ptr + 7);
+	  m_buf (") ");
 	}
     }
 

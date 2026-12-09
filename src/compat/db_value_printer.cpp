@@ -104,6 +104,8 @@ namespace
    * Note: The parser reads a literal with an exponent by strtod (), and a float column casts the double. A literal
    *       with a decimal point and no exponent is a NUMERIC, whose cast to a double can differ in the last bit,
    *       so FLOAT and DOUBLE are printed by "%.*e". 17 significant digits always read back to the same double.
+   *       A float near FLT_MAX can round to a double over FLT_MAX, which a float column rejects as an overflow,
+   *       so a float also needs the read back value within FLT_MAX.
    */
   int exact_precision (double value, bool is_float, bool exponent)
   {
@@ -115,7 +117,7 @@ namespace
       {
 	snprintf (tbuf, sizeof (tbuf), exponent ? "%.*e" : "%.*g", digits - offset, value);
 	double read_back = strtod (tbuf, NULL);
-	if (is_float ? (float) read_back == (float) value : read_back == value)
+	if (is_float ? ((float) read_back == (float) value && std::fabs (read_back) <= FLT_MAX) : read_back == value)
 	  {
 	    break;
 	  }

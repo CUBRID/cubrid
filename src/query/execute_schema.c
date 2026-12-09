@@ -10655,6 +10655,23 @@ do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
   string_buffer ddl_text;
   ddl_text ("%s%s%s", create_table, qualified_name.get_buffer (), class_text.get_buffer () + head.len ());
 
+  /* a consumer runs the text: if a part of the printer makes text that the parser cannot read, the end of the
+   * statement logs the user's text instead of a broken DDL. This does not catch an error of a later step, such as
+   * the coercion of a default value */
+  PARSER_CONTEXT *check_parser = parser_create_parser ();
+  if (check_parser == NULL)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+  PT_NODE **check_stmts = parser_parse_string (check_parser, ddl_text.get_buffer ());
+  bool is_readable = (check_stmts != NULL && check_stmts[0] != NULL && check_parser->statement_number == 1
+		      && !pt_has_error (check_parser));
+  parser_free_parser (check_parser);
+  if (!is_readable)
+    {
+      return ER_FAILED;
+    }
+
   return log_supplement_statement (CDC_CREATE, CDC_TABLE, ws_oid (class_obj), &null_oid, ddl_text.get_buffer ());
 }
 
@@ -10671,7 +10688,8 @@ do_supplemental_create_select_table_text (DB_OBJECT * class_obj)
  *       by do_supplemental_create_select_index (). If do_create_entity () fails after this and rolls back to its
  *       savepoint, it logs DROP TABLE by do_supplemental_create_select_rollback (); a failure after
  *       do_create_entity (), such as of the statement replication of HA, does not.
- *       If the text cannot be made or logged, or an index of the statement has no name, cdc_ddl_logged stays 0 and
+ *       If the text cannot be made, read back by the parser or logged, or an index of the statement has no name,
+ *       cdc_ddl_logged stays 0 and
  *       the end of the statement logs the user's text. The error of this does not change the error of the statement.
  */
 static void
