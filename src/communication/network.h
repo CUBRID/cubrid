@@ -319,6 +319,9 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
   \
+  /* one MVCC snapshot for the connections of a client process (unloaddb --fetcher-count), appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT) \
   /* distributed (2PC) transaction information for tranlist --global, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN)
 
