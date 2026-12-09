@@ -1632,7 +1632,9 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    c_data_type = SQL_C_CHAR;
 	    sql_bind_type = SQL_TYPE_TIMESTAMP;
 
-	    sprintf (value_list->time_stemp_str_val, "%d-%d-%d %d:%d:%d.%d", yr, mon, day, hh, mm, ss, ms);
+	    /* The digits after the point are a fraction of a second, so 5 ms is .005: ".5" would be read as 500 ms. */
+	    sprintf (value_list->time_stemp_str_val, "%04d-%02d-%02d %02d:%02d:%02d.%03d", yr, mon, day, hh, mm, ss,
+		     ms);
 	    value_list->cbValue = SQL_NTS;
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
