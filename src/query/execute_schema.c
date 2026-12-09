@@ -2022,7 +2022,10 @@ do_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	case PT_RENAME_ATTR_MTHD:
 	  {
 	    /* Altering the column name does affect the histogram. Drop histogram before renaming the column. */
-	    if (alter->info.alter.alter_clause.rename.old_name != NULL)
+	    /* read this clause, not the statement's first one: the members of alter_clause overlay each other, and
+	     * the first clause of "ADD COLUMN ..., RENAME COLUMN ..." has no old_name */
+	    assert (crt_clause->node_type == PT_ALTER);
+	    if (crt_clause->info.alter.alter_clause.rename.old_name != NULL)
 	      {
 		const char *attr_name = crt_clause->info.alter.alter_clause.rename.old_name->info.name.original;
 		if (attr_name != NULL)

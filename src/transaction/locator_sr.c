@@ -2583,6 +2583,14 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
     case LC_FETCH_CATALOG_VERSION:
       mvcc_snapshot = logtb_get_catalog_read_snapshot (thread_p, &mvcc_snapshot_catalog, &catalog_read_holds_vacuum);
       assert (mvcc_snapshot != NULL);
+      if (mvcc_snapshot == NULL)
+	{
+	  /* a system transaction gets no catalog read snapshot; a NULL snapshot would mean
+	   * LC_FETCH_CURRENT_VERSION. Read as LC_FETCH_DIRTY_VERSION does, the fetch of the other catalog rows */
+	  assert (!catalog_read_holds_vacuum);
+	  mvcc_snapshot_dirty.snapshot_fnc = mvcc_satisfies_dirty;
+	  mvcc_snapshot = &mvcc_snapshot_dirty;
+	}
       break;
 
     case LC_FETCH_CURRENT_VERSION:

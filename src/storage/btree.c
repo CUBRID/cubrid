@@ -30502,6 +30502,14 @@ btree_find_unique_internal (THREAD_ENTRY * thread_p, BTID * btid, SCAN_OPERATION
 	      find_unique_helper.snapshot =
 		logtb_get_catalog_read_snapshot (thread_p, &catalog_read_snapshot, &catalog_read_holds_vacuum);
 	      assert (find_unique_helper.snapshot != NULL);
+	      if (find_unique_helper.snapshot == NULL)
+		{
+		  /* a system transaction gets no catalog read snapshot. Without any snapshot the key's objects
+		   * would be read whatever their visibility, deleted ones too; read as the other catalog classes
+		   * do instead */
+		  assert (!catalog_read_holds_vacuum);
+		  find_unique_helper.snapshot = &dirty_snapshot;
+		}
 	      key_function = btree_key_find_unique_version_oid;
 	      find_unique_helper.lock_mode = NULL_LOCK;
 	    }

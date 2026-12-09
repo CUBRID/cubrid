@@ -525,6 +525,13 @@ namespace
       }
     else
       {
+	if (!TP_IS_CHAR_TYPE (t))
+	  {
+	    /* the request names this column a string, but its value is not one (a request whose attr_types does
+	     * not match the class): db_get_string () would read another member of the value as a pointer */
+	    assert (false);
+	    return false;
+	  }
 	s = db_get_string (v);
 	/* a heap value's type is the column type; the client probe normalizes its constant by the
 	 * same column-type rule, so MCV equality and range order agree (see the helper) */
@@ -812,9 +819,11 @@ namespace
 	bool interrupt_dummy = true;
 	if (logtb_is_interrupted (thread_p, true, &interrupt_dummy))
 	  {
+	    /* leave through cleanup: falling out of the loop would reach the NO_ERROR below and report an
+	     * interrupted scan as a finished one, storing statistics of the rows read so far */
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	    error = ER_INTERRUPTED;
-	    break;
+	    goto cleanup;
 	  }
 	if (abort_flag != NULL && abort_flag->load (std::memory_order_relaxed))
 	  {
@@ -908,9 +917,11 @@ namespace
 	    goto cleanup;
 	  }
       }
+    /* only a scan that reached the end of its pages, or stopped for a sibling's failure, gets here */
     error = NO_ERROR;
 
 cleanup:
+    assert (error == NO_ERROR || er_errid () != NO_ERROR);
     if (attrinfo_inited)
       {
 	heap_attrinfo_end (thread_p, &attr_info);
@@ -1310,9 +1321,11 @@ cleanup:
 	bool interrupt_dummy = true;
 	if (logtb_is_interrupted (thread_p, true, &interrupt_dummy))
 	  {
+	    /* leave through cleanup: falling out of the loop would reach the NO_ERROR below and report an
+	     * interrupted scan as a finished one, storing statistics of the rows read so far */
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	    error = ER_INTERRUPTED;
-	    break;
+	    goto cleanup;
 	  }
 	if (abort_flag != NULL && abort_flag->load (std::memory_order_relaxed))
 	  {
@@ -1412,9 +1425,11 @@ cleanup:
 	    goto cleanup;
 	  }
       }
+    /* only a scan that reached the end of its pages, or stopped for a sibling's failure, gets here */
     error = NO_ERROR;
 
 cleanup:
+    assert (error == NO_ERROR || er_errid () != NO_ERROR);
     if (attrinfo_inited)
       {
 	heap_attrinfo_end (thread_p, &attr_info);
@@ -2505,6 +2520,12 @@ namespace
 	  }
 	else
 	  {
+	    if (!TP_IS_CHAR_TYPE (t))
+	      {
+		/* as extract<std::string> (): not a string value, whatever the request says */
+		assert (false);
+		return false;
+	      }
 	    s = db_get_string (v);
 	    /* must hash exactly the bytes extract<std::string> () keys on: same helper */
 	    len = hist::string_key_size_for_column (t, s, db_get_string_size (v));
