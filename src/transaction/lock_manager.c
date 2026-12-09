@@ -544,6 +544,8 @@ struct lk_tran_lock
   /* lock escalation related fields */
   bool lock_escalation_on;
 
+  bool never_victim;		/* the deadlock detector chooses another transaction of a cycle (lock_set_never_victim ()) */
+
   lock_group group;		/* constructed in place: the table is malloc'd */
 };
 
@@ -809,6 +811,7 @@ static bool lock_ask_row_handoff (THREAD_ENTRY * thread_p, int tran_index, LK_RE
 				  bool conversion, bool * asked);
 static bool lock_resolve_cycle_by_wake (int s, int t);
 static void lock_send_deadlock_wakes (THREAD_ENTRY * thread_p);
+static bool lock_is_never_victim (int tran_index);
 static int lock_transaction_mvccid_with_wait (THREAD_ENTRY * thread_p, MVCCID mvccid, LOCK lock, int wait_msecs);
 static INT64 lock_monotonic_msecs (void);
 static int lock_find_self_lock_owner (THREAD_ENTRY * thread_p, MVCCID mvccid);
@@ -2804,6 +2807,21 @@ bool
 lock_is_tran_deadlock_victim (int tran_index)
 {
   return lk_Gl.TWFG_node[tran_index].DL_victim;
+}
+
+/*
+ * lock_is_never_victim () - is the transaction kept out of the deadlock victims (lock_set_never_victim ())?
+ *
+ * Note: a thread read without its entry lock can show NULL_TRAN_INDEX once its task ends, so the index is checked.
+ */
+static bool
+lock_is_never_victim (int tran_index)
+{
+  if (tran_index < 0 || tran_index >= lk_Gl.config.num_trans)
+    {
+      return false;
+    }
+  return __atomic_load_n (&lk_Gl.tran_lock_table[tran_index].never_victim, __ATOMIC_ACQUIRE);
 }
 
 /* the transaction's wait start in the WFG, which lock_group::start_wait () keeps */
@@ -6176,9 +6194,9 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
     }
 
   /*
-   * Victim Selection Strategy 1) Must be lock holder. 2) Must be active transaction. 3) Prefer a transaction does not
-   * have victim priority. 4) Prefer a transaction has written less log records. 5) Prefer a transaction with a closer
-   * timeout. 6) Prefer the youngest transaction. */
+   * Victim Selection Strategy 1) Must be lock holder. 2) Must be active transaction. 3) Must not be kept out of the
+   * victims (lock_set_never_victim ()). 4) Prefer a transaction does not have victim priority. 5) Prefer a transaction
+   * has written less log records. 6) Prefer a transaction with a closer timeout. 7) Prefer the youngest transaction. */
 #if defined(CUBRID_DEBUG)
   num_WFG_nodes = tot_WFG_nodes;
   if (num_WFG_nodes > 20)
@@ -6197,7 +6215,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
       er_log_debug (ARG_FILE_LINE, "transaction(index=%d) is old in deadlock cycle\n", t);
     }
 #endif /* CUBRID_DEBUG */
-  if (TWFG_edge[TWFG_node[s].current].holder_flag)
+  if (TWFG_edge[TWFG_node[s].current].holder_flag && !lock_is_never_victim (t))
     {
       tranid = logtb_find_tranid (t);
       if (logtb_is_active (thread_p, tranid) == false)
@@ -6272,7 +6290,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	  er_log_debug (ARG_FILE_LINE, "transaction(index=%d) is old in deadlock cycle\n", v);
 	}
 #endif /* CUBRID_DEBUG */
-      if (TWFG_node[v].candidate == true)
+      if (TWFG_node[v].candidate == true && !lock_is_never_victim (v))
 	{
 	  tranid = logtb_find_tranid (v);
 	  victim_tran_index = lk_Gl.victims[victim_count].tran_index;
@@ -10716,7 +10734,8 @@ static void
 lock_victimize_first_thread_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, int core, bool & victimized)
 {
 #if defined (SERVER_MODE)
-  if (thread_ref.lockwait == NULL || (core >= 0 && css_get_request_core (thread_ref) != core))
+  if (thread_ref.lockwait == NULL || (core >= 0 && css_get_request_core (thread_ref) != core)
+      || lock_is_never_victim (thread_ref.tran_index))
     {
       return;
     }
@@ -11976,6 +11995,24 @@ lock_get_number_object_locks (void)
 #else
   return (unsigned int) lk_Gl.m_obj_hash_table.get_element_count ();
 #endif
+}
+
+/*
+ * lock_set_never_victim () - keep the transaction out of the deadlock victims, or put it back
+ *
+ *   tran_index(in): the transaction
+ *   never_victim(in): true: the deadlock detector ends a cycle of the transaction at another transaction of the cycle,
+ *		       and does not time out a wait of the transaction to free a worker
+ *
+ * Note: for a lock wait that must end with the lock granted (xbtree_load_online_index ()). A cycle in which no
+ *	 transaction may be the victim stays, so such waits must not be able to wait for each other.
+ */
+void
+lock_set_never_victim (int tran_index, bool never_victim)
+{
+#if defined (SERVER_MODE)
+  __atomic_store_n (&lk_Gl.tran_lock_table[tran_index].never_victim, never_victim, __ATOMIC_RELEASE);
+#endif /* SERVER_MODE */
 }
 
 /* lock_clear_deadlock_victim:
