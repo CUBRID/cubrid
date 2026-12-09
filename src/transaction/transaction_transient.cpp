@@ -283,6 +283,38 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
 
       last_lsa = LSA_GE (&tdes->savept_lsa, &tdes->topop_lsa) ? tdes->savept_lsa : tdes->topop_lsa;
 
+      if (entry->top->state == LOB_TRANSIENT_DELETED)
+	{
+	  /* A row binds again the locator that this transaction deleted. */
+	  assert (state == LOB_PERMANENT_CREATED && new_locator == NULL);
+	  if (entry->top->prev == NULL && LSA_GE (&entry->top->savept_lsa, &last_lsa))
+	    {
+	      /* The deletion is the only state and no savepoint lies between it and the binding, so no rollback can
+	       * undo only one of them. Forget the deletion. */
+	      RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
+	      lob_locator_free (entry);
+	      return NO_ERROR;
+	    }
+	  /* Otherwise keep the deletion under the new state, so that a rollback that undoes the binding alone
+	   * brings the deletion back and the commit deletes the file. */
+	}
+      else if (state == LOB_PERMANENT_DELETED)
+	{
+	  lob_savepoint_entry *bottom = entry->top;
+
+	  while (bottom->prev != NULL)
+	    {
+	      bottom = bottom->prev;
+	    }
+	  if (bottom->state == LOB_TRANSIENT_DELETED)
+	    {
+	      /* The file was made out of this transaction, and a row bound it again after the deletion. Delete it
+	       * again as such a file, so that the next binding keeps its name, and a rollback restores the row that
+	       * refers to the name. */
+	      state = LOB_TRANSIENT_DELETED;
+	    }
+	}
+
       /* if it is created prior to current savepoint, push the previous state in the savepoint list */
       if (LSA_LT (&entry->top->savept_lsa, &last_lsa))
 	{
@@ -393,6 +425,7 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 {
   lob_locator_entry *entry, *next;
   bool need_to_delete;
+  bool need_to_forget;
 
   if (tdes == NULL)
     {
@@ -405,6 +438,7 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
       next = RB_NEXT (lob_rb_root, &tdes->lob_locator_root, entry);
 
       need_to_delete = false;
+      need_to_forget = false;
 
       if (at_commit)
 	{
@@ -415,8 +449,24 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 	}
       else			/* rollback */
 	{
+	  bool pop_states = (savept_lsa != NULL);
+
+	  if (savept_lsa == NULL)
+	    {
+	      lob_savepoint_entry *bottom = entry->top;
+
+	      while (bottom->prev != NULL)
+		{
+		  bottom = bottom->prev;
+		}
+	      /* The bottom state is a deletion of a locator made out of this transaction (s4), and a row bound it
+	       * again. The rollback restores the deleted row and undoes the binding, so pop the states back to the
+	       * deletion and keep the file; the bound state on the top would delete it below. */
+	      pop_states = (bottom->state == LOB_TRANSIENT_DELETED);
+	    }
+
 	  /* at partial rollback, pop the previous states in the savepoint list util it meets the rollback savepoint */
-	  if (savept_lsa != NULL)
+	  if (pop_states)
 	    {
 	      lob_savepoint_entry *savept, *tmp;
 
@@ -425,7 +475,7 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 
 	      while (savept != NULL)
 		{
-		  if (LSA_LT (&entry->top->savept_lsa, savept_lsa))
+		  if (savept_lsa != NULL && LSA_LT (&entry->top->savept_lsa, savept_lsa))
 		    {
 		      break;
 		    }
@@ -457,15 +507,15 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 	      else if (savept_lsa != NULL)
 		{
 		  /* The row that refers to this locator was deleted after the savepoint, and the rollback restored the
-		   * row. Forget the deletion, so that the commit does not delete the file of the restored row. */
+		   * row. Forget the deletion, so that the commit does not delete the file of the restored row.
+		   * The loop above pops every state made after the savepoint while a previous state is left, so this
+		   * is the bottom state that xtx_add_lob_locator () made. */
 		  assert (entry->top->prev == NULL);
-		  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
-		  lob_locator_free (entry);
+		  need_to_forget = true;
 		}
 	    }
 	}
 
-      /* remove from the locator tree */
       if (need_to_delete)
 	{
 #if defined (SERVER_MODE)
@@ -483,6 +533,11 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 	  /* SA_MODE */
 	  (void) es_delete_file (entry->top->locator);
 #endif /* !SERVER_MODE */
+	}
+
+      /* remove from the locator tree */
+      if (need_to_delete || need_to_forget)
+	{
 	  RB_REMOVE (lob_rb_root, &tdes->lob_locator_root, entry);
 	  lob_locator_free (entry);
 	}
