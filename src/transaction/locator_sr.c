@@ -194,6 +194,7 @@ static SCAN_CODE locator_lock_and_return_object (THREAD_ENTRY * thread_p, LOCATO
 static int locator_find_lockset_missing_class_oids (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 static SCAN_CODE locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid,
 					       OID * oid, int chn, int guess_chn, SCAN_CODE scan, int tran_index);
+static int locator_copyarea_length_for_one_object (int record_length);
 static LC_LOCKSET *locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_level, LOCK inst_lock,
 						  LOCK class_lock, bool quit_on_errors);
 static bool locator_notify_decache (const OID * class_oid, const OID * oid, void *notify_area);
@@ -2324,6 +2325,24 @@ locator_copyarea_add_fetch (const OID * class_oid, const OID * oid, const RECDES
   return NO_ERROR;
 }
 
+/*
+ * locator_copyarea_length_for_one_object () - Length of a fetch area that takes one object of the given length
+ *   together with its descriptor
+ *
+ *   return: copy area length
+ *   record_length(in): length of the object, as returned by S_DOESNT_FIT
+ *
+ * NOTE: locator_return_object_assign () needs room for both. An area that takes only the object answers
+ *       S_DOESNT_FIT again, and the object is fetched a third time. For an OOS record, each fetch that fits
+ *       reads its OOS chains.
+ */
+static int
+locator_copyarea_length_for_one_object (int record_length)
+{
+  return (DB_ALIGN (record_length, MAX_ALIGNMENT) + (int) sizeof (LC_COPYAREA_ONEOBJ)
+	  + (int) sizeof (LC_COPYAREA_MANYOBJS));
+}
+
 static SCAN_CODE
 locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid, OID * oid,
 			      int chn, int guess_chn, SCAN_CODE scan, int tran_index)
@@ -2742,7 +2761,7 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 
       if ((-nxobj.recdes.length) > copyarea_length)
 	{
-	  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+	  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 	}
       else
 	{
@@ -3423,7 +3442,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -3520,7 +3539,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 		  if ((-nxobj.recdes.length) > copyarea_length)
 		    {
-		      copyarea_length = ((-nxobj.recdes.length) + sizeof (*nxobj.mobjs));
+		      copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		    }
 		  else
 		    {
@@ -14380,7 +14399,7 @@ xlocator_fetch_lockhint_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
