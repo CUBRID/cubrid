@@ -7487,6 +7487,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   bool no_data_new_address = false;
   REPL_INFO repl_info;
   TDE_ALGORITHM tde_algo = TDE_ALGORITHM_NONE;
+  int repl_record_count = -1;
 
   OID superclass_oid;
 
@@ -7505,6 +7506,13 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   repl_info.repl_info_type = repl_info_type;
   repl_info.need_replication = true;
   repl_info.info = NULL;
+
+  /* the replication records this update logs follow; if it fails, an update record still without its target LSA
+   * and the OOS items that follow it are dropped (see the error label), the rest is rolled back with the statement */
+  if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true)
+    {
+      repl_record_count = repl_get_record_count (thread_p);
+    }
 
   if (OID_IS_ROOTOID (class_oid))
     {
@@ -8184,6 +8192,14 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
   *force_count = 1;
 
 error:
+
+  if (*force_count != 1 && repl_record_count >= 0)
+    {
+      /* The record of the updated row is logged before the foreign key check and gets its target LSA only above, on
+       * success. A failed update must not leave it to be written at commit without the LSA. Every exit after the record
+       * is logged comes through this label. */
+      repl_cancel_unfilled_update (thread_p, repl_record_count);
+    }
 
   if (old_classname != NULL && old_classname != classname)
     {
@@ -11553,17 +11569,21 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       /* insert oos replication log */
       if (heap_recdes_contains_oos (new_recdes))
 	{
+	  /* The loop above leaves new_key at the key of the last index it visited, not necessarily the RK. A MIDXKEY
+	   * needs its domain: without one, or_pack_mem_value () packs no key. */
+	  db_make_null (&new_dbvalue);
+	  key_domain = NULL;
+	  new_key =
+	    heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
+				    aligned_newbuf, NULL, &key_domain);
 	  if (new_key == NULL)
 	    {
-	      db_make_null (&new_dbvalue);
-	      new_key =
-		heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
-					aligned_newbuf, NULL, NULL);
-	      if (new_key == NULL)
-		{
-		  error_code = ER_FAILED;
-		  goto error;
-		}
+	      error_code = ER_FAILED;
+	      goto error;
+	    }
+	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
+	    {
+	      new_key->data.midxkey.domain = key_domain;
 	    }
 
 	  for (int i = 0; i < (int) thread_p->oos_oids.size (); i++)
@@ -14825,15 +14845,25 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
 		  break;
 		}
 
-	      if (instance_lock_timeout == NULL)
+	      lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_COND_LOCK);
+	      if (lock_result == LK_NOTGRANTED_DUE_TIMEOUT)
 		{
-		  lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK);
-		}
-	      else
-		{
-		  lock_result =
-		    lock_object_wait_msecs (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK,
-					    *instance_lock_timeout);
+		  /* the request below may wait, and a lock waiter must not keep a page fixed */
+		  if (scan_cache.page_watcher.pgptr != NULL)
+		    {
+		      pgbuf_ordered_unfix (thread_p, &scan_cache.page_watcher);
+		    }
+
+		  if (instance_lock_timeout == NULL)
+		    {
+		      lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK);
+		    }
+		  else
+		    {
+		      lock_result =
+			lock_object_wait_msecs (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK,
+						*instance_lock_timeout);
+		    }
 		}
 
 	      if (lock_result != LK_GRANTED)

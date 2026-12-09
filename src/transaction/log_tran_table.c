@@ -1585,6 +1585,7 @@ void
 logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   int i, j;
+  void *gtrinfo_data;
   DB_VALUE *dbval;
   HL_HEAPID save_heap_id;
 
@@ -1603,11 +1604,20 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->commit_abort_lsa);
   tdes->topops.last = -1;
   tdes->gtrid = LOG_2PC_NULL_GTRID;
-  tdes->gtrinfo.info_length = 0;
+  tdes->prepare_time = 0;
+  tdes->prepare_restored = false;
+  /* tranlist --global reads gtrinfo of other transactions under this lock. Only this transaction sets it, so
+   * the common case - nothing to free - is told without the lock. */
   if (tdes->gtrinfo.info_data != NULL)
     {
-      free_and_init (tdes->gtrinfo.info_data);
+      log_2pc_gtrinfo_lock ();
+      gtrinfo_data = tdes->gtrinfo.info_data;
+      tdes->gtrinfo.info_data = NULL;
+      tdes->gtrinfo.info_length = 0;
+      log_2pc_gtrinfo_unlock ();
+      free_and_init (gtrinfo_data);
     }
+  tdes->gtrinfo.info_length = 0;
   if (tdes->coord != NULL)
     {
       log_2pc_free_coord_info (tdes);
@@ -1728,6 +1738,8 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->gtrid = LOG_2PC_NULL_GTRID;
   tdes->gtrinfo.info_length = 0;
   tdes->gtrinfo.info_data = NULL;
+  tdes->prepare_time = 0;
+  tdes->prepare_restored = false;
   tdes->interrupt = false;
   tdes->wait_msecs = TRAN_LOCK_INFINITE_WAIT;
   tdes->isolation = TRAN_SERIALIZABLE;
@@ -3204,6 +3216,16 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 			"logtb_is_interrupted_tdes: timeout %lld milliseconds delayed (expected=%lld, now=%lld)",
 			now - tdes->query_timeout, tdes->query_timeout, now);
 	  interrupt = true;
+
+	  /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
+	  if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	    {
+	      cubpl::session * session = cubpl::get_session ();
+	      if (session && session->is_sp_running ())
+		{
+		  session->set_interrupt (ER_INTERRUPTED);
+		}
+	    }
 	}
     }
   return interrupt;
@@ -7422,6 +7444,8 @@ log_tdes::copy_to (LOG_TDES & dest) const
   REPLACE_COPY_2_DEST (dest, rmutex_topop);	// SYNC_RMUTEX
   REPLACE_COPY_2_DEST (dest, topops);	// LOG_TOPOPS_STACK
   REPLACE_COPY_2_DEST (dest, gtrinfo);
+  REPLACE_COPY_2_DEST (dest, prepare_time);
+  REPLACE_COPY_2_DEST (dest, prepare_restored);
   REPLACE_COPY_2_DEST (dest, coord);
   REPLACE_COPY_2_DEST (dest, num_unique_btrees);
   REPLACE_COPY_2_DEST (dest, max_unique_btrees);
