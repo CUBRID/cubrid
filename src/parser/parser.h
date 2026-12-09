@@ -789,6 +789,7 @@ extern "C"
   extern int pt_resolve_server_names (PARSER_CONTEXT * parser, PT_NODE * spec);
 
   extern void pt_free_dblink_remote_cols (PARSER_CONTEXT * parser);
+  extern void pt_dblink_close_compile_conn (PARSER_CONTEXT * parser);
   extern int pt_check_dblink_column_alias (PARSER_CONTEXT * parser, PT_NODE * dblink);
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
   extern bool pt_dblink_odku_value_is_bound (PT_NODE * value);

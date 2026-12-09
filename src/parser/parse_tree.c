@@ -1244,6 +1244,7 @@ parser_free_parser (PARSER_CONTEXT * parser)
 
   /* free remote dblink cols */
   pt_free_dblink_remote_cols (parser);
+  pt_dblink_close_compile_conn (parser);
 
   /* free string blocks */
   pt_free_string_blocks (parser);

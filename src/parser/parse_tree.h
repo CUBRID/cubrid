@@ -100,6 +100,8 @@ struct trace_json_t;
 				        MSGCAT_SEMANTIC_OUT_OF_MEMORY), \
 					NULL); \
 	(parser)->jmp_env_active = 0; \
+	(parser)->dblink_compile_depth = 0; \
+	pt_dblink_close_compile_conn (parser); \
 	if ((parser)->au_save) \
 	    AU_RESTORE((parser)->au_save); \
 	return NULL; \
@@ -2848,6 +2850,8 @@ struct pt_name_info
 #define PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL 131072	/* name in group by/having/order by of a static SQL, not resolved
 							 * by name binding. it is resolved as an alias or converted to
 							 * a host variable after the alias resolution */
+#define PT_NAME_INFO_DBLINK_QUALIFIED 262144	/* a name gathered for a DBLink table (PT_DBLINK_INFO.sel_list) that the
+						 * statement qualifies with the table's name */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -3633,16 +3637,9 @@ typedef struct pt_dblink_info
   PT_NODE *sel_list;
   PT_NODE *owner_list;
 
-  /* a referenced name could not be pinned to this table (pt_get_column_name_pre ()), so the
-   * column list is described instead of prepared.  A prediction only: without it, a name the
-   * "SELECT *" prepare does not cover is described anyway (uncertain_name_seen). */
-  bool needs_describe;
-
-  /* a gathered name may not be this table's (pt_get_column_name_pre ()): an unqualified one,
-   * or one qualified with this table's name inside a nested block.  Without one every name is
-   * this table's, so a refused prepare is the answer and nothing is described.  With one, a
-   * name outside "SELECT *" is described: a remote accepting it proves nothing (Oracle's UID). */
-  bool uncertain_name_seen;
+  /* a gathered name was written without the table's name (pt_get_column_name_pre ()): it is
+   * this table's column only when the remote's "SELECT *" describes it */
+  bool unqualified_name_seen;
 
   void *remote_col_list;	/* remote table's column list */
 
@@ -4088,6 +4085,16 @@ struct pt_static_sql_star
   PT_STATIC_SQL_STAR *next;
 };
 
+/* the remote connection kept while a statement resolves its names (pt_dblink_compile_conn_open ()) */
+typedef struct pt_dblink_compile_conn PT_DBLINK_COMPILE_CONN;
+struct pt_dblink_compile_conn
+{
+  const char *url;		/* NULL when no connection is kept */
+  const char *user;
+  const char *passwd;
+  int conn;
+};
+
 struct parser_context
 {
   PT_INT_FUNCTION next_char;	/* the next character function */
@@ -4213,6 +4220,9 @@ struct parser_context
   PT_STATIC_SQL_HOST_VAR *static_sql_host_vars;	/* each PL/CSQL variable replaced with a host variable */
   PT_STATIC_SQL_STAR *static_sql_stars;	/* column lists implied in the text */
   REMOTE_COLS *dblink_remote;	/* for dblink, remote column list */
+  PT_DBLINK_COMPILE_CONN dblink_compile_conn;	/* the remote connection kept while a statement resolves
+						 * its names, for its tables of the same remote */
+  int dblink_compile_depth;	/* pt_resolve_names () calls in progress */
 
   HIDE_PWD_INFO hide_pwd_info;
   PARSER_VARCHAR *dblink_server_text;	/* Contains access information to be used in generating SHA hash values ​​when using the Server name in DBLINK. */
