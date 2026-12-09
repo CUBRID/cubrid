@@ -459,7 +459,13 @@ exit:
 	/* processing */
 	if (start_code == SP_CODE_INTERNAL_JDBC)
 	  {
-	    error_code = response_callback_command ();
+	    /* a procedure that runs SQL in a loop keeps the PL server busy, so the receive timeout may never check.
+	     * The SQL may also fail on the query timeout and the procedure may catch that error and go on */
+	    error_code = m_stack->check_interrupt ();
+	    if (error_code == NO_ERROR)
+	      {
+		error_code = response_callback_command ();
+	      }
 	  }
 	else if (start_code == SP_CODE_RESULT || start_code == SP_CODE_ERROR)
 	  {

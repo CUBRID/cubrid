@@ -21748,7 +21748,10 @@ btree_range_scan_compare_upper_key (BTREE_SCAN * bts, DB_VALUE * key, bool is_co
 					&bts->common_prefix_key, &start_col);
 	}
 
-      if (start_col >= bts->common_prefix_size)
+      /* common_prefix_key is the whole lower fence key, not only its prefix columns, and an equal comparison
+       * leaves start_col as it was: when the upper key equals the lower fence key, the prefix columns are equal
+       * as well and the rest of the columns still decide. */
+      if (c == DB_EQ || start_col >= bts->common_prefix_size)
 	{
 	  start_col = bts->common_prefix_size;
 	  c = btree_compare_search_key (&bts->btid_int, bts->key_range.upper_key, bts->key_range.upper_bound,
