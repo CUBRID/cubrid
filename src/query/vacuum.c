@@ -5892,7 +5892,6 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
   int error_code = NO_ERROR;
   char log_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   LOG_LSA log_lsa;
-  LOG_RECORD_HEADER log_rec_header;
   LOG_PAGE *log_page_p = NULL;
   LOG_PAGEID stop_at_pageid;
   VACUUM_DATA_ENTRY data;
@@ -5925,70 +5924,15 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
       vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY, "%s",
 		     "vacuum_recover_lost_block_data, log_Gl.hdr.mvcc_op_log_lsa is null ");
 
-      LSA_COPY (&log_lsa, &vacuum_Data.recovery_lsa);
       /* todo: Find a better stopping point for this!! */
       /* Stop search if search reaches blocks already in vacuum data. */
       stop_at_pageid = VACUUM_LAST_LOG_PAGEID_IN_BLOCK (vacuum_Data.get_last_blockid ());
-      while (log_lsa.pageid > stop_at_pageid)
+      error_code = vacuum_find_last_mvcc_op_log_lsa (thread_p, &vacuum_Data.recovery_lsa, stop_at_pageid,
+						     LOG_CS_SAFE_READER, &mvcc_op_log_lsa);
+      if (error_code != NO_ERROR)
 	{
-	  if (log_page_p->hdr.logical_pageid != log_lsa.pageid)
-	    {
-	      /* Get log page. */
-	      error_code = logpb_fetch_page (thread_p, &log_lsa, LOG_CS_SAFE_READER, log_page_p);
-	      if (error_code != NO_ERROR)
-		{
-		  ASSERT_ERROR ();
-		  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
-		  return ER_FAILED;
-		}
-	    }
-	  log_rec_header = *LOG_GET_LOG_RECORD_HEADER (log_page_p, &log_lsa);
-	  if (log_rec_header.type == LOG_MVCC_UNDO_DATA || log_rec_header.type == LOG_MVCC_UNDOREDO_DATA
-	      || log_rec_header.type == LOG_MVCC_DIFF_UNDOREDO_DATA)
-	    {
-	      LSA_COPY (&mvcc_op_log_lsa, &log_lsa);
-	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
-			     "vacuum_recover_lost_block_data, found mvcc op at lsa = %lld|%d ",
-			     LSA_AS_ARGS (&mvcc_op_log_lsa));
-	      break;
-	    }
-	  else if (log_rec_header.type == LOG_SYSOP_END)
-	    {
-	      /* we need to check if it is a logical MVCC undo */
-	      LOG_REC_SYSOP_END *sysop_end = NULL;
-	      LOG_LSA copy_lsa = log_lsa;
-
-	      LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
-	      LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_SYSOP_END), &copy_lsa, log_page_p);
-	      sysop_end = (LOG_REC_SYSOP_END *) (log_page_p->area + copy_lsa.offset);
-	      if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
-		{
-		  LSA_COPY (&mvcc_op_log_lsa, &log_lsa);
-		  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
-				 "vacuum_recover_lost_block_data, found mvcc op at lsa = %lld|%d ",
-				 LSA_AS_ARGS (&mvcc_op_log_lsa));
-		  break;
-		}
-	    }
-	  else if (log_rec_header.type == LOG_REDO_DATA)
-	    {
-	      /* is vacuum complete? */
-	      LOG_REC_REDO *redo = NULL;
-	      LOG_LSA copy_lsa = log_lsa;
-
-	      LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
-	      LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_REDO), &copy_lsa, log_page_p);
-	      redo = (LOG_REC_REDO *) (log_page_p->area + copy_lsa.offset);
-	      if (redo->data.rcvindex == RVVAC_COMPLETE)
-		{
-		  /* stop looking */
-		  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY, "%s",
-				 "vacuum_recover_lost_block_data, complete vacuum ");
-		  break;
-		}
-	    }
-
-	  LSA_COPY (&log_lsa, &log_rec_header.back_lsa);
+	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
+	  return ER_FAILED;
 	}
       if (LSA_ISNULL (&mvcc_op_log_lsa))
 	{
@@ -8035,6 +7979,94 @@ vacuum_rv_redo_vacuum_heap_record (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
+
+  return NO_ERROR;
+}
+
+/*
+ * vacuum_find_last_mvcc_op_log_lsa () - Look back from a log record, record by record, for the last MVCC op log record.
+ *
+ * return              : Error code.
+ * thread_p (in)       : Thread entry.
+ * start_lsa (in)      : The log record to start from.
+ * stop_at_pageid (in) : The search does not go into this log page or before it.
+ * access_mode (in)    : Access mode for the log pages.
+ * found_lsa (out)     : The MVCC op log record, or NULL_LSA when the search reaches stop_at_pageid, or a vacuum complete
+ *			 record, first.
+ */
+int
+vacuum_find_last_mvcc_op_log_lsa (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa, LOG_PAGEID stop_at_pageid,
+				  LOG_CS_ACCESS_MODE access_mode, LOG_LSA * found_lsa)
+{
+  int error_code = NO_ERROR;
+  char log_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *log_page_p = (LOG_PAGE *) PTR_ALIGN (log_page_buf, MAX_ALIGNMENT);
+  LOG_RECORD_HEADER log_rec_header;
+  LOG_LSA log_lsa = *start_lsa;
+
+  LSA_SET_NULL (found_lsa);
+  log_page_p->hdr.logical_pageid = NULL_PAGEID;
+  log_page_p->hdr.offset = NULL_OFFSET;
+
+  while (log_lsa.pageid > stop_at_pageid)
+    {
+      if (log_page_p->hdr.logical_pageid != log_lsa.pageid)
+	{
+	  /* Get log page. */
+	  error_code = logpb_fetch_page (thread_p, &log_lsa, access_mode, log_page_p);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	}
+      log_rec_header = *LOG_GET_LOG_RECORD_HEADER (log_page_p, &log_lsa);
+      if (log_rec_header.type == LOG_MVCC_UNDO_DATA || log_rec_header.type == LOG_MVCC_UNDOREDO_DATA
+	  || log_rec_header.type == LOG_MVCC_DIFF_UNDOREDO_DATA)
+	{
+	  LSA_COPY (found_lsa, &log_lsa);
+	  vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
+			 "vacuum_find_last_mvcc_op_log_lsa, found mvcc op at lsa = %lld|%d ", LSA_AS_ARGS (found_lsa));
+	  return NO_ERROR;
+	}
+      else if (log_rec_header.type == LOG_SYSOP_END)
+	{
+	  /* we need to check if it is a logical MVCC undo */
+	  LOG_REC_SYSOP_END *sysop_end = NULL;
+	  LOG_LSA copy_lsa = log_lsa;
+
+	  LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_SYSOP_END), &copy_lsa, log_page_p);
+	  sysop_end = (LOG_REC_SYSOP_END *) (log_page_p->area + copy_lsa.offset);
+	  if (sysop_end->type == LOG_SYSOP_END_LOGICAL_MVCC_UNDO)
+	    {
+	      LSA_COPY (found_lsa, &log_lsa);
+	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY,
+			     "vacuum_find_last_mvcc_op_log_lsa, found mvcc op at lsa = %lld|%d ",
+			     LSA_AS_ARGS (found_lsa));
+	      return NO_ERROR;
+	    }
+	}
+      else if (log_rec_header.type == LOG_REDO_DATA)
+	{
+	  /* is vacuum complete? */
+	  LOG_REC_REDO *redo = NULL;
+	  LOG_LSA copy_lsa = log_lsa;
+
+	  LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), &copy_lsa, log_page_p);
+	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_REDO), &copy_lsa, log_page_p);
+	  redo = (LOG_REC_REDO *) (log_page_p->area + copy_lsa.offset);
+	  if (redo->data.rcvindex == RVVAC_COMPLETE)
+	    {
+	      /* stop looking */
+	      vacuum_er_log (VACUUM_ER_LOG_VACUUM_DATA | VACUUM_ER_LOG_RECOVERY, "%s",
+			     "vacuum_find_last_mvcc_op_log_lsa, complete vacuum ");
+	      return NO_ERROR;
+	    }
+	}
+
+      LSA_COPY (&log_lsa, &log_rec_header.back_lsa);
+    }
 
   return NO_ERROR;
 }

@@ -69,6 +69,7 @@
 #include "server_interface.h"
 #include "elo.h"
 #include "db_elo.h"
+#include "es_posix.h"
 #include "string_opfunc.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -176,10 +177,6 @@ static int rv;
 
 #define HEAP_SCAN_ORDERED_HFID(scan) \
   (((scan) != NULL) ? (&(scan)->node.hfid) : (PGBUF_ORDERED_NULL_HFID))
-
-/* Cached (copy-to-local-cache) heap scan is active on this scan cache (CBRD-27041). */
-#define HEAP_SCAN_IS_LOCAL_CACHE_READ(scan_cache) \
-  ((scan_cache)->read_mode == HEAP_SCAN_READ_LOCAL_CACHE && (scan_cache)->local_cache_handle != NULL)
 
 typedef enum
 {
@@ -617,6 +614,35 @@ static int heap_Maxslotted_reclength;
 static int heap_Slotted_overhead = 4;	/* sizeof (SPAGE_SLOT) */
 
 static HEAP_CLASSREPR_CACHE *heap_Classrepr = NULL;
+
+/*
+ * Latest class representations a query execution on this thread keeps fixed, to hand them out again without the
+ * cache mutexes every statement on a hot class would queue on.  None changes under the execution: DDL takes SCH_M,
+ * which waits for the lock the execution holds on each class it reads or writes, and a statement runs no DDL of its
+ * own (sp_check_statement_allowed (), CBRD-27579).  The parent of a foreign key is read before its lock, for its
+ * partitioning only, which DDL cannot change while the key refers to it (do_alter_partitioning_pre ()).
+ */
+#define HEAP_CLASSREPR_PIN_MAX 4	/* classes one execution keeps; requests for more go through the cache */
+
+typedef struct heap_classrepr_pin HEAP_CLASSREPR_PIN;
+struct heap_classrepr_pin
+{
+  OID class_oid;
+  OR_CLASSREP *repr;
+  int idx_incache;		/* cache index of the fix the pin keeps */
+  int lent;			/* handed out and not taken back yet */
+};
+
+typedef struct heap_classrepr_pins HEAP_CLASSREPR_PINS;
+struct heap_classrepr_pins
+{
+  int depth;			/* query executions running on this thread, nested */
+  int count;			/* slots of pin[] in use */
+  HEAP_CLASSREPR_PIN pin[HEAP_CLASSREPR_PIN_MAX];
+};
+
+static thread_local HEAP_CLASSREPR_PINS heap_Classrepr_pins;
+
 static HEAP_CHNGUESS heap_Guesschn_area = { NULL, NULL, NULL, false, 0,
   0, 0, 0
 };
@@ -737,6 +763,12 @@ static int heap_classrepr_entry_remove_from_LRU (HEAP_CLASSREPR_ENTRY * cache_en
 static HEAP_CLASSREPR_ENTRY *heap_classrepr_entry_alloc (void);
 static int heap_classrepr_entry_free (HEAP_CLASSREPR_ENTRY * cache_entry);
 
+static OR_CLASSREP *heap_classrepr_get_from_cache (THREAD_ENTRY * thread_p, const OID * class_oid,
+						   RECDES * class_recdes, REPR_ID reprid, int *idx_incache);
+static OR_CLASSREP *heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_incache);
+static bool heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache);
+static int heap_classrepr_loan_index (int idx_incache);
+static int heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache);
 static OR_CLASSREP *heap_classrepr_get_from_record (THREAD_ENTRY * thread_p, REPR_ID * last_reprid,
 						    const OID * class_oid, RECDES * class_recdes, REPR_ID reprid);
 
@@ -981,6 +1013,10 @@ static SCAN_CODE heap_next_internal (THREAD_ENTRY * thread_p, const HFID * hfid,
 				     RECDES * recdes, HEAP_SCANCACHE * scan_cache, bool ispeeking,
 				     HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy, bool reversed_direction,
 				     DB_VALUE ** cache_recordinfo);
+static SCAN_CODE heap_next_1page_internal (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid,
+					   OID * class_oid, OID * next_oid, RECDES * recdes,
+					   HEAP_SCANCACHE * scan_cache, int ispeeking,
+					   HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy);
 static SCAN_CODE heap_scan_get_visible_version_impl (THREAD_ENTRY * thread_p, const OID * oid, OID * class_oid,
 						     RECDES * recdes, RECDES * peeked_recdes,
 						     HEAP_SCANCACHE * scan_cache, int ispeeking, int old_chn,
@@ -1812,10 +1848,12 @@ heap_classrepr_restart_cache (void)
  * heap_classrepr_free () - Free a class representation
  *   return: NO_ERROR
  *   classrep(in): The class representation structure
- *   idx_incache(in): An index if the desired class representation is part of
- *                    the cache, otherwise -1 (no part of cache)
+ *   idx_incache(in/out): The index heap_classrepr_get () returned, otherwise -1
+ *                    (no part of cache); -1 on return
  *
- * Note: Free a class representation. If the class representation was
+ * Note: Free a class representation. A representation the running query
+ * execution lent goes back to its pin (see heap_classrepr_take_back ()).
+ * Otherwise, if the class representation was
  * part of the class representation cache, the fix count is
  * decremented and the class representation will continue be
  * cached. The representation entry will be subject for
@@ -1828,9 +1866,37 @@ heap_classrepr_restart_cache (void)
 int
 heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache)
 {
+  if (heap_classrepr_take_back (classrep, *idx_incache))
+    {
+      *idx_incache = -1;
+      return NO_ERROR;
+    }
+
+  return heap_classrepr_free_to_cache (classrep, idx_incache);
+}
+
+/*
+ * heap_classrepr_free_to_cache () - heap_classrepr_free () through the cache
+ *   return: NO_ERROR
+ *   classrep(in): The class representation structure
+ *   idx_incache(in/out): its cache index, a loan index (heap_classrepr_loan_index ()), or -1 when it is not
+ *			  cached; -1 on return
+ */
+static int
+heap_classrepr_free_to_cache (OR_CLASSREP * classrep, int *idx_incache)
+{
   HEAP_CLASSREPR_ENTRY *cache_entry;
   int rv;
   int ret = NO_ERROR;
+
+  if (*idx_incache >= HEAP_CLASSREPR_MAXCACHE)
+    {
+      /* a loan that no pin took back: its execution ended and gave it a fix of its own (heap_classrepr_pin_end ()), or
+       * it is freed on another thread than the one that took it, which drops a fix the pin still holds. A loan that
+       * outlives its execution and is freed on another thread also fails here */
+      assert (*idx_incache / HEAP_CLASSREPR_MAXCACHE - 1 == thread_get_current_entry_index ());
+      *idx_incache %= HEAP_CLASSREPR_MAXCACHE;
+    }
 
   if (*idx_incache < 0)
     {
@@ -2226,14 +2292,184 @@ end:
  *   class_oid(in): The class identifier
  *   class_recdes(in): The class recdes (when know) or NULL
  *   reprid(in): Representation of the class or NULL_REPRID for last one
- *   idx_incache(in): An index if the desired class representation is part
- *                    of the cache
+ *   idx_incache(out): An index to pass back to heap_classrepr_free () if the
+ *                    desired class representation is part of the cache
  *
- * Note: Obtain the desired class representation for the given class.
+ * Note: Inside a query execution the latest representation asked for without the class record may be lent from the
+ *	 execution's pin (heap_classrepr_pin_begin ()) instead of fixed for the caller.  Free it on the thread that
+ *	 got it: a free on another thread drops a fix the pin still holds, and the cache may give the entry to another
+ *	 class while the execution uses it.  The loan's index names that thread, and a debug build stops on such a
+ *	 free (heap_classrepr_free_to_cache ()).
  */
 OR_CLASSREP *
 heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
 		    int *idx_incache)
+{
+  /* a caller with the class record in hand goes through the cache, which builds a missing representation from it */
+  if (heap_Classrepr_pins.depth > 0 && class_recdes == NULL && reprid == NULL_REPRID)
+    {
+      return heap_classrepr_lend (thread_p, class_oid, idx_incache);
+    }
+  return heap_classrepr_get_from_cache (thread_p, class_oid, class_recdes, reprid, idx_incache);
+}
+
+/*
+ * heap_classrepr_pin_begin () - Start keeping the latest representations a query execution asks for
+ *
+ * Note: executions nest; the outermost one's heap_classrepr_pin_end () releases the fixes.
+ */
+void
+heap_classrepr_pin_begin (void)
+{
+  assert (heap_Classrepr_pins.depth > 0 || heap_Classrepr_pins.count == 0);
+  heap_Classrepr_pins.depth++;
+}
+
+/*
+ * heap_classrepr_pin_end () - Release the fixes the query execution kept
+ *
+ * Note: a representation still lent out keeps the pin's fix as one of its borrowers', and is freed after the
+ *	 execution through the cache.
+ */
+void
+heap_classrepr_pin_end (void)
+{
+  HEAP_CLASSREPR_PINS *pins = &heap_Classrepr_pins;
+  HEAP_CLASSREPR_PIN *pin;
+  HEAP_CLASSREPR_ENTRY *cache_entry;
+  int i;
+
+  assert (pins->depth > 0);
+  if (--pins->depth > 0)
+    {
+      return;
+    }
+
+  for (i = 0; i < pins->count; i++)
+    {
+      pin = &pins->pin[i];
+      cache_entry = &heap_Classrepr->area[pin->idx_incache];
+#if !defined (NDEBUG)
+      /* fails when a free beyond this thread's loans dropped the pin's fix and no other holder keeps the entry: it may
+       * have been released, reset or given to another class while the execution used it. A loan freed on another
+       * thread stops in heap_classrepr_free_to_cache () */
+      pthread_mutex_lock (&cache_entry->mutex);
+      assert (cache_entry->fcnt >= 1 && OID_EQ (&cache_entry->class_oid, &pin->class_oid)
+	      && cache_entry->repr != NULL && cache_entry->last_reprid > NULL_REPRID
+	      && cache_entry->repr[cache_entry->last_reprid] == pin->repr);
+      pthread_mutex_unlock (&cache_entry->mutex);
+#endif
+      if (pin->lent == 0)
+	{
+	  (void) heap_classrepr_free_to_cache (pin->repr, &pin->idx_incache);
+	  continue;
+	}
+
+      pthread_mutex_lock (&cache_entry->mutex);
+      cache_entry->fcnt += pin->lent - 1;
+      pthread_mutex_unlock (&cache_entry->mutex);
+    }
+  pins->count = 0;
+}
+
+/*
+ * heap_classrepr_lend () - The latest representation of a class for the running query execution
+ *   return: classrepr
+ *   class_oid(in): the class
+ *   idx_incache(out): the loan index of a lent representation (heap_classrepr_loan_index ()), the cache index of a
+ *		       fix, or -1 when it is not cached
+ *
+ * Note: the first request of a class fixes it through the cache, and when a slot is free and the representation is
+ *	 cached the pin keeps that fix and lends it; later requests borrow it from the pin.
+ */
+static OR_CLASSREP *
+heap_classrepr_lend (THREAD_ENTRY * thread_p, const OID * class_oid, int *idx_incache)
+{
+  HEAP_CLASSREPR_PINS *pins = &heap_Classrepr_pins;
+  HEAP_CLASSREPR_PIN *pin;
+  OR_CLASSREP *repr;
+  int i;
+
+  for (i = 0; i < pins->count; i++)
+    {
+      pin = &pins->pin[i];
+      if (OID_EQ (&pin->class_oid, class_oid))
+	{
+	  pin->lent++;
+	  *idx_incache = heap_classrepr_loan_index (pin->idx_incache);
+	  return pin->repr;
+	}
+    }
+
+  repr = heap_classrepr_get_from_cache (thread_p, class_oid, NULL, NULL_REPRID, idx_incache);
+  if (repr != NULL && *idx_incache >= 0 && pins->count < HEAP_CLASSREPR_PIN_MAX)
+    {
+      pin = &pins->pin[pins->count++];
+      COPY_OID (&pin->class_oid, class_oid);
+      pin->repr = repr;
+      pin->idx_incache = *idx_incache;
+      pin->lent = 1;
+      *idx_incache = heap_classrepr_loan_index (pin->idx_incache);
+    }
+
+  return repr;
+}
+
+/*
+ * heap_classrepr_take_back () - Take back a representation the running query execution lent
+ *   return: true when the pin took it back, false when the free goes through the cache
+ *   classrep(in): the representation being freed
+ *   idx_incache(in): its loan index or cache index
+ *
+ * Note: only a loan of this thread is taken back; a fix of the same representation goes through the cache.
+ */
+static bool
+heap_classrepr_take_back (const OR_CLASSREP * classrep, int idx_incache)
+{
+  HEAP_CLASSREPR_PINS *pins = &heap_Classrepr_pins;
+  int i;
+
+  if (idx_incache < HEAP_CLASSREPR_MAXCACHE)
+    {
+      return false;
+    }
+
+  for (i = 0; i < pins->count; i++)
+    {
+      if (pins->pin[i].repr == classrep && heap_classrepr_loan_index (pins->pin[i].idx_incache) == idx_incache
+	  && pins->pin[i].lent > 0)
+	{
+	  pins->pin[i].lent--;
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * heap_classrepr_loan_index () - The index a loan carries: its cache index and the thread that took it
+ *   return: idx_incache + HEAP_CLASSREPR_MAXCACHE * (index of the current thread + 1)
+ *   idx_incache(in): the cache index of the pin's fix
+ *
+ * Note: the cache has HEAP_CLASSREPR_MAXCACHE entries (heap_classrepr_initialize_cache ()) and never grows
+ *	 (heap_classrepr_entry_alloc ()), so a cache index stays below HEAP_CLASSREPR_MAXCACHE and a loan index at or
+ *	 above it.
+ */
+static int
+heap_classrepr_loan_index (int idx_incache)
+{
+  return idx_incache + HEAP_CLASSREPR_MAXCACHE * (thread_get_current_entry_index () + 1);
+}
+
+/*
+ * heap_classrepr_get_from_cache () - heap_classrepr_get () through the cache
+ *   return: classrepr
+ *   idx_incache(out): its cache index, or -1 when it is not cached
+ */
+static OR_CLASSREP *
+heap_classrepr_get_from_cache (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes, REPR_ID reprid,
+			       int *idx_incache)
 {
   HEAP_CLASSREPR_ENTRY *cache_entry;
   HEAP_CLASSREPR_HASH *hash_anchor;
@@ -3116,6 +3352,474 @@ heap_page_list_fix_next (THREAD_ENTRY * thread_p, const HFID * hfid, const FILE_
     }
 
   return S_END;
+}
+
+/*
+ * heap_file_order_read_ahead_init () - the read-ahead of a new file-order cache: off until a walk gives its upper
+ *					 bound (heap_file_order_scan_start ())
+ */
+static void
+heap_file_order_read_ahead_init (HEAP_FILE_ORDER_READ_AHEAD * ra)
+{
+  memset (ra, 0, sizeof (*ra));
+  ra->distance = 1;
+  ra->cur_idx = -1;
+  ra->avg_stall_us = -1;
+}
+
+/*
+ * heap_file_order_cache_get () - a heap's data sectors in file order for a walk under a snapshot: the cached ones
+ *				   when they were taken for the same transaction, snapshot build and class, taken
+ *				   again otherwise
+ *   return: error code
+ *   cache_p(in/out): the cache; NULL or another key's is replaced (freed on failure)
+ *   trid(in), build_serial(in): the transaction and the build of its snapshot, taken before this call
+ *   class_oid(in), hfid(in): the class and its heap
+ *
+ * Note: the snapshot comes first, so a page allocated after the sectors holds only rows the snapshot does not see,
+ *	 and a page vacuum deallocates after them held none it sees (heap_page_list_fix_next () skips it).  A rebuilt
+ *	 snapshot (READ COMMITTED, after a statement) may see rows on pages allocated since, so the sectors are taken
+ *	 again; a new transaction has another trid.  Kept across calls, the sectors cost one walk of the file table per
+ *	 heap instead of one per call, which grew with the square of the heap.
+ */
+int
+heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cache_p, TRANID trid,
+			   unsigned int build_serial, const OID * class_oid, const HFID * hfid)
+{
+  HEAP_FILE_ORDER_CACHE *cache = *cache_p;
+  FILE_FTAB_COLLECTOR collector = FILE_FTAB_COLLECTOR_INITIALIZER;
+  int error_code;
+
+  if (cache != NULL && cache->trid == trid && cache->build_serial == build_serial
+      && OID_EQ (&cache->class_oid, class_oid) && HFID_EQ (&cache->hfid, hfid))
+    {
+      return NO_ERROR;
+    }
+
+  heap_file_order_cache_free (cache_p);
+
+  error_code = file_get_all_data_sectors (thread_p, &hfid->vfid, &collector);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
+
+  cache = (HEAP_FILE_ORDER_CACHE *) malloc (sizeof (HEAP_FILE_ORDER_CACHE));
+  if (cache == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HEAP_FILE_ORDER_CACHE));
+      db_private_free_and_init (thread_p, collector.partsect_ftab);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  cache->trid = trid;
+  cache->build_serial = build_serial;
+  COPY_OID (&cache->class_oid, class_oid);
+  HFID_COPY (&cache->hfid, hfid);
+  cache->nsects = collector.nsects;
+  cache->sectors = NULL;
+  heap_file_order_read_ahead_init (&cache->ra);
+
+  if (collector.nsects > 0)
+    {
+      /* the private heap belongs to this thread, and the next call may come on another */
+      cache->sectors = (FILE_PARTIAL_SECTOR *) malloc (collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+      if (cache->sectors == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+	  db_private_free_and_init (thread_p, collector.partsect_ftab);
+	  free_and_init (cache);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      memcpy (cache->sectors, collector.partsect_ftab, collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+
+      /* file order; VSID is the first member of FILE_PARTIAL_SECTOR */
+      qsort (cache->sectors, cache->nsects, sizeof (FILE_PARTIAL_SECTOR), disk_compare_vsids);
+    }
+  if (collector.partsect_ftab != NULL)
+    {
+      db_private_free_and_init (thread_p, collector.partsect_ftab);
+    }
+
+  *cache_p = cache;
+  return NO_ERROR;
+}
+
+/*
+ * heap_file_order_cache_free () - let a file-order cache go
+ *   cache_p(in/out): the cache, NULL after
+ */
+void
+heap_file_order_cache_free (HEAP_FILE_ORDER_CACHE ** cache_p)
+{
+  HEAP_FILE_ORDER_CACHE *cache = *cache_p;
+
+  if (cache == NULL)
+    {
+      return;
+    }
+  if (cache->sectors != NULL)
+    {
+      free_and_init (cache->sectors);
+    }
+  free_and_init (cache);
+  *cache_p = NULL;
+}
+
+/*
+ * heap_file_order_scan_start () - place a walk over a heap in file order before the row after resume_oid
+ *   hfid(in): the heap
+ *   cache(in): the heap's sectors in file order (heap_file_order_cache_get ()), borrowed by the walk
+ *   nparts(in), part(in): read only the sectors whose id modulo nparts is part; nparts 1 reads every sector
+ *   resume_oid(in): the last row a previous walk of the same heap returned; NULL or a null OID starts at the first
+ *		     sector
+ *   read_ahead_max(in): the upper bound of the read-ahead distance in sectors; 0 gives no hints
+ *   scan(out): the walk
+ *
+ * Note: the position comes from the OID alone (the sector by binary search, the page offset by arithmetic), so no
+ *	 data page is read to find it.  The rows after resume_oid come in the same order as a walk that did not stop:
+ *	 the listed pages keep their order, and the row's page keeps a row the snapshot sees, so vacuum leaves it in
+ *	 place.  When the row's sector is not listed, the walk goes on from the next sector in file order.
+ *	 The order is the file's, not the page links': a heap loaded by several transactions at once links its pages
+ *	 far apart in the file, and following the links there defeats the read-ahead of the volume reads.
+ */
+void
+heap_file_order_scan_start (const HFID * hfid, HEAP_FILE_ORDER_CACHE * cache, int nparts, int part,
+			    const OID * resume_oid, int read_ahead_max, HEAP_FILE_ORDER_SCAN * scan)
+{
+  VSID target;
+  int lo, hi;
+
+  assert (nparts >= 1 && part >= 0 && part < nparts);
+
+  HFID_COPY (&scan->hfid, hfid);
+  scan->sectors = cache->sectors;
+  scan->nsects = cache->nsects;
+  scan->nparts = MAX (nparts, 1);
+  scan->part = part;
+  scan->sect_idx = 0;
+  scan->pgoffset = 0;
+  VPID_SET_NULL (&scan->vpid);
+  VPID_SET_NULL (&scan->resume_vpid);
+  OID_SET_NULL (&scan->last_oid);
+  scan->ra = &cache->ra;
+  scan->ra->max = MAX (read_ahead_max, 0);
+  scan->ra->distance = MAX (MIN (scan->ra->distance, scan->ra->max), 1);
+
+  if (resume_oid == NULL || OID_ISNULL (resume_oid))
+    {
+      return;
+    }
+
+  /* the first listed sector not before the row's sector */
+  target.volid = resume_oid->volid;
+  target.sectid = SECTOR_FROM_PAGEID (resume_oid->pageid);
+  lo = 0;
+  hi = scan->nsects;
+  while (lo < hi)
+    {
+      int mid = lo + (hi - lo) / 2;
+
+      if (disk_compare_vsids (&scan->sectors[mid].vsid, &target) < 0)
+	{
+	  lo = mid + 1;
+	}
+      else
+	{
+	  hi = mid;
+	}
+    }
+
+  scan->sect_idx = lo;
+  if (lo < scan->nsects && VSID_EQ (&scan->sectors[lo].vsid, &target))
+    {
+      /* the row's page again, from the slot after the row */
+      scan->pgoffset = (size_t) (resume_oid->pageid - SECTOR_FIRST_PAGEID (target.sectid));
+      scan->resume_vpid.volid = resume_oid->volid;
+      scan->resume_vpid.pageid = resume_oid->pageid;
+      scan->last_oid = *resume_oid;
+    }
+}
+
+/* a page fix longer than this waited for the device: a page in the buffer or in the OS page cache takes a few
+ * microseconds, a read from the device a hundred or more */
+#define HEAP_FILE_ORDER_RA_STALL_US (50)
+/* the sectors read at a raised distance that judge the raise */
+#define HEAP_FILE_ORDER_RA_WINDOW (16)
+/* the sectors a raise that did not help keeps the distance from going higher */
+#define HEAP_FILE_ORDER_RA_HOLD (256)
+/* the sectors in a row whose hints find every page in the buffer before the distance goes down by one */
+#define HEAP_FILE_ORDER_RA_QUIET (8)
+
+/*
+ * heap_file_order_scan_hint () - hint the pages of the next sectors of the walk up to the read-ahead distance, so
+ *				   that the device reads them while the walk reads the current sector
+ *   scan(in/out): the walk
+ *
+ * Note: a sector is hinted once over all the fetch requests of the walk.  pgbuf_read_ahead () leaves out the pages
+ *	 in the buffer; when that leaves nothing several sectors in a row, the walk does not need the hints, and the
+ *	 distance goes down.
+ */
+static void
+heap_file_order_scan_hint (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan)
+{
+  HEAP_FILE_ORDER_READ_AHEAD *ra = scan->ra;
+  int k, seen, hinted = 0, told = 0;
+
+  for (k = scan->sect_idx + 1, seen = 0; k < scan->nsects && seen < ra->distance; k++)
+    {
+      const FILE_PARTIAL_SECTOR *sector = &scan->sectors[k];
+      VPID vpids[DISK_SECTOR_NPAGES];
+      int n = 0;
+      int off;
+
+      if (scan->nparts > 1 && (sector->vsid.sectid % scan->nparts) != scan->part)
+	{
+	  continue;
+	}
+      seen++;
+      if (k < ra->next_idx)
+	{
+	  /* hinted before */
+	  continue;
+	}
+      for (off = 0; off < DISK_SECTOR_NPAGES; off++)
+	{
+	  if (bit64_is_set (sector->page_bitmap, off))
+	    {
+	      vpids[n].volid = sector->vsid.volid;
+	      vpids[n].pageid = SECTOR_FIRST_PAGEID (sector->vsid.sectid) + off;
+	      n++;
+	    }
+	}
+      if (n > 0)
+	{
+	  hinted += pgbuf_read_ahead (thread_p, vpids, n);
+	  told++;
+	}
+    }
+  ra->next_idx = MAX (ra->next_idx, k);
+
+  if (told == 0)
+    {
+      return;
+    }
+  if (hinted > 0)
+    {
+      ra->quiet = 0;
+    }
+  else if (++ra->quiet >= HEAP_FILE_ORDER_RA_QUIET && ra->distance > 1)
+    {
+      ra->distance--;
+      ra->quiet = 0;
+    }
+}
+
+/*
+ * heap_file_order_scan_tune () - judge the sector just read and tune the read-ahead distance
+ *   ra(in/out): the read-ahead
+ *
+ * Note: a sector in which more than one page in twenty waited for the device doubles the distance.  The raise is
+ *	 judged on the HEAP_FILE_ORDER_RA_WINDOW sectors read after the ones hinted at the old distance:
+ *	 - the wait grew by more than a fifth: back to the old distance;
+ *	 - the wait went down by less than a fifth: the device is the limit, so the distance stays and is not raised
+ *	   for a while, as a longer one only holds more pages in the caches;
+ *	 - otherwise the distance may be raised again.
+ *	 The window is long enough that the reads of other work on the device do not decide alone.
+ */
+static void
+heap_file_order_scan_tune (HEAP_FILE_ORDER_READ_AHEAD * ra)
+{
+  bool stalled = (ra->cur_stalled * 20 > ra->cur_pages);
+  int limit;
+
+  if (ra->avg_stall_us < 0)
+    {
+      ra->avg_stall_us = (double) ra->cur_stall_us;
+    }
+  else
+    {
+      ra->avg_stall_us = (15 * ra->avg_stall_us + (double) ra->cur_stall_us) / 16;
+    }
+
+  if (ra->ceiling_hold > 0 && --ra->ceiling_hold == 0)
+    {
+      ra->ceiling = 0;
+    }
+
+  if (ra->probing > 0)
+    {
+      ra->probing--;
+      return;
+    }
+  if (ra->window_left > 0)
+    {
+      ra->window_stall_us += ra->cur_stall_us;
+      if (--ra->window_left == 0)
+	{
+	  double after = (double) ra->window_stall_us / HEAP_FILE_ORDER_RA_WINDOW;
+
+	  if (after > 1.2 * ra->stall_before)
+	    {
+	      ra->ceiling = ra->prev_distance;
+	      ra->ceiling_hold = HEAP_FILE_ORDER_RA_HOLD;
+	      ra->distance = ra->prev_distance;
+	    }
+	  else if (after > 0.8 * ra->stall_before)
+	    {
+	      ra->ceiling = ra->distance;
+	      ra->ceiling_hold = HEAP_FILE_ORDER_RA_HOLD;
+	    }
+	}
+      return;
+    }
+
+  limit = (ra->ceiling > 0) ? MIN (ra->ceiling, ra->max) : ra->max;
+  if (stalled && ra->distance < limit)
+    {
+      ra->prev_distance = ra->distance;
+      ra->stall_before = ra->avg_stall_us;
+      ra->distance = MIN (ra->distance * 2, limit);
+      ra->probing = ra->distance;
+      ra->window_left = HEAP_FILE_ORDER_RA_WINDOW;
+      ra->window_stall_us = 0;
+    }
+}
+
+/*
+ * heap_file_order_scan_read_ahead () - count a page the walk fixed, and at a new sector tune the distance and hint
+ *   scan(in/out): the walk, at the page fixed
+ *   fix_us(in): how long the fix took
+ */
+static void
+heap_file_order_scan_read_ahead (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan, INT64 fix_us)
+{
+  HEAP_FILE_ORDER_READ_AHEAD *ra = scan->ra;
+
+  if (ra->cur_idx != scan->sect_idx)
+    {
+      if (ra->cur_idx >= 0)
+	{
+	  heap_file_order_scan_tune (ra);
+	}
+      ra->cur_idx = scan->sect_idx;
+      ra->cur_pages = 0;
+      ra->cur_stalled = 0;
+      ra->cur_stall_us = 0;
+      heap_file_order_scan_hint (thread_p, scan);
+    }
+  ra->cur_pages++;
+  if (fix_us > HEAP_FILE_ORDER_RA_STALL_US)
+    {
+      ra->cur_stalled++;
+      ra->cur_stall_us += fix_us;
+    }
+}
+
+static INT64
+heap_file_order_now_us (void)
+{
+  struct timespec ts;
+
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (INT64) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/*
+ * heap_file_order_scan_next () - the next visible row of a file-order walk
+ *   return: S_SUCCESS, S_END past the last sector, S_DOESNT_FIT (recdes->length is the row's negated length; the
+ *	     walk returns the same row again on the next call), S_ERROR
+ *   scan(in/out): the walk
+ *   class_oid(in): the heap's class
+ *   oid(out): the row returned
+ *   recdes(in/out), scan_cache(in), ispeeking(in), recdes_consumption_policy(in): as for heap_next ()
+ */
+SCAN_CODE
+heap_file_order_scan_next (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_SCAN * scan, OID * class_oid, OID * oid,
+			   RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
+			   HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy)
+{
+  SCAN_CODE code;
+
+  for (;;)
+    {
+      if (VPID_ISNULL (&scan->vpid))
+	{
+	  VPID vpid = VPID_INITIALIZER;
+	  INT64 fix_start = 0;
+
+	  /* the next listed page of this part */
+	  code = S_END;
+	  while (scan->sect_idx < scan->nsects)
+	    {
+	      const FILE_PARTIAL_SECTOR *sector = &scan->sectors[scan->sect_idx];
+
+	      if (scan->nparts > 1 && (sector->vsid.sectid % scan->nparts) != scan->part)
+		{
+		  scan->sect_idx++;
+		  scan->pgoffset = 0;
+		  continue;
+		}
+
+	      if (scan->ra->max > 0)
+		{
+		  fix_start = heap_file_order_now_us ();
+		}
+	      code = heap_page_list_fix_next (thread_p, &scan->hfid, sector, &scan->pgoffset,
+					      &scan_cache->page_watcher, &vpid);
+	      if (code != S_END)
+		{
+		  break;
+		}
+	      scan->sect_idx++;
+	      scan->pgoffset = 0;
+	    }
+
+	  if (code == S_ERROR)
+	    {
+	      return S_ERROR;
+	    }
+	  if (code == S_END)
+	    {
+	      if (scan_cache->page_watcher.pgptr != NULL)
+		{
+		  pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
+		}
+	      return S_END;
+	    }
+
+	  if (scan->ra->max > 0)
+	    {
+	      heap_file_order_scan_read_ahead (thread_p, scan, heap_file_order_now_us () - fix_start);
+	    }
+
+	  /* resuming: go on after the last row only on its own page; when that page is gone the next one starts at
+	   * its first slot */
+	  if (VPID_ISNULL (&scan->resume_vpid) || !VPID_EQ (&vpid, &scan->resume_vpid))
+	    {
+	      OID_SET_NULL (&scan->last_oid);
+	    }
+	  VPID_SET_NULL (&scan->resume_vpid);
+	  scan->vpid = vpid;
+	}
+
+      /* heap_next_1page_internal () uses the page held in the scan cache's watcher and moves last_oid only on S_SUCCESS */
+      code = heap_next_1page_internal (thread_p, &scan->hfid, &scan->vpid, class_oid, &scan->last_oid, recdes,
+				       scan_cache, ispeeking, recdes_consumption_policy);
+      if (code == S_END)
+	{
+	  /* the page is done */
+	  VPID_SET_NULL (&scan->vpid);
+	  OID_SET_NULL (&scan->last_oid);
+	  continue;
+	}
+      if (code == S_SUCCESS)
+	{
+	  *oid = scan->last_oid;
+	}
+      return code;
+    }
 }
 
 /*
@@ -8442,11 +9146,26 @@ heap_next_internal (THREAD_ENTRY * thread_p, const HFID * hfid, OID * class_oid,
  *
  * Note: Find the next record in the current page. If next_oid is NULL,
  *       find the first record in the page. The record is either peeked
- *       or copied according to ispeeking parameter.
+ *       or copied according to ispeeking parameter.  The record keeps its OOS references: its values are read
+ *       through the attribute layer (heap_next_1page_internal () for a caller that consumes the raw bytes).
  */
 SCAN_CODE
 heap_next_1page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, OID * class_oid, OID * next_oid,
 		 RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking)
+{
+  return heap_next_1page_internal (thread_p, hfid, vpid, class_oid, next_oid, recdes, scan_cache, ispeeking,
+				   HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+}
+
+/*
+ * heap_next_1page_internal () - heap_next_1page () with the consumption policy of the record returned
+ *   recdes_consumption_policy(in): HEAP_RECDES_CONSUME_RAW_BYTES expands the record's OOS values, for a caller
+ *				    that hands the raw bytes on (unloaddb's fetch, heap_file_order_scan_next ())
+ */
+static SCAN_CODE
+heap_next_1page_internal (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, OID * class_oid,
+			  OID * next_oid, RECDES * recdes, HEAP_SCANCACHE * scan_cache, int ispeeking,
+			  HEAP_RECDES_CONSUMPTION_POLICY recdes_consumption_policy)
 {
   VPID *vpidptr_incache;
   INT16 type = REC_UNKNOWN;
@@ -8612,7 +9331,7 @@ heap_next_1page (THREAD_ENTRY * thread_p, const HFID * hfid, const VPID * vpid, 
 
 	scan =
 	  heap_scan_get_visible_version (thread_p, &oid, class_oid, recdes, &forward_recdes, scan_cache, ispeeking,
-					 NULL_CHN, HEAP_RECDES_DONT_CONSUME_RAW_BYTES, is_cached_scan);
+					 NULL_CHN, recdes_consumption_policy, is_cached_scan);
 	scan_cache->cache_last_fix_page = cache_last_fix_page_save;
       }
 
@@ -8756,6 +9475,19 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
 }
 #endif /* !NDEBUG */
 
+/* heap_page_collect_visible (): a cached scan's rows point into the page's copy, so the page itself is let go once a
+ * row was collected -- a row this snapshot sees keeps vacuum from deallocating the page, and scan_batch_next_page ()
+ * fixes it again to find its successor, as heap_next () does after a row it returned.  A walk that collected nothing
+ * keeps it held, for the row path or the next page to start from. */
+static void
+heap_page_collect_let_go (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cache, bool from_copy, int n_rows)
+{
+  if (from_copy && n_rows > 0 && scan_cache->page_watcher.pgptr != NULL)
+    {
+      pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
+    }
+}
+
 /*
  * heap_page_collect_visible () - the next records heap_next_1page () would return for one page, a chunk at a time
  *   return: S_SUCCESS (the chunk ends -- cap rows, or the record after its last row is one the page does not
@@ -8764,7 +9496,10 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
  *           path takes the page from it), or S_ERROR
  *   vpid(in): the page
  *   class_oid(in): the class scanned (the scan cache's)
- *   scan_cache(in/out): the scan cache; its watcher holds the page on return
+ *   scan_cache(in/out): the scan cache; its watcher holds the page on return, but for a cached scan
+ *                       (HEAP_SCAN_IS_LOCAL_CACHE_READ) once a call for the page collected a row: the rows point
+ *                       into the page's copy (local_cache_handle), which the page's later calls read without the
+ *                       page, whatever they return, and the page is let go
  *   slot(in/out): the walk's position: 0 before the first call for the page; on S_SUCCESS the slot
  *                 the next call resumes after (the last row collected, or the slot before the record that
  *                 ended the chunk)
@@ -8788,11 +9523,13 @@ heap_page_check_word_decision (THREAD_ENTRY * thread_p, const RECDES * rec, MVCC
  * elsewhere), too new for the snapshot with a previous version in the log, or visible but of a
  * representation the caller does not decode (one it has not learned yet) -- and such a record ends
  * the walk: the rows before it make the chunk, and the next call, with nothing collected, answers
- * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it, with the
- * page held.  The rows therefore come in the heap's order -- what a SUM's overflow point, a ROWNUM
- * or a GROUP_CONCAT depends on -- and no record is fetched again by its OID after the page was let
- * go: a relocated or overflow record that turns out deleted is skipped by the row path on the page
- * it holds, never looked up on a page vacuum may be removing (heap_remove_page_on_vacuum ()).
+ * S_DOESNT_FIT, so the row path takes the page from that record as heap_next () walks it -- with the
+ * page held, unless the scan is a cached one that collected rows from the page before: its row path
+ * walks on in the same copy and fixes the page again to read such a record (heap_next_1page ()), as
+ * it does after a row it returned.  The rows therefore come in the heap's order -- what a SUM's
+ * overflow point, a ROWNUM or a GROUP_CONCAT depends on -- and such a record is read from the page
+ * under its latch, never from the chunk's bytes: one that turns out deleted is skipped there, and the
+ * page, holding a row this snapshot sees, is not one vacuum may be removing (heap_remove_page_on_vacuum ()).
  * A scan cache without a snapshot (an MVCC-disabled class) never gets here -- the batch refuses
  * those scans (scan_batch_open_internal ()) -- so the snapshot == NULL branch below is defensive.
  *
@@ -8821,35 +9558,57 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
   int word_want = (n_repids > 0) ? repids[0] : 0;
   bool page_precedes_snapshot = false;
   bool root_page;
+  /* A cached scan reads its pages through a copy so that it holds no latch while its rows are out, the way
+   * heap_next_1page () reads them: the chunk's rows, their layouts and the pointed column vectors point into the
+   * copy, which stays as it is until the scan copies its next page, and the page is let go once a row was collected
+   * (heap_page_collect_let_go ()).  So a consumer of the page batch (an aggregate, a projection, a hash GROUP BY)
+   * and the filter it evaluates may start another statement on this thread under the chunk -- a subquery's scan, a
+   * catalog read -- without holding the page (CBRD-28429). */
+  const bool from_copy = HEAP_SCAN_IS_LOCAL_CACHE_READ (scan_cache);
 
   *n_rows = 0;
-  /* A cached scan (HEAP_SCAN_IS_LOCAL_CACHE_READ) reads a copy of the page so that it holds no latch while its rows
-   * are out; the callers that pass such a scan -- the filter iterator (scan_batch_open_filter ()) and the rows node
-   * (scan_batch_open_rows (), scan_batch_rows_consume ()) -- keep that promise themselves: they copy the records of
-   * the rows they keep and let the page go before they go out. */
   if (scan_cache->page_watcher.pgptr != NULL && !VPID_EQ (vpid, pgbuf_get_vpid_ptr (scan_cache->page_watcher.pgptr)))
     {
       pgbuf_ordered_unfix (thread_p, &scan_cache->page_watcher);
     }
-  if (scan_cache->page_watcher.pgptr == NULL)
+  /* a page's later chunks read the copy its first chunk took: nothing copies another page into this scan cache
+   * while a chunk of the page is out (its rows, layouts and pointed vectors are in it) */
+  assert (!from_copy || *slot == 0 || VPID_EQ (vpid, &scan_cache->local_cache_vpid));
+  if (from_copy && *slot > 0 && VPID_EQ (vpid, &scan_cache->local_cache_vpid))
     {
-      scan_cache->page_watcher.pgptr =
-	heap_scan_pb_latch_and_fetch (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_READ, scan_cache,
-				      &scan_cache->page_watcher);
+      /* the page's next chunk: the copy its first chunk took, whether the page is still held or not */
+      pgptr = pgbuf_copy_buffer_get_page_ptr (scan_cache->local_cache_handle);
+    }
+  else
+    {
       if (scan_cache->page_watcher.pgptr == NULL)
 	{
-	  if (er_errid () == ER_PB_BAD_PAGEID)
+	  scan_cache->page_watcher.pgptr =
+	    heap_scan_pb_latch_and_fetch (thread_p, vpid, OLD_PAGE, PGBUF_LATCH_READ, scan_cache,
+					  &scan_cache->page_watcher);
+	  if (scan_cache->page_watcher.pgptr == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, vpid->volid, vpid->pageid, 0);
+	      if (er_errid () == ER_PB_BAD_PAGEID)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, vpid->volid, vpid->pageid, 0);
+		}
+	      return S_ERROR;
 	    }
-	  return S_ERROR;
 	}
-    }
-  pgptr = scan_cache->page_watcher.pgptr;
-  if (*slot == 0)
-    {
-      /* the page's first chunk, whoever fixed the page (the scan's caller, usually) */
-      heap_page_prefetch (pgptr);
+      pgptr = scan_cache->page_watcher.pgptr;
+      if (from_copy)
+	{
+	  /* a page's walk starts on a fresh copy (a copy the row path took before may be older), as
+	   * heap_next_1page () copies the page it moves to */
+	  pgbuf_copy_page_for_scan (pgptr, scan_cache->local_cache_handle);
+	  scan_cache->local_cache_vpid = *vpid;
+	  pgptr = pgbuf_copy_buffer_get_page_ptr (scan_cache->local_cache_handle);
+	}
+      else if (*slot == 0)
+	{
+	  /* the page's first chunk, whoever fixed the page (the scan's caller, usually) */
+	  heap_page_prefetch (pgptr);
+	}
     }
   /* slot 0 holds the page's chain, or HEAP_HDR_STATS on the heap header page (as heap_page_is_bestspace () reads it) */
   if (spage_get_record (thread_p, pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &chain_recdes, PEEK) != S_SUCCESS)
@@ -8891,6 +9650,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
       if (scan == S_END)
 	{
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return S_END;
 	}
       if (scan != S_SUCCESS)
@@ -8997,6 +9757,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
 	   * and with none the row path takes the page from here */
 	  *slot = oid.slotid - 1;
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return (n > 0) ? S_SUCCESS : S_DOESNT_FIT;
 	}
       rows[n].oid = oid;
@@ -9008,6 +9769,7 @@ heap_page_collect_visible (THREAD_ENTRY * thread_p, const VPID * vpid, const OID
 	{
 	  *slot = oid.slotid;
 	  *n_rows = n;
+	  heap_page_collect_let_go (thread_p, scan_cache, from_copy, n);
 	  return S_SUCCESS;
 	}
     }
@@ -13501,6 +14263,55 @@ heap_get_class_tde_algorithm (THREAD_ENTRY * thread_p, const OID * class_oid, TD
 }
 
 /*
+ * heap_get_class_repl_on () - Check whether a class has replication turned on.
+ *   return: error code
+ *   thread_p (in):
+ *   class_oid (in):
+ *   repl_on (out): true if the class has replication on, false otherwise
+ *
+ * Note: the class-record fetch may fail with a real error (e.g. ER_INTERRUPTED);
+ *       return it to the caller rather than asserting.
+ */
+int
+heap_get_class_repl_on (THREAD_ENTRY * thread_p, const OID * class_oid, bool * repl_on)
+{
+  HEAP_SCANCACHE scan_cache;
+  RECDES recdes;
+  int error_code = NO_ERROR;
+
+  assert (class_oid != NULL);
+  assert (repl_on != NULL);
+
+  *repl_on = false;
+
+  if (OID_ISNULL (class_oid))
+    {
+      return NO_ERROR;
+    }
+
+  if (!prm_get_bool_value (PRM_ID_HA_ENABLE_REPLICATION_OPTION))
+    {
+      *repl_on = true;
+      return NO_ERROR;
+    }
+
+  (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
+
+  if (heap_get_class_record (thread_p, class_oid, &recdes, &scan_cache, PEEK) != S_SUCCESS)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      heap_scancache_end (thread_p, &scan_cache);
+      return error_code;
+    }
+
+  *repl_on = or_class_is_replication_on (&recdes);
+
+  heap_scancache_end (thread_p, &scan_cache);
+
+  return NO_ERROR;
+}
+
+/*
  * heap_class_get_partition_info () - Get partition information for the class
  *				      identified by class_oid
  * return : error code or NO_ERROR
@@ -14895,12 +15706,12 @@ heap_attrinfo_dbvalue_to_recdes (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value
 	char lob_path_prefix[PATH_MAX];
 
 	/* an instance of the class is being transformed, so its heap must exist. */
-	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR)
+	if (heap_get_class_hfid (thread_p, &class_oid, &hfid, NULL) != NO_ERROR
+	    || es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
 	  {
 	    free_and_init (new_meta_data);
 	    return S_ERROR;
 	  }
-	snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
 	save_meta_data = elo_p->meta_data;
 	elo_p->meta_data = new_meta_data;
 	rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
@@ -15117,6 +15928,10 @@ heap_attrinfo_prepare_record (THREAD_ENTRY *thread_p, HEAP_CACHE_ATTRINFO *attr_
     {
       status = heap_attrinfo_transform_to_disk_internal (thread_p, attr_info, old_recdes, record,
                     copy_lobs ? LOB_FLAG_INCLUDE_LOB : LOB_FLAG_EXCLUDE_LOB, pending, reuse_oos_stubs);
+    }
+  catch (const cubmem::bad_block_alloc &e)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e.requested ());
     }
   catch (const std::bad_alloc &)
     {
@@ -15552,13 +16367,13 @@ heap_attrinfo_transform_variable_to_disk (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
 	    char lob_path_prefix[PATH_MAX];
 
 	    /* an instance of the class is being transformed, so its heap must exist. */
-	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR)
+	    if (heap_get_class_hfid (thread_p, &attr_info->class_oid, &hfid, NULL) != NO_ERROR
+		|| es_make_lob_dir_name (lob_path_prefix, PATH_MAX, HFID_AS_ARGS (&hfid), value->attrid) != NO_ERROR)
 	      {
 		free_and_init (new_meta_data);
 		return S_ERROR;
 	      }
 
-	    snprintf (lob_path_prefix, PATH_MAX, "%d%d%d%d", HFID_AS_ARGS (&hfid), value->attrid);
 	    save_meta_data = elo_p->meta_data;
 	    elo_p->meta_data = new_meta_data;
 	    rv = db_elo_copy_with_prefix (db_get_elo (dbvalue), lob_path_prefix, &dest_elo);
