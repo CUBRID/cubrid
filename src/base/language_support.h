@@ -375,7 +375,8 @@ extern "C"
 				       const char *server_text);
   extern LANG_SORT_KEY_KIND lang_sort_key_kind (const LANG_COLLATION * lang_coll, bool ignore_trailing_space);
   extern int lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
-				const unsigned char *str, int size, unsigned char *dest, int cap, int limit);
+				const unsigned char *str, int size, unsigned char *dest, int cap, int limit,
+				int *resume_src, int *resume_len);
 #ifdef __cplusplus
 }
 #endif

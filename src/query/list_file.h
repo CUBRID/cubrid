@@ -190,6 +190,16 @@ extern int qfile_compare_all_sort_record (const void *pk0, const void *pk1, void
 #define QFILE_SORT_NK_MAX_SIZE          240
 extern int qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
 			      unsigned char *dest, int cap);
+/* where qfile_sort_rec_nk_from () goes on building a normalized key */
+typedef struct qfile_sort_nk_resume QFILE_SORT_NK_RESUME;
+struct qfile_sort_nk_resume
+{
+  int key;			/* the key the bytes from pos on belong to */
+  int pos;			/* the byte to go on from */
+  int src;			/* -1: the key starts at pos; else the bytes of its string whose key is before pos */
+};
+extern int qfile_sort_rec_nk_from (const SORTKEY_INFO * key_info_p, const char *rec, QFILE_SORT_NK_RESUME * resume,
+				   int *key_start, unsigned char *dest, int cap);
 extern bool qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2);
 extern int qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start);
 extern SORTKEY_INFO *qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg);

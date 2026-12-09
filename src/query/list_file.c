@@ -3643,6 +3643,14 @@ qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int c
   return pos;
 }
 
+/* the functions that build a normalized key: copied into qfile_sort_rec_nk () and qfile_sort_rec_nk_from (), so the
+ * first does not test for a place to go on from at every key and char */
+#if defined(__GNUC__)
+#define QFILE_SORT_NK_INLINE    inline __attribute__ ((always_inline))
+#else
+#define QFILE_SORT_NK_INLINE    inline
+#endif
+
 /* the most bytes of a compressed string decompressed for the first bytes of its key (qfile_sort_nk_put_string) */
 #define QFILE_SORT_NK_PARTIAL_MAX 1024
 
@@ -3653,20 +3661,25 @@ qfile_sort_nk_put_numeric (const char *data, unsigned char *dest, int pos, int c
  *   chars can take. The key of that part has the first bytes of the whole key when it reaches limit: a char's code
  *   does not depend on the chars after it, but the zero weights before the end that fastcmp ignores are left out, and
  *   those are only left out when the key stops short of limit (then the whole string is decompressed).
+ *   src(in): the bytes of the string whose key is before pos (0: the whole string)
+ *   resume(in/out): if not NULL, where the key can go on from within cap (lang_sort_key_put ()), when that is past it
  */
-static int
-qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned char *dest, int pos, int cap, int limit)
+static QFILE_SORT_NK_INLINE int
+qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned char *dest, int pos, int cap, int limit,
+			  int src, QFILE_SORT_NK_RESUME * resume)
 {
   const LANG_COLLATION *coll = (const LANG_COLLATION *) key->nk_coll;
   const LANG_SORT_KEY_KIND kind = (LANG_SORT_KEY_KIND) key->nk_lang_kind;
   int str_length = OR_GET_BYTE (data);
-  int len, room;
+  int len, room, rsrc = 0, rlen = 0;
+  int *p_rsrc = (resume != NULL && pos <= cap) ? &rsrc : NULL;
 
   room = MAX (cap - pos, 0);
   if (str_length < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
     {
-      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) data + OR_BYTE_SIZE, str_length,
-			       dest + MIN (pos, cap), room, limit - pos);
+      assert (src <= str_length);
+      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) data + OR_BYTE_SIZE + src,
+			       str_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
     }
   else
     {
@@ -3684,13 +3697,14 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
       if (compressed_length <= 0)
 	{
 	  /* stored as it is */
-	  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) buf.ptr, decompressed_length,
-				   dest + MIN (pos, cap), room, limit - pos);
-	  return (len < 0) ? -1 : pos + len;
+	  assert (src <= decompressed_length);
+	  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) buf.ptr + src,
+				   decompressed_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+	  goto end;
 	}
 
       /* a char is at most 4 bytes and has a code of 1 byte at least */
-      want = 4 * MAX (limit - pos, 1) + 4;
+      want = src + 4 * MAX (limit - pos, 1) + 4;
       if (want < decompressed_length && want <= (int) sizeof (part))
 	{
 	  size = LZ4_decompress_safe_partial (buf.ptr, part, compressed_length, want, (int) sizeof (part));
@@ -3704,11 +3718,15 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 		      ;
 		    }
 		}
-	      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) part, size,
-				       dest + MIN (pos, cap), room, limit - pos);
-	      if (len >= limit - pos)
+	      if (size > src)
 		{
-		  return pos + len;
+		  len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) part + src, size - src,
+					   dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
+		  if (len >= limit - pos)
+		    {
+		      goto end;
+		    }
+		  rsrc = rlen = 0;
 		}
 	    }
 	}
@@ -3723,14 +3741,21 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 	  db_private_free_and_init (NULL, string);
 	  return -1;
 	}
-      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) string, decompressed_length,
-			       dest + MIN (pos, cap), room, limit - pos);
+      assert (src <= decompressed_length);
+      len = lang_sort_key_put (coll, kind, key->nk_ti, (const unsigned char *) string + src,
+			       decompressed_length - src, dest + MIN (pos, cap), room, limit - pos, p_rsrc, &rlen);
       db_private_free_and_init (NULL, string);
     }
 
+end:
   if (len < 0)
     {
       return -1;
+    }
+  if (p_rsrc != NULL)
+    {
+      resume->src = src + rsrc;
+      resume->pos = pos + rlen;
     }
   return pos + len;
 }
@@ -3738,13 +3763,23 @@ qfile_sort_nk_put_string (const SUBKEY_INFO * key, const char *data, unsigned ch
 /*
  * qfile_sort_nk_put_key () - write the bytes of one key (its marker and value) from pos
  *   return: the position past them, or -1 on error; only the bytes before cap are written, and a string stops at limit
+ *   src(in): -1, or for a string, the bytes of it whose key is before pos (its marker and those are not written again)
+ *   resume(in/out): if not NULL, for a string, where the key can go on from within cap, when that is past it
  */
-static int
+static QFILE_SORT_NK_INLINE int
 qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, unsigned char *dest, int pos, int cap,
-		       int limit)
+		       int limit, int src, QFILE_SORT_NK_RESUME * resume)
 {
   int start;
 
+  if (src >= 0)
+    {
+      /* on in a string */
+      assert (!is_null && key->nk_kind == QFILE_SORT_NK_STRING);
+      start = pos;
+      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit, src, resume);
+      goto end;
+    }
   if (is_null)
     {
       QFILE_SORT_NK_PUT (dest, pos, cap, key->is_nulls_first ? QFILE_SORT_NK_NULL_FIRST : QFILE_SORT_NK_NULL_LAST);
@@ -3862,11 +3897,7 @@ qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, 
       break;
 
     case QFILE_SORT_NK_STRING:
-      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit);
-      if (pos < 0)
-	{
-	  return -1;
-	}
+      pos = qfile_sort_nk_put_string (key, data, dest, pos, cap, limit, 0, resume);
       break;
 
     default:
@@ -3874,6 +3905,11 @@ qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, 
       return -1;
     }
 
+end:
+  if (pos < 0)
+    {
+      return -1;
+    }
   if (key->is_desc)
     {
       int j;
@@ -3886,21 +3922,13 @@ qfile_sort_nk_put_key (const SUBKEY_INFO * key, const char *data, bool is_null, 
 }
 
 /*
- * qfile_sort_rec_nk () - build the first bytes of the normalized key of a sort record from its key columns
- *   return: the length of the normalized key, or a value above cap when it is longer (the encoding stops there); -1 on
- *           error
- *   key_info_p(in): with nk_nkeys > 0
- *   rec(in): the sort record
- *   key(in), pos(in): start with the key of this index, whose bytes start at pos (0 and 0 for the whole key; the
- *                     bytes of each key are told apart from those of a longer value, so records whose first pos bytes
- *                     are equal have their keys start at the same places there)
- *   key_start(out): if not NULL, where the bytes of each key from key on start, for the keys started before cap
- *   dest(out): bytes [pos, cap) of the normalized key (fewer when it is shorter)
- *   cap(in): how many bytes are wanted
+ * qfile_sort_rec_nk_internal () - qfile_sort_rec_nk () and qfile_sort_rec_nk_from ()
+ *   src(in): -1, or the bytes of the string of key whose key is before pos
+ *   resume(out): if not NULL, the last place within cap the normalized key can go on from
  */
-int
-qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
-		   unsigned char *dest, int cap)
+static QFILE_SORT_NK_INLINE int
+qfile_sort_rec_nk_internal (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int src,
+			    int *key_start, unsigned char *dest, int cap, QFILE_SORT_NK_RESUME * resume)
 {
   const SORT_REC *sort_rec = (const SORT_REC *) rec;
   QFILE_TUPLE_RECORD slot = QFILE_TUPLE_RECORD_INITIALIZER;
@@ -3924,6 +3952,12 @@ qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, in
 	{
 	  key_start[i] = pos;
 	}
+      if (resume != NULL)
+	{
+	  resume->key = i;
+	  resume->pos = pos;
+	  resume->src = src;
+	}
       if (key_info_p->use_original)
 	{
 	  data = qfile_slot_get_column_data (&slot, i, &len, &is_null);
@@ -3934,14 +3968,52 @@ qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, in
 	  is_null = (sort_rec->s.offset[i] == 0);
 	  data = is_null ? NULL : rec + sort_rec->s.offset[i];
 	}
-      pos = qfile_sort_nk_put_key (&key_info_p->key[i], data, is_null, dest, pos, cap, cap + 1);
+      pos = qfile_sort_nk_put_key (&key_info_p->key[i], data, is_null, dest, pos, cap, cap + 1, src, resume);
       if (pos < 0)
 	{
 	  return -1;
 	}
+      src = -1;
     }
 
   return pos;
+}
+
+/*
+ * qfile_sort_rec_nk () - build the first bytes of the normalized key of a sort record from its key columns
+ *   return: the length of the normalized key, or a value above cap when it is longer (the encoding stops there); -1 on
+ *           error
+ *   key_info_p(in): with nk_nkeys > 0
+ *   rec(in): the sort record
+ *   key(in), pos(in): start with the key of this index, whose bytes start at pos (0 and 0 for the whole key; the
+ *                     bytes of each key are told apart from those of a longer value, so records whose first pos bytes
+ *                     are equal have their keys start at the same places there)
+ *   key_start(out): if not NULL, where the bytes of each key from key on start, for the keys started before cap
+ *   dest(out): bytes [pos, cap) of the normalized key (fewer when it is shorter)
+ *   cap(in): how many bytes are wanted
+ */
+int
+qfile_sort_rec_nk (const SORTKEY_INFO * key_info_p, const char *rec, int key, int pos, int *key_start,
+		   unsigned char *dest, int cap)
+{
+  return qfile_sort_rec_nk_internal (key_info_p, rec, key, pos, -1, key_start, dest, cap, NULL);
+}
+
+/*
+ * qfile_sort_rec_nk_from () - qfile_sort_rec_nk () from a place an earlier build of the same record gave, so the bytes
+ *   before it are not built again
+ *   return: as qfile_sort_rec_nk ()
+ *   resume(in/out): in: where to go on from ({0, 0, -1}: the start); out: the last place within cap to go on from
+ *   key_start(out): as qfile_sort_rec_nk () (for the key resume->key and after it)
+ *   dest(out): bytes [resume->pos, cap) of the normalized key
+ */
+int
+qfile_sort_rec_nk_from (const SORTKEY_INFO * key_info_p, const char *rec, QFILE_SORT_NK_RESUME * resume,
+			int *key_start, unsigned char *dest, int cap)
+{
+  assert (resume->pos <= cap);
+  return qfile_sort_rec_nk_internal (key_info_p, rec, resume->key, resume->pos, resume->src, key_start, dest, cap,
+				     resume);
 }
 
 /*

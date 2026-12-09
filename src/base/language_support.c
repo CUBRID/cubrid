@@ -6703,11 +6703,24 @@ lang_sort_key_kind (const LANG_COLLATION * lang_coll, bool ignore_trailing_space
  *   dest(out), cap(in): where to write
  *   limit(in): stop once the key reaches this length (the caller keeps only its first bytes); the return value is then
  *              at least limit
+ *   resume_src(out), resume_len(out): if not NULL, where the key can go on from, as far into it as cap allows: its first
+ *              *resume_len bytes are those of the first *resume_src bytes of str, and the rest of it is the key of the
+ *              rest of str (0 and 0 when no char fits); the caller sets them before the call
  */
-int
-lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
-		   const unsigned char *str, int size, unsigned char *dest, int cap, int limit)
+#if defined(__GNUC__)
+#define LANG_SORT_KEY_INLINE    inline __attribute__ ((always_inline))
+#else
+#define LANG_SORT_KEY_INLINE    inline
+#endif
+
+/* lang_sort_key_put (): each of its two callers has resume_src NULL, or not, as a constant */
+static LANG_SORT_KEY_INLINE int
+lang_sort_key_put_internal (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+			    const unsigned char *str, int size, unsigned char *dest, int cap, int limit,
+			    int *resume_src, int *resume_len)
 {
+  const unsigned char *start = str;
+  int pv_src = 0, pv_len = 0, at_src = 0, at_len = 0;
   const unsigned int *weight;
   const unsigned int *tail_weight;
   const unsigned char *end, *next;
@@ -6725,11 +6738,15 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	}
       for (i = 0; i < size && pos < limit; i++)
 	{
+	  pv_src = i;
+	  pv_len = pos;
 	  pos = lang_sort_key_put_unit (str[i], dest, pos, cap);
 	}
+      at_src = i;
+      at_len = pos;
       LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
       LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
-      return pos;
+      break;
 
     case LANG_SORT_KEY_BYTE_UNIT:
     case LANG_SORT_KEY_BYTE_VARINT:
@@ -6745,6 +6762,8 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	}
       for (i = 0; i < size && pos < limit; i++)
 	{
+	  pv_src = i;
+	  pv_len = pos;
 	  w = (str[i] == SPACE) ? ZERO : weight[str[i]];
 	  if (kind == LANG_SORT_KEY_BYTE_UNIT)
 	    {
@@ -6755,6 +6774,8 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	      pos = lang_sort_key_put_varint (w, dest, pos, cap);
 	    }
 	}
+      at_src = i;
+      at_len = pos;
       if (kind == LANG_SORT_KEY_BYTE_UNIT)
 	{
 	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
@@ -6764,7 +6785,7 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	{
 	  LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
 	}
-      return pos;
+      break;
 
     case LANG_SORT_KEY_UTF8:
       /* lang_strmatch_utf8 (compare): a code point below w_count weighs its table weight (a space ZERO), any other one
@@ -6795,21 +6816,58 @@ lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bo
 	    }
 	  else
 	    {
+	      /* (the places to go on from are not past held zeros: the key of the rest of str would leave them out at
+	       * its end) */
+	      pv_src = at_src;
+	      pv_len = at_len;
 	      for (; zeros > 0 && pos < limit; zeros--)
 		{
 		  pos = lang_sort_key_put_varint (0, dest, pos, cap);
 		}
 	      pos = lang_sort_key_put_varint (w, dest, pos, cap);
+	      at_src = (int) (next - start);
+	      at_len = pos;
 	    }
 	  str = next;
 	}
       LANG_SORT_KEY_PUT (dest, pos, cap, 0x00);
-      return pos;
+      break;
 
     default:
       assert (false);
       return -1;
     }
+
+  if (resume_src != NULL)
+    {
+      /* the last place where a char ended within cap: where the encoding stopped, or the char before */
+      if (at_len <= cap)
+	{
+	  *resume_src = at_src;
+	  *resume_len = at_len;
+	}
+      else if (pv_len <= cap)
+	{
+	  *resume_src = pv_src;
+	  *resume_len = pv_len;
+	}
+    }
+  return pos;
+}
+
+int
+lang_sort_key_put (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND kind, bool ignore_trailing_space,
+		   const unsigned char *str, int size, unsigned char *dest, int cap, int limit, int *resume_src,
+		   int *resume_len)
+{
+  if (resume_src == NULL)
+    {
+      /* (the places to go on from are not kept) */
+      return lang_sort_key_put_internal (lang_coll, kind, ignore_trailing_space, str, size, dest, cap, limit, NULL,
+					 NULL);
+    }
+  return lang_sort_key_put_internal (lang_coll, kind, ignore_trailing_space, str, size, dest, cap, limit, resume_src,
+				     resume_len);
 }
 
 /*
