@@ -363,11 +363,42 @@ namespace
     /* buckets: scale cumulative rows to the population; estimate each bucket's NDV independently
      * from its own sample (distinct d, singletons f1) and its population rows (DUj / f1-based
      * estimator), instead of scaling the sample distinct by a global ratio. */
-    for (const hist::sample_bucket<T> &b : buckets)
+    /* The estimate of one bucket comes from the few hundred sample rows that fell into it.  When the bucket holds far
+     * more rows than that, a value with a handful of rows (a foreign key) is seldom drawn twice, every sample row
+     * looks like a singleton, and the estimator returns the rows of the bucket: the sum over the buckets then
+     * grows toward the row count as the table grows (CBRD-28765: l_orderkey, 4 rows a value, summed to 2.1 times
+     * the column's NDV at 60 million rows and 3.7 times at 600 million).  The NDV of the whole column (d_pop) is
+     * estimated from every row scanned (HLL) or from the whole sample, hundreds of times the rows a bucket has,
+     * so the bucket estimates only share it out: each is scaled by the ratio of the distinct values left to the
+     * buckets (d_pop less the MCVs) to their sum. */
+    std::vector<std::int64_t> bucket_ndv (buckets.size ());
+    double bucket_ndv_sum = 0.0;
+    for (std::size_t i = 0; i < buckets.size (); i++)
       {
+	const hist::sample_bucket<T> &b = buckets[i];
+	const std::int64_t bucket_pop_rows = (std::int64_t) ((double) b.rows_in_bucket * scale_nn + 0.5);
+
+	bucket_ndv[i] = estimate_ndv_from_grouped (b.rows_in_bucket, b.approx_ndv, b.f1, bucket_pop_rows);
+	if (bucket_ndv[i] < 1)
+	  {
+	    bucket_ndv[i] = 1;
+	  }
+	bucket_ndv_sum += (double) bucket_ndv[i];
+      }
+    const double bucket_ndv_target = (double) d_pop - (double) num_mcv;
+    const double bucket_ndv_scale = (bucket_ndv_sum > 0.0 && bucket_ndv_target >= 1.0)
+				    ? bucket_ndv_target / bucket_ndv_sum : 1.0;
+
+    for (std::size_t i = 0; i < buckets.size (); i++)
+      {
+	const hist::sample_bucket<T> &b = buckets[i];
 	std::int64_t pop_cum = (std::int64_t) ((double) b.cumulative * scale_nn + 0.5);
 	std::int64_t bucket_pop_rows = (std::int64_t) ((double) b.rows_in_bucket * scale_nn + 0.5);
-	std::int64_t ndv = estimate_ndv_from_grouped (b.rows_in_bucket, b.approx_ndv, b.f1, bucket_pop_rows);
+	std::int64_t ndv = (std::int64_t) ((double) bucket_ndv[i] * bucket_ndv_scale + 0.5);
+	if (ndv < (std::int64_t) b.approx_ndv)
+	  {
+	    ndv = (std::int64_t) b.approx_ndv;	/* at least the distinct values the sample saw in the bucket */
+	  }
 	if (pop_cum < 0)
 	  {
 	    pop_cum = 0;
