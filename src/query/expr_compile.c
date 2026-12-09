@@ -7532,12 +7532,13 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
   int n_roots = 0, i;
   int root_cells[EXPR_MAX_STEPS];
 
+  /* before any return: the caller ends the context (expr_build_ctx_end ()) whatever comes back */
+  expr_build_ctx_begin (bctx, env);
   if (roots == NULL || in_roots <= 0 || in_roots > EXPR_MAX_STEPS)
     {
       return NULL;
     }
 
-  expr_build_ctx_begin (bctx, env);
   bctx->force_nest_depth = force_nest_depth;
   expr_share_attach (bctx, share_spec);
 
@@ -7560,7 +7561,13 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
 	   * table exactly at its root and was left to the interpreter, while 63 and 65 levels compiled. */
 	  expr_build_rewind (bctx, &mark);
 	  bctx->full = false;
+	  /* the step takes the depth of the node it stands for (expr_step.level), and the row adds level - 1 frames
+	   * around the nested program, which counts its own root as one (expr_k_nested_prog ()): the root is at depth
+	   * 1, where expr_compile_node () compiled it, not at the 0 it has come back to */
+	  assert (bctx->depth == 0);
+	  bctx->depth = 1;
 	  cell = expr_compile_nested (bctx, roots[i], &compiled_something);
+	  bctx->depth = 0;
 	}
       bctx->full = false;	/* a root the nesting could not save falls back below */
 
