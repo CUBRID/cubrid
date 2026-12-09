@@ -92,10 +92,10 @@ repl_data_insert_log_dump (FILE * fp, int length, void *data)
       repl_key_describe_digest (metadata, REPL_KEY_DIGEST_SIZE, description, sizeof (description));
     }
   fprintf (fp, "      class_name: %s\n      RK: %s\n", class_name, description);
-  if (metadata_length == REPL_ROW_METADATA_SIZE)
+  const char *layout_digest = REPL_METADATA_LAYOUT_DIGEST (metadata, metadata_length);
+  if (layout_digest != NULL)
     {
-      repl_key_describe_digest (metadata + REPL_KEY_DIGEST_SIZE, REPL_LAYOUT_DIGEST_SIZE, description,
-				sizeof (description));
+      repl_key_describe_digest (layout_digest, REPL_LAYOUT_DIGEST_SIZE, description, sizeof (description));
       fprintf (fp, "      layout: %s\n", description);
     }
   fprintf (fp, "      key_value: ");
@@ -343,6 +343,45 @@ end:
   return error;
 }
 
+// *INDENT-OFF*
+/*
+ * repl_cached_digest_get() - copy a digest cached in a representation word
+ *   return: true if the digest was computed before; the word is 0 until then
+ *   cache(in): word in OR_INDEX or OR_CLASSREP, zeroed when the representation is built
+ *   digest(out): 8 bytes
+ */
+static bool
+repl_cached_digest_get (const std::atomic<UINT64> &cache, char *digest)
+{
+  static_assert (REPL_KEY_DIGEST_SIZE == sizeof (UINT64) && REPL_LAYOUT_DIGEST_SIZE == sizeof (UINT64),
+		 "a digest must fit in the cached word");
+
+  UINT64 cached = cache.load ();
+  if (cached == 0)
+    {
+      return false;
+    }
+
+  memcpy (digest, &cached, sizeof (cached));
+  return true;
+}
+
+/*
+ * repl_cached_digest_set() - cache a digest in a representation word
+ *   cache(in/out): word in OR_INDEX or OR_CLASSREP
+ *   digest(in): 8 bytes
+ */
+static void
+repl_cached_digest_set (std::atomic<UINT64> &cache, const char *digest)
+{
+  UINT64 cached;
+
+  /* threads that race here compute the same value, so the last store wins harmlessly */
+  memcpy (&cached, digest, sizeof (cached));
+  cache.store (cached);
+}
+// *INDENT-ON*
+
 /*
  * repl_get_key_digest() - digest of an RK, computed once per class representation
  *   return: NO_ERROR or an error code
@@ -357,14 +396,8 @@ end:
 int
 repl_get_key_digest (const OR_INDEX * index, char *digest)
 {
-  // *INDENT-OFF*
-  static_assert (REPL_KEY_DIGEST_SIZE == sizeof (UINT64), "the RK digest must fit in the cached word");
-  // *INDENT-ON*
-
-  UINT64 cached = index->repl_key_digest.load ();
-  if (cached != 0)
+  if (repl_cached_digest_get (index->repl_key_digest, digest))
     {
-      memcpy (digest, &cached, REPL_KEY_DIGEST_SIZE);
       return NO_ERROR;
     }
 
@@ -379,9 +412,7 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
   repl_key_digest (data, length, digest);
   free_and_init (data);
 
-  /* threads that race here compute the same value, so the last store wins harmlessly */
-  memcpy (&cached, digest, REPL_KEY_DIGEST_SIZE);
-  index->repl_key_digest.store (cached);
+  repl_cached_digest_set (index->repl_key_digest, digest);
 
   return NO_ERROR;
 }
@@ -398,14 +429,8 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
 int
 repl_get_layout_digest (const OR_CLASSREP * rep, char *digest)
 {
-  // *INDENT-OFF*
-  static_assert (REPL_LAYOUT_DIGEST_SIZE == sizeof (UINT64), "the layout digest must fit in the cached word");
-  // *INDENT-ON*
-
-  UINT64 cached = rep->repl_layout_digest.load ();
-  if (cached != 0)
+  if (repl_cached_digest_get (rep->repl_layout_digest, digest))
     {
-      memcpy (digest, &cached, REPL_LAYOUT_DIGEST_SIZE);
       return NO_ERROR;
     }
 
@@ -424,7 +449,6 @@ repl_get_layout_digest (const OR_CLASSREP * rep, char *digest)
   for (int i = 0; i < rep->n_attributes; i++)
     {
       const OR_ATTRIBUTE *a = &rep->attributes[i];
-      columns[i].id = a->id;
       columns[i].name = a->name;
       columns[i].domain = a->domain;
       columns[i].is_fixed = a->is_fixed;
@@ -446,9 +470,7 @@ repl_get_layout_digest (const OR_CLASSREP * rep, char *digest)
   repl_key_digest (data, length, digest);
   free_and_init (data);
 
-  /* threads that race here compute the same value, so the last store wins harmlessly */
-  memcpy (&cached, digest, REPL_LAYOUT_DIGEST_SIZE);
-  rep->repl_layout_digest.store (cached);
+  repl_cached_digest_set (rep->repl_layout_digest, digest);
 
   return NO_ERROR;
 }
@@ -546,6 +568,9 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
     {
       char *ptr_to_packed_key_value_size = NULL;
       int packed_key_len = 0;
+      /* every INSERT or UPDATE row log carries the layout digest of its image; only a _db_serial log goes without */
+      assert (image_rep != NULL || (rcvindex != RVREPL_DATA_INSERT && rcvindex != RVREPL_DATA_UPDATE)
+	      || prior_dbvalue != NULL || serial_issue);
       int metadata_length = image_rep != NULL ? REPL_ROW_METADATA_SIZE : REPL_KEY_DIGEST_SIZE;
       char metadata[REPL_ROW_METADATA_SIZE];
       char *ptr_to_packed_prior_value_size = NULL;

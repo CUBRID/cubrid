@@ -39,7 +39,6 @@ extern int repl_key_pack (const char *name, int type, int count, const REPL_KEY_
 typedef struct repl_layout_column REPL_LAYOUT_COLUMN;
 struct repl_layout_column
 {
-  int id;
   const char *name;
   struct tp_domain *domain;
   int is_fixed;
@@ -62,6 +61,9 @@ extern bool repl_key_unpack_log (const char *data, int length, const char **clas
 #define REPL_ROW_METADATA_SIZE (REPL_KEY_DIGEST_SIZE + REPL_LAYOUT_DIGEST_SIZE)
 #define REPL_METADATA_LENGTH_IS_VALID(length) \
   ((length) == REPL_KEY_DIGEST_SIZE || (length) == REPL_ROW_METADATA_SIZE)
+/* the layout digest in a row log's metadata, or NULL when the log ends at the RK digest */
+#define REPL_METADATA_LAYOUT_DIGEST(metadata, length) \
+  ((length) == REPL_ROW_METADATA_SIZE ? (const char *) (metadata) + REPL_KEY_DIGEST_SIZE : (const char *) NULL)
 extern void repl_key_digest (const char *data, int length, char *digest);
 extern bool repl_key_matches_digest (const char *digest, int digest_length, const char *data, int length);
 extern void repl_key_describe_digest (const char *digest, int digest_length, char *output, int capacity);

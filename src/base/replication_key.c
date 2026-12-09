@@ -116,6 +116,17 @@ repl_key_put_int (repl_key_buffer * b, int value)
 }
 
 /*
+ * repl_key_invalid() - report malformed or missing RK metadata
+ *   return: ER_HA_GENERIC_ERROR
+ */
+static int
+repl_key_invalid (void)
+{
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Invalid or missing RK metadata.");
+  return ER_HA_GENERIC_ERROR;
+}
+
+/*
  * repl_key_put_name() - append a normalized identifier and alignment padding
  *   return: true on success, false on invalid length or allocation error
  *   b(in/out): output buffer
@@ -133,6 +144,7 @@ repl_key_put_name (repl_key_buffer * b, const char *name)
   int length = intl_identifier_lower_string_size (name) + 1;
   if (length <= 0 || length > INT_MAX - (int) INT_ALIGNMENT)
     {
+      repl_key_invalid ();
       return false;
     }
 
@@ -149,17 +161,6 @@ repl_key_put_name (repl_key_buffer * b, const char *name)
 }
 
 /*
- * repl_key_invalid() - report malformed or missing RK metadata
- *   return: ER_HA_GENERIC_ERROR
- */
-static int
-repl_key_invalid (void)
-{
-  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Invalid or missing RK metadata.");
-  return ER_HA_GENERIC_ERROR;
-}
-
-/*
  * repl_key_put_domain() - append a domain packed with its length, without cache index or class OIDs
  *   return: true on success, false on error (er_set)
  *   b(in/out): output buffer
@@ -172,7 +173,13 @@ repl_key_put_domain (repl_key_buffer * b, TP_DOMAIN * domain)
   full_domain.built_in_index = 0;
   int domain_length = or_packed_domain_size (&full_domain, 0);
 
-  if (domain_length <= 0 || !repl_key_put_int (b, domain_length) || !repl_key_buffer_reserve_space (b, domain_length))
+  if (domain_length <= 0)
+    {
+      repl_key_invalid ();
+      return false;
+    }
+
+  if (!repl_key_put_int (b, domain_length) || !repl_key_buffer_reserve_space (b, domain_length))
     {
       return false;
     }
@@ -266,8 +273,10 @@ error:
  *   columns(in): attributes in their storage order
  *   data(out): allocated descriptor owned by the caller
  *   length(out): descriptor length in bytes
- * Note: Like the RK descriptor, it names each column by its id and name, which an HA pair shares, and describes an
- *	 OBJECT column by its type alone, as its class OID differs per node.
+ * Note: A column is described by what reading the image depends on (fixed or variable, its location, its domain)
+ *	 and by its name, so that two columns of the same domain swapped between the nodes still differ; a column id
+ *	 is left out, as the slave never reads the image by id and ids may differ per node after a DDL failed on one
+ *	 node. An OBJECT column is described by its type alone, as its class OID differs per node.
  */
 int
 repl_layout_pack (int fixed_length, int n_variable, int count, const REPL_LAYOUT_COLUMN * columns, char **data,
@@ -297,7 +306,7 @@ repl_layout_pack (int fixed_length, int n_variable, int count, const REPL_LAYOUT
 	  goto error;
 	}
 
-      if (!repl_key_put_int (&b, c->id) || !repl_key_put_name (&b, c->name) || !repl_key_put_int (&b, c->is_fixed != 0)
+      if (!repl_key_put_name (&b, c->name) || !repl_key_put_int (&b, c->is_fixed != 0)
 	  || !repl_key_put_int (&b, c->location) || !repl_key_put_domain (&b, c->domain))
 	{
 	  goto error;
