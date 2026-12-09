@@ -10717,11 +10717,11 @@ pt_set_numbering_node_etc_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
 	  node->etc = *info->ordbynum_valp;
 	}
     }
-  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC)
+  else if (node->node_type != PT_FUNCTION && node->node_type != PT_SORT_SPEC && !PT_IS_SP (node))
     {
-      /* don't walk under a node that is not an expression, function or sort spec (analytic window's ORDER BY ROWNUM
-       * and PARTITION BY ROWNUM), but do walk the nodes after it: a stop here skipped the next arguments of a function
-       * and the next items of a list too */
+      /* don't walk under a node that is not an expression, function, sort spec (analytic window's ORDER BY ROWNUM
+       * and PARTITION BY ROWNUM) or stored routine call (CBRD-25824: its arguments, as in sp (ROWNUM)), but do walk
+       * the nodes after it: a stop here skipped the next arguments of a function and the next items of a list too */
       *continue_walk = PT_LIST_WALK;
     }
 
