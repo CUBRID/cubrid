@@ -13360,7 +13360,7 @@ pt_dblink_dml_sink_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * targ
  * Note: Such a literal goes out as written, and the remote need not read it alike. So no remote
  *   DML sink sends one. A literal inside a braced collection is not looked at.
  */
-static bool
+bool
 pt_dblink_dml_has_marked_literal (PT_NODE * value)
 {
   if (value == NULL)

@@ -13693,6 +13693,11 @@ pt_dblink_merge_key_is_one_type (PT_NODE * target_col, PT_NODE * source_col)
   "dblink: remote MERGE with a local source needs each ON key's source column to have the type of its target " \
   "column; cast the source column to the target column's type in the USING; %s = %s"
 
+/* the message for a key of a type DBLink does not read. Nothing tells how to bind the source column
+ * for the remote to match the key as it would here. */
+#define PT_DBLINK_MERGE_KEY_UNREADABLE_MSG \
+  "dblink: remote MERGE with a local source supports only ON keys of a type DBLink can read; %s = %s"
+
 /* A pt_dblink_merge_walk_on callback. It stops at the first key the sink cannot take. */
 static bool
 pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * target_col,
@@ -13704,6 +13709,12 @@ pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
 
   if (source_col != NULL)
     {
+      if (pt_dblink_type_is_unreadable (target_col->type_enum) || pt_dblink_type_is_unreadable (source_col->type_enum))
+	{
+	  PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_col),
+		      pt_short_print (parser, source_col));
+	  return false;
+	}
       if (target_col->type_enum == PT_TYPE_NULL)
 	{
 	  /* a remote type DBLink does not map, NCHAR for one. How the remote compares it is
@@ -13743,6 +13754,14 @@ pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
        * of different collations. The target column is printed first, as for any other key. */
       target_arg = (leaf1 == PT_DBLINK_LEAF_REMOTE) ? arg1 : arg2;
       source_arg = (leaf1 == PT_DBLINK_LEAF_REMOTE) ? arg2 : arg1;
+      if (pt_dblink_type_is_unreadable (target_arg->type_enum) || pt_dblink_type_is_unreadable (source_arg->type_enum))
+	{
+	  /* two ENUM columns, as the target's has no element domain here, or a column of another type
+	   * DBLink does not read against one of a different type */
+	  PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_UNREADABLE_MSG, pt_short_print (parser, target_arg),
+		      pt_short_print (parser, source_arg));
+	  return false;
+	}
       PT_ERRORf2 (parser, check->merge, PT_DBLINK_MERGE_KEY_TYPE_MSG, pt_short_print (parser, target_arg),
 		  pt_short_print (parser, source_arg));
       return false;
@@ -13759,6 +13778,7 @@ pt_dblink_merge_check_key_type (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE
  *   are two strings but one INTEGER, so they could update one target row twice. 1.2345 is stored
  *   as 1.23 in a NUMERIC(5,2), where a later source row with 1.23 would update it. A key whose
  *   target column has a type DBLink does not map is rejected too.
+ *   So is a key of a type DBLink does not read (BLOB, CLOB, ENUM, the set types) on either side.
  *   return: NO_ERROR, or ER_FAILED with the parser error set
  *   parser(in): parser context
  *   merge(in): a type-checked PT_MERGE whose target is in the derived dblink table shape
@@ -13838,6 +13858,7 @@ typedef enum
   PT_DBLINK_MERGE_REJECT_ON,	/* an ON term not a key, or no key */
   PT_DBLINK_MERGE_REJECT_WHERE,	/* a WHERE or a DELETE in a WHEN clause */
   PT_DBLINK_MERGE_REJECT_SHAPE,	/* a value the remote statement cannot carry */
+  PT_DBLINK_MERGE_REJECT_LITERAL,	/* a literal with a charset introducer or a COLLATE modifier */
   PT_DBLINK_MERGE_REJECT_SET_KEY,	/* SET writes an ON key column */
   PT_DBLINK_MERGE_REJECT_INSERT_KEY	/* INSERT writes an ON key column not from its source */
 } PT_DBLINK_MERGE_VERDICT;
@@ -13859,6 +13880,9 @@ pt_dblink_merge_reject_msg (PT_DBLINK_MERGE_VERDICT verdict)
 	"source columns, joined by AND; compute a key in the USING subquery";
     case PT_DBLINK_MERGE_REJECT_WHERE:
       return "dblink: remote MERGE with a local source does not support a WHERE or a DELETE in its WHEN clauses";
+    case PT_DBLINK_MERGE_REJECT_LITERAL:
+      return "dblink: remote MERGE with a local source supports only literals with no charset introducer and "
+	"no COLLATE modifier";
     case PT_DBLINK_MERGE_REJECT_SET_KEY:
       return "dblink: remote MERGE with a local source supports only a SET that leaves the ON key columns "
 	"unchanged; a row whose key changes could be matched by a later source row";
@@ -14001,6 +14025,13 @@ pt_dblink_merge_check_value (PARSER_CONTEXT * parser, PT_NODE * expr, PT_DBLINK_
     {
       *at = expr;
       return PT_DBLINK_MERGE_REJECT_SHAPE;
+    }
+
+  /* Such a literal goes out as written, and the remote need not read it alike */
+  if (pt_dblink_dml_has_marked_literal (expr))
+    {
+      *at = expr;
+      return PT_DBLINK_MERGE_REJECT_LITERAL;
     }
 
   return PT_DBLINK_MERGE_ADMIT;
@@ -14357,17 +14388,12 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
       /* A source that reads no local table reads remote tables only, or no table at all, e.g.
        * USING (SELECT 1 AS id) s. The remote server can compute either, so it is sent as text.
        * Host variables in it are bound there as in any remote statement sent as text. */
-      if (snl->local_cnt > 0 && snl->has_dblink_query)
-	{
-	  /* a source that mixes local tables and DBLINK () */
-	  PT_ERROR (parser, source, "dblink: multi-remote DML is not allowed");
-	}
-      else if (snl->local_cnt > 0)
+      if (snl->local_cnt > 0)
 	{
 	  /* The source reads local tables. It is evaluated here, and each row is sent as one MERGE.
 	   * Its shapes are checked after the semantic check (pt_dblink_merge_is_inscope). A source
 	   * that also reads remote tables keeps the sink only if they are on the target's server
-	   * (pt_convert_dblink_dml_query). */
+	   * (pt_convert_dblink_dml_query). One that reads DBLINK () is refused there. */
 	  snl->sink_kind = DBLINK_REMOTE_SINK_MERGE_LOCAL_SRC;
 	}
     }

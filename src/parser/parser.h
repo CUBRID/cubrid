@@ -804,6 +804,7 @@ extern "C"
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
   extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source);
   extern bool pt_dblink_type_is_unreadable (PT_TYPE_ENUM type);
+  extern bool pt_dblink_dml_has_marked_literal (PT_NODE * value);
 
   /* Remote MERGE with a local source (parser_support.c). The walk over the source columns it
    * binds, the ON key type check and the shape gate. */
