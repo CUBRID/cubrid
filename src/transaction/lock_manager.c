@@ -2810,10 +2810,16 @@ lock_is_tran_deadlock_victim (int tran_index)
 
 /*
  * lock_is_never_victim () - is the transaction kept out of the deadlock victims (lock_set_never_victim ())?
+ *
+ * Note: a thread read without its entry lock can show NULL_TRAN_INDEX once its task ends, so the index is checked.
  */
 static bool
 lock_is_never_victim (int tran_index)
 {
+  if (tran_index < 0 || tran_index >= lk_Gl.config.num_trans)
+    {
+      return false;
+    }
   return __atomic_load_n (&lk_Gl.tran_lock_table[tran_index].never_victim, __ATOMIC_ACQUIRE);
 }
 
