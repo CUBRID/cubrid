@@ -4531,7 +4531,9 @@ logtb_tran_check_not_locked_hash_func (THREAD_ENTRY * thread_p, void *data, void
  *
  * Note: called after the MVCC table mutex is released. Each entry stays locked from its change to its log record, so
  *	 the records of one index are in the log in the order of the changes, as recovery redoes their absolute values
- *	 in log order. Nothing here waits for a lock, so the entries locked at once cannot deadlock with another commit.
+ *	 in log order. Logging can wait for the log append (prior list) but never for another statistics entry or the
+ *	 MVCC table mutex; the entries a commit holds at once were locked in BTID order, so they cannot deadlock with
+ *	 another commit.
  */
 static void
 logtb_tran_log_locked_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
@@ -6181,7 +6183,8 @@ logtb_log_global_unique_stats (THREAD_ENTRY * thread_p, GLOBAL_UNIQUE_STATS * st
  *   null_delta (in) : the delta of nulls that will be added
  *   key_delta (in) : the delta of keys that will be added
  *
- * Note: it does not log the change. Recovery and index removal use it; a commit logs its changes through
+ * Note: it does not log the change. The undo of a committed statistics change in recovery and the rollback of a
+ *	 transaction that changed an index under online build use it; a commit logs its changes through
  *	 logtb_tran_log_locked_global_unique_stats.
  */
 int
