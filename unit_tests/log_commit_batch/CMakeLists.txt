@@ -24,3 +24,4 @@ target_include_directories(test_log_commit_batch PRIVATE
   )
 
 add_test (NAME test_log_commit_batch COMMAND test_log_commit_batch)
+set_tests_properties (test_log_commit_batch PROPERTIES TIMEOUT 60)
