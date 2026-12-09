@@ -36,6 +36,7 @@ option (UNIT_TEST_LOG_PRIOR_INFLIGHT "Unit testing: in-flight window over the pr
 option (UNIT_TEST_LOG_COMMIT_BATCH "Unit testing: commit batching window rules of the log flush daemon")
 option (UNIT_TEST_THREAD "Unit testing: thread module")
 option (UNIT_TEST_PACKING "Unit testing: packing")
+option (UNIT_TEST_OBJECT_FACTORY "Unit testing: object factory")
 option (UNIT_TEST_RESOURCE_TRACKER "Unit testing: resource tracker")
 option (UNIT_TEST_MONITOR "Unit testing: monitor")
 option (UNIT_TEST_LOADDB "Unit testing: loaddb module")
@@ -51,6 +52,7 @@ option (UNIT_TEST_SCOPE_EXIT "Unit testing: scope_exit guard")
 option (UNIT_TEST_BTREE_SORT_MERGE "Unit testing: merge run sorter")
 option (UNIT_TEST_CONNECTION "Unit testing: connection placement")
 option (UNIT_TEST_WORKER_POOL_ELASTIC "Unit testing: elastic worker pool capacity policy")
+option (UNIT_TEST_SYSTEM_PARAMETER "Unit testing: server check of a system parameter change request")
 option (UNIT_TEST_SYSTEM_CATALOG "Unit testing: catalog file records")
 
 message("  unit_tests/...")
@@ -89,7 +91,6 @@ if (UNIT_TESTS OR UNIT_TEST_LOCKFREE)
   add_subdirectory(lockfree)
 endif (UNIT_TESTS OR UNIT_TEST_LOCKFREE)
 
-# Separate from lockfree/ only while that module does not compile; folds into it once it does.
 if (UNIT_TESTS OR UNIT_TEST_LOG_PRIOR_INFLIGHT)
   message("    log_prior_inflight")
   add_subdirectory(log_prior_inflight)
@@ -177,6 +178,11 @@ if (UNIT_TESTS OR UNIT_TEST_WORKER_POOL_ELASTIC)
   add_subdirectory(worker_pool_elastic)
 endif(UNIT_TESTS OR UNIT_TEST_WORKER_POOL_ELASTIC)
 
+if (UNIT_TESTS OR UNIT_TEST_SYSTEM_PARAMETER)
+  message("    system_parameter")
+  add_subdirectory(system_parameter)
+endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_PARAMETER)
+
 if (UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
   message("    system_catalog")
   add_subdirectory(system_catalog)
@@ -185,8 +191,8 @@ endif(UNIT_TESTS OR UNIT_TEST_SYSTEM_CATALOG)
 #[[
 TODO compilation fails
 if (UNIT_TESTS OR UNIT_TEST_LOADDB)
-  message("    monitor")
-  add_subdirectory(monitor)
+  message("    loaddb")
+  add_subdirectory(loaddb)
 endif(UNIT_TESTS OR UNIT_TEST_LOADDB)
 ]]
 
