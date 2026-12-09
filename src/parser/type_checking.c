@@ -4878,6 +4878,45 @@ pt_type_null_signature_binds (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_type_signature_binds_by_value () - CBRD-25678: in the compilation of a bind type signature, the untyped user host
+ *   variable operands of an operator whose rule depends on its operands' types (FIELD compares the candidates by the
+ *   types of the search value and the candidates, FORMAT formats the number in its own type) take the types of their
+ *   values, as literals of those values would have: the rule then converts the operands as it converts the literals.
+ *   The positions stay value-typed: a later value of another type recompiles the statement for its own signature.
+ */
+static void
+pt_type_signature_binds_by_value (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  if (parser->flag.set_host_var != 0 || parser->host_variables == NULL || parser->host_var_compiled_domains == NULL
+      || parser->host_var_expected_domains == NULL)
+    {
+      return;
+    }
+  PT_NODE *arg[3] = { node->info.expr.arg1, node->info.expr.arg2, node->info.expr.arg3 };
+  for (int j = 0; j < 3; j++)
+    {
+      PT_NODE *hv = arg[j];
+      if (hv == NULL || hv->node_type != PT_HOST_VAR || hv->type_enum != PT_TYPE_MAYBE
+	  || hv->info.host_var.var_type != PT_HOST_IN || hv->info.host_var.index >= parser->host_var_count
+	  || hv->expected_domain != NULL
+	  || TP_DOMAIN_TYPE (parser->host_var_expected_domains[hv->info.host_var.index]) != DB_TYPE_UNKNOWN)
+	{
+	  continue;
+	}
+      TP_DOMAIN *domain = pt_host_var_value_domain (parser, hv->info.host_var.index);
+      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_NULL)
+	{
+	  /* pt_db_to_type_enum gives no type for it */
+	  hv->type_enum = PT_TYPE_NULL;
+	  continue;
+	}
+      hv->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+      parser_free_tree (parser, hv->data_type);
+      hv->data_type = pt_domain_to_data_type (parser, domain);
+    }
+}
+
+/*
  * pt_coerce_expression_argument () - check if arg has the correct type and
  *				      wrap arg with a cast node to def_type
  *				      if needed.
@@ -9836,6 +9875,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
     }
 
   pt_type_null_signature_binds (parser, node);
+
+  if (op == PT_FIELD || op == PT_FORMAT)
+    {
+      pt_type_signature_binds_by_value (parser, node);
+    }
 
   arg1 = node->info.expr.arg1;
   if (arg1)
@@ -22062,6 +22106,14 @@ pt_get_equivalent_type_with_op (const PT_ARG_TYPE def_type, const PT_TYPE_ENUM a
   if (pt_is_op_hv_late_bind (op) && (def_type.type == pt_arg_type::GENERIC && arg_type == PT_TYPE_MAYBE))
     {
       /* leave undetermined type */
+      return PT_TYPE_MAYBE;
+    }
+  if (op == PT_FORMAT && arg_type == PT_TYPE_MAYBE && def_type.type == pt_arg_type::GENERIC
+      && def_type.val.generic_type == PT_GENERIC_TYPE_NUMBER)
+    {
+      /* CBRD-25678: the number FORMAT formats is not converted into the largest number type (DOUBLE), which would
+       * round a NUMERIC: the compilation of the bind type signature types it by its value
+       * (pt_type_signature_binds_by_value) as the literal of the value is typed */
       return PT_TYPE_MAYBE;
     }
   return pt_get_equivalent_type (def_type, arg_type);
