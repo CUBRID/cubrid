@@ -168,6 +168,7 @@ static int rv;
 #define LOG_IS_PAGELESS_RCVINDEX(RCVI) \
    (((RCVI) == RVBT_MVCC_INCREMENTS_UPD) \
     || ((RCVI) == RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT) \
+    || ((RCVI) == RVBT_2PC_UNIQUE_STATS) \
     || ((RCVI) == RVBT_NO_LOGGING_INDEX_DURABLE) \
     || ((RCVI) == RVBT_NO_LOGGING_INDEX_COMMITTED) \
     || ((RCVI) == RVBT_REMOVE_UNIQUE_STATS) \
@@ -353,14 +354,24 @@ STATIC_INLINE void log_sysop_end_begin (THREAD_ENTRY * thread_p, int *tran_index
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void log_sysop_end_unstack (THREAD_ENTRY * thread_p, LOG_TDES * tdes) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes) __attribute__ ((ALWAYS_INLINE));
+/* The release a caller of log_sysop_commit_and_release asked for; func is cleared once it has run. */
+typedef struct log_sysop_release LOG_SYSOP_RELEASE;
+struct log_sysop_release
+{
+  LOG_SYSOP_RELEASE_FUNC func;
+  void *arg;
+};
+
 static void log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size,
-				       const char *data, bool is_rv_finish_postpone);
+				       const char *data, bool is_rv_finish_postpone, LOG_SYSOP_RELEASE * release);
+STATIC_INLINE void log_sysop_release_now (THREAD_ENTRY * thread_p, LOG_SYSOP_RELEASE * release)
+  __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void log_sysop_get_tran_index_and_tdes (THREAD_ENTRY * thread_p, int *tran_index_out,
 						      LOG_TDES ** tdes_out) __attribute__ ((ALWAYS_INLINE));
 
 static void log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
-				   int data_size, const char *data);
+				   int data_size, const char *data, LOG_SYSOP_RELEASE * release);
 
 static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, void *data, void *args);
 static void log_build_full_path (const char *input_path, char *full_path);
@@ -2337,7 +2348,7 @@ log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -2514,7 +2525,7 @@ log_append_undo_crumbs_internal (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex,
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -2676,7 +2687,7 @@ log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -2952,7 +2963,7 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -4097,10 +4108,13 @@ log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  * data_size (in)             : recovery data size
  * data (in)                  : recovery data
  * is_rv_finish_postpone (in) : true if this is called during recovery to finish a system op postpone
+ * release (in/out)           : NULL, or what to release as soon as the system operation can no longer be rolled
+ *				back: right after LOG_SYSOP_START_POSTPONE when it has postpones, otherwise after
+ *				LOG_SYSOP_END. It runs exactly once.
  */
 void
 log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size, const char *data,
-			   bool is_rv_finish_postpone)
+			   bool is_rv_finish_postpone, LOG_SYSOP_RELEASE * release)
 {
   int tran_index;
   LOG_TDES *tdes = NULL;
@@ -4112,6 +4126,7 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
   if (tdes == NULL)
     {
       assert_release (false);
+      log_sysop_release_now (thread_p, release);
       return;
     }
 
@@ -4170,7 +4185,7 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       log_record->prv_topresult_lsa = tdes->tail_topresult_lsa;
 
       /* do postpone */
-      log_sysop_do_postpone (thread_p, tdes, log_record, data_size, data);
+      log_sysop_do_postpone (thread_p, tdes, log_record, data_size, data, release);
 
       /* log system operation end */
       log_append_sysop_end (thread_p, tdes, log_record, data_size, data);
@@ -4178,6 +4193,9 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       /* Remember last partial result */
       LSA_COPY (&tdes->tail_topresult_lsa, &tdes->tail_lsa);
     }
+
+  /* a system operation without postpones becomes final here */
+  log_sysop_release_now (thread_p, release);
 
   log_sysop_end_final (thread_p, tdes);
 }
@@ -4196,7 +4214,64 @@ log_sysop_commit (THREAD_ENTRY * thread_p)
 
   log_record.type = LOG_SYSOP_END_COMMIT;
 
-  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false);
+  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false, NULL);
+}
+
+/*
+ * log_sysop_commit_and_release () - Commit system operation as log_sysop_commit does, and call release_func once, as
+ *				     soon as no abort can roll the system operation back: right after
+ *				     LOG_SYSOP_START_POSTPONE is appended when it has postpones, before they run; otherwise
+ *				     after LOG_SYSOP_END. Restart recovery still rolls it back until that record is durable.
+ *
+ * return	     : Void.
+ * thread_p (in)     : Thread entry.
+ * release_func (in) : Releases the page latches the caller held to keep the system operation undoable, such as the
+ *		       latch of a page whose slot an abort or restart undo of the system operation would write back.
+ *		       After LOG_SYSOP_START_POSTPONE is appended, log_sysop_abort no longer applies, and once the record
+ *		       is durable, restart recovery finishes the postpones instead of undoing the system operation. Until
+ *		       then a crash still undoes it, which is safe only for a resource whose every later change is logged:
+ *		       that change follows LOG_SYSOP_START_POSTPONE in the log, and WAL keeps it off the disk until the
+ *		       record is durable. A page latch qualifies; a resource whose reuse is not logged, such as a lock,
+ *		       does not. The function must not log.
+ * release_arg (in)  : Argument of release_func.
+ *
+ * note: postpones can run long (vacuum's OOS reclaim deletes whole chains in one), and holding page latches through
+ *	 them makes every transaction that needs those pages wait (CBRD-28022).
+ */
+void
+log_sysop_commit_and_release (THREAD_ENTRY * thread_p, LOG_SYSOP_RELEASE_FUNC release_func, void *release_arg)
+{
+  LOG_REC_SYSOP_END log_record;
+  LOG_SYSOP_RELEASE release;
+
+  assert (release_func != NULL);
+
+  log_record.type = LOG_SYSOP_END_COMMIT;
+  release.func = release_func;
+  release.arg = release_arg;
+
+  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false, &release);
+
+  assert (release.func == NULL);
+}
+
+/*
+ * log_sysop_release_now () - Run the release of log_sysop_commit_and_release, if it has not run yet.
+ *
+ * return	    : Void.
+ * thread_p (in)    : Thread entry.
+ * release (in/out) : NULL, or the release; its function is cleared.
+ */
+STATIC_INLINE void
+log_sysop_release_now (THREAD_ENTRY * thread_p, LOG_SYSOP_RELEASE * release)
+{
+  if (release != NULL && release->func != NULL)
+    {
+      LOG_SYSOP_RELEASE_FUNC func = release->func;
+
+      release->func = NULL;
+      func (thread_p, release->arg);
+    }
 }
 
 /*
@@ -4246,7 +4321,7 @@ log_sysop_end_logical_undo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, cons
   assert (LOG_MAY_CONTAIN_USER_DATA (rcvindex) ? vfid != NULL : true);
   log_record.vfid = vfid;
 
-  log_sysop_commit_internal (thread_p, &log_record, undo_size, undo_data, false);
+  log_sysop_commit_internal (thread_p, &log_record, undo_size, undo_data, false, NULL);
 }
 
 /*
@@ -4265,7 +4340,7 @@ log_sysop_end_logical_compensate (THREAD_ENTRY * thread_p, LOG_LSA * undo_nxlsa)
   log_record.type = LOG_SYSOP_END_LOGICAL_COMPENSATE;
   log_record.compensate_lsa = *undo_nxlsa;
 
-  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false);
+  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false, NULL);
 }
 
 /*
@@ -4285,7 +4360,7 @@ log_sysop_end_logical_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * posp_lsa)
   log_record.run_postpone.postpone_lsa = *posp_lsa;
   /* is_sysop_postpone will be set in log_sysop_commit_internal */
 
-  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false);
+  log_sysop_commit_internal (thread_p, &log_record, 0, NULL, false, NULL);
 }
 
 /*
@@ -4301,7 +4376,7 @@ void
 log_sysop_end_recovery_postpone (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size,
 				 const char *data)
 {
-  log_sysop_commit_internal (thread_p, log_record, data_size, data, true);
+  log_sysop_commit_internal (thread_p, log_record, data_size, data, true, NULL);
 }
 
 /*
@@ -4876,6 +4951,9 @@ log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is
 	  && ((is_commit && repl_rec->must_flush != LOG_REPL_DONT_NEED_FLUSH)
 	      || repl_rec->must_flush == LOG_REPL_NEED_FLUSH))
 	{
+	  /* an update record gets its target LSA when the update succeeds, or is dropped (CBRD-28251) */
+	  assert ((repl_rec->rcvindex != RVREPL_DATA_UPDATE && repl_rec->rcvindex != RVREPL_DATA_UPDATE_START
+		   && repl_rec->rcvindex != RVREPL_DATA_UPDATE_END) || !LSA_ISNULL (&repl_rec->lsa));
 	  node =
 	    prior_lsa_alloc_and_copy_data (thread_p, repl_rec->repl_type, RV_NOT_DEFINED, NULL, repl_rec->length,
 					   repl_rec->repl_data, 0, NULL);
@@ -8577,10 +8655,12 @@ log_tran_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  * sysop_end (in) : system end op log record
  * data_size (in) : data size (for logical undo)
  * data (in)      : data (for logical undo)
+ * release (in/out) : NULL, or what to release once LOG_SYSOP_START_POSTPONE is appended (see
+ *		      log_sysop_commit_and_release)
  */
 static void
 log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end, int data_size,
-		       const char *data)
+		       const char *data, LOG_SYSOP_RELEASE * release)
 {
   LOG_REC_SYSOP_START_POSTPONE sysop_start_postpone;
   TRAN_STATE save_state = tdes->state;
@@ -8599,6 +8679,14 @@ log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_E
   sysop_start_postpone.sysop_end = *sysop_end;
   sysop_start_postpone.posp_lsa = *LOG_TDES_LAST_SYSOP_POSP_LSA (tdes);
   log_append_sysop_start_postpone (thread_p, tdes, &sysop_start_postpone, data_size, data);
+
+  if (tdes->state == TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE)
+    {
+      /* LOG_SYSOP_START_POSTPONE is appended (prior_lsa_next_record set the state), so no abort follows; a crash
+       * before it is durable also loses every change logged after it (see log_sysop_commit_and_release). If the
+       * append failed, the release waits for LOG_SYSOP_END. */
+      log_sysop_release_now (thread_p, release);
+    }
 
   if (tdes->m_log_postpone_cache.do_postpone (*thread_p, *(LOG_TDES_LAST_SYSOP_POSP_LSA (tdes))))
     {

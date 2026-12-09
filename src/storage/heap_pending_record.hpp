@@ -23,10 +23,11 @@
 
 #include "oid.h"
 #include "oos_file.hpp"
+#include "oos_small_vector.hpp"
 #include "record_descriptor.hpp"
+#include "thread_compat.hpp"
 
 #include <cstddef>
-#include <vector>
 
 // RECDES views borrow this owner's record and payload allocations. Moving the
 // owner preserves those allocations; readers must finish before its destruction.
@@ -34,6 +35,7 @@ class heap_pending_record
 {
   public:
     heap_pending_record ();
+    explicit heap_pending_record (THREAD_ENTRY *thread_p);
     ~heap_pending_record ();
     heap_pending_record (heap_pending_record &&other) noexcept;
     heap_pending_record (const heap_pending_record &) = delete;
@@ -49,9 +51,15 @@ class heap_pending_record
     }
     std::size_t retained_bytes () const
     {
-      return m_record.get_recdes ().area_size + m_bytes + m_values.capacity () * sizeof (oos_buffer);
+      return m_record.get_recdes ().area_size + m_bytes + m_values.heap_capacity_bytes ();
     }
-    int retain (oos_buffer value, int &index);
+    bool has_scratch () const noexcept
+    {
+      return m_scratch_owner != nullptr;
+    }
+    void reserve_payload_scratch (std::size_t total_bytes) noexcept;
+    char *try_alloc_payload (std::size_t size) noexcept;
+    int retain (oos_buffer value, int &index, bool heap_owned = true);
     oos_buffer resolve (const RECDES &record, std::size_t index, std::size_t length) const;
     bool owns (const RECDES &record) const;
     bool is_prepared () const
@@ -91,9 +99,17 @@ class heap_pending_record
     }
 
   private:
+    struct retained_value
+    {
+      oos_buffer buffer;
+      bool heap_owned;
+    };
+
     record_descriptor m_record;
-    std::vector<oos_buffer> m_values;
+    oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
+    THREAD_ENTRY *m_scratch_owner = nullptr;
+    std::size_t m_payload_used = 0;
     std::size_t m_bytes = 0;
     enum class state { empty, prepared, finalized, failed };
     state m_state = state::empty;
