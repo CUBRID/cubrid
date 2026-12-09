@@ -53,10 +53,22 @@ jobs:
       MAKEFLAGS: -j 8
     resource_class: xlarge
     steps:
+      # The image's OpenSSH 5.3 offers only Diffie-Hellman key exchanges and ssh-rsa (SHA-1)
+      # signatures, which GitHub no longer accepts, so clone over HTTPS instead of SSH.
+      - run:
+          name: Check out over HTTPS
+          command: git config --global url."https://github.com/".insteadOf "git@github.com:"
       - checkout
       - run:
           name: Submodules
           command: |
+            # The checkout step rewrites https://github.com to SSH, which the image's OpenSSH
+            # cannot use with GitHub; drop the rewrites so the submodules clone over HTTPS.
+            for scope in --global --local; do
+              { git config $scope --name-only --get-regexp '^url\..*\.insteadof$' || true; } | while read -r key; do
+                git config $scope --unset-all "$key"
+              done
+            done
             git submodule sync
             git submodule update --init
       - run:
