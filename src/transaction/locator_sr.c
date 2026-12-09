@@ -6926,7 +6926,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		      bool from_copyarea, heap_pending_record * pending)
 {
   /* *INDENT-OFF* */
-  heap_pending_record received;
+  std::optional<heap_pending_record> received;
   RECDES converted;
   /* *INDENT-ON* */
 #if 0				/* TODO - dead code; do not delete me */
@@ -7025,8 +7025,14 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	}
     }
 
+  /* *INDENT-OFF* */
+  if (from_copyarea || from_workspace)
+    {
+      received.emplace (thread_p);
+    }
   error_code = locator_finalize_oos_record (thread_p, &real_class_oid, &recdes, from_copyarea, from_workspace,
-					    pending, &received, &converted);
+					    pending, received ? &*received : nullptr, &converted);
+  /* *INDENT-ON* */
   if (error_code != NO_ERROR)
     {
       goto error2;
@@ -8055,7 +8061,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       /* *INDENT-OFF* */
       if (from_copyarea || from_workspace)
         {
-          received.emplace ();
+          received.emplace (thread_p);
         }
       error_code = locator_finalize_oos_record (thread_p, class_oid, &recdes, from_copyarea, from_workspace,
                                                pending, received ? &*received : nullptr, &converted);
@@ -10125,7 +10131,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 			      LOCATOR_LOCK_POLICY lock_policy)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  std::optional<heap_pending_record> pending;
   /* *INDENT-ON* */
   RECDES new_recdes;
   SCAN_CODE scan = S_SUCCESS;	/* Scan return value for next operation */
@@ -10270,13 +10276,14 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
     case LC_FLUSH_INSERT:
     case LC_FLUSH_INSERT_PRUNE:
     case LC_FLUSH_INSERT_PRUNE_VERIFY:
-      if (heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &pending, true, reuse_oos_stubs) != S_SUCCESS)
+      /* *INDENT-OFF* */
+      pending.emplace (thread_p);
+      if (heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &*pending, true, reuse_oos_stubs) != S_SUCCESS)
 	{
 	  error_code = ER_FAILED;
 	  break;
 	}
-      /* *INDENT-OFF* */
-      new_recdes = pending.get_recdes ();
+      new_recdes = pending->get_recdes ();
       /* *INDENT-ON* */
 
       /* Assume that it has indices */
@@ -10285,7 +10292,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	  error_code =
 	    locator_insert_force (thread_p, &class_hfid, &class_oid, oid, &new_recdes, true, op_type, scan_cache,
 				  force_count, pruning_type, pcontext, func_preds, UPDATE_INPLACE_NONE, NULL,
-				  LC_FORCE_FLAG_NONE, false, &pending);
+				  LC_FORCE_FLAG_NONE, false, &*pending);
 	}
       else
 	{
@@ -10304,7 +10311,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	    locator_update_force (thread_p, &class_hfid, &class_oid, oid, old_recdes, &new_recdes, has_index,
 				  att_id, n_att_id, op_type, scan_cache, force_count, not_check_fk, repl_info,
 				  pruning_type, pcontext, mvcc_reev_data, force_update_inplace, lock_policy, false,
-				  &pending);
+				  &*pending);
 	  if (error_code != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -15167,7 +15174,9 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 
 	  if (check_only)
 	    {
-	      heap_pending_record layout;
+	      /* *INDENT-OFF* */
+	      heap_pending_record layout (thread_p);
+	      /* *INDENT-ON* */
 
 	      if (heap_attrinfo_prepare_record (thread_p, &attr_info, &recdes, &layout, false) != S_SUCCESS)
 		{
@@ -15706,7 +15715,7 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 		}
 
 	      /* *INDENT-OFF* */
-              heap_pending_record prepared;
+              heap_pending_record prepared (thread_p);
 	      if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
 		{
 		  error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();

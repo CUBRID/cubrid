@@ -37,6 +37,7 @@
 #include "object_representation.h"
 #include "oos_file.hpp"
 #include "oos_log.hpp"
+#include "oos_small_vector.hpp"
 #include "oos_util.hpp"
 #include "porting.h"
 #include "storage_common.h"
@@ -47,6 +48,7 @@
 #include <cassert>
 #include <cstring>
 #include <climits>
+#include <cstdint>
 #include <new>
 #include <vector>
 
@@ -162,16 +164,32 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
  *	 chain.
  */
 static void
-heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, const std::vector<bool> &reused)
+heap_oos_publish_reused_in_order (THREAD_ENTRY *thread_p, cubbase::span<const uint8_t> reused)
 {
-  std::vector<cubthread::entry::oos_published_ref> inserted;
+  if (thread_p->oos_oids.empty ())
+    {
+      thread_p->oos_oids.reserve (reused.size ());
+      for (uint8_t is_reused : reused)
+	{
+	  assert (is_reused != 0);
+	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
+	}
+      return;
+    }
+
+  oos_small_vector<cubthread::entry::oos_published_ref, 8> inserted;
   std::size_t next = 0;
 
-  inserted.swap (thread_p->oos_oids);
-  thread_p->oos_oids.reserve (inserted.size () + reused.size ());
-  for (bool is_reused : reused)
+  inserted.reserve (thread_p->oos_oids.size ());
+  for (const auto &entry : thread_p->oos_oids)
     {
-      if (is_reused)
+      inserted.push_back (entry);
+    }
+  thread_p->oos_oids.clear ();
+  thread_p->oos_oids.reserve (inserted.size () + reused.size ());
+  for (uint8_t is_reused : reused)
+    {
+      if (is_reused != 0)
 	{
 	  thread_p->oos_oids.push_back ({ oid_Null_oid, NULL_LSA, true });
 	  continue;
@@ -229,15 +247,12 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
     oos_buffer payload;
     oos_chain_ref result;
   };
-  std::vector<pending_value> values;
-  std::vector<oos_insert_request> requests;
-  std::vector<bool> reused;
+  oos_small_vector<pending_value, 8> values;
+  oos_small_vector<oos_insert_request, 8> requests;
+  oos_small_vector<uint8_t, 8> reused;
   int error = NO_ERROR;
   try
     {
-      values.reserve (repr->n_variable);
-      requests.reserve (repr->n_variable);
-      reused.reserve (repr->n_variable);
       for (int i = 0; i < repr->n_attributes; ++i)
 	{
 	  OR_ATTRIBUTE &attr = repr->attributes[i];
@@ -272,15 +287,16 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 		  error = ER_GENERIC_ERROR;
 		  break;
 		}
-	      reused.push_back (true);
+	      reused.push_back (1);
 	      continue;
 	    }
-	  reused.push_back (false);
+	  reused.push_back (0);
 	  values.push_back ({ stub, oos_buffer (const_cast<char *> (ref.m_value.memory), ref.length ()), {} });
 	}
       if (error == NO_ERROR)
 	{
 	  /* Collect every value before borrowing result addresses for the batch. */
+	  requests.reserve (values.size ());
 	  for (auto &value : values)
 	    {
 	      requests.push_back ({ value.payload, &value.result.head_oid, &value.result.identity_stamp });
@@ -303,7 +319,7 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
 	    }
 	  if (values.size () != reused.size ())
 	    {
-	      heap_oos_publish_reused_in_order (thread_p, reused);
+	      heap_oos_publish_reused_in_order (thread_p, reused.cspan ());
 	    }
 	  pending->record ().set_record_length (record->length);
 	}
@@ -349,7 +365,7 @@ static std::atomic<int> heap_Oos_test_last_skipped_cleanup_count { 0 };
 #endif
 
 static int heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
-    const RECDES *new_recdes, const char *op_ctx, OOS_REF_VECTOR &dropped_out);
+    const RECDES *new_recdes, const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out);
 
 /*
  * heap_oos_parse_vot () - Walk the source VOT and collect each entry (including flag bits).
@@ -972,10 +988,10 @@ heap_oos_test_disarm_fail_before_vfid_lookup ()
  */
 static int
 heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes, const RECDES *new_recdes,
-			       const char *op_ctx, OOS_REF_VECTOR &dropped_out)
+			       const char *op_ctx, OOS_REF_SMALL_VECTOR &dropped_out)
 {
-  OOS_REF_VECTOR old_oos_refs;
-  OOS_REF_VECTOR new_oos_refs;
+  OOS_REF_SMALL_VECTOR old_oos_refs;
+  OOS_REF_SMALL_VECTOR new_oos_refs;
   int error_code;
 
   dropped_out.clear ();
@@ -1012,7 +1028,7 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
     {
       for (const oos_chain_ref &old_ref : old_oos_refs)
 	{
-	  if (!oos_refs_contain_head_oid (new_oos_refs, &old_ref.head_oid))
+	  if (!oos_refs_contain_head_oid (new_oos_refs.cspan (), &old_ref.head_oid))
 	    {
 	      dropped_out.push_back (old_ref);
 	    }
@@ -1073,7 +1089,7 @@ int
 heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context,
 			      const RECDES *old_recdes, const RECDES *new_recdes, const char *op_ctx)
 {
-  OOS_REF_VECTOR dropped_refs;
+  OOS_REF_SMALL_VECTOR dropped_refs;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, op_ctx, dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
@@ -1081,7 +1097,7 @@ heap_oos_delete_unreferenced (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *co
     }
   /* The caller holds heap data pages; the commit resolves the OOS file (CBRD-28012). */
   return oos_log_heap_reclaim_intent (thread_p, context->hfid, context->oid, OOS_RECLAIM_DIAGNOSE_SKIPS, op_ctx,
-				      dropped_refs);
+				      dropped_refs.cspan ());
 }
 
 /*
@@ -1098,14 +1114,14 @@ int
 heap_oos_log_update_drop (THREAD_ENTRY *thread_p, HEAP_OPERATION_CONTEXT *context, const RECDES *old_recdes,
 			  const RECDES *new_recdes)
 {
-  OOS_REF_VECTOR dropped_refs;
+  OOS_REF_SMALL_VECTOR dropped_refs;
   int error_code = heap_oos_collect_dropped_refs (context, old_recdes, new_recdes, "mvcc update", dropped_refs);
   if (error_code != NO_ERROR || dropped_refs.empty ())
     {
       return error_code;
     }
   /* The caller holds heap data pages; the OOS file is resolved by vacuum, not here. */
-  return oos_log_update_drop_intent (thread_p, context->hfid, dropped_refs);
+  return oos_log_update_drop_intent (thread_p, context->hfid, dropped_refs.cspan ());
 }
 
 /*

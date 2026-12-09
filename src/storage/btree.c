@@ -18311,6 +18311,14 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
       return NO_ERROR;
     }
 
+  if (btree_leaf_is_flaged (record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+    {
+      /* An overflow key is stored whole in its own pages and is never compressed (btree_compress_node ()): the record
+       * holds only the address of those pages. Reading it gives the whole key, and writing a key of that length back
+       * into the record wrote outside of it (CBRD-28649). */
+      return NO_ERROR;
+    }
+
   /* Fence key must have a value if uncompress is needed. */
   assert (old_prefix == 0 || (fence_key != NULL && !DB_IS_NULL (fence_key)));
 
