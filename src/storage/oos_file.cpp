@@ -593,8 +593,15 @@ oos_stats_evict_stale_hint (THREAD_ENTRY *thread_p, VPID *candidate_vpid, bool f
     }
 }
 
+/*
+ * oos_stats_find_page_in_bestspace () - find a page with enough free space from the hints
+ *
+ *   hdr_vpid (in): the header page of the file, which the search skips. The caller has already
+ *                  resolved it, so the search does not look it up again and cannot lose an error
+ *                  from that lookup.
+ */
 static OOS_FINDSPACE
-oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
+oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid, const VPID *hdr_vpid,
 				  OOS_BESTSPACE *bestspace, int *idx_badspace,
 				  int needed_space, VPID *out_vpid,
 				  PAGE_PTR *out_pgptr)
@@ -603,16 +610,11 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
   VPID candidate_vpid = VPID_INITIALIZER;
   int best_array_index = -1;
   int notfound_cnt = 0;
-  VPID hdr_vpid;
+
+  assert (hdr_vpid != NULL);
 
   *out_pgptr = NULL;
   VPID_SET_NULL (out_vpid);
-
-  /* Get the header page VPID to skip it */
-  if (file_get_sticky_first_page (thread_p, vfid, &hdr_vpid) != NO_ERROR)
-    {
-      VPID_SET_NULL (&hdr_vpid);
-    }
 
   while (found == OOS_FINDSPACE_NOTFOUND)
     {
@@ -636,7 +638,7 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 	      if (ent->best.freespace >= needed_space)
 		{
 		  /* Skip header page */
-		  if (!VPID_ISNULL (&hdr_vpid) && VPID_EQ (&ent->best.vpid, &hdr_vpid))
+		  if (!VPID_ISNULL (hdr_vpid) && VPID_EQ (&ent->best.vpid, hdr_vpid))
 		    {
 		      (void) mht_rem2 (oos_Bestspace->vfid_ht, vfid, ent, NULL, NULL);
 		      (void) mht_rem (oos_Bestspace->vpid_ht, &ent->best.vpid, NULL, NULL);
@@ -670,7 +672,7 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
 		  && bestspace[best_array_index].freespace >= needed_space)
 		{
 		  /* Skip header page */
-		  if (!VPID_ISNULL (&hdr_vpid) && VPID_EQ (&bestspace[best_array_index].vpid, &hdr_vpid))
+		  if (!VPID_ISNULL (hdr_vpid) && VPID_EQ (&bestspace[best_array_index].vpid, hdr_vpid))
 		    {
 		      continue;
 		    }
@@ -3278,7 +3280,7 @@ oos_find_best_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const int rec_
 
   while (try_find < 2)
     {
-      result = oos_stats_find_page_in_bestspace (thread_p, &oos_vfid,
+      result = oos_stats_find_page_in_bestspace (thread_p, &oos_vfid, &hdr_vpid,
 	       oos_hdr->estimates.best,
 	       &idx_badspace, total_space,
 	       &vpid, &found_page);
@@ -5076,7 +5078,13 @@ bridge_oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfi
     int needed_space, VPID *out_vpid,
     PAGE_PTR *out_pgptr)
 {
-  return oos_stats_find_page_in_bestspace (thread_p, vfid, bestspace, idx_badspace,
+  /* The unit tests call the search without a header VPID; resolve it here as the search did. */
+  VPID hdr_vpid;
+  if (file_get_sticky_first_page (thread_p, vfid, &hdr_vpid) != NO_ERROR)
+    {
+      VPID_SET_NULL (&hdr_vpid);
+    }
+  return oos_stats_find_page_in_bestspace (thread_p, vfid, &hdr_vpid, bestspace, idx_badspace,
 	 needed_space, out_vpid, out_pgptr);
 }
 
