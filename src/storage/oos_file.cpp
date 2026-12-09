@@ -4155,8 +4155,9 @@ oos_reclaim_skip_if_permanent (int error, const VFID &oos_vfid, const oos_chain_
       return false;
     }
   oos_error ("OOS reclaim of committed intent skipped a malformed chain or intent (error %d) in file %d|%d chain"
-	     " oid={vol=%d,page=%d,slot=%d} stamp %lld|%d; the chain is left in place", error, VFID_AS_ARGS (&oos_vfid),
-	     OID_AS_ARGS (&ref.head_oid), LSA_AS_ARGS (&ref.identity_stamp));
+	     " oid={vol=%d,page=%d,slot=%d} stamp %lld|%d; the chain is left in place, except chunks after a corrupted"
+	     " one that were already deleted", error, VFID_AS_ARGS (&oos_vfid), OID_AS_ARGS (&ref.head_oid),
+	     LSA_AS_ARGS (&ref.identity_stamp));
   er_clear ();
   return true;
 }
@@ -4266,8 +4267,9 @@ oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 
   if (skipped_count + malformed_count == (int) refs.size ())
     {
-      /* Nothing was deleted, as on the rerun of a finished reclaim. The run-postpone system operation around
-       * this call must not be empty (log_sysop_commit_internal). */
+      /* No chain was reclaimed, as on the rerun of a finished reclaim. The run-postpone system operation around
+       * this call must not be empty (log_sysop_commit_internal). A corrupted chain may already have logged the
+       * deletes of the chunks after its corrupted one; one more empty record does no harm then. */
       log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
     }
 
