@@ -6086,6 +6086,8 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+  memset (request, 0, (size_t) request_size);
 
   ptr = or_pack_oid (request, class_oid);
   ptr = or_pack_int (ptr, max_buckets);
@@ -6298,6 +6300,8 @@ stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provid
       error = ER_OUT_OF_VIRTUAL_MEMORY;
       goto end;
     }
+  /* the whole buffer is sent, alignment gaps and slack included: do not send heap bytes with it */
+  memset (request, 0, (size_t) request_size);
 
   ptr = or_pack_int (request, class_attr_ndv.attr_cnt);
   for (int i = 0; i < class_attr_ndv.attr_cnt + 1; i++)
