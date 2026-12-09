@@ -1982,17 +1982,19 @@ smt_check_index_exist (SM_TEMPLATE * template_, char **out_shared_cons_name, DB_
 /*
  * smt_histogram_lookup_error () - the error of a _db_histogram lookup that returned no object
  *
- * return: NO_ERROR when the lookup just found no row, the error it failed with otherwise
+ * return: NO_ERROR when the row does not exist, the error the lookup failed with otherwise
  *
- * Note: a unique lookup that finds no key sets the warning ER_OBJ_OBJECT_NOT_FOUND (obj_find_multi_attr_internal ());
- *	 that one means "no histogram" and is cleared here, as the histogram readers of histogram_cl.cpp do.
+ * Note: the lookups clear the warning of a key that is not there themselves (db_find_multi_unique_catalog (),
+ *	 db_find_multi_unique_for_update ()), so no error is left for it. A key that was found whose row another
+ *	 transaction has deleted since comes back as the warning ER_HEAP_UNKNOWN_OBJECT: that row does not exist
+ *	 either, and the lock-free lookup meets it whenever a DROP HISTOGRAM commits in between.
  */
 static int
 smt_histogram_lookup_error (void)
 {
   int error = er_errid ();
 
-  if (error == ER_OBJ_OBJECT_NOT_FOUND)
+  if (error == ER_OBJ_OBJECT_NOT_FOUND || error == ER_HEAP_UNKNOWN_OBJECT)
     {
       er_clear ();
       error = NO_ERROR;

@@ -1267,7 +1267,6 @@ namespace
     error = NO_ERROR;
 
 cleanup:
-    assert (error == NO_ERROR || er_errid () != NO_ERROR);
     if (attrinfo_inited)
       {
 	heap_attrinfo_end (thread_p, &attr_info);

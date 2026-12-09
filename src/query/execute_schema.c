@@ -4834,11 +4834,18 @@ update_or_drop_histogram_helper (PARSER_CONTEXT * parser, DB_OBJECT * const obj,
       if (do_histogram == DO_HISTOGRAM_DROP)
 	{
 	  error = sm_drop_histogram (obj, attname);
-	  if (error != NO_ERROR && error != ER_LC_UNKNOWN_CLASSNAME)
+	  if (error == ER_LC_UNKNOWN_CLASSNAME)
+	    {
+	      /* the row went away between the check and the delete: nothing left to drop. Do not carry the error
+	       * to the end of the loop, where it would fail the statement if this is the last column */
+	      er_clear ();
+	      error = NO_ERROR;
+	    }
+	  else if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
-	  if (error == NO_ERROR)
+	  else
 	    {
 	      trace_n_dropped++;
 	    }
