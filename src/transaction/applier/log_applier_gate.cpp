@@ -556,7 +556,9 @@ la_gate_mark_without_task (const LOG_LSA *commit_lsa)
  *
  * Note: CBRD-28762. The master gives gap_lsa below dependency_lsa only when the unit at dependency_lsa is the latest
  *       writer of a key and every other predecessor is at or below gap_lsa. That unit was applied only after its own
- *       predecessors, so once it is applied nothing between gap_lsa and it is needed. When it is not on the ring
+ *       predecessors, so once it is applied nothing between gap_lsa and it is needed. Referencers of the key (REF
+ *       slot) are not its predecessors, since a foreign-key check does not lock the parent row, so the master keeps
+ *       them at or below gap_lsa. When it is not on the ring
  *       (the frontier passed it, or the label points between units) or was completed without a task, the whole
  *       range is used, as before.
  */

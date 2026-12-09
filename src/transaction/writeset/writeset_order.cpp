@@ -103,8 +103,10 @@ wset_order_probe_keys (LOG_TDES *tdes, size_t begin, wset_dependency_candidate *
 	    }
 	}
       /* CBRD-28762: a referencer below the WRITE slot may have committed before that writer probed the key (the
-       * foreign-key check takes no lock on the parent row), so it is not reached through the writer */
-      if (entry.kind == LOG_WSET_KIND_WRITE && !candidate_is_ref && !LSA_ISNULL (&slots.ref_lsa))
+       * foreign-key check takes no lock on the parent row), so it is not reached through the writer. A ref_lsa equal
+       * to write_lsa is that writer itself, already the dependency. */
+      if (entry.kind == LOG_WSET_KIND_WRITE && !candidate_is_ref && !LSA_ISNULL (&slots.ref_lsa)
+	  && LSA_LT (&slots.ref_lsa, &slots.write_lsa))
 	{
 	  wset_advance_lsa (&result->gap_lsa, &slots.ref_lsa);
 	}
