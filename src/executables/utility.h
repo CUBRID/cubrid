@@ -367,7 +367,20 @@ typedef enum
   TRANLIST_MSG_TRAN_INDEX = 45,
   TRANLIST_MSG_SQL_ID = 46,
   TRANLIST_MSG_NOT_IN_STANDALONE = 59,
-  TRANLIST_MSG_USAGE = 60
+  TRANLIST_MSG_USAGE = 60,
+  TRANLIST_MSG_GLOBAL_BRANCH_TITLE = 61,
+  TRANLIST_MSG_GLOBAL_BRANCH_HEADER = 62,
+  TRANLIST_MSG_GLOBAL_BRANCH_UNDERSCORE = 63,
+  TRANLIST_MSG_GLOBAL_BRANCH_ENTRY = 64,
+  TRANLIST_MSG_GLOBAL_COORD_TITLE = 65,
+  TRANLIST_MSG_GLOBAL_COORD_HEADER = 66,
+  TRANLIST_MSG_GLOBAL_COORD_UNDERSCORE = 67,
+  TRANLIST_MSG_GLOBAL_COORD_ENTRY = 68,
+  TRANLIST_MSG_GLOBAL_PENDING_TITLE = 69,
+  TRANLIST_MSG_GLOBAL_PENDING_HEADER = 70,
+  TRANLIST_MSG_GLOBAL_PENDING_UNDERSCORE = 71,
+  TRANLIST_MSG_GLOBAL_PENDING_ENTRY = 72,
+  TRANLIST_MSG_GLOBAL_NONE = 73
 } MSGCAT_TRANLIST_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_KILLTRAN */
@@ -1385,6 +1398,8 @@ typedef struct _ha_config
 #define TRANLIST_FULL_SQL_L                     "full"
 #define TRANLIST_DBA_PASSWORD_S                 12600
 #define TRANLIST_DBA_PASSWORD_L                 "dba-password"
+#define TRANLIST_GLOBAL_S                       'g'
+#define TRANLIST_GLOBAL_L                       "global"
 
 
 /* killtran option list */
@@ -1508,14 +1523,16 @@ typedef struct _ha_config
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
 #define UNLOAD_REQUEST_PAGES_L                  "use-request-pages"
-#define UNLOAD_MT_PROCESS_S                     11925
-#define UNLOAD_MT_PROCESS_L                     "process"
 #define UNLOAD_SAMPLING_TEST_S                  11926
 #define UNLOAD_SAMPLING_TEST_L                  "sampling-test"
 #define UNLOAD_ENHANCED_ESTIMATES_S             11927
 #define UNLOAD_ENHANCED_ESTIMATES_L             "enhanced-estimates"
 #define UNLOAD_DATA_FORMAT_S                    11928
 #define UNLOAD_DATA_FORMAT_L                    "data-format"
+#define UNLOAD_READ_AHEAD_SECTORS_S             11929
+#define UNLOAD_READ_AHEAD_SECTORS_L             "read-ahead-sectors"
+#define UNLOAD_FETCHER_COUNT_S                  11930
+#define UNLOAD_FETCHER_COUNT_L                  "fetcher-count"
 
 /* compactdb option list */
 #define COMPACT_VERBOSE_S                       'v'
