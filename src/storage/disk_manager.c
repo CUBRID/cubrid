@@ -1179,16 +1179,20 @@ error:
  *   return: true/false (false if the volume identifier is not valid, e.g. the volume of a failed volume addition that
  *	     was removed while the caller was traversing the mounted volumes)
  *   volid(in): Volume identifier
+ *
+ * Note: The caller may not hold the extend lock, so a failed volume addition can decrease disk_Cache->nvols_perm at
+ *	 any time. The purpose is read from the fixed size cache array without disk_get_volpurpose, whose validity
+ *	 assert would read the count again; the slot of a removed volume has DISK_UNKNOWN_PURPOSE.
  */
 bool
 disk_is_temporary_purpose_volume (VOLID volid)
 {
-  if (disk_Cache == NULL || volid < LOG_DBFIRST_VOLID || !disk_is_valid_volid (volid))
+  if (disk_Cache == NULL || volid < LOG_DBFIRST_VOLID || volid > LOG_MAX_DBVOLID)
     {
       return false;
     }
 
-  return disk_get_volpurpose (volid) == DB_TEMPORARY_DATA_PURPOSE;
+  return disk_Cache->vols[volid].purpose == DB_TEMPORARY_DATA_PURPOSE;
 }
 
 /*
