@@ -11354,6 +11354,22 @@ scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, c
   total->ioreads += now->ioreads - since->ioreads;
 }
 
+/*
+ * scan_bound_oos_read_time () - keep a scan's OOS read time within the scan's time
+ *
+ * A parallel scan adds its longest worker's OOS read time to the leader's scan statistics, but the scan's time
+ * is only the leader's time inside the scan. With row-by-row gather the leader does not wait for the workers
+ * while it is outside the scan, so a worker can spend longer reading OOS values than the leader spends in the
+ * scan (CBRD-28074). No more than the scan's time can have gone to OOS reads, so the OOS time stops there.
+ */
+void
+scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan)
+{
+  struct timeval scan_time = *elapsed_scan;
+
+  perfmon_update_min_timeval (&oos_reads->elapsed, &scan_time);
+}
+
 #if defined (SERVER_MODE)
 /*
  * scan_print_stats_json () -
