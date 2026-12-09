@@ -331,6 +331,22 @@ run_child (const char *appl_name)
 }
 #endif
 
+#if !defined(WINDOWS)
+/*
+ * broker_detach_prepare () - prepare process_detach_child () for a broker process
+ *   info(out): for the child
+ *   broker_name(in): broker whose console log gets the output of the child
+ */
+void
+broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name)
+{
+  char console_name[PATH_MAX];
+
+  snprintf (console_name, sizeof (console_name), "broker/%s_console.log", broker_name);
+  process_detach_prepare (info, console_name);
+}
+#endif /* !WINDOWS */
+
 void
 ut_cd_work_dir (void)
 {

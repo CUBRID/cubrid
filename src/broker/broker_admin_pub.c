@@ -795,6 +795,9 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 #if defined(WINDOWS)
   pid = 0;
 #else /* WINDOWS */
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, broker);
   pid = fork ();
   if (pid < 0)
     {
@@ -823,6 +826,7 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 #if defined(WINDOWS)
       pid = run_child (appl_name);
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (appl_name, argv0, NULL, environ) < 0)
 	{
 	  perror ("execle");
@@ -3179,6 +3183,9 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 #endif /* !WINDOWS */
 
 #if !defined(WINDOWS)
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, br_info->name);
   if ((pid = fork ()) < 0)
     {
       strcpy (admin_err_msg, "fork error");
@@ -3237,6 +3244,7 @@ br_activate (T_BROKER_INFO * br_info, int master_shm_id, T_SHM_BROKER * shm_br)
 #if defined(WINDOWS)
       pid = run_child (broker_exe_name);
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (broker_exe_name, broker_exe_name, NULL, environ) < 0)
 	{
 	  perror (broker_exe_name);
@@ -3488,6 +3496,9 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
 #if defined(WINDOWS)
   pid = 0;
 #else /* WINDOWS */
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, br_info->name);
   pid = fork ();
   if (pid < 0)
     {
@@ -3531,6 +3542,7 @@ as_activate (T_SHM_BROKER * shm_br, T_BROKER_INFO * br_info, T_SHM_APPL_SERVER *
 #if defined(WINDOWS)
       pid = run_child (appl_name);
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (appl_name, process_name, NULL, environ) < 0)
 	{
 	  perror (appl_name);
@@ -3721,6 +3733,9 @@ proxy_activate_internal (int proxy_shm_id, T_SHM_APPL_SERVER * shm_as_p, T_SHM_P
 #if !defined(WINDOWS)
   unlink (proxy_info_p->port_name);
 
+  /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
+  PROCESS_DETACH_INFO detach_info;
+  broker_detach_prepare (&detach_info, shm_as_p->broker_name);
   if ((pid = fork ()) < 0)
     {
       strcpy (admin_err_msg, "fork error");
@@ -3758,6 +3773,7 @@ proxy_activate_internal (int proxy_shm_id, T_SHM_APPL_SERVER * shm_as_p, T_SHM_P
       pid = run_child (proxy_exe_name);
     }
 #else /* WINDOWS */
+      process_detach_child (&detach_info);
       if (execle (proxy_exe_name, process_name, NULL, environ) < 0)
 	{
 	  perror (process_name);

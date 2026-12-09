@@ -30,6 +30,7 @@
 
 #include "cas_common.h"
 #include "porting.h"
+#include "process_util.h"
 
 #if !defined(PROXY_INVALID_ID)
 #define PROXY_INVALID_ID	(-1)
@@ -77,6 +78,9 @@ extern int ut_set_keepalive (int sock);
 
 #if defined(WINDOWS)
 extern int run_child (const char *appl_name);
+#endif
+#if !defined(WINDOWS)
+extern void broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name);
 #endif
 
 extern void as_pid_file_create (char *br_name, int as_index);
