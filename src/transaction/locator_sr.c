@@ -204,8 +204,10 @@ static int locator_repl_prepare_force (THREAD_ENTRY * thread_p, LC_COPYAREA_ONEO
 				       BTID * rkey_btid);
 static int locator_repl_get_payload (LC_COPYAREA * area, LC_COPYAREA_ONEOBJ * obj, const char **key, int *key_length,
 				     const char **metadata, int *metadata_length, RECDES * recdes);
-static int locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
-				   const char *metadata, int metadata_length, BTID * btid);
+static int locator_repl_check_metadata (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
+					const char *metadata, int metadata_length, BTID * btid);
+static int locator_repl_check_layout (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
+				      const OR_CLASSREP * representation, const char *master_digest);
 static int locator_repl_get_prior_value (DB_VALUE * prior_value, RECDES * recdes);
 static void locator_repl_add_error_to_copyarea (LC_COPYAREA ** copy_area, RECDES * recdes, LC_COPYAREA_ONEOBJ * obj,
 						DB_VALUE * key_value, int err_code, const char *err_msg);
@@ -9271,7 +9273,7 @@ locator_repl_get_payload (LC_COPYAREA * area, LC_COPYAREA_ONEOBJ * obj, const ch
       }
 
     *metadata = PTR_ALIGN (*key + *key_length, INT_ALIGNMENT);
-    if (*metadata > end || *metadata_length > end - *metadata || *metadata_length != REPL_KEY_DIGEST_SIZE)
+    if (*metadata > end || *metadata_length > end - *metadata || !REPL_METADATA_LENGTH_IS_VALID (*metadata_length))
       {
 	goto invalid;
       }
@@ -9293,20 +9295,21 @@ invalid:
 }
 
 /*
- * locator_repl_check_key() - compare the master's RK with the local RK before row lookup
+ * locator_repl_check_metadata() - compare the master's RK with the local RK before row lookup, and the layout the
+ *				   master wrote the row image in with the local layout the image will be read in
  *   return: NO_ERROR or an error code
  *   thread_p(in): thread entry
  *   class_oid(in): replicated class
- *   metadata, metadata_length(in): RK digest from the master
+ *   metadata, metadata_length(in): RK digest from the master, followed by its layout digest for a row image
  *   btid(out): selected local RK index for row lookup
  * Note: The caller holds the force-scancache schema lock.
  */
 static int
-locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
-			const char *metadata, int metadata_length, BTID * btid)
+locator_repl_check_metadata (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
+			     const char *metadata, int metadata_length, BTID * btid)
 {
-  /* locator_repl_get_payload () accepts only a digest of REPL_KEY_DIGEST_SIZE bytes */
-  assert (metadata != NULL && metadata_length == REPL_KEY_DIGEST_SIZE);
+  /* locator_repl_get_payload () accepts only the RK digest, or the RK digest and the layout digest */
+  assert (metadata != NULL && REPL_METADATA_LENGTH_IS_VALID (metadata_length));
 
   int cache_index = -1;
   OR_CLASSREP *representation = heap_classrepr_get (thread_p, class_oid, NULL, NULL_REPRID, &cache_index);
@@ -9345,7 +9348,7 @@ locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB
       char *class_name = NULL;
       char *key_text = NULL;
 
-      repl_key_describe_digest (metadata, metadata_length, master_digest_text, sizeof (master_digest_text));
+      repl_key_describe_digest (metadata, REPL_KEY_DIGEST_SIZE, master_digest_text, sizeof (master_digest_text));
       if (BTID_IS_NULL (btid))
 	{
 	  snprintf (local_digest_text, sizeof (local_digest_text), "no RK");
@@ -9377,8 +9380,73 @@ locator_repl_check_key (THREAD_ENTRY * thread_p, const OID * class_oid, const DB
 	}
     }
 
+  else if (metadata_length == REPL_ROW_METADATA_SIZE)
+    {
+      /* the representation the RK was chosen from is the one the image is stamped with in prepare_force */
+      error = locator_repl_check_layout (thread_p, class_oid, key_value, representation,
+					 metadata + REPL_KEY_DIGEST_SIZE);
+    }
+
 end:
   heap_classrepr_free_and_init (representation, &cache_index);
+  return error;
+}
+
+/*
+ * locator_repl_check_layout() - refuse a row image written in a column layout other than the local one
+ *   return: NO_ERROR or ER_HA_GENERIC_ERROR
+ *   thread_p(in): thread entry
+ *   class_oid(in): replicated class
+ *   key_value(in): RK value of the row, for the message
+ *   representation(in): latest local representation, the one locator_repl_prepare_force () stamps on the image
+ *   master_digest(in): REPL_LAYOUT_DIGEST_SIZE bytes, the layout digest of the master's representation
+ * Note: Representation ids are numbered per node and are replaced, not compared. Without this check an image whose
+ *	 columns differ from the local ones (a DDL that failed on one node only, a local DDL on the slave) is read in
+ *	 the local layout and stored as other values (CBRD-28300). The row is not applied, like an RK mismatch.
+ */
+static int
+locator_repl_check_layout (THREAD_ENTRY * thread_p, const OID * class_oid, const DB_VALUE * key_value,
+			   const OR_CLASSREP * representation, const char *master_digest)
+{
+  char local_digest[REPL_LAYOUT_DIGEST_SIZE];
+  int error = repl_get_layout_digest (representation, local_digest);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  if (memcmp (master_digest, local_digest, REPL_LAYOUT_DIGEST_SIZE) == 0)
+    {
+      return NO_ERROR;
+    }
+
+  char master_digest_text[64], local_digest_text[64], message[1024];
+  char *class_name = NULL;
+  char *key_text = NULL;
+
+  repl_key_describe_digest (master_digest, REPL_LAYOUT_DIGEST_SIZE, master_digest_text, sizeof (master_digest_text));
+  repl_key_describe_digest (local_digest, REPL_LAYOUT_DIGEST_SIZE, local_digest_text, sizeof (local_digest_text));
+
+  error = heap_get_class_name (thread_p, class_oid, &class_name);
+  if (error == NO_ERROR)
+    {
+      key_text = pr_valstring (key_value);
+      snprintf (message, sizeof (message), "Column layout mismatch for class '%s': key (%s), master (%s), slave (%s)",
+		class_name ? class_name : "(unknown)", key_text ? key_text : "(unknown)", master_digest_text,
+		local_digest_text);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, message);
+      error = ER_HA_GENERIC_ERROR;
+    }
+
+  if (key_text != NULL)
+    {
+      db_private_free (thread_p, key_text);
+    }
+  if (class_name != NULL)
+    {
+      free_and_init (class_name);
+    }
+
   return error;
 }
 
@@ -9550,10 +9618,13 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	  /* a _db_serial write-back carries the value it replaced between the RK digest and the row image */
 	  error_code = locator_repl_get_prior_value (&prior_value, &recdes);
 	}
-      if (error_code == NO_ERROR)
+      if (error_code == NO_ERROR && !LC_IS_FLUSH_OOS_ITEM (obj->operation))
 	{
-	  error_code = locator_repl_check_key (thread_p, &obj->class_oid, &key_value, metadata, metadata_length,
-					       &rkey_btid);
+	  /* An OOS item is checked with the heap row that follows it: an error on an OOS item aborts the whole force
+	   * area, which applylogdb retries from the last commit forever, while an error on the heap row aborts only the
+	   * row's top operation, the OOS items before it included. */
+	  error_code = locator_repl_check_metadata (thread_p, &obj->class_oid, &key_value, metadata, metadata_length,
+						    &rkey_btid);
 	}
       if (error_code == NO_ERROR)
 	{
@@ -10781,7 +10852,8 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
 						    class_oid,
 						    &thread_p->oos_oids[i].oid,
 						    LOG_REPLICATION_DATA,
-						    oos_repl_rcvindex, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL);
+						    oos_repl_rcvindex, key_dbvalue, index, NULL,
+						    REPL_INFO_TYPE_RBR_NORMAL);
 		      if (error_code != NO_ERROR)
 			{
 			  assert (er_errid () != NO_ERROR);
@@ -10794,7 +10866,7 @@ locator_add_or_remove_index_internal (THREAD_ENTRY * thread_p, RECDES * recdes, 
 		repl_log_insert (thread_p, class_oid, inst_oid,
 				 datayn ? LOG_REPLICATION_DATA : LOG_REPLICATION_STATEMENT,
 				 is_insert ? RVREPL_DATA_INSERT : RVREPL_DATA_DELETE, key_dbvalue,
-				 index, REPL_INFO_TYPE_RBR_NORMAL);
+				 index, is_insert ? index_attrinfo.last_classrepr : NULL, REPL_INFO_TYPE_RBR_NORMAL);
 	      replicated = true;
 	    }
 	}
@@ -11618,7 +11690,8 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 	      error_code =
 		repl_log_insert (thread_p, class_oid, &thread_p->oos_oids[i].oid, LOG_REPLICATION_DATA,
 				 oos_repl_rcvindex, new_key,
-				 &new_attrinfo->last_classrepr->indexes[rk_btid_index], REPL_INFO_TYPE_RBR_NORMAL);
+				 &new_attrinfo->last_classrepr->indexes[rk_btid_index], NULL,
+				 REPL_INFO_TYPE_RBR_NORMAL);
 	      if (error_code != NO_ERROR)
 		{
 		  assert (er_errid () != NO_ERROR);
@@ -11635,7 +11708,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 
       error_code =
 	repl_log_insert (thread_p, class_oid, oid, LOG_REPLICATION_DATA, RVREPL_DATA_UPDATE, repl_old_key,
-			 &new_attrinfo->last_classrepr->indexes[rk_btid_index],
+			 &new_attrinfo->last_classrepr->indexes[rk_btid_index], new_attrinfo->last_classrepr,
 			 (REPL_INFO_TYPE) repl_info->repl_info_type);
 
       if (free_old_key)

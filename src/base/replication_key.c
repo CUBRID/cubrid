@@ -160,6 +160,35 @@ repl_key_invalid (void)
 }
 
 /*
+ * repl_key_put_domain() - append a domain packed with its length, without cache index or class OIDs
+ *   return: true on success, false on error (er_set)
+ *   b(in/out): output buffer
+ *   domain(in): domain to serialize
+ */
+static bool
+repl_key_put_domain (repl_key_buffer * b, TP_DOMAIN * domain)
+{
+  TP_DOMAIN full_domain = *domain;
+  full_domain.built_in_index = 0;
+  int domain_length = or_packed_domain_size (&full_domain, 0);
+
+  if (domain_length <= 0 || !repl_key_put_int (b, domain_length) || !repl_key_buffer_reserve_space (b, domain_length))
+    {
+      return false;
+    }
+
+  char *end = or_pack_domain (b->data + b->length, &full_domain, 0, 0);
+  if (end == NULL || end != b->data + b->length + domain_length)
+    {
+      repl_key_invalid ();
+      return false;
+    }
+
+  b->length += domain_length;
+  return true;
+}
+
+/*
  * repl_key_pack() - serialize the chosen constraint and its ordered RK columns
  *   return: NO_ERROR or an error code
  *   name(in): constraint name
@@ -209,24 +238,70 @@ repl_key_pack (const char *name, int type, int count, const REPL_KEY_COLUMN * co
 	  goto error;
 	}
 
-      TP_DOMAIN full_domain = *domain;
-      full_domain.built_in_index = 0;
-      int domain_length = or_packed_domain_size (&full_domain, 0);
-
-      if (domain_length <= 0 || !repl_key_put_int (&b, domain_length)
-	  || !repl_key_buffer_reserve_space (&b, domain_length))
+      if (!repl_key_put_domain (&b, domain))
 	{
 	  goto error;
 	}
+    }
 
-      char *end = or_pack_domain (b.data + b.length, &full_domain, 0, 0);
-      if (end == NULL || end != b.data + b.length + domain_length)
+  *data = b.data;
+  *length = b.length;
+  return NO_ERROR;
+error:
+  if (b.data != NULL)
+    {
+      free_and_init (b.data);
+    }
+
+  int error = er_errid ();
+  return error != NO_ERROR ? error : repl_key_invalid ();
+}
+
+/*
+ * repl_layout_pack() - serialize the column layout a row image of one representation is read in
+ *   return: NO_ERROR or an error code
+ *   fixed_length(in): total size of the fixed width attributes
+ *   n_variable(in): number of variable width attributes
+ *   count(in): number of attributes
+ *   columns(in): attributes in their storage order
+ *   data(out): allocated descriptor owned by the caller
+ *   length(out): descriptor length in bytes
+ * Note: Like the RK descriptor, it names each column by its id and name, which an HA pair shares, and describes an
+ *	 OBJECT column by its type alone, as its class OID differs per node.
+ */
+int
+repl_layout_pack (int fixed_length, int n_variable, int count, const REPL_LAYOUT_COLUMN * columns, char **data,
+		  int *length)
+{
+  repl_key_buffer b = { NULL, 0, 0 };
+  *data = NULL;
+  *length = 0;
+
+  if (count < 0 || (count > 0 && columns == NULL))
+    {
+      return repl_key_invalid ();
+    }
+
+  if (!repl_key_put_int (&b, fixed_length) || !repl_key_put_int (&b, n_variable) || !repl_key_put_int (&b, count))
+    {
+      goto error;
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      const REPL_LAYOUT_COLUMN *c = &columns[i];
+
+      if (c->domain == NULL)
 	{
 	  repl_key_invalid ();
 	  goto error;
 	}
 
-      b.length += domain_length;
+      if (!repl_key_put_int (&b, c->id) || !repl_key_put_name (&b, c->name) || !repl_key_put_int (&b, c->is_fixed != 0)
+	  || !repl_key_put_int (&b, c->location) || !repl_key_put_domain (&b, c->domain))
+	{
+	  goto error;
+	}
     }
 
   *data = b.data;
@@ -304,7 +379,8 @@ repl_key_get_name (repl_key_reader * r, const char **name)
  *   length(in): payload length in bytes
  *   class_name, key, metadata(out): pointers into data; do not free. metadata is NULL with a zero length
  *                                    for a row log written before the RK digest was logged
- *   key_length, metadata_length(out): lengths of the corresponding fields
+ *   key_length, metadata_length(out): lengths of the corresponding fields; metadata is the RK digest, followed by
+ *                                     the layout digest when metadata_length is REPL_ROW_METADATA_SIZE
  */
 bool
 repl_key_unpack_log (const char *data, int length, const char **class_name, const char **key, int *key_length,
@@ -373,7 +449,7 @@ repl_key_unpack_log (const char *data, int length, const char **class_name, cons
     }
 
   /* a _db_serial write-back appends its prior value after the digest, so the digest need not end the log */
-  if (!repl_key_get_int (&r, metadata_length) || *metadata_length != REPL_KEY_DIGEST_SIZE
+  if (!repl_key_get_int (&r, metadata_length) || !REPL_METADATA_LENGTH_IS_VALID (*metadata_length)
       || *metadata_length > r.remaining)
     {
       return false;

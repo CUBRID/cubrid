@@ -89,9 +89,16 @@ repl_data_insert_log_dump (FILE * fp, int length, void *data)
     }
   else
     {
-      repl_key_describe_digest (metadata, metadata_length, description, sizeof (description));
+      repl_key_describe_digest (metadata, REPL_KEY_DIGEST_SIZE, description, sizeof (description));
     }
-  fprintf (fp, "      class_name: %s\n      RK: %s\n      key_value: ", class_name, description);
+  fprintf (fp, "      class_name: %s\n      RK: %s\n", class_name, description);
+  if (metadata_length == REPL_ROW_METADATA_SIZE)
+    {
+      repl_key_describe_digest (metadata + REPL_KEY_DIGEST_SIZE, REPL_LAYOUT_DIGEST_SIZE, description,
+				sizeof (description));
+      fprintf (fp, "      layout: %s\n", description);
+    }
+  fprintf (fp, "      key_value: ");
   db_value_print (&key);
   pr_clear_value (&key);
   fprintf (fp, "\n");
@@ -380,6 +387,73 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
 }
 
 /*
+ * repl_get_layout_digest() - digest of the column layout of a class representation, computed once per representation
+ *   return: NO_ERROR or an error code
+ *   rep(in): representation a row image is written in
+ *   digest(out): REPL_LAYOUT_DIGEST_SIZE bytes
+ *
+ * Note: the slave stamps a replicated row image with its own latest representation id and reads it in that layout,
+ *	 so it applies the image only if its layout digest is this one (CBRD-28300).
+ */
+int
+repl_get_layout_digest (const OR_CLASSREP * rep, char *digest)
+{
+  // *INDENT-OFF*
+  static_assert (REPL_LAYOUT_DIGEST_SIZE == sizeof (UINT64), "the layout digest must fit in the cached word");
+  // *INDENT-ON*
+
+  UINT64 cached = rep->repl_layout_digest.load ();
+  if (cached != 0)
+    {
+      memcpy (digest, &cached, REPL_LAYOUT_DIGEST_SIZE);
+      return NO_ERROR;
+    }
+
+  REPL_LAYOUT_COLUMN *columns = NULL;
+  if (rep->n_attributes > 0)
+    {
+      columns = (REPL_LAYOUT_COLUMN *) calloc (rep->n_attributes, sizeof (*columns));
+      if (columns == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) rep->n_attributes * sizeof (*columns));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+    }
+
+  for (int i = 0; i < rep->n_attributes; i++)
+    {
+      const OR_ATTRIBUTE *a = &rep->attributes[i];
+      columns[i].id = a->id;
+      columns[i].name = a->name;
+      columns[i].domain = a->domain;
+      columns[i].is_fixed = a->is_fixed;
+      columns[i].location = a->location;
+    }
+
+  char *data = NULL;
+  int length = 0;
+  int error = repl_layout_pack (rep->fixed_length, rep->n_variable, rep->n_attributes, columns, &data, &length);
+  if (columns != NULL)
+    {
+      free_and_init (columns);
+    }
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  repl_key_digest (data, length, digest);
+  free_and_init (data);
+
+  /* threads that race here compute the same value, so the last store wins harmlessly */
+  memcpy (&cached, digest, REPL_LAYOUT_DIGEST_SIZE);
+  rep->repl_layout_digest.store (cached);
+
+  return NO_ERROR;
+}
+
+/*
  * repl_log_insert_internal - insert a replication info to the transaction descriptor
  *
  * return: NO_ERROR or error code
@@ -398,7 +472,8 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
 static int
 repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
 			  LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index,
-			  REPL_INFO_TYPE repl_info, DB_VALUE * prior_dbvalue, bool serial_issue)
+			  const OR_CLASSREP * image_rep, REPL_INFO_TYPE repl_info, DB_VALUE * prior_dbvalue,
+			  bool serial_issue)
 {
   int tran_index;
   LOG_TDES *tdes;
@@ -471,8 +546,8 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
     {
       char *ptr_to_packed_key_value_size = NULL;
       int packed_key_len = 0;
-      int metadata_length = REPL_KEY_DIGEST_SIZE;
-      char key_digest[REPL_KEY_DIGEST_SIZE];
+      int metadata_length = image_rep != NULL ? REPL_ROW_METADATA_SIZE : REPL_KEY_DIGEST_SIZE;
+      char metadata[REPL_ROW_METADATA_SIZE];
       char *ptr_to_packed_prior_value_size = NULL;
       int packed_prior_len = 0;
 
@@ -500,7 +575,12 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 
       /* the row log carries the digest of the descriptor, not the descriptor: the slave only needs to know
        * whether its own descriptor is the same one */
-      error = repl_get_key_digest (index, key_digest);
+      error = repl_get_key_digest (index, metadata);
+      if (error == NO_ERROR && image_rep != NULL)
+	{
+	  /* digested now, while the caller still holds the representation: the record waits for the commit */
+	  error = repl_get_layout_digest (image_rep, metadata + REPL_KEY_DIGEST_SIZE);
+	}
       if (error != NO_ERROR)
 	{
 	  free_and_init (class_name);
@@ -544,7 +624,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       ptr = or_pack_string_with_length (ptr, class_name, strlen);
       ptr = or_pack_mem_value (ptr, key_dbvalue, &packed_key_len);
       ptr = or_pack_int (ptr, metadata_length);
-      memcpy (ptr, key_digest, metadata_length);
+      memcpy (ptr, metadata, metadata_length);
       ptr += metadata_length;
 
       /* fill the length of disk image of pk */
@@ -681,12 +761,15 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
  *   rcvindex(in): recovery index (INSERT or DELETE or UPDATE)
  *   key_dbvalue(in): Primary Key value
  *   index(in): RK index whose digest is logged after the key value
+ *   image_rep(in): representation of the row image the slave applies, whose layout digest is logged after the RK
+ *		    digest; NULL for a row log without a row image (DELETE, OOS item)
  */
 int
 repl_log_insert (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
-		 LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index, REPL_INFO_TYPE repl_info)
+		 LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index, const OR_CLASSREP * image_rep,
+		 REPL_INFO_TYPE repl_info)
 {
-  return repl_log_insert_internal (thread_p, class_oid, inst_oid, log_type, rcvindex, key_dbvalue, index,
+  return repl_log_insert_internal (thread_p, class_oid, inst_oid, log_type, rcvindex, key_dbvalue, index, image_rep,
 				   repl_info, NULL, false);
 }
 
@@ -719,7 +802,7 @@ repl_log_insert_serial_write_back (THREAD_ENTRY * thread_p, const OID * serial_o
   tdes->suppress_replication = 0;
 
   error = repl_log_insert_internal (thread_p, oid_Serial_class_oid, serial_oidp, LOG_REPLICATION_DATA,
-				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL,
+				    RVREPL_DATA_UPDATE, key_dbvalue, index, NULL, REPL_INFO_TYPE_RBR_NORMAL,
 				    prior_dbvalue, false);
   if (error == NO_ERROR)
     {
@@ -750,7 +833,8 @@ repl_log_insert_serial_issue (THREAD_ENTRY * thread_p, const OID * serial_class_
   int error;
 
   error = repl_log_insert_internal (thread_p, serial_class_oidp, serial_oidp, LOG_REPLICATION_DATA,
-				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL, NULL, true);
+				    RVREPL_DATA_UPDATE, key_dbvalue, index, NULL, REPL_INFO_TYPE_RBR_NORMAL, NULL,
+				    true);
   if (error == NO_ERROR)
     {
       error = repl_add_update_lsa (thread_p, serial_oidp);
