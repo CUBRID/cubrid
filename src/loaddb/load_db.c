@@ -24,11 +24,13 @@
 
 #include "chartype.h"
 #include "db.h"
+#include "db_session.h"
 #include "load_object.h"
 #if defined (SA_MODE)
 #include "load_sa_loader.hpp"
 #endif // SA_MODE
 #include "network_interface_cl.h"
+#include "parser.h"
 #include "porting.h"
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
@@ -1124,12 +1126,14 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
       client_type = db_get_client_type ();
 
+      CUBRID_STMT_TYPE statement_type = CUBRID_STMT_NONE;
+
       stmt_cnt = db_parse_one_statement (session);
       if (stmt_cnt > 0)
 	{
 	  assert (stmt_cnt == 1);
 
-	  CUBRID_STMT_TYPE statement_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_cnt);
+	  statement_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_cnt);
 	  if (client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2
 	      || client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_4)
 	    {
@@ -1189,6 +1193,17 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 		  logddl_set_file_line (line + base_line);
 		}
 	      while (session_error);
+	    }
+	  if (skipped_trigger_cnt != NULL && stmt_cnt > 0 && statement_type == CUBRID_STMT_CREATE_TRIGGER
+	      && er_errid () != NO_ERROR && !ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ())
+	      && er_errid () != ER_INTERRUPTED && db_Connect_status == DB_CONNECTION_STATUS_CONNECTED)
+	    {
+	      /* a trigger that does not compile, such as one whose remote server is dropped, is skipped as well.
+	       * The errors are forgotten, or the next statement is not parsed. */
+	      pt_reset_error (session->parser);
+	      (*skipped_trigger_cnt)++;
+	      error = NO_ERROR;
+	      continue;
 	    }
 	  db_close_session (session);
 	  break;
