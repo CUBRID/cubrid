@@ -623,11 +623,13 @@ css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, ch
 }
 
 /*
- * css_process_shutdown_reviving_server()
+ * css_process_shutdown_reviving_server() - stop a server that the server monitor revives
  *   return: none
  *   conn(in)
  *   request_id(in)
- *   server_name(in/out)
+ *   server_name(in)
+ *
+ * Note: The monitor stops reviving the server. If the server has connected to the master, it is also sent a shutdown.
  */
 static void
 css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
@@ -635,43 +637,31 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
 #if !defined(WINDOWS)
   SOCKET_QUEUE_ENTRY *temp;
   char buffer[MASTER_TO_SRV_MSG_SIZE];
-  bool is_registered = false;
 
   if (!auto_Restart_server)
     {
       return;
     }
 
+  /* Queue it before the shutdown, so that the monitor ignores the revive request for the exit of the server.
+   * A server that has not connected yet (being revived) has only its monitor entry removed. */
+  /* *INDENT-OFF* */
+  master_Server_monitor->produce_job (server_monitor::job_type::UNREGISTER_SERVER, -1, "", "", server_name);
+  /* *INDENT-ON* */
+
   /* The caller holds css_Master_socket_anchor_lock, so the shutdown is sent here and not by the server monitor thread.
-   * The monitor thread must not wait for this lock: the main thread joins it while holding the lock
-   * (css_process_shutdown (), and exit () from css_process_kill_master () and css_master_cleanup ()). */
+   * The monitor thread must not wait for this lock: a thread that holds the lock may join it
+   * (css_process_shutdown () and exit () from css_process_kill_master () always do, and exit () from
+   * css_master_cleanup () does when the signal comes while the lock is held). */
   memset (buffer, 0, sizeof (buffer));
   for (temp = css_Master_socket_anchor; temp; temp = temp->next)
     {
       if ((temp->name != NULL) && (strcmp (temp->name, server_name) == 0))
 	{
-	  if (!is_registered)
-	    {
-	      /* queue it before the shutdown, so that the monitor ignores the revive request
-	       * for the exit of the server */
-	      /* *INDENT-OFF* */
-	      master_Server_monitor->produce_job (server_monitor::job_type::UNREGISTER_SERVER, -1, "", "", server_name);
-	      /* *INDENT-ON* */
-	      is_registered = true;
-	    }
-
 	  /* Send a shutdown request to the specified cub_server with a timeout of 0.
 	   * Buffer will be unused in the receiving function (css_process_shutdown_request). */
 	  css_process_start_shutdown (temp, 0, buffer);
 	}
-    }
-
-  if (!is_registered)
-    {
-      /* the server is being revived and has not registered yet. the monitor stops reviving it. */
-      /* *INDENT-OFF* */
-      master_Server_monitor->produce_job (server_monitor::job_type::SHUTDOWN_SERVER, -1, "", "", server_name);
-      /* *INDENT-ON* */
     }
 #endif
 }

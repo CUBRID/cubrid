@@ -319,23 +319,6 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
 }
 void
-server_monitor::shutdown_server (const std::string &server_name)
-{
-  auto entry = m_server_entry_map.find (server_name);
-
-  // The main thread sends the shutdown to a registered server, and queues this job only for a server that has not
-  // registered yet. Do not touch the socket list of the main thread here: the main thread may join this thread while
-  // holding css_Master_socket_anchor_lock.
-  if (entry != m_server_entry_map.end ())
-    {
-      er_log_debug (ARG_FILE_LINE,
-		    "[Server Monitor] [%s] Server is shutdown. Reviving the server will not be tried. (pid : %d)",
-		    server_name.c_str(), entry->second.get_pid());
-      m_server_entry_map.erase (entry);
-    }
-}
-
-void
 server_monitor::produce_job_internal (job_type job_type, int pid, const std::string &exec_path,
 				      const std::string &args, const std::string &server_name)
 {
@@ -376,9 +359,6 @@ server_monitor::process_job (job &consume_job)
       break;
     case job_type::CONFIRM_REVIVE_SERVER:
       check_server_revived (consume_job.get_server_name(), consume_job.get_pid ());
-      break;
-    case job_type::SHUTDOWN_SERVER:
-      shutdown_server (consume_job.get_server_name());
       break;
     case job_type::JOB_MAX:
     default:
