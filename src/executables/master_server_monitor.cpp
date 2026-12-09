@@ -311,7 +311,8 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
   else if (pid == 0)
     {
-      /* only the descriptors of the master itself: its output already goes to its console log (CBRD-27443) */
+      /* none of the master's descriptors; the output stays the master's (its console log when the master runs in
+       * the background) (CBRD-27443) */
       process_detach_child (&detach_info);
       execv (exec_path.c_str (), argv);
       /* the exec failed. end this copy of cub_master at once, without its atexit handlers or destructors.

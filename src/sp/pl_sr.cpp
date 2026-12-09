@@ -67,12 +67,16 @@ namespace cubpl
   class server_monitor_task;
   struct bootstrap_request;
 
-  /* console log of cub_pl started by a background server, relative to the log directory (CBRD-27443) */
-  static std::string
-  pl_console_name (const std::string &db_name)
+#if !defined (WINDOWS)
+  /* console log of cub_pl started by a background server, relative to the log directory (CBRD-27443); no throwing
+   * string operation, as callers sit under C interfaces */
+  static const char *
+  pl_console_name (char *buf, size_t size, const char *db_name)
   {
-    return "server/" + db_name + "_pl_console.log";
+    snprintf (buf, size, "server/%s_pl_console.log", db_name);
+    return buf;
   }
+#endif
 
   /*********************************************************************
    * server_manager - declaration
@@ -289,11 +293,13 @@ namespace cubpl
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_START_PL_SERVER, 1,
 		m_db_name.c_str ());
 #if !defined (WINDOWS)
-	if (process_is_background ())
+	if (process_get_console_name () != NULL)
 	  {
 	    /* the server is not ready yet, so this still reaches whoever started it (CBRD-27443) */
+	    char console_name[PATH_MAX];
 	    char path[PATH_MAX];
-	    (void) process_console_path (path, sizeof (path), pl_console_name (m_db_name).c_str ());
+	    (void) process_console_path (path, sizeof (path), pl_console_name (console_name, sizeof (console_name),
+					 m_db_name.c_str ()));
 	    fprintf (stderr, "See %s for the output of cub_pl.\n", path);
 	  }
 #endif
@@ -385,9 +391,10 @@ namespace cubpl
 	/* cub_pl outlives the command that started the server, so it must not keep that command's descriptors. the
 	 * server starts it before it is ready, so a background server gives it a console log from the start
 	 * (CBRD-27443). */
-	std::string console_name = pl_console_name (m_db_name);
+	char console_name[PATH_MAX];
 	int pid = create_background_process (m_executable_path.c_str (), m_argv,
-					     process_is_background () ? console_name.c_str () : nullptr);
+					     process_get_console_name () != NULL
+					     ? pl_console_name (console_name, sizeof (console_name), m_db_name.c_str ()) : nullptr);
 	(void) status;
 #endif
 	if (pid > 1) // parent

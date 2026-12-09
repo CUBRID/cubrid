@@ -88,7 +88,6 @@
 #include <time.h>
 #if !defined (WINDOWS)
 #include <unistd.h>
-#include <sys/wait.h>
 #include "process_util.h"
 #endif /* !WINDOWS */
 
@@ -479,7 +478,8 @@ er_event_open (const char *command)
 
 /*
  * er_event_close () - close the pipe to the event handler
- *   wait_child(in): wait for the handler to exit (as pclose); otherwise only reap it if it has already exited
+ *   wait_child(in): wait for the handler to exit (as pclose); otherwise only close the stream (Windows only: on
+ *                   Linux the handler is always waited for, as fclose of a popen stream did, so it leaves no zombie)
  */
 static void
 er_event_close (bool wait_child)
@@ -494,18 +494,8 @@ er_event_close (bool wait_child)
       fclose (er_Event_pipe);
     }
 #else /* WINDOWS */
-  if (wait_child)
-    {
-      (void) process_close_write_pipe (er_Event_pipe, er_Event_pid);
-    }
-  else
-    {
-      fclose (er_Event_pipe);
-      if (er_Event_pid > 0)
-	{
-	  (void) waitpid ((pid_t) er_Event_pid, NULL, WNOHANG);
-	}
-    }
+  (void) wait_child;
+  (void) process_close_write_pipe (er_Event_pipe, er_Event_pid);
   er_Event_pid = -1;
 #endif /* WINDOWS */
   er_Event_pipe = NULL;

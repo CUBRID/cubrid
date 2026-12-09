@@ -797,7 +797,7 @@ admin_restart_cmd (int master_shm_id, const char *broker, int as_index)
 #else /* WINDOWS */
   /* the process outlives the command that starts it: none of its descriptors (CBRD-27443) */
   PROCESS_DETACH_INFO detach_info;
-  broker_detach_prepare (&detach_info, broker);
+  broker_detach_prepare (&detach_info, shm_br->br_info[br_index].name);
   pid = fork ();
   if (pid < 0)
     {

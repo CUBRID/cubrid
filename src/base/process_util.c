@@ -456,14 +456,19 @@ terminate_process (int pid)
 }
 
 #if !defined(WINDOWS)
-/* a console log larger than this is moved to <name>.old when a process opens it */
+/* a console log larger than this is moved to <name>.old when a process that writes to it starts */
 #define PROCESS_CONSOLE_LOG_MAX_SIZE (16 * 1024 * 1024)
+
+/* the last fallback of process_close_from () closes descriptors below this when the limit of open files is higher
+ * (or unlimited), so that it ends in time */
+#define PROCESS_CLOSE_FALLBACK_MAX (1024 * 1024)
 
 /* console log of this process relative to the log directory, when it was started in the background */
 static char process_Console_name[PATH_MAX] = "";
 
 static void process_close_from (unsigned int first, unsigned int limit);
-static int process_open_console (const char *path);
+static void process_prepare_console (const char *path);
+static void process_dup_console (const char *path);
 static void process_null_stdio (void);
 
 /*
@@ -489,16 +494,89 @@ process_detach_prepare (PROCESS_DETACH_INFO * info, const char *console_name)
 {
   struct rlimit limit;
 
-  info->fd_limit = INT_MAX;
-  if (getrlimit (RLIMIT_NOFILE, &limit) == 0 && limit.rlim_max != RLIM_INFINITY && limit.rlim_max < INT_MAX)
+  info->fd_limit = PROCESS_CLOSE_FALLBACK_MAX;
+  if (getrlimit (RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY
+      && limit.rlim_cur < PROCESS_CLOSE_FALLBACK_MAX)
     {
-      info->fd_limit = (unsigned int) limit.rlim_max;
+      info->fd_limit = (unsigned int) limit.rlim_cur;
     }
 
   info->console_path[0] = '\0';
   if (console_name != NULL)
     {
       (void) process_console_path (info->console_path, sizeof (info->console_path), console_name);
+      process_prepare_console (info->console_path);
+    }
+}
+
+/*
+ * process_prepare_console () - make a console log ready for a process that starts writing to it
+ *   path(in): console log
+ *
+ * Note: not in a child between fork and exec. Creates the missing directories, keeps one older file when the log is
+ *       too large, and tells the caller on its standard error when the log cannot be written (the output of the
+ *       process is then dropped).
+ */
+static void
+process_prepare_console (const char *path)
+{
+  char dir[PATH_MAX];
+  char old_path[PATH_MAX];
+  struct stat st;
+  char *slash;
+  int fd;
+
+  if (snprintf (dir, sizeof (dir), "%s", path) < (int) sizeof (dir))
+    {
+      for (slash = strchr (dir + 1, '/'); slash != NULL; slash = strchr (slash + 1, '/'))
+	{
+	  *slash = '\0';
+	  (void) mkdir (dir, 0755);
+	  *slash = '/';
+	}
+    }
+
+  if (stat (path, &st) == 0 && st.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE)
+    {
+      if (snprintf (old_path, sizeof (old_path), "%s.old", path) < (int) sizeof (old_path))
+	{
+	  (void) rename (path, old_path);
+	}
+    }
+
+  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0)
+    {
+      fprintf (stderr, "cannot open the console log %s: %s\n", path, strerror (errno));
+      return;
+    }
+  (void) close (fd);
+}
+
+/*
+ * process_dup_console () - make a console log the standard output and error
+ *   path(in): console log
+ *
+ * Note: async-signal-safe. When the log cannot be opened the output goes to /dev/null, never to what was inherited.
+ */
+static void
+process_dup_console (const char *path)
+{
+  int fd;
+
+  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0)
+    {
+      fd = open ("/dev/null", O_WRONLY);
+    }
+  if (fd >= 0)
+    {
+      (void) dup2 (fd, STDOUT_FILENO);
+      (void) dup2 (fd, STDERR_FILENO);
+      if (fd > STDERR_FILENO)
+	{
+	  (void) close (fd);
+	}
     }
 }
 
@@ -530,20 +608,7 @@ process_detach_child (const PROCESS_DETACH_INFO * info)
 
   if (info->console_path[0] != '\0')
     {
-      fd = open (info->console_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-      if (fd < 0)
-	{
-	  fd = open ("/dev/null", O_WRONLY);
-	}
-      if (fd >= 0)
-	{
-	  (void) dup2 (fd, STDOUT_FILENO);
-	  (void) dup2 (fd, STDERR_FILENO);
-	  if (fd > STDERR_FILENO)
-	    {
-	      (void) close (fd);
-	    }
-	}
+      process_dup_console (info->console_path);
     }
 
   process_close_from (STDERR_FILENO + 1, info->fd_limit);
@@ -552,7 +617,7 @@ process_detach_child (const PROCESS_DETACH_INFO * info)
 /*
  * process_close_from () - close every descriptor from first
  *   first(in): lowest descriptor to close
- *   limit(in): hard limit of open files, for the last fallback
+ *   limit(in): limit of open files, for the last fallback
  *
  * Note: async-signal-safe: raw system calls and stack storage only.
  */
@@ -576,6 +641,7 @@ process_close_from (unsigned int first, unsigned int limit)
       char entries[4096] __attribute__ ((aligned (8)));
       long length;
       bool closed_any = true;
+      bool listed_all = false;
 
       /* closing while listing may skip entries, so list again until a pass closes nothing */
       while (closed_any)
@@ -617,9 +683,10 @@ process_close_from (unsigned int first, unsigned int limit)
 	    {
 	      break;
 	    }
+	  listed_all = !closed_any;
 	}
       (void) close (dir_fd);
-      if (!closed_any)
+      if (listed_all)
 	{
 	  return;
 	}
@@ -670,14 +737,19 @@ process_is_background (void)
  * process_set_console_name () - name the console log of this process, when it was started in the background
  *   console_name(in): console log relative to the log directory
  *
- * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler).
+ * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler):
+ *       the log is made ready here, so that the children and this process write to the same file.
  */
 void
 process_set_console_name (const char *console_name)
 {
+  char path[PATH_MAX];
+
   if (process_is_background ())
     {
       snprintf (process_Console_name, sizeof (process_Console_name), "%s", console_name);
+      (void) process_console_path (path, sizeof (path), process_Console_name);
+      process_prepare_console (path);
     }
 }
 
@@ -688,28 +760,6 @@ const char *
 process_get_console_name (void)
 {
   return process_Console_name[0] != '\0' ? process_Console_name : NULL;
-}
-
-/*
- * process_open_console () - open a console log for appending, keeping one older file
- *   return: descriptor, or -1
- *   path(in): console log
- */
-static int
-process_open_console (const char *path)
-{
-  struct stat st;
-  char old_path[PATH_MAX];
-
-  if (stat (path, &st) == 0 && st.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE)
-    {
-      if (snprintf (old_path, sizeof (old_path), "%s.old", path) < (int) sizeof (old_path))
-	{
-	  (void) rename (path, old_path);
-	}
-    }
-
-  return open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
 }
 
 /*
@@ -736,7 +786,7 @@ process_redirect_console (void)
   fflush (stdout);
   fflush (stderr);
 
-  fd = process_open_console (path);
+  fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0)
     {
       error = ER_FAILED;
@@ -783,7 +833,8 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
 
   process_detach_prepare (&info, console_name);
 
-  if (pipe (ends) != 0)
+  /* close-on-exec at once, so that no child another thread starts meanwhile keeps an end */
+  if (pipe2 (ends, O_CLOEXEC) != 0)
     {
       return NULL;
     }
@@ -798,25 +849,32 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
 
   if (pid == 0)
     {
-      if (dup2 (ends[0], STDIN_FILENO) < 0)
+      /* keep the read end as standard input; process_detach_child would replace it with /dev/null */
+      if (ends[0] == STDIN_FILENO)
+	{
+	  if (fcntl (STDIN_FILENO, F_SETFD, 0) < 0)
+	    {
+	      _exit (127);
+	    }
+	}
+      else if (dup2 (ends[0], STDIN_FILENO) < 0)
 	{
 	  _exit (127);
 	}
-      /* keep the read end as standard input; process_detach_child would replace it with /dev/null */
+      /* an end that took a closed standard descriptor must not stay there: the write end would keep the child
+       * from ever seeing EOF */
+      if (ends[0] != STDIN_FILENO && ends[0] <= STDERR_FILENO)
+	{
+	  (void) close (ends[0]);
+	}
+      if (ends[1] <= STDERR_FILENO)
+	{
+	  (void) close (ends[1]);
+	}
       process_null_stdio ();
       if (info.console_path[0] != '\0')
 	{
-	  int fd = open (info.console_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-
-	  if (fd >= 0)
-	    {
-	      (void) dup2 (fd, STDOUT_FILENO);
-	      (void) dup2 (fd, STDERR_FILENO);
-	      if (fd > STDERR_FILENO)
-		{
-		  (void) close (fd);
-		}
-	    }
+	  process_dup_console (info.console_path);
 	}
       process_close_from (STDERR_FILENO + 1, info.fd_limit);
       execl ("/bin/sh", "sh", "-c", command, (char *) NULL);
@@ -824,7 +882,6 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
     }
 
   (void) close (ends[0]);
-  (void) fcntl (ends[1], F_SETFD, FD_CLOEXEC);
   fp = fdopen (ends[1], "w");
   if (fp == NULL)
     {

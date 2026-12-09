@@ -335,14 +335,18 @@ run_child (const char *appl_name)
 /*
  * broker_detach_prepare () - prepare process_detach_child () for a broker process
  *   info(out): for the child
- *   broker_name(in): broker whose console log gets the output of the child
+ *   broker_name(in): broker (or gateway) whose console log gets the output of the child
  */
 void
 broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name)
 {
   char console_name[PATH_MAX];
 
+#if defined (FOR_ODBC_GATEWAY)
+  snprintf (console_name, sizeof (console_name), "gateway/%s_console.log", broker_name);
+#else
   snprintf (console_name, sizeof (console_name), "broker/%s_console.log", broker_name);
+#endif
   process_detach_prepare (info, console_name);
 }
 #endif /* !WINDOWS */

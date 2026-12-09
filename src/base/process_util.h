@@ -48,7 +48,7 @@ EXPORT_IMPORT void terminate_process (const int pid);
 typedef struct process_detach_info PROCESS_DETACH_INFO;
 struct process_detach_info
 {
-  unsigned int fd_limit;	/* hard limit of open files, read before fork */
+  unsigned int fd_limit;	/* limit of open files (capped), read before fork */
   char console_path[PATH_MAX];	/* standard output and error of the child; empty keeps them */
 };
 
