@@ -194,8 +194,12 @@ la_pending_release_routable (bool (*route) (const LA_TASK *task, int *worker), b
     {
       next = cur->next;
 
+      /* CBRD-28762: a task that needs one unit and the units up to gap_lsa passes over the units between them */
       if (first_left != NULL && !LSA_ISNULL (&cur->task.dependency_lsa)
-	  && LSA_GE (&cur->task.dependency_lsa, first_left))
+	  && (cur->task.dependency_exact
+	      ? ((!LSA_ISNULL (&cur->task.gap_lsa) && LSA_GE (&cur->task.gap_lsa, first_left))
+		 || LSA_EQ (&cur->task.dependency_lsa, first_left))
+	      : LSA_GE (&cur->task.dependency_lsa, first_left)))
 	{
 	  *behind_parked = true;
 	  prev = cur;
@@ -348,7 +352,7 @@ la_pending_take_out (LA_PENDING_NODE *prev, LA_PENDING_NODE *cur)
 static void
 la_pending_note_ready (LA_TASK *task)
 {
-  if (task->ready_ns == 0 && la_gate_is_satisfied (&task->dependency_lsa))
+  if (task->ready_ns == 0 && la_gate_is_satisfied (&task->dependency_lsa, LA_TASK_GAP_LSA (task)))
     {
       task->ready_ns = la_monotonic_now_ns ();
     }

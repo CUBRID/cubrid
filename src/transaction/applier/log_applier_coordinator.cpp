@@ -809,7 +809,7 @@ la_coordinator_route (const LA_TASK *task, int *worker)
   assert (la_Coordinator_config.worker_count > 1);
 
   la_Coordinator_route_full_worker = -1;
-  route = la_gate_route (&task->dependency_lsa, worker, &wait_reason);
+  route = la_gate_route (&task->dependency_lsa, worker, &wait_reason, LA_TASK_GAP_LSA (task));
   if (route == LA_GATE_ROUTE_WORKER)
     {
       if (!la_coordinator_queue_has_room (*worker))
@@ -1042,7 +1042,7 @@ la_coordinator_complete_without_task (const LOG_LSA *lsa)
       return error;
     }
 
-  la_gate_mark_completed (lsa);
+  la_gate_mark_without_task (lsa);
   la_gate_advance_frontier ();
 
   LA_WSET_TRACE (1, "coordinator complete_without_task lsa=%lld|%d\n",
@@ -1320,6 +1320,7 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
   LSA_COPY (&dependency_lsa, &task->dependency_lsa);
   if (la_gate_bound_dependency (&task->dependency_lsa))
     {
+      task->dependency_exact = false;
       LA_WSET_TRACE (1, "coordinator label lowered trid=%d commit_lsa=%lld|%d label=%lld|%d "
 		     "dependency=%lld|%d\n",
 		     task->tranid, LSA_AS_ARGS (&task->commit_lsa),
@@ -1384,7 +1385,7 @@ la_coordinator_submit_task (LA_TASK *task, bool commit_order)
       return error;
     }
 
-  dependency_ready = la_gate_is_satisfied (&task->dependency_lsa);
+  dependency_ready = la_gate_is_satisfied (&task->dependency_lsa, LA_TASK_GAP_LSA (task));
   if (dependency_ready)
     {
       task->ready_ns = la_monotonic_now_ns ();

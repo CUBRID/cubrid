@@ -795,7 +795,7 @@ static void la_clear_all_repl_lists (void);
 
 static int la_set_repl_log (LOG_PAGE * log_pgptr, int log_type, int tranid, LOG_LSA * lsa);
 static time_t la_retrieve_eot_time (LOG_PAGE * pgptr, LOG_LSA * lsa, int *error);
-static int la_get_wset_label (LOG_PAGE * pgptr, LOG_LSA * lsa, LOG_LSA * dependency_lsa);
+static int la_get_wset_label (LOG_PAGE * pgptr, LOG_LSA * lsa, LOG_LSA * dependency_lsa, LOG_LSA * gap_lsa);
 static int la_get_raw_offset_internal (OR_BUF * buf, int *error, int offset_size);
 static int la_cache_oos_value (const OID * head_oid, const char *payload, int payload_length);
 static LA_OOS_CACHE_ENTRY *la_lookup_oos_value (const OID * head_oid);
@@ -6900,7 +6900,7 @@ bridge_la_oos_cache_count (void)
  *   Reads the data header that follows the record header, as la_retrieve_eot_time() does.
  */
 static int
-la_get_wset_label (LOG_PAGE * pgptr, LOG_LSA * lsa, LOG_LSA * dependency_lsa)
+la_get_wset_label (LOG_PAGE * pgptr, LOG_LSA * lsa, LOG_LSA * dependency_lsa, LOG_LSA * gap_lsa)
 {
   int error = NO_ERROR;
   LOG_REC_WSET_LABEL *wset_label;
@@ -6909,6 +6909,7 @@ la_get_wset_label (LOG_PAGE * pgptr, LOG_LSA * lsa, LOG_LSA * dependency_lsa)
   LOG_PAGE *pg;
 
   LSA_SET_NULL (dependency_lsa);
+  LSA_SET_NULL (gap_lsa);
 
   pageid = lsa->pageid;
   offset = DB_SIZEOF (LOG_RECORD_HEADER) + lsa->offset;
@@ -6928,6 +6929,7 @@ la_get_wset_label (LOG_PAGE * pgptr, LOG_LSA * lsa, LOG_LSA * dependency_lsa)
 
   wset_label = (LOG_REC_WSET_LABEL *) ((char *) pg->area + offset);
   LSA_COPY (dependency_lsa, &wset_label->dependency_lsa);
+  LSA_COPY (gap_lsa, &wset_label->gap_lsa);
 
   return NO_ERROR;
 }
@@ -10729,7 +10731,7 @@ la_coordinator_process_sysop_end (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG
 	  task.has_statement = fragment->has_statement;
 	  if (labeled)
 	    {
-	      (void) la_wset_label_take (lrec->trid, &task.dependency_lsa);
+	      (void) la_wset_label_take (lrec->trid, &task.dependency_lsa, &task.gap_lsa, &task.dependency_exact);
 	    }
 	  else
 	    {
@@ -10833,10 +10835,17 @@ la_coordinator_set_commit_dependency (LA_TASK * task)
   bool has_label;
   LOG_LSA previous_lsa;
 
-  has_label = la_wset_label_take (task->tranid, &task->dependency_lsa);
+  has_label = la_wset_label_take (task->tranid, &task->dependency_lsa, &task->gap_lsa, &task->dependency_exact);
 
   if (task->apply != NULL && !LSA_ISNULL (&task->apply->last_sysop_fragment_lsa))
     {
+      /* CBRD-28762: the own fragment is another predecessor; unless it is the one unit or under the gap-free part,
+       * need every unit up to the dependency */
+      if (task->dependency_exact && !LSA_EQ (&task->apply->last_sysop_fragment_lsa, &task->dependency_lsa)
+	  && (LSA_ISNULL (&task->gap_lsa) || LSA_GT (&task->apply->last_sysop_fragment_lsa, &task->gap_lsa)))
+	{
+	  task->dependency_exact = false;
+	}
       if (LSA_GT (&task->apply->last_sysop_fragment_lsa, &task->dependency_lsa))
 	{
 	  LSA_COPY (&task->dependency_lsa, &task->apply->last_sysop_fragment_lsa);
@@ -11191,14 +11200,15 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
       /* keep the label in the holder; the next LOG_COMMIT or LOG_SYSOP_END of the same trid takes it. */
       {
 	LOG_LSA dependency_lsa;
+	LOG_LSA gap_lsa;
 
-	error = la_get_wset_label (pg_ptr, final, &dependency_lsa);
+	error = la_get_wset_label (pg_ptr, final, &dependency_lsa, &gap_lsa);
 	if (error != NO_ERROR)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "failed to read LOG_DUMMY_WSET_LABEL");
 	    return error;
 	  }
-	la_wset_label_store (lrec->trid, &dependency_lsa);
+	la_wset_label_store (lrec->trid, &dependency_lsa, &gap_lsa);
 	LA_DEBUG_LOG (ARG_FILE_LINE, "coordinator ws_label trid=%d dependency_lsa=%lld|%d at=%lld|%d\n", lrec->trid,
 		      LSA_AS_ARGS (&dependency_lsa), LSA_AS_ARGS (final));
 	LA_WSET_TRACE (2, "coordinator label trid=%d label_lsa=%lld|%d dependency=%lld|%d\n",

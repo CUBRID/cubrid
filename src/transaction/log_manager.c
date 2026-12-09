@@ -4965,6 +4965,7 @@ log_append_repl_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYS
     }
   LOG_REC_WSET_LABEL *label = (LOG_REC_WSET_LABEL *) label_node->data_header;
   LSA_COPY (&label->dependency_lsa, &tdes->wset_dependency_lsa);
+  LSA_COPY (&label->gap_lsa, &tdes->wset_gap_lsa);
   (void) prior_lsa_next_record_with_lock (thread_p, label_node, tdes);
   *sysop_end_lsa_out = prior_lsa_next_record_with_lock (thread_p, end_node, tdes);
   assert (!LSA_ISNULL (sysop_end_lsa_out));
@@ -5154,6 +5155,7 @@ log_append_wset_label_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 
   wset_label = (LOG_REC_WSET_LABEL *) node->data_header;
   LSA_COPY (&wset_label->dependency_lsa, &tdes->wset_dependency_lsa);
+  LSA_COPY (&wset_label->gap_lsa, &tdes->wset_gap_lsa);
 
   (void) prior_lsa_next_record_with_lock (thread_p, node, tdes);
 }
@@ -7510,7 +7512,8 @@ log_dump_record_wset_label (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * lo
   /* Get the DATA HEADER */
   LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (*wset_label), log_lsa, log_page_p);
   wset_label = ((LOG_REC_WSET_LABEL *) ((char *) log_page_p->area + log_lsa->offset));
-  fprintf (out_fp, "  dependency_lsa = %lld|%d\n", LSA_AS_ARGS (&wset_label->dependency_lsa));
+  fprintf (out_fp, "  dependency_lsa = %lld|%d, gap_lsa = %lld|%d\n", LSA_AS_ARGS (&wset_label->dependency_lsa),
+	   LSA_AS_ARGS (&wset_label->gap_lsa));
 
   return log_page_p;
 }

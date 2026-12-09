@@ -54,6 +54,9 @@ wset_order_probe_keys (LOG_TDES *tdes, size_t begin, wset_dependency_candidate *
 
   LSA_SET_NULL (&result->lsa);
   result->from_ref = false;
+  result->has_gap = true;
+  LSA_SET_NULL (&result->write_lsa);
+  LSA_SET_NULL (&result->gap_lsa);
   if (tdes->wset_fallback)
     {
       return;
@@ -61,6 +64,7 @@ wset_order_probe_keys (LOG_TDES *tdes, size_t begin, wset_dependency_candidate *
 
   wset_history_lock_for_probe (&history_start, &prev_commit);
   LSA_COPY (&result->lsa, &history_start);
+  LSA_COPY (&result->gap_lsa, &history_start);
   for (size_t index = begin; index < tdes->wset_entries.size (); index++)
     {
       const LOG_WSET_ENTRY &entry = tdes->wset_entries[index];
@@ -80,6 +84,24 @@ wset_order_probe_keys (LOG_TDES *tdes, size_t begin, wset_dependency_candidate *
 		  tdes->trid, wset_trace_kind_name (entry.kind), (unsigned long long) entry.hash,
 		  LSA_AS_ARGS (&slots.write_lsa), LSA_AS_ARGS (&slots.ref_lsa), LSA_AS_ARGS (&candidate),
 		  candidate_is_ref ? "REF_SLOT" : "WRITE_SLOT");
+      /* CBRD-28762: a WRITE-slot candidate is one earlier unit; a REF slot is the latest of referencers that may run
+       * in parallel, so it stays gap-free, like every WRITE candidate below the latest one */
+      if (!LSA_ISNULL (&candidate))
+	{
+	  if (candidate_is_ref)
+	    {
+	      wset_advance_lsa (&result->gap_lsa, &candidate);
+	    }
+	  else if (LSA_ISNULL (&result->write_lsa) || LSA_GT (&candidate, &result->write_lsa))
+	    {
+	      wset_advance_lsa (&result->gap_lsa, &result->write_lsa);
+	      LSA_COPY (&result->write_lsa, &candidate);
+	    }
+	  else if (LSA_LT (&candidate, &result->write_lsa))
+	    {
+	      wset_advance_lsa (&result->gap_lsa, &candidate);
+	    }
+	}
       if (!LSA_ISNULL (&candidate) && LSA_GT (&candidate, &result->lsa))
 	{
 	  LSA_COPY (&result->lsa, &candidate);
@@ -106,6 +128,8 @@ wset_order_resolve_dependency (LOG_TDES *tdes, const wset_dependency_candidate *
   assert (candidate != NULL);
   assert (dependency_lsa != NULL);
 
+  bool exact = false;
+
   wset_history_get_boundaries (&history_start, &prev_commit);
   if (tdes->wset_fallback)
     {
@@ -118,9 +142,28 @@ wset_order_resolve_dependency (LOG_TDES *tdes, const wset_dependency_candidate *
 	{
 	  LSA_COPY (dependency_lsa, &prev_commit);
 	}
+      /* CBRD-28762: the dependency is one WRITE-slot unit above every other candidate and the floor */
+      exact = (candidate->has_gap && !candidate->from_ref && !LSA_ISNULL (&candidate->write_lsa)
+	       && LSA_EQ (dependency_lsa, &candidate->write_lsa)
+	       && (LSA_ISNULL (&candidate->gap_lsa) || LSA_GT (&candidate->write_lsa, &candidate->gap_lsa)));
     }
 
   wset_advance_lsa (dependency_lsa, &history_start);
+
+  /* CBRD-28762: the gap-free part; equal to the dependency unless only the one unit above it is needed */
+  if (exact)
+    {
+      LSA_COPY (&tdes->wset_gap_lsa, &candidate->gap_lsa);
+      wset_advance_lsa (&tdes->wset_gap_lsa, &history_start);
+      if (!LSA_ISNULL (&tdes->wset_gap_lsa) && !LSA_LT (&tdes->wset_gap_lsa, dependency_lsa))
+	{
+	  LSA_COPY (&tdes->wset_gap_lsa, dependency_lsa);
+	}
+    }
+  else
+    {
+      LSA_COPY (&tdes->wset_gap_lsa, dependency_lsa);
+    }
 
   if (tdes->wset_fallback)
     {
@@ -130,9 +173,10 @@ wset_order_resolve_dependency (LOG_TDES *tdes, const wset_dependency_candidate *
   else
     {
       WSET_TRACE (1,
-		  "DEPENDENCY trid=%d source=%s history_start=%lld|%d prev_commit=%lld|%d dependency=%lld|%d\n",
-		  tdes->trid, candidate->from_ref ? "REF_SLOT" : "WRITE_BOUND",
-		  LSA_AS_ARGS (&history_start), LSA_AS_ARGS (&prev_commit), LSA_AS_ARGS (dependency_lsa));
+		  "DEPENDENCY trid=%d source=%s history_start=%lld|%d prev_commit=%lld|%d dependency=%lld|%d "
+		  "gap=%lld|%d\n", tdes->trid, candidate->from_ref ? "REF_SLOT" : "WRITE_BOUND",
+		  LSA_AS_ARGS (&history_start), LSA_AS_ARGS (&prev_commit), LSA_AS_ARGS (dependency_lsa),
+		  LSA_AS_ARGS (&tdes->wset_gap_lsa));
     }
 }
 
@@ -188,6 +232,7 @@ wset_order_find_sysop_dependency (LOG_TDES *tdes, LOG_LSA *dependency_lsa)
   assert (dependency_lsa != NULL);
 
   wset_history_get_commit_order_dependency (dependency_lsa);
+  LSA_COPY (&tdes->wset_gap_lsa, dependency_lsa);
   WSET_TRACE (1, "DEPENDENCY trid=%d mode=SYSOP_COMMIT_ORDER dependency=%lld|%d\n", tdes->trid,
 	      LSA_AS_ARGS (dependency_lsa));
 }

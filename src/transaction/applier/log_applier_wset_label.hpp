@@ -28,9 +28,11 @@
 
 #include "log_lsa.hpp"
 
-extern void la_wset_label_store (int tranid, const LOG_LSA *dependency_lsa);
+/* gap_lsa (CBRD-28762): LOG_REC_WSET_LABEL.gap_lsa; NULL for a label that needs every unit up to dependency_lsa */
+extern void la_wset_label_store (int tranid, const LOG_LSA *dependency_lsa, const LOG_LSA *gap_lsa = NULL);
 extern bool la_wset_label_matches (int tranid);
-extern bool la_wset_label_take (int tranid, LOG_LSA *dependency_lsa);
+/* exact(out), when not NULL: the label needs only the unit at dependency_lsa and the units up to *gap_lsa */
+extern bool la_wset_label_take (int tranid, LOG_LSA *dependency_lsa, LOG_LSA *gap_lsa = NULL, bool *exact = NULL);
 extern void la_wset_label_reset (void);
 extern bool la_wset_label_sysop_end_keeps_items (bool labeled, bool logical_run_postpone, bool sysop_postpone);
 

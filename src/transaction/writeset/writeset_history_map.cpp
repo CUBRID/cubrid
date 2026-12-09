@@ -66,7 +66,8 @@ wset_history_map::probe (LOG_WSET_HASH hash, LOG_WSET_KIND kind, LOG_WSET_SLOTS 
 }
 
 void
-wset_history_map::publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA &commit_lsa)
+wset_history_map::publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA &commit_lsa,
+			   void (*covered) (const LOG_LSA &prev_write, void *arg), void *arg)
 {
   map_type::accessor acc;
 
@@ -78,6 +79,10 @@ wset_history_map::publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA
 
   if (kind == LOG_WSET_KIND_WRITE)
     {
+      if (covered != NULL)
+	{
+	  covered (acc->second.write_lsa, arg);
+	}
       if (LSA_GT (&commit_lsa, &acc->second.write_lsa))
 	{
 	  LSA_COPY (&acc->second.write_lsa, &commit_lsa);

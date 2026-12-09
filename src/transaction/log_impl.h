@@ -559,6 +559,7 @@ struct log_tdes
 				 * or a key image (locator_wset_fall_back_on_key_error). */
   WSET_FALLBACK_REASON wset_fallback_reason;	/* first fallback cause, counted at commit; statistics only */
   LOG_LSA wset_dependency_lsa;	/* dependency carried by LOG_DUMMY_WSET_LABEL before COMMIT or independent SYSOP_END */
+  LOG_LSA wset_gap_lsa;		/* gap-free part of the dependency (LOG_REC_WSET_LABEL.gap_lsa) */
 
   struct lob_rb_root lob_locator_root;	/* all LOB locators to be created or delete during a transaction */
 

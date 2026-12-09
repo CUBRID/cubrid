@@ -57,6 +57,8 @@ struct la_gate_order
   int owner;			/* the worker the unit was dispatched to; LA_GATE_UNDISPATCHED until dispatched */
   UINT64 dispatch_no;		/* order in which the units were given to their workers (la_gate_set_owner); a worker
 				 * applies its queue in this order */
+  bool without_task;		/* completed by the coordinator when read (la_gate_mark_without_task), not after its
+				 * predecessors: its completion says nothing about them (CBRD-28762) */
 };
 
 /* Master times of log records read ahead of the apply (la_gate_defer_record_time), oldest first. */
@@ -439,6 +441,7 @@ la_gate_order_push (const LOG_LSA *commit_lsa)
   entry->completed = false;
   entry->owner = LA_GATE_UNDISPATCHED;
   entry->dispatch_no = 0;
+  entry->without_task = false;
   la_Gate_order_count++;
   if (!la_Gate_routing)
     {
@@ -529,6 +532,55 @@ la_gate_mark_completed (const LOG_LSA *commit_lsa)
 }
 
 /*
+ * la_gate_mark_without_task() - record that an apply unit is complete without having been applied after its
+ *                               predecessors (a commit or SYSOP_END with nothing to apply)
+ *   commit_lsa(in): its position, on the ring
+ *
+ * Note: a unit that depends on this one alone (CBRD-28762) must then wait for every unit up to it.
+ */
+void
+la_gate_mark_without_task (const LOG_LSA *commit_lsa)
+{
+  LA_GATE_ORDER *entry = la_gate_order_find (commit_lsa);
+
+  if (entry != NULL)
+    {
+      entry->without_task = true;
+    }
+  la_gate_mark_completed (commit_lsa);
+}
+
+/*
+ * la_gate_exact_entry() - the ring entry of the one unit a dependency names apart from its gap-free part
+ *   return: the entry, or NULL when every unit up to dependency_lsa is needed
+ *
+ * Note: CBRD-28762. The master gives gap_lsa below dependency_lsa only when the unit at dependency_lsa is the latest
+ *       writer of a key and every other predecessor is at or below gap_lsa. That unit was applied only after its own
+ *       predecessors, so once it is applied nothing between gap_lsa and it is needed. When it is not on the ring
+ *       (the frontier passed it, or the label points between units) or was completed without a task, the whole
+ *       range is used, as before.
+ */
+static LA_GATE_ORDER *
+la_gate_exact_entry (const LOG_LSA *dependency_lsa, const LOG_LSA *gap_lsa)
+{
+  LA_GATE_ORDER *entry;
+
+  if (gap_lsa == NULL || LSA_ISNULL (dependency_lsa) || LSA_EQ (gap_lsa, dependency_lsa)
+      || (!LSA_ISNULL (gap_lsa) && LSA_GT (gap_lsa, dependency_lsa)))
+    {
+      return NULL;
+    }
+
+  entry = la_gate_order_find (dependency_lsa);
+  if (entry == NULL || entry->without_task)
+    {
+      return NULL;
+    }
+
+  return entry;
+}
+
+/*
  * la_gate_is_satisfied() - check whether an apply unit's dependency is satisfied
  *   return: true if all preceding work through dependency_lsa is applied, false otherwise
  *   dependency_lsa(in): dependency position decoded from LOG_DUMMY_WSET_LABEL
@@ -545,8 +597,10 @@ la_gate_mark_completed (const LOG_LSA *commit_lsa)
  *         gives the same slave result as the master.
  */
 bool
-la_gate_is_satisfied (const LOG_LSA *dependency_lsa)
+la_gate_is_satisfied (const LOG_LSA *dependency_lsa, const LOG_LSA *gap_lsa)
 {
+  LA_GATE_ORDER *exact;
+
   assert (dependency_lsa != NULL);
 
   if (LSA_ISNULL (dependency_lsa))
@@ -554,7 +608,14 @@ la_gate_is_satisfied (const LOG_LSA *dependency_lsa)
       return true;
     }
 
-  return !LSA_ISNULL (&la_Gate_frontier) && LSA_LE (dependency_lsa, &la_Gate_frontier);
+  if (!LSA_ISNULL (&la_Gate_frontier) && LSA_LE (dependency_lsa, &la_Gate_frontier))
+    {
+      return true;
+    }
+
+  exact = la_gate_exact_entry (dependency_lsa, gap_lsa);
+
+  return exact != NULL && exact->completed && la_gate_is_satisfied (gap_lsa);
 }
 
 /*
@@ -830,13 +891,17 @@ la_gate_get_dispatch_version (void)
  *       known, and the unit waits.
  */
 static bool
-la_gate_owner_holds_heavy (int owner, const LOG_LSA *dependency_lsa, std::int64_t dependency_pos)
+la_gate_owner_holds_heavy (int owner, const LOG_LSA *dependency_lsa, std::int64_t dependency_pos,
+			   std::int64_t range_pos)
 {
   LOG_LSA heavy_lsa;
   LA_GATE_ORDER *heavy;
   LA_GATE_ORDER *predecessor;
 
-  if (owner >= LA_GATE_MAX_WORKERS || la_Gate_heavy_of_worker[owner] <= dependency_pos)
+  /* a heavy unit up to range_pos, or the one at the dependency, is a predecessor (CBRD-28762: range_pos is the
+   * gap-free part, below dependency_pos for a dependency on one unit) */
+  if (owner >= LA_GATE_MAX_WORKERS || la_Gate_heavy_of_worker[owner] <= range_pos
+      || la_Gate_heavy_of_worker[owner] == dependency_pos)
     {
       return false;
     }
@@ -879,11 +944,12 @@ la_gate_owner_holds_heavy (int owner, const LOG_LSA *dependency_lsa, std::int64_
  *       wait, because that worker applies its queue in order in one connection.
  */
 LA_GATE_ROUTE
-la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
+la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason, const LOG_LSA *gap_lsa)
 {
   int owner = -1;
   bool mixed = false;
   bool undispatched = false;
+  LA_GATE_ORDER *exact;
 
   assert (dependency_lsa != NULL && worker != NULL && wait_reason != NULL);
   assert (la_Gate_routing);
@@ -901,15 +967,23 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
    * is the earliest of them. When that element is past the dependency, every other one is too, and the owner holds
    * none of the units before this one: those it was given are committed and gone from the set. */
   std::int64_t dependency_pos = la_gate_lsa_to_int (dependency_lsa);
+  /* the units needed are those up to range_pos and, for a dependency on one unit (CBRD-28762), that unit */
+  std::int64_t range_pos = dependency_pos;
+
+  exact = la_gate_exact_entry (dependency_lsa, gap_lsa);
+  if (exact != NULL)
+    {
+      range_pos = LSA_ISNULL (gap_lsa) ? INT64_MIN : la_gate_lsa_to_int (gap_lsa);
+    }
 
   la_gate_read_earliest ();
 
   /* an earlier unit has no worker yet, so there is no worker to follow */
-  undispatched = (la_Gate_earliest_undispatched <= dependency_pos);
+  undispatched = (la_Gate_earliest_undispatched <= range_pos);
 
   for (int w = 0; w < la_Gate_earliest_count; w++)
     {
-      if (la_Gate_earliest_of_worker[w] > dependency_pos)
+      if (la_Gate_earliest_of_worker[w] > range_pos)
 	{
 	  continue;
 	}
@@ -919,6 +993,22 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
 	  owner = w;
 	}
       else if (owner != w)
+	{
+	  mixed = true;
+	}
+    }
+
+  if (exact != NULL && !exact->completed)
+    {
+      if (exact->owner == LA_GATE_UNDISPATCHED)
+	{
+	  undispatched = true;
+	}
+      else if (owner < 0)
+	{
+	  owner = exact->owner;
+	}
+      else if (owner != exact->owner)
 	{
 	  mixed = true;
 	}
@@ -939,7 +1029,7 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
        * and queue behind that heavy unit while the other workers stay idle. Wait for the predecessors instead; the
        * owner is asked to commit, and then any worker may take the unit. A small unit does not count, so a chain of
        * small transactions keeps following its owner without a commit per link. */
-      if (la_gate_owner_holds_heavy (owner, dependency_lsa, dependency_pos))
+      if (la_gate_owner_holds_heavy (owner, dependency_lsa, dependency_pos, range_pos))
 	{
 	  *wait_reason = 4;
 	  la_Gate_wait_owners = (owner < LA_GATE_MAX_WORKERS) ? (1ULL << owner) : 0;
@@ -957,10 +1047,14 @@ la_gate_route (const LOG_LSA *dependency_lsa, int *worker, int *wait_reason)
   la_Gate_wait_owners = 0;
   for (int w = 0; w < la_Gate_earliest_count; w++)
     {
-      if (la_Gate_earliest_of_worker[w] <= dependency_pos)
+      if (la_Gate_earliest_of_worker[w] <= range_pos)
 	{
 	  la_Gate_wait_owners |= (1ULL << w);
 	}
+    }
+  if (exact != NULL && !exact->completed && exact->owner >= 0 && exact->owner < LA_GATE_MAX_WORKERS)
+    {
+      la_Gate_wait_owners |= (1ULL << exact->owner);
     }
 
   return LA_GATE_ROUTE_WAIT;

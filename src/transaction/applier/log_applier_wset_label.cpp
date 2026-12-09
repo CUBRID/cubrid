@@ -32,6 +32,8 @@
 static bool la_Wset_label_stored = false;
 static int la_Wset_label_tranid = 0;
 static LOG_LSA la_Wset_label_dependency_lsa = LSA_INITIALIZER;
+static LOG_LSA la_Wset_label_gap_lsa = LSA_INITIALIZER;
+static bool la_Wset_label_exact = false;
 
 /*
  * la_wset_label_store - retain a writeset label until its transaction boundary is read
@@ -42,13 +44,23 @@ static LOG_LSA la_Wset_label_dependency_lsa = LSA_INITIALIZER;
  *   dependency_lsa(in): dependency carried by the label
  */
 void
-la_wset_label_store (int tranid, const LOG_LSA *dependency_lsa)
+la_wset_label_store (int tranid, const LOG_LSA *dependency_lsa, const LOG_LSA *gap_lsa)
 {
   assert (dependency_lsa != NULL);
 
   la_Wset_label_stored = true;
   la_Wset_label_tranid = tranid;
   LSA_COPY (&la_Wset_label_dependency_lsa, dependency_lsa);
+  la_Wset_label_exact = (gap_lsa != NULL && !LSA_ISNULL (dependency_lsa) && !LSA_EQ (gap_lsa, dependency_lsa)
+			 && (LSA_ISNULL (gap_lsa) || LSA_LT (gap_lsa, dependency_lsa)));
+  if (la_Wset_label_exact)
+    {
+      LSA_COPY (&la_Wset_label_gap_lsa, gap_lsa);
+    }
+  else
+    {
+      LSA_COPY (&la_Wset_label_gap_lsa, dependency_lsa);
+    }
 }
 
 /*
@@ -73,11 +85,19 @@ la_wset_label_matches (int tranid)
  * Note: a transaction mismatch leaves the label pending for its own boundary.
  */
 bool
-la_wset_label_take (int tranid, LOG_LSA *dependency_lsa)
+la_wset_label_take (int tranid, LOG_LSA *dependency_lsa, LOG_LSA *gap_lsa, bool *exact)
 {
   if (dependency_lsa != NULL)
     {
       LSA_SET_NULL (dependency_lsa);
+    }
+  if (gap_lsa != NULL)
+    {
+      LSA_SET_NULL (gap_lsa);
+    }
+  if (exact != NULL)
+    {
+      *exact = false;
     }
 
   if (!la_wset_label_matches (tranid))
@@ -89,9 +109,19 @@ la_wset_label_take (int tranid, LOG_LSA *dependency_lsa)
     {
       LSA_COPY (dependency_lsa, &la_Wset_label_dependency_lsa);
     }
+  if (gap_lsa != NULL)
+    {
+      LSA_COPY (gap_lsa, &la_Wset_label_gap_lsa);
+    }
+  if (exact != NULL)
+    {
+      *exact = la_Wset_label_exact;
+    }
 
   la_Wset_label_stored = false;
   LSA_SET_NULL (&la_Wset_label_dependency_lsa);
+  LSA_SET_NULL (&la_Wset_label_gap_lsa);
+  la_Wset_label_exact = false;
 
   return true;
 }
@@ -110,6 +140,8 @@ la_wset_label_reset (void)
   la_Wset_label_stored = false;
   la_Wset_label_tranid = 0;
   LSA_SET_NULL (&la_Wset_label_dependency_lsa);
+  LSA_SET_NULL (&la_Wset_label_gap_lsa);
+  la_Wset_label_exact = false;
 }
 
 /*

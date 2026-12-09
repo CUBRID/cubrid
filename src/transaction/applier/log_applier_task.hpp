@@ -38,6 +38,8 @@ typedef struct la_apply LA_APPLY;
  * Task: one worker submission of a COMMIT's items or one or more SYSOP fragments.
  * Result: the outcome of processing a task, including errors; retired by the coordinator in dispatch order. */
 typedef struct la_task LA_TASK;
+#define LA_TASK_GAP_LSA(task) ((task)->dependency_exact ? &(task)->gap_lsa : (const LOG_LSA *) NULL)
+
 struct la_task
 {
   UINT64 dispatch_seq;		/* integer assigned at dispatch; matches the result to its in-flight entry */
@@ -58,6 +60,9 @@ struct la_task
   LOG_LSA dependency_lsa;	/* master's dependency from LOG_DUMMY_WSET_LABEL before COMMIT or independent
 				 * SYSOP_END; parallel dispatch waits until frontier reaches this LSA.
 				 * NULL = no dependency */
+  LOG_LSA gap_lsa;		/* CBRD-28762: with dependency_exact, the task needs only the unit at dependency_lsa and
+				 * every unit up to gap_lsa (NULL: none), not the units between them */
+  bool dependency_exact;	/* gap_lsa is in use; false: every unit up to dependency_lsa is needed */
   LOG_LSA prev_unit_lsa;	/* commit_lsa of the task submitted just before this one, set by
 				 * la_coordinator_submit_task; NULL for the first. A worker that applied that task
 				 * last in its open transaction knows no other worker applies anything between them,

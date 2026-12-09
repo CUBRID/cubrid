@@ -49,7 +49,10 @@ class wset_history_map
   public:
     bool probe (LOG_WSET_HASH hash, LOG_WSET_KIND kind, LOG_WSET_SLOTS &slots, LOG_LSA &candidate,
 		bool &candidate_is_ref) const;
-    void publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA &commit_lsa);
+    /* covered(in), when not NULL: called with the key held and its WRITE slot before this publish, so that the
+     * caller can raise the history floor before another transaction can read the slot (CBRD-28762) */
+    void publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA &commit_lsa,
+		  void (*covered) (const LOG_LSA &prev_write, void *arg) = NULL, void *arg = NULL);
     std::size_t size () const;
     void clear ();
     void swap (wset_history_map &other);

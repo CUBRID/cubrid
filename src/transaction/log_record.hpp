@@ -267,6 +267,10 @@ typedef struct log_rec_wset_label LOG_REC_WSET_LABEL;
 struct log_rec_wset_label
 {
   LOG_LSA dependency_lsa;	/* dependency selected from history for this apply unit */
+  LOG_LSA gap_lsa;		/* CBRD-28762: every unit up to here must be applied; when it is below dependency_lsa, the
+				 * unit at dependency_lsa is the only other predecessor (its own predecessors were ordered
+				 * before it), so the units between gap_lsa and dependency_lsa need not finish first.
+				 * Equal to dependency_lsa when the whole range is needed. */
 };
 
 /* Information of database external redo log records */

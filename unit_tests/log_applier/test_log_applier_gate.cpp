@@ -592,3 +592,71 @@ TEST_CASE ("gate holds a bounded number of record times and never shows one earl
   REQUIRE (la_gate_init (8, true) == NO_ERROR);
   REQUIRE (la_gate_take_applied_record_time (true) == 0);
 }
+
+TEST_CASE ("gate lets a unit that depends on one unit pass over the units between its gap and that unit (CBRD-28762)",
+	   "[log_applier_gate]")
+{
+  /* log order A1(20) B1(30) C1(40) A2(50) B2(60): B2 depends on B1 alone, A1 and C1 are unrelated */
+  LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30), l40 = test_lsa (40);
+  LOG_LSA nul = test_null_lsa ();
+  int worker, wait_reason;
+
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l40) == NO_ERROR);
+  la_gate_set_owner (&l20, 0, false);
+  la_gate_set_owner (&l30, 1, false);
+  la_gate_set_owner (&l40, 2, false);
+
+  /* the whole range: three workers hold predecessors */
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason) == LA_GATE_ROUTE_WAIT);
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &l30) == LA_GATE_ROUTE_WAIT);
+  /* B1 alone: follow its worker */
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &nul) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 1);
+  REQUIRE_FALSE (la_gate_is_satisfied (&l30, &nul));
+  /* B1 and everything up to A1: A1 on another worker, wait for both */
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &l20) == LA_GATE_ROUTE_WAIT);
+  REQUIRE (wait_reason == 2);
+  REQUIRE (la_gate_get_wait_owners () == ((1ULL << 0) | (1ULL << 1)));
+
+  /* B1 applied, A1 not: B1 alone passes anywhere, B1 + A1 follows A1 */
+  la_gate_mark_completed (&l30);
+  la_gate_advance_frontier ();
+  REQUIRE (la_gate_is_satisfied (&l30, &nul));
+  REQUIRE_FALSE (la_gate_is_satisfied (&l30));
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &nul) == LA_GATE_ROUTE_ANY);
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &l20) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 0);
+}
+
+TEST_CASE ("gate needs the whole range when the one unit was completed without a task (CBRD-28762)",
+	   "[log_applier_gate]")
+{
+  LOG_LSA l10 = test_lsa (10), l20 = test_lsa (20), l30 = test_lsa (30);
+  LOG_LSA nul = test_null_lsa ();
+  int worker, wait_reason;
+
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  la_gate_set_owner (&l20, 0, false);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_mark_without_task (&l30);
+  la_gate_advance_frontier ();
+
+  REQUIRE_FALSE (la_gate_is_satisfied (&l30, &nul));
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &nul) == LA_GATE_ROUTE_WORKER);
+  REQUIRE (worker == 0);
+
+  /* an undispatched unit at the dependency: wait for its dispatch */
+  REQUIRE (la_gate_init (8, true) == NO_ERROR);
+  la_gate_set_initial_frontier (&l10);
+  REQUIRE (la_gate_order_push (&l20) == NO_ERROR);
+  REQUIRE (la_gate_order_push (&l30) == NO_ERROR);
+  la_gate_set_owner (&l20, 0, false);
+  REQUIRE (la_gate_route (&l30, &worker, &wait_reason, &nul) == LA_GATE_ROUTE_WAIT);
+  REQUIRE (wait_reason == 1);
+}

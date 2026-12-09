@@ -37,6 +37,13 @@ struct wset_dependency_candidate
 {
   LOG_LSA lsa;
   bool from_ref;
+  /* CBRD-28762: the latest WRITE-slot candidate (a single earlier unit, since writers of one key are serialized
+   * by its lock and wset_history_publish_entries raises the floor when a slot is shared) and the latest of every
+   * other candidate and the history floor. When write_lsa is above gap_lsa, the slave needs only that unit and
+   * the units up to gap_lsa. has_gap is false for a candidate not made by wset_order_probe_keys. */
+  bool has_gap;
+  LOG_LSA write_lsa;
+  LOG_LSA gap_lsa;
 };
 
 extern void wset_order_probe_keys (LOG_TDES *tdes, size_t begin, wset_dependency_candidate *candidate);
