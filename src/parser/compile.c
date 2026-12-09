@@ -603,7 +603,9 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* parser->lcks_classes will be freed at parser_free_parser() */
   parser->lcks_classes = lcks.classes;
   parser->num_lcks_classes = lcks.num_classes;
+  parser->lcks_need_subclasses = lcks.only_all;
   lcks.classes = NULL;
+  lcks.only_all = NULL;
 
   (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
 
