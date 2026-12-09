@@ -1241,6 +1241,7 @@ static int btree_get_stats_key (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, 
 static int btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static int btree_get_stats_prefix_skip_scan_level (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, int level,
 						   bool * exhausted, int *count);
+static int btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, const VPID * leaf_vpid);
 static INT64 btree_get_stats_transition_estimate (BTREE_STATS_ENV * env, int level);
 static int btree_get_stats_prefix_skip_scan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
 static int btree_get_stats_with_fullscan (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env);
@@ -7654,6 +7655,107 @@ exit_on_error:
 }
 
 /*
+ * btree_get_stats_leaf_boundary_pair () - count the pair of the last key of a sampled leaf and the
+ *     first key of the leaf after it
+ *   return: NO_ERROR
+ *   env(in/out): stats environment; pkeys_val holds the last key of the sampled leaf
+ *   leaf_vpid(in): the sampled leaf
+ *
+ * Note: (CBRD-28783) every adjacent key pair of the index lies inside one leaf or across the
+ * boundary to the next leaf, so a sampled leaf owns its inner pairs and the pair to its right.
+ * Leaving the boundary pair out would miss the prefix changes that line up with leaf boundaries:
+ * a bulk-built index whose prefix groups are as large as a leaf holds almost no change inside its
+ * leaves. The scan of the sampled leaf already stands on the next leaf, so this reads no page.
+ */
+static int
+btree_get_stats_leaf_boundary_pair (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env, const VPID * leaf_vpid)
+{
+  BTREE_SCAN *BTS;
+  DB_MIDXKEY *midxkey;
+  DB_VALUE elem;
+  int key_cnt, slot_id, i, k;
+  int prev_i_index;
+  char *prev_i_ptr;
+  int ret = NO_ERROR;
+
+  BTS = &(env->btree_scan);
+
+  if (env->leaf_first_key || TP_DOMAIN_TYPE (BTS->btid_int.key_type) != DB_TYPE_MIDXKEY || BTS->C_page == NULL
+      || VPID_EQ (&BTS->C_vpid, leaf_vpid))
+    {
+      /* no key of the sampled leaf was paired yet (a single-column index never is), or there is
+       * no next leaf (the rightmost one) */
+      return NO_ERROR;
+    }
+
+  key_cnt = btree_node_number_of_keys (thread_p, BTS->C_page);
+  for (slot_id = MAX (BTS->slot_id, 1); slot_id <= key_cnt; slot_id++)
+    {
+      if (spage_get_record (thread_p, BTS->C_page, slot_id, &BTS->key_record, PEEK) != S_SUCCESS)
+	{
+	  goto exit_on_error;
+	}
+      if (btree_leaf_is_flaged (&BTS->key_record, BTREE_LEAF_RECORD_FENCE))
+	{
+	  continue;
+	}
+
+      btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+      if (btree_read_record (thread_p, &BTS->btid_int, BTS->C_page, &BTS->key_record, &BTS->cur_key,
+			     (void *) &BTS->leaf_rec_info, BTREE_LEAF_NODE, &BTS->clear_cur_key, &BTS->offset,
+			     PEEK_KEY_VALUE, NULL) != NO_ERROR)
+	{
+	  goto exit_on_error;
+	}
+      midxkey = db_get_midxkey (&BTS->cur_key);
+      if (midxkey == NULL)
+	{
+	  assert_release (false);
+	  goto exit_on_error;
+	}
+
+      env->leaf_pairs++;
+      prev_i_index = 0;
+      prev_i_ptr = NULL;
+      for (i = 0; i < env->pkeys_val_num; i++)
+	{
+	  ret = pr_midxkey_get_element_nocopy (midxkey, i, &elem, &prev_i_index, &prev_i_ptr);
+	  if (ret != NO_ERROR)
+	    {
+	      assert_release (false);
+	      goto exit_on_error;
+	    }
+	  if (tp_value_compare (&(env->pkeys_val[i]), &elem, 0, 1) != DB_EQ)
+	    {
+	      /* the prefix changes at this level and so at every deeper one */
+	      for (k = i; k < env->pkeys_val_num; k++)
+		{
+		  env->leaf_transitions[k]++;
+		}
+	      if (elem.need_clear == true)
+		{
+		  pr_clear_value (&elem);
+		}
+	      break;
+	    }
+	  if (elem.need_clear == true)
+	    {
+	      pr_clear_value (&elem);
+	    }
+	}
+      break;
+    }
+
+  btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+  return ret;
+
+exit_on_error:
+
+  btree_clear_key_value (&BTS->clear_cur_key, &BTS->cur_key);
+  return (ret == NO_ERROR && (ret = er_errid ()) == NO_ERROR) ? ER_FAILED : ret;
+}
+
+/*
  * btree_get_stats_transition_estimate () - distinct prefix estimate of one pkeys level from the
  *     prefix transitions between adjacent keys of the sampled leaves
  *   return: estimated distinct count
@@ -7662,11 +7764,11 @@ exit_on_error:
  *
  * Note: (CBRD-28783) in key order every distinct prefix but the first starts with a transition, so
  * the distinct count is 1 + (keys - 1) * (the probability that two adjacent keys differ in the
- * prefix). The AR sampling draws whole leaves uniformly, so the share of changing pairs among the
- * pairs inside the sampled leaves estimates that probability however large a prefix group is
- * against a leaf. A pair across two sampled leaves is not adjacent in the index and is not
- * counted: carrying the state over the jump is what corrupted the transition count CBRD-26903
- * replaced. The Duj1 reservoir it was replaced with drew its keys from the same sampled leaves,
+ * prefix). The AR sampling draws whole leaves, and each sampled leaf brings the pairs it owns
+ * (inside it and to the next leaf, btree_get_stats_leaf_boundary_pair ()), so the share of
+ * changing pairs among them estimates that probability however large a prefix group is against
+ * a leaf. A pair of two sampled leaves is not adjacent in the index and is not counted: carrying
+ * the state over the jump is what corrupted the transition count CBRD-26903 replaced. The Duj1 reservoir it was replaced with drew its keys from the same sampled leaves,
  * which hold whole prefix groups, so the sampled keys shared prefixes far more often than keys
  * drawn from the whole index and the estimate fell by about the inverse of the sampled share of
  * the leaves (a 60M-key index: 1/24).
@@ -7791,6 +7893,7 @@ static int
 btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env)
 {
   BTREE_SCAN *BTS;
+  VPID leaf_vpid;
   int n, i;
   int key_cnt;
   double exp_ratio;
@@ -7834,6 +7937,7 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 	  /* the AR descent draws leaves with replacement: a revisited leaf is one more draw, its
 	   * pairs count again like any other leaf's */
 	  env->leaf_first_key = true;
+	  leaf_vpid = BTS->C_vpid;
 
 	  BTS->slot_id = 1;
 	  BTS->oid_pos = 0;
@@ -7854,6 +7958,13 @@ btree_get_stats_with_AR_sampling (THREAD_ENTRY * thread_p, BTREE_STATS_ENV * env
 		{
 		  goto exit_on_error;
 		}
+	    }
+
+	  /* the scan now stands on the first record of the next leaf: pair it with the last key */
+	  ret = btree_get_stats_leaf_boundary_pair (thread_p, env, &leaf_vpid);
+	  if (ret != NO_ERROR)
+	    {
+	      goto exit_on_error;
 	    }
 	}
 
