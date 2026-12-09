@@ -344,7 +344,7 @@ stats_dump (const char *class_name_p, FILE * file_p)
       name_p = sm_get_att_name (class_mop, attr_stats_p->id);
       fprintf (file_p, " Attribute: %s (", (name_p ? name_p : "not found"));
       fprintf (file_p, "%s)\n", pr_type_name (attr_stats_p->type));
-      fprintf (file_p, "    Number of Distinct Values: %ld\n", attr_stats_p->ndv);
+      fprintf (file_p, "    Number of Distinct Values: %lld\n", (long long) attr_stats_p->ndv);
 
       if (attr_stats_p->n_btstats > 0)
 	{
@@ -440,7 +440,7 @@ stats_ndv_dump (const char *class_name_p, FILE * file_p)
       attr_stats_p = &(class_stats_p->attr_stats[i]);
       name_p = sm_get_att_name (class_mop, attr_stats_p->id);
       fprintf (file_p, " Attribute: %s (%s)\n", (name_p ? name_p : "not found"), pr_type_name (attr_stats_p->type));
-      fprintf (file_p, "    Number of Distinct Values: %ld\n", attr_stats_p->ndv);
+      fprintf (file_p, "    Number of Distinct Values: %lld\n", (long long) attr_stats_p->ndv);
     }
 
   fprintf (file_p, "\n");
