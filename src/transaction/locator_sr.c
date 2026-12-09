@@ -17460,8 +17460,8 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
   OID oos_oid = oid_Null_oid;
   OR_BUF buf = { NULL, NULL, NULL, NULL };
   char *stub_ptr = NULL;
-  int offset_size = 0;
-  int offset = 0;
+  int entry = 0;
+  int next_entry = 0;
   int oos_oid_count = 0;
   int error = NO_ERROR;
 
@@ -17479,7 +17479,6 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
     }
 
   classrep = attr_info.last_classrepr;
-  offset_size = OR_GET_OFFSET_SIZE (recdes->data);
 
   for (int i = 0; i < classrep->n_attributes; i++)
     {
@@ -17490,33 +17489,20 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
 	  continue;
 	}
 
-      if (OR_VAR_IS_NULL (recdes->data, attrepr->location))
+      /* Read both offset table entries bounding the attribute only after checking that the header and the
+       * entries lie inside the record, so a truncated replicated record is rejected instead of read past
+       * (CBRD-27874). */
+      if (heap_recdes_get_var_offset_pair (recdes, attrepr->location, &entry, &next_entry) != NO_ERROR)
 	{
-	  continue;
-	}
-
-      offset = 0;
-
-      switch (offset_size)
-	{
-	case OR_BYTE_SIZE:
-	  offset = OR_GET_BYTE (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							  attrepr->location, offset_size));
-	  break;
-
-	case OR_SHORT_SIZE:
-	  offset = OR_GET_SHORT (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							   attrepr->location, offset_size));
-	  break;
-
-	default:
-	  assert_release (false);
-	  error = ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		  "malformed variable offset table while applying replicated heap record");
+	  error = ER_HA_GENERIC_ERROR;
 	  goto end;
 	}
 
-      if (!OR_IS_OOS (offset))
+      if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
 	{
+	  /* a NULL or an inline value */
 	  continue;
 	}
 
