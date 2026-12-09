@@ -16612,7 +16612,9 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
       return S_ERROR;
     }
 
-  /* A reused stub names a chain of this class's OOS file, so finalization must keep the record in this class. */
+  /* Record attr_info's class for the reused stubs. If the record goes to that class, they name chains of its OOS
+   * file. If it goes to another class, such as another partition, or attr_info is a partitioned table's root (ODKU),
+   * which owns no OOS file, finalization writes the values to the destination's OOS file instead. */
   if (reuse_oos_stubs && pending != nullptr && old_recdes != NULL && old_recdes->data != NULL
       && heap_attrinfo_plan_reused_oos_stubs (attr_info, old_recdes, &oos_plan))
     {
