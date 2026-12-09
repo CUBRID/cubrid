@@ -376,6 +376,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   query_p->query_flag = 0;
   query_p->is_holdable = false;
   query_p->includes_tde_class = false;
+  query_p->xasl_unpack_info = NULL;
 
 #if defined (NDEBUG)
   /* just a safe guard for a release build. I don't expect it will be hit. */
@@ -1236,6 +1237,9 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
     }
 
   set_xasl_unpack_info_ptr (thread_p, xasl_buf_info);
+  /* the stream a parallel worker unpacks again: the thread's unpack info pointer names whatever this thread unpacks
+   * at the moment -- a partition expression the pruning unpacks and frees while the workers start (CBRD-28602) */
+  query_p->xasl_unpack_info = xasl_buf_info;
 
   query_p->includes_tde_class = XASL_IS_FLAGED (xasl_p, XASL_INCLUDES_TDE_CLASS);
 
@@ -1302,7 +1306,8 @@ end:
 	  XASL_SET_FLAG (xasl_p, XASL_DECACHE_CLONE);
 	  (void) qexec_clear_xasl (thread_p, xasl_p, true, false);
 	}
-      /* free the XASL tree */
+      /* free the XASL tree: the workers that unpacked it again ended with the clear above */
+      query_p->xasl_unpack_info = NULL;
       free_xasl_unpack_info (thread_p, xasl_buf_info);
     }
 
