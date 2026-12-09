@@ -450,6 +450,13 @@ extern int expr_pred_or_raw_leaves (const void *or_src, const val_descr * vd, EX
 				    int *n_disj, int disj_cap);
 extern int expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * vd, EXPR_RAW_LEAF_INFO * out,
 					 int cap, int *n_disj, int disj_cap);
+/* an OR of "column = constant" over one column, longer than the OR a batch takes by its disjuncts: the column (as the
+ * first disjunct's raw leaf) and the constants, for an IN leaf; -1 when the term is not such a list */
+#define EXPR_EQ_LIST_MAX 1024
+extern int expr_pred_eq_list (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * first,
+			      const DB_VALUE ** values, int cap);
+extern int expr_scan_pred_kid_eq_list (const void *compiled, int kid, const val_descr * vd,
+				       EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values, int cap);
 /* the constants such a NUMERIC comparison takes: SHORT, INTEGER, NUMERIC, a BIGINT of 15 digits */
 extern bool expr_numeric_cmp_const_ok (const DB_VALUE * k);
 /* does kid i of the root run a node with a side effect on the row it evaluates (a stored procedure call, a serial,

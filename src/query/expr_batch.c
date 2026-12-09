@@ -532,12 +532,14 @@ struct eb_build
   bool allow_str;		/* a VARCHAR or CHAR column may be placed (a string leaf asks; nothing else reads one) */
   int pending_pop[EB_MASK_DEPTH];	/* step index at which a pushed mask pops */
   int n_pending;
+  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities being made an IN leaf */
 };
 
 static int eb_elem_size (int etype);
 struct expr_raw_leaf_info;
 static int eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
-static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out);
+static int eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * const *values,
+			   int n_values, int *out);
 static inline int eb_leaf_side (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int vec, int col, int r,
 				int64_t * i, double *d);
 static int eb_grow (THREAD_ENTRY * thread_p, void **arr, int *cap, int n, size_t elem);
@@ -1330,7 +1332,7 @@ eb_add_raw_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     }
   if (info->k_set != NULL)
     {
-      return eb_add_in_leaf (b, info, out);
+      return eb_add_in_leaf (b, info, NULL, 0, out);
     }
   if (info->fast_type == DB_TYPE_VARCHAR || info->fast_type == DB_TYPE_CHAR)
     {
@@ -1567,7 +1569,7 @@ eb_add_str_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 /* an IN leaf (expr_pred_term_in_info ()): the column, and the list's values for this execution; -1 when the term
  * stays with the row path */
 static int
-eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
+eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * const *values, int n_values, int *out)
 {
   EXPR_BATCH_PLAN *plan = b->plan;
   REGU_VARIABLE_LIST op;
@@ -1595,11 +1597,17 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     {
       return NO_ERROR;
     }
-  if (info->k_set->type == TYPE_DBVAL)
+  if (values != NULL)
+    {
+      /* the list of an OR of equalities (eb_add_eq_list_leaf ()): the constants themselves */
+      n = n_values;
+    }
+  else if (info->k_set->type == TYPE_DBVAL)
     {
       n = set_size (db_get_set (&info->k_set->value.dbval));
     }
-  for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+  for (op = (values == NULL && info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL;
+       op != NULL; op = op->next)
     {
       n++;
     }
@@ -1624,7 +1632,16 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
     {
       return ER_FAILED;
     }
-  if (info->k_set->type == TYPE_DBVAL)
+  if (values != NULL)
+    {
+      int e;
+
+      for (e = 0; e < n; e++)
+	{
+	  leaf->k_list[e] = values[e];
+	}
+    }
+  else if (info->k_set->type == TYPE_DBVAL)
     {
       /* a set literal: its elements peeked into the plan's arena, the set living as long as the plan */
       DB_COLLECTION *coll = db_get_set (&info->k_set->value.dbval);
@@ -1646,14 +1663,17 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
 	  leaf->k_list[e] = &elems[e];
 	}
     }
-  n = 0;
-  for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+  if (values == NULL)
     {
-      leaf->k_list[n++] = expr_raw_const_value (&op->value, b->in->vd);
-    }
-  if (info->k_set->type == TYPE_DBVAL)
-    {
-      n = set_size (db_get_set (&info->k_set->value.dbval));
+      n = 0;
+      for (op = (info->k_set->type == TYPE_FUNC) ? info->k_set->value.funcp->operand : NULL; op != NULL; op = op->next)
+	{
+	  leaf->k_list[n++] = expr_raw_const_value (&op->value, b->in->vd);
+	}
+      if (info->k_set->type == TYPE_DBVAL)
+	{
+	  n = set_size (db_get_set (&info->k_set->value.dbval));
+	}
     }
   leaf->k_n = n;
   leaf->sub_start_v = info->sub_start;
@@ -1673,6 +1693,21 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, int *out)
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
+}
+
+/* An OR term the batch does not take by its disjuncts (more of them than PRED_OR_RAW_MAX_DISJUNCTS) that is
+ * "col = c1 OR ... OR col = cn" over one column -- what "col IN (c1, ..., cn)" arrives as when no index serves the
+ * column: an IN leaf of the constants.  *out stays -1 when the term is not such a list or the leaf is not taken */
+static int
+eb_add_eq_list_leaf (EB_BUILD * b, int n, const EXPR_RAW_LEAF_INFO * first, const DB_VALUE * const *values, int *out)
+{
+  *out = -1;
+  if (n <= PRED_OR_RAW_MAX_DISJUNCTS)
+    {
+      /* an OR short enough for its disjuncts, which was not taken for another reason */
+      return NO_ERROR;
+    }
+  return eb_add_in_leaf (b, first, values, n, out);
 }
 
 /* whether a string leaf's comparison ignores trailing spaces, as mr_cmpval_char () and mr_cmpval_string () decide:
@@ -2262,9 +2297,19 @@ eb_build_filter_interpreted (EB_BUILD * b)
 	  nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
 	  if (nd < 0)
 	    {
-	      return eb_decline (b, "the data filter is interpreted");
+	      EXPR_RAW_LEAF_INFO first;
+
+	      nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, b->eq_values, EXPR_EQ_LIST_MAX);
+	      if (nd < 0)
+		{
+		  return eb_decline (b, "the data filter is interpreted");
+		}
+	      if (eb_add_eq_list_leaf (b, nd, &first, b->eq_values, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
 	    }
-	  if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+	  else if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -2328,9 +2373,23 @@ eb_build_filter (EB_BUILD * b)
 
 	  nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
 					     (int) DIM (len));
-	  if (nd > 0 && eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+	  if (nd > 0)
 	    {
-	      return ER_FAILED;
+	      if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
+	    }
+	  else
+	    {
+	      EXPR_RAW_LEAF_INFO first;
+
+	      nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, b->eq_values,
+					       EXPR_EQ_LIST_MAX);
+	      if (nd > 0 && eb_add_eq_list_leaf (b, nd, &first, b->eq_values, &leaf) != NO_ERROR)
+		{
+		  return ER_FAILED;
+		}
 	    }
 	}
       plan->kid_leaf[i] = (leaf >= 0) ? leaf : -1;

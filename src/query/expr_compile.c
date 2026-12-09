@@ -4954,6 +4954,187 @@ expr_pred_or_raw_leaves (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF
   return nd;
 }
 
+/* "integer column = integer constant" of an interpreted filter (a column of an exact integer type or DATE, a literal
+ * or host variable of a type that compares with it exactly), as a disjunct of an equality list
+ * (expr_pred_eq_list ()): by itself such a term is compiled, so expr_pred_term_raw_info () does not read it */
+static bool
+expr_pred_term_int_eq_info (const PRED_EXPR * pr, const val_descr * vd, EXPR_RAW_LEAF_INFO * out)
+{
+  const COMP_EVAL_TERM *et;
+  const REGU_VARIABLE *col, *k;
+  const DB_VALUE *kv;
+  DB_TYPE col_type, k_type;
+
+  memset (out, 0, sizeof (*out));
+  if (pr == NULL || pr->type != T_EVAL_TERM || pr->pe.m_eval_term.et_type != T_COMP_EVAL_TERM)
+    {
+      return false;
+    }
+  et = &pr->pe.m_eval_term.et.et_comp;
+  if (et->rel_op != R_EQ || et->lhs == NULL || et->rhs == NULL)
+    {
+      return false;
+    }
+  if (et->lhs->type == TYPE_ATTR_ID)
+    {
+      col = et->lhs;
+      k = et->rhs;
+    }
+  else if (et->rhs->type == TYPE_ATTR_ID)
+    {
+      col = et->rhs;
+      k = et->lhs;
+    }
+  else
+    {
+      return false;
+    }
+  if (col->domain == NULL || col->conv != NULL || k->conv != NULL)
+    {
+      return false;
+    }
+  kv = expr_raw_const_value (k, vd);
+  if (kv == NULL || DB_IS_NULL (kv))
+    {
+      return false;
+    }
+  col_type = TP_DOMAIN_TYPE (col->domain);
+  k_type = DB_VALUE_DOMAIN_TYPE (kv);
+  switch (col_type)
+    {
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+      if (k_type != DB_TYPE_SHORT && k_type != DB_TYPE_INTEGER && k_type != DB_TYPE_BIGINT)
+	{
+	  return false;
+	}
+      break;
+    case DB_TYPE_DATE:
+      if (k_type != DB_TYPE_DATE)
+	{
+	  return false;
+	}
+      break;
+    default:
+      return false;
+    }
+  out->col_regu = col;
+  out->col_is_lhs = (col == et->lhs);
+  out->fast_type = col_type;
+  out->rel_op = R_EQ;
+  out->k_value = kv;
+  return true;
+}
+
+/* a raw leaf that is "column = constant" and nothing more: a value fixed for the execution (not one a prologue
+ * computes, not an outer column reloaded when the scan is opened again), no LIKE, no NOT, no list */
+static bool
+expr_raw_info_is_col_eq_const (const EXPR_RAW_LEAF_INFO * info)
+{
+  return (info->col_regu != NULL && info->col_regu->type == TYPE_ATTR_ID && info->rel_op == R_EQ
+	  && info->k_value != NULL && info->k_cell == NULL && info->col2_regu == NULL && !info->k_is_outer_const
+	  && !info->like && !info->negate && info->k_set == NULL && info->sub_start == NULL && info->or_src == NULL);
+}
+
+/* one more disjunct of an equality list: the same column and type as the first */
+static bool
+expr_eq_list_add (const EXPR_RAW_LEAF_INFO * info, EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values, int n)
+{
+  if (!expr_raw_info_is_col_eq_const (info))
+    {
+      return false;
+    }
+  if (n == 0)
+    {
+      *first = *info;
+    }
+  else if (info->fast_type != first->fast_type
+	   || info->col_regu->value.attr_descr.id != first->col_regu->value.attr_descr.id
+	   || info->col_regu->value.attr_descr.cache_attrinfo != first->col_regu->value.attr_descr.cache_attrinfo)
+    {
+      return false;
+    }
+  values[n] = info->k_value;
+  return true;
+}
+
+/*
+ * expr_pred_eq_list () - an interpreted filter's OR term as a list of values one column equals
+ *   return: the number of values (2 or more), or -1 when the term is not such a list or is longer than cap
+ *   or_src(in): the OR term (a PRED_EXPR)
+ *   first(out): the first disjunct as a raw leaf: the column and the type of them all
+ *   values(out): the constants, in the order of the disjuncts
+ *
+ * "col IN (c1, ..., cn)" over a column no index serves arrives as "col = c1 OR ... OR col = cn".  A page batch
+ * takes an OR by its disjuncts only up to PRED_OR_RAW_MAX_DISJUNCTS (expr_pred_or_raw_leaves ()), each compared
+ * for every row; a longer one of this shape is the list of an IN leaf, which bisects the sorted integers.
+ */
+int
+expr_pred_eq_list (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values,
+		   int cap)
+{
+  const PRED_EXPR *disj[EXPR_EQ_LIST_MAX];
+  EXPR_RAW_LEAF_INFO info;
+  int nd, d;
+
+  if (or_src == NULL || ((const PRED_EXPR *) or_src)->type != T_PRED
+      || ((const PRED_EXPR *) or_src)->pe.m_pred.bool_op != B_OR)
+    {
+      return -1;
+    }
+  nd = expr_scan_pred_chain_collect ((const PRED_EXPR *) or_src, B_OR, disj, 0, MIN ((int) DIM (disj), cap));
+  if (nd < 2)
+    {
+      return -1;
+    }
+  for (d = 0; d < nd; d++)
+    {
+      if (!expr_pred_term_raw_info (disj[d], vd, &info) && !expr_pred_term_int_eq_info (disj[d], vd, &info))
+	{
+	  return -1;
+	}
+      if (!expr_eq_list_add (&info, first, values, d))
+	{
+	  return -1;
+	}
+    }
+  return nd;
+}
+
+/* the same of a compiled filter's term: an OR_N node of comparison leaves, or an OR the compiler left interpreted */
+int
+expr_scan_pred_kid_eq_list (const void *compiled, int kid, const val_descr * vd, EXPR_RAW_LEAF_INFO * first,
+			    const DB_VALUE ** values, int cap)
+{
+  const EXPR_PRED *root = (const EXPR_PRED *) compiled;
+  const EXPR_PRED *pred = (root != NULL) ? expr_scan_pred_kid ((EXPR_PRED *) root, kid) : NULL;
+  EXPR_RAW_LEAF_INFO info;
+  int d;
+
+  if (pred == NULL)
+    {
+      return -1;
+    }
+  if (pred->kind == EXPR_PRED_INTERP)
+    {
+      return expr_pred_eq_list (pred->fetch_src, vd, first, values, cap);
+    }
+  if (pred->kind != EXPR_PRED_OR_N || pred->n_kids < 2 || pred->n_kids > cap)
+    {
+      return -1;
+    }
+  for (d = 0; d < pred->n_kids; d++)
+    {
+      memset (&info, 0, sizeof (info));
+      if (!expr_scan_pred_node_raw_info (root, pred->kids[d], vd, &info) || !expr_eq_list_add (&info, first, values, d))
+	{
+	  return -1;
+	}
+    }
+  return pred->n_kids;
+}
+
 /* the constants a NUMERIC column compares with exactly, whichever of the two forms the term took */
 bool
 expr_numeric_cmp_const_ok (const DB_VALUE * k)
