@@ -5570,8 +5570,16 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 
       if (eq_rule_elems != NULL)
 	{
+	  PT_TYPE_ENUM elem_type = arg1_type;
+
 	  /* an element compares with the left side as left = element does (pt_coerce_expr_arguments ()): it takes the
-	   * left side's type unless the two compare as they are, and the left side keeps its type (below) */
+	   * left side's type unless the two compare as they are, and the left side keeps its type (below). As <>
+	   * does, a constant meets a number column (except NUMERIC) as a DOUBLE */
+	  if (PT_IS_NUMERIC_TYPE (arg1_type) && arg1_type != PT_TYPE_NUMERIC && op != PT_IS_IN && op != PT_EQ_SOME
+	      && op != PT_EQ_ALL)
+	    {
+	      elem_type = PT_TYPE_DOUBLE;
+	    }
 	  for (PT_NODE * elem = eq_rule_elems; elem != NULL; elem = elem->next)
 	    {
 	      if (elem->node_type == PT_HOST_VAR)
@@ -5587,7 +5595,7 @@ pt_coerce_range_expr_arguments (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE
 		  assert (hv == elem);
 		}
 	      else if (elem->type_enum != PT_TYPE_NULL && !PT_ARE_COMPARABLE (elem->type_enum, arg1_type)
-		       && pt_coerce_value_explicit (parser, elem, elem, arg1_type, NULL) != NO_ERROR)
+		       && pt_coerce_value_explicit (parser, elem, elem, elem_type, NULL) != NO_ERROR)
 		{
 		  return NULL;
 		}
