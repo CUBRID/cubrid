@@ -289,6 +289,7 @@ cas_init_specific (void)
 #if !defined(CAS_FOR_CGW)
   qr_init (shm_appl);
 #endif
+  ux_stmt_cache_lend_to_routines ();
   return 0;
 }
 
@@ -296,7 +297,7 @@ static int
 cas_main (void)
 {
   CAS_MAIN_OPS ops = {
-    .init_specific = cas_init_specific,	/* attach query replace rule segment */
+    .init_specific = cas_init_specific,	/* attach query replace rule segment, lend the statement cache */
     .pre_db_connect = NULL,	/* No pre-connect processing for cas.c */
     .db_connect = cas_db_connect,
     .post_db_connect = cas_post_db_connect,
