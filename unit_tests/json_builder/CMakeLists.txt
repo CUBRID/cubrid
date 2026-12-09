@@ -52,3 +52,6 @@ add_dependencies(test_json_builder
   ${CATCH2_TARGET}
   ${EP_TARGETS}
   )
+
+add_test(NAME test_json_builder COMMAND test_json_builder)
+set_tests_properties(test_json_builder PROPERTIES TIMEOUT 60)
