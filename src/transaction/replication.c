@@ -390,6 +390,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	    {
 	      error = ER_REPL_ERROR;
 	    }
+	  free_and_init (class_name);
 	  return error;
 	}
 
