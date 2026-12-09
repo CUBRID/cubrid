@@ -3762,9 +3762,9 @@ qo_collect_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *
  *   bound(in): the operand compared with the column
  *   info(out): the specs the bound reads
  *
- * Note: pt_is_pseudo_const () is the test the planner makes for an indexable term. It accepts any column, so the
- *	 walk rejects a bound that reads the spec of the column itself; it also rejects a subquery, a serial, a
- *	 method call and PRIOR. A bound that reads no spec is a constant, which the caller pairs on its own.
+ * Note: pt_is_pseudo_const_for_index () is the test the planner makes for an indexable term. It accepts any
+ *	 column, so the walk rejects a bound that reads the spec of the column itself; it also rejects a subquery,
+ *	 a serial, a method call and PRIOR. A bound that reads no spec is a constant, which the caller pairs on its own.
  */
 static bool
 qo_get_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * col, PT_NODE * bound, QO_COMP_PAIR_BOUND_INFO * info)
@@ -3773,7 +3773,7 @@ qo_get_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * col, PT_NODE * b
   info->spec_cnt = 0;
   info->give_up = false;
 
-  if (!pt_is_pseudo_const (bound))
+  if (!pt_is_pseudo_const_for_index (parser, bound))
     {
       return false;
     }
@@ -4911,8 +4911,8 @@ qo_rewrite_like_terms (PARSER_CONTEXT * parser, PT_NODE ** cnf_list)
 		  /* pushed into this query together with its range: the range is already here */
 		  continue;
 		}
-	      if (pt_is_pseudo_const (pattern)
-		  && (escape == NULL || PT_IS_NULL_NODE (escape) || pt_is_pseudo_const (escape)))
+	      if (pt_is_pseudo_const_for_index (parser, pattern)
+		  && (escape == NULL || PT_IS_NULL_NODE (escape) || pt_is_pseudo_const_for_index (parser, escape)))
 		{
 		  bool like_expression_not_safe = false;
 
