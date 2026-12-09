@@ -1574,7 +1574,7 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
 
-1433 Abort of transaction (index %1$d, %2$s@%3$s|%4$d, program %5$s) is requested: it keeps %6$d log archive(s) (%7$lld bytes) beyond log_max_archives from being removed, and the log archives take %8$lld bytes, more than log_archive_max_total_size (%9$lld bytes).
+1433 Abort of transaction %6$d (index %1$d, %2$s@%3$s|%4$d, program %5$s) is requested: it has been open since before the oldest log archive left, and the log archives take %7$lld bytes, more than log_archive_max_total_size (%8$lld bytes).
 
 1434 Last Error
 

@@ -5070,24 +5070,30 @@ logtb_find_largest_lsa (THREAD_ENTRY * thread_p)
 
 #if defined (SERVER_MODE)
 /*
- * logtb_find_tran_of_smallest_lsa - the client transaction whose first log record is the oldest. The log from there
- *                                   on is kept to roll the transaction back.
+ * logtb_find_oldest_tran_holding_log - the transaction that has held log back the longest
  *
- * return: transaction index, NULL_TRAN_INDEX if no client transaction has written log
+ * return: transaction index, NULL_TRAN_INDEX if there is none
  *
  *   trid(out): its transaction identifier
- *   head_lsa(out): its first log record
+ *   start_time(out): when its first statement started (msec, as log_get_clock_msec)
+ *
+ * NOTE: a transaction holds log back if it has written log, which is kept to roll it back, or if it keeps a snapshot
+ *       or an MVCCID, which vacuum may not pass. A client that has committed and does nothing since holds nothing,
+ *       even though it has a transaction at its index. The values are read without synchronization with their
+ *       owners: the result is good for choosing a transaction to abort by a limit, not for a visibility decision.
  */
-int
-logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA * head_lsa)
+static int
+logtb_find_oldest_tran_holding_log (THREAD_ENTRY * thread_p, TRANID * trid, INT64 * start_time)
 {
   int i;
   int tran_index = NULL_TRAN_INDEX;
-  LOG_TDES *tdes;		/* Transaction descriptor */
-  LOG_LSA tran_head_lsa;
+  LOG_TDES *tdes;
+  LOG_LSA head_lsa;
+  INT64 tran_start_time;
+  bool holds_log;
 
   *trid = NULL_TRANID;
-  LSA_SET_NULL (head_lsa);
+  *start_time = 0;
 
   TR_TABLE_CS_ENTER_READ_MODE (thread_p);
 
@@ -5100,16 +5106,24 @@ logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA
       tdes = log_Gl.trantable.all_tdes[i];
       if (tdes == NULL || tdes->trid == NULL_TRANID)
 	{
+	  continue;
+	}
+      tran_start_time = tdes->tran_start_time;
+      if (tran_start_time <= 0)
+	{
+	  /* no statement has run in it */
 	  continue;
 	}
 
       /* read once: the transaction may end meanwhile, and its end clears head_lsa */
-      LSA_COPY (&tran_head_lsa, &tdes->head_lsa);
-      if (!LSA_ISNULL (&tran_head_lsa) && (LSA_ISNULL (head_lsa) || LSA_LT (&tran_head_lsa, head_lsa)))
+      LSA_COPY (&head_lsa, &tdes->head_lsa);
+      holds_log = (!LSA_ISNULL (&head_lsa) || MVCCID_IS_NORMAL (tdes->mvccinfo.id)
+		   || log_Gl.mvcc_table.get_transaction_lowest_visible (i) != MVCCID_NULL);
+      if (holds_log && (tran_index == NULL_TRAN_INDEX || tran_start_time < *start_time))
 	{
 	  tran_index = i;
 	  *trid = tdes->trid;
-	  LSA_COPY (head_lsa, &tran_head_lsa);
+	  *start_time = tran_start_time;
 	}
     }
 
@@ -5119,156 +5133,95 @@ logtb_find_tran_of_smallest_lsa (THREAD_ENTRY * thread_p, TRANID * trid, LOG_LSA
 }
 
 /*
- * logtb_find_tran_of_oldest_mvccid - the client transaction that holds the oldest visible MVCCID back: the one whose
- *                                    snapshot, or whose own MVCCID, is the oldest. Vacuum cannot pass that MVCCID.
+ * logtb_abort_tran_holding_archives - abort the client transaction that keeps log archives from being removed when
+ *                                     they take more than log_archive_max_total_size
  *
- * return: transaction index, NULL_TRAN_INDEX if no client transaction has a snapshot or an MVCCID
+ * return: nothing
  *
- *   trid(out): its transaction identifier
- *   mvccid(out): the MVCCID it holds back
- *
- * NOTE: the MVCCIDs are read without synchronization with their owners. The result is good for a report and for
- *       choosing a transaction to abort by a limit, not for a visibility decision.
+ * NOTE: called by the daemon that removes log archives, once it has removed what it may. What is left on disk is
+ *       kept by log_max_archives, or by what holds the oldest log back: HA, CDC, flashback, a backup, vacuum, or a
+ *       transaction. Only the transaction that has held log back the longest is looked at, and it is aborted only if
+ *       a. the archives take more than log_archive_max_total_size, and there are two or more beyond
+ *          log_max_archives: a transaction open when the last archive was made keeps one, and that is usual;
+ *       b. it started before the oldest archive left was written, so it is old enough to be what keeps it;
+ *       c. it is an active transaction of a client a user runs (csql, a broker, an application): a prepared (2PC)
+ *          transaction waits for its coordinator, and HA, loaddb and the utilities are not to be disconnected.
+ *       If it is not to be aborted, none is. If something else keeps the oldest archive, the transaction is
+ *       aborted all the same; the next one to look at has then started after that archive, and is not aborted.
+ *       The archives the transaction kept go once it has ended, and for its rollback log once a checkpoint has
+ *       found it gone, as when it is killed by killtran.
+ *       The connection is shut down the way killtran does, but only if it is the one of the client that was seen,
+ *       and without waiting for it to close.
  */
-int
-logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID * mvccid)
+void
+logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p)
 {
-  int i;
-  int tran_index = NULL_TRAN_INDEX;
-  LOG_TDES *tdes;		/* Transaction descriptor */
-  MVCCID tran_mvccid, own_mvccid;
-
-  *trid = NULL_TRANID;
-  *mvccid = MVCCID_NULL;
-
-  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
-
-  for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
-    {
-      if (i == LOG_SYSTEM_TRAN_INDEX)
-	{
-	  continue;
-	}
-      tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID)
-	{
-	  continue;
-	}
-
-      tran_mvccid = log_Gl.mvcc_table.get_transaction_lowest_visible (i);
-      own_mvccid = tdes->mvccinfo.id;
-      if (MVCCID_IS_NORMAL (own_mvccid) && (tran_mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (own_mvccid, tran_mvccid)))
-	{
-	  tran_mvccid = own_mvccid;
-	}
-
-      /* A snapshot taken while an older transaction was active starts at the MVCCID of that one, and keeps it until
-       * its own transaction ends. If both are still here, the owner of the MVCCID is named first; once it is gone,
-       * the other is the one found here, from the next archive on. */
-      if (tran_mvccid != MVCCID_NULL
-	  && (*mvccid == MVCCID_NULL || MVCC_ID_PRECEDES (tran_mvccid, *mvccid)
-	      || (tran_mvccid == *mvccid && own_mvccid == tran_mvccid)))
-	{
-	  tran_index = i;
-	  *trid = tdes->trid;
-	  *mvccid = tran_mvccid;
-	}
-    }
-
-  TR_TABLE_CS_EXIT (thread_p);
-
-  return tran_index;
-}
-
-/*
- * logtb_get_client_of_tran_holding_archives - copy who a transaction that keeps log archives from being removed is
- *
- * return: false if the transaction is not at the index any longer
- *
- *   tran_index(in):
- *   trid(in): the transaction that was found at the index
- *   names(out): its client. names->can_abort tells whether the server may abort it: only an active transaction of
- *               an ordinary client (BOOT_NORMAL_CLIENT_TYPE but loaddb). A prepared (2PC) transaction waits for its
- *               coordinator; the replication clients and the utilities (loaddb, unloaddb, checkdb, ...) are not to be
- *               disconnected by a log retention limit. A loaddb worker has no connection of its own to shut down.
- *
- * NOTE: the names are copied under the transaction table lock. It keeps a client that leaves, and the next one that
- *       registers at the index, from changing them meanwhile. It does not keep the client from changing its own
- *       user name (login_user ()), as for SHOW TRANSACTION: the copied name may then be cut or mixed.
- */
-bool
-logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
-					   LOG_TRAN_CLIENT_NAMES * names)
-{
+  INT64 max_total_size = (INT64) prm_get_bigint_value (PRM_ID_LOG_ARCHIVE_MAX_TOTAL_SIZE);	/* 0: no limit */
+  int log_max_archives = prm_get_integer_value (PRM_ID_LOG_MAX_ARCHIVES);
+  int first_arv_num, nxarv_num;
+  INT64 total_size, start_time;
+  char arv_name[PATH_MAX];
+  struct stat arv_stat;
+  int tran_index, client_id, process_id;
+  TRANID trid;
   LOG_TDES *tdes;
-  bool found = false;
+  bool can_abort;
+  char db_user[LOG_USERNAME_MAX], host_name[CUB_MAXHOSTNAMELEN], program_name[PATH_MAX];
 
-  if (tran_index == LOG_SYSTEM_TRAN_INDEX || tran_index == NULL_TRAN_INDEX)
+  if (max_total_size <= 0 || log_max_archives == INT_MAX)
     {
-      return false;
+      return;
     }
 
+  /* a. what is left on disk; read without LOG_CS, so possibly one archive behind */
+  first_arv_num = log_Gl.hdr.last_deleted_arv_num + 1;
+  nxarv_num = log_Gl.hdr.nxarv_num;
+  total_size = (nxarv_num - first_arv_num) * (INT64) log_Gl.hdr.npages * LOG_PAGESIZE;
+  if (total_size <= max_total_size || first_arv_num > nxarv_num - log_max_archives - 2)
+    {
+      return;
+    }
+
+  /* b. */
+  tran_index = logtb_find_oldest_tran_holding_log (thread_p, &trid, &start_time);
+  if (tran_index == NULL_TRAN_INDEX)
+    {
+      return;
+    }
+  fileio_make_log_archive_name (arv_name, log_Archive_path, log_Prefix, first_arv_num);
+  if (stat (arv_name, &arv_stat) != 0 || start_time >= (INT64) arv_stat.st_mtime * 1000)
+    {
+      /* removed meanwhile, or the transaction is newer than the archive */
+      return;
+    }
+
+  /* c. checked, and the transaction interrupted, under the transaction table lock: a client that leaves the index
+   * and the next one that takes it need it in write mode, so the interrupt never reaches a newcomer */
   TR_TABLE_CS_ENTER_READ_MODE (thread_p);
 
   tdes = LOG_FIND_TDES (tran_index);
-  if (tdes != NULL && tdes->trid == trid)
-    {
-      strncpy_bufsize (names->db_user, tdes->client.get_db_user ());
-      strncpy_bufsize (names->host_name, tdes->client.get_host_name ());
-      strncpy_bufsize (names->program_name, tdes->client.get_program_name ());
-      names->process_id = tdes->client.process_id;
-      names->client_id = tdes->client_id;
-      names->can_abort = (tdes->state == TRAN_ACTIVE && BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type)
-			  && tdes->client.client_type != DB_CLIENT_TYPE_LOADDB_UTILITY);
-      found = true;
-    }
-
-  TR_TABLE_CS_EXIT (thread_p);
-
-  return found;
-}
-
-/*
- * logtb_abort_tran_holding_archives - abort a client transaction that keeps log archives from being removed, the way
- *                                     killtran does: interrupt it and shut its connection down
- *
- * return: true if the transaction was told to abort
- *
- *   tran_index(in):
- *   trid(in): the transaction that was found at the index
- *   names(in): its client, from logtb_get_client_of_tran_holding_archives
- *
- * NOTE: nothing is done if another transaction has taken the index, or if the transaction is not active any longer
- *       (a 2PC prepare may have come meanwhile). The transaction is checked and interrupted under the transaction
- *       table lock, which a client that leaves the index and the next one that takes it need in write mode: the
- *       interrupt never reaches a newcomer. The connection is shut down only if it is the one of the client that was
- *       seen, and without waiting for it to close: nothing here needs it closed, and the wait would keep new
- *       connections out.
- */
-bool
-logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
-				   const LOG_TRAN_CLIENT_NAMES * names)
-{
-  LOG_TDES *tdes;
-
-  if (!names->can_abort || names->client_id == -1)
-    {
-      return false;
-    }
-
-  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
-
-  tdes = LOG_FIND_TDES (tran_index);
-  if (tdes == NULL || tdes->trid != trid || tdes->client_id != names->client_id || tdes->state != TRAN_ACTIVE)
+  can_abort = (tdes != NULL && tdes->trid == trid && tdes->state == TRAN_ACTIVE
+	       && tdes->client_id != -1 && BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type)
+	       && tdes->client.client_type != DB_CLIENT_TYPE_LOADDB_UTILITY);
+  if (!can_abort)
     {
       TR_TABLE_CS_EXIT (thread_p);
-      return false;
+      return;
     }
+  client_id = tdes->client_id;
+  process_id = tdes->client.process_id;
+  strncpy_bufsize (db_user, tdes->client.get_db_user ());
+  strncpy_bufsize (host_name, tdes->client.get_host_name ());
+  strncpy_bufsize (program_name, tdes->client.get_program_name ());
   logtb_set_tran_index_interrupt (thread_p, tran_index, true);
 
   TR_TABLE_CS_EXIT (thread_p);
 
-  return css_shutdown_conn_by_tran_index (tran_index, names->client_id, 0) == NO_ERROR;
+  if (css_shutdown_conn_by_tran_index (tran_index, client_id, 0) == NO_ERROR)
+    {
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES, 8, tran_index, db_user,
+	      host_name, process_id, program_name, trid, (long long) total_size, (long long) max_total_size);
+    }
 }
 #endif /* SERVER_MODE */
 

@@ -10973,6 +10973,9 @@ class log_remove_log_archive_daemon_task : public cubthread::entry_task
 	  // remove all unnecessary logs
 	  logpb_remove_archive_logs_exceed_limit (&thread_ref, 0);
 	}
+
+      // past log_archive_max_total_size, abort the transaction that keeps what is left, if it is the one
+      logtb_abort_tran_holding_archives (&thread_ref);
     }
 };
 #endif /* SERVER_MODE */

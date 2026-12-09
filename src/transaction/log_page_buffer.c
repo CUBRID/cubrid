@@ -6297,41 +6297,6 @@ error:
   logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_archive_active_log");
 }
 
-#if defined(SERVER_MODE)
-/*
- * logpb_abort_tran_holding_archives - Abort the transaction that keeps log archives beyond log_max_archives from
- *                                     being removed, as the archives take more than log_archive_max_total_size
- *
- * return: nothing
- *
- *   tran_index(in): the transaction
- *   trid(in): its identifier when it was found
- *   num_arv_held(in): number of archives that would be removed without it
- *   total_size(in): size of the log archives left on disk
- *   max_total_size(in): log_archive_max_total_size
- *
- * NOTE: a transaction that may not be aborted (see logtb_get_client_of_tran_holding_archives) is left alone.
- *       The archives the aborted transaction kept are removed only once a checkpoint has found it gone:
- *       last_arv_num_for_syscrashes keeps the log to roll it back, and only a checkpoint moves that on.
- */
-static void
-logpb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid, int num_arv_held,
-				   INT64 total_size, INT64 max_total_size)
-{
-  LOG_TRAN_CLIENT_NAMES names;
-  /* an archive has the pages of the active log */
-  INT64 size_held = num_arv_held * (INT64) log_Gl.hdr.npages * LOG_PAGESIZE;
-
-  if (logtb_get_client_of_tran_holding_archives (thread_p, tran_index, trid, &names)
-      && logtb_abort_tran_holding_archives (thread_p, tran_index, trid, &names))
-    {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_TRAN_ABORTED_HOLDING_ARCHIVES, 9, tran_index,
-	      names.db_user, names.host_name, names.process_id, names.program_name, num_arv_held,
-	      (long long) size_held, (long long) total_size, (long long) max_total_size);
-    }
-}
-#endif /* SERVER_MODE */
-
 int
 logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 {
@@ -6355,20 +6320,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
   LOG_PAGEID flashback_first_pageid = NULL_LOG_PAGEID;
   int min_arv_required_for_flashback;
 
-#if defined(SERVER_MODE)
-  /* the transactions that may hold archives back, and how many archives each keeps beyond what would be removed */
-  INT64 max_total_size = (INT64) prm_get_bigint_value (PRM_ID_LOG_ARCHIVE_MAX_TOTAL_SIZE);	/* 0: no limit */
-  int last_arv_num_wanted = -1;	/* last_arv_num_to_delete, were no transaction holding archives back */
-  int undo_tran_index = NULL_TRAN_INDEX, snapshot_tran_index = NULL_TRAN_INDEX;
-  TRANID undo_trid = NULL_TRANID, snapshot_trid = NULL_TRANID;
-  LOG_LSA undo_head_lsa = LSA_INITIALIZER;
-  MVCCID vacuum_blocking_mvccid = MVCCID_NULL, snapshot_mvccid = MVCCID_NULL;
-  int arv_num_for_undo;
-  int num_arv_held_for_undo = 0, num_arv_held_for_snapshot = 0;
-  int num_arv_left = 0;		/* archives on disk once these are removed */
-  INT64 total_size;
-#endif /* SERVER_MODE */
-
   if (log_max_archives == INT_MAX)
     {
       return 0;			/* none is deleted */
@@ -6385,27 +6336,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 
   /* Get first log pageid needed for vacuum before locking LOG_CS. */
   vacuum_first_pageid = vacuum_min_log_pageid_to_keep (thread_p);
-
-#if defined(SERVER_MODE)
-  if (max_total_size > 0)
-    {
-      /* Find, also before locking LOG_CS, the transactions that may be what holds the archives back: the one vacuum
-       * waits for, if the log it keeps starts where an open transaction stops it, and the one with the oldest log to
-       * roll back. How many archives each really keeps is known below. */
-      vacuum_blocking_mvccid = vacuum_get_blocking_mvccid (vacuum_first_pageid);
-      if (vacuum_blocking_mvccid != MVCCID_NULL)
-	{
-	  snapshot_tran_index = logtb_find_tran_of_oldest_mvccid (thread_p, &snapshot_trid, &snapshot_mvccid);
-	  if (snapshot_tran_index != NULL_TRAN_INDEX && MVCC_ID_PRECEDES (vacuum_blocking_mvccid, snapshot_mvccid))
-	    {
-	      /* the transaction vacuum waited for is gone: another one may still stop it at the same block, but which
-	       * is known only once the master has looked again. None is chosen this time. */
-	      snapshot_tran_index = NULL_TRAN_INDEX;
-	    }
-	}
-      undo_tran_index = logtb_find_tran_of_smallest_lsa (thread_p, &undo_trid, &undo_head_lsa);
-    }
-#endif /* SERVER_MODE */
 
   LOG_CS_ENTER (thread_p);
 
@@ -6467,9 +6397,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       /* Remove the log archives at this point */
       first_arv_num_to_delete = log_Gl.hdr.last_deleted_arv_num + 1;
       last_arv_num_to_delete = log_Gl.hdr.nxarv_num - num_remove_arv_num;
-#if defined(SERVER_MODE)
-      last_arv_num_wanted = last_arv_num_to_delete;
-#endif /* SERVER_MODE */
 
       if (log_Gl.hdr.last_arv_num_for_syscrashes != -1)
 	{
@@ -6509,9 +6436,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	      if (min_arv_required_for_cdc >= 0)
 		{
 		  last_arv_num_to_delete = MIN (last_arv_num_to_delete, min_arv_required_for_cdc);
-#if defined(SERVER_MODE)
-		  last_arv_num_wanted = MIN (last_arv_num_wanted, min_arv_required_for_cdc);
-#endif /* SERVER_MODE */
 
 		  /* Record the exact volume the session needs so it survives the restart. This only gives
 		   * up volumes, so the next header flush is soon enough - a crash restores the wider value. */
@@ -6537,9 +6461,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	    {
 	      _er_log_debug (ARG_FILE_LINE, "Archive number to keep for cdc is %d", cdc_arv_num_to_keep);
 	      last_arv_num_to_delete = MIN (last_arv_num_to_delete, cdc_arv_num_to_keep);
-#if defined(SERVER_MODE)
-	      last_arv_num_wanted = MIN (last_arv_num_wanted, cdc_arv_num_to_keep);
-#endif /* SERVER_MODE */
 	    }
 
 	  /* check flashback */
@@ -6559,9 +6480,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 		  if (min_arv_required_for_flashback >= 0)
 		    {
 		      last_arv_num_to_delete = MIN (last_arv_num_to_delete, min_arv_required_for_flashback);
-#if defined(SERVER_MODE)
-		      last_arv_num_wanted = MIN (last_arv_num_wanted, min_arv_required_for_flashback);
-#endif /* SERVER_MODE */
 		    }
 		  else
 		    {
@@ -6580,26 +6498,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 			 log_Gl.backup_first_arv_num_needed - 1, last_arv_num_to_delete - 1,
 			 log_Gl.backup_first_arv_num_needed);
 	  last_arv_num_to_delete = log_Gl.backup_first_arv_num_needed;
-	}
-      last_arv_num_wanted = MIN (last_arv_num_wanted, log_Gl.backup_first_arv_num_needed >= 0
-				 ? log_Gl.backup_first_arv_num_needed : last_arv_num_wanted);
-
-      /* The archives below last_arv_num_wanted would all go now, were it not for the transactions. Count the ones
-       * each of the two transactions found above keeps: from the archive that has what it needs, up to there. */
-      if (snapshot_tran_index != NULL_TRAN_INDEX && vacuum_first_pageid != NULL_PAGEID
-	  && logpb_is_page_in_archive (vacuum_first_pageid) && min_arv_required_for_vacuum >= 0
-	  && min_arv_required_for_vacuum < last_arv_num_wanted)
-	{
-	  num_arv_held_for_snapshot = last_arv_num_wanted - min_arv_required_for_vacuum;
-	}
-      if (undo_tran_index != NULL_TRAN_INDEX && !LSA_ISNULL (&undo_head_lsa)
-	  && logpb_is_page_in_archive (undo_head_lsa.pageid))
-	{
-	  arv_num_for_undo = logpb_get_archive_number (thread_p, undo_head_lsa.pageid);
-	  if (arv_num_for_undo >= 0 && arv_num_for_undo < last_arv_num_wanted)
-	    {
-	      num_arv_held_for_undo = last_arv_num_wanted - arv_num_for_undo;
-	    }
 	}
 #endif /* SERVER_MODE */
 
@@ -6627,10 +6525,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       vacuum_er_log (VACUUM_ER_LOG_ARCHIVES, "last_arv_num_to_delete is %d", last_arv_num_to_delete);
     }
 
-#if defined(SERVER_MODE)
-  num_arv_left = log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1);
-#endif /* SERVER_MODE */
-
   LOG_CS_EXIT (thread_p);
 
   if (last_arv_num_to_delete >= 0 && last_arv_num_to_delete >= first_arv_num_to_delete)
@@ -6652,40 +6546,6 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       deleted_count =
 	logpb_remove_archive_logs_internal (thread_p, first_arv_num_to_delete, last_arv_num_to_delete, catmsg);
     }
-
-#if defined(SERVER_MODE)
-  /* LOG_CS is released: shutting a connection down must not be done under it.
-   * A transaction that keeps one archive may be any transaction that was open when the last archive was made (with
-   * log_max_archives = 0 there is one at about every archive). It is aborted from two on: it is older than a whole
-   * archive then. */
-  total_size = num_arv_left * (INT64) log_Gl.hdr.npages * LOG_PAGESIZE;
-  if (max_total_size > 0 && total_size > max_total_size)
-    {
-      if (snapshot_tran_index != NULL_TRAN_INDEX && undo_tran_index != NULL_TRAN_INDEX && snapshot_trid == undo_trid)
-	{
-	  /* one transaction holds the archives back both ways: it is judged by the larger number */
-	  if (MAX (num_arv_held_for_snapshot, num_arv_held_for_undo) > 1)
-	    {
-	      logpb_abort_tran_holding_archives (thread_p, snapshot_tran_index, snapshot_trid,
-						 MAX (num_arv_held_for_snapshot, num_arv_held_for_undo), total_size,
-						 max_total_size);
-	    }
-	}
-      else
-	{
-	  if (num_arv_held_for_snapshot > 1)
-	    {
-	      logpb_abort_tran_holding_archives (thread_p, snapshot_tran_index, snapshot_trid,
-						 num_arv_held_for_snapshot, total_size, max_total_size);
-	    }
-	  if (num_arv_held_for_undo > 1)
-	    {
-	      logpb_abort_tran_holding_archives (thread_p, undo_tran_index, undo_trid, num_arv_held_for_undo,
-						 total_size, max_total_size);
-	    }
-	}
-    }
-#endif /* SERVER_MODE */
 
   return deleted_count;
 }

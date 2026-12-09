@@ -373,14 +373,6 @@ struct vacuum_data
     vacuum_shutdown_sequence shutdown_sequence;
     bool is_archive_removal_safe;	/* Set to true after keep_from_log_pageid is updated. */
 
-    /* The block the master could not pass at its last iteration because an open transaction may still see its
-     * MVCCIDs, and the oldest visible MVCCID it compared with. VACUUM_NULL_LOG_BLOCKID when it was not stopped so.
-     * The master writes the two and the archive purger reads the two under blocked_mutex, so the purger never pairs
-     * the block of one iteration with the MVCCID of another. */
-    std::mutex blocked_mutex;
-    VACUUM_LOG_BLOCKID blocked_blockid;
-    MVCCID blocked_oldest_visible_mvccid;
-
     LOG_LSA recovery_lsa;		/* This is the LSA where recovery starts. It will be used to go backward in the log
 				   * if data on log blocks must be recovered.
 				   */
@@ -401,8 +393,6 @@ struct vacuum_data
       , is_loaded (false)
       , shutdown_sequence ()
       , is_archive_removal_safe (false)
-      , blocked_blockid (VACUUM_NULL_LOG_BLOCKID)
-      , blocked_oldest_visible_mvccid (MVCCID_NULL)
       , recovery_lsa (LSA_INITIALIZER)
       , is_restoredb_session (false)
   #if defined (SA_MODE)
@@ -3366,20 +3356,11 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
 
   vacuum_er_log (VACUUM_ER_LOG_MASTER | VACUUM_ER_LOG_JOBS, "Start searching jobs at " vacuum_job_cursor_print_format,
                  vacuum_job_cursor_print_args (m_cursor));
-  bool is_blocked_by_oldest_visible = false;
   for (; m_cursor.is_valid () && !should_interrupt_iteration (); m_cursor.increment_blockid ())
     {
       if (!is_cursor_entry_ready_to_vacuum ())
         {
           // next entries cannot be ready if current entry is not ready; stop this iteration
-          if (m_cursor.get_current_entry ().newest_mvccid >= m_oldest_visible_mvccid)
-            {
-              // an open transaction stops vacuum here; the archive purger reports it. see vacuum_get_blocking_mvccid.
-              is_blocked_by_oldest_visible = true;
-              std::lock_guard<std::mutex> lock { vacuum_Data.blocked_mutex };
-              vacuum_Data.blocked_oldest_visible_mvccid = m_oldest_visible_mvccid;
-              vacuum_Data.blocked_blockid = m_cursor.get_current_entry ().get_blockid ();
-            }
           break;
         }
 
@@ -3394,12 +3375,6 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
         {
 	  decrease_outstanding_job (m_cursor.force_data_update ());
         }
-    }
-  if (!is_blocked_by_oldest_visible)
-    {
-      std::lock_guard<std::mutex> lock { vacuum_Data.blocked_mutex };
-      vacuum_Data.blocked_blockid = VACUUM_NULL_LOG_BLOCKID;
-      vacuum_Data.blocked_oldest_visible_mvccid = MVCCID_NULL;
     }
   m_cursor.unload ();
 #if !defined (NDEBUG)
@@ -6145,36 +6120,6 @@ vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p)
     }
 #endif /* defined (SA_MODE) */
   return vacuum_Data.keep_from_log_pageid;
-}
-
-/*
- * vacuum_get_blocking_mvccid () - Is the first log page vacuum keeps kept because of an open transaction, and not
- *                                 because vacuum is merely behind?
- *
- * return    : MVCCID_NULL if not. Otherwise the oldest visible MVCCID that stops vacuum: a transaction whose snapshot
- *             or own MVCCID is not newer than it is what vacuum waits for.
- * kept_log_pageid (in) : the page the caller got from vacuum_min_log_pageid_to_keep and counts the kept log from
- *
- * NOTE: true only when every block before the one the master could not pass has been vacuumed, so the log kept for
- *       vacuum starts exactly at the block an open transaction holds back.
- *       The block is compared with the page the caller already has, and the MVCCID is the one the master compared at
- *       that block: if vacuum has gone on since the caller read the page, the block is another one and no MVCCID is
- *       returned.
- */
-MVCCID
-vacuum_get_blocking_mvccid (LOG_PAGEID kept_log_pageid)
-{
-  MVCCID blocking_mvccid = MVCCID_NULL;
-
-  vacuum_Data.blocked_mutex.lock ();
-  if (vacuum_Data.blocked_blockid != VACUUM_NULL_LOG_BLOCKID
-      && VACUUM_FIRST_LOG_PAGEID_IN_BLOCK (vacuum_Data.blocked_blockid) == kept_log_pageid)
-    {
-      blocking_mvccid = vacuum_Data.blocked_oldest_visible_mvccid;
-    }
-  vacuum_Data.blocked_mutex.unlock ();
-
-  return blocking_mvccid;
 }
 
 /*
