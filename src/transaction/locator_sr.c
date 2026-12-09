@@ -14829,15 +14829,25 @@ xlocator_lock_and_fetch_all (THREAD_ENTRY * thread_p, const HFID * hfid, LOCK * 
 		  break;
 		}
 
-	      if (instance_lock_timeout == NULL)
+	      lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_COND_LOCK);
+	      if (lock_result == LK_NOTGRANTED_DUE_TIMEOUT)
 		{
-		  lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK);
-		}
-	      else
-		{
-		  lock_result =
-		    lock_object_wait_msecs (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK,
-					    *instance_lock_timeout);
+		  /* the request below may wait, and a lock waiter must not keep a page fixed */
+		  if (scan_cache.page_watcher.pgptr != NULL)
+		    {
+		      pgbuf_ordered_unfix (thread_p, &scan_cache.page_watcher);
+		    }
+
+		  if (instance_lock_timeout == NULL)
+		    {
+		      lock_result = lock_object (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK);
+		    }
+		  else
+		    {
+		      lock_result =
+			lock_object_wait_msecs (thread_p, &oid, class_oid, *instance_lock, LK_UNCOND_LOCK,
+						*instance_lock_timeout);
+		    }
 		}
 
 	      if (lock_result != LK_GRANTED)
