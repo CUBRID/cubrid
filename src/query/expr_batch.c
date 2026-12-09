@@ -532,7 +532,6 @@ struct eb_build
   bool allow_str;		/* a VARCHAR or CHAR column may be placed (a string leaf asks; nothing else reads one) */
   int pending_pop[EB_MASK_DEPTH];	/* step index at which a pushed mask pops */
   int n_pending;
-  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities being made an IN leaf */
 };
 
 static int eb_elem_size (int etype);
@@ -2281,12 +2280,13 @@ eb_build_filter_interpreted (EB_BUILD * b)
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
 	  EXPR_RAW_LEAF_INFO first;
+	  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities */
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
 	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
 	  leaf = -1;
-	  nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, b->eq_values, EXPR_EQ_LIST_MAX);
-	  if (nd >= 2 && eb_add_in_leaf (b, &first, b->eq_values, nd, &leaf) != NO_ERROR)
+	  nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, eq_values, EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, eq_values, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
@@ -2359,12 +2359,13 @@ eb_build_filter (EB_BUILD * b)
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
 	  EXPR_RAW_LEAF_INFO first;
+	  const DB_VALUE *eq_values[EXPR_EQ_LIST_MAX];	/* the constants of an OR of equalities */
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
 	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
-	  nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, b->eq_values,
+	  nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, eq_values,
 					   EXPR_EQ_LIST_MAX);
-	  if (nd >= 2 && eb_add_in_leaf (b, &first, b->eq_values, nd, &leaf) != NO_ERROR)
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, eq_values, nd, &leaf) != NO_ERROR)
 	    {
 	      return ER_FAILED;
 	    }
