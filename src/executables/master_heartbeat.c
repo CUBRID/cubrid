@@ -60,6 +60,7 @@
 #include "tcp.h"
 #include "utility.h"
 #include "host_lookup.h"
+#include "process_util.h"
 
 #define HB_INFO_STR_MAX         8192
 #define SERVER_DEREG_MAX_POLL_COUNT 10
@@ -3123,6 +3124,7 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   HB_PROC_ENTRY *proc;
   HB_RESOURCE_JOB_ARG *proc_arg = (arg) ? &(arg->resource_job_arg) : NULL;
   char *argv[HB_MAX_NUM_PROC_ARGV] = { NULL, }, *args;
+  PROCESS_DETACH_INFO detach_info;
 
   if (arg == NULL || proc_arg == NULL)
     {
@@ -3180,6 +3182,7 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
   args = strdup (proc->args);
   hb_proc_make_arg (argv, args);
 
+  process_detach_prepare (&detach_info, NULL);
   pid = fork ();
   if (pid < 0)
     {
@@ -3209,12 +3212,11 @@ hb_resource_job_proc_start (HB_JOB_ARG * arg)
 			   (argv[5]) ? argv[5] : "", (argv[6]) ? argv[6] : "", (argv[7]) ? argv[7] : "",
 			   (argv[8]) ? argv[8] : "", (argv[9]) ? argv[9] : "");
 #endif
-      error = execv (proc->exec_path, argv);
-      pthread_mutex_unlock (&hb_Resource->lock);
-
-      free_and_init (arg);
-      css_master_cleanup (SIGTERM);
-      return;
+      /* only the descriptors of the master itself: its output already goes to its console log (CBRD-27443) */
+      process_detach_child (&detach_info);
+      (void) execv (proc->exec_path, argv);
+      /* the child of a multi-threaded master: no cleanup of the master's state, no allocation */
+      _exit (127);
     }
   else
     {
@@ -6754,6 +6756,7 @@ hb_start_util_process (char *args)
   char *s, *save;
   char argvs[HB_MAX_NUM_PROC_ARGV][HB_MAX_SZ_PROC_ARGV];
   char *argvp[HB_MAX_NUM_PROC_ARGV];
+  PROCESS_DETACH_INFO detach_info;
 
   if (hb_Resource == NULL)
     {
@@ -6772,6 +6775,7 @@ hb_start_util_process (char *args)
       return NO_ERROR;
     }
 
+  process_detach_prepare (&detach_info, NULL);
   pid = fork ();
   if (pid < 0)
     {
@@ -6797,11 +6801,12 @@ hb_start_util_process (char *args)
 	}
 
       envvar_bindir_file (executable_path, PATH_MAX, argvp[0]);
+      /* only the descriptors of the master itself: its output already goes to its console log (CBRD-27443) */
+      process_detach_child (&detach_info);
       (void) execv (executable_path, argvp);
 
-      (void) pthread_mutex_unlock (&hb_Resource->lock);
-      css_master_cleanup (SIGTERM);
-      return NO_ERROR;
+      /* the child of a multi-threaded master: no cleanup of the master's state */
+      _exit (127);
     }
   else
     {

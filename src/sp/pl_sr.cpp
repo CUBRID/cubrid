@@ -67,6 +67,13 @@ namespace cubpl
   class server_monitor_task;
   struct bootstrap_request;
 
+  /* console log of cub_pl started by a background server, relative to the log directory (CBRD-27443) */
+  static std::string
+  pl_console_name (const std::string &db_name)
+  {
+    return "server/" + db_name + "_pl_console.log";
+  }
+
   /*********************************************************************
    * server_manager - declaration
    *********************************************************************/
@@ -281,6 +288,15 @@ namespace cubpl
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_START_PL_SERVER, 1,
 		m_db_name.c_str ());
+#if !defined (WINDOWS)
+	if (process_is_background ())
+	  {
+	    /* the server is not ready yet, so this still reaches whoever started it (CBRD-27443) */
+	    char path[PATH_MAX];
+	    (void) process_console_path (path, sizeof (path), pl_console_name (m_db_name).c_str ());
+	    fprintf (stderr, "See %s for the output of cub_pl.\n", path);
+	  }
+#endif
 	return er_errid ();
       }
   }
@@ -362,8 +378,18 @@ namespace cubpl
 	int status;
 
 	pl_reset_info (m_db_name.c_str ());
+#if defined (WINDOWS)
 	int pid = create_child_process (m_executable_path.c_str (), m_argv, 0 /* do not wait */, nullptr, nullptr, nullptr,
 					&status);
+#else
+	/* cub_pl outlives the command that started the server, so it must not keep that command's descriptors. the
+	 * server starts it before it is ready, so a background server gives it a console log from the start
+	 * (CBRD-27443). */
+	std::string console_name = pl_console_name (m_db_name);
+	int pid = create_background_process (m_executable_path.c_str (), m_argv,
+					     process_is_background () ? console_name.c_str () : nullptr);
+	(void) status;
+#endif
 	if (pid > 1) // parent
 	  {
 	    m_pid = pid;

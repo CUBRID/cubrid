@@ -30,6 +30,7 @@
 #include "error_manager.h"
 #include "master_util.h"
 #include "master_server_monitor.hpp"
+#include "process_util.h"
 
 std::unique_ptr<server_monitor> master_Server_monitor = nullptr;
 bool auto_Restart_server = false;
@@ -300,7 +301,9 @@ int
 server_monitor::try_revive_server (const std::string &exec_path, char *const *argv)
 {
   pid_t pid;
+  PROCESS_DETACH_INFO detach_info;
 
+  process_detach_prepare (&detach_info, NULL);
   pid = fork ();
   if (pid < 0)
     {
@@ -308,6 +311,8 @@ server_monitor::try_revive_server (const std::string &exec_path, char *const *ar
     }
   else if (pid == 0)
     {
+      /* only the descriptors of the master itself: its output already goes to its console log (CBRD-27443) */
+      process_detach_child (&detach_info);
       execv (exec_path.c_str (), argv);
       /* the exec failed. end this copy of cub_master at once, without its atexit handlers or destructors.
        * the parent sees the exit as a quick failure of the revive. */
