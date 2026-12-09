@@ -234,9 +234,10 @@ qo_push_rownum_bound_to_derived (PARSER_CONTEXT * parser, PT_NODE * query)
     }
 
   /* NO_PUSH_PRED as in the copy-push of WHERE terms (mq_copypush_sargable_terms_helper ()), and the SELECT of an
-   * UPDATE or DELETE as in the view merge check (mq_is_pushable_subquery ()) */
+   * UPDATE or DELETE or one with an analytic function, which reads all the rows before ROWNUM, as in the view merge
+   * check (mq_is_pushable_subquery ()) */
   if ((query->info.query.q.select.hint & PT_HINT_NO_PUSH_PRED) || query->info.query.scan_op_type == S_DELETE
-      || query->info.query.scan_op_type == S_UPDATE)
+      || query->info.query.scan_op_type == S_UPDATE || pt_has_analytic (parser, query))
     {
       return;
     }
