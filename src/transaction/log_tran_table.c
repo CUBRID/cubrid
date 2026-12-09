@@ -4335,6 +4335,9 @@ logtb_tran_lock_global_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   (void) mht_map_no_key (thread_p, tdes->log_upd_stats.unique_stats_hash, logtb_tran_collect_unique_stats_func, &list);
   list = logtb_tran_sort_unique_stats_by_btid (list);
 
+  /* a commit may wait here for an entry and then read a root page, so it must not hold a page another thread needs */
+  assert (list == NULL || !pgbuf_has_perm_pages_fixed (thread_p));
+
   for (unique_stats = list; unique_stats != NULL; unique_stats = unique_stats->lock_next)
     {
       assert (unique_stats->locked_global_stats == NULL);
