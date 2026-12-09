@@ -67,6 +67,10 @@ namespace cubschema
     system_metadata_definition get_synonym ();
     system_metadata_definition get_histogram ();
     system_metadata_definition get_global_tran ();
+    system_metadata_definition get_sensitivity_label ();
+    system_metadata_definition get_sensitivity_label_grade ();
+    system_metadata_definition get_sensitivity_label_info_type ();
+    system_metadata_definition get_sensitivity_label_source ();
     system_metadata_definition get_package ();
     system_metadata_definition get_package_code ();
     system_metadata_definition get_package_var ();
@@ -100,6 +104,10 @@ namespace cubschema
     system_metadata_definition get_view_synonym ();
     system_metadata_definition get_view_server ();
     system_metadata_definition get_view_db_histogram ();
+    system_metadata_definition get_view_sensitivity_label ();
+    system_metadata_definition get_view_sensitivity_label_grade ();
+    system_metadata_definition get_view_sensitivity_label_info_type ();
+    system_metadata_definition get_view_sensitivity_label_source ();
     system_metadata_definition get_view_package ();
     system_metadata_definition get_view_package_code ();
   }
@@ -130,6 +138,10 @@ std::string sm_define_view_charset_spec (void);
 std::string sm_define_view_synonym_spec (void);
 std::string sm_define_view_server_spec (void);
 std::string sm_define_view_histogram_spec (void);
+std::string sm_define_view_sensitivity_label_spec (void);
+std::string sm_define_view_sensitivity_label_grade_spec (void);
+std::string sm_define_view_sensitivity_label_info_type_spec (void);
+std::string sm_define_view_sensitivity_label_source_spec (void);
 std::string sm_define_view_package_spec (void);
 std::string sm_define_view_package_code_spec (void);
 

@@ -33,6 +33,7 @@ package com.cubrid.jsp.data;
 
 import com.cubrid.jsp.protocol.PackableObject;
 import com.cubrid.plcsql.compiler.serverapi.ServerConstants;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Set;
@@ -65,6 +66,20 @@ public class CompileResponse implements PackableObject {
     // only for sp
     public String javaSignature = null;
     public int sqlDataAccess = ServerConstants.SP_SQL_TYPE_UNKNOWN;
+
+    // a field of a correlation name the code reads, such as QTY of :OBJ.QTY
+    public static class CorrelationUse {
+        public final String name;
+        public final String field;
+
+        public CorrelationUse(String name, String field) {
+            this.name = name;
+            this.field = field;
+        }
+    }
+
+    // only for sp: filled only when the request has correlation names
+    private List<CorrelationUse> correlationUses = Collections.emptyList();
 
     private static synchronized String getCompileId() {
         return String.format("%d_%d", compileSeqNo++, System.currentTimeMillis());
@@ -141,6 +156,21 @@ public class CompileResponse implements PackableObject {
         this.dependencies = dependencies;
     }
 
+    // for Stored Procedure: the result of a check with correlation names. The code is not
+    // translated nor compiled
+    public CompileResponse(List<CorrelationUse> correlationUses) {
+
+        this.errCode = 0;
+        this.type = CompileRequest.PLCSQL_COMPILE_TYPE_SP;
+        this.translated = "";
+        this.className = "";
+        this.compileId = "";
+        this.compiledCode = new byte[0];
+        this.javaSignature = "";
+        this.dependencies = Collections.emptySet();
+        this.correlationUses = correlationUses;
+    }
+
     // for Package Spec
     public CompileResponse(
             int type, String translated, String className, Set<Dependency> dependencies) {
@@ -190,6 +220,12 @@ public class CompileResponse implements PackableObject {
                         }
                     } else {
                         packer.packInt(0);
+                    }
+
+                    packer.packInt(correlationUses.size());
+                    for (CorrelationUse u : correlationUses) {
+                        packer.packString(u.name);
+                        packer.packString(u.field);
                     }
 
                     break;

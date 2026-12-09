@@ -1537,13 +1537,13 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1409 Replacing system generated stored procedure is not allowed.
 
-1410 Unused error code.
-1411 Unused error code.
-1412 Unused error code.
-1413 Unused error code.
-1414 Unused error code.
-1415 Unused error code.
-1416 Unused error code.
+1410 Sensitivity label %1$s "%2$s" already exists.
+1411 Sensitivity label %1$s "%2$s" does not exist.
+1412 Sensitivity label %1$s "%2$s" is referenced by a label.
+1413 Sensitivity label grade level %1$d already exists.
+1414 Column "%1$s" of "%2$s" already has a sensitivity label.
+1415 Column "%1$s" of "%2$s" has no sensitivity label.
+1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
 1418 Unused error code.
 1419 Unused error code.
@@ -1564,24 +1564,34 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
 
-1428 Package "%1$s" already exists.
-1429 Package Body "%1$s" already exists.
-1430 Package "%1$s" does not exist.
-1431 Package Body "%1$s" does not exist.
-1432 Package compile error: %1$s
-1433 The owner or a member of DBA group can %1$s a package.
-1434 Dropping a system generated package is not allowed.
-1435 Package procedure's unique name must be shorter than 255 bytes.
-1436 Duplicate package name '%1$s' in the name list.
+1428 HA constraint violation: A replication key candidate (PRIMARY KEY or NOT NULL UNIQUE) is required in HA mode. Otherwise, set the replication option to OFF.
 
-1437 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+1429 HA constraint violation: Changing replication option is not allowed in HA mode.
 
-1438 %1$s cannot be applied to package routine '%2$s'.
-1439 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
-1440 Creating a system generated package or its body is not allowed.
-1441 Altering a system generated package is not allowed.
+1430 HA constraint violation: A replication-enabled table cannot define a foreign key referencing a table with replication option OFF in HA mode.
 
-1442 Last Error
+1431 HA constraint violation: %1$d constraint(s) failed, so HA mode cannot be started. Refer to '%2$s' for more details.
+
+1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
+
+1433 Package "%1$s" already exists.
+1434 Package Body "%1$s" already exists.
+1435 Package "%1$s" does not exist.
+1436 Package Body "%1$s" does not exist.
+1437 Package compile error: %1$s
+1438 The owner or a member of DBA group can %1$s a package.
+1439 Dropping a system generated package is not allowed.
+1440 Package procedure's unique name must be shorter than 255 bytes.
+1441 Duplicate package name '%1$s' in the name list.
+
+1442 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1443 %1$s cannot be applied to package routine '%2$s'.
+1444 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1445 Creating a system generated package or its body is not allowed.
+1446 Altering a system generated package is not allowed.
+
+1447 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1749,7 +1759,8 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 137 Maximum length of a server user is %1$d bytes.
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
-141 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+141 Length of a sensitivity label name must be between 1 and %1$d bytes.
+142 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2103,9 +2114,14 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 345 SELECT INTO is not allowed in an operand of UNION, INTERSECT or EXCEPT in Static SQL.
 346 Argument %1$d of %2$s must be a bind variable (? or :name) because it is passed to an %3$s parameter.
 347 Argument %1$d of %2$s is bound as an IN value by a USING clause but is passed to an %3$s parameter.
+348 No options specified for ALTER SENSITIVITY LABEL.
+349 The level of a sensitivity label grade must be 1 or greater.
+350 %1$s is specified more than once for a sensitivity label.
+351 GRADE is required for a sensitivity label.
+352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
 
-348 Package "%1$s" does not exist.
-349 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
+353 Package "%1$s" does not exist.
+354 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME

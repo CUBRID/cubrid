@@ -58,6 +58,8 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
     public final String unitOwner;
 
     private final InstanceStore iStore;
+    // lines before the code of the user. The markers are moved up by it when the class is loaded.
+    private final int lineOffset;
 
     private Set<String> javaTypesUsed = new HashSet<>();
 
@@ -103,11 +105,13 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
             InstanceStore iStore,
             Map<String, Integer> authCheckedIndex,
             Map<String, Integer> methodIndex,
-            String unitOwner) {
+            String unitOwner,
+            int lineOffset) {
         this.iStore = iStore;
         this.authCheckedIndex = authCheckedIndex;
         this.methodIndex = methodIndex;
         this.unitOwner = unitOwner;
+        this.lineOffset = lineOffset;
     }
 
     // Per-activation cache of what a direct call needs (SpLib.DirectCallCache), in two slot spaces.
@@ -253,10 +257,15 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
         StringBuilder codeRangeMarkers = new StringBuilder();
         ctr.resolve(0, codeLines, codeRangeMarkers);
 
+        // Without an offset, the class calls the method with one argument, as before.
+        // So the class of a procedure of a user also loads on a PL server without the offset.
+        String offsetArg = (lineOffset == 0) ? "" : ", " + lineOffset;
         String crmlDef =
                 "  private static List<CodeRangeMarker> codeRangeMarkerList = buildCodeRangeMarkerList(\""
                         + codeRangeMarkers
-                        + "\");";
+                        + "\""
+                        + offsetArg
+                        + ");";
         int i;
         for (i = 0; i < codeLines.size(); i++) {
             if (codeLines.get(i).startsWith("public class ")) {
@@ -837,10 +846,11 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
 
         Type ty = node.typeSpec.type;
         String tyJava = getJavaCodeOfType(ty);
+        String name = Misc.getJavaName(node.name);
         if (node.val == null || node.isPkgItem) {
 
             if (node.val != null) {
-                addPkgVarInit(node, node.name + "[0]", node.notNull, node.val);
+                addPkgVarInit(node, name + "[0]", node.notNull, node.val);
             }
 
             String code;
@@ -848,13 +858,11 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                 code =
                         getModifier(node)
                                 + String.format(
-                                        "%1$s[] %2$s = new %1$s[] { new %1$s() };",
-                                        tyJava, node.name);
+                                        "%1$s[] %2$s = new %1$s[] { new %1$s() };", tyJava, name);
             } else {
                 code =
                         getModifier(node)
-                                + String.format(
-                                        "%1$s[] %2$s = new %1$s[] { null };", tyJava, node.name);
+                                + String.format("%1$s[] %2$s = new %1$s[] { null };", tyJava, name);
             }
             return new CodeTemplate("DeclVar", Misc.UNKNOWN_LINE_COLUMN, code);
         } else {
@@ -865,7 +873,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                     "%'TYPE'%",
                     tyJava,
                     "%'NAME'%",
-                    node.name,
+                    name,
                     "%'+VAL'%",
                     visit(node.val));
         }

@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <limits.h>
 
 #include "memory_alloc.h"
 #include "area_alloc.h"
@@ -133,9 +134,11 @@ struct ws_deferred_free
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
 };
 
-static bool ws_Defer_free = false;
-static WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
-static WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+/* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
+ * sub-client thread aborts and frees only the objects of its own workspace. */
+static CUB_THREAD_LOCAL bool ws_Defer_free = false;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
 
 /*
  * Null_object
@@ -2479,8 +2482,9 @@ ws_final (bool is_sub)
     }
 
   /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
-   * db_shutdown () does nothing, so this runs at the next restart (boot_client_common ()); a client that
-   * exits without restarting leaves them to the process exit. */
+   * db_shutdown () of the main client does nothing, so this runs at the next restart (boot_client_common ()); a
+   * client that exits without restarting leaves them to the process exit. A sub-client still reaches here through
+   * db_shutdown_sub () after the server goes down. */
   ws_free_deferred_objects ();
 
   if (prm_get_bool_value (PRM_ID_WS_MEMORY_REPORT))
@@ -5574,8 +5578,9 @@ ws_repl::ws_clear_all_repl_objs (void)
  */
 int
 ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int packed_pkey_value_length,
-				  RECDES * recdes, int operation, bool has_index, char *packed_prior_value,
-				  int packed_prior_value_length, bool serial_issue)
+				  const char *rk_metadata, int rk_metadata_length, RECDES * recdes, int operation,
+				  bool has_index, char *packed_prior_value, int packed_prior_value_length,
+				  bool serial_issue)
 {
   WS_REPL_OBJ *repl_obj = NULL;
 
@@ -5591,15 +5596,27 @@ ws_repl::ws_add_to_repl_obj_list (OID * class_oid, char *packed_pkey_value, int 
 
   COPY_OID (&repl_obj->class_oid, class_oid);
 
+  if (packed_pkey_value_length > INT_MAX - rk_metadata_length)
+    {
+      free_and_init (repl_obj);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "Replication-key payload is too large.");
+      return ER_HA_GENERIC_ERROR;
+    }
+
   repl_obj->packed_pkey_value_length = packed_pkey_value_length;
-  repl_obj->packed_pkey_value = (char *) malloc (packed_pkey_value_length);
+  repl_obj->packed_pkey_value = (char *) malloc (packed_pkey_value_length + rk_metadata_length);
   if (repl_obj->packed_pkey_value == NULL)
     {
-      free (repl_obj);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WS_REPL_OBJ));
+      free_and_init (repl_obj);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      packed_pkey_value_length + rk_metadata_length);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+
   memcpy (repl_obj->packed_pkey_value, packed_pkey_value, packed_pkey_value_length);
+  repl_obj->rk_metadata = repl_obj->packed_pkey_value + packed_pkey_value_length;
+  memcpy (repl_obj->rk_metadata, rk_metadata, rk_metadata_length);
+  repl_obj->rk_metadata_length = rk_metadata_length;
 
   repl_obj->serial_issue = serial_issue;
   repl_obj->packed_prior_value = NULL;

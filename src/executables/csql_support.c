@@ -655,6 +655,7 @@ void
 csql_display_session_err (DB_SESSION * session, int line_no)
 {
   DB_SESSION_ERROR *err;
+  int stmt_line_no = line_no;
   int col_no = 0;
 
   csql_Error_code = CSQL_ERR_SQL_ERROR;
@@ -667,11 +668,10 @@ csql_display_session_err (DB_SESSION * session, int line_no)
       if (err != NULL)
 	{
 	  /* the position in the error list is a line counted by the lexer; line_no is a line of the input already */
-	  err = db_get_next_error (err, &line_no, &col_no);
-	  if (line_no > 0)
-	    {
-	      line_no = csql_edit_contents_get_input_line (line_no);
-	    }
+	  int err_line_no = 0;
+
+	  err = db_get_next_error (err, &err_line_no, &col_no);
+	  line_no = (err_line_no > 0) ? csql_edit_contents_get_input_line (err_line_no) : stmt_line_no;
 	}
       if (line_no > 0)
 	{

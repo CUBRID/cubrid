@@ -421,9 +421,14 @@ public class ExecuteThread extends Thread {
 
         try {
             CompileRequest request = new CompileRequest(unpacker);
+
+            // a check with correlation names is not translated, so it has nothing to compile with
+            // javac
+            boolean checkOnly = !request.correlationNames.isEmpty();
+
             Set<String> referencedClasses = new HashSet<>();
             response = PlcsqlCompilerMain.compilePLCSQL(request, referencedClasses);
-            if (response.errCode == 0) {
+            if (response.errCode == 0 && !checkOnly) {
                 switch (response.type) {
                     case CompileRequest.PLCSQL_COMPILE_TYPE_SP:
                     case CompileRequest.PLCSQL_COMPILE_TYPE_PKG_SPEC:

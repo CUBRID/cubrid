@@ -47,6 +47,10 @@ public class DeclVar extends DeclIdTypeDeclared {
     public final boolean notNull;
     public Expr val; // given in the visit of the declaration (see ParseTreeConverter)
 
+    // the record :OBJ of a correlation name of a trigger, when the request names the
+    // correlation names to check the block
+    public boolean isCorrelationName = false;
+
     public DeclVar(
             ParserRuleContext ctx,
             String name,

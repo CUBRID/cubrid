@@ -150,7 +150,9 @@ static PT_NODE *pt_set_operation_select_list (PARSER_CONTEXT * parser, PT_NODE *
 static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_NODE * select_list,
 					    bool to_positions);
 static bool pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list,
-				     SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt);
+				     bool explicit_only, SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt);
+static void pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt);
+static bool pt_fold_union_is_kept_collate (PT_NODE * col);
 static const char *pt_set_operation_column_name (PARSER_CONTEXT * parser, PT_NODE * col, bool * printed);
 static void pt_fold_union_name_columns (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list);
 static PT_NODE *pt_fold_union_as_derived (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * select_list,
@@ -215,6 +217,7 @@ static void pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node);
+static void pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_create_package (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_drop_package (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_check_alter_package (PARSER_CONTEXT * parser, PT_NODE * node);
@@ -4301,12 +4304,23 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list)
 int
 pt_attr_check_default_cs_coll (PARSER_CONTEXT * parser, PT_NODE * attr, int default_cs, int default_coll)
 {
-  int attr_cs = attr->data_type->info.data_type.units;
-  int attr_coll = attr->data_type->info.data_type.collation_id;
+  int attr_cs;
+  int attr_coll;
   LANG_COLLATION *lc;
   int err = NO_ERROR;
 
   assert (default_coll >= 0);
+
+  if (attr->data_type == NULL)
+    {
+      /* A view column derived from a NULL literal or a NULL-typed expression (e.g. "select null m",
+       * "select concat (null, null) m") is typed VARCHAR without a data type node. Leave it as is: the default domain
+       * is used, the same as when the view is first created. */
+      return NO_ERROR;
+    }
+
+  attr_cs = attr->data_type->info.data_type.units;
+  attr_coll = attr->data_type->info.data_type.collation_id;
 
   if (attr->data_type->info.data_type.has_cs_spec)
     {
@@ -5323,6 +5337,8 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 	  MOP me = NULL;
 	  MOP owner = NULL;
 	  bool change_owner_flag = false;
+	  PT_NODE *const save_next = qry->next;
+	  PT_NODE *checked = NULL;
 
 	  if (db_client_type_is_loaddb ())
 	    {
@@ -5340,7 +5356,15 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter)
 		}
 	    }
 
-	  pt_validate_query_spec (parser, qry, db);
+	  if (pt_validate_query_spec (parser, qry, db, &checked) == NO_ERROR && checked != NULL)
+	    {
+	      /* the checks can leave another node in place of the query and free the query, as a set operation whose
+	       * operands are all empty folds into one of them: the statement takes that node, as ALTER VIEW ... AS does
+	       * (pt_check_create_view ()). Left with the freed node, do_alter () got no query, so ADD QUERY added none
+	       * and CHANGE QUERY failed (CBRD-28385) */
+	      checked->next = save_next;
+	      alter->info.alter.alter_clause.query.query = checked;
+	    }
 
 	  if (change_owner_flag)
 	    {
@@ -8534,6 +8558,7 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
   bool found_auto_increment = false;
   bool found_tbl_comment = false;
   bool found_tbl_encrypt = false;
+  bool found_tbl_replication = false;
   int error = NO_ERROR;
 
   entity_type = node->info.create_entity.entity_type;
@@ -8658,6 +8683,20 @@ pt_check_create_entity (PARSER_CONTEXT * parser, PT_NODE * node)
 	    else
 	      {
 		found_tbl_encrypt = true;
+	      }
+	  }
+	  break;
+	case PT_TABLE_OPTION_REPLICATION:
+	  {
+	    if (found_tbl_replication)
+	      {
+		PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DUPLICATE_TABLE_OPTION,
+			    parser_print_tree (parser, tbl_opt));
+		return;
+	      }
+	    else
+	      {
+		found_tbl_replication = true;
 	      }
 	  }
 	  break;
@@ -9608,6 +9647,58 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
   /* old_synonym_obj != NULL && new_synonym_obj == NULL && er_errid () == ER_LC_UNKNOWN_CLASSNAME */
 }
 
+/*
+ * pt_check_sensitivity_label () - static checks of CREATE/ALTER/DROP SENSITIVITY LABEL
+ *   return: none
+ *   parser(in): parser context
+ *   node(in): the statement
+ *
+ *   Whether a name or a level is registered is checked at execution, since it can change after prepare.
+ */
+static void
+pt_check_sensitivity_label (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_SENSITIVITY_LABEL_INFO *info = &node->info.sensitivity_label;
+  PT_NODE *target, *other;
+
+  if (info->level != NULL && info->level->info.value.data_value.i < 1)
+    {
+      PT_ERRORm (parser, info->level, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_INVALID_LEVEL);
+      return;
+    }
+
+  if (node->node_type == PT_ALTER_SENSITIVITY_LABEL && info->new_name == NULL && info->level == NULL
+      && info->comment == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_SENSITIVITY_LABEL_ALTER_NO_OPTION);
+      return;
+    }
+
+  if (info->kind != PT_SENSITIVITY_LABEL_COLUMN)
+    {
+      return;
+    }
+
+  /* pt_set_user_specified_name () has put the current user on each class name written without an owner, so t.a and
+   * <current user>.t.a compare equal */
+  for (target = info->target_list; target != NULL; target = target->next)
+    {
+      for (other = target->next; other != NULL; other = other->next)
+	{
+	  if (!pt_str_compare (PT_NAME_ORIGINAL (target->info.dot.arg1), PT_NAME_ORIGINAL (other->info.dot.arg1),
+			       CASE_INSENSITIVE)
+	      && !pt_str_compare (PT_NAME_ORIGINAL (target->info.dot.arg2), PT_NAME_ORIGINAL (other->info.dot.arg2),
+				  CASE_INSENSITIVE))
+	    {
+	      PT_ERRORmf2 (parser, other, MSGCAT_SET_PARSER_SEMANTIC,
+			   MSGCAT_SEMANTIC_SENSITIVITY_LABEL_DUPLICATE_COLUMN, PT_NAME_ORIGINAL (other->info.dot.arg2),
+			   PT_NAME_ORIGINAL (other->info.dot.arg1));
+	      return;
+	    }
+	}
+    }
+}
+
 static bool
 pt_is_defined_class (PARSER_CONTEXT * parser, PT_NODE * data_type)
 {
@@ -10331,6 +10422,8 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
   bool is_for_spec = true;
   bool is_package = false;
   PT_NODE *auth_cmd_list = node->info.grant.auth_cmd_list;
+  const AU_SYSTEM_OBJECT *sys_obj = au_find_system_object (PT_GET_SYSTEM_OBJECT (node));
+
   while (auth_cmd_list)
     {
       PT_PRIV_TYPE pt_auth = auth_cmd_list->info.auth_cmd.auth_cmd;
@@ -10344,7 +10437,25 @@ pt_check_grant_revoke (PARSER_CONTEXT * parser, PT_NODE * node)
       auth_cmd_list = auth_cmd_list->next;
     }
 
-  if (is_for_spec == true)
+  if (sys_obj != NULL)
+    {
+      if (node->node_type == PT_GRANT && node->info.grant.grant_option == PT_GRANT_OPTION)
+	{
+	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_AU_GRANT_OPTION_NOT_ALLOWED,
+		      sys_obj->name);
+	}
+
+      for (auth_cmd_list = PT_GET_AUTH_CMD_LIST (node); auth_cmd_list != NULL; auth_cmd_list = auth_cmd_list->next)
+	{
+	  if ((pt_auth_to_db_auth (auth_cmd_list) & sys_obj->privileges) == 0)
+	    {
+	      PT_ERRORmf (parser, auth_cmd_list, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NOT_ALLOWED_HERE,
+			  pt_show_priv (auth_cmd_list->info.auth_cmd.auth_cmd));
+	      break;
+	    }
+	}
+    }
+  else if (is_for_spec == true)
     {
       /* Replace each Entity Spec with an Equivalent flat list */
       info.spec_parent = NULL;
@@ -13945,6 +14056,12 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
       pt_check_rename_synonym (parser, node);
       break;
 
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
+      pt_check_sensitivity_label (parser, node);
+      break;
+
     case PT_CREATE_STORED_PROCEDURE:
       pt_check_create_stored_procedure (parser, node);
       break;
@@ -16669,16 +16786,24 @@ pt_has_using_index_clause (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   parser(in): handle to context used to parse the query_specs
  *   s(in): a query_spec in parse_tree form
  *   c(in): a vclass object
+ *   checked(out): if not NULL, the query_spec as the checks left it, or NULL on an error. The checks can leave another
+ *		   node in its place and free it, as a set operation whose operands are all empty folds into one of them
+ *		   (CBRD-28385), so a caller that keeps the query_spec takes this node
  */
 
 int
-pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
+pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c, PT_NODE ** checked)
 {
   PT_NODE *attrs = NULL;
   int error_code = NO_ERROR;
   bool do_not_replace_orderby;
 
   assert (parser != NULL && s != NULL && c != NULL);
+
+  if (checked != NULL)
+    {
+      *checked = NULL;
+    }
 
   /* a syntax error for query_spec */
   if (pt_has_error (parser))
@@ -16737,6 +16862,11 @@ pt_validate_query_spec (PARSER_CONTEXT * parser, PT_NODE * s, DB_OBJECT * c)
       error_code = ER_GENERIC_ERROR;
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 0);
       goto error_exit;
+    }
+
+  if (checked != NULL)
+    {
+      *checked = s;
     }
 
   return error_code;
@@ -19162,12 +19292,17 @@ pt_apply_union_select_list_collation (PARSER_CONTEXT * parser, PT_NODE * query, 
 /*
  * pt_mark_union_leaf_nodes () - walking function for setting for each UNION
  *				 DIFFERENCE/INTERSECTION query if it is a root
- *				 of a leaf node.
+ *				 of a leaf node, and for each of its operands
+ *				 that it is one.
  *   return:
  *   parser(in):
  *   node(in):
  *   arg(in):
  *   continue_walk(in/out):
+ *
+ * Note: the semantic check types an operand before it reaches the set operation (pt_semantic_check_local ()): an
+ *	 operand is marked to stay a query here, ahead of the check, so that one that returns no row is left to the
+ *	 set operation to fold (pt_eval_type ()).
  */
 static PT_NODE *
 pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -19181,11 +19316,19 @@ pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
 	{
 	  arg->info.query.q.union_.is_leaf_node = 1;
 	}
+      if (arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type))
+	{
+	  arg->info.query.flag.stays_query = 1;
+	}
 
       arg = node->info.query.q.union_.arg2;
       if (PT_IS_UNION (arg) || PT_IS_INTERSECTION (arg) || PT_IS_DIFFERENCE (arg))
 	{
 	  arg->info.query.q.union_.is_leaf_node = 1;
+	}
+      if (arg != NULL && PT_IS_QUERY_NODE_TYPE (arg->node_type))
+	{
+	  arg->info.query.flag.stays_query = 1;
 	}
     }
 
@@ -19454,6 +19597,64 @@ pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * query)
 
 
 /*
+ * pt_mark_set_operations_stay_queries () - mark the set operations and SELECTs a query is made of, to fold into an
+ *					     empty operand instead of a value
+ *   return: void
+ *   node(in): the query, or one of its operands
+ *
+ * Note: called for the statement when it is compiled (db_compile_statement_local (), CBRD-28385) and again on the copy
+ *	 that is typed with its bound values (db_execute_and_keep_statement_local ()): a statement left as a value is
+ *	 not a query, and nothing executes it. It does not go into a SELECT, so the set operations of its subqueries
+ *	 and derived tables are not marked; neither are those of a view (pt_mark_view_query_stay_queries ()).
+ *
+ * Note: the operands of the statement's set operations are PT_IS_UNION_QUERY (mq_set_union_query ()), so typing does
+ *	 not fold a SELECT operand into a value. It folds a set operation whose operands are all empty, which would
+ *	 then leave the set operation above it without a query to fold into.
+ */
+void
+pt_mark_set_operations_stay_queries (PT_NODE * node)
+{
+  while (PT_IS_UNION (node) || PT_IS_DIFFERENCE (node) || PT_IS_INTERSECTION (node))
+    {
+      node->info.query.flag.stays_query = 1;
+      pt_mark_set_operations_stay_queries (node->info.query.q.union_.arg2);
+      node = node->info.query.q.union_.arg1;
+    }
+
+  /* A SELECT in parentheses is typed as a subquery, which folds into a value when its WHERE turns out false only
+   * after its CTE is folded (pt_eval_type ()): the statement, or the operand its set operation folds into, would be
+   * left without a query. */
+  if (node != NULL && node->node_type == PT_SELECT)
+    {
+      node->info.query.flag.stays_query = 1;
+    }
+}
+
+/*
+ * pt_mark_view_query_stay_queries () - mark the query of a view to fold into an empty operand instead of a value
+ *   return: void
+ *   parser(in): parser context
+ *   query(in): the query of CREATE VIEW or ALTER VIEW, or the query spec of a view that a statement reads
+ *
+ * Note: a view takes its columns from its query, and a statement that reads the view types the query again from the
+ *	 text the view keeps (mq_translate_subqueries ()): a set operation of empty operands, as over a CTE whose WHERE
+ *	 is false, folded into a value there and left the view no query (CBRD-28385). Marked when the view is made and
+ *	 when it is read, it stays a query that returns no row. The queries of its derived tables and CTEs fold as in
+ *	 any statement: a view prints such a folded query in its place, not "(null)" (pt_print_false_query (),
+ *	 CBRD-28222).
+ */
+void
+pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  if (!PT_IS_QUERY (query))
+    {
+      return;
+    }
+
+  pt_mark_set_operations_stay_queries (query);
+}
+
+/*
  * pt_check_union_is_foldable - decide if union can be folded
  *
  *  return : union foldability
@@ -19520,10 +19721,12 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
 
   if (fold_as == STATEMENT_SET_FOLD_AS_NULL && union_node->info.query.flag.stays_query)
     {
-      /* A set operation of a statement typed again with its bound values is not folded into a value, which would
-       * leave nothing to execute (db_execute_and_keep_statement_local ()). It folds into an empty operand instead,
-       * which returns no row; a SELECT with a false WHERE on top is not even sent to the server
-       * (do_select_internal ()). An operand already folded into a value cannot take its place. */
+      /* A set operation of a statement, as compiled or typed again with its bound values, is not folded into a
+       * value, which would leave nothing to execute (pt_mark_set_operations_stay_queries ()). It folds into an empty
+       * operand instead, which returns no row; a SELECT with a false WHERE on top is not even sent to the server
+       * (do_select_internal ()). Neither is one that is itself an operand of a set operation, which reads the
+       * domains of its columns when it folds (pt_fold_union_collation ()). An operand already folded into a value
+       * cannot take its place. */
       if (arg1_is_null && PT_IS_QUERY_NODE_TYPE (arg1->node_type))
 	{
 	  fold_as = STATEMENT_SET_FOLD_AS_ARG1;
@@ -19746,6 +19949,7 @@ pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_
  *  parser (in) : Parser context.
  *  active (in) : the operand the set operation folds to
  *  empty_list (in) : the select list of its empty operand, NULL when that operand was folded into a value
+ *  explicit_only (in) : take from the empty operand only a collation it gives with a COLLATE (pt_fold_union ())
  *  cinfo (out) : allocated when a column of the active node takes the collation of the empty operand, NULL
  *		  otherwise; the caller applies it (pt_apply_union_select_list_collation ()) and frees it
  *  cinfo_cnt (out) : the number of its elements
@@ -19756,7 +19960,7 @@ pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_
  *	  column left to tell it.
  */
 static bool
-pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list,
+pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * empty_list, bool explicit_only,
 			 SEMAN_COMPATIBLE_INFO ** cinfo, int *cinfo_cnt)
 {
   PT_NODE *att1, *att2;
@@ -19811,12 +20015,25 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
 
       if (pt_common_collation (&(*cinfo)[i].coll_infer, &info2.coll_infer, NULL, 2, false, &coll_id, &codeset) != 0)
 	{
+	  if (pt_fold_union_is_kept_collate (att2))
+	    {
+	      /* a COLLATE the empty operand keeps from a set operation folded into it, against a COLLATE of the active
+	       * node: the active node keeps its collation, as it did when the empty operand did not keep the COLLATE */
+	      continue;
+	    }
+
 	  free_and_init (*cinfo);
 	  return false;
 	}
 
       if (coll_id != (*cinfo)[i].coll_infer.coll_id)
 	{
+	  if (explicit_only && info2.coll_infer.coerc_level != PT_COLLATION_NOT_COERC)
+	    {
+	      /* the active node keeps its own collation, as before */
+	      continue;
+	    }
+
 	  (*cinfo)[i] = info2;
 	  changed = true;
 	}
@@ -19830,6 +20047,64 @@ pt_fold_union_collation (PARSER_CONTEXT * parser, PT_NODE * active, PT_NODE * em
 
   *cinfo_cnt = cnt;
   return true;
+}
+
+/*
+ * pt_fold_union_keep_collate - keep as a COLLATE the collation that a column of an empty operand took from a COLLATE
+ *				of the operand folded away
+ *
+ *  return : void
+ *  active (in) : the empty SELECT that takes the place of the set operation, its collations applied
+ *  cinfo (in) : the collations it took (pt_fold_union_collation ())
+ *  cinfo_cnt (in) : the number of their elements
+ *
+ *  Note: a set operation above the node compares a column in the collation of its least coercible operand
+ *	  (pt_get_select_list_coll_compat (), pt_fold_union_collation ()). The cast that gave the column its collation
+ *	  takes the coercibility of the column under it (pt_get_collation_info ()), so without the COLLATE of the
+ *	  operand folded away a column of that set operation of the same coercibility left it undecided, and the set
+ *	  operation dropped its DISTINCT (CBRD-28385).
+ */
+static void
+pt_fold_union_keep_collate (PT_NODE * active, SEMAN_COMPATIBLE_INFO * cinfo, int cinfo_cnt)
+{
+  PT_NODE *att;
+  int i;
+
+  if (active->node_type != PT_SELECT || PT_IS_VALUE_QUERY (active))
+    {
+      return;
+    }
+
+  for (att = active->info.query.q.select.list, i = 0; att != NULL && i < cinfo_cnt; att = att->next, i++)
+    {
+      /* a column that took the collation is a cast (pt_make_cast_with_compatible_info ()); one with a COLLATE of its
+       * own did not take it */
+      if (cinfo[i].coll_infer.coerc_level == PT_COLLATION_NOT_COERC && att->node_type == PT_EXPR
+	  && att->info.expr.op == PT_CAST && !PT_HAS_COLLATION_MODIFIER (att) && PT_HAS_COLLATION (att->type_enum)
+	  && att->data_type != NULL && att->data_type->info.data_type.collation_id == cinfo[i].coll_infer.coll_id)
+	{
+	  PT_SET_NODE_COLL_MODIFIER (att, cinfo[i].coll_infer.coll_id);
+	}
+    }
+}
+
+/*
+ * pt_fold_union_is_kept_collate - whether a column of an empty operand is a COLLATE it keeps from a set operation
+ *				   folded into it (pt_fold_union_keep_collate ())
+ *
+ *  return : true for such a column
+ *  col (in) : a column of a select list
+ *
+ *  Note: the cast the set operation put on the column folds and has a COLLATE of no COLLATE modifier cast; a COLLATE
+ *	  written in the statement is a COLLATE modifier cast (pt_set_collation_modifier ()), and a cast the semantic
+ *	  check puts on a constant of another codeset has no COLLATE (pt_coerce_node_collation ()).
+ */
+static bool
+pt_fold_union_is_kept_collate (PT_NODE * col)
+{
+  return (col->node_type == PT_EXPR && col->info.expr.op == PT_CAST && PT_HAS_COLLATION_MODIFIER (col)
+	  && PT_EXPR_INFO_IS_FLAGED (col, PT_EXPR_INFO_CAST_SHOULD_FOLD)
+	  && !PT_EXPR_INFO_IS_FLAGED (col, PT_EXPR_INFO_CAST_COLL_MODIFIER));
 }
 
 /*
@@ -20123,6 +20398,54 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
       SEMAN_COMPATIBLE_INFO *cinfo = NULL;
       int cinfo_cnt = 0;
       bool keep_distinct, as_derived;
+      bool types_united = false;
+
+      /* An empty operand that takes the place of a set operation that stays a query returns no row but the columns
+       * of the statement, so they take the set operation's types, as they do when no operand is folded away
+       * (pt_eval_type ()): left as they are, they had the types of that operand (CBRD-28385). An operand with rows
+       * keeps its types, as before, and so does a VALUES operand, typed with its rows. Operands of types the set
+       * operation cannot unite fold as before, without an error. */
+      active = (fold_as == STATEMENT_SET_FOLD_AS_ARG1 ? union_node->info.query.q.union_.arg1
+		: union_node->info.query.q.union_.arg2);
+      if (!pt_has_error (parser) && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg1->node_type)
+	  && PT_IS_QUERY_NODE_TYPE (union_node->info.query.q.union_.arg2->node_type)
+	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg1)
+	  && !PT_IS_VALUE_QUERY (union_node->info.query.q.union_.arg2) && pt_false_where (parser, active))
+	{
+	  /* The types are tried on a copy first: a column the set operation cannot unite leaves its error there, which
+	   * is reset with the copy, and the node folds as before with its own types. pt_check_union_compatibility ()
+	   * casts the first operand before it gets to the second, so it is not tried on the node itself; there, after
+	   * the copy united, an error is a failure of its own (an allocation), which stays and fails the statement. */
+	  PT_NODE *probe = parser_copy_tree (parser, union_node);
+
+	  if (probe == NULL)
+	    {
+	      if (!pt_has_error (parser))
+		{
+		  PT_INTERNAL_ERROR (parser, "copy tree");
+		}
+	      return NULL;
+	    }
+	  (void) pt_check_union_compatibility (parser, probe);
+	  parser_free_tree (parser, probe);
+	  if (pt_has_error (parser))
+	    {
+	      /* pt_reset_error () also resets oid_included, which the statement keeps */
+	      PT_INCLUDE_OID_TYPE oid_included = parser->oid_included;
+
+	      pt_reset_error (parser);
+	      parser->oid_included = oid_included;
+	    }
+	  else
+	    {
+	      (void) pt_check_union_compatibility (parser, union_node);
+	      if (pt_has_error (parser))
+		{
+		  return NULL;
+		}
+	      types_united = true;
+	    }
+	}
 
       if (fold_as == STATEMENT_SET_FOLD_AS_ARG1)
 	{
@@ -20142,6 +20465,19 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
        * and taken later, it carries the domains of the other operand (pt_get_select_list ()). */
       empty_list = (PT_IS_QUERY_NODE_TYPE (empty->node_type) ? pt_get_select_list (parser, empty) : NULL);
 
+      /* The empty operand that took the types of the set operation above takes as well the collation that a COLLATE
+       * of the operand folded away gives a column, which a set operation that is not folded compares and returns its
+       * columns in (pt_semantic_check_local ()), so that its columns are those of the statement with its conditions
+       * true. It keeps it as a COLLATE (pt_fold_union_keep_collate ()), which a set operation above it reads. A
+       * collation that a column or an expression of that operand gives, it could take only with the coercibility of
+       * its own column, which a set operation above it weighs otherwise: it keeps its own collation, as before. They
+       * are applied below with the ones that keep_distinct infers for an operand with rows, which this one is not. */
+      if (types_united && PT_IS_QUERY_NODE_TYPE (active->node_type)
+	  && !pt_fold_union_collation (parser, active, empty_list, true, &cinfo, &cinfo_cnt) && pt_has_error (parser))
+	{
+	  return NULL;
+	}
+
       /* A set operation without ALL returns each row once, and the empty operand took none away: the node takes over
        * that duplicate elimination (R UNION {} = R EXCEPT {} = DISTINCT R) as a SELECT DISTINCT from a derived table
        * of the active node, which leaves the block of the active node, with its LIMIT, numbering and grouping, as it
@@ -20157,7 +20493,7 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 		       && active->info.query.all_distinct != PT_DISTINCT && !pt_false_where (parser, active)
 		       && !pt_folds_without_distinct (active)
 		       && pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false)
-		       && pt_fold_union_collation (parser, active, empty_list, &cinfo, &cinfo_cnt));
+		       && pt_fold_union_collation (parser, active, empty_list, false, &cinfo, &cinfo_cnt));
       as_derived = (PT_IS_QUERY_NODE_TYPE (active->node_type)
 		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)));
 
@@ -20166,6 +20502,10 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 	  /* the columns of the active node take the collations of the set operation, as its operands do when it is
 	   * not folded (pt_semantic_check_local ()) */
 	  (void) pt_apply_union_select_list_collation (parser, active, cinfo, cinfo_cnt);
+	  if (types_united)
+	    {
+	      pt_fold_union_keep_collate (active, cinfo, cinfo_cnt);
+	    }
 	  free_and_init (cinfo);
 	  select_list = pt_set_operation_select_list (parser, union_node, first);
 	  if (select_list == NULL)

@@ -1527,6 +1527,9 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_CREATE_SYNONYM:
     case PT_DROP_SYNONYM:
     case PT_RENAME_SYNONYM:
+    case PT_ALTER_SENSITIVITY_LABEL:
+    case PT_CREATE_SENSITIVITY_LABEL:
+    case PT_DROP_SENSITIVITY_LABEL:
       return true;
     default:
       return false;
@@ -3679,16 +3682,11 @@ bool
 pt_has_inst_in_where_and_select_list (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having, *using_index;
+  PT_NODE *where, *select_list, *orderby_for, *having;
 
   switch (node->node_type)
     {
     case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      if (using_index != NULL && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return true;
-	}
       where = node->info.query.q.select.where;
       (void) parser_walk_tree (parser, where, pt_is_inst_or_inst_num_node, &has_inst_orderby_num,
 			       pt_is_inst_or_orderby_num_node_post, &has_inst_orderby_num);
@@ -3834,16 +3832,11 @@ bool
 pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   bool has_inst_orderby_num = false;
-  PT_NODE *where, *select_list, *orderby_for, *having, *using_index;
+  PT_NODE *where, *select_list, *orderby_for, *having;
 
   switch (node->node_type)
     {
     case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      if (using_index != NULL && using_index->info.name.indx_key_limit != NULL)
-	{
-	  return true;
-	}
       where = node->info.query.q.select.where;
       (void) parser_walk_tree (parser, where, pt_is_inst_or_inst_num_node, &has_inst_orderby_num,
 			       pt_is_inst_or_orderby_num_node_post, &has_inst_orderby_num);
@@ -4427,6 +4420,39 @@ pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan)
       dummy->info.value.db_value = *orphan;	/* structure copy */
       parser->orphans = parser_append_node (dummy, parser->orphans);
     }
+}
+
+/*
+ * pt_register_false_query () - Puts a query pt_to_false_subquery () folded on the parser's list of the queries kept
+ *				for printing (PT_VALUE_INFO.false_query), which only parser_free_parser () frees
+ *   return: query, or NULL on an out of memory error
+ *   parser(in): the parser that owns the query
+ *   query(in):
+ *
+ * Note: unlike the orphans (pt_free_orphans ()), the query is not freed after an execution, since the tree that holds
+ *	 its value can be printed again when it is executed again
+ */
+PT_NODE *
+pt_register_false_query (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *holder;
+
+  if (query == NULL)
+    {
+      return NULL;
+    }
+
+  holder = parser_new_node (parser, PT_EXPR);
+  if (holder == NULL)
+    {
+      return NULL;
+    }
+
+  holder->info.expr.op = PT_NOT;
+  holder->info.expr.arg1 = query;
+  parser->false_queries = parser_append_node (holder, parser->false_queries);
+
+  return query;
 }
 
 /*
@@ -5687,6 +5713,7 @@ pt_derive_host_var_position (PARSER_CONTEXT * parser, PT_NODE * hv, int user_ind
       hv->info.host_var.index = k;
       hv->info.host_var.rule_cast = false;
       hv->info.host_var.pads_to = NULL;
+      hv->info.host_var.bind_copy = false;
       hv->expected_domain = domain;
     }
   return NO_ERROR;
@@ -5717,7 +5744,18 @@ pt_assign_host_var_position (PARSER_CONTEXT * parser, PT_NODE * hv, PT_NODE * pa
 					  walk->assign || parser->flag.host_var_derive_later);
     }
 
-  if (walk->assign && !walk->seen[i])
+  if (hv->info.host_var.bind_copy && own != NULL && (walk->assign || parser->flag.host_var_derive_later))
+    {
+      /* CBRD-28563: a bind copy of another type reads the user value in the domain its own context gives it, from a
+       * derived position; it does not decide the user position's domain either: in substr (c, ?:0, ?:0) is not null
+       * and n = ?:0 it comes first, and its INTEGER would convert the value the reduced equality reads. A later
+       * translation makes no derived position (the session that matched the cache does not know it): there the copy
+       * falls to the rule below and its consumer converts the user position, as the reduction of MERGE's ON into the
+       * UPDATE WHERE of the statement that XASL generation builds needs */
+      return pt_derive_host_var_position (parser, hv, i, own, false, true);
+    }
+
+  if (walk->assign && !walk->seen[i] && !hv->info.host_var.bind_copy)
     {
       walk->seen[i] = true;
 #if !defined (NDEBUG)
@@ -8129,6 +8167,7 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
       if (!au_is_dba_group_member (Au_user))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, meta->alias_print);
+	  PT_ERRORc (parser, NULL, er_msg ());
 	  return NULL;
 	}
     }
@@ -9079,21 +9118,53 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                         "[u].[name] = '%1$s'"
                                 ") "
                         ") "
+        "UNION ALL "
+                /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        /* au_make_system_object_when_clauses () */
+                        "CAST (CASE [a].[object_type] %2$s END AS VARCHAR(255)) AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a] "
+                "WHERE "
+                        "[a].[object_of] IS NULL "
+                        "AND [a].[object_type] >= 100 "
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
         ") "
         "GROUP BY "
                 "[grantee_name], [object_type], [unique_name], [is_grantable] ASC "
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (2180) + identifier (255) * 6 < 4096
+  const int buffer_size = 8192;	// length of query (2795) + identifier (255) * 8 + WHEN clauses (256) < 8192
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
+  char system_object_when_clauses[256];
 
   /* conversion to uppercase can cause <original_user_name> to double size, if internationalization is used : size
    * <user_name> accordingly */
   intl_identifier_upper (original_user_name, user_name);
 
-  snprintf (buffer, buffer_size, query, user_name);
+  int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
+  assert (n > 0);
+
+  snprintf (buffer, buffer_size, query, user_name, system_object_when_clauses);
 
   /* parser ';' will empty and reset the stack of parser, this make the status machine be right for the next statement,
    * and avoid nested parser statement. */
@@ -9240,6 +9311,12 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
     {
       PT_INTERNAL_ERROR (parser, "Invalid argument");
       return ER_FAILED;
+    }
+
+  /* a re-prepare of the same tree finds it split already */
+  if (delete_stmt->info.delete_.del_stmt_list != NULL)
+    {
+      return NO_ERROR;
     }
 
   /* if we have hints that refers globally to the join statement then we skip the split */
@@ -12525,6 +12602,12 @@ pt_set_owner_to_table_column_type (PT_NODE * data_type, const char *owner)
 void
 pt_set_sp_owner_to_table_column_types (PT_NODE * sp_node)
 {
+  if (sp_node->info.sp.name == NULL)
+    {
+      /* the name was rejected by the parser (e.g. a quoted name containing a dot), and the error is already set */
+      return;
+    }
+
   const char *sp_owner = sp_node->info.sp.name->info.name.resolved;
   if (sp_owner == NULL)
     {
@@ -13373,15 +13456,13 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
   if (remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
+      /* A source not refused below reads remote tables only, or no table at all, e.g. USING (SELECT 1 AS id) s.
+       * The remote server can compute either, so neither is refused here. Host variables in it are bound
+       * there as in any remote statement sent as text. */
       if (snl->local_cnt > 0)
 	{
 	  /* not allowed to merge multi-server */
 	  PT_ERROR (parser, source, "dblink: multi-remote DML is not allowed");
-	}
-      else
-	{
-	  /* only remote merge */
-	  assert (snl->server_cnt > 0);
 	}
     }
 

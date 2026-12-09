@@ -34,7 +34,7 @@ namespace cubpl
 // plcsql_compile_request
 //////////////////////////////////////////////////////////////////////////
 
-  plcsql_compile_request::plcsql_compile_request () {};
+  plcsql_compile_request::plcsql_compile_request () : line_offset (0) {};
 
   void
   plcsql_compile_request::pack (cubpacking::packer &serializator) const
@@ -44,7 +44,7 @@ namespace cubpl
     switch (type)
       {
       case PLCSQL_COMPILE_TYPE_SP:
-	serializator.pack_all (code, owner, mode);
+	serializator.pack_all (code, owner, mode, line_offset, correlation_names);
 	break;
       case PLCSQL_COMPILE_TYPE_PKG_SPEC:
 	serializator.pack_all (code, body_code, owner, mode);
@@ -66,7 +66,7 @@ namespace cubpl
     switch (type)
       {
       case PLCSQL_COMPILE_TYPE_SP:
-	size += serializator.get_all_packed_size_starting_offset (size, code, owner, mode);
+	size += serializator.get_all_packed_size_starting_offset (size, code, owner, mode, line_offset, correlation_names);
 	break;
       case PLCSQL_COMPILE_TYPE_PKG_SPEC:
 	size += serializator.get_all_packed_size_starting_offset (size, code, body_code, owner, mode);
@@ -90,7 +90,7 @@ namespace cubpl
     switch (type)
       {
       case PLCSQL_COMPILE_TYPE_SP:
-	deserializator.unpack_all (code, owner, mode);
+	deserializator.unpack_all (code, owner, mode, line_offset, correlation_names);
 	break;
       case PLCSQL_COMPILE_TYPE_PKG_SPEC:
 	deserializator.unpack_all (code, body_code, owner, mode);
@@ -168,6 +168,18 @@ namespace cubpl
 		for (int i = 0; i < dependencies_size; i++)
 		  {
 		    dependencies[i].unpack (deserializator);
+		  }
+	      }
+
+	    // correlation_uses: filled only when the request has correlation_names
+	    int correlation_uses_size = 0;
+	    deserializator.unpack_int (correlation_uses_size);
+	    if (correlation_uses_size > 0)
+	      {
+		correlation_uses.resize (correlation_uses_size);
+		for (int i = 0; i < correlation_uses_size; i++)
+		  {
+		    correlation_uses[i].unpack (deserializator);
 		  }
 	      }
 	  }
@@ -286,6 +298,34 @@ namespace cubpl
   {
     deserializator.unpack_int (obj_type);
     deserializator.unpack_string (obj_uniq_name);
+  }
+
+//////////////////////////////////////////////////////////////////////////
+// plcsql_correlation_use
+//////////////////////////////////////////////////////////////////////////
+
+  plcsql_correlation_use::plcsql_correlation_use () { }
+
+  void
+  plcsql_correlation_use::pack (cubpacking::packer &serializator) const
+  {
+    serializator.pack_string (name);
+    serializator.pack_string (field);
+  }
+
+  size_t
+  plcsql_correlation_use::get_packed_size (cubpacking::packer &serializator, std::size_t start_offset) const
+  {
+    size_t size = serializator.get_packed_string_size (name, start_offset); // name
+    size += serializator.get_packed_string_size (field, size); // field
+    return size;
+  }
+
+  void
+  plcsql_correlation_use::unpack (cubpacking::unpacker &deserializator)
+  {
+    deserializator.unpack_string (name);
+    deserializator.unpack_string (field);
   }
 
 //////////////////////////////////////////////////////////////////////////

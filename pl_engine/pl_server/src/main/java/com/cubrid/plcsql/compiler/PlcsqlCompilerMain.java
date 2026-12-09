@@ -77,19 +77,31 @@ public class PlcsqlCompilerMain {
     public static CompileResponse compilePLCSQL(
             CompileRequest request, Set<String> referencedClasses) {
 
+        int lineOffset = request.lineOffset;
         try {
             return compileInner(new InstanceStore(), request, referencedClasses);
         } catch (SyntaxError e) {
-            CompileResponse err = new CompileResponse(-1, e.line, e.column, e.getMessage());
-            return err;
+            return compileError(e.line - lineOffset, e.column, e.getMessage(), lineOffset);
         } catch (SemanticError e) {
-            CompileResponse err = new CompileResponse(-1, e.line, e.column, e.getMessage());
-            return err;
+            return compileError(e.line - lineOffset, e.column, e.getMessage(), lineOffset);
         } catch (Throwable e) {
             Server.log(e);
             CompileResponse err = new CompileResponse(-1, 0, 0, "internal error");
             return err;
         }
+    }
+
+    // A line before the code of the user is reported as 0, which means no position.
+    // Only the procedure of a trigger block has lines before the code. The engine reports its
+    // error as one of the trigger, so the message carries the position as a run-time error does.
+    private static CompileResponse compileError(int line, int column, String msg, int lineOffset) {
+        if (line <= 0) {
+            return new CompileResponse(-1, 0, 0, msg);
+        }
+        if (lineOffset > 0) {
+            msg = String.format("\n  (line %d, column %d) %s", line, column, msg);
+        }
+        return new CompileResponse(-1, line, column, msg);
     }
 
     public static List<CodeAndPosition> checkSyntaxAndGetStaticSqls(String code) {
@@ -221,6 +233,13 @@ public class PlcsqlCompilerMain {
         boolean verbose = request.mode.contains("v");
         boolean printParseTree = request.mode.contains("p");
 
+        // With correlation names, the code is checked up to the type checking and is not
+        // translated. The result has the fields of the names the code reads.
+        int lineOffset = request.lineOffset;
+        List<String> correlationNames = request.correlationNames;
+        boolean checkOnly = !correlationNames.isEmpty();
+        assert !checkOnly || type == CompileRequest.PLCSQL_COMPILE_TYPE_SP;
+
         long t0 = 0L;
         StringBuilder logStore = null;
         if (verbose) {
@@ -307,7 +326,13 @@ public class PlcsqlCompilerMain {
         UnitPkg unitPkg = null;
         Set<String> referencedMethods = new HashSet<>();
         ParseTreeConverter converter =
-                new ParseTreeConverter(iStore, owner, referencedClasses, referencedMethods);
+                new ParseTreeConverter(
+                        iStore,
+                        owner,
+                        referencedClasses,
+                        referencedMethods,
+                        lineOffset,
+                        correlationNames);
 
         if (type == CompileRequest.PLCSQL_COMPILE_TYPE_SP) {
             unit = unitSp = (UnitSp) converter.visit(codeTree);
@@ -329,6 +354,14 @@ public class PlcsqlCompilerMain {
 
         if (verbose) {
             t0 = logElapsedTime(logStore, "typechecking", t0);
+        }
+
+        if (checkOnly) {
+            if (verbose) {
+                Server.log(unit.getClassName() + logStore.toString());
+            }
+
+            return new CompileResponse(converter.getCorrelationUses());
         }
 
         // ------------------------------------------
@@ -357,7 +390,12 @@ public class PlcsqlCompilerMain {
         }
 
         String javaCode =
-                new JavaCodeWriter(iStore, authCheckedIndex, methodIndex, converter.unitOwner)
+                new JavaCodeWriter(
+                                iStore,
+                                authCheckedIndex,
+                                methodIndex,
+                                converter.unitOwner,
+                                lineOffset)
                         .buildCodeLines(unit);
 
         if (verbose) {

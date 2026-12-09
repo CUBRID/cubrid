@@ -39,6 +39,7 @@
 #include "object_representation.h"
 #include "query_executor.h"
 #include "query_opfunc.h"
+#include "set_object.h"
 #include "string_opfunc.h"
 #include "query_hash_scan.h"
 #include "qfile_tuple_layout.h"
@@ -290,8 +291,22 @@ qdata_free_hscan_key (cubthread::entry * thread_p, HASH_SCAN_KEY * key, int val_
  * which hashes its text while its comparison takes a scalar's value (true as 'true', mr_cmpval_json ()), and a
  * string of a collation with expansions, which hashes the weights its comparison skips (lang_mht2str_utf8_exp ()).
  */
-unsigned int
-qdata_hash_scan_value (const DB_VALUE * value, unsigned int ht_size)
+static inline unsigned int
+qdata_hash_scan_reduce (unsigned int h, unsigned int ht_size)
+{
+  if (ht_size <= 1)
+    {
+      return 0;
+    }
+  if (ht_size == UINT_MAX)
+    {
+      return (h == UINT_MAX) ? 0 : h;
+    }
+  return h % ht_size;
+}
+
+static unsigned int
+qdata_hash_scan_value_depth (const DB_VALUE * value, unsigned int ht_size, int depth)
 {
   DB_VALUE canon;		/* +0 for a zero, the one NaN for a NaN */
 
@@ -326,12 +341,100 @@ qdata_hash_scan_value (const DB_VALUE * value, unsigned int ht_size)
 	    }
 	  break;
 
+	case DB_TYPE_VOBJ:
+	  if (depth < 8)
+	    {
+	      /* Match setvobj_compare (): a VOBJ is a 3-element sequence {view_oid, class_oid, key}. view_oid is
+	       * ignored, and class_oid is ignored when key is DB_TYPE_OID. Hashing elements directly keeps in-memory
+	       * converted VOBJs (disk_set == NULL) consistent with disk-backed VOBJs from list files. */
+	      DB_SET *set = db_get_set (value);
+	      unsigned int h = 0;
+
+	      if (set != NULL && set_size (set) == 3)
+		{
+		  DB_VALUE elem;
+		  db_make_null (&elem);
+		  if (set_get_element (set, 2, &elem) == NO_ERROR)
+		    {
+		      bool key_is_oid = (DB_VALUE_DOMAIN_TYPE (&elem) == DB_TYPE_OID);
+		      h = qdata_hash_scan_value_depth (&elem, UINT_MAX, depth + 1);
+		      pr_clear_value (&elem);
+		      if (!key_is_oid && set_get_element (set, 1, &elem) == NO_ERROR)
+			{
+			  h ^= qdata_hash_scan_value_depth (&elem, UINT_MAX, depth + 1) * 2654435761U;
+			  pr_clear_value (&elem);
+			}
+		    }
+		  else
+		    {
+		      pr_clear_value (&elem);
+		    }
+		}
+	      return qdata_hash_scan_reduce (h, ht_size);
+	    }
+	  break;
+
+	case DB_TYPE_SET:
+	case DB_TYPE_MULTISET:
+	case DB_TYPE_SEQUENCE:
+	  if (depth < 8)
+	    {
+	      /* Hash collection elements directly so in-memory collections (disk_set == NULL) match disk-backed
+	       * collections and unordered sets/multisets hash independently of element order. */
+	      DB_SET *set = db_get_set (value);
+	      unsigned int h = 0;
+
+	      if (set != NULL)
+		{
+		  int n = set_size (set);
+		  bool ordered = (DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_SEQUENCE);
+		  DB_VALUE elem;
+		  db_make_null (&elem);
+		  for (int i = 0; i < n; i++)
+		    {
+		      if (set_get_element (set, i, &elem) == NO_ERROR)
+			{
+			  unsigned int eh = qdata_hash_scan_value_depth (&elem, UINT_MAX, depth + 1);
+			  pr_clear_value (&elem);
+			  if (ordered)
+			    {
+			      h = h * 31U + eh + 1U;
+			    }
+			  else
+			    {
+			      eh ^= eh >> 16;
+			      eh *= 0x85ebca6bU;
+			      eh ^= eh >> 13;
+			      h += eh;
+			    }
+			}
+		      else
+			{
+			  pr_clear_value (&elem);
+			}
+		    }
+		  h ^= (unsigned int) MAX (n, 0);
+		  h ^= h >> 16;
+		  h *= 0x27d4eb2dU;
+		  h ^= h >> 15;
+		  return qdata_hash_scan_reduce (h, ht_size);
+		}
+	      return 0;
+	    }
+	  break;
+
 	default:
 	  break;
 	}
     }
 
   return mht_get_hash_number (ht_size, value);
+}
+
+unsigned int
+qdata_hash_scan_value (const DB_VALUE * value, unsigned int ht_size)
+{
+  return qdata_hash_scan_value_depth (value, ht_size, 0);
 }
 
 /*

@@ -201,7 +201,8 @@ qualified_id
 
 assign_target
     : identifier
-    | qualified_id    // record.field, or (owner.)pkg.var
+    | qualified_id          // record.field, or (owner.)pkg.var
+    | correlation_field     // refused: a correlation name is not updatable
     ;
 
 continue_statement
@@ -409,6 +410,7 @@ unary_expression
 atom
     : literal                                   # literal_exp
     | qualified_id                              # qualified_name   // record.field, serial-value, (owner.)pkg.var, or (owner.)pkg.const
+    | correlation_field                         # correlation_field_exp    // :NAME.FIELD of a trigger block
     | syntaxed_call                             # syntaxed_call_exp
     | function_call                             # call_exp
     | identifier                                # id_exp
@@ -419,6 +421,10 @@ atom
     | LPAREN expression RPAREN                  # paren_exp
     | SQLCODE                                   # sqlcode_exp
     | SQLERRM                                   # sqlerrm_exp
+    ;
+
+correlation_field
+    : COLON record=identifier '.' field=identifier      // :NEW.QTY of a trigger block
     ;
 
 function_call

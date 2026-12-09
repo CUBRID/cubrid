@@ -88,7 +88,7 @@ static int sp_builtin_init ()
   sp_arg_info a;
   DB_VALUE current_datetime;
 
-  db_sys_datetime (&current_datetime);
+  db_get_statement_datetime (&current_datetime);
 
   // common
   v.lang = SP_LANG_JAVA;

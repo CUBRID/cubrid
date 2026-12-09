@@ -105,6 +105,12 @@ public class Misc {
         return (nl == null || nl.nodes.size() == 0);
     }
 
+    // Java name of a declared name. The record of a correlation name of a trigger is declared
+    // as :OBJ, which Java does not take, so it is written as $OBJ.
+    public static String getJavaName(String name) {
+        return name.startsWith(":") ? "$" + name.substring(1) : name;
+    }
+
     public static String detachPkgName(String routineName) {
         int idx = routineName.indexOf('$');
         return idx >= 0 ? routineName.substring(idx + 1) : routineName;

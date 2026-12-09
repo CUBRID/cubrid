@@ -31,6 +31,9 @@
 
 package com.cubrid.jsp.data;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public class CompileRequest {
 
     public static final int PLCSQL_COMPILE_TYPE_SP = 1;
@@ -43,6 +46,13 @@ public class CompileRequest {
     public String owner = null;
     public String mode = null;
 
+    // lines before the code of the user, which the compiler subtracts from the lines it reports
+    public int lineOffset = 0;
+
+    // correlation names of a trigger declared at the top of the procedure, such as OBJ and NEW.
+    // With them, the code is only checked, and the fields of the names it reads are reported.
+    public List<String> correlationNames = new ArrayList<>();
+
     public CompileRequest(CUBRIDUnpacker unpacker) {
         type = unpacker.unpackInt();
         switch (type) {
@@ -50,6 +60,13 @@ public class CompileRequest {
                 code = unpacker.unpackCString();
                 owner = unpacker.unpackCString();
                 mode = unpacker.unpackCString();
+                lineOffset = unpacker.unpackInt();
+
+                long n = unpacker.unpackBigint(); // the engine packs the size of a vector as a
+                // bigint
+                for (long i = 0; i < n; i++) {
+                    correlationNames.add(unpacker.unpackCString());
+                }
                 break;
 
             case PLCSQL_COMPILE_TYPE_PKG_SPEC:
