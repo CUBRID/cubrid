@@ -3041,6 +3041,7 @@ db_query_get_tplpos (DB_QUERY_RESULT * result)
       tplpos->vpid.volid = result->res.s.cursor_id.current_vpid.volid;
       tplpos->tpl_no = result->res.s.cursor_id.current_tuple_no;
       tplpos->tpl_off = result->res.s.cursor_id.current_tuple_offset;
+      tplpos->tuple_no = result->res.s.cursor_id.tuple_no;
       break;
 
     case T_CALL:
@@ -3101,6 +3102,8 @@ db_query_set_tplpos (DB_QUERY_RESULT * result, DB_QUERY_TPLPOS * tplpos)
 	  result->res.s.cursor_id.current_vpid = tplpos->vpid;
 	}
       result->res.s.cursor_id.position = tplpos->crs_pos;
+      /* the steps taken before a failed move have changed tuple_no; a later relative move counts from it */
+      result->res.s.cursor_id.tuple_no = tplpos->tuple_no;
       break;
 
     case T_CALL:
