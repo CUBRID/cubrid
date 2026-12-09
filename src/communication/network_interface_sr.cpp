@@ -958,7 +958,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *content_ptr;
   int content_size;
   int num_objs = 0;
-  int nparallel_process, nparallel_process_idx, request_pages;
+  int nparallel_process, nparallel_process_idx, request_pages, read_ahead_sectors;
   NET_ENDIAN server_endian = get_endian_type ();
   int client_endian;
   int encode_endian = 1;
@@ -973,6 +973,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   ptr = or_unpack_int (ptr, &request_pages);
   ptr = or_unpack_int (ptr, &nparallel_process);
   ptr = or_unpack_int (ptr, &nparallel_process_idx);
+  ptr = or_unpack_int (ptr, &read_ahead_sectors);
   ptr = or_unpack_int (ptr, &client_endian);
 
   if ((NET_ENDIAN) client_endian == server_endian && server_endian != NET_ENDIAN_UNKNOWN)
@@ -996,7 +997,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   copy_area = NULL;
   success =
 	  xlocator_fetch_all (thread_p, &hfid, &lock, (LC_FETCH_VERSION_TYPE) fetch_version_type, &class_oid, &nobjects,
-			      &nfetched, &last_oid, &copy_area, request_pages);
+			      &nfetched, &last_oid, &copy_area, request_pages, nparallel_process >= 1, read_ahead_sectors);
 
   if (nparallel_process > 1)
     {
@@ -8841,6 +8842,42 @@ slogtb_get_pack_tran_table (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
+ * slog_2pc_get_pack_global_tran_info - distributed (2PC) transaction information for tranlist --global
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ */
+void
+slog_2pc_get_pack_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  char *buffer = NULL, *ptr;
+  int size = 0;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  int error;
+
+  error = xlog_2pc_get_pack_global_tran_info (thread_p, &buffer, &size);
+
+  if (error != NO_ERROR)
+    {
+      ptr = or_pack_int (reply, 0);
+      ptr = or_pack_int (ptr, error);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+    }
+  else
+    {
+      ptr = or_pack_int (reply, size);
+      ptr = or_pack_int (ptr, error);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      css_send_data_to_client (thread_p->conn_entry, rid, buffer, size);
+      free_and_init (buffer);
+    }
+}
+
+/*
  * slogtb_dump_trantable -
  *
  * return:
@@ -9205,6 +9242,72 @@ sbtree_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 }
 
 /*
+ * sbtree_get_min_or_max_key () - the smallest or largest key of an index b-tree (xbtree_get_min_or_max_key ())
+ *
+ * request : BTID, int find_min_key
+ * reply   : int data size, int error; data = the packed key (size 0 when the index has no visible key)
+ */
+void
+sbtree_get_min_or_max_key (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  BTID btid;
+  int find_min_key = 0;
+  int error;
+  DB_VALUE key;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *buffer = NULL;
+  int buffer_length = 0;
+  char *ptr;
+
+  db_make_null (&key);
+
+  ptr = or_unpack_btid (request, &btid);
+  ptr = or_unpack_int (ptr, &find_min_key);
+  assert_release (!BTID_IS_NULL (&btid));
+
+  error = xbtree_get_min_or_max_key (thread_p, &btid, &key, find_min_key);
+  if (error != NO_ERROR)
+    {
+      error = (er_errid () != NO_ERROR) ? er_errid () : error;
+    }
+  else if (!DB_IS_NULL (&key))
+    {
+      buffer_length = or_db_value_size (&key);
+      buffer = (char *) malloc (buffer_length);
+      if (buffer == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) buffer_length);
+	  buffer_length = 0;
+	}
+      else
+	{
+	  (void) or_pack_value (buffer, &key);
+	}
+    }
+  pr_clear_value (&key);
+
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, buffer_length);
+  ptr = or_pack_int (ptr, error);
+
+  auto deleter = [buffer]() noexcept
+  {
+    if (buffer != NULL)
+      {
+	free (buffer);
+      }
+  };
+  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), buffer,
+				     buffer_length, std::move (deleter));
+}
+
+/*
  * sbtree_get_key_type () - Obtains key type from index b-tree.
  *
  * return :
@@ -9386,12 +9489,29 @@ sprm_server_change_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   SYSPRM_ASSIGN_VALUE *assignments = NULL;
+  SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+  bool need_dba = false;
 
-  (void) sysprm_unpack_assign_values (request, &assignments);
+  /* the client checked the changes, but the server must not trust the request: check again before any change */
+  if (sysprm_unpack_assign_values (request, &assignments) == NULL)
+    {
+      rc = PRM_ERR_BAD_VALUE;
+    }
+  else
+    {
+      rc = sysprm_check_server_assignments (assignments, &need_dba);
+      if (rc == PRM_ERR_NO_ERROR && need_dba && !logtb_am_i_dba_group_client (thread_p))
+	{
+	  rc = PRM_ERR_NOT_FOR_CLIENT;
+	}
+    }
 
-  xsysprm_change_server_parameters (assignments);
+  if (rc == PRM_ERR_NO_ERROR)
+    {
+      xsysprm_change_server_parameters (assignments);
+    }
 
-  (void) or_pack_int (reply, PRM_ERR_NO_ERROR);
+  (void) or_pack_int (reply, rc);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
   sysprm_free_assign_values (&assignments);
@@ -9468,7 +9588,11 @@ sprm_server_obtain_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   int reply_data_size;
   SYSPRM_ASSIGN_VALUE *prm_values = NULL;
 
-  (void) sysprm_unpack_assign_values (request, &prm_values);
+  if (sysprm_unpack_assign_values (request, &prm_values) == NULL)
+    {
+      /* reply the error with an empty list */
+      rc = PRM_ERR_BAD_VALUE;
+    }
   xsysprm_obtain_server_parameters (prm_values);
   reply_data_size = sysprm_packed_assign_values_length (prm_values, 0);
   reply_data = (char *) malloc (reply_data_size);
@@ -11471,6 +11595,62 @@ slogtb_get_mvcc_snapshot (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
 }
 
 /*
+ * slogtb_export_mvcc_snapshot () - pin the snapshot of the transaction for the other connections of the client
+ *
+ * reply: [int error][int tran_index][int trid]
+ */
+void
+slogtb_export_mvcc_snapshot (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int tran_index = NULL_TRAN_INDEX;
+  int trid = NULL_TRANID;
+  int err;
+
+  err = xlogtb_export_mvcc_snapshot (thread_p, &tran_index, &trid);
+  if (err != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, err);
+  ptr = or_pack_int (ptr, tran_index);
+  (void) or_pack_int (ptr, trid);
+
+  css_send_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_reply), OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * slogtb_import_mvcc_snapshot () - take over the snapshot another connection of the client exported
+ *
+ * request: [int tran_index][int trid], reply: [int error]
+ */
+void
+slogtb_import_mvcc_snapshot (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int tran_index, trid;
+  int err;
+
+  ptr = or_unpack_int (request, &tran_index);
+  (void) or_unpack_int (ptr, &trid);
+
+  err = xlogtb_import_mvcc_snapshot (thread_p, tran_index, trid);
+  if (err != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, err);
+
+  css_send_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_reply), OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
  * ssession_drop_session_variables () - drop session variables
  * return : void
  * thread_p (in) :
@@ -12378,16 +12558,45 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   /* 1) unpack arguments */
   cubpl::pl_signature sig;
   std::vector < DB_VALUE > args;
-  unpacker.unpack_all (sig, args);
+  int query_timeout = 0;
+  unpacker.unpack_all (sig, args, query_timeout);
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
 
   /* 2) invoke */
   cubpl::executor executor (sig);
+
+  /* The client query timeout bounds the whole CALL. A nested CALL keeps the deadline of the outermost one and gives the
+   * previous value back when it ends. */
+  cubpl::session *session = (executor.get_stack () != nullptr) ? cubpl::get_session () : nullptr;
+  INT64 outer_deadline = 0;
+  bool is_interrupted = false;
+  if (session != nullptr)
+    {
+      outer_deadline = session->get_call_deadline ();
+      if (outer_deadline == 0 && query_timeout != 0)
+	{
+	  session->set_call_deadline (log_get_clock_msec () + MAX (query_timeout, 0));
+	}
+    }
+
   error_code = executor.fetch_args_peek (ref_args);
   if (error_code == NO_ERROR)
     {
       error_code = executor.execute (ret_value);
+    }
+
+  if (session != nullptr)
+    {
+      /* a CALL that failed by the interrupt reports it as itself, not as an error of the procedure */
+      is_interrupted = error_code != NO_ERROR
+		       && (session->is_call_deadline_passed () || session->get_interrupt_id () == ER_INTERRUPTED);
+      if (is_interrupted)
+	{
+	  error_code = ER_INTERRUPTED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	}
+      session->set_call_deadline (outer_deadline);
     }
 
   packing_packer packer;
@@ -12410,7 +12619,8 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	}
 
       if (error_code !=
-	  ER_SM_INVALID_METHOD_ENV)	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	  ER_SM_INVALID_METHOD_ENV	/* FIXME: error possibly occured in builtin method, It should be handled at CAS */
+	  && !is_interrupted)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	}

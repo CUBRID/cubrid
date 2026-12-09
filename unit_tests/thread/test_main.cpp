@@ -21,7 +21,5 @@
 int
 main (int, char **)
 {
-  (void) test_thread::test_manager ();
-
-  return 0;
+  return test_thread::test_manager () == 0 ? 0 : 1;
 }

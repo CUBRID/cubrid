@@ -186,7 +186,7 @@ sensitivity_label_create_component (const PT_MISC_TYPE kind, const char *name, c
 	}
     }
 
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -332,7 +332,7 @@ sensitivity_label_alter_component (const PT_MISC_TYPE kind, const char *name, co
 	}
     }
 
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -780,7 +780,7 @@ create_label (MOP class_mop, const int attr_id, DB_OBJECT *grade, DB_OBJECT *inf
       goto end;
     }
 
-  error = db_set_otmpl_timestamps (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, true);
   if (error != NO_ERROR)
     {
       goto end;
@@ -843,7 +843,7 @@ replace_label (DB_OBJECT *label, DB_OBJECT *grade, DB_OBJECT *info_type, DB_OBJE
       goto end;
     }
 
-  error = db_update_otmpl_timestamp (obj_tmpl);
+  error = db_put_otmpl_timestamps (obj_tmpl, false);
   if (error != NO_ERROR)
     {
       goto end;
@@ -1022,31 +1022,39 @@ sensitivity_label_drop_of_removed_attributes (MOP class_mop, SM_CLASS *class_, S
 }
 
 /*
+ * sensitivity_label_is_allowed_on_class () - tell whether the attributes of a class can have sensitivity labels
+ *   return: true when the class is neither a view, a system class nor a partition
+ *   class_(in): the class structure
+ */
+bool
+sensitivity_label_is_allowed_on_class (SM_CLASS *class_)
+{
+  return is_label_allowed (class_);
+}
+
+/*
  * sensitivity_label_drop_of_dropped_class () - drop the label of every attribute of a class that is being dropped
  *   return: error code
- *   class_(in): the class structure
+ *   class_name(in): the unique name of the class
  *
  * Note: the caller holds SCH-M on the class, so no other transaction is creating a label of it: one query drops
  *       them all, without the lookup of each attribute that sensitivity_label_drop_all () makes.
+ *       The caller decides with sensitivity_label_is_allowed_on_class () whether to call this, and passes its own
+ *       copy of the name: the internal queries that dropping a class executes before this one can end the
+ *       transaction (a deadlock victim), and the abort frees the class structure the caller fetched (CBRD-28653).
  */
 int
-sensitivity_label_drop_of_dropped_class (SM_CLASS *class_)
+sensitivity_label_drop_of_dropped_class (const char *class_name)
 {
   DB_VALUE value;
   int error;
   int save;
 
-  /* a class that cannot have labels has none: do not execute the query */
-  if (!is_label_allowed (class_))
-    {
-      return NO_ERROR;
-    }
-
   AU_SAVE_AND_DISABLE (save);
 
   /* bind the class name, not the class object: with the plan cache off, a class object fails to coerce to the domain
    * of its host variable */
-  db_make_string (&value, sm_ch_name ((MOBJ) class_));
+  db_make_string (&value, class_name);
   error = db_execute_internal_query ("DELETE FROM [" CT_SENSITIVITY_LABEL_NAME "] WHERE [class_of] IN "
 				     "(SELECT [class_of] FROM [" CT_CLASS_NAME "] WHERE [unique_name] = ?)",
 				     &value, 1, NULL);
