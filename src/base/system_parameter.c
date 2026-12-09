@@ -5672,9 +5672,14 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  /* PRM_FOR_QRY_STRING: a session that turns this on plans a statement again by its bound values and compiles the
+   * cache entry again with that plan (do_replan_statement_with_bind_peek ()).  Without the parameter in the XASL
+   * cache key that entry was the one the sessions with the default setting share, and they went on with a plan made
+   * for another session's values (CBRD-28659).  Only a value other than the default is appended to the key, so the
+   * sessions that turn it on share their entries among themselves, as the statements with a BIND_SENSITIVE hint do. */
   {PRM_ID_PLAN_CACHE_BIND_SENSITIVITY,
    PRM_NAME_PLAN_CACHE_BIND_SENSITIVITY,
-   (PRM_FOR_CLIENT | PRM_USER_CHANGE),
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_FOR_QRY_STRING),
    PRM_BOOLEAN,
    PRM_CLEAR_DYNAMIC_FLAG,
    {false, {.b = false}},
