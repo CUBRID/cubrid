@@ -5314,6 +5314,7 @@ logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed)
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   stats_tdes = LOG_FIND_TDES (tran_index);
+  assert (stats_tdes == tdes);
 
   if (committed)
     {
