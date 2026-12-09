@@ -7549,6 +7549,17 @@ expr_prog_compile_roots_impl (EXPR_BUILD_CTX * bctx, const EXPR_COMPILE_ENV * en
       expr_build_mark (bctx, &mark);
       bctx->side_effect = false;
       cell = expr_compile_node (bctx, roots[i], &compiled_something);
+      if (cell < 0 && bctx->full && bctx->env.nest_memo == &bctx->own_memo)
+	{
+	  /* a table ran out at the root itself, where expr_compile_node () nests nothing (the root of a nested
+	   * program must not nest itself again: that would be the same compile).  The root of a list is not that
+	   * case, so it goes behind one step as a program of its own like any node below it.  A chain deep on the
+	   * left whose length is a multiple of the 64 levels a table takes ("(((a + 1) + 2) + ... + 64)") filled the
+	   * table exactly at its root and was left to the interpreter, while 63 and 65 levels compiled. */
+	  expr_build_rewind (bctx, &mark);
+	  bctx->full = false;
+	  cell = expr_compile_nested (bctx, roots[i], &compiled_something);
+	}
       bctx->full = false;	/* a root the nesting could not save falls back below */
 
       if (cell >= 0 && only_compute_roots)
