@@ -379,6 +379,11 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_LOG_GETPACK_TRANTB];
   req_p->processing_function = slogtb_get_pack_tran_table;
 
+  /* DBA only: it shows the remote connection (URL, user) of every distributed transaction */
+  req_p = &net_Requests[NET_SERVER_LOG_GETPACK_GLOBAL_TRAN];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
+  req_p->processing_function = slog_2pc_get_pack_global_tran_info;
+
   req_p = &net_Requests[NET_SERVER_LOG_DUMP_TRANTB];
   req_p->processing_function = slogtb_dump_trantable;
 
@@ -693,6 +698,12 @@ net_server_init (void)
 
   req_p = &net_Requests[NET_SERVER_GET_MVCC_SNAPSHOT];
   req_p->processing_function = slogtb_get_mvcc_snapshot;
+
+  req_p = &net_Requests[NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT];
+  req_p->processing_function = slogtb_export_mvcc_snapshot;
+
+  req_p = &net_Requests[NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT];
+  req_p->processing_function = slogtb_import_mvcc_snapshot;
 
   req_p = &net_Requests[NET_SERVER_LOCK_RR];
   req_p->processing_function = stran_lock_rep_read;

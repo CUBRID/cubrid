@@ -6947,6 +6947,25 @@ mq_copypush_sargable_terms_helper (PARSER_CONTEXT * parser, PT_NODE * statement,
 	  continue;
 	}
 
+      /* The operator list misses a term TRUE on the NULL-padded row by its structure, as (x.b IS NOT NULL) IS FALSE.
+       * Pushed, it empties the derived table, and the outer join then pads with NULL the rows the term would have
+       * taken out: the term must be proved not TRUE on that row, as qo_rewrite_outerjoin () proves it before it turns
+       * an outer join into an inner one (CBRD-28643) */
+      if (is_outer_joined)
+	{
+	  bool rejects_null;
+
+	  save_next = term->next;
+	  term->next = NULL;
+	  rejects_null = qo_expr_rejects_null (parser, term, spec->info.spec.id, NULL);
+	  term->next = save_next;
+
+	  if (!rejects_null)
+	    {
+	      continue;
+	    }
+	}
+
       /* The term of an outer joined spec is evaluated both in the derived table and in the main query
        * (see below), so a term which can return a different result for each evaluation is not pushed.
        * Neither is it for analytic functions, since it can keep only some rows of a partition. */
@@ -9864,6 +9883,10 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 	{
 	  return NULL;
 	}
+
+      /* the view's query stays a query as when the view was made: folded into a value here, a set operation over an
+       * empty CTE left the view no query (CBRD-28385) */
+      pt_mark_view_query_stay_queries (parser, query_spec);
 
       /* apply semantic checks */
       query_spec = pt_compile (parser, query_spec);
