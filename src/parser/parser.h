@@ -592,6 +592,7 @@ extern "C"
   extern void pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern char *pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer,
 					   int buffer_base, int start, int end, bool resolved);
+  extern bool pt_trigger_text_is_update_object (const char *text);
   extern void pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos,
 					 PT_NODE * columns, bool qualify);
   extern bool pt_has_inst_or_orderby_num_in_where (PARSER_CONTEXT * parser, PT_NODE * node);

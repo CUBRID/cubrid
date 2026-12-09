@@ -1215,7 +1215,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
 	  ldr_print_error_msg (line, base_line, file_name);
 	  if (skipped_trigger_cnt != NULL && stmt_type == CUBRID_STMT_CREATE_TRIGGER
-	      && error != ER_LK_UNILATERALLY_ABORTED && error != ER_INTERRUPTED
+	      && !ER_IS_ABORTED_DUE_TO_DEADLOCK (error) && error != ER_INTERRUPTED
 	      && db_Connect_status == DB_CONNECTION_STATUS_CONNECTED)
 	    {
 	      /* a trigger that is not created leaves nothing behind: go on with the next one */

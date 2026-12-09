@@ -26461,7 +26461,11 @@ pt_read_input_file(int start, int end)
 
     int file_pos = ftell(this_parser->file);
 
-    r = fseek(this_parser->file, start, SEEK_SET);
+    // the buffer positions start where the parser started to read the file, which loaddb does after the lines it skips
+    if (this_parser->file_base < 0) {
+        return NULL;
+    }
+    r = fseek(this_parser->file, this_parser->file_base + start, SEEK_SET);
     if (r != 0) {
         return NULL;
     }

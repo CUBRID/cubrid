@@ -2196,6 +2196,7 @@ parser_parse_file (PARSER_CONTEXT * parser, FILE * file)
       return 0;
     }
   parser->file = file;
+  parser->file_base = ftell (file);
   parser->next_byte = fgetin;
   if (lang_charset () == INTL_CODESET_KSC5601_EUC)
     {
@@ -2255,6 +2256,7 @@ pt_init_one_statement_parser (PARSER_CONTEXT * parser, FILE * file)
       return 0;
     }
   parser->file = file;
+  parser->file_base = ftell (file);
   parser->next_byte = fgetin;
   if (lang_charset () == INTL_CODESET_KSC5601_EUC)
     {

@@ -1257,7 +1257,7 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
     return NULL;
 
   /* is this an update object statement? if so it gets more complex */
-  is_update_object = (intl_mbs_ncasecmp (trigger_stmt, "update object", strlen ("update object")) == 0);
+  is_update_object = pt_trigger_text_is_update_object (trigger_stmt);
 
   if (is_update_object)
     {

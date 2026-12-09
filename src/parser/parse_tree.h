@@ -4115,6 +4115,7 @@ struct parser_context
   const char *original_buffer;	/* pointer to the original parse buffer */
   const char *buffer;		/* for parse buffer */
   FILE *file;			/* for parse file */
+  long file_base;		/* position in file where the buffer positions of the parser start */
   int stack_top;		/* parser stack top */
   int stack_size;		/* total number of slots in node_stack */
   PT_NODE **node_stack;		/* the parser stack */

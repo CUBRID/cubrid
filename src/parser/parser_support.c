@@ -14328,7 +14328,7 @@ pt_convert_dblink_delete_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 	      /* A synonym of a remote table named with its owner in one name, [<owner>.<synonym>]: the alias
 	       * pt_convert_dblink_synonym () gave the table is the synonym without the owner. */
 	      if (t_name && spec->info.spec.remote_server_name && strchr (t_name, '.') != NULL
-		  && strcmp (a_name, pt_get_name_with_qualifier_removed (t_name)) == 0)
+		  && intl_identifier_casecmp (a_name, pt_get_name_with_qualifier_removed (t_name)) == 0)
 		{
 		  target->info.name.original = a_name;
 		  t_name = a_name;
@@ -16782,7 +16782,8 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  *   resolved(in): the names are resolved
  *
  * Note: the text is not kept when it is lexed differently by the parameters of the session that compiles it later
- *       (see pt_static_sql_depends_on_parameters ()), or when a name is not found in the text.
+ *       (see pt_static_sql_depends_on_parameters ()), when it has a string literal read in a charset or a collation
+ *       other than those of the system, or when a name is not found in the text.
  */
 char *
 pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char *buffer, int buffer_base, int start,
@@ -16827,6 +16828,35 @@ pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char 
       || pt_static_sql_depends_on_parameters (&info.list))
     {
       return NULL;
+    }
+
+  /* CREATE TRIGGER reads a string literal in the charset and the collation of the client, and the compiler of the
+   * text in those of the system. The printed text has the charset introducer and the collation. */
+  if (!resolved
+      && (lang_get_client_charset () != LANG_SYS_CODESET || lang_get_client_collation () != LANG_SYS_COLLATION))
+    {
+      for (i = 0; i < info.list.token_count; i++)
+	{
+	  if (info.list.tokens[i].kind == PT_SS_TOKEN_QUOTED && text[info.list.tokens[i].start] == '\'')
+	    {
+	      return NULL;
+	    }
+	}
+    }
+
+  /* "||" read as OR is written as OR: the compiler of the text reads "||" by pipes_as_concat of its own session */
+  if (!prm_get_bool_value (PRM_ID_PIPES_AS_CONCAT))
+    {
+      for (i = 0; i + 1 < info.list.token_count; i++)
+	{
+	  if (pt_static_sql_token_is (&info.list, i, '|') && pt_static_sql_token_is (&info.list, i + 1, '|')
+	      && info.list.tokens[i].end == info.list.tokens[i + 1].start)
+	    {
+	      pt_static_sql_add_edit (parser, &info.list, info.list.tokens[i].start, info.list.tokens[i + 1].end,
+				      " or ", -1);
+	      i++;
+	    }
+	}
     }
 
   (void) parser_walk_tree (parser, tree, pt_trigger_text_cte_names_pre, &info, NULL, NULL);
@@ -16878,4 +16908,36 @@ pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char 
   strcpy (p, text + copied);
 
   return result;
+}
+
+/*
+ * pt_trigger_text_is_update_object () - check if the text of a trigger action is an UPDATE OBJECT statement
+ *   return: true if the first two words are UPDATE and OBJECT
+ *   text(in): the stored text of the action
+ *
+ * Note: the text is kept as it is written, so blanks and comments may be found before and between the words.
+ */
+bool
+pt_trigger_text_is_update_object (const char *text)
+{
+  PT_STATIC_SQL_EDIT_LIST list;
+  int start, end;
+
+  if (text == NULL)
+    {
+      return false;
+    }
+
+  memset (&list, 0, sizeof (list));
+  list.text = text;
+  list.text_len = (int) strlen (text);
+
+  if (pt_static_sql_next_token (&list, 0, &start, &end) != PT_SS_TOKEN_IDENT
+      || !pt_static_sql_token_equals (text, start, end, "update"))
+    {
+      return false;
+    }
+
+  return (pt_static_sql_next_token (&list, end, &start, &end) == PT_SS_TOKEN_IDENT
+	  && pt_static_sql_token_equals (text, start, end, "object"));
 }
