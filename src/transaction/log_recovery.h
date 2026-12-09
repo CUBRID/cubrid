@@ -44,6 +44,8 @@ extern bool log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * s
 extern bool log_rv_no_logging_index_is_covered_by_backup (const LOG_LSA * top_level_start_log_end_lsa,
 							  const LOG_LSA * barrier_lsa);
 extern void log_recovery_set_restore_backup_level (int level, const LOG_LSA * start_log_end_lsa);
+extern void log_recovery_set_volume_relocation (const char *db_fullname);
+extern const char *log_recovery_relocate_volume_label (const char *logged_label, char *buf);
 extern LOG_LSA *log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr);
 extern int log_rv_undoredo_record_partial_changes (THREAD_ENTRY * thread_p, char *rcv_data, int rcv_data_length,
 						   RECDES * record, bool is_undo);

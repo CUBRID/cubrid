@@ -50,6 +50,7 @@
 #include "page_buffer.h"
 #include "log_append.hpp"
 #include "log_manager.h"
+#include "log_recovery.h"
 #include "log_lsa.hpp"
 #include "log_volids.hpp"
 #include "critical_section.h"
@@ -376,6 +377,7 @@ static int disk_vhdr_check_vol_names_size (const DISK_VOLUME_HEADER * vhdr, cons
 					   const char *next_vol_fullname);
 static int disk_vhdr_set_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *vol_fullname);
 static int disk_vhdr_set_next_vol_fullname (DISK_VOLUME_HEADER * vhdr, const char *next_vol_fullname);
+static int disk_rv_relocate_vhdr_names (DISK_VOLUME_HEADER * vhdr);
 static int disk_vhdr_set_vol_remarks (DISK_VOLUME_HEADER * vhdr, const char *vol_remarks);
 static int disk_vhdr_trim_vol_remarks (DISK_VOLUME_HEADER * vhdr, int remarks_length, int trim_size);
 
@@ -1254,16 +1256,30 @@ disk_get_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 * next_volid, char *n
 int
 disk_rv_redo_dboutside_newvol (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
+  int error_code = NO_ERROR;
   DISK_VOLUME_HEADER *vhdr;
-  char *vol_label;
+  const char *vol_label;
+  char relocated_label[PATH_MAX];
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->data;
-  vol_label = disk_vhdr_get_vol_fullname (vhdr);
+  /* restoredb -u creates the volume in the directory of the restored database, not at the logged path */
+  vol_label = log_recovery_relocate_volume_label (disk_vhdr_get_vol_fullname (vhdr), relocated_label);
+  if (vol_label == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
 
   if (fileio_find_volume_descriptor_with_label (vol_label) == NULL_VOLDES)
     {
-      (void) fileio_format (thread_p, NULL, vol_label, vhdr->volid, DISK_SECTS_NPAGES (vhdr->nsect_total),
-			    vhdr->purpose != DB_TEMPORARY_DATA_PURPOSE, false, false, IO_PAGESIZE, 0, false);
+      if (fileio_format (thread_p, NULL, vol_label, vhdr->volid, DISK_SECTS_NPAGES (vhdr->nsect_total),
+			 vhdr->purpose != DB_TEMPORARY_DATA_PURPOSE, false, false, IO_PAGESIZE, 0,
+			 false) == NULL_VOLDES)
+	{
+	  /* the redo of the pages of this volume cannot be applied without it */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  return error_code;
+	}
       (void) pgbuf_invalidate_all (thread_p, vhdr->volid);
     }
 
@@ -1279,6 +1295,8 @@ int
 disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   VOLID volid = (VOLID) rcv->offset;
+  const char *vol_label;
+  char relocated_label[PATH_MAX];
   int ret = NO_ERROR;
 
   /* we need to undo volume create. this is logged at the start of disk_format, so we may be in one of next situations:
@@ -1367,7 +1385,14 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       disk_log ("disk_rv_undo_format", "remove volume %d", volid);
     }
 
-  ret = disk_unformat (thread_p, (char *) rcv->data);
+  /* remove the volume where media recovery created it (restoredb -u), never the file at the logged path */
+  vol_label = log_recovery_relocate_volume_label ((const char *) rcv->data, relocated_label);
+  if (vol_label == NULL)
+    {
+      ASSERT_ERROR_AND_SET (ret);
+      return ret;
+    }
+  ret = disk_unformat (thread_p, vol_label);
   /* we need to remove from volume info file too... the only way is to recreate it. */
   (void) logpb_recreate_volume_info (thread_p);
   log_append_dboutside_redo (thread_p, RVLOG_OUTSIDE_LOGICAL_REDO_NOOP, 0, NULL);
@@ -1396,6 +1421,14 @@ disk_rv_redo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   disk_verify_volume_header (thread_p, rcv->pgptr);
   volheader = (DISK_VOLUME_HEADER *) rcv->pgptr;
+
+  /* the logged image names the volume by its logged path; restoredb -u keeps it in the restored directory */
+  error_code = disk_rv_relocate_vhdr_names (volheader);
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      return error_code;
+    }
 
   if (is_first_call)
     {
@@ -1452,6 +1485,52 @@ disk_rv_redo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 	    volheader->nsect_max);
 
   return error_code;
+}
+
+/*
+ * disk_rv_relocate_vhdr_names () - move the volume names of a volume header image read from the log to where media
+ *   recovery puts the volumes (restoredb -u); nothing to do when the volumes keep their logged paths
+ *   return: error code
+ *   vhdr(in/out): volume header
+ */
+static int
+disk_rv_relocate_vhdr_names (DISK_VOLUME_HEADER * vhdr)
+{
+  const char *name;
+  char relocated_label[PATH_MAX];
+  int error_code;
+
+  name = log_recovery_relocate_volume_label (disk_vhdr_get_vol_fullname (vhdr), relocated_label);
+  if (name == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  if (name == relocated_label)
+    {
+      error_code = disk_vhdr_set_vol_fullname (vhdr, name);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  name = log_recovery_relocate_volume_label (disk_vhdr_get_next_vol_fullname (vhdr), relocated_label);
+  if (name == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+  if (name == relocated_label)
+    {
+      error_code = disk_vhdr_set_next_vol_fullname (vhdr, name);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*
@@ -1524,6 +1603,8 @@ disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_CHANGE_CREATION *change;
+  const char *vol_fullname;
+  char relocated_label[PATH_MAX];
   int ret = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
@@ -1531,7 +1612,13 @@ disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
   memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
-  ret = disk_vhdr_set_vol_fullname (vhdr, change->vol_fullname);
+  vol_fullname = log_recovery_relocate_volume_label (change->vol_fullname, relocated_label);
+  if (vol_fullname == NULL)
+    {
+      ASSERT_ERROR_AND_SET (ret);
+      return ret;
+    }
+  ret = disk_vhdr_set_vol_fullname (vhdr, vol_fullname);
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
@@ -1565,13 +1652,22 @@ disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_LINK_PERM_VOLUME *link;
+  const char *next_vol_fullname;
+  char relocated_label[PATH_MAX];
   int ret = NO_ERROR;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->pgptr;
   link = (DISK_RECV_LINK_PERM_VOLUME *) rcv->data;
 
+  next_vol_fullname = log_recovery_relocate_volume_label (link->next_vol_fullname, relocated_label);
+  if (next_vol_fullname == NULL)
+    {
+      ASSERT_ERROR_AND_SET (ret);
+      return ret;
+    }
+
   vhdr->next_volid = link->next_volid;
-  ret = disk_vhdr_set_next_vol_fullname (vhdr, link->next_vol_fullname);
+  ret = disk_vhdr_set_next_vol_fullname (vhdr, next_vol_fullname);
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
   return NO_ERROR;
