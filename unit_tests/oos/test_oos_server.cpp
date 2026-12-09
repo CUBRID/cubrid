@@ -1289,15 +1289,17 @@ TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
   EXPECT_EQ (after.num_recs, before.num_recs);
 }
 
-/* A row image written in a column layout other than the slave's is refused before it is read (CBRD-28300): the
- * group's OOS item, applied first, is rolled back with the row, and the reply names the layout mismatch. The row
- * would apply otherwise: it references the one OOS value the group carries. */
-TEST (OosServerTest, ReplicaRowInOtherLayoutIsRefusedWithItsOosItem)
+/* An OOS group whose heap row carries metadata other than the slave's (one byte at flipped_byte changed) is refused
+ * at the row (CBRD-28300): the group's OOS item, applied first, is rolled back with the row, the force area goes on
+ * (partially failed), and the reply names the reason. The row would apply otherwise: it references the one OOS
+ * value the group carries. */
+static void
+expect_oos_group_row_refused (size_t flipped_byte, const char *reason)
 {
   const OID class_oid = find_db_serial_class_oid ();
   std::string row_metadata = local_row_metadata (class_oid);
   ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
-  row_metadata[REPL_KEY_DIGEST_SIZE] ^= 0x5a;
+  row_metadata[flipped_byte] ^= 0x5a;
   OOS_STATS_INFO before;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
   const int original_depth = get_current_tdes ()->topops.last;
@@ -1337,7 +1339,7 @@ TEST (OosServerTest, ReplicaRowInOtherLayoutIsRefusedWithItsOosItem)
   const int error = xlocator_repl_force (thread_p, area, &reply);
   EXPECT_EQ (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
   EXPECT_EQ (LC_MANYOBJS_PTR_IN_COPYAREA (reply)->num_objs, 1);
-  EXPECT_NE (first_reply_error (reply).find ("Column layout mismatch"), std::string::npos)
+  EXPECT_NE (first_reply_error (reply).find (reason), std::string::npos)
       << first_reply_error (reply);
   EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
   EXPECT_TRUE (thread_p->oos_oids.empty ());
@@ -1345,6 +1347,19 @@ TEST (OosServerTest, ReplicaRowInOtherLayoutIsRefusedWithItsOosItem)
   OOS_STATS_INFO after;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &after), NO_ERROR);
   EXPECT_EQ (after.num_recs, before.num_recs);
+}
+
+/* A row image written in a column layout other than the slave's is refused before it is read. */
+TEST (OosServerTest, ReplicaRowInOtherLayoutIsRefusedWithItsOosItem)
+{
+  expect_oos_group_row_refused (REPL_KEY_DIGEST_SIZE, "Column layout mismatch");
+}
+
+/* An RK digest other than the slave's is checked at the heap row, not at the OOS item before it: the item is rolled
+ * back with the row instead of failing the whole force area. */
+TEST (OosServerTest, ReplicaRowWithOtherKeyIsRefusedWithItsOosItem)
+{
+  expect_oos_group_row_refused (0, "Replication key mismatch");
 }
 
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)
