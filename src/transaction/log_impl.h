@@ -401,9 +401,8 @@ struct log_tran_btid_unique_stats
   LOG_UNIQUE_STATS global_stats;	/* statistics loaded from index */
 
   /* set at commit from logtb_tran_lock_global_unique_stats to logtb_tran_log_locked_global_unique_stats: the global
-   * entry whose mutex this transaction holds and the statistics it stored there */
+   * entry whose mutex this transaction holds */
   struct global_unique_stats *locked_global_stats;
-  LOG_UNIQUE_STATS applied_stats;
   struct log_tran_btid_unique_stats *lock_next;	/* next index in BTID order to lock at commit */
 };
 
@@ -467,6 +466,7 @@ struct log_tran_update_stats
   LOG_TRAN_BTID_UNIQUE_STATS_CHUNK *stats_current_chunk;	/* address of current chunk from which new elements are
 								 * assigned */
   MHT_TABLE *unique_stats_hash;	/* hash of unique statistics for indexes used during transaction. */
+  LOG_TRAN_BTID_UNIQUE_STATS *lock_list;	/* at commit: the indexes whose statistics change, in BTID order */
 };
 
 typedef struct log_rcv_tdes LOG_RCV_TDES;
