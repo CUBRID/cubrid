@@ -7364,8 +7364,9 @@ pt_false_where (PARSER_CONTEXT * parser, PT_NODE * node)
 
       for (from = node->info.query.q.select.from; from; from = from->next)
 	{
-	  /* exclude outer join spec from folding */
+	  /* exclude outer join spec from folding, and the inner of an ANTI JOIN: no inner row keeps every outer row */
 	  if (from->info.spec.join_type == PT_JOIN_LEFT_OUTER || from->info.spec.join_type == PT_JOIN_RIGHT_OUTER
+	      || from->info.spec.join_type == PT_JOIN_ANTI
 	      || (from->next
 		  && ((from->next->info.spec.join_type == PT_JOIN_LEFT_OUTER)
 		      || (from->next->info.spec.join_type == PT_JOIN_RIGHT_OUTER))))
