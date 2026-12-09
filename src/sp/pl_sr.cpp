@@ -27,6 +27,7 @@
 #endif
 
 #if !defined(WINDOWS)
+#include <atomic>
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -293,9 +294,12 @@ namespace cubpl
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_START_PL_SERVER, 1,
 		m_db_name.c_str ());
 #if !defined (WINDOWS)
-	if (process_get_console_name () != NULL)
+	static std::atomic_flag console_hint_shown = ATOMIC_FLAG_INIT;
+
+	/* once: while the server boots this still reaches whoever started it (CBRD-27443); later every
+	 * stored procedure call comes here while cub_pl is down, and the line would only repeat in the console log */
+	if (process_get_console_name () != NULL && !console_hint_shown.test_and_set ())
 	  {
-	    /* the server is not ready yet, so this still reaches whoever started it (CBRD-27443) */
 	    char console_name[PATH_MAX];
 	    char path[PATH_MAX];
 	    (void) process_console_path (path, sizeof (path), pl_console_name (console_name, sizeof (console_name),

@@ -821,6 +821,9 @@ process_redirect_console (void)
   if (fd < 0)
     {
       error = ER_FAILED;
+      /* the last line that still reaches whoever started this process */
+      fprintf (stderr, "Cannot open %s (%s); the output of this process is dropped.\n", path, strerror (errno));
+      fflush (stderr);
       fd = open ("/dev/null", O_WRONLY);
       if (fd < 0)
 	{
