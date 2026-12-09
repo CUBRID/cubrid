@@ -4626,26 +4626,36 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	char tmp[BUFSIZ];
 
 	net_arg_get_str (&value, &val_size, net_value);
-	if (value != NULL)
+	if (val_size >= (int) sizeof (tmp))
 	  {
-	    strcpy (tmp, value);
-	  }
-	tmp[val_size] = '\0';
-	ut_trim (tmp);
-	precision = strlen (tmp);
-	p = strchr (tmp, '.');
-	if (p == NULL)
-	  {
+	    /* longer than any NUMERIC string, so the length is rejected as precision without a copy into tmp */
+	    precision = val_size;
 	    scale = 0;
+	    tmp[0] = '\0';
 	  }
 	else
 	  {
-	    scale = strlen (p + 1);
-	    precision--;
-	  }
-	if (tmp[0] == '-')
-	  {
-	    precision--;
+	    if (value != NULL)
+	      {
+		memcpy (tmp, value, val_size);
+	      }
+	    tmp[val_size] = '\0';
+	    ut_trim (tmp);
+	    precision = strlen (tmp);
+	    p = strchr (tmp, '.');
+	    if (p == NULL)
+	      {
+		scale = 0;
+	      }
+	    else
+	      {
+		scale = strlen (p + 1);
+		precision--;
+	      }
+	    if (tmp[0] == '-')
+	      {
+		precision--;
+	      }
 	  }
 
 	err_code = db_value_domain_init (&db_val, DB_TYPE_NUMERIC, precision, scale);
