@@ -309,9 +309,10 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 				 "log_rv_undo_record: Error applying compensation at log_lsa=(%lld, %d), "
-				 "rcv = {mvccid=%llu, offset = %d, data_length = %d}",
+				 "rcv = {mvccid=%llu, offset = %d, data_length = %d}, error %d: %s",
 				 (long long int) rcv_undo_lsa->pageid, (int) rcv_undo_lsa->offset,
-				 (unsigned long long int) rcv->mvcc_id, (int) rcv->offset, (int) rcv->length);
+				 (unsigned long long int) rcv->mvcc_id, (int) rcv->offset, (int) rcv->length,
+				 error_code, er_msg ());
 	    }
 	  else if (RCV_IS_BTREE_LOGICAL_LOG (rcvindex) && prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
 	    {
@@ -345,10 +346,10 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 				 "log_rv_undo_record: Error applying compensation at log_lsa=(%lld, %d), "
-				 "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}",
+				 "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}, error %d: %s",
 				 (long long int) rcv_undo_lsa->pageid, (int) rcv_undo_lsa->offset,
 				 (unsigned long long int) rcv->mvcc_id, (int) vpid.pageid, (int) vpid.volid,
-				 (int) rcv->offset, (int) rcv->length);
+				 (int) rcv->offset, (int) rcv->length, error_code, er_msg ());
 	      goto end;
 	    }
 	}
@@ -483,10 +484,10 @@ log_rv_redo_record (THREAD_ENTRY * thread_p, log_reader & log_pgptr_reader,
 
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
 			     "log_rv_redo_record: Error applying redo record at log_lsa=(%lld, %d), "
-			     "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}",
+			     "rcv = {mvccid=%llu, vpid=(%d, %d), offset = %d, data_length = %d}, error %d: %s",
 			     (long long int) rcv_lsa_ptr->pageid, (int) rcv_lsa_ptr->offset,
 			     (long long int) rcv->mvcc_id, (int) vpid.pageid, (int) vpid.volid, (int) rcv->offset,
-			     (int) rcv->length);
+			     (int) rcv->length, error_code, er_msg ());
 	}
     }
   else
