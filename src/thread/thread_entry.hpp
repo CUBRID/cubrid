@@ -404,6 +404,18 @@ namespace cubthread
        * back into a stub. */
       bool internal_lob_adopts_locators;
 
+      /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
+       * INSERT/UPDATE paths. Nested callers (e.g., FK cascade) see in_use == true and fall back cleanly. */
+      struct pending_record_scratch
+      {
+	char *record_buf = nullptr;
+	std::size_t record_cap = 0;
+	char *payload_buf = nullptr;
+	std::size_t payload_cap = 0;
+	bool in_use = false;
+      };
+      pending_record_scratch m_pending_record_scratch;
+
 
       bool m_is_private_lru_enabled;
       struct pgbuf_holder_anchor *m_holder_anchor;

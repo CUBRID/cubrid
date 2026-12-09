@@ -598,6 +598,7 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
   OID source_oid;
   OID target_next_oid;
   LOG_LSA target_identity_stamp = NULL_LSA;
+  LOG_LSA next_chunk_stamp = NULL_LSA;	/* the stamp the link of the chunk before names */
   char *payload = NULL;
   int chunk_capacity;
   int expected_index = 0;
@@ -666,7 +667,12 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
 	}
       if (error == NO_ERROR && expected_index > 0)
 	{
-	  /* the chunk read is this chain's only if the one before still links to it (a reused slot otherwise) */
+	  /* the chunk read is this chain's only if it carries the stamp the link before it names (CBRD-27981) and the
+	   * one before still links to it (a reused slot otherwise) */
+	  if (!LSA_EQ (&header.identity_stamp, &next_chunk_stamp))
+	    {
+	      return internal_lob_set_value_gone ();
+	    }
 	  error = oos_chain_check_link (thread_p, chunks.back ().head_oid, chunks.back ().identity_stamp, source_oid);
 	}
       if (error == ER_HEAP_OOS_CORRUPTED_RECORD)
@@ -703,6 +709,7 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
 	}
 
       source_oid = header.next_chunk_oid;
+      next_chunk_stamp = header.next_chunk_stamp;
       expected_index++;
     }
 

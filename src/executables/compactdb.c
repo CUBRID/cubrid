@@ -224,6 +224,9 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
+  /* pass 3 also uses the thread entry, so get it before the jumps that skip pass 1 or pass 2 */
+  thread_p = thread_get_thread_entry_info ();
+
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1)
     {
       goto phase2;
@@ -237,8 +240,6 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
     {
       printf ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_PASS1));
     }
-
-  thread_p = thread_get_thread_entry_info ();
 
   /*
    * Dump the object definitions
@@ -301,6 +302,13 @@ phase2:
       hfid = sm_ch_heap (object);
       if (hfid->vfid.fileid == NULL_FILEID)
 	{
+	  continue;
+	}
+      if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1
+	  && !(((SM_CLASS *) object)->flags & SM_CLASSFLAG_REUSE_OID))
+	{
+	  /* pass 1 did not set the references to deleted objects to NULL, so only the addresses of a class that no
+	   * reference can point to (REUSE_OID) are reclaimed */
 	  continue;
 	}
       (void) heap_reclaim_addresses (hfid);

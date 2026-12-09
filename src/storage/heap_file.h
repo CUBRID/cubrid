@@ -40,6 +40,7 @@
 #include "internal_lob_file.hpp"
 #include "mem_block.hpp"
 #include "mvcc.h"
+#include "oos_small_vector.hpp"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "storage_common.h"
@@ -1021,6 +1022,8 @@ struct heap_oos_reference
 };
 using HEAP_OOS_REFERENCE = struct heap_oos_reference;
 using HEAP_OOS_REFERENCE_VECTOR = std::vector<HEAP_OOS_REFERENCE>;
+using OOS_REF_SMALL_VECTOR = oos_small_vector<oos_chain_ref, 8>;
+using HEAP_OOS_REFERENCE_SMALL_VECTOR = oos_small_vector<HEAP_OOS_REFERENCE, 8>;
 // *INDENT-ON*
 
 /* Parses every OOS inline stub of record, of any kind (ordinary OOS or Internal LOB), into a chain reference
@@ -1028,10 +1031,15 @@ using HEAP_OOS_REFERENCE_VECTOR = std::vector<HEAP_OOS_REFERENCE>;
  * is malformed fails with ER_HEAP_OOS_BAD_INLINE_HEADER (error set) and leaves oos_refs empty; an offset table
  * without a terminator or without any OOS entry still fails with ER_FAILED. */
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_VECTOR & oos_refs);
+/* *INDENT-OFF* */
+extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_SMALL_VECTOR & oos_refs);
 /* The same references with the kind each stub holds (CLOB, BLOB or ordinary OOS) and its length. */
 /* skip_pending_stubs: the record is prepared, not finalized; its deferred values are left out. */
 extern int heap_recdes_get_oos_references (THREAD_ENTRY * thread_p, const RECDES * record,
 					   HEAP_OOS_REFERENCE_VECTOR & oos_references, bool skip_pending_stubs = false);
+extern int heap_recdes_get_oos_references (THREAD_ENTRY * thread_p, const RECDES * record,
+					   HEAP_OOS_REFERENCE_SMALL_VECTOR & oos_references, bool skip_pending_stubs = false);
+/* *INDENT-ON* */
 
 /* lob */
 extern int heap_rv_lob_remove_dir (THREAD_ENTRY * thread_p, LOG_RCV * rcv);

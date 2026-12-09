@@ -199,6 +199,7 @@ static SCAN_CODE locator_lock_and_return_object (THREAD_ENTRY * thread_p, LOCATO
 static int locator_find_lockset_missing_class_oids (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset);
 static SCAN_CODE locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid,
 					       OID * oid, int chn, int guess_chn, SCAN_CODE scan, int tran_index);
+static int locator_copyarea_length_for_one_object (int record_length);
 static LC_LOCKSET *locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_level, LOCK inst_lock,
 						  LOCK class_lock, bool quit_on_errors);
 static bool locator_notify_decache (const OID * class_oid, const OID * oid, void *notify_area);
@@ -2336,6 +2337,24 @@ locator_copyarea_add_fetch (const OID * class_oid, const OID * oid, const RECDES
   return NO_ERROR;
 }
 
+/*
+ * locator_copyarea_length_for_one_object () - Length of a fetch area that takes one object of the given length
+ *   together with its descriptor
+ *
+ *   return: copy area length
+ *   record_length(in): length of the object, as returned by S_DOESNT_FIT
+ *
+ * NOTE: locator_return_object_assign () needs room for both. An area that takes only the object answers
+ *       S_DOESNT_FIT again, and the object is fetched a third time. For an OOS record, each fetch that fits
+ *       reads its OOS chains.
+ */
+static int
+locator_copyarea_length_for_one_object (int record_length)
+{
+  return (DB_ALIGN (record_length, MAX_ALIGNMENT) + (int) sizeof (LC_COPYAREA_ONEOBJ)
+	  + (int) sizeof (LC_COPYAREA_MANYOBJS));
+}
+
 static SCAN_CODE
 locator_return_object_assign (THREAD_ENTRY * thread_p, LOCATOR_RETURN_NXOBJ * assign, OID * class_oid, OID * oid,
 			      int chn, int guess_chn, SCAN_CODE scan, int tran_index)
@@ -2754,7 +2773,7 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 
       if ((-nxobj.recdes.length) > copyarea_length)
 	{
-	  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+	  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 	}
       else
 	{
@@ -3442,7 +3461,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -3539,7 +3558,7 @@ xlocator_fetch_lockset (THREAD_ENTRY * thread_p, LC_LOCKSET * lockset, LC_COPYAR
 
 		  if ((-nxobj.recdes.length) > copyarea_length)
 		    {
-		      copyarea_length = ((-nxobj.recdes.length) + sizeof (*nxobj.mobjs));
+		      copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		    }
 		  else
 		    {
@@ -6945,7 +6964,7 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		      bool from_copyarea, heap_pending_record * pending)
 {
   /* *INDENT-OFF* */
-  heap_pending_record received;
+  std::optional<heap_pending_record> received;
   RECDES converted;
   /* *INDENT-ON* */
 #if 0				/* TODO - dead code; do not delete me */
@@ -7094,8 +7113,14 @@ locator_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	}
     }
 
+  /* *INDENT-OFF* */
+  if (from_copyarea || from_workspace)
+    {
+      received.emplace (thread_p);
+    }
   error_code = locator_finalize_oos_record (thread_p, &real_class_oid, &recdes, from_copyarea, from_workspace,
-					    pending, &received, &converted);
+					    pending, received ? &*received : nullptr, &converted);
+  /* *INDENT-ON* */
   if (error_code != NO_ERROR)
     {
       goto error2;
@@ -8522,7 +8547,7 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
       /* *INDENT-OFF* */
       if (from_copyarea || from_workspace)
         {
-          received.emplace ();
+          received.emplace (thread_p);
         }
       error_code = locator_finalize_oos_record (thread_p, class_oid, &recdes, from_copyarea, from_workspace,
                                                pending, received ? &*received : nullptr, &converted);
@@ -10947,7 +10972,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 			      LOCATOR_LOCK_POLICY lock_policy)
 {
   /* *INDENT-OFF* */
-  heap_pending_record pending;
+  std::optional<heap_pending_record> pending;
   /* *INDENT-ON* */
   RECDES new_recdes;
   SCAN_CODE scan = S_SUCCESS;	/* Scan return value for next operation */
@@ -11118,7 +11143,9 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	  COPY_OID (&attr_info->class_oid, &part_class_oid);
 	}
 
-      scan = heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &pending, true, reuse_oos_stubs);
+      /* *INDENT-OFF* */
+      pending.emplace (thread_p);
+      scan = heap_attrinfo_prepare_record (thread_p, attr_info, old_recdes, &*pending, true, reuse_oos_stubs);
 
       /* the insert below starts from the class the statement named and prunes the record itself */
       COPY_OID (&attr_info->class_oid, &class_oid);
@@ -11128,8 +11155,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	  error_code = ER_FAILED;
 	  break;
 	}
-      /* *INDENT-OFF* */
-      new_recdes = pending.get_recdes ();
+      new_recdes = pending->get_recdes ();
       /* *INDENT-ON* */
 
       /* Assume that it has indices */
@@ -11138,7 +11164,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	  error_code =
 	    locator_insert_force (thread_p, &class_hfid, &class_oid, oid, &new_recdes, true, op_type, scan_cache,
 				  force_count, pruning_type, pcontext, func_preds, UPDATE_INPLACE_NONE, NULL,
-				  LC_FORCE_FLAG_NONE, false, &pending);
+				  LC_FORCE_FLAG_NONE, false, &*pending);
 	}
       else
 	{
@@ -11157,7 +11183,7 @@ locator_attribute_info_force (THREAD_ENTRY * thread_p, const HFID * hfid, OID * 
 	    locator_update_force (thread_p, &class_hfid, &class_oid, oid, old_recdes, &new_recdes, has_index,
 				  att_id, n_att_id, op_type, scan_cache, force_count, not_check_fk, repl_info,
 				  pruning_type, pcontext, mvcc_reev_data, force_update_inplace, lock_policy, false,
-				  &pending);
+				  &*pending);
 	  if (error_code != NO_ERROR)
 	    {
 	      ASSERT_ERROR ();
@@ -15216,7 +15242,7 @@ xlocator_fetch_lockhint_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT * lockhint
 
 	      if ((-nxobj.recdes.length) > copyarea_length)
 		{
-		  copyarea_length = (DB_ALIGN (-nxobj.recdes.length, MAX_ALIGNMENT) + sizeof (*nxobj.mobjs));
+		  copyarea_length = locator_copyarea_length_for_one_object (-nxobj.recdes.length);
 		}
 	      else
 		{
@@ -16019,7 +16045,9 @@ xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int
 
 	  if (check_only)
 	    {
-	      heap_pending_record layout;
+	      /* *INDENT-OFF* */
+	      heap_pending_record layout (thread_p);
+	      /* *INDENT-ON* */
 
 	      if (heap_attrinfo_prepare_record (thread_p, &attr_info, &recdes, &layout, false) != S_SUCCESS)
 		{
@@ -16559,7 +16587,7 @@ redistribute_partition_data (THREAD_ENTRY * thread_p, OID * class_oid, int no_oi
 		}
 
 	      /* *INDENT-OFF* */
-              heap_pending_record prepared;
+              heap_pending_record prepared (thread_p);
 	      if (heap_oos_begin_insert_publication (thread_p) != S_SUCCESS)
 		{
 		  error = er_errid () == NO_ERROR ? ER_FAILED : er_errid ();
@@ -18309,8 +18337,8 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
   LOG_LSA oos_identity_stamp = NULL_LSA;
   OR_BUF buf = { NULL, NULL, NULL, NULL };
   char *stub_ptr = NULL;
-  int offset_size = 0;
-  int offset = 0;
+  int entry = 0;
+  int next_entry = 0;
   int oos_oid_count = 0;
   int error = NO_ERROR;
   std::vector < bool > oos_oid_consumed;
@@ -18350,7 +18378,6 @@ for (int attrid:thread_p->oos_attrids)
     }
 
   classrep = attr_info.last_classrepr;
-  offset_size = OR_GET_OFFSET_SIZE (recdes->data);
 
   for (int i = 0; i < classrep->n_attributes; i++)
     {
@@ -18361,33 +18388,20 @@ for (int attrid:thread_p->oos_attrids)
 	  continue;
 	}
 
-      if (OR_VAR_IS_NULL (recdes->data, attrepr->location))
+      /* Read both offset table entries bounding the attribute only after checking that the header and the
+       * entries lie inside the record, so a truncated replicated record is rejected instead of read past
+       * (CBRD-27874). */
+      if (heap_recdes_get_var_offset_pair (recdes, attrepr->location, &entry, &next_entry) != NO_ERROR)
 	{
-	  continue;
-	}
-
-      offset = 0;
-
-      switch (offset_size)
-	{
-	case OR_BYTE_SIZE:
-	  offset = OR_GET_BYTE (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							  attrepr->location, offset_size));
-	  break;
-
-	case OR_SHORT_SIZE:
-	  offset = OR_GET_SHORT (OR_VAR_TABLE_ELEMENT_PTR (OR_GET_OBJECT_VAR_TABLE (recdes->data),
-							   attrepr->location, offset_size));
-	  break;
-
-	default:
-	  assert_release (false);
-	  error = ER_FAILED;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
+		  "malformed variable offset table while applying replicated heap record");
+	  error = ER_HA_GENERIC_ERROR;
 	  goto end;
 	}
 
-      if (!OR_IS_OOS (offset))
+      if (OR_GET_VAR_OFFSET (entry) == OR_GET_VAR_OFFSET (next_entry) || !OR_IS_OOS (entry))
 	{
+	  /* a NULL or an inline value */
 	  continue;
 	}
 

@@ -162,7 +162,8 @@ vacuum_oos_report_missing_oos_file (const HFID *hfid, const RECDES *record, PGSL
  *   PRECONDITION: the caller has an open sysop that also removes the heap record. Its commit runs the
  *   reclaim; its abort discards the intent along with the heap change, so no chunk delete is ever undone
  *   (ADR-0008, CBRD-27781). The only caller, vacuum_heap_record, commits that sysop through
- *   vacuum_oos_sysop_commit_collecting_emptied_pages.
+ *   vacuum_oos_sysop_commit_collecting_emptied_pages, which releases the record's heap pages before the reclaim
+ *   runs.
  *
  * return	  : Error code.
  * thread_p (in)  : Thread entry.
@@ -240,16 +241,20 @@ vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid
  * vacuum_oos_sysop_commit_collecting_emptied_pages () - Commit vacuum's sysop and collect the OOS pages its
  *   reclaim postpones emptied, for the fast path after the heap page is unfixed.
  *
- * thread_p (in)	  : Thread entry.
- * emptied_pages (in/out) : The pages are appended, each once.
- * oos_vfid (in)	  : When not NULL, only pages of this file are collected; others stay in their file's set.
+ * thread_p (in)	   : Thread entry.
+ * release_heap_pages (in) : Unfixes the heap pages of the removed record. It runs once the sysop can no longer be
+ *			     rolled back and before the reclaim postpones run, so the reclaim of a long chain makes no
+ *			     transaction wait for those pages (CBRD-28022).
+ * release_arg (in)	   : Argument of release_heap_pages.
+ * emptied_pages (in/out)  : The pages are appended, each once.
+ * oos_vfid (in)	   : When not NULL, only pages of this file are collected; others stay in their file's set.
  */
 void
-vacuum_oos_sysop_commit_collecting_emptied_pages (THREAD_ENTRY *thread_p, VACUUM_OOS_EMPTIED_PAGES *emptied_pages,
-    const VFID *oos_vfid)
+vacuum_oos_sysop_commit_collecting_emptied_pages (THREAD_ENTRY *thread_p, LOG_SYSOP_RELEASE_FUNC release_heap_pages,
+    void *release_arg, VACUUM_OOS_EMPTIED_PAGES *emptied_pages, const VFID *oos_vfid)
 {
   oos_emptied_page_sink sink (*emptied_pages, oos_vfid);
-  log_sysop_commit (thread_p);
+  log_sysop_commit_and_release (thread_p, release_heap_pages, release_arg);
 }
 
 /*
