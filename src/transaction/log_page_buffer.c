@@ -6298,8 +6298,11 @@ error:
 }
 
 #if defined(SERVER_MODE)
-/* the transaction aborted last for keeping log archives: once it is gone, a checkpoint lets its archives go */
-static TRANID logpb_Tran_aborted_for_archives = NULL_TRANID;
+/* the transaction aborted last for keeping log archives, one for each way of keeping them (vacuum, rollback): once
+ * it is gone, a checkpoint lets its archives go. One purge may abort one of each, and the one that ends last is the
+ * one that holds last_arv_num_for_syscrashes back. Another of the same way is not aborted while the first stays: it
+ * stays the oldest bound, and is not TRAN_ACTIVE while it rolls back. */
+static TRANID logpb_Tran_aborted_for_archives[2] = { NULL_TRANID, NULL_TRANID };
 
 /*
  * logpb_report_tran_holding_archives - Report the transaction that keeps log archives beyond log_max_archives from
@@ -6360,7 +6363,7 @@ logpb_report_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRA
       /* The log to roll it back stays until a checkpoint finds it gone: last_arv_num_for_syscrashes keeps it, and
        * only a checkpoint moves that on. The rollback may take a while, so one is woken now and one when it is
        * seen gone. */
-      logpb_Tran_aborted_for_archives = trid;
+      logpb_Tran_aborted_for_archives[kind] = trid;
       log_wakeup_checkpoint_daemon ();
     }
 }
@@ -6428,12 +6431,15 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 #endif /* SERVER_MODE */
 
 #if defined(SERVER_MODE)
-  if (logpb_Tran_aborted_for_archives != NULL_TRANID
-      && logtb_istran_finished (thread_p, logpb_Tran_aborted_for_archives))
+  for (int kind = 0; kind < 2; kind++)
     {
-      /* see logpb_report_tran_holding_archives () */
-      logpb_Tran_aborted_for_archives = NULL_TRANID;
-      log_wakeup_checkpoint_daemon ();
+      if (logpb_Tran_aborted_for_archives[kind] != NULL_TRANID
+	  && logtb_istran_finished (thread_p, logpb_Tran_aborted_for_archives[kind]))
+	{
+	  /* see logpb_Tran_aborted_for_archives */
+	  logpb_Tran_aborted_for_archives[kind] = NULL_TRANID;
+	  log_wakeup_checkpoint_daemon ();
+	}
     }
 #endif /* SERVER_MODE */
 
@@ -6504,7 +6510,11 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
       min_copied_pageid = logwr_get_min_copied_fpageid ();
       if (min_copied_pageid == NULL_PAGEID)
 	{
+	  /* no log copier is attached: the archives are kept for HA, and only their size is reported */
+	  num_arv_left = log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1);
 	  LOG_CS_EXIT (thread_p);
+	  logpb_report_archives_exceed_max_total_size (num_arv_left,
+						       num_arv_left * (INT64) log_Gl.hdr.npages * LOG_PAGESIZE);
 	  return 0;		/* none is deleted */
 	}
 
@@ -6513,7 +6523,10 @@ logpb_remove_archive_logs_exceed_limit (THREAD_ENTRY * thread_p, int max_count)
 	  min_copied_arv_num = logpb_get_archive_number (thread_p, min_copied_pageid);
 	  if (min_copied_arv_num == -1)
 	    {
+	      num_arv_left = log_Gl.hdr.nxarv_num - (log_Gl.hdr.last_deleted_arv_num + 1);
 	      LOG_CS_EXIT (thread_p);
+	      logpb_report_archives_exceed_max_total_size (num_arv_left,
+							   num_arv_left * (INT64) log_Gl.hdr.npages * LOG_PAGESIZE);
 	      return 0;		/* none is deleted */
 	    }
 	  else if (min_copied_arv_num > 1)

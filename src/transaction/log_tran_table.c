@@ -5278,7 +5278,7 @@ logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRAN
     }
 
   /* no connection of the client is at the index: the transaction is told to abort if it is a loaddb worker */
-  return cubload::worker_manager_interrupt_session_of_tran (tran_index);
+  return cubload::worker_manager_interrupt_session_of_tran (tran_index, trid);
 }
 #endif /* SERVER_MODE */
 
