@@ -9125,15 +9125,15 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       return NO_ERROR;
     }
   order_free = !qexec_gby_order_reaches_result (xasl);
-  /* The key sketch holds only the keys of the rows the table took. A spill's table hashed every row (it stops
-   * partitioning when it stops hashing: qexec_hash_gby_abandon ()). Without a spill the unsorted list is sampled
-   * instead when:
-   *   - the table stopped taking rows: the rows after that go to the list without passing the table
-   *   - the table took no row and its empty sketch estimates 0: a row with a set column, or one too big for a list
-   *     page, goes to the list without passing the table (qexec_end_one_iteration ()) */
-  groups = qdata_key_sketch_estimate (ctx->key_sketch);
-  if (spill == NULL && (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL || groups == 0))
+  if (spill != NULL)
     {
+      /* the table hashed every row (it stops partitioning when it stops hashing: qexec_hash_gby_abandon ()) */
+      groups = qdata_key_sketch_estimate (ctx->key_sketch);
+    }
+  else if (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL)
+    {
+      /* a table stopped taking rows (the rows after it go by the table without a call): their keys went by the
+       * sketch, so the unsorted list -- those rows themselves, mostly -- is sampled instead */
       qfile_close_list (thread_p, list_id);
       if (qexec_gby_merge_sample_groups (thread_p, gbstate, list_id, &groups) != NO_ERROR)
 	{
@@ -9141,7 +9141,10 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 	  goto end;		/* an error is set there, or end: sets one */
 	}
     }
-
+  else
+    {
+      groups = qdata_key_sketch_estimate (ctx->key_sketch);
+    }
   if (thread_is_on_trace (thread_p))
     {
       xasl->groupby_stats.groupby_hash_groups = (INT64) groups;
