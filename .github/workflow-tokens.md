@@ -21,10 +21,10 @@ Rules for `tc-*.yml` and `gha-ci*.yml`:
 | `gha-ci.yml` | `plan` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases |
 | `gha-ci-suite.yml` | `shard` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases |
 | `submodule-bump-receiver.yml` | `bump` | `cubrid-testcases-private-ex` | `contents: read` | fetch the testcases for CI |
-| `tc-branch-sync.yml` | `sync-tc-branch` · `revert-tc-branch` | one per matrix entry (`cubrid-testcases` · `cubrid-testcases-private-ex`) | all | create `tc/pr-<N>`, open the TC PR |
-| `tc-branch-sync.yml` | `comment-on-engine-pr` · `comment-on-engine-pr-revert` | all installed | all | find the TC PRs to link |
+| `tc-branch-sync.yml` | `sync-tc-branch` · `revert-tc-branch` | one per matrix entry (`cubrid-testcases` · `cubrid-testcases-private-ex`) | `contents: write` · `pull-requests: write` | create `tc/pr-<N>`, open the TC PR, or reopen it when the engine PR reopens |
+| `tc-branch-sync.yml` | `comment-on-engine-pr` · `comment-on-engine-pr-revert` | `cubrid-testcases` · `cubrid-testcases-private-ex` | `pull-requests: read` | find the TC PRs to link |
 | `tc-branch-finalize.yml` | `finalize-tc-branch` | one per matrix entry (`cubrid-testcases` · `cubrid-testcases-private-ex`) | all | close the TC PR, delete `tc/pr-<N>` |
-| `tc-merge-gate.yml` | `check-tc-prs` · `resweep` | `cubrid-testcases` · `cubrid-testcases-private-ex` | all | read the TC PRs |
+| `tc-merge-gate.yml` | `check-tc-prs` · `resweep` | `cubrid-testcases` · `cubrid-testcases-private-ex` | `contents: read` · `pull-requests: read` | read the TC PRs and their branches |
 | `tc-pin.yml` | `pin` | `cubrid-testcases` · `cubrid-testcases-private-ex` · `cubrid-testcases-private` | `contents: read` · `pull-requests: read` | branch tips, merged TC PRs |
 | `tc-sync-bot-trial.yml` | `try` | the chosen one of `cubrid-testcases` · `cubrid-testcases-private-ex` | `contents: write` · `pull-requests: write`, and `statuses: write` for `status` | try the bot on the branch `tc-sync-bot-trial` |
 
