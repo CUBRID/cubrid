@@ -6953,6 +6953,13 @@ db_invalidate_mvcc_snapshot_before_statement (void)
       return;
     }
 
+  if (tran_is_in_libcas ())
+    {
+      /* A statement that a stored procedure or a method runs reads at the point in time of the statement that called
+       * it, so the snapshot of that statement is kept. */
+      return;
+    }
+
   /* set value of tm_Tran_invalidate_snapshot to 1 in order to invalidate the snapshot next time when we go to server. */
 
   tm_Tran_invalidate_snapshot = 1;
