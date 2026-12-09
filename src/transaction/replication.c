@@ -762,7 +762,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
  *   key_dbvalue(in): Primary Key value
  *   index(in): RK index whose digest is logged after the key value
  *   image_rep(in): representation of the row image the slave applies, whose layout digest is logged after the RK
- *		    digest; NULL for a row log without a row image (DELETE, OOS item)
+ *		    digest; NULL for a DELETE or an OOS item, whose OOS record does not depend on the column layout
  */
 int
 repl_log_insert (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,

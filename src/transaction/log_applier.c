@@ -6295,7 +6295,8 @@ la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj)
 
   if (error == NO_ERROR)
     {
-      /* the RK digest leads the metadata; a layout digest after it concerns the row image, not the SQL log */
+      /* Only the RK digest that leads the metadata is compared here. The layout digest after it is checked by the
+       * server when it applies the row image, after this SQL log is written. */
       int digest_length = item->rk_metadata_length < REPL_KEY_DIGEST_SIZE ? item->rk_metadata_length
 	: REPL_KEY_DIGEST_SIZE;
       matches = repl_key_matches_digest (item->rk_metadata, digest_length, local, length);
