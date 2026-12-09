@@ -1260,6 +1260,7 @@ disk_rv_redo_dboutside_newvol (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   DISK_VOLUME_HEADER *vhdr;
   const char *vol_label;
   char relocated_label[PATH_MAX];
+  int vdes;
 
   vhdr = (DISK_VOLUME_HEADER *) rcv->data;
   /* restoredb -u creates the volume in the directory of the restored database, not at the logged path */
@@ -1270,7 +1271,15 @@ disk_rv_redo_dboutside_newvol (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       return error_code;
     }
 
-  if (fileio_find_volume_descriptor_with_label (vol_label) == NULL_VOLDES)
+  vdes = fileio_find_volume_descriptor_with_label (vol_label);
+  if (vdes != NULL_VOLDES && vol_label == relocated_label && vdes != fileio_get_volume_descriptor (vhdr->volid))
+    {
+      /* restoredb -u keeps only the file name, which another volume of the restored database already has */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_VOLUME_EXISTS, 1, vol_label);
+      return ER_BO_VOLUME_EXISTS;
+    }
+
+  if (vdes == NULL_VOLDES)
     {
       if (fileio_format (thread_p, NULL, vol_label, vhdr->volid, DISK_SECTS_NPAGES (vhdr->nsect_total),
 			 vhdr->purpose != DB_TEMPORARY_DATA_PURPOSE, false, false, IO_PAGESIZE, 0,
