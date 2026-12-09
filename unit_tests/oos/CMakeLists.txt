@@ -50,6 +50,7 @@ set(SA_MODE_TESTS
   test_oos_bestspace
   test_oos_growth_sweep
   test_oos_record_flags
+  test_oos_read_time_bound
   test_oos_reference_errors
   test_byte_span_writer
   test_oos_tde_gate
@@ -372,6 +373,8 @@ add_test(NAME test_oos_bestspace COMMAND test_oos_bestspace)
 add_test(NAME test_oos_growth_sweep COMMAND test_oos_growth_sweep)
 # pure-logic test for separating record metadata from MVCC lifecycle flags.
 add_test(NAME test_oos_record_flags COMMAND test_oos_record_flags)
+# pure-logic test for keeping a parallel scan's OOS read time within the scan's time (CBRD-28074); no DB fixture.
+add_test(NAME test_oos_read_time_bound COMMAND test_oos_read_time_bound)
 # Allocation failures are simulated within this binary; it needs no database fixture.
 add_test(NAME test_oos_reference_errors COMMAND test_oos_reference_errors)
 set_tests_properties(test_oos_reference_errors PROPERTIES TIMEOUT 30)
@@ -379,7 +382,8 @@ set_tests_properties(test_oos_reference_errors PROPERTIES TIMEOUT 30)
 add_test(NAME test_byte_span_writer COMMAND test_byte_span_writer)
 # pure-logic guard over the TDE user-data gate of the heap and OOS reclaim rcvindexes (CBRD-26668); no DB fixture.
 add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
-set_tests_properties(test_oos_record_flags test_byte_span_writer test_oos_tde_gate PROPERTIES TIMEOUT 30)
+set_tests_properties(test_oos_record_flags test_oos_read_time_bound test_byte_span_writer test_oos_tde_gate
+  PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
   test_oos_delete test_oos_remove_file test_oos_bestspace test_oos_growth_sweep
