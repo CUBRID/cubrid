@@ -763,18 +763,9 @@ authenticate_cache::reset_cache_for_user_and_procedure (MOP obj)
 }
 
 /*
- * au_reset_authorization_caches - This is called by ws_clear_all_hints()
- *                                 and ws_abort_mops() on transaction
- *                                 boundaries.
+ * au_reset_authorization_caches - At an abort, or an end the server did not commit: every entry is invalid, so the
+ *                                 next use computes the privileges again
  *   return: none
- *
- * Note: We reset all the authorization caches at this point.
- *       This sets all of the authorization entries in a cache to be invalid.
- *       Normally this is done when the authorization for this
- *       class changes in some way.  The next time the cache is used, it
- *       will force the recomputation of the authorization bits.
- *       We should try to be smarter and flush the caches only when we know
- *       that the authorization catalogs have changed in some way.
  */
 
 void
