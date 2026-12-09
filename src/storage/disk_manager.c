@@ -547,6 +547,7 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   DKNPAGES extend_npages = DISK_SECTS_NPAGES (ext_info->nsect_total);
   INT16 prev_volid;
   bool is_vhdr_logged = false;
+  bool is_temp_purpose = false;
   int error_code = NO_ERROR;
 
   assert ((int) sizeof (DISK_VOLUME_HEADER) <= DB_PAGESIZE);
@@ -792,20 +793,35 @@ disk_format (THREAD_ENTRY * thread_p, const char *dbname, VOLID volid, DBDEF_VOL
   (void) disk_verify_volume_header (thread_p, addr.pgptr);
 
   *nsect_free_out = vhdr->nsect_total - SECTOR_FROM_PAGEID (vhdr->sys_lastpage) - 1;
-  pgbuf_set_dirty_and_free (thread_p, addr.pgptr);
+
+  /* write the final header while it is latched, so the synchronization below does not run before a background flush
+   * of the header finishes (pgbuf_flush_all does not wait for a flush in progress) */
+  pgbuf_set_dirty (thread_p, addr.pgptr, DONT_FREE);
+  error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+  pgbuf_unfix_and_init (thread_p, addr.pgptr);
+  if (error_code != NO_ERROR)
+    {
+      goto exit;
+    }
 
   fault_inject_random_crash ();
 
   /* Flush all pages that were formatted. This is not needed, but it is done for security reasons to identify the volume
    * in case of a system crash. Note that the identification may not be possible during media crashes */
   (void) pgbuf_flush_all (thread_p, volid);
+  is_temp_purpose = (ext_info->voltype == DB_PERMANENT_VOLTYPE && pgbuf_is_temporary_purpose_volume (volid));
   if (ext_info->voltype != DB_TEMPORARY_VOLTYPE)
     {
       /* a temporary volume is removed at the next restart, so it is never identified after a crash */
-      (void) dwb_synchronize (thread_p, vdes, vol_fullname);
+      if (dwb_synchronize (thread_p, vdes, vol_fullname) != vdes && is_temp_purpose)
+	{
+	  /* no checkpoint synchronizes a volume with temporary purposes, so this synchronization must succeed */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto exit;
+	}
     }
 
-  if (ext_info->voltype == DB_PERMANENT_VOLTYPE && dwb_is_created () && pgbuf_is_temporary_purpose_volume (volid))
+  if (is_temp_purpose && dwb_is_created ())
     {
       /* the page buffer flushed the final header page above without DWB, and dwb_synchronize does not synchronize a
        * volume that has no page in DWB. synchronize the volume directly. */
@@ -1134,7 +1150,13 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
     }
   else
     {
-      pgbuf_flush (thread_p, addr.pgptr, FREE);
+      /* write the new link, and not an earlier version of the header that a background flush may be writing */
+      error_code = pgbuf_flush_and_wait (thread_p, addr.pgptr);
+      pgbuf_unfix (thread_p, addr.pgptr);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
     }
   addr.pgptr = NULL;
 
