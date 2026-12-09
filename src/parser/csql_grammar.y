@@ -5853,6 +5853,10 @@ object_name
 			if (qualifier && node)
 			  {
 			    node->info.name.resolved = pt_append_string (this_parser, NULL, qualifier->info.name.original);
+			    if (PT_NAME_INFO_IS_FLAGED (qualifier, PT_NAME_INFO_DELIMITED))
+			      {
+				PT_NAME_INFO_SET_FLAG (node, PT_NAME_INFO_RESOLVED_DELIMITED);
+			      }
 			    parser_free_tree (this_parser, qualifier);
 			  }
 
@@ -5875,6 +5879,10 @@ user_specified_name_without_dot
 			if (user && name)
 			  {
 			    name->info.name.resolved = pt_append_string (this_parser, NULL, user->info.name.original);
+			    if (PT_NAME_INFO_IS_FLAGED (user, PT_NAME_INFO_DELIMITED))
+			      {
+				PT_NAME_INFO_SET_FLAG (name, PT_NAME_INFO_RESOLVED_DELIMITED);
+			      }
 			    parser_free_tree (this_parser, user);
 
 			    PT_NAME_INFO_SET_FLAG (name, PT_NAME_INFO_USER_SPECIFIED);
@@ -21001,6 +21009,7 @@ identifier
                             PARSER_SET_LINE_COL (p, @1)
 			    str_name = pt_check_identifier (this_parser, p, str_name);
 			    p->info.name.original = str_name;
+			    PT_NAME_INFO_SET_FLAG (p, PT_NAME_INFO_DELIMITED);
 			  }
 			$$ = p;
 		}}
@@ -21015,6 +21024,7 @@ identifier
                             PARSER_SET_LINE_COL (p, @1)
 			    str_name = pt_check_identifier (this_parser, p, str_name);
 			    p->info.name.original = str_name;
+			    PT_NAME_INFO_SET_FLAG (p, PT_NAME_INFO_DELIMITED);
 			  }
 			$$ = p;
 		}}
@@ -21029,6 +21039,7 @@ identifier
                             PARSER_SET_LINE_COL (p, @1)
 			    str_name = pt_check_identifier (this_parser, p, str_name);
 			    p->info.name.original = str_name;
+			    PT_NAME_INFO_SET_FLAG (p, PT_NAME_INFO_DELIMITED);
 			  }
 			$$ = p;
 		}}

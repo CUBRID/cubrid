@@ -25201,6 +25201,102 @@ pt_remote_dml_sink_has_conn (PT_NODE * spec)
 }
 
 /*
+ * pt_dblink_sink_set_error () - the error a remote DML sink builder returns with when a name or a value cannot
+ *   be sent: the callers report a failed XASL build with er_errid ()
+ */
+static void
+pt_dblink_sink_set_error (void)
+{
+  if (er_errid () == NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
+	      "remote DML sink: a name or a value cannot be sent to the remote server as written");
+    }
+}
+
+/*
+ * pt_dblink_sink_identifier () - a name for a statement a remote DML sink assembles
+ *   return: the name, or NULL with an error set
+ *
+ * Note: the sink reaches the remote only when it runs, so the name goes as written or is refused
+ *   (INTL_DBLINK_DBMS_NOT_KNOWN), as in a remote DML statement sent whole.
+ */
+static const char *
+pt_dblink_sink_identifier (PARSER_CONTEXT * parser, const char *name, int written)
+{
+  PARSER_VARCHAR *v = pt_append_dblink_identifier (parser, NULL, INTL_DBLINK_DBMS_NOT_KNOWN, name, written);
+
+  if (v == NULL || pt_has_error (parser))
+    {
+      pt_dblink_sink_set_error ();
+      return NULL;
+    }
+  return (const char *) pt_get_varchar_bytes (v);
+}
+
+/*
+ * pt_dblink_sink_name () - pt_dblink_sink_identifier () for a PT_NAME
+ */
+static const char *
+pt_dblink_sink_name (PARSER_CONTEXT * parser, const PT_NODE * name)
+{
+  return pt_dblink_sink_identifier (parser, name->info.name.original, pt_dblink_name_written (name));
+}
+
+/*
+ * pt_dblink_sink_table_name () - the target of a remote DML sink (pt_dblink_sink_identifier ())
+ */
+static char *
+pt_dblink_sink_table_name (PARSER_CONTEXT * parser, const char *owner, int owner_written, const char *table,
+			   int table_written)
+{
+  PARSER_VARCHAR *v;
+
+  if (table == NULL)
+    {
+      return NULL;
+    }
+
+  v = pt_append_dblink_table_name (parser, NULL, INTL_DBLINK_DBMS_NOT_KNOWN, owner, owner_written, table,
+				   table_written);
+  if (v == NULL || pt_has_error (parser))
+    {
+      pt_dblink_sink_set_error ();
+      return NULL;
+    }
+  return (char *) pt_get_varchar_bytes (v);
+}
+
+/*
+ * pt_dblink_sink_print () - print an expression for a statement a remote DML sink assembles, its names
+ *   as pt_dblink_sink_identifier () spells them
+ *   return: the text, or NULL with an error set
+ *
+ * Note: the caller has set the dblink print flags.
+ */
+static char *
+pt_dblink_sink_print (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PARSER_VARCHAR *v;
+  int save_quote_dbms_type = parser->dblink_quote_dbms_type;
+
+  parser->dblink_quote_dbms_type = INTL_DBLINK_DBMS_NOT_KNOWN;
+  v = pt_print_bytes (parser, node);
+  parser->dblink_quote_dbms_type = save_quote_dbms_type;
+
+  if (v == NULL || pt_has_error (parser))
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_ERROR (parser, node, "dblink: a remote DML sink value cannot be printed");
+	}
+      pt_dblink_sink_set_error ();
+      return NULL;
+    }
+  return (char *) pt_get_varchar_bytes (v);
+}
+
+/*
  * pt_fill_remote_dml_sink () - Fill the common DBLink remote push-sink fields (connection info +
  *   qualified remote table name), shared by the INSERT SELECT, DELETE and UPDATE local-subquery
  *   XASL builders.
@@ -25210,16 +25306,11 @@ pt_remote_dml_sink_has_conn (PT_NODE * spec)
  *   using_index(in) : the statement's USING INDEX clause, NULL for INSERT SELECT and when absent
  *   sink(out)       : is_remote/url/user/pwd/table_name filled in
  *
- * Note: table_name is left NULL on allocation failure -- the caller detects this the same way it
- *   already checks pt_has_error(parser), by testing sink->table_name == NULL.
+ * Note: table_name is left NULL on an allocation failure or a name that cannot be sent -- the caller
+ *   detects this the same way it already checks pt_has_error(parser), by testing sink->table_name == NULL.
  *
- * TODO: remote table/column names are emitted unquoted. Quoting is per-DB and cannot be decided
- *   here: the remote DBMS type is unknown at XASL generation (these sinks also target Oracle/MySQL
- *   via the gateway), unquoted names normalize differently (Oracle uppercases, CUBRID lowercases),
- *   the quote character differs ("id" vs MySQL `id`), and info.name.original has already dropped
- *   the user's quoting. Deferred, same as the correlated push-down path (CBRD-26601,
- *   mq_dblink_append_corr_pred_sql) -- fix both together.
- *   Consequence: reserved / mixed-case / special-char identifiers are not supported.
+ * The table name, and the column names the callers add (the INSERT column list, the SET columns, the WHERE
+ *   key column), go as pt_dblink_sink_identifier () spells them.
  */
 static void
 pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * using_index, REMOTE_DML_SINK * sink)
@@ -25227,6 +25318,8 @@ pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * usin
   PT_DBLINK_INFO *pdblink = &spec->info.spec.remote_server_name->info.dblink_table;
   PT_NODE *entity_name = spec->info.spec.entity_name;
   PARSER_VARCHAR *hint;
+  unsigned int save_custom_print;
+  int save_quote_dbms_type;
 
   assert (pt_remote_dml_sink_has_conn (spec));
 
@@ -25237,25 +25330,38 @@ pt_fill_remote_dml_sink (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * usin
 
   if (entity_name == NULL && PT_SPEC_IS_DERIVED (spec) && spec->info.spec.derived_table->node_type == PT_DBLINK_TABLE)
     {
-      /* A target resolved with its columns keeps its name in the derived dblink table.
-       * That name is already qualified. */
-      sink->table_name = spec->info.spec.derived_table->info.dblink_table.remote_table_name;
+      /* A target resolved with its columns keeps its name, part by part, in the derived dblink table */
+      const PT_DBLINK_INFO *target = &spec->info.spec.derived_table->info.dblink_table;
+
+      sink->table_name = pt_dblink_sink_table_name (parser, target->remote_owner_part, target->remote_owner_written,
+						    target->remote_table_part, target->remote_table_written);
     }
   else
     {
-      sink->table_name = NULL;
-      if (entity_name->info.name.resolved)
-	{
-	  sink->table_name = pt_append_string (parser, sink->table_name, entity_name->info.name.resolved);
-	  sink->table_name = pt_append_string (parser, sink->table_name, ".");
-	}
-      sink->table_name = pt_append_string (parser, sink->table_name, entity_name->info.name.original);
+      const char *owner, *table;
+      int owner_written, table_written;
+
+      pt_dblink_split_table_name (parser, entity_name, &owner, &owner_written, &table, &table_written);
+      sink->table_name = pt_dblink_sink_table_name (parser, owner, owner_written, table, table_written);
     }
 
   /* The hint names an index on the remote target -- the statement's target is remote, and this side has no
    * schema to resolve it against -- so it is sent as written rather than translated. A vendor that does not
-   * accept the syntax fails the remote prepare, the same way the text-pushdown path already behaves. */
+   * accept the syntax fails the remote prepare, the same way the text-pushdown path already behaves.
+   * Its names go as pt_dblink_sink_identifier () spells them. */
+  save_custom_print = parser->custom_print;
+  save_quote_dbms_type = parser->dblink_quote_dbms_type;
+  parser->custom_print |= PT_PRINT_SUPPRESS_FOR_DBLINK;
+  parser->dblink_quote_dbms_type = INTL_DBLINK_DBMS_NOT_KNOWN;
   hint = pt_print_using_index_clause (parser, NULL, using_index);
+  parser->custom_print = save_custom_print;
+  parser->dblink_quote_dbms_type = save_quote_dbms_type;
+  if (pt_has_error (parser))
+    {
+      pt_dblink_sink_set_error ();
+      sink->table_name = NULL;
+      return;
+    }
   sink->remote_using_index = (hint != NULL ? (char *) pt_get_varchar_bytes (hint) : NULL);
 
   /* remote_key_col / remote_op stay as the freshly allocated node left them, NULL: a statement that sends
@@ -25411,7 +25517,7 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 
   for (assign = statement->info.insert.odku_assignments, i = 0; assign != NULL && i < n; assign = assign->next, i++)
     {
-      PARSER_VARCHAR *printed;
+      char *printed;
 
       /* the gate admits only an assignment to a plain name -- reaching here otherwise means a plan built wrong */
       if (assign->node_type != PT_EXPR || assign->info.expr.op != PT_ASSIGN || assign->info.expr.arg1 == NULL
@@ -25425,10 +25531,14 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 
       /* refuse an unusable name here rather than let it travel: the sink would only find it when it
        * assembles the statement, which moves the failure from compile time to execution */
-      cols[i] = (char *) assign->info.expr.arg1->info.name.original;
+      cols[i] = (assign->info.expr.arg1->info.name.original == NULL) ? NULL
+	: (char *) pt_dblink_sink_name (parser, assign->info.expr.arg1);
       if (cols[i] == NULL || cols[i][0] == '\0')
 	{
-	  PT_ERROR (parser, assign, "dblink: remote ON DUPLICATE KEY UPDATE column has no resolvable name");
+	  if (!pt_has_error (parser))
+	    {
+	      PT_ERROR (parser, assign, "dblink: remote ON DUPLICATE KEY UPDATE column has no resolvable name");
+	    }
 	  ok = false;
 	  break;
 	}
@@ -25451,7 +25561,7 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 	  break;
 	}
 
-      printed = pt_print_bytes (parser, assign->info.expr.arg2);
+      printed = pt_dblink_sink_print (parser, assign->info.expr.arg2);
       if (printed == NULL)
 	{
 	  PT_ERROR (parser, assign, "dblink: remote ON DUPLICATE KEY UPDATE value cannot be printed");
@@ -25459,7 +25569,7 @@ pt_fill_remote_odku_assigns (PARSER_CONTEXT * parser, PT_NODE * statement, INSER
 	  break;
 	}
 
-      exprs[i] = (char *) printed->bytes;
+      exprs[i] = printed;
     }
 
   parser->custom_print = save_custom_print;
@@ -25660,20 +25770,23 @@ pt_to_insert_xasl_remote_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 
 	  if (col->node_type == PT_NAME)
 	    {
-	      col_name = col->info.name.original;
+	      col_name = pt_dblink_sink_name (parser, col);
 	    }
 	  else if (col->node_type == PT_DOT_ && col->info.dot.arg2 != NULL && col->info.dot.arg2->node_type == PT_NAME)
 	    {
-	      col_name = col->info.dot.arg2->info.name.original;
+	      col_name = pt_dblink_sink_name (parser, col->info.dot.arg2);
 	    }
-	  else
+	  else if (col->alias_print != NULL)
 	    {
-	      col_name = col->alias_print;
+	      col_name = pt_dblink_sink_identifier (parser, col->alias_print, INTL_DBLINK_NAME_BARE);
 	    }
 
 	  if (col_name == NULL)
 	    {
-	      PT_ERROR (parser, col, "dblink: remote INSERT SELECT column has no resolvable name");
+	      if (!pt_has_error (parser))
+		{
+		  PT_ERROR (parser, col, "dblink: remote INSERT SELECT column has no resolvable name");
+		}
 	      return NULL;
 	    }
 	  names[i] = (char *) col_name;
@@ -25923,7 +26036,7 @@ pt_dblink_dml_xasl_where (PARSER_CONTEXT * parser, PT_NODE * cond, const char *s
     }
   if (key != NULL)
     {
-      *key_col = key->info.name.original;
+      *key_col = pt_dblink_sink_name (parser, key);
     }
   if (*key_col == NULL)
     {
@@ -26115,9 +26228,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  set_text = pt_append_string (parser, set_text, ", ");
 	}
-      /* Appended unquoted, as the key column is in dblink_dml_build_delete_sql () (see the TODO there). Unlike
-       * that key, this text is built here, where the remote vendor is not known yet. */
-      set_text = pt_append_string (parser, set_text, ea.lhs->info.name.original);
+      set_text = pt_append_string (parser, set_text, pt_dblink_sink_name (parser, ea.lhs));
       set_text = pt_append_string (parser, set_text, " = ");
 
       if (PT_IS_QUERY (ea.rhs))
@@ -26192,7 +26303,7 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  parser->custom_print |=
 	    PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
 	    PT_PRINT_SUPPRESS_FOR_DBLINK | PT_SUPPRESS_RESOLVED;
-	  piece = parser_print_tree (parser, ea.rhs);
+	  piece = pt_dblink_sink_print (parser, ea.rhs);
 	  parser->custom_print = save_custom_print;
 
 	  if (piece == NULL)

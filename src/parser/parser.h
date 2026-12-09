@@ -134,6 +134,16 @@ extern "C"
   extern PARSER_VARCHAR *pt_append_nulstring (const PARSER_CONTEXT * parser, PARSER_VARCHAR * old_bytes,
 					      const char *new_tail);
   extern PARSER_VARCHAR *pt_append_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * string, const char *name);
+  extern PARSER_VARCHAR *pt_append_dblink_identifier (PARSER_CONTEXT * parser, PARSER_VARCHAR * string,
+						      int dbms_type, const char *name, int written);
+  extern int pt_dblink_name_written (const PT_NODE * name);
+  extern PARSER_VARCHAR *pt_append_dblink_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * string, int dbms_type,
+						const PT_NODE * name);
+  extern char *pt_dblink_spell_name (PARSER_CONTEXT * parser, int dbms_type, const char *owner, int owner_written,
+				     const char *name, int name_written, char *errbuf, int errbuf_size);
+  extern PARSER_VARCHAR *pt_append_dblink_table_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * string,
+						      int dbms_type, const char *owner, int owner_written,
+						      const char *name, int name_written);
   extern const unsigned char *pt_get_varchar_bytes (const PARSER_VARCHAR * string);
   extern int pt_get_varchar_length (const PARSER_VARCHAR * string);
 
@@ -793,6 +803,10 @@ extern "C"
   extern void pt_rewrite_for_dblink (PARSER_CONTEXT * parser, PT_NODE * stmt);
   extern void pt_check_dblink_dml_sink_of_trigger_action (PARSER_CONTEXT * parser, PT_NODE * scope);
   extern const char *pt_dblink_dml_stmt_name (const PT_NODE * node, bool lower);
+  extern void pt_dblink_split_table_name (PARSER_CONTEXT * parser, const PT_NODE * entity_name, const char **owner,
+					  int *owner_written, const char **table, int *table_written);
+  extern void pt_dblink_set_remote_table_name (PARSER_CONTEXT * parser, PT_DBLINK_INFO * info,
+					       const PT_NODE * entity_name);
   extern PT_NODE *pt_check_dblink_query (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern void pt_gather_dblink_cols_in_dml (PARSER_CONTEXT * parser, PT_NODE * stmt);
   extern void pt_gather_dblink_cols_in_dml_target (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * spec);
@@ -804,6 +818,8 @@ extern "C"
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
   extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source);
   extern bool pt_dblink_type_is_unreadable (PT_TYPE_ENUM type);
+  extern const char *pt_dblink_get_remote_col_name (void *remote_col_list, const char *col_name);
+  extern const char *pt_dblink_get_remote_col_name_at (void *remote_col_list, int idx, int cnt);
   extern PT_NODE *pt_count_name_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 #ifdef __cplusplus
 }

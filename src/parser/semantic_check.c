@@ -13033,13 +13033,7 @@ pt_dblink_dml_target_as_derived (PARSER_CONTEXT * parser, PT_NODE * spec)
     }
 
   info = &tbl->info.dblink_table;
-  info->remote_table_name = NULL;
-  if (entity->info.name.resolved != NULL)
-    {
-      info->remote_table_name = pt_append_string (parser, info->remote_table_name, entity->info.name.resolved);
-      info->remote_table_name = pt_append_string (parser, info->remote_table_name, ".");
-    }
-  info->remote_table_name = pt_append_string (parser, info->remote_table_name, entity->info.name.original);
+  pt_dblink_set_remote_table_name (parser, info, entity);
 
   info->is_name = true;
   info->conn = dml->info.dblink_table.conn;
@@ -13055,9 +13049,8 @@ pt_dblink_dml_target_as_derived (PARSER_CONTEXT * parser, PT_NODE * spec)
   range_var->info.name.original = (spec->info.spec.range_var != NULL)
     ? spec->info.spec.range_var->info.name.original : entity->info.name.original;
 
-  /* pt_remake_dblink_select_list () reads the name and the alias from qstr */
+  /* pt_remake_dblink_select_list () reads the name from qstr */
   info->qstr = entity;
-  entity->next = spec->info.spec.range_var;
   spec->info.spec.entity_name = NULL;
   spec->info.spec.range_var = range_var;
   spec->info.spec.derived_table = tbl;

@@ -6014,6 +6014,8 @@ pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type)
   node->node_type = node_type;
 }
 
+static bool pt_dblink_names_spelled (const PARSER_CONTEXT * parser);
+
 /*
  * pt_append_name () - if the given string is not a keyword and has no
  *  non-alpha characters, append it. Otherwise, append it within double quotes
@@ -6025,6 +6027,13 @@ pt_init_node (PT_NODE * node, PT_NODE_TYPE node_type)
 PARSER_VARCHAR *
 pt_append_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * string, const char *name)
 {
+  if (pt_dblink_names_spelled (parser))
+    {
+      /* a name in a remote text: never as raw text, and how it was written is not known here */
+      return pt_append_dblink_identifier ((PARSER_CONTEXT *) parser, string, parser->dblink_quote_dbms_type, name,
+					  INTL_DBLINK_NAME_BARE);
+    }
+
   if ((!(parser->custom_print & (PT_SUPPRESS_QUOTES | PT_PRINT_SUPPRESS_FOR_DBLINK))
        && (pt_is_keyword (name) || lang_check_identifier (name, strlen (name)) != true))
       || parser->custom_print & PT_PRINT_QUOTES)
@@ -6047,6 +6056,149 @@ pt_append_name (const PARSER_CONTEXT * parser, PARSER_VARCHAR * string, const ch
       string = pt_append_nulstring (parser, string, name);
     }
   return string;
+}
+
+/*
+ * pt_append_dblink_identifier () - append a name for a remote text the way the remote is to read it
+ *   return: string
+ *   parser(in):
+ *   string(out):
+ *   dbms_type(in): the remote DBMS, or INTL_DBLINK_DBMS_NOT_KNOWN
+ *   name(in): the name as the tree holds it
+ *   written(in): how the name was written (INTL_DBLINK_NAME_*)
+ *
+ * Note: the rule is intl_identifier_write_for_dblink ().
+ */
+PARSER_VARCHAR *
+pt_append_dblink_identifier (PARSER_CONTEXT * parser, PARSER_VARCHAR * string, int dbms_type, const char *name,
+			     int written)
+{
+  return pt_append_dblink_table_name (parser, string, dbms_type, NULL, INTL_DBLINK_NAME_BARE, name, written);
+}
+
+/*
+ * pt_dblink_name_written () - how the name of a PT_NAME was written, as intl_identifier_write_for_dblink () takes it
+ */
+int
+pt_dblink_name_written (const PT_NODE * name)
+{
+  if (PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_REMOTE_STORED))
+    {
+      return INTL_DBLINK_NAME_STORED;
+    }
+  return PT_NAME_INFO_IS_FLAGED (name, PT_NAME_INFO_DELIMITED) ? INTL_DBLINK_NAME_DELIMITED : INTL_DBLINK_NAME_BARE;
+}
+
+/*
+ * pt_append_dblink_name () - append the name of a PT_NAME for a remote text (pt_append_dblink_identifier ())
+ */
+PARSER_VARCHAR *
+pt_append_dblink_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * string, int dbms_type, const PT_NODE * name)
+{
+  return pt_append_dblink_identifier (parser, string, dbms_type, name->info.name.original,
+				      pt_dblink_name_written (name));
+}
+
+/*
+ * pt_dblink_names_spelled () - whether a name printed now goes into a remote text, spelled for the remote
+ */
+static bool
+pt_dblink_names_spelled (const PARSER_CONTEXT * parser)
+{
+  return ((parser->custom_print & PT_PRINT_SUPPRESS_FOR_DBLINK) && parser->dblink_quote_dbms_type != 0);
+}
+
+/*
+ * pt_dblink_quotes_name () - whether pt_print_name () writes this name with pt_append_dblink_name ()
+ */
+static bool
+pt_dblink_quotes_name (const PARSER_CONTEXT * parser, const PT_NODE * p)
+{
+  return (pt_dblink_names_spelled (parser)
+	  && ((int) p->info.name.meta_class == 0 || p->info.name.meta_class == PT_NORMAL));
+}
+
+/*
+ * pt_dblink_spell_name () - a name of the remote as a remote statement spells it, in parser memory
+ *   return: the name, or NULL with the reason in errbuf
+ *   parser(in):
+ *   dbms_type(in): the remote DBMS, or INTL_DBLINK_DBMS_NOT_KNOWN
+ *   owner(in): owner part, NULL for none
+ *   owner_written(in), name_written(in): how the part was written (INTL_DBLINK_NAME_*)
+ *   name(in): the name part
+ *   errbuf(out): why the name cannot be sent
+ *   errbuf_size(in):
+ *
+ * Note: the rule is intl_identifier_write_for_dblink ().
+ */
+char *
+pt_dblink_spell_name (PARSER_CONTEXT * parser, int dbms_type, const char *owner, int owner_written, const char *name,
+		      int name_written, char *errbuf, int errbuf_size)
+{
+  char *buf;
+  int buf_size, rc;
+
+  if (name == NULL)
+    {
+      snprintf (errbuf, errbuf_size, "the remote name is missing");
+      return NULL;
+    }
+
+  buf_size = (int) INTL_DBLINK_QUOTE_BUF_SIZE (owner, name);
+  buf = (char *) parser_alloc (parser, buf_size);
+  if (buf == NULL)
+    {
+      snprintf (errbuf, errbuf_size, "memory allocation failed while writing the remote name");
+      return NULL;
+    }
+
+  rc = intl_identifier_write_for_dblink (dbms_type, owner, owner_written, name, name_written, buf, buf_size);
+  if (rc < 0)
+    {
+      intl_identifier_quote_for_dblink_errmsg (rc, dbms_type, owner, name, errbuf, errbuf_size);
+      return NULL;
+    }
+
+  return buf;
+}
+
+/*
+ * pt_append_dblink_table_name () - append a table name for a remote text, spelled for the remote DBMS
+ *   return: string
+ *   parser(in):
+ *   string(out):
+ *   dbms_type(in): the remote DBMS, or INTL_DBLINK_DBMS_NOT_KNOWN
+ *   owner(in): owner part, NULL for none
+ *   owner_written(in), name_written(in): how the part was written (INTL_DBLINK_NAME_*)
+ *   name(in): the table part
+ *
+ * Note: the rule is intl_identifier_write_for_dblink ().
+ */
+PARSER_VARCHAR *
+pt_append_dblink_table_name (PARSER_CONTEXT * parser, PARSER_VARCHAR * string, int dbms_type, const char *owner,
+			     int owner_written, const char *name, int name_written)
+{
+  char *spelled;
+  char errbuf[INTL_DBLINK_QUOTE_ERRMSG_SIZE];
+
+  if (name == NULL)
+    {
+      return string;
+    }
+
+  spelled = pt_dblink_spell_name (parser, dbms_type, owner, owner_written, name, name_written, errbuf,
+				  (int) sizeof (errbuf));
+  if (spelled == NULL)
+    {
+      /* one statement prints a name more than once */
+      if (!pt_has_error (parser))
+	{
+	  PT_ERRORf (parser, NULL, "dblink: %s", errbuf);
+	}
+      return string;
+    }
+
+  return pt_append_nulstring (parser, string, spelled);
 }
 
 /*
@@ -9870,7 +10022,17 @@ pt_print_dot (PARSER_CONTEXT * parser, PT_NODE * p)
 {
   PARSER_VARCHAR *b = 0, *r1, *r2;
 
-  r1 = pt_print_bytes (parser, p->info.dot.arg1);
+  if (pt_dblink_names_spelled (parser) && p->info.dot.arg1 != NULL && p->info.dot.arg1->node_type == PT_NAME
+      && p->info.dot.arg1->info.name.original != NULL)
+    {
+      /* a qualifier is spelled as the alias it names is (pt_print_spec ()) */
+      r1 = pt_append_dblink_identifier (parser, NULL, parser->dblink_quote_dbms_type,
+					p->info.dot.arg1->info.name.original, INTL_DBLINK_NAME_BARE);
+    }
+  else
+    {
+      r1 = pt_print_bytes (parser, p->info.dot.arg1);
+    }
   r2 = pt_print_bytes (parser, p->info.dot.arg2);
 
   b = pt_append_varchar (parser, b, r1);
@@ -10293,8 +10455,20 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, " all ");
 	}
 
-      if (p->info.spec.remote_server_name && p->info.spec.entity_name->node_type == PT_NAME
-	  && p->info.spec.entity_name->info.name.resolved && p->info.spec.entity_name->info.name.resolved[0])
+      if (p->info.spec.remote_server_name != NULL && (parser->custom_print & PT_PRINT_SUPPRESS_SERVER_NAME)
+	  && p->info.spec.entity_name->node_type == PT_NAME && pt_dblink_names_spelled (parser))
+	{
+	  /* the name of a table of the remote, spelled for it part by part: no part of it is read as SQL.
+	   * Its owner goes too, as below. */
+	  const char *owner, *table;
+	  int owner_written, table_written;
+
+	  pt_dblink_split_table_name (parser, p->info.spec.entity_name, &owner, &owner_written, &table, &table_written);
+	  q = pt_append_dblink_table_name (parser, q, parser->dblink_quote_dbms_type, owner, owner_written, table,
+					   table_written);
+	}
+      else if (p->info.spec.remote_server_name && p->info.spec.entity_name->node_type == PT_NAME
+	       && p->info.spec.entity_name->info.name.resolved && p->info.spec.entity_name->info.name.resolved[0])
 	{
 	  /* The owner of a remote table stays in resolved (class_name_with_server_name does not merge it
 	   * into original), and pt_print_name drops resolved once the name becomes PT_CLASS. Print it
@@ -10305,12 +10479,13 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
 	  parser->custom_print &= ~PT_SUPPRESS_RESOLVED;
 	  parser->custom_print |= (save_custom & PT_SUPPRESS_RESOLVED);
+	  q = pt_append_varchar (parser, q, r1);
 	}
       else
 	{
 	  r1 = pt_print_bytes (parser, p->info.spec.entity_name);
+	  q = pt_append_varchar (parser, q, r1);
 	}
-      q = pt_append_varchar (parser, q, r1);
 
       if (p->info.spec.remote_server_name && !(parser->custom_print & PT_PRINT_SUPPRESS_SERVER_NAME))
 	{
@@ -10475,9 +10650,19 @@ pt_print_spec (PARSER_CONTEXT * parser, PT_NODE * p)
 		  r1 = pt_print_bytes (parser, p->info.spec.cte_name);
 		  q = pt_append_varchar (parser, q, r1);
 		}
-	      r1 = pt_print_bytes (parser, p->info.spec.range_var);
-	      q = pt_append_nulstring (parser, q, " ");
-	      q = pt_append_varchar (parser, q, r1);
+	      if (pt_dblink_names_spelled (parser))
+		{
+		  /* an alias is spelled as its qualifiers are, and a qualifier keeps no mark of how it was written */
+		  q = pt_append_nulstring (parser, q, " ");
+		  q = pt_append_dblink_identifier (parser, q, parser->dblink_quote_dbms_type,
+						   p->info.spec.range_var->info.name.original, INTL_DBLINK_NAME_BARE);
+		}
+	      else
+		{
+		  r1 = pt_print_bytes (parser, p->info.spec.range_var);
+		  q = pt_append_nulstring (parser, q, " ");
+		  q = pt_append_varchar (parser, q, r1);
+		}
 	    }
 	}
       parser->custom_print = save_custom;
@@ -15002,7 +15187,12 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
 	}
       else
 	{
-	  if (parser->custom_print & PT_PRINT_NO_SPECIFIED_USER_NAME)
+	  if (pt_dblink_quotes_name (parser, p))
+	    {
+	      q = pt_append_dblink_identifier (parser, q, parser->dblink_quote_dbms_type, p->info.name.resolved,
+					       INTL_DBLINK_NAME_BARE);
+	    }
+	  else if (parser->custom_print & PT_PRINT_NO_SPECIFIED_USER_NAME)
 	    {
 	      q = pt_append_name (parser, q, pt_get_name_with_qualifier_removed (p->info.name.resolved));
 	    }
@@ -15021,7 +15211,11 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  q = pt_append_nulstring (parser, q, ".");
 
-	  if (parser->custom_print & PT_PRINT_NO_SPECIFIED_USER_NAME)
+	  if (pt_dblink_quotes_name (parser, p))
+	    {
+	      q = pt_append_dblink_name (parser, q, parser->dblink_quote_dbms_type, p);
+	    }
+	  else if (parser->custom_print & PT_PRINT_NO_SPECIFIED_USER_NAME)
 	    {
 	      q = pt_append_name (parser, q, pt_get_name_with_qualifier_removed (p->info.name.original));
 	    }
@@ -15058,7 +15252,11 @@ pt_print_name (PARSER_CONTEXT * parser, PT_NODE * p)
       /* here we print whatever the length */
       if (p->info.name.original)
 	{
-	  if (parser->custom_print & PT_PRINT_NO_SPECIFIED_USER_NAME)
+	  if (pt_dblink_quotes_name (parser, p))
+	    {
+	      q = pt_append_dblink_name (parser, q, parser->dblink_quote_dbms_type, p);
+	    }
+	  else if (parser->custom_print & PT_PRINT_NO_SPECIFIED_USER_NAME)
 	    {
 	      q = pt_append_name (parser, q, pt_get_name_with_qualifier_removed (p->info.name.original));
 	    }

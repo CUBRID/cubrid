@@ -12673,6 +12673,115 @@ pt_get_name_without_current_user_name (const char *name)
   return object_name;
 }
 
+/*
+ * pt_dblink_owner_dot () - the dot between the two parts of owner.table held in one string
+ *   return: the dot, or NULL when the string is one part
+ *   name(in): a name that was not written delimited
+ *
+ * Note: a part quoted the remote's way ("x" or `x`) may hold a dot of its own.
+ */
+static const char *
+pt_dblink_owner_dot (const char *name)
+{
+  const char *s = name;
+  char quote = *s;
+
+  if (quote == '"' || quote == '`')
+    {
+      for (s++; *s != '\0'; s++)
+	{
+	  if (*s == quote)
+	    {
+	      if (s[1] != quote)
+		{
+		  break;
+		}
+	      s++;
+	    }
+	}
+      if (*s == '\0')
+	{
+	  return NULL;
+	}
+      s++;
+    }
+  else
+    {
+      s = strchr (name, '.');
+    }
+
+  return (s != NULL && s != name && *s == '.' && s[1] != '\0') ? s : NULL;
+}
+
+/*
+ * pt_dblink_split_table_name () - the two parts of the name of table@server
+ *   parser(in): parser context
+ *   entity_name(in): the table's PT_NAME, the owner in resolved when one was written
+ *   owner(out): the owner part, NULL for none
+ *   owner_written(out), table_written(out): how the part was written (INTL_DBLINK_NAME_*)
+ *   table(out): the table part
+ *
+ * Note: the parts are kept apart: each is spelled on its own in the remote statement, and either may
+ *   hold a dot.  A delimited part is all that was written between its delimiters, quotes included.
+ *   A name written without a delimiter holds no dot of its own, so one that does is owner.table in one
+ *   string: the target of a synonym as it is stored, or a name the local owner was put before
+ *   (pt_set_user_specified_name ()).
+ */
+void
+pt_dblink_split_table_name (PARSER_CONTEXT * parser, const PT_NODE * entity_name, const char **owner,
+			    int *owner_written, const char **table, int *table_written)
+{
+  const char *dot;
+  char *buf;
+
+  *table = entity_name->info.name.original;
+  *table_written = PT_NAME_INFO_IS_FLAGED (entity_name, PT_NAME_INFO_DELIMITED)
+    ? INTL_DBLINK_NAME_DELIMITED : INTL_DBLINK_NAME_BARE;
+  *owner = NULL;
+  *owner_written = INTL_DBLINK_NAME_BARE;
+  if (entity_name->info.name.resolved != NULL && entity_name->info.name.resolved[0] != '\0')
+    {
+      *owner = entity_name->info.name.resolved;
+      if (PT_NAME_INFO_IS_FLAGED (entity_name, PT_NAME_INFO_RESOLVED_DELIMITED))
+	{
+	  *owner_written = INTL_DBLINK_NAME_DELIMITED;
+	}
+    }
+  else if (*table_written == INTL_DBLINK_NAME_BARE && (dot = pt_dblink_owner_dot (*table)) != NULL)
+    {
+      buf = (char *) parser_alloc (parser, (int) (dot - *table) + 1);
+      if (buf != NULL)
+	{
+	  memcpy (buf, *table, dot - *table);
+	  buf[dot - *table] = '\0';
+	  *owner = buf;
+	  *table = dot + 1;
+	}
+    }
+}
+
+/*
+ * pt_dblink_set_remote_table_name () - name the remote table of table@server in its dblink info
+ *   parser(in): parser context
+ *   info(out): remote_table_name (owner.table as written, for messages) and its two parts
+ *              (pt_dblink_split_table_name ())
+ *   entity_name(in): the table's PT_NAME, the owner in resolved when one was written
+ */
+void
+pt_dblink_set_remote_table_name (PARSER_CONTEXT * parser, PT_DBLINK_INFO * info, const PT_NODE * entity_name)
+{
+  info->remote_table_name = NULL;
+  if (entity_name->info.name.resolved != NULL)
+    {
+      info->remote_table_name = pt_append_string (parser, NULL, entity_name->info.name.resolved);
+      info->remote_table_name = pt_append_string (parser, info->remote_table_name, ".");
+    }
+  info->remote_table_name = pt_append_string (parser, info->remote_table_name, entity_name->info.name.original);
+
+  pt_dblink_split_table_name (parser, entity_name, &info->remote_owner_part, &info->remote_owner_written,
+			      &info->remote_table_part, &info->remote_table_written);
+}
+
 static PT_NODE *
 pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
 {
@@ -12696,18 +12805,7 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
 
   parser->custom_print |= PT_PRINT_SUPPRESS_FOR_DBLINK;
 
-  derived_spec->info.dblink_table.remote_table_name = NULL;
-  if (class_spec_info->entity_name->info.name.resolved)
-    {
-      derived_spec->info.dblink_table.remote_table_name =
-	pt_append_string (parser, derived_spec->info.dblink_table.remote_table_name,
-			  class_spec_info->entity_name->info.name.resolved);
-      derived_spec->info.dblink_table.remote_table_name =
-	pt_append_string (parser, derived_spec->info.dblink_table.remote_table_name, ".");
-    }
-  derived_spec->info.dblink_table.remote_table_name =
-    pt_append_string (parser, derived_spec->info.dblink_table.remote_table_name,
-		      class_spec_info->entity_name->info.name.original);
+  pt_dblink_set_remote_table_name (parser, &derived_spec->info.dblink_table, class_spec_info->entity_name);
 
   parser->custom_print &= ~PT_PRINT_SUPPRESS_FOR_DBLINK;
 
@@ -12743,7 +12841,6 @@ pt_mk_spec_derived_dblink_table (PARSER_CONTEXT * parser, PT_NODE * from_tbl)
   derived_spec->info.dblink_table.qstr = class_spec_info->entity_name;;
   class_spec_info->entity_name = NULL;
 
-  derived_spec->info.dblink_table.qstr->next = class_spec_info->range_var;
   class_spec_info->range_var = NULL;
 
   derived_spec->info.dblink_table.cols = NULL;
@@ -13373,6 +13470,10 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	    }
 
 	  *r = 0;
+	  /* how the synonym's own name was written says nothing of how its target was: the target is stored
+	   * without its delimiters, owner.table in one string (pt_dblink_set_remote_table_name ()) */
+	  PT_NAME_INFO_CLEAR_FLAG (spec->info.spec.entity_name,
+				   PT_NAME_INFO_DELIMITED | PT_NAME_INFO_RESOLVED_DELIMITED);
 	  spec->info.spec.entity_name->info.name.original = pt_append_string (parser, NULL, class_name);
 	  spec->info.spec.remote_server_name = parser_new_node (parser, PT_NAME);
 	  spec->info.spec.remote_server_name->info.name.original = pt_append_string (parser, NULL, r + 1);
@@ -14145,6 +14246,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
   int odku_local_cnt = 0;	/* local table count found in the ON DUPLICATE KEY UPDATE clause */
   int odku_new_servers = 0;	/* remote servers that only the ON DUPLICATE KEY UPDATE clause reads */
   unsigned int save_custom_print;
+  int save_quote_dbms_type;
 
   PT_NODE *into_spec = NULL, *upd_spec = NULL, *server;
 
@@ -14384,13 +14486,7 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       }
   }
 
-  dml = pt_print_bytes (parser, node);
-
-  val->info.value.data_value.str = pt_append_bytes (parser, comment, (const char *) dml->bytes, dml->length);
-
   parser->custom_print = save_custom_print;
-
-  PT_NODE_PRINT_VALUE_TO_TEXT (parser, val);
 
   if (into_spec)
     {
@@ -14456,7 +14552,35 @@ pt_convert_dblink_dml_query (PARSER_CONTEXT * parser, PT_NODE * node,
       pt_resolve_server_names (parser, upd_spec);
     }
 
-  return;
+  if (pt_has_error (parser))
+    {
+      return;
+    }
+
+  /* The statement goes to the remote as text.  The remote is not reached to make it, so its DBMS is not
+   * known here: a name goes as written, and one that would need a delimiter is refused
+   * (INTL_DBLINK_DBMS_NOT_KNOWN). */
+  save_quote_dbms_type = parser->dblink_quote_dbms_type;
+  parser->dblink_quote_dbms_type = INTL_DBLINK_DBMS_NOT_KNOWN;
+  parser->custom_print |=
+    PT_PRINT_SUPPRESS_SERVER_NAME | PT_PRINT_SUPPRESS_SERIAL_CONV | PT_PRINT_NO_HOST_VAR_INDEX |
+    PT_PRINT_SUPPRESS_FOR_DBLINK;
+  dml = pt_print_bytes (parser, node);
+  parser->dblink_quote_dbms_type = save_quote_dbms_type;
+  parser->custom_print = save_custom_print;
+
+  if (dml == NULL || pt_has_error (parser))
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_ERROR (parser, node, "dblink: the statement cannot be printed for the remote");
+	}
+      return;
+    }
+
+  val->info.value.data_value.str = pt_append_bytes (parser, comment, (const char *) dml->bytes, dml->length);
+
+  PT_NODE_PRINT_VALUE_TO_TEXT (parser, val);
 }
 
 static bool
