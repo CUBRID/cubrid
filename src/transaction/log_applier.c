@@ -8751,8 +8751,9 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
  *   return: none
  *
  * Note: The caller has checked that every replication log of this log path has been applied and that the master of
- *       this log path is not active. This process writes and clears its own record while it holds the lock, so
- *       a record of this log path found without the lock was left by a previous process (la_shutdown keeps it).
+ *       this log path is not active. While this process holds la_Info.db_lockf_vdes, it clears its own record
+ *       through that descriptor before it gives the descriptor up, except in la_shutdown that keeps the record.
+ *       So a record of this log path found without the descriptor was left by a previous process.
  *       Nobody else clears it, and the applylogdb of another log path would wait for it forever.
  *       The record is checked once per process, and again after LA_OWNER_RECORD_RETRY_INTERVAL if the check fails.
  */
