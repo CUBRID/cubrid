@@ -167,6 +167,7 @@ extern void sthread_kill_tran_index (THREAD_ENTRY * thread_p, unsigned int rid, 
 extern void sthread_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void sthread_dump_cs_stat (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void slogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
+extern void slog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 extern void slogtb_dump_trantable (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);
 
 extern int xcallback_console_print (THREAD_ENTRY * thread_p, char *print_str);
