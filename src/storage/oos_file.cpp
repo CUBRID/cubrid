@@ -34,8 +34,10 @@
 #include "error_manager.h"
 #include "file_manager.h"
 #include "log_manager.h"
+#include "mem_block.hpp"
 #include "memory_alloc.h"
 #include "memory_hash.h"
+#include "oos_small_vector.hpp"
 #include "page_buffer.h"
 #include "porting_inline.hpp"
 #include "scope_exit.hpp"
@@ -2662,17 +2664,37 @@ oos_insert_record_in_fixed_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, P
   OOS_RECORD_HEADER stamped_header = header;
   stamped_header.identity_stamp = *pgbuf_get_lsa (page_ptr);
 
+  cubmem::stack_block<IO_MAX_PAGE_SIZE> chunk_buf;
+  const std::size_t total_len = src.size () + (std::size_t) OOS_RECORD_HEADER_SIZE;
   OOS_RECDES oos_recdes{};
-  int err = oos_prepend_header (src, stamped_header, oos_recdes);
-  if (err != NO_ERROR)
+  bool heap_owned = false;
+
+  if (total_len <= chunk_buf.SIZE)
     {
-      oos_error ("oos_prepend_header failed");
-      return err;
+      oos_recdes.area_size = static_cast<int> (chunk_buf.SIZE);
+      oos_recdes.length = static_cast<int> (total_len);
+      oos_recdes.type = REC_HOME;
+      oos_recdes.data = chunk_buf.get_ptr ();
+      std::memcpy (oos_recdes.data, &stamped_header, OOS_RECORD_HEADER_SIZE);
+      std::memcpy (oos_recdes.data + OOS_RECORD_HEADER_SIZE, src.data (), src.size ());
+    }
+  else
+    {
+      int err = oos_prepend_header (src, stamped_header, oos_recdes);
+      if (err != NO_ERROR)
+	{
+	  oos_error ("oos_prepend_header failed");
+	  return err;
+	}
+      heap_owned = true;
     }
 
   scope_exit defer_oos_recdes_free ([&]()
   {
-    recdes_free_data_area (&oos_recdes);
+    if (heap_owned)
+      {
+	recdes_free_data_area (&oos_recdes);
+      }
   });
 
   PGSLOTID slotid = NULL_SLOTID;
@@ -3991,10 +4013,11 @@ oos_emptied_page_sink::~oos_emptied_page_sink ()
   oos_Emptied_page_sink = m_previous;
 }
 
+template <typename PayloadBuf>
 static int
 oos_pack_reclaim_intent (const VFID &oos_vfid, const HFID &heap_hfid, const OID &owner_oid, int flags,
-			 const char *op_ctx, const std::vector<oos_chain_ref> &refs, std::size_t prefix_size,
-			 std::vector<char> &payload_out)
+			 const char *op_ctx, cubbase::span<const oos_chain_ref> refs, std::size_t prefix_size,
+			 PayloadBuf &payload_out)
 {
   oos_reclaim_intent_header header {};
   std::memset (&header, 0, sizeof (header));
@@ -4084,7 +4107,7 @@ oos_unpack_reclaim_intent (const char *data, int length, oos_reclaim_intent_head
  */
 int
 oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
-			const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+			const char *op_ctx, cubbase::span<const oos_chain_ref> refs)
 {
   if (refs.empty ())
     {
@@ -4092,7 +4115,7 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
     }
   assert (!VFID_ISNULL (&oos_vfid));
 
-  std::vector<char> payload;
+  oos_small_vector<char, 320> payload;
   HFID no_hfid = HFID_INITIALIZER;
   int error = oos_pack_reclaim_intent (oos_vfid, no_hfid, owner_oid, flags, op_ctx, refs, 0, payload);
   if (error != NO_ERROR)
@@ -4102,6 +4125,14 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
 
   LOG_DATA_ADDR addr (NULL, NULL, -1);
   return log_append_postpone (thread_p, RVOOS_RECLAIM_POSTPONE, &addr, (int) payload.size (), payload.data ());
+}
+
+int
+oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
+			const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_reclaim_intent (thread_p, oos_vfid, owner_oid, flags, op_ctx,
+				 cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
 }
 
 /*
@@ -4128,7 +4159,7 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
  */
 int
 oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
-			     const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+			     const char *op_ctx, cubbase::span<const oos_chain_ref> refs)
 {
   if (refs.empty ())
     {
@@ -4136,7 +4167,7 @@ oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cons
     }
   assert (!HFID_IS_NULL (&heap_hfid));
 
-  std::vector<char> payload;
+  oos_small_vector<char, 320> payload;
   VFID no_oos_vfid = VFID_INITIALIZER;
   int error = oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, owner_oid, flags, op_ctx, refs, 0, payload);
   if (error != NO_ERROR)
@@ -4146,6 +4177,14 @@ oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cons
 
   LOG_DATA_ADDR addr (NULL, NULL, -1);
   return log_append_postpone (thread_p, RVOOS_RECLAIM_POSTPONE, &addr, (int) payload.size (), payload.data ());
+}
+
+int
+oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
+			     const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_heap_reclaim_intent (thread_p, heap_hfid, owner_oid, flags, op_ctx,
+				      cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
 }
 
 /*
@@ -4165,7 +4204,7 @@ oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cons
  * UPDATE never fixes the heap header page here.
  */
 int
-oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const std::vector<oos_chain_ref> &refs)
+oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cubbase::span<const oos_chain_ref> refs)
 {
   if (refs.empty ())
     {
@@ -4182,7 +4221,7 @@ oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
       return ER_GENERIC_ERROR;
     }
 
-  std::vector<char> payload;
+  oos_small_vector<char, 320> payload;
   VFID no_oos_vfid = VFID_INITIALIZER;
   int error = oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, oid_Null_oid, 0, "mvcc update", refs, sizeof (prefix),
 				       payload);
@@ -4194,6 +4233,13 @@ oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const
 
   LOG_DATA_ADDR addr (NULL, NULL, -1);
   return log_append_postpone (thread_p, RVOOS_UPDATE_DROP_POSTPONE, &addr, (int) payload.size (), payload.data ());
+}
+
+int
+oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_update_drop_intent (thread_p, heap_hfid,
+				     cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
 }
 
 /* Stops the server when a reclaim that the caller already committed cannot finish. The run-postpone
@@ -5261,7 +5307,8 @@ oos_test_make_reclaim_intent_payload (const VFID &oos_vfid, const std::vector<oo
 {
   std::vector<char> payload;
   HFID no_hfid = HFID_INITIALIZER;
-  if (oos_pack_reclaim_intent (oos_vfid, no_hfid, oid_Null_oid, 0, "mvcc update", refs, 0, payload) != NO_ERROR)
+  if (oos_pack_reclaim_intent (oos_vfid, no_hfid, oid_Null_oid, 0, "mvcc update",
+			       cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), 0, payload) != NO_ERROR)
     {
       payload.clear ();
     }
@@ -5273,7 +5320,8 @@ oos_test_make_update_drop_notify_payload (const HFID &heap_hfid, const std::vect
 {
   std::vector<char> payload;
   VFID no_oos_vfid = VFID_INITIALIZER;
-  if (oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, oid_Null_oid, 0, "mvcc update", refs, 0, payload) != NO_ERROR)
+  if (oos_pack_reclaim_intent (no_oos_vfid, heap_hfid, oid_Null_oid, 0, "mvcc update",
+			       cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), 0, payload) != NO_ERROR)
     {
       payload.clear ();
     }
