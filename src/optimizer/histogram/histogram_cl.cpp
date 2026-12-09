@@ -58,8 +58,6 @@
 static bool histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histogram_key &key);
 static int store_one_histogram (MOP classop, const char *attr_name, char *blob, int blob_length, double null_freq,
 				bool with_fullscan);
-static bool string_values_equal_under_collation (std::string_view v1, std::string_view v2, int codeset,
-    int collation);
 static bool string_values_equal_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
     int collation);
 static int string_values_compare_under_collation_unshielded (std::string_view v1, std::string_view v2, int codeset,
@@ -2256,18 +2254,6 @@ string_values_compare_under_collation_unshielded (std::string_view v1, std::stri
     }
 
   return db_get_int (&cmp_result);
-}
-
-/* the same, shielded on its own: for a single comparison */
-static bool
-string_values_equal_under_collation (std::string_view v1, std::string_view v2, int codeset, int collation)
-{
-  bool equal;
-
-  er_stack_push ();
-  equal = string_values_equal_under_collation_unshielded (v1, v2, codeset, collation);
-  er_stack_pop ();
-  return equal;
 }
 
 /* column collation/codeset for a histogram-carrying operand; falls back to the given values
