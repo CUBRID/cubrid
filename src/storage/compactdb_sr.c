@@ -47,6 +47,7 @@ static bool compact_started = false;
 static int last_tran_index = -1;
 
 static bool is_class (OID * obj_oid, OID * class_oid);
+static bool is_decache_notice (const LC_COPYAREA_ONEOBJ * obj);
 static int process_set (THREAD_ENTRY * thread_p, DB_SET * set);
 static int process_value (THREAD_ENTRY * thread_p, DB_VALUE * value);
 static int process_object (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache, HEAP_CACHE_ATTRINFO * attr_info,
@@ -73,6 +74,16 @@ is_class (OID * obj_oid, OID * class_oid)
       return true;
     }
   return false;
+}
+
+/*
+ * is_decache_notice () - an entry that lock_notify_isolation_incons () appends to a copy area: it has no record and
+ *			  may name an object of another class; a fetched row it flags keeps its record
+ */
+static bool
+is_decache_notice (const LC_COPYAREA_ONEOBJ * obj)
+{
+  return obj->operation == LC_FETCH_DECACHE_LOCK && obj->offset < 0;
 }
 
 /*
@@ -419,6 +430,12 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 	      for (i = 0; i < mobjs->num_objs; i++)
 		{
+		  if (is_decache_notice (obj))
+		    {
+		      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
+		      continue;
+		    }
+
 		  if (obj->length > *space_to_process)
 		    {
 		      if (*space_to_process == max_space_to_process)
@@ -434,7 +451,10 @@ process_class (THREAD_ENTRY * thread_p, OID * class_oid, HFID * hfid, int max_sp
 
 			  for (j = i; j < mobjs->num_objs; j++)
 			    {
-			      lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+			      if (!is_decache_notice (obj))
+				{
+				  lock_unlock_object (thread_p, &obj->oid, class_oid, oid_lock, true);
+				}
 			      obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 			    }
 
