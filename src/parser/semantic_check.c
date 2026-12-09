@@ -9729,41 +9729,25 @@ pt_get_type_name (PT_TYPE_ENUM type_enum, PT_NODE * data_type)
 }
 
 /*
- * pt_check_default_value_param_for_stored_procedure () - do semantic checks for default value params' invalid form: Out parameter, system expressions, incoercible type
- *   return:  none
- *   parser(in): the parser context used to derive the statement
- *   node(in): a statement
+ * pt_evaluate_sp_param_default () - evaluate the checked DEFAULT of a stored procedure parameter and check that it
+ *				     coerces to the type of the parameter
+ *   return: error code
+ *   parser(in): the parser context
+ *   default_value_node(in/out): a PT_DATA_DEFAULT node, checked by pt_check_data_default ()
+ *   type_enum(in): the type of the parameter
+ *   data_type(in): the data type node of the parameter, or NULL
  */
 static int
-pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param)
+pt_evaluate_sp_param_default (PARSER_CONTEXT * parser, PT_NODE * default_value_node, PT_TYPE_ENUM type_enum,
+			      PT_NODE * data_type)
 {
   int error = NO_ERROR;
-  PT_NODE *node_ptr = NULL;
-  PT_NODE *default_value_node = NULL;
   PT_NODE *default_value = NULL;
   const char *default_value_print = NULL;
   DB_VALUE tmp;
 
-  default_value_node = param->info.sp_param.default_value =
-    pt_check_data_default (parser, param->info.sp_param.default_value);
-  if (pt_has_error (parser))
-    {
-      return ER_FAILED;
-    }
-
-  assert (default_value_node != NULL && default_value_node->info.data_default.shared == PT_DEFAULT);
-
   default_value = default_value_node->info.data_default.default_value;
   default_value_print = pt_short_print (parser, default_value);
-
-  if (param->info.sp_param.mode != PT_INPUT && param->info.sp_param.mode != PT_NOPUT)
-    {
-      PT_ERRORmf (parser,
-		  param,
-		  MSGCAT_SET_PARSER_SEMANTIC,
-		  MSGCAT_SEMANTIC_SP_OUT_DEFAULT_ARG_NOT_ALLOWED, pt_short_print (parser, param->info.sp_param.name));
-      return ER_FAILED;
-    }
 
   if (default_value->node_type == PT_EXPR && default_value_node->info.data_default.default_expr_type == DB_DEFAULT_NONE)
     {
@@ -9787,7 +9771,7 @@ pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_N
     {
       PT_NODE *dummy = parser_new_node (parser, PT_VALUE);
       error =
-	pt_coerce_value_for_default_value (parser, default_value, dummy, param->type_enum, param->data_type,
+	pt_coerce_value_for_default_value (parser, default_value, dummy, type_enum, data_type,
 					   default_value_node->info.data_default.default_expr_type, false);
       parser_free_node (parser, dummy);
       if (error != NO_ERROR)
@@ -9795,11 +9779,70 @@ pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_N
 	  PT_ERRORmf2 (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC,
 		       (error ==
 			ER_IT_DATA_OVERFLOW) ? MSGCAT_SEMANTIC_OVERFLOW_COERCING_TO : MSGCAT_SEMANTIC_CANT_COERCE_TO,
-		       default_value_print, pt_get_type_name (param->type_enum, param->data_type));
+		       default_value_print, pt_get_type_name (type_enum, data_type));
 	}
     }
 
   return error;
+}
+
+/*
+ * pt_check_default_value_param_for_stored_procedure () - do semantic checks for default value params' invalid form: Out parameter, system expressions, incoercible type
+ *   return:  none
+ *   parser(in): the parser context used to derive the statement
+ *   node(in): a statement
+ */
+static int
+pt_check_default_value_param_for_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * param)
+{
+  PT_NODE *default_value_node = NULL;
+
+  default_value_node = param->info.sp_param.default_value =
+    pt_check_data_default (parser, param->info.sp_param.default_value);
+  if (pt_has_error (parser))
+    {
+      return ER_FAILED;
+    }
+
+  assert (default_value_node != NULL && default_value_node->info.data_default.shared == PT_DEFAULT);
+
+  if (param->info.sp_param.mode != PT_INPUT && param->info.sp_param.mode != PT_NOPUT)
+    {
+      PT_ERRORmf (parser,
+		  param,
+		  MSGCAT_SET_PARSER_SEMANTIC,
+		  MSGCAT_SEMANTIC_SP_OUT_DEFAULT_ARG_NOT_ALLOWED, pt_short_print (parser, param->info.sp_param.name));
+      return ER_FAILED;
+    }
+
+  return pt_evaluate_sp_param_default (parser, default_value_node, param->type_enum, param->data_type);
+}
+
+/*
+ * pt_check_pkg_sp_param_default () - do the semantic checks of pt_check_default_value_param_for_stored_procedure ()
+ *				      on the DEFAULT of an IN parameter of a package routine
+ *   return: the checked PT_DATA_DEFAULT node, or NULL on an error
+ *   parser(in): the parser context
+ *   default_value_node(in): a PT_DATA_DEFAULT node
+ *   type_enum(in): the type of the parameter
+ */
+PT_NODE *
+pt_check_pkg_sp_param_default (PARSER_CONTEXT * parser, PT_NODE * default_value_node, PT_TYPE_ENUM type_enum)
+{
+  default_value_node = pt_check_data_default (parser, default_value_node);
+  if (pt_has_error (parser))
+    {
+      return NULL;
+    }
+
+  assert (default_value_node != NULL && default_value_node->info.data_default.shared == PT_DEFAULT);
+
+  if (pt_evaluate_sp_param_default (parser, default_value_node, type_enum, NULL) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  return default_value_node;
 }
 
 /*

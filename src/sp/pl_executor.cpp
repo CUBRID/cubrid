@@ -1093,7 +1093,7 @@ exit:
 
     if (error == NO_ERROR)
       {
-	error = sp_get_code_attr (&thread_ref, attr_name, code_oid, &res);
+	error = sp_get_code_attr (&thread_ref, attr_name, code_oid, m_sig.ext.sp.is_pkg_code, &res);
       }
 
     cubmem::block blk;

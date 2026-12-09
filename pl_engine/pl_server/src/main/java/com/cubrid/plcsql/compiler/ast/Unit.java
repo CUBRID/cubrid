@@ -31,6 +31,7 @@
 package com.cubrid.plcsql.compiler.ast;
 
 import java.sql.*;
+import java.util.Locale;
 import org.antlr.v4.runtime.ParserRuleContext;
 
 public abstract class Unit extends AstNode {
@@ -51,5 +52,22 @@ public abstract class Unit extends AstNode {
     //   <kind>_<ownerLen>_<owner>_<name>
     protected static String encodeClassName(String kind, String owner, String name) {
         return String.format("%s_%d_%s_%s", kind, owner.length(), owner, name);
+    }
+
+    // The inverse of encodeClassName (): the <owner>.<name> of the unit of a generated class, in
+    // lowercase as the server prints it, to show to users instead of the class name.
+    //   com.cubrid.plcsql.generated.Pckg_3_DBA_PZ$Inner -> dba.pz
+    public static String decodeClassName(String className) {
+        String s = className.substring(className.lastIndexOf('.') + 1);
+        int dollar = s.indexOf('$');
+        if (dollar >= 0) {
+            s = s.substring(0, dollar);
+        }
+        s = s.substring(s.indexOf('_') + 1); // 3_DBA_PZ
+        int sep = s.indexOf('_');
+        int len = Integer.parseInt(s.substring(0, sep));
+        String owner = s.substring(sep + 1, sep + 1 + len);
+        String name = s.substring(sep + 2 + len);
+        return (owner + "." + name).toLowerCase(Locale.ROOT);
     }
 }
