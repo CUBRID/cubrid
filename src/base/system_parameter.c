@@ -866,6 +866,7 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_INDEX_BUILD_PARALLEL_LEAF "index_build_parallel_leaf"
 /* eager receive: the transaction thread waits on its socket for the next request */
 #define PRM_NAME_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS "eager_receive_window_in_msecs"
+#define PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL "plan_cache_bind_stats_check_interval"
 
 #define PRM_NAME_ENABLE_ACCOUNT_POLICY "enable_account_policy"
 #define PRM_NAME_OOS_TRIGGER_THRESHOLD "oos_trigger_threshold"
@@ -5916,6 +5917,18 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
+  {PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   PRM_NAME_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+   (PRM_FOR_CLIENT | PRM_USER_CHANGE | PRM_HIDDEN),
+   PRM_INTEGER,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.i = 60}},
+   {false, {.i = 60}},
+   {false, {.i = 86400}},
+   {false, {.i = 0}},		/* 0: check at every fingerprint */
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
 };
 
 /* The PL server (cub_pl) is a separate Java process that hard-codes the ordinals of the
@@ -10305,9 +10318,9 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
       /* update the session parameter of the sub-client of this thread, not prm_Def shared with the other clients */
       (void) sysprm_set_session_parameter_value (PRM_SUB_CLIENT_SESSION_PARAM (prm->id), value);
 
-      /* Set the cached parsed session timezone region of this thread */
+      /* Set the cached parsed session timezone region of the sub-client of this thread */
       if (prm->id == PRM_ID_TIMEZONE
-	  && tz_str_to_region (value.str, strlen (value.str), tz_get_client_tz_region_session ()) != NO_ERROR)
+	  && tz_str_to_region (value.str, strlen (value.str), tz_get_sub_client_tz_region_session ()) != NO_ERROR)
 	{
 	  return PRM_ERR_BAD_PARAM;
 	}
@@ -12190,11 +12203,11 @@ sysprm_set_sub_client_session_parameters (const SESSION_PARAM * session_params)
   sysprm_free_sub_client_session_parameters ();
   sysprm_Sub_client_session_params = params;
 
-  /* Set the cached parsed session timezone region of this thread */
+  /* Set the cached parsed session timezone region of the sub-client of this thread */
   timezone = prm_get_string_value (PRM_ID_TIMEZONE);
   if (timezone != NULL)
     {
-      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_client_tz_region_session ());
+      (void) tz_str_to_region (timezone, strlen (timezone), tz_get_sub_client_tz_region_session ());
     }
 
   return NO_ERROR;
@@ -12209,6 +12222,7 @@ void
 sysprm_free_sub_client_session_parameters (void)
 {
   sysprm_free_session_parameters (&sysprm_Sub_client_session_params);
+  tz_reset_sub_client_tz_region_session ();
 }
 #endif /* CS_MODE && MULTI_CONN_TO_A_SERVER */
 
