@@ -234,9 +234,11 @@ log_recdes_image_body_offset (LOG_ZIP_SIZE_T length, const void *data)
   return offset;
 }
 
-/* the words log_diff_recdes_split_lengths probes before the tail, and the least length it probes */
+/* the words log_diff_recdes_split_lengths probes before the tail */
 #define LOG_DIFF_PROBE_COUNT 8
-#define LOG_DIFF_PROBE_MIN_LENGTH 128
+/* the least tail that log_diff_recdes_split_lengths takes when the headers have the same length: the tail must save
+ * more than the lengths after the redo data and the record type and flags that are not XORed */
+#define LOG_DIFF_SPLIT_MIN_SUFFIX_LENGTH (2 * LOG_DIFF_SPLIT_LENGTHS_SIZE)
 
 /*
  * log_diff_count_equal_backward - count the bytes that two ranges have in common, going back from their ends
@@ -294,9 +296,10 @@ log_diff_count_equal_backward (const unsigned char *p_end, const unsigned char *
  *       before the tail are probed: if more of them are at the same offsets than at the same distances from the
  *       start of the body, the body before the tail is XORed at the same offsets (the middle), else from the start
  *       of the body.
- *       log_diff is kept when the two records have the same layout (headers and records of the same lengths), and
- *       when the headers have the same length and the records end differently, since log_diff_recdes_split would
- *       then make the same zeros.
+ *       log_diff is kept when the two records have the same layout (headers and records of the same lengths), when
+ *       the headers have the same length and the tail is too short to pay for the lengths that log_diff_recdes_split
+ *       adds, and when the records have the same length and the body before the tail is at the same offsets, since
+ *       log_diff_recdes_split would then make the same zeros as log_diff.
  */
 bool
 log_diff_recdes_split_lengths (LOG_ZIP_SIZE_T undo_length, const void *undo_data, LOG_ZIP_SIZE_T redo_length,
@@ -331,13 +334,13 @@ log_diff_recdes_split_lengths (LOG_ZIP_SIZE_T undo_length, const void *undo_data
   if (undo_offset == redo_offset)
     {
       /* the same offsets are the same distances from the start of the body */
-      return *suffix_length > 0;
+      return *suffix_length > LOG_DIFF_SPLIT_MIN_SUFFIX_LENGTH;
     }
 
   /* the redo body before the tail ends at rest; the middle must lie in both bodies */
   rest = redo_length - *suffix_length;
   body_start = MAX (undo_offset, redo_offset);
-  if (rest > undo_length || rest - body_start < LOG_DIFF_PROBE_MIN_LENGTH
+  if (rest > undo_length || rest - body_start < (LOG_ZIP_SIZE_T) sizeof (UINT64)
       || rest - redo_offset > undo_length - undo_offset)
     {
       return true;
@@ -355,6 +358,12 @@ log_diff_recdes_split_lengths (LOG_ZIP_SIZE_T undo_length, const void *undo_data
   if (same_offset <= same_body)
     {
       return true;
+    }
+
+  if (undo_length == redo_length)
+    {
+      /* the tail by the ends is the tail by the offsets: log_diff makes the same zeros without the lengths */
+      return false;
     }
 
   /* the bytes before the tail are XORed at the same offsets, as log_diff does */
