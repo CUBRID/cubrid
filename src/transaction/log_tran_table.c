@@ -4613,6 +4613,8 @@ xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int sr
     {
       build_serial = snapshot->build_serial;
       src->mvccinfo.snapshot.copy_to (*snapshot);
+      /* the authorization epoch of the view goes with the snapshot (logtb_get_auth_epoch_of_view ()) */
+      tdes->snapshot_auth_epoch = src->snapshot_auth_epoch;
       /* a new build for what this transaction has read under its own snapshot, see heap_file_order_cache_get () */
       snapshot->build_serial = build_serial + 1;
       snapshot->pinned = true;
