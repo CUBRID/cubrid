@@ -515,7 +515,7 @@ server_capabilities (void)
     }
   if (HA_GET_MODE () == HA_MODE_REPLICA)
     {
-      assert_release (css_ha_server_state () == HA_SERVER_STATE_STANDBY);
+      /* a replica is not always in standby state; for example, changemode can put it into maintenance */
       capabilities |= NET_CAP_HA_REPLICA;
     }
 
