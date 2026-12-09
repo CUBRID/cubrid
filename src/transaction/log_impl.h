@@ -512,6 +512,10 @@ struct log_tdes
   LOG_TOPOPS_STACK topops;	/* Active top system operations. Used for system permanent nested operations which are
 				 * independent from current transaction outcome. */
   LOG_2PC_GTRINFO gtrinfo;	/* Global transaction user information; used to store XID of XA interface. */
+  INT64 prepare_time;		/* Wall clock time (msec) the transaction became prepared in this server run: when it
+				 * prepared, or when restart restored it in doubt. 0 if it is not prepared. Shown by
+				 * tranlist --global. */
+  bool prepare_restored;	/* The prepared state was restored from the log at restart (not prepared in this run) */
   LOG_2PC_COORDINATOR *coord;	/* Information about the participants of the distributed transactions. Used only if
 				 * this site is the coordinator. Will be NULL if the transaction is a local one, or if
 				 * this site is a participant. */
@@ -587,6 +591,7 @@ struct log_tdes
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
+  INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
 
 #if defined (SERVER_MODE)
   tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
