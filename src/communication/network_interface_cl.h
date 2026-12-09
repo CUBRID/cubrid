@@ -69,6 +69,7 @@ struct bo_restart_arg;
 struct compile_context;
 struct xasl_node_header;
 struct xasl_stream;
+struct xasl_stmt_info;
 
 /* killtran supporting structures and functions */
 typedef struct one_tran_info ONE_TRAN_INFO;
@@ -98,7 +99,8 @@ extern int locator_get_class (OID * class_oid, int class_chn, const OID * oid, L
 			      LC_COPYAREA ** fetch_copyarea);
 extern int locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type,
 			      OID * class_oidp, int *nobjects, int *nfetched, OID * last_oidp,
-			      LC_COPYAREA ** fetch_copyarea, int request_pages, int nsplit_process, int nselection_key);
+			      LC_COPYAREA ** fetch_copyarea, int request_pages, int nsplit_process, int nselection_key,
+			      int read_ahead_sectors);
 extern int locator_does_exist (OID * oidp, int chn, LOCK lock, OID * class_oid, int class_chn, int need_fetching,
 			       int prefetch, LC_COPYAREA ** fetch_copyarea, LC_FETCH_VERSION_TYPE fetch_version_type);
 extern int locator_notify_isolation_incons (LC_COPYAREA ** synch_copyarea);
@@ -290,6 +292,7 @@ extern int qmgr_drop_all_query_plans (void);
 extern int qmgr_bind_variant (const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
 extern int qmgr_drop_query_plans_by_sha1 (const char *sha1);
 extern int qmgr_drop_query_clones (const char *sha1);
+extern int qmgr_get_xasl_stmt_info (const XASL_ID * xasl_id, struct xasl_stmt_info *stmt_info, bool * found);
 extern void qmgr_dump_query_plans (FILE * outfp);
 extern void qmgr_dump_query_cache (FILE * outfp);
 #if defined(ENABLE_UNUSED_FUNCTION)
@@ -349,7 +352,7 @@ extern int es_posix_copy_file (const char *src_path, const char *metaname, char 
 extern int es_posix_rename_file (const char *src_path, const char *metaname, char *new_path);
 extern off_t es_posix_get_file_size (const char *path);
 
-extern int locator_upgrade_instances_domain (OID * class_oid, int attribute_id);
+extern int locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_only);
 extern int boot_get_server_locales (LANG_COLL_COMPAT ** server_collations, LANG_LOCALE_COMPAT ** server_locales,
 				    int *server_coll_cnt, int *server_locales_cnt);
 extern int boot_get_server_timezone_checksum (char *timezone_checksum);
@@ -382,6 +385,8 @@ extern int csession_drop_session_variables (DB_VALUE * variables, const int coun
 
 extern int cvacuum (void);
 extern int log_get_mvcc_snapshot (void);
+extern int log_export_mvcc_snapshot (int *tran_index, int *trid);
+extern int log_import_mvcc_snapshot (int tran_index, int trid);
 extern int tran_lock_rep_read (LOCK lock_rr_tran);
 
 extern int chksum_insert_repl_log_and_demote_table_lock (REPL_INFO * repl_info, const OID * class_oidp);

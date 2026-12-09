@@ -224,6 +224,7 @@ typedef enum
   PERF_PAGE_LOG,		/* NONE - log page (unused) */
   PERF_PAGE_DROPPED_FILES,	/* Dropped files page.  */
   PERF_PAGE_VACUUM_DATA,	/* Vacuum data */
+  PERF_PAGE_OOS,		/* oos page */
   PERF_PAGE_BTREE_ROOT,		/* b+tree root index page */
   PERF_PAGE_BTREE_OVF,		/* b+tree overflow index page */
   PERF_PAGE_BTREE_LEAF,		/* b+tree leaf index page */
@@ -382,6 +383,9 @@ typedef enum
 
   /* Execution statistics for network communication */
   PSTAT_NET_NUM_REQUESTS,
+  PSTAT_NET_NUM_EAGER_RECEIVE_REQUESTS,
+  PSTAT_NET_NUM_EAGER_RECEIVE_TIMEOUTS,
+  PSTAT_NET_NUM_EAGER_RECEIVE_BUDGET_STOPS,
 
   /* flush control stat */
   PSTAT_FC_NUM_PAGES,

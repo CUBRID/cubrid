@@ -143,8 +143,9 @@ static int rv;
 #define CATALOG_CLS_INFO_REP_DIR_OFF       24
 #define CATALOG_CLS_INFO_TOT_OBJS64_OFF    32	/* INT64 row count (CBRD-27140), in the once-reserved tail. The 32-bit
 						 * TOT_OBJS slot above is written as zero and is not read. */
+#define CATALOG_CLS_INFO_STATS_STRATEGY_OFF 40
 #define CATALOG_CLS_INFO_SIZE              56
-#define CATALOG_CLS_INFO_RESERVED          16	/* bytes after TOT_OBJS64 that writers still zero-fill */
+#define CATALOG_CLS_INFO_RESERVED          12	/* bytes after STATS_STRATEGY that writers still zero-fill */
 
 #define CATALOG_REPR_ITEM_PAGEID_PAGEID_OFF   0
 #define CATALOG_REPR_ITEM_PAGEID_VOLID_OFF    4
@@ -395,9 +396,15 @@ static int catalog_file_map_is_empty (THREAD_ENTRY * thread_p, PAGE_PTR * page, 
 static int catalog_file_map_page_dump (THREAD_ENTRY * thread_p, PAGE_PTR * page, bool * stop, void *args);
 static int catalog_file_map_overflow_count (THREAD_ENTRY * thread_p, PAGE_PTR * page, bool * stop, void *args);
 
+/*
+ * The catalog_put_* writers below zero the whole fixed-size slot before they write its fields. The bytes that no field
+ * covers (alignment gaps, unused and reserved space) otherwise keep whatever the buffer held before, and they reach the
+ * catalog page and the log (RVCT_INSERT, RVCT_UPDATE) as they are. Catalog pages are not encrypted by TDE.
+ */
 static void
 catalog_put_page_header (char *rec_p, CATALOG_PAGE_HEADER * header_p)
 {
+  memset (rec_p, 0, CATALOG_PAGE_HEADER_SIZE);
   CATALOG_PUT_PGHEADER_OVFL_PGID_PAGEID (rec_p, header_p->overflow_page_id.pageid);
   CATALOG_PUT_PGHEADER_OVFL_PGID_VOLID (rec_p, header_p->overflow_page_id.volid);
   CATALOG_PUT_PGHEADER_DIR_COUNT (rec_p, header_p->dir_count);
@@ -422,6 +429,7 @@ catalog_get_disk_representation (DISK_REPR * disk_repr_p, char *rec_p)
 static void
 catalog_put_disk_representation (char *rec_p, DISK_REPR * disk_repr_p)
 {
+  memset (rec_p, 0, CATALOG_DISK_REPR_SIZE);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_ID_OFF, disk_repr_p->id);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_N_FIXED_OFF, disk_repr_p->n_fixed);
   OR_PUT_INT (rec_p + CATALOG_DISK_REPR_FIXED_LENGTH_OFF, disk_repr_p->fixed_length);
@@ -473,6 +481,7 @@ catalog_get_btree_statistics (BTREE_STATS * stat_p, char *rec_p)
 static void
 catalog_put_disk_attribute (char *rec_p, DISK_ATTR * attr_p)
 {
+  memset (rec_p, 0, CATALOG_DISK_ATTR_SIZE);
   OR_PUT_INT (rec_p + CATALOG_DISK_ATTR_ID_OFF, attr_p->id);
   OR_PUT_INT (rec_p + CATALOG_DISK_ATTR_LOCATION_OFF, attr_p->location);
   OR_PUT_INT (rec_p + CATALOG_DISK_ATTR_TYPE_OFF, attr_p->type);
@@ -489,6 +498,7 @@ catalog_put_btree_statistics (char *rec_p, BTREE_STATS * stat_p)
 {
   int i;
 
+  memset (rec_p, 0, CATALOG_BT_STATS_SIZE);
   OR_PUT_BTID (rec_p + CATALOG_BT_STATS_BTID_OFF, &stat_p->btid);
   OR_PUT_INT (rec_p + CATALOG_BT_STATS_LEAFS_OFF, stat_p->leafs);
   OR_PUT_INT (rec_p + CATALOG_BT_STATS_PAGES_OFF, stat_p->pages);
@@ -524,6 +534,7 @@ catalog_get_class_info_from_record (CLS_INFO * class_info_p, char *rec_p)
 
   OR_GET_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
+  class_info_p->ci_stats_strategy = OR_GET_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF);
 }
 
 static void
@@ -531,6 +542,7 @@ catalog_put_class_info_to_record (char *rec_p, CLS_INFO * class_info_p)
 {
   assert (!OID_ISNULL (&(class_info_p->ci_rep_dir)));
 
+  memset (rec_p, 0, CATALOG_CLS_INFO_SIZE);
   OR_PUT_HFID (rec_p + CATALOG_CLS_INFO_HFID_OFF, &class_info_p->ci_hfid);
 
   OR_PUT_INT (rec_p + CATALOG_CLS_INFO_TOT_PAGES_OFF, class_info_p->ci_tot_pages);
@@ -539,6 +551,7 @@ catalog_put_class_info_to_record (char *rec_p, CLS_INFO * class_info_p)
 
   OR_PUT_OID (rec_p + CATALOG_CLS_INFO_REP_DIR_OFF, &(class_info_p->ci_rep_dir));
   OR_PUT_INT64 (rec_p + CATALOG_CLS_INFO_TOT_OBJS64_OFF, &class_info_p->ci_tot_objects);
+  OR_PUT_INT (rec_p + CATALOG_CLS_INFO_STATS_STRATEGY_OFF, class_info_p->ci_stats_strategy);
 }
 
 static void
@@ -550,9 +563,12 @@ catalog_get_repr_item_from_record (CATALOG_REPR_ITEM * item_p, char *rec_p)
   item_p->slot_id = OR_GET_SHORT (rec_p + CATALOG_REPR_ITEM_SLOTID_OFF);
 }
 
+/* The directory count (CATALOG_REPR_ITEM_COUNT_OFF) lies in the slot of the first item, so this clears it as well.
+ * Every caller writes the count after it writes the items. */
 static void
 catalog_put_repr_item_to_record (char *rec_p, CATALOG_REPR_ITEM * item_p)
 {
+  memset (rec_p, 0, CATALOG_REPR_ITEM_SIZE);
   OR_PUT_INT (rec_p + CATALOG_REPR_ITEM_PAGEID_PAGEID_OFF, item_p->page_id.pageid);
   OR_PUT_SHORT (rec_p + CATALOG_REPR_ITEM_PAGEID_VOLID_OFF, item_p->page_id.volid);
   OR_PUT_SHORT (rec_p + CATALOG_REPR_ITEM_REPRID_OFF, item_p->repr_id);
@@ -621,6 +637,9 @@ catalog_initialize_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args)
   bool is_overflow_page = *(bool *) args;
 
   aligned_data = PTR_ALIGN (data, MAX_ALIGNMENT);
+
+  /* RVCT_NEWPAGE logs the structure itself, padding included */
+  memset (&page_header, 0, sizeof (page_header));
 
   pgbuf_set_page_ptype (thread_p, page, PAGE_CATALOG);
   spage_initialize (thread_p, page, ANCHORED_DONT_REUSE_SLOTS, MAX_ALIGNMENT, SAFEGUARD_RVSPACE);
@@ -2139,6 +2158,8 @@ catalog_put_representation_item (THREAD_ENTRY * thread_p, OID * class_id_p, CATA
     {
       record.length = CATALOG_REPR_ITEM_SIZE * 2;
       catalog_put_repr_item_to_record (record.data, repr_item_p);
+      /* the second item stays unused until another representation is added */
+      memset (record.data + CATALOG_REPR_ITEM_SIZE, 0, CATALOG_REPR_ITEM_SIZE);
 
       /* save #repr */
       OR_PUT_BYTE (record.data + CATALOG_REPR_ITEM_COUNT_OFF, 1);
@@ -3117,7 +3138,6 @@ catalog_add_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CLS_INFO * cl
   /* copy the given representation into a slotted page record */
   record.length = CATALOG_CLS_INFO_SIZE;
   catalog_put_class_info_to_record (record.data, class_info_p);
-  memset ((char *) record.data + (CATALOG_CLS_INFO_SIZE - CATALOG_CLS_INFO_RESERVED), 0, CATALOG_CLS_INFO_RESERVED);
 
   success = spage_insert (thread_p, page_p, &record, &repr_item.slot_id);
   if (success != SP_SUCCESS)
@@ -3269,7 +3289,6 @@ catalog_update_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CLS_INFO *
     }
 
   catalog_put_class_info_to_record (record.data, class_info_p);
-  memset ((char *) record.data + (CATALOG_CLS_INFO_SIZE - CATALOG_CLS_INFO_RESERVED), 0, CATALOG_CLS_INFO_RESERVED);
 
   if (spage_update (thread_p, page_p, repr_item.slot_id, &record) != SP_SUCCESS)
     {
@@ -4237,6 +4256,93 @@ catalog_get_class_info (THREAD_ENTRY * thread_p, OID * class_id_p, CATALOG_ACCES
 }
 
 /*
+ * catalog_get_class_info_nowait () - get the class information unless another transaction is changing the schema
+ *   return: error code; *class_info_p is left NULL when there is no value
+ *   class_oid_p(in): class identifier, possibly of a class dropped since the caller read it
+ *   class_info_p(out): class information, to be freed with catalog_free_class_info_and_init ()
+ *
+ * Note: never waits for a lock, and leaves none behind outside a parallel section. There is no value for an object
+ *	 that is not a class, a dropped class, a class another transaction holds in SCH_M, a class whose catalog
+ *	 directory another transaction holds or waits for in X, and, in a parallel section, a request that the lock
+ *	 group turns away while a sibling thread sleeps for a lock.
+ */
+int
+catalog_get_class_info_nowait (THREAD_ENTRY * thread_p, OID * class_oid_p, CLS_INFO ** class_info_p)
+{
+  CATALOG_ACCESS_INFO locked_here = CATALOG_ACCESS_INFO_INITIALIZER;
+  OID class_of_class, dir_oid, dir_class_oid;
+  LOCK dir_class_lock;
+  int lock_result;
+  int error = NO_ERROR;
+
+  *class_info_p = NULL;
+
+  switch (heap_get_class_oid (thread_p, class_oid_p, &class_of_class))
+    {
+    case S_SUCCESS:
+      break;
+    case S_DOESNT_EXIST:
+      er_clear ();
+      return NO_ERROR;
+    default:
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  if (!OID_IS_ROOTOID (&class_of_class))
+    {
+      return NO_ERROR;
+    }
+
+  error = catalog_get_dir_oid_from_cache (thread_p, class_oid_p, &dir_oid);
+  if (error != NO_ERROR || OID_ISNULL (&dir_oid))
+    {
+      goto end;
+    }
+
+  /* the directory's virtual class is one per class, and its IS would otherwise stay until commit */
+  OID_GET_VIRTUAL_CLASS_OF_DIR_OID (class_oid_p, &dir_class_oid);
+  dir_class_lock = lock_get_object_lock (&dir_class_oid, oid_Root_class_oid);
+
+  lock_result = lock_object (thread_p, &dir_oid, &dir_class_oid, S_LOCK, LK_COND_LOCK);
+  if (lock_result == LK_GRANTED)
+    {
+      /* the directory lock keeps out one catalog write at a time, not a DDL between its writes or in its rollback,
+       * which holds SCH_M throughout but in an online index load, whose writes keep the time and the strategy;
+       * a catalog write under any other class lock commits at once */
+      if (!lock_class_has_conflicting_holder (thread_p, class_oid_p, SCH_S_LOCK))
+	{
+	  /* an access info not started tells catalog_get_class_info () that the directory lock is held here */
+	  *class_info_p = catalog_get_class_info (thread_p, class_oid_p, &locked_here);
+	  if (*class_info_p == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	    }
+	}
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_oid, &dir_class_oid, S_LOCK);
+    }
+  else if (lock_result != LK_NOTGRANTED_DUE_TIMEOUT)
+    {
+      ASSERT_ERROR_AND_SET (error);
+    }
+
+  /* the jobs of an open parallel section share the transaction's locks: another job may hold the directory S under
+   * this IS */
+  if (dir_class_lock == NULL_LOCK && !lock_group_has_open_section (LOG_FIND_THREAD_TRAN_INDEX (thread_p)))
+    {
+      lock_unlock_object_donot_move_to_non2pl (thread_p, &dir_class_oid, oid_Root_class_oid, IS_LOCK);
+    }
+
+end:
+  /* a class dropped since is gone from the root heap with its catalog entries; else the catalog is broken */
+  if (error == ER_HEAP_UNKNOWN_OBJECT && !heap_does_exist (thread_p, oid_Root_class_oid, class_oid_p))
+    {
+      er_clear ();
+      error = NO_ERROR;
+    }
+  return error;
+}
+
+/*
  * catalog_get_representation_directory () - Get class representations directory
  *   return: int
  *   class_id(in): Class identifier
@@ -4733,7 +4839,8 @@ catalog_check_consistency (THREAD_ENTRY * thread_p)
 
   ct_valid = DISK_VALID;
 
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK) == S_SUCCESS)
+  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
     {
 #if !defined(NDEBUG)
       classname = or_class_name (&peek);
@@ -5042,7 +5149,8 @@ catalog_dump (THREAD_ENTRY * thread_p, FILE * fp, int dump_flag)
   class_oid.pageid = NULL_PAGEID;
   class_oid.slotid = NULL_SLOTID;
 
-  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK) == S_SUCCESS)
+  while (heap_next (thread_p, &root_hfid, oid_Root_class_oid, &class_oid, &peek, &scan_cache, PEEK,
+		    HEAP_RECDES_DONT_CONSUME_RAW_BYTES) == S_SUCCESS)
     {
 #if !defined(NDEBUG)
       classname = or_class_name (&peek);

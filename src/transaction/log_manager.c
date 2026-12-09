@@ -168,6 +168,7 @@ static int rv;
 #define LOG_IS_PAGELESS_RCVINDEX(RCVI) \
    (((RCVI) == RVBT_MVCC_INCREMENTS_UPD) \
     || ((RCVI) == RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT) \
+    || ((RCVI) == RVBT_2PC_UNIQUE_STATS) \
     || ((RCVI) == RVBT_NO_LOGGING_INDEX_DURABLE) \
     || ((RCVI) == RVBT_NO_LOGGING_INDEX_COMMITTED) \
     || ((RCVI) == RVBT_REMOVE_UNIQUE_STATS) \
@@ -221,6 +222,9 @@ static const int LOG_REC_UNDO_MAX_ATTEMPTS = 3;
 /* true: Skip logging, false: Don't skip logging */
 static bool log_No_logging = false;
 
+/* the checkpoint at the end of restart recovery did not complete: log_run_deferred_restart_checkpoint () runs it */
+static bool log_Restart_chkpt_deferred = false;
+
 #define LOG_TDES_LAST_SYSOP(tdes) (&(tdes)->topops.stack[(tdes)->topops.last])
 #define LOG_TDES_LAST_SYSOP_PARENT_LSA(tdes) (&LOG_TDES_LAST_SYSOP(tdes)->lastparent_lsa)
 #define LOG_TDES_LAST_SYSOP_POSP_LSA(tdes) (&LOG_TDES_LAST_SYSOP(tdes)->posp_lsa)
@@ -243,6 +247,8 @@ static int log_abort_by_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 #endif /* SERVER_MODE */
 static LOG_LSA *log_get_savepoint_lsa (THREAD_ENTRY * thread_p, const char *savept_name, LOG_TDES * tdes,
 				       LOG_LSA * savept_lsa);
+static int log_append_undo_crumbs_internal (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
+					    int num_crumbs, const LOG_CRUMB * crumbs, MVCCID explicit_mvccid);
 static bool log_can_skip_undo_logging (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const LOG_TDES * tdes,
 				       LOG_DATA_ADDR * addr);
 static bool log_can_skip_redo_logging (LOG_RCVINDEX rcvindex, const LOG_TDES * ignore_tdes, LOG_DATA_ADDR * addr);
@@ -255,6 +261,8 @@ static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES *
 static void log_append_sysop_end (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_REC_SYSOP_END * sysop_end,
 				  int data_size, const char *data);
 static void log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit, int with_lock);
+static void log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
+						   const void *data, TDE_ALGORITHM tde_algo);
 static void log_append_repl_info_with_lock (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_commit);
 static void log_append_repl_info_and_commit_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * commit_lsa);
 static void log_append_donetime_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * eot_lsa,
@@ -523,6 +531,8 @@ log_to_string (LOG_RECTYPE type)
       return "LOG_DUMMY_HA_SERVER_STATE";
     case LOG_DUMMY_OVF_RECORD:
       return "LOG_DUMMY_OVF_RECORD";
+    case LOG_DUMMY_OOS_RECORD:
+      return "LOG_DUMMY_OOS_RECORD";
     case LOG_DUMMY_GENERIC:
       return "LOG_DUMMY_GENERIC";
     case LOG_SUPPLEMENTAL_INFO:
@@ -632,6 +642,21 @@ LOG_LSA
 log_get_append_lsa (void)
 {
   return log_Gl.hdr.append_lsa;
+}
+
+/*
+ * log_get_prior_lsa - copy the LSA the next appended record will receive (the log end as appenders see it)
+ *
+ * return: nothing
+ *
+ *   lsa_out(out): receives log_Gl.prior_info.prior_lsa
+ */
+void
+log_get_prior_lsa (LOG_LSA * lsa_out)
+{
+  log_Gl.prior_info.prior_lsa_mutex.lock ();
+  *lsa_out = log_Gl.prior_info.prior_lsa.load ();
+  log_Gl.prior_info.prior_lsa_mutex.unlock ();
 }
 
 /*
@@ -1111,6 +1136,55 @@ log_initialize (THREAD_ENTRY * thread_p, const char *db_fullname, const char *lo
 }
 
 /*
+ * log_run_deferred_restart_checkpoint () - run the checkpoint that restart recovery could not complete
+ *
+ * Note: that checkpoint fails while recovery's bestspace feedback is pending, because nothing is logged before the log
+ *	 restart. The boot runs it before the server registers with the master, so the redo point moves before a crash
+ *	 could redo the same range again. A failure leaves the next checkpoint due at once.
+ */
+void
+log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p)
+{
+  struct timeval start, end;
+  INT64 msec;
+  bool done;
+  char text[192];
+
+  if (!log_Restart_chkpt_deferred)
+    {
+      return;
+    }
+  log_Restart_chkpt_deferred = false;
+  assert (LOG_ISRESTARTED ());
+
+  /* a failed checkpoint's error and the line below go to the server error log; the caller's error is kept */
+  er_stack_push ();
+  gettimeofday (&start, NULL);
+  done = (logpb_checkpoint (thread_p) != NULL_PAGEID);
+  gettimeofday (&end, NULL);
+  msec = (end.tv_sec - start.tv_sec) * 1000LL + (end.tv_usec - start.tv_usec) / 1000;
+
+  if (done)
+    {
+      snprintf (text, sizeof (text),
+		"the checkpoint deferred at the end of restart recovery completed during the boot in %lld ms",
+		(long long) msec);
+    }
+  else
+    {
+      /* due at once even when only a paused heap made it fail, which logpb_checkpoint () leaves to the interval */
+      LOG_CS_ENTER (thread_p);
+      log_Gl.run_nxchkpt_atpageid = log_Gl.hdr.append_lsa.load ().pageid;
+      LOG_CS_EXIT (thread_p);
+      snprintf (text, sizeof (text),
+		"the checkpoint deferred at the end of restart recovery failed again during the boot (%lld ms): "
+		"the next checkpoint is due at once", (long long) msec);
+    }
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EMERGENCY_ERROR, 1, text);
+  er_stack_pop ();
+}
+
+/*
  * log_initialize_internal -
  *
  * return:
@@ -1135,6 +1209,9 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
   int i;
   int error_code = NO_ERROR;
   time_t *stopat = (r_args) ? &r_args->stopat : NULL;
+
+  /* an SA mode process can restart a database more than once */
+  log_Restart_chkpt_deferred = false;
 
 #if !defined (NDEBUG)
   /* Make sure that the recovery function array is synchronized.. */
@@ -1429,11 +1506,37 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       init_emergency = true;
     }
 
+  if (log_Gl.hdr.is_restore_incomplete != 0 && ismedia_crash == false && init_emergency == false)
+    {
+      /* The volumes hold a backup with at most part of the log replayed, and the log goes on past them. A restart
+       * would not run a media recovery and would lose the committed work that the log holds. */
+      logtb_undefine_trantable (thread_p);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RESTORE_INCOMPLETE, 1, db_fullname);
+      error_code = ER_LOG_RESTORE_INCOMPLETE;
+      goto error;
+    }
+
   /*
    * Was the database system shut down or was it involved in a crash ?
    */
   if (init_emergency == false && (log_Gl.hdr.is_shutdown == false || ismedia_crash == true))
     {
+      if (ismedia_crash == true)
+	{
+	  /* Until this recovery ends, the restored volumes do not match the log. The header in memory keeps the mark
+	   * too, so that an active log that the recovery makes when there is none gets it. */
+	  log_Gl.hdr.is_restore_incomplete = 1;
+	  if (log_Gl.append.vdes != NULL_VOLDES)
+	    {
+	      error_code = logpb_mark_restore_incomplete (thread_p, log_Gl.append.vdes, log_Name_active);
+	      if (error_code != NO_ERROR)
+		{
+		  logtb_undefine_trantable (thread_p);
+		  goto error;
+		}
+	    }
+	}
+
       /*
        * System was involved in a crash.
        * Execute the recovery process
@@ -1446,7 +1549,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
        * If recovery is not being performed, these daemons will run after completing the log_initialize () */
       BO_ENABLE_FLUSH_DAEMONS ();
 #endif /* SERVER_MODE */
-      log_recovery (thread_p, ismedia_crash, stopat);
+
+      log_Restart_chkpt_deferred = !log_recovery (thread_p, ismedia_crash, stopat);
     }
   else
     {
@@ -2234,7 +2338,7 @@ log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -2305,6 +2409,11 @@ log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_
 	  LSA_COPY (&tdes->repl_insert_lsa, &tdes->tail_lsa);
 	  assert (tdes->is_active_worker_transaction ());
 	}
+      else if (rcvindex == RVOOS_INSERT && !tdes->oos_suppress_insert_lsa_queueing)
+	{
+	  tdes->oos_insert_lsa_queue.push (tdes->tail_lsa);
+	  assert (tdes->is_active_worker_transaction ());
+	}
     }
 }
 
@@ -2323,6 +2432,49 @@ void
 log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr, int num_crumbs,
 			const LOG_CRUMB * crumbs)
 {
+  (void) log_append_undo_crumbs_internal (thread_p, rcvindex, addr, num_crumbs, crumbs, MVCCID_NULL);
+}
+
+/*
+ * log_append_mvcc_undo_data_with_mvccid - log an MVCC undo record under a given MVCCID
+ *
+ * return: NO_ERROR, or an error code when the record could not be appended
+ *
+ *   rcvindex(in): Index to recovery function; an MVCC operation
+ *   addr(in): Address of data; vfid names the file vacuum checks for a drop
+ *   length(in): Length of undo data
+ *   data(in): Undo data
+ *   mvccid(in): MVCCID the record carries
+ *
+ * NOTE: For a record appended after its transaction completed its MVCC info, e.g. by a commit postpone.
+ *       Vacuum reads the record once mvccid precedes every active snapshot (RVOOS_NOTIFY_VACUUM).
+ */
+int
+log_append_mvcc_undo_data_with_mvccid (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
+				       int length, const void *data, MVCCID mvccid)
+{
+  LOG_CRUMB undo_crumb;
+
+  assert (LOG_IS_MVCC_OPERATION (rcvindex));
+  assert (MVCCID_IS_VALID (mvccid));
+  assert (0 <= length);
+  assert (0 == length || data != NULL);
+
+  undo_crumb.data = data;
+  undo_crumb.length = length;
+
+  return log_append_undo_crumbs_internal (thread_p, rcvindex, addr, 1, &undo_crumb, mvccid);
+}
+
+/*
+ * log_append_undo_crumbs_internal - append an undo record; see log_append_undo_crumbs
+ *
+ * return: NO_ERROR, also when no record is needed, or an error code when the record could not be appended
+ */
+static int
+log_append_undo_crumbs_internal (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
+				 int num_crumbs, const LOG_CRUMB * crumbs, MVCCID explicit_mvccid)
+{
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
   int error_code = NO_ERROR;
@@ -2334,7 +2486,7 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
   if (RV_fun[rcvindex].undofun == NULL)
     {
       assert (false);
-      return;
+      return ER_FAILED;
     }
 #endif /* CUBRID_DEBUG */
 
@@ -2346,7 +2498,7 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
 	{
 	  log_skip_logging (thread_p, addr);
 	}
-      return;
+      return NO_ERROR;
     }
 
   /* Find transaction descriptor for current logging transaction */
@@ -2356,20 +2508,20 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
       error_code = ER_LOG_UNKNOWN_TRANINDEX;
-      return;
+      return error_code;
     }
 
   /*
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
        * in the process of aborting.
        */
-      return;
+      return NO_ERROR;
     }
 
   /*
@@ -2379,18 +2531,20 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
     {
       /* undo logging is ignored at this point */
       ;				/* NO-OP */
-      return;
+      return NO_ERROR;
     }
 
   /*
    * NOW do the UNDO ...
    */
 
-  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, addr, num_crumbs, crumbs, 0, NULL);
+  node = prior_lsa_alloc_and_copy_crumbs (thread_p, rectype, rcvindex, addr, num_crumbs, crumbs, 0, NULL,
+					  explicit_mvccid);
   if (node == NULL)
     {
       assert (false);
-      return;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
     }
 
   if (LOG_MAY_CONTAIN_USER_DATA (rcvindex))
@@ -2416,7 +2570,8 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
 	  if (prior_set_tde_encrypted (node, rcvindex) != NO_ERROR)
 	    {
 	      assert (false);
-	      return;
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
 	    }
 	}
     }
@@ -2428,13 +2583,16 @@ log_append_undo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
       if (pgbuf_set_lsa (thread_p, addr->pgptr, &start_lsa) == NULL)
 	{
 	  assert (false);
-	  return;
+	  ASSERT_ERROR_AND_SET (error_code);
+	  return error_code;
 	}
     }
   if (addr->pgptr != NULL && LOG_IS_MVCC_OPERATION (rcvindex))
     {
       pgbuf_notify_vacuum_follows (thread_p, addr->pgptr);
     }
+
+  return NO_ERROR;
 }
 
 /*
@@ -2519,7 +2677,7 @@ log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -2579,6 +2737,11 @@ log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
       else if (rcvindex == RVHF_INSERT || rcvindex == RVHF_MVCC_INSERT)
 	{
 	  LSA_COPY (&tdes->repl_insert_lsa, &tdes->tail_lsa);
+	  assert (tdes->is_active_worker_transaction ());
+	}
+      else if (rcvindex == RVOOS_INSERT && !tdes->oos_suppress_insert_lsa_queueing)
+	{
+	  tdes->oos_insert_lsa_queue.push (tdes->tail_lsa);
 	  assert (tdes->is_active_worker_transaction ());
 	}
     }
@@ -2790,7 +2953,7 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
    * If we are not in a top system operation, the transaction is unactive, and
    * the transaction is not in the process of been aborted, we do nothing.
    */
-  if (tdes->topops.last < 0 && !LOG_ISTRAN_ACTIVE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
+  if (tdes->topops.last < 0 && !LOG_ISTRAN_LOGGABLE (tdes) && !LOG_ISTRAN_ABORTED (tdes))
     {
       /*
        * We do not log anything when the transaction is unactive and it is not
@@ -2812,7 +2975,7 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
 /*
  * log_append_postpone - Log postpone after data, for redo
  *
- * return: nothing
+ * return: NO_ERROR, or an error code when the postpone record could not be appended
  *
  *   rcvindex(in): Index to recovery function
  *   addr(in): Index to recovery function
@@ -2824,7 +2987,7 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
  *              This distinction is needed due to log sequence number in the
  *              log and the data pages which are used to avoid redos.
  */
-void
+int
 log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr, int length, const void *data)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
@@ -2844,12 +3007,12 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
        */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_POSTPONE_INTERFACE, 0);
       error_code = ER_LOG_POSTPONE_INTERFACE;
-      return;
+      return error_code;
     }
   if (RV_fun[rcvindex].redofun == NULL)
     {
       assert (false);
-      return;
+      return ER_FAILED;
     }
 #endif /* CUBRID_DEBUG */
 
@@ -2869,7 +3032,7 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
 
       LOG_FLUSH_LOGGING_HAS_BEEN_SKIPPED (thread_p);
       log_skip_logging (thread_p, addr);
-      return;
+      return NO_ERROR;
     }
 
   /* Find transaction descriptor for current logging transaction */
@@ -2879,7 +3042,7 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
       error_code = ER_LOG_UNKNOWN_TRANINDEX;
-      return;
+      return error_code;
     }
 
   skipredo = log_can_skip_redo_logging (rcvindex, tdes, addr);
@@ -2901,7 +3064,7 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
 	  log_append_redo_data (thread_p, rcvindex, addr, length, data);
 	}
 
-      return;
+      return NO_ERROR;
     }
 
   /*
@@ -2919,7 +3082,8 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_POSTPONE, rcvindex, addr, 0, NULL, length, (char *) data);
   if (node == NULL)
     {
-      return;
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
     }
 
   if (LOG_MAY_CONTAIN_USER_DATA (rcvindex))
@@ -2929,7 +3093,8 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
 	  if (prior_set_tde_encrypted (node, rcvindex) != NO_ERROR)
 	    {
 	      assert (false);
-	      return;
+	      ASSERT_ERROR_AND_SET (error_code);
+	      return error_code;
 	    }
 	}
     }
@@ -2958,6 +3123,8 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
    * Note: The lsa of the page is not set for postpone log records since
    * the change has not been done (has been postpone) to the page.
    */
+
+  return NO_ERROR;
 }
 
 /*
@@ -4198,6 +4365,31 @@ log_sysop_abort (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * log_sysop_abort_and_defer_wake () - log_sysop_abort () for a system operation whose changes may carry the
+ *				        transaction's MVCCID
+ *
+ * return	  : Void.
+ * thread_p (in)  : Thread entry.
+ * start_lsa (in) : The transaction's tail LSA when the operation started.
+ *
+ * Note: when the operation logged anything, its undo may have erased stamps other writers wait on, so their wake
+ *	 is deferred as after a rollback to a savepoint (lock_deferred_wake_mark ()).
+ */
+void
+log_sysop_abort_and_defer_wake (THREAD_ENTRY * thread_p, const LOG_LSA * start_lsa)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  /* before the abort appends its own records */
+  bool logged = tdes != NULL && LSA_LT (start_lsa, &tdes->tail_lsa);
+
+  log_sysop_abort (thread_p);
+  if (logged)
+    {
+      lock_deferred_wake_mark (thread_p, tdes->tran_index);
+    }
+}
+
+/*
  * log_sysop_attach_to_outer () - Attach system operation to its immediate parent (another system operation or, if this
  *				  is top system operation, to transaction descriptor).
  *
@@ -4671,6 +4863,10 @@ log_append_repl_info_internal (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is
     {
       tdes->append_repl_recidx = 0;
     }
+#if !defined (NDEBUG)
+  /* no OOS item is written apart from its row */
+  repl_assert_oos_items_follow_row (tdes, tdes->append_repl_recidx, false);
+#endif
 
   /* there is any replication info */
   while (tdes->append_repl_recidx < tdes->cur_repl_record)
@@ -4946,6 +5142,24 @@ log_append_abort_log (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * abort_
 void
 log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length, const void *data)
 {
+  log_append_supplemental_info_internal (thread_p, rec_type, length, data, TDE_ALGORITHM_NONE);
+}
+
+/*
+ * log_append_supplemental_info_internal - append supplemental log record
+ *
+ * return: nothing
+ *
+ *   rec_type (in): type of supplemental log record .
+ *   length (in) : length of supplemental data length.
+ *   data (in) : supplemental data
+ *   tde_algo (in) : TDE algorithm of the table the data comes from. The log record is encrypted unless it is
+ *                   TDE_ALGORITHM_NONE.
+ */
+static void
+log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_type, int length,
+				       const void *data, TDE_ALGORITHM tde_algo)
+{
   assert (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) > 0);
 
   LOG_PRIOR_NODE *node;
@@ -4982,6 +5196,15 @@ log_append_supplemental_info (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_t
   if (node == NULL)
     {
       return;
+    }
+
+  if (tde_algo != TDE_ALGORITHM_NONE)
+    {
+      if (prior_set_tde_encrypted (node, RV_NOT_DEFINED) != NO_ERROR)
+	{
+	  assert (false);
+	  return;
+	}
     }
 
   supplement = (LOG_REC_SUPPLEMENT *) node->data_header;
@@ -5053,8 +5276,16 @@ log_append_supplemental_lsa (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_TYPE rec_ty
   return NO_ERROR;
 }
 
+/*
+ * log_append_supplemental_undo_record - append the image of a record as a supplemental log record
+ *
+ * return: error code
+ *
+ *   undo_recdes (in) : record image
+ *   tde_algo (in) : TDE algorithm of the heap page the record comes from
+ */
 int
-log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes)
+log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recdes, TDE_ALGORITHM tde_algo)
 {
   assert (undo_recdes != NULL);
   assert (prm_get_integer_value (PRM_ID_SUPPLEMENTAL_LOG) > 0);
@@ -5071,7 +5302,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
   memcpy (data, &undo_recdes->type, sizeof (undo_recdes->type));
   memcpy (data + sizeof (undo_recdes->type), undo_recdes->data, undo_recdes->length);
 
-  log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_UNDO_RECORD, length, data);
+  log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_UNDO_RECORD, length, data, tde_algo);
 
   free_and_init (data);
 
@@ -5302,14 +5533,6 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 
       log_tran_do_postpone (thread_p, tdes);
 
-      /* The files created by this transaction are not new files any longer. Close any query cursors at this moment
-       * too. */
-      if (tdes->first_save_entry != NULL)
-	{
-	  spage_free_saved_spaces (thread_p, tdes->first_save_entry);
-	  tdes->first_save_entry = NULL;
-	}
-
       log_cleanup_modified_class_list (thread_p, tdes, NULL, true, false);
 
       if (is_local_tran)
@@ -5331,9 +5554,22 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	      log_append_commit_log (thread_p, tdes, &commit_lsa);
 	    }
 
+	  /* Release the space saved for undo only after the commit log is appended. A log that reuses the space after
+	   * this point has a larger LSA than the commit log, so it cannot reach the disk without the commit log, and
+	   * restart recovery does not undo this transaction after the space is reused. */
+	  if (tdes->first_save_entry != NULL)
+	    {
+	      spage_free_saved_spaces (thread_p, tdes->first_save_entry);
+	      tdes->first_save_entry = NULL;
+	    }
+
 	  if (retain_lock != true)
 	    {
 	      lock_unlock_all (thread_p);
+	    }
+	  else
+	    {
+	      lock_deferred_wake_clear (thread_p, tdes->tran_index);
 	    }
 
 	  /* Flush commit log and change the transaction state. */
@@ -5341,7 +5577,16 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 	}
       else
 	{
-	  /* Postpone appending replication and commit log and releasing locks to log_complete_for_2pc. */
+	  /* Postpone appending replication and commit log and releasing locks to log_complete_for_2pc.
+	   * The commit decision is already in the log: log_2pc_append_decision appended it, or restart recovery read it
+	   * from the log (and then there is no saved space). A log that reuses the space after this point has a larger
+	   * LSA than the decision, so it cannot reach the disk without the decision even when log_async_commit does not
+	   * wait for the flush. So the saved space can be released. */
+	  if (tdes->first_save_entry != NULL)
+	    {
+	      spage_free_saved_spaces (thread_p, tdes->first_save_entry);
+	      tdes->first_save_entry = NULL;
+	    }
 	}
     }
   else
@@ -5362,6 +5607,10 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
       if (retain_lock != true)
 	{
 	  lock_unlock_all (thread_p);
+	}
+      else
+	{
+	  lock_deferred_wake_clear (thread_p, tdes->tran_index);
 	}
 
       tdes->state = TRAN_UNACTIVE_COMMITTED;
@@ -5743,6 +5992,11 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
    * get undefined and cannot get call by the user any longer.
    */
   LSA_COPY (&tdes->savept_lsa, savept_lsa);
+
+  /* the undo may have removed stamps others wait on: they read again after our next row write, or hand us a row we
+   * come back to before that */
+  lock_deferred_wake_mark (thread_p, tdes->tran_index);
+
   return TRAN_UNACTIVE_ABORTED;
 }
 
@@ -6736,6 +6990,18 @@ log_dump_record_replication (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * l
       type = "RVREPL_DATA_DELETE";
       dump_function = log_repl_data_dump;
       break;
+    case RVREPL_OOS_INSERT:
+      type = "RVREPL_OOS_INSERT";
+      dump_function = log_repl_data_dump;
+      break;
+    case RVREPL_DUMMY_OOS_RECORD:
+      type = "RVREPL_DUMMY_OOS_RECORD";
+      dump_function = log_repl_data_dump;
+      break;
+    case RVREPL_OOS_REUSE:
+      type = "RVREPL_OOS_REUSE";
+      dump_function = log_repl_data_dump;
+      break;
     default:
       type = "RVREPL_SCHEMA";
       dump_function = log_repl_schema_dump;
@@ -7158,6 +7424,7 @@ log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RECTYPE record_type
     case LOG_DUMMY_HEAD_POSTPONE:
     case LOG_DUMMY_CRASH_RECOVERY:
     case LOG_DUMMY_OVF_RECORD:
+    case LOG_DUMMY_OOS_RECORD:
     case LOG_DUMMY_GENERIC:
       fprintf (out_fp, "\n");
       /* That is all for this kind of log record */
@@ -7699,6 +7966,12 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
       free_and_init (area);
     }
 
+  /* an undone heap change frees or takes space: tell the bestspace map while the page is still latched */
+  if (rcv->pgptr != NULL && heap_bestspace_is_heap_rcvindex (rcvindex))
+    {
+      heap_bestspace_feedback (thread_p, NULL, rcv->pgptr);
+    }
+
   if (rcv->pgptr != NULL)
     {
       pgbuf_unfix (thread_p, rcv->pgptr);
@@ -8073,6 +8346,7 @@ log_rollback (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * upto_lsa
 	    case LOG_SYSOP_ATOMIC_START:
 	    case LOG_DUMMY_HA_SERVER_STATE:
 	    case LOG_DUMMY_OVF_RECORD:
+	    case LOG_DUMMY_OOS_RECORD:
 	    case LOG_DUMMY_GENERIC:
 	    case LOG_SUPPLEMENTAL_INFO:
 	      break;
@@ -8396,7 +8670,10 @@ log_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postp
 	  nxtop_count--;
 	  nxtop_range = &(nxtop_stack[nxtop_count]);
 
-	  if (LSA_LT (&start_seek_lsa, &(nxtop_range->start_lsa)))
+	  /* The range starts at the system operation's last parent, the record just before the operation, which
+	   * belongs to the outer level. A postpone at that LSA, such as one appended right before the system
+	   * operation started, must run here, so equality is not inside the range. */
+	  if (LSA_LE (&start_seek_lsa, &(nxtop_range->start_lsa)))
 	    {
 	      end_seek_lsa = &(nxtop_range->start_lsa);
 	      LSA_COPY (&next_start_seek_lsa, &(nxtop_range->end_lsa));
@@ -8505,6 +8782,7 @@ log_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postp
 		    case LOG_SYSOP_ATOMIC_START:
 		    case LOG_DUMMY_HA_SERVER_STATE:
 		    case LOG_DUMMY_OVF_RECORD:
+		    case LOG_DUMMY_OOS_RECORD:
 		    case LOG_DUMMY_GENERIC:
 		    case LOG_SUPPLEMENTAL_INFO:
 		      break;
@@ -12300,6 +12578,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 	    LOG_READ_ADD_ALIGN (thread_p, sizeof (*undoredo), &process_lsa, log_page_p);
 
+	    //TODO : Additional handling for OOS columns in CDC will be needed later.
 	    if (rcvindex == RVHF_INSERT || rcvindex == RVHF_INSERT_NEWHOME)
 	      {
 		if (ZIP_CHECK (redo_length))
@@ -12832,8 +13111,11 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
 
       LSA_COPY (&prev_lsa, &current_log_record->prev_tranlsa);
 
-      if (current_log_record->trid != trid || current_log_record->type == LOG_DUMMY_OVF_RECORD)
+      if (current_log_record->trid != trid || current_log_record->type == LOG_DUMMY_OVF_RECORD
+	  || current_log_record->type == LOG_DUMMY_OOS_RECORD)
 	{
+	  /* TODO: add CDC support for rebuilding multi-chunk OOS records after a LOG_DUMMY_OOS_RECORD marker. */
+
 	  if (!is_redo && current_log_record->type == LOG_DUMMY_OVF_RECORD)
 	    {
 	      /*get one more */
@@ -13925,7 +14207,8 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
   dcl_entry->log_info = (char *) malloc (dcl_entry->length);
   if (dcl_entry->log_info == NULL)
     {
-      cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry", trid, user, dcl_type);
+      cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry (trid:%d, "
+	       "transaction user:%s, dcl type:%d)", trid, user, dcl_type);
 
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, dcl_entry->length);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15050,6 +15333,7 @@ cdc_find_user_oid (THREAD_ENTRY * thread_p, const char *user_name, OID * user_oi
  *   password_oid (in)  : oid held by db_user.password (a real password object)
  *   password (out)     : the stored string, which is already encrypted
  *   password_size (in) : size of the output buffer
+ *   snapshot (in)      : the snapshot the account was read under
  *
  * The caller only reaches here when db_user.password holds an object, so a
  * failure to read that object is a genuine error, not a passwordless account:
@@ -15058,10 +15342,12 @@ cdc_find_user_oid (THREAD_ENTRY * thread_p, const char *user_name, OID * user_oi
  * challenge with a hash of the public nonce alone.
  */
 static bool
-cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, char *password, int password_size)
+cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, char *password, int password_size,
+			  MVCC_SNAPSHOT * snapshot)
 {
   HEAP_SCANCACHE scan;
-  RECDES recdes;
+  /* no area of its own: a version read from the log is copied into the area of the scan cache */
+  RECDES recdes = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info;
   OID class_oid;
   DB_VALUE *value;
@@ -15091,9 +15377,10 @@ cdc_read_password_string (THREAD_ENTRY * thread_p, const OID * password_oid, cha
   scan_started = true;
   /* read the committed version only: without a snapshot the latest version is
    * returned, which may be an uncommitted change of another transaction */
-  scan.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+  scan.mvcc_snapshot = snapshot;
 
-  if (heap_get_visible_version (thread_p, password_oid, &class_oid, &recdes, &scan, PEEK, NULL_CHN) != S_SUCCESS)
+  if (heap_get_visible_version (thread_p, password_oid, &class_oid, &recdes, &scan, PEEK, NULL_CHN,
+				HEAP_RECDES_DONT_CONSUME_RAW_BYTES) != S_SUCCESS)
     {
       goto end;
     }
@@ -15197,12 +15484,14 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
 		    bool * is_dba_group, bool * is_loginable)
 {
   HEAP_SCANCACHE scan;
-  RECDES recdes;
+  /* no area of its own: a version read from the log is copied into the area of the scan cache */
+  RECDES recdes = RECDES_INITIALIZER;
   HEAP_CACHE_ATTRINFO attr_info;
+  MVCC_SNAPSHOT account_snapshot;
   DB_VALUE *value;
   OID user_oid, dba_oid;
   int saved_tran_index = thread_p->tran_index;
-  bool dba_found, borrowed_tran = false;
+  bool dba_found, borrowed_tran = false, holds_vacuum = false;
   bool scan_started = false, attrinfo_started = false;
   int result = ER_FAILED;
 
@@ -15249,10 +15538,14 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
     }
   scan_started = true;
   /* decide on the committed account only: without a snapshot the latest version
-   * is returned, which may be an uncommitted change of another transaction */
-  scan.mvcc_snapshot = logtb_get_mvcc_snapshot (thread_p);
+   * is returned, which may be an uncommitted change of another transaction. The
+   * snapshot is built for this lookup alone, not taken from the caller's
+   * transaction: a password or group change committed after that transaction's
+   * snapshot is seen, and the lookup does not fix the snapshot its statements see */
+  scan.mvcc_snapshot = logtb_get_catalog_read_snapshot (thread_p, &account_snapshot, &holds_vacuum);
 
-  if (heap_get_visible_version (thread_p, &user_oid, oid_User_class_oid, &recdes, &scan, PEEK, NULL_CHN) != S_SUCCESS)
+  if (heap_get_visible_version (thread_p, &user_oid, oid_User_class_oid, &recdes, &scan, PEEK, NULL_CHN,
+				HEAP_RECDES_DONT_CONSUME_RAW_BYTES) != S_SUCCESS)
     {
       goto end;
     }
@@ -15289,7 +15582,7 @@ cdc_find_user_info (THREAD_ENTRY * thread_p, const char *user_name, char *passwo
   value = heap_attrinfo_access (cdc_User_attr_password, &attr_info);
   if (value != NULL && !DB_IS_NULL (value) && DB_VALUE_TYPE (value) == DB_TYPE_OID)
     {
-      if (!cdc_read_password_string (thread_p, db_get_oid (value), password, password_size))
+      if (!cdc_read_password_string (thread_p, db_get_oid (value), password, password_size, scan.mvcc_snapshot))
 	{
 	  /* the account has a password but it could not be read -- fail closed */
 	  *is_dba_group = false;
@@ -15316,6 +15609,10 @@ end:
   if (scan_started)
     {
       (void) heap_scancache_end (thread_p, &scan);
+    }
+  if (holds_vacuum)
+    {
+      logtb_release_catalog_read_snapshot (thread_p, &account_snapshot);
     }
   if (borrowed_tran)
     {

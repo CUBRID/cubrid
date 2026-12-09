@@ -375,7 +375,7 @@ atom
     ;
 
 record_field
-    : record=identifier '.' field=identifier
+    : COLON? record=identifier '.' field=identifier
     ;
 
 function_call

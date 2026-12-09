@@ -695,6 +695,9 @@ pt_bind_parameter (PARSER_CONTEXT * parser, PT_NODE * parameter)
   db_val = pt_find_value_of_label (name);
   if (db_val)			/* parameter found, resolve to its matching DB_VALUE */
     {
+      /* the compilation takes in the label's value as a constant, as for a :name parameter */
+      parser->flag.has_interpreter_parameter = 1;
+
       /* create a PT_VALUE image of the matching DB_VALUE */
 
       /* If type is object type, the referenced object may not exist. We need to first check its existence, then we
@@ -1215,7 +1218,10 @@ pt_bind_spec_attrs (PARSER_CONTEXT * parser, PT_NODE * spec)
     {
       /* tag it as resolved */
       col->info.name.spec_id = spec->info.spec.id;
-      col->info.name.meta_class = PT_NORMAL;
+      if (col->info.name.meta_class != PT_OID_ATTR)
+	{
+	  col->info.name.meta_class = PT_NORMAL;
+	}
     }
 }
 
@@ -4289,6 +4295,12 @@ pt_find_name_in_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * name)
       assert (PT_SPEC_IS_CTE (spec) || PT_SPEC_IS_DERIVED (spec));
       col = pt_is_on_list (parser, name, spec->info.spec.as_attr_list);
 
+      if (col != NULL && PT_NAME_INFO_IS_FLAGED (col, PT_NAME_INFO_DBLINK_PLACEHOLDER))
+	{
+	  /* not a column of the remote table */
+	  col = NULL;
+	}
+
       if (col != NULL && col->flag.is_remote_invisible_column && (spec->info.spec.flag & PT_SPEC_FLAG_DUMMY_REMOVED))
 	{
 	  /* dummy spec from subquery cannot see invisible columns - the subquery projected
@@ -5587,7 +5599,10 @@ pt_remake_dblink_select_list (PARSER_CONTEXT * parser, PT_SPEC_INFO * class_spec
 	  goto error_exit;
 	}
 
+      /* the spec needs a column for the row the remote "SELECT 1" returns, and it has to keep a name: a view stores
+       * it in the column list of its DBLINK () spec. The flag keeps a name of the statement from binding to it. */
       id_node->info.name.original = "c";
+      PT_NAME_INFO_SET_FLAG (id_node, PT_NAME_INFO_DBLINK_PLACEHOLDER);
       if ((dblink_table->cols = pt_mk_attr_def_node (parser, id_node, NULL)) == NULL)
 	{
 	  error = ER_DBLINK;
@@ -8415,7 +8430,7 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE *spec = NULL;
   PT_NODE *entity_name = NULL;
   PT_NODE *attr_list = NULL, *attr = NULL;
-  PT_NODE *value_clauses = NULL, *value_list = NULL;
+  PT_NODE *value_clauses = NULL;
   PT_NODE *crt_node = NULL;
   PT_NODE *rest_attrs = NULL, *rest_values = NULL;
   DB_OBJECT *db_obj = NULL;
@@ -8454,7 +8469,6 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
 
   value_clauses = statement->info.insert.value_clauses;
-  value_list = value_clauses->info.node_list.list;
   attr_list = statement->info.insert.attr_list;
   if (!attr_list)
     {
@@ -8576,8 +8590,9 @@ pt_resolve_vclass_args (PARSER_CONTEXT * parser, PT_NODE * statement)
     }
   if (is_subqery)
     {
-      statement->info.insert.value_clauses->info.node_list.list =
-	pt_append_query_select_list (parser, value_list, rest_values);
+      /* the insert gives these DEFAULTs to the last attributes itself: appended to the select list of the source, a
+       * value would become a part of what DISTINCT or a set operation compares */
+      statement->info.insert.default_values = rest_values;
     }
 
   return statement;
@@ -12978,6 +12993,11 @@ pt_print_pl_host_expr (PARSER_CONTEXT * parser, PT_NODE * node)
 	  assert (field->info.name.original);
 
 	  PARSER_VARCHAR *q = NULL;
+	  if (rec->info.name.meta_class == PT_PARAMETER)
+	    {
+	      /* keep the colon of :obj.qty. The PL/CSQL compiler tells a correlation name of a trigger by it */
+	      q = pt_append_nulstring (parser, q, ":");
+	    }
 	  q = pt_append_nulstring (parser, q, rec->info.name.original);
 	  q = pt_append_nulstring (parser, q, ".");
 	  q = pt_append_nulstring (parser, q, field->info.name.original);
@@ -13472,8 +13492,7 @@ pt_check_dblink_query (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 static PT_NODE *
 pt_dml_column_name_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  /* continue_walk is shared across the walk: reset it so the PT_LIST_WALK set on one
-   * node does not leak to its siblings */
+  /* every node is entered in PT_CONTINUE_WALK (parser_walk_tree ()); the mode is set below for this node only */
   *continue_walk = PT_CONTINUE_WALK;
 
   if (node->node_type == PT_SPEC)

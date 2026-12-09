@@ -48,6 +48,9 @@ extern PT_NODE *pt_semantic_quick_check_node (PARSER_CONTEXT * parser, PT_NODE *
 
 extern PT_NODE *pt_semantic_check (PARSER_CONTEXT * parser, PT_NODE * statement);
 
+extern void pt_mark_set_operations_stay_queries (PT_NODE * node);
+extern void pt_mark_view_query_stay_queries (PARSER_CONTEXT * parser, PT_NODE * query);
+
 extern PT_NODE *pt_invert (PARSER_CONTEXT * parser, PT_NODE * name_expr, PT_NODE * result);
 #if defined (ENABLE_UNUSED_FUNCTION)
 extern PT_NODE *pt_find_attr_def (const PT_NODE * attr_def_list, const PT_NODE * name);
@@ -74,6 +77,7 @@ extern bool pt_try_set_subquery_distinct (PARSER_CONTEXT * parser, PT_NODE * que
 extern STATEMENT_SET_FOLD pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node);
 
 extern PT_NODE *pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD fold_as);
+extern PT_NODE *pt_fold_union_unwrap (PARSER_CONTEXT * parser, PT_NODE * query);
 
 extern bool pt_compare_sort_spec_expr (PARSER_CONTEXT * parser, PT_NODE * expr1, PT_NODE * expr2);
 

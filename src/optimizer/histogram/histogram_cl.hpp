@@ -140,6 +140,8 @@ struct bind_term_memo
   PT_NODE *name[BIND_WATCH_MAX_TERMS];	/* the column node total_rows was read for */
   DB_VALUE *histogram[BIND_WATCH_MAX_TERMS];	/* ... and the histogram it carried */
   double total_rows[BIND_WATCH_MAX_TERMS];
+  UINT64 refresh_generation;	/* the statistics checks of this client the statement's histogram copies are up to
+				 * date with (bind_refresh_histograms ()); 0 = none yet */
 };
 typedef struct bind_term_memo BIND_TERM_MEMO;
 
@@ -149,6 +151,7 @@ struct bind_watch_state
   int terms;			/* recorded predicates; -1 = nothing recorded yet */
   int replans;			/* replans the hint has caused (observability) */
   UINT64 value_hash;		/* hash of the packed values the last check ran on; 0 = none yet */
+  INT64 value_hash_ms;		/* when that check ran (steady clock, milliseconds) */
   double rows[BIND_WATCH_MAX_TERMS];	/* rows each predicate was expected to scan */
   char name[BIND_WATCH_MAX_TERMS][BIND_WATCH_NAME_LEN];
 
@@ -224,6 +227,15 @@ bool histogram_bind_watch_check (PARSER_CONTEXT *parser, PT_NODE *statement, BIN
  * execution re-binds the same values. 0 when there are none. */
 UINT64 histogram_bind_value_hash (PARSER_CONTEXT *parser);
 
+/* are these the values of the statement's last check, and is that check recent enough to stand? Records the
+ * values and the time when not. */
+bool histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash);
+
+/* did the last histogram_bind_fingerprint () or histogram_bind_watch_check () of this thread stop because a
+ * statistics check ended the transaction (a deadlock victim, the server down)? Its false then is not "nothing
+ * here is priced": the error is left set and the statement must fail with it. */
+bool histogram_bind_check_aborted (void);
+
 /* store all collected per-column histograms into the catalog; returns the first error, if any. */
 int store_collected_histograms (MOP classop, HISTOGRAM_COLLECT *hc, bool with_fullscan);
 /* free everything owned by a HISTOGRAM_COLLECT and reset it. */
@@ -252,7 +264,7 @@ void histogram_get_group_size_selectivity (PT_NODE *attr, double min_rows, doubl
 bool histogram_get_total_rows (PT_NODE *lhs, double *total_rows);
 /* histogram utility functions */
 int db_get_histogram (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
-int db_get_histogram_committed (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
+int db_get_histogram_for_optimizer (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj);
 bool is_histogrammable_type (DB_TYPE type);
 int stats_get_histogram (MOP classop, HIST_STATS **histogram);
 int stats_free_histogram_and_init (HIST_STATS *histogram);
