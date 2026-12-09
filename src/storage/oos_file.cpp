@@ -1232,6 +1232,8 @@ oos_create_file_internal (THREAD_ENTRY *thread_p, FILE_DESCRIPTORS des, VFID &oo
 
   log_sysop_commit (thread_p);
 
+  /* a destroyed file with the same VFID may have left hints (CBRD-28578) */
+  (void) oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
   oos_reclaim_note_file_created (oos_vfid);
 
   oos_trace ("created OOS file {fileid=%d, volid=%d} with header page {pageid=%d}",
@@ -1289,6 +1291,22 @@ oos_remove_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
   file_postpone_destroy (thread_p, &oos_vfid);
 
   return NO_ERROR;
+}
+
+/*
+ * oos_bestspace_drop_file () - Forget the bestspace hints of an OOS file that is being destroyed.
+ *   file_destroy calls it after vacuum is notified of the drop, so no hint of the file can be added later
+ *   (CBRD-28578). Idempotent; does nothing when the cache does not exist.
+ */
+void
+oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
+{
+  if (oos_Bestspace == NULL)
+    {
+      return;
+    }
+
+  (void) oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
 }
 
 // ****************************************************************************
@@ -5057,6 +5075,18 @@ int
 bridge_oos_stats_del_bestspace_by_vfid (THREAD_ENTRY *thread_p, const VFID *vfid)
 {
   return oos_stats_del_bestspace_by_vfid (thread_p, vfid);
+}
+
+bool
+bridge_oos_stats_has_bestspace_for_vfid (const VFID *vfid)
+{
+  assert (oos_Bestspace != NULL);
+
+  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
+  const bool found = mht_get (oos_Bestspace->vfid_ht, vfid) != NULL;
+  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+
+  return found;
 }
 
 OOS_HDR_STATS *
