@@ -9621,8 +9621,8 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
       if (error_code == NO_ERROR && !LC_IS_FLUSH_OOS_ITEM (obj->operation))
 	{
 	  /* An OOS item is checked with the heap row that follows it: an error on an OOS item aborts the whole force
-	   * area, which applylogdb retries from the last commit forever, while an error on the heap row aborts only the
-	   * row's top operation, the OOS items before it included. */
+	   * area (exit_on_error), while an error on the heap row aborts only the row's top operation, the OOS items
+	   * before it included. */
 	  error_code = locator_repl_check_metadata (thread_p, &obj->class_oid, &key_value, metadata, metadata_length,
 						    &rkey_btid);
 	}
