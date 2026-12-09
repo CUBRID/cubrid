@@ -3678,6 +3678,11 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
 	      /* The error pgbuf_timed_sleep leaves when a page latch wait times out. */
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, 0, "", "", 0);
 	    }
+	  else if (injected == ER_PAGE_LATCH_TIMEDOUT)
+	    {
+	      /* The error pgbuf_allocate_bcb leaves when no page buffer is freed within the page latch timeout. */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PAGE_LATCH_TIMEDOUT, 2, NULL_VOLID, NULL_PAGEID);
+	    }
 	  else
 	    {
 	      /* Messages without arguments only: er_set reads one argument per format specification. */

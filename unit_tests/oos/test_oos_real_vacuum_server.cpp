@@ -2101,7 +2101,8 @@ TEST_F (OosRealVacuumUpdateNotify, CommittedUpdateReturnsThePageItsDroppedChainE
 //
 // QA saw a vacuum worker wait 300 seconds for a free page buffer in the reclaimer, get ER_CSS_PTHREAD_COND_TIMEDOUT
 // (-1123), and stop the server (LOG FATAL ERROR). Leaving the block unfinished reruns the reclaimer, which finishes
-// the linked prefix the failure left (ADR-0008 decision 3), just as restart recovery would.
+// the linked prefix the failure left (ADR-0008 decision 3), just as restart recovery would. That wait now reports
+// ER_PAGE_LATCH_TIMEDOUT (-836) instead (CBRD-28525).
 // ============================================================================
 class OosRealVacuumReclaimFault : public OosRealVacuumUpdateNotify
 {
@@ -2230,13 +2231,13 @@ TEST_F (OosRealVacuumReclaimFault, BufferWaitTimeoutDefersTheBlockAndTheRerunFin
 {
   std::vector<OID> old_chunks;
   OID new_oos_oid;
-  update_three_chunk_row_failing_after_tail (ER_CSS_PTHREAD_COND_TIMEDOUT, old_chunks, new_oos_oid);
+  update_three_chunk_row_failing_after_tail (ER_PAGE_LATCH_TIMEDOUT, old_chunks, new_oos_oid);
   ASSERT_FALSE (HasFatalFailure ());
 
   /* The failed run deleted only the tail; the head and the middle chunk go only in a rerun. */
   const bool reclaimed = wait_for_vacuum ([this, &old_chunks] { return all_chunks_gone (old_chunks); }, 60);
   const int deferrals = reclaim_deferrals ();
-  printf ("[CBRD-28377] -1123 in the notification reclaim: stops %d, deferrals %d, every chunk reclaimed %d\n",
+  printf ("[CBRD-28377] -836 in the notification reclaim: stops %d, deferrals %d, every chunk reclaimed %d\n",
 	  fail_stops.load (), deferrals, (int) reclaimed);
   fflush (stdout);
 

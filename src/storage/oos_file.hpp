@@ -343,9 +343,9 @@ extern void oos_test_reclaim_set_emptied_limit (std::size_t limit);
 extern std::size_t oos_test_reclaim_emptied_count (const VFID &oos_vfid);
 /* Reclaim intents (ADR-0008): the payload RVOOS_RECLAIM_POSTPONE and RVOOS_NOTIFY_VACUUM carry; a one-shot
  * failure of the reclaimer after it performed n_deletes more chunk deletes (0 fails before the next one, -1
- * disarms), with ER_GENERIC_ERROR or with error, which is ER_GENERIC_ERROR, ER_CSS_PTHREAD_COND_TIMEDOUT or
- * ER_LK_UNILATERALLY_ABORTED; and a hook that replaces the server stop of the fail-stop policy, so a test can
- * observe it (NULL restores the stop). */
+ * disarms), with ER_GENERIC_ERROR or with error, which is ER_GENERIC_ERROR, ER_CSS_PTHREAD_COND_TIMEDOUT,
+ * ER_PAGE_LATCH_TIMEDOUT or ER_LK_UNILATERALLY_ABORTED; and a hook that replaces the server stop of the fail-stop
+ * policy, so a test can observe it (NULL restores the stop). */
 extern std::vector<char> oos_test_make_reclaim_intent_payload (const VFID &oos_vfid,
     const std::vector<oos_chain_ref> &refs);
 /* The RVOOS_NOTIFY_VACUUM payload of an UPDATE that did not resolve the OOS file: vacuum looks it up from heap_hfid. */

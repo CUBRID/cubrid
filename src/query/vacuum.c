@@ -4107,8 +4107,8 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
     }
   else
     {
-      /* Shutdown, allocation failures and deferred OOS lookups and reclaims leave the block available for a later
-       * retry. */
+      /* Shutdown, allocation failures, timed-out page fixes and deferred OOS lookups and reclaims leave the block
+       * available for a later retry. */
       int error_level =
 #if defined (SERVER_MODE)
 	thread_p->shutdown ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;

@@ -345,14 +345,14 @@ TEST_F (OosReclaimTest, TimedOutWaitInTheReclaimOfACommittedIntentStillFailStops
   const OID owner = OID_INITIALIZER;
 
   oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
-  oos_test_fail_reclaim_after_chunk_deletes (1, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  oos_test_fail_reclaim_after_chunk_deletes (1, ER_PAGE_LATCH_TIMEDOUT);
 
   log_sysop_start (thread_p);
   ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test", {chunks[0]}), NO_ERROR);
   log_sysop_commit (thread_p);
 
   EXPECT_EQ (g_fail_stops, 1) << "a timed-out wait in a committed intent's reclaim must stop the server";
-  EXPECT_EQ (g_fail_stop_error, ER_CSS_PTHREAD_COND_TIMEDOUT);
+  EXPECT_EQ (g_fail_stop_error, ER_PAGE_LATCH_TIMEDOUT);
   er_clear ();
 
   /* What the stopped server leaves for restart recovery: a linked prefix from an intact head. */
