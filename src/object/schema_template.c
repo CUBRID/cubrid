@@ -78,7 +78,8 @@ static int smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAIN
 					   const int *attr_prefix_length, SM_FOREIGN_KEY_INFO * fk_info,
 					   char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
 					   SM_FUNCTION_INFO * function_index, const char *comment,
-					   SM_INDEX_STATUS index_status);
+					   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+					   const DB_DATETIME * updated_time);
 static int smt_set_attribute_orig_default_value (SM_ATTRIBUTE * att, DB_VALUE * new_orig_value,
 						 DB_DEFAULT_EXPR * default_expr);
 static int smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constraint_name,
@@ -1543,13 +1544,17 @@ smt_drop_constraint_from_property (SM_TEMPLATE * template_, const char *constrai
  *   filter_index(in):
  *   function_index(in)
  *   comment(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  */
 static int
 smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type, const char *constraint_name,
 				SM_ATTRIBUTE ** atts, const int *asc_desc, const int *attr_prefix_length,
 				SM_FOREIGN_KEY_INFO * fk_info, char *shared_cons_name, SM_PREDICATE_INFO * filter_index,
 				SM_FUNCTION_INFO * function_index, int options, const char *comment,
-				SM_INDEX_STATUS index_status)
+				SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+				const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   DB_VALUE cnstr_val, current_datetime;
@@ -1566,9 +1571,9 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
       goto end;
     }
 
-  if (db_sys_datetime (&current_datetime) != NO_ERROR)
+  error = db_get_statement_datetime (&current_datetime);
+  if (error != NO_ERROR)
     {
-      ERROR1 (error, ER_SM_CONSTRAINT_EXISTS, constraint_name);
       goto end;
     }
 
@@ -1589,6 +1594,8 @@ smt_add_constraint_to_property (SM_TEMPLATE * template_, SM_CONSTRAINT_TYPE type
   con.shared_cons_name = NULL;
   con.index_type = SM_BTREE_TYPE;
   con.options = options;
+  con.created_time = (created_time != NULL) ? *created_time : *db_get_datetime (&current_datetime);
+  con.updated_time = (updated_time != NULL) ? *updated_time : *db_get_datetime (&current_datetime);
 
   if (classobj_put_index (&template_->properties, &con, NULL, fk_info, shared_cons_name, true) != NO_ERROR)
     {
@@ -2178,12 +2185,16 @@ end:
  *   function_index(in): function index info
  *   comment(in): constraint comment
  *   index_status(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  */
 int
 smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name,
 		    const char **att_names, const int *asc_desc, const int *attrs_prefix_length, int class_attribute,
 		    SM_FOREIGN_KEY_INFO * fk_info, SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index,
-		    const char *comment, SM_INDEX_STATUS index_status)
+		    const char *comment, SM_INDEX_STATUS index_status, const DB_DATETIME * created_time,
+		    const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   SM_ATTRIBUTE **atts = NULL;
@@ -2407,7 +2418,8 @@ smt_add_constraint (SM_TEMPLATE * template_, DB_CONSTRAINT_TYPE constraint_type,
       /* Add the constraint. */
       error = smt_add_constraint_to_property (template_, SM_MAP_INDEX_ATTFLAG_TO_CONSTRAINT (constraint),
 					      constraint_name, atts, asc_desc, attrs_prefix_length, fk_info,
-					      shared_cons_name, filter_index, function_index, 0, comment, index_status);
+					      shared_cons_name, filter_index, function_index, 0, comment, index_status,
+					      created_time, updated_time);
       if (error != NO_ERROR)
 	{
 	  goto error_return;
@@ -2476,6 +2488,39 @@ error_return:
     }
 
   return (error);
+}
+
+/*
+ * smt_add_foreign_key() - Adds a foreign key constraint to a template.
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   template(in/out): schema template
+ *   constraint_name(in): constraint name
+ *   att_names(in): array of attribute names
+ *   ref_class(in): name of the referenced class
+ *   ref_attrs(in): array of the referenced attribute names
+ *   delete_action(in): ON DELETE action
+ *   update_action(in): ON UPDATE action
+ *   comment(in): constraint comment
+ *   created_time(in): created_time of the foreign key that this one replaces; NULL for a new foreign key
+ *   updated_time(in): updated_time of the foreign key that this one replaces; NULL for a new foreign key
+ */
+int
+smt_add_foreign_key (SM_TEMPLATE * template_, const char *constraint_name, const char **att_names,
+		     const char *ref_class, const char **ref_attrs, SM_FOREIGN_KEY_ACTION delete_action,
+		     SM_FOREIGN_KEY_ACTION update_action, const char *comment, const DB_DATETIME * created_time,
+		     const DB_DATETIME * updated_time)
+{
+  SM_FOREIGN_KEY_INFO fk_info;
+
+  fk_info.ref_class = ref_class;
+  fk_info.ref_attrs = ref_attrs;
+  fk_info.delete_action = delete_action;
+  fk_info.update_action = update_action;
+  fk_info.is_dropped = false;
+  fk_info.ref_match_option = SM_FK_MATCH_NONE;
+
+  return smt_add_constraint (template_, DB_CONSTRAINT_FOREIGN_KEY, constraint_name, att_names, NULL, NULL, 0,
+			     &fk_info, NULL, NULL, comment, SM_NORMAL_INDEX, created_time, updated_time);
 }
 
 /* TEMPLATE METHOD FUNCTIONS */

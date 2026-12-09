@@ -117,7 +117,8 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces"
+/* ends in '_' so that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
+#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm

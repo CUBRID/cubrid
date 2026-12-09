@@ -11429,6 +11429,12 @@ mr_lengthval_string_internal (DB_VALUE * value, int disk, int align)
   len = value->data.ch.medium.size;
   if (!str)
     {
+      if (disk != 0 && value->data.ch.info.is_max_string)
+	{
+	  /* A max string has no buffer, and mr_writeval_string_internal () writes it as the empty string. Count the
+	   * same bytes, or a list file column sized here is one string header short of what is written into it. */
+	  return (align == INT_ALIGNMENT) ? or_packed_varchar_length (0) : or_varchar_length (0);
+	}
       return 0;
     }
   if (len < 0)

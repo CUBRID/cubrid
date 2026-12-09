@@ -213,10 +213,11 @@ typedef enum
 
   RVHF_BESTSPACE_MAP_INIT = 146,
   RVHF_BESTSPACE_MAP_LINK = 147,
+  RVBT_2PC_UNIQUE_STATS = 148,	/* redo-only, pageless: unique statistics of a transaction about to prepare (2PC) */
 
   /* Replication-only record. The target WAL record is still RVOOS_INSERT; this tag preserves
    * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
-  RVREPL_INTERNAL_LOB_INSERT = 148,
+  RVREPL_INTERNAL_LOB_INSERT = 149,
 
   RV_LAST_LOGID = RVREPL_INTERNAL_LOB_INSERT,
 

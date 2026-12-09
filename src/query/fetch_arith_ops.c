@@ -5219,7 +5219,7 @@ fetch_op_class_stats_by_oid (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
   ARITH_TYPE *arithptr = a->arithptr;
   DB_VALUE *peek_right = a->peek_right;
 
-  if (qdata_get_class_stats_by_oid (thread_p, peek_right, arithptr->value, arithptr->opcode) != NO_ERROR)
+  if (qdata_get_class_stats_by_oid (thread_p, a->vd, peek_right, arithptr->value, arithptr->opcode) != NO_ERROR)
     {
       return ER_FAILED;
     }

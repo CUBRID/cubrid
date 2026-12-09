@@ -1511,14 +1511,16 @@ typedef struct _ha_config
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
 #define UNLOAD_REQUEST_PAGES_L                  "use-request-pages"
-#define UNLOAD_MT_PROCESS_S                     11925
-#define UNLOAD_MT_PROCESS_L                     "process"
 #define UNLOAD_SAMPLING_TEST_S                  11926
 #define UNLOAD_SAMPLING_TEST_L                  "sampling-test"
 #define UNLOAD_ENHANCED_ESTIMATES_S             11927
 #define UNLOAD_ENHANCED_ESTIMATES_L             "enhanced-estimates"
 #define UNLOAD_DATA_FORMAT_S                    11928
 #define UNLOAD_DATA_FORMAT_L                    "data-format"
+#define UNLOAD_READ_AHEAD_SECTORS_S             11929
+#define UNLOAD_READ_AHEAD_SECTORS_L             "read-ahead-sectors"
+#define UNLOAD_FETCHER_COUNT_S                  11930
+#define UNLOAD_FETCHER_COUNT_L                  "fetcher-count"
 
 /* compactdb option list */
 #define COMPACT_VERBOSE_S                       'v'

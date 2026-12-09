@@ -432,7 +432,7 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
       /* Fetch the stored record: an OOS-backed attribute stays its inline stub and is written back unchanged
        * (DESC_OOS_KEEP_STUB); expanding a BLOB/CLOB would be wrong, since its record holds a locator. */
       if (locator_fetch_all (hfid, &lock, LC_FETCH_MVCC_VERSION, class_oid, &nobjects, &nfetched, &last_oid,
-			     &fetch_area, 1, -1, -1, true) == NO_ERROR)
+			     &fetch_area, 1, -1, -1, 0, true) == NO_ERROR)
 	{
 	  if (fetch_area != NULL)
 	    {

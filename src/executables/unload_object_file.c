@@ -75,6 +75,8 @@
 volatile bool error_occurred = false;
 int g_io_buffer_size = 4096;
 int g_fd_handle = INVALID_FILE_NO;
+/* the name of the object file, for the message of a failed write */
+char g_fd_name[PATH_MAX];
 bool g_multi_thread_mode = false;
 UNLD_THR_PARAM *g_thr_param = NULL;
 int g_sampling_records = -1;
@@ -234,6 +236,8 @@ class write_block_queue
 {
 private:
   pthread_mutex_t m_cs_lock;
+  pthread_cond_t m_not_full;	/* the extractors wait on it while the queue is full */
+  pthread_cond_t m_not_empty;	/* the writer waits on it while the queue is empty */
   TEXT_BUFFER_BLK **m_q_blk;
   int m_q_size;
   int m_front;
@@ -244,6 +248,8 @@ public:
   {
     //m_cs_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_init (&m_cs_lock, NULL);
+    pthread_cond_init (&m_not_full, NULL);
+    pthread_cond_init (&m_not_empty, NULL);
     m_q_blk = NULL;
     m_q_size = 0;
     m_front = m_rear = 0;
@@ -274,6 +280,8 @@ public:
 	free (m_q_blk);
       }
 
+    (void) pthread_cond_destroy (&m_not_full);
+    (void) pthread_cond_destroy (&m_not_empty);
     (void) pthread_mutex_destroy (&m_cs_lock);
   }
 
@@ -307,8 +315,40 @@ public:
     ++m_rear %= m_q_size;
     assert (m_q_blk[m_rear] == NULL);
     m_q_blk[m_rear] = tout;
+    pthread_cond_signal (&m_not_empty);
     pthread_mutex_unlock (&m_cs_lock);
     return true;
+  }
+
+  /* wait until the queue has room, or an error stopped the unload */
+  void wait_not_full ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    while ((m_rear + 1) % m_q_size == m_front && !error_occurred)
+      {
+	pthread_cond_wait (&m_not_full, &m_cs_lock);
+      }
+    pthread_mutex_unlock (&m_cs_lock);
+  }
+
+  /* wait until the queue has a block, or *stop is set */
+  void wait_not_empty (const volatile bool * stop)
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    while (m_front == m_rear && !*stop)
+      {
+	pthread_cond_wait (&m_not_empty, &m_cs_lock);
+      }
+    pthread_mutex_unlock (&m_cs_lock);
+  }
+
+  /* wake every waiter, after a flag a waiter checks (error_occurred or *stop) is set */
+  void wake_up_all ()
+  {
+    pthread_mutex_lock (&m_cs_lock);
+    pthread_cond_broadcast (&m_not_full);
+    pthread_cond_broadcast (&m_not_empty);
+    pthread_mutex_unlock (&m_cs_lock);
   }
 
   TEXT_BUFFER_BLK *dequeue ()
@@ -326,6 +366,7 @@ public:
 	++m_front %= m_q_size;
 	pt = m_q_blk[m_front];
 	m_q_blk[m_front] = NULL;
+	pthread_cond_signal (&m_not_full);
       }
     pthread_mutex_unlock (&m_cs_lock);
     return pt;
@@ -382,6 +423,51 @@ get_text_output_mem (TEXT_OUTPUT * tout, int alloc_sz)
   return NO_ERROR;
 }
 
+/*
+ * wait_write_blk_queue - wait until the write block queue has a block, or *stop is set
+ *    stop(in): the flag; wake_up_write_blk_queue () after setting it
+ */
+void
+wait_write_blk_queue (const volatile bool * stop)
+{
+  c_write_blk_queue.wait_not_empty (stop);
+}
+
+/*
+ * wake_up_write_blk_queue - wake the threads waiting on the write block queue
+ *
+ * Note: call it after setting error_occurred, or the flag wait_write_blk_queue () was given.
+ */
+void
+wake_up_write_blk_queue ()
+{
+  c_write_blk_queue.wake_up_all ();
+}
+
+/*
+ * discard_write_blk_queue - give back the blocks a failed unload left in the write block queue
+ *
+ * Note: call it after the extractor threads and the writer thread are joined, as nothing else may use the queue then.
+ */
+void
+discard_write_blk_queue ()
+{
+  TEXT_BUFFER_BLK *head, *tp;
+
+  while ((head = c_write_blk_queue.dequeue ()) != NULL)
+    {
+      for (tp = head; tp != NULL; tp = head)
+	{
+	  head = tp->next;
+	  c_text_buf_mgr.release_text_buffer (tp);
+	}
+    }
+}
+
+/*
+ * flushing_write_blk_queue - write what the queue holds to the object file
+ *    return: 1 if something was written, 0 if the queue was empty, -1 on a write error
+ */
 int
 flushing_write_blk_queue ()
 {
@@ -2196,7 +2282,7 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
 	      flag++;
 	    }
 
-	  YIELD_THREAD ();
+	  c_write_blk_queue.wait_not_full ();
 	  if (error_occurred)
 	    {
 	      if (compress)
@@ -2221,31 +2307,25 @@ text_print_request_flush (TEXT_OUTPUT * tout, bool force)
   return NO_ERROR;
 }
 
+/*
+ * write_object_file - write a list of blocks to the object file and give the blocks back
+ *    return: NO_ERROR, or ER_IO_WRITE
+ *    head(in): the blocks
+ */
 static int
 write_object_file (TEXT_BUFFER_BLK * head)
 {
   TEXT_BUFFER_BLK *tp;
   int error = NO_ERROR;
-  int _errno;
 
   TIMER_BEGIN ((g_sampling_records >= 0), &wi_write_file);
-  for (tp = head; tp && tp->count > 0; tp = head)
+  /* every block is given back, also after a failed write; nothing more is written then */
+  for (tp = head; tp != NULL; tp = head)
     {
       head = tp->next;
-      /* write to disk */
-      if (error == NO_ERROR)
+      if (error == NO_ERROR && tp->count > 0)
 	{
-	  if (tp->count != write (g_fd_handle, tp->buffer, tp->count))
-	    {
-#if defined(WINDOWS)
-	      _errno = _doserrno;
-#else
-	      _errno = errno;
-#endif
-	      // TODDO: EAGAIN, EINTR ?
-	      assert (_errno == EINTR || _errno == EBADF);
-	      error = ER_IO_WRITE;
-	    }
+	  error = write_object_file_bytes (tp->buffer, tp->count);
 	}
 
       c_text_buf_mgr.release_text_buffer (tp);
@@ -2253,6 +2333,45 @@ write_object_file (TEXT_BUFFER_BLK * head)
   TIMER_END ((g_sampling_records >= 0), &wi_write_file);
 
   return error;
+}
+
+/*
+ * write_object_file_bytes - write bytes to the object file
+ *    return: NO_ERROR, or ER_IO_WRITE after telling which file and why
+ *    buf(in): the bytes
+ *    len(in): how many
+ *
+ * Note: a write can take part of the bytes, and one a signal breaks off is tried again. It runs in the writer thread
+ *       as well as in the main thread.
+ */
+int
+write_object_file_bytes (const char *buf, int len)
+{
+  while (len > 0)
+    {
+      int nbytes = (int) write (g_fd_handle, buf, len);
+
+      if (nbytes < 0)
+	{
+	  if (errno == EINTR)
+	    {
+	      continue;
+	    }
+
+	  const char *cause = strerror (errno);
+
+	  /* the newline ends a progress line of -v on the screen; the utility log takes the message alone */
+	  fprintf (stderr, "\n");
+	  PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", g_fd_name, cause);
+	  fflush (stderr);
+	  return ER_IO_WRITE;
+	}
+
+      buf += nbytes;
+      len -= nbytes;
+    }
+
+  return NO_ERROR;
 }
 
 #if !defined(WINDOWS)
