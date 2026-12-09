@@ -5055,6 +5055,11 @@ hjoin_vec_row_measure (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, c
 	}
       else
 	{
+	  /* the previous row's value may own the compressed copy qfile_tuple_size_add_value () attached to it */
+	  if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (&var_vals[i])) && var_vals[i].data.ch.info.compressed_need_clear)
+	    {
+	      pr_clear_compressed_string (&var_vals[i]);
+	    }
 	  bool bound = expr_batch_hbuild_pack_col (plan, batch, i, r, &var_vals[i]);
 	  assert (!var_vals[i].need_clear);
 	  if (!bound)
@@ -5249,6 +5254,7 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
   int *no_null_off = no_null_off_stack;
   DB_VALUE *var_vals = var_vals_stack;
   int *var_lens = var_lens_stack;
+  int n_var_vals = 0;
   int n_kept = 0;
   int n_null = 0;
   int no_null_size = 0;
@@ -5300,6 +5306,14 @@ hjoin_batch_build_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * node, EXPR
 	  err = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto cleanup;
 	}
+    }
+  if (!all_fixed)
+    {
+      for (int i = 0; i < col_cnt; i++)
+	{
+	  db_make_null (&var_vals[i]);
+	}
+      n_var_vals = col_cnt;
     }
 
   expr_batch_hbuild_col_views (plan, views, col_cnt);
@@ -5545,6 +5559,10 @@ cleanup:
   if (no_null_off != no_null_off_stack)
     {
       free (no_null_off);
+    }
+  for (int i = 0; i < n_var_vals; i++)
+    {
+      pr_clear_compressed_string (&var_vals[i]);
     }
   if (var_vals != var_vals_stack)
     {
@@ -8786,12 +8804,30 @@ private:
       }
   }
 
+  /* A worker that stopped early (its LIMIT quota is full, a row failed) left its inner scans where they stopped, and a
+   * fixed heap scan among them still holds its page. Let it go before the barrier: the leader waits there for every
+   * worker, and a sibling worker that queues for the page behind a writer waiting for it never arrives */
+  void release_chain_pages (cubthread::entry & thread_ref)
+  {
+    for (XASL_NODE * xptr = m_stage_xasl->scan_ptr; xptr != nullptr; xptr = xptr->scan_ptr)
+      {
+	ACCESS_SPEC_TYPE *specp = xptr->spec_list;
+	if (specp != nullptr && specp->type != TARGET_HASH_PROBE && xptr->curr_spec != nullptr
+	    && specp->s_id.type == S_HEAP_SCAN && specp->s_id.s.hsid.scan_cache.page_watcher.pgptr != NULL)
+	  {
+	    pgbuf_ordered_unfix (&thread_ref, &specp->s_id.s.hsid.scan_cache.page_watcher);
+	  }
+      }
+  }
+
   void wave_loop (cubthread::entry & thread_ref)
   {
     UINT64 my_gen = 0;
 
     for (;;)
       {
+	/* the leader waits here for every worker: a page held across the wait can wait for a writer that waits for it */
+	assert (!pgbuf_holds_heap_or_btree_page (&thread_ref));
 	{
 	  std::unique_lock<std::mutex> lk (m_ctx->wave_mu);
 	  m_ctx->wave_cv.wait (lk, [&] () { return m_ctx->wave_gen != my_gen || m_ctx->stage_done; });
@@ -8806,6 +8842,7 @@ private:
 	hjoin_trace_mark (&thread_ref, &mark);
 	run_one_wave (thread_ref);
 	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
+	release_chain_pages (thread_ref);
 
 	{
 	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);

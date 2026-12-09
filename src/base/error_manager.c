@@ -2252,6 +2252,42 @@ er_set_area_error (char *server_area)
 }
 
 /*
+ * er_set_without_log - Set the error of this thread to one met in another thread of the process
+ *   return: nothing
+ *   err_id(in): the error id, er_errid () there
+ *   severity(in): its severity, er_get_severity () there
+ *   msg(in): its message, er_msg () there
+ *
+ * Note: The error is not logged: er_set () logged it in the thread that met it, with the same parameters.
+ */
+void
+er_set_without_log (int err_id, int severity, const char *msg)
+{
+  std::size_t length;
+
+  // *INDENT-OFF*
+  er_message &crt_error = context::get_thread_local_error ();
+  // *INDENT-ON*
+
+  assert (err_id < NO_ERROR && ER_LAST_ERROR < err_id);
+  assert (ER_FATAL_ERROR_SEVERITY <= severity && severity <= ER_MAX_SEVERITY);
+
+  if (msg == NULL)
+    {
+      msg = "";
+    }
+
+  crt_error.err_id = ((err_id >= 0 || err_id <= ER_LAST_ERROR) ? -1 : err_id);
+  crt_error.severity = severity;
+  crt_error.file_name = "Unknown from another thread";
+  crt_error.line_no = -1;
+
+  length = strlen (msg) + 1;
+  crt_error.reserve_message_area (length);
+  memcpy (crt_error.msg_area, msg, length);
+}
+
+/*
  * er_stack_push - Save the current error onto the stack
  *   return: NO_ERROR or ER_FAILED
  *
