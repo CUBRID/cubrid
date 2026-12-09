@@ -1061,12 +1061,8 @@ eval_some_list_lookup (THREAD_ENTRY * thread_p, DB_VALUE * item, QFILE_LIST_ID *
   TSC_TICKS start_tick = { 0 };
   UINT64 read_keys = 0;
 
-  /* Step 2: the hash; the first lookup of an execution of the subquery makes it, and a PX scan made it before its
-   * workers started (eval_hash_lookup_prepare ()) */
-  if (hash_lookup_get (thread_p, subquery, list_id, compare, &cursor) != NO_ERROR)
-    {
-      return V_ERROR;
-    }
+  /* Step 2: the hash, built as the subquery's execution ended (eval_hash_lookup_prepare ()) */
+  hash_lookup_get (subquery, list_id, &cursor);
 
   /* the time of a lookup runs from the item's hash key to hash_lookup_end (), the comparisons included */
   if (on_trace)
@@ -1148,7 +1144,7 @@ eval_is_hash_lookup_subquery (const XASL_NODE * subquery)
  *
  * Reason:
  *   - The list's column count is known only after the subquery executes: the unpacked list_id has no type list.
- *   - hash_lookup_get () decides by the comparison.
+ *   - hash_lookup_prepare () decides by the comparison.
  *   - A PX hash join worker evaluates no term with a subquery: plan_generation.c keeps it out of the join's predicates.
  */
 STATIC_INLINE bool
@@ -1163,26 +1159,21 @@ eval_is_hash_lookup_candidate (const XASL_NODE * subquery, const QFILE_LIST_ID *
  * eval_hash_lookup_prepare () - build the hash of an IN or NOT IN term's uncorrelated list subquery
  *   return: error code
  *   thread_p(in): thread entry
- *   subquery(in): an aptr subquery; only one a hash lookup term reads (hash_lookup_get_term ()) gets a hash
+ *   subquery(in): a subquery whose execution ended; only one a hash lookup term reads (hash_lookup_get_term ()) gets a
+ *                 hash
  *
  * Behavior:
- *   - A PX scan calls it before its workers start.
- *   - The subquery has executed already: its block runs every uncorrelated table subquery before its scans open
- *     (qexec_execute_mainblock_internal (), CBRD-28426), XASL_NO_HASH_LOOKUP or not.
- *   - The hash hash_lookup_get () gives is left unused: the hash is the subquery's, and the lookups get it themselves.
+ *   - The execution of the subquery calls it as it ends, whatever executed it: its block before its scans open
+ *     (CBRD-28426), the term's first evaluation, the result cache, a PX worker's clone.
+ *   - A PX scan's workers borrow the hash the leader built (hash_lookup_bind_clone ()).
  *
  * Steps:
  *   Step 1: leave a subquery no hash lookup term reads, a term that looks nothing up by equality, or a subquery
  *           eval_is_hash_lookup_subquery () refuses.
  *   Step 2: leave a subquery that has not executed, an empty list, or one eval_is_hash_lookup_candidate () refuses by
  *           its column count.
- *   Step 3: build the hash (hash_lookup_get ()); a comparison hash_lookup_comparable () refuses gets a table with no
- *           hash, which the lookups read the list through.
- *
- * Reason:
- *   - The workers then share the hash (hash_lookup_bind_clone ()) in place of building one each.
- *   - Every term a lookup can reach gets its table here, so the leader makes none after its workers start and read
- *     its node.
+ *   Step 3: build the hash (hash_lookup_prepare ()); a comparison hash_lookup_comparable () refuses gets a table with
+ *           no hash, which the lookups read the list through.
  */
 int
 eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
@@ -1190,7 +1181,6 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
   const ALSM_EVAL_TERM *et_alsm;
   QFILE_LIST_ID *list_id;
   EVAL_ELEMENTS elements;
-  HASH_LOOKUP_CURSOR cursor;
 
   if (subquery == NULL)
     {
@@ -1229,7 +1219,7 @@ eval_hash_lookup_prepare (THREAD_ENTRY * thread_p, XASL_NODE * subquery)
 
   /* Step 3: build the hash */
   eval_resolved_elements (et_alsm, &elements);
-  return hash_lookup_get (thread_p, subquery, list_id, elements.all, &cursor);
+  return hash_lookup_prepare (thread_p, subquery, list_id, elements.all);
 }
 
 /*

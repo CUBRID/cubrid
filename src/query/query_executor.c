@@ -26127,6 +26127,11 @@ qexec_execute_mainblock (THREAD_ENTRY * thread_p, xasl_node * xasl, xasl_state *
     }
 
   error = qexec_execute_mainblock_internal (thread_p, xasl, xstate, p_class_instance_lock_info);
+  if (error == NO_ERROR && xasl->hash_lookup_info != NULL)
+    {
+      /* the list is complete: the hash its term looks up is built once here, before any lookup */
+      error = eval_hash_lookup_prepare (thread_p, xasl);
+    }
 
   if (on_trace)
     {
@@ -41764,6 +41769,12 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
   /* for checking the cached list file */
   xasl->list_id->is_result_cached = true;
   xasl->list_id->query_id = xasl_state->query_id;
+
+  /* the cached list gets the hash an executed one gets (qexec_execute_mainblock ()) */
+  if (xasl->hash_lookup_info != NULL)
+    {
+      return eval_hash_lookup_prepare (thread_p, xasl);
+    }
 
   return NO_ERROR;
 }

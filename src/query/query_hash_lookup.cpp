@@ -21,7 +21,7 @@
  *
  * A list subquery's R_EQ lookups read the whole list for every row that finds no match in it. Here a hash table
  * answers them:
- *   - The first lookup of one execution of the subquery builds the table over the list in memory (hash_lookup_get ()).
+ *   - The end of one execution of the subquery builds the table over the list in memory (hash_lookup_prepare ()).
  *     A list too large for memory is read instead.
  *   - A value is hashed in the type its comparison compares it in. Only the list values of the same hash are given
  *     back, and the caller compares them by that same comparison.
@@ -524,36 +524,31 @@ hash_lookup_destroy_table (HASH_LOOKUP_TABLE *table)
 }
 
 /*
- * hash_lookup_get () - get the hash that answers a lookup of the subquery's list
+ * hash_lookup_prepare () - build the hash of the subquery's list as its execution ends
  *   return: error code
  *   thread_p(in): thread entry
- *   subquery(in): the subquery whose list list_id is; it owns the hash
+ *   subquery(in/out): the subquery whose list list_id is; it owns the hash
  *   list_id(in): the subquery's list
- *   compare(in): the lookup's comparison
- *   cursor(out): the lookup's walk of the table; its table is NULL without a hash table: the caller reads the list
+ *   compare(in): the comparison of the subquery's term
  *
  * Behavior:
- *   The first lookup of an execution makes the table (hash_lookup_create_table ()).
+ *   - A table made by an earlier execution stays until the clear of the subquery's XASL frees it
+ *     (hash_lookup_destroy ()): an uncorrelated subquery's list holds the same values.
+ *   - A comparison the hash does not answer gets a table with no hash table (hash_lookup_create_table ()).
  *
  * Steps:
- *   Step 1: the table, made by the first lookup of an execution; without a hash table the caller reads the list.
- *   Step 2: the list's type list, which the table's tuples are read by.
+ *   Step 1: the table.
  */
 int
-hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *list_id,
-		 const DOMAIN_COMPARE *compare, HASH_LOOKUP_CURSOR *cursor)
+hash_lookup_prepare (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *list_id, const DOMAIN_COMPARE *compare)
 {
   HASH_LOOKUP_INFO *info;
-  int error;
 
-  if (subquery == NULL || list_id == NULL || compare == NULL || cursor == NULL)
+  if (subquery == NULL || list_id == NULL || compare == NULL)
     {
       assert_release_error (false);
       return er_errid ();
     }
-
-  /* no table, and a NULL value */
-  memset (cursor, 0, sizeof (HASH_LOOKUP_CURSOR));
 
   info = subquery->hash_lookup_info;
   if (info == NULL)
@@ -566,25 +561,39 @@ hash_lookup_get (THREAD_ENTRY *thread_p, xasl_node *subquery, QFILE_LIST_ID *lis
   /* Step 1: the table */
   if (info->table == NULL)
     {
-      error = hash_lookup_create_table (thread_p, info, list_id, compare);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
+      return hash_lookup_create_table (thread_p, info, list_id, compare);
     }
 
-  if (info->table->hash_table == NULL)
-    {
-      return NO_ERROR;
-    }
-
-  /* Step 2: the type list; a PX scan worker's list is a copy of the leader's (inject_precomp_into_clone ()), whose
-   * type list is the leader's too */
-  cursor->table = info->table;
-  cursor->type_list = &list_id->type_list;
-
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
   return NO_ERROR;
+}
+
+/*
+ * hash_lookup_get () - get the hash that answers a lookup of the subquery's list
+ *   subquery(in): the subquery whose list list_id is
+ *   list_id(in): the subquery's list
+ *   cursor(out): the lookup's walk of the table; its table is NULL without a hash table: the caller reads the list
+ */
+void
+hash_lookup_get (xasl_node *subquery, QFILE_LIST_ID *list_id, HASH_LOOKUP_CURSOR *cursor)
+{
+  const struct hash_lookup_table *table;
+
+  assert (subquery != NULL && subquery->hash_lookup_info != NULL);
+  assert (list_id != NULL && cursor != NULL);
+
+  /* no table, and a NULL value */
+  memset (cursor, 0, sizeof (HASH_LOOKUP_CURSOR));
+
+  table = subquery->hash_lookup_info->table;
+  if (table == NULL || table->hash_table == NULL)
+    {
+      return;
+    }
+
+  /* the type list; a PX scan worker's list is a copy of the leader's (inject_precomp_into_clone ()), whose type list
+   * is the leader's too */
+  cursor->table = table;
+  cursor->type_list = &list_id->type_list;
 }
 
 /*
@@ -686,11 +695,11 @@ hash_lookup_end (THREAD_ENTRY *thread_p, HASH_LOOKUP_CURSOR *cursor)
  *   return: error code
  *   thread_p(in): thread entry
  *   clone(in/out): the clone, whose term reads the leader's list
- *   leader(in): the leader's node, which built the hash (eval_hash_lookup_prepare ())
+ *   leader(in): the leader's node, which built the hash as it executed the subquery (eval_hash_lookup_prepare ())
  *
  * Behavior:
  *   - The clone gives the table back with hash_lookup_unbind_clone ().
- *   - A leader with no hash lends none: it has none only when its term looked nothing up (eval_hash_lookup_prepare ()),
+ *   - A leader with no hash lends none: it has none only when its term looks nothing up (eval_hash_lookup_prepare ()),
  *     and the clone's term is the same term.
  */
 int

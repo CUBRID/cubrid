@@ -5859,7 +5859,7 @@ stx_build_alsm_eval_term (THREAD_ENTRY * thread_p, char *ptr, ALSM_EVAL_TERM * a
       else
 	{
 	  /* a second term reads the list (or XASL_NO_HASH_LOOKUP is set already): the subquery's one hash is built for
-	   * one term's comparison (hash_lookup_get ()), which the other term may not share, so the terms read the list
+	   * one term's comparison (hash_lookup_prepare ()), which the other term may not share, so the terms read the list
 	   * as they did before the hash */
 	  if (info != NULL)
 	    {

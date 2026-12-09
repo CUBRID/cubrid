@@ -1545,7 +1545,8 @@ namespace parallel_scan
    * Behavior:
    *   - The subqueries are those of the terms the clone's scans evaluate (hash_lookup_for_each_subquery ()), which
    *     may belong to the enclosing block (a hash join input's term).
-   *   - The leader built the hash of each such subquery whose list can get one (eval_hash_lookup_prepare ()).
+   *   - The leader built the hash of each such subquery whose list can get one as it executed the subquery
+   *     (eval_hash_lookup_prepare ()).
    *   - The clone's term reads the leader's list, which initialize () lends to every uncorrelated table subquery
    *     (inject_precomp_into_clone (), CBRD-28426), so the clone borrows the hash over that list in place of building
    *     one itself.
