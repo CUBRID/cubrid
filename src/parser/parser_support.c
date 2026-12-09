@@ -4420,6 +4420,39 @@ pt_register_orphan_db_value (PARSER_CONTEXT * parser, const DB_VALUE * orphan)
 }
 
 /*
+ * pt_register_false_query () - Puts a query pt_to_false_subquery () folded on the parser's list of the queries kept
+ *				for printing (PT_VALUE_INFO.false_query), which only parser_free_parser () frees
+ *   return: query, or NULL on an out of memory error
+ *   parser(in): the parser that owns the query
+ *   query(in):
+ *
+ * Note: unlike the orphans (pt_free_orphans ()), the query is not freed after an execution, since the tree that holds
+ *	 its value can be printed again when it is executed again
+ */
+PT_NODE *
+pt_register_false_query (PARSER_CONTEXT * parser, PT_NODE * query)
+{
+  PT_NODE *holder;
+
+  if (query == NULL)
+    {
+      return NULL;
+    }
+
+  holder = parser_new_node (parser, PT_EXPR);
+  if (holder == NULL)
+    {
+      return NULL;
+    }
+
+  holder->info.expr.op = PT_NOT;
+  holder->info.expr.arg1 = query;
+  parser->false_queries = parser_append_node (holder, parser->false_queries);
+
+  return query;
+}
+
+/*
  * pt_free_orphans () - Frees all of the registered orphans
  *   return:
  *   parser(in):
@@ -5677,6 +5710,7 @@ pt_derive_host_var_position (PARSER_CONTEXT * parser, PT_NODE * hv, int user_ind
       hv->info.host_var.index = k;
       hv->info.host_var.rule_cast = false;
       hv->info.host_var.pads_to = NULL;
+      hv->info.host_var.bind_copy = false;
       hv->expected_domain = domain;
     }
   return NO_ERROR;
@@ -5707,7 +5741,18 @@ pt_assign_host_var_position (PARSER_CONTEXT * parser, PT_NODE * hv, PT_NODE * pa
 					  walk->assign || parser->flag.host_var_derive_later);
     }
 
-  if (walk->assign && !walk->seen[i])
+  if (hv->info.host_var.bind_copy && own != NULL && (walk->assign || parser->flag.host_var_derive_later))
+    {
+      /* CBRD-28563: a bind copy of another type reads the user value in the domain its own context gives it, from a
+       * derived position; it does not decide the user position's domain either: in substr (c, ?:0, ?:0) is not null
+       * and n = ?:0 it comes first, and its INTEGER would convert the value the reduced equality reads. A later
+       * translation makes no derived position (the session that matched the cache does not know it): there the copy
+       * falls to the rule below and its consumer converts the user position, as the reduction of MERGE's ON into the
+       * UPDATE WHERE of the statement that XASL generation builds needs */
+      return pt_derive_host_var_position (parser, hv, i, own, false, true);
+    }
+
+  if (walk->assign && !walk->seen[i] && !hv->info.host_var.bind_copy)
     {
       walk->seen[i] = true;
 #if !defined (NDEBUG)
@@ -8119,6 +8164,7 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
       if (!au_is_dba_group_member (Au_user))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, meta->alias_print);
+	  PT_ERRORc (parser, NULL, er_msg ());
 	  return NULL;
 	}
     }
@@ -9235,6 +9281,12 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
     {
       PT_INTERNAL_ERROR (parser, "Invalid argument");
       return ER_FAILED;
+    }
+
+  /* a re-prepare of the same tree finds it split already */
+  if (delete_stmt->info.delete_.del_stmt_list != NULL)
+    {
+      return NO_ERROR;
     }
 
   /* if we have hints that refers globally to the join statement then we skip the split */
@@ -12520,6 +12572,12 @@ pt_set_owner_to_table_column_type (PT_NODE * data_type, const char *owner)
 void
 pt_set_sp_owner_to_table_column_types (PT_NODE * sp_node)
 {
+  if (sp_node->info.sp.name == NULL)
+    {
+      /* the name was rejected by the parser (e.g. a quoted name containing a dot), and the error is already set */
+      return;
+    }
+
   const char *sp_owner = sp_node->info.sp.name->info.name.resolved;
   if (sp_owner == NULL)
     {
@@ -13368,15 +13426,13 @@ pt_convert_dblink_merge_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_N
   if (remote_target)
     {
       parser_walk_tree (parser, source, pt_get_server_name_list, snl, NULL, NULL);
+      /* A source not refused below reads remote tables only, or no table at all, e.g. USING (SELECT 1 AS id) s.
+       * The remote server can compute either, so neither is refused here. Host variables in it are bound
+       * there as in any remote statement sent as text. */
       if (snl->local_cnt > 0)
 	{
 	  /* not allowed to merge multi-server */
 	  PT_ERROR (parser, source, "dblink: multi-remote DML is not allowed");
-	}
-      else
-	{
-	  /* only remote merge */
-	  assert (snl->server_cnt > 0);
 	}
     }
 

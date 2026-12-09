@@ -43,6 +43,8 @@
 #include "query_executor.h"
 #include "binaryheap.h"
 #include "px_scan_trace_handler.hpp"
+#include "px_worker_manager.hpp"
+#include "query_hash_join.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -92,16 +94,27 @@ namespace parallel_scan
       {
 	m_.orig_xasl = orig_xasl_tree_for_domain_resolve;
 	m_.active_results = parallelism;
-	m_.g_hash_eligible = (bool) orig_xasl_tree_for_domain_resolve->proc.buildlist.g_hash_eligible;
-	m_.gby_skip = (orig_xasl_tree_for_domain_resolve->type == BUILDLIST_PROC
-		       && orig_xasl_tree_for_domain_resolve->spec_list != nullptr
-		       && orig_xasl_tree_for_domain_resolve->spec_list->indexptr != nullptr
-		       && orig_xasl_tree_for_domain_resolve->spec_list->indexptr->groupby_skip);
-	/* the leader turned the hash off for a group by skip (qexec_execute_mainblock_internal ()) */
-	assert (!m_.gby_skip || !m_.g_hash_eligible);
+	m_.is_hashbuild = (orig_xasl_tree_for_domain_resolve != nullptr
+			   && orig_xasl_tree_for_domain_resolve->type == HASHBUILD_PROC);
+	if (m_.is_hashbuild)
+	  {
+	    m_.g_hash_eligible = false;
+	    m_.gby_skip = false;
+	    m_.instnum_mode = parallel_scan::instnum_mode::NONE;
+	  }
+	else
+	  {
+	    m_.g_hash_eligible = (bool) orig_xasl_tree_for_domain_resolve->proc.buildlist.g_hash_eligible;
+	    m_.gby_skip = (orig_xasl_tree_for_domain_resolve->type == BUILDLIST_PROC
+			   && orig_xasl_tree_for_domain_resolve->spec_list != nullptr
+			   && orig_xasl_tree_for_domain_resolve->spec_list->indexptr != nullptr
+			   && orig_xasl_tree_for_domain_resolve->spec_list->indexptr->groupby_skip);
+	    /* the leader turned the hash off for a group by skip (qexec_execute_mainblock_internal ()) */
+	    assert (!m_.gby_skip || !m_.g_hash_eligible);
 
-	m_.instnum_mode = parallel_scan::detect_instnum_mode (orig_xasl_tree_for_domain_resolve,
-			  m_.rownum_col_indices, m_.instnum_draw);
+	    m_.instnum_mode = parallel_scan::detect_instnum_mode (orig_xasl_tree_for_domain_resolve,
+			      m_.rownum_col_indices, m_.instnum_draw);
+	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
@@ -154,6 +167,34 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_worker_manager (void *worker_manager_p)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.worker_manager_p = worker_manager_p;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_hashbuild_append ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	assert (m_.is_hashbuild);
+	m_.hashbuild_append = true;
+      }
+  }
+
+  template <RESULT_TYPE result_type>
+  void result_handler<result_type>::set_instnum_seed (INT64 already_emitted)
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	m_.instnum_draw.seed (already_emitted);
+      }
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::read_initialize (THREAD_ENTRY *thread_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
@@ -200,6 +241,11 @@ namespace parallel_scan
 	    QFILE_FREE_AND_INIT_LIST_ID (list_id);
 	  }
 	m_.gby_runs.clear();
+	if (!m_.build_workers.empty ())
+	  {
+	    hjoin_px_build_workers_destroy (thread_p, m_.build_workers.data (), (int) m_.build_workers.size ());
+	    m_.build_workers.clear ();
+	  }
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
@@ -247,7 +293,28 @@ namespace parallel_scan
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
 	tl.write_initialized = false;
+	tl.build_worker = nullptr;
 	tl.vd = vd;
+	if (m_.is_hashbuild)
+	  {
+	    tl.xasl = curr_xasl;
+	    struct hjoin_px_build_worker *w =
+		    hjoin_px_build_worker_create (thread_p, m_.orig_xasl, curr_xasl, m_query_id, m_.hashbuild_append,
+						  m_parallelism);
+	    if (w == nullptr)
+	      {
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return;
+	      }
+	    {
+	      std::lock_guard<std::mutex> lock (m_.writer_results_mutex);
+	      m_.build_workers.push_back (w);
+	    }
+	    tl.build_worker = w;
+	    tl.write_initialized = true;
+	    return;
+	  }
 	{
 	  std::lock_guard<std::mutex> lock (m_.writer_results_mutex);
 	  qfile_tuple_value_type_list type_list;
@@ -408,10 +475,47 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
+  struct hjoin_px_build_worker *result_handler<result_type>::hashbuild_worker ()
+  {
+    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
+      {
+	return m_.is_hashbuild ? tl.build_worker : nullptr;
+      }
+    return nullptr;
+  }
+
+  template <RESULT_TYPE result_type>
   void result_handler<result_type>::write_finalize (THREAD_ENTRY *thread_p)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
       {
+	if (m_.is_hashbuild)
+	  {
+	    bool has_error = (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT);
+	    if (tl.build_worker != nullptr)
+	      {
+		int ferr = hjoin_px_build_worker_finish (thread_p, tl.build_worker, has_error);
+		tl.build_worker = nullptr;
+		if (ferr != NO_ERROR)
+		  {
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		  }
+	      }
+	    tl.vd = nullptr;
+	    tl.xasl = nullptr;
+	    if (tl.write_initialized)
+	      {
+		tl.write_initialized = false;
+		std::lock_guard<std::mutex> lock (m_result_mutex);
+		m_.active_results--;
+		if (m_.active_results == 0)
+		  {
+		    m_result_cv.notify_all ();
+		  }
+	      }
+	    return;
+	  }
 	if (!tl.write_initialized)
 	  {
 	    /* write_initialize () stopped at an error and set the interrupt, so the reader no longer waits
@@ -790,6 +894,31 @@ namespace parallel_scan
 	    }
 	}
 
+	if (m_.is_hashbuild)
+	  {
+	    auto *wm = static_cast<parallel_query::worker_manager *> (m_.worker_manager_p);
+	    /* Wait for all Wave B1 tasks to exit retire() so every reserved worker slot is available for Wave B2. */
+	    if (wm != nullptr)
+	      {
+		wm->wait_workers ();
+	      }
+	    int ferr = m_.hashbuild_append
+		       ? hjoin_px_build_leader_append (thread_p, m_.orig_xasl,
+			   m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+			   (int) m_.build_workers.size ())
+		       : hjoin_px_build_leader_finalize (thread_p, m_.orig_xasl,
+			   m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+			   (int) m_.build_workers.size (), m_.worker_manager_p);
+	    hjoin_px_build_workers_destroy (thread_p, m_.build_workers.empty () ? nullptr : m_.build_workers.data (),
+					    (int) m_.build_workers.size ());
+	    m_.build_workers.clear ();
+	    if (ferr != NO_ERROR)
+	      {
+		return S_ERROR;
+	      }
+	    return S_END;
+	  }
+
 	/* A partition read serially before this one left its rows in the leader's top-N heap, not in dest:
 	 * flush them into dest so they join the worker lists; the final ORDER BY then sorts the whole list. */
 	if (m_.orig_xasl->topn_items != nullptr && m_.orig_xasl->topn_items->heap->element_count > 0)
@@ -1025,6 +1154,17 @@ namespace parallel_scan
       {
 	int err_code = NO_ERROR;
 	QPROC_TPLDESCR_STATUS status;
+
+	if (m_.is_hashbuild)
+	  {
+	    if (hjoin_px_build_worker_insert (thread_p, tl.build_worker, tl.xasl, tl.vd) != NO_ERROR)
+	      {
+		m_err_messages_p->move_top_error_message_to_this ();
+		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		return false;
+	      }
+	    return true;
+	  }
 
 	OUTPTR_LIST *input = (OUTPTR_LIST *)src;
 
