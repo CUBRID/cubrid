@@ -10933,7 +10933,11 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  break;
 	}
-      qo_auto_parameterize (parser, statement->info.update.assignment);
+      /* a DBLink target sends its SET values to the remote server as text */
+      if (!PT_IS_DBLINK_DML_QUERY (statement))
+	{
+	  qo_auto_parameterize (parser, statement->info.update.assignment);
+	}
 
       /* if we are updating class attributes, not need to prepare */
       if (lhs->info.name.meta_class == PT_META_ATTR)
@@ -13445,7 +13449,11 @@ do_prepare_internal_lob_insert_values (PARSER_CONTEXT * parser, PT_NODE * statem
 	{
 	  return error;
 	}
-      qo_auto_parameterize (parser, statement->info.insert.odku_assignments);
+      /* a DBLink target sends its SET values to the remote server as text */
+      if (!PT_IS_DBLINK_DML_QUERY (statement))
+	{
+	  qo_auto_parameterize (parser, statement->info.insert.odku_assignments);
+	}
     }
 
   /* insert value auto parameterize */
@@ -20445,7 +20453,11 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  goto cleanup;
 	}
-      qo_auto_parameterize (parser, statement->info.merge.update.assignment);
+      /* a DBLink target sends its SET values to the remote server as text */
+      if (!PT_IS_DBLINK_DML_QUERY (statement))
+	{
+	  qo_auto_parameterize (parser, statement->info.merge.update.assignment);
+	}
     }
 
   if (statement->info.merge.insert.value_clauses != NULL
