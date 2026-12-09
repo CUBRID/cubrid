@@ -3275,7 +3275,20 @@ fetch_op_cast (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
   if (REGU_VARIABLE_IS_FLAGED (regu_var, REGU_VARIABLE_APPLY_COLLATION))
     {
-      pr_clone_value (peek_right, arithptr->value);
+      if (!DB_IS_NULL (peek_right) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (peek_right)))
+	{
+	  /* Only the collation tag differs from the operand: borrow its string instead of copying it for every
+	   * row. The result of an arithmetic node is a peeked value, valid until the node is evaluated again,
+	   * and the operand's string lives as long (the row's attribute value, a constant, or the result of
+	   * the node below); who keeps a value longer copies it (fetch_copy_dbval ()). */
+	  *arithptr->value = *peek_right;
+	  arithptr->value->need_clear = false;
+	  arithptr->value->data.ch.info.compressed_need_clear = false;
+	}
+      else
+	{
+	  pr_clone_value (peek_right, arithptr->value);
+	}
 
       if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)))
 	{
@@ -3328,7 +3341,20 @@ fetch_op_cast_nofail (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
   if (REGU_VARIABLE_IS_FLAGED (regu_var, REGU_VARIABLE_APPLY_COLLATION))
     {
-      pr_clone_value (peek_right, arithptr->value);
+      if (!DB_IS_NULL (peek_right) && TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (peek_right)))
+	{
+	  /* Only the collation tag differs from the operand: borrow its string instead of copying it for every
+	   * row. The result of an arithmetic node is a peeked value, valid until the node is evaluated again,
+	   * and the operand's string lives as long (the row's attribute value, a constant, or the result of
+	   * the node below); who keeps a value longer copies it (fetch_copy_dbval ()). */
+	  *arithptr->value = *peek_right;
+	  arithptr->value->need_clear = false;
+	  arithptr->value->data.ch.info.compressed_need_clear = false;
+	}
+      else
+	{
+	  pr_clone_value (peek_right, arithptr->value);
+	}
 
       if (TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)))
 	{
