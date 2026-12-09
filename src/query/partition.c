@@ -2651,7 +2651,12 @@ partition_match_pred_expr (PRUNING_CONTEXT * pinfo, const PRED_EXPR * pr, PRUNIN
 		  }
 		else if (op == PO_NE)
 		  {
-		    op = PO_NOT_IN;
+		    /* key <> SOME {set} is false only for a key equal to every element of the set, so it cannot leave out
+		     * a partition that holds another value. It is not NOT IN (key <> ALL {set}), which the pruning of
+		     * PO_NOT_IN stands for: a LIST partition sharing a value with the set was left out with the rows of
+		     * its other values (CBRD-27796) */
+		    status = MATCH_NOT_FOUND;
+		    break;
 		  }
 	      }
 	    if (partition_do_regu_variables_match (pinfo, regu, part_expr))

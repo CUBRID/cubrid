@@ -9839,6 +9839,92 @@ btree_get_index_key_type (BTID btid, TP_DOMAIN ** key_type_p)
 }
 
 /*
+ * btree_get_min_or_max_key () - the smallest or largest visible key of an index, its first column for a
+ *				  multi-column index
+ *   return: error code
+ *   btid(in): index
+ *   key(out): the key, NULL when the index holds no visible non-NULL key; the caller clears it
+ *   find_min_key(in): nonzero for the smallest key, zero for the largest
+ */
+int
+btree_get_min_or_max_key (BTID * btid, DB_VALUE * key, int find_min_key)
+{
+#if defined(CS_MODE)
+  int error;
+  OR_ALIGNED_BUF (OR_BTID_ALIGNED_SIZE + OR_INT_SIZE) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  char *reply_data = NULL;
+  int reply_data_size = 0;
+
+  db_make_null (key);
+
+  ptr = or_pack_btid (request, btid);
+  ptr = or_pack_int (ptr, find_min_key);
+
+  error = net_client_request2 (NET_SERVER_BTREE_GET_MIN_OR_MAX_KEY, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			       OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &reply_data, &reply_data_size);
+  if (error == NO_ERROR)
+    {
+      ptr = or_unpack_int (reply, &reply_data_size);
+      ptr = or_unpack_int (ptr, &error);
+      if (error == NO_ERROR && reply_data != NULL && reply_data_size > 0)
+	{
+	  DB_VALUE unpacked;
+
+	  /* an unpacked string may point into reply_data, which is freed below: keep a copy */
+	  db_make_null (&unpacked);
+	  (void) or_unpack_value (reply_data, &unpacked);
+	  error = pr_clone_value (&unpacked, key);
+	  pr_clear_value (&unpacked);
+	}
+    }
+  if (reply_data != NULL)
+    {
+      free_and_init (reply_data);
+    }
+  return error;
+#else /* CS_MODE */
+  int error;
+  THREAD_ENTRY *thread_p = enter_server ();
+  DB_VALUE server_key;
+  char *buffer = NULL;
+
+  /* The server makes the key in its own heap, and the caller clears it as a value of the client: a string key
+   * cleared that way did not come back from the workspace's free. Hand it over packed, as the client-server
+   * request does. */
+  db_make_null (key);
+  db_make_null (&server_key);
+  error = xbtree_get_min_or_max_key (thread_p, btid, &server_key, find_min_key);
+  if (error == NO_ERROR && !DB_IS_NULL (&server_key))
+    {
+      buffer = (char *) malloc (or_db_value_size (&server_key));
+      if (buffer == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, (size_t) or_db_value_size (&server_key));
+	}
+      else
+	{
+	  (void) or_pack_value (buffer, &server_key);
+	}
+    }
+  pr_clear_value (&server_key);
+
+  exit_server (*thread_p);
+
+  if (buffer != NULL)
+    {
+      (void) or_unpack_value (buffer, key);
+      free (buffer);
+    }
+  return error;
+#endif /* !CS_MODE */
+}
+
+/*
  * db_local_transaction_id -
  *
  * return:
@@ -12175,7 +12261,8 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 
   packing_packer packer;
   cubmem::extensible_block eb;
-  packer.set_buffer_and_pack_all (eb, sig, args);
+  int query_timeout = tran_get_query_timeout ();
+  packer.set_buffer_and_pack_all (eb, sig, args, query_timeout);
 
   {
     OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
