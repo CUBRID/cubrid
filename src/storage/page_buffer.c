@@ -76,6 +76,7 @@
 #include "probes.h"
 #endif /* ENABLE_SYSTEMTAP */
 #include "thread_entry.hpp"
+#include "fault_injection.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -5405,6 +5406,10 @@ pgbuf_copy_temp_page_to_area_and_discard (THREAD_ENTRY * thread_p, const VPID * 
  *   area(in): Area where to copy the needed content of the page
  *   do_fetch(in): Do we want to cache the page in the buffer pool when it is
  *                 not already cached?
+ *   tde_algo(in): TDE algorithm of the page
+ *   write_through(in): Try to write the page to disk before releasing it, so that it
+ *                      is released clean (best effort: it stays dirty if the write
+ *                      fails or the flush daemon is already writing it)
  *
  * Note: Copy the content of the given area to the page starting at the given
  *       offset. If the page is not in the page buffer pool, it is only
@@ -5418,10 +5423,16 @@ pgbuf_copy_temp_page_to_area_and_discard (THREAD_ENTRY * thread_p, const VPID * 
  *       copied along with the write of the page. In this case, the page may
  *       not be able to be recovered.
  *       DO NOT USE THIS FEATURE IF YOU LOGGED ANYTHING RELATED TO THIS PAGE.
+ *
+ *       Use write_through for a page that is written once and read only once
+ *       much later (a sort run of an index build). Released dirty, such pages
+ *       can be replaced only after the flush daemon writes them, and threads
+ *       that need a free buffer wait for the daemon meanwhile. Released clean,
+ *       they can be replaced at once.
  */
 void *
 pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offset, int length, void *area,
-		      bool do_fetch, TDE_ALGORITHM tde_algo)
+		      bool do_fetch, TDE_ALGORITHM tde_algo, bool write_through)
 {
   PGBUF_BUFFER_HASH *hash_anchor;
   PGBUF_BCB *bufptr;
@@ -5490,7 +5501,37 @@ pgbuf_copy_from_area (THREAD_ENTRY * thread_p, const VPID * vpid, int start_offs
       addr.pgptr = pgptr;
       addr.offset = 0;
       log_skip_logging (thread_p, &addr);
-      pgbuf_set_dirty (thread_p, pgptr, FREE);
+      if (write_through)
+	{
+	  int flush_error;
+
+	  pgbuf_set_dirty (thread_p, pgptr, DONT_FREE);
+
+	  /* Best effort: if the write fails the page stays dirty and the flush daemon writes it later, so keep the
+	   * error state of the caller. */
+	  er_stack_push ();
+	  flush_error = FI_TEST (thread_p, FI_TEST_BTREE_SORT_WRITE_THROUGH_FAIL, 0);
+	  if (flush_error == NO_ERROR)
+	    {
+	      CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
+	      PGBUF_BCB_LOCK (bufptr);
+	      /* not synchronous: if the flush daemon is already flushing the page, do not wait for it with the write
+	       * latch held; the page stays dirty and the daemon writes it. */
+	      flush_error = pgbuf_bcb_safe_flush_force_unlock (thread_p, bufptr, false);
+	    }
+	  if (flush_error != NO_ERROR)
+	    {
+	      _er_log_debug (ARG_FILE_LINE, "pgbuf_copy_from_area: write-through of page (%d, %d) failed (error = %d); "
+			     "the page stays dirty for the flush daemon.", vpid->volid, vpid->pageid, er_errid ());
+	    }
+	  er_stack_pop ();
+
+	  pgbuf_unfix_and_init (thread_p, pgptr);
+	}
+      else
+	{
+	  pgbuf_set_dirty (thread_p, pgptr, FREE);
+	}
     }
   else
     {
@@ -6177,6 +6218,19 @@ pgbuf_is_temporary_volume (VOLID volid)
       return false;
     }
   return xdisk_get_purpose (NULL, volid) == DB_TEMPORARY_DATA_PURPOSE;
+}
+
+/*
+ * pgbuf_is_temporary_purpose_volume () - Find if the given permanent volume has been declared for temporary storage
+ *					   purposes, by the same rule the page buffer uses to bypass the double write
+ *					   buffer for its pages
+ *   return: true/false (always false until the database is restarted)
+ *   volid(in): Volume identifier
+ */
+bool
+pgbuf_is_temporary_purpose_volume (VOLID volid)
+{
+  return pgbuf_is_temporary_volume (volid);
 }
 
 /*
@@ -11819,8 +11873,11 @@ copy_unflushed_lsa:
     }
   else
     {
-      /* Record number of writes in statistics */
-      write_mode = (dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE);
+      /* Record number of writes in statistics.
+       * Pages of temporary purpose volumes are not synchronized by the compensating synchronization of the permanent
+       * volumes (fileio_synchronize_all), so their writes must not count toward it either. */
+      write_mode = ((dwb_is_created () == true || is_temp) ? FILEIO_WRITE_NO_COMPENSATE_WRITE
+		    : FILEIO_WRITE_DEFAULT_WRITE);
 
       perfmon_inc_stat (thread_p, PSTAT_PB_NUM_IOWRITES);
       if (fileio_write (thread_p, fileio_get_volume_descriptor (bufptr->vpid.volid), iopage, bufptr->vpid.pageid,
@@ -15935,6 +15992,13 @@ pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   pgbuf_set_dirty (thread_p, page_to_flush, DONT_FREE);
   pgbuf_flush (thread_p, page_to_flush, DONT_FREE);
   pgbuf_unfix (thread_p, page_to_flush);
+
+  /* A volume with temporary purposes is not synchronized by checkpoints, so synchronize the restored header here.
+   * A failure is only written to the error log (er_set in fileio_synchronize) and does not replace the error of the
+   * caller that is rolling back: an error from a recovery function while rolling back is not expected. */
+  er_stack_push ();
+  (void) disk_sync_if_temporary_purpose (thread_p, vpid_to_flush.volid);
+  er_stack_pop ();
 
   return NO_ERROR;
 }
