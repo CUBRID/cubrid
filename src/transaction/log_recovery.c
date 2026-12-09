@@ -113,6 +113,10 @@ static int log_recovery_get_redo_parallel_count ();
 
 static void log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const LOG_LSA * end_redo_lsa);
 static void log_recovery_2pc_reactivate_mvccids (THREAD_ENTRY * thread_p);
+static void log_recovery_2pc_restore_unique_stats (THREAD_ENTRY * thread_p);
+static int log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+static int log_recovery_2pc_read_redo_data (THREAD_ENTRY * thread_p, log_reader & reader, LOG_RCVINDEX rcvindex,
+					    LOG_ZIP * zip, bool * found);
 static void log_recovery_2pc_restore_prev_versions (THREAD_ENTRY * thread_p);
 static void log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_TDES * tdes,
 							 LOG_PAGE * log_page);
@@ -416,6 +420,11 @@ end:
 
   if (rcv->pgptr != NULL)
     {
+      if (heap_bestspace_is_heap_rcvindex (rcvindex))
+	{
+	  /* the compensation set the page LSA past every redo of the page: the undone state is its final one */
+	  heap_bestspace_rv_record (thread_p, rcv->pgptr);
+	}
       pgbuf_unfix (thread_p, rcv->pgptr);
     }
 
@@ -543,6 +552,11 @@ log_rv_fix_page_and_check_redo_is_needed (THREAD_ENTRY * thread_p, const VPID & 
 	  /* already applied, make sure to unfix the page */
 	  // only acceptable during recovery, not acceptable for replication
 	  assert (log_is_in_crash_recovery ());
+	  if (heap_bestspace_is_heap_rcvindex (rcvindex) && log_is_in_crash_recovery ())
+	    {
+	      /* the disk copy is newer than this record and may be the last state of the page that recovery sees */
+	      heap_bestspace_rv_record (thread_p, rcv.pgptr);
+	    }
 	  pgbuf_unfix_and_init (thread_p, rcv.pgptr);
 	  return false;
 	}
@@ -745,13 +759,13 @@ log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log_reader & l
 /*
  * log_recovery - Recover information
  *
- * return: nothing
+ * return: true when the checkpoint at the end of recovery completed
  *
  *   ismedia_crash(in):Are we recovering from a media crash ?
  *   stopat(in):
  *
  */
-void
+bool
 log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 {
   LOG_TDES *rcv_tdes;		/* Tran. descriptor for the recovery phase */
@@ -761,6 +775,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
   LOG_LSA start_redolsa;	/* Where to start redo phase */
   LOG_LSA end_redo_lsa;		/* Where to stop the redo phase */
   bool did_incom_recovery;
+  bool chkpt_done;
   int tran_index;
   INT64 num_redo_log_records;
   int error_code = NO_ERROR;
@@ -781,7 +796,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:LOG_FIND_TDES");
-      return;
+      return false;
     }
 
   rcv_tran_index = tran_index;
@@ -799,6 +814,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   er_log_debug (ARG_FILE_LINE, "RECOVERY: start with %lld|%d and stop at %lld", LSA_AS_ARGS (&log_Gl.hdr.chkpt_lsa),
 		stopat != NULL ? *stopat : -1);
+
+  /* measure the heap pages that redo and undo change into an empty table (an SA mode process can restart again) */
+  heap_bestspace_rv_start ();
 
   /* Find the starting LSA for the analysis phase */
 
@@ -850,6 +868,48 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHED, 1, "ANALYSIS");
 
+  /* The header's MVCC op log LSA moves when a record enters the prior list, and the header is written without the log
+   * up to it (logpb_flush_header (): a checkpoint, an archive, the archive removal).  After a crash it may then name a
+   * record that never reached the disk, past the end the analysis found; redo puts back the last MVCC op record it
+   * meets, but finds none when the redo range has none, and vacuum would then walk from a page that is not in this log
+   * (vacuum_recover_lost_block_data ()).  The cached block goes with it: its records past the end are lost with their
+   * transactions, whose changes are not on the data pages either (WAL).  A log that ends with its end-of-log record ends
+   * the analysis there, and the next record is appended in its place (log_rv_analysis_log_end ()): a header naming that
+   * address names a record that never reached the disk too, and vacuum would read the record recovery writes there as its
+   * MVCC op record.  So the cache goes with any address at or past the append address; the last record itself stays,
+   * when the analysis found no end-of-log record and appends after it.
+   * The header then names the last MVCC op record that is in the log.  Recovery appends MVCC op records before vacuum
+   * boots (log_recovery_finish_all_postpone () reruns an OOS drop postpone, which appends RVOOS_NOTIFY_VACUUM), each
+   * links to the record the header names, and vacuum stops at a null link both when it rebuilds the lost blocks and
+   * when it walks a block (vacuum_process_log_block ()): the records before the first one recovery appends would never
+   * be vacuumed.  Redo moves the header to any MVCC op record in the redo range, so the search starts at the redo start;
+   * as recovery does not know the blocks in vacuum data yet, it stops at the oldest log page still there, or at a vacuum
+   * complete record as vacuum's own search does. */
+  const LOG_LSA rcv_append_lsa = log_Gl.hdr.append_lsa;
+  if (!LSA_ISNULL (&log_Gl.hdr.mvcc_op_log_lsa) && !LSA_ISNULL (&end_redo_lsa)
+      && (LSA_GT (&log_Gl.hdr.mvcc_op_log_lsa, &end_redo_lsa)
+	  || (!LSA_ISNULL (&rcv_append_lsa) && LSA_GE (&log_Gl.hdr.mvcc_op_log_lsa, &rcv_append_lsa))))
+    {
+      er_log_debug (ARG_FILE_LINE,
+		    "log_recovery: the header's mvcc_op_log_lsa (%lld|%d) is not in the log (end %lld|%d, "
+		    "append %lld|%d), its vacuum block cache is reset", LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa),
+		    LSA_AS_ARGS (&end_redo_lsa), LSA_AS_ARGS (&rcv_append_lsa));
+      logpb_vacuum_reset_log_header_cache (thread_p, &log_Gl.hdr);
+
+      const LOG_PAGEID oldest_pageid = logpb_find_oldest_available_page_id (thread_p);
+      if (oldest_pageid == NULL_PAGEID
+	  || vacuum_find_last_mvcc_op_log_lsa (thread_p, &start_redolsa, oldest_pageid - 1, LOG_CS_FORCE_USE,
+					       &log_Gl.hdr.mvcc_op_log_lsa) != NO_ERROR)
+	{
+	  /* left to the search vacuum does from the checkpoint when it boots, as the second case above says */
+	  LSA_SET_NULL (&log_Gl.hdr.mvcc_op_log_lsa);
+	  er_clear ();
+	}
+      er_log_debug (ARG_FILE_LINE,
+		    "log_recovery: the header's mvcc_op_log_lsa is the last MVCC op record up to the redo "
+		    "start %lld|%d: %lld|%d", LSA_AS_ARGS (&start_redolsa), LSA_AS_ARGS (&log_Gl.hdr.mvcc_op_log_lsa));
+    }
+
   log_Gl.chkpt_redo_lsa.store (start_redolsa);
 
   LOG_SET_CURRENT_TRAN_INDEX (thread_p, rcv_tran_index);
@@ -857,7 +917,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:logpb_fetch_start_append_page");
       // dead-ended. not reach here
-      return;
+      return false;
     }
 
   if (did_incom_recovery == false)
@@ -944,7 +1004,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
   logpb_decache_archive_info (thread_p);
 
   LOG_CS_EXIT (thread_p);
-  (void) logpb_checkpoint (thread_p);
+  /* with measured pages pending this checkpoint fails; the boot reruns it (log_run_deferred_restart_checkpoint ()) */
+  heap_bestspace_rv_finish (thread_p);
+  chkpt_done = (logpb_checkpoint (thread_p) != NULL_PAGEID);
   LOG_CS_ENTER (thread_p);
 
   /* Flush all dirty pages */
@@ -959,7 +1021,8 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  /* the restored volumes may not be on disk: keep the mark, so that a restart refuses them */
 	  logpb_flush_header (thread_p);
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery: the restored volumes are not on disk");
-	  return;
+	  // dead-ended. not reach here
+	  return false;
 	}
       /* the restored volumes are now on disk with the log replayed */
       log_Gl.hdr.is_restore_incomplete = 0;
@@ -973,7 +1036,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       assert (false);
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:locator_initialize");
       // dead-ended. not reach here
-      return;
+      return false;
     }
 
   /* Remove all class representations. */
@@ -983,13 +1046,15 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       assert (false);
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery:heap_classrepr_restart_cache");
       // dead-ended. not reach here
-      return;
+      return false;
     }
 
   /* Undelivered DBLink 2PC decisions (_db_global_tran) are replayed by boot_restart_server () on every
    * server start, not only after crash recovery. See dblink_2pc_daemon_recovery_with_thread (). */
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_FINISHED, 0);
+
+  return chkpt_done;
 }
 
 /*
@@ -3514,6 +3579,183 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
 }
 
 /*
+ * log_recovery_2pc_restore_unique_stats - give the in-doubt transactions back the unique statistics they collected
+ *
+ * Note: The statistics live only in memory, and the commit of an in-doubt transaction applies them to the indexes.
+ *       Its prepare logged them in the record just before the prepare record (logtb_tran_log_unique_stats_for_2pc).
+ *       A prepare logged without that record (older version) leaves the statistics empty, as before, and so do a
+ *       malformed record and a failure to allocate or build the statistics. A log page that cannot be read and a
+ *       failure to copy or unzip the data of the record stop the restart, as everywhere else in recovery.
+ */
+static void
+log_recovery_2pc_restore_unique_stats (THREAD_ENTRY * thread_p)
+{
+  int i;
+
+  for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
+    {
+      LOG_TDES *tdes = LOG_FIND_TDES (i);
+
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->state == TRAN_UNACTIVE_2PC_PREPARE)
+	{
+	  if (log_recovery_2pc_restore_tran_unique_stats (thread_p, tdes) != NO_ERROR)
+	    {
+	      /* The error is in the error log (a malformed record or a failed allocation; a failure to read the log is
+	       * fatal before it gets here). Go on with empty statistics for this transaction, as an older version does:
+	       * its commit then leaves the unique statistics of its indexes off by its changes, but the restart
+	       * completes. */
+	      er_log_debug (ARG_FILE_LINE, "log_recovery_2pc_restore_unique_stats: trid = %d, gtrid = %d goes on with"
+			    " empty unique statistics\n", tdes->trid, tdes->gtrid);
+	      logtb_rv_2pc_clear_unique_stats (thread_p, tdes);
+	      er_clear ();
+	    }
+	}
+    }
+}
+
+/*
+ * log_recovery_2pc_read_redo_data - read the data of a redo log record of the given recovery index
+ *
+ * return: error code
+ *
+ *   reader(in/out): positioned at the start of the record (its header)
+ *   rcvindex(in): recovery index wanted
+ *   zip(in/out): the data, when found
+ *   found(out): whether the record has the recovery index; the data of other records is not read
+ */
+static int
+log_recovery_2pc_read_redo_data (THREAD_ENTRY * thread_p, log_reader & reader, LOG_RCVINDEX rcvindex, LOG_ZIP * zip,
+				 bool * found)
+{
+  bool is_zip = false;
+
+  *found = false;
+
+  reader.add_align (sizeof (LOG_RECORD_HEADER));
+  reader.advance_when_does_not_fit (sizeof (LOG_REC_REDO));
+  // *INDENT-OFF*
+  const LOG_REC_REDO redo = reader.reinterpret_copy_and_add_align<LOG_REC_REDO> ();
+  // *INDENT-ON*
+
+  if (redo.data.rcvindex != rcvindex)
+    {
+      return NO_ERROR;
+    }
+  *found = true;
+  return log_rv_get_unzip_log_data (thread_p, redo.length, reader, zip, is_zip);
+}
+
+/*
+ * log_recovery_2pc_restore_tran_unique_stats - restore the unique statistics of one in-doubt transaction
+ *
+ * return: error code
+ *
+ * Note: The records after the prepare belong to a commit that was interrupted by the crash and that the coordinator
+ *       will resume. Redo applied each RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT among them already, so the resumed commit
+ *       must not add the statistics of those indexes again.
+ */
+static int
+log_recovery_2pc_restore_tran_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
+{
+  // *INDENT-OFF*
+  log_reader reader (LOG_CS_FORCE_USE);
+  // *INDENT-ON*
+  LOG_RECORD_HEADER rec_header;
+  LOG_LSA lsa, prepare_lsa = LSA_INITIALIZER;
+  LOG_ZIP *zip;
+  BTID btid;
+  bool found;
+  int error_code = NO_ERROR;
+
+  for (lsa = tdes->tail_lsa; !LSA_ISNULL (&lsa); lsa = rec_header.prev_tranlsa)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type == LOG_2PC_PREPARE)
+	{
+	  prepare_lsa = lsa;
+	  break;
+	}
+    }
+  if (LSA_ISNULL (&prepare_lsa) || LSA_ISNULL (&rec_header.prev_tranlsa))
+    {
+      return NO_ERROR;
+    }
+
+  zip = log_zip_alloc (IO_PAGESIZE);
+  if (zip == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  /* the record before the prepare */
+  if (reader.set_lsa_and_fetch_page (rec_header.prev_tranlsa) != NO_ERROR)
+    {
+      error_code = ER_FAILED;
+      goto end;
+    }
+  // *INDENT-OFF*
+  rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+  // *INDENT-ON*
+  if (rec_header.type != LOG_REDO_DATA)
+    {
+      goto end;
+    }
+  error_code = log_recovery_2pc_read_redo_data (thread_p, reader, RVBT_2PC_UNIQUE_STATS, zip, &found);
+  if (error_code != NO_ERROR || !found)
+    {
+      goto end;
+    }
+  error_code = logtb_rv_2pc_restore_unique_stats (thread_p, tdes, zip->log_data, zip->data_length);
+  if (error_code != NO_ERROR)
+    {
+      goto end;
+    }
+
+  for (lsa = tdes->tail_lsa; LSA_GT (&lsa, &prepare_lsa); lsa = rec_header.prev_tranlsa)
+    {
+      if (reader.set_lsa_and_fetch_page (lsa) != NO_ERROR)
+	{
+	  error_code = ER_FAILED;
+	  goto end;
+	}
+      // *INDENT-OFF*
+      rec_header = *reader.reinterpret_cptr<LOG_RECORD_HEADER> ();
+      // *INDENT-ON*
+      if (rec_header.type != LOG_REDO_DATA)
+	{
+	  continue;
+	}
+      error_code = log_recovery_2pc_read_redo_data (thread_p, reader, RVBT_LOG_GLOBAL_UNIQUE_STATS_COMMIT, zip, &found);
+      if (error_code != NO_ERROR)
+	{
+	  goto end;
+	}
+      if (found)
+	{
+	  if (zip->data_length < OR_BTID_ALIGNED_SIZE)
+	    {
+	      assert (false);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	      error_code = ER_GENERIC_ERROR;
+	      goto end;
+	    }
+	  OR_GET_BTID (zip->log_data, &btid);
+	  logtb_rv_2pc_skip_applied_unique_stats (thread_p, tdes, &btid);
+	}
+    }
+
+end:
+  log_zip_free (zip);
+  return error_code;
+}
+
+/*
  * log_recovery_refuse_no_logging_index_replay () - fail-stop a media recovery replay that reaches a record left
  *   by a no-logging index build (loaddb).  Its index pages were never WAL-logged, so replaying past it
  *   cannot reconstruct them.  A replay in which the index would survive always dispatches either the
@@ -3531,8 +3773,8 @@ log_recovery_refuse_no_logging_index_replay (THREAD_ENTRY * thread_p, const LOG_
   if (catmsg == NULL)
     {
       catmsg = (char *) "This backup and log chain contains a no-logging index build (loaddb) and cannot be "
-	"replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a "
-	"time before it.";
+	"replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it "
+	"(-d).";
     }
 
   if (lsa != NULL && !LSA_ISNULL (lsa))
@@ -4307,6 +4549,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
    * skip the self-lock wait. */
   log_recovery_2pc_reactivate_mvccids (thread_p);
   log_recovery_2pc_restore_prev_versions (thread_p);
+  log_recovery_2pc_restore_unique_stats (thread_p);
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHING_UP, 1, "REDO");
 

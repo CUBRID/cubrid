@@ -138,6 +138,24 @@ pt_find_table_access (PARSER_CONTEXT *parser, PT_NODE *tree, void *arg, int *con
 
 namespace cubmethod
 {
+  static const stmt_cache_ops *lent_stmt_cache = nullptr;
+
+  void
+  set_stmt_cache_ops (const stmt_cache_ops *ops)
+  {
+    lent_stmt_cache = ops;
+  }
+
+  /* not a PREPARE whose flags change its session or its reply, nor a CALL, whose session does not own its text; the
+   * other flags are part of the key */
+  static bool
+  stmt_cache_serves (int flag)
+  {
+    return lent_stmt_cache != nullptr
+	   && (flag & (PREPARE_INCLUDE_OID | PREPARE_UPDATABLE | PREPARE_QUERY_INFO | PREPARE_XASL_CACHE_PINNED
+		       | PREPARE_CALL)) == 0;
+  }
+
   callback_handler::callback_handler (int max_query_handler)
   {
     m_query_handlers.resize (max_query_handler, nullptr);
@@ -266,11 +284,16 @@ namespace cubmethod
     TRANID tid;
     unpacker.unpack_all (sql, flag, tid);
 
+    bool in_only_bind = (flag & PREPARE_IN_ONLY_BIND) != 0;
+
     /* find in m_sql_handler_map */
     query_handler *handler = get_query_handler_by_sql (sql, [&] (query_handler *h)
     {
+      /* Reuse only a handler compiled with the same IN-only mark, in either direction.
+       * The check of OUT arguments depends on the mark. */
       return h->get_is_occupied() == false && (h->get_tran_id () == NULL_TRANID || h->get_tran_id() == tid)
-	     && h->get_user_name ().compare (au_get_current_user_name ()) == 0;
+	     && h->get_user_name ().compare (au_get_current_user_name ()) == 0
+	     && h->is_in_only_bind () == in_only_bind;
     });
 
     if (handler != nullptr && handler->is_execute_prepare () && handler->prepare_in_new_session (flag) != NO_ERROR)
@@ -283,21 +306,37 @@ namespace cubmethod
       }
     else if (handler == nullptr)
       {
-	/* not found in statement handler cache */
-	handler = new_query_handler ();
-	if (handler == nullptr)
+	/* not found in statement handler cache: the statement cache may keep a compilation of an earlier transaction */
+	int error = NO_ERROR;
+	DB_SESSION *kept = stmt_cache_serves (flag) ? lent_stmt_cache->take (sql.c_str (), flag, &error) : NULL;
+
+	handler = (error == NO_ERROR) ? new_query_handler () : nullptr;
+	if (error != NO_ERROR)
+	  {
+	    m_error_ctx.set_error (error, db_error_string (1), __FILE__, __LINE__);
+	  }
+	else if (handler == nullptr)
 	  {
 	    // TODO: proper error code
 	    m_error_ctx.set_error (METHOD_CALLBACK_ER_NO_MORE_MEMORY, NULL, __FILE__, __LINE__);
+	    if (kept != NULL)
+	      {
+		db_close_session (kept);
+	      }
 	  }
 	else
 	  {
-	    int error = handler->prepare (sql, flag);
+	    error = handler->prepare (sql, flag, kept);
 	    if (error == NO_ERROR)
 	      {
 		// add to statement handler cache
 		m_sql_handler_map.emplace (sql, handler->get_id ());
 		handler->set_tran_id (tid);
+		if (kept == NULL && stmt_cache_serves (flag))
+		  {
+		    /* recorded now, in the transaction the compilation checked its privileges in */
+		    lent_stmt_cache->record (sql.c_str (), flag, handler->get_db_session ());
+		  }
 	      }
 	    else
 	      {
@@ -657,11 +696,18 @@ namespace cubmethod
 	    /* the rewritten query is embedded verbatim in the compiled PL/CSQL class and re-parsed at runtime.
 	     * keep the original text with the text edits if possible; printing the compiled tree is the fallback */
 	    std::string edited_text;
+	    /* a text with a host variable for each PL/CSQL variable, as the statement was before view translation */
 	    bool use_text_edits = make_static_sql_text (parser, s, edited_text);
 
 	    if (use_text_edits)
 	      {
 		semantics.rewritten_query = edited_text;
+	      }
+	    else if (parser->static_sql_untranslated_text != NULL)
+	      {
+		/* the compiled tree can not be printed (see pt_keep_static_sql_tree ()) */
+		semantics.rewritten_query = parser->static_sql_untranslated_text;
+		use_text_edits = true;
 	      }
 	    else
 	      {
@@ -709,21 +755,24 @@ namespace cubmethod
 		 * Instead, we count the actual number of markers as follows.
 		*/
 		int markers_cnt = 0;
+		int max_index = -1;
 		DB_MARKER *marker_save = marker;
 		do
 		  {
 		    markers_cnt++;
+		    max_index = MAX (max_index, marker->info.host_var.index);
 		    marker = db_marker_next (marker);
 		  }
 		while (marker);
 		marker = marker_save;
 
-		semantics.hvs.resize (markers_cnt);
+		/* the text keeps the index of a PL/CSQL variable that a rewrite removed from the compiled statement */
+		semantics.hvs.resize (use_text_edits ? MAX (markers_cnt, max_index + 1) : markers_cnt);
 
 		do
 		  {
 		    int idx = marker->info.host_var.index;
-		    if (idx >= markers_cnt)
+		    if (idx >= (int) semantics.hvs.size ())
 		      {
 			error = ER_FAILED;
 			semantics.sql_type = error;
@@ -785,18 +834,30 @@ namespace cubmethod
 	      {
 		/* the host variables in the text are "?:N" with the indexes of the PL/CSQL variables, and each of them
 		 * needs its value. a PL/CSQL variable removed from the compiled statement (e.g. with an ORDER BY of
-		 * an IN subquery, or with an unused column of a merged derived table) has no marker: print the tree */
-		bool all_bound = semantics.hvs.size () >= (size_t) parser->host_var_count;
+		 * an IN subquery, or with an unused column of a merged derived table) has no marker: it is bound by its
+		 * label, and the statement compiled again at runtime removes it again */
+		const PT_STATIC_SQL_HOST_VAR *pl_vars = parser->static_sql_host_vars;
+		bool all_bound = true;
 
 		for (int k = 0; all_bound && k < parser->host_var_count; k++)
 		  {
-		    all_bound = (semantics.hvs[k].mode != 0);
+		    all_bound = ((size_t) k < semantics.hvs.size () && semantics.hvs[k].mode != 0)
+				|| (pl_vars != NULL && pl_vars[k].label != NULL);
 		  }
 
 		if (all_bound)
 		  {
 		    /* auto-parameterized values (the indexes after them) are not in the text, where they are literals */
 		    semantics.hvs.resize (parser->host_var_count);
+
+		    for (int k = 0; k < parser->host_var_count; k++)
+		      {
+			if (semantics.hvs[k].mode == 0)
+			  {
+			    semantics.hvs[k].mode = 1;
+			    semantics.hvs[k].name.assign (pl_vars[k].label);
+			  }
+		      }
 		  }
 		else
 		  {
@@ -1216,6 +1277,19 @@ exit:
     return handler;
   }
 
+  /* the store closes a session recorded before it was last emptied, as when the CAS frees the handles after it
+   * emptied the store for a client or a connection that ends */
+  void
+  callback_handler::keep_compilation (query_handler *handler)
+  {
+    DB_SESSION *session = (lent_stmt_cache != nullptr && handler != nullptr) ? handler->release_compilation () : NULL;
+
+    if (session != NULL)
+      {
+	lent_stmt_cache->keep (handler->get_sql_stmt ().c_str (), handler->get_prepare_flag (), session);
+      }
+  }
+
   query_handler *
   callback_handler::get_query_handler_by_id (const int id)
   {
@@ -1269,6 +1343,10 @@ exit:
   {
     for (int i = 0; i < (int) m_query_handlers.size(); i++)
       {
+	if (is_free)
+	  {
+	    keep_compilation (m_query_handlers[i]);
+	  }
 	free_query_handle (i, is_free);
       }
   }

@@ -3054,6 +3054,35 @@ pt_get_expression_definition (const PT_OP_TYPE op, EXPRESSION_DEFINITION * def)
       def->overloads_count = num;
       break;
 
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
+      num = 0;
+
+      /* one overload */
+
+      sig.arg1_type.type = pt_arg_type::GENERIC;
+      sig.arg1_type.val.generic_type = PT_GENERIC_TYPE_CHAR;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = PT_TYPE_INTEGER;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
+      num = 0;
+
+      /* one overload */
+
+      sig.arg1_type.type = pt_arg_type::NORMAL;
+      sig.arg1_type.val.type = PT_TYPE_OBJECT;
+      sig.return_type.type = pt_arg_type::NORMAL;
+      sig.return_type.val.type = (op == PT_CLASS_LAST_ANALYZED_BY_OID) ? PT_TYPE_DATETIME : PT_TYPE_INTEGER;
+      def->overloads[num++] = sig;
+
+      def->overloads_count = num;
+      break;
+
     case PT_SIGN:
       num = 0;
 
@@ -6645,6 +6674,41 @@ pt_is_symmetric_type (const PT_TYPE_ENUM type_enum)
 }
 
 /*
+ * pt_is_string_argument () - CBRD-28629: whether every signature of the operator that has the argument (0 for the
+ *   first) takes a string there: type checking casts there an operand it could not type into a string
+ */
+bool
+pt_is_string_argument (const PT_OP_TYPE op, const int arg_index)
+{
+  EXPRESSION_DEFINITION def;
+  if (arg_index < 0 || arg_index > 2 || !pt_get_expression_definition (op, &def))
+    {
+      return false;
+    }
+  bool has_argument = false;
+  for (int i = 0; i < def.overloads_count; i++)
+    {
+      const EXPRESSION_SIGNATURE *sig = &def.overloads[i];
+      const PT_ARG_TYPE *arg = arg_index == 0 ? &sig->arg1_type : arg_index == 1 ? &sig->arg2_type : &sig->arg3_type;
+      if (arg->type == pt_arg_type::NORMAL && arg->val.type == PT_TYPE_NONE)
+	{
+	  /* a signature without the argument (the one-argument LTRIM, FROM_UNIXTIME without a format) */
+	  continue;
+	}
+      const bool takes_string = arg->type == pt_arg_type::NORMAL ? PT_IS_CHAR_STRING_TYPE (arg->val.type)
+	: arg->type == pt_arg_type::GENERIC && (arg->val.generic_type == PT_GENERIC_TYPE_STRING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_STRING_VARYING
+						|| arg->val.generic_type == PT_GENERIC_TYPE_CHAR);
+      if (!takes_string)
+	{
+	  return false;
+	}
+      has_argument = true;
+    }
+  return has_argument;
+}
+
+/*
  * pt_is_symmetric_op () -
  *   return:
  *   op(in):
@@ -6796,6 +6860,8 @@ pt_is_symmetric_op (const PT_OP_TYPE op)
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_INCR:
     case PT_DECR:
     case PT_RAND:
@@ -7434,6 +7500,7 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
   const char *alias_print;
   PT_SELECT_INFO *subq;
   PT_NODE *col, *set, *spec, *old_list, *old_col;
+  PT_NODE *false_query;
 
   if (node->info.query.flag.has_outer_spec == 1 || node->info.query.flag.is_sort_spec
       || node->info.query.flag.is_insert_select)
@@ -7590,12 +7657,14 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
       alias_print = node->alias_print;
 
       node->next = NULL;
-      parser_free_tree (parser, node);
+      false_query = node;
 
+      /* the folded query is out of the tree, where no walk frees it: the parser owns it, and frees it (the values of
+       * its nodes included) only when it is freed (pt_register_false_query ()) */
       node = parser_new_node (parser, PT_VALUE);
-      if (!node)
+      if (node == NULL || pt_register_false_query (parser, false_query) == NULL)
 	{
-	  PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  PT_ERRORm (parser, false_query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
 	  return NULL;
 	}
 
@@ -7605,6 +7674,9 @@ pt_to_false_subquery (PARSER_CONTEXT * parser, PT_NODE * node)
       node->type_enum = PT_TYPE_NULL;
       node->info.value.location = 0;
       node->info.value.is_false_where = true;
+      /* kept for printing: a view stores its query printed after this folding, and the grammar does not take a value
+       * for a derived table or a CTE definition. The query keeps the types of its columns, which a NULL lacks */
+      node->info.value.false_query = false_query;
       node->flag.is_hidden_column = hidden;
       node->next = next;	/* restore link */
 
@@ -7839,16 +7911,25 @@ pt_eval_type_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
     case PT_UNION:
     case PT_DIFFERENCE:
     case PT_INTERSECTION:
-      /* propagate to children */
+      /* propagate to children. An operand that returns no row is folded by the set operation, which still reads the
+       * domains of its columns then (pt_fold_union ()), not into a value by itself (pt_eval_type ()) */
       arg1 = node->info.query.q.union_.arg1;
       arg2 = node->info.query.q.union_.arg2;
       if (arg1 != NULL)
 	{
 	  arg1->info.query.flag.has_outer_spec = node->info.query.flag.has_outer_spec;
+	  if (PT_IS_QUERY_NODE_TYPE (arg1->node_type))
+	    {
+	      arg1->info.query.flag.stays_query = 1;
+	    }
 	}
       if (arg2 != NULL)
 	{
 	  arg2->info.query.flag.has_outer_spec = node->info.query.flag.has_outer_spec;
+	  if (PT_IS_QUERY_NODE_TYPE (arg2->node_type))
+	    {
+	      arg2->info.query.flag.stays_query = 1;
+	    }
 	}
 
       /* rewrite limit clause as numbering expression and add it to the corresponding predicate */
@@ -8588,10 +8669,15 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
 
       is_subquery = node->info.query.is_subquery;
 
+      /* A query that stays a query (stays_query) is not folded into a value: an operand of a set operation, which
+       * the set operation folds (pt_fold_union ()) and whose select list holds the collations in which the set
+       * operation compares the columns of the operand it folds to (pt_fold_union_collation ()), and a SELECT of the
+       * statement itself, even in parentheses, which would leave the statement nothing to execute
+       * (pt_mark_set_operations_stay_queries (), CBRD-28385). */
       if (sc_info->donot_fold == false
 	  && (is_subquery == PT_IS_SUBQUERY || is_subquery == PT_IS_UNION_SUBQUERY
 	      || is_subquery == PT_IS_CTE_NON_REC_SUBQUERY || is_subquery == PT_IS_CTE_REC_SUBQUERY)
-	  && pt_false_where (parser, node))
+	  && !node->info.query.flag.stays_query && pt_false_where (parser, node))
 	{
 	  node = pt_to_false_subquery (parser, node);
 	}
@@ -8675,8 +8761,11 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       /* a PT_CTE node is actually a union between two queries */
     case PT_CTE:
 
-      /* check if union can be folded */
-      do_fold = pt_check_union_is_foldable (parser, node);
+      /* check if union can be folded. A typing pass that must not fold (donot_fold) leaves it, as it leaves a SELECT
+       * with a false WHERE above: the name binding of a derived table types its query that way to take the columns
+       * of the derived table from its select list, which a set operation folded into a value no longer has, so a
+       * column of a derived table whose operands are all empty was "not defined" (CBRD-28644) */
+      do_fold = sc_info->donot_fold ? STATEMENT_SET_FOLD_NOTHING : pt_check_union_is_foldable (parser, node);
       if (do_fold != STATEMENT_SET_FOLD_NOTHING)
 	{
 	  node = pt_fold_union (parser, node, do_fold);
@@ -8732,17 +8821,6 @@ pt_eval_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_
       break;
 
     case PT_NAME:
-      /* a key limit bind is always a BIGINT position, so the token, the plan and the bound value agree */
-      for (PT_NODE * limit = node->info.name.indx_key_limit; limit != NULL; limit = limit->next)
-	{
-	  if (limit->node_type == PT_HOST_VAR && limit->type_enum == PT_TYPE_MAYBE && limit->expected_domain == NULL)
-	    {
-	      SET_EXPECTED_DOMAIN (limit, tp_domain_resolve_default (DB_TYPE_BIGINT));
-	      pt_preset_hostvar_domain (parser, limit, false);
-	    }
-	}
-      break;
-
     case PT_VALUE:
     case PT_DOT_:
       /* these cases have types already assigned to them by parser and semantic name resolution. */
@@ -8955,57 +9033,6 @@ pt_chop_to_one_select_item (PARSER_CONTEXT * parser, PT_NODE * node)
 	  node->info.query.order_by = NULL;
 	}
     }
-}
-
-/*
- * pt_append_query_select_list () - append to the query's lists attrs
- *
- *  result: query with all lists updated
- *  parser(in):
- *  query(in):
- *  attrs(in): list of attributes to append to the query; a set operation
- *	       appends a separate copy to each of its arms
- */
-PT_NODE *
-pt_append_query_select_list (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * attrs)
-{
-  if (!attrs)
-    {
-      return query;
-    }
-
-  switch (query->node_type)
-    {
-    case PT_SELECT:
-      {
-	PT_NODE *select_list = query->info.query.q.select.list;
-
-	query->info.query.q.select.list = parser_append_node (attrs, select_list);
-	break;
-      }
-    case PT_DIFFERENCE:
-    case PT_INTERSECTION:
-    case PT_UNION:
-      {
-	/* a node can be linked into only one select list, so the second arm gets its own copy */
-	PT_NODE *attrs_copy = parser_copy_tree_list (parser, attrs);
-
-	if (attrs_copy == NULL)
-	  {
-	    PT_INTERNAL_ERROR (parser, "allocate new node");
-	    break;
-	  }
-
-	query->info.query.q.union_.arg1 = pt_append_query_select_list (parser, query->info.query.q.union_.arg1, attrs);
-	query->info.query.q.union_.arg2 =
-	  pt_append_query_select_list (parser, query->info.query.q.union_.arg2, attrs_copy);
-	break;
-      }
-    default:
-      break;
-    }
-
-  return query;
 }
 
 /*
@@ -9377,7 +9404,7 @@ pt_record_host_var_bind_domain (PARSER_CONTEXT * parser, const PT_NODE * hv_node
   const int index = hv_node->info.host_var.index;
   if (index < parser->host_var_count && parser->host_var_derived_from == NULL && parser->host_var_bind_domains != NULL
       && !hv_node->info.host_var.rule_cast && hv_node->info.host_var.pads_to == NULL
-      && !(parser->host_var_format_classes[index] & PT_HOST_VAR_BIND_DOMAIN))
+      && !hv_node->info.host_var.bind_copy && !(parser->host_var_format_classes[index] & PT_HOST_VAR_BIND_DOMAIN))
     {
       parser->host_var_bind_domains[index] = hv_node->expected_domain;
     }
@@ -9393,10 +9420,12 @@ static void
 pt_preset_hostvar_domain (PARSER_CONTEXT * parser, PT_NODE * hv_node, bool record_bind_domain)
 {
   pt_hv_consistent_data_type_with_domain (parser, hv_node);
-  if (parser->host_var_count <= hv_node->info.host_var.index || hv_node->info.host_var.pads_to != NULL)
+  if (parser->host_var_count <= hv_node->info.host_var.index || hv_node->info.host_var.pads_to != NULL
+      || hv_node->info.host_var.bind_copy)
     {
       /* automated parameters are not needed an expected domain; a bind copy does not type its user position:
-       * the type checking that runs again after the rewrites types it in its new comparison */
+       * the type checking that runs again after the rewrites types it in its new comparison, and a copy of
+       * another type than CHAR in its new context (CBRD-28563), whose domain the copy reads from a derived position */
       return;
     }
 
@@ -12388,8 +12417,23 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
   TP_DOMAIN_COLL_ACTION collation_flag = TP_DOMAIN_COLL_LEAVE;
 
   if (node->data_type)
-    {				/* node has already been resolved */
-      return NO_ERROR;
+    {
+      PT_TYPE_ENUM dt_type = node->data_type->type_enum;
+
+      if (dt_type == common_type || dt_type == node->type_enum
+	  || !((PT_IS_CHAR_STRING_TYPE (dt_type) && PT_IS_CHAR_STRING_TYPE (common_type))
+	       || (PT_IS_BIT_STRING_TYPE (dt_type) && PT_IS_BIT_STRING_TYPE (common_type))))
+	{
+	  /* node has already been resolved: a data type that agrees with the type of the node, such as the target
+	   * of a CAST, stays as it is */
+	  return NO_ERROR;
+	}
+      /* resolved as the fixed or the varying string of its kind by an earlier evaluation, which typing again changed:
+       * a CASE typed CHAR from its own branches, then VARCHAR once a CASE above it cast its ELSE (CBRD-28500). Its
+       * data type no longer agrees with its type. Kept, the domain the XASL takes from it would not be the type of
+       * the node, and a fold that copies the node by its type would carry the old domain. */
+      parser_free_tree (parser, node->data_type);
+      node->data_type = NULL;
     }
 
   /* Retrieve the domain information for arg1 & arg2 */
@@ -13550,6 +13594,241 @@ pt_eval_method_call_type (PARSER_CONTEXT * parser, PT_NODE * node)
     }
 
   return node;
+}
+
+/*
+ * pt_fixed_in_statement_pre () - stop at the first node whose value may change while the statement runs
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): bool, set when such a node is found
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_fixed_in_statement_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *varies = (bool *) arg;
+  PT_OP_TYPE op;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  switch (node->node_type)
+    {
+    case PT_DATA_TYPE:
+      /* names in a type are not column references */
+      *continue_walk = PT_LIST_WALK;
+      break;
+
+    case PT_NAME:
+      /* an interpreter parameter behaves like a constant */
+      if (node->info.name.meta_class != PT_PARAMETER)
+	{
+	  *varies = true;
+	}
+      break;
+
+    case PT_TUPLE_VALUE:
+    case PT_METHOD_CALL:
+      *varies = true;
+      break;
+
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+      /* a subquery that reads no outer row runs once for the statement, whatever it computes */
+      if (PT_IS_CORRELATED_SUBQUERY (node))
+	{
+	  *varies = true;
+	}
+      else
+	{
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
+    case PT_FUNCTION:
+      /* a value per group or row (GROUPBY_NUM is an aggregate or analytic one), or code the parser cannot see */
+      if (pt_is_aggregate_function (parser, node) || pt_is_analytic_function (parser, node)
+	  || node->info.function.function_type == PT_GENERIC || node->info.function.function_type == F_GENERIC)
+	{
+	  *varies = true;
+	}
+      break;
+
+    case PT_NODE_POINTER:
+      if (node->info.pointer.node != NULL)
+	{
+	  (void) parser_walk_tree (parser, node->info.pointer.node, pt_fixed_in_statement_pre, varies, NULL, NULL);
+	  *continue_walk = PT_LIST_WALK;
+	}
+      break;
+
+    case PT_EXPR:
+      op = node->info.expr.op;
+
+      switch (op)
+	{
+	case PT_RAND:
+	case PT_DRAND:
+	  /* without a seed it is one value for the statement; with one, a sequence or a value per row */
+	  if (node->info.expr.arg1 != NULL)
+	    {
+	      *varies = true;
+	    }
+	  break;
+
+	  /* another value, or a side effect, on every evaluation; or a state the statement's own execution changes
+	   * (ROW_COUNT () changes only after the statement) */
+	case PT_RANDOM:
+	case PT_DRANDOM:
+	case PT_SYS_GUID:
+	case PT_UUID:
+	case PT_INCR:
+	case PT_DECR:
+	case PT_DEFINE_VARIABLE:
+	case PT_LAST_INSERT_ID:
+	case PT_EXEC_STATS:
+	case PT_TRACE_STATS:
+	  *varies = true;
+	  break;
+
+	case PT_EVALUATE_VARIABLE:
+	  /* the value when it is first read, even if the statement also assigns the variable */
+	  break;
+
+	default:
+	  /* a row number, a value of the hierarchy row, or a serial */
+	  if (PT_IS_NUMBERING_AFTER_EXECUTION (op) || PT_REQUIRES_HIERARCHICAL_QUERY (op) || PT_IS_SERIAL (op))
+	    {
+	      *varies = true;
+	    }
+	  break;
+	}
+      break;
+
+    default:
+      break;
+    }
+
+  if (*varies)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_is_fixed_in_statement () - does an expression keep one value while the statement runs?
+ *   return: false if it reads the row or may give another value on another evaluation
+ *   parser(in):
+ *   expr(in):
+ *
+ * Note: the seed of a seeded RAND, DRAND, RANDOM or DRANDOM call decides here, for the server (the call's third
+ *       operand, pt_make_regu_rand ()) and for the client evaluator. The lists the optimizer and the caches keep, e.g.
+ *       qo_is_unshareable_expr (), answer other questions (where an expression may be evaluated, whether one
+ *       evaluation can be reused) and differ from this one.
+ */
+bool
+pt_is_fixed_in_statement (PARSER_CONTEXT * parser, PT_NODE * expr)
+{
+  bool varies = false;
+
+  assert (expr != NULL);
+
+  (void) parser_walk_tree (parser, expr, pt_fixed_in_statement_pre, &varies, NULL, NULL);
+
+  return !varies;
+}
+
+/*
+ * pt_start_rand_execution () - give a statement execution its own sequences of the fixed-seed random calls
+ *   return: the execution it interrupts, for pt_end_rand_execution ()
+ *   parser(in):
+ *
+ * Note: a number is never given twice, so no generator seeded in another execution matches it. A statement run inside
+ *       another on the same parser leaves the outer one's sequences as they were, as on the server, where each
+ *       statement has its own XASL.
+ */
+UINT64
+pt_start_rand_execution (PARSER_CONTEXT * parser)
+{
+  UINT64 outer = parser->rand_execution;
+
+  parser->rand_execution = ++parser->rand_executions;
+
+  return outer;
+}
+
+/*
+ * pt_end_rand_execution () - go back to the statement execution pt_start_rand_execution () interrupted
+ *   return: none
+ *   parser(in):
+ *   outer(in): what pt_start_rand_execution () returned
+ */
+void
+pt_end_rand_execution (PARSER_CONTEXT * parser, UINT64 outer)
+{
+  parser->rand_execution = outer;
+}
+
+/*
+ * pt_evaluate_seeded_rand () - the value of a seeded RAND, DRAND, RANDOM or DRANDOM call, by the server's rule
+ *   return: none
+ *   parser(in):
+ *   expr(in): the call
+ *   seed(in):
+ *   is_double(in): true for DRAND and DRANDOM
+ *   result(out):
+ */
+static void
+pt_evaluate_seeded_rand (PARSER_CONTEXT * parser, PT_NODE * expr, int seed, bool is_double, DB_VALUE * result)
+{
+  struct drand48_data local;
+  struct drand48_data *buf = &expr->info.expr.rand_buf;
+  bool reseeds;
+
+  if (parser->rand_execution == PT_RAND_OUTSIDE_EXECUTION)
+    {
+      /* a statement of its own that evaluates the call once: the first value, and nothing kept for later */
+      reseeds = true;
+    }
+  else
+    {
+      /* decide once in each statement execution; a fixed seed seeds the generator the call keeps for the rest of it */
+      if (expr->info.expr.rand_execution != parser->rand_execution)
+	{
+	  expr->info.expr.rand_execution = parser->rand_execution;
+	  expr->info.expr.rand_reseeds = !pt_is_fixed_in_statement (parser, expr->info.expr.arg1);
+	  if (!expr->info.expr.rand_reseeds)
+	    {
+	      srand48_r ((long) seed, buf);
+	    }
+	}
+      reseeds = expr->info.expr.rand_reseeds;
+    }
+
+  if (reseeds)
+    {
+      buf = &local;
+      srand48_r ((long) seed, buf);
+    }
+
+  if (is_double)
+    {
+      double d;
+
+      drand48_r (buf, &d);
+      db_make_double (result, d);
+    }
+  else
+    {
+      long int r;
+
+      lrand48_r (buf, &r);
+      db_make_int (result, r);
+    }
 }
 
 /*
@@ -16300,8 +16579,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
       else
 	{
-	  srand48 (db_get_int (arg1));
-	  db_make_int (result, lrand48 ());
+	  pt_evaluate_seeded_rand (parser, expr, db_get_int (arg1), false, result);
 	}
       break;
 
@@ -16312,8 +16590,7 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
       else
 	{
-	  srand48 (db_get_int (arg1));
-	  db_make_double (result, drand48 ());
+	  pt_evaluate_seeded_rand (parser, expr, db_get_int (arg1), true, result);
 	}
       break;
 
@@ -16326,12 +16603,12 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  struct timeval t;
 	  gettimeofday (&t, NULL);
 	  srand48 ((long) (t.tv_usec + lrand48 ()));
+	  db_make_int (result, lrand48 ());
 	}
       else
 	{
-	  srand48 (db_get_int (arg1));
+	  pt_evaluate_seeded_rand (parser, expr, db_get_int (arg1), false, result);
 	}
-      db_make_int (result, lrand48 ());
       break;
 
     case PT_DRANDOM:
@@ -16340,12 +16617,12 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	  struct timeval t;
 	  gettimeofday (&t, NULL);
 	  srand48 ((long) (t.tv_usec + lrand48 ()));
+	  db_make_double (result, drand48 ());
 	}
       else
 	{
-	  srand48 (db_get_int (arg1));
+	  pt_evaluate_seeded_rand (parser, expr, db_get_int (arg1), true, result);
 	}
-      db_make_double (result, drand48 ());
       break;
 
     case PT_FLOOR:
@@ -18504,7 +18781,10 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
     case PT_ESTIMATED_AVG_ROW_LENGTH:
     case PT_ESTIMATED_DATA_LENGTH:
     case PT_ESTIMATED_DATA_FREE:
+    case PT_CLASS_LAST_ANALYZED_BY_OID:
+    case PT_CLASS_STATS_STRATEGY_BY_OID:
     case PT_CURRENT_VALUE_BY_OID:
+    case PT_SENSITIVITY_LABEL_GRADE_LEVEL:
       /* constant folding for this expression is never performed : is always resolved on server */
       return 0;
     case PT_LIST_DBS:
@@ -18872,6 +19152,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 {
   PT_TYPE_ENUM type1, type2 = PT_TYPE_NONE, type3 = PT_TYPE_NONE, result_type;
   PT_NODE *opd1 = NULL, *opd2 = NULL, *opd3 = NULL, *result = NULL;
+  PT_NODE *host_var_opd1 = NULL, *host_var_opd2 = NULL, *host_var_opd3 = NULL;
   DB_VALUE dummy, dbval_res, *arg1, *arg2, *arg3;
   PT_OP_TYPE op;
   PT_NODE *expr_next;
@@ -18963,7 +19244,17 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	  db_make_int (&dbval_res, 0);
 	  break;
 	}
-      result = pt_dbval_to_value (parser, &dbval_res);
+      if (expr->or_next != NULL && db_get_int (&dbval_res) == 0)
+	{
+	  /* The predicate is a disjunct of a CNF term: the rest of the OR hangs on its or_next, which end: frees
+	   * together with the predicate. FALSE drops out of the OR and the rest of it stays, as the evaluation below
+	   * folds a disjunct; TRUE takes the whole OR. No value node is made for the FALSE that drops out. */
+	  result = parser_copy_tree_list (parser, expr->or_next);
+	}
+      else
+	{
+	  result = pt_dbval_to_value (parser, &dbval_res);
+	}
       if (result == NULL)
 	{
 	  has_error = true;
@@ -19032,7 +19323,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	   || op == PT_BLOB_TO_BIT || op == PT_BLOB_LENGTH || op == PT_CHAR_TO_CLOB || op == PT_CLOB_TO_CHAR
 	   || op == PT_CLOB_LENGTH || op == PT_EXEC_STATS || op == PT_TRACE_STATS || op == PT_TZ_OFFSET
 	   || op == PT_ESTIMATED_TABLE_ROWS || op == PT_ESTIMATED_AVG_ROW_LENGTH
-	   || op == PT_ESTIMATED_DATA_LENGTH || op == PT_ESTIMATED_DATA_FREE)
+	   || op == PT_ESTIMATED_DATA_LENGTH || op == PT_ESTIMATED_DATA_FREE || op == PT_CLASS_LAST_ANALYZED_BY_OID
+	   || op == PT_CLASS_STATS_STRATEGY_BY_OID)
     {
       goto end;
     }
@@ -19217,6 +19509,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	{
 	  opd1 = pt_dbval_to_value (parser, arg1);
 	  result->info.expr.arg1 = (op == PT_LIKE_ESCAPE) ? opd1 : result->info.expr.arg1;
+	  host_var_opd1 = (op == PT_LIKE_ESCAPE) ? NULL : opd1;
 	}
     }
 
@@ -19254,6 +19547,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 	{
 	  opd2 = pt_dbval_to_value (parser, arg2);
 	  result->info.expr.arg2 = (op == PT_LIKE) ? opd2 : result->info.expr.arg2;
+	  host_var_opd2 = (op == PT_LIKE) ? NULL : opd2;
 	}
     }
 
@@ -19416,6 +19710,13 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 
 	  [[fallthrough]];
 	default:
+	  if (op == PT_EQ && expr->info.expr.qualifier == PT_EQ_TORDER)
+	    {
+	      /* the DECODE equality compares a NULL as a value: a NULL first operand equals only the NULLs of the
+	       * second, which a NULL standing for that operand would make it equal to on every row (CBRD-28613), as
+	       * the first operand's check above keeps */
+	      goto end;
+	    }
 	  db_make_null (&dummy);
 	  arg2 = &dummy;
 	  type2 = PT_TYPE_NULL;
@@ -19497,6 +19798,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (!DB_IS_NULL (arg3))
 	{
 	  opd3 = pt_dbval_to_value (parser, arg3);
+	  host_var_opd3 = opd3;
 	}
     }
 
@@ -19765,8 +20067,24 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
       if (pt_evaluate_db_value_expr (parser, expr, op, arg1, arg2, arg3, &dbval_res, domain, opd1, opd2, opd3,
 				     qualifier))
 	{
+	  if ((op == PT_LIKE_LOWER_BOUND || op == PT_LIKE_UPPER_BOUND) && !DB_IS_NULL (&dbval_res)
+	      && QSTR_IS_ANY_CHAR_OR_BIT (DB_VALUE_DOMAIN_TYPE (&dbval_res)) && dbval_res.data.ch.info.is_max_string)
+	    {
+	      /* the bound of a pattern with no fixed prefix is the largest string of the domain (db_value_domain_max ()),
+	       * which only this process holds: as a value it reaches the server as the empty string, which no row
+	       * precedes, and the LIKE range loses every row (CBRD-28566). The server computes the bound instead */
+	      goto end;
+	    }
 	  result = pt_dbval_to_value (parser, &dbval_res);
-	  if (result)
+	  if (result && (op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+	    {
+	      /* an arm that continues the one before it prints as a fragment of that arm (" when ... else ..."), which
+	       * the value takes the place of: keep its text as a whole CASE or DECODE (CBRD-28562) */
+	      expr->info.expr.continued_case = 0;
+	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
+	      expr->info.expr.continued_case = 1;
+	    }
+	  else if (result)
 	    {
 	      result->expr_before_const_folding = pt_print_bytes (parser, expr);
 	    }
@@ -19887,6 +20205,11 @@ end:
   pr_clear_value (&dbval_res);
   parser->flag.set_host_var = save_set_host_var;
 
+  /* the values made above for host variables that the tree did not take */
+  parser_free_tree (parser, host_var_opd1);
+  parser_free_tree (parser, host_var_opd2);
+  parser_free_tree (parser, host_var_opd3);
+
   if (has_error)
     {
       if (!was_error_set)
@@ -19910,9 +20233,19 @@ end:
 	{
 	  if (alias_print == NULL || (PT_IS_VALUE_NODE (result) && !result->info.value.text))
 	    {
-	      /* print expr to alias_print */
+	      /* print expr to alias_print: an arm that continues the one before it prints whole, as for
+	       * expr_before_const_folding above, since the value prints as this text (CBRD-28562) */
 	      expr->alias_print = NULL;
-	      PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+	      if ((op == PT_CASE || op == PT_DECODE) && expr->info.expr.continued_case)
+		{
+		  expr->info.expr.continued_case = 0;
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		  expr->info.expr.continued_case = 1;
+		}
+	      else
+		{
+		  PT_NODE_PRINT_TO_ALIAS (parser, expr, PT_CONVERT_RANGE | PT_PRINT_NO_SPECIFIED_USER_NAME);
+		}
 	    }
 	  if (alias_print == NULL)
 	    {
