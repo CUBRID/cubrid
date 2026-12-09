@@ -1256,6 +1256,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
   log_Gl.loghdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
   if (log_Gl.loghdr_pgptr == NULL)
@@ -11963,9 +11965,26 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  error = cdc_rebuild_pending_dml_logs (thread_p, &rebuild_from_lsa, &process_lsa);
 	  if (error != NO_ERROR)
 	    {
+	      /* A transaction found before the failure may have ended in the part not read; left in the map, it would
+	       * hold every later keep_lsa back. One still running ends after process_lsa, where the producer sees its
+	       * end, and a later DML of it may still read its logs found here: keep only those. */
+              /* *INDENT-OFF* */
+	      for (auto it = cdc_Gl.producer.dml_pending_lsa.begin (); it != cdc_Gl.producer.dml_pending_lsa.end ();)
+		{
+		  if (logtb_is_active (thread_p, it->first))
+		    {
+		      ++it;
+		    }
+		  else
+		    {
+		      it = cdc_Gl.producer.dml_pending_lsa.erase (it);
+		    }
+		}
+              /* *INDENT-ON* */
+	      er_clear ();
 	      cdc_log ("cdc_loginfo_producer_execute : could not re-read the logs pending at (%lld | %d) "
-		       "from (%lld | %d), error %d", LSA_AS_ARGS (&process_lsa), LSA_AS_ARGS (&rebuild_from_lsa),
-		       error);
+		       "from (%lld | %d), error %d; %d running transactions kept", LSA_AS_ARGS (&process_lsa),
+		       LSA_AS_ARGS (&rebuild_from_lsa), error, (int) cdc_Gl.producer.dml_pending_lsa.size ());
 	    }
 	}
 
@@ -14373,6 +14392,20 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
       attrinfo_inited = true;
     }
 
+  /* Before the OOS values are looked for: a row of an older representation gives an error item and no values, even
+   * when its OOS values are no longer in the log or the OOS file. The check reads only the representation id in the
+   * record header, which the expansion keeps. */
+  if ((undo_recdes != NULL && cdc_check_if_schema_changed (undo_recdes, &attr_info))
+      || (redo_recdes != NULL && cdc_check_if_schema_changed (redo_recdes, &attr_info)))
+    {
+      FLASHBACK_ERROR_HANDLING (is_flashback, ER_FLASHBACK_SCHEMA_CHANGED, classoid, classname);
+
+      error_code = cdc_make_error_loginfo (trid, user, dml_type, classoid, dml_entry);
+      cdc_log ("cdc_make_dml_loginfo : failed to find class old representation ");
+
+      goto exit;
+    }
+
   error_code = cdc_expand_oos_record (thread_p, dml_lsa, oos_values, oos_values_collected, &undo_recdes,
 				      &expanded_undo_recdes, expanded_undo);
   if (error_code != NO_ERROR)
@@ -14388,16 +14421,6 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 
   if (undo_recdes != NULL)
     {
-      if (cdc_check_if_schema_changed (undo_recdes, &attr_info))
-	{
-	  FLASHBACK_ERROR_HANDLING (is_flashback, ER_FLASHBACK_SCHEMA_CHANGED, classoid, classname);
-
-	  error_code = cdc_make_error_loginfo (trid, user, dml_type, classoid, dml_entry);
-	  cdc_log ("cdc_make_dml_loginfo : failed to find class old representation ");
-
-	  goto exit;
-	}
-
       if ((error_code = heap_attrinfo_read_dbvalues (thread_p, &classoid, undo_recdes, &attr_info)) != NO_ERROR)
 	{
 	  goto exit;
@@ -14449,16 +14472,6 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 
   if (redo_recdes != NULL)
     {
-      if (cdc_check_if_schema_changed (redo_recdes, &attr_info))
-	{
-	  FLASHBACK_ERROR_HANDLING (is_flashback, ER_FLASHBACK_SCHEMA_CHANGED, classoid, classname);
-
-	  error_code = cdc_make_error_loginfo (trid, user, dml_type, classoid, dml_entry);
-	  cdc_log ("cdc_make_dml_loginfo : failed to find class old representation ");
-
-	  goto exit;
-	}
-
       if ((error_code = heap_attrinfo_read_dbvalues (thread_p, &classoid, redo_recdes, &attr_info)) != NO_ERROR)
 	{
 	  goto exit;
@@ -15538,6 +15551,31 @@ cdc_min_log_pageid_to_keep ()
 }
 
 /*
+ * cdc_keep_lsa_of - The oldest log that extraction from a position may read
+ *
+ * return: that log's LSA
+ *
+ *   lsa(in): a position a client extracts from
+ *
+ * NOTE: Extraction from a position may read logs of a DML in progress there, logged before it
+ *       (cdc_ends_pending_logs). That history is known for the end of the last bundle handed out and for its start,
+ *       which a client asks for again when it did not store the end. Anywhere else it is not known.
+ */
+static LOG_LSA
+cdc_keep_lsa_of (const LOG_LSA * lsa)
+{
+  if (LSA_EQ (lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, lsa))
+    {
+      return cdc_Gl.resume_keep_lsa;
+    }
+  if (LSA_EQ (lsa, &cdc_Gl.last_bundle_start_lsa) && LSA_LT (&cdc_Gl.last_bundle_keep_lsa, lsa))
+    {
+      return cdc_Gl.last_bundle_keep_lsa;
+    }
+  return *lsa;
+}
+
+/*
  * cdc_update_arv_num_to_keep - Remember the archive volume that holds the start of the bundle handed to a client
  *
  * return: nothing
@@ -15558,13 +15596,7 @@ cdc_update_arv_num_to_keep (THREAD_ENTRY * thread_p, const LOG_LSA * bundle_star
       return;
     }
 
-  /* Extracting from the end of what was handed out may read logs of a DML in progress there, logged before it
-   * (cdc_ends_pending_logs). Anywhere else, the history before the position is not known. */
-  keep_lsa = *bundle_start_lsa;
-  if (LSA_EQ (bundle_start_lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, &keep_lsa))
-    {
-      keep_lsa = cdc_Gl.resume_keep_lsa;
-    }
+  keep_lsa = cdc_keep_lsa_of (bundle_start_lsa);
   bundle_start_lsa = &keep_lsa;
 
   /* A session that is keeping up changes nothing here: the position is still in the active log and the header
@@ -15674,6 +15706,8 @@ cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p)
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
   if (LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr))
     {
@@ -17050,7 +17084,7 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
  *
  * return: NO_ERROR, or ER_FAILED when the volume cannot be read
  *
- *   arv_num(in): archive volume number
+ *   arv_num(in): archive volume number; the one to be created next (nxarv_num) is read from the active log
  *   first_lsa(out): LSA of that record
  */
 static int
@@ -17069,6 +17103,33 @@ cdc_first_lsa_of_archive (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * first_
   LSA_SET_NULL (first_lsa);
 
   LOG_CS_ENTER_READ_MODE (thread_p);
+  if (arv_num == log_Gl.hdr.nxarv_num)
+    {
+      /* A session that kept up leaves the header naming the volume not created yet: its pages are still in the
+       * active log, from nxarv_pageid on. */
+      LOG_LSA page_lsa (log_Gl.hdr.nxarv_pageid, 0);
+      const LOG_PAGEID last_pageid = log_Gl.hdr.append_lsa.load ().pageid;
+
+      /* not under LOG_CS, which logpb_fetch_page () may take */
+      LOG_CS_EXIT (thread_p);
+      for (; page_lsa.pageid <= last_pageid; page_lsa.pageid++)
+	{
+	  if (logpb_fetch_page (thread_p, &page_lsa, LOG_CS_SAFE_READER, log_pgptr) != NO_ERROR)
+	    {
+	      break;
+	    }
+	  if (log_pgptr->hdr.offset != NULL_OFFSET)
+	    {
+	      first_lsa->pageid = page_lsa.pageid;
+	      first_lsa->offset = log_pgptr->hdr.offset;
+	      break;
+	    }
+	}
+
+      er_clear ();
+      return LSA_ISNULL (first_lsa) ? ER_FAILED : NO_ERROR;
+    }
+
   LOG_ARCHIVE_CS_ENTER (thread_p);
   if (log_Gl.archive.vdes != NULL_VOLDES && log_Gl.archive.hdr.arv_num == arv_num)
     {
@@ -17123,7 +17184,9 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
   /* After a restart nothing tells what was pending at lsa, but the active log header still names the archive the
    * last session kept, which holds every log pending there. Read the logs again from the start of that archive and
    * keep it until they are known. Only a client resuming from a position it stored comes back to that history; a
-   * position found by time has none before it to protect, so it moves the kept archive like any new start. */
+   * position found by time has no history kept for it, so it moves the kept archive like any new start. A DML just
+   * after such a position may still refer to an RVOOS_INSERT logged before it, whose value then comes from the OOS
+   * file if that log is gone. */
   if (resumes && LSA_ISNULL (&cdc_Gl.resume_lsa) && LOG_HDR_CDC_ARV_NUM_IS_SET (&log_Gl.hdr)
       && cdc_first_lsa_of_archive (thread_get_thread_entry_info (), LOG_HDR_CDC_ARV_NUM_GET (&log_Gl.hdr),
 				   &kept_from) == NO_ERROR && LSA_LT (&kept_from, lsa))
@@ -17132,14 +17195,16 @@ cdc_set_extraction_lsa (LOG_LSA * lsa, bool resumes)
       LSA_COPY (&cdc_Gl.resume_keep_lsa, &kept_from);
     }
 
+  /* Resuming from the end or the start of the last bundle handed out, the producer can learn again which logs before
+   * lsa a later DML may be read from: they all lie after the keep_lsa of that position. */
+  const LOG_LSA keep_lsa = cdc_keep_lsa_of (lsa);
+
   pthread_mutex_lock (&cdc_Gl.producer.lock);
   LSA_COPY (&cdc_Gl.producer.next_extraction_lsa, lsa);
-  /* Resuming from the end of what was handed out, the producer can learn again which logs before lsa a later DML
-   * may be read from: they all lie after the keep_lsa of that end. */
   LSA_COPY (&cdc_Gl.producer.pending_rebuild_to_lsa, lsa);
-  if (LSA_EQ (lsa, &cdc_Gl.resume_lsa) && LSA_LT (&cdc_Gl.resume_keep_lsa, lsa))
+  if (LSA_LT (&keep_lsa, lsa))
     {
-      LSA_COPY (&cdc_Gl.producer.pending_rebuild_from_lsa, &cdc_Gl.resume_keep_lsa);
+      LSA_COPY (&cdc_Gl.producer.pending_rebuild_from_lsa, &keep_lsa);
     }
   else
     {
@@ -17602,6 +17667,10 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   cdc_update_arv_num_to_keep (thread_p, start_lsa);	/* also advances cdc_Gl.arv_keep_lsa */
 
+  /* taken before resume_lsa moves to the end of this bundle */
+  cdc_Gl.last_bundle_keep_lsa = cdc_keep_lsa_of (start_lsa);
+  LSA_COPY (&cdc_Gl.last_bundle_start_lsa, start_lsa);
+
   LSA_COPY (&cdc_Gl.consumer.start_lsa, start_lsa);	/* stores start lsa to consume */
   log_infos = cdc_Gl.consumer.log_info;
   memset (log_infos, 0, cdc_Gl.consumer.log_info_size);
@@ -17717,6 +17786,8 @@ cdc_initialize ()
   LSA_SET_NULL (&cdc_Gl.arv_keep_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_lsa);
   LSA_SET_NULL (&cdc_Gl.resume_keep_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
+  LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
   cdc_Gl.producer.temp_logbuf[0].log_page_p =
     (LOG_PAGE *) PTR_ALIGN (cdc_Gl.producer.temp_logbuf[0].log_page, MAX_ALIGNMENT);

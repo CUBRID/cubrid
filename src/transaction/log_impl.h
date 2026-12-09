@@ -923,6 +923,11 @@ typedef struct cdc_global
   LOG_LSA resume_lsa;
   LOG_LSA resume_keep_lsa;
 
+  /* The start of the last log info bundle handed to a client and its keep_lsa: a client that did not store the end
+   * of that bundle asks for its start again, in this session or a new one. */
+  LOG_LSA last_bundle_start_lsa;
+  LOG_LSA last_bundle_keep_lsa;
+
 } CDC_GLOBAL;
 
 /* will be moved to new file for CDC */
