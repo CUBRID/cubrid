@@ -596,8 +596,11 @@ enum param_id
   /* eager receive: the transaction thread waits on its socket for the next request */
   PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS,
 
+  /* how long a client trusts the statistics it checked for a bind fingerprint (histogram_cl.cpp) */
+  PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL,
+
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_CSS_EAGER_RECEIVE_WINDOW_IN_MSECS
+  PRM_LAST_ID = PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL
 };
 typedef enum param_id PARAM_ID;
 

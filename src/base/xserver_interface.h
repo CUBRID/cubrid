@@ -259,6 +259,7 @@ extern void xlock_dump (THREAD_ENTRY * thread_p, FILE * outfp, int is_contention
 
 extern int xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p,
 				       int include_query_exec_info);
+extern int xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, int *size_p);
 
 extern int xboot_compact_db (THREAD_ENTRY * thread_p, OID * class_oids, int n_classes, int space_to_process,
 			     int instance_lock_timeout, int class_lock_timeout, bool delete_old_repr,
