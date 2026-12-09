@@ -16695,6 +16695,105 @@ qo_combine_partitions (QO_PLANNER * planner, BITSET * reamining_subqueries)
 }
 
 /*
+ * qo_cast_keeps_value () - does a cast give every value of its operand back as it is?
+ *   return: true for a widening of the same kind of value
+ *   cast(in): PT_CAST expression
+ *   arg(in): its operand
+ *
+ * Note: an integer into an integer type at least as wide, and a VARCHAR, or a CHAR constant, into a VARCHAR at
+ *	 least as long, of the same collation and codeset. Such a cast is what makes the members of a UNION ALL
+ *	 view one type (CBRD-28538). A cast that converts between kinds, shortens, pads (CHAR) or changes the
+ *	 collation may change the value or how it compares, and is kept.
+ */
+static bool
+qo_cast_keeps_value (PT_NODE * cast, PT_NODE * arg)
+{
+  PT_TYPE_ENUM to = cast->type_enum;
+  PT_NODE *to_type;
+  PT_COLL_INFER arg_coll, cast_coll;
+  int to_prec, from_prec;
+
+  switch (arg->type_enum)
+    {
+    case PT_TYPE_SMALLINT:
+      return (to == PT_TYPE_SMALLINT || to == PT_TYPE_INTEGER || to == PT_TYPE_BIGINT);
+    case PT_TYPE_INTEGER:
+      return (to == PT_TYPE_INTEGER || to == PT_TYPE_BIGINT);
+    case PT_TYPE_BIGINT:
+      return (to == PT_TYPE_BIGINT);
+    case PT_TYPE_VARCHAR:
+    case PT_TYPE_CHAR:
+      break;
+    default:
+      return false;
+    }
+
+  if (to != PT_TYPE_VARCHAR || (arg->type_enum == PT_TYPE_CHAR && arg->node_type != PT_VALUE))
+    {
+      return false;
+    }
+
+  /* the same collation: a column's (coercible, L1, so its level alone does not tell) or an expression's is its own,
+   * and a cast to another one compares its values differently; a constant's, unless COLLATE gives it one, follows the
+   * column it is compared with */
+  if (!pt_get_collation_info (arg, &arg_coll) || !pt_get_collation_info (cast, &cast_coll)
+      || arg_coll.codeset != cast_coll.codeset
+      || (arg_coll.coll_id != cast_coll.coll_id
+	  && (arg_coll.coerc_level == PT_COLLATION_NOT_COERC
+	      || (arg->node_type != PT_VALUE && arg->node_type != PT_HOST_VAR))))
+    {
+      return false;
+    }
+
+  to_type = (cast->info.expr.cast_type != NULL) ? cast->info.expr.cast_type : cast->data_type;
+  if (to_type == NULL)
+    {
+      return false;
+    }
+  to_prec = to_type->info.data_type.precision;
+  if (to_prec == TP_FLOATING_PRECISION_VALUE)
+    {
+      return true;
+    }
+
+  if (arg->data_type != NULL)
+    {
+      from_prec = arg->data_type->info.data_type.precision;
+    }
+  else if (arg->node_type == PT_VALUE && !DB_IS_NULL (&arg->info.value.db_value))
+    {
+      from_prec = db_get_string_length (&arg->info.value.db_value);
+    }
+  else
+    {
+      return false;
+    }
+
+  return (from_prec != TP_FLOATING_PRECISION_VALUE && from_prec <= to_prec);
+}
+
+/*
+ * qo_strip_value_preserving_cast () - a predicate operand without the casts that keep its values
+ *   return: the operand under such casts, or node itself
+ *   node(in): an operand of a predicate
+ *
+ * Note: the selectivity estimators read the statistics and the histogram of a bare column only (qo_classify ());
+ *	 a column under a cast that keeps its values has the same distribution, and a constant under one the same
+ *	 value. The predicate itself is not changed.
+ */
+static PT_NODE *
+qo_strip_value_preserving_cast (PT_NODE * node)
+{
+  while (node != NULL && node->node_type == PT_EXPR && node->info.expr.op == PT_CAST
+	 && node->info.expr.arg1 != NULL && qo_cast_keeps_value (node, node->info.expr.arg1))
+    {
+      node = node->info.expr.arg1;
+    }
+
+  return node;
+}
+
+/*
  * qo_expr_selectivity () -
  *   return: double
  *   env(in): optimizer environment
@@ -16704,7 +16803,7 @@ double
 qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 {
   double lhs_selectivity, rhs_selectivity, selectivity, total_selectivity;
-  PT_NODE *node;
+  PT_NODE *node, *nf_arg;
   bool not_null_calculated = false;
 
   QO_ASSERT (env, pt_expr != NULL);
@@ -16857,9 +16956,10 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PT_IS_NULL:
 	  env->sel_hist_fallback = true;
-	  if (node->info.expr.arg1->node_type == PT_NAME && node->info.expr.arg1->info.name.null_frequency >= 0.0)
+	  nf_arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+	  if (nf_arg->node_type == PT_NAME && nf_arg->info.name.null_frequency >= 0.0)
 	    {
-	      selectivity = node->info.expr.arg1->info.name.null_frequency;
+	      selectivity = nf_arg->info.name.null_frequency;
 	    }
 	  else
 	    {
@@ -16870,9 +16970,10 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 
 	case PT_IS_NOT_NULL:
 	  env->sel_hist_fallback = true;
-	  if (node->info.expr.arg1->node_type == PT_NAME && node->info.expr.arg1->info.name.null_frequency >= 0.0)
+	  nf_arg = qo_strip_value_preserving_cast (node->info.expr.arg1);
+	  if (nf_arg->node_type == PT_NAME && nf_arg->info.name.null_frequency >= 0.0)
 	    {
-	      selectivity = node->info.expr.arg1->info.name.null_frequency;
+	      selectivity = nf_arg->info.name.null_frequency;
 	    }
 	  else
 	    {
@@ -16907,8 +17008,8 @@ qo_expr_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 	    /* a qualified reference kept as a PT_DOT_ chain resolves to its terminal name node --
 	     * the same unwrap the histogram readers apply, so the correction cannot be skipped
 	     * for an argument whose estimate was histogram-based */
-	    PT_NODE *corr_arg1 = pt_get_end_path_node (node->info.expr.arg1);
-	    PT_NODE *corr_arg2 = pt_get_end_path_node (node->info.expr.arg2);
+	    PT_NODE *corr_arg1 = pt_get_end_path_node (qo_strip_value_preserving_cast (node->info.expr.arg1));
+	    PT_NODE *corr_arg2 = pt_get_end_path_node (qo_strip_value_preserving_cast (node->info.expr.arg2));
 
 	    bool nf1_known = (corr_arg1 != NULL && corr_arg1->node_type == PT_NAME
 			      && corr_arg1->info.name.null_frequency >= 0.0);
@@ -16962,8 +17063,9 @@ qo_like_selectivity (QO_ENV * env, PT_NODE * pt_expr)
    * this function (fed to the LIKE estimator with a NULL or stale pattern, so it
    * degraded to the LIKE default selectivity) and once through its own operator
    * case in the caller. */
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   if (lhs && rhs)
     {
@@ -17029,8 +17131,9 @@ qo_rlike_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   fallback = (double) prm_get_float_value (PRM_ID_LIKE_TERM_SELECTIVITY);
   selectivity = fallback;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   if (lhs == NULL || rhs == NULL)
     {
@@ -17261,8 +17364,9 @@ qo_equal_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
@@ -17591,8 +17695,9 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   INT64 lhs_icard, rhs_icard, icard;
   double selectivity;
 
-  lhs = pt_expr->info.expr.arg1;
-  rhs = pt_expr->info.expr.arg2;
+  /* the column and the value under casts that keep their values (qo_strip_value_preserving_cast ()) */
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
+  rhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg2);
 
   /* the class of lhs and rhs */
   pc_lhs = qo_classify (lhs);
@@ -17727,6 +17832,8 @@ qo_comp_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 static DB_VALUE *
 qo_between_range_arg_value (QO_ENV * env, PT_NODE * arg)
 {
+  /* a constant under a cast that keeps its value is that value */
+  arg = qo_strip_value_preserving_cast (arg);
   if (arg == NULL)
     {
       return NULL;
@@ -17942,7 +18049,7 @@ qo_between_selectivity (QO_ENV * env, PT_NODE * pt_expr)
    * complement is not a single range. Estimating it from the histogram is what keeps
    * 'attr NOT BETWEEN a AND b' from being a flat 1 - DEFAULT_BETWEEN_SELECTIVITY (0.99)
    * regardless of the data (the caller inverts this result for PT_NOT_BETWEEN). */
-  lhs = pt_expr->info.expr.arg1;
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   if (qo_classify (lhs) == PC_ATTR)
     {
       arg1_val = qo_between_range_arg_value (env, and_node->info.expr.arg1);
@@ -17993,6 +18100,83 @@ qo_between_range_is_empty (PT_OP_TYPE op_type, DB_VALUE * lo, DB_VALUE * hi)
   return cmp == DB_EQ && op_type != PT_BETWEEN_GE_LE;
 }
 
+/* the column of a range and the optimizer environment it is planned in, for qo_column_live_extent () */
+typedef struct qo_current_rows_arg QO_CURRENT_ROWS_ARG;
+struct qo_current_rows_arg
+{
+  QO_ENV *env;
+  PT_NODE *column;
+};
+
+/*
+ * qo_column_live_extent () - the rows the class of a column holds now, and the column's largest value now
+ *   return: false when either is unknown -- the class spans several classes (ALL: its histogram is that of
+ *	     one of them), or no plain index starts with the column
+ *   arg(in): QO_CURRENT_ROWS_ARG
+ *   current_rows(out): the heap's running estimate of its objects (the approximation unloaddb uses)
+ *   max_value(out): the largest visible key of an index whose first column is the column; the caller clears it
+ *
+ * The class statistics and the histogram are those of the last UPDATE STATISTICS; these two requests ask
+ * the server for what holds now, and only when a range reaches above the histogram.
+ */
+static bool
+qo_column_live_extent (void *arg, double *current_rows, DB_VALUE * max_value)
+{
+  QO_CURRENT_ROWS_ARG *cr = (QO_CURRENT_ROWS_ARG *) arg;
+  PT_NODE *entity = NULL;
+  QO_NODE *node;
+  MOP classop;
+  HFID *hfid;
+  SM_CLASS_CONSTRAINT *cons;
+  const char *column;
+  int nobjs = 0, npages = 0;
+
+  if (cr->column == NULL || cr->column->node_type != PT_NAME || cr->column->info.name.original == NULL)
+    {
+      return false;
+    }
+  column = cr->column->info.name.original;
+  node = lookup_node (cr->column, cr->env, &entity);
+  if (node == NULL || QO_NODE_INFO (node) == NULL || QO_NODE_INFO (node)->n != 1)
+    {
+      return false;
+    }
+  classop = QO_NODE_INFO (node)->info[0].mop;
+
+  /* an index whose keys start with the column and hold every row's full value: no filter, no prefix, no
+   * function, and in use */
+  for (cons = sm_class_constraints (classop); cons != NULL; cons = cons->next)
+    {
+      if (SM_IS_CONSTRAINT_INDEX_FAMILY (cons->type) && cons->attributes != NULL && cons->attributes[0] != NULL
+	  && cons->filter_predicate == NULL && cons->func_index_info == NULL
+	  && (cons->attrs_prefix_length == NULL || cons->attrs_prefix_length[0] == -1)
+	  && cons->index_status == SM_NORMAL_INDEX && !BTID_IS_NULL (&cons->index_btid)
+	  && intl_identifier_casecmp (cons->attributes[0]->header.name, column) == 0)
+	{
+	  break;
+	}
+    }
+  if (cons == NULL)
+    {
+      return false;
+    }
+
+  hfid = sm_get_ch_heap (classop);
+  if (hfid == NULL || HFID_IS_NULL (hfid))
+    {
+      return false;
+    }
+  if (heap_get_class_num_objects_pages (hfid, 1, &nobjs, &npages) != NO_ERROR
+      || btree_get_min_or_max_key (&cons->index_btid, max_value, 0) != NO_ERROR)
+    {
+      /* both are optional: keep the histogram's estimate */
+      er_clear ();
+      return false;
+    }
+  *current_rows = (double) nobjs;
+  return !DB_IS_NULL (max_value);
+}
+
 /*
  * qo_range_selectivity () -
  *   return:
@@ -18014,7 +18198,7 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *range_node;
   PT_OP_TYPE op_type;
 
-  lhs = pt_expr->info.expr.arg1;
+  lhs = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
 
   pc2 = qo_classify (lhs);
 
@@ -18066,8 +18250,8 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
       op_type = range_node->info.expr.op;
       QO_ASSERT (env, pt_is_between_range_op (op_type));
 
-      arg1 = range_node->info.expr.arg1;
-      arg2 = range_node->info.expr.arg2;
+      arg1 = qo_strip_value_preserving_cast (range_node->info.expr.arg1);
+      arg2 = qo_strip_value_preserving_cast (range_node->info.expr.arg2);
 
       pc_arg1 = qo_classify (arg1);
       pc1 = pc_arg1;
@@ -18122,6 +18306,23 @@ qo_range_selectivity (QO_ENV * env, PT_NODE * pt_expr)
 		      && histogram_get_total_rows (lhs, &total_rows))
 		    {
 		      selectivity = 1.0 / total_rows;
+		    }
+		}
+
+	      if (op_type != PT_BETWEEN_INF_LT && op_type != PT_BETWEEN_INF_LE
+		  && !qo_between_range_is_empty (op_type, arg1_db_value, arg2_db_value))
+		{
+		  /* a range reaching above the histogram's largest value: the rows added since the
+		   * statistics were gathered may lie there (histogram_get_stale_upper_selectivity ()) */
+		  QO_CURRENT_ROWS_ARG cr = { env, lhs };
+		  bool hi_unbounded = (op_type == PT_BETWEEN_GE_INF || op_type == PT_BETWEEN_GT_INF);
+		  double stale_sel = selectivity;
+
+		  /* the estimate it returns holds the range's part among the old values as well: it replaces this one */
+		  if (histogram_get_stale_upper_selectivity (lhs, arg1_db_value, hi_unbounded ? NULL : arg2_db_value,
+							     hi_unbounded, qo_column_live_extent, &cr, &stale_sel))
+		    {
+		      selectivity = stale_sel;
 		    }
 		}
 	    }
@@ -18230,7 +18431,7 @@ qo_all_some_in_selectivity (QO_ENV * env, PT_NODE * pt_expr)
   PT_NODE *arg1, *arg2;
 
   /* To avoid repeated dereferencing */
-  arg1 = pt_expr->info.expr.arg1;
+  arg1 = qo_strip_value_preserving_cast (pt_expr->info.expr.arg1);
   arg2 = pt_expr->info.expr.arg2;
 
   /* determine the class of each side of the range */
@@ -19238,7 +19439,10 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
   cover.env = env;
   cover.index_entryp = index_entryp;
   cover.select_list = tree->info.query.q.select.list;
-  cover.is_desc_scan = (tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0;
+  /* the scan is descending only for USE_DESC_IDX without NO_DESC_IDX: pt_gen_optimized_plan () sets use_desc_index
+   * for the first and clears it for the second */
+  cover.is_desc_scan = ((tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0
+			&& (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC) == 0);
   cover.has_covered = false;
   cover.has_uncovered = false;
   (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_index_covers_analytic_sort_pre, &cover, NULL,

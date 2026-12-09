@@ -936,6 +936,7 @@ extern SCAN_CODE showstmt_next_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern int showstmt_start_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern int showstmt_end_scan (THREAD_ENTRY * thread_p, SCAN_ID * s_id);
 extern void scan_add_oos_read_stats (OOS_READ_STATS * total, const OOS_READ_STATS * since, const OOS_READ_STATS * now);
+extern void scan_bound_oos_read_time (OOS_READ_STATS * oos_reads, const struct timeval *elapsed_scan);
 extern int scan_index_read_ahead (THREAD_ENTRY * thread_p, INDX_SCAN_ID * isidp, bool more);
 // *INDENT-OFF*
 /* bitmap heap scan: see scan_bitmap_marks */
