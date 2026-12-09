@@ -32,9 +32,20 @@
 #include <Windows.h>
 #else
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <limits.h>
+#include <string.h>
+#include <dirent.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <signal.h>
+
+#include "environment_variable.h"
+#include "error_code.h"
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -443,3 +454,447 @@ terminate_process (int pid)
   kill (pid, SIGTERM);
 #endif /* ! WINDOWS */
 }
+
+#if !defined(WINDOWS)
+/* a console log larger than this is moved to <name>.old when a process opens it */
+#define PROCESS_CONSOLE_LOG_MAX_SIZE (16 * 1024 * 1024)
+
+/* console log of this process relative to the log directory, when it was started in the background */
+static char process_Console_name[PATH_MAX] = "";
+
+static void process_close_from (unsigned int first, unsigned int limit);
+static int process_open_console (const char *path);
+static void process_null_stdio (void);
+
+/*
+ * process_console_path () - path of a console log under $CUBRID/log
+ *   return: path
+ *   path(out): buffer
+ *   size(in): size of the buffer
+ *   console_name(in): name relative to the log directory, e.g. "server/demodb_console.log"
+ */
+char *
+process_console_path (char *path, size_t size, const char *console_name)
+{
+  return envvar_logdir_file (path, size, console_name);
+}
+
+/*
+ * process_detach_prepare () - prepare process_detach_child () before fork
+ *   info(out): what the child uses; the child must not allocate or look up anything
+ *   console_name(in): console log of the child relative to the log directory, or NULL to keep its output
+ */
+void
+process_detach_prepare (PROCESS_DETACH_INFO * info, const char *console_name)
+{
+  struct rlimit limit;
+
+  info->fd_limit = INT_MAX;
+  if (getrlimit (RLIMIT_NOFILE, &limit) == 0 && limit.rlim_max != RLIM_INFINITY && limit.rlim_max < INT_MAX)
+    {
+      info->fd_limit = (unsigned int) limit.rlim_max;
+    }
+
+  info->console_path[0] = '\0';
+  if (console_name != NULL)
+    {
+      (void) process_console_path (info->console_path, sizeof (info->console_path), console_name);
+    }
+}
+
+/*
+ * process_detach_child () - drop the descriptors of whoever started a background process
+ *   info(in): from process_detach_prepare ()
+ *
+ * Note: called in the child between fork and exec, so only async-signal-safe calls. Standard input becomes
+ *       /dev/null, standard output and error the console log (or stay as they are), and every other descriptor
+ *       is closed. A failure leaves that descriptor as it was; the exec goes on.
+ */
+void
+process_detach_child (const PROCESS_DETACH_INFO * info)
+{
+  int fd;
+
+  /* a closed 0, 1 or 2 would be taken by the next open and receive the output meant for it */
+  process_null_stdio ();
+
+  fd = open ("/dev/null", O_RDONLY);
+  if (fd >= 0)
+    {
+      if (fd != STDIN_FILENO)
+	{
+	  (void) dup2 (fd, STDIN_FILENO);
+	  (void) close (fd);
+	}
+    }
+
+  if (info->console_path[0] != '\0')
+    {
+      fd = open (info->console_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (fd < 0)
+	{
+	  fd = open ("/dev/null", O_WRONLY);
+	}
+      if (fd >= 0)
+	{
+	  (void) dup2 (fd, STDOUT_FILENO);
+	  (void) dup2 (fd, STDERR_FILENO);
+	  if (fd > STDERR_FILENO)
+	    {
+	      (void) close (fd);
+	    }
+	}
+    }
+
+  process_close_from (STDERR_FILENO + 1, info->fd_limit);
+}
+
+/*
+ * process_close_from () - close every descriptor from first
+ *   first(in): lowest descriptor to close
+ *   limit(in): hard limit of open files, for the last fallback
+ *
+ * Note: async-signal-safe: raw system calls and stack storage only.
+ */
+static void
+process_close_from (unsigned int first, unsigned int limit)
+{
+  unsigned int fd;
+
+#if defined(SYS_close_range)
+  if (syscall (SYS_close_range, first, ~0U, 0) == 0)
+    {
+      return;
+    }
+#endif
+
+#if defined(SYS_getdents64)
+  /* close_range is missing or blocked (old kernel, seccomp). list the descriptors the child really has. */
+  int dir_fd = open ("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+  if (dir_fd >= 0)
+    {
+      char entries[4096] __attribute__ ((aligned (8)));
+      long length;
+      bool closed_any = true;
+
+      /* closing while listing may skip entries, so list again until a pass closes nothing */
+      while (closed_any)
+	{
+	  closed_any = false;
+	  if (lseek (dir_fd, 0, SEEK_SET) < 0)
+	    {
+	      break;
+	    }
+	  while ((length = syscall (SYS_getdents64, dir_fd, entries, sizeof (entries))) > 0)
+	    {
+	      long offset = 0;
+
+	      while (offset < length)
+		{
+		  struct dirent64 *entry = (struct dirent64 *) (entries + offset);
+		  const char *digit = entry->d_name;
+		  bool numeric = (*digit != '\0');
+
+		  fd = 0;
+		  for (; *digit != '\0'; digit++)
+		    {
+		      if (*digit < '0' || *digit > '9')
+			{
+			  numeric = false;
+			  break;
+			}
+		      fd = fd * 10 + (unsigned int) (*digit - '0');
+		    }
+		  if (numeric && fd >= first && fd != (unsigned int) dir_fd)
+		    {
+		      (void) close ((int) fd);
+		      closed_any = true;
+		    }
+		  offset += entry->d_reclen;
+		}
+	    }
+	  if (length < 0)
+	    {
+	      break;
+	    }
+	}
+      (void) close (dir_fd);
+      if (!closed_any)
+	{
+	  return;
+	}
+    }
+#endif
+
+  for (fd = first; fd < limit; fd++)
+    {
+      (void) close ((int) fd);
+    }
+}
+
+/*
+ * process_null_stdio () - open /dev/null on a closed standard descriptor
+ */
+static void
+process_null_stdio (void)
+{
+  int fd;
+
+  for (fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++)
+    {
+      if (fcntl (fd, F_GETFD) < 0 && errno == EBADF)
+	{
+	  int null_fd = open ("/dev/null", fd == STDIN_FILENO ? O_RDONLY : O_WRONLY);
+
+	  if (null_fd >= 0 && null_fd != fd)
+	    {
+	      (void) dup2 (null_fd, fd);
+	      (void) close (null_fd);
+	    }
+	}
+    }
+}
+
+/*
+ * process_is_background () - whether this process was started in the background by the cubrid utility
+ */
+bool
+process_is_background (void)
+{
+  const char *value = getenv (PROCESS_BACKGROUND_ENV);
+
+  return value != NULL && value[0] != '\0';
+}
+
+/*
+ * process_set_console_name () - name the console log of this process, when it was started in the background
+ *   console_name(in): console log relative to the log directory
+ *
+ * Note: call it early in main, before anything starts a long-lived child (e.g. er_init for the event handler).
+ */
+void
+process_set_console_name (const char *console_name)
+{
+  if (process_is_background ())
+    {
+      snprintf (process_Console_name, sizeof (process_Console_name), "%s", console_name);
+    }
+}
+
+/*
+ * process_get_console_name () - console log of this process, or NULL when it runs in the foreground
+ */
+const char *
+process_get_console_name (void)
+{
+  return process_Console_name[0] != '\0' ? process_Console_name : NULL;
+}
+
+/*
+ * process_open_console () - open a console log for appending, keeping one older file
+ *   return: descriptor, or -1
+ *   path(in): console log
+ */
+static int
+process_open_console (const char *path)
+{
+  struct stat st;
+  char old_path[PATH_MAX];
+
+  if (stat (path, &st) == 0 && st.st_size > PROCESS_CONSOLE_LOG_MAX_SIZE)
+    {
+      if (snprintf (old_path, sizeof (old_path), "%s.old", path) < (int) sizeof (old_path))
+	{
+	  (void) rename (path, old_path);
+	}
+    }
+
+  return open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+}
+
+/*
+ * process_redirect_console () - move the standard output and error of a ready background process to its console log
+ *   return: NO_ERROR (also when this process runs in the foreground and keeps its output), or ER_FAILED when the
+ *           log cannot be opened (the output is then dropped, the process goes on)
+ *
+ * Note: what a process prints before it is ready (startup errors, recovery notes) still reaches whoever started
+ *       it; what it prints afterwards goes to the log, so the starter's pipe sees EOF when the starter exits.
+ */
+int
+process_redirect_console (void)
+{
+  char path[PATH_MAX];
+  int fd;
+  int error = NO_ERROR;
+
+  if (process_get_console_name () == NULL)
+    {
+      return NO_ERROR;
+    }
+  (void) process_console_path (path, sizeof (path), process_Console_name);
+
+  fflush (stdout);
+  fflush (stderr);
+
+  fd = process_open_console (path);
+  if (fd < 0)
+    {
+      error = ER_FAILED;
+      fd = open ("/dev/null", O_WRONLY);
+      if (fd < 0)
+	{
+	  return error;
+	}
+    }
+
+  (void) dup2 (fd, STDOUT_FILENO);
+  (void) dup2 (fd, STDERR_FILENO);
+  if (fd > STDERR_FILENO)
+    {
+      (void) close (fd);
+    }
+
+  fd = open ("/dev/null", O_RDONLY);
+  if (fd >= 0 && fd != STDIN_FILENO)
+    {
+      (void) dup2 (fd, STDIN_FILENO);
+      (void) close (fd);
+    }
+
+  return error;
+}
+
+/*
+ * process_open_write_pipe () - popen (command, "w") for a long-lived child, without the caller's descriptors
+ *   return: stream to the standard input of the child, or NULL
+ *   command(in): shell command
+ *   console_name(in): standard output and error of the child relative to the log directory, or NULL to keep them
+ *   out_pid(out): pid of the child, for process_close_write_pipe ()
+ */
+FILE *
+process_open_write_pipe (const char *command, const char *console_name, int *out_pid)
+{
+  PROCESS_DETACH_INFO info;
+  int ends[2];
+  pid_t pid;
+  FILE *fp;
+
+  *out_pid = -1;
+
+  process_detach_prepare (&info, console_name);
+
+  if (pipe (ends) != 0)
+    {
+      return NULL;
+    }
+
+  pid = fork ();
+  if (pid < 0)
+    {
+      (void) close (ends[0]);
+      (void) close (ends[1]);
+      return NULL;
+    }
+
+  if (pid == 0)
+    {
+      if (dup2 (ends[0], STDIN_FILENO) < 0)
+	{
+	  _exit (127);
+	}
+      /* keep the read end as standard input; process_detach_child would replace it with /dev/null */
+      process_null_stdio ();
+      if (info.console_path[0] != '\0')
+	{
+	  int fd = open (info.console_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+	  if (fd >= 0)
+	    {
+	      (void) dup2 (fd, STDOUT_FILENO);
+	      (void) dup2 (fd, STDERR_FILENO);
+	      if (fd > STDERR_FILENO)
+		{
+		  (void) close (fd);
+		}
+	    }
+	}
+      process_close_from (STDERR_FILENO + 1, info.fd_limit);
+      execl ("/bin/sh", "sh", "-c", command, (char *) NULL);
+      _exit (127);
+    }
+
+  (void) close (ends[0]);
+  (void) fcntl (ends[1], F_SETFD, FD_CLOEXEC);
+  fp = fdopen (ends[1], "w");
+  if (fp == NULL)
+    {
+      (void) close (ends[1]);
+      (void) waitpid (pid, NULL, 0);
+      return NULL;
+    }
+
+  *out_pid = (int) pid;
+  return fp;
+}
+
+/*
+ * create_background_process () - create a child process that outlives its parent's caller
+ *   return: process id of the child, or 1 if failed (as create_child_process)
+ *   path(in): path to the executable
+ *   argv(in): arguments for the executable
+ *   console_name(in): standard output and error of the child relative to the log directory, or NULL to keep them
+ *
+ * Note: the child is not waited for (SIGCHLD is ignored so that it leaves no zombie), gets /dev/null as standard
+ *       input and none of the other descriptors of the parent.
+ */
+int
+create_background_process (const char *path, const char *const argv[], const char *console_name)
+{
+  PROCESS_DETACH_INFO info;
+  pid_t pid;
+
+  if (signal (SIGCHLD, SIG_IGN) == SIG_ERR)
+    {
+      assert (false);
+      return 1;
+    }
+
+  process_detach_prepare (&info, console_name);
+
+  pid = fork ();
+  if (pid < 0)
+    {
+      return 1;
+    }
+
+  if (pid == 0)
+    {
+      process_detach_child (&info);
+      (void) execv (path, (char *const *) argv);
+      _exit (127);
+    }
+
+  return (int) pid;
+}
+
+/*
+ * process_close_write_pipe () - pclose () for process_open_write_pipe ()
+ *   return: exit status of the child as waitpid reports it, or -1
+ */
+int
+process_close_write_pipe (FILE * fp, int pid)
+{
+  int status = -1;
+
+  (void) fclose (fp);
+  if (pid > 0)
+    {
+      while (waitpid ((pid_t) pid, &status, 0) < 0 && errno == EINTR)
+	{
+	  ;
+	}
+    }
+
+  return status;
+}
+#endif /* !WINDOWS */
