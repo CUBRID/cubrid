@@ -877,6 +877,7 @@ typedef struct cdc_producer
 
   volatile CDC_PRODUCER_STATE state;
   volatile CDC_PRODUCER_REQUEST request;
+  unsigned int wakeup_seq;	/* bumped by every cdc_wakeup_producer (); protected by lock */
 
   int produced_queue_size;
 
