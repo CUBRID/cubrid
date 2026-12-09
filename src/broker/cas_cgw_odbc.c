@@ -1660,7 +1660,8 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	    value_list->tss_val.hour = hh;
 	    value_list->tss_val.minute = mm;
 	    value_list->tss_val.second = ss;
-	    value_list->tss_val.fraction = ms;
+	    /* fraction counts billionths of a second */
+	    value_list->tss_val.fraction = ms * 1000000;
 	    value_list->cbValue = (SQLLEN) sizeof (value_list->tss_val);
 
 	    SQL_CHK_ERR (srv_handle->cgw_hstmt,
