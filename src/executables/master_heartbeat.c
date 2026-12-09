@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <assert.h>
+#include <limits.h>
 
 #if !defined(WINDOWS)
 #include <unistd.h>
@@ -118,6 +119,8 @@ static int hb_cluster_send_heartbeat_internal (struct sockaddr_in *saddr, sockle
 
 static void hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, socklen_t from_len);
 static bool hb_cluster_is_isolated (void);
+static int hb_cluster_max_heartbeat_gap (void);
+static bool hb_cluster_is_gap_exceeded (const HB_NODE_ENTRY * node);
 static bool hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now);
 static bool hb_cluster_has_lost_node (void);
 static bool hb_cluster_is_received_heartbeat_from_all (void);
@@ -841,6 +844,31 @@ hb_cluster_is_isolated (void)
 }
 
 /*
+ * hb_cluster_max_heartbeat_gap() - ha_max_heartbeat_gap, bounded so that heartbeat_gap (short) can exceed it
+ *   return: MIN (ha_max_heartbeat_gap, SHRT_MAX - 1)
+ */
+static int
+hb_cluster_max_heartbeat_gap (void)
+{
+  return MIN (prm_get_integer_value (PRM_ID_HA_MAX_HEARTBEAT_GAP), SHRT_MAX - 1);
+}
+
+/*
+ * hb_cluster_is_gap_exceeded() - whether more than ha_max_heartbeat_gap heartbeat requests to the node are unanswered
+ *   return: true if exceeded
+ *
+ *   node(in):
+ *
+ *   Note: the caller holds hb_Cluster->lock. the only gap condition of the loss, shared by hb_cluster_is_node_lost ()
+ *         and hb_cluster_has_lost_node () so that the job pulled by the heartbeat job decides the same loss.
+ */
+static bool
+hb_cluster_is_gap_exceeded (const HB_NODE_ENTRY * node)
+{
+  return node->heartbeat_gap > hb_cluster_max_heartbeat_gap ();
+}
+
+/*
  * hb_cluster_is_node_lost() - whether the heartbeat from the node has stopped
  *   return: true if more than ha_max_heartbeat_gap heartbeat requests have been unanswered, or no heartbeat message has
  *           been received for (ha_max_heartbeat_gap + 1) * ha_heartbeat_interval_in_msecs, the time that the
@@ -854,10 +882,10 @@ hb_cluster_is_isolated (void)
 static bool
 hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now)
 {
-  int max_gap = prm_get_integer_value (PRM_ID_HA_MAX_HEARTBEAT_GAP);
-  double max_wait_time = ((double) max_gap + 1) * prm_get_integer_value (PRM_ID_HA_HEARTBEAT_INTERVAL_IN_MSECS);
+  double max_wait_time =
+    ((double) hb_cluster_max_heartbeat_gap () + 1) * prm_get_integer_value (PRM_ID_HA_HEARTBEAT_INTERVAL_IN_MSECS);
 
-  if (node->heartbeat_gap > max_gap)
+  if (hb_cluster_is_gap_exceeded (node))
     {
       return true;
     }
@@ -869,7 +897,8 @@ hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now)
 /*
  * hb_cluster_has_lost_node() - whether a node that is not known as lost yet has left more than ha_max_heartbeat_gap
  *                              heartbeat requests unanswered
- *   return: true if hb_cluster_calc_score () would change the state of a node to unknown by the gap condition
+ *   return: true if hb_cluster_calc_score () would change the state of a node other than a replica to unknown by the
+ *           gap condition
  *
  *   Note: the caller holds hb_Cluster->lock. replica nodes are skipped as in hb_cluster_is_isolated ().
  *         the time condition of hb_cluster_is_node_lost () is not checked here: it also holds when this node itself
@@ -880,7 +909,6 @@ static bool
 hb_cluster_has_lost_node (void)
 {
   HB_NODE_ENTRY *node;
-  int max_gap = prm_get_integer_value (PRM_ID_HA_MAX_HEARTBEAT_GAP);
 
   for (node = hb_Cluster->nodes; node; node = node->next)
     {
@@ -889,7 +917,7 @@ hb_cluster_has_lost_node (void)
 	  continue;
 	}
 
-      if (node->heartbeat_gap > max_gap)
+      if (hb_cluster_is_gap_exceeded (node))
 	{
 	  return true;
 	}
@@ -1776,7 +1804,11 @@ hb_cluster_request_heartbeat_to_all (void)
 	}
 
       hb_cluster_send_heartbeat_req (node->host_name);
-      node->heartbeat_gap++;
+      if (node->heartbeat_gap < SHRT_MAX)
+	{
+	  /* do not wrap around, so that the gap condition of the loss keeps holding */
+	  node->heartbeat_gap++;
+	}
     }
 
   return;
