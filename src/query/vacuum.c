@@ -4114,10 +4114,12 @@ vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data,
 	thread_p->shutdown ? VACUUM_ER_LOG_WARNING : VACUUM_ER_LOG_ERROR;
 
 #if !defined (NDEBUG)
-      /* Other reasons for abandoning a worker job remain unexpected. */
-      assert (thread_p->shutdown || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || vacuum_is_oos_deferral (er_errid ()));
+      /* Other reasons for abandoning a worker job remain unexpected. A timed-out page fix leaves the block for a
+       * later run, as the release build does. */
+      assert (thread_p->shutdown || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || vacuum_is_oos_deferral (er_errid ())
+	      || er_errid () == ER_PAGE_LATCH_TIMEDOUT);
       assert (vacuum_Data.shutdown_sequence.is_shutdown_requested () || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY
-	      || vacuum_is_oos_deferral (er_errid ()));
+	      || vacuum_is_oos_deferral (er_errid ()) || er_errid () == ER_PAGE_LATCH_TIMEDOUT);
 #endif /* !NDEBUG */
 
 #else /* !SERVER_MODE */
@@ -8473,8 +8475,9 @@ vacuum_check_shutdown_interruption (const THREAD_ENTRY * thread_p, int error_cod
   // 1. this is an active worker thread
   // 2. or server is shutting down
   // 3. or the block is left for a later run
+  // 4. or a page fix timed out, which also leaves the block for a later run
   assert (!vacuum_is_thread_vacuum_worker (thread_p) || (thread_p->shutdown && error_code == ER_INTERRUPTED)
-	  || vacuum_is_oos_deferral (error_code));
+	  || vacuum_is_oos_deferral (error_code) || error_code == ER_PAGE_LATCH_TIMEDOUT);
 }
 
 //
