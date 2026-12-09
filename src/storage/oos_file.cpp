@@ -3420,6 +3420,13 @@ oos_skip_outcome (oos_chunk_probe probe)
  * (ADR-0008), so it is probed without spage_get_record: that function treats an empty slot as an
  * invalid one, logs ER_FAILED_ASSERTION in a release build and sets ER_SP_UNKNOWN_SLOTID, and the
  * error log keeps both lines even after er_clear.
+ *
+ * Only the record type tells whether a slot is empty. An OOS page is ANCHORED, so a deleted slot keeps
+ * its place in the slot array, and only a deleted slot has the empty record offset (SPAGE_EMPTY_OFFSET,
+ * 0) at a latch boundary. A slot that is not deleted but has that offset exists only on a corrupted page;
+ * it counts as occupied, so the caller's spage_get_record fails on it and the caller reports a corrupted
+ * chain. It is not asserted here, because restart recovery reruns a committed reclaim and would stop at
+ * the same slot on every restart.
  */
 static bool
 oos_is_slot_empty (PAGE_PTR page_ptr, PGSLOTID slotid)
@@ -3430,11 +3437,7 @@ oos_is_slot_empty (PAGE_PTR page_ptr, PGSLOTID slotid)
       return true;
     }
 
-  const bool deleted = (slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED);
-  /* An OOS page is ANCHORED, so a deleted slot keeps its place in the slot array, and only a deleted slot has the
-   * empty record offset (SPAGE_EMPTY_OFFSET, 0) at a latch boundary. */
-  assert (slot_p->offset_to_record != 0 || deleted);
-  return deleted;
+  return slot_p->record_type == REC_DELETED_WILL_REUSE || slot_p->record_type == REC_MARKDELETED;
 }
 
 /*
@@ -3481,8 +3484,9 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
   if (code != S_SUCCESS)
     {
       /* The slot is occupied (oos_is_slot_empty), so its record is unreadable only on a corrupted page. Report a
-       * corrupted chain: a rerun of the reclaimer hits it again, so it must be skipped, not stop the server on every
-       * restart (oos_reclaim_skip_if_permanent). */
+       * corrupted chain, which the committed reclaim reports and skips (oos_reclaim_skip_if_permanent). Any other
+       * error would stop the server (oos_reclaim_fail_stop), and restart recovery would rerun the reclaim and stop
+       * at the same slot again. */
       oos_error ("spage_get_record failed on an occupied slot at volid=%d, pageid=%d, slotid=%d",
 		 OID_AS_ARGS (&expected.head_oid));
       pgbuf_unfix_and_init (thread_p, page_out);
