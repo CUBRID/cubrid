@@ -2842,10 +2842,18 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
       goto error_end;
     }
 
-  error = stats_count_histograms_of_class (classop, class_, attr_count, &n_entries);
-  if (error != NO_ERROR)
+  /* Statistics with a time stamp were written by UPDATE STATISTICS, which is what writes the histograms: look
+   * each column up as before. Under the time stamp 0 (a class never analyzed, or one analyzed while it was empty)
+   * the columns have no entry as a rule, so count them with one lookup first and skip the columns when there
+   * is none. Counting the first kind as well would add a lookup per column to the ones that follow. */
+  n_entries = -1;
+  if (STATS_CLASS_TIME_STAMP (class_->stats) == 0)
     {
-      goto error_end;
+      error = stats_count_histograms_of_class (classop, class_, attr_count, &n_entries);
+      if (error != NO_ERROR)
+	{
+	  goto error_end;
+	}
     }
 
   for (att = class_->attributes; att != NULL && class_->attributes != NULL
@@ -2856,7 +2864,7 @@ stats_get_histogram (MOP classop, HIST_STATS **histogram)
       DB_VALUE null_frequency_value;
       /* no column of the class has an entry: nothing to look up */
       histogram_obj = NULL;
-      error = (n_entries > 0) ? db_get_histogram_for_optimizer (classop, attname, &histogram_obj) : NO_ERROR;
+      error = (n_entries != 0) ? db_get_histogram_for_optimizer (classop, attname, &histogram_obj) : NO_ERROR;
 
       if (*histogram == NULL || (*histogram)->histogram == NULL || (*histogram)->null_frequency == NULL)
 	{
