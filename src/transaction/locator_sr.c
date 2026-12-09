@@ -11553,17 +11553,21 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
       /* insert oos replication log */
       if (heap_recdes_contains_oos (new_recdes))
 	{
+	  /* The loop above leaves new_key at the key of the last index it visited, not necessarily the RK. A MIDXKEY
+	   * needs its domain: without one, or_pack_mem_value () packs no key. */
+	  db_make_null (&new_dbvalue);
+	  key_domain = NULL;
+	  new_key =
+	    heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
+				    aligned_newbuf, NULL, &key_domain);
 	  if (new_key == NULL)
 	    {
-	      db_make_null (&new_dbvalue);
-	      new_key =
-		heap_attrvalue_get_key (thread_p, rk_btid_index, new_attrinfo, new_recdes, &new_btid, &new_dbvalue,
-					aligned_newbuf, NULL, NULL);
-	      if (new_key == NULL)
-		{
-		  error_code = ER_FAILED;
-		  goto error;
-		}
+	      error_code = ER_FAILED;
+	      goto error;
+	    }
+	  if (DB_VALUE_DOMAIN_TYPE (new_key) == DB_TYPE_MIDXKEY)
+	    {
+	      new_key->data.midxkey.domain = key_domain;
 	    }
 
 	  for (int i = 0; i < (int) thread_p->oos_oids.size (); i++)
