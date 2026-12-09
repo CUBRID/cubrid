@@ -264,6 +264,9 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	  printf ("%s",
 		  msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB, COMPACTDB_MSG_RECLAIM_SKIPPED));
 	}
+      util_log_write_errstr ("%s",
+			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_COMPACTDB,
+					     COMPACTDB_MSG_RECLAIM_SKIPPED));
       goto phase3;
     }
   else
@@ -320,7 +323,8 @@ phase3:
   db_commit_transaction ();
 
   /* As for pass 2: the files of dropped classes hold the objects that a row that was not rewritten can still
-   * reference. Destroying them would let new objects take those addresses. */
+   * reference. Only the destruction by compactdb itself is deferred: a later CREATE TABLE can still reuse a
+   * kept heap file (file_tracker_reuse_heap), as it can reuse any marked-deleted heap file. */
   if (failed_objects == 0)
     {
       if (file_tracker_reclaim_marked_deleted (thread_p) != NO_ERROR)
@@ -459,7 +463,9 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
 		    }
 		  else
 		    {
+		      /* the object is not read; clear the error, or desc_disk_to_obj () fails the next objects */
 		      failed_objects++;
+		      er_clear ();
 		    }
 
 		  obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
