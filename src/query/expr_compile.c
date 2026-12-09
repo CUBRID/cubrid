@@ -5068,7 +5068,8 @@ expr_eq_list_add (const EXPR_RAW_LEAF_INFO * info, EXPR_RAW_LEAF_INFO * first, c
  *
  * "col IN (c1, ..., cn)" over a column no index serves arrives as "col = c1 OR ... OR col = cn".  A page batch
  * takes an OR by its disjuncts only up to PRED_OR_RAW_MAX_DISJUNCTS (expr_pred_or_raw_leaves ()), each compared
- * for every row; a longer one of this shape is the list of an IN leaf, which bisects the sorted integers.
+ * for every row; an OR of this shape, of any length up to cap, is the list of an IN leaf instead, which looks the
+ * row's value up once (bisecting the sorted values of a long integer list).
  */
 int
 expr_pred_eq_list (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * first, const DB_VALUE ** values,

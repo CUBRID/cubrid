@@ -1599,7 +1599,10 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
     }
   if (values != NULL)
     {
-      /* the list of an OR of equalities (eb_add_eq_list_leaf ()): the constants themselves */
+      /* "col = c1 OR ... OR col = cn" over one column -- what "col IN (c1, ..., cn)" arrives as when no index
+       * serves the column (expr_pred_eq_list ()): the constants themselves.  One leaf that looks the row's
+       * value up in the list, where the OR's disjuncts (eb_add_or_leaf ()) are each compared for every row and
+       * are taken only up to PRED_OR_RAW_MAX_DISJUNCTS of them */
       n = n_values;
     }
   else if (info->k_set->type == TYPE_DBVAL)
@@ -1693,21 +1696,6 @@ eb_add_in_leaf (EB_BUILD * b, const EXPR_RAW_LEAF_INFO * info, const DB_VALUE * 
   plan->n_raw_kids++;
   *out = plan->n_leaves++;
   return NO_ERROR;
-}
-
-/* An OR term the batch does not take by its disjuncts (more of them than PRED_OR_RAW_MAX_DISJUNCTS) that is
- * "col = c1 OR ... OR col = cn" over one column -- what "col IN (c1, ..., cn)" arrives as when no index serves the
- * column: an IN leaf of the constants.  *out stays -1 when the term is not such a list or the leaf is not taken */
-static int
-eb_add_eq_list_leaf (EB_BUILD * b, int n, const EXPR_RAW_LEAF_INFO * first, const DB_VALUE * const *values, int *out)
-{
-  *out = -1;
-  if (n <= PRED_OR_RAW_MAX_DISJUNCTS)
-    {
-      /* an OR short enough for its disjuncts, which was not taken for another reason */
-      return NO_ERROR;
-    }
-  return eb_add_in_leaf (b, first, values, n, out);
 }
 
 /* whether a string leaf's comparison ignores trailing spaces, as mr_cmpval_char () and mr_cmpval_string () decide:
@@ -2292,26 +2280,27 @@ eb_build_filter_interpreted (EB_BUILD * b)
       if (info[i].or_src != NULL)
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  EXPR_RAW_LEAF_INFO first;
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
-	  nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
-	  if (nd < 0)
+	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
+	  leaf = -1;
+	  nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, b->eq_values, EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, b->eq_values, nd, &leaf) != NO_ERROR)
 	    {
-	      EXPR_RAW_LEAF_INFO first;
-
-	      nd = expr_pred_eq_list (info[i].or_src, b->in->vd, &first, b->eq_values, EXPR_EQ_LIST_MAX);
+	      return ER_FAILED;
+	    }
+	  if (leaf < 0)
+	    {
+	      nd = expr_pred_or_raw_leaves (info[i].or_src, b->in->vd, sub, (int) DIM (sub), len, (int) DIM (len));
 	      if (nd < 0)
 		{
 		  return eb_decline (b, "the data filter is interpreted");
 		}
-	      if (eb_add_eq_list_leaf (b, nd, &first, b->eq_values, &leaf) != NO_ERROR)
+	      if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
 		{
 		  return ER_FAILED;
 		}
-	    }
-	  else if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
-	    {
-	      return ER_FAILED;
 	    }
 	}
       else if (eb_add_raw_leaf (b, &info[i], &leaf) != NO_ERROR)
@@ -2369,24 +2358,21 @@ eb_build_filter (EB_BUILD * b)
       else
 	{
 	  EXPR_RAW_LEAF_INFO sub[PRED_OR_RAW_MAX_LEAVES];
+	  EXPR_RAW_LEAF_INFO first;
 	  int len[PRED_OR_RAW_MAX_DISJUNCTS], nd;
 
-	  nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
-					     (int) DIM (len));
-	  if (nd > 0)
+	  /* a list of values one column equals is an IN leaf, any other OR its disjuncts */
+	  nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, b->eq_values,
+					   EXPR_EQ_LIST_MAX);
+	  if (nd >= 2 && eb_add_in_leaf (b, &first, b->eq_values, nd, &leaf) != NO_ERROR)
 	    {
-	      if (eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
-		{
-		  return ER_FAILED;
-		}
+	      return ER_FAILED;
 	    }
-	  else
+	  if (leaf < 0)
 	    {
-	      EXPR_RAW_LEAF_INFO first;
-
-	      nd = expr_scan_pred_kid_eq_list (b->in->scan_pred_compiled, i, b->in->vd, &first, b->eq_values,
-					       EXPR_EQ_LIST_MAX);
-	      if (nd > 0 && eb_add_eq_list_leaf (b, nd, &first, b->eq_values, &leaf) != NO_ERROR)
+	      nd = expr_scan_pred_kid_or_leaves (b->in->scan_pred_compiled, i, b->in->vd, sub, (int) DIM (sub), len,
+						 (int) DIM (len));
+	      if (nd > 0 && eb_add_or_leaf (b, sub, len, nd, &leaf) != NO_ERROR)
 		{
 		  return ER_FAILED;
 		}

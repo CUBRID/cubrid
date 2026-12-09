@@ -450,8 +450,8 @@ extern int expr_pred_or_raw_leaves (const void *or_src, const val_descr * vd, EX
 				    int *n_disj, int disj_cap);
 extern int expr_scan_pred_kid_or_leaves (const void *compiled, int kid, const val_descr * vd, EXPR_RAW_LEAF_INFO * out,
 					 int cap, int *n_disj, int disj_cap);
-/* an OR of "column = constant" over one column, longer than the OR a batch takes by its disjuncts: the column (as the
- * first disjunct's raw leaf) and the constants, for an IN leaf; -1 when the term is not such a list */
+/* an OR of "column = constant" over one column: the column (as the first disjunct's raw leaf) and the constants,
+ * for an IN leaf; -1 when the term is not such a list or has more than cap values */
 #define EXPR_EQ_LIST_MAX 1024
 extern int expr_pred_eq_list (const void *or_src, const val_descr * vd, EXPR_RAW_LEAF_INFO * first,
 			      const DB_VALUE ** values, int cap);
