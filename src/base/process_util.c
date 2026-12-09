@@ -584,7 +584,8 @@ process_rotate_console (const char *console_name)
  * process_dup_console () - make a console log the standard output and error
  *   path(in): console log
  *
- * Note: async-signal-safe. When the log cannot be opened the output goes to /dev/null, never to what was inherited.
+ * Note: async-signal-safe. When the log cannot be opened the output goes to /dev/null; only when neither can be
+ *       opened (the system is out of open files) do standard output and error stay as they were.
  */
 static void
 process_dup_console (const char *path)
