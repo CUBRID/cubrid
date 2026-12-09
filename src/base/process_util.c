@@ -620,12 +620,12 @@ process_detach_child (const PROCESS_DETACH_INFO * info)
 {
   int fd;
 
+  /* close the inherited descriptors before opening any, so that a parent at its limit of open files does not
+   * leave a standard descriptor closed or inherited */
+  process_close_from (STDERR_FILENO + 1, info->fd_limit);
+
   /* a closed 0, 1 or 2 would be taken by the next open and receive the output meant for it */
   process_null_stdio ();
-
-  /* close the inherited descriptors before opening others, so that a parent at its limit of open files does not
-   * leave the inherited standard descriptors in place */
-  process_close_from (STDERR_FILENO + 1, info->fd_limit);
 
   fd = open ("/dev/null", O_RDONLY);
   if (fd >= 0)
@@ -905,8 +905,8 @@ process_open_write_pipe (const char *command, const char *console_name, int *out
 	{
 	  (void) close (ends[1]);
 	}
-      process_null_stdio ();
       process_close_from (STDERR_FILENO + 1, info.fd_limit);
+      process_null_stdio ();
       if (info.console_path[0] != '\0')
 	{
 	  process_dup_console (info.console_path);
