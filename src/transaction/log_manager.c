@@ -4111,6 +4111,11 @@ log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
  * release (in/out)           : NULL, or what to release as soon as the system operation can no longer be rolled
  *				back: right after LOG_SYSOP_START_POSTPONE when it has postpones, otherwise after
  *				LOG_SYSOP_END. It runs exactly once.
+ *
+ * note: a manual logical postpone runs outside any system operation during the transaction postpone phase, and may
+ *	 commit its own system operations (e.g. a b-tree merge, which must be committed before its pages are unlatched).
+ *	 Such a postpone must give the same result when it is run again: a crash after the system operation commit and
+ *	 before the postpone is marked as run makes recovery run the postpone again.
  */
 void
 log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_record, int data_size, const char *data,
@@ -4169,7 +4174,9 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       else
 	{
 	  assert (log_record->type == LOG_SYSOP_END_COMMIT);
-	  assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE
+	  /* during the transaction postpone phase, only a system operation that is not nested in another one may
+	   * commit, e.g. a b-tree merge done by a manual logical postpone (see the function header) */
+	  assert ((tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE || tdes->topops.last == 0)
 		  && (tdes->state != TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE || is_rv_finish_postpone));
 	}
 
@@ -9039,9 +9046,11 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
   rcv.length = redo->length;
   rcv.data = redo_rcv_data;
 
-  if (VPID_ISNULL (&rcv_vpid))
+  if (VPID_ISNULL (&rcv_vpid) || RCV_IS_LOGICAL_RUN_POSTPONE_MANUAL (rcvindex))
     {
-      /* logical */
+      /* logical. A manual logical postpone finds its own pages: the page it logged (e.g. the b-tree leaf of
+       * RVBT_DELETE_OBJECT_POSTPONE, logged for the TDE decision) may have been deallocated and reused since, which
+       * does not mean the postpone has nothing left to do. */
       rcv.pgptr = NULL;
     }
   else

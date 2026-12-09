@@ -1753,7 +1753,10 @@ log_rv_analysis_sysop_end (THREAD_ENTRY * thread_p, int tran_id, LOG_LSA * log_l
       break;
 
     case LOG_SYSOP_END_COMMIT:
-      assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE);
+      /* during the transaction postpone phase, a system operation may commit only if it started after the commit
+       * with postpone (see log_sysop_commit_internal); that it is not nested is checked only at run time */
+      assert (tdes->state != TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE
+	      || LSA_GE (&sysop_end->lastparent_lsa, &tdes->rcv.tran_start_postpone_lsa));
     case LOG_SYSOP_END_LOGICAL_UNDO:
     case LOG_SYSOP_END_LOGICAL_MVCC_UNDO:
       /* todo: I think it will be safer to save previous states in nested system operations, rather than rely on context
