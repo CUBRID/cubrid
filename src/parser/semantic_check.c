@@ -177,7 +177,7 @@ typedef enum
 {
   PT_DEFAULT_OF_COLUMN,
   PT_DEFAULT_OF_CLASS_ATTRIBUTE,	/* sets the one value of the attribute at DDL time, like a SHARED value */
-  PT_DEFAULT_OF_SP_PARAM	/* a column DEFAULT, but a bare expression stands for its value at creation */
+  PT_DEFAULT_OF_SP_PARAM	/* a column DEFAULT, but shown as written: a legacy function without its parentheses */
 } PT_DEFAULT_OWNER;
 
 /* the owner of the DEFAULT of an attribute definition (a) */
@@ -4396,9 +4396,9 @@ pt_is_argless_legacy_pseudo (const PT_NODE * node)
 }
 
 /*
- * pt_is_bare_legacy_default_form () - whether node may appear as a non-parenthesized (bare)
- *	column DEFAULT: an argument-less legacy pseudo-column, UUID(<numeric literal>), or
- *	TO_CHAR(<literal | signed numeric literal | argument-less legacy pseudo-column> [, <literal>])
+ * pt_is_bare_legacy_default_form () - whether node is a legacy DEFAULT function written without parentheses, which
+ *	is evaluated as the parenthesized form: an argument-less legacy pseudo-column, UUID(<numeric literal>), or
+ *	TO_CHAR(<argument-less legacy pseudo-column> [, <literal>])
  *   return: true if so
  *   node(in): the top-level node of the DEFAULT expression
  */
@@ -4437,8 +4437,8 @@ pt_is_bare_legacy_default_form (const PT_NODE * node)
 	{
 	  return false;
 	}
-      /* one level of nesting only: a literal, a signed numeric literal or an argument-less pseudo-column */
-      return arg1->node_type == PT_VALUE || pt_is_signed_numeric_literal (arg1) || pt_is_argless_legacy_pseudo (arg1);
+      /* over a constant it is an expression without parentheses, which stands for its value */
+      return pt_is_argless_legacy_pseudo (arg1);
     }
 
   return false;
@@ -4497,6 +4497,57 @@ pt_find_not_value_expr_form (PT_NODE * node)
     default:
       return node;
     }
+}
+
+/*
+ * pt_find_legacy_default_function () - the first function of an expression that a legacy DEFAULT evaluates at each
+ *	INSERT (SYS_DATE, UNIX_TIMESTAMP(), USER, UUID and the like); UNIX_TIMESTAMP of an argument is a plain function
+ *	of it
+ *   return: the node, NULL if there is none
+ *   node(in): an untyped expression that pt_find_not_value_expr_form accepts
+ */
+static PT_NODE *
+pt_find_legacy_default_function (PT_NODE * node)
+{
+  PT_NODE *args[3] = { NULL, NULL, NULL };
+  PT_NODE *arg, *found;
+  int i;
+
+  if (node == NULL)
+    {
+      return NULL;
+    }
+
+  if (PT_IS_EXPR_NODE (node) && pt_default_expr_type_from_op (node->info.expr.op) != DB_DEFAULT_NONE
+      && !(node->info.expr.op == PT_UNIX_TIMESTAMP && node->info.expr.arg1 != NULL))
+    {
+      return node;
+    }
+
+  if (node->node_type == PT_EXPR)
+    {
+      args[0] = node->info.expr.arg1;
+      args[1] = node->info.expr.arg2;
+      args[2] = node->info.expr.arg3;
+    }
+  else if (node->node_type == PT_FUNCTION)
+    {
+      args[0] = node->info.function.arg_list;
+    }
+
+  for (i = 0; i < 3; i++)
+    {
+      for (arg = args[i]; arg != NULL; arg = arg->next)
+	{
+	  found = pt_find_legacy_default_function (arg);
+	  if (found != NULL)
+	    {
+	      return found;
+	    }
+	}
+    }
+
+  return NULL;
 }
 
 /*
@@ -4611,7 +4662,7 @@ pt_bind_default_session_variable (PARSER_CONTEXT * parser, PT_NODE * node, void 
  * parser(in)	    	 : parser context
  * data_default_list(in) : data default node
  * owner(in)		 : what the DEFAULT is written for.  The column DEFAULT rules do not apply to a class attribute.
- *			   A stored procedure parameter follows them, except for its bare expressions.
+ *			   A stored procedure parameter follows them.
  */
 static PT_NODE *
 pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_DEFAULT_OWNER owner)
@@ -4628,7 +4679,6 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
   PT_NODE *unclassified_node;
   bool column_rules;
   bool unparenthesized;
-  bool bare_expr;
   bool bare_value;
   int held_do_not_fold;
 
@@ -4687,18 +4737,14 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	    }
 	}
 
-      /* a bare (non-parenthesized) DEFAULT expression is allowed only for the legacy whitelist forms and literals
-       * (a signed numeric literal included); anything else needs parentheses */
+      /* An expression written without parentheses, other than a legacy DEFAULT function on its own or a signed
+       * numeric literal, stands for its value when the DDL runs, whatever its operators, as earlier versions stored
+       * it: it is folded or evaluated once here, and neither its text nor its volatility is kept.  An expression to
+       * evaluate at each INSERT or call is written in parentheses, and follows the column rules. */
       unparenthesized = (default_value != NULL && PT_IS_EXPR_NODE (default_value)
 			 && default_value->info.expr.paren_type == 0);
-      bare_expr = (column_rules && unparenthesized && !pt_is_bare_legacy_default_form (default_value)
-		   && !pt_is_signed_numeric_literal (default_value));
-
-      /* except in a parameter DEFAULT, where it stands for its value when the routine is created, whatever its
-       * operators: what earlier versions stored.  The dump of a PL/CSQL routine writes such an expression as it was
-       * written, so the column rules must not refuse it.  An expression to evaluate at each call is written in
-       * parentheses, and follows the column rules. */
-      bare_value = (bare_expr && owner == PT_DEFAULT_OF_SP_PARAM);
+      bare_value = (column_rules && unparenthesized && !pt_is_bare_legacy_default_form (default_value)
+		    && !pt_is_signed_numeric_literal (default_value));
       if (bare_value)
 	{
 	  node_ptr = pt_find_not_value_expr_form (default_value);
@@ -4708,12 +4754,17 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 			  pt_default_expr_unclassified_name (parser, node_ptr));
 	      goto end;
 	    }
+
+	  /* a function a legacy DEFAULT evaluates at each INSERT would be fixed here, as in UUID(1+3) or SYS_DATE + 1:
+	   * refused, as earlier versions did, so that the parentheses say which is meant */
+	  node_ptr = pt_find_legacy_default_function (default_value);
+	  if (node_ptr != NULL)
+	    {
+	      PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS,
+			  pt_default_expr_unclassified_name (parser, node_ptr));
+	      goto end;
+	    }
 	  column_rules = false;
-	}
-      else if (bare_expr)
-	{
-	  PT_ERRORm (parser, default_value, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS);
-	  goto end;
 	}
 
       /* An expression DEFAULT (not a plain literal): every operator and function in it must be allowed in a

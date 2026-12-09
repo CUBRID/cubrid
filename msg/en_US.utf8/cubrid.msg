@@ -2103,7 +2103,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 %1$s is specified more than once for a sensitivity label.
 351 GRADE is required for a sensitivity label.
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
-353 Invalid DEFAULT clause: a bare expression is only allowed for legacy default functions; wrap the expression in parentheses, e.g. DEFAULT (...).
+353 Invalid DEFAULT clause: '%1$s' cannot be used in an expression without parentheses, which stands for its value at DDL time; wrap the expression in parentheses to evaluate it each time, e.g. DEFAULT (...).
 
 
 

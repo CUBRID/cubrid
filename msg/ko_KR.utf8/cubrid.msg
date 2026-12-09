@@ -2102,7 +2102,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 350 sensitivity label에 %1$s이(가) 두 번 이상 지정되었습니다.
 351 sensitivity label에는 GRADE를 지정해야 합니다.
 352 sensitivity label에 "%2$s"의 컬럼 "%1$s"이(가) 두 번 이상 지정되었습니다.
-353 유효하지 않은 DEFAULT 절: 괄호 없는 식은 레거시 기본값 함수에만 허용됩니다. 식을 괄호로 감싸십시오. 예: DEFAULT (...).
+353 유효하지 않은 DEFAULT 절: 괄호 없는 식은 DDL 시점의 값으로 저장되므로 '%1$s'을(를) 쓸 수 없습니다. 매번 평가하려면 식을 괄호로 감싸십시오. 예: DEFAULT (...).
 
 
 
