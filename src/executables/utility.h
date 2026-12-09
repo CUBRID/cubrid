@@ -92,7 +92,8 @@ typedef enum
   MSGCAT_UTIL_SET_FLASHBACK = 58,
   MSGCAT_UTIL_SET_MEMMON = 59,
   MSGCAT_UTIL_SET_CLEANFILEDB = 60,
-  MSGCAT_UTIL_SET_UPGRADEDB = 61
+  MSGCAT_UTIL_SET_UPGRADEDB = 61,
+  MSGCAT_UTIL_SET_RKCHECK = 62
 } MSGCAT_UTIL_SET;
 
 /* Message id in the set MSGCAT_UTIL_SET_GENERIC */
@@ -135,7 +136,8 @@ typedef enum
   MSGCAT_UTIL_GENERIC_INVALID_HOSTNAME = 48,
   MSGCAT_UTIL_GENERIC_EMPTY_HOSTS_CONF = 49,
   MSGCAT_UTIL_GENERIC_FILE_NOT_FOUND = 50,
-  MSGCAT_UTIL_GENERIC_CLASS_IS_VCLASS = 51
+  MSGCAT_UTIL_GENERIC_CLASS_IS_VCLASS = 51,
+  MSGCAT_UTIL_GENERIC_DBA_PASSWORD = 52
 } MSGCAT_UTIL_GENERIC_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_DELETEDB */
@@ -803,6 +805,12 @@ typedef enum
   UPGRADEDB_MSG_USAGE = 60
 } MSGCAT_UPGRADEDB_MSG;
 
+/* Message id in the set MSGCAT_UTIL_SET_RKCHECK */
+typedef enum
+{
+  RKCHECK_MSG_USAGE = 60
+} MSGCAT_RKCHECK_MSG;
+
 typedef void *DSO_HANDLE;
 
 typedef enum
@@ -853,6 +861,7 @@ typedef enum
   FLASHBACK,
   MEMMON,
   UPGRADEDB,
+  RKCHECK,
   LOGFILEDUMP,
 } UTIL_INDEX;
 
@@ -944,6 +953,7 @@ typedef struct _ha_config
 #define UTIL_COPYLOGDB          "copylogdb" UTIL_EXE_EXT
 #define UTIL_APPLYLOGDB         "applylogdb" UTIL_EXE_EXT
 #define UTIL_PL_NAME            "cub_pl" UTIL_EXE_EXT
+#define UTIL_RKCHECK            "rkcheck" UTIL_EXE_EXT
 
 #define PROPERTY_ON             "on"
 #define PROPERTY_OFF            "off"
@@ -979,6 +989,7 @@ typedef struct _ha_config
 #define PRINT_CMD_GETID         "getid"
 #define PRINT_CMD_TEST          "test"
 #define PRINT_CMD_REPLICATION	"replication"
+#define PRINT_CMD_RKCHECK       "rkcheck"
 
 #define PRINT_RESULT_SUCCESS    "success"
 #define PRINT_RESULT_FAIL       "fail"
@@ -1070,6 +1081,7 @@ typedef struct _ha_config
 #define UTIL_OPTION_TDE			        "tde"
 #define UTIL_OPTION_FLASHBACK                   "flashback"
 #define UTIL_OPTION_MEMMON                      "memmon"
+#define UTIL_OPTION_RKCHECK                     "rkcheck"
 
 #define HIDDEN_CS_MODE_S                        15000
 
@@ -1174,6 +1186,8 @@ typedef struct _ha_config
 #define BACKUP_SLEEP_MSECS_L                    "sleep-msecs"
 #define BACKUP_SEPARATE_KEYS_S                  'k'
 #define BACKUP_SEPARATE_KEYS_L                  "separate-keys"
+#define BACKUP_DBA_PASSWORD_S                   'p'
+#define BACKUP_DBA_PASSWORD_L                   "dba-password"
 
 
 /* restoredb option list */
@@ -1213,6 +1227,8 @@ typedef struct _ha_config
 #define ADDVOL_MAX_WRITESIZE_IN_SEC_L           "max-writesize-in-sec"
 #define ADDVOL_VOLTYPE_L			"voltype"
 #define ADDVOL_VOLTYPE_S			't'
+#define ADDVOL_DBA_PASSWORD_S                   10708
+#define ADDVOL_DBA_PASSWORD_L                   "dba-password"
 
 #if 0
 /* delvoldb option list */
@@ -1243,12 +1259,16 @@ typedef struct _ha_config
 #define SPACE_SUMMARIZE_L                       "summarize"
 #define SPACE_PURPOSE_S                         'p'
 #define SPACE_PURPOSE_L                         "purpose"
+#define SPACE_DBA_PASSWORD_S                    10804
+#define SPACE_DBA_PASSWORD_L                    "dba-password"
 
 /* lockdb option list */
 #define LOCK_OUTPUT_FILE_S                      'o'
 #define LOCK_OUTPUT_FILE_L                      "output-file"
 #define LOCK_DISPLAY_CONTENTION_S               'c'
 #define LOCK_DISPLAY_CONTENTION_L               "contention"
+#define LOCK_DBA_PASSWORD_S                     'p'
+#define LOCK_DBA_PASSWORD_L                     "dba-password"
 
 /* optimizedb option list */
 #define OPTIMIZE_CLASS_NAME_S                   'n'
@@ -1295,6 +1315,8 @@ typedef struct _ha_config
 #define CLEANFILEDB_DELETE_TARGET_FILE_S        'd'
 #define CLEANFILEDB_DELETE_TARGET_FILE_L        "delete-target-file"
 #endif
+#define CLEANFILEDB_DBA_PASSWORD_S              'p'
+#define CLEANFILEDB_DBA_PASSWORD_L              "dba-password"
 
 /* patch option list */
 #define PATCH_RECREATE_LOG_S                    'r'
@@ -1331,6 +1353,8 @@ typedef struct _ha_config
 #define CHECK_LC_CLASSNAMES_L                   "check-class-name"
 #define CHECK_LC_ALLENTRIES_OF_ALLBTREES_S      11508
 #define CHECK_LC_ALLENTRIES_OF_ALLBTREES_L      "check-btree-entries"
+#define CHECK_DBA_PASSWORD_S                    'p'
+#define CHECK_DBA_PASSWORD_L                    "dba-password"
 
 /* plandump option list */
 #define PLANDUMP_DROP_S			        'd'
@@ -1341,6 +1365,8 @@ typedef struct _ha_config
 #define PLANDUMP_SHA1_L                  	"sha1"
 #define PLANDUMP_DROP_CLONE_S			'c'
 #define PLANDUMP_DROP_CLONE_L			"drop-clone"
+#define PLANDUMP_DBA_PASSWORD_S                 'p'
+#define PLANDUMP_DBA_PASSWORD_L                 "dba-password"
 
 /* tranlist option list */
 #if defined(NEED_PRIVILEGE_PASSWORD)
@@ -1357,6 +1383,8 @@ typedef struct _ha_config
 #define TRANLIST_REVERSE_L                      "reverse"
 #define TRANLIST_FULL_SQL_S                     'f'
 #define TRANLIST_FULL_SQL_L                     "full"
+#define TRANLIST_DBA_PASSWORD_S                 12600
+#define TRANLIST_DBA_PASSWORD_L                 "dba-password"
 
 
 /* killtran option list */
@@ -1480,14 +1508,16 @@ typedef struct _ha_config
 #define UNLOAD_STRING_BUFFER_SIZE_L             "use-string-buffer"
 #define UNLOAD_REQUEST_PAGES_S                  11924
 #define UNLOAD_REQUEST_PAGES_L                  "use-request-pages"
-#define UNLOAD_MT_PROCESS_S                     11925
-#define UNLOAD_MT_PROCESS_L                     "process"
 #define UNLOAD_SAMPLING_TEST_S                  11926
 #define UNLOAD_SAMPLING_TEST_L                  "sampling-test"
 #define UNLOAD_ENHANCED_ESTIMATES_S             11927
 #define UNLOAD_ENHANCED_ESTIMATES_L             "enhanced-estimates"
 #define UNLOAD_DATA_FORMAT_S                    11928
 #define UNLOAD_DATA_FORMAT_L                    "data-format"
+#define UNLOAD_READ_AHEAD_SECTORS_S             11929
+#define UNLOAD_READ_AHEAD_SECTORS_L             "read-ahead-sectors"
+#define UNLOAD_FETCHER_COUNT_S                  11930
+#define UNLOAD_FETCHER_COUNT_L                  "fetcher-count"
 
 /* compactdb option list */
 #define COMPACT_VERBOSE_S                       'v'
@@ -1508,6 +1538,8 @@ typedef struct _ha_config
 #define COMPACT_CLASS_LOCK_TIMEOUT_L		"class-lock-timeout"
 #define COMPACT_STANDBY_CS_MODE_S               12000
 #define COMPACT_STANDBY_CS_MODE_L               "standby"
+#define COMPACT_DBA_PASSWORD_S                  12001
+#define COMPACT_DBA_PASSWORD_L                  "dba-password"
 
 /* sqlx option list */
 #define CSQL_SA_MODE_S                          'S'
@@ -1630,6 +1662,8 @@ typedef struct _ha_config
 #define PARAMDUMP_DUMP_FLAG_L			"dump-flag"
 #define PARAMDUMP_FOR_CM_S			12203
 #define PARAMDUMP_FOR_CM_L			"for-cm"
+#define PARAMDUMP_DBA_PASSWORD_S                'p'
+#define PARAMDUMP_DBA_PASSWORD_L                "dba-password"
 
 /* statdump option list */
 #define STATDUMP_OUTPUT_FILE_S                  'o'
@@ -1640,10 +1674,14 @@ typedef struct _ha_config
 #define STATDUMP_CUMULATIVE_L                   "cumulative"
 #define STATDUMP_SUBSTR_S			's'
 #define STATDUMP_SUBSTR_L			"substr"
+#define STATDUMP_DBA_PASSWORD_S                 'p'
+#define STATDUMP_DBA_PASSWORD_L                 "dba-password"
 
 /* acl option list */
 #define ACLDB_RELOAD_S                          'r'
 #define ACLDB_RELOAD_L				"reload"
+#define ACLDB_DBA_PASSWORD_S                    'p'
+#define ACLDB_DBA_PASSWORD_L                    "dba-password"
 
 /* changemode option list */
 #define CHANGEMODE_MODE_S                       'm'
@@ -1652,6 +1690,8 @@ typedef struct _ha_config
 #define CHANGEMODE_FORCE_L                      "force"
 #define CHANGEMODE_TIMEOUT_S			't'
 #define CHANGEMODE_TIMEOUT_L			"timeout"
+#define CHANGEMODE_DBA_PASSWORD_S               'p'
+#define CHANGEMODE_DBA_PASSWORD_L               "dba-password"
 
 /* copylogdb option list */
 #define COPYLOG_LOG_PATH_S                      'L'
@@ -1680,6 +1720,8 @@ typedef struct _ha_config
 #define APPLYINFO_VERBOSE_L                     "verbose"
 #define APPLYINFO_INTERVAL_S                    'i'
 #define APPLYINFO_INTERVAL_L                    "interval"
+#define APPLYINFO_DBA_PASSWORD_S                12500
+#define APPLYINFO_DBA_PASSWORD_L                "dba-password"
 
 /* genlocale option list */
 #define GENLOCALE_INPUT_PATH_S			'i'
@@ -1768,6 +1810,8 @@ typedef struct _ha_config
 #define VACUUM_DUMP_L                            "dump"
 #define VACUUM_OUTPUT_FILE_S                     'o'
 #define VACUUM_OUTPUT_FILE_L                     "output-file"
+#define VACUUM_DBA_PASSWORD_S                    'p'
+#define VACUUM_DBA_PASSWORD_L                    "dba-password"
 
 /* checksumdb option list */
 #define CHECKSUM_CHUNK_SIZE_S			'c'
@@ -1790,6 +1834,8 @@ typedef struct _ha_config
 #define CHECKSUM_REPORT_ONLY_L			"report-only"
 #define CHECKSUM_SCHEMA_ONLY_S			14002
 #define CHECKSUM_SCHEMA_ONLY_L			"schema-only"
+#define CHECKSUM_DBA_PASSWORD_S                 'p'
+#define CHECKSUM_DBA_PASSWORD_L                 "dba-password"
 
 /* tde option list */
 #define TDE_GENERATE_KEY_S    'n'
@@ -1830,6 +1876,8 @@ typedef struct _ha_config
 #define MEMMON_OUTPUT_L             "output-file"
 #define MEMMON_DISABLE_FORCE_S      14103
 #define MEMMON_DISABLE_FORCE_L      "disable-force"
+#define MEMMON_DBA_PASSWORD_S       'p'
+#define MEMMON_DBA_PASSWORD_L       "dba-password"
 
 /* upgradedb option list */
 #define UPGRADE_CHECK_S                         14200
@@ -1843,6 +1891,12 @@ typedef struct _ha_config
 #define UPGRADE_APPLY_SCRIPT_LIST_S             14201
 #define UPGRADE_APPLY_SCRIPT_LIST_L             "apply-script-list"
 #endif
+
+/* rkcheck option list */
+#define RKCHECK_CHECK_RK_CONSTRAINT_S 'r'
+#define RKCHECK_CHECK_RK_CONSTRAINT_L "rk-check"
+#define RKCHECK_CHECK_FK_CONSTRAINT_S 'f'
+#define RKCHECK_CHECK_FK_CONSTRAINT_L "fk-check"
 
 #if defined(WINDOWS)
 #define LIB_UTIL_CS_NAME                "cubridcs.dll"
@@ -1906,6 +1960,8 @@ extern "C"
   extern int util_time_string_to_msec (INT64 * msec_num, char *time_str);
   extern void util_print_deprecated (const char *option);
   extern int util_get_table_list_from_file (char *fname, dynamic_array * darray);
+  extern int util_restart_as_dba (const char *program_name, const char *db_name, const char *dba_password,
+				  int client_type);
 
   typedef struct
   {
@@ -1986,6 +2042,7 @@ extern "C"
   extern int tde (UTIL_FUNCTION_ARG * arg_map);
   extern int flashback (UTIL_FUNCTION_ARG * arg_map);
   extern int memmon (UTIL_FUNCTION_ARG * arg_map);
+  extern int rkcheck (UTIL_FUNCTION_ARG * arg_map);
 
   extern void util_admin_usage (const char *argv0);
   extern void util_admin_version (const char *argv0);
