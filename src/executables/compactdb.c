@@ -249,6 +249,7 @@ compactdb_start (bool verbose_flag, char *input_filename, char **input_class_nam
 	}
     }
 
+  /* pass 3 also uses the thread entry, so get it before the jumps that skip pass 1 or pass 2 */
   thread_p = thread_get_thread_entry_info ();
 
   if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 2)
@@ -360,6 +361,13 @@ phase2:
       hfid = sm_ch_heap (object);
       if (hfid->vfid.fileid == NULL_FILEID)
 	{
+	  continue;
+	}
+      if (prm_get_integer_value (PRM_ID_COMPACTDB_PAGE_RECLAIM_ONLY) == 1
+	  && !(((SM_CLASS *) object)->flags & SM_CLASSFLAG_REUSE_OID))
+	{
+	  /* pass 1 did not set the references to deleted objects to NULL, so only the addresses of a class that no
+	   * reference can point to (REUSE_OID) are reclaimed */
 	  continue;
 	}
 
@@ -937,7 +945,7 @@ process_class (THREAD_ENTRY * thread_p, DB_OBJECT * class_, bool verbose_flag)
   while (nobjects != nfetched)
     {
       if (locator_fetch_all (hfid, &lock, LC_FETCH_MVCC_VERSION, class_oid, &nobjects, &nfetched, &last_oid,
-			     &fetch_area, 1, -1, -1) == NO_ERROR)
+			     &fetch_area, 1, -1, -1, 0) == NO_ERROR)
 	{
 	  if (fetch_area != NULL)
 	    {
