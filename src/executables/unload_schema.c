@@ -7159,15 +7159,9 @@ get_classes (extract_context & ctxt, print_output & output_ctx)
 
   if (ctxt.classes != NULL && !ctxt.is_dba_user && !ctxt.is_dba_group_member)
     {
+      /* No class of the user is left when the user owns none, which is not an error. The error set by now is one that
+       * get_ordered_classes () met on the classes of others, such as ER_OBJ_NO_COMPONENTS or ER_AU_SELECT_FAILURE. */
       filter_user_classes (&ctxt.classes, ctxt.login_user);
-      if (ctxt.classes == NULL)
-	{
-	  int err_code = db_error_code ();
-	  if (err_code != NO_ERROR && err_code != ER_AU_SELECT_FAILURE)
-	    {
-	      return ER_FAILED;
-	    }
-	}
     }
 
   er_clear ();
