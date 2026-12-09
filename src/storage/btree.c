@@ -9406,52 +9406,6 @@ exit_on_end:
   return valid;
 }
 
-int
-btree_get_pkey_btid (THREAD_ENTRY * thread_p, OID * cls_oid, BTID * pkey_btid)
-{
-  OR_CLASSREP *cls_repr = NULL;
-  OR_INDEX *curr_idx;
-  int cache_idx = -1;
-  int i;
-  int error = NO_ERROR;
-
-  assert (pkey_btid != NULL);
-
-  BTID_SET_NULL (pkey_btid);
-
-  cls_repr = heap_classrepr_get (thread_p, cls_oid, NULL, NULL_REPRID, &cache_idx);
-  if (cls_repr == NULL)
-    {
-      ASSERT_ERROR_AND_SET (error);
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-      return error;
-    }
-
-  for (i = 0, curr_idx = cls_repr->indexes; i < cls_repr->n_indexes; i++, curr_idx++)
-    {
-      if (curr_idx == NULL)
-	{
-	  error = ER_UNEXPECTED;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, "Bad index information in class representation.");
-	  break;
-	}
-
-      if (curr_idx->type == BTREE_PRIMARY_KEY)
-	{
-	  BTID_COPY (pkey_btid, &curr_idx->btid);
-	  break;
-	}
-    }
-
-  if (cls_repr != NULL)
-    {
-      heap_classrepr_free_and_init (cls_repr, &cache_idx);
-    }
-
-  return error;
-}
-
 /*
  * btree_check_by_class_oid () -
  *   cls_oid(in):
@@ -18357,6 +18311,14 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
       return NO_ERROR;
     }
 
+  if (btree_leaf_is_flaged (record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+    {
+      /* An overflow key is stored whole in its own pages and is never compressed (btree_compress_node ()): the record
+       * holds only the address of those pages. Reading it gives the whole key, and writing a key of that length back
+       * into the record wrote outside of it (CBRD-28649). */
+      return NO_ERROR;
+    }
+
   /* Fence key must have a value if uncompress is needed. */
   assert (old_prefix == 0 || (fence_key != NULL && !DB_IS_NULL (fence_key)));
 
@@ -21794,7 +21756,10 @@ btree_range_scan_compare_upper_key (BTREE_SCAN * bts, DB_VALUE * key, bool is_co
 					&bts->common_prefix_key, &start_col);
 	}
 
-      if (start_col >= bts->common_prefix_size)
+      /* common_prefix_key is the whole lower fence key, not only its prefix columns, and an equal comparison
+       * leaves start_col as it was: when the upper key equals the lower fence key, the prefix columns are equal
+       * as well and the rest of the columns still decide. */
+      if (c == DB_EQ || start_col >= bts->common_prefix_size)
 	{
 	  start_col = bts->common_prefix_size;
 	  c = btree_compare_search_key (&bts->btid_int, bts->key_range.upper_key, bts->key_range.upper_bound,
@@ -22222,11 +22187,7 @@ btree_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, DB_VALUE * curr_key, BTRE
 		      if (attr_value->attrid == btree_att_ids[j])
 			{
 			  found = true;
-			  if (func_index_col_id != -1 && j >= func_index_col_id)
-			    {
-			      /* step over the function result slot which resides in the midxkey */
-			      j++;
-			    }
+			  j = btree_key_pos_of_attr (j, func_index_col_id);
 			  break;
 			}
 		    }

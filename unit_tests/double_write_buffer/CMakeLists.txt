@@ -40,3 +40,6 @@ add_dependencies(test_double_write_buffer
   ${CATCH2_TARGET}
   ${EP_TARGETS}
   )
+
+add_test(NAME test_double_write_buffer COMMAND test_double_write_buffer)
+set_tests_properties(test_double_write_buffer PROPERTIES TIMEOUT 60)

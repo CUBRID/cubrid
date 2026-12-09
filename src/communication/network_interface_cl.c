@@ -427,14 +427,14 @@ locator_get_class (OID * class_oid, int class_chn, const OID * oid, LOCK lock, i
 int
 locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_version_type, OID * class_oidp,
 		   int *nobjects, int *nfetched, OID * last_oidp, LC_COPYAREA ** fetch_copyarea,
-		   int request_pages, int nparallel_process, int nparallel_process_idx)
+		   int request_pages, int nparallel_process, int nparallel_process_idx, int read_ahead_sectors)
 {
 #if defined(CS_MODE)
   int req_error;
   char *ptr;
   int return_value = ER_FAILED;
   int client_endian = (int) get_endian_type ();
-  OR_ALIGNED_BUF (OR_HFID_SIZE + (OR_INT_SIZE * 8) + (OR_OID_SIZE * 2)) a_request;
+  OR_ALIGNED_BUF (OR_HFID_SIZE + (OR_INT_SIZE * 9) + (OR_OID_SIZE * 2)) a_request;
   char *request;
   OR_ALIGNED_BUF (NET_COPY_AREA_SENDRECV_SIZE + (OR_INT_SIZE * 5) + OR_OID_SIZE) a_reply;
   char *reply;
@@ -452,6 +452,7 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
   ptr = or_pack_int (ptr, request_pages);
   ptr = or_pack_int (ptr, nparallel_process);
   ptr = or_pack_int (ptr, nparallel_process_idx);
+  ptr = or_pack_int (ptr, read_ahead_sectors);
   ptr = or_pack_int (ptr, client_endian);
   *fetch_copyarea = NULL;
 
@@ -494,7 +495,7 @@ locator_fetch_all (const HFID * hfid, LOCK * lock, LC_FETCH_VERSION_TYPE fetch_v
 
   success =
     xlocator_fetch_all (thread_p, hfid, lock, fetch_version_type, class_oidp, nobjects, nfetched, last_oidp,
-			fetch_copyarea, request_pages);
+			fetch_copyarea, request_pages, nparallel_process >= 1, read_ahead_sectors);
 
   if (nparallel_process > 1)
     {
@@ -9487,6 +9488,220 @@ error:
 }
 
 /*
+ * logtb_unpack_time - unpack a msec time packed as two ints (xlog_2pc_get_pack_global_tran_info)
+ */
+static char *
+logtb_unpack_time (char *ptr, INT64 * msec)
+{
+  int high, low;
+
+  ptr = or_unpack_int (ptr, &high);
+  ptr = or_unpack_int (ptr, &low);
+  *msec = (((INT64) high) << 32) | (INT64) (unsigned int) low;
+
+  return ptr;
+}
+
+/*
+ * logtb_get_global_tran_info - get the distributed (2PC) transaction information of the server
+ *
+ * return: the information, or NULL on error; free it with logtb_free_global_tran_info
+ */
+GLOBAL_TRAN_INFO *
+logtb_get_global_tran_info (void)
+{
+  GLOBAL_TRAN_INFO *info = NULL;
+  char *buffer = NULL, *ptr;
+  int bufsize = 0, i, ival, error;
+
+#if defined(CS_MODE)
+  int req_error;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  req_error =
+    net_client_request2 (NET_SERVER_LOG_GETPACK_GLOBAL_TRAN, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0,
+			 &buffer, &bufsize);
+  if (req_error)
+    {
+      assert (er_errid () != NO_ERROR);
+      error = er_errid ();
+    }
+  else
+    {
+      /* first word is buffer size, second is error code */
+      ptr = or_unpack_int (reply, &ival);
+      ptr = or_unpack_int (ptr, &ival);
+      error = ival;
+    }
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = xlog_2pc_get_pack_global_tran_info (thread_p, &buffer, &bufsize);
+
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+
+  if (error != NO_ERROR || buffer == NULL)
+    {
+      if (error == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
+      goto error;
+    }
+
+  info = (GLOBAL_TRAN_INFO *) calloc (1, sizeof (GLOBAL_TRAN_INFO));
+  if (info == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (GLOBAL_TRAN_INFO));
+      goto error;
+    }
+  info->buffer = buffer;
+  buffer = NULL;
+
+  ptr = logtb_unpack_time (info->buffer, &info->server_time);
+
+  ptr = or_unpack_int (ptr, &info->num_branches);
+  if (info->num_branches > 0)
+    {
+      info->branches = (GLOBAL_TRAN_BRANCH *) calloc (info->num_branches, sizeof (GLOBAL_TRAN_BRANCH));
+      if (info->branches == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_branches * sizeof (GLOBAL_TRAN_BRANCH));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_branches; i++)
+    {
+      GLOBAL_TRAN_BRANCH *branch = &info->branches[i];
+
+      ptr = or_unpack_int (ptr, &branch->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &branch->local_gtrid);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->loose_end = (ival != 0);
+      ptr = or_unpack_int (ptr, &ival);
+      branch->restored = (ival != 0);
+      ptr = or_unpack_int (ptr, &branch->process_id);
+      ptr = or_unpack_int (ptr, &branch->format_id);
+      ptr = logtb_unpack_time (ptr, &branch->prepare_time);
+      ptr = or_unpack_string_nocopy (ptr, &branch->gtrid);
+      ptr = or_unpack_string_nocopy (ptr, &branch->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &branch->db_user);
+      ptr = or_unpack_string_nocopy (ptr, &branch->host_name);
+      ptr = or_unpack_string_nocopy (ptr, &branch->program_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_coords);
+  if (info->num_coords > 0)
+    {
+      info->coords = (GLOBAL_TRAN_COORD *) calloc (info->num_coords, sizeof (GLOBAL_TRAN_COORD));
+      if (info->coords == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_coords * sizeof (GLOBAL_TRAN_COORD));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_coords; i++)
+    {
+      GLOBAL_TRAN_COORD *coord = &info->coords[i];
+
+      ptr = or_unpack_int (ptr, &coord->tran_index);
+      ptr = or_unpack_int (ptr, &ival);
+      coord->state = (TRAN_STATE) ival;
+      ptr = or_unpack_int (ptr, &coord->gtrid);
+      ptr = or_unpack_int (ptr, &coord->bqual);
+      ptr = or_unpack_string_nocopy (ptr, &coord->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &coord->user_name);
+    }
+
+  ptr = or_unpack_int (ptr, &info->num_pending);
+  if (info->num_pending > 0)
+    {
+      info->pending = (GLOBAL_TRAN_PENDING *) calloc (info->num_pending, sizeof (GLOBAL_TRAN_PENDING));
+      if (info->pending == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  info->num_pending * sizeof (GLOBAL_TRAN_PENDING));
+	  goto error;
+	}
+    }
+  for (i = 0; i < info->num_pending; i++)
+    {
+      GLOBAL_TRAN_PENDING *pending = &info->pending[i];
+
+      ptr = or_unpack_int (ptr, &pending->gtrid);
+      ptr = or_unpack_int (ptr, &pending->bqual);
+      ptr = or_unpack_int (ptr, &ival);
+      pending->decision = (char) ival;
+      ptr = or_unpack_int (ptr, &ival);
+      pending->in_flight = (ival != 0);
+      ptr = or_unpack_int (ptr, &pending->fail_count);
+      ptr = or_unpack_int (ptr, &pending->last_error);
+      ptr = logtb_unpack_time (ptr, &pending->queued_time);
+      ptr = logtb_unpack_time (ptr, &pending->last_try_time);
+      ptr = or_unpack_string_nocopy (ptr, &pending->conn_url);
+      ptr = or_unpack_string_nocopy (ptr, &pending->user_name);
+      ptr = or_unpack_string_nocopy (ptr, &pending->last_error_msg);
+    }
+
+  if (ptr == NULL || (int) (ptr - info->buffer) != bufsize)
+    {
+      /* unpacking didn't match size, garbage */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      goto error;
+    }
+
+  return info;
+
+error:
+  if (buffer != NULL)
+    {
+      free_and_init (buffer);
+    }
+  if (info != NULL)
+    {
+      logtb_free_global_tran_info (info);
+    }
+
+  return NULL;
+}
+
+/*
+ * logtb_free_global_tran_info - free what logtb_get_global_tran_info returned
+ */
+void
+logtb_free_global_tran_info (GLOBAL_TRAN_INFO * info)
+{
+  if (info == NULL)
+    {
+      return;
+    }
+
+  if (info->branches != NULL)
+    {
+      free_and_init (info->branches);
+    }
+  if (info->coords != NULL)
+    {
+      free_and_init (info->coords);
+    }
+  if (info->pending != NULL)
+    {
+      free_and_init (info->pending);
+    }
+  if (info->buffer != NULL)
+    {
+      free_and_init (info->buffer);
+    }
+  free_and_init (info);
+}
+
+/*
  * logtb_dump_trantable -
  *
  * return:
@@ -11044,6 +11259,91 @@ log_get_mvcc_snapshot (void)
 }
 
 /*
+ * log_export_mvcc_snapshot () - pin the snapshot of the transaction for the other connections of this client
+ *
+ * return : error code
+ * tran_index (out) : the transaction, for log_import_mvcc_snapshot ()
+ * trid (out) : its id
+ */
+int
+log_export_mvcc_snapshot (int *tran_index, int *trid)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int err;
+
+  err = net_client_request (NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL,
+			    0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  ptr = or_unpack_int (reply, &err);
+  ptr = or_unpack_int (ptr, tran_index);
+  (void) or_unpack_int (ptr, trid);
+
+  return err;
+#else /* !CS_MODE */
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xlogtb_export_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+#endif /* CS_MODE */
+}
+
+/*
+ * log_import_mvcc_snapshot () - take over the snapshot another connection of this client exported
+ *
+ * return : error code
+ * tran_index (in) : from log_export_mvcc_snapshot ()
+ * trid (in) : likewise
+ */
+int
+log_import_mvcc_snapshot (int tran_index, int trid)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int err;
+
+  ptr = or_pack_int (request, tran_index);
+  (void) or_pack_int (ptr, trid);
+
+  err = net_client_request (NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+			    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+
+  (void) or_unpack_int (reply, &err);
+
+  return err;
+#else /* !CS_MODE */
+  int err;
+
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  err = xlogtb_import_mvcc_snapshot (thread_p, tran_index, trid);
+
+  exit_server (*thread_p);
+
+  return err;
+#endif /* CS_MODE */
+}
+
+/*
  * locator_upgrade_instances_domain () - performs an upgrade of domain for
  *					 instances of a class
  * return : NO_ERROR if all OK, error status otherwise
@@ -11904,7 +12204,8 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 
   packing_packer packer;
   cubmem::extensible_block eb;
-  packer.set_buffer_and_pack_all (eb, sig, args);
+  int query_timeout = tran_get_query_timeout ();
+  packer.set_buffer_and_pack_all (eb, sig, args, query_timeout);
 
   {
     OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;

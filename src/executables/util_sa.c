@@ -176,6 +176,7 @@ typedef struct
 } UPGRADEDB_OPTIONS;
 
 static int upgradedb_truncate_catalog_classes (void);
+static int upgradedb_check_catalog_vclass_names (void);
 static int upgradedb_rebuild_catalog_vclasses (void);
 static int upgradedb_drop_catalog_class_representations (void);
 static int upgradedb_rebuild_catalog (void);
@@ -5469,8 +5470,47 @@ upgradedb_truncate_catalog_classes (void)
 }
 
 /*
- * upgradedb_rebuild_catalog_vclasses () - redefine the catalog vclasses from
- *     the running binary's definitions
+ * upgradedb_check_catalog_vclass_names () - check that no user object takes the
+ *     name of a catalog vclass the rebuild creates
+ *   return: error code
+ */
+static int
+upgradedb_check_catalog_vclass_names (void)
+{
+  // *INDENT-OFF*
+  std::vector<sm_vclass_name_conflict> conflicts;
+  // *INDENT-ON*
+  int error = catcls_check_vclass_names (conflicts);
+
+  if (error == NO_ERROR)
+    {
+      error = info_schema_check_vclass_names (conflicts);
+    }
+  if (error != NO_ERROR || conflicts.empty ())
+    {
+      return error;
+    }
+
+  // *INDENT-OFF*
+  for (const sm_vclass_name_conflict &conflict : conflicts)
+    {
+      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					     UPGRADEDB_MSG_VCLASS_NAME_TAKEN), conflict.kind.c_str (),
+			     conflict.owner.c_str (), conflict.name.c_str ());
+    }
+  // *INDENT-ON*
+  PRINT_AND_LOG_ERR_MSG ("%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_UPGRADEDB,
+					       UPGRADEDB_MSG_RENAME_WITH_PREVIOUS_VERSION));
+
+  /* the error context holds one error, so it names the first object */
+  const std::string first = conflicts[0].owner + "." + conflicts[0].name;
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_CLASSNAME_EXIST, 1, first.c_str ());
+  return ER_LC_CLASSNAME_EXIST;
+}
+
+/*
+ * upgradedb_rebuild_catalog_vclasses () - create or redefine the catalog vclasses
+ *     from the running binary's definitions
  *   return: error code
  *
  *   Note: writing them in SQL instead would duplicate *_query_spec.cpp and have
@@ -5524,6 +5564,9 @@ upgradedb_drop_catalog_class_representations (void)
  * upgradedb_rebuild_catalog () - recompile catalog classes and build the serial cache (both skipped at boot via
  *     boot_set_skip_check_ct_classes) and flush metadata to disk
  *   return: error code
+ *
+ *   Note: the system vclasses the running binary no longer defines are dropped
+ *   after the catalog is written, so that the drop also deletes their catalog rows.
  */
 static int
 upgradedb_rebuild_catalog (void)
@@ -5534,7 +5577,8 @@ upgradedb_rebuild_catalog (void)
       || catcls_compile_catalog_classes (NULL) != NO_ERROR
       || serial_initialize_cache_pool (thread_get_thread_entry_info (), true) != NO_ERROR
       || sm_force_write_all_classes () != NO_ERROR
-      || au_force_write_new_auth () != NO_ERROR || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
+      || au_force_write_new_auth () != NO_ERROR || sm_drop_stale_system_vclasses () != NO_ERROR
+      || sm_update_all_catalog_statistics (STATS_WITH_FULLSCAN) != NO_ERROR)
     {
       ASSERT_ERROR_AND_SET (error);
       return error;
@@ -5630,6 +5674,10 @@ exit:
   fclose (fp);
   return error;
 }
+
+/* the lookup below still steps the version by 1 and indexes the checksums by it (CBRD-28486) */
+static_assert (SYSTEM_METADATA_VERSION == 11500,
+	       "fix upgradedb_process_versioned_scripts () before changing SYSTEM_METADATA_VERSION");
 
 /*
  * upgradedb_load_decoded_script () - load the version -> version + 1 script,
@@ -5954,6 +6002,13 @@ upgradedb_run (const UPGRADEDB_OPTIONS * opts)
 	{
 	  goto error_exit;
 	}
+    }
+
+  /* before the truncate empties _db_class */
+  error = upgradedb_check_catalog_vclass_names ();
+  if (error != NO_ERROR)
+    {
+      goto error_exit;
     }
 
   if (!opts->force && !upgradedb_confirm ())
