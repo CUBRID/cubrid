@@ -1402,8 +1402,8 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
     }
   else
     {
-      /* the redo of the volume creation fails on the same name, so there is no file to remove; the caller ignores
-       * the error, so finish the cleanup below */
+      /* the relocated name does not fit PATH_MAX, so the redo of the volume creation failed on it too and made no
+       * file to remove; the caller ignores the error, so finish the cleanup below */
       ASSERT_ERROR_AND_SET (ret);
     }
   /* we need to remove from volume info file too... the only way is to recreate it. */
