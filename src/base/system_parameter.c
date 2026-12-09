@@ -13195,6 +13195,51 @@ sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int 
 
 #if !defined (SERVER_MODE)
 /*
+ * sysprm_is_in_qry_string () - is the parameter, with the value it has now, a part of the query string?
+ *
+ * return : true when the string names the parameter with its current value
+ * prm_id (in) : a parameter flagged PRM_FOR_QRY_STRING
+ * qry_string (in) : a query string made with sysprm_print_parameters_for_qry_string () (an XASL cache key text)
+ *
+ * NOTE: A statement keeps the key text it was prepared with.  A parameter changed in the session since then is not in
+ *	 that text, and a caller that acts on the parameter for such a statement would act on a cache entry of
+ *	 the sessions that never changed it (CBRD-28659).
+ */
+bool
+sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string)
+{
+  char buf[LINE_MAX];
+  const char *params, *found;
+  int n;
+
+  if (qry_string == NULL || !PRM_IS_FOR_QRY_STRING (GET_PRM (prm_id)))
+    {
+      return false;
+    }
+  /* the parameters follow the last '?' of the text, each as "<id>=<value>;" */
+  params = strrchr (qry_string, '?');
+  if (params == NULL)
+    {
+      return false;
+    }
+  n = prm_print (GET_PRM (prm_id), buf, LINE_MAX - 2, PRM_PRINT_ID, PRM_PRINT_CURR_VAL);
+  if (n <= 0)
+    {
+      return false;
+    }
+  buf[n] = ';';
+  buf[n + 1] = '\0';
+  for (found = strstr (params, buf); found != NULL; found = strstr (found + 1, buf))
+    {
+      if (found[-1] == '?' || found[-1] == ';')
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
  * sysprm_print_parameters_for_qry_string () - print parameters for query
  *					       string
  *

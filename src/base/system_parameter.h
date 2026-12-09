@@ -878,6 +878,7 @@ extern "C"
 
 #if !defined (SERVER_MODE)
   extern char *sysprm_print_parameters_for_qry_string (void);
+  extern bool sysprm_is_in_qry_string (PARAM_ID prm_id, const char *qry_string);
   extern char *sysprm_print_parameters_for_ha_repl (void);
   extern SYSPRM_ERR sysprm_validate_change_parameters (const char *data, bool check,
 						       SYSPRM_ASSIGN_VALUE ** assignments_ptr);
