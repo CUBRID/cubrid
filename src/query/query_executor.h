@@ -83,6 +83,8 @@ struct val_descr
   int dbval_cnt;		/* Value Count */
   DB_DATETIME sys_datetime;
   DB_TIMESTAMP sys_epochtime;
+  int sys_tz_offset_mins;	/* db_sys_timezone () of this execution, once sys_tz_offset_set */
+  bool sys_tz_offset_set;
   long lrand;
   double drand;
   XASL_STATE *xasl_state;	/* XASL_STATE pointer */
