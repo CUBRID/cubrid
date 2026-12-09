@@ -352,6 +352,8 @@ static void qo_worst_cost (QO_PLAN *);
 static void qo_zero_cost (QO_PLAN *);
 
 static bool qo_node_is_multi_class (QO_NODE * node);
+static bool qo_nl_inner_scans_per_class (QO_PLAN * inner);
+static bool qo_nl_inner_reruns_outer (QO_PLAN * inner);
 static QO_PLAN *qo_outer_join_wrap_inner_scan (QO_PLAN * inner);
 static double qo_seg_ndv (QO_SEGMENT * seg);
 static bool qo_seg_has_unique_index (QO_SEGMENT * seg);
@@ -469,7 +471,6 @@ static int qo_has_is_not_null_term (QO_NODE * node);
 static bool qo_validate_index_term_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, int seg_idx);
 static bool qo_validate_index_attr_notnull (QO_ENV * env, QO_INDEX_ENTRY * index_entryp, PT_NODE * col);
 static int qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_TYPE sort_type);
-static bool qo_index_holds_all_rows (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp);
 static bool qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni_entryp, bool any);
 static PT_NODE *qo_index_covers_analytic_sort_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						   int *continue_walk);
@@ -2668,7 +2669,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		{
 		  /*
 		   * orderby_skip was accepted because the outermost index scan returns rows in ORDER BY order,
-		   * but a hash join or a merge join that re-sorts its outer (see qo_join_new) loses that order.
+		   * but a hash join, a merge join that re-sorts its outer or an NL join whose inner is read class by
+		   * class (see qo_join_new) loses that order.
 		   * Append a SORT_ORDERBY plan so that the subplans can keep the order by skip.
 		   */
 		  plan = qo_sort_new (plan, QO_UNORDERED, SORT_ORDERBY);
@@ -5550,8 +5552,9 @@ qo_plan_compute_mjoin_sort_list (QO_PLAN * root, PT_NODE * order_by)
 	  break;
 
 	case QO_PLANTYPE_JOIN:
-	  plan = (plan->plan_un.join.join_method == QO_JOINMETHOD_NL_JOIN
-		  || plan->plan_un.join.join_method == QO_JOINMETHOD_IDX_JOIN) ? plan->plan_un.join.outer : NULL;
+	  plan = ((plan->plan_un.join.join_method == QO_JOINMETHOD_NL_JOIN
+		   || plan->plan_un.join.join_method == QO_JOINMETHOD_IDX_JOIN)
+		  && !qo_nl_inner_reruns_outer (plan->plan_un.join.inner)) ? plan->plan_un.join.outer : NULL;
 	  break;
 
 	default:
@@ -5683,7 +5686,7 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
    * the inner is probed per outer row and does not change the output order,
    * and order-by-skip likewise follows only the outer.
    * (A right outer join is normalized to a left one, so the outer is still the order-driving side.)
-   * The hash/merge branches below override this to true for their own output. */
+   * The hash/merge branches below and an NL inner read class by class override this to true. */
   plan->need_final_sort = outer->need_final_sort;
 
   switch (join_method)
@@ -5728,6 +5731,11 @@ qo_join_new (QO_INFO * info, JOIN_TYPE join_type, QO_JOINMETHOD join_method, QO_
 	    {
 	      inner = qo_outer_join_wrap_inner_scan (inner);
 	    }
+	}
+
+      if (inner != NULL && qo_nl_inner_reruns_outer (inner))
+	{
+	  plan->need_final_sort = true;
 	}
 
       break;
@@ -6437,7 +6445,7 @@ qo_nl_inner_partitions_walk_per_row (QO_NODE * node)
  *
  * Note: an Object fetch inner is driven by the scan at the bottom of its path.
  */
-bool
+static bool
 qo_nl_inner_scans_per_class (QO_PLAN * inner)
 {
   while (inner->plan_type == QO_PLANTYPE_FOLLOW)
@@ -6447,6 +6455,19 @@ qo_nl_inner_scans_per_class (QO_PLAN * inner)
 
   return (inner->plan_type == QO_PLANTYPE_SCAN && QO_NODE_IS_CLASS_HIERARCHY (inner->plan_un.scan.node)
 	  && !qo_nl_inner_partitions_walk_per_row (inner->plan_un.scan.node));
+}
+
+/*
+ * qo_nl_inner_reruns_outer () - whether an NL join runs its outer scan again for each class of its inner
+ *   return: bool
+ *   inner(in): the inner plan of the NL join
+ *
+ * Note: the outer order is then lost. A SEMI/ANTI inner is walked per outer row instead.
+ */
+static bool
+qo_nl_inner_reruns_outer (QO_PLAN * inner)
+{
+  return qo_nl_inner_scans_per_class (inner) && qo_plan_semi_anti_join_type (inner) == PT_JOIN_NONE;
 }
 
 /*
@@ -18964,7 +18985,7 @@ qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_
 	}
     }
 
-  return qo_index_holds_all_rows (env, ni_entryp) ? 1 : 0;
+  return qo_index_holds_all_rows (env, ni_entryp->head) ? 1 : 0;
 }
 
 /*
@@ -18972,18 +18993,16 @@ qo_validate_index_for_sort (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp, SORT_
  *				index scan returns all the rows a sequential scan would
  *  return: true if no row can be left out of the index by an all-null key
  *  env(in): pointer to the optimizer environment
- *  ni_entryp(in): pointer to QO_NODE_INDEX_ENTRY (node index entry)
+ *  index_entryp(in): index entry whose class, constraints and segments are set, as they are when the graph decides a
+ *		      loose index scan (qo_get_ils_prefix_length ()); the proof reads the terms of env and its WHERE
  */
-static bool
-qo_index_holds_all_rows (QO_ENV * env, QO_NODE_INDEX_ENTRY * ni_entryp)
+bool
+qo_index_holds_all_rows (QO_ENV * env, QO_INDEX_ENTRY * index_entryp)
 {
-  QO_INDEX_ENTRY *index_entryp;
   int i, ncols;
   bool is_func_leading;
   SM_ATTRIBUTE *attr;
   QO_SEGMENT *segp;
-
-  index_entryp = ni_entryp->head;
 
   assert (index_entryp->constraints != NULL);
 
@@ -19181,7 +19200,7 @@ qo_index_covers_analytic_sort_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void
  *   node(in): the node scanned by the index
  *   ni_entryp(in): pointer to QO_NODE_INDEX_ENTRY (node index entry)
  *   any(in): true to ask whether the index key order covers the sort list of at least one analytic function, in a
- *	      join and on a class hierarchy too: XASL generation may then skip a sort on the key order of the scan
+ *	      join too: XASL generation may then skip a sort on the key order of the scan
  *
  * Note: XASL generation evaluates analytic functions in sort groups and may merge the sort lists of compatible
  *   functions into one (pt_metadomains_compatible () compares PARTITION BY keys as sets), so a function that the
@@ -19206,13 +19225,12 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
    * hierarchical query in between. A partitioned class or a class hierarchy is scanned one class at a time, which
    * does not keep the index order across the classes. */
   if (tree->info.query.q.select.group_by != NULL || tree->info.query.q.select.connect_by != NULL
-      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree))
+      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree) || QO_NODE_IS_CLASS_HIERARCHY (node))
     {
       return false;
     }
 
-  if (!any && (env->nnodes != 1 || QO_NODE_IS_CLASS_HIERARCHY (node) || qo_is_prefix_index (index_entryp)
-	       || !qo_index_holds_all_rows (env, ni_entryp)))
+  if (!any && (env->nnodes != 1 || qo_is_prefix_index (index_entryp) || !qo_index_holds_all_rows (env, index_entryp)))
     {
       return false;
     }
@@ -19246,7 +19264,7 @@ qo_full_iscan_keeps_rows (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY * ni
   int seg_idx, t;
   bool null_supplying;
 
-  if (qo_index_holds_all_rows (env, ni_entryp))
+  if (qo_index_holds_all_rows (env, index_entryp))
     {
       return true;
     }
@@ -20865,7 +20883,8 @@ qo_top_plan_print_json (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  trace_json_object_set_new (json, "skip order by", trace_json_true ());
 	}
@@ -21214,7 +21233,8 @@ qo_top_plan_print_text (PARSER_CONTEXT * parser, xasl_node * xasl, PT_NODE * sel
 
   if (select->info.query.order_by)
     {
-      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip)
+      if (xasl && xasl->spec_list && xasl->spec_list->indexptr && xasl->spec_list->indexptr->orderby_skip
+	  && qo_plan_skip_orderby (plan))
 	{
 	  fprintf (fp, "%*cskip order by: true\n", indent, ' ');
 	}

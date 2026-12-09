@@ -2014,8 +2014,19 @@ connect_to_master_for_server_monitor (const char *db_name, const char *db_host)
 {
   int port_id;
   unsigned short rid;
+  const char *conf_file = NULL;
 
-  if (sysprm_load_and_init (db_name, NULL, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
+#if !defined(WINDOWS)
+  /* load the copy of cubrid.conf made at broker start, as the CAS does (boot_restart_client),
+   * so that cubrid.conf edited after the start does not make the server look dead */
+  conf_file = getenv (CUBRID_CONF_FOR_BROKER);
+  if (conf_file != NULL && access (conf_file, R_OK) != 0)
+    {
+      conf_file = NULL;
+    }
+#endif
+
+  if (sysprm_load_and_init (db_name, conf_file, SYSPRM_IGNORE_INTL_PARAMS) != NO_ERROR)
     {
       return NULL;
     }
