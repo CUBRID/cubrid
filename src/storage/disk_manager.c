@@ -1406,7 +1406,7 @@ disk_rv_undo_format (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
 /*
  * disk_rv_redo_format () - Redo the initialization of a disk.
- *   return: NO_ERROR
+ *   return: error code (a relocated name does not fit in the header)
  *   rcv(in): Recovery structure
  */
 int
@@ -1510,6 +1510,7 @@ disk_rv_relocate_vhdr_names (DISK_VOLUME_HEADER * vhdr)
       ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
+  /* only a relocated name is copied: otherwise name points into the header itself */
   if (name == relocated_label)
     {
       error_code = disk_vhdr_set_vol_fullname (vhdr, name);
@@ -1598,12 +1599,13 @@ disk_rv_dump_init_map (FILE * fp, int length_ignore, void *data)
 }
 
 /*
- * disk_rv_undoredo_set_creation_time () - Recover the modification of change creation stuff
- *   return: NO_ERROR
+ * disk_rv_set_creation_time () - Recover the modification of change creation stuff
+ *   return: error code (redo: the relocated name does not fit)
  *   rcv(in): Recovery structure
+ *   is_undo(in): an undo must not stop the restart, so it falls back to the logged name and keeps no error
  */
-int
-disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+static int
+disk_rv_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_undo)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_CHANGE_CREATION *change;
@@ -1617,18 +1619,50 @@ disk_rv_undoredo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   vol_fullname = log_recovery_relocate_volume_label (change->vol_fullname, relocated_label);
   if (vol_fullname == NULL)
     {
-      ASSERT_ERROR_AND_SET (ret);
-      return ret;
+      if (!is_undo)
+	{
+	  ASSERT_ERROR_AND_SET (ret);
+	  return ret;
+	}
+      er_clear ();
+      vol_fullname = change->vol_fullname;
     }
 
   memcpy (&vhdr->db_creation, &change->db_creation, sizeof (change->db_creation));
   memcpy (&vhdr->chkpt_lsa, &change->chkpt_lsa, sizeof (change->chkpt_lsa));
+  /* a relocated name can be longer than the logged one and not fit in the header */
   ret = disk_vhdr_set_vol_fullname (vhdr, vol_fullname);
+  if (ret != NO_ERROR && is_undo)
+    {
+      er_clear ();
+      ret = NO_ERROR;
+    }
 
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  /* a relocated name can be longer than the logged one and not fit in the header */
   return ret;
+}
+
+/*
+ * disk_rv_redo_set_creation_time () - Redo the modification of change creation stuff
+ *   return: error code
+ *   rcv(in): Recovery structure
+ */
+int
+disk_rv_redo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  return disk_rv_set_creation_time (thread_p, rcv, false);
+}
+
+/*
+ * disk_rv_undo_set_creation_time () - Undo the modification of change creation stuff
+ *   return: NO_ERROR
+ *   rcv(in): Recovery structure
+ */
+int
+disk_rv_undo_set_creation_time (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  return disk_rv_set_creation_time (thread_p, rcv, true);
 }
 
 /*
@@ -1649,12 +1683,13 @@ disk_rv_dump_set_creation_time (FILE * fp, int length_ignore, void *data)
 }
 
 /*
- * disk_rv_undoredo_link () - Recover the link of a volume extension
- *   return: NO_ERROR
+ * disk_rv_link () - Recover the link of a volume extension
+ *   return: error code (redo: the relocated name does not fit)
  *   rcv(in): Recovery structure
+ *   is_undo(in): an undo must not stop the restart, so it falls back to the logged name and keeps no error
  */
-int
-disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+static int
+disk_rv_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is_undo)
 {
   DISK_VOLUME_HEADER *vhdr;
   DISK_RECV_LINK_PERM_VOLUME *link;
@@ -1668,16 +1703,48 @@ disk_rv_undoredo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   next_vol_fullname = log_recovery_relocate_volume_label (link->next_vol_fullname, relocated_label);
   if (next_vol_fullname == NULL)
     {
-      ASSERT_ERROR_AND_SET (ret);
-      return ret;
+      if (!is_undo)
+	{
+	  ASSERT_ERROR_AND_SET (ret);
+	  return ret;
+	}
+      er_clear ();
+      next_vol_fullname = link->next_vol_fullname;
     }
 
   vhdr->next_volid = link->next_volid;
+  /* a relocated name can be longer than the logged one and not fit in the header */
   ret = disk_vhdr_set_next_vol_fullname (vhdr, next_vol_fullname);
+  if (ret != NO_ERROR && is_undo)
+    {
+      er_clear ();
+      ret = NO_ERROR;
+    }
   pgbuf_set_dirty (thread_p, rcv->pgptr, DONT_FREE);
 
-  /* a relocated name can be longer than the logged one and not fit in the header */
   return ret;
+}
+
+/*
+ * disk_rv_redo_link () - Redo the link of a volume extension
+ *   return: error code
+ *   rcv(in): Recovery structure
+ */
+int
+disk_rv_redo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  return disk_rv_link (thread_p, rcv, false);
+}
+
+/*
+ * disk_rv_undo_link () - Undo the link of a volume extension
+ *   return: NO_ERROR
+ *   rcv(in): Recovery structure
+ */
+int
+disk_rv_undo_link (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  return disk_rv_link (thread_p, rcv, true);
 }
 
 /*

@@ -3489,10 +3489,7 @@ void
 log_recovery_set_volume_relocation (const char *db_fullname)
 {
   /* an empty directory is the root directory: the name becomes "/" followed by the file name */
-  if (fileio_get_directory_path (log_Rcv_volume_relocation_dir, db_fullname) == NULL)
-    {
-      log_Rcv_volume_relocation_dir[0] = '\0';
-    }
+  (void) fileio_get_directory_path (log_Rcv_volume_relocation_dir, db_fullname);
   log_Rcv_is_volume_relocation = true;
 }
 
