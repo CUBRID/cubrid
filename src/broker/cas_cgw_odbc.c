@@ -1596,7 +1596,10 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
 	c_data_type = SQL_C_CHAR;
 	sql_bind_type = SQL_TYPE_TIMESTAMP;
 
-	sprintf (value_list->time_stemp_str_val, "%d-%d-%d %d:%d:%d", yr, mon, day, hh, mm, ss);
+	/* ODBC reads a character timestamp as yyyy-mm-dd hh:mm:ss, so every field is written at full width. The Oracle
+	 * driver refuses a one-digit month, day, hour or minute (22007, Invalid datetime format) and reads a one-digit
+	 * second as 0. */
+	sprintf (value_list->time_stemp_str_val, "%04d-%02d-%02d %02d:%02d:%02d", yr, mon, day, hh, mm, ss);
 	value_list->cbValue = SQL_NTS;
 
 	SQL_CHK_ERR (srv_handle->cgw_hstmt,
