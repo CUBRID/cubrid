@@ -21,6 +21,7 @@
 #endif
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -1363,6 +1364,8 @@ static std::map<VFID, oos_reclaim_file_state, oos_vfid_order> oos_Reclaim_states
 /* A single condition variable is sufficient: waiters always re-check their own VFID predicate
  * under bestspace_mutex, and a broadcast lets exactly one waiter per file claim the next step. */
 static pthread_cond_t oos_Reclaim_sweep_cond = PTHREAD_COND_INITIALIZER;
+/* How long a waiter for another grower of the same file sleeps before it checks for an interrupt again. */
+#define OOS_RECLAIM_GROWTH_WAIT_MSECS 100
 
 /* Caller holds bestspace_mutex. */
 static void
@@ -1793,23 +1796,80 @@ oos_reclaim_empty_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, std::vect
 }
 
 /*
+ * oos_reclaim_is_interrupted_unlocked () - Check the transaction's interrupt with bestspace_mutex released, as the
+ *   check reads the session. Caller holds bestspace_mutex and holds it again on return; the state it guards may
+ *   have changed meanwhile.
+ */
+static bool
+oos_reclaim_is_interrupted_unlocked (THREAD_ENTRY *thread_p)
+{
+  bool continue_checking = true;
+
+  pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+  bool interrupted = logtb_is_interrupted (thread_p, true, &continue_checking);
+  (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
+  return interrupted;
+}
+
+/*
+ * oos_reclaim_wait_growth_locked () - Wait for a growth lock release, at most OOS_RECLAIM_GROWTH_WAIT_MSECS.
+ *   Caller holds bestspace_mutex.
+ *
+ *   return: NO_ERROR on a wake-up or a timeout, ER_CSS_PTHREAD_COND_TIMEDWAIT on a failed wait (no error set)
+ *   os_error(out): the error code of a failed wait, which pthread_cond_timedwait () returns instead of setting errno
+ */
+static int
+oos_reclaim_wait_growth_locked (int &os_error)
+{
+  struct timeval now;
+  struct timeval until_tv;
+  struct timespec until;
+
+  gettimeofday (&now, NULL);
+  timeval_add_msec (&until_tv, &now, OOS_RECLAIM_GROWTH_WAIT_MSECS);
+  timeval_to_timespec (&until, &until_tv);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  oos_Test_reclaim_waiters.fetch_add (1, std::memory_order_relaxed);
+#endif
+  int wait_error = pthread_cond_timedwait (&oos_Reclaim_sweep_cond, &oos_Bestspace->bestspace_mutex, &until);
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+  oos_Test_reclaim_waiters.fetch_sub (1, std::memory_order_relaxed);
+#endif
+  if (wait_error == 0 || wait_error == ETIMEDOUT)
+    {
+      return NO_ERROR;
+    }
+  os_error = wait_error;
+  return ER_CSS_PTHREAD_COND_TIMEDWAIT;
+}
+
+/*
  * oos_reclaim_claim_growth () - Take the file's growth lock, waiting for another grower of the same
  *   file. The lock covers the reclaim step and the file_alloc after it, so no grower can reserve a
  *   sector between another grower's check and its allocation.
  *
+ *   The waiter checks for an interrupt (query cancel, query timeout, server shutdown) before each wait, and a
+ *   wait ends after OOS_RECLAIM_GROWTH_WAIT_MSECS, because no one signals the condition variable for an
+ *   interrupt. An interrupted waiter returns ER_INTERRUPTED without the lock and leaves the file's state to the
+ *   grower that holds it. A thread that must not be interrupted (logtb_get_check_interrupt () is false) waits
+ *   until the lock is released.
+ *
+ *   return: NO_ERROR, ER_INTERRUPTED, or the error of a failed wait
  *   claimed(out): false when the entry could not be created; the caller then grows without the gate
  */
 static int
-oos_reclaim_claim_growth (const VFID &oos_vfid, bool &claimed)
+oos_reclaim_claim_growth (THREAD_ENTRY *thread_p, const VFID &oos_vfid, bool &claimed)
 {
   int err = NO_ERROR;
+  int os_error = 0;
 
   claimed = false;
   assert (oos_Bestspace != NULL);
   (void) pthread_mutex_lock (&oos_Bestspace->bestspace_mutex);
   try
     {
-      while (true)
+      bool interrupt_checked = false;
+      while (err == NO_ERROR)
 	{
 	  oos_reclaim_file_state &state = oos_Reclaim_states[oos_vfid];
 	  if (!state.sweep_in_progress)
@@ -1818,19 +1878,16 @@ oos_reclaim_claim_growth (const VFID &oos_vfid, bool &claimed)
 	      claimed = true;
 	      break;
 	    }
-#if defined(CUBRID_UNIT_TEST_ENABLED)
-	  oos_Test_reclaim_waiters.fetch_add (1, std::memory_order_relaxed);
-#endif
-	  int wait_error = pthread_cond_wait (&oos_Reclaim_sweep_cond, &oos_Bestspace->bestspace_mutex);
-#if defined(CUBRID_UNIT_TEST_ENABLED)
-	  oos_Test_reclaim_waiters.fetch_sub (1, std::memory_order_relaxed);
-#endif
-	  if (wait_error != 0)
+
+	  /* The lock may be released during the check, so look at the state again before the wait. */
+	  if (!interrupt_checked && logtb_get_check_interrupt (thread_p))
 	    {
-	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_WAIT, 0);
-	      err = ER_CSS_PTHREAD_COND_WAIT;
-	      break;
+	      interrupt_checked = true;
+	      err = oos_reclaim_is_interrupted_unlocked (thread_p) ? ER_INTERRUPTED : NO_ERROR;
+	      continue;
 	    }
+	  interrupt_checked = false;
+	  err = oos_reclaim_wait_growth_locked (os_error);
 	}
     }
   catch (std::bad_alloc &)
@@ -1838,6 +1895,18 @@ oos_reclaim_claim_growth (const VFID &oos_vfid, bool &claimed)
       /* Entry not created — it still reads as unknown for the next growth. */
     }
   pthread_mutex_unlock (&oos_Bestspace->bestspace_mutex);
+
+  /* Set the error without the mutex that every OOS file shares. */
+  if (err == ER_INTERRUPTED)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+    }
+  else if (err != NO_ERROR)
+    {
+      /* Set errno just before er_set_with_oserror () reads it, so that the unlock cannot change it. */
+      errno = os_error;
+      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 0);
+    }
   return err;
 }
 
@@ -2098,14 +2167,14 @@ oos_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
  *   PRECONDITION: call with no OOS page latched — the sweep's reclaim primitive takes the OOS
  *   stats header WRITE latch unconditionally.
  *
- *   An interrupt from the sweep propagates; any other sweep failure is absorbed, because a
+ *   An interrupt from the growth-lock wait or the sweep propagates; any other failure is absorbed, because a
  *   space hint must never turn a healthy INSERT into an error.
  */
 static auto_unfix_page_ptr
 oos_alloc_page_with_reclaim (THREAD_ENTRY *thread_p, const VFID &oos_vfid, VPID &vpid_out)
 {
   bool claimed = false;
-  int err = oos_reclaim_claim_growth (oos_vfid, claimed);
+  int err = oos_reclaim_claim_growth (thread_p, oos_vfid, claimed);
   scope_exit growth_release ([&] () noexcept
   {
     if (claimed)
@@ -5106,7 +5175,7 @@ int
 oos_test_reclaim_sweep_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
 {
   bool claimed = false;
-  int err = oos_reclaim_claim_growth (oos_vfid, claimed);
+  int err = oos_reclaim_claim_growth (thread_p, oos_vfid, claimed);
   if (err != NO_ERROR || !claimed)
     {
       return err;

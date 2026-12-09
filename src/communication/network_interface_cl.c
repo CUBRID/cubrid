@@ -12175,7 +12175,8 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
 
   packing_packer packer;
   cubmem::extensible_block eb;
-  packer.set_buffer_and_pack_all (eb, sig, args);
+  int query_timeout = tran_get_query_timeout ();
+  packer.set_buffer_and_pack_all (eb, sig, args, query_timeout);
 
   {
     OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
