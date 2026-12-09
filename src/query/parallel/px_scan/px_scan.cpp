@@ -1742,10 +1742,9 @@ namespace parallel_scan
       {
 	m_uses_xasl_clone = false;
 
-	THREAD_ENTRY *main_thread_p = thread_get_main_thread (m_thread_p);
-	if (main_thread_p->xasl_unpack_info_ptr)
+	if (m_query_entry->xasl_unpack_info != nullptr)
 	  {
-	    /* use unpack info ptr for execute. */
+	    /* the workers unpack the query's stream again (task::clone_xasl ()) */
 	  }
 	else
 	  {
