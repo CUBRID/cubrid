@@ -82,6 +82,10 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#include "heap_file.h"
+#ifdef CCI_XA
+#include "dblink_2pc_daemon.h"
+#endif /* CCI_XA */
 #if !defined(WINDOWS)
 #include "heartbeat.h"
 #endif
@@ -723,6 +727,13 @@ shutdown:
 
   // stop load sessions
   cubload::worker_manager_stop_all ();
+
+  /* stop the daemons that still log: nothing but the system transaction may log after the flush below, which the
+   * log writers ship before they stop. The boot shutdown calls these again, and the calls then do nothing. */
+  heap_bestspace_daemon_destroy ();
+#ifdef CCI_XA
+  dblink_2pc_daemon_stop ();
+#endif /* CCI_XA */
 
   /* Write the serial cache blocks' unissued tails back while the log writer can still ship them:
    * nothing issues serial values past this point. */
