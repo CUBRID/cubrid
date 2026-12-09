@@ -1182,7 +1182,7 @@ error:
  *
  * Note: The caller may not hold the extend lock, so a failed volume addition can decrease disk_Cache->nvols_perm at
  *	 any time. The purpose is read from the fixed size cache array without disk_get_volpurpose, whose validity
- *	 assert would read the count again; the slot of a removed volume has DISK_UNKNOWN_PURPOSE.
+ *	 assert would read the count again; the slot of a removed or failed volume has DISK_UNKNOWN_PURPOSE.
  */
 bool
 disk_is_temporary_purpose_volume (VOLID volid)
@@ -2460,6 +2460,9 @@ exit:
 	{
 	  disk_Cache->nvols_perm--;
 	}
+      /* clear the purpose set above; neither a temporary volume nor a format that failed before logging has an undo
+       * that clears it. after log_sysop_abort, whose undo reads the purpose of the slot. */
+      disk_Cache->vols[volid].purpose = DISK_UNKNOWN_PURPOSE;
     }
 
 #if defined (SERVER_MODE)
