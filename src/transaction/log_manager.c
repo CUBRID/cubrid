@@ -11453,6 +11453,275 @@ log_build_full_path (const char *input_path, char *full_path)
     }
 }
 
+/*
+ * Partial rollback in the CDC producer.
+ *
+ * A supplemental record may be canceled by a ROLLBACK TO SAVEPOINT or a failed statement written any time before the
+ * transaction ends, so the producer holds a watched supplemental record until the end of its transaction is in the
+ * log, judges it with cdc_collect_canceled_supplements and drops it when canceled. The records stay in LSA order and
+ * next_lsa keeps its meaning; a later record waits behind a transaction that has not ended yet.
+ *
+ * Only the producer thread touches the state below.
+ */
+#define CDC_WAIT_TRAN_END 1	/* not an error: the end of the transaction is not in the log yet */
+/* not an error: stopped looking ahead at CDC_MAX_LOOK_RECORDS_PER_CALL; call again now */
+#define CDC_LOOK_MORE 2
+#define CDC_WAIT_TRAN_END_MSECS 50
+#define CDC_MAX_TRAN_END_CACHE 100000
+/* records to look at in one call before returning to the producer loop to serve a pause or kill request */
+#define CDC_MAX_LOOK_RECORDS_PER_CALL 10000
+/* CDC_SERIAL (parse_tree.h), the object type log_append_supplemental_serial writes */
+#define CDC_SUPPLEMENT_DDL_OBJ_SERIAL 2
+
+typedef struct cdc_tran_end CDC_TRAN_END;
+struct cdc_tran_end
+{
+  LOG_LSA lsa;			/* LSA of LOG_COMMIT or LOG_ABORT */
+  bool is_commit;
+};
+
+/* the next record the look-ahead reads to find the end of a transaction */
+static LOG_LSA cdc_Look_lsa = LSA_INITIALIZER;
+/* where the look-ahead was when it last dropped the ends it had found; the ends before it are not known */
+static LOG_LSA cdc_Look_dropped_lsa = LSA_INITIALIZER;
+/* *INDENT-OFF* */
+/* ends the look-ahead passed while it was looking for another transaction */
+static std::unordered_map<TRANID, CDC_TRAN_END> cdc_Tran_end;
+/* for each judged transaction, its canceled supplemental records from the first watched one */
+static std::unordered_map<TRANID, cdc_canceled_lsas> cdc_Tran_canceled;
+/* *INDENT-ON* */
+
+/*
+ * cdc_forget_tran_ends () - forget what the look-ahead found; the producer is moved to another position
+ */
+static void
+cdc_forget_tran_ends (void)
+{
+  LSA_SET_NULL (&cdc_Look_lsa);
+  LSA_SET_NULL (&cdc_Look_dropped_lsa);
+  cdc_Tran_end.clear ();
+  cdc_Tran_canceled.clear ();
+}
+
+/*
+ * cdc_forget_tran () - forget a transaction whose end the producer has reached
+ */
+static void
+cdc_forget_tran (TRANID trid)
+{
+  cdc_Tran_end.erase (trid);
+  cdc_Tran_canceled.erase (trid);
+}
+
+/*
+ * cdc_find_tran_end () - find the end of a transaction in the flushed log
+ *
+ * return	: NO_ERROR, CDC_WAIT_TRAN_END when the transaction has not ended yet, CDC_LOOK_MORE
+ *		  when stopped looking ahead before nxio_lsa, or an error code
+ * trid (in)	: transaction
+ * rec_lsa (in) : a record of the transaction; its end is after it
+ * tran_end (out) : end of the transaction
+ */
+static int
+cdc_find_tran_end (THREAD_ENTRY * thread_p, TRANID trid, const LOG_LSA * rec_lsa, CDC_TRAN_END * tran_end)
+{
+  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *log_page_p = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  LOG_RECORD_HEADER *log_rec_header;
+  LOG_LSA nxio_lsa;
+  int num_read;
+  int error;
+
+  /* *INDENT-OFF* */
+  auto it = cdc_Tran_end.find (trid);
+  /* *INDENT-ON* */
+  if (it != cdc_Tran_end.end ())
+    {
+      *tran_end = it->second;
+      return NO_ERROR;
+    }
+
+  if (LSA_ISNULL (&cdc_Look_lsa) || LSA_LT (&cdc_Look_lsa, rec_lsa))
+    {
+      cdc_Look_lsa = *rec_lsa;
+    }
+  else if (!LSA_ISNULL (&cdc_Look_dropped_lsa) && LSA_LT (rec_lsa, &cdc_Look_dropped_lsa))
+    {
+      /* the end may have been passed and dropped; read again from the record. The producer does not go back, so
+       * every end it will ask for is after rec_lsa and is found again or is still kept. */
+      cdc_Look_lsa = *rec_lsa;
+      LSA_SET_NULL (&cdc_Look_dropped_lsa);
+    }
+
+  /* a page read now holds every record before nxio_lsa read now; read the pages again on the next call */
+  nxio_lsa = log_Gl.append.get_nxio_lsa ();
+  log_page_p->hdr.logical_pageid = NULL_PAGEID;
+
+  for (num_read = 0; LSA_LT (&cdc_Look_lsa, &nxio_lsa) && num_read < CDC_MAX_LOOK_RECORDS_PER_CALL; num_read++)
+    {
+      if (log_page_p->hdr.logical_pageid != cdc_Look_lsa.pageid)
+	{
+	  error = logpb_fetch_page (thread_p, &cdc_Look_lsa, LOG_CS_SAFE_READER, log_page_p);
+	  if (error != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error;
+	    }
+	}
+
+      log_rec_header = LOG_GET_LOG_RECORD_HEADER (log_page_p, &cdc_Look_lsa);
+      if (log_rec_header->type == LOG_END_OF_LOG || LSA_ISNULL (&log_rec_header->forw_lsa))
+	{
+	  break;
+	}
+
+      if (log_rec_header->type == LOG_COMMIT || log_rec_header->type == LOG_ABORT)
+	{
+	  CDC_TRAN_END found = { cdc_Look_lsa, log_rec_header->type == LOG_COMMIT };
+
+	  if (cdc_Tran_end.size () >= CDC_MAX_TRAN_END_CACHE)
+	    {
+	      /* bound the memory; a transaction whose end is dropped here is looked up again from its own record */
+	      cdc_Tran_end.clear ();
+	      cdc_Look_dropped_lsa = cdc_Look_lsa;
+	    }
+	  /* keep the end of the asked transaction as well, so that a failed judge can retry without reading again;
+	   * cdc_is_canceled_supplement () removes it */
+	  /* *INDENT-OFF* */
+	  try
+	    {
+	      cdc_Tran_end[log_rec_header->trid] = found;
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (found));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  /* *INDENT-ON* */
+
+	  if (log_rec_header->trid == trid)
+	    {
+	      *tran_end = found;
+	      cdc_Look_lsa = log_rec_header->forw_lsa;
+	      return NO_ERROR;
+	    }
+	}
+
+      cdc_Look_lsa = log_rec_header->forw_lsa;
+    }
+
+  /* only the bound asks to read on at once; the end of the log or an unfinished record waits like an open
+   * transaction */
+  return num_read == CDC_MAX_LOOK_RECORDS_PER_CALL ? CDC_LOOK_MORE : CDC_WAIT_TRAN_END;
+}
+
+/*
+ * cdc_producer_is_interrupted () - is the producer asked to pause or to stop?
+ */
+static bool
+cdc_producer_is_interrupted (THREAD_ENTRY * thread_p)
+{
+  return cdc_Gl.producer.request != CDC_REQUEST_PRODUCER_NONE;
+}
+
+/*
+ * cdc_is_watched_ddl () - is a LOG_SUPPLEMENT_DDL record one that can be canceled and is sent to the consumer?
+ *
+ * supplement_data (in) : | ddl type | obj type | class OID | object OID | statement length | statement |
+ *			  (see cdc_make_ddl_loginfo)
+ */
+static bool
+cdc_is_watched_ddl (char *supplement_data)
+{
+  char *ptr;
+  int ddl_type, object_type, statement_length;
+  OID classoid, oid;
+  const char *statement;
+
+  ptr = PTR_ALIGN (supplement_data, MAX_ALIGNMENT);
+  ptr = or_unpack_int (ptr, &ddl_type);
+  ptr = or_unpack_int (ptr, &object_type);
+  ptr = or_unpack_oid (ptr, &classoid);
+
+  /* the same class filter as cdc_make_ddl_loginfo */
+  if (!OID_ISNULL (&classoid) && (oid_is_system_class (&classoid) || !cdc_is_filtered_class (classoid)))
+    {
+      return false;
+    }
+
+  ptr = or_unpack_oid (ptr, &oid);
+  ptr = or_unpack_int (ptr, &statement_length);
+  ptr = or_unpack_string_nocopy (ptr, (char **) &statement);
+
+  /* a serial value record of log_append_supplemental_serial is in a committed system operation and is never
+   * canceled; do not hold it */
+  if (object_type == CDC_SUPPLEMENT_DDL_OBJ_SERIAL && statement != NULL
+      && strncmp (statement, "SELECT SERIAL_NEXT_VALUE(", 25) == 0)
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * cdc_is_canceled_supplement () - did a partial rollback cancel this supplemental record?
+ *
+ * return	   : NO_ERROR, CDC_WAIT_TRAN_END or CDC_LOOK_MORE (see cdc_find_tran_end), or an error code
+ * trid (in)	   : transaction of the record
+ * rec_lsa (in)	   : LSA of the record
+ * is_canceled (out) : true if the record was canceled. The records of an aborted transaction are not judged; they are
+ *		       sent followed by the abort as before.
+ */
+static int
+cdc_is_canceled_supplement (THREAD_ENTRY * thread_p, TRANID trid, const LOG_LSA * rec_lsa, bool * is_canceled)
+{
+  CDC_TRAN_END tran_end;
+  int error;
+
+  /* *INDENT-OFF* */
+  auto it = cdc_Tran_canceled.find (trid);
+  /* *INDENT-ON* */
+  if (it == cdc_Tran_canceled.end ())
+    {
+      cdc_canceled_lsas canceled_lsas;
+
+      error = cdc_find_tran_end (thread_p, trid, rec_lsa, &tran_end);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+
+      if (tran_end.is_commit)
+	{
+	  /* the records before rec_lsa were already processed */
+	  error = cdc_collect_canceled_supplements (thread_p, &tran_end.lsa, rec_lsa, cdc_producer_is_interrupted,
+						    canceled_lsas);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	}
+
+      /* *INDENT-OFF* */
+      try
+	{
+	  it = cdc_Tran_canceled.emplace (trid, std::move (canceled_lsas)).first;
+	}
+      catch (const std::bad_alloc &)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_LSA));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      /* *INDENT-ON* */
+      cdc_Tran_end.erase (trid);
+    }
+
+  *is_canceled = it->second.contains (*rec_lsa);
+
+  return NO_ERROR;
+}
+
 static int
 cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry)
 {
@@ -11517,6 +11786,8 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
       CDC_CHECK_TEMP_LOGPAGE (process_lsa, &tmpbuf_index, log_page_p);
 
+      cdc_forget_tran (trid);
+
       if (cdc_Gl.producer.tran_ignore.count (trid) != 0)
 	{
 	  cdc_Gl.producer.tran_ignore.erase (trid);
@@ -11579,6 +11850,8 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 
 	bool is_zip_supplement = false;
 	bool is_unzip_supplement = false;
+	bool is_watched = false;
+	bool is_canceled = false;
 
 	OID classoid;
 
@@ -11652,6 +11925,43 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	    if (!cdc_is_filtered_user (tran_user))
 	      {
 		goto end;
+	      }
+
+	    /* drop a watched record that a partial rollback canceled (a record of a class that is not watched is
+	     * skipped below anyway, and judging it would only delay the next records) */
+	    switch (rec_type)
+	      {
+	      case LOG_SUPPLEMENT_INSERT:
+	      case LOG_SUPPLEMENT_TRIGGER_INSERT:
+	      case LOG_SUPPLEMENT_UPDATE:
+	      case LOG_SUPPLEMENT_TRIGGER_UPDATE:
+	      case LOG_SUPPLEMENT_DELETE:
+	      case LOG_SUPPLEMENT_TRIGGER_DELETE:
+		memcpy (&classoid, supplement_data, sizeof (OID));
+		is_watched = cdc_is_filtered_class (classoid) && !oid_is_system_class (&classoid);
+		break;
+	      case LOG_SUPPLEMENT_DDL:
+		is_watched = cdc_is_watched_ddl (supplement_data);
+		break;
+	      default:
+		is_watched = false;
+		break;
+	      }
+
+	    if (is_watched)
+	      {
+		error = cdc_is_canceled_supplement (thread_p, trid, &cur_log_rec_lsa, &is_canceled);
+		if (error != NO_ERROR)
+		  {
+		    goto error;
+		  }
+
+		if (is_canceled)
+		  {
+		    cdc_log ("cdc_log_extract : Skip a log info canceled by a partial rollback at LOG_LSA (%lld | %d)",
+			     LSA_AS_ARGS (&cur_log_rec_lsa));
+		    goto end;
+		  }
 	      }
 	  }
 
@@ -11876,6 +12186,9 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
   THREAD_ENTRY *thread_p = &thread_ref;
   thread_p->is_cdc_daemon = true;
 
+  /* what an earlier producer found ahead belongs to its own position */
+  cdc_forget_tran_ends ();
+
   int error = NO_ERROR;
 
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_RUN;
@@ -11956,6 +12269,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	{
 	  LSA_SET_NULL (&process_lsa);
 	  cdc_Gl.producer.is_reset_process_lsa = false;
+	  cdc_forget_tran_ends ();
 	}
 
       if (LSA_ISNULL (&process_lsa))
@@ -11973,6 +12287,16 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       pthread_mutex_unlock (&cdc_Gl.producer.lock);
 
       error = cdc_log_extract (thread_p, &process_lsa, &log_info_entry);
+
+      if (error == CDC_WAIT_TRAN_END || error == CDC_LOOK_MORE)
+	{
+	  /* process_lsa stays on the record; the transaction has not ended yet, or its end is not looked for yet */
+	  if (error == CDC_WAIT_TRAN_END)
+	    {
+	      thread_sleep (CDC_WAIT_TRAN_END_MSECS);
+	    }
+	  continue;
+	}
       if (!(error == NO_ERROR || error == ER_CDC_LOGINFO_ENTRY_GENERATED))
 	{
 	  cdc_log
