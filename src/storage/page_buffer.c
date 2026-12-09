@@ -9106,8 +9106,9 @@ pgbuf_allocate_bcb (THREAD_ENTRY * thread_p, const VPID * src_vpid)
 	  if (r == ER_CSS_PTHREAD_COND_TIMEDOUT && thread_p->resume_status == THREAD_ALLOC_BCB_SUSPENDED
 	      && logtb_is_current_active (thread_p) == false)
 	    {
-	      /* rollback, postpone operation, etc. must not fail by the timeout. like latch waits (pgbuf_timed_sleep),
-	       * wait again. the thread is still in the waiter queue and the entry lock is held as for the first wait. */
+	      /* rollback, postpone operation, etc. must not fail by the timeout. like latch waits
+	       * (pgbuf_timed_sleep), wait again. the thread is still in the waiter queue and the entry lock is
+	       * held as for the first wait. */
 	      pgbuf_make_latch_timeout (&to, pgbuf_latch_timeout_msecs);
 	      goto wait_again;
 	    }
