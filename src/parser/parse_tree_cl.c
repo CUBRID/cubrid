@@ -393,6 +393,8 @@ static PARSER_VARCHAR *pt_print_event_spec (PARSER_CONTEXT * parser, PT_NODE * p
 static PARSER_VARCHAR *pt_print_event_target (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_execute_trigger (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p,
+						 const char *continued_sep);
 static PARSER_VARCHAR *pt_print_file_path (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_function (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_get_opt_lvl (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -4941,6 +4943,81 @@ pt_gather_constraints (PARSER_CONTEXT * parser, PT_NODE * node)
 
 error:
   return NULL;
+}
+
+/*
+ * pt_split_alter_add_index () - move the indexes of an ALTER ... ADD clause to a PT_ADD_INDEX_CLAUSE
+ *   return: the last clause of the result: alter itself, or the index clause linked after it
+ *   parser(in): parser context
+ *   alter(in/out): PT_ALTER clause that pt_gather_constraints () has processed
+ *
+ * Note: PT_ADD_ATTR_MTHD does not create indexes and PT_ADD_INDEX_CLAUSE adds only indexes, so an ADD clause whose
+ *       definition list contains an index is turned into PT_ADD_INDEX_CLAUSE when it has nothing else, and is split
+ *       otherwise. The new index clause is linked right after alter, so it is checked and executed after the columns
+ *       and constraints of the same clause are added.
+ */
+PT_NODE *
+pt_split_alter_add_index (PARSER_CONTEXT * parser, PT_NODE * alter)
+{
+  PT_NODE *index_clause = NULL;
+  PT_NODE *index = NULL;
+  PT_NODE *spec = NULL;
+
+  assert (alter != NULL && alter->node_type == PT_ALTER);
+
+  if (alter->info.alter.code != PT_ADD_ATTR_MTHD || alter->info.alter.create_index == NULL)
+    {
+      return alter;
+    }
+
+  if (alter->info.alter.alter_clause.attr_mthd.attr_def_list == NULL
+      && alter->info.alter.alter_clause.attr_mthd.mthd_def_list == NULL
+      && alter->info.alter.alter_clause.attr_mthd.mthd_file_list == NULL
+      && alter->info.alter.constraint_list == NULL && alter->info.alter.super.resolution_list == NULL)
+    {
+      alter->info.alter.code = PT_ADD_INDEX_CLAUSE;
+      index_clause = alter;
+    }
+  else
+    {
+      index_clause = parser_new_node (parser, PT_ALTER);
+      if (index_clause == NULL)
+	{
+	  PT_ERRORm (parser, alter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  return alter;
+	}
+
+      index_clause->line_number = alter->line_number;
+      index_clause->column_number = alter->column_number;
+      index_clause->buffer_pos = alter->buffer_pos;
+      index_clause->info.alter.code = PT_ADD_INDEX_CLAUSE;
+      index_clause->info.alter.entity_type = alter->info.alter.entity_type;
+      index_clause->info.alter.entity_name = parser_copy_tree (parser, alter->info.alter.entity_name);
+      index_clause->info.alter.create_index = alter->info.alter.create_index;
+      alter->info.alter.create_index = NULL;
+
+      index_clause->next = alter->next;
+      alter->next = index_clause;
+    }
+
+  /* each index of ALTER TABLE ... ADD INDEX is defined on the altered table */
+  for (index = index_clause->info.alter.create_index; index != NULL; index = index->next)
+    {
+      spec = parser_new_node (parser, PT_SPEC);
+      if (spec == NULL)
+	{
+	  PT_ERRORm (parser, alter, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	  break;
+	}
+
+      spec->info.spec.entity_name = parser_copy_tree (parser, alter->info.alter.entity_name);
+      spec->info.spec.only_all = PT_ONLY;
+      spec->info.spec.meta_class = PT_CLASS;
+
+      index->info.index.indexed_class = spec;
+    }
+
+  return index_clause;
 }
 
 /*
@@ -10768,6 +10845,74 @@ pt_print_range_op (PARSER_CONTEXT * parser, PT_PRINT_BUFFER * print_buf, PT_NODE
 }
 
 /*
+ * pt_print_folded_case_arm () - print an arm of a simple CASE or a DECODE whose comparison folded into a value
+ *   return: q with the arm appended
+ *   parser(in):
+ *   q(in/out): the text so far
+ *   p(in): the arm: arg3 the folded comparison, arg1 its result, arg2 the arms after it (or the ELSE)
+ *   continued_sep(in): what the enclosing arm leaves out before a continued arm (" else ", ", ")
+ *
+ * Note: the operand and the WHEN value of a folded comparison cannot be printed apart, so the arm prints as a searched
+ *       CASE of the truth the comparison folded into ("1=1", "1=0" or "null"), not of its text before folding, which
+ *       need not compare as the arm did (DECODE compares NULL equal to NULL, and its text prints "="). An arm that
+ *       continues the one before it becomes that arm's ELSE or default, and the arms after it print whole, as the
+ *       ELSE of this one.
+ *       Printing the folded comparison on both sides made it compare with itself, always true (CBRD-28562).
+ */
+static PARSER_VARCHAR *
+pt_print_folded_case_arm (PARSER_CONTEXT * parser, PARSER_VARCHAR * q, PT_NODE * p, const char *continued_sep)
+{
+  PT_NODE *rest = p->info.expr.arg2;
+  PARSER_VARCHAR *cond, *result, *else_part = NULL;
+  DB_VALUE *truth;
+
+  truth = pt_value_to_db (parser, p->info.expr.arg3);
+  if (truth != NULL && (DB_IS_NULL (truth) || DB_VALUE_TYPE (truth) == DB_TYPE_INTEGER))
+    {
+      /* the truth, not the text of the comparison, which a view reads back: DECODE compares with NULL equal to NULL
+       * (PT_EQ_TORDER), but its text prints "=" */
+      const char *folded = DB_IS_NULL (truth) ? "null" : (db_get_int (truth) != 0) ? "1=1" : "1=0";
+
+      cond = pt_append_nulstring (parser, NULL, folded);
+    }
+  else
+    {
+      cond = pt_print_bytes (parser, p->info.expr.arg3);
+    }
+  result = pt_print_bytes (parser, p->info.expr.arg1);
+  if (rest != NULL && rest->type_enum != PT_TYPE_NULL)
+    {
+      if (rest->node_type == PT_EXPR && rest->info.expr.op == p->info.expr.op && rest->info.expr.continued_case)
+	{
+	  rest->info.expr.continued_case = 0;
+	  else_part = pt_print_bytes (parser, rest);
+	  rest->info.expr.continued_case = 1;
+	}
+      else
+	{
+	  else_part = pt_print_bytes (parser, rest);
+	}
+    }
+
+  if (p->info.expr.continued_case)
+    {
+      q = pt_append_nulstring (parser, q, continued_sep);
+    }
+  q = pt_append_nulstring (parser, q, "case when ");
+  q = pt_append_varchar (parser, q, cond);
+  q = pt_append_nulstring (parser, q, " then ");
+  q = pt_append_varchar (parser, q, result);
+  if (else_part != NULL)
+    {
+      q = pt_append_nulstring (parser, q, " else ");
+      q = pt_append_varchar (parser, q, else_part);
+    }
+  q = pt_append_nulstring (parser, q, " end");
+
+  return q;
+}
+
+/*
  * pt_print_expr () -
  *   return:
  *   parser(in):
@@ -12459,15 +12604,14 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
 	  assert (arg3->node_type == PT_EXPR || arg3->node_type == PT_VALUE);
 
-	  if (arg3->node_type == PT_EXPR)
+	  if (arg3->node_type != PT_EXPR)
 	    {
-	      r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
-	      r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
+	      /* the WHEN comparison folded into a value: its operand and WHEN value are gone (CBRD-28562) */
+	      q = pt_print_folded_case_arm (parser, q, p, " else ");
+	      break;
 	    }
-	  else
-	    {
-	      r2 = r1 = pt_print_bytes (parser, arg3);
-	    }
+	  r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
+	  r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
 	  r3 = pt_print_bytes (parser, p->info.expr.arg1);
 	  /* the ELSE is NULL when name resolution failed for it (a dotted name or a function that does not exist, a
 	   * subquery that failed to bind), and the error is reported with the statement printed (CBRD-28028). The
@@ -12589,15 +12733,14 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
 
       assert (arg3->node_type == PT_EXPR || arg3->node_type == PT_VALUE);
 
-      if (arg3->node_type == PT_EXPR)
+      if (arg3->node_type != PT_EXPR)
 	{
-	  r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
-	  r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
+	  /* the search comparison folded into a value, as in a simple CASE (CBRD-28562) */
+	  q = pt_print_folded_case_arm (parser, q, p, ", ");
+	  break;
 	}
-      else
-	{
-	  r2 = r1 = pt_print_bytes (parser, arg3);
-	}
+      r1 = pt_print_bytes (parser, arg3->info.expr.arg1);
+      r2 = pt_print_bytes (parser, arg3->info.expr.arg2);
       r3 = pt_print_bytes (parser, p->info.expr.arg1);
       r4 = ((p->info.expr.arg2 == NULL || p->info.expr.arg2->type_enum == PT_TYPE_NULL)
 	    ? NULL : pt_print_bytes (parser, p->info.expr.arg2));
@@ -17892,7 +18035,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
+	      r1 = p->info.value.data_value.str;
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;
@@ -17968,7 +18121,17 @@ pt_print_value (PARSER_CONTEXT * parser, PT_NODE * p)
 	{
 	  if (p->info.value.text && prt_cs == INTL_CODESET_NONE && prt_coll_id == -1)
 	    {
-	      if (parser->flag.dont_prt_long_string && (strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH))
+	      /* only a long string is left out of a key print: the text printed here is long and it is the
+	       * string itself. The text of a value folded from an expression (pt_fold_const_expr ()) is that
+	       * expression, and judging it by its length alone made the length of the printed expression
+	       * decide whether the statement is prepared (CBRD-28637): the same query took the cached or the
+	       * per-execution path by how its folded CASE printed. A literal's text is its quoted form, a few
+	       * characters longer than its string (a bit string's string is its digits), so a literal just under
+	       * the limit is now printed whole, and the key still holds all of it; a short text is printed
+	       * whatever the string it stands for. */
+	      r1 = p->info.value.data_value.str;
+	      if (parser->flag.dont_prt_long_string && strlen (p->info.value.text) >= DONT_PRT_LONG_STRING_LENGTH
+		  && r1 != NULL && r1->length >= DONT_PRT_LONG_STRING_LENGTH)
 		{
 		  parser->flag.long_string_skipped = 1;
 		  break;

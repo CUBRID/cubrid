@@ -613,6 +613,57 @@ mvcctable::reset_transaction_lowest_active (int tran_index)
 }
 
 /*
+ * share_lowest_visible () - hold vacuum back for a transaction as far as another transaction does, for the snapshot
+ *			     the first one takes over from the second (see xlogtb_import_mvcc_snapshot ())
+ *   return: false if src holds nothing back, so the snapshot cannot be taken over
+ *   dest_tran_index(in): the transaction which takes the snapshot over
+ *   src_tran_index(in): the transaction whose snapshot it is
+ *
+ * Note: vacuum has not gone past what src holds back, so dest may hold back the same. dest keeps a lower value.
+ *	 The caller holds lock_snapshot_share (), under which src cannot end (logtb_complete_mvcc ()) and vacuum does not
+ *	 compute the oldest visible MVCCID (update_global_oldest_visible ()). Without the latter, a computation which
+ *	 read the slot of dest before this call and that of src after src ended would see neither.
+ */
+bool
+mvcctable::share_lowest_visible (int dest_tran_index, int src_tran_index)
+{
+  MVCCID src = oldest_active_get (m_transaction_lowest_visible_mvccids[src_tran_index], src_tran_index,
+				  oldest_active_event::BUILD_MVCC_INFO);
+  MVCCID dest;
+
+  if (src == MVCCID_NULL || src == MVCCID_ALL_VISIBLE)
+    {
+      return false;
+    }
+
+  dest = oldest_active_get (m_transaction_lowest_visible_mvccids[dest_tran_index], dest_tran_index,
+			    oldest_active_event::BUILD_MVCC_INFO);
+  if (dest == MVCCID_NULL || dest == MVCCID_ALL_VISIBLE || MVCC_ID_PRECEDES (src, dest))
+    {
+      oldest_active_set (m_transaction_lowest_visible_mvccids[dest_tran_index], dest_tran_index, src,
+			 oldest_active_event::BUILD_MVCC_INFO);
+    }
+
+  return true;
+}
+
+/*
+ * lock_snapshot_share () - hold off the end of a transaction whose snapshot is pinned and the computation of the oldest
+ *			    visible MVCCID, while a snapshot is handed over (see share_lowest_visible ())
+ */
+void
+mvcctable::lock_snapshot_share ()
+{
+  m_snapshot_share_mutex.lock ();
+}
+
+void
+mvcctable::unlock_snapshot_share ()
+{
+  m_snapshot_share_mutex.unlock ();
+}
+
+/*
  * reset_transaction_lowest_active () - clear the registration that build_snapshot () made for snapshot
  */
 void
@@ -665,6 +716,8 @@ mvcctable::update_global_oldest_visible ()
 {
   if (m_ov_lock_count == 0)
     {
+      /* not while a snapshot is handed over, see share_lowest_visible () */
+      std::lock_guard<std::mutex> share_guard (m_snapshot_share_mutex);
       MVCCID oldest_visible = compute_oldest_visible_mvccid ();
       if (m_ov_lock_count == 0)
 	{
