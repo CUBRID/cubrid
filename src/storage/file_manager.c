@@ -55,6 +55,7 @@
 #include "xserver_interface.h"
 #include "oid.h"
 #include "heap_file.h"
+#include "oos_file.hpp"
 #include "bit.h"
 #include "util_func.h"
 #include "vacuum.h"
@@ -4020,7 +4021,7 @@ file_sector_map_dealloc_temp (THREAD_ENTRY * thread_p, const void *data, int ind
 	  continue;
 	}
 
-      page = pgbuf_simple_fix (thread_p, &vpid, false);
+      page = pgbuf_simple_fix (thread_p, &vpid);
       if (page == NULL)
 	{
 	  /* don't care about page which is not on page buffer. */
@@ -4071,6 +4072,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
   int offset;
   VPID vpid_ftab;
   PAGE_PTR page_ftab = NULL;
+  bool is_oos = false;
 
   assert (vfid != NULL && !VFID_ISNULL (vfid));
 
@@ -4117,6 +4119,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 
   assert (is_temp == FILE_IS_TEMPORARY (fhead));
   assert (FILE_IS_TEMPORARY (fhead) || log_check_system_op_is_started (thread_p));
+  is_oos = !FILE_IS_TEMPORARY (fhead) && fhead->type == FILE_OOS;
 
   error_code = file_table_collect_all_vsids (thread_p, page_fhead, &vsid_collector);
   if (error_code != NO_ERROR)
@@ -4250,7 +4253,7 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	    {
 	      if (file_partsect_is_bit_set (&ftab_collector.partsect_ftab[iter_sects], offset))
 		{
-		  page_ftab = pgbuf_simple_fix (thread_p, &vpid_ftab, false);
+		  page_ftab = pgbuf_simple_fix (thread_p, &vpid_ftab);
 		  if (page_ftab == NULL)
 		    {
 		      /* don't care about page which is not on page buffer. */
@@ -4276,6 +4279,14 @@ file_destroy (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_temp)
 	  goto exit;
 	}
       pgbuf_unfix_and_init (thread_p, page_fhead);
+    }
+
+  if (is_oos)
+    {
+      /* on DROP and cleanfiledb, vacuum was notified of the drop before this destroy, so no hint of the file can be
+       * added later. on the undo of a create, the file was never published, so nothing else could add one. drop them
+       * before the sectors, and with them the VFID, can go to a new file (CBRD-28578). */
+      oos_bestspace_drop_file (thread_p, *vfid);
     }
 
   /* release occupied sectors on disk */
@@ -12549,9 +12560,8 @@ file_tracker_item_spacedb (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FILE_
       spacedb_ftype = SPACEDB_INDEX_FILE;
       break;
     case FILE_OOS:
-      /* OOS is table-owned storage, but FILE_OOS has no separate SPACEDB category. Fold it into heap totals to keep
-       * the spacedb wire/output format stable; a dedicated OOS line requires a separate output/protocol change. */
-      spacedb_ftype = SPACEDB_HEAP_FILE;
+      /* OOS file of a heap; counted apart from the heap file itself */
+      spacedb_ftype = SPACEDB_OOS_FILE;
       break;
     case FILE_HEAP:
     case FILE_HEAP_REUSE_SLOTS:
