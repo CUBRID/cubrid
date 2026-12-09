@@ -1293,8 +1293,9 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
 	}
     }
 
-  /* Check the entry is still valid.  Uses atomic to prevent any code reordering */
-  if (ATOMIC_INC_32 (&((*xcache_entry)->xasl_id.cache_flag), 0) & XCACHE_ENTRY_MARK_DELETED)
+  /* Check the entry is still valid. An atomic load is enough: the fix above was a locked compare-and-swap and the
+   * object locks were taken after it, so the load cannot be reordered before them. */
+  if (ATOMIC_LOAD (&((*xcache_entry)->xasl_id.cache_flag)) & XCACHE_ENTRY_MARK_DELETED)
     {
       /* Someone has marked entry as deleted. */
       xcache_log ("could not get cache entry because it was deleted until locked: \n"
@@ -1481,11 +1482,11 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
   assert (xcache_entry != NULL);
   assert (xcache_Enabled);
 
-  /* Mark last used. We need to do an atomic operation here. We cannot set both tv_sec and tv_usec and we don't have to.
-   * Setting tv_sec is enough.
+  /* Mark last used. Setting tv_sec is enough. It is only a hint for choosing cleanup candidates, so a relaxed atomic
+   * store without a locked exchange is enough: it cannot tear and no other memory access is ordered by it.
    */
   (void) gettimeofday (&time_last_used, NULL);
-  ATOMIC_TAS (&xcache_entry->time_last_used.tv_sec, time_last_used.tv_sec);
+  __atomic_store_n (&xcache_entry->time_last_used.tv_sec, time_last_used.tv_sec, __ATOMIC_RELAXED);
 
   XCACHE_STAT_INC (thread_p, unfix);
   ATOMIC_INC_64 (&xcache_entry->ref_count, 1);

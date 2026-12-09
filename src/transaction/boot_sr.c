@@ -2259,6 +2259,12 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     }
   /* *INDENT-ON* */
 
+  error_code = perfmon_initialize_thread_stats ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
   /*
    * Call pl_server_init() before log_initialize() to avoid potential issues
    * with large memory allocations impacting fork() system calls.
