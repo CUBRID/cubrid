@@ -985,7 +985,8 @@ cursor_fetch_page_having_tuple (CURSOR_ID * cursor_id_p, VPID * vpid_p, int posi
 
   cursor_reset_current_slot (cursor_id_p);
 
-  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p))
+  /* a failed page request has dropped the buffer of the current page too, so get it again */
+  if (!VPID_EQ (&(cursor_id_p->current_vpid), vpid_p) || cursor_id_p->buffer == NULL)
     {
       if (cursor_buffer_last_page (cursor_id_p, vpid_p) != NO_ERROR)
 	{

@@ -3089,9 +3089,9 @@ db_query_set_tplpos (DB_QUERY_RESULT * result, DB_QUERY_TPLPOS * tplpos)
   switch (result->type)
     {
     case T_SELECT:
-      /* reset cursor identifier */
+      /* reset cursor identifier; a failed page request leaves the buffer NULL even when the page is the same */
       if (result->res.s.cursor_id.current_vpid.pageid != tplpos->vpid.pageid
-	  || result->res.s.cursor_id.current_vpid.volid != tplpos->vpid.volid)
+	  || result->res.s.cursor_id.current_vpid.volid != tplpos->vpid.volid || result->res.s.cursor_id.buffer == NULL)
 	{
 	  /* needs to get another page */
 	  if (cursor_fetch_page_having_tuple (&result->res.s.cursor_id, &tplpos->vpid, tplpos->tpl_no, tplpos->tpl_off)
