@@ -138,6 +138,7 @@ STATIC_INLINE int stran_can_end_after_query_execution (THREAD_ENTRY *thread_p, i
     bool *can_end_transaction) __attribute__ ((ALWAYS_INLINE));
 
 static bool need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid);
+static TRAN_STATE return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted);
 static int server_capabilities (void);
 static int check_client_capabilities (THREAD_ENTRY *thread_p, int client_cap, int rel_compare,
 				      REL_COMPATIBILITY *compatibility, const char *client_host);
@@ -202,7 +203,8 @@ stran_server_commit_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool ret
   if (state != TRAN_UNACTIVE_COMMITTED && state != TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
     {
       /* Likely the commit failed.. somehow */
-      (void) return_error_to_client (thread_p, rid);
+      (void) return_error_to_client_internal (thread_p, rid, state == TRAN_UNACTIVE_ABORTED
+					      || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
     }
 
   *should_conn_reset = xtran_should_connection_reset (thread_p, has_updated);
@@ -375,9 +377,11 @@ need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid)
    *  below block means ER_LK_UNILATERALLY_ABORTED occurs but another error
    *  set after that.
    *  So, re-set that error to rollback in client side.
+   *  An abort left to a section opener or to a PL callback's caller (logtb_is_abort_deferred ()) is done here too.
    */
   tdes = LOG_FIND_CURRENT_TDES (thread_p);
-  if (tdes != NULL && tdes->tran_abort_reason != TRAN_NORMAL && flag_abort == false)
+  if (tdes != NULL && flag_abort == false
+      && (tdes->tran_abort_reason != TRAN_NORMAL || logtb_is_abort_deferred (tdes->tran_index)))
     {
       flag_abort = true;
 
@@ -400,6 +404,21 @@ need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid)
 TRAN_STATE
 return_error_to_client (THREAD_ENTRY *thread_p, unsigned int rid)
 {
+  return return_error_to_client_internal (thread_p, rid, false);
+}
+
+/*
+ * return_error_to_client_internal - return_error_to_client (), or only the error for a request that has aborted the
+ *				     transaction itself
+ *
+ * return: state of operation
+ *
+ *   rid(in):
+ *   aborted(in): the request ended the transaction as an abort: one more would end the next transaction
+ */
+static TRAN_STATE
+return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted)
+{
   LOG_TDES *tdes;
   int errid;
   bool flag_abort = false;
@@ -421,7 +440,7 @@ return_error_to_client (THREAD_ENTRY *thread_p, unsigned int rid)
     {
       tran_state = tdes->state;
     }
-  flag_abort = need_to_abort_tran (thread_p, &errid);
+  flag_abort = need_to_abort_tran (thread_p, &errid) && !aborted;
 
   /* check some errors which require special actions */
   /*
@@ -939,7 +958,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   char *content_ptr;
   int content_size;
   int num_objs = 0;
-  int nparallel_process, nparallel_process_idx, request_pages;
+  int nparallel_process, nparallel_process_idx, request_pages, read_ahead_sectors;
   NET_ENDIAN server_endian = get_endian_type ();
   int client_endian;
   int encode_endian = 1;
@@ -954,6 +973,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   ptr = or_unpack_int (ptr, &request_pages);
   ptr = or_unpack_int (ptr, &nparallel_process);
   ptr = or_unpack_int (ptr, &nparallel_process_idx);
+  ptr = or_unpack_int (ptr, &read_ahead_sectors);
   ptr = or_unpack_int (ptr, &client_endian);
 
   if ((NET_ENDIAN) client_endian == server_endian && server_endian != NET_ENDIAN_UNKNOWN)
@@ -977,7 +997,7 @@ slocator_fetch_all (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   copy_area = NULL;
   success =
 	  xlocator_fetch_all (thread_p, &hfid, &lock, (LC_FETCH_VERSION_TYPE) fetch_version_type, &class_oid, &nobjects,
-			      &nfetched, &last_oid, &copy_area, request_pages);
+			      &nfetched, &last_oid, &copy_area, request_pages, nparallel_process >= 1, read_ahead_sectors);
 
   if (nparallel_process > 1)
     {
@@ -4309,7 +4329,8 @@ stran_server_2pc_prepare (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
   if (state != TRAN_UNACTIVE_2PC_PREPARE && state != TRAN_UNACTIVE_COMMITTED)
     {
       /* the prepare failed. */
-      (void) return_error_to_client (thread_p, rid);
+      (void) return_error_to_client_internal (thread_p, rid, state == TRAN_UNACTIVE_ABORTED
+					      || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
     }
 
   (void) or_pack_int (reply, state);
@@ -4440,7 +4461,8 @@ stran_server_2pc_prepare_global_tran (THREAD_ENTRY *thread_p, unsigned int rid, 
   if (state != TRAN_UNACTIVE_2PC_PREPARE && state != TRAN_UNACTIVE_COMMITTED)
     {
       /* Likely the prepare failed.. somehow */
-      (void) return_error_to_client (thread_p, rid);
+      (void) return_error_to_client_internal (thread_p, rid, state == TRAN_UNACTIVE_ABORTED
+					      || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS);
     }
 
   (void) or_pack_int (reply, state);
@@ -6118,7 +6140,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_XASL_ID_SIZE) a_reply;
   int error = NO_ERROR;
   COMPILE_CONTEXT context = { NULL, NULL, 0, NULL, NULL, 0, false, false, false, SHA1_HASH_INITIALIZER };
-  XASL_STREAM stream = { NULL, NULL, NULL, 0 };
+  XASL_STREAM stream = { NULL, NULL, NULL, 0, NULL };
   bool was_recompile_xasl = false;
   bool force_recompile = false;
   char *buffer = NULL;
@@ -6654,7 +6676,7 @@ null_list:
 	}
       else
 	{
-	  page_ptr = qmgr_get_old_page (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
+	  page_ptr = qmgr_get_old_page_read_only (thread_p, & (list_id->first_vpid), list_id->tfile_vfid);
 
 	  if (page_ptr != NULL)
 	    {
@@ -7175,7 +7197,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
       else
 	{
-	  page_ptr = qmgr_get_old_page (thread_p, &q_result->first_vpid, q_result->tfile_vfid);
+	  page_ptr = qmgr_get_old_page_read_only (thread_p, &q_result->first_vpid, q_result->tfile_vfid);
 	}
 
       if (page_ptr)
@@ -8820,6 +8842,42 @@ slogtb_get_pack_tran_table (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 }
 
 /*
+ * slog_2pc_get_pack_global_tran_info - distributed (2PC) transaction information for tranlist --global
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ */
+void
+slog_2pc_get_pack_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  char *buffer = NULL, *ptr;
+  int size = 0;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  int error;
+
+  error = xlog_2pc_get_pack_global_tran_info (thread_p, &buffer, &size);
+
+  if (error != NO_ERROR)
+    {
+      ptr = or_pack_int (reply, 0);
+      ptr = or_pack_int (ptr, error);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+    }
+  else
+    {
+      ptr = or_pack_int (reply, size);
+      ptr = or_pack_int (ptr, error);
+      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      css_send_data_to_client (thread_p->conn_entry, rid, buffer, size);
+      free_and_init (buffer);
+    }
+}
+
+/*
  * slogtb_dump_trantable -
  *
  * return:
@@ -9365,12 +9423,29 @@ sprm_server_change_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   SYSPRM_ASSIGN_VALUE *assignments = NULL;
+  SYSPRM_ERR rc = PRM_ERR_NO_ERROR;
+  bool need_dba = false;
 
-  (void) sysprm_unpack_assign_values (request, &assignments);
+  /* the client checked the changes, but the server must not trust the request: check again before any change */
+  if (sysprm_unpack_assign_values (request, &assignments) == NULL)
+    {
+      rc = PRM_ERR_BAD_VALUE;
+    }
+  else
+    {
+      rc = sysprm_check_server_assignments (assignments, &need_dba);
+      if (rc == PRM_ERR_NO_ERROR && need_dba && !logtb_am_i_dba_group_client (thread_p))
+	{
+	  rc = PRM_ERR_NOT_FOR_CLIENT;
+	}
+    }
 
-  xsysprm_change_server_parameters (assignments);
+  if (rc == PRM_ERR_NO_ERROR)
+    {
+      xsysprm_change_server_parameters (assignments);
+    }
 
-  (void) or_pack_int (reply, PRM_ERR_NO_ERROR);
+  (void) or_pack_int (reply, rc);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
   sysprm_free_assign_values (&assignments);
@@ -9447,7 +9522,11 @@ sprm_server_obtain_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   int reply_data_size;
   SYSPRM_ASSIGN_VALUE *prm_values = NULL;
 
-  (void) sysprm_unpack_assign_values (request, &prm_values);
+  if (sysprm_unpack_assign_values (request, &prm_values) == NULL)
+    {
+      /* reply the error with an empty list */
+      rc = PRM_ERR_BAD_VALUE;
+    }
   xsysprm_obtain_server_parameters (prm_values);
   reply_data_size = sysprm_packed_assign_values_length (prm_values, 0);
   reply_data = (char *) malloc (reply_data_size);
@@ -10643,7 +10722,7 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  || (current_user != NULL && intl_identifier_casecmp (current_user, db_user_upper) == 0))
 	{
 	  /* no switch, but spend a proof made for it so none is left on the connection */
-	  (void) css_consume_auth_proof (thread_p->conn_entry, db_user_upper);
+	  (void) css_consume_auth_proof (thread_p->conn_entry, db_user_upper, NULL);
 	}
       /* same rule as slogin_user () */
       else if (auth_may_switch_user (thread_p, db_user_upper))
@@ -11445,6 +11524,62 @@ slogtb_get_mvcc_snapshot (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
     {
       (void) return_error_to_client (thread_p, rid);
     }
+
+  css_send_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_reply), OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * slogtb_export_mvcc_snapshot () - pin the snapshot of the transaction for the other connections of the client
+ *
+ * reply: [int error][int tran_index][int trid]
+ */
+void
+slogtb_export_mvcc_snapshot (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int tran_index = NULL_TRAN_INDEX;
+  int trid = NULL_TRANID;
+  int err;
+
+  err = xlogtb_export_mvcc_snapshot (thread_p, &tran_index, &trid);
+  if (err != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, err);
+  ptr = or_pack_int (ptr, tran_index);
+  (void) or_pack_int (ptr, trid);
+
+  css_send_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_reply), OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * slogtb_import_mvcc_snapshot () - take over the snapshot another connection of the client exported
+ *
+ * request: [int tran_index][int trid], reply: [int error]
+ */
+void
+slogtb_import_mvcc_snapshot (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int tran_index, trid;
+  int err;
+
+  ptr = or_unpack_int (request, &tran_index);
+  (void) or_unpack_int (ptr, &trid);
+
+  err = xlogtb_import_mvcc_snapshot (thread_p, tran_index, trid);
+  if (err != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, err);
 
   css_send_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_reply), OR_ALIGNED_BUF_SIZE (a_reply));
 }
@@ -12393,8 +12528,10 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_EXECUTE_ERROR, 1, err_msg.c_str ());
 	}
-      packer.set_buffer_and_pack_all (eb, er_errid (), err_msg);
       (void) return_error_to_client (thread_p, rid);
+      /* packed after the reply has decided the abort: a transaction it aborted (need_to_abort_tran ()) is reported as
+       * ER_LK_UNILATERALLY_ABORTED, which pl_call () keeps, so the client ends the transaction too */
+      packer.set_buffer_and_pack_all (eb, er_errid (), err_msg);
     }
 
   char *reply_data = eb.get_ptr ();
@@ -12946,7 +13083,7 @@ auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name)
   bool is_dba_group = false;
   bool found;
 
-  if (css_consume_auth_proof (thread_p->conn_entry, user_name))
+  if (css_consume_auth_proof (thread_p->conn_entry, user_name, NULL))
     {
       return true;
     }
@@ -13064,7 +13201,7 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
   int error = ER_AU_INVALID_PASSWORD;
 
   /* a new attempt spends whatever this connection proved before */
-  css_set_auth_proof (thread_p->conn_entry, NULL);
+  css_set_auth_proof (thread_p->conn_entry, NULL, false);
 
   /* request: user | nonce | issued_at | tag | answer */
   ptr = (request != NULL) ? cdc_flashback_unpack_bounded_string (request, request, reqlen, &user_name) : NULL;
@@ -13102,7 +13239,7 @@ sau_response (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
   else
     {
       error = NO_ERROR;
-      css_set_auth_proof (thread_p->conn_entry, user_name);
+      css_set_auth_proof (thread_p->conn_entry, user_name, is_dba);
     }
   memset (stored, 0, sizeof (stored));
 
@@ -14135,8 +14272,15 @@ splcsql_transfer_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   unpacker.unpack_all (compile_request);
 
   cubmem::extensible_block ext_blk;
-  cubpl::compile_handler compile_handler;
-  error = compile_handler.compile (compile_request, ext_blk);
+  {
+    cubpl::compile_handler compile_handler;
+    error = compile_handler.compile (compile_request, ext_blk);
+  }
+  if (error == ER_LK_UNILATERALLY_ABORTED)
+    {
+      /* the deferred abort the compile failed on: done here, its stack popped, and its error sent as by any request */
+      (void) return_error_to_client (thread_p, rid);
+    }
 
   OR_ALIGNED_BUF (3 * OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);

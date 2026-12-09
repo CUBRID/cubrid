@@ -285,6 +285,7 @@ Available command:\n\
 46 The length of owner_name is required to be less than %1$d and the length of class_name is required to be less than %2$d bytes.\n
 47 Invalid format for owner_name.class_name ('%1$s').\n
 51 "%1$s" is a view; this operation requires a table.\n
+52 Enter DBA password: 
 
 $set 2 MSGCAT_UTIL_SET_BACKUPDB
 30 WARNING: -t option is ignored in stand-alone mode execution.\n
@@ -314,7 +315,8 @@ valid options:\n\
   -t, --thread-count=COUNT     number of threads; default: 0(auto)\n\
       --no-compress            don't compress backup volumes; default: compression\n\
       --sleep-msecs=N          sleep N millisecond per 1M read; default: 0\n\
-  -k, --separate-keys          keys file (_keys) for TDE is not included in the backup volume, but is separated into a file instead\n
+  -k, --separate-keys          keys file (_keys) for TDE is not included in the backup volume, but is separated into a file instead\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 71 Incompatible arguments, \"%1$s\", and \"%2$s\"\n
 
 
@@ -574,7 +576,9 @@ valid options:\n\
       --latest-image          when dumping objects, it dumps the latest image of objects in data volumes, not referring to log volumes (ignoring MVCC)\n\
                               It could include uncommitted data and deleted data which is not vacuummed; default: disabled\n\
       --data-format=NUMBER    0: text, 1: binary, 2: binary compressed with LZ4; default: 0\n\
-  -t, --thread-count=COUNT    Number of threads; default: 1 maximum: 127\n\
+      --read-ahead-sectors=NUMBER upper bound of the sectors (64 pages each) the server reads ahead while it reads a table; the server tunes the distance below it; 0: no read-ahead; default: 32 maximum: 32\n\
+      --fetcher-count=COUNT   upper bound of the connections of -t that fetch the rows of a table in parallel; only with -C; 0: no bound; default: 0 maximum: 8\n\
+  -t, --thread-count=COUNT    Number of threads that fetch and convert the rows, shared out for each table by its size and the data format; default: 1 maximum: 127\n\
       --enhanced-estimates    Obtaining the exact number of records in the table to unload; default: disabled\n\
   -v, --verbose               enable verbose status messages; default: disabled\n\
       --use-delimiter         use '"' where an identifier begins and ends; default: don't use\n\
@@ -643,6 +647,7 @@ valid options:\n\
                                     enabled in CS-mode only\n\
   -c, --class-lock-timeout          timeout for class lock\n\
                                     enabled in CS-mode only\n\
+      --dba-password=PASS           password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
   class_name_list                   list of class name be compacted\n
 
 $set 15 MSGCAT_UTIL_SET_COMMDB
@@ -719,7 +724,8 @@ valid options:\n\
                                            PERM - permanent volume type\n\
                                            TEMP - temporary volume type\n\
   -S, --SA-mode                    stand-alone mode execution\n\
-  -C, --CS-mode                    client-server mode execution\n
+  -C, --CS-mode                    client-server mode execution\n\
+      --dba-password=PASS          password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 18 MSGCAT_UTIL_SET_CHECKDB
 20 Some inconsistencies were detected in your database.\n Please consult error_log_file %1$s for additional information.\n
@@ -744,7 +750,8 @@ valid options:\n\
       --check-catalog          check catalog consistency\n\
       --check-btree            check all btree indices\n\
       --check-class-name       check class name consistency\n\
-      --check-btree-entries    check entries of btree consistency\n
+      --check-btree-entries    check entries of btree consistency\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 
 $set 19 MSGCAT_UTIL_SET_SPACEDB
@@ -779,7 +786,8 @@ valid options:\n\
       --size-unit={PAGE|M|G|T|H}\n\
                                set the display unit (page, mega, giga, tera, human readable); default: H\n\
   -s, --summarize              display only a summary for each volume purpose\n\
-  -p, --purpose                display the used size of each purpose(data/index/temp) of each volume\n
+  -p, --purpose                display the used size of each purpose(data/index/temp) of each volume\n\
+      --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 20 MSGCAT_UTIL_SET_ESTIMATEDB_DATA
 15 Estimated Number of Pages = %1$d\n
@@ -875,7 +883,8 @@ usage: %1$s lockdb [OPTION] database-name\n\
 \n\
 valid options:\n\
   -o, --output-file=FILE       redirect output messages to FILE; default: none\n\
-  -c, --contention             display only lock information which has contention\n
+  -c, --contention             display only lock information which has contention\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 
 $set 26 MSGCAT_UTIL_SET_KILLTRAN
@@ -940,7 +949,8 @@ valid options:\n\
   -c, --drop-clone             drop XASL clones of the cached plans, keeping the plans; with -s, of the sha1 plan only\n\
   -d, --drop                   drop all plans in the server's cache\n\
   -o, --output-file=FILE       redirect output messages to FILE; default: none\n\
-  -s, --sha1=SHA1              drop sha1 plan in the server's cache; default: none\n
+  -s, --sha1=SHA1              drop sha1 plan in the server's cache; default: none\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 38 MSGCAT_UTIL_SET_DUMPPARAM
 11 Cannot open output file '%1$s'\n
@@ -958,7 +968,8 @@ valid options:\n\
   -S, --SA-mode                stand-alone mode execution\n\
   -C, --CS-mode                client-server mode execution\n\
       --ha-only                dump only HA related parameters; cannot be used with --exclude-ha option\n\
-      --exclude-ha             dump excluding HA related parameters; cannot be used with --ha-only option\n
+      --exclude-ha             dump excluding HA related parameters; cannot be used with --ha-only option\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 39 MSGCAT_UTIL_SET_CHANGEMODE
 11 Wrong value \"%1$s\" for the server's HA running mode.\n
@@ -978,7 +989,8 @@ valid options:\n\
   -f, --force                 force to change\n\
   -t, --timeout=S             waiting S second while active transaction is terminated normally\n\
                               -t option is effective only when the user changes server mode to maintenance\n\
-                              default: 5\n
+                              default: 5\n\
+  -p, --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 40 MSGCAT_UTIL_SET_COPYLOGDB
 11 Wrong value \"%1$s\" for the copylogdb's running mode.\n
@@ -1020,7 +1032,8 @@ valid options:\n\
   -o, --output-file=FILE       redirect output message to FILE; default: none\n\
   -c, --cumulative             print cumulative stats\n\
   -i, --interval=S             print stats every S secs\n\
-  -s, --substr=STRING          print stat item only that match the substring\n
+  -s, --substr=STRING          print stat item only that match the substring\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 44 MSGCAT_UTIL_SET_APPLYINFO
 21 Enter DBA password:
@@ -1038,7 +1051,8 @@ valid options:\n\
   -a, --applied-info 	      display applied information; the -L option is required \n\
   -p, --page=ID               page id; the -L option is required; default : 0\n\
   -v, --verbose               enable verbose status messages; default : disable\n\
-  -i, --interval=S            print information every S secs\n
+  -i, --interval=S            print information every S secs\n\
+      --dba-password=PASS     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 45 MSGCAT_UTIL_SET_ACLDB
 59 acldb cannot run as standalone mode.\n
@@ -1047,7 +1061,9 @@ acldb: Display or reload access control setting of the database.\n\
 usage: %1$s acldb [OPTION] database-name\n\
 \n\
 valid options:\n\
-  -r, --reload       reload ip control file\n
+  -r, --reload       reload ip control file\n\
+  -p, --dba-password=PASS\n\
+                     password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 46 MSGCAT_UTIL_SET_GENLOCALE
 60 \
@@ -1148,7 +1164,23 @@ usage: %1$s tranlist [OPTION] database-name\n\
 valid options:\n\
   -s, --summary                print summarized information of transaction\n\
       --sort-key=COLUMN_NUMBER column number to be sorted\n\
-      --reverse                reverse the sort result\n
+      --reverse                reverse the sort result\n\
+      --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+  -g, --global                 print distributed (2PC) transaction information instead: prepared branches, and\n\
+                               the undelivered decisions of a DBLink coordinator\n
+61 Distributed transaction branches (participant):\n
+62 Tran index        State       Conn       Format id  GTRID         BQUAL         Prepared at          Elapsed(s)  User name        Host name        Program name\n
+63 ---------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+64 %1$4d%2$-12s  %3$-10s  %4$-9s  %5$9s  %6$-12s  %7$-12s  %8$-19s  %9$10s  %10$-15s  %11$-15s  %12$s\n
+65 Distributed transactions in 2PC (coordinator):\n
+66 Tran index        GTRID         BQUAL     User name        Connection URL\n
+67 -----------------------------------------------------------------------------------------------------------------\n
+68 %1$4d%2$-12s  %3$-12d  %4$-8d  %5$-15s  %6$s\n
+69 Undelivered 2PC decisions (coordinator):\n
+70 GTRID         BQUAL     Decision  Status   Queued at            Failures  Last failure at      User name        Connection URL                            Last error\n
+71 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n
+72 %1$-12d  %2$-8d  %3$-8s  %4$-7s  %5$-19s  %6$8d  %7$-19s  %8$-15s  %9$-40s  %10$s\n
+73 There are no distributed transactions\n
 
 $set 51 MSGCAT_UTIL_SET_GEN_TZ
 59 Invalid generation mode supplied.\n
@@ -1245,7 +1277,8 @@ valid options:\n\
   -S, --SA-mode                stand-alone mode execution\n\
   -C, --CS-mode                client-server mode execution\n\
       --dump                   dump current state of vacuum\n\
-  -o, --output-file=FILE       redirect output messages to FILE; default: none\n
+  -o, --output-file=FILE       redirect output messages to FILE; default: none\n\
+  -p, --dba-password=PASS      password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 56 MSGCAT_UTIL_SET_CHECKSUMDB
 1 Failed to load table names in %1$s.\n
@@ -1269,7 +1302,8 @@ valid options:\n\
                                 any options except --table-name will be ignored\n\
       --resume                  resume calculating checksum\n\
       --schema-only             check only schema consistency\n\
-      --cont-on-error           continue on calculation error\n
+      --cont-on-error           continue on calculation error\n\
+  -p, --dba-password=PASS       password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 57 MSGCAT_UTIL_SET_TDE
 21 Enter DBA password:
@@ -1343,7 +1377,8 @@ usage: %1$s memmon [OPTION] database-name\n\
 \n\
 valid option:\n\
     -o, --output-file=FILE    output results to FILE\n\
-    --disable-force           disable memory monitor of server forcibly\n
+    --disable-force           disable memory monitor of server forcibly\n\
+    -p, --dba-password=PASS   password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 60 MSGCAT_UTIL_SET_CLEANFILEDB
 10 Couldn't open output file '%1$s'\n
@@ -1372,7 +1407,8 @@ valid options:\n\
     -C, --CS-mode                 client-server mode execution\n\
     -o, --output-file=FILE        redirect output message to FILE; default: none.\n\
     -l, --list                    list all files\n\
-    -c, --clean-invalid-file      clean invalid files\n
+    -c, --clean-invalid-file      clean invalid files\n\
+    -p, --dba-password=PASS       password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
 
 $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 1 Database system metadata is not upgradable; recreate the database with the current CUBRID version.\n
@@ -1385,6 +1421,11 @@ $set 61 MSGCAT_UTIL_SET_UPGRADEDB
 8 No system metadata upgrade script is listed in %1$s\n
 9 System metadata is up to date; no upgrade is required.\n
 10 System metadata upgrade is required. Run 'cubrid upgradedb'.\n
+11 System metadata upgrade script %1$s failed at line %2$d.\n
+12 System metadata upgrade script %1$s failed at line %2$d: COMMIT and ROLLBACK cannot be used.\n
+13 System metadata upgrade script %1$s failed at an unknown line.\n
+14 %1$s %2$s.%3$s uses the name of a system view that upgradedb creates.\n
+15 Rename or drop these objects with the previous version of CUBRID, then run upgradedb again.\n
 60 \
 upgradedb: upgrade system metadata to match the current CUBRID version.\n\
 usage: %1$s upgradedb [OPTION] database-name\n\
@@ -1395,3 +1436,12 @@ valid options:\n\
                                upgraded, 2 if an upgrade is required\n\
   -f, --force                  apply the upgrade without prompting for confirmation\n\
   -v, --verbose                print upgrade scripts before applying them\n
+
+$set 62 MSGCAT_UTIL_SET_RKCHECK
+60 \
+rkcheck: Checks HA replication key constraint violations.\n\
+usage: %1$s rkcheck [OPTION] database-name\n\
+\n\
+valid option:\n\
+    -r, --rk-check           Check RK(Replication Key) constraint violations\n\
+    -f, --fk-check           Check FK(Foreign Key) constraint violations\n

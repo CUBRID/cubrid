@@ -1537,13 +1537,13 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1409 Replacing system generated stored procedure is not allowed.
 
-1410 Unused error code.
-1411 Unused error code.
-1412 Unused error code.
-1413 Unused error code.
-1414 Unused error code.
-1415 Unused error code.
-1416 Unused error code.
+1410 Sensitivity label %1$s "%2$s" already exists.
+1411 Sensitivity label %1$s "%2$s" does not exist.
+1412 Sensitivity label %1$s "%2$s" is referenced by a label.
+1413 Sensitivity label grade level %1$d already exists.
+1414 Column "%1$s" of "%2$s" already has a sensitivity label.
+1415 Column "%1$s" of "%2$s" has no sensitivity label.
+1416 "%1$s" cannot have sensitivity labels: it is a system class, a view or a partition.
 1417 Unused error code.
 1418 Unused error code.
 1419 Unused error code.
@@ -1554,7 +1554,27 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1422 Cannot restore the login user %2$s of session %1$u. Open a new connection.
 
-1423 Last Error
+1423 A restore of database %1$s did not finish. Run restoredb again: the database cannot be used until a restore of it ends without an error. If the restore fails again with the same backup, use another backup or restore up to an earlier time (-d).
+1424 The password is not allowed.
+
+1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
+
+$ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
+1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
+
+1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
+
+1428 HA constraint violation: A replication key candidate (PRIMARY KEY or NOT NULL UNIQUE) is required in HA mode. Otherwise, set the replication option to OFF.
+
+1429 HA constraint violation: Changing replication option is not allowed in HA mode.
+
+1430 HA constraint violation: A replication-enabled table cannot define a foreign key referencing a table with replication option OFF in HA mode.
+
+1431 HA constraint violation: %1$d constraint(s) failed, so HA mode cannot be started. Refer to '%2$s' for more details.
+
+1432 HA constraint violation: The schema change on superclass '%1$s' would leave replication subclass '%2$s' without a valid replication constraint.
+
+1433 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1722,6 +1742,7 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 137 Maximum length of a server user is %1$d bytes.
 139 Precision cannot be specified for argument types and return types ​​of stored procedures and functions.
 140 FILL_FACTOR argument must be between %1$d and %2$d.
+141 Length of a sensitivity label name must be between 1 and %1$d bytes.
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -2074,6 +2095,12 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 344 Attribute '%1$s' has different types in classes %2$s and %3$s.
 345 SELECT INTO is not allowed in an operand of UNION, INTERSECT or EXCEPT in Static SQL.
 346 Argument %1$d of %2$s must be a bind variable (? or :name) because it is passed to an %3$s parameter.
+347 Argument %1$d of %2$s is bound as an IN value by a USING clause but is passed to an %3$s parameter.
+348 No options specified for ALTER SENSITIVITY LABEL.
+349 The level of a sensitivity label grade must be 1 or greater.
+350 %1$s is specified more than once for a sensitivity label.
+351 GRADE is required for a sensitivity label.
+352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
 
 
 
@@ -2368,7 +2395,8 @@ including those from the current backup level and higher.\n
 29 COMMENT: Log archive %1$s, which contains log pages before %2$lld, is not needed any longer by any HA utilities.\n
 30 Number of active log archives has been exceeded the max desired number.
 
-31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or use a partial restore up to a time before it.
+$ The first sentence of 31 is also the first sentence of 1426 in MSGCAT_SET_ERROR: change them together.
+31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d).
 32 An error occurred during a database restore, while formatting the pages that no backup level holds\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\

@@ -279,6 +279,7 @@ extern void lock_deferred_wake_mark (THREAD_ENTRY * thread_p, int tran_index);
 extern void lock_deferred_wake_clear (THREAD_ENTRY * thread_p, int tran_index);
 extern void lock_deferred_wake_on_row_write (THREAD_ENTRY * thread_p);
 extern void lock_deferred_wake_on_request_end (THREAD_ENTRY * thread_p);
+extern void lock_end_parallel_task (THREAD_ENTRY * thread_p, THREAD_ENTRY * reserver_p);
 extern bool lock_has_xlock_or_self_lock (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern int lock_subclass (THREAD_ENTRY * thread_p, const OID * subclass_oid, const OID * superclass_oid, LOCK lock,
 			  int cond_flag);
@@ -313,14 +314,24 @@ extern void lock_abort_composite_lock (LK_COMPOSITE_LOCK * comp_lock);
 extern int lock_get_lock_holder_tran_index (THREAD_ENTRY * thread_p, char **out_buf, int waiter_index, LK_RES * res);
 extern int lock_has_lock_on_object (const OID * oid, const OID * class_oid, LOCK lock);
 extern bool lock_is_held_only_by_writers (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
+extern bool lock_has_other_tran_on_object (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern bool lock_class_has_other_writer (THREAD_ENTRY * thread_p, const OID * class_oid);
+extern bool lock_class_has_conflicting_holder (THREAD_ENTRY * thread_p, const OID * class_oid, LOCK lock);
 extern int lock_rep_read_tran (THREAD_ENTRY * thread_p, LOCK lock, int cond_flag);
 extern int lock_demote_class_lock (THREAD_ENTRY * thread_p, const OID * oid, LOCK lock, LOCK * ex_lock);
 extern void lock_demote_read_class_lock_for_checksumdb (THREAD_ENTRY * thread_p, int tran_index, const OID * class_oid);
 extern const char *lock_wait_state_to_string (int state);
 extern void lock_force_thread_timeout_lock (THREAD_ENTRY * thread_p);
+extern void lock_group_section_begin (int tran_index);
+extern void lock_group_section_end (int tran_index);
+extern void lock_group_clear (int tran_index);
+extern bool lock_group_has_open_section (int tran_index);
+extern bool lock_group_defer_abort (THREAD_ENTRY * thread_p, int tran_index);
+extern void lock_group_set_error_for_own_wait (THREAD_ENTRY * thread_p, const OID * oid, LOCK lock);
 
 #if defined (SERVER_MODE)
 extern void lock_deadlock_detect_daemon_get_stats (UINT64 * statsp);
+extern bool lock_is_tran_deadlock_victim (int tran_index);
+extern void lock_set_error_for_aborted (int tran_index);
 #endif // SERVER_MODE
 #endif /* _LOCK_MANAGER_H_ */

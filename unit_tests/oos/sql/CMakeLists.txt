@@ -93,6 +93,7 @@ string(CONCAT oos_sql_deferred_write_updates_filter
 add_test(NAME test_oos_sql_deferred_write_updates COMMAND test_oos_sql_deferred_write
   "--gtest_filter=${oos_sql_deferred_write_updates_filter}")
 add_test(NAME test_oos_sql_visible_version COMMAND test_oos_sql_visible_version)
+add_test(NAME test_oos_sql_ownership COMMAND test_oos_sql_ownership)
 add_test(NAME test_oos_sql_workspace_bytes COMMAND test_oos_sql_workspace_bytes)
 
 set_tests_properties(
@@ -105,6 +106,7 @@ set_tests_properties(
   test_oos_sql_deferred_write_preparation test_oos_sql_deferred_write_routing
   test_oos_sql_deferred_write_duplicates test_oos_sql_deferred_write_updates
   test_oos_sql_visible_version
+  test_oos_sql_ownership
   test_oos_sql_workspace_bytes
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 30
 )
@@ -117,6 +119,21 @@ add_test(NAME test_oos_sql_crash_recovery COMMAND test_oos_sql_crash_recovery)
 set_tests_properties(
   test_oos_sql_crash_recovery
   PROPERTIES FIXTURES_REQUIRED OOS_RECOVERY_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# A _db_serial row reaches OOS only on small pages, so this binary owns oosserialdb, created with 4K pages
+# (fixture in the parent directory).
+add_test(NAME test_oos_sql_serial COMMAND test_oos_sql_serial)
+set_tests_properties(
+  test_oos_sql_serial
+  PROPERTIES FIXTURES_REQUIRED OOS_SERIAL_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# A rolled-back NEXT VALUE on a serial with a long comment (CBRD-28073). Shares oosserialdb (4K pages).
+add_test(NAME test_oos_sql_serial_rollback COMMAND test_oos_sql_serial_rollback)
+set_tests_properties(
+  test_oos_sql_serial_rollback
+  PROPERTIES FIXTURES_REQUIRED OOS_SERIAL_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
 get_property(oos_tests DIRECTORY PROPERTY TESTS)

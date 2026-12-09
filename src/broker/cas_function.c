@@ -215,6 +215,19 @@ fn_get_last_insert_id (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 }
 
 
+/* a handle the client closed; a JDBC driver sends them with its next PREPARE */
+static void
+close_srv_handle (int srv_h_id)
+{
+  T_SRV_HANDLE *srv_handle = hm_find_srv_handle (srv_h_id);
+
+  if (srv_handle != NULL)
+    {
+      ux_stmt_cache_keep (srv_handle);
+    }
+  hm_srv_handle_free (srv_h_id);
+}
+
 FN_RETURN
 fn_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
@@ -260,7 +273,7 @@ fn_prepare_internal (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 	      int deferred_close_handle;
 	      net_arg_get_int (&deferred_close_handle, argv[i]);
 	      cas_log_write (0, true, "close_req_handle srv_h_id %d", deferred_close_handle);
-	      hm_srv_handle_free (deferred_close_handle);
+	      close_srv_handle (deferred_close_handle);
 	    }
 	}
     }
@@ -1221,7 +1234,7 @@ fn_close_req_handle (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
 
   cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "close_req_handle srv_h_id %d", srv_h_id);
 
-  hm_srv_handle_free (srv_h_id);
+  close_srv_handle (srv_h_id);
 
   net_buf_cp_int (net_buf, 0, NULL);	/* res code */
 
@@ -2018,20 +2031,24 @@ FN_RETURN
 fn_cursor_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   int srv_h_id;
+  int i;
   T_SRV_HANDLE *srv_handle;
 
-  net_arg_get_int (&srv_h_id, argv[0]);
-
-  srv_handle = hm_find_srv_handle (srv_h_id);
-  if (srv_handle == NULL || srv_handle->num_q_result < 1)
+  for (i = 0; i < argc; i++)
     {
-      /* has already been closed */
-      return FN_KEEP_CONN;
+      net_arg_get_int (&srv_h_id, argv[i]);
+
+      srv_handle = hm_find_srv_handle (srv_h_id);
+      if (srv_handle == NULL || srv_handle->num_q_result < 1)
+	{
+	  /* has already been closed */
+	  continue;
+	}
+
+      cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "cursor_close srv_h_id %d", srv_h_id);
+
+      ux_cursor_close (srv_handle);
     }
-
-  cas_log_write (SRV_HANDLE_QUERY_SEQ_NUM (srv_handle), false, "cursor_close srv_h_id %d", srv_h_id);
-
-  ux_cursor_close (srv_handle);
 
   return FN_KEEP_CONN;
 }

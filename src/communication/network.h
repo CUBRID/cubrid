@@ -317,7 +317,13 @@
   \
   /* password proof for a client login or user switch, appended likewise */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_CHALLENGE) \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_AU_RESPONSE) \
+  \
+  /* one MVCC snapshot for the connections of a client process (unloaddb --fetcher-count), appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_EXPORT_MVCC_SNAPSHOT) \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_IMPORT_MVCC_SNAPSHOT) \
+  /* distributed (2PC) transaction information for tranlist --global, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LOG_GETPACK_GLOBAL_TRAN)
 
 enum net_server_request
 {
@@ -359,6 +365,7 @@ extern int net_server_start (const char *name);
 /* Misc */
 extern const char *get_capability_string (int cap, int cap_type);
 extern const char *get_net_request_name (int request);
+extern bool net_request_is_no_reply (int request);
 
 typedef enum
 {

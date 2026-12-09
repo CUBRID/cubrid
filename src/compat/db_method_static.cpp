@@ -23,10 +23,12 @@
 #include "msgcat_glossary.hpp"
 
 #include "dbi.h" /* db_ */
+#include "db.h" /* db_put_obj_timestamps */
 #include "dbtype.h"
 #include "dbtype_def.h"
 
 #include "authenticate.h" /* au_ */
+#include "authenticate_password.hpp" /* au_check_password_policy */
 #include "network_interface_cl.h" /* clogin_user */
 #include "schema_manager.h" /* sm_issystem */
 #include "execute_schema.h"
@@ -176,9 +178,12 @@ void db_install_static_methods ()
 static void
 au_add_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name, DB_VALUE *password)
 {
-  int error;
+  int error = NO_ERROR;
   int exists;
   MOP user;
+  bool has_password = false;
+  bool empty_password;
+  bool check_policy;
   const char *tmp = NULL;
 
   if (name != NULL && DB_IS_STRING (name) && !DB_IS_NULL (name) && ((tmp = db_get_string (name)) != NULL))
@@ -190,15 +195,35 @@ au_add_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name, DB_VALUE
 	  db_make_error (returnval, error);
 	  return;
 	}
+
+      has_password = (password != NULL && DB_IS_STRING (password) && !DB_IS_NULL (password)
+		      && (tmp = db_get_string (password)));
+      empty_password = (!has_password || tmp[0] == '\0');
+
+      /*
+       * With the account policy on, a user is not created without a password. loaddb is let through: the schema
+       * file of unloaddb creates every user by add_user () with '' and then sets its encoded password, if any.
+       */
+      check_policy = (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY)
+		      && (!empty_password || !db_client_type_is_loaddb ()));
+
       /*
        * although au_set_password_encrypt will check this, check it out here before
        * we bother creating the user object
        */
-      if (password != NULL && DB_IS_STRING (password) && !DB_IS_NULL (password) && (tmp = db_get_string (password))
-	  && strlen (tmp) > AU_MAX_PASSWORD_CHARS)
+      if (has_password && strlen (tmp) > AU_MAX_PASSWORD_CHARS)
 	{
 	  error = ER_AU_PASSWORD_OVERFLOW;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+	  db_make_error (returnval, error);
+	}
+      /*
+       * check the account policy before creating the user object too: a method call is not rolled back as a
+       * statement, so a user created here and refused its password later would stay without a password
+       */
+      else if (check_policy
+	       && (error = au_check_password_policy (db_get_string (name), empty_password ? NULL : tmp)) != NO_ERROR)
+	{
 	  db_make_error (returnval, error);
 	}
       else
@@ -217,9 +242,10 @@ au_add_user_method (MOP class_mop, DB_VALUE *returnval, DB_VALUE *name, DB_VALUE
 	    }
 	  else
 	    {
-	      if (password != NULL && DB_IS_STRING (password) && !DB_IS_NULL (password))
+	      /* with the policy on, an empty password let through for loaddb is not set: it would be refused */
+	      if (has_password && (!empty_password || !prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY)))
 		{
-		  error = au_set_password_encrypt (user, db_get_string (password));
+		  error = au_set_password_encrypt (user, tmp);
 		  if (error != NO_ERROR)
 		    {
 		      db_make_error (returnval, error);
@@ -358,6 +384,10 @@ au_add_member_method (MOP user, DB_VALUE *returnval, DB_VALUE *memval)
 	  if (ws_is_same_object (user, Au_user) || au_is_dba_group_member (Au_user))
 	    {
 	      error = au_add_member (user, member);
+	      if (error == NO_ERROR)
+		{
+		  error = db_put_obj_timestamps (user, false);
+		}
 	    }
 	  else
 	    {
@@ -425,6 +455,10 @@ au_drop_member_method (MOP user, DB_VALUE *returnval, DB_VALUE *memval)
 	  if (ws_is_same_object (user, Au_user) || au_is_dba_group_member (Au_user))
 	    {
 	      error = au_drop_member (user, member);
+	      if (error == NO_ERROR)
+		{
+		  error = db_put_obj_timestamps (user, false);
+		}
 	    }
 	  else
 	    {
@@ -851,9 +885,37 @@ au_change_owner_method (MOP obj, DB_VALUE *return_val, DB_VALUE *class_val, DB_V
       return;
     }
 
-  /* When changing to the same owner, a No-Operation is performed. */
+  /* When changing to the same owner, only the class takes the statement time. */
   if (ws_is_same_object (class_->owner, owner_mop))
     {
+      /* the checks of au_change_class_owner () */
+      error = sm_partitioned_class_type (class_mop, &is_partition, NULL, NULL);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  db_make_error (return_val, error);
+	  return;
+	}
+
+      if (is_partition == DB_PARTITION_CLASS)
+	{
+	  ERROR_SET_ERROR_1ARG (error, ER_NOT_ALLOWED_ACCESS_TO_PARTITION, "");
+	  db_make_error (return_val, error);
+	  return;
+	}
+
+      if (!au_is_dba_group_member (Au_user))
+	{
+	  ERROR_SET_WARNING_1ARG (error, ER_AU_DBA_ONLY, "change_owner");
+	  db_make_error (return_val, error);
+	  return;
+	}
+
+      error = sm_update_class_timestamp (class_mop);
+      if (error != NO_ERROR)
+	{
+	  db_make_error (return_val, error);
+	}
       return;
     }
 
@@ -906,6 +968,10 @@ au_change_owner_method (MOP obj, DB_VALUE *return_val, DB_VALUE *class_val, DB_V
     }
 
   error = au_change_class_owner (class_mop, owner_mop);
+  if (error == NO_ERROR)
+    {
+      error = sm_update_class_timestamp (class_mop);
+    }
   if (error != NO_ERROR)
     {
       ASSERT_ERROR ();
