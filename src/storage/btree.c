@@ -18311,6 +18311,14 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
       return NO_ERROR;
     }
 
+  if (btree_leaf_is_flaged (record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+    {
+      /* An overflow key is stored whole in its own pages and is never compressed (btree_compress_node ()): the record
+       * holds only the address of those pages. Reading it gives the whole key, and writing a key of that length back
+       * into the record wrote outside of it (CBRD-28649). */
+      return NO_ERROR;
+    }
+
   /* Fence key must have a value if uncompress is needed. */
   assert (old_prefix == 0 || (fence_key != NULL && !DB_IS_NULL (fence_key)));
 
@@ -21748,7 +21756,10 @@ btree_range_scan_compare_upper_key (BTREE_SCAN * bts, DB_VALUE * key, bool is_co
 					&bts->common_prefix_key, &start_col);
 	}
 
-      if (start_col >= bts->common_prefix_size)
+      /* common_prefix_key is the whole lower fence key, not only its prefix columns, and an equal comparison
+       * leaves start_col as it was: when the upper key equals the lower fence key, the prefix columns are equal
+       * as well and the rest of the columns still decide. */
+      if (c == DB_EQ || start_col >= bts->common_prefix_size)
 	{
 	  start_col = bts->common_prefix_size;
 	  c = btree_compare_search_key (&bts->btid_int, bts->key_range.upper_key, bts->key_range.upper_bound,
