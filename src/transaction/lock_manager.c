@@ -10184,6 +10184,44 @@ lock_is_held_only_by_writers (THREAD_ENTRY * thread_p, const OID * oid, const OI
 }
 
 /*
+ * lock_has_other_tran_on_object () - does another transaction hold or wait for a lock on the object?
+ *
+ * return: true when the object's holder or waiter list has an entry of another transaction
+ *   oid(in): the object
+ *   class_oid(in): its class
+ */
+bool
+lock_has_other_tran_on_object (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid)
+{
+#if !defined (SERVER_MODE)
+  return false;
+#else /* !SERVER_MODE */
+  LK_RES_KEY search_key = lock_create_search_key (oid, class_oid);
+  LK_RES *res_ptr;
+  LK_ENTRY *entry;
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool found = false;
+
+  res_ptr = lk_Gl.m_obj_hash_table.find (thread_p, search_key);
+  if (res_ptr == NULL)
+    {
+      return false;
+    }
+  /* find() leaves the resource mutex locked. */
+  for (entry = res_ptr->holder; entry != NULL && !found; entry = entry->next)
+    {
+      found = (entry->tran_index != tran_index);
+    }
+  for (entry = res_ptr->waiter; entry != NULL && !found; entry = entry->next)
+    {
+      found = (entry->tran_index != tran_index);
+    }
+  pthread_mutex_unlock (&res_ptr->res_mutex);
+  return found;
+#endif /* !SERVER_MODE */
+}
+
+/*
  * lock_class_has_other_writer () - does another transaction hold IX or a stronger lock on the class?
  *
  * Note: a writer keeps its class lock until it ends, so with no such holder no instance of the class has a change
