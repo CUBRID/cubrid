@@ -11896,7 +11896,9 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
       /* the attribute's definition changed: a histogram collected under the old definition would
        * be decoded with stale semantics (an ENUM's member indices, a different key kind), so drop
        * it here -- the next UPDATE STATISTICS rebuilds it under the new definition. A missing
-       * histogram row is not an error for the ALTER. */
+       * histogram row is not an error for the ALTER: sm_drop_histogram () returns NO_ERROR for it. An
+       * error it does return (a lock timeout on the row, a server error) fails the ALTER, since ignoring it
+       * would leave that histogram behind. */
       PT_NODE *hist_att_def = alter->info.alter.alter_clause.attr_mthd.attr_def_list;
       PT_NODE *hist_old = alter->info.alter.alter_clause.attr_mthd.attr_old_name;
       const char *hist_new_name = (hist_att_def != NULL && hist_att_def->info.attr_def.attr_name != NULL)
@@ -11905,14 +11907,18 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 
       if (hist_new_name != NULL)
 	{
-	  (void) sm_drop_histogram (class_obj, hist_new_name);
+	  error = sm_drop_histogram (class_obj, hist_new_name);
 	}
-      if (hist_old_name != NULL
+      if (error == NO_ERROR && hist_old_name != NULL
 	  && (hist_new_name == NULL || intl_identifier_casecmp (hist_old_name, hist_new_name) != 0))
 	{
-	  (void) sm_drop_histogram (class_obj, hist_old_name);
+	  error = sm_drop_histogram (class_obj, hist_old_name);
 	}
-      er_clear ();
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit;
+	}
     }
 
 exit:
