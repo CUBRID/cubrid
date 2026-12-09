@@ -728,8 +728,10 @@ shutdown:
   // stop load sessions
   cubload::worker_manager_stop_all ();
 
-  /* stop the daemons that still log: nothing but the system transaction may log after the flush below, which the
-   * log writers ship before they stop. The boot shutdown calls these again, and the calls then do nothing. */
+  /* Stop the daemons that log as a system worker or a user transaction. From the flush below until the log writers
+   * stop, nothing but the system transaction may log (the assert below), so that the log writers ship what was
+   * logged before they stop. A new daemon that logs stops here as well. The boot shutdown calls these again, and
+   * the calls then do nothing. */
   heap_bestspace_daemon_destroy ();
 #ifdef CCI_XA
   dblink_2pc_daemon_stop ();
