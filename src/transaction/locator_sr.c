@@ -192,7 +192,8 @@ static SCAN_CODE locator_lock_and_return_object (THREAD_ENTRY * thread_p, LOCATO
 						 OID * class_oid, OID * oid, int chn, LOCK lock_mode,
 						 SCAN_OPERATION_TYPE op_type);
 static DISK_ISVALID locator_get_heap_page_class (THREAD_ENTRY * thread_p, const VPID * vpid, OID * class_oid);
-static DISK_ISVALID locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid);
+static DISK_ISVALID locator_check_page_of_class (THREAD_ENTRY * thread_p, const VPID * vpid, const OID * class_oid);
+static DISK_ISVALID locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint);
 static int locator_fetch_object (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
 				 LC_FETCH_VERSION_TYPE fetch_version_type,
 				 LC_FETCH_VERSION_TYPE initial_fetch_version_type, OID * class_oid, int class_chn,
@@ -2246,73 +2247,47 @@ locator_get_heap_page_class (THREAD_ENTRY * thread_p, const VPID * vpid, OID * c
 }
 
 /*
- * locator_check_client_oid () - check that an OID a client sent still names a heap page of a heap file
+ * locator_check_page_of_class () - check that a page is a page of the heap file of a class
  *
- * return        : DISK_VALID, DISK_INVALID when the OID cannot name an object any more, DISK_ERROR on error
- * thread_p (in) : thread entry
- * oid (in)      : OID from the client
+ * return          : DISK_VALID, DISK_INVALID when the page is not a page of the heap of the class, DISK_ERROR on error
+ * thread_p (in)   : thread entry
+ * vpid (in)       : page of an OID from the client
+ * class_oid (in)  : class
  *
- * Note: a client holds OIDs with no lock or latch, and TRUNCATE may destroy the heap file of such an OID meanwhile.
- *       The page may then be free, deallocated, or of another file. The requests that take an OID from a client
- *       check it here before they read the object.
- *       The class of a valid OID stays locked with SCH_S_LOCK until the transaction ends, so its heap stays for
- *       the read that follows.
- *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
+ * Note: the page is not fixed. Only the file tables of the heap tell whether the page is the heap's.
+ *       The class of a valid page stays locked with SCH_S_LOCK. The root class is not locked: its heap is never
+ *       destroyed.
  */
 static DISK_ISVALID
-locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid)
+locator_check_page_of_class (THREAD_ENTRY * thread_p, const VPID * vpid, const OID * class_oid)
 {
-  VPID vpid, class_vpid;
+  VPID class_vpid;
   PAGE_PTR pgptr;
-  OID class_oid, locked_class_oid;
   SPAGE_SLOT *slot_p;
   bool class_exists;
   HFID hfid;
   bool found = false;
   DISK_ISVALID valid;
 
-  if (HEAP_ISJUNK_OID (oid))
-    {
-      return DISK_INVALID;
-    }
-
-  VPID_GET_FROM_OID (&vpid, oid);
-  valid = locator_get_heap_page_class (thread_p, &vpid, &class_oid);
-  if (valid != DISK_VALID)
-    {
-      return valid;
-    }
-
-  if (OID_IS_ROOTOID (&class_oid))
+  if (OID_IS_ROOTOID (class_oid))
     {
       /* the root heap is never destroyed: no lock */
       boot_find_root_heap (&hfid);
-      return file_is_vpid_in_file (thread_p, &hfid.vfid, &vpid);
+      return file_is_vpid_in_file (thread_p, &hfid.vfid, vpid);
     }
 
   /* TRUNCATE and DROP hold SCH_M_LOCK on the class until they commit. Under SCH_S_LOCK the class record and the
    * heap file read below are committed ones, and the heap is not destroyed before this transaction ends. */
-  if (lock_object (thread_p, &class_oid, oid_Root_class_oid, SCH_S_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+  if (lock_object (thread_p, class_oid, oid_Root_class_oid, SCH_S_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
     {
       ASSERT_ERROR ();
       return DISK_ERROR;
     }
 
-  /* the page may have changed hands while the lock was waited for */
-  valid = locator_get_heap_page_class (thread_p, &vpid, &locked_class_oid);
-  if (valid != DISK_VALID)
-    {
-      goto end;
-    }
-  if (!OID_EQ (&class_oid, &locked_class_oid))
-    {
-      valid = DISK_INVALID;
-      goto end;
-    }
-
   /* the heap of a dropped class stays until it is reused (DONT_REUSE_OID). Look at the slot of the class with
-   * spage_get_slot (): the other slot readers report a deleted slot as an unknown slot (assert_release). */
-  VPID_GET_FROM_OID (&class_vpid, &class_oid);
+   * spage_get_slot (): the other slot readers report a deleted slot as an unknown slot (assert_release).
+   * The root heap does not reuse slots and never deallocates a page, so the page of a class OID is there. */
+  VPID_GET_FROM_OID (&class_vpid, class_oid);
   pgptr = pgbuf_fix (thread_p, &class_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
   if (pgptr == NULL)
     {
@@ -2320,7 +2295,7 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid)
       valid = DISK_ERROR;
       goto end;
     }
-  slot_p = spage_get_slot (pgptr, class_oid.slotid);
+  slot_p = spage_get_slot (pgptr, class_oid->slotid);
   class_exists = (slot_p != NULL && slot_p->record_type != REC_MARKDELETED
 		  && slot_p->record_type != REC_DELETED_WILL_REUSE);
   pgbuf_unfix_and_init (thread_p, pgptr);
@@ -2330,7 +2305,7 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid)
       goto end;
     }
 
-  if (heap_get_class_info (thread_p, &class_oid, &hfid, NULL, &found) != NO_ERROR)
+  if (heap_get_class_info (thread_p, class_oid, &hfid, NULL, &found) != NO_ERROR)
     {
       ASSERT_ERROR ();
       valid = DISK_ERROR;
@@ -2343,16 +2318,76 @@ locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid)
     }
 
   /* A destroyed heap leaves its page images on disk, and a file that reserves the sector keeps them until it
-   * allocates the pages. Only the file tables of the heap tell whether the page is the heap's. */
-  valid = file_is_vpid_in_file (thread_p, &hfid.vfid, &vpid);
+   * allocates the pages. The page may also have changed hands before the lock was granted. */
+  valid = file_is_vpid_in_file (thread_p, &hfid.vfid, vpid);
 
 end:
   if (valid != DISK_VALID)
     {
       /* No read follows. Give back this request of the lock, and a lock the transaction held before stays. */
-      lock_unlock_object_donot_move_to_non2pl (thread_p, &class_oid, oid_Root_class_oid, SCH_S_LOCK);
+      lock_unlock_object_donot_move_to_non2pl (thread_p, class_oid, oid_Root_class_oid, SCH_S_LOCK);
     }
   return valid;
+}
+
+/*
+ * locator_check_client_oid () - check that an OID a client sent still names a heap page of a heap file
+ *
+ * return              : DISK_VALID, DISK_INVALID when the OID cannot name an object any more, DISK_ERROR on error
+ * thread_p (in)       : thread entry
+ * oid (in)            : OID from the client
+ * class_oid_hint (in) : class of the object as the client knows it, NULL or a NULL OID when it does not
+ *
+ * Note: a client holds OIDs with no lock or latch, and TRUNCATE may destroy the heap file of such an OID meanwhile.
+ *       The page may then be free, deallocated, or of another file. The requests that take an OID from a client
+ *       check it here before they read the object.
+ *       The class of a valid OID stays locked with SCH_S_LOCK until the transaction ends, so its heap stays for
+ *       the read that follows.
+ *       An OID whose page another heap file took looks like an OID of that heap and passes the check.
+ *       With a class from the client, the heap of that class is checked first and the page is not read. A page of
+ *       that heap that is not a heap page (a file table page) passes then, and pgbuf_ordered_fix () reports it.
+ */
+static DISK_ISVALID
+locator_check_client_oid (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid_hint)
+{
+  VPID vpid;
+  OID class_oid;
+  DISK_ISVALID valid;
+
+  if (HEAP_ISJUNK_OID (oid))
+    {
+      return DISK_INVALID;
+    }
+
+  VPID_GET_FROM_OID (&vpid, oid);
+
+  if (class_oid_hint != NULL && !OID_IS_ROOTOID (class_oid_hint) && HEAP_ISJUNK_OID (class_oid_hint))
+    {
+      class_oid_hint = NULL;
+    }
+  if (class_oid_hint != NULL)
+    {
+      valid = locator_check_page_of_class (thread_p, &vpid, class_oid_hint);
+      if (valid != DISK_INVALID)
+	{
+	  return valid;
+	}
+      /* the object may be of another class */
+    }
+
+  /* The sector check and the page read here only find the class. */
+  valid = locator_get_heap_page_class (thread_p, &vpid, &class_oid);
+  if (valid != DISK_VALID)
+    {
+      return valid;
+    }
+  if (class_oid_hint != NULL && OID_EQ (&class_oid, class_oid_hint))
+    {
+      /* checked above */
+      return DISK_INVALID;
+    }
+
+  return locator_check_page_of_class (thread_p, &vpid, &class_oid);
 }
 
 /*
@@ -2693,7 +2728,7 @@ xlocator_fetch (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
   int error_code = NO_ERROR;
 
   /* the client holds the OID with no lock */
-  switch (locator_check_client_oid (thread_p, oid))
+  switch (locator_check_client_oid (thread_p, oid, class_oid))
     {
     case DISK_VALID:
       break;
@@ -3070,7 +3105,7 @@ xlocator_get_class (THREAD_ENTRY * thread_p, OID * class_oid, int class_chn, con
   if (OID_ISNULL (class_oid))
     {
       /* the client holds the OID with no lock */
-      switch (locator_check_client_oid (thread_p, oid))
+      switch (locator_check_client_oid (thread_p, oid, NULL))
 	{
 	case DISK_VALID:
 	  break;
@@ -3777,7 +3812,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
   struct ht_obj_info *ht_obj;
 
   /* Make sure that the object exists ? The client holds the OID with no lock. */
-  valid = locator_check_client_oid (thread_p, oid);
+  valid = locator_check_client_oid (thread_p, oid, NULL);
   if (valid == DISK_ERROR)
     {
       ASSERT_ERROR ();
@@ -4299,7 +4334,7 @@ xlocator_does_exist (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock, LC_
     }
 
   /* the client holds the OID with no lock: its heap may be destroyed and the page given to another file */
-  switch (locator_check_client_oid (thread_p, oid))
+  switch (locator_check_client_oid (thread_p, oid, class_oid))
     {
     case DISK_VALID:
       break;
