@@ -2950,6 +2950,8 @@ struct pt_name_info
 #define PT_NAME_INFO_DEFERRED_FOR_STATIC_SQL 131072	/* name in group by/having/order by of a static SQL, not resolved
 							 * by name binding. it is resolved as an alias or converted to
 							 * a host variable after the alias resolution */
+#define PT_NAME_INFO_DBLINK_PLACEHOLDER 262144	/* the column a DBLink spec is given when the statement references none of
+						 * the remote table's columns. no name in the statement binds to it */
 
   int flag;
 #define PT_NAME_INFO_IS_FLAGED(e, f)    ((e)->info.name.flag & (int) (f))
@@ -4318,6 +4320,7 @@ struct parser_context
   VIEW_CACHE_INFO *view_cache;	/* parsing cache using in view transformation */
   struct symbol_info *symbols;	/* a place to keep information used in generating query processing (xasl) procedures. */
   char **lcks_classes;
+  int *lcks_need_subclasses;	/* [num_lcks_classes] 1 for a class named with ALL, whose subclasses were locked too */
 
   size_t input_buffer_length;
   size_t input_buffer_position;
