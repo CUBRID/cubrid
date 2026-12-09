@@ -243,6 +243,14 @@ struct sort_rec_list
  * they hold (Graefe's tree of losers with offset-value coding).
  * A run of a sort with a normalized key keeps the code of each record against the record before it in place of its
  * next link (sort_run_flush (), the merges).
+ * A code is kept in a form that one integer comparison orders against another coded against the same base, as far as
+ * their bytes go (the merges decide most matches so):
+ *   bits 63-56: 0xFE - off of an exact or unknown code; SORT_OVC_EQUAL is 0 (the smallest), and the merge tree codes
+ *               a head whose run has ended SORT_OVC_GONE (0xFF, the greatest)
+ *   bits 55-8: the value of an exact code
+ *   bit 7: unknown
+ *   bit 6: SORT_OVC_FIRST
+ *   bits 2-0: n of an exact code
  */
 typedef UINT64 SORT_OVC;
 #define SORT_OVC_KIND_UNKNOWN   0
@@ -250,20 +258,24 @@ typedef UINT64 SORT_OVC;
 #define SORT_OVC_KIND_EQUAL     2
 #define SORT_OVC_VALUE_BYTES    6
 #define SORT_OVC_VALUE_MASK     ((((UINT64) 1) << (8 * SORT_OVC_VALUE_BYTES)) - 1)
-#define SORT_OVC_KIND(c)        ((int) ((c) >> 62))
-#define SORT_OVC_OFF(c)         ((int) (((c) >> 53) & 0xFF))
-#define SORT_OVC_NBYTES(c)      ((int) (((c) >> 48) & 0x7))
-#define SORT_OVC_UNKNOWN(off)   (((UINT64) MIN ((off), 0xFF)) << 53)
-#define SORT_OVC_EQUAL          (((UINT64) SORT_OVC_KIND_EQUAL) << 62)
+#define SORT_OVC_UNKNOWN_BIT    ((UINT64) 0x80)
+#define SORT_OVC_MAX_OFF        0xFD
+#define SORT_OVC_KIND(c) \
+  (((c) == 0) ? SORT_OVC_KIND_EQUAL : ((c) & SORT_OVC_UNKNOWN_BIT) ? SORT_OVC_KIND_UNKNOWN : SORT_OVC_KIND_EXACT)
+#define SORT_OVC_OFF(c)         (0xFE - (int) ((c) >> 56))
+#define SORT_OVC_NBYTES(c)      ((int) ((c) & 0x7))
+#define SORT_OVC_VALUE(c)       (((c) >> 8) & SORT_OVC_VALUE_MASK)
+#define SORT_OVC_UNKNOWN(off)   ((((UINT64) (0xFE - MIN ((off), SORT_OVC_MAX_OFF))) << 56) | SORT_OVC_UNKNOWN_BIT)
+#define SORT_OVC_EQUAL          ((UINT64) 0)
+#define SORT_OVC_GONE           (((UINT64) 0xFF) << 56)
 #define SORT_OVC_MAKE(off, n, value) \
-  ((((UINT64) SORT_OVC_KIND_EXACT) << 62) | (((UINT64) (off)) << 53) | (((UINT64) (n)) << 48) \
-   | ((value) & SORT_OVC_VALUE_MASK))
+  ((((UINT64) (0xFE - (off))) << 56) | (((value) & SORT_OVC_VALUE_MASK) << 8) | (UINT64) (n))
 /* a run gets codes when the input is expected to take more than two runs (a merge of two takes about one comparison a
  * record, which the codes do not save), or when it has taken more runs than one merge reads */
 #define SORT_OVC_WANT(sp)       ((sp)->ovc_early || (sp)->tot_runs >= (sp)->half_files)
 /* the first record of a run is coded against an empty normalized key, so the first matches of a merge are coded
  * against the same record; the code of a record read later from a run does not have it */
-#define SORT_OVC_FIRST          (((UINT64) 1) << 61)
+#define SORT_OVC_FIRST          ((UINT64) 0x40)
 /* the value bits of the first n bytes */
 #define SORT_OVC_TOP_BYTES(n)   ((SORT_OVC_VALUE_MASK >> (8 * (n))) ^ SORT_OVC_VALUE_MASK)
 
@@ -324,43 +336,42 @@ sort_ovc_make (const unsigned char *pb, int kp, bool p_ends, const unsigned char
 /*
  * sort_ovc_cmp () - order two records by their codes against the same base
  *   return: < 0 or > 0 as the first record is smaller or greater; 0 when the codes cannot tell
+ *   The codes tell when they differ in their offsets (top bytes) and the greater one is not unknown, or when two exact
+ *   codes at the same offset differ in a byte both hold.
  */
 static inline int
 sort_ovc_cmp (SORT_OVC a, SORT_OVC b)
 {
-  int ka = SORT_OVC_KIND (a), kb = SORT_OVC_KIND (b);
+  UINT64 x = a ^ b;
+  int i;
 
-  if (ka == SORT_OVC_KIND_EXACT && kb == SORT_OVC_KIND_EXACT)
+  if (x == 0)
     {
-      int oa = SORT_OVC_OFF (a), ob = SORT_OVC_OFF (b);
-      UINT64 mask;
-
-      if (oa != ob)
+      /* both equal to the base (the same key), or the codes cannot tell */
+      return (a == SORT_OVC_EQUAL) ? -1 : 0;
+    }
+#if defined(__GNUC__)
+  i = __builtin_clzll (x) >> 3;
+#else
+  for (i = 0; !(x & (((UINT64) 0xFF) << (56 - 8 * i))); i++)
+    {
+      ;
+    }
+#endif
+  if (i == 0)
+    {
+      if (MAX (a, b) & SORT_OVC_UNKNOWN_BIT)
 	{
-	  return (oa > ob) ? -1 : 1;
+	  /* the greater one is equal to the base before its offset only (against SORT_OVC_EQUAL too: it may be equal
+	   * to the base, and must then be found so, to be coded SORT_OVC_EQUAL) */
+	  return 0;
 	}
-      mask = SORT_OVC_TOP_BYTES (MIN (SORT_OVC_NBYTES (a), SORT_OVC_NBYTES (b)));
-      if ((a & mask) != (b & mask))
-	{
-	  return ((a & mask) < (b & mask)) ? -1 : 1;
-	}
+    }
+  else if (((a | b) & SORT_OVC_UNKNOWN_BIT) || i > SORT_OVC_NBYTES (a) || i > SORT_OVC_NBYTES (b))
+    {
       return 0;
     }
-  if (ka == SORT_OVC_KIND_EQUAL || kb == SORT_OVC_KIND_EQUAL)
-    {
-      /* equal to the base, which the other is not smaller than */
-      return (ka == SORT_OVC_KIND_EQUAL) ? -1 : 1;
-    }
-  if (ka == SORT_OVC_KIND_EXACT)
-    {
-      /* b is equal to the base where a is greater */
-      return (SORT_OVC_OFF (a) < SORT_OVC_OFF (b)) ? 1 : 0;
-    }
-  if (kb == SORT_OVC_KIND_EXACT)
-    {
-      return (SORT_OVC_OFF (b) < SORT_OVC_OFF (a)) ? -1 : 0;
-    }
-  return 0;
+  return (a < b) ? -1 : 1;
 }
 
 /*
@@ -406,7 +417,7 @@ sort_ovc_rebase (SORT_OVC loser, SORT_OVC winner, bool equal)
 	  return SORT_OVC_UNKNOWN (ow);
 	}
       m = MIN (SORT_OVC_NBYTES (loser), SORT_OVC_NBYTES (winner));
-      diff = (loser ^ winner) & SORT_OVC_TOP_BYTES (m);
+      diff = (SORT_OVC_VALUE (loser) ^ SORT_OVC_VALUE (winner)) & SORT_OVC_TOP_BYTES (m);
       if (diff == 0)
 	{
 	  return SORT_OVC_UNKNOWN (ol + m);
@@ -420,7 +431,7 @@ sort_ovc_rebase (SORT_OVC loser, SORT_OVC winner, bool equal)
 	  ;
 	}
 #endif
-      return SORT_OVC_MAKE (ol + i, SORT_OVC_NBYTES (loser) - i, (loser << (8 * i)));
+      return SORT_OVC_MAKE (ol + i, SORT_OVC_NBYTES (loser) - i, (SORT_OVC_VALUE (loser) << (8 * i)));
     }
   if (kl == SORT_OVC_KIND_EXACT)
     {
@@ -458,7 +469,7 @@ sort_ovc_compose (SORT_OVC prev, SORT_OVC cur)
     {
       /* equal to the record before through op and on: greater than the base where that is */
       n = MIN (SORT_OVC_NBYTES (prev), oc - op);
-      return SORT_OVC_MAKE (op, n, prev & SORT_OVC_TOP_BYTES (n));
+      return SORT_OVC_MAKE (op, n, SORT_OVC_VALUE (prev) & SORT_OVC_TOP_BYTES (n));
     }
   return SORT_OVC_UNKNOWN (MIN (op, oc));
 }
@@ -1504,8 +1515,8 @@ struct sort_nk_ent
 #define SORT_NK_RESERVED_SLOTS  ((int) (sizeof (SORT_NK_ENT) / sizeof (char *)) - 1)
 
 static_assert (QFILE_SORT_NK_MAX_SIZE + SORT_NK_PFX_SIZE < SORT_NK_LEN_LONGER, "len must fit in UINT8");
-static_assert (SORT_NK_SPAN_MAX + SORT_OVC_VALUE_BYTES <= 0xFF,
-	       "the offset of an offset-value code must fit in 8 bits");
+static_assert (SORT_NK_SPAN_MAX <= SORT_OVC_MAX_OFF + 1,
+	       "the offset of an exact offset-value code must leave the top byte of the code above that of SORT_OVC_EQUAL");
 
 /* the areas sort_nk_wide () builds the normalized keys of a group in, kept for the run and grown as needed */
 typedef struct sort_nk_wide SORT_NK_WIDE;
@@ -5130,7 +5141,7 @@ sort_retrieve_longrec (THREAD_ENTRY * thread_p, RECDES * address, RECDES * memor
  * The merges of a sort whose runs carry offset-value codes (sort_param->ovc_on) pick the next record with a tree of
  * losers: node[0] is the input whose head is the smallest, node[1 .. k - 1] the input that lost the match there (the
  * inputs are the leaves k .. 2k - 1, the parent of node n is n / 2), and ovc[] the code of each head against the head
- * it lost to (of the winner: against the record output before it), with rank[] its sort_mt_rank (). When the
+ * it lost to (of the winner: against the record output before it). When the
  * winner's run gives its next record, that record is coded against the record output before it, and so are the losers
  * on the way from its leaf to the top: the codes order them, and keys are compared only where the codes cannot tell. A
  * head that lost keeps its code against the one it lost to (sort_ovc_rebase ()).
@@ -5143,13 +5154,9 @@ struct sort_merge_tree
   THREAD_ENTRY *thread_p;
   int k;			/* inputs */
   int node[SORT_MAX_HALF_FILES];
-  SORT_OVC ovc[SORT_MAX_HALF_FILES];
-  UINT64 rank[SORT_MAX_HALF_FILES];	/* sort_mt_rank () of ovc[], or SORT_MT_RANK_GONE */
+  SORT_OVC ovc[SORT_MAX_HALF_FILES];	/* SORT_OVC_GONE when the run of the input has ended */
   bool gone[SORT_MAX_HALF_FILES];	/* the run of the input has ended */
   bool use_ovc;			/* the records carry codes */
-  bool by_rank;			/* matches are decided on rank[] where they can be (rank[] is kept) */
-  int n_rank;			/* while by_rank: matches decided so of the last ones, and the others */
-  int n_slow;
   bool stream;			/* the winner's records through the end of its page are not greater than the others */
   SORT_OVC stream_ovc;		/* while stream: the code of the winner's head against its head when stream was set */
   RECDES *elem;			/* the heads */
@@ -5167,177 +5174,140 @@ struct sort_merge_tree
   (((t)->elem[i].type == REC_BIGONE) ? &(t)->longrec[i].data : &(t)->elem[i].data)
 
 /*
- * The rank of a code: a code in a form that one integer comparison orders against another coded against the same
- * record, as far as their bytes go:
- *   bits 63-56: 0xFE - off of an exact or unknown code; 0 for SORT_OVC_EQUAL (the smallest), 0xFF when the run of
- *               the head has ended (the greatest)
- *   bits 55-8: the value of an exact code
- *   bit 7: unknown (the rank cannot order it)
- *   bits 2-0: n of an exact code
- * Two ranks that differ in their top byte order as their keys; two exact ones at the same offset order so when the first
- * byte they differ in is one both hold.
- */
-#define SORT_MT_RANK_GONE       (((UINT64) 0xFF) << 56)
-#define SORT_MT_RANK_UNKNOWN    ((UINT64) 0x80)
-#define SORT_MT_RANK_NBYTES(r)  ((int) ((r) & 0x7))
-#define SORT_MT_RANK_VALUE      (SORT_OVC_VALUE_MASK << 8)
-
-static inline UINT64
-sort_mt_rank (SORT_OVC c)
-{
-  int off = SORT_OVC_OFF (c);
-
-  switch (SORT_OVC_KIND (c))
-    {
-    case SORT_OVC_KIND_EXACT:
-      assert (off < 0xFE);
-      return (((UINT64) (0xFE - off)) << 56) | ((c & SORT_OVC_VALUE_MASK) << 8) | (UINT64) SORT_OVC_NBYTES (c);
-    case SORT_OVC_KIND_EQUAL:
-      return 0;
-    default:
-      assert (off < 0xFE);
-      return (((UINT64) (0xFE - off)) << 56) | SORT_MT_RANK_UNKNOWN;
-    }
-}
-
-/* the code of head i */
-static inline void
-sort_mt_set (SORT_MERGE_TREE * t, int i, SORT_OVC c)
-{
-  t->ovc[i] = c;
-  if (t->by_rank)
-    {
-      t->rank[i] = sort_mt_rank (c);
-    }
-}
-
-/* matches of a merge sort_mt_play () counts before it sees whether their ranks decide them often enough to be kept */
-#define SORT_MT_RANK_PROBE      4096
-
-/*
- * sort_mt_play_slow () - the match of two heads coded against the same record, when their ranks cannot tell
+ * sort_mt_keys () - the match of two heads coded against the same record that their codes cannot tell
  *   return: the winner; the loser is coded against it
- *   by_rank(in): t->by_rank (the rank of the loser is kept)
  */
 static SORT_MT_INLINE int
-sort_mt_play_slow (SORT_MERGE_TREE * t, int a, int b, bool by_rank)
+sort_mt_keys (SORT_MERGE_TREE * t, int a, int b)
 {
   int c, winner, loser;
-  bool equal = false;
-  SORT_OVC ca = t->ovc[a], cb = t->ovc[b];
 
   if (t->gone[a] || t->gone[b])
     {
+      /* against a head that is not unknown would have been told */
       return t->gone[a] ? b : a;
     }
-  c = sort_ovc_cmp (ca, cb);
+  c = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
   if (c == 0)
     {
-      c = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
-      equal = (c == 0);
+      /* equal keys: the one coded SORT_OVC_EQUAL wins, so that the record output next is not taken for a new key */
+      c = (t->ovc[a] <= t->ovc[b]) ? -1 : 1;
+      winner = (c < 0) ? a : b;
+      loser = (c < 0) ? b : a;
+      t->ovc[loser] = SORT_OVC_EQUAL;
+      return winner;
     }
-#if !defined(NDEBUG)
-  else
-    {
-      /* the codes order the two as their keys do */
-      int k = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
-      bool both_equal = (SORT_OVC_KIND (ca) == SORT_OVC_KIND_EQUAL && SORT_OVC_KIND (cb) == SORT_OVC_KIND_EQUAL);
-      bool long_rec = (t->elem[a].type == REC_BIGONE || t->elem[b].type == REC_BIGONE);
-      SORTKEY_INFO *key_info = qfile_sort_nk_key_info (t->cmp, t->cmp_arg);
-
-      /* (a long record carries no code, so one equal to the record before it is not coded SORT_OVC_EQUAL; a
-       * comparator that failed, as for an interpolation key, returns 0 with its error) */
-      assert ((key_info != NULL && key_info->error != NO_ERROR)
-	      || ((k == 0) ? (both_equal || long_rec) : (!both_equal && (k < 0) == (c < 0))));
-    }
-#endif
-  winner = (c <= 0) ? a : b;
-  loser = (c <= 0) ? b : a;
-  t->ovc[loser] = sort_ovc_rebase (t->ovc[loser], t->ovc[winner], equal);
-  if (by_rank)
-    {
-      t->rank[loser] = sort_mt_rank (t->ovc[loser]);
-    }
+  winner = (c < 0) ? a : b;
+  loser = (c < 0) ? b : a;
+  t->ovc[loser] = sort_ovc_rebase (t->ovc[loser], t->ovc[winner], false);
   return winner;
 }
 
 /*
- * sort_mt_play () - the match of two heads coded against the same record: decided on their ranks when they tell (the
- *   loser is then coded against the winner from its rank alone), else by sort_mt_play_slow ()
+ * sort_mt_tie () - the match of two heads with the same code (not SORT_OVC_EQUAL), on their keys
+ *   return: the winner; the loser is coded against it: equal, or unknown past the bytes the code holds (as
+ *   sort_ovc_rebase () codes it)
+ */
+static SORT_MT_INLINE int
+sort_mt_tie (SORT_MERGE_TREE * t, int a, int b)
+{
+  SORT_OVC r = t->ovc[a];
+  int c, loser;
+
+  assert (r == t->ovc[b] && r != SORT_OVC_EQUAL && r != SORT_OVC_GONE && !t->gone[a] && !t->gone[b]);
+  c = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
+  loser = (c <= 0) ? b : a;
+  if (c == 0)
+    {
+      t->ovc[loser] = SORT_OVC_EQUAL;
+    }
+  else if (!(r & SORT_OVC_UNKNOWN_BIT))
+    {
+      t->ovc[loser] = SORT_OVC_UNKNOWN (SORT_OVC_OFF (r) + SORT_OVC_NBYTES (r));
+    }
+  assert (c == 0 || t->ovc[loser] == sort_ovc_rebase (r, r, false));
+  return (c <= 0) ? a : b;
+}
+
+/*
+ * sort_mt_play () - the match of two heads coded against the same record: decided on their codes when they tell
+ *   (sort_ovc_cmp (); the loser is then coded against the winner from its code alone), else on their keys
  *   return: the winner
  */
 static inline int
 sort_mt_play (SORT_MERGE_TREE * t, int a, int b)
 {
-  UINT64 ra, rb, x, r, top, val;
-  int i, d, n, w, l;
+  SORT_OVC ra = t->ovc[a], rb = t->ovc[b], r, x = ra ^ rb;
+  int i, d, w, l;
 
-  assert (t->by_rank);
-  ra = t->rank[a];
-  rb = t->rank[b];
-  x = ra ^ rb;
-  if (((ra | rb) & SORT_MT_RANK_UNKNOWN) == 0 && x != 0)
+  if (x == 0)
     {
-      /* the byte of the ranks they differ in first: 0 the offsets (or kinds), 1 .. 6 the bytes of the values */
+      if (ra == SORT_OVC_EQUAL || ra == SORT_OVC_GONE)
+	{
+	  /* both equal to the record (the one that loses stays so against the winner), or both runs ended */
+	  return a;
+	}
+      return sort_mt_tie (t, a, b);
+    }
 #if defined(__GNUC__)
-      i = __builtin_clzll (x) >> 3;
+  i = __builtin_clzll (x) >> 3;
 #else
-      for (i = 0; !(x & (((UINT64) 0xFF) << (56 - 8 * i))); i++)
-	{
-	  ;
-	}
-#endif
-      if (i == 0 || (i <= SORT_MT_RANK_NBYTES (ra) && i <= SORT_MT_RANK_NBYTES (rb)))
-	{
-#if !defined(NDEBUG)
-	  if (!t->gone[a] && !t->gone[b])
-	    {
-	      SORTKEY_INFO *key_info = qfile_sort_nk_key_info (t->cmp, t->cmp_arg);
-	      int k = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
-
-	      assert ((key_info != NULL && key_info->error != NO_ERROR) || (k != 0 && (k < 0) == (ra < rb))
-		      || (k == 0 && (t->elem[a].type == REC_BIGONE || t->elem[b].type == REC_BIGONE)));
-	    }
-#endif
-	  if (ra < rb)
-	    {
-	      w = a;
-	      l = b;
-	      r = rb;
-	    }
-	  else
-	    {
-	      w = b;
-	      l = a;
-	      r = ra;
-	    }
-	  if (i > 0)
-	    {
-	      /* two exact codes at the same offset: the loser is greater from byte i - 1 of its value on (one both
-	       * hold) */
-	      d = i - 1;
-	      top = (r >> 56) - d;
-	      val = ((r & SORT_MT_RANK_VALUE) << (8 * d)) & SORT_MT_RANK_VALUE;
-	      n = (int) (r & 0x7) - d;
-	      assert (n > 0);
-	      t->rank[l] = (top << 56) | val | (UINT64) n;
-	      t->ovc[l] = SORT_OVC_MAKE (SORT_OVC_OFF (t->ovc[l]) + d, n, t->ovc[l] << (8 * d));
-	      assert (t->rank[l] == sort_mt_rank (t->ovc[l]));
-	    }
-	  /* else the loser is greater than the record where the winner is equal to it (or the winner is the record):
-	   * its code stands */
-	  t->n_rank++;
-	  return w;
-	}
-    }
-  else if (x == 0 && (ra == 0 || ra == SORT_MT_RANK_GONE))
+  for (i = 0; !(x & (((UINT64) 0xFF) << (56 - 8 * i))); i++)
     {
-      /* both equal to the record (the one that loses stays so against the winner), or both runs ended */
-      t->n_rank++;
-      return a;
+      ;
     }
-  t->n_slow++;
-  return sort_mt_play_slow (t, a, b, true);
+#endif
+  if (i == 0)
+    {
+      if (MAX (ra, rb) & SORT_OVC_UNKNOWN_BIT)
+	{
+	  /* (against SORT_OVC_EQUAL too: a head equal to the record must be coded so, or a merge that drops duplicates
+	   * would output it) */
+	  return sort_mt_keys (t, a, b);
+	}
+    }
+  else if (((ra | rb) & SORT_OVC_UNKNOWN_BIT) || i > SORT_OVC_NBYTES (ra) || i > SORT_OVC_NBYTES (rb))
+    {
+      return sort_mt_keys (t, a, b);
+    }
+#if !defined(NDEBUG)
+  if (!t->gone[a] && !t->gone[b])
+    {
+      /* the codes order the two as their keys do (a long record carries no code, so one equal to the record before
+       * it is not coded SORT_OVC_EQUAL; a comparator that failed, as for an interpolation key, returns 0 with its
+       * error) */
+      SORTKEY_INFO *key_info = qfile_sort_nk_key_info (t->cmp, t->cmp_arg);
+      int k = (*t->cmp) (SORT_MT_DATA (t, a), SORT_MT_DATA (t, b), t->cmp_arg);
+      bool both_equal = (ra == SORT_OVC_EQUAL && rb == SORT_OVC_EQUAL);
+      bool long_rec = (t->elem[a].type == REC_BIGONE || t->elem[b].type == REC_BIGONE);
+
+      assert ((key_info != NULL && key_info->error != NO_ERROR)
+	      || ((k == 0) ? (both_equal || long_rec) : (!both_equal && (k < 0) == (ra < rb))));
+    }
+#endif
+  if (ra < rb)
+    {
+      w = a;
+      l = b;
+      r = rb;
+    }
+  else
+    {
+      w = b;
+      l = a;
+      r = ra;
+    }
+  if (i > 1)
+    {
+      /* two exact codes at the same offset that differ in byte i - 1 of their values: the loser is coded from there
+       * against the winner (sort_ovc_rebase ()) */
+      d = i - 1;
+      t->ovc[l] = SORT_OVC_MAKE (SORT_OVC_OFF (r) + d, SORT_OVC_NBYTES (r) - d, SORT_OVC_VALUE (r) << (8 * d));
+      assert (t->ovc[l] == sort_ovc_rebase (r, (w == a) ? ra : rb, false));
+    }
+  /* else the loser is greater than the record where the winner is equal to it (or the winner is the record, or they
+   * differ in the first byte of their values): its code stands */
+  return w;
 }
 
 /*
@@ -5422,14 +5392,11 @@ sort_mt_init (SORT_MERGE_TREE * t, int k)
   assert (k >= 1 && k <= SORT_MAX_HALF_FILES);
   t->k = k;
   t->stream = false;
-  t->by_rank = true;
-  t->n_rank = 0;
-  t->n_slow = 0;
   for (i = 0; i < k; i++)
     {
       /* the first record of a run is coded against an empty key, as the other first records are (or unknown) */
       c = t->use_ovc ? sort_ovc_get (&t->elem[i]) : SORT_OVC_UNKNOWN (0);
-      sort_mt_set (t, i, (c & SORT_OVC_FIRST) ? (c & ~SORT_OVC_FIRST) : SORT_OVC_UNKNOWN (0));
+      t->ovc[i] = (c & SORT_OVC_FIRST) ? (c & ~SORT_OVC_FIRST) : SORT_OVC_UNKNOWN (0);
       t->gone[i] = false;
       win[k + i] = i;
     }
@@ -5473,10 +5440,10 @@ sort_mt_stream_end (SORT_MERGE_TREE * t)
 	{
 	  /* the check of the page said otherwise */
 	  assert (false);
-	  sort_mt_set (t, l, SORT_OVC_UNKNOWN (0));
+	  t->ovc[l] = SORT_OVC_UNKNOWN (0);
 	  continue;
 	}
-      sort_mt_set (t, l, sort_ovc_rebase (t->ovc[l], t->stream_ovc, equal));
+      t->ovc[l] = sort_ovc_rebase (t->ovc[l], t->stream_ovc, equal);
     }
 }
 
@@ -5494,7 +5461,7 @@ sort_mt_next (SORT_MERGE_TREE * t, bool ended)
     {
       assert (!t->stream);
       t->gone[w] = true;
-      t->rank[w] = SORT_MT_RANK_GONE;
+      t->ovc[w] = SORT_OVC_GONE;
     }
   else
     {
@@ -5507,41 +5474,20 @@ sort_mt_next (SORT_MERGE_TREE * t, bool ended)
       if (t->stream)
 	{
 	  /* not greater than the others, as the head when stream was set */
-	  sort_mt_set (t, w, c);
+	  t->ovc[w] = c;
 	  t->stream_ovc = sort_ovc_compose (t->stream_ovc, c);
 	  return NO_ERROR;
 	}
-      sort_mt_set (t, w, c);
+      t->ovc[w] = c;
     }
-  if (t->by_rank)
+  for (cand = w, n = (w + t->k) >> 1; n > 0; n >>= 1)
     {
-      for (cand = w, n = (w + t->k) >> 1; n > 0; n >>= 1)
-	{
-	  l = t->node[n];
-	  x = sort_mt_play (t, cand, l);
-	  t->node[n] = (x == cand) ? l : cand;
-	  cand = x;
-	}
-    }
-  else
-    {
-      for (cand = w, n = (w + t->k) >> 1; n > 0; n >>= 1)
-	{
-	  l = t->node[n];
-	  x = sort_mt_play_slow (t, cand, l, false);
-	  t->node[n] = (x == cand) ? l : cand;
-	  cand = x;
-	}
+      l = t->node[n];
+      x = sort_mt_play (t, cand, l);
+      t->node[n] = (x == cand) ? l : cand;
+      cand = x;
     }
   t->node[0] = cand;
-  if (t->by_rank && t->n_rank + t->n_slow >= SORT_MT_RANK_PROBE)
-    {
-      /* keys whose codes rarely decide (texts that share their first bytes): the matches go as sort_mt_play_slow ()
-       * plays them, without the ranks, for the rest of the merge */
-      t->by_rank = (t->n_slow <= 4 * t->n_rank);
-      t->n_rank = 0;
-      t->n_slow = 0;
-    }
   if (t->act_slot[cand] != 0)
     {
       /* not the first record of its page */
