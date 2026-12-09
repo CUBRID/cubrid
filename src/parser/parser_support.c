@@ -13647,6 +13647,57 @@ pt_dblink_find_remote_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, 
 }
 
 /*
+ * pt_dblink_find_remote_table () - walk pre: set *arg when a spec names a table of a remote server, as
+ *   <table>@<server> or by a synonym of one. A synonym is still a local name here: the rewrite turns it into
+ *   the remote table.
+ */
+static PT_NODE *
+pt_dblink_find_remote_table (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+  char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  PT_NODE *name;
+  MOP synonym_mop;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->node_type != PT_SPEC)
+    {
+      return node;
+    }
+
+  name = node->info.spec.entity_name;
+  if (node->info.spec.remote_server_name != NULL)
+    {
+      *found = true;
+    }
+  else if (name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
+	   && name->info.name.original[0] != '\0')
+    {
+      synonym_mop = db_find_synonym (name->info.name.original);
+      if (synonym_mop == NULL)
+	{
+	  if (er_errid () == ER_SYNONYM_NOT_EXIST)
+	    {
+	      er_clear ();
+	    }
+	}
+      else if (db_get_synonym_target_name (synonym_mop, target_name, DB_MAX_IDENTIFIER_LENGTH) != NULL
+	       && strchr (target_name, '@') != NULL)
+	{
+	  *found = true;
+	}
+    }
+
+  if (*found)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
  * pt_dblink_dml_target_range_name () - name the DML target can be qualified with: its alias when one is
  *   declared, otherwise the table name (declaring an alias replaces the table name as the correlation name).
  */
@@ -14274,6 +14325,15 @@ pt_convert_dblink_delete_query (PARSER_CONTEXT * parser, PT_NODE * node, SERVER_
 
 	  if (a_name)
 	    {
+	      /* A synonym of a remote table named with its owner in one name, [<owner>.<synonym>]: the alias
+	       * pt_convert_dblink_synonym () gave the table is the synonym without the owner. */
+	      if (t_name && spec->info.spec.remote_server_name && strchr (t_name, '.') != NULL
+		  && strcmp (a_name, pt_get_name_with_qualifier_removed (t_name)) == 0)
+		{
+		  target->info.name.original = a_name;
+		  t_name = a_name;
+		}
+
 	      /* checking alias for remote/local table */
 	      if ((t_name && strcmp (a_name, t_name) == 0) || ((r_name && strcmp (a_name, r_name) == 0)))
 		{
@@ -15012,7 +15072,7 @@ pt_rewrite_for_dblink (PARSER_CONTEXT * parser, PT_NODE * stmt)
 	  return;
 	}
 
-      parser_walk_tree (parser, stmt, pt_dblink_find_remote_spec, &has_remote_spec, NULL, NULL);
+      parser_walk_tree (parser, stmt, pt_dblink_find_remote_table, &has_remote_spec, NULL, NULL);
       if (!has_remote_spec)
 	{
 	  return;
@@ -16221,7 +16281,14 @@ struct pt_trigger_text_info
   int base;			/* position of the text in the parse buffer */
   bool resolved;		/* the names are resolved, and the owner of a table is that of the class found */
   PT_NODE *remote_name;		/* the name of a table of a remote server, which has no owner here */
+  struct pt_trigger_text_remote *remote_names;	/* where the text names a table of a remote server */
   struct pt_trigger_text_cte *cte_names;	/* the common table expressions, whose names have no owner */
+};
+
+struct pt_trigger_text_remote
+{
+  int buffer_pos;		/* end of the name in the parse buffer */
+  struct pt_trigger_text_remote *next;
 };
 
 struct pt_trigger_text_cte
@@ -16407,6 +16474,150 @@ pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO 
 			   (int) strlen (downcase_owner), name);
 }
 
+/*
+ * pt_trigger_text_remote_name () - the name of the table of a remote server the node is of, or NULL
+ *   node(in): a spec of <table>@<server>, or the DBLINK table a query that reads one is rewritten into
+ */
+static PT_NODE *
+pt_trigger_text_remote_name (PT_NODE * node)
+{
+  PT_NODE *name = NULL;
+
+  if (node->node_type == PT_SPEC && node->info.spec.remote_server_name != NULL)
+    {
+      name = node->info.spec.entity_name;
+    }
+  else if (node->node_type == PT_DBLINK_TABLE && node->info.dblink_table.is_name)
+    {
+      name = node->info.dblink_table.qstr;
+    }
+
+  return (name != NULL && name->node_type == PT_NAME) ? name : NULL;
+}
+
+static PT_NODE *
+pt_trigger_text_remote_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_TRIGGER_TEXT_INFO *info = (PT_TRIGGER_TEXT_INFO *) arg;
+  PT_NODE *name = pt_trigger_text_remote_name (node);
+
+  if (name != NULL && name->buffer_pos >= 0)
+    {
+      struct pt_trigger_text_remote *remote =
+	(struct pt_trigger_text_remote *) parser_alloc (parser, sizeof (struct pt_trigger_text_remote));
+
+      if (remote == NULL)
+	{
+	  info->list.failed = true;
+	  *continue_walk = PT_STOP_WALK;
+	}
+      else
+	{
+	  remote->buffer_pos = name->buffer_pos;
+	  remote->next = info->remote_names;
+	  info->remote_names = remote;
+	}
+    }
+
+  return node;
+}
+
+/*
+ * pt_trigger_text_is_remote_name () - check if the name that ends at the position is that of a table of a
+ *                                     remote server, or of a synonym of one
+ */
+static bool
+pt_trigger_text_is_remote_name (const PT_TRIGGER_TEXT_INFO * info, int buffer_pos)
+{
+  const struct pt_trigger_text_remote *remote;
+
+  for (remote = info->remote_names; remote != NULL; remote = remote->next)
+    {
+      if (remote->buffer_pos == buffer_pos)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_trigger_text_qualify_remote_synonym () - write the synonym a table of a remote server is named by
+ *                                             as [<owner>.<synonym>]
+ *   buffer_pos(in): end of the name in the parse buffer
+ *
+ * Note: the rewrite for DBLink puts the table in the place of the synonym, so the tree no longer has the
+ *       name the text has. The text names the table itself when '@' follows the name.
+ */
+static void
+pt_trigger_text_qualify_remote_synonym (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO * info, int buffer_pos)
+{
+  PT_STATIC_SQL_EDIT_LIST *list = &info->list;
+  const PT_STATIC_SQL_TOKEN *token;
+  char written[DB_MAX_IDENTIFIER_LENGTH], unique_name[DB_MAX_IDENTIFIER_LENGTH];
+  int i, k, first, start, end, len;
+
+  i = (buffer_pos < 0) ? -1 : pt_static_sql_token_ending_at (list, buffer_pos - info->base);
+  if (i < 0 || list->tokens[i].kind == PT_SS_TOKEN_PUNCT)
+    {
+      list->failed = true;
+      return;
+    }
+
+  if (pt_static_sql_token_is (list, i + 1, '@'))
+    {
+      /* <table>@<server> */
+      return;
+    }
+
+  /* <synonym>, <owner>.<synonym> or [<owner>.<synonym>] */
+  first = (pt_static_sql_token_is (list, i - 1, '.') && i >= 2
+	   && list->tokens[i - 2].kind != PT_SS_TOKEN_PUNCT) ? i - 2 : i;
+  len = 0;
+  for (k = first; k <= i; k += 2)
+    {
+      token = &list->tokens[k];
+      start = token->start;
+      end = token->end;
+      if (token->kind == PT_SS_TOKEN_QUOTED)
+	{
+	  start++;
+	  end--;
+	}
+      if (end <= start || len + (end - start) + 2 > (int) sizeof (written))
+	{
+	  list->failed = true;
+	  return;
+	}
+      if (k > first)
+	{
+	  written[len++] = '.';
+	}
+      memcpy (written + len, list->text + start, end - start);
+      len += end - start;
+    }
+  written[len] = '\0';
+
+  if (strchr (written, '.') != strrchr (written, '.')
+      || sm_user_specified_name (written, unique_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+    {
+      er_clear ();
+      list->failed = true;
+      return;
+    }
+
+  if (db_find_synonym (unique_name) == NULL)
+    {
+      /* not what the text names */
+      er_clear ();
+      list->failed = true;
+      return;
+    }
+
+  pt_trigger_text_qualify_name (parser, info, buffer_pos, unique_name);
+}
+
 static PT_NODE *
 pt_trigger_text_cte_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
@@ -16474,6 +16685,11 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
     case PT_DBLINK_TABLE:
     case PT_DBLINK_TABLE_DML:
       /* the names of a remote server */
+      name = pt_trigger_text_remote_name (node);
+      if (name != NULL && !info->resolved)
+	{
+	  pt_trigger_text_qualify_remote_synonym (parser, info, name->buffer_pos);
+	}
       *continue_walk = PT_LIST_WALK;
       break;
 
@@ -16486,6 +16702,10 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       if (node->info.spec.remote_server_name != NULL)
 	{
 	  info->remote_name = name;
+	  if (!info->resolved)
+	    {
+	      pt_trigger_text_qualify_remote_synonym (parser, info, name->buffer_pos);
+	    }
 	}
       else if (info->resolved && node->info.spec.flat_entity_list != NULL
 	       && node->info.spec.flat_entity_list->node_type == PT_NAME
@@ -16498,7 +16718,8 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 
     case PT_NAME:
       /* the names pt_set_user_specified_name () gives an owner */
-      if (!info->resolved && node != info->remote_name && node->info.name.original != NULL
+      if (!info->resolved && node != info->remote_name && !pt_trigger_text_is_remote_name (info, node->buffer_pos)
+	  && node->info.name.original != NULL
 	  && (PT_NAME_INFO_IS_FLAGED (node, PT_NAME_INFO_USER_SPECIFIED)
 	      || node->info.name.meta_class == PT_META_CLASS)
 	  && !pt_trigger_text_is_cte_name (info, node->info.name.original))
@@ -16609,6 +16830,11 @@ pt_trigger_text_as_written (PARSER_CONTEXT * parser, PT_NODE * tree, const char 
     }
 
   (void) parser_walk_tree (parser, tree, pt_trigger_text_cte_names_pre, &info, NULL, NULL);
+  if (!resolved)
+    {
+      /* a name the rewrite for DBLink copied is found in the text once, as the remote table it names */
+      (void) parser_walk_tree (parser, tree, pt_trigger_text_remote_names_pre, &info, NULL, NULL);
+    }
   (void) parser_walk_tree (parser, tree, pt_trigger_text_names_pre, &info, NULL, NULL);
 
   if (info.list.failed)
