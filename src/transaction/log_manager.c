@@ -11857,6 +11857,25 @@ error:
   return error;
 }
 
+#if !defined (NDEBUG)
+/*
+ * cdc_producer_fi_hold () - let a test hold the CDC producer right before it locks to wait, the point where a
+ *                           preempted producer used to lose a wakeup (CBRD-28515)
+ */
+static void
+cdc_producer_fi_hold (cubthread::entry * thread_p, FI_TEST_CODE code)
+{
+  if (FI_INSERTED (code))
+    {
+      int hold_seconds = 10;
+
+      _er_log_debug (ARG_FILE_LINE, "CDC: fault injection %d holds the producer for %d seconds\n", (int) code,
+		     hold_seconds);
+      (void) FI_TEST_ARG (thread_p, code, &hold_seconds, FI_INIT_STATE);
+    }
+}
+#endif /* !NDEBUG */
+
 static void
 cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 {
@@ -11883,6 +11902,9 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	   * under the same lock, so a wakeup sent between the request check above and the wait cannot be lost.
 	   * WAIT is published again on every round because the waker sets the state to RUN, and a new pause
 	   * request may arrive before this thread runs again. */
+#if !defined (NDEBUG)
+	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_PAUSE_WAIT_HOLD);
+#endif /* !NDEBUG */
 	  pthread_mutex_lock (&cdc_Gl.producer.lock);
 	  while (cdc_Gl.producer.request == CDC_REQUEST_PRODUCER_TO_WAIT)
 	    {
@@ -11906,6 +11928,9 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	   * consumer wakes the producer only after it sees the pause (TO_WAIT) set here, and the wakeup bumps the
 	   * sequence under the same lock, so it comes after the sequence was taken and cannot be lost even when it
 	   * comes before pthread_cond_wait (). */
+#if !defined (NDEBUG)
+	  cdc_producer_fi_hold (&thread_ref, FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD);
+#endif /* !NDEBUG */
 	  pthread_mutex_lock (&cdc_Gl.producer.lock);
 	  wakeup_seq = cdc_Gl.producer.wakeup_seq;
 	  cdc_Gl.producer.state = CDC_PRODUCER_STATE_WAIT;

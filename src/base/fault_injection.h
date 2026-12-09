@@ -126,6 +126,12 @@ typedef enum
 							 * notification consumer defers its block, and a reclaim
 							 * postpone stops the server */
 
+  /* CDC */
+  FI_TEST_CDC_PRODUCER_PAUSE_WAIT_HOLD = 1100000,	/* hold the CDC producer right before it locks to wait in its
+							 * pause branch */
+  FI_TEST_CDC_PRODUCER_QUEUE_FULL_WAIT_HOLD = 1100001,	/* hold the CDC producer right before it locks to wait in
+							 * its queue-full branch */
+
   /* etc .... */
 
 } FI_TEST_CODE;
