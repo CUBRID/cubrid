@@ -185,25 +185,6 @@ namespace cubload
     g_wp_condvar.wait (ulock, pred);
   }
 
-  /*
-   * worker_manager_interrupt_session_of_tran () - interrupt the load session one of whose workers runs the
-   *                                               transaction trid at tran_index
-   *   return: true if there is one
-   */
-  bool
-  worker_manager_interrupt_session_of_tran (int tran_index, TRANID trid)
-  {
-    std::unique_lock<std::mutex> ulock (g_wp_mutex);
-    for (auto &it : g_active_sessions)
-      {
-	if (it->interrupt_if_tran (tran_index, trid))
-	  {
-	    return true;
-	  }
-      }
-    return false;
-  }
-
   void
   worker_manager_get_stats (UINT64 *stats_out)
   {

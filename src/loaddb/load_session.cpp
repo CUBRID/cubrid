@@ -449,35 +449,6 @@ namespace cubload
     notify_waiting_threads ();
   }
 
-  /*
-   * interrupt_if_tran () - interrupt the session if one of its workers runs the transaction trid at tran_index
-   *   return: true if the session was interrupted
-   *
-   * NOTE: a worker gives its transaction index back only after it leaves m_tran_indexes, under m_mutex. While the
-   *       index is in the set under m_mutex, the transaction at it is the one of the worker: comparing its trid tells
-   *       whether it is still the one the caller chose, and not one of a worker of this session that took the index
-   *       after the transaction the caller chose has ended.
-   */
-  bool
-  session::interrupt_if_tran (int tran_index, TRANID trid)
-  {
-    cubthread::entry *thread_p = &cubthread::get_entry ();
-    std::unique_lock<std::mutex> ulock (m_mutex);
-    if (m_tran_indexes.find (tran_index) == m_tran_indexes.end ()
-	|| log_Gl.trantable.all_tdes[tran_index]->trid != trid)
-      {
-	return false;
-      }
-    for (auto &it : m_tran_indexes)
-      {
-	(void) logtb_set_tran_index_interrupt (thread_p, it, true);
-      }
-    fail (true);
-    ulock.unlock ();
-    notify_waiting_threads ();
-    return true;
-  }
-
   void
   session::stats_update_rows_committed (int64_t rows_committed)
   {

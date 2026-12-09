@@ -68,7 +68,6 @@
 #include "dbtype.h"
 #include "authenticate_password.hpp"
 #if defined (SERVER_MODE)
-#include "load_worker_manager.hpp"
 #include "server_support.h"
 #endif // SERVER_MODE
 #include "string_buffer.hpp"
@@ -5189,9 +5188,9 @@ logtb_find_tran_of_oldest_mvccid (THREAD_ENTRY * thread_p, TRANID * trid, MVCCID
  *   tran_index(in):
  *   trid(in): the transaction that was found at the index
  *   names(out): its client. names->can_abort tells whether the server may abort it: only an active transaction of
- *               an ordinary client (BOOT_NORMAL_CLIENT_TYPE, loaddb included). A prepared (2PC) transaction waits
- *               for its coordinator; the replication clients and the administration utilities (unloaddb, checkdb,
- *               ...) are not to be disconnected by a log retention limit.
+ *               an ordinary client (BOOT_NORMAL_CLIENT_TYPE but loaddb). A prepared (2PC) transaction waits for its
+ *               coordinator; the replication clients and the utilities (loaddb, unloaddb, checkdb, ...) are not to be
+ *               disconnected by a log retention limit. A loaddb worker has no connection of its own to shut down.
  *
  * NOTE: the names are copied under the transaction table lock. It keeps a client that leaves, and the next one that
  *       registers at the index, from changing them meanwhile. It does not keep the client from changing its own
@@ -5219,7 +5218,8 @@ logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_ind
       strncpy_bufsize (names->program_name, tdes->client.get_program_name ());
       names->process_id = tdes->client.process_id;
       names->client_id = tdes->client_id;
-      names->can_abort = (tdes->state == TRAN_ACTIVE && BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type));
+      names->can_abort = (tdes->state == TRAN_ACTIVE && BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type)
+			  && tdes->client.client_type != DB_CLIENT_TYPE_LOADDB_UTILITY);
       found = true;
     }
 
@@ -5243,11 +5243,7 @@ logtb_get_client_of_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_ind
  *       table lock, which a client that leaves the index and the next one that takes it need in write mode: the
  *       interrupt never reaches a newcomer. The connection is shut down only if it is the one of the client that was
  *       seen, and without waiting for it to close: nothing here needs it closed, and the wait would keep new
- *       connections out. What is not excluded is the same client ending the transaction at this very moment: its
- *       connection is closed all the same.
- *       A transaction of a loaddb worker runs on the connection of the loaddb session and has none at its own index.
- *       The worker may be waiting for the batch before it to commit, which no interrupt ends: the whole load session
- *       is interrupted, as loaddb does when a batch fails, and the session is left connected.
+ *       connections out.
  */
 bool
 logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRANID trid,
@@ -5272,13 +5268,7 @@ logtb_abort_tran_holding_archives (THREAD_ENTRY * thread_p, int tran_index, TRAN
 
   TR_TABLE_CS_EXIT (thread_p);
 
-  if (css_shutdown_conn_by_tran_index_and_client_id (tran_index, names->client_id, 0) == NO_ERROR)
-    {
-      return true;
-    }
-
-  /* no connection of the client is at the index: the transaction is told to abort if it is a loaddb worker */
-  return cubload::worker_manager_interrupt_session_of_tran (tran_index, trid);
+  return css_shutdown_conn_by_tran_index (tran_index, names->client_id, 0) == NO_ERROR;
 }
 #endif /* SERVER_MODE */
 
@@ -6521,7 +6511,7 @@ logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index)
   logtb_set_tran_index_interrupt (thread_p, tran_index, true);
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CONN_SHUTDOWN, 0);
 #if defined (SERVER_MODE)
-  css_shutdown_conn_by_tran_index (tran_index, LOGTB_RETRY_SLAM_MAX_TIMES);
+  css_shutdown_conn_by_tran_index (tran_index, -1, LOGTB_RETRY_SLAM_MAX_TIMES);
 #endif // SERVER_MODE
 }
 
@@ -6707,7 +6697,7 @@ xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_index, bool int
 	    }
 	}
 
-      if (css_shutdown_conn_by_tran_index (tran_index, LOGTB_RETRY_SLAM_MAX_TIMES) != NO_ERROR)
+      if (css_shutdown_conn_by_tran_index (tran_index, -1, LOGTB_RETRY_SLAM_MAX_TIMES) != NO_ERROR)
 	{
 	  return ER_FAILED;
 	}

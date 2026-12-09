@@ -5891,8 +5891,8 @@ SYSPRM_PARAM prm_Def[] = {
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
   /* the size the log archives may take on disk. Past it, the transaction that keeps archives beyond log_max_archives
-   * from being removed, for its rollback or because vacuum waits for its snapshot, is aborted by the server; when no
-   * transaction is what keeps them, it is only reported. 0 (the default) is no limit. Changeable on-line. */
+   * from being removed, for its rollback or because vacuum waits for its snapshot, is aborted by the server, if it is
+   * one that may be aborted. 0 (the default) is no limit. Changeable on-line. */
   {PRM_ID_LOG_ARCHIVE_MAX_TOTAL_SIZE,
    PRM_NAME_LOG_ARCHIVE_MAX_TOTAL_SIZE,
    (PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_SIZE_UNIT),

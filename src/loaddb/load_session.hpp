@@ -27,7 +27,6 @@
 #include "load_class_registry.hpp"
 #include "load_common.hpp"
 #include "load_error_handler.hpp"
-#include "storage_common.h"
 #include "thread_entry_task.hpp"
 #include "utility.h"
 
@@ -111,7 +110,6 @@ namespace cubload
       void fail (bool has_lock = false);
       bool is_failed ();
       void interrupt ();
-      bool interrupt_if_tran (int tran_index, TRANID trid);
 
       void fetch_status (load_status &status, bool has_lock = false);
 
