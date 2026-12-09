@@ -43,7 +43,7 @@
    | PT_HINT_NO_INDEX_LS | PT_HINT_NO_ELIMINATE_JOIN | PT_HINT_NO_PUSH_PRED | PT_HINT_NO_PARALLEL_SCAN \
    | PT_HINT_NO_PARALLEL_SUBQUERY | PT_HINT_NO_PARALLEL_HASH_JOIN | PT_HINT_DBLINK_NO_PUSH_DOWN_SUBQ \
    | PT_HINT_SELECT_BTREE_NODE_INFO | PT_HINT_SELECT_RECORD_INFO | PT_HINT_SELECT_PAGE_INFO \
-   | PT_HINT_SELECT_KEY_INFO)
+   | PT_HINT_SELECT_KEY_INFO | PT_HINT_ROW_SNAPSHOT | PT_HINT_NO_ROW_SNAPSHOT)
 
 static bool qo_is_unnestable_subquery (PARSER_CONTEXT * parser, PT_NODE * subq, PT_HINT_ENUM outer_hint,
 				       bool require_where);
@@ -52,9 +52,12 @@ static void qo_move_spec_hint (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE 
 static bool qo_operand_is_non_null (PARSER_CONTEXT * parser, PT_NODE * operand, PT_NODE * spec_list, PT_NODE * where);
 static bool qo_check_eq_term_on_column (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * spec, const char *col_name);
 static bool qo_is_unique_semi_inner (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * spec);
+static PT_NODE *qo_rewrite_subquery_as_derived (PARSER_CONTEXT * parser, PT_NODE * cnf_node);
 static bool qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node,
 				       QO_UNNEST_INFO * info);
 static PT_NODE *qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_INFO * info, int *idx);
+static bool qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node,
+				     QO_UNNEST_INFO * info);
 
 
 /*
@@ -75,7 +78,8 @@ static PT_NODE *qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
  * A subquery over several tables is wrapped into a derived table instead (CBRD-27376): the conjuncts naming
  * the enclosing query leave its WHERE for the new spec's ON, reading the inner columns through the derived
  * table's select list, and the rest stays inside with the tables, their join order and their hints.  The
- * derived table runs once, before the enclosing query.
+ * derived table runs once, before the enclosing query.  A subquery that costs far less run for each outer row
+ * than the derived table built and joined is left as it is (qo_check_skip_unnesting (), CBRD-27929).
  *
  * This runs after pt_check_semi_anti_join (), so the joins it builds are never checked there; the
  * direct-join invariant is reused explicitly below instead.
@@ -188,16 +192,10 @@ qo_is_unnestable_subquery (PARSER_CONTEXT * parser, PT_NODE * subq, PT_HINT_ENUM
 
   /* USING INDEX travels to the enclosing SELECT when one table moves up. Every named form keeps applying to the spec
    * moving up, but USING INDEX NONE names no table and no index, applies to every table in scope, and lifted out
-   * would silence the outer tables too; reject that one.  A derived table keeps it.  KEYLIMIT is rejected on both
-   * paths: nested, its index scan restarts with each outer row; unnested, the planner may read that index first
-   * and cut its keys once for every outer row */
+   * would silence the outer tables too; reject that one.  A derived table keeps it. */
   for (hint = subq->info.query.q.select.using_index; hint != NULL; hint = hint->next)
     {
       if (inner_spec->next == NULL && hint->info.name.original == NULL && hint->info.name.resolved == NULL)
-	{
-	  return false;
-	}
-      if (hint->info.name.indx_key_limit != NULL)
 	{
 	  return false;
 	}
@@ -284,6 +282,62 @@ qo_operand_is_non_null (PARSER_CONTEXT * parser, PT_NODE * operand, PT_NODE * sp
   attr = db_get_attribute (flat->info.name.db_object, operand->info.name.original);
 
   return (attr != NULL && (db_attribute_is_non_null (attr) || db_attribute_is_primary_key (attr)));
+}
+
+/*
+ * qo_reads_inner_spec () - does one conjunct read a table of the subquery?
+ *   return: bool
+ *   parser(in):
+ *   node(in): a conjunct, or an operand of AND or OR inside one
+ *   inner_spec(in): the FROM list of the subquery
+ */
+static bool
+qo_reads_inner_spec (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * inner_spec)
+{
+  PT_NODE *spec, *save_next;
+  UINTPTR ref;
+
+  save_next = node->next;
+  node->next = NULL;
+  for (spec = inner_spec; spec != NULL; spec = spec->next)
+    {
+      ref = spec->info.spec.id;
+      (void) parser_walk_tree (parser, node, pt_is_spec_referenced, &ref, pt_continue_walk, NULL);
+      if (ref == 0)
+	{
+	  break;
+	}
+    }
+  node->next = save_next;
+
+  return spec != NULL;
+}
+
+/*
+ * qo_factor_implies_outer_part () - does a factor pt_cnf () kept whole imply a condition on the outer tables alone?
+ *   return: true when every disjunct holds a conjunct that reads no table of the subquery
+ *   parser(in):
+ *   node(in): the factor, or an operand of AND or OR inside it
+ *   inner_spec(in): the FROM list of the subquery
+ *
+ * Note: distributing the factor gives that condition as a clause of its own, the disjunction of those
+ *	 conjuncts, and an ANTI JOIN has no place for a conjunct over the outer tables alone.
+ */
+static bool
+qo_factor_implies_outer_part (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * inner_spec)
+{
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_OR))
+    {
+      return (qo_factor_implies_outer_part (parser, node->info.expr.arg1, inner_spec)
+	      && qo_factor_implies_outer_part (parser, node->info.expr.arg2, inner_spec));
+    }
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_AND))
+    {
+      return (qo_factor_implies_outer_part (parser, node->info.expr.arg1, inner_spec)
+	      || qo_factor_implies_outer_part (parser, node->info.expr.arg2, inner_spec));
+    }
+
+  return !qo_reads_inner_spec (parser, node, inner_spec);
 }
 
 /*
@@ -500,6 +554,15 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
 	    {
 	      goto exit;
 	    }
+
+	  /* the same holds for the clause a factor kept whole would give if it were distributed: refused, the
+	   * NOT EXISTS stays a nested subquery, which checks that clause once per outer row before reading a
+	   * row of its own (qo_extract_or_restrictions () derives it there) */
+	  if (PT_IS_EXPR_NODE_WITH_OPERATOR (cnf, PT_OR) && cnf->or_next == NULL
+	      && qo_factor_implies_outer_part (parser, cnf, inner_spec))
+	    {
+	      goto exit;
+	    }
 	}
     }
 
@@ -659,6 +722,93 @@ qo_rewrite_inner_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, QO_UNNEST_
   return spec;
 }
 
+/*
+ * qo_check_skip_unnesting () - whether to leave a subquery over several tables as it is, run for each outer row,
+ *      rather than unnest it into a SEMI / ANTI JOIN with the derived table qo_rewrite_inner_as_derived () would make
+ *      of it (CBRD-27929)
+ *   return: true to leave the conjunct as it is
+ *   parser(in):
+ *   node(in): the enclosing PT_SELECT
+ *   cnf_node(in): the conjunct, unnestable into a derived table
+ *   info(in): the classification qo_conjunct_is_unnestable () made of it, not changed
+ *
+ * Note: both are planned on copies (qo_prefer_correlated_subquery ()): the subquery, with the LIMIT 1 the rewrite
+ *   gives an EXISTS, and the derived table made of another copy.  Left to the rewrite are an IN subquery that is not
+ *   correlated, run once, and a subquery of a correlated query, run again for each row of the query it reads while its
+ *   derived table is built once.
+ */
+static bool
+qo_check_skip_unnesting (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cnf_node, QO_UNNEST_INFO * info)
+{
+  QO_UNNEST_INFO derived_info;
+  PT_NODE *expr, *subq, *derived_spec = NULL;
+  double outer_cardinality;
+  int idx = 0;
+  bool skip_unnesting = false;
+
+  if (info->subq->info.query.correlation_level == 0 || node->info.query.correlation_level != 0)
+    {
+      return false;
+    }
+
+  subq = parser_copy_tree (parser, info->subq);
+  derived_info = *info;
+  derived_info.subq = parser_copy_tree (parser, info->subq);
+  derived_info.on_cond = info->is_in_form ? parser_copy_tree (parser, info->on_cond) : NULL;
+  if (subq == NULL || derived_info.subq == NULL || (info->is_in_form && derived_info.on_cond == NULL))
+    {
+      PT_INTERNAL_ERROR (parser, "allocate new node");
+      goto exit;
+    }
+
+  /* due to the tree copy, the spec ids are those of the subquery: reset them on every name, not on the names of the ON
+   * alone as qo_rewrite_inner_as_derived () does.  The item of an IN form is the select list item, as on the subquery */
+  if (info->is_in_form)
+    {
+      parser_free_tree (parser, derived_info.on_cond->info.expr.arg2);
+      derived_info.on_cond->info.expr.arg2 = derived_info.subq->info.query.q.select.list;
+    }
+  derived_info.subq = mq_reset_ids_in_statement (parser, derived_info.subq);
+
+  expr = (cnf_node->info.expr.op == PT_NOT) ? cnf_node->info.expr.arg1 : cnf_node;
+  if (expr->info.expr.op == PT_EXISTS)
+    {
+      qo_add_limit_clause (parser, subq);
+    }
+
+  derived_spec = qo_rewrite_inner_as_derived (parser, node, &derived_info, &idx);
+  if (derived_spec == NULL)
+    {
+      goto exit;
+    }
+
+  outer_cardinality = qo_plan_spec_rows (parser, info->outer_spec, node->info.query.q.select.from,
+					 node->info.query.q.select.where);
+  if (outer_cardinality < 0.0)
+    {
+      goto exit;
+    }
+
+  skip_unnesting =
+    qo_prefer_correlated_subquery (parser, outer_cardinality, subq, derived_spec->info.spec.derived_table)
+    && !pt_has_error (parser);
+
+exit:
+  parser_free_tree (parser, subq);
+  if (derived_spec != NULL)
+    {
+      /* the copy of the subquery is its derived table */
+      parser_free_tree (parser, derived_spec);
+    }
+  else
+    {
+      parser_free_tree (parser, derived_info.subq);
+    }
+  parser_free_tree (parser, derived_info.on_cond);
+
+  return skip_unnesting;
+}
+
 
 /*
  * qo_rewrite_exists_semi_anti () - unnest [NOT] EXISTS / [NOT] IN conjuncts in a SELECT's WHERE into
@@ -690,6 +840,20 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 
       if (!qo_conjunct_is_unnestable (parser, node, cnf_node, &info))
 	{
+	  prev = cnf_node;
+	  continue;
+	}
+
+      if (info.is_derived && qo_check_skip_unnesting (parser, node, cnf_node, &info))
+	{
+	  if (info.is_in_form)
+	    {
+	      /* discard the synthesized equality, as qo_conjunct_is_unnestable () does */
+	      info.on_cond->next = NULL;
+	      info.on_cond->info.expr.arg1 = NULL;
+	      info.on_cond->info.expr.arg2 = NULL;
+	      parser_free_tree (parser, info.on_cond);
+	    }
 	  prev = cnf_node;
 	  continue;
 	}
@@ -737,6 +901,11 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 	  node->info.query.q.select.using_index =
 	    parser_append_node (subq->info.query.q.select.using_index, node->info.query.q.select.using_index);
 	  subq->info.query.q.select.using_index = NULL;
+
+	  node->info.query.q.select.fk_reduced_classes =
+	    parser_append_node (subq->info.query.q.select.fk_reduced_classes,
+				node->info.query.q.select.fk_reduced_classes);
+	  subq->info.query.q.select.fk_reduced_classes = NULL;
 
 	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_USE_NL, &node->info.query.q.select.use_nl,
 			     &subq->info.query.q.select.use_nl);
@@ -820,9 +989,9 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 /*
  * qo_rewrite_unique_semi_inner () - turn a SEMI JOIN whose ON pins down one inner row per outer row into an
  *   INNER JOIN: same rows, and the planner is free to reorder it (a SEMI inner is frozen behind its outer,
- *   see QO_ADD_SEMI_ANTI_DEP_SET).  Called after qo_rewrite_outerjoin (), which reads the ON of a SEMI JOIN as
- *   a term that rejects the NULL-padded rows of an outer join before it, so that the conversion does not hide
- *   that term from it
+ *   see QO_ADD_SEMI_ANTI_DEP_SET).  Called after qo_rewrite_outerjoin (), which reads the ON of a SEMI JOIN with
+ *   no RIGHT OUTER JOIN connected behind it as a term that rejects the NULL-padded rows of an outer join before
+ *   it, so that the conversion does not hide that term from it
  *   return: none
  *   parser(in):
  *   node(in/out): a PT_SELECT node
@@ -830,15 +999,7 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 void
 qo_rewrite_unique_semi_inner (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  PT_NODE *spec, *hint;
-
-  for (hint = node->info.query.q.select.using_index; hint != NULL; hint = hint->next)
-    {
-      if (hint->info.name.indx_key_limit != NULL)
-	{
-	  return;
-	}
-    }
+  PT_NODE *spec;
 
   for (spec = node->info.query.q.select.from; spec != NULL; spec = spec->next)
     {
@@ -964,6 +1125,41 @@ qo_is_unique_semi_inner (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * spe
 
 
 /*
+ * qo_rewrite_subquery_as_derived () - wrap the subquery of a term in a derived table
+ *   return: the wrapping query, or NULL on error
+ *   parser(in):
+ *   cnf_node(in/out): term whose arg2 is an uncorrelated subquery. arg2 is replaced by the wrapping query.
+ *
+ * Note: the old arg2 is freed. The wrapping query is marked as an uncorrelated subquery.
+ */
+static PT_NODE *
+qo_rewrite_subquery_as_derived (PARSER_CONTEXT * parser, PT_NODE * cnf_node)
+{
+  PT_NODE *subquery = cnf_node->info.expr.arg2;
+  PT_NODE *rewritten;
+
+  rewritten = mq_rewrite_query_as_derived (parser, subquery);
+  if (rewritten == NULL)
+    {
+      return NULL;
+    }
+
+  /* move the links of the subquery to the wrapping query first,
+   * so that freeing the subquery below does not free the nodes linked after it */
+  PT_NODE_MOVE_NUMBER_OUTERLINK (rewritten, subquery);
+
+  /* set as uncorrelated subquery */
+  rewritten->info.query.q.select.flavor = PT_USER_SELECT;
+  rewritten->info.query.is_subquery = PT_IS_SUBQUERY;
+  rewritten->info.query.correlation_level = 0;
+
+  parser_free_tree (parser, subquery);
+  cnf_node->info.expr.arg2 = rewritten;
+
+  return rewritten;
+}
+
+/*
  * qo_rewrite_subqueries () - Rewrite uncorrelated subquery to join query
  *   return: PT_NODE *
  *   parser(in):
@@ -1054,10 +1250,7 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 	  if (tp_valid_indextype (pt_type_enum_to_db (arg1_next->type_enum))
 	      && (pt_is_attr (arg1_next) || pt_is_function_index_expression (arg1_next)))
 	    {
-	      /* the derived table removes duplicates in the subquery column's type, so the join has to compare in that
-	       * type too: compared in a wider one (INT as FLOAT) two of its values can be equal and match one outer row */
-	      if (tp_valid_indextype (pt_type_enum_to_db (arg2_next->type_enum)) && !pt_has_analytic (parser, arg2)
-		  && pt_common_type (arg1_next->type_enum, arg2_next->type_enum) == arg2_next->type_enum)
+	      if (tp_valid_indextype (pt_type_enum_to_db (arg2_next->type_enum)) && !pt_has_analytic (parser, arg2))
 		{
 		  select_list = pt_get_select_list (parser, arg2);
 		  if (select_list != NULL && arg2->info.query.correlation_level == 0)
@@ -1099,6 +1292,19 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 		{
 		  /* if arg2 is collection type then select_list is rewrited to multi col */
 		  pt_select_list_to_one_col (parser, arg2, false);
+		}
+
+	      /* the join emits an outer row once per matching row of the derived table.
+	       * A subquery left without DISTINCT is wrapped, so the duplicates of its rows are removed outside it.
+	       * Leaving it out of the join instead would scan its list once per outer row. */
+	      if (op_type != PT_EQ && arg2->info.query.all_distinct != PT_DISTINCT)
+		{
+		  arg2 = qo_rewrite_subquery_as_derived (parser, cnf_node);
+		  if (arg2 == NULL)
+		    {
+		      return NULL;
+		    }
+		  arg2->info.query.all_distinct = PT_DISTINCT;
 		}
 
 	      /* make new derived spec and append it to FROM */
@@ -1167,29 +1373,12 @@ qo_rewrite_subqueries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 	      if (arg2->node_type == PT_UNION || arg2->node_type == PT_INTERSECTION || arg2->node_type == PT_DIFFERENCE
 		  || pt_has_aggregate (parser, arg2) || arg2->info.query.orderby_for)
 		{
-		  PT_NODE *rewritten = NULL;
-
 		  /* if it is composite query, rewrite to simple query */
-		  rewritten = mq_rewrite_query_as_derived (parser, arg2);
-		  if (rewritten == NULL)
+		  arg2 = qo_rewrite_subquery_as_derived (parser, cnf_node);
+		  if (arg2 == NULL)
 		    {
 		      return NULL;
 		    }
-		  else
-		    {
-		      /* fix list */
-		      PT_NODE_MOVE_NUMBER_OUTERLINK (rewritten, arg2);
-		      arg2 = rewritten;
-		    }
-
-		  /* set as uncorrelated subquery */
-		  arg2->info.query.q.select.flavor = PT_USER_SELECT;
-		  arg2->info.query.is_subquery = PT_IS_SUBQUERY;
-		  arg2->info.query.correlation_level = 0;
-
-		  /* free old composite query */
-		  parser_free_tree (parser, cnf_node->info.expr.arg2);
-		  cnf_node->info.expr.arg2 = arg2;
 		}
 
 	      /* make new derived spec and append it to FROM */

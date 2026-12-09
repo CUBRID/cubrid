@@ -86,6 +86,132 @@ static int qdata_aggregate_interpolation (cubthread::entry *thread_p, const VAL_
 // implementation
 //
 
+/*
+ * A sort GROUP BY's COUNT (DISTINCT) (CBRD-28181): a group's distinct values kept in memory, compared one by one,
+ * up to QDATA_DISTINCT_MEM_MAX of them; past that the group's values go to the list file the node sorts at the
+ * group's end, as every group's do otherwise -- a list file opened, written, sorted and destroyed per group, where
+ * most groups hold a few values.  Only the types whose comparison here is the one the list's sort makes
+ * (qdata_distinct_mem_eligible ()).
+ */
+#define QDATA_DISTINCT_MEM_MAX (64)
+
+bool
+qdata_distinct_mem_eligible (const VAL_DESCR *vd, const cubxasl::aggregate_list_node *agg_p)
+{
+  const tp_domain *dom;
+
+  if (agg_p->function != PT_COUNT || agg_p->option != Q_DISTINCT || agg_p->sort_list != NULL
+      || agg_p->flag.agg_optimized)
+    {
+      return false;
+    }
+  dom = qdata_aggregate_list_domain (vd, agg_p);
+  if (dom == NULL)
+    {
+      return false;
+    }
+  switch (TP_DOMAIN_TYPE (dom))
+    {
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIME:
+    case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_DATETIME:
+      return true;
+    default:
+      return false;
+    }
+}
+
+void
+qdata_distinct_mem_clear (cubxasl::aggregate_list_node *agg_p)
+{
+  int i;
+
+  for (i = 0; i < agg_p->distinct_cnt; i++)
+    {
+      pr_clear_value (&agg_p->distinct_vals[i]);
+    }
+  agg_p->distinct_cnt = 0;
+  agg_p->distinct_listed = false;
+}
+
+void
+qdata_distinct_mem_free (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_p)
+{
+  qdata_distinct_mem_clear (agg_p);
+  if (agg_p->distinct_vals != NULL)
+    {
+      db_private_free_and_init (thread_p, agg_p->distinct_vals);
+    }
+  agg_p->distinct_mem = false;
+}
+
+/* a value of the group: *kept when it is in memory (new or not); otherwise the group's values went to the list
+ * file (opened now), and the value is the caller's to add after them */
+static int
+qdata_distinct_mem_add (cubthread::entry *thread_p, const VAL_DESCR *vd, cubxasl::aggregate_list_node *agg_p,
+			DB_VALUE *value, bool *kept)
+{
+  int i, lo, hi, error;
+  DB_VALUE_COMPARE_RESULT c;
+
+  *kept = true;
+  /* the values kept in order: a binary search finds the value or where it goes */
+  lo = 0;
+  hi = agg_p->distinct_cnt;
+  while (lo < hi)
+    {
+      i = (lo + hi) / 2;
+      c = tp_value_compare (value, &agg_p->distinct_vals[i], 1, 1);
+      if (c == DB_EQ)
+	{
+	  return NO_ERROR;
+	}
+      if (c == DB_LT)
+	{
+	  hi = i;
+	}
+      else
+	{
+	  lo = i + 1;
+	}
+    }
+  if (agg_p->distinct_vals == NULL)
+    {
+      agg_p->distinct_vals = (DB_VALUE *) db_private_alloc (thread_p, QDATA_DISTINCT_MEM_MAX * sizeof (DB_VALUE));
+      if (agg_p->distinct_vals == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  QDATA_DISTINCT_MEM_MAX * sizeof (DB_VALUE));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+    }
+  if (agg_p->distinct_cnt < QDATA_DISTINCT_MEM_MAX)
+    {
+      /* the eligible types hold no pointer (qdata_distinct_mem_eligible ()): the values after lo move as bytes */
+      memmove (&agg_p->distinct_vals[lo + 1], &agg_p->distinct_vals[lo],
+	       (agg_p->distinct_cnt - lo) * sizeof (DB_VALUE));
+      agg_p->distinct_cnt++;
+      return pr_clone_value (value, &agg_p->distinct_vals[lo]);
+    }
+
+  /* more than the memory takes: the list file, with every value so far */
+  *kept = false;
+  error = qdata_process_distinct_or_sort (thread_p, vd, agg_p, vd->xasl_state->query_id);
+  for (i = 0; i < agg_p->distinct_cnt && error == NO_ERROR; i++)
+    {
+      DB_VALUE *v = &agg_p->distinct_vals[i];
+
+      error = qfile_add_values_tuple_to_list (thread_p, agg_p->list_id, &v, 1);
+    }
+  qdata_distinct_mem_clear (agg_p);
+  agg_p->distinct_listed = true;
+  return error;
+}
+
 static int
 qdata_process_distinct_or_sort (cubthread::entry *thread_p, const VAL_DESCR *vd, cubxasl::aggregate_list_node *agg_p,
 				QUERY_ID query_id)
@@ -250,6 +376,10 @@ qdata_initialize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_
       /* shared_from is not reset: links last the whole execution, and this runs at every sort-path group start */
       agg_p->accumulator.curr_cnt = 0;
       agg_p->accumulator.sum_acc.is_active = false;
+      if (agg_p->function == PT_GROUP_CONCAT)
+	{
+	  agg_p->info.group_concat.capacity = 0;
+	}
       if (db_value_domain_init (agg_p->accumulator.value, DB_VALUE_DOMAIN_TYPE (agg_p->accumulator.value),
 				DB_DEFAULT_PRECISION, DB_DEFAULT_SCALE) != NO_ERROR)
 	{
@@ -263,7 +393,12 @@ qdata_initialize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_
 	}
 
       /* create temporary list file to handle distincts */
-      if (agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL)
+      if (agg_p->distinct_mem)
+	{
+	  /* the group's values in memory, the list opened only when they outgrow it (qdata_distinct_mem_add ()) */
+	  qdata_distinct_mem_clear (agg_p);
+	}
+      else if (agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL)
 	{
 	  /* NOTE: cume_dist and percent_rank do NOT need sorting */
 	  if (agg_p->function != PT_CUME_DIST && agg_p->function != PT_PERCENT_RANK)
@@ -1648,6 +1783,23 @@ qdata_evaluate_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 		}
 	    }
 
+	  if (agg_p->distinct_mem && !agg_p->distinct_listed)
+	    {
+	      bool kept;
+
+	      error = qdata_distinct_mem_add (thread_p, val_desc_p, agg_p, db_value_p, &kept);
+	      if (error != NO_ERROR || kept)
+		{
+		  qdata_clear_value_array (stack_values, n_values);
+		  if (error != NO_ERROR)
+		    {
+		      return error;
+		    }
+		  continue;
+		}
+	      /* the values went to the list: this one follows them */
+	    }
+
 	  dbval_type = DB_VALUE_DOMAIN_TYPE (db_value_p);
 	  pr_type_p = pr_type_from_id (dbval_type);
 
@@ -2154,13 +2306,12 @@ qdata_propagate_shared_accumulators (cubxasl::aggregate_list_node *agg_list)
  * qdata_finalize_aggregate_list () -
  *   return: NO_ERROR, or ER_code
  *   agg_list(in)       : Aggregate expression node list
- *   keep_list_file(in) : whether keep the list file for reuse
  *
  * Note: Make the final evaluation on the aggregate expression list.
  */
 int
 qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_list_node *agg_list_p,
-			       bool keep_list_file, const VAL_DESCR *vd)
+			       const VAL_DESCR *vd)
 {
   int error = NO_ERROR;
   AGGREGATE_TYPE *agg_p;
@@ -2265,9 +2416,17 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	  continue;
 	}
 
+      if (agg_p->distinct_mem && !agg_p->distinct_listed)
+	{
+	  /* a COUNT (DISTINCT) whose values stayed in memory: they are distinct already */
+	  assert (agg_p->function == PT_COUNT);
+	  db_make_bigint (agg_p->accumulator.value, agg_p->distinct_cnt);
+	  agg_p->accumulator.curr_cnt = agg_p->distinct_cnt;
+	  qdata_distinct_mem_clear (agg_p);
+	}
       /* process list file for sum/avg/count distinct */
-      if ((agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL) && agg_p->function != PT_MAX
-	  && agg_p->function != PT_MIN)
+      else if ((agg_p->option == Q_DISTINCT || agg_p->sort_list != NULL) && agg_p->function != PT_MAX
+	       && agg_p->function != PT_MIN)
 	{
 	  if (agg_p->flag.agg_optimized == false)
 	    {
@@ -2370,6 +2529,26 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 			      qfile_close_list (thread_p, list_id_p);
 			      qfile_destroy_list (thread_p, list_id_p);
 			      goto exit;
+			    }
+
+			  if (agg_p->function == PT_AGG_BIT_AND || agg_p->function == PT_AGG_BIT_OR
+			      || agg_p->function == PT_AGG_BIT_XOR)
+			    {
+			      error = qdata_aggregate_value_to_accumulator (thread_p, &agg_p->accumulator,
+				      &agg_p->accumulator_domain, agg_p->function, agg_domain,
+				      &dbval, false);
+			      if (error != NO_ERROR)
+				{
+				  ASSERT_ERROR ();
+				  (void) pr_clear_value (&dbval);
+				  qfile_close_scan (thread_p, &scan_id);
+				  qfile_close_list (thread_p, list_id_p);
+				  qfile_destroy_list (thread_p, list_id_p);
+				  goto exit;
+				}
+			      /* a zero count makes the accumulator take the value instead of combining with it */
+			      agg_p->accumulator.curr_cnt++;
+			      continue;
 			    }
 
 			  if (agg_p->function == PT_VARIANCE || agg_p->function == PT_STDDEV
@@ -2548,11 +2727,8 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	    }
 
 	  /* close and destroy temporary list files */
-	  if (!keep_list_file)
-	    {
-	      qfile_close_list (thread_p, agg_p->list_id);
-	      qfile_destroy_list (thread_p, agg_p->list_id);
-	    }
+	  qfile_close_list (thread_p, agg_p->list_id);
+	  qfile_destroy_list (thread_p, agg_p->list_id);
 	}
 
       if (agg_p->function == PT_GROUP_CONCAT && !DB_IS_NULL (agg_p->accumulator.value))
@@ -2687,6 +2863,12 @@ qdata_finalize_aggregate_list (cubthread::entry *thread_p, cubxasl::aggregate_li
 	      return ER_FAILED;
 	    }
 	}
+
+      /* the only distinct value is not converted through addition */
+      if (agg_p->function == PT_SUM)
+	{
+	  numeric_db_value_to_float_domain (agg_p->accumulator.value, agg_domain);
+	}
     }
 
 exit:
@@ -2721,7 +2903,6 @@ qdata_calculate_aggregate_cume_dist_percent_rank (cubthread::entry *thread_p, cu
   int i, nloops, cmp;
   REGU_VARIABLE_LIST regu_var_list, regu_var_node, regu_tmp_node;
   AGGREGATE_DIST_PERCENT_INFO *info_p;
-  const PR_TYPE *pr_type_p;
   SORT_LIST *sort_p;
   SORT_ORDER s_order;
   SORT_NULLS s_nulls;
@@ -2832,12 +3013,10 @@ qdata_calculate_aggregate_cume_dist_percent_rank (cubthread::entry *thread_p, cu
 	}
       else
 	{
-	  /* non-NULL values comparison, in the ORDER BY item's domain the constant was coerced into; a list column of a
-	   * variable domain compares in its value's type */
+	  /* non-NULL values comparison, in the ORDER BY item's domain the constant was coerced into */
 	  const TP_DOMAIN *order_domain = regu_var_node->value.domain;
-	  pr_type_p = TP_DOMAIN_TYPE (order_domain) != DB_TYPE_VARIABLE ? order_domain->type
-		      : pr_type_from_id (DB_VALUE_DOMAIN_TYPE (val_node));
-	  cmp = pr_type_p->cmpval (val_node, info_p->const_array[i], 1, 0, NULL, order_domain->collation_id);
+	  assert (TP_DOMAIN_TYPE (order_domain) != DB_TYPE_VARIABLE);
+	  cmp = order_domain->type->cmpval (val_node, info_p->const_array[i], 1, 0, NULL, order_domain->collation_id);
 
 	  assert (cmp != DB_UNK);
 	}
@@ -3554,11 +3733,9 @@ qdata_agg_hkey_compare (aggregate_hash_key *ckey1, aggregate_hash_key *ckey2, in
     {
       /* a key from the scan and one read back from a partial list are values of the key's one domain (the scan's key
        * regu's, which types the partial list's column): they hash alike when they compare equal, but for JSON and
-       * a collation with expansions (qdata_hash_agg_hkey ()). Exception to deciding before the rows: keys whose
-       * domains leave a value's type to the data compare by their values */
-      result = ckey1->compares != NULL ? domain_compare_in_domain (ckey1->compares[i], ckey1->values[i],
-	       ckey2->values[i], 0, 1)
-	       : tp_value_compare (ckey1->values[i], ckey2->values[i], 0, 1);
+       * a collation with expansions (qdata_hash_agg_hkey ()) */
+      assert (ckey1->compares != NULL);
+      result = domain_compare_in_domain (ckey1->compares[i], ckey1->values[i], ckey2->values[i], 0, 1);
       if (result != DB_EQ)
 	{
 	  *diff_pos = i;
@@ -3717,13 +3894,20 @@ qdata_load_agg_hvalue_in_agg_list (aggregate_hash_value *value, cubxasl::aggrega
  */
 int
 qdata_save_agg_hentry_to_list (cubthread::entry *thread_p, aggregate_hash_key *key, aggregate_hash_value *value,
-			       DB_VALUE *temp_dbval_array, qfile_list_id *list_id)
+			       DB_VALUE *temp_dbval_array, qfile_list_id *list_id, const unsigned int *key_hash)
 {
-  DB_VALUE tuple_count;
+  DB_VALUE tuple_count, hash_val;
   int tuple_size;
   int col = 0, i;
   QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
   int error = NO_ERROR;
+
+  /* the key's hash first, when the list carries it (qdata_agg_hentry_tuple_hash ()) */
+  if (key_hash != NULL)
+    {
+      db_make_int (&hash_val, (int) *key_hash);
+      list_id->tpl_descr.f_valp[col++] = &hash_val;
+    }
 
   /* build tuple descriptor */
   for (i = 0; i < key->val_count; i++)
@@ -3830,16 +4014,26 @@ cleanup:
 int
 qdata_load_agg_hentry_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple, int hdr_size, aggregate_hash_key *key,
 				  aggregate_hash_value *value, tp_domain **key_dom,
-				  cubxasl::aggregate_accumulator_domain **acc_dom)
+				  cubxasl::aggregate_accumulator_domain **acc_dom, unsigned int *key_hash)
 {
   DB_VALUE int_val;
   QFILE_TUPLE_WALK walk;
   bool is_null;
   int i, rc = NO_ERROR;
 
-  /* domain-driven walk: key columns, then value/value2/count per function, then the tuple count */
+  /* domain-driven walk: (the key's hash,) key columns, then value/value2/count per function, then the tuple count */
   db_make_int (&int_val, 0);
-  qfile_tuple_walk_init (&walk, tuple, hdr_size, key->val_count + 3 * value->func_count + 1);
+  qfile_tuple_walk_init (&walk, tuple, hdr_size, (key_hash != NULL ? 1 : 0) + key->val_count + 3 * value->func_count
+			 + 1);
+  if (key_hash != NULL)
+    {
+      rc = qfile_tuple_walk_read_value (&walk, &tp_Integer_domain, &int_val, false, &is_null);
+      if (rc != NO_ERROR || is_null)
+	{
+	  return (rc != NO_ERROR) ? rc : ER_FAILED;
+	}
+      *key_hash = (unsigned int) int_val.data.i;
+    }
 
   /* read key */
   for (i = 0; i < key->val_count; i++)
@@ -3917,14 +4111,37 @@ end:
 }
 
 /*
- * qdata_load_agg_hentry_from_list () - load key/value pair from list file
+ * qdata_agg_hentry_tuple_hash () - the key's hash a partial entry carries as its first column (a spilled partition's
+ *                                  layout, qdata_save_agg_hentry_to_list () with key_hash)
+ *   returns: the hash
+ *   tuple(in): the entry
+ *   hdr_size(in): the list's tuple header size
+ *   type_cnt(in): the list's column count
+ */
+unsigned int
+qdata_agg_hentry_tuple_hash (QFILE_TUPLE tuple, int hdr_size, int type_cnt)
+{
+  QFILE_TUPLE_WALK walk;
+  DB_VALUE v;
+  bool is_null = true;
+
+  db_make_int (&v, 0);
+  qfile_tuple_walk_init (&walk, tuple, hdr_size, type_cnt);
+  (void) qfile_tuple_walk_read_value (&walk, &tp_Integer_domain, &v, false, &is_null);
+  assert (!is_null);
+  return (unsigned int) db_get_int (&v);
+}
+
+/*
+ * qdata_load_agg_hkey_from_tuple () - load the group key of a partial entry
  *   returns: error code or NO_ERROR
  *   thread_p(in): thread
- *   list_scan_id(in): list scan
+ *   tuple(in): the entry
+ *   hdr_size(in): the list's tuple header size
+ *   type_cnt(in): the list's column count
  *   key(out): group key
- *   value(out): accumulators
  *   key_dom(in): key domains
- *   acc_dom(in): accumulator domains
+ *   copy(in): the values are copied, or point into the tuple
  */
 int
 qdata_load_agg_hkey_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple, int hdr_size, int type_cnt,
@@ -3956,6 +4173,16 @@ qdata_load_agg_hkey_from_tuple (cubthread::entry *thread_p, QFILE_TUPLE tuple, i
   return NO_ERROR;
 }
 
+/*
+ * qdata_load_agg_hentry_from_list () - load key/value pair from list file
+ *   returns: error code or NO_ERROR
+ *   thread_p(in): thread
+ *   list_scan_id(in): list scan
+ *   key(out): group key
+ *   value(out): accumulators
+ *   key_dom(in): key domains
+ *   acc_dom(in): accumulator domains
+ */
 SCAN_CODE
 qdata_load_agg_hentry_from_list (cubthread::entry *thread_p, qfile_list_scan_id *list_scan_id,
 				 aggregate_hash_key *key, aggregate_hash_value *value, tp_domain **key_dom,
@@ -4118,6 +4345,20 @@ qdata_group_concat_argument_type (const AGGREGATE_TYPE *agg_p)
 }
 
 /*
+ * qdata_group_concat_capacity () - CBRD-27926: the byte capacity of the GROUP_CONCAT accumulator's buffer, which
+ *   counts only while the accumulator still holds the buffer it was recorded for; 0 = unknown
+ */
+static int *
+qdata_group_concat_capacity (AGGREGATE_TYPE *agg_p)
+{
+  if (agg_p->info.group_concat.buf != db_get_string (agg_p->accumulator.value))
+    {
+      agg_p->info.group_concat.capacity = 0;
+    }
+  return &agg_p->info.group_concat.capacity;
+}
+
+/*
  * qdata_group_concat_first_value() - concatenates the first value
  *   return: NO_ERROR, or ER_code
  *   thread_p(in) :
@@ -4131,10 +4372,7 @@ qdata_group_concat_first_value (THREAD_ENTRY *thread_p, const VAL_DESCR *vd, AGG
   TP_DOMAIN *result_domain;
   DB_TYPE agg_type;
   int max_allowed_size;
-  DB_VALUE tmp_val;
   int error_code = NO_ERROR;
-
-  db_make_null (&tmp_val);
 
   agg_type = DB_VALUE_DOMAIN_TYPE (agg_p->accumulator.value);
   /* init the aggregate value domain */
@@ -4159,6 +4397,8 @@ qdata_group_concat_first_value (THREAD_ENTRY *thread_p, const VAL_DESCR *vd, AGG
     {
       agg_p->accumulator.value->domain.general_info.is_null = 0;
     }
+  /* a new group starts a new buffer: a freed buffer's address may come back */
+  agg_p->info.group_concat.capacity = 0;
 
   /* concat the first value: CBRD-27583: a value that is not a string casts into the function's domain, which
    * its accumulator keeps (qdata_concatenate_dbval) */
@@ -4166,24 +4406,17 @@ qdata_group_concat_first_value (THREAD_ENTRY *thread_p, const VAL_DESCR *vd, AGG
 
   max_allowed_size = (int) prm_get_bigint_value (PRM_ID_GROUP_CONCAT_MAX_LEN);
 
-  error_code = qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, dbvalue, &tmp_val, result_domain,
-					max_allowed_size, "GROUP_CONCAT()", qdata_group_concat_argument_type (agg_p),
+  error_code = qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, dbvalue,
+					qdata_group_concat_capacity (agg_p), result_domain, max_allowed_size,
+					"GROUP_CONCAT()", qdata_group_concat_argument_type (agg_p),
 					agg_p->accumulator_domain.operand_coercion.conv[1]);
+  agg_p->info.group_concat.buf = db_get_string (agg_p->accumulator.value);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
       /* dbvalue is caller-owned; the caller clears it. */
       return error_code;
     }
-
-  /* check for concat success */
-  if (!DB_IS_NULL (&tmp_val))
-    {
-      (void) pr_clear_value (agg_p->accumulator.value);
-      pr_clone_value (&tmp_val, agg_p->accumulator.value);
-    }
-
-  (void) pr_clear_value (&tmp_val);
 
   return NO_ERROR;
 }
@@ -4202,9 +4435,7 @@ qdata_group_concat_value (THREAD_ENTRY *thread_p, const VAL_DESCR *vd, AGGREGATE
   TP_DOMAIN *result_domain;
   DB_TYPE agg_type;
   int max_allowed_size;
-  DB_VALUE tmp_val;
-
-  db_make_null (&tmp_val);
+  int error_code;
 
   agg_type = DB_VALUE_DOMAIN_TYPE (agg_p->accumulator.value);
 
@@ -4213,57 +4444,38 @@ qdata_group_concat_value (THREAD_ENTRY *thread_p, const VAL_DESCR *vd, AGGREGATE
 
   max_allowed_size = (int) prm_get_bigint_value (PRM_ID_GROUP_CONCAT_MAX_LEN);
 
-  if (DB_IS_NULL (agg_p->accumulator.value2) && prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING) == true)
-    {
-      if (db_string_make_empty_typed_string (agg_p->accumulator.value2, agg_type, DB_DEFAULT_PRECISION,
-					     TP_DOMAIN_CODESET (domain),
-					     TP_DOMAIN_COLLATION (domain)) != NO_ERROR)
-	{
-	  return ER_FAILED;
-	}
-      agg_p->accumulator.value2->domain.general_info.is_null = 0;
-    }
-
   /* add separator if specified (it may be the case for bit string) */
   if (!DB_IS_NULL (agg_p->accumulator.value2))
     {
       /* the separator is a string, which casts nothing */
-      if (qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, agg_p->accumulator.value2, &tmp_val,
-				   result_domain, max_allowed_size, "GROUP_CONCAT()", DB_TYPE_NULL, NULL) != NO_ERROR)
+      error_code = qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, agg_p->accumulator.value2,
+					    qdata_group_concat_capacity (agg_p), result_domain, max_allowed_size,
+					    "GROUP_CONCAT()", DB_TYPE_NULL, NULL);
+      agg_p->info.group_concat.buf = db_get_string (agg_p->accumulator.value);
+      if (error_code != NO_ERROR)
 	{
 	  return ER_FAILED;
-	}
-
-      /* check for concat success */
-      if (!DB_IS_NULL (&tmp_val))
-	{
-	  (void) pr_clear_value (agg_p->accumulator.value);
-	  pr_clone_value (&tmp_val, agg_p->accumulator.value);
 	}
     }
   else
     {
-      assert (agg_type == DB_TYPE_VARBIT || agg_type == DB_TYPE_BIT);
+      /* a bit string takes no default separator; oracle_style_empty_string makes SEPARATOR '' NULL, which adds
+       * nothing as an empty one would. value2 is never filled here: a parallel scan's merge would allocate it on
+       * heap 0 and the coordinator would free it on its own heap. */
+      assert (agg_type == DB_TYPE_VARBIT || agg_type == DB_TYPE_BIT
+	      || prm_get_bool_value (PRM_ID_ORACLE_STYLE_EMPTY_STRING));
     }
 
-  pr_clear_value (&tmp_val);
-
-  if (qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, dbvalue, &tmp_val, result_domain, max_allowed_size,
-			       "GROUP_CONCAT()", qdata_group_concat_argument_type (agg_p),
-			       agg_p->accumulator_domain.operand_coercion.conv[1]) != NO_ERROR)
+  error_code = qdata_concatenate_dbval (thread_p, agg_p->accumulator.value, dbvalue,
+					qdata_group_concat_capacity (agg_p), result_domain, max_allowed_size,
+					"GROUP_CONCAT()", qdata_group_concat_argument_type (agg_p),
+					agg_p->accumulator_domain.operand_coercion.conv[1]);
+  agg_p->info.group_concat.buf = db_get_string (agg_p->accumulator.value);
+  if (error_code != NO_ERROR)
     {
       /* dbvalue is caller-owned; the caller clears it. */
       return ER_FAILED;
     }
-
-  /* check for concat success */
-  if (!DB_IS_NULL (&tmp_val))
-    {
-      (void) pr_clear_value (agg_p->accumulator.value);
-      pr_clone_value (&tmp_val, agg_p->accumulator.value);
-    }
-
-  pr_clear_value (&tmp_val);
 
   return NO_ERROR;
 }

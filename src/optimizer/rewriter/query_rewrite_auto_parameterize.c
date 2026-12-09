@@ -64,6 +64,15 @@ qo_auto_parameterize (PARSER_CONTEXT * parser, PT_NODE * where)
 	      continue;
 	    }
 
+	  if (dnf_node->info.expr.op == PT_AND || dnf_node->info.expr.op == PT_OR)
+	    {
+	      /* a factor pt_cnf () keeps whole: its literals are parameterized as a CNF term's are, so
+	       * statements differing only in them share the plan cache entry */
+	      qo_auto_parameterize (parser, dnf_node->info.expr.arg1);
+	      qo_auto_parameterize (parser, dnf_node->info.expr.arg2);
+	      continue;
+	    }
+
 	  node_prior = pt_get_first_arg_ignore_prior (dnf_node);
 
 	  if (!pt_is_attr (node_prior) && !pt_is_function_index_expression (node_prior) && !pt_is_instnum (node_prior)
@@ -382,76 +391,5 @@ qo_auto_parameterize_limit_clause (PARSER_CONTEXT * parser, PT_NODE * node)
 	  node->info.query.limit->next = NULL;
 	}
       break;
-    }
-}
-
-void
-qo_auto_parameterize_keylimit_clause (PARSER_CONTEXT * parser, PT_NODE * node)
-{
-  PT_NODE *using_index = NULL;
-  PT_NODE *key_limit_lower_boundp, *key_limit_upper_boundp;
-
-  if (node == NULL || parser->flag.is_skip_auto_parameterize == 1)
-    {
-      return;
-    }
-
-  switch (node->node_type)
-    {
-    case PT_SELECT:
-      using_index = node->info.query.q.select.using_index;
-      break;
-
-    case PT_UPDATE:
-      using_index = node->info.update.using_index;
-      break;
-
-    case PT_DELETE:
-      using_index = node->info.delete_.using_index;
-      break;
-
-    default:
-      return;
-    }
-
-  while (using_index != NULL)
-    {
-      /* it may include keylimit clause */
-
-      key_limit_lower_boundp = key_limit_upper_boundp = NULL;
-
-      if (using_index->info.name.indx_key_limit != NULL)
-	{
-	  key_limit_upper_boundp = using_index->info.name.indx_key_limit;
-	  key_limit_lower_boundp = using_index->info.name.indx_key_limit->next;
-
-	  using_index->info.name.indx_key_limit->next = NULL;
-	}
-
-      if (key_limit_upper_boundp != NULL)
-	{
-	  if (pt_is_const_not_hostvar (key_limit_upper_boundp) && !PT_IS_NULL_NODE (key_limit_upper_boundp))
-	    {
-	      using_index->info.name.indx_key_limit = pt_rewrite_to_auto_param (parser, key_limit_upper_boundp);
-	    }
-	  else
-	    {
-	      using_index->info.name.indx_key_limit = key_limit_upper_boundp;
-	    }
-	}
-
-      if (key_limit_lower_boundp != NULL)
-	{
-	  if (pt_is_const_not_hostvar (key_limit_lower_boundp) && !PT_IS_NULL_NODE (key_limit_lower_boundp))
-	    {
-	      using_index->info.name.indx_key_limit->next = pt_rewrite_to_auto_param (parser, key_limit_lower_boundp);
-	    }
-	  else
-	    {
-	      using_index->info.name.indx_key_limit->next = key_limit_lower_boundp;
-	    }
-	}
-
-      using_index = using_index->next;
     }
 }

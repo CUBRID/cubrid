@@ -77,6 +77,8 @@ CUB_THREAD_LOCAL LOCK tm_Tran_rep_read_lock = NULL_LOCK;	/* used in RR transacti
  */
 CUB_THREAD_LOCAL LC_FETCH_VERSION_TYPE tm_Tran_read_fetch_instance_version = LC_FETCH_MVCC_VERSION;
 static CUB_THREAD_LOCAL int tm_Tran_latest_query_status;
+static CUB_THREAD_LOCAL bool tm_Tran_has_schema_change = false;
+static CUB_THREAD_LOCAL int tm_Tran_schema_undo_epoch = 0;
 
 /* Timeout(milli seconds) for queries.
  *
@@ -100,6 +102,11 @@ static CUB_THREAD_LOCAL QUERY_TIMEOUT_INFO tm_Query_timeout_info = { 0, 0 };
 
 static CUB_THREAD_LOCAL int tm_libcas_depth = 0;
 
+#if !defined (NDEBUG)
+/* the client is handling a callback the server sent with no reply */
+static CUB_THREAD_LOCAL bool tm_in_no_reply_callback = false;
+#endif
+
 /* this is a local list of user-defined savepoints.  It may be updated upon
  * the following calls:
  *    tran_savepoint()		-> tm_add_savepoint()
@@ -111,6 +118,7 @@ static CUB_THREAD_LOCAL DB_NAMELIST *user_savepoint_list = NULL;
 
 static int tran_add_savepoint (const char *savept_name);
 static void tran_free_list_upto_savepoint (const char *savept_name);
+static void tran_count_schema_undo (void);
 
 /*
  * tran_cache_tran_settings - Cache transaction settings
@@ -287,6 +295,14 @@ tran_commit (bool retain_lock)
   int error_code = NO_ERROR;
   bool query_end_notify_server;
 
+  /* before any client state is touched: a stream is one statement still running, and nothing commits inside it */
+  if (stream_from_is_open ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1,
+	      "a stream session is open on this connection; end or abort it first");
+      return ER_STREAM_INVALID_USE;
+    }
+
   /* check deferred trigger activities, these may prevent the transaction from being committed. */
   error_code = tr_check_commit_triggers (TR_TIME_BEFORE);
   if (error_code != NO_ERROR)
@@ -381,6 +397,23 @@ tran_commit (bool retain_lock)
       er_log_debug (ARG_FILE_LINE, "tran_commit: DB_CONNECTION_STATUS_RESET\n");
     }
 
+  if (error_code == NO_ERROR)
+    {
+      /* a retained SCH_M_LOCK lets the next transaction change the class without taking the lock again */
+      if (!retain_lock)
+	{
+	  tm_Tran_has_schema_change = false;
+	}
+    }
+  else
+    {
+      /* the server may have rolled the transaction back instead */
+      tran_count_schema_undo ();
+    }
+
+  /* the transaction is over on the server, and every download handle with it */
+  stream_from_reset ();
+
   /* Increment snapshot version in work space */
   ws_increment_mvcc_snapshot_version ();
 
@@ -431,6 +464,11 @@ tran_abort (void)
   TRAN_STATE state;
   int error_code = NO_ERROR;
   bool query_end_notify_server;
+
+  /* a rollback, requested here or already done by the server, ends any open stream with it */
+  stream_from_reset ();
+
+  tran_count_schema_undo ();
 
   /*
    * inform the trigger manager of the event, triggers can't prevent a
@@ -512,6 +550,11 @@ tran_abort (void)
 
   er_stack_clearall ();
 
+  if (error_code == NO_ERROR)
+    {
+      tm_Tran_has_schema_change = false;
+    }
+
   /* can these do anything useful ? */
   tr_check_rollback_triggers (TR_TIME_AFTER);
 
@@ -584,6 +627,9 @@ tran_unilaterally_abort (void)
 int
 tran_abort_only_client (bool is_server_down)
 {
+  tran_count_schema_undo ();
+  tm_Tran_has_schema_change = false;
+
   if (!BOOT_IS_CLIENT_RESTARTED ())
     {
       if (is_server_down)
@@ -597,12 +643,15 @@ tran_abort_only_client (bool is_server_down)
 
   /* Remove any dirty objects and close all open query cursors.
    * The callers still hold the classes of the failed request while the server-down error unwinds,
-   * so keep the decached objects until ws_final () at the next restart. */
+   * so keep the decached objects until ws_final () (at the next restart, or in db_shutdown_sub () of a sub-client). */
   ws_set_defer_free (is_server_down);
   ws_abort_mops (true);
   ws_filter_dirty ();
   ws_set_defer_free (false);
   db_clear_client_query_result (false, true);
+
+  /* the server already aborted the transaction, and any open stream with it */
+  stream_from_reset ();
 
   tm_Tran_rep_read_lock = NULL_LOCK;
 
@@ -1234,8 +1283,21 @@ tran_internal_abort_upto_savepoint (const char *savepoint_name, SAVEPOINT_TYPE s
   LOG_LSA savept_lsa;
   TRAN_STATE state;
 
+  /* for the reason tran_commit () gives: the savepoint may predate the stream */
+  if (stream_from_is_open ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_STREAM_INVALID_USE, 1,
+	      "a stream session is open on this connection; end or abort it first");
+      return ER_STREAM_INVALID_USE;
+    }
+
   /* tell the schema manager to flush any transaction caches */
   sm_transaction_boundary ();
+
+  /* the mark stays: the schema change may be older than the savepoint */
+  tran_count_schema_undo ();
+
+  tr_check_partial_rollback_triggers ();
 
   /*
    * We need to start all over since we do not know what set of objects are
@@ -1368,6 +1430,42 @@ tran_reset_libcas_function (void)
 }
 
 /*
+ * tran_set_schema_changed () - mark the transaction as one that has changed a class
+ *   return: void
+ */
+void
+tran_set_schema_changed (void)
+{
+  tm_Tran_has_schema_change = true;
+}
+
+/*
+ * tran_count_schema_undo () - count a rollback of the transaction if it may have undone a change of a class
+ *   return: void
+ */
+static void
+tran_count_schema_undo (void)
+{
+  if (tm_Tran_has_schema_change)
+    {
+      tm_Tran_schema_undo_epoch++;
+    }
+}
+
+/*
+ * tran_get_schema_undo_epoch () - number of rollbacks, partial ones included, that may have undone a change of a
+ *                                 class in this client
+ *   return: int
+ *
+ * Note: a rollback restores the CHN of a class, so a CHN recorded before it can be reached again by another change.
+ */
+int
+tran_get_schema_undo_epoch (void)
+{
+  return tm_Tran_schema_undo_epoch;
+}
+
+/*
  * tran_is_in_libcas() -
  *   return: bool
  */
@@ -1386,6 +1484,29 @@ tran_get_libcas_depth (void)
 {
   return tm_libcas_depth;
 }
+
+#if !defined (NDEBUG)
+/*
+ * tran_set_in_no_reply_callback() -
+ *   return: void
+ *   in(in):
+ */
+void
+tran_set_in_no_reply_callback (bool in)
+{
+  tm_in_no_reply_callback = in;
+}
+
+/*
+ * tran_is_in_no_reply_callback() -
+ *   return: bool
+ */
+bool
+tran_is_in_no_reply_callback (void)
+{
+  return tm_in_no_reply_callback;
+}
+#endif
 
 /*
  * tran_set_check_interrupt() -

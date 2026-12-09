@@ -65,6 +65,7 @@
 #include "network_interface_cl.h"
 #include "parser.h"
 #include "trigger_manager.h"
+#include "sensitivity_label.hpp"
 #include "oid.h"
 #include "storage_common.h"
 #include "transform.h"
@@ -3333,6 +3334,26 @@ sm_check_reuse_oid_class (MOP op)
 }
 
 /*
+ * sm_is_replication_class() - tests the replication class flag of a class object.
+ * return: true if replication is enabled, false otherwise
+ * op(in): class object
+ */
+bool
+sm_is_replication_class (MOP op)
+{
+  SM_CLASS *class_;
+
+  if (op != NULL && au_fetch_class_force (op, &class_, AU_FETCH_READ) == NO_ERROR)
+    {
+      return !(class_->flags & SM_CLASSFLAG_DATA_REPLICATION_OFF);
+    }
+
+  assert (false);
+
+  return false;
+}
+
+/*
  * sm_is_partitioned_class () - test if this class is partitioned
  * return : < 0 if error, > 0 for partitioned classes, 0 otherwise
  * op (in) : class object
@@ -4112,7 +4133,14 @@ sm_get_class_with_statistics (MOP classop)
 	}
     }
 
-  /* get the histogram of the class */
+  /* a cached histogram is valid only with the class statistics it was read with. Statistics sent again also count:
+   * the server sends them on every request while their time stamp is 0, and that 0 equals the 0 of the empty
+   * cache CREATE TABLE leaves, so comparing time stamps alone would keep the empty cache */
+  if (class_->histogram != NULL
+      && (updated || class_->histogram->class_stats_time_stamp != STATS_CLASS_TIME_STAMP (class_->stats)))
+    {
+      stats_free_histogram_and_init_and_set_null (class_->histogram);
+    }
   if (class_->histogram == NULL)
     {
       if (!OID_ISTEMP (WS_OID (classop)))
@@ -4129,22 +4157,6 @@ sm_get_class_with_statistics (MOP classop)
 	    {
 	      /* histogram is optional; a transient fetch failure (e.g. concurrent ANALYZE
 	       * rewriting _db_histogram) must not fail the query -- proceed without it */
-	      stats_free_histogram_and_init (class_->histogram);
-	      class_->histogram = NULL;
-	      er_clear ();
-	    }
-	}
-    }
-  else
-    {
-      if (updated)
-	{
-	  stats_free_histogram_and_init (class_->histogram);
-	  class_->histogram = NULL;
-	  int err = stats_get_histogram (classop, &class_->histogram);
-	  if (err != NO_ERROR)
-	    {
-	      /* optional; see above -- do not fail the query on a transient fetch error */
 	      stats_free_histogram_and_init (class_->histogram);
 	      class_->histogram = NULL;
 	      er_clear ();
@@ -4376,7 +4388,7 @@ sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
   int error = NO_ERROR;
   DB_OBJLIST *cl;
   SM_CLASS *class_;
-  /* both phases report their progress against the same start */
+  /* every class reports its progress against the same start */
   INT64 run_start_msec = stats_progress_clock_msec ();
 
   /* make sure the workspace is flushed before calculating stats */
@@ -4386,10 +4398,18 @@ sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
       return er_errid ();
     }
 
-  error = stats_update_all_statistics (with_fullscan, no_histogram /* print_summary */ , run_start_msec);
+  if (no_histogram)
+    {
+      error = stats_update_all_statistics (with_fullscan, true /* print_summary */ , run_start_msec);
+    }
+  else
+    {
+      /* one pass per class: the histogram scan updates the class statistics too, in the same mode */
+      error = update_histogram_for_all_classes (with_fullscan, random_seed, skip_histogram_mops, n_skip,
+						run_start_msec);
+    }
   if (error != NO_ERROR)
     {
-      /* do not build histograms over a failed server-side statistics update */
       return error;
     }
 
@@ -4422,15 +4442,6 @@ sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
 	}
     }
 
-  if (!no_histogram)
-    {
-      error = update_histogram_for_all_classes (random_seed, skip_histogram_mops, n_skip, run_start_msec);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-    }
-
   return error;
 }
 
@@ -4454,7 +4465,9 @@ sm_update_all_catalog_statistics (bool with_fullscan)
     CT_PARTITION_NAME, CT_SERIAL_NAME, CT_HA_APPLY_INFO_NAME,
     CT_COLLATION_NAME, CT_USER_NAME, CT_TRIGGER_NAME,
     CT_AUTHORIZATION_NAME, CT_CHARSET_NAME, CT_DUAL_NAME,
-    CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME, NULL
+    CT_SERVER_NAME, CT_SYNONYM_NAME, CT_HISTOGRAM_NAME,
+    CT_SENSITIVITY_LABEL_NAME, CT_SENSITIVITY_LABEL_GRADE_NAME, CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
+    CT_SENSITIVITY_LABEL_SOURCE_NAME, NULL
   };
 
   for (i = 0; classes[i] != NULL && error == NO_ERROR; i++)
@@ -11456,6 +11469,19 @@ allocate_disk_structures_index (MOP classop, SM_CLASS * class_, SM_CLASS_CONSTRA
 	}
     }
 
+#if !defined (NDEBUG)
+  /* The ids below are read through these pointers. An attribute freed by a reinstall of the class
+   * has no name until its block is reused, so stop here instead of writing whatever id it holds. */
+  {
+    int i;
+
+    for (i = 0; con->attributes[i] != NULL; i++)
+      {
+	assert (con->attributes[i]->header.name != NULL);
+      }
+  }
+#endif /* !NDEBUG */
+
   /* Whether we allocated a BTID or not, always write the constraint info back out to the property list.
    * This is where the promotion of attribute name references to ids references happens.
    */
@@ -11487,8 +11513,6 @@ allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasse
   int num_indexes = 0;
   int err;
   bool dont_decache_and_flush = false;
-  SM_ATTRIBUTE **att, **new_attributes;
-  int att_count;
 
   assert (classop != NULL);
 
@@ -11506,36 +11530,6 @@ allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasse
       if (classobj_cache_class_constraints (class_) != NO_ERROR)
 	{
 	  goto structure_error;
-	}
-      /* be sure that constraints attributes are not decached. This may happen for foreign key, when
-       * allocate_disk_structures function may be called second time. */
-      for (con = class_->constraints; con != NULL; con = con->next)
-	{
-	  if (con->type == SM_CONSTRAINT_FOREIGN_KEY && con->attributes[0] != NULL)
-	    {
-	      /* we are sure that con->attributes points to class attributes */
-	      att_count = 0;
-	      for (att = con->attributes; *att; att++)
-		{
-		  att_count++;
-		}
-
-	      new_attributes = (SM_ATTRIBUTE **) db_ws_alloc (sizeof (SM_ATTRIBUTE *) * (att_count + 1));
-	      if (new_attributes == NULL)
-		{
-		  assert (er_errid () != NO_ERROR);
-		  goto structure_error;
-		}
-
-	      att_count = 0;
-	      for (att = con->attributes; *att; att++)
-		{
-		  new_attributes[att_count++] = classobj_copy_attribute (*att, NULL);
-		}
-
-	      new_attributes[att_count] = NULL;
-	      con->attributes = new_attributes;
-	    }
 	}
     }
   class_->dont_decache_constraints_or_flush = 1;
@@ -11590,17 +11584,10 @@ allocate_disk_structures (MOP classop, SM_CLASS * class_, DB_OBJLIST * subclasse
 	{
 	  if (con->type == SM_CONSTRAINT_FOREIGN_KEY)
 	    {
-	      /* free attributes to avoid memory leak */
-	      for (att = con->attributes; *att; att++)
-		{
-		  db_ws_free_and_init (*att);
-		}
-
-	      if (class_->recache_constraints == 0)
-		{
-		  /* recache constraints since attributes are not set */
-		  class_->recache_constraints = 1;
-		}
+	      /* The attribute copies this rebuild used to replace are gone. It is kept so that a class
+	       * with a foreign key still ends with a rebuilt constraint cache. */
+	      class_->recache_constraints = 1;
+	      break;
 	    }
 	}
 
@@ -12408,12 +12395,24 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   SM_ATTRIBUTE *a;
   SM_METHOD *m;
   int needrep, newrep;
+  DB_VALUE current_datetime;
 
   assert (classop != NULL);
 
   if (classop == NULL)
     {
       return ER_FAILED;
+    }
+
+  if (DATETIME_IS_NULL (&class_->created_time))
+    {
+      error = db_get_statement_datetime (&current_datetime);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      class_->created_time = *db_get_datetime (&current_datetime);
+      class_->updated_time = class_->created_time;
     }
 
   /* now that we're ready, make sure attribute/methods are stamped with the proper class mop */
@@ -12447,6 +12446,13 @@ install_new_representation (MOP classop, SM_CLASS * class_, SM_TEMPLATE * flat)
   for (m = flat->class_methods; m != NULL; m = (SM_METHOD *) m->header.next)
     {
       assign_method_id (class_, m, 1);
+    }
+
+  /* the attribute ids are final now and nothing is installed yet: an error here leaves the class as it was */
+  error = sensitivity_label_drop_of_removed_attributes (classop, class_, flat);
+  if (error != NO_ERROR)
+    {
+      return error;
     }
 
   /* if the representation changed but there have been no objects created with the previous representation, don't
@@ -13799,6 +13805,8 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 		  COPY_OID (&serial_obj_id, oidp);
 
 		  AU_SAVE_AND_DISABLE (save);
+		  /* before the delete takes the row's X lock, as in do_drop_serial () */
+		  (void) serial_decache (&serial_obj_id);
 		  error = obj_delete (att->auto_increment);
 		  AU_RESTORE (save);
 
@@ -13961,6 +13969,12 @@ sm_delete_class_mop (MOP op, bool is_cascade_constraints)
 
   /* now delete _db_auth tuples refers to the table */
   error = au_delete_auth_of_dropping_database_object (DB_OBJECT_CLASS, table_name);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+
+  error = sensitivity_label_drop_of_dropped_class (class_);
   if (error != NO_ERROR)
     {
       goto end;
@@ -14697,7 +14711,9 @@ sm_add_secondary_index_on_partition (MOP classop, DB_CONSTRAINT_TYPE constraint_
 				     const char *constraint_name, const char **att_names, const int *asc_desc,
 				     const int *attrs_prefix_length, int class_attributes,
 				     SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index,
-				     const char *comment, SM_INDEX_STATUS index_status, MOP * sub_partitions)
+				     const char *comment, SM_INDEX_STATUS index_status,
+				     const DB_DATETIME * created_time, const DB_DATETIME * updated_time,
+				     MOP * sub_partitions)
 {
   int error, i;
   bool set_savept = false;
@@ -14805,7 +14821,7 @@ sm_add_secondary_index_on_partition (MOP classop, DB_CONSTRAINT_TYPE constraint_
 
       error = sm_add_constraint (sub_partitions[i], constraint_type, constraint_name, att_names, asc_desc,
 				 attrs_prefix_length, class_attributes, new_filter_index_info, new_func_index_info,
-				 comment, index_status);
+				 comment, index_status, created_time, updated_time);
     }
 
 end:
@@ -14843,6 +14859,9 @@ end:
  *     		refer to instance attributes.
  *   comment(in): constraint comment
  *   is_online_index(in):
+ *   created_time(in): created_time of the index that this one replaces; NULL for a new index
+ *   updated_time(in): updated_time of the index that this one replaces when the statement does not name the index;
+ *		       NULL otherwise
  *
  *  Note: When adding NOT NULL constraint, this function doesn't check the
  *	  existing values of the attribute. To make sure NOT NULL constraint
@@ -14852,7 +14871,7 @@ int
 sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *constraint_name, const char **att_names,
 		   const int *asc_desc, const int *attrs_prefix_length, int class_attributes,
 		   SM_PREDICATE_INFO * filter_index, SM_FUNCTION_INFO * function_index, const char *comment,
-		   SM_INDEX_STATUS index_status)
+		   SM_INDEX_STATUS index_status, const DB_DATETIME * created_time, const DB_DATETIME * updated_time)
 {
   int error = NO_ERROR;
   SM_TEMPLATE *def = NULL;
@@ -14996,7 +15015,7 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 	      error = sm_add_secondary_index_on_partition (classop, constraint_type, constraint_name, att_names,
 							   asc_desc, attrs_prefix_length, class_attributes,
 							   filter_index, function_index, comment, index_status,
-							   sub_partitions);
+							   created_time, updated_time, sub_partitions);
 	      if (error != NO_ERROR)
 		{
 		  if (sub_partitions != NULL)
@@ -15015,7 +15034,8 @@ sm_add_constraint (MOP classop, DB_CONSTRAINT_TYPE constraint_type, const char *
 	}
 
       error = smt_add_constraint (def, constraint_type, constraint_name, att_names, asc_desc, attrs_prefix_length,
-				  class_attributes, NULL, filter_index, function_index, comment, index_status);
+				  class_attributes, NULL, filter_index, function_index, comment, index_status,
+				  created_time, updated_time);
       if (error != NO_ERROR)
 	{
 	  smt_quit (def);
@@ -15418,6 +15438,8 @@ sm_save_constraint_info (SM_CONSTRAINT_INFO ** save_info, const SM_CLASS_CONSTRA
 
   new_constraint->comment = (c->comment == NULL) ? NULL : strdup (c->comment);
   new_constraint->index_status = c->index_status;
+  new_constraint->created_time = c->created_time;
+  new_constraint->updated_time = c->updated_time;
 
   assert (c->attributes != NULL);
   for (crt_att_p = c->attributes, num_atts = 0; *crt_att_p != NULL; ++crt_att_p)
@@ -15630,7 +15652,7 @@ sm_add_histogram (MOP classop, const char *attr_name, int bucket_count, bool wit
   if (error == ER_BTREE_UNIQUE_FAILED)
     {
       /* Another session inserted this column's row while we were inserting ours.  The existence
-       * check above reads the latest committed version and takes no lock (CBRD-27369), so it
+       * check above reads under a catalog read snapshot and takes no lock (CBRD-27369), so it
        * cannot see a concurrent uncommitted insert -- this unique violation is the only place
        * that race shows, and any two sessions first-collecting the same column reach it.  The
        * unique insert waits for the other transaction, so by the time this error comes back that
@@ -16902,4 +16924,45 @@ sm_is_catcls_disabled (void)
 #else
   return false;
 #endif
+}
+
+/*
+ * sm_update_class_timestamp() - set updated_time of the class a statement names to the statement time, and flush
+ *				 the class
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ */
+int
+sm_update_class_timestamp (MOP classop)
+{
+  SM_CLASS *class_ = NULL;
+  DB_VALUE current_datetime;
+  const DB_DATETIME *now;
+  int error;
+
+  error = au_fetch_class_force (classop, &class_, AU_FETCH_WRITE);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  error = db_get_statement_datetime (&current_datetime);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+  now = db_get_datetime (&current_datetime);
+
+  /* stamped and flushed earlier in this statement */
+  if (class_->updated_time.date == now->date && class_->updated_time.time == now->time)
+    {
+      return NO_ERROR;
+    }
+
+  ws_dirty (classop);
+  class_->updated_time = *now;
+
+  /* flush now: _db_class is written only when the class is flushed, and a
+   * later SELECT on the catalog in the same transaction does not flush it */
+  return locator_flush_class (classop);
 }

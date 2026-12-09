@@ -71,7 +71,9 @@
 
 #include "dbtype.h"
 #include "method_callback.hpp"
+#include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
+#include "transaction_cl.h"
 
 #if !defined(WINDOWS)
 void (*prev_sigfpe_handler) (int) = SIG_DFL;
@@ -79,6 +81,8 @@ void (*prev_sigfpe_handler) (int) = SIG_DFL;
 #else
 #include "wintcp.h"
 #endif /* !WINDOWS */
+
+#define UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD "aDDuSERwITHpASSWORD"
 
 /* host status for marking abnormal host status */
 typedef struct db_host_status DB_HOST_STATUS;
@@ -138,6 +142,16 @@ static CUB_THREAD_LOCAL int db_Row_count = DB_ROW_COUNT_NOT_SET;
 #if defined(CS_MODE) && defined(MULTI_CONN_TO_A_SERVER)
 static BOOT_CLIENT_CREDENTIAL gv_client_credential;
 
+/* the password forms the main client logged in with; a sub-client proves the same password (see db_restart_sub ()) */
+typedef struct db_client_password DB_CLIENT_PASSWORD;
+struct db_client_password
+{
+  char des_oldstyle[AU_MAX_PASSWORD_BUF + 4];
+  char sha1[AU_MAX_PASSWORD_BUF + 4];
+  char sha2_512[AU_MAX_PASSWORD_BUF + 4];
+};
+static DB_CLIENT_PASSWORD gv_client_password;
+
 // *INDENT-OFF* 
 static  std::atomic <bool> g_ready_to_sub = false; // flag indicating successful connection in db_restart()
 // *INDENT-ON*
@@ -157,7 +171,8 @@ db_is_main_client_thread (void)
 }
 
 /*
- * g_sub_client_mutex protects the changes of g_ready_to_sub, g_num_sub_clients and gv_client_credential, so that
+ * g_sub_client_mutex protects the changes of g_ready_to_sub, g_num_sub_clients, gv_client_credential and
+ * gv_client_password, so that
  * the main client is not restarted or shut down while a sub-client is starting or alive.
  */
 /* *INDENT-OFF* */
@@ -170,9 +185,10 @@ static CUB_THREAD_LOCAL bool db_Is_sub_client_registered = false;
  * db_register_sub_client () - register the calling thread as a sub-client
  *   return: NO_ERROR, or ER_MAIN_CLIENT_NOT_READY if the main client is not ready
  *   client_credential(out): copy of the credential of the main client
+ *   password(out): copy of the password forms of the main client
  */
 static int
-db_register_sub_client (BOOT_CLIENT_CREDENTIAL * client_credential)
+db_register_sub_client (BOOT_CLIENT_CREDENTIAL * client_credential, DB_CLIENT_PASSWORD * password)
 {
   std::lock_guard < std::mutex > lock (g_sub_client_mutex);
 
@@ -188,6 +204,7 @@ db_register_sub_client (BOOT_CLIENT_CREDENTIAL * client_credential)
     }
 
   *client_credential = gv_client_credential;
+  *password = gv_client_password;
   g_num_sub_clients++;
   db_Is_sub_client_registered = true;
 
@@ -226,6 +243,7 @@ db_close_sub_client_registration (void)
 
   /* no more sub-clients can be started from now on */
   (void) g_ready_to_sub.store (false, std::memory_order_release);
+  memset (&gv_client_password, 0, sizeof (gv_client_password));
   return g_num_sub_clients;
 }
 
@@ -251,6 +269,7 @@ db_check_no_sub_client_and_block (const char *api_name)
 
   /* no more sub-clients can be started from now on */
   (void) g_ready_to_sub.store (false, std::memory_order_release);
+  memset (&gv_client_password, 0, sizeof (gv_client_password));
   return NO_ERROR;
 }
 #endif
@@ -1088,6 +1107,11 @@ db_restart (const char *program, int print_version, const char *volume)
       client_credential.connect_order = db_Connect_order;
       client_credential.client_ip_addr = db_Client_ip_addr;
 
+      /* a restart without db_shutdown () (e.g., after a server failure) initializes the workspace the kept trees
+       * of SQL-level prepared statements point into again; they would be released only when the new session id
+       * is set, after that */
+      db_prepared_tree_free_all ();
+
       error = boot_restart_client (&client_credential);
       if (error != NO_ERROR)
 	{
@@ -1098,6 +1122,7 @@ db_restart (const char *program, int print_version, const char *volume)
 	  db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
 	  strncpy (db_Database_name, volume, DB_MAX_IDENTIFIER_LENGTH);
 	  install_static_methods ();
+	  sp_reset_context ();
 #if !defined(WINDOWS)
 #if defined(SA_MODE) && (defined(LINUX) || defined(x86_SOLARIS))
 	  prev_sigfpe_handler = os_set_signal_handler (SIGFPE, sigfpe_handler);
@@ -1110,6 +1135,9 @@ db_restart (const char *program, int print_version, const char *volume)
 	    std::lock_guard < std::mutex > lock (g_sub_client_mutex);
 
 	    gv_client_credential = client_credential;
+	    strcpy (gv_client_password.des_oldstyle, Au_user_password_des_oldstyle);
+	    strcpy (gv_client_password.sha1, Au_user_password_sha1);
+	    strcpy (gv_client_password.sha2_512, Au_user_password_sha2_512);
 	    gv_main_client_thread = pthread_self ();
 	    (void) g_ready_to_sub.store (true, std::memory_order_release);
 	  }
@@ -1141,6 +1169,7 @@ db_restart_sub (int sub_index)
 {
   int error = NO_ERROR;
   BOOT_CLIENT_CREDENTIAL client_credential;
+  DB_CLIENT_PASSWORD password;
   char program_name[512];
 
   if (db_is_main_client_thread ())
@@ -1174,7 +1203,7 @@ db_restart_sub (int sub_index)
   er_init_sub_client_context ();
 
   /* register as a sub-client, so that the main client is not restarted or shut down while this one is alive */
-  error = db_register_sub_client (&client_credential);
+  error = db_register_sub_client (&client_credential, &password);
   if (error != NO_ERROR)
     {
       return error;
@@ -1202,6 +1231,12 @@ db_restart_sub (int sub_index)
       goto error;
     }
 
+  /* the server still asks this connection to prove the password: prove the one the main client logged in with */
+  strcpy (Au_user_password_des_oldstyle, password.des_oldstyle);
+  strcpy (Au_user_password_sha1, password.sha1);
+  strcpy (Au_user_password_sha2_512, password.sha2_512);
+  memset (&password, 0, sizeof (password));
+
   db_Connect_status = DB_CONNECTION_STATUS_CONNECTED;
 
   error = boot_restart_client_sub (&client_credential);
@@ -1215,6 +1250,7 @@ db_restart_sub (int sub_index)
 
 error:
   /* release the resources of this thread */
+  memset (&password, 0, sizeof (password));
   db_Connect_status = DB_CONNECTION_STATUS_NOT_CONNECTED;
   db_Disable_modifications = 0;
   au_ctx_destructor ();
@@ -1294,6 +1330,7 @@ db_shutdown (void)
   (void) os_set_signal_handler (SIGFPE, prev_sigfpe_handler);
 #endif
   db_Disable_modifications = 0;
+  sp_reset_context ();
 
   db_free_execution_plan ();
 
@@ -1311,6 +1348,8 @@ db_shutdown_without_request_to_server (void)
     }
 #endif
 
+  /* no db_end_session () here, so the session id does not change and would not release them */
+  db_prepared_tree_free_all ();
   boot_client_all_finalize (OPTIONAL_FINALIZATION);
 }
 
@@ -1346,6 +1385,9 @@ db_shutdown_sub ()
     }
 
   (void) db_end_session ();
+  /* the kept trees of this sub-client's thread: db_end_session () changes the session id, which releases them, only
+   * when it succeeds and the session is not kept */
+  db_prepared_tree_free_all ();
   db_Disable_modifications = 0;
 
   (void) boot_shutdown_client_sub ();
@@ -1440,6 +1482,7 @@ db_end_session (void)
     }
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  sp_reset_context ();
 
   is_doing_end_session = -1;
 
@@ -1504,6 +1547,12 @@ db_commit_transaction (void)
   CHECK_CONNECT_ERROR ();
   /* CHECK_MODIFICATION_ERROR (); */
 
+  retval = sp_check_statement_allowed (SP_STMT_TCL, PT_COMMIT_WORK);
+  if (retval != NO_ERROR)
+    {
+      return retval;
+    }
+
   /* API does not support RETAIN LOCK */
   retval = tran_commit (false);
 
@@ -1528,6 +1577,12 @@ db_abort_transaction (void)
 
   CHECK_CONNECT_ERROR ();
   /* CHECK_MODIFICATION_ERROR (); */
+
+  error = sp_check_statement_allowed (SP_STMT_TCL, PT_ROLLBACK_WORK);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   error = tran_abort ();
 
@@ -1613,6 +1668,12 @@ db_savepoint_transaction (const char *savepoint_name)
   int retval;
 
   CHECK_CONNECT_ERROR ();
+
+  retval = sp_check_statement_allowed (SP_STMT_TCL, PT_SAVEPOINT);
+  if (retval != NO_ERROR)
+    {
+      return retval;
+    }
 
   retval = db_savepoint_transaction_internal (savepoint_name);
 
@@ -2054,6 +2115,8 @@ db_find_user_to_drop (const char *name, DB_OBJECT ** user)
  * name(in)   : user name
  * exists(out): pointer to flag, set if user already exists
  *
+ * Note: it creates a user without a password, so it is refused while enable_account_policy is on;
+ *       use db_add_user_with_password () then.
  */
 DB_OBJECT *
 db_add_user (const char *name, int *exists)
@@ -2064,9 +2127,74 @@ db_add_user (const char *name, int *exists)
   CHECK_1ARG_NULL (name);
   CHECK_MODIFICATION_NULL ();
 
+  if (prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+    {
+      (void) au_check_password_policy (name, NULL);
+      return NULL;
+    }
+
   retval = au_add_user (name, exists);
 
   return (retval);
+}
+
+/*
+ * db_add_user_with_password() - This will add a new user with its password.
+ *       Only the DBA can add users. If the user already exists, its object
+ *       pointer will be returned, the exists flag will be set to non-zero
+ *       and its password is not changed. The exists pointer can be NULL if
+ *       the caller isn't interested in this value.
+ *
+ * return     : new user object, or NULL with the error set
+ * name(in)   : user name
+ * password(in): plain text password; NULL or "" gives no password, which
+ *               enable_account_policy refuses
+ * exists(out): pointer to flag, set if user already exists
+ *
+ * Note: a password that is refused leaves no user behind.
+ */
+DB_OBJECT *
+db_add_user_with_password (const char *name, const char *password, int *exists)
+{
+  DB_OBJECT *user;
+  int user_exists = 0;
+  int error;
+
+  CHECK_CONNECT_NULL ();
+  CHECK_1ARG_NULL (name);
+  CHECK_MODIFICATION_NULL ();
+
+  error = tran_system_savepoint (UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD);
+  if (error != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  user = au_add_user (name, &user_exists);
+  if (exists != NULL)
+    {
+      *exists = user_exists;
+    }
+  if (user == NULL || user_exists)
+    {
+      return user;
+    }
+
+  /* with the policy off, no password is set as CREATE USER does without a PASSWORD clause */
+  if (password != NULL || prm_get_bool_value (PRM_ID_ENABLE_ACCOUNT_POLICY))
+    {
+      error = au_set_password_encrypt (user, password);
+      if (error != NO_ERROR)
+	{
+	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+	    {
+	      (void) tran_abort_upto_system_savepoint (UNIQUE_SAVEPOINT_ADD_USER_WITH_PASSWORD);
+	    }
+	  return NULL;
+	}
+    }
+
+  return user;
 }
 
 /*
@@ -3199,6 +3327,11 @@ db_chn (DB_OBJECT * obj, DB_FETCH_MODE purpose)
   return chn;
 }
 
+/* generation of the parameters: incremented each time db_set_system_parameters () succeeds, also when it sets a
+ * parameter back to its default, and never decremented. Not the number of changed parameters; see
+ * db_get_system_parameters_generation (). */
+static unsigned int db_Sysprm_generation = 0;
+
 /*
  * db_set_system_parameters () - set new values to system parameters
  *
@@ -3289,11 +3422,30 @@ db_set_system_parameters (const char *data)
 
   /* convert SYSPRM_ERR to error code */
   error = sysprm_set_error (rc, data);
+  if (error == NO_ERROR)
+    {
+      db_Sysprm_generation++;
+    }
 
 cleanup:
   /* clean up */
   sysprm_free_assign_values (&assignments);
   return error;
+}
+
+/*
+ * db_get_system_parameters_generation () - the generation of the parameters set through db_set_system_parameters ()
+ *
+ * return : the generation; it wraps around, so compare it for equality only
+ *
+ * Note: lets a broker tell cheaply whether the parameters may have changed while it served a request: a different
+ *	 generation means it has to compare the values again. Setting a parameter back to its default also moves the
+ *	 generation, so that the comparison finds the parameter no longer changed.
+ */
+unsigned int
+db_get_system_parameters_generation (void)
+{
+  return db_Sysprm_generation;
 }
 
 /*

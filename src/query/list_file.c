@@ -1862,6 +1862,7 @@ qfile_merge_tuple_add_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, 
   QFILE_TUPLE_COL_SRC *src;
   QFILE_TUPLE_RECORD *rec;
   const char *body;
+  DB_VALUE hash_key;		/* src[] points to it until the tuple is written below the loop */
   int n = merge_info_p->ls_pos_cnt;
   int i, len, size;
   bool is_null;
@@ -1872,8 +1873,18 @@ qfile_merge_tuple_add_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p, 
       return ER_FAILED;
     }
 
-  for (i = 0; i < n; i++)
+  i = 0;
+  if (n > 0 && merge_info_p->ls_pos_list[0] == QFILE_RESERVED_HASH_KEY_POS)
     {
+      db_make_int (&hash_key, -1);
+      qfile_col_src_set_value (&src[0], &hash_key);
+      i = 1;
+    }
+
+  for (; i < n; i++)
+    {
+      assert (merge_info_p->ls_pos_list[i] != QFILE_RESERVED_HASH_KEY_POS);
+
       rec = (merge_info_p->ls_outer_inner_list[i] == QFILE_OUTER_LIST) ? outer_rec : inner_rec;
       if (rec != NULL)
 	{
@@ -2172,7 +2183,7 @@ get_page:
   /* append pages until a network page is full */
   while ((*page_size_p + DB_PAGESIZE) <= IO_MAX_PAGE_SIZE)
     {
-      page_p = qmgr_get_old_page (thread_p, &vpid, tfile_vfid_p);
+      page_p = qmgr_get_old_page_read_only (thread_p, &vpid, tfile_vfid_p);
       if (page_p == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);
@@ -2965,6 +2976,13 @@ qfile_truncate_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id)
   if (list_id->last_pgptr != NULL)
     {
       qfile_close_list (thread_p, list_id);
+    }
+
+  if (list_id->dependent_list_id != NULL)
+    {
+      /* the truncated list no longer links to the pages of its dependent lists */
+      qfile_destroy_list (thread_p, list_id->dependent_list_id);
+      QFILE_FREE_AND_INIT_LIST_ID (list_id->dependent_list_id);
     }
 
   list_id->tuple_cnt = 0;
@@ -3790,7 +3808,7 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	      vpid.volid = NULL_VOLID;
 	      vpid.pageid = m_membuf_index++;
 
-	      PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, sinfo->membuf_tfile);
+	      PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, sinfo->membuf_tfile);
 	      if (page == NULL)
 		{
 		  assert_release_error (er_errid () != NO_ERROR);
@@ -3845,7 +3863,7 @@ sector_page_iterator::get_next_page (THREAD_ENTRY * thread_p, QFILE_LIST_SECTOR_
 	   * these are disk pages read by VPID, and qmgr_get_old_page/qmgr_free_old_page tolerate a NULL tfile. */
 	  QMGR_TEMP_FILE *tfile = (QMGR_TEMP_FILE *) tfiles[m_sector_index];
 
-	  PAGE_PTR page = qmgr_get_old_page (thread_p, &vpid, tfile);
+	  PAGE_PTR page = qmgr_get_old_page_read_only (thread_p, &vpid, tfile);
 	  if (page == NULL)
 	    {
 	      assert_release_error (er_errid () != NO_ERROR);
@@ -4121,7 +4139,7 @@ qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes_p, void
 	      sort_info_p->fixed_page = page_p;
 	    }
 #else /* not SortCache */
-	  page_p = qmgr_get_old_page_simple_fix (thread_p, &vpid, list_id_p->tfile_vfid);
+	  page_p = qmgr_get_old_page_read_only (thread_p, &vpid, list_id_p->tfile_vfid);
 	  if (page_p == NULL)
 	    {
 	      assert (er_errid () != NO_ERROR);
@@ -4169,7 +4187,7 @@ qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes_p, void
 		}
 	    }
 #if 1				/* not SortCache */
-	  qmgr_free_old_page_simple_fix_and_init (thread_p, page_p, list_id_p->tfile_vfid);
+	  qmgr_free_old_page_and_init (thread_p, page_p, list_id_p->tfile_vfid);
 #endif /* not SortCache */
 	}
       else
@@ -5346,7 +5364,7 @@ qfile_assemble_overflow_tuple (THREAD_ENTRY * thread_p, PAGE_PTR first_page_p, Q
 	}
 
       /* next overflow page */
-      overflow_page_p = qmgr_get_old_page (thread_p, &overflow_vpid, tfile_vfid_p);
+      overflow_page_p = qmgr_get_old_page_read_only (thread_p, &overflow_vpid, tfile_vfid_p);
       if (overflow_page_p == NULL)
 	{
 	  assert_release_error (er_errid () != NO_ERROR);
@@ -5810,7 +5828,7 @@ qfile_open_list_scan (QFILE_LIST_ID * list_id_p, QFILE_LIST_SCAN_ID * scan_id_p)
   scan_id_p->status = S_OPENED;
   scan_id_p->position = S_BEFORE;
   scan_id_p->keep_page_on_finish = 0;
-  scan_id_p->is_read_only = false;
+  scan_id_p->is_read_only = true;
   scan_id_p->curr_vpid.pageid = NULL_PAGEID;
   scan_id_p->curr_vpid.volid = NULL_VOLID;
   QFILE_CLEAR_LIST_ID (&scan_id_p->list_id);
@@ -6046,16 +6064,13 @@ qfile_compare_equal_db_value_array (const void *key1, const void *key2)
 
 /*
  * qfile_list_cache_values_equal () - CBRD-27583: whether two values bound to position i of cached results are
- *   equal: by the position's comparison, NULLs equal (total order), as mht_compare_dbvalues_are_equal compares them
- *   by their types without one
+ *   equal: by the position's comparison, NULLs equal (total order)
  */
 static bool
 qfile_list_cache_values_equal (const DOMAIN_COMPARE * compares, int i, const DB_VALUE * val1, const DB_VALUE * val2)
 {
-  if (compares == NULL)
-    {
-      return mht_compare_dbvalues_are_equal (val1, val2);
-    }
+  /* a key with values has its entry's comparisons (qfile_list_cache_key_of) */
+  assert (compares != NULL);
   return val1 == val2
     || eval_compare_values_resolved (thread_get_thread_entry_info (), &compares[i], NULL, val1, val2, 1, NULL) == DB_EQ;
 }

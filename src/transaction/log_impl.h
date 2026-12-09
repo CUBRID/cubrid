@@ -58,6 +58,7 @@
 #include "tde.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
+#include "transaction_exec_token.hpp"
 #include "transaction_transient.hpp"
 #include "lockfree_circular_queue.hpp"
 
@@ -526,6 +527,8 @@ struct log_tdes
   struct log_repl *repl_records;	/* replication records */
   LOG_LSA repl_insert_lsa;	/* insert or mvcc update target lsa */
   LOG_LSA repl_update_lsa;	/* in-place update target lsa */
+  LOG_LSA_QUEUE oos_insert_lsa_queue;	/* for oos replication log */
+  bool oos_suppress_insert_lsa_queueing;	/* skip auto queueing of chunk LSAs during multi-chunk OOS logging */
   void *first_save_entry;	/* first save entry for the transaction */
 
   int suppress_replication;	/* suppress writing replication logs when flag is set */
@@ -568,6 +571,14 @@ struct log_tdes
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
+
+#if defined (SERVER_MODE)
+  tx_exec_token exec_token;	/* one request at a time runs the transaction (logtb_exec_begin ()) */
+  // *INDENT-OFF*
+  /* its abort is left to the request that ends it: its parallel section's opener or a PL callback's caller */
+  std::atomic<bool> abort_deferred;
+  // *INDENT-ON*
+#endif
 
   // *INDENT-OFF*
 #if defined (SERVER_MODE) || (defined (SA_MODE) && defined (__cplusplus))
@@ -678,7 +689,10 @@ struct log_global
 {
   TRANTABLE trantable;		/* Transaction table */
   LOG_APPEND_INFO append;	/* The log append info */
-  LOG_PRIOR_LSA_INFO prior_info;
+  /* own cache line: every log record writes prior_info, and every logtb_* lookup reads trantable.all_tdes */
+  // *INDENT-OFF*
+  alignas (64) LOG_PRIOR_LSA_INFO prior_info;
+  // *INDENT-ON*
   LOG_HEADER hdr;		/* The log header */
   LOG_ARCHIVES archive;		/* Current archive information */
   LOG_PAGEID run_nxchkpt_atpageid;
@@ -686,7 +700,7 @@ struct log_global
   LOG_LSA flushed_lsa_lower_bound;	/* lsa */
   pthread_mutex_t chkpt_lsa_lock;
 #endif				/* SERVER_MODE */
-  LOG_LSA chkpt_redo_lsa;
+  LOG_LSA_ATOMIC chkpt_redo_lsa;
   DKNPAGES chkpt_every_npages;	/* How frequent a checkpoint should be taken ? */
   LOG_RECVPHASE rcv_phase;	/* Phase of the recovery */
   LOG_LSA rcv_phase_lsa;	/* LSA of phase (e.g. Restart) */
@@ -978,7 +992,7 @@ extern worker_pool_type<> *g_backup_read_worker_pool;
 #define LOG_THREAD_TRAN_ARGS(thread_p) "(SA_MODE)"
 #else	/* !SA_MODE */	       /* SERVER_MODE */
 #define LOG_THREAD_TRAN_MSG "(thr=%d, trid=%d)"
-#define LOG_THREAD_TRAN_ARGS(thread_p) thread_get_current_entry_index (), LOG_FIND_CURRENT_TDES (thread_p)
+#define LOG_THREAD_TRAN_ARGS(thread_p) thread_get_current_entry_index (), logtb_find_current_tranid (thread_p)
 #endif /* SERVER_MODE */
 
 extern int logpb_initialize_pool (THREAD_ENTRY * thread_p);
@@ -1062,6 +1076,7 @@ extern void logpb_push_backup_read_task (cubthread::entry_task * task);
 extern void logpb_destroy_backup_read_worker_pool ();
 extern int logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 			  const char *prefix_logname, bo_restart_arg * r_args);
+extern int logpb_mark_restore_incomplete (THREAD_ENTRY * thread_p, int vdes, const char *vlabel);
 extern int logpb_copy_database (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const char *to_db_fullname,
 				const char *to_logpath, const char *to_prefix_logname, const char *toext_path,
 				const char *fileof_vols_and_copypaths);
@@ -1102,6 +1117,7 @@ extern bool logtb_am_i_sole_tran (THREAD_ENTRY * thread_p);
 extern void logtb_i_am_not_sole_tran (THREAD_ENTRY * thread_p);
 #endif
 extern bool logtb_am_i_dba_client (THREAD_ENTRY * thread_p);
+extern bool logtb_am_i_dba_group_client (THREAD_ENTRY * thread_p);
 extern int logtb_assign_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE state,
 				    const BOOT_CLIENT_CREDENTIAL * client_credential, TRAN_STATE * current_state,
 				    int wait_msecs, TRAN_ISOLATION isolation);
@@ -1162,6 +1178,15 @@ extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * co
 extern bool logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking, int tran_index);
 extern bool logtb_is_active (THREAD_ENTRY * thread_p, TRANID trid);
 extern bool logtb_is_current_active (THREAD_ENTRY * thread_p);
+extern void logtb_exec_begin (THREAD_ENTRY * thread_p);
+extern void logtb_exec_end (THREAD_ENTRY * thread_p);
+extern bool logtb_exec_yield (THREAD_ENTRY * thread_p);
+extern void logtb_exec_resume (THREAD_ENTRY * thread_p, bool yielded);
+extern bool logtb_exec_try_take (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern void logtb_exec_untake (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern void logtb_exec_switch (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+extern bool logtb_is_abort_deferred (int tran_index);
+extern int logtb_fail_if_abort_deferred (int tran_index);
 extern bool logtb_istran_finished (THREAD_ENTRY * thread_p, TRANID trid);
 extern void logtb_disable_update (THREAD_ENTRY * thread_p);
 extern void logtb_enable_update (THREAD_ENTRY * thread_p);
@@ -1200,10 +1225,13 @@ extern int xlogtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p);
 
 extern bool logtb_is_current_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid);
 extern bool logtb_is_active_other_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid);
-extern bool logtb_has_active_savepoint (THREAD_ENTRY * thread_p);
-extern int logtb_wait_for_tran_end (THREAD_ENTRY * thread_p, MVCCID mvccid);
+extern int logtb_wait_for_tran_end (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * seen);
+extern int logtb_wait_for_tran_end_on_row (THREAD_ENTRY * thread_p, const LK_STAMP_SEEN * seen, LK_HELD_ROW * held);
 extern bool logtb_is_mvccid_committed (THREAD_ENTRY * thread_p, MVCCID mvccid);
 extern MVCC_SNAPSHOT *logtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p);
+extern MVCC_SNAPSHOT *logtb_get_catalog_read_snapshot (THREAD_ENTRY * thread_p, MVCC_SNAPSHOT * local,
+						       bool * holds_vacuum);
+extern void logtb_release_catalog_read_snapshot (THREAD_ENTRY * thread_p, const MVCC_SNAPSHOT * local);
 extern void logtb_complete_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool committed);
 extern void logtb_complete_sub_mvcc (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 
@@ -1256,8 +1284,7 @@ extern void logpb_page_get_first_null_block_lsa (THREAD_ENTRY * thread_p, LOG_PA
 extern void logtb_slam_transaction (THREAD_ENTRY * thread_p, int tran_index);
 extern int xlogtb_kill_tran_index (THREAD_ENTRY * thread_p, int kill_tran_index, char *kill_user, char *kill_host,
 				   int kill_pid);
-extern int xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_id, bool is_dba_group_member,
-					  bool interrupt_only);
+extern int xlogtb_kill_or_interrupt_tran (THREAD_ENTRY * thread_p, int tran_id, bool interrupt_only);
 extern THREAD_ENTRY *logtb_find_thread_by_tran_index (int tran_index);
 extern THREAD_ENTRY *logtb_find_thread_by_tran_index_except_me (int tran_index);
 extern int logtb_get_current_tran_index (void);

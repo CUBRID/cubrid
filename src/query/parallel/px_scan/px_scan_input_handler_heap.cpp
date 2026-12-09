@@ -22,8 +22,8 @@
 
 #include "px_scan_input_handler_heap.hpp"
 #include "error_code.h"
-#include "bit.h"
 #include "heap_file.h"
+#include "log_impl.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -38,136 +38,156 @@ namespace parallel_scan
 
   int input_handler_heap::initialize (THREAD_ENTRY *thread_p, HFID *hfid, SCAN_ID *scan_id)
   {
+    (void) thread_p;
+    (void) hfid;
     m_tl_scan_cache = &scan_id->s.hsid.scan_cache;
     /* open_scan should have succeeded */
     assert (m_tl_scan_cache->debug_initpattern == 12345);
-    int idx = m_splited_ftab_set_idx.fetch_add (1);
-    if (idx < 0 || (size_t) idx >= m_splited_ftab_set.size ())
+    if (!m_use_granules)
       {
-	assert_release (false);
-	return ER_FAILED;
+	int idx = m_splited_ftab_set_idx.fetch_add (1);
+	if (idx < 0 || (size_t) idx >= m_splited_ftab_set.size ())
+	  {
+	    assert_release (false);
+	    return ER_FAILED;
+	  }
+	m_tl_ftab_set = &m_splited_ftab_set[idx];
       }
-    m_tl_ftab_set = &m_splited_ftab_set[idx];
+    else
+      {
+	m_tl_ftab_set = NULL;
+      }
     m_tl_vpid = VPID_INITIALIZER;
     m_tl_pgoffset = 0;
     m_tl_ftab = FILE_PARTIAL_SECTOR_INITIALIZER;
     return NO_ERROR;
   }
 
-  int input_handler_heap::init_on_main (THREAD_ENTRY *thread_p, HFID hfid, int parallelism)
+  int input_handler_heap::init_on_main (THREAD_ENTRY *thread_p, HFID hfid, int parallelism,
+					const FILE_FTAB_COLLECTOR *page_list, bool use_page_granules)
   {
-    FILE_FTAB_COLLECTOR collector;
-    int error_code;
+    (void) thread_p;
     m_hfid = hfid;
+    m_use_granules = use_page_granules;
+    m_granules.clear ();
 
-    error_code = file_get_all_data_sectors (thread_p, &m_hfid.vfid, &collector);
-    if (error_code != NO_ERROR)
+    if (!m_use_granules)
       {
-	if (collector.partsect_ftab != NULL)
+	/* the page bitmap the scan's open took after the statement's snapshot (scan_heap_scan_page_list ()), split
+	 * among the workers again at every open and rewind */
+	m_ftab_set.convert (page_list);
+	m_splited_ftab_set = m_ftab_set.split (parallelism);
+	m_splited_ftab_set_idx.store (0);
+	m_ftab_set.clear ();
+	return NO_ERROR;
+      }
+
+    /* Partition the page bitmap into dynamic page-range granules (morsels) for fan-out hash probe driving scans
+     * so workers balance both small driving tables (fewer sectors than workers) and skewed join expansion. */
+    size_t total_pages = 0;
+    for (int i = 0; i < page_list->nsects; i++)
+      {
+	total_pages += (size_t) bit64_count_ones (page_list->partsect_ftab[i].page_bitmap);
+      }
+
+    size_t target_granules = (size_t) MAX (parallelism, 1) * 4;
+    size_t granule_pages = total_pages / target_granules;
+    if (granule_pages < 1)
+      {
+	granule_pages = 1;
+      }
+    else if (granule_pages > DISK_SECTOR_NPAGES)
+      {
+	granule_pages = DISK_SECTOR_NPAGES;
+      }
+
+    m_granules.reserve (MAX ((size_t) page_list->nsects, target_granules));
+    for (int i = 0; i < page_list->nsects; i++)
+      {
+	const FILE_PARTIAL_SECTOR &sec = page_list->partsect_ftab[i];
+	UINT64 bm = sec.page_bitmap;
+	if (bm == 0)
 	  {
-	    db_private_free_and_init (thread_p, collector.partsect_ftab);
+	    continue;
 	  }
-	return error_code;
+	if ((size_t) bit64_count_ones (bm) <= granule_pages)
+	  {
+	    m_granules.push_back (sec);
+	    continue;
+	  }
+	while (bm != 0)
+	  {
+	    UINT64 sub_bm = 0;
+	    for (size_t k = 0; k < granule_pages && bm != 0; k++)
+	      {
+		UINT64 lsb = bm & (0ULL - bm);
+		sub_bm |= lsb;
+		bm ^= lsb;
+	      }
+	    FILE_PARTIAL_SECTOR g;
+	    g.vsid = sec.vsid;
+	    g.page_bitmap = sub_bm;
+	    m_granules.push_back (g);
+	  }
       }
-    m_ftab_set.convert (&collector);
-    m_splited_ftab_set = m_ftab_set.split (parallelism);
-    m_splited_ftab_set_idx.store (0);
-    m_ftab_set.clear();
 
-    if (collector.partsect_ftab != NULL)
-      {
-	db_private_free_and_init (thread_p, collector.partsect_ftab);
-      }
+    m_granule_idx.store (0, std::memory_order_relaxed);
     return NO_ERROR;
   }
 
   SCAN_CODE input_handler_heap::get_next_vpid_with_fix (THREAD_ENTRY *thread_p, VPID *vpid)
   {
-    int error_code = NO_ERROR;
-
-    bool found = false;
-    while (!found)
+    for (;;)
       {
 	if (VPID_ISNULL (&m_tl_vpid))
 	  {
-	    m_tl_ftab = m_tl_ftab_set->get_next();
-	    if (VSID_IS_NULL (&m_tl_ftab.vsid))
+	    if (m_use_granules)
 	      {
-		return S_END;
+		size_t idx = m_granule_idx.fetch_add (1, std::memory_order_relaxed);
+		if (idx >= m_granules.size ())
+		  {
+		    if (m_tl_scan_cache->page_watcher.pgptr != NULL)
+		      {
+			pgbuf_ordered_unfix (thread_p, &m_tl_scan_cache->page_watcher);
+		      }
+		    return S_END;
+		  }
+		m_tl_ftab = m_granules[idx];
+	      }
+	    else
+	      {
+		m_tl_ftab = m_tl_ftab_set->get_next ();
+		if (VSID_IS_NULL (&m_tl_ftab.vsid))
+		  {
+		    /* no page is held past the last one, as scan_heap_next_listed_page () leaves it: a last page that
+		     * gave no row is still fixed here, and the worker may join the rows of a batched join after this */
+		    if (m_tl_scan_cache->page_watcher.pgptr != NULL)
+		      {
+			pgbuf_ordered_unfix (thread_p, &m_tl_scan_cache->page_watcher);
+		      }
+		    return S_END;
+		  }
 	      }
 	    m_tl_pgoffset = 0;
 	    m_tl_vpid.volid = m_tl_ftab.vsid.volid;
 	    m_tl_vpid.pageid = SECTOR_FIRST_PAGEID (m_tl_ftab.vsid.sectid);
-	    if (m_tl_vpid.volid == m_hfid.vfid.volid && m_tl_vpid.pageid == m_hfid.vfid.fileid)
-	      {
-		/* skip heap header page */
-		m_tl_pgoffset++;
-		m_tl_vpid.pageid++;
-	      }
 	  }
 
-	for (; m_tl_pgoffset < DISK_SECTOR_NPAGES; m_tl_pgoffset++, m_tl_vpid.pageid++)
+	SCAN_CODE code = heap_page_list_fix_next (thread_p, &m_hfid, &m_tl_ftab, &m_tl_pgoffset,
+			 &m_tl_scan_cache->page_watcher, vpid);
+	if (code == S_SUCCESS)
 	  {
-	    if (bit64_is_set (m_tl_ftab.page_bitmap, (int) m_tl_pgoffset))
-	      {
-		found = true;
-
-		/* release the current page first: the next VPID comes from the scan-start bitmap, not from this page's
-		 * chain link, and holding this page while waiting deadlocks with vacuum deallocating an empty page */
-		if (m_tl_scan_cache->page_watcher.pgptr != NULL)
-		  {
-		    pgbuf_ordered_unfix (thread_p, &m_tl_scan_cache->page_watcher);
-		  }
-
-		error_code = pgbuf_ordered_fix (thread_p, &m_tl_vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ,
-						&m_tl_scan_cache->page_watcher);
-
-		if (m_tl_scan_cache->page_watcher.pgptr == NULL)
-		  {
-		    if (error_code != NO_ERROR && error_code != ER_PB_BAD_PAGEID)
-		      {
-			/* non-dealloc error (e.g. ER_INTERRUPTED): propagate */
-			m_err_messages_p->move_top_error_message_to_this ();
-			m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-			return S_ERROR;
-		      }
-		    /* page valid at bitmap build time but deallocated since; ignorable. */
-		    er_clear ();
-		    found = false;
-		    continue;
-		  }
-
-		assert (pgbuf_get_page_ptype (thread_p, m_tl_scan_cache->page_watcher.pgptr) == PAGE_HEAP);
-
-		if (error_code != NO_ERROR)
-		  {
-		    m_err_messages_p->move_top_error_message_to_this();
-		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return S_ERROR;
-		  }
-
-		if (heap_page_is_bestspace (thread_p, m_tl_scan_cache->page_watcher.pgptr))
-		  {
-		    pgbuf_ordered_unfix (thread_p, &m_tl_scan_cache->page_watcher);
-		    PGBUF_CLEAR_WATCHER (&m_tl_scan_cache->page_watcher);
-		    /* the manual advance is only needed on the S_SUCCESS return path */
-		    found = false;
-		    continue;
-		  }
-
-		*vpid = m_tl_vpid;
-		m_tl_pgoffset++;
-		m_tl_vpid.pageid++;
-		return S_SUCCESS;
-	      }
+	    return S_SUCCESS;
 	  }
-
-	if (m_tl_pgoffset >= DISK_SECTOR_NPAGES)
+	if (code == S_ERROR)
 	  {
-	    VPID_SET_NULL (&m_tl_vpid);
+	    m_err_messages_p->move_top_error_message_to_this ();
+	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    return S_ERROR;
 	  }
+	/* the sector is done */
+	VPID_SET_NULL (&m_tl_vpid);
       }
-    return S_ERROR;	/* unreachable */
   }
 
   int input_handler_heap::finalize (THREAD_ENTRY *thread_p)

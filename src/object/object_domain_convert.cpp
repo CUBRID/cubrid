@@ -317,6 +317,13 @@ tp_value_convert_number (const DB_VALUE *src, DB_VALUE *target, const TP_DOMAIN 
 	{
 	  if constexpr (SRC == DB_TYPE_NUMERIC && MODE != DOMAIN_CONVERT_COMPARE)
 	    {
+	      if (DB_IS_NULL (src))
+		{
+		  /* a string parsed from '' or whitespace only with numeric_empty_string_as_null */
+		  db_value_domain_init (target, DB_TYPE_NUMERIC, desired_domain->precision, desired_domain->scale);
+		  return DOMAIN_COMPATIBLE;
+		}
+
 	      if (desired_domain->precision == DB_VALUE_PRECISION (src)
 		  && desired_domain->scale == DB_VALUE_SCALE (src))
 		{
@@ -647,44 +654,26 @@ tp_make_varchar_conversion (const TP_DOMAIN *desired_domain, const char *new_str
 char *
 tp_ftoa_buffer (const DB_VALUE *src, DB_VALUE *result)
 {
-  /* dtoa() appears to ignore the requested number of digits... */
   const int ndigits = TP_FLOAT_MANTISA_DECIMAL_PRECISION;
-  char *str_float, *rve;
+  char *str_float;
   int decpt, sign;
 
   assert (DB_VALUE_TYPE (src) == DB_TYPE_FLOAT);
   assert (DB_VALUE_TYPE (result) == DB_TYPE_NULL);
 
-  rve = str_float = (char *) db_private_alloc (NULL, TP_FLOAT_AS_CHAR_LENGTH + 1);
+  str_float = (char *) db_private_alloc (NULL, TP_FLOAT_AS_CHAR_LENGTH + 1);
   if (str_float == NULL)
     {
       db_make_null (result);
       return nullptr;
     }
 
-  /* _dtoa just returns the digits sequence and the exponent as for a number in the form 0.4321344e+14 */
-  _dtoa (db_get_float (src), 0, ndigits, &decpt, &sign, &rve, str_float, 1);
-
-  /* rounding should also be performed here */
-  str_float[ndigits] = '\0';	/* _dtoa() disregards ndigits */
+  /* the digits sequence and the exponent as for a number in the form 0.4321344e+14 */
+  numeric_shortest_digits (db_get_float (src), true, ndigits, str_float, &decpt, &sign);
 
   format_floating_point (str_float, str_float + strlen (str_float), ndigits, decpt, sign);
 
   return str_float;
-}
-
-void
-tp_ftoa_char (const DB_VALUE *src, DB_VALUE *result)
-{
-  char *str_float = tp_ftoa_buffer (src, result);
-  if (str_float == nullptr)
-    {
-      return;
-    }
-
-  db_make_char (result, DB_VALUE_PRECISION (result), str_float, strlen (str_float), db_get_string_codeset (result),
-		db_get_string_collation (result));
-  result->need_clear = true;
 }
 
 void
@@ -704,42 +693,25 @@ tp_ftoa_varchar (const DB_VALUE *src, DB_VALUE *result)
 char *
 tp_dtoa_buffer (const DB_VALUE *src, DB_VALUE *result)
 {
-  /* dtoa() appears to ignore the requested number of digits... */
   const int ndigits = TP_DOUBLE_MANTISA_DECIMAL_PRECISION;
-  char *str_double, *rve;
+  char *str_double;
   int decpt, sign;
 
   assert (DB_VALUE_TYPE (src) == DB_TYPE_DOUBLE);
   assert (DB_VALUE_TYPE (result) == DB_TYPE_NULL);
 
-  rve = str_double = (char *) db_private_alloc (NULL, TP_DOUBLE_AS_CHAR_LENGTH + 1);
+  str_double = (char *) db_private_alloc (NULL, TP_DOUBLE_AS_CHAR_LENGTH + 1);
   if (str_double == NULL)
     {
       db_make_null (result);
       return nullptr;
     }
 
-  _dtoa (db_get_double (src), 0, ndigits, &decpt, &sign, &rve, str_double, 0);
-  /* rounding should also be performed here */
-  str_double[ndigits] = '\0';	/* _dtoa() disregards ndigits */
+  numeric_shortest_digits (db_get_double (src), false, ndigits, str_double, &decpt, &sign);
 
   format_floating_point (str_double, str_double + strlen (str_double), ndigits, decpt, sign);
 
   return str_double;
-}
-
-void
-tp_dtoa_char (const DB_VALUE *src, DB_VALUE *result)
-{
-  char *str_double = tp_dtoa_buffer (src, result);
-  if (str_double == nullptr)
-    {
-      return;
-    }
-
-  db_make_char (result, DB_VALUE_PRECISION (result), str_double, strlen (str_double),
-		db_get_string_codeset (result), db_get_string_collation (result));
-  result->need_clear = true;
 }
 
 void
@@ -3870,13 +3842,11 @@ tp_value_convert_float_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_
 				date_conversion_error *error)
 {
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
+  DB_DATA_STATUS data_stat = DATA_STATUS_OK;
 
   {
-    {
-      tp_ftoa_char (src, target);
-    }
-
-    if (DB_IS_NULL (target))
+    char *str_float = tp_ftoa_buffer (src, target);
+    if (str_float == nullptr)
       {
 	if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
@@ -3888,11 +3858,15 @@ tp_value_convert_float_to_char (const DB_VALUE *src, DB_VALUE *target, const TP_
 	    status = DOMAIN_INCOMPATIBLE;
 	  }
       }
-    else if (DB_VALUE_PRECISION (target) != TP_FLOATING_PRECISION_VALUE
-	     && (db_get_string_length (target) > DB_VALUE_PRECISION (target)))
+    else if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
+	     && db_value_precision (target) < (int) strlen (str_float))
       {
 	status = DOMAIN_OVERFLOW;
-	pr_clear_value (target);
+	db_private_free_and_init (NULL, str_float);
+      }
+    else
+      {
+	tp_make_char_conversion (desired_domain, str_float, target, &status, &data_stat);
       }
   }
 
@@ -3904,13 +3878,11 @@ tp_value_convert_double_to_char (const DB_VALUE *src, DB_VALUE *target, const TP
 				 date_conversion_error *error)
 {
   TP_DOMAIN_STATUS status = DOMAIN_COMPATIBLE;
+  DB_DATA_STATUS data_stat = DATA_STATUS_OK;
 
   {
-    {
-      tp_dtoa_char (src, target);
-    }
-
-    if (DB_IS_NULL (target))
+    char *str_double = tp_dtoa_buffer (src, target);
+    if (str_double == nullptr)
       {
 	if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
@@ -3922,11 +3894,15 @@ tp_value_convert_double_to_char (const DB_VALUE *src, DB_VALUE *target, const TP
 	    status = DOMAIN_INCOMPATIBLE;
 	  }
       }
-    else if (DB_VALUE_PRECISION (target) != TP_FLOATING_PRECISION_VALUE
-	     && (db_get_string_length (target) > DB_VALUE_PRECISION (target)))
+    else if (db_value_precision (target) != TP_FLOATING_PRECISION_VALUE
+	     && db_value_precision (target) < (int) strlen (str_double))
       {
 	status = DOMAIN_OVERFLOW;
-	pr_clear_value (target);
+	db_private_free_and_init (NULL, str_double);
+      }
+    else
+      {
+	tp_make_char_conversion (desired_domain, str_double, target, &status, &data_stat);
       }
   }
 

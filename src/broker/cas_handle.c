@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #if defined(WINDOWS)
 #include <winsock2.h>
@@ -38,11 +39,11 @@
 #include "cas_log.h"
 #include "dbtype.h"
 #include "cas_common_execute.h"
+#include "db_stmt_cache.hpp"
 
 #define SRV_HANDLE_ALLOC_SIZE		256
 
 static void srv_handle_content_free (T_SRV_HANDLE * srv_handle);
-static void col_update_info_free (T_QUERY_RESULT * q_result);
 static void srv_handle_rm_tmp_file (int h_id, T_SRV_HANDLE * srv_handle);
 extern bool tran_is_in_libcas (void);
 
@@ -214,6 +215,7 @@ hm_srv_handle_free_all (bool free_holdable)
   max_handle_id = new_max_handle_id;
   if (free_holdable)
     {
+      hm_stmt_cache_clear ();
       current_handle_count = 0;
       as_info->num_holdable_results = 0;
     }
@@ -300,7 +302,10 @@ hm_srv_handle_qresult_end_all (bool end_holdable)
 	  || srv_handle->schema_type == CCI_SCH_VCLASS || srv_handle->schema_type == CCI_SCH_ATTRIBUTE
 	  || srv_handle->schema_type == CCI_SCH_CLASS_ATTRIBUTE || srv_handle->schema_type == CCI_SCH_QUERY_SPEC
 	  || srv_handle->schema_type == CCI_SCH_DIRECT_SUPER_CLASS || srv_handle->schema_type == CCI_SCH_PRIMARY_KEY
-	  || srv_handle->schema_type == CCI_SCH_ATTR_WITH_SYNONYM || srv_handle->schema_type == CCI_SCH_SCHEMAS)
+	  || srv_handle->schema_type == CCI_SCH_ATTR_WITH_SYNONYM || srv_handle->schema_type == CCI_SCH_SCHEMAS
+	  || srv_handle->schema_type == CCI_SCH_CURRENT_SCHEMA || srv_handle->schema_type == CCI_SCH_PROCEDURES
+	  || srv_handle->schema_type == CCI_SCH_PROCEDURE_COLUMNS || srv_handle->schema_type == CCI_SCH_FUNCTIONS
+	  || srv_handle->schema_type == CCI_SCH_FUNCTION_COLUMNS)
 	{
 	  hm_qresult_end (srv_handle, FALSE);
 	}
@@ -364,8 +369,9 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 	  q_result[i].column_info = NULL;
 	  if (free_flag == TRUE)
 	    {
-	      col_update_info_free (&(q_result[i]));
+	      hm_col_update_info_free (&(q_result[i]));
 	      FREE_MEM (q_result[i].null_type_column);
+	      FREE_MEM (q_result[i].untyped_column);
 	    }
 	}
 
@@ -384,6 +390,83 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 
   srv_handle->cur_result = NULL;
   srv_handle->has_result_set = false;
+}
+
+/*
+ * The statement cache: compilations of statements the client closed, for a later PREPARE of the same text on this
+ * connection (stmt_cache::store). ux_stmt_cache_keep () decides what is kept.
+ */
+static STMT_CACHE_STORE *stmt_cache_store = NULL;
+
+/* NULL when the store cannot be allocated: the call goes on as with the cache off, and the next one tries again */
+static STMT_CACHE_STORE *
+stmt_cache_get (void)
+{
+  if (stmt_cache_store == NULL && shm_appl->max_cached_stmt_count > 0)
+    {
+      /* *INDENT-OFF* */
+      try
+	{
+	  stmt_cache_store = new stmt_cache::store (shm_appl->max_cached_stmt_count);
+	}
+      catch (const std::bad_alloc &)
+	{
+	}
+      /* *INDENT-ON* */
+    }
+  return stmt_cache_store;
+}
+
+/* the PREPARE flag and the auto commit mode change the compilation or its reply */
+static int
+stmt_cache_variant (char flag, char auto_commit_mode)
+{
+  return ((unsigned char) flag << 8) | (unsigned char) auto_commit_mode;
+}
+
+/* the caller owns the session from here on; *error, one to report (stmt_cache::store::take ()). Called only while the
+ * cache is on, as hm_stmt_cache_keep (). */
+void *
+hm_stmt_cache_take (const char *sql, char flag, char auto_commit_mode, int *error)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store == NULL)
+    {
+      *error = NO_ERROR;
+      return NULL;
+    }
+  return store->take (sql, stmt_cache_variant (flag, auto_commit_mode), error);
+}
+
+/* the cache owns the session from here on; called only while it is on (ux_stmt_cache_keep ()) */
+void
+hm_stmt_cache_keep (const char *sql, char flag, char auto_commit_mode, void *session)
+{
+  /* a session with a record was recorded by the store, which is never freed */
+  assert (stmt_cache_store != NULL);
+  stmt_cache_store->keep (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+}
+
+void
+hm_stmt_cache_clear (void)
+{
+  if (stmt_cache_store != NULL)
+    {
+      stmt_cache_store->clear ();
+    }
+}
+
+/* called only while the cache is on, as hm_stmt_cache_keep () */
+void
+hm_stmt_cache_record (const char *sql, char flag, char auto_commit_mode, void *session)
+{
+  STMT_CACHE_STORE *store = stmt_cache_get ();
+
+  if (store != NULL)
+    {
+      store->make_record (sql, stmt_cache_variant (flag, auto_commit_mode), (DB_SESSION *) session);
+    }
 }
 
 void
@@ -407,6 +490,8 @@ srv_handle_content_free (T_SRV_HANDLE * srv_handle)
 {
   FREE_MEM (srv_handle->sql_stmt);
   FREE_MEM (srv_handle->qr_app_sql);
+  FREE_MEM (srv_handle->cgw_schema_info);	/* gateway schema_info rows; always NULL outside the gateway */
+  FREE_MEM (srv_handle->cgw_schema_class_name);
   if (!is_cgw_mode)
     {
       hm_prepare_call_info_free (srv_handle->prepare_call_info);
@@ -422,6 +507,11 @@ srv_handle_content_free (T_SRV_HANDLE * srv_handle)
 	case CCI_SCH_PRIMARY_KEY:
 	case CCI_SCH_ATTR_WITH_SYNONYM:
 	case CCI_SCH_SCHEMAS:
+	case CCI_SCH_CURRENT_SCHEMA:
+	case CCI_SCH_PROCEDURES:
+	case CCI_SCH_PROCEDURE_COLUMNS:
+	case CCI_SCH_FUNCTIONS:
+	case CCI_SCH_FUNCTION_COLUMNS:
 	  hm_qresult_end (srv_handle, TRUE);
 	  hm_session_free (srv_handle);
 	  break;
@@ -472,8 +562,8 @@ srv_handle_content_free (T_SRV_HANDLE * srv_handle)
     }
 }
 
-static void
-col_update_info_free (T_QUERY_RESULT * q_result)
+void
+hm_col_update_info_free (T_QUERY_RESULT * q_result)
 {
   int i;
 
@@ -612,4 +702,33 @@ void
 hm_set_cgw_free_stmt_func (cgw_free_stmt_func_t func)
 {
   cgw_free_stmt_func = func;
+}
+
+/* true if a commit would end a result set still open, or drop the locks a holdable updatable one updates under */
+bool
+hm_has_result_tied_to_tran (void)
+{
+  T_SRV_HANDLE *srv_handle;
+  int i, j;
+
+  /* not max_handle_id, for the reason hm_srv_handle_end_transaction_all () gives */
+  for (i = 0; i < max_srv_handle; i++)
+    {
+      srv_handle = srv_handle_table[i];
+      if (srv_handle == NULL || srv_handle->q_result == NULL
+	  || (srv_handle->is_holdable && srv_handle->is_updatable != TRUE))
+	{
+	  continue;
+	}
+
+      for (j = 0; j < srv_handle->num_q_result; j++)
+	{
+	  if (srv_handle->q_result[j].result != NULL)
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
 }

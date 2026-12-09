@@ -50,9 +50,34 @@ typedef enum
   FILE_VACUUM_DATA,
   FILE_QUERY_AREA,
   FILE_TEMP,
+  FILE_OOS,
   FILE_UNKNOWN_TYPE,
   FILE_LAST = FILE_UNKNOWN_TYPE
 } FILE_TYPE;
+
+/* What file_probe_heap_header () finds for a file id that may no longer be a heap's */
+typedef enum
+{
+  FILE_HEAP_HEADER_FOUND,	/* a permanent heap file with its header page */
+  FILE_HEAP_HEADER_GONE,	/* no such file any more (destroyed), or not a permanent heap file */
+  FILE_HEAP_HEADER_UNKNOWN	/* cannot tell now: no header page yet, or the file header is latched by someone else */
+} FILE_HEAP_HEADER_STATE;
+
+/* What file_probe_heap_sectors () finds for the file of a heap whose page the caller holds */
+typedef enum
+{
+  FILE_HEAP_SECTORS_BUSY,	/* cannot tell now: the file header is latched by someone else, or no header page yet */
+  FILE_HEAP_SECTORS_GONE,	/* the file id names no permanent heap file with this header page any more (dropped) */
+  FILE_HEAP_SECTORS_COLLECTED	/* the sectors with an allocated page are collected */
+} FILE_HEAP_SECTORS_STATE;
+
+/* What file_probe_heap_page () finds for a page and a heap file */
+typedef enum
+{
+  FILE_HEAP_PAGE_OWNED,		/* the page is one of the heap file's user pages */
+  FILE_HEAP_PAGE_NOT_OWNED,	/* it is not, or the file id names no permanent heap file any more */
+  FILE_HEAP_PAGE_BUSY		/* cannot tell now: the file header is latched by someone else */
+} FILE_HEAP_PAGE_STATE;
 
 /* Set a vfid with values of volid and fileid */
 #define VFID_SET(vfid_ptr, volid_value, fileid_value) \
@@ -88,6 +113,14 @@ struct file_heap_des
 /* Overflow heap file descriptor */
 typedef struct file_ovf_heap_des FILE_OVF_HEAP_DES;
 struct file_ovf_heap_des
+{
+  HFID hfid;
+  OID class_oid;
+};
+
+/* OOS file descriptor */
+typedef struct file_oos_des FILE_OOS_DES;
+struct file_oos_des
 {
   HFID hfid;
   OID class_oid;
@@ -131,6 +164,7 @@ union file_descriptors
 {
   FILE_HEAP_DES heap;
   FILE_OVF_HEAP_DES heap_overflow;
+  FILE_OOS_DES heap_oos;
   FILE_BTREE_DES btree;
   FILE_OVF_BTREE_DES btree_key_overflow;	/* TODO: rename FILE_OVF_BTREE_DES */
   FILE_EHASH_DES ehash;
@@ -236,6 +270,8 @@ extern int file_alloc_multiple (THREAD_ENTRY * thread_p, const VFID * vfid, FILE
 extern int file_alloc_sticky_first_page (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_INIT_PAGE_FUNC f_init,
 					 void *f_init_args, VPID * vpid_out, PAGE_PTR * page_out);
 extern int file_get_sticky_first_page (THREAD_ENTRY * thread_p, const VFID * vfid, VPID * vpid_out);
+extern int file_probe_heap_header (THREAD_ENTRY * thread_p, const VFID * vfid, PGBUF_LATCH_CONDITION latch_condition,
+				   FILE_HEAP_HEADER_STATE * state, VPID * vpid_out);
 extern int file_rv_set_tde_algorithm (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern int file_get_tde_algorithm (THREAD_ENTRY * thread_p, const VFID * vfid, PGBUF_LATCH_CONDITION fix_head_cond,
 				   TDE_ALGORITHM * tde_algo);
@@ -245,6 +281,9 @@ extern int file_dealloc (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID 
 extern int file_get_num_user_pages (THREAD_ENTRY * thread_p, const VFID * vfid, int *n_user_pages_out);
 extern int file_get_num_total_user_pages (THREAD_ENTRY * thread_p, OID * class_oid, int *n_data_pages_out);
 extern DISK_ISVALID file_check_vpid (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_lookup);
+extern DISK_ISVALID file_is_vpid_in_file (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid_lookup);
+extern int file_probe_heap_page (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * vpid,
+				 FILE_HEAP_PAGE_STATE * state);
 extern int file_get_type (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE * ftype_out);
 extern int file_is_temp (THREAD_ENTRY * thread_p, const VFID * vfid, bool * is_temp);
 extern int file_map_pages (THREAD_ENTRY * thread_p, const VFID * vfid, PGBUF_LATCH_MODE latch_mode,
@@ -322,5 +361,8 @@ extern void file_rv_dump_extdata_remove (FILE * fp, int length, void *data);
 /* partial file scan stuff */
 extern int file_get_all_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_FTAB_COLLECTOR * collector_out);
 extern int file_get_num_data_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, int *n_sectors_out);
+extern int file_probe_heap_sectors (THREAD_ENTRY * thread_p, const VFID * vfid, const VPID * hdr_vpid,
+				    FILE_HEAP_SECTORS_STATE * state, int *n_sectors_out,
+				    FILE_FTAB_COLLECTOR * collector_out);
 
 #endif /* _FILE_MANAGER_H_ */

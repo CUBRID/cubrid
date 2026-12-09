@@ -598,6 +598,8 @@ struct qfile_tuple_position
   int tplno;			/* Tuple number inside the page */
 };
 
+#define QFILE_RESERVED_HASH_KEY_POS  (-1)	/* first column only: INT -1, overwritten by a consuming hash join */
+
 #define QFILE_OUTER_LIST  0	/* outer list file indicator */
 #define QFILE_INNER_LIST  1	/* inner list file indicator */
 
@@ -611,7 +613,7 @@ struct qfile_list_scan_id
   PAGE_PTR curr_pgptr;		/* current page pointer */
   QFILE_TUPLE curr_tpl;		/* current tuple pointer */
   bool keep_page_on_finish;	/* flag; when set, does not free page when scan ends */
-  bool is_read_only;		/* flag; when set, does not latch write */
+  bool is_read_only;		/* false only for a scan that overwrites tuples of its page (WRITE latch) */
   int curr_offset;		/* current page offset */
   int curr_tplno;		/* current tuple number */
   QFILE_TUPLE_RECORD tplrec;	/* used for overflow tuple peeking */
@@ -777,10 +779,13 @@ enum
 					 * first execution replans under the actual bind values */
   XASL_TRACE_PLAN_DETAIL = 0x1 << 19,	/* the session shows its plans in detail (csql ;plan detail): the trace
 					 * carries the compiled expression programs' section too */
-  BIND_WATCH_CANDIDATE = 0x1 << 20	/* the statement passed target selection for bind-value plan
+  BIND_WATCH_CANDIDATE = 0x1 << 20,	/* the statement passed target selection for bind-value plan
 					 * variants (joined nodes, a skewed host-var predicate not
 					 * pinned by a unique key): its executions choose among the
 					 * query's plans by fingerprint (bind_variant.h) */
+  LIMIT_GUESS_UNPEEKED = 0x1 << 21	/* CBRD-28454: with HV_PRED_PLAN_UNPEEKED, the plan was charged by a LIMIT
+					 * the compilation saw no value of; the first execution replans under
+					 * the actual values even when no histogram prices them */
 };
 
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */
