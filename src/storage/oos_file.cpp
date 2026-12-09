@@ -219,6 +219,8 @@ static VPID oos_Test_bestspace_busy_vpid = VPID_INITIALIZER;
 /* Chunk deletes the reclaimer still performs before it fails with oos_Test_fail_reclaim_error; -1 when disarmed. */
 static std::atomic<int> oos_Test_fail_reclaim_after_chunk_deletes { -1 };
 static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
+/* Error-level pushes before a free-space hint update that still throw std::bad_alloc; 0 when disarmed. */
+static std::atomic<int> oos_Test_fail_hint_error_level_pushes { 0 };
 /* Files the synthetic-owner oos_create_file overload created and oos_remove_file has not removed. */
 static std::vector<VFID> oos_Test_created_files;
 static std::mutex oos_Test_created_files_mutex;
@@ -1197,6 +1199,35 @@ oos_stats_update_internal (THREAD_ENTRY *thread_p, OOS_HDR_STATS *oos_hdr,
 
 static constexpr std::size_t OOS_MAX_BATCHED_HDR_UPDATES = 32;
 
+/*
+ * oos_stats_try_push_error_level () - save the caller's error level before a free-space hint update (internal)
+ *   return: true when a level was pushed and the caller must pop it; false when er_stack_push () ran out of memory
+ *
+ * NOTE: Hint updates run on reclaim cleanup paths, one of them a destructor, where an escaping std::bad_alloc
+ *       terminates the server or skips a page unfix. The hints are unlogged, so a caller that gets false skips
+ *       the update.
+ */
+static bool
+oos_stats_try_push_error_level (void)
+{
+  try
+    {
+#if defined(CUBRID_UNIT_TEST_ENABLED)
+      if (oos_Test_fail_hint_error_level_pushes.load (std::memory_order_relaxed) > 0)
+	{
+	  oos_Test_fail_hint_error_level_pushes.fetch_sub (1, std::memory_order_relaxed);
+	  throw std::bad_alloc ();
+	}
+#endif
+      er_stack_push ();
+      return true;
+    }
+  catch (std::bad_alloc &)
+    {
+      return false;
+    }
+}
+
 static void
 oos_stats_flush_header_updates (THREAD_ENTRY *thread_p, const VFID *vfid,
 				std::vector<oos_hdr_freespace_update> &updates)
@@ -1208,7 +1239,11 @@ oos_stats_flush_header_updates (THREAD_ENTRY *thread_p, const VFID *vfid,
     }
 
   /* Push an error level so a busy-header er_clear () or hint lookup failure cannot wipe a caller's error. */
-  er_stack_push ();
+  if (!oos_stats_try_push_error_level ())
+    {
+      updates.clear ();
+      return;
+    }
   scope_exit pop_error ([] () noexcept
   {
     er_stack_pop ();
@@ -1253,10 +1288,9 @@ oos_stats_record_delete (THREAD_ENTRY *thread_p, PAGE_PTR pgptr, const VFID *vfi
   VPID page_vpid;
   pgbuf_get_vpid (pgptr, &page_vpid);
 
-  if (freespace > 0)
+  /* Space was freed — update global cache without disturbing any returning caller error. */
+  if (freespace > 0 && oos_stats_try_push_error_level ())
     {
-      /* Space was freed — update global cache without disturbing any returning caller error. */
-      er_stack_push ();
       (void) oos_stats_add_bestspace (thread_p, vfid, &page_vpid, freespace);
       er_stack_pop ();
     }
@@ -5922,6 +5956,12 @@ void
 oos_test_fail_next_reclaim_read_fix ()
 {
   oos_Test_fail_next_reclaim_read_fix_armed.store (true, std::memory_order_relaxed);
+}
+
+int
+oos_test_fail_hint_error_level_pushes (int n_pushes)
+{
+  return oos_Test_fail_hint_error_level_pushes.exchange (n_pushes, std::memory_order_relaxed);
 }
 
 void

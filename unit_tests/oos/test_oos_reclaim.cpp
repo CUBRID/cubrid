@@ -177,6 +177,7 @@ class OosReclaimTest : public ::testing::Test
     void TearDown () override
     {
       oos_test_fail_reclaim_after_chunk_deletes (-1);
+      oos_test_fail_hint_error_level_pushes (0);
       oos_test_set_reclaim_fail_stop_hook (NULL);
       EXPECT_EQ (oos_remove_file (thread_p, oos_vfid), NO_ERROR);
       EXPECT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
@@ -593,6 +594,58 @@ TEST_F (OosReclaimTest, BatchStaleStampOnTheHeldPageDeletesNothingTheStampDoesNo
   EXPECT_TRUE (chunk_is_present (s[1][0])) << "a stale stamp on the held page deleted another chunk";
   EXPECT_FALSE (chunk_is_present (s[2][0]));
   ASSERT_EQ (oos_delete (thread_p, oos_vfid, s[1][0], NULL, NULL), NO_ERROR);
+}
+
+/* An out-of-memory error-level push before a free-space hint update skips the hint: the failed reclaim keeps
+ * its error, instead of std::bad_alloc escaping the scope_exit that flushes the owned header updates. */
+TEST_F (OosReclaimTest, HintErrorLevelPushOutOfMemoryKeepsTheReclaimErrorAndSkipsTheHint)
+{
+  std::vector<oos_chain_ref> chunks;
+  insert_chain (oos_vfid, 2, chunks);
+
+  er_clear ();
+  oos_test_fail_reclaim_after_chunk_deletes (1);
+  /* The tail page's bestspace update, then the owned header best[] flush. */
+  oos_test_fail_hint_error_level_pushes (2);
+  oos_delete_outcome outcome = OOS_DELETE_OUTCOME_UNKNOWN;
+  const int rc = oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome);
+  const int stacked = er_errid ();
+  EXPECT_EQ (oos_test_fail_hint_error_level_pushes (0), 0) << "a hint update did not try its error-level push";
+
+  EXPECT_EQ (rc, ER_GENERIC_ERROR);
+  EXPECT_EQ (stacked, rc);
+  EXPECT_TRUE (chunk_is_present (chunks[0]));
+  EXPECT_FALSE (chunk_is_present (chunks[1]));
+
+  er_clear ();
+  ASSERT_EQ (oos_delete (thread_p, oos_vfid, chunks[0], NULL, &outcome), NO_ERROR);
+  EXPECT_EQ (outcome, OOS_DELETE_RECLAIMED);
+}
+
+/* The batch reclaimer finishes its held page and flushes its header updates with both pushes failing. */
+TEST_F (OosReclaimTest, BatchHintErrorLevelPushOutOfMemoryStillFinishesTheBatch)
+{
+  std::vector<std::vector<oos_chain_ref>> s (3);
+  for (int i = 0; i < 3; ++i)
+    {
+      insert_chain (oos_vfid, 1, s[i]);
+      ASSERT_EQ (s[i][0].head_oid.pageid, s[0][0].head_oid.pageid);
+    }
+  ASSERT_EQ (xtran_server_commit (thread_p, false), TRAN_UNACTIVE_COMMITTED);
+
+  const OID owner = OID_INITIALIZER;
+  oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
+  oos_test_fail_hint_error_level_pushes (2);
+  log_sysop_start (thread_p);
+  ASSERT_EQ (oos_log_reclaim_intent (thread_p, oos_vfid, owner, 0, "unit test",
+  { s[0][0], s[1][0], s[2][0] }), NO_ERROR);
+  log_sysop_commit (thread_p);
+  EXPECT_EQ (oos_test_fail_hint_error_level_pushes (0), 0) << "a hint update did not try its error-level push";
+  EXPECT_EQ (g_fail_stops, 0);
+  for (int i = 0; i < 3; ++i)
+    {
+      EXPECT_FALSE (chunk_is_present (s[i][0])) << "chain " << i;
+    }
 }
 
 int
