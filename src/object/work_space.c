@@ -5539,6 +5539,53 @@ ws_repl::ws_clear_all_repl_objs (void)
 }
 
 /*
+ * ws_detach_trailing_oos_repl_objs() - take the OOS objects at the end of the list out of it
+ *    return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
+ *            ws_free_repl_obj ()
+ *
+ * Note: they wait for the heap row that follows them (LC_IS_FLUSH_OOS_ITEM). The log applier takes them out when it
+ *       skips that heap row, which will not come.
+ */
+WS_REPL_OBJ *
+ws_repl::ws_detach_trailing_oos_repl_objs (void)
+{
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL, *detached = NULL;
+
+  for (obj = m_Repl_objs.head; obj != NULL; obj = obj->next)
+    {
+      if (!LC_IS_FLUSH_OOS_ITEM (obj->operation))
+	{
+	  last_kept = obj;
+	}
+    }
+
+  obj = (last_kept == NULL) ? m_Repl_objs.head : last_kept->next;
+  while (obj != NULL)
+    {
+      next_obj = obj->next;
+      obj->next = detached;
+      detached = obj;
+      m_Repl_objs.num_items--;
+
+      obj = next_obj;
+    }
+
+  if (last_kept == NULL)
+    {
+      m_Repl_objs.head = NULL;
+    }
+  else
+    {
+      last_kept->next = NULL;
+    }
+  m_Repl_objs.tail = last_kept;
+
+  assert (m_Repl_objs.num_items >= 0);
+
+  return detached;
+}
+
+/*
  * ws_add_to_repl_obj_list() - create a repl object and add it
  *  class_oid(in):
  *  key(in):

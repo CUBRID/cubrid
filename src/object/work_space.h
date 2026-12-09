@@ -702,6 +702,7 @@ public:
 			       bool serial_issue, int oos_attrid = NULL_ATTRID);
   void ws_init_repl_objs (void);
   void ws_clear_all_repl_objs (void);
+  WS_REPL_OBJ *ws_detach_trailing_oos_repl_objs (void);
   void ws_free_repl_obj (WS_REPL_OBJ * obj);
   WS_REPL_OBJ *ws_get_repl_obj_from_list (void);
   void ws_set_repl_error_into_error_link (LC_COPYAREA_ONEOBJ * obj, char *content_ptr);
