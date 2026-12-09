@@ -216,13 +216,14 @@ namespace cubpl
 	};
 
 #if defined (SERVER_MODE)
-	auto *holder = thread_concurrency_slot_release (m_thread_p);
+	void *holder;
+	thread_slot_remote_wait_begin (m_thread_p, holder);
 #endif
 
 	int error = conn->receive_buffer (b, &interrupt_func, 500);
 
 #if defined (SERVER_MODE)
-	thread_concurrency_slot_acquire (m_thread_p, holder);
+	thread_slot_remote_wait_end (m_thread_p, holder);
 #endif
 
 	return error;

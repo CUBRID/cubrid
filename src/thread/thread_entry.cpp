@@ -531,9 +531,9 @@ namespace cubthread
 
 #if defined (SERVER_MODE)
   void
-  entry::start_waiting ()
+  entry::start_waiting (bool steal_on_demand)
   {
-    m_slot->start_waiting ();
+    m_slot->start_waiting (steal_on_demand);
   }
 
   void
@@ -1064,6 +1064,55 @@ thread_slot_wait_end (cubthread::entry *thread_p, cubthread::entry::status statu
 #endif
   thread_p->m_status = status;
   thread_p->unlock ();
+}
+
+/*
+ * thread_slot_remote_wait_begin (), thread_slot_remote_wait_end () - around a wait for another process: an entry
+ *   keeps its concurrency slot, and the slot daemon takes it only once the wait outlasts the steal threshold while a
+ *   core of the worker pool needs a slot. the entry stays TS_RUN, so the lock manager fallback and the stop path still
+ *   count it as running; it is TS_WAIT only while it takes a slot again. an entry without a slot is left as it is
+ */
+void
+thread_slot_remote_wait_begin (cubthread::entry *thread_p, void *&holder)
+{
+  holder = nullptr;
+#if defined (SERVER_MODE)
+  thread_p->lock ();
+  if (thread_p->m_slot)
+    {
+      holder = static_cast<void *> (thread_p->m_slot->get_holder_pool ());
+      assert (holder != nullptr);
+      thread_p->start_waiting (true);
+    }
+  thread_p->unlock ();
+#endif
+}
+
+void
+thread_slot_remote_wait_end (cubthread::entry *thread_p, void *holder)
+{
+#if defined (SERVER_MODE)
+  if (holder == nullptr)
+    {
+      return;
+    }
+
+  thread_p->lock ();
+  if (thread_p->m_slot)
+    {
+      thread_p->stop_waiting ();
+    }
+  else
+    {
+      cubthread::entry::status status = thread_p->m_status;
+
+      thread_p->m_status = cubthread::entry::status::TS_WAIT;
+      static_cast<cubthread::concurrency_slot_pool *> (holder)->acquire_slot (thread_p);
+      thread_p->m_status = status;
+      thread_p->stop_wait_clock ();
+    }
+  thread_p->unlock ();
+#endif
 }
 
 /*
