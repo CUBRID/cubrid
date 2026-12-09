@@ -13907,15 +13907,15 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      la_applier_need_shutdown = true;
 		      break;
 		    }
-		  else if (LA_IS_RESTART_ERROR (error))
-		    {
-		      la_coordinator_exit ("log_record_process_flush_error", error);
-		      la_shutdown ();
-		      return error;
-		    }
 		  else if (error == ER_OUT_OF_VIRTUAL_MEMORY)
 		    {
 		      la_coordinator_exit ("log_record_process_out_of_memory", error);
+		      la_shutdown ();
+		      return error;
+		    }
+		  else if (LA_IS_RESTART_ERROR (error))
+		    {
+		      la_coordinator_exit ("log_record_process_flush_error", error);
 		      la_shutdown ();
 		      return error;
 		    }
