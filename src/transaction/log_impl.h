@@ -524,6 +524,8 @@ struct log_tdes
   int num_unique_btrees;	/* # of unique btrees contained in unique_stat_info array */
   int max_unique_btrees;	/* size of unique_stat_info array */
   multi_index_unique_stats m_multiupd_stats;
+  struct heap_file_order_cache *file_order_cache;	/* the heap sectors unloaddb walks in file order, kept between
+							 * its fetch calls (xlocator_fetch_all ()) */
 #if defined(_AIX)
   sig_atomic_t interrupt;
 #else				/* _AIX */
@@ -577,6 +579,12 @@ struct log_tdes
 
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
+
+  /* the transaction whose snapshot this one took over (xlogtb_import_mvcc_snapshot ()), NULL_TRAN_INDEX if none: the
+   * two do one job, so a lock this one asks for is not queued behind waiters the other holds back
+   * (lock_holder_is_snapshot_exporter ()) */
+  int snapshot_exporter_tran_index;
+  int snapshot_exporter_trid;
 
   LOG_RCV_TDES rcv;
 
@@ -1236,6 +1244,8 @@ extern MVCCID logtb_get_current_mvccid (THREAD_ENTRY * thread_p);
 extern int logtb_ensure_mvccid_self_lock (THREAD_ENTRY * thread_p);
 extern int logtb_invalidate_snapshot_data (THREAD_ENTRY * thread_p);
 extern int xlogtb_get_mvcc_snapshot (THREAD_ENTRY * thread_p);
+extern int xlogtb_export_mvcc_snapshot (THREAD_ENTRY * thread_p, int *tran_index, int *trid);
+extern int xlogtb_import_mvcc_snapshot (THREAD_ENTRY * thread_p, int src_tran_index, int src_trid);
 
 extern bool logtb_is_current_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid);
 extern bool logtb_is_active_other_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid);
