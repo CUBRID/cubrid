@@ -2848,6 +2848,8 @@ error:
 
 
   vacuum_stop_workers (thread_p);
+  /* as at shutdown: a checkpoint may run once the HA state change has put the server in maintenance */
+  log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
   vacuum_stop_master (thread_p);
