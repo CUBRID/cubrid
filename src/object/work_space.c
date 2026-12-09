@@ -134,9 +134,11 @@ struct ws_deferred_free
   SM_CLASS *class_;		/* class of an instance, NULL if obj is a class */
 };
 
-static bool ws_Defer_free = false;
-static WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
-static WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
+/* Per thread like the other workspace state (ws_Mop_table, Ws_dirty, ...): with MULTI_CONN_TO_A_SERVER each
+ * sub-client thread aborts and frees only the objects of its own workspace. */
+static CUB_THREAD_LOCAL bool ws_Defer_free = false;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_instances = NULL;
+static CUB_THREAD_LOCAL WS_DEFERRED_FREE *ws_Deferred_classes = NULL;
 
 /*
  * Null_object
@@ -2480,8 +2482,9 @@ ws_final (bool is_sub)
     }
 
   /* No call chain holds the objects detached by a server-down abort any more. After the server goes down,
-   * db_shutdown () does nothing, so this runs at the next restart (boot_client_common ()); a client that
-   * exits without restarting leaves them to the process exit. */
+   * db_shutdown () of the main client does nothing, so this runs at the next restart (boot_client_common ()); a
+   * client that exits without restarting leaves them to the process exit. A sub-client still reaches here through
+   * db_shutdown_sub () after the server goes down. */
   ws_free_deferred_objects ();
 
   if (prm_get_bool_value (PRM_ID_WS_MEMORY_REPORT))
@@ -5533,6 +5536,53 @@ ws_repl::ws_clear_all_repl_objs (void)
   m_Repl_objs.num_items = 0;
 
   return;
+}
+
+/*
+ * ws_detach_trailing_oos_repl_objs() - take the OOS objects at the end of the list out of it
+ *    return: the objects taken out, linked by next from the last one to the first one; the caller frees each with
+ *            ws_free_repl_obj ()
+ *
+ * Note: they wait for the heap row that follows them (LC_IS_FLUSH_OOS_ITEM). The log applier takes them out when it
+ *       skips that heap row, which will not come.
+ */
+WS_REPL_OBJ *
+ws_repl::ws_detach_trailing_oos_repl_objs (void)
+{
+  WS_REPL_OBJ *obj, *next_obj, *last_kept = NULL, *detached = NULL;
+
+  for (obj = m_Repl_objs.head; obj != NULL; obj = obj->next)
+    {
+      if (!LC_IS_FLUSH_OOS_ITEM (obj->operation))
+	{
+	  last_kept = obj;
+	}
+    }
+
+  obj = (last_kept == NULL) ? m_Repl_objs.head : last_kept->next;
+  while (obj != NULL)
+    {
+      next_obj = obj->next;
+      obj->next = detached;
+      detached = obj;
+      m_Repl_objs.num_items--;
+
+      obj = next_obj;
+    }
+
+  if (last_kept == NULL)
+    {
+      m_Repl_objs.head = NULL;
+    }
+  else
+    {
+      last_kept->next = NULL;
+    }
+  m_Repl_objs.tail = last_kept;
+
+  assert (m_Repl_objs.num_items >= 0);
+
+  return detached;
 }
 
 /*

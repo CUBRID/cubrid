@@ -103,6 +103,8 @@ static int class_grant_loop (extract_context &ctxt, print_output &output_ctx, CL
  * au_export_users - Generates a sequence of add_user method calls and
  *                   ALTER USER statements that when evaluated, will
  *                   re-create the current user/group hierarchy.
+ *                   Writes nothing without DBA privilege (DBA, or a DBA
+ *                   group member with --as-dba).
  *   return: error code
  *   output_ctx(in/out): print context
  */
@@ -121,53 +123,29 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
   DB_QUERY_RESULT *query_result = NULL;
   DB_QUERY_ERROR query_error;
   DB_VALUE user_val;
-  DB_VALUE user_group[2] = {};
   const char *dba_query = "select [%s] from [%s];";
-  const char *user_query = "select [%s] from [%s] where name='%s';";
-  const char *group_query =
-	  "select u.name, [t].[g].name from [_db_user] [u], TABLE([u].[groups]) [t]([g]) where [t].[g].name = '%s';";
   char encrypt_mode = ENCODE_PREFIX_DEFAULT;
-  char *upper_case_name = NULL;
-  size_t upper_case_name_size = 0;
   int save = 0;
-  bool has_dba_privilege = ctxt.is_dba_user || ctxt.is_dba_group_member;
 
-  if (has_dba_privilege)
+  /*
+   * Without DBA privilege, write nothing. That output has no owner names, so any user can load it
+   * into the user's own schema, but creating a user, setting another user's password or comment,
+   * and adding a member to a group need the DBA group (or that user or group itself).
+   */
+  if (!ctxt.is_dba_user && !ctxt.is_dba_group_member)
     {
-      query_size = strlen (dba_query) + strlen (AU_USER_CLASS_NAME) * 2;
-      query = (char *) malloc (query_size);
-      if (query == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, query_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-      sprintf (query, dba_query, AU_USER_CLASS_NAME, AU_USER_CLASS_NAME);
+      return NO_ERROR;
     }
-  else
+
+  query_size = strlen (dba_query) + strlen (AU_USER_CLASS_NAME) * 2;
+  query = (char *) malloc (query_size);
+  if (query == NULL)
     {
-      upper_case_name_size = intl_identifier_upper_string_size (ctxt.login_user);
-      upper_case_name = (char *) malloc (upper_case_name_size + 1);
-      if (upper_case_name == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, upper_case_name_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-
-      intl_identifier_upper (ctxt.login_user, upper_case_name);
-
-      query_size = strlen (user_query) + strlen (AU_USER_CLASS_NAME) * 2 + strlen (upper_case_name);
-      query = (char *) malloc (query_size);
-      if (query == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, query_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-
-      sprintf (query, user_query, AU_USER_CLASS_NAME, AU_USER_CLASS_NAME, upper_case_name);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, query_size);
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto end;
     }
+  sprintf (query, dba_query, AU_USER_CLASS_NAME, AU_USER_CLASS_NAME);
 
   /* error is row count if not negative. */
   AU_SAVE_AND_DISABLE (save);
@@ -255,7 +233,7 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
 	  bool is_system_user = au_ctx ()->is_system_user (user);
 	  bool has_password = (passbuf[0] != '\0');
 
-	  if (!is_system_user && has_dba_privilege)
+	  if (!is_system_user)
 	    {
 	      output_ctx ("call [add_user]('%s', '') on class [db_root]", uname);
 	      if (has_password)
@@ -305,167 +283,74 @@ au_export_users (extract_context &ctxt, print_output &output_ctx)
     }
 
   /* group hierarchy */
-  if (has_dba_privilege)
+  if (db_query_first_tuple (query_result) == DB_CURSOR_SUCCESS)
     {
-      if (db_query_first_tuple (query_result) == DB_CURSOR_SUCCESS)
+      do
 	{
-	  do
-	    {
-	      if (db_query_get_tuple_value (query_result, 0, &user_val) != NO_ERROR)
-		{
-		  continue;
-		}
-
-	      user = DB_IS_NULL (&user_val) ? NULL : db_get_object (&user_val);
-
-	      uname = au_get_user_name (user);
-	      if (uname == NULL)
-		{
-		  continue;
-		}
-
-	      /* Skip system users — they are auto-created during DB install */
-	      if (au_ctx ()->is_system_user (user))
-		{
-		  ws_free_string_and_init (uname);
-		  continue;
-		}
-
-	      if (au_get_set (user, "direct_groups", &direct_groups) != NO_ERROR)
-		{
-		  ws_free_string_and_init (uname);
-		  continue;
-		}
-
-	      gcard = set_cardinality (direct_groups);
-	      for (g = 0; g < gcard && !error; g++)
-		{
-		  if (set_get_element (direct_groups, g, &gvalue) != NO_ERROR)
-		    {
-		      continue;
-		    }
-
-		  if (ws_is_same_object (db_get_object (&gvalue), Au_public_user))
-		    {
-		      continue;
-		    }
-
-		  error = obj_get (db_get_object (&gvalue), "name", &value);
-		  if (error != NO_ERROR)
-		    {
-		      continue;
-		    }
-
-		  gname = DB_IS_NULL (&value) ? NULL : db_get_string (&value);
-
-		  if (gname != NULL)
-		    {
-		      output_ctx ("ALTER USER [%s] ADD MEMBERS [%s];\n", gname, uname);
-		    }
-		}
-
-	      set_free (direct_groups);
-	      if (uname != NULL)
-		{
-		  ws_free_string_and_init (uname);
-		}
-
-	      if (gname != NULL)
-		{
-		  ws_free_string_and_init (gname);
-		}
-	    }
-	  while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS);
-	}
-    }
-  else
-    {
-      // Initializing memory used by user query ("select [%s] from [%s] where name='%s';")
-      if (query_result != NULL)
-	{
-	  db_query_end (query_result);
-	  query_result = NULL;
-	}
-
-      if (upper_case_name != NULL)
-	{
-	  free_and_init (upper_case_name);
-	}
-
-      if (query != NULL)
-	{
-	  free_and_init (query);
-	}
-
-      upper_case_name_size = intl_identifier_upper_string_size (ctxt.login_user);
-      upper_case_name = (char *) malloc (upper_case_name_size + 1);
-      if (upper_case_name == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, upper_case_name_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-
-      intl_identifier_upper (ctxt.login_user, upper_case_name);
-
-      query_size = strlen (group_query) + strlen (upper_case_name);
-      query = (char *) malloc (query_size);
-      if (query == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, query_size);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto end;
-	}
-
-      sprintf (query, group_query, upper_case_name);
-
-      error = db_compile_and_execute_local (query, &query_result, &query_error);
-
-      /* error is row count if not negative. */
-      if (error < NO_ERROR)
-	{
-	  goto end;
-	}
-
-      while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS)
-	{
-	  if (db_query_get_tuple_value (query_result, 0, &user_group[0]) != NO_ERROR ||
-	      db_query_get_tuple_value (query_result, 1, &user_group[1]) != NO_ERROR)
+	  if (db_query_get_tuple_value (query_result, 0, &user_val) != NO_ERROR)
 	    {
 	      continue;
 	    }
 
-	  uname = DB_IS_NULL (&user_group[0]) ? NULL : db_get_string (&user_group[0]);
-	  gname = DB_IS_NULL (&user_group[1]) ? NULL : db_get_string (&user_group[1]);
+	  user = DB_IS_NULL (&user_val) ? NULL : db_get_object (&user_val);
 
-	  if (uname != NULL && gname != NULL)
+	  uname = au_get_user_name (user);
+	  if (uname == NULL)
 	    {
-	      /* Skip if member is a system user (e.g. INFORMATION_SCHEMA in PUBLIC group) */
-	      MOP member_user = au_find_user (uname);
-	      if (member_user == NULL || !au_ctx ()->is_system_user (member_user))
+	      continue;
+	    }
+
+	  /* Skip system users — they are auto-created during DB install */
+	  if (au_ctx ()->is_system_user (user))
+	    {
+	      ws_free_string_and_init (uname);
+	      continue;
+	    }
+
+	  if (au_get_set (user, "direct_groups", &direct_groups) != NO_ERROR)
+	    {
+	      ws_free_string_and_init (uname);
+	      continue;
+	    }
+
+	  gcard = set_cardinality (direct_groups);
+	  for (g = 0; g < gcard; g++)
+	    {
+	      if (set_get_element (direct_groups, g, &gvalue) != NO_ERROR)
+		{
+		  continue;
+		}
+
+	      if (ws_is_same_object (db_get_object (&gvalue), Au_public_user))
+		{
+		  continue;
+		}
+
+	      /* skip a group whose name cannot be read, as the other failures here do */
+	      if (obj_get (db_get_object (&gvalue), "name", &value) != NO_ERROR)
+		{
+		  continue;
+		}
+
+	      gname = DB_IS_NULL (&value) ? NULL : db_get_string (&value);
+
+	      if (gname != NULL)
 		{
 		  output_ctx ("ALTER USER [%s] ADD MEMBERS [%s];\n", gname, uname);
+		  ws_free_string_and_init (gname);
 		}
 	    }
 
+	  set_free (direct_groups);
 	  if (uname != NULL)
 	    {
 	      ws_free_string_and_init (uname);
 	    }
-
-	  if (gname != NULL)
-	    {
-	      ws_free_string_and_init (gname);
-	    }
 	}
+      while (db_query_next_tuple (query_result) == DB_CURSOR_SUCCESS);
     }
 
 end:
-  if (upper_case_name != NULL)
-    {
-      free_and_init (upper_case_name);
-    }
-
   if (query != NULL)
     {
       free_and_init (query);
