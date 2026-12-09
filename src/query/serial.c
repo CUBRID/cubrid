@@ -1767,10 +1767,6 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
       /* a write that is its own replication unit (flush-marked sysop) publishes its key at its SYSOP_END */
       if (flush_mark)
 	{
-/* serial_Cached_btid used below is declared only for SERVER_MODE, so this guard is required even though
- * HA replication was already checked at runtime: without it the standalone (SA) build would fail to
- * compile because serial_Cached_btid does not exist there. */
-#if defined (SERVER_MODE)
 	  /* A serial update changes db_serial through the heap directly, so it never passes the index-loop
 	   * writeset collection. Collect the db_serial key here as this system operation's WRITE. If the
 	   * cached index is unavailable or the key cannot be collected, fall back to commit-order replication.
@@ -1800,7 +1796,6 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, RECDES * r
 		  }
 	      }
 	  }
-#endif /* SERVER_MODE */
 	}
     }
 #endif /* SERVER_MODE */
