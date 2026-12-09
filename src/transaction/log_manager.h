@@ -44,6 +44,8 @@
 
 #include <time.h>
 
+#include <vector>
+
 // forward declarations
 struct bo_restart_arg;
 
@@ -353,6 +355,74 @@ extern int cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES *
 extern int cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYPE dml_type, OID classoid,
 				 RECDES * undo_recdes, RECDES * redo_recdes, CDC_LOGINFO_ENTRY * dml_entry,
 				 bool is_flashback);
+
+/*
+ * cdc_cancel_scope - tells which supplemental log records of one transaction were canceled by a partial rollback
+ *		      (ROLLBACK TO SAVEPOINT or a failed statement), so that CDC and flashback do not report changes
+ *		      that the transaction does not commit.
+ *
+ * Feed the records of one transaction backward (from its end, following prev_tranlsa), the same direction as
+ * log_rollback. A record is canceled when the innermost system operation that contains it ended with
+ * LOG_SYSOP_END_ABORT; a record inside a committed system operation (LOG_SYSOP_END_COMMIT, e.g. an increment of
+ * INCR () or a serial value) is kept, because log_rollback jumps over such a range and does not undo it. The range
+ * of a system operation is (lastparent_lsa, the LSA of its LOG_SYSOP_END) and a NULL lastparent_lsa means the start
+ * of the transaction.
+ */
+// *INDENT-OFF*
+class cdc_cancel_scope
+{
+  public:
+    /* feed the record at lsa; sysop_end is the body when the record is LOG_SYSOP_END, NULL otherwise.
+     * is_canceled is set to true if the record is inside a range that was rolled back. returns false if out of
+     * memory */
+    bool feed (const LOG_LSA &lsa, const LOG_REC_SYSOP_END *sysop_end, bool *is_canceled);
+    /* is the record fed last inside a range that was rolled back, even if an inner committed range keeps it? */
+    bool is_in_aborted_range () const;
+
+  private:
+    struct range
+    {
+      LOG_LSA lastparent_lsa;
+      bool is_aborted;
+    };
+    std::vector<range> m_ranges;
+};
+// *INDENT-ON*
+
+/*
+ * cdc_canceled_lsas - the canceled supplemental records of one transaction, kept as runs of LSAs rather than one LSA
+ *		       per record, so that a statement that rolls back millions of rows costs a few runs. A run may
+ *		       also cover records that are not asked about (non supplemental records, and the serial value
+ *		       records of log_append_supplemental_serial inside a canceled range).
+ */
+// *INDENT-OFF*
+class cdc_canceled_lsas
+{
+  public:
+    /* add a canceled record; lsa is smaller than every lsa added or cut before. returns false if out of memory */
+    bool add (const LOG_LSA &lsa);
+    /* a kept record that may be asked about lies here; the next added record starts a new run */
+    void cut ()
+    {
+      m_is_open = false;
+    }
+    bool contains (const LOG_LSA &lsa) const;
+
+  private:
+    struct run
+    {
+      LOG_LSA low;
+      LOG_LSA high;
+    };
+    std::vector<run> m_runs;	/* in descending LSA order, disjoint */
+    bool m_is_open = false;
+};
+// *INDENT-ON*
+
+typedef bool (*CDC_IS_INTERRUPTED_FUNC) (THREAD_ENTRY * thread_p);
+extern int cdc_collect_canceled_supplements (THREAD_ENTRY * thread_p, const LOG_LSA * end_lsa,
+					     const LOG_LSA * stop_lsa, CDC_IS_INTERRUPTED_FUNC is_interrupted,
+					     cdc_canceled_lsas & canceled_lsas);
 
 //
 // log critical section
