@@ -40,6 +40,8 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <new>
+#include <utility>
 #include "parser.h"
 #include "class_object.h"
 #include "object_accessor.h"
@@ -728,6 +730,415 @@ histogram_blob_from_class_cache (PARSER_CONTEXT *parser, PT_NODE *statement, PT_
   return NULL;
 }
 
+/* do two histogram blobs hold the same bytes? */
+static bool
+bind_same_histogram_blob (DB_VALUE *a, DB_VALUE *b)
+{
+  int len_a = 0, len_b = 0;
+  const char *bytes_a = db_get_bit (a, &len_a);
+  const char *bytes_b = db_get_bit (b, &len_b);
+
+  return (bytes_a != NULL && bytes_b != NULL && len_a == len_b
+	  && memcmp (bytes_a, bytes_b, static_cast<std::size_t> ((len_a + 7) / 8)) == 0);
+}
+
+static bool histogram_split_hv_range (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE **out_name);
+static bool histogram_split_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE **out_name, PT_NODE **out_hv,
+    bool *out_reversed);
+
+struct bind_refresh_spec
+{
+  UINTPTR spec_id;
+  PT_NODE *classes;		/* the spec's flat_entity_list: the class, and its subclasses under ALL */
+  bool refreshed;		/* the statistics of every one of them were checked against the server */
+};
+
+struct bind_refresh_ctx
+{
+  std::vector<UINTPTR> priced;	/* specs whose columns a fingerprint prices with a value */
+  std::vector<bind_refresh_spec> specs;
+  std::vector<std::pair<DB_OBJECT *, bool>> checked;	/* class, and whether its check succeeded */
+  bool failed;			/* a scratch allocation failed: refresh nothing */
+  bool aborted;			/* a check ended the transaction (a deadlock victim, the server down): price nothing */
+};
+
+/* whether the last fingerprint of this thread stopped on a check that ended the transaction
+ * (histogram_bind_check_aborted ()) */
+static CUB_THREAD_LOCAL_PSR bool bind_refresh_last_aborted = false;
+
+/* counts the checks of this client that asked the server: a class cache may have changed at each. A statement
+ * remembers the count its histogram copies were last compared at (BIND_TERM_MEMO), so the copies are compared
+ * with the class cache once after a check, by whichever statement made it, and not at every fingerprint */
+static UINT64 bind_refresh_generation = 1;
+
+/* when this client last checked the statistics of a class against the server, for
+ * plan_cache_bind_stats_check_interval. A client process runs one session at a time (the class cache
+ * and the workspace are not shared between threads either), so this needs no lock. */
+struct bind_refresh_stamp
+{
+  OID class_oid;
+  std::chrono::steady_clock::time_point at;
+  bool has_stats;		/* the check left statistics on the workspace copy of the class */
+};
+static std::vector<bind_refresh_stamp> bind_refresh_stamps;
+
+/* does the workspace copy of the class hold statistics? Read without fetching the class, so it costs no
+ * request */
+static bool
+bind_refresh_class_has_stats (DB_OBJECT *classop)
+{
+  MOBJ obj = NULL;
+
+  return (ws_find (classop, &obj) == WS_FIND_MOP_NOTDELETED && obj != NULL && ((SM_CLASS *) obj)->stats != NULL);
+}
+
+/* check one class against the server once per refresh: sm_get_class_with_statistics () compares the
+ * statistics time stamp and refetches the statistics and the histogram when they moved -- the same check
+ * the optimizer makes when it compiles (grok_classes ()) */
+static bool
+bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
+{
+  bool ok, has_stats;
+  const int interval = prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL);
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now ();
+  const OID *class_oid = ws_oid (classop);
+  bind_refresh_stamp *stamp = NULL;
+
+  for (const std::pair<DB_OBJECT *, bool> &c : ctx->checked)
+    {
+      if (c.first == classop)
+	{
+	  return c.second;
+	}
+    }
+
+  if (interval > 0 && class_oid != NULL && !OID_ISNULL (class_oid))
+    {
+      for (bind_refresh_stamp &s : bind_refresh_stamps)
+	{
+	  if (OID_EQ (&s.class_oid, class_oid))
+	    {
+	      stamp = &s;
+	      break;
+	    }
+	}
+      if (stamp != NULL && now - stamp->at < std::chrono::seconds (interval))
+	{
+	  /* checked a moment ago: statistics gathered since then reach the fingerprint at the next check,
+	   * at most interval seconds later. The class cache is taken as it is -- a compile in between may
+	   * have brought it up to date already.
+	   * That holds only while the workspace copy of the class still has the statistics the check left.
+	   * The stamps outlive the copy: the class is read again without statistics after a decache or when
+	   * the client connects again, and a plan taken from the plan cache compiles nothing that would
+	   * fetch them. Reading such a copy as "no histogram" would drop the histogram the column has, so
+	   * check it now whatever the stamp says. Only a class whose last check left no statistics either
+	   * waits for the interval, and is left unchecked (its columns keep what they have) */
+	  has_stats = bind_refresh_class_has_stats (classop);
+	  if (has_stats || !stamp->has_stats)
+	    {
+	      ctx->checked.push_back (std::make_pair (classop, has_stats));
+	      return has_stats;
+	    }
+	}
+    }
+
+  ok = (sm_get_class_with_statistics (classop) != NULL);
+  bind_refresh_generation++;
+  if (!ok)
+    {
+      if (ER_IS_ABORTED_DUE_TO_DEADLOCK (er_errid ()) || ER_IS_SERVER_DOWN_ERROR (er_errid ()))
+	{
+	  /* the request ended the transaction, and the abort emptied the workspace: the statement must fail with
+	   * this error, not go on in the next transaction (CBRD-28653). Keep the error and price nothing */
+	  ctx->aborted = true;
+	  return false;
+	}
+      /* the statistics are optional here as they are to the optimizer: price with what the copies hold */
+      er_clear ();
+    }
+  if (interval > 0 && class_oid != NULL && !OID_ISNULL (class_oid))
+    {
+      /* a class without statistics is stamped too, so it is not asked for again at every execution */
+      has_stats = bind_refresh_class_has_stats (classop);
+      if (stamp != NULL)
+	{
+	  stamp->at = now;
+	  stamp->has_stats = has_stats;
+	}
+      else
+	{
+	  bind_refresh_stamps.push_back (bind_refresh_stamp { *class_oid, now, has_stats });
+	}
+    }
+  ctx->checked.push_back (std::make_pair (classop, ok));
+  return ok;
+}
+
+/* collect the specs whose columns the fingerprint prices with a value: the predicates bind_term_walk ()
+ * prices (histogram_split_hv_range (), histogram_split_hv_predicate ()). Only their classes are checked;
+ * a statement without one is not checked at all */
+static PT_NODE *
+bind_refresh_priced_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
+  PT_NODE *name = NULL;
+
+  if (!histogram_split_hv_range (parser, node, &name) && !histogram_split_hv_predicate (parser, node, &name, NULL,
+      NULL))
+    {
+      return node;
+    }
+  if (name != NULL && name->node_type == PT_DOT_)
+    {
+      name = pt_get_end_path_node (name);
+    }
+  if (name == NULL || name->node_type != PT_NAME)
+    {
+      return node;
+    }
+  for (UINTPTR id : ctx->priced)
+    {
+      if (id == name->info.name.spec_id)
+	{
+	  return node;
+	}
+    }
+  try
+    {
+      ctx->priced.push_back (name->info.name.spec_id);
+    }
+  catch (const std::bad_alloc &)
+    {
+      ctx->failed = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/* bring the class cache of every class the statement reads up to the statistics on the server, and
+ * remember for each spec its class list for the name walk */
+static PT_NODE *
+bind_refresh_class_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
+  bind_refresh_spec spec;
+  std::size_t i;
+
+  if (node == NULL || node->node_type != PT_SPEC || node->info.spec.flat_entity_list == NULL)
+    {
+      return node;
+    }
+  for (i = 0; i < ctx->priced.size (); i++)
+    {
+      if (ctx->priced[i] == node->info.spec.id)
+	{
+	  break;
+	}
+    }
+  if (i == ctx->priced.size ())
+    {
+      /* no column of this spec is priced with a value */
+      return node;
+    }
+
+  spec.spec_id = node->info.spec.id;
+  spec.classes = node->info.spec.flat_entity_list;
+  spec.refreshed = true;
+  try
+    {
+      for (PT_NODE *c = spec.classes; c != NULL; c = c->next)
+	{
+	  if (c->node_type != PT_NAME || c->info.name.db_object == NULL
+	      || !bind_refresh_check_class (ctx, c->info.name.db_object))
+	    {
+	      spec.refreshed = false;
+	    }
+	  if (ctx->aborted)
+	    {
+	      *continue_walk = PT_STOP_WALK;
+	      return node;
+	    }
+	}
+      ctx->specs.push_back (spec);
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* the check is optional: without memory for its bookkeeping, price with the copies as they are */
+      ctx->failed = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/* the histogram the optimizer would attach to the column now: qo_get_attr_info () goes over the spec's
+ * classes in order and, for each class whose statistics hold the column, sets the annotation to that
+ * class's histogram of the column (or none) -- the last such class wins.
+ * return: false when a class cannot be read, which leaves the column as it is */
+static bool
+bind_refresh_spec_histogram (PT_NODE *classes, const char *attr_name, DB_VALUE **histogram)
+{
+  *histogram = NULL;
+  for (PT_NODE *c = classes; c != NULL; c = c->next)
+    {
+      DB_OBJECT *classop = c->info.name.db_object;
+      MOBJ obj = NULL;
+      SM_CLASS *class_ = NULL;
+      SM_ATTRIBUTE *att = NULL;
+      int attr_id, j;
+
+      /* read the class as the workspace holds it, without fetching it: a fetch locks the class, which is a
+       * request in every transaction, and this runs at every fingerprint. The class walk has brought the
+       * class cache up to date when its check was due; between two checks the cache is taken as it is */
+      if (ws_find (classop, &obj) != WS_FIND_MOP_NOTDELETED || obj == NULL)
+	{
+	  return false;
+	}
+      class_ = (SM_CLASS *) obj;
+      if (class_->stats == NULL || class_->stats->attr_stats == NULL)
+	{
+	  continue;
+	}
+      att = classobj_find_attribute (class_, attr_name, 0);
+      if (att == NULL)
+	{
+	  continue;
+	}
+      attr_id = att->id;
+      for (j = 0; j < class_->stats->n_attrs; j++)
+	{
+	  if (class_->stats->attr_stats[j].id == attr_id)
+	    {
+	      break;
+	    }
+	}
+      if (j == class_->stats->n_attrs)
+	{
+	  continue;
+	}
+
+      *histogram = NULL;
+      if (class_->histogram != NULL && class_->histogram->attr_ids != NULL)
+	{
+	  for (int h = 0; h < class_->histogram->n_attrs; h++)
+	    {
+	      if (class_->histogram->attr_ids[h] == attr_id)
+		{
+		  *histogram = class_->histogram->histogram[h];
+		  break;
+		}
+	    }
+	}
+    }
+  return true;
+}
+
+/* a histogram copy the last compile (qo_get_attr_info ()) or an earlier fingerprint attached to a
+ * column name is the histogram of that time. Once the class cache is up to date, replace a copy that
+ * is no longer the one the optimizer would attach, and drop it when there is none any more. A new copy
+ * is a new annotation, so the memo of the fingerprint prices the column again. A name whose classes
+ * could not all be checked keeps its copy. */
+static PT_NODE *
+bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
+  const bind_refresh_spec *spec = NULL;
+  DB_VALUE *now = NULL;
+
+  if (node == NULL || node->node_type != PT_NAME || node->info.name.histogram == NULL
+      || node->info.name.original == NULL)
+    {
+      return node;
+    }
+
+  for (const bind_refresh_spec &s : ctx->specs)
+    {
+      if (s.spec_id == node->info.name.spec_id)
+	{
+	  spec = &s;
+	  break;
+	}
+    }
+  if (spec == NULL || !spec->refreshed || !bind_refresh_spec_histogram (spec->classes, node->info.name.original, &now))
+    {
+      return node;
+    }
+
+  if (now == NULL)
+    {
+      node->info.name.histogram = NULL;
+    }
+  else if (!bind_same_histogram_blob (now, node->info.name.histogram))
+    {
+      /* NULL when the copy cannot be made: the fingerprint then reads the class cache itself */
+      node->info.name.histogram = bind_copy_histogram_value (parser, now);
+    }
+  return node;
+}
+
+/*
+ * bind_refresh_histograms () - make the histograms a fingerprint reads the ones of the current statistics
+ *
+ * The fingerprint prices a predicate with the histogram copy on its column name, else with the class
+ * cache. Neither is checked against the statistics on the server, and UPDATE STATISTICS does not drop
+ * the cached plan: a long-lived client kept pricing the bound values with the histogram of before the
+ * statistics were gathered again and kept the plan that no longer suits them (CBRD-28311). A check costs
+ * one request per class, which the server answers without statistics when they have not moved -- the same
+ * request each compile makes. It is made only for the classes of a spec whose column is priced with a value,
+ * and at most once every plan_cache_bind_stats_check_interval seconds per class: statistics gathered again
+ * reach the fingerprint within that time (0 checks at every fingerprint).
+ */
+static void
+bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
+{
+  ctx.failed = false;
+  ctx.aborted = false;
+  (void) parser_walk_tree (parser, statement, bind_refresh_priced_walk, &ctx, NULL, NULL);
+  if (ctx.failed || ctx.priced.empty ())
+    {
+      return;
+    }
+  (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
+  if (ctx.failed || ctx.aborted || ctx.specs.empty ())
+    {
+      return;
+    }
+  if (memo != NULL && memo->refresh_generation == bind_refresh_generation)
+    {
+      /* no check has asked the server since this statement compared its copies: the class cache is the one
+       * they were compared with. The walk and its byte comparisons are for the execution after a check */
+      return;
+    }
+  (void) parser_walk_tree (parser, statement, bind_refresh_name_walk, &ctx, NULL, NULL);
+  if (memo != NULL)
+    {
+      memo->refresh_generation = bind_refresh_generation;
+    }
+}
+
+/* the checked specs of the statement being fingerprinted, for the probes of a column the compile did
+ * not annotate (histogram_init_reader_from_lhs ()); NULL outside bind_term_vector () */
+static CUB_THREAD_LOCAL_PSR const bind_refresh_ctx *bind_fp_active_refresh = NULL;
+
+/* the histogram of a column without an annotation, chosen as the optimizer chooses it among the classes
+ * of its spec. false when the spec is not one the refresh checked: the caller then reads the class cache
+ * of the spec's own class as before */
+static bool
+bind_refresh_unannotated_histogram (PT_NODE *name, DB_VALUE **histogram)
+{
+  if (bind_fp_active_refresh == NULL || bind_fp_active_refresh->failed || name->info.name.original == NULL)
+    {
+      return false;
+    }
+  for (const bind_refresh_spec &s : bind_fp_active_refresh->specs)
+    {
+      if (s.spec_id == name->info.name.spec_id)
+	{
+	  return s.refreshed && bind_refresh_spec_histogram (s.classes, name->info.name.original, histogram);
+	}
+    }
+  return false;
+}
+
 static bool
 histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
 {
@@ -745,7 +1156,13 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
   DB_VALUE *histogram_value = lhs->info.name.histogram;
   if (histogram_value == NULL && bind_fp_active_statement != NULL)
     {
-      histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
+      /* under ALL the optimizer picks the column's histogram among the subclasses too: pick it the same
+       * way, so a statement the compile did not annotate (its plan came from the XASL cache) is priced
+       * with the histogram its plan was chosen with */
+      if (!bind_refresh_unannotated_histogram (lhs, &histogram_value))
+	{
+	  histogram_value = histogram_blob_from_class_cache (bind_fp_active_parser, bind_fp_active_statement, lhs);
+	}
       if (histogram_value != NULL && bind_fp_active_parser != NULL)
 	{
 	  /* annotate the name the way the optimizer does, with a parser-arena copy (the class
@@ -3771,13 +4188,26 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   ctx->memo = memo;
   ctx->count = 0;
 
+  bind_refresh_ctx refresh;
+
+  bind_refresh_histograms (parser, statement, refresh, memo);
+  bind_refresh_last_aborted = refresh.aborted;
+  if (refresh.aborted)
+    {
+      /* the error of the abort is left set for the caller's statement to fail with
+       * (histogram_bind_check_aborted ()) */
+      return false;
+    }
+
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
+  bind_fp_active_refresh = &refresh;
 
   (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
 
   bind_fp_active_parser = NULL;
   bind_fp_active_statement = NULL;
+  bind_fp_active_refresh = NULL;
 
   return ctx->count > 0;
 }
@@ -3867,6 +4297,37 @@ histogram_bind_value_hash (PARSER_CONTEXT *parser)
 	}
     }
   return (h == 0) ? 1 : h;
+}
+
+/*
+ * histogram_bind_same_values () - can the check be skipped because the execution binds the values of the last one?
+ *
+ * The same values are priced the same only while the histograms are the same, and those are checked against
+ * the server at most once every plan_cache_bind_stats_check_interval seconds. So the values of the last check
+ * stand for that long and no longer: a client that keeps binding one value would otherwise never look at the
+ * statistics again. With the interval 0 every execution checks.
+ */
+bool
+histogram_bind_check_aborted (void)
+{
+  return bind_refresh_last_aborted;
+}
+
+bool
+histogram_bind_same_values (BIND_WATCH_STATE *ws, UINT64 value_hash)
+{
+  const int interval = prm_get_integer_value (PRM_ID_PLAN_CACHE_BIND_STATS_CHECK_INTERVAL);
+  const INT64 now_ms = (INT64) std::chrono::duration_cast<std::chrono::milliseconds>
+		       (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+
+  if (value_hash != 0 && value_hash == ws->value_hash && interval > 0
+      && now_ms - ws->value_hash_ms < (INT64) interval * 1000)
+    {
+      return true;
+    }
+  ws->value_hash = value_hash;
+  ws->value_hash_ms = now_ms;
+  return false;
 }
 
 /*
