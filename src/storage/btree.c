@@ -22184,11 +22184,7 @@ btree_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, DB_VALUE * curr_key, BTRE
 		      if (attr_value->attrid == btree_att_ids[j])
 			{
 			  found = true;
-			  if (func_index_col_id != -1 && j >= func_index_col_id)
-			    {
-			      /* step over the function result slot which resides in the midxkey */
-			      j++;
-			    }
+			  j = btree_key_pos_of_attr (j, func_index_col_id);
 			  break;
 			}
 		    }
