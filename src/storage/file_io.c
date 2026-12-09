@@ -1498,6 +1498,111 @@ fileio_unlock_la_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
   return result;
 }
 
+/*
+ * fileio_clear_la_dbname_owner () - Clear an applylogdb database lock owner record that a previous applylogdb
+ *                                   process of the same log path left behind
+ *   return: NO_ERROR, or ER_FAILED if the lock file cannot be opened or read
+ *
+ *   db_name(in): database name
+ *   log_path(in): log file path of the caller
+ *   owner_pid(out): pid written in the cleared record
+ *   cleared(out): true if the record named log_path and has been cleared
+ *
+ * Note: The caller must not hold the lock of db_name (its lockf_vdes is NULL_VOLDES). A record that names another
+ *       log path is left as it is, so the other applylogdb keeps its turn. The lock file is read and truncated
+ *       through one descriptor only, because closing any descriptor of the file releases the fcntl lock.
+ */
+int
+fileio_clear_la_dbname_owner (char *db_name, char *log_path, int *owner_pid, bool * cleared)
+{
+  int error = NO_ERROR;
+  int fd = NULL_VOLDES;
+  int pid;
+  ssize_t nread, total = 0;
+  char lock_dir[PATH_MAX], lock_path[PATH_MAX];
+  char record[PATH_MAX + DB_MAX_IDENTIFIER_LENGTH + 32];
+  char tmp_db_name[DB_MAX_IDENTIFIER_LENGTH], tmp_log_path[PATH_MAX];
+  char format_string[PATH_MAX];
+
+  *owner_pid = 0;
+  *cleared = false;
+
+  envvar_vardir_file (lock_dir, sizeof (lock_dir), "APPLYLOGDB");
+  if (snprintf (lock_path, sizeof (lock_path) - 1, "%s/%s", lock_dir, db_name) < 0)
+    {
+      assert (false);
+      return ER_FAILED;
+    }
+
+  fd = fileio_open (lock_path, O_RDWR, 0644);
+  if (fd == NULL_VOLDES)
+    {
+      if (errno == ENOENT)
+	{
+	  /* no lock file, nothing to clear */
+	  return NO_ERROR;
+	}
+
+      er_log_debug (ARG_FILE_LINE, "unable to open lock_file (%s), errno %d", lock_path, errno);
+      return ER_FAILED;
+    }
+
+  if (fileio_lock_file_write (fd, 0, SEEK_SET, 0) < 0)
+    {
+      /* another applylogdb holds the lock now, so the record is its own */
+      fileio_close (fd);
+      return NO_ERROR;
+    }
+
+  while (total < (ssize_t) sizeof (record) - 1)
+    {
+      nread = read (fd, record + total, sizeof (record) - 1 - total);
+      if (nread < 0 && errno == EINTR)
+	{
+	  continue;
+	}
+      if (nread < 0)
+	{
+	  er_log_debug (ARG_FILE_LINE, "unable to read lock_file (%s), errno %d", lock_path, errno);
+	  error = ER_FAILED;
+	  goto end;
+	}
+      if (nread == 0)
+	{
+	  break;
+	}
+      total += nread;
+    }
+  record[total] = '\0';
+
+  snprintf (format_string, sizeof (format_string), "%%d %%%ds %%%ds", DB_MAX_IDENTIFIER_LENGTH - 1, PATH_MAX - 1);
+  if (sscanf (record, format_string, &pid, tmp_db_name, tmp_log_path) != 3 || strcmp (db_name, tmp_db_name) != 0
+      || strcmp (log_path, tmp_log_path) != 0)
+    {
+      /* empty, or the record of another log path */
+      goto end;
+    }
+
+  if (ftruncate (fd, 0) < 0)
+    {
+      er_log_debug (ARG_FILE_LINE, "unable to truncate lock_file (%s), errno %d", lock_path, errno);
+      error = ER_FAILED;
+      goto end;
+    }
+
+  *owner_pid = pid;
+  *cleared = true;
+
+end:
+  if (fileio_release_lock (fd) != NO_ERROR)
+    {
+      assert_release (false);
+    }
+  fileio_close (fd);
+
+  return error;
+}
+
 static void
 fileio_check_lockby_file (char *name_info_lock_p)
 {
