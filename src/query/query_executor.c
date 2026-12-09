@@ -4238,6 +4238,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   new_xasl_state->vd.lrand = xasl_state_p->vd.lrand;
   new_xasl_state->vd.sys_datetime = xasl_state_p->vd.sys_datetime;
   new_xasl_state->vd.sys_epochtime = xasl_state_p->vd.sys_epochtime;
+  /* a copy runs on its own thread, which reads the class statistics again */
+  new_xasl_state->vd.class_stats_memo = NULL;
   DB_VALUE *values = NULL;
   if (new_xasl_state->vd.dbval_cnt > 0)
     {
@@ -4257,7 +4259,8 @@ qexec_deep_copy_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state_p)
   return new_xasl_state;
 }
 
-/* Frees a qexec_deep_copy_xasl_state copy: its bind values and the state itself, on the heap that made them. */
+/* Frees a qexec_deep_copy_xasl_state copy: its bind values, the class statistics it read, and the state itself, on the
+ * heap that made them. */
 extern void
 qexec_free_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state)
 {
@@ -4275,6 +4278,7 @@ qexec_free_xasl_state (THREAD_ENTRY * thread_p, xasl_state * xasl_state)
     {
       db_private_free (thread_p, values);
     }
+  qdata_free_class_stats_memo (&xasl_state->vd);
   db_private_free (thread_p, xasl_state);
 }
 
@@ -17199,7 +17203,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		  isidp->caches_inited = false;
 		}
 	      spec->s_id.s.isid.scancache_inited = false;
-	      keep_page = spec->s_id.s.isid.keep_heap_page;
+	      keep_page = spec->s_id.s.isid.bitmap_keep_page;
 
 	      spec->indexptr->btid = btid;
 
@@ -17229,7 +17233,7 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
 		}
 	      spec->s_id.s.isid.bitmap_planned = (ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)
 						  && !ACCESS_SPEC_IS_FLAGED (spec, ACCESS_SPEC_FLAG_ONLY_MIN_MAX_SCAN));
-	      spec->s_id.s.isid.keep_heap_page = keep_page;
+	      spec->s_id.s.isid.bitmap_keep_page = keep_page;
 	      spec->s_id.s.isid.ahead_single = (xasl != NULL && (XASL_IS_FLAGED (xasl, XASL_NEED_SINGLE_TUPLE_SCAN)
 								 || xasl->instnum_pred != NULL));
 
@@ -22571,7 +22575,6 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
   char **attr_names = NULL;
   int num_attrs = 0, num_set = 0;
   const char *set_text = NULL;
-  TP_DOMAIN *src_dom = NULL;
   DBLINK_ODKU_ASSIGNS odku = { NULL, NULL, 0 };
   DBLINK_DML_STATE dblink_state = { -1, -1, false, false };
 
@@ -22636,11 +22639,6 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	DELETE_PROC_NODE *del = &xasl->proc.delete_;
 
 	sink = &del->sink;
-	/* Domain of the value the executor will bind. dblink_dml_open() runs before qexec_open_scan(), so
-	 * s_id does not exist yet -- xasl->val_list is the same list qexec_collect_remote_delete_key() reads
-	 * from. The domain is filled before either mode reaches here: pt_make_val_list() sets it in SA, and
-	 * stx_build_val_list() rejects a NULL dom when unpacking in CS. */
-	src_dom = (xasl->val_list != NULL && xasl->val_list->valp != NULL) ? xasl->val_list->valp->dom : NULL;
 	break;
       }
     case DBLINK_DML_UPDATE:
@@ -22650,13 +22648,6 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
 	sink = &upd->sink;
 	set_text = upd->remote_set_text;
 	num_set = upd->remote_num_set_binds;
-	/* The WHERE key's domain, read from the list DELETE reads it from. Both build their skeleton with
-	 * pt_make_aptr_parent_node (). An UPDATE without a WHERE has no key to restore. */
-	if (sink->remote_key_col != NULL)
-	  {
-	    src_dom = (xasl->val_list != NULL && xasl->val_list->valp != NULL) ? xasl->val_list->valp->dom : NULL;
-	  }
-
 	/* one slot per SET placeholder, plus the WHERE value when the statement sends one */
 	upd_bindv = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * (num_set + 1));
 	if (upd_bindv == NULL)
@@ -22717,7 +22708,7 @@ qexec_execute_remote_dml_sink (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_S
     }
 
   /* open remote connection and prepare the statement this kind sends */
-  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku, src_dom,
+  if (dblink_dml_open (thread_p, kind, sink, attr_names, num_attrs, val_no, set_text, num_set, &odku,
 		       (kind == DBLINK_DML_MERGE ? &xasl->proc.merge : NULL), &dblink_state) != NO_ERROR)
     {
       qexec_failure_line (__LINE__, xasl_state);
@@ -23199,8 +23190,9 @@ qexec_execute_remote_update_subquery (THREAD_ENTRY * thread_p, XASL_NODE * xasl,
 {
   XASL_NODE *aptr;
 
+  /* aptr_list is empty when the type check folded every SET subquery of an UPDATE with no WHERE
+   * into a value. The SET text then carries the values, and one statement goes to the remote. */
   assert (xasl->proc.update.sink.is_remote);
-  assert (xasl->aptr_list != NULL);	/* the sink XASL always carries at least one local subquery */
 
   for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
     {
@@ -27373,9 +27365,8 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 	    {
 	      /* Index found: only the innermost scan may keep its page while the block takes its rows. What it keeps
 	       * goes by how it reads: a sequential heap scan its heap page, a covered index scan its B-tree leaf
-	       * (qexec_covered_visit_scan ()), a bitmap heap scan the heap page of its heap step, an index scan that
-	       * looks its rows up in key order the heap page of its last row until it reads a leaf again
-	       * (scan_next_index_scan ()) */
+	       * (qexec_covered_visit_scan ()), a bitmap heap scan the heap page of its heap step; an index scan that
+	       * looks its rows up in key order keeps neither */
 	      for (xptr = xasl; xptr->scan_ptr != NULL; xptr = xptr->scan_ptr)
 		{
 		  ;
@@ -27386,7 +27377,9 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 		{
 		  if (specp->type != TARGET_CLASS
 		      || (specp->access != ACCESS_METHOD_SEQUENTIAL
-			  && (specp->access != ACCESS_METHOD_INDEX || specp->indexptr == NULL)))
+			  && (specp->access != ACCESS_METHOD_INDEX || specp->indexptr == NULL
+			      || (specp->indexptr->coverage == 0
+				  && !ACCESS_SPEC_IS_FLAGED (specp, ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN)))))
 		    {
 		      fixed_scan_xasl = NULL;
 		    }
@@ -27550,7 +27543,7 @@ qexec_execute_mainblock_internal (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XAS
 			}
 		      if (xptr == fixed_scan_xasl && specp->s_id.type == S_INDX_SCAN)
 			{
-			  specp->s_id.s.isid.keep_heap_page = true;
+			  specp->s_id.s.isid.bitmap_keep_page = true;
 			}
 		      if (xasl->nl_sq_batch != NULL && level == 0 && spec_level == 0)
 			{
@@ -28260,8 +28253,10 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 #endif /* ENABLE_SYSTEMTAP */
 
   heap_classrepr_pin_begin ();
+  xasl_state.vd.class_stats_memo = NULL;
   // *INDENT-OFF*
   scope_exit classrepr_unpin {[] { heap_classrepr_pin_end (); }};
+  scope_exit class_stats_memo_free {[&xasl_state] { qdata_free_class_stats_memo (&xasl_state.vd); }};
   // *INDENT-ON*
 
 #if defined(CUBRID_DEBUG)
@@ -34531,7 +34526,7 @@ query_multi_range_opt_check_set_sort_col (THREAD_ENTRY * thread_p, XASL_NODE * x
 	    {
 	      if (att_id == spec->s_id.s.isid.bt_attr_ids[i])
 		{
-		  sort_index_pos = i;
+		  sort_index_pos = btree_key_pos_of_attr (i, spec->s_id.s.isid.indx_info->func_idx_col_id);
 		  break;
 		}
 	    }

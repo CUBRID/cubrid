@@ -19238,7 +19238,10 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
   cover.env = env;
   cover.index_entryp = index_entryp;
   cover.select_list = tree->info.query.q.select.list;
-  cover.is_desc_scan = (tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0;
+  /* the scan is descending only for USE_DESC_IDX without NO_DESC_IDX: pt_gen_optimized_plan () sets use_desc_index
+   * for the first and clears it for the second */
+  cover.is_desc_scan = ((tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0
+			&& (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC) == 0);
   cover.has_covered = false;
   cover.has_uncovered = false;
   (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_index_covers_analytic_sort_pre, &cover, NULL,

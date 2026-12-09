@@ -233,7 +233,7 @@ extern "C"
 
   extern PT_NODE *pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op,
 					   const char *name1, const char *name2, char **new_trigger_stmt,
-					   int with_evaluate);
+					   int with_evaluate, bool at_create);
   extern int pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT * object1,
 				   DB_OBJECT * object2, DB_VALUE * result);
 
@@ -791,39 +791,19 @@ extern "C"
   extern const char *pt_get_name_without_current_user_name (const char *name);
 
   extern void pt_rewrite_for_dblink (PARSER_CONTEXT * parser, PT_NODE * stmt);
+  extern void pt_check_dblink_dml_sink_of_trigger_action (PARSER_CONTEXT * parser, PT_NODE * scope);
+  extern const char *pt_dblink_dml_stmt_name (const PT_NODE * node, bool lower);
   extern PT_NODE *pt_check_dblink_query (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern void pt_gather_dblink_cols_in_dml (PARSER_CONTEXT * parser, PT_NODE * stmt);
-  extern void pt_gather_dblink_cols_in_merge_target (PARSER_CONTEXT * parser, PT_NODE * merge);
+  extern void pt_gather_dblink_cols_in_dml_target (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * spec);
 
   extern int pt_resolve_server_names (PARSER_CONTEXT * parser, PT_NODE * spec);
 
   extern void pt_free_dblink_remote_cols (PARSER_CONTEXT * parser);
   extern int pt_check_dblink_column_alias (PARSER_CONTEXT * parser, PT_NODE * dblink);
   extern int pt_dblink_get_remote_col_charset (void *remote_col_list, const char *col_name);
-  extern bool pt_dblink_odku_value_is_bound (PT_NODE * value);
-
-  /* Remote DML sink values (parser_support.c). pt_dblink_dml_classify_value () sorts a value by
-   * how the sink sends it. It asks a per-DML leaf function what each node is. */
-  typedef enum
-  {
-    PT_DBLINK_VALUE_REJECT,	/* cannot be sent */
-    PT_DBLINK_VALUE_REMOTE_TEXT,	/* printed into the remote statement and computed there */
-    PT_DBLINK_VALUE_LOCAL_BIND,	/* one value computed here, bound to a placeholder */
-    PT_DBLINK_VALUE_MIXED	/* remote text with values computed here bound inside it */
-  } PT_DBLINK_VALUE_CLASS;
-
-  /* what a node is to the DML classifying it. The classifier asks before looking into the node. */
-  typedef enum
-  {
-    PT_DBLINK_LEAF_NONE,	/* neither. It is looked into, or rejected. */
-    PT_DBLINK_LEAF_REMOTE,	/* a column of the remote target, sent as written */
-    PT_DBLINK_LEAF_LOCAL	/* one value computed here and bound */
-  } PT_DBLINK_LEAF_KIND;
-
-  typedef PT_DBLINK_LEAF_KIND (*PT_DBLINK_LEAF_FN) (PT_NODE * node, void *arg);
-
-  extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * expr, PT_DBLINK_LEAF_FN leaf_fn, void *arg);
-  extern PT_DBLINK_LEAF_KIND pt_dblink_update_set_leaf (PT_NODE * node, void *arg);
+  extern PT_DBLINK_VALUE_CLASS pt_dblink_dml_classify_value (PT_NODE * value, PT_NODE * target, PT_NODE * source);
+  extern bool pt_dblink_type_is_unreadable (PT_TYPE_ENUM type);
 
   /* Remote MERGE with a local source (parser_support.c). The walk over the source columns it
    * binds, the ON key type check and the shape gate. */

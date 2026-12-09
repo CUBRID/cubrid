@@ -5291,8 +5291,9 @@ pt_dblink_remote_col_type (const S_REMOTE_COL_ATTR * attr)
 }
 
 /* A remote column of this type cannot be read through DBLink.
- * The scan has no conversion for its values. */
-static bool
+ * The scan has no conversion for its values.
+ * A remote DML sink refuses a key column of these types too (pt_dblink_dml_check_sink). */
+bool
 pt_dblink_type_is_unreadable (PT_TYPE_ENUM type)
 {
   switch (type)
@@ -5569,8 +5570,9 @@ pt_remake_dblink_select_list (PARSER_CONTEXT * parser, PT_SPEC_INFO * class_spec
   PT_NODE *attr_def_node = NULL;
   PT_NODE *id_node;
   PT_NODE *tmp;
-  /* a remote DML target keeps a column of a type DBLink cannot read */
-  bool is_dml_target = (class_spec->remote_server_name != NULL);
+  /* The target of a remote DML sink keeps a column of a type DBLink cannot read. The target keeps
+   * its PT_DBLINK_TABLE_DML node in the derived shape (pt_dblink_dml_target_as_derived ()). */
+  bool is_dml_target = PT_DBLINK_DML_IS_SINK (class_spec->remote_server_name);
 
   PARSER_VARCHAR *var_buf = 0;
 
@@ -6543,12 +6545,24 @@ pt_resolve_correlation (PARSER_CONTEXT * parser, PT_NODE * in_node, PT_NODE * sc
   /* If so, name resolves to scope's flat list of entities */
   if (exposed_spec)
     {
+      /* A trigger action is compiled before the DBLink gate judges it, so a remote spec of the
+       * action is still in the entity shape. It has no columns and binds nothing. Its name alone
+       * stays as written, as its column names do. A sink target is resolved again when the action
+       * runs, in the derived shape. */
+      if (col_name && exposed_spec->info.spec.remote_server_name != NULL && PT_SPEC_IS_ENTITY (exposed_spec))
+	{
+	  return in_node;
+	}
+
       /* the exposed name of a derived table or a CTE may not be used alone, ie, "select e from (select a from c) e"
        * is disallowed. */
       if (col_name && (PT_SPEC_IS_DERIVED (exposed_spec) || PT_SPEC_IS_CTE (exposed_spec))
 	  && exposed_spec->info.spec.range_var != in_node)
 	{
-	  if (PT_NAME_INFO_IS_FLAGED (in_node, PT_NAME_FOR_UPDATE))
+	  /* The target of a remote sink has the derived shape, to take its columns. A DELETE names
+	   * it alone. */
+	  if (PT_NAME_INFO_IS_FLAGED (in_node, PT_NAME_FOR_UPDATE)
+	      || PT_DBLINK_DML_IS_SINK (exposed_spec->info.spec.remote_server_name))
 	    {
 	      in_node->info.name.spec_id = exposed_spec->info.spec.id;
 	      return in_node;
@@ -13778,10 +13792,25 @@ pt_gather_dblink_cols_in_dml (PARSER_CONTEXT * parser, PT_NODE * stmt)
   (void) parser_walk_tree (parser, stmt, pt_gather_dblink_cols_in_dml_pre, stmt, NULL, NULL);
 }
 
-/* A SET left-hand side or the INSERT column list names this column. So it is the target's. A
- * (c1, c2) = (...) left-hand side lists them in arg1. */
+/* pt_get_column_name_pre () outside the nested query blocks. A sink refuses a subquery that reads
+ * its target, so a name in a nested block is never the target's. */
+static PT_NODE *
+pt_dml_target_column_name_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  return pt_get_column_name_pre (parser, node, arg, continue_walk);
+}
+
+/* An assignment's left side or the INSERT column list names this column. So it is the target's. */
 static void
-pt_gather_merge_target_col (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, PT_NODE * node)
+pt_gather_dml_target_col (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, PT_NODE * node)
 {
   if (node->node_type == PT_NAME && node->type_enum != PT_TYPE_STAR)
     {
@@ -13793,33 +13822,64 @@ pt_gather_merge_target_col (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, PT_
       check_for_already_exists (parser, lkcol, node->info.dot.arg1->info.name.original,
 				node->info.dot.arg2->info.name.original);
     }
-  else if (node->node_type == PT_EXPR && node->info.expr.op == PT_PATH_EXPR_SET)
-    {
-      PT_NODE *col;
+}
 
+/* the columns an assignment list names on the target, on both sides */
+static void
+pt_gather_dml_target_assigns (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, PT_NODE * assigns)
+{
+  PT_NODE *assign, *lhs;
+
+  for (assign = assigns; assign != NULL; assign = assign->next)
+    {
+      if (!PT_IS_ASSIGN_NODE (assign))
+	{
+	  continue;
+	}
+      for (lhs = assign->info.expr.arg1; lhs != NULL; lhs = lhs->next)
+	{
+	  pt_gather_dml_target_col (parser, lkcol, lhs);
+	}
+      pt_walk_col_refs (parser, assign->info.expr.arg2, pt_dml_target_column_name_pre, lkcol);
+    }
+}
+
+/* A MERGE SET left-hand side or its INSERT column list names this column. So it is the target's. A
+ * (c1, c2) = (...) left-hand side lists them in arg1. */
+static void
+pt_gather_merge_target_col (PARSER_CONTEXT * parser, S_LINK_COLUMNS * lkcol, PT_NODE * node)
+{
+  PT_NODE *col;
+
+  if (node->node_type == PT_EXPR && node->info.expr.op == PT_PATH_EXPR_SET)
+    {
       for (col = node->info.expr.arg1; col != NULL; col = col->next)
 	{
 	  pt_gather_merge_target_col (parser, lkcol, col);
 	}
+      return;
     }
+
+  pt_gather_dml_target_col (parser, lkcol, node);
 }
 
 /*
- * pt_gather_dblink_cols_in_merge_target () - add the columns a remote MERGE with a local source
- *   names on its target to the target's remote select list
+ * pt_gather_dblink_cols_in_dml_target () - add the columns a remote DML sink names on its target
+ *   to the target's remote select list
  *   return:
  *   parser(in): parser context
- *   merge(in): the PT_MERGE, its target just given the derived dblink table shape
+ *   stmt(in): the PT_INSERT, the PT_DELETE, the PT_UPDATE or the PT_MERGE
+ *   spec(in/out): its target, just given the derived dblink table shape
  *
- * Note: the shape starts the list with a star, which describes the visible columns only. A column
- *   the statement names besides is described too, so an invisible one is found by its name. SET and
- *   the INSERT column list name target columns, which pt_dml_gather_source_refs () leaves out.
+ * Note: The shape starts the list with a star, which describes the visible columns only. A column
+ *   the statement names besides is described too, so an invisible one is found by its name. A name
+ *   that is no column of the target is dropped from the list (pt_check_column_list), and name
+ *   resolution reports it.
  */
 void
-pt_gather_dblink_cols_in_merge_target (PARSER_CONTEXT * parser, PT_NODE * merge)
+pt_gather_dblink_cols_in_dml_target (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * spec)
 {
-  PT_NODE *spec = merge->info.merge.into;
-  PT_NODE *table, *assign, *attr;
+  PT_NODE *table, *attr, *assign;
   S_LINK_COLUMNS lkcol;
 
   if (spec == NULL || spec->info.spec.derived_table_type != PT_DERIVED_DBLINK_TABLE
@@ -13833,17 +13893,46 @@ pt_gather_dblink_cols_in_merge_target (PARSER_CONTEXT * parser, PT_NODE * merge)
   memset (&lkcol, 0x00, sizeof (lkcol));
   lkcol.col_list = table->info.dblink_table.sel_list;
   lkcol.tbl_name_node = spec->info.spec.range_var;
-  /* a MERGE joins two tables, so a bare name may be the source's */
-  lkcol.multi_source = true;
 
-  pt_dml_gather_source_refs (parser, merge, &lkcol);
-  for (assign = merge->info.merge.update.assignment; assign != NULL; assign = assign->next)
+  switch (stmt->node_type)
     {
-      pt_gather_merge_target_col (parser, &lkcol, assign->info.expr.arg1);
-    }
-  for (attr = merge->info.merge.insert.attr_list; attr != NULL; attr = attr->next)
-    {
-      pt_gather_merge_target_col (parser, &lkcol, attr);
+    case PT_INSERT:
+      /* ON DUPLICATE KEY UPDATE resolves against the target and the tables of the source SELECT.
+       * So a bare name there may be the source's. */
+      lkcol.multi_source = true;
+      for (attr = stmt->info.insert.attr_list; attr != NULL; attr = attr->next)
+	{
+	  pt_gather_dml_target_col (parser, &lkcol, attr);
+	}
+      pt_gather_dml_target_assigns (parser, &lkcol, stmt->info.insert.odku_assignments);
+      break;
+
+    case PT_UPDATE:
+      pt_gather_dml_target_assigns (parser, &lkcol, stmt->info.update.assignment);
+      pt_walk_col_refs (parser, stmt->info.update.search_cond, pt_dml_target_column_name_pre, &lkcol);
+      break;
+
+    case PT_DELETE:
+      pt_walk_col_refs (parser, stmt->info.delete_.search_cond, pt_dml_target_column_name_pre, &lkcol);
+      break;
+
+    case PT_MERGE:
+      /* A MERGE joins two tables, so a bare name may be the source's. SET and the INSERT column
+       * list name target columns, which pt_dml_gather_source_refs () leaves out. */
+      lkcol.multi_source = true;
+      pt_dml_gather_source_refs (parser, stmt, &lkcol);
+      for (assign = stmt->info.merge.update.assignment; assign != NULL; assign = assign->next)
+	{
+	  pt_gather_merge_target_col (parser, &lkcol, assign->info.expr.arg1);
+	}
+      for (attr = stmt->info.merge.insert.attr_list; attr != NULL; attr = attr->next)
+	{
+	  pt_gather_merge_target_col (parser, &lkcol, attr);
+	}
+      break;
+
+    default:
+      return;
     }
 
   table->info.dblink_table.sel_list = lkcol.col_list;
